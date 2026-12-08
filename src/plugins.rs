@@ -1,0 +1,1730 @@
+//! Engine plugins (#388): optional parts of the engine that are downloaded apart from it, with consent, from the project's
+//! own release, and checked before they are placed and before they are used.
+//!
+//! Each engine version carries the manifest of the plugins it can use (`catalog`). A plugin is installed by:
+//!
+//! 1. checking the company policy (`plugins` in `policy.json`: forbid, allow or pre-approve);
+//! 2. asking for consent: without `--yes` (or a pre-approval) nothing is fetched and the offer is returned instead;
+//! 3. reading the release over HTTPS, its `.sha256` and its Ed25519 `.sig` (#560), and refusing a checksum the signature
+//!    does not cover or that differs from a SHA-256 pinned in the engine, before the file itself is downloaded;
+//! 4. downloading to `<file>.part`, checking the file's SHA-256 and signature again, and renaming it into place;
+//! 5. recording `<file>.sha256` beside it and the install receipt `<state>/plugins/<id>/installed.json`.
+//!
+//! Offline machines install from a file (`--from`), with its `.sig` beside it or given with `--sig`; no request is made.
+//! Every change takes `<state>/plugins-change.lock`. Before use, `verify_readonly` checks the policy, the receipt against
+//! this engine (ABI, version, platform) and the file against the receipt (SHA-256), and refuses anything that differs; it
+//! never writes. The search engine runs the same checks for the GPU module before each load
+//! (`footnote_search::device::gpu_backend_in`), from the constants it shares with this module.
+use anyhow::{Context, Result, bail, ensure};
+use footnote_core::config::{PluginPolicyAction, PluginPolicyRule};
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+use std::path::{Path, PathBuf};
+
+/// The Vulkan GPU embedding add-on (#677), the first plugin.
+pub const GPU_VULKAN: &str = footnote_search::device::GPU_PLUGIN_ID;
+/// The plugin ABI this engine loads.
+pub const ABI_VERSION: u32 = footnote_search::device::PLUGIN_ABI_VERSION;
+/// This build's platform, as release files name it.
+pub use footnote_search::device::current_platform;
+
+const RELEASE_API_BASE: &str = "https://gitlab.com/api/v4/projects/johanproust%2Ffootnote/releases";
+const RELEASE_PAGE_BASE: &str = "https://gitlab.com/johanproust/footnote/-/releases";
+const USER_AGENT: &str = "footnote-plugins";
+const MAX_RECEIPT_BYTES: u64 = 16 * 1024;
+
+#[cfg(windows)]
+const GPU_ASSET: &str = "ggml-vulkan.dll";
+#[cfg(target_os = "macos")]
+const GPU_ASSET: &str = "libggml-vulkan.dylib";
+#[cfg(all(unix, not(target_os = "macos")))]
+const GPU_ASSET: &str = "libggml-vulkan.so";
+
+/// Where a plugin's file goes in the state folder.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum InstallKind {
+    /// `<state>/gpu/<asset>`, where the search engine looks for the GPU module.
+    GpuModule,
+    /// `<state>/plugins/<id>/<asset>`.
+    #[cfg_attr(not(test), allow(dead_code))]
+    PluginDir,
+}
+
+/// One entry of the plugin manifest compiled into the engine.
+#[derive(Debug, Clone)]
+pub struct PluginSpec {
+    pub id: &'static str,
+    pub name: &'static str,
+    /// What the plugin does for the user.
+    pub purpose: &'static str,
+    /// Why it is offered on this machine.
+    pub trigger: &'static str,
+    pub platform: &'static str,
+    /// The release file name; also the name signed in its `.sig`.
+    pub asset_name: &'static str,
+    /// The release the plugin comes from: the engine's own version.
+    pub version: String,
+    pub abi_version: u32,
+    pub estimated_bytes: u64,
+    /// A SHA-256 fixed at build time: the file must have it, whatever the release says.
+    pub pinned_sha256: Option<&'static str>,
+    pub install_kind: InstallKind,
+    pub release_base_url: &'static str,
+    /// The background job that reports the download's progress.
+    pub job_kind: &'static str,
+}
+
+impl PluginSpec {
+    /// Where the plugin's file is placed.
+    pub fn binary_path(&self, state: &Path) -> PathBuf {
+        match self.install_kind {
+            InstallKind::GpuModule => footnote_search::device::gpu_module_path(state),
+            InstallKind::PluginDir => plugin_dir(state, self.id).join(self.asset_name),
+        }
+    }
+
+    /// The GitLab Releases API address of this plugin's release. Debug builds let local tests point elsewhere.
+    pub fn release_api_url(&self) -> String {
+        #[cfg(debug_assertions)]
+        if let Some(url) = std::env::var("FOOTNOTE_GPU_RELEASE_URL")
+            .ok()
+            .filter(|s| !s.trim().is_empty())
+        {
+            return url;
+        }
+        format!("{}/v{}", self.release_base_url, self.version)
+    }
+
+    /// The release page a person can open to see where the plugin comes from.
+    fn release_page(&self) -> String {
+        format!("{RELEASE_PAGE_BASE}/v{}", self.version)
+    }
+
+    fn verification(&self) -> String {
+        let keys: Vec<String> = crate::signing::runtime_pinned_keys()
+            .iter()
+            .filter_map(|k| crate::signing::unhex(k))
+            .map(|raw| crate::signing::key_id(&raw))
+            .collect();
+        let base = format!(
+            "the file's SHA-256 and its Ed25519 signature by a pinned Footnote release key (key id {}) are checked before the file is placed; the recorded SHA-256, engine version, ABI and company policy are checked again before each load or use",
+            keys.join(", ")
+        );
+        match self.pinned_sha256 {
+            Some(_) => format!("{base}; SHA-256 pinned in this engine"),
+            None => base,
+        }
+    }
+
+    /// The id and file name are plain names, so neither can reach outside the state folder.
+    fn validate(&self) -> Result<()> {
+        ensure!(safe_name(self.id), "unexpected plugin id {:?}", self.id);
+        ensure!(
+            safe_name(self.asset_name),
+            "unexpected plugin file name {:?}",
+            self.asset_name
+        );
+        Ok(())
+    }
+}
+
+/// Lowercase ASCII letters, digits, `-`, `_` and `.`; no `..`, no leading dot, at most 128 bytes.
+fn safe_name(s: &str) -> bool {
+    !s.is_empty()
+        && s.len() <= 128
+        && !s.starts_with('.')
+        && !s.contains("..")
+        && s.bytes()
+            .all(|b| matches!(b, b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.'))
+}
+
+/// A SHA-256 for the GPU module fixed at build time (`FOOTNOTE_PLUGIN_PINNED_SHA256_GPU_VULKAN`), when it is 64 lowercase hex.
+fn pinned_gpu_sha256() -> Option<&'static str> {
+    option_env!("FOOTNOTE_PLUGIN_PINNED_SHA256_GPU_VULKAN")
+        .filter(|s| s.len() == 64 && s.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')))
+}
+
+/// The GPU add-on's manifest entry for release `version`.
+pub(crate) fn gpu_spec(version: &str) -> PluginSpec {
+    PluginSpec {
+        id: GPU_VULKAN,
+        name: "Vulkan GPU acceleration",
+        purpose: "Accelerate Library document embeddings on a discrete Vulkan GPU (~6x faster bulk indexing)",
+        trigger: "Discrete GPU with Vulkan driver present",
+        platform: current_platform(),
+        asset_name: GPU_ASSET,
+        version: version.to_string(),
+        abi_version: ABI_VERSION,
+        estimated_bytes: 44_000_000,
+        pinned_sha256: pinned_gpu_sha256(),
+        install_kind: InstallKind::GpuModule,
+        release_base_url: RELEASE_API_BASE,
+        job_kind: "gpu.download",
+    }
+}
+
+/// The plugins this engine knows.
+pub fn catalog() -> Vec<PluginSpec> {
+    vec![gpu_spec(env!("CARGO_PKG_VERSION"))]
+}
+
+fn find(id: &str) -> Result<PluginSpec> {
+    ensure!(safe_name(id), "unexpected plugin id {id:?}");
+    catalog().into_iter().find(|s| s.id == id).with_context(|| {
+        format!("unknown plugin {id}; `footnote plugins list` names the plugins of this engine")
+    })
+}
+
+/// Where trust comes from for one operation: the policy file and the release keys.
+pub(crate) struct Ctx {
+    pub policy_file: Option<PathBuf>,
+    /// Release public keys (64 hex).
+    pub pinned: Vec<String>,
+    /// Revoked key ids.
+    pub revoked: Vec<String>,
+}
+
+impl Ctx {
+    /// The production policy file and the release keys trusted by this build.
+    pub(crate) fn runtime() -> Self {
+        Self {
+            policy_file: footnote_core::config::policy_path(),
+            pinned: crate::signing::runtime_pinned_keys(),
+            revoked: crate::signing::REVOKED_RELEASE_KEY_IDS
+                .iter()
+                .map(|s| (*s).to_string())
+                .collect(),
+        }
+    }
+
+    /// Check `sig_text` for `spec`'s file whose SHA-256 is `sha256`.
+    fn verify(
+        &self,
+        sig_text: &str,
+        spec: &PluginSpec,
+        sha256: &str,
+    ) -> Result<crate::signing::VerifiedSignature> {
+        let pinned: Vec<&str> = self.pinned.iter().map(String::as_str).collect();
+        let revoked: Vec<&str> = self.revoked.iter().map(String::as_str).collect();
+        crate::signing::verify_detached(
+            sig_text,
+            spec.asset_name,
+            &spec.version,
+            sha256,
+            &pinned,
+            &revoked,
+        )
+    }
+}
+
+// --- Policy -------------------------------------------------------------------------------------------------------------
+
+/// The policy rule for `spec`. For the GPU add-on, `library.embed_gpu` forced to `false` forbids it too.
+fn policy_rule(
+    spec: &PluginSpec,
+    policy_file: Option<PathBuf>,
+) -> Result<Option<PluginPolicyRule>> {
+    let rule = footnote_core::config::plugin_policy_at(policy_file, spec.id)?;
+    if spec.id == GPU_VULKAN
+        && rule
+            .as_ref()
+            .is_none_or(|r| r.action != PluginPolicyAction::Forbid)
+        && let Some(forced) = footnote_core::config::policy()?.get("library.embed_gpu")
+        && forced["value"] == json!(false)
+    {
+        return Ok(Some(PluginPolicyRule {
+            action: PluginPolicyAction::Forbid,
+            reason: forced["reason"].as_str().map(str::to_string),
+        }));
+    }
+    Ok(rule)
+}
+
+fn ensure_allowed(spec: &PluginSpec, rule: Option<&PluginPolicyRule>) -> Result<()> {
+    if let Some(r) = rule.filter(|r| r.action == PluginPolicyAction::Forbid) {
+        bail!(
+            "plugin {} is forbidden by your company policy: {}",
+            spec.id,
+            r.reason.as_deref().unwrap_or("no reason given")
+        );
+    }
+    Ok(())
+}
+
+fn policy_json(rule: &Result<Option<PluginPolicyRule>>) -> Value {
+    match rule {
+        Ok(Some(r)) => json!({"action": r.action.as_str(), "reason": r.reason}),
+        Ok(None) => json!({"action": "allow", "reason": null}),
+        Err(e) => json!({"error": format!("{e:#}")}),
+    }
+}
+
+// --- Locks ----------------------------------------------------------------------------------------------------------------
+
+/// An exclusive lock on a file, released on drop.
+#[derive(Debug)]
+pub(crate) struct FileLock(pub(crate) std::fs::File);
+
+impl Drop for FileLock {
+    fn drop(&mut self) {
+        // Explicitly unlock before closing so Linux `flock(2)` releases the shared open file description immediately even
+        // if a concurrently forked child still holds a duplicated fd.
+        let _ = self.0.unlock();
+    }
+}
+
+/// Take the lock at `path` without waiting; `busy` is the error when someone else holds it.
+pub(crate) fn lock_file(path: &Path, busy: &'static str) -> Result<FileLock> {
+    if let Some(dir) = path.parent() {
+        crate::state::ensure_private_dir(dir)?;
+    }
+    let lock = std::fs::OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .write(true)
+        .open(path)?;
+    lock.try_lock().context(busy)?;
+    Ok(FileLock(lock))
+}
+
+/// The locks one plugin change holds: the GPU add-on's own lock for the GPU module (shared with `gpu restart`), then the
+/// plugin lock.
+pub(crate) struct ChangeLocks {
+    _gpu: Option<FileLock>,
+    _plugins: FileLock,
+}
+
+pub(crate) fn change_lock(state: &Path, spec: &PluginSpec) -> Result<ChangeLocks> {
+    let gpu = match spec.install_kind {
+        InstallKind::GpuModule => Some(crate::gpu::lock_change(state)?),
+        InstallKind::PluginDir => None,
+    };
+    let plugins = lock_file(
+        &state.join("plugins-change.lock"),
+        "another plugin change is in progress",
+    )?;
+    Ok(ChangeLocks {
+        _gpu: gpu,
+        _plugins: plugins,
+    })
+}
+
+// --- Files and receipts ---------------------------------------------------------------------------------------------------
+
+fn plugin_dir(state: &Path, id: &str) -> PathBuf {
+    state.join("plugins").join(id)
+}
+
+fn receipt_path(state: &Path, id: &str) -> PathBuf {
+    if id == GPU_VULKAN {
+        return footnote_search::device::gpu_plugin_receipt_path(state);
+    }
+    plugin_dir(state, id).join("installed.json")
+}
+
+fn now_secs() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs())
+}
+
+/// What was installed, from where, and when it was last checked: `<state>/plugins/<id>/installed.json`.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct Receipt {
+    pub id: String,
+    pub name: String,
+    pub platform: String,
+    pub version: String,
+    pub abi_version: u32,
+    pub sha256: String,
+    pub size_bytes: u64,
+    pub source: String,
+    pub path: PathBuf,
+    /// Unix seconds.
+    pub installed_at: u64,
+    /// Unix seconds of the last successful check.
+    pub verified_at: u64,
+    pub signature_key_id: Option<String>,
+}
+
+/// Write `bytes` to `path` through a private `<path>.part` renamed over it, so a reader sees the old file or the new one.
+fn write_atomic(path: &Path, bytes: &[u8]) -> Result<()> {
+    use std::io::Write as _;
+    footnote_core::no_links(path)?;
+    let mut tmp = path.as_os_str().to_owned();
+    tmp.push(".part");
+    let tmp = PathBuf::from(tmp);
+    let _ = std::fs::remove_file(&tmp);
+    let res = (|| -> Result<()> {
+        let mut f = footnote_core::state::create_private_file_new(&tmp)?;
+        f.write_all(bytes)?;
+        f.sync_all()?;
+        drop(f);
+        std::fs::rename(&tmp, path).with_context(|| format!("could not record {}", path.display()))
+    })();
+    if res.is_err() {
+        let _ = std::fs::remove_file(&tmp);
+    }
+    res
+}
+
+/// Record a file's verified SHA-256 beside it (`<file>.sha256`, #482); the engine refuses a GPU module without it.
+pub(crate) fn record_hash(file: &Path, sha256: &str) -> Result<()> {
+    write_atomic(
+        &footnote_search::device::gpu_module_hash_path(file),
+        format!("{sha256}\n").as_bytes(),
+    )
+}
+
+/// Remove a file's recorded hash and any half-written copy of it.
+pub(crate) fn remove_hash(file: &Path) {
+    let sidecar = footnote_search::device::gpu_module_hash_path(file);
+    let _ = std::fs::remove_file(sidecar.with_extension("sha256.part"));
+    let _ = std::fs::remove_file(sidecar);
+}
+
+fn write_receipt(state: &Path, receipt: &Receipt) -> Result<()> {
+    crate::state::ensure_private_dir(&plugin_dir(state, &receipt.id))?;
+    write_atomic(
+        &receipt_path(state, &receipt.id),
+        &serde_json::to_vec_pretty(receipt)?,
+    )
+}
+
+/// The receipt of plugin `id`, `None` when there is none. A link, a folder or an unreadable file is an error.
+pub(crate) fn read_receipt(state: &Path, id: &str) -> Result<Option<Receipt>> {
+    let path = receipt_path(state, id);
+    match std::fs::symlink_metadata(&path) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(e).with_context(|| format!("read {}", path.display())),
+        Ok(_) => {}
+    }
+    let bytes = read_small_file(&path, MAX_RECEIPT_BYTES)?;
+    serde_json::from_slice(&bytes)
+        .with_context(|| format!("install receipt {} is not valid", path.display()))
+        .map(Some)
+}
+
+/// Remove plugin `id`'s receipt and its folder when nothing else is left in it.
+pub(crate) fn forget_receipt(state: &Path, id: &str) {
+    let path = receipt_path(state, id);
+    let _ = std::fs::remove_file(path.with_extension("json.part"));
+    let _ = std::fs::remove_file(&path);
+    let _ = std::fs::remove_dir(plugin_dir(state, id));
+    let _ = std::fs::remove_dir(state.join("plugins"));
+}
+
+/// A regular file of at most `max` bytes, not reached through a link.
+fn read_small_file(path: &Path, max: u64) -> Result<Vec<u8>> {
+    use std::io::Read as _;
+    footnote_core::no_links(path)?;
+    let meta =
+        std::fs::symlink_metadata(path).with_context(|| format!("read {}", path.display()))?;
+    ensure!(meta.is_file(), "{} is not a regular file", path.display());
+    let mut bytes = Vec::new();
+    std::fs::File::open(path)?
+        .take(max + 1)
+        .read_to_end(&mut bytes)?;
+    ensure!(
+        bytes.len() as u64 <= max,
+        "{} is larger than {max} bytes",
+        path.display()
+    );
+    Ok(bytes)
+}
+
+/// The result of placing a plugin's file.
+#[derive(Debug, Clone)]
+pub(crate) struct Installed {
+    pub path: PathBuf,
+    pub sha256: String,
+    pub cached: bool,
+    pub signature_key_id: Option<String>,
+    pub source: String,
+}
+
+impl Installed {
+    fn to_json(&self, spec: &PluginSpec) -> Value {
+        json!({
+            "id": spec.id, "path": self.path, "version": spec.version, "sha256": self.sha256,
+            "cached": self.cached, "signature_key_id": self.signature_key_id, "source": self.source,
+        })
+    }
+}
+
+/// Record `installed` as the receipt of `spec`.
+fn record_install(state: &Path, spec: &PluginSpec, installed: &Installed) -> Result<()> {
+    let size_bytes = std::fs::metadata(&installed.path)?.len();
+    let now = now_secs();
+    write_receipt(
+        state,
+        &Receipt {
+            id: spec.id.to_string(),
+            name: spec.name.to_string(),
+            platform: spec.platform.to_string(),
+            version: spec.version.clone(),
+            abi_version: spec.abi_version,
+            sha256: installed.sha256.clone(),
+            size_bytes,
+            source: installed.source.clone(),
+            path: installed.path.clone(),
+            installed_at: now,
+            verified_at: now,
+            signature_key_id: installed.signature_key_id.clone(),
+        },
+    )
+}
+
+fn check_pinned(spec: &PluginSpec, got: &str) -> Result<()> {
+    if let Some(pinned) = spec.pinned_sha256 {
+        ensure!(
+            got == pinned,
+            "the SHA-256 of {} ({got}) is not the one pinned in this engine ({pinned}); nothing was kept",
+            spec.asset_name
+        );
+    }
+    Ok(())
+}
+
+// --- Install from the release ---------------------------------------------------------------------------------------------
+
+fn get_text(url: &str) -> Result<String> {
+    ensure!(
+        crate::signing::valid_download_url(url),
+        "refused to read {url}: plugins come over HTTPS only"
+    );
+    let mut r = crate::models::agent()
+        .get(url)
+        .header("User-Agent", USER_AGENT)
+        .call()
+        .with_context(|| format!("read {url}"))?;
+    Ok(r.body_mut().read_to_string()?)
+}
+
+/// The three release files of a plugin: the file, its `.sha256` and its `.sig`.
+struct ReleaseFiles {
+    file: String,
+    sha256: String,
+    sig: String,
+    /// The size GitLab gives, when it gives one.
+    size: Option<u64>,
+}
+
+fn release_files(release_api_url: &str, spec: &PluginSpec) -> Result<ReleaseFiles> {
+    let version = &spec.version;
+    let raw = get_text(release_api_url).with_context(|| {
+        format!(
+            "could not read release v{version} on GitLab (the release or its {} may not be published yet)",
+            spec.name
+        )
+    })?;
+    let release: Value =
+        serde_json::from_str(&raw).context("GitLab release metadata is not valid JSON")?;
+    let assets = crate::update::asset_links(&release)
+        .with_context(|| format!("release v{version} has no published assets yet"))?;
+    let find = |wanted: &str| assets.iter().find(|a| a["name"].as_str() == Some(wanted));
+    let name = spec.asset_name;
+    let file =
+        find(name).with_context(|| format!("release v{version} does not publish {name} yet"))?;
+    let sha = find(&format!("{name}.sha256"))
+        .with_context(|| format!("release v{version} publishes no checksum ({name}.sha256)"))?;
+    let sig = find(&format!("{name}.sig"))
+        .with_context(|| format!("release v{version} publishes no signature ({name}.sig)"))?;
+    let url = |asset: &Value, what: &str| -> Result<String> {
+        let url = crate::update::asset_url(asset)
+            .with_context(|| format!("{name} {what} URL missing"))?;
+        ensure!(
+            crate::signing::valid_download_url(url),
+            "unexpected download URL scheme for {name}: plugins come over HTTPS only"
+        );
+        Ok(url.to_string())
+    };
+    // Every address is checked before any of them is requested.
+    Ok(ReleaseFiles {
+        file: url(file, "download")?,
+        sha256: url(sha, "checksum")?,
+        sig: url(sig, "signature")?,
+        size: file["size"].as_u64().filter(|&s| s > 0),
+    })
+}
+
+fn fetch_checksum(url: &str, spec: &PluginSpec) -> Result<String> {
+    let expected = crate::signing::fetch_small_text(url, USER_AGENT)?
+        .split_whitespace()
+        .next()
+        .unwrap_or_default()
+        .to_lowercase();
+    ensure!(
+        expected.len() == 64 && expected.bytes().all(|b| b.is_ascii_hexdigit()),
+        "unreadable SHA-256 checksum for {}",
+        spec.asset_name
+    );
+    if let Some(pinned) = spec.pinned_sha256 {
+        ensure!(
+            expected == pinned,
+            "the release checksum of {} ({expected}) is not the SHA-256 pinned in this engine ({pinned}); nothing was downloaded",
+            spec.asset_name
+        );
+    }
+    Ok(expected)
+}
+
+/// Download `spec` from its release at `release_api_url`, verify it and place it (see the module comment).
+pub(crate) fn install_release(
+    state: &Path,
+    spec: &PluginSpec,
+    release_api_url: &str,
+    ctx: &Ctx,
+) -> Result<Installed> {
+    use crate::signing::fetch_small_text;
+    spec.validate()?;
+    ensure_allowed(spec, policy_rule(spec, ctx.policy_file.clone())?.as_ref())?;
+    let _lock = change_lock(state, spec)?;
+    let files = release_files(release_api_url, spec)?;
+    let expected = fetch_checksum(&files.sha256, spec)?;
+    let sig_text = fetch_small_text(&files.sig, USER_AGENT)?;
+    let name = spec.asset_name;
+    let verify = |got: &str| ctx.verify(&sig_text, spec, got);
+    // Refuse a release whose signature does not cover this checksum before downloading anything.
+    verify(&expected)
+        .with_context(|| format!("the signature of {name} is not valid; nothing was downloaded"))?;
+
+    let to = spec.binary_path(state);
+    let dir = to.parent().context("plugin directory")?;
+    crate::state::ensure_private_dir(dir)?;
+    let placed = |sha256: String, key_id: String, cached: bool| Installed {
+        path: to.clone(),
+        sha256,
+        cached,
+        signature_key_id: Some(key_id),
+        source: files.file.clone(),
+    };
+
+    // Already in place (a repeated enable, an upgrade to identical bytes): keep it only if it still matches both.
+    if to.is_file() {
+        let got = crate::models::sha256_file(&to)?;
+        if got == expected
+            && let Ok(verified) = verify(&got)
+        {
+            record_hash(&to, &got)?;
+            let done = placed(got, verified.key_id, true);
+            record_install(state, spec, &done)?;
+            return Ok(done);
+        }
+    }
+
+    let part = dir.join(format!("{name}.part"));
+    // A failed earlier attempt leaves nothing to trust: start over.
+    let _ = std::fs::remove_file(&part);
+    let mut job = footnote_core::jobs::Job::start(state, spec.job_kind, name, "bytes")?;
+    let max_bytes = files.size.map_or(512 * 1024 * 1024, |s| {
+        s.saturating_add(s / 10 + 1024 * 1024)
+    });
+    let res: Result<(String, crate::signing::VerifiedSignature)> = (|| {
+        crate::models::download(&files.file, &part, max_bytes, &mut job)?;
+        let got = crate::models::sha256_file(&part)?;
+        if got != expected {
+            bail!(
+                "the SHA-256 of {name} ({got}) does not match the release checksum ({expected}); nothing was kept"
+            );
+        }
+        check_pinned(spec, &got)?;
+        let verified = verify(&got)
+            .with_context(|| format!("the signature of {name} is not valid; nothing was kept"))?;
+        std::fs::rename(&part, &to).with_context(|| {
+            format!(
+                "could not place {} (stop any process using it and try again)",
+                to.display()
+            )
+        })?;
+        record_hash(&to, &got)?;
+        Ok((got, verified))
+    })();
+    if res.is_err() {
+        let _ = std::fs::remove_file(&part);
+    }
+    job.finish(&res);
+    let (got, verified) = res?;
+    let done = placed(got, verified.key_id, false);
+    record_install(state, spec, &done)?;
+    Ok(done)
+}
+
+// --- Install from a file (offline) ----------------------------------------------------------------------------------------
+
+fn sibling_sig(file: &Path) -> PathBuf {
+    let mut name = file.as_os_str().to_owned();
+    name.push(".sig");
+    PathBuf::from(name)
+}
+
+/// The signature text at `path`; `None` when it is absent and was not asked for by name.
+fn read_sig(path: &Path, named: bool) -> Result<Option<String>> {
+    match std::fs::symlink_metadata(path) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound && !named => Ok(None),
+        Err(e) => Err(e).with_context(|| format!("read signature {}", path.display())),
+        Ok(_) => {
+            let bytes = read_small_file(path, crate::signing::MAX_TEXT_METADATA_BYTES)?;
+            String::from_utf8(bytes)
+                .map(Some)
+                .with_context(|| format!("signature {} is not text", path.display()))
+        }
+    }
+}
+
+/// Copy `from` into a new private file at `to`.
+fn copy_private(from: &Path, to: &Path) -> Result<()> {
+    let mut out = footnote_core::state::create_private_file_new(to)?;
+    std::io::copy(&mut std::fs::File::open(from)?, &mut out)?;
+    out.sync_all()?;
+    Ok(())
+}
+
+/// Install `spec` from a local file without any network request. The file needs a valid signature (`sig`, or `<file>.sig`
+/// beside it); a plugin whose SHA-256 is pinned in the engine may come without one. A signature that is there is always
+/// checked.
+pub(crate) fn install_file(
+    state: &Path,
+    spec: &PluginSpec,
+    from: &Path,
+    sig: Option<&Path>,
+    ctx: &Ctx,
+) -> Result<Installed> {
+    spec.validate()?;
+    ensure_allowed(spec, policy_rule(spec, ctx.policy_file.clone())?.as_ref())?;
+    let _lock = change_lock(state, spec)?;
+    let name = spec.asset_name;
+    footnote_core::no_links(from)?;
+    ensure!(
+        std::fs::symlink_metadata(from)
+            .with_context(|| format!("read {}", from.display()))?
+            .is_file(),
+        "{} is not a regular file",
+        from.display()
+    );
+    let got = crate::models::sha256_file(from)?;
+    check_pinned(spec, &got)?;
+    let sig_path = sig.map_or_else(|| sibling_sig(from), Path::to_path_buf);
+    let signature_key_id = match read_sig(&sig_path, sig.is_some())? {
+        Some(text) => Some(
+            ctx.verify(&text, spec, &got)
+                .with_context(|| {
+                    format!(
+                        "the signature of {name} ({}) is not valid; nothing was installed",
+                        sig_path.display()
+                    )
+                })?
+                .key_id,
+        ),
+        None => {
+            ensure!(
+                spec.pinned_sha256.is_some(),
+                "no signature for {}: put {name}.sig beside it or pass --sig; nothing was installed",
+                from.display()
+            );
+            None
+        }
+    };
+
+    let to = spec.binary_path(state);
+    let dir = to.parent().context("plugin directory")?;
+    crate::state::ensure_private_dir(dir)?;
+    let part = dir.join(format!("{name}.part"));
+    let _ = std::fs::remove_file(&part);
+    let res = (|| -> Result<()> {
+        copy_private(from, &part)?;
+        // The copy is what gets placed: check it is still the file whose hash and signature were checked.
+        ensure!(
+            crate::models::sha256_file(&part)? == got,
+            "{} changed while it was being installed; nothing was kept",
+            from.display()
+        );
+        std::fs::rename(&part, &to).with_context(|| {
+            format!(
+                "could not place {} (stop any process using it and try again)",
+                to.display()
+            )
+        })?;
+        record_hash(&to, &got)
+    })();
+    if res.is_err() {
+        let _ = std::fs::remove_file(&part);
+    }
+    res?;
+    let done = Installed {
+        path: to,
+        sha256: got,
+        cached: false,
+        signature_key_id,
+        source: format!("file:{}", std::path::absolute(from)?.display()),
+    };
+    record_install(state, spec, &done)?;
+    Ok(done)
+}
+
+// --- Verify and load ------------------------------------------------------------------------------------------------------
+
+/// Check `receipt` against this engine and the file on disk against `receipt`; each refusal names what differs.
+fn check_install(state: &Path, spec: &PluginSpec, receipt: &Receipt) -> Result<PathBuf> {
+    let id = spec.id;
+    ensure!(
+        receipt.id == id,
+        "the install receipt of {id} names another plugin ({})",
+        receipt.id
+    );
+    ensure!(
+        receipt.abi_version == spec.abi_version,
+        "plugin {id} ABI version mismatch: installed ABI {} but this engine needs ABI {}; run `footnote plugins upgrade --yes`",
+        receipt.abi_version,
+        spec.abi_version
+    );
+    ensure!(
+        receipt.version == spec.version,
+        "plugin {id} engine version mismatch: installed for {} but this engine is {}; run `footnote plugins upgrade --yes`",
+        receipt.version,
+        spec.version
+    );
+    ensure!(
+        receipt.platform == spec.platform,
+        "plugin {id} platform mismatch: installed for {} but this engine is {}",
+        receipt.platform,
+        spec.platform
+    );
+    let bin = spec.binary_path(state);
+    footnote_core::no_links(&bin)?;
+    ensure!(
+        std::fs::symlink_metadata(&bin).is_ok_and(|m| m.is_file()),
+        "plugin {id} is missing its file {}",
+        bin.display()
+    );
+    let got = crate::models::sha256_file(&bin)?;
+    ensure!(
+        got == receipt.sha256,
+        "plugin {id} SHA-256 mismatch: {} hashes to {got} but was installed as {}; reinstall it",
+        bin.display(),
+        receipt.sha256
+    );
+    check_pinned(spec, &got)?;
+    Ok(bin)
+}
+
+/// Verify an installed plugin (policy, receipt, ABI, version, platform, SHA-256) without writing anything.
+pub(crate) fn verify_readonly(
+    state: &Path,
+    spec: &PluginSpec,
+    policy_file: Option<PathBuf>,
+) -> Result<Receipt> {
+    spec.validate()?;
+    ensure_allowed(spec, policy_rule(spec, policy_file)?.as_ref())?;
+    let receipt = read_receipt(state, spec.id)?.with_context(|| {
+        format!(
+            "plugin {0} is not installed (no install receipt); `footnote plugins install {0} --yes` installs it",
+            spec.id
+        )
+    })?;
+    check_install(state, spec, &receipt)?;
+    Ok(receipt)
+}
+
+/// `verify_readonly`, then record the time of the check under the change lock. The receipt is read again under the lock
+/// and must still be the one verified; recording the time is best effort, so a read-only state folder or a change in
+/// progress does not fail a valid verification.
+pub(crate) fn verify_spec(
+    state: &Path,
+    spec: &PluginSpec,
+    policy_file: Option<PathBuf>,
+) -> Result<Receipt> {
+    let mut receipt = verify_readonly(state, spec, policy_file)?;
+    let Ok(_lock) = change_lock(state, spec) else {
+        return Ok(receipt);
+    };
+    let now = read_receipt(state, spec.id).ok().flatten();
+    ensure!(
+        now.as_ref()
+            .is_some_and(|r| r.sha256 == receipt.sha256 && r.version == receipt.version),
+        "plugin {} changed while it was being verified; run `footnote plugins verify {}` again",
+        spec.id,
+        spec.id
+    );
+    receipt.verified_at = now_secs();
+    let _ = write_receipt(state, &receipt);
+    Ok(receipt)
+}
+
+// --- Listing --------------------------------------------------------------------------------------------------------------
+
+fn is_installed(state: &Path, spec: &PluginSpec) -> bool {
+    std::fs::symlink_metadata(spec.binary_path(state)).is_ok_and(|m| m.is_file())
+}
+
+fn needs_upgrade(spec: &PluginSpec, receipt: Option<&Receipt>) -> bool {
+    receipt.is_none_or(|r| r.version != spec.version || r.abi_version != spec.abi_version)
+}
+
+fn enabled(state: &Path, spec: &PluginSpec, installed: bool) -> bool {
+    if spec.id == GPU_VULKAN {
+        return installed
+            && footnote_core::config::product_settings(state, "library")
+                .is_ok_and(|s| s["embed_gpu"] == json!(true));
+    }
+    installed
+}
+
+/// One plugin as `footnote plugins list` shows it; `verified` hashes the file.
+fn entry(state: &Path, spec: &PluginSpec, policy_file: Option<PathBuf>) -> Value {
+    let installed = is_installed(state, spec);
+    let receipt = read_receipt(state, spec.id).ok().flatten();
+    let r = receipt.as_ref();
+    let verified = installed && r.is_some_and(|r| check_install(state, spec, r).is_ok());
+    json!({
+        "id": spec.id, "name": spec.name, "purpose": spec.purpose, "trigger": spec.trigger,
+        "platform": spec.platform, "version": spec.version,
+        "installed_version": r.map(|r| &r.version),
+        "abi_version": r.map(|r| r.abi_version), "required_abi_version": spec.abi_version,
+        "estimated_bytes": spec.estimated_bytes, "size_bytes": r.map(|r| r.size_bytes),
+        "source": r.map_or_else(|| spec.release_page(), |r| r.source.clone()),
+        "installed": installed, "enabled": enabled(state, spec, installed), "verified": verified,
+        "last_verified": r.map(|r| r.verified_at), "path": installed.then(|| spec.binary_path(state)),
+        "policy": policy_json(&policy_rule(spec, policy_file)),
+        "needs_upgrade": installed && needs_upgrade(spec, r),
+        "abi_mismatch": r.is_some_and(|r| r.abi_version != spec.abi_version),
+    })
+}
+
+fn list_with(state: &Path, specs: &[PluginSpec], policy_file: Option<PathBuf>) -> Value {
+    json!({
+        "platform": current_platform(),
+        "engine_version": env!("CARGO_PKG_VERSION"),
+        "abi_version": ABI_VERSION,
+        "plugins": specs.iter().map(|s| entry(state, s, policy_file.clone())).collect::<Vec<_>>(),
+    })
+}
+
+/// `footnote plugins list`: every plugin of this engine, installed or not, with its size, source, policy and state.
+pub fn list(state: &Path) -> Value {
+    list_with(state, &catalog(), footnote_core::config::policy_path())
+}
+
+/// Installed plugins for `footnote status`. `verified` here is the cheap check (receipt matches this engine and the file's
+/// size); `footnote plugins verify` hashes the file.
+pub fn status_summary(state: &Path) -> Value {
+    let rows: Vec<Value> = catalog()
+        .iter()
+        .filter(|s| is_installed(state, s))
+        .map(|spec| {
+            let r = read_receipt(state, spec.id).ok().flatten();
+            let size = std::fs::metadata(spec.binary_path(state)).map(|m| m.len()).ok();
+            let verified = r.as_ref().is_some_and(|r| {
+                !needs_upgrade(spec, Some(r)) && Some(r.size_bytes) == size
+            });
+            json!({
+                "id": spec.id, "name": spec.name,
+                "version": r.as_ref().map(|r| &r.version), "abi_version": r.as_ref().map(|r| r.abi_version),
+                "size_bytes": size, "verified": verified, "last_verified": r.as_ref().map(|r| r.verified_at),
+                "source": r.as_ref().map(|r| &r.source), "needs_upgrade": needs_upgrade(spec, r.as_ref()),
+            })
+        })
+        .collect();
+    json!(rows)
+}
+
+/// What `footnote update` tells about installed plugins when it moves to `new_version`: `null` when there is nothing to do.
+pub fn refresh_note(state: &Path, new_version: &str) -> Value {
+    let new_version = new_version.trim().trim_start_matches('v');
+    let current = env!("CARGO_PKG_VERSION");
+    let installed: Vec<&str> = catalog()
+        .iter()
+        .filter(|s| is_installed(state, s))
+        .map(|s| s.id)
+        .collect();
+    if installed.is_empty() || new_version.is_empty() || new_version == current {
+        return Value::Null;
+    }
+    json!({
+        "installed": installed,
+        "note": format!("installed plugins match engine {current}; once engine {new_version} runs, `footnote plugins upgrade --yes` (or `footnote update --refresh-plugins`) fetches the matching plugins"),
+    })
+}
+
+// --- Commands -------------------------------------------------------------------------------------------------------------
+
+/// What is asked of the user before anything is fetched.
+fn offer(spec: &PluginSpec) -> Value {
+    json!({
+        "needs_consent": true,
+        "installed": false,
+        "plugin": {
+            "id": spec.id, "name": spec.name, "purpose": spec.purpose, "reason": spec.trigger,
+            "trigger": spec.trigger, "platform": spec.platform, "version": spec.version,
+            "abi_version": spec.abi_version, "size_bytes": spec.estimated_bytes,
+            "source": spec.release_page(), "verification": spec.verification(),
+            "command": format!("footnote plugins install {} --yes", spec.id),
+        }
+    })
+}
+
+/// Place `spec` from the release at `release_api_url`, or from the file `from`.
+fn install_spec(
+    state: &Path,
+    spec: &PluginSpec,
+    from: Option<&Path>,
+    sig: Option<&Path>,
+    release_api_url: &str,
+    ctx: &Ctx,
+) -> Result<Value> {
+    if spec.id == GPU_VULKAN {
+        // The GPU add-on also checks the hardware and turns GPU embedding on.
+        return match from {
+            Some(file) => crate::gpu::enable_from_file(state, file, sig),
+            None => crate::gpu::enable(state),
+        };
+    }
+    let done = match from {
+        Some(file) => install_file(state, spec, file, sig, ctx)?,
+        None => install_release(state, spec, release_api_url, ctx)?,
+    };
+    Ok(done.to_json(spec))
+}
+
+fn install_with(
+    state: &Path,
+    spec: &PluginSpec,
+    yes: bool,
+    from: Option<&Path>,
+    sig: Option<&Path>,
+    release_api_url: &str,
+    ctx: &Ctx,
+) -> Result<Value> {
+    spec.validate()?;
+    let rule = policy_rule(spec, ctx.policy_file.clone())?;
+    ensure_allowed(spec, rule.as_ref())?;
+    let pre_approved = rule.is_some_and(|r| r.action == PluginPolicyAction::PreApprove);
+    if !yes && !pre_approved {
+        return Ok(offer(spec));
+    }
+    let result = install_spec(state, spec, from, sig, release_api_url, ctx)?;
+    Ok(json!({
+        "needs_consent": false,
+        "installed": true,
+        "pre_approved": pre_approved,
+        "result": result,
+        "plugin": entry(state, spec, ctx.policy_file.clone()),
+    }))
+}
+
+/// `footnote plugins install <id>`: without `--yes` (or an organisation pre-approval), only the offer, and no request.
+pub fn install(
+    state: &Path,
+    id: &str,
+    yes: bool,
+    from: Option<&Path>,
+    sig: Option<&Path>,
+) -> Result<Value> {
+    let spec = find(id)?;
+    install_with(
+        state,
+        &spec,
+        yes,
+        from,
+        sig,
+        &spec.release_api_url(),
+        &Ctx::runtime(),
+    )
+}
+
+/// Remove `spec`'s file, recorded hash, half-written copy and receipt; nothing is removed while `blocked`. Returns whether
+/// the file is gone. The caller holds the change lock.
+pub(crate) fn remove_files(state: &Path, spec: &PluginSpec, blocked: bool) -> bool {
+    if blocked {
+        return false;
+    }
+    let to = spec.binary_path(state);
+    let dir = to.parent().map(Path::to_path_buf);
+    if let Some(dir) = &dir {
+        let _ = std::fs::remove_file(dir.join(format!("{}.part", spec.asset_name)));
+    }
+    let removed = !to.exists() || std::fs::remove_file(&to).is_ok();
+    if removed {
+        remove_hash(&to);
+        forget_receipt(state, spec.id);
+        if let Some(dir) = dir {
+            let _ = std::fs::remove_dir(dir);
+        }
+    }
+    removed
+}
+
+fn remove_spec(state: &Path, spec: &PluginSpec) -> Result<Value> {
+    spec.validate()?;
+    if spec.id == GPU_VULKAN {
+        // Also turns GPU embedding off and leaves a module a live worker holds for `gpu restart`.
+        let mut out = crate::gpu::disable(state)?;
+        out["id"] = json!(spec.id);
+        return Ok(out);
+    }
+    let _lock = change_lock(state, spec)?;
+    let removed = remove_files(state, spec, false);
+    Ok(json!({
+        "id": spec.id, "removed": removed, "restart_required": !removed, "live_worker_blocks_removal": false,
+    }))
+}
+
+/// `footnote plugins remove <id>`.
+pub fn remove(state: &Path, id: &str) -> Result<Value> {
+    remove_spec(state, &find(id)?)
+}
+
+fn verify_json(state: &Path, spec: &PluginSpec, policy_file: Option<PathBuf>) -> Value {
+    match verify_spec(state, spec, policy_file) {
+        Ok(r) => {
+            json!({"id": spec.id, "verified": true, "version": r.version, "abi_version": r.abi_version,
+                        "sha256": r.sha256, "last_verified": r.verified_at})
+        }
+        Err(e) => json!({"id": spec.id, "verified": false, "error": format!("{e:#}")}),
+    }
+}
+
+/// `footnote plugins verify [<id>]`: one plugin (an error when it fails), or every installed plugin.
+pub fn verify(state: &Path, id: Option<&str>) -> Result<Value> {
+    let policy_file = footnote_core::config::policy_path();
+    if let Some(id) = id {
+        let spec = find(id)?;
+        let r = verify_spec(state, &spec, policy_file)?;
+        return Ok(
+            json!({"id": spec.id, "verified": true, "version": r.version, "abi_version": r.abi_version,
+                         "sha256": r.sha256, "last_verified": r.verified_at}),
+        );
+    }
+    let rows: Vec<Value> = catalog()
+        .iter()
+        .filter(|s| is_installed(state, s))
+        .map(|s| verify_json(state, s, policy_file.clone()))
+        .collect();
+    Ok(json!({"verified": rows.iter().all(|r| r["verified"] == true), "plugins": rows}))
+}
+
+/// Bring installed plugins to this engine's version. Plugins that are not installed are never installed; a failed upgrade
+/// keeps the installed file and receipt. Without `yes` (or a pre-approval), plugins to upgrade are only listed.
+fn upgrade_installed_with(
+    state: &Path,
+    specs: &[PluginSpec],
+    yes: bool,
+    policy_file: Option<PathBuf>,
+    mut install: impl FnMut(&PluginSpec) -> Result<Value>,
+) -> Value {
+    let (mut upgraded, mut pending, mut failed, mut up_to_date) = (vec![], vec![], vec![], vec![]);
+    for spec in specs.iter().filter(|s| is_installed(state, s)) {
+        let receipt = read_receipt(state, spec.id).ok().flatten();
+        if !needs_upgrade(spec, receipt.as_ref()) {
+            up_to_date.push(json!(spec.id));
+            continue;
+        }
+        let rule = match policy_rule(spec, policy_file.clone()) {
+            Ok(rule) => rule,
+            Err(e) => {
+                failed.push(json!({"id": spec.id, "error": format!("{e:#}")}));
+                continue;
+            }
+        };
+        if let Err(e) = ensure_allowed(spec, rule.as_ref()) {
+            failed.push(json!({"id": spec.id, "error": format!("{e:#}")}));
+            continue;
+        }
+        if !yes && !rule.is_some_and(|r| r.action == PluginPolicyAction::PreApprove) {
+            pending.push(json!({
+                "id": spec.id, "from": receipt.map(|r| r.version), "to": spec.version,
+                "size_bytes": spec.estimated_bytes, "source": spec.release_page(),
+                "command": "footnote plugins upgrade --yes",
+            }));
+            continue;
+        }
+        match install(spec) {
+            Ok(result) => {
+                upgraded.push(json!({"id": spec.id, "to": spec.version, "result": result}))
+            }
+            Err(e) => failed.push(json!({"id": spec.id, "error": format!("{e:#}")})),
+        }
+    }
+    json!({"upgraded": upgraded, "pending": pending, "failed": failed, "up_to_date": up_to_date})
+}
+
+/// Replace an installed plugin's file, recorded hash and receipt with the release at `release_api_url`. Unlike an install,
+/// it never turns anything on: the GPU add-on keeps `library.embed_gpu` as it was and no hardware is probed.
+fn upgrade_spec(
+    state: &Path,
+    spec: &PluginSpec,
+    release_api_url: &str,
+    ctx: &Ctx,
+) -> Result<Value> {
+    install_release(state, spec, release_api_url, ctx).map(|done| done.to_json(spec))
+}
+
+/// `footnote plugins upgrade`.
+pub fn upgrade_installed(state: &Path, yes: bool) -> Value {
+    let ctx = Ctx::runtime();
+    upgrade_installed_with(state, &catalog(), yes, ctx.policy_file.clone(), |spec| {
+        upgrade_spec(state, spec, &spec.release_api_url(), &ctx)
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::signing::sign_detached;
+    use crate::signing::testkit::{Server, id_of, keypair};
+
+    const ZEROS: &str = "0000000000000000000000000000000000000000000000000000000000000000";
+
+    fn test_spec(version: &str) -> PluginSpec {
+        PluginSpec {
+            id: "test-plugin",
+            name: "Test plugin",
+            purpose: "Exercise the plugin manager",
+            trigger: "Always, in tests",
+            platform: current_platform(),
+            asset_name: "test-plugin.bin",
+            version: version.to_string(),
+            abi_version: ABI_VERSION,
+            estimated_bytes: 64,
+            pinned_sha256: None,
+            install_kind: InstallKind::PluginDir,
+            release_base_url: "https://example.invalid/releases",
+            job_kind: "plugin.download",
+        }
+    }
+
+    fn signed(pkcs8: &[u8], bytes: &[u8], version: &str) -> String {
+        sign_detached(
+            pkcs8,
+            "test-plugin.bin",
+            version,
+            &footnote_core::hash(bytes),
+        )
+        .unwrap()
+    }
+
+    /// A release serving `bytes`, a `.sha256` of `sha` (the bytes' own by default) and `sig`.
+    fn release(bytes: &[u8], sha: Option<&str>, sig: String) -> Server {
+        release_named("test-plugin.bin", bytes, sha, sig)
+    }
+
+    /// `release` for the release file `name`.
+    fn release_named(name: &'static str, bytes: &[u8], sha: Option<&str>, sig: String) -> Server {
+        let sum = sha.map_or_else(|| footnote_core::hash(bytes), str::to_string);
+        let bytes = bytes.to_vec();
+        Server::start(move |base: &str| {
+            let rel = json!({"tag_name": "v0", "assets": {"links": [
+                {"name": name, "direct_asset_url": format!("{base}/bin")},
+                {"name": format!("{name}.sha256"), "direct_asset_url": format!("{base}/sha")},
+                {"name": format!("{name}.sig"), "direct_asset_url": format!("{base}/sig")},
+            ]}});
+            vec![
+                ("/release".to_string(), rel.to_string().into_bytes()),
+                ("/sha".to_string(), format!("{sum}  {name}\n").into_bytes()),
+                ("/sig".to_string(), sig.into_bytes()),
+                ("/bin".to_string(), bytes),
+            ]
+        })
+    }
+
+    struct Fixture {
+        dir: tempfile::TempDir,
+        pkcs8: Vec<u8>,
+        public: String,
+    }
+
+    impl Fixture {
+        fn new() -> Self {
+            let (pkcs8, public) = keypair();
+            Self {
+                dir: tempfile::tempdir().unwrap(),
+                pkcs8,
+                public,
+            }
+        }
+        fn state(&self) -> PathBuf {
+            self.dir.path().join("state")
+        }
+        fn policy(&self) -> PathBuf {
+            self.dir.path().join("policy.json")
+        }
+        fn ctx(&self) -> Ctx {
+            Ctx {
+                policy_file: Some(self.policy()),
+                pinned: vec![self.public.clone()],
+                revoked: vec![],
+            }
+        }
+        fn install(&self, spec: &PluginSpec, server: &Server, yes: bool) -> Result<Value> {
+            install_with(
+                &self.state(),
+                spec,
+                yes,
+                None,
+                None,
+                &format!("{}/release", server.base),
+                &self.ctx(),
+            )
+        }
+    }
+
+    fn nothing_placed(state: &Path, spec: &PluginSpec) -> bool {
+        let bin = spec.binary_path(state);
+        !bin.exists()
+            && !bin.with_extension("bin.part").exists()
+            && !footnote_search::device::gpu_module_hash_path(&bin).exists()
+            && !receipt_path(state, spec.id).exists()
+    }
+
+    #[test]
+    fn the_gpu_entry_describes_the_add_on_and_names_are_safe() {
+        let spec = gpu_spec(env!("CARGO_PKG_VERSION"));
+        assert_eq!(spec.asset_name, crate::gpu::asset_name());
+        assert_eq!(spec.job_kind, "gpu.download");
+        assert_eq!(spec.abi_version, 1);
+        assert_eq!(spec.estimated_bytes, 44_000_000);
+        assert!(spec.validate().is_ok());
+        let t = tempfile::tempdir().unwrap();
+        assert_eq!(
+            spec.binary_path(t.path()),
+            footnote_search::device::gpu_module_path(t.path())
+        );
+        assert_eq!(
+            test_spec("1.0.0").binary_path(t.path()),
+            t.path()
+                .join("plugins")
+                .join("test-plugin")
+                .join("test-plugin.bin")
+        );
+        for bad in ["", "../x", "a/b", "a\\b", "A", ".hidden", "a..b", "a b"] {
+            assert!(!safe_name(bad), "{bad:?}");
+        }
+        assert!(find("../gpu").is_err());
+        assert!(find("nope").is_err());
+        assert!(find(GPU_VULKAN).is_ok());
+    }
+
+    #[test]
+    fn without_consent_only_the_offer_is_returned_and_nothing_is_fetched() {
+        let f = Fixture::new();
+        let spec = test_spec("0.17.0");
+        let server = release(b"bytes", None, signed(&f.pkcs8, b"bytes", "0.17.0"));
+        let out = f.install(&spec, &server, false).unwrap();
+        assert_eq!(out["needs_consent"], true);
+        assert_eq!(out["installed"], false);
+        for key in [
+            "id",
+            "name",
+            "purpose",
+            "reason",
+            "size_bytes",
+            "source",
+            "verification",
+            "version",
+            "abi_version",
+        ] {
+            assert!(!out["plugin"][key].is_null(), "offer lacks {key}: {out}");
+        }
+        assert_eq!(
+            out["plugin"]["command"],
+            "footnote plugins install test-plugin --yes"
+        );
+        assert!(server.hits().is_empty(), "{:?}", server.hits());
+        assert!(nothing_placed(&f.state(), &spec));
+    }
+
+    #[test]
+    fn policy_forbids_pre_approves_and_fails_closed() {
+        let f = Fixture::new();
+        let spec = test_spec("0.17.0");
+        let server = release(b"bytes", None, signed(&f.pkcs8, b"bytes", "0.17.0"));
+        let write = |text: &str| std::fs::write(f.policy(), text).unwrap();
+
+        write(
+            r#"{"plugins": {"*": {"action": "forbid", "reason": "managed machines prohibit side downloads"}}}"#,
+        );
+        let err = f.install(&spec, &server, true).unwrap_err();
+        assert!(format!("{err:#}").contains("managed machines"), "{err:#}");
+        assert!(server.hits().is_empty());
+
+        // An exact rule wins over the wildcard: pre-approved installs without --yes.
+        write(
+            r#"{"plugins": {"*": {"action": "forbid"}, "test-plugin": {"action": "pre_approve", "reason": "approved"}}}"#,
+        );
+        let out = f.install(&spec, &server, false).unwrap();
+        assert_eq!(out["installed"], true, "{out}");
+        assert_eq!(out["pre_approved"], true);
+        assert!(verify_readonly(&f.state(), &spec, Some(f.policy())).is_ok());
+
+        // Forbidden afterwards: verify and load refuse.
+        write(r#"{"plugins": {"test-plugin": {"action": "forbid", "reason": "revoked by IT"}}}"#);
+        let err = verify_spec(&f.state(), &spec, Some(f.policy())).unwrap_err();
+        assert!(format!("{err:#}").contains("revoked by IT"), "{err:#}");
+        assert!(verify_readonly(&f.state(), &spec, Some(f.policy())).is_err());
+
+        // A malformed policy refuses everything.
+        for bad in [
+            "{broken",
+            r#"{"plugins": {"test-plugin": {"action": "maybe"}}}"#,
+        ] {
+            write(bad);
+            assert!(f.install(&spec, &server, true).is_err(), "{bad}");
+            assert!(
+                verify_spec(&f.state(), &spec, Some(f.policy())).is_err(),
+                "{bad}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_plugin_installs_verifies_loads_upgrades_and_uninstalls() {
+        let f = Fixture::new();
+        let state = f.state();
+        let v17 = test_spec("0.17.0");
+        let old = b"plugin bytes for 0.17.0";
+        let server = release(old, None, signed(&f.pkcs8, old, "0.17.0"));
+        let out = f.install(&v17, &server, true).unwrap();
+        assert_eq!(out["result"]["signature_key_id"], id_of(&f.public));
+        assert_eq!(out["plugin"]["verified"], true);
+        let bin = v17.binary_path(&state);
+        assert_eq!(std::fs::read(&bin).unwrap(), old);
+        assert_eq!(
+            footnote_search::device::recorded_gpu_module_hash(&bin).as_deref(),
+            Some(footnote_core::hash(old).as_str())
+        );
+        assert!(!bin.with_extension("bin.part").exists());
+        let receipt = read_receipt(&state, "test-plugin").unwrap().unwrap();
+        assert_eq!(
+            (receipt.version.as_str(), receipt.abi_version),
+            ("0.17.0", ABI_VERSION)
+        );
+        assert_eq!(receipt.size_bytes, old.len() as u64);
+        assert!(receipt.source.ends_with("/bin"), "{}", receipt.source);
+        let jobs = footnote_core::jobs::list(&state).unwrap();
+        assert!(
+            jobs["jobs"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|j| j["kind"] == "plugin.download" && j["state"] == "done")
+        );
+
+        // Verify refreshes the time of the last check; load returns the path.
+        let mut stale = receipt.clone();
+        stale.verified_at = 0;
+        write_receipt(&state, &stale).unwrap();
+        assert!(
+            verify_spec(&state, &v17, Some(f.policy()))
+                .unwrap()
+                .verified_at
+                > 0
+        );
+        // The read-only check returns the receipt and writes nothing.
+        let before = std::fs::read(receipt_path(&state, v17.id)).unwrap();
+        assert_eq!(
+            verify_readonly(&state, &v17, Some(f.policy()))
+                .unwrap()
+                .path,
+            bin
+        );
+        assert_eq!(std::fs::read(receipt_path(&state, v17.id)).unwrap(), before);
+
+        // The engine moves to 0.18.0: the installed plugin no longer loads, and upgrade brings it along.
+        let v18 = test_spec("0.18.0");
+        let err = verify_readonly(&state, &v18, Some(f.policy())).unwrap_err();
+        assert!(format!("{err:#}").contains("engine version"), "{err:#}");
+        let new = b"plugin bytes for 0.18.0";
+        let server18 = release(new, None, signed(&f.pkcs8, new, "0.18.0"));
+        let ctx = f.ctx();
+        let url18 = format!("{}/release", server18.base);
+        let pending = upgrade_installed_with(
+            &state,
+            std::slice::from_ref(&v18),
+            false,
+            Some(f.policy()),
+            |_| unreachable!(),
+        );
+        assert_eq!(pending["pending"][0]["id"], "test-plugin", "{pending}");
+        assert!(server18.hits().is_empty());
+        let up = upgrade_installed_with(
+            &state,
+            std::slice::from_ref(&v18),
+            true,
+            Some(f.policy()),
+            |s| install_spec(&state, s, None, None, &url18, &ctx),
+        );
+        assert_eq!(up["upgraded"][0]["id"], "test-plugin", "{up}");
+        assert_eq!(std::fs::read(&bin).unwrap(), new);
+        assert!(verify_readonly(&state, &v18, Some(f.policy())).is_ok());
+
+        // A failed upgrade (bad signature) keeps the installed plugin working.
+        let v19 = test_spec("0.19.0");
+        let server19 = release(b"0.19 bytes", None, signed(&f.pkcs8, b"other", "0.19.0"));
+        let url19 = format!("{}/release", server19.base);
+        let failed = upgrade_installed_with(&state, &[v19], true, Some(f.policy()), |s| {
+            install_spec(&state, s, None, None, &url19, &ctx)
+        });
+        assert!(
+            failed["failed"][0]["error"]
+                .as_str()
+                .unwrap()
+                .contains("signature"),
+            "{failed}"
+        );
+        assert_eq!(std::fs::read(&bin).unwrap(), new);
+        assert!(verify_readonly(&state, &v18, Some(f.policy())).is_ok());
+
+        // A plugin that is not installed is never installed by an upgrade.
+        let other = PluginSpec {
+            id: "other-plugin",
+            ..test_spec("0.18.0")
+        };
+        let none = upgrade_installed_with(
+            &state,
+            std::slice::from_ref(&other),
+            true,
+            Some(f.policy()),
+            |_| unreachable!(),
+        );
+        assert_eq!(
+            none,
+            json!({"upgraded": [], "pending": [], "failed": [], "up_to_date": []})
+        );
+
+        let out = remove_spec(&state, &v18).unwrap();
+        assert_eq!(out["removed"], true);
+        assert!(nothing_placed(&state, &v18));
+        assert!(!plugin_dir(&state, "test-plugin").exists());
+    }
+
+    #[test]
+    fn offline_install_needs_a_valid_signature_and_makes_no_request() {
+        let f = Fixture::new();
+        let state = f.state();
+        let spec = test_spec(env!("CARGO_PKG_VERSION"));
+        let bytes = b"offline plugin bytes";
+        let file = f.dir.path().join("download").join("test-plugin.bin");
+        std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+        std::fs::write(&file, bytes).unwrap();
+        let ctx = f.ctx();
+        let offline = |sig: Option<&Path>| install_file(&state, &spec, &file, sig, &ctx);
+
+        let err = offline(None).unwrap_err();
+        assert!(format!("{err:#}").contains("no signature"), "{err:#}");
+        let elsewhere = f.dir.path().join("elsewhere.sig");
+        assert!(
+            offline(Some(&elsewhere)).is_err(),
+            "a named signature must exist"
+        );
+        let (other, _) = keypair();
+        std::fs::write(&elsewhere, signed(&other, bytes, &spec.version)).unwrap();
+        let err = offline(Some(&elsewhere)).unwrap_err();
+        assert!(format!("{err:#}").contains("signature"), "{err:#}");
+        assert!(nothing_placed(&state, &spec));
+
+        std::fs::write(&elsewhere, signed(&f.pkcs8, bytes, &spec.version)).unwrap();
+        let done = offline(Some(&elsewhere)).unwrap();
+        assert_eq!(
+            done.signature_key_id.as_deref(),
+            Some(id_of(&f.public).as_str())
+        );
+        assert!(done.source.starts_with("file:"));
+        assert!(verify_spec(&state, &spec, Some(f.policy())).is_ok());
+        assert!(remove_files(&state, &spec, false));
+
+        // The signature beside the file is found on its own.
+        std::fs::write(sibling_sig(&file), signed(&f.pkcs8, bytes, &spec.version)).unwrap();
+        assert!(offline(None).is_ok());
+        assert!(verify_readonly(&state, &spec, Some(f.policy())).is_ok());
+    }
+
+    #[test]
+    fn a_pinned_sha256_wins_over_the_release() {
+        let f = Fixture::new();
+        let bytes = b"pinned plugin bytes";
+        let mut spec = test_spec("0.17.0");
+        spec.pinned_sha256 = Some(ZEROS);
+        // The release's checksum and signature agree with each other, but not with the engine.
+        let server = release(bytes, None, signed(&f.pkcs8, bytes, "0.17.0"));
+        let err = f.install(&spec, &server, true).unwrap_err();
+        assert!(format!("{err:#}").contains("pinned"), "{err:#}");
+        assert!(
+            !server.hits().contains(&"/bin".to_string()),
+            "the file was downloaded"
+        );
+        assert!(nothing_placed(&f.state(), &spec));
+
+        // Offline, a wrong pinned hash is refused even with a valid signature, and a right one needs none.
+        let file = f.dir.path().join("test-plugin.bin");
+        std::fs::write(&file, bytes).unwrap();
+        std::fs::write(sibling_sig(&file), signed(&f.pkcs8, bytes, "0.17.0")).unwrap();
+        let err = install_file(&f.state(), &spec, &file, None, &f.ctx()).unwrap_err();
+        assert!(format!("{err:#}").contains("pinned"), "{err:#}");
+        std::fs::remove_file(sibling_sig(&file)).unwrap();
+        let sum: &'static str = footnote_core::hash(bytes).leak();
+        spec.pinned_sha256 = Some(sum);
+        let done = install_file(&f.state(), &spec, &file, None, &f.ctx()).unwrap();
+        assert_eq!(done.signature_key_id, None);
+        assert!(verify_spec(&f.state(), &spec, Some(f.policy())).is_ok());
+    }
+
+    #[test]
+    fn tampering_wrong_abi_and_a_held_lock_are_refused() {
+        let f = Fixture::new();
+        let state = f.state();
+        let spec = test_spec("0.17.0");
+        let bytes = b"genuine plugin bytes";
+        // A wrong signature is refused before the file is fetched.
+        let bad = release(bytes, None, signed(&f.pkcs8, b"something else", "0.17.0"));
+        let err = f.install(&spec, &bad, true).unwrap_err();
+        assert!(format!("{err:#}").contains("signature"), "{err:#}");
+        assert!(!bad.hits().contains(&"/bin".to_string()));
+        // A file that does not match the signed checksum is not kept.
+        let swapped = release(
+            b"swapped bytes",
+            Some(&footnote_core::hash(bytes)),
+            signed(&f.pkcs8, bytes, "0.17.0"),
+        );
+        let err = f.install(&spec, &swapped, true).unwrap_err();
+        assert!(format!("{err:#}").contains("SHA-256"), "{err:#}");
+        assert!(nothing_placed(&state, &spec));
+
+        let good = release(bytes, None, signed(&f.pkcs8, bytes, "0.17.0"));
+        f.install(&spec, &good, true).unwrap();
+        let pol = || Some(f.policy());
+
+        // Another ABI in the receipt.
+        let mut receipt = read_receipt(&state, spec.id).unwrap().unwrap();
+        receipt.abi_version = ABI_VERSION + 1;
+        write_receipt(&state, &receipt).unwrap();
+        for err in [
+            verify_spec(&state, &spec, pol()).unwrap_err(),
+            verify_readonly(&state, &spec, pol()).unwrap_err(),
+        ] {
+            assert!(format!("{err:#}").contains("ABI version"), "{err:#}");
+        }
+        let listed = list_with(&state, std::slice::from_ref(&spec), pol());
+        assert_eq!(listed["plugins"][0]["abi_mismatch"], true);
+        assert_eq!(listed["plugins"][0]["needs_upgrade"], true);
+        assert_eq!(listed["plugins"][0]["verified"], false);
+        receipt.abi_version = ABI_VERSION;
+        write_receipt(&state, &receipt).unwrap();
+
+        // A file changed on disk.
+        std::fs::write(spec.binary_path(&state), b"corrupted").unwrap();
+        let err = verify_readonly(&state, &spec, pol()).unwrap_err();
+        assert!(format!("{err:#}").contains("SHA-256"), "{err:#}");
+
+        // A change while another holds the lock.
+        let held = change_lock(&state, &spec).unwrap();
+        let err = f.install(&spec, &good, true).unwrap_err();
+        assert!(format!("{err:#}").contains("in progress"), "{err:#}");
+        drop(held);
+        // The retry replaces the corrupted file.
+        f.install(&spec, &good, true).unwrap();
+        assert!(verify_readonly(&state, &spec, pol()).is_ok());
+    }
+
+    #[test]
+    fn listing_shows_available_and_installed_plugins() {
+        let f = Fixture::new();
+        let spec = test_spec("0.17.0");
+        let listed = list_with(&f.state(), std::slice::from_ref(&spec), Some(f.policy()));
+        let row = &listed["plugins"][0];
+        assert_eq!(row["installed"], false);
+        assert_eq!(row["policy"]["action"], "allow");
+        assert_eq!(row["source"], spec.release_page());
+        assert_eq!(listed["abi_version"], ABI_VERSION);
+        assert_eq!(status_summary(&f.state()), json!([]));
+        assert!(refresh_note(&f.state(), "99.0.0").is_null());
+    }
+
+    #[test]
+    fn a_release_not_served_over_https_is_refused_before_any_download() {
+        let f = Fixture::new();
+        let spec = test_spec("0.17.0");
+        for url in [
+            "http://example.com/api/v4/projects/x/releases/v0.17.0",
+            "file:///C:/Windows/System32/drivers/etc/hosts",
+            "file:///etc/passwd",
+        ] {
+            let err = install_release(&f.state(), &spec, url, &f.ctx()).unwrap_err();
+            assert!(format!("{err:#}").contains("HTTPS only"), "{url}: {err:#}");
+            assert!(nothing_placed(&f.state(), &spec), "{url}");
+        }
+    }
+
+    #[test]
+    fn a_receipt_for_another_platform_is_refused() {
+        let f = Fixture::new();
+        let state = f.state();
+        let spec = test_spec("0.17.0");
+        let bytes = b"platform plugin bytes";
+        let server = release(bytes, None, signed(&f.pkcs8, bytes, "0.17.0"));
+        f.install(&spec, &server, true).unwrap();
+        let mut receipt = read_receipt(&state, spec.id).unwrap().unwrap();
+        receipt.platform = "plan9-mips".into();
+        write_receipt(&state, &receipt).unwrap();
+        for err in [
+            verify_readonly(&state, &spec, Some(f.policy())).unwrap_err(),
+            verify_spec(&state, &spec, Some(f.policy())).unwrap_err(),
+        ] {
+            assert!(format!("{err:#}").contains("platform mismatch"), "{err:#}");
+        }
+    }
+
+    #[test]
+    fn upgrading_the_gpu_add_on_keeps_gpu_embedding_off() {
+        let f = Fixture::new();
+        let state = f.state();
+        let ctx = f.ctx();
+        let sign = |bytes: &[u8], version: &str| {
+            sign_detached(&f.pkcs8, GPU_ASSET, version, &footnote_core::hash(bytes)).unwrap()
+        };
+        let old = b"gpu module for 0.17.0";
+        let v17 = gpu_spec("0.17.0");
+        let server17 = release_named(GPU_ASSET, old, None, sign(old, "0.17.0"));
+        install_release(&state, &v17, &format!("{}/release", server17.base), &ctx).unwrap();
+        // GPU embedding turned off by the user (or pending a restart) while the add-on stays installed.
+        footnote_core::config::set_value(&state, "library", "embed_gpu", json!(false)).unwrap();
+
+        let new = b"gpu module for 0.18.0";
+        let v18 = gpu_spec("0.18.0");
+        let server18 = release_named(GPU_ASSET, new, None, sign(new, "0.18.0"));
+        let url18 = format!("{}/release", server18.base);
+        let not_installed = test_spec("0.18.0");
+        let up = upgrade_installed_with(
+            &state,
+            &[v18.clone(), not_installed.clone()],
+            true,
+            Some(f.policy()),
+            |s| upgrade_spec(&state, s, &url18, &ctx),
+        );
+        assert_eq!(up["upgraded"][0]["id"], GPU_VULKAN, "{up}");
+        assert_eq!(up["upgraded"].as_array().unwrap().len(), 1, "{up}");
+        assert_eq!(up["failed"], json!([]), "{up}");
+        let bin = v18.binary_path(&state);
+        assert_eq!(std::fs::read(&bin).unwrap(), new);
+        assert_eq!(
+            footnote_search::device::recorded_gpu_module_hash(&bin).as_deref(),
+            Some(footnote_core::hash(new).as_str())
+        );
+        let receipt = read_receipt(&state, GPU_VULKAN).unwrap().unwrap();
+        assert_eq!(receipt.version, "0.18.0");
+        assert!(verify_readonly(&state, &v18, Some(f.policy())).is_ok());
+        let library = footnote_core::config::product_settings(&state, "library").unwrap();
+        assert_eq!(library["embed_gpu"], json!(false), "{library}");
+        assert!(nothing_placed(&state, &not_installed));
+    }
+
+    #[test]
+    fn the_consent_names_the_release_keys_and_the_checks_before_each_load() {
+        let text = test_spec("0.17.0").verification();
+        assert!(text.contains("before the file is placed"), "{text}");
+        assert!(text.contains("before each load"), "{text}");
+        for key in crate::signing::runtime_pinned_keys() {
+            let id = crate::signing::key_id(&crate::signing::unhex(&key).unwrap());
+            assert!(text.contains(&id), "{text}");
+        }
+    }
+}

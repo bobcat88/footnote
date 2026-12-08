@@ -516,6 +516,96 @@ fn policy_at(path: Option<PathBuf>) -> Result<Map<String, Value>> {
     policy_at_arc(path).map(|m| (*m).clone())
 }
 
+/// What a company policy says about one engine plugin (#388).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PluginPolicyAction {
+    /// The plugin may not be installed, verified or loaded.
+    Forbid,
+    /// The plugin may be installed with the user's consent (the default without a rule).
+    Allow,
+    /// The organisation has consented: the plugin installs without asking the user.
+    PreApprove,
+}
+
+impl PluginPolicyAction {
+    /// The name used in `policy.json` and in JSON output.
+    #[must_use]
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Forbid => "forbid",
+            Self::Allow => "allow",
+            Self::PreApprove => "pre_approve",
+        }
+    }
+}
+
+/// A `plugins` rule from the company policy: the action and the reason shown to the user.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PluginPolicyRule {
+    pub action: PluginPolicyAction,
+    pub reason: Option<String>,
+}
+
+/// The policy rule for plugin `id`: an exact rule wins over the `"*"` rule; no rule (or no policy file) is `None`. An
+/// unreadable or malformed policy is an error, as in `policy`.
+pub fn plugin_policy(id: &str) -> Result<Option<PluginPolicyRule>> {
+    plugin_policy_at(policy_path(), id)
+}
+
+/// `plugin_policy` against the policy file at `path`.
+pub fn plugin_policy_at(path: Option<PathBuf>, id: &str) -> Result<Option<PluginPolicyRule>> {
+    let path = path.context("cannot determine system company policy path")?;
+    if !file_stamp(&path)?.exists {
+        return Ok(None);
+    }
+    crate::no_links(&path)?;
+    let v: Value = serde_json::from_slice(&crate::bounded_read_checked(&path)?)
+        .with_context(|| format!("company policy {}", path.display()))?;
+    let Some(root) = v.as_object() else {
+        bail!("company policy {}: expected a JSON object", path.display());
+    };
+    let mut rules = plugin_rules(root, &path)?;
+    Ok(rules.remove(id).or_else(|| rules.remove("*")))
+}
+
+/// The `plugins` section of a policy, checked: every entry is `{"action": "forbid"|"allow"|"pre_approve", "reason"?: string}`.
+fn plugin_rules(
+    root: &Map<String, Value>,
+    path: &Path,
+) -> Result<HashMap<String, PluginPolicyRule>> {
+    let Some(section) = root.get("plugins") else {
+        return Ok(HashMap::new());
+    };
+    let Some(section) = section.as_object() else {
+        bail!(
+            "company policy {}: expected a \"plugins\" JSON object",
+            path.display()
+        );
+    };
+    let mut rules = HashMap::new();
+    for (id, entry) in section {
+        let action = match entry.get("action").and_then(Value::as_str) {
+            Some("forbid") => PluginPolicyAction::Forbid,
+            Some("allow") => PluginPolicyAction::Allow,
+            Some("pre_approve") => PluginPolicyAction::PreApprove,
+            _ => bail!(
+                "company policy {}: plugin \"{id}\" must be an object with \"action\" set to \"forbid\", \"allow\" or \"pre_approve\"",
+                path.display()
+            ),
+        };
+        let reason = match entry.get("reason") {
+            None | Some(Value::Null) => None,
+            Some(Value::String(s)) => Some(s.clone()),
+            Some(_) => bail!(
+                "company policy {}: plugin \"{id}\" has a \"reason\" that is not a string",
+                path.display()
+            ),
+        };
+        rules.insert(id.clone(), PluginPolicyRule { action, reason });
+    }
+    Ok(rules)
+}
+
 fn policy_at_arc(path: Option<PathBuf>) -> Result<std::sync::Arc<Map<String, Value>>> {
     let path = path.context("cannot determine system company policy path")?;
     let stamp = file_stamp(&path)?;
@@ -538,7 +628,9 @@ fn policy_at_arc(path: Option<PathBuf>) -> Result<std::sync::Arc<Map<String, Val
         let Some(root) = v.as_object() else {
             bail!("company policy {}: expected a JSON object", path.display());
         };
-        if root.is_empty() {
+        // A malformed `plugins` section fails the whole policy closed, like a malformed option.
+        plugin_rules(root, &path)?;
+        if root.is_empty() || (root.len() == 1 && root.contains_key("plugins")) {
             Map::new()
         } else {
             let Some(opts) = root.get("options").and_then(Value::as_object) else {
@@ -1184,6 +1276,66 @@ mod tests {
         let parsed = super::policy_at(Some(policy_path)).unwrap();
         assert_eq!(parsed["memory.metrics"]["value"], false);
         assert_eq!(parsed["memory.metrics"]["reason"], "managed");
+    }
+
+    #[test]
+    fn plugin_policy_exact_rule_overrides_wildcard_and_fails_closed() {
+        use super::{PluginPolicyAction, plugin_policy_at};
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("policy.json");
+        assert_eq!(
+            plugin_policy_at(Some(path.clone()), "gpu-vulkan").unwrap(),
+            None
+        );
+        assert!(plugin_policy_at(None, "gpu-vulkan").is_err());
+
+        std::fs::write(
+            &path,
+            r#"{"options": {"memory.metrics": {"value": false}}, "plugins": {
+                "*": {"action": "forbid", "reason": "managed machines prohibit side downloads"},
+                "gpu-vulkan": {"action": "pre_approve", "reason": "approved GPU backend"}}}"#,
+        )
+        .unwrap();
+        let exact = plugin_policy_at(Some(path.clone()), "gpu-vulkan")
+            .unwrap()
+            .unwrap();
+        assert_eq!(exact.action, PluginPolicyAction::PreApprove);
+        assert_eq!(exact.reason.as_deref(), Some("approved GPU backend"));
+        let wild = plugin_policy_at(Some(path.clone()), "cpp-grammar")
+            .unwrap()
+            .unwrap();
+        assert_eq!(wild.action, PluginPolicyAction::Forbid);
+        // The options keep working beside a plugins section.
+        assert_eq!(
+            super::policy_at(Some(path.clone())).unwrap()["memory.metrics"]["value"],
+            false
+        );
+
+        // A plugins-only policy forces no option.
+        std::fs::write(&path, r#"{"plugins": {"x": {"action": "allow"}}}"#).unwrap();
+        assert!(super::policy_at(Some(path.clone())).unwrap().is_empty());
+        let allow = plugin_policy_at(Some(path.clone()), "x").unwrap().unwrap();
+        assert_eq!(
+            (allow.action, allow.reason),
+            (PluginPolicyAction::Allow, None)
+        );
+        assert_eq!(plugin_policy_at(Some(path.clone()), "y").unwrap(), None);
+
+        for bad in [
+            "{not json",
+            r#"{"plugins": []}"#,
+            r#"{"plugins": {"x": "forbid"}}"#,
+            r#"{"plugins": {"x": {}}}"#,
+            r#"{"plugins": {"x": {"action": "block"}}}"#,
+            r#"{"plugins": {"x": {"action": "allow", "reason": 3}}}"#,
+            r#"{"options": {}, "plugins": {"*": {"action": null}}}"#,
+        ] {
+            std::fs::write(&path, bad).unwrap();
+            assert!(plugin_policy_at(Some(path.clone()), "x").is_err(), "{bad}");
+            if bad != "{not json" {
+                assert!(super::policy_at(Some(path.clone())).is_err(), "{bad}");
+            }
+        }
     }
 
     #[test]

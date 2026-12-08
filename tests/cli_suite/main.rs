@@ -23,6 +23,7 @@ mod metrics;
 mod models;
 mod pack;
 mod per_source;
+mod plugins;
 mod records;
 mod run;
 mod run_search;

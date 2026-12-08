@@ -503,11 +503,19 @@ sign:release:
         --file "installer/out/$SETUP" --file gpu/ggml-vulkan.dll
       python3 scripts/sign_release.py --verify --pubkey "$RELEASE_PUBLIC_KEY" --version "$VERSION" \
         --file "installer/out/$SETUP" --file gpu/ggml-vulkan.dll
+      # The plugin manifest (#388): sizes and SHA-256 of the plugin files this build produced, signed like them.
+      python3 scripts/plugins_manifest.py --version "$VERSION" --out plugins-manifest.json \
+        --plugin gpu-vulkan:windows-x64:gpu/ggml-vulkan.dll
+      python3 scripts/sign_release.py --key-env RELEASE_SIGNING_KEY --version "$VERSION" --file plugins-manifest.json
+      python3 scripts/sign_release.py --verify --pubkey "$RELEASE_PUBLIC_KEY" --version "$VERSION" \
+        --file plugins-manifest.json
   artifacts:
     expire_in: 1 week
     paths:
       - installer/out/*.sig
       - gpu/*.sig
+      - plugins-manifest.json
+      - plugins-manifest.json.sig
 
 # --- Release: the user wiki, verified before the release ----------------------------------------------------------------------
 
@@ -556,13 +564,15 @@ publish:
       test -f "installer/out/$SETUP" || { echo "no installer/out/$SETUP"; exit 1; }
       # The engine refuses an update or GPU module without its signature (#560): never publish one without.
       test -f "installer/out/$SETUP.sig" -a -f gpu/ggml-vulkan.dll.sig || { echo "sign:release left no $SETUP.sig or ggml-vulkan.dll.sig"; exit 1; }
+      test -f plugins-manifest.json -a -f plugins-manifest.json.sig || { echo "sign:release left no signed plugins-manifest.json"; exit 1; }
 
       # Every file of the release: dist's (without its per-job manifests), the merged manifest, the installer, the GPU module.
       mkdir release
       find target/distrib -maxdepth 1 -type f ! -name '*dist-manifest.json' -exec cp {} release/ \;
       cp dist-manifest.json release/dist-manifest.json
       cp "installer/out/$SETUP" "installer/out/$SETUP.sha256" "installer/out/$SETUP.sig" \
-        gpu/ggml-vulkan.dll gpu/ggml-vulkan.dll.sha256 gpu/ggml-vulkan.dll.sig release/
+        gpu/ggml-vulkan.dll gpu/ggml-vulkan.dll.sha256 gpu/ggml-vulkan.dll.sig \
+        plugins-manifest.json plugins-manifest.json.sig release/
       # sha256.sum covers the installer and the GPU module too (installer/README.md tells users to check against it).
       (cd release && sha256sum "$SETUP" ggml-vulkan.dll | sed 's/  / */' >> sha256.sum)
       ls -l release
@@ -578,7 +588,7 @@ publish:
       : > links.jsonl
       for f in release/*; do
         name="$(basename "$f")"
-        case "$name" in *.sha256|*.sig|sha256.sum|dist-manifest.json) kind=other ;; *) kind=package ;; esac
+        case "$name" in *.sha256|*.sig|sha256.sum|dist-manifest.json|plugins-manifest.json) kind=other ;; *) kind=package ;; esac
         echo "upload $name"
         curl --fail-with-body -sS --retry 3 --header "JOB-TOKEN: ${CI_JOB_TOKEN}" --upload-file "$f" "${PKG}/${name}" > /dev/null
         jq -cn --arg name "$name" --arg url "${PKG}/${name}" --arg path "/${name}" --arg type "$kind" \

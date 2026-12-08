@@ -68,8 +68,11 @@ pub fn update(from: &Path) -> Result<Value> {
     for old in replaced(&exe)?.into_iter().skip(1) {
         let _ = std::fs::remove_file(old);
     }
+    let plugins_refresh = crate::state::state_dir().map_or(Value::Null, |state| {
+        crate::plugins::refresh_note(&state, version.trim_start_matches("footnote "))
+    });
     Ok(
-        json!({"updated": exe, "version": version, "previous": keep, "warning": warning, "note": "`footnote rollback` puts the previous binary back; data in the state folder is not touched"}),
+        json!({"updated": exe, "version": version, "previous": keep, "warning": warning, "plugins_refresh": plugins_refresh, "note": "`footnote rollback` puts the previous binary back; data in the state folder is not touched"}),
     )
 }
 
@@ -272,13 +275,21 @@ pub fn check() -> Result<Value> {
 /// release's `.sha256` file and its `.sig` signature by a pinned release key (#560). Nothing runs here; the launcher starts
 /// the installer and closes itself.
 pub fn download() -> Result<Value> {
-    download_with(
-        &crate::state::state_dir()?,
+    let state = crate::state::state_dir()?;
+    let mut out = download_with(
+        &state,
         LATEST,
         &installed(),
         crate::signing::PINNED_RELEASE_KEYS,
         crate::signing::REVOKED_RELEASE_KEY_IDS,
-    )
+    )?;
+    // Installed plugins follow the engine: say which ones the new version will refresh (#388).
+    if out["up_to_date"] != true
+        && let Some(version) = out["version"].as_str()
+    {
+        out["plugins_refresh"] = crate::plugins::refresh_note(&state, version);
+    }
+    Ok(out)
 }
 
 /// The link named `name` among the release's assets, and where to fetch it.
