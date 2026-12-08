@@ -1,5 +1,7 @@
 import { cloneElement, isValidElement, useCallback, useEffect, useId, useLayoutEffect, useRef, useState } from "react";
 import { Check, ChevronDown, CircleAlert, X } from "lucide-react";
+import { footnote } from "./data.js";
+import { clip } from "./format.js";
 
 // The launcher's shared controls (DESIGN.md section 11, glass rework 22 Nov 2026). Each one follows a recipe from the
 // design bank (`protos/css.html`): popover with entry and exit, sliding-indicator tabs, spring switch, anchored tooltip,
@@ -249,14 +251,34 @@ export function PathPill({ path, keep = 1, onOpen, missing }) {
   );
 }
 
-/** Cut text to `max` characters on a word, with an ellipsis. */
-export const clip = (text, max) => {
-  const s = String(text ?? "");
-  if (s.length <= max) return s;
-  const cut = s.slice(0, max);
-  const space = cut.lastIndexOf(" ");
-  return `${(space > max * 0.6 ? cut.slice(0, space) : cut).replace(/[\s,.;:–-]+$/, "")}…`;
-};
+export { clip };
+
+/** Reads one engine command: `{ loading }`, then `{ data }` or `{ error }`. Falsy `args` reads nothing and gives `{}`;
+ * a new `round` reads again. */
+export function useRead(args, round = 0) {
+  const [state, setState] = useState(() => (args ? { loading: true } : {}));
+  const key = args?.join(" ");
+  useEffect(() => {
+    if (!args) {
+      setState((prev) => (Object.keys(prev).length === 0 ? prev : {}));
+      return;
+    }
+    let live = true;
+    setState({ loading: true });
+    footnote(...args).then(
+      (data) => live && setState({ data }),
+      (error) => live && setState({ error: String(error) }),
+    );
+    return () => { live = false; };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [key, round]);
+  return state;
+}
+
+/** An engine read that failed, with the missing-engine case in plain words. */
+export function Failed({ error }) {
+  return <p className="empty warn" role="alert">{error === "ENGINE_MISSING" ? "The Footnote engine was not found." : error}</p>;
+}
 
 /** The scroll container with a tick rail in place of the scrollbar (T3 Code's rail): the more content is off screen, the
  * more ticks; the ticks in view are lit. Clicking or dragging the rail scrolls. Wheel, keys and touch scroll natively. */

@@ -1,6 +1,6 @@
-import { Suspense, lazy, useEffect, useState } from "react";
-import { compactNum, footnote, num } from "./data.js";
-import { Select, Tabs, Tip } from "./ui.jsx";
+import { Suspense, lazy, useState } from "react";
+import { compactNum, num } from "./data.js";
+import { Failed, Select, Tabs, Tip, useRead } from "./ui.jsx";
 import { Boxes, ChevronLeft, ChevronRight, FileCode2, FolderGit2, GitFork, Waypoints } from "lucide-react";
 
 const CodeMap = lazy(() => import("./CodeMap.jsx"));
@@ -118,23 +118,6 @@ function GraphCard({ p, i, open }) {
 }
 
 const clipErr = (e) => (e === "ENGINE_MISSING" ? "Engine not found" : String(e).slice(0, 80));
-
-function useRead(args) {
-  const [state, setState] = useState({});
-  const key = args?.join(" ");
-  useEffect(() => {
-    if (!args) return;
-    let live = true;
-    setState({ loading: true });
-    footnote(...args).then(
-      (data) => live && setState({ data }),
-      (error) => live && setState({ error: String(error) }),
-    );
-    return () => { live = false; };
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [key]);
-  return state;
-}
 
 // What the project calls out to, grouped by kind (DESIGN.md section 11, blueprint map of 17 Nov 2026). `server` and `mcp`
 // packages mean the project is called in, so they sit on the "calls in" side.
@@ -361,8 +344,4 @@ function Ego({ s }) {
       )}
     </figure>
   );
-}
-
-function Failed({ error }) {
-  return <p className="empty warn" role="alert">{error === "ENGINE_MISSING" ? "The Footnote engine was not found." : error}</p>;
 }
