@@ -5,7 +5,7 @@
 //! each one spreads through its callers, whether a test reaches it, and a low / medium / high level from one rule.
 //! The `PreToolUse` hook and `footnote code impact` both render [`SymbolImpact::line`], so the two always agree.
 
-use anyhow::{Context, Result};
+use anyhow::Result;
 use rusqlite::{Connection, OptionalExtension};
 use serde_json::{Value, json};
 use std::collections::{BTreeSet, HashMap, HashSet};
@@ -228,15 +228,6 @@ struct Def {
     end_line: i64,
 }
 
-fn open(db: &Path) -> Result<Connection> {
-    Connection::open_with_flags(db, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY).with_context(|| {
-        format!(
-            "no code graph at {}; run `footnote code-index` first",
-            db.display()
-        )
-    })
-}
-
 /// Whether a definition is public or exported, from its signature or its first source line. Rust: `pub` (a restricted
 /// `pub(crate)` stays inside the crate); TypeScript and JavaScript: `export`; Python: no leading `_`; Go: a capital
 /// letter; Java, Kotlin and C#: `public`. Other languages: not public.
@@ -348,7 +339,7 @@ fn by_radius(a: &SymbolImpact, b: &SymbolImpact) -> std::cmp::Ordering {
 /// as in `impact --diff`), each summarized with its callers up to [`EDIT_IMPACT_DEPTH`] levels. A site whose current
 /// text no longer matches the indexed file is reported in `unmapped`, since its line numbers cannot be trusted.
 pub fn edit_impact(db: &Path, sites: &[EditSite<'_>]) -> Result<EditImpact> {
-    let c = open(db)?;
+    let c = crate::open_reader(db)?;
     edit_impact_in(&c, sites)
 }
 
@@ -427,7 +418,7 @@ pub fn edit_impact_in(c: &Connection, sites: &[EditSite<'_>]) -> Result<EditImpa
 /// The impact summary of every definition named `name` (at most 10, as `impact` finds them), for `footnote code impact`.
 /// `root` is the project folder, read for a definition's first line when the signature does not show its visibility.
 pub fn symbol_impacts(db: &Path, root: Option<&Path>, name: &str) -> Result<Vec<SymbolImpact>> {
-    let c = open(db)?;
+    let c = crate::open_reader(db)?;
     let defs: Vec<Def> = c
         .prepare(
             "SELECT s.id, s.file_id, s.name, s.kind, s.signature, s.scip, f.path, s.line, s.end_line
