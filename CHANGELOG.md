@@ -11,6 +11,10 @@ section is also its GitHub release notes.
 
 - **Plugins screen in the launcher (#388)**: a new Setup screen lists the engine's optional plugins with their status (verified, not installed, update needed, ABI mismatch, blocked or pre-approved by company policy), size, version, ABI, HTTPS source, install path and last verification. Install first shows the engine's own offer (`footnote plugins install <id>`, no download) with the reason, size, source, Ed25519 key id and SHA-256 checks, and downloads only after you confirm. The screen also installs from a local file for offline machines, shows download progress with Cancel, verifies one or all plugins, asks before removing one and offers a worker restart when a worker still holds the file, and lists pending upgrades before they are downloaded. The window's engine allowlist accepts only these `plugins` commands, with plain plugin ids and local file paths.
 
+### Performance
+
+- **Recall and saves search an index instead of reading every memory (#475)**: a new `memory_scope_norm` index covers the normalized scope expression that every scope filter uses, so recall's candidate and date queries and the near-duplicate check on save now search the index rather than scanning all memories. Writable opens build the index once. Read-only opens of an older file still work and give the same results, just without the speedup.
+
 ## 0.17.0 - 2026-12-08
 
 ### Performance

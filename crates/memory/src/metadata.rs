@@ -328,9 +328,16 @@ pub fn candidates(
     } else {
         " AND ?2 IS NOT NULL".to_string()
     };
+    // Same rows as `GlobalOrOptional`, but SQLite only searches `memory_scope_norm` when no `?1 IS NULL` branch
+    // sits beside the scope terms (#475).
+    let filter = if scope.is_some() {
+        ScopeFilter::GlobalOr("?1")
+    } else {
+        ScopeFilter::Any
+    };
     let mut s = c.prepare_cached(&format!(
         "SELECT c.id FROM memories m JOIN sources s ON s.id=m.source_id JOIN chunks c ON c.source_id=s.id WHERE {}{by_tag}",
-        live_where(ScopeFilter::GlobalOrOptional("?1"))
+        live_where(filter)
     ))?;
     Ok(s.query_map(
         params![scope.map(normalize_scope), serde_json::to_string(tags)?],
