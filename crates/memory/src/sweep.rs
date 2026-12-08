@@ -4,7 +4,7 @@ use super::{
     ANCHORS, Connection, Context, HashMap, HashSet, KNOWN_ROOT_FILES, MAX_TEXT, MEMORY_SCOPE,
     OptionalExtension, PUBLIC_MEMORY, PathBuf, Result, Value, anchor, anchors_for_ids, bail,
     has_anchors, has_known_extension, has_table, hash, is_ident_part, is_valid_path_segment, json,
-    lexical, memory_source, normalize_scope, params, retire, source_status, tags_for_ids, tags_of,
+    lexical, live_memory_source, normalize_scope, params, retire, tags_for_ids, tags_of,
 };
 use crate::store_ops::ensure_write_tables;
 use crate::write::{SaveBatch, ensure_memory_db, parse_remember_item, post_commit_enrich};
@@ -1197,12 +1197,7 @@ pub fn reanchor(c: &mut Connection, id: i64, from: &str, to: &str) -> Result<Val
     );
 
     let tx = c.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
-    let (source, _) = memory_source(&tx, id, true)?;
-    let status = source_status(&tx, source)?;
-    anyhow::ensure!(
-        status == "indexed",
-        "memory {id} is not live (status: {status})"
-    );
+    let (source, _) = live_memory_source(&tx, id, true)?;
     tx.execute_batch(ANCHORS)?;
     tx.execute_batch(ANCHOR_HISTORY)?;
 
@@ -1252,12 +1247,7 @@ pub fn reanchor(c: &mut Connection, id: i64, from: &str, to: &str) -> Result<Val
 /// Never touches `personal` memories.
 pub fn undo_reanchor(c: &mut Connection, id: i64) -> Result<Value> {
     let tx = c.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
-    let (source, _) = memory_source(&tx, id, true)?;
-    let status = source_status(&tx, source)?;
-    anyhow::ensure!(
-        status == "indexed",
-        "memory {id} is not live (status: {status})"
-    );
+    let (source, _) = live_memory_source(&tx, id, true)?;
     if !has_table(&tx, "memory_anchor_history")? {
         bail!("memory {id} has no re-anchor change to undo");
     }
@@ -1319,12 +1309,7 @@ pub fn supersede_memory(
     );
     // The checks, the reads and the save run in one transaction, so the memory cannot change between them.
     let tx = c.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
-    let (source, _) = memory_source(&tx, old_id, true)?;
-    let status = source_status(&tx, source)?;
-    anyhow::ensure!(
-        status == "indexed",
-        "memory {old_id} is not live (status: {status})"
-    );
+    let (source, _) = live_memory_source(&tx, old_id, true)?;
     let (kind, scope, old_text): (String, String, String) = tx.query_row(
         &format!(
             "SELECT m.kind, {MEMORY_SCOPE}, ch.text
@@ -1335,7 +1320,7 @@ pub fn supersede_memory(
         |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
     )?;
     let tags = tags_of(&tx, old_id)?;
-    let today: String = tx.query_row("SELECT date('now')", [], |r| r.get(0))?;
+    let today = crate::dates::current_utc_date();
     anyhow::ensure!(
         trimmed != old_text.trim(),
         "replacement text is identical to memory {old_id}; use `--reanchor` to update anchors without changing text"
@@ -1379,12 +1364,7 @@ pub fn supersede_memory(
 /// Reversible via `restore(c, id)`. Never touches `personal` memories.
 pub fn archive_memory(c: &mut Connection, id: i64) -> Result<Value> {
     let tx = c.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
-    let (source, _) = memory_source(&tx, id, true)?;
-    let status = source_status(&tx, source)?;
-    anyhow::ensure!(
-        status == "indexed",
-        "memory {id} is already retired (status: {status})"
-    );
+    let (source, _) = live_memory_source(&tx, id, true)?;
     let (kind, scope): (String, String) = tx.query_row(
         &format!("SELECT kind, {MEMORY_SCOPE} FROM memories m WHERE source_id=?1"),
         [source],
