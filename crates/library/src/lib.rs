@@ -201,6 +201,9 @@ enum WorkKind {
         sha: String,
         extraction: crate::extract::Extraction,
     },
+    /// The extractor was unavailable for a previously indexed file: its rows stay as they were
+    /// (stale hash on purpose, so the next run retries) and it is reported as a failure.
+    KeptAfterTransient,
 }
 
 struct WorkResult {
@@ -225,6 +228,18 @@ fn process_work_item(item: &WorkItem) -> Result<WorkResult> {
             kind: WorkKind::HashMatched { source_id: k.id },
         });
     }
+    process_changed(item, bytes_len, sha, bytes, extract::extract)
+}
+
+/// Extracts changed content. A transient extractor error on a file that was indexed keeps its
+/// previous index entry; any other error replaces it with a failed one.
+fn process_changed(
+    item: &WorkItem,
+    bytes_len: u64,
+    sha: String,
+    bytes: Vec<u8>,
+    run_extract: impl FnOnce(&[u8], &str) -> Result<crate::extract::Extraction>,
+) -> Result<WorkResult> {
     let extraction = if ["md", "txt"].contains(&item.ext.as_str()) {
         match String::from_utf8(bytes) {
             Ok(text)
@@ -256,12 +271,24 @@ fn process_work_item(item: &WorkItem) -> Result<WorkResult> {
             },
         }
     } else {
-        crate::metrics::timed!("index.extract", crate::extract::extract(&bytes, &item.ext))
-            .unwrap_or_else(|_| crate::extract::Extraction {
-                status: "unsupported_or_failed".into(),
-                extractor: "local-extractor-unavailable".into(),
-                pages: vec![],
-            })
+        match crate::metrics::timed!("index.extract", run_extract(&bytes, &item.ext)) {
+            Ok(extraction) => extraction,
+            Err(e) => {
+                if item.old.is_some() && extract::is_transient(&e) {
+                    return Ok(WorkResult {
+                        path: item.path.clone(),
+                        stamp: item.stamp,
+                        bytes_len,
+                        kind: WorkKind::KeptAfterTransient,
+                    });
+                }
+                crate::extract::Extraction {
+                    status: "unsupported_or_failed".into(),
+                    extractor: "local-extractor-unavailable".into(),
+                    pages: vec![],
+                }
+            }
+        }
     };
     Ok(WorkResult {
         path: item.path.clone(),
@@ -819,6 +846,12 @@ impl<'a> Applier<'a> {
                         record_stat(source_id, item.stamp)?;
                         hash_matched += 1;
                     }
+                    WorkKind::KeptAfterTransient => {
+                        failed += 1;
+                        failures.push(
+                            json!({"path": item.path, "status": "unsupported_or_failed", "reason": "extractor unavailable; previous index kept"}),
+                        );
+                    }
                     WorkKind::Extracted { sha, extraction } => {
                         if extraction.status != "indexed" {
                             failed += 1;
@@ -1134,5 +1167,95 @@ never via link
         assert!(extract::is_supported_ext("Xlsx"));
         assert!(extract::is_supported_ext("MD"));
         assert!(!extract::is_supported_ext("exe"));
+    }
+
+    fn extractor_outcome(
+        c: &mut Connection,
+        old: Option<Known>,
+        run: impl FnOnce(&[u8], &str) -> Result<crate::extract::Extraction>,
+    ) -> Value {
+        let item = WorkItem {
+            path: "scan.png".into(),
+            fs_path: PathBuf::new(),
+            ext: "png".into(),
+            stamp: None,
+            old,
+            stat_len: 0,
+        };
+        let r = process_changed(&item, 1, "new-sha".into(), vec![1], run).unwrap();
+        let mut applier = Applier::new(c, "root".into(), 0);
+        applier.push(r).unwrap();
+        applier
+            .finish(Outcome {
+                seen: ["scan.png".to_string()].into(),
+                unchanged: 0,
+                hashed: 1,
+                problems: Problems {
+                    failed: vec![],
+                    skipped: vec![],
+                },
+            })
+            .unwrap()
+    }
+
+    #[test]
+    fn transient_extractor_error_keeps_chunks_but_corrupt_content_drops_them() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut c = footnote_search::store::open(&dir.path().join("lib.db"), true).unwrap();
+        let ok = |_: &[u8], _: &str| {
+            Ok(crate::extract::Extraction {
+                status: "indexed".into(),
+                extractor: "t".into(),
+                pages: vec![crate::extract::Page {
+                    page: 1,
+                    text: "zebra crossing notes".into(),
+                }],
+            })
+        };
+        let first = extractor_outcome(&mut c, None, ok);
+        assert_eq!(first["indexed"], 1);
+        let (id, status): (i64, String) = c
+            .query_row("SELECT id,status FROM sources", [], |r| {
+                Ok((r.get(0)?, r.get(1)?))
+            })
+            .unwrap();
+        assert_eq!(status, "indexed");
+        let known = || Known {
+            id,
+            sha256: "old-sha".into(),
+            extractor: "t".into(),
+            recorded: None,
+        };
+        let count =
+            |c: &Connection, sql: &str| -> i64 { c.query_row(sql, [], |r| r.get(0)).unwrap() };
+        let fts = "SELECT count(*) FROM search_fts WHERE search_fts MATCH 'zebra'";
+        assert_eq!(count(&c, fts), 1);
+
+        // The helper is unavailable: the old entry stays searchable and the file is reported.
+        let down = |_: &[u8], _: &str| {
+            Err(anyhow::anyhow!("no python").context(extract::TransientExtraction))
+        };
+        let kept = extractor_outcome(&mut c, Some(known()), down);
+        assert_eq!(kept["failed"], 1);
+        assert_eq!(kept["failures"][0]["path"], "scan.png");
+        assert_eq!(count(&c, "SELECT count(*) FROM chunks"), 1);
+        assert_eq!(count(&c, fts), 1);
+        let (status, sha): (String, String) = c
+            .query_row("SELECT status,sha256 FROM sources", [], |r| {
+                Ok((r.get(0)?, r.get(1)?))
+            })
+            .unwrap();
+        assert_eq!((status.as_str(), sha.as_str()), ("indexed", "new-sha"));
+
+        // The new content cannot be read at all: the file fails and loses its stale chunks.
+        let corrupt = |_: &[u8], _: &str| Err(anyhow::anyhow!("not a valid file"));
+        let dropped = extractor_outcome(&mut c, Some(known()), corrupt);
+        assert_eq!(dropped["failed"], 1);
+        assert_eq!(count(&c, "SELECT count(*) FROM chunks"), 0);
+        assert_eq!(count(&c, fts), 0);
+        let status: String = c
+            .query_row("SELECT status FROM sources", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(status, "unsupported_or_failed");
     }
 }
