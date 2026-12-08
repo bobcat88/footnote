@@ -1,27 +1,27 @@
 //! Text extraction for Library: Office formats (`.docx`, `.pptx`, `.xlsx`, `.xls`, `.ods`) are extracted natively in
-//! pure Rust; digital `.pdf` files extract in-process via dynamically loaded PDFium when available and no page needs
-//! OCR (ADR 0004, #109); scanned/image-heavy `.pdf` files, `.pdf` when PDFium is absent, and raster images delegate
+//! pure Rust; digital `.pdf` files extract via dynamically loaded PDFium inside a killable `footnote pdf-extract`
+//! child process (never in the host process, #495) when available and no page needs OCR (ADR 0004, #109); scanned/image-heavy `.pdf` files, `.pdf` when PDFium is absent, and raster images delegate
 //! to the bundled Python helper (`tools/extract.py`) on one document snapshot and read its pages back as JSON.
 //! The interpreter is `FOOTNOTE_PYTHON` or the `.venv` beside the binary or checkout.
 use anyhow::{Context, Result, bail};
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use std::{
     cell::RefCell,
     fs,
     io::{BufRead, BufReader, Read, Write},
     path::{Path, PathBuf},
     process::{Child, Command, Stdio},
-    sync::mpsc,
+    sync::{OnceLock, mpsc},
     time::Duration,
 };
 use wait_timeout::ChildExt;
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Serialize, Deserialize)]
 pub struct Page {
     pub page: i64,
     pub text: String,
 }
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Serialize, Deserialize)]
 pub struct Extraction {
     pub status: String,
     pub extractor: String,
@@ -363,15 +363,118 @@ pub fn is_transient(err: &anyhow::Error) -> bool {
     err.downcast_ref::<TransientExtraction>().is_some()
 }
 
+static SELF_PDF_EXTRACTOR: OnceLock<PathBuf> = OnceLock::new();
+
+/// Registers the `footnote` executable that runs `pdf-extract` children. Without it (library unit tests) PDFium is
+/// never loaded in this process: PDFs go straight to the Python helper.
+pub fn register_self_pdf_extractor(exe: PathBuf) {
+    let _ = SELF_PDF_EXTRACTOR.set(exe);
+}
+
+/// What `footnote pdf-extract <file>` prints on stdout.
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(tag = "outcome", rename_all = "snake_case")]
+pub enum PdfEnvelope {
+    Extracted { extraction: Extraction },
+    NeedsOcr,
+    Unavailable,
+    Error { error: String },
+}
+
+/// Body of the `pdf-extract` child: parses one snapshot with PDFium and returns the compact JSON envelope.
+#[must_use]
+pub fn pdf_child_envelope(path: &Path) -> Vec<u8> {
+    let envelope = (|| -> Result<PdfEnvelope> {
+        footnote_core::no_links(path)?;
+        let bytes = footnote_core::bounded_read(path)?;
+        Ok(match crate::pdf::try_extract_pdf(&bytes)? {
+            crate::pdf::PdfOutcome::Extracted(extraction) => PdfEnvelope::Extracted { extraction },
+            crate::pdf::PdfOutcome::NeedsOcr => PdfEnvelope::NeedsOcr,
+            crate::pdf::PdfOutcome::Unavailable => PdfEnvelope::Unavailable,
+        })
+    })()
+    .unwrap_or_else(|e| PdfEnvelope::Error {
+        error: format!("{e:#}"),
+    });
+    serde_json::to_vec(&envelope).unwrap_or_default()
+}
+
+/// Runs a prepared child with a deadline and an output cap, then parses its envelope. Timeout, crash, oversized or
+/// malformed output are plain (non-transient) errors: the file is judged, the parent keeps running.
+fn run_pdf_child(
+    mut cmd: Command,
+    output: &Path,
+    timeout: Duration,
+    max_output: u64,
+) -> Result<PdfEnvelope> {
+    cmd.stdin(Stdio::null())
+        .stderr(Stdio::null())
+        .stdout(fs::File::create(output)?);
+    let mut child = cmd
+        .spawn()
+        .context("spawning PDF extractor")
+        .map_err(|e| e.context(TransientExtraction))?;
+    let Some(status) = child.wait_timeout(timeout)? else {
+        child.kill()?;
+        child.wait()?;
+        bail!("PDF extractor timed out");
+    };
+    if !status.success() {
+        bail!("PDF extractor crashed or failed ({status})");
+    }
+    if fs::metadata(output)?.len() > max_output {
+        bail!("PDF extractor exceeded output limit");
+    }
+    serde_json::from_slice(&fs::read(output)?).context("malformed PDF extractor output")
+}
+
+fn extract_pdf_isolated(exe: &Path, bytes: &[u8]) -> Result<crate::pdf::PdfOutcome> {
+    let scratch = footnote_core::scratch_dir()?;
+    let dir = tempfile::tempdir_in(scratch)?;
+    let source = dir.path().join("snapshot.pdf");
+    fs::write(&source, bytes)?;
+    let mut cmd = Command::new(exe);
+    cmd.arg("pdf-extract").arg(&source);
+    // Untrusted bytes: no agent credentials, only the variables PDFium discovery reads.
+    footnote_core::helper_env(&mut cmd);
+    for key in [
+        "FOOTNOTE_STATE_DIR",
+        "FOOTNOTE_PYTHON",
+        "FOOTNOTE_PDFIUM_PATH",
+    ] {
+        if let Some(value) = std::env::var_os(key) {
+            cmd.env(key, value);
+        }
+    }
+    let envelope = run_pdf_child(
+        cmd,
+        &dir.path().join("output.json"),
+        EXTRACT_TIMEOUT,
+        MAX_OUTPUT_BYTES as u64,
+    )?;
+    Ok(match envelope {
+        PdfEnvelope::Extracted { extraction } => {
+            Extraction::validate_pages(
+                &extraction.pages,
+                "PDF extractor response exceeded limits",
+            )?;
+            crate::pdf::PdfOutcome::Extracted(extraction)
+        }
+        PdfEnvelope::NeedsOcr => crate::pdf::PdfOutcome::NeedsOcr,
+        PdfEnvelope::Unavailable => crate::pdf::PdfOutcome::Unavailable,
+        PdfEnvelope::Error { error } => bail!("{error}"),
+    })
+}
+
 pub fn extract(bytes: &[u8], ext: &str) -> Result<Extraction> {
     if crate::office::is_office_ext(ext) {
         return crate::office::extract_office(bytes, ext);
     }
-    if crate::pdf::is_pdf_ext(ext) {
-        match crate::pdf::try_extract_pdf(bytes)? {
-            crate::pdf::PdfOutcome::Extracted(extraction) => return Ok(extraction),
-            crate::pdf::PdfOutcome::Unavailable | crate::pdf::PdfOutcome::NeedsOcr => {}
-        }
+    if crate::pdf::is_pdf_ext(ext)
+        && let Some(exe) = SELF_PDF_EXTRACTOR.get()
+        && let crate::pdf::PdfOutcome::Extracted(extraction) = extract_pdf_isolated(exe, bytes)?
+    {
+        return Ok(extraction);
     }
     extract_with_helper(bytes, ext).map_err(|e| e.context(TransientExtraction))
 }
@@ -450,6 +553,81 @@ def extract(path):
             .extract_path_with_timeout(Path::new("fixture.png"), Duration::from_millis(100))
             .unwrap_err();
         assert!(err.to_string().contains("timed out"), "{err:#}");
+    }
+
+    /// Re-invoked as a child by the isolation tests below; inert in a normal run.
+    #[test]
+    fn pdf_child_fixture() {
+        match std::env::var("FOOTNOTE_TEST_PDF_CHILD").as_deref() {
+            Ok("stall") => std::thread::sleep(Duration::from_secs(60)),
+            Ok("crash") => std::process::exit(3),
+            Ok("flood") => std::io::stdout().lock().write_all(&[b' '; 4096]).unwrap(),
+            _ => {}
+        }
+    }
+
+    fn fixture_child(mode: &str) -> Command {
+        let mut cmd = Command::new(std::env::current_exe().unwrap());
+        cmd.args([
+            "extract::tests::pdf_child_fixture",
+            "--exact",
+            "--nocapture",
+            "--test-threads=1",
+        ])
+        .env("FOOTNOTE_TEST_PDF_CHILD", mode);
+        cmd
+    }
+
+    fn run_fixture(mode: &str, timeout: Duration, cap: u64) -> anyhow::Error {
+        let dir = tempfile::tempdir().unwrap();
+        run_pdf_child(
+            fixture_child(mode),
+            &dir.path().join("out.json"),
+            timeout,
+            cap,
+        )
+        .unwrap_err()
+    }
+
+    #[test]
+    fn stalled_pdf_child_is_killed_on_timeout_with_a_non_transient_error() {
+        let started = std::time::Instant::now();
+        let err = run_fixture("stall", Duration::from_millis(500), 1 << 20);
+        assert!(started.elapsed() < Duration::from_secs(30));
+        assert!(err.to_string().contains("timed out"), "{err:#}");
+        assert!(!is_transient(&err));
+    }
+
+    #[test]
+    fn crashing_pdf_child_leaves_the_parent_alive_with_a_non_transient_error() {
+        let err = run_fixture("crash", Duration::from_secs(60), 1 << 20);
+        assert!(err.to_string().contains("crashed"), "{err:#}");
+        assert!(!is_transient(&err));
+    }
+
+    #[test]
+    fn pdf_child_output_over_the_cap_is_rejected() {
+        let err = run_fixture("flood", Duration::from_secs(60), 1024);
+        assert!(err.to_string().contains("output limit"), "{err:#}");
+        assert!(!is_transient(&err));
+    }
+
+    #[test]
+    fn pdf_envelope_round_trips_through_json() {
+        let ex = Extraction::from_pages(
+            vec![Page {
+                page: 1,
+                text: "hello".into(),
+            }],
+            "t",
+        )
+        .unwrap();
+        let json = serde_json::to_vec(&PdfEnvelope::Extracted { extraction: ex }).unwrap();
+        let PdfEnvelope::Extracted { extraction } = serde_json::from_slice(&json).unwrap() else {
+            panic!("wrong variant");
+        };
+        assert_eq!(extraction.pages[0].text, "hello");
+        assert!(serde_json::from_slice::<PdfEnvelope>(br#"{"outcome":"needs_ocr"}"#).is_ok());
     }
 
     #[test]
