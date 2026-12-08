@@ -276,6 +276,20 @@ fn is_git_segment(seg: &str) -> bool {
     name == ".git" || name == "git~1"
 }
 
+/// A repo-relative path that passed [`GuardCtx::check`], with the metadata the check took (no link was followed).
+pub(crate) struct CheckedPath {
+    norm: String,
+    path: PathBuf,
+    pub(crate) meta: fs::Metadata,
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Files [`GuardCtx`] opened on this thread, so tests can prove a file was never read.
+    pub(crate) static GUARDED_READS: std::cell::RefCell<Vec<String>> =
+        const { std::cell::RefCell::new(Vec::new()) };
+}
+
 /// Per-call guard state: the canonical root and one `.footnoteignore` matcher, built once so a loop over many
 /// files pays the ignore-file parse and the root canonicalization once instead of per file.
 pub(crate) struct GuardCtx<'a> {
@@ -323,6 +337,11 @@ impl<'a> GuardCtx<'a> {
 
     /// Safely read a live UTF-8 source file under the root; see [`safe_read_source`].
     pub(crate) fn read(&self, rel_path: &str) -> std::result::Result<GuardedFile, GuardReason> {
+        Self::read_checked(self.check(rel_path)?)
+    }
+
+    /// The path guards of [`Self::read`] (exclusion, links, file type, size cap, root escape) without opening the file.
+    pub(crate) fn check(&self, rel_path: &str) -> std::result::Result<CheckedPath, GuardReason> {
         let root = self.root;
         let norm = normalize_rel_path(rel_path)?;
         self.not_excluded(&norm)?;
@@ -360,6 +379,22 @@ impl<'a> GuardCtx<'a> {
             return Err(GuardReason::PathEscape);
         }
         self.canonical_not_excluded(canon_root, &canon_file)?;
+        Ok(CheckedPath {
+            norm,
+            path: current,
+            meta,
+        })
+    }
+
+    /// Read a file whose path passed [`Self::check`]: the content guards (size, binary, UTF-8) and its hash.
+    fn read_checked(checked: CheckedPath) -> std::result::Result<GuardedFile, GuardReason> {
+        let CheckedPath {
+            norm,
+            path: current,
+            meta,
+        } = checked;
+        #[cfg(test)]
+        GUARDED_READS.with_borrow_mut(|reads| reads.push(norm.clone()));
         let mut buf = Vec::with_capacity((meta.len() as usize).min(64 * 1024));
         File::open(&current)
             .map_err(|_| GuardReason::IoError)?
@@ -1133,11 +1168,15 @@ pub fn lookup_with_stats_in(
     // Baseline bytes: full size of each unique definition file whose whole-file Read was avoided.
     let mut baseline_bytes = 0usize;
     for p in &def_paths {
-        if let Some(Ok(file)) = file_cache.get(p) {
-            baseline_bytes += file.bytes;
-        } else if let Ok(file) = guard.read(p) {
-            baseline_bytes += file.bytes;
-        }
+        baseline_bytes += match file_cache.get(p) {
+            Some(Ok(file)) => file.bytes,
+            // A refused read is not tried again.
+            Some(Err(_)) => 0,
+            // No body was asked for: the file's size is what a whole-file read would have cost.
+            None => guard.check(p).map_or(0, |checked| {
+                usize::try_from(checked.meta.len()).unwrap_or(usize::MAX)
+            }),
+        };
     }
 
     let mut payload = json!({
@@ -1209,26 +1248,64 @@ fn matching_defs(c: &Connection, target: &str) -> Result<Vec<crate::lookup_shape
         .collect())
 }
 
-/// Answer files changed since indexing, using guarded reads (reusing cached SHA-256 where already read).
-fn stale_paths(
+/// Answer files changed since indexing. A file already read for the answer is compared by its hash. Any other file is
+/// current without being read when its `stamps` row (size and time on disk, outside the racy window) still vouches for the
+/// indexed hash, as [`crate::sync::check`] decides; the rest are hashed through the guarded read. A file the guard refuses
+/// (a link, over the size cap, outside the root) is not vouched for, so it is stale, as a missing one is.
+pub(crate) fn stale_paths<'p>(
     c: &Connection,
-    all_paths: &BTreeSet<String>,
+    paths: impl IntoIterator<Item = &'p String>,
     file_cache: &BTreeMap<String, std::result::Result<GuardedFile, GuardReason>>,
     guard: &GuardCtx,
 ) -> Result<Vec<String>> {
+    let racy_from = crate::sync::stamps_racy_from(c);
+    let mut indexed_of = c.prepare_cached(if racy_from.is_some() {
+        "SELECT f.sha256, s.size, s.mtime, s.sha256 FROM files f LEFT JOIN stamps s ON s.path = f.path
+         WHERE f.path = ?1"
+    } else {
+        "SELECT sha256, NULL, NULL, NULL FROM files WHERE path = ?1"
+    })?;
     let mut stale = Vec::new();
-    for p in all_paths {
-        let indexed: Option<String> = c
-            .query_row("SELECT sha256 FROM files WHERE path = ?1", [p], |r| {
-                r.get(0)
+    for p in paths {
+        let row = indexed_of
+            .query_row([p], |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, Option<i64>>(1)?,
+                    r.get::<_, Option<i64>>(2)?,
+                    r.get::<_, Option<String>>(3)?,
+                ))
             })
             .optional()?;
-        let live_sha = if let Some(cached) = file_cache.get(p) {
-            cached.as_ref().ok().map(|f| f.sha256.clone())
+        let indexed = row.as_ref().map(|r| r.0.as_str());
+        let current = if let Some(cached) = file_cache.get(p) {
+            cached.as_ref().ok().map(|f| f.sha256.as_str()) == indexed
         } else {
-            guard.read(p).ok().map(|f| f.sha256)
+            match guard.check(p) {
+                Err(_) => indexed.is_none(),
+                Ok(checked) => {
+                    let vouched = match (&row, racy_from) {
+                        (Some((sha, Some(size), Some(mtime), Some(stamp_sha))), Some(from)) => {
+                            stamp_sha == sha
+                                && crate::sync::stamp_holds(
+                                    &checked.meta,
+                                    u64::try_from(*size).unwrap_or(u64::MAX),
+                                    *mtime,
+                                    from,
+                                )
+                        }
+                        _ => false,
+                    };
+                    vouched
+                        || GuardCtx::read_checked(checked)
+                            .ok()
+                            .map(|f| f.sha256)
+                            .as_deref()
+                            == indexed
+                }
+            }
         };
-        if indexed != live_sha {
+        if !current {
             stale.push(p.clone());
         }
     }
@@ -2792,5 +2869,108 @@ end
             1
         );
         assert!(opt_in["symbols"][0].get("body").is_none());
+    }
+
+    /// A small JS project: `targetFn` in `src/math.js`, called from `src/use.js` and `src/more.js`.
+    fn stamped_project(dir: &Path) -> (PathBuf, PathBuf) {
+        let repo = dir.join("proj");
+        let db = dir.join("code.db");
+        fs::create_dir_all(repo.join("src")).unwrap();
+        fs::write(
+            repo.join("src/math.js"),
+            "export function targetFn(x) { return x + 1; }\n",
+        )
+        .unwrap();
+        for name in ["use", "more"] {
+            fs::write(
+                repo.join(format!("src/{name}.js")),
+                format!(
+                    "import {{ targetFn }} from './math.js';\nexport function {name}Caller() {{ return targetFn(2); }}\n"
+                ),
+            )
+            .unwrap();
+        }
+        (repo, db)
+    }
+
+    fn guarded_reads() -> Vec<String> {
+        GUARDED_READS.with_borrow_mut(std::mem::take)
+    }
+
+    fn no_caller_snippets() -> ReadOptions {
+        ReadOptions {
+            caller_snippets: Some(false),
+            ..ReadOptions::default()
+        }
+    }
+
+    #[test]
+    fn unchanged_stamps_answer_without_reading_caller_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let (repo, db) = stamped_project(dir.path());
+        // Written an hour before the build, so no stamp falls in the racy window.
+        let past = std::time::SystemTime::now() - std::time::Duration::from_secs(3600);
+        for name in ["math", "use", "more"] {
+            File::options()
+                .write(true)
+                .open(repo.join(format!("src/{name}.js")))
+                .unwrap()
+                .set_modified(past)
+                .unwrap();
+        }
+        crate::index_parser(&repo, &db).unwrap();
+
+        guarded_reads();
+        let (out, _) = lookup_with_stats(&db, &repo, "targetFn", no_caller_snippets()).unwrap();
+        assert!(out.to_string().contains("src/use.js"), "{out}");
+        assert_eq!(out["stale"], json!([]), "{out}");
+        // Only the definition file, whose body is in the answer.
+        assert_eq!(guarded_reads(), ["src/math.js"]);
+
+        let looked = crate::lookup(&db, "targetFn", 10).unwrap();
+        assert!(looked.to_string().contains("src/more.js"), "{looked}");
+        assert_eq!(looked["stale"], json!([]), "{looked}");
+        assert_eq!(guarded_reads(), Vec::<String>::new());
+
+        // A caller edited later is hashed and reported.
+        fs::write(repo.join("src/more.js"), "export function changed() {}\n").unwrap();
+        let (out, _) = lookup_with_stats(&db, &repo, "targetFn", no_caller_snippets()).unwrap();
+        assert_eq!(out["stale"], json!(["src/more.js"]), "{out}");
+        assert_eq!(
+            crate::lookup(&db, "targetFn", 10).unwrap()["stale"],
+            json!(["src/more.js"])
+        );
+    }
+
+    #[test]
+    fn same_size_and_time_edit_in_the_racy_window_is_stale() {
+        let dir = tempfile::tempdir().unwrap();
+        let (repo, db) = stamped_project(dir.path());
+        crate::index_parser(&repo, &db).unwrap();
+
+        // Same length, same modification time: only the hash can tell, and the stamp is racy, so it is taken.
+        let path = repo.join("src/use.js");
+        let before = fs::metadata(&path).unwrap();
+        let text = fs::read_to_string(&path)
+            .unwrap()
+            .replace("targetFn(2)", "targetFn(7)");
+        assert_eq!(text.len() as u64, before.len());
+        fs::write(&path, text).unwrap();
+        File::options()
+            .write(true)
+            .open(&path)
+            .unwrap()
+            .set_modified(before.modified().unwrap())
+            .unwrap();
+        let after = fs::metadata(&path).unwrap();
+        assert_eq!(
+            (after.len(), crate::ts::mtime_ns(&after)),
+            (before.len(), crate::ts::mtime_ns(&before))
+        );
+
+        let (out, _) = lookup_with_stats(&db, &repo, "targetFn", no_caller_snippets()).unwrap();
+        assert_eq!(out["stale"], json!(["src/use.js"]), "{out}");
+        let looked = crate::lookup(&db, "targetFn", 10).unwrap();
+        assert_eq!(looked["stale"], json!(["src/use.js"]), "{looked}");
     }
 }

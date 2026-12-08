@@ -1802,17 +1802,9 @@ fn lookup_conn(
     if with_stale {
         paths.sort();
         paths.dedup();
-        let mut hash_of = c.prepare_cached("SELECT sha256 FROM files WHERE path = ?1")?;
+        // The same check as `read::lookup_with_stats`, with nothing read yet.
         let guard = read::GuardCtx::new(Path::new(&root));
-        for p in paths {
-            let indexed: Option<String> = hash_of.query_row([&p], |r| r.get(0)).optional()?;
-            // The guarded read `read::lookup_with_stats` uses: a file it refuses (a link, over the size cap, outside the
-            // root) is not vouched for, so it is stale, as a missing one is.
-            let now = guard.read(&p).ok().map(|f| f.sha256);
-            if indexed != now {
-                stale.push(p);
-            }
-        }
+        stale = read::stale_paths(c, &paths, &std::collections::BTreeMap::new(), &guard)?;
     }
     Ok(json!({"root": root, "origin": origin(c)?, "symbols": found, "stale": stale}))
 }
