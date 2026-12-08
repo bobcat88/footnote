@@ -1134,6 +1134,7 @@ dependencies = [
  "anyhow",
  "calamine",
  "dom_query",
+ "encoding_rs",
  "flate2",
  "footnote-core",
  "footnote-search",

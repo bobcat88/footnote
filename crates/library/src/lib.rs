@@ -213,6 +213,17 @@ struct WorkResult {
     kind: WorkKind,
 }
 
+/// Decodes a `.md`/`.txt` file: a UTF-8 or UTF-16 BOM decides, else valid UTF-8, else windows-1252.
+fn decode_text(bytes: &[u8]) -> String {
+    if let Some((encoding, _)) = encoding_rs::Encoding::for_bom(bytes) {
+        return encoding.decode_with_bom_removal(bytes).0.into_owned();
+    }
+    match std::str::from_utf8(bytes) {
+        Ok(text) => text.to_string(),
+        Err(_) => encoding_rs::WINDOWS_1252.decode(bytes).0.into_owned(),
+    }
+}
+
 fn process_work_item(item: &WorkItem) -> Result<WorkResult> {
     let bytes = bounded_read(&item.fs_path)?;
     let bytes_len = bytes.len() as u64;
@@ -241,10 +252,9 @@ fn process_changed(
     run_extract: impl FnOnce(&[u8], &str) -> Result<crate::extract::Extraction>,
 ) -> Result<WorkResult> {
     let extraction = if ["md", "txt"].contains(&item.ext.as_str()) {
-        match String::from_utf8(bytes) {
-            Ok(text)
-                if text.chars().count() <= extract::MAX_CHARS
-                    && text.len() <= extract::MAX_UTF8_BYTES =>
+        match decode_text(&bytes) {
+            text if text.chars().count() <= extract::MAX_CHARS
+                && text.len() <= extract::MAX_UTF8_BYTES =>
             {
                 crate::extract::Extraction {
                     status: if text.trim().is_empty() {
@@ -1167,6 +1177,62 @@ never via link
         assert!(extract::is_supported_ext("Xlsx"));
         assert!(extract::is_supported_ext("MD"));
         assert!(!extract::is_supported_ext("exe"));
+    }
+
+    fn text_outcome(ext: &str, bytes: Vec<u8>) -> crate::extract::Extraction {
+        let item = WorkItem {
+            path: format!("note.{ext}"),
+            fs_path: PathBuf::new(),
+            ext: ext.into(),
+            stamp: None,
+            old: None,
+            stat_len: 0,
+        };
+        let run = |_: &[u8], _: &str| -> Result<crate::extract::Extraction> { unreachable!() };
+        match process_changed(&item, bytes.len() as u64, "sha".into(), bytes, run)
+            .unwrap()
+            .kind
+        {
+            WorkKind::Extracted { extraction, .. } => extraction,
+            _ => unreachable!(),
+        }
+    }
+
+    #[test]
+    fn utf16_and_windows_1252_text_files_are_indexed() {
+        let utf16 = |le: bool| -> Vec<u8> {
+            let mut out = if le {
+                vec![0xff, 0xfe]
+            } else {
+                vec![0xfe, 0xff]
+            };
+            for u in "Café crème".encode_utf16() {
+                out.extend(if le { u.to_le_bytes() } else { u.to_be_bytes() });
+            }
+            out
+        };
+        for bytes in [utf16(true), utf16(false)] {
+            let e = text_outcome("txt", bytes);
+            assert_eq!(e.status, "indexed");
+            assert_eq!(e.pages[0].text, "Café crème");
+        }
+        let e = text_outcome("md", b"caf\xe9 cr\xe8me \x93quoted\x94".to_vec());
+        assert_eq!(e.status, "indexed");
+        assert!(
+            e.pages[0].text.contains("café crème “quoted”"),
+            "{:?}",
+            e.pages[0].text
+        );
+        let e = text_outcome("txt", b"\xef\xbb\xbfplain bom".to_vec());
+        assert_eq!(e.pages[0].text, "plain bom");
+    }
+
+    #[test]
+    fn decoded_text_files_still_obey_the_size_limit() {
+        // 0xE9 is 1 byte in windows-1252 but 2 once decoded to UTF-8.
+        let e = text_outcome("txt", vec![0xe9; extract::MAX_UTF8_BYTES / 2 + 1]);
+        assert_eq!(e.status, "failed");
+        assert!(e.pages.is_empty());
     }
 
     fn extractor_outcome(
