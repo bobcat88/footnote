@@ -477,6 +477,11 @@ enum Action {
         #[arg(hide = true)]
         step: Option<HookStep>,
     },
+    /// Parses one PDF snapshot with PDFium and prints a JSON envelope. The Library spawns it so a hostile PDF can hang or
+    /// crash only this child (#495).
+    #[cfg(feature = "library")]
+    #[command(hide = true)]
+    PdfExtract { path: PathBuf },
     /// Vectors for a JSON array of texts on stdin, with the shipped recipe (benchmarks and checks; not needed for normal use).
     #[command(hide = true, display_order = 111)]
     Embed {
@@ -2597,6 +2602,8 @@ fn execute(cli: Cli) -> Result<Value> {
         #[cfg(feature = "memory")]
         Action::AgentCommit { .. } => unreachable!("dispatched before the database is opened"),
         Action::Hook { .. } => unreachable!("the hook is dispatched before the database is opened"),
+        #[cfg(feature = "library")]
+        Action::PdfExtract { .. } => unreachable!("dispatched before the database is opened"),
         Action::Install { .. }
         | Action::Uninstall { .. }
         | Action::Gain { .. }
@@ -3089,6 +3096,8 @@ fn action_name(a: &Action) -> &'static str {
         Action::Mcp => "mcp",
         Action::Install { .. } => "install",
         Action::Hook { .. } => "hook",
+        #[cfg(feature = "library")]
+        Action::PdfExtract { .. } => "pdf-extract",
         Action::Audit { .. } => "audit",
         Action::Run { .. } => "run",
         Action::Output { .. } => "output",
@@ -3263,6 +3272,19 @@ pub fn run() {
     if let Action::Hook { step } = &cli.command {
         run_hook(step.as_ref());
         return;
+    }
+    #[cfg(feature = "library")]
+    {
+        // Library PDFs always parse in a fresh child of this binary, never in this process (#495).
+        if let Ok(exe) = std::env::current_exe() {
+            footnote_library::extract::register_self_pdf_extractor(exe);
+        }
+        if let Action::PdfExtract { path } = &cli.command {
+            use std::io::Write;
+            let bytes = footnote_library::extract::pdf_child_envelope(path);
+            let _ = std::io::stdout().write_all(&bytes);
+            return;
+        }
     }
     // `footnote run` emits the filtered/raw command output directly and preserves the exact child exit code.
     if let Action::Run {

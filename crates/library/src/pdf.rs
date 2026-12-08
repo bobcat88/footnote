@@ -378,10 +378,14 @@ fn visit_object(
 /// origins, and Form XObjects while preserving full UTF-16 surrogate-pair Unicode support,
 /// with a `chars()` fallback if `FPDFText_GetBoundedText` ever returns empty on a non-empty
 /// text page.
-fn extract_page_text(page: &PdfPage<'_>) -> Result<String> {
+fn extract_page_text(page: &PdfPage<'_>, remaining_chars: usize) -> Result<String> {
     let text_page = page.text().context("loading PDF text page")?;
     if text_page.len() <= 0 {
         return Ok(String::new());
+    }
+    // Bail before `inside_rect` allocates a string for a text-bomb page (#495).
+    if usize::try_from(text_page.len()).map_or(true, |n| n > remaining_chars) {
+        bail!("extracted PDF text limit exceeded");
     }
     let unbounded = PdfRect::new(
         PdfPoints::new(-1.0e9),
@@ -442,7 +446,7 @@ fn extract_with_pdfium(pdfium: &Pdfium, bytes: &[u8]) -> Result<PdfOutcome> {
     let mut total_bytes: usize = 0;
 
     for (idx, page) in doc.pages().iter().enumerate() {
-        let text = extract_page_text(&page)?;
+        let text = extract_page_text(&page, MAX_CHARS.saturating_sub(total_chars))?;
         let page_area = (f64::from(page.width().value) * f64::from(page.height().value)).abs();
         let trimmed_chars = text.trim().chars().count();
         let stats = inspect_page_objects(&page, page_area, trimmed_chars);
