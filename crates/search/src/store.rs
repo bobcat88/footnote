@@ -44,7 +44,22 @@ pub const MEMORY_SCOPE_NORM_INDEX: &str = concat!(
 );
 pub const PUBLIC_MEMORY: &str = concat!(memory_scope_sql!(), "<>'personal'");
 
+#[cfg(test)]
+thread_local! {
+    static PERSONAL_CHUNK_IDS_CALLS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+#[cfg(test)]
+pub(crate) fn reset_personal_chunk_ids_calls() {
+    PERSONAL_CHUNK_IDS_CALLS.with(|n| n.set(0));
+}
+#[cfg(test)]
+pub(crate) fn personal_chunk_ids_calls() -> usize {
+    PERSONAL_CHUNK_IDS_CALLS.with(std::cell::Cell::get)
+}
+
 pub fn personal_chunk_ids(c: &Connection) -> Result<HashSet<i64>> {
+    #[cfg(test)]
+    PERSONAL_CHUNK_IDS_CALLS.with(|n| n.set(n.get() + 1));
     let has_memories: bool = c
         .prepare_cached("SELECT EXISTS(SELECT 1 FROM memories LIMIT 1)")?
         .query_row([], |r| r.get(0))?;
@@ -62,20 +77,22 @@ pub fn personal_chunk_ids(c: &Connection) -> Result<HashSet<i64>> {
 }
 
 /// Exclude private memories even when a generic search opened a memory DB as a corpus.
+/// Returns `(visible, private)`: the include-list narrowed to public chunks (when `only` is set and
+/// some chunks are private), and the private chunk ids, read once so callers need not read them again (#484).
 pub(crate) fn public_chunk_filter(
     c: &Connection,
     only: Option<&HashSet<i64>>,
-) -> Result<Option<HashSet<i64>>> {
+) -> Result<(Option<HashSet<i64>>, HashSet<i64>)> {
     let private = personal_chunk_ids(c)?;
     if private.is_empty() {
-        return Ok(None);
+        return Ok((None, private));
     }
     if let Some(only) = only {
-        return Ok(Some(only.difference(&private).copied().collect()));
+        return Ok((Some(only.difference(&private).copied().collect()), private));
     }
     // No include-list is needed: SQL hydration applies `public_chunk_sql`, and callers
     // check this small exclusion set before ranking candidates.
-    Ok(None)
+    Ok((None, private))
 }
 
 pub fn is_memory_db(c: &Connection) -> Result<bool> {
@@ -816,9 +833,8 @@ pub fn search(
         return Ok(json!({"mode":"lexical_fts5","results":[],"records":records}));
     }
     let text_limit = limit - records.len();
-    let visible = public_chunk_filter(c, filters.only.as_ref())?;
+    let (visible, private) = public_chunk_filter(c, filters.only.as_ref())?;
     let only = visible.as_ref().or(filters.only.as_ref());
-    let private = personal_chunk_ids(c)?;
     let public = public_chunk_sql();
     // Chunk ranking comes from the derived Tantivy index when there is one (BM25, stemming); FTS5 is used for in-memory DBs.
     // Fails closed if an existing derived Tantivy index is corrupt or unreadable (#354).
@@ -1044,14 +1060,52 @@ mod chunk_tests {
             )
             .unwrap();
         }
-        assert!(public_chunk_filter(&c, None).unwrap().is_none());
-        let private = personal_chunk_ids(&c).unwrap();
-        let all: HashSet<_> = [1, 2].into_iter().collect();
-        assert_eq!(
-            public_chunk_filter(&c, Some(&all)).unwrap(),
-            Some([1].into_iter().collect())
-        );
+        let (visible, private) = public_chunk_filter(&c, None).unwrap();
+        assert!(visible.is_none());
         assert_eq!(private, [2].into_iter().collect());
+        let all: HashSet<_> = [1, 2].into_iter().collect();
+        let (visible, private) = public_chunk_filter(&c, Some(&all)).unwrap();
+        assert_eq!(visible, Some([1].into_iter().collect()));
+        assert_eq!(private, [2].into_iter().collect());
+    }
+
+    fn ids_of(v: &Value) -> Vec<i64> {
+        v["results"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|h| h["id"].as_i64().unwrap())
+            .collect()
+    }
+
+    /// #484: a keyword search reads the private chunk ids once, with or without an include-list,
+    /// and never returns a private chunk.
+    #[test]
+    fn search_reads_personal_chunk_ids_once_and_hides_private_chunks() {
+        let dir = tempfile::tempdir().unwrap();
+        let c = open(&dir.path().join("once.db"), true).unwrap();
+        let mut chunk = HashMap::new();
+        for (path, scope) in [("memory:public", "project"), ("memory:private", "personal")] {
+            c.execute(
+                "INSERT INTO sources(root,path,sha256,revision,status,extractor) VALUES('memory',?1,?1,1,'indexed','memory')",
+                [path],
+            ).unwrap();
+            let source_id = c.last_insert_rowid();
+            c.execute("INSERT INTO memories(source_id,kind,scope,observed_at) VALUES(?1,'fact',?2,'2026-01-01')", params![source_id, scope]).unwrap();
+            chunk.insert(scope, hit_chunk(&c, source_id, &format!("zephyr {scope}")));
+        }
+        let (public, private) = (chunk["project"], chunk["personal"]);
+        let mut filters = crate::records::Filters::default();
+        reset_personal_chunk_ids_calls();
+        let all = search(&c, "zephyr", 10, &filters).unwrap();
+        assert_eq!(personal_chunk_ids_calls(), 1, "only: None");
+        assert_eq!(ids_of(&all), vec![public], "{all}");
+
+        filters.only = Some([public, private].into_iter().collect());
+        reset_personal_chunk_ids_calls();
+        let only = search(&c, "zephyr", 10, &filters).unwrap();
+        assert_eq!(personal_chunk_ids_calls(), 1, "only: Some");
+        assert_eq!(only["results"], all["results"]);
     }
 
     /// Indexes `dead` copies of a chunk in Tantivy, then deletes them from SQLite, as re-indexing a source does.

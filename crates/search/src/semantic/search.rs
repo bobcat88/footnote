@@ -108,9 +108,8 @@ pub fn search_resolved(
     let eligible = crate::records::eligible(c, f)?;
     // 1. lexical shortlist: chunks (Tantivy, FTS5 fallback) and structured records
     let expr = crate::store::match_expr(q);
-    let visible = crate::store::public_chunk_filter(c, f.only.as_ref())?;
+    let (visible, private) = crate::store::public_chunk_filter(c, f.only.as_ref())?;
     let only = visible.as_ref().or(f.only.as_ref());
-    let private = crate::store::personal_chunk_ids(c)?;
     let allowed = |id: &i64| only.is_none_or(|o| o.contains(id)) && !private.contains(id);
     let chunk_lex: Vec<(i64, f64)> = if structured {
         vec![]
@@ -532,6 +531,34 @@ mod tests {
             assert_eq!(a["strategy"], b["strategy"]);
         }
         assert_eq!(ids(&once[2]).len(), 6, "{}", once[2]);
+    }
+
+    /// #484: a semantic search reads the private chunk ids once (no clean embedding state, so the cache
+    /// check adds no read of its own), with or without an include-list, and never returns a private chunk.
+    #[test]
+    fn search_resolved_reads_personal_chunk_ids_once_and_hides_private_chunks() {
+        let _g = crate::CACHES.lock().unwrap_or_else(|e| e.into_inner());
+        let t = tempfile::tempdir().unwrap();
+        let (c, model) = corpus(t.path(), 4);
+        c.execute(
+            "INSERT INTO memories(source_id,kind,scope,observed_at) VALUES(2,'fact','personal','2026-01-01')",
+            [],
+        )
+        .unwrap();
+        let models = [resolve(&model).unwrap()];
+        let mut filters = crate::records::Filters::default();
+        crate::store::reset_personal_chunk_ids_calls();
+        let all = search_resolved(&c, "alpha", 20, &filters, &models).unwrap();
+        assert_eq!(crate::store::personal_chunk_ids_calls(), 1, "only: None");
+        let mut got = ids(&all);
+        got.sort_unstable();
+        assert_eq!(got, vec![1, 3, 4], "{all}");
+
+        filters.only = Some([1, 2, 3, 4].into_iter().collect());
+        crate::store::reset_personal_chunk_ids_calls();
+        let only = search_resolved(&c, "alpha", 20, &filters, &models).unwrap();
+        assert_eq!(crate::store::personal_chunk_ids_calls(), 1, "only: Some");
+        assert_eq!(only["results"], all["results"]);
     }
 
     /// `embedded_among` picks what `embedded_with` picks (a folder that cannot be read is left out by both), from identities
