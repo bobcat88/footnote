@@ -817,6 +817,13 @@ pub(super) const IMPACT_SHOWN_CAP: usize = 64;
 #[cfg(feature = "code")]
 type OwnedEditSite = (String, String, Vec<footnote_code::LineRange>);
 
+/// The edit anchor as a code-graph path relative to the project root, or `None` for a file outside it (an absolute
+/// path such as a linked worktree, or `../`): such a file cannot be in this project's graph (#602).
+#[cfg(feature = "code")]
+fn code_graph_anchor(anchor: &str) -> Option<String> {
+    footnote_code::normalize_rel_path(anchor).ok()
+}
+
 #[cfg(feature = "code")]
 fn collect_edit_sites(
     cwd: &Path,
@@ -829,11 +836,15 @@ fn collect_edit_sites(
         let Some(change) = &plan.change else {
             continue;
         };
-        // A new file has no callers yet; a FIFO, device, symlink, ignored or oversized file is not read.
-        let Some(current) = footnote_code::radius::read_source(cwd, &plan.anchor) else {
+        // A file outside the project is not in its graph (#602).
+        let Some(rel) = code_graph_anchor(&plan.anchor) else {
             continue;
         };
-        if primary_text.is_none() && plan.anchor == primary_anchor {
+        // A new file has no callers yet; a FIFO, device, symlink, ignored or oversized file is not read.
+        let Some(current) = footnote_code::radius::read_source(cwd, &rel) else {
+            continue;
+        };
+        if primary_text.is_none() && rel == primary_anchor {
             primary_text = Some(current.clone());
         }
         let ranges = match change {
@@ -856,7 +867,7 @@ fn collect_edit_sites(
             EditChange::Rewrite(new) => footnote_code::changed_ranges(&current, new),
         };
         if !ranges.is_empty() {
-            owned.push((plan.anchor.clone(), current, ranges));
+            owned.push((rel, current, ranges));
         }
     }
     (owned, primary_text)
@@ -908,6 +919,8 @@ fn daemon_edit_impact(
     owned: &[OwnedEditSite],
     shown: &[String],
 ) -> Option<DaemonImpactReply> {
+    // The daemon rejects a path outside the project root: do not send a request bound to fail (#602).
+    let anchor = code_graph_anchor(anchor)?;
     let sites: Vec<Value> = owned
         .iter()
         .take(32)
@@ -1136,16 +1149,21 @@ pub(super) fn handle_pre_tool_use(
         // The impact radius of the edited definitions replaces the file-level dependents line; a file with no
         // definition on the edited lines (or not in the graph, or changed since indexing) keeps that line (#417).
         // Prefer the warm daemon pool when a resident daemon is running, falling back to a single local reader (#592, #597).
+        // A file outside the project (another repo, a linked worktree) skips the code graph entirely (#602).
         #[cfg(feature = "code")]
-        let code_db = crate::app::code_db_in(state, Path::new(&e.cwd))
-            .ok()
+        let graph_anchor = code_graph_anchor(&anchor);
+        #[cfg(feature = "code")]
+        let code_db = graph_anchor
+            .as_ref()
+            .and_then(|_| crate::app::code_db_in(state, Path::new(&e.cwd)).ok())
             .filter(|p| p.is_file());
         #[cfg(feature = "code")]
         let (impact_lines, impact_mapped, dependents, cached_anchor_text) =
-            if let Some(ref db_path) = code_db {
-                let (owned, cached_text) = collect_edit_sites(Path::new(&e.cwd), &anchor, &plans);
+            if let (Some(db_path), Some(rel_anchor)) = (code_db.as_ref(), graph_anchor.as_ref()) {
+                let (owned, cached_text) =
+                    collect_edit_sites(Path::new(&e.cwd), rel_anchor, &plans);
                 let via_daemon = if s.resident {
-                    daemon_edit_impact(state, &db, &e.cwd, &anchor, &owned, &st.impact_shown)
+                    daemon_edit_impact(state, &db, &e.cwd, rel_anchor, &owned, &st.impact_shown)
                 } else {
                     None
                 };
@@ -1159,11 +1177,11 @@ pub(super) fn handle_pre_tool_use(
                     );
                     let deps = conn
                         .as_ref()
-                        .filter(|_| !mapped.contains(&anchor))
+                        .filter(|_| !mapped.contains(rel_anchor))
                         .and_then(|c| {
                             footnote_code::file_dependents_in(
                                 c,
-                                &anchor,
+                                rel_anchor,
                                 TOOL_MOMENT_DEPENDENTS_LIMIT + 1,
                             )
                             .ok()
@@ -1507,4 +1525,84 @@ pub(super) fn handle_pre_tool_use(
     }
 
     Ok(lean_out)
+}
+
+#[cfg(all(test, feature = "code"))]
+mod edit_impact_scope_tests {
+    use super::*;
+
+    #[test]
+    fn code_graph_anchor_rejects_files_outside_the_project() {
+        for raw in [
+            r"C:\other\foo.rs",
+            "C:/Users/me/worktrees/app/src/App.jsx",
+            "/tmp/foo.rs",
+            "../outside.rs",
+            r"..\outside.rs",
+            "src/../../outside.rs",
+        ] {
+            assert_eq!(code_graph_anchor(raw), None, "{raw}");
+        }
+    }
+
+    #[test]
+    fn code_graph_anchor_normalizes_in_repo_files() {
+        assert_eq!(
+            code_graph_anchor("src/lib.rs").as_deref(),
+            Some("src/lib.rs")
+        );
+        assert_eq!(
+            code_graph_anchor(r"./src\lib.rs").as_deref(),
+            Some("src/lib.rs")
+        );
+        assert_eq!(
+            code_graph_anchor(&edit_anchor(r".\src\hook\pre_tool.rs", "D:/repo").unwrap())
+                .as_deref(),
+            Some("src/hook/pre_tool.rs")
+        );
+    }
+
+    #[test]
+    fn edit_outside_cwd_never_reaches_the_daemon() {
+        let dir = tempfile::tempdir().unwrap();
+        // A pid file makes `call_running_daemon` dial; an out-of-project anchor must return before it does.
+        std::fs::write(dir.path().join("daemon.pid"), "1").unwrap();
+        let mem_db = dir.path().join("memory.db");
+        let cwd = "D:/repo";
+        for raw in [r"C:\other\foo.rs", "/tmp/foo.rs", "../outside.rs"] {
+            let anchor = edit_anchor(raw, cwd).unwrap_or_else(|| raw.to_string());
+            let started = std::time::Instant::now();
+            assert!(daemon_edit_impact(dir.path(), &mem_db, cwd, &anchor, &[], &[]).is_none());
+            assert!(
+                started.elapsed() < std::time::Duration::from_millis(50),
+                "{raw}"
+            );
+        }
+    }
+
+    #[test]
+    fn collect_edit_sites_skips_files_outside_the_project() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(dir.path().join("src")).unwrap();
+        std::fs::write(dir.path().join("src/lib.rs"), "fn a() {}\nfn b() {}\n").unwrap();
+        let change = Some(EditChange::Replace(vec![(
+            "fn a() {}".into(),
+            Some("fn a() { 1; }".into()),
+            false,
+        )]));
+        let plans = vec![
+            PlannedEdit {
+                anchor: r"./src\lib.rs".into(),
+                change: change.clone(),
+            },
+            PlannedEdit {
+                anchor: r"C:\other\lib.rs".into(),
+                change,
+            },
+        ];
+        let (owned, text) = collect_edit_sites(dir.path(), "src/lib.rs", &plans);
+        assert_eq!(owned.len(), 1);
+        assert_eq!(owned[0].0, "src/lib.rs");
+        assert_eq!(text.as_deref(), Some("fn a() {}\nfn b() {}\n"));
+    }
 }
