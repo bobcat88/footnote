@@ -1228,6 +1228,32 @@ fn meta(c: &Connection, key: &str) -> Option<String> {
         .flatten()
 }
 
+/// Whether the graph's `stamps` can be trusted (written by this sync version), as [`check`] decides it.
+fn stamps_usable(c: &Connection) -> bool {
+    meta(c, "sync_version").as_deref() == Some(SYNC_VERSION) && has_table(c, "stamps")
+}
+
+/// The start of the racy window: a stamp whose time is at or after it may hide a same-tick change.
+fn racy_from(c: &Connection) -> i64 {
+    meta(c, "stamped_at")
+        .and_then(|v| v.parse::<i64>().ok())
+        .map_or(i64::MIN, |at| at.saturating_sub(RACY_NS))
+}
+
+fn is_racy(mtime: i64, racy_from: i64) -> bool {
+    mtime >= racy_from
+}
+
+/// The racy window's start when the graph's `stamps` can vouch for files, `None` when every file must be hashed.
+pub(crate) fn stamps_racy_from(c: &Connection) -> Option<i64> {
+    stamps_usable(c).then(|| racy_from(c))
+}
+
+/// Whether a file's stamp still vouches for its stored hash: the same size and time on disk, taken outside the racy window.
+pub(crate) fn stamp_holds(meta: &std::fs::Metadata, size: u64, mtime: i64, racy_from: i64) -> bool {
+    meta.len() == size && ts::mtime_ns(meta) == mtime && !is_racy(mtime, racy_from)
+}
+
 fn check_now(db: &Path) -> Result<Freshness> {
     let c = crate::open_reader(db)?;
     let root = PathBuf::from(meta(&c, "root").context("graph has no root")?);
@@ -1253,7 +1279,7 @@ fn check_now(db: &Path) -> Result<Freshness> {
             .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
             .and_then(|d| i64::try_from(d.as_secs()).ok());
     }
-    if meta(&c, "sync_version").as_deref() != Some(SYNC_VERSION) || !has_table(&c, "stamps") {
+    if !stamps_usable(&c) {
         return Ok(f);
     }
     f.tracked = true;
@@ -1277,9 +1303,7 @@ fn check_now(db: &Path) -> Result<Freshness> {
         q.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?
             .collect::<rusqlite::Result<_>>()?
     };
-    let racy_from = meta(&c, "stamped_at")
-        .and_then(|v| v.parse::<i64>().ok())
-        .map_or(i64::MIN, |at| at.saturating_sub(RACY_NS));
+    let racy_from = racy_from(&c);
     drop(c);
     let mut by_dir: HashMap<&str, Vec<(&str, &str)>> = HashMap::new();
     for p in stamps.keys() {
@@ -1326,7 +1350,7 @@ fn check_now(db: &Path) -> Result<Freshness> {
                     let stat_moved = (size != s0 || mtime != m0)
                         && std::fs::metadata(root.join(rel))
                             .map_or(true, |m| m.len() != *s0 || ts::mtime_ns(&m) != *m0);
-                    if stat_moved || *m0 >= racy_from {
+                    if stat_moved || is_racy(*m0, racy_from) {
                         if hash_file(&root, rel).as_deref() != Some(sha0.as_str()) {
                             f.edited.push((*rel).to_string());
                         } else if stat_moved {
