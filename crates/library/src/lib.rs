@@ -189,6 +189,8 @@ struct WorkItem {
     ext: String,
     stamp: Option<Stamp>,
     old: Option<Known>,
+    /// Size at the walk; already counted against the byte limit.
+    stat_len: u64,
 }
 
 enum WorkKind {
@@ -287,6 +289,7 @@ pub fn index_with(
         seen,
         unchanged,
         mut total_bytes,
+        mut limit_bytes,
         work_items,
         mut problems,
     } = collect_work_items(
@@ -317,7 +320,9 @@ pub fn index_with(
         total_bytes += item.bytes_len;
         let seen_so_far = unchanged + idx + 1;
         progress(seen_so_far as u64, total_bytes);
-        if total_bytes > max_bytes {
+        // The walk already counted the stat size; only a file that grew since adds to the limit.
+        limit_bytes += item.bytes_len.saturating_sub(work_items[idx].stat_len);
+        if limit_bytes > max_bytes {
             bail!("index scan byte limit exceeded ({max_mib} MiB); raise it with --max-mib");
         }
         hashed += 1;
@@ -437,6 +442,8 @@ fn collect_work_items(
     let mut seen = std::collections::HashSet::new();
     let mut unchanged = 0;
     let mut total_bytes = 0_u64;
+    // Unchanged and changed files by stat size: the limit is checked before anything is read.
+    let mut limit_bytes = 0_u64;
     let mut work_items = Vec::new();
     // Sorted: the same files get the same ids on every platform (NTFS lists by name, Linux file systems do not).
     for entry in WalkDir::new(root)
@@ -499,8 +506,9 @@ fn collect_work_items(
             && stat_trusted(config.scan, now, k.recorded, k.id, config.next_run)
         {
             total_bytes += meta.len();
+            limit_bytes += meta.len();
             progress(seen.len() as u64, total_bytes);
-            if total_bytes > config.max_bytes {
+            if limit_bytes > config.max_bytes {
                 bail!(
                     "index scan byte limit exceeded ({} MiB); raise it with --max-mib",
                     config.max_mib
@@ -509,18 +517,27 @@ fn collect_work_items(
             unchanged += 1;
             continue;
         }
+        limit_bytes += meta.len();
+        if limit_bytes > config.max_bytes {
+            bail!(
+                "index scan byte limit exceeded ({} MiB); raise it with --max-mib",
+                config.max_mib
+            );
+        }
         work_items.push(WorkItem {
             path,
             fs_path: e.path().to_path_buf(),
             ext,
             stamp: now,
             old,
+            stat_len: meta.len(),
         });
     }
     Ok(Collected {
         seen,
         unchanged,
         total_bytes,
+        limit_bytes,
         work_items,
         problems,
     })
@@ -547,6 +564,7 @@ struct Collected {
     seen: std::collections::HashSet<String>,
     unchanged: usize,
     total_bytes: u64,
+    limit_bytes: u64,
     work_items: Vec<WorkItem>,
     problems: Problems,
 }
@@ -970,6 +988,30 @@ mod tests {
     }
 
     #[test]
+    fn byte_limit_bails_before_any_file_is_read() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("corpus");
+        fs::create_dir_all(&root).unwrap();
+        let mut c = footnote_search::store::open(&dir.path().join("lib.db"), true).unwrap();
+        // Over the 16 MiB read cap: a read would fail this file alone and the scan would succeed.
+        fs::File::create(root.join("huge.txt"))
+            .unwrap()
+            .set_len(17 * 1024 * 1024)
+            .unwrap();
+        let err = index_with(
+            &mut c,
+            &root,
+            std::slice::from_ref(&root),
+            1_000,
+            1,
+            Scan::Full,
+            &mut |_, _| {},
+        )
+        .unwrap_err();
+        assert!(err.to_string().contains("byte limit"), "{err}");
+    }
+
+    #[test]
     fn aborted_scan_keeps_committed_files_and_does_not_mark_deleted() {
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path().join("corpus");
@@ -990,7 +1032,7 @@ mod tests {
         run(&mut c, 128).unwrap();
         fs::remove_file(root.join("old.txt")).unwrap();
 
-        // The walk counts only unchanged files, so the worker pass trips the 1 MiB limit on the 6th of 8 x 200 kB files.
+        // The walk counts every file by stat size, so 8 x 200 kB trips the 1 MiB limit before any read.
         for i in 0..8 {
             fs::write(root.join(format!("big_{i}.txt")), "word ".repeat(40_000)).unwrap();
         }
@@ -1000,8 +1042,8 @@ mod tests {
         let count = |sql: &str| -> i64 { c.query_row(sql, [], |r| r.get(0)).unwrap() };
         assert_eq!(
             count("SELECT count(*) FROM sources WHERE path LIKE '%big_%'"),
-            5,
-            "files applied before the failure stay committed"
+            0,
+            "the early bail reads and applies nothing"
         );
         assert_eq!(
             count("SELECT count(*) FROM sources WHERE path LIKE '%old.txt' AND status='indexed'"),
