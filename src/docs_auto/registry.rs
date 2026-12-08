@@ -29,9 +29,12 @@ fn registry_config(eco: &str) -> Option<(&'static str, &'static str)> {
 
 pub(super) fn host_of(raw_url: &str) -> Option<String> {
     Url::parse(raw_url).ok().and_then(|u| {
-        u.host_str().map(|h| match u.port() {
-            Some(p) => format!("{h}:{p}"),
-            None => h.to_string(),
+        u.host_str().map(|h| {
+            let h = h.trim_end_matches('.').to_ascii_lowercase();
+            match u.port() {
+                Some(p) => format!("{h}:{p}"),
+                None => h,
+            }
         })
     })
 }

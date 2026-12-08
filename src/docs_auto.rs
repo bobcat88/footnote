@@ -155,6 +155,43 @@ fn resolve_project_root(state: &Path, project: &str) -> Result<PathBuf> {
     bail!("unknown project `{project}` (pass an existing folder path or indexed project name)")
 }
 
+/// Resolve documentation hosts for uncached libraries and combine them with registry hosts.
+fn resolve_hosts_for_libs(
+    state: &Path,
+    libs: &[Lib],
+) -> Result<(Vec<String>, Vec<Option<String>>)> {
+    let mut hosts = BTreeSet::new();
+    let mut uncached_indices = Vec::new();
+    let mut uncached_libs = Vec::new();
+    for (i, l) in libs.iter().enumerate() {
+        let base = registry::registry_base(&l.eco);
+        if let Some(h) = registry::host_of(&base) {
+            hosts.insert(h);
+        }
+        if l.eco == "cargo" && std::env::var_os("FOOTNOTE_CRATES_IO_URL").is_none() {
+            hosts.insert("docs.rs".to_string());
+        }
+        if cached_key(state, l, libs)?.is_none() {
+            uncached_indices.push(i);
+            uncached_libs.push(l);
+        }
+    }
+    let mut doc_hosts = vec![None; libs.len()];
+    if !uncached_libs.is_empty() {
+        let agent = registry::http_agent(false);
+        let outcomes = registry::resolve_all(&agent, uncached_libs);
+        for (idx, outcome) in uncached_indices.into_iter().zip(outcomes) {
+            if let Ok(url) = outcome
+                && let Some(h) = registry::host_of(&url)
+            {
+                hosts.insert(h.clone());
+                doc_hosts[idx] = Some(h);
+            }
+        }
+    }
+    Ok((hosts.into_iter().collect(), doc_hosts))
+}
+
 /// Offline: compute the registry/docs hosts that would be contacted for `libs`.
 fn hosts_for_libs(libs: &[Lib]) -> Vec<String> {
     let mut hosts = BTreeSet::new();
@@ -168,6 +205,16 @@ fn hosts_for_libs(libs: &[Lib]) -> Vec<String> {
         }
     }
     hosts.into_iter().collect()
+}
+
+fn lib_json_with_host(l: &Lib, docs_host: Option<&str>) -> Value {
+    let mut v = lib_json(l);
+    if let Some(h) = docs_host
+        && let Some(obj) = v.as_object_mut()
+    {
+        obj.insert("docs_host".into(), json!(h));
+    }
+    v
 }
 
 fn lib_json(l: &Lib) -> Value {
@@ -342,10 +389,10 @@ pub fn run(state: &Path, project: Option<&str>, yes: bool, no: bool, a: &Add) ->
     let root = resolve_project_root(state, project_arg)?;
     let key = key_for(&root);
     let libs = stack::detected_libs(&root)?;
-    let hosts = hosts_for_libs(&libs);
-    let lib_values: Vec<Value> = libs.iter().map(lib_json).collect();
 
     if no {
+        let hosts = hosts_for_libs(&libs);
+        let lib_values: Vec<Value> = libs.iter().map(lib_json).collect();
         let mut store = load_store_strict(state)?;
         fold_project_key(&mut store, &key);
         store.projects.insert(
@@ -388,6 +435,31 @@ pub fn run(state: &Path, project: Option<&str>, yes: bool, no: bool, a: &Add) ->
         }));
     }
 
+    let store_snapshot = load_store(state);
+    let existing = store_snapshot.projects.get(&key).or_else(|| {
+        #[cfg(windows)]
+        {
+            legacy_project_key(&store_snapshot, &key)
+                .and_then(|old| store_snapshot.projects.get(old))
+        }
+        #[cfg(not(windows))]
+        {
+            None
+        }
+    });
+    let consent = existing.and_then(|p| p.consent);
+
+    let (hosts, doc_hosts) = if crawler_enabled && (yes || consent != Some(false)) {
+        resolve_hosts_for_libs(state, &libs)?
+    } else {
+        (hosts_for_libs(&libs), vec![None; libs.len()])
+    };
+    let lib_values: Vec<Value> = libs
+        .iter()
+        .zip(&doc_hosts)
+        .map(|(l, h)| lib_json_with_host(l, h.as_deref()))
+        .collect();
+
     if yes {
         let mut store = load_store_strict(state)?;
         fold_project_key(&mut store, &key);
@@ -407,19 +479,7 @@ pub fn run(state: &Path, project: Option<&str>, yes: bool, no: bool, a: &Add) ->
         return sync_approved(state, &root, &libs, a);
     }
 
-    // Status / preview for one project without network calls.
-    let store = load_store(state);
-    let existing = store.projects.get(&key).or_else(|| {
-        #[cfg(windows)]
-        {
-            legacy_project_key(&store, &key).and_then(|old| store.projects.get(old))
-        }
-        #[cfg(not(windows))]
-        {
-            None
-        }
-    });
-    let consent = existing.and_then(|p| p.consent);
+    // Status / preview for one project: resolves uncached hosts unless crawler is disabled or declined.
     Ok(json!({
         "status": status_str(consent),
         "enabled": enabled,
@@ -436,12 +496,21 @@ pub fn run(state: &Path, project: Option<&str>, yes: bool, no: bool, a: &Add) ->
 
 fn sync_approved(state: &Path, root: &Path, libs: &[Lib], a: &Add) -> Result<Value> {
     let key = key_for(root);
-    let hosts = hosts_for_libs(libs);
-    let lib_values: Vec<Value> = libs.iter().map(lib_json).collect();
+    let mut store = load_store_strict(state)?;
+    fold_project_key(&mut store, &key);
+    let preserved_hosts: Vec<String> = store
+        .projects
+        .get(&key)
+        .map(|p| p.hosts.clone())
+        .unwrap_or_default();
+    let approved_hosts: BTreeSet<String> = preserved_hosts
+        .iter()
+        .map(|h| h.trim_end_matches('.').to_ascii_lowercase())
+        .collect();
 
     let mut cached = Vec::new();
     let mut uncached = Vec::new();
-    for l in libs {
+    for (idx, l) in libs.iter().enumerate() {
         if let Some((site, version)) = cached_key(state, l, libs)? {
             cached.push(json!({
                 "name": l.name,
@@ -451,18 +520,59 @@ fn sync_approved(state: &Path, root: &Path, libs: &[Lib], a: &Add) -> Result<Val
             }));
         } else {
             let (site, version) = cache_key(l);
-            uncached.push((l, site, version));
+            uncached.push((idx, l, site, version));
         }
     }
 
+    let mut doc_hosts: Vec<Option<String>> = vec![None; libs.len()];
     let mut skipped = Vec::new();
+    let mut resolvable = Vec::new();
+    for (idx, l, site, version) in uncached {
+        let reg_host = registry::host_of(&registry::registry_base(&l.eco));
+        if reg_host
+            .as_ref()
+            .is_some_and(|h| approved_hosts.contains(h))
+        {
+            resolvable.push((idx, l, site, version));
+        } else {
+            skipped.push(json!({
+                "name": l.name,
+                "ecosystem": l.eco,
+                "version": l.version,
+                "host": reg_host,
+                "reason": format!(
+                    "registry host `{}` is not in approved hosts; run `footnote docs auto --yes` to approve",
+                    reg_host.as_deref().unwrap_or("unknown")
+                ),
+            }));
+        }
+    }
+
     let mut resolved: Vec<(String, String, String, String)> = Vec::new();
-    if !uncached.is_empty() {
+    if !resolvable.is_empty() {
         let agent = registry::http_agent(false);
-        let outcomes = registry::resolve_all(&agent, uncached.iter().map(|(l, _, _)| *l).collect());
-        for ((l, site, version), outcome) in uncached.into_iter().zip(outcomes) {
+        let outcomes =
+            registry::resolve_all(&agent, resolvable.iter().map(|(_, l, _, _)| *l).collect());
+        for ((idx, l, site, version), outcome) in resolvable.into_iter().zip(outcomes) {
             match outcome {
-                Ok(url) => resolved.push((url, site, version, l.name.clone())),
+                Ok(url) => {
+                    let host = registry::host_of(&url);
+                    doc_hosts[idx] = host.clone();
+                    if host.as_ref().is_some_and(|h| approved_hosts.contains(h)) {
+                        resolved.push((url, site, version, l.name.clone()));
+                    } else {
+                        skipped.push(json!({
+                            "name": l.name,
+                            "ecosystem": l.eco,
+                            "version": l.version,
+                            "host": host,
+                            "reason": format!(
+                                "host `{}` is not in approved hosts; run `footnote docs auto --yes` to approve",
+                                host.as_deref().unwrap_or("unknown")
+                            ),
+                        }));
+                    }
+                }
                 Err(reason) => skipped.push(json!({
                     "name": l.name,
                     "ecosystem": l.eco,
@@ -472,6 +582,11 @@ fn sync_approved(state: &Path, root: &Path, libs: &[Lib], a: &Add) -> Result<Val
             }
         }
     }
+    let lib_values: Vec<Value> = libs
+        .iter()
+        .zip(&doc_hosts)
+        .map(|(l, h)| lib_json_with_host(l, h.as_deref()))
+        .collect();
 
     let ingest_report = if resolved.is_empty() {
         json!({"libraries": [], "embedding": "nothing to embed"})
@@ -518,7 +633,7 @@ fn sync_approved(state: &Path, root: &Path, libs: &[Lib], a: &Add) -> Result<Val
             name: project_name(root),
             consent: Some(true),
             libraries: lib_values,
-            hosts,
+            hosts: preserved_hosts,
             updated_unix: now_unix(),
             last_run: Some(last_run.clone()),
         },
@@ -1041,5 +1156,262 @@ mod tests {
         fold_project_key(&mut store, &key);
         assert_eq!(store.projects[&key].consent, Some(false));
         assert_eq!(store.projects.len(), 1);
+    }
+
+    fn setup_npm_project(dir: &Path, pkg_name: &str) {
+        std::fs::create_dir_all(dir).unwrap();
+        std::fs::write(
+            dir.join("package.json"),
+            format!(r#"{{"name":"app","dependencies":{{"{pkg_name}":"1.0.0"}}}}"#),
+        )
+        .unwrap();
+    }
+
+    fn default_add() -> Add<'static> {
+        Add {
+            url: None,
+            from: None,
+            site: None,
+            version: None,
+            max_pages: 1000,
+            models: &[],
+            no_embed: true,
+            force: false,
+        }
+    }
+
+    static NPM_ENV_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    struct ClearEnvOnDrop(&'static str);
+    impl Drop for ClearEnvOnDrop {
+        fn drop(&mut self) {
+            unsafe { std::env::remove_var(self.0) };
+        }
+    }
+
+    #[test]
+    fn preview_lists_resolved_docs_host_for_uncached_library() {
+        let _guard = NPM_ENV_LOCK.lock().unwrap();
+        let t = tempfile::tempdir().unwrap();
+        let state = t.path().join("state");
+        let proj = t.path().join("proj");
+        setup_npm_project(&proj, "demo-pkg");
+
+        let packument = r#"{
+            "dist-tags": {"latest": "1.0.0"},
+            "versions": {"1.0.0": {"homepage": "https://docs-host.example/demo"}}
+        }"#;
+        let (port, _logged) = mock_registry(vec![("/demo-pkg", packument)], None);
+        let reg_url = format!("http://127.0.0.1:{port}");
+        unsafe { std::env::set_var("FOOTNOTE_NPM_URL", &reg_url) };
+        let _env = ClearEnvOnDrop("FOOTNOTE_NPM_URL");
+
+        let out = run(
+            &state,
+            Some(&proj.to_string_lossy()),
+            false,
+            false,
+            &default_add(),
+        )
+        .unwrap();
+
+        let hosts = out["hosts"].as_array().unwrap();
+        assert!(
+            hosts
+                .iter()
+                .any(|h| h.as_str() == Some("docs-host.example")),
+            "preview hosts must include resolved docs host, got: {hosts:?}"
+        );
+        assert_eq!(out["libraries"][0]["docs_host"], "docs-host.example");
+    }
+
+    #[test]
+    fn sync_approved_skips_unapproved_host_and_crawls_after_approval() {
+        let _guard = NPM_ENV_LOCK.lock().unwrap();
+        let t = tempfile::tempdir().unwrap();
+        let state = t.path().join("state");
+        let proj = t.path().join("proj");
+        setup_npm_project(&proj, "demo-pkg");
+
+        let (doc_port, doc_logged) = mock_registry(
+            vec![(
+                "/docs",
+                "<html><body><h1>Demo Docs</h1><p>Hello world documentation.</p></body></html>",
+            )],
+            None,
+        );
+        // Use "localhost" as the docs host while registry is "127.0.0.1" so they have distinct hostnames.
+        let packument: &'static str = Box::leak(
+            format!(
+                r#"{{"dist-tags":{{"latest":"1.0.0"}},"versions":{{"1.0.0":{{"homepage":"http://localhost:{doc_port}/docs"}}}}}}"#
+            )
+            .into_boxed_str(),
+        );
+        let (reg_port, _reg_logged) = mock_registry(vec![("/demo-pkg", packument)], None);
+        let reg_url = format!("http://127.0.0.1:{reg_port}");
+        unsafe { std::env::set_var("FOOTNOTE_NPM_URL", &reg_url) };
+        let _env = ClearEnvOnDrop("FOOTNOTE_NPM_URL");
+
+        // Pre-approve only the registry host (with port), NOT localhost (docs host).
+        let root = crate::app::canonical(&proj).unwrap();
+        let key = key_for(&root);
+        let mut store = Store::default();
+        store.projects.insert(
+            key.clone(),
+            ProjectState {
+                root: key.clone(),
+                name: "proj".into(),
+                consent: Some(true),
+                libraries: Vec::new(),
+                hosts: vec![format!("127.0.0.1:{reg_port}")],
+                updated_unix: 0,
+                last_run: None,
+            },
+        );
+        save_store(&state, &store).unwrap();
+
+        let libs = stack::detected_libs(&root).unwrap();
+        let skipped_out = sync_approved(&state, &root, &libs, &default_add()).unwrap();
+        assert!(
+            doc_logged.lock().unwrap().is_empty(),
+            "unapproved host must not be crawled"
+        );
+        let skipped = skipped_out["skipped"].as_array().unwrap();
+        assert_eq!(skipped.len(), 1, "expected 1 skipped lib: {skipped_out:?}");
+        assert!(
+            skipped[0]["reason"]
+                .as_str()
+                .unwrap_or("")
+                .contains("not in approved"),
+            "expected clear unapproved-host reason, got: {:?}",
+            skipped[0]
+        );
+
+        // Now approve via `run(..., yes=true, ...)` and verify it crawls.
+        let approved_out = run(
+            &state,
+            Some(&proj.to_string_lossy()),
+            true,
+            false,
+            &default_add(),
+        )
+        .unwrap();
+
+        assert!(
+            !doc_logged.lock().unwrap().is_empty(),
+            "approved host must be crawled on subsequent run: {approved_out:?}"
+        );
+        assert_eq!(approved_out["skipped"].as_array().unwrap().len(), 0);
+    }
+
+    #[test]
+    fn preview_stays_offline_when_crawler_disabled_or_declined() {
+        let _guard = NPM_ENV_LOCK.lock().unwrap();
+        let t = tempfile::tempdir().unwrap();
+        let state = t.path().join("state");
+        let proj = t.path().join("proj");
+        setup_npm_project(&proj, "demo-pkg");
+
+        let packument = r#"{
+            "dist-tags": {"latest": "1.0.0"},
+            "versions": {"1.0.0": {"homepage": "https://docs-host.example/demo"}}
+        }"#;
+        let (reg_port, reg_logged) = mock_registry(vec![("/demo-pkg", packument)], None);
+        let reg_url = format!("http://127.0.0.1:{reg_port}");
+        unsafe { std::env::set_var("FOOTNOTE_NPM_URL", &reg_url) };
+        let _env = ClearEnvOnDrop("FOOTNOTE_NPM_URL");
+
+        footnote_core::config::set(&state, "library.crawler_enabled", "false").unwrap();
+        let disabled_out = run(
+            &state,
+            Some(&proj.to_string_lossy()),
+            false,
+            false,
+            &default_add(),
+        )
+        .unwrap();
+        assert_eq!(disabled_out["crawler_enabled"], false);
+        assert!(
+            reg_logged.lock().unwrap().is_empty(),
+            "disabled crawler must not query registries: {:?}",
+            *reg_logged.lock().unwrap()
+        );
+
+        footnote_core::config::set(&state, "library.crawler_enabled", "true").unwrap();
+        run(
+            &state,
+            Some(&proj.to_string_lossy()),
+            false,
+            true,
+            &default_add(),
+        )
+        .unwrap();
+        let declined_out = run(
+            &state,
+            Some(&proj.to_string_lossy()),
+            false,
+            false,
+            &default_add(),
+        )
+        .unwrap();
+        assert_eq!(declined_out["status"], "no");
+        assert!(
+            reg_logged.lock().unwrap().is_empty(),
+            "declined project preview must stay offline: {:?}",
+            *reg_logged.lock().unwrap()
+        );
+    }
+
+    #[test]
+    fn sync_approved_skips_unapproved_registry_host_without_network() {
+        let _guard = NPM_ENV_LOCK.lock().unwrap();
+        let t = tempfile::tempdir().unwrap();
+        let state = t.path().join("state");
+        let proj = t.path().join("proj");
+        setup_npm_project(&proj, "demo-pkg");
+
+        let packument = r#"{
+            "dist-tags": {"latest": "1.0.0"},
+            "versions": {"1.0.0": {"homepage": "https://docs-host.example/demo"}}
+        }"#;
+        let (reg_port, reg_logged) = mock_registry(vec![("/demo-pkg", packument)], None);
+        let reg_url = format!("http://127.0.0.1:{reg_port}");
+        unsafe { std::env::set_var("FOOTNOTE_NPM_URL", &reg_url) };
+        let _env = ClearEnvOnDrop("FOOTNOTE_NPM_URL");
+
+        let root = crate::app::canonical(&proj).unwrap();
+        let key = key_for(&root);
+        let mut store = Store::default();
+        store.projects.insert(
+            key.clone(),
+            ProjectState {
+                root: key.clone(),
+                name: "proj".into(),
+                consent: Some(true),
+                libraries: Vec::new(),
+                hosts: vec!["crates.io".into(), "docs.rs".into()],
+                updated_unix: 0,
+                last_run: None,
+            },
+        );
+        save_store(&state, &store).unwrap();
+
+        let libs = stack::detected_libs(&root).unwrap();
+        let out = sync_approved(&state, &root, &libs, &default_add()).unwrap();
+        assert!(
+            reg_logged.lock().unwrap().is_empty(),
+            "unapproved registry host must not be contacted: {:?}",
+            *reg_logged.lock().unwrap()
+        );
+        let skipped = out["skipped"].as_array().unwrap();
+        assert_eq!(skipped.len(), 1, "expected 1 skipped lib: {out:?}");
+        assert!(
+            skipped[0]["reason"]
+                .as_str()
+                .unwrap_or("")
+                .contains("not in approved"),
+            "expected clear unapproved-host reason, got: {:?}",
+            skipped[0]
+        );
     }
 }
