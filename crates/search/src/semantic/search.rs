@@ -1,5 +1,5 @@
 //! Hybrid search over the stored vectors, model resolution and chunk similarity.
-use super::cache::{matrix, matrix_with_fp, verified, verified_with_fp};
+use super::cache::{Verified, matrix, matrix_with_fp, verified, verified_with_fp};
 use super::fuse::{Cand, Dense, fuse};
 use super::lang::model_z_weights;
 use super::pool::query_vectors;
@@ -14,6 +14,7 @@ use rusqlite::{Connection, params};
 use serde_json::{Value, json};
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 /// A model directory with its identity and manifest, as `identity` reads them: `(directory, identity, manifest)`.
 /// A request that searches several databases resolves its models once and passes them to each one (`embedded_among`,
@@ -91,6 +92,44 @@ pub fn search_resolved(
     recipes: &[ResolvedModel],
 ) -> Result<Value> {
     check_request(q, limit, recipes.len())?;
+    check_recipes(c, recipes)?;
+    let structured = f.has_record_filters();
+    let eligible = crate::records::eligible(c, f)?;
+    // 1. lexical shortlist: chunks (Tantivy, FTS5 fallback) and structured records
+    let (visible, private) = crate::store::public_chunk_filter(c, f.only.as_ref())?;
+    let only = visible.as_ref().or(f.only.as_ref());
+    let lex = lexical_shortlist(c, q, f, only, &private)?;
+    // 2. query vectors, one per model (resident helpers; multiple cache misses encode in parallel)
+    let qvecs = query_vectors(recipes, q)?;
+    // 3. dense scores from the stored int8 vectors. Up to SCAN_LIMIT entries every vector is scored (exact, finds paraphrases and
+    //    other-language matches that share no word with the query); beyond that only the lexical shortlist is re-scored.
+    let scan = scans_every_vector(c, &recipes[0].1)?;
+    let keep = |kind: &str, id: i64| match kind {
+        "record" => eligible.as_ref().is_none_or(|ids| ids.contains(&id)),
+        _ => !structured && only.is_none_or(|o| o.contains(&id)) && !private.contains(&id),
+    };
+    let z_weights = model_z_weights(recipes, q);
+    let (dense, verified) = crate::metrics::timed!(
+        "search.vectors",
+        dense_scores(c, recipes, &qvecs, &lex, scan, keep, &z_weights)
+    )?;
+    // 4. candidates: the lexical shortlist plus the best dense entries, each checked against the live source and its signature
+    let wanted = candidate_keys(&lex, &dense);
+    let mut valid = validate_candidates(c, &wanted, verified.as_deref(), |k| {
+        dense.get(k).map(|(_, _, sig)| sig)
+    })?;
+    let (cands, with_vectors) = fusion_candidates(wanted, &valid, &dense, &lex);
+    let ranked = fuse(&cands, POOL, ALPHA);
+    // 5. build the answer: same hit shape as lexical search, de-duplicated by content
+    let (results, records) = build_answer(c, &ranked, &cands, &mut valid.hits, f, limit)?;
+    Ok(json!({
+        "mode":"hybrid_cc","results":crate::store::lean(results),"records":records,"trust":crate::store::TRUST,
+        "strategy":if scan {"full_dense_scan"} else {"lexical_shortlist"},"candidates":cands.len(),"with_vectors":with_vectors
+    }))
+}
+
+/// Refuse a model this database has not indexed, or one indexed with another embedding recipe.
+fn check_recipes(c: &Connection, recipes: &[ResolvedModel]) -> Result<()> {
     let helper = helper_hash()?;
     for (_, identity, _) in recipes {
         let stored: String = c
@@ -104,22 +143,26 @@ pub fn search_resolved(
             bail!("embedding recipe changed; run rebuild-embeddings");
         }
     }
-    let structured = f.has_record_filters();
-    let eligible = crate::records::eligible(c, f)?;
-    // 1. lexical shortlist: chunks (Tantivy, FTS5 fallback) and structured records
-    let expr = crate::store::match_expr(q);
-    let (visible, private) = crate::store::public_chunk_filter(c, f.only.as_ref())?;
-    let only = visible.as_ref().or(f.only.as_ref());
-    let allowed = |id: &i64| only.is_none_or(|o| o.contains(id)) && !private.contains(id);
-    let chunk_lex: Vec<(i64, f64)> = if structured {
+    Ok(())
+}
+
+/// Lexical scores keyed by `(kind, id)`: chunks (kind 0, none when the filters target records) and records (kind 1).
+fn lexical_shortlist(
+    c: &Connection,
+    q: &str,
+    f: &crate::records::Filters,
+    only: Option<&HashSet<i64>>,
+    private: &HashSet<i64>,
+) -> Result<HashMap<(u8, i64), f64>> {
+    let chunk_lex: Vec<(i64, f64)> = if f.has_record_filters() {
         vec![]
     } else {
         crate::metrics::timed!(
             "search.keywords",
-            crate::store::filtered_lexical_chunks(c, q, SHORTLIST, only, Some(&private))
+            crate::store::filtered_lexical_chunks(c, q, SHORTLIST, only, Some(private))
         )?
     };
-    let record_lex = crate::records::lexical_hits(c, &expr, POOL, f)?;
+    let record_lex = crate::records::lexical_hits(c, &crate::store::match_expr(q), POOL, f)?;
     let mut lex: HashMap<(u8, i64), f64> = HashMap::new();
     for (id, s) in &chunk_lex {
         lex.insert((0, *id), *s);
@@ -127,130 +170,194 @@ pub fn search_resolved(
     for (id, s) in &record_lex {
         lex.insert((1, *id), *s);
     }
-    // 2. query vectors, one per model (resident helpers; multiple cache misses encode in parallel)
-    let qvecs = query_vectors(recipes, q)?;
-    // 3. dense scores from the stored int8 vectors. Up to SCAN_LIMIT entries every vector is scored (exact, finds paraphrases and
-    //    other-language matches that share no word with the query); beyond that only the lexical shortlist is re-scored.
+    Ok(lex)
+}
+
+/// Whether the first model holds at most `scan_limit()` vectors, so every vector is scored rather than the lexical shortlist.
+fn scans_every_vector(c: &Connection, identity: &str) -> Result<bool> {
     let exceeds_limit: bool = c.query_row(
         "SELECT EXISTS(SELECT 1 FROM embeddings WHERE model=?1 LIMIT 1 OFFSET ?2)",
-        params![&recipes[0].1, scan_limit() as i64],
+        params![identity, scan_limit() as i64],
         |r| r.get(0),
     )?;
-    let scan = !exceeds_limit;
-    let keep = |kind: &str, id: i64| match kind {
-        "record" => eligible.as_ref().is_none_or(|ids| ids.contains(&id)),
-        _ => !structured && allowed(&id),
-    };
-    let z_weights = model_z_weights(recipes, q);
-    let (dense, verified) = crate::metrics::timed!(
-        "search.vectors",
-        (|| -> Result<_> {
-            Ok(if scan {
-                let snapshot = read_snapshot(c)?;
-                let c = snapshot.as_deref().unwrap_or(c);
-                let mut mats = Vec::with_capacity(recipes.len());
-                let mut fp0 = None;
-                for (idx, (_, identity, _)) in recipes.iter().enumerate() {
-                    let (m, fp) = matrix_with_fp(c, identity)?;
-                    if idx == 0 {
-                        fp0 = Some(fp);
-                    }
-                    mats.push(m);
-                }
-                if mats
-                    .iter()
-                    .zip(&qvecs)
-                    .any(|(m, qv)| !m.keys.is_empty() && m.dim != qv.len())
-                {
-                    bail!("stored vectors do not match the model's width; rebuild embeddings");
-                }
-                // Liveness and signatures are checked once per corpus state, not per candidate per search (#670).
-                let v = verified_with_fp(c, &recipes[0].1, &mats[0], fp0)?;
-                let dense = Dense::scan_weighted(
-                    &mats,
-                    &qvecs,
-                    Some(&v),
-                    |kind, id| keep(kind, id),
-                    &z_weights,
-                );
-                (dense, Some(v))
-            } else {
-                (
-                    Dense::shortlist_weighted(c, recipes, &qvecs, &lex, &z_weights)?,
-                    None,
-                )
-            })
-        })()
-    )?;
-    // 4. candidates: the lexical shortlist plus the best dense entries, each checked against the live source and its signature
-    // Only the best lexical entries can reach the fusion (it keeps the top POOL by score); twice that many are checked so that
-    // entries dropped as stale or deleted are replaced by the next ones. Validating the whole shortlist cost one query and one hash each.
+    Ok(!exceeds_limit)
+}
+
+/// Dense scores, by a full scan of a snapshot (with the verified set the scan relies on) or over the lexical shortlist.
+fn dense_scores(
+    c: &Connection,
+    recipes: &[ResolvedModel],
+    qvecs: &[Vec<f64>],
+    lex: &HashMap<(u8, i64), f64>,
+    scan: bool,
+    keep: impl Fn(&str, i64) -> bool,
+    z_weights: &[f64],
+) -> Result<(Dense, Option<Arc<Verified>>)> {
+    if !scan {
+        return Ok((
+            Dense::shortlist_weighted(c, recipes, qvecs, lex, z_weights)?,
+            None,
+        ));
+    }
+    let snapshot = read_snapshot(c)?;
+    let c = snapshot.as_deref().unwrap_or(c);
+    let mut mats = Vec::with_capacity(recipes.len());
+    let mut fp0 = None;
+    for (idx, (_, identity, _)) in recipes.iter().enumerate() {
+        let (m, fp) = matrix_with_fp(c, identity)?;
+        if idx == 0 {
+            fp0 = Some(fp);
+        }
+        mats.push(m);
+    }
+    if mats
+        .iter()
+        .zip(qvecs)
+        .any(|(m, qv)| !m.keys.is_empty() && m.dim != qv.len())
+    {
+        bail!("stored vectors do not match the model's width; rebuild embeddings");
+    }
+    // Liveness and signatures are checked once per corpus state, not per candidate per search (#670).
+    let v = verified_with_fp(c, &recipes[0].1, &mats[0], fp0)?;
+    let dense = Dense::scan_weighted(&mats, qvecs, Some(&v), keep, z_weights);
+    Ok((dense, Some(v)))
+}
+
+/// The keys to validate, sorted: the best lexical entries plus the best dense ones.
+/// Only the best lexical entries can reach the fusion (it keeps the top POOL by score); twice that many are checked so that
+/// entries dropped as stale or deleted are replaced by the next ones. Validating the whole shortlist cost one query and one hash each.
+fn candidate_keys(lex: &HashMap<(u8, i64), f64>, dense: &Dense) -> Vec<(u8, i64)> {
     let mut lex_order: Vec<((u8, i64), f64)> = lex.iter().map(|(k, v)| (*k, *v)).collect();
     lex_order.sort_by(|a, b| b.1.total_cmp(&a.1).then(a.0.cmp(&b.0)));
     let mut wanted: Vec<(u8, i64)> = lex_order.iter().take(2 * POOL).map(|(k, _)| *k).collect();
     wanted.extend(dense.top(POOL));
     wanted.sort();
     wanted.dedup();
+    wanted
+}
+
+/// What candidate validation keeps: the live chunks with the columns the answer needs, the live record ids, and the
+/// `(kind, id)` keys whose stored vector no longer matches the live row (the row stays a candidate, without its vector).
+struct Validated {
+    hits: HashMap<i64, crate::store::HitFields>,
+    records: HashSet<i64>,
+    stale: HashSet<(u8, i64)>,
+}
+
+/// Check each wanted key against the live chunk or record. With a verified set (full scan), an id it lacks is dropped and the
+/// set vouches for the signatures; without one, the vector signature `sig` gives is compared with the live row.
+fn validate_candidates<'d>(
+    c: &Connection,
+    wanted: &[(u8, i64)],
+    verified: Option<&Verified>,
+    sig: impl Fn(&(u8, i64)) -> Option<&'d str>,
+) -> Result<Validated> {
+    let ids = |kind: u8| -> Vec<i64> {
+        wanted
+            .iter()
+            .filter(|(k, _)| *k == kind)
+            .map(|(_, id)| *id)
+            .collect()
+    };
+    let mut stale = HashSet::new();
+    let hits = live_in_batches(
+        0,
+        &ids(0),
+        verified.map(|v| &v.chunks),
+        &sig,
+        &mut stale,
+        |batch| {
+            Ok(crate::store::fetch_hits_by_ids(c, batch, false)?
+                .into_iter()
+                .collect())
+        },
+        |hit, s| {
+            chunk_signature_matches(
+                s,
+                &chunk_text(&hit.heading, &hit.text),
+                &hit.sha,
+                hit.revision,
+            )
+        },
+    )?;
+    let records = live_in_batches(
+        1,
+        &ids(1),
+        verified.map(|v| &v.records),
+        &sig,
+        &mut stale,
+        |batch| {
+            let mut stmt = c.prepare(&format!(
+                "SELECT id,payload_sha256,revision FROM records WHERE id IN ({})",
+                in_placeholders(batch.len())
+            ))?;
+            let rows = stmt.query_map(rusqlite::params_from_iter(batch), |r| {
+                Ok((
+                    r.get::<_, i64>(0)?,
+                    (r.get::<_, String>(1)?, r.get::<_, i64>(2)?),
+                ))
+            })?;
+            let rows = rows.collect::<rusqlite::Result<_>>()?;
+            Ok(rows)
+        },
+        |(sha, revision), s| s == record_signature(sha, *revision),
+    )?;
+    Ok(Validated {
+        hits,
+        records: records.into_keys().collect(),
+        stale,
+    })
+}
+
+/// The validation loop chunks and records share: `fetch` reads the live rows among `ids`, `IN_BATCH_SIZE` ids at a time.
+/// With a `verified` id set, a row it lacks is dropped; without one, a row whose stored vector signature (`sig`) fails
+/// `matches` stays live and its key goes to `stale`.
+fn live_in_batches<'d, T>(
+    kind: u8,
+    ids: &[i64],
+    verified: Option<&HashSet<i64>>,
+    sig: &impl Fn(&(u8, i64)) -> Option<&'d str>,
+    stale: &mut HashSet<(u8, i64)>,
+    mut fetch: impl FnMut(&[i64]) -> Result<Vec<(i64, T)>>,
+    matches: impl Fn(&T, &str) -> bool,
+) -> Result<HashMap<i64, T>> {
+    let mut live = HashMap::with_capacity(ids.len());
+    for batch in ids.chunks(IN_BATCH_SIZE) {
+        for (id, row) in fetch(batch)? {
+            match verified {
+                Some(v) if !v.contains(&id) => continue,
+                Some(_) => {}
+                None => {
+                    if sig(&(kind, id)).is_some_and(|s| !matches(&row, s)) {
+                        stale.insert((kind, id));
+                    }
+                }
+            }
+            live.insert(id, row);
+        }
+    }
+    Ok(live)
+}
+
+/// Fusion candidates for the wanted keys still live, with their lexical score and their dense score unless the vector is
+/// stale, and how many have a dense score.
+fn fusion_candidates(
+    wanted: Vec<(u8, i64)>,
+    valid: &Validated,
+    dense: &Dense,
+    lex: &HashMap<(u8, i64), f64>,
+) -> (Vec<Cand>, usize) {
     let mut cands: Vec<Cand> = Vec::new();
     let mut with_vectors = 0usize;
-    // Validate all shortlist entries in bounded queries and retain chunk columns for winner construction.
-    let chunk_ids: Vec<i64> = wanted
-        .iter()
-        .filter(|(kind, _)| *kind == 0)
-        .map(|(_, id)| *id)
-        .collect();
-    let mut candidate_hits = crate::store::fetch_hits_by_ids(c, &chunk_ids, false)?;
-    if let Some(v) = verified.as_ref() {
-        candidate_hits.retain(|id, _| v.chunks.contains(id));
-    }
-    let mut stale_vectors = HashSet::new();
-    if verified.is_none() {
-        for hit in candidate_hits.values() {
-            if let Some((_, _, sig)) = dense.get(&(0, hit.id)) {
-                let text = chunk_text(&hit.heading, &hit.text);
-                if !chunk_signature_matches(sig, &text, &hit.sha, hit.revision) {
-                    stale_vectors.insert((0, hit.id));
-                }
-            }
-        }
-    }
-    let record_ids: Vec<i64> = wanted
-        .iter()
-        .filter(|(kind, _)| *kind == 1)
-        .map(|(_, id)| *id)
-        .collect();
-    let mut live_records = HashSet::with_capacity(record_ids.len());
-    for batch in record_ids.chunks(IN_BATCH_SIZE) {
-        let mut stmt = c.prepare(&format!(
-            "SELECT id,payload_sha256,revision FROM records WHERE id IN ({})",
-            in_placeholders(batch.len())
-        ))?;
-        let mut rows = stmt.query(rusqlite::params_from_iter(batch.iter()))?;
-        while let Some(row) = rows.next()? {
-            let id: i64 = row.get(0)?;
-            if verified.as_ref().is_some_and(|v| !v.records.contains(&id)) {
-                continue;
-            }
-            if verified.is_none()
-                && let Some((_, _, sig)) = dense.get(&(1, id))
-            {
-                let signature = record_signature(&row.get::<_, String>(1)?, row.get(2)?);
-                if sig != signature {
-                    stale_vectors.insert((1, id));
-                }
-            }
-            live_records.insert(id);
-        }
-    }
     for (kind, id) in wanted {
-        if (kind == 0 && !candidate_hits.contains_key(&id))
-            || (kind == 1 && !live_records.contains(&id))
+        if (kind == 0 && !valid.hits.contains_key(&id))
+            || (kind == 1 && !valid.records.contains(&id))
         {
             continue;
         }
         let d_entry = dense
             .get(&(kind, id))
-            .filter(|_| !stale_vectors.contains(&(kind, id)))
+            .filter(|_| !valid.stale.contains(&(kind, id)))
             .map(|(z, cos, _)| (z, cos));
         let d = d_entry.map(|(b, _)| b);
         let d_cos = d_entry.map(|(_, c)| c);
@@ -263,14 +370,25 @@ pub fn search_resolved(
             dense_cos: d_cos,
         });
     }
-    let ranked = fuse(&cands, POOL, ALPHA);
-    // 4. build the answer: same hit shape as lexical search, de-duplicated by content
+    (cands, with_vectors)
+}
+
+/// The chunk hits and records of the ranked candidates, up to `limit` together: chunks de-duplicated by content and capped
+/// per source, each with its fusion score and its dense cosine when there is one.
+fn build_answer(
+    c: &Connection,
+    ranked: &[(usize, f64)],
+    cands: &[Cand],
+    hits: &mut HashMap<i64, crate::store::HitFields>,
+    f: &crate::records::Filters,
+    limit: usize,
+) -> Result<(Vec<Value>, Vec<Value>)> {
     let mut results = Vec::new();
     let mut records = Vec::new();
     let mut seen = HashSet::new();
     let mut cap = crate::store::PerSource::new(f.per_source);
     let mut fresh = crate::store::FreshnessCache::new();
-    for (i, score) in &ranked {
+    for (i, score) in ranked {
         if results.len() + records.len() >= limit {
             break;
         }
@@ -278,7 +396,7 @@ pub fn search_resolved(
         let mut v = if cand.kind == 1 {
             crate::records::get(c, cand.id, false, None)?
         } else {
-            let Some(fields) = candidate_hits.remove(&cand.id) else {
+            let Some(fields) = hits.remove(&cand.id) else {
                 continue;
             };
             let key = (
@@ -305,10 +423,7 @@ pub fn search_resolved(
             results.push(v)
         }
     }
-    Ok(json!({
-        "mode":"hybrid_cc","results":crate::store::lean(results),"records":records,"trust":crate::store::TRUST,
-        "strategy":if scan {"full_dense_scan"} else {"lexical_shortlist"},"candidates":cands.len(),"with_vectors":with_vectors
-    }))
+    Ok((results, records))
 }
 
 /// Mean dense cosine similarity between each chunk in `targets` and each chunk in `candidates`,
@@ -602,6 +717,80 @@ mod tests {
         std::fs::remove_dir_all(&b).unwrap();
         assert!(embedded_with(&c, dirs).is_empty());
         assert_eq!(embedded_among(&c, &resolved)[0].0, b);
+    }
+
+    /// #486: candidate validation on its own. Without a verified set, a row whose vector signature is stale stays live and is
+    /// flagged stale; with one, an id the set lacks is dropped whatever its signature. An id with no live row is always dropped.
+    #[test]
+    fn validate_candidates_flags_stale_signatures_and_drops_ids_missing_from_verified() {
+        let t = tempfile::tempdir().unwrap();
+        let c = crate::store::open(&t.path().join("v.db"), true).unwrap();
+        c.execute(
+            "INSERT INTO sources(root,path,sha256,revision,status,extractor) VALUES('r','a.md','sha',1,'indexed','t')",
+            [],
+        )
+        .unwrap();
+        let src = c.last_insert_rowid();
+        let chunk = |text: &str| {
+            c.execute(
+                "INSERT INTO chunks(source_id,heading,line,text) VALUES(?1,'h',1,?2)",
+                params![src, text],
+            )
+            .unwrap();
+            c.last_insert_rowid()
+        };
+        let record = |fingerprint: &str| {
+            c.execute(
+                "INSERT INTO records(fingerprint,payload,payload_sha256,status,revision) VALUES(?1,'{}','p','validated',2)",
+                [fingerprint],
+            )
+            .unwrap();
+            c.last_insert_rowid()
+        };
+        let (fresh, edited) = (chunk("fresh"), chunk("edited"));
+        let (current, revised) = (record("a"), record("b"));
+        let sigs: std::collections::HashMap<(u8, i64), String> = [
+            ((0, fresh), chunk_vector_signature("h", "fresh")),
+            ((0, edited), chunk_vector_signature("h", "before the edit")),
+            ((1, current), record_signature("p", 2)),
+            ((1, revised), record_signature("p", 1)),
+        ]
+        .into_iter()
+        .collect();
+        let sig = |k: &(u8, i64)| sigs.get(k).map(String::as_str);
+        let mut wanted = vec![
+            (0, fresh),
+            (0, edited),
+            (0, i64::MAX),
+            (1, current),
+            (1, revised),
+            (1, i64::MAX),
+        ];
+        wanted.sort_unstable();
+
+        let v = validate_candidates(&c, &wanted, None, sig).unwrap();
+        let mut hits: Vec<i64> = v.hits.keys().copied().collect();
+        hits.sort_unstable();
+        assert_eq!(
+            hits,
+            vec![fresh, edited],
+            "stale rows stay live, missing ids do not"
+        );
+        assert_eq!(v.records, HashSet::from([current, revised]));
+        assert_eq!(v.stale, HashSet::from([(0, edited), (1, revised)]));
+
+        let verified = Verified {
+            current: vec![],
+            chunks: HashSet::from([edited]),
+            records: HashSet::from([current]),
+        };
+        let v = validate_candidates(&c, &wanted, Some(&verified), sig).unwrap();
+        assert_eq!(v.hits.keys().copied().collect::<Vec<_>>(), vec![edited]);
+        assert_eq!(v.records, HashSet::from([current]));
+        assert!(
+            v.stale.is_empty(),
+            "the verified set vouches for signatures"
+        );
     }
 
     #[test]
