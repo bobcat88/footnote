@@ -61,6 +61,7 @@ const Skills = lazy(() => import("./Skills.jsx"));
 const Usage = lazy(() => import("./Usage.jsx"));
 const ProjectsScreen = lazy(() => import("./Screens.jsx").then((m) => ({ default: m.Projects })));
 const Models = lazy(() => import("./Screens.jsx").then((m) => ({ default: m.Models })));
+const Plugins = lazy(() => import("./Plugins.jsx"));
 const ActivityScreen = lazy(() => import("./Screens.jsx").then((m) => ({ default: m.Activity })));
 const ProjectCard = lazy(() => import("./Screens.jsx").then((m) => ({ default: m.ProjectCard })));
 
@@ -276,6 +277,8 @@ export default function App() {
             <ProjectsScreen projects={projects} refresh={refresh} />
           ) : screen === "models" ? (
             <Models refresh={refresh} memories={status?.products?.memory?.memories} />
+          ) : screen === "plugins" ? (
+            <Plugins />
           ) : screen === "memory" ? (
             <Memory refresh={refresh} />
           ) : screen === "library" ? (
@@ -756,6 +759,8 @@ function Sidebar({ status, projects, inboxCounts, screen, go, collapsed }) {
           <span className="n">{status ? `${models.filter((m) => m.installed).length} / ${models.length}` : ""}</span>,
           status ? `Models · ${models.filter((m) => m.installed).length} / ${models.length}` : "Models",
         );
+      case "plugins":
+        return item("plugins", Plug, entry.label);
       case "projects":
         return item(
           "projects",

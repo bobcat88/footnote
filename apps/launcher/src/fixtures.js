@@ -457,6 +457,8 @@ const sampleFiles = (opts, key) => {
       { name: "team-handbook.db", path: "C:/Users/sample/team-handbook.db", bytes: 6_400_000 },
       { name: "sqlite-guide-3.47.fnbundle", path: "C:/Users/sample/sqlite-guide-3.47.fnbundle", bytes: 4_800_000 },
       { name: "third-party-app.db", path: "C:/Users/sample/third-party-app.db", bytes: 920_000 },
+      { name: "ggml-vulkan.dll", path: "C:/Users/sample/ggml-vulkan.dll", bytes: 43_912_704 },
+      { name: "ggml-vulkan.dll.sig", path: "C:/Users/sample/ggml-vulkan.dll.sig", bytes: 64 },
     ],
     "D:/docs": [
       { name: "team-handbook.db", path: "D:/docs/team-handbook.db", bytes: 6_400_000 },
@@ -677,6 +679,104 @@ export const fixtures = {
       { product: "library", state: "empty", results: [] },
       { product: "code", state: "empty", results: [] }] },
   },
+};
+
+// Engine plugins (#388): the exact shapes of `footnote plugins list | install | verify | remove | upgrade` (src/plugins.rs).
+const PLUGIN_RELEASE = "https://gitlab.com/johanproust/footnote/-/releases/v0.17.0";
+const PLUGIN_RELEASE_NEXT = "https://gitlab.com/johanproust/footnote/-/releases/v0.18.0";
+const PLUGIN_KEY_ID = "7c4e1a9b3f20d6e8";
+const PLUGIN_VERIFICATION = `the file's SHA-256 and its Ed25519 signature by a pinned Footnote release key (key id ${PLUGIN_KEY_ID}) are checked before the file is placed; the recorded SHA-256, engine version, ABI and company policy are checked again before each load or use; SHA-256 pinned in this engine`;
+const GPU_PATH = "C:/Users/sample/AppData/Local/footnote/gpu/ggml-vulkan.dll";
+const GPU_SHA = "9f2c41d07be35a8e6c1f0d94b7a2e58c3d6f10a4b9e72c85d0f3a6e1b4c79d22";
+const hoursAgo = (h) => Math.floor(Date.now() / 1000) - Math.round(h * 3600);
+/** One `plugins list` row; defaults to the installed and verified GPU add-on. */
+const pluginRow = (over = {}) => ({
+  id: "gpu-vulkan", name: "Vulkan GPU acceleration",
+  purpose: "Accelerate Library document embeddings on a discrete Vulkan GPU (~6x faster bulk indexing)",
+  trigger: "Discrete GPU with Vulkan driver present", platform: "windows-x64", version: "0.17.0",
+  installed_version: "0.17.0", abi_version: 1, required_abi_version: 1, estimated_bytes: 44_000_000, size_bytes: 43_912_704,
+  source: PLUGIN_RELEASE, installed: true, enabled: true, verified: true, last_verified: hoursAgo(2), path: GPU_PATH,
+  policy: { action: "allow", reason: null }, needs_upgrade: false, abi_mismatch: false, ...over,
+});
+/** A plugin before it is installed: no receipt, so every installed field is null. */
+const notInstalled = (over = {}) => pluginRow({ installed_version: null, abi_version: null, size_bytes: null, installed: false,
+  enabled: false, verified: false, last_verified: null, path: null, ...over });
+const pluginList = (plugins, over = {}) => ({ platform: "windows-x64", engine_version: "0.17.0", abi_version: 1, plugins, ...over });
+/** `plugins install <id>` without `--yes`: the offer, and nothing fetched. */
+const pluginOffer = (p) => ({ needs_consent: true, installed: false, plugin: {
+  id: p.id, name: p.name, purpose: p.purpose, reason: p.trigger, trigger: p.trigger, platform: p.platform, version: p.version,
+  abi_version: p.required_abi_version, size_bytes: p.estimated_bytes, source: PLUGIN_RELEASE, verification: PLUGIN_VERIFICATION,
+  command: `footnote plugins install ${p.id} --yes` } });
+const pluginInstalled = (p, pre_approved = false) => ({ needs_consent: false, installed: true, pre_approved,
+  result: { enabled: true, cached: false }, plugin: pluginRow({ ...p, installed: true, verified: true, last_verified: hoursAgo(0) }) });
+const pluginVerified = (id = "gpu-vulkan") => ({ id, verified: true, version: "0.17.0", abi_version: 1, sha256: GPU_SHA, last_verified: hoursAgo(0) });
+const noUpgrade = { upgraded: [], pending: [], failed: [], up_to_date: ["gpu-vulkan"] };
+const nothingInstalled = { "plugins verify": { verified: true, plugins: [] }, "plugins upgrade": { upgraded: [], pending: [], failed: [], up_to_date: [] } };
+/** A second catalog entry the sample states use to show allow and pre-approve side by side (invented sample data). */
+const ocrRow = (over = {}) => notInstalled({ id: "pdf-ocr", name: "Scanned PDF text recognition",
+  purpose: "Read text from scanned PDF pages and images while a Library indexes them",
+  trigger: "A Library folder holds scanned PDFs or images", estimated_bytes: 61_000_000, ...over });
+const pluginReads = (list, extra = {}) => ({
+  "plugins list": list,
+  "plugins install gpu-vulkan": pluginOffer(notInstalled()),
+  "plugins install gpu-vulkan --yes": pluginInstalled(notInstalled()),
+  "plugins install pdf-ocr": pluginOffer(ocrRow()),
+  "plugins install pdf-ocr --yes": pluginInstalled(ocrRow()),
+  "plugins verify gpu-vulkan": pluginVerified(),
+  "plugins verify": { verified: true, plugins: [pluginVerified()] },
+  "plugins remove gpu-vulkan": { enabled: false, removed: true, restart_required: false, live_worker_blocks_removal: false, id: "gpu-vulkan" },
+  "plugins upgrade": noUpgrade,
+  "plugins upgrade --yes": noUpgrade,
+  "gpu restart": { stopped: 1, removed_pending_addon: true, resumed_docs: false },
+  ...extra,
+});
+Object.assign(fixtures.ok, pluginReads(pluginList([pluginRow()])));
+Object.assign(fixtures.empty, pluginReads(pluginList([notInstalled()]), nothingInstalled));
+// Company policy (plugins.json): the GPU add-on is forbidden with a reason; the OCR plugin is pre-approved, so asking for it
+// installs it at once and the answer says so.
+const OCR_PRE = { action: "pre_approve", reason: "approved by IT for the records team" };
+fixtures.policy = {
+  ...fixtures.ok,
+  ...pluginReads(pluginList([
+    notInstalled({ policy: { action: "forbid", reason: "managed laptops keep the GPU free for video calls" } }),
+    ocrRow({ policy: OCR_PRE }),
+  ]), {
+    ...nothingInstalled,
+    "plugins install gpu-vulkan": { error: "plugin gpu-vulkan is blocked by your organisation's policy: managed laptops keep the GPU free for video calls" },
+    "plugins install pdf-ocr": pluginInstalled(ocrRow({ policy: OCR_PRE }), true),
+    "plugins install pdf-ocr --yes": pluginInstalled(ocrRow({ policy: OCR_PRE }), true),
+  }),
+};
+// A consented download in progress: the install never answers and `jobs` reports its bytes.
+fixtures.plugin_downloading = {
+  ...fixtures.empty,
+  jobs: { jobs: [{ kind: "gpu.download", label: "ggml-vulkan.dll", state: "running", unit: "bytes", done: 18_400_000, total: 44_000_000 }], total: 1, hidden: 0 },
+};
+// The engine moved to ABI 2; the installed add-on still speaks ABI 1, so it must be upgraded before it loads again. A live
+// worker still holds the file, so removing it needs a worker restart.
+const ABI_ERROR = "plugin gpu-vulkan was built for plugin ABI 1 but this engine loads ABI 2; run `footnote plugins upgrade --yes`";
+fixtures.plugin_abi_mismatch = {
+  ...fixtures.ok,
+  ...pluginReads(pluginList([pluginRow({ version: "0.18.0", required_abi_version: 2, verified: false, needs_upgrade: true,
+    abi_mismatch: true, last_verified: hoursAgo(26) })], { engine_version: "0.18.0", abi_version: 2 }), {
+    "plugins verify gpu-vulkan": { error: ABI_ERROR },
+    "plugins verify": { verified: false, plugins: [{ id: "gpu-vulkan", verified: false, error: ABI_ERROR }] },
+    "plugins upgrade": { upgraded: [], pending: [{ id: "gpu-vulkan", from: "0.17.0", to: "0.18.0", size_bytes: 44_000_000,
+      source: PLUGIN_RELEASE_NEXT, command: "footnote plugins upgrade --yes" }], failed: [], up_to_date: [] },
+    "plugins upgrade --yes": { upgraded: [{ id: "gpu-vulkan", to: "0.18.0", result: { id: "gpu-vulkan", path: GPU_PATH, version: "0.18.0",
+      sha256: GPU_SHA, cached: false, signature_key_id: PLUGIN_KEY_ID, source: PLUGIN_RELEASE_NEXT } }], pending: [], failed: [], up_to_date: [] },
+    "plugins remove gpu-vulkan": { enabled: false, removed: false, restart_required: true, live_worker_blocks_removal: true, id: "gpu-vulkan" },
+  }),
+};
+// The file on disk no longer matches its recorded SHA-256, and a fresh download fails its signature check.
+const SHA_ERROR = "plugin gpu-vulkan's SHA-256 no longer matches the one recorded at install; remove it and install it again";
+fixtures.plugin_error = {
+  ...fixtures.ok,
+  ...pluginReads(pluginList([pluginRow({ verified: false, last_verified: hoursAgo(50) })]), {
+    "plugins verify gpu-vulkan": { error: SHA_ERROR },
+    "plugins verify": { verified: false, plugins: [{ id: "gpu-vulkan", verified: false, error: SHA_ERROR }] },
+    "plugins install gpu-vulkan --yes": { error: "ggml-vulkan.dll: the Ed25519 signature does not verify with a pinned Footnote release key; nothing was kept" },
+  }),
 };
 
 // A failed health check (#312): the last record is an error, and "Run now" fails the same way.

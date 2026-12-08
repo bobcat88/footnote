@@ -17,7 +17,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-/// The model download in progress, so `cancel_install` can stop it.
+/// The model, GPU add-on or plugin download in progress, so `cancel_install` can stop it.
 static INSTALL: Mutex<Option<Child>> = Mutex::new(None);
 /// Set before an explicit quit/restart so `RunEvent::ExitRequested` lets the process exit with zero windows open.
 static QUIT_REQUESTED: AtomicBool = AtomicBool::new(false);
@@ -62,6 +62,16 @@ fn model_name(s: &str) -> bool {
         && !s.starts_with(['-', '.'])
         && s.chars()
             .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || matches!(c, '-' | '_' | '.'))
+}
+
+/// An engine plugin id as `footnote plugins list` shows it (`gpu-vulkan`): lowercase ASCII, digits, `-` and `_`, never a
+/// path or an option.
+fn plugin_name(s: &str) -> bool {
+    !s.is_empty()
+        && s.len() <= 64
+        && !s.starts_with(['-', '.'])
+        && s.chars()
+            .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || matches!(c, '-' | '_'))
 }
 
 /// A local file or folder path as an argument: bounded, no option prefix, no control characters, never a URL scheme.
@@ -233,6 +243,23 @@ fn allowed(args: &[String]) -> bool {
         ["update", "--check"] | ["update", "--download"] => true,
         // Opt-in Vulkan GPU add-on (#677): exact fixed subcommands only.
         ["gpu", "enable" | "disable" | "restart"] => true,
+        // Engine plugins (#388). `install <id>` and `upgrade` without `--yes` only return the offer and fetch nothing;
+        // `--yes` is sent after the person confirmed that offer in the Plugins view.
+        ["plugins", "list"] | ["plugins", "verify"] => true,
+        ["plugins", "upgrade"] | ["plugins", "upgrade", "--yes"] => true,
+        ["plugins", "verify" | "remove", id] => plugin_name(id),
+        ["plugins", "install", id] | ["plugins", "install", id, "--yes"] => plugin_name(id),
+        ["plugins", "install", id, "--yes", "--from", file] => plugin_name(id) && local_path(file),
+        [
+            "plugins",
+            "install",
+            id,
+            "--yes",
+            "--from",
+            file,
+            "--sig",
+            sig,
+        ] => plugin_name(id) && local_path(file) && local_path(sig),
         ["install", "--memory"] => true,
         ["install", "--memory", "--agent", agent] => {
             matches!(
@@ -349,10 +376,7 @@ fn footnote(args: Vec<String>) -> Result<Value, String> {
         std::io::ErrorKind::NotFound => "ENGINE_MISSING".to_string(),
         _ => e.to_string(),
     };
-    let out = if (args.first().is_some_and(|a| a == "models")
-        && args.get(1).is_some_and(|a| a == "install"))
-        || args.as_slice() == ["gpu", "enable"]
-    {
+    let out = if cancellable(&args) {
         install(cmd).map_err(missing)?
     } else {
         cmd.output().map_err(missing)?
@@ -366,6 +390,18 @@ fn footnote(args: Vec<String>) -> Result<Value, String> {
         }
         None => Ok(json),
     }
+}
+
+/// Downloads `cancel_install` can stop: model installs, the GPU add-on and consented plugin installs and upgrades.
+fn cancellable(args: &[String]) -> bool {
+    let a: Vec<&str> = args.iter().map(String::as_str).collect();
+    matches!(
+        a.as_slice(),
+        ["models", "install", ..]
+            | ["gpu", "enable"]
+            | ["plugins", "install", _, "--yes", ..]
+            | ["plugins", "upgrade", "--yes"]
+    )
 }
 
 /// Run a model install so it can be cancelled: the child stays in `INSTALL` while it runs. The engine downloads to `.partial`
@@ -832,7 +868,7 @@ fn allowed_browse_file(
         exts.iter()
             .map(|e| e.trim_start_matches('.'))
             .filter(|e| {
-                ["gguf", "db", "fnbundle"]
+                ["gguf", "db", "fnbundle", "dll", "so", "dylib", "sig"]
                     .iter()
                     .any(|k| e.eq_ignore_ascii_case(k))
             })
@@ -930,7 +966,7 @@ fn hidden(_: &std::fs::DirEntry) -> bool {
     false
 }
 
-/// Stop the model download in progress, if any. Returns whether one was running.
+/// Stop the model, GPU add-on or plugin download in progress, if any. Returns whether one was running.
 #[tauri::command]
 fn cancel_install() -> bool {
     let child = INSTALL.lock().unwrap_or_else(|p| p.into_inner()).take();
@@ -2354,13 +2390,14 @@ mod tests {
     use super::{
         BoxRect, CREATE_NO_WINDOW, INSTALLER_ARGS, INSTALLER_PATH_ENV, LAUNCHER_PATH_ENV,
         PALETTE_BLUR_GRACE, READY_FALLBACK_TIMEOUT, allowed, allowed_browse_file,
-        build_installer_command_spec, build_remember_payload, dock_position, engine,
+        build_installer_command_spec, build_remember_payload, cancellable, dock_position, engine,
         hotkey_error_message, main_route_init_script, normalize_windows_outside_target,
-        palette_position, prepare_installer_command_spec, receipt_url, register_pending_reveal_in,
-        remember_memory_with, resolve_engine_path, resolve_memory_settings_from,
-        resolve_reopen_route, resolve_windows_folder_target, sanitize_route,
-        should_dismiss_palette_event, should_dismiss_palette_on_blur, should_prevent_exit,
-        should_redock_after_show, take_pending_reveal_in, tray_only, utc_date_from_secs,
+        palette_position, plugin_name, prepare_installer_command_spec, receipt_url,
+        register_pending_reveal_in, remember_memory_with, resolve_engine_path,
+        resolve_memory_settings_from, resolve_reopen_route, resolve_windows_folder_target,
+        sanitize_route, should_dismiss_palette_event, should_dismiss_palette_on_blur,
+        should_prevent_exit, should_redock_after_show, take_pending_reveal_in, tray_only,
+        utc_date_from_secs,
     };
     #[cfg(windows)]
     use super::{WindowsSystemTool, windows_engine_on_path};
@@ -2515,6 +2552,105 @@ mod tests {
 
     fn ok(a: &str) -> bool {
         allowed(&a.split(' ').map(String::from).collect::<Vec<_>>())
+    }
+
+    #[test]
+    fn plugin_commands_pass_only_with_plain_ids_and_local_files() {
+        assert!(ok("plugins list") && ok("plugins verify") && ok("plugins verify gpu-vulkan"));
+        assert!(ok("plugins install gpu-vulkan") && ok("plugins install gpu-vulkan --yes"));
+        assert!(ok(
+            "plugins install gpu-vulkan --yes --from D:/offline/ggml-vulkan.dll"
+        ));
+        assert!(ok(
+            "plugins install gpu-vulkan --yes --from D:/offline/ggml-vulkan.dll --sig D:/offline/ggml-vulkan.dll.sig"
+        ));
+        assert!(ok("plugins remove gpu-vulkan") && ok("plugins remove my_plugin2"));
+        assert!(ok("plugins upgrade") && ok("plugins upgrade --yes"));
+        // Bad ids: options, dot-led names, traversal, separators, upper case, too long, empty.
+        for id in [
+            "--yes",
+            "-x",
+            ".hidden",
+            "../gpu",
+            "a/b",
+            r"a\b",
+            "GPU",
+            "gpu.vulkan",
+            "a b",
+            "",
+        ] {
+            let args = |v: &[&str]| v.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+            assert!(!allowed(&args(&["plugins", "install", id])), "{id}");
+            assert!(!allowed(&args(&["plugins", "remove", id])), "{id}");
+            assert!(!allowed(&args(&["plugins", "verify", id])), "{id}");
+        }
+        assert!(!plugin_name(&"a".repeat(65)) && plugin_name(&"a".repeat(64)));
+        // Wrong shapes: missing subcommand, extra flags, reordered flags, `--sig` without `--from`, URLs.
+        assert!(
+            !ok("plugins")
+                && !ok("plugins status")
+                && !ok("plugins install")
+                && !ok("plugins install gpu-vulkan --yes extra")
+                && !ok("plugins install gpu-vulkan --from D:/x.dll")
+                && !ok("plugins install gpu-vulkan --from D:/x.dll --yes")
+                && !ok("plugins install gpu-vulkan --yes --sig D:/x.dll.sig")
+                && !ok("plugins install gpu-vulkan --yes --from https://example.com/x.dll")
+                && !ok(
+                    "plugins install gpu-vulkan --yes --from D:/x.dll --sig https://example.com/x.sig"
+                )
+                && !ok("plugins install gpu-vulkan --yes --from --sig")
+                && !ok("plugins remove gpu-vulkan --yes")
+                && !ok("plugins verify gpu-vulkan extra")
+                && !ok("plugins upgrade --yes extra")
+                && !ok("plugins upgrade gpu-vulkan")
+                && !ok("plugins list --all")
+        );
+        let c = |a: &str| cancellable(&a.split(' ').map(String::from).collect::<Vec<_>>());
+        assert!(
+            c("plugins install gpu-vulkan --yes")
+                && c("plugins install gpu-vulkan --yes --from D:/x.dll")
+                && c("plugins upgrade --yes")
+                && c("models install jina-v5-nano")
+                && c("gpu enable")
+                && !c("plugins install gpu-vulkan")
+                && !c("plugins upgrade")
+                && !c("plugins remove gpu-vulkan")
+                && !c("plugins verify")
+                && !c("gpu disable")
+        );
+    }
+
+    #[test]
+    fn browse_file_allows_plugin_binaries_and_signatures() {
+        let exts: Vec<String> = ["dll", "so", "dylib", "sig"].map(String::from).to_vec();
+        for f in [
+            "D:/p/ggml-vulkan.dll",
+            "/p/libggml.so",
+            "/p/libggml.DYLIB",
+            "D:/p/ggml-vulkan.dll.sig",
+        ] {
+            assert!(
+                allowed_browse_file(std::path::Path::new(f), None, Some(&exts)),
+                "{f}"
+            );
+        }
+        for f in ["D:/p/run.exe", "D:/p/readme.txt", "D:/p/noext"] {
+            assert!(
+                !allowed_browse_file(std::path::Path::new(f), None, Some(&exts)),
+                "{f}"
+            );
+        }
+        let bad: Vec<String> = ["exe", "ps1", "bat"].map(String::from).to_vec();
+        assert!(!allowed_browse_file(
+            std::path::Path::new("D:/p/run.exe"),
+            None,
+            Some(&bad)
+        ));
+        assert!(!allowed_browse_file(
+            std::path::Path::new("D:/p/ggml.dll"),
+            Some(true),
+            None
+        ));
     }
 
     #[test]

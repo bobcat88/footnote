@@ -66,6 +66,21 @@ describe("classifyCommand", () => {
     assert.equal(classifyCommand(["find", "--", "query"]).kind, "uncached");
     assert.equal(classifyCommand(["skills", "diff", "tdd"]).kind, "uncached");
   });
+
+  it("caches the plugin list and invalidates plugins on install, upgrade, remove, verify and gpu changes (#388)", () => {
+    assert.deepEqual(classifyCommand(["plugins", "list"]), { kind: "read", domain: "plugins" });
+    const changed = ["plugins", "status", "options"];
+    // Even without `--yes`, a pre-approved plugin can install or upgrade at once, so every non-list plugins call invalidates.
+    assert.deepEqual(classifyCommand(["plugins", "install", "gpu-vulkan"]), { kind: "mutation", domains: changed });
+    assert.deepEqual(classifyCommand(["plugins", "upgrade"]), { kind: "mutation", domains: changed });
+    assert.deepEqual(classifyCommand(["plugins", "install", "gpu-vulkan", "--yes"]).domains, changed);
+    assert.deepEqual(classifyCommand(["plugins", "install", "gpu-vulkan", "--yes", "--from", "D:/x.dll"]).domains, changed);
+    assert.deepEqual(classifyCommand(["plugins", "remove", "gpu-vulkan"]).domains, changed);
+    assert.deepEqual(classifyCommand(["plugins", "verify"]).domains, changed);
+    assert.deepEqual(classifyCommand(["plugins", "verify", "gpu-vulkan"]).domains, changed);
+    assert.deepEqual(classifyCommand(["plugins", "upgrade", "--yes"]).domains, changed);
+    assert.ok(classifyCommand(["gpu", "enable"]).domains.includes("plugins"));
+  });
 });
 
 describe("createFootnoteClient SWR cache, dedup, and invalidation", () => {
@@ -241,6 +256,41 @@ describe("createFootnoteClient SWR cache, dedup, and invalidation", () => {
 
     assert.equal((await client.run(["jobs"])).seq, 3);
     assert.equal((await client.run(["jobs"])).seq, 4);
+  });
+
+  it("invalidates cached plugins list after pre-approved install or upgrade without --yes (#388)", async () => {
+    let time = 0;
+    let version = 1;
+    let listCalls = 0;
+    const client = createFootnoteClient({
+      now: () => time,
+      freshMs: 1500,
+      staleMs: 10_000,
+      exec: async (args) => {
+        if (args[0] === "plugins" && args[1] === "list") {
+          listCalls++;
+          return { v: version };
+        }
+        if (args[0] === "plugins" && (args[1] === "install" || args[1] === "upgrade")) {
+          version++;
+          return { installed: true, pre_approved: true };
+        }
+        return {};
+      },
+    });
+
+    assert.equal((await client.run(["plugins", "list"])).v, 1);
+    time = 200; // within freshMs -> cache hit
+    assert.equal((await client.run(["plugins", "list"])).v, 1);
+    assert.equal(listCalls, 1);
+
+    await client.run(["plugins", "install", "pdf-ocr"]);
+    assert.equal((await client.run(["plugins", "list"])).v, 2);
+    assert.equal(listCalls, 2);
+
+    await client.run(["plugins", "upgrade"]);
+    assert.equal((await client.run(["plugins", "list"])).v, 3);
+    assert.equal(listCalls, 3);
   });
 });
 

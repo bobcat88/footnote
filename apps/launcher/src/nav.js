@@ -15,6 +15,7 @@ export const SCREENS = {
   usage: { title: "Usage", note: "tokens your agents used" },
   activity: { title: "Activity", note: "what Memory did" },
   models: { title: "Models" },
+  plugins: { title: "Plugins", note: "optional engine add-ons, verified before use" },
   projects: { title: "Projects" },
   enterprise: { title: "Footnote Enterprise" },
 };
@@ -58,6 +59,7 @@ export const NAV_GROUPS = [
 /** Infrequent configuration & workspace setup screens grouped at the foot of the rail. */
 export const SETUP_ITEMS = [
   { id: "models", label: "Models" },
+  { id: "plugins", label: "Plugins" },
   { id: "projects", label: "Projects" },
   { id: "enterprise", label: "Footnote Enterprise", subtitle: "Alias, sign-on, policies" },
 ];

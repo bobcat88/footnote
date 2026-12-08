@@ -562,6 +562,48 @@ code.cmd { font-family: var(--f-mono); font-size: var(--t-s); color: var(--text)
 .gpu-progress { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; padding-top: 2px; }
 .gpu-progress progress { width: 160px; height: 6px; accent-color: var(--acc); }
 
+
+/* Plugins (#388): engine add-ons, their verification and the consent before any download */
+.plugins-engine { display: flex; flex-wrap: wrap; gap: 4px 16px; }
+.plugins-lede { display: flex; gap: 8px; align-items: flex-start; color: var(--mute); font-size: var(--t-s); line-height: 20px;
+  max-width: 88ch; }
+.plugins-lede svg { flex: none; margin-top: 2px; color: var(--acc); }
+.plugins-note { font-size: var(--t-s); line-height: 20px; max-width: 88ch; overflow-wrap: anywhere; }
+.plugin-list { list-style: none; padding: 0; display: grid; grid-template-columns: repeat(auto-fill, minmax(460px, 1fr)); gap: 12px;
+  align-items: start; }
+.plugin-card { display: flex; flex-direction: column; gap: 10px; padding: 16px; min-width: 0; }
+.plugin-card.on { border-color: color-mix(in srgb, var(--ok) 35%, var(--line)); }
+.plugin-badge { display: inline-flex; align-items: center; gap: 5px; padding: 2px 9px; border-radius: 7px; font-size: var(--t-xs);
+  font-weight: 500; white-space: nowrap; color: var(--b); background: color-mix(in srgb, var(--b) 14%, transparent);
+  border: 1px solid color-mix(in srgb, var(--b) 38%, transparent); }
+.plugin-badge.ok { --b: var(--ok); }
+.plugin-badge.warn { --b: var(--warn); }
+.plugin-badge.bad { --b: var(--bad); }
+.plugin-badge.info { --b: var(--acc); }
+.plugin-badge.idle { --b: var(--mute); }
+.plugin-meta { display: grid; grid-template-columns: repeat(4, minmax(0, auto)); justify-content: start; gap: 8px 28px; margin: 0; }
+.plugin-meta > div { min-width: 0; }
+.plugin-meta .wide { grid-column: 1 / -1; }
+.plugin-meta dt { font-size: var(--t-xs); color: var(--dim); text-transform: uppercase; letter-spacing: 0.06em; }
+.plugin-meta dd { margin: 2px 0 0; font-size: var(--t-s); color: var(--text); font-variant-numeric: tabular-nums; }
+.plugin-src { overflow-wrap: anywhere; font-size: var(--t-xs); }
+.plugin-card .policy { max-width: none; }
+.plugin-actions { justify-content: flex-start; gap: 8px; }
+.plugin-actions .btn, .plugin-progress .btn, .plugin-consent .btn, .plugins .confirm .btn, .plugins .hero .btn { font-size: var(--t-ui); padding: 4px 12px; }
+.plugins .btn.primary:disabled, .plugins .btn.primary:disabled:hover { color: var(--dim); border-color: var(--line2);
+  background: transparent; }
+.plugin-consent { border-color: var(--acc); max-width: none; gap: 8px; }
+.plugin-consent:focus-visible { outline: 2px solid var(--acc); outline-offset: 2px; }
+.consent-meta { grid-template-columns: repeat(3, minmax(0, auto)); }
+.consent-checks { margin: 0; padding-left: 18px; display: flex; flex-direction: column; gap: 2px; font-size: var(--t-s); line-height: 20px; }
+.plugins-restart, .plugins > .plugin-consent { max-width: 96ch; }
+.plugin-progress:hover .shimmer, .plugin-progress:focus-within .shimmer { animation-play-state: paused; }
+.plugins .confirm p { max-width: none; }
+@media (max-width: 1100px) {
+  .plugin-list { grid-template-columns: minmax(0, 1fr); }
+  .plugin-meta { grid-template-columns: repeat(2, minmax(0, auto)); }
+}
+
 /* Models active pill & actions */
 .pill-ok { display: inline-flex; align-items: center; gap: 6px; padding: 2px 9px; border-radius: 7px; font-size: var(--t-xs);
   color: var(--ok); background: color-mix(in srgb, var(--ok) 14%, transparent); border: 1px solid color-mix(in srgb, var(--ok) 35%, transparent); }
