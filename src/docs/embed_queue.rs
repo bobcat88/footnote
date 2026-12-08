@@ -87,7 +87,21 @@ pub(crate) struct Now {
     pub(crate) queue: Vec<PathBuf>,
 }
 
+// Test-only counters of job-list reads and corpus opens, so tests can prove a probe skipped them (#536).
+#[cfg(test)]
+thread_local! {
+    static PROBE_COUNTS: std::cell::Cell<(usize, usize)> = const { std::cell::Cell::new((0, 0)) };
+}
+
+/// `(jobs::list calls, corpus database opens)` on this thread since it started.
+#[cfg(all(test, feature = "memory"))]
+pub(crate) fn probe_counts() -> (usize, usize) {
+    PROBE_COUNTS.with(std::cell::Cell::get)
+}
+
 pub(crate) fn now_with_queue(state: &Path, order_queue: bool) -> Now {
+    #[cfg(test)]
+    PROBE_COUNTS.with(|c| c.set((c.get().0 + 1, c.get().1)));
     let jobs = jobs::list(state)
         .ok()
         .and_then(|v| v["jobs"].as_array().cloned())
@@ -163,6 +177,8 @@ pub(crate) fn status_with_conn(
     let c = match conn {
         Some(c) => c,
         None => {
+            #[cfg(test)]
+            PROBE_COUNTS.with(|c| c.set((c.get().0, c.get().1 + 1)));
             let Ok(c) = crate::app::open(db, false) else {
                 return (("keyword-only", None), 0);
             };
