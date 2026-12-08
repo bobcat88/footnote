@@ -616,18 +616,71 @@ fn commit(
     if let Some(session) = prov.session {
         rev_meta["session"] = json!(session);
     }
-    write_json(&rev.join("meta.json"), &rev_meta)?;
-    if make_live {
-        make_live_from(&files, &live(state, scope, &stem))?;
+    if make_live && let Err(e) = make_live_from(&files, &live(state, scope, &stem)) {
+        let _ = fs::remove_dir_all(&rev);
+        return Err(e);
     }
+    write_json(&rev.join("meta.json"), &rev_meta)?;
     Ok(n)
 }
 
-fn make_live_from(files: &Path, target: &Path) -> Result<()> {
-    if target.exists() {
-        fs::remove_dir_all(target)?;
+fn rename_dir_with_retry(from: &Path, to: &Path) -> std::io::Result<()> {
+    #[cfg(windows)]
+    for delay_ms in [5u64, 10, 15, 20] {
+        match fs::rename(from, to) {
+            Ok(()) => return Ok(()),
+            Err(err) if err.kind() == std::io::ErrorKind::PermissionDenied => {
+                std::thread::sleep(std::time::Duration::from_millis(delay_ms));
+            }
+            Err(err) => return Err(err),
+        }
     }
-    copy_skill(files, target)
+    fs::rename(from, to)
+}
+
+fn make_live_from(files: &Path, target: &Path) -> Result<()> {
+    let parent = target.parent().context("live skill path needs a parent")?;
+    footnote_core::no_links(parent)?;
+    fs::create_dir_all(parent)?;
+    footnote_core::no_links(parent)?;
+    footnote_core::no_links(target)?;
+
+    let stem = target
+        .file_name()
+        .and_then(|n| n.to_str())
+        .context("live skill path needs a file name")?;
+    let staging_dir = tempfile::Builder::new()
+        .prefix(&format!(".{stem}.staging-"))
+        .tempdir_in(parent)?;
+    let staging_name = staging_dir
+        .path()
+        .file_name()
+        .and_then(|n| n.to_str())
+        .context("staging skill path needs a file name")?
+        .to_string();
+    let backup = parent.join(staging_name.replacen(".staging-", ".old-", 1));
+
+    copy_skill(files, staging_dir.path())?;
+    let staging = staging_dir.keep();
+
+    let had_target = fs::symlink_metadata(target).is_ok();
+    if had_target && let Err(e) = rename_dir_with_retry(target, &backup) {
+        let _ = fs::remove_dir_all(&staging);
+        return Err(e.into());
+    }
+
+    if let Err(e) = rename_dir_with_retry(&staging, target) {
+        if had_target {
+            let _ = rename_dir_with_retry(&backup, target);
+        }
+        let _ = fs::remove_dir_all(&staging);
+        return Err(e.into());
+    }
+
+    if had_target {
+        let _ = fs::remove_dir_all(&backup);
+    }
+    Ok(())
 }
 
 /// The most lines of one Markdown file (`SKILL.md` or a reference) an agent's prose change may change and still go live without review (#470): the larger of
@@ -1467,8 +1520,17 @@ pub fn list(state: &Path) -> Vec<Value> {
 pub fn serving(state: &Path, name: &str, project: &str) -> Option<(PathBuf, String, u64)> {
     let stem = crate::skills::file_stem(name);
     [project, "global"].into_iter().find_map(|scope| {
+        let meta_file = meta_path(state, scope, &stem);
+        if !meta_file.is_file() {
+            return None;
+        }
+        let _lock = fs::OpenOptions::new()
+            .read(true)
+            .open(history(state, scope, &stem).join(SKILL_LOCK))
+            .ok()
+            .and_then(|f| f.lock_shared().ok().map(|_| f));
         let md = live(state, scope, &stem).join("SKILL.md");
-        let meta = read_json(&meta_path(state, scope, &stem))?;
+        let meta = read_json(&meta_file)?;
         let rev = meta["revision"].as_u64()?;
         (meta["dropped"] == false && meta["name"] == name && md.is_file())
             .then(|| (md, scope.to_string(), rev))
@@ -2620,5 +2682,183 @@ mod tests {
             listed["revisions"].as_array().unwrap().len(),
             1 + threads * rounds
         );
+    }
+
+    #[test]
+    fn failed_approve_keeps_previous_live_skill_and_meta_intact() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = dir.path();
+        let v1 = skill_md("swap-fail", "v1 body");
+        revise(
+            state,
+            "swap-fail",
+            "global",
+            &changes(&[("SKILL.md", &v1)]),
+            "init",
+        )
+        .unwrap();
+
+        let v2 = skill_md("swap-fail", &"v2 line\n".repeat(30));
+        let proposed = change(
+            state,
+            "swap-fail",
+            "global",
+            &changes(&[("SKILL.md", &v2)]),
+            "rewrite",
+            Origin::Agent,
+        )
+        .unwrap();
+        assert_eq!(proposed["status"], "pending");
+        let pending_rev = proposed["revision"].as_u64().unwrap();
+
+        let rev_files = history(state, "global", "swap-fail")
+            .join(pending_rev.to_string())
+            .join("files");
+        for i in 0..=MAX_FILES {
+            fs::write(rev_files.join(format!("extra-{i}.txt")), "x").unwrap();
+        }
+
+        let err = approve(state, "swap-fail", "global").unwrap_err();
+        assert!(err.to_string().contains("at most"));
+
+        let (served_md, _, served_rev) = serving(state, "swap-fail", "global").unwrap();
+        assert_eq!(served_rev, 1);
+        assert_eq!(fs::read_to_string(&served_md).unwrap(), v1);
+
+        let meta = read_json(&meta_path(state, "global", "swap-fail")).unwrap();
+        assert_eq!(meta["revision"], 1);
+        assert_eq!(meta["pending"]["revision"], pending_rev);
+
+        let live_parent = live(state, "global", "swap-fail")
+            .parent()
+            .unwrap()
+            .to_path_buf();
+        let leftovers: Vec<_> = fs::read_dir(&live_parent)
+            .unwrap()
+            .filter_map(Result::ok)
+            .filter(|e| {
+                let n = e.file_name().to_string_lossy().into_owned();
+                n.contains(".staging-") || n.contains(".old-")
+            })
+            .collect();
+        assert!(
+            leftovers.is_empty(),
+            "leftover staging/old dirs: {leftovers:?}"
+        );
+    }
+
+    #[test]
+    fn approve_swaps_live_skill_without_leaving_staging_dirs() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = dir.path();
+        let v1 = skill_md("swap-ok", "v1 body");
+        revise(
+            state,
+            "swap-ok",
+            "global",
+            &changes(&[("SKILL.md", &v1)]),
+            "init",
+        )
+        .unwrap();
+
+        let v2 = skill_md("swap-ok", &"v2 line\n".repeat(30));
+        let proposed = change(
+            state,
+            "swap-ok",
+            "global",
+            &changes(&[("SKILL.md", &v2)]),
+            "rewrite",
+            Origin::Agent,
+        )
+        .unwrap();
+        assert_eq!(proposed["status"], "pending");
+
+        let res = approve(state, "swap-ok", "global").unwrap();
+        assert_eq!(res["status"], "approved");
+
+        let (served_md, _, served_rev) = serving(state, "swap-ok", "global").unwrap();
+        assert_eq!(served_rev, 2);
+        assert_eq!(fs::read_to_string(&served_md).unwrap(), v2);
+
+        let live_parent = live(state, "global", "swap-ok")
+            .parent()
+            .unwrap()
+            .to_path_buf();
+        let leftovers: Vec<_> = fs::read_dir(&live_parent)
+            .unwrap()
+            .filter_map(Result::ok)
+            .filter(|e| {
+                let n = e.file_name().to_string_lossy().into_owned();
+                n.contains(".staging-") || n.contains(".old-")
+            })
+            .collect();
+        assert!(
+            leftovers.is_empty(),
+            "leftover staging/old dirs: {leftovers:?}"
+        );
+    }
+
+    #[test]
+    fn serving_never_returns_none_during_concurrent_swaps() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = dir.path().to_path_buf();
+        let v1 = skill_md("swap-race", "v1 body");
+        revise(
+            &state,
+            "swap-race",
+            "global",
+            &changes(&[("SKILL.md", &v1)]),
+            "init",
+        )
+        .unwrap();
+
+        let done = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let done_w = done.clone();
+        let state_w = state.clone();
+        let writer = std::thread::spawn(move || {
+            for i in 0..15 {
+                let body = skill_md("swap-race", &format!("body {i}"));
+                revise(
+                    &state_w,
+                    "swap-race",
+                    "global",
+                    &changes(&[("SKILL.md", &body)]),
+                    "update",
+                )
+                .unwrap();
+            }
+            done_w.store(true, std::sync::atomic::Ordering::Release);
+        });
+
+        let mut reads = 0usize;
+        while !done.load(std::sync::atomic::Ordering::Acquire) || reads < 200 {
+            let Some((_, scope, rev)) = serving(&state, "swap-race", "global") else {
+                panic!("serving returned None on read {reads}");
+            };
+            assert_eq!(scope, "global");
+            assert!(rev >= 1);
+            reads += 1;
+        }
+        writer.join().unwrap();
+    }
+
+    #[test]
+    fn failed_commit_does_not_leave_live_meta_or_orphan_rev() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = dir.path();
+        fs::create_dir_all(root(state)).unwrap();
+        // Blocking the scope folder as a regular file forces make_live_from to fail.
+        fs::write(root(state).join("project-blocked"), "blocker").unwrap();
+
+        let body = skill_md("commit-fail", "body");
+        let _err = revise(
+            state,
+            "commit-fail",
+            "blocked",
+            &changes(&[("SKILL.md", &body)]),
+            "init",
+        )
+        .unwrap_err();
+        assert!(!history(state, "blocked", "commit-fail").join("1").exists());
     }
 }
