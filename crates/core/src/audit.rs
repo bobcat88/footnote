@@ -601,11 +601,37 @@ fn last_entry(file: &mut File) -> Result<Option<AuditHead>> {
 
 /// Recompute the chain. Returns `(entry_count, last_hash)` or the first break.
 pub fn verify(path: &Path, key: Option<&[u8]>) -> Result<(u64, String)> {
-    let (head, _) = verify_with_len(path, key)?;
-    Ok((head.seq, head.hash))
+    let report = verify_detailed(path, key)?;
+    Ok((report.entries as u64, report.last_hash))
+}
+
+/// What a successful [`verify_detailed`] checked.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct VerifyReport {
+    pub entries: usize,
+    pub last_hash: String,
+    /// Entries whose MAC is the pre-v2 legacy form, which covers only `seq|result_sha256|prev`: their `tool`, `args_sha256`
+    /// and `ok` are chained by the unkeyed hash only, so anyone who can edit the file can change them (#466). Always 0
+    /// without a key.
+    pub legacy_partial: usize,
+}
+
+/// Recompute the chain like [`verify`], and count the entries whose MAC authenticates only part of the entry.
+pub fn verify_detailed(path: &Path, key: Option<&[u8]>) -> Result<VerifyReport> {
+    let (head, _, legacy_partial) = verify_inner(path, key)?;
+    Ok(VerifyReport {
+        entries: usize::try_from(head.seq).context("audit entry count")?,
+        last_hash: head.hash,
+        legacy_partial,
+    })
 }
 
 fn verify_with_len(path: &Path, key: Option<&[u8]>) -> Result<(AuditHead, u64)> {
+    let (head, len, _) = verify_inner(path, key)?;
+    Ok((head, len))
+}
+
+fn verify_inner(path: &Path, key: Option<&[u8]>) -> Result<(AuditHead, u64, usize)> {
     crate::no_links(path)?;
     let file = File::open(path).with_context(|| format!("open audit log {}", path.display()))?;
     // Appends hold an exclusive lock; on Windows that lock is mandatory, so reading during another session's append failed and a
@@ -620,6 +646,7 @@ fn verify_with_len(path: &Path, key: Option<&[u8]>) -> Result<(AuditHead, u64)> 
     // a multi-byte code point straddles MAX_LINE_BYTES + 1.
     let mut buf = Vec::new();
     let mut number = 0_usize;
+    let mut legacy_partial = 0_usize;
     loop {
         buf.clear();
         number += 1;
@@ -672,6 +699,9 @@ fn verify_with_len(path: &Path, key: Option<&[u8]>) -> Result<(AuditHead, u64)> 
         {
             bail!("audit line {number}: MAC mismatch (wrong key or tampered entry)");
         }
+        if key.is_some() && version == MacVersion::Legacy {
+            legacy_partial += 1;
+        }
         head = AuditHead {
             seq,
             hash: declared,
@@ -679,7 +709,7 @@ fn verify_with_len(path: &Path, key: Option<&[u8]>) -> Result<(AuditHead, u64)> 
         };
     }
     let len = reader.into_inner().seek(SeekFrom::End(0))?;
-    Ok((head, len))
+    Ok((head, len, legacy_partial))
 }
 
 #[cfg(test)]
@@ -953,6 +983,42 @@ mod tests {
                 "{err:#}"
             );
         }
+    }
+
+    /// #466: a legacy MAC does not cover `tool`, so an edit plus a recomputed hash chain still verifies. The report must
+    /// say how many entries carry only that partial MAC.
+    #[test]
+    fn a_retooled_legacy_entry_is_reported_as_partial() {
+        let (_t, root) = clean_tempdir();
+        let path = root.join("legacy.jsonl");
+        let key = [0x42; 32];
+        let mut entry: Value = serde_json::from_str(&legacy_fixture(&key, 1, GENESIS)).unwrap();
+        entry.as_object_mut().unwrap().remove("hash");
+        entry["tool"] = json!("forged tool");
+        entry["hash"] = json!(entry_hash(GENESIS, &entry).unwrap());
+        std::fs::write(&path, format!("{entry}\n")).unwrap();
+
+        let report = verify_detailed(&path, Some(&key)).unwrap();
+        assert_eq!(report.entries, 1);
+        assert_eq!(report.legacy_partial, 1);
+        assert_eq!(verify_detailed(&path, None).unwrap().legacy_partial, 0);
+
+        // A v2 entry edited and re-chained the same way still fails its MAC.
+        let v2 = root.join("v2.jsonl");
+        Audit::open(&v2, Some(key.to_vec()))
+            .unwrap()
+            .append("session", "tool", &json!({}), true, &json!({}), 1)
+            .unwrap();
+        assert_eq!(verify_detailed(&v2, Some(&key)).unwrap().legacy_partial, 0);
+        let mut entry: Value =
+            serde_json::from_str(std::fs::read_to_string(&v2).unwrap().trim()).unwrap();
+        entry.as_object_mut().unwrap().remove("hash");
+        entry["tool"] = json!("forged tool");
+        entry.sort_all_objects();
+        entry["hash"] = json!(entry_hash(GENESIS, &entry).unwrap());
+        std::fs::write(&v2, format!("{entry}\n")).unwrap();
+        let err = verify_detailed(&v2, Some(&key)).unwrap_err();
+        assert!(err.to_string().contains("MAC mismatch"), "{err:#}");
     }
 
     #[test]

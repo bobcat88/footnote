@@ -1338,6 +1338,10 @@ pub enum AuditAction {
         /// cannot: without an out-of-band head, dropping the last line verifies.
         #[arg(long)]
         expect_last: Option<String>,
+        /// Accept entries signed with the pre-v2 MAC, which leaves their tool, args and outcome unauthenticated.
+        /// The report then says "partial_legacy" instead of "verified".
+        #[arg(long)]
+        allow_legacy: bool,
     },
 }
 fn require_db(db: &Option<PathBuf>) -> Result<&Path> {
@@ -1369,6 +1373,7 @@ fn audit_command(action: &AuditAction) -> Result<Value> {
             file,
             mac_key,
             expect_last,
+            allow_legacy,
         } => {
             let key = match mac_key.as_deref() {
                 Some(path) => Some(crate::audit::load_key(path)?),
@@ -1378,7 +1383,18 @@ fn audit_command(action: &AuditAction) -> Result<Value> {
                     _ => None,
                 },
             };
-            let (entries, last_hash) = crate::audit::verify(file, key.as_deref())?;
+            let report = crate::audit::verify_detailed(file, key.as_deref())?;
+            let last_hash = report.last_hash;
+            // #466: a legacy MAC covers only seq, result and prev, so a keyed check of those entries is partial.
+            let mac = match (key.is_some(), report.legacy_partial) {
+                (false, _) => "not_checked",
+                (true, 0) => "verified",
+                (true, n) if !allow_legacy => bail!(
+                    "audit MAC only partly verified: {n} legacy_partial entries carry a pre-v2 MAC that leaves \
+                     tool, args_sha256 and ok unauthenticated; pass --allow-legacy to accept partial legacy verification"
+                ),
+                (true, _) => "partial_legacy",
+            };
             let head = match expect_last.as_deref() {
                 Some(expected) if expected != last_hash => {
                     bail!(
@@ -1390,10 +1406,11 @@ fn audit_command(action: &AuditAction) -> Result<Value> {
                 None => "not_checked",
             };
             Ok(json!({
-                "entries": entries,
+                "entries": report.entries,
                 "ok": true,
                 "last_hash": last_hash,
-                "mac": if key.is_some() { "verified" } else { "not_checked" },
+                "mac": mac,
+                "legacy_partial": report.legacy_partial,
                 "head": head,
             }))
         }
