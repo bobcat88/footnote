@@ -1229,13 +1229,7 @@ fn meta(c: &Connection, key: &str) -> Option<String> {
 }
 
 fn check_now(db: &Path) -> Result<Freshness> {
-    let c =
-        Connection::open_with_flags(db, OpenFlags::SQLITE_OPEN_READ_ONLY).with_context(|| {
-            format!(
-                "no code graph at {}; run `footnote code-index` first",
-                db.display()
-            )
-        })?;
+    let c = crate::open_reader(db)?;
     let root = PathBuf::from(meta(&c, "root").context("graph has no root")?);
     let mut f = Freshness {
         origin: crate::origin(&c)?,
@@ -1649,11 +1643,7 @@ pub(crate) fn sync_patch_locked(root: &Path, db: &Path) -> Result<Value> {
 }
 
 fn ensure_graph(db: &Path) -> Result<()> {
-    anyhow::ensure!(
-        db.is_file(),
-        "no code graph at {}; run `footnote code-index` first",
-        db.display()
-    );
+    anyhow::ensure!(db.is_file(), "{}", crate::missing_graph_message(db));
     Ok(())
 }
 

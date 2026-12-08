@@ -1651,12 +1651,16 @@ fn outline_inner(db: &Path, path: &str) -> Result<Value> {
 /// The graph at `db`, opened read-only once for several [`outline_in`] and [`lookup_in`] calls (what `footnote pack` makes
 /// for each target file and symbol).
 pub fn open_reader(db: &Path) -> Result<Connection> {
-    Connection::open_with_flags(db, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY).with_context(|| {
-        format!(
-            "no code graph at {}; run `footnote code-index` first",
-            db.display()
-        )
-    })
+    Connection::open_with_flags(db, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)
+        .with_context(|| missing_graph_message(db))
+}
+
+/// The error for a query on a graph that does not exist yet, shared by every read-only open.
+pub(crate) fn missing_graph_message(db: &Path) -> String {
+    format!(
+        "no code graph at {}; run `footnote code-index` first",
+        db.display()
+    )
 }
 
 /// [`outline`] on an open graph, without the `graph` block.
@@ -1901,13 +1905,7 @@ pub fn unresolved(db: &Path, target: &str, limit: usize) -> Result<Value> {
 /// Calls the parser could not resolve, for a file (its path) or a symbol (the item holding the calls): the call site and the
 /// project definitions with the same name, none when the callee lives outside the project. Where an agent falls back to grep.
 fn unresolved_inner(db: &Path, target: &str, limit: usize) -> Result<Value> {
-    let c = Connection::open_with_flags(db, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)
-        .with_context(|| {
-            format!(
-                "no code graph at {}; run `footnote code-index` first",
-                db.display()
-            )
-        })?;
+    let c = open_reader(db)?;
     let path = target.replace('\\', "/");
     let mut q = c
         .prepare(
@@ -2276,13 +2274,7 @@ pub fn impact(db: &Path, name: &str, depth: usize, limit: usize) -> Result<Value
 /// `test_*`, or marked as a test definition) are listed apart, and the affected files and blocks are counted, so an agent
 /// sees what to re-check first.
 fn impact_inner(db: &Path, name: &str, depth: usize, limit: usize) -> Result<Value> {
-    let c = Connection::open_with_flags(db, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)
-        .with_context(|| {
-            format!(
-                "no code graph at {}; run `footnote code-index` first",
-                db.display()
-            )
-        })?;
+    let c = open_reader(db)?;
     let start: Vec<(i64, String, String)> = c
         .prepare(
             "SELECT s.id, s.kind, f.path FROM symbols s JOIN files f ON f.id = s.file_id
@@ -2728,13 +2720,7 @@ pub fn impact_from_diff(
     depth: usize,
     limit: usize,
 ) -> Result<Value> {
-    let c = Connection::open_with_flags(db, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)
-        .with_context(|| {
-            format!(
-                "no code graph at {}; run `footnote code-index` first",
-                db.display()
-            )
-        })?;
+    let c = open_reader(db)?;
     let mut file_stmt = c.prepare("SELECT id, sha256 FROM files WHERE path = ?1")?;
     let mut sym_stmt = c.prepare(
         "SELECT id, name, kind, line, end_line
@@ -3160,13 +3146,7 @@ pub fn map(db: &Path, depth: usize, inside: Option<&str>) -> Result<Value> {
 /// references with the symbol names they use most, and the outside packages each block uses. With `inside`, only the
 /// files under that folder count and each file is its own block (the module level of one block, #504).
 fn map_inner(db: &Path, depth: usize, inside: Option<&str>) -> Result<Value> {
-    let c = Connection::open_with_flags(db, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)
-        .with_context(|| {
-            format!(
-                "no code graph at {}; run `footnote code-index` first",
-                db.display()
-            )
-        })?;
+    let c = open_reader(db)?;
     let has_outside: bool = c.query_row(
         "SELECT count(*) > 0 FROM sqlite_master WHERE name = 'outside'",
         [],
