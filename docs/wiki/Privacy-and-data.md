@@ -32,6 +32,7 @@ An empty directory variable is treated as unset. If no directory can be determin
 | Shell output handles | Full output of commands run through `footnote run`, kept 24 hours (at most 200 handles) and never when a credential is detected |
 | Lean ledgers | Sizes and hook decisions, without commands or tool payloads (`usage.lean_log`) |
 | Usage index (`usage/index.json`) | Per-file token counts, rate limits and structural session metadata (`cwd`, branch and harness/subagent labels) used for `by_activity`; never prompt or answer text |
+| Missed-command cache (`usage/missed.json`) | Written by `footnote gain --missed`: for each transcript in the report window, the shell calls already read (date, tool name, command prefix and output size, never the output), so the next run reads only new transcript lines. A command is kept verbatim only when it is one line of at most 1 KiB with no credential the secret scan detects; the current hook rules are then applied to it again on each run. A command with a detected credential, several lines (a heredoc, say) or more than 1 KiB is not stored: the cache keeps only whether the hook would have rewritten it, decided when it was read. Stored command text never leaves this cache. Entries for transcripts that were deleted or have left the window are removed on the next `gain --missed` run |
 | Audit log | An append-only, tamper-evident record of every MCP call, checked with `footnote audit verify` |
 | Timings (`metrics.jsonl`) | Only when you turn on `memory.metrics`; stays local |
 

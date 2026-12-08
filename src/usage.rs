@@ -1357,83 +1357,128 @@ fn record_path_meta(path: &Path, st: &mut FileState) {
     }
 }
 
-/// Read what is new in one file. Returns `(bytes_read, state_changed)`, skipping `File::open`
-/// and `head_hash` when `len == st.offset` and `mtime` matches the cached stamp.
-fn read_file_delta(
+/// Where the last read of one file stopped: bytes read (whole lines only), a hash of the first bytes to notice a rewritten
+/// file, and the file's modification time. The token index and the `--missed` cache (#550) both keep one per file.
+struct Mark<'a> {
+    offset: &'a mut u64,
+    head: &'a mut String,
+    mtime_secs: &'a mut Option<i64>,
+    mtime_ns: &'a mut Option<u32>,
+}
+
+impl Mark<'_> {
+    fn set_mtime(self, mtime: Option<(i64, u32)>) {
+        *self.mtime_secs = mtime.map(|m| m.0);
+        *self.mtime_ns = mtime.map(|m| m.1);
+    }
+}
+
+/// Per-file state that `read_delta` resumes from.
+trait DeltaState: Default {
+    fn mark(&mut self) -> Mark<'_>;
+    /// Called once before the lines of a read, after any reset.
+    fn begin(&mut self, _path: &Path) {}
+}
+
+impl DeltaState for FileState {
+    fn mark(&mut self) -> Mark<'_> {
+        Mark {
+            offset: &mut self.offset,
+            head: &mut self.head,
+            mtime_secs: &mut self.mtime_secs,
+            mtime_ns: &mut self.mtime_ns,
+        }
+    }
+    fn begin(&mut self, path: &Path) {
+        record_path_meta(path, self);
+    }
+}
+
+/// Read what is new in one file, handing each whole line to `each`. Returns `(bytes_read, state_changed)`, skipping
+/// `File::open` and `head_hash` when `len == offset` and `mtime` matches the cached stamp.
+fn read_delta<S: DeltaState>(
     path: &Path,
-    agent: &str,
-    parse: Parse,
-    st: &mut FileState,
+    st: &mut S,
+    mut each: impl FnMut(&[u8], &mut S),
 ) -> Result<(u64, bool)> {
     let meta = std::fs::metadata(path)?;
     let len = meta.len();
     let mtime = file_mtime(&meta);
-    let stored_mtime = st.mtime_secs.zip(st.mtime_ns);
-    if len == st.offset && mtime.is_some() && mtime == stored_mtime {
+    let m = st.mark();
+    let (offset, stored_mtime) = (*m.offset, m.mtime_secs.zip(*m.mtime_ns));
+    let head = m.head.clone();
+    if len == offset && mtime.is_some() && mtime == stored_mtime {
         return Ok((0, false));
     }
     let mut f = std::fs::File::open(path)?;
     let mut changed = false;
     if path.extension().is_some_and(|x| x == "zstd") {
         // Compressed sessions cannot be read from where the last run stopped: a changed file is counted again in full.
-        if len == st.offset && st.offset > 0 && head_hash(&mut f, st.offset)? == st.head {
+        if len == offset && offset > 0 && head_hash(&mut f, offset)? == head {
             if stored_mtime != mtime {
-                st.mtime_secs = mtime.map(|m| m.0);
-                st.mtime_ns = mtime.map(|m| m.1);
+                st.mark().set_mtime(mtime);
                 changed = true;
             }
             return Ok((0, changed));
         }
         f.seek(SeekFrom::Start(0))?;
         let data = read_zstd_session((&mut f).take(len), MAX_ZSTD_SESSION_BYTES)?;
-        *st = FileState::default();
-        record_path_meta(path, st);
+        *st = S::default();
+        st.begin(path);
         for line in data.split(|&b| b == b'\n') {
-            if let Some((date, model, t)) = parse(line, st) {
-                st.rows
-                    .entry(format!("{date}|{agent}|{model}"))
-                    .or_default()
-                    .add(&t);
-            }
+            each(line, st);
         }
-        st.offset = len;
-        st.head = head_hash(&mut f, len)?;
-        st.mtime_secs = mtime.map(|m| m.0);
-        st.mtime_ns = mtime.map(|m| m.1);
+        let hash = head_hash(&mut f, len)?;
+        let m = st.mark();
+        (*m.offset, *m.head) = (len, hash);
+        m.set_mtime(mtime);
         return Ok((len, true));
     }
-    if len < st.offset || (st.offset > 0 && head_hash(&mut f, st.offset)? != st.head) {
-        *st = FileState::default(); // rewritten or cut: start over
+    let mut offset = offset;
+    if len < offset || (offset > 0 && head_hash(&mut f, offset)? != head) {
+        *st = S::default(); // rewritten or cut: start over
+        offset = 0;
         changed = true;
     }
-    if len == st.offset {
+    if len == offset {
         if stored_mtime != mtime {
-            st.mtime_secs = mtime.map(|m| m.0);
-            st.mtime_ns = mtime.map(|m| m.1);
+            st.mark().set_mtime(mtime);
             changed = true;
         }
         return Ok((0, changed));
     }
-    record_path_meta(path, st);
-    f.seek(SeekFrom::Start(st.offset))?;
-    let mut buf = Vec::with_capacity((len - st.offset) as usize);
-    (&mut f).take(len - st.offset).read_to_end(&mut buf)?;
+    st.begin(path);
+    f.seek(SeekFrom::Start(offset))?;
+    let mut buf = Vec::with_capacity((len - offset) as usize);
+    (&mut f).take(len - offset).read_to_end(&mut buf)?;
     let whole = buf.iter().rposition(|&b| b == b'\n').map_or(0, |i| i + 1); // a line still being written waits
     for line in buf[..whole].split(|&b| b == b'\n') {
+        each(line, st);
+    }
+    let offset = offset + whole as u64;
+    *st.mark().offset = offset;
+    if offset > 0 {
+        *st.mark().head = head_hash(&mut f, offset)?; // over the same first bytes the next run compares
+    }
+    st.mark().set_mtime(mtime);
+    Ok((whole as u64, true))
+}
+
+/// Read the new token rows of one file (see `read_delta`).
+fn read_file_delta(
+    path: &Path,
+    agent: &str,
+    parse: Parse,
+    st: &mut FileState,
+) -> Result<(u64, bool)> {
+    read_delta(path, st, |line, st| {
         if let Some((date, model, t)) = parse(line, st) {
             st.rows
                 .entry(format!("{date}|{agent}|{model}"))
                 .or_default()
                 .add(&t);
         }
-    }
-    st.offset += whole as u64;
-    if st.offset > 0 {
-        st.head = head_hash(&mut f, st.offset)?; // over the same first bytes the next run compares
-    }
-    st.mtime_secs = mtime.map(|m| m.0);
-    st.mtime_ns = mtime.map(|m| m.1);
-    Ok((whole as u64, true))
+    })
 }
 
 fn read_file(path: &Path, agent: &str, parse: Parse, st: &mut FileState) -> Result<u64> {
@@ -1577,6 +1622,40 @@ fn sources() -> Vec<(&'static str, PathBuf, Parse)> {
     out
 }
 
+/// Run `f` over `work` on up to 8 threads. One queue, one lock per item taken: each worker owns the item it pops,
+/// previous state included, and keeps its own results, so no per-item lock and no copy of a file's state.
+fn par_map<T: Send, R: Send>(work: Vec<T>, f: impl Fn(T) -> R + Sync) -> Vec<R> {
+    if work.is_empty() {
+        return Vec::new();
+    }
+    let workers = std::thread::available_parallelism()
+        .map_or(4, |n| n.get().clamp(2, 8))
+        .min(work.len());
+    let queue = std::sync::Mutex::new(work.into_iter());
+    let f = &f;
+    std::thread::scope(|s| {
+        let handles: Vec<_> = (0..workers)
+            .map(|_| {
+                s.spawn(|| {
+                    let mut mine = Vec::new();
+                    loop {
+                        let next = queue.lock().ok().and_then(|mut q| q.next());
+                        let Some(item) = next else {
+                            break;
+                        };
+                        mine.push(f(item));
+                    }
+                    mine
+                })
+            })
+            .collect();
+        handles
+            .into_iter()
+            .flat_map(|h| h.join().unwrap_or_else(|e| std::panic::resume_unwind(e)))
+            .collect()
+    })
+}
+
 pub fn usage(days: u16) -> Result<Value> {
     let state = crate::state::state_dir()?;
     usage_with_sources(&state, &sources(), days).map(|(v, _)| v)
@@ -1630,39 +1709,15 @@ fn usage_with_sources(
     index.files.clear();
 
     let (mut files, mut new_bytes, mut any_state_changed) = (0usize, 0u64, false);
-    if !work.is_empty() {
-        let workers = std::thread::available_parallelism()
-            .map_or(4, |n| n.get().clamp(2, 8))
-            .min(work.len());
-        // One queue, one lock per item taken: each worker owns the item it pops, previous state included, and keeps its
-        // own results, so no per-item lock and no copy of a file's state.
-        let queue = std::sync::Mutex::new(work.into_iter());
+    {
         type Done = std::result::Result<(String, FileState, u64, bool), bool>;
-        let outcomes: Vec<Done> = std::thread::scope(|s| {
-            let handles: Vec<_> = (0..workers)
-                .map(|_| {
-                    s.spawn(|| {
-                        let mut mine = Vec::new();
-                        loop {
-                            let next = queue.lock().ok().and_then(|mut q| q.next());
-                            let Some((key, agent, file, parse, existing)) = next else {
-                                break;
-                            };
-                            let is_new = existing.is_none();
-                            let mut st = existing.unwrap_or_default();
-                            mine.push(match read_file_delta(&file, agent, parse, &mut st) {
-                                Ok((bytes, changed)) => Ok((key, st, bytes, changed || is_new)),
-                                Err(_) => Err(!is_new),
-                            });
-                        }
-                        mine
-                    })
-                })
-                .collect();
-            handles
-                .into_iter()
-                .flat_map(|h| h.join().unwrap_or_else(|e| std::panic::resume_unwind(e)))
-                .collect()
+        let outcomes: Vec<Done> = par_map(work, |(key, agent, file, parse, existing)| {
+            let is_new = existing.is_none();
+            let mut st = existing.unwrap_or_default();
+            match read_file_delta(&file, agent, parse, &mut st) {
+                Ok((bytes, changed)) => Ok((key, st, bytes, changed || is_new)),
+                Err(_) => Err(!is_new),
+            }
         });
         for outcome in outcomes {
             match outcome {
@@ -1863,7 +1918,7 @@ pub fn gain(days: u16, attrib: bool, missed: bool) -> Result<Value> {
         });
     }
     if missed {
-        out["missed"] = missed_commands(days, &first);
+        out["missed"] = missed_commands(&state, days, &first);
     }
     Ok(out)
 }
@@ -1963,8 +2018,8 @@ struct MissedTotals {
 
 /// Sanitize a raw shell invocation into a safe command prefix (binary or `binary subcommand`) with zero
 /// arguments, paths, flags, URLs, or payloads retained (#381).
-/// Coverage uses the hook's rewrite check on the entire call.
-fn classify_shell_prefix(raw_cmd: &str, agent: &str, tool: &str) -> Option<(String, bool)> {
+/// Coverage is checked apart, when the report is built (`missed_report`).
+fn shell_prefix(raw_cmd: &str) -> Option<String> {
     const SUBCOMMAND_BINS: &[&str] = &[
         "git",
         "cargo",
@@ -2079,8 +2134,6 @@ fn classify_shell_prefix(raw_cmd: &str, agent: &str, tool: &str) -> Option<(Stri
         return None;
     }
 
-    let covered = crate::run::would_rewrite(raw_cmd, agent, tool);
-
     let sub = if SUBCOMMAND_BINS.contains(&bin.as_str()) {
         words
             .iter()
@@ -2098,46 +2151,211 @@ fn classify_shell_prefix(raw_cmd: &str, agent: &str, tool: &str) -> Option<(Stri
         None
     };
 
-    let prefix = match sub {
+    Some(match sub {
         Some(s) => format!("{bin} {s}"),
         None => bin,
-    };
-    Some((prefix, covered))
+    })
 }
 
-fn missed_commands(days: u16, first: &str) -> Value {
+/// One shell call read from a transcript (#550): the raw facts the `--missed` report needs, kept between runs so the
+/// report applies the current hook rules again without reading the transcript. `cmd` is kept only because the rewrite
+/// check needs the whole call, and only when `cacheable_cmd` allows it; it stays in the local cache and never enters the
+/// report. A command that is not kept carries the rewrite check's answer from parse time in `covered` instead.
+#[derive(Clone, Serialize, Deserialize, PartialEq, Debug)]
+struct MissedCall {
+    /// `YYYY-MM-DD` of the line that made the call, empty when the transcript gave no date before it.
+    day: String,
+    tool: String,
+    prefix: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    cmd: Option<String>,
+    /// The rewrite check's answer, set only when `cmd` is not kept.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    covered: Option<bool>,
+    #[serde(default)]
+    bytes: u64,
+}
+
+/// Longest command `usage/missed.json` keeps verbatim.
+const MISSED_CMD_MAX: usize = 1024;
+
+/// Whether `cmd` may be written to `usage/missed.json`: one short line with no credential the secret scan finds.
+/// Multi-line commands (heredocs carrying file contents) and long ones are left out whole, not cut.
+fn cacheable_cmd(cmd: &str) -> bool {
+    cmd.len() <= MISSED_CMD_MAX && !cmd.contains(['\n', '\r']) && !crate::run::contains_secrets(cmd)
+}
+
+impl MissedCall {
+    fn is_covered(&self, agent: &str, rules: fn(&str, &str, &str) -> bool) -> bool {
+        self.covered.unwrap_or_else(|| {
+            self.cmd
+                .as_deref()
+                .is_some_and(|cmd| rules(cmd, agent, &self.tool))
+        })
+    }
+}
+
+/// What `gain --missed` keeps for one transcript between runs, resumed like the token index (`read_delta`).
+#[derive(Default, Serialize, Deserialize)]
+struct MissedFileState {
+    offset: u64,
+    head: String,
+    #[serde(default)]
+    mtime_secs: Option<i64>,
+    #[serde(default)]
+    mtime_ns: Option<u32>,
+    /// The last date seen, which dates the calls of later lines that carry none.
+    #[serde(default)]
+    date: String,
+    /// Calls whose result is not read yet, by call id.
+    #[serde(default)]
+    pending: BTreeMap<String, MissedCall>,
+    /// Calls with their result size.
+    #[serde(default)]
+    calls: Vec<MissedCall>,
+}
+
+impl DeltaState for MissedFileState {
+    fn mark(&mut self) -> Mark<'_> {
+        Mark {
+            offset: &mut self.offset,
+            head: &mut self.head,
+            mtime_secs: &mut self.mtime_secs,
+            mtime_ns: &mut self.mtime_ns,
+        }
+    }
+}
+
+/// Bumped when `MissedFileState` changes meaning, so every transcript is read again once. 2: commands that are secret,
+/// multi-line or over `MISSED_CMD_MAX` are no longer stored, so a format-1 cache holding them is dropped.
+const MISSED_FORMAT: u32 = 2;
+
+/// Largest `usage/missed.json` read back; a bigger file is ignored and rebuilt.
+const MISSED_INDEX_MAX_BYTES: u64 = 64 * 1024 * 1024;
+
+/// The `--missed` cache at `path`, or `None` when it is missing, a link, over `max` bytes or unreadable.
+fn read_missed_index(path: &Path, max: u64) -> Option<MissedIndex> {
+    footnote_core::no_links(path).ok()?;
+    let file = std::fs::File::open(path).ok()?;
+    let mut bytes = Vec::new();
+    file.take(max + 1).read_to_end(&mut bytes).ok()?;
+    if bytes.len() as u64 > max {
+        return None;
+    }
+    serde_json::from_slice(&bytes).ok()
+}
+
+/// `usage/missed.json`: the `--missed` cache, apart from `usage/index.json` so the token index keeps its format.
+#[derive(Default, Serialize, Deserialize)]
+struct MissedIndex {
+    #[serde(default)]
+    format: u32,
+    #[serde(default)]
+    files: BTreeMap<String, MissedFileState>,
+}
+
+fn missed_commands(state: &Path, days: u16, first: &str) -> Value {
+    missed_with_sources(state, &sources(), days, first, crate::run::would_rewrite).0
+}
+
+/// The `--missed` report over `source_list`, and the transcript bytes read for it. Each transcript is read from where the
+/// last run stopped, on several threads; `covered` (the hook's rewrite check) is applied to the cached calls here, so a
+/// change of hook rules needs no new read.
+fn missed_with_sources(
+    state: &Path,
+    source_list: &[(&'static str, PathBuf, Parse)],
+    days: u16,
+    first: &str,
+    covered: fn(&str, &str, &str) -> bool,
+) -> (Value, u64) {
     let cutoff = std::time::SystemTime::now()
         .checked_sub(std::time::Duration::from_secs(
             (u64::from(days) + 2) * 86_400,
         ))
         .unwrap_or(std::time::UNIX_EPOCH);
+    let path = state.join("usage").join("missed.json");
+    let mut index = read_missed_index(&path, MISSED_INDEX_MAX_BYTES).unwrap_or_default();
+    let mut dirty = index.format != MISSED_FORMAT;
+    if dirty {
+        index = MissedIndex {
+            format: MISSED_FORMAT,
+            ..Default::default()
+        };
+    }
 
-    let mut files_scanned = 0u64;
-    let mut by_agent: BTreeMap<&str, MissedTotals> = BTreeMap::new();
-    let mut agg: HashMap<String, MissedAgg> = HashMap::new();
-
-    for (agent, dir, _) in sources() {
+    let mut seen = std::collections::BTreeSet::new();
+    let mut work = Vec::new();
+    for &(agent, ref dir, _) in source_list {
         if !matches!(agent, "claude-code" | "codex" | "antigravity") {
             continue;
         }
-        for file in sessions(agent, &dir) {
+        for file in sessions(agent, dir) {
             if let Ok(meta) = std::fs::metadata(&file)
                 && let Ok(mtime) = meta.modified()
                 && mtime < cutoff
             {
                 continue;
             }
-            files_scanned += 1;
-            scan_missed_file(
-                agent,
-                &file,
-                first,
-                by_agent.entry(agent).or_default(),
-                &mut agg,
-            );
+            let key = file.to_string_lossy().into_owned();
+            if seen.insert(key.clone()) {
+                let existing = index.files.remove(&key);
+                work.push((key, agent, file, existing));
+            }
         }
     }
+    // Entries left were removed on disk or are older than the window: dropped, so the cache stays the window's size.
+    dirty |= !index.files.is_empty();
+    index.files.clear();
+    let files_scanned = work.len() as u64;
 
+    let outcomes = par_map(work, |(key, agent, file, existing)| {
+        let is_new = existing.is_none();
+        let mut st: MissedFileState = existing.unwrap_or_default();
+        let read = read_delta(&file, &mut st, |line, st| {
+            scan_missed_line(agent, line, st, covered)
+        });
+        (key, agent, st, read, is_new)
+    });
+    let mut new_bytes = 0u64;
+    let mut by_agent: BTreeMap<&str, MissedTotals> = BTreeMap::new();
+    let mut agg: HashMap<String, MissedAgg> = HashMap::new();
+    for (key, agent, st, read, is_new) in outcomes {
+        let totals = by_agent.entry(agent).or_default();
+        match read {
+            Ok((bytes, changed)) => {
+                new_bytes += bytes;
+                dirty |= changed || is_new;
+                for c in &st.calls {
+                    if c.day.is_empty() || c.day.as_str() >= first {
+                        let is_covered = c.is_covered(agent, covered);
+                        record_missed(c.prefix.clone(), is_covered, c.bytes, totals, &mut agg);
+                    }
+                }
+                index.files.insert(key, st);
+            }
+            // Unreadable now (locked, permissions): left out of the report and the cache.
+            Err(_) => dirty |= !is_new,
+        }
+    }
+    if dirty {
+        // Best effort: without the cache, the next run reads the transcripts again.
+        let _ = serde_json::to_vec(&index)
+            .map_err(anyhow::Error::from)
+            .and_then(|b| crate::atomic::write_bytes_atomic(&path, &b));
+    }
+    (
+        missed_report(days, first, files_scanned, by_agent, agg),
+        new_bytes,
+    )
+}
+
+fn missed_report(
+    days: u16,
+    first: &str,
+    files_scanned: u64,
+    by_agent: BTreeMap<&str, MissedTotals>,
+    agg: HashMap<String, MissedAgg>,
+) -> Value {
     let mut ranked: Vec<(String, MissedAgg)> = agg.into_iter().collect();
     ranked.sort_by(|a, b| {
         b.1.raw_bytes
@@ -2193,207 +2411,622 @@ fn missed_commands(days: u16, first: &str) -> Value {
     })
 }
 
-fn scan_missed_file(
+/// What one transcript line holds for the `--missed` report.
+#[derive(Default, PartialEq, Debug)]
+struct MissedLine<'a> {
+    /// The line's `YYYY-MM-DD`, when it has one.
+    date: Option<std::borrow::Cow<'a, str>>,
+    events: Vec<MissedEvent<'a>>,
+}
+
+#[derive(PartialEq, Debug)]
+enum MissedEvent<'a> {
+    /// A shell call.
+    Call {
+        id: std::borrow::Cow<'a, str>,
+        tool: std::borrow::Cow<'a, str>,
+        cmd: std::borrow::Cow<'a, str>,
+    },
+    /// The result of call `id`.
+    Result {
+        id: std::borrow::Cow<'a, str>,
+        bytes: u64,
+    },
+}
+
+fn is_shell_tool(agent: &str, name: &str) -> bool {
+    let name = name.to_ascii_lowercase();
+    match agent {
+        "claude-code" => matches!(
+            name.as_str(),
+            "bash" | "powershell" | "shell" | "run_command" | "terminal"
+        ),
+        "codex" => matches!(
+            name.as_str(),
+            "exec" | "exec_command" | "shell" | "shell_command" | "bash" | "run_command"
+        ),
+        "antigravity" => matches!(
+            name.as_str(),
+            "run_command" | "run_shell_command" | "bash" | "shell"
+        ),
+        _ => false,
+    }
+}
+
+/// Read the shell calls and results of one transcript line into `st`. `rules` answers the rewrite check now for a
+/// command the cache does not keep.
+fn scan_missed_line(
     agent: &str,
-    path: &Path,
-    first: &str,
-    totals: &mut MissedTotals,
-    agg: &mut HashMap<String, MissedAgg>,
+    line: &[u8],
+    st: &mut MissedFileState,
+    rules: fn(&str, &str, &str) -> bool,
 ) {
-    let data = if path.extension().is_some_and(|x| x == "zstd") {
-        let Ok(f) = std::fs::File::open(path) else {
-            return;
-        };
-        let Ok(d) = read_zstd_session(f, MAX_ZSTD_SESSION_BYTES) else {
-            return;
-        };
-        d
-    } else {
-        let Ok(d) = std::fs::read(path) else {
-            return;
-        };
-        d
+    if line.is_empty() {
+        return;
+    }
+    let has_hint = match agent {
+        "claude-code" => has(line, b"\"tool_use\"") || has(line, b"\"tool_result\""),
+        "codex" => {
+            has(line, b"\"function_call\"")
+                || has(line, b"\"function_call_output\"")
+                || has(line, b"\"custom_tool_call\"")
+                || has(line, b"\"custom_tool_call_output\"")
+        }
+        "antigravity" => {
+            has(line, b"\"tool_calls\"") || (!st.pending.is_empty() && has(line, b"\"GENERIC\""))
+        }
+        _ => false,
     };
+    if !has_hint {
+        return;
+    }
+    if let Some(l) = missed_line_typed(agent, line) {
+        apply_missed_line(st, l, agent, rules);
+    } else if let Ok(v) = serde_json::from_slice::<Value>(line) {
+        // A shape the typed reader refuses (a repeated key, say): the `Value` reader decides.
+        apply_missed_line(st, missed_line_value(agent, &v), agent, rules);
+    }
+}
 
-    // Map tool call id -> (prefix, covered, in_date_range)
-    let mut pending: HashMap<String, (String, bool, bool)> = HashMap::new();
-    let mut last_date = String::new();
-
-    for line in data.split(|&b| b == b'\n') {
-        if line.is_empty() {
-            continue;
-        }
-        let has_hint = match agent {
-            "claude-code" => has(line, b"\"tool_use\"") || has(line, b"\"tool_result\""),
-            "codex" => {
-                has(line, b"\"function_call\"")
-                    || has(line, b"\"function_call_output\"")
-                    || has(line, b"\"custom_tool_call\"")
-                    || has(line, b"\"custom_tool_call_output\"")
-            }
-            "antigravity" => {
-                has(line, b"\"tool_calls\"") || (!pending.is_empty() && has(line, b"\"GENERIC\""))
-            }
-            _ => false,
-        };
-        if !has_hint {
-            continue;
-        }
-        let Ok(v) = serde_json::from_slice::<Value>(line) else {
-            continue;
-        };
-        if let Some(d) = v
-            .get("timestamp")
-            .or_else(|| v.get("created_at"))
-            .and_then(Value::as_str)
-            .and_then(|ts| ts.get(..10))
-        {
-            last_date.clear();
-            last_date.push_str(d);
-        }
-        let in_range = last_date.is_empty() || last_date.as_str() >= first;
-
-        match agent {
-            "claude-code" => {
-                let Some(items) = v["message"]["content"].as_array() else {
-                    continue;
-                };
-                for item in items {
-                    match item["type"].as_str().unwrap_or("") {
-                        "tool_use" => {
-                            let name = item["name"].as_str().unwrap_or("");
-                            if !matches!(
-                                name.to_ascii_lowercase().as_str(),
-                                "bash" | "powershell" | "shell" | "run_command" | "terminal"
-                            ) {
-                                continue;
-                            }
-                            let Some(id) = item["id"].as_str() else {
-                                continue;
-                            };
-                            let Some(cmd) = item["input"]["command"]
-                                .as_str()
-                                .or_else(|| item["input"]["CommandLine"].as_str())
-                            else {
-                                continue;
-                            };
-                            if let Some((prefix, covered)) = classify_shell_prefix(cmd, agent, name)
-                            {
-                                pending.insert(id.to_string(), (prefix, covered, in_range));
-                            }
-                        }
-                        "tool_result" => {
-                            let Some(id) = item["tool_use_id"].as_str() else {
-                                continue;
-                            };
-                            let Some((prefix, covered, ok_date)) = pending.remove(id) else {
-                                continue;
-                            };
-                            if !ok_date {
-                                continue;
-                            }
-                            let bytes = tool_result_bytes(&item["content"]);
-                            record_missed(prefix, covered, bytes, totals, agg);
-                        }
-                        _ => {}
-                    }
+fn apply_missed_line(
+    st: &mut MissedFileState,
+    line: MissedLine<'_>,
+    agent: &str,
+    rules: fn(&str, &str, &str) -> bool,
+) {
+    if let Some(d) = line.date {
+        st.date.clear();
+        st.date.push_str(&d);
+    }
+    for event in line.events {
+        match event {
+            MissedEvent::Call { id, tool, cmd } => {
+                if let Some(prefix) = shell_prefix(&cmd) {
+                    let (cmd, covered) = if cacheable_cmd(&cmd) {
+                        (Some(cmd.into_owned()), None)
+                    } else {
+                        (None, Some(rules(&cmd, agent, &tool)))
+                    };
+                    st.pending.insert(
+                        id.into_owned(),
+                        MissedCall {
+                            day: st.date.clone(),
+                            tool: tool.into_owned(),
+                            prefix,
+                            cmd,
+                            covered,
+                            bytes: 0,
+                        },
+                    );
                 }
             }
-            "codex" => {
-                let payload = &v["payload"];
-                match payload["type"].as_str().unwrap_or("") {
-                    "function_call" | "custom_tool_call" => {
-                        let name = payload["name"].as_str().unwrap_or("");
-                        if !matches!(
-                            name.to_ascii_lowercase().as_str(),
-                            "exec"
-                                | "exec_command"
-                                | "shell"
-                                | "shell_command"
-                                | "bash"
-                                | "run_command"
-                        ) {
-                            continue;
-                        }
-                        let Some(id) = payload["call_id"].as_str() else {
-                            continue;
-                        };
-                        let raw_args = payload.get("arguments").or_else(|| payload.get("input"));
-                        if let Some(cmd) = extract_codex_cmd(raw_args)
-                            && let Some((prefix, covered)) =
-                                classify_shell_prefix(&cmd, agent, name)
+            MissedEvent::Result { id, bytes } => {
+                if let Some(mut call) = st.pending.remove(id.as_ref()) {
+                    call.bytes = bytes;
+                    st.calls.push(call);
+                }
+            }
+        }
+    }
+}
+
+/// An Antigravity shell call: its result is the step `step + 1 + i`.
+fn agy_call<'a>(
+    step: u64,
+    i: usize,
+    tool: std::borrow::Cow<'a, str>,
+    raw_cmd: &str,
+) -> MissedEvent<'a> {
+    // Antigravity transcript args encode string values as JSON string literals (`"\"git status\""`).
+    let cmd = serde_json::from_str::<String>(raw_cmd).unwrap_or_else(|_| raw_cmd.to_string());
+    MissedEvent::Call {
+        id: step
+            .saturating_add(1)
+            .saturating_add(i as u64)
+            .to_string()
+            .into(),
+        tool,
+        cmd: cmd.into(),
+    }
+}
+
+/// The reference reader, over a whole `Value`; `missed_line_typed` gives the same without building tool output.
+fn missed_line_value<'v>(agent: &str, v: &'v Value) -> MissedLine<'v> {
+    let date = v
+        .get("timestamp")
+        .or_else(|| v.get("created_at"))
+        .and_then(Value::as_str)
+        .and_then(|ts| ts.get(..10))
+        .map(std::borrow::Cow::Borrowed);
+    let mut events = Vec::new();
+    match agent {
+        "claude-code" => {
+            for item in v["message"]["content"].as_array().into_iter().flatten() {
+                match item["type"].as_str().unwrap_or("") {
+                    "tool_use" => {
+                        let name = item["name"].as_str().unwrap_or("");
+                        let cmd = item["input"]["command"]
+                            .as_str()
+                            .or_else(|| item["input"]["CommandLine"].as_str());
+                        if is_shell_tool(agent, name)
+                            && let (Some(id), Some(cmd)) = (item["id"].as_str(), cmd)
                         {
-                            pending.insert(id.to_string(), (prefix, covered, in_range));
+                            events.push(MissedEvent::Call {
+                                id: id.into(),
+                                tool: name.into(),
+                                cmd: cmd.into(),
+                            });
                         }
                     }
-                    "function_call_output" | "custom_tool_call_output" => {
-                        let Some(id) = payload["call_id"].as_str() else {
-                            continue;
-                        };
-                        let Some((prefix, covered, ok_date)) = pending.remove(id) else {
-                            continue;
-                        };
-                        if !ok_date {
-                            continue;
+                    "tool_result" => {
+                        if let Some(id) = item["tool_use_id"].as_str() {
+                            events.push(MissedEvent::Result {
+                                id: id.into(),
+                                bytes: tool_result_bytes(&item["content"]),
+                            });
                         }
-                        let bytes = tool_result_bytes(&payload["output"]);
-                        record_missed(prefix, covered, bytes, totals, agg);
                     }
                     _ => {}
                 }
             }
-            "antigravity" => match v["type"].as_str().unwrap_or("") {
-                "PLANNER_RESPONSE" => {
-                    let Some(step_idx) = v["step_index"].as_u64() else {
-                        continue;
-                    };
-                    let Some(calls) = v["tool_calls"].as_array() else {
-                        continue;
-                    };
-                    for (i, tc) in calls.iter().enumerate() {
-                        let name = tc["name"].as_str().unwrap_or("");
-                        if !matches!(
-                            name.to_ascii_lowercase().as_str(),
-                            "run_command" | "run_shell_command" | "bash" | "shell"
-                        ) {
-                            continue;
-                        }
-                        let Some(raw_cmd) = tc["args"]["CommandLine"]
-                            .as_str()
-                            .or_else(|| tc["args"]["command"].as_str())
-                        else {
-                            continue;
-                        };
-                        // Antigravity transcript args encode string values as JSON string literals (`"\"git status\""`).
-                        let decoded = serde_json::from_str::<String>(raw_cmd)
-                            .unwrap_or_else(|_| raw_cmd.to_string());
-                        if let Some((prefix, covered)) =
-                            classify_shell_prefix(&decoded, agent, name)
-                        {
-                            let result_step = step_idx.saturating_add(1).saturating_add(i as u64);
-                            pending.insert(result_step.to_string(), (prefix, covered, in_range));
-                        }
+        }
+        "codex" => {
+            let p = &v["payload"];
+            match p["type"].as_str().unwrap_or("") {
+                "function_call" | "custom_tool_call" => {
+                    let name = p["name"].as_str().unwrap_or("");
+                    if is_shell_tool(agent, name)
+                        && let Some(id) = p["call_id"].as_str()
+                        && let Some(cmd) =
+                            extract_codex_cmd(p.get("arguments").or_else(|| p.get("input")))
+                    {
+                        events.push(MissedEvent::Call {
+                            id: id.into(),
+                            tool: name.into(),
+                            cmd: cmd.into(),
+                        });
                     }
                 }
-                "GENERIC" => {
-                    let Some(step_idx) = v["step_index"].as_u64() else {
-                        continue;
-                    };
-                    let Some((prefix, covered, ok_date)) = pending.remove(&step_idx.to_string())
-                    else {
-                        continue;
-                    };
-                    if !ok_date {
-                        continue;
+                "function_call_output" | "custom_tool_call_output" => {
+                    if let Some(id) = p["call_id"].as_str() {
+                        events.push(MissedEvent::Result {
+                            id: id.into(),
+                            bytes: tool_result_bytes(&p["output"]),
+                        });
                     }
-                    let bytes = tool_result_bytes(&v["content"]);
-                    record_missed(prefix, covered, bytes, totals, agg);
                 }
                 _ => {}
-            },
-            _ => {}
+            }
         }
+        "antigravity" => match v["type"].as_str().unwrap_or("") {
+            "PLANNER_RESPONSE" => {
+                if let Some(step) = v["step_index"].as_u64() {
+                    for (i, tc) in v["tool_calls"].as_array().into_iter().flatten().enumerate() {
+                        let name = tc["name"].as_str().unwrap_or("");
+                        let raw = tc["args"]["CommandLine"]
+                            .as_str()
+                            .or_else(|| tc["args"]["command"].as_str());
+                        if is_shell_tool(agent, name)
+                            && let Some(raw) = raw
+                        {
+                            events.push(agy_call(step, i, name.into(), raw));
+                        }
+                    }
+                }
+            }
+            "GENERIC" => {
+                if let Some(step) = v["step_index"].as_u64() {
+                    events.push(MissedEvent::Result {
+                        id: step.to_string().into(),
+                        bytes: tool_result_bytes(&v["content"]),
+                    });
+                }
+            }
+            _ => {}
+        },
+        _ => {}
     }
+    MissedLine { date, events }
+}
+
+/// Visitor methods that read every JSON scalar but a string as `Default`.
+macro_rules! scalars_as_default {
+    () => {
+        fn visit_bool<E: serde::de::Error>(self, _: bool) -> Result<Self::Value, E> {
+            Ok(Default::default())
+        }
+        fn visit_i64<E: serde::de::Error>(self, _: i64) -> Result<Self::Value, E> {
+            Ok(Default::default())
+        }
+        fn visit_u64<E: serde::de::Error>(self, _: u64) -> Result<Self::Value, E> {
+            Ok(Default::default())
+        }
+        fn visit_f64<E: serde::de::Error>(self, _: f64) -> Result<Self::Value, E> {
+            Ok(Default::default())
+        }
+        fn visit_unit<E: serde::de::Error>(self) -> Result<Self::Value, E> {
+            Ok(Default::default())
+        }
+    };
+}
+
+fn skip_seq<'de, A: serde::de::SeqAccess<'de>>(mut a: A) -> Result<(), A::Error> {
+    while a.next_element::<serde::de::IgnoredAny>()?.is_some() {}
+    Ok(())
+}
+
+fn skip_map<'de, A: serde::de::MapAccess<'de>>(mut a: A) -> Result<(), A::Error> {
+    while a
+        .next_entry::<serde::de::IgnoredAny, serde::de::IgnoredAny>()?
+        .is_some()
+    {}
+    Ok(())
+}
+
+/// A JSON object read into `T`; any other value counts as absent, the way indexing a `Value` reads it.
+struct Obj<T>(Option<T>);
+
+impl<T> Default for Obj<T> {
+    fn default() -> Self {
+        Obj(None)
+    }
+}
+
+impl<'de, T: Deserialize<'de>> Deserialize<'de> for Obj<T> {
+    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        struct V<T>(std::marker::PhantomData<T>);
+        impl<'de, T: Deserialize<'de>> serde::de::Visitor<'de> for V<T> {
+            type Value = Obj<T>;
+            fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+                f.write_str("any JSON value")
+            }
+            scalars_as_default!();
+            fn visit_str<E: serde::de::Error>(self, _: &str) -> Result<Obj<T>, E> {
+                Ok(Obj(None))
+            }
+            fn visit_seq<A: serde::de::SeqAccess<'de>>(self, a: A) -> Result<Obj<T>, A::Error> {
+                skip_seq(a).map(|()| Obj(None))
+            }
+            fn visit_map<A: serde::de::MapAccess<'de>>(self, a: A) -> Result<Obj<T>, A::Error> {
+                T::deserialize(serde::de::value::MapAccessDeserializer::new(a))
+                    .map(|t| Obj(Some(t)))
+            }
+        }
+        d.deserialize_any(V(std::marker::PhantomData))
+    }
+}
+
+/// A JSON array; any other value counts as an empty one.
+struct Arr<T>(Vec<T>);
+
+impl<T> Default for Arr<T> {
+    fn default() -> Self {
+        Arr(Vec::new())
+    }
+}
+
+impl<'de, T: Deserialize<'de>> Deserialize<'de> for Arr<T> {
+    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        struct V<T>(std::marker::PhantomData<T>);
+        impl<'de, T: Deserialize<'de>> serde::de::Visitor<'de> for V<T> {
+            type Value = Arr<T>;
+            fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+                f.write_str("any JSON value")
+            }
+            scalars_as_default!();
+            fn visit_str<E: serde::de::Error>(self, _: &str) -> Result<Arr<T>, E> {
+                Ok(Arr::default())
+            }
+            fn visit_seq<A: serde::de::SeqAccess<'de>>(self, mut a: A) -> Result<Arr<T>, A::Error> {
+                let mut items = Vec::new();
+                while let Some(item) = a.next_element::<T>()? {
+                    items.push(item);
+                }
+                Ok(Arr(items))
+            }
+            fn visit_map<A: serde::de::MapAccess<'de>>(self, a: A) -> Result<Arr<T>, A::Error> {
+                skip_map(a).map(|()| Arr::default())
+            }
+        }
+        d.deserialize_any(V(std::marker::PhantomData))
+    }
+}
+
+/// A field as `Value::get` sees it: `Some` whenever the key is there, `null` included.
+#[derive(Default)]
+struct Seen<T>(Option<T>);
+
+impl<'de, T: Deserialize<'de>> Deserialize<'de> for Seen<T> {
+    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        T::deserialize(d).map(|t| Seen(Some(t)))
+    }
+}
+
+/// Byte lengths read without building the text: a string's length (`StrLen`), the `text` of one result item
+/// (`TextLen`), and a tool result, counted as `tool_result_bytes` counts it (`ResultLen`).
+#[derive(Default)]
+struct StrLen(u64);
+#[derive(Default)]
+struct TextLen(u64);
+#[derive(Default)]
+struct ResultLen(u64);
+
+macro_rules! len_deserialize {
+    ($ty:ident, $what:literal, |$s:ident| $on_str:expr, |$seq:ident| $on_seq:expr, |$map:ident| $on_map:expr) => {
+        impl<'de> Deserialize<'de> for $ty {
+            fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+                struct V;
+                impl<'de> serde::de::Visitor<'de> for V {
+                    type Value = $ty;
+                    fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+                        f.write_str($what)
+                    }
+                    scalars_as_default!();
+                    fn visit_str<E: serde::de::Error>(self, $s: &str) -> Result<$ty, E> {
+                        Ok($on_str)
+                    }
+                    #[allow(unused_mut)]
+                    fn visit_seq<A: serde::de::SeqAccess<'de>>(
+                        self,
+                        mut $seq: A,
+                    ) -> Result<$ty, A::Error> {
+                        $on_seq
+                    }
+                    #[allow(unused_mut)]
+                    fn visit_map<A: serde::de::MapAccess<'de>>(
+                        self,
+                        mut $map: A,
+                    ) -> Result<$ty, A::Error> {
+                        $on_map
+                    }
+                }
+                d.deserialize_any(V)
+            }
+        }
+    };
+}
+
+len_deserialize!(
+    StrLen,
+    "any JSON value",
+    |s| StrLen(s.len() as u64),
+    |a| skip_seq(a).map(|()| StrLen(0)),
+    |a| skip_map(a).map(|()| StrLen(0))
+);
+len_deserialize!(
+    TextLen,
+    "any JSON value",
+    |_s| TextLen(0),
+    |a| skip_seq(a).map(|()| TextLen(0)),
+    |a| {
+        let mut n = 0;
+        while let Some(key) = a.next_key::<Lax<'_>>()? {
+            if matches!(&key, Lax::Str(k) if k == "text") {
+                n = a.next_value::<StrLen>()?.0; // a repeated key: the last one wins, as in `Value`
+            } else {
+                a.next_value::<serde::de::IgnoredAny>()?;
+            }
+        }
+        Ok(TextLen(n))
+    }
+);
+len_deserialize!(
+    ResultLen,
+    "any JSON value",
+    |s| ResultLen(s.len() as u64),
+    |a| {
+        let mut n = 0u64;
+        while let Some(item) = a.next_element::<TextLen>()? {
+            n += item.0;
+        }
+        Ok(ResultLen(n))
+    },
+    |a| skip_map(a).map(|()| ResultLen(0))
+);
+
+/// The fields of one transcript line that the `--missed` readers use, for all three agents. Everything else, the tool
+/// output included, is skipped by the parser without being built (#550).
+#[derive(Deserialize, Default)]
+#[serde(default)]
+struct MissedRaw<'a> {
+    #[serde(borrow)]
+    timestamp: Seen<Lax<'a>>,
+    #[serde(borrow)]
+    created_at: Seen<Lax<'a>>,
+    #[serde(borrow, rename = "type")]
+    kind: Lax<'a>,
+    /// Claude Code.
+    #[serde(borrow)]
+    message: Obj<MissedClaudeMessage<'a>>,
+    /// Codex.
+    #[serde(borrow)]
+    payload: Obj<MissedCodexPayload<'a>>,
+    /// Antigravity.
+    #[serde(borrow)]
+    step_index: Lax<'a>,
+    #[serde(borrow)]
+    tool_calls: Arr<Obj<MissedAgyCall<'a>>>,
+    content: ResultLen,
+}
+
+#[derive(Deserialize, Default)]
+#[serde(default)]
+struct MissedClaudeMessage<'a> {
+    #[serde(borrow)]
+    content: Arr<Obj<MissedClaudeItem<'a>>>,
+}
+
+#[derive(Deserialize, Default)]
+#[serde(default)]
+struct MissedClaudeItem<'a> {
+    #[serde(borrow, rename = "type")]
+    kind: Lax<'a>,
+    #[serde(borrow)]
+    name: Lax<'a>,
+    #[serde(borrow)]
+    id: Lax<'a>,
+    #[serde(borrow)]
+    input: Obj<MissedArgs<'a>>,
+    #[serde(borrow)]
+    tool_use_id: Lax<'a>,
+    content: ResultLen,
+}
+
+#[derive(Deserialize, Default)]
+#[serde(default)]
+struct MissedArgs<'a> {
+    #[serde(borrow)]
+    command: Lax<'a>,
+    #[serde(borrow, rename = "CommandLine")]
+    command_line: Lax<'a>,
+}
+
+#[derive(Deserialize, Default)]
+#[serde(default)]
+struct MissedCodexPayload<'a> {
+    #[serde(borrow, rename = "type")]
+    kind: Lax<'a>,
+    #[serde(borrow)]
+    name: Lax<'a>,
+    #[serde(borrow)]
+    call_id: Lax<'a>,
+    arguments: Seen<Value>,
+    input: Seen<Value>,
+    output: ResultLen,
+}
+
+#[derive(Deserialize, Default)]
+#[serde(default)]
+struct MissedAgyCall<'a> {
+    #[serde(borrow)]
+    name: Lax<'a>,
+    #[serde(borrow)]
+    args: Obj<MissedArgs<'a>>,
+}
+
+/// The typed reader: `None` when the line is not JSON or has a shape it refuses (a repeated key), for the `Value`
+/// reader to decide.
+fn missed_line_typed<'a>(agent: &str, line: &'a [u8]) -> Option<MissedLine<'a>> {
+    use std::borrow::Cow;
+    let Obj(raw) = serde_json::from_slice::<Obj<MissedRaw<'a>>>(line).ok()?;
+    let Some(l) = raw else {
+        return Some(MissedLine::default());
+    };
+    let date = match l.timestamp.0.or(l.created_at.0).and_then(Lax::str) {
+        Some(Cow::Borrowed(ts)) => ts.get(..10).map(Cow::Borrowed),
+        Some(Cow::Owned(ts)) => ts.get(..10).map(|d| Cow::Owned(d.to_owned())),
+        None => None,
+    };
+    let mut events = Vec::new();
+    match agent {
+        "claude-code" => {
+            let items = l.message.0.map(|m| m.content.0).unwrap_or_default();
+            for item in items.into_iter().filter_map(|i| i.0) {
+                match item.kind.str().as_deref() {
+                    Some("tool_use") => {
+                        let name = item.name.str().unwrap_or_default();
+                        let cmd = item
+                            .input
+                            .0
+                            .and_then(|a| a.command.str().or_else(|| a.command_line.str()));
+                        if is_shell_tool(agent, &name)
+                            && let (Some(id), Some(cmd)) = (item.id.str(), cmd)
+                        {
+                            events.push(MissedEvent::Call {
+                                id,
+                                tool: name,
+                                cmd,
+                            });
+                        }
+                    }
+                    Some("tool_result") => {
+                        if let Some(id) = item.tool_use_id.str() {
+                            events.push(MissedEvent::Result {
+                                id,
+                                bytes: item.content.0,
+                            });
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+        "codex" => {
+            if let Some(p) = l.payload.0 {
+                match p.kind.str().as_deref() {
+                    Some("function_call" | "custom_tool_call") => {
+                        let name = p.name.str().unwrap_or_default();
+                        if is_shell_tool(agent, &name)
+                            && let Some(id) = p.call_id.str()
+                            && let Some(cmd) =
+                                extract_codex_cmd(p.arguments.0.as_ref().or(p.input.0.as_ref()))
+                        {
+                            events.push(MissedEvent::Call {
+                                id,
+                                tool: name,
+                                cmd: cmd.into(),
+                            });
+                        }
+                    }
+                    Some("function_call_output" | "custom_tool_call_output") => {
+                        if let Some(id) = p.call_id.str() {
+                            events.push(MissedEvent::Result {
+                                id,
+                                bytes: p.output.0,
+                            });
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+        "antigravity" => match (l.kind.str().as_deref(), l.step_index) {
+            (Some("PLANNER_RESPONSE"), Lax::Num(step)) => {
+                for (i, tc) in l.tool_calls.0.into_iter().enumerate() {
+                    let Some(tc) = tc.0 else {
+                        continue;
+                    };
+                    let name = tc.name.str().unwrap_or_default();
+                    let raw = tc
+                        .args
+                        .0
+                        .and_then(|a| a.command_line.str().or_else(|| a.command.str()));
+                    if is_shell_tool(agent, &name)
+                        && let Some(raw) = raw
+                    {
+                        events.push(agy_call(step, i, name, &raw));
+                    }
+                }
+            }
+            (Some("GENERIC"), Lax::Num(step)) => events.push(MissedEvent::Result {
+                id: step.to_string().into(),
+                bytes: l.content.0,
+            }),
+            _ => {}
+        },
+        _ => {}
+    }
+    Some(MissedLine { date, events })
 }
 
 fn tool_result_bytes(v: &Value) -> u64 {
@@ -3485,5 +4118,389 @@ mod tests {
         let (fifth, wrote5) = usage_with_sources(&state, &srcs, 7).unwrap();
         assert!(!wrote5);
         assert_eq!(fifth["by_activity"][0]["activity"], "building");
+    }
+
+    /// #550: `gain --missed` reads each transcript from where the last run stopped and applies the hook rules to the
+    /// cached calls, so a run with no new bytes reads nothing and a rule change needs no read.
+    #[test]
+    fn gain_missed_reads_only_new_bytes_and_applies_hook_rules_from_the_cache() {
+        use std::io::Write;
+        let home = tempfile::tempdir().unwrap();
+        let state = tempfile::tempdir().unwrap();
+        let proj = home.path().join("projects/demo");
+        std::fs::create_dir_all(&proj).unwrap();
+        let today = time::OffsetDateTime::now_utc().date().to_string();
+        let ts = format!("{today}T08:00:00Z");
+        let use_line = |id: &str, cmd: &str| {
+            json!({"type": "assistant", "timestamp": ts, "message": {"content": [
+                {"type": "tool_use", "id": id, "name": "Bash", "input": {"command": cmd}}]}})
+            .to_string()
+                + "\n"
+        };
+        let result_line = |id: &str, out: usize| {
+            json!({"type": "user", "timestamp": ts, "message": {"content": [
+                {"type": "tool_result", "tool_use_id": id, "content": "x".repeat(out)}]}})
+            .to_string()
+                + "\n"
+        };
+        let file = proj.join("session.jsonl");
+        let body = use_line("t1", "git status")
+            + &result_line("t1", 100)
+            + &use_line("t2", "docker ps | sort")
+            + &result_line("t2", 300);
+        std::fs::write(&file, &body).unwrap();
+        let append = |text: &str| {
+            let mut f = std::fs::OpenOptions::new()
+                .append(true)
+                .open(&file)
+                .unwrap();
+            f.write_all(text.as_bytes()).unwrap();
+        };
+        let sources = [(
+            "claude-code",
+            home.path().join("projects"),
+            claude_line as Parse,
+        )];
+        let run = |covered: fn(&str, &str, &str) -> bool| {
+            missed_with_sources(state.path(), &sources, 7, &today, covered)
+        };
+        let rules = crate::run::would_rewrite;
+
+        let (cold, read) = run(rules);
+        assert_eq!(read, body.len() as u64);
+        assert_eq!(
+            (
+                cold["total_shell_calls"].as_u64(),
+                cold["covered_calls"].as_u64()
+            ),
+            (Some(2), Some(1)),
+            "{cold}"
+        );
+        assert_eq!(cold["top_uncovered"][0]["prefix"], "docker ps");
+        assert_eq!(cold["top_uncovered"][0]["raw_bytes"], 300);
+        let cache = std::fs::read_to_string(state.path().join("usage/missed.json")).unwrap();
+        assert!(cache.contains("docker ps"), "{cache}");
+
+        // (a) No new bytes: no transcript content is read, and the report is the same.
+        let (warm, read) = run(rules);
+        assert_eq!(read, 0);
+        assert_eq!(warm, cold);
+
+        // (b) Appended lines are the only bytes read, and a call whose result comes in a later run still counts.
+        let call = use_line("t3", "kubectl get pods | sort");
+        append(&call);
+        let (pending, read) = run(rules);
+        assert_eq!(read, call.len() as u64);
+        assert_eq!(pending["total_shell_calls"], 2, "{pending}");
+        let result = result_line("t3", 50);
+        append(&result);
+        let (grown, read) = run(rules);
+        assert_eq!(read, result.len() as u64);
+        assert_eq!(grown["total_shell_calls"], 3, "{grown}");
+        assert_eq!(grown["uncovered_calls"], 2, "{grown}");
+        assert_eq!(grown["top_uncovered"][1]["prefix"], "kubectl get");
+
+        // (c) Other hook rules change `covered_calls` from the cache alone.
+        let (all, read) = run(|_, _, _| true);
+        assert_eq!(read, 0);
+        assert_eq!(
+            (
+                all["covered_calls"].as_u64(),
+                all["uncovered_calls"].as_u64()
+            ),
+            (Some(3), Some(0)),
+            "{all}"
+        );
+        let (none, read) = run(|_, _, _| false);
+        assert_eq!(read, 0);
+        assert_eq!(none["covered_calls"], 0, "{none}");
+        assert_eq!(none["uncovered_bytes"], 450, "{none}");
+
+        // A cache from another format is dropped and every transcript is read again once.
+        std::fs::write(
+            state.path().join("usage/missed.json"),
+            r#"{"format":0,"files":{}}"#,
+        )
+        .unwrap();
+        let (again, read) = run(rules);
+        assert_eq!(read, (body.len() + call.len() + result.len()) as u64);
+        assert_eq!(again, grown);
+    }
+
+    /// #550: commands with a credential, several lines or over 1 KiB never reach `usage/missed.json`; the calls still
+    /// count, with the rewrite check answered when they were read, on cold and warm runs.
+    #[test]
+    fn gain_missed_cache_never_stores_secret_multiline_or_long_commands() {
+        let home = tempfile::tempdir().unwrap();
+        let state = tempfile::tempdir().unwrap();
+        let proj = home.path().join("projects/demo");
+        std::fs::create_dir_all(&proj).unwrap();
+        let today = time::OffsetDateTime::now_utc().date().to_string();
+        let ts = format!("{today}T08:00:00Z");
+        let long = format!("echo --cover LONG_SENTINEL_{}", "y".repeat(1100));
+        let cmds = [
+            "git status".to_string(),
+            "curl --cover -H 'Authorization: Bearer abcdefgh12345678BEARERSECRET' https://x".into(),
+            "git push https://oauth2:glpat-ABCDEFGHIJ0123456789xyz@gitlab.com/a/b.git".into(),
+            "cat <<'EOF' > notes.txt --cover\nHEREDOC_BODY_SENTINEL\nEOF".into(),
+            long,
+        ];
+        let mut body = String::new();
+        for (i, cmd) in cmds.iter().enumerate() {
+            body += &(json!({"type": "assistant", "timestamp": ts, "message": {"content": [
+                {"type": "tool_use", "id": format!("t{i}"), "name": "Bash", "input": {"command": cmd}}]}})
+            .to_string()
+                + "\n");
+            body += &(json!({"type": "user", "timestamp": ts, "message": {"content": [
+                {"type": "tool_result", "tool_use_id": format!("t{i}"), "content": "x".repeat(10 * (i + 1))}]}})
+            .to_string()
+                + "\n");
+        }
+        std::fs::write(proj.join("session.jsonl"), &body).unwrap();
+        let sources = [(
+            "claude-code",
+            home.path().join("projects"),
+            claude_line as Parse,
+        )];
+        let rules: fn(&str, &str, &str) -> bool = |cmd, _, _| cmd.contains("--cover");
+        let run = || missed_with_sources(state.path(), &sources, 7, &today, rules);
+        let cache_path = state.path().join("usage/missed.json");
+        let check_cache = || {
+            let cache = std::fs::read_to_string(&cache_path).unwrap();
+            for planted in [
+                "BEARERSECRET",
+                "Authorization",
+                "glpat-",
+                "HEREDOC_BODY_SENTINEL",
+                "LONG_SENTINEL",
+            ] {
+                assert!(!cache.contains(planted), "{planted} leaked into {cache}");
+            }
+            assert!(cache.contains("\"cmd\":\"git status\""), "{cache}");
+            assert!(cache.contains("\"covered\":true"), "{cache}");
+            assert!(cache.contains("\"covered\":false"), "{cache}");
+        };
+
+        let (cold, read) = run();
+        assert_eq!(read, body.len() as u64);
+        check_cache();
+        assert_eq!(cold["total_shell_calls"], 5, "{cold}");
+        assert_eq!(cold["covered_calls"], 3, "{cold}");
+        assert_eq!(cold["uncovered_calls"], 2, "{cold}");
+        // Uncovered: `git status` (10 bytes) and `git push` with the token (30 bytes).
+        assert_eq!(cold["uncovered_bytes"], 40, "{cold}");
+        assert_eq!(cold["top_uncovered"][0]["prefix"], "git push", "{cold}");
+        assert_eq!(cold["top_uncovered"][0]["raw_bytes"], 30, "{cold}");
+
+        let (warm, read) = run();
+        assert_eq!(read, 0);
+        assert_eq!(warm, cold);
+        check_cache();
+    }
+
+    /// #550: a `usage/missed.json` that is a link, too large or from another format is ignored and rebuilt, and a
+    /// link is never followed.
+    #[test]
+    fn gain_missed_ignores_linked_oversized_or_old_caches() {
+        let home = tempfile::tempdir().unwrap();
+        let state = tempfile::tempdir().unwrap();
+        let proj = home.path().join("projects/demo");
+        std::fs::create_dir_all(&proj).unwrap();
+        let today = time::OffsetDateTime::now_utc().date().to_string();
+        let ts = format!("{today}T08:00:00Z");
+        let body = json!({"type": "assistant", "timestamp": ts, "message": {"content": [
+            {"type": "tool_use", "id": "a", "name": "Bash", "input": {"command": "git status"}}]}})
+        .to_string()
+            + "\n"
+            + &json!({"type": "user", "timestamp": ts, "message": {"content": [
+                {"type": "tool_result", "tool_use_id": "a", "content": "xyz"}]}})
+            .to_string()
+            + "\n";
+        std::fs::write(proj.join("session.jsonl"), &body).unwrap();
+        let sources = [(
+            "claude-code",
+            home.path().join("projects"),
+            claude_line as Parse,
+        )];
+        let run =
+            || missed_with_sources(state.path(), &sources, 7, &today, crate::run::would_rewrite);
+        let usage = state.path().join("usage");
+        let cache_path = usage.join("missed.json");
+
+        let (cold, read) = run();
+        assert_eq!(read, body.len() as u64);
+        let good = std::fs::read(&cache_path).unwrap();
+        assert!(read_missed_index(&cache_path, MISSED_INDEX_MAX_BYTES).is_some());
+        // Over the cap: ignored.
+        assert!(read_missed_index(&cache_path, good.len() as u64 - 1).is_none());
+        assert!(read_missed_index(&cache_path, good.len() as u64).is_some());
+
+        // A format-1 cache that still holds a raw command is dropped, and the rebuild leaves the command out.
+        std::fs::write(
+            &cache_path,
+            r#"{"format":1,"files":{"x":{"offset":0,"head":"","calls":[{"day":"","tool":"Bash","prefix":"curl","cmd":"curl OLD_FORMAT_SECRET","bytes":1}]}}}"#,
+        )
+        .unwrap();
+        let (again, read) = run();
+        assert_eq!(read, body.len() as u64);
+        assert_eq!(again, cold);
+        let rebuilt = std::fs::read_to_string(&cache_path).unwrap();
+        assert!(!rebuilt.contains("OLD_FORMAT_SECRET"), "{rebuilt}");
+
+        // A link to a valid cache elsewhere is not followed: every transcript is read again and the target is kept.
+        let outside = state.path().join("outside.json");
+        std::fs::write(&outside, &good).unwrap();
+        std::fs::remove_file(&cache_path).unwrap();
+        #[cfg(unix)]
+        let linked = std::os::unix::fs::symlink(&outside, &cache_path);
+        #[cfg(windows)]
+        let linked = std::os::windows::fs::symlink_file(&outside, &cache_path);
+        if linked.is_err() {
+            // Windows without the symlink privilege: the reader's link check is covered by `no_links` tests.
+            return;
+        }
+        assert!(read_missed_index(&cache_path, MISSED_INDEX_MAX_BYTES).is_none());
+        let (linked_run, read) = run();
+        assert_eq!(read, body.len() as u64);
+        assert_eq!(linked_run, cold);
+        assert_eq!(std::fs::read(&outside).unwrap(), good);
+    }
+
+    /// The typed `--missed` reader gives what the `Value` reader gives on every line it accepts (#550).
+    #[test]
+    fn missed_typed_reader_matches_the_value_reader_on_odd_lines() {
+        let lines: &[(&str, &str)] = &[
+            (
+                "claude-code",
+                r#"{"timestamp":"2026-11-02T10:00:00Z","message":{"content":[{"type":"tool_use","id":"a","name":"Bash","input":{"command":"git status"}},{"type":"tool_use","id":"b","name":"PowerShell","input":{"CommandLine":"ls"}}]}}"#,
+            ),
+            (
+                "claude-code",
+                r#"{"timestamp":null,"created_at":"2026-11-02T10:00:00Z","message":{"content":[{"type":"tool_use","id":"a","name":"Bash","input":"git status"},{"type":"tool_use","id":"b","name":"Bash","input":["git status"]},7,"x"]}}"#,
+            ),
+            (
+                "claude-code",
+                r#"{"created_at":"2026-11-02T10:00:00Z","message":{"content":[{"type":"tool_result","tool_use_id":"a","content":"hé\n\"q\""},{"type":"tool_result","tool_use_id":"b","content":[{"type":"text","text":"ab","text":"abcd"},{"type":"image","source":{"data":"zz"}},"text",{"text":5}]},{"type":"tool_result","tool_use_id":"c","content":{"text":"x"}}]}}"#,
+            ),
+            (
+                "claude-code",
+                r#"{"timestamp":5,"message":{"content":"tool_use"}}"#,
+            ),
+            ("claude-code", r#"["tool_use",{"message":1}]"#),
+            ("claude-code", r#""tool_use""#),
+            (
+                "claude-code",
+                r#"{"timestamp":"2026-1","message":{"content":[{"type":"tool_use","id":"a","name":7,"input":{"command":"ls"}}]}}"#,
+            ),
+            (
+                "codex",
+                r#"{"timestamp":"2026-11-02T10:00:00Z","payload":{"type":"function_call","call_id":"c1","name":"exec_command","arguments":"{\"cmd\":\"git status\"}"}}"#,
+            ),
+            (
+                "codex",
+                r#"{"payload":{"type":"function_call","call_id":"c1","name":"shell","arguments":{"command":["bash","-lc","ls"]}}}"#,
+            ),
+            (
+                "codex",
+                r#"{"payload":{"type":"custom_tool_call","call_id":"c1","name":"exec","arguments":null,"input":"ls"}}"#,
+            ),
+            (
+                "codex",
+                r#"{"payload":{"type":"custom_tool_call","call_id":"c1","name":"exec","input":"ls -la"}}"#,
+            ),
+            (
+                "codex",
+                r#"{"payload":{"type":"function_call_output","call_id":"c1","output":[{"text":"abc"},{"text":"d"}]}}"#,
+            ),
+            (
+                "codex",
+                r#"{"payload":{"type":"function_call_output","call_id":"c1","output":{"text":"abc"}}}"#,
+            ),
+            ("codex", r#"{"payload":"function_call"}"#),
+            (
+                "antigravity",
+                r#"{"type":"PLANNER_RESPONSE","step_index":3,"created_at":"2026-11-02T10:00:00Z","tool_calls":[1,{"name":"run_command","args":{"CommandLine":"\"git diff\""}},{"name":"run_command","args":{"command":"kubectl get pods"}},{"name":"view_file","args":{"command":"x"}}]}"#,
+            ),
+            (
+                "antigravity",
+                r#"{"type":"PLANNER_RESPONSE","step_index":-1,"tool_calls":[{"name":"bash","args":{"command":"ls"}}]}"#,
+            ),
+            (
+                "antigravity",
+                r#"{"type":"PLANNER_RESPONSE","step_index":2.0,"tool_calls":[{"name":"bash","args":{"command":"ls"}}]}"#,
+            ),
+            (
+                "antigravity",
+                r#"{"type":"GENERIC","step_index":4,"content":"diff --git a b\n"}"#,
+            ),
+            (
+                "antigravity",
+                r#"{"type":"GENERIC","step_index":5,"content":[{"text":"ab"}]}"#,
+            ),
+        ];
+        for &(agent, line) in lines {
+            let typed = missed_line_typed(agent, line.as_bytes())
+                .unwrap_or_else(|| panic!("typed reader refused: {line}"));
+            let v: Value = serde_json::from_str(line).unwrap();
+            assert_eq!(typed, missed_line_value(agent, &v), "line: {line}");
+        }
+        // A repeated key is refused by the typed reader and left to the `Value` reader.
+        let dup = r#"{"message":{"content":[{"type":"tool_use","type":"tool_result","tool_use_id":"a","content":"xy"}]}}"#;
+        assert!(missed_line_typed("claude-code", dup.as_bytes()).is_none());
+        let mut st = MissedFileState::default();
+        st.pending.insert(
+            "a".into(),
+            MissedCall {
+                day: String::new(),
+                tool: "Bash".into(),
+                prefix: "ls".into(),
+                cmd: Some("ls".into()),
+                covered: None,
+                bytes: 0,
+            },
+        );
+        scan_missed_line(
+            "claude-code",
+            dup.as_bytes(),
+            &mut st,
+            crate::run::would_rewrite,
+        );
+        assert_eq!(st.calls.len(), 1);
+        assert_eq!(st.calls[0].bytes, 2);
+        // Spot values, so the table above cannot pass by both sides being empty.
+        let first = missed_line_typed("claude-code", lines[0].1.as_bytes()).unwrap();
+        assert_eq!(first.date.as_deref(), Some("2026-11-02"));
+        assert_eq!(first.events.len(), 2);
+        let results = missed_line_typed("claude-code", lines[2].1.as_bytes()).unwrap();
+        assert_eq!(
+            results.events[0],
+            MissedEvent::Result {
+                id: "a".into(),
+                bytes: "hé\n\"q\"".len() as u64
+            }
+        );
+        assert_eq!(
+            results.events[1],
+            MissedEvent::Result {
+                id: "b".into(),
+                bytes: 4
+            }
+        );
+        let agy = missed_line_typed("antigravity", lines[14].1.as_bytes()).unwrap();
+        assert_eq!(
+            agy.events,
+            vec![
+                MissedEvent::Call {
+                    id: "5".into(),
+                    tool: "run_command".into(),
+                    cmd: "git diff".into()
+                },
+                MissedEvent::Call {
+                    id: "6".into(),
+                    tool: "run_command".into(),
+                    cmd: "kubectl get pods".into()
+                },
+            ]
+        );
     }
 }
