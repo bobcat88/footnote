@@ -42,6 +42,7 @@ where
 /// into the file wrote each line in many small pieces, and lines from the launcher's parallel reads came out shuffled.
 pub fn append_line(path: &Path, line: &str) -> std::io::Result<()> {
     use std::io::Write;
+    crate::no_links(path).map_err(std::io::Error::other)?;
     let mut buf = String::with_capacity(line.len() + 1);
     buf.push_str(line.trim_end_matches('\n'));
     buf.push('\n');
@@ -50,6 +51,25 @@ pub fn append_line(path: &Path, line: &str) -> std::io::Result<()> {
         .append(true)
         .open(path)?
         .write_all(buf.as_bytes())
+}
+
+/// Discard bytes up to and including the next newline using only `reader`'s internal buffer.
+pub(crate) fn discard_until_newline<R: std::io::BufRead>(reader: &mut R) -> std::io::Result<u64> {
+    let mut discarded = 0_u64;
+    loop {
+        let chunk = reader.fill_buf()?;
+        if chunk.is_empty() {
+            return Ok(discarded);
+        }
+        if let Some(pos) = chunk.iter().position(|&b| b == b'\n') {
+            let step = pos + 1;
+            reader.consume(step);
+            return Ok(discarded + step as u64);
+        }
+        let len = chunk.len();
+        reader.consume(len);
+        discarded += len as u64;
+    }
 }
 
 pub fn audit_path() -> Result<PathBuf> {
@@ -1286,5 +1306,36 @@ mod write_private_tests {
             .unwrap();
             assert_eq!(got, PathBuf::from("/home/user/.local/state/footnote"));
         }
+    }
+
+    #[test]
+    fn append_line_refuses_links() {
+        let dir = tempfile::tempdir().unwrap();
+        let target_dir = dir.path().join("target");
+        std::fs::create_dir_all(&target_dir).unwrap();
+        let link_dir = dir.path().join("link");
+        #[cfg(windows)]
+        {
+            let status = std::process::Command::new("cmd")
+                .args([
+                    "/C",
+                    "mklink",
+                    "/J",
+                    &link_dir.to_string_lossy(),
+                    &target_dir.to_string_lossy(),
+                ])
+                .status()
+                .unwrap();
+            assert!(status.success(), "mklink /J failed");
+        }
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(&target_dir, &link_dir).unwrap();
+        }
+        let err = append_line(&link_dir.join("log.jsonl"), "hello").unwrap_err();
+        assert!(
+            err.to_string().contains("link") || err.to_string().contains("junction"),
+            "unexpected error: {err}"
+        );
     }
 }

@@ -463,8 +463,10 @@ pub fn decision_exists(path: &Path, decision_id: &str) -> Result<bool> {
 }
 
 fn decision_exists_locked(file: &mut File, decision_id: &str) -> Result<bool> {
+    const MAX_LINE_BYTES: usize = 4 * 1024 * 1024;
     let mut pos = file.metadata()?.len();
     let mut reversed_line = Vec::new();
+    let mut oversized = false;
     let mut window = [0_u8; 8192];
     while pos > 0 {
         let start = pos.saturating_sub(window.len() as u64);
@@ -473,16 +475,27 @@ fn decision_exists_locked(file: &mut File, decision_id: &str) -> Result<bool> {
         file.read_exact(&mut window[..len])?;
         for &byte in window[..len].iter().rev() {
             if byte == b'\n' {
-                reversed_line.reverse();
-                if matches_lookup(&reversed_line, decision_id) {
-                    return Ok(true);
+                if !oversized {
+                    reversed_line.reverse();
+                    if matches_lookup(&reversed_line, decision_id) {
+                        return Ok(true);
+                    }
                 }
                 reversed_line.clear();
-            } else {
-                reversed_line.push(byte);
+                oversized = false;
+            } else if !oversized {
+                if reversed_line.len() >= MAX_LINE_BYTES {
+                    oversized = true;
+                    reversed_line.clear();
+                } else {
+                    reversed_line.push(byte);
+                }
             }
         }
         pos = start;
+    }
+    if oversized {
+        return Ok(false);
     }
     reversed_line.reverse();
     Ok(matches_lookup(&reversed_line, decision_id))
@@ -541,11 +554,28 @@ pub fn read_linked_outcomes(path: &Path) -> Result<Vec<(DecisionRecord, Vec<Outc
     }
     let file = File::open(path)?;
     file.lock_shared()?;
-    let reader = BufReader::new(file);
+    const MAX_LINE_BYTES: usize = 4 * 1024 * 1024;
+    let mut reader = BufReader::new(file);
     let mut decisions: Vec<DecisionRecord> = Vec::new();
     let mut outcomes: HashMap<String, Vec<OutcomeRecord>> = HashMap::new();
-    for line in reader.lines() {
-        let line = line?;
+    let mut buf = Vec::new();
+    loop {
+        buf.clear();
+        let n = (&mut reader)
+            .take((MAX_LINE_BYTES + 1) as u64)
+            .read_until(b'\n', &mut buf)?;
+        if n == 0 {
+            break;
+        }
+        if buf.len() > MAX_LINE_BYTES {
+            if !buf.ends_with(b"\n") {
+                crate::state::discard_until_newline(&mut reader)?;
+            }
+            continue;
+        }
+        let Ok(line) = std::str::from_utf8(&buf) else {
+            continue;
+        };
         let trimmed = line.trim();
         if trimmed.is_empty() {
             continue;
@@ -1075,5 +1105,47 @@ mod tests {
         assert_eq!(route.provider, "anthropic");
         assert_eq!(route.source, Source::Manual);
         assert_eq!(route.ladder, vec!["haiku", "sonnet", "opus"]);
+    }
+
+    #[test]
+    fn decision_exists_and_read_linked_outcomes_skip_overlong_lines() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("routing.jsonl");
+        {
+            use std::io::Write;
+            let mut f = std::fs::File::create(&path).unwrap();
+            let overlong = format!(
+                "{{\"kind\":\"decision\",\"decision_id\":\"overlong\",\"pad\":\"{}\"}}\n",
+                "a".repeat(4 * 1024 * 1024 + 64)
+            );
+            f.write_all(overlong.as_bytes()).unwrap();
+            let d = DecisionRecord {
+                kind: "decision".into(),
+                decision_id: "d-ok".into(),
+                ts_ms: 1,
+                session: None,
+                client: None,
+                task_sha256: "00".into(),
+                task_len: 1,
+                provider: None,
+                provider_source: None,
+                tier: Tier::Executor,
+                floor: false,
+                advisory: false,
+                chosen_model: None,
+                used_model: None,
+                seat: None,
+                reason: "test".into(),
+                shadow: false,
+            };
+            f.write_all(serde_json::to_string(&d).unwrap().as_bytes())
+                .unwrap();
+            f.write_all(b"\n").unwrap();
+        }
+        assert!(!decision_exists(&path, "overlong").unwrap());
+        assert!(decision_exists(&path, "d-ok").unwrap());
+        let linked = read_linked_outcomes(&path).unwrap();
+        assert_eq!(linked.len(), 1);
+        assert_eq!(linked[0].0.decision_id, "d-ok");
     }
 }
