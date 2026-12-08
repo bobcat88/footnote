@@ -684,6 +684,44 @@ fn plain_path(p: &str) -> String {
 }
 pub const TRUST: &str = "untrusted_source_data";
 pub const HIT: &str = "SELECT c.id,s.path,s.sha256,s.revision,s.status,s.extractor,c.heading,c.page,c.line,c.text FROM chunks c JOIN sources s ON s.id=c.source_id";
+/// Keeps only the first indexed copy of a chunk: the lowest chunk id with the same source content, heading, position and text.
+/// The outer query uses aliases `c` (chunks) and `s` (sources).
+pub(crate) const FIRST_COPY_DEDUP: &str = "c.id=(SELECT min(c2.id) FROM chunks c2 JOIN sources s2 ON s2.id=c2.source_id WHERE s2.sha256=s.sha256 AND s2.status='indexed' AND c2.heading=c.heading AND c2.page IS c.page AND c2.line=c.line AND c2.text=c.text)";
+/// Ids bound per `IN (...)` query, well under SQLite's bind-parameter limit.
+pub(crate) const IN_BATCH_SIZE: usize = 250;
+
+/// `?,?,...` with `n` placeholders, for an `IN (...)` list.
+pub(crate) fn in_placeholders(n: usize) -> String {
+    std::iter::repeat_n("?", n).collect::<Vec<_>>().join(",")
+}
+
+/// Hydrates public, indexed chunk hits by id in batches of [`IN_BATCH_SIZE`]. Ids that are missing, private or not indexed
+/// are absent from the map; with `first_copy_only`, so are later copies of duplicate content (see [`FIRST_COPY_DEDUP`]).
+pub(crate) fn fetch_hits_by_ids(
+    c: &Connection,
+    ids: &[i64],
+    first_copy_only: bool,
+) -> Result<HashMap<i64, HitFields>> {
+    let public = public_chunk_sql();
+    let dedup = if first_copy_only {
+        format!(" AND {FIRST_COPY_DEDUP}")
+    } else {
+        String::new()
+    };
+    let mut out = HashMap::with_capacity(ids.len());
+    for batch in ids.chunks(IN_BATCH_SIZE) {
+        let mut s = c.prepare(&format!(
+            "{HIT} WHERE c.id IN ({}) AND {public} AND s.status='indexed'{dedup}",
+            in_placeholders(batch.len())
+        ))?;
+        let mut rows = s.query(rusqlite::params_from_iter(batch))?;
+        while let Some(row) = rows.next()? {
+            let fields = HitFields::from_row(row)?;
+            out.insert(fields.id, fields);
+        }
+    }
+    Ok(out)
+}
 
 pub fn public_chunk(c: &Connection, id: i64) -> Result<Option<Value>> {
     let visible = public_chunk_sql();
@@ -800,21 +838,8 @@ pub fn search(
         let full = ids.len() >= window;
         let ids: Vec<_> = ids.into_iter().filter(|(id, _)| seen.insert(*id)).collect();
         if !ids.is_empty() {
-            let mut hydrated = HashMap::with_capacity(ids.len());
-            for batch in ids.chunks(900) {
-                let placeholders = std::iter::repeat_n("?", batch.len())
-                    .collect::<Vec<_>>()
-                    .join(",");
-                let mut s = c.prepare(&format!(
-                    "{HIT} WHERE c.id IN ({placeholders}) AND {public} AND s.status='indexed' AND c.id=(SELECT min(c2.id) FROM chunks c2 JOIN sources s2 ON s2.id=c2.source_id WHERE s2.sha256=s.sha256 AND s2.status='indexed' AND c2.heading=c.heading AND c2.page IS c.page AND c2.line=c.line AND c2.text=c.text)"
-                ))?;
-                let mut rows =
-                    s.query(rusqlite::params_from_iter(batch.iter().map(|(id, _)| id)))?;
-                while let Some(row) = rows.next()? {
-                    let fields = HitFields::from_row(row)?;
-                    hydrated.insert(fields.id, fields);
-                }
-            }
+            let chunk_ids: Vec<i64> = ids.iter().map(|(id, _)| *id).collect();
+            let mut hydrated = fetch_hits_by_ids(c, &chunk_ids, true)?;
             for (id, _) in ids {
                 if results.len() >= text_limit {
                     break;
@@ -846,7 +871,7 @@ pub fn search(
         Ok(())
     };
     let sql = format!(
-        "{HIT} JOIN search_fts f ON f.rowid=c.id WHERE search_fts MATCH ?1 AND (?3 IS NULL OR c.id IN (SELECT value FROM json_each(?3))) AND {public} AND s.status='indexed' AND c.id=(SELECT min(c2.id) FROM chunks c2 JOIN sources s2 ON s2.id=c2.source_id WHERE s2.sha256=s.sha256 AND s2.status='indexed' AND c2.heading=c.heading AND c2.page IS c.page AND c2.line=c.line AND c2.text=c.text) ORDER BY bm25(search_fts),c.id LIMIT ?2"
+        "{HIT} JOIN search_fts f ON f.rowid=c.id WHERE search_fts MATCH ?1 AND (?3 IS NULL OR c.id IN (SELECT value FROM json_each(?3))) AND {public} AND s.status='indexed' AND {FIRST_COPY_DEDUP} ORDER BY bm25(search_fts),c.id LIMIT ?2"
     );
     let mut s = c.prepare(&sql)?;
     let ids = only.map(serde_json::to_string).transpose()?;
@@ -943,6 +968,64 @@ pub fn backup(c: &Connection, output: &Path) -> Result<Value> {
 #[cfg(test)]
 mod chunk_tests {
     use super::*;
+
+    #[test]
+    fn in_placeholders_lists_one_marker_per_id() {
+        assert_eq!(in_placeholders(0), "");
+        assert_eq!(in_placeholders(1), "?");
+        assert_eq!(in_placeholders(3), "?,?,?");
+    }
+
+    fn hit_source(c: &Connection, path: &str, sha: &str, status: &str) -> i64 {
+        c.execute(
+            "INSERT INTO sources(root,path,sha256,revision,status,extractor) VALUES('r',?1,?2,1,?3,'t')",
+            params![path, sha, status],
+        )
+        .unwrap();
+        c.last_insert_rowid()
+    }
+
+    fn hit_chunk(c: &Connection, source_id: i64, text: &str) -> i64 {
+        c.execute(
+            "INSERT INTO chunks(source_id,heading,line,text) VALUES(?1,'h',1,?2)",
+            params![source_id, text],
+        )
+        .unwrap();
+        c.last_insert_rowid()
+    }
+
+    #[test]
+    fn fetch_hits_by_ids_hydrates_across_batches_and_drops_duplicate_copies() {
+        let dir = tempfile::tempdir().unwrap();
+        let c = open(&dir.path().join("hydrate.db"), true).unwrap();
+        assert!(fetch_hits_by_ids(&c, &[], true).unwrap().is_empty());
+
+        let many = hit_source(&c, "many.md", "many", "indexed");
+        let mut ids: Vec<i64> = (0..IN_BATCH_SIZE + 10)
+            .map(|i| hit_chunk(&c, many, &format!("text {i}")))
+            .collect();
+        let pending = hit_chunk(
+            &c,
+            hit_source(&c, "pending.md", "pending", "pending"),
+            "text",
+        );
+        ids.extend([pending, i64::MAX]);
+        let hits = fetch_hits_by_ids(&c, &ids, true).unwrap();
+        assert_eq!(hits.len(), IN_BATCH_SIZE + 10);
+        assert!(!hits.contains_key(&pending));
+        let first = &hits[&ids[0]];
+        assert_eq!(
+            (first.path.as_str(), first.text.as_str()),
+            ("many.md", "text 0")
+        );
+
+        let a = hit_chunk(&c, hit_source(&c, "a.md", "same", "indexed"), "copy");
+        let b = hit_chunk(&c, hit_source(&c, "b.md", "same", "indexed"), "copy");
+        let deduped = fetch_hits_by_ids(&c, &[b, a], true).unwrap();
+        assert_eq!(deduped.keys().copied().collect::<Vec<_>>(), vec![a]);
+        let all = fetch_hits_by_ids(&c, &[b, a], false).unwrap();
+        assert_eq!(all.len(), 2);
+    }
 
     #[test]
     fn public_chunk_filter_does_not_materialize_a_public_id_list() {

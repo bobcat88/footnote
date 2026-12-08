@@ -8,6 +8,7 @@ use super::{
     ALPHA, MAX_MODELS, POOL, SHORTLIST, chunk_signature_matches, chunk_text, helper_hash, identity,
     read_snapshot, record_signature, scan_limit,
 };
+use crate::store::{IN_BATCH_SIZE, in_placeholders};
 use anyhow::{Context, Result, bail};
 use rusqlite::{Connection, params};
 use serde_json::{Value, json};
@@ -192,7 +193,6 @@ pub fn search_resolved(
     wanted.sort();
     wanted.dedup();
     let mut cands: Vec<Cand> = Vec::new();
-    let public = crate::store::public_chunk_sql();
     let mut with_vectors = 0usize;
     // Validate all shortlist entries in bounded queries and retain chunk columns for winner construction.
     let chunk_ids: Vec<i64> = wanted
@@ -200,34 +200,19 @@ pub fn search_resolved(
         .filter(|(kind, _)| *kind == 0)
         .map(|(_, id)| *id)
         .collect();
-    let mut candidate_hits = HashMap::with_capacity(chunk_ids.len());
+    let mut candidate_hits = crate::store::fetch_hits_by_ids(c, &chunk_ids, false)?;
+    if let Some(v) = verified.as_ref() {
+        candidate_hits.retain(|id, _| v.chunks.contains(id));
+    }
     let mut stale_vectors = HashSet::new();
-    for batch in chunk_ids.chunks(250) {
-        let placeholders = std::iter::repeat_n("?", batch.len())
-            .collect::<Vec<_>>()
-            .join(",");
-        let mut stmt = c.prepare(&format!(
-            "{} WHERE c.id IN ({placeholders}) AND s.status='indexed' AND {public}",
-            crate::store::HIT
-        ))?;
-        let mut rows = stmt.query(rusqlite::params_from_iter(batch.iter()))?;
-        while let Some(row) = rows.next()? {
-            let hit = crate::store::HitFields::from_row(row)?;
-            if verified
-                .as_ref()
-                .is_some_and(|v| !v.chunks.contains(&hit.id))
-            {
-                continue;
-            }
-            if verified.is_none()
-                && let Some((_, _, sig)) = dense.get(&(0, hit.id))
-            {
+    if verified.is_none() {
+        for hit in candidate_hits.values() {
+            if let Some((_, _, sig)) = dense.get(&(0, hit.id)) {
                 let text = chunk_text(&hit.heading, &hit.text);
                 if !chunk_signature_matches(sig, &text, &hit.sha, hit.revision) {
                     stale_vectors.insert((0, hit.id));
                 }
             }
-            candidate_hits.insert(hit.id, hit);
         }
     }
     let record_ids: Vec<i64> = wanted
@@ -236,12 +221,10 @@ pub fn search_resolved(
         .map(|(_, id)| *id)
         .collect();
     let mut live_records = HashSet::with_capacity(record_ids.len());
-    for batch in record_ids.chunks(250) {
-        let placeholders = std::iter::repeat_n("?", batch.len())
-            .collect::<Vec<_>>()
-            .join(",");
+    for batch in record_ids.chunks(IN_BATCH_SIZE) {
         let mut stmt = c.prepare(&format!(
-            "SELECT id,payload_sha256,revision FROM records WHERE id IN ({placeholders})"
+            "SELECT id,payload_sha256,revision FROM records WHERE id IN ({})",
+            in_placeholders(batch.len())
         ))?;
         let mut rows = stmt.query(rusqlite::params_from_iter(batch.iter()))?;
         while let Some(row) = rows.next()? {
