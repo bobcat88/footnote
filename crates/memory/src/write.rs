@@ -126,48 +126,107 @@ fn shares_inflection_stem(a: &str, b: &str) -> bool {
     false
 }
 
-/// Whether `candidate` and `existing` are normalized or 1-inflection/stopword near-duplicates (#223),
-/// while strictly preserving distinct numbers, code anchors, polarity words, and ordinals.
+/// A live memory the saved item is checked against. Its tokens and anchors are computed only when needed (#476).
 #[derive(Clone)]
 struct DedupCandidate {
     source_id: i64,
     chunk_id: i64,
     text: String,
-    tokens: Vec<String>,
+    tokens: Option<Vec<String>>,
     anchors: Option<Vec<String>>,
 }
 
-fn is_near_duplicate(
-    candidate: &str,
-    tok_a: &[String],
-    candidate_anchors: &mut Option<Vec<String>>,
-    existing: &mut DedupCandidate,
-) -> bool {
-    let tok_b = &existing.tokens;
-    if tok_a.is_empty() || tok_b.is_empty() {
+/// The saved item's side of the near-duplicate check, computed once per item rather than once per existing memory (#476).
+struct DedupProbe<'t> {
+    text: &'t str,
+    tokens: &'t [String],
+    nums: Vec<&'t str>,
+    content: Vec<&'t str>,
+    content_set: HashSet<&'t str>,
+    anchors: Option<Vec<String>>,
+}
+
+impl<'t> DedupProbe<'t> {
+    fn new(text: &'t str, tokens: &'t [String]) -> Self {
+        let nums = tokens
+            .iter()
+            .map(String::as_str)
+            .filter(|w| w.bytes().any(|b| b.is_ascii_digit()))
+            .collect();
+        let content: Vec<&str> = tokens
+            .iter()
+            .map(String::as_str)
+            .filter(|w| !is_stopword_for_dedup(w))
+            .collect();
+        let content_set = content.iter().copied().collect();
+        Self {
+            text,
+            tokens,
+            nums,
+            content,
+            content_set,
+            anchors: None,
+        }
+    }
+
+    /// Cheap, allocation-free test that `existing` could be a near-duplicate, run before it is tokenized. Every match
+    /// either has the same tokens or the same content words but at most one, so it repeats at least
+    /// `min(2, content words)` of this item's content words. A word that cannot be lowercased cheaply (non-ASCII or very
+    /// long) counts as a hit, so the test never rejects a real duplicate.
+    fn may_match(&self, existing: &str) -> bool {
+        let need = self.content.len().min(2);
+        if need == 0 {
+            return true;
+        }
+        let mut buf = [0u8; 64];
+        let mut hits = 0;
+        for w in existing
+            .split(|c: char| !c.is_alphanumeric())
+            .filter(|w| !w.is_empty())
+        {
+            let hit = if w.is_ascii() && w.len() <= buf.len() {
+                let lower = &mut buf[..w.len()];
+                lower.copy_from_slice(w.as_bytes());
+                lower.make_ascii_lowercase();
+                std::str::from_utf8(lower).is_ok_and(|l| self.content_set.contains(l))
+            } else {
+                true
+            };
+            hits += usize::from(hit);
+            if hits >= need {
+                return true;
+            }
+        }
+        false
+    }
+}
+
+/// Whether `candidate` and `existing` are normalized or 1-inflection/stopword near-duplicates (#223),
+/// while strictly preserving distinct numbers, code anchors, polarity words, and ordinals.
+fn is_near_duplicate(candidate: &mut DedupProbe<'_>, existing: &mut DedupCandidate) -> bool {
+    let tok_a = candidate.tokens;
+    if tok_a.is_empty() || !candidate.may_match(&existing.text) {
+        return false;
+    }
+    let tok_b: &[String] = existing
+        .tokens
+        .get_or_insert_with(|| norm_tokens(&existing.text));
+    if tok_b.is_empty() {
         return false;
     }
     if tok_a == tok_b {
         return true;
     }
-    let nums_a: Vec<&str> = tok_a
-        .iter()
-        .map(String::as_str)
-        .filter(|w| w.bytes().any(|b| b.is_ascii_digit()))
-        .collect();
+    let nums_a = &candidate.nums;
     let nums_b: Vec<&str> = tok_b
         .iter()
         .map(String::as_str)
         .filter(|w| w.bytes().any(|b| b.is_ascii_digit()))
         .collect();
-    if nums_a != nums_b {
+    if *nums_a != nums_b {
         return false;
     }
-    let content_a: Vec<&str> = tok_a
-        .iter()
-        .map(String::as_str)
-        .filter(|w| !is_stopword_for_dedup(w))
-        .collect();
+    let content_a = &candidate.content;
     let content_b: Vec<&str> = tok_b
         .iter()
         .map(String::as_str)
@@ -176,14 +235,17 @@ fn is_near_duplicate(
     if content_a.len() < 3 || content_b.len() < 3 {
         return false;
     }
-    let anchors = candidate_anchors.get_or_insert_with(|| extract_text_anchors(candidate));
+    let text = candidate.text;
+    let anchors = candidate
+        .anchors
+        .get_or_insert_with(|| extract_text_anchors(text));
     let existing_anchors = existing
         .anchors
         .get_or_insert_with(|| extract_text_anchors(&existing.text));
     if *anchors != *existing_anchors {
         return false;
     }
-    if content_a == content_b {
+    if *content_a == content_b {
         return true;
     }
     if content_a.len() == content_b.len() && content_a.len() >= 4 {
@@ -226,12 +288,11 @@ fn near_duplicate_existing(
         let mut stmt = tx.prepare_cached(&sql)?;
         let candidates = stmt
             .query_map(params![scope, kind], |r| {
-                let text: String = r.get(2)?;
                 Ok(DedupCandidate {
                     source_id: r.get(0)?,
                     chunk_id: r.get(1)?,
-                    tokens: norm_tokens(&text),
-                    text,
+                    text: r.get(2)?,
+                    tokens: None,
                     anchors: None,
                 })
             })?
@@ -239,9 +300,9 @@ fn near_duplicate_existing(
         cache.insert(key.clone(), candidates);
     }
     let tokens = norm_tokens(text);
-    let mut anchors = None;
+    let mut probe = DedupProbe::new(text, &tokens);
     for existing in cache.get_mut(&key).into_iter().flatten() {
-        if is_near_duplicate(text, &tokens, &mut anchors, existing) {
+        if is_near_duplicate(&mut probe, existing) {
             return Ok(Some(existing.chunk_id));
         }
     }
@@ -649,7 +710,7 @@ impl<'a> SaveBatch<'a> {
                         source_id: id,
                         chunk_id: chunk,
                         text: text.to_owned(),
-                        tokens: norm_tokens(text),
+                        tokens: None,
                         anchors: None,
                     },
                 );
@@ -947,4 +1008,160 @@ pub fn restore(c: &mut Connection, id: i64) -> Result<Value> {
     tx.commit()?;
     let _ = lexical::sync(c); // a stale derived index catches up at the next query
     Ok(report)
+}
+
+#[cfg(test)]
+mod near_duplicate_tests {
+    use super::*;
+    use crate::test_alloc::count_allocs;
+
+    /// The check as it was before #476: every existing memory tokenized up front, candidate vectors rebuilt per memory.
+    fn reference_is_near_duplicate(a: &str, b: &str) -> bool {
+        let tok_a = norm_tokens(a);
+        let tok_b = norm_tokens(b);
+        if tok_a.is_empty() || tok_b.is_empty() {
+            return false;
+        }
+        if tok_a == tok_b {
+            return true;
+        }
+        let nums = |t: &[String]| -> Vec<String> {
+            t.iter()
+                .filter(|w| w.bytes().any(|b| b.is_ascii_digit()))
+                .cloned()
+                .collect()
+        };
+        let content = |t: &[String]| -> Vec<String> {
+            t.iter()
+                .filter(|w| !is_stopword_for_dedup(w))
+                .cloned()
+                .collect()
+        };
+        if nums(&tok_a) != nums(&tok_b) {
+            return false;
+        }
+        let (content_a, content_b) = (content(&tok_a), content(&tok_b));
+        if content_a.len() < 3 || content_b.len() < 3 {
+            return false;
+        }
+        if extract_text_anchors(a) != extract_text_anchors(b) {
+            return false;
+        }
+        if content_a == content_b {
+            return true;
+        }
+        if content_a.len() == content_b.len() && content_a.len() >= 4 {
+            let diffs: Vec<_> = content_a
+                .iter()
+                .zip(&content_b)
+                .filter(|(x, y)| x != y)
+                .collect();
+            if let [(wa, wb)] = diffs[..] {
+                return !is_protected_diff_word(wa)
+                    && !is_protected_diff_word(wb)
+                    && shares_inflection_stem(wa, wb);
+            }
+        }
+        false
+    }
+
+    fn candidate(id: i64, text: &str) -> DedupCandidate {
+        DedupCandidate {
+            source_id: id,
+            chunk_id: id,
+            text: text.to_owned(),
+            tokens: None,
+            anchors: None,
+        }
+    }
+
+    fn check(a: &str, b: &str) -> bool {
+        let tokens = norm_tokens(a);
+        let mut probe = DedupProbe::new(a, &tokens);
+        is_near_duplicate(&mut probe, &mut candidate(1, b))
+    }
+
+    #[test]
+    fn near_duplicate_prefilter_matches_reference() {
+        let texts = [
+            "Always run `cargo test --locked` before commit.",
+            "always run cargo test --locked before commit!",
+            "Always run `cargo test --locked` before committing.",
+            "Always run cargo test before committing.",
+            "Staging database port is 5433 for orchard.",
+            "Staging database port is 5434 for orchard.",
+            "The staging database port is 5433 for the orchard.",
+            "ÉCOLE Straße naïve café stores data.",
+            "école strasse naïve café storing data.",
+            "École Straße naïve café storing data.",
+            "Prompt recall skips duplicate IDs already delivered in the pack.",
+            "Prompt recall skip duplicate IDs already delivered in the pack.",
+            "Never enable the cache.",
+            "Always enable the cache.",
+            "the of a an",
+            "The of a an",
+            "",
+            "!!!",
+            "A",
+            "word",
+            "Word.",
+        ];
+        for a in texts {
+            for b in texts {
+                assert_eq!(
+                    check(a, b),
+                    reference_is_near_duplicate(a, b),
+                    "{a:?} vs {b:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn near_duplicate_allocations_drop_for_unrelated_scope() {
+        // 2,000 unrelated memories of about 60 lowercase words each, as a scope cache loaded from the database.
+        let mut seed: u64 = 0x5eed;
+        let mut word = || {
+            let mut w = String::new();
+            for _ in 0..7 {
+                seed = seed
+                    .wrapping_mul(6364136223846793005)
+                    .wrapping_add(1442695040888963407);
+                w.push(char::from(b'a' + (seed >> 59) as u8 % 26));
+            }
+            w
+        };
+        let existing: Vec<DedupCandidate> = (0..2000)
+            .map(|i| {
+                let text = (0..60).map(|_| word()).collect::<Vec<_>>().join(" ");
+                candidate(i, &text)
+            })
+            .collect();
+        let saved = "Prompt recall skips duplicate identifiers already delivered in the pack.";
+
+        let (old_hit, old_allocs) = count_allocs(|| {
+            existing
+                .iter()
+                .any(|e| reference_is_near_duplicate(saved, &e.text))
+        });
+        let db = Connection::open_in_memory().unwrap();
+        let mut cache = HashMap::new();
+        cache.insert(("alpha".to_owned(), "fact".to_owned()), existing);
+        let (new_hit, new_allocs) = count_allocs(|| {
+            near_duplicate_existing(&db, "alpha", "fact", saved, &mut cache).unwrap()
+        });
+        assert!(!old_hit && new_hit.is_none());
+        eprintln!(
+            "#476 near-duplicate check, 2000 unrelated memories: before {old_allocs} allocations, after {new_allocs}"
+        );
+        assert!(
+            old_allocs > 100_000,
+            "reference must tokenize every memory: {old_allocs}"
+        );
+        assert!(
+            new_allocs < 100,
+            "the prefilter must skip tokenizing unrelated memories: {new_allocs}"
+        );
+        assert!(cache.values().flatten().all(|e| e.tokens.is_none()));
+    }
 }
