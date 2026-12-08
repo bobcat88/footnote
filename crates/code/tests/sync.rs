@@ -1116,3 +1116,65 @@ fn a_query_does_not_wait_for_a_full_build() {
     release.send(()).unwrap();
     holder.join().unwrap();
 }
+
+/// #585: a build that stopped at a parser cap says so in the `graph` block of every answer (the MCP status), and a later
+/// sync that reads every file clears it.
+#[test]
+fn the_graph_block_shows_a_truncated_build_until_a_sync_clears_it() {
+    let p = project(PY.files);
+    let graph = |db: &Path| {
+        let mut v = serde_json::json!({});
+        footnote_code::sync::annotate(db, &mut v);
+        v["graph"].clone()
+    };
+    assert!(graph(&p.db).get("truncated").is_none());
+    Connection::open(&p.db)
+        .unwrap()
+        .execute(
+            "INSERT OR REPLACE INTO meta VALUES('parser_truncated', 'source byte budget')",
+            [],
+        )
+        .unwrap();
+    // The check is reused for a moment inside one process: a graph rewritten since is checked again.
+    std::thread::sleep(Duration::from_millis(50));
+    footnote_code::sync::forget_check(&p.db);
+    assert_eq!(
+        graph(&p.db)["truncated"],
+        "the parser stopped at its source byte budget: later files in path order have no documents"
+    );
+    std::fs::write(p.root.join("lib.py"), "def helper():\n    return 3\n").unwrap();
+    footnote_code::sync(&p.root, &p.db).unwrap();
+    assert!(graph(&p.db).get("truncated").is_none());
+}
+
+/// #585 review: `code index` on a synced compiler graph reports the parser's cut even when nothing changed, since the
+/// sync then reads no file and has no `truncated` of its own (skipped without a compiler indexer).
+#[test]
+fn code_index_reports_a_stored_cut_when_nothing_changed() {
+    let p = project(RS.files);
+    let v = footnote_code::index(&p.root, &p.db).unwrap();
+    if v["origin"] != "compiler" {
+        eprintln!("skipped: no compiler indexer ({})", v["upgrade"]);
+        return;
+    }
+    let (out, _) = footnote_code::index_fast(&p.root, &p.db).unwrap();
+    assert_eq!(out["indexer"], "compiler (synced)", "{out}");
+    assert!(out.get("truncated").is_none(), "{out}");
+    Connection::open(&p.db)
+        .unwrap()
+        .execute(
+            "INSERT OR REPLACE INTO meta VALUES('parser_truncated', 'source byte budget')",
+            [],
+        )
+        .unwrap();
+    let (out, _) = footnote_code::index_fast(&p.root, &p.db).unwrap();
+    assert_eq!(out["indexer"], "compiler (synced)", "{out}");
+    assert_eq!(
+        out["precise_upgrade"], "up_to_date",
+        "nothing changed: {out}"
+    );
+    assert_eq!(
+        out["truncated"],
+        "the parser stopped at its source byte budget: later files in path order have no documents"
+    );
+}

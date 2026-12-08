@@ -718,6 +718,13 @@ pub fn index_fast(root: &Path, db: &Path) -> Result<(Value, bool)> {
             "precise_upgrade": if need_precise { "background" } else { "up_to_date" },
             "total_ms": started.elapsed().as_millis(),
         });
+        let mut out = out;
+        // From the graph, not the sync: "nothing changed" and "stamps refreshed" read no file, yet the cut still holds.
+        if let Some(why) = &after.truncated {
+            out["truncated"] = json!(sync::truncated_note(why));
+        } else if !sync_res["truncated"].is_null() {
+            out["truncated"] = sync_res["truncated"].clone();
+        }
         return Ok((out, need_precise));
     }
     let mut out = build_locked_with_snap(root, db, Build::Parser, Some(snap))?;
@@ -1127,6 +1134,7 @@ fn write_and_replace_locked(b: BuildWrite<'_>) -> Result<Value> {
                 seen: &p.seen,
                 docs: rows,
                 precise_at: (b.origin == "compiler").then(sync::now_secs),
+                truncated,
             },
         )?;
         b.store.put_compiler(&compiler_docs)?;
@@ -1163,9 +1171,7 @@ fn write_and_replace_locked(b: BuildWrite<'_>) -> Result<Value> {
         out["roots"] = json!(b.report);
     }
     if let Some(why) = truncated {
-        out["truncated"] = json!(format!(
-            "the parser stopped at its {why}: later files in path order have no documents"
-        ));
+        out["truncated"] = json!(sync::truncated_note(why));
     }
     Ok(out)
 }

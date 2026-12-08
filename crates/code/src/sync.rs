@@ -891,6 +891,8 @@ pub(crate) struct Record<'a> {
     pub seen: &'a [Seen],
     pub docs: Vec<DocRow>,
     pub precise_at: Option<i64>,
+    /// Why the parser stopped before the end of the file list (`Parsed::truncated`), kept for the `graph` block (#585).
+    pub truncated: Option<&'static str>,
 }
 
 pub(crate) fn record(building: &Path, r: &Record) -> Result<()> {
@@ -922,6 +924,9 @@ pub(crate) fn record(building: &Path, r: &Record) -> Result<()> {
     ];
     if let Some(p) = r.precise_at {
         meta.push(("precise_at", p.to_string()));
+    }
+    if let Some(why) = r.truncated {
+        meta.push(("parser_truncated", why.to_string()));
     }
     for (k, v) in meta {
         tx.execute("INSERT OR REPLACE INTO meta VALUES(?1, ?2)", params![k, v])?;
@@ -1019,6 +1024,9 @@ pub struct Freshness {
     /// An untracked compiler graph whose build's parser pass failed: when (seconds), and why.
     #[serde(default)]
     pub parser_failed: Option<(i64, String)>,
+    /// Why the parser build stopped before the end of the file list: later files in path order have no facts (#585).
+    #[serde(default)]
+    pub truncated: Option<String>,
 }
 
 impl Freshness {
@@ -1082,8 +1090,16 @@ impl Freshness {
                 },
             });
         }
+        if let Some(why) = &self.truncated {
+            g["truncated"] = json!(truncated_note(why));
+        }
         g
     }
+}
+
+/// The sentence a build, a sync and the `graph` block use for a parser that stopped at one of its caps (#585).
+pub(crate) fn truncated_note(why: &str) -> String {
+    format!("the parser stopped at its {why}: later files in path order have no documents")
 }
 
 /// Per graph: when checked, the graph file's time, the shared clean check's time, and the result.
@@ -1232,6 +1248,7 @@ fn check_now(db: &Path) -> Result<Freshness> {
         parser_failed: meta(&c, "parser_failed_at")
             .and_then(|at| at.parse().ok())
             .zip(meta(&c, "parser_failed")),
+        truncated: meta(&c, "parser_truncated"),
         ..Freshness::default()
     };
     if f.indexed_at.is_none() {
@@ -1572,6 +1589,8 @@ pub(crate) struct WarmSummary {
     pub files: usize,
     pub symbols: usize,
     pub references: usize,
+    /// The cap the parser stopped at when it last read the tree (`parser_truncated`), so every run reports it (#585).
+    pub truncated: Option<String>,
 }
 
 /// Lock-free read-only map of tracked document hashes (`path -> sha256`) for `upgrade_precise` staleness checks.
@@ -1617,6 +1636,7 @@ pub(crate) fn warm_summary(db: &Path) -> Option<WarmSummary> {
         files: count("files")?,
         symbols: count("symbols")?,
         references: count("refs")?,
+        truncated: meta(&c, "parser_truncated"),
     })
 }
 
@@ -1662,37 +1682,88 @@ fn parser_failed_at(db: &Path) -> Option<i64> {
 pub const NEEDS_FULL: &str = "needs a full build";
 
 /// How many of the graph's `docs` the parser still has to read: those of a language it knows and within its size cap, with
-/// no stored facts. A file it never reads (over 1 MiB, a language only the compiler indexed, or past its `max_files` cap in path
-/// order) never gets facts, and must not send every edit to the background (#286, #315).
+/// no stored facts. A file it never reads (over 1 MiB, a language only the compiler indexed, or past its `max_files` or
+/// `max_bytes` cut in path order) never gets facts, and must not send every edit to the background (#286, #315, #585).
+/// `verified`: sizes a check has just confirmed on disk (see `verified_sizes`); other files are read with a stat.
 fn unparsed(
     root: &Path,
     docs: &[(String, DocKind, String, String)],
+    verified: &HashMap<String, u64>,
     max_files: usize,
+    max_bytes: u64,
     has_facts: impl Fn(&str, &str) -> bool,
 ) -> usize {
-    let within_size =
-        |p: &str| std::fs::metadata(root.join(p)).is_ok_and(|m| m.len() <= ts::MAX_FILE);
+    let size_of = |p: &str| {
+        verified
+            .get(p)
+            .copied()
+            .or_else(|| std::fs::metadata(root.join(p)).ok().map(|m| m.len()))
+            .filter(|n| *n <= ts::MAX_FILE)
+    };
     let known: Vec<&(String, DocKind, String, String)> = docs
         .iter()
         .filter(|(p, ..)| ts::lang_name(p).is_some())
         .collect();
-    // Under the cap every readable file is read, so only the files without facts need a size check: this runs inline in
-    // queries, and a stat per graph file would cost more than the sync itself on a large repository.
-    if known.len() <= max_files {
+    // Under both caps every readable file is read (even at the size cap each, the byte budget cannot bind), so only the
+    // files without facts need a size check: this runs inline in queries, and a stat per graph file would cost more than
+    // the sync itself on a large repository.
+    if known.len() <= max_files && (known.len() as u64).saturating_mul(ts::MAX_FILE) <= max_bytes {
         return known
             .into_iter()
-            .filter(|(p, _, sha, _)| !has_facts(p, sha) && within_size(p))
+            .filter(|(p, _, sha, _)| !has_facts(p, sha) && size_of(p).is_some())
             .count();
     }
-    // The parser walks the files in path order and stops after `max_files` it can read; later ones never get facts.
-    let mut readable: Vec<&(String, DocKind, String, String)> =
-        known.into_iter().filter(|(p, ..)| within_size(p)).collect();
+    // The parser walks the files in path order and stops after `max_files` it can read, or at the first one that would pass
+    // `max_bytes`; later ones never get facts.
+    let mut readable = known;
     readable.sort_by(|a, b| a.0.cmp(&b.0));
-    readable
-        .into_iter()
-        .take(max_files)
-        .filter(|(p, _, sha, _)| !has_facts(p, sha))
-        .count()
+    let mut held: u64 = 0;
+    let mut waiting = 0;
+    let mut taken = 0;
+    for (p, _, sha, _) in readable {
+        let Some(len) = size_of(p) else { continue };
+        if taken >= max_files || held.saturating_add(len) > max_bytes {
+            break;
+        }
+        held += len;
+        taken += 1;
+        if !has_facts(p, sha) {
+            waiting += 1;
+        }
+    }
+    waiting
+}
+
+/// Stamped sizes of the files `fresh` found unchanged. Its check compared every stamped file with a fresh folder listing
+/// and reports the ones that moved (edited, added, missing), so the rest still have their stamped size: `unparsed` then
+/// stats only the moved ones on a large repository, where a stat per file would cost more than the sync itself (#585).
+fn verified_sizes(old: &Old, fresh: &Freshness) -> HashMap<String, u64> {
+    let graph = old.graph.borrow();
+    let Some(c) = graph.as_ref() else {
+        return HashMap::new();
+    };
+    let moved: HashSet<&str> = fresh
+        .edited
+        .iter()
+        .chain(&fresh.added)
+        .chain(&fresh.missing)
+        .map(String::as_str)
+        .collect();
+    let read = || -> rusqlite::Result<HashMap<String, u64>> {
+        let mut q = c.prepare("SELECT path, size FROM stamps")?;
+        let rows = q.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?)))?;
+        let mut out = HashMap::new();
+        for row in rows {
+            let (p, size) = row?;
+            if let Ok(size) = u64::try_from(size)
+                && !moved.contains(p.as_str())
+            {
+                out.insert(p, size);
+            }
+        }
+        Ok(out)
+    };
+    read().unwrap_or_default()
 }
 
 /// `inline`: inside a query, so a full build is not run (`NEEDS_FULL`). Otherwise it is, of the kind the graph has: a parser
@@ -1749,9 +1820,14 @@ fn sync_locked(root: &Path, db: &Path, inline: bool) -> Result<Value> {
     // Inside a query the store must answer at once: a sync that waits for it is the background's job.
     let mut store = Store::open_with(db, false, if inline { INLINE_BUSY } else { STORE_BUSY })?;
     if inline {
-        let unstored = unparsed(root, &old.docs, ts::MAX_FILES, |p, sha| {
-            store.has_facts(p, sha)
-        });
+        let unstored = unparsed(
+            root,
+            &old.docs,
+            &verified_sizes(&old, &before),
+            ts::MAX_FILES,
+            ts::MAX_TOTAL_BYTES,
+            |p, sha| store.has_facts(p, sha),
+        );
         if unstored > INLINE_PARSE_MAX {
             return Ok(needs_full(
                 "the parser facts of most files are not stored yet",
@@ -1868,6 +1944,7 @@ fn sync_locked(root: &Path, db: &Path, inline: bool) -> Result<Value> {
             seen: &parsed.seen,
             docs: rows,
             precise_at: old.precise_at,
+            truncated: parsed.truncated,
         },
     )?;
     crate::replace_db(&building, db)?;
@@ -1889,9 +1966,7 @@ fn sync_locked(root: &Path, db: &Path, inline: bool) -> Result<Value> {
         "total_ms": started.elapsed().as_millis(),
     });
     if let Some(why) = parsed.truncated {
-        out["truncated"] = json!(format!(
-            "the parser stopped at its {why}: later files in path order have no documents"
-        ));
+        out["truncated"] = json!(truncated_note(why));
     }
     if store.global_hits() > 0 {
         out["facts_cache_hits"] = json!(store.global_hits());
@@ -2543,9 +2618,26 @@ mod tests {
             b"x = 1
 ",
         );
-        assert_eq!(unparsed(t.path(), &docs, ts::MAX_FILES, |_, _| false), 1);
         assert_eq!(
-            unparsed(t.path(), &docs, ts::MAX_FILES, |p, _| p == "small.py"),
+            unparsed(
+                t.path(),
+                &docs,
+                &HashMap::new(),
+                ts::MAX_FILES,
+                ts::MAX_TOTAL_BYTES,
+                |_, _| false
+            ),
+            1
+        );
+        assert_eq!(
+            unparsed(
+                t.path(),
+                &docs,
+                &HashMap::new(),
+                ts::MAX_FILES,
+                ts::MAX_TOTAL_BYTES,
+                |p, _| p == "small.py"
+            ),
             0
         );
     }
@@ -2577,11 +2669,127 @@ mod tests {
             String::new(),
         ));
         // Cap 3 keeps a.py, b.py, c.py.
-        assert_eq!(unparsed(t.path(), &docs, 3, |_, _| false), 3);
-        assert_eq!(unparsed(t.path(), &docs, 3, |p, _| p == "a.py"), 2);
+        assert_eq!(
+            unparsed(
+                t.path(),
+                &docs,
+                &HashMap::new(),
+                3,
+                ts::MAX_TOTAL_BYTES,
+                |_, _| false
+            ),
+            3
+        );
+        assert_eq!(
+            unparsed(
+                t.path(),
+                &docs,
+                &HashMap::new(),
+                3,
+                ts::MAX_TOTAL_BYTES,
+                |p, _| p == "a.py"
+            ),
+            2
+        );
         // d.py and e.py are past the cap: their missing facts do not count.
-        assert_eq!(unparsed(t.path(), &docs, 3, |p, _| p < "d"), 0);
-        assert_eq!(unparsed(t.path(), &docs, 5, |p, _| p < "d"), 2);
+        assert_eq!(
+            unparsed(
+                t.path(),
+                &docs,
+                &HashMap::new(),
+                3,
+                ts::MAX_TOTAL_BYTES,
+                |p, _| p < "d"
+            ),
+            0
+        );
+        assert_eq!(
+            unparsed(
+                t.path(),
+                &docs,
+                &HashMap::new(),
+                5,
+                ts::MAX_TOTAL_BYTES,
+                |p, _| p < "d"
+            ),
+            2
+        );
+    }
+
+    /// #585: files past the parser's byte budget cut never get facts, so they do not count as waiting.
+    #[test]
+    fn files_past_the_byte_budget_are_not_waited_for() {
+        let t = tempfile::tempdir().unwrap();
+        let mut docs = Vec::new();
+        for name in ["d.py", "a.py", "c.py", "b.py"] {
+            std::fs::write(t.path().join(name), "x = 1\n").unwrap();
+            docs.push((
+                name.to_string(),
+                DocKind::Compiler,
+                "sha".to_string(),
+                String::new(),
+            ));
+        }
+        let each = 6; // "x = 1\n"
+        // Room for two files: a.py and b.py are read, c.py and d.py are past the cut.
+        assert_eq!(
+            unparsed(t.path(), &docs, &HashMap::new(), 10, each * 2, |_, _| false),
+            2
+        );
+        assert_eq!(
+            unparsed(t.path(), &docs, &HashMap::new(), 10, each * 2, |p, _| p
+                < "c"),
+            0
+        );
+        // Room for every file: all four wait.
+        assert_eq!(
+            unparsed(t.path(), &docs, &HashMap::new(), 10, each * 4, |_, _| false),
+            4
+        );
+    }
+
+    /// #585 review: a size a check has just confirmed is used without a stat, so a large repository keeps its fast path,
+    /// and a file the check found grown is read from disk.
+    #[test]
+    fn verified_sizes_stand_in_for_a_stat() {
+        let t = tempfile::tempdir().unwrap();
+        let mut docs = Vec::new();
+        for name in ["a.py", "b.py"] {
+            std::fs::write(t.path().join(name), "x = 1\n").unwrap();
+            docs.push((
+                name.to_string(),
+                DocKind::Compiler,
+                "sha".to_string(),
+                String::new(),
+            ));
+        }
+        // The stamped size of a.py fills the budget: b.py is past the cut without reading a.py's size from disk.
+        let verified = HashMap::from([("a.py".to_string(), 100)]);
+        assert_eq!(
+            unparsed(t.path(), &docs, &verified, 10, 100, |_, _| false),
+            1
+        );
+        // Not verified (the check found it moved): its size on disk leaves room for both.
+        assert_eq!(
+            unparsed(t.path(), &docs, &HashMap::new(), 10, 100, |_, _| false),
+            2
+        );
+    }
+
+    /// #585: the `graph` block of an answer (the MCP status) says when the parser stopped at a cap, with the build's wording.
+    #[test]
+    fn the_graph_block_shows_a_truncated_build() {
+        let mut f = Freshness {
+            tracked: true,
+            origin: "resolved".into(),
+            ..Freshness::default()
+        };
+        assert!(f.to_json().get("truncated").is_none());
+        f.truncated = Some("source byte budget".into());
+        assert_eq!(
+            f.to_json()["truncated"],
+            "the parser stopped at its source byte budget: later files in path order have no documents"
+        );
     }
 
     #[test]

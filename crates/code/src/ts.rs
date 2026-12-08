@@ -5185,6 +5185,16 @@ pub fn imports(root: &Path) -> Vec<(&'static str, String)> {
 
 /// `imports` with how many import statements name each package (one per statement, not per file), so callers can rank libraries.
 pub fn import_counts(root: &Path) -> Vec<((&'static str, String), usize)> {
+    import_counts_with(root, MAX_FILES, MAX_TOTAL_BYTES)
+}
+
+/// `import_counts` with its file and byte caps as arguments: it reads the same files as `parse` would under them, in path
+/// order, and stops at the first file that would pass the byte budget (#585).
+fn import_counts_with(
+    root: &Path,
+    max_files: usize,
+    max_bytes: u64,
+) -> Vec<((&'static str, String), usize)> {
     let all = candidates(root);
     let tsconfigs = load_tsconfigs(root, &all);
     let canon_root = std::fs::canonicalize(root).ok();
@@ -5192,21 +5202,28 @@ pub fn import_counts(root: &Path) -> Vec<((&'static str, String), usize)> {
     let mut bad_dirs = HashSet::new();
     let mut files: Vec<(String, Lang, Vec<u8>)> = Vec::new();
     let mut js_stems: HashSet<String> = HashSet::new();
+    let mut held: u64 = 0;
     for rel in &all {
         let Some(l) = lang_of(rel).filter(|l| !matches!(l, Lang::Java | Lang::C | Lang::Cobol))
         else {
             continue;
         };
-        if files.len() < MAX_FILES
-            && let Some(b) = safe_read_repo_bytes(
-                root,
-                canon_root.as_deref(),
-                rel,
-                MAX_FILE,
-                &mut clean_dirs,
-                &mut bad_dirs,
-            )
-        {
+        if files.len() >= max_files {
+            break;
+        }
+        if let Some(b) = safe_read_repo_bytes(
+            root,
+            canon_root.as_deref(),
+            rel,
+            MAX_FILE,
+            &mut clean_dirs,
+            &mut bad_dirs,
+        ) {
+            let len = b.len() as u64;
+            if held.saturating_add(len) > max_bytes {
+                break;
+            }
+            held += len;
             if matches!(l, Lang::Ts | Lang::Tsx | Lang::Js) {
                 js_stems.insert(strip_js_ext(rel).to_string());
             }
@@ -5408,6 +5425,35 @@ mod tests {
         let (_, paths, truncated) = run(2, total);
         assert_eq!(paths, ["a.py", "b.py"]);
         assert_eq!(truncated, Some("file count cap"));
+    }
+
+    /// #585: `import_counts` reads the same files as `parse` under the same caps: path order, cut at the byte budget.
+    #[test]
+    fn import_counts_stop_at_the_byte_budget() {
+        let t = tempfile::tempdir().unwrap();
+        let (a, b, c) = ("import numpy\n", "import pandas\nx = 1\n", "import numpy\n");
+        for (name, src) in [("a.py", a), ("b.py", b), ("c.py", c)] {
+            std::fs::write(t.path().join(name), src).unwrap();
+        }
+        let count = |max_files: usize, max_bytes: usize| {
+            import_counts_with(t.path(), max_files, max_bytes as u64)
+                .into_iter()
+                .map(|((_, pkg), n)| (pkg, n))
+                .collect::<Vec<_>>()
+        };
+        let all = a.len() + b.len() + c.len();
+        assert_eq!(
+            count(10, all),
+            [("numpy".to_string(), 2), ("pandas".to_string(), 1)]
+        );
+        // `c.py` fits after `a.py` but follows the file that does not: it is not taken in its place.
+        assert_eq!(count(10, a.len() + b.len() - 1), [("numpy".to_string(), 1)]);
+        assert_eq!(count(1, all), [("numpy".to_string(), 1)]);
+        assert_eq!(
+            import_counts(t.path()).len(),
+            2,
+            "the default budget keeps all of them"
+        );
     }
 
     /// What a file's facts hold that has an order of its own (the maps and sets inside compare as sorted lists).
