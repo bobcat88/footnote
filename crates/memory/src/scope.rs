@@ -55,7 +55,7 @@ mod tests {
     //! The unified filters must select the same rows as the hand-written SQL they replaced.
 
     use super::*;
-    use crate::{Connection, Result, json, remember};
+    use crate::{Connection, Result, Value, json, remember};
     use rusqlite::types::Value as Sql;
 
     fn db() -> Result<(tempfile::TempDir, Connection)> {
@@ -218,6 +218,181 @@ mod tests {
             |r| r.get(2),
         )?;
         assert_eq!(padded, "proj");
+        Ok(())
+    }
+
+    /// The plan lines (`detail` column) SQLite reports for `sql`, every parameter bound to NULL.
+    fn plan(c: &Connection, sql: &str) -> Result<String> {
+        let mut s = c.prepare(&format!("EXPLAIN QUERY PLAN {sql}"))?;
+        let nulls = std::iter::repeat_n(Sql::Null, s.parameter_count());
+        Ok(
+            s.query_map(rusqlite::params_from_iter(nulls), |r| r.get::<_, String>(3))?
+                .collect::<rusqlite::Result<Vec<_>>>()?
+                .join(" | "),
+        )
+    }
+
+    /// The SQL text of every statement `f` runs on `c` (parameters unexpanded), in order.
+    fn statements(c: &mut Connection, f: impl FnOnce(&mut Connection)) -> Vec<String> {
+        use rusqlite::trace::{TraceEvent, TraceEventCodes};
+        use std::sync::{Arc, Mutex};
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let sink = seen.clone();
+        c.trace_v2(
+            TraceEventCodes::SQLITE_TRACE_STMT,
+            Some(move |e: TraceEvent<'_>| {
+                if let TraceEvent::Stmt(_, sql) = e {
+                    sink.lock().unwrap().push(sql.to_string());
+                }
+            }),
+        )
+        .unwrap();
+        f(c);
+        c.trace_v2(TraceEventCodes::empty(), None::<fn(TraceEvent<'_>)>)
+            .unwrap();
+        seen.lock().unwrap().clone()
+    }
+
+    /// The one statement in `run` that contains `marker`.
+    fn only<'a>(run: &'a [String], marker: &str) -> &'a str {
+        let hits: Vec<&String> = run.iter().filter(|s| s.contains(marker)).collect();
+        assert_eq!(hits.len(), 1, "{marker:?} in {run:#?}");
+        hits[0]
+    }
+
+    /// `sql` searches `memory_scope_norm`, and without that index it falls back to a scan (#475).
+    fn assert_uses_scope_index(c: &Connection, what: &str, sql: &str) -> Result<()> {
+        let with = plan(c, sql)?;
+        c.execute_batch("SAVEPOINT eqp; DROP INDEX memory_scope_norm;")?;
+        let without = plan(c, sql);
+        c.execute_batch("ROLLBACK TO eqp; RELEASE eqp;")?;
+        let without = without?;
+        eprintln!(
+            "#475 {what}\n  without memory_scope_norm: {without}\n  with memory_scope_norm:    {with}"
+        );
+        assert!(
+            with.contains("SEARCH m USING INDEX memory_scope_norm")
+                || with.contains("SEARCH m USING COVERING INDEX memory_scope_norm"),
+            "{what}: {with}"
+        );
+        assert!(!with.contains("SCAN m"), "{what}: {with}");
+        assert!(!without.contains("memory_scope_norm"), "{what}: {without}");
+        Ok(())
+    }
+
+    #[test]
+    fn scope_candidates_search_the_normalized_scope_index() -> Result<()> {
+        let (_dir, mut c) = db()?;
+        let run = statements(&mut c, |c| {
+            crate::candidates(c, Some(" Proj "), &[]).unwrap();
+        });
+        let sql = only(&run, "SELECT c.id FROM memories m");
+        assert_uses_scope_index(&c, "candidates", sql)?;
+        // A call without a scope still lists every scope.
+        let all = crate::candidates(&c, None, &[])?;
+        let any = ids(&c, &live_where(ScopeFilter::Any), &Sql::Null)?;
+        assert_eq!(all, any.into_iter().collect());
+        Ok(())
+    }
+
+    #[test]
+    fn scope_near_duplicate_lookup_searches_the_normalized_scope_index() -> Result<()> {
+        let (_dir, mut c) = db()?;
+        let run = statements(&mut c, |c| {
+            let item = json!([{"kind": "fact", "scope": "proj", "observed_at": "2026-12-06",
+                "text": "The daemon listens on port 4100."}]);
+            let report = remember(c, &item, &[], "mcp").unwrap();
+            assert_eq!(
+                report["deduplicated"][0]["reason"], "near_duplicate",
+                "{report}"
+            );
+        });
+        assert_uses_scope_index(&c, "near-duplicate lookup", only(&run, "m.kind=?2"))?;
+        Ok(())
+    }
+
+    #[test]
+    fn recall_scope_queries_search_the_normalized_scope_index() -> Result<()> {
+        let (_dir, mut c) = db()?;
+        let run = statements(&mut c, |c| {
+            crate::recall(c, "daemon port", Some("proj"), 5, &[], &[]).unwrap();
+        });
+        let candidates = only(&run, "SELECT c.id FROM memories m");
+        assert_uses_scope_index(&c, "recall candidates", candidates)?;
+        let dates = only(&run, "max(m.observed_at), count(*)");
+        assert_uses_scope_index(&c, "recall date/count", dates)?;
+        Ok(())
+    }
+
+    /// Candidate ids and recall output for several scope spellings, so two copies of a file compare exactly.
+    fn outcomes(c: &Connection) -> Result<Vec<Value>> {
+        let mut out = Vec::new();
+        for project in ["proj", " PROJ\u{3000}", "other", "global"] {
+            let ids: std::collections::BTreeSet<i64> = crate::candidates(c, Some(project), &[])?
+                .into_iter()
+                .collect();
+            out.push(json!(ids));
+            let query = "legacy padded spelling daemon port";
+            out.push(crate::recall(c, query, Some(project), 10, &[], &[])?);
+        }
+        Ok(out)
+    }
+
+    fn scope_index_count(c: &Connection) -> Result<i64> {
+        Ok(c.query_row(
+            "SELECT count(*) FROM sqlite_master WHERE type='index' AND name='memory_scope_norm'",
+            [],
+            |r| r.get(0),
+        )?)
+    }
+
+    #[test]
+    fn scope_legacy_file_reads_without_the_index_and_gains_it_once_on_write() -> Result<()> {
+        let (dir, c) = db()?;
+        // Older spellings (mixed case, ideographic space, tab), then no index, as in a file from before #475.
+        c.execute(
+            "UPDATE memories SET scope=?2 WHERE source_id=(SELECT source_id FROM chunks WHERE text=?1)",
+            ["The daemon listens on port 4100.", "\u{3000}PrOj\t"],
+        )?;
+        c.execute_batch("DROP INDEX memory_scope_norm;")?;
+        drop(c);
+        let legacy = dir.path().join("mem.db");
+        let copy = dir.path().join("copy.db");
+        std::fs::copy(&legacy, &copy)?;
+
+        // Read-only: opens, leaves the file as it is, and answers by scanning.
+        let ro = footnote_search::store::open(&legacy, false)?;
+        assert_eq!(scope_index_count(&ro)?, 0);
+        let before = outcomes(&ro)?;
+        drop(ro);
+        // global, padded Proj and the re-spelled daemon row; not other, user, personal or the pending row.
+        assert_eq!(before[0].as_array().map(Vec::len), Some(3), "{}", before[0]);
+
+        // Read-write: builds the index once, and every answer stays the same.
+        let rw = footnote_search::store::open(&legacy, true)?;
+        assert_eq!(scope_index_count(&rw)?, 1);
+        assert_eq!(outcomes(&rw)?, before);
+        drop(rw);
+        let rw = footnote_search::store::open(&legacy, true)?;
+        assert_eq!(scope_index_count(&rw)?, 1);
+        drop(rw);
+
+        // Near-duplicate checks agree with and without the index on the same legacy rows.
+        let item = json!([
+            {"kind": "fact", "scope": "proj", "observed_at": "2026-12-06", "text": "The daemon listens on port 4100."},
+            {"kind": "fact", "scope": "proj", "observed_at": "2026-12-06", "text": "Legacy rows kept their padded spelling."},
+            {"kind": "fact", "scope": "other", "observed_at": "2026-12-06", "text": "The daemon listens on port 4100."}
+        ]);
+        let mut raw = Connection::open(&copy)?;
+        assert_eq!(scope_index_count(&raw)?, 0);
+        let without = remember(&mut raw, &item, &[], "mcp")?;
+        let mut indexed = footnote_search::store::open(&legacy, true)?;
+        let with = remember(&mut indexed, &item, &[], "mcp")?;
+        assert_eq!(with["deduplicated"], without["deduplicated"]);
+        assert_eq!(with["duplicates"], without["duplicates"]);
+        assert_eq!(with["stored"], without["stored"]);
+        let dedup = with["deduplicated"].as_array().map(Vec::len);
+        assert_eq!(dedup, Some(2), "{with}");
         Ok(())
     }
 }

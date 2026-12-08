@@ -18,12 +18,30 @@ CREATE INDEX memory_scope ON memories(scope,kind);";
 pub const MEMORY_PREFIX: &str = "memory:";
 
 // SQLite's trim defaults to spaces. Include Rust's whitespace set for legacy scope spellings.
+// One definition serves the queries (`m.scope`) and the expression index (`scope`): SQLite matches an
+// expression index only when the query expression is the indexed one, column alias aside.
+macro_rules! normalized_scope_sql {
+    ($column:literal) => {
+        concat!(
+            "lower(trim(",
+            $column,
+            ",char(9,10,11,12,13,32,133,160,5760,8192,8193,8194,8195,8196,8197,8198,8199,8200,8201,8202,8232,8233,8239,8287,12288)))"
+        )
+    };
+}
 macro_rules! memory_scope_sql {
     () => {
-        "lower(trim(m.scope,char(9,10,11,12,13,32,133,160,5760,8192,8193,8194,8195,8196,8197,8198,8199,8200,8201,8202,8232,8233,8239,8287,12288)))"
+        normalized_scope_sql!("m.scope")
     };
 }
 pub const MEMORY_SCOPE: &str = memory_scope_sql!();
+/// Index on the normalized scope, so `MEMORY_SCOPE` filters (`=`, `IN`, with or without `kind`) search instead of scan
+/// (#475). Created on writable opens; read-only opens of older files work without it and scan as before.
+pub const MEMORY_SCOPE_NORM_INDEX: &str = concat!(
+    "CREATE INDEX IF NOT EXISTS memory_scope_norm ON memories(",
+    normalized_scope_sql!("scope"),
+    ",kind)"
+);
 pub const PUBLIC_MEMORY: &str = concat!(memory_scope_sql!(), "<>'personal'");
 
 pub fn personal_chunk_ids(c: &Connection) -> Result<HashSet<i64>> {
@@ -293,6 +311,19 @@ const BUSY: Duration = Duration::from_secs(5);
 /// Openers that lost the WAL race wait on that lock, and when the disk is busy the fsyncs outlast `BUSY`.
 const OPEN_BUSY: Duration = Duration::from_secs(30);
 
+/// Build `memory_scope_norm` once on files that predate it. The lookup keeps later opens from taking a write lock.
+fn ensure_memory_scope_index(c: &Connection) -> Result<()> {
+    let present: bool = c
+        .prepare_cached(
+            "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='index' AND name='memory_scope_norm')",
+        )?
+        .query_row([], |r| r.get(0))?;
+    if !present {
+        c.execute_batch(MEMORY_SCOPE_NORM_INDEX)?;
+    }
+    Ok(())
+}
+
 fn finish_open(mut c: Connection, write: bool) -> Result<Connection> {
     c.busy_timeout(BUSY)?;
     let encrypted = is_encrypted_conn(&c);
@@ -355,6 +386,9 @@ fn finish_open(mut c: Connection, write: bool) -> Result<Connection> {
         tx.commit()?;
     } else if !write && version != SCHEMA {
         bail!("schema migration required; run a write command");
+    }
+    if write && writable {
+        ensure_memory_scope_index(&c)?;
     }
     c.busy_timeout(BUSY)?;
     Ok(c)
