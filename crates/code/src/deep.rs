@@ -264,14 +264,8 @@ pub fn run_limited(cmd: &mut Command, limit: Duration) -> io::Result<Output> {
             break s;
         }
         if started.elapsed() > limit {
-            if cfg!(windows) {
-                // The npm launcher is a .cmd that starts node: kill the whole tree, not only the launcher.
-                let _ = Command::new("taskkill")
-                    .args(["/PID", &child.id().to_string(), "/T", "/F"])
-                    .output();
-            }
-            let _ = child.kill();
-            let _ = child.wait();
+            // The npm launcher is a .cmd that starts node: kill the whole tree, not only the launcher.
+            footnote_core::kill_process_tree(&mut child);
             return Err(io::Error::new(
                 io::ErrorKind::TimedOut,
                 format!("timed out after {} s", limit.as_secs()),

@@ -1993,23 +1993,6 @@ const WAC_BLOCK: &[u8] = b"(os error 4551)";
 /// chain typed on one line, short enough not to be in the way once the cause is gone.
 const WAC_CIRCUIT_SECS: u64 = 15;
 
-/// Ends the program and every process it started. On Windows a plain kill ends cargo alone, and the build scripts it started
-/// would go on, each blocked one raising its own alert.
-fn kill_tree(child: &mut std::process::Child) {
-    #[cfg(windows)]
-    if let Ok(taskkill) = footnote_core::windows_system_executable("taskkill.exe") {
-        use std::os::windows::process::CommandExt;
-        let _ = Command::new(taskkill)
-            .args(["/F", "/T", "/PID", &child.id().to_string()])
-            .creation_flags(0x08000000) // CREATE_NO_WINDOW
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .status();
-    }
-    let _ = child.kill();
-}
-
 #[derive(serde::Serialize, serde::Deserialize)]
 struct WacBlock {
     command: String,
@@ -2179,7 +2162,8 @@ fn spawn_and_capture(
                         .any(|w| w == WAC_BLOCK)
                 {
                     blocked = true;
-                    kill_tree(&mut child);
+                    // Ends the build scripts cargo started too: each blocked one would raise its own alert.
+                    footnote_core::kill_process_tree(&mut child);
                 }
             } else {
                 stdout_bytes.extend_from_slice(&chunk);
@@ -2188,7 +2172,7 @@ fn spawn_and_capture(
         Ok(())
     })();
     if drained.is_err() {
-        kill_tree(&mut child);
+        footnote_core::kill_process_tree(&mut child);
     }
     let exit_code = child
         .wait()

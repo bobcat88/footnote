@@ -378,28 +378,13 @@ fn probe_command_within(launcher: &str, resolved: &Path, limit: Duration) -> Pro
                 std::thread::sleep(Duration::from_millis(20));
             }
             Ok(None) => {
-                kill_tree(&mut child);
+                // The npm launchers are `.cmd` files that start node: end both.
+                footnote_core::kill_process_tree(&mut child);
                 return Probe::Unresponsive;
             }
             Err(_) => return Probe::Down,
         }
     }
-}
-
-/// Kill the probe and what it started: the npm launchers are `.cmd` files that start node.
-fn kill_tree(child: &mut std::process::Child) {
-    #[cfg(windows)]
-    {
-        use std::os::windows::process::CommandExt;
-        let _ = std::process::Command::new("taskkill")
-            .args(["/PID", &child.id().to_string(), "/T", "/F"])
-            .creation_flags(0x0800_0000)
-            .stdout(std::process::Stdio::null())
-            .stderr(std::process::Stdio::null())
-            .status();
-    }
-    let _ = child.kill();
-    let _ = child.wait();
 }
 
 fn path_cache_key(path_env: &OsStr, pathext_env: Option<&OsStr>) -> String {
