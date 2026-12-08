@@ -341,6 +341,27 @@ fn engine() -> Option<PathBuf> {
     None
 }
 
+/// Map a failed engine spawn to `ENGINE_MISSING` when the binary is absent, else to the OS message.
+fn map_spawn_error(e: std::io::Error) -> String {
+    match e.kind() {
+        std::io::ErrorKind::NotFound => "ENGINE_MISSING".to_string(),
+        _ => e.to_string(),
+    }
+}
+
+/// Decode an engine reply: its JSON on success, else its `error` field, else its trimmed stderr.
+fn decode_engine_output(out: &std::process::Output) -> Result<Value, String> {
+    let json: Value = serde_json::from_slice(&out.stdout)
+        .map_err(|_| String::from_utf8_lossy(&out.stderr).trim().to_string())?;
+    match json.get("error").and_then(Value::as_str) {
+        Some(e) => Err(e.to_string()),
+        None if !out.status.success() => {
+            Err(String::from_utf8_lossy(&out.stderr).trim().to_string())
+        }
+        None => Ok(json),
+    }
+}
+
 /// Run one allowed engine command and return its JSON. Errors are the engine's own message, or `ENGINE_MISSING`.
 #[tauri::command(async)]
 fn footnote(args: Vec<String>) -> Result<Value, String> {
@@ -370,26 +391,14 @@ fn footnote(args: Vec<String>) -> Result<Value, String> {
     #[cfg(windows)]
     {
         use std::os::windows::process::CommandExt;
-        cmd.creation_flags(0x0800_0000); // CREATE_NO_WINDOW: no console flashes over the app
+        cmd.creation_flags(CREATE_NO_WINDOW); // no console flashes over the app
     }
-    let missing = |e: std::io::Error| match e.kind() {
-        std::io::ErrorKind::NotFound => "ENGINE_MISSING".to_string(),
-        _ => e.to_string(),
-    };
     let out = if cancellable(&args) {
-        install(cmd).map_err(missing)?
+        install(cmd).map_err(map_spawn_error)?
     } else {
-        cmd.output().map_err(missing)?
+        cmd.output().map_err(map_spawn_error)?
     };
-    let json: Value = serde_json::from_slice(&out.stdout)
-        .map_err(|_| String::from_utf8_lossy(&out.stderr).trim().to_string())?;
-    match json.get("error").and_then(Value::as_str) {
-        Some(e) => Err(e.to_string()),
-        None if !out.status.success() => {
-            Err(String::from_utf8_lossy(&out.stderr).trim().to_string())
-        }
-        None => Ok(json),
-    }
+    decode_engine_output(&out)
 }
 
 /// Downloads `cancel_install` can stop: model installs, the GPU add-on and consented plugin installs and upgrades.
@@ -1257,12 +1266,9 @@ fn remember_memory_with(
     #[cfg(windows)]
     {
         use std::os::windows::process::CommandExt;
-        cmd.creation_flags(0x0800_0000);
+        cmd.creation_flags(CREATE_NO_WINDOW);
     }
-    let mut child = cmd.spawn().map_err(|e| match e.kind() {
-        std::io::ErrorKind::NotFound => "ENGINE_MISSING".to_string(),
-        _ => e.to_string(),
-    })?;
+    let mut child = cmd.spawn().map_err(map_spawn_error)?;
     if let Some(mut stdin) = child.stdin.take() {
         use std::io::Write;
         stdin
@@ -1270,15 +1276,7 @@ fn remember_memory_with(
             .map_err(|e| format!("failed to send memory to engine: {e}"))?;
     }
     let out = child.wait_with_output().map_err(|e| e.to_string())?;
-    let json: Value = serde_json::from_slice(&out.stdout)
-        .map_err(|_| String::from_utf8_lossy(&out.stderr).trim().to_string())?;
-    match json.get("error").and_then(Value::as_str) {
-        Some(e) => Err(e.to_string()),
-        None if !out.status.success() => {
-            Err(String::from_utf8_lossy(&out.stderr).trim().to_string())
-        }
-        None => Ok(json),
-    }
+    decode_engine_output(&out)
 }
 
 /// Save one memory captured from the Quick Palette (#87, #220). Resolves `memory.enabled` and the database path locally
@@ -1511,13 +1509,24 @@ fn parse_hotkey_config(v: &Value) -> (bool, bool, Option<String>) {
     )
 }
 
+const QUICK_PALETTE_HOTKEY_KEY: &str = "launcher.quick_palette_hotkey";
+
 fn read_hotkey_config() -> Result<(bool, bool, Option<String>), String> {
     footnote(vec![
         "config".into(),
         "get".into(),
-        "launcher.quick_palette_hotkey".into(),
+        QUICK_PALETTE_HOTKEY_KEY.into(),
     ])
     .map(|v| parse_hotkey_config(&v))
+}
+
+fn set_hotkey_config(enabled: bool) -> Result<Value, String> {
+    footnote(vec![
+        "config".into(),
+        "set".into(),
+        QUICK_PALETTE_HOTKEY_KEY.into(),
+        if enabled { "true" } else { "false" }.into(),
+    ])
 }
 
 fn read_hotkey_config_with_retry<F>(
@@ -1583,20 +1592,10 @@ fn get_quick_palette_hotkey() -> Value {
 #[tauri::command(async)]
 fn set_quick_palette_hotkey(app: tauri::AppHandle, enabled: bool) -> Result<Value, String> {
     if enabled {
-        footnote(vec![
-            "config".into(),
-            "set".into(),
-            "launcher.quick_palette_hotkey".into(),
-            "true".into(),
-        ])?;
+        set_hotkey_config(true)?;
         if let Err(err) = enable_global_hotkey(&app) {
             set_hotkey_error(Some(err.clone()));
-            if let Err(rb_err) = footnote(vec![
-                "config".into(),
-                "set".into(),
-                "launcher.quick_palette_hotkey".into(),
-                "false".into(),
-            ]) {
+            if let Err(rb_err) = set_hotkey_config(false) {
                 eprintln!("footnote-launcher: failed to rollback quick_palette_hotkey: {rb_err}");
                 return Err(format!("{err} (failed to reset setting: {rb_err})"));
             }
@@ -1607,12 +1606,7 @@ fn set_quick_palette_hotkey(app: tauri::AppHandle, enabled: bool) -> Result<Valu
     } else {
         disable_global_hotkey();
         set_hotkey_error(None);
-        footnote(vec![
-            "config".into(),
-            "set".into(),
-            "launcher.quick_palette_hotkey".into(),
-            "false".into(),
-        ])?;
+        set_hotkey_config(false)?;
         Ok(hotkey_status_json(false, false, None, None, false))
     }
 }
@@ -2390,18 +2384,66 @@ mod tests {
     use super::{
         BoxRect, CREATE_NO_WINDOW, INSTALLER_ARGS, INSTALLER_PATH_ENV, LAUNCHER_PATH_ENV,
         PALETTE_BLUR_GRACE, READY_FALLBACK_TIMEOUT, allowed, allowed_browse_file,
-        build_installer_command_spec, build_remember_payload, cancellable, dock_position, engine,
-        hotkey_error_message, main_route_init_script, normalize_windows_outside_target,
-        palette_position, plugin_name, prepare_installer_command_spec, receipt_url,
-        register_pending_reveal_in, remember_memory_with, resolve_engine_path,
-        resolve_memory_settings_from, resolve_reopen_route, resolve_windows_folder_target,
-        sanitize_route, should_dismiss_palette_event, should_dismiss_palette_on_blur,
-        should_prevent_exit, should_redock_after_show, take_pending_reveal_in, tray_only,
-        utc_date_from_secs,
+        build_installer_command_spec, build_remember_payload, cancellable, decode_engine_output,
+        dock_position, engine, hotkey_error_message, main_route_init_script, map_spawn_error,
+        normalize_windows_outside_target, palette_position, plugin_name,
+        prepare_installer_command_spec, receipt_url, register_pending_reveal_in,
+        remember_memory_with, resolve_engine_path, resolve_memory_settings_from,
+        resolve_reopen_route, resolve_windows_folder_target, sanitize_route,
+        should_dismiss_palette_event, should_dismiss_palette_on_blur, should_prevent_exit,
+        should_redock_after_show, take_pending_reveal_in, tray_only, utc_date_from_secs,
     };
     #[cfg(windows)]
     use super::{WindowsSystemTool, windows_engine_on_path};
     use std::time::{Duration, Instant};
+
+    #[test]
+    fn map_spawn_error_reports_missing_engine_or_os_message() {
+        let missing = std::io::Error::new(std::io::ErrorKind::NotFound, "gone");
+        assert_eq!(map_spawn_error(missing), "ENGINE_MISSING");
+        let denied = std::io::Error::new(std::io::ErrorKind::PermissionDenied, "access denied");
+        assert_eq!(map_spawn_error(denied), "access denied");
+    }
+
+    #[cfg(windows)]
+    fn exit_status(code: u32) -> std::process::ExitStatus {
+        use std::os::windows::process::ExitStatusExt;
+        std::process::ExitStatus::from_raw(code)
+    }
+
+    #[cfg(unix)]
+    fn exit_status(code: u32) -> std::process::ExitStatus {
+        use std::os::unix::process::ExitStatusExt;
+        std::process::ExitStatus::from_raw((code as i32) << 8)
+    }
+
+    fn engine_output(code: u32, stdout: &str, stderr: &str) -> std::process::Output {
+        std::process::Output {
+            status: exit_status(code),
+            stdout: stdout.as_bytes().to_vec(),
+            stderr: stderr.as_bytes().to_vec(),
+        }
+    }
+
+    #[test]
+    fn decode_engine_output_returns_json_error_field_or_stderr() {
+        assert_eq!(
+            decode_engine_output(&engine_output(0, r#"{"ok":true}"#, "")),
+            Ok(serde_json::json!({"ok": true}))
+        );
+        assert_eq!(
+            decode_engine_output(&engine_output(0, r#"{"error":"bad key"}"#, "noise")),
+            Err("bad key".to_string())
+        );
+        assert_eq!(
+            decode_engine_output(&engine_output(2, r#"{"ok":true}"#, "  failed hard \n")),
+            Err("failed hard".to_string())
+        );
+        assert_eq!(
+            decode_engine_output(&engine_output(0, "not json", "\n parse trouble ")),
+            Err("parse trouble".to_string())
+        );
+    }
 
     #[test]
     fn mini_docks_to_taskbar_work_area_on_every_edge() {
