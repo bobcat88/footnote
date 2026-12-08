@@ -1,7 +1,8 @@
 //! The GPU path against the CPU path (#657). Needs `--features vulkan`, `FOOTNOTE_GPU_TEST_MODEL` set to a jina-v5-nano model
 //! folder and, for the first test, a discrete Vulkan GPU. A test that finds none of them says so and passes, so a machine without a
 //! GPU or the model skips the bodies (CI builds without the `vulkan` feature and does not compile this file). Since #677 the GPU
-//! is used only with the Vulkan module installed: copy the build's `ggml-vulkan.dll` into `target/test-state/gpu/` first.
+//! is used only with the Vulkan module installed: copy the build's `ggml-vulkan.dll` into `target/test-state/gpu/`
+//! first, with its SHA-256 in `ggml-vulkan.dll.sha256` beside it (#482).
 #![cfg(feature = "vulkan")]
 use footnote_search::device;
 use footnote_search::encoder::Encoder;
