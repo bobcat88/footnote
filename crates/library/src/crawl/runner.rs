@@ -106,7 +106,21 @@ pub(super) fn process_fetched_page(
     }
 }
 
-pub fn crawl(out: &Path, o: &Options, progress: &mut dyn FnMut(u64, u64)) -> Result<Value> {
+/// Everything `crawl` settles before the first worker starts.
+struct Prepared {
+    start: Url,
+    agent: ureq::Agent,
+    allow_loopback: bool,
+    pinned: Option<Vec<String>>,
+    robots: Option<crate::robots::Robot>,
+    delay: Option<Duration>,
+    level: usize,
+    seeds: SeedDiscovery,
+    initial_page: Option<FetchedPage>,
+}
+
+/// Validate the start URL and host pinning, fetch the start page, read robots.txt and discover the seeds.
+fn prepare(out: &Path, o: &Options) -> Result<Prepared> {
     let start = normalize(Url::parse(o.start).context("start URL")?);
     if !matches!(start.scheme(), "http" | "https") {
         bail!("only http and https URLs can be crawled");
@@ -154,295 +168,604 @@ pub fn crawl(out: &Path, o: &Options, progress: &mut dyn FnMut(u64, u64)) -> Res
         }
         Err(_) => start,
     };
-    let pinned_ref = pinned.as_deref();
-    let robots = match robots(&agent, &start, allow_loopback, pinned_ref) {
+    let robots = match robots(&agent, &start, allow_loopback, pinned.as_deref()) {
         Ok(rules) => rules,
         Err(why) => bail!(
             "robots.txt of {start} could not be read ({why}); refusing to crawl without it, try again later"
         ),
     };
-    let allowed = |u: &Url| robots.as_ref().is_none_or(|r| r.allowed(u.as_str()));
     // robots.txt Crawl-delay means one request at a time with that pause between them.
     let delay = robots
         .as_ref()
         .and_then(|r| r.delay)
         .map(|d| Duration::from_secs_f32(d.clamp(0.0, 60.0)));
-    let mut level = if delay.is_some() {
+    let level = if delay.is_some() {
         1
     } else {
         o.concurrency.clamp(1, MAX_CONCURRENCY)
     };
-
-    let SeedDiscovery {
-        seeds,
-        via_llms,
-        via_sitemap,
-        mut quarantined,
-    } = discover_seeds(
+    let seeds = discover_seeds(
         &agent,
         &start,
         landing,
         allow_loopback,
-        pinned_ref,
+        pinned.as_deref(),
         SeedLimits {
             delay,
             concurrency: level,
             max_pages: o.max_pages,
         },
     );
+    Ok(Prepared {
+        start,
+        agent,
+        allow_loopback,
+        pinned,
+        robots,
+        delay,
+        level,
+        seeds,
+        initial_page,
+    })
+}
 
-    let mut queue: VecDeque<Url> = VecDeque::new();
-    let mut linked: VecDeque<Url> = VecDeque::new(); // links found on fetched pages
-    let mut turn = 0usize;
-    let mut flags = UrlFlags::default();
-    let mut written: HashSet<String> = HashSet::new(); // page keys already saved (llms.txt `.md` first, then HTML)
-    for u in seeds {
-        if in_scope(&u, &start, &o.exclude) && flags.mark_seen(u.as_str()) {
-            queue.push_back(u);
+/// What one committed result means for the pool.
+struct Commit {
+    /// The request did not meet resistance, so the concurrency level may ramp up.
+    clean: bool,
+    /// `max_pages` pages are saved: stop committing and dispatching.
+    full: bool,
+}
+
+/// The mutable state of a crawl: the URL queues and flags, the counters and what goes into the manifests.
+struct CrawlState<'a> {
+    start: &'a Url,
+    exclude: &'a Option<regex::Regex>,
+    max_pages: usize,
+    queue: VecDeque<Url>,
+    linked: VecDeque<Url>, // links found on fetched pages
+    turn: usize,
+    flags: UrlFlags,
+    written: HashSet<String>, // page keys already saved (llms.txt `.md` first, then HTML)
+    prefetched: Option<FetchedPage>, // the start page, fetched once to find where the start URL leads
+    pages: usize,
+    bytes: u64,
+    skipped: usize,
+    empty_pages: usize,
+    slowed: usize,
+    urls: serde_json::Map<String, Value>,
+    meta: serde_json::Map<String, Value>, // file -> fetched URL, provenance, and validators, for `docs refresh`
+    quarantined: Vec<QuarantinedPage>,
+}
+
+impl<'a> CrawlState<'a> {
+    fn new(
+        start: &'a Url,
+        o: &'a Options,
+        seeds: Vec<Url>,
+        quarantined: Vec<QuarantinedPage>,
+        prefetched: Option<FetchedPage>,
+    ) -> Self {
+        let mut flags = UrlFlags::default();
+        let mut queue = VecDeque::new();
+        for u in seeds {
+            if in_scope(&u, start, &o.exclude) && flags.mark_seen(u.as_str()) {
+                queue.push_back(u);
+            }
+        }
+        Self {
+            start,
+            exclude: &o.exclude,
+            max_pages: o.max_pages,
+            queue,
+            linked: VecDeque::new(),
+            turn: 0,
+            flags,
+            written: HashSet::new(),
+            prefetched,
+            pages: 0,
+            bytes: 0,
+            skipped: 0,
+            empty_pages: 0,
+            slowed: 0,
+            urls: serde_json::Map::new(),
+            meta: serde_json::Map::new(),
+            quarantined,
         }
     }
-    let (mut pages, mut bytes, mut skipped, mut empty_pages, mut slowed) =
-        (0usize, 0u64, 0usize, 0usize, 0usize);
-    let mut urls = serde_json::Map::new();
-    let mut meta = serde_json::Map::new(); // file -> fetched URL, provenance, and validators, for `docs refresh`
-    if o.max_pages > 0 {
-        let worker_count = if delay.is_some() {
-            1
-        } else {
-            MAX_CONCURRENCY.min(o.max_pages.max(1))
-        };
-        let (task_tx, task_rx) = mpsc::channel::<CrawlTask>();
-        let task_rx = Mutex::new(task_rx);
-        let loop_res: Result<()> = thread::scope(|scope| {
-            // Owned inside the scope closure so every exit path drops it before workers are joined.
-            let task_tx = task_tx;
-            let (res_tx, res_rx) = mpsc::channel::<WorkerResult>();
-            for _ in 0..worker_count {
-                let task_rx = &task_rx;
-                let res_tx = res_tx.clone();
-                let agent = &agent;
-                let start = &start;
-                let exclude = &o.exclude;
-                scope.spawn(move || {
-                    loop {
-                        let next = match task_rx.lock() {
-                            Ok(rx) => rx.recv(),
-                            Err(_) => break,
-                        };
-                        let Ok(task) = next else {
-                            break;
-                        };
-                        let outcome = execute_isolated(std::panic::AssertUnwindSafe(|| {
-                            if let Some(page) = task.prefetched {
-                                process_fetched_page(page, &task.url, start, exclude)
-                            } else {
-                                fetch_and_process(
-                                    agent,
-                                    &task.url,
-                                    start,
-                                    exclude,
-                                    allow_loopback,
-                                    pinned_ref,
-                                )
-                            }
-                        }))
-                        .unwrap_or(WorkerOutcome::Failed);
-                        if res_tx
-                            .send(WorkerResult {
-                                seq: task.seq,
-                                url: task.url,
-                                outcome,
-                            })
-                            .is_err()
-                        {
-                            break;
-                        }
-                    }
-                });
-            }
-            drop(res_tx);
 
-            const MAX_REORDER_BUFFER: usize = MAX_CONCURRENCY * 8;
-            let mut in_flight = 0usize;
-            let mut next_seq = 0u64;
-            let mut next_commit_seq = 0u64;
-            let mut ready: BTreeMap<u64, WorkerResult> = BTreeMap::new();
-            let mut ready_usable = 0usize;
-            let mut draining_wait: Option<Duration> = None;
-            if let Some(delay) = delay {
-                thread::sleep(delay);
-            }
-            let mut clean_since_ramp = 0usize;
+    fn has_queued(&self) -> bool {
+        !(self.queue.is_empty() && self.linked.is_empty())
+    }
 
+    /// The next URL to fetch, with the start page when it is that URL; robots.txt and already-taken URLs are skipped.
+    fn next_task(&mut self, allowed: &dyn Fn(&Url) -> bool) -> Option<(Url, Option<FetchedPage>)> {
+        loop {
+            let u = next_url(&mut self.queue, &mut self.linked, &mut self.turn)?;
+            if !self.flags.mark_taken(u.as_str()) {
+                continue;
+            }
+            if !allowed(&u) {
+                self.skipped += 1;
+                continue;
+            }
+            let prefetched = self.prefetched.take_if(|page| page.last == u);
+            return Some((u, prefetched));
+        }
+    }
+
+    /// Account for one result, in dispatch order: counters, queues, the saved page and its manifest entries.
+    fn commit(
+        &mut self,
+        res: WorkerResult,
+        out: &Path,
+        progress: &mut dyn FnMut(u64, u64),
+    ) -> Result<Commit> {
+        let mut clean = true;
+        match res.outcome {
+            WorkerOutcome::SlowDown(_) => {
+                clean = false;
+                self.slowed += 1;
+                self.flags.clear_taken(res.url.as_str());
+                self.queue.push_front(res.url); // asked again later, at a lower level
+            }
+            WorkerOutcome::Failed => self.skipped += 1,
+            WorkerOutcome::Ignored => {}
+            WorkerOutcome::Processed(item) => self.commit_page(&res.url, *item, out, progress)?,
+        }
+        Ok(Commit {
+            clean,
+            full: self.pages >= self.max_pages,
+        })
+    }
+
+    fn commit_page(
+        &mut self,
+        url: &Url,
+        item: ProcessedPage,
+        out: &Path,
+        progress: &mut dyn FnMut(u64, u64),
+    ) -> Result<()> {
+        if item.last != *url && !self.flags.mark_seen(item.last.as_str()) {
+            return Ok(()); // a redirect to a page already taken
+        }
+        if let Some(reason) = item.quarantine {
+            self.quarantined.push(QuarantinedPage {
+                url: item.last.as_str().to_string(),
+                sha256: item.validators.hash.clone(),
+                fetched_at: item.validators.fetched_at,
+                reason: reason.to_string(),
+            });
+            self.skipped += 1;
+            return Ok(());
+        }
+        for l in item.discovered_links {
+            // a link to a page the sitemap lists is queued again, so it is fetched early
+            if in_scope(&l, self.start, self.exclude)
+                && !self.flags.is_taken(l.as_str())
+                && self.flags.mark_linked_and_seen(l.as_str())
+            {
+                self.linked.push_back(l);
+            }
+        }
+        if item.text.trim().len() < 50 {
+            self.skipped += 1; // empty main content: probably rendered by JavaScript
+            self.empty_pages += 1;
+            return Ok(());
+        }
+        if !self.written.insert(page_key(&item.last)) {
+            return Ok(()); // the same page in another form (Markdown and HTML both listed)
+        }
+        self.pages += 1;
+        self.bytes += item.text.len() as u64;
+        let file = format!("{}.md", self.pages);
+        fs::write(out.join(&file), &item.text)?;
+        self.meta.insert(
+            file.clone(),
+            json!({
+                "url": item.last.as_str(),
+                "sha256": item.validators.hash,
+                "fetched_at": item.validators.fetched_at,
+                "validators": item.validators,
+            }),
+        );
+        self.urls.insert(file, json!(page_url(&item.last)));
+        progress(self.pages as u64, self.bytes);
+        Ok(())
+    }
+
+    fn report(
+        &self,
+        out: &Path,
+        robots_txt: bool,
+        seeds: (usize, usize),
+        concurrency: usize,
+    ) -> Value {
+        let mut out_val = json!({"pages": self.pages, "bytes": self.bytes, "skipped": self.skipped, "empty_pages": self.empty_pages,
+            "quarantined": self.quarantined.len(), "quarantined_pages": self.quarantined, "queued_left": self.queue.len() + self.linked.len(),
+            "discovered": {"llms_txt": seeds.0, "sitemap": seeds.1}, "out": out, "robots_txt": robots_txt,
+            "concurrency": concurrency, "slowed_down": self.slowed});
+        if self.pages == 0 && self.empty_pages > 0 {
+            let n = self.empty_pages;
+            let unit = if n == 1 { "page" } else { "pages" };
+            out_val["warning"] =
+                json!(format!("{n} {unit}, no text: the site may need JavaScript"));
+        }
+        out_val
+    }
+}
+
+/// Concurrency level of the pool: ramps up while the site answers, halves after a 429/503/timeout.
+struct Pacer {
+    level: usize,
+    clean_since_ramp: usize,
+    draining_wait: Option<Duration>,
+    delay: Option<Duration>,
+}
+
+impl Pacer {
+    fn note_clean(&mut self) {
+        if self.draining_wait.is_none() && self.delay.is_none() {
+            self.clean_since_ramp += 1;
+            if self.clean_since_ramp >= self.level {
+                self.level = (self.level + 1).min(MAX_CONCURRENCY);
+                self.clean_since_ramp = 0;
+            }
+        }
+    }
+
+    fn slow_down(&mut self, wait: Duration) {
+        self.draining_wait = Some(self.draining_wait.map_or(wait, |cur| cur.max(wait)));
+    }
+
+    /// Nothing is in flight: after a slowdown halve the level and wait, otherwise honour the crawl delay.
+    fn pause_when_idle(&mut self, more_queued: bool) {
+        if let Some(w) = self.draining_wait.take() {
+            self.level = (self.level / 2).max(1);
+            self.clean_since_ramp = 0;
+            thread::sleep(self.delay.map_or(w, |d| w.max(d)));
+        } else if let Some(d) = self.delay
+            && more_queued
+        {
+            thread::sleep(d);
+        }
+    }
+}
+
+/// What the worker threads share: the HTTP agent and the rules a fetched page is checked against.
+#[derive(Clone, Copy)]
+struct Pool<'a> {
+    agent: &'a ureq::Agent,
+    start: &'a Url,
+    exclude: &'a Option<regex::Regex>,
+    allow_loopback: bool,
+    pinned: Option<&'a [String]>,
+    workers: usize,
+}
+
+/// Start the worker threads. They take tasks from `task_rx` until it closes and send results to the returned receiver.
+fn spawn_workers<'scope, 'env>(
+    scope: &'scope thread::Scope<'scope, 'env>,
+    pool: Pool<'env>,
+    task_rx: &'env Mutex<mpsc::Receiver<CrawlTask>>,
+) -> mpsc::Receiver<WorkerResult> {
+    let (res_tx, res_rx) = mpsc::channel::<WorkerResult>();
+    for _ in 0..pool.workers {
+        let res_tx = res_tx.clone();
+        scope.spawn(move || {
             loop {
-                if pages >= o.max_pages {
-                    break;
-                }
-                while draining_wait.is_none()
-                    && in_flight < level
-                    && pages + ready_usable < o.max_pages
-                    && ready.len() < MAX_REORDER_BUFFER
-                {
-                    let Some(u) = next_url(&mut queue, &mut linked, &mut turn) else {
-                        break;
-                    };
-                    if !flags.mark_taken(u.as_str()) {
-                        continue;
-                    }
-                    if !allowed(&u) {
-                        skipped += 1;
-                        continue;
-                    }
-                    let prefetched = initial_page
-                        .as_ref()
-                        .is_some_and(|page| page.last == u)
-                        .then(|| initial_page.take())
-                        .flatten();
-                    let seq = next_seq;
-                    next_seq += 1;
-                    if task_tx
-                        .send(CrawlTask {
-                            seq,
-                            url: u,
-                            prefetched,
-                        })
-                        .is_err()
-                    {
-                        break;
-                    }
-                    in_flight += 1;
-                }
-                if in_flight == 0 {
-                    break;
-                }
-                let Ok(res) = res_rx.recv() else {
+                let next = match task_rx.lock() {
+                    Ok(rx) => rx.recv(),
+                    Err(_) => break,
+                };
+                let Ok(task) = next else {
                     break;
                 };
-                in_flight -= 1;
-                if let WorkerOutcome::SlowDown(w) = res.outcome {
-                    draining_wait = Some(draining_wait.map_or(w, |cur| cur.max(w)));
-                }
-                if is_likely_usable(&res.outcome) {
-                    ready_usable += 1;
-                }
-                ready.insert(res.seq, res);
-
-                while let Some(res) = ready.remove(&next_commit_seq) {
-                    next_commit_seq += 1;
-                    if is_likely_usable(&res.outcome) {
-                        ready_usable = ready_usable.saturating_sub(1);
+                let outcome = execute_isolated(std::panic::AssertUnwindSafe(|| {
+                    if let Some(page) = task.prefetched {
+                        process_fetched_page(page, &task.url, pool.start, pool.exclude)
+                    } else {
+                        fetch_and_process(
+                            pool.agent,
+                            &task.url,
+                            pool.start,
+                            pool.exclude,
+                            pool.allow_loopback,
+                            pool.pinned,
+                        )
                     }
-                    let mut note_clean = || {
-                        if draining_wait.is_none() && delay.is_none() {
-                            clean_since_ramp += 1;
-                            if clean_since_ramp >= level {
-                                level = (level + 1).min(MAX_CONCURRENCY);
-                                clean_since_ramp = 0;
-                            }
-                        }
-                    };
-                    match res.outcome {
-                        WorkerOutcome::SlowDown(_) => {
-                            slowed += 1;
-                            flags.clear_taken(res.url.as_str());
-                            queue.push_front(res.url); // asked again later, at a lower level
-                        }
-                        WorkerOutcome::Failed => {
-                            skipped += 1;
-                            note_clean();
-                        }
-                        WorkerOutcome::Ignored => {
-                            note_clean();
-                        }
-                        WorkerOutcome::Processed(item) => {
-                            note_clean();
-                            if item.last != res.url && !flags.mark_seen(item.last.as_str()) {
-                                continue; // a redirect to a page already taken
-                            }
-                            if let Some(reason) = item.quarantine {
-                                quarantined.push(QuarantinedPage {
-                                    url: item.last.as_str().to_string(),
-                                    sha256: item.validators.hash.clone(),
-                                    fetched_at: item.validators.fetched_at,
-                                    reason: reason.to_string(),
-                                });
-                                skipped += 1;
-                                continue;
-                            }
-                            for l in item.discovered_links {
-                                // a link to a page the sitemap lists is queued again, so it is fetched early
-                                if in_scope(&l, &start, &o.exclude)
-                                    && !flags.is_taken(l.as_str())
-                                    && flags.mark_linked_and_seen(l.as_str())
-                                {
-                                    linked.push_back(l);
-                                }
-                            }
-                            if item.text.trim().len() < 50 {
-                                skipped += 1; // empty main content: probably rendered by JavaScript
-                                empty_pages += 1;
-                                continue;
-                            }
-                            if !written.insert(page_key(&item.last)) {
-                                continue; // the same page in another form (Markdown and HTML both listed)
-                            }
-                            pages += 1;
-                            bytes += item.text.len() as u64;
-                            let file = format!("{pages}.md");
-                            fs::write(out.join(&file), &item.text)?;
-                            meta.insert(
-                                file.clone(),
-                                json!({
-                                    "url": item.last.as_str(),
-                                    "sha256": item.validators.hash,
-                                    "fetched_at": item.validators.fetched_at,
-                                    "validators": item.validators,
-                                }),
-                            );
-                            urls.insert(file, json!(page_url(&item.last)));
-                            progress(pages as u64, bytes);
-                            if pages >= o.max_pages {
-                                break;
-                            }
-                        }
-                    }
-                }
-
-                if slowed > 50 && pages == 0 {
-                    bail!("the site keeps refusing requests (HTTP 429/503 or timeouts)");
-                }
-                if slowed > 500 || pages >= o.max_pages {
+                }))
+                .unwrap_or(WorkerOutcome::Failed);
+                if res_tx
+                    .send(WorkerResult {
+                        seq: task.seq,
+                        url: task.url,
+                        outcome,
+                    })
+                    .is_err()
+                {
                     break;
                 }
-                if in_flight == 0 {
-                    if let Some(w) = draining_wait.take() {
-                        level = (level / 2).max(1);
-                        clean_since_ramp = 0;
-                        thread::sleep(delay.map_or(w, |d| w.max(d)));
-                    } else if let Some(d) = delay
-                        && !(queue.is_empty() && linked.is_empty())
-                    {
-                        thread::sleep(d);
-                    }
+            }
+        });
+    }
+    res_rx
+}
+
+/// Dispatch URLs to the workers and commit their results in dispatch order until the budget is spent or the queues run dry.
+fn run_pool(
+    pool: Pool,
+    allowed: &dyn Fn(&Url) -> bool,
+    pacer: &mut Pacer,
+    state: &mut CrawlState,
+    out: &Path,
+    progress: &mut dyn FnMut(u64, u64),
+) -> Result<()> {
+    const MAX_REORDER_BUFFER: usize = MAX_CONCURRENCY * 8;
+    let (task_tx, task_rx) = mpsc::channel::<CrawlTask>();
+    let task_rx = Mutex::new(task_rx);
+    thread::scope(|scope| {
+        // Owned inside the scope closure so every exit path drops it before workers are joined.
+        let task_tx = task_tx;
+        let res_rx = spawn_workers(scope, pool, &task_rx);
+        let mut in_flight = 0usize;
+        let mut next_seq = 0u64;
+        let mut next_commit_seq = 0u64;
+        let mut ready: BTreeMap<u64, WorkerResult> = BTreeMap::new();
+        let mut ready_usable = 0usize;
+        if let Some(delay) = pacer.delay {
+            thread::sleep(delay);
+        }
+        loop {
+            if state.pages >= state.max_pages {
+                break;
+            }
+            while pacer.draining_wait.is_none()
+                && in_flight < pacer.level
+                && state.pages + ready_usable < state.max_pages
+                && ready.len() < MAX_REORDER_BUFFER
+            {
+                let Some((url, prefetched)) = state.next_task(allowed) else {
+                    break;
+                };
+                let seq = next_seq;
+                next_seq += 1;
+                if task_tx
+                    .send(CrawlTask {
+                        seq,
+                        url,
+                        prefetched,
+                    })
+                    .is_err()
+                {
+                    break;
+                }
+                in_flight += 1;
+            }
+            if in_flight == 0 {
+                break;
+            }
+            let Ok(res) = res_rx.recv() else {
+                break;
+            };
+            in_flight -= 1;
+            if let WorkerOutcome::SlowDown(w) = res.outcome {
+                pacer.slow_down(w);
+            }
+            if is_likely_usable(&res.outcome) {
+                ready_usable += 1;
+            }
+            ready.insert(res.seq, res);
+
+            while let Some(res) = ready.remove(&next_commit_seq) {
+                next_commit_seq += 1;
+                if is_likely_usable(&res.outcome) {
+                    ready_usable = ready_usable.saturating_sub(1);
+                }
+                let commit = state.commit(res, out, progress)?;
+                if commit.clean {
+                    pacer.note_clean();
+                }
+                if commit.full {
+                    break;
                 }
             }
 
-            drop(task_tx);
-            drop(res_rx);
-            Ok(())
+            if state.slowed > 50 && state.pages == 0 {
+                bail!("the site keeps refusing requests (HTTP 429/503 or timeouts)");
+            }
+            if state.slowed > 500 || state.pages >= state.max_pages {
+                break;
+            }
+            if in_flight == 0 {
+                pacer.pause_when_idle(state.has_queued());
+            }
+        }
+        Ok(())
+    })
+}
+
+pub fn crawl(out: &Path, o: &Options, progress: &mut dyn FnMut(u64, u64)) -> Result<Value> {
+    let Prepared {
+        start,
+        agent,
+        allow_loopback,
+        pinned,
+        robots,
+        delay,
+        level,
+        seeds,
+        initial_page,
+    } = prepare(out, o)?;
+    let SeedDiscovery {
+        seeds,
+        via_llms,
+        via_sitemap,
+        quarantined,
+    } = seeds;
+    let mut state = CrawlState::new(&start, o, seeds, quarantined, initial_page);
+    let mut pacer = Pacer {
+        level,
+        clean_since_ramp: 0,
+        draining_wait: None,
+        delay,
+    };
+    if o.max_pages > 0 {
+        let pool = Pool {
+            agent: &agent,
+            start: &start,
+            exclude: &o.exclude,
+            allow_loopback,
+            pinned: pinned.as_deref(),
+            workers: if delay.is_some() {
+                1
+            } else {
+                MAX_CONCURRENCY.min(o.max_pages.max(1))
+            },
+        };
+        let allowed = |u: &Url| robots.as_ref().is_none_or(|r| r.allowed(u.as_str()));
+        run_pool(pool, &allowed, &mut pacer, &mut state, out, progress)?;
+    }
+    let (urls, meta, quarantined) = (&state.urls, &state.meta, &state.quarantined);
+    write_crawl_manifests(out, &start, o.max_pages, urls, meta, quarantined)?;
+    Ok(state.report(out, robots.is_some(), (via_llms, via_sitemap), pacer.level))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const TEXT: &str = "A page with enough main content to be kept as a document.";
+
+    fn url(s: &str) -> Url {
+        Url::parse(s).unwrap()
+    }
+
+    fn page_result(
+        from: &str,
+        last: &str,
+        text: &str,
+        quarantine: Option<&'static str>,
+    ) -> WorkerResult {
+        WorkerResult {
+            seq: 0,
+            url: url(from),
+            outcome: WorkerOutcome::Processed(Box::new(ProcessedPage {
+                last: url(last),
+                validators: Validators::default(),
+                text: text.to_string(),
+                discovered_links: Vec::new(),
+                quarantine,
+            })),
+        }
+    }
+
+    fn commit(state: &mut CrawlState, res: WorkerResult, out: &Path) -> Commit {
+        state.commit(res, out, &mut |_, _| {}).unwrap()
+    }
+
+    fn with_state(max_pages: usize, f: impl FnOnce(&mut CrawlState, &Path)) {
+        let start = url("https://docs.test/");
+        let o = Options {
+            start: start.as_str(),
+            max_pages,
+            exclude: None,
+            concurrency: 1,
+            pin_host: false,
+            allowed_hosts: None,
+        };
+        let mut state = CrawlState::new(&start, &o, Vec::new(), Vec::new(), None);
+        let dir = tempfile::tempdir().unwrap();
+        f(&mut state, dir.path());
+    }
+
+    #[test]
+    fn commit_saves_a_page_and_stops_at_the_budget() {
+        with_state(1, |state, out| {
+            let res = page_result("https://docs.test/a", "https://docs.test/a", TEXT, None);
+            let c = commit(state, res, out);
+            assert!(c.clean && c.full);
+            assert_eq!((state.pages, state.bytes), (1, TEXT.len() as u64));
+            assert_eq!(fs::read_to_string(out.join("1.md")).unwrap(), TEXT);
+            assert_eq!(state.urls["1.md"], "https://docs.test/a");
         });
-        loop_res?;
     }
-    write_crawl_manifests(out, &start, o.max_pages, &urls, &meta, &quarantined)?;
-    let mut out_val = json!({"pages": pages, "bytes": bytes, "skipped": skipped, "empty_pages": empty_pages,
-        "quarantined": quarantined.len(), "quarantined_pages": quarantined, "queued_left": queue.len() + linked.len(),
-        "discovered": {"llms_txt": via_llms, "sitemap": via_sitemap}, "out": out, "robots_txt": robots.is_some(),
-        "concurrency": level, "slowed_down": slowed});
-    if pages == 0 && empty_pages > 0 {
-        let unit = if empty_pages == 1 { "page" } else { "pages" };
-        out_val["warning"] = json!(format!(
-            "{empty_pages} {unit}, no text: the site may need JavaScript"
-        ));
+
+    #[test]
+    fn commit_counts_an_empty_page_as_skipped() {
+        with_state(5, |state, out| {
+            let res = page_result("https://docs.test/a", "https://docs.test/a", "tiny", None);
+            let c = commit(state, res, out);
+            assert!(c.clean && !c.full);
+            assert_eq!((state.pages, state.skipped, state.empty_pages), (0, 1, 1));
+            assert!(!out.join("1.md").exists());
+        });
     }
-    Ok(out_val)
+
+    #[test]
+    fn commit_quarantines_a_flagged_page() {
+        with_state(5, |state, out| {
+            let res = page_result(
+                "https://docs.test/a",
+                "https://docs.test/a",
+                TEXT,
+                Some("override"),
+            );
+            commit(state, res, out);
+            assert_eq!(
+                (state.pages, state.skipped, state.quarantined.len()),
+                (0, 1, 1)
+            );
+            assert_eq!(state.quarantined[0].reason, "override");
+            assert_eq!(state.quarantined[0].url, "https://docs.test/a");
+        });
+    }
+
+    #[test]
+    fn commit_drops_a_redirect_to_a_seen_page() {
+        with_state(5, |state, out| {
+            assert!(state.flags.mark_seen("https://docs.test/b"));
+            let res = page_result("https://docs.test/a", "https://docs.test/b", TEXT, None);
+            let c = commit(state, res, out);
+            assert!(c.clean);
+            assert_eq!((state.pages, state.skipped), (0, 0));
+            assert!(state.urls.is_empty());
+        });
+    }
+
+    #[test]
+    fn commit_drops_a_duplicate_page_key() {
+        with_state(5, |state, out| {
+            let first = page_result("https://docs.test/a", "https://docs.test/a", TEXT, None);
+            let again = page_result(
+                "https://docs.test/a.md",
+                "https://docs.test/a.md",
+                TEXT,
+                None,
+            );
+            commit(state, first, out);
+            commit(state, again, out);
+            assert_eq!(state.pages, 1);
+            assert_eq!(state.urls.len(), 1);
+            assert!(!out.join("2.md").exists());
+        });
+    }
+
+    #[test]
+    fn commit_requeues_a_slowed_url_without_ramping() {
+        with_state(5, |state, out| {
+            let u = url("https://docs.test/a");
+            assert!(state.flags.mark_taken(u.as_str()));
+            let res = WorkerResult {
+                seq: 0,
+                url: u.clone(),
+                outcome: WorkerOutcome::SlowDown(Duration::from_secs(1)),
+            };
+            let c = commit(state, res, out);
+            assert!(!c.clean && !c.full);
+            assert_eq!(state.slowed, 1);
+            assert_eq!(state.queue.front(), Some(&u));
+            assert!(!state.flags.is_taken(u.as_str()));
+        });
+    }
 }
