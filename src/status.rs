@@ -285,27 +285,7 @@ fn write_cache_file(state: &Path, cache: &ProbeCache) {
     let Ok(bytes) = serde_json::to_vec(&cache_to_json(cache)) else {
         return;
     };
-    let Ok(mut tmp) = tempfile::NamedTempFile::new_in(state) else {
-        return;
-    };
-    if std::io::Write::write_all(&mut tmp, &bytes).is_err()
-        || std::io::Write::flush(&mut tmp).is_err()
-    {
-        return;
-    }
-    let target = state.join(PROBE_CACHE_FILE);
-    #[cfg(windows)]
-    for delay_ms in [5u64, 10, 15] {
-        match tmp.persist(&target) {
-            Ok(_) => return,
-            Err(err) if err.error.kind() == std::io::ErrorKind::PermissionDenied => {
-                tmp = err.file;
-                std::thread::sleep(std::time::Duration::from_millis(delay_ms));
-            }
-            Err(_) => return,
-        }
-    }
-    let _ = tmp.persist(&target);
+    let _ = crate::atomic::write_bytes_atomic(&state.join(PROBE_CACHE_FILE), &bytes);
 }
 
 fn read_cache_file(state: &Path) -> Option<ProbeCache> {

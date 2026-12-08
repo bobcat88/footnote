@@ -13,7 +13,6 @@
 use anyhow::{Context, Result, bail, ensure};
 use serde_json::{Map, Value, json};
 use std::fs;
-use std::io::Write;
 use std::path::{Component, Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -34,25 +33,6 @@ fn now_unix_secs() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map_or(0, |d| d.as_secs())
-}
-
-fn persist_bytes_atomic(dir: &Path, path: &Path, bytes: &[u8]) -> Result<()> {
-    let mut tmp = tempfile::NamedTempFile::new_in(dir)?;
-    tmp.write_all(bytes)?;
-    tmp.flush()?;
-    #[cfg(windows)]
-    for delay_ms in [5u64, 10, 15, 20] {
-        match tmp.persist(path) {
-            Ok(_) => return Ok(()),
-            Err(err) if err.error.kind() == std::io::ErrorKind::PermissionDenied => {
-                tmp = err.file;
-                std::thread::sleep(std::time::Duration::from_millis(delay_ms));
-            }
-            Err(err) => return Err(err.into()),
-        }
-    }
-    tmp.persist(path)?;
-    Ok(())
 }
 
 fn clean_taint_source(raw: &str) -> String {
@@ -177,7 +157,7 @@ fn mark_session_untrusted_at(
         }
     }
     let bytes = serde_json::to_vec_pretty(&json!({"sessions": sessions}))?;
-    persist_bytes_atomic(&dir, &path, &bytes)
+    crate::atomic::write_bytes_atomic(&path, &bytes)
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -272,8 +252,7 @@ fn read_json(path: &Path) -> Option<Value> {
 
 /// Writes JSON through a temp file and a rename, so a concurrent reader sees the old or the new file, never a torn one.
 fn write_json(path: &Path, v: &Value) -> Result<()> {
-    let dir = path.parent().unwrap_or(Path::new("."));
-    persist_bytes_atomic(dir, path, &serde_json::to_vec_pretty(v)?)
+    crate::atomic::write_bytes_atomic(path, &serde_json::to_vec_pretty(v)?)
         .with_context(|| format!("writing {}", path.display()))
 }
 
