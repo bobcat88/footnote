@@ -7,7 +7,7 @@ use super::{
     old_chunk_signature, read_snapshot, record_signature, record_text,
 };
 use crate::manifest::ModelManifest;
-use crate::store::write_tx;
+use crate::store::{IN_BATCH_SIZE, in_placeholders, write_tx};
 use anyhow::{Context, Result, bail};
 use rusqlite::{Connection, OptionalExtension, params};
 use serde_json::{Value, json};
@@ -669,11 +669,6 @@ pub(super) fn rebuild_batches(
 
 pub(super) type EncodeFn<'a> = &'a mut dyn FnMut(&Path, &[String], &str) -> Result<Encoded>;
 
-/// `?,?,...` with `n` placeholders, for an `IN (...)` list.
-pub(super) fn in_placeholders(n: usize) -> String {
-    std::iter::repeat_n("?", n).collect::<Vec<_>>().join(",")
-}
-
 /// The shortlist vector lookup for `n` ids: parameters are `model`, `kind`, then the `n` ids.
 pub(super) fn prepare_shortlist(c: &Connection, n: usize) -> Result<rusqlite::CachedStatement<'_>> {
     Ok(c.prepare_cached(&format!(
@@ -688,7 +683,7 @@ pub(super) fn fetch_chunk_vectors_by_ids(
     ids: &[i64],
 ) -> Result<HashMap<i64, Vec<u8>>> {
     let mut out = HashMap::with_capacity(ids.len());
-    for batch in ids.chunks(250) {
+    for batch in ids.chunks(IN_BATCH_SIZE) {
         let sql = format!(
             "SELECT id,vector FROM embeddings WHERE model=?1 AND kind='chunk' AND id IN ({})",
             in_placeholders(batch.len())
