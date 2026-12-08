@@ -1022,13 +1022,97 @@ mod proc_os {
     }
 }
 
+/// One `ps -o ppid=,lstart=,comm=` row: the process identity, its parent PID and its command name.
+#[cfg(any(all(unix, not(target_os = "linux")), test))]
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct PsProcInfo {
+    identity: ProcessIdentity,
+    ppid: u32,
+    comm: String,
+}
+
+#[cfg(any(all(unix, not(target_os = "linux")), test))]
+fn parse_ps_output(pid: u32, stdout: &str) -> Option<PsProcInfo> {
+    if pid <= 1 {
+        return None;
+    }
+    // `split_whitespace` already drops leading/trailing whitespace (clippy::trim_split_whitespace).
+    let parts: Vec<&str> = stdout.split_whitespace().collect();
+    // `ppid` + 5 `lstart` fields (e.g. `Wed Nov 25 18:00:00 2026`) + `comm`.
+    if parts.len() < 7 {
+        return None;
+    }
+    let ppid: u32 = parts[0].parse().ok()?;
+    let lstart = parts[1..6].join(" ");
+    let comm = parts[6..].join(" ");
+    let digest: [u8; 32] = Sha256::digest(lstart.as_bytes());
+    let start_time = u64::from_le_bytes(digest[..8].try_into().ok()?) | 1;
+    Some(PsProcInfo {
+        identity: ProcessIdentity { pid, start_time },
+        ppid,
+        comm,
+    })
+}
+
+/// Per-process cache of the `ps` lookups a hook needs: the parent row and, when the parent is a
+/// transient shell, the grandparent identity. Each `ps` spawn happens at most once per process.
+#[cfg(any(all(unix, not(target_os = "linux")), test))]
+struct PsParentCache {
+    parent: std::sync::OnceLock<Option<PsProcInfo>>,
+    grandparent: std::sync::OnceLock<Option<ProcessIdentity>>,
+}
+
+#[cfg(any(all(unix, not(target_os = "linux")), test))]
+impl PsParentCache {
+    const fn new() -> Self {
+        Self {
+            parent: std::sync::OnceLock::new(),
+            grandparent: std::sync::OnceLock::new(),
+        }
+    }
+
+    fn current_parent_process(
+        &self,
+        current_ppid: u32,
+        mut inspect: impl FnMut(u32) -> Option<PsProcInfo>,
+    ) -> Option<ProcessIdentity> {
+        self.parent
+            .get_or_init(|| inspect(current_ppid))
+            .as_ref()
+            .map(|info| info.identity)
+    }
+
+    fn hook_shell_grandparent(
+        &self,
+        current_ppid: u32,
+        parent: ProcessIdentity,
+        mut inspect: impl FnMut(u32) -> Option<PsProcInfo>,
+    ) -> Option<ProcessIdentity> {
+        if parent.pid == current_ppid {
+            let info = self.parent.get_or_init(|| inspect(current_ppid)).as_ref()?;
+            if info.identity != parent || !is_transient_shell_name(&info.comm) {
+                return None;
+            }
+            return *self
+                .grandparent
+                .get_or_init(|| inspect(info.ppid).map(|gp| gp.identity));
+        }
+        let info = inspect(parent.pid)?;
+        if info.identity != parent || !is_transient_shell_name(&info.comm) {
+            return None;
+        }
+        inspect(info.ppid).map(|gp| gp.identity)
+    }
+}
+
 #[cfg(all(unix, not(target_os = "linux")))]
 mod proc_os {
-    use super::{ProcessIdentity, is_transient_shell_name};
-    use footnote_core::Sha256;
+    use super::{ProcessIdentity, PsParentCache, PsProcInfo};
     use std::process::Command;
 
-    fn inspect_ps(pid: u32) -> Option<(ProcessIdentity, u32, String)> {
+    static CACHE: PsParentCache = PsParentCache::new();
+
+    fn inspect_ps(pid: u32) -> Option<PsProcInfo> {
         if pid <= 1 {
             return None;
         }
@@ -1039,31 +1123,15 @@ mod proc_os {
         if !out.status.success() {
             return None;
         }
-        let line = String::from_utf8_lossy(&out.stdout).trim().to_string();
-        let parts: Vec<&str> = line.split_whitespace().collect();
-        // `ppid` + 5 `lstart` fields (e.g. `Wed Nov 25 18:00:00 2026`) + `comm`.
-        if parts.len() < 7 {
-            return None;
-        }
-        let ppid: u32 = parts[0].parse().ok()?;
-        let lstart = parts[1..6].join(" ");
-        let comm = parts[6..].join(" ");
-        let digest: [u8; 32] = Sha256::digest(lstart.as_bytes());
-        let start_time = u64::from_le_bytes(digest[..8].try_into().ok()?) | 1;
-        Some((ProcessIdentity { pid, start_time }, ppid, comm))
+        super::parse_ps_output(pid, &String::from_utf8_lossy(&out.stdout))
     }
 
     pub(super) fn current_parent_process() -> Option<ProcessIdentity> {
-        let ppid = std::os::unix::process::parent_id();
-        inspect_ps(ppid).map(|(id, _, _)| id)
+        CACHE.current_parent_process(std::os::unix::process::parent_id(), inspect_ps)
     }
 
     pub(super) fn hook_shell_grandparent(parent: ProcessIdentity) -> Option<ProcessIdentity> {
-        let (verified, gppid, comm) = inspect_ps(parent.pid)?;
-        if verified.start_time != parent.start_time || !is_transient_shell_name(&comm) {
-            return None;
-        }
-        inspect_ps(gppid).map(|(id, _, _)| id)
+        CACHE.hook_shell_grandparent(std::os::unix::process::parent_id(), parent, inspect_ps)
     }
 }
 
@@ -1529,5 +1597,110 @@ mod tests {
         persist_temp(temp, &dest).unwrap();
         holder.join().unwrap();
         assert_eq!(fs::read_to_string(&dest).unwrap(), "new");
+    }
+
+    fn ps_info(pid: u32, start_time: u64, ppid: u32, comm: &str) -> PsProcInfo {
+        PsProcInfo {
+            identity: ProcessIdentity { pid, start_time },
+            ppid,
+            comm: comm.into(),
+        }
+    }
+
+    #[test]
+    fn ps_parent_cache_spawns_once_for_non_shell_parent() {
+        let cache = PsParentCache::new();
+        let calls = std::cell::Cell::new(0);
+        let inspect = |pid: u32| {
+            calls.set(calls.get() + 1);
+            (pid == 7).then(|| ps_info(7, 11, 3, "claude"))
+        };
+        let parent = cache.current_parent_process(7, inspect).unwrap();
+        assert_eq!(
+            parent,
+            ProcessIdentity {
+                pid: 7,
+                start_time: 11
+            }
+        );
+        for _ in 0..2 {
+            assert_eq!(cache.current_parent_process(7, inspect), Some(parent));
+            assert_eq!(cache.hook_shell_grandparent(7, parent, inspect), None);
+        }
+        assert_eq!(calls.get(), 1);
+    }
+
+    #[test]
+    fn ps_parent_cache_spawns_twice_for_shell_parent_and_caches_subsequent_calls() {
+        let cache = PsParentCache::new();
+        let calls = std::cell::Cell::new(0);
+        let inspect = |pid: u32| {
+            calls.set(calls.get() + 1);
+            match pid {
+                7 => Some(ps_info(7, 11, 42, "zsh")),
+                42 => Some(ps_info(42, 99, 1, "claude")),
+                _ => None,
+            }
+        };
+        let grandparent = ProcessIdentity {
+            pid: 42,
+            start_time: 99,
+        };
+        for _ in 0..2 {
+            let parent = cache.current_parent_process(7, inspect).unwrap();
+            assert_eq!(
+                cache.hook_shell_grandparent(7, parent, inspect),
+                Some(grandparent)
+            );
+        }
+        assert_eq!(calls.get(), 2);
+    }
+
+    #[test]
+    fn ps_parent_cache_rejects_mismatched_start_time_for_pid_reuse() {
+        let calls = std::cell::RefCell::new(Vec::new());
+        let inspect = |pid: u32| {
+            calls.borrow_mut().push(pid);
+            match pid {
+                7 => Some(ps_info(7, 11, 42, "zsh")),
+                42 => Some(ps_info(42, 99, 1, "claude")),
+                _ => None,
+            }
+        };
+        let stale = ProcessIdentity {
+            pid: 7,
+            start_time: 12,
+        };
+        // Cached path: the hook's own parent PID was reused by a different process.
+        let cache = PsParentCache::new();
+        assert_eq!(cache.hook_shell_grandparent(7, stale, inspect), None);
+        assert_eq!(*calls.borrow(), vec![7]);
+        // Uncached path: a recorded parent that is not this process's parent.
+        calls.borrow_mut().clear();
+        assert_eq!(cache.hook_shell_grandparent(8, stale, inspect), None);
+        assert_eq!(*calls.borrow(), vec![7]);
+    }
+
+    #[test]
+    fn parse_ps_output_parses_ppid_lstart_and_comm_with_spaces() {
+        let out = "  501 Wed Nov 25 18:00:00 2026 /Applications/Visual Studio Code.app/Contents/MacOS/Electron\n";
+        let info = parse_ps_output(4242, out).unwrap();
+        assert_eq!(info.ppid, 501);
+        assert_eq!(info.identity.pid, 4242);
+        assert_eq!(
+            info.comm,
+            "/Applications/Visual Studio Code.app/Contents/MacOS/Electron"
+        );
+        let digest: [u8; 32] = Sha256::digest(b"Wed Nov 25 18:00:00 2026");
+        let expected = u64::from_le_bytes(digest[..8].try_into().unwrap()) | 1;
+        assert_eq!(info.identity.start_time, expected);
+        assert_eq!(parse_ps_output(4242, ""), None);
+        assert_eq!(parse_ps_output(4242, "501 Wed Nov 25 18:00:00"), None);
+        assert_eq!(
+            parse_ps_output(4242, "x Wed Nov 25 18:00:00 2026 zsh"),
+            None
+        );
+        assert_eq!(parse_ps_output(1, out), None);
+        assert_eq!(parse_ps_output(0, out), None);
     }
 }
