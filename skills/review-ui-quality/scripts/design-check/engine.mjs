@@ -189,15 +189,27 @@ export async function check(browser, target, { grid = 4, minTarget = 44, input =
   await page.waitForTimeout(500);
   const findings = await page.evaluate(inPage, { grid, minTarget, touchInput: input === 'touch', cards, focusable: FOCUSABLE });
 
-  // A3 keyboard focus must change something visible: compare each element's focus ring signature before and after Tab,
-  // including ::before/::after, where a stretched-link card draws its ring.
-  const sigOf = (sel) => page.evaluate((s) => { const e = document.activeElement; const t = s === 'active' ? e : document.querySelectorAll(s)[0]; if (!t) return null; return [null, '::before', '::after'].map((p) => { const c = getComputedStyle(t, p); return [c.outlineStyle, c.outlineWidth, c.boxShadow, c.borderColor, c.backgroundColor].join('|'); }).join('/'); }, sel);
-  const count = await page.evaluate((s) => document.querySelectorAll(s).length, FOCUSABLE);
-  for (let i = 0; i < Math.min(count, 30); i++) {
-    const info = await page.evaluate(([s, i]) => { const e = document.querySelectorAll(s)[i]; return { label: e.tagName + (e.id ? '#' + e.id : '') + ' ' + e.textContent.trim().slice(0, 20), sig: [null, '::before', '::after'].map((p) => { const c = getComputedStyle(e, p); return [c.outlineStyle, c.outlineWidth, c.boxShadow, c.borderColor, c.backgroundColor].join('|'); }).join('/') }; }, [FOCUSABLE, i]);
+  // A3 keyboard focus must change something visible. Record every focusable element's unfocused signature first
+  // (outline, shadow, border, background, SVG stroke, on the element and its ::before/::after, where a stretched-link
+  // card draws its ring), then Tab through and compare each newly focused element with its own unfocused signature.
+  // Indexing querySelectorAll would drift as soon as Tab skips a hidden control, such as a button in a closed popover.
+  await page.evaluate((s) => {
+    window.__dcSig = (e) => [null, '::before', '::after'].map((p) => { const c = getComputedStyle(e, p); return [c.outlineStyle, c.outlineWidth, c.boxShadow, c.borderColor, c.backgroundColor, c.stroke, c.strokeWidth].join('|'); }).join('/');
+    window.__dcUnfocused = new WeakMap([...document.querySelectorAll(s)].map((e) => [e, window.__dcSig(e)]));
+    window.__dcSeen = new WeakSet();
+  }, FOCUSABLE);
+  for (let i = 0; i < 30; i++) {
     await page.keyboard.press('Tab');
-    const after = await sigOf('active');
-    if (after !== null && after === info.sig) findings.push({ id: 'C3-focus', severity: 'FAIL', source: 'WCAG 2.4.7', msg: `no visible focus change on ${info.label}` });
+    const step = await page.evaluate(() => {
+      const e = document.activeElement;
+      if (!e || e === document.body || e === document.documentElement || window.__dcSeen.has(e)) return { done: true };
+      window.__dcSeen.add(e);
+      const before = window.__dcUnfocused.get(e);
+      if (before === undefined) return { skip: true }; // focusable by other means (contenteditable, shadow host): not in the baseline
+      return { same: window.__dcSig(e) === before, label: e.tagName + (e.id ? '#' + e.id : '') + ' ' + e.textContent.trim().slice(0, 20) };
+    });
+    if (step.done) break;
+    if (step.same) findings.push({ id: 'C3-focus', severity: 'FAIL', source: 'WCAG 2.4.7', msg: `no visible focus change on ${step.label}` });
   }
 
   // A2 reduced motion: nothing infinite or long may keep running.

@@ -26,6 +26,13 @@ test('C3: a stretched link whose focus ring is drawn on ::after counts as visibl
   assert.ok(!r.findings.some((f) => f.id === 'C3-focus'), JSON.stringify(r.findings));
 });
 
+test('C3: a hidden control in a closed popover does not shift the focus check; SVG stroke counts as focus', async () => {
+  const r = await check(b, fx('popover-focus.html'), { cards: 'none' });
+  assert.deepEqual(r.findings.filter((f) => f.id === 'C3-focus'), []);
+  const bad = await check(b, fx('bad.html'));
+  assert.ok(bad.findings.some((f) => f.id === 'C3-focus'), JSON.stringify(bad.findings));
+});
+
 test('bad card trips every check', async () => {
   const r = await check(b, fx('bad.html'), { input: 'touch' });
   const ids = r.findings.map((f) => f.id);

@@ -470,16 +470,16 @@
       "description": "Use to review, QA, audit, critique or polish a user interface (web page, site, web app, Tauri or WebView2 app, Win32 window, component, theme, motion), when the user says /QLoop-UI or asks for a UI quality loop, or wants to know whether a screen is good enough to ship. Replaces \"looks good to me\" with hard gates, screenshot evidence, one or two independent critics and an anchored 9-category score. Also run it at the end of any substantial UI build, even unasked.",
       "path": "skills/review-ui-quality",
       "skill_md": "skills/review-ui-quality/SKILL.md",
-      "content_sha256": "817087e577bac1d4857213ffd0f6fd60e2b1bed7701517adf25e9c3d86a3ef0d",
-      "skill_hash": "817087e577bac1d4",
+      "content_sha256": "788fa8099baece6020c82669e2facab98bb096a826d5b99aaa7827d69a91359a",
+      "skill_hash": "788fa8099baece60",
       "proof_status": "sourced-baseline",
       "security_review": {
         "status": "passed",
-        "reviewed": "2026-12-02",
+        "reviewed": "2026-12-08",
         "source_hash_matches": true
       },
       "skill_md_lines": 56,
-      "file_count": 73,
+      "file_count": 74,
       "has_scripts": true,
       "scripts": [
         "scripts/design-check/design-check.mjs",
