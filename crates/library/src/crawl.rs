@@ -221,6 +221,75 @@ mod tests {
         assert_eq!(r["pages"], 3, "{r}"); // start, concepts, api; /docs/other/ is outside the scope
     }
 
+    /// Crawls one page served with the given raw body and Content-Type, returns its saved markdown.
+    fn crawl_one_page(content_type: &str, body: Vec<u8>) -> String {
+        use std::io::{Read, Write};
+        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = l.local_addr().unwrap().port();
+        let content_type = content_type.to_string();
+        thread::spawn(move || {
+            for mut c in l.incoming().flatten() {
+                let mut buf = [0u8; 2048];
+                let n = c.read(&mut buf).unwrap_or(0);
+                let req = String::from_utf8_lossy(&buf[..n]);
+                let path = req.split_whitespace().nth(1).unwrap_or("/").to_string();
+                let mut reply = if path == "/docs/" {
+                    format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        body.len()
+                    )
+                    .into_bytes()
+                } else {
+                    b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                        .to_vec()
+                };
+                if path == "/docs/" {
+                    reply.extend_from_slice(&body);
+                }
+                let _ = c.write_all(&reply);
+            }
+        });
+        let out = std::env::temp_dir().join(format!("footnote-crawl-charset-{port}"));
+        let start = format!("http://localhost:{port}/docs/");
+        let o = Options {
+            start: &start,
+            max_pages: 5,
+            exclude: None,
+            concurrency: 1,
+            pin_host: false,
+            allowed_hosts: None,
+        };
+        let r = crawl(&out, &o, &mut |_, _| {}).unwrap();
+        assert_eq!(r["pages"], 1, "{r}");
+        let saved = fs::read_to_string(out.join("1.md")).unwrap();
+        let _ = fs::remove_dir_all(&out);
+        saved
+    }
+
+    fn legacy_page(word: &[u8]) -> Vec<u8> {
+        let filler = "A documentation page with enough words to count as content. ".repeat(5);
+        let mut body = b"<html><body><main><p>".to_vec();
+        body.extend_from_slice(filler.as_bytes());
+        body.extend_from_slice(word);
+        body.extend_from_slice(b"</p></main></body></html>");
+        body
+    }
+
+    #[test]
+    fn crawl_decodes_a_declared_iso_8859_1_page() {
+        let saved = crawl_one_page(
+            "text/html; charset=iso-8859-1",
+            legacy_page(b" caf\xe9 cr\xe8me"),
+        );
+        assert!(saved.contains("café crème"), "{saved}");
+    }
+
+    #[test]
+    fn crawl_keeps_a_page_with_invalid_utf8_and_no_charset() {
+        let saved = crawl_one_page("text/html", legacy_page(b" caf\xe9 cr\xe8me"));
+        assert!(saved.contains("caf\u{fffd} cr\u{fffd}me"), "{saved}");
+    }
+
     #[test]
     fn markdown_copies_cite_their_page() {
         let p = |s: &str| page_url(&Url::parse(s).unwrap());

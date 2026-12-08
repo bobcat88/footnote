@@ -2,8 +2,15 @@ use std::{net::IpAddr, time::Duration};
 use url::Url;
 
 /// Read a response as text up to the caller's byte limit.
+/// The limit applies to the raw bytes. They are decoded with the declared charset (a BOM wins),
+/// and invalid sequences become U+FFFD instead of failing the read.
 pub fn read_text(body: &mut ureq::Body, max_bytes: u64) -> Result<String, ureq::Error> {
-    body.with_config().limit(max_bytes).read_to_string()
+    let encoding = body
+        .charset()
+        .and_then(|label| encoding_rs::Encoding::for_label(label.as_bytes()))
+        .unwrap_or(encoding_rs::UTF_8);
+    let bytes = body.with_config().limit(max_bytes).read_to_vec()?;
+    Ok(encoding.decode(&bytes).0.into_owned())
 }
 
 /// Most requests in flight to one host.
@@ -313,5 +320,27 @@ mod tests {
         let body = || ureq::Body::builder().data(b"fixed text".to_vec());
         assert_eq!(super::read_text(&mut body(), 32).unwrap(), "fixed text");
         assert!(super::read_text(&mut body(), 4).is_err());
+    }
+
+    #[test]
+    fn read_text_decodes_the_declared_charset() {
+        let mut body = ureq::Body::builder()
+            .charset("iso-8859-1")
+            .data(b"caf\xe9 cr\xe8me".to_vec());
+        assert_eq!(super::read_text(&mut body, 32).unwrap(), "café crème");
+    }
+
+    #[test]
+    fn read_text_replaces_invalid_utf8_without_a_charset() {
+        let mut body = ureq::Body::builder().data(b"caf\xe9 ok".to_vec());
+        assert_eq!(super::read_text(&mut body, 32).unwrap(), "caf\u{fffd} ok");
+    }
+
+    #[test]
+    fn read_text_limits_raw_bytes_before_decoding() {
+        let mut body = ureq::Body::builder()
+            .charset("iso-8859-1")
+            .data(vec![0xe9; 64]);
+        assert!(super::read_text(&mut body, 32).is_err());
     }
 }

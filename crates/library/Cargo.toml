@@ -22,6 +22,7 @@ time.workspace = true
 wait-timeout.workspace = true
 walkdir.workspace = true
 ureq.workspace = true
+encoding_rs.workspace = true
 url.workspace = true
 regex.workspace = true
 dom_query.workspace = true

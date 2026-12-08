@@ -9,7 +9,8 @@ fn stats_reports_live_sqlite_fts_and_failed_extraction_states() {
     .unwrap();
     let root = t.path().join("notes");
     fs::create_dir(&root).unwrap();
-    fs::write(root.join("bad.txt"), [255, 254]).unwrap();
+    // Decodes (windows-1252) to more than the 4 MB text cap, so extraction fails.
+    fs::write(root.join("bad.txt"), vec![0xe9u8; 2_100_000]).unwrap();
     let db = t.path().join("k.db");
     let call = |args: &[&str]| -> Value {
         let o = Command::new(assert_cmd::cargo::cargo_bin!("footnote"))
