@@ -380,6 +380,8 @@ fn replace_atomically(
     text: String,
 ) -> Result<()> {
     use std::io::Write;
+    #[cfg(test)]
+    replace_hook("before-check", path)?;
     if &file_stamp(path) != read_stamp {
         bail!(
             "{} changed while it was being updated (the agent is probably running); close it and re-run install",
@@ -426,6 +428,8 @@ fn replace_atomically(
     #[cfg(not(unix))]
     let _ = (existing_perms, is_private);
 
+    #[cfg(test)]
+    replace_hook("temp-written", &target)?;
     crate::atomic::persist_temp(tmp, &target).map_err(|e| {
         match e.downcast::<tempfile::PersistError>() {
             Ok(failed) => {
@@ -434,6 +438,24 @@ fn replace_atomically(
             Err(e) => e,
         }
     })
+}
+
+/// Test seam: runs at a named point inside `replace_atomically` (a concurrent writer, a failing write).
+#[cfg(test)]
+type ReplaceHook = Box<dyn FnMut(&str, &Path) -> Result<()>>;
+
+#[cfg(test)]
+thread_local! {
+    static REPLACE_HOOK: std::cell::RefCell<Option<ReplaceHook>> = const { std::cell::RefCell::new(None) };
+}
+
+#[cfg(test)]
+fn replace_hook(stage: &str, path: &Path) -> Result<()> {
+    let hook = REPLACE_HOOK.with(|h| h.borrow_mut().take());
+    let Some(mut hook) = hook else { return Ok(()) };
+    let out = hook(stage, path);
+    REPLACE_HOOK.with(|h| *h.borrow_mut() = Some(hook));
+    out
 }
 
 fn write_codex_toml(path: &Path, db: &Path, dry_run: bool) -> Result<&'static str> {
@@ -456,6 +478,7 @@ fn codex_server(path: &Path, name: &str, db: &Path, dry_run: bool) -> Result<&'s
     if !path.exists() {
         return append_once(path, &header, &block, dry_run);
     }
+    let stamp = file_stamp(path);
     let existing =
         std::fs::read_to_string(path).with_context(|| format!("read {}", path.display()))?;
     if !existing.contains(&header) {
@@ -476,7 +499,7 @@ fn codex_server(path: &Path, name: &str, db: &Path, dry_run: bool) -> Result<&'s
                 text.push('\n');
             }
             text.push_str(&block);
-            std::fs::write(path, text)?;
+            replace_atomically(path, &stamp, text)?;
         }
         return Ok("registered");
     }
@@ -485,6 +508,7 @@ fn codex_server(path: &Path, name: &str, db: &Path, dry_run: bool) -> Result<&'s
 
 /// Append `block` to a text file unless `marker` is already in it (creating the file and its folder if needed).
 fn append_once(path: &Path, marker: &str, block: &str, dry_run: bool) -> Result<&'static str> {
+    let stamp = file_stamp(path);
     let existing = if path.exists() {
         std::fs::read_to_string(path).with_context(|| format!("read {}", path.display()))?
     } else {
@@ -498,12 +522,12 @@ fn append_once(path: &Path, marker: &str, block: &str, dry_run: bool) -> Result<
             std::fs::create_dir_all(parent)?;
         }
         backup(path)?;
-        let mut text = existing.clone();
+        let mut text = existing;
         if !text.is_empty() && !text.ends_with('\n') {
             text.push('\n');
         }
         text.push_str(block);
-        std::fs::write(path, text)?;
+        replace_atomically(path, &stamp, text)?;
     }
     Ok("registered")
 }
@@ -1528,6 +1552,7 @@ fn upsert_dsh_block(
     if !path.exists() {
         return append_once(path, marker, block, dry_run);
     }
+    let stamp = file_stamp(path);
     let existing =
         std::fs::read_to_string(path).with_context(|| format!("read {}", path.display()))?;
     if let Some(start) = existing.find(marker)
@@ -1540,7 +1565,7 @@ fn upsert_dsh_block(
         if !dry_run {
             backup(path)?;
             let updated = format!("{}{block}{}", &existing[..start], &existing[end..]);
-            std::fs::write(path, updated)?;
+            replace_atomically(path, &stamp, updated)?;
         }
         return Ok("registered");
     }
@@ -2879,6 +2904,7 @@ mod tests {
 /// Paths with every character that breaks out of a TOML/YAML string, a shell word or a command line (#201).
 #[cfg(test)]
 mod escaping_tests {
+    use anyhow::Result;
     use std::path::Path;
 
     const HOSTILE: &[&str] = &[
@@ -3068,6 +3094,157 @@ mod escaping_tests {
             super::codex_server(&config, "footnote", db, false).unwrap(),
             "already registered"
         );
+    }
+
+    /// The three text writers on a file that already holds user content, each with a way to trigger it.
+    type TextWriter = (
+        &'static str,
+        &'static str,
+        Box<dyn Fn(&Path) -> Result<&'static str>>,
+    );
+
+    fn text_writers() -> Vec<TextWriter> {
+        #[cfg_attr(not(feature = "memory"), allow(unused_mut))]
+        let mut v: Vec<TextWriter> = vec![
+            (
+                "codex_server",
+                "[mcp_servers.footnote]
+command = \"old\"
+",
+                Box::new(|p| super::codex_server(p, "footnote", Path::new("/h/db"), false)),
+            ),
+            (
+                "append_once",
+                "user = 1
+",
+                Box::new(|p| {
+                    super::append_once(
+                        p,
+                        "# marker",
+                        "# marker
+x = 1
+",
+                        false,
+                    )
+                }),
+            ),
+        ];
+        #[cfg(feature = "memory")]
+        v.push((
+            "upsert_dsh_block",
+            "a
+# start
+old
+# end
+b
+",
+            Box::new(|p| {
+                super::upsert_dsh_block(
+                    p,
+                    "# start",
+                    "# end
+",
+                    "# start
+new
+# end
+",
+                    false,
+                )
+            }),
+        ));
+        v
+    }
+
+    fn temp_leftovers(dir: &Path) -> Vec<String> {
+        std::fs::read_dir(dir)
+            .unwrap()
+            .filter_map(std::result::Result::ok)
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .filter(|n| n.contains("footnote-tmp"))
+            .collect()
+    }
+
+    #[test]
+    fn text_writers_replace_through_a_temp_file() {
+        for (name, initial, run) in text_writers() {
+            let t = tempfile::tempdir().unwrap();
+            let config = t.path().join("config.toml");
+            std::fs::write(&config, initial).unwrap();
+            let seen = std::rc::Rc::new(std::cell::Cell::new(false));
+            let seen_in = seen.clone();
+            let dir = t.path().to_path_buf();
+            let expected = initial.to_string();
+            super::REPLACE_HOOK.with(|h| {
+                *h.borrow_mut() = Some(Box::new(move |stage, target| {
+                    if stage == "temp-written" {
+                        // The new text sits in a temp file; the real file is still whole.
+                        assert_eq!(std::fs::read_to_string(target).unwrap(), expected);
+                        assert_eq!(temp_leftovers(&dir).len(), 1);
+                        seen_in.set(true);
+                    }
+                    Ok(())
+                }));
+            });
+            assert_eq!(run(&config).unwrap(), "registered", "{name}");
+            super::REPLACE_HOOK.with(|h| *h.borrow_mut() = None);
+            assert!(seen.get(), "{name} did not write through a temp file");
+            assert_ne!(std::fs::read_to_string(&config).unwrap(), initial, "{name}");
+            assert!(temp_leftovers(t.path()).is_empty(), "{name}");
+        }
+    }
+
+    #[test]
+    fn text_writers_stop_when_the_file_changes_after_it_was_read() {
+        for (name, initial, run) in text_writers() {
+            let t = tempfile::tempdir().unwrap();
+            let config = t.path().join("config.toml");
+            std::fs::write(&config, initial).unwrap();
+            let other = format!(
+                "{initial}[projects.\"/x\"]
+trust = true
+"
+            );
+            let other_in = other.clone();
+            super::REPLACE_HOOK.with(|h| {
+                *h.borrow_mut() = Some(Box::new(move |stage, target| {
+                    if stage == "before-check" {
+                        std::fs::write(target, &other_in).unwrap();
+                    }
+                    Ok(())
+                }));
+            });
+            let err = run(&config).unwrap_err();
+            super::REPLACE_HOOK.with(|h| *h.borrow_mut() = None);
+            assert!(
+                err.to_string()
+                    .contains("changed while it was being updated"),
+                "{name}: {err}"
+            );
+            assert_eq!(std::fs::read_to_string(&config).unwrap(), other, "{name}");
+            assert!(temp_leftovers(t.path()).is_empty(), "{name}");
+        }
+    }
+
+    #[test]
+    fn text_writers_keep_the_original_when_the_write_fails() {
+        for (name, initial, run) in text_writers() {
+            let t = tempfile::tempdir().unwrap();
+            let config = t.path().join("config.toml");
+            std::fs::write(&config, initial).unwrap();
+            super::REPLACE_HOOK.with(|h| {
+                *h.borrow_mut() = Some(Box::new(|stage, _| {
+                    if stage == "temp-written" {
+                        anyhow::bail!("disk full");
+                    }
+                    Ok(())
+                }));
+            });
+            let err = run(&config).unwrap_err();
+            super::REPLACE_HOOK.with(|h| *h.borrow_mut() = None);
+            assert!(err.to_string().contains("disk full"), "{name}: {err}");
+            assert_eq!(std::fs::read_to_string(&config).unwrap(), initial, "{name}");
+            assert!(temp_leftovers(t.path()).is_empty(), "{name}");
+        }
     }
 
     #[cfg(feature = "memory")]
