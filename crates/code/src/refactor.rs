@@ -425,7 +425,7 @@ fn validate_non_overlapping_edits(path: &str, edits: &[TextEdit]) -> Result<()> 
 }
 
 /// Supported source language family for AST parsing and import rewriting.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 enum CodeLang {
     Rust,
     Ts,
@@ -506,6 +506,11 @@ fn parse_tree(lang: CodeLang, path: &str, text: &str) -> Result<Tree> {
     parser
         .set_language(&lang.ts_language())
         .context("failed to configure tree-sitter language")?;
+    parse_tree_with(&mut parser, path, text)
+}
+
+/// Like [`parse_tree`] but reuses a parser already configured for the file's language.
+fn parse_tree_with(parser: &mut Parser, path: &str, text: &str) -> Result<Tree> {
     let tree = parser
         .parse(text, None)
         .context("tree-sitter failed to parse source file")?;
@@ -1098,15 +1103,79 @@ fn validate_repo_path(
 /// Read an existing repo-relative file strictly preserving raw bytes + SHA-256 + UTF-8 text.
 struct LiveFile {
     guarded: GuardedFile,
-    bytes: Vec<u8>,
+}
+
+impl LiveFile {
+    /// Raw bytes of the guarded text, borrowed (no second copy of the file).
+    fn bytes(&self) -> &[u8] {
+        self.guarded.text.as_bytes()
+    }
 }
 
 fn read_live_file(root: &Path, rel: &str) -> std::result::Result<LiveFile, RefactorConflict> {
     let guarded = safe_read_source(root, rel).map_err(|r| {
         RefactorConflict::at(r.code(), rel, None, format!("`{rel}`: {}", r.message()))
     })?;
-    let bytes = guarded.text.as_bytes().to_vec();
-    Ok(LiveFile { guarded, bytes })
+    Ok(LiveFile { guarded })
+}
+
+/// Why a cached parse produced no tree; replayed to each pass exactly as a fresh `parse_tree` would fail.
+enum ParseFailure {
+    Depth(String),
+    Other(String),
+}
+
+struct CachedFile {
+    live: LiveFile,
+    tree: std::result::Result<Tree, ParseFailure>,
+}
+
+/// Per-plan cache: each workspace file is read (guarded) and parsed at most once, filled lazily and
+/// shared by the cycle check and the import rewrite. One `Parser` is kept per language.
+#[derive(Default)]
+struct PlanFileCache {
+    files: HashMap<String, Option<CachedFile>>,
+    parsers: HashMap<CodeLang, Parser>,
+    reads: usize,
+    parses: usize,
+}
+
+impl PlanFileCache {
+    fn get(&mut self, root: &Path, rel: &str, lang: CodeLang) -> Option<&CachedFile> {
+        if !self.files.contains_key(rel) {
+            self.reads += 1;
+            let entry = read_live_file(root, rel).ok().map(|live| {
+                self.parses += 1;
+                let tree = self.parse(lang, &live);
+                CachedFile { live, tree }
+            });
+            self.files.insert(rel.to_string(), entry);
+        }
+        self.files.get(rel).and_then(Option::as_ref)
+    }
+
+    fn parse(
+        &mut self,
+        lang: CodeLang,
+        live: &LiveFile,
+    ) -> std::result::Result<Tree, ParseFailure> {
+        let parser = match self.parsers.entry(lang) {
+            std::collections::hash_map::Entry::Occupied(e) => e.into_mut(),
+            std::collections::hash_map::Entry::Vacant(v) => {
+                let mut parser = Parser::new();
+                parser.set_language(&lang.ts_language()).map_err(|e| {
+                    ParseFailure::Other(format!("failed to configure tree-sitter language: {e}"))
+                })?;
+                v.insert(parser)
+            }
+        };
+        parse_tree_with(parser, &live.guarded.rel_path, &live.guarded.text).map_err(|e| {
+            match e.downcast_ref::<ParseDepthExceeded>() {
+                Some(d) => ParseFailure::Depth(d.path.clone()),
+                None => ParseFailure::Other(format!("{e:#}")),
+            }
+        })
+    }
 }
 
 /// Build an unsafe conflict-only [`RefactorPlan`].
@@ -1324,7 +1393,7 @@ fn plan_rename(
     let def_tree = parse_tree(def_lang, &def_live.guarded.rel_path, &def_live.guarded.text)?;
 
     // Inspect definition AST node to determine whether it is a member and its export/visibility state.
-    let def_info = inspect_definition_ast(def_lang, def_tree.root_node(), &def_live.bytes, def);
+    let def_info = inspect_definition_ast(def_lang, def_tree.root_node(), def_live.bytes(), def);
 
     let crates = discover_rust_crates(root, &graph.files);
     let def_mod = rust_module_path(&crates, &def.path);
@@ -1372,7 +1441,6 @@ fn plan_rename(
             let tree = parse_tree(lang, &def_live.guarded.rel_path, &def_live.guarded.text)?;
             let lf = LiveFile {
                 guarded: def_live.guarded.clone(),
-                bytes: def_live.bytes.clone(),
             };
             (lf, tree)
         } else {
@@ -1398,7 +1466,7 @@ fn plan_rename(
             &path,
             lang,
             &tree,
-            &live.bytes,
+            live.bytes(),
             def,
             &def_info,
             def_mod.as_ref(),
@@ -3412,8 +3480,11 @@ fn plan_move(
         )?;
     }
 
+    // One read and one parse per workspace file, shared by the cycle check and the import rewrite.
+    let mut plan_cache = PlanFileCache::default();
     check_import_cycle_after_rewrite(
         root,
+        &mut plan_cache,
         &graph.files,
         &crates,
         &from_norm,
@@ -3466,6 +3537,7 @@ fn plan_move(
     // 3. Import / `use` / qualified path rewrites across other workspace files.
     rewrite_workspace_imports(
         root,
+        &mut plan_cache,
         canon_root,
         &graph.files,
         &crates,
@@ -3649,15 +3721,16 @@ fn plan_dissolve(
     }
 
     // Check top-level definition name collisions between `from` and `to`.
-    let from_decls = collect_file_declarations(lang, from_tree.root_node(), &from_live.bytes, None);
-    let to_decls = collect_file_declarations(lang, to_tree.root_node(), &to_live.bytes, None);
+    let from_decls =
+        collect_file_declarations(lang, from_tree.root_node(), from_live.bytes(), None);
+    let to_decls = collect_file_declarations(lang, to_tree.root_node(), to_live.bytes(), None);
     for (name, to_line) in &to_decls.top_level {
         if let Some(from_line) = from_decls.top_level.get(name) {
             // Skip duplicate imports; focus on conflicting definitions (allow matching imports or check defs).
             // Flag true definition collisions (`from` and `to` both define the same symbol);
             // imports inside `to` pointing to `from` are removed during dissolve.
-            if has_non_import_def(lang, from_tree.root_node(), &from_live.bytes, name)
-                && has_non_import_def(lang, to_tree.root_node(), &to_live.bytes, name)
+            if has_non_import_def(lang, from_tree.root_node(), from_live.bytes(), name)
+                && has_non_import_def(lang, to_tree.root_node(), to_live.bytes(), name)
             {
                 conflicts.push(RefactorConflict::at(
                     "name_collision",
@@ -3687,8 +3760,11 @@ fn plan_dissolve(
         )?;
     }
 
+    // One read and one parse per workspace file, shared by the cycle check and the import rewrite.
+    let mut plan_cache = PlanFileCache::default();
     check_import_cycle_after_rewrite(
         root,
+        &mut plan_cache,
         &graph.files,
         &crates,
         &from_norm,
@@ -3720,7 +3796,7 @@ fn plan_dissolve(
             let ptree = parse_tree(CodeLang::Rust, &plive.guarded.rel_path, &plive.guarded.text)?;
             let old_name = om.segments.last().map(String::as_str).unwrap_or("");
             if let Some(RustModDecl { span, attrs, .. }) =
-                find_rust_mod_decl(ptree.root_node(), &plive.bytes, old_name)
+                find_rust_mod_decl(ptree.root_node(), plive.bytes(), old_name)
             {
                 // The declaration is removed with its attributes, so a `#[cfg]` would be lost and
                 // the body compiled everywhere. Doc comments are the only ones safe to drop.
@@ -3735,7 +3811,7 @@ fn plan_dissolve(
                         ),
                     ));
                 }
-                let rm_span = expand_to_full_line(&plive.bytes, span.0, span.1);
+                let rm_span = expand_to_full_line(plive.bytes(), span.0, span.1);
                 shas.insert(parent_file.clone(), plive.guarded.sha256.clone());
                 edits_by_file
                     .entry(parent_file)
@@ -3744,7 +3820,7 @@ fn plan_dissolve(
                         start_byte: rm_span.0,
                         end_byte: rm_span.1,
                         line: span.2,
-                        old_text: std::str::from_utf8(&plive.bytes[rm_span.0..rm_span.1])?
+                        old_text: std::str::from_utf8(&plive.bytes()[rm_span.0..rm_span.1])?
                             .to_string(),
                         new_text: String::new(),
                     });
@@ -3758,7 +3834,7 @@ fn plan_dissolve(
     {
         remove_self_dissolved_rust_refs(
             &to_tree,
-            &to_live.bytes,
+            to_live.bytes(),
             om,
             new_mod.as_ref(),
             rust_crate_for_file(&crates, &to_norm),
@@ -3787,7 +3863,7 @@ fn plan_dissolve(
     } else {
         &format!("{eol}{eol}")
     };
-    let insert_pos = to_live.bytes.len();
+    let insert_pos = to_live.bytes().len();
     let end_line = to_live.guarded.text.lines().count().max(1);
     edits_by_file
         .entry(to_norm.clone())
@@ -3803,6 +3879,7 @@ fn plan_dissolve(
     // 4. Rewrite imports in other workspace files pointing to `from_norm` -> `to_norm`.
     rewrite_workspace_imports(
         root,
+        &mut plan_cache,
         canon_root,
         &graph.files,
         &crates,
@@ -3949,7 +4026,7 @@ fn check_rust_cross_boundary_visibility(
         let Some(name_node) = ch.child_by_field_name("name") else {
             continue;
         };
-        let item_name = node_text(name_node, &from_live.bytes).to_string();
+        let item_name = node_text(name_node, from_live.bytes()).to_string();
         let line = name_node.start_position().row + 1;
         let vis = ch
             .children(&mut ch.walk())
@@ -3957,7 +4034,7 @@ fn check_rust_cross_boundary_visibility(
         match vis {
             None => private_items.push((item_name, line)),
             Some(v) => {
-                let vt = node_text(v, &from_live.bytes);
+                let vt = node_text(v, from_live.bytes());
                 if vt.starts_with("pub(super)") || vt.starts_with("pub(in ") {
                     pub_super_items.push((item_name, line));
                 }
@@ -4010,7 +4087,7 @@ fn check_rust_cross_boundary_visibility(
                         parse_tree(CodeLang::Rust, &olive.guarded.rel_path, &olive.guarded.text)?;
                     if rust_file_mentions_item_from_mod(
                         otree.root_node(),
-                        &olive.bytes,
+                        olive.bytes(),
                         item,
                         old_mod,
                         rust_module_path(crates, other).as_ref(),
@@ -4037,11 +4114,11 @@ fn check_rust_cross_boundary_visibility(
         };
         let ptree = parse_tree(CodeLang::Rust, &plive.guarded.rel_path, &plive.guarded.text)?;
         let parent_private_or_super =
-            collect_rust_non_public_items(ptree.root_node(), &plive.bytes);
+            collect_rust_non_public_items(ptree.root_node(), plive.bytes());
         let mut stack = vec![tree.root_node()];
         while let Some(node) = stack.pop() {
             if matches!(node.kind(), "scoped_identifier" | "use_declaration") {
-                let txt = node_text(node, &from_live.bytes);
+                let txt = node_text(node, from_live.bytes());
                 if txt.contains("super::") {
                     for item in &parent_private_or_super {
                         if txt.ends_with(&format!("super::{item}"))
@@ -4149,8 +4226,10 @@ fn rust_file_mentions_item_from_mod(
 }
 
 /// Detect directed import cycles involving `to_norm` in the projected post-refactor import graph.
+#[allow(clippy::too_many_arguments)]
 fn check_import_cycle_after_rewrite(
     root: &Path,
+    cache: &mut PlanFileCache,
     files: &[String],
     crates: &[RustCrate],
     from_norm: &str,
@@ -4182,17 +4261,17 @@ fn check_import_cycle_after_rewrite(
         let Some(lang) = CodeLang::from_path(f) else {
             continue;
         };
-        let Ok(live) = read_live_file(root, f) else {
+        let Some(cached) = cache.get(root, f, lang) else {
             continue;
         };
-        let tree = match parse_tree(lang, &live.guarded.rel_path, &live.guarded.text) {
+        let live = &cached.live;
+        let tree = match &cached.tree {
             Ok(tree) => tree,
-            Err(e) => {
-                if let Some(deep) = e.downcast_ref::<ParseDepthExceeded>() {
-                    conflicts.push(deep.conflict());
-                }
+            Err(ParseFailure::Depth(path)) => {
+                conflicts.push(ParseDepthExceeded { path: path.clone() }.conflict());
                 continue;
             }
+            Err(ParseFailure::Other(_)) => continue,
         };
         let src = remap(f.clone());
         let file_mod = rust_module_path(crates, f);
@@ -4206,7 +4285,7 @@ fn check_import_cycle_after_rewrite(
                     if node.kind() == "use_declaration"
                         && let Some(arg) = node.child_by_field_name("argument")
                     {
-                        for segs in extract_rust_use_targets(arg, &live.bytes, &[]) {
+                        for segs in extract_rust_use_targets(arg, live.bytes(), &[]) {
                             let resolved = resolve_rust_segs(&segs, file_mod.as_ref(), imp_crate);
                             if let Some(abs) = resolved {
                                 // Check full path or parent module if path points to item inside module.
@@ -4230,7 +4309,7 @@ fn check_import_cycle_after_rewrite(
                     if let Some(src_node) = js_module_source(node)
                         && let Some(tf) = resolve_js_import(
                             f,
-                            strip_quotes(node_text(src_node, &live.bytes)),
+                            strip_quotes(node_text(src_node, live.bytes())),
                             &js_set,
                         )
                     {
@@ -4245,10 +4324,10 @@ fn check_import_cycle_after_rewrite(
                         let mut cur = node.walk();
                         for ch in node.children(&mut cur) {
                             let mod_txt = if ch.kind() == "dotted_name" {
-                                Some(node_text(ch, &live.bytes))
+                                Some(node_text(ch, live.bytes()))
                             } else if ch.kind() == "aliased_import" {
                                 ch.child_by_field_name("name")
-                                    .map(|n| node_text(n, &live.bytes))
+                                    .map(|n| node_text(n, live.bytes()))
                             } else {
                                 None
                             };
@@ -4264,7 +4343,7 @@ fn check_import_cycle_after_rewrite(
                     } else if node.kind() == "import_from_statement"
                         && let Some(mnode) = node.child_by_field_name("module_name")
                     {
-                        let mtxt = node_text(mnode, &live.bytes);
+                        let mtxt = node_text(mnode, live.bytes());
                         let tf = resolve_python_from(dir, mtxt)
                             .or_else(|| py_to_file.get(mtxt).cloned());
                         if let Some(tf) = tf {
@@ -4426,7 +4505,7 @@ fn plan_rust_mod_updates_on_move(
             };
             let ptree = parse_tree(CodeLang::Rust, &plive.guarded.rel_path, &plive.guarded.text)?;
             if let Some(((sb, eb, line), _vis)) =
-                find_rust_mod_name_span(ptree.root_node(), &plive.bytes, old_name)
+                find_rust_mod_name_span(ptree.root_node(), plive.bytes(), old_name)
             {
                 shas.insert(pf.clone(), plive.guarded.sha256.clone());
                 edits_by_file.entry(pf).or_default().push(TextEdit {
@@ -4458,7 +4537,7 @@ fn plan_rust_mod_updates_on_move(
             };
             let ptree = parse_tree(CodeLang::Rust, &plive.guarded.rel_path, &plive.guarded.text)?;
             if let Some(((sb, eb, line), vis)) =
-                find_rust_mod_name_span(ptree.root_node(), &plive.bytes, old_name)
+                find_rust_mod_name_span(ptree.root_node(), plive.bytes(), old_name)
             {
                 if !vis.is_empty() {
                     captured_vis = vis;
@@ -4489,7 +4568,7 @@ fn plan_rust_mod_updates_on_move(
         };
         let ptree = parse_tree(CodeLang::Rust, &plive.guarded.rel_path, &plive.guarded.text)?;
         if let Some(RustModDecl { span, vis, attrs }) =
-            find_rust_mod_decl(ptree.root_node(), &plive.bytes, old_name)
+            find_rust_mod_decl(ptree.root_node(), plive.bytes(), old_name)
         {
             if captured_vis.is_empty() && !vis.is_empty() {
                 captured_vis = vis;
@@ -4506,13 +4585,13 @@ fn plan_rust_mod_updates_on_move(
             if captured_attrs.is_empty() {
                 captured_attrs = attrs;
             }
-            let rm_span = expand_to_full_line(&plive.bytes, span.0, span.1);
+            let rm_span = expand_to_full_line(plive.bytes(), span.0, span.1);
             shas.insert(pf.clone(), plive.guarded.sha256.clone());
             edits_by_file.entry(pf).or_default().push(TextEdit {
                 start_byte: rm_span.0,
                 end_byte: rm_span.1,
                 line: span.2,
-                old_text: std::str::from_utf8(&plive.bytes[rm_span.0..rm_span.1])?.to_string(),
+                old_text: std::str::from_utf8(&plive.bytes()[rm_span.0..rm_span.1])?.to_string(),
                 new_text: String::new(),
             });
         }
@@ -4529,15 +4608,15 @@ fn plan_rust_mod_updates_on_move(
             return Ok(());
         };
         let ntree = parse_tree(CodeLang::Rust, &nlive.guarded.rel_path, &nlive.guarded.text)?;
-        if find_rust_mod_decl(ntree.root_node(), &nlive.bytes, new_name).is_none() {
+        if find_rust_mod_decl(ntree.root_node(), nlive.bytes(), new_name).is_none() {
             let eol = if nlive.guarded.text.contains("\r\n") {
                 "\r\n"
             } else {
                 "\n"
             };
             let decl = format_moved_mod_decl(&captured_vis, &captured_attrs, new_name, eol);
-            let insert_at = find_mod_insert_byte(ntree.root_node(), &nlive.bytes);
-            let line = nlive.bytes[..insert_at]
+            let insert_at = find_mod_insert_byte(ntree.root_node(), nlive.bytes());
+            let line = nlive.bytes()[..insert_at]
                 .iter()
                 .filter(|&&b| b == b'\n')
                 .count()
@@ -4828,7 +4907,7 @@ fn prepare_dissolved_body(
                     && let Some(arg) = ch.child_by_field_name("argument")
                     && let Some(nm) = new_mod
                 {
-                    let targets = extract_rust_use_targets(arg, &from_live.bytes, &[]);
+                    let targets = extract_rust_use_targets(arg, from_live.bytes(), &[]);
                     if !targets.is_empty()
                         && targets.iter().all(|segs| {
                             let res = resolve_rust_segs(segs, old_mod, crate_ref);
@@ -4839,7 +4918,7 @@ fn prepare_dissolved_body(
                         })
                     {
                         let sp =
-                            expand_to_full_line(&from_live.bytes, ch.start_byte(), ch.end_byte());
+                            expand_to_full_line(from_live.bytes(), ch.start_byte(), ch.end_byte());
                         skip_spans.push(sp);
                     }
                 }
@@ -4848,23 +4927,23 @@ fn prepare_dissolved_body(
                 if let Some(src) = js_module_source(ch)
                     && js_import_matches_file(
                         from_norm,
-                        strip_quotes(node_text(src, &from_live.bytes)),
+                        strip_quotes(node_text(src, from_live.bytes())),
                         to_norm,
                     )
                 {
-                    let sp = expand_to_full_line(&from_live.bytes, ch.start_byte(), ch.end_byte());
+                    let sp = expand_to_full_line(from_live.bytes(), ch.start_byte(), ch.end_byte());
                     skip_spans.push(sp);
                 }
             }
             CodeLang::Python => {
                 if ch.kind() == "import_from_statement"
                     && let Some(mnode) = ch.child_by_field_name("module_name")
-                    && (resolve_python_from(from_dir, node_text(mnode, &from_live.bytes))
+                    && (resolve_python_from(from_dir, node_text(mnode, from_live.bytes()))
                         .as_deref()
                         == Some(to_norm)
-                        || node_text(mnode, &from_live.bytes) == to_mod_dot)
+                        || node_text(mnode, from_live.bytes()) == to_mod_dot)
                 {
-                    let sp = expand_to_full_line(&from_live.bytes, ch.start_byte(), ch.end_byte());
+                    let sp = expand_to_full_line(from_live.bytes(), ch.start_byte(), ch.end_byte());
                     skip_spans.push(sp);
                 }
             }
@@ -4969,6 +5048,7 @@ fn remove_self_dissolved_rust_refs(
 #[allow(clippy::too_many_arguments)]
 fn rewrite_workspace_imports(
     root: &Path,
+    cache: &mut PlanFileCache,
     canon_root: &Path,
     files: &[String],
     crates: &[RustCrate],
@@ -4994,10 +5074,17 @@ fn rewrite_workspace_imports(
         if validate_repo_path(root, canon_root, f, true).is_err() {
             continue;
         }
-        let Ok(live) = read_live_file(root, f) else {
+        let Some(cached) = cache.get(root, f, lang) else {
             continue;
         };
-        let tree = parse_tree(lang, &live.guarded.rel_path, &live.guarded.text)?;
+        let live = &cached.live;
+        let tree = match &cached.tree {
+            Ok(tree) => tree,
+            Err(ParseFailure::Depth(path)) => {
+                return Err(ParseDepthExceeded { path: path.clone() }.into());
+            }
+            Err(ParseFailure::Other(msg)) => bail!("{msg}"),
+        };
         let mut file_edits: Vec<TextEdit> = Vec::new();
 
         match lang {
@@ -5015,7 +5102,7 @@ fn rewrite_workspace_imports(
                         {
                             rewrite_rust_use_mod_prefix(
                                 arg,
-                                &live.bytes,
+                                live.bytes(),
                                 &[],
                                 om,
                                 nm,
@@ -5033,7 +5120,7 @@ fn rewrite_workspace_imports(
                         {
                             rewrite_rust_path_mod_prefix(
                                 node,
-                                &live.bytes,
+                                live.bytes(),
                                 om,
                                 nm,
                                 file_mod.as_ref(),
@@ -5073,7 +5160,7 @@ fn rewrite_workspace_imports(
                                 let mut nodes = Vec::new();
                                 flatten_rust_path_nodes(node, &mut nodes);
                                 if let Some(first) = nodes.first()
-                                    && module_aliases.contains(node_text(*first, &live.bytes))
+                                    && module_aliases.contains(node_text(*first, live.bytes()))
                                 {
                                     let sb = first.start_byte();
                                     let eb = first.end_byte();
@@ -5085,7 +5172,7 @@ fn rewrite_workspace_imports(
                                             start_byte: sb,
                                             end_byte: eb,
                                             line: first.start_position().row + 1,
-                                            old_text: node_text(*first, &live.bytes).to_string(),
+                                            old_text: node_text(*first, live.bytes()).to_string(),
                                             new_text: nl.clone(),
                                         });
                                     }
@@ -5105,7 +5192,7 @@ fn rewrite_workspace_imports(
                 let mut stack = vec![tree.root_node()];
                 while let Some(node) = stack.pop() {
                     if let Some(src) = js_module_source(node) {
-                        let raw_quoted = node_text(src, &live.bytes);
+                        let raw_quoted = node_text(src, live.bytes());
                         let raw = strip_quotes(raw_quoted);
                         if js_import_matches_file(f, raw, from_norm) {
                             let target_with_or_without_ext = if raw_has_js_ext(raw) {
@@ -5151,7 +5238,7 @@ fn rewrite_workspace_imports(
                                     None
                                 };
                                 if let Some(nn) = name_node
-                                    && node_text(nn, &live.bytes) == from_dot
+                                    && node_text(nn, live.bytes()) == from_dot
                                 {
                                     file_edits.push(TextEdit {
                                         start_byte: nn.start_byte(),
@@ -5165,7 +5252,7 @@ fn rewrite_workspace_imports(
                         }
                         "import_from_statement" => {
                             if let Some(mnode) = node.child_by_field_name("module_name") {
-                                let mtxt = node_text(mnode, &live.bytes);
+                                let mtxt = node_text(mnode, live.bytes());
                                 if mtxt == from_dot
                                     || resolve_python_from(imp_dir, mtxt).as_deref()
                                         == Some(from_norm)
@@ -5729,7 +5816,7 @@ fn apply_plan_inner(
                     live.guarded.sha256
                 );
                 validate_non_overlapping_edits(&norm, &fp.edits)?;
-                let mut new_buf = Vec::with_capacity(live.bytes.len() + 128);
+                let mut new_buf = Vec::with_capacity(live.bytes().len() + 128);
                 let mut cursor = 0usize;
                 let text = &live.guarded.text;
                 for edit in &fp.edits {
@@ -5756,18 +5843,18 @@ fn apply_plan_inner(
                         edit.old_text,
                         actual
                     );
-                    new_buf.extend_from_slice(&live.bytes[cursor..edit.start_byte]);
+                    new_buf.extend_from_slice(&live.bytes()[cursor..edit.start_byte]);
                     new_buf.extend_from_slice(edit.new_text.as_bytes());
                     cursor = edit.end_byte;
                 }
-                new_buf.extend_from_slice(&live.bytes[cursor..]);
+                new_buf.extend_from_slice(&live.bytes()[cursor..]);
                 std::str::from_utf8(&new_buf)
                     .with_context(|| format!("resulting bytes for `{norm}` are not valid UTF-8"))?;
 
                 prepared_edits.push(PreparedEdit {
                     rel_path: norm,
                     abs_path: abs,
-                    orig_bytes: live.bytes,
+                    orig_bytes: live.bytes().to_vec(),
                     new_bytes: new_buf,
                 });
             }
@@ -5786,7 +5873,7 @@ fn apply_plan_inner(
                 prepared_deletes.push(PreparedDelete {
                     rel_path: norm,
                     abs_path: abs,
-                    orig_bytes: live.bytes,
+                    orig_bytes: live.bytes().to_vec(),
                 });
             }
         }
@@ -6550,6 +6637,59 @@ pub fn label() -> &'static str { "helper" }
             "expected visibility conflict: {:?}",
             plan.conflicts
         );
+    }
+
+    #[test]
+    fn cycle_check_and_import_rewrite_share_one_read_and_parse_per_file() {
+        let t = tempfile::tempdir().unwrap();
+        let files: Vec<String> = ["src/a.rs", "src/b.rs", "src/c.rs", "tools/x.py", "web/y.ts"]
+            .iter()
+            .map(|f| f.to_string())
+            .collect();
+        for f in &files {
+            write_file(
+                t.path(),
+                f,
+                "// fixture
+",
+            );
+        }
+        let canon_root = fs::canonicalize(t.path()).unwrap();
+        let mut cache = PlanFileCache::default();
+        let mut conflicts = Vec::new();
+        check_import_cycle_after_rewrite(
+            t.path(),
+            &mut cache,
+            &files,
+            &[],
+            "src/a.rs",
+            "src/d.rs",
+            false,
+            &mut conflicts,
+        );
+        assert_eq!((cache.reads, cache.parses), (files.len(), files.len()));
+        let mut edits = BTreeMap::new();
+        let mut shas = HashMap::new();
+        rewrite_workspace_imports(
+            t.path(),
+            &mut cache,
+            &canon_root,
+            &files,
+            &[],
+            "src/a.rs",
+            "src/d.rs",
+            None,
+            None,
+            false,
+            &mut edits,
+            &mut shas,
+            &mut conflicts,
+        )
+        .unwrap();
+        // The second pass hit the cache: no further read or parse, and one parser per language.
+        assert_eq!((cache.reads, cache.parses), (files.len(), files.len()));
+        assert_eq!(cache.parsers.len(), 3);
+        assert!(conflicts.is_empty());
     }
 
     #[test]
