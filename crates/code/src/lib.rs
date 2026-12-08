@@ -8,6 +8,7 @@
 mod bridges;
 pub mod deep;
 pub mod io_map;
+mod lookup_shape;
 pub mod radius;
 pub mod read;
 pub mod refactor;
@@ -1764,103 +1765,38 @@ fn lookup_conn(
     with_stale: bool,
 ) -> Result<Value> {
     let root: String = c.query_row("SELECT value FROM meta WHERE key='root'", [], |r| r.get(0))?;
-    let mut defs = c.prepare_cached(
-        "SELECT s.id, s.name, s.kind, s.signature, f.path, s.line, s.end_line, s.scip FROM symbols s JOIN files f ON f.id = s.file_id
+    let mut defs = c.prepare_cached(&format!(
+        "SELECT {} FROM symbols s JOIN files f ON f.id = s.file_id
          WHERE s.name = ?1 AND s.kind != 'module' ORDER BY f.path, s.line LIMIT 10",
-    )?;
-    let mut ref_count = c.prepare_cached("SELECT count(*) FROM refs WHERE symbol_id = ?1")?;
-    let edges = |sql: &str, id: i64| -> Result<Vec<Value>> {
-        let mut q = c.prepare_cached(sql)?;
-        let rows = q.query_map(params![id, limit as i64], |r| {
-            Ok(json!({"name": r.get::<_, String>(0)?, "kind": r.get::<_, String>(1)?, "path": r.get::<_, String>(2)?,
-                "lines": r.get::<_, String>(3)?.split(',').filter_map(|l| l.parse::<i64>().ok()).collect::<Vec<_>>()}))
-        })?;
-        Ok(rows.collect::<rusqlite::Result<_>>()?)
-    };
+        lookup_shape::DEF_COLUMNS
+    ))?;
     let mut paths = Vec::new();
     let mut found = Vec::new();
-    let rows = defs.query_map([name], |r| {
-        Ok((
-            r.get::<_, i64>(0)?,
-            r.get::<_, String>(1)?,
-            r.get::<_, String>(2)?,
-            r.get::<_, String>(3)?,
-            r.get::<_, String>(4)?,
-            r.get::<_, i64>(5)?,
-            r.get::<_, i64>(6)?,
-            r.get::<_, String>(7)?,
-        ))
-    })?;
-    for row in rows {
-        let (id, name, kind, signature, path, line, end, scip) = row?;
+    for def in defs.query_map([name], lookup_shape::Def::from_row)? {
+        let def = def?;
         if mode == LookupMode::Summary {
-            let references: i64 = ref_count.query_row([id], |r| r.get(0))?;
             found.push(json!({
-                "name": name,
-                "kind": kind,
-                "signature": signature,
-                "path": path,
-                "lines": [line, end],
-                "references": references,
+                "name": def.name,
+                "kind": def.kind,
+                "signature": def.signature,
+                "path": def.path,
+                "lines": [def.line, def.end],
+                "references": lookup_shape::ref_count(c, def.id)?,
             }));
             continue;
         }
-        // Callers: items whose body holds a reference to this one; the lines are the call sites, in the order the links were
-        // written (`rowid`: what a scan of the table gave, and what a covering `refs_symbol` would otherwise reorder by line).
-        let callers = edges(
-            "SELECT s.name, s.kind, f.path, group_concat(r.line ORDER BY r.rowid) FROM refs r JOIN symbols s ON s.id = r.caller_id
-             JOIN files f ON f.id = r.file_id WHERE r.symbol_id = ?1 AND r.caller_id != ?1
-             GROUP BY r.caller_id, r.file_id ORDER BY f.path LIMIT ?2",
-            id,
-        )?;
-        // Callees: what its body references, defined in this project; the lines are where it refers to them.
-        let callees = edges(
-            "SELECT s.name, s.kind, f.path, group_concat(r.line) FROM refs r JOIN symbols s ON s.id = r.symbol_id
-             JOIN files f ON f.id = s.file_id WHERE r.caller_id = ?1 AND r.symbol_id != ?1 AND s.kind != 'module'
-             GROUP BY r.symbol_id ORDER BY s.name LIMIT ?2",
-            id,
-        )?;
-        paths.push(path.clone());
+        let (callers, callees) = lookup_shape::symbol_edges(c, def.id, limit)?;
+        paths.push(def.path.clone());
         paths.extend(
             callers
                 .iter()
                 .filter_map(|v| v["path"].as_str().map(str::to_string)),
         );
-        if mode == LookupMode::Targeted {
-            let qualified = scip.splitn(5, ' ').nth(4).unwrap_or(&scip);
-            let preview_edges = |edges: &[Value], line_key: &str| {
-                edges
-                    .iter()
-                    .filter(|edge| edge["path"] != path)
-                    .chain(edges.iter().filter(|edge| edge["path"] == path))
-                    .take(2)
-                    .map(|edge| json!({"name": edge["name"], "path": edge["path"], (line_key): edge["lines"][0]}))
-                    .collect::<Vec<_>>()
-            };
-            let mut hit = json!({
-                "name": name, "qualified": qualified, "signature": signature,
-                "path": path, "lines": [line, end],
-                "callers": preview_edges(&callers, "line"),
-                "callees": preview_edges(&callees, "call_site_line"),
-            });
-            if callers.len() > 2 {
-                hit["more_callers"] = true.into();
-            }
-            if callees.len() > 2 {
-                hit["more_callees"] = true.into();
-            }
-            found.push(hit);
-            continue;
-        }
-        let references: i64 = ref_count.query_row([id], |r| r.get(0))?;
-        // Lower-tier guesses (graphs built with FOOTNOTE_CODE_GUESSES=1 only): listed apart, each with its rule.
-        let guessed = edges_rule(c, id, limit);
-        let mut one = json!({"name": name, "kind": kind, "signature": signature, "path": path, "lines": [line, end],
-            "references": references, "callers": callers, "callees": callees});
-        if !guessed.is_empty() {
-            one["guessed_callers"] = json!(guessed);
-        }
-        found.push(one);
+        found.push(if mode == LookupMode::Targeted {
+            lookup_shape::targeted_hit(&def, &callers, &callees)
+        } else {
+            lookup_shape::full_hit(c, &def, callers, callees, limit)?
+        });
     }
     let mut stale = Vec::new();
     if with_stale {
