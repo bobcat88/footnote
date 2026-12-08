@@ -758,6 +758,96 @@ fn ods_cell_has_nonempty_attr(e: &quick_xml::events::BytesStart<'_>) -> bool {
         .any(|attr| NON_EMPTY_ATTRS.contains(&attr.key.as_ref()))
 }
 
+type GridBounds = ((u64, u64), (u64, u64));
+
+/// Running state of one ODS sheet while its rows and cells stream past.
+#[derive(Default)]
+struct OdsSheetGrid {
+    row_cursor: u64,
+    row_repeats: u64,
+    col_cursor: u64,
+    pending_empty_cols: u64,
+    row_has_non_empty: bool,
+    pushed_cells: u64,
+    bounds: Option<GridBounds>,
+}
+
+impl OdsSheetGrid {
+    fn start_row(&mut self, repeats: u64) {
+        self.row_repeats = repeats;
+        self.col_cursor = 0;
+        self.pending_empty_cols = 0;
+        self.row_has_non_empty = false;
+    }
+
+    fn skip_empty_row(&mut self, repeats: u64) {
+        self.row_cursor = self.row_cursor.saturating_add(repeats);
+    }
+
+    /// Commits one cell (with its column repeat) to the current row.
+    fn finish_cell(&mut self, repeats: u64, non_empty: bool) -> Result<()> {
+        if repeats == 0 {
+            return Ok(());
+        }
+        if non_empty {
+            self.record_non_empty(repeats)?;
+        } else {
+            self.pending_empty_cols = self.pending_empty_cols.saturating_add(repeats);
+        }
+        self.col_cursor = self.col_cursor.saturating_add(repeats);
+        Ok(())
+    }
+
+    fn record_non_empty(&mut self, cell_repeats: u64) -> Result<()> {
+        if self.row_repeats == 0 || cell_repeats == 0 {
+            return Ok(());
+        }
+        self.row_has_non_empty = true;
+        if self.row_repeats > MAX_SHEET_CELLS {
+            bail!("ODS sheet row repeat exceeds {MAX_SHEET_CELLS} cells");
+        }
+        self.pushed_cells = self
+            .pushed_cells
+            .saturating_add(self.pending_empty_cols)
+            .saturating_add(cell_repeats);
+        self.pending_empty_cols = 0;
+        if self.pushed_cells > MAX_SHEET_CELLS {
+            bail!("ODS sheet exceeds {MAX_SHEET_CELLS} cells");
+        }
+        let r0 = self.row_cursor;
+        let r1 = self.row_cursor.saturating_add(self.row_repeats - 1);
+        let c0 = self.col_cursor;
+        let c1 = self.col_cursor.saturating_add(cell_repeats - 1);
+        let next = match self.bounds {
+            Some(((min_r, max_r), (min_c, max_c))) => (
+                (min_r.min(r0), max_r.max(r1)),
+                (min_c.min(c0), max_c.max(c1)),
+            ),
+            None => ((r0, r1), (c0, c1)),
+        };
+        self.bounds = Some(next);
+        let height = next.0.1.saturating_sub(next.0.0).saturating_add(1);
+        let width = next.1.1.saturating_sub(next.1.0).saturating_add(1);
+        if height.saturating_mul(width) > MAX_SHEET_CELLS {
+            bail!("ODS sheet bounding box exceeds {MAX_SHEET_CELLS} cells");
+        }
+        Ok(())
+    }
+
+    fn end_row(&mut self) -> Result<()> {
+        if self.row_has_non_empty && self.row_repeats > 1 {
+            // calamine clones non-empty rows for each repeat.
+            let extra_rows = self.row_repeats - 1;
+            let active_cols = self.col_cursor.saturating_sub(self.pending_empty_cols);
+            if extra_rows.saturating_mul(active_cols) > MAX_SHEET_CELLS {
+                bail!("ODS sheet repeated rows exceed {MAX_SHEET_CELLS} cells");
+            }
+        }
+        self.row_cursor = self.row_cursor.saturating_add(self.row_repeats);
+        Ok(())
+    }
+}
+
 fn ensure_ods_bounds(archive: &mut ZipArchive<Cursor<&[u8]>>) -> Result<()> {
     let Some(xml) = read_zip_entry(archive, "content.xml")? else {
         bail!("missing content.xml in .ods archive");
@@ -766,63 +856,11 @@ fn ensure_ods_bounds(archive: &mut ZipArchive<Cursor<&[u8]>>) -> Result<()> {
     reader.config_mut().trim_text(false);
 
     let mut table_count = 0usize;
-    let mut in_table = false;
+    // `Some` while inside a `<table:table>`.
+    let mut grid: Option<OdsSheetGrid> = None;
     let mut in_row = false;
-    let mut row_cursor: u64 = 0;
-    let mut row_repeats: u64 = 1;
-    let mut col_cursor: u64 = 0;
-    let mut pending_empty_cols: u64 = 0;
-    let mut row_has_non_empty = false;
-    let mut pushed_cells: u64 = 0;
-    type GridBounds = ((u64, u64), (u64, u64));
-    let mut bounds: Option<GridBounds> = None;
-
-    let mut in_cell = false;
-    let mut cell_repeats: u64 = 1;
-    let mut cell_non_empty = false;
-
-    let record_non_empty = |row_cursor: u64,
-                            row_repeats: u64,
-                            col_cursor: u64,
-                            cell_repeats: u64,
-                            pending_empty_cols: &mut u64,
-                            row_has_non_empty: &mut bool,
-                            pushed_cells: &mut u64,
-                            bounds: &mut Option<GridBounds>|
-     -> Result<()> {
-        if row_repeats == 0 || cell_repeats == 0 {
-            return Ok(());
-        }
-        *row_has_non_empty = true;
-        if row_repeats > MAX_SHEET_CELLS {
-            bail!("ODS sheet row repeat exceeds {MAX_SHEET_CELLS} cells");
-        }
-        *pushed_cells = pushed_cells
-            .saturating_add(*pending_empty_cols)
-            .saturating_add(cell_repeats);
-        *pending_empty_cols = 0;
-        if *pushed_cells > MAX_SHEET_CELLS {
-            bail!("ODS sheet exceeds {MAX_SHEET_CELLS} cells");
-        }
-        let r0 = row_cursor;
-        let r1 = row_cursor.saturating_add(row_repeats - 1);
-        let c0 = col_cursor;
-        let c1 = col_cursor.saturating_add(cell_repeats - 1);
-        let next = match *bounds {
-            Some(((min_r, max_r), (min_c, max_c))) => (
-                (min_r.min(r0), max_r.max(r1)),
-                (min_c.min(c0), max_c.max(c1)),
-            ),
-            None => ((r0, r1), (c0, c1)),
-        };
-        *bounds = Some(next);
-        let height = next.0.1.saturating_sub(next.0.0).saturating_add(1);
-        let width = next.1.1.saturating_sub(next.1.0).saturating_add(1);
-        if height.saturating_mul(width) > MAX_SHEET_CELLS {
-            bail!("ODS sheet bounding box exceeds {MAX_SHEET_CELLS} cells");
-        }
-        Ok(())
-    };
+    // Column repeat and non-empty flag of the open `<table:table-cell>`.
+    let mut cell: Option<(u64, bool)> = None;
 
     loop {
         match reader.read_event() {
@@ -831,102 +869,57 @@ fn ensure_ods_bounds(archive: &mut ZipArchive<Cursor<&[u8]>>) -> Result<()> {
                 let (Event::Start(e) | Event::Empty(e)) = ev else {
                     unreachable!("matched Start or Empty above");
                 };
-                match e.name().as_ref() {
-                    "table:table" => {
+                match (e.name().as_ref(), grid.as_mut()) {
+                    ("table:table", _) => {
                         table_count += 1;
                         if table_count > MAX_PAGES {
                             bail!("workbook exceeds {MAX_PAGES} sheets");
                         }
                         if is_start {
-                            in_table = true;
-                            row_cursor = 0;
-                            pushed_cells = 0;
-                            bounds = None;
+                            grid = Some(OdsSheetGrid::default());
                         }
                     }
-                    "table:table-row" if in_table => {
+                    ("table:table-row", Some(grid)) => {
                         let rep = ods_parse_repeat(&e, "table:number-rows-repeated")?;
                         if is_start {
                             in_row = true;
-                            row_repeats = rep;
-                            col_cursor = 0;
-                            pending_empty_cols = 0;
-                            row_has_non_empty = false;
+                            grid.start_row(rep);
                         } else {
-                            row_cursor = row_cursor.saturating_add(rep);
+                            grid.skip_empty_row(rep);
                         }
                     }
-                    "table:table-cell" | "table:covered-table-cell" if in_table && in_row => {
+                    ("table:table-cell" | "table:covered-table-cell", Some(grid)) if in_row => {
                         let rep = ods_parse_repeat(&e, "table:number-columns-repeated")?;
                         let non_empty = ods_cell_has_nonempty_attr(&e);
                         if is_start {
-                            in_cell = true;
-                            cell_repeats = rep;
-                            cell_non_empty = non_empty;
-                        } else if rep > 0 {
-                            if non_empty {
-                                record_non_empty(
-                                    row_cursor,
-                                    row_repeats,
-                                    col_cursor,
-                                    rep,
-                                    &mut pending_empty_cols,
-                                    &mut row_has_non_empty,
-                                    &mut pushed_cells,
-                                    &mut bounds,
-                                )?;
-                            } else {
-                                pending_empty_cols = pending_empty_cols.saturating_add(rep);
-                            }
-                            col_cursor = col_cursor.saturating_add(rep);
+                            cell = Some((rep, non_empty));
+                        } else {
+                            grid.finish_cell(rep, non_empty)?;
                         }
                     }
                     _ => {}
                 }
             }
-            Ok(Event::Text(e)) if in_cell && !cell_non_empty => {
+            Ok(Event::Text(e)) if matches!(cell, Some((_, false))) => {
                 if !e.as_ref().trim().is_empty() {
-                    cell_non_empty = true;
+                    cell = cell.map(|(rep, _)| (rep, true));
                 }
             }
-            Ok(Event::GeneralRef(_)) if in_cell => {
-                cell_non_empty = true;
+            Ok(Event::GeneralRef(_)) if cell.is_some() => {
+                cell = cell.map(|(rep, _)| (rep, true));
             }
-            Ok(Event::End(e)) => match e.name().as_ref() {
-                "table:table-cell" | "table:covered-table-cell" if in_cell => {
-                    in_cell = false;
-                    if cell_repeats > 0 {
-                        if cell_non_empty {
-                            record_non_empty(
-                                row_cursor,
-                                row_repeats,
-                                col_cursor,
-                                cell_repeats,
-                                &mut pending_empty_cols,
-                                &mut row_has_non_empty,
-                                &mut pushed_cells,
-                                &mut bounds,
-                            )?;
-                        } else {
-                            pending_empty_cols = pending_empty_cols.saturating_add(cell_repeats);
-                        }
-                        col_cursor = col_cursor.saturating_add(cell_repeats);
+            Ok(Event::End(e)) => match (e.name().as_ref(), grid.as_mut()) {
+                ("table:table-cell" | "table:covered-table-cell", Some(grid)) if cell.is_some() => {
+                    if let Some((rep, non_empty)) = cell.take() {
+                        grid.finish_cell(rep, non_empty)?;
                     }
                 }
-                "table:table-row" if in_row => {
+                ("table:table-row", Some(grid)) if in_row => {
                     in_row = false;
-                    if row_has_non_empty && row_repeats > 1 {
-                        // calamine clones non-empty rows for each repeat.
-                        let extra_rows = row_repeats - 1;
-                        let active_cols = col_cursor.saturating_sub(pending_empty_cols);
-                        if extra_rows.saturating_mul(active_cols) > MAX_SHEET_CELLS {
-                            bail!("ODS sheet repeated rows exceed {MAX_SHEET_CELLS} cells");
-                        }
-                    }
-                    row_cursor = row_cursor.saturating_add(row_repeats);
+                    grid.end_row()?;
                 }
-                "table:table" if in_table => {
-                    in_table = false;
+                ("table:table", Some(_)) => {
+                    grid = None;
                 }
                 _ => {}
             },
@@ -2705,6 +2698,76 @@ mod tests {
         let bytes = build_ods_from_content_xml(xml);
         let ex = extract_office(&bytes, "ods").unwrap();
         assert!(ex.pages[0].text.contains("ok"));
+    }
+
+    fn grid_err(result: Result<()>) -> String {
+        result.unwrap_err().to_string()
+    }
+
+    #[test]
+    fn ods_grid_rejects_row_repeat_over_cap() {
+        let mut grid = OdsSheetGrid::default();
+        grid.start_row(MAX_SHEET_CELLS + 1);
+        let err = grid_err(grid.finish_cell(1, true));
+        assert!(err.contains("row repeat exceeds"), "{err}");
+    }
+
+    #[test]
+    fn ods_grid_counts_flushed_empty_cols_toward_pushed_cells() {
+        let mut grid = OdsSheetGrid::default();
+        grid.start_row(1);
+        grid.finish_cell(MAX_SHEET_CELLS, false).unwrap();
+        assert_eq!(grid.pushed_cells, 0);
+        let err = grid_err(grid.finish_cell(1, true));
+        assert!(err.contains("ODS sheet exceeds"), "{err}");
+    }
+
+    #[test]
+    fn ods_grid_rejects_bounding_box_over_cap() {
+        let mut grid = OdsSheetGrid::default();
+        grid.start_row(1);
+        grid.finish_cell(1, true).unwrap();
+        grid.end_row().unwrap();
+        grid.skip_empty_row(MAX_SHEET_CELLS);
+        grid.start_row(1);
+        let err = grid_err(grid.finish_cell(1, true));
+        assert!(err.contains("bounding box exceeds"), "{err}");
+    }
+
+    #[test]
+    fn ods_grid_repeated_rows_cap_counts_leading_but_not_trailing_empty_cols() {
+        let mut grid = OdsSheetGrid::default();
+        grid.start_row(3);
+        grid.finish_cell(1, true).unwrap();
+        grid.finish_cell(MAX_SHEET_CELLS, false).unwrap();
+        grid.end_row().unwrap();
+        assert_eq!(grid.row_cursor, 3);
+
+        let mut grid = OdsSheetGrid::default();
+        grid.start_row(3);
+        grid.finish_cell(MAX_SHEET_CELLS / 2, false).unwrap();
+        grid.finish_cell(1, true).unwrap();
+        grid.finish_cell(10, false).unwrap();
+        let err = grid_err(grid.end_row());
+        assert!(err.contains("repeated rows exceed"), "{err}");
+    }
+
+    #[test]
+    fn ods_grid_ignores_zero_repeat_cells_and_rows() {
+        let mut grid = OdsSheetGrid::default();
+        grid.start_row(1);
+        grid.finish_cell(0, true).unwrap();
+        assert_eq!(grid.col_cursor, 0);
+        assert!(grid.bounds.is_none());
+        grid.end_row().unwrap();
+
+        grid.start_row(0);
+        grid.finish_cell(5, true).unwrap();
+        assert_eq!(grid.col_cursor, 5);
+        assert!(!grid.row_has_non_empty);
+        assert!(grid.bounds.is_none());
+        grid.end_row().unwrap();
+        assert_eq!(grid.row_cursor, 1);
     }
 
     #[test]
