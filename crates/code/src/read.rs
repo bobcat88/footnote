@@ -1065,91 +1065,12 @@ pub fn lookup_with_stats_in(
     target: &str,
     opts: ReadOptions,
 ) -> Result<(Value, GraphReadStats)> {
-    let parsed = parse_symbol_query(target);
     let guard = LazyCell::new(|| GuardCtx::new(root));
-    let (name, qualifier, file_filter) = match parsed {
-        ReadTarget::Symbol {
-            name,
-            qualifier,
-            file_filter,
-        } => (name, qualifier, file_filter),
-        _ => (target.trim().to_string(), None, None),
-    };
-
     let graph_root: String =
         c.query_row("SELECT value FROM meta WHERE key='root'", [], |r| r.get(0))?;
     let limit = opts.limit.max(1);
     let targeted = opts.body == BodyMode::Preview;
-
-    type DefRow = (i64, String, String, String, String, i64, i64, String);
-    let raw_rows: Vec<DefRow> = if let Some(ref fpath) = file_filter {
-        let mut defs = c.prepare(
-            "SELECT s.id, s.name, s.kind, s.signature, f.path, s.line, s.end_line, s.scip
-             FROM symbols s JOIN files f ON f.id = s.file_id
-             WHERE s.name = ?1 AND f.path = ?2 AND s.kind != 'module'
-             ORDER BY s.line LIMIT 10",
-        )?;
-        let rows = defs.query_map(params![&name, fpath], |r| {
-            Ok((
-                r.get(0)?,
-                r.get(1)?,
-                r.get(2)?,
-                r.get(3)?,
-                r.get(4)?,
-                r.get(5)?,
-                r.get(6)?,
-                r.get(7)?,
-            ))
-        })?;
-        rows.collect::<rusqlite::Result<_>>()?
-    } else {
-        let row_cap: i64 = if qualifier.is_some() { 100 } else { 10 };
-        let mut defs = c.prepare(
-            "SELECT s.id, s.name, s.kind, s.signature, f.path, s.line, s.end_line, s.scip
-             FROM symbols s JOIN files f ON f.id = s.file_id
-             WHERE s.name = ?1 AND s.kind != 'module'
-             ORDER BY f.path, s.line LIMIT ?2",
-        )?;
-        let rows = defs.query_map(params![&name, row_cap], |r| {
-            Ok((
-                r.get(0)?,
-                r.get(1)?,
-                r.get(2)?,
-                r.get(3)?,
-                r.get(4)?,
-                r.get(5)?,
-                r.get(6)?,
-                r.get(7)?,
-            ))
-        })?;
-        rows.collect::<rusqlite::Result<_>>()?
-    };
-
-    let matched_rows: Vec<DefRow> = raw_rows
-        .into_iter()
-        .filter(|(_, _, _, sig, path, _, _, scip)| {
-            qualifier
-                .as_deref()
-                .is_none_or(|q| qualifier_matches(q, path, sig, scip))
-        })
-        .take(10)
-        .collect();
-
-    let edges = |sql: &str, id: i64| -> Result<Vec<Value>> {
-        let mut q = c.prepare(sql)?;
-        let rows = q.query_map(params![id, limit as i64], |r| {
-            Ok(json!({
-                "name": r.get::<_, String>(0)?,
-                "kind": r.get::<_, String>(1)?,
-                "path": r.get::<_, String>(2)?,
-                "lines": r.get::<_, String>(3)?
-                    .split(',')
-                    .filter_map(|l| l.parse::<i64>().ok())
-                    .collect::<Vec<_>>(),
-            }))
-        })?;
-        Ok(rows.collect::<rusqlite::Result<_>>()?)
-    };
+    let matched_rows = matching_defs(c, target)?;
 
     // Cache guarded file reads per unique relative path so multi-symbol responses read each file once.
     let mut file_cache: BTreeMap<String, std::result::Result<GuardedFile, GuardReason>> =
@@ -1160,55 +1081,22 @@ pub fn lookup_with_stats_in(
 
     // First pass: gather graph edges and populate guarded file cache for definition files.
     let mut entries = Vec::with_capacity(matched_rows.len());
-    for (id, sym_name, kind, signature, path, line, end, scip) in matched_rows {
-        let callers = edges(
-            "SELECT s.name, s.kind, f.path, group_concat(r.line ORDER BY r.rowid)
-             FROM refs r JOIN symbols s ON s.id = r.caller_id
-             JOIN files f ON f.id = r.file_id
-             WHERE r.symbol_id = ?1 AND r.caller_id != ?1
-             GROUP BY r.caller_id, r.file_id ORDER BY f.path LIMIT ?2",
-            id,
-        )?;
-        let callees = edges(
-            "SELECT s.name, s.kind, f.path, group_concat(r.line)
-             FROM refs r JOIN symbols s ON s.id = r.symbol_id
-             JOIN files f ON f.id = s.file_id
-             WHERE r.caller_id = ?1 AND r.symbol_id != ?1 AND s.kind != 'module'
-             GROUP BY r.symbol_id ORDER BY s.name LIMIT ?2",
-            id,
-        )?;
-        def_paths.insert(path.clone());
-        all_paths.insert(path.clone());
+    for def in matched_rows {
+        let (callers, callees) = crate::lookup_shape::symbol_edges(c, def.id, limit)?;
+        def_paths.insert(def.path.clone());
+        all_paths.insert(def.path.clone());
         for caller in &callers {
             if let Some(cp) = caller["path"].as_str() {
                 all_paths.insert(cp.to_string());
             }
         }
-        if opts.body != BodyMode::None && !file_cache.contains_key(&path) {
-            file_cache.insert(path.clone(), guard.read(&path));
+        if opts.body != BodyMode::None && !file_cache.contains_key(&def.path) {
+            file_cache.insert(def.path.clone(), guard.read(&def.path));
         }
-        entries.push((
-            id, sym_name, kind, signature, path, line, end, scip, callers, callees,
-        ));
+        entries.push((def, callers, callees));
     }
 
-    // Compute stale files using guarded reads (reusing cached SHA-256 where already read).
-    let mut stale = Vec::new();
-    for p in &all_paths {
-        let indexed: Option<String> = c
-            .query_row("SELECT sha256 FROM files WHERE path = ?1", [p], |r| {
-                r.get(0)
-            })
-            .optional()?;
-        let live_sha = if let Some(cached) = file_cache.get(p) {
-            cached.as_ref().ok().map(|f| f.sha256.clone())
-        } else {
-            guard.read(p).ok().map(|f| f.sha256)
-        };
-        if indexed != live_sha {
-            stale.push(p.clone());
-        }
-    }
+    let stale = stale_paths(c, &all_paths, &file_cache, &guard)?;
     let stale_set: BTreeSet<&str> = stale.iter().map(String::as_str).collect();
     let attach_callers = match opts.caller_snippets {
         Some(v) => v,
@@ -1216,109 +1104,22 @@ pub fn lookup_with_stats_in(
     };
     let mut remaining_caller_bytes = opts.max_caller_snippet_bytes;
 
-    for (id, sym_name, kind, signature, path, line, end, scip, callers, callees) in entries {
+    for (def, callers, callees) in entries {
         let mut hit = if targeted {
-            let qualified = scip.splitn(5, ' ').nth(4).unwrap_or(&scip);
-            let preview_edges = |edges: &[Value], line_key: &str| {
-                edges
-                    .iter()
-                    .filter(|edge| edge["path"] != path)
-                    .chain(edges.iter().filter(|edge| edge["path"] == path))
-                    .take(2)
-                    .map(|edge| {
-                        json!({
-                            "name": edge["name"],
-                            "path": edge["path"],
-                            (line_key): edge["lines"][0],
-                        })
-                    })
-                    .collect::<Vec<_>>()
-            };
-            let mut h = json!({
-                "name": sym_name,
-                "qualified": qualified,
-                "signature": signature,
-                "path": path,
-                "lines": [line, end],
-                "callers": preview_edges(&callers, "line"),
-                "callees": preview_edges(&callees, "call_site_line"),
-            });
-            if callers.len() > 2 {
-                h["more_callers"] = true.into();
-            }
-            if callees.len() > 2 {
-                h["more_callees"] = true.into();
-            }
-            h
+            crate::lookup_shape::targeted_hit(&def, &callers, &callees)
         } else {
-            let references: i64 = c.query_row(
-                "SELECT count(*) FROM refs WHERE symbol_id = ?1",
-                [id],
-                |r| r.get(0),
-            )?;
-            let guessed = crate::edges_rule(c, id, limit);
-            let mut h = json!({
-                "name": sym_name,
-                "kind": kind,
-                "signature": signature,
-                "path": path,
-                "lines": [line, end],
-                "references": references,
-                "callers": callers,
-                "callees": callees,
-            });
-            if !guessed.is_empty() {
-                h["guessed_callers"] = json!(guessed);
-            }
-            h
+            crate::lookup_shape::full_hit(c, &def, callers, callees, limit)?
         };
-
-        if opts.body != BodyMode::None && line > 0 && end >= line {
-            let skip_stale_preview = targeted && stale_set.contains(path.as_str());
+        if opts.body != BodyMode::None && def.line > 0 && def.end >= def.line {
+            let skip_stale_preview = targeted && stale_set.contains(def.path.as_str());
             if !skip_stale_preview {
-                match file_cache.get(&path) {
-                    Some(Ok(file)) => {
-                        let max_lines = if targeted {
-                            PREVIEW_MAX_LINES
-                        } else {
-                            opts.max_body_lines
-                        };
-                        let sliced = slice_guarded_text(
-                            &file.text,
-                            line as usize,
-                            end as usize,
-                            max_lines,
-                            opts.max_body_bytes,
-                        );
-                        if targeted {
-                            hit["preview"] = json!(
-                                sliced
-                                    .text
-                                    .chars()
-                                    .take(PREVIEW_MAX_CHARS)
-                                    .collect::<String>()
-                            );
-                        } else {
-                            hit["body"] = json!(sliced.text);
-                            if let Some(cut) = sliced.cut_at_lines {
-                                hit["body_cut_at"] = json!(cut);
-                            }
-                            if sliced.truncated_bytes {
-                                hit["body_truncated_bytes"] = json!(true);
-                            }
-                        }
-                    }
-                    Some(Err(reason)) => {
-                        hit["body_error"] = json!(reason.code());
-                    }
-                    None => {}
-                }
+                attach_body(&mut hit, file_cache.get(&def.path), &def, targeted, opts);
             }
         }
         if attach_callers && opts.max_caller_snippets > 0 && remaining_caller_bytes > 0 {
             attach_caller_snippets(
                 &mut hit,
-                &path,
+                &def.path,
                 &guard,
                 &stale_set,
                 &mut file_cache,
@@ -1364,6 +1165,121 @@ pub fn lookup_with_stats_in(
         fallback: symbols_returned == 0,
     };
     Ok((payload, stats))
+}
+
+/// Definitions matching `target` (`name`, `qualifier::name` or `path::name`), at most ten.
+fn matching_defs(c: &Connection, target: &str) -> Result<Vec<crate::lookup_shape::Def>> {
+    use crate::lookup_shape::{DEF_COLUMNS, Def};
+    let (name, qualifier, file_filter) = match parse_symbol_query(target) {
+        ReadTarget::Symbol {
+            name,
+            qualifier,
+            file_filter,
+        } => (name, qualifier, file_filter),
+        _ => (target.trim().to_string(), None, None),
+    };
+    let raw_rows: Vec<Def> = if let Some(ref fpath) = file_filter {
+        let mut defs = c.prepare_cached(&format!(
+            "SELECT {DEF_COLUMNS}
+             FROM symbols s JOIN files f ON f.id = s.file_id
+             WHERE s.name = ?1 AND f.path = ?2 AND s.kind != 'module'
+             ORDER BY s.line LIMIT 10"
+        ))?;
+        let rows = defs.query_map(params![&name, fpath], Def::from_row)?;
+        rows.collect::<rusqlite::Result<_>>()?
+    } else {
+        let row_cap: i64 = if qualifier.is_some() { 100 } else { 10 };
+        let mut defs = c.prepare_cached(&format!(
+            "SELECT {DEF_COLUMNS}
+             FROM symbols s JOIN files f ON f.id = s.file_id
+             WHERE s.name = ?1 AND s.kind != 'module'
+             ORDER BY f.path, s.line LIMIT ?2"
+        ))?;
+        let rows = defs.query_map(params![&name, row_cap], Def::from_row)?;
+        rows.collect::<rusqlite::Result<_>>()?
+    };
+    Ok(raw_rows
+        .into_iter()
+        .filter(|d| {
+            qualifier
+                .as_deref()
+                .is_none_or(|q| qualifier_matches(q, &d.path, &d.signature, &d.scip))
+        })
+        .take(10)
+        .collect())
+}
+
+/// Answer files changed since indexing, using guarded reads (reusing cached SHA-256 where already read).
+fn stale_paths(
+    c: &Connection,
+    all_paths: &BTreeSet<String>,
+    file_cache: &BTreeMap<String, std::result::Result<GuardedFile, GuardReason>>,
+    guard: &GuardCtx,
+) -> Result<Vec<String>> {
+    let mut stale = Vec::new();
+    for p in all_paths {
+        let indexed: Option<String> = c
+            .query_row("SELECT sha256 FROM files WHERE path = ?1", [p], |r| {
+                r.get(0)
+            })
+            .optional()?;
+        let live_sha = if let Some(cached) = file_cache.get(p) {
+            cached.as_ref().ok().map(|f| f.sha256.clone())
+        } else {
+            guard.read(p).ok().map(|f| f.sha256)
+        };
+        if indexed != live_sha {
+            stale.push(p.clone());
+        }
+    }
+    Ok(stale)
+}
+
+/// Attaches the guarded body (or, when `targeted`, a short preview) of `def` to `hit`, or the guard's refusal.
+fn attach_body(
+    hit: &mut Value,
+    cached: Option<&std::result::Result<GuardedFile, GuardReason>>,
+    def: &crate::lookup_shape::Def,
+    targeted: bool,
+    opts: ReadOptions,
+) {
+    match cached {
+        Some(Ok(file)) => {
+            let max_lines = if targeted {
+                PREVIEW_MAX_LINES
+            } else {
+                opts.max_body_lines
+            };
+            let sliced = slice_guarded_text(
+                &file.text,
+                def.line as usize,
+                def.end as usize,
+                max_lines,
+                opts.max_body_bytes,
+            );
+            if targeted {
+                hit["preview"] = json!(
+                    sliced
+                        .text
+                        .chars()
+                        .take(PREVIEW_MAX_CHARS)
+                        .collect::<String>()
+                );
+            } else {
+                hit["body"] = json!(sliced.text);
+                if let Some(cut) = sliced.cut_at_lines {
+                    hit["body_cut_at"] = json!(cut);
+                }
+                if sliced.truncated_bytes {
+                    hit["body_truncated_bytes"] = json!(true);
+                }
+            }
+        }
+        Some(Err(reason)) => {
+            hit["body_error"] = json!(reason.code());
+        }
+        None => {}
+    }
 }
 
 /// Lookup one or more definitions matching `target`, opening a fresh read-only graph connection.
