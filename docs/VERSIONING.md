@@ -75,13 +75,44 @@ bash scripts/publish_wiki.sh vX.Y.Z             # commits and pushes it (never f
 Run it on the release commit, before its tag is pushed (it builds from that checkout's `docs/wiki/`). The first publication to an empty wiki may need its `home` page created once in the web
 UI. If `wiki:verify` fails with "differs from the build", publish the wiki, then retry that job.
 
+### Release signatures (#560)
+
+`footnote update --download` and `footnote gpu enable` refuse the Windows installer or `ggml-vulkan.dll` unless the release
+also publishes `<file>.sig`, a detached Ed25519 signature by a key whose public half is compiled into `footnote.exe`
+(`PINNED_RELEASE_KEYS` in `src/signing.rs`). The `.sha256` beside each file only catches a broken download: whoever can edit
+a release can replace a file and its checksum together, but cannot sign without the private key. The signature covers the
+file name, the version and the SHA-256, so a signature cannot be moved to another file or another release. Every address
+in the release (the API, the file, its `.sha256` and `.sig`) must be HTTPS, and is checked before any request.
+
+The tag's `sign:release` job signs both files with `scripts/sign_release.py` (OpenSSL) and checks its own output against the
+pinned public key; `publish` fails if either `.sig` is missing and uploads them with the other files. The private key is
+`RELEASE_SIGNING_KEY`, a CI/CD variable that is **protected**, **masked**, and scoped to the environment `release`: only the
+`sign:release` job of a protected `vX.Y.Z` tag can read it, never a merge request job and never the jobs that build
+third-party code. Its value is the hex of the Ed25519 PKCS#8 DER private key (48-byte v1 or 85-byte v2). The maintainer keeps
+the offline copy; it is never in the repository, in a test, or in a log.
+
+To check a release's signatures by hand:
+
+```bash
+python3 scripts/sign_release.py --verify --pubkey 4a08bd33adfabb61a2965677d0bf6fdd1ad6419a1643683b79acd028800d4e41 \
+  --version X.Y.Z --file Footnote-Setup-X.Y.Z-x64.exe --file ggml-vulkan.dll
+```
+
+**Rotating the key.** Generate a new key offline, add its public key (64 hex) to `PINNED_RELEASE_KEYS`, and ship a release
+still signed with the old key: installs then trust both. Afterwards replace `RELEASE_SIGNING_KEY` with the new key and
+update `RELEASE_PUBLIC_KEY` in the `sign:release` job; drop the old public key once no supported install needs it.
+
+**A leaked key.** Add its key id (the first 8 bytes of the SHA-256 of the raw public key, in hex; `1e95948987e88ef7` for the
+current key) to `REVOKED_RELEASE_KEY_IDS`, pin a new key, and release. Installs that already have that release refuse
+anything signed by the leaked key; older installs still trust it, so also rotate `RELEASE_SIGNING_KEY` at once.
+
 ### The GitHub mirror's releases
 
 GitHub (`bobcat88/footnote`) is a read-only mirror of this project, and every release also appears there, for visibility
 (#359). The tag's pipeline runs `github:release` after `publish`: it creates the GitHub release as a draft with the notes
 and a line saying work happens on GitLab (or finds the draft an interrupted run left, in the release list, because
-`releases/tags/<tag>` does not return drafts), uploads the Windows installer and its `.sha256`, reads the release back and
-checks both files are listed, and only then publishes it as the latest release (`draft: false, make_latest: "true"`); it
+`releases/tags/<tag>` does not return drafts), uploads the Windows installer with its `.sha256` and `.sig`, reads the release back and
+checks all three files are listed, and only then publishes it as the latest release (`draft: false, make_latest: "true"`); it
 fails unless GitHub then reports that tag as the latest release. Publishing last matters: `releases/latest` names a release
 as soon as it is public, and an old install reading it must find the installer there (#362). It is allowed to fail, so a GitHub outage never fails a release; retry the job. It needs
 `GITHUB_RELEASE_TOKEN` for the `github` environment (see the header of `.gitlab-ci.yml`); the token expires on 2027-11-29,

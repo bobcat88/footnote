@@ -68,6 +68,7 @@ mod agent_skills;
 #[cfg_attr(not(windows), allow(dead_code))]
 mod procs;
 // Written by the Memory hook, read by `footnote skills stats` (Library).
+mod signing;
 #[cfg_attr(not(all(feature = "memory", feature = "library")), allow(dead_code))]
 mod skill_outcomes;
 #[cfg(feature = "library")]

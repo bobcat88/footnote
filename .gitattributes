@@ -7,3 +7,6 @@
 /tests/fixtures/lean-search/** text eol=lf
 # Frozen benchmark datasets: exact byte length and SHA-256 are pinned across platforms (#81).
 /bench/datasets/** text eol=lf
+
+# Release signature test vector: the signed bytes are LF-terminated (#560).
+/scripts/testdata/** -text

@@ -89,7 +89,7 @@ workspace = true
 [features]
 # Products (ADR 0001): a build can leave out a product it does not need. Default: all three free products.
 default = ["library", "memory", "code"]
-library = ["dep:footnote-library", "dep:url"]
+library = ["dep:footnote-library"]
 memory = ["dep:footnote-memory"]
 # Experimental database primitive only; no automatic migration or key management.
 encryption = ["memory", "footnote-memory/encryption", "dep:zeroize"]
@@ -126,7 +126,7 @@ ureq.workspace = true
 ring.workspace = true
 regex.workspace = true
 memchr.workspace = true
-url = { workspace = true, optional = true }
+url.workspace = true
 walkdir.workspace = true
 ignore.workspace = true
 grep-searcher.workspace = true
