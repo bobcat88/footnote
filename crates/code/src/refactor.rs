@@ -470,14 +470,73 @@ impl CodeLang {
     }
 }
 
-fn parse_tree(lang: CodeLang, text: &str) -> Result<Tree> {
+/// Deepest AST the planner accepts. `walk_rename_ast`, `collect_pattern_idents`, the Rust `use`/path
+/// helpers and their siblings recurse once per tree level, so a hostile file nested millions of
+/// levels deep would overflow the thread stack and abort the process. Real source stays far below.
+const MAX_AST_DEPTH: usize = 512;
+
+/// A source file nests deeper than [`MAX_AST_DEPTH`]; `plan_refactor` turns it into a
+/// `parse_depth_exceeded` conflict.
+#[derive(Debug)]
+struct ParseDepthExceeded {
+    path: String,
+}
+
+impl std::fmt::Display for ParseDepthExceeded {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "`{}` nests deeper than {MAX_AST_DEPTH} syntax levels; refactor planning skipped it",
+            self.path
+        )
+    }
+}
+
+impl std::error::Error for ParseDepthExceeded {}
+
+impl ParseDepthExceeded {
+    fn conflict(&self) -> RefactorConflict {
+        RefactorConflict::at("parse_depth_exceeded", &self.path, None, self.to_string())
+    }
+}
+
+/// Parse `text` and refuse trees deeper than [`MAX_AST_DEPTH`] before any recursive walk sees them.
+fn parse_tree(lang: CodeLang, path: &str, text: &str) -> Result<Tree> {
     let mut parser = Parser::new();
     parser
         .set_language(&lang.ts_language())
         .context("failed to configure tree-sitter language")?;
-    parser
+    let tree = parser
         .parse(text, None)
-        .context("tree-sitter failed to parse source file")
+        .context("tree-sitter failed to parse source file")?;
+    if ast_depth_exceeds(tree.root_node(), MAX_AST_DEPTH) {
+        return Err(ParseDepthExceeded {
+            path: path.to_string(),
+        }
+        .into());
+    }
+    Ok(tree)
+}
+
+/// Iterative (heap-free, stack-safe) check that no node sits more than `limit` levels below `root`.
+fn ast_depth_exceeds(root: Node<'_>, limit: usize) -> bool {
+    let mut cursor = root.walk();
+    let mut depth = 0usize;
+    loop {
+        if cursor.goto_first_child() {
+            depth += 1;
+            if depth > limit {
+                return true;
+            }
+            continue;
+        }
+        while !cursor.goto_next_sibling() {
+            if !cursor.goto_parent() {
+                return false;
+            }
+            depth -= 1;
+        }
+    }
 }
 
 fn validate_identifier(lang: CodeLang, ident: &str) -> std::result::Result<(), &'static str> {
@@ -1088,11 +1147,21 @@ pub fn plan_refactor(
 ) -> Result<RefactorPlan> {
     let (root_str, canon_root) = check_root(root)?;
     let graph = load_graph(db, root)?;
-    match kind {
+    let plan = match kind {
         RefactorKind::Rename => plan_rename(root, &root_str, &canon_root, &graph, target, to),
         RefactorKind::Move => plan_move(root, &root_str, &canon_root, &graph, target, to),
         RefactorKind::Dissolve => plan_dissolve(root, &root_str, &canon_root, &graph, target, to),
-    }
+    };
+    plan.or_else(|e| match e.downcast_ref::<ParseDepthExceeded>() {
+        Some(deep) => Ok(blocked_plan(
+            kind,
+            root_str,
+            target,
+            to,
+            vec![deep.conflict()],
+        )),
+        None => Err(e),
+    })
 }
 
 // ---------------------------------------------------------------------------
@@ -1252,7 +1321,7 @@ fn plan_rename(
             ));
         }
     };
-    let def_tree = parse_tree(def_lang, &def_live.guarded.text)?;
+    let def_tree = parse_tree(def_lang, &def_live.guarded.rel_path, &def_live.guarded.text)?;
 
     // Inspect definition AST node to determine whether it is a member and its export/visibility state.
     let def_info = inspect_definition_ast(def_lang, def_tree.root_node(), &def_live.bytes, def);
@@ -1300,7 +1369,7 @@ fn plan_rename(
             continue;
         }
         let (live, tree) = if path == def.path {
-            let tree = parse_tree(lang, &def_live.guarded.text)?;
+            let tree = parse_tree(lang, &def_live.guarded.rel_path, &def_live.guarded.text)?;
             let lf = LiveFile {
                 guarded: def_live.guarded.clone(),
                 bytes: def_live.bytes.clone(),
@@ -1320,7 +1389,7 @@ fn plan_rename(
             if !lf.guarded.text.contains(&def.name) && !ref_lines_by_file.contains_key(&path) {
                 continue;
             }
-            let tree = parse_tree(lang, &lf.guarded.text)?;
+            let tree = parse_tree(lang, &lf.guarded.rel_path, &lf.guarded.text)?;
             (lf, tree)
         };
 
@@ -3372,7 +3441,7 @@ fn plan_move(
         &to_norm,
         old_mod.as_ref(),
         new_mod.as_ref(),
-    );
+    )?;
 
     let mut edits_by_file: BTreeMap<String, Vec<TextEdit>> = BTreeMap::new();
     let mut shas: HashMap<String, String> = HashMap::new();
@@ -3567,8 +3636,8 @@ fn plan_dissolve(
             ));
         }
     };
-    let from_tree = parse_tree(lang, &from_live.guarded.text)?;
-    let to_tree = parse_tree(lang, &to_live.guarded.text)?;
+    let from_tree = parse_tree(lang, &from_live.guarded.rel_path, &from_live.guarded.text)?;
+    let to_tree = parse_tree(lang, &to_live.guarded.rel_path, &to_live.guarded.text)?;
 
     if lang == CodeLang::Rust && has_rust_child_modules(&from_norm, &graph.files) {
         conflicts.push(RefactorConflict::at(
@@ -3648,7 +3717,7 @@ fn plan_dissolve(
             let Ok(plive) = read_live_file(root, &parent_file) else {
                 continue;
             };
-            let ptree = parse_tree(CodeLang::Rust, &plive.guarded.text)?;
+            let ptree = parse_tree(CodeLang::Rust, &plive.guarded.rel_path, &plive.guarded.text)?;
             let old_name = om.segments.last().map(String::as_str).unwrap_or("");
             if let Some(RustModDecl { span, attrs, .. }) =
                 find_rust_mod_decl(ptree.root_node(), &plive.bytes, old_name)
@@ -3865,7 +3934,11 @@ fn check_rust_cross_boundary_visibility(
     }
 
     // 1. Check `pub(super)` or private items inside `from_live` referenced by other files.
-    let tree = parse_tree(CodeLang::Rust, &from_live.guarded.text)?;
+    let tree = parse_tree(
+        CodeLang::Rust,
+        &from_live.guarded.rel_path,
+        &from_live.guarded.text,
+    )?;
     let mut pub_super_items: Vec<(String, usize)> = Vec::new();
     let mut private_items: Vec<(String, usize)> = Vec::new();
     let mut cur = tree.root_node().walk();
@@ -3933,7 +4006,8 @@ fn check_rust_cross_boundary_visibility(
             for (item, line) in &pub_super_items {
                 if olive.guarded.text.contains(item) {
                     // Verify AST actually references it via `use` or path.
-                    let otree = parse_tree(CodeLang::Rust, &olive.guarded.text)?;
+                    let otree =
+                        parse_tree(CodeLang::Rust, &olive.guarded.rel_path, &olive.guarded.text)?;
                     if rust_file_mentions_item_from_mod(
                         otree.root_node(),
                         &olive.bytes,
@@ -3961,7 +4035,7 @@ fn check_rust_cross_boundary_visibility(
         let Ok(plive) = read_live_file(root, &parent_file) else {
             continue;
         };
-        let ptree = parse_tree(CodeLang::Rust, &plive.guarded.text)?;
+        let ptree = parse_tree(CodeLang::Rust, &plive.guarded.rel_path, &plive.guarded.text)?;
         let parent_private_or_super =
             collect_rust_non_public_items(ptree.root_node(), &plive.bytes);
         let mut stack = vec![tree.root_node()];
@@ -4111,8 +4185,14 @@ fn check_import_cycle_after_rewrite(
         let Ok(live) = read_live_file(root, f) else {
             continue;
         };
-        let Ok(tree) = parse_tree(lang, &live.guarded.text) else {
-            continue;
+        let tree = match parse_tree(lang, &live.guarded.rel_path, &live.guarded.text) {
+            Ok(tree) => tree,
+            Err(e) => {
+                if let Some(deep) = e.downcast_ref::<ParseDepthExceeded>() {
+                    conflicts.push(deep.conflict());
+                }
+                continue;
+            }
         };
         let src = remap(f.clone());
         let file_mod = rust_module_path(crates, f);
@@ -4344,7 +4424,7 @@ fn plan_rust_mod_updates_on_move(
             let Ok(plive) = read_live_file(root, &pf) else {
                 continue;
             };
-            let ptree = parse_tree(CodeLang::Rust, &plive.guarded.text)?;
+            let ptree = parse_tree(CodeLang::Rust, &plive.guarded.rel_path, &plive.guarded.text)?;
             if let Some(((sb, eb, line), _vis)) =
                 find_rust_mod_name_span(ptree.root_node(), &plive.bytes, old_name)
             {
@@ -4376,7 +4456,7 @@ fn plan_rust_mod_updates_on_move(
             let Ok(plive) = read_live_file(root, pf) else {
                 continue;
             };
-            let ptree = parse_tree(CodeLang::Rust, &plive.guarded.text)?;
+            let ptree = parse_tree(CodeLang::Rust, &plive.guarded.rel_path, &plive.guarded.text)?;
             if let Some(((sb, eb, line), vis)) =
                 find_rust_mod_name_span(ptree.root_node(), &plive.bytes, old_name)
             {
@@ -4407,7 +4487,7 @@ fn plan_rust_mod_updates_on_move(
         let Ok(plive) = read_live_file(root, &pf) else {
             continue;
         };
-        let ptree = parse_tree(CodeLang::Rust, &plive.guarded.text)?;
+        let ptree = parse_tree(CodeLang::Rust, &plive.guarded.rel_path, &plive.guarded.text)?;
         if let Some(RustModDecl { span, vis, attrs }) =
             find_rust_mod_decl(ptree.root_node(), &plive.bytes, old_name)
         {
@@ -4448,7 +4528,7 @@ fn plan_rust_mod_updates_on_move(
             ));
             return Ok(());
         };
-        let ntree = parse_tree(CodeLang::Rust, &nlive.guarded.text)?;
+        let ntree = parse_tree(CodeLang::Rust, &nlive.guarded.rel_path, &nlive.guarded.text)?;
         if find_rust_mod_decl(ntree.root_node(), &nlive.bytes, new_name).is_none() {
             let eol = if nlive.guarded.text.contains("\r\n") {
                 "\r\n"
@@ -4638,12 +4718,14 @@ fn rewrite_moved_file_contents(
     to_norm: &str,
     old_mod: Option<&RustModPath>,
     new_mod: Option<&RustModPath>,
-) -> String {
+) -> Result<String> {
     let Some(lang) = lang else {
-        return text.to_string();
+        return Ok(text.to_string());
     };
-    let Ok(tree) = parse_tree(lang, text) else {
-        return text.to_string();
+    let tree = match parse_tree(lang, from_norm, text) {
+        Ok(tree) => tree,
+        Err(e) if e.is::<ParseDepthExceeded>() => return Err(e),
+        Err(_) => return Ok(text.to_string()),
     };
     let bytes = text.as_bytes();
     let mut edits: Vec<(usize, usize, String)> = Vec::new();
@@ -4719,7 +4801,7 @@ fn rewrite_moved_file_contents(
         CodeLang::Python | CodeLang::Go | CodeLang::Java => {}
     }
 
-    apply_raw_replacements(text, edits)
+    Ok(apply_raw_replacements(text, edits))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -4915,7 +4997,7 @@ fn rewrite_workspace_imports(
         let Ok(live) = read_live_file(root, f) else {
             continue;
         };
-        let tree = parse_tree(lang, &live.guarded.text)?;
+        let tree = parse_tree(lang, &live.guarded.rel_path, &live.guarded.text)?;
         let mut file_edits: Vec<TextEdit> = Vec::new();
 
         match lang {
@@ -6260,6 +6342,65 @@ mod tests {
             );
             assert!(plan.files.is_empty());
         }
+    }
+
+    #[test]
+    fn rename_reports_deeply_nested_source_as_conflict() {
+        let t = tempfile::tempdir().unwrap();
+        write_file(
+            t.path(),
+            "src/lib.js",
+            "export function helper() { return 1; }\n",
+        );
+        let nested = |depth: usize| {
+            format!(
+                "import {{ helper }} from \"./lib.js\";\nexport const x = {}helper(){};\n",
+                "(".repeat(depth),
+                ")".repeat(depth)
+            )
+        };
+        // Index a shallow copy (the indexer is not under test), then swap in the hostile file.
+        write_file(t.path(), "src/evil.js", &nested(1));
+        let db = t.path().join("code.db");
+        crate::index(t.path(), &db).unwrap();
+
+        // Just under the cap: the recursive walkers must finish on a default 2 MiB test thread.
+        write_file(t.path(), "src/evil.js", &nested(MAX_AST_DEPTH - 8));
+        let plan =
+            plan_refactor(Some(&db), t.path(), RefactorKind::Rename, "helper", "calc").unwrap();
+        assert!(
+            plan.conflicts
+                .iter()
+                .all(|c| c.kind != "parse_depth_exceeded"),
+            "{:?}",
+            plan.conflicts
+        );
+        assert!(plan.files.iter().any(|f| f.path == "src/evil.js"));
+
+        // Far over the cap: a blocked plan, not a stack overflow.
+        write_file(t.path(), "src/evil.js", &nested(200_000));
+        let plan =
+            plan_refactor(Some(&db), t.path(), RefactorKind::Rename, "helper", "calc").unwrap();
+        assert!(!plan.safe);
+        assert!(plan.files.is_empty());
+        assert!(
+            plan.conflicts
+                .iter()
+                .any(|c| c.kind == "parse_depth_exceeded"
+                    && c.path.as_deref() == Some("src/evil.js")),
+            "{:?}",
+            plan.conflicts
+        );
+    }
+
+    #[test]
+    fn ast_depth_check_counts_levels_iteratively() {
+        let mut parser = Parser::new();
+        parser.set_language(&CodeLang::Js.ts_language()).unwrap();
+        // program > expression_statement > number
+        let tree = parser.parse("1;", None).unwrap();
+        assert!(!ast_depth_exceeds(tree.root_node(), 2));
+        assert!(ast_depth_exceeds(tree.root_node(), 1));
     }
 
     #[test]
