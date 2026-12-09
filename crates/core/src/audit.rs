@@ -331,7 +331,8 @@ impl Audit {
         let result_sha256 = canonical_hash(result)?;
         // Several processes share one log (an MCP server per agent session). Under an exclusive lock, continue from the line that is
         // really last, not from the one this process saw: otherwise two sessions both write the next number and the chain forks.
-        crate::no_links(&self.path)?;
+        // The `no_links` walk runs when the log is (re)opened below. Between appends the cached handle is reused only if
+        // the path still names the same file and is not a link itself; a swapped parent shows up as another file id.
         if self.file.is_some() {
             #[cfg(unix)]
             let reusable = match std::fs::symlink_metadata(&self.path) {
@@ -339,10 +340,12 @@ impl Audit {
                 Err(_) => false,
             };
             #[cfg(windows)]
-            let reusable = match OpenOptions::new().read(true).open(&self.path) {
-                Ok(probe) => self.known_id.is_some() && file_id(&probe) == self.known_id,
-                Err(_) => false,
-            };
+            let reusable = std::fs::symlink_metadata(&self.path)
+                .is_ok_and(|meta| !crate::is_link_meta(&meta))
+                && match OpenOptions::new().read(true).open(&self.path) {
+                    Ok(probe) => self.known_id.is_some() && file_id(&probe) == self.known_id,
+                    Err(_) => false,
+                };
             #[cfg(not(any(unix, windows)))]
             let reusable = std::fs::symlink_metadata(&self.path).is_ok();
             if !reusable {
@@ -355,6 +358,7 @@ impl Audit {
             }
         }
         if self.file.is_none() {
+            crate::no_links(&self.path)?;
             let file = OpenOptions::new()
                 .read(true)
                 .write(true)
@@ -1119,6 +1123,30 @@ mod tests {
         let (verified_count, verified_head) = verify(&path, None).unwrap();
         assert_eq!(verified_count, 3);
         assert_eq!(verified_head, audit.head.hash);
+    }
+
+    #[test]
+    fn append_rejects_log_replaced_by_link_to_the_same_file() {
+        let (_t, root) = clean_tempdir();
+        let path = root.join("audit.jsonl");
+        let moved = root.join("moved.jsonl");
+        let mut audit = Audit::open(&path, None).unwrap();
+        audit
+            .append("s", "one", &json!({}), true, &json!({}), 1)
+            .unwrap();
+        // The link names the very file the cached handle holds, so identity alone would accept it.
+        std::fs::rename(&path, &moved).unwrap();
+        if !link_file(&moved, &path) {
+            return; // no symlink right (Windows without elevation)
+        }
+        let err = audit
+            .append("s", "two", &json!({}), true, &json!({}), 1)
+            .err()
+            .expect("append must refuse a log that is now a link");
+        assert!(
+            format!("{err:#}").contains("symlinks/reparse points"),
+            "{err:#}"
+        );
     }
 
     #[test]

@@ -484,13 +484,13 @@ fn file_stamp(path: &Path) -> Result<FileStamp> {
     }
 }
 
-type PolicyCacheEntry = (PathBuf, FileStamp, std::sync::Arc<Map<String, Value>>);
-static POLICY_CACHE: OnceLock<Mutex<Option<PolicyCacheEntry>>> = OnceLock::new();
+type PolicyCacheMap = HashMap<PathBuf, (FileStamp, std::sync::Arc<Map<String, Value>>)>;
+static POLICY_CACHE: OnceLock<Mutex<PolicyCacheMap>> = OnceLock::new();
 type UserCacheMap = HashMap<PathBuf, (FileStamp, std::sync::Arc<Map<String, Value>>)>;
 static USER_CACHE: OnceLock<Mutex<UserCacheMap>> = OnceLock::new();
 
-fn policy_cache() -> &'static Mutex<Option<PolicyCacheEntry>> {
-    POLICY_CACHE.get_or_init(|| Mutex::new(None))
+fn policy_cache() -> &'static Mutex<PolicyCacheMap> {
+    POLICY_CACHE.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
 fn user_cache() -> &'static Mutex<UserCacheMap> {
@@ -508,7 +508,12 @@ fn invalidate_user_cache(path: &Path) {
 /// Options forced by the company: key -> {value, reason}. No file: nothing forced. An unreadable or unresolvable policy
 /// path is an error, so a broken policy never silently unlocks everything.
 pub fn policy() -> Result<Map<String, Value>> {
-    policy_at_arc(policy_path()).map(|m| (*m).clone())
+    policy_arc().map(|m| (*m).clone())
+}
+
+/// `policy` without the map clone, for read-only callers.
+pub fn policy_arc() -> Result<std::sync::Arc<Map<String, Value>>> {
+    policy_at_arc(policy_path())
 }
 
 #[cfg(test)]
@@ -609,16 +614,18 @@ fn plugin_rules(
 fn policy_at_arc(path: Option<PathBuf>) -> Result<std::sync::Arc<Map<String, Value>>> {
     let path = path.context("cannot determine system company policy path")?;
     let stamp = file_stamp(&path)?;
-    if stamp.exists {
-        crate::no_links(&path)?;
-    }
+    // A stamp hit returns what an earlier call read after a full `no_links` walk, so the walk runs on a miss only. The
+    // leaf was just checked by `file_stamp`; a parent swapped for a link would have to leave the same size, mtime and
+    // creation time, which means the same file content.
     if (!stamp.exists || stamp.modified.is_some())
         && let Ok(guard) = policy_cache().lock()
-        && let Some((cached_path, cached_stamp, cached_map)) = guard.as_ref()
-        && *cached_path == path
+        && let Some((cached_stamp, cached_map)) = guard.get(&path)
         && *cached_stamp == stamp
     {
         return Ok(std::sync::Arc::clone(cached_map));
+    }
+    if stamp.exists {
+        crate::no_links(&path)?;
     }
     let map = std::sync::Arc::new(if !stamp.exists {
         Map::new()
@@ -657,21 +664,58 @@ fn policy_at_arc(path: Option<PathBuf>) -> Result<std::sync::Arc<Map<String, Val
             Ok(g) => g,
             Err(p) => p.into_inner(),
         };
-        *guard = Some((path, stamp, std::sync::Arc::clone(&map)));
+        if guard.len() >= MAX_CONFIG_CACHE && !guard.contains_key(&path) {
+            guard.clear();
+        }
+        guard.insert(path, (stamp, std::sync::Arc::clone(&map)));
     }
     Ok(map)
 }
 
-/// A product's settings as its code sees them: the user's file, then the policy on top.
-pub fn product_settings(state: &Path, product: &str) -> Result<Value> {
-    let mut obj = (*read_user_arc(state, product)?).clone();
+/// Merged settings for one product, keyed by the settings path and valid while both source `Arc`s are the cached ones.
+type MergedEntry = (
+    std::sync::Arc<Map<String, Value>>,
+    std::sync::Arc<Map<String, Value>>,
+    std::sync::Arc<Value>,
+);
+static MERGED_CACHE: OnceLock<Mutex<HashMap<(PathBuf, String), MergedEntry>>> = OnceLock::new();
+
+/// A product's settings as its code sees them: the user's file, then the policy on top. Hot callers use this form: a
+/// cache hit costs two stats and no map clone.
+pub fn product_settings_arc(state: &Path, product: &str) -> Result<std::sync::Arc<Value>> {
+    let user = read_user_arc(state, product)?;
+    let policy = policy_at_arc(policy_path())?;
+    let key = (settings_file(state, product), product.to_string());
+    let cache = MERGED_CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+    if let Ok(guard) = cache.lock()
+        && let Some((u, p, merged)) = guard.get(&key)
+        && std::sync::Arc::ptr_eq(u, &user)
+        && std::sync::Arc::ptr_eq(p, &policy)
+    {
+        return Ok(std::sync::Arc::clone(merged));
+    }
+    let mut obj = (*user).clone();
     let prefix = format!("{product}.");
-    for (key, forced) in policy_at_arc(policy_path())?.iter() {
-        if let Some(name) = key.strip_prefix(&prefix) {
+    for (k, forced) in policy.iter() {
+        if let Some(name) = k.strip_prefix(&prefix) {
             obj.insert(name.to_string(), forced["value"].clone());
         }
     }
-    Ok(Value::Object(obj))
+    let merged = std::sync::Arc::new(Value::Object(obj));
+    let mut guard = match cache.lock() {
+        Ok(g) => g,
+        Err(p) => p.into_inner(),
+    };
+    if guard.len() >= MAX_CONFIG_CACHE && !guard.contains_key(&key) {
+        guard.clear();
+    }
+    guard.insert(key, (user, policy, std::sync::Arc::clone(&merged)));
+    Ok(merged)
+}
+
+/// `product_settings_arc` as an owned value, for callers that edit it.
+pub fn product_settings(state: &Path, product: &str) -> Result<Value> {
+    product_settings_arc(state, product).map(|v| (*v).clone())
 }
 
 /// `footnote options`: every option with its value, where the value comes from, gain and cost.
@@ -721,7 +765,7 @@ fn read_user_arc(state: &Path, product: &str) -> Result<std::sync::Arc<Map<Strin
         invalidate_user_cache(&path);
         return Ok(std::sync::Arc::new(Map::new()));
     }
-    crate::no_links(&path).with_context(|| format!("check settings file {}", path.display()))?;
+    // Same rule as `policy_at_arc`: the `no_links` walk runs on a cache miss only.
     if stamp.modified.is_some()
         && let Ok(guard) = user_cache().lock()
         && let Some((cached_stamp, cached_map)) = guard.get(&path)
@@ -729,6 +773,7 @@ fn read_user_arc(state: &Path, product: &str) -> Result<std::sync::Arc<Map<Strin
     {
         return Ok(std::sync::Arc::clone(cached_map));
     }
+    crate::no_links(&path).with_context(|| format!("check settings file {}", path.display()))?;
     #[cfg(windows)]
     let bytes = retry_permission_denied(|| crate::bounded_read_checked(&path));
     #[cfg(not(windows))]
@@ -1236,6 +1281,74 @@ mod tests {
 
         std::fs::remove_file(&policy_path).unwrap();
         assert!(super::policy_at(Some(policy_path)).unwrap().is_empty());
+    }
+
+    #[test]
+    fn product_settings_arc_is_shared_until_a_source_file_changes() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = dir.path();
+        std::fs::write(state.join("memory.json"), r#"{"every_turns": 3}"#).unwrap();
+
+        let a = super::product_settings_arc(state, "memory").unwrap();
+        let b = super::product_settings_arc(state, "memory").unwrap();
+        // Same allocation: a warm call neither re-read the file nor cloned the merged map.
+        assert!(std::sync::Arc::ptr_eq(&a, &b));
+        assert_eq!(a["every_turns"], 3);
+        // Another product has its own entry.
+        let other = super::product_settings_arc(state, "library").unwrap();
+        assert!(!std::sync::Arc::ptr_eq(&a, &other));
+
+        // A different length forces a new stamp even on a coarse mtime clock.
+        std::fs::write(state.join("memory.json"), r#"{"every_turns": 11}"#).unwrap();
+        let c = super::product_settings_arc(state, "memory").unwrap();
+        assert!(!std::sync::Arc::ptr_eq(&a, &c));
+        assert_eq!(c["every_turns"], 11);
+        assert_eq!(a["every_turns"], 3, "old readers keep their snapshot");
+    }
+
+    #[test]
+    fn warm_user_cache_still_refuses_a_file_turned_into_a_link() {
+        let temp = tempfile::tempdir().unwrap();
+        let state = temp.path();
+        let path = super::settings_file(state, "memory");
+        std::fs::write(&path, r#"{"metrics": true}"#).unwrap();
+        let warm = super::product_settings_arc(state, "memory").unwrap();
+        assert!(std::sync::Arc::ptr_eq(
+            &warm,
+            &super::product_settings_arc(state, "memory").unwrap()
+        ));
+
+        let real = state.join("real.json");
+        std::fs::rename(&path, &real).unwrap();
+        #[cfg(unix)]
+        let linked = std::os::unix::fs::symlink(&real, &path).is_ok();
+        #[cfg(windows)]
+        let linked = std::os::windows::fs::symlink_file(&real, &path).is_ok();
+        if linked {
+            assert!(super::product_settings_arc(state, "memory").is_err());
+        }
+    }
+
+    #[test]
+    fn policy_arc_cache_hit_is_shared_and_edit_replaces_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("policy.json");
+        std::fs::write(
+            &path,
+            r#"{"options":{"memory.resident":{"value":false,"reason":"x"}}}"#,
+        )
+        .unwrap();
+        let a = super::policy_at_arc(Some(path.clone())).unwrap();
+        let b = super::policy_at_arc(Some(path.clone())).unwrap();
+        assert!(std::sync::Arc::ptr_eq(&a, &b));
+        std::fs::write(
+            &path,
+            r#"{"options":{"memory.resident":{"value":true,"reason":"changed"}}}"#,
+        )
+        .unwrap();
+        let c = super::policy_at_arc(Some(path)).unwrap();
+        assert!(!std::sync::Arc::ptr_eq(&a, &c));
+        assert_eq!(c["memory.resident"]["value"], true);
     }
 
     #[test]
