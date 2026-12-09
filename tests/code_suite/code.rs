@@ -266,6 +266,69 @@ def step():
     );
 }
 
+#[test]
+fn rust_analyzer_indexing_leaves_clean_crate_without_target_or_lockfile() {
+    if !has_rust_analyzer() {
+        eprintln!("rust-analyzer not installed: skipped");
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let state = dir.path().join("state");
+    let project = dir.path().join("repo");
+    let rust_crate = project.join("rust");
+    fs::create_dir_all(rust_crate.join("src")).unwrap();
+    fs::write(
+        rust_crate.join("Cargo.toml"),
+        "[package]\nname = \"clean_demo\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+    )
+    .unwrap();
+    fs::write(
+        rust_crate.join("src/lib.rs"),
+        "pub fn run() -> u32 {\n    helper() + 1\n}\n\nfn helper() -> u32 {\n    41\n}\n",
+    )
+    .unwrap();
+
+    let out = Command::new(assert_cmd::cargo::cargo_bin!("footnote"))
+        .env("FOOTNOTE_STATE_DIR", &state)
+        .env("FOOTNOTE_POLICY_FILE", state.join("no-policy.json"))
+        .env_remove("CARGO_TARGET_DIR")
+        .env_remove("CARGO_RESOLVER_LOCKFILE_PATH")
+        .env_remove("GIT_DIR")
+        .env_remove("GIT_WORK_TREE")
+        .env_remove("GIT_INDEX_FILE")
+        .args(["code-index", "--deep", "--no-install"])
+        .arg(&project)
+        .timeout(Duration::from_secs(300))
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "code-index failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let built: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(built["origin"], "compiler", "{built}");
+    assert_eq!(built["indexer"], "rust-analyzer scip", "{built}");
+    assert!(built["symbols"].as_u64().unwrap() >= 2, "{built}");
+
+    assert!(
+        !rust_crate.join("target").exists(),
+        "unexpected target/ created in clean crate"
+    );
+    assert!(
+        !rust_crate.join("Cargo.lock").exists(),
+        "unexpected Cargo.lock created in clean crate"
+    );
+    assert!(
+        !project.join("target").exists(),
+        "unexpected target/ created in repo root"
+    );
+    assert!(
+        !project.join("Cargo.lock").exists(),
+        "unexpected Cargo.lock created in repo root"
+    );
+}
+
 /// Two crates and one package outside the indexed folder: the map gives each crate as a block, the link from `b` to `a`
 /// counted in references, and `ext` as an outside package used by `b`.
 #[test]

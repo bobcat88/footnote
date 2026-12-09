@@ -15,6 +15,10 @@ section is also its GitHub release notes.
 
 - **Recall and saves search an index instead of reading every memory (#475)**: a new `memory_scope_norm` index covers the normalized scope expression that every scope filter uses, so recall's candidate and date queries and the near-duplicate check on save now search the index rather than scanning all memories. Writable opens build the index once. Read-only opens of an older file still work and give the same results, just without the speedup.
 
+### Fixed
+
+- **Isolated `rust-analyzer scip` Cargo artifacts (#616)**: when indexing a clean or lockfile-free Rust crate via `rust-analyzer scip`, redirect missing `CARGO_TARGET_DIR` and `CARGO_RESOLVER_LOCKFILE_PATH` into a temporary directory cleaned on drop (with a symlink-safe RAII fallback cleanup guard for `Cargo.lock`), preserving any pre-existing `target/` cache, `Cargo.lock`, or caller-supplied environment variables.
+
 ## 0.17.0 - 2026-12-08
 
 ### Performance
