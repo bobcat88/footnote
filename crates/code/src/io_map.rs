@@ -284,8 +284,7 @@ pub fn io_map(db: Option<&Path>, root: &Path, opts: IoMapOptions) -> Result<Valu
     let indexed = conn.is_some();
 
     let scope = resolve_target(conn.as_ref(), root, opts.target.as_deref())?;
-    let all_candidates = collect_candidate_files(conn.as_ref(), root);
-    let selected_files = select_files(&all_candidates, &scope);
+    let selected_files = select_files(conn.as_ref(), root, &scope);
 
     let files_total = selected_files.len();
     let truncated_files = files_total > MAX_IO_FILES;
@@ -618,7 +617,15 @@ fn lookup_symbol_spans(
     out
 }
 
+#[cfg(test)]
+thread_local! {
+    /// Whole-repo listings run on this thread (tests prove narrow targets skip them).
+    static CANDIDATE_LISTINGS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 fn collect_candidate_files(conn: Option<&Connection>, root: &Path) -> Vec<String> {
+    #[cfg(test)]
+    CANDIDATE_LISTINGS.with(|c| c.set(c.get() + 1));
     let mut set: BTreeSet<String> = BTreeSet::new();
     if let Some(c) = conn
         && let Ok(mut stmt) = c.prepare("SELECT path FROM files ORDER BY path")
@@ -675,15 +682,17 @@ pub(crate) fn is_test_or_fixture_path(path: &str) -> bool {
         || lower.ends_with(".spec.js")
 }
 
-fn select_files(all: &[String], scope: &TargetScope) -> Vec<String> {
+/// Files to scan for `scope`. Only whole-repo and folder scopes enumerate the repository; a file
+/// or symbol target already names its paths, and `safe_read_source` guards each one later.
+fn select_files(conn: Option<&Connection>, root: &Path, scope: &TargetScope) -> Vec<String> {
     match scope {
-        TargetScope::All => all.to_vec(),
+        TargetScope::All => collect_candidate_files(conn, root),
         TargetScope::File { path, .. } => vec![path.clone()],
         TargetScope::Prefix(prefix) => {
             let pre = format!("{prefix}/");
-            all.iter()
-                .filter(|p| *p == prefix || p.starts_with(&pre))
-                .cloned()
+            collect_candidate_files(conn, root)
+                .into_iter()
+                .filter(|p| p == prefix || p.starts_with(&pre))
                 .collect()
         }
         TargetScope::SymbolSpans { spans, .. } => spans.keys().cloned().collect(),
@@ -2905,6 +2914,122 @@ pub fn run() {
                 "{bad}: {err}"
             );
         }
+    }
+
+    fn listings() -> usize {
+        CANDIDATE_LISTINGS.with(std::cell::Cell::get)
+    }
+
+    fn narrow_fixture() -> tempfile::TempDir {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        fs::create_dir_all(root.join("src")).unwrap();
+        fs::create_dir_all(root.join("tests")).unwrap();
+        fs::write(
+            root.join("src/a.rs"),
+            "use std::env;
+fn one() {
+    env::var(\"A_VAR\").ok();
+}
+fn two() {
+    env::var(\"B_VAR\").ok();
+}
+",
+        )
+        .unwrap();
+        fs::write(
+            root.join("src/b.rs"),
+            "fn f() { std::env::var(\"C_VAR\").ok(); }
+",
+        )
+        .unwrap();
+        fs::write(
+            root.join("tests/t.rs"),
+            "fn t() { std::env::var(\"T_VAR\").ok(); }
+",
+        )
+        .unwrap();
+        dir
+    }
+
+    fn run_target(root: &Path, target: Option<&str>) -> Value {
+        io_map(
+            None,
+            root,
+            IoMapOptions {
+                target: target.map(str::to_string),
+                limit: 50,
+            },
+        )
+        .unwrap()
+    }
+
+    fn env_names(res: &Value) -> Vec<String> {
+        res["env_vars"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|v| v["name"].as_str().unwrap().to_string())
+            .collect()
+    }
+
+    #[test]
+    fn file_and_range_targets_skip_the_whole_repo_listing() {
+        let dir = narrow_fixture();
+        let root = dir.path();
+        let before = listings();
+        let file = run_target(root, Some("src/a.rs"));
+        assert_eq!(env_names(&file), ["A_VAR", "B_VAR"], "{file}");
+        assert_eq!(file["files_total"], 1, "{file}");
+        let range = run_target(root, Some("src/a.rs:3"));
+        assert_eq!(env_names(&range), ["A_VAR"], "{range}");
+        assert_eq!(listings(), before, "file targets must not list the repo");
+    }
+
+    #[test]
+    fn symbol_scope_selects_its_spans_without_listing_the_repo() {
+        let dir = narrow_fixture();
+        let scope = TargetScope::SymbolSpans {
+            symbol: "one".into(),
+            spans: BTreeMap::from([("src/a.rs".to_string(), vec![(2, 4)])]),
+        };
+        let before = listings();
+        assert_eq!(select_files(None, dir.path(), &scope), ["src/a.rs"]);
+        assert_eq!(listings(), before);
+    }
+
+    #[test]
+    fn prefix_and_repo_targets_still_list_and_keep_ordering() {
+        let dir = narrow_fixture();
+        let root = dir.path();
+        let before = listings();
+        let prefix = run_target(root, Some("src"));
+        assert_eq!(env_names(&prefix), ["A_VAR", "B_VAR", "C_VAR"], "{prefix}");
+        assert_eq!(prefix["files_total"], 2, "{prefix}");
+        assert_eq!(listings(), before + 1);
+        let all = run_target(root, None);
+        assert_eq!(all["files_total"], 3, "{all}");
+        assert_eq!(listings(), before + 2);
+        // Tests and fixtures sort after source files.
+        let order = select_files(None, root, &TargetScope::All);
+        assert_eq!(order, ["src/a.rs", "src/b.rs", "tests/t.rs"]);
+    }
+
+    #[test]
+    fn file_target_keeps_the_ignore_guard_without_listing() {
+        let dir = narrow_fixture();
+        let root = dir.path();
+        fs::write(
+            root.join(".footnoteignore"),
+            "src/b.rs
+",
+        )
+        .unwrap();
+        let before = listings();
+        let res = run_target(root, Some("src/b.rs"));
+        assert_eq!(res["guards"]["path_excluded"], 1, "{res}");
+        assert!(env_names(&res).is_empty(), "{res}");
+        assert_eq!(listings(), before);
     }
 
     #[test]
