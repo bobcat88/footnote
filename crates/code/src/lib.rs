@@ -1306,11 +1306,166 @@ fn without_python_stub() -> Option<std::ffi::OsString> {
     (!runs).then(|| std::env::join_paths(dirs.iter().filter(|d| *d != stub)).ok())?
 }
 
+/// Ancestor directories from `root` up to `project` inclusive, never stepping above `project`.
+fn ancestors_up_to(project: &Path, root: &Path) -> Vec<PathBuf> {
+    let walk = |base: &Path, leaf: &Path| -> Vec<PathBuf> {
+        let mut dirs = Vec::new();
+        let mut cur = Some(leaf);
+        while let Some(dir) = cur {
+            dirs.push(dir.to_path_buf());
+            if dir == base {
+                break;
+            }
+            cur = dir.parent();
+        }
+        dirs
+    };
+    if root.starts_with(project) {
+        return walk(project, root);
+    }
+    if let (Ok(canon_project), Ok(canon_root)) = (project.canonicalize(), root.canonicalize())
+        && canon_root.starts_with(&canon_project)
+    {
+        return walk(&canon_project, &canon_root);
+    }
+    vec![root.to_path_buf()]
+}
+
+/// Whether a directory entry exists at `path` (without following symlinks, treating non-`NotFound` errors as present).
+fn path_entry_exists(path: &Path) -> bool {
+    !matches!(
+        std::fs::symlink_metadata(path),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound
+    )
+}
+
+/// Remove `path` only when it is a plain non-symlink regular file (never touching directories, symlinks, or junctions).
+fn remove_created_plain_file(path: &Path) {
+    if let Ok(meta) = std::fs::symlink_metadata(path) {
+        let ft = meta.file_type();
+        if !ft.is_symlink() && ft.is_file() {
+            let _ = std::fs::remove_file(path);
+        }
+    }
+}
+
+/// Isolation decisions for `rust-analyzer scip` Cargo artifacts (#616).
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct CargoIsolationPlan {
+    isolate_target: bool,
+    isolate_lockfile: bool,
+    fallback_lockfiles: Vec<PathBuf>,
+}
+
+impl CargoIsolationPlan {
+    fn for_root(
+        project: &Path,
+        root: &Path,
+        cargo_target_dir: Option<&std::ffi::OsStr>,
+        cargo_lockfile_path: Option<&std::ffi::OsStr>,
+    ) -> Self {
+        let dirs = ancestors_up_to(project, root);
+        let target_env_set = cargo_target_dir.is_some_and(|v| !v.is_empty());
+        let lockfile_env_set = cargo_lockfile_path.is_some_and(|v| !v.is_empty());
+        let has_target = dirs.iter().any(|d| d.join("target").is_dir());
+        let has_lockfile = dirs
+            .iter()
+            .any(|d| path_entry_exists(&d.join("Cargo.lock")));
+        let isolate_target = !target_env_set && !has_target;
+        let isolate_lockfile = !lockfile_env_set && !has_lockfile;
+        let fallback_lockfiles = if isolate_lockfile {
+            dirs.into_iter().map(|d| d.join("Cargo.lock")).collect()
+        } else {
+            Vec::new()
+        };
+        Self {
+            isolate_target,
+            isolate_lockfile,
+            fallback_lockfiles,
+        }
+    }
+}
+
+/// Temporary `CARGO_TARGET_DIR` / `CARGO_RESOLVER_LOCKFILE_PATH` environment and RAII fallback cleanup (#616).
+struct CargoIsolationGuard {
+    _temp_dir: Option<tempfile::TempDir>,
+    target_dir: Option<PathBuf>,
+    lockfile_path: Option<PathBuf>,
+    fallback_lockfiles: Vec<PathBuf>,
+}
+
+impl CargoIsolationGuard {
+    fn prepare(
+        project: &Path,
+        root: &Path,
+        cargo_target_dir: Option<&std::ffi::OsStr>,
+        cargo_lockfile_path: Option<&std::ffi::OsStr>,
+    ) -> Result<Self> {
+        let plan =
+            CargoIsolationPlan::for_root(project, root, cargo_target_dir, cargo_lockfile_path);
+        if !plan.isolate_target && !plan.isolate_lockfile {
+            return Ok(Self {
+                _temp_dir: None,
+                target_dir: None,
+                lockfile_path: None,
+                fallback_lockfiles: Vec::new(),
+            });
+        }
+        let temp_dir = tempfile::Builder::new()
+            .prefix("footnote-ra-")
+            .tempdir()
+            .context("create temp dir for rust-analyzer")?;
+        let target_dir = plan.isolate_target.then(|| temp_dir.path().join("target"));
+        let lockfile_path = plan
+            .isolate_lockfile
+            .then(|| temp_dir.path().join("Cargo.lock"));
+        Ok(Self {
+            _temp_dir: Some(temp_dir),
+            target_dir,
+            lockfile_path,
+            fallback_lockfiles: plan.fallback_lockfiles,
+        })
+    }
+
+    fn apply(&self, cmd: &mut std::process::Command) {
+        if let Some(target_dir) = &self.target_dir {
+            cmd.env("CARGO_TARGET_DIR", target_dir);
+        }
+        if let Some(lockfile_path) = &self.lockfile_path {
+            cmd.env("CARGO_RESOLVER_LOCKFILE_PATH", lockfile_path);
+        }
+    }
+}
+
+impl Drop for CargoIsolationGuard {
+    fn drop(&mut self) {
+        for path in &self.fallback_lockfiles {
+            remove_created_plain_file(path);
+        }
+    }
+}
+
 /// One compiler indexer run in `root`, its SCIP output read back.
 fn precise_at(
     project: &Path,
     root: &Path,
     scip_file: &Path,
+) -> Result<(&'static str, Vec<scip::Document>)> {
+    precise_at_with_cargo_env(
+        project,
+        root,
+        scip_file,
+        std::env::var_os("CARGO_TARGET_DIR").as_deref(),
+        std::env::var_os("CARGO_RESOLVER_LOCKFILE_PATH").as_deref(),
+    )
+}
+
+fn precise_at_with_cargo_env(
+    project: &Path,
+    root: &Path,
+    scip_file: &Path,
+    cargo_target_dir: Option<&std::ffi::OsStr>,
+    cargo_lockfile_path: Option<&std::ffi::OsStr>,
 ) -> Result<(&'static str, Vec<scip::Document>)> {
     let _scip_cleanup = TempFileGuard::new(scip_file.to_path_buf());
     let ix = indexer(root, scip_file)?;
@@ -1321,6 +1476,14 @@ fn precise_at(
     let mut cmd = std::process::Command::new(program);
     cmd.args(&ix.args).current_dir(root);
     apply_indexer_env(&mut cmd, ix.name);
+    let _cargo_isolation = if ix.name == "rust-analyzer scip" {
+        let guard =
+            CargoIsolationGuard::prepare(project, root, cargo_target_dir, cargo_lockfile_path)?;
+        guard.apply(&mut cmd);
+        Some(guard)
+    } else {
+        None
+    };
     let out = deep::run_limited(&mut cmd, deep::timeout());
     let out = match out {
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => bail!(ix.install),
@@ -5411,5 +5574,270 @@ diff --git a/src/foo.rs b/src/foo.rs
         );
         let unr = unresolved(&db, "caller.cbl", 10).unwrap();
         assert_eq!(unr["unresolved"][0]["name"], "dynamic:WS-UNKNOWN", "{unr}");
+    }
+
+    #[test]
+    fn cargo_isolation_plan_isolates_clean_root_and_nested_crate() {
+        let dir = tempfile::tempdir().unwrap();
+        let project = dir.path().join("repo");
+        let rust_crate = project.join("rust");
+        std::fs::create_dir_all(&rust_crate).unwrap();
+
+        let root_plan = CargoIsolationPlan::for_root(&project, &project, None, None);
+        assert_eq!(
+            root_plan,
+            CargoIsolationPlan {
+                isolate_target: true,
+                isolate_lockfile: true,
+                fallback_lockfiles: vec![project.join("Cargo.lock")],
+            }
+        );
+
+        let nested_plan = CargoIsolationPlan::for_root(&project, &rust_crate, None, None);
+        assert_eq!(
+            nested_plan,
+            CargoIsolationPlan {
+                isolate_target: true,
+                isolate_lockfile: true,
+                fallback_lockfiles: vec![rust_crate.join("Cargo.lock"), project.join("Cargo.lock")],
+            }
+        );
+
+        let empty_env_plan = CargoIsolationPlan::for_root(
+            &project,
+            &project,
+            Some(std::ffi::OsStr::new("")),
+            Some(std::ffi::OsStr::new("")),
+        );
+        assert_eq!(empty_env_plan, root_plan);
+    }
+
+    #[test]
+    fn cargo_isolation_plan_preserves_existing_target_lockfile_and_caller_env() {
+        let dir = tempfile::tempdir().unwrap();
+        let project = dir.path().join("repo");
+        let rust_crate = project.join("rust");
+        std::fs::create_dir_all(&rust_crate).unwrap();
+
+        // Artifacts above `project` must be ignored.
+        std::fs::create_dir_all(dir.path().join("target")).unwrap();
+        std::fs::write(dir.path().join("Cargo.lock"), "# outside\n").unwrap();
+        let outside_ignored = CargoIsolationPlan::for_root(&project, &rust_crate, None, None);
+        assert!(outside_ignored.isolate_target);
+        assert!(outside_ignored.isolate_lockfile);
+
+        // Existing `target/` in `project` (ancestor of `rust_crate`) preserves build cache.
+        std::fs::create_dir_all(project.join("target")).unwrap();
+        let with_target = CargoIsolationPlan::for_root(&project, &rust_crate, None, None);
+        assert!(!with_target.isolate_target);
+        assert!(with_target.isolate_lockfile);
+        assert_eq!(
+            with_target.fallback_lockfiles,
+            vec![rust_crate.join("Cargo.lock"), project.join("Cargo.lock")]
+        );
+
+        // Existing `Cargo.lock` in `project` is never overridden or removed.
+        std::fs::write(project.join("Cargo.lock"), "# pre-existing\n").unwrap();
+        let with_lock = CargoIsolationPlan::for_root(&project, &rust_crate, None, None);
+        assert!(!with_lock.isolate_target);
+        assert!(!with_lock.isolate_lockfile);
+        assert!(with_lock.fallback_lockfiles.is_empty());
+
+        // Caller-supplied non-empty env vars take precedence even on a clean crate.
+        let clean = dir.path().join("clean");
+        std::fs::create_dir_all(&clean).unwrap();
+        let env_target = CargoIsolationPlan::for_root(
+            &clean,
+            &clean,
+            Some(std::ffi::OsStr::new("/tmp/custom-target")),
+            None,
+        );
+        assert!(!env_target.isolate_target);
+        assert!(env_target.isolate_lockfile);
+
+        let env_lock = CargoIsolationPlan::for_root(
+            &clean,
+            &clean,
+            None,
+            Some(std::ffi::OsStr::new("/tmp/custom.lock")),
+        );
+        assert!(env_lock.isolate_target);
+        assert!(!env_lock.isolate_lockfile);
+        assert!(env_lock.fallback_lockfiles.is_empty());
+
+        // A `root` outside `project` inspects only `[root]`.
+        let orphan_parent = dir.path().join("orphan-parent");
+        let orphan_crate = orphan_parent.join("crate");
+        std::fs::create_dir_all(orphan_parent.join("target")).unwrap();
+        std::fs::write(orphan_parent.join("Cargo.lock"), "# parent\n").unwrap();
+        std::fs::create_dir_all(&orphan_crate).unwrap();
+        let outside_project = CargoIsolationPlan::for_root(&clean, &orphan_crate, None, None);
+        assert_eq!(
+            outside_project,
+            CargoIsolationPlan {
+                isolate_target: true,
+                isolate_lockfile: true,
+                fallback_lockfiles: vec![orphan_crate.join("Cargo.lock")],
+            }
+        );
+    }
+
+    #[test]
+    fn cargo_isolation_guard_cleans_temp_dir_and_fallback_lockfile_safely() {
+        let dir = tempfile::tempdir().unwrap();
+
+        // Temp dir creation, command env assignment, and cleanup on drop + plain Cargo.lock removal.
+        let clean = dir.path().join("clean");
+        std::fs::create_dir_all(&clean).unwrap();
+        let temp_root = {
+            let guard = CargoIsolationGuard::prepare(&clean, &clean, None, None).unwrap();
+            let mut cmd = std::process::Command::new("rust-analyzer");
+            guard.apply(&mut cmd);
+            let envs: HashMap<_, _> = cmd
+                .get_envs()
+                .filter_map(|(k, v)| Some((k.to_os_string(), v?.to_os_string())))
+                .collect();
+            let expected_target = guard.target_dir.clone().unwrap();
+            let expected_lock = guard.lockfile_path.clone().unwrap();
+            assert_eq!(
+                envs.get(std::ffi::OsStr::new("CARGO_TARGET_DIR"))
+                    .map(|s| s.as_os_str()),
+                Some(expected_target.as_os_str())
+            );
+            assert_eq!(
+                envs.get(std::ffi::OsStr::new("CARGO_RESOLVER_LOCKFILE_PATH"))
+                    .map(|s| s.as_os_str()),
+                Some(expected_lock.as_os_str())
+            );
+            std::fs::write(clean.join("Cargo.lock"), "# created by old cargo\n").unwrap();
+            expected_target.parent().unwrap().to_path_buf()
+        };
+        assert!(!temp_root.exists(), "temp dir must be removed on drop");
+        assert!(
+            !clean.join("Cargo.lock").exists(),
+            "newly created plain Cargo.lock must be cleaned on drop"
+        );
+
+        // Pre-existing Cargo.lock is never deleted.
+        let preexisting = dir.path().join("preexisting");
+        std::fs::create_dir_all(&preexisting).unwrap();
+        std::fs::write(preexisting.join("Cargo.lock"), "# keep me\n").unwrap();
+        {
+            let _guard =
+                CargoIsolationGuard::prepare(&preexisting, &preexisting, None, None).unwrap();
+        }
+        assert_eq!(
+            std::fs::read_to_string(preexisting.join("Cargo.lock")).unwrap(),
+            "# keep me\n"
+        );
+
+        // Directory at Cargo.lock path is never deleted on drop.
+        let lock_dir_repo = dir.path().join("lock-dir");
+        std::fs::create_dir_all(&lock_dir_repo).unwrap();
+        {
+            let _guard =
+                CargoIsolationGuard::prepare(&lock_dir_repo, &lock_dir_repo, None, None).unwrap();
+            std::fs::create_dir(lock_dir_repo.join("Cargo.lock")).unwrap();
+        }
+        assert!(lock_dir_repo.join("Cargo.lock").is_dir());
+
+        // Symlink / junction created at Cargo.lock path is never deleted on drop and its target remains intact.
+        let symlink_repo = dir.path().join("symlink-repo");
+        let outside_dir = dir.path().join("outside");
+        std::fs::create_dir_all(&symlink_repo).unwrap();
+        std::fs::create_dir_all(&outside_dir).unwrap();
+        let outside_lock = outside_dir.join("real.lock");
+        std::fs::write(&outside_lock, "# real lock\n").unwrap();
+        #[cfg(unix)]
+        {
+            let guard =
+                CargoIsolationGuard::prepare(&symlink_repo, &symlink_repo, None, None).unwrap();
+            std::os::unix::fs::symlink(&outside_lock, symlink_repo.join("Cargo.lock")).unwrap();
+            drop(guard);
+            assert!(
+                std::fs::symlink_metadata(symlink_repo.join("Cargo.lock")).is_ok(),
+                "symlink must not be removed"
+            );
+            assert_eq!(
+                std::fs::read_to_string(&outside_lock).unwrap(),
+                "# real lock\n"
+            );
+        }
+        #[cfg(windows)]
+        {
+            // Junction at Cargo.lock (works without elevated symlink privilege).
+            let guard =
+                CargoIsolationGuard::prepare(&symlink_repo, &symlink_repo, None, None).unwrap();
+            let junction = symlink_repo.join("Cargo.lock");
+            let status = std::process::Command::new("cmd")
+                .args(["/C", "mklink", "/J"])
+                .arg(&junction)
+                .arg(&outside_dir)
+                .output()
+                .unwrap();
+            assert!(status.status.success(), "{status:?}");
+            drop(guard);
+            assert!(std::fs::symlink_metadata(&junction).is_ok());
+            assert_eq!(
+                std::fs::read_to_string(&outside_lock).unwrap(),
+                "# real lock\n"
+            );
+
+            // File symlink if Developer Mode / privilege permits.
+            let file_sym_repo = dir.path().join("file-sym-repo");
+            std::fs::create_dir_all(&file_sym_repo).unwrap();
+            let guard2 =
+                CargoIsolationGuard::prepare(&file_sym_repo, &file_sym_repo, None, None).unwrap();
+            let sym_path = file_sym_repo.join("Cargo.lock");
+            if std::os::windows::fs::symlink_file(&outside_lock, &sym_path).is_ok() {
+                drop(guard2);
+                assert!(std::fs::symlink_metadata(&sym_path).is_ok());
+                assert_eq!(
+                    std::fs::read_to_string(&outside_lock).unwrap(),
+                    "# real lock\n"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn precise_at_isolates_clean_rust_crate_artifacts() {
+        let dir = tempfile::tempdir().unwrap();
+        let repo = dir.path().join("repo");
+        let crate_dir = repo.join("rust");
+        std::fs::create_dir_all(crate_dir.join("src")).unwrap();
+        std::fs::write(
+            crate_dir.join("Cargo.toml"),
+            "[package]\nname = \"clean_unit\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+        )
+        .unwrap();
+        std::fs::write(
+            crate_dir.join("src/lib.rs"),
+            "pub fn run() -> u32 {\n    helper() + 1\n}\n\nfn helper() -> u32 {\n    41\n}\n",
+        )
+        .unwrap();
+
+        if !deep::is_present(&deep::RUST, &repo) {
+            eprintln!("rust-analyzer not installed: skipped");
+            return;
+        }
+
+        let scip_file = dir.path().join("out.scip");
+        let (name, docs) =
+            precise_at_with_cargo_env(&repo, &crate_dir, &scip_file, None, None).unwrap();
+        assert_eq!(name, "rust-analyzer scip");
+        assert!(
+            docs.iter().any(|d| {
+                d.symbols
+                    .iter()
+                    .any(|s| s.display_name == "helper" || s.symbol.contains("helper()."))
+                    || d.occurrences.iter().any(|o| o.symbol.contains("helper()."))
+            }),
+            "expected `helper` symbol in SCIP docs: {docs:?}"
+        );
+        assert!(!crate_dir.join("target").exists());
+        assert!(!crate_dir.join("Cargo.lock").exists());
+        assert!(!repo.join("target").exists());
+        assert!(!repo.join("Cargo.lock").exists());
     }
 }
