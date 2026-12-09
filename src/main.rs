@@ -81,6 +81,7 @@ mod stack;
 mod status;
 mod update;
 mod usage;
+mod wsl;
 
 // Moved to library crates (ADR 0001); imported here so `crate::<module>` paths keep working.
 use footnote_core::{audit, metrics, state};

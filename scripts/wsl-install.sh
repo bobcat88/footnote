@@ -26,6 +26,8 @@ die() { echo "wsl-install.sh: $*" >&2; exit 1; }
 [ -n "${HOME:-}" ] || die "HOME is not set"
 [ -n "${WSL_DISTRO_NAME:-}" ] || die "run this inside WSL 2 (WSL_DISTRO_NAME is not set)"
 
+# The PATH of the shell that started this script: the agents are checked on it (step 4) before it is reset below.
+ORIGINAL_PATH="${PATH}"
 # Never a Windows program (curl.exe, footnote.exe) from the Windows PATH that WSL appends.
 export PATH="${HOME}/.local/bin:${HOME}/.cargo/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
 BIN_DIR="${HOME}/.local/bin"
@@ -129,6 +131,27 @@ for tool in claude codex agy; do
   case "$(readlink "${BIN_DIR}/${tool}" 2>/dev/null)" in
     /mnt/*) echo "      ${BIN_DIR}/${tool} links to a Windows program (earlier script); Footnote's PATH finds it first" ;;
   esac
+done
+
+# An agent that is the Windows program runs its sessions on Windows (the same rule and wording as `footnote status`):
+# a file under /mnt/<letter>/, or a Windows executable (MZ) wherever it lies.
+windows_agent_path() {
+  local found real
+  found="$(PATH="${ORIGINAL_PATH}" command -v "$1" 2>/dev/null)" || return 1
+  case "${found}" in /*) ;; *) return 1 ;; esac
+  [ -f "${found}" ] && [ -x "${found}" ] || return 1
+  real="$(readlink -f "${found}" 2>/dev/null)" && [ -n "${real}" ] || return 1
+  case "${real}" in
+    /mnt/[A-Za-z]/?*) ;;
+    *) [ "$(head -c 2 "${real}" 2>/dev/null)" = "MZ" ] || return 1 ;;
+  esac
+  printf '%s' "${real}"
+}
+for pair in "claude:Claude Code" "codex:Codex" "agy:Antigravity"; do
+  tool="${pair%%:*}"
+  if real="$(windows_agent_path "${tool}")"; then
+    echo "      \`${tool}\` here starts the Windows ${pair#*:} (${real}). Its sessions run on Windows: memory works through wsl.exe, but Lean and footnote gain are off for it. To run it natively in WSL, see WSL.md, Agents inside WSL."
+  fi
 done
 
 echo "Footnote $("${FOOTNOTE}" --version | awk '{print $NF}') is ready in WSL (${WSL_DISTRO_NAME})."

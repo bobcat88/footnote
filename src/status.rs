@@ -11,7 +11,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 pub fn status() -> Result<Value> {
     let state = crate::state::state_dir()?;
     let policy = footnote_core::config::policy_path();
-    Ok(json!({
+    let mut out = json!({
         "version": env!("CARGO_PKG_VERSION"),
         "state_dir": state,
         "policy_file": policy.as_ref().filter(|p| p.exists()),
@@ -30,7 +30,12 @@ pub fn status() -> Result<Value> {
         // Every Footnote process running now with its role and RAM, so the several `footnote.exe` in Task Manager can be told
         // apart (#376).
         "running": crate::procs::running(),
-    }))
+    });
+    // Inside WSL only (#353): which of claude, codex and agy start the Windows program, whose sessions Lean cannot see.
+    if let Some(wsl) = crate::wsl::status_section() {
+        out["wsl"] = wsl;
+    }
+    Ok(out)
 }
 
 const DEVICE_FILE: &str = "embed-device.txt";
@@ -184,7 +189,11 @@ fn is_executable_file(path: &Path) -> bool {
     path.is_file()
 }
 
-fn resolve_on_path(bin: &str, path_env: &OsStr, pathext_env: Option<&OsStr>) -> Option<PathBuf> {
+pub(crate) fn resolve_on_path(
+    bin: &str,
+    path_env: &OsStr,
+    pathext_env: Option<&OsStr>,
+) -> Option<PathBuf> {
     for dir in std::env::split_paths(path_env) {
         if dir.as_os_str().is_empty() {
             continue;
