@@ -352,11 +352,21 @@ export function Models({ refresh, memories }) {
       stop();
     };
   }, [busy?.name, busy?.error, busy?.cancelled]);
-  const install = (name) => {
+  // A GGUF model needs the optional GGUF runtime (#458): the engine first answers with its offer (version, size, checks) and
+  // downloads nothing; `--yes` is sent only after the user accepts it here.
+  const install = (name, yes = false) => {
     setBusy({ name });
     setSwitchNote(null);
-    footnote("models", "install", name).then(
-      () => { setBusy(null); setRound((r) => r + 1); refresh?.(["status"]); },
+    footnote("models", "install", name, ...(yes ? ["--yes"] : [])).then(
+      (res) => {
+        if (res?.needs_consent && res.runtime) {
+          setBusy({ name, offer: res.runtime });
+          return;
+        }
+        setBusy(null);
+        setRound((r) => r + 1);
+        refresh?.(["status", "plugins"]);
+      },
       (e) => setBusy((b) => (b?.cancelled ? b : { name, error: String(e) })),
     );
   };
@@ -389,6 +399,8 @@ export function Models({ refresh, memories }) {
   const onDisk = data.models.reduce((n, m) => n + (m.installed ? m.bytes ?? 0 : 0), 0);
   const cards = modelCards(data.models);
   const llama = data.llama !== false;
+  const runtime = data.gguf_runtime;
+  const ggufReady = llama && runtime?.ready !== false;
   const reembed = typeof memories === "number"
     ? `Use re-embeds your ${num(memories)} ${memories === 1 ? "memory" : "memories"} in the background at the next session start.`
     : "Use re-embeds your memories in the background at the next session start.";
@@ -418,9 +430,11 @@ export function Models({ refresh, memories }) {
       {switchNote && <p className={switchNote.startsWith("Error:") ? "warn small" : "ok small"} role="status">{switchNote}</p>}
       <div className="models-legend">
         <p className={llama ? "small" : "warn small"}>
-          {llama
-            ? "This build loads both kinds of model: ONNX, and GGUF through llama.cpp."
-            : "This build loads ONNX models only. GGUF models need a build with llama.cpp; release builds include it."}
+          {!llama
+            ? "This build loads ONNX models only. GGUF models need a build with llama.cpp; release builds include it."
+            : ggufReady
+              ? "This build loads both kinds of model: ONNX, and GGUF through the GGUF runtime (llama.cpp)."
+              : `ONNX models run as installed. GGUF models also need the optional GGUF runtime (llama.cpp${runtime?.size_bytes ? `, ${mb(runtime.size_bytes)}` : ""}), offered when you install one.`}
         </p>
         <p className="small dimmed">
           Use the MIT default pair, opt into jina-v5-nano for French or mixed corpora, or import your own GGUF model below.{" "}
@@ -431,6 +445,7 @@ export function Models({ refresh, memories }) {
         {cards.map((c) => {
           const m = c.model;
           const blocked = c.gguf && !llama;
+          const needsRuntime = c.gguf && llama && !ggufReady;
           const state = m.installed ? (m.used_by_memory ? "active" : "installed") : "install";
           return (
             <li key={c.key} className={`model-card card sq lit${state === "active" ? " on" : ""}`} aria-label={`${c.name}, ${STATE[state]}`}>
@@ -450,6 +465,18 @@ export function Models({ refresh, memories }) {
                 </p>
               )}
               {blocked && <p className="warn small">Needs a build with llama.cpp.</p>}
+              {needsRuntime && m.installed && <p className="warn small">Needs the GGUF runtime: install it from Plugins.</p>}
+              {busy?.name === m.name && busy.offer && (
+                <div className="small" role="group" aria-label={`Install the GGUF runtime for ${m.name}`}>
+                  <p>
+                    {m.name} runs on the optional GGUF runtime (llama.cpp {busy.offer.version}
+                    {busy.offer.size_bytes ? `, ${mb(busy.offer.size_bytes)}` : ""}), downloaded from Footnote's release and checked
+                    (signature, SHA-256) before it is placed and before each load.
+                  </p>
+                  <button className="btn primary" type="button" onClick={() => install(m.name, true)}>Install runtime and model</button>{" "}
+                  <button className="btn" type="button" onClick={() => setBusy(null)}>Not now</button>
+                </div>
+              )}
               {state === "installed" && !blocked && <p className="small">{reembed}</p>}
               <footer className="mc-foot">
                 {c.license ? <License license={c.license} />
@@ -458,14 +485,14 @@ export function Models({ refresh, memories }) {
                   {m.installed && m.bytes ? mb(m.bytes) : m.download_bytes ? mb(m.download_bytes) : "–"}
                 </span>
                 {state === "installed" ? (
-                  <button className="btn" type="button" disabled={!!switching || blocked} onClick={() => useModels([m.name])}
+                  <button className="btn" type="button" disabled={!!switching || blocked || needsRuntime} onClick={() => useModels([m.name])}
                     aria-label={`Use ${m.name} for Memory`}>
                     {switching === m.name ? "Switching…" : "Use"}
                   </button>
-                ) : state === "install" && busy?.name === m.name ? (
+                ) : state === "install" && busy?.name === m.name && !busy.offer ? (
                   <Download busy={busy} total={m.download_bytes} cancel={cancel} retry={() => install(m.name)} />
                 ) : state === "install" ? (
-                  <button className="btn" type="button" disabled={blocked || (!!busy && !busy.error && !busy.cancelled)}
+                  <button className="btn" type="button" disabled={blocked || (!!busy && !busy.error && !busy.cancelled && !busy.offer)}
                     onClick={() => install(m.name)} aria-label={`Install ${m.name}, ${m.download_bytes ? mb(m.download_bytes) : "size unknown"}`}>
                     Install
                   </button>
@@ -477,7 +504,7 @@ export function Models({ refresh, memories }) {
       </ul>
       <div className="bar">
         <PathPill path={data.folder} keep={2} />
-        <ImportGguf disabled={!llama} done={imported} />
+        <ImportGguf disabled={!ggufReady} done={imported} />
         {onDisk > 0 && <span className="dimmed small" style={{ marginLeft: "auto" }}>{mb(onDisk)} on disk</span>}
       </div>
     </div>

@@ -3,10 +3,12 @@
 ;
 ; Build (Inno Setup 6.7):
 ;   ISCC /DAppVersion=0.1.0-alpha.3 /DEngine=<path>\footnote.exe /DLauncher=<path>\footnote-launcher.exe
-;        /DRuntimeDir=<folder> /DModulesDir=<folder> installer\footnote.iss
-; ModulesDir holds the engine's llama.cpp libraries and CPU backend modules, from a `--features gpu-module` build (#677).
-; RuntimeDir holds the Visual C++ runtime the engine links against (vcruntime140, vcruntime140_1, msvcp140, msvcp140_1,
-; vcomp140), copied beside footnote.exe so it runs on a fresh Windows without the VC++ Redistributable (app-local deployment).
+;        /DRuntimeDir=<folder> installer\footnote.iss
+; RuntimeDir holds the Visual C++ runtime the engine links against (vcruntime140, vcruntime140_1, msvcp140, msvcp140_1), and
+; vcomp140 for the optional GGUF runtime's OpenMP, copied beside footnote.exe so they run on a fresh Windows without the VC++
+; Redistributable (app-local deployment).
+; llama.cpp is not installed here (#458): the engine (`--features gpu-module`) imports none of it, and GGUF models use the
+; optional GGUF runtime, a signed plugin downloaded with consent into the state folder (`footnote plugins install gguf-runtime`).
 ;
 ; Decisions (#125, 2026-11-21): desktop shortcut is an opt-in checkbox; starting with Windows in the tray is on by default and
 ; can be unchecked. Data (memories, indexes, settings) lives in the state folder, apart from the program: neither an upgrade
@@ -76,10 +78,6 @@ Source: "{#RuntimeDir}\msvcp140.dll"; DestDir: "{app}"; Flags: ignoreversion
 Source: "{#RuntimeDir}\msvcp140_1.dll"; DestDir: "{app}"; Flags: ignoreversion
 Source: "{#RuntimeDir}\vcomp140.dll"; DestDir: "{app}"; Flags: ignoreversion
 #endif
-#ifdef ModulesDir
-; llama.cpp and ggml beside the engine (#677): llama.dll, ggml.dll, ggml-base.dll and the ggml-cpu-*.dll backend modules.
-Source: "{#ModulesDir}\*.dll"; DestDir: "{app}"; Flags: ignoreversion
-#endif
 Source: "README.md"; DestDir: "{app}"; DestName: "INSTALLER-README.md"; Flags: ignoreversion
 
 [Icons]
@@ -142,8 +140,9 @@ begin
   end;
 end;
 
-{ Enumerate and set aside every DLL in the install dir (VC++ runtime plus llama.dll, ggml.dll, ggml-base.dll, and ggml-cpu-*.dll)
-  before Inno Setup replaces files, so a running footnote.exe with loaded models does not block upgrades. }
+{ Enumerate and set aside every DLL in the install dir (the VC++ runtime, and the llama.dll, ggml*.dll and ggml-cpu-*.dll that
+  installers before #458 put there) before Inno Setup replaces files, so a running footnote.exe does not block upgrades. The
+  copies are pruned after the install, so an upgrade also clears the old llama.cpp libraries. }
 procedure SetAsideDlls;
 var
   FindRec: TFindRec;
@@ -248,7 +247,7 @@ begin
     PruneReplaced(False);
     SetAside('footnote.exe');
     SetAside('footnote-launcher.exe');
-    { A running footnote.exe also holds its VC++ runtime and llama.cpp / ggml DLLs. }
+    { A running footnote.exe also holds its VC++ runtime (and, before #458, llama.cpp / ggml DLLs). }
     SetAsideDlls;
   end;
   if CurStep = ssPostInstall then

@@ -14,7 +14,12 @@
 //!    again, and renaming it into place;
 //! 6. recording `<file>.sha256` beside it and the install receipt `<state>/plugins/<id>/installed.json`.
 //!
-//! Offline machines install from a file (`--from`), with its `.sig` beside it or given with `--sig`; no request is made.
+//! A plugin can have several files (the GGUF runtime, #458: its library, llama.cpp's and the one CPU module for this processor):
+//! each one has its own `.sha256`, `.sig` and manifest entry, every one is checked before the first is downloaded, and the
+//! receipt records each file's SHA-256.
+//!
+//! Offline machines install from a file (`--from`), with its `.sig` beside it or given with `--sig`; no request is made. The
+//! other files of a plugin are read from the same folder, each with its `.sig` beside it.
 //! Every change takes `<state>/plugins-change.lock`. Before use, `verify_readonly` checks the policy, the receipt against
 //! this engine (ABI, version, platform) and the file against the receipt (SHA-256), and refuses anything that differs; it
 //! never writes. The search engine runs the same checks for the GPU module before each load
@@ -27,6 +32,9 @@ use std::path::{Path, PathBuf};
 
 /// The Vulkan GPU embedding add-on (#677), the first plugin.
 pub const GPU_VULKAN: &str = footnote_search::device::GPU_PLUGIN_ID;
+/// The GGUF runtime (#458): llama.cpp for GGUF embedding models, loaded by the engine only after its files are verified.
+#[cfg(feature = "llama")]
+pub const GGUF_RUNTIME: &str = footnote_search::llama::RUNTIME_PLUGIN_ID;
 /// The plugin ABI this engine loads.
 pub const ABI_VERSION: u32 = footnote_search::device::PLUGIN_ABI_VERSION;
 /// This build's platform, as release files name it.
@@ -53,7 +61,6 @@ pub enum InstallKind {
     /// `<state>/gpu/<asset>`, where the search engine looks for the GPU module.
     GpuModule,
     /// `<state>/plugins/<id>/<asset>`.
-    #[cfg_attr(not(test), allow(dead_code))]
     PluginDir,
 }
 
@@ -69,6 +76,9 @@ pub struct PluginSpec {
     pub platform: &'static str,
     /// The release file name; also the name signed in its `.sig`.
     pub asset_name: &'static str,
+    /// Other release files placed beside `asset_name` in the plugin's folder, each with its own `.sha256`, `.sig` and manifest
+    /// entry under this id (#458).
+    pub companions: &'static [&'static str],
     /// The release the plugin comes from: the engine's own version.
     pub version: String,
     pub abi_version: u32,
@@ -88,6 +98,18 @@ impl PluginSpec {
             InstallKind::GpuModule => footnote_search::device::gpu_module_path(state),
             InstallKind::PluginDir => plugin_dir(state, self.id).join(self.asset_name),
         }
+    }
+
+    /// Every release file of the plugin: the main one, then its companions.
+    pub fn files(&self) -> Vec<&'static str> {
+        std::iter::once(self.asset_name)
+            .chain(self.companions.iter().copied())
+            .collect()
+    }
+
+    /// Where release file `name` of this plugin is placed: beside the main file.
+    fn file_path(&self, state: &Path, name: &str) -> PathBuf {
+        self.binary_path(state).with_file_name(name)
     }
 
     /// The GitLab Releases API address of this plugin's release. Debug builds let local tests point elsewhere.
@@ -126,11 +148,14 @@ impl PluginSpec {
     /// The id and file name are plain names, so neither can reach outside the state folder.
     fn validate(&self) -> Result<()> {
         ensure!(safe_name(self.id), "unexpected plugin id {:?}", self.id);
-        ensure!(
-            safe_name(self.asset_name),
-            "unexpected plugin file name {:?}",
-            self.asset_name
-        );
+        let files = self.files();
+        for (i, name) in files.iter().enumerate() {
+            ensure!(safe_name(name), "unexpected plugin file name {name:?}");
+            ensure!(
+                *name != "installed.json" && !files[..i].contains(name),
+                "plugin file name {name:?} is used twice"
+            );
+        }
         Ok(())
     }
 }
@@ -162,6 +187,7 @@ pub(crate) fn gpu_spec(version: &str) -> PluginSpec {
         asset_name: GPU_ASSET,
         version: version.to_string(),
         abi_version: ABI_VERSION,
+        companions: &[],
         estimated_bytes: 44_000_000,
         pinned_sha256: pinned_gpu_sha256(),
         install_kind: InstallKind::GpuModule,
@@ -170,9 +196,60 @@ pub(crate) fn gpu_spec(version: &str) -> PluginSpec {
     }
 }
 
+/// The GGUF runtime's files on this machine: its library, then llama.cpp's libraries and the CPU module this processor runs
+/// (`None` on a platform the runtime is not built for). Computed once; the names live for the process.
+#[cfg(feature = "llama")]
+fn gguf_files() -> Option<(&'static str, &'static [&'static str])> {
+    use footnote_search::llama as rt;
+    static FILES: std::sync::OnceLock<Option<(&'static str, &'static [&'static str])>> =
+        std::sync::OnceLock::new();
+    *FILES.get_or_init(|| {
+        let variant = rt::host_cpu_variant()?;
+        let library: &'static str = rt::runtime_library_file().leak();
+        let mut companions: Vec<&'static str> = rt::runtime_dependency_files()
+            .into_iter()
+            .map(|s| &*s.leak())
+            .collect();
+        companions.push(rt::cpu_module_file(variant).leak());
+        Some((library, companions.leak()))
+    })
+}
+
+/// The download size of the GGUF runtime with one CPU module, measured on the 0.17.0 build (#458).
+#[cfg(feature = "llama")]
+const GGUF_ESTIMATED_BYTES: u64 = if cfg!(windows) { 5_100_000 } else { 7_100_000 };
+
+/// The GGUF runtime's manifest entry for release `version`, `None` on a platform it is not built for.
+#[cfg(feature = "llama")]
+pub(crate) fn gguf_spec(version: &str) -> Option<PluginSpec> {
+    let (library, companions) = gguf_files()?;
+    Some(PluginSpec {
+        id: GGUF_RUNTIME,
+        name: "GGUF runtime (llama.cpp)",
+        purpose: "Run GGUF embedding models (jina-v5-nano, imported .gguf files) through llama.cpp; the default ONNX models do not need it",
+        trigger: "A GGUF embedding model was selected",
+        platform: current_platform(),
+        asset_name: library,
+        companions,
+        version: version.to_string(),
+        abi_version: footnote_search::llama::RUNTIME_ABI_VERSION,
+        estimated_bytes: GGUF_ESTIMATED_BYTES,
+        pinned_sha256: None,
+        install_kind: InstallKind::PluginDir,
+        release_base_url: RELEASE_API_BASE,
+        job_kind: "gguf.download",
+    })
+}
+
 /// The plugins this engine knows.
 pub fn catalog() -> Vec<PluginSpec> {
-    vec![gpu_spec(env!("CARGO_PKG_VERSION"))]
+    let specs = vec![gpu_spec(env!("CARGO_PKG_VERSION"))];
+    #[cfg(feature = "llama")]
+    let specs: Vec<PluginSpec> = specs
+        .into_iter()
+        .chain(gguf_spec(env!("CARGO_PKG_VERSION")))
+        .collect();
+    specs
 }
 
 fn find(id: &str) -> Result<PluginSpec> {
@@ -202,16 +279,6 @@ impl Ctx {
                 .map(|s| (*s).to_string())
                 .collect(),
         }
-    }
-
-    /// Check `sig_text` for `spec`'s file whose SHA-256 is `sha256`.
-    fn verify(
-        &self,
-        sig_text: &str,
-        spec: &PluginSpec,
-        sha256: &str,
-    ) -> Result<crate::signing::VerifiedSignature> {
-        self.verify_asset(sig_text, spec.asset_name, &spec.version, sha256)
     }
 
     /// Check `sig_text` for the release file `asset` at `version` whose SHA-256 is `sha256`.
@@ -359,6 +426,17 @@ pub struct Receipt {
     /// Whether the release's signed `plugins-manifest.json` listed this file. Receipts written before it read as `false`.
     #[serde(default)]
     pub manifest_verified: bool,
+    /// The plugin's other files (its companions) and their SHA-256 (#458). Receipts written before it read as none.
+    #[serde(default)]
+    pub files: Vec<ReceiptFile>,
+}
+
+/// One companion file of an installed plugin.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ReceiptFile {
+    pub name: String,
+    pub sha256: String,
+    pub size_bytes: u64,
 }
 
 /// Write `bytes` to `path` through a private `<path>.part` renamed over it, so a reader sees the old file or the new one.
@@ -457,6 +535,8 @@ pub(crate) struct Installed {
     pub source: String,
     /// Whether the release's signed `plugins-manifest.json` listed this file.
     pub manifest_verified: bool,
+    /// The companions placed beside it.
+    pub files: Vec<ReceiptFile>,
 }
 
 impl Installed {
@@ -464,7 +544,7 @@ impl Installed {
         json!({
             "id": spec.id, "path": self.path, "version": spec.version, "sha256": self.sha256,
             "cached": self.cached, "signature_key_id": self.signature_key_id, "source": self.source,
-            "manifest_verified": self.manifest_verified,
+            "manifest_verified": self.manifest_verified, "files": self.files,
         })
     }
 }
@@ -489,6 +569,7 @@ fn record_install(state: &Path, spec: &PluginSpec, installed: &Installed) -> Res
             verified_at: now,
             signature_key_id: installed.signature_key_id.clone(),
             manifest_verified: installed.manifest_verified,
+            files: installed.files.clone(),
         },
     )
 }
@@ -506,13 +587,20 @@ fn check_pinned(spec: &PluginSpec, got: &str) -> Result<()> {
 
 // --- Install from the release ---------------------------------------------------------------------------------------------
 
-/// The release files of a plugin: the file, its `.sha256` and its `.sig`, and the release's signed plugin manifest.
-struct ReleaseFiles {
+/// The release addresses of one plugin file: the file, its `.sha256` and its `.sig`.
+struct AssetLinks {
+    name: &'static str,
     file: String,
     sha256: String,
     sig: String,
     /// The size GitLab gives, when it gives one.
     size: Option<u64>,
+}
+
+/// The release files of a plugin, and the release's signed plugin manifest.
+struct ReleaseFiles {
+    /// The main file first, then the companions.
+    assets: Vec<AssetLinks>,
     /// The addresses of `plugins-manifest.json` and its `.sig`; `None` for a release published before the manifest.
     manifest: Option<(String, String)>,
 }
@@ -550,13 +638,6 @@ fn release_files(release_api_url: &str, spec: &PluginSpec) -> Result<ReleaseFile
     let assets = crate::update::asset_links(&release)
         .with_context(|| format!("release v{version} has no published assets yet"))?;
     let find = |wanted: &str| assets.iter().find(|a| a["name"].as_str() == Some(wanted));
-    let name = spec.asset_name;
-    let file =
-        find(name).with_context(|| format!("release v{version} does not publish {name} yet"))?;
-    let sha = find(&format!("{name}.sha256"))
-        .with_context(|| format!("release v{version} publishes no checksum ({name}.sha256)"))?;
-    let sig = find(&format!("{name}.sig"))
-        .with_context(|| format!("release v{version} publishes no signature ({name}.sig)"))?;
     let url = |asset: &Value, of: &str, what: &str| -> Result<String> {
         let url =
             crate::update::asset_url(asset).with_context(|| format!("{of} {what} URL missing"))?;
@@ -566,6 +647,16 @@ fn release_files(release_api_url: &str, spec: &PluginSpec) -> Result<ReleaseFile
         );
         Ok(url.to_string())
     };
+    let mut links = Vec::new();
+    for name in spec.files() {
+        let file = find(name)
+            .with_context(|| format!("release v{version} does not publish {name} yet"))?;
+        let sha = find(&format!("{name}.sha256"))
+            .with_context(|| format!("release v{version} publishes no checksum ({name}.sha256)"))?;
+        let sig = find(&format!("{name}.sig"))
+            .with_context(|| format!("release v{version} publishes no signature ({name}.sig)"))?;
+        links.push((name, file, sha, sig));
+    }
     let manifest = match (find(MANIFEST_NAME), find(&format!("{MANIFEST_NAME}.sig"))) {
         (None, None) => None,
         (Some(m), Some(s)) => Some((
@@ -580,24 +671,30 @@ fn release_files(release_api_url: &str, spec: &PluginSpec) -> Result<ReleaseFile
         ),
     };
     // Every address is checked before any of them is requested.
-    Ok(ReleaseFiles {
-        file: url(file, name, "download")?,
-        sha256: url(sha, name, "checksum")?,
-        sig: url(sig, name, "signature")?,
-        size: file["size"].as_u64().filter(|&s| s > 0),
-        manifest,
-    })
+    let assets = links
+        .into_iter()
+        .map(|(name, file, sha, sig)| {
+            Ok(AssetLinks {
+                name,
+                file: url(file, name, "download")?,
+                sha256: url(sha, name, "checksum")?,
+                sig: url(sig, name, "signature")?,
+                size: file["size"].as_u64().filter(|&s| s > 0),
+            })
+        })
+        .collect::<Result<Vec<_>>>()?;
+    Ok(ReleaseFiles { assets, manifest })
 }
 
-fn fetch_checksum(url: &str, spec: &PluginSpec) -> Result<String> {
+/// The release checksum of `name`; the main file's must be the SHA-256 pinned in the engine, when one is.
+fn fetch_checksum(url: &str, spec: &PluginSpec, name: &str) -> Result<String> {
     let expected =
         crate::models::parse_checksum(&crate::signing::fetch_small_text(url, USER_AGENT)?)
-            .with_context(|| format!("unreadable SHA-256 checksum for {}", spec.asset_name))?;
-    if let Some(pinned) = spec.pinned_sha256 {
+            .with_context(|| format!("unreadable SHA-256 checksum for {name}"))?;
+    if let Some(pinned) = spec.pinned_sha256.filter(|_| name == spec.asset_name) {
         ensure!(
             expected == pinned,
-            "the release checksum of {} ({expected}) is not the SHA-256 pinned in this engine ({pinned}); nothing was downloaded",
-            spec.asset_name
+            "the release checksum of {name} ({expected}) is not the SHA-256 pinned in this engine ({pinned}); nothing was downloaded"
         );
     }
     Ok(expected)
@@ -607,14 +704,13 @@ fn is_sha256(s: &str) -> bool {
     s.len() == 64 && s.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
 }
 
-/// Fetch the release's `plugins-manifest.json` and its `.sig`, check the signature before reading any field, and return
-/// `spec`'s entry, which must be there once and agree with `spec` and with the signed checksum `expected`.
-fn verified_manifest_entry(
+/// Fetch the release's `plugins-manifest.json` and its `.sig`, check the signature before reading any field, then its format
+/// and version.
+fn verified_manifest(
     (manifest_url, sig_url): &(String, String),
     spec: &PluginSpec,
-    expected: &str,
     ctx: &Ctx,
-) -> Result<ManifestEntry> {
+) -> Result<Manifest> {
     let raw = crate::signing::fetch_small_text(manifest_url, USER_AGENT)?;
     let sig = crate::signing::fetch_small_text(sig_url, USER_AGENT)?;
     let manifest_sha = footnote_core::hash(raw.as_bytes());
@@ -633,27 +729,55 @@ fn verified_manifest_entry(
         manifest.version,
         spec.version
     );
+    Ok(manifest)
+}
+
+/// `spec`'s entry for release file `asset` in a verified manifest: there once, and in agreement with `spec` and with the signed
+/// checksum `expected`. A single-file plugin has one entry; a plugin with companions has one per file.
+fn manifest_entry(
+    manifest: &Manifest,
+    spec: &PluginSpec,
+    asset: &str,
+    expected: &str,
+) -> Result<ManifestEntry> {
     let (id, platform) = (spec.id, spec.platform);
-    let mut matching = manifest
+    let listed: Vec<&ManifestEntry> = manifest
         .plugins
         .iter()
-        .filter(|e| e.id == id && e.platform == platform);
-    let entry = matching
-        .next()
-        .with_context(|| format!("{MANIFEST_NAME} lists no {id} for {platform}"))?;
+        .filter(|e| e.id == id && e.platform == platform)
+        .collect();
     ensure!(
-        matching.next().is_none(),
-        "{MANIFEST_NAME} lists {id} for {platform} more than once"
+        !listed.is_empty(),
+        "{MANIFEST_NAME} lists no {id} for {platform}"
     );
+    let entry = if spec.companions.is_empty() {
+        ensure!(
+            listed.len() == 1,
+            "{MANIFEST_NAME} lists {id} for {platform} more than once"
+        );
+        listed[0]
+    } else {
+        let named: Vec<&ManifestEntry> = listed
+            .iter()
+            .copied()
+            .filter(|e| e.asset == asset)
+            .collect();
+        ensure!(
+            named.len() <= 1,
+            "{MANIFEST_NAME} lists {asset} of {id} for {platform} more than once"
+        );
+        *named
+            .first()
+            .with_context(|| format!("{MANIFEST_NAME} lists no {asset} of {id} for {platform}"))?
+    };
     ensure!(
         safe_name(&entry.id) && safe_name(&entry.asset),
         "{MANIFEST_NAME} names an unexpected plugin or file for {id}"
     );
     ensure!(
-        entry.asset == spec.asset_name,
-        "{MANIFEST_NAME} names {} for {id}, not {}",
-        entry.asset,
-        spec.asset_name
+        entry.asset == asset,
+        "{MANIFEST_NAME} names {} for {id}, not {asset}",
+        entry.asset
     );
     ensure!(
         entry.version == spec.version,
@@ -680,6 +804,14 @@ fn verified_manifest_entry(
     Ok(entry.clone())
 }
 
+/// One release file whose checksum, signature and manifest entry were checked before any download.
+struct CheckedAsset<'a> {
+    links: &'a AssetLinks,
+    expected: String,
+    sig_text: String,
+    entry: Option<ManifestEntry>,
+}
+
 /// Download `spec` from its release at `release_api_url`, verify it and place it (see the module comment).
 pub(crate) fn install_release(
     state: &Path,
@@ -692,79 +824,136 @@ pub(crate) fn install_release(
     ensure_allowed(spec, policy_rule(spec, ctx.policy_file.clone())?.as_ref())?;
     let _lock = change_lock(state, spec)?;
     let files = release_files(release_api_url, spec)?;
-    let expected = fetch_checksum(&files.sha256, spec)?;
-    let sig_text = fetch_small_text(&files.sig, USER_AGENT)?;
-    let name = spec.asset_name;
-    let verify = |got: &str| ctx.verify(&sig_text, spec, got);
-    // Refuse a release whose signature does not cover this checksum before downloading anything.
-    verify(&expected)
-        .with_context(|| format!("the signature of {name} is not valid; nothing was downloaded"))?;
-    // `fetch_checksum` already held `expected` to a SHA-256 pinned in the engine.
-    let manifest_entry = files
-        .manifest
-        .as_ref()
-        .map(|m| verified_manifest_entry(m, spec, &expected, ctx))
-        .transpose()
-        .context("nothing was downloaded")?;
-    let manifest_verified = manifest_entry.is_some();
+    // Refuse a release whose signature does not cover a file's checksum before downloading anything.
+    let mut checked = Vec::with_capacity(files.assets.len());
+    for links in &files.assets {
+        let name = links.name;
+        let expected = fetch_checksum(&links.sha256, spec, name)?;
+        let sig_text = fetch_small_text(&links.sig, USER_AGENT)?;
+        ctx.verify_asset(&sig_text, name, &spec.version, &expected)
+            .with_context(|| {
+                format!("the signature of {name} is not valid; nothing was downloaded")
+            })?;
+        checked.push(CheckedAsset {
+            links,
+            expected,
+            sig_text,
+            entry: None,
+        });
+    }
+    // `fetch_checksum` already held the main file's checksum to a SHA-256 pinned in the engine.
+    if let Some(m) = &files.manifest {
+        let manifest = verified_manifest(m, spec, ctx).context("nothing was downloaded")?;
+        for c in &mut checked {
+            c.entry = Some(
+                manifest_entry(&manifest, spec, c.links.name, &c.expected)
+                    .context("nothing was downloaded")?,
+            );
+        }
+    }
+    let manifest_verified = files.manifest.is_some();
 
     let to = spec.binary_path(state);
     let dir = to.parent().context("plugin directory")?;
     crate::state::ensure_private_dir(dir)?;
-    let placed = |sha256: String, key_id: String, cached: bool| Installed {
+    let mut placed = Vec::with_capacity(checked.len());
+    for c in &checked {
+        let name = c.links.name;
+        let dest = spec.file_path(state, name);
+        let part = dir.join(format!("{name}.part"));
+        // The signed manifest's size is exact; without it, GitLab's size with some room, or a fixed ceiling.
+        let max_bytes = match &c.entry {
+            Some(entry) => entry.size,
+            None => c.links.size.map_or(512 * 1024 * 1024, |s| {
+                s.saturating_add(s / 10 + 1024 * 1024)
+            }),
+        };
+        let expected = c.expected.as_str();
+        // Already in place (a repeated enable, an upgrade to identical bytes): kept only if it still passes every check below.
+        // A new download is checked for size, SHA-256, pin and signature on `.part`, before it replaces anything.
+        let fetched = crate::models::fetch_verified(
+            &crate::models::VerifiedDownload {
+                state,
+                job_kind: spec.job_kind,
+                label: name,
+                url: &c.links.file,
+                dest: &dest,
+                part: &part,
+                max_bytes,
+                expected: Some(expected),
+                remove_stale: false,
+            },
+            |got| {
+                format!(
+                    "the SHA-256 of {name} ({got}) does not match the release checksum ({expected}); nothing was kept"
+                )
+            },
+            |file, got| {
+                if let Some(entry) = &c.entry {
+                    let size = std::fs::metadata(file)?.len();
+                    ensure!(
+                        size == entry.size,
+                        "{name} is {size} bytes but {MANIFEST_NAME} lists {} bytes; nothing was kept",
+                        entry.size
+                    );
+                }
+                if name == spec.asset_name {
+                    check_pinned(spec, got)?;
+                }
+                ctx.verify_asset(&c.sig_text, name, &spec.version, got)
+                    .with_context(|| {
+                        format!("the signature of {name} is not valid; nothing was kept")
+                    })
+            },
+        )?;
+        record_hash(&dest, &fetched.sha256)?;
+        placed.push((name, dest, fetched));
+    }
+    let mut placed = placed.into_iter();
+    let (_, _, main) = placed.next().context("a plugin has at least one file")?;
+    let companions = placed
+        .map(|(name, dest, f)| receipt_file(name, &dest, f.sha256))
+        .collect::<Result<Vec<_>>>()?;
+    let cached = main.cached && checked.len() == 1;
+    let done = Installed {
         path: to.clone(),
-        sha256,
+        sha256: main.sha256,
         cached,
-        signature_key_id: Some(key_id),
-        source: files.file.clone(),
+        signature_key_id: Some(main.checked.key_id),
+        source: files.assets[0].file.clone(),
         manifest_verified,
+        files: companions,
     };
-
-    let part = dir.join(format!("{name}.part"));
-    // The signed manifest's size is exact; without it, GitLab's size with some room, or a fixed ceiling.
-    let max_bytes = match &manifest_entry {
-        Some(entry) => entry.size,
-        None => files.size.map_or(512 * 1024 * 1024, |s| {
-            s.saturating_add(s / 10 + 1024 * 1024)
-        }),
-    };
-    // Already in place (a repeated enable, an upgrade to identical bytes): kept only if it still passes every check below.
-    // A new download is checked for size, SHA-256, pin and signature on `.part`, before it replaces anything.
-    let fetched = crate::models::fetch_verified(
-        &crate::models::VerifiedDownload {
-            state,
-            job_kind: spec.job_kind,
-            label: name,
-            url: &files.file,
-            dest: &to,
-            part: &part,
-            max_bytes,
-            expected: Some(&expected),
-            remove_stale: false,
-        },
-        |got| {
-            format!(
-                "the SHA-256 of {name} ({got}) does not match the release checksum ({expected}); nothing was kept"
-            )
-        },
-        |file, got| {
-            if let Some(entry) = &manifest_entry {
-                let size = std::fs::metadata(file)?.len();
-                ensure!(
-                    size == entry.size,
-                    "{name} is {size} bytes but {MANIFEST_NAME} lists {} bytes; nothing was kept",
-                    entry.size
-                );
-            }
-            check_pinned(spec, got)?;
-            verify(got)
-                .with_context(|| format!("the signature of {name} is not valid; nothing was kept"))
-        },
-    )?;
-    record_hash(&to, &fetched.sha256)?;
-    let done = placed(fetched.sha256, fetched.checked.key_id, fetched.cached);
+    remove_strays(state, spec);
     record_install(state, spec, &done)?;
     Ok(done)
+}
+
+fn receipt_file(name: &str, path: &Path, sha256: String) -> Result<ReceiptFile> {
+    Ok(ReceiptFile {
+        name: name.to_string(),
+        sha256,
+        size_bytes: std::fs::metadata(path)?.len(),
+    })
+}
+
+/// Remove shared libraries a plugin's folder holds besides its own files (a CPU module chosen for another processor, #458): the
+/// GGUF runtime refuses a folder with a library its receipt does not list. Only for plugins with their own folder.
+fn remove_strays(state: &Path, spec: &PluginSpec) {
+    if spec.install_kind != InstallKind::PluginDir {
+        return;
+    }
+    let files = spec.files();
+    let dir = plugin_dir(state, spec.id);
+    for entry in std::fs::read_dir(&dir).into_iter().flatten().flatten() {
+        let name = entry.file_name().to_string_lossy().into_owned();
+        if name.ends_with(std::env::consts::DLL_SUFFIX) && !files.contains(&name.as_str()) {
+            let path = dir.join(&name);
+            if std::fs::remove_file(&path).is_ok() {
+                remove_hash(&path);
+            }
+        }
+    }
 }
 
 // --- Install from a file (offline) ----------------------------------------------------------------------------------------
@@ -797,20 +986,23 @@ fn copy_private(from: &Path, to: &Path) -> Result<()> {
     Ok(())
 }
 
-/// Install `spec` from a local file without any network request. The file needs a valid signature (`sig`, or `<file>.sig`
-/// beside it); a plugin whose SHA-256 is pinned in the engine may come without one. A signature that is there is always
-/// checked.
-pub(crate) fn install_file(
-    state: &Path,
+/// One local file checked for an offline install: its source, SHA-256 and signing key.
+struct LocalFile {
+    name: &'static str,
+    from: PathBuf,
+    sha256: String,
+    key_id: Option<String>,
+}
+
+/// Check local file `from` as release file `name` of `spec`: a regular file, the pin (main file), and a valid signature (`sig`
+/// or `<file>.sig`). Only a main file whose SHA-256 is pinned in the engine may come without a signature.
+fn check_local(
     spec: &PluginSpec,
+    name: &'static str,
     from: &Path,
     sig: Option<&Path>,
     ctx: &Ctx,
-) -> Result<Installed> {
-    spec.validate()?;
-    ensure_allowed(spec, policy_rule(spec, ctx.policy_file.clone())?.as_ref())?;
-    let _lock = change_lock(state, spec)?;
-    let name = spec.asset_name;
+) -> Result<LocalFile> {
     footnote_core::no_links(from)?;
     ensure!(
         std::fs::symlink_metadata(from)
@@ -820,11 +1012,14 @@ pub(crate) fn install_file(
         from.display()
     );
     let got = crate::models::sha256_file(from)?;
-    check_pinned(spec, &got)?;
+    let main = name == spec.asset_name;
+    if main {
+        check_pinned(spec, &got)?;
+    }
     let sig_path = sig.map_or_else(|| sibling_sig(from), Path::to_path_buf);
-    let signature_key_id = match read_sig(&sig_path, sig.is_some())? {
+    let key_id = match read_sig(&sig_path, sig.is_some())? {
         Some(text) => Some(
-            ctx.verify(&text, spec, &got)
+            ctx.verify_asset(&text, name, &spec.version, &got)
                 .with_context(|| {
                     format!(
                         "the signature of {name} ({}) is not valid; nothing was installed",
@@ -835,54 +1030,91 @@ pub(crate) fn install_file(
         ),
         None => {
             ensure!(
-                spec.pinned_sha256.is_some(),
+                main && spec.pinned_sha256.is_some(),
                 "no signature for {}: put {name}.sig beside it or pass --sig; nothing was installed",
                 from.display()
             );
             None
         }
     };
+    Ok(LocalFile {
+        name,
+        from: from.to_path_buf(),
+        sha256: got,
+        key_id,
+    })
+}
+
+/// Install `spec` from a local file without any network request. The file needs a valid signature (`sig`, or `<file>.sig`
+/// beside it); a plugin whose SHA-256 is pinned in the engine may come without one. A signature that is there is always
+/// checked. A plugin's other files are taken from the same folder, each with its `.sig` beside it.
+pub(crate) fn install_file(
+    state: &Path,
+    spec: &PluginSpec,
+    from: &Path,
+    sig: Option<&Path>,
+    ctx: &Ctx,
+) -> Result<Installed> {
+    spec.validate()?;
+    ensure_allowed(spec, policy_rule(spec, ctx.policy_file.clone())?.as_ref())?;
+    let _lock = change_lock(state, spec)?;
+    // Every file is checked before the first one is placed.
+    let mut local = vec![check_local(spec, spec.asset_name, from, sig, ctx)?];
+    let folder = from.parent().unwrap_or_else(|| Path::new("."));
+    for name in spec.companions {
+        local.push(check_local(spec, name, &folder.join(name), None, ctx)?);
+    }
 
     let to = spec.binary_path(state);
     let dir = to.parent().context("plugin directory")?;
     crate::state::ensure_private_dir(dir)?;
-    let part = dir.join(format!("{name}.part"));
-    let _ = std::fs::remove_file(&part);
-    let res = (|| -> Result<()> {
-        copy_private(from, &part)?;
-        // The copy is what gets placed: check it is still the file whose hash and signature were checked.
-        ensure!(
-            crate::models::sha256_file(&part)? == got,
-            "{} changed while it was being installed; nothing was kept",
-            from.display()
-        );
-        std::fs::rename(&part, &to).with_context(|| {
-            format!(
-                "could not place {} (stop any process using it and try again)",
-                to.display()
-            )
-        })?;
-        record_hash(&to, &got)
-    })();
-    if res.is_err() {
+    for f in &local {
+        let dest = spec.file_path(state, f.name);
+        let part = dir.join(format!("{}.part", f.name));
         let _ = std::fs::remove_file(&part);
+        let res = (|| -> Result<()> {
+            copy_private(&f.from, &part)?;
+            // The copy is what gets placed: check it is still the file whose hash and signature were checked.
+            ensure!(
+                crate::models::sha256_file(&part)? == f.sha256,
+                "{} changed while it was being installed; nothing was kept",
+                f.from.display()
+            );
+            std::fs::rename(&part, &dest).with_context(|| {
+                format!(
+                    "could not place {} (stop any process using it and try again)",
+                    dest.display()
+                )
+            })?;
+            record_hash(&dest, &f.sha256)
+        })();
+        if res.is_err() {
+            let _ = std::fs::remove_file(&part);
+        }
+        res?;
     }
-    res?;
+    let mut local = local.into_iter();
+    let main = local.next().context("a plugin has at least one file")?;
+    let files = local
+        .map(|f| receipt_file(f.name, &spec.file_path(state, f.name), f.sha256))
+        .collect::<Result<Vec<_>>>()?;
     let done = Installed {
         path: to,
-        sha256: got,
+        sha256: main.sha256,
         cached: false,
-        signature_key_id,
+        signature_key_id: main.key_id,
         source: format!("file:{}", std::path::absolute(from)?.display()),
         manifest_verified: false,
+        files,
     };
+    remove_strays(state, spec);
     record_install(state, spec, &done)?;
     Ok(done)
 }
 
 // --- Verify and load ------------------------------------------------------------------------------------------------------
 
-/// Check `receipt` against this engine and the file on disk against `receipt`; each refusal names what differs.
+/// Check `receipt` against this engine and the files on disk against `receipt`; each refusal names what differs.
 fn check_install(state: &Path, spec: &PluginSpec, receipt: &Receipt) -> Result<PathBuf> {
     let id = spec.id;
     ensure!(
@@ -908,25 +1140,39 @@ fn check_install(state: &Path, spec: &PluginSpec, receipt: &Receipt) -> Result<P
         receipt.platform,
         spec.platform
     );
+    let check_file = |path: &Path, sha256: &str| -> Result<String> {
+        footnote_core::no_links(path)?;
+        ensure!(
+            std::fs::symlink_metadata(path).is_ok_and(|m| m.is_file()),
+            "plugin {id} is missing its file {}",
+            path.display()
+        );
+        let got = crate::models::sha256_file(path)?;
+        ensure!(
+            got == sha256,
+            "plugin {id} SHA-256 mismatch: {} hashes to {got} but was installed as {sha256}; reinstall it",
+            path.display()
+        );
+        Ok(got)
+    };
     let bin = spec.binary_path(state);
-    footnote_core::no_links(&bin)?;
-    ensure!(
-        std::fs::symlink_metadata(&bin).is_ok_and(|m| m.is_file()),
-        "plugin {id} is missing its file {}",
-        bin.display()
-    );
-    let got = crate::models::sha256_file(&bin)?;
-    ensure!(
-        got == receipt.sha256,
-        "plugin {id} SHA-256 mismatch: {} hashes to {got} but was installed as {}; reinstall it",
-        bin.display(),
-        receipt.sha256
-    );
+    let got = check_file(&bin, &receipt.sha256)?;
     check_pinned(spec, &got)?;
+    let mut recorded: Vec<&str> = receipt.files.iter().map(|f| f.name.as_str()).collect();
+    recorded.sort_unstable();
+    let mut wanted: Vec<&str> = spec.companions.to_vec();
+    wanted.sort_unstable();
+    ensure!(
+        recorded == wanted,
+        "plugin {id} was installed with the files {recorded:?}; this engine needs {wanted:?} on this machine; reinstall it"
+    );
+    for f in &receipt.files {
+        check_file(&spec.file_path(state, &f.name), &f.sha256)?;
+    }
     Ok(bin)
 }
 
-/// Verify an installed plugin (policy, receipt, ABI, version, platform, SHA-256) without writing anything.
+// Verify an installed plugin (policy, receipt, ABI, version, platform, SHA-256) without writing anything.
 pub(crate) fn verify_readonly(
     state: &Path,
     spec: &PluginSpec,
@@ -1006,7 +1252,7 @@ fn entry(state: &Path, spec: &PluginSpec, policy_file: Option<PathBuf>) -> Value
         "policy": policy_json(&policy_rule(spec, policy_file)),
         "needs_upgrade": installed && needs_upgrade(spec, r),
         "abi_mismatch": r.is_some_and(|r| r.abi_version != spec.abi_version),
-        "job_kind": spec.job_kind,
+        "job_kind": spec.job_kind, "files": spec.files(),
     })
 }
 
@@ -1068,7 +1314,7 @@ pub fn refresh_note(state: &Path, new_version: &str) -> Value {
 // --- Commands -------------------------------------------------------------------------------------------------------------
 
 /// What is asked of the user before anything is fetched.
-fn offer(spec: &PluginSpec) -> Value {
+pub(crate) fn offer(spec: &PluginSpec) -> Value {
     json!({
         "needs_consent": true,
         "installed": false,
@@ -1078,7 +1324,7 @@ fn offer(spec: &PluginSpec) -> Value {
             "abi_version": spec.abi_version, "size_bytes": spec.estimated_bytes,
             "source": spec.release_page(), "verification": spec.verification(),
             "command": format!("footnote plugins install {} --yes", spec.id),
-            "job_kind": spec.job_kind,
+            "job_kind": spec.job_kind, "files": spec.files(),
         }
     })
 }
@@ -1152,20 +1398,59 @@ pub fn install(
     )
 }
 
-/// Remove `spec`'s file, recorded hash, half-written copy and receipt; nothing is removed while `blocked`. Returns whether
-/// the file is gone. The caller holds the change lock.
+/// What a GGUF model needs before it is downloaded or used (#458): `None` when the GGUF runtime is installed and verified;
+/// otherwise, without consent (`yes` or a company pre-approval), the runtime's offer, and nothing is fetched; with consent, the
+/// runtime is downloaded, verified and placed first.
+#[cfg(feature = "llama")]
+pub(crate) fn gguf_runtime_for_model(state: &Path, yes: bool) -> Result<Option<Value>> {
+    let spec = gguf_spec(env!("CARGO_PKG_VERSION"))
+        .context("the GGUF runtime is not built for this platform")?;
+    runtime_for_model_with(state, &spec, yes, &spec.release_api_url(), &Ctx::runtime())
+}
+
+/// `gguf_runtime_for_model` for `spec`, its release and trust (tests use their own).
+#[cfg_attr(not(feature = "llama"), allow(dead_code))]
+fn runtime_for_model_with(
+    state: &Path,
+    spec: &PluginSpec,
+    yes: bool,
+    release_api_url: &str,
+    ctx: &Ctx,
+) -> Result<Option<Value>> {
+    if verify_readonly(state, spec, ctx.policy_file.clone()).is_ok() {
+        return Ok(None);
+    }
+    let out = install_with(state, spec, yes, None, None, release_api_url, ctx)?;
+    if out["needs_consent"] == json!(true) {
+        return Ok(Some(out));
+    }
+    verify_readonly(state, spec, ctx.policy_file.clone())?;
+    Ok(None)
+}
+
+/// Remove `spec`'s files, recorded hashes, half-written copies and receipt; nothing is removed while `blocked`. Returns whether
+/// every file is gone (a library a running process holds stays until it exits, and so does the receipt). The caller holds the
+/// change lock.
 pub(crate) fn remove_files(state: &Path, spec: &PluginSpec, blocked: bool) -> bool {
     if blocked {
         return false;
     }
     let to = spec.binary_path(state);
     let dir = to.parent().map(Path::to_path_buf);
-    if let Some(dir) = &dir {
-        let _ = std::fs::remove_file(dir.join(format!("{}.part", spec.asset_name)));
+    remove_strays(state, spec);
+    let mut removed = true;
+    for name in spec.files() {
+        let path = spec.file_path(state, name);
+        if let Some(dir) = &dir {
+            let _ = std::fs::remove_file(dir.join(format!("{name}.part")));
+        }
+        if !path.exists() || std::fs::remove_file(&path).is_ok() {
+            remove_hash(&path);
+        } else {
+            removed = false;
+        }
     }
-    let removed = !to.exists() || std::fs::remove_file(&to).is_ok();
     if removed {
-        remove_hash(&to);
         forget_receipt(state, spec.id);
         if let Some(dir) = dir {
             let _ = std::fs::remove_dir(dir);
@@ -1303,6 +1588,7 @@ mod tests {
             trigger: "Always, in tests",
             platform: current_platform(),
             asset_name: "test-plugin.bin",
+            companions: &[],
             version: version.to_string(),
             abi_version: ABI_VERSION,
             estimated_bytes: 64,
@@ -2181,5 +2467,389 @@ mod tests {
             let id = crate::signing::key_id(&crate::signing::unhex(&key).unwrap());
             assert!(text.contains(&id), "{text}");
         }
+    }
+
+    // --- Plugins with several files (#458) -----------------------------------------------------------------------------------
+
+    /// A shared-library file name of this platform, for the folder checks.
+    fn lib(stem: &str) -> &'static str {
+        format!("{stem}{}", std::env::consts::DLL_SUFFIX).leak()
+    }
+
+    /// A plugin shaped like the GGUF runtime: a main library, a dependency and one CPU module.
+    fn multi_spec(version: &str) -> PluginSpec {
+        let companions: &'static [&'static str] = vec![lib("multi-dep"), lib("multi-cpu")].leak();
+        PluginSpec {
+            id: "multi-plugin",
+            asset_name: lib("multi-main"),
+            companions,
+            job_kind: "multi.download",
+            ..test_spec(version)
+        }
+    }
+
+    /// The bytes of each file of `spec` at `version`.
+    fn multi_files(spec: &PluginSpec) -> Vec<(&'static str, Vec<u8>)> {
+        spec.files()
+            .into_iter()
+            .map(|n| (n, format!("{n} for {}", spec.version).into_bytes()))
+            .collect()
+    }
+
+    fn manifest_for(files: &[(&'static str, Vec<u8>)], spec: &PluginSpec) -> String {
+        let plugins: Vec<Value> = files
+            .iter()
+            .map(|(name, bytes)| {
+                json!({"id": spec.id, "platform": current_platform(), "asset": name, "version": spec.version,
+                    "abi_version": spec.abi_version, "size": bytes.len(), "sha256": footnote_core::hash(bytes)})
+            })
+            .collect();
+        let m = json!({"format": 1, "version": spec.version, "plugins": plugins});
+        format!("{}\n", serde_json::to_string_pretty(&m).unwrap())
+    }
+
+    /// A release of `files`, each served with `served` bytes (the signed ones by default), its checksum and `sig`, and the
+    /// manifest when given.
+    fn multi_release(
+        files: &[(&'static str, Vec<u8>)],
+        served: &[(&'static str, Vec<u8>)],
+        sigs: Vec<String>,
+        manifest: Option<(String, String)>,
+    ) -> Server {
+        let files = files.to_vec();
+        let served = served.to_vec();
+        Server::start(move |base: &str| {
+            let mut links = Vec::new();
+            let mut routes = Vec::new();
+            for (i, (name, bytes)) in files.iter().enumerate() {
+                links.push(json!({"name": name, "direct_asset_url": format!("{base}/f/{name}")}));
+                links.push(json!({"name": format!("{name}.sha256"), "direct_asset_url": format!("{base}/s/{name}")}));
+                links.push(json!({"name": format!("{name}.sig"), "direct_asset_url": format!("{base}/g/{name}")}));
+                let body = served
+                    .iter()
+                    .find(|(n, _)| n == name)
+                    .map_or_else(|| bytes.clone(), |(_, b)| b.clone());
+                routes.push((format!("/f/{name}"), body));
+                routes.push((
+                    format!("/s/{name}"),
+                    format!("{}  {name}\n", footnote_core::hash(bytes)).into_bytes(),
+                ));
+                routes.push((format!("/g/{name}"), sigs[i].clone().into_bytes()));
+            }
+            if let Some((raw, sig)) = &manifest {
+                links.push(
+                    json!({"name": MANIFEST_NAME, "direct_asset_url": format!("{base}/manifest")}),
+                );
+                links.push(json!({"name": "plugins-manifest.json.sig", "direct_asset_url": format!("{base}/manifest.sig")}));
+                routes.push(("/manifest".to_string(), raw.clone().into_bytes()));
+                routes.push(("/manifest.sig".to_string(), sig.clone().into_bytes()));
+            }
+            let rel = json!({"tag_name": "v0", "assets": {"links": links}});
+            routes.push(("/release".to_string(), rel.to_string().into_bytes()));
+            routes
+        })
+    }
+
+    fn sign_all(f: &Fixture, files: &[(&'static str, Vec<u8>)], version: &str) -> Vec<String> {
+        files
+            .iter()
+            .map(|(name, bytes)| {
+                sign_detached(&f.pkcs8, name, version, &footnote_core::hash(bytes)).unwrap()
+            })
+            .collect()
+    }
+
+    fn downloads(server: &Server) -> Vec<String> {
+        server
+            .hits()
+            .into_iter()
+            .filter(|h| h.starts_with("/f/"))
+            .collect()
+    }
+
+    #[test]
+    fn a_plugin_with_several_files_checks_records_and_removes_each_one() {
+        let f = Fixture::new();
+        let state = f.state();
+        let spec = multi_spec("0.17.0");
+        assert!(spec.validate().is_ok());
+        let files = multi_files(&spec);
+        let raw = manifest_for(&files, &spec);
+        let server = multi_release(
+            &files,
+            &[],
+            sign_all(&f, &files, "0.17.0"),
+            Some((raw.clone(), sign_manifest(&f.pkcs8, &raw, "0.17.0"))),
+        );
+
+        // The offer names every file and fetches nothing.
+        let offer = f.install(&spec, &server, false).unwrap();
+        assert_eq!(offer["needs_consent"], true);
+        assert_eq!(
+            offer["plugin"]["files"].as_array().unwrap().len(),
+            3,
+            "{offer}"
+        );
+        assert!(server.hits().is_empty());
+
+        let out = f.install(&spec, &server, true).unwrap();
+        assert_eq!(out["result"]["manifest_verified"], true, "{out}");
+        for (name, bytes) in &files {
+            assert_eq!(&std::fs::read(spec.file_path(&state, name)).unwrap(), bytes);
+        }
+        let receipt = read_receipt(&state, spec.id).unwrap().unwrap();
+        let mut names: Vec<&str> = receipt.files.iter().map(|f| f.name.as_str()).collect();
+        names.sort_unstable();
+        let mut want = spec.companions.to_vec();
+        want.sort_unstable();
+        assert_eq!(names, want);
+        assert!(verify_readonly(&state, &spec, Some(f.policy())).is_ok());
+        assert_eq!(
+            list_with(&state, std::slice::from_ref(&spec), Some(f.policy()))["plugins"][0]["verified"],
+            true
+        );
+
+        // A companion changed on disk is refused before use, by name.
+        let cpu = spec.file_path(&state, spec.companions[1]);
+        std::fs::write(&cpu, b"tampered").unwrap();
+        let err = verify_readonly(&state, &spec, Some(f.policy())).unwrap_err();
+        assert!(format!("{err:#}").contains("SHA-256 mismatch"), "{err:#}");
+
+        // A receipt that lists other companions than this machine needs (another CPU module) is refused.
+        let mut other = read_receipt(&state, spec.id).unwrap().unwrap();
+        other.files[1].name = lib("multi-other-cpu").to_string();
+        write_receipt(&state, &other).unwrap();
+        let err = verify_readonly(&state, &spec, Some(f.policy())).unwrap_err();
+        assert!(format!("{err:#}").contains("reinstall it"), "{err:#}");
+
+        // Reinstalling restores the file, and a library left from another machine's install is removed.
+        let stray = spec.file_path(&state, lib("multi-old-cpu"));
+        std::fs::write(&stray, b"old module").unwrap();
+        f.install(&spec, &server, true).unwrap();
+        assert!(!stray.exists());
+        assert!(verify_readonly(&state, &spec, Some(f.policy())).is_ok());
+
+        let out = remove_spec(&state, &spec).unwrap();
+        assert_eq!(out["removed"], true, "{out}");
+        for name in spec.files() {
+            assert!(!spec.file_path(&state, name).exists(), "{name}");
+        }
+        assert!(!plugin_dir(&state, spec.id).exists());
+    }
+
+    #[test]
+    fn a_bad_companion_is_refused_before_anything_is_downloaded() {
+        let f = Fixture::new();
+        let spec = multi_spec("0.17.0");
+        let files = multi_files(&spec);
+
+        // Signed by another key.
+        let (other, _) = keypair();
+        let mut sigs = sign_all(&f, &files, "0.17.0");
+        sigs[2] = sign_detached(
+            &other,
+            files[2].0,
+            "0.17.0",
+            &footnote_core::hash(&files[2].1),
+        )
+        .unwrap();
+        let server = multi_release(&files, &[], sigs, None);
+        let err = f.install(&spec, &server, true).unwrap_err();
+        let text = format!("{err:#}");
+        assert!(
+            text.contains(&format!("the signature of {} is not valid", files[2].0)),
+            "{text}"
+        );
+        assert!(text.contains("nothing was downloaded"), "{text}");
+        assert!(downloads(&server).is_empty(), "{:?}", server.hits());
+
+        // Signed for another version (a mismatched runtime).
+        let mut sigs = sign_all(&f, &files, "0.17.0");
+        sigs[1] = sign_detached(
+            &f.pkcs8,
+            files[1].0,
+            "0.16.0",
+            &footnote_core::hash(&files[1].1),
+        )
+        .unwrap();
+        let server = multi_release(&files, &[], sigs, None);
+        assert!(f.install(&spec, &server, true).is_err());
+        assert!(downloads(&server).is_empty());
+
+        // The signed manifest leaves a companion out, or lists it for another ABI.
+        for edit in [0, 1] {
+            let raw = manifest_for(&files, &spec);
+            let mut m: Value = serde_json::from_str(&raw).unwrap();
+            if edit == 0 {
+                m["plugins"].as_array_mut().unwrap().pop();
+            } else {
+                m["plugins"][1]["abi_version"] = json!(ABI_VERSION + 1);
+            }
+            let raw = serde_json::to_string(&m).unwrap();
+            let server = multi_release(
+                &files,
+                &[],
+                sign_all(&f, &files, "0.17.0"),
+                Some((raw.clone(), sign_manifest(&f.pkcs8, &raw, "0.17.0"))),
+            );
+            let err = f.install(&spec, &server, true).unwrap_err();
+            let text = format!("{err:#}");
+            assert!(text.contains("nothing was downloaded"), "{text}");
+            assert!(
+                text.contains(if edit == 0 {
+                    "lists no"
+                } else {
+                    "this engine needs ABI"
+                }),
+                "{text}"
+            );
+            assert!(downloads(&server).is_empty());
+        }
+
+        // A companion whose download differs from its signed checksum is not kept, and no receipt is written.
+        let server = multi_release(
+            &files,
+            &[(files[2].0, b"swapped".to_vec())],
+            sign_all(&f, &files, "0.17.0"),
+            None,
+        );
+        let err = f.install(&spec, &server, true).unwrap_err();
+        assert!(format!("{err:#}").contains("SHA-256"), "{err:#}");
+        assert!(!spec.file_path(&f.state(), files[2].0).exists());
+        assert!(!receipt_path(&f.state(), spec.id).exists());
+        assert!(verify_readonly(&f.state(), &spec, Some(f.policy())).is_err());
+    }
+
+    #[test]
+    fn a_plugin_with_several_files_installs_offline_from_one_folder() {
+        let f = Fixture::new();
+        let state = f.state();
+        let spec = multi_spec(env!("CARGO_PKG_VERSION"));
+        let files = multi_files(&spec);
+        let folder = f.dir.path().join("download");
+        std::fs::create_dir_all(&folder).unwrap();
+        for (name, bytes) in &files {
+            std::fs::write(folder.join(name), bytes).unwrap();
+        }
+        let main = folder.join(spec.asset_name);
+        let ctx = f.ctx();
+        std::fs::write(
+            sibling_sig(&main),
+            sign_detached(
+                &f.pkcs8,
+                files[0].0,
+                &spec.version,
+                &footnote_core::hash(&files[0].1),
+            )
+            .unwrap(),
+        )
+        .unwrap();
+        // The companions' signatures are missing: refused, and nothing is placed, not even the checked main file.
+        let err = install_file(&state, &spec, &main, None, &ctx).unwrap_err();
+        assert!(format!("{err:#}").contains("no signature"), "{err:#}");
+        assert!(!spec.binary_path(&state).exists());
+        for (name, bytes) in &files[1..] {
+            std::fs::write(
+                sibling_sig(&folder.join(name)),
+                sign_detached(&f.pkcs8, name, &spec.version, &footnote_core::hash(bytes)).unwrap(),
+            )
+            .unwrap();
+        }
+        let done = install_file(&state, &spec, &main, None, &ctx).unwrap();
+        assert_eq!(done.files.len(), 2);
+        assert!(verify_readonly(&state, &spec, Some(f.policy())).is_ok());
+    }
+
+    #[test]
+    fn a_runtime_for_a_model_is_offered_then_installed_only_with_consent() {
+        let f = Fixture::new();
+        let state = f.state();
+        let spec = multi_spec("0.17.0");
+        let files = multi_files(&spec);
+        let server = multi_release(&files, &[], sign_all(&f, &files, "0.17.0"), None);
+        let url = format!("{}/release", server.base);
+        let ctx = f.ctx();
+
+        // Declined (no consent): the offer, with version and size, and no request at all.
+        let offer = runtime_for_model_with(&state, &spec, false, &url, &ctx)
+            .unwrap()
+            .unwrap();
+        assert_eq!(offer["needs_consent"], true);
+        assert_eq!(offer["plugin"]["version"], "0.17.0");
+        assert_eq!(offer["plugin"]["size_bytes"], spec.estimated_bytes);
+        assert!(server.hits().is_empty(), "{:?}", server.hits());
+        assert!(!receipt_path(&state, spec.id).exists());
+
+        // Forbidden by the company: refused, nothing fetched.
+        std::fs::write(
+            f.policy(),
+            r#"{"plugins": {"multi-plugin": {"action": "forbid", "reason": "no side downloads"}}}"#,
+        )
+        .unwrap();
+        let err = runtime_for_model_with(&state, &spec, true, &url, &ctx).unwrap_err();
+        assert!(format!("{err:#}").contains("no side downloads"), "{err:#}");
+        assert!(server.hits().is_empty());
+        std::fs::remove_file(f.policy()).unwrap();
+
+        // Accepted: installed and verified; asked again, nothing more is fetched.
+        assert!(
+            runtime_for_model_with(&state, &spec, true, &url, &ctx)
+                .unwrap()
+                .is_none()
+        );
+        assert!(verify_readonly(&state, &spec, Some(f.policy())).is_ok());
+        let hits = server.hits().len();
+        assert!(
+            runtime_for_model_with(&state, &spec, false, &url, &ctx)
+                .unwrap()
+                .is_none()
+        );
+        assert_eq!(server.hits().len(), hits);
+
+        // Removed: offered again.
+        remove_spec(&state, &spec).unwrap();
+        assert!(
+            runtime_for_model_with(&state, &spec, false, &url, &ctx)
+                .unwrap()
+                .is_some()
+        );
+    }
+
+    #[cfg(feature = "llama")]
+    #[test]
+    fn the_gguf_runtime_entry_names_its_files_for_this_processor() {
+        let Some(spec) = gguf_spec("0.17.0") else {
+            return; // not built for this platform
+        };
+        assert!(spec.validate().is_ok());
+        assert_eq!(spec.id, GGUF_RUNTIME);
+        assert_eq!(spec.install_kind, InstallKind::PluginDir);
+        assert_eq!(
+            spec.asset_name,
+            footnote_search::llama::runtime_library_file()
+        );
+        let cpu: Vec<&&str> = spec
+            .companions
+            .iter()
+            .filter(|n| n.contains("ggml-cpu-"))
+            .collect();
+        assert_eq!(
+            cpu.len(),
+            1,
+            "exactly one CPU module: {:?}",
+            spec.companions
+        );
+        let variant = footnote_search::llama::host_cpu_variant().unwrap();
+        assert_eq!(*cpu[0], footnote_search::llama::cpu_module_file(variant));
+        for dep in footnote_search::llama::runtime_dependency_files() {
+            assert!(spec.companions.contains(&dep.as_str()), "{dep}");
+        }
+        assert!(!spec.companions.iter().any(|n| n.contains("llama-common")));
+        let t = tempfile::tempdir().unwrap();
+        assert_eq!(
+            receipt_path(t.path(), spec.id),
+            footnote_search::llama::runtime_receipt_path(t.path())
+        );
+        assert!(catalog().iter().any(|s| s.id == GGUF_RUNTIME));
     }
 }

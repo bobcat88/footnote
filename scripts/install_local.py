@@ -1,5 +1,10 @@
 #!/usr/bin/env python3
-"""Rebuild and install the local Footnote binary, preserving gpu-module on Windows."""
+"""Rebuild and install the local Footnote binary, preserving gpu-module on Windows.
+
+Since #458 the engine links no llama.cpp: GGUF models run on the optional GGUF runtime, a signed plugin in the state folder.
+Libraries that older installers put beside the engine (llama.dll, ggml*.dll, ggml-cpu-*.dll) are set aside. A local build has
+no published runtime of its version, so `--gguf-runtime` builds crates/gguf-runtime and places it with an install receipt, as
+`footnote plugins install gguf-runtime` would, for this machine only (no release signature: source "local-build")."""
 
 from __future__ import annotations
 
@@ -14,7 +19,10 @@ from pathlib import Path
 from typing import Any, Callable, Mapping, Sequence
 
 
-BINARY_MARKERS = (b"llama.dll", b"ggml-vulkan.dll")
+BINARY_MARKERS = (b"llama.dll", b"ggml-vulkan.dll", b"footnote_gguf")
+# What installers and local builds before #458 put beside the engine; the engine no longer loads them from there.
+LLAMA_DLLS = ("llama.dll", "ggml.dll", "ggml-base.dll", "llama-common.dll")
+RUNTIME_MANIFEST = Path("crates") / "gguf-runtime" / "Cargo.toml"
 
 
 def default_install_dir(
@@ -118,13 +126,13 @@ def features_include_gpu_module(features: str) -> bool:
 
 def build_env(
     base_env: Mapping[str, str],
-    use_gpu_module: bool,
+    builds_llama: bool,
     platform: str = sys.platform,
     llvm_bin: Path = Path(r"C:\Program Files\LLVM\bin"),
 ) -> dict[str, str]:
-    """Prepare environment variables for cargo build."""
+    """Prepare environment variables for cargo build; building llama.cpp (the GGUF runtime) needs a steadier CMake."""
     env = dict(base_env)
-    if platform == "win32" and use_gpu_module:
+    if platform == "win32" and builds_llama:
         env["RUSTC_WRAPPER"] = ""
         env["CMAKE_BUILD_PARALLEL_LEVEL"] = "1"
         env["MSBUILDDISABLENODEREUSE"] = "1"
@@ -139,6 +147,127 @@ def build_cargo_cmd(features: str) -> list[str]:
     if features:
         cmd.extend(["--features", features])
     return cmd
+
+
+def stale_llama_dlls(install_dir: Path) -> list[Path]:
+    """llama.cpp libraries beside the engine that an install before #458 left there."""
+    if not install_dir.is_dir():
+        return []
+    found = [install_dir / n for n in LLAMA_DLLS if (install_dir / n).is_file()]
+    found += sorted(p for p in install_dir.glob("ggml-cpu-*.dll") if p.is_file())
+    return found
+
+
+def set_aside(paths: Sequence[Path], now: dt.datetime | None = None) -> list[Path]:
+    """Rename each file to <name>.replaced-<timestamp> (a running engine may still hold it); return the new paths."""
+    stamp = (now or dt.datetime.now()).strftime("%Y%m%d-%H%M%S")
+    moved = []
+    for p in paths:
+        dest = p.with_name(f"{p.name}.replaced-{stamp}")
+        p.rename(dest)
+        moved.append(dest)
+    return moved
+
+
+def default_state_dir(platform: str = sys.platform, env: Mapping[str, str] | None = None) -> Path:
+    """The engine's state folder (crates/core/src/state.rs): FOOTNOTE_STATE_DIR, else the per-user default."""
+    env_map = os.environ if env is None else env
+    if env_map.get("FOOTNOTE_STATE_DIR"):
+        return Path(env_map["FOOTNOTE_STATE_DIR"])
+    if platform == "win32":
+        base = Path(env_map["LOCALAPPDATA"]) if env_map.get("LOCALAPPDATA") else Path.home() / "AppData" / "Local"
+    else:
+        base = Path(env_map["XDG_STATE_HOME"]) if env_map.get("XDG_STATE_HOME") else Path.home() / ".local" / "state"
+    return base / "footnote"
+
+
+def runtime_target_dir(env: Mapping[str, str], manifest: Path = RUNTIME_MANIFEST) -> Path:
+    """Cargo target directory for crates/gguf-runtime: CARGO_TARGET_DIR when set, else beside its own Cargo.toml."""
+    if env.get("CARGO_TARGET_DIR"):
+        return Path(env["CARGO_TARGET_DIR"])
+    return manifest.parent / "target"
+
+
+def runtime_build_files(target_dir: Path, platform: str = sys.platform) -> dict[str, Path]:
+    """The files of a crates/gguf-runtime release build: its library, llama.cpp's libraries and every CPU module."""
+    prefix, suffix = ("", ".dll") if platform == "win32" else ("lib", ".so")
+    release = target_dir / "release"
+    outs = sorted(
+        (p.parent for p in (release / "build").glob("**/out/backends") if p.is_dir()),
+        key=lambda p: p.stat().st_mtime,
+    )
+    if not outs:
+        raise RuntimeError(f"no llama.cpp build under {release / 'build'}; build crates/gguf-runtime first")
+    out = outs[-1]
+    libs = out / ("bin" if platform == "win32" else "lib")
+    files = {f"{prefix}footnote_gguf{suffix}": release / f"{prefix}footnote_gguf{suffix}"}
+    for stem in ("ggml-base", "ggml", "llama"):
+        files[f"{prefix}{stem}{suffix}"] = libs / f"{prefix}{stem}{suffix}"
+    for p in sorted((out / "backends").glob(f"{prefix}ggml-cpu-*{suffix}")):
+        files[p.name] = p
+    missing = [str(p) for p in files.values() if not p.is_file()]
+    if missing:
+        raise RuntimeError(f"missing runtime build files: {', '.join(missing)}")
+    return files
+
+
+def file_sha256(path: Path) -> str:
+    import hashlib
+
+    h = hashlib.sha256()
+    with path.open("rb") as f:
+        for chunk in iter(lambda: f.read(1 << 20), b""):
+            h.update(chunk)
+    return h.hexdigest()
+
+
+def place_gguf_runtime(offer: Mapping[str, Any], built: Mapping[str, Path], state_dir: Path, now: int) -> Path:
+    """Place the runtime files the engine's offer names (its CPU module for this processor) and the install receipt, as
+    `footnote plugins install gguf-runtime` writes them. Returns the receipt path."""
+    plugin = offer["plugin"]
+    names = list(plugin["files"])
+    dest = state_dir / "plugins" / plugin["id"]
+    dest.mkdir(parents=True, exist_ok=True)
+    for name in names:
+        if name not in built:
+            raise RuntimeError(f"the runtime build has no {name}")
+        shutil.copy2(built[name], dest / name)
+    # A library the receipt does not list would make the engine refuse the folder.
+    for stray in dest.iterdir():
+        if (stray.suffix.lower() in (".dll", ".so") or ".so." in stray.name.lower()) and stray.name not in names:
+            stray.unlink()
+    main_file = dest / names[0]
+    receipt = {
+        "id": plugin["id"], "name": plugin["name"], "platform": plugin["platform"], "version": plugin["version"],
+        "abi_version": plugin["abi_version"], "sha256": file_sha256(main_file), "size_bytes": main_file.stat().st_size,
+        "source": "local-build", "path": str(main_file), "installed_at": now, "verified_at": now,
+        "signature_key_id": None, "manifest_verified": False,
+        "files": [
+            {"name": n, "sha256": file_sha256(dest / n), "size_bytes": (dest / n).stat().st_size} for n in names[1:]
+        ],
+    }
+    path = dest / "installed.json"
+    path.write_text(json.dumps(receipt, indent=2), encoding="utf-8")
+    return path
+
+
+def install_gguf_runtime(
+    exe_path: Path,
+    target_dir: Path,
+    env: Mapping[str, str],
+    runner: Callable[..., subprocess.CompletedProcess[str]] = subprocess.run,
+) -> Path:
+    """Build crates/gguf-runtime and place it for the installed engine."""
+    res = runner(["cargo", "build", "--locked", "--release", "--manifest-path", str(RUNTIME_MANIFEST)], env=dict(env), check=False)
+    if res.returncode != 0:
+        raise RuntimeError(f"building the GGUF runtime failed with exit code {res.returncode}")
+    offer_res = runner(
+        [str(exe_path), "plugins", "install", "gguf-runtime"], capture_output=True, text=True, encoding="utf-8", check=False
+    )
+    offer = json.loads(offer_res.stdout)
+    if not offer.get("needs_consent") and offer.get("installed"):
+        raise RuntimeError("the engine installed the GGUF runtime itself (company pre-approval); nothing to place")
+    return place_gguf_runtime(offer, runtime_build_files(target_dir), default_state_dir(), int(dt.datetime.now().timestamp()))
 
 
 def install_binary(
@@ -215,6 +344,11 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
         help="Disable gpu-module auto-detection and build without extra features.",
     )
     parser.add_argument(
+        "--gguf-runtime",
+        action="store_true",
+        help="Also build crates/gguf-runtime and place it in the state folder for this machine (local build, unsigned).",
+    )
+    parser.add_argument(
         "--dry-run",
         action="store_true",
         help="Print planned build/install JSON without building or copying.",
@@ -231,7 +365,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         no_gpu_module=args.no_gpu_module,
     )
     use_gpu_module = features_include_gpu_module(features)
-    env = build_env(os.environ, use_gpu_module=use_gpu_module)
+    env = build_env(os.environ, builds_llama=args.gguf_runtime)
     cargo_cmd = build_cargo_cmd(features)
     exe_name = exe_name_for_platform()
     target_dir = Path(env.get("CARGO_TARGET_DIR") or "target")
@@ -255,6 +389,8 @@ def main(argv: Sequence[str] | None = None) -> int:
             "install_dir": str(install_dir),
             "target_exe": str(target_exe),
             "expect_gpu_module": use_gpu_module,
+            "gguf_runtime": args.gguf_runtime,
+            "stale_llama_dlls": [str(p) for p in stale_llama_dlls(install_dir)],
         }
         print(json.dumps(plan, indent=2))
         return 0
@@ -264,7 +400,12 @@ def main(argv: Sequence[str] | None = None) -> int:
         return build_res.returncode
 
     installed_exe = install_binary(built_exe, install_dir)
+    for moved in set_aside(stale_llama_dlls(install_dir)):
+        print(f"Set aside {moved} (llama.cpp is the optional GGUF runtime since #458)")
     verify_installed(installed_exe, expect_gpu_module=use_gpu_module)
+    if args.gguf_runtime:
+        receipt = install_gguf_runtime(installed_exe, runtime_target_dir(env), env)
+        print(f"Placed the GGUF runtime ({receipt})")
     print(f"Installed {installed_exe} (gpu_module={use_gpu_module})")
     return 0
 

@@ -372,10 +372,10 @@ pub fn gpu_backend_in(state: &Path) -> Option<PathBuf> {
     ok.then_some(path)
 }
 
-/// Whether this engine can reach a Vulkan backend at all: it loads backend modules (`--features gpu-module`) and the Vulkan one
-/// is installed.
+/// Whether this engine can reach a Vulkan backend at all: it may load the GPU module (`--features gpu-module`), the Vulkan module
+/// is installed, and so is the GGUF runtime that loads it (#458).
 pub fn gpu_installed() -> bool {
-    cfg!(feature = "gpu-module") && gpu_backend().is_some()
+    cfg!(feature = "gpu-module") && gpu_backend().is_some() && crate::gguf_runtime_ready()
 }
 
 static BULK: AtomicBool = AtomicBool::new(false);

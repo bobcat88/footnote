@@ -65,7 +65,30 @@ fn use_and_remove_protect_the_models_memory_relies_on() {
                 .contains("does not include")
         );
         assert!(!state.join("models/jina-v5-nano").exists());
+    } else {
+        // #458: a GGUF model first offers the GGUF runtime (version, size, files); without --yes nothing is downloaded.
+        let offer = models(state, &["install", "jina-v5-nano"]);
+        assert_eq!(offer["needs_consent"], true, "{offer}");
+        assert_eq!(offer["runtime"]["id"], "gguf-runtime", "{offer}");
+        assert_eq!(
+            offer["runtime"]["version"],
+            env!("CARGO_PKG_VERSION"),
+            "{offer}"
+        );
+        assert!(
+            offer["runtime"]["size_bytes"].as_u64().unwrap() > 0,
+            "{offer}"
+        );
+        assert_eq!(
+            offer["command"],
+            "footnote models install jina-v5-nano --yes"
+        );
+        assert!(!state.join("models/jina-v5-nano").exists());
+        assert!(!state.join("plugins/gguf-runtime").exists());
+        assert_eq!(list["gguf_runtime"]["ready"], false, "{list}");
     }
+    // The default ONNX models never need the GGUF runtime.
+    assert_eq!(list["gguf_runtime"]["ready"], false, "{list}");
 
     // Not installed: refused, nothing written.
     assert!(

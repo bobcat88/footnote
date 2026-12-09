@@ -340,7 +340,8 @@ pub fn list(state: &Path) -> Result<Value> {
         })
         .collect();
     Ok(
-        json!({"models": rows, "memory_uses_from_elsewhere": elsewhere, "folder": models_dir(state), "llama": cfg!(feature = "llama")}),
+        json!({"models": rows, "memory_uses_from_elsewhere": elsewhere, "folder": models_dir(state), "llama": cfg!(feature = "llama"),
+            "gguf_runtime": gguf_runtime_json(state)}),
     )
 }
 
@@ -629,13 +630,73 @@ fn manifest_text(r: &Recipe, files: &[(&str, String, u64, String)]) -> Result<St
     })
 }
 
-pub fn install(state: &Path, names: &[String]) -> Result<Value> {
-    let mut done = Vec::new();
+/// The optional GGUF runtime (#458) as `models list` reports it: whether this build can use one, whether it is installed and
+/// passes its checks, and the command that installs it. Loads nothing.
+fn gguf_runtime_json(state: &Path) -> Value {
+    #[cfg(feature = "llama")]
+    {
+        let Some(spec) = crate::plugins::gguf_spec(env!("CARGO_PKG_VERSION")) else {
+            return json!({"available": false, "installed": false, "ready": false,
+                "reason": "the GGUF runtime is not built for this platform"});
+        };
+        let why = footnote_search::llama::verify_runtime(state).err();
+        json!({
+            "available": true,
+            "id": spec.id,
+            "installed": footnote_search::llama::runtime_receipt_path(state).exists(),
+            "ready": why.is_none(),
+            "reason": why.map(|e| format!("{e:#}")),
+            "version": spec.version,
+            "size_bytes": spec.estimated_bytes,
+            "files": spec.files(),
+            "command": format!("footnote plugins install {} --yes", spec.id),
+        })
+    }
+    #[cfg(not(feature = "llama"))]
+    {
+        let _ = state;
+        json!({"available": false, "installed": false, "ready": false,
+            "reason": "this build of Footnote has no GGUF loader (`--features llama`)"})
+    }
+}
+
+/// Before a GGUF model is downloaded (#458): `None` when the GGUF runtime is installed and verified, or was just installed with
+/// consent (`yes`, or a company pre-approval); otherwise what to ask, with the runtime's version, files and size, and nothing
+/// fetched.
+#[cfg(feature = "llama")]
+fn gguf_runtime_offer(state: &Path, name: &str, yes: bool) -> Result<Option<Value>> {
+    let Some(offer) = crate::plugins::gguf_runtime_for_model(state, yes)? else {
+        return Ok(None);
+    };
+    Ok(Some(json!({
+        "needs_consent": true,
+        "installed": false,
+        "model": name,
+        "runtime": offer["plugin"],
+        "command": format!("footnote models install {name} --yes"),
+        "note": "this model runs through the optional GGUF runtime (llama.cpp), downloaded and verified apart from Footnote; nothing was downloaded. Accept with --yes, or keep the default ONNX models, which need nothing more",
+    })))
+}
+
+pub fn install(state: &Path, names: &[String], yes: bool) -> Result<Value> {
+    // A GGUF model needs the GGUF runtime: ask once, before anything is downloaded.
     for name in names {
         let r = recipe(name)?;
         if r.gguf() && !cfg!(feature = "llama") {
             bail!("`{name}` runs through llama.cpp, which this build of Footnote does not include");
         }
+        #[cfg(feature = "llama")]
+        if r.gguf()
+            && let Some(offer) = gguf_runtime_offer(state, name, yes)?
+        {
+            return Ok(offer);
+        }
+    }
+    #[cfg(not(feature = "llama"))]
+    let _ = yes;
+    let mut done = Vec::new();
+    for name in names {
+        let r = recipe(name)?;
         let dir = models_dir(state).join(r.name);
         ignore_models(state)?;
         let mut files = Vec::new();
@@ -739,9 +800,15 @@ pub fn use_models(state: &Path, names: &[String]) -> Result<Value> {
             bail!("`{name}` is not installed; run `footnote models install {name}` first");
         }
         // #515: configuring a model this build cannot load leaves recall on keywords and new memories without vectors.
+        let gguf = dir.join("model.gguf").exists();
         ensure!(
-            cfg!(feature = "llama") || !dir.join("model.gguf").exists(),
+            cfg!(feature = "llama") || !gguf,
             "`{name}` runs through llama.cpp, which this build of Footnote does not include; install a release build (or build with `--features llama`) first"
+        );
+        // #458: nor without the GGUF runtime it runs on.
+        ensure!(
+            !gguf || footnote_search::gguf_runtime_ready_in(state),
+            "`{name}` runs through the optional GGUF runtime (llama.cpp), which is not installed or did not pass its checks; `footnote plugins install gguf-runtime --yes` installs it (`footnote plugins list` shows its size)"
         );
         paths.push(dir.to_string_lossy().replace('\\', "/"));
     }
@@ -840,6 +907,10 @@ pub fn import(state: &Path, file: &Path) -> Result<Value> {
     ensure!(
         cfg!(feature = "llama"),
         "this build of Footnote has no llama.cpp, so it cannot run a GGUF model; install a release build (or build with `--features llama`) first"
+    );
+    ensure!(
+        footnote_search::gguf_runtime_ready_in(state),
+        "importing a GGUF model needs the optional GGUF runtime (llama.cpp), which is not installed or did not pass its checks; `footnote plugins install gguf-runtime --yes` installs it"
     );
     import_checked(state, file, &load_check)
 }
@@ -1116,7 +1187,7 @@ pub fn recommend(
         } else {
             consider.push("jina-v5-nano");
             reasons.push(json!(
-                "French or mixed corpus: jina-v5-nano (Q8_0 GGUF, requires --features llama or release build) scored +0.083 mixed (0.572 vs 0.489) and +0.103 French (0.578 vs 0.473 Alloprof) nDCG@10 at 69 ms search p95 (vs 42 ms for the pair) in BENCHMARKS.md. Licence CC-BY-NC-4.0: no commercial use. Install with `footnote models install jina-v5-nano`."
+                "French or mixed corpus: jina-v5-nano (Q8_0 GGUF, runs on the optional GGUF runtime: `footnote plugins install gguf-runtime --yes`) scored +0.083 mixed (0.572 vs 0.489) and +0.103 French (0.578 vs 0.473 Alloprof) nDCG@10 at 69 ms search p95 (vs 42 ms for the pair) in BENCHMARKS.md. Licence CC-BY-NC-4.0: no commercial use. Install with `footnote models install jina-v5-nano`."
             ));
         }
     } else if english {
@@ -1206,8 +1277,9 @@ mod tests {
             (serde_json::json!(true), serde_json::json!(4))
         );
         let used = super::use_models(state, &["my-embed".into()]);
-        if !cfg!(feature = "llama") {
-            // #515: a GGUF model is refused by a build that cannot load it; the rest needs it configured.
+        if !footnote_search::gguf_runtime_ready_in(state) {
+            // #515, #458: a GGUF model is refused by a build or an installation that cannot load it; the rest needs it
+            // configured.
             assert!(used.unwrap_err().to_string().contains("llama.cpp"));
             return;
         }

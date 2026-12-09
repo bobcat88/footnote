@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Third-party notices: every dependency that ships in Footnote's binaries, with its licence.
 
-Reads `cargo metadata` for the engine and for apps/launcher/src-tauri (normal and build dependencies only, all features, so the
+Reads `cargo metadata` for the engine, crates/gguf-runtime, and apps/launcher/src-tauri (normal and build dependencies only, all features, so the
 list covers every build we ship), and the launcher's production npm packages from its package-lock.json. Writes
 THIRD-PARTY-NOTICES.md; `--check` instead fails when the file is out of date or a licence is not on the allowlist below.
 
@@ -69,7 +69,11 @@ def npm(lock):
 
 
 def main():
-    rust = sorted(set(cargo(ROOT / "Cargo.toml")) | set(cargo(ROOT / "apps/launcher/src-tauri/Cargo.toml")))
+    rust = sorted(
+        set(cargo(ROOT / "Cargo.toml"))
+        | set(cargo(ROOT / "crates/gguf-runtime/Cargo.toml"))
+        | set(cargo(ROOT / "apps/launcher/src-tauri/Cargo.toml"))
+    )
     web = sorted(npm(ROOT / "apps/launcher/package-lock.json"))
     bad = [r for r in rust + web if not allowed(r[2])]
     lines = [

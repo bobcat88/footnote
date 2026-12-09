@@ -4,10 +4,8 @@
 //! `cargo run --release -p footnote-search --features llama --example embed_bench -- --model <dir> --chunks <chunks.json>
 //!  [--count N] [--stride S] [--seqs B] [--threads T] [--batch-size M] [--kind passage|query] [--vectors out.f32] [--device cpu|gpu] [--probe]`
 //!
-//! Experimental sweep flags (`#76` / `INF-31`):
-//! - `--exp`: bypass `Gguf` defaults to sweep `--budget K` (`n_batch = n_ubatch`), `--sort` (length-sorted packing),
-//!   `--overlap` (background-thread CPU tokenization overlapped with GPU decode), `--workers W` (concurrent contexts sharing one
-//!   `LlamaModel`), `--fa auto|on|off` (Flash Attention policy, `--features gpu-module`), and `--verbose` (llama.cpp logs).
+//! The GGUF runtime (#458) must be installed (`footnote plugins install gguf-runtime --yes`).
+//!
 //! - `--sqlite-bench`: measure end-to-end `semantic::rebuild` and SQLite `write_tx` phase overhead in a temporary database.
 //!
 //! `--device gpu` (a `--features vulkan` or `--features gpu-module` build with `ggml-vulkan.dll`) puts the model on the discrete
@@ -19,13 +17,7 @@
 //! One JSON line is printed.
 use footnote_search::device;
 use footnote_search::llama::{GPU_TUNING, Gguf, Place, Tuning};
-use llama_cpp_2::context::params::{LlamaContextParams, LlamaPoolingType};
-use llama_cpp_2::llama_batch::LlamaBatch;
-use llama_cpp_2::model::LlamaModel;
-use llama_cpp_2::model::params::LlamaModelParams;
-use std::num::NonZeroU32;
 use std::path::Path;
-use std::sync::Arc;
 use std::time::Instant;
 
 fn arg<T: std::str::FromStr>(name: &str, default: T) -> T {
@@ -39,55 +31,6 @@ fn arg<T: std::str::FromStr>(name: &str, default: T) -> T {
 
 fn has_flag(name: &str) -> bool {
     std::env::args().any(|a| a == name)
-}
-
-type Tokenized = (Vec<llama_cpp_2::token::LlamaToken>, bool);
-type WorkerRow = (usize, Vec<f64>, bool);
-
-fn tokenize_one(model: &LlamaModel, text: &str, max_len: usize) -> anyhow::Result<Tokenized> {
-    let vocab = model.vocab();
-    let mut cut = false;
-    let mut bytes = text.as_bytes().to_vec();
-    if bytes.len() >= max_len - 4 {
-        let plain = vocab.tokenize(&bytes, false, false);
-        if plain.len() > max_len - 4 {
-            bytes = vocab.detokenize(&plain[..max_len - 4], false, false);
-            cut = true;
-        }
-    }
-    let tokens = vocab.tokenize(&bytes, true, true);
-    if tokens.is_empty() || tokens.len() > 1024 {
-        anyhow::bail!("embedding input bound exceeded");
-    }
-    Ok((tokens, cut))
-}
-
-fn make_groups(
-    toks: &[(Vec<llama_cpp_2::token::LlamaToken>, bool)],
-    seqs: usize,
-    budget: usize,
-    sort: bool,
-) -> Vec<Vec<usize>> {
-    let mut order: Vec<usize> = (0..toks.len()).collect();
-    if sort {
-        order.sort_by_key(|&i| toks[i].0.len());
-    }
-    let mut groups = Vec::new();
-    let mut start = 0;
-    while start < order.len() {
-        let mut g = Vec::new();
-        let mut sum = 0usize;
-        while start < order.len()
-            && g.len() < seqs
-            && (g.is_empty() || sum + toks[order[start]].0.len() <= budget)
-        {
-            sum += toks[order[start]].0.len();
-            g.push(order[start]);
-            start += 1;
-        }
-        groups.push(g);
-    }
-    groups
 }
 
 fn main() -> anyhow::Result<()> {
@@ -107,14 +50,7 @@ fn main() -> anyhow::Result<()> {
     } else {
         defaults.seqs
     };
-    let budget: usize = arg("--budget", (seqs * 512).max(1024));
-    let workers: usize = arg("--workers", 1);
-    let fa_mode: String = arg("--fa", String::from("auto"));
-    let sort_lens = has_flag("--sort");
     let batch_size: usize = arg("--batch-size", 64);
-    let verbose = has_flag("--verbose");
-    let custom_mode = has_flag("--exp");
-    let overlap_tok = has_flag("--overlap");
     let sqlite_bench = has_flag("--sqlite-bench");
     let vectors: String = arg("--vectors", String::new());
     let prefix_kind: String = arg("--kind", String::from("passage"));
@@ -122,25 +58,11 @@ fn main() -> anyhow::Result<()> {
     if sqlite_bench {
         return run_sqlite_bench(&model_dir, &chunks_path, count, stride, on_gpu);
     }
-
-    if custom_mode {
-        return run_experimental(
-            &model_dir,
-            &chunks_path,
-            count,
-            stride,
-            on_gpu,
-            threads,
-            seqs,
-            budget,
-            workers,
-            &fa_mode,
-            sort_lens,
-            overlap_tok,
-            batch_size,
-            verbose,
-            &vectors,
-            &prefix_kind,
+    if has_flag("--exp") {
+        // The INF-31 sweep (#76) drove llama.cpp directly; since #458 the engine reaches llama.cpp only through the optional
+        // runtime's C ABI. Its conclusion (seqs = 1 on the GPU) is `GPU_TUNING`; the sweep's code is in git history.
+        anyhow::bail!(
+            "--exp was removed with the optional GGUF runtime (#458); see the git history of this example"
         );
     }
 
@@ -227,323 +149,6 @@ fn main() -> anyhow::Result<()> {
             "to_first_vector_seconds": probe_seconds + load + first,
             "cut": out.iter().filter(|(_, c)| *c).count(),
             "vram_used_mb": vram_free_before.saturating_sub(vram_free_after) as f64 / (1024.0 * 1024.0),
-        })
-    );
-    Ok(())
-}
-
-#[allow(clippy::too_many_arguments, clippy::fn_params_excessive_bools)]
-fn run_experimental(
-    model_dir: &str,
-    chunks_path: &str,
-    count: usize,
-    stride: usize,
-    on_gpu: bool,
-    threads: usize,
-    seqs: usize,
-    budget: usize,
-    workers: usize,
-    fa_mode: &str,
-    sort_lens: bool,
-    overlap_tok: bool,
-    batch_size: usize,
-    verbose: bool,
-    vectors: &str,
-    prefix_kind: &str,
-) -> anyhow::Result<()> {
-    if on_gpu {
-        device::allow_gpu_for_bulk();
-    }
-    let b = footnote_search::llama::backend_with_logs(verbose)?;
-    let list_candidates = || -> Vec<device::Candidate> {
-        use llama_cpp_2::{LlamaBackendDeviceType as T, list_llama_ggml_backend_devices};
-        list_llama_ggml_backend_devices()
-            .into_iter()
-            .map(|d| device::Candidate {
-                index: d.index,
-                name: if d.description.is_empty() {
-                    d.name.clone()
-                } else {
-                    d.description.clone()
-                },
-                backend: d.backend,
-                discrete: d.device_type == T::Gpu,
-                memory_free: d.memory_free as u64,
-            })
-            .collect()
-    };
-    let mut device_name = String::from("CPU");
-    let mut gpu_idx = 0usize;
-    let mut vram_free_before = 0u64;
-    if on_gpu {
-        let found = list_candidates();
-        let d = device::pick(&found).map_err(|e| anyhow::anyhow!("no GPU to use: {e}"))?;
-        device_name = format!("{} (Vulkan)", d.name);
-        gpu_idx = d.index;
-        vram_free_before = d.memory_free;
-    }
-
-    let manifest: serde_json::Value =
-        serde_json::from_slice(&std::fs::read(format!("{model_dir}/manifest.json"))?)?;
-    let prefix = if prefix_kind == "query" {
-        manifest["query_prefix"].as_str().unwrap_or("")
-    } else {
-        manifest["passage_prefix"].as_str().unwrap_or("")
-    };
-    let pooling_str = manifest["pooling"].as_str().unwrap_or("last");
-    let max_len = manifest["max_length"].as_u64().unwrap_or(512) as usize;
-    let all: Vec<String> = serde_json::from_slice(&std::fs::read(chunks_path)?)?;
-    let texts: Vec<String> = all
-        .iter()
-        .step_by(stride.max(1))
-        .take(count)
-        .map(|t| format!("{prefix}{t}"))
-        .collect();
-
-    let pooling = match pooling_str {
-        "last" => LlamaPoolingType::Last,
-        "mean" => LlamaPoolingType::Mean,
-        "cls" => LlamaPoolingType::Cls,
-        _ => anyhow::bail!("bad pooling"),
-    };
-    let mparams = if on_gpu {
-        LlamaModelParams::default()
-            .with_n_gpu_layers(999)
-            .with_devices(&[gpu_idx])
-            .map_err(|e| anyhow::anyhow!("{e}"))?
-    } else {
-        LlamaModelParams::default()
-            .with_n_gpu_layers(0)
-            .with_devices(&[])
-            .map_err(|e| anyhow::anyhow!("{e}"))?
-    };
-
-    let t = Instant::now();
-    let model = Arc::new(
-        LlamaModel::load_from_file(b, Path::new(&format!("{model_dir}/model.gguf")), &mparams)
-            .map_err(|e| anyhow::anyhow!("load: {e}"))?,
-    );
-    let dim = usize::try_from(model.n_embd_out())?;
-    let n_ctx = (budget as u32).max(1024);
-
-    let make_ctx_params = || {
-        #[allow(unused_mut)]
-        let mut p = LlamaContextParams::default()
-            .with_n_ctx(NonZeroU32::new(n_ctx))
-            .with_n_seq_max(seqs as u32)
-            .with_n_batch(budget as u32)
-            .with_n_ubatch(budget as u32)
-            .with_n_threads(threads as i32)
-            .with_n_threads_batch(threads as i32)
-            .with_embeddings(true)
-            .with_pooling_type(pooling);
-        #[cfg(feature = "gpu-module")]
-        {
-            let policy = match fa_mode {
-                "on" | "enabled" => llama_cpp_sys_2::LLAMA_FLASH_ATTN_TYPE_ENABLED,
-                "off" | "disabled" => llama_cpp_sys_2::LLAMA_FLASH_ATTN_TYPE_DISABLED,
-                _ => llama_cpp_sys_2::LLAMA_FLASH_ATTN_TYPE_AUTO,
-            };
-            p = p.with_flash_attention_policy(policy);
-        }
-        p
-    };
-
-    let mut ctxs = Vec::with_capacity(workers);
-    for _ in 0..workers {
-        ctxs.push(
-            model
-                .new_context(b, make_ctx_params())
-                .map_err(|e| anyhow::anyhow!("ctx: {e}"))?,
-        );
-    }
-    let load = t.elapsed().as_secs_f64();
-
-    let vram_free_after = if on_gpu {
-        list_candidates()
-            .into_iter()
-            .find(|c| c.index == gpu_idx)
-            .map_or(0, |c| c.memory_free)
-    } else {
-        0
-    };
-
-    // Warmup every context
-    let t_first = Instant::now();
-    let warm_tok = tokenize_one(&model, &texts[0], max_len)?;
-    for ctx in &mut ctxs {
-        let mut batch = LlamaBatch::new(warm_tok.0.len(), 1);
-        batch.add_sequence(&warm_tok.0, 0, true)?;
-        ctx.clear_kv_cache();
-        ctx.decode(&mut batch)?;
-        let _ = ctx.embeddings_seq_ith(0)?;
-    }
-    let first = t_first.elapsed().as_secs_f64();
-    for w in texts.iter().take(8) {
-        let tok = tokenize_one(&model, w, max_len)?;
-        let mut batch = LlamaBatch::new(tok.0.len(), 1);
-        batch.add_sequence(&tok.0, 0, true)?;
-        ctxs[0].clear_kv_cache();
-        ctxs[0].decode(&mut batch)?;
-        let _ = ctxs[0].embeddings_seq_ith(0)?;
-    }
-
-    let t_all = Instant::now();
-    let mut tok_secs = 0.0f64;
-    let mut decode_secs = 0.0f64;
-    let mut total_tokens = 0usize;
-    let mut total_groups = 0usize;
-    let mut out: Vec<(Vec<f64>, bool)> = Vec::with_capacity(texts.len());
-
-    let parts: Vec<&[String]> = texts.chunks(batch_size).collect();
-    let mut next_tok_rx: Option<std::sync::mpsc::Receiver<anyhow::Result<Vec<Tokenized>>>> = None;
-
-    for (pi, part) in parts.iter().enumerate() {
-        let tt = Instant::now();
-        let toks = if let Some(rx) = next_tok_rx.take() {
-            rx.recv().map_err(|e| anyhow::anyhow!("tok recv: {e}"))??
-        } else {
-            part.iter()
-                .map(|s| tokenize_one(&model, s, max_len))
-                .collect::<anyhow::Result<Vec<_>>>()?
-        };
-        tok_secs += tt.elapsed().as_secs_f64();
-        total_tokens += toks.iter().map(|(t, _)| t.len()).sum::<usize>();
-
-        // Overlap tokenization of next 64-chunk batch on a background CPU thread while GPU runs.
-        if overlap_tok && pi + 1 < parts.len() {
-            let (tx, rx) = std::sync::mpsc::channel();
-            let model_cl = Arc::clone(&model);
-            let next_texts: Vec<String> = parts[pi + 1].to_vec();
-            std::thread::spawn(move || {
-                let res = next_texts
-                    .iter()
-                    .map(|s| tokenize_one(&model_cl, s, max_len))
-                    .collect::<anyhow::Result<Vec<_>>>();
-                let _ = tx.send(res);
-            });
-            next_tok_rx = Some(rx);
-        }
-
-        let groups = make_groups(&toks, seqs, budget, sort_lens);
-        total_groups += groups.len();
-        let mut part_out: Vec<Option<(Vec<f64>, bool)>> = vec![None; part.len()];
-
-        let td = Instant::now();
-        if workers == 1 {
-            let ctx = &mut ctxs[0];
-            let mut batch = LlamaBatch::new(budget, 1);
-            for g in &groups {
-                batch.clear();
-                for (si, &idx) in g.iter().enumerate() {
-                    batch.add_sequence(&toks[idx].0, si as i32, true)?;
-                }
-                ctx.clear_kv_cache();
-                ctx.decode(&mut batch)?;
-                for (si, &idx) in g.iter().enumerate() {
-                    let v = ctx.embeddings_seq_ith(si as i32)?;
-                    let norm = v
-                        .iter()
-                        .map(|x| (*x as f64).powi(2))
-                        .sum::<f64>()
-                        .sqrt()
-                        .max(1e-12);
-                    let unit: Vec<f64> = v.iter().map(|x| *x as f64 / norm).collect();
-                    part_out[idx] = Some((unit, toks[idx].1));
-                }
-            }
-        } else {
-            let next_group = std::sync::atomic::AtomicUsize::new(0);
-            let results: Vec<anyhow::Result<Vec<WorkerRow>>> = std::thread::scope(|s| {
-                let mut handles = Vec::with_capacity(workers);
-                for ctx in &mut ctxs {
-                    let toks_ref = &toks;
-                    let groups_ref = &groups;
-                    let next_ref = &next_group;
-                    handles.push(s.spawn(move || -> anyhow::Result<Vec<WorkerRow>> {
-                        let mut local = Vec::new();
-                        let mut batch = LlamaBatch::new(budget, 1);
-                        loop {
-                            let gi = next_ref.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                            if gi >= groups_ref.len() {
-                                break;
-                            }
-                            let g = &groups_ref[gi];
-                            batch.clear();
-                            for (si, &idx) in g.iter().enumerate() {
-                                batch.add_sequence(&toks_ref[idx].0, si as i32, true)?;
-                            }
-                            ctx.clear_kv_cache();
-                            ctx.decode(&mut batch)?;
-                            for (si, &idx) in g.iter().enumerate() {
-                                let v = ctx.embeddings_seq_ith(si as i32)?;
-                                let norm = v
-                                    .iter()
-                                    .map(|x| (*x as f64).powi(2))
-                                    .sum::<f64>()
-                                    .sqrt()
-                                    .max(1e-12);
-                                let unit: Vec<f64> = v.iter().map(|x| *x as f64 / norm).collect();
-                                local.push((idx, unit, toks_ref[idx].1));
-                            }
-                        }
-                        Ok(local)
-                    }));
-                }
-                handles
-                    .into_iter()
-                    .map(|h| h.join().unwrap_or_else(|_| panic!("worker panicked")))
-                    .collect()
-            });
-            for res in results {
-                for (idx, unit, cut) in res? {
-                    part_out[idx] = Some((unit, cut));
-                }
-            }
-        }
-        decode_secs += td.elapsed().as_secs_f64();
-
-        for item in part_out {
-            out.push(item.unwrap_or_else(|| panic!("missing item")));
-        }
-    }
-    let secs = t_all.elapsed().as_secs_f64();
-
-    if !vectors.is_empty() {
-        let mut bytes = Vec::with_capacity(out.len() * dim * 4);
-        for (v, _) in &out {
-            for x in v {
-                bytes.extend_from_slice(&(*x as f32).to_le_bytes());
-            }
-        }
-        std::fs::write(vectors, bytes)?;
-    }
-
-    println!(
-        "{}",
-        serde_json::json!({
-            "chunks": out.len(),
-            "seconds": secs,
-            "chunks_per_s": out.len() as f64 / secs,
-            "tokens": total_tokens,
-            "tokens_per_s": total_tokens as f64 / secs,
-            "avg_tokens": total_tokens as f64 / out.len() as f64,
-            "groups": total_groups,
-            "seqs": seqs,
-            "budget": budget,
-            "workers": workers,
-            "fa": fa_mode,
-            "sort": sort_lens,
-            "overlap": overlap_tok,
-            "batch_size": batch_size,
-            "threads": threads,
-            "tok_seconds": tok_secs,
-            "decode_seconds": decode_secs,
-            "load_seconds": load,
-            "first_vector_seconds": first,
-            "vram_used_mb": vram_free_before.saturating_sub(vram_free_after) as f64 / (1024.0 * 1024.0),
-            "device": device_name,
-            "cut": out.iter().filter(|(_, c)| *c).count(),
         })
     );
     Ok(())

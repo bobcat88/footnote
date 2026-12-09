@@ -256,9 +256,11 @@ build:windows:
     paths:
       - target/distrib/
 
-# The Windows installer (#125): engine + tray launcher in one Inno Setup installer, smoke-tested on this fresh machine, and
-# ggml-vulkan.dll, the Vulkan module the launcher downloads (#677). The engine is built here with `--features vulkan` (ggml
-# backends as modules), not taken from dist's archive. On a merge request it is built and kept as a job artifact only.
+# The Windows installer (#125): engine + tray launcher in one Inno Setup installer, smoke-tested on this fresh machine, and the
+# optional downloads: the GGUF runtime (#458: footnote_gguf.dll, llama.cpp's libraries, one file per CPU module) and
+# ggml-vulkan.dll, the Vulkan module the launcher downloads (#677), both built by crates/gguf-runtime. The engine is built here
+# with `--features gpu-module` (the GGUF loader, no llama.cpp), not taken from dist's archive. On a merge request it is built
+# and kept as a job artifact only.
 installer:windows:
   stage: build
   extends: .windows
@@ -273,6 +275,7 @@ installer:windows:
       changes:
         - installer/**/*
         - crates/search/**/*
+        - crates/gguf-runtime/**/*
         - Cargo.toml
         - Cargo.lock
         - apps/launcher/**/*
@@ -315,53 +318,73 @@ installer:windows:
       ninja --version
       if ($LASTEXITCODE) { exit $LASTEXITCODE }
     - |
-      # Engine and Vulkan module (Ninja generator scoped to this build). Up to two tries against transient runner glitches.
+      # The optional GGUF runtime and the Vulkan module (#458, #677): crates/gguf-runtime builds llama.cpp, with the Ninja
+      # generator scoped to this build. Up to two tries against transient runner glitches.
       $env:CMAKE_GENERATOR = 'Ninja'
       foreach ($try in 1..2) {
-        cargo build --release --locked --features vulkan
+        cargo build --release --locked --manifest-path crates/gguf-runtime/Cargo.toml --features vulkan
         if (-not $LASTEXITCODE) { break }
         if ($try -eq 2) { exit $LASTEXITCODE }
         Write-Host "build attempt $try failed; trying again"
       }
-      # llama-cpp-sys-2 leaves its libraries in its build folder: bin\ (llama, ggml, ggml-base) and backends\ (modules).
+      Remove-Item Env:\CMAKE_GENERATOR
+      # llama-cpp-sys-2 leaves its libraries in its build folder: bin\ (llama, ggml, ggml-base) and backends\ (modules). The
+      # runtime does not import llama-common.dll, so it is not shipped.
       $backends = Get-ChildItem "$env:CARGO_TARGET_DIR\release\build" -Recurse -Directory -Filter backends |
         Where-Object { Test-Path "$($_.FullName)\ggml-vulkan.dll" } | Select-Object -First 1
       if (-not $backends) { throw 'no ggml-vulkan.dll in the build' }
-      New-Item -ItemType Directory modules, gpu | Out-Null
-      Copy-Item "$($backends.Parent.FullName)\bin\*.dll" modules\
-      Copy-Item "$($backends.FullName)\ggml-cpu-*.dll" modules\
+      New-Item -ItemType Directory gguf, gpu | Out-Null
+      Copy-Item "$env:CARGO_TARGET_DIR\release\footnote_gguf.dll" gguf\
+      foreach ($f in 'llama.dll', 'ggml.dll', 'ggml-base.dll') { Copy-Item "$($backends.Parent.FullName)\bin\$f" gguf\ }
+      Copy-Item "$($backends.FullName)\ggml-cpu-*.dll" gguf\
       Copy-Item "$($backends.FullName)\ggml-vulkan.dll" gpu\
-      Get-ChildItem modules, gpu | ForEach-Object { "$($_.Name) $([math]::Round($_.Length / 1MB, 1)) MB" }
+      # Each runtime file is a release asset of its own, with its SHA-256 (#458): the engine downloads only the CPU module its
+      # processor needs.
+      foreach ($f in Get-ChildItem gguf\*.dll) {
+        $h = (Get-FileHash $f.FullName -Algorithm SHA256).Hash.ToLower()
+        "$h  $($f.Name)" | Set-Content -NoNewline -Encoding ascii "$($f.FullName).sha256"
+      }
+      Get-ChildItem gguf, gpu | ForEach-Object { "$($_.Name) $([math]::Round($_.Length / 1MB, 2)) MB" }
       $engine = "$env:CARGO_TARGET_DIR\release\footnote.exe"
-      $modules = (Resolve-Path modules).Path
+      $gguf = (Resolve-Path gguf).Path
       $gpuModule = (Resolve-Path gpu\ggml-vulkan.dll).Path
       # The Vulkan module's SHA-256, for the launcher's GPU download (#677) and pinned into the engine (#388): the engine then
-      # refuses any other ggml-vulkan.dll, whatever the release's .sha256 says. Only footnote-search and footnote rebuild
-      # (option_env!); llama.cpp is already built, with the same CMAKE_GENERATOR, and must not change.
+      # refuses any other ggml-vulkan.dll, whatever the release's .sha256 says.
       $gsha = (Get-FileHash $gpuModule -Algorithm SHA256).Hash.ToLower()
       if ($gsha -notmatch '^[0-9a-f]{64}$') { throw "unexpected SHA-256 of ggml-vulkan.dll: $gsha" }
       "$gsha  ggml-vulkan.dll" | Set-Content -NoNewline -Encoding ascii "$gpuModule.sha256"
       $env:FOOTNOTE_PLUGIN_PINNED_SHA256_GPU_VULKAN = $gsha
-      cargo build --release --locked --features vulkan
+      # The engine (#458): the GGUF loader only, no llama.cpp, so no CMake.
+      cargo build --release --locked --features gpu-module
       if ($LASTEXITCODE) { exit $LASTEXITCODE }
       Remove-Item Env:\FOOTNOTE_PLUGIN_PINNED_SHA256_GPU_VULKAN
-      Remove-Item Env:\CMAKE_GENERATOR
       if ((Get-FileHash "$($backends.FullName)\ggml-vulkan.dll" -Algorithm SHA256).Hash.ToLower() -ne $gsha) {
-        throw 'the pinned rebuild changed ggml-vulkan.dll'
+        throw 'the engine build changed ggml-vulkan.dll'
       }
+      # The engine must not load llama.cpp at start (#458): no llama, ggml or ggml-base import.
+      $imports = & "$env:ProgramFiles\LLVM\bin\llvm-objdump.exe" -p $engine | Select-String 'DLL Name:'
+      $imports | ForEach-Object { $_.Line.Trim() }
+      if ($imports -match '(?i)llama|ggml') { throw 'footnote.exe imports a llama.cpp library at start' }
       # The engine must carry the pin: its offer (no --yes, so nothing is fetched) says so, and names its own version.
       New-Item -ItemType Directory pincheck | Out-Null
       $env:FOOTNOTE_STATE_DIR = (Resolve-Path pincheck).Path
       $ErrorActionPreference = 'Continue'
       $offer = & $engine plugins install gpu-vulkan 2>&1 | Out-String
       $code = $LASTEXITCODE
+      $ggufOffer = & $engine plugins install gguf-runtime 2>&1 | Out-String
       $ErrorActionPreference = 'Stop'
       Remove-Item Env:\FOOTNOTE_STATE_DIR
       Write-Host $offer
+      Write-Host $ggufOffer
       if ($code) { exit $code }
       if ($offer -notmatch 'SHA-256 pinned in this engine') { throw 'the engine was built without the GPU module''s pinned SHA-256' }
       if ($offer -notmatch '"version":\s*"([^"]+)"') { throw 'the engine''s plugin offer names no version' }
       $engineVersion = $Matches[1]
+      # The GGUF runtime files this runner's processor gets: the engine's own choice of CPU module.
+      $ggufFiles = @(($ggufOffer | ConvertFrom-Json).plugin.files)
+      if ($ggufFiles.Count -ne 5 -or @($ggufFiles | Where-Object { $_ -like 'ggml-cpu-*.dll' }).Count -ne 1) {
+        throw "the GGUF runtime offer names unexpected files: $($ggufFiles -join ', ')"
+      }
     - |
       # Visual C++ runtime for app-local deployment, from the Build Tools' redistributable folder (vswhere needs -products *
       # to see Build Tools). Fallback, with a warning: the same DLLs from System32, where the runner's VC++ runtime put them.
@@ -385,11 +408,24 @@ installer:windows:
       Get-ChildItem runtime | ForEach-Object { "$($_.Name) $($_.VersionInfo.FileVersion)" }
       $runtime = (Resolve-Path runtime).Path
     - |
-      # The engine loads the separate Vulkan module. This runner has no GPU driver, so Vulkan cannot start and the engine must
-      # say so and stay on the CPU; what it can prove is that the module itself loads beside the engine (its ggml-base and
-      # vulkan-1 imports resolve) and exports ggml's backend entry point.
-      New-Item -ItemType Directory probe, probe\state\gpu | Out-Null
-      Copy-Item $engine, "$modules\*.dll", "$runtime\*.dll" probe\
+      # A clean install has no llama.cpp (#458): the engine alone, with the VC++ runtime, starts and reports its status.
+      New-Item -ItemType Directory probe, probe\state\gpu, probe\clean | Out-Null
+      Copy-Item $engine, "$runtime\*.dll" probe\
+      $env:FOOTNOTE_STATE_DIR = (Resolve-Path probe\clean).Path
+      $ErrorActionPreference = 'Continue'
+      $status = & probe\footnote.exe status 2>&1 | Out-String
+      $code = $LASTEXITCODE
+      $plugins = & probe\footnote.exe plugins list 2>&1 | Out-String
+      $ErrorActionPreference = 'Stop'
+      Remove-Item Env:\FOOTNOTE_STATE_DIR
+      if ($code) { Write-Host $status; throw "footnote status without the GGUF runtime failed with exit code $code" }
+      if (($plugins | ConvertFrom-Json).plugins | Where-Object { $_.id -eq 'gguf-runtime' -and $_.installed }) { throw 'a clean install has the GGUF runtime' }
+      Write-Host 'footnote status runs without llama.cpp; the GGUF runtime is offered, not installed'
+    - |
+      # The engine loads the GGUF runtime and the separate Vulkan module only as verified plugins. This runner has no GPU driver,
+      # so Vulkan cannot start and the engine must say so and stay on the CPU; what it can prove is that the runtime loads and
+      # starts from its plugin folder, and that the Vulkan module itself loads (its ggml-base and vulkan-1 imports resolve) and
+      # exports ggml's backend entry point.
       # A user's GPU driver installs the Vulkan loader (vulkan-1.dll); this runner has none, so the probe gets LunarG's,
       # beside the engine only. Never shipped.
       Save-Pinned $env:VULKAN_RT_URL $env:VULKAN_RT_SHA256 "$env:TEMP\vulkan-rt.zip"
@@ -398,22 +434,35 @@ installer:windows:
       # Since #388 the engine loads the module only with its recorded hash and an install receipt that matches this engine
       # (id, ABI, version, platform, SHA-256), as `footnote plugins install gpu-vulkan --yes` writes them.
       Copy-Item $gpuModule, "$gpuModule.sha256" probe\state\gpu\
-      New-Item -ItemType Directory probe\state\plugins\gpu-vulkan | Out-Null
+      New-Item -ItemType Directory probe\state\plugins\gpu-vulkan, probe\state\plugins\gguf-runtime | Out-Null
       $now = [DateTimeOffset]::UtcNow.ToUnixTimeSeconds()
       [ordered]@{
         id = 'gpu-vulkan'; name = 'Vulkan GPU acceleration'; platform = 'windows-x64'; version = $engineVersion
         abi_version = 1; sha256 = $gsha; size_bytes = (Get-Item $gpuModule).Length; source = 'ci-probe'
         path = (Resolve-Path probe\state\gpu\ggml-vulkan.dll).Path; installed_at = $now; verified_at = $now
-        signature_key_id = $null; manifest_verified = $false
+        signature_key_id = $null; manifest_verified = $false; files = @()
       } | ConvertTo-Json -Compress | Set-Content -NoNewline -Encoding ascii probe\state\plugins\gpu-vulkan\installed.json
+      # The GGUF runtime (#458) as `footnote plugins install gguf-runtime --yes` places it: the files the engine named, and a
+      # receipt with each one's SHA-256.
+      $rtDir = (Resolve-Path probe\state\plugins\gguf-runtime).Path
+      foreach ($f in $ggufFiles) { Copy-Item "$gguf\$f" $rtDir }
+      $companions = @($ggufFiles | Select-Object -Skip 1 | ForEach-Object {
+        [ordered]@{ name = $_; sha256 = (Get-FileHash "$rtDir\$_" -Algorithm SHA256).Hash.ToLower(); size_bytes = (Get-Item "$rtDir\$_").Length }
+      })
+      [ordered]@{
+        id = 'gguf-runtime'; name = 'GGUF runtime (llama.cpp)'; platform = 'windows-x64'; version = $engineVersion
+        abi_version = 1; sha256 = (Get-FileHash "$rtDir\$($ggufFiles[0])" -Algorithm SHA256).Hash.ToLower()
+        size_bytes = (Get-Item "$rtDir\$($ggufFiles[0])").Length; source = 'ci-probe'; path = "$rtDir\$($ggufFiles[0])"
+        installed_at = $now; verified_at = $now; signature_key_id = $null; manifest_verified = $false; files = $companions
+      } | ConvertTo-Json -Compress -Depth 4 | Set-Content -NoNewline -Encoding ascii "$rtDir\installed.json"
       $env:FOOTNOTE_STATE_DIR = (Resolve-Path probe\state).Path
-      # The release engine verifies its own module and receipt against the SHA-256 pinned into it.
+      # The release engine verifies its own module and receipt against the SHA-256 pinned into it, and the runtime's files.
       $ErrorActionPreference = 'Continue'
-      $verify = & probe\footnote.exe plugins verify gpu-vulkan 2>&1 | Out-String
+      $verify = & probe\footnote.exe plugins verify 2>&1 | Out-String
       $code = $LASTEXITCODE
       $ErrorActionPreference = 'Stop'
       Write-Host $verify
-      if ($code) { Remove-Item Env:\FOOTNOTE_STATE_DIR; throw "plugins verify gpu-vulkan failed with exit code $code" }
+      if ($code -or ($verify | ConvertFrom-Json).verified -ne $true) { Remove-Item Env:\FOOTNOTE_STATE_DIR; throw "plugins verify failed (exit code $code)" }
       # Windows PowerShell turns a native program's redirected stderr into errors; the engine notes the CPU fallback there.
       $ErrorActionPreference = 'Continue'
       $out = & probe\footnote.exe models list 2>&1 | Out-String
@@ -428,6 +477,7 @@ installer:windows:
         }
         exit $code
       }
+      if ($out -notmatch '"ready":\s*true') { throw 'the engine did not accept the installed GGUF runtime' }
       if ($out -match 'not installed') { throw 'the engine did not find the Vulkan module' }
       if ($out -notmatch '"documents":"cpu"') { throw 'without a GPU driver, documents must stay on the CPU' }
       Add-Type -Namespace Probe -Name Dll -MemberDefinition @'
@@ -435,11 +485,12 @@ installer:windows:
       [DllImport("kernel32", CharSet = CharSet.Ansi)] public static extern IntPtr GetProcAddress(IntPtr module, string name);
       '@
       # LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR | LOAD_LIBRARY_SEARCH_DEFAULT_DIRS: imports from the module's folder, then the system
-      Copy-Item probe\state\gpu\ggml-vulkan.dll probe\
-      $module = [Probe.Dll]::LoadLibraryExW((Resolve-Path probe\ggml-vulkan.dll).Path, [IntPtr]::Zero, 0x1100)
-      if ($module -eq [IntPtr]::Zero) { throw "ggml-vulkan.dll does not load beside the engine (error $([Runtime.InteropServices.Marshal]::GetLastWin32Error()))" }
+      New-Item -ItemType Directory probe\vk | Out-Null
+      Copy-Item probe\state\gpu\ggml-vulkan.dll, "$gguf\ggml-base.dll", probe\vulkan-1.dll, "$runtime\*.dll" probe\vk\
+      $module = [Probe.Dll]::LoadLibraryExW((Resolve-Path probe\vk\ggml-vulkan.dll).Path, [IntPtr]::Zero, 0x1100)
+      if ($module -eq [IntPtr]::Zero) { throw "ggml-vulkan.dll does not load beside ggml-base.dll (error $([Runtime.InteropServices.Marshal]::GetLastWin32Error()))" }
       if ([Probe.Dll]::GetProcAddress($module, 'ggml_backend_init') -eq [IntPtr]::Zero) { throw 'ggml-vulkan.dll has no ggml_backend_init' }
-      Write-Host 'ggml-vulkan.dll loads beside the engine and exports ggml_backend_init'
+      Write-Host 'ggml-vulkan.dll loads beside the runtime''s ggml-base.dll and exports ggml_backend_init'
     - |
       # Launcher (its own Cargo workspace: its own target folder)
       Push-Location apps/launcher
@@ -459,7 +510,7 @@ installer:windows:
       $inno = "$env:TEMP\inno"
       Start-Process "$env:TEMP\innosetup.exe" -ArgumentList '/VERYSILENT', '/SUPPRESSMSGBOXES', '/NORESTART', '/SP-', '/CURRENTUSER', "/DIR=$inno" -Wait
       Push-Location installer
-      & "$inno\ISCC.exe" /Q "/DAppVersion=$version" "/DEngine=$engine" "/DLauncher=$launcher" "/DRuntimeDir=$runtime" "/DModulesDir=$modules" "/DOutDir=$PWD\out" footnote.iss
+      & "$inno\ISCC.exe" /Q "/DAppVersion=$version" "/DEngine=$engine" "/DLauncher=$launcher" "/DRuntimeDir=$runtime" "/DOutDir=$PWD\out" footnote.iss
       if ($LASTEXITCODE) { exit $LASTEXITCODE }
       Pop-Location
       $setup = Get-ChildItem installer\out -Filter 'Footnote-Setup-*.exe' | Select-Object -First 1
@@ -487,6 +538,37 @@ installer:windows:
       - installer/out/Footnote-Setup-*
       - gpu/ggml-vulkan.dll
       - gpu/ggml-vulkan.dll.sha256
+      - gguf/
+
+# The optional GGUF runtime for Linux (#458): libfootnote_gguf.so, llama.cpp's libraries and every CPU module, each a release
+# asset with its SHA-256; the engine downloads the one CPU module its processor needs. The Linux engine (dist, `--features
+# llama`) holds the loader only. llama-cpp-sys-2 0.1.161 hard-links its libraries into `<build dir>/deps`, which cargo's
+# build-dir layout does not create; the job makes it first.
+gguf-runtime:linux:
+  stage: build
+  extends: [.linux-rust, .release-only]
+  needs: [plan]
+  timeout: 1h
+  script:
+    - mkdir -p target/release/build/deps
+    - CARGO_TARGET_DIR="$PWD/target" cargo build --release --locked --manifest-path crates/gguf-runtime/Cargo.toml
+    - |
+      set -euo pipefail
+      out="$(dirname "$(find target/release/build -type d -name backends | head -1)")"
+      test -d "$out/lib" || { echo "no llama.cpp libraries in the build"; exit 1; }
+      mkdir -p gguf-linux
+      # The SONAMEs (libggml.so.0, ...) are matched by the engine's loader, which opens each file by full path in order.
+      cp -L target/release/libfootnote_gguf.so "$out/lib/libggml-base.so" "$out/lib/libggml.so" "$out/lib/libllama.so" gguf-linux/
+      cp -L "$out"/backends/libggml-cpu-*.so gguf-linux/
+      # llama.cpp's CMake build keeps symbols: about 0.8 MB of the runtime (#458). The dynamic symbols stay.
+      strip --strip-unneeded gguf-linux/*.so
+      readelf -d gguf-linux/libfootnote_gguf.so | grep -E 'NEEDED|RUNPATH'
+      for f in gguf-linux/*.so; do (cd gguf-linux && sha256sum "$(basename "$f")" > "$(basename "$f").sha256"); done
+      ls -l gguf-linux
+  artifacts:
+    expire_in: 1 week
+    paths:
+      - gguf-linux/
 
 # --- Release: dist's global artifacts (installers, sha256.sum, source archive, merged manifest with the release notes) -------
 
@@ -528,7 +610,7 @@ sign:release:
   tags: [$LINUX_RUNNER]
   environment:
     name: release
-  needs: [installer:windows]
+  needs: [installer:windows, gguf-runtime:linux]
   timeout: 10m
   variables:
     RELEASE_PUBLIC_KEY: 4a08bd33adfabb61a2965677d0bf6fdd1ad6419a1643683b79acd028800d4e41
@@ -542,13 +624,18 @@ sign:release:
       VERSION="${CI_COMMIT_TAG#v}"
       SETUP="Footnote-Setup-${VERSION}-x64.exe"
       test -f "installer/out/$SETUP" -a -f gpu/ggml-vulkan.dll || { echo "installer:windows left no $SETUP or ggml-vulkan.dll"; exit 1; }
-      python3 scripts/sign_release.py --key-env RELEASE_SIGNING_KEY --version "$VERSION" \
-        --file "installer/out/$SETUP" --file gpu/ggml-vulkan.dll
-      python3 scripts/sign_release.py --verify --pubkey "$RELEASE_PUBLIC_KEY" --version "$VERSION" \
-        --file "installer/out/$SETUP" --file gpu/ggml-vulkan.dll
+      test -f gguf/footnote_gguf.dll -a -f gguf-linux/libfootnote_gguf.so || { echo "no GGUF runtime for Windows or Linux"; exit 1; }
+      # The GGUF runtime (#458): every file, each signed and listed in the manifest under gguf-runtime.
+      # (Alpine's sh has no arrays: the argument lists are built in "$@".)
+      set -- --file "installer/out/$SETUP" --file gpu/ggml-vulkan.dll
+      for f in gguf/*.dll gguf-linux/*.so; do set -- "$@" --file "$f"; done
+      python3 scripts/sign_release.py --key-env RELEASE_SIGNING_KEY --version "$VERSION" "$@"
+      python3 scripts/sign_release.py --verify --pubkey "$RELEASE_PUBLIC_KEY" --version "$VERSION" "$@"
       # The plugin manifest (#388): sizes and SHA-256 of the plugin files this build produced, signed like them.
-      python3 scripts/plugins_manifest.py --version "$VERSION" --out plugins-manifest.json \
-        --plugin gpu-vulkan:windows-x64:gpu/ggml-vulkan.dll
+      set -- --plugin gpu-vulkan:windows-x64:gpu/ggml-vulkan.dll
+      for f in gguf/*.dll; do set -- "$@" --plugin "gguf-runtime:windows-x64:$f"; done
+      for f in gguf-linux/*.so; do set -- "$@" --plugin "gguf-runtime:linux-x64:$f"; done
+      python3 scripts/plugins_manifest.py --version "$VERSION" --out plugins-manifest.json "$@"
       python3 scripts/sign_release.py --key-env RELEASE_SIGNING_KEY --version "$VERSION" --file plugins-manifest.json
       python3 scripts/sign_release.py --verify --pubkey "$RELEASE_PUBLIC_KEY" --version "$VERSION" \
         --file plugins-manifest.json
@@ -557,6 +644,8 @@ sign:release:
     paths:
       - installer/out/*.sig
       - gpu/*.sig
+      - gguf/*.sig
+      - gguf-linux/*.sig
       - plugins-manifest.json
       - plugins-manifest.json.sig
 
@@ -592,7 +681,7 @@ publish:
   stage: publish
   image: $ALPINE_IMAGE
   tags: [$LINUX_RUNNER]
-  needs: [build:global, installer:windows, sign:release, wiki:verify]
+  needs: [build:global, installer:windows, gguf-runtime:linux, sign:release, wiki:verify]
   resource_group: release
   timeout: 30m
   rules:
@@ -608,6 +697,9 @@ publish:
       # The engine refuses an update or GPU module without its signature (#560): never publish one without.
       test -f "installer/out/$SETUP.sig" -a -f gpu/ggml-vulkan.dll.sig || { echo "sign:release left no $SETUP.sig or ggml-vulkan.dll.sig"; exit 1; }
       test -f plugins-manifest.json -a -f plugins-manifest.json.sig || { echo "sign:release left no signed plugins-manifest.json"; exit 1; }
+      for f in gguf/*.dll gguf-linux/*.so; do
+        test -f "$f.sha256" -a -f "$f.sig" || { echo "no checksum or signature for $f"; exit 1; }
+      done
 
       # Every file of the release: dist's (without its per-job manifests), the merged manifest, the installer, the GPU module.
       mkdir release
@@ -616,8 +708,11 @@ publish:
       cp "installer/out/$SETUP" "installer/out/$SETUP.sha256" "installer/out/$SETUP.sig" \
         gpu/ggml-vulkan.dll gpu/ggml-vulkan.dll.sha256 gpu/ggml-vulkan.dll.sig \
         plugins-manifest.json plugins-manifest.json.sig release/
-      # sha256.sum covers the installer and the GPU module too (installer/README.md tells users to check against it).
-      (cd release && sha256sum "$SETUP" ggml-vulkan.dll | sed 's/  / */' >> sha256.sum)
+      # The GGUF runtime's files (#458), each with its .sha256 and .sig.
+      cp gguf/*.dll gguf/*.dll.sha256 gguf/*.dll.sig gguf-linux/*.so gguf-linux/*.so.sha256 gguf-linux/*.so.sig release/
+      # sha256.sum covers the installer, the GPU module and the GGUF runtime too (installer/README.md tells users to check
+      # against it).
+      (cd release && sha256sum "$SETUP" ggml-vulkan.dll $(cd ../gguf && ls *.dll) $(cd ../gguf-linux && ls *.so) | sed 's/  / */' >> sha256.sum)
       ls -l release
 
       # Release notes: dist's body (changelog, install lines, download table), then the installer first (#125).
@@ -900,6 +995,7 @@ deps:report:
     - git config --global --add safe.directory "$CI_PROJECT_DIR"
     - cargo update --dry-run --verbose 2>&1 | tee cargo-updates.txt
     - cargo update --dry-run --verbose --manifest-path apps/launcher/src-tauri/Cargo.toml 2>&1 | tee launcher-cargo-updates.txt
+    - cargo update --dry-run --verbose --manifest-path crates/gguf-runtime/Cargo.toml 2>&1 | tee gguf-runtime-cargo-updates.txt
     - python3 scripts/third_party.py --check
   artifacts:
     when: always
@@ -907,3 +1003,4 @@ deps:report:
     paths:
       - cargo-updates.txt
       - launcher-cargo-updates.txt
+      - gguf-runtime-cargo-updates.txt

@@ -40,8 +40,11 @@ foreach ($f in 'footnote.exe', 'footnote-launcher.exe', 'unins000.exe') { Check 
 foreach ($f in 'vcruntime140.dll', 'vcruntime140_1.dll', 'msvcp140.dll', 'msvcp140_1.dll', 'vcomp140.dll') {
     Check "runtime $f beside the engine" (Test-Path (Join-Path $app $f))
 }
-foreach ($f in 'llama.dll', 'ggml.dll', 'ggml-base.dll') { Check "llama.cpp $f beside the engine" (Test-Path (Join-Path $app $f)) }
-Check 'CPU backend modules beside the engine' (@(Get-ChildItem $app -Filter 'ggml-cpu-*.dll').Count -gt 0)
+# #458: llama.cpp is the optional GGUF runtime, a separate download; the first install holds none of it.
+foreach ($f in 'llama.dll', 'ggml.dll', 'ggml-base.dll', 'llama-common.dll', 'footnote_gguf.dll') {
+    Check "no $f in the program folder (the optional GGUF runtime)" (-not (Test-Path (Join-Path $app $f)))
+}
+Check 'no CPU backend modules in the program folder' (@(Get-ChildItem $app -Filter 'ggml-cpu-*.dll').Count -eq 0)
 Check 'no Vulkan module in the program folder (a separate download)' (-not (Test-Path (Join-Path $app 'ggml-vulkan.dll')))
 Check 'Start menu shortcut' (Test-Path $startMenu)
 Check 'desktop shortcut (task selected)' (Test-Path $desktop)
@@ -49,6 +52,15 @@ Check 'starts with Windows in the tray (Run key with --tray)' ((RunValue) -like 
 Check 'on PATH exactly once' ((PathEntries) -eq 1)
 $version = & (Join-Path $app 'footnote.exe') --version 2>&1
 Check "engine runs: $version" ($LASTEXITCODE -eq 0 -and "$version" -like 'footnote *')
+# Without the GGUF runtime the engine starts and reports its status, and offers the runtime without installing it (#458).
+$probeState = Join-Path ([IO.Path]::GetTempPath()) "footnote-smoke-$PID"
+$env:FOOTNOTE_STATE_DIR = $probeState
+$status = & (Join-Path $app 'footnote.exe') status 2>$null
+Check 'footnote status runs without the GGUF runtime' ($LASTEXITCODE -eq 0 -and "$status" -like '*{*')
+$runtime = (& (Join-Path $app 'footnote.exe') plugins list 2>$null | ConvertFrom-Json).plugins | Where-Object id -eq 'gguf-runtime'
+Check 'the GGUF runtime is offered, not installed' ($runtime -and -not $runtime.installed)
+Remove-Item Env:\FOOTNOTE_STATE_DIR
+Remove-Item -Recurse -Force $probeState -ErrorAction SilentlyContinue
 Check 'launcher running in the tray after install' (WaitFor { (Launchers).Count -ge 1 })
 Check 'launcher opens no window at startup' (@(Launchers | Where-Object { $_.MainWindowTitle -eq 'Footnote' }).Count -eq 0)
 

@@ -17,32 +17,43 @@ All three must pass. Tests that need a model are in `tests/hybrid*.rs`; they use
 
 ## Build and install a local release binary
 
-Release builds include llama.cpp (`dist-workspace.toml`), which runs GGUF models such as `jina-v5-nano`. A local build
-without it cannot load them: recall falls back to keywords and new memories get no vectors. Build the same way:
+The engine links no llama.cpp (#458). GGUF models such as `jina-v5-nano` run on the optional GGUF runtime
+(`crates/gguf-runtime`: llama.cpp behind a small versioned C ABI), a signed plugin the engine loads from
+`<state dir>/plugins/gguf-runtime/` only after it has checked every file. Release builds include the loader
+(`--features llama`, see `dist-workspace.toml`); the runtime itself is downloaded with consent:
+`footnote plugins install gguf-runtime --yes`, or `footnote models install jina-v5-nano --yes`, which offers it first. A build
+without the loader, or an installation without the runtime, cannot load GGUF models: recall falls back to keywords and new
+memories get no vectors. The default ONNX models need neither.
 
-- **Prerequisites:** CMake and libclang (LLVM) on PATH, plus the C++ build tools (Visual Studio Build Tools on Windows).
-- **Windows** (PowerShell): a short target folder keeps llama.cpp's build paths under the Windows limit (#506), and
-  `MSBUILDDISABLENODEREUSE=1` stops MSBuild from leaving worker processes running after the build.
+- **Engine** (no CMake needed): `cargo build --release --features llama` (Windows installer: `--features gpu-module`), then
+  `footnote update --from <target>/release/footnote[.exe]`. `python scripts/install_local.py` does both on Windows.
+- **GGUF runtime** (needs CMake, libclang (LLVM) and the C++ build tools; on Windows a short target folder keeps llama.cpp's build
+  paths under the Windows limit, #506): it has its own lockfile, outside the workspace.
 
   ```powershell
   $env:MSBUILDDISABLENODEREUSE = "1"; $env:CARGO_TARGET_DIR = "C:\t\fn"
-  cargo build --release --features llama
-  footnote update --from C:\t\fn\release\footnote.exe
+  cargo build --release --locked --manifest-path crates/gguf-runtime/Cargo.toml
   ```
 
-- **Linux and macOS:** `cargo build --release --features llama`, then `footnote update --from target/release/footnote`.
+  A local build has no published runtime of its version. `python scripts/install_local.py --gguf-runtime` builds it and places
+  it in the state folder with an install receipt, for your own machine (source `local-build`, no release signature). On Linux,
+  create `<target>/release/build/deps` first: llama-cpp-sys-2 0.1.161 hard-links its libraries there.
+- **Runtime files:** `footnote_gguf.dll` (`libfootnote_gguf.so`), `llama`, `ggml`, `ggml-base` and one `ggml-cpu-<variant>`
+  module, the one ggml would choose for the processor (`footnote plugins list` names it). `llama-common` is not used.
+- **Check:** `FOOTNOTE_GGUF_RUNTIME_DIR=<folder with the runtime build's files> cargo test -p footnote-search --features llama
+  --test gguf_runtime` installs that runtime in a test state folder and embeds with a tiny BERT model written by the test.
 
-`footnote update --from` warns when the new binary has no llama.cpp while Memory uses a GGUF model, and `footnote models
-use` refuses such a model on a build without it. After switching builds, `footnote rebuild-embeddings` gives every
-memory its vector.
+`footnote update --from` warns when the new binary has no GGUF loader while Memory uses a GGUF model, and `footnote models
+use` refuses such a model without the runtime. After switching builds, `footnote rebuild-embeddings` gives every memory its
+vector.
 
 ### Optional: embed documents on the GPU (Windows, Vulkan)
 
-The installer's engine is a `--features gpu-module` build (implies `llama`): ggml's backends are modules loaded at run time,
-with `llama.dll`, `ggml.dll`, `ggml-base.dll` and the `ggml-cpu-*.dll` modules beside `footnote.exe`. The Vulkan module,
-`ggml-vulkan.dll` (about 43 MB, its compiled shaders inside), is a separate release asset with its own `.sha256`; the engine uses it once it sits in
-`<state dir>\gpu\ggml-vulkan.dll` (#677). Without it, or in a build without `gpu-module` (dist's archives, dev builds),
-documents embed on the CPU (`#657`; see `BENCHMARKS.md`).
+The installer's engine is a `--features gpu-module` build (implies `llama`). ggml's backends are modules loaded at run time by
+the GGUF runtime: the one CPU module it installed, and the Vulkan module, `ggml-vulkan.dll` (about 43 MB, its compiled shaders
+inside), a separate release asset with its own `.sha256`, used once it sits in `<state dir>\gpu\ggml-vulkan.dll` (#677) and
+the GGUF runtime is installed. Without them, or in a build without `gpu-module` (dist's archives, dev builds), documents embed
+on the CPU (`#657`; see `BENCHMARKS.md`).
 
 - **What uses it:** only bulk document embedding, that is the docs embedding worker and `footnote rebuild-embeddings`. Queries,
   the daemon and every other command stay on the CPU and never start Vulkan. The discrete GPU with the most free memory is used
@@ -51,21 +62,23 @@ documents embed on the CPU (`#657`; see `BENCHMARKS.md`).
 - **Fallback:** no Vulkan loader, no driver, no usable GPU, a failed model load or a failed decode all put embedding back on the
   CPU, with one line on stderr and the reason in `footnote models list` (`embedding_device`) and `footnote status`
   (`embedding_device.last_run`). `FOOTNOTE_EMBED_DEVICE=cpu` forces the CPU.
-- **Build:** `--features vulkan` (implies `gpu-module`) builds the engine and the Vulkan module from one ggml, as the installer
+- **Build:** `crates/gguf-runtime --features vulkan` builds the runtime and the Vulkan module from one ggml, as the installer
   job does (`installer:windows` in `.gitlab-ci.yml`). It needs the Vulkan SDK (`glslc`, headers, `vulkan-1.lib`; set `VULKAN_SDK`),
   Ninja (`CMAKE_GENERATOR=Ninja`), and a short target folder. Ninja avoids MSBuild's `.tlog` path-length crash (`MSB6003`) and
   shader-generator race inside `llama.cpp`'s nested `vulkan-shaders-gen` build.
 
   ```powershell
   $env:VULKAN_SDK = "C:\VulkanSDK\1.4.363.1"; $env:CARGO_TARGET_DIR = "C:\t\fn"; $env:CMAKE_GENERATOR = "Ninja"
-  cargo build --release --features vulkan
+  cargo build --release --locked --manifest-path crates/gguf-runtime/Cargo.toml --features vulkan
   ```
 
 - **Where the files are:** llama-cpp-sys-2 leaves them in its build folder, `target/release/build/llama-cpp-sys-2/<hash>/out/`:
-  `bin/` holds `llama.dll`, `ggml.dll` and `ggml-base.dll`, `backends/` the modules. Copy them beside `footnote.exe` and
-  `ggml-vulkan.dll` into `<state dir>\gpu\` to run it.
-- **Check:** with `FOOTNOTE_GPU_TEST_MODEL` set to a jina-v5-nano folder and `ggml-vulkan.dll` in `target/test-state/gpu/`,
-  `cargo test -p footnote-search --features vulkan --test gpu_embedding` compares GPU and CPU vectors (it passes without a GPU).
+  `bin/` holds `llama.dll`, `ggml.dll` and `ggml-base.dll`, `backends/` the modules; `footnote_gguf.dll` is in
+  `target/release/`. Copy `ggml-vulkan.dll` into `<state dir>\gpu\` to run it.
+- **Check:** with `FOOTNOTE_GPU_TEST_MODEL` set to a jina-v5-nano folder, the GGUF runtime installed and `ggml-vulkan.dll` in
+  `target/test-state/`, `cargo test -p footnote-search --features vulkan --test gpu_embedding` compares GPU and CPU vectors (it
+  passes without a GPU).
+
 
 ## Changes that touch retrieval
 

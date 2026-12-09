@@ -7,7 +7,8 @@ One workspace, dependencies pointing one way ([ADR 0001](adr/0001-repository-str
 | Crate | Role |
 |---|---|
 | `crates/core` (`footnote-core`) | State folder, keys, hash-chained audit log, metrics, safe file access |
-| `crates/search` (`footnote-search`) | The one schema and its migrations (`store.rs`), Tantivy keyword index, embeddings (ONNX, optional llama.cpp, optional Vulkan GPU for document embedding, `device.rs`), fusion, records |
+| `crates/search` (`footnote-search`) | The one schema and its migrations (`store.rs`), Tantivy keyword index, embeddings (ONNX, GGUF through the optional runtime's loader `llama.rs`, optional Vulkan GPU for document embedding, `device.rs`), fusion, records |
+| `crates/gguf-runtime` (`footnote-gguf-runtime`) | The optional GGUF runtime (#458): llama.cpp behind a versioned C ABI (`src/abi.rs`, shared with `llama.rs`), a separate shared library downloaded as a signed plugin; outside the workspace, with its own lockfile |
 | `crates/library` (`footnote-library`) | Footnote Library: extraction, folder indexing |
 | `crates/memory` (`footnote-memory`) | Footnote Memory: remember, recall, pack, forget |
 | root package `footnote` (`src/`) | The executable: command line, MCP server, daemon, hook, install |

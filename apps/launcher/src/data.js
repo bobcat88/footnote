@@ -71,7 +71,7 @@ export function classifyCommand(rawArgs) {
   if (cmd === "models") {
     return sub === "list"
       ? { kind: "read", domain: "models" }
-      : { kind: "mutation", domains: ["models", "status", "options"] };
+      : { kind: "mutation", domains: ["models", "status", "options", "plugins"] };
   }
   if (cmd === "corpora") {
     return args.length === 1 || sub.startsWith("-")

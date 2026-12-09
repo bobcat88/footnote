@@ -2,7 +2,11 @@
 the file this build produced. The release pipeline signs the manifest with scripts/sign_release.py.
 
     python3 scripts/plugins_manifest.py --version 0.18.0 --out plugins-manifest.json \
-        --plugin gpu-vulkan:windows-x64:gpu/ggml-vulkan.dll
+        --plugin gpu-vulkan:windows-x64:gpu/ggml-vulkan.dll \
+        --plugin gguf-runtime:windows-x64:gguf/footnote_gguf.dll --plugin gguf-runtime:windows-x64:gguf/llama.dll ...
+
+A plugin with several files (the GGUF runtime, #458: its library, llama.cpp's and every CPU module) has one entry per file under
+the same id; the engine takes the entries of the files it needs.
 """
 
 from __future__ import annotations

@@ -72,18 +72,17 @@ const SKILL_EDIT: &str = r#"Footnote: you read the skill "{name}" ({path}) and {
 #[cfg(feature = "library")]
 const SKILLS_REVIEW: &str = "Footnote: {n} change(s) an agent made to skill scripts are waiting for the user's review and are not used until then. Tell the user in one line, and that `footnote memory-review` lists them (`footnote skills approve <name>` serves one, `footnote skills reject <name>` refuses it).";
 const REVIEW: &str = "Footnote: {n} global preferences that agents saved are waiting for the user's review, and no agent sees them until then. Tell the user in one line, and that `footnote memory-review` lists them (`footnote memory-restore <id>` approves one, `footnote forget <id>` rejects it).";
-const KEYWORD_ONLY: &str = "Footnote: recall is keyword only, because the configured model {model} needs a Footnote build with llama.cpp (`--features llama`), and new memories get no vectors. Tell the user in one line, and that reinstalling a release build (or a local build with `--features llama`) then `footnote rebuild-embeddings` fixes it.";
+const KEYWORD_ONLY: &str = "Footnote: recall is keyword only, because the configured model {model} runs through the optional GGUF runtime (llama.cpp), which this installation cannot load, and new memories get no vectors. Tell the user in one line, and that `footnote plugins install gguf-runtime --yes` (in a release build, or a local build with `--features llama`) then `footnote rebuild-embeddings` fixes it.";
 
-/// The first configured model this build cannot load (#515): a GGUF model needs the `llama` feature. Without it recall
-/// silently ranks by keyword and new memories get no vectors, so the hook and `footnote status` say so.
+/// The first configured model this installation cannot load (#515): a GGUF model needs the `llama` feature and the optional
+/// GGUF runtime, installed and verified (#458). Without them recall silently ranks by keyword and new memories get no vectors,
+/// so the hook and `footnote status` say so.
 pub(crate) fn unloadable_model(models: &[PathBuf]) -> Option<&Path> {
-    if cfg!(feature = "llama") {
-        return None;
-    }
-    models
+    let gguf = models
         .iter()
         .find(|m| m.join("model.gguf").exists())
-        .map(PathBuf::as_path)
+        .map(PathBuf::as_path)?;
+    (!footnote_search::gguf_runtime_ready()).then_some(gguf)
 }
 const VISIBLE: &str = "Footnote memory: when one of these memories, or one recalled later in this session, shapes your answer, say so in a few words (for example \"from memory: ...\"). Do not mention memories that played no part.";
 const HANDOFF: &str = r#"Footnote: this session's context is {tokens} tokens, and every call re-reads all of it. Before you stop, save one concise handoff memory (<= 450 characters) with the footnote_remember tool (MCP server footnote-memory): kind "session", scope "{project}", observed_at "{today}", tags ["handoff"], stating only unfinished state not readable from code or git history (active goal, open decisions/blockers, exact next step, and key files/issues — skip git-log recaps or committed-change lists). Then tell the user in one short line that you saved the handoff (its id); the next compaction or /clear picks it up, as Footnote brings it back first. Then stop."#;

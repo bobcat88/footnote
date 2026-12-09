@@ -24,7 +24,8 @@ targets = ["x86_64-pc-windows-msvc", "x86_64-unknown-linux-gnu"]
 install-path = "CARGO_HOME"
 # Whether to install an updater program
 install-updater = false
-# llama.cpp compiled in for the opt-in French model (jina-v5-nano): about +4 MB, needs CMake and libclang to build.
+# The GGUF loader for the opt-in French model (jina-v5-nano), #458: llama.cpp itself is the optional GGUF runtime, a signed
+# plugin downloaded with consent (crates/gguf-runtime, job gguf-runtime:linux), so this build needs no CMake.
 features = ["llama"]
 # ONNX Runtime ships prebuilt against the dynamic CRT (/MD); a static-CRT build fails to link (__imp_strncpy, __imp_tolower).
 msvc-crt-static = false
