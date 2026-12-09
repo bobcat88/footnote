@@ -3143,3 +3143,79 @@ fn agent_forget_and_get_stay_in_the_session_project() {
     // The other project's memory is still live: the refused calls changed nothing.
     assert!(super::agent_can_read(&c, beta, Some("beta")).unwrap());
 }
+
+/// #477: one pass gives the include-list and the scope-wide newest date and count, whatever the tag filter keeps.
+#[test]
+fn candidate_pool_reads_ids_newest_and_count_in_one_pass() {
+    let (_dir, mut c) = test_db();
+    let empty = super::candidate_pool(&c, Some("alpha"), &["rust".into()]).unwrap();
+    assert!(empty.ids.is_empty() && empty.newest.is_none() && empty.memories == 0);
+
+    let ids = save_test(
+        &mut c,
+        serde_json::json!([
+            {"text": "Fix: cargo lock on alpha.", "kind": "fix", "scope": "alpha", "observed_at": "2026-12-01"},
+            {"text": "Fix: npm cache on alpha.", "kind": "fix", "scope": "alpha", "observed_at": "2026-12-05"},
+            {"text": "Fact: global note.", "kind": "fact", "scope": "global", "observed_at": "2026-12-03"},
+            {"text": "Fact: other project note.", "kind": "fact", "scope": "beta", "observed_at": "2026-12-09"},
+            {"text": "Fact: untagged alpha note.", "kind": "fact", "scope": "alpha", "observed_at": "2026-12-02"}
+        ]),
+    );
+    super::retag(&mut c, ids[0], &["rust".into()], &[], false).unwrap();
+    super::retag(&mut c, ids[1], &["node".into()], &[], false).unwrap();
+
+    let all = super::candidate_pool(&c, Some("alpha"), &[]).unwrap();
+    assert_eq!(
+        all.ids,
+        [ids[0], ids[1], ids[2], ids[4]].into_iter().collect()
+    );
+    assert_eq!(
+        (all.memories, all.newest.as_deref()),
+        (4, Some("2026-12-05"))
+    );
+
+    // The tag filter narrows the ids only: the node-tagged memory leaves, date and count stay scope-wide.
+    let tagged = super::candidate_pool(&c, Some("alpha"), &["rust".into()]).unwrap();
+    assert_eq!(tagged.ids, [ids[0], ids[2], ids[4]].into_iter().collect());
+    assert_eq!(
+        (tagged.memories, tagged.newest.as_deref()),
+        (4, Some("2026-12-05"))
+    );
+    assert_eq!(
+        super::candidates(&c, Some("alpha"), &["rust".into()]).unwrap(),
+        tagged.ids
+    );
+
+    let every = super::candidate_pool(&c, None, &[]).unwrap();
+    assert_eq!((every.ids.len(), every.memories), (5, 5));
+    assert_eq!(every.newest.as_deref(), Some("2026-12-09"));
+}
+
+/// #477: personal memories never join the include-list, the date or the count, and recall never returns them.
+#[test]
+fn candidate_pool_and_recall_exclude_personal_memories() {
+    let (_dir, mut c) = test_db();
+    let ids = save_test(
+        &mut c,
+        serde_json::json!([
+            {"text": "Fix: shared zebra deploy step.", "kind": "fix", "scope": "alpha", "observed_at": "2026-12-01"},
+            {"text": "Fact: private zebra diary.", "kind": "fact", "scope": "personal", "observed_at": "2026-12-08"}
+        ]),
+    );
+    let pool = super::candidate_pool(&c, Some("alpha"), &[]).unwrap();
+    assert_eq!(pool.ids, [ids[0]].into_iter().collect());
+    assert_eq!(
+        (pool.memories, pool.newest.as_deref()),
+        (1, Some("2026-12-01"))
+    );
+
+    let out = super::recall(&c, "zebra", Some("alpha"), 10, &[], &[]).unwrap();
+    let found: Vec<i64> = out["memories"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|m| m["id"].as_i64())
+        .collect();
+    assert_eq!(found, [ids[0]]);
+    assert_eq!(out["candidates"], 1);
+}
