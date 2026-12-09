@@ -10,6 +10,13 @@ mod common;
 
 const LEAN_B_MD: &str = include_str!("../rules/lean/LEAN-B.md");
 const SESSION_START_BUDGET_BYTES: usize = 3_400;
+/// #611: rendered Lean B bytes per level before the scoped-test rewording; must never grow.
+const LEAN_B_BASELINE_BYTES: [(&str, usize); 4] = [
+    ("off", 1_338),
+    ("lite", 1_509),
+    ("full", 1_499),
+    ("ultra", 1_502),
+];
 
 fn footnote(state: &Path) -> Command {
     let mut c = Command::new(assert_cmd::cargo::cargo_bin!("footnote"));
@@ -85,6 +92,19 @@ fn lean_b_markdown_enforces_all_issue_45_rule_invariants() {
         reuse < platform && platform < one_line && one_line < minimum && minimum < shortcut,
         "code ladder rungs must stay ordered: reuse={reuse}, platform={platform}, one_line={one_line}, minimum={minimum}, shortcut={shortcut}"
     );
+
+    // #611: narrow fixes add no test files; run targeted tests before full-suite discovery.
+    for required in [
+        "new public behavior",
+        "narrow or single-function fix adds no test files unless the user asks",
+        "before full-suite discovery",
+    ] {
+        assert!(
+            ladder.contains(required),
+            "code ladder missing `{required}`:
+{ladder}"
+        );
+    }
 
     // 2. Never-cut invariants: validation, error handling, security, accessibility.
     let edits_start = doc
@@ -198,7 +218,7 @@ fn session_start_lean_b_levels_are_deterministic_bounded_and_preserve_exclusions
 
     let mut sizes = std::collections::BTreeMap::<&str, usize>::new();
 
-    for level in ["off", "lite", "full", "ultra"] {
+    for (level, baseline) in LEAN_B_BASELINE_BYTES {
         fs::write(
             state.join("memory.json"),
             json!({
@@ -226,6 +246,22 @@ fn session_start_lean_b_levels_are_deterministic_bounded_and_preserve_exclusions
             SESSION_START_BUDGET_BYTES
         );
         sizes.insert(level, ctx.len());
+        let lean = &ctx[ctx.find("Footnote Lean B").expect("Lean B header")..];
+        assert!(
+            lean.len() <= baseline,
+            "lean_prose={level} Lean B grew: {} > {baseline}",
+            lean.len()
+        );
+        for required in [
+            "New public behavior gets one small test",
+            "narrow fixes add no test files unless asked",
+            "Run edited files' tests before full suite",
+        ] {
+            assert!(
+                lean.contains(required),
+                "lean_prose={level} missing `{required}`"
+            );
+        }
 
         // Core code, never-cut, edit, and routing rules stay active at EVERY level (including `off`).
         for required in [
