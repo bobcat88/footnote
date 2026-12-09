@@ -46,18 +46,18 @@ Every new issue carries both:
 
 | Epic | GitLab Issue | Primary Area Label |
 |---|---|---|
-| E1 Memory | `#2` | `memory` |
-| E2 Library | `#3` | `library` |
-| E3 Code | `#5` | `code` |
-| E4 Launcher | `#6` | `launcher` |
-| E5 Installer and updates | `#7` | `installer` |
-| E6 Personal memory encryption | `#8` | `encryption` |
-| E7 Personal corpus | `#9` | `personal-corpus` |
-| E9 Usage and savings | `#10` | `usage` |
-| E11 Engineering | `#11` | `engineering` |
-| E12 Benchmarks | `#12` | `bench` |
-| Curated Skills | `#40` | `skills` |
-| Full-Stack Optimization & Next-Gen Memory | `#69` | `memory` / `bench` |
+| E1 Memory | `#1` | `memory` |
+| E2 Library | `#2` | `library` |
+| E3 Code | `#3` | `code` |
+| E4 Launcher | `#4` | `launcher` |
+| E5 Installer and updates | `#5` | `installer` |
+| E6 Personal memory encryption | `#6` | `encryption` |
+| E7 Personal corpus | `#7` | `personal-corpus` |
+| E9 Usage and savings | `#8` | `usage` |
+| E11 Engineering | `#9` | `engineering` |
+| E12 Benchmarks | `#10` | `bench` |
+| Curated Skills | `#38` | `skills` |
+| Full-Stack Optimization & Next-Gen Memory | `#67` | `memory` / `bench` |
 
 > Enterprise / Company Deployment (`E10` / `enterprise`) is tracked privately in `johanproust/footnote-enterprise`.
 
