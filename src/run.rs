@@ -6931,8 +6931,10 @@ fn hook_decision(event: &Value, agent: &str, tool: &str) -> (HookDecision, Optio
         Ok(points) => points,
         Err(reason) => return (Pass(reason), logged_program(cmd_str)),
     };
-    // #546: Codex accepts `updatedInput` only together with `permissionDecision: "allow"`, and it cannot say "rewrite but
-    // keep asking". An allow would grant `git push --force` and the like without the user's prompt, so Codex gets no rewrite.
+    // #546 / #576: verified against codex-cli 0.174.0 (2026-12-09): Codex still rejects `PreToolUse` `updatedInput`
+    // without `permissionDecision: "allow"` and rejects `permissionDecision: "ask"`, `PermissionRequest` fails closed on
+    // `updatedInput`, and `PostToolUse` has no shell output replacement field. Emitting `allow` would bypass Codex's
+    // approval prompts and execpolicy rules (for destructive and user-restricted commands alike), so Codex gets no rewrite.
     if agent == "codex" {
         return (
             Pass("codex-needs-allow"),
@@ -8211,24 +8213,29 @@ plain
         assert!(rewritten >= 12, "only {rewritten} cases were rewritten");
     }
 
-    /// #546: a rewrite must not answer `allow`, or the host skips the prompt it would show for consequential commands.
-    /// Claude Code gets `updatedInput` with no decision; Codex takes `updatedInput` only with `allow`, so it is left alone.
+    /// #546 / #576: a rewrite must not answer `allow`, or the host skips the prompt it would show for consequential
+    /// or policy-gated commands. Claude Code gets `updatedInput` with no decision; Codex (verified on 0.174.0) requires
+    /// `permissionDecision: "allow"` for `updatedInput`, so it is left alone on destructive and normal commands alike.
     #[test]
     fn rewrite_never_grants_permission() {
+        let make_event = |cmd: &str, extra: Value| {
+            let mut e = json!({"hook_event_name": "PreToolUse", "tool_name": "Bash",
+                "tool_input": {"command": cmd}, "session_id": "s"});
+            e.as_object_mut()
+                .unwrap()
+                .extend(extra.as_object().unwrap().clone());
+            e
+        };
         for cmd in [
             "git push --force origin main",
             "gh pr merge 12 --squash",
             "make deploy",
+            "git status",
+            "git diff",
+            "rg TODO src",
+            "cargo test",
         ] {
-            let event = |extra: Value| {
-                let mut e = json!({"hook_event_name": "PreToolUse", "tool_name": "Bash",
-                    "tool_input": {"command": cmd}, "session_id": "s"});
-                e.as_object_mut()
-                    .unwrap()
-                    .extend(extra.as_object().unwrap().clone());
-                e
-            };
-            let claude = pre_tool_use_hook(&event(json!({})))
+            let claude = pre_tool_use_hook(&make_event(cmd, json!({})))
                 .unwrap_or_else(|| panic!("{cmd:?} should be rewritten for Claude Code"));
             let out = &claude["hookSpecificOutput"];
             assert!(
@@ -8240,9 +8247,19 @@ plain
             );
             assert!(out.get("permissionDecision").is_none(), "{cmd:?}: {claude}");
             assert!(
-                pre_tool_use_hook(&event(json!({"turn_id": "t"}))).is_none(),
+                pre_tool_use_hook(&make_event(cmd, json!({"turn_id": "t"}))).is_none(),
                 "{cmd:?}: Codex cannot rewrite without allow"
             );
+        }
+        // Non-rewritten destructive commands must also never receive `allow` on either host.
+        for cmd in ["rm -rf target", "rm -rf /tmp/example"] {
+            for extra in [json!({}), json!({"turn_id": "t"})] {
+                let out = pre_tool_use_hook(&make_event(cmd, extra));
+                assert!(
+                    out.is_none(),
+                    "{cmd:?}: destructive command must not be rewritten or allowed: {out:?}"
+                );
+            }
         }
     }
 
