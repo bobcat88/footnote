@@ -18,6 +18,7 @@ section is also its GitHub release notes.
 ### Fixed
 
 - **Isolated `rust-analyzer scip` Cargo artifacts (#616)**: when indexing a clean or lockfile-free Rust crate via `rust-analyzer scip`, redirect missing `CARGO_TARGET_DIR` and `CARGO_RESOLVER_LOCKFILE_PATH` into a temporary directory cleaned on drop (with a symlink-safe RAII fallback cleanup guard for `Cargo.lock`), preserving any pre-existing `target/` cache, `Cargo.lock`, or caller-supplied environment variables.
+- **Shared JS/TS import resolver and re-export/dynamic-import coverage in code refactoring (#523)**: unified path joining, extension handling, and relative import resolution in `crates/code/src/ts.rs` (`resolve_relative_js_import`, `normalize_repo_path`, `JS_EXTENSIONS`) and replaced five separate AST walkers in `crates/code/src/refactor.rs` with one `TreeCursor` helper (`js_import_sources`), so moving, renaming, or dissolving a TypeScript file now rewrites `.js`-extension specifiers (preserving `.js`) and `export ... from` re-exports, and flags static `import()` / `require()` references as `dynamic_import` conflicts instead of silently breaking builds.
 
 ## 0.17.0 - 2026-12-08
 

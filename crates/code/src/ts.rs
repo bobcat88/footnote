@@ -4416,22 +4416,60 @@ pub(crate) fn walk_candidates(root: &Path) -> Vec<String> {
 
 /// The project path a relative import points at, without extension: `relative("src/a/b.ts", "../c.js")` is `src/c`.
 fn relative(from: &str, module: &str) -> Option<String> {
-    let mut parts: Vec<&str> = from.split('/').collect();
-    parts.pop(); // the importing file itself
-    let module = strip_js_ext(module);
-    for seg in module.split('/') {
-        match seg {
-            "." | "" => {}
-            ".." => {
-                parts.pop()?;
-            }
-            s => parts.push(s),
-        }
-    }
-    Some(parts.join("/"))
+    let joined = normalize_repo_path(dir_of(from), module)?;
+    Some(strip_js_ext(&joined).to_string())
 }
 
-const JS_EXTENSIONS: &[&str] = &["js", "mjs", "cjs", "jsx", "ts", "mts", "cts", "tsx"];
+/// The JS/TS extensions, in the order an extensionless import is tried (TypeScript first, as the compiler does).
+pub(crate) const JS_EXTENSIONS: &[&str] = &["ts", "tsx", "js", "jsx", "mts", "cts", "mjs", "cjs"];
+
+/// A relative JS/TS import resolved to a repo file.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct JsImportTarget {
+    /// The repo file the specifier names.
+    pub file: String,
+    /// True when the specifier itself ends in a JS/TS extension (`./a.js`, `./a.ts`), false for `./a` or `./a/`.
+    pub wrote_ext: bool,
+}
+
+/// Resolve the relative specifier `spec` of `importer` to the first repo file `is_file` accepts, trying the specifier as
+/// written, then (when it wrote an extension) the same stem with any JS/TS extension (`./a.js` names `a.ts`, as in Node16
+/// TypeScript), else `<spec>.<ext>` and `<spec>/index.<ext>`. Bare specifiers (packages, aliases) are not resolved.
+pub(crate) fn resolve_relative_js_import(
+    importer: &str,
+    spec: &str,
+    is_file: impl Fn(&str) -> bool,
+) -> Option<JsImportTarget> {
+    if !spec.starts_with('.') {
+        return None;
+    }
+    let base = normalize_repo_path(dir_of(importer), spec)?;
+    let stem = strip_js_ext(&base);
+    let wrote_ext = stem.len() != base.len();
+    let hit = |file: String| Some(JsImportTarget { file, wrote_ext });
+    if !base.is_empty() && is_file(&base) {
+        return hit(base);
+    }
+    for ext in JS_EXTENSIONS {
+        if !stem.is_empty() {
+            let direct = format!("{stem}.{ext}");
+            if is_file(&direct) {
+                return hit(direct);
+            }
+        }
+        if !wrote_ext {
+            let index = if base.is_empty() {
+                format!("index.{ext}")
+            } else {
+                format!("{base}/index.{ext}")
+            };
+            if is_file(&index) {
+                return hit(index);
+            }
+        }
+    }
+    None
+}
 const MAX_TSCONFIG_BYTES: usize = 256 * 1024;
 const MAX_TSCONFIG_EXTENDS_DEPTH: usize = 8;
 
@@ -4444,11 +4482,13 @@ pub(crate) fn strip_js_ext(path: &str) -> &str {
     }
 }
 
-fn dir_of(rel: &str) -> &str {
+pub(crate) fn dir_of(rel: &str) -> &str {
     rel.rsplit_once('/').map_or("", |(d, _)| d)
 }
 
-fn normalize_repo_path(base_dir: &str, rel: &str) -> Option<String> {
+/// `rel` joined onto `base_dir` with `.`/`..` folded, as a repo-relative path; `None` for an absolute or drive-letter path or
+/// one that climbs out of the repo.
+pub(crate) fn normalize_repo_path(base_dir: &str, rel: &str) -> Option<String> {
     let rel = rel.trim().replace('\\', "/");
     if rel.starts_with('/') {
         return None;
@@ -5725,6 +5765,28 @@ func G() {}
                 .unwrap_or(path);
             assert_eq!(strip_js_ext(path), scan, "{path}");
         }
+    }
+
+    #[test]
+    fn relative_js_import_resolves_extension_and_index_forms() {
+        let files = ["src/a.ts", "src/lib/index.tsx", "index.js", "src/b.d.ts"];
+        let is_file = |p: &str| files.contains(&p);
+        let hit = |from: &str, spec: &str| {
+            resolve_relative_js_import(from, spec, is_file).map(|t| (t.file, t.wrote_ext))
+        };
+        let some = |f: &str, w: bool| Some((f.to_string(), w));
+        assert_eq!(hit("src/x.ts", "./a"), some("src/a.ts", false));
+        assert_eq!(hit("src/x.ts", "./a.js"), some("src/a.ts", true));
+        assert_eq!(hit("src/x.ts", "./a.ts"), some("src/a.ts", true));
+        assert_eq!(hit("src/x.ts", "./lib"), some("src/lib/index.tsx", false));
+        assert_eq!(hit("src/x.ts", "./lib/"), some("src/lib/index.tsx", false));
+        assert_eq!(hit("src/lib/y.ts", ".."), None); // `src/index.*` does not exist
+        assert_eq!(hit("src/x.ts", ".."), some("index.js", false));
+        assert_eq!(hit("x.ts", "."), some("index.js", false));
+        assert_eq!(hit("src/x.ts", "./b.d"), some("src/b.d.ts", false));
+        assert_eq!(hit("src/x.ts", "./lib.js"), None); // a stem is not a directory
+        assert_eq!(hit("src/x.ts", "react"), None);
+        assert_eq!(hit("src/x.ts", "../../outside"), None);
     }
 
     #[test]

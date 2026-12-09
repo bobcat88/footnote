@@ -13,7 +13,7 @@ use crate::read::{
     normalize_rel_path, parse_symbol_query, safe_read_source,
 };
 use crate::scip;
-use crate::ts::strip_js_ext;
+use crate::ts::{dir_of, normalize_repo_path, resolve_relative_js_import, strip_js_ext};
 use anyhow::{Context, Result, bail, ensure};
 use rusqlite::{Connection, OpenFlags};
 use serde_json::{Value, json};
@@ -2038,19 +2038,12 @@ fn analyze_file_import_of_def(
             }
         }
         CodeLang::Ts | CodeLang::Tsx | CodeLang::Js => {
-            let mut stack = vec![root];
-            while let Some(node) = stack.pop() {
-                if node.kind() == "import_statement"
-                    && let Some(src) = node.child_by_field_name("source")
+            for src in js_import_sources(root) {
+                let raw = strip_quotes(node_text(src, bytes));
+                if resolve_relative_js_import(importer_path, raw, |c| c == def_path).is_some()
+                    && let Some(stmt) = src.parent()
                 {
-                    let raw = strip_quotes(node_text(src, bytes));
-                    if js_import_matches_file(importer_path, raw, def_path) {
-                        inspect_js_import_clause(node, bytes, def_name, &mut binding);
-                    }
-                }
-                let mut cur = node.walk();
-                for ch in node.children(&mut cur) {
-                    stack.push(ch);
+                    inspect_js_import_clause(stmt, bytes, def_name, &mut binding);
                 }
             }
         }
@@ -4278,6 +4271,19 @@ fn check_import_cycle_after_rewrite(
         let imp_crate = rust_crate_for_file(crates, f);
         let dir = f.rsplit_once('/').map_or("", |(d, _)| d);
 
+        if matches!(lang, CodeLang::Ts | CodeLang::Tsx | CodeLang::Js) {
+            for src_node in js_import_sources(tree.root_node()) {
+                let spec = strip_quotes(node_text(src_node, live.bytes()));
+                if let Some(tf) = resolve_relative_js_import(f, spec, |c| js_set.contains(c)) {
+                    let dst = remap(tf.file);
+                    if !(is_dissolve && dst == src) && dst != src {
+                        edges.entry(src.clone()).or_default().insert(dst);
+                    }
+                }
+            }
+            continue;
+        }
+
         let mut stack = vec![tree.root_node()];
         while let Some(node) = stack.pop() {
             match lang {
@@ -4305,20 +4311,7 @@ fn check_import_cycle_after_rewrite(
                         continue;
                     }
                 }
-                CodeLang::Ts | CodeLang::Tsx | CodeLang::Js => {
-                    if let Some(src_node) = js_module_source(node)
-                        && let Some(tf) = resolve_js_import(
-                            f,
-                            strip_quotes(node_text(src_node, live.bytes())),
-                            &js_set,
-                        )
-                    {
-                        let dst = remap(tf);
-                        if !(is_dissolve && dst == src) && dst != src {
-                            edges.entry(src.clone()).or_default().insert(dst);
-                        }
-                    }
-                }
+                CodeLang::Ts | CodeLang::Tsx | CodeLang::Js => {}
                 CodeLang::Python => {
                     if node.kind() == "import_statement" {
                         let mut cur = node.walk();
@@ -4850,30 +4843,25 @@ fn rewrite_moved_file_contents(
             }
         }
         CodeLang::Ts | CodeLang::Tsx | CodeLang::Js => {
-            let new_dir = to_norm.rsplit_once('/').map_or("", |(d, _)| d);
-            let mut stack = vec![tree.root_node()];
-            while let Some(node) = stack.pop() {
-                if let Some(src) = js_module_source(node) {
-                    let raw = strip_quotes(node_text(src, bytes));
-                    if raw.starts_with('.')
-                        && let Some(resolved) = resolve_js_import_target_keep_ext(from_norm, raw)
-                    {
-                        let updated = make_relative_specifier(new_dir, &resolved);
-                        let quote = if node_text(src, bytes).starts_with('\'') {
-                            '\''
-                        } else {
-                            '"'
-                        };
-                        edits.push((
-                            src.start_byte(),
-                            src.end_byte(),
-                            format!("{quote}{updated}{quote}"),
-                        ));
-                    }
-                }
-                let mut cur = node.walk();
-                for ch in node.children(&mut cur) {
-                    stack.push(ch);
+            let new_dir = dir_of(to_norm);
+            for src in js_import_sources(tree.root_node()) {
+                let raw = strip_quotes(node_text(src, bytes));
+                // The specifier's target is joined as written (extension kept), whether or not the file exists.
+                if raw.starts_with('.')
+                    && let Some(resolved) = normalize_repo_path(dir_of(from_norm), raw)
+                    && !resolved.is_empty()
+                {
+                    let updated = make_relative_specifier(new_dir, &resolved);
+                    let quote = if node_text(src, bytes).starts_with('\'') {
+                        '\''
+                    } else {
+                        '"'
+                    };
+                    edits.push((
+                        src.start_byte(),
+                        src.end_byte(),
+                        format!("{quote}{updated}{quote}"),
+                    ));
                 }
             }
         }
@@ -4899,6 +4887,21 @@ fn prepare_dissolved_body(
     let from_dir = from_norm.rsplit_once('/').map_or("", |(d, _)| d);
     let crate_ref = rust_crate_for_file(crates, from_norm);
 
+    if matches!(lang, CodeLang::Ts | CodeLang::Tsx | CodeLang::Js) {
+        for src in js_import_sources(from_tree.root_node()) {
+            let spec = strip_quotes(node_text(src, from_live.bytes()));
+            if resolve_relative_js_import(from_norm, spec, |c| c == to_norm).is_some()
+                && let Some(stmt) = src.parent()
+            {
+                skip_spans.push(expand_to_full_line(
+                    from_live.bytes(),
+                    stmt.start_byte(),
+                    stmt.end_byte(),
+                ));
+            }
+        }
+    }
+
     let mut cur = from_tree.root_node().walk();
     for ch in from_tree.root_node().children(&mut cur) {
         match lang {
@@ -4923,18 +4926,7 @@ fn prepare_dissolved_body(
                     }
                 }
             }
-            CodeLang::Ts | CodeLang::Tsx | CodeLang::Js => {
-                if let Some(src) = js_module_source(ch)
-                    && js_import_matches_file(
-                        from_norm,
-                        strip_quotes(node_text(src, from_live.bytes())),
-                        to_norm,
-                    )
-                {
-                    let sp = expand_to_full_line(from_live.bytes(), ch.start_byte(), ch.end_byte());
-                    skip_spans.push(sp);
-                }
-            }
+            CodeLang::Ts | CodeLang::Tsx | CodeLang::Js => {}
             CodeLang::Python => {
                 if ch.kind() == "import_from_statement"
                     && let Some(mnode) = ch.child_by_field_name("module_name")
@@ -5188,37 +5180,40 @@ fn rewrite_workspace_imports(
                 }
             }
             CodeLang::Ts | CodeLang::Tsx | CodeLang::Js => {
-                let imp_dir = f.rsplit_once('/').map_or("", |(d, _)| d);
-                let mut stack = vec![tree.root_node()];
-                while let Some(node) = stack.pop() {
-                    if let Some(src) = js_module_source(node) {
-                        let raw_quoted = node_text(src, live.bytes());
-                        let raw = strip_quotes(raw_quoted);
-                        if js_import_matches_file(f, raw, from_norm) {
-                            let target_with_or_without_ext = if raw_has_js_ext(raw) {
-                                to_norm.to_string()
-                            } else {
-                                strip_js_ext(to_norm).to_string()
-                            };
-                            let rel_spec =
-                                make_relative_specifier(imp_dir, &target_with_or_without_ext);
-                            let quote = if raw_quoted.starts_with('\'') {
-                                '\''
-                            } else {
-                                '"'
-                            };
-                            file_edits.push(TextEdit {
-                                start_byte: src.start_byte(),
-                                end_byte: src.end_byte(),
-                                line: src.start_position().row + 1,
-                                old_text: raw_quoted.to_string(),
-                                new_text: format!("{quote}{rel_spec}{quote}"),
-                            });
-                        }
+                let imp_dir = dir_of(f);
+                for src in js_import_sources(tree.root_node()) {
+                    let raw_quoted = node_text(src, live.bytes());
+                    let raw = strip_quotes(raw_quoted);
+                    if let Some(hit) = resolve_relative_js_import(f, raw, |c| c == from_norm) {
+                        let target = retarget_js_specifier(raw, hit.wrote_ext, from_norm, to_norm);
+                        let rel_spec = make_relative_specifier(imp_dir, &target);
+                        let quote = if raw_quoted.starts_with('\'') {
+                            '\''
+                        } else {
+                            '"'
+                        };
+                        file_edits.push(TextEdit {
+                            start_byte: src.start_byte(),
+                            end_byte: src.end_byte(),
+                            line: src.start_position().row + 1,
+                            old_text: raw_quoted.to_string(),
+                            new_text: format!("{quote}{rel_spec}{quote}"),
+                        });
                     }
-                    let mut cur = node.walk();
-                    for ch in node.children(&mut cur) {
-                        stack.push(ch);
+                }
+                // `import("./a")` / `require("./a")` cannot be rewritten safely (the argument is an expression), so
+                // report them rather than leave a broken reference.
+                for src in js_dynamic_import_sources(tree.root_node(), live.bytes()) {
+                    let raw = strip_quotes(node_text(src, live.bytes()));
+                    if resolve_relative_js_import(f, raw, |c| c == from_norm).is_some() {
+                        conflicts.push(RefactorConflict::at(
+                            "dynamic_import",
+                            f,
+                            Some(src.start_position().row + 1),
+                            format!(
+                                "dynamic import or require of `{raw}` names `{from_norm}`, which this refactor moves; update it by hand"
+                            ),
+                        ));
                     }
                 }
             }
@@ -5291,7 +5286,6 @@ fn rewrite_workspace_imports(
                 .or_default()
                 .extend(file_edits);
         }
-        let _ = conflicts;
     }
     Ok(())
 }
@@ -5520,98 +5514,64 @@ fn strip_quotes(s: &str) -> &str {
     s.trim().trim_matches('"').trim_matches('\'')
 }
 
-/// The module specifier node of a JS/TS `import ... from 'x'` or a re-export
-/// `export ... from 'x'`. A plain `export const a = 1` has no `source`.
-fn js_module_source(node: Node<'_>) -> Option<Node<'_>> {
-    matches!(node.kind(), "import_statement" | "export_statement")
-        .then(|| node.child_by_field_name("source"))
-        .flatten()
+/// Every static module source of a JS/TS tree, in document order: the string of `import ... from 'x'`, `import 'x'` and of a
+/// re-export `export ... from 'x'` / `export * from 'x'`. A plain `export const a = 1` has no `source`. Walks with a
+/// `TreeCursor`, so depth costs no stack (`parse_tree` already bounds it, #518).
+fn js_import_sources(root: Node<'_>) -> Vec<Node<'_>> {
+    collect_js_module_strings(root, &[], false)
 }
 
-fn raw_has_js_ext(spec: &str) -> bool {
-    matches!(
-        spec.rsplit('.').next(),
-        Some("ts" | "tsx" | "js" | "jsx" | "mts" | "cts" | "mjs" | "cjs")
-    )
+/// The string nodes of dynamic `import("x")` and `require("x")` calls that name their module statically, in document order.
+fn js_dynamic_import_sources<'t>(root: Node<'t>, bytes: &[u8]) -> Vec<Node<'t>> {
+    collect_js_module_strings(root, bytes, true)
 }
 
-fn js_import_matches_file(importer_path: &str, spec: &str, target_file: &str) -> bool {
-    if !spec.starts_with('.') {
-        return false;
-    }
-    let dir = importer_path.rsplit_once('/').map_or("", |(d, _)| d);
-    let Some(base) = join_norm_rel(dir, spec) else {
-        return false;
-    };
-    if base == target_file {
-        return true;
-    }
-    if raw_has_js_ext(&base) {
-        return false;
-    }
-    for ext in ["ts", "tsx", "js", "jsx", "mts", "cts", "mjs", "cjs"] {
-        if format!("{base}.{ext}") == target_file || format!("{base}/index.{ext}") == target_file {
-            return true;
-        }
-    }
-    false
-}
-
-fn resolve_js_import(
-    importer_path: &str,
-    spec: &str,
-    known_files: &HashSet<&str>,
-) -> Option<String> {
-    if !spec.starts_with('.') {
-        return None;
-    }
-    let dir = importer_path.rsplit_once('/').map_or("", |(d, _)| d);
-    let base = join_norm_rel(dir, spec)?;
-    if known_files.contains(base.as_str()) {
-        return Some(base);
-    }
-    if !raw_has_js_ext(&base) {
-        for ext in ["ts", "tsx", "js", "jsx", "mts", "cts", "mjs", "cjs"] {
-            let direct = format!("{base}.{ext}");
-            if known_files.contains(direct.as_str()) {
-                return Some(direct);
+fn collect_js_module_strings<'t>(root: Node<'t>, bytes: &[u8], dynamic: bool) -> Vec<Node<'t>> {
+    let mut out = Vec::new();
+    let mut cur = root.walk();
+    'walk: loop {
+        let node = cur.node();
+        let mut descend = true;
+        if !dynamic && matches!(node.kind(), "import_statement" | "export_statement") {
+            if let Some(src) = node.child_by_field_name("source") {
+                out.push(src);
+                descend = false;
             }
-            let idx = format!("{base}/index.{ext}");
-            if known_files.contains(idx.as_str()) {
-                return Some(idx);
+        } else if dynamic
+            && node.kind() == "call_expression"
+            && let Some(f) = node.child_by_field_name("function")
+            && (f.kind() == "import"
+                || (f.kind() == "identifier" && node_text(f, bytes) == "require"))
+            && let Some(args) = node.child_by_field_name("arguments")
+            && let Some(first) = args.named_child(0)
+            && first.kind() == "string"
+        {
+            out.push(first);
+        }
+        if descend && cur.goto_first_child() {
+            continue;
+        }
+        while !cur.goto_next_sibling() {
+            if !cur.goto_parent() {
+                break 'walk;
             }
         }
     }
-    None
+    out
 }
 
-fn resolve_js_import_target_keep_ext(importer_path: &str, spec: &str) -> Option<String> {
-    if !spec.starts_with('.') {
-        return None;
+/// The specifier that points an importer at `to_file` after the file `spec` named has moved there. A specifier that wrote an
+/// extension keeps the one it wrote (`./a.js` stays `.js` when `a.ts` moves), unless the file's own extension is the one written.
+fn retarget_js_specifier(spec: &str, wrote_ext: bool, from_file: &str, to_file: &str) -> String {
+    if !wrote_ext {
+        return strip_js_ext(to_file).to_string();
     }
-    let dir = importer_path.rsplit_once('/').map_or("", |(d, _)| d);
-    join_norm_rel(dir, spec)
-}
-
-fn join_norm_rel(dir: &str, rel: &str) -> Option<String> {
-    let mut parts: Vec<&str> = if dir.is_empty() {
-        vec![]
+    let written = &spec[strip_js_ext(spec).len()..];
+    if written == &from_file[strip_js_ext(from_file).len()..] {
+        to_file.to_string()
     } else {
-        dir.split('/').collect()
-    };
-    for seg in rel.split('/') {
-        match seg {
-            "" | "." => {}
-            ".." => {
-                parts.pop()?;
-            }
-            s => parts.push(s),
-        }
+        format!("{}{written}", strip_js_ext(to_file))
     }
-    if parts.is_empty() {
-        return None;
-    }
-    Some(parts.join("/"))
 }
 
 fn make_relative_specifier(from_dir: &str, target: &str) -> String {
@@ -7246,6 +7206,153 @@ pub fn label() -> &'static str { "helper" }
         assert!(b.contains("export const a = 1;"), "{b}");
         let idx = fs::read_to_string(t.path().join("src/index.ts")).unwrap();
         assert!(idx.contains("export * from './b';"), "{idx}");
+    }
+
+    #[test]
+    fn typescript_move_matches_js_extension_specifiers_and_keeps_them() {
+        let t = tempfile::tempdir().unwrap();
+        write_file(t.path(), "src/a.ts", "export const foo = 1;\n");
+        write_file(
+            t.path(),
+            "src/app.ts",
+            "import { foo } from \"./a.js\";\nimport { foo as f2 } from './a.ts';\nimport { foo as f3 } from './a';\nexport const all = [foo, f2, f3];\n",
+        );
+        write_file(
+            t.path(),
+            "src/index.ts",
+            "export * from \"./a\";\nexport * from './a.js';\nexport { foo } from \"./a\";\nexport { foo as g } from './a.js';\nexport * as ns from \"./a.js\";\nexport const note = \"./a.js\";\n",
+        );
+
+        let mv = plan_refactor(
+            None,
+            t.path(),
+            RefactorKind::Move,
+            "src/a.ts",
+            "src/lib/a.ts",
+        )
+        .unwrap();
+        assert!(mv.safe, "{:?}", mv.conflicts);
+        apply_plan(t.path(), None, &mv).unwrap();
+
+        let app = fs::read_to_string(t.path().join("src/app.ts")).unwrap();
+        assert!(app.contains("import { foo } from \"./lib/a.js\";"), "{app}");
+        assert!(
+            app.contains("import { foo as f2 } from './lib/a.ts';"),
+            "{app}"
+        );
+        assert!(
+            app.contains("import { foo as f3 } from './lib/a';"),
+            "{app}"
+        );
+        let idx = fs::read_to_string(t.path().join("src/index.ts")).unwrap();
+        assert!(idx.contains("export * from \"./lib/a\";"), "{idx}");
+        assert!(idx.contains("export * from './lib/a.js';"), "{idx}");
+        assert!(idx.contains("export { foo } from \"./lib/a\";"), "{idx}");
+        assert!(
+            idx.contains("export { foo as g } from './lib/a.js';"),
+            "{idx}"
+        );
+        assert!(idx.contains("export * as ns from \"./lib/a.js\";"), "{idx}");
+        assert!(idx.contains("export const note = \"./a.js\";"), "{idx}");
+    }
+
+    #[test]
+    fn typescript_dissolve_rewrites_js_extension_importers() {
+        let t = tempfile::tempdir().unwrap();
+        write_file(t.path(), "src/a.ts", "export const a = 1;\n");
+        write_file(t.path(), "src/b.ts", "export const b = 2;\n");
+        write_file(
+            t.path(),
+            "src/index.ts",
+            "export * from \"./a.js\";\nexport { a } from './a';\n",
+        );
+
+        let plan = plan_refactor(
+            None,
+            t.path(),
+            RefactorKind::Dissolve,
+            "src/a.ts",
+            "src/b.ts",
+        )
+        .unwrap();
+        assert!(plan.safe, "{:?}", plan.conflicts);
+        apply_plan(t.path(), None, &plan).unwrap();
+
+        let idx = fs::read_to_string(t.path().join("src/index.ts")).unwrap();
+        assert!(idx.contains("export * from \"./b.js\";"), "{idx}");
+        assert!(idx.contains("export { a } from './b';"), "{idx}");
+    }
+
+    #[test]
+    fn typescript_rename_updates_js_extension_import_of_symbol() {
+        let t = tempfile::tempdir().unwrap();
+        write_file(
+            t.path(),
+            "src/helper.ts",
+            "export function formatId(id: string): string { return id; }\n",
+        );
+        write_file(
+            t.path(),
+            "src/app.ts",
+            "import { formatId } from './helper.js';\nexport const run = (x: string): string => formatId(x);\n",
+        );
+        let db = t.path().join("code.db");
+        crate::index(t.path(), &db).unwrap();
+
+        let rename = plan_refactor(
+            Some(&db),
+            t.path(),
+            RefactorKind::Rename,
+            "formatId",
+            "normalizeId",
+        )
+        .unwrap();
+        assert!(rename.safe, "{:?}", rename.conflicts);
+        apply_plan(t.path(), Some(&db), &rename).unwrap();
+        let app = fs::read_to_string(t.path().join("src/app.ts")).unwrap();
+        assert!(
+            app.contains("import { normalizeId } from './helper.js';"),
+            "{app}"
+        );
+        assert!(app.contains("=> normalizeId(x)"), "{app}");
+    }
+
+    #[test]
+    fn typescript_move_and_dissolve_report_dynamic_imports_of_the_file() {
+        for kind in [RefactorKind::Move, RefactorKind::Dissolve] {
+            let t = tempfile::tempdir().unwrap();
+            write_file(t.path(), "src/a.ts", "export const a = 1;\n");
+            write_file(t.path(), "src/b.ts", "export const b = 2;\n");
+            write_file(
+                t.path(),
+                "src/lazy.ts",
+                "export const load = () => import(\"./a\");\nexport const cjs = () => require('./a.js');\nexport const other = () => import('./b');\n",
+            );
+            write_file(
+                t.path(),
+                "src/fine.ts",
+                "export const ok = () => import(`./${name}`);\nexport const n = () => import('./c');\n",
+            );
+            let to = if kind == RefactorKind::Move {
+                "src/lib/a.ts"
+            } else {
+                "src/b.ts"
+            };
+            let plan = plan_refactor(None, t.path(), kind, "src/a.ts", to).unwrap();
+            assert!(!plan.safe, "{kind:?}: {:?}", plan.files);
+            let dynamic: Vec<&RefactorConflict> = plan
+                .conflicts
+                .iter()
+                .filter(|c| c.kind == "dynamic_import")
+                .collect();
+            assert_eq!(dynamic.len(), 2, "{kind:?}: {:?}", plan.conflicts);
+            assert!(
+                dynamic
+                    .iter()
+                    .all(|c| c.path.as_deref() == Some("src/lazy.ts"))
+            );
+            assert!(t.path().join("src/a.ts").is_file());
+        }
     }
 
     #[test]
