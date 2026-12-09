@@ -1223,11 +1223,11 @@ pub(super) fn render_lean_rules_for(level: &str, agy: bool) -> String {
 ## 1. Code ladder
 First rung that solves it: 1) Skip if unneeded; 2) Reuse repo code; 3) Stdlib; 4) Existing dep; 5) One-liner; 6) Minimum code.
 Batch >=2 regex/glob/git queries in 1 footnote_code(op=\"search\", target=[\"regex\",\"glob:pat\",\"git:status\",\"git:log -1 --pretty=%s\"]) (avoid shell rg/git); read <=4 known small files (<=250L) or explicit slices directly in parallel; use footnote_code(op=\"outline\"|\"read\", target=[...]) for large/unknown files, symbols, or impact.
-Limit comment: `shortcut: <the limit>, <when to upgrade>`. Non-trivial logic ships with one small test.
+Limit comment: `shortcut: <the limit>, <when to upgrade>`. New public behavior gets one small test; narrow fixes add no test files unless asked. Run edited files' tests before full suite.
 ## 2. Never cut
 Keep input validation, data-loss error handling, security, accessibility, tests/callers, and user asks.
 ## 3. Edits, not rewrites
-Edit changed lines only. No recap of tool output or diff. Run independent verification commands together without && short-circuiting (use ; so later checks still run, with verbose test flags when checking targeted tests), inspect workspace layout before naming paths, and stop once requested verification passes. End with skipped/unverified items and risk.";
+Edit changed lines only. No recap of tool output or diff. Run independent checks together with ; not && (-v for targeted tests), inspect workspace layout before naming paths, and stop once requested verification passes. End with skipped/unverified items and risk.";
     let agy_note = if agy {
         "\nAntigravity: concise toolSummary on eager MCP calls; skip update_steps for <=3-step edits and never spend a solo turn on update_steps."
     } else {

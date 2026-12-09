@@ -12,7 +12,8 @@ Take the first rung that fully solves the task:
 6. Otherwise the minimum code that works.
 
 A known limit gets a one-line comment: `shortcut: <the limit>, <when to upgrade>`.
-Non-trivial new logic (a branch, loop, parser, money or security) ships with one small test.
+New public behavior or non-trivial new logic (a branch, loop, parser, money or security) ships with one small test.
+A narrow or single-function fix adds no test files unless the user asks. Run the test file or module covering the edited files before full-suite discovery.
 
 ## 2. Never cut
 Shorter is never a reason to drop: input validation at trust boundaries, error handling that prevents data loss, security,

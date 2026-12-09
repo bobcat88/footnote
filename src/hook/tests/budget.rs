@@ -710,6 +710,28 @@ fn replay_154k_session_measures_budget_and_zero_repeats_deterministically() {
 
 #[test]
 fn render_lean_rules_preserves_routing_and_exclusions_across_all_levels() {
+    // #611: rendered bytes per level before the scoped-test rewording; must never grow.
+    let baseline = [
+        ("off", 1338),
+        ("lite", 1509),
+        ("full", 1499),
+        ("ultra", 1502),
+    ];
+    for (level, max) in baseline {
+        let len = render_lean_rules(level).len();
+        assert!(len <= max, "lean_prose={level} grew: {len} > {max}");
+    }
+    for level in ["off", "lite", "full", "ultra"] {
+        let rendered = render_lean_rules(level);
+        for required in [
+            "New public behavior gets one small test",
+            "narrow fixes add no test files unless asked",
+            "Run edited files' tests before full suite",
+        ] {
+            assert!(rendered.contains(required), "{level} missing `{required}`");
+        }
+        assert!(!rendered.contains("Non-trivial logic ships"));
+    }
     let off = render_lean_rules("off");
     assert!(off.contains("## 1. Code ladder"));
     assert!(off.contains("## 2. Never cut"));
