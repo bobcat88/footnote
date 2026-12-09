@@ -2,8 +2,8 @@
 
 use super::{
     Connection, HashMap, HashSet, Hydrated, MEMORY_SCOPE, MemoryMeta, PathBuf, Result, ScopeFilter,
-    Value, anchors_for_ids, candidates, hydrate_chunked, json, live_where, metadata_for_ids,
-    normalize_scope, parse_days, records, semantic, tag,
+    Value, anchors_for_ids, hydrate_chunked, json, live_where, metadata_for_ids, normalize_scope,
+    parse_days, records, semantic, tag,
 };
 
 /// Weights for the unified activation score in [`recall_with_config`] (#667, #668).
@@ -440,10 +440,15 @@ pub fn recall_with_config(
         tag(t)?;
     }
     let project = normalize_scope(project.unwrap_or(""));
-    let only = candidates(c, Some(&project), tags)?;
-    let pool = only.len();
-    let filters = records::Filters {
-        only: Some(only.clone()),
+    // One pass yields the include-list and the scope-wide date and count scoring needs (#477).
+    let crate::metadata::CandidatePool {
+        ids,
+        newest: t_ref,
+        memories: n_mem,
+    } = crate::metadata::candidate_pool(c, Some(&project), tags)?;
+    let pool = ids.len();
+    let mut filters = records::Filters {
+        only: Some(ids),
         ..Default::default()
     };
     // Ask for the maximum; the scope check below stays as a guard.
@@ -452,13 +457,8 @@ pub fn recall_with_config(
     } else {
         semantic::search(c, query, 20, &filters, models)?
     };
-    let (t_ref, n_mem): (Option<String>, i64) = c
-        .prepare_cached(&format!(
-            "SELECT max(m.observed_at), count(*) FROM memories m JOIN sources s ON s.id=m.source_id
-             WHERE {}",
-            live_where(ScopeFilter::GlobalOr("?1"))
-        ))?
-        .query_row([&project], |r| Ok((r.get(0)?, r.get(1)?)))?;
+    // Take the include-list back instead of cloning it; the scope guard below stays.
+    let only = filters.only.take().unwrap_or_default();
     let t_ref_days = t_ref.as_deref().and_then(parse_days);
     let q_tok = query_tokens(query);
     let has_diag = has_diagnostic_signature(query);

@@ -312,6 +312,17 @@ pub fn prompt_tags(c: &Connection, prompt: &str) -> Result<Vec<String>> {
         .collect())
 }
 
+/// What one pass over the live memories of a scope yields: the chunk ids recall may rank (see [`candidates`]) plus the
+/// scope-wide facts recall scores with, so recall does not scan the same rows again (#477).
+pub struct CandidatePool {
+    /// Chunk ids recall may rank.
+    pub ids: std::collections::HashSet<i64>,
+    /// Newest `observed_at` among all live memories of the scope, whatever the tags.
+    pub newest: Option<String>,
+    /// Number of live memories of the scope, whatever the tags.
+    pub memories: i64,
+}
+
 /// Chunk ids recall may rank, chosen before ranking: live memories of `scope` (global ones plus that project; None: every
 /// scope) and, when `tags` are given, memories sharing one of them or carrying no tag at all (an untagged memory is unknown,
 /// not excluded, so incomplete tagging never hides a relevant memory).
@@ -320,13 +331,22 @@ pub fn candidates(
     scope: Option<&str>,
     tags: &[String],
 ) -> Result<std::collections::HashSet<i64>> {
+    Ok(candidate_pool(c, scope, tags)?.ids)
+}
+
+/// [`candidates`] together with the newest date and the count of every live memory in scope, read in one pass.
+pub fn candidate_pool(
+    c: &Connection,
+    scope: Option<&str>,
+    tags: &[String],
+) -> Result<CandidatePool> {
     let by_tag = if !tags.is_empty() && has_tags(c)? {
         format!(
-            " AND (NOT EXISTS(SELECT 1 FROM memory_tags t WHERE t.source_id=m.source_id AND t.tag NOT IN ({META_TAGS_SQL}))
+            "(NOT EXISTS(SELECT 1 FROM memory_tags t WHERE t.source_id=m.source_id AND t.tag NOT IN ({META_TAGS_SQL}))
                OR EXISTS(SELECT 1 FROM memory_tags t WHERE t.source_id=m.source_id AND t.tag IN (SELECT value FROM json_each(?2))))"
         )
     } else {
-        " AND ?2 IS NOT NULL".to_string()
+        "?2 IS NOT NULL".to_string()
     };
     // Same rows as `GlobalOrOptional`, but SQLite only searches `memory_scope_norm` when no `?1 IS NULL` branch
     // sits beside the scope terms (#475).
@@ -335,15 +355,39 @@ pub fn candidates(
     } else {
         ScopeFilter::Any
     };
+    // One row per chunk (a memory without chunks gives one row with a NULL id); `first` marks one row per memory so the
+    // memories are counted once, `keep` the rows the tag filter lets through.
     let mut s = c.prepare_cached(&format!(
-        "SELECT c.id FROM memories m JOIN sources s ON s.id=m.source_id JOIN chunks c ON c.source_id=s.id WHERE {}{by_tag}",
+        "SELECT c.id, m.observed_at,
+                c.id IS NULL OR NOT EXISTS(SELECT 1 FROM chunks c2 WHERE c2.source_id=m.source_id AND c2.id<c.id),
+                {by_tag}
+         FROM memories m JOIN sources s ON s.id=m.source_id LEFT JOIN chunks c ON c.source_id=s.id WHERE {}",
         live_where(filter)
     ))?;
-    Ok(s.query_map(
-        params![scope.map(normalize_scope), serde_json::to_string(tags)?],
-        |r| r.get(0),
-    )?
-    .collect::<rusqlite::Result<_>>()?)
+    let mut rows = s.query(params![
+        scope.map(normalize_scope),
+        serde_json::to_string(tags)?
+    ])?;
+    let mut pool = CandidatePool {
+        ids: Default::default(),
+        newest: None,
+        memories: 0,
+    };
+    while let Some(r) = rows.next()? {
+        let observed = r.get_ref(1)?.as_str()?;
+        if pool.newest.as_deref().is_none_or(|n| observed > n) {
+            pool.newest = Some(observed.to_string());
+        }
+        if r.get::<_, bool>(2)? {
+            pool.memories += 1;
+        }
+        if r.get::<_, bool>(3)?
+            && let Some(id) = r.get::<_, Option<i64>>(0)?
+        {
+            pool.ids.insert(id);
+        }
+    }
+    Ok(pool)
 }
 
 /// Add and remove tags on one memory (ids are those recall and `memory-list` show). Tags can change as a memory turns out to

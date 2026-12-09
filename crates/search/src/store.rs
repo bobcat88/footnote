@@ -833,8 +833,10 @@ pub fn search(
         return Ok(json!({"mode":"lexical_fts5","results":[],"records":records}));
     }
     let text_limit = limit - records.len();
-    let (visible, private) = public_chunk_filter(c, filters.only.as_ref())?;
-    let only = visible.as_ref().or(filters.only.as_ref());
+    // The private ids are excluded below (Tantivy) and by `public_chunk_sql` (hydration, FTS5), so the include-list is used
+    // as is, without a narrowed copy (#477).
+    let (_, private) = public_chunk_filter(c, None)?;
+    let only = filters.only.as_ref();
     let public = public_chunk_sql();
     // Chunk ranking comes from the derived Tantivy index when there is one (BM25, stemming); FTS5 is used for in-memory DBs.
     // Fails closed if an existing derived Tantivy index is corrupt or unreadable (#354).
@@ -1106,6 +1108,12 @@ mod chunk_tests {
         let only = search(&c, "zephyr", 10, &filters).unwrap();
         assert_eq!(personal_chunk_ids_calls(), 1, "only: Some");
         assert_eq!(only["results"], all["results"]);
+
+        // An include-list naming only the private chunk finds nothing, and the list is left as the caller built it.
+        filters.only = Some([private].into_iter().collect());
+        let none = search(&c, "zephyr", 10, &filters).unwrap();
+        assert!(ids_of(&none).is_empty(), "{none}");
+        assert_eq!(filters.only, Some([private].into_iter().collect()));
     }
 
     /// Indexes `dead` copies of a chunk in Tantivy, then deletes them from SQLite, as re-indexing a source does.

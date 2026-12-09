@@ -286,7 +286,7 @@ mod tests {
         let run = statements(&mut c, |c| {
             crate::candidates(c, Some(" Proj "), &[]).unwrap();
         });
-        let sql = only(&run, "SELECT c.id FROM memories m");
+        let sql = only(&run, "LEFT JOIN chunks c ON c.source_id=s.id");
         assert_uses_scope_index(&c, "candidates", sql)?;
         // A call without a scope still lists every scope.
         let all = crate::candidates(&c, None, &[])?;
@@ -317,10 +317,13 @@ mod tests {
         let run = statements(&mut c, |c| {
             crate::recall(c, "daemon port", Some("proj"), 5, &[], &[]).unwrap();
         });
-        let candidates = only(&run, "SELECT c.id FROM memories m");
+        // One statement over the in-scope memories gives the ids, the newest date and the count (#477).
+        let candidates = only(&run, "LEFT JOIN chunks c ON c.source_id=s.id");
         assert_uses_scope_index(&c, "recall candidates", candidates)?;
-        let dates = only(&run, "max(m.observed_at), count(*)");
-        assert_uses_scope_index(&c, "recall date/count", dates)?;
+        assert!(
+            run.iter().all(|s| !s.contains("max(m.observed_at)")),
+            "{run:#?}"
+        );
         Ok(())
     }
 
