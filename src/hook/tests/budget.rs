@@ -710,27 +710,48 @@ fn replay_154k_session_measures_budget_and_zero_repeats_deterministically() {
 
 #[test]
 fn render_lean_rules_preserves_routing_and_exclusions_across_all_levels() {
-    // #611: rendered bytes per level before the scoped-test rewording; must never grow.
+    // #613: rendered bytes per level on main before the diet; the digest must stay >=30% smaller.
     let baseline = [
-        ("off", 1338),
-        ("lite", 1509),
-        ("full", 1499),
-        ("ultra", 1502),
+        ("off", 1332),
+        ("lite", 1506),
+        ("full", 1496),
+        ("ultra", 1499),
     ];
     for (level, max) in baseline {
         let len = render_lean_rules(level).len();
-        assert!(len <= max, "lean_prose={level} grew: {len} > {max}");
+        assert!(
+            len * 100 <= max * 70,
+            "lean_prose={level} must be >=30% below {max}: {len}"
+        );
     }
     for level in ["off", "lite", "full", "ultra"] {
         let rendered = render_lean_rules(level);
         for required in [
-            "New public behavior gets one small test",
-            "narrow fixes add no test files unless asked",
-            "Run edited files' tests before full suite",
+            "New public behavior: one small test",
+            "narrow fixes: none unless asked",
+            "run edited files' tests first",
         ] {
             assert!(rendered.contains(required), "{level} missing `{required}`");
         }
         assert!(!rendered.contains("Non-trivial logic ships"));
+        // #614: one batched read for multi-symbol audits; parallel whole-file reads only before edits.
+        let batched = rendered
+            .find("footnote_code(op=\"read\", target=[...])")
+            .unwrap();
+        let parallel = rendered
+            .find("parallel read_file only for <=4 small files to edit")
+            .unwrap();
+        assert!(rendered.contains("Symbols/definitions across files: one footnote_code"));
+        assert!(batched < parallel, "{level}: {rendered}");
+        // Never-cut, `;` verification and first-rung guarantees survive the compression.
+        for required in [
+            "First rung that works",
+            "shortcut: <the limit>, <when to upgrade>",
+            "Keep input validation, data-loss error handling, security, accessibility, tests/callers, user asks.",
+            "Verify with ; not && (-v targeted tests)",
+        ] {
+            assert!(rendered.contains(required), "{level} missing `{required}`");
+        }
     }
     let off = render_lean_rules("off");
     assert!(off.contains("## 1. Code ladder"));
@@ -738,15 +759,15 @@ fn render_lean_rules_preserves_routing_and_exclusions_across_all_levels() {
     assert!(off.contains("## 3. Edits, not rewrites"));
     assert!(!off.contains("## 4. Prose levels"));
     assert!(off.contains("## 5. Routing"));
-    assert!(off.contains("changelog entries"));
+    assert!(off.contains("changelog"));
     assert!(off.len() < SESSION_START_BUDGET_BYTES);
 
     for level in ["lite", "full", "ultra"] {
         let rendered = render_lean_rules(level);
-        assert!(rendered.contains(&format!("prose level: {level};")));
+        assert!(rendered.contains(&format!("prose level: {level})")));
         assert!(rendered.contains("## 4. Prose levels"));
         assert!(rendered.contains("## 5. Routing"));
-        assert!(rendered.contains("changelog entries"));
+        assert!(rendered.contains("changelog"));
         assert!(rendered.len() < SESSION_START_BUDGET_BYTES);
         assert_eq!(rendered, render_lean_rules(level));
         assert!(off.len() < rendered.len());
@@ -1185,6 +1206,7 @@ fn session_start_surfaces_cold_workspace_orientation_only_when_lean_rules_enable
         .unwrap();
     assert!(ctx.contains("Footnote workspace: "), "{ctx}");
     assert!(ctx.contains("top: src/, Makefile"), "{ctx}");
+    assert!(!ctx.contains("tree: "), "{ctx}");
     assert!(ctx.contains("git: feature/cold"), "{ctx}");
     assert!(ctx.contains("scripts: test"), "{ctx}");
 }
@@ -1226,6 +1248,16 @@ fn layout_depth2_lists_children_skips_hidden_ignores_and_respects_budget() {
     assert!(!tree.contains("empty_dir"), "{tree}");
     assert!(tree.len() <= 260, "tree exceeded 260B: {tree}");
 
+    // #613: `top:` never repeats a directory that `tree:` already lists.
+    let top = top_level_entries(&repo, &tree).unwrap_or_default();
+    assert_eq!(top, "empty_dir/, secrets/", "{top}");
+    let full_top = top_level_entries(&repo, "").unwrap();
+    assert!(
+        full_top.contains("src/") && full_top.contains("tests/"),
+        "{full_top}"
+    );
+    assert!(full_top.len() > top.len());
+
     // End-to-end SessionStart keeps both top: and tree: strictly <= MAX_WORKSPACE_CAPABILITY_BYTES.
     let state = t.path().join("state");
     fs::create_dir_all(&state).unwrap();
@@ -1249,7 +1281,6 @@ fn layout_depth2_lists_children_skips_hidden_ignores_and_respects_budget() {
     let ctx = out["hookSpecificOutput"]["additionalContext"]
         .as_str()
         .unwrap();
-    assert!(ctx.contains("top: "), "{ctx}");
     assert!(ctx.contains("tree: "), "{ctx}");
     let ws_line = ctx
         .lines()

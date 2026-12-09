@@ -10,12 +10,12 @@ mod common;
 
 const LEAN_B_MD: &str = include_str!("../rules/lean/LEAN-B.md");
 const SESSION_START_BUDGET_BYTES: usize = 3_400;
-/// #611: rendered Lean B bytes per level before the scoped-test rewording; must never grow.
+/// #613: rendered Lean B bytes per level on main before the diet; the digest must stay at least 30% smaller.
 const LEAN_B_BASELINE_BYTES: [(&str, usize); 4] = [
-    ("off", 1_338),
-    ("lite", 1_509),
-    ("full", 1_499),
-    ("ultra", 1_502),
+    ("off", 1_332),
+    ("lite", 1_506),
+    ("full", 1_496),
+    ("ultra", 1_499),
 ];
 
 fn footnote(state: &Path) -> Command {
@@ -248,14 +248,25 @@ fn session_start_lean_b_levels_are_deterministic_bounded_and_preserve_exclusions
         sizes.insert(level, ctx.len());
         let lean = &ctx[ctx.find("Footnote Lean B").expect("Lean B header")..];
         assert!(
-            lean.len() <= baseline,
-            "lean_prose={level} Lean B grew: {} > {baseline}",
+            lean.len() * 100 <= baseline * 70,
+            "lean_prose={level} Lean B must be >=30% below {baseline}: {}",
             lean.len()
         );
+        // #614: multi-symbol audits take one batched `footnote_code` read before whole-file reads.
+        let batched = lean
+            .find("footnote_code(op=\"read\", target=[...])")
+            .expect("batched footnote_code read cue");
+        let parallel = lean
+            .find("parallel read_file")
+            .expect("parallel read_file cue");
+        assert!(
+            batched < parallel && lean.contains("Symbols/definitions across files"),
+            "lean_prose={level} read routing order: {lean}"
+        );
         for required in [
-            "New public behavior gets one small test",
-            "narrow fixes add no test files unless asked",
-            "Run edited files' tests before full suite",
+            "New public behavior: one small test",
+            "narrow fixes: none unless asked",
+            "run edited files' tests first",
         ] {
             assert!(
                 lean.contains(required),
@@ -270,7 +281,7 @@ fn session_start_lean_b_levels_are_deterministic_bounded_and_preserve_exclusions
             "## 3. Edits, not rewrites",
             "## 5. Routing",
             "shortcut: <the limit>, <when to upgrade>",
-            "No recap of tool output",
+            "no recap of tool output",
             "cheap model",
         ] {
             assert!(
@@ -285,7 +296,7 @@ fn session_start_lean_b_levels_are_deterministic_bounded_and_preserve_exclusions
             "docs",
             "commits",
             "pr/issue bodies",
-            "changelog entries",
+            "changelog",
             "user-facing text",
         ] {
             assert!(
@@ -296,7 +307,7 @@ fn session_start_lean_b_levels_are_deterministic_bounded_and_preserve_exclusions
 
         if level == "off" {
             assert!(
-                ctx.contains("code rules only; prose level: off"),
+                ctx.contains("prose level: off"),
                 "off level header mismatch:\n{ctx}"
             );
             assert!(
@@ -305,7 +316,7 @@ fn session_start_lean_b_levels_are_deterministic_bounded_and_preserve_exclusions
             );
         } else {
             assert!(
-                ctx.contains(&format!("prose level: {level};")),
+                ctx.contains(&format!("prose level: {level})")),
                 "active prose level header mismatch for {level}:\n{ctx}"
             );
             assert!(

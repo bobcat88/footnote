@@ -12,6 +12,7 @@ Take the first rung that fully solves the task:
 6. Otherwise the minimum code that works.
 
 A known limit gets a one-line comment: `shortcut: <the limit>, <when to upgrade>`.
+Reading code: batch two or more searches in one `footnote_code(op="search")` call. When a task names several symbols or definitions across files and you will not edit those files, use one `footnote_code(op="read", target=[...])` call instead of whole-file reads; read whole files in parallel only when you are about to edit them.
 New public behavior or non-trivial new logic (a branch, loop, parser, money or security) ships with one small test.
 A narrow or single-function fix adds no test files unless the user asks. Run the test file or module covering the edited files before full-suite discovery.
 
