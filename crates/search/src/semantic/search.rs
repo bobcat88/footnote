@@ -1,5 +1,7 @@
 //! Hybrid search over the stored vectors, model resolution and chunk similarity.
-use super::cache::{Verified, matrix, matrix_with_fp, verified, verified_with_fp};
+use super::cache::{
+    Verified, matrix, matrix_with_fp, verified, verified_with_fp, warm_vector_count,
+};
 use super::fuse::{Cand, Dense, fuse};
 use super::lang::model_z_weights;
 use super::pool::query_vectors;
@@ -174,13 +176,25 @@ fn lexical_shortlist(
 }
 
 /// Whether the first model holds at most `scan_limit()` vectors, so every vector is scored rather than the lexical shortlist.
+/// A warm resident matrix already knows its row count (#485); only a cold cache walks `OFFSET` index entries to find out.
 fn scans_every_vector(c: &Connection, identity: &str) -> Result<bool> {
-    let exceeds_limit: bool = c.query_row(
+    scans_within(c, identity, scan_limit())
+}
+
+fn scans_within(c: &Connection, identity: &str, limit: usize) -> Result<bool> {
+    if let Some(count) = warm_vector_count(c, identity)? {
+        return Ok(count <= limit);
+    }
+    Ok(!exceeds_scan_limit(c, identity, limit)?)
+}
+
+/// Whether `identity` holds more than `limit` vectors, by stepping over `limit` index entries.
+fn exceeds_scan_limit(c: &Connection, identity: &str, limit: usize) -> Result<bool> {
+    Ok(c.query_row(
         "SELECT EXISTS(SELECT 1 FROM embeddings WHERE model=?1 LIMIT 1 OFFSET ?2)",
-        params![identity, scan_limit() as i64],
+        params![identity, limit as i64],
         |r| r.get(0),
-    )?;
-    Ok(!exceeds_limit)
+    )?)
 }
 
 /// Dense scores, by a full scan of a snapshot (with the verified set the scan relies on) or over the lexical shortlist.
@@ -906,14 +920,7 @@ mod tests {
             )
             .unwrap();
         }
-        let exceeds = |lim: i64| -> bool {
-            c.query_row(
-                "SELECT EXISTS(SELECT 1 FROM embeddings WHERE model='m' LIMIT 1 OFFSET ?1)",
-                [lim],
-                |r| r.get(0),
-            )
-            .unwrap()
-        };
+        let exceeds = |lim: i64| exceeds_scan_limit(&c, "m", lim as usize).unwrap();
         assert!(!exceeds(limit), "exactly limit rows must not exceed");
         assert!(exceeds(limit - 1), "limit rows must exceed limit - 1");
         c.execute(
@@ -922,5 +929,42 @@ mod tests {
         )
         .unwrap();
         assert!(exceeds(limit), "limit + 1 rows must exceed limit");
+    }
+
+    /// #485: with a warm resident matrix the scan decision reads its row count instead of walking `OFFSET` index entries, and it
+    /// agrees with the SQL check for an empty model, one below, at and one above the limit; any write makes the cache cold again.
+    #[test]
+    fn scan_decision_uses_the_warm_matrix_count_and_matches_the_sql_check() {
+        use crate::semantic::cache::warm_vector_count;
+        let _g = crate::CACHES.lock().unwrap_or_else(|e| e.into_inner());
+        let t = tempfile::tempdir().unwrap();
+        let c = crate::semantic::resident_tests::cache_db(t.path());
+        let insert = |id: i64| {
+            c.execute(
+                "INSERT INTO embeddings VALUES('m','chunk',?1,'sig',X'0000803f01')",
+                [id],
+            )
+            .unwrap();
+        };
+        let limit = 3usize;
+        assert_eq!(warm_vector_count(&c, "m").unwrap(), None, "cold: unknown");
+        for rows in 0..=limit + 1 {
+            if rows > 0 {
+                insert(rows as i64);
+            }
+            assert_eq!(
+                warm_vector_count(&c, "m").unwrap(),
+                None,
+                "{rows}: a write cools it"
+            );
+            let cold = scans_within(&c, "m", limit).unwrap();
+            assert_eq!(cold, !exceeds_scan_limit(&c, "m", limit).unwrap());
+            assert_eq!(matrix(&c, "m").unwrap().keys.len(), rows);
+            assert_eq!(warm_vector_count(&c, "m").unwrap(), Some(rows));
+            let warm = scans_within(&c, "m", limit).unwrap();
+            assert_eq!(warm, rows <= limit, "{rows} rows, limit {limit}");
+            assert_eq!(warm, cold, "{rows}: warm and cold decisions agree");
+        }
+        assert_eq!(warm_vector_count(&c, "other").unwrap(), None, "per model");
     }
 }

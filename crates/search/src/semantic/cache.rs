@@ -177,6 +177,25 @@ impl<S, V> ConnScopedCache<S, V> {
         }
         Ok((value, state))
     }
+    /// Read the state `key` was built from, without building: `Some` only while `c`'s connection state is one recorded for the
+    /// entry (the same test `get_or_build` answers a hit with), so nothing has changed since and no SQL runs.
+    fn peek_state<R>(
+        &self,
+        c: &Connection,
+        key: &MatrixKey,
+        read: impl FnOnce(&S) -> R,
+    ) -> Result<Option<R>> {
+        if key.0.is_empty() {
+            return Ok(None);
+        }
+        let check = conn_state_key(c)?;
+        Ok(self.lock()?.get_mut(key).and_then(|e| {
+            e.conn_checks.contains(&check).then(|| {
+                e.used = next_tick();
+                read(&e.state)
+            })
+        }))
+    }
     /// Whether `check` is a connection state recorded for `key`; a present entry counts as used either way.
     pub(super) fn knows(&self, key: &MatrixKey, check: &ConnStateKey) -> Result<bool> {
         Ok(self.lock()?.get_mut(key).is_some_and(|e| {
@@ -347,6 +366,13 @@ pub(super) fn matrix_with_fp(
         || embedding_fingerprint(c, identity),
         |fingerprint| load_matrix(c, identity, fingerprint),
     )
+}
+
+/// How many vectors `identity` holds, when the resident matrix is warm for this connection state (no SQL runs); `None` otherwise.
+pub(super) fn warm_vector_count(c: &Connection, identity: &str) -> Result<Option<usize>> {
+    MATRICES.peek_state(c, &matrix_key(c, identity)?, |fp| {
+        usize::try_from(fp.total).unwrap_or(0)
+    })
 }
 
 /// Read every stored vector of `identity`, refusing damaged ones.
