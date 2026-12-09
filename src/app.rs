@@ -1017,13 +1017,19 @@ enum HookStep {
 enum ModelsAction {
     /// Known models, which are installed, which Footnote Memory uses.
     List,
-    /// Download models (the only command that uses the network): pinned revisions, checked hashes.
-    Install { names: Vec<String> },
+    /// Download models (the only command that uses the network): pinned revisions, checked hashes. A GGUF model first needs the
+    /// optional GGUF runtime: without `--yes`, its version and size are shown and nothing is downloaded.
+    Install {
+        names: Vec<String>,
+        /// Consent to download the GGUF runtime too, when a GGUF model needs it and it is not installed.
+        #[arg(long)]
+        yes: bool,
+    },
     /// Make Footnote Memory use these installed models (one to three).
     Use { names: Vec<String> },
     /// Delete an installed model that nothing uses.
     Remove { name: String },
-    /// Copy a GGUF embedding model into the models folder so `models use` can pick it (builds with llama.cpp).
+    /// Copy a GGUF embedding model into the models folder so `models use` can pick it (needs the optional GGUF runtime).
     Import { file: PathBuf },
     /// Recommend models from this machine (CPU, RAM, GPU), licence constraint, and language (or `--db`).
     Recommend {
@@ -2763,7 +2769,7 @@ fn models_command(action: &ModelsAction, db: &Option<PathBuf>) -> Result<Value> 
             r["embedding_device"] = json!({"documents": device, "detail": why, "queries": "cpu"});
             r
         }),
-        ModelsAction::Install { names } => crate::models::install(&state, names),
+        ModelsAction::Install { names, yes } => crate::models::install(&state, names, *yes),
         ModelsAction::Use { names } => crate::models::use_models(&state, names),
         ModelsAction::Remove { name } => crate::models::remove(&state, name),
         ModelsAction::Import { file } => crate::models::import(&state, file),

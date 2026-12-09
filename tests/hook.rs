@@ -2853,7 +2853,8 @@ fn lean_b_rules_are_opt_in_and_cache_stable_at_session_start() {
     assert_eq!(hook(state, event_in("lb4", "SessionStart", "")), "");
 }
 
-/// A GGUF model on a build without llama.cpp: recall falls back to keywords, and that must be said, not silent (#515).
+/// A GGUF model on a build without llama.cpp, or without the GGUF runtime installed (#458): recall falls back to keywords, and
+/// that must be said, not silent (#515). The test state never holds the runtime.
 #[test]
 fn a_model_this_build_cannot_load_is_reported_at_session_start_and_in_status() {
     let t = tempfile::tempdir().unwrap();
@@ -2878,13 +2879,10 @@ fn a_model_this_build_cannot_load_is_reported_at_session_start_and_in_status() {
     )
     .unwrap();
     let recall = status["products"]["memory"]["recall"].as_str().unwrap();
-    if cfg!(feature = "llama") {
-        assert!(!start.contains("keyword only"), "{start}");
-        assert_eq!(recall, "by meaning");
-    } else {
-        assert!(start.contains("recall is keyword only"), "{start}");
-        assert!(recall.starts_with("keyword only: model"), "{recall}");
-    }
+    assert!(start.contains("recall is keyword only"), "{start}");
+    assert!(start.contains("gguf-runtime"), "{start}");
+    assert!(recall.starts_with("keyword only: model"), "{recall}");
+    assert!(recall.contains("GGUF runtime"), "{recall}");
 }
 
 /// #84: error-signature fingerprinting recalls prior `fix` memories on failed commands in < 20 ms

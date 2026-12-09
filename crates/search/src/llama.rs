@@ -1,23 +1,33 @@
-//! GGUF embedding models through llama.cpp, compiled in (`--features llama`):
-//! called in-process, Jina v5 nano encodes a query in about 26 ms at p95, the same vectors as `llama-server`.
+//! GGUF embedding models through the optional GGUF runtime (#458).
 //!
-//! Recipe, the one the bench lab used: prefix, cut to `max_length - 4` tokens (tokenize without special tokens, keep the first ones,
-//! detokenize), tokenize again with the model's special tokens, the model's pooling, L2 normalization. Several texts can share one
-//! decode (`Tuning::seqs`, one sequence id per text, one pooled vector per sequence; #629).
-use anyhow::{Context, Result, anyhow, bail};
-use llama_cpp_2::context::LlamaContext;
-use llama_cpp_2::context::params::{LlamaContextParams, LlamaPoolingType};
-use llama_cpp_2::llama_backend::LlamaBackend;
-use llama_cpp_2::llama_batch::LlamaBatch;
-use llama_cpp_2::model::LlamaModel;
-use llama_cpp_2::model::params::LlamaModelParams;
-use std::{mem::ManuallyDrop, num::NonZeroU32, path::Path, ptr::NonNull, sync::OnceLock};
+//! The engine does not link llama.cpp. The runtime (`crates/gguf-runtime`: llama.cpp behind the C ABI in its `abi.rs`) is a
+//! signed plugin installed in `<state>/plugins/gguf-runtime/`: the runtime library, `llama`, `ggml` and `ggml-base`, and the one
+//! ggml CPU module chosen for this processor. Before the first load in a process, every file is checked against the install
+//! receipt (plugin id, engine version, ABI, platform, SHA-256) and the company policy, and a folder holding any other library is
+//! refused; only then are the libraries loaded, by full path, each one's imports before it. Without the runtime, nothing here
+//! loads and the ONNX models work as before.
+//!
+//! The API is the one the compiled-in module had (`Gguf::load`, `inspect`, `embed_many`, `gpu_candidates`), so callers did not
+//! change. The Vulkan module (`<state>/gpu/`, plugin `gpu-vulkan`) is passed to the runtime, verified, in a bulk process that may
+//! use a GPU.
+#[path = "../../gguf-runtime/src/abi.rs"]
+mod abi;
 
-const CTX: u32 = 1024;
+use anyhow::{Context, Result, anyhow, bail, ensure};
+use std::ffi::{CStr, CString, c_char, c_void};
+use std::path::{Path, PathBuf};
+use std::ptr::NonNull;
+use std::sync::Mutex;
 
-/// Where a model runs. `Cpu` keeps every weight and every operation on the CPU: in a build with Vulkan, `n_gpu_layers(0)` alone
-/// still lets the scheduler send big matrix products to the GPU (#629 measured 55 chunks/s from a "CPU" arm), so the device list
-/// is emptied too.
+/// The runtime's plugin id: its policy key, its folder and its receipt (`plugins/gguf-runtime/installed.json`).
+pub const RUNTIME_PLUGIN_ID: &str = "gguf-runtime";
+/// The runtime ABI this engine loads.
+pub const RUNTIME_ABI_VERSION: u32 = abi::ABI_VERSION;
+/// Largest install receipt read before a load.
+const MAX_RECEIPT_BYTES: u64 = 64 * 1024;
+
+/// Where a model runs. `Cpu` keeps every weight and every operation on the CPU (the runtime also empties the device list when
+/// the Vulkan module is registered, #629).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Place {
     Cpu,
@@ -47,67 +57,12 @@ pub struct Tuning {
 /// More sequences per decode would grow the compute buffer (attention is computed over the whole batch) for no measured gain.
 pub const MAX_SEQS: usize = 64;
 
-/// Token capacity of one micro-batch (`n_batch` / `n_ubatch`) for `seqs` concurrent sequences.
-#[must_use]
-pub(crate) fn token_budget(seqs: usize) -> usize {
-    (seqs.saturating_mul(512)).max(CTX as usize)
-}
-
 /// Validate worker tuning bounds before loading weights or creating a context.
 pub(crate) fn validate_tuning(tuning: Tuning) -> Result<()> {
     if !(1..=MAX_SEQS).contains(&tuning.seqs) || tuning.threads == 0 {
         bail!("unsupported tuning for a GGUF model");
     }
     Ok(())
-}
-
-/// The context parameters of one tuning, each converted with a check: an `as` cast would wrap a large count into a small or
-/// negative one, and a zero context would silently become `None`.
-struct CtxSizes {
-    threads: i32,
-    n_ctx: NonZeroU32,
-    seqs: u32,
-    budget: u32,
-}
-
-fn context_sizes(tuning: Tuning) -> Result<CtxSizes> {
-    let seqs = u32::try_from(tuning.seqs).context("sequences per decode")?;
-    Ok(CtxSizes {
-        threads: i32::try_from(tuning.threads).context("thread count")?,
-        n_ctx: CTX
-            .checked_mul(seqs)
-            .and_then(NonZeroU32::new)
-            .context("context size")?,
-        seqs,
-        budget: u32::try_from(token_budget(tuning.seqs)).context("token budget")?,
-    })
-}
-
-/// Partition token lengths into contiguous decode groups bounded by `seqs` and `budget`.
-///
-/// Every group takes at least one item so a single text up to `CTX` tokens always makes progress.
-#[must_use]
-pub(crate) fn plan_groups(
-    lengths: &[usize],
-    seqs: usize,
-    budget: usize,
-) -> Vec<std::ops::Range<usize>> {
-    let max_seqs = seqs.max(1);
-    let mut groups = Vec::new();
-    let mut start = 0;
-    while start < lengths.len() {
-        let (mut end, mut tokens) = (start, 0usize);
-        while end < lengths.len()
-            && end - start < max_seqs
-            && (end == start || tokens.saturating_add(lengths[end]) <= budget)
-        {
-            tokens = tokens.saturating_add(lengths[end]);
-            end += 1;
-        }
-        groups.push(start..end);
-        start = end;
-    }
-    groups
 }
 
 impl Default for Tuning {
@@ -119,297 +74,667 @@ impl Default for Tuning {
     }
 }
 
-/// A loaded GGUF model and its context. It owns both: the context borrows the model, so the model is kept behind a pointer and
-/// freed after the context in `Drop`. A resident daemon drops encoders after `idle_seconds` unused (#515); the model was leaked
-/// before, which kept its weights (about 200 MB for Jina v5 nano) resident for the life of the process (#517).
-pub struct Gguf {
-    /// Borrows `*model`; dropped first, in `Gguf::drop`.
-    ctx: ManuallyDrop<LlamaContext<'static>>,
-    /// Frees the model when the field drops, after `Gguf::drop` has dropped the context.
-    model: ModelGuard,
-    max_len: usize,
-    /// Texts per decode, and the tokens one decode may hold (`n_ubatch`).
-    seqs: usize,
-    budget: usize,
-    pub dimension: usize,
+// --- The CPU module for this processor ---------------------------------------------------------------------------------------
+
+/// The instruction-set features ggml's x86 CPU modules are built for, with ggml's own score weights
+/// (`ggml-cpu/arch/x86/cpu-feats.cpp`): among the modules this processor runs, ggml would load the highest score.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Feat {
+    Fma,
+    F16c,
+    Sse42,
+    Bmi2,
+    Avx,
+    Avx2,
+    AvxVnni,
+    /// AVX-512 F, CD, VL, DQ and BW, as ggml requires them together.
+    Avx512,
+    Avx512Vbmi,
+    Avx512Bf16,
+    Avx512Vnni,
+    AmxTile,
+    AmxInt8,
 }
 
-// SAFETY: `LlamaModel` is Send and Sync and `LlamaContext` is Send (llama-cpp-2); the model pointer is owned by this value alone.
-unsafe impl Send for Gguf {}
-
-/// Owns a model that was moved to the heap so a context can borrow it for `'static`. Freeing lives in `Drop`, so every exit from
-/// `load` (an error, a panic) releases the weights without a hand-written cleanup on each path.
-struct ModelGuard(NonNull<LlamaModel>);
-
-impl ModelGuard {
-    fn new(model: LlamaModel) -> Self {
-        Self(NonNull::from(Box::leak(Box::new(model))))
+impl Feat {
+    const fn weight(self) -> u32 {
+        match self {
+            Feat::Fma => 1,
+            Feat::F16c => 1 << 1,
+            Feat::Sse42 => 1 << 2,
+            Feat::Bmi2 => 1 << 3,
+            Feat::Avx => 1 << 4,
+            Feat::Avx2 => 1 << 5,
+            Feat::AvxVnni => 1 << 6,
+            Feat::Avx512 => 1 << 7,
+            Feat::Avx512Vbmi => 1 << 8,
+            Feat::Avx512Bf16 => 1 << 9,
+            Feat::Avx512Vnni => 1 << 10,
+            Feat::AmxTile => 0,
+            Feat::AmxInt8 => 1 << 11,
+        }
     }
 }
 
-impl Drop for ModelGuard {
-    fn drop(&mut self) {
-        // SAFETY: the pointer came from `Box::leak` in `new` and is freed only here; the context that borrowed it is dropped
-        // first by `Gguf::drop`, or was never made.
-        drop(unsafe { Box::from_raw(self.0.as_ptr()) });
+/// ggml's x86 CPU modules (`GGML_CPU_ALL_VARIANTS`, ggml/src/CMakeLists.txt) and the features each needs. MSVC builds leave out
+/// the ones marked `false` (no F16C/FMA macros, BF16 or AMX intrinsics), so the Windows runtime has nine modules.
+const X86_VARIANTS: &[(&str, bool, &[Feat])] = {
+    use Feat::{
+        AmxInt8, AmxTile, Avx, Avx2, Avx512, Avx512Bf16, Avx512Vbmi, Avx512Vnni, AvxVnni, Bmi2,
+        F16c, Fma, Sse42,
+    };
+    &[
+        ("x64", true, &[]),
+        ("sse42", true, &[Sse42]),
+        ("sandybridge", true, &[Sse42, Avx]),
+        ("ivybridge", false, &[Sse42, Avx, F16c]),
+        ("piledriver", false, &[Sse42, Avx, F16c, Fma]),
+        ("haswell", true, &[Sse42, Avx, F16c, Fma, Avx2, Bmi2]),
+        (
+            "skylakex",
+            true,
+            &[Sse42, Avx, F16c, Fma, Avx2, Bmi2, Avx512],
+        ),
+        (
+            "cannonlake",
+            true,
+            &[Sse42, Avx, F16c, Fma, Avx2, Bmi2, Avx512, Avx512Vbmi],
+        ),
+        (
+            "cascadelake",
+            true,
+            &[Sse42, Avx, F16c, Fma, Avx2, Bmi2, Avx512, Avx512Vnni],
+        ),
+        (
+            "icelake",
+            true,
+            &[
+                Sse42, Avx, F16c, Fma, Avx2, Bmi2, Avx512, Avx512Vbmi, Avx512Vnni,
+            ],
+        ),
+        (
+            "cooperlake",
+            false,
+            &[
+                Sse42, Avx, F16c, Fma, Avx2, Bmi2, Avx512, Avx512Vnni, Avx512Bf16,
+            ],
+        ),
+        (
+            "zen4",
+            false,
+            &[
+                Sse42, Avx, F16c, Fma, Avx2, Bmi2, Avx512, Avx512Vbmi, Avx512Vnni, Avx512Bf16,
+            ],
+        ),
+        (
+            "alderlake",
+            true,
+            &[Sse42, Avx, F16c, Fma, Avx2, Bmi2, AvxVnni],
+        ),
+        (
+            "sapphirerapids",
+            false,
+            &[
+                Sse42, Avx, F16c, Fma, Avx2, Bmi2, Avx512, Avx512Vbmi, Avx512Vnni, Avx512Bf16,
+                AmxTile, AmxInt8,
+            ],
+        ),
+    ]
+};
+
+/// The CPU module variants the runtime of this platform ships.
+pub fn cpu_variants() -> Vec<&'static str> {
+    if !cfg!(target_arch = "x86_64") {
+        return Vec::new();
+    }
+    X86_VARIANTS
+        .iter()
+        .filter(|(_, msvc, _)| *msvc || !cfg!(target_env = "msvc"))
+        .map(|(name, _, _)| *name)
+        .collect()
+}
+
+/// The variant ggml would pick among `available` for a processor with `has`: the highest score whose features are all there.
+pub fn select_variant(
+    available: &[&'static str],
+    has: impl Fn(Feat) -> bool,
+) -> Option<&'static str> {
+    X86_VARIANTS
+        .iter()
+        .filter(|(name, _, _)| available.contains(name))
+        .filter(|(_, _, feats)| feats.iter().all(|f| has(*f)))
+        .max_by_key(|(_, _, feats)| 1 + feats.iter().map(|f| f.weight()).sum::<u32>())
+        .map(|(name, _, _)| *name)
+}
+
+/// Whether this processor (and its operating system, for the AVX and AVX-512 register state) has `f`. Stricter than ggml's own
+/// check, which does not ask the operating system.
+#[cfg(target_arch = "x86_64")]
+pub fn host_has(f: Feat) -> bool {
+    match f {
+        Feat::Fma => std::is_x86_feature_detected!("fma"),
+        Feat::F16c => std::is_x86_feature_detected!("f16c"),
+        Feat::Sse42 => std::is_x86_feature_detected!("sse4.2"),
+        Feat::Bmi2 => std::is_x86_feature_detected!("bmi2"),
+        Feat::Avx => std::is_x86_feature_detected!("avx"),
+        Feat::Avx2 => std::is_x86_feature_detected!("avx2"),
+        Feat::AvxVnni => std::is_x86_feature_detected!("avxvnni"),
+        Feat::Avx512 => {
+            std::is_x86_feature_detected!("avx512f")
+                && std::is_x86_feature_detected!("avx512cd")
+                && std::is_x86_feature_detected!("avx512vl")
+                && std::is_x86_feature_detected!("avx512dq")
+                && std::is_x86_feature_detected!("avx512bw")
+        }
+        Feat::Avx512Vbmi => std::is_x86_feature_detected!("avx512vbmi"),
+        Feat::Avx512Bf16 => std::is_x86_feature_detected!("avx512bf16"),
+        Feat::Avx512Vnni => std::is_x86_feature_detected!("avx512vnni"),
+        // AMX detection is not stable in Rust 1.100: an AMX processor gets the best AVX-512 module instead of `sapphirerapids`
+        // (Linux only), which it also runs.
+        Feat::AmxTile | Feat::AmxInt8 => false,
     }
 }
 
-impl Drop for Gguf {
-    fn drop(&mut self) {
-        // SAFETY: the context is the model's only borrower and is dropped once, here, before the `model` field's guard frees it.
-        unsafe { ManuallyDrop::drop(&mut self.ctx) };
+#[cfg(not(target_arch = "x86_64"))]
+pub fn host_has(_: Feat) -> bool {
+    false
+}
+
+/// The CPU module variant this machine needs, `None` on a platform the runtime does not ship for.
+pub fn host_cpu_variant() -> Option<&'static str> {
+    select_variant(&cpu_variants(), host_has)
+}
+
+/// A shared library's file name on this platform (`ggml.dll`, `libggml.so`).
+fn lib_file(stem: &str) -> String {
+    format!(
+        "{}{stem}{}",
+        std::env::consts::DLL_PREFIX,
+        std::env::consts::DLL_SUFFIX
+    )
+}
+
+/// The file name of CPU module `variant` (`ggml-cpu-haswell.dll`).
+pub fn cpu_module_file(variant: &str) -> String {
+    lib_file(&format!("ggml-cpu-{variant}"))
+}
+
+/// The runtime library (`footnote_gguf.dll`), the file the receipt's `sha256` and `path` describe.
+pub fn runtime_library_file() -> String {
+    abi::library_name()
+}
+
+/// The llama.cpp libraries beside it, in load order.
+pub fn runtime_dependency_files() -> Vec<String> {
+    abi::dependency_names()
+}
+
+/// The runtime's folder: `<state>/plugins/gguf-runtime/`.
+pub fn runtime_dir(state: &Path) -> PathBuf {
+    state.join("plugins").join(RUNTIME_PLUGIN_ID)
+}
+
+/// The runtime's install receipt.
+pub fn runtime_receipt_path(state: &Path) -> PathBuf {
+    runtime_dir(state).join("installed.json")
+}
+
+// --- Verify before load ------------------------------------------------------------------------------------------------------
+
+/// The verified runtime: its folder and its libraries, in load order (the CPU module last; ggml loads it itself).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct VerifiedRuntime {
+    pub dir: PathBuf,
+    pub load_order: Vec<PathBuf>,
+    pub cpu_module: String,
+    pub version: String,
+}
+
+fn is_sha256(s: &str) -> bool {
+    s.len() == 64 && s.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+}
+
+/// Read the receipt: a plain file, not reached through a link, at most 64 KiB of JSON.
+fn read_receipt(state: &Path) -> Result<serde_json::Value> {
+    use std::io::Read as _;
+    let path = runtime_receipt_path(state);
+    footnote_core::no_links(&path)?;
+    let meta = std::fs::symlink_metadata(&path).map_err(|_| {
+        anyhow!("the GGUF runtime is not installed (no install receipt); `footnote plugins install {RUNTIME_PLUGIN_ID} --yes` installs it")
+    })?;
+    ensure!(meta.is_file(), "{} is not a regular file", path.display());
+    let mut bytes = Vec::new();
+    std::fs::File::open(&path)?
+        .take(MAX_RECEIPT_BYTES + 1)
+        .read_to_end(&mut bytes)?;
+    ensure!(
+        bytes.len() as u64 <= MAX_RECEIPT_BYTES,
+        "{} is larger than {MAX_RECEIPT_BYTES} bytes",
+        path.display()
+    );
+    serde_json::from_slice(&bytes)
+        .with_context(|| format!("install receipt {} is not valid", path.display()))
+}
+
+/// Check the receipt against this engine and every file against the receipt, without loading or writing anything: the company
+/// policy, plugin id, ABI, engine version, platform; exactly the runtime library, its three llama.cpp libraries and one CPU module
+/// this processor runs; each file's SHA-256; and no other library in the folder (ggml would load it as a backend).
+pub fn verify_runtime(state: &Path) -> Result<VerifiedRuntime> {
+    verify_runtime_for(state, env!("CARGO_PKG_VERSION"), host_has)
+}
+
+pub(crate) fn verify_runtime_for(
+    state: &Path,
+    engine: &str,
+    has: impl Fn(Feat) -> bool,
+) -> Result<VerifiedRuntime> {
+    use footnote_core::config::{PluginPolicyAction, plugin_policy};
+    let id = RUNTIME_PLUGIN_ID;
+    match plugin_policy(id) {
+        Err(e) => bail!("plugin {id} is refused: the company policy is unreadable ({e:#})"),
+        Ok(Some(rule)) if rule.action == PluginPolicyAction::Forbid => bail!(
+            "plugin {id} is forbidden by your company policy: {}",
+            rule.reason.as_deref().unwrap_or("no reason given")
+        ),
+        Ok(_) => {}
+    }
+    let r = read_receipt(state)?;
+    let text = |key: &str| {
+        r[key]
+            .as_str()
+            .with_context(|| format!("the install receipt of {id} has no {key}"))
+    };
+    ensure!(
+        text("id")? == id,
+        "the install receipt of {id} names another plugin ({})",
+        text("id")?
+    );
+    let abi = r["abi_version"]
+        .as_u64()
+        .with_context(|| format!("the install receipt of {id} has no abi_version"))?;
+    ensure!(
+        abi == u64::from(RUNTIME_ABI_VERSION),
+        "plugin {id} ABI version mismatch: installed ABI {abi} but this engine needs ABI {RUNTIME_ABI_VERSION}; run `footnote plugins upgrade --yes`"
+    );
+    let version = text("version")?;
+    ensure!(
+        version == engine,
+        "plugin {id} engine version mismatch: installed for {version} but this engine is {engine}; run `footnote plugins upgrade --yes`"
+    );
+    let platform = text("platform")?;
+    ensure!(
+        platform == crate::device::current_platform(),
+        "plugin {id} platform mismatch: installed for {platform} but this engine is {}",
+        crate::device::current_platform()
+    );
+
+    // Every file the receipt records: the runtime library (`sha256`) and the companions (`files`).
+    let library = runtime_library_file();
+    let mut recorded: Vec<(String, String)> = vec![(library.clone(), text("sha256")?.to_string())];
+    for f in r["files"].as_array().into_iter().flatten() {
+        let name = f["name"]
+            .as_str()
+            .with_context(|| format!("the install receipt of {id} lists a file without a name"))?;
+        let sha = f["sha256"].as_str().with_context(|| {
+            format!("the install receipt of {id} lists {name} without a SHA-256")
+        })?;
+        ensure!(
+            !recorded.iter().any(|(n, _)| n == name),
+            "the install receipt of {id} lists {name} twice"
+        );
+        recorded.push((name.to_string(), sha.to_string()));
+    }
+    let deps = runtime_dependency_files();
+    let variants = cpu_variants();
+    let cpu: Vec<&str> = recorded
+        .iter()
+        .map(|(n, _)| n.as_str())
+        .filter(|n| !deps.iter().any(|d| d == n) && *n != library)
+        .collect();
+    let [cpu_name] = cpu[..] else {
+        bail!(
+            "plugin {id} must hold exactly one CPU module, its receipt lists {}; reinstall it",
+            cpu.len()
+        );
+    };
+    let variant = variants
+        .iter()
+        .copied()
+        .find(|v| cpu_module_file(v) == cpu_name)
+        .with_context(|| format!("plugin {id} lists an unknown CPU module {cpu_name}"))?;
+    ensure!(
+        select_variant(&[variant], &has).is_some(),
+        "plugin {id} holds the {variant} CPU module, which this processor does not run; reinstall it (`footnote plugins remove {id}`, then install it again)"
+    );
+    for dep in &deps {
+        ensure!(
+            recorded.iter().any(|(n, _)| n == dep),
+            "plugin {id} is missing {dep} in its receipt; reinstall it"
+        );
+    }
+
+    let dir = std::path::absolute(runtime_dir(state))?;
+    footnote_core::no_links(&dir)?;
+    // A library the receipt does not list would be loaded by ggml's module scan: refuse the folder.
+    for entry in std::fs::read_dir(&dir).with_context(|| format!("read {}", dir.display()))? {
+        let name = entry?.file_name().to_string_lossy().into_owned();
+        let lower = name.to_ascii_lowercase();
+        if lower.ends_with(std::env::consts::DLL_SUFFIX) || (cfg!(unix) && lower.contains(".so.")) {
+            ensure!(
+                recorded.iter().any(|(n, _)| *n == name),
+                "plugin {id} folder {} holds {name}, which its receipt does not list; not loading it",
+                dir.display()
+            );
+        }
+    }
+    for (name, sha) in &recorded {
+        let sha = sha.to_ascii_lowercase();
+        ensure!(
+            is_sha256(&sha),
+            "the install receipt of {id} has an unreadable SHA-256 for {name}"
+        );
+        let path = dir.join(name);
+        footnote_core::no_links(&path)?;
+        ensure!(
+            std::fs::symlink_metadata(&path).is_ok_and(|m| m.is_file()),
+            "plugin {id} is missing its file {}",
+            path.display()
+        );
+        crate::encoder::verify_file_hash(&path, &sha, name).map_err(|_| {
+            anyhow!(
+                "plugin {id} SHA-256 mismatch: {} is not the file that was installed; reinstall it",
+                path.display()
+            )
+        })?;
+    }
+    let mut load_order: Vec<PathBuf> = deps.iter().map(|d| dir.join(d)).collect();
+    load_order.push(dir.join(&library));
+    Ok(VerifiedRuntime {
+        dir,
+        load_order,
+        cpu_module: cpu_name.to_string(),
+        version: version.to_string(),
+    })
+}
+
+// --- Load -------------------------------------------------------------------------------------------------------------------
+
+/// The runtime's functions, resolved once. The libraries stay loaded for the life of the process.
+struct Runtime {
+    string_free: abi::StringFreeFn,
+    devices: abi::DevicesFn,
+    inspect: abi::InspectFn,
+    load: abi::LoadFn,
+    embed: abi::EmbedFn,
+    free: abi::FreeFn,
+}
+
+/// The loaded runtime. Only success is kept: a process that started before the runtime was installed finds it at the next use.
+static RUNTIME: Mutex<Option<&'static Runtime>> = Mutex::new(None);
+
+fn runtime() -> Result<&'static Runtime> {
+    let mut slot = RUNTIME.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(rt) = *slot {
+        return Ok(rt);
+    }
+    let state = footnote_core::state::state_dir()?;
+    let verified = verify_runtime(&state).context("the GGUF runtime cannot be used")?;
+    let rt: &'static Runtime = Box::leak(Box::new(open(&verified)?));
+    *slot = Some(rt);
+    Ok(rt)
+}
+
+/// Load the verified libraries, check the runtime's ABI and engine version, then initialize it with its own folder for the CPU
+/// module and, in a bulk process that may use the GPU, the verified Vulkan module.
+fn open(v: &VerifiedRuntime) -> Result<Runtime> {
+    let mut library = None;
+    for path in &v.load_order {
+        library = Some(sys::load(path).with_context(|| {
+            format!("the GGUF runtime library {} did not load", path.display())
+        })?);
+    }
+    let lib = library.context("the GGUF runtime has no library")?;
+    // SAFETY: each symbol is looked up by its NUL-terminated name in abi.rs and has the signature abi.rs gives it; the library
+    // stays loaded for the life of the process.
+    let rt = unsafe {
+        let abi_version = std::mem::transmute::<*const c_void, abi::AbiVersionFn>(sys::symbol(
+            lib,
+            abi::SYM_ABI_VERSION,
+        )?);
+        let got = abi_version();
+        ensure!(
+            got == RUNTIME_ABI_VERSION,
+            "the GGUF runtime has ABI {got}; this engine needs ABI {RUNTIME_ABI_VERSION}; run `footnote plugins upgrade --yes`"
+        );
+        let engine_version = std::mem::transmute::<*const c_void, abi::EngineVersionFn>(
+            sys::symbol(lib, abi::SYM_ENGINE_VERSION)?,
+        );
+        let built_for = CStr::from_ptr(engine_version())
+            .to_string_lossy()
+            .into_owned();
+        ensure!(
+            built_for == env!("CARGO_PKG_VERSION"),
+            "the GGUF runtime was built for engine {built_for}, not {}; run `footnote plugins upgrade --yes`",
+            env!("CARGO_PKG_VERSION")
+        );
+        let init =
+            std::mem::transmute::<*const c_void, abi::InitFn>(sys::symbol(lib, abi::SYM_INIT)?);
+        let rt = Runtime {
+            string_free: std::mem::transmute::<*const c_void, abi::StringFreeFn>(sys::symbol(
+                lib,
+                abi::SYM_STRING_FREE,
+            )?),
+            devices: std::mem::transmute::<*const c_void, abi::DevicesFn>(sys::symbol(
+                lib,
+                abi::SYM_DEVICES,
+            )?),
+            inspect: std::mem::transmute::<*const c_void, abi::InspectFn>(sys::symbol(
+                lib,
+                abi::SYM_INSPECT,
+            )?),
+            load: std::mem::transmute::<*const c_void, abi::LoadFn>(sys::symbol(
+                lib,
+                abi::SYM_LOAD,
+            )?),
+            embed: std::mem::transmute::<*const c_void, abi::EmbedFn>(sys::symbol(
+                lib,
+                abi::SYM_EMBED,
+            )?),
+            free: std::mem::transmute::<*const c_void, abi::FreeFn>(sys::symbol(
+                lib,
+                abi::SYM_FREE,
+            )?),
+        };
+        let dir = c_path(&v.dir)?;
+        let vulkan = if crate::device::gpu_allowed() {
+            crate::device::gpu_backend()
+                .map(|p| c_path(&p))
+                .transpose()?
+        } else {
+            None
+        };
+        let mut err = std::ptr::null_mut();
+        let code = init(
+            dir.as_ptr(),
+            vulkan.as_ref().map_or(std::ptr::null(), |v| v.as_ptr()),
+            0,
+            &mut err,
+        );
+        rt.check(code, err)?;
+        rt
+    };
+    Ok(rt)
+}
+
+fn c_path(p: &Path) -> Result<CString> {
+    CString::new(p.to_str().context("path is not UTF-8")?).context("path holds a NUL")
+}
+
+impl Runtime {
+    /// `Ok` for `abi::OK`, otherwise the runtime's message (released here).
+    fn check(&self, code: std::ffi::c_int, err: *mut c_char) -> Result<()> {
+        if code == abi::OK {
+            return Ok(());
+        }
+        Err(anyhow!(
+            self.take(err)
+                .unwrap_or_else(|| "the GGUF runtime failed".into())
+        ))
+    }
+
+    /// Copy and release a string the runtime returned.
+    fn take(&self, s: *mut c_char) -> Option<String> {
+        if s.is_null() {
+            return None;
+        }
+        // SAFETY: a NUL-terminated string the runtime returned and has not released.
+        let text = unsafe { CStr::from_ptr(s) }.to_string_lossy().into_owned();
+        // SAFETY: released once, by the runtime that allocated it.
+        unsafe { (self.string_free)(s) };
+        Some(text)
+    }
+
+    /// A JSON result.
+    fn json(
+        &self,
+        call: impl FnOnce(*mut *mut c_char, *mut *mut c_char) -> std::ffi::c_int,
+    ) -> Result<serde_json::Value> {
+        let (mut out, mut err) = (std::ptr::null_mut(), std::ptr::null_mut());
+        let code = call(&mut out, &mut err);
+        let text = self.take(out);
+        self.check(code, err)?;
+        serde_json::from_str(&text.context("the GGUF runtime returned nothing")?)
+            .context("the GGUF runtime returned invalid JSON")
     }
 }
 
-fn model_params(place: Place) -> Result<LlamaModelParams> {
-    let params = LlamaModelParams::default();
-    match place {
-        // Without the Vulkan module there is no other device: the parameters stay what they always were.
-        Place::Cpu if !crate::device::gpu_installed() => Ok(params.with_n_gpu_layers(0)),
-        Place::Cpu => params
-            .with_n_gpu_layers(0)
-            .with_devices(&[])
-            .map_err(|e| anyhow!("llama.cpp devices: {e}")),
-        Place::Gpu(index) => params
-            .with_n_gpu_layers(999)
-            .with_devices(&[index])
-            .map_err(|e| anyhow!("llama.cpp devices: {e}")),
+#[cfg(windows)]
+mod sys {
+    use anyhow::{Result, bail};
+    use std::ffi::c_void;
+    use std::path::Path;
+
+    pub type Lib = *mut c_void;
+
+    /// Load one verified library by full path. Its imports come from its own folder (the runtime's), then the application folder
+    /// (the VC++ runtime) and System32; a missing import shows no error dialog.
+    pub fn load(path: &Path) -> Result<Lib> {
+        use std::os::windows::ffi::OsStrExt;
+        use windows_sys::Win32::System::Diagnostics::Debug::{
+            GetThreadErrorMode, SEM_FAILCRITICALERRORS, SetThreadErrorMode,
+        };
+        use windows_sys::Win32::System::LibraryLoader::{
+            LOAD_LIBRARY_SEARCH_APPLICATION_DIR, LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR,
+            LOAD_LIBRARY_SEARCH_SYSTEM32, LoadLibraryExW,
+        };
+        let mut wide: Vec<u16> = path.as_os_str().encode_wide().collect();
+        if !path.is_absolute() || wide.contains(&0) {
+            bail!("not an absolute path");
+        }
+        wide.push(0);
+        // SAFETY: a NUL-terminated absolute UTF-16 path and documented flags; the thread error mode is restored.
+        let module = unsafe {
+            let mode = GetThreadErrorMode();
+            let quiet =
+                SetThreadErrorMode(mode | SEM_FAILCRITICALERRORS, std::ptr::null_mut()) != 0;
+            let module = LoadLibraryExW(
+                wide.as_ptr(),
+                std::ptr::null_mut(),
+                LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR
+                    | LOAD_LIBRARY_SEARCH_APPLICATION_DIR
+                    | LOAD_LIBRARY_SEARCH_SYSTEM32,
+            );
+            if quiet {
+                SetThreadErrorMode(mode, std::ptr::null_mut());
+            }
+            module
+        };
+        if module.is_null() {
+            bail!("{}", std::io::Error::last_os_error());
+        }
+        Ok(module)
+    }
+
+    pub fn symbol(lib: Lib, name: &[u8]) -> Result<*const c_void> {
+        use windows_sys::Win32::System::LibraryLoader::GetProcAddress;
+        // SAFETY: a live module handle and a NUL-terminated export name.
+        match unsafe { GetProcAddress(lib, name.as_ptr()) } {
+            Some(f) => Ok(f as *const c_void),
+            None => bail!(
+                "the GGUF runtime does not export {}",
+                String::from_utf8_lossy(name.strip_suffix(b"\0").unwrap_or(name))
+            ),
+        }
     }
 }
+
+#[cfg(unix)]
+mod sys {
+    use anyhow::{Result, bail};
+    use std::ffi::{CStr, CString, c_void};
+    use std::path::Path;
+
+    pub type Lib = *mut c_void;
+
+    /// Load one verified library by full path. A library it needs that was loaded before (by its SONAME) is reused.
+    pub fn load(path: &Path) -> Result<Lib> {
+        use std::os::unix::ffi::OsStrExt;
+        if !path.is_absolute() {
+            bail!("not an absolute path");
+        }
+        let c = CString::new(path.as_os_str().as_bytes())?;
+        // SAFETY: a NUL-terminated absolute path.
+        let lib = unsafe { libc::dlopen(c.as_ptr(), libc::RTLD_NOW | libc::RTLD_LOCAL) };
+        if lib.is_null() {
+            // SAFETY: dlerror returns null or a NUL-terminated message.
+            let why = unsafe { libc::dlerror() };
+            let why = if why.is_null() {
+                "unknown error".into()
+            } else {
+                // SAFETY: non-null, NUL-terminated.
+                unsafe { CStr::from_ptr(why) }
+                    .to_string_lossy()
+                    .into_owned()
+            };
+            bail!("{why}");
+        }
+        Ok(lib)
+    }
+
+    pub fn symbol(lib: Lib, name: &[u8]) -> Result<*const c_void> {
+        // SAFETY: a live handle and a NUL-terminated name.
+        let f = unsafe { libc::dlsym(lib, name.as_ptr().cast()) };
+        if f.is_null() {
+            bail!(
+                "the GGUF runtime does not export {}",
+                String::from_utf8_lossy(name.strip_suffix(b"\0").unwrap_or(name))
+            );
+        }
+        Ok(f.cast_const())
+    }
+}
+
+// --- The model API -----------------------------------------------------------------------------------------------------------
 
 /// The devices llama.cpp found, as plain data for `device::pick`. Creates the Vulkan instance on first use in a process that
 /// allowed it (`device::allow_gpu_for_bulk`); otherwise the list holds the CPU only.
 pub fn gpu_candidates() -> Result<Vec<crate::device::Candidate>> {
-    use llama_cpp_2::{LlamaBackendDeviceType as T, list_llama_ggml_backend_devices};
-    backend()?;
-    Ok(list_llama_ggml_backend_devices()
-        .into_iter()
-        .map(|d| crate::device::Candidate {
-            index: d.index,
-            name: if d.description.is_empty() {
-                d.name.clone()
-            } else {
-                d.description.clone()
-            },
-            backend: d.backend,
-            discrete: d.device_type == T::Gpu,
-            memory_free: d.memory_free as u64,
+    let rt = runtime()?;
+    // SAFETY: valid out-pointers per the ABI.
+    let rows = rt.json(|out, err| unsafe { (rt.devices)(out, err) })?;
+    rows.as_array()
+        .context("the GGUF runtime's device list is not a list")?
+        .iter()
+        .map(|d| {
+            Ok(crate::device::Candidate {
+                index: usize::try_from(d["index"].as_u64().context("device index")?)?,
+                name: d["name"].as_str().unwrap_or_default().to_string(),
+                backend: d["backend"].as_str().unwrap_or_default().to_string(),
+                discrete: d["discrete"].as_bool().unwrap_or(false),
+                memory_free: d["memory_free"].as_u64().unwrap_or(0),
+            })
         })
-        .collect())
-}
-
-fn backend() -> Result<&'static LlamaBackend> {
-    backend_with_logs(false)
-}
-
-/// Initialize the shared backend with llama.cpp logs enabled when the benchmark requests them.
-#[doc(hidden)]
-pub fn backend_with_logs(verbose: bool) -> Result<&'static LlamaBackend> {
-    static B: OnceLock<Result<LlamaBackend, String>> = OnceLock::new();
-    B.get_or_init(|| {
-        // Loading a module and the Vulkan backend's device list both log, before `void_logs` below can silence them.
-        if !verbose {
-            llama_cpp_2::send_logs_to_tracing(
-                llama_cpp_2::LogOptions::default().with_logs_enabled(false),
-            );
-        }
-        #[cfg(feature = "gpu-module")]
-        load_modules().map_err(|e| format!("{e:#}"))?;
-        let mut b = LlamaBackend::init().map_err(|e| e.to_string())?;
-        if !verbose {
-            b.void_logs(); // llama.cpp would otherwise print to stderr on every call
-        }
-        Ok(b)
-    })
-    .as_ref()
-    .map_err(|e| anyhow!("llama.cpp backend: {e}"))
-}
-
-/// Registers ggml's backend modules (#677): the CPU ones from beside the executable (a release) or from where the build put them
-/// (a dev build), then the Vulkan one, only in a bulk process that may use a GPU, so a query never starts the Vulkan driver.
-/// A Vulkan module that does not load (no `vulkan-1.dll`, a mismatched build) leaves the CPU, as a GPU without room does.
-#[cfg(feature = "gpu-module")]
-fn load_modules() -> Result<()> {
-    let beside_exe = std::env::current_exe()
-        .ok()
-        .and_then(|exe| Some(exe.parent()?.to_path_buf()))
-        .filter(|dir| has_cpu_module(dir));
-    load_cpu_modules(beside_exe.as_deref())?;
-    // SAFETY: a NUL-terminated name; ggml returns null when no backend has it.
-    let registered =
-        !unsafe { llama_cpp_sys_2::ggml_backend_reg_by_name(c"Vulkan".as_ptr()) }.is_null();
-    if registered || !crate::device::gpu_allowed() {
-        return Ok(());
-    }
-    let Some(vk) = crate::device::gpu_backend() else {
-        return Ok(());
-    };
-    if !load_vulkan_module(&vk) {
-        eprintln!(
-            "footnote: the GPU backend at {} did not start (no Vulkan driver, or the module does not load); embedding on the CPU",
-            vk.display()
-        );
-    }
-    Ok(())
-}
-
-#[cfg(all(windows, feature = "gpu-module"))]
-const DLL_SEARCH: u32 = {
-    use windows_sys::Win32::System::LibraryLoader::{
-        LOAD_LIBRARY_SEARCH_APPLICATION_DIR, LOAD_LIBRARY_SEARCH_SYSTEM32,
-    };
-    LOAD_LIBRARY_SEARCH_APPLICATION_DIR | LOAD_LIBRARY_SEARCH_SYSTEM32
-};
-
-#[cfg(all(windows, feature = "gpu-module"))]
-fn restrict_dll_search() -> std::io::Result<()> {
-    use windows_sys::Win32::System::LibraryLoader::SetDefaultDllDirectories;
-    // SAFETY: these are documented flags for the process default DLL search order.
-    if unsafe { SetDefaultDllDirectories(DLL_SEARCH) } == 0 {
-        return Err(std::io::Error::last_os_error());
-    }
-    Ok(())
-}
-
-#[cfg(feature = "gpu-module")]
-fn check_ggml_backend_path(val: Option<&std::ffi::OsStr>) -> Result<()> {
-    anyhow::ensure!(
-        val.is_none(),
-        "unset GGML_BACKEND_PATH to load Footnote's bundled backends"
-    );
-    Ok(())
-}
-
-#[cfg(feature = "gpu-module")]
-fn select_backend_dir<'a>(
-    beside_exe: Option<&'a Path>,
-    build_dir: Option<&'a Path>,
-    allow_build_dir: bool,
-) -> Result<&'a Path> {
-    beside_exe
-        .or_else(|| allow_build_dir.then_some(build_dir).flatten())
-        .filter(|d| d.is_absolute() && d.is_dir())
-        .context("no trusted ggml backend directory found")
-}
-
-#[cfg(feature = "gpu-module")]
-fn load_cpu_modules(beside_exe: Option<&Path>) -> Result<()> {
-    #[cfg(windows)]
-    restrict_dll_search()
-        .context("restrict DLL search to the application directory and System32")?;
-
-    // Even ggml's directory-specific loader reads this separate module override.
-    check_ggml_backend_path(std::env::var_os("GGML_BACKEND_PATH").as_deref())?;
-    let build_dir = llama_cpp_sys_2::BACKENDS_DIR.map(Path::new);
-    let dir = select_backend_dir(beside_exe, build_dir, cfg!(debug_assertions))?;
-    let path = std::ffi::CString::new(
-        dir.to_str()
-            .context("ggml backend directory is not UTF-8")?,
-    )?;
-    // SAFETY: the NUL-terminated UTF-8 path names the executable's or the build's directory.
-    unsafe { llama_cpp_sys_2::ggml_backend_load_all_from_path(path.as_ptr()) };
-    // SAFETY: ggml takes a NUL-terminated name and returns null when the backend is absent.
-    let cpu = unsafe { llama_cpp_sys_2::ggml_backend_reg_by_name(c"CPU".as_ptr()) };
-    // llama_backend_init would otherwise fall back to ggml's unrestricted module scan if no backend loaded.
-    anyhow::ensure!(
-        !cpu.is_null(),
-        "no ggml CPU backend loaded from {}",
-        dir.display()
-    );
-    Ok(())
-}
-
-#[cfg(all(windows, feature = "gpu-module"))]
-fn load_vulkan_module(path: &Path) -> bool {
-    use std::os::windows::ffi::OsStrExt;
-    use windows_sys::Win32::Foundation::FreeLibrary;
-    use windows_sys::Win32::System::Diagnostics::Debug::{
-        GetThreadErrorMode, SEM_FAILCRITICALERRORS, SetThreadErrorMode,
-    };
-    use windows_sys::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryExW};
-
-    // ggml_backend_load accepts a narrow path on Windows. Use the wide loader so the checked path is the one opened.
-    let mut wide: Vec<_> = path.as_os_str().encode_wide().collect();
-    if !path.is_absolute() || wide.contains(&0) {
-        return false;
-    }
-    wide.push(0);
-    // Missing Vulkan dependencies should trigger CPU fallback without a Windows error dialog.
-    // SAFETY: this validated absolute path is NUL-terminated UTF-16.
-    let module = unsafe {
-        let mode = GetThreadErrorMode();
-        let quiet = SetThreadErrorMode(mode | SEM_FAILCRITICALERRORS, std::ptr::null_mut()) != 0;
-        let module = LoadLibraryExW(wide.as_ptr(), std::ptr::null_mut(), DLL_SEARCH);
-        if quiet {
-            SetThreadErrorMode(mode, std::ptr::null_mut());
-        }
-        module
-    };
-    if module.is_null() {
-        return false;
-    }
-    // SAFETY: the handle is live and the export name is NUL-terminated.
-    if let Some(init) = unsafe { GetProcAddress(module, c"ggml_backend_init".as_ptr().cast()) } {
-        // SAFETY: the matching ggml module exports ggml_backend_init with this ABI.
-        let reg = unsafe {
-            let init: unsafe extern "C" fn() -> llama_cpp_sys_2::ggml_backend_reg_t =
-                std::mem::transmute(init);
-            init()
-        };
-        // The pinned ggml-backend-impl.h defines the first field as `int api_version`.
-        const GGML_BACKEND_API_VERSION: std::ffi::c_int = 3;
-        // SAFETY: when non-null, init returned a pointer to the module's backend registration.
-        if !reg.is_null()
-            && unsafe { reg.cast::<std::ffi::c_int>().read() } == GGML_BACKEND_API_VERSION
-        {
-            // SAFETY: the registration matches ggml's ABI. Keep the module mapped for the process lifetime.
-            unsafe { llama_cpp_sys_2::ggml_backend_register(reg) };
-            return true;
-        }
-    }
-    // SAFETY: this reference has not been registered and is still owned by this function.
-    unsafe { FreeLibrary(module) };
-    false
-}
-
-#[cfg(all(not(windows), feature = "gpu-module"))]
-fn load_vulkan_module(path: &Path) -> bool {
-    let Ok(path) = std::ffi::CString::new(path.to_string_lossy().as_bytes()) else {
-        return false;
-    };
-    // SAFETY: a NUL-terminated path; ggml returns null when the module does not load and registers it otherwise.
-    !unsafe { llama_cpp_sys_2::ggml_backend_load(path.as_ptr()) }.is_null()
-}
-
-#[cfg(feature = "gpu-module")]
-fn is_cpu_module_name(name: &str) -> bool {
-    #[cfg(windows)]
-    {
-        name == "ggml-cpu.dll" || (name.starts_with("ggml-cpu-") && name.ends_with(".dll"))
-    }
-    #[cfg(target_os = "macos")]
-    {
-        name == "libggml-cpu.dylib"
-            || (name.starts_with("libggml-cpu-") && name.ends_with(".dylib"))
-    }
-    #[cfg(all(not(windows), not(target_os = "macos")))]
-    {
-        name == "libggml-cpu.so" || (name.starts_with("libggml-cpu-") && name.ends_with(".so"))
-    }
-}
-
-#[cfg(feature = "gpu-module")]
-fn has_cpu_module(dir: &Path) -> bool {
-    std::fs::read_dir(dir)
-        .into_iter()
-        .flatten()
-        .flatten()
-        .any(|e| {
-            let file = e.file_name();
-            let name = file.to_string_lossy();
-            is_cpu_module_name(&name) && e.path().is_file()
-        })
+        .collect()
 }
 
 /// What a GGUF file declares about itself, to import it as an embedding model (#556).
@@ -424,30 +749,35 @@ pub struct GgufInfo {
 /// Read a GGUF's metadata (loads the weights, on the CPU). Refuses a file without an embedding pooling type: a chat model or a
 /// reranker would otherwise import fine and fail at the first recall.
 pub fn inspect(path: &Path) -> Result<GgufInfo> {
-    let model = LlamaModel::load_from_file(
-        backend()?,
-        path,
-        &LlamaModelParams::default().with_n_gpu_layers(0),
-    )
-    .map_err(|e| anyhow!("not a GGUF model llama.cpp can load: {e}"))?;
-    let meta = |key: &str| model.meta_val_str(key).ok();
-    let arch = meta("general.architecture").context("GGUF without general.architecture")?;
-    let pooling = match meta(&format!("{arch}.pooling_type")).as_deref() {
-        Some("1") => "mean",
-        Some("2") => "cls",
-        Some("3") => "last",
-        _ => bail!(
-            "{arch} model declares no embedding pooling: not an embedding model (or one llama.cpp cannot pool)"
-        ),
-    };
+    let rt = runtime()?;
+    let p = c_path(path)?;
+    // SAFETY: a NUL-terminated path and valid out-pointers per the ABI.
+    let v = rt.json(|out, err| unsafe { (rt.inspect)(p.as_ptr(), out, err) })?;
     Ok(GgufInfo {
-        name: meta("general.name").unwrap_or_default(),
-        pooling: pooling.into(),
-        dimension: usize::try_from(model.n_embd_out()).context("embedding width")?,
-        context: meta(&format!("{arch}.context_length"))
-            .and_then(|c| c.parse().ok())
-            .unwrap_or(512),
+        name: v["name"].as_str().unwrap_or_default().to_string(),
+        pooling: v["pooling"].as_str().context("pooling")?.to_string(),
+        dimension: usize::try_from(v["dimension"].as_u64().context("embedding width")?)?,
+        context: usize::try_from(v["context"].as_u64().unwrap_or(512))?,
     })
+}
+
+/// A loaded GGUF model and its context, owned by the runtime and released on drop. A resident daemon drops encoders after
+/// `idle_seconds` unused (#515), which frees the weights (#517).
+pub struct Gguf {
+    handle: NonNull<c_void>,
+    rt: &'static Runtime,
+    pub dimension: usize,
+}
+
+// SAFETY: the handle is owned by this value alone and used through `&mut self`, one thread at a time; llama.cpp's model is Send
+// and its context is Send.
+unsafe impl Send for Gguf {}
+
+impl Drop for Gguf {
+    fn drop(&mut self) {
+        // SAFETY: a live handle from `footnote_gguf_load`, released once.
+        unsafe { (self.rt.free)(self.handle.as_ptr()) };
+    }
 }
 
 impl Gguf {
@@ -468,52 +798,35 @@ impl Gguf {
         place: Place,
     ) -> Result<Self> {
         validate_tuning(tuning)?;
-        let pooling = match pooling {
-            "last" => LlamaPoolingType::Last,
-            "mean" => LlamaPoolingType::Mean,
-            "cls" => LlamaPoolingType::Cls,
-            _ => bail!("unsupported pooling for a GGUF model"),
+        let rt = runtime()?;
+        let (p, pool) = (c_path(path)?, CString::new(pooling)?);
+        let gpu = match place {
+            Place::Cpu => -1,
+            Place::Gpu(i) => i64::try_from(i).context("device index")?,
         };
-        if !(8..=CTX as usize).contains(&max_len) {
-            bail!("unsupported max_length for a GGUF model");
-        }
-        let b = backend()?;
-        let guard = ModelGuard::new(
-            LlamaModel::load_from_file(b, path, &model_params(place)?)
-                .map_err(|e| anyhow!("load GGUF model: {e}"))?,
-        );
-        // SAFETY: the model lives until the guard drops, which `Gguf` orders after its context; on an early return or a panic
-        // below the guard frees it here, and nothing else borrows it by then.
-        let model: &'static LlamaModel = unsafe { guard.0.as_ref() };
-        let sizes = context_sizes(tuning)?;
-        // An encoder decode needs every token of the batch in one micro-batch, so the micro-batch bounds the tokens per decode.
-        let budget = token_budget(tuning.seqs);
-        let params = LlamaContextParams::default()
-            .with_n_ctx(Some(sizes.n_ctx))
-            .with_n_seq_max(sizes.seqs)
-            .with_n_batch(sizes.budget)
-            .with_n_ubatch(sizes.budget)
-            .with_n_threads(sizes.threads)
-            .with_n_threads_batch(sizes.threads)
-            .with_embeddings(true)
-            .with_pooling_type(pooling);
-        let dimension = usize::try_from(model.n_embd_out()).context("embedding width")?;
-        let ctx = model
-            .new_context(b, params)
-            .map_err(|e| anyhow!("llama.cpp context: {e}"))?;
+        let (mut handle, mut dimension, mut err) =
+            (std::ptr::null_mut(), 0usize, std::ptr::null_mut());
+        // SAFETY: NUL-terminated strings and valid out-pointers per the ABI.
+        let code = unsafe {
+            (rt.load)(
+                p.as_ptr(),
+                pool.as_ptr(),
+                max_len,
+                tuning.threads,
+                tuning.seqs,
+                gpu,
+                &mut handle,
+                &mut dimension,
+                &mut err,
+            )
+        };
+        rt.check(code, err)?;
+        let handle = NonNull::new(handle).context("the GGUF runtime returned no model")?;
         Ok(Self {
-            ctx: ManuallyDrop::new(ctx),
-            model: guard,
-            max_len,
-            seqs: tuning.seqs,
-            budget,
+            handle,
+            rt,
             dimension,
         })
-    }
-
-    fn model(&self) -> &LlamaModel {
-        // SAFETY: owned by `self` and freed only in `drop`.
-        unsafe { self.model.0.as_ref() }
     }
 
     /// One unit vector per text (`text` already carries its prefix) and whether it was cut at `max_length`.
@@ -522,86 +835,37 @@ impl Gguf {
         one.pop().context("no embedding")
     }
 
-    /// The tokens of one text, and whether it was cut at `max_length`.
-    fn tokens(&self, text: &str) -> Result<(Vec<llama_cpp_2::token::LlamaToken>, bool)> {
-        let vocab = self.model().vocab();
-        let mut cut = false;
-        // Borrowed unless the text is cut: nearly every query and short chunk is tokenized without a copy.
-        let mut text = std::borrow::Cow::Borrowed(text.as_bytes());
-        if text.len() >= self.max_len - 4 {
-            // every token covers at least one byte, so a shorter text always fits
-            let plain = vocab.tokenize(&text, false, false);
-            if plain.len() > self.max_len - 4 {
-                text = std::borrow::Cow::Owned(vocab.detokenize(
-                    &plain[..self.max_len - 4],
-                    false,
-                    false,
-                ));
-                cut = true;
-            }
-        }
-        let tokens = vocab.tokenize(&text, true, true);
-        if tokens.is_empty() || tokens.len() > CTX as usize {
-            bail!("embedding input bound exceeded");
-        }
-        Ok((tokens, cut))
-    }
-
     /// One unit vector per text, in order, `seqs` texts per decode (as many as fit the token budget).
     pub fn embed_many<S: AsRef<str>>(&mut self, texts: &[S]) -> Result<Vec<(Vec<f64>, bool)>> {
-        let mut all = Vec::with_capacity(texts.len());
-        for t in texts {
-            all.push(self.tokens(t.as_ref())?);
+        let n = texts.len();
+        if n == 0 {
+            return Ok(Vec::new());
         }
-        let lengths: Vec<usize> = all.iter().map(|(t, _)| t.len()).collect();
-        let mut out = Vec::with_capacity(all.len());
-        for range in plan_groups(&lengths, self.seqs, self.budget) {
-            self.decode_group(&all[range], &mut out)?;
-        }
-        Ok(out)
-    }
-
-    fn decode_group(
-        &mut self,
-        group: &[(Vec<llama_cpp_2::token::LlamaToken>, bool)],
-        out: &mut Vec<(Vec<f64>, bool)>,
-    ) -> Result<()> {
-        let total: usize = group.iter().map(|(t, _)| t.len()).sum();
-        let mut batch = LlamaBatch::new(total, 1);
-        for (i, (tokens, _)) in group.iter().enumerate() {
-            batch
-                .add_sequence(tokens, i32::try_from(i)?, true)
-                .map_err(|e| anyhow!("{e}"))?;
-        }
-        self.ctx.clear_kv_cache();
-        // `llama_context::decode` delegates to `encode` automatically for non-causal models
-        // without KV memory (EuroBERT / Jina v5 nano, EmbeddingGemma), whereas calling `encode`
-        // directly on causal decoder models (Qwen3, Harrier, Jina v5 small) crashes inside
-        // llama.cpp with a null memory context.
-        self.ctx
-            .decode(&mut batch)
-            .map_err(|e| anyhow!("llama.cpp decode: {e}"))?;
-        for (i, (_, cut)) in group.iter().enumerate() {
-            let v = self
-                .ctx
-                .embeddings_seq_ith(i32::try_from(i)?)
-                .map_err(|_| anyhow!("no pooled embedding"))?;
-            if v.len() != self.dimension {
-                bail!("invalid embedding output");
-            }
-            let norm = v
-                .iter()
-                .map(|x| (*x as f64).powi(2))
-                .sum::<f64>()
-                .sqrt()
-                .max(1e-12);
-            let unit: Vec<f64> = v.iter().map(|x| *x as f64 / norm).collect();
-            if unit.iter().any(|a| !a.is_finite()) {
-                bail!("invalid embedding output");
-            }
-            out.push((unit, *cut));
-        }
-        Ok(())
+        let ptrs: Vec<*const u8> = texts.iter().map(|t| t.as_ref().as_ptr()).collect();
+        let lens: Vec<usize> = texts.iter().map(|t| t.as_ref().len()).collect();
+        let dim = self.dimension;
+        let mut vectors = vec![0f64; n.checked_mul(dim).context("embedding output size")?];
+        let mut cut = vec![0u8; n];
+        let mut err = std::ptr::null_mut();
+        // SAFETY: `n` text pointers and lengths that outlive the call, room for `n * dimension` values and `n` flags, and a live
+        // handle used through `&mut self`.
+        let code = unsafe {
+            (self.rt.embed)(
+                self.handle.as_ptr(),
+                ptrs.as_ptr(),
+                lens.as_ptr(),
+                n,
+                vectors.as_mut_ptr(),
+                cut.as_mut_ptr(),
+                &mut err,
+            )
+        };
+        self.rt.check(code, err)?;
+        Ok(vectors
+            .chunks_exact(dim.max(1))
+            .zip(cut)
+            .map(|(v, c)| (v.to_vec(), c != 0))
+            .collect())
     }
 }
 
@@ -609,128 +873,61 @@ impl Gguf {
 mod tests {
     use super::*;
 
-    #[cfg(all(windows, feature = "gpu-module"))]
-    #[test]
-    fn windows_dll_search_ignores_the_working_directory() {
-        use windows_sys::Win32::Foundation::ERROR_MOD_NOT_FOUND;
-        use windows_sys::Win32::System::LibraryLoader::LoadLibraryW;
-
-        const CHILD: &str = "FOOTNOTE_DLL_SEARCH_TEST_CHILD";
-        const FIXTURE: &str = "footnote-dll-search-test-283.dll";
-        const CHECKED: &str = "checked Windows DLL search policy";
-        if std::env::var_os(CHILD).is_some() {
-            let cwd = std::env::current_dir().unwrap();
-            let trusted = cwd.join("trusted");
-            let error = load_cpu_modules(Some(&trusted)).unwrap_err();
-            let expected = if std::env::var_os("GGML_BACKEND_PATH").is_some() {
-                "unset GGML_BACKEND_PATH"
-            } else {
-                "no ggml CPU backend loaded"
-            };
-            assert!(error.to_string().contains(expected), "{error:#}");
-            let name: Vec<_> = FIXTURE.encode_utf16().chain([0]).collect();
-            // SAFETY: the name is NUL-terminated and the only fixture of this name is an empty file.
-            assert!(unsafe { LoadLibraryW(name.as_ptr()) }.is_null());
-            assert_eq!(
-                std::io::Error::last_os_error().raw_os_error(),
-                Some(ERROR_MOD_NOT_FOUND as i32)
-            );
-            assert!(!load_vulkan_module(&cwd.join(FIXTURE)));
-            println!("{CHECKED}");
-            return;
-        }
-
-        // The DLL search policy lasts for the process, so run this case in its own process.
-        let cwd = tempfile::tempdir().unwrap();
-        let trusted = cwd.path().join("trusted");
-        std::fs::create_dir(&trusted).unwrap();
-        std::fs::File::create(trusted.join("ggml-cpu.pdb")).unwrap();
-        assert!(!has_cpu_module(&trusted));
-        std::fs::File::create(cwd.path().join(FIXTURE)).unwrap();
-        let mut command = std::process::Command::new(std::env::current_exe().unwrap());
-        command
-            .args([
-                "--exact",
-                "llama::tests::windows_dll_search_ignores_the_working_directory",
-                "--nocapture",
-            ])
-            .current_dir(cwd.path())
-            .env(CHILD, "1")
-            .env_remove("GGML_BACKEND_PATH");
-        for override_path in [None, Some(FIXTURE)] {
-            if let Some(path) = override_path {
-                command.env("GGML_BACKEND_PATH", path);
-            }
-            let output = command.output().unwrap();
-            assert!(output.status.success(), "{output:?}");
-            assert!(String::from_utf8_lossy(&output.stdout).contains(CHECKED));
-        }
+    fn all(f: &[Feat]) -> impl Fn(Feat) -> bool + '_ {
+        move |x| f.contains(&x)
     }
 
-    #[cfg(feature = "gpu-module")]
     #[test]
-    fn check_ggml_backend_path_rejects_set_var() {
-        assert!(check_ggml_backend_path(None).is_ok());
-        let err = check_ggml_backend_path(Some(std::ffi::OsStr::new("/tmp/evil"))).unwrap_err();
-        assert!(
-            err.to_string().contains("unset GGML_BACKEND_PATH"),
-            "{err:#}"
-        );
-    }
-
-    #[cfg(feature = "gpu-module")]
-    #[test]
-    fn select_backend_dir_gates_build_dir_on_debug_and_validates_paths() {
-        let dir = tempfile::tempdir().unwrap();
-        let build_dir = dir.path();
-
-        // Release mode (allow_build_dir == false) rejects build_dir fallback.
-        let err = select_backend_dir(None, Some(build_dir), false).unwrap_err();
-        assert!(
-            err.to_string()
-                .contains("no trusted ggml backend directory found"),
-            "{err:#}"
-        );
-
-        // Debug mode (allow_build_dir == true) accepts build_dir fallback.
+    fn the_cpu_module_is_the_one_ggml_would_pick() {
+        use Feat::{Avx, Avx2, Avx512, Avx512Vbmi, Avx512Vnni, AvxVnni, Bmi2, F16c, Fma, Sse42};
+        let windows = [
+            "x64",
+            "sse42",
+            "sandybridge",
+            "haswell",
+            "skylakex",
+            "cannonlake",
+            "cascadelake",
+            "icelake",
+            "alderlake",
+        ];
+        let haswell = [Sse42, Avx, F16c, Fma, Avx2, Bmi2];
+        assert_eq!(select_variant(&windows, all(&[])), Some("x64"));
+        assert_eq!(select_variant(&windows, all(&[Sse42])), Some("sse42"));
         assert_eq!(
-            select_backend_dir(None, Some(build_dir), true).unwrap(),
-            build_dir
+            select_variant(&windows, all(&[Sse42, Avx])),
+            Some("sandybridge")
         );
-
-        // Rejects relative and non-directory paths.
-        assert!(select_backend_dir(Some(Path::new("relative/dir")), None, true).is_err());
-        let file = build_dir.join("not-a-dir");
-        std::fs::File::create(&file).unwrap();
-        assert!(select_backend_dir(Some(&file), None, true).is_err());
+        // F16C alone does not reach haswell, and ivybridge is not in an MSVC build.
+        assert_eq!(
+            select_variant(&windows, all(&[Sse42, Avx, F16c])),
+            Some("sandybridge")
+        );
+        assert_eq!(select_variant(&windows, all(&haswell)), Some("haswell"));
+        let alder = [Sse42, Avx, F16c, Fma, Avx2, Bmi2, AvxVnni];
+        assert_eq!(select_variant(&windows, all(&alder)), Some("alderlake"));
+        let ice = [
+            Sse42, Avx, F16c, Fma, Avx2, Bmi2, Avx512, Avx512Vbmi, Avx512Vnni,
+        ];
+        assert_eq!(select_variant(&windows, all(&ice)), Some("icelake"));
+        let cascade = [Sse42, Avx, F16c, Fma, Avx2, Bmi2, Avx512, Avx512Vnni];
+        assert_eq!(select_variant(&windows, all(&cascade)), Some("cascadelake"));
+        // Only what was built can be chosen.
+        assert_eq!(select_variant(&["x64", "sse42"], all(&ice)), Some("sse42"));
+        assert_eq!(select_variant(&[], all(&ice)), None);
     }
 
-    #[cfg(feature = "gpu-module")]
     #[test]
-    fn has_cpu_module_requires_platform_shared_library_file() {
-        let dir = tempfile::tempdir().unwrap();
-        let root = dir.path();
-
-        #[cfg(windows)]
-        let valid_name = "ggml-cpu-x64.dll";
-        #[cfg(target_os = "macos")]
-        let valid_name = "libggml-cpu-apple.dylib";
-        #[cfg(all(not(windows), not(target_os = "macos")))]
-        let valid_name = "libggml-cpu-x86_64.so";
-
-        // Directory named like a CPU module must be rejected.
-        std::fs::create_dir(root.join(valid_name)).unwrap();
-        assert!(!has_cpu_module(root));
-        std::fs::remove_dir(root.join(valid_name)).unwrap();
-
-        // Non-matching extensions must be rejected.
-        std::fs::File::create(root.join("ggml-cpu.pdb")).unwrap();
-        std::fs::File::create(root.join("ggml-cpu.txt")).unwrap();
-        assert!(!has_cpu_module(root));
-
-        // Real platform-named file must be accepted.
-        std::fs::File::create(root.join(valid_name)).unwrap();
-        assert!(has_cpu_module(root));
+    fn this_platform_names_its_cpu_modules() {
+        let v = cpu_variants();
+        if cfg!(all(target_arch = "x86_64", target_env = "msvc")) {
+            assert_eq!(v.len(), 9, "{v:?}");
+        }
+        if cfg!(target_arch = "x86_64") {
+            // Every x86-64 processor runs at least the baseline module.
+            assert!(host_cpu_variant().is_some());
+            assert!(cpu_module_file("haswell").contains("ggml-cpu-haswell"));
+        }
     }
 
     #[test]
@@ -744,36 +941,6 @@ mod tests {
             }
         );
         validate_tuning(GPU_TUNING).unwrap();
-        assert_eq!(token_budget(GPU_TUNING.seqs), CTX as usize);
-    }
-
-    #[test]
-    fn context_sizes_are_checked_not_truncated() {
-        let ok = context_sizes(Tuning {
-            threads: 4,
-            seqs: MAX_SEQS,
-        })
-        .unwrap();
-        assert_eq!(ok.threads, 4);
-        assert_eq!(ok.n_ctx.get(), CTX * MAX_SEQS as u32);
-        assert_eq!(ok.seqs, MAX_SEQS as u32);
-        assert_eq!(ok.budget as usize, token_budget(MAX_SEQS));
-        // `as i32` used to turn this into a negative thread count.
-        assert!(
-            context_sizes(Tuning {
-                threads: i32::MAX as usize + 1,
-                seqs: 1
-            })
-            .is_err()
-        );
-        // `as u32` used to wrap this to a small context, and a zero product became `None` instead of an error.
-        assert!(
-            context_sizes(Tuning {
-                threads: 1,
-                seqs: u32::MAX as usize + 1
-            })
-            .is_err()
-        );
     }
 
     #[test]
@@ -808,31 +975,144 @@ mod tests {
         );
     }
 
-    #[test]
-    fn token_budget_floors_at_ctx_and_scales_linearly() {
-        assert_eq!(token_budget(1), 1024);
-        assert_eq!(token_budget(2), 1024);
-        assert_eq!(token_budget(4), 2048);
-        assert_eq!(token_budget(8), 4096);
+    /// Write a fake runtime (bytes, not libraries) and its receipt into `state`, as `footnote plugins install` would, after
+    /// `edit` changes the receipt.
+    fn fake_install(
+        state: &Path,
+        version: &str,
+        variant: &str,
+        edit: impl FnOnce(&mut serde_json::Value),
+    ) {
+        let dir = runtime_dir(state);
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut files = Vec::new();
+        let mut names = runtime_dependency_files();
+        names.push(cpu_module_file(variant));
+        for name in &names {
+            let bytes = format!("{name} bytes");
+            std::fs::write(dir.join(name), &bytes).unwrap();
+            files.push(serde_json::json!({"name": name, "sha256": footnote_core::hash(bytes.as_bytes()), "size_bytes": bytes.len()}));
+        }
+        let library = runtime_library_file();
+        std::fs::write(dir.join(&library), b"runtime library").unwrap();
+        let mut receipt = serde_json::json!({
+            "id": RUNTIME_PLUGIN_ID, "name": "GGUF runtime (llama.cpp)", "platform": crate::device::current_platform(),
+            "version": version, "abi_version": RUNTIME_ABI_VERSION, "sha256": footnote_core::hash(b"runtime library"),
+            "size_bytes": 15, "source": "test", "path": dir.join(&library), "installed_at": 0, "verified_at": 0,
+            "signature_key_id": null, "manifest_verified": false, "files": files,
+        });
+        edit(&mut receipt);
+        std::fs::write(runtime_receipt_path(state), receipt.to_string()).unwrap();
+    }
+
+    fn check(state: &Path) -> Result<VerifiedRuntime> {
+        verify_runtime_for(state, "1.2.3", |_| true)
+    }
+
+    fn refused(state: &Path, says: &str) {
+        let err = check(state).unwrap_err();
+        assert!(
+            format!("{err:#}").contains(says),
+            "expected {says:?}: {err:#}"
+        );
     }
 
     #[test]
-    fn plan_groups_respects_seqs_budget_order_and_oversized_items() {
-        assert!(plan_groups(&[], 4, 1024).is_empty());
+    fn a_verified_runtime_lists_its_libraries_in_load_order() {
+        let t = tempfile::tempdir().unwrap();
+        refused(t.path(), "not installed");
+        fake_install(t.path(), "1.2.3", "x64", |_| {});
+        let v = check(t.path()).unwrap();
+        let names: Vec<String> = v
+            .load_order
+            .iter()
+            .map(|p| p.file_name().unwrap().to_string_lossy().into_owned())
+            .collect();
+        let mut want = runtime_dependency_files();
+        want.push(runtime_library_file());
+        assert_eq!(names, want);
+        assert_eq!(v.cpu_module, cpu_module_file("x64"));
+        assert!(v.dir.is_absolute());
+    }
 
-        // Single-sequence mode (GPU_TUNING default) emits one item per decode in exact order.
-        let lens = [120, 340, 512, 80];
-        assert_eq!(plan_groups(&lens, 1, 1024), vec![0..1, 1..2, 2..3, 3..4]);
+    #[test]
+    fn a_runtime_that_does_not_match_this_engine_is_refused_before_load() {
+        type Edit = Box<dyn Fn(&mut serde_json::Value)>;
+        let cases: Vec<(&str, Edit)> = vec![
+            (
+                "engine version mismatch",
+                Box::new(|r| r["version"] = "1.2.2".into()),
+            ),
+            (
+                "ABI version mismatch",
+                Box::new(|r| r["abi_version"] = (RUNTIME_ABI_VERSION + 1).into()),
+            ),
+            (
+                "platform mismatch",
+                Box::new(|r| r["platform"] = "plan9-mips".into()),
+            ),
+            (
+                "names another plugin",
+                Box::new(|r| r["id"] = "gpu-vulkan".into()),
+            ),
+            (
+                "exactly one CPU module",
+                Box::new(|r| {
+                    r["files"].as_array_mut().unwrap().pop();
+                }),
+            ),
+            (
+                "is missing",
+                Box::new(|r| {
+                    r["files"].as_array_mut().unwrap().remove(0);
+                }),
+            ),
+            (
+                "unreadable SHA-256",
+                Box::new(|r| r["sha256"] = "ABC".into()),
+            ),
+        ];
+        for (says, edit) in cases {
+            let t = tempfile::tempdir().unwrap();
+            fake_install(t.path(), "1.2.3", "x64", edit);
+            refused(t.path(), says);
+        }
+    }
 
-        // Multi-sequence mode packs up to `seqs` and `budget` without reordering.
-        let mixed = [300, 300, 300, 300, 200, 200];
-        assert_eq!(plan_groups(&mixed, 4, 1024), vec![0..3, 3..6]);
-        assert_eq!(plan_groups(&mixed, 2, 1024), vec![0..2, 2..4, 4..6]);
+    #[test]
+    fn a_tampered_file_or_a_stray_library_is_refused_before_load() {
+        let t = tempfile::tempdir().unwrap();
+        fake_install(t.path(), "1.2.3", "x64", |_| {});
+        let dir = runtime_dir(t.path());
+        // A changed dependency.
+        let dep = dir.join(&runtime_dependency_files()[1]);
+        std::fs::write(&dep, b"evil").unwrap();
+        refused(t.path(), "SHA-256 mismatch");
+        std::fs::write(&dep, format!("{} bytes", runtime_dependency_files()[1])).unwrap();
+        check(t.path()).unwrap();
+        // A library the receipt does not list: ggml's module scan would load it.
+        std::fs::write(dir.join(cpu_module_file("haswell")), b"planted").unwrap();
+        refused(t.path(), "does not list");
+        std::fs::remove_file(dir.join(cpu_module_file("haswell"))).unwrap();
+        let stray_case = if cfg!(windows) {
+            "ggml-cpu-evil.DLL"
+        } else {
+            "libggml-cpu-evil.so.0"
+        };
+        std::fs::write(dir.join(stray_case), b"planted").unwrap();
+        refused(t.path(), "does not list");
+        std::fs::remove_file(dir.join(stray_case)).unwrap();
+        // A missing file.
+        std::fs::remove_file(dir.join(runtime_library_file())).unwrap();
+        refused(t.path(), "missing its file");
+    }
 
-        // An item larger than budget still makes forward progress as a singleton group.
-        assert_eq!(
-            plan_groups(&[600, 1200, 300], 4, 1024),
-            vec![0..1, 1..2, 2..3]
-        );
+    #[test]
+    fn a_cpu_module_this_processor_cannot_run_is_refused() {
+        let t = tempfile::tempdir().unwrap();
+        fake_install(t.path(), "1.2.3", "haswell", |_| {});
+        let err = verify_runtime_for(t.path(), "1.2.3", |f| f == Feat::Sse42).unwrap_err();
+        assert!(format!("{err:#}").contains("does not run"), "{err:#}");
+        assert!(verify_runtime_for(t.path(), "1.2.3", |_| true).is_ok());
     }
 }

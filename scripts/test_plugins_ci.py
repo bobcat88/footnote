@@ -1,5 +1,5 @@
-"""Tests for the plugin release files (#388): plugins_manifest.py, and the release key the pipeline checks signatures with
-being the key the engine pins."""
+"""Tests for the plugin release files (#388): plugins_manifest.py, the release key the pipeline checks signatures with being the
+key the engine pins, and the optional GGUF runtime's release assets (#458)."""
 
 from __future__ import annotations
 
@@ -31,13 +31,18 @@ class ReleaseKeyTest(unittest.TestCase):
 PIN_VAR = "FOOTNOTE_PLUGIN_PINNED_SHA256_GPU_VULKAN"
 
 
+def ci_job(name: str) -> str:
+    """The text of CI job `name`, up to the next top-level key."""
+    ci = (ROOT / ".gitlab-ci.yml").read_text(encoding="utf-8")
+    match = re.search(rf"^{re.escape(name)}:\n(.*?)(?=^\S)", ci, re.M | re.S)
+    if match is None:
+        raise AssertionError(f"no {name} job in .gitlab-ci.yml")
+    return match.group(1)
+
+
 def installer_windows_script() -> str:
     """The text of the installer:windows job, up to the next top-level key."""
-    ci = (ROOT / ".gitlab-ci.yml").read_text(encoding="utf-8")
-    match = re.search(r"^installer:windows:\n(.*?)(?=^\S)", ci, re.M | re.S)
-    if match is None:
-        raise AssertionError("no installer:windows job in .gitlab-ci.yml")
-    return match.group(1)
+    return ci_job("installer:windows")
 
 
 class PinnedGpuHashTest(unittest.TestCase):
@@ -56,16 +61,27 @@ class PinnedGpuHashTest(unittest.TestCase):
             self.assertIn(f'option_env!("{PIN_VAR}")', path.read_text(encoding="utf-8"), path)
 
     def test_the_hash_is_pinned_then_the_engine_rebuilt(self) -> None:
-        sha = self.index("$gsha = (Get-FileHash $gpuModule -Algorithm SHA256).Hash.ToLower()")
+        # The GGUF runtime builds the Vulkan module (#458); the engine is built once, after the pin, with no llama.cpp.
+        runtime = self.index("cargo build --release --locked --manifest-path crates/gguf-runtime/Cargo.toml --features vulkan")
+        generator = self.index("Remove-Item Env:\\CMAKE_GENERATOR", runtime)
+        sha = self.index("$gsha = (Get-FileHash $gpuModule -Algorithm SHA256).Hash.ToLower()", generator)
         check = self.index("$gsha -notmatch '^[0-9a-f]{64}$'", sha)
         pin = self.index(f"$env:{PIN_VAR} = $gsha", check)
-        build = self.index("cargo build --release --locked --features vulkan", pin)
+        build = self.index("cargo build --release --locked --features gpu-module", pin)
         exit_check = self.index("if ($LASTEXITCODE) { exit $LASTEXITCODE }", build)
-        unset = self.index(f"Remove-Item Env:\\{PIN_VAR}", exit_check)
+        self.index(f"Remove-Item Env:\\{PIN_VAR}", exit_check)
         self.assertLess(self.index("$gpuModule = (Resolve-Path gpu\\ggml-vulkan.dll).Path"), sha)
         self.assertLess(self.index('"$gsha  ggml-vulkan.dll" | Set-Content'), pin)
-        # llama.cpp is not rebuilt with another generator: CMAKE_GENERATOR stays until the pinned build is done.
-        self.assertGreater(self.index("Remove-Item Env:\\CMAKE_GENERATOR"), unset)
+        self.assertNotIn("--features vulkan\n", self.job[pin:])
+
+    def test_the_engine_has_no_startup_import_of_llama_cpp(self) -> None:
+        build = self.index("cargo build --release --locked --features gpu-module")
+        dump = self.index("llvm-objdump.exe\" -p $engine", build)
+        self.index("if ($imports -match '(?i)llama|ggml') { throw", dump)
+        # And a clean probe (engine and VC++ runtime only) starts and reports its status.
+        self.index("Copy-Item $engine, \"$runtime\\*.dll\" probe\\")
+        self.index("& probe\\footnote.exe status")
+        self.assertNotIn("ModulesDir", self.job)
 
     def test_the_built_engine_says_it_carries_the_pin(self) -> None:
         unset = self.index(f"Remove-Item Env:\\{PIN_VAR}")
@@ -76,8 +92,10 @@ class PinnedGpuHashTest(unittest.TestCase):
     def test_the_probe_installs_the_module_as_the_engine_expects(self) -> None:
         copy = self.index('Copy-Item $gpuModule, "$gpuModule.sha256" probe\\state\\gpu\\')
         receipt = self.index("probe\\state\\plugins\\gpu-vulkan\\installed.json", copy)
-        verify = self.index("& probe\\footnote.exe plugins verify gpu-vulkan", receipt)
-        self.index("& probe\\footnote.exe models list", verify)
+        runtime = self.index("\"$rtDir\\installed.json\"", receipt)
+        verify = self.index("& probe\\footnote.exe plugins verify 2>&1", runtime)
+        listing = self.index("& probe\\footnote.exe models list", verify)
+        self.index("'\"ready\":\\s*true'", listing)
         self.index("ggml_backend_init", verify)
 
     def test_the_probe_receipt_has_every_receipt_field(self) -> None:
@@ -91,6 +109,11 @@ class PinnedGpuHashTest(unittest.TestCase):
         for value in ("id = 'gpu-vulkan'", "name = 'Vulkan GPU acceleration'", "platform = 'windows-x64'",
                       "version = $engineVersion", "abi_version = 1", "sha256 = $gsha", "signature_key_id = $null"):
             self.assertIn(value, block)
+        # The GGUF runtime's receipt (#458), with its files.
+        start = self.index("id = 'gguf-runtime'")
+        block = self.job[start : self.index("ConvertTo-Json", start)]
+        self.assertEqual(set(re.findall(r"(\w+) = ", block)), fields)
+        self.assertIn("files = $companions", block)
 
     def test_ci_yaml_parses(self) -> None:
         try:
@@ -99,6 +122,50 @@ class PinnedGpuHashTest(unittest.TestCase):
             self.skipTest("PyYAML is not installed")
         jobs = yaml.safe_load((ROOT / ".gitlab-ci.yml").read_text(encoding="utf-8"))
         self.assertIn("installer:windows", jobs)
+
+
+class GgufRuntimeReleaseTest(unittest.TestCase):
+    """The optional GGUF runtime (#458) is built for Windows and Linux, and every file is signed, listed and published."""
+
+    def test_windows_runtime_files_are_job_artifacts(self) -> None:
+        job = installer_windows_script()
+        self.assertIn('Copy-Item "$env:CARGO_TARGET_DIR\\release\\footnote_gguf.dll" gguf\\', job)
+        self.assertIn("foreach ($f in 'llama.dll', 'ggml.dll', 'ggml-base.dll')", job)
+        self.assertIn('Copy-Item "$($backends.FullName)\\ggml-cpu-*.dll" gguf\\', job)
+        self.assertNotIn("llama-common", job.replace("does not import llama-common.dll", ""))
+        self.assertRegex(job, r"(?m)^      - gguf/$")
+
+    def test_linux_runtime_job_builds_the_runtime_crate(self) -> None:
+        job = ci_job("gguf-runtime:linux")
+        self.assertIn("mkdir -p target/release/build/deps", job)
+        self.assertIn("cargo build --release --locked --manifest-path crates/gguf-runtime/Cargo.toml", job)
+        self.assertIn('cp -L "$out"/backends/libggml-cpu-*.so gguf-linux/', job)
+        self.assertIn("- gguf-linux/", job)
+
+    def test_every_runtime_file_is_signed_listed_and_published(self) -> None:
+        sign = ci_job("sign:release")
+        self.assertIn("gguf-runtime:linux", sign.split("needs:")[1].splitlines()[0])
+        self.assertIn('for f in gguf/*.dll gguf-linux/*.so; do set -- "$@" --file "$f"; done', sign)
+        self.assertIn('--plugin "gguf-runtime:windows-x64:$f"', sign)
+        self.assertIn('--plugin "gguf-runtime:linux-x64:$f"', sign)
+        for path in ("gguf/*.sig", "gguf-linux/*.sig"):
+            self.assertIn(f"- {path}", sign)
+        publish = ci_job("publish")
+        self.assertIn("gguf-runtime:linux", publish)
+        self.assertIn("gguf/*.dll gguf/*.dll.sha256 gguf/*.dll.sig", publish)
+        self.assertIn("gguf-linux/*.so gguf-linux/*.so.sha256 gguf-linux/*.so.sig", publish)
+
+    def test_the_engine_reads_the_files_the_release_names(self) -> None:
+        llama = (ROOT / "crates" / "search" / "src" / "llama.rs").read_text(encoding="utf-8")
+        abi = (ROOT / "crates" / "gguf-runtime" / "src" / "abi.rs").read_text(encoding="utf-8")
+        self.assertIn('pub const RUNTIME_PLUGIN_ID: &str = "gguf-runtime";', llama)
+        self.assertIn('"{}footnote_gguf{}"', abi)
+        self.assertIn('["ggml-base", "ggml", "llama"]', abi)
+
+    def test_the_installer_ships_no_llama_cpp(self) -> None:
+        iss = (ROOT / "installer" / "footnote.iss").read_text(encoding="utf-8")
+        self.assertNotIn("ModulesDir", iss)
+        self.assertNotIn("ggml-cpu-*.dll\"; DestDir", iss)
 
 
 class ManifestTest(unittest.TestCase):
@@ -127,6 +194,17 @@ class ManifestTest(unittest.TestCase):
                 }
             ],
         )
+
+    def test_a_plugin_with_several_files_has_one_entry_per_file(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            names = ["footnote_gguf.dll", "llama.dll", "ggml-cpu-haswell.dll"]
+            for n in names:
+                (Path(tmp) / n).write_bytes(n.encode())
+            data = plugins_manifest.manifest(
+                "0.18.0", [f"gguf-runtime:windows-x64:{Path(tmp) / n}" for n in names]
+            )
+        self.assertEqual([e["asset"] for e in data["plugins"]], names)
+        self.assertEqual({e["id"] for e in data["plugins"]}, {"gguf-runtime"})
 
     def test_bad_entries_are_refused(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:

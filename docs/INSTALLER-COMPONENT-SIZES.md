@@ -1,6 +1,6 @@
 # Installer component sizes and decisions
 
-Issue #387. Measured 4 December 2026 from the locally installed Windows 0.16.0 files. This is a design note; it does not change packaging or runtime behavior.
+Issue #387. Measured 4 December 2026 from the locally installed Windows 0.16.0 files. This was a design note; #458 then made the GGUF runtime optional, and [its result](#result-of-458-the-gguf-runtime-is-optional) is measured below.
 
 ## Measurement boundary
 
@@ -55,9 +55,75 @@ The largest ELF sections are `.text` (36,513,826 B), `.rodata` (9,450,149 B), `.
 
 No local `footnote-x86_64-unknown-linux-gnu.tar.xz` release archive was available, and `dist` is not installed in WSL. The compressed Linux artifact size is unknown and was not estimated. No upper or lower estimate is used.
 
+## Result of #458: the GGUF runtime is optional
+
+Measured 9 December 2026. "Before" is `main` at `224470ff`; "after" is the #458 branch. Both are built the same way on the same machine, so the difference is the change alone. The 0.16.0 measurements above are kept as history.
+
+The engine no longer links llama.cpp. GGUF models run on the optional GGUF runtime: `crates/gguf-runtime`, llama.cpp behind a versioned C ABI in a shared library. It is downloaded with consent as the signed plugin `gguf-runtime`, together with the one ggml CPU module that ggml would choose for the processor. The engine loads it from `<state>/plugins/gguf-runtime/` only after it has checked the receipt (engine version, ABI, platform), each file's SHA-256 and the company policy. It also refuses a plugin folder that holds a library the receipt does not list. `llama-common.dll`, which the old installer shipped (8,131,072 B), is imported by nothing the runtime needs, so it is no longer shipped anywhere.
+
+### Windows
+
+Engine: `cargo build --release --locked --features gpu-module`, the installer's engine. Installer: Inno Setup 6 with `installer/footnote.iss` from each tree. Both installers use the same launcher (a local build, 10,773,504 B, larger than the release launcher), the same VC++ runtime (961,168 B) and the same README (3,686 B).
+
+| Artifact | Before | After | Change |
+|---|---:|---:|---:|
+| `Footnote-Setup-0.17.0-x64.exe` (the download) | **19,139,278 B** (18.25 MiB) | **16,284,325 B** (15.53 MiB) | −2,854,953 B (−14.9%) |
+| Files the installer copies (program folder without the generated uninstaller) | 85,575,926 B, 21 files | 63,801,590 B, 8 files | −21,774,336 B (−25.4%) |
+| `footnote.exe` | 52,017,664 B | 52,063,232 B | +45,568 B (the loader and its checks) |
+| llama.cpp libraries beside the engine (`llama`, `ggml`, `ggml-base`, `llama-common`) | 11,588,608 B | none | −11,588,608 B |
+| CPU modules (all nine `ggml-cpu-*.dll`) | 10,231,296 B | none | −10,231,296 B |
+
+Setup SHA-256: before `8254c40b77ebcaa064b2bdf70dbc191a96e0c1e569899fbb09acd781780df5be`, after `4584bc3032c3ce0733fc7394adf5d20ef6c401495c96d1d1c2f1eb60670c2fef`. These are local builds, not release artifacts.
+
+Startup imports (`llvm-objdump -p footnote.exe`, `DLL Name` lines). Before, the import table includes `ggml-base.dll`, `ggml.dll` and `llama.dll`. After, the engine imports only system and VC++ runtime DLLs: `ntdll`, `kernel32`, `bcryptprimitives`, `OLE32`, `SHELL32`, `advapi32`, `bcrypt`, `crypt32`, `version`, `userenv`, `ws2_32`, `MSVCP140`, `MSVCP140_1`, `VCRUNTIME140`, `VCRUNTIME140_1`, `dbghelp`, `setupapi` and the `api-ms-win-*` sets. No line of the full dump, delay imports included, matches `llama` or `ggml`. The installer job checks this on every build.
+
+The optional download on Windows, only for someone who selects a GGUF model:
+
+| File | Bytes |
+|---|---:|
+| `footnote_gguf.dll` (the runtime) | 279,552 |
+| `llama.dll` | 2,692,096 |
+| `ggml-base.dll` | 704,000 |
+| `ggml.dll` | 61,440 |
+| One `ggml-cpu-<variant>.dll` | 848,384 (`sse42`) to 1,274,880 (`cascadelake`, `icelake`) |
+| **Total** | **4,585,472 to 5,011,968** (4,889,088 with `alderlake`, the module chosen on the measuring machine) |
+
+The release job builds the runtime with `--features vulkan` so that the Vulkan module comes from the same ggml. Its file sizes may differ slightly from this local build without Vulkan.
+
+### Linux
+
+Engine: `cargo build --locked --profile dist --bin footnote --features llama --target x86_64-unknown-linux-gnu`, as the Linux release builds it, on Debian 13 WSL with Rust 1.100. The size of dist's `.tar.xz` archive was not measured. The compressed figure below is `xz -6` of the executable alone.
+
+| Artifact | Before | After | Change |
+|---|---:|---:|---:|
+| `footnote` ELF executable | **58,692,872 B** | **54,041,712 B** | −4,651,160 B (−7.9%) |
+| `xz -6` of the executable | 14,577,560 B | 13,200,804 B | −1,376,756 B (−9.4%) |
+| System libraries it needs (`ldd`) | `libgomp`, `libstdc++`, `libgcc_s`, `libm`, `libc` | `libstdc++`, `libgcc_s`, `libm`, `libc` | `libgomp` is now needed by the runtime only |
+
+SHA-256: before `f4983d6c1283fd51fca0d8a24adaea9adf95836f4b0775ab2b8d43c0128232cd`, after `12f7b0cfe44e00b6ef77a4cc867fedf9e0fd1ee098f1b0e80dd29f6e0a741110`.
+
+The optional download on Linux. The libraries are stripped with `strip --strip-unneeded`, as the release job does; the dynamic symbols stay:
+
+| File | Bytes |
+|---|---:|
+| `libfootnote_gguf.so` (RUNPATH `$ORIGIN`) | 491,256 |
+| `libllama.so` | 4,093,960 |
+| `libggml-base.so` | 838,024 |
+| `libggml.so` | 47,648 |
+| One `libggml-cpu-<variant>.so` | 919,616 (`x64`) to 1,595,296 (`cascadelake`, `icelake`) |
+| **Total** | **6,390,504 to 7,066,184** |
+
+The Linux build has 14 CPU modules. `sapphirerapids` (1,849,472 B) is never chosen: AMX detection is not stable in Rust 1.100, so an AMX processor gets the best AVX-512 module instead, which it also runs.
+
+### Verification
+
+- The engine's loader and the plugin manager are tested for: the offer without consent (no request), consent, decline, removal, a forbidding company policy, a bad signature or another key, a signature for another version, a manifest without a file or with another ABI, a tampered download, a tampered or extra file on disk, another engine version, ABI or platform in the receipt, and a CPU module the processor cannot run. Every refusal happens before placement or before load (`src/plugins.rs`, `crates/search/src/llama.rs`).
+- `crates/search/tests/gguf_runtime.rs` installs a real runtime build in a test state folder and loads, inspects and embeds with a one-layer BERT GGUF model that the test writes. It passed on Windows and on Linux, with stripped libraries.
+- From a folder holding only `footnote.exe` and the VC++ runtime, with a fresh state folder, the release engine ran `--version`, `status`, `plugins list` and `models list`, and embedded with both default ONNX models (`bekko-a8m`, `gte-small`) without an error. `models install jina-v5-nano` returned the runtime's offer and created nothing.
+
 ## Built-in and optional decisions
 
-- **llama.cpp/GGUF runtime:** move the four measured shared libraries and the one selected CPU backend behind the shared optional-module mechanism in #388. The current installer manifest copies every DLL in `ModulesDir`, so it ships all nine backends. Preserve GGUF support; this decision requires an engine/module integration that can load the optional runtime. No implementation is part of #387.
+- **llama.cpp/GGUF runtime:** done in #458. The runtime and the one CPU module for the machine are the optional plugin `gguf-runtime` (#388 mechanism). The installer ships neither, and `llama-common.dll` is no longer shipped at all. GGUF support is preserved; see the result section above.
 - Keep **ONNX Runtime** built in for the default embedding models. The search crate depends on `ort` and `ort-sys`. Model files live outside the measured program directory.
 - **Tree-sitter grammars:** keep the current built-in set pending per-grammar linked-size evidence and a language-usage decision. Grammar crates are dependencies of `footnote-code`, but this checkout has no linker map or symbol-size report that can separate their contribution. C++ grammar work already has issue #386; do not duplicate it.
 - **PDF/OCR:** keep the current optional, on-demand arrangement outside the Windows installer. `installer/footnote.iss` does not package PDFium or Python/OCR helpers, and none was present in the installed program directory. Their sizes were not measured. PDFium can come from the user's existing Python environment or the state `modules/pdfium` directory; OCR can use the existing extraction helper path.
@@ -83,5 +149,5 @@ No compressed setup target is stated: no local `Footnote-Setup-*-x64.exe` artifa
 
 - #388 provides the shared verification and download mechanism.
 - #386 tracks the optional C++ grammar.
-- #458 tracks the optional GGUF runtime and selected CPU backend, including Windows and Linux first-install measurements.
+- #458 made the GGUF runtime and the selected CPU backend optional; the Windows and Linux first-install measurements are in the result section above.
 - Defer a per-language grammar issue until linked sizes and language-use evidence justify a split. No OCR/PDF packaging issue is proposed because those helpers are already outside the installer and their local artifact sizes were unavailable.

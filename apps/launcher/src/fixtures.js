@@ -3,6 +3,7 @@ const models = {
   folder: "C:/Users/sample/AppData/Local/footnote/models",
   memory_uses_from_elsewhere: [],
   llama: true,
+  gguf_runtime: { available: true, id: "gguf-runtime", installed: true, ready: true, version: "0.17.0", size_bytes: 5_100_000 },
   models: [
     { name: "bekko-a8m", installed: true, bytes: 164462521, download_bytes: 164462521, license: "MIT", role: "default pair, multilingual half", used_by_memory: true },
     { name: "gte-small", installed: true, bytes: 34726087, download_bytes: 34726087, license: "MIT", role: "default pair, English half", used_by_memory: true },

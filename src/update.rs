@@ -52,7 +52,7 @@ pub fn update(from: &Path) -> Result<Value> {
         bail!("{} is not a Footnote binary that runs", from.display());
     }
     let warning = lacks_llama(from).then_some(
-        "the new binary has no llama.cpp, and Memory is configured with a GGUF model: recall will rank by keyword only and new memories get no vectors. Install a release build, or build with `--features llama` (CONTRIBUTING.md)"
+        "the new binary cannot load GGUF models (built without `--features llama`), and Memory is configured with a GGUF model: recall will rank by keyword only and new memories get no vectors. Install a release build, or build with `--features llama` (CONTRIBUTING.md), then `footnote plugins install gguf-runtime --yes`"
     );
     let keep = exe.with_file_name(format!(
         "{}.replaced-{}",

@@ -579,7 +579,7 @@ fn memory(state: &Path) -> Result<Value> {
         serde_json::from_value(settings["models"].clone()).unwrap_or_default();
     out["recall"] = match crate::hook::unloadable_model(&models) {
         Some(m) => json!(format!(
-            "keyword only: model {} needs a build with llama",
+            "keyword only: model {} needs the GGUF runtime (`footnote plugins install gguf-runtime --yes`)",
             m.display()
         )),
         None if models.is_empty() => json!("keyword only: no model configured"),

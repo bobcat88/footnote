@@ -60,6 +60,8 @@ describe("classifyCommand", () => {
     assert.deepEqual(classifyCommand(["corpora", "reindex", "D:/docs/atlas.db"]).domains, ["corpora", "status", "docs"]);
     assert.equal(classifyCommand(["docs", "auto", "--yes", "/repo"]).kind, "mutation");
     assert.equal(classifyCommand(["models", "install", "gte-small"]).kind, "mutation");
+    // A GGUF model install with consent also installs the GGUF runtime plugin (#458).
+    assert.ok(classifyCommand(["models", "install", "jina-v5-nano", "--yes"]).domains.includes("plugins"));
     assert.equal(classifyCommand(["skills", "sync"]).kind, "mutation");
     assert.equal(classifyCommand(["usage", "--days", "7", "--sync-prices"]).kind, "mutation");
     assert.equal(classifyCommand(["jobs"]).kind, "uncached");

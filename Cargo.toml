@@ -1,5 +1,7 @@
 [workspace]
 members = ["crates/*"]
+# The optional GGUF runtime (#458) builds llama.cpp (CMake, C++, libclang): its own lockfile and build, outside the engine gate.
+exclude = ["crates/gguf-runtime"]
 resolver = "3"
 
 [workspace.lints.clippy]
@@ -52,7 +54,6 @@ tantivy = { version = "0.27", default-features = false, features = ["mmap", "ste
 # Embeddings in-process (crates/search/src/encoder.rs): ONNX Runtime 1.31, statically linked; tokenizers 0.23.2 (same ids, type ids, masks and offsets as 0.22.2 on both default models, checked 2026-11-17). Regex backend fancy-regex (pure Rust, no C Oniguruma): ids, type ids, masks and offsets identical to onig on all four models, checked 2026-11-21 (#369).
 ort = { version = "=2.0.0-rc.15", default-features = false, features = ["std", "download-binaries", "tls-rustls", "api-31"] }
 tokenizers = { version = "=0.23.2", default-features = false, features = ["fancy-regex"] }
-llama-cpp-2 = { version = "=0.1.161", default-features = false, features = ["openmp"] }
 windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Security", "Win32_System_Pipes", "Win32_System_Threading", "Win32_System_Registry", "Win32_System_SystemInformation", "Win32_System_Diagnostics_ToolHelp", "Win32_System_ProcessStatus", "Win32_System_ErrorReporting", "Win32_Storage_FileSystem"] }
 # Model downloads (src/models.rs), docs bundles (src/bundle.rs), and the documentation crawler (crates/library/src/crawl.rs): single TLS stack (rustls + OS root store); already in the tree through ort.
 encoding_rs = "0.8"
@@ -97,12 +98,12 @@ encryption = ["memory", "footnote-memory/encryption", "dep:zeroize"]
 code = ["dep:footnote-code"]
 # Opt-in timings and failure tracking (crates/core/src/metrics.rs). Off in normal builds: zero cost.
 metrics = ["footnote-core/metrics", "footnote-search/metrics", "footnote-library?/metrics"]
-# Opt-in GGUF embedding models through llama.cpp, compiled in (`BENCHMARKS.md`). Needs CMake and LLVM to build.
+# GGUF embedding models through the optional GGUF runtime (#458): a small loader, no llama.cpp in the engine. The runtime
+# (`crates/gguf-runtime`, llama.cpp behind a versioned C ABI) is a signed plugin: `footnote plugins install gguf-runtime --yes`.
 llama = ["footnote-search/llama"]
-# ggml's backends as run-time modules, so the GPU can be a separate download (#677): the Windows installer's engine.
-# Ships llama.dll, ggml.dll, ggml-base.dll and the ggml-cpu-*.dll modules beside the executable.
+# Also lets the runtime load ggml's Vulkan module, the GPU add-on (#677): the Windows installer's engine.
 gpu-module = ["llama", "footnote-search/gpu-module"]
-# Also builds the GPU release asset, ggml's Vulkan module (#657, #677). Needs the Vulkan SDK (glslc, headers, vulkan-1.lib).
+# Marks a build for the GPU tests; ggml's Vulkan module is built by `crates/gguf-runtime --features vulkan` (Vulkan SDK).
 vulkan = ["gpu-module", "footnote-search/vulkan"]
 
 [dependencies]

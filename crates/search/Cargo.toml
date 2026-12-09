@@ -9,12 +9,13 @@ rust-version.workspace = true
 
 [features]
 metrics = ["footnote-core/metrics"]
-llama = ["dep:llama-cpp-2"]
-# ggml's backends as modules loaded at run time (#677): the engine links llama.dll, ggml.dll and ggml-base.dll, loads the CPU
-# modules from beside itself and the Vulkan one from `<state dir>/gpu/` when it was downloaded. The Windows installer's engine.
-gpu-module = ["llama", "dep:llama-cpp-sys-2", "llama-cpp-2/dynamic-backends", "dep:windows-sys"]
-# Also builds the Vulkan module (ggml-vulkan.dll), the GPU release asset. Needs the Vulkan SDK to build.
-vulkan = ["gpu-module", "llama-cpp-2/vulkan"]
+# GGUF embedding models through the optional GGUF runtime (#458): a loader only. llama.cpp is not linked; the runtime
+# (`crates/gguf-runtime`) is a signed plugin loaded from `<state>/plugins/gguf-runtime/` after every file is verified.
+llama = ["dep:windows-sys", "dep:libc"]
+# This build may also use ggml's Vulkan module (#677), the GPU add-on, which the runtime loads from `<state>/gpu/`.
+gpu-module = ["llama"]
+# Marks a build for the GPU tests (`tests/gpu_embedding.rs`); the Vulkan module itself is built by `crates/gguf-runtime --features vulkan`.
+vulkan = ["gpu-module"]
 encryption = ["rusqlite/bundled-sqlcipher-vendored-openssl", "rusqlite/codec", "dep:zeroize", "dep:url"]
 
 [dependencies]
@@ -28,14 +29,15 @@ time.workspace = true
 tantivy.workspace = true
 ort.workspace = true
 tokenizers.workspace = true
-llama-cpp-2 = { workspace = true, optional = true }
-# Same pinned version as llama-cpp-2's own: `ggml_backend_load` for the one Vulkan module (#677).
-llama-cpp-sys-2 = { version = "=0.1.161", optional = true }
 zeroize = { version = "1", optional = true }
 url = { workspace = true, optional = true }
 
 [target.'cfg(windows)'.dependencies]
 windows-sys = { workspace = true, optional = true, features = ["Win32_System_Diagnostics_Debug", "Win32_System_LibraryLoader"] }
+
+[target.'cfg(unix)'.dependencies]
+# dlopen for the GGUF runtime (#458); already locked.
+libc = { workspace = true, optional = true }
 
 # Throughput bench for the GGUF encoder (#629).
 [[example]]

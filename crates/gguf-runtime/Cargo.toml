@@ -1,0 +1,56 @@
+# The optional GGUF runtime (#458): llama.cpp behind a small versioned C ABI (`src/abi.rs`), built as its own shared library and
+# downloaded as a signed plugin. The engine (`footnote-search`, feature `llama`) loads it on demand from
+# `<state>/plugins/gguf-runtime/`, so `footnote` itself never links llama.dll, ggml.dll or ggml-base.dll.
+#
+# Outside the main workspace (see the root Cargo.toml `exclude`): building it needs CMake, a C++ compiler and libclang, which the
+# engine's gate does not. It has its own Cargo.lock. Build: `cargo build --release --locked --manifest-path
+# crates/gguf-runtime/Cargo.toml` (add `--features vulkan` for ggml's Vulkan module, the GPU add-on).
+[package]
+name = "footnote-gguf-runtime"
+# The runtime reports the engine version it was built with (build.rs reads the workspace version), not this one.
+version = "0.0.0"
+edition = "2024"
+license = "Apache-2.0"
+repository = "https://gitlab.com/johanproust/footnote"
+rust-version = "1.100"
+publish = false
+
+[lib]
+name = "footnote_gguf"
+crate-type = ["cdylib", "rlib"]
+
+[features]
+# ggml's Vulkan module (ggml-vulkan.dll), the GPU release asset (#657, #677). Needs the Vulkan SDK (glslc, headers).
+vulkan = ["llama-cpp-2/vulkan"]
+
+[dependencies]
+anyhow = "1"
+serde_json = "1"
+# ggml's backends as run-time modules (#677): llama.dll, ggml.dll and ggml-base.dll beside this library, one CPU module chosen
+# for the host, and the Vulkan module from `<state>/gpu/` when it was downloaded.
+llama-cpp-2 = { version = "=0.1.161", default-features = false, features = ["openmp", "dynamic-backends"] }
+# Same pinned version as llama-cpp-2's own: module loading and registration.
+llama-cpp-sys-2 = { version = "=0.1.161" }
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_System_Diagnostics_Debug", "Win32_System_LibraryLoader"] }
+
+[dev-dependencies]
+tempfile = "3"
+
+[lints.clippy]
+unwrap_used = "warn"
+expect_used = "warn"
+wildcard_imports = "warn"
+fn_params_excessive_bools = "warn"
+
+# Same release settings as the engine (#368).
+[profile.release]
+opt-level = "z"
+lto = "thin"
+codegen-units = 1
+strip = "symbols"
+
+[profile.dev.package."*"]
+opt-level = 2
+debug = 0

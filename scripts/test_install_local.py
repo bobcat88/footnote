@@ -72,7 +72,7 @@ class TestInstallLocal(unittest.TestCase):
             llvm_bin.mkdir(parents=True)
             env = install_local.build_env(
                 {"PATH": "C:\\Windows", "RUSTC_WRAPPER": "sccache"},
-                use_gpu_module=True,
+                builds_llama=True,
                 platform="win32",
                 llvm_bin=llvm_bin,
             )
@@ -138,6 +138,63 @@ class TestInstallLocal(unittest.TestCase):
         )
         self.assertTrue(result["models"]["llama"])
 
+    def test_detect_from_the_gguf_loader_marker(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            exe = Path(tmp) / "footnote.exe"
+            exe.write_bytes(b"MZ...footnote_gguf...")
+            self.assertEqual(install_local.detect_required_features(Path(tmp), platform="win32"), "gpu-module")
+
+    def test_llama_dlls_left_by_old_installers_are_set_aside(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            d = Path(tmp)
+            for n in ("llama.dll", "ggml.dll", "ggml-base.dll", "llama-common.dll", "ggml-cpu-haswell.dll", "vcomp140.dll"):
+                (d / n).write_bytes(b"dll")
+            stale = install_local.stale_llama_dlls(d)
+            self.assertEqual(sorted(p.name for p in stale), sorted(
+                ["llama.dll", "ggml.dll", "ggml-base.dll", "llama-common.dll", "ggml-cpu-haswell.dll"]))
+            moved = install_local.set_aside(stale, now=dt.datetime(2026, 12, 9, 12, 0, 0))
+            self.assertTrue(all(p.name.endswith(".replaced-20261209-120000") for p in moved))
+            self.assertTrue((d / "vcomp140.dll").is_file(), "the VC++ runtime stays")
+            self.assertEqual(install_local.stale_llama_dlls(d), [])
+
+    def test_a_local_runtime_build_is_placed_with_a_receipt(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            target = root / "target"
+            out = target / "release" / "build" / "llama-cpp-sys-2" / "abc" / "out"
+            (out / "bin").mkdir(parents=True)
+            (out / "backends").mkdir()
+            (target / "release" / "footnote_gguf.dll").write_bytes(b"runtime")
+            for n in ("ggml-base.dll", "ggml.dll", "llama.dll", "llama-common.dll"):
+                (out / "bin" / n).write_bytes(n.encode())
+            for v in ("x64", "haswell"):
+                (out / "backends" / f"ggml-cpu-{v}.dll").write_bytes(v.encode())
+            built = install_local.runtime_build_files(target, platform="win32")
+            self.assertNotIn("llama-common.dll", built)
+            self.assertEqual(len(built), 6)
+            files = ["footnote_gguf.dll", "ggml-base.dll", "ggml.dll", "llama.dll", "ggml-cpu-haswell.dll"]
+            offer = {"needs_consent": True, "plugin": {"id": "gguf-runtime", "name": "GGUF runtime (llama.cpp)",
+                     "platform": "windows-x64", "version": "0.17.0", "abi_version": 1, "files": files}}
+            state = root / "state"
+            stray = state / "plugins" / "gguf-runtime" / "ggml-cpu-x64.dll"
+            stray.parent.mkdir(parents=True)
+            stray.write_bytes(b"old")
+            stray_upper = state / "plugins" / "gguf-runtime" / "ggml-cpu-evil.DLL"
+            stray_upper.write_bytes(b"evil")
+            receipt_path = install_local.place_gguf_runtime(offer, built, state, now=1)
+            receipt = json.loads(receipt_path.read_text(encoding="utf-8"))
+            self.assertFalse(stray.exists(), "a library the receipt does not list is removed")
+            self.assertFalse(stray_upper.exists(), "an uppercase stray DLL is also removed")
+            self.assertEqual(receipt["id"], "gguf-runtime")
+            self.assertEqual(receipt["sha256"], install_local.file_sha256(state / "plugins" / "gguf-runtime" / files[0]))
+            self.assertEqual([f["name"] for f in receipt["files"]], files[1:])
+            self.assertIsNone(receipt["signature_key_id"])
+            # Every field of the engine's receipt (src/plugins.rs), so it reads it.
+            plugins = (Path(__file__).resolve().parent.parent / "src" / "plugins.rs").read_text(encoding="utf-8")
+            import re
+            body = re.search(r"pub struct Receipt \{(.*?)\n\}", plugins, re.S)
+            self.assertEqual(set(re.findall(r"pub (\w+):", body.group(1))), set(receipt))
+
     def test_dry_run_cli_smoke(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             buf = io.StringIO()
@@ -148,6 +205,13 @@ class TestInstallLocal(unittest.TestCase):
             self.assertEqual(plan["install_dir"], tmp)
             self.assertIn("cargo_cmd", plan)
             self.assertIn("expect_gpu_module", plan)
+
+    def test_runtime_target_dir_defaults_beside_manifest(self) -> None:
+        self.assertEqual(install_local.runtime_target_dir({}), Path("crates") / "gguf-runtime" / "target")
+        self.assertEqual(
+            install_local.runtime_target_dir({"CARGO_TARGET_DIR": r"D:\t\x"}),
+            Path(r"D:\t\x"),
+        )
 
 
 if __name__ == "__main__":

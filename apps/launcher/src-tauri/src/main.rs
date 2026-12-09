@@ -119,6 +119,8 @@ fn allowed(args: &[String]) -> bool {
         ["find", "--", q] => !q.trim().is_empty() && q.chars().count() <= 500,
         // One model by its catalogue name; the engine refuses names it does not know.
         ["models", "install", name] => model_name(name),
+        // The same, with consent to the GGUF runtime the model runs on (#458); the engine showed its size first.
+        ["models", "install", name, "--yes"] => model_name(name),
         // Switch which installed models Memory uses (1 to 3 valid catalogue names).
         // Load a GGUF model (#556): the file the user picked in the window's browser; the engine checks it is an embedding model.
         ["models", "import", file] => plain(file) && file.to_ascii_lowercase().ends_with(".gguf"),
@@ -2799,6 +2801,8 @@ mod tests {
         assert!(ok("config set code.enabled false") && ok("config set memory.enabled true"));
         assert!(
             ok("models install jina-v5-nano")
+                && ok("models install jina-v5-nano --yes")
+                && !ok("models install --yes jina-v5-nano")
                 && ok("models use gte-small")
                 && ok("models use bekko-a8m gte-small")
                 && !ok("models install --all")

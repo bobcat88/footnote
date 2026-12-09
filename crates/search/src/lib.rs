@@ -9,6 +9,25 @@ pub mod encoder;
 pub mod lexical;
 #[cfg(feature = "llama")]
 pub mod llama;
+
+/// Whether GGUF models can run now: a build with the GGUF loader (`--features llama`) and the optional GGUF runtime installed and
+/// verified (#458). Loads nothing.
+pub fn gguf_runtime_ready() -> bool {
+    state::state_dir().is_ok_and(|s| gguf_runtime_ready_in(&s))
+}
+
+/// `gguf_runtime_ready` for the state folder `state`.
+pub fn gguf_runtime_ready_in(state: &std::path::Path) -> bool {
+    #[cfg(feature = "llama")]
+    {
+        llama::verify_runtime(state).is_ok()
+    }
+    #[cfg(not(feature = "llama"))]
+    {
+        let _ = state;
+        false
+    }
+}
 pub mod manifest;
 pub mod records;
 pub mod semantic;
