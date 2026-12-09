@@ -9,6 +9,7 @@ use anyhow::{Context, Result, bail};
 use regex::Regex;
 use serde_json::{Value, json};
 use std::{
+    borrow::Cow,
     collections::BTreeMap,
     fs,
     io::{Read, Write},
@@ -4482,11 +4483,217 @@ fn format_passing_summary(total: usize, groups: &BTreeMap<String, usize>) -> Str
     out
 }
 
+/// `_____ test_name _____`: pytest's failure header, underscores widening with the name's length.
+fn is_pytest_header(trimmed: &str) -> bool {
+    trimmed.starts_with("___")
+        && trimmed.ends_with("___")
+        && trimmed.trim_start_matches('_').starts_with(' ')
+        && trimmed.trim_end_matches('_').ends_with(' ')
+        && !trimmed.trim_matches('_').trim().is_empty()
+}
+
+/// A line of only `=` or only `-`, 20 or more long: the banners unittest puts around each failure (#610).
+fn is_unittest_banner(trimmed: &str) -> bool {
+    trimmed.len() >= 20
+        && (trimmed.bytes().all(|b| b == b'=') || trimmed.bytes().all(|b| b == b'-'))
+}
+
+/// `File "tests/a.py", line 21, in test_x` -> (`tests/a.py`, 21, `test_x`).
+fn parse_python_frame(trimmed: &str) -> Option<(&str, &str, &str)> {
+    let rest = trimmed.strip_prefix("File \"")?;
+    let (path, rest) = rest.split_once("\", line ")?;
+    let (num, func) = rest.split_once(", in ").unwrap_or((rest, ""));
+    num.bytes()
+        .all(|b| b.is_ascii_digit())
+        .then_some((path, num, func))
+}
+
+fn is_python_library_frame(path: &str) -> bool {
+    path.starts_with('<')
+        || path.contains("site-packages")
+        || path.contains("dist-packages")
+        || path.contains("/lib/python")
+        || path.contains(r"\lib\python")
+}
+
+/// One unittest `FAIL:`/`ERROR:` block (header first, banners excluded) as the test id, the failing `file:line` and the
+/// exception text. `None` keeps the block verbatim: chained exceptions, no traceback, no exception line.
+fn compact_unittest_block(block: &[&str]) -> Option<Vec<String>> {
+    let tracebacks = block
+        .iter()
+        .filter(|l| l.trim() == "Traceback (most recent call last):")
+        .count();
+    if tracebacks != 1
+        || block.iter().any(|l| {
+            l.starts_with("The above exception was") || l.starts_with("During handling of")
+        })
+    {
+        return None;
+    }
+    let start = block
+        .iter()
+        .position(|l| l.trim() == "Traceback (most recent call last):")?;
+    let mut frames = Vec::new();
+    let mut idx = start + 1;
+    while idx < block.len() {
+        let line = block[idx];
+        if line.trim().is_empty() {
+            idx += 1;
+            continue;
+        }
+        if !line.starts_with(char::is_whitespace) {
+            break;
+        }
+        if let Some(frame) = parse_python_frame(line.trim()) {
+            frames.push(frame);
+        }
+        idx += 1;
+    }
+    const MAX_EXCEPTION_LINES: usize = 8;
+    let exception: Vec<&str> = block[idx.min(block.len())..]
+        .iter()
+        .take_while(|l| !l.trim().is_empty())
+        .take(MAX_EXCEPTION_LINES)
+        .copied()
+        .collect();
+    if exception.is_empty() || frames.is_empty() {
+        return None;
+    }
+    let deepest = *frames.last()?;
+    let project = frames
+        .iter()
+        .rev()
+        .find(|f| !is_python_library_frame(f.0))
+        .copied()
+        .unwrap_or(deepest);
+    let show = |(path, num, func): (&str, &str, &str)| {
+        if func.is_empty() {
+            format!("  {path}:{num}")
+        } else {
+            format!("  {path}:{num} in {func}")
+        }
+    };
+    let mut out = vec![block[0].trim_end().to_string(), show(project)];
+    if deepest != project {
+        out.push(show(deepest));
+    }
+    out.extend(exception.iter().map(|l| l.trim_end().to_string()));
+    Some(out)
+}
+
+/// One pytest `___ test ___` block (header first) as the test id, the failing `file:line: Exception` location and the
+/// `E   ` lines. Source excerpts, intermediate frames and captured output are left to `footnote output`.
+fn compact_pytest_block(block: &[&str]) -> Option<Vec<String>> {
+    const MAX_E_LINES: usize = 8;
+    let is_location = |l: &str| {
+        // `tests/test_a.py:12: AssertionError`; intermediate frames read `src/a.py:5: in func`.
+        l.split_once(':').is_some_and(|(path, rest)| {
+            !path.contains(char::is_whitespace)
+                && path.contains('.')
+                && rest.split_once(':').is_some_and(|(n, tail)| {
+                    !n.is_empty()
+                        && n.bytes().all(|b| b.is_ascii_digit())
+                        && !tail.trim().is_empty()
+                })
+        })
+    };
+    let location = block[1..]
+        .iter()
+        .rev()
+        .map(|l| l.trim_end())
+        .find(|l| !l.starts_with(char::is_whitespace) && is_location(l))?;
+    let e_lines: Vec<&str> = block[1..]
+        .iter()
+        .map(|l| l.trim_end())
+        .filter(|l| l.starts_with("E  "))
+        .take(MAX_E_LINES)
+        .collect();
+    if e_lines.is_empty() {
+        return None;
+    }
+    let mut out = vec![block[0].trim_end().to_string(), location.to_string()];
+    out.extend(e_lines.iter().map(|l| (*l).to_string()));
+    Some(out)
+}
+
+/// Shrink Python `unittest` and `pytest` failure blocks to test id, failing location and exception (#610). Text that
+/// holds neither shape, and any block that cannot be read safely, comes back unchanged; the full text stays behind
+/// `footnote output <handle>`.
+fn compact_python_failures(clean: &str) -> Cow<'_, str> {
+    let lines: Vec<&str> = clean.lines().collect();
+    let pytest = lines
+        .iter()
+        .any(|l| l.starts_with("===") && l.contains("FAILURES"));
+    let mut out: Vec<String> = Vec::with_capacity(lines.len());
+    let mut changed = false;
+    let mut i = 0;
+    while i < lines.len() {
+        let line = lines[i];
+        let trimmed = line.trim();
+        let unittest_header = (trimmed.starts_with("FAIL: ") || trimmed.starts_with("ERROR: "))
+            && !line.starts_with(char::is_whitespace);
+        let pytest_header =
+            pytest && is_pytest_header(trimmed) && !line.starts_with(char::is_whitespace);
+        if !unittest_header && !pytest_header {
+            out.push(line.to_string());
+            i += 1;
+            continue;
+        }
+        let mut end = i + 1;
+        while end < lines.len() {
+            let t = lines[end].trim();
+            let stop = if unittest_header {
+                (is_unittest_banner(t) && end > i + 1)
+                    || ((t.starts_with("FAIL: ") || t.starts_with("ERROR: "))
+                        && !lines[end].starts_with(char::is_whitespace))
+            } else {
+                t.starts_with("===") || is_pytest_header(t)
+            };
+            if stop {
+                break;
+            }
+            end += 1;
+        }
+        let block = &lines[i..end];
+        let compact = if unittest_header {
+            compact_unittest_block(block)
+        } else {
+            compact_pytest_block(block)
+        };
+        let shrunk = compact.filter(|c| {
+            c.iter().map(|l| l.len() + 1).sum::<usize>()
+                < block.iter().map(|l| l.len() + 1).sum::<usize>()
+        });
+        let compacted = shrunk.is_some();
+        match shrunk {
+            Some(c) => {
+                if unittest_header && out.last().is_some_and(|l| is_unittest_banner(l.trim())) {
+                    out.pop();
+                }
+                out.extend(c);
+            }
+            None => out.extend(block.iter().map(|l| (*l).to_string())),
+        }
+        changed |= compacted;
+        // A unittest banner that closed the block carries nothing the next header or `Ran N tests` does not.
+        i = end;
+        if unittest_header && compacted && i < lines.len() && is_unittest_banner(lines[i].trim()) {
+            i += 1;
+        }
+    }
+    if changed {
+        Cow::Owned(out.join("\n"))
+    } else {
+        Cow::Borrowed(clean)
+    }
+}
+
 fn filter_test_runner_with_exit(raw: &str, exit_code: Option<i32>) -> String {
     if raw.len() <= TEST_RUNNER_PASSTHROUGH_BYTES {
         return raw.to_string();
     }
-    let clean = normalize_terminal_output(raw);
+    let normalized = normalize_terminal_output(raw);
+    let clean = compact_python_failures(&normalized);
     let mut kept = Vec::new();
     let mut saw_passing = false;
     let mut passing_total = 0usize;
@@ -4649,7 +4856,7 @@ fn filter_test_runner_with_exit(raw: &str, exit_code: Option<i32>) -> String {
     let failed = exit_code.is_some_and(|code| code != 0);
     if kept.is_empty() && failed {
         return if non_noise_all.is_empty() {
-            cap_output(clean)
+            cap_output(clean.into_owned())
         } else {
             cap_output(non_noise_all.join("\n"))
         };
@@ -9398,7 +9605,7 @@ PASS
                 "test_norm_{i} (test_normalizer.TestNormalizer.test_norm_{i}) ... ok\n"
             ));
         }
-        for f in 0..3 {
+        for f in 0..20 {
             raw.push_str(&format!(
                 "ERROR: test_preexisting_{f} (test_normalizer.TestNormalizer.test_preexisting_{f})\n\
                  ----------------------------------------------------------------------\n\
@@ -9528,5 +9735,229 @@ PASS
                 None
             );
         }
+    }
+}
+
+#[cfg(test)]
+mod test_python_tracebacks {
+    use super::*;
+
+    /// `python -m unittest discover -s tests -v` with 3 failures, shaped like the LEAN-38 H2 run (#610).
+    fn unittest_three_failures() -> String {
+        let mut raw = String::from(
+            "Discovering tests under tests/ with python -m unittest discover 
+",
+        );
+        for i in 0..21 {
+            raw.push_str(&format!(
+                "test_case_{i} (tests.test_limit_guard.TestLimitGuard.test_case_{i}) ... ok\n"
+            ));
+        }
+        raw.push_str(
+            "test_cross_file_limit (tests.test_limit_guard.TestLimitGuard.test_cross_file_limit) ... FAIL\n\
+             test_missing_key (tests.test_limit_guard.TestLimitGuard.test_missing_key) ... ERROR\n\
+             test_prose_fix (tests.test_prose.TestProse.test_prose_fix) ... FAIL\n\
+             \n\
+             ======================================================================\n\
+             ERROR: test_missing_key (tests.test_limit_guard.TestLimitGuard.test_missing_key)\n\
+             ----------------------------------------------------------------------\n\
+             Traceback (most recent call last):\n\
+             \x20\x20File \"C:\\work\\proj\\tests\\test_limit_guard.py\", line 58, in test_missing_key\n\
+             \x20\x20\x20\x20result = guard.check_all(self.payload, limits=self.limits)\n\
+             \x20\x20\x20\x20\x20\x20\x20\x20\x20\x20\x20\x20\x20^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^\n\
+             \x20\x20File \"C:\\work\\proj\\app\\guard.py\", line 112, in check_all\n\
+             \x20\x20\x20\x20return [self._check_one(item, limits) for item in payload[\"items\"]]\n\
+             \x20\x20\x20\x20\x20\x20\x20\x20\x20\x20\x20\x20\x20\x20\x20\x20\x20\x20\x20\x20\x20\x20\x20\x20\x20\x20\x20\x20\x20\x20\x20\x20\x20\x20\x20\x20\x20\x20\x20\x20\x20\x20\x20\x20\x20\x20\x20\x20\x20\x20\x20\x20\x20~~~~~~~^^^^^^^^^\n\
+             \x20\x20File \"C:\\work\\proj\\app\\guard.py\", line 112, in <listcomp>\n\
+             \x20\x20\x20\x20return [self._check_one(item, limits) for item in payload[\"items\"]]\n\
+             \x20\x20\x20\x20\x20\x20\x20\x20\x20\x20\x20\x20^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^\n\
+             \x20\x20File \"C:\\work\\proj\\app\\guard.py\", line 87, in _check_one\n\
+             \x20\x20\x20\x20limit = limits[item.kind][item.scope]\n\
+             \x20\x20\x20\x20\x20\x20\x20\x20\x20\x20\x20\x20~~~~~~~~~~~~~~~~^^^^^^^^^^^^^\n\
+             KeyError: 'workspace'\n\
+             \n\
+             ======================================================================\n\
+             FAIL: test_cross_file_limit (tests.test_limit_guard.TestLimitGuard.test_cross_file_limit)\n\
+             ----------------------------------------------------------------------\n\
+             Traceback (most recent call last):\n\
+             \x20\x20File \"C:\\work\\proj\\tests\\test_limit_guard.py\", line 41, in test_cross_file_limit\n\
+             \x20\x20\x20\x20self.assertEqual(guard.remaining(\"a.py\", \"b.py\"), 3)\n\
+             AssertionError: 5 != 3\n\
+             \n\
+             ======================================================================\n\
+             FAIL: test_prose_fix (tests.test_prose.TestProse.test_prose_fix)\n\
+             ----------------------------------------------------------------------\n\
+             Traceback (most recent call last):\n\
+             \x20\x20File \"C:\\work\\proj\\tests\\test_prose.py\", line 23, in test_prose_fix\n\
+             \x20\x20\x20\x20self.assertIn(\"durable\", render_summary(self.notes))\n\
+             AssertionError: 'durable' not found in 'Notes: 4 items kept, 0 pinned'\n\
+             \n\
+             ----------------------------------------------------------------------\n\
+             Ran 24 tests in 0.031s\n\
+             \n\
+             FAILED (failures=2, errors=1)\n",
+        );
+        raw
+    }
+
+    #[test]
+    fn unittest_three_failures_shrink_by_70_percent_and_keep_every_name_and_message() {
+        let raw = unittest_three_failures();
+        assert_eq!(raw.len(), 3855, "fixture must match the LEAN-38 size");
+        let out = filter_output_for_exit(CommandFamily::TestRunner, None, &raw, 1);
+        assert!(
+            out.len() * 100 <= raw.len() * 30,
+            "expected >=70% reduction, got {} -> {}B:\n{out}",
+            raw.len(),
+            out.len()
+        );
+        for must in [
+            "ERROR: test_missing_key (tests.test_limit_guard.TestLimitGuard.test_missing_key)",
+            "FAIL: test_cross_file_limit (tests.test_limit_guard.TestLimitGuard.test_cross_file_limit)",
+            "FAIL: test_prose_fix (tests.test_prose.TestProse.test_prose_fix)",
+            "KeyError: 'workspace'",
+            "AssertionError: 5 != 3",
+            "AssertionError: 'durable' not found in 'Notes: 4 items kept, 0 pinned'",
+            "guard.py:87 in _check_one",
+            "test_limit_guard.py:41",
+            "test_prose.py:23",
+            "Ran 24 tests in 0.031s",
+            "FAILED (failures=2, errors=1)",
+        ] {
+            assert!(out.contains(must), "missing {must:?}:\n{out}");
+        }
+        for gone in [
+            "=====",
+            "-----",
+            "Traceback (most recent call last)",
+            "^^^^",
+        ] {
+            assert!(!out.contains(gone), "kept {gone:?}:\n{out}");
+        }
+    }
+
+    #[test]
+    fn unittest_keeps_project_frame_and_library_frame_but_not_the_rest() {
+        let raw = "======================================================================\n\
+             ERROR: test_a (tests.test_a.A.test_a)\n\
+             ----------------------------------------------------------------------\n\
+             Traceback (most recent call last):\n\
+             \x20\x20File \"/srv/app/tests/test_a.py\", line 9, in test_a\n\
+             \x20\x20\x20\x20run()\n\
+             \x20\x20File \"/srv/app/app/core.py\", line 4, in run\n\
+             \x20\x20\x20\x20fetch()\n\
+             \x20\x20File \"/usr/lib/python3.12/site-packages/requests/api.py\", line 59, in get\n\
+             \x20\x20\x20\x20raise Boom\n\
+             ValueError: bad url\n\
+             \n\
+             ----------------------------------------------------------------------\n\
+             Ran 1 test in 0.001s\n";
+        let out = compact_python_failures(raw);
+        assert_eq!(
+            out,
+            "ERROR: test_a (tests.test_a.A.test_a)\n  /srv/app/app/core.py:4 in run\n  \
+             /usr/lib/python3.12/site-packages/requests/api.py:59 in get\nValueError: bad url\n\
+             Ran 1 test in 0.001s"
+        );
+    }
+
+    #[test]
+    fn unittest_chained_or_traceback_less_blocks_stay_verbatim() {
+        let chained = "ERROR: test_a (t.A.test_a)\n\
+             ----------------------------------------------------------------------\n\
+             Traceback (most recent call last):\n  File \"a.py\", line 1, in f\n    x\nKeyError: 'k'\n\n\
+             During handling of the above exception, another exception occurred:\n\n\
+             Traceback (most recent call last):\n  File \"a.py\", line 3, in f\n    y\nValueError: v\n\n\
+             ----------------------------------------------------------------------\nRan 1 test in 0.1s\n";
+        assert_eq!(compact_python_failures(chained), chained);
+        let bare = "FAIL: test_b (t.A.test_b)\n\
+             ----------------------------------------------------------------------\n\
+             AssertionError: odd shape\n\n\
+             ----------------------------------------------------------------------\nRan 1 test in 0.1s\n";
+        assert_eq!(compact_python_failures(bare), bare);
+    }
+
+    #[test]
+    fn pytest_tracebacks_shrink_to_id_location_and_e_lines() {
+        let mut raw = String::from(
+            "============================= test session starts =============================\n\
+             platform linux -- Python 3.12.1, pytest-8.0.0\ncollected 3 items\n\n\
+             tests/test_a.py .F.                                                      [100%]\n\n\
+             =================================== FAILURES ===================================\n\
+             ______________________________ test_total_mismatch _____________________________\n\n\
+             \x20\x20\x20\x20def test_total_mismatch():\n\
+             \x20\x20\x20\x20\x20\x20\x20\x20order = make_order(items=3)\n\
+             >       assert order.total() == 30\n\
+             E       assert 25 == 30\n\
+             E        +  where 25 = <bound method Order.total of <Order 3>>()\n\
+             E        +    where <bound method Order.total of <Order 3>> = <Order 3>.total\n\n\
+             tests/test_a.py:14: AssertionError\n\
+             ----------------------------- Captured stdout call -----------------------------\n",
+        );
+        for i in 0..12 {
+            raw.push_str(&format!("debug line {i} with some captured output text\n"));
+        }
+        raw.push_str(
+            "_______________________________ test_lookup_error ______________________________\n\n\
+             >       return cache[key]\n\
+             E       KeyError: 'missing'\n\n\
+             src/cache.py:31: KeyError\n\
+             =========================== short test summary info ============================\n\
+             FAILED tests/test_a.py::test_total_mismatch - assert 25 == 30\n\
+             FAILED tests/test_a.py::test_lookup_error - KeyError: 'missing'\n\
+             ========================= 2 failed, 1 passed in 0.12s ==========================\n",
+        );
+        let out = filter_output_for_exit(CommandFamily::TestRunner, None, &raw, 1);
+        for must in [
+            "test_total_mismatch",
+            "tests/test_a.py:14: AssertionError",
+            "E       assert 25 == 30",
+            "test_lookup_error",
+            "src/cache.py:31: KeyError",
+            "E       KeyError: 'missing'",
+            "FAILED tests/test_a.py::test_lookup_error - KeyError: 'missing'",
+            "2 failed, 1 passed in 0.12s",
+        ] {
+            assert!(out.contains(must), "missing {must:?}:\n{out}");
+        }
+        for gone in ["debug line 3", "make_order", "Captured stdout"] {
+            assert!(!out.contains(gone), "kept {gone:?}:\n{out}");
+        }
+        assert!(
+            out.len() * 100 <= raw.len() * 50,
+            "{} -> {}",
+            raw.len(),
+            out.len()
+        );
+    }
+
+    /// Other runners reach the filter untouched by the Python pass: it must not change their text at all.
+    #[test]
+    fn non_python_runners_are_not_compacted() {
+        let cargo = "running 2 tests\ntest a ... ok\ntest b ... FAILED\n\nfailures:\n\n---- b stdout ----\n\
+             thread 'b' panicked at src/lib.rs:9:5:\nassertion `left == right` failed\n  left: 1\n right: 2\n\n\
+             failures:\n    b\n\ntest result: FAILED. 1 passed; 1 failed; 0 ignored;\n";
+        let jest = "FAIL src/grid.test.js\n  ● groups by language\n\n    expect(received).toBe(expected)\n\n\
+             Expected: 2\nReceived: 1\n\n      at Object.<anonymous> (src/grid.test.js:12:20)\n\n\
+             Tests:       1 failed, 1 passed, 2 total\n";
+        let node = "✖ src\\grid.test.js (41.6ms)\n✔ groups by language (4.8ms)\nℹ tests 2\nℹ pass 1\nℹ fail 1\n";
+        for raw in [cargo, jest, node] {
+            assert!(
+                matches!(compact_python_failures(raw), Cow::Borrowed(_)),
+                "{raw}"
+            );
+        }
+        let out = filter_test_runner(jest);
+        assert!(
+            out.contains("FAIL src/grid.test.js") && out.contains("Tests:       1 failed"),
+            "{out}"
+        );
+    }
+
+    #[test]
+    fn small_python_failure_output_passes_through_unchanged() {
+        let raw = "FAIL: test_a (t.A.test_a)\nTraceback (most recent call last):\n  File \"a.py\", line 1, in f\nAssertionError\n";
+        assert!(raw.len() <= TEST_RUNNER_PASSTHROUGH_BYTES);
+        assert_eq!(filter_test_runner(raw), raw);
     }
 }
