@@ -83,10 +83,10 @@ pub fn enabled() -> bool {
 fn read_switch() -> bool {
     switch_from(
         std::env::var("FOOTNOTE_METRICS").ok().as_deref(),
-        crate::config::policy(),
+        crate::config::policy_arc(),
         || {
             crate::state::state_dir()
-                .and_then(|state| crate::config::product_settings(&state, "memory"))
+                .and_then(|state| crate::config::product_settings_arc(&state, "memory"))
                 .is_ok_and(|v| v["metrics"].as_bool().unwrap_or(false))
         },
     )
@@ -96,13 +96,14 @@ fn read_switch() -> bool {
 /// then the user's settings. A policy that cannot be read counts as off, so a broken policy never unlocks anything.
 fn switch_from(
     env: Option<&str>,
-    policy: anyhow::Result<serde_json::Map<String, Value>>,
+    policy: anyhow::Result<impl std::borrow::Borrow<serde_json::Map<String, Value>>>,
     user: impl FnOnce() -> bool,
 ) -> bool {
     let policy = match policy {
         Ok(p) => p,
         Err(_) => return false,
     };
+    let policy: &serde_json::Map<String, Value> = std::borrow::Borrow::borrow(&policy);
     if let Some(locked) = policy.get("memory.metrics") {
         return locked["value"].as_bool().unwrap_or(false);
     }
@@ -594,7 +595,7 @@ mod tests {
     fn an_unreadable_policy_never_unlocks_metrics() {
         assert!(!switch_from(
             Some("1"),
-            Err(anyhow::anyhow!("broken")),
+            Err::<serde_json::Map<String, Value>, _>(anyhow::anyhow!("broken")),
             || true
         ));
     }
