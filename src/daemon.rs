@@ -560,14 +560,15 @@ pub(crate) fn call_over_rw<R: BufRead, W: Write>(
         .context("missing daemon reply")?
 }
 
-/// Start the resident daemon for `db` unless `memory.resident` is off or no models are configured. `Ok(false)`: nothing
-/// was started.
-fn start_resident_daemon(db: &Path) -> Result<bool> {
+/// Start the resident daemon for `db` unless `memory.resident` is off, or no models are configured and the build has no
+/// `code` pool to serve. `model_free` is true only for the first start of a session: a relay whose daemon just stopped
+/// keeps serving in-process rather than respawning a model-free one. `Ok(false)`: nothing was started.
+fn start_resident_daemon(db: &Path, model_free: bool) -> Result<bool> {
     #[cfg(feature = "memory")]
-    return crate::hook::start_resident_daemon(db);
+    return crate::hook::start_resident_daemon(db, model_free);
     #[cfg(not(feature = "memory"))]
     {
-        let _ = db;
+        let _ = (db, model_free);
         Ok(false)
     }
 }
@@ -612,7 +613,7 @@ pub fn proxy(shared: &Shared) -> Result<()> {
     let db = &shared.db;
     match connect_or_start(
         || connect(db),
-        || start_resident_daemon(db),
+        || start_resident_daemon(db, true),
         START_WAIT,
         START_POLL,
     ) {
@@ -654,7 +655,7 @@ fn proxy_over_stream(stream: Stream, shared: &Shared) -> Result<()> {
             .then(|| {
                 connect_or_start(
                     || connect(db),
-                    || start_resident_daemon(db),
+                    || start_resident_daemon(db, false),
                     START_WAIT,
                     START_POLL,
                 )

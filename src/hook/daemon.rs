@@ -192,15 +192,21 @@ fn log_spawn_failure(e: &anyhow::Error) {
     }
 }
 
+/// Whether settings call for a resident daemon: models to keep warm, or (`code` feature) the code-graph pool.
+fn resident_daemon_wanted(s: &Settings, model_free: bool) -> bool {
+    s.resident && ((model_free && cfg!(feature = "code")) || !s.models.is_empty())
+}
+
 /// Start the resident daemon for `db` on behalf of an MCP front-end that found none (#391), under the condition the hook
-/// uses: `memory.resident` on and models configured (with none there is nothing to keep warm). `Ok(false)`: nothing was
-/// started.
-pub(crate) fn start_resident_daemon(db: &Path) -> Result<bool> {
+/// uses: `memory.resident` on and either models configured or, with the `code` feature, none (the daemon still pools the
+/// code graph for #597). Without the `code` feature and without models there is nothing to keep warm. `Ok(false)`:
+/// nothing was started.
+pub(crate) fn start_resident_daemon(db: &Path, model_free: bool) -> Result<bool> {
     if cfg!(test) {
         return Ok(false); // the test harness is not the footnote binary
     }
     let s = Settings::load(&crate::state::state_dir()?).context("settings")?;
-    if !(s.resident && !s.models.is_empty()) {
+    if !resident_daemon_wanted(&s, model_free) {
         return Ok(false);
     }
     spawn_resident_daemon(&s, db)?;
@@ -573,4 +579,27 @@ pub(super) fn follow_up_hits(
         matches[..=index].rotate_right(1);
     }
     (!matches.is_empty()).then_some(matches)
+}
+
+#[cfg(test)]
+mod resident_wanted_tests {
+    use super::*;
+
+    #[test]
+    fn model_free_install_wants_a_daemon_only_for_the_code_pool() {
+        let mut s = Settings::default();
+        s.models.clear();
+        s.resident = true;
+        assert_eq!(resident_daemon_wanted(&s, true), cfg!(feature = "code"));
+        assert!(
+            !resident_daemon_wanted(&s, false),
+            "no respawn after a stop"
+        );
+        s.models = vec!["m".into()];
+        assert!(resident_daemon_wanted(&s, false));
+        s.resident = false;
+        assert!(!resident_daemon_wanted(&s, true));
+        s.models.clear();
+        assert!(!resident_daemon_wanted(&s, true));
+    }
 }

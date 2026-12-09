@@ -228,6 +228,9 @@ fn mcp_recall_with_all_searches_every_library_corpus() {
         .args(["index", "--root", r, "--allow", r])
         .assert()
         .success();
+    // In-process MCP: `resident: false` keeps `mcp` from starting a daemon in this temp state dir.
+    fs::create_dir_all(&state).unwrap();
+    fs::write(state.join("memory.json"), r#"{"resident": false}"#).unwrap();
     let input = concat!(
         r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2024-11-05","capabilities":{},"clientInfo":{"name":"t","version":"1"}}}"#,
         "\n",
@@ -297,6 +300,9 @@ fn the_library_answers_with_the_best_hits_of_all_its_corpora_at_most_limit() {
     assert_eq!(library["results"].as_array().unwrap().len(), 2, "{v}");
     assert!(library["results"][0]["source"].is_string(), "{v}");
 
+    // In-process MCP: `resident: false` keeps `mcp` from starting a daemon in this temp state dir.
+    fs::create_dir_all(&state).unwrap();
+    fs::write(state.join("memory.json"), r#"{"resident": false}"#).unwrap();
     let ask = |verbose: bool| -> String {
         let input = format!(
             "{}\n{}\n",

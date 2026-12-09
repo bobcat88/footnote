@@ -984,7 +984,7 @@ fn product_of(db: &Path, name: &str) -> &'static str {
 
 fn switched_on_in(state: Option<&Path>, product: &str) -> bool {
     state
-        .and_then(|s| footnote_core::config::product_settings(s, product).ok())
+        .and_then(|s| footnote_core::config::product_settings_arc(s, product).ok())
         .is_none_or(|v| v["enabled"].as_bool().unwrap_or(true))
 }
 
@@ -998,7 +998,7 @@ fn switched_on(product: &str) -> bool {
 #[cfg(all(feature = "memory", feature = "library"))]
 fn skill_rewrite_on() -> bool {
     crate::state::state_dir()
-        .and_then(|state| footnote_core::config::product_settings(&state, "memory"))
+        .and_then(|state| footnote_core::config::product_settings_arc(&state, "memory"))
         .is_ok_and(|v| v["skill_rewrite"] == true)
 }
 
@@ -1015,7 +1015,7 @@ fn cached_tool_definitions() -> &'static [Value] {
 
 fn tools_list(db: &Path, state: Option<&Path>) -> Value {
     let mem_settings =
-        state.and_then(|s| footnote_core::config::product_settings(s, "memory").ok());
+        state.and_then(|s| footnote_core::config::product_settings_arc(s, "memory").ok());
     let mem_on = mem_settings
         .as_ref()
         .is_none_or(|v| v["enabled"].as_bool().unwrap_or(true));
@@ -3201,7 +3201,7 @@ fn log_mcp_activity(
     if !is_state_db {
         return;
     }
-    let on = footnote_core::config::product_settings(&state, "memory")
+    let on = footnote_core::config::product_settings_arc(&state, "memory")
         .map_or(true, |v| v["activity"].as_bool().unwrap_or(true));
     if !on {
         return;

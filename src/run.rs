@@ -557,6 +557,13 @@ fn argv_is_read_only(argv: &[&str]) -> bool {
             )
         }
         "git" => git_is_read_only(rest),
+        "pytest" | "py.test" | "mypy" | "flake8" => check_args_are_read_only(rest),
+        "ruff" => rest.first() == Some(&"check") && check_args_are_read_only(&rest[1..]),
+        "cargo" => {
+            matches!(rest.first().copied(), Some("test" | "clippy" | "check"))
+                && check_args_are_read_only(&rest[1..])
+        }
+        "python" | "python3" | "py" => python_check_is_read_only(rest),
         "env" => rest
             .iter()
             .all(|a| matches!(*a, "-0" | "--null" | "--help" | "-h" | "--version")),
@@ -585,6 +592,56 @@ fn argv_is_read_only(argv: &[&str]) -> bool {
         | "get-childitem" | "get-content" | "get-item" | "get-itemproperty" | "get-filehash"
         | "test-path" | "select-object" | "select-string" | "measure-object" | "format-table"
         | "format-list" | "out-string" => true,
+        _ => false,
+    }
+}
+
+/// Test and lint runs (#612) leave tracked sources alone unless a flag asks them to fix, write or emit a report file.
+// shortcut: best-effort flag denylist, so plugin flags (`pytest --snapshot-update`) and tests or `build.rs` that rewrite
+// tracked files still run without the pre-check sync until the next sync; upgrade to a sandbox if that matters.
+#[cfg(all(feature = "memory", feature = "code"))]
+fn check_args_are_read_only(args: &[&str]) -> bool {
+    !args.iter().any(|a| {
+        matches!(
+            *a,
+            "-i" | "-o"
+                | "--fix"
+                | "--fix-only"
+                | "--unsafe-fixes"
+                | "--add-noqa"
+                | "--write"
+                | "--in-place"
+                | "--watch"
+                | "-w"
+                | "--cache-clear"
+        ) || [
+            "--fix",
+            "--output",
+            "--junit",
+            "--html",
+            "--xml",
+            "--cov-report",
+            "--report",
+            "--write",
+            "--in-place",
+        ]
+        .iter()
+        .any(|p| a.starts_with(p))
+    })
+}
+
+/// `python -m unittest|pytest|mypy|flake8|ruff check ...` and `python tools/lint_check.py ...`.
+#[cfg(all(feature = "memory", feature = "code"))]
+fn python_check_is_read_only(rest: &[&str]) -> bool {
+    match rest {
+        ["-m", "unittest" | "pytest" | "mypy" | "flake8", tail @ ..] => {
+            check_args_are_read_only(tail)
+        }
+        ["-m", "ruff", "check", tail @ ..] => check_args_are_read_only(tail),
+        [script, tail @ ..] if !script.starts_with('-') => {
+            Path::new(script).file_name().and_then(|n| n.to_str()) == Some("lint_check.py")
+                && check_args_are_read_only(tail)
+        }
         _ => false,
     }
 }
@@ -7511,7 +7568,9 @@ fn outline_instead(event: &Value, agent: &str) -> Option<String> {
         return None;
     }
     let meta = fs::metadata(&file).ok().filter(fs::Metadata::is_file)?;
-    if meta.len() > AGY_REREAD_MAX_BYTES {
+    // Every eligible shape needs at least `OUTLINE_LINES` newlines, so a file with fewer bytes than that cannot qualify:
+    // skip the whole-file read on small files (#612).
+    if meta.len() > AGY_REREAD_MAX_BYTES || meta.len() < OUTLINE_LINES as u64 {
         return None;
     }
     let lines = fs::read(&file)
@@ -7681,6 +7740,46 @@ fn log_hook_decision(
 
 #[cfg(test)]
 mod tests {
+    #[cfg(all(feature = "memory", feature = "code"))]
+    #[test]
+    fn read_only_test_and_lint_runs_skip_code_sync_but_fixers_do_not() {
+        for ok in [
+            "python -m unittest discover tests",
+            "pytest -q",
+            "ruff check src",
+            "mypy src",
+            "flake8 .",
+            "cargo test",
+            "cargo clippy --all-targets",
+            "cargo check --workspace",
+            "python tools/lint_check.py",
+        ] {
+            assert!(is_read_only_shell_command(ok), "{ok}");
+        }
+        for bad in [
+            "cargo fmt",
+            "ruff format .",
+            "ruff check --fix .",
+            "cargo clippy --fix --allow-dirty",
+            "pytest > log.txt",
+            "python tools/lint_check.py --fix",
+            "python -m pip install x",
+            "cargo test; cargo fmt",
+        ] {
+            assert!(!is_read_only_shell_command(bad), "{bad}");
+        }
+    }
+
+    #[cfg(feature = "code")]
+    #[test]
+    fn small_whole_file_read_skips_outline_without_reading_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let f = dir.path().join("tiny.rs");
+        std::fs::write(&f, "fn a() {}\n").unwrap();
+        let event = json!({"tool_name": "Read", "tool_input": {"file_path": f}});
+        assert!(outline_instead(&event, "claude-code").is_none());
+    }
+
     use super::*;
 
     /// #540: the estimate and the final footer come from one formatter, so a stored footer with the placeholder

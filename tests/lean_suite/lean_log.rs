@@ -39,6 +39,9 @@ fn each_agent_search_records_its_saving_and_usage_sums_it() {
         .args(["index", "--root", r, "--allow", r])
         .assert()
         .success();
+    // In-process MCP: `resident: false` keeps `mcp` from starting a daemon in this temp state dir.
+    fs::create_dir_all(&state).unwrap();
+    fs::write(state.join("memory.json"), r#"{"resident": false}"#).unwrap();
     let search = || {
         let call = serde_json::json!({"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"footnote_recall","arguments":{"query":"checkpoint"}}});
         footnote()

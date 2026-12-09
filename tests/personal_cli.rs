@@ -280,7 +280,9 @@ fn memory_works_end_to_end_on_an_encrypted_store() {
     let status = json(footnote().arg("status").output().unwrap());
     assert_eq!(status["products"]["memory"]["encrypted"], true, "{status}");
 
-    // An agent through MCP (in-process: no daemon in this state folder).
+    // An agent through MCP, in-process: `resident: false` keeps `mcp` from starting a daemon in this state folder.
+    std::fs::create_dir_all(&state).unwrap();
+    std::fs::write(state.join("memory.json"), r#"{"resident": false}"#).unwrap();
     let call = serde_json::json!({"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"footnote_recall","arguments":{"query":"heron"}}});
     let mcp = footnote()
         .arg("--db")

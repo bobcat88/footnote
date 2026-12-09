@@ -2790,6 +2790,8 @@ fn footnote_route_mcp_roundtrip_and_shadow_log() {
     let db = fixture(&t);
     let state_dir = t.path().join("state");
     fs::create_dir_all(&state_dir).unwrap();
+    // In-process MCP: never leave a real 30-minute daemon behind a disposable state dir.
+    fs::write(state_dir.join("memory.json"), r#"{"resident": false}"#).unwrap();
     let reqs = [
         json!({"jsonrpc":"2.0","id":1,"method":"initialize","params":{"clientInfo":{"name":"claude-code","version":"1.0"}}}),
         json!({"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"footnote_route","arguments":{"task":"security audit of auth token","provider":"anthropic","used_model":"claude-sonnet-4-5"}}}),
