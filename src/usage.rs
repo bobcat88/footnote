@@ -1936,6 +1936,16 @@ pub fn gain(days: u16, attrib: bool, missed: bool) -> Result<Value> {
     }
     if missed {
         out["missed"] = missed_commands(&state, days, &first);
+        // No session was found: inside WSL, say when that is because the agent runs on Windows (#353).
+        if out["missed"]["files_scanned"] == 0 {
+            let warnings = crate::wsl::warnings();
+            if !warnings.is_empty() {
+                out["missed"]["wsl_note"] = json!(format!(
+                    "No agent sessions were found here. {}",
+                    warnings.join(" ")
+                ));
+            }
+        }
     }
     Ok(out)
 }

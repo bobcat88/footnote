@@ -1355,6 +1355,8 @@ pub fn lean(dry_run: bool, remove_rtk: bool) -> Result<Value> {
             "`footnote` is not on PATH yet (hooks fall back to the absolute binary path; run `footnote install --add-to-path` so bare `footnote` works in every shell)".into(),
         );
     }
+    // The hooks above never run for an agent that is the Windows program (#353).
+    warnings.extend(crate::wsl::warnings());
 
     Ok(json!({
         "dry_run": dry_run,
