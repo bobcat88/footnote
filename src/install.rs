@@ -863,6 +863,9 @@ fn agy_memory_covers_lean_tools(root: &serde_json::Map<String, Value>) -> bool {
     covers_run && covers_edit
 }
 
+/// The read and search matcher stays registered even though small reads pass through: the same hook run is the only
+/// writer of the Antigravity duplicate-read cache and the large-file outline gate (#612). The spawn is cut by keeping a
+/// memory-covered install to one read/search group, never by dropping the tools.
 fn agy_lean_desired(command: &str, memory_covers_cmd_and_edit: bool) -> Value {
     if memory_covers_cmd_and_edit {
         let read_grep_matcher =
@@ -3923,6 +3926,23 @@ trust = true
         .unwrap();
         let expected = "# Footnote agent memory (footnote install --memory)\n- insert:\n    - id: footnote-memory-hooks\n      name: \"@deepseek-ai/dsh-hooks-claude-code\"\n      config:\n        configPath: \"C:/Users/jo/.dsh/footnote-memory-hooks.json\"\n    - id: footnote-memory-mcp\n      name: \"@deepseek-ai/dsh-mcp-client\"\n      config:\n        transport: stdio\n        serverName: footnote-memory\n        command: \"C:/Program Files/Footnote/footnote.exe\"\n        args: [\"--db\", \"D:/state/memory.db\", \"mcp\"]\n        env: {}\n        cwd: \"C:/Users/jo\"\n        toolCallTimeoutMs: 60000\n        closeTimeoutMs: 5000\n        expandTemplates: false\n        failOnStartupError: false\n";
         assert_eq!(block, expected);
+    }
+
+    #[test]
+    fn agy_lean_read_and_search_hooks_stay_registered_in_one_group_each() {
+        for covered in [true, false] {
+            let desired = super::agy_lean_desired("footnote hook lean", covered);
+            let pre = desired["PreToolUse"].as_array().unwrap();
+            let read_groups: Vec<&str> = pre
+                .iter()
+                .filter_map(|g| g["matcher"].as_str())
+                .filter(|m| m.split('|').any(|t| t == "read_file"))
+                .collect();
+            assert_eq!(read_groups.len(), 1, "{desired}");
+            for tool in ["read_file", "view_file", "grep_search"] {
+                assert!(read_groups[0].split('|').any(|t| t == tool), "{tool}");
+            }
+        }
     }
 
     #[cfg(feature = "memory")]

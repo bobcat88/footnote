@@ -1420,7 +1420,7 @@ fn code_sync_after_tool_spawns_for_mutating_shell_and_debounces_bursts() {
     let base_spawns = spawn_count;
     for offset in 0..5 {
         fs::write(&clean_marker, b"{\"at_ms\":1}").unwrap();
-        let ev = shell_ev("cargo test -q");
+        let ev = shell_ev("cargo build -q");
         let outcome = super::post_tool::code_sync_after_tool_with(
             &state,
             &Event::normalize(&ev),
@@ -1493,6 +1493,20 @@ fn is_read_only_shell_command_fails_closed_on_mutations_and_bypasses() {
         "git config list",
         "sort input.txt | uniq -c",
         "uniq -f 1 input.txt",
+        // Test and lint runs leave sources alone (#612).
+        "python -m unittest discover -s tests",
+        "python3 -m pytest tests/test_a.py -q",
+        "pytest -x tests",
+        "ruff check src",
+        "ruff check . 2>&1 | head -20",
+        "mypy src",
+        "python -m mypy src",
+        "flake8 src",
+        "cargo test -p footnote",
+        "cargo clippy --workspace",
+        "cargo check",
+        "python tools/lint_check.py",
+        "footnote run -- cargo test",
     ];
     for cmd in allowed {
         assert!(
@@ -1574,8 +1588,23 @@ fn is_read_only_shell_command_fails_closed_on_mutations_and_bypasses() {
         "echo $(whoami)",
         "rg -n foo 2>err.txt",
         "cat 0<file.txt",
-        "footnote run -- cargo test",
+        "footnote run -- cargo fmt",
         "footnote code-index",
+        // Formatters, fixers and redirects still sync the graph (#612).
+        "cargo fmt",
+        "ruff format src",
+        "ruff check --fix src",
+        "ruff check --fix-only src",
+        "ruff check --add-noqa src",
+        "cargo clippy --fix",
+        "cargo build",
+        "pytest --junitxml=out.xml",
+        "pytest > out.txt",
+        "python -m pytest -o cache_dir=x",
+        "python -m black src",
+        "python mutate.py",
+        "python tools/lint_check.py --fix",
+        "sed -i s/a/b/ f.txt",
         "footnote remember",
     ];
     for cmd in rejected {
@@ -1618,7 +1647,7 @@ fn is_read_only_shell_command_fails_closed_on_mutations_and_bypasses() {
         "session_id": "s-fail",
         "cwd": repo.to_string_lossy(),
         "tool_name": "Bash",
-        "tool_input": { "command": "cargo test" },
+        "tool_input": { "command": "cargo build" },
     });
     assert_eq!(
         super::post_tool::code_sync_after_tool_with(

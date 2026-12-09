@@ -254,8 +254,8 @@ impl Default for Settings {
 }
 impl Settings {
     fn load(state: &Path) -> Result<Self> {
-        let s: Self =
-            serde_json::from_value(footnote_core::config::product_settings(state, "memory")?)?;
+        let merged = footnote_core::config::product_settings_arc(state, "memory")?;
+        let s: Self = serde::Deserialize::deserialize(&*merged)?;
         ensure!(
             (1..=20).contains(&s.recall_limit),
             "recall_limit must be between 1 and 20"

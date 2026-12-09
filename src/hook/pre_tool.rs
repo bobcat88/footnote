@@ -456,6 +456,28 @@ pub(super) fn extract_file_imports(path: &Path) -> Vec<(String, String)> {
     extract_file_imports_from_text(&ext, &String::from_utf8_lossy(&bytes))
 }
 
+/// Anchored memories for an edited file, in scope and not yet shown: the unfiltered count (for the skip reason) and the
+/// rows to show. Opens `memory.db` read-only, so it can run on its own thread.
+fn anchored_memories_for_edit(
+    db: &Path,
+    anchor: &str,
+    project: &str,
+    shown: &[i64],
+) -> Result<(usize, Vec<Value>)> {
+    let conn = crate::app::open(db, false)?;
+    let mut list = crate::memory::anchored_in_scope(
+        &conn,
+        std::slice::from_ref(&anchor.to_string()),
+        Some(project),
+        10,
+    )?;
+    list.retain(|m| is_non_personal_in_scope(m, project));
+    let raw_count = list.len();
+    list.retain(|m| m["id"].as_i64().is_some_and(|id| !shown.contains(&id)));
+    list.truncate(TOOL_MOMENT_LIMIT);
+    Ok((raw_count, list))
+}
+
 #[cfg(feature = "library")]
 pub(super) fn probe_jit_doc_hints_with_text(
     state: &Path,
@@ -1129,23 +1151,17 @@ pub(super) fn handle_pre_tool_use(
             }
             return Ok(lean_out);
         }
-        let mut raw_count = 0usize;
-        let mut memories: Vec<Value> = if db.is_file() {
-            let conn = crate::app::open(&db, false)?;
-            let mut list = crate::memory::anchored_in_scope(
-                &conn,
-                std::slice::from_ref(&anchor),
-                Some(&project),
-                10,
-            )?;
-            list.retain(|m| is_non_personal_in_scope(m, &project));
-            raw_count = list.len();
-            list.retain(|m| m["id"].as_i64().is_some_and(|id| !st.shown.contains(&id)));
-            list.truncate(TOOL_MOMENT_LIMIT);
-            list
-        } else {
-            vec![]
-        };
+        // The anchored-memory read runs beside the daemon round trip and the doc-hint probe below instead of ahead of
+        // them: each was a serial wait on the edit's critical path (#612). Same rows, same `shown` filter.
+        let memory_job = db.is_file().then(|| {
+            let (db, anchor, project, shown) = (
+                db.clone(),
+                anchor.clone(),
+                project.clone(),
+                st.shown.clone(),
+            );
+            std::thread::spawn(move || anchored_memories_for_edit(&db, &anchor, &project, &shown))
+        });
         // The impact radius of the edited definitions replaces the file-level dependents line; a file with no
         // definition on the edited lines (or not in the graph, or changed since indexing) keeps that line (#417).
         // Prefer the warm daemon pool when a resident daemon is running, falling back to a single local reader (#592, #597).
@@ -1235,6 +1251,12 @@ pub(super) fn handle_pre_tool_use(
         #[cfg(not(feature = "library"))]
         let mut doc_hints: Vec<String> = vec![];
 
+        let (raw_count, mut memories) = match memory_job {
+            Some(job) => job
+                .join()
+                .map_err(|_| anyhow::anyhow!("anchored-memory read panicked"))??,
+            None => (0, vec![]),
+        };
         if memories.is_empty()
             && dependents_line.is_none()
             && doc_hints.is_empty()

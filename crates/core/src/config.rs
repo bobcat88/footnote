@@ -757,13 +757,17 @@ pub fn options(state: &Path) -> Result<Value> {
     Ok(json!({"options": out, "policy_file": policy_path()}))
 }
 
+/// One shared empty map for a missing user settings file, so `MERGED_CACHE` sees the same `Arc` on every call.
+static EMPTY_USER: std::sync::LazyLock<std::sync::Arc<Map<String, Value>>> =
+    std::sync::LazyLock::new(|| std::sync::Arc::new(Map::new()));
+
 fn read_user_arc(state: &Path, product: &str) -> Result<std::sync::Arc<Map<String, Value>>> {
     let path = settings_file(state, product);
     let stamp =
         file_stamp(&path).with_context(|| format!("inspect settings file {}", path.display()))?;
     if !stamp.exists {
         invalidate_user_cache(&path);
-        return Ok(std::sync::Arc::new(Map::new()));
+        return Ok(std::sync::Arc::clone(&EMPTY_USER));
     }
     // Same rule as `policy_at_arc`: the `no_links` walk runs on a cache miss only.
     if stamp.modified.is_some()
@@ -1304,6 +1308,20 @@ mod tests {
         assert!(!std::sync::Arc::ptr_eq(&a, &c));
         assert_eq!(c["every_turns"], 11);
         assert_eq!(a["every_turns"], 3, "old readers keep their snapshot");
+    }
+
+    #[test]
+    fn missing_user_settings_file_hits_the_merged_cache() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = dir.path();
+        assert!(!super::settings_file(state, "memory").exists());
+        let a = super::product_settings_arc(state, "memory").unwrap();
+        let b = super::product_settings_arc(state, "memory").unwrap();
+        assert!(std::sync::Arc::ptr_eq(&a, &b));
+        let u1 = super::read_user_arc(state, "memory").unwrap();
+        let u2 = super::read_user_arc(state, "memory").unwrap();
+        assert!(std::sync::Arc::ptr_eq(&u1, &u2));
+        assert!(u1.is_empty());
     }
 
     #[test]
