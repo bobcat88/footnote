@@ -27,6 +27,29 @@ fn bin() -> Command {
     Command::new(assert_cmd::cargo::cargo_bin!("footnote"))
 }
 
+/// Assert no resident daemon was spawned in `state`, killing any stray PID before failing so binaries are not locked.
+fn assert_no_daemon_spawned(state: &std::path::Path) {
+    let pid_file = state.join("daemon.pid");
+    if pid_file.is_file() {
+        if let Ok(pid) = fs::read_to_string(&pid_file) {
+            let pid = pid.trim();
+            if !pid.is_empty() {
+                let _ = if cfg!(windows) {
+                    std::process::Command::new("taskkill")
+                        .args(["/F", "/PID", pid])
+                        .status()
+                } else {
+                    std::process::Command::new("kill").arg(pid).status()
+                };
+            }
+        }
+        panic!(
+            "temp-state mcp test must not spawn a daemon ({})",
+            pid_file.display()
+        );
+    }
+}
+
 fn tmp() -> tempfile::TempDir {
     tempfile::tempdir_in(
         std::env::var("TMPDIR").unwrap_or_else(|_| std::env::temp_dir().to_string_lossy().into()),
@@ -60,6 +83,9 @@ fn an_agent_gets_working_tools_and_automatic_security_state() {
     let t = tmp();
     let db = fixture(&t);
     let state = t.path().join("state");
+    // In-process MCP: `resident: false` keeps `mcp` from starting a daemon in this temp state dir.
+    fs::create_dir_all(&state).unwrap();
+    fs::write(state.join("memory.json"), r#"{"resident": false}"#).unwrap();
 
     let input = format!(
         "{}\n{}\n",
@@ -100,6 +126,7 @@ fn an_agent_gets_working_tools_and_automatic_security_state() {
     let report: Value = serde_json::from_slice(&verified.stdout).unwrap();
     assert_eq!(report["entries"], 1);
     assert_eq!(report["mac"], "verified");
+    assert_no_daemon_spawned(&state);
 }
 
 #[test]
@@ -559,6 +586,9 @@ fn a_switched_off_product_leaves_the_agents_tools() {
     let corpus = fixture(&t);
     let memory = t.path().join("memory.db");
     let state = t.path().join("state");
+    // In-process MCP: `resident: false` keeps `mcp` from starting a daemon in this temp state dir.
+    fs::create_dir_all(&state).unwrap();
+    fs::write(state.join("memory.json"), r#"{"resident": false}"#).unwrap();
     let footnote = || {
         let mut c = bin();
         c.env("FOOTNOTE_STATE_DIR", &state);
@@ -607,6 +637,7 @@ fn a_switched_off_product_leaves_the_agents_tools() {
         .assert()
         .success();
     let on = session(&memory, std::slice::from_ref(&list));
+    assert_no_daemon_spawned(&state);
     assert!(
         names(&on[0]).contains(&"footnote_remember".to_string()),
         "{on:?}"
@@ -675,6 +706,7 @@ fn a_switched_off_product_leaves_the_agents_tools() {
     let status: Value =
         serde_json::from_slice(&footnote().arg("status").output().unwrap().stdout).unwrap();
     assert_eq!(status["products"]["library"]["enabled"], false, "{status}");
+    assert_no_daemon_spawned(&state);
 }
 
 /// The daemon runs the memory health check when it starts (#312): an expired handoff leaves recall although nothing was
