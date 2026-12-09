@@ -1213,38 +1213,36 @@ pub(super) fn render_lean_rules(level: &str) -> String {
 pub(super) fn render_lean_rules_for(level: &str, agy: bool) -> String {
     let header = match level {
         "off" => {
-            "Footnote Lean B (code rules only; prose level: off; off for docs, commits, PR/issue bodies, changelog entries, release notes, user-facing text):"
+            "Footnote Lean B (prose level: off; off for docs, commits, PR/issue bodies, changelog, user-facing text):"
         }
-        "lite" => "Footnote Lean B (prose level: lite; off for docs, commits, PR/issue bodies):",
-        "ultra" => "Footnote Lean B (prose level: ultra; off for docs, commits, PR/issue bodies):",
-        _ => "Footnote Lean B (prose level: full; off for docs, commits, PR/issue bodies):",
+        "lite" => "Footnote Lean B (prose level: lite):",
+        "ultra" => "Footnote Lean B (prose level: ultra):",
+        _ => "Footnote Lean B (prose level: full):",
     };
     let core = "\
 ## 1. Code ladder
-First rung that solves it: 1) Skip if unneeded; 2) Reuse repo code; 3) Stdlib; 4) Existing dep; 5) One-liner; 6) Minimum code.
-Batch >=2 regex/glob/git queries in 1 footnote_code(op=\"search\", target=[\"regex\",\"glob:pat\",\"git:status\",\"git:log -1 --pretty=%s\"]) (avoid shell rg/git); read <=4 known small files (<=250L) or explicit slices directly in parallel; use footnote_code(op=\"outline\"|\"read\", target=[...]) for large/unknown files, symbols, or impact.
-Limit comment: `shortcut: <the limit>, <when to upgrade>`. New public behavior gets one small test; narrow fixes add no test files unless asked. Run edited files' tests before full suite.
+First rung that works: skip; reuse repo code; stdlib; existing dep; one-liner; minimum code.
+Batch searches: footnote_code(op=\"search\", target=[\"regex\",\"glob:pat\",\"git:status\"]); no shell rg/git. Symbols/definitions across files: one footnote_code(op=\"read\", target=[...]); parallel read_file only for <=4 small files to edit.
+`shortcut: <the limit>, <when to upgrade>`. New public behavior: one small test; narrow fixes: none unless asked; run edited files' tests first.
 ## 2. Never cut
-Keep input validation, data-loss error handling, security, accessibility, tests/callers, and user asks.
+Keep input validation, data-loss error handling, security, accessibility, tests/callers, user asks.
 ## 3. Edits, not rewrites
-Edit changed lines only. No recap of tool output or diff. Run independent checks together with ; not && (-v for targeted tests), inspect workspace layout before naming paths, and stop once requested verification passes. End with skipped/unverified items and risk.";
+Edit changed lines only; no recap of tool output/diff. Verify with ; not && (-v targeted tests); stop once it passes. End with skipped items, risk.";
     let agy_note = if agy {
         "\nAntigravity: concise toolSummary on eager MCP calls; skip update_steps for <=3-step edits and never spend a solo turn on update_steps."
     } else {
         ""
     };
     if level == "off" {
-        return format!(
-            "{header}\n{core}{agy_note}\n## 5. Routing\nAfter planning, route mechanical bulk edits/formatting to a cheap model; keep design/debug/review."
-        );
+        return format!("{header}\n{core}{agy_note}\n## 5. Routing\nBulk edits: cheap model.");
     }
     let style = match level {
-        "lite" => "Drop filler, hedging, pleasantries; full sentences.",
+        "lite" => "Drop filler/hedging/pleasantries; full sentences.",
         "ultra" => "Answer first, 1-3 lines, abbreviations ok.",
         _ => "Short sentences, fragments ok, no recaps.",
     };
     // Keep exact heading + off-always marker for contract tests.
     format!(
-        "{header}\n{core}{agy_note}\n## 4. Prose levels\nActive ({level}): {style}\n**Off, always, at any level:** documentation, commit messages, PR and issue bodies, changelog entries, release notes, user-facing text, safety warnings.\n## 5. Routing\nAfter planning, route mechanical bulk edits/formatting to a cheap model; keep design/debug/review."
+        "{header}\n{core}{agy_note}\n## 4. Prose levels\nActive ({level}): {style}\n**Off, always, at any level:** docs, commits, PR/issue bodies, changelog, user-facing text, safety warnings.\n## 5. Routing\nBulk edits: cheap model."
     )
 }

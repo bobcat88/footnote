@@ -266,10 +266,12 @@ pub(super) fn format_workspace_capabilities(
 #[cfg(feature = "code")]
 fn collect_orientation_parts(main_root: &Path) -> Vec<String> {
     let mut parts = Vec::with_capacity(5);
-    if let Some(top) = top_level_entries(main_root) {
+    let tree = layout_depth2_entries(main_root);
+    // `top:` keeps only entries `tree:` does not already list (#613).
+    if let Some(top) = top_level_entries(main_root, tree.as_deref().unwrap_or_default()) {
         parts.push(format!("top: {top}"));
     }
-    if let Some(tree) = layout_depth2_entries(main_root) {
+    if let Some(tree) = tree {
         parts.push(format!("tree: {tree}"));
     }
     if let Some(layout) = runtime_layout_cue(main_root) {
@@ -455,7 +457,7 @@ pub(super) fn manifest_scripts(root: &Path) -> Option<String> {
 }
 
 #[cfg(feature = "code")]
-fn top_level_entries(root: &Path) -> Option<String> {
+pub(super) fn top_level_entries(root: &Path, tree: &str) -> Option<String> {
     let entries = std::fs::read_dir(root).ok()?;
     let mut names: Vec<String> = entries
         .flatten()
@@ -470,6 +472,12 @@ fn top_level_entries(root: &Path) -> Option<String> {
                 return None;
             }
             let is_dir = e.file_type().ok().is_some_and(|ft| ft.is_dir());
+            let covered = is_dir
+                && (tree.starts_with(&format!("{name}/("))
+                    || tree.contains(&format!(", {name}/(")));
+            if covered {
+                return None;
+            }
             Some(if is_dir { format!("{name}/") } else { name })
         })
         .collect();

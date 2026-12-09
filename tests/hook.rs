@@ -2797,7 +2797,7 @@ fn lean_b_rules_are_opt_in_and_cache_stable_at_session_start() {
         full_ctx.contains("Code ladder")
             && full_ctx.contains("Never cut")
             && full_ctx.contains("prose level: lite")
-            && full_ctx.contains("documentation, commit messages, PR and issue bodies"),
+            && full_ctx.contains("docs, commits, PR/issue bodies"),
         "{full_ctx}"
     );
     // Byte-identical across sessions (#242 cache stability).
