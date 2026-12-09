@@ -638,6 +638,28 @@ fn zip_entry_name(
         .unwrap_or_else(|_| format!("#{index}"))
 }
 
+/// Binary parts that no extractor reads: images, audio, video, OLE embeddings,
+/// printer settings. Everything else (XML, rels, `.bin` such as vbaProject) is
+/// still inflated and bounded during validation.
+fn is_unread_media(name: &str) -> bool {
+    const MEDIA_DIRS: [&str; 3] = ["media", "embeddings", "printerSettings"];
+    const MEDIA_EXTS: [&str; 17] = [
+        "png", "jpg", "jpeg", "gif", "bmp", "tif", "tiff", "emf", "wmf", "webp", "svg", "wav",
+        "mp3", "mp4", "m4a", "mov", "wdp",
+    ];
+    let mut parts = name.rsplit('/');
+    let file = parts.next().unwrap_or_default();
+    let in_media_dir = parts.any(|dir| MEDIA_DIRS.iter().any(|m| dir.eq_ignore_ascii_case(m)));
+    let media_ext = file
+        .rsplit_once('.')
+        .is_some_and(|(_, ext)| MEDIA_EXTS.iter().any(|m| ext.eq_ignore_ascii_case(m)));
+    // A `media/` directory only exempts non-XML parts: `.xml`/`.rels` stay checked.
+    let xml_like = file.rsplit_once('.').is_some_and(|(_, ext)| {
+        ext.eq_ignore_ascii_case("xml") || ext.eq_ignore_ascii_case("rels")
+    });
+    media_ext || (in_media_dir && !xml_like)
+}
+
 fn validate_zip_bounds(archive: &mut ZipArchive<Cursor<&[u8]>>, label: &str) -> Result<()> {
     let entry_count = archive.len();
     if entry_count > MAX_ZIP_ENTRIES {
@@ -663,8 +685,16 @@ fn validate_zip_bounds(archive: &mut ZipArchive<Cursor<&[u8]>>, label: &str) -> 
 
     // Pass 2: verify actual decompressed stream lengths via bounded sink copy so
     // forged ZIP headers cannot bypass the per-entry or cumulative limits.
+    // Embedded media is never opened by any extractor or by calamine, so it is
+    // not inflated (a forged header there cannot hurt); its declared size still
+    // counted in pass 1. Unnamed or unreadable names fail closed (inflated).
     let mut actual_total: u64 = 0;
     for i in 0..entry_count {
+        if let Some(Ok(name)) = archive.name_for_index(i)
+            && is_unread_media(&name)
+        {
+            continue;
+        }
         let entry = archive
             .by_index(i)
             .with_context(|| format!("reading {label} zip entry #{i}"))?;
@@ -2543,6 +2573,78 @@ mod tests {
             format!("{err:#}").contains("total decompressed size"),
             "{err:#}"
         );
+    }
+
+    fn forged_size_rejected(msg: &str) -> bool {
+        msg.contains("exceeded decompressed size limit")
+            || msg.contains("File is larger than its declared uncompressed size")
+    }
+
+    #[test]
+    fn unread_media_classification_is_narrow() {
+        for media in [
+            "word/media/image1.png",
+            "ppt/media/IMAGE2.JPEG",
+            "xl/media/blob",
+            "word/embeddings/oleObject1.bin",
+            "xl/printerSettings/printerSettings1.bin",
+            "ppt/slideMasters/thumb.emf",
+        ] {
+            assert!(is_unread_media(media), "{media}");
+        }
+        for read in [
+            "word/document.xml",
+            "ppt/slides/slide1.xml",
+            "ppt/slides/_rels/slide1.xml.rels",
+            "xl/vbaProject.bin",
+            "xl/worksheets/sheet1.xml",
+            "content.xml",
+            "word/media/forged.xml",
+            "word/media/_rels/x.rels",
+            "mediafile.bin",
+        ] {
+            assert!(!is_unread_media(read), "{read}");
+        }
+    }
+
+    #[test]
+    fn docx_forged_header_media_is_not_inflated_but_forged_xml_is_rejected() {
+        // 16 MB + 64 KB of spaces compresses to a few KB but would blow the per-entry cap.
+        let size = MAX_XML_BYTES as usize + 64_000;
+        let mut media = build_docx_with_extra_entries(&[("word/media/image1.png", size)]);
+        forge_zip_entry_uncompressed_size(&mut media, b"word/media/image1.png", 16);
+        let text = &extract_office(&media, "docx").unwrap().pages[0].text;
+        assert!(text.contains("ok"), "{text}");
+
+        let mut xml = build_docx_with_extra_entries(&[("word/pad.xml", size)]);
+        forge_zip_entry_uncompressed_size(&mut xml, b"word/pad.xml", 16);
+        let err = extract_office(&xml, "docx").unwrap_err();
+        assert!(forged_size_rejected(&format!("{err:#}")), "{err:#}");
+    }
+
+    #[test]
+    fn pptx_declared_oversized_media_is_still_rejected_by_pass_one() {
+        let bytes =
+            build_pptx_with_extra_entries(&[("ppt/media/image1.png", MAX_XML_BYTES as usize + 1)]);
+        let err = extract_office(&bytes, "pptx").unwrap_err();
+        assert!(format!("{err:#}").contains("size limit"), "{err:#}");
+    }
+
+    #[test]
+    fn ods_forged_header_xml_part_is_rejected() {
+        let mut buf = Cursor::new(Vec::new());
+        {
+            let mut zw = zip::ZipWriter::new(&mut buf);
+            let opts =
+                SimpleFileOptions::default().compression_method(zip::CompressionMethod::Deflated);
+            zw.start_file("styles.xml", opts).unwrap();
+            write_spaces(&mut zw, MAX_XML_BYTES as usize + 64_000);
+            zw.finish().unwrap();
+        }
+        let mut bytes = buf.into_inner();
+        forge_zip_entry_uncompressed_size(&mut bytes, b"styles.xml", 16);
+        let err = open_bounded_zip(&bytes, ".ods").err().unwrap();
+        assert!(forged_size_rejected(&format!("{err:#}")), "{err:#}");
     }
 
     #[test]
