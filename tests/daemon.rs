@@ -8,6 +8,21 @@ use assert_cmd::Command;
 use serde_json::Value;
 use std::{fs, path::PathBuf};
 
+/// Poll every 20 ms until `ready` holds or `cap` passes; `true` when it held. Caps stay generous, so a loaded machine only
+/// costs time, while a fast one no longer waits out a fixed pause.
+fn wait_until(cap: std::time::Duration, mut ready: impl FnMut() -> bool) -> bool {
+    let end = std::time::Instant::now() + cap;
+    loop {
+        if ready() {
+            return true;
+        }
+        if std::time::Instant::now() >= end {
+            return false;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+}
+
 fn bin() -> Command {
     Command::new(assert_cmd::cargo::cargo_bin!("footnote"))
 }
@@ -215,7 +230,7 @@ fn the_hook_recalls_through_a_resident_daemon_that_leaves_when_idle() {
     let ready_by = std::time::Instant::now() + std::time::Duration::from_secs(60);
     let mut out = recall(&[]);
     while !answered(&out) && std::time::Instant::now() < ready_by {
-        std::thread::sleep(std::time::Duration::from_millis(100));
+        std::thread::sleep(std::time::Duration::from_millis(25));
         out = recall(&[]);
     }
     let v: Value = serde_json::from_slice(&out.stdout).unwrap_or_else(|_| panic!("{out:?}"));
@@ -223,13 +238,10 @@ fn the_hook_recalls_through_a_resident_daemon_that_leaves_when_idle() {
 
     // Idle with no session open: the daemon exits on its own.
     let mut gone = None;
-    for _ in 0..600 {
+    wait_until(std::time::Duration::from_secs(60), || {
         gone = daemon.try_wait().unwrap();
-        if gone.is_some() {
-            break;
-        }
-        std::thread::sleep(std::time::Duration::from_millis(100));
-    }
+        gone.is_some()
+    });
     if gone.is_none() {
         daemon.kill().unwrap();
         panic!("daemon still running after its idle time");
@@ -269,20 +281,21 @@ fn a_daemon_leaves_once_its_binary_is_replaced() {
         .stderr(Stdio::null())
         .spawn()
         .unwrap();
-    std::thread::sleep(std::time::Duration::from_secs(2));
+    // Started once it has published its endpoint (a socket file on Unix); it must still be running then.
+    let state_dir = t.path().join("state");
+    wait_until(std::time::Duration::from_secs(60), || {
+        daemon.try_wait().unwrap().is_some() || state_dir.join("daemon.endpoint").exists()
+    });
     assert!(daemon.try_wait().unwrap().is_none(), "daemon did not start");
 
     // What `footnote update` does: set the running binary aside, put another build in its place.
     fs::rename(&exe, t.path().join("footnote.replaced")).unwrap();
     fs::write(&exe, b"another build").unwrap();
     let mut gone = None;
-    for _ in 0..600 {
+    wait_until(std::time::Duration::from_secs(60), || {
         gone = daemon.try_wait().unwrap();
-        if gone.is_some() {
-            break;
-        }
-        std::thread::sleep(std::time::Duration::from_millis(100));
-    }
+        gone.is_some()
+    });
     if gone.is_none() {
         daemon.kill().unwrap();
         panic!("daemon still serving the old build after the update");
@@ -334,10 +347,7 @@ fn an_agent_keeps_its_tools_when_the_daemon_stops() {
             .unwrap();
         !String::from_utf8_lossy(&o.stdout).contains("\"error\"")
     };
-    assert!((0..300).any(|_| up() || {
-        std::thread::sleep(std::time::Duration::from_millis(100));
-        false
-    }));
+    assert!(wait_until(std::time::Duration::from_secs(60), up));
 
     let mut relay = footnote()
         .arg("mcp")
@@ -479,7 +489,10 @@ fn the_hook_starts_a_daemon_only_when_none_is_there() {
     let seen = accepted.load(Ordering::SeqCst);
     assert!(seen >= 1, "the hook did not try the daemon");
     let _probe = UnixStream::connect(&sock).unwrap();
-    std::thread::sleep(Duration::from_millis(200));
+    // The accept thread counts the probe; wait for that, then check that nothing else was accepted.
+    wait_until(Duration::from_secs(10), || {
+        accepted.load(Ordering::SeqCst) > seen
+    });
     assert_eq!(
         accepted.load(Ordering::SeqCst),
         seen + 1,
@@ -519,7 +532,7 @@ fn the_hook_starts_a_daemon_only_when_none_is_there() {
             Instant::now() < deadline,
             "no daemon started when none was there"
         );
-        std::thread::sleep(Duration::from_millis(100));
+        std::thread::sleep(Duration::from_millis(25));
     };
     let alive = || {
         Std::new("kill")
@@ -534,7 +547,7 @@ fn the_hook_starts_a_daemon_only_when_none_is_there() {
             let _ = Std::new("kill").arg(started.trim()).status();
             panic!("the daemon the hook started did not leave after its idle time");
         }
-        std::thread::sleep(Duration::from_millis(200));
+        std::thread::sleep(Duration::from_millis(25));
     }
 }
 
@@ -702,7 +715,7 @@ fn the_daemon_retires_expired_handoffs_when_it_starts() {
     let recorded = state.join("memory-health.json");
     let by = std::time::Instant::now() + std::time::Duration::from_secs(60);
     while !recorded.exists() && std::time::Instant::now() < by {
-        std::thread::sleep(std::time::Duration::from_millis(100));
+        std::thread::sleep(std::time::Duration::from_millis(25));
     }
     daemon.kill().unwrap();
     let _ = daemon.wait();
@@ -806,7 +819,7 @@ fn an_agent_started_without_a_daemon_starts_one_and_uses_it() {
             };
             panic!("the daemon did not leave after its idle time");
         }
-        std::thread::sleep(std::time::Duration::from_millis(500));
+        std::thread::sleep(std::time::Duration::from_millis(25));
     }
 }
 
@@ -992,7 +1005,7 @@ fn daemon_code_graph_pool_and_internal_rpcs_enforce_known_project() {
             synced = true;
             break;
         }
-        std::thread::sleep(std::time::Duration::from_millis(80));
+        std::thread::sleep(std::time::Duration::from_millis(20));
     }
     assert!(
         synced,

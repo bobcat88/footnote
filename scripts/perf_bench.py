@@ -426,14 +426,23 @@ def run_real_ops(sb: Sandbox, names: list[str], runs: int, warmup: int, use_mode
     if "daemon-mcp" in names:
         db_path = str(state / "memory.db")
         daemon_proc = subprocess.Popen(
-            [sb.binary, "--db", db_path, "daemon"],
+            [sb.binary, "--db", db_path, "serve", "--mcp", "--daemon", "--no-audit"],
             env=sb.env(state),
             stdin=subprocess.DEVNULL,
             stdout=subprocess.DEVNULL,
             stderr=subprocess.DEVNULL,
         )
         try:
-            time.sleep(0.2)
+            # Wait for the daemon to publish its endpoint instead of a fixed pause, so no warmup or timed run is
+            # served in-process because the daemon was not up yet. (`daemon` is not a subcommand: it is `serve --mcp --daemon`.)
+            endpoint = state / "daemon.endpoint"
+            ready_by = time.monotonic() + 60
+            while not endpoint.exists():
+                if daemon_proc.poll() is not None:
+                    raise BenchError(f"daemon-mcp: the daemon exited with {daemon_proc.returncode} before it was ready")
+                if time.monotonic() > ready_by:
+                    raise BenchError("daemon-mcp: the daemon published no endpoint within 60 s")
+                time.sleep(0.01)
             samples = []
             for i in range(warmup + runs):
                 dt, stdout, _ = sb.run_capture(state, ["--db", db_path, "mcp"], stdin=MCP_INIT_AND_STATS)

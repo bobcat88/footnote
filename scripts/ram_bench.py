@@ -225,7 +225,7 @@ class Bench:
                 if pid not in self.auto:
                     self.auto.append(pid)
                 return pid
-            time.sleep(0.1)
+            time.sleep(0.02)
         sys.exit("no daemon was started by the MCP server")
 
     def kill_auto(self):
@@ -313,10 +313,10 @@ class Bench:
     def start_daemon(self):
         d = self.popen("serve", "--mcp", "--daemon", "--idle-seconds", str(self.idle), stdin=subprocess.DEVNULL,
                        stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-        end = time.time() + 30
-        while time.time() < end and not (self.state / "daemon.endpoint").exists():
-            time.sleep(0.1)
-        time.sleep(0.5)
+        end = time.monotonic() + 30
+        while time.monotonic() < end and not (self.state / "daemon.endpoint").exists():
+            time.sleep(0.02)
+        time.sleep(0.5)  # settle: the endpoint is published before the daemon finishes starting
         return d
 
     def stop(self, *procs):
@@ -347,7 +347,7 @@ class Bench:
         mcp.wait(15)
         t0 = time.time()
         while d.poll() is None and time.time() - t0 < self.idle + 30:
-            time.sleep(0.5)
+            time.sleep(0.05)
         out["exited_after_s"] = round(time.time() - t0, 1) if d.poll() is not None else None
         self.stop(d)
         (self.state / "daemon.pid").unlink(missing_ok=True)
