@@ -2308,7 +2308,7 @@ fn default_code_index_returns_fast_and_upgrades_precisely_in_background() {
             "timed out waiting for background precise upgrade (marker={})",
             marker.is_file()
         );
-        std::thread::sleep(Duration::from_millis(100));
+        std::thread::sleep(Duration::from_millis(25));
     };
     assert_eq!(upgraded["origin"], "compiler", "{upgraded}");
     assert_eq!(

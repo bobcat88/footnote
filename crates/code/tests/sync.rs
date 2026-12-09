@@ -753,6 +753,43 @@ fn ignored_new_files_are_not_out_of_date() {
     assert_eq!(f.added, vec!["real.py".to_string()], "{f:?}");
 }
 
+/// Set the modification time of `path` (a file or a folder) to `age` ago.
+fn backdate(path: &Path, age: Duration) {
+    let mut o = std::fs::OpenOptions::new();
+    o.read(true);
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        // FILE_WRITE_ATTRIBUTES, and FILE_FLAG_BACKUP_SEMANTICS so that a folder can be opened.
+        o.access_mode(0x0100 | 0x8000_0000)
+            .custom_flags(0x0200_0000);
+    }
+    #[cfg(not(windows))]
+    {
+        // A folder opens read-only; `set_modified` needs write access only on files.
+        if path.is_file() {
+            o.write(true);
+        }
+    }
+    o.open(path)
+        .unwrap()
+        .set_modified(std::time::SystemTime::now() - age)
+        .unwrap();
+}
+
+/// Age every file and folder under `root`, `root` included, deepest first so a folder keeps its aged time.
+fn backdate_tree(root: &Path, age: Duration) {
+    for e in std::fs::read_dir(root).unwrap() {
+        let p = e.unwrap().path();
+        if p.is_dir() {
+            backdate_tree(&p, age);
+        } else {
+            backdate(&p, age);
+        }
+    }
+    backdate(root, age);
+}
+
 /// #504: a folder with no tracked source (only docs and data, or nothing at all) gets its first source file later; only that
 /// folder's own time moves, so the check must have stamped it.
 #[test]
@@ -774,8 +811,9 @@ fn a_first_source_in_a_source_free_folder_is_out_of_date() {
         ],
     );
     std::fs::create_dir_all(p.root.join("empty")).unwrap();
-    // Past the racy window, so the folders' stamped times are trusted rather than re-listed every time.
-    std::thread::sleep(Duration::from_millis(3300));
+    // Past the racy window, so the folders' stamped times are trusted rather than re-listed every time. The window is
+    // about the on-disk times, so age them instead of waiting for the clock.
+    backdate_tree(&p.root, Duration::from_secs(60));
     footnote_code::index_parser(&p.root, &p.db).unwrap();
     footnote_code::sync::forget_check(&p.db);
     assert!(footnote_code::check(&p.db).unwrap().clean());
@@ -1106,11 +1144,14 @@ fn a_query_does_not_wait_for_a_full_build() {
         .unwrap();
     }
     let (release, holder) = hold_lock(&p.db);
+    // The lock stays held until after the call, so a query that waited for it would use its whole 30 s budget. The ceiling
+    // sits far below that budget yet far above any load jitter, so it separates "never waits" from "waits" without a race.
+    let budget = Duration::from_secs(30);
     let started = std::time::Instant::now();
-    let r = footnote_code::reconcile(&p.root, &p.db, 32, Duration::from_secs(2)).unwrap();
+    let r = footnote_code::reconcile(&p.root, &p.db, 32, budget).unwrap();
     let waited = started.elapsed();
     assert!(matches!(r, footnote_code::Reconciled::Updating), "{r:?}");
-    assert!(waited < Duration::from_millis(500), "{waited:?}");
+    assert!(waited < budget / 3, "{waited:?}");
     let v = footnote_code::lookup(&p.db, "helper", 10).unwrap();
     assert_eq!(v["graph"]["out_of_date"]["updating"], true, "{v}");
     release.send(()).unwrap();

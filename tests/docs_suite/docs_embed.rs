@@ -156,15 +156,14 @@ fn keyword_search_first_then_background_embedding_resumes_after_a_dead_worker() 
     let resumed = run(&state, &["docs", "resume", "--model", MODEL]);
     assert_eq!(resumed["paused"], false, "{resumed}");
     assert_eq!(resumed["embedding"]["started"], 1, "{resumed}");
-    let mut waited = 0;
+    let give_up = std::time::Instant::now() + Duration::from_secs(240);
     while row_state(&state) != "ready" {
         assert!(
-            waited < 240,
+            std::time::Instant::now() < give_up,
             "embedding never finished: {}",
             run(&state, &["jobs"])
         );
-        std::thread::sleep(Duration::from_secs(1));
-        waited += 1;
+        std::thread::sleep(Duration::from_millis(100));
     }
     // Search upgrades to hybrid by itself once the vectors are in (hybrid by name needs the model folder).
     let hybrid = run(

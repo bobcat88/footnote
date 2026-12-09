@@ -1226,7 +1226,7 @@ fn background_embeddings_and_opt_in_resident_recall() {
             Instant::now() < end,
             "background embedding never finished: {log}"
         );
-        std::thread::sleep(Duration::from_millis(100));
+        std::thread::sleep(Duration::from_millis(25));
     }
     let db = rusqlite::Connection::open(state.join("memory.db")).unwrap();
     let count: i64 = db
@@ -1275,7 +1275,7 @@ fn background_embeddings_and_opt_in_resident_recall() {
             "daemon never answered: {}",
             String::from_utf8_lossy(&result.stdout)
         );
-        std::thread::sleep(Duration::from_millis(100));
+        std::thread::sleep(Duration::from_millis(25));
     }
     assert!(
         hook(
@@ -1288,7 +1288,30 @@ fn background_embeddings_and_opt_in_resident_recall() {
         )
         .contains("relative % gaps")
     );
-    std::thread::sleep(Duration::from_secs(4)); // no active session: the owned test daemon exits
+    // No active session: the owned test daemon exits after its 2 s idle time. Watch its process (a recall would count as
+    // activity and keep it up) instead of pausing a fixed 4 s.
+    let pid =
+        fs::read_to_string(state.join("daemon.pid")).expect("the resident daemon wrote its pid");
+    let alive = || {
+        let pid = pid.trim();
+        if cfg!(windows) {
+            let o = std::process::Command::new("tasklist")
+                .args(["/FI", &format!("PID eq {pid}"), "/NH"])
+                .output()
+                .unwrap();
+            String::from_utf8_lossy(&o.stdout).contains("footnote")
+        } else {
+            std::process::Command::new("kill")
+                .args(["-0", pid])
+                .stderr(std::process::Stdio::null())
+                .status()
+                .is_ok_and(|s| s.success())
+        }
+    };
+    let end = Instant::now() + Duration::from_secs(60);
+    while alive() && Instant::now() < end {
+        std::thread::sleep(Duration::from_millis(50));
+    }
     let result = command(state)
         .arg("--db")
         .arg(state.join("memory.db"))
