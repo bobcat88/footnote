@@ -35,6 +35,10 @@ fn record_searched(state: &Path, dbs: &[&PathBuf]) {
     if dbs.is_empty() {
         return;
     }
+    // Best effort: a search never fails over its bookkeeping. Under a lock, so concurrent searches keep each other's hits (#623).
+    let Ok(_lock) = lock_file(&state.join(".corpora-searched.json.lock")) else {
+        return;
+    };
     let mut map = searched_map(state);
     let now = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -42,10 +46,10 @@ fn record_searched(state: &Path, dbs: &[&PathBuf]) {
     for db in dbs {
         map.insert(searched_key(db), now);
     }
-    let tmp = state.join(format!(".{SEARCHED}.{}.tmp", std::process::id()));
-    if std::fs::write(&tmp, serde_json::to_vec_pretty(&map).unwrap_or_default()).is_ok() {
-        let _ = std::fs::rename(&tmp, state.join(SEARCHED));
-    }
+    let _ = crate::atomic::write_bytes_atomic(
+        &state.join(SEARCHED),
+        &serde_json::to_vec_pretty(&map).unwrap_or_default(),
+    );
 }
 
 /// Corpora in `corpora.json` that have never returned a search hit (`footnote corpora unused`).
@@ -171,17 +175,41 @@ fn same_path(a: &Path, b: &Path) -> bool {
     a == b || searched_key(a) == searched_key(b)
 }
 
+/// An exclusive lock on `path`, held until the returned file drops.
+fn lock_file(path: &Path) -> Result<std::fs::File> {
+    let lock = std::fs::OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .write(true)
+        .open(path)?;
+    lock.lock()?;
+    Ok(lock)
+}
+
+/// Read-modify-write `.roots.json` (folder to database file name) under its own lock, so two `corpora index` runs never
+/// drop each other's entry (#623). The map is re-read under the lock; a missing or broken file reads as empty.
+#[cfg(feature = "library")]
+fn update_roots(
+    dir: &Path,
+    f: impl FnOnce(&mut std::collections::BTreeMap<String, String>),
+) -> Result<()> {
+    let path = dir.join(".roots.json");
+    footnote_core::no_links(&path)?;
+    let _lock = lock_file(&dir.join(".roots.json.lock"))?;
+    let mut roots: std::collections::BTreeMap<String, String> = std::fs::read(&path)
+        .ok()
+        .and_then(|b| serde_json::from_slice(&b).ok())
+        .unwrap_or_default();
+    f(&mut roots);
+    crate::atomic::write_bytes_atomic(&path, &serde_json::to_vec_pretty(&roots)?)
+}
+
 /// Read-modify-write `corpora.json` under a lock file, so two writers (an `index`, a `docs add`, a launcher click) never
 /// lose each other's change. The list is read strictly: a broken file is an error and is left as it is. `f` returns
 /// whether it changed the list and a value to hand back; the file is rewritten only when it changed.
 fn update_list<T>(state: &Path, f: impl FnOnce(&mut Vec<PathBuf>) -> (bool, T)) -> Result<T> {
     crate::state::ensure_private_dir(state)?;
-    let lock = std::fs::OpenOptions::new()
-        .create(true)
-        .truncate(false)
-        .write(true)
-        .open(state.join(LOCK))?;
-    lock.lock()?; // released when `lock` drops
+    let _lock = lock_file(&state.join(LOCK))?; // released when `_lock` drops
     let mut list: Vec<PathBuf> = read_strict(state, LIST)?;
     let (changed, out) = f(&mut list);
     if changed {
@@ -676,7 +704,7 @@ pub fn corpora_index_with(
 
     let roots_path = dir.join(".roots.json");
     footnote_core::no_links(&roots_path)?;
-    let mut roots: std::collections::BTreeMap<String, String> = std::fs::read(&roots_path)
+    let roots: std::collections::BTreeMap<String, String> = std::fs::read(&roots_path)
         .ok()
         .and_then(|b| serde_json::from_slice(&b).ok())
         .unwrap_or_default();
@@ -767,12 +795,9 @@ pub fn corpora_index_with(
         crate::lexical::swap_in(&target, &db)?;
     }
 
-    roots.insert(folder_key, filename);
-    let roots_tmp = dir.join(format!(".roots.json.{}.tmp", std::process::id()));
-    footnote_core::no_links(&roots_tmp)?;
-    if std::fs::write(&roots_tmp, serde_json::to_vec_pretty(&roots)?).is_ok() {
-        let _ = std::fs::rename(&roots_tmp, &roots_path);
-    }
+    update_roots(&dir, |roots| {
+        roots.insert(folder_key, filename);
+    })?;
 
     register(state, &db)?;
     let embedding = if no_embed {
@@ -1863,6 +1888,35 @@ mod tests {
         assert!(super::corpora(t.path()).is_empty());
         std::fs::write(t.path().join(super::LIST), "not json").unwrap();
         assert!(super::corpora(t.path()).is_empty());
+    }
+
+    #[cfg(feature = "library")]
+    #[test]
+    fn concurrent_roots_and_searched_updates_keep_every_entry() {
+        let t = tempfile::tempdir().unwrap();
+        let dir = t.path();
+        let handles: Vec<_> = (0..8)
+            .map(|i| {
+                let dir = dir.to_path_buf();
+                std::thread::spawn(move || {
+                    for j in 0..10 {
+                        super::update_roots(&dir, |r| {
+                            r.insert(format!("f{i}-{j}"), format!("{i}-{j}.db"));
+                        })
+                        .unwrap();
+                        let db = dir.join(format!("{i}-{j}.db"));
+                        super::record_searched(&dir, &[&db]);
+                    }
+                })
+            })
+            .collect();
+        for h in handles {
+            h.join().unwrap();
+        }
+        let roots: std::collections::BTreeMap<String, String> =
+            serde_json::from_slice(&std::fs::read(dir.join(".roots.json")).unwrap()).unwrap();
+        assert_eq!(roots.len(), 80);
+        assert_eq!(super::searched_map(dir).len(), 80);
     }
 
     #[cfg(feature = "library")]

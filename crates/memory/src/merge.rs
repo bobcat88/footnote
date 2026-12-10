@@ -5,7 +5,9 @@ use super::{
     PUBLIC_MEMORY, Result, Value, chunk_of, has_table, json, lexical, now_secs, params, reindex,
     retire, source_status,
 };
-use crate::store_ops::{MemoryRecord, RecurrenceState, ensure_write_tables, write_memory_tx};
+use crate::store_ops::{
+    MemoryRecord, RecurrenceState, ensure_write_tables, memory_path, write_memory_tx,
+};
 
 /// Lineage of merged memories (#694): one row per source a merged memory replaced. Created on first merge, like `memory_tags`.
 const MERGES: &str = "CREATE TABLE IF NOT EXISTS memory_merges(merged_id INTEGER NOT NULL REFERENCES sources(id),source_id INTEGER NOT NULL REFERENCES sources(id),merged_at TEXT NOT NULL,PRIMARY KEY(merged_id,source_id)) WITHOUT ROWID;CREATE INDEX IF NOT EXISTS memory_merges_by_source ON memory_merges(source_id)";
@@ -182,8 +184,9 @@ pub fn merge(c: &mut Connection, ids: &[i64], text: &str) -> Result<Value> {
     let plan = plan_merge(&tx, ids)?;
     ensure_write_tables(&tx)?;
     tx.execute_batch(MERGES)?;
-    // New, or revived after an undone merge or a forget; a live memory with the same text means nothing to merge into.
-    let id = write_memory_tx(
+    // New, or revived after an undone merge or a forget. A live memory with the same text is no obstacle when it is one
+    // of the sources: the others fold into it (#629). Any other live twin means nothing to merge into.
+    let written = write_memory_tx(
         &tx,
         &MemoryRecord {
             scope: &plan.scope,
@@ -199,15 +202,46 @@ pub fn merge(c: &mut Connection, ids: &[i64], text: &str) -> Result<Value> {
             revive: true,
             recurrence: RecurrenceState::Reset,
         },
-    )?
-    .with_context(|| {
-        format!(
-            "a memory with exactly this text already exists in `{}`; nothing merged",
-            plan.scope
-        )
-    })?;
+    )?;
+    let id = match written {
+        Some(id) => id,
+        None => {
+            let own: Option<i64> = tx
+                .query_row(
+                    "SELECT id FROM sources WHERE path=?1",
+                    [memory_path(&plan.scope, &plan.kind, text)],
+                    |r| r.get(0),
+                )
+                .optional()?;
+            let id = own
+                .filter(|id| plan.sources.contains(id))
+                .with_context(|| {
+                    format!(
+                        "a memory with exactly this text already exists in `{}`; nothing merged",
+                        plan.scope
+                    )
+                })?;
+            // The surviving source takes the union of every source's tags and code anchors.
+            for tag in &plan.tags {
+                tx.execute(
+                    "INSERT INTO memory_tags SELECT ?1,?2 WHERE NOT EXISTS (SELECT 1 FROM memory_tags WHERE source_id=?1 AND tag=?2)",
+                    params![id, tag],
+                )?;
+            }
+            for anchor in &plan.anchors {
+                tx.execute(
+                    "INSERT INTO memory_anchors SELECT ?1,?2 WHERE NOT EXISTS (SELECT 1 FROM memory_anchors WHERE source_id=?1 AND anchor=?2)",
+                    params![id, anchor],
+                )?;
+            }
+            if plan.tags.iter().any(|t| t == "guarded") {
+                crate::recurrence::sync_guarded_marker(&tx, id, true)?;
+            }
+            id
+        }
+    };
     tx.execute("DELETE FROM memory_merges WHERE merged_id=?1", [id])?;
-    for source in &plan.sources {
+    for source in plan.sources.iter().filter(|s| **s != id) {
         retire(&tx, *source, "superseded")?;
         tx.execute(
             "INSERT INTO memory_merges VALUES(?1,?2,date('now'))",

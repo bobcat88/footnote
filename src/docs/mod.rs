@@ -663,6 +663,40 @@ mod tests {
     }
 
     #[test]
+    fn interrupted_swap_restores_the_old_pages_and_keeps_them_after_a_finished_swap() {
+        let t = tempfile::tempdir().unwrap();
+        let part = t.path().join("site.db.part");
+        let pages = t.path().join("site.pages");
+        let pages_old = t.path().join("site.pages.old");
+        let seed = |new: bool| {
+            std::fs::create_dir_all(&pages).unwrap();
+            std::fs::write(pages.join("new.html"), b"new").unwrap();
+            std::fs::create_dir_all(&pages_old).unwrap();
+            std::fs::write(pages_old.join("old.html"), b"old").unwrap();
+            if new {
+                std::fs::write(&part, b"").unwrap();
+            }
+        };
+        // Killed before `swap_in`: the part file is still there, the old pages are the live ones.
+        seed(true);
+        recover_interrupted_swap(&part, &pages, &pages_old);
+        assert!(pages.join("old.html").exists() && !pages.join("new.html").exists());
+        assert!(!pages_old.exists());
+        // Killed between the two renames: no `pages` at all.
+        std::fs::remove_dir_all(&pages).unwrap();
+        std::fs::create_dir_all(&pages_old).unwrap();
+        std::fs::write(pages_old.join("old.html"), b"old").unwrap();
+        recover_interrupted_swap(&part, &pages, &pages_old);
+        assert!(pages.join("old.html").exists());
+        // Swap finished (no part file): `pages.old` is leftover and the new pages stay.
+        std::fs::remove_dir_all(&pages).unwrap();
+        std::fs::remove_file(&part).unwrap();
+        seed(false);
+        recover_interrupted_swap(&part, &pages, &pages_old);
+        assert!(pages.join("new.html").exists() && pages_old.exists());
+    }
+
+    #[test]
     fn rollback_swap_failure_restores_pages_old_and_cleans_part_sidecars() {
         let t = tempfile::tempdir().unwrap();
         let part = t.path().join("site.db.part");

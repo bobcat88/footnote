@@ -115,6 +115,29 @@ fn a_merge_keeps_the_union_of_tags_and_anchors_and_supersedes_the_sources() {
 }
 
 #[test]
+fn a_merge_may_keep_one_sources_own_wording() {
+    let (_d, mut c) = db();
+    let ids = save(
+        &mut c,
+        json!([
+            item("Pool size is 64.", "alpha", &["rust"], &["src/pool.rs"]),
+            item("The pool holds 64 connections.", "alpha", &["perf"], &[]),
+        ]),
+    );
+    let merged = merge(&mut c, &ids, "Pool size is 64.").unwrap();
+    assert_eq!(merged["merged"].as_i64().unwrap(), ids[0]);
+    let now: Vec<i64> = live(&c).iter().map(|m| m.0).collect();
+    assert_eq!(now, [ids[0]]);
+    assert_eq!(
+        tags_and_anchors(&c, ids[0]),
+        (
+            vec!["perf".to_string(), "rust".to_string()],
+            vec!["src/pool.rs".to_string()]
+        )
+    );
+}
+
+#[test]
 fn restore_undoes_the_whole_merge_and_leaves_the_live_set_as_it_was() {
     let (_d, mut c) = db();
     let ids = save(
@@ -253,14 +276,19 @@ fn a_merge_that_would_lose_a_tag_or_text_is_refused_not_trimmed() {
         &mut c,
         json!([
             item("Three.", "beta", &[], &[]),
-            item("Four.", "beta", &[], &[])
+            item("Four.", "beta", &[], &[]),
+            item("Five.", "beta", &[], &[])
         ]),
     );
-    assert!(merge(&mut c, &ids, "   ").is_err());
-    assert!(merge(&mut c, &ids, &"x".repeat(2001)).is_err());
-    let err = merge(&mut c, &ids, "Three.").unwrap_err().to_string();
+    let outsider = ids[2];
+    let ids = &ids[..2];
+    assert!(merge(&mut c, ids, "   ").is_err());
+    assert!(merge(&mut c, ids, &"x".repeat(2001)).is_err());
+    // The text of a live memory that is not a source has nothing to merge into.
+    let err = merge(&mut c, ids, "Five.").unwrap_err().to_string();
     assert!(err.contains("already exists"), "{err}");
-    assert_eq!(live(&c).len(), 4);
+    assert_eq!(live(&c).len(), 5);
+    assert!(live(&c).iter().any(|m| m.0 == outsider));
 }
 
 #[test]

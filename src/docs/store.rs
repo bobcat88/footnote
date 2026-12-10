@@ -97,6 +97,19 @@ pub(crate) fn remove_sqlite_files(db: &Path) {
     }
 }
 
+/// Undo a `--force` crawl that was killed between moving the old pages aside and swapping the new database in (#622).
+/// The live database still describes `pages_old`, which is then the only copy of its pages: put it back. Once the swap
+/// completed, `part` is gone and `pages_old` is leftover. The crawl creates `part` before it touches `pages`.
+pub(crate) fn recover_interrupted_swap(part: &Path, pages: &Path, pages_old: &Path) {
+    if !pages_old.exists() {
+        return;
+    }
+    if part.exists() || !pages.exists() {
+        let _ = std::fs::remove_dir_all(pages);
+        let _ = std::fs::rename(pages_old, pages);
+    }
+}
+
 pub(crate) fn rollback_part_and_pages(
     part: &Path,
     pages: &Path,

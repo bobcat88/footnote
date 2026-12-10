@@ -12,6 +12,16 @@ pub fn now_secs() -> i64 {
         .map_or(0, |d| i64::try_from(d.as_secs()).unwrap_or(i64::MAX))
 }
 
+/// The number of days in month `m` (1..=12) of year `y`, leap years included.
+fn days_in_month(y: i64, m: i64) -> i64 {
+    match m {
+        2 if y % 4 == 0 && (y % 100 != 0 || y % 400 == 0) => 29,
+        2 => 28,
+        4 | 6 | 9 | 11 => 30,
+        _ => 31,
+    }
+}
+
 /// Days since 1970-01-01 for a `YYYY-MM-DD` date; `None` when it is not one.
 pub(crate) fn parse_days(s: &str) -> Option<i64> {
     let b = s.as_bytes();
@@ -21,7 +31,7 @@ pub(crate) fn parse_days(s: &str) -> Option<i64> {
     let y: i64 = s[0..4].parse().ok()?;
     let m: i64 = s[5..7].parse().ok()?;
     let d: i64 = s[8..10].parse().ok()?;
-    if !(1..=12).contains(&m) || !(1..=31).contains(&d) {
+    if !(1..=12).contains(&m) || d < 1 || d > days_in_month(y, m) {
         return None;
     }
     let y = y - i64::from(m <= 2);
