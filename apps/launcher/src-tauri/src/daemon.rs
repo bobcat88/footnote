@@ -102,11 +102,19 @@ fn read_in(state: &Path, args: &[String]) -> Option<Reply> {
     std::thread::spawn(move || {
         let _ = tx.send(exchange(&state, &endpoint, &token, &args));
     });
-    match rx.recv_timeout(EXCHANGE_TIMEOUT) {
+    settle(rx.recv_timeout(EXCHANGE_TIMEOUT), &SKIP_UNTIL_MS)
+}
+
+/// Turn the outcome of one exchange into the read's result, and start the backoff when the daemon was unusable.
+fn settle(
+    outcome: Result<Result<Option<Reply>, Failure>, mpsc::RecvTimeoutError>,
+    skip_until: &AtomicU64,
+) -> Option<Reply> {
+    match outcome {
         Ok(Ok(reply)) => reply,
         Ok(Err(Failure::Absent)) => None,
         Ok(Err(Failure::Unusable)) | Err(_) => {
-            SKIP_UNTIL_MS.store(now_ms() + BACKOFF.as_millis() as u64, Ordering::Relaxed);
+            skip_until.store(now_ms() + BACKOFF.as_millis() as u64, Ordering::Relaxed);
             None
         }
     }
@@ -314,9 +322,31 @@ mod tests {
         std::fs::write(dir.join("daemon.endpoint"), "footnote-0123456789abcdef").unwrap();
         std::fs::write(dir.join("daemon.token"), "a".repeat(64)).unwrap();
         assert_eq!(read_in(&dir, &args), None, "nothing listens");
-        assert_eq!(read_in(&dir, &args), None, "and again, with no backoff");
-        assert_eq!(SKIP_UNTIL_MS.load(Ordering::Relaxed), 0);
+        assert_eq!(read_in(&dir, &args), None, "and again");
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// The backoff rule, on a local deadline: no wall-clock wait, and no state shared with other tests. (Through
+    /// `read_in` an absent pipe can outlast `EXCHANGE_TIMEOUT` on a loaded machine and legitimately start the backoff.)
+    #[test]
+    fn only_an_unusable_or_slow_daemon_starts_the_backoff() {
+        let backoff = BACKOFF.as_millis() as u64;
+        let skip = AtomicU64::new(0);
+        assert_eq!(settle(Ok(Err(Failure::Absent)), &skip), None);
+        assert_eq!(skip.load(Ordering::Relaxed), 0, "absent: no backoff");
+        assert_eq!(settle(Ok(Ok(None)), &skip), None);
+        assert_eq!(skip.load(Ordering::Relaxed), 0, "no reply: no backoff");
+        let reply = Reply::Output("x".into());
+        assert_eq!(
+            settle(Ok(Ok(Some(reply))), &skip),
+            Some(Reply::Output("x".into()))
+        );
+        assert_eq!(skip.load(Ordering::Relaxed), 0, "answered: no backoff");
+
+        assert_eq!(settle(Ok(Err(Failure::Unusable)), &skip), None);
+        assert!(skip.swap(0, Ordering::Relaxed) >= backoff, "unusable");
+        assert_eq!(settle(Err(mpsc::RecvTimeoutError::Timeout), &skip), None);
+        assert!(skip.load(Ordering::Relaxed) >= backoff, "too slow");
     }
 
     #[test]
