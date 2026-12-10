@@ -6,7 +6,7 @@
 //! - Output containing potential credentials is NEVER written to the local handle store (fail-closed).
 //! - Preserve tracebacks, failing assertions, compiler spans, error lines, conflict markers, and byte-exact edit anchors.
 use anyhow::{Context, Result, bail};
-use regex::Regex;
+use regex::{Regex, RegexSet};
 use serde_json::{Value, json};
 use std::{
     borrow::Cow,
@@ -1568,9 +1568,11 @@ pub(crate) fn split_simple_words(s: &str) -> Option<Vec<String>> {
 /// Fail-closed detector for secrets/credentials. Any match prevents persisting raw output to disk.
 #[must_use]
 pub fn contains_secrets(text: &str) -> bool {
-    static PATTERNS: OnceLock<Vec<Regex>> = OnceLock::new();
-    let regexes = PATTERNS.get_or_init(|| {
-        [
+    // One `RegexSet` scans the text once for all patterns. A pattern that fails to compile makes the set
+    // fail to build, and then every text counts as secret (fail closed).
+    static PATTERNS: OnceLock<Option<RegexSet>> = OnceLock::new();
+    let set = PATTERNS.get_or_init(|| {
+        RegexSet::new([
             r"-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----",
             r"\b(?:AKIA|ASIA)[0-9A-Z]{16}\b",
             r"\b(?:ghp|gho|ghu|ghs|ghr)_[A-Za-z0-9]{20,}\b",
@@ -1587,12 +1589,10 @@ pub fn contains_secrets(text: &str) -> bool {
             r"\bAIza[0-9A-Za-z_-]{30,}",
             r"\bnpm_[A-Za-z0-9]{36}\b",
             r"\b[spr]k_(?:live|test)_[A-Za-z0-9]{16,}",
-        ]
-        .iter()
-        .filter_map(|p| Regex::new(p).ok())
-        .collect()
+        ])
+        .ok()
     });
-    regexes.iter().any(|rx| rx.is_match(text))
+    set.as_ref().is_none_or(|set| set.is_match(text))
 }
 
 #[derive(Debug, Clone)]
@@ -3962,14 +3962,19 @@ fn format_repeat_delta(
 }
 
 fn strip_ansi(s: &str) -> String {
+    strip_ansi_cow(s).into_owned()
+}
+
+/// `s` without ANSI escapes; borrowed (no copy) when it has none.
+fn strip_ansi_cow(s: &str) -> std::borrow::Cow<'_, str> {
     static ANSI_RE: OnceLock<Option<Regex>> = OnceLock::new();
     let Some(rx) = ANSI_RE
         .get_or_init(|| Regex::new(r"\x1b\[[0-9;]*[A-Za-z]").ok())
         .as_ref()
     else {
-        return s.to_string();
+        return std::borrow::Cow::Borrowed(s);
     };
-    rx.replace_all(s, "").into_owned()
+    rx.replace_all(s, "")
 }
 
 fn is_cargo_progress_line(trimmed: &str) -> bool {
@@ -4338,29 +4343,40 @@ fn is_go_package_header(line: &str) -> bool {
 }
 
 fn normalize_terminal_output(raw: &str) -> String {
-    let norm = raw.replace("\r\n", "\n");
-    let mut out = Vec::new();
+    let norm = if raw.contains("\r\n") {
+        std::borrow::Cow::Owned(raw.replace("\r\n", "\n"))
+    } else {
+        std::borrow::Cow::Borrowed(raw)
+    };
+    let mut out = String::with_capacity(norm.len());
+    let mut first = true;
+    let mut push = |frame: &str| {
+        if !first {
+            out.push('\n');
+        }
+        first = false;
+        out.push_str(frame);
+    };
     for line in norm.split('\n') {
         let after_2k = line.rsplit("\x1b[2K").next().unwrap_or(line);
-        let frame = if after_2k.contains('\r') {
+        if after_2k.contains('\r') {
             let last_non_empty = after_2k
                 .split('\r')
-                .map(strip_ansi)
+                .map(strip_ansi_cow)
                 .rfind(|s| !s.trim().is_empty());
             match last_non_empty {
-                Some(s) => s,
+                Some(s) => push(&s),
                 None => continue,
             }
         } else {
-            let stripped = strip_ansi(after_2k);
+            let stripped = strip_ansi_cow(after_2k);
             if line.contains("\x1b[2K") && stripped.trim().is_empty() {
                 continue;
             }
-            stripped
-        };
-        out.push(frame);
+            push(&stripped);
+        }
     }
-    out.join("\n")
+    out
 }
 
 fn strip_benign_zero_counts(line: &str) -> String {
@@ -4758,7 +4774,7 @@ fn filter_test_runner_with_exit(raw: &str, exit_code: Option<i32>) -> String {
     let mut in_failure_block = false;
     let mut dropped_noise = 0usize;
     let mut non_noise_tail: Vec<String> = Vec::new();
-    let mut non_noise_all: Vec<String> = Vec::new();
+    let mut non_noise_all: Vec<&str> = Vec::new();
     let push_tail = |tail: &mut Vec<String>, line: &str| {
         if tail.len() == 5 {
             tail.remove(0);
@@ -4817,7 +4833,7 @@ fn filter_test_runner_with_exit(raw: &str, exit_code: Option<i32>) -> String {
 
         if !trimmed.is_empty() {
             push_tail(&mut non_noise_tail, line);
-            non_noise_all.push(line.to_string());
+            non_noise_all.push(line);
         }
 
         if !in_failure_block && trimmed.starts_with("PASS:") {
@@ -6526,6 +6542,23 @@ fn resolve_code_links(cwd: &Path, digest: &str) -> String {
     let mut links = Vec::new();
     let mut seen_syms: std::collections::HashSet<String> = std::collections::HashSet::new();
 
+    let mut tried: std::collections::HashSet<(String, i64)> = std::collections::HashSet::new();
+    // Equality on `files.path` uses its UNIQUE index; the graph stores `/` paths, a Windows-built one may hold `\`.
+    let mut stmt = match conn.prepare(
+        "SELECT s.name, s.kind, f.path, s.line,
+                (SELECT count(DISTINCT r.caller_id) FROM refs r WHERE r.symbol_id = s.id AND r.caller_id != s.id)
+         FROM symbols s
+         JOIN files f ON f.id = s.file_id
+         WHERE f.path = ?1
+           AND s.kind != 'module'
+           AND s.line <= ?2
+           AND (s.end_line IS NULL OR s.end_line >= ?2)
+         ORDER BY s.line DESC LIMIT 1",
+    ) {
+        Ok(stmt) => stmt,
+        Err(_) => return String::new(),
+    };
+
     for cap in re.captures_iter(digest) {
         if links.len() >= 3 {
             break;
@@ -6535,21 +6568,21 @@ fn resolve_code_links(cwd: &Path, digest: &str) -> String {
         let Ok(line) = cap.get(2).map_or("", |m| m.as_str()).parse::<i64>() else {
             continue;
         };
-        let row: Option<(String, String, String, i64, i64)> = conn
-            .query_row(
-                "SELECT s.name, s.kind, f.path, s.line,
-                        (SELECT count(DISTINCT r.caller_id) FROM refs r WHERE r.symbol_id = s.id AND r.caller_id != s.id)
-                 FROM symbols s
-                 JOIN files f ON f.id = s.file_id
-                 WHERE replace(f.path, '\\', '/') = ?1
-                   AND s.kind != 'module'
-                   AND s.line <= ?2
-                   AND (s.end_line IS NULL OR s.end_line >= ?2)
-                 ORDER BY s.line DESC LIMIT 1",
-                rusqlite::params![path, line],
-                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
-            )
-            .ok();
+        // The same `path:line` seen again resolves to the same row (or none): query once.
+        if !tried.insert((path.to_string(), line)) {
+            continue;
+        }
+        let mut lookup = |p: &str| -> Option<(String, String, String, i64, i64)> {
+            stmt.query_row(rusqlite::params![p, line], |r| {
+                Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?))
+            })
+            .ok()
+        };
+        let row = lookup(path).or_else(|| {
+            path.contains('/')
+                .then(|| lookup(&path.replace('/', "\\")))
+                .flatten()
+        });
         if let Some((name, kind, fpath, sline, callers)) = row {
             let key = format!("{name}@{fpath}:{sline}");
             if seen_syms.insert(key) {
@@ -8676,6 +8709,41 @@ warning: in the working copy of 'c.rs', LF will be replaced by CRLF the next tim
         assert!(!contains_secrets(
             "error[E0308]: mismatched types\n --> src/main.rs:10:5"
         ));
+    }
+
+    #[test]
+    fn secret_set_covers_every_pattern_family() {
+        // One sample per pattern of the single-pass set: a pattern that stopped compiling would fail here.
+        for secret in [
+            "-----BEGIN RSA PRIVATE KEY-----",
+            "AKIAIOSFODNN7EXAMPLE",
+            "ghp_abcdefghijklmnopqrstuvwx",
+            "github_pat_abcdefghijklmnopqrstuvwx",
+            "sk-abcdefghijklmnopqrstuvwx",
+            "Authorization: Basic dXNlcjpwYXNzd29yZA==",
+            "https://user:hunter22pw@example.com/x",
+            "password = abcdefgh1234",
+            "eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0.abcdefghij1234",
+            "glpat-abcdefghijklmnopqrstuvwx",
+            "xoxb-1234567890-abcdef",
+            "AIzaSyA-abcdefghijklmnopqrstuvwxyz012345",
+            "npm_abcdefghijklmnopqrstuvwxyz0123456789",
+            "sk_live_abcdefghijklmnop",
+        ] {
+            assert!(contains_secrets(secret), "missed: {secret}");
+        }
+    }
+
+    #[test]
+    fn terminal_normalization_keeps_frames_and_borrows_clean_text() {
+        assert!(matches!(
+            strip_ansi_cow("plain text"),
+            std::borrow::Cow::Borrowed(_)
+        ));
+        assert_eq!(strip_ansi_cow("\x1b[31mred\x1b[0m"), "red");
+        let raw = "a\r\nspin 1\rspin 2\x1b[0m\r\n\x1b[2K\x1b[32mdone\x1b[0m\n\x1b[2K\n";
+        assert_eq!(normalize_terminal_output(raw), "a\nspin 2\ndone\n");
+        assert_eq!(normalize_terminal_output("x\n\ny"), "x\n\ny");
     }
 
     #[test]

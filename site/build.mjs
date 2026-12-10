@@ -144,7 +144,8 @@ function fixRefs(s) { s = s.replaceAll("%SITE_URL%", SITE_URL); for (const [p, n
 // ---- assertions: what the CSP forbids must not be here; every link resolves
 const htmls = readdirSync(out).filter(f => f.endsWith(".html"));
 const target = u => { const p = u === "/" ? "/index.html" : u; return [p, p + ".html"].map(x => join(out, x)).find(x => existsSync(x) && statSync(x).isFile()); };
-const ids = f => new Set([...readFileSync(f, "utf8").matchAll(/\sid="([^"]+)"/g)].map(m => m[1]));
+const idCache = new Map();
+const ids = f => { let s = idCache.get(f); if (!s) idCache.set(f, s = new Set([...readFileSync(f, "utf8").matchAll(/\sid="([^"]+)"/g)].map(m => m[1]))); return s; };
 const external = new Set();
 const checkLink = (from, h) => {
   if (/^mailto:/.test(h)) return;

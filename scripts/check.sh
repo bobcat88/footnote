@@ -60,6 +60,8 @@ NEXTEST_CFG=(--config-file .cargo/nextest.toml)
 
 aux_log=""
 aux_pid=""
+rel_log=""
+rel_pid=""
 kill_tree() {
   local pid=$1 winpid=""
   if [[ -r /proc/$pid/winpid ]] && command -v taskkill >/dev/null 2>&1; then
@@ -80,8 +82,15 @@ cleanup_aux() {
     kill_tree "$aux_pid"
     wait "$aux_pid" 2>/dev/null || true
   fi
+  if [[ -n ${rel_pid:-} ]]; then
+    kill_tree "$rel_pid"
+    wait "$rel_pid" 2>/dev/null || true
+  fi
   if [[ -n ${aux_log:-} ]]; then
     rm -f "$aux_log"
+  fi
+  if [[ -n ${rel_log:-} ]]; then
+    rm -f "$rel_log"
   fi
   return "$status"
 }
@@ -146,6 +155,20 @@ else
   cargo_retry timed cargo test --locked --no-fail-fast -p footnote --features encryption --test sqlcipher_rust --test personal_cli
 fi
 
+# Fast optimized release check by default (#598); set FOOTNOTE_CHECK_RELEASE=1 for full thin-LTO release build.
+# sccache overflows the Windows command line on full release builds (#377).
+# It starts now, while the aux job (its own target dir) may still be running, and is waited for after it. The tests are
+# done by here, so the build does not load the machine while they run.
+rel_log="$(mktemp)"
+(
+  if [[ -n ${FOOTNOTE_CHECK_RELEASE:-} ]]; then
+    RUSTC_WRAPPER= cargo build --locked --release
+  else
+    cargo_retry cargo build --locked --profile release-check
+  fi
+) >"$rel_log" 2>&1 &
+rel_pid=$!
+
 aux_status=0
 wait "$aux_pid" || aux_status=$?
 aux_pid=""
@@ -153,15 +176,18 @@ cat "$aux_log"
 rm -f "$aux_log"
 aux_log=""
 if [[ $aux_status -ne 0 ]]; then
+  # The cleanup trap stops the release build; its output is not wanted when the aux job already failed.
   exit "$aux_status"
 fi
 
-# Fast optimized release check by default (#598); set FOOTNOTE_CHECK_RELEASE=1 for full thin-LTO release build.
-# sccache overflows the Windows command line on full release builds (#377).
-if [[ -n ${FOOTNOTE_CHECK_RELEASE:-} ]]; then
-  RUSTC_WRAPPER= cargo build --locked --release
-else
-  cargo_retry cargo build --locked --profile release-check
+rel_status=0
+wait "$rel_pid" || rel_status=$?
+rel_pid=""
+cat "$rel_log"
+rm -f "$rel_log"
+rel_log=""
+if [[ $rel_status -ne 0 ]]; then
+  exit "$rel_status"
 fi
 
 if [[ -n $PY ]]; then
@@ -170,23 +196,20 @@ if [[ -n $PY ]]; then
   else
     "$PY" -m pip check
   fi
-  "$PY" -c 'import ast; from pathlib import Path; files=list(Path("tools").glob("*.py"))+list(Path("scripts").glob("*.py"));[ast.parse(p.read_text(encoding="utf-8"),filename=str(p)) for p in files];print("Python AST checked:",len(files))'
-  "$PY" scripts/check_repo_hygiene.py --strict
-  "$PY" scripts/check_wiki.py
-  "$PY" -m unittest discover -s scripts -p "test_*.py"
 else
   printf '%s\n' 'Optional .venv missing: skipped Python environment check' >&2
-  if [[ -n $PY_SYS ]]; then
-    "$PY_SYS" -c 'import ast; from pathlib import Path; files=list(Path("tools").glob("*.py"))+list(Path("scripts").glob("*.py"));[ast.parse(p.read_text(encoding="utf-8"),filename=str(p)) for p in files];print("Python AST checked:",len(files))'
-    "$PY_SYS" scripts/check_repo_hygiene.py --strict
-    "$PY_SYS" scripts/check_wiki.py
-    "$PY_SYS" -m unittest discover -s scripts -p "test_*.py"
-  fi
+fi
+PYX="${PY:-$PY_SYS}"
+if [[ -n $PYX ]]; then
+  "$PYX" -c 'import ast; from pathlib import Path; files=list(Path("tools").glob("*.py"))+list(Path("scripts").glob("*.py"));[ast.parse(p.read_text(encoding="utf-8"),filename=str(p)) for p in files];print("Python AST checked:",len(files))'
+  "$PYX" scripts/check_repo_hygiene.py --strict
+  "$PYX" scripts/check_wiki.py
+  "$PYX" -m unittest discover -s scripts -p "test_*.py"
 fi
 
 # Commit subjects (scripts/check-commits.py) before they leave the machine; the mr:commits job checks the MR title.
-if git rev-parse --verify --quiet origin/main >/dev/null && [[ -n ${PY:-$PY_SYS} ]]; then
-  "${PY:-$PY_SYS}" scripts/check-commits.py origin/main
+if git rev-parse --verify --quiet origin/main >/dev/null && [[ -n $PYX ]]; then
+  "$PYX" scripts/check-commits.py origin/main
 fi
 
 git diff --check
