@@ -6,12 +6,23 @@
 //! detect the host provider (#375), classify a task into a tier (#376), and pick the cheapest model of that
 //! provider's ladder that clears it, with guardrail floors (#377).
 //! Pure functions only: loading user config, logging and the MCP tool live with their callers (#379).
+//!
+//! This crate is the one owner of [`Tier`], the provider/client table (`ladders.json`), [`Ladders::detect`] and [`pick`]
+//! (#415); `footnote-core` re-exports them and adds the settings file, the environment table and the decision log.
+//!
+//! The contract, in order:
+//! 1. Detection: the MCP client name, then the host environment, then the manual `routing.provider` setting.
+//! 2. [`pick`]: an advisory host is never steered (checked before a pin), then a pinned model wins, then the ladder.
+//! 3. The tier bar is a rung index over `n` rungs: `Mechanical` 0, `Executor` `n / 2`, `Reasoning` `n - 1`.
+//! 4. Guardrail floors (security, destructive, review) never take the cheapest rung: `bar.max(1).min(n - 1)`. A higher
+//!    tier keeps its rung; a one-rung ladder keeps rung 0. [`classify`] raises a floor hit to `Reasoning`
+//!    and reports `floor`; [`pick`] clamps an explicit tier carrying a floor flag.
 
-use serde::Deserialize;
-use std::collections::BTreeMap;
+use serde::{Deserialize, Serialize};
+use std::{collections::BTreeMap, sync::OnceLock};
 
 /// Capability a task needs, ordered cheapest to strongest.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum Tier {
     Mechanical,
@@ -65,23 +76,83 @@ impl Ladders {
         Ok(Self(map))
     }
 
-    /// Provider for an MCP client name; a provider named in `manual` (settings) wins.
-    pub fn detect(&self, client: &str, manual: Option<&str>) -> Option<(&str, &Ladder)> {
-        if let Some(name) = manual {
-            return self.0.get_key_value(name).map(|(k, l)| (k.as_str(), l));
-        }
+    /// The built-in ladders, parsed once.
+    pub fn shared() -> &'static Self {
+        static BUILTIN: OnceLock<Ladders> = OnceLock::new();
+        BUILTIN.get_or_init(Self::builtin)
+    }
+
+    /// The provider names, sorted.
+    pub fn providers(&self) -> impl Iterator<Item = &str> {
+        self.0.keys().map(String::as_str)
+    }
+
+    /// The ladder of a provider, by exact name.
+    pub fn get(&self, provider: &str) -> Option<&Ladder> {
+        self.0.get(provider)
+    }
+
+    /// Provider whose `clients` fragments appear (case-insensitively) in an MCP client name.
+    pub fn provider_for_client(&self, client: &str) -> Option<&str> {
         let client = client.to_lowercase();
         self.0
             .iter()
             .find(|(_, l)| l.clients.iter().any(|c| client.contains(&c.to_lowercase())))
-            .map(|(k, l)| (k.as_str(), l))
+            .map(|(k, _)| k.as_str())
+    }
+
+    /// Provider of a host: client name, then `env_provider` (what the process environment says), then the manual
+    /// setting (`auto` or empty means none). A manual provider need not be in the table: its ladder is the user's.
+    pub fn detect(
+        &self,
+        client: Option<&str>,
+        env_provider: impl FnOnce() -> Option<&'static str>,
+        manual: Option<&str>,
+    ) -> Option<Detected> {
+        let found = |provider: &str, source| Detected {
+            provider: provider.to_string(),
+            source,
+        };
+        if let Some(p) = client.and_then(|c| self.provider_for_client(c)) {
+            return Some(found(p, Source::ClientName));
+        }
+        if let Some(p) = env_provider() {
+            return Some(found(p, Source::Env));
+        }
+        manual
+            .filter(|m| *m != "auto" && !m.is_empty())
+            .map(|m| found(m, Source::Manual))
+    }
+}
+
+/// Where the provider came from.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Source {
+    ClientName,
+    Env,
+    Manual,
+}
+
+/// A detected provider and how it was found.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Detected {
+    pub provider: String,
+    pub source: Source,
+}
+
+impl Ladder {
+    /// Model ids, cheapest first.
+    pub fn rungs(&self) -> Vec<String> {
+        self.models.iter().map(|m| m.id.clone()).collect()
     }
 }
 
 #[derive(Debug, PartialEq, Eq)]
 pub struct Classification {
     pub tier: Tier,
-    /// A guardrail floor applied: security, review or destructive work never goes to the cheapest model.
+    /// A guardrail floor applied: security, review or destructive work is raised to `Reasoning` here, and [`pick`] also
+    /// keeps flagged work off the cheapest rung when the tier is set explicitly.
     pub floor: bool,
     pub reason: String,
 }
@@ -178,7 +249,7 @@ pub fn classify(task: &str) -> Classification {
             }
         })
     };
-    let out = |tier, floor, reason: String| Classification {
+    let out = |tier, floor: bool, reason: String| Classification {
         tier,
         floor,
         reason,
@@ -203,42 +274,119 @@ pub fn classify(task: &str) -> Classification {
     out(Tier::Executor, false, "no strong cue: executor".into())
 }
 
-#[derive(Debug, PartialEq, Eq)]
+/// The detected provider and its ladder (may be empty).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Route {
+    pub provider: String,
+    pub source: Source,
+    pub ladder: Vec<String>,
+}
+
+/// How the host takes routing advice.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Host {
+    /// Footnote may choose the model.
+    Steerable,
+    /// The host runs its own governor (a fixed slot): advice only, never steered.
+    Advisory,
+}
+
+/// What the task is, beyond its tier. Each flag raises the floor.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct TaskFlags {
+    pub security: bool,
+    pub destructive: bool,
+    pub review: bool,
+    /// A model the user chose for this task; it is used as is.
+    pub pinned: Option<String>,
+}
+
+/// Inputs to [`pick`].
+#[derive(Clone, Debug)]
+pub struct PickRequest<'a> {
+    pub route: &'a Route,
+    pub tier: Tier,
+    pub flags: &'a TaskFlags,
+    pub host: Host,
+    /// Seat (account or subscription) to run on; passed through. Choosing the least-loaded seat is #270.
+    pub seat: Option<&'a str>,
+}
+
+/// The picker's answer. `model` is `None` when the host must keep its own choice.
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Pick {
-    /// `None` when the host is advisory-only or its ladder is empty.
+    pub provider: String,
     pub model: Option<String>,
-    pub advisory: bool,
+    pub seat: Option<String>,
+    /// One line saying why.
     pub reason: String,
 }
 
-/// Cheapest model whose tier clears the task's tier (#377). A user pin always wins.
-pub fn pick(ladder: &Ladder, task: &Classification, pinned: Option<&str>) -> Pick {
-    let pick = |model: Option<&str>, advisory, reason: String| Pick {
-        model: model.map(str::to_owned),
-        advisory,
+/// Cheapest model in the route's ladder that clears the tier bar, subject to the guardrail floors. Pure: no I/O.
+///
+/// Assumption: the ladder is ordered cheapest to strongest and has no price field, so rung order stands for both cost
+/// and capability. The bar is a rung index over `n` rungs: `Mechanical` 0, `Executor` `n / 2`, `Reasoning` `n - 1`.
+/// Security, destructive and review work never take rung 0, so their bar is at least rung 1 (with a one-rung ladder
+/// that rung is all there is, and the reason says so). A pinned model wins over the ladder. An advisory host is never
+/// steered, not even by a pin: `model` is `None`. An empty ladder gives `None` as well.
+#[must_use]
+pub fn pick(req: &PickRequest) -> Pick {
+    let route = req.route;
+    let done = |model: Option<String>, reason: String| Pick {
+        provider: route.provider.clone(),
+        model,
+        seat: req.seat.map(str::to_string),
         reason,
     };
-    if let Some(id) = pinned {
-        return pick(Some(id), false, "pinned by user".into());
-    }
-    if ladder.advisory_only {
-        return pick(
+    if req.host == Host::Advisory {
+        return done(
             None,
-            true,
-            format!("host runs its own governor; advise {:?}", task.tier),
+            "advisory host: it governs its own model, no override".into(),
         );
     }
-    match ladder.models.iter().find(|m| m.tier >= task.tier) {
-        Some(m) => pick(Some(&m.id), false, task.reason.clone()),
-        None => match ladder.models.last() {
-            Some(m) => pick(
-                Some(&m.id),
-                false,
-                format!("{}; ladder tops out below {:?}", task.reason, task.tier),
-            ),
-            None => pick(None, false, "no models configured for this provider".into()),
-        },
+    if let Some(model) = req
+        .flags
+        .pinned
+        .as_deref()
+        .map(str::trim)
+        .filter(|m| !m.is_empty())
+    {
+        return done(Some(model.to_string()), "pinned by the user".into());
     }
+    let n = route.ladder.len();
+    if n == 0 {
+        return done(None, format!("no ladder configured for {}", route.provider));
+    }
+    let mut bar = match req.tier {
+        Tier::Mechanical => 0,
+        Tier::Executor => n / 2,
+        Tier::Reasoning => n - 1,
+    };
+    let floors: Vec<&str> = [
+        (req.flags.security, "security"),
+        (req.flags.destructive, "destructive"),
+        (req.flags.review, "review"),
+    ]
+    .iter()
+    .filter_map(|(on, name)| on.then_some(*name))
+    .collect();
+    if !floors.is_empty() {
+        bar = bar.max(1).min(n - 1);
+    }
+    let model = route.ladder[bar].clone();
+    let reason = if floors.is_empty() {
+        format!("{:?} tier: rung {} of {n}", req.tier, bar + 1)
+    } else if n == 1 {
+        format!("{} floor, but the ladder has one rung", floors.join("+"))
+    } else {
+        format!(
+            "{} floor: never the cheapest, rung {} of {n}",
+            floors.join("+"),
+            bar + 1
+        )
+    };
+    done(Some(model), reason)
 }
 
 #[cfg(test)]
@@ -332,23 +480,44 @@ mod tests {
     }
 
     #[test]
-    fn floors_are_flagged() {
+    fn floors_are_flagged_and_raised_to_reasoning() {
         let c = classify("Fix a typo in the security policy");
         assert_eq!((c.tier, c.floor), (Reasoning, true));
+        assert!(c.reason.contains("guardrail floor"));
     }
 
     #[test]
-    fn detect_by_client_and_manual_override() {
+    fn contract_detection_is_client_then_env_then_manual() {
         let l = Ladders::builtin();
-        assert_eq!(l.detect("claude-code", None).unwrap().0, "anthropic");
-        assert_eq!(l.detect("Codex CLI", None).unwrap().0, "openai");
-        assert_eq!(l.detect("Antigravity", None).unwrap().0, "google");
-        assert!(l.detect("unknown-host", None).is_none());
+        let det = |c: Option<&str>, env: Option<&'static str>, m: Option<&str>| {
+            l.detect(c, || env, m).map(|d| (d.provider, d.source))
+        };
+        let got = |p: &str, s| Some((p.to_string(), s));
         assert_eq!(
-            l.detect("unknown-host", Some("openai")).unwrap().0,
-            "openai"
+            det(Some("claude-code"), Some("openai"), Some("google")),
+            got("anthropic", Source::ClientName)
         );
-        assert!(l.detect("claude-code", Some("nope")).is_none());
+        assert_eq!(
+            det(Some("Codex CLI"), None, None),
+            got("openai", Source::ClientName)
+        );
+        assert_eq!(
+            det(Some("Antigravity"), None, None),
+            got("google", Source::ClientName)
+        );
+        assert_eq!(
+            det(Some("mystery"), Some("openai"), Some("google")),
+            got("openai", Source::Env)
+        );
+        assert_eq!(
+            det(None, None, Some("google")),
+            got("google", Source::Manual)
+        );
+        // A manual provider outside the table is kept: its ladder is the user's.
+        assert_eq!(det(None, None, Some("acme")), got("acme", Source::Manual));
+        assert_eq!(det(Some("unknown-host"), None, Some("auto")), None);
+        assert_eq!(det(Some("unknown-host"), None, Some("")), None);
+        assert_eq!(det(None, None, None), None);
     }
 
     #[test]
@@ -357,43 +526,159 @@ mod tests {
         assert!(Ladders::from_json(bad).is_err());
     }
 
-    #[test]
-    fn picks_cheapest_model_that_clears_the_tier() {
-        let l = Ladders::builtin();
-        let (_, anthropic) = l.detect("claude-code", None).unwrap();
-        let model = |t| pick(anthropic, &classify(t), None).model.unwrap();
-        assert_eq!(model("Fix the typo in the README"), "claude-haiku-5-5");
-        assert_eq!(
-            model("Add a --json flag to footnote status"),
-            "claude-sonnet-5-5"
-        );
-        assert_eq!(model("Review the auth changes"), "claude-opus-5-5");
+    fn route(ladder: &[&str]) -> Route {
+        Route {
+            provider: "p".into(),
+            source: Source::Manual,
+            ladder: ladder.iter().map(|m| (*m).to_string()).collect(),
+        }
+    }
+
+    fn run(r: &Route, tier: Tier, flags: &TaskFlags, host: Host) -> Pick {
+        pick(&PickRequest {
+            route: r,
+            tier,
+            flags,
+            host,
+            seat: Some("s1"),
+        })
+    }
+
+    fn floor(security: bool, destructive: bool, review: bool) -> TaskFlags {
+        TaskFlags {
+            security,
+            destructive,
+            review,
+            pinned: None,
+        }
+    }
+
+    fn model(r: &Route, tier: Tier, flags: &TaskFlags) -> Option<String> {
+        run(r, tier, flags, Host::Steerable).model
     }
 
     #[test]
-    fn pin_advisory_empty_and_short_ladders() {
-        let l = Ladders::builtin();
-        let task = classify("Debug the flaky watcher test");
-        let (_, anthropic) = l.detect("claude-code", None).unwrap();
+    fn contract_tier_bar_is_a_rung_index() {
+        let f = TaskFlags::default();
+        for (ladder, want) in [
+            (vec!["a", "b", "c"], ["a", "b", "c"]),
+            (vec!["a", "b"], ["a", "b", "b"]),
+            (vec!["a"], ["a", "a", "a"]),
+        ] {
+            let r = route(&ladder);
+            for (tier, want) in [Mechanical, Executor, Reasoning].into_iter().zip(want) {
+                assert_eq!(model(&r, tier, &f).as_deref(), Some(want));
+            }
+        }
+        let five = route(&["a", "b", "c", "d", "e"]);
+        assert_eq!(model(&five, Executor, &f).as_deref(), Some("c"));
+    }
+
+    #[test]
+    fn contract_advisory_host_beats_a_pin() {
+        let r = route(&["lo", "mid", "hi"]);
+        let f = TaskFlags {
+            pinned: Some("mine".into()),
+            ..floor(true, false, false)
+        };
+        let p = run(&r, Reasoning, &f, Host::Advisory);
+        assert_eq!(p.model, None);
         assert_eq!(
-            pick(anthropic, &task, Some("claude-haiku-5-5"))
-                .model
-                .as_deref(),
-            Some("claude-haiku-5-5")
+            p.reason,
+            "advisory host: it governs its own model, no override"
         );
-        let google = pick(l.detect("antigravity", None).unwrap().1, &task, None);
-        assert!(google.advisory && google.model.is_none());
+        assert_eq!(p.seat.as_deref(), Some("s1"));
+    }
+
+    #[test]
+    fn contract_pin_wins_on_a_steerable_host_and_is_trimmed() {
+        let r = route(&["lo", "mid", "hi"]);
+        let pin = |m: &str| TaskFlags {
+            pinned: Some(m.into()),
+            ..floor(true, false, false)
+        };
+        let p = run(&r, Mechanical, &pin(" mine "), Host::Steerable);
         assert_eq!(
-            pick(l.detect("codex", None).unwrap().1, &task, None).model,
-            None
+            (p.model.as_deref(), p.reason.as_str()),
+            (Some("mine"), "pinned by the user")
         );
-        let short =
-            Ladders::from_json(r#"{"x":{"models":[{"id":"small","tier":"mechanical"}]}}"#).unwrap();
+        // A blank pin is no pin.
+        assert_eq!(model(&r, Mechanical, &pin("  ")).as_deref(), Some("mid"));
+        // A pin works with an empty ladder too.
         assert_eq!(
-            pick(short.detect("", Some("x")).unwrap().1, &task, None)
-                .model
-                .as_deref(),
-            Some("small")
+            model(&route(&[]), Mechanical, &pin("mine")).as_deref(),
+            Some("mine")
+        );
+    }
+
+    #[test]
+    fn contract_floor_lifts_mechanical_to_rung_one_and_keeps_reasoning_on_top() {
+        let r = route(&["lo", "mid", "hi"]);
+        for f in [
+            floor(true, false, false),
+            floor(false, true, false),
+            floor(false, false, true),
+        ] {
+            let p = run(&r, Mechanical, &f, Host::Steerable);
+            assert_eq!(p.model.as_deref(), Some("mid"));
+            assert!(
+                p.reason.ends_with("floor: never the cheapest, rung 2 of 3"),
+                "{}",
+                p.reason
+            );
+            assert_eq!(model(&r, Executor, &f).as_deref(), Some("mid"));
+            assert_eq!(model(&r, Reasoning, &f).as_deref(), Some("hi"));
+        }
+        let p = run(&r, Mechanical, &floor(true, true, false), Host::Steerable);
+        assert_eq!(
+            p.reason,
+            "security+destructive floor: never the cheapest, rung 2 of 3"
+        );
+        let two = route(&["lo", "hi"]);
+        assert_eq!(
+            model(&two, Mechanical, &floor(true, false, false)).as_deref(),
+            Some("hi")
+        );
+    }
+
+    #[test]
+    fn contract_floor_on_a_one_rung_ladder_keeps_rung_zero() {
+        let r = route(&["only"]);
+        let p = run(&r, Mechanical, &floor(true, false, false), Host::Steerable);
+        assert_eq!(p.model.as_deref(), Some("only"));
+        assert_eq!(p.reason, "security floor, but the ladder has one rung");
+    }
+
+    #[test]
+    fn contract_empty_ladder_gives_no_override() {
+        let r = route(&[]);
+        let p = run(&r, Reasoning, &TaskFlags::default(), Host::Steerable);
+        assert_eq!(
+            (p.model, p.reason.as_str()),
+            (None, "no ladder configured for p")
+        );
+    }
+
+    #[test]
+    fn classified_floor_picks_the_top_rung() {
+        let r = route(&["lo", "mid", "hi"]);
+        let c = classify("Fix a typo in the security policy");
+        let f = floor(c.floor, false, false);
+        assert_eq!(model(&r, c.tier, &f).as_deref(), Some("hi"));
+    }
+
+    #[test]
+    fn provider_table_is_the_single_source() {
+        let l = Ladders::shared();
+        assert_eq!(
+            l.providers().collect::<Vec<_>>(),
+            ["anthropic", "google", "openai"]
+        );
+        assert!(l.get("google").unwrap().advisory_only);
+        assert!(l.providers().all(|p| !l.get(p).unwrap().clients.is_empty()));
+        assert_eq!(
+            l.get("anthropic").unwrap().rungs(),
+            ["claude-haiku-5-5", "claude-sonnet-5-5", "claude-opus-5-5"]
         );
     }
 }

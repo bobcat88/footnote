@@ -339,7 +339,8 @@ pub fn catalogue() -> Vec<OptionSpec> {
             key: "routing.provider",
             default: json!("auto"),
             range: None,
-            choices: Some(&["auto", "anthropic", "openai", "google"]),
+            // Kept in step with the provider table (`ladders.json` in footnote-fellowship) by a test.
+            choices: Some(&["auto", "anthropic", "google", "openai"]),
             gain: "Names the model provider of your agent host when Footnote cannot tell from the host's name or environment, so its model ladder (`ladders` in routing.json) applies",
             cost: "A host that is detected keeps its detected provider; auto means no provider for an unknown host",
         },
@@ -968,7 +969,21 @@ pub fn get(state: &Path, key: Option<&str>) -> Result<Value> {
 
 #[cfg(test)]
 mod tests {
-    use super::{MemoryTtl, get, memory_ttl, set};
+    use super::{MemoryTtl, catalogue, get, memory_ttl, set};
+
+    #[test]
+    fn routing_provider_choices_match_the_provider_table() {
+        let spec = catalogue()
+            .into_iter()
+            .find(|s| s.key == "routing.provider")
+            .unwrap();
+        let mut choices: Vec<&str> = spec.choices.unwrap().to_vec();
+        assert_eq!(choices.remove(0), "auto");
+        let mut table: Vec<&str> = footnote_fellowship::Ladders::shared().providers().collect();
+        choices.sort_unstable();
+        table.sort_unstable();
+        assert_eq!(choices, table);
+    }
 
     #[test]
     fn memory_lifetimes_default_come_from_settings_and_ignore_bad_values() {
