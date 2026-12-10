@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { UPDATE_CHECK_EVENT, announceUpdateCheck, autoCheckOn, idleUpdateTip, updateCheckToast } from "./updateCheck.js";
+import { UPDATE_CHECK_EVENT, announceUpdateCheck, autoCheckOn, checkFailed, idleUpdateTip, updateCheckToast } from "./updateCheck.js";
 
 test("automatic checks are on unless the option says false", () => {
   assert.equal(autoCheckOn({ value: true }), true);
@@ -27,4 +27,12 @@ test("announce dispatches the event with the value", () => {
   announceUpdateCheck(false, target);
   announceUpdateCheck(true, target);
   assert.deepEqual(seen, [false, true]);
+});
+
+test("a failed check keeps a download or install, and reports an error otherwise (#632)", () => {
+  for (const state of ["downloading", "ready", "installing"]) {
+    const x = { state, version: "1.2.3" };
+    assert.equal(checkFailed(x, "offline"), x);
+  }
+  assert.deepEqual(checkFailed({ state: "current" }, "offline"), { state: "error", error: "offline", retry: "check" });
 });

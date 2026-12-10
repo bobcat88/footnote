@@ -47,7 +47,7 @@ import {
 } from "./nav.js";
 import { INBOX_READS, readInbox, resolveInboxTab } from "./reviewInbox.js";
 import { formatRoute, loadLastRoute, saveLastRoute } from "./route.js";
-import { UPDATE_CHECK_KEY, UPDATE_CHECK_EVENT, announceUpdateCheck, autoCheckOn, idleUpdateTip, updateCheckToast } from "./updateCheck.js";
+import { UPDATE_CHECK_KEY, UPDATE_CHECK_EVENT, announceUpdateCheck, autoCheckOn, checkFailed, holdsUpdate, idleUpdateTip, updateCheckToast } from "./updateCheck.js";
 import { PALETTES, Scroll, Switch, Tip, Toasts, clip, toast, usePalette, useSpotlight } from "./ui.jsx";
 import { whatsNew } from "./whatsNew.js";
 
@@ -465,11 +465,10 @@ const bold = (t) => t.split(/\*\*(.+?)\*\*/g).map((part, i) => (i % 2 ? <b key={
 function Updater({ version }) {
   const [u, setU] = useState({ state: "idle" }); // idle | checking | current | available | downloading | ready | installing | error
   const check = useCallback(() => {
-    setU((x) => (x.state === "downloading" || x.state === "ready" || x.state === "installing" ? x : { ...x, state: "checking" }));
+    setU((x) => (holdsUpdate(x.state) ? x : { ...x, state: "checking" }));
     footnote("update", "--check").then(
-      (r) => setU((x) => (x.state === "downloading" || x.state === "ready" || x.state === "installing" ? x
-        : { ...r, state: r.newer ? "available" : "current" })),
-      (e) => setU((x) => ({ ...x, state: "error", error: String(e), retry: "check" })),
+      (r) => setU((x) => (holdsUpdate(x.state) ? x : { ...r, state: r.newer ? "available" : "current" })),
+      (e) => setU((x) => checkFailed(x, e)),
     );
   }, []);
   const [auto, setAuto] = useState(null); // null until `launcher.update_check` is read

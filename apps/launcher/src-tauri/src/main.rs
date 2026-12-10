@@ -364,6 +364,21 @@ fn decode_engine_output(out: &std::process::Output) -> Result<Value, String> {
     }
 }
 
+/// A daemon's answer as the window gets it. Only a missing answer (`daemon::read` gives `None`) falls back to spawning
+/// the engine: a reply that is not JSON is an error, not a second round trip and a process (#640).
+fn daemon_result(reply: daemon::Reply) -> Result<Value, String> {
+    match reply {
+        daemon::Reply::Error(e) => Err(e),
+        daemon::Reply::Output(text) => match serde_json::from_str::<Value>(&text) {
+            Ok(json) => match json.get("error").and_then(Value::as_str) {
+                Some(e) => Err(e.to_string()),
+                None => Ok(json),
+            },
+            Err(_) => Err("the engine daemon sent a reply that is not JSON".to_string()),
+        },
+    }
+}
+
 /// Run one allowed engine command and return its JSON. Errors are the engine's own message, or `ENGINE_MISSING`.
 #[tauri::command(async)]
 fn footnote(args: Vec<String>) -> Result<Value, String> {
@@ -376,17 +391,7 @@ fn footnote(args: Vec<String>) -> Result<Value, String> {
     // An allowlisted read goes to the resident daemon when one runs (no process to spawn, #258); anything else, and any
     // failure of that path, spawns the engine as before.
     if let Some(reply) = daemon::read(&args) {
-        match reply {
-            daemon::Reply::Error(e) => return Err(e),
-            daemon::Reply::Output(text) => {
-                if let Ok(json) = serde_json::from_str::<Value>(&text) {
-                    return match json.get("error").and_then(Value::as_str) {
-                        Some(e) => Err(e.to_string()),
-                        None => Ok(json),
-                    };
-                }
-            }
-        }
+        return daemon_result(reply);
     }
     let mut cmd = Command::new(engine().ok_or("ENGINE_MISSING")?);
     cmd.args(&args);
@@ -586,6 +591,10 @@ fn open_folder(folder: &std::path::Path) -> Result<(), String> {
     return open_outside(folder.as_os_str());
 }
 
+/// The `start` line that opens Codex: a quoted window title first, then the program.
+#[cfg(any(windows, test))]
+const CODEX_START: &str = r#"start "Codex" codex"#;
+
 /// Open Codex in its own terminal window (#573): at start it lists the hooks that need review, so the user can trust
 /// Footnote's. Fixed program and folder; the page passes nothing.
 #[tauri::command]
@@ -595,9 +604,11 @@ fn open_codex() -> Result<(), String> {
         .ok_or("no home folder")?;
     #[cfg(windows)]
     let mut cmd = {
-        // `start` gives Codex a new console window, in front.
+        // `start` gives Codex a new console window, in front. The title must be quoted verbatim: `Command::args` leaves
+        // `Codex` bare, `start` then runs it as the program and `codex` becomes the first prompt (#631).
+        use std::os::windows::process::CommandExt;
         let mut c = Command::new(WindowsSystemTool::Cmd.resolve()?);
-        c.args(["/c", "start", "Codex", "codex"]);
+        c.arg("/c").raw_arg(CODEX_START);
         c
     };
     #[cfg(not(windows))]
@@ -2384,16 +2395,17 @@ fn main() {
 #[cfg(test)]
 mod tests {
     use super::{
-        BoxRect, CREATE_NO_WINDOW, INSTALLER_ARGS, INSTALLER_PATH_ENV, LAUNCHER_PATH_ENV,
-        PALETTE_BLUR_GRACE, READY_FALLBACK_TIMEOUT, allowed, allowed_browse_file,
-        build_installer_command_spec, build_remember_payload, cancellable, decode_engine_output,
-        dock_position, engine, hotkey_error_message, main_route_init_script, map_spawn_error,
-        normalize_windows_outside_target, palette_position, plugin_name,
-        prepare_installer_command_spec, receipt_url, register_pending_reveal_in,
-        remember_memory_with, resolve_engine_path, resolve_memory_settings_from,
-        resolve_reopen_route, resolve_windows_folder_target, sanitize_route,
-        should_dismiss_palette_event, should_dismiss_palette_on_blur, should_prevent_exit,
-        should_redock_after_show, take_pending_reveal_in, tray_only, utc_date_from_secs,
+        BoxRect, CODEX_START, CREATE_NO_WINDOW, INSTALLER_ARGS, INSTALLER_PATH_ENV,
+        LAUNCHER_PATH_ENV, PALETTE_BLUR_GRACE, READY_FALLBACK_TIMEOUT, allowed,
+        allowed_browse_file, build_installer_command_spec, build_remember_payload, cancellable,
+        daemon_result, decode_engine_output, dock_position, engine, hotkey_error_message,
+        main_route_init_script, map_spawn_error, normalize_windows_outside_target,
+        palette_position, plugin_name, prepare_installer_command_spec, receipt_url,
+        register_pending_reveal_in, remember_memory_with, resolve_engine_path,
+        resolve_memory_settings_from, resolve_reopen_route, resolve_windows_folder_target,
+        sanitize_route, should_dismiss_palette_event, should_dismiss_palette_on_blur,
+        should_prevent_exit, should_redock_after_show, take_pending_reveal_in, tray_only,
+        utc_date_from_secs,
     };
     #[cfg(windows)]
     use super::{WindowsSystemTool, windows_engine_on_path};
@@ -2445,6 +2457,30 @@ mod tests {
             decode_engine_output(&engine_output(0, "not json", "\n parse trouble ")),
             Err("parse trouble".to_string())
         );
+    }
+
+    #[test]
+    fn codex_start_quotes_the_window_title() {
+        // Unquoted, `start Codex codex` runs `Codex` with the argument `codex`, a first prompt (#631).
+        assert_eq!(CODEX_START, "start \"Codex\" codex");
+    }
+
+    #[test]
+    fn daemon_reply_that_is_not_json_is_an_error_not_a_respawn() {
+        use crate::daemon::Reply;
+        assert_eq!(
+            daemon_result(Reply::Output(r#"{"ok":true}"#.into())),
+            Ok(serde_json::json!({"ok": true}))
+        );
+        assert_eq!(
+            daemon_result(Reply::Output(r#"{"error":"bad"}"#.into())),
+            Err("bad".to_string())
+        );
+        assert_eq!(
+            daemon_result(Reply::Error("e".into())),
+            Err("e".to_string())
+        );
+        assert!(daemon_result(Reply::Output("not json".into())).is_err());
     }
 
     #[test]
