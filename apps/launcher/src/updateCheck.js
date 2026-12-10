@@ -22,3 +22,13 @@ export function updateCheckToast(on) {
 export function announceUpdateCheck(value, target = typeof window !== "undefined" ? window : null) {
   target?.dispatchEvent(new CustomEvent(UPDATE_CHECK_EVENT, { detail: { value: Boolean(value) } }));
 }
+
+/** States where an update is being fetched or waits to install: a check result must not replace them (#632). */
+export function holdsUpdate(state) {
+  return state === "downloading" || state === "ready" || state === "installing";
+}
+
+/** The `Updater` state after a check fails: an error to retry, unless a download or install is under way. */
+export function checkFailed(x, error) {
+  return holdsUpdate(x.state) ? x : { ...x, state: "error", error: String(error), retry: "check" };
+}
