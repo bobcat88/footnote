@@ -14,6 +14,7 @@ mod audit_prefix;
 mod bundle;
 #[cfg(feature = "memory")]
 mod clean;
+mod cli;
 #[cfg(feature = "code")]
 mod code_pool;
 #[cfg(feature = "library")]
