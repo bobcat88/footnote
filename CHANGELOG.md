@@ -24,6 +24,7 @@ section is also its GitHub release notes.
 
 ### Fixed
 
+- **A bad admin policy edit can no longer be masked by an older good one (#648)**: when the company policy (or a settings file) failed to parse, the last valid copy stayed cached, and a later check that saw the same size and modified time served that older rule instead of the error. A failed read now drops the cached entry, so the policy fails closed.
 - **`footnote update` removes old `.rolled-back-*` binaries (#625)**: each update-then-rollback cycle left a full-size copy of the rolled-back binary beside the install. The update's cleanup step now deletes them too (the newest `.replaced-*` copy, which `rollback` uses, and the running binary are untouched; a file still in use stays until the next update).
 - **A second update in the same second keeps the rollback copy (#624)**: the set-aside copy of the old binary was named with one-second resolution and Windows overwrote an existing one, so two quick `footnote update` runs lost the earlier version. The name now gains `-001`, `-002`, ... when it is already taken, so no copy is ever overwritten; `rollback` uses the same naming for the binary it sets aside.
 - **Update check compares versions with padding and ignores build metadata (#626)**: `1.2` and `1.2.0` now count as the same version, so a `v1.2.0` release is no longer offered over an installed `1.2`, and a `+build` suffix is ignored instead of being read as part of the pre-release.
