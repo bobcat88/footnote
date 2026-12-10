@@ -2762,6 +2762,13 @@ fn code_search(root: &Path, patterns: &[String], limit_per_pattern: usize) -> Re
     }
 
     let mut per_pat_matches: Vec<Vec<(String, usize, String)>> = vec![Vec::new(); kinds.len()];
+    let walked_full =
+        |kinds: &[SearchKind<'_>], found: &[Vec<(String, usize, String)>], max: usize| {
+            kinds.iter().zip(found).all(|(k, f)| match k {
+                SearchKind::Git(..) => true,
+                _ => f.len() >= max,
+            })
+        };
     let mut per_pat_git: Vec<Option<String>> = vec![None; kinds.len()];
 
     for (idx, kind) in kinds.iter().enumerate() {
@@ -2804,26 +2811,12 @@ fn code_search(root: &Path, patterns: &[String], limit_per_pattern: usize) -> Re
             if footnote_core::is_link(path) {
                 continue;
             }
-            let Ok(canon_file) = std::fs::canonicalize(path) else {
-                continue;
-            };
-            if !canon_file.starts_with(&canon_root)
-                || canon_file
-                    .components()
-                    .any(|c| is_git_component(c.as_os_str()))
-            {
-                continue;
-            }
-            if fn_ignore
-                .lock()
-                .map(|mut ig| ig.ignores(&canon_file, false))
-                .unwrap_or(true)
-            {
-                continue;
-            }
+            // The walk starts at the canonical root, skips links and applies the ignore rules to this same path in
+            // `filter_entry`, so the entry's path is already canonical and checked: no second canonicalize or ignore pass.
+            let canon_file = path;
             let rel = canon_file
                 .strip_prefix(&canon_root)
-                .unwrap_or(&canon_file)
+                .unwrap_or(canon_file)
                 .to_string_lossy()
                 .replace('\\', "/");
 
@@ -2836,6 +2829,10 @@ fn code_search(root: &Path, patterns: &[String], limit_per_pattern: usize) -> Re
                 }
             }
 
+            // Every walked pattern is full: later files could only be discarded, so the result is already final.
+            if walked_full(&kinds, &per_pat_matches, max_matches) {
+                break;
+            }
             if !needs_read {
                 continue;
             }
@@ -2846,7 +2843,7 @@ fn code_search(root: &Path, patterns: &[String], limit_per_pattern: usize) -> Re
             {
                 continue;
             }
-            let Ok(bytes) = std::fs::read(&canon_file) else {
+            let Ok(bytes) = std::fs::read(canon_file) else {
                 continue;
             };
             let probe = &bytes[..bytes.len().min(8192)];
@@ -5719,6 +5716,35 @@ mod tests {
             !rendered.contains("outside.txt") && !rendered.contains("linked_dir"),
             "leaked linked dir: {rendered}"
         );
+    }
+
+    #[cfg(feature = "code")]
+    #[test]
+    fn code_search_stops_early_with_the_same_leading_matches() {
+        let dir = tempfile::tempdir().unwrap();
+        for i in 0..12 {
+            std::fs::write(
+                dir.path().join(format!("f{i:02}.txt")),
+                "needle_zz
+",
+            )
+            .unwrap();
+        }
+        let pats = ["needle_zz".to_string(), "glob:*.txt".to_string()];
+        let text = |limit| {
+            code_search(dir.path(), &pats, limit).unwrap()["text"]
+                .as_str()
+                .unwrap()
+                .to_string()
+        };
+        let (all, two) = (text(50), text(2));
+        // Section by section, the limited output is the head of the full one.
+        for (a, b) in all.split("=== ").zip(two.split("=== ")) {
+            let head: Vec<&str> = a.lines().filter(|l| l.starts_with("f")).take(2).collect();
+            let got: Vec<&str> = b.lines().filter(|l| l.starts_with("f")).collect();
+            assert_eq!(head, got);
+        }
+        assert_eq!(two.matches("needle_zz").count(), 1 + 2); // heading + two snippets
     }
 
     #[cfg(feature = "memory")]

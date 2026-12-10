@@ -524,6 +524,32 @@ pub fn add_chunk(
         ])?;
     Ok(())
 }
+/// Freshness answers kept for the whole process, so a file that has not changed is read and hashed once, not once per search.
+/// Key: path. Value: (length, modified time in ns, indexed sha, answer). Entries are trusted only while the file's length and
+/// modified time still match and the file is older than `SETTLE`: a write within the clock's granularity could keep both.
+type FreshnessMemo = HashMap<String, (u64, u128, String, &'static str)>;
+static FRESHNESS_MEMO: std::sync::Mutex<Option<FreshnessMemo>> = std::sync::Mutex::new(None);
+const FRESHNESS_MEMO_MAX: usize = 4096;
+const SETTLE: Duration = Duration::from_secs(3);
+/// Files actually read and hashed by `freshness` (the work the memo saves).
+#[cfg(test)]
+static FRESHNESS_READS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+fn file_stamp(path: &str) -> Option<(u64, u128, bool)> {
+    no_links(Path::new(path)).ok()?;
+    let meta = fs::metadata(path).ok()?;
+    if !meta.is_file() {
+        return None;
+    }
+    let modified = meta.modified().ok()?;
+    let ns = modified
+        .duration_since(std::time::UNIX_EPOCH)
+        .ok()?
+        .as_nanos();
+    let settled = modified.elapsed().is_ok_and(|age| age >= SETTLE);
+    Some((meta.len(), ns, settled))
+}
+
 fn freshness(path: &str, sha: &str, status: &str) -> &'static str {
     if status == "deleted" {
         return "deleted";
@@ -531,11 +557,31 @@ fn freshness(path: &str, sha: &str, status: &str) -> &'static str {
     if path.starts_with(MEMORY_PREFIX) {
         return "agent_memory"; // no file behind it
     }
-    match bounded_read(Path::new(path)) {
+    let stamp = file_stamp(path);
+    if let Some((len, ns, true)) = stamp
+        && let Ok(memo) = FRESHNESS_MEMO.lock()
+        && let Some((l, n, s, answer)) = memo.as_ref().and_then(|m| m.get(path))
+        && (*l, *n, s.as_str()) == (len, ns, sha)
+    {
+        return answer;
+    }
+    #[cfg(test)]
+    FRESHNESS_READS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let answer = match bounded_read(Path::new(path)) {
         Ok(b) if hash(&b) == sha => "current",
         Ok(_) => "stale",
-        Err(_) => "missing_or_unreadable",
+        Err(_) => return "missing_or_unreadable",
+    };
+    if let Some((len, ns, true)) = stamp
+        && let Ok(mut memo) = FRESHNESS_MEMO.lock()
+    {
+        let m = memo.get_or_insert_with(HashMap::new);
+        if m.len() >= FRESHNESS_MEMO_MAX {
+            m.clear();
+        }
+        m.insert(path.to_string(), (len, ns, sha.to_string(), answer));
     }
+    answer
 }
 pub fn hit(r: &rusqlite::Row<'_>, full: bool) -> rusqlite::Result<Value> {
     cached_hit(r, full, &mut HashMap::new())
@@ -660,10 +706,26 @@ fn json_len<T: serde::Serialize>(v: &T) -> u64 {
     serde_json::to_writer(&mut n, v).map_or(0, |()| n.0)
 }
 
+/// Bytes `lean` adds (positive) or removes (negative) in one object by an insert or a remove: the key, its colon, the value
+/// and one comma, exact for the compact JSON `serde_json` writes. This lets `lean` serialize the list once, not twice.
+fn insert_delta(o: &mut serde_json::Map<String, Value>, k: &str, v: Value) -> i64 {
+    let (klen, vlen) = (json_len(&k) as i64, json_len(&v) as i64);
+    match o.insert(k.to_string(), v) {
+        Some(old) => vlen - json_len(&old) as i64,
+        None => klen + 1 + vlen + 1,
+    }
+}
+
+fn remove_delta(o: &mut serde_json::Map<String, Value>, k: &str) -> i64 {
+    o.remove(k).map_or(0, |old| {
+        -(json_len(&k) as i64 + 1 + json_len(&old) as i64 + 1)
+    })
+}
+
 pub fn lean(mut hits: Vec<Value>) -> Vec<Value> {
-    let size = |h: &Vec<Value>| json_len(h);
-    let before = size(&hits);
     let mut urls = Urls::new();
+    // Net change in serialized bytes: only the touched fields are measured, not the (up to 2,000 character) texts.
+    let mut delta: i64 = 0;
     for v in &mut hits {
         if let Some(o) = v.as_object_mut() {
             if let Some(u) = o
@@ -671,23 +733,25 @@ pub fn lean(mut hits: Vec<Value>) -> Vec<Value> {
                 .and_then(Value::as_str)
                 .and_then(|p| source_url(p, &mut urls))
             {
-                o.insert("url".into(), u.into());
+                delta += insert_delta(o, "url", u.into());
             }
             for k in ["sha256", "revision", "status", "extractor", "trust"] {
-                o.remove(k);
+                delta += remove_delta(o, k);
             }
             if o.get("page").is_some_and(Value::is_null) {
-                o.remove("page");
+                delta += remove_delta(o, "page");
             }
             if let Some(p) = o.get("path").and_then(Value::as_str) {
                 let plain = plain_path(p);
-                o.insert("path".into(), plain.into());
+                delta += insert_delta(o, "path", plain.into());
             }
         }
     }
     use std::sync::atomic::Ordering::Relaxed;
+    let after = json_len(&hits);
+    let before = (after as i64 - delta).max(0) as u64;
     LEAN_BYTES[0].fetch_add(before, Relaxed);
-    LEAN_BYTES[1].fetch_add(size(&hits), Relaxed);
+    LEAN_BYTES[1].fetch_add(after, Relaxed);
     hits
 }
 /// Windows canonical paths carry the verbatim prefix `\\?\`, which many tools cannot open; agents get the ordinary form.
@@ -1545,5 +1609,65 @@ mod fastpath_tests {
                 handle.join().unwrap();
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn sample_hits() -> Vec<Value> {
+        let full = |path: &str, page: Value| json!({"id":1,"path":path,"sha256":"ab","revision":2,"status":"active","extractor":"md","heading":"H \"q\" \u{e9}","page":page,"line":3,"text":"body \n text \u{1f600}","freshness":"current","trust":"untrusted_source_data"});
+        vec![
+            full(r"\\?\C:\docs\a.md", Value::Null),
+            full("/tmp/b.md", json!(4)),
+            json!({"path":"x","url":"https://old.example/a","page":null,"text":"t"}),
+            json!("not an object"),
+        ]
+    }
+
+    #[test]
+    fn lean_counts_the_same_bytes_as_measuring_before_and_after() {
+        let hits = sample_hits();
+        let before = serde_json::to_string(&hits).unwrap().len() as u64;
+        take_lean_bytes();
+        let out = lean(hits);
+        let after = serde_json::to_string(&out).unwrap().len() as u64;
+        assert_eq!(take_lean_bytes(), (before, after));
+    }
+
+    #[test]
+    fn freshness_memo_skips_rereading_unchanged_files_but_sees_edits() {
+        use std::sync::atomic::Ordering::Relaxed;
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("a.txt");
+        fs::write(&file, b"one").unwrap();
+        let old = std::time::SystemTime::now() - Duration::from_secs(60);
+        let set_time = |t| {
+            fs::OpenOptions::new()
+                .write(true)
+                .open(&file)
+                .unwrap()
+                .set_modified(t)
+                .unwrap()
+        };
+        set_time(old);
+        let path = file.to_string_lossy().to_string();
+        let sha = hash(b"one");
+        let n = FRESHNESS_READS.load(Relaxed);
+        for _ in 0..5 {
+            assert_eq!(freshness(&path, &sha, "active"), "current");
+        }
+        assert_eq!(
+            FRESHNESS_READS.load(Relaxed) - n,
+            1,
+            "read once, not five times"
+        );
+        // Same length, new time: re-read and detected.
+        fs::write(&file, b"two").unwrap();
+        set_time(old - Duration::from_secs(5));
+        assert_eq!(freshness(&path, &sha, "active"), "stale");
+        // A different indexed sha is never answered from the memo.
+        assert_eq!(freshness(&path, &hash(b"two"), "active"), "current");
     }
 }

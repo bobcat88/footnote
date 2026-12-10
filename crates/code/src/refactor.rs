@@ -5994,7 +5994,7 @@ fn apply_plan_inner(
     }
 
     let reindexed = if let Some(db_path) = db.filter(|p| p.is_file()) {
-        match crate::index(root, db_path) {
+        match crate::sync::sync(root, db_path) {
             Ok(_) => true,
             Err(err) => {
                 eprintln!(
@@ -6607,6 +6607,48 @@ pub fn label() -> &'static str { "helper" }
         assert!(after.contains("pub fn compute() -> u32 { 42 }"));
         assert!(after.contains("pub fn helper_extended() -> u32 { compute() + 1 }"));
         assert!(after.contains("\"helper\""));
+    }
+
+    #[test]
+    fn apply_plan_leaves_graph_synced_after_move() {
+        let t = tempfile::tempdir().unwrap();
+        write_file(
+            t.path(),
+            "src/a.rs",
+            "pub fn alpha() -> u32 { 1 }
+",
+        );
+        write_file(
+            t.path(),
+            "src/b.rs",
+            "pub fn beta() -> u32 { 2 }
+",
+        );
+        let db = t.path().join("code.db");
+        crate::index(t.path(), &db).unwrap();
+
+        let plan = plan_refactor(
+            Some(&db),
+            t.path(),
+            RefactorKind::Move,
+            "src/a.rs",
+            "src/moved/a.rs",
+        )
+        .unwrap();
+        assert!(plan.safe, "conflicts: {:?}", plan.conflicts);
+        let report = apply_plan(t.path(), Some(&db), &plan).unwrap();
+        assert!(report.reindexed);
+        assert!(t.path().join("src/moved/a.rs").is_file());
+        assert!(!t.path().join("src/a.rs").exists());
+
+        // The sync inside apply_plan caught the created and deleted files: nothing is left to do.
+        let again = crate::sync::sync(t.path(), &db).unwrap();
+        // (`stamps refreshed`: only a file time moved within the same second; no content differs.)
+        let state = again["sync"].as_str().unwrap_or_default();
+        assert!(
+            state == "nothing changed" || state == "stamps refreshed",
+            "{again}"
+        );
     }
 
     #[test]
