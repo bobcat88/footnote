@@ -1059,8 +1059,68 @@ fn run_git_readonly(canon_root: &Path, raw_args: &str) -> Result<String> {
 
 #[cfg(feature = "code")]
 fn code_search(root: &Path, patterns: &[String], limit_per_pattern: usize) -> Result<Value> {
+    let threads = std::thread::available_parallelism().map_or(1, |n| n.get().min(8));
+    code_search_with(root, patterns, limit_per_pattern, threads, 64).map(|(v, _)| v)
+}
+
+/// Files whose contents were read, so tests can count work instead of timing it.
+#[cfg(feature = "code")]
+type FilesRead = usize;
+
+/// One file's regex hits per pattern index, each capped at `max` (the most the merge can ever keep).
+#[cfg(feature = "code")]
+fn scan_file_hits(
+    path: &Path,
+    res: &[Option<&regex::Regex>],
+    max: usize,
+    read: &std::sync::atomic::AtomicUsize,
+) -> Vec<Vec<(usize, String)>> {
+    const SCAN_NONE: Vec<(usize, String)> = Vec::new();
+    let mut hits = vec![SCAN_NONE; res.len()];
+    let Ok(bytes) = std::fs::read(path) else {
+        return hits;
+    };
+    read.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    if bytes[..bytes.len().min(8192)].contains(&0) {
+        return hits;
+    }
+    let Ok(text) = std::str::from_utf8(&bytes) else {
+        return hits;
+    };
+    for (idx, re) in res.iter().enumerate() {
+        let Some(re) = re else { continue };
+        for (line_no, line) in text.lines().enumerate() {
+            if re.is_match(line) {
+                let trimmed = line.trim();
+                let snippet = if trimmed.len() > 160 {
+                    let end = trimmed.floor_char_boundary(160);
+                    format!("{}...", &trimmed[..end])
+                } else {
+                    trimmed.to_string()
+                };
+                hits[idx].push((line_no + 1, snippet));
+                if hits[idx].len() >= max {
+                    break;
+                }
+            }
+        }
+    }
+    hits
+}
+
+/// Walk order is fixed by one sequential walker. Files are read and matched in chunks of `chunk` on `threads`
+/// threads, then merged in walk order, so the output equals a one-file-at-a-time search (`threads = 1`, `chunk = 1`).
+#[cfg(feature = "code")]
+fn code_search_with(
+    root: &Path,
+    patterns: &[String],
+    limit_per_pattern: usize,
+    threads: usize,
+    chunk: usize,
+) -> Result<(Value, FilesRead)> {
     const SEARCH_MAX_BYTES: usize = 8_400;
     const MAX_FILE_BYTES: u64 = 1_048_576;
+    let files_read = std::sync::atomic::AtomicUsize::new(0);
     let canon_root = std::fs::canonicalize(root)
         .with_context(|| format!("cannot canonicalize {}", root.display()))?;
     let max_matches = limit_per_pattern.min(50);
@@ -1109,7 +1169,7 @@ fn code_search(root: &Path, patterns: &[String], limit_per_pattern: usize) -> Re
         let fn_ignore =
             std::sync::Arc::new(std::sync::Mutex::new(crate::grep::FootnoteIgnore::default()));
         let walk_ignore = std::sync::Arc::clone(&fn_ignore);
-        for entry in ignore::WalkBuilder::new(&canon_root)
+        let walker = ignore::WalkBuilder::new(&canon_root)
             .follow_links(false)
             .hidden(false)
             .filter_entry(move |e| {
@@ -1130,77 +1190,79 @@ fn code_search(root: &Path, patterns: &[String], limit_per_pattern: usize) -> Re
                     .unwrap_or(true)
             })
             .build()
-            .flatten()
-        {
+            .flatten();
+        let regexes: Vec<Option<&regex::Regex>> = kinds
+            .iter()
+            .map(|k| match k {
+                SearchKind::Regex(_, re) => Some(re),
+                _ => None,
+            })
+            .collect();
+        let chunk = chunk.max(1);
+        let threads = threads.max(1);
+        let mut files = walker.filter_map(|entry| {
             let path = entry.path();
-            if !entry.file_type().is_some_and(|ft| ft.is_file()) {
-                continue;
-            }
-            if footnote_core::is_link(path) {
-                continue;
+            if !entry.file_type().is_some_and(|ft| ft.is_file()) || footnote_core::is_link(path) {
+                return None;
             }
             // The walk starts at the canonical root, skips links and applies the ignore rules to this same path in
             // `filter_entry`, so the entry's path is already canonical and checked: no second canonicalize or ignore pass.
-            let canon_file = path;
-            let rel = canon_file
+            let rel = path
                 .strip_prefix(&canon_root)
-                .unwrap_or(canon_file)
+                .unwrap_or(path)
                 .to_string_lossy()
                 .replace('\\', "/");
-
-            for (idx, kind) in kinds.iter().enumerate() {
-                if let SearchKind::Glob(_, re) = kind
-                    && per_pat_matches[idx].len() < max_matches
-                    && re.is_match(&rel)
-                {
-                    per_pat_matches[idx].push((rel.clone(), 0, String::new()));
-                }
-            }
-
-            // Every walked pattern is full: later files could only be discarded, so the result is already final.
-            if walked_full(&kinds, &per_pat_matches, max_matches) {
+            let readable = needs_read && entry.metadata().is_ok_and(|m| m.len() <= MAX_FILE_BYTES);
+            Some((rel, entry.into_path(), readable))
+        });
+        'walk: loop {
+            let batch: Vec<_> = files.by_ref().take(chunk).collect();
+            if batch.is_empty() {
                 break;
             }
-            if !needs_read {
-                continue;
-            }
-            if entry
-                .metadata()
-                .map(|m| m.len() > MAX_FILE_BYTES)
-                .unwrap_or(true)
-            {
-                continue;
-            }
-            let Ok(bytes) = std::fs::read(canon_file) else {
-                continue;
-            };
-            let probe = &bytes[..bytes.len().min(8192)];
-            if probe.contains(&0) {
-                continue;
-            }
-            let Ok(text) = std::str::from_utf8(&bytes) else {
-                continue;
-            };
-            for (idx, kind) in kinds.iter().enumerate() {
-                let SearchKind::Regex(_, re) = kind else {
-                    continue;
-                };
-                if per_pat_matches[idx].len() >= max_matches {
-                    continue;
+            // Read and match in parallel; the hits are independent of other files and capped at `max_matches`.
+            let scan = |(_, path, readable): &(String, PathBuf, bool)| {
+                if *readable {
+                    scan_file_hits(path, &regexes, max_matches, &files_read)
+                } else {
+                    Vec::new()
                 }
-                for (line_no, line) in text.lines().enumerate() {
-                    if re.is_match(line) {
-                        let trimmed = line.trim();
-                        let snippet = if trimmed.len() > 160 {
-                            let end = trimmed.floor_char_boundary(160);
-                            format!("{}...", &trimmed[..end])
-                        } else {
-                            trimmed.to_string()
-                        };
-                        per_pat_matches[idx].push((rel.clone(), line_no + 1, snippet));
+            };
+            let hits: Vec<Vec<Vec<(usize, String)>>> = if threads == 1 || batch.len() == 1 {
+                batch.iter().map(scan).collect()
+            } else {
+                let per = batch.len().div_ceil(threads);
+                std::thread::scope(|scope| {
+                    let handles: Vec<_> = batch
+                        .chunks(per)
+                        .map(|part| scope.spawn(|| part.iter().map(scan).collect::<Vec<_>>()))
+                        .collect();
+                    handles
+                        .into_iter()
+                        .flat_map(|h| h.join().unwrap_or_else(|e| std::panic::resume_unwind(e)))
+                        .collect()
+                })
+            };
+            // Merge in walk order, with the same per-file steps and cut-off as a sequential search.
+            for ((rel, _, _), file_hits) in batch.iter().zip(hits) {
+                for (idx, kind) in kinds.iter().enumerate() {
+                    if let SearchKind::Glob(_, re) = kind
+                        && per_pat_matches[idx].len() < max_matches
+                        && re.is_match(rel)
+                    {
+                        per_pat_matches[idx].push((rel.clone(), 0, String::new()));
+                    }
+                }
+                // Every walked pattern is full: later files could only be discarded, so the result is already final.
+                if walked_full(&kinds, &per_pat_matches, max_matches) {
+                    break 'walk;
+                }
+                for (idx, hit) in file_hits.into_iter().enumerate() {
+                    for (line_no, snippet) in hit {
                         if per_pat_matches[idx].len() >= max_matches {
                             break;
                         }
+                        per_pat_matches[idx].push((rel.clone(), line_no, snippet));
                     }
                 }
             }
@@ -1237,7 +1299,10 @@ fn code_search(root: &Path, patterns: &[String], limit_per_pattern: usize) -> Re
         sections.push(sec);
     }
 
-    Ok(pack_search_sections(sections, SEARCH_MAX_BYTES))
+    Ok((
+        pack_search_sections(sections, SEARCH_MAX_BYTES),
+        files_read.load(std::sync::atomic::Ordering::Relaxed),
+    ))
 }
 
 #[cfg(feature = "code")]
@@ -2002,6 +2067,59 @@ mod tests {
             assert_eq!(head, got);
         }
         assert_eq!(two.matches("needle_zz").count(), 1 + 2); // heading + two snippets
+    }
+
+    #[cfg(feature = "code")]
+    #[test]
+    fn code_search_parallel_output_equals_the_sequential_reference() {
+        let dir = tempfile::tempdir().unwrap();
+        for d in 0..6 {
+            let sub = dir.path().join(format!("d{d}"));
+            std::fs::create_dir_all(&sub).unwrap();
+            for i in 0..15 {
+                let body: String = (0..4)
+                    .map(|l| {
+                        format!(
+                            "hit_qq {d}-{i}-{l}
+other
+"
+                        )
+                    })
+                    .collect();
+                std::fs::write(sub.join(format!("f{i:02}.txt")), body).unwrap();
+            }
+        }
+        std::fs::write(dir.path().join("bin.dat"), b"hit_qq  ").unwrap();
+        let pats = [
+            "hit_qq".to_string(),
+            r"other\z".to_string(),
+            "glob:**/*.txt".to_string(),
+        ];
+        for limit in [3, 50] {
+            let (reference, ref_read) = code_search_with(dir.path(), &pats, limit, 1, 1).unwrap();
+            for (threads, chunk) in [(4, 7), (8, 64), (3, 1000)] {
+                let (got, read) =
+                    code_search_with(dir.path(), &pats, limit, threads, chunk).unwrap();
+                assert_eq!(
+                    got, reference,
+                    "limit {limit} threads {threads} chunk {chunk}"
+                );
+                // Work stays bounded: at most one extra chunk past the file that fills the limit.
+                assert!(read <= ref_read + chunk, "read {read} vs {ref_read}");
+            }
+            if limit == 3 {
+                let text = reference["text"].as_str().unwrap();
+                assert!(
+                    text.contains(
+                        "d0/f00.txt
+  1 hit_qq 0-0-0"
+                    ),
+                    "{text}"
+                );
+                assert!(ref_read <= 4, "sequential stops early, read {ref_read}");
+                assert!(!text.contains("d1/"), "{text}");
+            }
+        }
     }
 
     #[cfg(feature = "code")]

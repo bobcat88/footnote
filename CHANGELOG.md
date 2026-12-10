@@ -15,6 +15,7 @@ section is also its GitHub release notes.
 
 ### Performance
 
+- **`code_search` reads files on several threads (#647)**: the walk stays sequential, files are read and matched in chunks on up to 8 threads, and results are merged in walk order, so the output and the `max_matches` cut-off are byte-identical to the single-thread search.
 - **The launcher no longer re-runs a read after an odd daemon reply (#640)**: when the resident engine answered a window read with text that is not JSON, the launcher also spawned the engine for the same command. It now reports the bad reply as an error and spawns only when the daemon gave no answer.
 - **Hooks and usage reports stop re-reading the repo and logs (#636)**: a tool-use event reads the repository once and normalizes the event once instead of up to three and two times, `footnote gain` parses each ledger row once without copying every log line first, and a routing-decision lookup skips lines that do not hold the id instead of parsing every line of the log.
 - **Wrapped command output is scanned for secrets in one pass (#635)**: the 14 secret patterns now run as one regex set over the output instead of 14 separate scans, error links in test output query the code graph by its indexed path (one prepared statement, repeated `file:line` looked up once), and test output is cleaned in one buffer instead of one copy per line. Detection is unchanged.
