@@ -144,6 +144,18 @@ pub(crate) fn try_lock(db: &Path) -> Result<Option<GraphLock>> {
     try_lock_at(&lock_path(db))
 }
 
+/// `try_lock`, asked again a few times a few milliseconds apart: `updating` takes the lock for an instant just to test it, so a
+/// single refusal can come from a probe and not from a build or sync (#627). A real one outlasts these retries.
+fn try_lock_settled(db: &Path) -> Result<Option<GraphLock>> {
+    for _ in 0..3 {
+        if let Some(lock) = try_lock(db)? {
+            return Ok(Some(lock));
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    try_lock(db)
+}
+
 /// Non-blocking lock for background precise upgrades (`precise.lock`); `None` when another upgrade is running.
 pub(crate) fn try_lock_precise(db: &Path) -> Result<Option<GraphLock>> {
     try_lock_at(&precise_lock_path(db))
@@ -1554,50 +1566,56 @@ fn read_old(db: &Path) -> Result<Option<Old>> {
     }))
 }
 
+/// The one path every sync wrapper takes: the graph must exist, `acquire` yields its lock (`None` means skip), then
+/// `sync_locked` runs and the cached freshness answer is dropped, so no wrapper can forget `forget_check`.
+fn with_lock(
+    root: &Path,
+    db: &Path,
+    inline: bool,
+    acquire: impl FnOnce() -> Result<Option<GraphLock>>,
+) -> Result<Option<Value>> {
+    ensure_graph(db)?;
+    let Some(_lock) = acquire()? else {
+        return Ok(None);
+    };
+    let out = sync_locked(root, db, inline);
+    forget_check(db);
+    out.map(Some)
+}
+
 /// Bring the graph of `root` up to date with the files on disk: waits for any running build or sync of it first. A graph
 /// without sync tables (built before #416), or a compiler graph with a large change set, is rebuilt in full (`index`).
 pub fn sync(root: &Path, db: &Path) -> Result<Value> {
-    ensure_graph(db)?;
-    let _lock = lock(db)?;
-    let out = sync_locked(root, db, false);
-    forget_check(db);
-    out
+    with_lock(root, db, false, || lock(db).map(Some)).map(Option::unwrap_or_default)
 }
 
 /// `sync` when this graph's lock is free, else `None` at once (another build or sync is running). Made for queries: it never
 /// runs a full build, which can take minutes with a compiler indexer; when one is needed the answer's `sync` is
 /// `NEEDS_FULL` and the graph is left as it was.
 pub fn try_sync(root: &Path, db: &Path) -> Result<Option<Value>> {
-    ensure_graph(db)?;
-    let Some(_lock) = try_lock(db)? else {
-        return Ok(None);
-    };
-    let out = sync_locked(root, db, true);
-    forget_check(db);
-    out.map(Some)
+    with_lock(root, db, true, || try_lock_settled(db))
 }
 
 /// What hooks run after an edit: `sync`, with at most one process waiting behind a running sync. `None` when another one
 /// already waits: it takes the lock after the running sync and sees this change too.
 pub fn sync_queued(root: &Path, db: &Path) -> Result<Option<Value>> {
-    ensure_graph(db)?;
-    let queue = std::fs::File::options()
-        .read(true)
-        .write(true)
-        .create(true)
-        .truncate(false)
-        .open(db.with_extension("queue"))?;
-    match queue.try_lock() {
-        Ok(()) => {}
-        Err(std::fs::TryLockError::WouldBlock) => return Ok(None),
-        Err(std::fs::TryLockError::Error(e)) => return Err(e.into()),
-    }
-    let _lock = lock(db)?;
-    // Holding the graph's lock now: a newer change may queue the next waiter.
-    drop(queue);
-    let out = sync_locked(root, db, false);
-    forget_check(db);
-    out.map(Some)
+    with_lock(root, db, false, || {
+        let queue = std::fs::File::options()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(db.with_extension("queue"))?;
+        match queue.try_lock() {
+            Ok(()) => {}
+            Err(std::fs::TryLockError::WouldBlock) => return Ok(None),
+            Err(std::fs::TryLockError::Error(e)) => return Err(e.into()),
+        }
+        let held = lock(db)?;
+        // Holding the graph's lock now: a newer change may queue the next waiter.
+        drop(queue);
+        Ok(Some(held))
+    })
 }
 
 pub(crate) struct WarmSummary {

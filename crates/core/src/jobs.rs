@@ -193,6 +193,10 @@ pub fn list(state: &Path) -> Result<Value> {
             && now_ms().saturating_sub(v["updated"].as_u64().unwrap_or(0)) > KEEP_FINISHED
         {
             let _ = std::fs::remove_file(&path);
+            // The job is not running (finished, or its process is gone): a cancel marker left by a kill is litter (#628).
+            if let Some(id) = path.file_stem().and_then(|s| s.to_str()) {
+                clear_cancel(state, id);
+            }
             continue;
         }
         jobs.push(v);
@@ -529,6 +533,36 @@ mod tests {
         let jobs = listed["jobs"].as_array().unwrap();
         assert_eq!(jobs.len(), 1);
         assert_eq!(jobs[0]["state"], "cancelled");
+    }
+
+    #[test]
+    fn expired_job_records_take_their_cancel_marker_along() {
+        let t = tempfile::tempdir().unwrap();
+        let dir = t.path().join("jobs");
+        std::fs::create_dir(&dir).unwrap();
+        let now = now_ms();
+        let old = now - KEEP_FINISHED - 1;
+        // A job killed after its cancel was requested, past the keep time; a recent one that is still running.
+        std::fs::write(
+            dir.join("dead.json"),
+            json!({"state":"running","pid":0,"started":old,"updated":old}).to_string(),
+        )
+        .unwrap();
+        std::fs::write(dir.join("dead.cancel"), b"1").unwrap();
+        std::fs::write(
+            dir.join("live.json"),
+            json!({"state":"running","pid":std::process::id(),"started":now,"updated":now})
+                .to_string(),
+        )
+        .unwrap();
+        std::fs::write(dir.join("live.cancel"), b"1").unwrap();
+        list(t.path()).unwrap();
+        assert!(!dir.join("dead.json").exists());
+        assert!(!dir.join("dead.cancel").exists(), "marker of a removed job");
+        assert!(
+            dir.join("live.cancel").exists(),
+            "running job keeps its marker"
+        );
     }
 
     #[test]
