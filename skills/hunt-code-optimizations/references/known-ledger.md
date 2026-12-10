@@ -8,10 +8,10 @@ Do **not** re-report already shipped work, open PRs/issues, or rejected ADR deci
 - **#256**: Reuse `hook::check_repo(cwd)` in `hook::stop_git_status` (`src/hook.rs`), daemon pre-auth handshake timeout (`src/mcp.rs`), `WaitNamedPipeW` retry & `FILE_FLAG_FIRST_PIPE_INSTANCE` (`src/daemon.rs`).
 - **#257**: Replace `texting_robots` with in-tree ~120-LOC RFC 9309 parser (`crates/library/src/crawl.rs`).
 - **#258–#265**: Security/correctness fixes on skill taint/rewrite bypass, refactor rollback truncation, `installer.yml` permissions, `provision_embeddings.py` SHA pins, `.footnoteignore` / `.git/` guards in code read/refactor, hook taint/temp-path bypasses, agent skill mutation locking.
-- **#33**: External DB servers (Postgres/pgvector, LanceDB, HelixDB) — rejected for Footnote's embedded `<= 100k` architecture.
-- **#56**: Binary bloat / Dev Drive measurement tracking.
-- **#57**: Runtime speed candidates (`mimalloc`, PGO, `compio`, SIMD distance) — tracked epic/story; only reference with concrete measured code paths/caveats not yet covered.
-- **#69**: `[Epic] Experimental Full-Stack Optimization & Next-Gen Memory Architecture`.
+- **#31**: External DB servers (Postgres/pgvector, LanceDB, HelixDB) — rejected for Footnote's embedded `<= 100k` architecture.
+- **#54**: Binary bloat / Dev Drive measurement tracking.
+- **#55**: Runtime speed candidates (`mimalloc`, PGO, `compio`, SIMD distance) — tracked epic/story; only reference with concrete measured code paths/caveats not yet covered.
+- **#67**: `[Epic] Experimental Full-Stack Optimization & Next-Gen Memory Architecture`.
 
 ## Shipped or Audited in ADRs 0004–0012 — Exclude Duplicates
 - **ADR 0004 (`LIB-46`)**: Dynamic `pdfium-render 0.9.6` replacing Python for digital PDFs.

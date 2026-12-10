@@ -298,12 +298,12 @@
       "description": "Use when auditing Rust, TypeScript/React, or Python crates across multiple deep passes for algorithmic speedups, arXiv research transfer, better dependencies, zero-cost robustness, and code simplification. Runs scan_hotspots.py and audit_deps.py to map hot loops, allocations, and crate bloat.",
       "path": "skills/hunt-code-optimizations",
       "skill_md": "skills/hunt-code-optimizations/SKILL.md",
-      "content_sha256": "d73872b67ba55e60645be954f4fd7f31e980fd770c36fdd7ebc0c1a88b1c2f31",
-      "skill_hash": "d73872b67ba55e60",
+      "content_sha256": "7d8996bc549f12ba008bbc032c6c204997b20ca0531d456a675e5e19df4bbbeb",
+      "skill_hash": "7d8996bc549f12ba",
       "proof_status": "sourced-baseline",
       "security_review": {
         "status": "passed",
-        "reviewed": "2026-11-28",
+        "reviewed": "2026-12-10",
         "source_hash_matches": true
       },
       "skill_md_lines": 38,
