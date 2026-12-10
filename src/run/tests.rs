@@ -1,0 +1,1282 @@
+#[cfg(all(feature = "memory", feature = "code"))]
+#[test]
+fn read_only_test_and_lint_runs_skip_code_sync_but_fixers_do_not() {
+    for ok in [
+        "python -m unittest discover tests",
+        "pytest -q",
+        "ruff check src",
+        "mypy src",
+        "flake8 .",
+        "cargo test",
+        "cargo clippy --all-targets",
+        "cargo check --workspace",
+        "python tools/lint_check.py",
+    ] {
+        assert!(is_read_only_shell_command(ok), "{ok}");
+    }
+    for bad in [
+        "cargo fmt",
+        "ruff format .",
+        "ruff check --fix .",
+        "cargo clippy --fix --allow-dirty",
+        "pytest > log.txt",
+        "python tools/lint_check.py --fix",
+        "python -m pip install x",
+        "cargo test; cargo fmt",
+    ] {
+        assert!(!is_read_only_shell_command(bad), "{bad}");
+    }
+}
+
+#[cfg(feature = "code")]
+#[test]
+fn small_whole_file_read_skips_outline_without_reading_it() {
+    let dir = tempfile::tempdir().unwrap();
+    let f = dir.path().join("tiny.rs");
+    std::fs::write(&f, "fn a() {}\n").unwrap();
+    let event = json!({"tool_name": "Read", "tool_input": {"file_path": f}});
+    assert!(outline_instead(&event, "claude-code").is_none());
+}
+
+use super::*;
+
+/// #540: the estimate and the final footer come from one formatter, so a stored footer with the placeholder
+/// handle is as long as the real one (handles are `h-` plus 12 hex digits).
+#[test]
+fn build_footer_variants_and_placeholder_parity() {
+    let fam = CommandFamily::CargoTest;
+    let stored = build_footer(fam, 1000, 100, Some("h-abcdef012345"), false, false);
+    assert_eq!(
+        stored,
+        "\n[footnote: cargo-test 1000B -> 100B (-90%) | full: footnote output h-abcdef012345 [--grep|--search pat]]\n"
+    );
+    let provisional = build_footer(fam, 1000, 100, Some(PLACEHOLDER_HANDLE), false, false);
+    assert_eq!(provisional.len(), stored.len());
+
+    assert_eq!(
+        build_footer(fam, 1000, 100, None, false, true),
+        "\n[footnote: cargo-test 1000B -> 100B (-90%) | full output not stored: potential credentials detected]\n"
+    );
+    assert_eq!(
+        build_footer(fam, 1000, 100, None, false, false),
+        "\n[footnote: cargo-test 1000B -> 100B (-90%)]\n"
+    );
+    assert_eq!(
+        build_footer(fam, 1000, 100, Some("h-abcdef012345"), true, false),
+        "\n"
+    );
+    assert_eq!(
+        build_footer(fam, 0, 0, None, false, false),
+        "
+[footnote: cargo-test 0B -> 0B (-0%)]
+"
+    );
+}
+
+#[test]
+fn decide_keeps_raw_unless_footer_saves_bytes() {
+    let fam = CommandFamily::CargoTest;
+    let body = "x".repeat(300);
+    let padded = format!(
+        "{body}
+
+"
+    );
+    assert_eq!(
+        decide(fam, 1000, &padded, true, false, false),
+        Outcome::Filtered(body.clone())
+    );
+    // The smallest raw size that saves bytes: one byte less passes through raw.
+    let first = (301..2000)
+        .find(|&raw| decide(fam, raw, &body, true, false, false) != Outcome::Raw)
+        .expect("a raw size that saves bytes");
+    let footer = build_footer(fam, first, 300, Some(PLACEHOLDER_HANDLE), false, false);
+    assert_eq!(300 + footer.len() + 1, first);
+    assert_eq!(
+        decide(fam, first - 1, &body, true, false, false),
+        Outcome::Raw
+    );
+    // No footer: only the newline counts.
+    assert_eq!(decide(fam, 301, &body, true, true, false), Outcome::Raw);
+    assert_eq!(
+        decide(fam, 302, &body, true, true, false),
+        Outcome::Filtered(body)
+    );
+}
+
+/// #345: a quote in an argument without whitespace (`grep -n '"discover' f`) reached MSYS programs such as Git's
+/// grep unquoted, so they swallowed the next arguments into the pattern, then scanned `.` or waited on stdin.
+/// Batch programs keep Rust's own argument escaping, the only one safe for `cmd.exe`.
+#[cfg(windows)]
+#[test]
+fn batch_programs_keep_rust_escaping() {
+    assert!(is_batch(std::ffi::OsStr::new(r"C:\node\npm.CMD")));
+    assert!(is_batch(std::ffi::OsStr::new("build.bat")));
+    assert!(!is_batch(std::ffi::OsStr::new(r"C:\Git\usr\bin\grep.exe")));
+    assert!(!is_batch(std::ffi::OsStr::new("grep")));
+}
+
+#[cfg(windows)]
+#[test]
+fn quote_in_a_bare_argument_does_not_swallow_the_next_argument() {
+    let program = resolve_program("grep");
+    if !Path::new(&program).is_file() {
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    fs::write(
+        dir.path().join("y.txt"),
+        "\"zzqq
+plain
+",
+    )
+    .unwrap();
+    // `-r` with a directory: a swallowed directory would make grep scan the current folder instead of hanging on stdin.
+    let cmd = vec![
+        "grep".to_string(),
+        "-rn".to_string(),
+        "\"zzqq".to_string(),
+        dir.path().to_string_lossy().into_owned(),
+    ];
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let _ = tx.send(spawn_and_capture(&cmd, false, false));
+    });
+    let (out, code, _) = rx
+        .recv_timeout(Duration::from_secs(20))
+        .expect("grep hung: the quote swallowed the file argument")
+        .unwrap();
+    assert_eq!(code, 0);
+    assert!(out.unwrap().contains("y.txt:1:\"zzqq"));
+}
+
+/// #350: `echo a | footnote run --stdin --family listing` has no command, and used to panic on `command[1..]`.
+#[test]
+fn listing_family_without_a_command_does_not_panic() {
+    assert!(!listing_shows_time(CommandFamily::Listing, &[]));
+    let ls_t: Vec<String> = ["ls", "-lt"].map(String::from).into();
+    assert!(listing_shows_time(CommandFamily::Listing, &ls_t));
+}
+
+#[test]
+fn git_log_compaction_keeps_utf8_commit_tokens_whole() {
+    let output = super::filter_git_log("commit ééé€\n\n    Example subject\n");
+    assert!(output.starts_with("ééé "), "{output}");
+    assert!(output.contains("Example subject"), "{output}");
+}
+
+/// #679: a node test file that fails on load keeps the error that says why, not only `'test failed'`.
+#[test]
+fn node_test_keeps_the_error_header_of_a_file_that_failed_to_load() {
+    let raw = "node:internal/modules/package_json_reader:343\n  throw new ERR_MODULE_NOT_FOUND(packageName);\n\n\
+            Error [ERR_MODULE_NOT_FOUND]: Cannot find package '@tauri-apps/api' imported from src/data.js\n    \
+            at Object.getPackageJSONURL (node:internal/modules/package_json_reader:343:9)\n\
+            ✖ src\\grid.test.js (41.6ms)\n✔ groups by language (4.8ms)\nℹ tests 2\nℹ pass 1\nℹ fail 1\n";
+    let out = filter_test_runner(raw);
+    assert!(
+        out.contains("Error [ERR_MODULE_NOT_FOUND]: Cannot find package '@tauri-apps/api'"),
+        "{out}"
+    );
+    assert!(!out.contains("getPackageJSONURL"), "{out}");
+    let py =
+        filter_test_runner("ModuleNotFoundError: No module named 'yaml'\nError handling is fine\n");
+    assert!(
+        py.contains("ModuleNotFoundError: No module named 'yaml'"),
+        "{py}"
+    );
+}
+
+/// #543: a `go test` package that does not compile keeps its compiler errors, not only `FAIL<TAB>pkg [build failed]`.
+#[test]
+fn go_test_build_failure_keeps_the_compiler_errors() {
+    let raw = "ok  \texample.com/a\t0.012s\nok  \texample.com/b\t0.015s\nok  \texample.com/c\t0.011s\n\
+            # example.com/d [example.com/d.test]\n\
+            ./d_test.go:5:2: undefined: foo\n\
+            ./d_test.go:9:14: cannot use x (variable of type int) as string value\n\
+            FAIL\texample.com/d [build failed]\nFAIL\n";
+    assert!(raw.len() > TEST_RUNNER_PASSTHROUGH_BYTES);
+    let out = filter_test_runner(raw);
+    for want in [
+        "# example.com/d [example.com/d.test]",
+        "./d_test.go:5:2: undefined: foo",
+        "./d_test.go:9:14: cannot use x",
+        "FAIL\texample.com/d [build failed]",
+    ] {
+        assert!(out.contains(want), "{want} missing from {out}");
+    }
+    assert!(!out.contains("example.com/a"), "{out}");
+    // A timeout prints `panic:` with no `--- FAIL:` block before it.
+    let timeout = format!(
+        "{}panic: test timed out after 10m0s\n\trunning tests:\nFAIL\texample.com/e\t600.003s\n",
+        "ok  \texample.com/a\t0.012s\n".repeat(8)
+    );
+    let out = filter_test_runner(&timeout);
+    assert!(out.contains("panic: test timed out after 10m0s"), "{out}");
+    // Passing tests with their own log lines stay out, and the all-passing shortcut is unchanged.
+    let passing = "=== RUN   TestA\n    a_test.go:12: logged\n--- PASS: TestA (0.00s)\nPASS\nok  \texample.com/a\t0.012s\n"
+            .repeat(3);
+    assert_eq!(filter_test_runner(&passing), "tests: ok");
+}
+
+/// #303: a heredoc is never rewritten, and a rewrite never brings a command close to the length at which Claude
+/// Code on Windows fails it.
+#[test]
+fn heredocs_and_long_commands_pass_through_unchanged() {
+    for cmd in [
+        "cat <<'EOF'\nhello $x 'q' \"r\"\nEOF",
+        "cd x && cat > notes.md <<'EOF'\nit's `here`\nEOF\ngit status",
+        "git commit -qm \"$(cat <<'EOF'\nfix: x\n\nbody\nEOF\n)\" && git push",
+        "python - <<\"PY\"\nprint('a')\nPY",
+    ] {
+        assert_eq!(rewrite_command(cmd), None, "{cmd}");
+    }
+    let near_limit = format!("echo '{}' && git status", "x".repeat(6_960));
+    assert!(quoted_len(&near_limit) <= REWRITE_MAX_LEN);
+    assert_eq!(
+        rewrite_command(&near_limit),
+        None,
+        "the rewrite would cross {REWRITE_MAX_LEN}"
+    );
+    let short = format!("echo '{}' && git status", "x".repeat(100));
+    assert!(rewrite_command(&short).is_some());
+}
+
+/// #303: a Bash command too long for Claude Code on Windows is refused with a reason that names the cause, since
+/// bash would only report an unmatched quote. Other agents and platforms run it as sent.
+#[test]
+fn claude_windows_bash_refuses_a_command_over_the_length_limit() {
+    let long = format!("cat > f.txt <<'EOF'\n{}\nEOF", "line\n".repeat(1_700));
+    let event = |extra: Value| {
+        let mut e = json!({"hook_event_name": "PreToolUse", "tool_name": "Bash",
+                "tool_input": {"command": long}, "session_id": "s"});
+        e.as_object_mut()
+            .unwrap()
+            .extend(extra.as_object().unwrap().clone());
+        e
+    };
+    let claude = pre_tool_use_hook(&event(json!({})));
+    if cfg!(windows) {
+        let out = claude.expect("refused");
+        assert_eq!(out["hookSpecificOutput"]["permissionDecision"], "deny");
+        let reason = out["hookSpecificOutput"]["permissionDecisionReason"]
+            .as_str()
+            .unwrap();
+        assert!(
+            reason.contains("7,800") && reason.contains("Write tool"),
+            "{reason}"
+        );
+    } else {
+        assert!(claude.is_none());
+    }
+    assert!(pre_tool_use_hook(&event(json!({"turn_id": "t"}))).is_none());
+    let short = json!({"hook_event_name": "PreToolUse", "tool_name": "Bash",
+            "tool_input": {"command": "cat > f.txt <<'EOF'\nx\nEOF"}, "session_id": "s"});
+    assert!(pre_tool_use_hook(&short).is_none());
+}
+
+#[cfg(unix)]
+fn shell_event(tool: &str, command: &str, cwd: &str) -> Value {
+    json!({"hook_event_name": "PreToolUse", "tool_name": tool, "tool_input": {"command": command},
+            "cwd": cwd, "session_id": "s"})
+}
+
+/// #349: a Windows agent that reaches the Linux build through `wsl.exe` sends its Windows cwd. Its command never
+/// runs in WSL, so the rewrite is skipped and logged as `windows-agent`; a Linux cwd still rewrites.
+#[cfg(unix)]
+#[test]
+fn windows_agent_cwd_is_never_rewritten_on_unix() {
+    for (tool, cwd) in [
+        ("PowerShell", r"\\wsl.localhost\Ubuntu\home\u\repo"),
+        ("PowerShell", "//wsl.localhost/Ubuntu/home/u/repo"),
+        ("Bash", r"C:\work\repo"),
+        ("Bash", "D:/work/repo"),
+    ] {
+        let event = shell_event(tool, "git status", cwd);
+        let (agent, tool) = hook_agent_tool(&event);
+        let (decision, _) = hook_decision(&event, agent, tool);
+        assert!(
+            matches!(decision, HookDecision::Pass("windows-agent")),
+            "{tool} {cwd}"
+        );
+        assert!(pre_tool_use_hook(&event).is_none(), "{tool} {cwd}");
+    }
+    let dir = tempfile::tempdir().unwrap();
+    log_hook_decision(
+        dir.path(),
+        "claude-code",
+        "PowerShell",
+        Some("git"),
+        &HookDecision::Pass("windows-agent"),
+    );
+    let row: Value = serde_json::from_str(
+        fs::read_to_string(dir.path().join("usage").join(LEAN_HOOK_LOG))
+            .unwrap()
+            .trim(),
+    )
+    .unwrap();
+    assert_eq!(
+        (row["decision"].as_str(), row["reason"].as_str()),
+        (Some("pass"), Some("windows-agent"))
+    );
+    let linux = shell_event("Bash", "git status", "/home/u/repo");
+    assert!(pre_tool_use_hook(&linux).is_some());
+}
+
+/// #349: a tool named PowerShell runs PowerShell on every OS, so `ls` (an alias of Get-ChildItem) is not rewritten.
+#[test]
+fn powershell_tool_means_powershell_everywhere() {
+    assert!(matches!(
+        shell_for_agent("claude-code", "PowerShell"),
+        Shell::PowerShell
+    ));
+    assert!(!would_rewrite("ls", "claude-code", "PowerShell"));
+}
+
+#[test]
+fn windows_cwd_forms() {
+    for cwd in [
+        r"C:\x",
+        "c:/x",
+        "C:",
+        r"\\wsl.localhost\Ubuntu",
+        r"\\server\share",
+        "//wsl.localhost/Ubuntu/x",
+        "//wsl$/Ubuntu",
+    ] {
+        assert!(is_windows_cwd(cwd), "{cwd}");
+    }
+    for cwd in ["/home/u", "relative/C:", "", "C", "//etc"] {
+        assert!(!is_windows_cwd(cwd), "{cwd}");
+    }
+}
+
+#[test]
+fn log_hook_decision_attributes_all_agy_edit_tools_not_other() {
+    let dir = tempfile::tempdir().unwrap();
+    let cases = [
+        ("edit_file", "edit_file"),
+        ("write_file", "write_file"),
+        ("write_to_file", "write_to_file"),
+        ("Write_To_File", "write_to_file"),
+        ("sed_file", "sed_file"),
+        ("multi_edit", "multi_edit"),
+        ("replace_file_content", "replace_file_content"),
+        ("multi_replace_file_content", "multi_replace_file_content"),
+        ("Edit", "edit"),
+        ("edit", "edit"),
+        ("MultiEdit", "multiedit"),
+        ("Write", "write"),
+        ("apply_patch", "apply_patch"),
+        ("Apply_Patch", "apply_patch"),
+    ];
+    for (input_tool, expected_tool) in cases {
+        log_hook_decision(
+            dir.path(),
+            "antigravity",
+            input_tool,
+            None,
+            &HookDecision::Pass("edit-allow"),
+        );
+        let log = fs::read_to_string(dir.path().join("usage").join(LEAN_HOOK_LOG)).unwrap();
+        let last: Value = serde_json::from_str(log.lines().last().unwrap()).unwrap();
+        assert_eq!(last["tool"].as_str(), Some(expected_tool), "{input_tool}");
+        assert_ne!(last["tool"].as_str(), Some("other"), "{input_tool}");
+    }
+}
+
+/// Git Bash on Windows (not WSL's `bash.exe` in System32), `bash` elsewhere; `None` when there is none.
+fn test_bash() -> Option<PathBuf> {
+    let bash = if cfg!(windows) {
+        PathBuf::from("C:/Program Files/Git/bin/bash.exe")
+    } else {
+        PathBuf::from("bash")
+    };
+    Command::new(&bash)
+        .arg("--version")
+        .output()
+        .ok()
+        .filter(|o| o.status.success())
+        .map(|_| bash)
+}
+
+/// #303: a rewritten Claude Code Bash command still parses, and runs like the original. `fnrun` stands in for
+/// `footnote run`, running what follows `--` unchanged, so only the shell syntax around it is under test.
+#[test]
+fn rewritten_bash_commands_parse_and_run_like_the_original() {
+    let Some(bash) = test_bash() else {
+        eprintln!("skipped: no bash");
+        return;
+    };
+    let dir = tempfile::tempdir().unwrap();
+    fs::write(dir.path().join("a.txt"), "a\n").unwrap();
+    fs::write(dir.path().join("b.txt"), "b\n").unwrap();
+    let run = |script: &str, check_only: bool| {
+        let script = format!(
+            "fnrun() {{ while [ \"$1\" != -- ]; do shift; done; shift; \"$@\"; }}\n{script}"
+        );
+        let mut cmd = Command::new(&bash);
+        if check_only {
+            cmd.arg("-n");
+        }
+        let out = cmd
+            .args(["-c", &script])
+            .current_dir(dir.path())
+            .env("LC_ALL", "C")
+            .output()
+            .unwrap();
+        (
+            out.status.code(),
+            String::from_utf8_lossy(&out.stdout).replace("\r\n", "\n"),
+            String::from_utf8_lossy(&out.stderr).into_owned(),
+        )
+    };
+    let cases = [
+        "ls",
+        "ls -1 | head -1",
+        "ls -1 2>/dev/null | tail -1",
+        "ls # what's here? `x` $(y)",
+        "# list it's files\nls -1",
+        "ls \\\n  -1",
+        "ls -1\nfind . -name 'a*'",
+        "echo $'it\\'s' && ls -1",
+        "X='a b' ls -1 && echo \"say \\\"hi\\\" $X\"",
+        "for f in a b; do ls $f.txt; done",
+        "if ls a.txt; then echo yes; else echo no; fi",
+        "time ls -1 2>&1 | head -2",
+        "ls -1 nope 2>&1 || echo \"missing: it's fine\"",
+        "ls -1 &&\n  find . -name \"*.txt\" -newer nope 2>/dev/null; echo done",
+        "cat <<'EOF'\nhello $HOME 'q' `x`\nEOF",
+        "cat <<'EOF' && ls -1\nbody\nEOF",
+        "git commit -m \"$(cat <<'EOF'\nfix: x\nEOF\n)\" 2>/dev/null; echo after",
+    ];
+    let mut rewritten = 0;
+    for cmd in cases {
+        let Some(new) = rewrite_command_in(cmd, "fnrun", Shell::Posix) else {
+            continue;
+        };
+        rewritten += 1;
+        let (code, _, err) = run(&new, true);
+        assert_eq!(code, Some(0), "{new:?} does not parse: {err}");
+        let (want_code, want_out, _) = run(cmd, false);
+        let (got_code, got_out, err) = run(&new, false);
+        assert_eq!(
+            (got_code, &got_out),
+            (want_code, &want_out),
+            "{cmd:?} became {new:?}: {err}"
+        );
+    }
+    assert!(rewritten >= 12, "only {rewritten} cases were rewritten");
+}
+
+/// #546 / #576: a rewrite must not answer `allow`, or the host skips the prompt it would show for consequential
+/// or policy-gated commands. Claude Code gets `updatedInput` with no decision; Codex (verified on 0.174.0) requires
+/// `permissionDecision: "allow"` for `updatedInput`, so it is left alone on destructive and normal commands alike.
+#[test]
+fn rewrite_never_grants_permission() {
+    let make_event = |cmd: &str, extra: Value| {
+        let mut e = json!({"hook_event_name": "PreToolUse", "tool_name": "Bash",
+                "tool_input": {"command": cmd}, "session_id": "s"});
+        e.as_object_mut()
+            .unwrap()
+            .extend(extra.as_object().unwrap().clone());
+        e
+    };
+    for cmd in [
+        "git push --force origin main",
+        "gh pr merge 12 --squash",
+        "make deploy",
+        "git status",
+        "git diff",
+        "rg TODO src",
+        "cargo test",
+    ] {
+        let claude = pre_tool_use_hook(&make_event(cmd, json!({})))
+            .unwrap_or_else(|| panic!("{cmd:?} should be rewritten for Claude Code"));
+        let out = &claude["hookSpecificOutput"];
+        assert!(
+            out["updatedInput"]["command"]
+                .as_str()
+                .unwrap()
+                .contains("run -- "),
+            "{cmd:?}: {claude}"
+        );
+        assert!(out.get("permissionDecision").is_none(), "{cmd:?}: {claude}");
+        assert!(
+            pre_tool_use_hook(&make_event(cmd, json!({"turn_id": "t"}))).is_none(),
+            "{cmd:?}: Codex cannot rewrite without allow"
+        );
+    }
+    // Non-rewritten destructive commands must also never receive `allow` on either host.
+    for cmd in ["rm -rf target", "rm -rf /tmp/example"] {
+        for extra in [json!({}), json!({"turn_id": "t"})] {
+            let out = pre_tool_use_hook(&make_event(cmd, extra));
+            assert!(
+                out.is_none(),
+                "{cmd:?}: destructive command must not be rewritten or allowed: {out:?}"
+            );
+        }
+    }
+}
+
+/// #573: Codex's shell may not have `footnote` on PATH. #546: Codex now gets no rewrite at all (it needs `allow`).
+#[test]
+fn codex_is_left_alone() {
+    let event = |extra: Value| {
+        let mut e = json!({"hook_event_name": "PreToolUse", "tool_name": "Bash",
+                "tool_input": {"command": "git log -3"}, "session_id": "s"});
+        e.as_object_mut()
+            .unwrap()
+            .extend(extra.as_object().unwrap().clone());
+        e
+    };
+    assert!(pre_tool_use_hook(&event(json!({"turn_id": "t"}))).is_none());
+    let claude = pre_tool_use_hook(&event(json!({}))).unwrap();
+    assert!(
+        claude["hookSpecificOutput"]["updatedInput"]["command"]
+            .as_str()
+            .unwrap()
+            .ends_with("run -- git log -3")
+    );
+    assert_eq!(
+        format_exe_for_shell(
+            Path::new("C:/Program Files/footnote/footnote.exe"),
+            Shell::PowerShell
+        ),
+        "& \"C:/Program Files/footnote/footnote.exe\""
+    );
+}
+
+#[test]
+fn classifies_all_five_core_families() {
+    let v = |s: &str| s.split(' ').map(String::from).collect::<Vec<_>>();
+    assert_eq!(
+        classify_command(&v("cargo test --workspace")),
+        CommandFamily::CargoTest
+    );
+    assert_eq!(
+        classify_command(&v("cargo clippy --all-targets")),
+        CommandFamily::CargoBuild
+    );
+    assert_eq!(classify_command(&v("pytest -q")), CommandFamily::TestRunner);
+    assert_eq!(
+        classify_command(&v("node --test a.test.js")),
+        CommandFamily::TestRunner
+    );
+    assert_eq!(classify_command(&v("git status")), CommandFamily::Git);
+    assert_eq!(classify_command(&v("git diff")), CommandFamily::Git);
+    assert_eq!(classify_command(&v("rg TODO src")), CommandFamily::Search);
+    assert_eq!(classify_command(&v("git grep foo")), CommandFamily::Search);
+    assert_eq!(classify_command(&v("ruff check .")), CommandFamily::Linter);
+    assert_eq!(classify_command(&v("tsc --noEmit")), CommandFamily::Linter);
+}
+
+#[test]
+fn rewrite_command_skips_pipes_redirects_chains_and_footnote() {
+    assert_eq!(
+        rewrite_command("cargo test --workspace").as_deref(),
+        Some("footnote run -- cargo test --workspace")
+    );
+    assert_eq!(
+        rewrite_command("git status").as_deref(),
+        Some("footnote run -- git status")
+    );
+    assert_eq!(rewrite_command("rg foo src | sort"), None);
+    assert_eq!(rewrite_command("cargo test > out.txt"), None);
+    assert_eq!(rewrite_command("footnote run -- cargo test"), None);
+    assert_eq!(rewrite_command("rtk cargo test"), None);
+    assert_eq!(rewrite_command("echo $(whoami)"), None);
+    assert_eq!(rewrite_command("env"), None);
+}
+
+/// #565: agents send compound lines; each filtered part is wrapped and every other byte is kept.
+#[test]
+fn rewrite_command_wraps_each_filtered_part_of_a_compound_line() {
+    let cases: &[(&str, Option<&str>)] = &[
+        // Bash, as Claude Code writes it.
+        (
+            "cd D:/x && cargo test --test mcp 2>&1 | head -40",
+            Some("cd D:/x && footnote run -- cargo test --test mcp 2>&1 | head -40"),
+        ),
+        (
+            "git status && git diff",
+            Some("footnote run -- git status && footnote run -- git diff"),
+        ),
+        (
+            "cargo fmt --check && cargo test --test lean_d2 && git status -s",
+            Some(
+                "footnote run -- cargo fmt --check && footnote run -- cargo test --test lean_d2 && footnote run -- git status -s",
+            ),
+        ),
+        (
+            "rg -n \"fn tag\" crates | head -20",
+            Some("footnote run -- rg -n \"fn tag\" crates | head -20"),
+        ),
+        (
+            "RUST_LOG=debug cargo test",
+            Some("RUST_LOG=debug footnote run -- cargo test"),
+        ),
+        (
+            "cargo test 2>&1 || echo failed",
+            Some("footnote run -- cargo test 2>&1 || echo failed"),
+        ),
+        // PowerShell, as Antigravity and Codex write it.
+        (
+            "Set-Location D:\\x; rg -n foo src",
+            Some("Set-Location D:\\x; footnote run -- rg -n foo src"),
+        ),
+        (
+            "$env:RUSTC_WRAPPER = ''\ncargo fmt --all &&\ncargo test --test mcp",
+            Some(
+                "$env:RUSTC_WRAPPER = ''\nfootnote run -- cargo fmt --all &&\nfootnote run -- cargo test --test mcp",
+            ),
+        ),
+        (
+            "git diff --stat | Select-Object -First 20",
+            Some("footnote run -- git diff --stat | Select-Object -First 20"),
+        ),
+        (
+            "Write-Host \"=== a; b ===\"; git log --oneline -3",
+            Some("Write-Host \"=== a; b ===\"; footnote run -- git log --oneline -3"),
+        ),
+        // Separators inside quotes and comments are not separators.
+        ("echo \"a && cargo test\"", None),
+        (
+            "git commit -m \"a && cargo test\"",
+            Some("footnote run -- git commit -m \"a && cargo test\""),
+        ),
+        ("echo 'x; cargo test'", None),
+        ("# cargo test; git status\necho hi", None),
+        // Output that goes somewhere a filter would change is left alone.
+        ("cargo test | grep FAILED", None),
+        (
+            "git diff > patch.txt && git status",
+            Some("git diff > patch.txt && footnote run -- git status"),
+        ),
+        ("cargo test >&2", None),
+        ("cargo test &> log.txt", None),
+        ("git log | wc -l", None),
+        // `footnote run` ends with a note line, which `tail` and `-Last` would return instead of the program's.
+        (
+            "cargo test 2>&1 | tail -5",
+            Some("footnote run --no-footer -- cargo test 2>&1 | tail -5"),
+        ),
+        (
+            "git log --oneline | Select-Object -Last 3",
+            Some("footnote run --no-footer -- git log --oneline | Select-Object -Last 3"),
+        ),
+        ("cargo test 2>&1 | tail -n +5", None),
+        ("cargo test 2>&1 | tail -f", None),
+        // Global options before the subcommand.
+        (
+            "git -C D:/x status --short",
+            Some("footnote run -- git -C D:/x status --short"),
+        ),
+        (
+            "cargo +nightly test -p core",
+            Some("footnote run -- cargo +nightly test -p core"),
+        ),
+        (
+            "git -C D:/x fetch -q origin",
+            Some("footnote run -- git -C D:/x fetch -q origin"),
+        ),
+        // Stderr sent elsewhere stays out of the filtered output and goes where the agent sent it.
+        (
+            "git diff --nope 2>/dev/null && echo ok",
+            Some("footnote run --raw-stderr -- git diff --nope 2>/dev/null && echo ok"),
+        ),
+        (
+            "git status 2>$null",
+            Some("footnote run --raw-stderr -- git status 2>$null"),
+        ),
+        (
+            "ls docs 2>/dev/null | tail -3",
+            Some("footnote run --no-footer --raw-stderr -- ls docs 2>/dev/null | tail -3"),
+        ),
+        // A part with a group is left alone; the parts around it are still rewritten.
+        (
+            "cd x && cargo build; echo \"$?\" && (cd y && cargo test); git status",
+            Some(
+                "cd x && footnote run -- cargo build; echo \"$?\" && (cd y && cargo test); footnote run -- git status",
+            ),
+        ),
+        (
+            "if ($LASTEXITCODE -eq 0) { cargo test }\ngit push -q origin main",
+            Some(
+                "if ($LASTEXITCODE -eq 0) { cargo test }\nfootnote run -- git push -q origin main",
+            ),
+        ),
+        (
+            "for f in a b; do git show $f; done",
+            Some("for f in a b; do footnote run -- git show $f; done"),
+        ),
+        (
+            "if cargo test; then git push; fi",
+            Some("if footnote run -- cargo test; then footnote run -- git push; fi"),
+        ),
+        (
+            "wc -l < x.txt && git status",
+            Some("wc -l < x.txt && footnote run -- git status"),
+        ),
+        // A loop whose output is piped or redirected carries its body's output there.
+        ("for f in a b; do git show $f; done | grep x", None),
+        ("for f in a b; do git show $f; done > all.txt", None),
+        // Commands that wait on the user or keep running.
+        ("git commit", None),
+        ("git rebase -i HEAD~3", None),
+        ("git add -p", None),
+        (
+            "git commit -qam \"x\" && git push",
+            Some("footnote run -- git commit -qam \"x\" && footnote run -- git push"),
+        ),
+        ("npx vite --port 5391", None),
+        ("npm run dev", None),
+        ("docker logs -f api", None),
+        (
+            "npx -y wrangler@4 deploy --dry-run 2>&1",
+            Some("footnote run -- npx -y wrangler@4 deploy --dry-run 2>&1"),
+        ),
+        (
+            "npm ci && npx tauri build",
+            Some("footnote run -- npm ci && footnote run -- npx tauri build"),
+        ),
+        ("gh api repos/o/r -q .name", None),
+        ("gh pr checks 12", Some("footnote run -- gh pr checks 12")),
+        // Constructs whose separators cannot be found safely leave the whole line alone.
+        ("cat <<'EOF' | cargo test\nx\nEOF", None),
+        ("for f in a b; do (cd $f && cargo test); done", None),
+        ("if (Test-Path x) { cargo test }", None),
+        ("case $x in a) cargo test;; esac", None),
+        ("cargo test & git status", None),
+        ("echo \"$(git status)\" && cargo test", None),
+        ("git status `\n && cargo test", None),
+        ("$out = @'\ncargo test\n'@", None),
+        ("echo \"unclosed && cargo test", None),
+        ("cd x && ls -la", Some("cd x && footnote run -- ls -la")),
+        // Nothing filtered at all.
+        ("cd x && pwd", None),
+        ("& \"C:\\tools\\x.exe\" --help; Write-Output done", None),
+    ];
+    for (cmd, want) in cases {
+        assert_eq!(rewrite_command(cmd).as_deref(), *want, "{cmd:?}");
+        // Only insertions: removing every `footnote run -- ` gives back the original line.
+        if let Some(w) = want {
+            let back = w
+                .replace("footnote run --no-footer --raw-stderr -- ", "")
+                .replace("footnote run --no-footer -- ", "")
+                .replace("footnote run --raw-stderr -- ", "")
+                .replace("footnote run -- ", "");
+            assert_eq!(back, cmd.trim(), "{cmd:?}");
+        }
+    }
+    // In PowerShell `ls` is `Get-ChildItem`, and bash keywords are not keywords.
+    assert_eq!(
+        rewrite_command_in("cd x; ls", "footnote", Shell::PowerShell),
+        None
+    );
+    assert_eq!(
+        rewrite_command_in("Set-Location x; git status", "footnote", Shell::PowerShell).as_deref(),
+        Some("Set-Location x; footnote run -- git status")
+    );
+}
+
+#[test]
+fn rewrite_command_appends_dot_only_to_pathless_rg() {
+    let cases: &[(&str, Option<&str>)] = &[
+        ("rg TODO", Some("footnote run -- rg TODO .")),
+        (
+            "rg -in --no-ignore count_by_kind",
+            Some("footnote run -- rg -in --no-ignore count_by_kind ."),
+        ),
+        (
+            "rg -e foo -e bar",
+            Some("footnote run -- rg -e foo -e bar ."),
+        ),
+        (
+            "rg -t py -C 2 -g '*.py' count_by_kind",
+            Some("footnote run -- rg -t py -C 2 -g '*.py' count_by_kind ."),
+        ),
+        (
+            "rg -- \"-flag-pat\"",
+            Some("footnote run -- rg -- \"-flag-pat\" ."),
+        ),
+        (
+            "rg -n \"count_by_kind\" | head -20",
+            Some("footnote run -- rg -n \"count_by_kind\" . | head -20"),
+        ),
+        (
+            "rg -n count_by_kind 2>/dev/null",
+            Some("footnote run --raw-stderr -- rg -n count_by_kind . 2>/dev/null"),
+        ),
+        (
+            "rg -n count_by_kind 2> err.txt",
+            Some("footnote run --raw-stderr -- rg -n count_by_kind . 2> err.txt"),
+        ),
+        (
+            "rg -n count_by_kind 2>> err.txt",
+            Some("footnote run --raw-stderr -- rg -n count_by_kind . 2>> err.txt"),
+        ),
+        (
+            "rg -n count_by_kind 2>&1",
+            Some("footnote run -- rg -n count_by_kind . 2>&1"),
+        ),
+        (
+            "rg -n 2> err.txt",
+            Some("footnote run --raw-stderr -- rg -n 2> err.txt"),
+        ),
+        (
+            "rg -n 2> err.txt count_by_kind",
+            Some("footnote run --raw-stderr -- rg -n 2> err.txt count_by_kind ."),
+        ),
+        ("rg \"2>\" src", Some("footnote run -- rg \"2>\" src")),
+        ("rg \"2>\"", Some("footnote run -- rg \"2>\" .")),
+        (
+            "rg -n count_by_kind && git status",
+            Some("footnote run -- rg -n count_by_kind . && footnote run -- git status"),
+        ),
+        ("rg \"<\"", Some("footnote run -- rg \"<\" .")),
+        // Explicit paths, stdin indicators, info modes, unknown flags, and redirected/piped stdin stay untouched.
+        ("rg TODO src", Some("footnote run -- rg TODO src")),
+        ("rg TODO .", Some("footnote run -- rg TODO .")),
+        ("rg TODO -", Some("footnote run -- rg TODO -")),
+        (
+            "rg -e foo src/lib.rs",
+            Some("footnote run -- rg -e foo src/lib.rs"),
+        ),
+        ("rg --files", Some("footnote run -- rg --files")),
+        ("rg --type-list", Some("footnote run -- rg --type-list")),
+        ("rg --version", Some("footnote run -- rg --version")),
+        (
+            "rg --in paths.txt foo",
+            Some("footnote run -- rg --in paths.txt foo"),
+        ),
+        (
+            "rg --unknown-future-flag foo",
+            Some("footnote run -- rg --unknown-future-flag foo"),
+        ),
+        ("cat a.txt | rg foo", None),
+        ("rg foo < a.txt", None),
+        ("rg -e foo <a.txt", None),
+        ("rg", Some("footnote run -- rg")),
+    ];
+    for (cmd, want) in cases {
+        assert_eq!(rewrite_command(cmd).as_deref(), *want, "{cmd:?}");
+    }
+}
+
+#[test]
+fn listing_keeps_names_sizes_and_kinds_and_drops_the_other_columns() {
+    let raw = "total 48\n\
+drwxr-xr-x 1 johan 197609     0 Nov 23 10:31 ./\n\
+drwxr-xr-x 1 johan 197609     0 Nov 22 09:00 ../\n\
+-rw-r--r-- 1 johan 197609  2150 Nov 23 10:31 Cargo.toml\n\
+drwxr-xr-x 1 johan 197609     0 Nov 23 10:31 src\n\
+-rwxr-xr-x 1 johan 197609 91234 Nov  2  2025 build tool.sh\n\
+lrwxrwxrwx 1 johan 197609     7 Nov 23 10:31 latest -> v0.5.0\n";
+    assert_eq!(
+        filter_listing(raw, false),
+        "Cargo.toml  2.1K\nsrc/\nbuild tool.sh*  89.1K\nlatest -> v0.5.0\n"
+    );
+    let iso = "-rw-r--r-- 1 j 1 512 2026-11-23 10:31:07.123456789 +0100 a.txt\n";
+    assert_eq!(
+        filter_listing(iso, true),
+        "2026-11-23 10:31:07.123456789 +0100  a.txt  512\n"
+    );
+    // Plain `ls` and `ls -R` headers pass through.
+    assert_eq!(
+        filter_listing("a\nb\n\nsrc:\nc\n", false),
+        "a\nb\n\nsrc:\nc\n"
+    );
+}
+
+#[test]
+fn git_drops_transfer_noise_and_collapses_line_ending_warnings() {
+    let push = "Enumerating objects: 9, done.\nCounting objects: 100% (9/9), done.\n\
+Writing objects: 100% (5/5), 1.2 KiB | 1.2 MiB/s, done.\nTotal 5 (delta 4), reused 0 (delta 0)\n\
+remote: Resolving deltas: 100% (4/4)\nremote:\nremote: Create a pull request for 'x' on GitHub by visiting:\n\
+remote:      https://github.com/o/r/pull/new/x\nremote:\nTo github.com:o/r.git\n * [new branch]      x -> x\n\
+hint: use --set-upstream\nremote: error: GH006: Protected branch update failed\n";
+    assert_eq!(
+        filter_git(Some("push"), push),
+        "To github.com:o/r.git\n * [new branch]      x -> x\nremote: error: GH006: Protected branch update failed\n"
+    );
+    let add = "warning: in the working copy of 'a.rs', LF will be replaced by CRLF the next time Git touches it\n\
+warning: in the working copy of 'b.rs', LF will be replaced by CRLF the next time Git touches it\n\
+warning: in the working copy of 'c.rs', LF will be replaced by CRLF the next time Git touches it\n";
+    assert_eq!(
+        filter_git(Some("add"), add).trim_end(),
+        "warning: Git will change line endings in 3 files the next time it touches them: a.rs, b.rs, c.rs"
+    );
+}
+
+#[test]
+fn secret_detector_catches_common_credentials_and_ignores_benign_logs() {
+    assert!(contains_secrets("AWS_ACCESS_KEY_ID=AKIAIOSFODNN7EXAMPLE"));
+    assert!(contains_secrets(
+        "token ghp_1234567890abcdef1234567890abcdef"
+    ));
+    assert!(contains_secrets(
+        "Authorization: Bearer eyJhbGciOiJIUzI1NiJ9.abcdef12345.sig12345678"
+    ));
+    assert!(contains_secrets("-----BEGIN OPENSSH PRIVATE KEY-----\nabc"));
+    assert!(contains_secrets(
+        "postgres://admin:supersecret99@db.example.com/app"
+    ));
+    assert!(contains_secrets(
+        "api_key = \"sk-ant-api03-abcdefghijklmnopqrstuvwx\""
+    ));
+    assert!(!contains_secrets(
+        "test result: ok. 42 passed; 0 failed; 0 ignored;"
+    ));
+    assert!(!contains_secrets(
+        "error[E0308]: mismatched types\n --> src/main.rs:10:5"
+    ));
+}
+
+#[test]
+fn secret_set_covers_every_pattern_family() {
+    // One sample per pattern of the single-pass set: a pattern that stopped compiling would fail here.
+    for secret in [
+        "-----BEGIN RSA PRIVATE KEY-----",
+        "AKIAIOSFODNN7EXAMPLE",
+        "ghp_abcdefghijklmnopqrstuvwx",
+        "github_pat_abcdefghijklmnopqrstuvwx",
+        "sk-abcdefghijklmnopqrstuvwx",
+        "Authorization: Basic dXNlcjpwYXNzd29yZA==",
+        "https://user:hunter22pw@example.com/x",
+        "password = abcdefgh1234",
+        "eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0.abcdefghij1234",
+        "glpat-abcdefghijklmnopqrstuvwx",
+        "xoxb-1234567890-abcdef",
+        "AIzaSyA-abcdefghijklmnopqrstuvwxyz012345",
+        "npm_abcdefghijklmnopqrstuvwxyz0123456789",
+        "sk_live_abcdefghijklmnop",
+    ] {
+        assert!(contains_secrets(secret), "missed: {secret}");
+    }
+}
+
+#[test]
+fn terminal_normalization_keeps_frames_and_borrows_clean_text() {
+    assert!(matches!(
+        strip_ansi_cow("plain text"),
+        std::borrow::Cow::Borrowed(_)
+    ));
+    assert_eq!(strip_ansi_cow("\x1b[31mred\x1b[0m"), "red");
+    let raw = "a\r\nspin 1\rspin 2\x1b[0m\r\n\x1b[2K\x1b[32mdone\x1b[0m\n\x1b[2K\n";
+    assert_eq!(normalize_terminal_output(raw), "a\nspin 2\ndone\n");
+    assert_eq!(normalize_terminal_output("x\n\ny"), "x\n\ny");
+}
+
+#[test]
+fn secret_detector_catches_env_style_names_and_vendor_tokens() {
+    for secret in [
+        "AWS_SECRET_ACCESS_KEY=wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY",
+        "GITLAB_TOKEN=glpat-xxxxxxxxxxxxxxxxxxxx",
+        "NPM_TOKEN=npm_xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx",
+        "TOKEN=abcdefgh12345678",
+        "MYSQL_PASSWORD=Sup3rS3cretValue",
+        "DB_CREDENTIALS: user-pass-12345",
+        "{\"password\": \"Sup3rS3cretValue\"}",
+        "found glpat-abcdefghij0123456789 in the log",
+        "slack xoxb-123456789012-abcdefghijkl",
+        "key AIzaSyA1234567890abcdefghijklmnopqrstuv",
+        "stripe sk_live_abcdefghijklmnop1234",
+        "stripe rk_test_abcdefghijklmnop1234",
+        "stripe pk_live_abcdefghijklmnop1234",
+    ] {
+        assert!(contains_secrets(secret), "missed: {secret}");
+    }
+    for benign in [
+        "tokens: 1200",
+        "secret_count = 3",
+        "max_tokens: 4096",
+        "the password policy was updated",
+        "token_count=12 elapsed=3s",
+        "xoxo hugs and kisses",
+    ] {
+        assert!(!contains_secrets(benign), "false positive: {benign}");
+    }
+}
+
+#[test]
+fn cargo_test_preserves_failure_blocks_and_shrinks_passing_noise() {
+    let mut raw = String::new();
+    for i in 0..40 {
+        raw.push_str(&format!("   Compiling crate-{i} v0.1.0\n"));
+    }
+    raw.push_str("    Finished `test` profile in 2.1s\n     Running unittests src/lib.rs\n\nrunning 30 tests\n");
+    for i in 0..29 {
+        raw.push_str(&format!("test suite::case_{i} ... ok\n"));
+    }
+    raw.push_str("test suite::broken_case ... FAILED\n\nfailures:\n\n---- suite::broken_case stdout ----\nthread 'suite::broken_case' panicked at src/lib.rs:42:9:\nassertion `left == right` failed\n  left: 1\n right: 2\n\nfailures:\n    suite::broken_case\n\ntest result: FAILED. 29 passed; 1 failed; 0 ignored; 0 measured; 0 filtered out\n");
+
+    let out = filter_output(CommandFamily::CargoTest, Some("test"), &raw);
+    assert!(
+        out.len() < raw.len() / 2,
+        "expected >50% shrink: {} vs {}",
+        out.len(),
+        raw.len()
+    );
+    assert!(out.contains("suite::broken_case ... FAILED"));
+    assert!(out.contains("panicked at src/lib.rs:42:9"));
+    assert!(out.contains("left: 1"));
+    assert!(out.contains("right: 2"));
+    assert!(out.contains("29 passed; 1 failed"));
+}
+
+#[test]
+fn git_status_keeps_untracked_files_and_drops_the_closing_hint() {
+    let raw = "On branch main
+Changes not staged for commit:
+  (use \"git add <file>...\" to update what will be committed)
+	modified:   src/run.rs
+
+Untracked files:
+  (use \"git add <file>...\" to include in what will be committed)
+	notes.md
+
+no changes added to commit (use \"git add\" and/or \"git commit -a\")
+";
+    let out = filter_output(CommandFamily::Git, Some("status"), raw);
+    assert_eq!(
+        out,
+        "On branch main
+ M src/run.rs
+?? notes.md",
+        "{out}"
+    );
+}
+
+#[test]
+fn git_status_short_and_porcelain_pass_through_with_the_column() {
+    let argv = |s: &str| -> Vec<String> { s.split(' ').map(String::from).collect() };
+    for flags in [
+        "-s",
+        "--short",
+        "-sb",
+        "--porcelain",
+        "--porcelain=v1",
+        "-z",
+    ] {
+        let cmd = argv(&format!("git status {flags}"));
+        assert!(git_status_is_machine_format(&cmd), "{flags}");
+        let raw = "## main
+ M a.rs
+M  b.rs
+?? c.rs
+";
+        let sub = subcommand_of(&cmd);
+        assert_eq!(sub, Some("status"));
+        assert_eq!(
+            filter_output(CommandFamily::Git, Some("status-machine"), raw),
+            raw
+        );
+    }
+    assert!(git_status_is_machine_format(&argv(
+        "git -C D:/x status --short"
+    )));
+    assert!(!git_status_is_machine_format(&argv("git status")));
+    assert!(!git_status_is_machine_format(&argv("git status -uno")));
+    assert!(!git_status_is_machine_format(&argv("git status -- -s")));
+    assert!(!git_status_is_machine_format(&argv("git diff -s")));
+}
+
+#[test]
+fn search_groups_by_file_preserving_every_line_and_match() {
+    let raw = "crates/search/src/semantic.rs:10:fn alpha() {}\ncrates/search/src/semantic.rs:20:fn beta() {}\ncrates/search/src/semantic.rs:30:fn gamma() {}\ncrates/search/src/store.rs:5:fn open() {}\n";
+    let out = filter_output(CommandFamily::Search, None, raw);
+    assert!(out.len() < raw.len());
+    assert!(out.contains(
+        "crates/search/src/semantic.rs\n10:fn alpha() {}\n20:fn beta() {}\n30:fn gamma() {}"
+    ));
+    assert!(out.contains("crates/search/src/store.rs\n5:fn open() {}"));
+    assert!(!out.contains("crates/search/src/semantic.rs:\n  10:"));
+
+    let win_raw = (0..16)
+        .map(|i| {
+            format!(
+                r"D:\Projets\footnote\src\mod_{}.rs:{}:pub fn helper_{i}() {{}}",
+                i / 4,
+                10 + i
+            )
+        })
+        .collect::<Vec<_>>()
+        .join("\n");
+    let win_out = filter_output(CommandFamily::Search, None, &win_raw);
+    assert!(win_out.len() < win_raw.len(), "{win_out}");
+    assert!(win_out.contains("D:\\Projets\\footnote\\src\\mod_0.rs\n10:pub fn helper_0()"));
+}
+
+#[test]
+fn git_diff_preserves_hunks_edits_and_adjacent_anchors() {
+    let raw = "diff --git a/src/a.rs b/src/a.rs\nindex 1111111..2222222 100644\n--- a/src/a.rs\n+++ b/src/a.rs\n@@ -1,9 +1,9 @@\n ctx1\n ctx2\n ctx3\n anchor_before\n-old_line\n+new_line\n anchor_after\n ctx4\n ctx5\n";
+    let out = filter_output(CommandFamily::Git, Some("diff"), raw);
+    assert!(out.len() < raw.len());
+    assert!(out.contains("@@ -1,9 +1,9 @@"));
+    assert!(out.contains(" anchor_before"));
+    assert!(out.contains("-old_line"));
+    assert!(out.contains("+new_line"));
+    assert!(out.contains(" anchor_after"));
+    assert!(!out.contains("index 1111111..2222222"));
+    assert!(!out.contains("ctx1"));
+}
+
+#[test]
+fn git_stdin_patch_preserves_all_edits() {
+    use std::fmt::Write as _;
+
+    let mut raw = String::from(
+        "diff --git a/src/lib.rs b/src/lib.rs\nindex abc..def 100644\n--- a/src/lib.rs\n+++ b/src/lib.rs\n@@ -1,100 +1,101 @@\n",
+    );
+    let padding = "x".repeat(120);
+    for i in 1..=100 {
+        writeln!(raw, " unchanged context {i} {padding}").unwrap();
+        if i == 50 {
+            raw.push_str("+        let added_in_the_middle = 1;\n");
+        }
+    }
+    let out = filter_output(CommandFamily::Git, None, &raw);
+    assert_eq!(
+        out,
+        format!(
+            "diff --git a/src/lib.rs b/src/lib.rs\n--- a/src/lib.rs\n+++ b/src/lib.rs\n@@ -1,100 +1,101 @@\n unchanged context 50 {padding}\n+        let added_in_the_middle = 1;\n unchanged context 51 {padding}"
+        )
+    );
+    let preamble = "commit 0123456789abcdef\nAuthor: Dev <dev@example.com>\n\n    Add a binding\n";
+    assert_eq!(
+        filter_output(CommandFamily::Git, None, &format!("{preamble}\n{raw}")),
+        format!("commit 0123456789abcdef\nAuthor: Dev <dev@example.com>\n    Add a binding\n{out}")
+    );
+}
+
+#[test]
+fn search_context_compacts_prefixes_and_keeps_match_lines() {
+    let raw = concat!(
+        "C:\\work tree\\a.rs-10- before\r\n",
+        "C:\\work tree\\a.rs:11: match\r\n",
+        "C:\\work tree\\a.rs-12- after:20: still context\r\n",
+        "--\r\n",
+        "src/b.rs:15: next match\r\n",
+        "src/b.rs-16- more context\r\n",
+    );
+    assert_eq!(
+        filter_output(CommandFamily::Search, None, raw),
+        concat!(
+            "10- before\n",
+            "C:\\work tree\\a.rs:11: match\n",
+            "12- after:20: still context\n",
+            "--\n",
+            "src/b.rs:15: next match\n",
+            "16- more context"
+        )
+    );
+    let ambiguous = "src/a.rs-1-before\nsrc/a.rs:2:match\nwarning: output truncated\n";
+    assert_eq!(
+        filter_output(CommandFamily::Search, None, ambiguous),
+        ambiguous
+    );
+}
+
+#[test]
+fn handle_id_validation_rejects_traversal() {
+    assert!(validate_handle_id("h-0123456789ab").is_ok());
+    assert!(validate_handle_id("../memory").is_err());
+    assert!(validate_handle_id("h-../../etc/passwd").is_err());
+    assert!(validate_handle_id("memory.db").is_err());
+}
+
+/// The `Caused by:` chain is where cargo puts the real error (#542); both filters keep every line of it.
+#[test]
+fn cargo_filters_keep_the_caused_by_chain() {
+    let manifest = "\
+   Compiling serde v1.0.229
+error: failed to load manifest for workspace member `C:\\repo\\crates\\core`
+
+Caused by:
+  failed to read `C:\\repo\\crates\\core\\Cargo.toml`
+
+Caused by:
+  The system cannot find the path specified. (os error 3)
+";
+    let out = filter_output(CommandFamily::CargoBuild, Some("build"), manifest);
+    for want in [
+        "error: failed to load manifest",
+        "  failed to read `C:\\repo\\crates\\core\\Cargo.toml`",
+        "  The system cannot find the path specified. (os error 3)",
+    ] {
+        assert!(out.contains(want), "{want}: {out}");
+    }
+    assert_eq!(out.matches("Caused by:").count(), 2, "{out}");
+
+    let crashed = "\
+   Compiling footnote v0.1.0
+    Finished `test` profile [unoptimized] target(s) in 3.1s
+     Running unittests src/lib.rs (target\\debug\\deps\\footnote-1a2b.exe)
+
+running 1 test
+error: test failed, to rerun pass `-p footnote --lib`
+
+Caused by:
+  process didn't exit successfully: `target\\debug\\deps\\footnote-1a2b.exe` (exit code: 0xc0000005, STATUS_ACCESS_VIOLATION)
+     Running unittests src/main.rs (target\\debug\\deps\\footnote-3c4d.exe)
+";
+    let out = filter_output(CommandFamily::CargoTest, Some("test"), crashed);
+    assert!(out.contains("error: test failed, to rerun pass"), "{out}");
+    assert!(out.contains("Caused by:"), "{out}");
+    assert!(out.contains("(exit code: 0xc0000005"), "{out}");
+    assert!(!out.contains("Running unittests"), "{out}");
+}
+
+/// Cargo goes on draining its parallel jobs after the first blocked build script; the agent needs that first one only.
+#[test]
+fn cargo_output_keeps_the_first_application_control_block_only() {
+    let raw = "\
+   Compiling proc-macro2 v1.0.107
+   Compiling quote v1.0.47
+   Compiling serde v1.0.229
+error: failed to run custom build command for `proc-macro2 v1.0.107`
+
+Caused by:
+  could not execute process `C:\\repo\\target\\debug\\build\\proc-macro2\\build-script-build.exe` (never executed)
+
+Caused by:
+  An Application Control policy has blocked this file. (os error 4551)
+warning: build failed, waiting for other jobs to finish...
+error: failed to run custom build command for `quote v1.0.47`
+
+Caused by:
+  could not execute process `C:\\repo\\target\\debug\\build\\quote\\build-script-build.exe` (never executed)
+
+Caused by:
+  An Application Control policy has blocked this file. (os error 4551)
+error: failed to run custom build command for `serde v1.0.229`
+
+Caused by:
+  Une stratégie de contrôle d’application a bloqué ce fichier. (os error 4551)
+";
+    for family in [CommandFamily::CargoBuild, CommandFamily::CargoTest] {
+        let out = filter_output(family, Some("build"), raw);
+        assert!(out.starts_with("cargo: 3 crates compiled/checked"), "{out}");
+        assert!(
+            out.contains("failed to run custom build command for `proc-macro2 v1.0.107`")
+                && out.contains("proc-macro2\\build-script-build.exe"),
+            "{out}"
+        );
+        assert!(
+            !out.contains("quote v1.0.47")
+                && !out.contains("serde v1.0.229")
+                && !out.contains("waiting for other jobs"),
+            "{out}"
+        );
+        assert!(
+            out.contains("2 more blocked build script(s) left out"),
+            "{out}"
+        );
+    }
+    // Output without a block is filtered as before.
+    let plain = "   Compiling a v1.0.0\nerror: could not compile `a`\n";
+    assert!(
+        !filter_output(CommandFamily::CargoBuild, Some("build"), plain)
+            .contains("Application Control")
+    );
+}
