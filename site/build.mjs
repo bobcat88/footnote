@@ -150,7 +150,7 @@ const external = new Set();
 const checkLink = (from, h) => {
   if (/^mailto:/.test(h)) return;
   if (/^https?:\/\//.test(h)) { assert(h === GH || h.startsWith(GH + "/") || h.startsWith(SITE_URL), from + ": third-party URL " + h); if (!h.startsWith(SITE_URL)) external.add(h); if (!h.startsWith(SITE_URL)) return; h = h.slice(SITE_URL.length) || "/"; }
-  const m = /^([^#?]*)(?:#(.*))?/.exec(h), path = m[1] || "/", t = target(path.replace(/\.md$/, "") === path ? path : path) ;
+  const m = /^([^#?]*)(?:#(.*))?/.exec(h), path = m[1] || "/", t = target(path);
   assert(t, from + ": broken link " + h);
   if (m[2] && t.endsWith(".html")) assert(ids(t).has(m[2]), from + ": missing anchor " + h);
 };
@@ -160,7 +160,7 @@ for (const f of htmls) {
   assert(!/<script(?![^>]*\ssrc=)(?![^>]*type="application\/ld\+json")[^>]*>/i.test(h), f + ": inline script");
   assert(!/\son[a-z]+\s*=/i.test(h.replace(/<script[\s\S]*?<\/script>/g, "")), f + ": inline event handler");
   for (const m of h.matchAll(/(?:href|src)="([^"#][^"]*|#[^"]+)"/g)) { const u = m[1]; if (u.startsWith("#")) assert(ids(join(out, f)).has(u.slice(1)), f + ": missing anchor " + u); else if (/^(?:\/|https?:|mailto:)/.test(u)) { if (u.startsWith("/") && /\.(?:md|txt)$/.test(u) && existsSync(join(out, u))) continue; if (u.startsWith("/") && !u.startsWith("//") && /\.\w+$/.test(u) && !/\.html$/.test(u)) assert(existsSync(join(out, u)), f + ": missing " + u); else checkLink(f, u); } }
-  assert((h.match(/<h1[\s>]/g) || []).length === (f === "404.html" ? 1 : 1), f + ": needs exactly one h1");
+  assert((h.match(/<h1[\s>]/g) || []).length === 1, f + ": needs exactly one h1");
 }
 for (const f of readdirSync(out).filter(f => f.endsWith(".md") || f === "llms.txt" || f === "llms-full.txt")) for (const m of readFileSync(join(out, f), "utf8").matchAll(/\]\(([^)\s]+)\)/g)) {
   const u = m[1]; if (u.startsWith(SITE_URL)) { const [p, hash] = u.slice(SITE_URL.length).split("#"); assert(existsSync(join(out, p)), f + ": broken link " + u); if (hash && p.endsWith(".md")) assert(ids(join(out, p.replace(/\.md$/, ".html").replace(/^\/index/, "/index"))).has(hash), f + ": missing anchor " + u); } else if (/^https?:/.test(u)) { assert(u === GH || u.startsWith(GH + "/"), f + ": third-party URL " + u); external.add(u); }
