@@ -1958,6 +1958,19 @@ struct HookTotals {
     pass_reasons: BTreeMap<String, u64>,
 }
 
+/// The fields of one hook-decision row that `hook_decisions` reads (see [`LedgerRow`]).
+#[derive(Deserialize)]
+struct HookRow {
+    #[serde(default)]
+    t: Value,
+    #[serde(default)]
+    agent: Value,
+    #[serde(default)]
+    decision: Value,
+    #[serde(default)]
+    reason: Value,
+}
+
 fn hook_decisions(state: &Path, first: &str) -> Value {
     let path = state.join("usage").join(crate::run::LEAN_HOOK_LOG);
     let mut by_agent: BTreeMap<String, HookTotals> = BTreeMap::new();
@@ -1966,22 +1979,19 @@ fn hook_decisions(state: &Path, first: &str) -> Value {
         let Ok(log) = std::fs::read_to_string(path) else {
             continue;
         };
-        for row in log
-            .lines()
-            .filter_map(|line| serde_json::from_str::<Value>(line).ok())
-        {
-            if !ledger_date(&row).is_some_and(|day| day.as_str() >= first) {
+        for row in log.lines().filter_map(ledger_row::<HookRow>) {
+            if !ledger_date_of(&row.t).is_some_and(|day| day.as_str() >= first) {
                 continue;
             }
-            let Some(agent) = row["agent"].as_str() else {
+            let Some(agent) = row.agent.as_str() else {
                 continue;
             };
             let total = by_agent.entry(agent.into()).or_default();
-            match row["decision"].as_str() {
+            match row.decision.as_str() {
                 Some("rewrite") => total.rewrites += 1,
                 Some("pass") => {
                     total.passes += 1;
-                    if let Some(reason) = row["reason"].as_str() {
+                    if let Some(reason) = row.reason.as_str() {
                         *total.pass_reasons.entry(reason.into()).or_default() += 1;
                         *by_reason.entry(reason.to_owned()).or_insert(0u64) += 1;
                     }
@@ -2020,13 +2030,6 @@ fn hook_decisions(state: &Path, first: &str) -> Value {
         "by_agent": agents,
         "top_pass_reasons": reasons,
     })
-}
-
-fn ledger_date(row: &Value) -> Option<String> {
-    row["t"]
-        .as_i64()
-        .and_then(|ms| time::OffsetDateTime::from_unix_timestamp(ms / 1000).ok())
-        .map(|t| t.date().to_string())
 }
 
 #[derive(Default)]
@@ -3121,18 +3124,51 @@ fn record_missed(
     }
 }
 
-fn lean_ledger(state: &Path, first: &str) -> Value {
-    let dir = state.join("usage");
-    let mut lines = Vec::new();
-    for file in ["lean.jsonl.old", "lean.jsonl"] {
-        if let Ok(text) = std::fs::read_to_string(dir.join(file)) {
-            lines.extend(text.lines().map(String::from));
-        }
-    }
-    lean_ledger_from_lines(&lines, first)
+/// The fields of one usage-ledger row that the reports read. Each keeps `Value` semantics (`as_u64().unwrap_or(0)` and
+/// so on), so a field of an unexpected type reads as it did from a whole-row `Value`; the keys no report reads are
+/// skipped while parsing instead of being built into a map.
+#[derive(Deserialize)]
+struct LedgerRow {
+    #[serde(default)]
+    t: Value,
+    #[serde(default)]
+    tool: Value,
+    #[serde(default)]
+    before: Value,
+    #[serde(default)]
+    after: Value,
+    #[serde(default)]
+    stored: Value,
+    #[serde(default)]
+    family: Value,
+    #[serde(default)]
+    miss: Value,
 }
 
-fn lean_ledger_from_lines(lines: &[String], first: &str) -> Value {
+/// Parse a ledger line as a JSON object (a bare array would otherwise match the struct as a sequence).
+fn ledger_row<'a, T: Deserialize<'a>>(line: &'a str) -> Option<T> {
+    line.trim_start()
+        .starts_with('{')
+        .then(|| serde_json::from_str(line).ok())
+        .flatten()
+}
+
+fn ledger_date_of(t: &Value) -> Option<String> {
+    t.as_i64()
+        .and_then(|ms| time::OffsetDateTime::from_unix_timestamp(ms / 1000).ok())
+        .map(|t| t.date().to_string())
+}
+
+fn lean_ledger(state: &Path, first: &str) -> Value {
+    let dir = state.join("usage");
+    let texts: Vec<String> = ["lean.jsonl.old", "lean.jsonl"]
+        .iter()
+        .filter_map(|file| std::fs::read_to_string(dir.join(file)).ok())
+        .collect();
+    lean_ledger_from_lines(texts.iter().flat_map(|text| text.lines()), first)
+}
+
+fn lean_ledger_from_lines<'a>(lines: impl IntoIterator<Item = &'a str>, first: &str) -> Value {
     // MCP search trimming: date -> (calls, before, after)
     let mut mcp_by_day: BTreeMap<String, (u64, u64, u64)> = BTreeMap::new();
     // Shell (`footnote run`): date -> (commands, before, after, stored, retrieved)
@@ -3141,31 +3177,31 @@ fn lean_ledger_from_lines(lines: &[String], first: &str) -> Value {
     let mut sh_by_family: BTreeMap<String, (u64, u64, u64)> = BTreeMap::new();
 
     for raw in lines {
-        let Ok(v) = serde_json::from_str::<Value>(raw) else {
+        let Some(v) = ledger_row::<LedgerRow>(raw) else {
             continue;
         };
-        let date = ledger_date(&v);
+        let date = ledger_date_of(&v.t);
         let Some(date) = date.filter(|d| d.as_str() >= first) else {
             continue;
         };
-        match v["tool"].as_str().unwrap_or("") {
+        match v.tool.as_str().unwrap_or("") {
             "run" => {
-                let before = v["before"].as_u64().unwrap_or(0);
-                let after = v["after"].as_u64().unwrap_or(0);
-                let stored = u64::from(v["stored"].as_bool().unwrap_or(false));
+                let before = v.before.as_u64().unwrap_or(0);
+                let after = v.after.as_u64().unwrap_or(0);
+                let stored = u64::from(v.stored.as_bool().unwrap_or(false));
                 let e = sh_by_day.entry(date).or_default();
                 e.0 += 1;
                 e.1 += before;
                 e.2 += after;
                 e.3 += stored;
-                let fam = v["family"].as_str().unwrap_or("generic").to_string();
+                let fam = v.family.as_str().unwrap_or("generic").to_string();
                 let f = sh_by_family.entry(fam).or_default();
                 f.0 += 1;
                 f.1 += before;
                 f.2 += after;
             }
             "output" => {
-                if v["miss"].as_bool().unwrap_or(true) {
+                if v.miss.as_bool().unwrap_or(true) {
                     let e = sh_by_day.entry(date).or_default();
                     e.4 += 1;
                 }
@@ -3173,8 +3209,8 @@ fn lean_ledger_from_lines(lines: &[String], first: &str) -> Value {
             _ => {
                 let e = mcp_by_day.entry(date).or_default();
                 e.0 += 1;
-                e.1 += v["before"].as_u64().unwrap_or(0);
-                e.2 += v["after"].as_u64().unwrap_or(0);
+                e.1 += v.before.as_u64().unwrap_or(0);
+                e.2 += v.after.as_u64().unwrap_or(0);
             }
         }
     }
@@ -3489,14 +3525,14 @@ mod tests {
     #[test]
     fn lean_savings_separate_shell_mcp_and_track_retrieve_misses() {
         // 2026-11-10T00:00:00Z = 1794268800_000, 2026-11-16T12:00:00Z = 1794830400_000
-        let lines = vec![
+        let lines = [
             json!({"t": 1_794_268_800_000_i64, "tool": "run", "family": "git", "before": 1000, "after": 200, "stored": true}).to_string(),
             json!({"t": 1_794_830_400_000_i64, "tool": "run", "family": "cargo-test", "before": 4000, "after": 800, "stored": true}).to_string(),
             json!({"t": 1_794_830_405_000_i64, "tool": "run", "family": "search", "before": 1000, "after": 800, "stored": true}).to_string(),
             json!({"t": 1_794_830_410_000_i64, "tool": "output", "handle": "h-abc", "miss": true, "before": 0, "after": 120}).to_string(),
             json!({"t": 1_794_830_420_000_i64, "tool": "footnote_recall", "before": 2000, "after": 1200}).to_string(),
         ];
-        let r = lean_ledger_from_lines(&lines, "2026-11-16");
+        let r = lean_ledger_from_lines(lines.iter().map(String::as_str), "2026-11-16");
         assert_eq!(r["shell"]["commands"], 2);
         assert_eq!(r["shell"]["before_bytes"], 5000);
         assert_eq!(r["shell"]["after_bytes"], 1600);
@@ -3508,6 +3544,24 @@ mod tests {
         assert_eq!(r["footnote"]["saved_bytes"], 800);
         assert_eq!(r["total_saved_bytes"], 4200);
         assert_eq!(r["total_saved_tokens_estimate"], 1050);
+    }
+
+    #[test]
+    fn ledger_rows_read_like_values_and_skip_non_objects() {
+        let lines = [
+            r#"[1794830400000, "run"]"#,
+            "not json",
+            r#"{"t": 1794830400000.5, "tool": "run", "before": 9, "after": 1}"#,
+            r#"{"t": 1794830400000, "tool": "run", "before": "x", "after": 5, "extra": {"a": [1, 2]}}"#,
+            r#"  {"t": 1794830401000, "tool": "output", "miss": "yes"}"#,
+            r#"{"t": 1794268800000, "tool": "run", "before": 100, "after": 1}"#,
+        ];
+        let r = lean_ledger_from_lines(lines, "2026-11-16");
+        assert_eq!(r["shell"]["commands"], 1);
+        assert_eq!(r["shell"]["before_bytes"], 0);
+        assert_eq!(r["shell"]["after_bytes"], 5);
+        // a non-boolean `miss` counts as a miss, as before
+        assert_eq!(r["shell"]["handles_retrieved"], 1);
     }
 
     #[test]

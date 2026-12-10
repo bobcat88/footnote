@@ -502,12 +502,37 @@ fn decision_exists_locked(file: &mut File, decision_id: &str) -> Result<bool> {
 }
 
 fn matches_lookup(line: &[u8], decision_id: &str) -> bool {
+    // A record carrying this id has it verbatim in the line (writers use serde_json, which escapes no plain id
+    // character), so a line without the id bytes is rejected before the UTF-8 check and the JSON parse.
+    if !decision_id.is_empty()
+        && decision_id
+            .bytes()
+            .all(|b| b.is_ascii_graphic() && b != b'"' && b != b'\\')
+        && !contains_bytes(line, decision_id.as_bytes())
+    {
+        return false;
+    }
     let Ok(line) = std::str::from_utf8(line) else {
         return false;
     };
     serde_json::from_str::<DecisionLookup<'_>>(line)
         .ok()
         .is_some_and(|v| v.kind == "decision" && v.decision_id == decision_id)
+}
+
+fn contains_bytes(haystack: &[u8], needle: &[u8]) -> bool {
+    let Some(&first) = needle.first() else {
+        return true;
+    };
+    let mut rest = haystack;
+    while let Some(at) = rest.iter().position(|&b| b == first) {
+        rest = &rest[at..];
+        if rest.starts_with(needle) {
+            return true;
+        }
+        rest = &rest[1..];
+    }
+    false
 }
 
 /// Append an [`OutcomeRecord`] to `path`, failing closed if `decision_id` is not present.
@@ -1147,5 +1172,21 @@ mod tests {
         let linked = read_linked_outcomes(&path).unwrap();
         assert_eq!(linked.len(), 1);
         assert_eq!(linked[0].0.decision_id, "d-ok");
+    }
+
+    #[test]
+    fn decision_lookup_skips_parse_for_lines_without_the_id() {
+        assert!(contains_bytes(b"abc", b""));
+        assert!(contains_bytes(b"xxabcxx", b"abc"));
+        assert!(contains_bytes(b"aabc", b"abc"));
+        assert!(!contains_bytes(b"ab", b"abc"));
+        assert!(!contains_bytes(b"", b"a"));
+        let line = br#"{"kind":"decision","decision_id":"d-abc12"}"#;
+        assert!(matches_lookup(line, "d-abc12"));
+        assert!(!matches_lookup(line, "d-abc1"));
+        assert!(!matches_lookup(line, "d-zzz"));
+        // an id with characters JSON may escape is never pre-filtered
+        let escaped = br#"{"kind":"decision","decision_id":"a\"b"}"#;
+        assert!(matches_lookup(escaped, "a\"b"));
     }
 }

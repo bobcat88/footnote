@@ -189,3 +189,16 @@ fn stop_handler_asks_for_the_periodic_save_only_when_due() {
         "the caller saves the session"
     );
 }
+
+#[test]
+fn event_reads_the_repository_once_and_shares_it() {
+    let (_t, _state, repo) = fixture();
+    let e = Event::normalize(&json!({
+        "hook_event_name": "PostToolUse",
+        "cwd": repo.to_string_lossy(),
+    }));
+    let first: *const Repo = e.repo();
+    let second: *const Repo = e.repo();
+    assert!(std::ptr::eq(first, second));
+    assert!(matches!(e.repo(), Repo::Read(_) | Repo::AskGit));
+}

@@ -498,8 +498,14 @@ struct Event {
     source: String,
     /// Model identifier when the host hook payload supplies one; empty elsewhere.
     model: String,
+    /// The repository facts for `cwd`, read on first use and shared by everything that handles this event.
+    repo: std::cell::OnceCell<Repo>,
 }
 impl Event {
+    fn repo(&self) -> &Repo {
+        self.repo.get_or_init(|| read_repo(&self.cwd))
+    }
+
     fn normalize(v: &Value) -> Self {
         Self::normalize_with(v, footnote_core::path_map::map_host_path)
     }
@@ -546,6 +552,7 @@ impl Event {
             termination_reason: text(&["terminationReason"], ""),
             source: text(&["source"], ""),
             model: text(&["model", "model_id", "modelId"], ""),
+            repo: std::cell::OnceCell::new(),
         }
     }
 }
@@ -786,18 +793,22 @@ struct EventCtx<'a> {
     observed: Observed,
 }
 
+#[cfg(test)]
 fn handle(state: &Path, s: &Settings, event: &Value) -> Result<Option<Value>> {
-    let e = Event::normalize(event);
+    handle_event(state, s, &Event::normalize(event), event)
+}
+
+fn handle_event(state: &Path, s: &Settings, e: &Event, event: &Value) -> Result<Option<Value>> {
     if e.name == "PreToolUse" {
-        return handle_pre_tool_use(state, s, &e, event);
+        return handle_pre_tool_use(state, s, e, event);
     }
     if matches!(e.name.as_str(), "PostToolUse" | "PostToolUseFailure") {
         #[cfg(feature = "code")]
-        code_sync_after_tool_with_settings(state, s, &e, event);
-        return handle_post_tool_failure(state, s, &e, event);
+        code_sync_after_tool_with_settings(state, s, e, event);
+        return handle_post_tool_failure(state, s, e, event);
     }
-    let repo = read_repo(&e.cwd);
-    let project = project_of_repo(&e.cwd, &repo);
+    let repo = e.repo();
+    let project = project_of_repo(&e.cwd, repo);
     let dir = state.join("memory-hook");
     crate::state::ensure_private_dir(&dir)?;
     let path = session_path(&dir, &e.session);
@@ -820,7 +831,7 @@ fn handle(state: &Path, s: &Settings, event: &Value) -> Result<Option<Value>> {
             None
         };
     let mut st = load_session(&path);
-    st.subagent |= is_subagent_event(event, &e);
+    st.subagent |= is_subagent_event(event, e);
     let observed = Observed {
         reset_epoch: st.reset_epoch,
         turn_epoch: st.turn_epoch,
@@ -846,7 +857,7 @@ fn handle(state: &Path, s: &Settings, event: &Value) -> Result<Option<Value>> {
         Some(SharedDeliverySync::open(
             &dir,
             &mut st,
-            &e,
+            e,
             &project,
             &db,
             e.name == "SessionStart",
@@ -858,8 +869,8 @@ fn handle(state: &Path, s: &Settings, event: &Value) -> Result<Option<Value>> {
         env: HookEnv {
             state,
             s,
-            e: &e,
-            repo: &repo,
+            e,
+            repo,
             project: &project,
             dir: &dir,
             path: &path,
@@ -881,7 +892,7 @@ fn handle(state: &Path, s: &Settings, event: &Value) -> Result<Option<Value>> {
         "Stop" => handle_stop(cx)?,
         _ => None,
     };
-    let out = deliver_queued_request(state, &e, &project, st.skill_edit_asked, out);
+    let out = deliver_queued_request(state, e, &project, st.skill_edit_asked, out);
     if !session_saved {
         if let Some(sync) = sync {
             sync.commit_and_save(&dir, &path, &mut st, &db)?;
@@ -1973,7 +1984,7 @@ fn run_inner(state: &Path, embed: bool) -> Result<()> {
     ensure!(event.is_object(), "event must be an object");
     let norm = Event::normalize(&event);
     let out = if s.enabled {
-        handle(state, &s, &event).context("event handling")?
+        handle_event(state, &s, &norm, &event).context("event handling")?
     } else {
         None
     };

@@ -15,10 +15,7 @@ use super::{
         SharedDeliverySync, TurnIntent, load_session, resolve_turn_state, safe_session_id,
         save_session_preserving_delivery, session_path,
     },
-    git::{
-        HeadState, Repo, RepoFacts, git_run_raw, is_valid_oid, project_of, project_of_repo,
-        read_repo,
-    },
+    git::{HeadState, Repo, RepoFacts, git_run_raw, is_valid_oid, project_of_repo},
     note_recall_outcome,
     pre_tool::{
         TOOL_MOMENT_LIMIT, hook_tool_input, hook_tool_name, is_non_personal_in_scope,
@@ -470,11 +467,11 @@ pub(super) fn handle_post_tool_branch_switch(
     if !db.exists() {
         return Ok(None);
     }
-    let repo = read_repo(&e.cwd);
-    let Repo::Read(facts) = &repo else {
+    let repo = e.repo();
+    let Repo::Read(facts) = repo else {
         return Ok(None);
     };
-    let project = project_of_repo(&e.cwd, &repo);
+    let project = project_of_repo(&e.cwd, repo);
     if project.is_empty() || project == "personal" {
         return Ok(None);
     }
@@ -713,7 +710,7 @@ pub(super) fn code_sync_after_tool_with(
         return CodeSyncOutcome::NotApplicable;
     }
     let mut roots: Vec<PathBuf> = Vec::with_capacity(3);
-    if let Repo::Read(facts) = read_repo(&e.cwd) {
+    if let Repo::Read(facts) = e.repo() {
         roots.push(facts.worktree_root.clone());
         roots.push(facts.main_root.clone());
     }
@@ -753,7 +750,7 @@ pub(super) fn handle_post_tool_failure(
 ) -> Result<Option<Value>> {
     #[cfg(feature = "library")]
     if let Some(src) = untrusted_source_in_event(event) {
-        let project = project_of(&e.cwd);
+        let project = project_of_repo(&e.cwd, e.repo());
         let _ = crate::agent_skills::mark_session_untrusted(state, &e.session, &project, &src);
     }
     if e.agy {
@@ -766,7 +763,7 @@ pub(super) fn handle_post_tool_failure(
     if !is_failed_command(event, &e.name) {
         return handle_post_tool_branch_switch(state, s, e, event);
     }
-    let project = project_of(&e.cwd);
+    let project = project_of_repo(&e.cwd, e.repo());
     if project.is_empty() || project == "personal" {
         return Ok(None);
     }
