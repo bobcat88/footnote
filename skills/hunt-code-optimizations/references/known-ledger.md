@@ -3,11 +3,11 @@
 Do **not** re-report already shipped work, open PRs/issues, or rejected ADR decisions as "new findings" unless proposing a concretely distinct extension or unaddressed gap.
 
 ## Open Issues & PRs (2026-11-27) — Exclude
-- **#254 / PR #266**: `write_private()` fast-path when secret exists + native Win32 state ACLs replacing `icacls.exe` (`crates/core/src/state.rs`).
-- **#255 / PR #267**: Lazy `Audit::open()` in `Action::Mcp` fallback (`src/app.rs`) + cached open append handle / `(seq, prev)` in `Audit::append` (`crates/core/src/audit.rs`).
-- **#256**: Reuse `hook::check_repo(cwd)` in `hook::stop_git_status` (`src/hook.rs`), daemon pre-auth handshake timeout (`src/mcp.rs`), `WaitNamedPipeW` retry & `FILE_FLAG_FIRST_PIPE_INSTANCE` (`src/daemon.rs`).
-- **#257**: Replace `texting_robots` with in-tree ~120-LOC RFC 9309 parser (`crates/library/src/crawl.rs`).
-- **#258–#265**: Security/correctness fixes on skill taint/rewrite bypass, refactor rollback truncation, `installer.yml` permissions, `provision_embeddings.py` SHA pins, `.footnoteignore` / `.git/` guards in code read/refactor, hook taint/temp-path bypasses, agent skill mutation locking.
+- **#166 (GitHub PR #266)**: `write_private()` fast-path when secret exists + native Win32 state ACLs replacing `icacls.exe` (`crates/core/src/state.rs`).
+- **#167 (GitHub PR #267)**: Lazy `Audit::open()` in `Action::Mcp` fallback (`src/app.rs`) + cached open append handle / `(seq, prev)` in `Audit::append` (`crates/core/src/audit.rs`).
+- **#168**: Reuse `hook::check_repo(cwd)` in `hook::stop_git_status` (`src/hook.rs`), daemon pre-auth handshake timeout (`src/mcp.rs`), `WaitNamedPipeW` retry & `FILE_FLAG_FIRST_PIPE_INSTANCE` (`src/daemon.rs`).
+- **#169**: Replace `texting_robots` with in-tree ~120-LOC RFC 9309 parser (`crates/library/src/crawl.rs`).
+- **#170–#177**: Security/correctness fixes on skill taint/rewrite bypass, refactor rollback truncation, `installer.yml` permissions, `provision_embeddings.py` SHA pins, `.footnoteignore` / `.git/` guards in code read/refactor, hook taint/temp-path bypasses, agent skill mutation locking.
 - **#31**: External DB servers (Postgres/pgvector, LanceDB, HelixDB) — rejected for Footnote's embedded `<= 100k` architecture.
 - **#54**: Binary bloat / Dev Drive measurement tracking.
 - **#55**: Runtime speed candidates (`mimalloc`, PGO, `compio`, SIMD distance) — tracked epic/story; only reference with concrete measured code paths/caveats not yet covered.
