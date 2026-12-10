@@ -120,10 +120,9 @@ export default function Memory({ refresh }) {
           <p className="dimmed small">Global preferences an agent saved. None is used until you approve it.</p>
           <ul className="memos">
             {pending.map((m) => (
-              <Row key={m.id} m={m} open={open.has(m.id)} flip={() => flip(m.id)} review>
-                <Verdict what={`memory #${m.id}`} busy={busyId === m.id} approveTip="Approve: agents may use it"
-                  rejectTip="Reject: forget it" onApprove={() => forget(m.id, "memory-restore")} onReject={() => forget(m.id)} />
-              </Row>
+              <Row key={m.id} m={m} open={open.has(m.id)} flip={() => flip(m.id)} review
+                actions={<Verdict what={`memory #${m.id}`} busy={busyId === m.id} approveTip="Approve: agents may use it"
+                  rejectTip="Reject: forget it" onApprove={() => forget(m.id, "memory-restore")} onReject={() => forget(m.id)} />} />
             ))}
           </ul>
         </section>
@@ -139,7 +138,7 @@ export default function Memory({ refresh }) {
         <ul className="memos" aria-label="Memories">
           {memories.map((m) => (
             <Row key={m.id} m={m} open={open.has(m.id)} flip={() => flip(m.id)}
-              trash={<Trash what={`memory #${m.id}`} busy={busyId === m.id} onConfirm={() => forget(m.id)} />} />
+              actions={<Trash what={`memory #${m.id}`} busy={busyId === m.id} onConfirm={() => forget(m.id)} />} />
           ))}
         </ul>
       )}
@@ -147,9 +146,14 @@ export default function Memory({ refresh }) {
   );
 }
 
-/** One memory: chevron, id, kind, its name, scope, date and the trash; a click opens the full text below. */
-function Row({ m, open, flip, review, trash, children }) {
-  const body = `memo-${m.id}`;
+/**
+ * One memory: chevron, id, kind, its name, scope, date and the actions; a click opens the full text below.
+ * `actions` fills the right-hand slot (trash, or approve/reject); `review` styles the row as pending.
+ * `date` and `scope` default to the memory's own fields; the inbox passes its fallbacks. `idPrefix` keeps
+ * the body id unique when the same memory can show in two lists.
+ */
+export function Row({ m, open, flip, review, actions, date = m.observed_at, scope = m.scope, idPrefix = "memo" }) {
+  const body = `${idPrefix}-${m.id}`;
   return (
     <li className={`memo surface sq lit${review ? " review" : ""}`} data-open={open}>
       <div className="memo-head" onClick={flip}>
@@ -160,16 +164,16 @@ function Row({ m, open, flip, review, trash, children }) {
           onClick={(e) => { e.stopPropagation(); flip(); }}>
           {nameOf(m.text)}
         </button>
-        <Tip tip={m.scope.length > 22 ? m.scope : null}><span className="chip memo-scope">{clip(m.scope, 22)}</span></Tip>
-        <span className="memo-date">{m.observed_at}</span>
-        <span className="memo-actions" onClick={(e) => e.stopPropagation()}>{review ? children : trash}</span>
+        <Tip tip={scope.length > 22 ? scope : null}><span className="chip memo-scope">{clip(scope, 22)}</span></Tip>
+        <span className="memo-date">{date}</span>
+        <span className="memo-actions" onClick={(e) => e.stopPropagation()}>{actions}</span>
       </div>
       <div className="memo-body" id={body} role="region" aria-label={`Memory #${m.id}`} inert={!open}>
         <div>
           <p className="memo-text">{m.text}</p>
           <div className="memo-meta">
             <span>{m.kind}</span>
-            <span>{m.scope}</span>
+            <span>{scope}</span>
             {m.origin && <span>from {m.origin}</span>}
             {m.tags?.map((t) => <span key={t} className="mono">#{t}</span>)}
           </div>

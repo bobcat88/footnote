@@ -5,7 +5,6 @@ import {
   BookOpen,
   Brain,
   CheckCircle2,
-  ChevronRight,
   FolderOpen,
   GitFork,
   RefreshCw,
@@ -13,12 +12,11 @@ import {
   Sparkles,
 } from "lucide-react";
 import { footnote, footnoteFresh, footnoteRecent, SUMMARY_FRESH_MS, num, openProjectFolder, openSkillFolder, shortDate } from "./data.js";
-import { KindIcon } from "./Memory.jsx";
+import { Row } from "./Memory.jsx";
 import { Diff, Provenance, skillArgs, useSkillDiffs } from "./Skills.jsx";
 import { buildReviewInbox, readInbox } from "./reviewInbox.js";
 import { diffKey, pendingKey } from "./skills.js";
-import { PathPill, Tabs, Tip, Trash, Verdict, clip, toast, useSpotlight } from "./ui.jsx";
-import { nameOf } from "./format.js";
+import { PathPill, Tabs, Trash, Verdict, toast, useSpotlight } from "./ui.jsx";
 
 const SKILL_KIND = {
   script: ["new script", "warn"],
@@ -377,56 +375,27 @@ export default function ReviewInbox({ initialTab = "all", status, projects, go, 
                 <ul className="memos">
                   {model.memories.map((m) => {
                     const isOpen = openMemos.has(m.id);
-                    const bodyId = `inbox-memo-${m.id}`;
-                    const label = nameOf(m.text);
-                    const scopeText = String(m.scope || "global");
                     return (
-                      <li key={m.id} className="memo surface sq lit review" data-open={isOpen}>
-                        <div className="memo-head" onClick={() => toggleMemo(m.id)}>
-                          <ChevronRight size={14} strokeWidth={2} className="memo-chev" aria-hidden="true" />
-                          <span className="memo-id">#{m.id}</span>
-                          <KindIcon kind={m.kind} />
-                          <button
-                            type="button"
-                            className="memo-name"
-                            aria-expanded={isOpen}
-                            aria-controls={bodyId}
-                            onClick={(e) => {
-                              e.stopPropagation();
-                              toggleMemo(m.id);
-                            }}
-                          >
-                            {label}
-                          </button>
-                          <Tip tip={scopeText.length > 22 ? scopeText : null}>
-                            <span className="chip memo-scope">{clip(scopeText, 22)}</span>
-                          </Tip>
-                          <span className="memo-date">{m.observed_at || (m.ts ? shortDate(m.ts) : "")}</span>
-                          <span className="memo-actions" onClick={(e) => e.stopPropagation()}>
-                            <Verdict
-                              what={`memory #${m.id}`}
-                              busy={busyKey === `mem:${m.id}`}
-                              approveTip="Approve: agents may use it"
-                              rejectTip="Reject: forget it"
-                              onApprove={() => decideMemory(m.id, "memory-restore")}
-                              onReject={() => decideMemory(m.id, "forget")}
-                            />
-                          </span>
-                        </div>
-                        <div className="memo-body" id={bodyId} role="region" aria-label={`Memory #${m.id}`} inert={!isOpen}>
-                          <div>
-                            <p className="memo-text">{m.text}</p>
-                            <div className="memo-meta">
-                              <span>{m.kind}</span>
-                              <span>{scopeText}</span>
-                              {m.origin && <span>from {m.origin}</span>}
-                              {m.tags.map((t) => (
-                                <span key={t} className="mono">#{t}</span>
-                              ))}
-                            </div>
-                          </div>
-                        </div>
-                      </li>
+                      <Row
+                        key={m.id}
+                        m={m}
+                        open={isOpen}
+                        flip={() => toggleMemo(m.id)}
+                        review
+                        idPrefix="inbox-memo"
+                        scope={String(m.scope || "global")}
+                        date={m.observed_at || (m.ts ? shortDate(m.ts) : "")}
+                        actions={
+                          <Verdict
+                            what={`memory #${m.id}`}
+                            busy={busyKey === `mem:${m.id}`}
+                            approveTip="Approve: agents may use it"
+                            rejectTip="Reject: forget it"
+                            onApprove={() => decideMemory(m.id, "memory-restore")}
+                            onReject={() => decideMemory(m.id, "forget")}
+                          />
+                        }
+                      />
                     );
                   })}
                 </ul>
