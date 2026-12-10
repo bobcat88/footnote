@@ -3,6 +3,7 @@
 //! user-configured stdio servers. Reports omit file contents, arguments, and environment values.
 
 use anyhow::{Context, Result};
+use footnote_core::{portable, tokens_est};
 use serde_json::{Value, json};
 use std::{
     collections::BTreeSet,
@@ -44,14 +45,6 @@ struct McpEntry {
 
 fn home_dir() -> Result<PathBuf> {
     crate::home::home_dir().context("cannot determine home directory")
-}
-
-fn tokens_est(bytes: u64) -> u64 {
-    bytes.div_ceil(4)
-}
-
-fn portable(p: &Path) -> String {
-    p.to_string_lossy().replace('\\', "/")
 }
 
 fn command_basename(cmd: &str) -> String {

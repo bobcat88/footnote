@@ -130,7 +130,7 @@ impl GraphReadStats {
 /// Standard Footnote token estimator (~4 bytes per token, rounded up for non-zero payloads).
 #[must_use]
 pub const fn estimate_tokens(bytes: usize) -> usize {
-    bytes.div_ceil(4)
+    footnote_core::tokens_est(bytes as u64) as usize
 }
 
 /// Reason a live source file read was refused by safety guards.

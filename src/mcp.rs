@@ -31,11 +31,6 @@ const MAX_LINE: usize = 1_000_000;
 pub static IN_FLIGHT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 /// When the last request finished (Unix seconds), so the daemon can drop its models after `idle_seconds` without use.
 pub static LAST_REQUEST: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-pub fn unix_secs() -> u64 {
-    std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map_or(0, |d| d.as_secs())
-}
 /// Mirrors the CLI response cap in `app::run`.
 const MAX_RESPONSE: usize = 256_000;
 /// Mirrors the `app::search` query bound.
@@ -341,7 +336,10 @@ pub fn session_loop<R: BufRead, W: Write>(
         }
         let sent = response.map_or(Ok(()), |r| emit(out, &r));
         IN_FLIGHT.fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
-        LAST_REQUEST.store(unix_secs(), std::sync::atomic::Ordering::SeqCst);
+        LAST_REQUEST.store(
+            footnote_core::now_secs(),
+            std::sync::atomic::Ordering::SeqCst,
+        );
         sent?;
     }
     Ok(())
@@ -937,49 +935,38 @@ fn db_has_files_checked(db: &Path) -> Result<bool> {
     }
 }
 
+/// The product a tool belongs to by name alone; `None` for the read tools, which follow the kind of database served.
+fn product_of_named(name: &str) -> Option<&'static str> {
+    match name {
+        "footnote_code" | "footnote_code_sync_queue" | "footnote_edit_impact" => Some("code"),
+        "footnote_route" | "footnote_route_outcome" => Some("routing"),
+        "footnote_remember"
+        | "footnote_forget"
+        | "footnote_tag"
+        | "footnote_memory_recall"
+        | "footnote_skill_edit"
+        | "footnote_skills_suggest" => Some("memory"),
+        _ => None,
+    }
+}
+
 /// The product a tool belongs to, for its switch (`footnote config set <product>.enabled`): Code's lookup, Memory's write
 /// tools, and the read tools by the kind of database this server serves (a document corpus is Library).
 #[cfg_attr(not(feature = "memory"), allow(unused_variables))]
 fn product_of_known(db_is_corpus: bool, name: &str) -> &'static str {
-    match name {
-        "footnote_code" | "footnote_code_sync_queue" | "footnote_edit_impact" => "code",
-        "footnote_route" | "footnote_route_outcome" => "routing",
-        "footnote_remember"
-        | "footnote_forget"
-        | "footnote_tag"
-        | "footnote_memory_recall"
-        | "footnote_skill_edit"
-        | "footnote_skills_suggest" => "memory",
-        #[cfg(feature = "memory")]
-        _ if !db_is_corpus => "memory",
-        _ => "library",
+    if let Some(product) = product_of_named(name) {
+        return product;
     }
+    #[cfg(feature = "memory")]
+    if !db_is_corpus {
+        return "memory";
+    }
+    "library"
 }
 
+/// `product_of_known` for the database at `db`; it is only read for a tool whose product depends on it.
 fn product_of(db: &Path, name: &str) -> &'static str {
-    match name {
-        "footnote_code" | "footnote_code_sync_queue" | "footnote_edit_impact" => "code",
-        "footnote_route" | "footnote_route_outcome" => "routing",
-        "footnote_remember"
-        | "footnote_forget"
-        | "footnote_tag"
-        | "footnote_memory_recall"
-        | "footnote_skill_edit"
-        | "footnote_skills_suggest" => "memory",
-        #[cfg(feature = "memory")]
-        _ => {
-            if db_has_files(db) {
-                "library"
-            } else {
-                "memory"
-            }
-        }
-        #[cfg(not(feature = "memory"))]
-        _ => {
-            let _ = db;
-            "library"
-        }
-    }
+    product_of_named(name).unwrap_or_else(|| product_of_known(db_has_files(db), name))
 }
 
 fn switched_on_in(state: Option<&Path>, product: &str) -> bool {

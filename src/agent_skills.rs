@@ -14,7 +14,6 @@ use anyhow::{Context, Result, bail, ensure};
 use serde_json::{Map, Value, json};
 use std::fs;
 use std::path::{Component, Path, PathBuf};
-use std::time::{SystemTime, UNIX_EPOCH};
 
 /// The reserved theme the agent layer is indexed under.
 pub const THEME: &str = "agent";
@@ -28,12 +27,6 @@ const TAINT_LOCK: &str = ".tainted-sessions.lock";
 const TAINT_TTL_SECS: u64 = 7 * 86_400;
 const MAX_TAINTED_SESSIONS: usize = 200;
 const MAX_SOURCE_LEN: usize = 120;
-
-fn now_unix_secs() -> u64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map_or(0, |d| d.as_secs())
-}
 
 fn clean_taint_source(raw: &str) -> String {
     let cleaned: String = raw
@@ -87,7 +80,7 @@ pub fn mark_session_untrusted(
     scope: &str,
     source: &str,
 ) -> Result<()> {
-    mark_session_untrusted_at(state, session_id, scope, source, now_unix_secs())
+    mark_session_untrusted_at(state, session_id, scope, source, footnote_core::now_secs())
 }
 
 fn mark_session_untrusted_at(
@@ -168,7 +161,7 @@ enum SessionReview {
 
 #[cfg(test)]
 pub fn session_untrusted_source(state: &Path, session_id: &str) -> Option<String> {
-    match session_review(state, Some(session_id), now_unix_secs()) {
+    match session_review(state, Some(session_id), footnote_core::now_secs()) {
         Some(SessionReview::Untrusted(source)) => Some(source),
         _ => None,
     }
@@ -839,7 +832,13 @@ pub fn change_with_provenance(
     // Hold an agent change when it touches non-Markdown scripts, rewrites more than `rewrite_limit` (#470),
     // or comes from a session that read untrusted external content (#58).
     let session_review = (origin == Origin::Agent)
-        .then(|| session_review(state, provenance.session.as_deref(), now_unix_secs()))
+        .then(|| {
+            session_review(
+                state,
+                provenance.session.as_deref(),
+                footnote_core::now_secs(),
+            )
+        })
         .flatten();
     let taint = match &session_review {
         Some(SessionReview::Untrusted(source)) => Some(source),
@@ -2325,10 +2324,10 @@ mod tests {
         // (b) Tainted session + small `.md` edit is held as pending (even across scopes, e.g. targeting `global` after taint in `alpha`).
         mark_session_untrusted(s, "tainted-sess-2", "alpha", "WebFetch").unwrap();
         assert_eq!(
-            session_review(s, Some("tainted-sess-2"), now_unix_secs()),
+            session_review(s, Some("tainted-sess-2"), footnote_core::now_secs()),
             Some(SessionReview::Untrusted("WebFetch".into()))
         );
-        assert!(session_review(s, Some("clean-sess-1"), now_unix_secs()).is_none());
+        assert!(session_review(s, Some("clean-sess-1"), footnote_core::now_secs()).is_none());
 
         let tainted_md = clean_md.replace("Keep output short.", "Keep output concise.");
         let tainted_prov = Provenance {

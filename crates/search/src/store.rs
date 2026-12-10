@@ -860,18 +860,37 @@ pub(crate) fn filtered_lexical_chunks(
     if let Some(hits) = crate::lexical::filtered_hits(c, q, n, only, except)? {
         return Ok(hits.into_iter().map(|(id, s)| (id, s as f64)).collect());
     }
+    fts5_chunks(c, &match_expr(q), n, only, except, false)
+}
+/// The FTS5 fallback query: chunk ids with BM25 scores, best first, ties by id. With `visible_only` it also drops what a hit
+/// may not show (private memory, sources not indexed, later copies of duplicate content) before the limit, as hydration
+/// would; without it the caller hydrates and filters afterwards.
+fn fts5_chunks(
+    c: &Connection,
+    expr: &str,
+    n: usize,
+    only: Option<&std::collections::HashSet<i64>>,
+    except: Option<&std::collections::HashSet<i64>>,
+    visible_only: bool,
+) -> Result<Vec<(i64, f64)>> {
     let ids = only.map(serde_json::to_string).transpose()?;
     let excluded = except
         .filter(|ids| !ids.is_empty())
         .map(serde_json::to_string)
         .transpose()?;
-    let mut s = c.prepare("SELECT rowid,-bm25(search_fts) FROM search_fts WHERE search_fts MATCH ?1 AND (?3 IS NULL OR rowid IN (SELECT value FROM json_each(?3))) AND (?4 IS NULL OR rowid NOT IN (SELECT value FROM json_each(?4))) ORDER BY bm25(search_fts),rowid LIMIT ?2")?;
-    Ok(
-        s.query_map(params![match_expr(q), n as i64, ids, excluded], |r| {
-            Ok((r.get(0)?, r.get(1)?))
-        })?
-        .collect::<rusqlite::Result<_>>()?,
-    )
+    let sql = if visible_only {
+        let public = public_chunk_sql();
+        format!(
+            "SELECT c.id,-bm25(search_fts) FROM chunks c JOIN sources s ON s.id=c.source_id JOIN search_fts f ON f.rowid=c.id WHERE search_fts MATCH ?1 AND (?3 IS NULL OR c.id IN (SELECT value FROM json_each(?3))) AND (?4 IS NULL OR c.id NOT IN (SELECT value FROM json_each(?4))) AND {public} AND s.status='indexed' AND {FIRST_COPY_DEDUP} ORDER BY bm25(search_fts),c.id LIMIT ?2"
+        )
+    } else {
+        "SELECT rowid,-bm25(search_fts) FROM search_fts WHERE search_fts MATCH ?1 AND (?3 IS NULL OR rowid IN (SELECT value FROM json_each(?3))) AND (?4 IS NULL OR rowid NOT IN (SELECT value FROM json_each(?4))) ORDER BY bm25(search_fts),rowid LIMIT ?2".to_string()
+    };
+    let mut s = c.prepare(&sql)?;
+    Ok(s.query_map(params![expr, n as i64, ids, excluded], |r| {
+        Ok((r.get(0)?, r.get(1)?))
+    })?
+    .collect::<rusqlite::Result<_>>()?)
 }
 /// FTS5 expression matching any of the query's words, each quoted so punctuation and operators in user text stay literal.
 pub fn match_expr(q: &str) -> String {
@@ -901,7 +920,6 @@ pub fn search(
     // as is, without a narrowed copy (#477).
     let (_, private) = public_chunk_filter(c, None)?;
     let only = filters.only.as_ref();
-    let public = public_chunk_sql();
     // Chunk ranking comes from the derived Tantivy index when there is one (BM25, stemming); FTS5 is used for in-memory DBs.
     // Fails closed if an existing derived Tantivy index is corrupt or unreadable (#354).
     let mut fresh = FreshnessCache::new();
@@ -946,27 +964,25 @@ pub fn search(
             json!({"mode":"lexical_bm25","results":lean(results),"records":records,"trust":TRUST}),
         );
     }
-    let mut accept = |row: &rusqlite::Row<'_>, results: &mut Vec<Value>| -> rusqlite::Result<()> {
-        if cap.allow(row.get_ref(1)?.as_str()?) {
-            results.push(cached_hit(row, false, &mut fresh)?);
-        }
-        Ok(())
-    };
-    let sql = format!(
-        "{HIT} JOIN search_fts f ON f.rowid=c.id WHERE search_fts MATCH ?1 AND (?3 IS NULL OR c.id IN (SELECT value FROM json_each(?3))) AND {public} AND s.status='indexed' AND {FIRST_COPY_DEDUP} ORDER BY bm25(search_fts),c.id LIMIT ?2"
-    );
-    let mut s = c.prepare(&sql)?;
-    let ids = only.map(serde_json::to_string).transpose()?;
     let fetch = if filters.per_source.is_some() {
         text_limit * 10
     } else {
         text_limit
     };
-    let mut rows = s.query(params![expr, fetch as i64, ids])?;
-    while results.len() < text_limit
-        && let Some(row) = rows.next()?
-    {
-        accept(row, &mut results)?;
+    let ids: Vec<i64> = fts5_chunks(c, &expr, fetch, only, None, true)?
+        .into_iter()
+        .map(|(id, _)| id)
+        .collect();
+    let mut hydrated = fetch_hits_by_ids(c, &ids, true)?;
+    for id in ids {
+        if results.len() >= text_limit {
+            break;
+        }
+        if let Some(hit) = hydrated.remove(&id)
+            && cap.allow(&hit.path)
+        {
+            results.push(cached_hit_fields(hit, false, &mut fresh)?);
+        }
     }
     Ok(json!({"mode":"lexical_fts5","results":lean(results),"records":records,"trust":TRUST}))
 }

@@ -4,6 +4,7 @@
 //! front-end. The daemon, token and audit log are automatic, so the only thing
 //! written here is "where is the corpus" — no secrets, no per-agent tuning.
 use anyhow::{Context, Result, bail};
+use footnote_core::portable;
 use serde_json::{Value, json};
 use std::path::{Path, PathBuf};
 
@@ -68,11 +69,6 @@ fn claude_profiles(home: &Path) -> Vec<(String, PathBuf)> {
             (format!("claude-code ({name})"), dir)
         })
         .collect()
-}
-
-/// Normalise for config files: forward slashes avoid TOML/JSON escaping traps.
-fn portable(path: &Path) -> String {
-    path.to_string_lossy().replace('\\', "/")
 }
 
 /// `portable`, refusing a path that no config file, command line or scheduled task can carry safely: a line break or

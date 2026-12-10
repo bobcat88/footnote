@@ -400,12 +400,6 @@ fn receipt_path(state: &Path, id: &str) -> PathBuf {
     plugin_dir(state, id).join("installed.json")
 }
 
-fn now_secs() -> u64 {
-    std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map_or(0, |d| d.as_secs())
-}
-
 /// What was installed, from where, and when it was last checked: `<state>/plugins/<id>/installed.json`.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct Receipt {
@@ -552,7 +546,7 @@ impl Installed {
 /// Record `installed` as the receipt of `spec`.
 fn record_install(state: &Path, spec: &PluginSpec, installed: &Installed) -> Result<()> {
     let size_bytes = std::fs::metadata(&installed.path)?.len();
-    let now = now_secs();
+    let now = footnote_core::now_secs();
     write_receipt(
         state,
         &Receipt {
@@ -1210,7 +1204,7 @@ pub(crate) fn verify_spec(
         spec.id,
         spec.id
     );
-    receipt.verified_at = now_secs();
+    receipt.verified_at = footnote_core::now_secs();
     let _ = write_receipt(state, &receipt);
     Ok(receipt)
 }

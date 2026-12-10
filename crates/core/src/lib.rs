@@ -211,6 +211,40 @@ pub fn now_ms() -> u64 {
         .duration_since(std::time::UNIX_EPOCH)
         .map_or(0, |d| d.as_millis() as u64)
 }
+/// Wall-clock time in Unix seconds; 0 if the clock is set before 1970.
+#[must_use]
+pub fn now_secs() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs())
+}
+
+/// `now_secs` as `i64` (SQLite and signed-day arithmetic); saturates instead of wrapping.
+#[must_use]
+pub fn now_secs_i64() -> i64 {
+    i64::try_from(now_secs()).unwrap_or(i64::MAX)
+}
+
+/// Wall-clock time in Unix nanoseconds; 0 if the clock is set before 1970, saturating at `i64::MAX`.
+#[must_use]
+pub fn now_ns() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| i64::try_from(d.as_nanos()).unwrap_or(i64::MAX))
+}
+
+/// A path with forward slashes, for config files, JSON and output that must read the same on every platform.
+#[must_use]
+pub fn portable(path: &std::path::Path) -> String {
+    path.to_string_lossy().replace('\\', "/")
+}
+
+/// Estimated LLM tokens for a UTF-8 payload: about 4 bytes per token, rounded up.
+#[must_use]
+pub const fn tokens_est(bytes: u64) -> u64 {
+    bytes.div_ceil(4)
+}
+
 #[must_use]
 pub fn hex_lower(bytes: &[u8]) -> String {
     const HEX: &[u8; 16] = b"0123456789abcdef";

@@ -15,7 +15,6 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
-use std::time::{SystemTime, UNIX_EPOCH};
 
 mod registry;
 
@@ -39,12 +38,6 @@ struct ProjectState {
     updated_unix: u64,
     #[serde(default)]
     last_run: Option<Value>,
-}
-
-fn now_unix() -> u64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map_or(0, |d| d.as_secs())
 }
 
 fn store_path(state: &Path) -> PathBuf {
@@ -315,7 +308,7 @@ pub(crate) fn on_code_index(state: &Path, root: &Path) -> Result<Value> {
                     consent: None,
                     libraries: lib_values.clone(),
                     hosts: hosts.clone(),
-                    updated_unix: now_unix(),
+                    updated_unix: footnote_core::now_secs(),
                     last_run: None,
                 },
             );
@@ -335,7 +328,7 @@ pub(crate) fn on_code_index(state: &Path, root: &Path) -> Result<Value> {
             if let Some(entry) = store.projects.get_mut(&key) {
                 entry.libraries = lib_values;
                 entry.hosts = hosts;
-                entry.updated_unix = now_unix();
+                entry.updated_unix = footnote_core::now_secs();
                 save_store(state, &store)?;
             }
             Ok(json!({"status": "declined", "project": key}))
@@ -403,7 +396,7 @@ pub fn run(state: &Path, project: Option<&str>, yes: bool, no: bool, a: &Add) ->
                 consent: Some(false),
                 libraries: lib_values.clone(),
                 hosts: hosts.clone(),
-                updated_unix: now_unix(),
+                updated_unix: footnote_core::now_secs(),
                 last_run: store.projects.get(&key).and_then(|p| p.last_run.clone()),
             },
         );
@@ -471,7 +464,7 @@ pub fn run(state: &Path, project: Option<&str>, yes: bool, no: bool, a: &Add) ->
                 consent: Some(true),
                 libraries: lib_values,
                 hosts,
-                updated_unix: now_unix(),
+                updated_unix: footnote_core::now_secs(),
                 last_run: store.projects.get(&key).and_then(|p| p.last_run.clone()),
             },
         );
@@ -634,7 +627,7 @@ fn sync_approved(state: &Path, root: &Path, libs: &[Lib], a: &Add) -> Result<Val
             consent: Some(true),
             libraries: lib_values,
             hosts: preserved_hosts,
-            updated_unix: now_unix(),
+            updated_unix: footnote_core::now_secs(),
             last_run: Some(last_run.clone()),
         },
     );

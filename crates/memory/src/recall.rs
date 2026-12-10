@@ -122,7 +122,7 @@ struct ScoreCtx<'a> {
 }
 
 /// The fields of one memory a hit is scored and shown with.
-struct HitFields<'a> {
+struct MemoryHitRef<'a> {
     id: i64,
     kind: &'a str,
     scope: &'a str,
@@ -134,7 +134,7 @@ fn score_and_format_hit(
     ctx: &ScoreCtx<'_>,
     hydrated: &Hydrated,
     base: f64,
-    hit: &HitFields<'_>,
+    hit: &MemoryHitRef<'_>,
     text: Value,
 ) -> (f64, Value) {
     let empty = Vec::new();
@@ -500,7 +500,7 @@ pub fn recall_with_config(
         }
         let fusion_opt = hit.get("fusion_score").and_then(Value::as_f64);
         let base_score = fusion_opt.unwrap_or(1.0 - (rank_idx as f64) * 0.02);
-        let fields = HitFields {
+        let fields = MemoryHitRef {
             id,
             kind: &meta.kind,
             scope: &meta.scope,
@@ -580,7 +580,7 @@ pub fn recall_with_config(
                 continue;
             };
             let assoc = assoc_map[&id];
-            let fields = HitFields {
+            let fields = MemoryHitRef {
                 id,
                 kind: &nr.kind,
                 scope: &nr.scope,
