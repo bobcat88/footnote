@@ -3139,8 +3139,8 @@ fn route_tool_in(
     env: impl Fn(&str) -> Option<String>,
 ) -> Result<Value> {
     use footnote_core::routing::{
-        DecisionRecord, Host, PickRequest, Route, Source, TaskFlags, Tier, advisory_only,
-        append_decision, detect_with, ladder, new_decision_id, pick,
+        DecisionRecord, PickRequest, TaskFlags, Tier, append_decision, host_for, new_decision_id,
+        pick, resolve_route,
     };
 
     let task = args["task"]
@@ -3160,11 +3160,7 @@ fn route_tool_in(
         Some("executor") => Tier::Executor,
         Some("reasoning") => Tier::Reasoning,
         Some(other) => bail!("invalid `tier`: {other}"),
-        None => match cls.tier {
-            footnote_fellowship::Tier::Mechanical => Tier::Mechanical,
-            footnote_fellowship::Tier::Executor => Tier::Executor,
-            footnote_fellowship::Tier::Reasoning => Tier::Reasoning,
-        },
+        None => cls.tier,
     };
 
     let security = args["security"].as_bool().unwrap_or(false) || cls.floor;
@@ -3176,41 +3172,12 @@ fn route_tool_in(
     let used_model = optional_text(args, "used_model", 120)?.or_else(|| session_meta.model.clone());
     let explicit_provider = optional_text(args, "provider", 120)?;
 
-    let builtin = footnote_fellowship::Ladders::builtin();
-    let client_name = session_meta.client_agent.as_deref().unwrap_or("");
-
-    let detected_route: Option<Route> = if let Some(provider) = explicit_provider {
-        let user_ladder = state.map(|s| ladder(s, &provider)).unwrap_or_default();
-        let models = if !user_ladder.is_empty() {
-            user_ladder
-        } else if let Some((_, b)) = builtin.detect(client_name, Some(&provider)) {
-            b.models.iter().map(|m| m.id.clone()).collect()
-        } else {
-            Vec::new()
-        };
-        Some(Route {
-            provider,
-            source: Source::Manual,
-            ladder: models,
-        })
-    } else if let Some(mut r) =
-        state.and_then(|s| detect_with(s, session_meta.client_agent.as_deref(), &env))
-    {
-        if r.ladder.is_empty()
-            && let Some((_, b)) = builtin.detect(client_name, Some(&r.provider))
-        {
-            r.ladder = b.models.iter().map(|m| m.id.clone()).collect();
-        }
-        Some(r)
-    } else {
-        builtin
-            .detect(client_name, None)
-            .map(|(provider, b)| Route {
-                provider: provider.to_string(),
-                source: Source::ClientName,
-                ladder: b.models.iter().map(|m| m.id.clone()).collect(),
-            })
-    };
+    let detected_route = resolve_route(
+        state,
+        session_meta.client_agent.as_deref(),
+        explicit_provider.as_deref(),
+        env,
+    );
 
     let decision_id = new_decision_id()?;
     let ts_ms = footnote_core::now_ms();
@@ -3218,15 +3185,8 @@ fn route_tool_in(
 
     let (provider, provider_source, chosen_model, out_seat, advisory, reason) =
         if let Some(route) = detected_route {
-            let is_advisory = builtin
-                .detect(client_name, Some(&route.provider))
-                .is_some_and(|(_, b)| b.advisory_only)
-                || state.is_some_and(|s| advisory_only(s, &route.provider));
-            let host = if is_advisory {
-                Host::Advisory
-            } else {
-                Host::Steerable
-            };
+            let host = host_for(state, &route.provider);
+            let is_advisory = host == footnote_core::routing::Host::Advisory;
             let flags = TaskFlags {
                 security,
                 destructive,
@@ -4617,6 +4577,192 @@ mod tests {
             .map(str::to_string)
             .collect();
         assert_eq!(lines.len(), 3);
+    }
+
+    /// Golden output of the `footnote_route` tool (#415): each case is (name, client, env var, routing.json, args).
+    #[test]
+    fn footnote_route_golden_output() {
+        type Case<'a> = (&'a str, Option<&'a str>, Option<&'a str>, &'a str, Value);
+        let cases: &[Case] = &[
+            (
+                "plain mechanical",
+                Some("claude-code"),
+                None,
+                "{}",
+                json!({"task": "rename variable foo to bar in src/lib.rs"}),
+            ),
+            (
+                "plain executor",
+                Some("claude-code"),
+                None,
+                "{}",
+                json!({"task": "add pagination to the memory list command"}),
+            ),
+            (
+                "plain reasoning",
+                Some("claude-code"),
+                None,
+                "{}",
+                json!({"task": "debug the flaky watcher test"}),
+            ),
+            (
+                "floor, auto tier",
+                Some("claude-code"),
+                None,
+                "{}",
+                json!({"task": "audit auth middleware"}),
+            ),
+            (
+                "floor, mechanical words",
+                Some("claude-code"),
+                None,
+                "{}",
+                json!({"task": "fix a typo in the security policy"}),
+            ),
+            (
+                "explicit mechanical + destructive",
+                Some("claude-code"),
+                None,
+                "{}",
+                json!({"task": "format files", "tier": "mechanical", "destructive": true}),
+            ),
+            (
+                "explicit reasoning + security",
+                Some("claude-code"),
+                None,
+                "{}",
+                json!({"task": "format files", "tier": "reasoning", "security": true}),
+            ),
+            (
+                "explicit mechanical + review",
+                Some("claude-code"),
+                None,
+                "{}",
+                json!({"task": "format files", "tier": "mechanical", "review": true, "seat": "work"}),
+            ),
+            (
+                "pinned steerable",
+                Some("claude-code"),
+                None,
+                "{}",
+                json!({"task": "format files", "pinned": " my-model "}),
+            ),
+            (
+                "pinned advisory",
+                Some("antigravity"),
+                None,
+                "{}",
+                json!({"task": "format files", "pinned": "my-model"}),
+            ),
+            (
+                "advisory host floor",
+                None,
+                None,
+                "{}",
+                json!({"task": "audit auth middleware", "provider": "google"}),
+            ),
+            (
+                "unknown provider",
+                None,
+                None,
+                "{}",
+                json!({"task": "format Cargo.toml", "provider": "unknown-provider"}),
+            ),
+            (
+                "no provider",
+                None,
+                None,
+                "{}",
+                json!({"task": "format Cargo.toml"}),
+            ),
+            (
+                "openai empty ladder",
+                Some("Codex CLI"),
+                None,
+                "{}",
+                json!({"task": "format Cargo.toml"}),
+            ),
+            (
+                "one rung floor",
+                Some("claude-code"),
+                None,
+                r#"{"ladders": {"anthropic": ["only"]}}"#,
+                json!({"task": "rotate secrets"}),
+            ),
+            (
+                "user ladder of five",
+                Some("claude-code"),
+                None,
+                r#"{"ladders": {"anthropic": ["a", "b", "c", "d", "e"]}}"#,
+                json!({"task": "add pagination to the memory list command", "used_model": "x"}),
+            ),
+            (
+                "env detection",
+                None,
+                Some("CLAUDECODE"),
+                r#"{"ladders": {"anthropic": ["a", "b", "c"]}}"#,
+                json!({"task": "plan the migration"}),
+            ),
+            (
+                "manual setting",
+                Some("mystery"),
+                None,
+                r#"{"provider": "anthropic"}"#,
+                json!({"task": "rename a label"}),
+            ),
+            (
+                "settings advisory",
+                Some("claude-code"),
+                None,
+                r#"{"advisory_only": true}"#,
+                json!({"task": "rename a label"}),
+            ),
+            (
+                "provider advisory",
+                Some("claude-code"),
+                None,
+                r#"{"providers": {"anthropic": {"advisory_only": true}}}"#,
+                json!({"task": "rename a label"}),
+            ),
+            (
+                "long task",
+                Some("claude-code"),
+                None,
+                "{}",
+                json!({"task": "word ".repeat(400)}),
+            ),
+        ];
+        let mut got = Vec::new();
+        for (name, client, env_var, settings, args) in cases {
+            let t = tempfile::tempdir().unwrap();
+            std::fs::write(t.path().join("routing.json"), settings).unwrap();
+            let shared = Shared::new_lazy_audit(
+                &t.path().join("docs.db"),
+                Some(t.path().join("audit.jsonl")),
+                None,
+            );
+            let meta = SessionMeta {
+                project: None,
+                agent: None,
+                model: None,
+                session: None,
+                client_agent: client.map(str::to_string),
+                #[cfg(feature = "memory")]
+                context_binding: None,
+                window: false,
+            };
+            let env = |k: &str| env_var.filter(|v| *v == k).map(|_| "1".to_string());
+            let mut out = route_tool_in(&shared, args, &meta, Some(t.path()), env).unwrap();
+            out.as_object_mut().unwrap().remove("decision_id");
+            got.push(json!({"case": name, "out": out}));
+        }
+        let want: Vec<Value> = serde_json::from_str(include_str!("route_golden.json")).unwrap();
+        assert_eq!(
+            got,
+            want,
+            "actual: {}",
+            serde_json::to_string_pretty(&got).unwrap()
+        );
     }
 
     #[test]

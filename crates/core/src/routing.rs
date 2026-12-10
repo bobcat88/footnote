@@ -3,9 +3,13 @@
 //! The provider comes from the MCP `initialize` client name, then the process environment, then the manual setting
 //! `routing.provider`. The ladder (model names, cheapest to strongest) is data: `ladders` in `routing.json` in the state
 //! folder, for example `{"ladders": {"<provider>": ["<cheapest>", "<next>", "<strongest>"]}}`. No model name lives in code and
-//! none ships by default, so an unset ladder is empty. [`pick`] chooses a rung (#264).
+//! none ships by default, so an unset ladder is empty. [`pick`] chooses a rung (#264). `Tier`, detection precedence and
+//! `pick` are owned by `footnote-fellowship` (#415) and re-exported here.
 use crate::config::product_settings;
 use anyhow::{Result, bail, ensure};
+pub use footnote_fellowship::{
+    Host, Ladders, Pick, PickRequest, Route, Source, TaskFlags, Tier, pick,
+};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::{
@@ -31,13 +35,6 @@ enum RoutingRecord {
     Outcome(OutcomeRecord),
 }
 
-/// Client-name fragments (lowercase) and the provider each one means.
-const HOST_NAMES: &[(&str, &str)] = &[
-    ("claude", "anthropic"),
-    ("codex", "openai"),
-    ("gemini", "google"),
-    ("antigravity", "google"),
-];
 /// Environment variables a host sets in its child processes, and the provider each one means.
 const HOST_ENV: &[(&str, &str)] = &[
     ("CLAUDECODE", "anthropic"),
@@ -47,34 +44,7 @@ const HOST_ENV: &[(&str, &str)] = &[
     ("GEMINI_CLI", "google"),
 ];
 
-/// Where the provider came from.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "lowercase")]
-pub enum Source {
-    ClientName,
-    Env,
-    Manual,
-}
-
-/// The detected provider and its ladder (may be empty).
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct Route {
-    pub provider: String,
-    pub source: Source,
-    pub ladder: Vec<String>,
-}
-
-/// Provider for a client name, matched case-insensitively on name fragments.
-#[must_use]
-pub fn provider_for_client(name: &str) -> Option<&'static str> {
-    let lower = name.to_lowercase();
-    HOST_NAMES
-        .iter()
-        .find(|(frag, _)| lower.contains(frag))
-        .map(|(_, p)| *p)
-}
-
-/// Provider for an environment, given a lookup so callers and tests need not touch the real one.
+/// The provider a host's environment names.
 #[must_use]
 pub fn provider_for_env(get: impl Fn(&str) -> Option<String>) -> Option<&'static str> {
     HOST_ENV
@@ -105,159 +75,78 @@ pub fn ladder(state: &Path, provider: &str) -> Vec<String> {
 }
 
 /// Provider and ladder for a host: client name, then `env`, then the manual `routing.provider` (`auto` means none).
+/// The precedence lives in [`Ladders::detect`]; this adds the ladder from `routing.json`.
 #[must_use]
 pub fn detect_with(
     state: &Path,
     client_name: Option<&str>,
     env: impl Fn(&str) -> Option<String>,
 ) -> Option<Route> {
-    let mut settings: Option<Value> = None;
-    let (provider, source) = if let Some(p) = client_name.and_then(provider_for_client) {
-        (p.to_string(), Source::ClientName)
-    } else if let Some(p) = provider_for_env(env) {
-        (p.to_string(), Source::Env)
-    } else {
-        let s = product_settings(state, "routing").unwrap_or(Value::Null);
-        let manual = s["provider"].as_str().unwrap_or("auto");
-        if manual == "auto" || manual.is_empty() {
-            return None;
-        }
-        let p = manual.to_string();
-        settings = Some(s);
-        (p, Source::Manual)
-    };
-    let s = settings.unwrap_or_else(|| product_settings(state, "routing").unwrap_or(Value::Null));
-    let ladder = ladder_from_settings(&s, &provider);
+    let settings = product_settings(state, "routing").unwrap_or(Value::Null);
+    let detected = Ladders::shared().detect(
+        client_name,
+        || provider_for_env(env),
+        settings["provider"].as_str(),
+    )?;
+    let ladder = ladder_from_settings(&settings, &detected.provider);
     Some(Route {
-        provider,
-        source,
+        provider: detected.provider,
+        source: detected.source,
         ladder,
     })
+}
+
+/// The route for a `footnote_route` call, with the built-in ladder where the user set none. An `explicit` provider (the
+/// tool's `provider` argument) wins over detection. Without a `state` folder only the client name is used.
+#[must_use]
+pub fn resolve_route(
+    state: Option<&Path>,
+    client_name: Option<&str>,
+    explicit: Option<&str>,
+    env: impl Fn(&str) -> Option<String>,
+) -> Option<Route> {
+    let ladders = Ladders::shared();
+    let mut route = if let Some(provider) = explicit {
+        Route {
+            ladder: state.map(|s| ladder(s, provider)).unwrap_or_default(),
+            provider: provider.to_string(),
+            source: Source::Manual,
+        }
+    } else if let Some(s) = state {
+        detect_with(s, client_name, env)?
+    } else {
+        let d = ladders.detect(client_name, || None, None)?;
+        Route {
+            provider: d.provider,
+            source: d.source,
+            ladder: Vec::new(),
+        }
+    };
+    if route.ladder.is_empty()
+        && let Some(l) = ladders.get(&route.provider)
+    {
+        route.ladder = l.rungs();
+    }
+    Some(route)
+}
+
+/// How the host takes routing advice: built-in `advisory_only` ladders, or `routing.json` ([`advisory_only`]).
+#[must_use]
+pub fn host_for(state: Option<&Path>, provider: &str) -> Host {
+    let builtin = Ladders::shared()
+        .get(provider)
+        .is_some_and(|l| l.advisory_only);
+    if builtin || state.is_some_and(|s| advisory_only(s, provider)) {
+        Host::Advisory
+    } else {
+        Host::Steerable
+    }
 }
 
 /// [`detect_with`] over the real process environment.
 #[must_use]
 pub fn detect(state: &Path, client_name: Option<&str>) -> Option<Route> {
     detect_with(state, client_name, |k| std::env::var(k).ok())
-}
-
-/// Difficulty of a task, the picker's input. Classifying a task into a tier is #263.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "lowercase")]
-pub enum Tier {
-    /// Rote edits, formatting, lookups: the cheapest rung clears the bar.
-    Mechanical,
-    /// Well-specified implementation work: the middle of the ladder.
-    Executor,
-    /// Long-horizon or ambiguous work: the strongest rung.
-    Reasoning,
-}
-
-/// How the host takes routing advice.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "lowercase")]
-pub enum Host {
-    /// Footnote may choose the model.
-    Steerable,
-    /// The host runs its own governor (a fixed slot): advice only, never steered.
-    Advisory,
-}
-
-/// What the task is, beyond its tier. Each flag raises the floor.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub struct TaskFlags {
-    pub security: bool,
-    pub destructive: bool,
-    pub review: bool,
-    /// A model the user chose for this task; it is used as is.
-    pub pinned: Option<String>,
-}
-
-/// Inputs to [`pick`].
-#[derive(Clone, Debug)]
-pub struct PickRequest<'a> {
-    pub route: &'a Route,
-    pub tier: Tier,
-    pub flags: &'a TaskFlags,
-    pub host: Host,
-    /// Seat (account or subscription) to run on; passed through. Choosing the least-loaded seat is #270.
-    pub seat: Option<&'a str>,
-}
-
-/// The picker's answer. `model` is `None` when the host must keep its own choice.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct Pick {
-    pub provider: String,
-    pub model: Option<String>,
-    pub seat: Option<String>,
-    /// One line saying why.
-    pub reason: String,
-}
-
-/// Cheapest model in the route's ladder that clears the tier bar, subject to the guardrail floors. Pure: no I/O.
-///
-/// Assumption: the ladder is ordered cheapest to strongest and has no price field, so rung order stands for both cost
-/// and capability. The bar is a rung index over `n` rungs: `Mechanical` 0, `Executor` `n / 2`, `Reasoning` `n - 1`.
-/// Security, destructive and review work never take rung 0, so their bar is at least rung 1 (with a one-rung ladder
-/// that rung is all there is, and the reason says so). A pinned model wins over the ladder. An advisory host is never
-/// steered, not even by a pin: `model` is `None`. An empty ladder gives `None` as well.
-#[must_use]
-pub fn pick(req: &PickRequest) -> Pick {
-    let route = req.route;
-    let done = |model: Option<String>, reason: String| Pick {
-        provider: route.provider.clone(),
-        model,
-        seat: req.seat.map(str::to_string),
-        reason,
-    };
-    if req.host == Host::Advisory {
-        return done(
-            None,
-            "advisory host: it governs its own model, no override".into(),
-        );
-    }
-    if let Some(model) = req
-        .flags
-        .pinned
-        .as_deref()
-        .map(str::trim)
-        .filter(|m| !m.is_empty())
-    {
-        return done(Some(model.to_string()), "pinned by the user".into());
-    }
-    let n = route.ladder.len();
-    if n == 0 {
-        return done(None, format!("no ladder configured for {}", route.provider));
-    }
-    let mut bar = match req.tier {
-        Tier::Mechanical => 0,
-        Tier::Executor => n / 2,
-        Tier::Reasoning => n - 1,
-    };
-    let floors: Vec<&str> = [
-        (req.flags.security, "security"),
-        (req.flags.destructive, "destructive"),
-        (req.flags.review, "review"),
-    ]
-    .iter()
-    .filter_map(|(on, name)| on.then_some(*name))
-    .collect();
-    if !floors.is_empty() {
-        bar = bar.max(1).min(n - 1);
-    }
-    let model = route.ladder[bar].clone();
-    let reason = if floors.is_empty() {
-        format!("{:?} tier: rung {} of {n}", req.tier, bar + 1)
-    } else if n == 1 {
-        format!("{} floor, but the ladder has one rung", floors.join("+"))
-    } else {
-        format!(
-            "{} floor: never the cheapest, rung {} of {n}",
-            floors.join("+"),
-            bar + 1
-        )
-    };
-    done(Some(model), reason)
 }
 
 /// Whether `routing.json` marks `provider` (or all routing) as `advisory_only: true`.
@@ -636,6 +525,29 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         std::fs::write(dir.path().join("routing.json"), json).unwrap();
         dir
+    }
+
+    #[test]
+    fn routing_host_env_providers_are_in_the_provider_table() {
+        let l = Ladders::shared();
+        assert!(HOST_ENV.iter().all(|(_, p)| l.get(p).is_some()));
+    }
+
+    #[test]
+    fn routing_resolve_route_uses_builtin_ladder_unless_the_user_set_one() {
+        let dir = state_with(r#"{"ladders": {"google": ["mine"]}}"#);
+        let r = resolve_route(Some(dir.path()), Some("claude-code"), None, no_env).unwrap();
+        assert_eq!((r.provider.as_str(), r.ladder.len()), ("anthropic", 3));
+        let r = resolve_route(Some(dir.path()), None, Some("google"), no_env).unwrap();
+        assert_eq!(
+            (r.source, r.ladder),
+            (Source::Manual, vec!["mine".to_string()])
+        );
+        let r = resolve_route(None, Some("claude"), None, no_env).unwrap();
+        assert_eq!((r.source, r.ladder.len()), (Source::ClientName, 3));
+        assert!(resolve_route(None, Some("mystery"), None, no_env).is_none());
+        assert_eq!(host_for(None, "google"), Host::Advisory);
+        assert_eq!(host_for(None, "anthropic"), Host::Steerable);
     }
 
     #[test]

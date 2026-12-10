@@ -1032,6 +1032,7 @@ version = "0.17.0"
 dependencies = [
  "anyhow",
  "constant_time_eq",
+ "footnote-fellowship",
  "getrandom 0.4.3",
  "libc",
  "ring",

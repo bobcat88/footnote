@@ -1,0 +1,275 @@
+[
+  {
+    "case": "plain mechanical",
+    "out": {
+      "advisory": false,
+      "floor": false,
+      "model": "claude-haiku-5-5",
+      "provider": "anthropic",
+      "reason": "Mechanical tier: rung 1 of 3",
+      "seat": null,
+      "shadow": true,
+      "tier": "mechanical"
+    }
+  },
+  {
+    "case": "plain executor",
+    "out": {
+      "advisory": false,
+      "floor": false,
+      "model": "claude-sonnet-5-5",
+      "provider": "anthropic",
+      "reason": "Executor tier: rung 2 of 3",
+      "seat": null,
+      "shadow": true,
+      "tier": "executor"
+    }
+  },
+  {
+    "case": "plain reasoning",
+    "out": {
+      "advisory": false,
+      "floor": false,
+      "model": "claude-opus-5-5",
+      "provider": "anthropic",
+      "reason": "Reasoning tier: rung 3 of 3",
+      "seat": null,
+      "shadow": true,
+      "tier": "reasoning"
+    }
+  },
+  {
+    "case": "floor, auto tier",
+    "out": {
+      "advisory": false,
+      "floor": true,
+      "model": "claude-opus-5-5",
+      "provider": "anthropic",
+      "reason": "security floor: never the cheapest, rung 3 of 3",
+      "seat": null,
+      "shadow": true,
+      "tier": "reasoning"
+    }
+  },
+  {
+    "case": "floor, mechanical words",
+    "out": {
+      "advisory": false,
+      "floor": true,
+      "model": "claude-opus-5-5",
+      "provider": "anthropic",
+      "reason": "security floor: never the cheapest, rung 3 of 3",
+      "seat": null,
+      "shadow": true,
+      "tier": "reasoning"
+    }
+  },
+  {
+    "case": "explicit mechanical + destructive",
+    "out": {
+      "advisory": false,
+      "floor": true,
+      "model": "claude-sonnet-5-5",
+      "provider": "anthropic",
+      "reason": "destructive floor: never the cheapest, rung 2 of 3",
+      "seat": null,
+      "shadow": true,
+      "tier": "mechanical"
+    }
+  },
+  {
+    "case": "explicit reasoning + security",
+    "out": {
+      "advisory": false,
+      "floor": true,
+      "model": "claude-opus-5-5",
+      "provider": "anthropic",
+      "reason": "security floor: never the cheapest, rung 3 of 3",
+      "seat": null,
+      "shadow": true,
+      "tier": "reasoning"
+    }
+  },
+  {
+    "case": "explicit mechanical + review",
+    "out": {
+      "advisory": false,
+      "floor": true,
+      "model": "claude-sonnet-5-5",
+      "provider": "anthropic",
+      "reason": "review floor: never the cheapest, rung 2 of 3",
+      "seat": "work",
+      "shadow": true,
+      "tier": "mechanical"
+    }
+  },
+  {
+    "case": "pinned steerable",
+    "out": {
+      "advisory": false,
+      "floor": false,
+      "model": "my-model",
+      "provider": "anthropic",
+      "reason": "pinned by the user",
+      "seat": null,
+      "shadow": true,
+      "tier": "mechanical"
+    }
+  },
+  {
+    "case": "pinned advisory",
+    "out": {
+      "advisory": true,
+      "floor": false,
+      "model": null,
+      "provider": "google",
+      "reason": "advisory host: it governs its own model, no override",
+      "seat": null,
+      "shadow": true,
+      "tier": "mechanical"
+    }
+  },
+  {
+    "case": "advisory host floor",
+    "out": {
+      "advisory": true,
+      "floor": true,
+      "model": null,
+      "provider": "google",
+      "reason": "advisory host: it governs its own model, no override",
+      "seat": null,
+      "shadow": true,
+      "tier": "reasoning"
+    }
+  },
+  {
+    "case": "unknown provider",
+    "out": {
+      "advisory": false,
+      "floor": false,
+      "model": null,
+      "provider": "unknown-provider",
+      "reason": "no ladder configured for unknown-provider",
+      "seat": null,
+      "shadow": true,
+      "tier": "mechanical"
+    }
+  },
+  {
+    "case": "no provider",
+    "out": {
+      "advisory": false,
+      "floor": false,
+      "model": null,
+      "provider": null,
+      "reason": "no provider detected; set provider or routing.provider",
+      "seat": null,
+      "shadow": true,
+      "tier": "mechanical"
+    }
+  },
+  {
+    "case": "openai empty ladder",
+    "out": {
+      "advisory": false,
+      "floor": false,
+      "model": null,
+      "provider": "openai",
+      "reason": "no ladder configured for openai",
+      "seat": null,
+      "shadow": true,
+      "tier": "mechanical"
+    }
+  },
+  {
+    "case": "one rung floor",
+    "out": {
+      "advisory": false,
+      "floor": true,
+      "model": "only",
+      "provider": "anthropic",
+      "reason": "security floor, but the ladder has one rung",
+      "seat": null,
+      "shadow": true,
+      "tier": "reasoning"
+    }
+  },
+  {
+    "case": "user ladder of five",
+    "out": {
+      "advisory": false,
+      "floor": false,
+      "model": "c",
+      "provider": "anthropic",
+      "reason": "Executor tier: rung 3 of 5",
+      "seat": null,
+      "shadow": true,
+      "tier": "executor"
+    }
+  },
+  {
+    "case": "env detection",
+    "out": {
+      "advisory": false,
+      "floor": false,
+      "model": "c",
+      "provider": "anthropic",
+      "reason": "Reasoning tier: rung 3 of 3",
+      "seat": null,
+      "shadow": true,
+      "tier": "reasoning"
+    }
+  },
+  {
+    "case": "manual setting",
+    "out": {
+      "advisory": false,
+      "floor": false,
+      "model": "claude-haiku-5-5",
+      "provider": "anthropic",
+      "reason": "Mechanical tier: rung 1 of 3",
+      "seat": null,
+      "shadow": true,
+      "tier": "mechanical"
+    }
+  },
+  {
+    "case": "settings advisory",
+    "out": {
+      "advisory": true,
+      "floor": false,
+      "model": null,
+      "provider": "anthropic",
+      "reason": "advisory host: it governs its own model, no override",
+      "seat": null,
+      "shadow": true,
+      "tier": "mechanical"
+    }
+  },
+  {
+    "case": "provider advisory",
+    "out": {
+      "advisory": true,
+      "floor": false,
+      "model": null,
+      "provider": "anthropic",
+      "reason": "advisory host: it governs its own model, no override",
+      "seat": null,
+      "shadow": true,
+      "tier": "mechanical"
+    }
+  },
+  {
+    "case": "long task",
+    "out": {
+      "advisory": false,
+      "floor": false,
+      "model": "claude-opus-5-5",
+      "provider": "anthropic",
+      "reason": "Reasoning tier: rung 3 of 3",
+      "seat": null,
+      "shadow": true,
+      "tier": "reasoning"
+    }
+  }
+]
