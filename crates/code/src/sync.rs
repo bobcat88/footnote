@@ -179,13 +179,6 @@ pub fn updating(db: &Path) -> bool {
     matches!(try_lock(db), Ok(None))
 }
 
-/// Seconds since 1970.
-pub(crate) fn now_secs() -> i64 {
-    std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map_or(0, |d| i64::try_from(d.as_secs()).unwrap_or(i64::MAX))
-}
-
 /// `2026-11-28T10:04:05Z` for seconds since 1970 (UTC, proleptic Gregorian calendar).
 #[must_use]
 pub fn iso_utc(secs: i64) -> String {
@@ -292,18 +285,12 @@ pub(crate) struct Snapshot {
 /// tick would leave its time and size alone, so a check verifies it every time. Three seconds covers FAT's two-second clock.
 const RACY_NS: i64 = 3_000_000_000;
 
-fn now_ns() -> i64 {
-    std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map_or(0, |d| i64::try_from(d.as_nanos()).unwrap_or(i64::MAX))
-}
-
 impl Snapshot {
     /// List the project's files (git, else the ignore-aware walker), then stamp its folders and inputs.
     /// shortcut: a file added between the listing and the folder stamps is missed until its folder changes again; the window
     /// is the few milliseconds between the two, upgrade by listing twice if it ever matters.
     pub fn take(root: &Path) -> Snapshot {
-        let at = now_ns();
+        let at = footnote_core::now_ns();
         let all = ts::candidates(root);
         // Every folder that holds a listed file, tracked or not: a folder of docs gets its first source file later, and only
         // its own time moves then. Folders with nothing in them yet are stamped too (see `empty_folders`).
@@ -502,7 +489,7 @@ impl GlobalCache {
             return Ok(());
         }
         self.c.busy_timeout(GLOBAL_CACHE_WRITE_BUSY)?;
-        let now = now_secs();
+        let now = footnote_core::now_secs_i64();
         let tx = self.c.transaction()?;
         if !facts.is_empty() {
             let mut add = tx.prepare(
@@ -931,7 +918,7 @@ pub(crate) fn record(building: &Path, r: &Record) -> Result<()> {
         .collect();
     let mut meta = vec![
         ("sync_version", SYNC_VERSION.to_string()),
-        ("indexed_at", now_secs().to_string()),
+        ("indexed_at", footnote_core::now_secs_i64().to_string()),
         ("reparsed", serde_json::to_string(&reparsed)?),
     ];
     if let Some(p) = r.precise_at {
@@ -1191,7 +1178,7 @@ fn system_ns(t: Option<std::time::SystemTime>) -> i64 {
 /// A clean check another process made less than `CLEAN_TTL_MS` ago, of this very graph file.
 fn read_clean(db: &Path, stamp: Option<std::time::SystemTime>) -> Option<Freshness> {
     let v: Value = serde_json::from_slice(&std::fs::read(clean_path(db)).ok()?).ok()?;
-    let age = now_ns() / 1_000_000 - v["at_ms"].as_i64()?;
+    let age = footnote_core::now_ns() / 1_000_000 - v["at_ms"].as_i64()?;
     if !(0..CLEAN_TTL_MS).contains(&age) || v["graph_ns"].as_i64()? != system_ns(stamp) {
         return None;
     }
@@ -1202,7 +1189,7 @@ fn read_clean(db: &Path, stamp: Option<std::time::SystemTime>) -> Option<Freshne
 
 /// Best effort: written beside the graph, then renamed, so a reader never sees half of it.
 fn write_clean(db: &Path, stamp: Option<std::time::SystemTime>, f: &Freshness) {
-    let v = json!({"at_ms": now_ns() / 1_000_000, "graph_ns": system_ns(stamp), "check": f});
+    let v = json!({"at_ms": footnote_core::now_ns() / 1_000_000, "graph_ns": system_ns(stamp), "check": f});
     let Ok(tmp) = crate::unique_temp_path(db, "fresh") else {
         return;
     };
@@ -1811,7 +1798,7 @@ fn sync_locked(root: &Path, db: &Path, inline: bool) -> Result<Value> {
             return Ok(needs_full("the graph has no change tracking"));
         }
         if let Some(at) = parser_failed_at(db)
-            && now_secs() - at < PARSER_RETRY_SECS
+            && footnote_core::now_secs_i64() - at < PARSER_RETRY_SECS
         {
             return Ok(json!({
                 "root": root, "db": db,
@@ -2035,7 +2022,7 @@ fn refresh_stamps(root: &Path, db: &Path) -> Result<bool> {
     let tx = c.transaction()?;
     tx.execute(
         "INSERT OR REPLACE INTO meta VALUES('stamped_at', ?1)",
-        [now_ns().to_string()],
+        [footnote_core::now_ns().to_string()],
     )?;
     for (p, size, mtime, sha) in stamps {
         let Ok(m) = std::fs::metadata(root.join(&p)) else {
@@ -2589,7 +2576,7 @@ pub fn reconcile(
         if !f.tracked
             && f.parser_failed
                 .as_ref()
-                .is_some_and(|(at, _)| now_secs() - at < PARSER_RETRY_SECS)
+                .is_some_and(|(at, _)| footnote_core::now_secs_i64() - at < PARSER_RETRY_SECS)
         {
             return Ok(Reconciled::Skipped);
         }

@@ -284,7 +284,7 @@ pub fn run(shared: Shared, idle: Option<Duration>) -> Result<()> {
             }
             // Agents keep sessions open all day, so idle is also counted on requests (#515): the models leave RAM
             // (`memory.idle_seconds`, the Models screen's "Keep in memory") and the next recall loads them again.
-            let unused = crate::mcp::unix_secs()
+            let unused = footnote_core::now_secs()
                 .saturating_sub(crate::mcp::LAST_REQUEST.load(Ordering::SeqCst));
             if unused >= idle.as_secs() && crate::mcp::IN_FLIGHT.load(Ordering::SeqCst) == 0 {
                 footnote_search::semantic::unload();

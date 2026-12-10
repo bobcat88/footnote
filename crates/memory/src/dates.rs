@@ -7,9 +7,7 @@ const DAY: i64 = 86_400;
 /// Seconds since the epoch, now.
 #[must_use]
 pub fn now_secs() -> i64 {
-    std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map_or(0, |d| i64::try_from(d.as_secs()).unwrap_or(i64::MAX))
+    footnote_core::now_secs_i64()
 }
 
 /// The number of days in month `m` (1..=12) of year `y`, leap years included.

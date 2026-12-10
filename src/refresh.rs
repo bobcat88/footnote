@@ -140,16 +140,10 @@ pub(crate) struct Sidecar {
 /// How long a page found empty is skipped before a refresh fetches it again, in case it gained content: 30 days.
 const RETRY_EMPTY: u64 = 30 * 24 * 3600;
 
-fn now() -> u64 {
-    std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map_or(0, |d| d.as_secs())
-}
-
 impl Sidecar {
     /// The page keys the entry already holds (see `crawl::key_of`), and the pages found empty less than `RETRY_EMPTY` ago.
     pub fn known(&self) -> HashSet<String> {
-        let now = now();
+        let now = footnote_core::now_secs();
         self.pages
             .values()
             .filter_map(|p| crawl::key_of(&p.url))
@@ -340,7 +334,7 @@ fn one(
     if changed + removed + added > 0 {
         reindex(db, &dir)?;
     }
-    side.refreshed_unix = now();
+    side.refreshed_unix = footnote_core::now_secs();
     side.remember_empty(empty, side.refreshed_unix);
     std::fs::write(dir.join("refresh.json"), serde_json::to_vec_pretty(&side)?)?;
     Ok(json!({

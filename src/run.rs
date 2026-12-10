@@ -2179,7 +2179,7 @@ fn wac_key(cwd: &Path) -> String {
 }
 
 fn load_wac_blocks(path: &Path) -> BTreeMap<String, WacBlock> {
-    let now = now_secs();
+    let now = footnote_core::now_secs();
     let mut blocks: BTreeMap<String, WacBlock> = fs::read(path)
         .ok()
         .and_then(|bytes| serde_json::from_slice(&bytes).ok())
@@ -2205,7 +2205,7 @@ fn record_wac_block(cwd: &Path, cmd: &[String]) {
         wac_key(cwd),
         WacBlock {
             command: cmd.join(" "),
-            at: now_secs(),
+            at: footnote_core::now_secs(),
         },
     );
     let tmp = path.with_extension("json.tmp");
@@ -3777,13 +3777,6 @@ struct RepeatEntry {
     updated_at_secs: u64,
 }
 
-fn now_secs() -> u64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_secs()
-}
-
 fn repeat_state_path() -> Result<PathBuf> {
     let dir = crate::state::state_dir()?.join("usage");
     crate::state::ensure_private_dir(&dir)?;
@@ -3836,7 +3829,7 @@ fn load_repeat_state(path: &Path) -> BTreeMap<String, RepeatEntry> {
 }
 
 fn save_repeat_state(path: &Path, mut map: BTreeMap<String, RepeatEntry>) {
-    let now = now_secs();
+    let now = footnote_core::now_secs();
     map.retain(|_, v| now.saturating_sub(v.updated_at_secs) <= REPEAT_WINDOW_SECS);
     if map.len() > MAX_REPEAT_ENTRIES {
         let mut by_age: Vec<(u64, String)> = map
@@ -3878,7 +3871,7 @@ fn check_and_bump_repeat(
     let path = repeat_state_path().ok()?;
     let mut map = load_repeat_state(&path);
     let key = repeat_key(cwd, cmd);
-    let now = now_secs();
+    let now = footnote_core::now_secs();
     let entry = map.get_mut(&key)?;
     if now.saturating_sub(entry.updated_at_secs) > REPEAT_WINDOW_SECS
         || entry.sig != sig
@@ -3917,7 +3910,7 @@ fn record_repeat_entry(
             exit_code,
             raw_bytes,
             count: 1,
-            updated_at_secs: now_secs(),
+            updated_at_secs: footnote_core::now_secs(),
         },
     );
     save_repeat_state(&path, map);

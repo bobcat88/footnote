@@ -1134,7 +1134,7 @@ fn write_and_replace_locked(b: BuildWrite<'_>) -> Result<Value> {
                 snapshot: b.snap,
                 seen: &p.seen,
                 docs: rows,
-                precise_at: (b.origin == "compiler").then(sync::now_secs),
+                precise_at: (b.origin == "compiler").then(footnote_core::now_secs_i64),
                 truncated,
             },
         )?;
@@ -1145,7 +1145,7 @@ fn write_and_replace_locked(b: BuildWrite<'_>) -> Result<Value> {
         let c = rusqlite::Connection::open(&building)?;
         c.execute(
             "INSERT OR REPLACE INTO meta VALUES('parser_failed_at', ?1)",
-            [sync::now_secs().to_string()],
+            [footnote_core::now_secs_i64().to_string()],
         )?;
         c.execute(
             "INSERT OR REPLACE INTO meta VALUES('parser_failed', ?1)",
