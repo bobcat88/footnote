@@ -424,14 +424,6 @@ fn normalize_hunk_line(line: &str) -> String {
     out
 }
 
-fn hunk_line_matches(line: &str, keywords: &[&str]) -> bool {
-    if keywords.is_empty() {
-        return false;
-    }
-    let norm = normalize_hunk_line(line);
-    keywords.iter().any(|kw| norm.contains(kw))
-}
-
 fn record_hit(
     acc: &mut BTreeMap<String, FindingAcc>,
     category: &str,
@@ -502,21 +494,42 @@ pub(crate) fn classify_high_stakes(input: &StakesInput<'_>) -> Vec<HighStakesEnt
             .any(|pat| glob_match_flat(pat, sym))
     };
 
-    let diff_paths: Vec<(String, &[String])> = input
+    // Per path work done once, not once per rule: suppression and the normalized hunk lines.
+    let diff_paths: Vec<(String, bool, Vec<String>)> = input
         .diff_files
         .iter()
-        .map(|df| (normalize_path(&df.path), df.hunk_lines.as_slice()))
+        .map(|df| {
+            let path = normalize_path(&df.path);
+            let suppressed = is_suppressed_path(&path);
+            let lines = if suppressed {
+                Vec::new()
+            } else {
+                df.hunk_lines
+                    .iter()
+                    .map(|l| normalize_hunk_line(l))
+                    .collect()
+            };
+            (path, suppressed, lines)
+        })
         .collect();
-    let untracked_paths: Vec<String> = input
+    let untracked_paths: Vec<(String, bool)> = input
         .untracked_files
         .iter()
         .map(|p| normalize_path(p))
         .filter(|p| !p.is_empty())
+        .map(|p| {
+            let suppressed = is_suppressed_path(&p);
+            (p, suppressed)
+        })
         .collect();
-    let changed_syms: Vec<(&str, String)> = input
+    let changed_syms: Vec<(&str, String, bool)> = input
         .changed_symbols
         .iter()
-        .map(|s| (s.name, normalize_path(s.path)))
+        .map(|s| {
+            let path = normalize_path(s.path);
+            let suppressed = is_suppressed_path(&path) || is_suppressed_symbol(s.name);
+            (s.name, path, suppressed)
+        })
         .collect();
 
     let mut acc: BTreeMap<String, FindingAcc> = BTreeMap::new();
@@ -526,8 +539,8 @@ pub(crate) fn classify_high_stakes(input: &StakesInput<'_>) -> Vec<HighStakesEnt
         if disabled_categories.contains(rule.category) {
             continue;
         }
-        for (path, hunk_lines) in &diff_paths {
-            if is_suppressed_path(path) {
+        for (path, suppressed, hunk_lines) in &diff_paths {
+            if *suppressed {
                 continue;
             }
             let path_hit = rule.paths.iter().any(|pat| glob_match_path(pat, path));
@@ -535,21 +548,21 @@ pub(crate) fn classify_high_stakes(input: &StakesInput<'_>) -> Vec<HighStakesEnt
                 && !rule.hunk_keywords.is_empty()
                 && hunk_lines
                     .iter()
-                    .any(|line| hunk_line_matches(line, rule.hunk_keywords));
+                    .any(|line| rule.hunk_keywords.iter().any(|kw| line.contains(kw)));
             if path_hit || hunk_hit {
                 record_hit(&mut acc, rule.category, rule.reason, Some(path), None);
             }
         }
-        for path in &untracked_paths {
-            if is_suppressed_path(path) {
+        for (path, suppressed) in &untracked_paths {
+            if *suppressed {
                 continue;
             }
             if rule.paths.iter().any(|pat| glob_match_path(pat, path)) {
                 record_hit(&mut acc, rule.category, rule.reason, Some(path), None);
             }
         }
-        for (sym_name, sym_path) in &changed_syms {
-            if is_suppressed_path(sym_path) || is_suppressed_symbol(sym_name) {
+        for (sym_name, sym_path, suppressed) in &changed_syms {
+            if *suppressed {
                 continue;
             }
             if rule
@@ -612,19 +625,19 @@ pub(crate) fn classify_high_stakes(input: &StakesInput<'_>) -> Vec<HighStakesEnt
             .collect();
 
         if !path_pats.is_empty() {
-            for (path, _) in &diff_paths {
+            for (path, _, _) in &diff_paths {
                 if path_pats.iter().any(|pat| glob_match_path(pat, path)) {
                     record_hit(&mut acc, category, reason, Some(path), None);
                 }
             }
-            for path in &untracked_paths {
+            for (path, _) in &untracked_paths {
                 if path_pats.iter().any(|pat| glob_match_path(pat, path)) {
                     record_hit(&mut acc, category, reason, Some(path), None);
                 }
             }
         }
         if !sym_pats.is_empty() {
-            for (sym_name, sym_path) in &changed_syms {
+            for (sym_name, sym_path, _) in &changed_syms {
                 if sym_pats.iter().any(|pat| glob_match_flat(pat, sym_name)) {
                     record_hit(&mut acc, category, reason, Some(sym_path), Some(sym_name));
                 }
