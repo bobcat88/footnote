@@ -1,7 +1,7 @@
 use super::{
     Job, Path, PathBuf, Result, Value, bail, cache_db_path, crawl, embed_todo, ensure, entries,
-    find, index, jobs, json, now_with_queue, remove_sqlite_files, rollback_part_and_pages, safe,
-    status_with_total,
+    find, index, jobs, json, now_with_queue, recover_interrupted_swap, remove_sqlite_files,
+    rollback_part_and_pages, safe, status_with_total,
 };
 
 pub struct Add<'a> {
@@ -209,6 +209,12 @@ pub(crate) fn add_keyword_with_pin(state: &Path, a: &Add, pin_host: bool) -> Res
         }
         // Crawl/build beside the final paths and swap at the end, so a failed run (including `--force`) leaves existing data intact.
         let part = db.with_extension("db.part");
+        // Before anything is cleared: a run killed mid-swap left the only copy of the old pages at `pages.old` (#622).
+        recover_interrupted_swap(
+            &part,
+            &db.with_extension("pages"),
+            &db.with_extension("pages.old"),
+        );
         remove_sqlite_files(&part);
         // An index an earlier run left at the `.part` name describes another database (#422): removed under its lock.
         let _ = crate::lexical::remove_orphan(&part);
@@ -275,6 +281,8 @@ pub(crate) fn add_keyword_with_pin(state: &Path, a: &Add, pin_host: bool) -> Res
                     let _ = std::fs::write(&hosts_file, Value::Object(hosts).to_string());
                 }
                 had_pages = pages.exists();
+                // Marks the swap as unfinished until `swap_in` renames it away, so a crash from here on is recoverable (#622).
+                std::fs::File::create(&part)?;
                 if had_pages {
                     std::fs::rename(&pages, &pages_old)?;
                 }

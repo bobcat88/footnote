@@ -101,6 +101,24 @@ fn parse_days_handles_leap_years_and_invalid_dates() {
 }
 
 #[test]
+fn parse_days_rejects_a_day_the_month_does_not_have() {
+    for bad in [
+        "2026-02-31",
+        "2026-02-29",
+        "1900-02-29",
+        "2026-04-31",
+        "2026-11-31",
+    ] {
+        assert!(super::parse_days(bad).is_none(), "{bad}");
+        assert!(super::dates::date(bad).is_err(), "{bad}");
+    }
+    for good in ["2024-02-29", "2000-02-29", "2026-02-28", "2026-12-31"] {
+        let days = super::parse_days(good).expect(good);
+        assert_eq!(super::format_days(days), good);
+    }
+}
+
+#[test]
 fn newer_fact_outranks_equally_relevant_older_fact() {
     let (_dir, mut c) = test_db();
     let ids = save_test(
