@@ -497,6 +497,14 @@ fn user_cache() -> &'static Mutex<UserCacheMap> {
     USER_CACHE.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
+fn evict_policy_cache(path: &Path) {
+    let mut guard = match policy_cache().lock() {
+        Ok(g) => g,
+        Err(p) => p.into_inner(),
+    };
+    guard.remove(path);
+}
+
 fn invalidate_user_cache(path: &Path) {
     let mut guard = match user_cache().lock() {
         Ok(g) => g,
@@ -624,41 +632,51 @@ fn policy_at_arc(path: Option<PathBuf>) -> Result<std::sync::Arc<Map<String, Val
     {
         return Ok(std::sync::Arc::clone(cached_map));
     }
-    if stamp.exists {
-        crate::no_links(&path)?;
-    }
-    let map = std::sync::Arc::new(if !stamp.exists {
-        Map::new()
-    } else {
-        let v: Value = serde_json::from_slice(&crate::bounded_read_checked(&path)?)
-            .with_context(|| format!("company policy {}", path.display()))?;
-        let Some(root) = v.as_object() else {
-            bail!("company policy {}: expected a JSON object", path.display());
-        };
-        // A malformed `plugins` section fails the whole policy closed, like a malformed option.
-        plugin_rules(root, &path)?;
-        if root.is_empty() || (root.len() == 1 && root.contains_key("plugins")) {
+    let parsed = (|| -> Result<Map<String, Value>> {
+        if stamp.exists {
+            crate::no_links(&path)?;
+        }
+        Ok(if !stamp.exists {
             Map::new()
         } else {
-            let Some(opts) = root.get("options").and_then(Value::as_object) else {
-                bail!(
-                    "company policy {}: expected an \"options\" JSON object",
-                    path.display()
-                );
+            let v: Value = serde_json::from_slice(&crate::bounded_read_checked(&path)?)
+                .with_context(|| format!("company policy {}", path.display()))?;
+            let Some(root) = v.as_object() else {
+                bail!("company policy {}: expected a JSON object", path.display());
             };
-            // Every entry must be {"value": <non-null>, ...}. A bare value or a missing value would read as unset
-            // downstream and silently unlock the option.
-            for (key, entry) in opts {
-                if entry.get("value").is_none_or(Value::is_null) {
+            // A malformed `plugins` section fails the whole policy closed, like a malformed option.
+            plugin_rules(root, &path)?;
+            if root.is_empty() || (root.len() == 1 && root.contains_key("plugins")) {
+                Map::new()
+            } else {
+                let Some(opts) = root.get("options").and_then(Value::as_object) else {
                     bail!(
-                        "company policy {}: option \"{key}\" must be an object with a non-null \"value\"",
+                        "company policy {}: expected an \"options\" JSON object",
                         path.display()
                     );
+                };
+                // Every entry must be {"value": <non-null>, ...}. A bare value or a missing value would read as unset
+                // downstream and silently unlock the option.
+                for (key, entry) in opts {
+                    if entry.get("value").is_none_or(Value::is_null) {
+                        bail!(
+                            "company policy {}: option \"{key}\" must be an object with a non-null \"value\"",
+                            path.display()
+                        );
+                    }
                 }
+                opts.clone()
             }
-            opts.clone()
+        })
+    })();
+    // A failed read must not leave an older success behind: a later stamp match would serve it over the error.
+    let map = match parsed {
+        Ok(m) => std::sync::Arc::new(m),
+        Err(e) => {
+            evict_policy_cache(&path);
+            return Err(e);
         }
-    });
+    };
     if !stamp.exists || stamp.modified.is_some() {
         let mut guard = match policy_cache().lock() {
             Ok(g) => g,
@@ -777,18 +795,26 @@ fn read_user_arc(state: &Path, product: &str) -> Result<std::sync::Arc<Map<Strin
     {
         return Ok(std::sync::Arc::clone(cached_map));
     }
-    crate::no_links(&path).with_context(|| format!("check settings file {}", path.display()))?;
-    #[cfg(windows)]
-    let bytes = retry_permission_denied(|| crate::bounded_read_checked(&path));
-    #[cfg(not(windows))]
-    let bytes = crate::bounded_read_checked(&path);
-    let bytes = bytes.with_context(|| format!("read settings file {}", path.display()))?;
-    let v: Value = serde_json::from_slice(&bytes)?;
-    let map = std::sync::Arc::new(
+    let parsed = (|| -> Result<Map<String, Value>> {
+        crate::no_links(&path)
+            .with_context(|| format!("check settings file {}", path.display()))?;
+        #[cfg(windows)]
+        let bytes = retry_permission_denied(|| crate::bounded_read_checked(&path));
+        #[cfg(not(windows))]
+        let bytes = crate::bounded_read_checked(&path);
+        let bytes = bytes.with_context(|| format!("read settings file {}", path.display()))?;
+        let v: Value = serde_json::from_slice(&bytes)?;
         v.as_object()
             .cloned()
-            .with_context(|| format!("{} must hold a JSON object", path.display()))?,
-    );
+            .with_context(|| format!("{} must hold a JSON object", path.display()))
+    })();
+    let map = match parsed {
+        Ok(m) => std::sync::Arc::new(m),
+        Err(e) => {
+            invalidate_user_cache(&path);
+            return Err(e);
+        }
+    };
     if stamp.modified.is_some() {
         let mut guard = match user_cache().lock() {
             Ok(g) => g,
@@ -1367,6 +1393,37 @@ mod tests {
         let c = super::policy_at_arc(Some(path)).unwrap();
         assert!(!std::sync::Arc::ptr_eq(&a, &c));
         assert_eq!(c["memory.resident"]["value"], true);
+    }
+
+    #[test]
+    fn failed_policy_parse_evicts_the_cached_rule() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("policy.json");
+        let valid = r#"{"options":{"memory.resident":{"value":false,"reason":"x"}}}"#;
+        let invalid = "x".repeat(valid.len());
+        std::fs::write(&path, valid).unwrap();
+        let mtime = std::fs::metadata(&path).unwrap().modified().unwrap();
+        assert!(super::policy_at_arc(Some(path.clone())).is_ok());
+
+        // Same length, so only the mtime tells the files apart.
+        std::fs::write(&path, &invalid).unwrap();
+        let bump = mtime + std::time::Duration::from_secs(5);
+        std::fs::OpenOptions::new()
+            .write(true)
+            .open(&path)
+            .unwrap()
+            .set_modified(bump)
+            .unwrap();
+        assert!(super::policy_at_arc(Some(path.clone())).is_err());
+
+        // The invalid file now carries the stamp of the cached valid one. The error must not be masked.
+        std::fs::OpenOptions::new()
+            .write(true)
+            .open(&path)
+            .unwrap()
+            .set_modified(mtime)
+            .unwrap();
+        assert!(super::policy_at_arc(Some(path)).is_err());
     }
 
     #[test]

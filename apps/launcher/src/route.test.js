@@ -55,3 +55,16 @@ test("saveLastRoute and loadLastRoute round-trip and ignore storage errors", () 
   saveLastRoute("memory", broken);
   assert.equal(loadLastRoute(broken), null);
 });
+
+test("inherited object property names are not routes", () => {
+  const aliases = { old: "memory" };
+  for (const name of ["constructor", "toString", "__proto__", "hasOwnProperty", "valueOf"]) {
+    for (const hash of [`#/${name}`, `#${name}`, `#/${name}/view`, `#/${name}?mock=1`]) {
+      assert.equal(parseExplicitRoute(hash, SCREENS, aliases), null, hash);
+      assert.equal(parseExplicitRoute(hash, SCREENS), null, hash);
+      assert.deepEqual(parseRoute(hash, SCREENS, aliases), ["overview"], hash);
+      assert.deepEqual(resolveInitialRoute(hash, null, SCREENS, aliases), ["overview"], hash);
+    }
+  }
+  assert.deepEqual(parseExplicitRoute("#/old/x", SCREENS, aliases), ["memory", "x"]);
+});

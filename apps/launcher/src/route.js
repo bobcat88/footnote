@@ -5,8 +5,8 @@ export function parseExplicitRoute(hash, validScreens, aliases = {}) {
   const raw = String(hash ?? "").replace(/^#\/?/, "").split("?")[0].trim();
   if (!raw) return null;
   const [rawName, view] = raw.split("/");
-  const name = aliases[rawName] ?? rawName;
-  if (!(name in validScreens)) return null;
+  const name = Object.hasOwn(aliases, rawName) ? aliases[rawName] : rawName;
+  if (!Object.hasOwn(validScreens, name)) return null;
   return view ? [name, view] : [name];
 }
 
