@@ -1219,3 +1219,26 @@ fn code_index_reports_a_stored_cut_when_nothing_changed() {
         "the parser stopped at its source byte budget: later files in path order have no documents"
     );
 }
+
+/// #627: asking whether a sync runs (`updating`) takes the graph lock for an instant. A query's `try_sync` that landed in that
+/// instant read "another sync is running", skipped, and answered on a stale graph though nothing was syncing.
+#[test]
+fn polling_updating_does_not_make_try_sync_skip() {
+    let p = project(PY.files);
+    let stop = std::sync::atomic::AtomicBool::new(false);
+    std::thread::scope(|s| {
+        s.spawn(|| {
+            while !stop.load(std::sync::atomic::Ordering::Relaxed) {
+                let _ = footnote_code::sync::updating(&p.db);
+            }
+        });
+        for i in 0..300 {
+            let v = footnote_code::try_sync(&p.root, &p.db).unwrap();
+            if v.is_none() {
+                stop.store(true, std::sync::atomic::Ordering::Relaxed);
+                panic!("try_sync skipped on round {i} though no sync was running");
+            }
+        }
+        stop.store(true, std::sync::atomic::Ordering::Relaxed);
+    });
+}
