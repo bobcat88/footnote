@@ -19,14 +19,34 @@ fn stamp() -> String {
     )
 }
 
+/// A path beside `exe` named `<name>.<tag>-<time>` that does not exist yet. Within the same second the name gains `-001`,
+/// `-002`, ... (which still sorts after the bare one), so a rename never overwrites an earlier copy (#624).
+fn aside(exe: &Path, tag: &str) -> Result<PathBuf> {
+    let name = exe.file_name().context("binary name")?.to_string_lossy();
+    let base = format!("{name}.{tag}-{}", stamp());
+    let first = exe.with_file_name(&base);
+    if !first.exists() {
+        return Ok(first);
+    }
+    (1..1000)
+        .map(|n| exe.with_file_name(format!("{base}-{n:03}")))
+        .find(|p| !p.exists())
+        .context("too many leftover copies of the binary beside it")
+}
+
 /// The replaced copies beside `exe`, newest first (the time in their name sorts them).
 fn replaced(exe: &Path) -> Result<Vec<PathBuf>> {
+    copies(exe, "replaced")
+}
+
+/// The `<name>.<tag>-*` files beside `exe`, newest first.
+fn copies(exe: &Path, tag: &str) -> Result<Vec<PathBuf>> {
     let name = exe
         .file_name()
         .context("binary name")?
         .to_string_lossy()
         .into_owned();
-    let prefix = format!("{name}.replaced-");
+    let prefix = format!("{name}.{tag}-");
     let mut found: Vec<PathBuf> = std::fs::read_dir(exe.parent().context("binary folder")?)?
         .flatten()
         .map(|e| e.path())
@@ -38,6 +58,20 @@ fn replaced(exe: &Path) -> Result<Vec<PathBuf>> {
     found.sort();
     found.reverse();
     Ok(found)
+}
+
+/// Keep only the newest replaced copy (the one `rollback` uses) and drop every `.rolled-back-*` file: those are binaries a
+/// past `rollback` set aside, nothing reads them again (#625). The running binary has neither name. A file still in use
+/// cannot be removed and stays until a later update.
+fn prune(exe: &Path) -> Result<()> {
+    let stale = replaced(exe)?
+        .into_iter()
+        .skip(1)
+        .chain(copies(exe, "rolled-back")?);
+    for old in stale {
+        let _ = std::fs::remove_file(old);
+    }
+    Ok(())
 }
 
 /// Replace the running binary with `from`, after checking that `from` is a Footnote binary that runs.
@@ -54,20 +88,13 @@ pub fn update(from: &Path) -> Result<Value> {
     let warning = lacks_llama(from).then_some(
         "the new binary cannot load GGUF models (built without `--features llama`), and Memory is configured with a GGUF model: recall will rank by keyword only and new memories get no vectors. Install a release build, or build with `--features llama` (CONTRIBUTING.md), then `footnote plugins install gguf-runtime --yes`"
     );
-    let keep = exe.with_file_name(format!(
-        "{}.replaced-{}",
-        exe.file_name().context("binary name")?.to_string_lossy(),
-        stamp()
-    ));
+    let keep = aside(&exe, "replaced")?;
     std::fs::rename(&exe, &keep).context("set the current binary aside")?;
     if let Err(e) = std::fs::copy(from, &exe) {
         let _ = std::fs::rename(&keep, &exe); // put the old one back
         return Err(e).context("copy the new binary into place");
     }
-    // Keep only the newest replaced copy; one still in use stays until a later update.
-    for old in replaced(&exe)?.into_iter().skip(1) {
-        let _ = std::fs::remove_file(old);
-    }
+    prune(&exe)?;
     let plugins_refresh = crate::state::state_dir().map_or(Value::Null, |state| {
         crate::plugins::refresh_note(&state, version.trim_start_matches("footnote "))
     });
@@ -117,6 +144,7 @@ pub(crate) fn asset_url(asset: &Value) -> Option<&str> {
 /// `0.1.0-alpha.3` as comparable parts: the numbers, then the pre-release (none sorts after any pre-release).
 fn parse(v: &str) -> (Vec<u64>, Option<Vec<String>>) {
     let v = v.trim().trim_start_matches('v');
+    let v = v.split_once('+').map_or(v, |(c, _)| c); // build metadata never counts
     let (core, pre) = v.split_once('-').map_or((v, None), |(c, p)| (c, Some(p)));
     let nums = core.split('.').map(|n| n.parse().unwrap_or(0)).collect();
     (
@@ -127,8 +155,11 @@ fn parse(v: &str) -> (Vec<u64>, Option<Vec<String>>) {
 
 /// Whether `latest` is a later version than `current` (semantic versioning, pre-releases included).
 fn newer(latest: &str, current: &str) -> bool {
-    let (ln, lp) = parse(latest);
-    let (cn, cp) = parse(current);
+    let (mut ln, lp) = parse(latest);
+    let (mut cn, cp) = parse(current);
+    let len = ln.len().max(cn.len());
+    ln.resize(len, 0); // `1.2` and `1.2.0` are the same version
+    cn.resize(len, 0);
     if ln != cn {
         return ln > cn;
     }
@@ -385,11 +416,7 @@ pub fn rollback() -> Result<Value> {
         .into_iter()
         .next()
         .context("no previous binary to roll back to (none was kept by `footnote update`)")?;
-    let current = exe.with_file_name(format!(
-        "{}.rolled-back-{}",
-        exe.file_name().context("binary name")?.to_string_lossy(),
-        stamp()
-    ));
+    let current = aside(&exe, "rolled-back")?;
     std::fs::rename(&exe, &current).context("set the current binary aside")?;
     if let Err(e) = std::fs::rename(&previous, &exe) {
         let _ = std::fs::rename(&current, &exe);
@@ -415,6 +442,57 @@ mod tests {
         assert!(!newer("0.1.0-alpha.3", "0.1.0-alpha.3"));
         assert!(!newer("0.1.0-alpha.2", "0.1.0-alpha.3"));
         assert!(!newer("0.1.0-alpha.3", "0.1.0"));
+    }
+
+    #[test]
+    fn versions_compare_padded_and_without_build_metadata() {
+        use super::newer;
+        assert!(!newer("v1.2.0", "1.2"));
+        assert!(!newer("1.2", "1.2.0"));
+        assert!(newer("1.2.1", "1.2"));
+        assert!(!newer("1.0.0+b", "1.0.0"));
+        assert!(!newer("1.0.0+b2", "1.0.0+b1"));
+        assert!(newer("1.0.1+b", "1.0.0"));
+        assert!(newer("1.0.0", "1.0.0-alpha.1+x"));
+    }
+
+    #[test]
+    fn a_second_copy_in_the_same_second_never_overwrites_the_first() {
+        let t = tempfile::tempdir().unwrap();
+        let exe = t.path().join("footnote.exe");
+        let mut made = Vec::new();
+        for i in 0..3 {
+            let p = super::aside(&exe, "replaced").unwrap();
+            assert!(!p.exists());
+            std::fs::write(&p, format!("copy {i}")).unwrap();
+            made.push(p);
+        }
+        for (i, p) in made.iter().enumerate() {
+            assert_eq!(std::fs::read_to_string(p).unwrap(), format!("copy {i}"));
+        }
+        // Newest first, even when the stamp repeats.
+        let found = super::replaced(&exe).unwrap();
+        assert_eq!(found, made.iter().rev().cloned().collect::<Vec<_>>());
+    }
+
+    #[test]
+    fn pruning_drops_old_rolled_back_binaries_and_keeps_the_rollback_copy() {
+        let t = tempfile::tempdir().unwrap();
+        let exe = t.path().join("footnote.exe");
+        let put = |n: &str| {
+            let p = t.path().join(n);
+            std::fs::write(&p, n).unwrap();
+            p
+        };
+        put("footnote.exe");
+        let old = put("footnote.exe.replaced-20260101000000");
+        let keep = put("footnote.exe.replaced-20260102000000");
+        let rb1 = put("footnote.exe.rolled-back-20260101000000");
+        let rb2 = put("footnote.exe.rolled-back-20260102000000");
+        let other = put("footnote.exe.part");
+        super::prune(&exe).unwrap();
+        assert!(exe.exists() && keep.exists() && other.exists());
+        assert!(!old.exists() && !rb1.exists() && !rb2.exists());
     }
 
     #[test]
