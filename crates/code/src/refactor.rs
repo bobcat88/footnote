@@ -1916,6 +1916,12 @@ fn collect_rename_edits_in_file(
         }
     }
 
+    for (sb, eb, line) in &imp_binding.reexport_unaliased_spans {
+        if visited_ranges.insert((*sb, *eb)) {
+            raw_edits.push((*sb, *eb, *line, format!("{new_name} as {}", def.name)));
+        }
+    }
+
     // 2. Walk AST to find identifier occurrences + check lexical shadowing.
     let mut shadow_stack: Vec<HashSet<String>> = Vec::new();
     walk_rename_ast(
@@ -1993,6 +1999,8 @@ struct ImportBinding {
     module_aliases: HashSet<String>,
     /// Exact byte spans of `<def.name>` tokens inside import statements to rename.
     import_ident_spans: Vec<(usize, usize, usize)>,
+    /// Spans of `<def.name>` in an unaliased re-export (`export { foo } from "./a"`); renamed to `<new> as <def.name>`.
+    reexport_unaliased_spans: Vec<(usize, usize, usize)>,
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -2285,6 +2293,25 @@ fn inspect_js_import_clause(
                     ));
                     if node.child_by_field_name("alias").is_none() {
                         binding.unaliased_import = true;
+                    }
+                }
+            }
+            "export_specifier" => {
+                // `export { foo } from "./a"` / `export { foo as bar } from "./a"`: a re-export binds nothing here.
+                let Some(name_node) = node.child_by_field_name("name") else {
+                    continue;
+                };
+                if node_text(name_node, bytes) == def_name {
+                    let span = (
+                        name_node.start_byte(),
+                        name_node.end_byte(),
+                        name_node.start_position().row + 1,
+                    );
+                    if node.child_by_field_name("alias").is_none() {
+                        // Keep the barrel's public name: `export { new as foo }`.
+                        binding.reexport_unaliased_spans.push(span);
+                    } else {
+                        binding.import_ident_spans.push(span);
                     }
                 }
             }
@@ -3505,6 +3532,7 @@ fn plan_move(
         &to_norm,
         old_mod.as_ref(),
         new_mod.as_ref(),
+        &mut conflicts,
     )?;
 
     let mut edits_by_file: BTreeMap<String, Vec<TextEdit>> = BTreeMap::new();
@@ -4790,6 +4818,7 @@ fn rewrite_moved_file_contents(
     to_norm: &str,
     old_mod: Option<&RustModPath>,
     new_mod: Option<&RustModPath>,
+    conflicts: &mut Vec<RefactorConflict>,
 ) -> Result<String> {
     let Some(lang) = lang else {
         return Ok(text.to_string());
@@ -4861,6 +4890,40 @@ fn rewrite_moved_file_contents(
                         src.start_byte(),
                         src.end_byte(),
                         format!("{quote}{updated}{quote}"),
+                    ));
+                }
+            }
+            // `import("./x")` / `require("./x")` in the body resolve against the file's folder too. Rewrite the plain
+            // string literals; an argument that is not one (variable, template, concatenation) cannot be checked.
+            if dir_of(from_norm) != new_dir {
+                for src in js_dynamic_import_sources(tree.root_node(), bytes) {
+                    let raw = strip_quotes(node_text(src, bytes));
+                    if raw.starts_with('.')
+                        && let Some(resolved) = normalize_repo_path(dir_of(from_norm), raw)
+                        && !resolved.is_empty()
+                    {
+                        let updated = make_relative_specifier(new_dir, &resolved);
+                        let quote = if node_text(src, bytes).starts_with('\'') {
+                            '\''
+                        } else {
+                            '"'
+                        };
+                        edits.push((
+                            src.start_byte(),
+                            src.end_byte(),
+                            format!("{quote}{updated}{quote}"),
+                        ));
+                    }
+                }
+                for arg in js_dynamic_opaque_arguments(tree.root_node(), bytes) {
+                    conflicts.push(RefactorConflict::at(
+                        "dynamic_import",
+                        from_norm,
+                        Some(arg.start_position().row + 1),
+                        format!(
+                            "dynamic import or require of `{}` in `{from_norm}` is not a plain string, so its path cannot be rewritten for the move to `{to_norm}`; update it by hand",
+                            node_text(arg, bytes)
+                        ),
                     ));
                 }
             }
@@ -5518,33 +5581,51 @@ fn strip_quotes(s: &str) -> &str {
 /// re-export `export ... from 'x'` / `export * from 'x'`. A plain `export const a = 1` has no `source`. Walks with a
 /// `TreeCursor`, so depth costs no stack (`parse_tree` already bounds it, #518).
 fn js_import_sources(root: Node<'_>) -> Vec<Node<'_>> {
-    collect_js_module_strings(root, &[], false)
+    collect_js_module_strings(root, &[], JsModuleScan::Static)
 }
 
 /// The string nodes of dynamic `import("x")` and `require("x")` calls that name their module statically, in document order.
 fn js_dynamic_import_sources<'t>(root: Node<'t>, bytes: &[u8]) -> Vec<Node<'t>> {
-    collect_js_module_strings(root, bytes, true)
+    collect_js_module_strings(root, bytes, JsModuleScan::Dynamic)
 }
 
-fn collect_js_module_strings<'t>(root: Node<'t>, bytes: &[u8], dynamic: bool) -> Vec<Node<'t>> {
+/// The first argument of dynamic `import(x)` / `require(x)` calls when it is not a plain string literal.
+fn js_dynamic_opaque_arguments<'t>(root: Node<'t>, bytes: &[u8]) -> Vec<Node<'t>> {
+    collect_js_module_strings(root, bytes, JsModuleScan::DynamicOpaque)
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum JsModuleScan {
+    Static,
+    Dynamic,
+    DynamicOpaque,
+}
+
+fn collect_js_module_strings<'t>(
+    root: Node<'t>,
+    bytes: &[u8],
+    scan: JsModuleScan,
+) -> Vec<Node<'t>> {
     let mut out = Vec::new();
     let mut cur = root.walk();
     'walk: loop {
         let node = cur.node();
         let mut descend = true;
-        if !dynamic && matches!(node.kind(), "import_statement" | "export_statement") {
+        if scan == JsModuleScan::Static
+            && matches!(node.kind(), "import_statement" | "export_statement")
+        {
             if let Some(src) = node.child_by_field_name("source") {
                 out.push(src);
                 descend = false;
             }
-        } else if dynamic
+        } else if scan != JsModuleScan::Static
             && node.kind() == "call_expression"
             && let Some(f) = node.child_by_field_name("function")
             && (f.kind() == "import"
                 || (f.kind() == "identifier" && node_text(f, bytes) == "require"))
             && let Some(args) = node.child_by_field_name("arguments")
             && let Some(first) = args.named_child(0)
-            && first.kind() == "string"
+            && (first.kind() == "string") == (scan == JsModuleScan::Dynamic)
         {
             out.push(first);
         }
@@ -7353,6 +7434,105 @@ pub fn label() -> &'static str { "helper" }
             );
             assert!(t.path().join("src/a.ts").is_file());
         }
+    }
+
+    #[test]
+    fn typescript_move_rewrites_literal_dynamic_imports_in_the_moved_file() {
+        let t = tempfile::tempdir().unwrap();
+        write_file(t.path(), "src/lib/x.ts", "export const x = 1;\n");
+        write_file(
+            t.path(),
+            "src/lib/a.ts",
+            "export const load = () => import(\"./x\");\nexport const cjs = () => require('./x.js');\nexport const note = \"./x\";\n",
+        );
+        let plan = plan_refactor(
+            None,
+            t.path(),
+            RefactorKind::Move,
+            "src/lib/a.ts",
+            "src/core/a.ts",
+        )
+        .unwrap();
+        assert!(plan.safe, "{:?}", plan.conflicts);
+        apply_plan(t.path(), None, &plan).unwrap();
+        let moved = fs::read_to_string(t.path().join("src/core/a.ts")).unwrap();
+        assert!(moved.contains("import(\"../lib/x\")"), "{moved}");
+        assert!(moved.contains("require('../lib/x.js')"), "{moved}");
+        assert!(moved.contains("note = \"./x\""), "{moved}");
+    }
+
+    #[test]
+    fn typescript_move_reports_non_literal_dynamic_imports_in_the_moved_file() {
+        let t = tempfile::tempdir().unwrap();
+        write_file(
+            t.path(),
+            "src/lib/a.ts",
+            "export const a = (n: string) => import(`./${n}`);\nexport const b = (p: string) => require(p);\n",
+        );
+        let plan = plan_refactor(
+            None,
+            t.path(),
+            RefactorKind::Move,
+            "src/lib/a.ts",
+            "src/core/a.ts",
+        )
+        .unwrap();
+        assert!(!plan.safe);
+        let dynamic: Vec<&RefactorConflict> = plan
+            .conflicts
+            .iter()
+            .filter(|c| c.kind == "dynamic_import")
+            .collect();
+        assert_eq!(dynamic.len(), 2, "{:?}", plan.conflicts);
+        assert!(
+            dynamic
+                .iter()
+                .all(|c| c.path.as_deref() == Some("src/lib/a.ts"))
+        );
+        assert!(t.path().join("src/lib/a.ts").is_file());
+
+        // Staying in the same folder leaves the specifiers valid, so nothing is reported.
+        let same_dir = plan_refactor(
+            None,
+            t.path(),
+            RefactorKind::Move,
+            "src/lib/a.ts",
+            "src/lib/b.ts",
+        )
+        .unwrap();
+        assert!(same_dir.safe, "{:?}", same_dir.conflicts);
+    }
+
+    #[test]
+    fn typescript_rename_updates_reexports_and_keeps_the_public_name() {
+        let t = tempfile::tempdir().unwrap();
+        write_file(
+            t.path(),
+            "src/a.ts",
+            "export function foo() { return 1; }\n",
+        );
+        write_file(
+            t.path(),
+            "src/barrel.ts",
+            "export { foo } from \"./a\";\nexport * from \"./a\";\n",
+        );
+        write_file(
+            t.path(),
+            "src/aliased.ts",
+            "export { foo as bar } from './a';\n",
+        );
+        let plan = plan_refactor(None, t.path(), RefactorKind::Rename, "foo", "renamed").unwrap();
+        assert!(plan.safe, "{:?}", plan.conflicts);
+        apply_plan(t.path(), None, &plan).unwrap();
+        let a = fs::read_to_string(t.path().join("src/a.ts")).unwrap();
+        assert!(a.contains("function renamed()"), "{a}");
+        let barrel = fs::read_to_string(t.path().join("src/barrel.ts")).unwrap();
+        assert_eq!(
+            barrel,
+            "export { renamed as foo } from \"./a\";\nexport * from \"./a\";\n"
+        );
+        let aliased = fs::read_to_string(t.path().join("src/aliased.ts")).unwrap();
+        assert_eq!(aliased, "export { renamed as bar } from './a';\n");
     }
 
     #[test]
