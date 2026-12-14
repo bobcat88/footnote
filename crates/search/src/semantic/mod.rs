@@ -5,7 +5,7 @@
 //! shortlist), then fused with the BM25 scores: `0.55 * dense + 0.45 * lexical`, each z-scored over its own top-100. Query encoding goes
 //! through a resident helper process (one per model), so the model is loaded once and a query costs milliseconds.
 use self::cache::{MATRICES, VERIFIED};
-use self::pool::{ENCODERS, QUERY_VECTOR_GATES, QUERY_VECTORS, trim_allocator_heap};
+use self::pool::{ENCODERS, QUERY_VECTOR_GATES, QUERY_VECTORS};
 use self::quant::quantize;
 use self::rebuild::NEEDS_REBUILD_CLEAN;
 use crate::manifest::ModelManifest;
@@ -20,6 +20,7 @@ mod pool;
 pub(crate) mod quant;
 mod rebuild;
 mod search;
+pub(crate) use self::pool::trim_allocator_heap;
 pub use self::pool::{embed, loaded_sessions};
 pub use self::rebuild::{
     needs_rebuild, rebuild, rebuild_in_state, rebuild_stopping, rebuild_while,

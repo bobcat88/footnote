@@ -30,7 +30,7 @@ pub(super) type Shared = std::sync::Arc<Mutex<crate::encoder::Encoder>>;
 pub(super) static ENCODERS: OnceLock<Mutex<HashMap<PathBuf, (String, Shared)>>> = OnceLock::new();
 
 /// Return freed heap arenas to the OS on glibc Linux after dropping ONNX sessions and matrices (#397).
-pub(super) fn trim_allocator_heap() {
+pub(crate) fn trim_allocator_heap() {
     #[cfg(all(target_os = "linux", target_env = "gnu"))]
     {
         unsafe extern "C" {
