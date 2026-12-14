@@ -103,6 +103,30 @@ pub fn ladder(state: &Path, provider: &str) -> Vec<String> {
     ladder_from_settings(&settings, provider)
 }
 
+/// Whether `footnote_route` should evaluate the Layer 2 cost-per-resolved-task estimator in shadow mode (#268)
+/// and log `would_switch_to` without changing the active pick. Opt-in: defaults to `false`.
+/// Precedence: `FOOTNOTE_ROUTING_ESTIMATOR_SHADOW` env (`1`/`true` or `0`/`false`), then `routing.json`'s
+/// `estimator_shadow` boolean.
+#[must_use]
+pub fn estimator_shadow_enabled(
+    state: Option<&Path>,
+    env: impl Fn(&str) -> Option<String>,
+) -> bool {
+    if let Some(raw) = env("FOOTNOTE_ROUTING_ESTIMATOR_SHADOW") {
+        let trimmed = raw.trim();
+        if trimmed.eq_ignore_ascii_case("1") || trimmed.eq_ignore_ascii_case("true") {
+            return true;
+        }
+        if trimmed.eq_ignore_ascii_case("0") || trimmed.eq_ignore_ascii_case("false") {
+            return false;
+        }
+    }
+    state
+        .and_then(|s| product_settings(s, "routing").ok())
+        .and_then(|v| v["estimator_shadow"].as_bool())
+        .unwrap_or(false)
+}
+
 /// Provider and ladder for a host: client name, then `env`, then the manual `routing.provider` (`auto` means none).
 /// The precedence lives in [`Ladders::detect`]; this adds the ladder from `routing.json`.
 #[must_use]
@@ -209,6 +233,12 @@ pub struct DecisionRecord {
     pub seat: Option<String>,
     pub reason: String,
     pub shadow: bool,
+    /// Advisory Layer 2 recommendation when estimator shadow mode is enabled (#268); never changes the active pick.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub would_switch_to: Option<String>,
+    /// Rationale for [`Self::would_switch_to`] when set.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub would_switch_reason: Option<String>,
 }
 
 pub fn new_decision_id() -> Result<String> {
@@ -975,6 +1005,8 @@ mod tests {
             seat: Some("work".into()),
             reason: "Mechanical tier: rung 1 of 3".into(),
             shadow: true,
+            would_switch_to: None,
+            would_switch_reason: None,
         };
         append_decision(&path, &rec).unwrap();
         let raw = std::fs::read_to_string(&path).unwrap();
@@ -1180,6 +1212,8 @@ mod tests {
             seat: Some("work".into()),
             reason: "Mechanical tier".into(),
             shadow: true,
+            would_switch_to: None,
+            would_switch_reason: None,
         };
         append_decision(&path, &rec).unwrap();
 
@@ -1318,6 +1352,8 @@ mod tests {
                 seat: None,
                 reason: "test".into(),
                 shadow: false,
+                would_switch_to: None,
+                would_switch_reason: None,
             };
             f.write_all(serde_json::to_string(&d).unwrap().as_bytes())
                 .unwrap();
@@ -1471,6 +1507,8 @@ mod tests {
             seat: None,
             reason: "test".into(),
             shadow: false,
+            would_switch_to: None,
+            would_switch_reason: None,
         }
     }
 
@@ -1813,5 +1851,26 @@ mod tests {
         );
         let d = pick_with_estimator(&req(Tier::Mechanical), Some("other"), &est);
         assert_eq!(d.pick, pick(&req(Tier::Mechanical)));
+    }
+
+    #[test]
+    fn estimator_shadow_flag_defaults_off_and_honors_env_then_settings() {
+        let dir = tempfile::tempdir().unwrap();
+        let none_env = |_: &str| None;
+        assert!(!estimator_shadow_enabled(Some(dir.path()), none_env));
+        assert!(!estimator_shadow_enabled(None, none_env));
+
+        std::fs::write(
+            dir.path().join("routing.json"),
+            r#"{"estimator_shadow": true}"#,
+        )
+        .unwrap();
+        assert!(estimator_shadow_enabled(Some(dir.path()), none_env));
+        assert!(!estimator_shadow_enabled(Some(dir.path()), |k| {
+            (k == "FOOTNOTE_ROUTING_ESTIMATOR_SHADOW").then(|| "0".into())
+        }));
+        assert!(estimator_shadow_enabled(None, |k| {
+            (k == "FOOTNOTE_ROUTING_ESTIMATOR_SHADOW").then(|| "1".into())
+        }));
     }
 }

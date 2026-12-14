@@ -3202,8 +3202,9 @@ fn route_tool_in(
     env: impl Fn(&str) -> Option<String>,
 ) -> Result<Value> {
     use footnote_core::routing::{
-        DecisionRecord, PickRequest, TaskFlags, Tier, append_decision, host_for, new_decision_id,
-        pick, resolve_route,
+        Basis, DecisionRecord, PickRequest, TaskFlags, Tier, append_decision,
+        estimator_shadow_enabled, host_for, new_decision_id, pick, pick_with_estimator,
+        read_estimator, resolve_route,
     };
 
     let task = args["task"]
@@ -3234,53 +3235,84 @@ fn route_tool_in(
     let seat = optional_text(args, "seat", 120)?;
     let used_model = optional_text(args, "used_model", 120)?.or_else(|| session_meta.model.clone());
     let explicit_provider = optional_text(args, "provider", 120)?;
+    let task_class = optional_text(args, "task_class", 120)?;
 
     let detected_route = resolve_route(
         state,
         session_meta.client_agent.as_deref(),
         explicit_provider.as_deref(),
-        env,
+        &env,
     );
 
     let decision_id = new_decision_id()?;
     let ts_ms = footnote_core::now_ms();
     let task_sha256 = footnote_core::hash(task.as_bytes());
+    let log_path = shared.routing_log_path()?;
+    let estimator_shadow = estimator_shadow_enabled(state, &env);
 
-    let (provider, provider_source, chosen_model, out_seat, advisory, reason) =
-        if let Some(route) = detected_route {
-            let host = host_for(state, &route.provider);
-            let is_advisory = host == footnote_core::routing::Host::Advisory;
-            let flags = TaskFlags {
-                security,
-                destructive,
-                review,
-                pinned,
-            };
-            let picked = pick(&PickRequest {
-                route: &route,
-                tier,
-                flags: &flags,
-                host,
-                seat: seat.as_deref(),
-            });
-            (
-                Some(picked.provider),
-                Some(route.source),
-                picked.model,
-                picked.seat,
-                is_advisory,
-                picked.reason,
-            )
-        } else {
-            (
-                None,
-                None,
-                None,
-                seat,
-                false,
-                "no provider detected; set provider or routing.provider".to_string(),
-            )
+    let (
+        provider,
+        provider_source,
+        chosen_model,
+        out_seat,
+        advisory,
+        reason,
+        would_switch_to,
+        would_switch_reason,
+    ) = if let Some(route) = detected_route {
+        let host = host_for(state, &route.provider);
+        let is_advisory = host == footnote_core::routing::Host::Advisory;
+        let flags = TaskFlags {
+            security,
+            destructive,
+            review,
+            pinned,
         };
+        let req = PickRequest {
+            route: &route,
+            tier,
+            flags: &flags,
+            host,
+            seat: seat.as_deref(),
+        };
+        let picked = pick(&req);
+        let (would_switch_to, would_switch_reason) = if estimator_shadow {
+            let effective_class = task_class.as_deref().unwrap_or(match tier {
+                Tier::Mechanical => "mechanical",
+                Tier::Executor => "executor",
+                Tier::Reasoning => "reasoning",
+            });
+            read_estimator(&log_path)
+                .ok()
+                .map(|est| pick_with_estimator(&req, Some(effective_class), &est))
+                .filter(|d| d.basis == Basis::Estimator)
+                .map(|d| (d.pick.model, Some(d.pick.reason)))
+                .unwrap_or((None, None))
+        } else {
+            (None, None)
+        };
+        (
+            Some(picked.provider),
+            Some(route.source),
+            picked.model,
+            picked.seat,
+            is_advisory,
+            picked.reason,
+            would_switch_to,
+            would_switch_reason,
+        )
+    } else {
+        (
+            None,
+            None,
+            None,
+            seat,
+            false,
+            "no provider detected; set provider or routing.provider".to_string(),
+            None,
+            None,
+        )
+    };
 
     let record = DecisionRecord {
         kind: "decision".to_string(),
@@ -3300,11 +3332,12 @@ fn route_tool_in(
         seat: out_seat.clone(),
         reason: reason.clone(),
         shadow: true,
+        would_switch_to: would_switch_to.clone(),
+        would_switch_reason: would_switch_reason.clone(),
     };
-    let log_path = shared.routing_log_path()?;
     append_decision(&log_path, &record)?;
 
-    Ok(json!({
+    let mut out = json!({
         "decision_id": decision_id,
         "provider": provider,
         "model": chosen_model,
@@ -3314,7 +3347,14 @@ fn route_tool_in(
         "advisory": advisory,
         "reason": reason,
         "shadow": true,
-    }))
+    });
+    if let (Some(switch_model), Some(obj)) = (would_switch_to, out.as_object_mut()) {
+        obj.insert("would_switch_to".into(), json!(switch_model));
+        if let Some(switch_reason) = would_switch_reason {
+            obj.insert("would_switch_reason".into(), json!(switch_reason));
+        }
+    }
+    Ok(out)
 }
 
 fn route_outcome_tool(shared: &Shared, args: &Value) -> Result<Value> {
@@ -3606,6 +3646,7 @@ fn tool_definitions() -> Value {
                     "task": {"type": "string"},
                     "provider": {"type": "string"},
                     "tier": {"type": "string", "enum": ["mechanical", "executor", "reasoning"]},
+                    "task_class": {"type": "string"},
                     "seat": {"type": "string"},
                     "used_model": {"type": "string"},
                     "pinned": {"type": "string"},
@@ -4924,6 +4965,134 @@ mod tests {
             !arr.iter()
                 .any(|tool| tool["name"] == "footnote_route_outcome")
         );
+    }
+
+    #[test]
+    fn footnote_route_estimator_shadow_logs_would_switch_without_changing_pick() {
+        let t = tempfile::tempdir().unwrap();
+        let state = t.path().join("state");
+        std::fs::create_dir_all(&state).unwrap();
+        std::fs::write(
+            state.join("routing.json"),
+            r#"{"ladders": {"anthropic": ["cheap-m", "strong-m", "top-m"]}}"#,
+        )
+        .unwrap();
+
+        let audit_path = t.path().join("audit.jsonl");
+        let shared = Shared::new_lazy_audit(&t.path().join("docs.db"), Some(audit_path), None);
+        let meta = SessionMeta {
+            project: None,
+            root: None,
+            agent: None,
+            model: None,
+            session: Some("sess-shadow-1".into()),
+            client_agent: Some("claude-code".into()),
+            #[cfg(feature = "memory")]
+            context_binding: None,
+            window: false,
+        };
+        let no_env = |_: &str| None;
+        let shadow_env = |k: &str| (k == "FOOTNOTE_ROUTING_ESTIMATOR_SHADOW").then(|| "1".into());
+
+        // Seed 20 outcomes for cheap-m ($0.20 * 20 / 5 resolved = $0.80/resolved) and 20 for strong-m ($0.40/resolved).
+        for i in 0..20 {
+            let d1 = route_tool_in(
+                &shared,
+                &json!({"task": "rename foo to bar", "provider": "anthropic"}),
+                &meta,
+                Some(&state),
+                no_env,
+            )
+            .unwrap();
+            dispatch(
+                &shared,
+                "footnote_route_outcome",
+                &json!({
+                    "decision_id": d1["decision_id"],
+                    "model_used": "cheap-m",
+                    "task_class": "mechanical",
+                    "tests_passed": i % 4 == 0,
+                    "billed_cost_usd": 0.20
+                }),
+                &meta,
+            )
+            .unwrap();
+
+            let d2 = route_tool_in(
+                &shared,
+                &json!({"task": "rename foo to bar", "provider": "anthropic"}),
+                &meta,
+                Some(&state),
+                no_env,
+            )
+            .unwrap();
+            dispatch(
+                &shared,
+                "footnote_route_outcome",
+                &json!({
+                    "decision_id": d2["decision_id"],
+                    "model_used": "strong-m",
+                    "task_class": "mechanical",
+                    "tests_passed": true,
+                    "billed_cost_usd": 0.40
+                }),
+                &meta,
+            )
+            .unwrap();
+        }
+
+        // Default (shadow off): active pick is cheap-m and no would_switch_to is emitted.
+        let off = route_tool_in(
+            &shared,
+            &json!({"task": "rename foo to bar", "provider": "anthropic"}),
+            &meta,
+            Some(&state),
+            no_env,
+        )
+        .unwrap();
+        assert_eq!(off["model"], "cheap-m");
+        assert!(off.get("would_switch_to").is_none());
+
+        // Shadow on via env: active pick stays cheap-m, but would_switch_to recommends strong-m.
+        let on = route_tool_in(
+            &shared,
+            &json!({"task": "rename foo to bar", "provider": "anthropic"}),
+            &meta,
+            Some(&state),
+            shadow_env,
+        )
+        .unwrap();
+        assert_eq!(on["model"], "cheap-m");
+        assert_eq!(on["would_switch_to"], "strong-m");
+        assert!(
+            on["would_switch_reason"]
+                .as_str()
+                .is_some_and(|s| s.contains("estimator:"))
+        );
+
+        // Security floor never emits would_switch_to even with shadow on.
+        let floor_res = route_tool_in(
+            &shared,
+            &json!({"task": "rename foo to bar", "provider": "anthropic", "security": true}),
+            &meta,
+            Some(&state),
+            shadow_env,
+        )
+        .unwrap();
+        assert_eq!(floor_res["model"], "strong-m");
+        assert!(floor_res.get("would_switch_to").is_none());
+
+        // Verify the logged DecisionRecord in routing.jsonl recorded would_switch_to.
+        let linked =
+            footnote_core::routing::read_linked_outcomes(&t.path().join("routing.jsonl")).unwrap();
+        let logged = linked
+            .iter()
+            .find(|(d, _)| d.decision_id == on["decision_id"].as_str().unwrap())
+            .map(|(d, _)| d)
+            .unwrap();
+        assert_eq!(logged.chosen_model.as_deref(), Some("cheap-m"));
+        assert_eq!(logged.would_switch_to.as_deref(), Some("strong-m"));
+        assert!(logged.would_switch_reason.is_some());
     }
 
     /// #584: `record_by_id` derives evidence freshness strictly from the session root.
