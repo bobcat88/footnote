@@ -20,6 +20,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::Path;
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 /// Decides whether a changed page is worth re-indexing and re-embedding.
 pub trait ChangeJudge {
@@ -270,6 +271,55 @@ fn markdown_links(base: &str, text: &str) -> Vec<url::Url> {
     out
 }
 
+/// Most conditional requests in flight while a refresh rechecks the known pages of one entry. Entries are refreshed one after
+/// the other (`run`), so this is also the most to one host; half of the crawler's `MAX_CONCURRENCY`.
+const RECHECK_WORKERS: usize = 4;
+
+/// Recheck every page, at most `RECHECK_WORKERS` at a time. The outcomes come back in the order of `pages`, so applying them
+/// gives what one request at a time gave. A worker that panicked is an error: no outcome is applied.
+fn recheck_all(client: &Client, pages: &[&PageRec]) -> Result<Vec<Recheck>> {
+    let workers = pages.len().min(RECHECK_WORKERS);
+    if workers <= 1 {
+        return Ok(pages
+            .iter()
+            .map(|p| client.recheck(&p.url, &p.validators))
+            .collect());
+    }
+    let next = AtomicUsize::new(0);
+    // Every handle is joined here: a panic left to the scope's own join would panic this thread too.
+    let joined: Vec<_> = std::thread::scope(|scope| {
+        let handles: Vec<_> = (0..workers)
+            .map(|_| {
+                scope.spawn(|| {
+                    let mut local = Vec::new();
+                    loop {
+                        let idx = next.fetch_add(1, Ordering::Relaxed);
+                        let Some(page) = pages.get(idx) else {
+                            break;
+                        };
+                        local.push((idx, client.recheck(&page.url, &page.validators)));
+                    }
+                    local
+                })
+            })
+            .collect();
+        handles.into_iter().map(|h| h.join()).collect()
+    });
+    let mut done = Vec::with_capacity(pages.len());
+    for local in joined {
+        let Ok(local) = local else {
+            bail!("a page recheck worker panicked; nothing was changed for this entry");
+        };
+        done.extend(local);
+    }
+    done.sort_unstable_by_key(|(idx, _)| *idx);
+    ensure!(
+        done.len() == pages.len() && done.iter().enumerate().all(|(n, (idx, _))| n == *idx),
+        "page recheck lost a result; nothing was changed for this entry"
+    );
+    Ok(done.into_iter().map(|(_, outcome)| outcome).collect())
+}
+
 fn one(
     client: &Client,
     judge: &dyn ChangeJudge,
@@ -288,9 +338,10 @@ fn one(
     }
     let (mut same, mut changed, mut cosmetic, mut removed, mut unreachable) = (0, 0, 0, 0, 0);
     let mut seeds = Vec::new();
-    for file in side.pages.keys().cloned().collect::<Vec<_>>() {
-        let rec = &side.pages[&file];
-        match client.recheck(&rec.url, &rec.validators) {
+    let outcomes = recheck_all(client, &side.pages.values().collect::<Vec<_>>())?;
+    let files: Vec<String> = side.pages.keys().cloned().collect();
+    for (file, outcome) in files.into_iter().zip(outcomes) {
+        match outcome {
             Recheck::Same(v) => {
                 same += 1;
                 if let Some(entry) = side.pages.get_mut(&file) {
@@ -347,6 +398,63 @@ fn one(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::Arc;
+    use std::time::{Duration, Instant};
+
+    /// How many requests a mock server holds at once, and how many it saw.
+    #[derive(Default)]
+    struct Gauge {
+        active: AtomicUsize,
+        max: AtomicUsize,
+        hits: AtomicUsize,
+    }
+
+    impl Gauge {
+        fn hold(&self, d: Duration) {
+            self.hits.fetch_add(1, Ordering::SeqCst);
+            let now = self.active.fetch_add(1, Ordering::SeqCst) + 1;
+            self.max.fetch_max(now, Ordering::SeqCst);
+            std::thread::sleep(d);
+            self.active.fetch_sub(1, Ordering::SeqCst);
+        }
+    }
+
+    /// A loopback server, one thread per connection: `reply` gets the request path and returns the whole response.
+    fn serve(reply: impl Fn(&str) -> String + Send + Sync + 'static) -> u16 {
+        use std::io::{Read, Write};
+        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = l.local_addr().unwrap().port();
+        let reply = Arc::new(reply);
+        std::thread::spawn(move || {
+            for mut c in l.incoming().flatten() {
+                let reply = Arc::clone(&reply);
+                std::thread::spawn(move || {
+                    let mut buf = [0u8; 2048];
+                    let n = c.read(&mut buf).unwrap_or(0);
+                    let req = String::from_utf8_lossy(&buf[..n]);
+                    let path = req.split_whitespace().nth(1).unwrap_or("/");
+                    let _ = c.write_all(reply(path).as_bytes());
+                });
+            }
+        });
+        port
+    }
+
+    fn status(line: &str) -> String {
+        format!("HTTP/1.1 {line}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+    }
+
+    fn recs(port: u16, n: usize) -> Vec<PageRec> {
+        (0..n)
+            .map(|i| PageRec {
+                url: format!("http://127.0.0.1:{port}/p/{i}"),
+                validators: Validators {
+                    etag: Some("\"v1\"".into()),
+                    ..Default::default()
+                },
+            })
+            .collect()
+    }
 
     #[test]
     fn default_judge_skips_typos_and_reflow_but_not_numbers_or_new_text() {
@@ -466,5 +574,236 @@ mod tests {
         let row = &refreshed["refreshed"][0];
         assert_eq!(row["added"], 2);
         assert_eq!(row["pages"], 3);
+    }
+
+    #[test]
+    fn recheck_asks_several_pages_at_once_but_never_more_than_the_cap() {
+        let gauge = Arc::new(Gauge::default());
+        let g = Arc::clone(&gauge);
+        let port = serve(move |_| {
+            g.hold(Duration::from_millis(100));
+            status("304 Not Modified")
+        });
+        let client = Client::default();
+        for (n, most) in [
+            (0, 0),
+            (1, 1),
+            (2, 2),
+            (3 * RECHECK_WORKERS, RECHECK_WORKERS),
+        ] {
+            gauge.max.store(0, Ordering::SeqCst);
+            gauge.hits.store(0, Ordering::SeqCst);
+            let pages = recs(port, n);
+            let out = recheck_all(&client, &pages.iter().collect::<Vec<_>>()).unwrap();
+            assert_eq!(out.len(), n);
+            assert!(out.iter().all(|r| matches!(r, Recheck::Same(_))));
+            assert_eq!(
+                gauge.hits.load(Ordering::SeqCst),
+                n,
+                "each page is asked once"
+            );
+            let max = gauge.max.load(Ordering::SeqCst);
+            assert!(max <= most, "{n} pages: {max} in flight");
+            assert!(max >= most.min(2), "{n} pages: {max} in flight");
+        }
+    }
+
+    #[test]
+    fn recheck_of_slow_pages_takes_less_than_half_the_serial_time() {
+        const PAGES: usize = 2 * RECHECK_WORKERS;
+        const DELAY: Duration = Duration::from_millis(150);
+        let port = serve(|path| {
+            if path != "/warm" {
+                std::thread::sleep(DELAY);
+            }
+            status("304 Not Modified")
+        });
+        let client = Client::default();
+        // Builds the loopback agent outside the timed part.
+        let _ = client.recheck(
+            &format!("http://127.0.0.1:{port}/warm"),
+            &Validators::default(),
+        );
+        let pages = recs(port, PAGES);
+        let started = Instant::now();
+        let out = recheck_all(&client, &pages.iter().collect::<Vec<_>>()).unwrap();
+        let took = started.elapsed();
+        assert_eq!(out.len(), PAGES);
+        // One at a time takes at least PAGES * DELAY (1.2 s); four at a time is two rounds (0.3 s).
+        assert!(took < DELAY * PAGES as u32 / 2, "{took:?}");
+        assert!(took >= DELAY * (PAGES / RECHECK_WORKERS) as u32, "{took:?}");
+    }
+
+    #[test]
+    fn mixed_outcomes_are_applied_like_one_request_at_a_time() {
+        const TEXT: &str = "Documentation paragraph with enough words to pass extraction. ";
+        let html = |word: &str| {
+            format!(
+                "<html><body><main><h1>Page</h1><p>{}{word}</p></main></body></html>",
+                TEXT.repeat(4)
+            )
+        };
+        let same_body = html("same");
+        let (pages, discovery) = (Arc::new(Gauge::default()), Arc::new(Gauge::default()));
+        let (pg, dg, same) = (
+            Arc::clone(&pages),
+            Arc::clone(&discovery),
+            same_body.clone(),
+        );
+        let port = serve(move |path| {
+            let Some(n) = path.strip_prefix("/p/").and_then(|n| n.parse::<u64>().ok()) else {
+                dg.hold(Duration::from_millis(20)); // robots.txt, sitemap
+                return status("404 Not Found");
+            };
+            // The first pages answer last, so the answers arrive out of page order.
+            pg.hold(Duration::from_millis(10 * 10u64.saturating_sub(n)));
+            let page = |body: &str| {
+                format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nETag: \"v2\"\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                )
+            };
+            match n {
+                2 => status("404 Not Found"),
+                3 => status("503 Service Unavailable"),
+                4 => page(&html("cosmetic")),
+                5 => page(&same),
+                6 => status("410 Gone"),
+                10 => page(&html("MATERIAL")),
+                _ => status("304 Not Modified"),
+            }
+        });
+
+        let t = tempfile::tempdir().unwrap();
+        let db = t.path().join("latest.db");
+        let dir = db.with_extension("pages");
+        std::fs::create_dir_all(&dir).unwrap();
+        let old = |n: usize| Validators {
+            etag: Some("\"v1\"".into()),
+            last_modified: None,
+            hash: if n == 5 {
+                footnote_core::hash(same_body.as_bytes())
+            } else {
+                format!("old-{n}")
+            },
+            fetched_at: 1,
+        };
+        let mut side = Sidecar {
+            scope: format!("http://127.0.0.1:{port}/p/"),
+            max_pages: 10,
+            pages: BTreeMap::new(),
+            refreshed_unix: 0,
+            empty: BTreeMap::new(),
+        };
+        for n in 1..=10 {
+            let url = if n == 7 {
+                "not a url".to_string()
+            } else {
+                format!("http://127.0.0.1:{port}/p/{n}")
+            };
+            side.pages.insert(
+                format!("{n}.md"),
+                PageRec {
+                    url,
+                    validators: old(n),
+                },
+            );
+            std::fs::write(dir.join(format!("{n}.md")), format!("old text of page {n}")).unwrap();
+        }
+        std::fs::write(dir.join("refresh.json"), serde_json::to_vec(&side).unwrap()).unwrap();
+
+        // The pool gives what one request at a time gives, in page order (1, 10, 2, 3, ... 9).
+        let client = Client::default();
+        let refs: Vec<&PageRec> = side.pages.values().collect();
+        let shape = |r: &Recheck| match r {
+            Recheck::Same(v) => format!("same {:?} {}", v.etag, v.hash),
+            Recheck::Changed(text, v, links) => {
+                format!("changed {:?} {} {text} {links:?}", v.etag, v.hash)
+            }
+            Recheck::Gone => "gone".to_string(),
+            _ => "unreachable".to_string(),
+        };
+        let serial: Vec<String> = refs
+            .iter()
+            .map(|p| shape(&client.recheck(&p.url, &p.validators)))
+            .collect();
+        let kinds: Vec<&str> = serial.iter().filter_map(|s| s.split(' ').next()).collect();
+        assert_eq!(
+            kinds,
+            [
+                "same",
+                "changed",
+                "gone",
+                "unreachable",
+                "changed",
+                "same",
+                "gone",
+                "unreachable",
+                "same",
+                "same"
+            ]
+        );
+        let pooled: Vec<String> = recheck_all(&client, &refs)
+            .unwrap()
+            .iter()
+            .map(shape)
+            .collect();
+        assert_eq!(pooled, serial);
+
+        struct Marker;
+        impl ChangeJudge for Marker {
+            fn is_material(&self, _: &str, new: &str) -> bool {
+                new.contains("MATERIAL")
+            }
+        }
+        pages.max.store(0, Ordering::SeqCst);
+        let row = one(&client, &Marker, &db, None).unwrap();
+        assert_eq!(row["summary"], "4 unchanged, 1 changed, 0 added, 2 removed");
+        assert_eq!(row["unchanged"], 4);
+        assert_eq!(row["changed"], 1);
+        assert_eq!(row["cosmetic_skipped"], 1);
+        assert_eq!(row["removed"], 2);
+        assert_eq!(row["unreachable"], 2);
+        assert_eq!(row["added"], 0);
+        assert_eq!(row["pages"], 8);
+
+        let after: Sidecar =
+            serde_json::from_slice(&std::fs::read(dir.join("refresh.json")).unwrap()).unwrap();
+        assert_eq!(
+            after.pages.keys().map(String::as_str).collect::<Vec<_>>(),
+            [
+                "1.md", "10.md", "3.md", "4.md", "5.md", "7.md", "8.md", "9.md"
+            ]
+        );
+        for n in [1, 3, 7, 8, 9] {
+            assert_eq!(
+                after.pages[&format!("{n}.md")].validators,
+                old(n),
+                "page {n}"
+            );
+        }
+        for n in [4, 5, 10] {
+            let v = &after.pages[&format!("{n}.md")].validators;
+            assert_eq!(v.etag.as_deref(), Some("\"v2\""), "page {n}");
+            assert!(v.fetched_at > 1, "page {n}");
+        }
+        assert_eq!(after.pages["5.md"].validators.hash, old(5).hash);
+        assert_ne!(after.pages["10.md"].validators.hash, "old-10");
+        assert!(after.refreshed_unix > 0);
+        let read = |n: usize| std::fs::read_to_string(dir.join(format!("{n}.md"))).unwrap();
+        for n in [2, 6] {
+            assert!(!dir.join(format!("{n}.md")).exists(), "page {n}");
+        }
+        for n in [1, 3, 4, 5, 7, 8, 9] {
+            assert_eq!(read(n), format!("old text of page {n}"), "page {n}");
+        }
+        assert!(read(10).contains("MATERIAL"));
+        assert!(db.is_file(), "a changed entry is indexed again");
+
+        // Known pages: several at once, never more than the cap. New-page discovery: one request at a time.
+        let most = pages.max.load(Ordering::SeqCst);
+        assert!(most > 1 && most <= RECHECK_WORKERS, "{most}");
+        assert!(discovery.hits.load(Ordering::SeqCst) >= 1);
+        assert_eq!(discovery.max.load(Ordering::SeqCst), 1);
     }
 }
