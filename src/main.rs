@@ -54,6 +54,7 @@ mod plugins;
 mod projects;
 #[cfg(feature = "code")]
 mod read_cap;
+mod readiness;
 #[cfg(feature = "library")]
 mod refresh;
 #[cfg(feature = "memory")]

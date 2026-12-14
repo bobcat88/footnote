@@ -43,7 +43,7 @@ The agent uses one tool, `footnote_code`, with an `op`:
 `footnote code-impact` shows the callers up to a depth (3 by default), the tests that reach the symbol, the files and
 blocks affected, and any decisions or fixes in [Footnote Memory](Memory.md) tied to them. Before an agent's edit tool
 runs, Footnote also adds one line per touched definition, such as the number of callers and a radius of low, medium or
-high. `footnote grep <pattern>` is a fast search that names the enclosing symbol of each match.
+high. `footnote grep <pattern>` is a fast search that names the enclosing symbol of each match, and `footnote readiness` grades a folder across eight areas and five maturity levels with `file:line` evidence and concrete fixes (no model or network calls).
 
 Each answer says when the graph was built and lists any file it does not show yet.
 
