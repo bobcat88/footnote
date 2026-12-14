@@ -16,6 +16,7 @@ section is also its GitHub release notes.
 
 ### Performance
 
+- **Mini status polls use a narrow daemon-pipe read (#562)**: added `footnote status --memory` returning only `products.memory` without GPU/hardware/models/procs/corpora/code probes, added `["status", "--memory"]` to the resident daemon's window read allowlist (`WINDOW_READS` / `READS` / launcher allowlist) for `Mini.jsx`, and replaced `daemon::connect` in `status::memory` with a non-connecting lock probe (`daemon::is_running`) so status polls no longer open throwaway daemon sessions.
 - **`code_search` reads files on several threads (#647)**: the walk stays sequential, files are read and matched in chunks on up to 8 threads, and results are merged in walk order, so the output and the `max_matches` cut-off are byte-identical to the single-thread search.
 - **The launcher no longer re-runs a read after an odd daemon reply (#640)**: when the resident engine answered a window read with text that is not JSON, the launcher also spawned the engine for the same command. It now reports the bad reply as an error and spawns only when the daemon gave no answer.
 - **Hooks and usage reports stop re-reading the repo and logs (#636)**: a tool-use event reads the repository once and normalizes the event once instead of up to three and two times, `footnote gain` parses each ledger row once without copying every log line first, and a routing-decision lookup skips lines that do not hold the id instead of parsing every line of the log.

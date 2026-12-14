@@ -36,6 +36,7 @@ function makeFakeDoc(initialHidden = false) {
 describe("classifyCommand", () => {
   it("classifies documented read-only commands into cache domains", () => {
     assert.deepEqual(classifyCommand(["status"]), { kind: "read", domain: "status" });
+    assert.deepEqual(classifyCommand(["status", "--memory"]), { kind: "read", domain: "status" });
     assert.deepEqual(classifyCommand(["projects"]), { kind: "read", domain: "projects" });
     assert.deepEqual(classifyCommand(["projects", "--quick"]), { kind: "read", domain: "projects" });
     assert.deepEqual(classifyCommand(["activity", "--days", "30"]), { kind: "read", domain: "activity" });

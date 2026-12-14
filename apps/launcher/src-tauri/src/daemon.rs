@@ -21,6 +21,7 @@ use std::time::{Duration, Instant};
 
 /// The reads the engine's daemon answers (`WINDOW_READS` in `src/app.rs`); an exact list, never a pattern.
 const READS: &[&[&str]] = &[
+    &["status", "--memory"],
     &["jobs"],
     &["projects"],
     &["projects", "--quick"],
@@ -309,6 +310,43 @@ mod tests {
             s(&[]),
         ] {
             assert_eq!(read(&args), None, "{args:?}");
+        }
+    }
+
+    #[test]
+    fn reads_match_engine_window_reads() {
+        let engine_src = include_str!("../../../../src/app.rs");
+        let marker = "const WINDOW_READS: &[&[&str]] = &[";
+        let start = engine_src.find(marker).expect("missing WINDOW_READS");
+        let body = &engine_src[start + marker.len()..];
+        let end = body.find("];").expect("unterminated WINDOW_READS");
+        let engine_reads: Vec<Vec<String>> = body[..end]
+            .lines()
+            .filter_map(|line| {
+                let inner = line.trim().strip_prefix("&[")?.strip_suffix("],")?;
+                Some(
+                    inner
+                        .split(',')
+                        .map(|part| part.trim().trim_matches('"').to_string())
+                        .collect(),
+                )
+            })
+            .collect();
+        let launcher_reads: Vec<Vec<String>> = READS
+            .iter()
+            .map(|r| r.iter().map(|s| (*s).to_string()).collect())
+            .collect();
+        assert_eq!(launcher_reads, engine_reads);
+    }
+
+    #[test]
+    fn every_daemon_read_is_allowed_by_the_window_allowlist() {
+        for args in READS {
+            let owned: Vec<String> = args.iter().map(|s| (*s).to_string()).collect();
+            assert!(
+                crate::allowlist::allowed(&owned),
+                "READS entry {args:?} missing from allowlist::allowed"
+            );
         }
     }
 
