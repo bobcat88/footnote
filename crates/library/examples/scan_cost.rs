@@ -67,7 +67,7 @@ fn seed(share: &Path, db: &Path) -> Result<serde_json::Value> {
     for p in files(&root)? {
         let data = std::fs::read(&p)?;
         bytes += data.len() as u64;
-        let ex = if ["md", "txt"].contains(&ext_of(&p).as_str()) {
+        let ex = if footnote_library::extract::is_utf8_text_ext(&ext_of(&p)) {
             footnote_library::UTF8_EXTRACTOR
         } else {
             helper.as_str()

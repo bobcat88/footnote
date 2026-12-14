@@ -21,9 +21,7 @@ const MAX_ZIP_TOTAL_BYTES: u64 = 64_000_000;
 const MAX_SHEET_CELLS: u64 = 2_000_000;
 
 pub fn is_office_ext(ext: &str) -> bool {
-    ["docx", "pptx", "xlsx", "xls", "ods"]
-        .iter()
-        .any(|known| ext.eq_ignore_ascii_case(known))
+    extract::Kind::of(ext) == extract::Kind::Office
 }
 
 pub fn extract_office(bytes: &[u8], ext: &str) -> Result<Extraction> {

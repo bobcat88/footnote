@@ -44,7 +44,7 @@ pub enum PdfOutcome {
 
 #[must_use]
 pub fn is_pdf_ext(ext: &str) -> bool {
-    ext.eq_ignore_ascii_case("pdf")
+    crate::extract::Kind::of(ext) == crate::extract::Kind::Pdf
 }
 
 /// Returns `true` if the dynamic PDFium library is loaded and ready in this process.

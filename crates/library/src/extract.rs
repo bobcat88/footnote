@@ -44,6 +44,71 @@ pub fn is_supported_ext(ext: &str) -> bool {
         .any(|known| ext.eq_ignore_ascii_case(known))
 }
 
+/// How a file extension is extracted. The one place that classifies extensions.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Kind {
+    /// `.md` / `.txt`: decoded in process ([`extract_text`]).
+    Text,
+    /// `.docx`, `.pptx`, `.xlsx`, `.xls`, `.ods`: native Rust ([`crate::office`]).
+    Office,
+    /// `.pdf`: PDFium child process, helper fallback ([`crate::pdf`]).
+    Pdf,
+    /// Everything else (raster images): the Python helper.
+    Helper,
+}
+
+impl Kind {
+    #[must_use]
+    pub fn of(ext: &str) -> Self {
+        match ext.to_ascii_lowercase().as_str() {
+            "md" | "txt" => Self::Text,
+            "docx" | "pptx" | "xlsx" | "xls" | "ods" => Self::Office,
+            "pdf" => Self::Pdf,
+            _ => Self::Helper,
+        }
+    }
+}
+
+/// True for the extensions [`extract_text`] handles (`.md`, `.txt`).
+#[must_use]
+pub fn is_utf8_text_ext(ext: &str) -> bool {
+    Kind::of(ext) == Kind::Text
+}
+
+/// Decodes a `.md`/`.txt` file: a UTF-8 or UTF-16 BOM decides, else valid UTF-8, else windows-1252.
+fn decode_text(bytes: &[u8]) -> String {
+    if let Some((encoding, _)) = encoding_rs::Encoding::for_bom(bytes) {
+        return encoding.decode_with_bom_removal(bytes).0.into_owned();
+    }
+    match std::str::from_utf8(bytes) {
+        Ok(text) => text.to_string(),
+        Err(_) => encoding_rs::WINDOWS_1252.decode(bytes).0.into_owned(),
+    }
+}
+
+/// Extracts a `.md`/`.txt` file in process. Decoded text over the shared limits yields status `failed` with no
+/// pages; `.md` is cleaned for search. The extractor stays [`crate::UTF8_EXTRACTOR`] so stored rows stay current.
+#[must_use]
+pub fn extract_text(bytes: &[u8], ext: &str) -> Extraction {
+    let text = decode_text(bytes);
+    let mut pages = vec![Page { page: 0, text }];
+    if Extraction::validate_pages(&pages, "").is_err() {
+        return Extraction {
+            status: "failed".into(),
+            extractor: crate::UTF8_EXTRACTOR.into(),
+            pages: vec![],
+        };
+    }
+    if ext.eq_ignore_ascii_case("md") {
+        pages[0].text = crate::clean::search_markdown(&pages[0].text);
+    }
+    Extraction {
+        status: status_of(&pages).into(),
+        extractor: crate::UTF8_EXTRACTOR.into(),
+        pages,
+    }
+}
+
 const HELPER: &str = include_str!("../../../tools/extract.py");
 const EXTRACT_TIMEOUT: Duration = Duration::from_secs(120);
 const MAX_OUTPUT_BYTES: usize = 8_000_000;
@@ -197,16 +262,19 @@ impl Drop for WarmWorker {
     }
 }
 
+fn status_of(pages: &[Page]) -> &'static str {
+    if pages.iter().any(|page| !page.text.trim().is_empty()) {
+        "indexed"
+    } else {
+        "empty"
+    }
+}
+
 impl Extraction {
     pub(crate) fn from_pages(pages: Vec<Page>, extractor: &str) -> Result<Self> {
         Self::validate_pages(&pages, "extracted text limit exceeded")?;
-        let status = if pages.iter().any(|page| !page.text.trim().is_empty()) {
-            "indexed"
-        } else {
-            "empty"
-        };
         Ok(Self {
-            status: status.into(),
+            status: status_of(&pages).into(),
             extractor: format!("{extractor};{CHUNKER_TAG}"),
             pages,
         })
@@ -467,14 +535,18 @@ fn extract_pdf_isolated(exe: &Path, bytes: &[u8]) -> Result<crate::pdf::PdfOutco
 }
 
 pub fn extract(bytes: &[u8], ext: &str) -> Result<Extraction> {
-    if crate::office::is_office_ext(ext) {
-        return crate::office::extract_office(bytes, ext);
-    }
-    if crate::pdf::is_pdf_ext(ext)
-        && let Some(exe) = SELF_PDF_EXTRACTOR.get()
-        && let crate::pdf::PdfOutcome::Extracted(extraction) = extract_pdf_isolated(exe, bytes)?
-    {
-        return Ok(extraction);
+    match Kind::of(ext) {
+        Kind::Text => return Ok(extract_text(bytes, ext)),
+        Kind::Office => return crate::office::extract_office(bytes, ext),
+        Kind::Pdf => {
+            if let Some(exe) = SELF_PDF_EXTRACTOR.get()
+                && let crate::pdf::PdfOutcome::Extracted(extraction) =
+                    extract_pdf_isolated(exe, bytes)?
+            {
+                return Ok(extraction);
+            }
+        }
+        Kind::Helper => {}
     }
     extract_with_helper(bytes, ext).map_err(|e| e.context(TransientExtraction))
 }
@@ -640,6 +712,23 @@ def extract(path):
             assert!(is_supported_ext(&ext.to_ascii_uppercase()));
         }
         assert!(!is_supported_ext("csv"));
+    }
+
+    #[test]
+    fn kind_classifies_every_supported_extension_case_insensitively() {
+        for (ext, kind) in [
+            ("md", Kind::Text),
+            ("TXT", Kind::Text),
+            ("docx", Kind::Office),
+            ("Xlsx", Kind::Office),
+            ("ods", Kind::Office),
+            ("PDF", Kind::Pdf),
+            ("png", Kind::Helper),
+            ("exe", Kind::Helper),
+        ] {
+            assert_eq!(Kind::of(ext), kind, "{ext}");
+        }
+        assert!(is_utf8_text_ext("MD") && !is_utf8_text_ext("pdf"));
     }
 
     #[test]
