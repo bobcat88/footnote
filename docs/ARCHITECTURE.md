@@ -13,6 +13,8 @@ One workspace, dependencies pointing one way ([ADR 0001](adr/0001-repository-str
 | `crates/memory` (`footnote-memory`) | Footnote Memory: remember, recall, pack, forget |
 | root package `footnote` (`src/`) | The executable: command line, MCP server, daemon, hook, install |
 
+`scripts/check_crate_layering.py` fails the gate when a crate depends on the same or a higher layer ([RUST-RULES.md](RUST-RULES.md#crate-layering)): `footnote-fellowship` and `footnote-sqlcipher-rust` sit below `footnote-core`, and `crates/code` is a product beside library and memory.
+
 Products are features of the executable, on by default: `cargo build --release --no-default-features --features library` builds
 Footnote Library alone (no memory commands, MCP memory tools or hook).
 

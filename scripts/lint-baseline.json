@@ -1,0 +1,80 @@
+{
+  "_doc": "Ratchet baselines for the agent lint rules (#327). Counts only go down; see docs/RUST-RULES.md#lint-ratchet.",
+  "colocated-test": {},
+  "component-filename": {
+    "apps/launcher/src/Folders.jsx": 1,
+    "apps/launcher/src/LibraryRows.jsx": 1,
+    "apps/launcher/src/Screens.jsx": 1
+  },
+  "let-underscore-write": {
+    "apps/launcher/src-tauri/src/main.rs": 1,
+    "crates/code/src/ts.rs": 1,
+    "crates/core/src/metrics.rs": 2,
+    "crates/library/src/office.rs": 5,
+    "crates/search/src/lexical/fs.rs": 1,
+    "crates/search/src/lexical/mod.rs": 2,
+    "src/app.rs": 1,
+    "src/daemon.rs": 1,
+    "src/docs/ingest.rs": 1,
+    "src/docs/store.rs": 2,
+    "src/install.rs": 1,
+    "src/readiness/render.rs": 14,
+    "src/run/hook.rs": 2,
+    "src/run/repeat.rs": 1,
+    "src/run/runner.rs": 5,
+    "src/session_context.rs": 1,
+    "src/skill_outcomes.rs": 1,
+    "src/status.rs": 1,
+    "src/update.rs": 2
+  },
+  "no-module-mock": {
+    "apps/launcher/src/ActivityWeek.test.jsx": 1,
+    "apps/launcher/src/Plugins.test.jsx": 1,
+    "apps/launcher/src/Skills.test.jsx": 1
+  },
+  "parser-arithmetic": {
+    "crates/code/src/scip.rs": 6,
+    "crates/library/src/office.rs": 55,
+    "crates/library/src/pdf.rs": 12
+  },
+  "parser-indexing": {
+    "crates/library/src/office.rs": 64
+  },
+  "py-blind-except": {
+    "bench/engines.py": 2,
+    "scripts/code_mode_bench/run_arms.py": 1,
+    "scripts/eval_fr_en_memory.py": 1,
+    "scripts/ram_bench.py": 2,
+    "tools/embed.py": 2,
+    "tools/extract.py": 1
+  },
+  "py-network-timeout": {
+    "tools/provision_embeddings.py": 1
+  },
+  "py-shell-true": {},
+  "raw-color": {
+    "apps/launcher/src/Library.jsx": 1,
+    "apps/launcher/src/glass.css": 35,
+    "apps/launcher/src/styles.css": 4,
+    "apps/launcher/src/ui.jsx": 10
+  },
+  "raw-size": {
+    "apps/launcher/src/CodeMap.jsx": 1,
+    "apps/launcher/src/Skills.jsx": 1,
+    "apps/launcher/src/codemap.css": 37,
+    "apps/launcher/src/glass.css": 74,
+    "apps/launcher/src/styles.css": 30
+  },
+  "undocumented-unsafe": {
+    "apps/launcher/src-tauri/src/main.rs": 4,
+    "crates/core/src/audit.rs": 1,
+    "crates/core/src/lib.rs": 2,
+    "crates/memory/src/test_alloc.rs": 4,
+    "crates/memory/src/windows_keystore.rs": 7,
+    "crates/search/src/semantic/quant.rs": 12,
+    "crates/sqlcipher-rust/src/lib.rs": 97,
+    "src/docs_auto.rs": 5,
+    "src/gpu.rs": 4,
+    "src/hardware.rs": 4
+  }
+}

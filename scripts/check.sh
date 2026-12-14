@@ -32,6 +32,26 @@ cargo_retry() {
   return "$status"
 }
 
+# Agent-directing lint rules (#327, docs/RUST-RULES.md): each runs in well under a second, so they go first and
+# fail fast with the file:line and what to write instead. Ratchet baselines live in scripts/lint-baseline.json.
+PYL="${PY:-$PY_SYS}"
+if [[ -n $PYL ]]; then
+  "$PYL" scripts/check_network_boundary.py
+  "$PYL" scripts/check_crate_layering.py
+  "$PYL" scripts/lint_rust_rules.py
+  "$PYL" scripts/lint_python_rules.py
+else
+  printf '%s\n' 'python not found: skipped the agent lint rules (network boundary, crate layering, Rust and Python rules)' >&2
+fi
+
+# True when the Launcher or the site changed against origin/main, or when that cannot be told (no origin/main).
+launcher_changed() {
+  local base
+  base="$(git merge-base origin/main HEAD 2>/dev/null)" || return 0
+  { git diff --name-only "$base"; git ls-files --others --exclude-standard; } |
+    grep -E '^(apps/launcher/|site/|scripts/lint_launcher|scripts/lint-baseline\.json)' >/dev/null
+}
+
 cargo fmt --all --check
 # The optional GGUF runtime (#458) is outside the workspace: its formatting is checked here; building it needs CMake and a C++
 # toolchain, so its clippy and tests run where it is built (crates/gguf-runtime/Cargo.toml, CI release jobs).
@@ -115,8 +135,12 @@ aux_log="$(mktemp)"
     fi
     npm --prefix apps/launcher run test:components
     node site/build.mjs
+  elif launcher_changed; then
+    # A change that cannot be linted must not pass: fail instead of skipping (#327).
+    printf '%s\n' 'node not found, and Launcher or site files changed (or origin/main is missing): install Node 22 or newer so the Launcher lint, tests and site build can run' >&2
+    exit 1
   else
-    printf '%s\n' 'node not found: skipped Launcher JS lint, tests and site build' >&2
+    printf '%s\n' 'node not found: skipped Launcher JS lint, tests and site build (no Launcher or site change)' >&2
   fi
 
   case "$(uname -s)" in
