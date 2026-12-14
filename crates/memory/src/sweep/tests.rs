@@ -1,5 +1,5 @@
-//! Parity and cost tests for the #436 sweep changes. The `reference_*` helpers are the code as it was
-//! before the change; the new paths must return exactly what these return.
+//! Parity and cost tests for the #436 and #478 sweep changes. The `reference_*` helpers are the
+//! code as it was before the change; the new paths must return exactly what these return.
 
 use super::*;
 use crate::test_alloc::count_allocs;
@@ -702,4 +702,752 @@ fn sweep_allocation_report() {
     assert!(new_sym * 5 < old_sym, "symbols: {new_sym} vs {old_sym}");
     assert!(new_path * 5 < old_path, "paths: {new_path} vs {old_path}");
     assert_eq!(new_scip, 0);
+}
+
+// ---- #478 stage helpers and byte-identical report parity ----------------------------------------
+
+fn reference_sweep_stale_anchors_multi(
+    c: &Connection,
+    projects: &[(&str, &RepoAnchorContext)],
+) -> Result<Value> {
+    let mut normalized: Vec<(String, &RepoAnchorContext)> = projects
+        .iter()
+        .filter_map(|(name, ctx)| {
+            let norm = normalize_scope(name);
+            (!norm.is_empty() && norm != "personal" && norm != "global").then_some((norm, *ctx))
+        })
+        .collect();
+    normalized.sort_by(|a, b| a.0.cmp(&b.0));
+
+    let projects_checked: Vec<Value> = normalized
+        .iter()
+        .map(|(name, ctx)| {
+            json!({
+                "project": name,
+                "root": ctx.root.to_string_lossy().replace('\\', "/"),
+                "code_graph": ctx.has_code_graph,
+                "code_graph_origin": ctx.code_graph_origin,
+                "live_files": ctx.live_files.len(),
+            })
+        })
+        .collect();
+
+    if normalized.is_empty() {
+        return Ok(json!({
+            "projects_checked": projects_checked,
+            "counts": {
+                "checked_memories": 0,
+                "checked_anchors": 0,
+                "stale_memories": 0,
+                "stale_anchors": 0,
+                "missing_paths": 0,
+                "missing_symbols": 0,
+                "skipped_symbols_no_graph": 0,
+                "skipped_non_code": 0,
+            },
+            "stale": [],
+            "changed": false,
+            "how": "Nothing was changed. Pass `--root <repo>` or register a project to check code anchors.",
+        }));
+    }
+
+    let scopes: Vec<String> = normalized.iter().map(|(n, _)| n.clone()).collect();
+    let rows = load_anchored_memories(c, &scopes)?;
+    let row_ids: Vec<i64> = rows.iter().map(|r| r.id).collect();
+    let tags_map = tags_for_ids(c, &row_ids)?;
+    let ctx_by_project: HashMap<&str, &RepoAnchorContext> = normalized
+        .iter()
+        .map(|(n, ctx)| (n.as_str(), *ctx))
+        .collect();
+
+    let mut checked_memories = 0usize;
+    let mut checked_anchors = 0usize;
+    let mut stale_anchors_total = 0usize;
+    let mut missing_paths = 0usize;
+    let mut missing_symbols = 0usize;
+    let mut skipped_symbols_no_graph = 0usize;
+    let mut skipped_non_code = 0usize;
+    let mut stale_entries = Vec::new();
+
+    for row in rows {
+        let targets: Vec<&RepoAnchorContext> = if row.scope == "global" {
+            normalized.iter().map(|(_, ctx)| *ctx).collect()
+        } else if let Some(&ctx) = ctx_by_project.get(row.scope.as_str()) {
+            vec![ctx]
+        } else {
+            continue;
+        };
+        if targets.is_empty() {
+            continue;
+        }
+        checked_memories += 1;
+
+        let mut live_anchors: Vec<String> = Vec::new();
+        let mut live_symbol_paths: Vec<String> = Vec::new();
+        let mut live_file_anchors: Vec<String> = Vec::new();
+        let mut stale_raw: Vec<(String, AnchorKind, &'static str)> = Vec::new();
+
+        for anc in &row.anchors {
+            let kind = classify_anchor(anc);
+            match kind {
+                AnchorKind::NonCode => {
+                    skipped_non_code += 1;
+                    continue;
+                }
+                AnchorKind::Path => {
+                    checked_anchors += 1;
+                    let mut is_live = false;
+                    for ctx in &targets {
+                        if let AnchorCheck::Live { .. } = ctx.check_path(anc) {
+                            is_live = true;
+                            break;
+                        }
+                    }
+                    if is_live {
+                        live_anchors.push(anc.clone());
+                        live_file_anchors.push(anc.clone());
+                    } else {
+                        stale_raw.push((anc.clone(), AnchorKind::Path, "missing_path"));
+                    }
+                }
+                AnchorKind::Symbol => {
+                    let mut is_live = false;
+                    let mut checked_any = false;
+                    let mut last_reason = "missing_symbol";
+                    for ctx in &targets {
+                        match ctx.check_symbol(anc) {
+                            AnchorCheck::Live { resolved_paths } => {
+                                is_live = true;
+                                checked_any = true;
+                                for p in resolved_paths {
+                                    if !live_symbol_paths.contains(&p) {
+                                        live_symbol_paths.push(p);
+                                    }
+                                }
+                                break;
+                            }
+                            AnchorCheck::Stale { reason } => {
+                                checked_any = true;
+                                last_reason = reason;
+                            }
+                            AnchorCheck::SkippedNoGraph => {}
+                        }
+                    }
+                    if !checked_any {
+                        skipped_symbols_no_graph += 1;
+                    } else {
+                        checked_anchors += 1;
+                        if is_live {
+                            live_anchors.push(anc.clone());
+                        } else {
+                            stale_raw.push((anc.clone(), AnchorKind::Symbol, last_reason));
+                        }
+                    }
+                }
+            }
+        }
+
+        if stale_raw.is_empty() {
+            continue;
+        }
+
+        let mut focus_files = live_file_anchors;
+        for p in &live_symbol_paths {
+            if !focus_files.contains(p) {
+                focus_files.push(p.clone());
+            }
+        }
+
+        let mut stale_json = Vec::with_capacity(stale_raw.len());
+        let mut first_stale: Option<(String, Option<String>)> = None;
+        for (anc, kind, reason) in stale_raw {
+            stale_anchors_total += 1;
+            let mut suggestions = Vec::new();
+            match kind {
+                AnchorKind::Path => {
+                    missing_paths += 1;
+                    for ctx in &targets {
+                        for s in ctx.suggest_path_renames(&anc, &live_symbol_paths) {
+                            if !suggestions.contains(&s)
+                                && suggestions.len() < SWEEP_MAX_SUGGESTIONS
+                            {
+                                suggestions.push(s);
+                            }
+                        }
+                    }
+                    for s in &suggestions {
+                        if !focus_files.contains(s) {
+                            focus_files.push(s.clone());
+                        }
+                    }
+                }
+                AnchorKind::Symbol => {
+                    missing_symbols += 1;
+                    for ctx in &targets {
+                        for s in ctx.suggest_symbol_renames(&anc, &focus_files) {
+                            if !suggestions.contains(&s)
+                                && suggestions.len() < SWEEP_MAX_SUGGESTIONS
+                            {
+                                suggestions.push(s);
+                            }
+                        }
+                    }
+                }
+                AnchorKind::NonCode => {}
+            }
+            if first_stale.is_none() {
+                first_stale = Some((anc.clone(), suggestions.first().cloned()));
+            }
+            stale_json.push(json!({
+                "anchor": anc,
+                "kind": kind.as_str(),
+                "reason": reason,
+                "suggestions": suggestions,
+            }));
+        }
+
+        let (first_anc, first_sug) = first_stale.unwrap_or_default();
+        stale_entries.push(json!({
+            "id": row.id,
+            "kind": row.kind,
+            "scope": row.scope,
+            "observed_at": row.observed_at,
+            "tags": tags_map.get(&row.id).cloned().unwrap_or_default(),
+            "text": row.text,
+            "live_anchors": live_anchors,
+            "stale_anchors": stale_json,
+            "actions": format_stale_actions(row.id, &first_anc, first_sug.as_deref()),
+        }));
+    }
+
+    Ok(json!({
+        "projects_checked": projects_checked,
+        "counts": {
+            "checked_memories": checked_memories,
+            "checked_anchors": checked_anchors,
+            "stale_memories": stale_entries.len(),
+            "stale_anchors": stale_anchors_total,
+            "missing_paths": missing_paths,
+            "missing_symbols": missing_symbols,
+            "skipped_symbols_no_graph": skipped_symbols_no_graph,
+            "skipped_non_code": skipped_non_code,
+        },
+        "stale": stale_entries,
+        "changed": false,
+        "how": "Nothing was changed. Re-anchor with `footnote memory-clean --reanchor <id> --from <old> --to <new>` (undo with `--undo-reanchor <id>`), replace with `--supersede <id> --text \"...\"`, or soft-archive with `--archive <id>` (`footnote memory-restore <id>` brings archived or superseded memories back).",
+    }))
+}
+
+fn empty_repo_context(has_code_graph: bool) -> (tempfile::TempDir, RepoAnchorContext) {
+    let dir = tempfile::tempdir().unwrap();
+    let mut ctx = RepoAnchorContext::load(dir.path(), None).unwrap();
+    ctx.has_code_graph = has_code_graph;
+    (dir, ctx)
+}
+
+fn add_live_file(ctx: &mut RepoAnchorContext, path: &str) {
+    if ctx.live_file_set.insert(path.to_string()) {
+        ctx.live_files.push(path.to_string());
+    }
+}
+
+fn add_symbol(ctx: &mut RepoAnchorContext, name: &str, path: &str, line: i64) {
+    ctx.symbols_by_name
+        .entry(name.to_string())
+        .or_default()
+        .push(GraphSymbol {
+            scip: format!("rust-analyzer cargo footnote 0.1 {path}/{name}#"),
+            path: path.to_string(),
+            line,
+        });
+    let names = ctx.symbols_by_file.entry(path.to_string()).or_default();
+    if !names.contains(&name.to_string()) {
+        names.push(name.to_string());
+        names.sort_unstable();
+    }
+}
+
+#[test]
+fn sweep_counts_to_json_preserves_keys_and_order() {
+    let zero = SweepCounts::default().to_json();
+    assert_eq!(
+        serde_json::to_string(&zero).unwrap(),
+        serde_json::to_string(&json!({
+            "checked_memories": 0,
+            "checked_anchors": 0,
+            "stale_memories": 0,
+            "stale_anchors": 0,
+            "missing_paths": 0,
+            "missing_symbols": 0,
+            "skipped_symbols_no_graph": 0,
+            "skipped_non_code": 0,
+        }))
+        .unwrap()
+    );
+
+    let populated = SweepCounts {
+        checked_memories: 1,
+        checked_anchors: 2,
+        stale_memories: 3,
+        stale_anchors: 4,
+        missing_paths: 5,
+        missing_symbols: 6,
+        skipped_symbols_no_graph: 7,
+        skipped_non_code: 8,
+    }
+    .to_json();
+    assert_eq!(populated["checked_memories"], 1);
+    assert_eq!(populated["checked_anchors"], 2);
+    assert_eq!(populated["stale_memories"], 3);
+    assert_eq!(populated["stale_anchors"], 4);
+    assert_eq!(populated["missing_paths"], 5);
+    assert_eq!(populated["missing_symbols"], 6);
+    assert_eq!(populated["skipped_symbols_no_graph"], 7);
+    assert_eq!(populated["skipped_non_code"], 8);
+}
+
+#[test]
+fn collect_suggestions_dedups_caps_and_stops_early() {
+    assert_eq!(
+        collect_suggestions(["b", "a", "b", "c", "d"].into_iter().map(str::to_string), 3),
+        vec!["b", "a", "c"]
+    );
+    let zero_pulled = std::cell::Cell::new(0usize);
+    assert!(
+        collect_suggestions(
+            ["a", "b"].into_iter().map(|s| {
+                zero_pulled.set(zero_pulled.get() + 1);
+                s.to_string()
+            }),
+            0
+        )
+        .is_empty()
+    );
+    assert_eq!(zero_pulled.get(), 0);
+    assert!(collect_suggestions(std::iter::empty::<String>(), 3).is_empty());
+
+    let pulled = std::cell::Cell::new(0usize);
+    let out = collect_suggestions(
+        ["a", "a", "b", "c", "d"].into_iter().map(|s| {
+            pulled.set(pulled.get() + 1);
+            s.to_string()
+        }),
+        2,
+    );
+    assert_eq!(out, vec!["a", "b"]);
+    assert_eq!(pulled.get(), 3);
+}
+
+#[test]
+fn normalize_sweep_projects_and_targets_for_scope_preserve_order_and_duplicates() {
+    let (_d1, c1) = empty_repo_context(false);
+    let (_d2, c2) = empty_repo_context(false);
+    let (_d3, c3) = empty_repo_context(false);
+    let (_dx, cx) = empty_repo_context(false);
+
+    let normalized = normalize_sweep_projects(&[
+        (" Beta ", &c1),
+        ("ALPHA", &c2),
+        ("user", &cx),
+        ("global", &cx),
+        ("personal", &cx),
+        ("", &cx),
+        ("alpha", &c3),
+    ]);
+    assert_eq!(
+        normalized
+            .iter()
+            .map(|(s, _)| s.as_str())
+            .collect::<Vec<_>>(),
+        vec!["alpha", "alpha", "beta"]
+    );
+    assert!(std::ptr::eq(normalized[0].1, &c2));
+    assert!(std::ptr::eq(normalized[1].1, &c3));
+    assert!(std::ptr::eq(normalized[2].1, &c1));
+
+    let all_targets: Vec<&RepoAnchorContext> = normalized.iter().map(|(_, ctx)| *ctx).collect();
+    let by_project: HashMap<&str, &RepoAnchorContext> = normalized
+        .iter()
+        .map(|(n, ctx)| (n.as_str(), *ctx))
+        .collect();
+
+    let alpha_targets = targets_for_scope("alpha", &all_targets, &by_project);
+    assert_eq!(alpha_targets.len(), 1);
+    assert!(std::ptr::eq(alpha_targets[0], &c3));
+
+    let global_targets = targets_for_scope("global", &all_targets, &by_project);
+    assert_eq!(global_targets.len(), 3);
+    assert!(std::ptr::eq(global_targets[0], &c2));
+    assert!(std::ptr::eq(global_targets[1], &c3));
+    assert!(std::ptr::eq(global_targets[2], &c1));
+
+    assert!(targets_for_scope("unknown", &all_targets, &by_project).is_empty());
+}
+
+#[test]
+fn check_row_anchors_handles_non_code_paths_and_multi_target_symbols() {
+    let (_d1, mut c1) = empty_repo_context(true);
+    let (_d2, mut c2) = empty_repo_context(true);
+    let (_d3, mut c3) = empty_repo_context(true);
+    let (_dn, no_graph) = empty_repo_context(false);
+
+    add_live_file(&mut c2, "src/present_in_c2.rs");
+    add_live_file(&mut c1, "src/deleted_later.rs");
+    add_live_file(&mut c2, "src/live_first.rs");
+    add_live_file(&mut c3, "src/live_second.rs");
+
+    // sym_deleted has a definition in c1 pointing at a gone file; c2 misses it completely.
+    add_symbol(&mut c1, "sym_deleted", "src/gone.rs", 10);
+    // sym_multi is stale in c1, live in c2 and c3 -> first live (c2) wins.
+    add_symbol(&mut c1, "sym_multi", "src/gone.rs", 10);
+    add_symbol(&mut c2, "sym_multi", "src/live_first.rs", 20);
+    add_symbol(&mut c3, "sym_multi", "src/live_second.rs", 30);
+    // sym_same_file resolves to the same file as sym_multi in c2 -> deduplicated in live_symbol_paths.
+    add_symbol(&mut c2, "sym_same_file", "src/live_first.rs", 40);
+
+    let mut counts = SweepCounts::default();
+    let anchors = vec![
+        "#86".to_string(),
+        "err:ENOENT".to_string(),
+        "src/present_in_c2.rs".to_string(),
+        "src/missing.rs".to_string(),
+        "sym_multi".to_string(),
+        "sym_same_file".to_string(),
+    ];
+    let checked = check_row_anchors(&anchors, &[&c1, &c2, &c3], &mut counts);
+    assert_eq!(counts.skipped_non_code, 2);
+    assert_eq!(counts.checked_anchors, 4);
+    assert_eq!(counts.skipped_symbols_no_graph, 0);
+    assert_eq!(counts.checked_memories, 0);
+    assert_eq!(counts.stale_memories, 0);
+    assert_eq!(counts.stale_anchors, 0);
+    assert_eq!(counts.missing_paths, 0);
+    assert_eq!(counts.missing_symbols, 0);
+    assert_eq!(
+        checked.live_anchors,
+        vec!["src/present_in_c2.rs", "sym_multi", "sym_same_file",]
+    );
+    assert_eq!(checked.live_file_anchors, vec!["src/present_in_c2.rs"]);
+    assert_eq!(checked.live_symbol_paths, vec!["src/live_first.rs"]);
+    assert_eq!(
+        checked.stale,
+        vec![(
+            "src/missing.rs".to_string(),
+            AnchorKind::Path,
+            "missing_path"
+        )]
+    );
+
+    // Symbol with no graph anywhere -> only increments skipped_symbols_no_graph.
+    let mut no_graph_counts = SweepCounts::default();
+    let no_graph_res = check_row_anchors(
+        &["sym_multi".to_string()],
+        &[&no_graph],
+        &mut no_graph_counts,
+    );
+    assert_eq!(no_graph_counts.skipped_symbols_no_graph, 1);
+    assert_eq!(no_graph_counts.checked_anchors, 0);
+    assert!(no_graph_res.stale.is_empty());
+
+    // No-graph target + graph target that misses -> stale with missing_symbol.
+    let mut mixed_counts = SweepCounts::default();
+    let mixed_res = check_row_anchors(
+        &["never_defined".to_string()],
+        &[&no_graph, &c2],
+        &mut mixed_counts,
+    );
+    assert_eq!(mixed_counts.checked_anchors, 1);
+    assert_eq!(mixed_counts.skipped_symbols_no_graph, 0);
+    assert_eq!(
+        mixed_res.stale,
+        vec![(
+            "never_defined".to_string(),
+            AnchorKind::Symbol,
+            "missing_symbol"
+        )]
+    );
+
+    // Two stale targets: last reason wins; reversing flips reason.
+    let mut order_a_counts = SweepCounts::default();
+    let order_a = check_row_anchors(
+        &["sym_deleted".to_string()],
+        &[&c1, &c2],
+        &mut order_a_counts,
+    );
+    assert_eq!(
+        order_a.stale,
+        vec![(
+            "sym_deleted".to_string(),
+            AnchorKind::Symbol,
+            "missing_symbol"
+        )]
+    );
+    let mut order_b_counts = SweepCounts::default();
+    let order_b = check_row_anchors(
+        &["sym_deleted".to_string()],
+        &[&c2, &c1],
+        &mut order_b_counts,
+    );
+    assert_eq!(
+        order_b.stale,
+        vec![(
+            "sym_deleted".to_string(),
+            AnchorKind::Symbol,
+            "symbol_file_deleted"
+        )]
+    );
+}
+
+#[test]
+fn suggest_renames_and_build_stale_entry_propagate_focus_and_cap_suggestions() {
+    let (_d1, mut c1) = empty_repo_context(true);
+    let (_d2, mut c2) = empty_repo_context(true);
+
+    add_live_file(&mut c1, "src/memory_sweep_helper.rs");
+    add_symbol(
+        &mut c1,
+        "sweep_helper_v2_impl",
+        "src/memory_sweep_helper.rs",
+        12,
+    );
+    add_symbol(&mut c1, "sweep_helper_v2", "src/other.rs", 4);
+    add_live_file(&mut c1, "src/other.rs");
+
+    add_live_file(&mut c1, "src/dup_1.rs");
+    add_live_file(&mut c1, "src/dup_2.rs");
+    add_live_file(&mut c2, "src/dup_3.rs");
+    add_live_file(&mut c2, "src/dup_4.rs");
+
+    // Stale path sorting before stale symbol feeds its suggestion into focus_files, lifting
+    // `sweep_helper_v2_impl` (+200 focus bonus) above `sweep_helper_v2`.
+    let mut counts_path_first = SweepCounts::default();
+    let res_path_first = suggest_renames(
+        vec![
+            (
+                "src/memory_sweep.rs".to_string(),
+                AnchorKind::Path,
+                "missing_path",
+            ),
+            (
+                "sweep_helper".to_string(),
+                AnchorKind::Symbol,
+                "missing_symbol",
+            ),
+        ],
+        Vec::new(),
+        &[],
+        &[&c1],
+        &mut counts_path_first,
+    );
+    assert_eq!(counts_path_first.stale_anchors, 2);
+    assert_eq!(counts_path_first.missing_paths, 1);
+    assert_eq!(counts_path_first.missing_symbols, 1);
+    assert_eq!(
+        res_path_first[0].suggestions,
+        vec!["src/memory_sweep_helper.rs"]
+    );
+    assert_eq!(res_path_first[1].suggestions[0], "sweep_helper_v2_impl");
+
+    // Reversing order: stale symbol runs before stale path, so focus_files does not yet include the path's suggestion.
+    let mut counts_sym_first = SweepCounts::default();
+    let res_sym_first = suggest_renames(
+        vec![
+            (
+                "sweep_helper".to_string(),
+                AnchorKind::Symbol,
+                "missing_symbol",
+            ),
+            (
+                "src/memory_sweep.rs".to_string(),
+                AnchorKind::Path,
+                "missing_path",
+            ),
+        ],
+        Vec::new(),
+        &[],
+        &[&c1],
+        &mut counts_sym_first,
+    );
+    assert_eq!(res_sym_first[0].suggestions[0], "sweep_helper_v2");
+    assert_ne!(res_path_first[1].suggestions, res_sym_first[0].suggestions);
+
+    // Two targets: total suggestions capped at 3 and first target's suggestions come first.
+    let mut cap_counts = SweepCounts::default();
+    let capped = suggest_renames(
+        vec![("src/dup.rs".to_string(), AnchorKind::Path, "missing_path")],
+        Vec::new(),
+        &[],
+        &[&c1, &c2],
+        &mut cap_counts,
+    );
+    assert_eq!(capped[0].suggestions.len(), 3);
+    assert!(
+        capped[0].suggestions[0].starts_with("src/dup_1")
+            || capped[0].suggestions[0].starts_with("src/dup_2")
+    );
+
+    // build_stale_entry actions.reanchor fallback and populated suggestion.
+    let row = AnchoredMemoryRow {
+        id: 42,
+        kind: "fact".to_string(),
+        scope: "proj".to_string(),
+        observed_at: "2026-01-01".to_string(),
+        text: "text".to_string(),
+        anchors: vec!["src/unmatched_xyz_999.rs".to_string()],
+    };
+    let mut entry_counts = SweepCounts::default();
+    let entry_no_sug = build_stale_entry(
+        row,
+        &["tag1".to_string()],
+        RowAnchorCheck {
+            stale: vec![(
+                "src/unmatched_xyz_999.rs".to_string(),
+                AnchorKind::Path,
+                "missing_path",
+            )],
+            ..RowAnchorCheck::default()
+        },
+        &[&c1],
+        &mut entry_counts,
+    );
+    assert_eq!(
+        entry_no_sug["actions"]["reanchor"],
+        "footnote memory-clean --reanchor 42 --from src/unmatched_xyz_999.rs --to <new-anchor>"
+    );
+}
+
+#[test]
+fn sweep_stale_anchors_multi_matches_reference_byte_for_byte() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut c = footnote_search::store::open(&dir.path().join("memory.db"), true).unwrap();
+
+    // 1. Empty projects list and filtered-only project names against an uninitialized DB (no memory_anchors table).
+    let (_d_empty, ctx_empty) = empty_repo_context(false);
+    for case in [
+        vec![],
+        vec![
+            ("global", &ctx_empty),
+            ("personal", &ctx_empty),
+            ("user", &ctx_empty),
+            ("", &ctx_empty),
+        ],
+    ] {
+        let got = sweep_stale_anchors_multi(&c, &case).unwrap();
+        let want = reference_sweep_stale_anchors_multi(&c, &case).unwrap();
+        assert_eq!(
+            serde_json::to_string(&got).unwrap(),
+            serde_json::to_string(&want).unwrap()
+        );
+    }
+
+    // Golden check on the empty-projects report literal.
+    let empty_got = sweep_stale_anchors_multi(&c, &[]).unwrap();
+    let empty_golden = json!({
+        "projects_checked": [],
+        "counts": {
+            "checked_memories": 0,
+            "checked_anchors": 0,
+            "stale_memories": 0,
+            "stale_anchors": 0,
+            "missing_paths": 0,
+            "missing_symbols": 0,
+            "skipped_symbols_no_graph": 0,
+            "skipped_non_code": 0,
+        },
+        "stale": [],
+        "changed": false,
+        "how": "Nothing was changed. Pass `--root <repo>` or register a project to check code anchors.",
+    });
+    assert_eq!(
+        serde_json::to_string(&empty_got).unwrap(),
+        serde_json::to_string(&empty_golden).unwrap()
+    );
+
+    // 2. Fresh DB with no memory_anchors table and a real project.
+    let (_da, mut ctx_a) = empty_repo_context(true);
+    let (_db, mut ctx_b) = empty_repo_context(false);
+    add_live_file(&mut ctx_a, "src/live.rs");
+    add_live_file(&mut ctx_a, "src/renamed_file.rs");
+    add_symbol(&mut ctx_a, "live_sym", "src/live.rs", 10);
+    add_symbol(&mut ctx_a, "renamed_sym_v2", "src/renamed_file.rs", 20);
+    add_live_file(&mut ctx_b, "src/b_only.rs");
+
+    let no_table_got = sweep_stale_anchors_multi(&c, &[("alpha", &ctx_a)]).unwrap();
+    let no_table_want = reference_sweep_stale_anchors_multi(&c, &[("alpha", &ctx_a)]).unwrap();
+    assert_eq!(
+        serde_json::to_string(&no_table_got).unwrap(),
+        serde_json::to_string(&no_table_want).unwrap()
+    );
+    assert_eq!(no_table_got["how"], SWEEP_HOW_REMEDIATE);
+
+    // 3. Populate memories: tagged & untagged, mixed live/stale/non-code, global, personal, other project.
+    crate::remember(
+        &mut c,
+        &json!([
+            {
+                "kind": "fact",
+                "scope": "alpha",
+                "text": "alpha mixed anchors with tags",
+                "observed_at": "2026-01-01",
+                "tags": ["sweep", "rust"],
+                "code": ["src/live.rs", "src/renamed.rs", "live_sym", "renamed_sym", "#86"]
+            },
+            {
+                "kind": "fix",
+                "scope": "beta",
+                "text": "beta untagged memory",
+                "observed_at": "2026-01-02",
+                "code": ["src/b_only.rs", "src/b_missing.rs", "some_sym"]
+            },
+            {
+                "kind": "fact",
+                "scope": "global",
+                "text": "global memory spanning both projects",
+                "observed_at": "2026-01-03",
+                "tags": ["arch"],
+                "code": ["src/b_only.rs", "src/nowhere.rs", "live_sym"]
+            },
+            {
+                "kind": "fact",
+                "scope": "personal",
+                "text": "personal secret memory",
+                "observed_at": "2026-01-04",
+                "code": ["src/secret_missing.rs"]
+            },
+            {
+                "kind": "fact",
+                "scope": "gamma",
+                "text": "unrelated project memory",
+                "observed_at": "2026-01-05",
+                "code": ["src/gamma_missing.rs"]
+            }
+        ]),
+        &[],
+        "cli",
+    )
+    .unwrap();
+
+    // Test matrix: single with graph, single without graph, two projects + global, duplicate project names.
+    let (_, ctx_a_no_graph) = empty_repo_context(false);
+    let cases: Vec<Vec<(&str, &RepoAnchorContext)>> = vec![
+        vec![("alpha", &ctx_a)],
+        vec![("alpha", &ctx_a_no_graph)],
+        vec![("beta", &ctx_b), ("ALPHA", &ctx_a)],
+        vec![("alpha", &ctx_a), ("alpha", &ctx_b), ("beta", &ctx_b)],
+    ];
+    for projects in cases {
+        let got = sweep_stale_anchors_multi(&c, &projects).unwrap();
+        let want = reference_sweep_stale_anchors_multi(&c, &projects).unwrap();
+        assert!(
+            got["stale"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .all(|e| e["scope"] != "personal" && e["scope"] != "gamma")
+        );
+        assert_eq!(
+            serde_json::to_string(&got).unwrap(),
+            serde_json::to_string(&want).unwrap()
+        );
+    }
 }
