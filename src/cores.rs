@@ -30,14 +30,17 @@ impl Effort {
 
 /// Apply `effort` to this process's affinity mask and bulk-embedding thread count; returns the thread count chosen.
 pub(crate) fn apply(effort: Effort) -> Option<usize> {
+    apply_qos(effort);
     if let Some((mask, threads)) = cores().and_then(|c| plan(&c, effort)) {
         let _ = set_affinity(mask);
         footnote_search::encoder::BULK_THREADS
             .store(threads.max(1), std::sync::atomic::Ordering::Relaxed);
         return Some(threads);
     }
-    let n = std::thread::available_parallelism().ok()?.get();
-    let threads = threads_for(n, effort);
+    let threads = macos_threads(effort).or_else(|| {
+        let n = std::thread::available_parallelism().ok()?.get();
+        Some(threads_for(n, effort))
+    })?;
     footnote_search::encoder::BULK_THREADS
         .store(threads.max(1), std::sync::atomic::Ordering::Relaxed);
     Some(threads)
@@ -148,9 +151,73 @@ fn set_affinity(_: usize) -> bool {
     false
 }
 
+/// Plan bulk-embedding thread count from optional Apple Silicon perflevel physical core counts
+/// (`hw.perflevel0.physicalcpu` = P-cores, `hw.perflevel1.physicalcpu` = E-cores).
+/// Returns `None` when no perflevel data is available so the caller falls back to `available_parallelism()`.
+#[cfg(any(target_os = "macos", test))]
+#[must_use]
+fn plan_perflevels(
+    p_cores: Option<usize>,
+    e_cores: Option<usize>,
+    effort: Effort,
+) -> Option<usize> {
+    let p = p_cores.filter(|&n| n > 0);
+    let e = e_cores.filter(|&n| n > 0);
+    let total = match (p, e) {
+        (Some(p), Some(e)) => p + e,
+        (Some(p), None) => p,
+        (None, Some(e)) => e,
+        (None, None) => return None,
+    };
+    Some(threads_for(total, effort))
+}
+
+#[cfg(target_os = "macos")]
+fn apply_qos(effort: Effort) {
+    let qos = match effort {
+        Effort::Low => libc::qos_class_t::QOS_CLASS_BACKGROUND,
+        Effort::Medium => libc::qos_class_t::QOS_CLASS_UTILITY,
+        Effort::High => libc::qos_class_t::QOS_CLASS_USER_INITIATED,
+    };
+    // SAFETY: `qos` is a valid `qos_class_t` variant and `relative_priority` 0 is valid for the calling thread.
+    let _ = unsafe { libc::pthread_set_qos_class_self_np(qos, 0) };
+}
+
+#[cfg(not(target_os = "macos"))]
+fn apply_qos(_: Effort) {}
+
+#[cfg(target_os = "macos")]
+fn sysctl_u32(name: &std::ffi::CStr) -> Option<usize> {
+    let mut val: u32 = 0;
+    let mut size = std::mem::size_of::<u32>();
+    // SAFETY: `name` is a NUL-terminated C string, `val` is a writable `u32` of `size` bytes, and `newp` is null.
+    let rc = unsafe {
+        libc::sysctlbyname(
+            name.as_ptr(),
+            (&mut val as *mut u32).cast(),
+            &mut size,
+            std::ptr::null_mut(),
+            0,
+        )
+    };
+    (rc == 0 && size == std::mem::size_of::<u32>() && val > 0).then_some(val as usize)
+}
+
+#[cfg(target_os = "macos")]
+fn macos_threads(effort: Effort) -> Option<usize> {
+    let p = sysctl_u32(c"hw.perflevel0.physicalcpu");
+    let e = sysctl_u32(c"hw.perflevel1.physicalcpu");
+    plan_perflevels(p, e, effort)
+}
+
+#[cfg(not(target_os = "macos"))]
+fn macos_threads(_: Effort) -> Option<usize> {
+    None
+}
+
 #[cfg(test)]
 mod tests {
-    use super::{Effort, keep_mask, plan};
+    use super::{Effort, keep_mask, plan, plan_perflevels};
 
     #[test]
     fn spares_the_first_performance_core() {
@@ -188,5 +255,22 @@ mod tests {
             assert_eq!(med_mask.count_ones() as usize, med);
             assert_eq!(high_mask.count_ones() as usize, high);
         }
+    }
+
+    #[test]
+    fn perflevel_sizing_handles_apple_silicon_and_fallbacks() {
+        for (p, e, low, med, high) in [
+            (Some(4), Some(4), 1, 4, 7),
+            (Some(8), Some(2), 1, 5, 9),
+            (Some(10), Some(4), 2, 7, 13),
+            (Some(8), None, 1, 4, 7),
+            (Some(8), Some(0), 1, 4, 7),
+        ] {
+            assert_eq!(plan_perflevels(p, e, Effort::Low), Some(low));
+            assert_eq!(plan_perflevels(p, e, Effort::Medium), Some(med));
+            assert_eq!(plan_perflevels(p, e, Effort::High), Some(high));
+        }
+        assert_eq!(plan_perflevels(None, None, Effort::High), None);
+        assert_eq!(plan_perflevels(Some(0), Some(0), Effort::Low), None);
     }
 }
