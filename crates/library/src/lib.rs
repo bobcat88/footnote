@@ -172,15 +172,18 @@ pub fn index(
 }
 
 fn is_current_extractor(ext: &str, ex: &str) -> bool {
-    if ["md", "txt"].contains(&ext) {
-        ex == UTF8_EXTRACTOR
-    } else if office::is_office_ext(ext) {
-        ex.contains(office::OFFICE_EXTRACTOR) && ex.contains(extract::CHUNKER_TAG)
-    } else if pdf::is_pdf_ext(ext) {
-        ex.contains(extract::CHUNKER_TAG)
-            && (ex.contains(pdf::PDF_EXTRACTOR) || ex.contains(extract::helper_hash()))
-    } else {
-        ex.contains(extract::helper_hash()) && ex.contains(extract::CHUNKER_TAG)
+    match extract::Kind::of(ext) {
+        extract::Kind::Text => ex == UTF8_EXTRACTOR,
+        extract::Kind::Office => {
+            ex.contains(office::OFFICE_EXTRACTOR) && ex.contains(extract::CHUNKER_TAG)
+        }
+        extract::Kind::Pdf => {
+            ex.contains(extract::CHUNKER_TAG)
+                && (ex.contains(pdf::PDF_EXTRACTOR) || ex.contains(extract::helper_hash()))
+        }
+        extract::Kind::Helper => {
+            ex.contains(extract::helper_hash()) && ex.contains(extract::CHUNKER_TAG)
+        }
     }
 }
 
@@ -214,17 +217,6 @@ struct WorkResult {
     kind: WorkKind,
 }
 
-/// Decodes a `.md`/`.txt` file: a UTF-8 or UTF-16 BOM decides, else valid UTF-8, else windows-1252.
-fn decode_text(bytes: &[u8]) -> String {
-    if let Some((encoding, _)) = encoding_rs::Encoding::for_bom(bytes) {
-        return encoding.decode_with_bom_removal(bytes).0.into_owned();
-    }
-    match std::str::from_utf8(bytes) {
-        Ok(text) => text.to_string(),
-        Err(_) => encoding_rs::WINDOWS_1252.decode(bytes).0.into_owned(),
-    }
-}
-
 fn process_work_item(item: &WorkItem) -> Result<WorkResult> {
     let bytes = bounded_read(&item.fs_path)?;
     let bytes_len = bytes.len() as u64;
@@ -252,35 +244,8 @@ fn process_changed(
     bytes: Vec<u8>,
     run_extract: impl FnOnce(&[u8], &str) -> Result<crate::extract::Extraction>,
 ) -> Result<WorkResult> {
-    let extraction = if ["md", "txt"].contains(&item.ext.as_str()) {
-        match decode_text(&bytes) {
-            text if text.chars().count() <= extract::MAX_CHARS
-                && text.len() <= extract::MAX_UTF8_BYTES =>
-            {
-                crate::extract::Extraction {
-                    status: if text.trim().is_empty() {
-                        "empty"
-                    } else {
-                        "indexed"
-                    }
-                    .into(),
-                    extractor: UTF8_EXTRACTOR.into(),
-                    pages: vec![crate::extract::Page {
-                        page: 0,
-                        text: if item.ext == "md" {
-                            clean::search_markdown(&text)
-                        } else {
-                            text
-                        },
-                    }],
-                }
-            }
-            _ => crate::extract::Extraction {
-                status: "failed".into(),
-                extractor: UTF8_EXTRACTOR.into(),
-                pages: vec![],
-            },
-        }
+    let extraction = if extract::is_utf8_text_ext(&item.ext) {
+        extract::extract_text(&bytes, &item.ext)
     } else {
         match crate::metrics::timed!("index.extract", run_extract(&bytes, &item.ext)) {
             Ok(extraction) => extraction,
@@ -1302,6 +1267,23 @@ never via link
         let e = text_outcome("txt", vec![0xe9; extract::MAX_UTF8_BYTES / 2 + 1]);
         assert_eq!(e.status, "failed");
         assert!(e.pages.is_empty());
+    }
+
+    #[test]
+    fn over_limit_text_fails_with_the_stored_utf8_extractor() {
+        // Valid UTF-8 over the character cap, and windows-1252 bytes that decode past the byte cap.
+        let over_chars = "a".repeat(extract::MAX_CHARS + 1).into_bytes();
+        let over_bytes = vec![0xe9; extract::MAX_UTF8_BYTES / 2 + 1];
+        for (ext, bytes) in [("txt", over_chars), ("md", over_bytes)] {
+            for e in [
+                text_outcome(ext, bytes.clone()),
+                extract::extract_text(&bytes, ext),
+            ] {
+                assert_eq!(e.status, "failed");
+                assert_eq!(e.extractor, "utf8-v3");
+                assert!(e.pages.is_empty());
+            }
+        }
     }
 
     fn extractor_outcome(
