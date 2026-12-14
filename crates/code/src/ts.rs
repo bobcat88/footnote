@@ -5213,8 +5213,759 @@ fn package_of(l: Lang, module: &str) -> String {
     .replace(' ', "_")
 }
 
+const RUST_STD: &[&str] = &[
+    "crate",
+    "self",
+    "super",
+    "std",
+    "core",
+    "alloc",
+    "proc_macro",
+    "test",
+];
+
 const PY_STDLIB: &str = "abc argparse array ast asyncio atexit base64 binascii bisect builtins bz2 calendar cmath cmd code codecs collections colorsys concurrent configparser contextlib contextvars copy csv ctypes curses dataclasses datetime dbm decimal difflib dis doctest email encodings enum errno faulthandler fcntl filecmp fileinput fnmatch fractions ftplib functools gc getopt getpass gettext glob graphlib grp gzip hashlib heapq hmac html http imaplib importlib inspect io ipaddress itertools json keyword linecache locale logging lzma mailbox marshal math mimetypes mmap msvcrt multiprocessing netrc numbers operator optparse os pathlib pdb pickle pkgutil platform plistlib poplib posixpath pprint profile pstats pty pwd queue random re readline reprlib resource runpy sched secrets select selectors shelve shlex shutil signal site smtplib socket socketserver sqlite3 ssl stat statistics string struct subprocess sys sysconfig syslog tarfile tempfile termios textwrap threading time timeit tkinter token tokenize tomllib trace traceback tracemalloc tty turtle types typing unicodedata unittest urllib uuid venv warnings wave weakref webbrowser winreg wsgiref xml xmlrpc zipapp zipfile zipimport zlib zoneinfo __future__";
 const NODE_BUILTINS: &str = "assert async_hooks buffer child_process cluster console constants crypto dgram diagnostics_channel dns domain events fs http http2 https inspector module net os path perf_hooks process punycode querystring readline repl stream string_decoder sys timers tls trace_events tty url util v8 vm wasi worker_threads zlib";
+
+/// The Python distribution that provides an import name, for the names that differ (the rest are
+/// the module name, lowercased with `_` and `.` normalized to `-`).
+pub fn pypi_name(module: &str) -> String {
+    const KNOWN: &[(&str, &str)] = &[
+        ("yaml", "pyyaml"),
+        ("PIL", "pillow"),
+        ("cv2", "opencv-python"),
+        ("sklearn", "scikit-learn"),
+        ("skimage", "scikit-image"),
+        ("bs4", "beautifulsoup4"),
+        ("dotenv", "python-dotenv"),
+        ("dateutil", "python-dateutil"),
+        ("jwt", "pyjwt"),
+        ("git", "gitpython"),
+        ("attr", "attrs"),
+        ("serial", "pyserial"),
+        ("OpenSSL", "pyopenssl"),
+        ("Crypto", "pycryptodome"),
+        ("docx", "python-docx"),
+        ("magic", "python-magic"),
+    ];
+    KNOWN.iter().find(|k| k.0 == module).map_or_else(
+        || module.to_lowercase().replace(['_', '.'], "-"),
+        |k| k.1.into(),
+    )
+}
+
+/// Combined Rust query for single-file import detection (`use` and `extern crate`).
+const RUST_SOURCE_IMPORTS: &str =
+    "(use_declaration argument: (_) @imp) (extern_crate_declaration name: (identifier) @ec)";
+/// Static JS `import` / `export ... from` query for single-file import detection.
+const JS_STATIC_SOURCE_IMPORTS: &str =
+    "(import_statement source: (string) @s) (export_statement source: (string) @s)";
+/// Static TS/TSX `import` / `export ... from` / `import x = require(...)` query for single-file import detection.
+const TS_STATIC_SOURCE_IMPORTS: &str = concat!(
+    "(import_statement source: (string) @s) ",
+    "(export_statement source: (string) @s) ",
+    "(import_require_clause source: (string) @s)",
+);
+/// Dynamic JS/TS/TSX `require('...')` and `import('...')` query (run only when prefilter finds hints).
+const JS_DYNAMIC_SOURCE_IMPORTS: &str = concat!(
+    "(call_expression function: (identifier) @f arguments: (arguments) @a) ",
+    "(call_expression function: (import) arguments: (arguments) @a)",
+);
+/// Go `import_spec` path string capture (skips inline comments).
+const GO_SOURCE_IMPORTS: &str = "(import_spec path: (_) @s)";
+
+/// Unquote a single matching literal quote pair (`"..."`, `'...'`, or `` `...` ``).
+fn unquote_literal(raw: &str) -> Option<&str> {
+    let s = raw.trim();
+    let first = s.as_bytes().first().copied()?;
+    if matches!(first, b'"' | b'\'' | b'`')
+        && s.len() >= 2
+        && s.as_bytes().last().copied() == Some(first)
+    {
+        Some(&s[1..s.len() - 1])
+    } else {
+        None
+    }
+}
+
+/// Strip an optional Rust raw identifier prefix (`r#foo` -> `foo`).
+fn strip_rust_raw(ident: &str) -> &str {
+    ident.strip_prefix("r#").unwrap_or(ident)
+}
+
+/// Top-level crate roots of a Rust `use` AST node (natively skipping comments and stripping `r#`).
+fn collect_rust_use_roots(node: Node<'_>, src: &[u8], out: &mut Vec<String>) {
+    match node.kind() {
+        "use_list" => {
+            let mut cur = node.walk();
+            for child in node.named_children(&mut cur) {
+                collect_rust_use_roots(child, src, out);
+            }
+        }
+        "scoped_use_list" => {
+            if let Some(path) = node.child_by_field_name("path") {
+                collect_rust_use_roots(path, src, out);
+            } else if let Some(list) = node.child_by_field_name("list") {
+                collect_rust_use_roots(list, src, out);
+            }
+        }
+        "scoped_identifier" => {
+            if let Some(target) = node
+                .child_by_field_name("path")
+                .or_else(|| node.child_by_field_name("name"))
+            {
+                collect_rust_use_roots(target, src, out);
+            }
+        }
+        "use_as_clause" => {
+            if let Some(path) = node.child_by_field_name("path") {
+                collect_rust_use_roots(path, src, out);
+            }
+        }
+        "use_wildcard" => {
+            if let Some(first) = node.named_child(0) {
+                collect_rust_use_roots(first, src, out);
+            }
+        }
+        "identifier" | "crate" | "self" | "super" => {
+            if let Ok(raw) = node.utf8_text(src) {
+                let clean = strip_rust_raw(raw.trim());
+                if !clean.is_empty() {
+                    out.push(clean.to_string());
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
+/// Extract Python module paths from an `import_statement` or `import_from_statement` AST node.
+fn collect_python_import_modules(node: Node<'_>, src: &[u8], out: &mut Vec<String>) {
+    match node.kind() {
+        "import_statement" => {
+            let mut cur = node.walk();
+            for child in node.named_children(&mut cur) {
+                let target = match child.kind() {
+                    "dotted_name" => Some(child),
+                    "aliased_import" => child.child_by_field_name("name"),
+                    _ => None,
+                };
+                if let Some(n) = target
+                    && let Ok(text) = n.utf8_text(src)
+                {
+                    let trimmed = text.trim();
+                    if !trimmed.is_empty() {
+                        out.push(trimmed.to_string());
+                    }
+                }
+            }
+        }
+        "import_from_statement" => {
+            if let Some(m) = node.child_by_field_name("module_name")
+                && let Ok(text) = m.utf8_text(src)
+            {
+                let trimmed = text.trim();
+                if !trimmed.is_empty() {
+                    out.push(trimmed.to_string());
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
+fn is_ident_byte(b: u8, allow_dollar: bool) -> bool {
+    b.is_ascii_alphanumeric() || b == b'_' || (allow_dollar && b == b'$')
+}
+
+fn last_import_keyword_end(l: Lang, bytes: &[u8]) -> Option<usize> {
+    use std::sync::OnceLock;
+    static RUST_AC: OnceLock<Option<aho_corasick::AhoCorasick>> = OnceLock::new();
+    static IMPORT_AC: OnceLock<Option<aho_corasick::AhoCorasick>> = OnceLock::new();
+    static JS_AC: OnceLock<Option<aho_corasick::AhoCorasick>> = OnceLock::new();
+
+    let (ac, allow_dollar) = match l {
+        Lang::Rust => (
+            RUST_AC
+                .get_or_init(|| aho_corasick::AhoCorasick::new(["use", "extern"]).ok())
+                .as_ref()?,
+            false,
+        ),
+        Lang::Python | Lang::Go => (
+            IMPORT_AC
+                .get_or_init(|| aho_corasick::AhoCorasick::new(["import"]).ok())
+                .as_ref()?,
+            false,
+        ),
+        Lang::Js | Lang::Ts | Lang::Tsx => (
+            JS_AC
+                .get_or_init(|| aho_corasick::AhoCorasick::new(["import", "require", "from"]).ok())
+                .as_ref()?,
+            true,
+        ),
+        Lang::Java | Lang::C | Lang::Cobol => return None,
+    };
+
+    let mut last_end = None;
+    for m in ac.find_iter(bytes) {
+        let s = m.start();
+        let e = m.end();
+        let prev_ok = s == 0 || !is_ident_byte(bytes[s - 1], allow_dollar);
+        let next_ok = e == bytes.len() || !is_ident_byte(bytes[e], allow_dollar);
+        if prev_ok && next_ok {
+            last_end = Some(e);
+        }
+    }
+    last_end
+}
+
+fn skip_js_ws_and_comments(bytes: &[u8], mut j: usize) -> usize {
+    while j < bytes.len() {
+        if bytes[j].is_ascii_whitespace() {
+            j += 1;
+        } else if bytes.get(j..j + 2) == Some(b"//") {
+            j += 2;
+            while j < bytes.len() && bytes[j] != b'\n' {
+                j += 1;
+            }
+        } else if bytes.get(j..j + 2) == Some(b"/*") {
+            j += 2;
+            while j + 1 < bytes.len() && !(bytes[j] == b'*' && bytes[j + 1] == b'/') {
+                j += 1;
+            }
+            j = if j + 1 < bytes.len() {
+                j + 2
+            } else {
+                bytes.len()
+            };
+        } else {
+            break;
+        }
+    }
+    j
+}
+
+/// Fast byte prefilter for dynamic JS/TS/TSX `require(...)` or `import(...)` expressions.
+fn has_js_dynamic_import_hint(bytes: &[u8]) -> bool {
+    use std::sync::OnceLock;
+    static DYN_AC: OnceLock<Option<aho_corasick::AhoCorasick>> = OnceLock::new();
+    let Some(ac) = DYN_AC
+        .get_or_init(|| aho_corasick::AhoCorasick::new(["require", "import"]).ok())
+        .as_ref()
+    else {
+        return true;
+    };
+    ac.find_iter(bytes).any(|m| {
+        let s = m.start();
+        let e = m.end();
+        if s > 0 && is_ident_byte(bytes[s - 1], true) {
+            return false;
+        }
+        if bytes[s..e] == *b"require" {
+            e == bytes.len() || !is_ident_byte(bytes[e], true)
+        } else {
+            bytes.get(skip_js_ws_and_comments(bytes, e)) == Some(&b'(')
+        }
+    })
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum QuoteKind {
+    Single,
+    Double,
+    Backtick,
+    PyTripleSingle,
+    PyTripleDouble,
+    RustRaw(usize),
+}
+
+struct LexState {
+    depth: usize,
+    line_comment: bool,
+    block_comment: usize,
+    quote: Option<QuoteKind>,
+    escape: bool,
+    prev_non_cr: u8,
+}
+
+impl LexState {
+    fn new() -> Self {
+        Self {
+            depth: 0,
+            line_comment: false,
+            block_comment: 0,
+            quote: None,
+            escape: false,
+            prev_non_cr: 0,
+        }
+    }
+}
+
+/// Detect a Rust raw string (`r"..."`, `r#"..."#`, `br#"..."#`, `cr#"..."#`) at `i`, returning `(hashes, body_start)`.
+fn rust_raw_string_start(bytes: &[u8], i: usize) -> Option<(usize, usize)> {
+    if bytes[i] != b'r' {
+        return None;
+    }
+    let prefix_ok = i == 0
+        || !is_ident_byte(bytes[i - 1], false)
+        || (matches!(bytes[i - 1], b'b' | b'c') && (i == 1 || !is_ident_byte(bytes[i - 2], false)));
+    if !prefix_ok {
+        return None;
+    }
+    let mut j = i + 1;
+    let mut hashes = 0usize;
+    while j < bytes.len() && bytes[j] == b'#' {
+        hashes += 1;
+        j += 1;
+    }
+    (bytes.get(j) == Some(&b'"')).then_some((hashes, j + 1))
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum StepKind {
+    CommentOrWs,
+    ClosedQuote,
+    DelimiterOrToken,
+    SemicolonAtZero,
+    Newline,
+}
+
+/// Advance lexical state by one token/byte starting at `i`, returning `(next_i, kind)`.
+fn step_lex(l: Lang, text: &str, bytes: &[u8], i: usize, st: &mut LexState) -> (usize, StepKind) {
+    let len = bytes.len();
+    let b = bytes[i];
+
+    if st.line_comment {
+        if b == b'\n' {
+            st.line_comment = false;
+            return (i + 1, StepKind::Newline);
+        }
+        if b != b'\r' {
+            st.prev_non_cr = b;
+        }
+        return (i + 1, StepKind::CommentOrWs);
+    }
+
+    if st.block_comment > 0 {
+        if l == Lang::Rust && b == b'/' && i + 1 < len && bytes[i + 1] == b'*' {
+            st.block_comment += 1;
+            return (i + 2, StepKind::CommentOrWs);
+        }
+        if b == b'*' && i + 1 < len && bytes[i + 1] == b'/' {
+            st.block_comment -= 1;
+            return (i + 2, StepKind::CommentOrWs);
+        }
+        return (i + 1, StepKind::CommentOrWs);
+    }
+
+    if let Some(q) = st.quote {
+        match q {
+            QuoteKind::RustRaw(hashes) => {
+                if b == b'"'
+                    && i + 1 + hashes <= len
+                    && bytes[i + 1..i + 1 + hashes].iter().all(|&c| c == b'#')
+                {
+                    st.quote = None;
+                    st.prev_non_cr = b'#';
+                    return (i + 1 + hashes, StepKind::ClosedQuote);
+                }
+                if b != b'\r' {
+                    st.prev_non_cr = b;
+                }
+                return (i + 1, StepKind::CommentOrWs);
+            }
+            QuoteKind::PyTripleSingle | QuoteKind::PyTripleDouble => {
+                let delim = if q == QuoteKind::PyTripleSingle {
+                    b'\''
+                } else {
+                    b'"'
+                };
+                if st.escape {
+                    st.escape = false;
+                } else if b == b'\\' {
+                    st.escape = true;
+                } else if b == delim && i + 3 <= len && bytes[i..i + 3] == [delim, delim, delim] {
+                    st.quote = None;
+                    st.prev_non_cr = delim;
+                    return (i + 3, StepKind::ClosedQuote);
+                }
+                if b != b'\r' {
+                    st.prev_non_cr = b;
+                }
+                return (i + 1, StepKind::CommentOrWs);
+            }
+            QuoteKind::Single | QuoteKind::Double | QuoteKind::Backtick => {
+                let delim = match q {
+                    QuoteKind::Single => b'\'',
+                    QuoteKind::Double => b'"',
+                    QuoteKind::Backtick => b'`',
+                    _ => b'"',
+                };
+                let allows_escape = !(q == QuoteKind::Backtick && l == Lang::Go);
+                if st.escape {
+                    st.escape = false;
+                } else if allows_escape && b == b'\\' {
+                    st.escape = true;
+                } else if b == delim {
+                    st.quote = None;
+                    st.prev_non_cr = delim;
+                    return (i + 1, StepKind::ClosedQuote);
+                }
+                if b != b'\r' {
+                    st.prev_non_cr = b;
+                }
+                return (i + 1, StepKind::CommentOrWs);
+            }
+        }
+    }
+
+    if l == Lang::Python && b == b'#' {
+        st.line_comment = true;
+        return (i + 1, StepKind::CommentOrWs);
+    }
+    if l != Lang::Python && b == b'/' && i + 1 < len {
+        if bytes[i + 1] == b'/' {
+            st.line_comment = true;
+            return (i + 2, StepKind::CommentOrWs);
+        }
+        if bytes[i + 1] == b'*' {
+            st.block_comment = 1;
+            return (i + 2, StepKind::CommentOrWs);
+        }
+    }
+
+    if l == Lang::Rust {
+        if let Some((hashes, body_start)) = rust_raw_string_start(bytes, i) {
+            st.quote = Some(QuoteKind::RustRaw(hashes));
+            st.prev_non_cr = b'"';
+            return (body_start, StepKind::DelimiterOrToken);
+        }
+        if b == b'\'' {
+            if bytes.get(i + 1) == Some(&b'\\') {
+                st.quote = Some(QuoteKind::Single);
+                st.escape = true;
+                st.prev_non_cr = b'\\';
+                return (i + 2, StepKind::DelimiterOrToken);
+            }
+            if text.is_char_boundary(i + 1)
+                && let Some(ch) = text[i + 1..].chars().next()
+                && !matches!(ch, '\'' | '\n' | '\r')
+                && bytes.get(i + 1 + ch.len_utf8()) == Some(&b'\'')
+            {
+                st.prev_non_cr = b'\'';
+                return (i + 1 + ch.len_utf8() + 1, StepKind::ClosedQuote);
+            }
+            // Lifetime `'a` or `'_`: never open a character quote.
+            st.prev_non_cr = b'\'';
+            return (i + 1, StepKind::DelimiterOrToken);
+        }
+    }
+
+    if l == Lang::Python
+        && matches!(b, b'"' | b'\'')
+        && i + 3 <= len
+        && bytes[i..i + 3] == [b, b, b]
+    {
+        st.quote = Some(if b == b'\'' {
+            QuoteKind::PyTripleSingle
+        } else {
+            QuoteKind::PyTripleDouble
+        });
+        st.prev_non_cr = b;
+        return (i + 3, StepKind::DelimiterOrToken);
+    }
+
+    let kind = match b {
+        b'"' => {
+            st.quote = Some(QuoteKind::Double);
+            StepKind::DelimiterOrToken
+        }
+        b'\'' => {
+            st.quote = Some(QuoteKind::Single);
+            StepKind::DelimiterOrToken
+        }
+        b'`' if !matches!(l, Lang::Rust | Lang::Python) => {
+            st.quote = Some(QuoteKind::Backtick);
+            StepKind::DelimiterOrToken
+        }
+        b'(' | b'{' | b'[' => {
+            st.depth += 1;
+            StepKind::DelimiterOrToken
+        }
+        b')' | b'}' | b']' => {
+            st.depth = st.depth.saturating_sub(1);
+            StepKind::DelimiterOrToken
+        }
+        b';' if st.depth == 0 => StepKind::SemicolonAtZero,
+        b'\n' => StepKind::Newline,
+        c if c.is_ascii_whitespace() => StepKind::CommentOrWs,
+        _ => StepKind::DelimiterOrToken,
+    };
+    if b != b'\r' {
+        st.prev_non_cr = b;
+    }
+    (i + 1, kind)
+}
+
+/// Seed lexical state over `text[..last_end]` and scan forward from `last_end` to a safe statement end,
+/// so parsing `&text[..end]` from byte 0 preserves enclosing comment/group/string context and skips trailing code.
+fn statement_scan_end(l: Lang, text: &str, last_end: usize) -> usize {
+    let bytes = text.as_bytes();
+    let len = bytes.len();
+    let mut st = LexState::new();
+    let mut i = 0usize;
+    while i < last_end {
+        let (next_i, _) = step_lex(l, text, bytes, i, &mut st);
+        i = next_i;
+    }
+    if i >= len {
+        return len;
+    }
+
+    let mut saw_token_after_kw = false;
+    while i < len {
+        let was_line_comment = st.line_comment;
+        let prev_non_cr = st.prev_non_cr;
+        let (next_i, kind) = step_lex(l, text, bytes, i, &mut st);
+        i = next_i;
+        match kind {
+            StepKind::ClosedQuote | StepKind::DelimiterOrToken => {
+                saw_token_after_kw = true;
+            }
+            StepKind::SemicolonAtZero => break,
+            StepKind::Newline if st.depth == 0 && l != Lang::Rust => {
+                let py_cont = l == Lang::Python && !was_line_comment && prev_non_cr == b'\\';
+                if !py_cont && saw_token_after_kw {
+                    break;
+                }
+            }
+            _ => {}
+        }
+    }
+
+    if i <= len && text.is_char_boundary(i) {
+        i
+    } else {
+        len
+    }
+}
+
+fn import_scan_slice(l: Lang, text: &str) -> &str {
+    let Some(last_end) = last_import_keyword_end(l, text.as_bytes()) else {
+        return "";
+    };
+    let end = statement_scan_end(l, text, last_end);
+    &text[..end]
+}
+
+/// Language tag for an outside (non-relative, non-stdlib, non-builtin) module specifier.
+fn outside_import_lang(l: Lang, module: &str) -> Option<&'static str> {
+    if module.is_empty()
+        || module.starts_with(['.', '/', '~', '#'])
+        || module.starts_with("@/")
+        || module.contains("://")
+    {
+        return None;
+    }
+    let head = first(module);
+    match l {
+        Lang::Rust => (!RUST_STD.contains(&head)).then_some("rust"),
+        Lang::Python => (!PY_STDLIB.split(' ').any(|s| s == head)).then_some("python"),
+        Lang::Go => module
+            .split('/')
+            .next()
+            .is_some_and(|h| h.contains('.'))
+            .then_some("go"),
+        Lang::Js | Lang::Ts | Lang::Tsx => (!module.starts_with("node:")
+            && !NODE_BUILTINS.split(' ').any(|s| s == head))
+        .then_some("javascript"),
+        Lang::Java | Lang::C | Lang::Cobol => None,
+    }
+}
+
+/// Normalized npm package name from a module specifier (`@org/pkg/sub` -> `@org/pkg`, `react-dom/client` -> `react-dom`).
+fn npm_package_name(module: &str) -> Option<String> {
+    if let Some(rest) = module.strip_prefix('@') {
+        let mut parts = rest.splitn(3, '/');
+        let scope = parts.next().filter(|s| !s.is_empty())?;
+        let name = parts.next().filter(|s| !s.is_empty())?;
+        Some(format!("@{scope}/{name}"))
+    } else {
+        module
+            .split('/')
+            .next()
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+    }
+}
+
+struct SourceImportQueries {
+    language: Language,
+    query: Query,
+    dynamic_query: Option<Query>,
+}
+
+fn source_import_queries(l: Lang) -> Option<&'static SourceImportQueries> {
+    use std::sync::OnceLock;
+    static RUST: OnceLock<Option<SourceImportQueries>> = OnceLock::new();
+    static PYTHON: OnceLock<Option<SourceImportQueries>> = OnceLock::new();
+    static GO: OnceLock<Option<SourceImportQueries>> = OnceLock::new();
+    static JS: OnceLock<Option<SourceImportQueries>> = OnceLock::new();
+    static TS: OnceLock<Option<SourceImportQueries>> = OnceLock::new();
+    static TSX: OnceLock<Option<SourceImportQueries>> = OnceLock::new();
+
+    let slot = match l {
+        Lang::Rust => &RUST,
+        Lang::Python => &PYTHON,
+        Lang::Go => &GO,
+        Lang::Js => &JS,
+        Lang::Ts => &TS,
+        Lang::Tsx => &TSX,
+        Lang::Java | Lang::C | Lang::Cobol => return None,
+    };
+    slot.get_or_init(|| {
+        let (language, _, default_imp) = grammar(l)?;
+        let query_src = match l {
+            Lang::Rust => RUST_SOURCE_IMPORTS,
+            Lang::Go => GO_SOURCE_IMPORTS,
+            Lang::Js => JS_STATIC_SOURCE_IMPORTS,
+            Lang::Ts | Lang::Tsx => TS_STATIC_SOURCE_IMPORTS,
+            _ => default_imp,
+        };
+        let query = Query::new(&language, query_src).ok()?;
+        let dynamic_query = if matches!(l, Lang::Js | Lang::Ts | Lang::Tsx) {
+            Some(Query::new(&language, JS_DYNAMIC_SOURCE_IMPORTS).ok()?)
+        } else {
+            None
+        };
+        Some(SourceImportQueries {
+            language,
+            query,
+            dynamic_query,
+        })
+    })
+    .as_ref()
+}
+
+/// Extract external imports from a single source text using the tree-sitter parser and stdlib/builtin filters.
+/// Accepted `lang` values: `"rust"`, `"python"`, `"go"`, `"javascript"`, `"typescript"`, `"tsx"`.
+/// Returns sorted, deduplicated `(language, package)` pairs (`"typescript"` and `"tsx"` report `"javascript"`).
+pub fn imports_in_source(lang: &str, text: &str) -> Vec<(&'static str, String)> {
+    let l = match lang {
+        "rust" => Lang::Rust,
+        "python" => Lang::Python,
+        "go" => Lang::Go,
+        "javascript" => Lang::Js,
+        "typescript" => Lang::Ts,
+        "tsx" => Lang::Tsx,
+        _ => return Vec::new(),
+    };
+    let slice = import_scan_slice(l, text);
+    if slice.is_empty() {
+        return Vec::new();
+    }
+    let Some(qs) = source_import_queries(l) else {
+        return Vec::new();
+    };
+    let mut parser = Parser::new();
+    if parser.set_language(&qs.language).is_err() {
+        return Vec::new();
+    }
+    let src = slice.as_bytes();
+    let Some(tree) = parser.parse(src, None) else {
+        return Vec::new();
+    };
+    let mut cur = QueryCursor::new();
+    let mut modules: Vec<String> = Vec::new();
+    let mut it = cur.matches(&qs.query, tree.root_node(), src);
+    while let Some(m) = it.next() {
+        match l {
+            Lang::Rust if m.pattern_index == 0 => {
+                for c in m.captures() {
+                    collect_rust_use_roots(c.node, src, &mut modules);
+                }
+            }
+            Lang::Rust => {
+                for c in m.captures() {
+                    if let Ok(name) = c.node.utf8_text(src) {
+                        let clean = strip_rust_raw(name.trim());
+                        if !clean.is_empty() {
+                            modules.push(clean.to_string());
+                        }
+                    }
+                }
+            }
+            Lang::Python => {
+                for c in m.captures() {
+                    collect_python_import_modules(c.node, src, &mut modules);
+                }
+            }
+            Lang::Go | Lang::Js | Lang::Ts | Lang::Tsx => {
+                for c in m.captures() {
+                    if let Ok(raw) = c.node.utf8_text(src)
+                        && let Some(spec) = unquote_literal(raw)
+                    {
+                        modules.push(spec.to_string());
+                    }
+                }
+            }
+            Lang::Java | Lang::C | Lang::Cobol => {}
+        }
+    }
+    if let Some(dyn_q) = qs.dynamic_query.as_ref()
+        && has_js_dynamic_import_hint(src)
+    {
+        let mut dyn_cur = QueryCursor::new();
+        let mut dyn_it = dyn_cur.matches(dyn_q, tree.root_node(), src);
+        let first_string_arg = |args: Node<'_>| -> Option<String> {
+            let mut arg_cur = args.walk();
+            let arg = args
+                .named_children(&mut arg_cur)
+                .find(|n| n.kind() != "comment")?;
+            if arg.kind() != "string" {
+                return None;
+            }
+            let raw = arg.utf8_text(src).ok()?;
+            unquote_literal(raw).map(str::to_string)
+        };
+        while let Some(m) = dyn_it.next() {
+            if m.pattern_index == 0 {
+                let caps = m.captures();
+                if let [f, a] = caps
+                    && f.node.utf8_text(src).ok() == Some("require")
+                    && let Some(spec) = first_string_arg(a.node)
+                {
+                    modules.push(spec);
+                }
+            } else {
+                for c in m.captures() {
+                    if let Some(spec) = first_string_arg(c.node) {
+                        modules.push(spec);
+                    }
+                }
+            }
+        }
+    }
+
+    let mut out = std::collections::BTreeSet::new();
+    for m in modules {
+        let Some(tag) = outside_import_lang(l, &m) else {
+            continue;
+        };
+        let pkg = if matches!(l, Lang::Js | Lang::Ts | Lang::Tsx) {
+            let Some(name) = npm_package_name(&m) else {
+                continue;
+            };
+            name
+        } else {
+            package_of(l, &m)
+        };
+        if !pkg.is_empty() {
+            out.insert((tag, pkg));
+        }
+    }
+    out.into_iter().collect()
+}
 
 /// The outside packages the project's source imports, as (language, package name as its manager names it), for the stack
 /// detector (#304). Standard library and the project's own modules are left out; Java is not covered. Same parser and the
@@ -5394,49 +6145,20 @@ fn import_counts_with_stats(
                 }
             }
             for m in modules {
+                let Some(name) = outside_import_lang(l, &m) else {
+                    continue;
+                };
                 let head = first(&m);
                 let aliased_local = matches!(l, Lang::Ts | Lang::Tsx | Lang::Js)
                     && resolve_js_alias(&tsconfigs, rel, &m, &js_stems).is_some();
-                let outside = !m.is_empty()
-                    && !m.starts_with(['.', '/', '~', '#'])
-                    && !m.starts_with("@/")
-                    && !aliased_local
-                    && !stems.contains(&head.replace('-', "_"));
-                let (name, outside) = match l {
-                    Lang::Rust => (
-                        "rust",
-                        outside
-                            && ![
-                                "crate",
-                                "self",
-                                "super",
-                                "std",
-                                "core",
-                                "alloc",
-                                "proc_macro",
-                                "test",
-                            ]
-                            .contains(&head)
-                            && !own.contains(&head.replace('-', "_")),
-                    ),
-                    Lang::Python => (
-                        "python",
-                        outside && !PY_STDLIB.split(' ').any(|s| s == head),
-                    ),
-                    Lang::Go => (
-                        "go",
-                        outside
-                            && m.split('/').next().is_some_and(|h| h.contains('.'))
-                            && !own.iter().any(|o| m.starts_with(o.as_str())),
-                    ),
-                    _ => (
-                        "javascript",
-                        outside
-                            && !m.starts_with("node:")
-                            && !NODE_BUILTINS.split(' ').any(|s| s == head),
-                    ),
-                };
-                if outside {
+                let local_project = aliased_local
+                    || stems.contains(&head.replace('-', "_"))
+                    || match l {
+                        Lang::Rust => own.contains(&head.replace('-', "_")),
+                        Lang::Go => own.iter().any(|o| m.starts_with(o.as_str())),
+                        _ => false,
+                    };
+                if !local_project {
                     *found.entry((name, package_of(l, &m))).or_default() += 1;
                 }
             }
@@ -5581,6 +6303,345 @@ mod tests {
                 ("rust", "serde", 3),
             ]
         );
+    }
+
+    #[test]
+    fn imports_in_source_ignores_comments_and_strings_and_handles_all_languages() {
+        // Rust: comments and string literals ignored; glob, bare, top-level braces, extern crate kept.
+        assert_eq!(
+            imports_in_source(
+                "rust",
+                concat!(
+                    "// use fake_comment::A;\n",
+                    "/* extern crate fake_block; */\n",
+                    "const S: &str = \"use fake_str::B;\";\n",
+                    "use std::fs;\n",
+                    "use crate::local;\n",
+                    "use rayon::prelude::*;\n",
+                    "use serde;\n",
+                    "use {tokio::sync::Mutex, clap::Parser};\n",
+                    "extern crate anyhow;\n",
+                ),
+            ),
+            vec![
+                ("rust", "anyhow".to_string()),
+                ("rust", "clap".to_string()),
+                ("rust", "rayon".to_string()),
+                ("rust", "serde".to_string()),
+                ("rust", "tokio".to_string()),
+            ]
+        );
+
+        // Python: docstrings, comments, strings, stdlib, and relative imports ignored; star import kept.
+        assert_eq!(
+            imports_in_source(
+                "python",
+                concat!(
+                    "\"\"\"\nimport fake_docstring\nfrom fake_doc import X\n\"\"\"\n",
+                    "# import fake_comment\n",
+                    "s = \"from fake_str import Y\"\n",
+                    "import os, ast, yaml\n",
+                    "from .local import helper\n",
+                    "from fastai.vision.all import *\n",
+                    "from PIL import Image\n",
+                ),
+            ),
+            vec![
+                ("python", "PIL".to_string()),
+                ("python", "fastai".to_string()),
+                ("python", "yaml".to_string()),
+            ]
+        );
+
+        // JS/TS/TSX: comments, strings, templates, node builtins, relative/alias paths ignored;
+        // side-effect, re-export, dynamic import(), require(), scoped @org/pkg, hyphenated subpath kept.
+        let js_src = concat!(
+            "// import a from 'fake-c1';\n",
+            "/* const b = require('fake-c2'); */\n",
+            "const s = \"import x from 'fake-c3'\";\n",
+            "const t = `require('fake-c4')`;\n",
+            "import 'reflect-metadata';\n",
+            "import fs from 'node:fs';\n",
+            "import fsp from 'fs/promises';\n",
+            "import local from './local';\n",
+            "import alias from '@/components/btn';\n",
+            "import { createRoot } from 'react-dom/client';\n",
+            "import { useTable } from '@tanstack/react-table/build';\n",
+            "export { z } from 'zod';\n",
+            "const req = require('express/lib/router');\n",
+            "const lazy = import('lodash.debounce');\n",
+        );
+        let expected_js = vec![
+            ("javascript", "@tanstack/react-table".to_string()),
+            ("javascript", "express".to_string()),
+            ("javascript", "lodash.debounce".to_string()),
+            ("javascript", "react-dom".to_string()),
+            ("javascript", "reflect-metadata".to_string()),
+            ("javascript", "zod".to_string()),
+        ];
+        assert_eq!(imports_in_source("javascript", js_src), expected_js);
+
+        // TypeScript angle-bracket cast and `import x = require(...)` parse cleanly under `typescript`.
+        assert_eq!(
+            imports_in_source(
+                "typescript",
+                "import x = require('chalk');\nconst v = <number>1;\n",
+            ),
+            vec![("javascript", "chalk".to_string())]
+        );
+
+        // TSX JSX parses cleanly under `tsx`.
+        assert_eq!(
+            imports_in_source(
+                "tsx",
+                "import React from 'react';\nexport const C = () => <div />;\n",
+            ),
+            vec![("javascript", "react".to_string())]
+        );
+
+        // Go: comments, string literals, stdlib ignored; single and block imports kept.
+        assert_eq!(
+            imports_in_source(
+                "go",
+                concat!(
+                    "package main\n",
+                    "// import \"github.com/fake/comment\"\n",
+                    "import (\n",
+                    "\t\"fmt\"\n",
+                    "\t\"github.com/gin-gonic/gin\"\n",
+                    "\t\"gopkg.in/yaml.v3\"\n",
+                    ")\n",
+                    "const s = `import \"github.com/fake/str\"`\n",
+                ),
+            ),
+            vec![
+                ("go", "github.com/gin-gonic/gin".to_string()),
+                ("go", "gopkg.in/yaml.v3".to_string()),
+            ]
+        );
+
+        // Unknown language returns empty.
+        assert!(imports_in_source("unknown", "import foo").is_empty());
+    }
+
+    #[test]
+    fn imports_in_source_handles_inline_comments_es2022_raw_idents_and_late_imports() {
+        // JS/TS: inline comments with apostrophes and ES2022 string-named bindings do not poison extraction.
+        assert_eq!(
+            imports_in_source(
+                "javascript",
+                concat!(
+                    "import /* don't */ React from 'react';\n",
+                    "import { \"foo\" as bar } from 'pkg-in';\n",
+                    "export { a as \"b\" } from 'pkg-ex';\n",
+                ),
+            ),
+            vec![
+                ("javascript", "pkg-ex".to_string()),
+                ("javascript", "pkg-in".to_string()),
+                ("javascript", "react".to_string()),
+            ]
+        );
+        assert_eq!(
+            imports_in_source("typescript", "import x = require(\"chalk\");\n"),
+            vec![("javascript", "chalk".to_string())]
+        );
+
+        // Go: inline comment before import path string does not poison extraction.
+        assert_eq!(
+            imports_in_source(
+                "go",
+                "package main\nimport /* \"x\" */ alias \"github.com/gin-gonic/gin\"\n",
+            ),
+            vec![("go", "github.com/gin-gonic/gin".to_string())]
+        );
+
+        // Rust: comments inside brace groups and raw crate identifiers (`r#...`) are preserved.
+        assert_eq!(
+            imports_in_source(
+                "rust",
+                concat!(
+                    "use {\n",
+                    "    // note\n",
+                    "    serde::Serialize,\n",
+                    "    /* inline */ tokio::spawn,\n",
+                    "};\n",
+                    "use r#async_trait::async_trait;\n",
+                    "extern crate r#futures;\n",
+                    "use ::clap::Parser;\n",
+                ),
+            ),
+            vec![
+                ("rust", "async_trait".to_string()),
+                ("rust", "clap".to_string()),
+                ("rust", "futures".to_string()),
+                ("rust", "serde".to_string()),
+                ("rust", "tokio".to_string()),
+            ]
+        );
+
+        // Python: backslash line continuation does not emit `\\` as a package.
+        assert_eq!(
+            imports_in_source("python", "import requests, \\\n    yaml\n"),
+            vec![
+                ("python", "requests".to_string()),
+                ("python", "yaml".to_string()),
+            ]
+        );
+
+        // Tail-trim preserves multi-line imports and late imports past 100 KB while skipping non-import tails.
+        let mut padded = String::from("import (\n\t\"fmt\"\n\t\"github.com/gin-gonic/gin\"\n)\n");
+        padded.push_str(&"func f() int { return 1 }\n".repeat(4_500));
+        padded.push_str("import \"gopkg.in/yaml.v3\"\n");
+        assert_eq!(
+            imports_in_source("go", &padded),
+            vec![
+                ("go", "github.com/gin-gonic/gin".to_string()),
+                ("go", "gopkg.in/yaml.v3".to_string()),
+            ]
+        );
+
+        // Zero import keywords skips parsing cleanly and avoids false positives on substrings (`user`).
+        let no_kw = "fn user_reuse_handler() -> usize { 42 }\n".repeat(5_000);
+        assert!(imports_in_source("rust", &no_kw).is_empty());
+
+        // JS `export const ...` later in the file does not drop real `export ... from` or ASI split `from`.
+        let ts_split = concat!(
+            "import {\n",
+            "  Button,\n",
+            "}\n",
+            "from 'zod'\n",
+            "export const App = () => null;\n",
+        );
+        assert_eq!(
+            imports_in_source("typescript", ts_split),
+            vec![("javascript", "zod".to_string())]
+        );
+
+        // Enclosing groups with inner keyword comments, lifetimes/raw strings, nested Rust comments, and split lines.
+        assert_eq!(
+            imports_in_source(
+                "go",
+                "package main\nimport (\n\t\"fmt\"\n\t// blank import\n\t_ \"github.com/lib/pq\"\n\t\"github.com/gin-gonic/gin\"\n)\nfunc after() {}\n",
+            ),
+            vec![
+                ("go", "github.com/gin-gonic/gin".to_string()),
+                ("go", "github.com/lib/pq".to_string()),
+            ]
+        );
+        assert_eq!(
+            imports_in_source(
+                "python",
+                "from requests import (\n    # lazy import\n    Session,\n)\ndef after():\n    pass\n",
+            ),
+            vec![("python", "requests".to_string())]
+        );
+        assert_eq!(
+            imports_in_source(
+                "rust",
+                "use {\n    // use this; not that\n    serde::Serialize,\n};\nfn after() {}\n",
+            ),
+            vec![("rust", "serde".to_string())]
+        );
+        assert_eq!(
+            imports_in_source(
+                "rust",
+                "use {\n    /* /* use; */ ; */ serde::Serialize,\n};\nfn after() {}\n",
+            ),
+            vec![("rust", "serde".to_string())]
+        );
+        assert_eq!(
+            imports_in_source(
+                "rust",
+                "fn f<'a>(x: &'a str) { let _ = r#\"(\"#; }\nuse tokio::spawn;\nfn after() {}\n",
+            ),
+            vec![("rust", "tokio".to_string())]
+        );
+        assert_eq!(
+            imports_in_source(
+                "javascript",
+                "require(\n  // lazy require\n  'express'\n)\nconst after = 1;\n",
+            ),
+            vec![("javascript", "express".to_string())]
+        );
+        assert_eq!(
+            imports_in_source(
+                "javascript",
+                "import(\n  // lazy dynamic\n  'pkg-dyn-c'\n)\nconst after = 1;\n",
+            ),
+            vec![("javascript", "pkg-dyn-c".to_string())]
+        );
+        assert_eq!(
+            imports_in_source(
+                "javascript",
+                "import { Foo } from\n  'zod';\nconst after = 1;\n",
+            ),
+            vec![("javascript", "zod".to_string())]
+        );
+        assert_eq!(
+            imports_in_source(
+                "javascript",
+                "import { Foo } from\n  // import from cdn\n  'zod';\nconst after = 1;\n",
+            ),
+            vec![("javascript", "zod".to_string())]
+        );
+        assert_eq!(
+            imports_in_source(
+                "javascript",
+                "import\n  // side-effect import\n  'pkg-bare';\nconst after = 1;\n",
+            ),
+            vec![("javascript", "pkg-bare".to_string())]
+        );
+        assert_eq!(
+            imports_in_source(
+                "javascript",
+                "const a = import ('lodash.debounce');\nconst after = 1;\n",
+            ),
+            vec![("javascript", "lodash.debounce".to_string())]
+        );
+        assert_eq!(
+            imports_in_source(
+                "javascript",
+                "const b = import\n('chalk');\nconst after = 1;\n",
+            ),
+            vec![("javascript", "chalk".to_string())]
+        );
+        assert_eq!(
+            imports_in_source(
+                "javascript",
+                "const c = import /* lazy */ ('pkg-comment');\nconst after = 1;\n",
+            ),
+            vec![("javascript", "pkg-comment".to_string())]
+        );
+        assert!(
+            imports_in_source("javascript", "const x = require(dynVar, 'not-a-pkg');\n").is_empty()
+        );
+    }
+
+    #[test]
+    fn pypi_name_maps_all_known_aliases_and_normalizes_fallback() {
+        for (module, expected) in [
+            ("yaml", "pyyaml"),
+            ("PIL", "pillow"),
+            ("cv2", "opencv-python"),
+            ("sklearn", "scikit-learn"),
+            ("skimage", "scikit-image"),
+            ("bs4", "beautifulsoup4"),
+            ("dotenv", "python-dotenv"),
+            ("dateutil", "python-dateutil"),
+            ("jwt", "pyjwt"),
+            ("git", "gitpython"),
+            ("attr", "attrs"),
+            ("serial", "pyserial"),
+            ("OpenSSL", "pyopenssl"),
+            ("Crypto", "pycryptodome"),
+            ("docx", "python-docx"),
+            ("magic", "python-magic"),
+            ("Flask", "flask"),
+            ("a_b.c", "a-b-c"),
+        ] {
+            assert_eq!(pypi_name(module), expected);
+        }
     }
 
     /// What a file's facts hold that has an order of its own (the maps and sets inside compare as sorted lists).

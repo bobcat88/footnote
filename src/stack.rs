@@ -540,32 +540,6 @@ fn package_json(text: &str, lock: Option<&Value>, libs: &mut Libs) {
     }
 }
 
-/// The Python distribution that provides an import name, for the names that differ (the rest are the module name, lowercased).
-fn pypi_name(module: &str) -> String {
-    const KNOWN: &[(&str, &str)] = &[
-        ("yaml", "pyyaml"),
-        ("PIL", "pillow"),
-        ("cv2", "opencv-python"),
-        ("sklearn", "scikit-learn"),
-        ("skimage", "scikit-image"),
-        ("bs4", "beautifulsoup4"),
-        ("dotenv", "python-dotenv"),
-        ("dateutil", "python-dateutil"),
-        ("jwt", "pyjwt"),
-        ("git", "gitpython"),
-        ("attr", "attrs"),
-        ("serial", "pyserial"),
-        ("OpenSSL", "pyopenssl"),
-        ("Crypto", "pycryptodome"),
-        ("docx", "python-docx"),
-        ("magic", "python-magic"),
-    ];
-    KNOWN
-        .iter()
-        .find(|k| k.0 == module)
-        .map_or_else(|| py_name(module), |k| k.1.into())
-}
-
 fn read(path: &Path) -> Option<String> {
     std::fs::metadata(path)
         .ok()
@@ -644,7 +618,7 @@ fn from_imports(root: &Path) -> Libs {
     for (lang, pkg) in footnote_code::imports(root) {
         let (eco, name) = match lang {
             "rust" => ("cargo", pkg),
-            "python" => ("pypi", pypi_name(&pkg)),
+            "python" => ("pypi", footnote_code::pypi_name(&pkg)),
             "go" => ("go", pkg),
             _ => ("npm", pkg),
         };
@@ -1111,7 +1085,7 @@ mod tests {
             ("sklearn", "scikit-learn"),
             ("Flask", "flask"),
         ] {
-            assert_eq!(pypi_name(m), p);
+            assert_eq!(footnote_code::pypi_name(m), p);
         }
     }
 

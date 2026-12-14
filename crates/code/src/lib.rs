@@ -36,7 +36,7 @@ pub use refactor::{
     RefactorPlan, TextEdit, apply_plan, plan_refactor,
 };
 pub use sync::{Freshness, Reconciled, annotate, check, reconcile, sync, try_sync, updating};
-pub use ts::{import_counts, imports};
+pub use ts::{import_counts, imports, imports_in_source, pypi_name};
 
 use anyhow::{Context, Result, bail};
 use rusqlite::{Connection, OptionalExtension, params};

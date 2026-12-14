@@ -1294,7 +1294,7 @@ fn layout_depth2_lists_children_skips_hidden_ignores_and_respects_budget() {
     );
 }
 
-#[cfg(feature = "library")]
+#[cfg(all(feature = "library", feature = "code"))]
 #[test]
 fn extract_file_imports_handles_rust_python_js_go_and_256kb_cap() {
     let t = tempfile::tempdir().unwrap();
@@ -1366,7 +1366,128 @@ fn extract_file_imports_handles_rust_python_js_go_and_256kb_cap() {
     );
 }
 
-#[cfg(feature = "library")]
+#[cfg(all(feature = "library", feature = "code"))]
+#[test]
+fn extract_file_imports_ignores_commented_and_string_literal_imports() {
+    let t = tempfile::tempdir().unwrap();
+
+    let rs = t.path().join("fake.rs");
+    fs::write(
+        &rs,
+        concat!(
+            "// use fake_comment::Item;\n",
+            "/* extern crate fake_block; */\n",
+            "const DOC: &str = \"use fake_str::Item;\";\n",
+            "use serde::Serialize;\n",
+        ),
+    )
+    .unwrap();
+    assert_eq!(
+        extract_file_imports(&rs),
+        vec![("cargo".into(), "serde".into())]
+    );
+
+    let py = t.path().join("fake.py");
+    fs::write(
+        &py,
+        concat!(
+            "\"\"\"\nimport fake_doc\nfrom fake_doc_from import X\n\"\"\"\n",
+            "# import fake_comment\n",
+            "msg = \"import fake_str\"\n",
+            "import yaml\n",
+            "from PIL import Image\n",
+        ),
+    )
+    .unwrap();
+    assert_eq!(
+        extract_file_imports(&py),
+        vec![
+            ("pypi".into(), "pillow".into()),
+            ("pypi".into(), "pyyaml".into()),
+        ]
+    );
+
+    let ts = t.path().join("fake.tsx");
+    fs::write(
+        &ts,
+        concat!(
+            "// import a from 'fake-comment';\n",
+            "/* const b = require('fake-block'); */\n",
+            "const s = \"import c from 'fake-str'\";\n",
+            "import React from 'react';\n",
+            "export const App = () => <div>{s}</div>;\n",
+        ),
+    )
+    .unwrap();
+    assert_eq!(
+        extract_file_imports(&ts),
+        vec![("npm".into(), "react".into())]
+    );
+
+    let go = t.path().join("fake.go");
+    fs::write(
+        &go,
+        concat!(
+            "package main\n",
+            "// import \"github.com/fake/comment\"\n",
+            "const s = `import \"github.com/fake/str\"`\n",
+            "import \"github.com/gin-gonic/gin\"\n",
+        ),
+    )
+    .unwrap();
+    assert_eq!(extract_file_imports(&go), vec![("go".into(), "gin".into())]);
+}
+
+#[cfg(all(feature = "library", feature = "code"))]
+#[test]
+fn cached_text_is_capped_at_256kb_before_parsing() {
+    let mut big_text = String::from("use serde::Serialize;\n// ");
+    big_text.push_str(&"é".repeat(132_000));
+    big_text.push_str("\nuse late_crate::NeverSeen;\n");
+    assert!(big_text.len() > 256 * 1024);
+    assert_eq!(
+        extract_file_imports_from_text("rs", &big_text),
+        vec![("cargo".into(), "serde".into())]
+    );
+
+    let t = tempfile::tempdir().unwrap();
+    let state = t.path().join("state");
+    let repo = t.path().join("repo");
+    fs::create_dir_all(&state).unwrap();
+    fs::create_dir_all(repo.join("src")).unwrap();
+    init_git_repo(&repo);
+    for site in ["serde", "late_crate"] {
+        let db = state.join("docs").join(site).join("1.0.db");
+        fs::create_dir_all(db.parent().unwrap()).unwrap();
+        let c = crate::app::open(&db, true).unwrap();
+        c.execute(
+            "INSERT INTO sources(root, path, sha256, revision, status, extractor) VALUES ('r', 'p.md', 's', 1, 'indexed', 'md')",
+            [],
+        )
+        .unwrap();
+        c.execute(
+            "INSERT INTO chunks(source_id, heading, page, line, text) VALUES (1, 'H', NULL, 1, 'doc body')",
+            [],
+        )
+        .unwrap();
+        c.execute(
+            "INSERT INTO embedding_models(identity, manifest, helper_sha256, dimension) VALUES ('m', '{}', 'h', 2)",
+            [],
+        )
+        .unwrap();
+        c.execute(
+            "INSERT INTO embeddings(model, kind, id, signature, vector) VALUES ('m', 'chunk', 1, 'sig', '[1.0,0.0]')",
+            [],
+        )
+        .unwrap();
+    }
+    assert_eq!(
+        probe_jit_doc_hints_with_text(&state, &repo, "src/main.rs", &[], Some(&big_text)),
+        vec!["serde".to_string()]
+    );
+}
+
+#[cfg(all(feature = "library", feature = "code"))]
 #[test]
 fn pre_tool_use_jit_doc_hints_emit_once_per_session_and_respect_budget() {
     let t = tempfile::tempdir().unwrap();
