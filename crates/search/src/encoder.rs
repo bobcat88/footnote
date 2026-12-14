@@ -35,7 +35,7 @@ pub struct Vectors {
 impl Vectors {
     pub fn with_capacity(dim: usize, rows: usize) -> Self {
         Vectors {
-            data: Vec::with_capacity(dim * rows),
+            data: Vec::with_capacity(dim.saturating_mul(rows)),
             dim,
         }
     }
@@ -81,6 +81,46 @@ impl Vectors {
 pub struct Encoded {
     pub vectors: Vectors,
     pub truncated_at_limit: usize,
+}
+
+#[cfg(any(feature = "llama", test))]
+impl Encoded {
+    fn with_capacity(dimension: usize, expected: usize) -> Result<Self> {
+        let Some(cap) = (dimension > 0)
+            .then(|| dimension.checked_mul(expected))
+            .flatten()
+        else {
+            bail!("invalid embedding output");
+        };
+        Ok(Encoded {
+            vectors: Vectors {
+                data: Vec::with_capacity(cap),
+                dim: dimension,
+            },
+            truncated_at_limit: 0,
+        })
+    }
+
+    fn push_row(&mut self, v: &[f64], cut: bool) -> Result<()> {
+        if v.len() != self.vectors.dim || v.iter().any(|a| !a.is_finite()) {
+            bail!("invalid embedding output");
+        }
+        self.vectors.push(v)?;
+        self.truncated_at_limit += usize::from(cut);
+        Ok(())
+    }
+
+    /// Rows from a GGUF model (vector, cut at `max_length`): exactly `expected` rows, each `dimension` wide and finite.
+    fn from_rows(dimension: usize, expected: usize, rows: &[(Vec<f64>, bool)]) -> Result<Self> {
+        if rows.len() != expected {
+            bail!("invalid embedding output");
+        }
+        let mut out = Self::with_capacity(dimension, rows.len())?;
+        for (v, cut) in rows {
+            out.push_row(v, *cut)?;
+        }
+        Ok(out)
+    }
 }
 
 /// An ONNX session and the inputs its graph takes, read once when the session is made.
@@ -247,19 +287,36 @@ impl LlamaSlots {
         );
         self.gpu.run(|g| {
             let rows = g.embed_many(texts).map_err(|e| format!("{e:#}"))?;
-            if rows.len() != texts.len() {
-                return Err("the GPU returned too few vectors".into());
-            }
-            let truncated = rows.iter().filter(|(_, cut)| *cut).count();
-            let mut vectors = Vectors::with_capacity(m.dimension, rows.len());
-            for (v, _) in &rows {
-                vectors.push(v).map_err(|e| format!("{e:#}"))?;
-            }
-            Ok(Encoded {
-                vectors,
-                truncated_at_limit: truncated,
-            })
+            Encoded::from_rows(m.dimension, texts.len(), &rows).map_err(|e| format!("{e:#}"))
         })
+    }
+
+    fn encode(
+        &mut self,
+        m: &ModelManifest,
+        texts: &[String],
+        prefix: &str,
+        kind: &str,
+    ) -> Result<Encoded> {
+        let prefixed = with_prefix(prefix, texts);
+        if kind == "passage"
+            && let Some(done) = self.on_gpu(&prefixed, m)
+        {
+            return Ok(done);
+        }
+        if self.cpu.is_none() {
+            self.cpu = Some(load_cpu(&self.file, m)?);
+        }
+        let g = self.cpu.as_mut().context("CPU model")?;
+        let mut encoded = Encoded::with_capacity(m.dimension, prefixed.len())?;
+        for t in prefixed.iter() {
+            let (v, cut) = g.embed(t)?;
+            encoded.push_row(&v, cut)?;
+        }
+        if kind == "passage" {
+            crate::device::record(format!("CPU ({})", self.why_cpu()));
+        }
+        Ok(encoded)
     }
 }
 
@@ -303,6 +360,16 @@ fn onnx_session(model: &Path, m: &ModelManifest, threads: usize) -> Result<OnnxS
 
 fn err(e: impl std::fmt::Display) -> anyhow::Error {
     anyhow!("{e}")
+}
+
+/// Each text behind its prefix, in the given order (borrowing untouched when `prefix` is empty).
+#[must_use]
+fn with_prefix<'a>(prefix: &str, texts: &'a [String]) -> Cow<'a, [String]> {
+    if prefix.is_empty() {
+        Cow::Borrowed(texts)
+    } else {
+        Cow::Owned(texts.iter().map(|t| format!("{prefix}{t}")).collect())
+    }
 }
 
 impl Encoder {
@@ -399,123 +466,112 @@ impl Encoder {
         {
             bail!("embedding input bound exceeded");
         }
-        let (tokenizer, dir, query, bulk) = match &mut self.backend {
+        match &mut self.backend {
             Backend::Onnx {
                 tokenizer,
                 dir,
                 query,
                 bulk,
-            } => (tokenizer, dir, query, bulk),
+            } => encode_onnx(&self.m, tokenizer, dir, query, bulk, texts, prefix, kind),
             #[cfg(feature = "llama")]
-            Backend::Llama(slots) => {
-                let prefixed: Vec<String> = texts.iter().map(|t| format!("{prefix}{t}")).collect();
-                if kind == "passage"
-                    && let Some(done) = slots.on_gpu(&prefixed, &self.m)
-                {
-                    return Ok(done);
+            Backend::Llama(slots) => slots.encode(&self.m, texts, prefix, kind),
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn encode_onnx(
+    m: &ModelManifest,
+    tokenizer: &Tokenizer,
+    dir: &Path,
+    query: &mut Option<OnnxSession>,
+    bulk: &mut Option<OnnxSession>,
+    texts: &[String],
+    prefix: &str,
+    kind: &str,
+) -> Result<Encoded> {
+    let reuse_query_for_tiny_passage =
+        kind == "passage" && texts.len() <= 2 && query.is_some() && bulk.is_none();
+    let (slot, threads) = if kind == "passage" && !reuse_query_for_tiny_passage {
+        (bulk, bulk_threads())
+    } else {
+        // Queries, and tiny passage batches (<= 2 texts) when only the query session is loaded,
+        // share the 2-thread query session so single-item writes in the resident daemon never
+        // allocate the 128 MB bulk session (#669).
+        (query, 2)
+    };
+    let OnnxSession { session, inputs } = match slot {
+        Some(session) => session,
+        None => slot.insert(onnx_session(dir, m, threads)?),
+    };
+    let mut vectors = Vectors::with_capacity(DIM, texts.len());
+    let mut truncated = 0;
+    for part in texts.chunks(ONNX_BATCH) {
+        let prefixed = with_prefix(prefix, part);
+        let tokens = tokenizer
+            .encode_batch(prefixed.iter().map(String::as_str).collect(), true)
+            .map_err(err)?;
+        let (rows, len) = (tokens.len(), tokens[0].get_ids().len());
+        // Masks and ids are read from the tokens, which keep their padding, so each tensor is built once from one buffer.
+        let lengths: Vec<i64> = tokens
+            .iter()
+            .map(|t| t.get_attention_mask().iter().map(|&x| i64::from(x)).sum())
+            .collect();
+        truncated += lengths
+            .iter()
+            .filter(|&&n| n as usize >= m.max_length)
+            .count();
+        let mut fed: Vec<(Cow<str>, SessionInputValue)> = Vec::with_capacity(inputs.len());
+        for (kind, name) in inputs.iter() {
+            let data: Vec<i64> = match kind {
+                Input::Ids => tokens
+                    .iter()
+                    .flat_map(|t| t.get_ids().iter().map(|&x| i64::from(x)))
+                    .collect(),
+                Input::Mask => tokens
+                    .iter()
+                    .flat_map(|t| t.get_attention_mask().iter().map(|&x| i64::from(x)))
+                    .collect(),
+                Input::TokenTypes => vec![0; rows * len],
+            };
+            fed.push((
+                Cow::Borrowed(name.as_str()),
+                Tensor::from_array(([rows, len], data)).map_err(err)?.into(),
+            ));
+        }
+        let out = session.run(fed).map_err(err)?;
+        let (shape, hidden) = out[0].try_extract_tensor::<f32>().map_err(err)?;
+        if shape.len() != 3
+            || shape[0] as usize != rows
+            || shape[1] as usize != len
+            || shape[2] as usize != DIM
+        {
+            bail!("invalid embedding output");
+        }
+        // Mean over real tokens, then L2, in f64 like the Python helper (numpy upcasts f32 * int64).
+        for (r, n) in lengths.iter().enumerate() {
+            let mask = tokens[r].get_attention_mask();
+            let start = vectors.data.len();
+            vectors.data.resize(start + DIM, 0.0);
+            let v = &mut vectors.data[start..];
+            for (t, &m) in mask.iter().enumerate().take(len) {
+                if m != 0 {
+                    let row = &hidden[(r * len + t) * DIM..][..DIM];
+                    v.iter_mut().zip(row).for_each(|(a, &x)| *a += x as f64);
                 }
-                if slots.cpu.is_none() {
-                    slots.cpu = Some(load_cpu(&slots.file, &self.m)?);
-                }
-                let g = slots.cpu.as_mut().context("CPU model")?;
-                let mut vectors = Vectors::with_capacity(self.m.dimension, texts.len());
-                let mut truncated = 0;
-                for t in &prefixed {
-                    let (v, cut) = g.embed(t)?;
-                    truncated += usize::from(cut);
-                    vectors.push(&v)?;
-                }
-                if kind == "passage" {
-                    crate::device::record(format!("CPU ({})", slots.why_cpu()));
-                }
-                return Ok(Encoded {
-                    vectors,
-                    truncated_at_limit: truncated,
-                });
             }
-        };
-        let reuse_query_for_tiny_passage =
-            kind == "passage" && texts.len() <= 2 && query.is_some() && bulk.is_none();
-        let (slot, threads) = if kind == "passage" && !reuse_query_for_tiny_passage {
-            (bulk, bulk_threads())
-        } else {
-            // Queries, and tiny passage batches (<= 2 texts) when only the query session is loaded,
-            // share the 2-thread query session so single-item writes in the resident daemon never
-            // allocate the 128 MB bulk session (#669).
-            (query, 2)
-        };
-        let OnnxSession { session, inputs } = match slot {
-            Some(session) => session,
-            None => slot.insert(onnx_session(dir, &self.m, threads)?),
-        };
-        let mut vectors = Vectors::with_capacity(DIM, texts.len());
-        let mut truncated = 0;
-        for part in texts.chunks(ONNX_BATCH) {
-            let tokens = tokenizer
-                .encode_batch(part.iter().map(|t| format!("{prefix}{t}")).collect(), true)
-                .map_err(err)?;
-            let (rows, len) = (tokens.len(), tokens[0].get_ids().len());
-            // Masks and ids are read from the tokens, which keep their padding, so each tensor is built once from one buffer.
-            let lengths: Vec<i64> = tokens
-                .iter()
-                .map(|t| t.get_attention_mask().iter().map(|&x| i64::from(x)).sum())
-                .collect();
-            truncated += lengths
-                .iter()
-                .filter(|&&n| n as usize >= self.m.max_length)
-                .count();
-            let mut fed: Vec<(Cow<str>, SessionInputValue)> = Vec::with_capacity(inputs.len());
-            for (kind, name) in inputs.iter() {
-                let data: Vec<i64> = match kind {
-                    Input::Ids => tokens
-                        .iter()
-                        .flat_map(|t| t.get_ids().iter().map(|&x| i64::from(x)))
-                        .collect(),
-                    Input::Mask => tokens
-                        .iter()
-                        .flat_map(|t| t.get_attention_mask().iter().map(|&x| i64::from(x)))
-                        .collect(),
-                    Input::TokenTypes => vec![0; rows * len],
-                };
-                fed.push((
-                    Cow::Borrowed(name.as_str()),
-                    Tensor::from_array(([rows, len], data)).map_err(err)?.into(),
-                ));
-            }
-            let out = session.run(fed).map_err(err)?;
-            let (shape, hidden) = out[0].try_extract_tensor::<f32>().map_err(err)?;
-            if shape.len() != 3
-                || shape[0] as usize != rows
-                || shape[1] as usize != len
-                || shape[2] as usize != DIM
-            {
+            v.iter_mut().for_each(|a| *a /= *n as f64);
+            let norm = v.iter().map(|a| a * a).sum::<f64>().sqrt().max(1e-12);
+            v.iter_mut().for_each(|a| *a /= norm);
+            if v.iter().any(|a| !a.is_finite()) {
                 bail!("invalid embedding output");
             }
-            // Mean over real tokens, then L2, in f64 like the Python helper (numpy upcasts f32 * int64).
-            for (r, n) in lengths.iter().enumerate() {
-                let mask = tokens[r].get_attention_mask();
-                let start = vectors.data.len();
-                vectors.data.resize(start + DIM, 0.0);
-                let v = &mut vectors.data[start..];
-                for (t, &m) in mask.iter().enumerate().take(len) {
-                    if m != 0 {
-                        let row = &hidden[(r * len + t) * DIM..][..DIM];
-                        v.iter_mut().zip(row).for_each(|(a, &x)| *a += x as f64);
-                    }
-                }
-                v.iter_mut().for_each(|a| *a /= *n as f64);
-                let norm = v.iter().map(|a| a * a).sum::<f64>().sqrt().max(1e-12);
-                v.iter_mut().for_each(|a| *a /= norm);
-                if v.iter().any(|a| !a.is_finite()) {
-                    bail!("invalid embedding output");
-                }
-            }
         }
-        Ok(Encoded {
-            vectors,
-            truncated_at_limit: truncated,
-        })
     }
+    Ok(Encoded {
+        vectors,
+        truncated_at_limit: truncated,
+    })
 }
 
 #[cfg(test)]
@@ -536,16 +592,9 @@ mod tests {
 
     #[test]
     fn tiny_passage_reuses_loaded_query_session_without_allocating_bulk() {
-        let fixture = std::env::var_os("FOOTNOTE_TEST_MODEL")
-            .map(PathBuf::from)
-            .filter(|p| p.join("manifest.json").is_file())
-            .unwrap_or_else(|| {
-                std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-                    .join("../../artifacts/models/minilm")
-            });
-        if !fixture.join("manifest.json").is_file() {
+        let Some(fixture) = onnx_fixture() else {
             return;
-        }
+        };
         let mut enc = Encoder::load(&fixture).unwrap();
         assert_eq!(enc.loaded_sessions(), (false, false));
 
@@ -674,5 +723,174 @@ mod tests {
                 .to_string();
             assert!(file_err.contains("symlinks/reparse points"), "{file_err}");
         }
+    }
+
+    #[test]
+    fn from_rows_keeps_order_and_counts_cut_rows() {
+        let rows = vec![
+            (vec![1.0, 2.0, 3.0], false),
+            (vec![4.0, 5.0, 6.0], true),
+            (vec![7.0, 8.0, 9.0], true),
+        ];
+        let encoded = Encoded::from_rows(3, 3, &rows).unwrap();
+        assert_eq!(encoded.vectors.len(), 3);
+        assert_eq!(encoded.vectors.dim(), 3);
+        for (i, (expected, _)) in rows.iter().enumerate() {
+            assert_eq!(encoded.vectors.row(i), expected.as_slice());
+        }
+        assert_eq!(encoded.truncated_at_limit, 2);
+
+        let uncut = vec![(vec![1.0, 2.0, 3.0], false), (vec![4.0, 5.0, 6.0], false)];
+        let encoded_uncut = Encoded::from_rows(3, 2, &uncut).unwrap();
+        assert_eq!(encoded_uncut.truncated_at_limit, 0);
+    }
+
+    #[test]
+    fn from_rows_of_nothing_is_empty() {
+        let encoded = Encoded::from_rows(3, 0, &[]).unwrap();
+        assert!(encoded.vectors.is_empty());
+        assert_eq!(encoded.vectors.len(), 0);
+        assert_eq!(encoded.vectors.dim(), 3);
+        assert_eq!(encoded.truncated_at_limit, 0);
+    }
+
+    #[test]
+    fn from_rows_rejects_a_row_count_mismatch() {
+        let cases = [
+            (2, vec![(vec![1.0, 2.0], false)]),
+            (1, vec![(vec![1.0, 2.0], false), (vec![3.0, 4.0], false)]),
+            (1, vec![]),
+        ];
+        for (expected, rows) in cases {
+            let err = Encoded::from_rows(2, expected, &rows)
+                .err()
+                .unwrap()
+                .to_string();
+            assert_eq!(err, "invalid embedding output");
+        }
+    }
+
+    #[test]
+    fn from_rows_rejects_a_row_of_another_width() {
+        let bad_rows = [vec![1.0], vec![1.0, 2.0, 3.0], vec![]];
+        for bad in bad_rows {
+            let rows = vec![(vec![1.0, 2.0], false), (bad, false)];
+            let err = Encoded::from_rows(2, 2, &rows).err().unwrap().to_string();
+            assert_eq!(err, "invalid embedding output");
+        }
+    }
+
+    #[test]
+    fn from_rows_rejects_non_finite_values() {
+        for bad in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+            let rows = vec![(vec![1.0, 2.0], false), (vec![3.0, bad], false)];
+            let err = Encoded::from_rows(2, 2, &rows).err().unwrap().to_string();
+            assert_eq!(err, "invalid embedding output");
+        }
+    }
+
+    #[test]
+    fn from_rows_rejects_zero_dimension_and_capacity_overflow() {
+        for err in [
+            Encoded::from_rows(0, 1, &[(vec![1.0, 2.0], false)])
+                .err()
+                .unwrap()
+                .to_string(),
+            Encoded::from_rows(0, 0, &[]).err().unwrap().to_string(),
+            Encoded::with_capacity(usize::MAX, 2)
+                .err()
+                .unwrap()
+                .to_string(),
+        ] {
+            assert_eq!(err, "invalid embedding output");
+        }
+    }
+
+    #[test]
+    fn with_prefix_puts_the_prefix_before_every_text_in_order() {
+        let texts = vec!["a".to_string(), "".to_string(), "é b".to_string()];
+        let prefixed = with_prefix("query: ", &texts);
+        assert!(matches!(prefixed, Cow::Owned(_)));
+        assert_eq!(
+            prefixed.as_ref(),
+            [
+                "query: a".to_string(),
+                "query: ".to_string(),
+                "query: é b".to_string(),
+            ]
+        );
+        let borrowed = with_prefix("", &texts);
+        assert!(matches!(borrowed, Cow::Borrowed(_)));
+        assert_eq!(borrowed.as_ref(), texts.as_slice());
+    }
+
+    fn onnx_fixture() -> Option<PathBuf> {
+        let fixture = std::env::var_os("FOOTNOTE_TEST_MODEL")
+            .map(PathBuf::from)
+            .filter(|p| p.join("manifest.json").is_file())
+            .unwrap_or_else(|| {
+                std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+                    .join("../../artifacts/models/minilm")
+            });
+        fixture.join("manifest.json").is_file().then_some(fixture)
+    }
+
+    #[test]
+    fn encode_checks_kind_then_bounds_before_loading_a_session() {
+        let Some(fixture) = onnx_fixture() else {
+            return;
+        };
+        let mut enc = Encoder::load(&fixture).unwrap();
+
+        let bad_kind = enc
+            .encode(&["hello".to_string()], "document")
+            .err()
+            .unwrap()
+            .to_string();
+        assert_eq!(bad_kind, "kind must be query or passage");
+
+        let empty_bad_kind = enc.encode(&[], "document").err().unwrap().to_string();
+        assert_eq!(empty_bad_kind, "kind must be query or passage");
+
+        let empty = enc.encode(&[], "query").err().unwrap().to_string();
+        assert_eq!(empty, "embedding input bound exceeded");
+
+        let too_long = enc
+            .encode(&["a".repeat(MAX_TEXT_BYTES + 1)], "query")
+            .err()
+            .unwrap()
+            .to_string();
+        assert_eq!(too_long, "embedding input bound exceeded");
+
+        let too_many = enc
+            .encode(&vec![String::new(); MAX_TEXTS + 1], "passage")
+            .err()
+            .unwrap()
+            .to_string();
+        assert_eq!(too_many, "embedding input bound exceeded");
+
+        assert_eq!(enc.loaded_sessions(), (false, false));
+    }
+
+    #[test]
+    fn encode_gives_unit_finite_vectors_and_counts_texts_cut_at_the_limit() {
+        let Some(fixture) = onnx_fixture() else {
+            return;
+        };
+        let mut enc = Encoder::load(&fixture).unwrap();
+        let texts = vec![
+            "short".to_string(),
+            "word ".repeat(2000),
+            "short".to_string(),
+        ];
+        let encoded = enc.encode(&texts, "passage").unwrap();
+        assert_eq!(encoded.vectors.len(), 3);
+        for row in encoded.vectors.rows() {
+            assert_eq!(row.len(), DIM);
+            assert!(row.iter().all(|v| v.is_finite()));
+            let norm = row.iter().map(|v| v * v).sum::<f64>().sqrt();
+            assert!((norm - 1.0).abs() < 1e-9, "unexpected norm {norm}");
+        }
+        assert_eq!(encoded.truncated_at_limit, 1);
     }
 }
