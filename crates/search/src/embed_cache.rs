@@ -274,6 +274,9 @@ fn open_inner(path: &Path, config: CacheConfig) -> Result<EmbedCache> {
     // Configure incremental auto-vacuum on new databases so evictions reclaim disk pages.
     let av: i64 = conn.pragma_query_value(None, "auto_vacuum", |r| r.get(0))?;
     let uv: i64 = conn.pragma_query_value(None, "user_version", |r| r.get(0))?;
+    if let Some(page_size) = crate::store::preferred_page_size(uv, false) {
+        let _ = conn.pragma_update(None, "page_size", page_size);
+    }
     if uv == 0 && av == 0 {
         let _ = conn.pragma_update(None, "auto_vacuum", "INCREMENTAL");
     }
@@ -288,7 +291,7 @@ fn open_inner(path: &Path, config: CacheConfig) -> Result<EmbedCache> {
     // platforms that refuse keep 0. The cache is never encrypted (private scope is excluded by
     // callers), so the SQLCipher mmap restriction in store.rs does not apply. A larger
     // `cache_size` was measured and gave nothing on top of mmap, so it is left at the default.
-    let _ = conn.pragma_update(None, "mmap_size", 67_108_864_i64);
+    let _ = conn.pragma_update(None, "mmap_size", crate::store::preferred_mmap_size(false));
     if uv != CACHE_SCHEMA_VERSION {
         write_tx(&conn, |tx| {
             let version: i64 = tx.pragma_query_value(None, "user_version", |r| r.get(0))?;
@@ -1015,7 +1018,10 @@ mod tests {
             .conn
             .pragma_query_value(None, "mmap_size", |r| r.get(0))
             .unwrap();
-        assert!(mmap == 67_108_864 || mmap == 0, "mmap_size {mmap}");
+        assert!(
+            mmap == crate::store::preferred_mmap_size(false) || mmap == 0,
+            "mmap_size {mmap}"
+        );
         let sync: i64 = cache
             .conn
             .pragma_query_value(None, "synchronous", |r| r.get(0))
@@ -1033,5 +1039,35 @@ mod tests {
             "/tmp/isolated-state"
         )));
         assert!(!is_cargo_shared_test_state(Path::new("/tmp/test-state")));
+    }
+
+    #[test]
+    fn new_cache_sets_expected_page_size_and_preserves_existing() {
+        let dir = tempfile::tempdir().unwrap();
+        let fresh_path = dir.path().join("fresh_cache.db");
+        let fresh = EmbedCache::open(&fresh_path, CacheConfig::default()).unwrap();
+        let page_size: i64 = fresh
+            .conn
+            .pragma_query_value(None, "page_size", |r| r.get(0))
+            .unwrap();
+        let expected = crate::store::preferred_page_size(0, false).unwrap_or(4096);
+        assert_eq!(page_size, expected);
+        drop(fresh);
+
+        // Pre-existing 4 KB cache with user_version == CACHE_SCHEMA_VERSION stays 4 KB.
+        let existing_path = dir.path().join("existing_cache.db");
+        {
+            let seed = Connection::open(&existing_path).unwrap();
+            seed.pragma_update(None, "page_size", 4096_i64).unwrap();
+            seed.execute_batch(SCHEMA_SQL).unwrap();
+            seed.pragma_update(None, "user_version", CACHE_SCHEMA_VERSION)
+                .unwrap();
+        }
+        let reopened = EmbedCache::open(&existing_path, CacheConfig::default()).unwrap();
+        let existing_page_size: i64 = reopened
+            .conn
+            .pragma_query_value(None, "page_size", |r| r.get(0))
+            .unwrap();
+        assert_eq!(existing_page_size, 4096);
     }
 }

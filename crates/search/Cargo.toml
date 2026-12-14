@@ -11,7 +11,7 @@ rust-version.workspace = true
 metrics = ["footnote-core/metrics"]
 # GGUF embedding models through the optional GGUF runtime (#458): a loader only. llama.cpp is not linked; the runtime
 # (`crates/gguf-runtime`) is a signed plugin loaded from `<state>/plugins/gguf-runtime/` after every file is verified.
-llama = ["dep:windows-sys", "dep:libc"]
+llama = ["dep:windows-sys"]
 # This build may also use ggml's Vulkan module (#677), the GPU add-on, which the runtime loads from `<state>/gpu/`.
 gpu-module = ["llama"]
 # Marks a build for the GPU tests (`tests/gpu_embedding.rs`); the Vulkan module itself is built by `crates/gguf-runtime --features vulkan`.
@@ -36,8 +36,8 @@ url = { workspace = true, optional = true }
 windows-sys = { workspace = true, optional = true, features = ["Win32_System_Diagnostics_Debug", "Win32_System_LibraryLoader"] }
 
 [target.'cfg(unix)'.dependencies]
-# dlopen for the GGUF runtime (#458); already locked.
-libc = { workspace = true, optional = true }
+# dlopen for the GGUF runtime (#458) and macOS clonefile/sysctl (#608); already locked.
+libc.workspace = true
 
 # Throughput bench for the GGUF encoder (#629).
 [[example]]
