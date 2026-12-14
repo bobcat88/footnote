@@ -80,8 +80,8 @@ pub(super) fn dot_i8(a: &[i8], b: &[i8]) -> i32 {
     dot_kernel()(a, b)
 }
 
-/// The best dot kernel this CPU can run, detected once per process (#216): AVX-VNNI, then AVX2 on `x86_64`, baseline NEON
-/// on `aarch64`, scalar elsewhere. Scans resolve it once and call the pointer for every row.
+/// The best dot kernel this CPU can run, detected once per process (#216): AVX-VNNI, then AVX2 on `x86_64`, dotprod then
+/// baseline NEON on `aarch64`, scalar elsewhere. Scans resolve it once and call the pointer for every row.
 pub(super) type DotFn = fn(&[i8], &[i8]) -> i32;
 
 pub(super) fn dot_kernel() -> DotFn {
@@ -98,6 +98,9 @@ pub(super) fn dot_kernel() -> DotFn {
         }
         #[cfg(target_arch = "aarch64")]
         {
+            if std::arch::is_aarch64_feature_detected!("dotprod") {
+                return dot_i8_dotprod_checked;
+            }
             return dot_i8_neon_checked;
         }
         #[cfg(not(target_arch = "aarch64"))]
@@ -126,6 +129,14 @@ pub(super) fn dot_i8_vnni_checked(a: &[i8], b: &[i8]) -> i32 {
 pub(super) fn dot_i8_neon_checked(a: &[i8], b: &[i8]) -> i32 {
     // SAFETY: Baseline AArch64 always includes NEON.
     unsafe { dot_i8_neon(a, b) }
+}
+
+/// Safe entry to `dot_i8_dotprod`; only handed out by `dot_kernel` (or tests) after `dotprod` was detected.
+#[cfg(target_arch = "aarch64")]
+pub(super) fn dot_i8_dotprod_checked(a: &[i8], b: &[i8]) -> i32 {
+    assert!(std::arch::is_aarch64_feature_detected!("dotprod"));
+    // SAFETY: the assert above guarantees `dotprod` is supported.
+    unsafe { dot_i8_dotprod(a, b) }
 }
 
 /// Scalar `i8 x i8 -> i32` dot product baseline (#672).
@@ -313,6 +324,62 @@ pub(super) unsafe fn dot_i8_neon(a: &[i8], b: &[i8]) -> i32 {
         let p_hi = vmull_s8(vget_high_s8(va), vget_high_s8(vb));
         acc = vpadalq_s16(acc, p_lo);
         acc = vpadalq_s16(acc, p_hi);
+        i += 16;
+    }
+
+    let mut total = vaddvq_s32(acc);
+    while i < len {
+        // SAFETY: `i < len <= a.len().min(b.len())`.
+        total += unsafe { (*a_ptr.add(i) as i32) * (*b_ptr.add(i) as i32) };
+        i += 1;
+    }
+    total
+}
+
+/// AArch64 `dotprod` (`vdotq_s32`) `i8 x i8 -> i32` dot product (#604).
+///
+/// Accumulates 4-element `i8` dot products directly into `i32` lanes (`(-128) * (-128) * 4 = 65,536`
+/// per lane per step), avoiding any `i16` intermediate overflow.
+#[cfg(target_arch = "aarch64")]
+#[target_feature(enable = "dotprod")]
+pub(super) unsafe fn dot_i8_dotprod(a: &[i8], b: &[i8]) -> i32 {
+    use std::arch::aarch64::*;
+
+    let len = a.len().min(b.len());
+    let a_ptr = a.as_ptr();
+    let b_ptr = b.as_ptr();
+    let mut acc0 = vdupq_n_s32(0);
+    let mut acc1 = vdupq_n_s32(0);
+    let mut acc2 = vdupq_n_s32(0);
+    let mut acc3 = vdupq_n_s32(0);
+    let mut i = 0usize;
+
+    while i + 64 <= len {
+        // SAFETY: `i + 64 <= len <= a.len().min(b.len())` ensures 64 bytes are in-bounds.
+        let (va0, vb0, va1, vb1, va2, vb2, va3, vb3) = unsafe {
+            (
+                vld1q_s8(a_ptr.add(i)),
+                vld1q_s8(b_ptr.add(i)),
+                vld1q_s8(a_ptr.add(i + 16)),
+                vld1q_s8(b_ptr.add(i + 16)),
+                vld1q_s8(a_ptr.add(i + 32)),
+                vld1q_s8(b_ptr.add(i + 32)),
+                vld1q_s8(a_ptr.add(i + 48)),
+                vld1q_s8(b_ptr.add(i + 48)),
+            )
+        };
+        acc0 = vdotq_s32(acc0, va0, vb0);
+        acc1 = vdotq_s32(acc1, va1, vb1);
+        acc2 = vdotq_s32(acc2, va2, vb2);
+        acc3 = vdotq_s32(acc3, va3, vb3);
+        i += 64;
+    }
+
+    let mut acc = vaddq_s32(vaddq_s32(acc0, acc1), vaddq_s32(acc2, acc3));
+    while i + 16 <= len {
+        // SAFETY: `i + 16 <= len <= a.len().min(b.len())` ensures 16 bytes are in-bounds.
+        let (va, vb) = unsafe { (vld1q_s8(a_ptr.add(i)), vld1q_s8(b_ptr.add(i))) };
+        acc = vdotq_s32(acc, va, vb);
         i += 16;
     }
 
@@ -696,5 +763,58 @@ mod tests {
         let mut nan_blob = valid_blob.clone();
         nan_blob[..4].copy_from_slice(&f32::NAN.to_le_bytes());
         assert!(check_blob(&nan_blob).is_err());
+    }
+
+    #[test]
+    fn dot_kernel_matches_scalar_across_lengths_and_extremes() {
+        let kernel = dot_kernel();
+        assert_eq!(kernel(&[], &[]), 0);
+        for len in [0, 1, 7, 15, 16, 17, 31, 32, 33, 63, 64, 65, 384, 768] {
+            let a: Vec<i8> = (0..len)
+                .map(|i| ((i * 29 + 11) % 255) as i32 as i8)
+                .collect();
+            let b: Vec<i8> = (0..len)
+                .map(|i| ((i * 53 + 7) % 255) as i32 as i8)
+                .collect();
+            assert_eq!(kernel(&a, &b), dot_i8_scalar(&a, &b), "len={len}");
+
+            let mins_a = vec![i8::MIN; len];
+            let mins_b = vec![i8::MIN; len];
+            assert_eq!(
+                kernel(&mins_a, &mins_b),
+                dot_i8_scalar(&mins_a, &mins_b),
+                "i8::MIN len={len}"
+            );
+        }
+    }
+
+    #[cfg(target_arch = "aarch64")]
+    #[test]
+    fn dot_i8_dotprod_matches_scalar_when_supported() {
+        if !std::arch::is_aarch64_feature_detected!("dotprod") {
+            return;
+        }
+        assert_eq!(dot_i8_dotprod_checked(&[], &[]), 0);
+        for len in [0, 1, 7, 15, 16, 17, 31, 32, 33, 63, 64, 65, 384, 768] {
+            let a: Vec<i8> = (0..len)
+                .map(|i| ((i * 29 + 11) % 255) as i32 as i8)
+                .collect();
+            let b: Vec<i8> = (0..len)
+                .map(|i| ((i * 53 + 7) % 255) as i32 as i8)
+                .collect();
+            assert_eq!(
+                dot_i8_dotprod_checked(&a, &b),
+                dot_i8_scalar(&a, &b),
+                "len={len}"
+            );
+
+            let mins_a = vec![i8::MIN; len];
+            let mins_b = vec![i8::MIN; len];
+            assert_eq!(
+                dot_i8_dotprod_checked(&mins_a, &mins_b),
+                dot_i8_scalar(&mins_a, &mins_b),
+                "i8::MIN len={len}"
+            );
+        }
     }
 }
