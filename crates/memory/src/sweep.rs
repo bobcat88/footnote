@@ -936,6 +936,337 @@ fn format_stale_actions(id: i64, first_stale: &str, first_suggestion: Option<&st
     })
 }
 
+const SWEEP_HOW_NO_PROJECTS: &str =
+    "Nothing was changed. Pass `--root <repo>` or register a project to check code anchors.";
+const SWEEP_HOW_REMEDIATE: &str = "Nothing was changed. Re-anchor with `footnote memory-clean --reanchor <id> --from <old> --to <new>` (undo with `--undo-reanchor <id>`), replace with `--supersede <id> --text \"...\"`, or soft-archive with `--archive <id>` (`footnote memory-restore <id>` brings archived or superseded memories back).";
+
+/// Totals reported under `counts` by the stale-anchor sweep (#86).
+#[derive(Debug, Default, PartialEq, Eq)]
+struct SweepCounts {
+    checked_memories: usize,
+    checked_anchors: usize,
+    stale_memories: usize,
+    stale_anchors: usize,
+    missing_paths: usize,
+    missing_symbols: usize,
+    skipped_symbols_no_graph: usize,
+    skipped_non_code: usize,
+}
+
+impl SweepCounts {
+    /// The `counts` object of a sweep report; the only place its keys are written.
+    #[must_use]
+    fn to_json(&self) -> Value {
+        json!({
+            "checked_memories": self.checked_memories,
+            "checked_anchors": self.checked_anchors,
+            "stale_memories": self.stale_memories,
+            "stale_anchors": self.stale_anchors,
+            "missing_paths": self.missing_paths,
+            "missing_symbols": self.missing_symbols,
+            "skipped_symbols_no_graph": self.skipped_symbols_no_graph,
+            "skipped_non_code": self.skipped_non_code,
+        })
+    }
+}
+
+/// A sweep target: normalized project scope and its repository snapshot.
+type SweepProject<'a> = (String, &'a RepoAnchorContext);
+
+/// Load-stage output: the memories to check and their tags by chunk id.
+struct SweepInput {
+    rows: Vec<AnchoredMemoryRow>,
+    tags: HashMap<i64, Vec<String>>,
+}
+
+/// Check-stage output for one memory.
+#[derive(Debug, Default, PartialEq, Eq)]
+struct RowAnchorCheck {
+    live_anchors: Vec<String>,
+    live_file_anchors: Vec<String>,
+    live_symbol_paths: Vec<String>,
+    stale: Vec<(String, AnchorKind, &'static str)>,
+}
+
+/// One stale anchor with its ranked rename suggestions.
+#[derive(Debug, PartialEq, Eq)]
+struct StaleAnchor {
+    anchor: String,
+    kind: AnchorKind,
+    reason: &'static str,
+    suggestions: Vec<String>,
+}
+
+impl StaleAnchor {
+    #[must_use]
+    fn into_json(self) -> Value {
+        json!({
+            "anchor": self.anchor,
+            "kind": self.kind.as_str(),
+            "reason": self.reason,
+            "suggestions": self.suggestions,
+        })
+    }
+}
+
+/// Normalized sweep targets sorted by scope. Drops empty, `personal` and `global`; keeps duplicates.
+#[must_use]
+fn normalize_sweep_projects<'a>(
+    projects: &[(&str, &'a RepoAnchorContext)],
+) -> Vec<SweepProject<'a>> {
+    let mut normalized: Vec<SweepProject<'a>> = projects
+        .iter()
+        .filter_map(|(name, ctx)| {
+            let norm = normalize_scope(name);
+            (!norm.is_empty() && norm != "personal" && norm != "global").then_some((norm, *ctx))
+        })
+        .collect();
+    normalized.sort_by(|a, b| a.0.cmp(&b.0));
+    normalized
+}
+
+/// The `projects_checked` array, one object per target in target order.
+#[must_use]
+fn projects_checked_json(normalized: &[SweepProject<'_>]) -> Vec<Value> {
+    normalized
+        .iter()
+        .map(|(name, ctx)| {
+            json!({
+                "project": name,
+                "root": footnote_core::portable(&ctx.root),
+                "code_graph": ctx.has_code_graph,
+                "code_graph_origin": ctx.code_graph_origin,
+                "live_files": ctx.live_files.len(),
+            })
+        })
+        .collect()
+}
+
+/// Repositories a memory of `scope` is checked against: all targets for `global`, the scope's own
+/// target otherwise, none when the scope is not a target.
+#[must_use]
+fn targets_for_scope<'a, 'b>(
+    scope: &str,
+    all_targets: &'b [&'a RepoAnchorContext],
+    ctx_by_project: &'b HashMap<&str, &'a RepoAnchorContext>,
+) -> &'b [&'a RepoAnchorContext] {
+    if scope == "global" {
+        all_targets
+    } else {
+        ctx_by_project.get(scope).map_or(&[], std::slice::from_ref)
+    }
+}
+
+/// Load stage: anchored public memories of the target scopes plus `global`, ordered by (scope, id),
+/// with their tags.
+fn load_sweep_input(c: &Connection, normalized: &[SweepProject<'_>]) -> Result<SweepInput> {
+    let scopes: Vec<String> = normalized.iter().map(|(n, _)| n.clone()).collect();
+    let rows = load_anchored_memories(c, &scopes)?;
+    let row_ids: Vec<i64> = rows.iter().map(|r| r.id).collect();
+    let tags = tags_for_ids(c, &row_ids)?;
+    Ok(SweepInput { rows, tags })
+}
+
+/// Check a symbol anchor against each target in order: the first `Live` wins, otherwise the last
+/// `Stale` reason, otherwise `SkippedNoGraph` (no target has a Code Graph).
+#[must_use]
+fn check_symbol_across(anc: &str, targets: &[&RepoAnchorContext]) -> AnchorCheck {
+    let mut outcome = AnchorCheck::SkippedNoGraph;
+    for ctx in targets {
+        match ctx.check_symbol(anc) {
+            live @ AnchorCheck::Live { .. } => return live,
+            stale @ AnchorCheck::Stale { .. } => outcome = stale,
+            AnchorCheck::SkippedNoGraph => {}
+        }
+    }
+    outcome
+}
+
+/// Check stage: classify each anchor of one memory and check it against `targets`. Adds to
+/// `skipped_non_code`, `checked_anchors` and `skipped_symbols_no_graph` only.
+#[must_use]
+fn check_row_anchors(
+    anchors: &[String],
+    targets: &[&RepoAnchorContext],
+    counts: &mut SweepCounts,
+) -> RowAnchorCheck {
+    let mut out = RowAnchorCheck::default();
+    for anc in anchors {
+        match classify_anchor(anc) {
+            AnchorKind::NonCode => counts.skipped_non_code += 1,
+            AnchorKind::Path => {
+                counts.checked_anchors += 1;
+                let is_live = targets
+                    .iter()
+                    .any(|ctx| matches!(ctx.check_path(anc), AnchorCheck::Live { .. }));
+                if is_live {
+                    out.live_anchors.push(anc.clone());
+                    out.live_file_anchors.push(anc.clone());
+                } else {
+                    out.stale
+                        .push((anc.clone(), AnchorKind::Path, "missing_path"));
+                }
+            }
+            AnchorKind::Symbol => match check_symbol_across(anc, targets) {
+                AnchorCheck::SkippedNoGraph => counts.skipped_symbols_no_graph += 1,
+                AnchorCheck::Live { resolved_paths } => {
+                    counts.checked_anchors += 1;
+                    for p in resolved_paths {
+                        if !out.live_symbol_paths.contains(&p) {
+                            out.live_symbol_paths.push(p);
+                        }
+                    }
+                    out.live_anchors.push(anc.clone());
+                }
+                AnchorCheck::Stale { reason } => {
+                    counts.checked_anchors += 1;
+                    out.stale.push((anc.clone(), AnchorKind::Symbol, reason));
+                }
+            },
+        }
+    }
+    out
+}
+
+/// The first `limit` distinct strings of `candidates`, in iteration order, stopping once `limit`
+/// unique items are collected.
+#[must_use]
+fn collect_suggestions(candidates: impl IntoIterator<Item = String>, limit: usize) -> Vec<String> {
+    if limit == 0 {
+        return Vec::new();
+    }
+    let mut out = Vec::with_capacity(limit);
+    for s in candidates {
+        if !out.contains(&s) {
+            out.push(s);
+            if out.len() >= limit {
+                break;
+            }
+        }
+    }
+    out
+}
+
+/// Suggest stage: rename suggestions for each stale anchor, in anchor order. Adds to
+/// `stale_anchors`, `missing_paths` and `missing_symbols`.
+#[must_use]
+fn suggest_renames(
+    stale: Vec<(String, AnchorKind, &'static str)>,
+    live_file_anchors: Vec<String>,
+    live_symbol_paths: &[String],
+    targets: &[&RepoAnchorContext],
+    counts: &mut SweepCounts,
+) -> Vec<StaleAnchor> {
+    let mut focus_files = live_file_anchors;
+    for p in live_symbol_paths {
+        if !focus_files.contains(p) {
+            focus_files.push(p.clone());
+        }
+    }
+    let mut out = Vec::with_capacity(stale.len());
+    for (anchor, kind, reason) in stale {
+        counts.stale_anchors += 1;
+        let suggestions = match kind {
+            AnchorKind::Path => {
+                counts.missing_paths += 1;
+                let found = collect_suggestions(
+                    targets
+                        .iter()
+                        .flat_map(|ctx| ctx.suggest_path_renames(&anchor, live_symbol_paths)),
+                    SWEEP_MAX_SUGGESTIONS,
+                );
+                for s in &found {
+                    if !focus_files.contains(s) {
+                        focus_files.push(s.clone());
+                    }
+                }
+                found
+            }
+            AnchorKind::Symbol => {
+                counts.missing_symbols += 1;
+                collect_suggestions(
+                    targets
+                        .iter()
+                        .flat_map(|ctx| ctx.suggest_symbol_renames(&anchor, &focus_files)),
+                    SWEEP_MAX_SUGGESTIONS,
+                )
+            }
+            AnchorKind::NonCode => Vec::new(),
+        };
+        out.push(StaleAnchor {
+            anchor,
+            kind,
+            reason,
+            suggestions,
+        });
+    }
+    out
+}
+
+/// The `stale` entry of one memory that has at least one stale anchor.
+#[must_use]
+fn build_stale_entry(
+    row: AnchoredMemoryRow,
+    tags: &[String],
+    checked: RowAnchorCheck,
+    targets: &[&RepoAnchorContext],
+    counts: &mut SweepCounts,
+) -> Value {
+    let RowAnchorCheck {
+        live_anchors,
+        live_file_anchors,
+        live_symbol_paths,
+        stale,
+    } = checked;
+    let stale_anchors = suggest_renames(
+        stale,
+        live_file_anchors,
+        &live_symbol_paths,
+        targets,
+        counts,
+    );
+    let first = stale_anchors.first();
+    let actions = format_stale_actions(
+        row.id,
+        first.map_or("", |s| s.anchor.as_str()),
+        first
+            .and_then(|s| s.suggestions.first())
+            .map(String::as_str),
+    );
+    let stale_json: Vec<Value> = stale_anchors
+        .into_iter()
+        .map(StaleAnchor::into_json)
+        .collect();
+    json!({
+        "id": row.id,
+        "kind": row.kind,
+        "scope": row.scope,
+        "observed_at": row.observed_at,
+        "tags": tags,
+        "text": row.text,
+        "live_anchors": live_anchors,
+        "stale_anchors": stale_json,
+        "actions": actions,
+    })
+}
+
+/// The sweep report; the only place its top-level keys are written.
+#[must_use]
+fn sweep_report(
+    projects_checked: Vec<Value>,
+    counts: &SweepCounts,
+    stale: Vec<Value>,
+    how: &str,
+) -> Value {
+    json!({
+        "projects_checked": projects_checked,
+        "counts": counts.to_json(),
+        "stale": stale,
+        "changed": false,
+        "how": how,
+    })
+}
+
 /// Cross-check live public `memory_anchors` (`project` + `global`, zero `personal` leaks)
 /// against one repository tree and its Code Graph (`footnote-code`) (#86). Read-only: never deletes or mutates memories.
 pub fn sweep_stale_anchors(
@@ -957,232 +1288,48 @@ pub fn sweep_stale_anchors_multi(
     c: &Connection,
     projects: &[(&str, &RepoAnchorContext)],
 ) -> Result<Value> {
-    let mut normalized: Vec<(String, &RepoAnchorContext)> = projects
-        .iter()
-        .filter_map(|(name, ctx)| {
-            let norm = normalize_scope(name);
-            (!norm.is_empty() && norm != "personal" && norm != "global").then_some((norm, *ctx))
-        })
-        .collect();
-    normalized.sort_by(|a, b| a.0.cmp(&b.0));
-
-    let projects_checked: Vec<Value> = normalized
-        .iter()
-        .map(|(name, ctx)| {
-            json!({
-                "project": name,
-                "root": ctx.root.to_string_lossy().replace('\\', "/"),
-                "code_graph": ctx.has_code_graph,
-                "code_graph_origin": ctx.code_graph_origin,
-                "live_files": ctx.live_files.len(),
-            })
-        })
-        .collect();
-
+    let normalized = normalize_sweep_projects(projects);
+    let projects_checked = projects_checked_json(&normalized);
     if normalized.is_empty() {
-        return Ok(json!({
-            "projects_checked": projects_checked,
-            "counts": {
-                "checked_memories": 0,
-                "checked_anchors": 0,
-                "stale_memories": 0,
-                "stale_anchors": 0,
-                "missing_paths": 0,
-                "missing_symbols": 0,
-                "skipped_symbols_no_graph": 0,
-                "skipped_non_code": 0,
-            },
-            "stale": [],
-            "changed": false,
-            "how": "Nothing was changed. Pass `--root <repo>` or register a project to check code anchors.",
-        }));
+        let counts = SweepCounts::default();
+        return Ok(sweep_report(
+            projects_checked,
+            &counts,
+            Vec::new(),
+            SWEEP_HOW_NO_PROJECTS,
+        ));
     }
 
-    let scopes: Vec<String> = normalized.iter().map(|(n, _)| n.clone()).collect();
-    let rows = load_anchored_memories(c, &scopes)?;
-    let row_ids: Vec<i64> = rows.iter().map(|r| r.id).collect();
-    let tags_map = tags_for_ids(c, &row_ids)?;
+    let SweepInput { rows, tags } = load_sweep_input(c, &normalized)?;
+    let all_targets: Vec<&RepoAnchorContext> = normalized.iter().map(|(_, ctx)| *ctx).collect();
     let ctx_by_project: HashMap<&str, &RepoAnchorContext> = normalized
         .iter()
         .map(|(n, ctx)| (n.as_str(), *ctx))
         .collect();
 
-    let mut checked_memories = 0usize;
-    let mut checked_anchors = 0usize;
-    let mut stale_anchors_total = 0usize;
-    let mut missing_paths = 0usize;
-    let mut missing_symbols = 0usize;
-    let mut skipped_symbols_no_graph = 0usize;
-    let mut skipped_non_code = 0usize;
+    let mut counts = SweepCounts::default();
     let mut stale_entries = Vec::new();
-
     for row in rows {
-        let targets: Vec<&RepoAnchorContext> = if row.scope == "global" {
-            normalized.iter().map(|(_, ctx)| *ctx).collect()
-        } else if let Some(&ctx) = ctx_by_project.get(row.scope.as_str()) {
-            vec![ctx]
-        } else {
-            continue;
-        };
+        let targets = targets_for_scope(&row.scope, &all_targets, &ctx_by_project);
         if targets.is_empty() {
             continue;
         }
-        checked_memories += 1;
-
-        let mut live_anchors: Vec<String> = Vec::new();
-        let mut live_symbol_paths: Vec<String> = Vec::new();
-        let mut live_file_anchors: Vec<String> = Vec::new();
-        let mut stale_raw: Vec<(String, AnchorKind, &'static str)> = Vec::new();
-
-        for anc in &row.anchors {
-            let kind = classify_anchor(anc);
-            match kind {
-                AnchorKind::NonCode => {
-                    skipped_non_code += 1;
-                    continue;
-                }
-                AnchorKind::Path => {
-                    checked_anchors += 1;
-                    let mut is_live = false;
-                    for ctx in &targets {
-                        if let AnchorCheck::Live { .. } = ctx.check_path(anc) {
-                            is_live = true;
-                            break;
-                        }
-                    }
-                    if is_live {
-                        live_anchors.push(anc.clone());
-                        live_file_anchors.push(anc.clone());
-                    } else {
-                        stale_raw.push((anc.clone(), AnchorKind::Path, "missing_path"));
-                    }
-                }
-                AnchorKind::Symbol => {
-                    let mut is_live = false;
-                    let mut checked_any = false;
-                    let mut last_reason = "missing_symbol";
-                    for ctx in &targets {
-                        match ctx.check_symbol(anc) {
-                            AnchorCheck::Live { resolved_paths } => {
-                                is_live = true;
-                                checked_any = true;
-                                for p in resolved_paths {
-                                    if !live_symbol_paths.contains(&p) {
-                                        live_symbol_paths.push(p);
-                                    }
-                                }
-                                break;
-                            }
-                            AnchorCheck::Stale { reason } => {
-                                checked_any = true;
-                                last_reason = reason;
-                            }
-                            AnchorCheck::SkippedNoGraph => {}
-                        }
-                    }
-                    if !checked_any {
-                        skipped_symbols_no_graph += 1;
-                    } else {
-                        checked_anchors += 1;
-                        if is_live {
-                            live_anchors.push(anc.clone());
-                        } else {
-                            stale_raw.push((anc.clone(), AnchorKind::Symbol, last_reason));
-                        }
-                    }
-                }
-            }
-        }
-
-        if stale_raw.is_empty() {
+        counts.checked_memories += 1;
+        let checked = check_row_anchors(&row.anchors, targets, &mut counts);
+        if checked.stale.is_empty() {
             continue;
         }
-
-        let mut focus_files = live_file_anchors;
-        for p in &live_symbol_paths {
-            if !focus_files.contains(p) {
-                focus_files.push(p.clone());
-            }
-        }
-
-        let mut stale_json = Vec::with_capacity(stale_raw.len());
-        let mut first_stale: Option<(String, Option<String>)> = None;
-        for (anc, kind, reason) in stale_raw {
-            stale_anchors_total += 1;
-            let mut suggestions = Vec::new();
-            match kind {
-                AnchorKind::Path => {
-                    missing_paths += 1;
-                    for ctx in &targets {
-                        for s in ctx.suggest_path_renames(&anc, &live_symbol_paths) {
-                            if !suggestions.contains(&s)
-                                && suggestions.len() < SWEEP_MAX_SUGGESTIONS
-                            {
-                                suggestions.push(s);
-                            }
-                        }
-                    }
-                    for s in &suggestions {
-                        if !focus_files.contains(s) {
-                            focus_files.push(s.clone());
-                        }
-                    }
-                }
-                AnchorKind::Symbol => {
-                    missing_symbols += 1;
-                    for ctx in &targets {
-                        for s in ctx.suggest_symbol_renames(&anc, &focus_files) {
-                            if !suggestions.contains(&s)
-                                && suggestions.len() < SWEEP_MAX_SUGGESTIONS
-                            {
-                                suggestions.push(s);
-                            }
-                        }
-                    }
-                }
-                AnchorKind::NonCode => {}
-            }
-            if first_stale.is_none() {
-                first_stale = Some((anc.clone(), suggestions.first().cloned()));
-            }
-            stale_json.push(json!({
-                "anchor": anc,
-                "kind": kind.as_str(),
-                "reason": reason,
-                "suggestions": suggestions,
-            }));
-        }
-
-        let (first_anc, first_sug) = first_stale.unwrap_or_default();
-        stale_entries.push(json!({
-            "id": row.id,
-            "kind": row.kind,
-            "scope": row.scope,
-            "observed_at": row.observed_at,
-            "tags": tags_map.get(&row.id).cloned().unwrap_or_default(),
-            "text": row.text,
-            "live_anchors": live_anchors,
-            "stale_anchors": stale_json,
-            "actions": format_stale_actions(row.id, &first_anc, first_sug.as_deref()),
-        }));
+        let row_tags = tags.get(&row.id).map(Vec::as_slice).unwrap_or_default();
+        let entry = build_stale_entry(row, row_tags, checked, targets, &mut counts);
+        stale_entries.push(entry);
     }
-
-    Ok(json!({
-        "projects_checked": projects_checked,
-        "counts": {
-            "checked_memories": checked_memories,
-            "checked_anchors": checked_anchors,
-            "stale_memories": stale_entries.len(),
-            "stale_anchors": stale_anchors_total,
-            "missing_paths": missing_paths,
-            "missing_symbols": missing_symbols,
-            "skipped_symbols_no_graph": skipped_symbols_no_graph,
-            "skipped_non_code": skipped_non_code,
-        },
-        "stale": stale_entries,
-        "changed": false,
-        "how": "Nothing was changed. Re-anchor with `footnote memory-clean --reanchor <id> --from <old> --to <new>` (undo with `--undo-reanchor <id>`), replace with `--supersede <id> --text \"...\"`, or soft-archive with `--archive <id>` (`footnote memory-restore <id>` brings archived or superseded memories back).",
-    }))
+    counts.stale_memories = stale_entries.len();
+    Ok(sweep_report(
+        projects_checked,
+        &counts,
+        stale_entries,
+        SWEEP_HOW_REMEDIATE,
+    ))
 }
 
 /// Safely replace one code anchor on a live public memory with a new anchor (#86).
