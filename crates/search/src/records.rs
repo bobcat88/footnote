@@ -20,7 +20,8 @@ fn str_field<'a>(v: &'a Value, k: &str) -> Result<&'a str> {
 /// UNC, device (`\\.\`, `\\?\UNC\`) and other non-drive-letter paths. Opening one can reach a remote host (NTLM leak
 /// on Windows) or a device, so they are refused before any filesystem call. `\\?\C:\` is a local disk (what
 /// `canonicalize` returns on Windows) and stays allowed.
-fn is_remote_or_device(p: &Path) -> bool {
+#[must_use]
+pub fn is_remote_or_device(p: &Path) -> bool {
     use std::path::{Component, Prefix};
     match p.components().next() {
         Some(Component::Prefix(pr)) => {
@@ -33,19 +34,64 @@ fn is_remote_or_device(p: &Path) -> bool {
         }
     }
 }
-fn checked_path(p: &Path, allow: &[PathBuf]) -> Result<PathBuf> {
+#[cfg(windows)]
+fn disk_letter(p: &Path) -> Option<u8> {
+    use std::path::{Component, Prefix};
+    match p.components().next()? {
+        Component::Prefix(pr) => match pr.kind() {
+            Prefix::Disk(d) | Prefix::VerbatimDisk(d) => Some(d.to_ascii_uppercase()),
+            _ => None,
+        },
+        _ => None,
+    }
+}
+fn canonical_allowlist(allow: &[PathBuf]) -> Result<Vec<PathBuf>> {
+    allow
+        .iter()
+        .map(|a| {
+            if is_remote_or_device(a) {
+                bail!("UNC and device paths are refused");
+            }
+            footnote_core::no_links(a)?;
+            let canon = std::fs::canonicalize(a)?;
+            if is_remote_or_device(&canon) {
+                bail!("UNC and device paths are refused");
+            }
+            Ok(canon)
+        })
+        .collect()
+}
+fn checked_path_canonical(p: &Path, canonical_allow: &[PathBuf]) -> Result<PathBuf> {
+    if canonical_allow.is_empty() {
+        bail!("evidence/input is outside explicit allowlist");
+    }
     if is_remote_or_device(p) {
         bail!("UNC and device paths are refused");
     }
+    #[cfg(windows)]
+    if let Some(drive) = disk_letter(p)
+        && !canonical_allow
+            .iter()
+            .any(|a| disk_letter(a) == Some(drive))
+    {
+        bail!("evidence/input is outside explicit allowlist");
+    }
     footnote_core::no_links(p)?;
     let path = std::fs::canonicalize(p)?;
-    for a in allow {
-        footnote_core::no_links(a)?;
-        if path.starts_with(std::fs::canonicalize(a)?) {
-            return Ok(path);
-        }
+    if is_remote_or_device(&path) {
+        bail!("UNC and device paths are refused");
+    }
+    if canonical_allow.iter().any(|a| path.starts_with(a)) {
+        return Ok(path);
     }
     bail!("evidence/input is outside explicit allowlist")
+}
+fn checked_path(p: &Path, allow: &[PathBuf]) -> Result<PathBuf> {
+    if allow.is_empty() {
+        bail!("evidence/input is outside explicit allowlist");
+    }
+    let canonical = canonical_allowlist(allow)?;
+    checked_path_canonical(p, &canonical)
 }
 /// The `(path, sha256)` pairs of a record's evidence, after the shape checks `propose` and `validate` rely on.
 fn artifact_refs(v: &Value) -> Result<Vec<(&Path, &str)>> {
@@ -71,27 +117,28 @@ fn artifact_refs(v: &Value) -> Result<Vec<(&Path, &str)>> {
         })
         .collect()
 }
-/// Whether the file at `path` hashes to `sha`, once `checked_path` accepts it (allowlist, no links, no UNC or device
-/// path). A refused path is never opened and counts as not current.
-fn artifact_current(path: &Path, sha: &str, allow: &[PathBuf]) -> bool {
-    checked_path(path, allow)
+/// Whether the file at `path` hashes to `sha`, once `checked_path_canonical` accepts it (allowlist, no links, no UNC
+/// or device path). A refused path is never opened and counts as not current.
+fn artifact_current(path: &Path, sha: &str, canonical_allow: &[PathBuf]) -> bool {
+    checked_path_canonical(path, canonical_allow)
         .ok()
         .and_then(|p| bounded_read(&p).ok())
         .is_some_and(|b| hash(&b) == sha)
 }
 fn verify_artifacts(v: &Value, allow: &[PathBuf]) -> Result<bool> {
+    let canonical = canonical_allowlist(allow)?;
     let mut current = true;
     for (path, sha) in artifact_refs(v)? {
-        let path = checked_path(path, allow)?;
+        let path = checked_path_canonical(path, &canonical)?;
         current &= bounded_read(&path).is_ok_and(|b| hash(&b) == sha);
     }
     Ok(current)
 }
 /// Evidence freshness for a stored record: the same allowlist rules as `propose`, and any refusal is stale.
-fn evidence_current(v: &Value, allow: &[PathBuf]) -> bool {
+fn evidence_current(v: &Value, canonical_allow: &[PathBuf]) -> bool {
     artifact_refs(v).is_ok_and(|refs| {
         refs.into_iter()
-            .all(|(path, sha)| artifact_current(path, sha, allow))
+            .all(|(path, sha)| artifact_current(path, sha, canonical_allow))
     })
 }
 pub fn propose(c: &mut Connection, file: &Path, allow: &[PathBuf]) -> Result<Value> {
@@ -191,15 +238,19 @@ pub fn get(c: &Connection, id: i64, full: bool, allow: Option<&[PathBuf]>) -> Re
     let p: Value = serde_json::from_str(&payload)?;
     let freshness = match allow {
         None => "not_computed",
-        Some(allow) => {
-            let fresh = evidence_current(&p["evidence"], allow)
-                && validation.as_ref().is_none_or(|v| {
-                    serde_json::from_str::<Value>(v)
-                        .ok()
-                        .is_some_and(|v| evidence_current(&v["artifacts"], allow))
-                });
-            if fresh { "current" } else { "stale" }
-        }
+        Some([]) => "stale",
+        Some(allow) => match canonical_allowlist(allow) {
+            Ok(canon) if !canon.is_empty() => {
+                let fresh = evidence_current(&p["evidence"], &canon)
+                    && validation.as_ref().is_none_or(|v| {
+                        serde_json::from_str::<Value>(v)
+                            .ok()
+                            .is_some_and(|v| evidence_current(&v["artifacts"], &canon))
+                    });
+                if fresh { "current" } else { "stale" }
+            }
+            _ => "stale",
+        },
     };
     let mut result = json!({"id":id,"payload_sha256":sha,"status":status,"revision":revision,"technology":p["technology"],"project":p["project"],"tested_versions":p["tested_versions"],"applicability":p["applicability"],"exclusions":p["exclusions"],"evidence_freshness":freshness,"trust":"untrusted_scoped_finding"});
     if full {
@@ -462,6 +513,15 @@ mod tests {
         // Same bytes, same hash: only the allowlist decides, so "stale" means the outside file was not opened.
         assert_eq!(freshness(&inside_file), "current");
         assert_eq!(freshness(&outside_file), "stale");
+        // An empty allowlist (`Some(&[])`) treats every record as stale; callers without a root pass `None`.
+        let empty_allow: [PathBuf; 0] = [];
+        let inside_id = record_with_evidence(&c, json!([{"path": inside_file, "sha256": sha}]));
+        assert_eq!(
+            get(&c, inside_id, false, Some(&empty_allow)).unwrap()["evidence_freshness"],
+            "stale"
+        );
+        c.execute("DELETE FROM records WHERE id=?1", [inside_id])
+            .unwrap();
         for remote in [
             r"\\192.0.2.1\share\proof.txt",
             r"\\?\UNC\192.0.2.1\share\proof.txt",
@@ -473,7 +533,17 @@ mod tests {
         }
         assert!(!is_remote_or_device(&inside_file));
         #[cfg(windows)]
-        assert!(!is_remote_or_device(Path::new(r"\\?\C:\proof.txt")));
+        {
+            assert!(!is_remote_or_device(Path::new(r"\\?\C:\proof.txt")));
+            let alt_drive = if disk_letter(&inside_file) == Some(b'Z') {
+                r"Y:\outside\proof.txt"
+            } else {
+                r"Z:\outside\proof.txt"
+            };
+            assert!(checked_path(Path::new(alt_drive), &allow).is_err());
+            assert_eq!(freshness(Path::new(alt_drive)), "stale");
+        }
+        assert!(checked_path(&inside_file, &empty_allow).is_err());
     }
 
     #[test]

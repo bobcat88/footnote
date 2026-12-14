@@ -175,14 +175,13 @@ pub fn serve(
 }
 
 #[cfg(feature = "memory")]
-pub(crate) fn current_project_from_cwd() -> Option<String> {
-    let cwd = std::env::current_dir().ok()?;
+fn project_from_dir(cwd: &Path) -> Option<String> {
     let p = crate::hook::project_of(&cwd.to_string_lossy());
     (!p.is_empty()).then_some(p)
 }
 
 #[cfg(not(feature = "memory"))]
-pub(crate) fn current_project_from_cwd() -> Option<String> {
+fn project_from_dir(_cwd: &Path) -> Option<String> {
     None
 }
 
@@ -191,6 +190,9 @@ pub(crate) fn current_project_from_cwd() -> Option<String> {
 #[derive(Clone, Debug, Default)]
 pub(crate) struct SessionMeta {
     pub(crate) project: Option<String>,
+    /// The folder this session works in, checked by `trusted_root`: the evidence allowlist of record reads (#584).
+    /// From the server's own working directory or the authenticated handshake, never a tool argument or a record.
+    pub(crate) root: Option<PathBuf>,
     #[cfg_attr(not(all(feature = "memory", feature = "library")), allow(dead_code))]
     pub(crate) agent: Option<String>,
     #[cfg_attr(not(all(feature = "memory", feature = "library")), allow(dead_code))]
@@ -225,13 +227,44 @@ fn first_env(keys: &[&str]) -> Option<String> {
     })
 }
 
+/// Longest session root the proxy sends; the whole handshake line is capped at `MAX_HANDSHAKE_LINE`.
+const MAX_ROOT_BYTES: usize = 1024;
+
+/// A session root usable as an evidence allowlist: an existing local folder, canonical, without links/reparse
+/// points, and not a filesystem root. `None` is expected when absent: record reads then say `not_computed`.
+#[must_use]
+fn trusted_root(raw: &Path) -> Option<PathBuf> {
+    if !raw.is_absolute() || crate::records::is_remote_or_device(raw) {
+        return None;
+    }
+    let root = std::fs::canonicalize(raw).ok()?;
+    // A mapped network drive canonicalizes to `\\?\UNC\...`.
+    if crate::records::is_remote_or_device(&root)
+        || !root.is_dir()
+        || root.parent().is_none()
+        || footnote_core::no_links(&root).is_err()
+    {
+        return None;
+    }
+    Some(root)
+}
+
+impl SessionMeta {
+    /// One root or no allowlist at all: `Some(&[])` would call every record stale.
+    #[must_use]
+    fn evidence_allowlist(&self) -> Option<&[PathBuf]> {
+        self.root.as_ref().map(std::slice::from_ref)
+    }
+}
+
 /// Caller identity read from the local process environment (in-process MCP or the daemon proxy).
 pub(crate) fn local_session_meta() -> SessionMeta {
-    let project = current_project_from_cwd();
+    let cwd = std::env::current_dir().ok();
+    let project = cwd.as_deref().and_then(project_from_dir);
     #[cfg(feature = "memory")]
-    let context_binding = std::env::current_dir()
-        .ok()
-        .and_then(|cwd| crate::session_context::Binding::load_for_mcp(project.as_deref(), &cwd))
+    let context_binding = cwd
+        .as_deref()
+        .and_then(|dir| crate::session_context::Binding::load_for_mcp(project.as_deref(), dir))
         .or_else(crate::session_context::Binding::load);
     #[cfg(feature = "memory")]
     let bound_session = context_binding
@@ -241,6 +274,7 @@ pub(crate) fn local_session_meta() -> SessionMeta {
     let bound_session: Option<String> = None;
     SessionMeta {
         project,
+        root: cwd.as_deref().and_then(trusted_root),
         agent: first_env(&["FOOTNOTE_SKILL_AGENT", "FOOTNOTE_AGENT"]),
         model: first_env(&["FOOTNOTE_SKILL_MODEL", "FOOTNOTE_MODEL"]),
         session: first_env(&[
@@ -441,6 +475,10 @@ fn server_handshake_meta<R: BufRead, W: Write>(
             .map(str::trim)
             .filter(|p| !p.is_empty() && p.chars().count() <= MAX_FILTER)
             .map(str::to_string),
+        root: auth["root"]
+            .as_str()
+            .filter(|r| r.len() <= MAX_ROOT_BYTES)
+            .and_then(|r| trusted_root(Path::new(r))),
         agent: clean_meta_value(auth["agent"].as_str()),
         model: clean_meta_value(auth["model"].as_str()),
         session: clean_meta_value(auth["session"].as_str()),
@@ -488,6 +526,14 @@ pub(crate) fn client_handshake_with_meta<R: BufRead, W: Write>(
     if let Some(project) = meta.project.as_deref().filter(|p| !p.is_empty()) {
         auth["project"] = json!(project);
     }
+    if let Some(root) = meta
+        .root
+        .as_deref()
+        .and_then(Path::to_str)
+        .filter(|r| r.len() <= MAX_ROOT_BYTES)
+    {
+        auth["root"] = json!(root);
+    }
     if let Some(agent) = meta.agent.as_deref() {
         auth["agent"] = json!(agent);
     }
@@ -506,7 +552,13 @@ pub(crate) fn client_handshake_with_meta<R: BufRead, W: Write>(
     if meta.window {
         auth["role"] = json!("window");
     }
-    emit(out, &json!({"footnote": {"auth": auth}}))?;
+    let mut envelope = json!({"footnote": {"auth": auth}});
+    if serde_json::to_vec(&envelope)?.len() + 1 > MAX_HANDSHAKE_LINE as usize
+        && let Some(obj) = envelope["footnote"]["auth"].as_object_mut()
+    {
+        obj.remove("root");
+    }
+    emit(out, &envelope)?;
     let ready = handshake_line(reader)?;
     let provided = ready["footnote"]["ready"]["proof"]
         .as_str()
@@ -1227,7 +1279,12 @@ fn dispatch(
         // Backward-compatible alias for `footnote_get(kind="record")`.
         "footnote_get_record" => {
             let c = read_db(db)?;
-            record_by_id(&c, int_arg(args, "id")?, session_project)
+            record_by_id(
+                &c,
+                int_arg(args, "id")?,
+                session_project,
+                session_meta.evidence_allowlist(),
+            )
         }
         "footnote_info" => {
             match enum_arg(args, "op", &["stats", "health", "export"], "health")?.as_str() {
@@ -1328,6 +1385,7 @@ fn recall_tool(db: &Path, args: &Value, session_meta: &SessionMeta) -> Result<Va
 /// `footnote_get`: one id or a list of ids, as chunks or records; records the memories it shows (#511, #534).
 fn get_tool(db: &Path, args: &Value, session_meta: &SessionMeta) -> Result<Value> {
     let session_project = session_meta.project.as_deref();
+    let allow = session_meta.evidence_allowlist();
     let c = read_db(db)?;
     let record = enum_arg(args, "kind", &["chunk", "record"], "chunk")? == "record";
     let is_mem = is_memory_store(db, &c)?;
@@ -1343,7 +1401,7 @@ fn get_tool(db: &Path, args: &Value, session_meta: &SessionMeta) -> Result<Value
     let one = |id| -> Result<(Value, bool)> {
         if record {
             #[allow(unused_mut)]
-            let mut hit = record_by_id(&c, id, session_project)?;
+            let mut hit = record_by_id(&c, id, session_project, allow)?;
             let is_chunk = hit["resolved_kind"] == "chunk";
             #[cfg(feature = "memory")]
             if is_chunk && let Some(delivery) = &delivery {
@@ -2753,7 +2811,12 @@ fn chunk_by_id(c: &Connection, id: i64) -> Result<Value> {
         .with_context(|| format!("chunk not found: id={id}"))
 }
 
-fn record_by_id(c: &Connection, id: i64, session_project: Option<&str>) -> Result<Value> {
+fn record_by_id(
+    c: &Connection,
+    id: i64,
+    session_project: Option<&str>,
+    allow: Option<&[PathBuf]>,
+) -> Result<Value> {
     #[cfg(not(feature = "memory"))]
     let _ = session_project;
     let exists: Option<i64> = c
@@ -2776,7 +2839,7 @@ fn record_by_id(c: &Connection, id: i64, session_project: Option<&str>) -> Resul
         }
         bail!("record not found: id={id}");
     }
-    crate::records::get(c, id, true, None)
+    crate::records::get(c, id, true, allow)
 }
 
 fn stats_info(db: &Path) -> Result<Value> {
@@ -3902,7 +3965,7 @@ mod tests {
         let from_get_record = shown_hits(
             &c,
             "alpha",
-            [&record_by_id(&c, public, Some("alpha")).unwrap()],
+            [&record_by_id(&c, public, Some("alpha"), None).unwrap()],
         );
         assert_eq!(from_recall.len(), 1, "{recalled}");
         assert_eq!(from_recall, from_get);
@@ -4479,6 +4542,7 @@ mod tests {
         let shared = Shared::new_lazy_audit(&t.path().join("docs.db"), Some(audit_path), None);
         let meta = SessionMeta {
             project: None,
+            root: None,
             agent: None,
             model: Some("claude-sonnet-4-5".into()),
             session: Some("sess-route-1".into()),
@@ -4524,6 +4588,7 @@ mod tests {
         let shared = Shared::new_lazy_audit(&t.path().join("docs.db"), Some(audit_path), None);
         let meta = SessionMeta {
             project: None,
+            root: None,
             agent: None,
             model: None,
             session: None,
@@ -4743,6 +4808,7 @@ mod tests {
             );
             let meta = SessionMeta {
                 project: None,
+                root: None,
                 agent: None,
                 model: None,
                 session: None,
@@ -4772,6 +4838,7 @@ mod tests {
         let shared = Shared::new_lazy_audit(&t.path().join("docs.db"), Some(audit_path), None);
         let meta = SessionMeta {
             project: None,
+            root: None,
             agent: None,
             model: None,
             session: Some("sess-outcome".into()),
@@ -4857,5 +4924,402 @@ mod tests {
             !arr.iter()
                 .any(|tool| tool["name"] == "footnote_route_outcome")
         );
+    }
+
+    /// #584: `record_by_id` derives evidence freshness strictly from the session root.
+    #[test]
+    fn record_reads_use_only_the_session_root() {
+        let dir = tempfile::tempdir().unwrap();
+        let top = dir.path().canonicalize().unwrap();
+        let root_dir = top.join("root");
+        let outside_dir = top.join("outside");
+        let sub_dir = root_dir.join("sub");
+        std::fs::create_dir_all(&sub_dir).unwrap();
+        std::fs::create_dir_all(&outside_dir).unwrap();
+
+        let inside_proof = root_dir.join("proof.txt");
+        let outside_proof = outside_dir.join("proof.txt");
+        std::fs::write(&inside_proof, "proof bytes").unwrap();
+        std::fs::write(&outside_proof, "proof bytes").unwrap();
+        let sha = footnote_core::hash(b"proof bytes");
+
+        let root = trusted_root(&root_dir).expect("canonical temp dir is a trusted root");
+        let meta = SessionMeta {
+            root: Some(root.clone()),
+            ..Default::default()
+        };
+        let no_root_meta = SessionMeta::default();
+
+        let c = Connection::open_in_memory().unwrap();
+        c.execute_batch(crate::records::MIGRATION).unwrap();
+        let insert = |fp: &str, evidence: Value, validation: Option<&str>| -> i64 {
+            let payload = json!({
+                "technology": "t",
+                "project": "p",
+                "tested_versions": {"a": "1"},
+                "applicability": "a",
+                "exclusions": "e",
+                "root_cause": "root",
+                "evidence": evidence,
+            });
+            c.execute(
+                "INSERT INTO records(fingerprint,payload,payload_sha256,status,revision,validation) VALUES(?1,?2,'s','proposal',1,?3)",
+                params![fp, payload.to_string(), validation],
+            )
+            .unwrap();
+            c.last_insert_rowid()
+        };
+        let freshness = |id: i64, m: &SessionMeta| -> String {
+            record_by_id(&c, id, None, m.evidence_allowlist()).unwrap()["evidence_freshness"]
+                .as_str()
+                .unwrap()
+                .to_string()
+        };
+
+        let inside_id = insert(
+            "fp-inside",
+            json!([{"path": &inside_proof, "sha256": &sha}]),
+            None,
+        );
+        assert_eq!(freshness(inside_id, &meta), "current");
+        assert_eq!(freshness(inside_id, &no_root_meta), "not_computed");
+
+        // Relative `.` and `sub/..` inside root normalize inside the allowlist.
+        let dot_id = insert(
+            "fp-dot",
+            json!([{"path": root_dir.join(".").join("proof.txt"), "sha256": &sha}]),
+            None,
+        );
+        let sub_dotdot_id = insert(
+            "fp-sub-dotdot",
+            json!([{"path": root_dir.join("sub").join("..").join("proof.txt"), "sha256": &sha}]),
+            None,
+        );
+        assert_eq!(freshness(dot_id, &meta), "current");
+        assert_eq!(freshness(sub_dotdot_id, &meta), "current");
+
+        // Outside proof with identical bytes/hash and `root/../outside` traversal both report stale.
+        let outside_id = insert(
+            "fp-outside",
+            json!([{"path": &outside_proof, "sha256": &sha}]),
+            None,
+        );
+        let traversal_id = insert(
+            "fp-traversal",
+            json!([{"path": root_dir.join("..").join("outside").join("proof.txt"), "sha256": &sha}]),
+            None,
+        );
+        assert_eq!(freshness(outside_id, &meta), "stale");
+        assert_eq!(freshness(traversal_id, &meta), "stale");
+        assert_eq!(freshness(outside_id, &no_root_meta), "not_computed");
+
+        // Missing file, relative path, empty array, and >16 refs report stale when allowlist exists.
+        let missing_id = insert(
+            "fp-missing",
+            json!([{"path": root_dir.join("missing.txt"), "sha256": &sha}]),
+            None,
+        );
+        let relative_id = insert(
+            "fp-rel",
+            json!([{"path": "proof.txt", "sha256": &sha}]),
+            None,
+        );
+        let empty_id = insert("fp-empty", json!([]), None);
+        let too_many: Vec<Value> = (0..17)
+            .map(|_| json!({"path": &inside_proof, "sha256": &sha}))
+            .collect();
+        let too_many_id = insert("fp-many", Value::Array(too_many), None);
+        for id in [missing_id, relative_id, empty_id, too_many_id] {
+            assert_eq!(freshness(id, &meta), "stale");
+            assert_eq!(freshness(id, &no_root_meta), "not_computed");
+        }
+
+        // UNC and device spellings report stale without touching the network/device.
+        for (idx, remote) in [
+            r"\\192.0.2.1\share\p",
+            "//192.0.2.1/share/p",
+            r"\\.\PhysicalDrive0",
+        ]
+        .iter()
+        .enumerate()
+        {
+            let id = insert(
+                &format!("fp-remote-{idx}"),
+                json!([{"path": remote, "sha256": &sha}]),
+                None,
+            );
+            assert_eq!(freshness(id, &meta), "stale", "{remote}");
+        }
+
+        // Validated record with inside evidence but outside validation artifacts reports stale.
+        let val = json!({"artifacts": [{"path": &outside_proof, "sha256": &sha}]}).to_string();
+        let val_id = insert(
+            "fp-val-outside",
+            json!([{"path": &inside_proof, "sha256": &sha}]),
+            Some(&val),
+        );
+        assert_eq!(freshness(val_id, &meta), "stale");
+
+        #[cfg(unix)]
+        {
+            let link_dir = root_dir.join("link");
+            std::os::unix::fs::symlink(&outside_dir, &link_dir).unwrap();
+            let link_dir_id = insert(
+                "fp-unix-link-dir",
+                json!([{"path": link_dir.join("proof.txt"), "sha256": &sha}]),
+                None,
+            );
+            assert_eq!(freshness(link_dir_id, &meta), "stale");
+
+            let link_file = root_dir.join("proof.lnk");
+            std::os::unix::fs::symlink(&inside_proof, &link_file).unwrap();
+            let link_file_id = insert(
+                "fp-unix-link-file",
+                json!([{"path": &link_file, "sha256": &sha}]),
+                None,
+            );
+            assert_eq!(freshness(link_file_id, &meta), "stale");
+        }
+
+        #[cfg(windows)]
+        {
+            let raw_str = inside_proof.to_string_lossy();
+            let non_verbatim = raw_str.strip_prefix(r"\\?\").unwrap_or(&raw_str);
+            let lower_back = non_verbatim.to_ascii_lowercase();
+            let lower_fwd = lower_back.replace('\\', "/");
+            let back_id = insert(
+                "fp-win-lower-back",
+                json!([{"path": lower_back, "sha256": &sha}]),
+                None,
+            );
+            let fwd_id = insert(
+                "fp-win-lower-fwd",
+                json!([{"path": lower_fwd, "sha256": &sha}]),
+                None,
+            );
+            assert_eq!(freshness(back_id, &meta), "current");
+            assert_eq!(freshness(fwd_id, &meta), "current");
+        }
+
+        // Tampering an inside file flips it from current to stale.
+        std::fs::write(&inside_proof, "tampered").unwrap();
+        assert_eq!(freshness(inside_id, &meta), "stale");
+    }
+
+    #[test]
+    fn trusted_root_accepts_only_a_local_existing_folder() {
+        let dir = tempfile::tempdir().unwrap();
+        let canonical = dir.path().canonicalize().unwrap();
+        assert_eq!(trusted_root(&canonical).as_ref(), Some(&canonical));
+
+        let sub = canonical.join("sub");
+        std::fs::create_dir(&sub).unwrap();
+        assert_eq!(trusted_root(&sub.join("..")).as_ref(), Some(&canonical));
+
+        let file = canonical.join("file.txt");
+        std::fs::write(&file, "x").unwrap();
+        assert_eq!(trusted_root(&file), None);
+        assert_eq!(trusted_root(&canonical.join("missing")), None);
+        assert_eq!(trusted_root(Path::new("relative/dir")), None);
+        if let Some(fs_root) = canonical.ancestors().last() {
+            assert_eq!(trusted_root(fs_root), None);
+        }
+        for remote in [
+            r"\\192.0.2.1\share\proof.txt",
+            r"\\?\UNC\192.0.2.1\share\proof.txt",
+            r"\\.\PhysicalDrive0",
+            "//192.0.2.1/share/proof.txt",
+        ] {
+            assert_eq!(trusted_root(Path::new(remote)), None, "{remote}");
+        }
+
+        #[cfg(unix)]
+        {
+            let target = canonical.join("target");
+            let link = canonical.join("link");
+            std::fs::create_dir(&target).unwrap();
+            std::os::unix::fs::symlink(&target, &link).unwrap();
+            assert_eq!(trusted_root(&link).as_ref(), Some(&target));
+        }
+    }
+
+    #[test]
+    fn daemon_handshake_carries_a_validated_session_root() {
+        let dir = tempfile::tempdir().unwrap();
+        let canonical = dir.path().canonicalize().unwrap();
+        let file = canonical.join("file.txt");
+        std::fs::write(&file, "x").unwrap();
+
+        let token = "t".repeat(64);
+        let sn = "1".repeat(64);
+        let cn = "2".repeat(64);
+        let c_proof = proof(&token, "c", &sn, &cn);
+        let s_proof = proof(&token, "s", &sn, &cn);
+
+        let run_server = |auth_extra: Value| -> SessionMeta {
+            let mut auth = json!({"nonce": cn, "proof": c_proof});
+            if let Some(obj) = auth_extra.as_object() {
+                for (k, v) in obj {
+                    auth[k] = v.clone();
+                }
+            }
+            let line = format!("{}\n", json!({"footnote": {"auth": auth}}));
+            let mut reader = std::io::Cursor::new(line.into_bytes());
+            let mut out = Vec::new();
+            server_handshake_meta(&mut reader, &mut out, &token, &sn).unwrap()
+        };
+
+        assert_eq!(
+            run_server(json!({"root": canonical})).root.as_ref(),
+            Some(&canonical)
+        );
+        let over_cap = format!(
+            "{}{}",
+            canonical.to_string_lossy(),
+            "a".repeat(MAX_ROOT_BYTES + 1)
+        );
+        for bad in [
+            json!({}),
+            json!({"root": "relative/path"}),
+            json!({"root": canonical.join("missing")}),
+            json!({"root": file}),
+            json!({"root": r"\\192.0.2.1\share\dir"}),
+            json!({"root": 42}),
+            json!({"root": over_cap}),
+        ] {
+            assert_eq!(run_server(bad).root, None);
+        }
+
+        let run_client = |root: Option<PathBuf>| -> Value {
+            let meta = SessionMeta {
+                root,
+                ..Default::default()
+            };
+            let input = format!(
+                "{}\n{}\n",
+                json!({"footnote": {"hello": {"nonce": sn}}}),
+                json!({"footnote": {"ready": {"proof": s_proof}}}),
+            );
+            let mut reader = std::io::Cursor::new(input.into_bytes());
+            let mut out = Vec::new();
+            client_handshake_with_meta(&mut reader, &mut out, &token, &cn, &meta).unwrap();
+            let sent: Value = serde_json::from_slice(&out).unwrap();
+            sent["footnote"]["auth"].clone()
+        };
+
+        assert_eq!(
+            run_client(Some(canonical.clone()))["root"],
+            json!(canonical.to_string_lossy())
+        );
+        assert!(run_client(None).get("root").is_none());
+        let huge = PathBuf::from(format!(
+            "{}{}",
+            canonical.to_string_lossy(),
+            "a".repeat(MAX_ROOT_BYTES + 1)
+        ));
+        assert!(run_client(Some(huge)).get("root").is_none());
+
+        // When JSON-escaped root + other auth metadata would exceed MAX_HANDSHAKE_LINE, `root` is
+        // stripped cleanly so authentication still succeeds (falling back to `not_computed`).
+        let long_root = PathBuf::from(format!(
+            "{}\\{}",
+            canonical.to_string_lossy(),
+            vec!["sub"; 180].join("\\")
+        ));
+        let overflow_meta = SessionMeta {
+            root: Some(long_root),
+            agent: Some("🔥".repeat(200)),
+            model: Some("🔥".repeat(200)),
+            session: Some("🔥".repeat(200)),
+            project: Some("🔥".repeat(200)),
+            ..Default::default()
+        };
+        let input = format!(
+            "{}\n{}\n",
+            json!({"footnote": {"hello": {"nonce": sn}}}),
+            json!({"footnote": {"ready": {"proof": s_proof}}}),
+        );
+        let mut reader = std::io::Cursor::new(input.into_bytes());
+        let mut out = Vec::new();
+        client_handshake_with_meta(&mut reader, &mut out, &token, &cn, &overflow_meta).unwrap();
+        assert!(out.len() <= MAX_HANDSHAKE_LINE as usize);
+        let sent: Value = serde_json::from_slice(&out).unwrap();
+        assert!(sent["footnote"]["auth"].get("root").is_none());
+        let mut srv_reader = std::io::Cursor::new(out);
+        let mut srv_out = Vec::new();
+        let parsed = server_handshake_meta(&mut srv_reader, &mut srv_out, &token, &sn).unwrap();
+        assert_eq!(parsed.root, None);
+    }
+
+    #[test]
+    fn authenticated_session_loop_uses_handshake_root_for_record_reads() {
+        let dir = tempfile::tempdir().unwrap();
+        let root_dir = dir.path().join("workspace");
+        std::fs::create_dir_all(&root_dir).unwrap();
+        let canonical = root_dir.canonicalize().unwrap();
+        let proof_file = canonical.join("proof.txt");
+        std::fs::write(&proof_file, "verified bytes").unwrap();
+        let sha = footnote_core::hash(b"verified bytes");
+
+        let db_path = dir.path().join("records.db");
+        let c = footnote_search::store::open(&db_path, true).unwrap();
+        let payload = json!({
+            "technology": "rust",
+            "project": "app",
+            "tested_versions": {"footnote": "0.17.0"},
+            "applicability": "all",
+            "exclusions": "none",
+            "root_cause": "missing allowlist",
+            "evidence": [{"path": &proof_file, "sha256": &sha}],
+        });
+        c.execute(
+            "INSERT INTO records(fingerprint,payload,payload_sha256,status,revision) VALUES('fp-e2e',?1,'sha','proposal',1)",
+            [payload.to_string()],
+        )
+        .unwrap();
+        let rec_id = c.last_insert_rowid();
+        drop(c);
+
+        let token = "k".repeat(64);
+        let cn = "c".repeat(64);
+        let shared = Shared::new(&db_path, None, Some(token.clone()));
+
+        let call_with_meta = |meta: SessionMeta| -> String {
+            let (srv_r, mut cli_w) = std::io::pipe().unwrap();
+            let (cli_r, mut srv_w) = std::io::pipe().unwrap();
+            let resp_line = std::thread::scope(|s| {
+                let srv = s.spawn(|| {
+                    let mut reader = BufReader::new(srv_r);
+                    session_loop(&mut reader, &mut srv_w, &shared, true).unwrap();
+                });
+                let mut reader = BufReader::new(cli_r);
+                client_handshake_with_meta(&mut reader, &mut cli_w, &token, &cn, &meta).unwrap();
+                let req = json!({
+                    "jsonrpc": "2.0",
+                    "id": 1,
+                    "method": "tools/call",
+                    "params": { "name": "footnote_get_record", "arguments": { "id": rec_id } }
+                });
+                writeln!(cli_w, "{req}").unwrap();
+                cli_w.flush().unwrap();
+                drop(cli_w);
+                let mut line = String::new();
+                reader.read_line(&mut line).unwrap();
+                srv.join().unwrap();
+                line
+            });
+            let rpc: Value = serde_json::from_str(&resp_line).unwrap();
+            let body: Value =
+                serde_json::from_str(rpc["result"]["content"][0]["text"].as_str().unwrap())
+                    .unwrap();
+            body["evidence_freshness"].as_str().unwrap().to_string()
+        };
+
+        let with_root = SessionMeta {
+            root: trusted_root(&canonical),
+            ..Default::default()
+        };
+        assert_eq!(call_with_meta(with_root), "current");
+        assert_eq!(call_with_meta(SessionMeta::default()), "not_computed");
     }
 }

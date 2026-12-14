@@ -513,6 +513,116 @@ fn record_tools_read_structured_records_and_project_context_packs() {
     assert!(!wrong_project["chunks"].as_array().unwrap().is_empty());
 }
 
+/// #584: an MCP record read re-checks evidence inside the folder the server runs in, and nowhere else.
+#[test]
+fn record_reads_report_evidence_freshness_inside_the_session_root() {
+    let t = tmp();
+    let db = fixture(&t);
+    let top = t.path().canonicalize().unwrap();
+    let (project, elsewhere) = (top.join("project"), top.join("elsewhere"));
+    fs::create_dir(&project).unwrap();
+    fs::create_dir(&elsewhere).unwrap();
+    let propose = |proof: &Path, cause: &str| -> i64 {
+        fs::write(proof, "observed 21 evaluations before; 0 after").unwrap();
+        let sha = footnote_core::hash(&fs::read(proof).unwrap());
+        let payload = json!({
+            "technology": "SQLite",
+            "project": "synthetic",
+            "tested_versions": {"sqlite": "3.53.1"},
+            "environment": "Windows synthetic",
+            "symptom": "wasteful receipt bodies",
+            "root_cause": cause,
+            "root_cause_status": "proven",
+            "remediation": "CASE excludes unused body",
+            "applicability": "synthetic receipts only",
+            "exclusions": "not production health",
+            "protocol": "count evaluations and compare exact output",
+            "tradeoffs": "branch overhead",
+            "rollback": "restore expression",
+            "last_verified": "2026-10-16",
+            "evidence": [{"path": proof, "sha256": sha}]
+        });
+        let file = top.join("record.json");
+        fs::write(&file, serde_json::to_vec(&payload).unwrap()).unwrap();
+        let out = cmd(&db)
+            .args(["propose", "--file"])
+            .arg(&file)
+            .arg("--allow")
+            .arg(&top)
+            .assert()
+            .success()
+            .get_output()
+            .stdout
+            .clone();
+        serde_json::from_slice::<Value>(&out).unwrap()["id"]
+            .as_i64()
+            .unwrap()
+    };
+    let inside = propose(&project.join("proof.txt"), "inside cause");
+    let outside = propose(&elsewhere.join("proof.txt"), "outside cause");
+
+    let call_in = |cwd: &Path, name: &str, arguments: Value| -> Value {
+        let line = json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "tools/call",
+            "params": {"name": name, "arguments": arguments}
+        });
+        let out = cmd(&db)
+            .current_dir(cwd)
+            .args(["serve", "--mcp"])
+            .write_stdin(format!("{line}\n"))
+            .assert()
+            .success()
+            .get_output()
+            .stdout
+            .clone();
+        let mut rs = responses(&String::from_utf8(out).unwrap());
+        assert_eq!(rs.len(), 1);
+        let r = rs.remove(0);
+        assert_eq!(r["result"]["isError"], false, "{r}");
+        r["result"].clone()
+    };
+    let freshness = |cwd: &Path, id: i64| -> String {
+        let res = call_in(cwd, "footnote_get_record", json!({"id": id}));
+        let record: Value = serde_json::from_str(&text(&res)).unwrap();
+        record["evidence_freshness"].as_str().unwrap().to_string()
+    };
+
+    assert_eq!(freshness(&project, inside), "current");
+    // Same bytes and hash as `inside`: only the allowlist can say stale, so the file was not read.
+    assert_eq!(freshness(&project, outside), "stale");
+
+    // Batch `footnote_get(kind="record", verbose=true)` checks each record against the session root.
+    let batch_res = call_in(
+        &project,
+        "footnote_get",
+        json!({"id": [inside, outside], "kind": "record", "verbose": true}),
+    );
+    let batch: Value = serde_json::from_str(&text(&batch_res)).unwrap();
+    assert_eq!(batch[0]["evidence_freshness"], "current");
+    assert_eq!(batch[1]["evidence_freshness"], "stale");
+
+    // Compact (non-verbose) `footnote_get(kind="record")` keeps `evidence_freshness`.
+    let compact_res = call_in(
+        &project,
+        "footnote_get",
+        json!({"id": inside, "kind": "record"}),
+    );
+    let compact_text = text(&compact_res);
+    assert!(
+        compact_text.contains("\"evidence_freshness\":\"current\""),
+        "compact text missing current freshness: {compact_text}"
+    );
+
+    // The root follows the session, not the record.
+    assert_eq!(freshness(&elsewhere, outside), "current");
+    assert_eq!(freshness(&elsewhere, inside), "stale");
+
+    fs::write(project.join("proof.txt"), "tampered").unwrap();
+    assert_eq!(freshness(&project, inside), "stale");
+}
+
 #[test]
 fn read_tools_never_create_a_missing_database() {
     let t = tmp();
