@@ -1,16 +1,11 @@
-//! Stale-anchor sweeping and the reversible anchor actions.
+//! Stale-anchor sweeping. The reversible anchor actions live in `mutate`.
 
 use super::{
-    ANCHORS, Connection, Context, HashMap, HashSet, KNOWN_ROOT_FILES, MAX_TEXT, MEMORY_SCOPE,
-    OptionalExtension, PUBLIC_MEMORY, PathBuf, Result, Value, anchor, anchors_for_ids, bail,
-    has_anchors, has_known_extension, has_table, hash, is_ident_part, is_valid_path_segment, json,
-    lexical, live_memory_source, normalize_scope, params, retire, tags_for_ids, tags_of,
+    Connection, Context, HashMap, HashSet, KNOWN_ROOT_FILES, MEMORY_SCOPE, OptionalExtension,
+    PUBLIC_MEMORY, PathBuf, Result, Value, anchor, has_anchors, has_ascii_word,
+    has_known_extension, has_table, hash, is_ident_part, is_safe_repo_rel_path,
+    is_valid_path_segment, json, normalize_scope, tags_for_ids,
 };
-use crate::store_ops::ensure_write_tables;
-use crate::write::{SaveBatch, ensure_memory_db, parse_remember_item, post_commit_enrich};
-
-/// Reversible audit log for `--reanchor` operations (#86). Created on first write, like `memory_anchors`.
-const ANCHOR_HISTORY: &str = "CREATE TABLE IF NOT EXISTS memory_anchor_history(id INTEGER PRIMARY KEY AUTOINCREMENT,source_id INTEGER NOT NULL REFERENCES sources(id),old_anchor TEXT NOT NULL,new_anchor TEXT NOT NULL,had_new INTEGER NOT NULL DEFAULT 0,changed_at TEXT NOT NULL);CREATE INDEX IF NOT EXISTS memory_anchor_history_by_source ON memory_anchor_history(source_id,id)";
 
 /// Kind of entry stored in `memory_anchors` (#86).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -51,15 +46,7 @@ pub fn classify_anchor(raw: &str) -> AnchorKind {
     }
     if a.contains('/') && !a.contains("::") {
         let trimmed = a.trim_end_matches('/');
-        if !trimmed.is_empty()
-            && !trimmed.starts_with('/')
-            && !trimmed
-                .split('/')
-                .any(|seg| seg.is_empty() || seg == "." || seg == "..")
-            && !(trimmed.len() >= 2
-                && trimmed.as_bytes()[0].is_ascii_alphabetic()
-                && trimmed.as_bytes()[1] == b':')
-        {
+        if is_safe_repo_rel_path(trimmed) {
             return AnchorKind::Path;
         }
         return AnchorKind::NonCode;
@@ -172,39 +159,6 @@ fn walk_repo_files(root: &std::path::Path) -> Vec<String> {
     }
     files.sort_unstable();
     files
-}
-
-fn is_safe_repo_rel_path(path: &str) -> bool {
-    !path.is_empty()
-        && !path.starts_with('/')
-        && !path.starts_with('\\')
-        && !path
-            .split('/')
-            .any(|seg| seg.is_empty() || seg == "." || seg == "..")
-        && !(path.len() >= 2
-            && path.as_bytes()[0].is_ascii_alphabetic()
-            && path.as_bytes()[1] == b':')
-}
-
-fn contains_identifier_token(text: &str, ident: &str) -> bool {
-    if ident.is_empty() {
-        return false;
-    }
-    let bytes = text.as_bytes();
-    let mut search_from = 0;
-    while let Some(rel) = text[search_from..].find(ident) {
-        let start = search_from + rel;
-        let end = start + ident.len();
-        let left_ok =
-            start == 0 || !(bytes[start - 1].is_ascii_alphanumeric() || bytes[start - 1] == b'_');
-        let right_ok =
-            end >= bytes.len() || !(bytes[end].is_ascii_alphanumeric() || bytes[end] == b'_');
-        if left_ok && right_ok {
-            return true;
-        }
-        search_from = end;
-    }
-    false
 }
 
 /// Call `f(start, end)` with the byte span of each code token of `s` (split on non-alphanumerics and
@@ -637,9 +591,8 @@ impl RepoAnchorContext {
                     _ => false,
                 };
                 if modified {
-                    let present = self.disk_text(&sym.path, |t| {
-                        t.is_some_and(|t| contains_identifier_token(t, tail))
-                    });
+                    let present =
+                        self.disk_text(&sym.path, |t| t.is_some_and(|t| has_ascii_word(t, tail)));
                     if !present {
                         had_modified_miss = true;
                         continue;
@@ -1332,202 +1285,8 @@ pub fn sweep_stale_anchors_multi(
     ))
 }
 
-/// Safely replace one code anchor on a live public memory with a new anchor (#86).
-/// Records history in `memory_anchor_history` so `undo_reanchor` (or swapping `from`/`to`) reverses it cleanly.
-/// Never touches `personal` memories.
-pub fn reanchor(c: &mut Connection, id: i64, from: &str, to: &str) -> Result<Value> {
-    let from = anchor(from).context("`--from` must be a valid anchor of 1 to 300 characters")?;
-    let to = anchor(to).context("`--to` must be a valid anchor of 1 to 300 characters")?;
-    anyhow::ensure!(
-        from != to,
-        "`--from` and `--to` are the same anchor ({from})"
-    );
-
-    let tx = c.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
-    let (source, _) = live_memory_source(&tx, id, true)?;
-    tx.execute_batch(ANCHORS)?;
-    tx.execute_batch(ANCHOR_HISTORY)?;
-
-    let had_from: bool = tx.query_row(
-        "SELECT EXISTS(SELECT 1 FROM memory_anchors WHERE source_id=?1 AND anchor=?2)",
-        params![source, &from],
-        |r| r.get(0),
-    )?;
-    anyhow::ensure!(had_from, "memory {id} does not have anchor {from:?}");
-
-    let had_new: bool = tx.query_row(
-        "SELECT EXISTS(SELECT 1 FROM memory_anchors WHERE source_id=?1 AND anchor=?2)",
-        params![source, &to],
-        |r| r.get(0),
-    )?;
-    tx.execute(
-        "DELETE FROM memory_anchors WHERE source_id=?1 AND anchor=?2",
-        params![source, &from],
-    )?;
-    tx.execute(
-        "INSERT OR IGNORE INTO memory_anchors(source_id, anchor) VALUES(?1, ?2)",
-        params![source, &to],
-    )?;
-    tx.execute(
-        "INSERT INTO memory_anchor_history(source_id, old_anchor, new_anchor, had_new, changed_at)
-         VALUES(?1, ?2, ?3, ?4, date('now'))",
-        params![source, &from, &to, i64::from(had_new)],
-    )?;
-    tx.execute(
-        "UPDATE sources SET revision=revision+1 WHERE id=?1",
-        [source],
-    )?;
-    tx.commit()?;
-
-    let anchors = anchors_for_ids(c, &[id])?.remove(&id).unwrap_or_default();
-    Ok(json!({
-        "action": "reanchor",
-        "id": id,
-        "from": from,
-        "to": to,
-        "anchors": anchors,
-        "reversible_by": format!("footnote memory-clean --undo-reanchor {id}"),
-    }))
-}
-
-/// Undo the most recent `reanchor` on a live public memory, restoring its exact previous anchor set (#86).
-/// Never touches `personal` memories.
-pub fn undo_reanchor(c: &mut Connection, id: i64) -> Result<Value> {
-    let tx = c.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
-    let (source, _) = live_memory_source(&tx, id, true)?;
-    if !has_table(&tx, "memory_anchor_history")? {
-        bail!("memory {id} has no re-anchor change to undo");
-    }
-    let last: Option<(i64, String, String, i64)> = tx
-        .query_row(
-            "SELECT id, old_anchor, new_anchor, had_new
-             FROM memory_anchor_history
-             WHERE source_id=?1
-             ORDER BY id DESC LIMIT 1",
-            [source],
-            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
-        )
-        .optional()?;
-    let Some((hist_id, old_anchor, new_anchor, had_new)) = last else {
-        bail!("memory {id} has no re-anchor change to undo");
-    };
-    tx.execute_batch(ANCHORS)?;
-    if had_new == 0 {
-        tx.execute(
-            "DELETE FROM memory_anchors WHERE source_id=?1 AND anchor=?2",
-            params![source, &new_anchor],
-        )?;
-    }
-    tx.execute(
-        "INSERT OR IGNORE INTO memory_anchors(source_id, anchor) VALUES(?1, ?2)",
-        params![source, &old_anchor],
-    )?;
-    tx.execute("DELETE FROM memory_anchor_history WHERE id=?1", [hist_id])?;
-    tx.execute(
-        "UPDATE sources SET revision=revision+1 WHERE id=?1",
-        [source],
-    )?;
-    tx.commit()?;
-
-    let anchors = anchors_for_ids(c, &[id])?.remove(&id).unwrap_or_default();
-    Ok(json!({
-        "action": "undo_reanchor",
-        "id": id,
-        "restored_anchor": old_anchor,
-        "removed_anchor": if had_new == 0 { json!(new_anchor) } else { Value::Null },
-        "anchors": anchors,
-    }))
-}
-
-/// Safely replace a live public memory with updated text (and optional explicit code anchors),
-/// inheriting its kind, scope, and tags and marking the old memory `superseded` (#86).
-/// Reversible via `restore(c, old_id)`. Never touches `personal` memories.
-pub fn supersede_memory(
-    c: &mut Connection,
-    old_id: i64,
-    new_text: &str,
-    new_anchors: Option<&[String]>,
-    models: &[PathBuf],
-) -> Result<Value> {
-    let trimmed = new_text.trim();
-    anyhow::ensure!(
-        !trimmed.is_empty() && trimmed.chars().count() <= MAX_TEXT,
-        "replacement text must be 1 to {MAX_TEXT} characters"
-    );
-    // The checks, the reads and the save run in one transaction, so the memory cannot change between them.
-    let tx = c.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
-    let (source, _) = live_memory_source(&tx, old_id, true)?;
-    let (kind, scope, old_text): (String, String, String) = tx.query_row(
-        &format!(
-            "SELECT m.kind, {MEMORY_SCOPE}, ch.text
-             FROM memories m JOIN chunks ch ON ch.source_id=m.source_id
-             WHERE m.source_id=?1 AND ch.id=?2"
-        ),
-        params![source, old_id],
-        |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
-    )?;
-    let tags = tags_of(&tx, old_id)?;
-    let today = crate::dates::current_utc_date();
-    anyhow::ensure!(
-        trimmed != old_text.trim(),
-        "replacement text is identical to memory {old_id}; use `--reanchor` to update anchors without changing text"
-    );
-    let mut item = json!({
-        "text": trimmed,
-        "kind": kind,
-        "scope": scope,
-        "observed_at": today,
-        "tags": tags,
-        "supersedes": old_id,
-    });
-    if let Some(code) = new_anchors {
-        item["code"] = json!(code);
-    }
-    // The replacement goes through the same checks and write as any `remember` item.
-    ensure_memory_db(&tx)?;
-    ensure_write_tables(&tx)?;
-    let mut batch = SaveBatch::new(&tx, "cli");
-    let parsed = parse_remember_item(&tx, &item, "cli", None)?;
-    batch.save(&tx, parsed)?;
-    tx.commit()?;
-    let report = post_commit_enrich(c, batch, models);
-    let created = report["stored"]
-        .as_array()
-        .and_then(|arr| arr.first())
-        .context("replacement memory already exists as a live duplicate; nothing superseded")?;
-    Ok(json!({
-        "action": "supersede",
-        "superseded": old_id,
-        "created": created["id"],
-        "scope": created["scope"],
-        "kind": created["kind"],
-        "tags": created["tags"],
-        "code": created.get("code").cloned().unwrap_or_else(|| json!([])),
-        "reversible_by": format!("footnote memory-restore {old_id}"),
-    }))
-}
-
-/// Safely soft-archive a live public memory (`status='deleted'`, never physically deleted) (#86).
-/// Reversible via `restore(c, id)`. Never touches `personal` memories.
-pub fn archive_memory(c: &mut Connection, id: i64) -> Result<Value> {
-    let tx = c.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
-    let (source, _) = live_memory_source(&tx, id, true)?;
-    let (kind, scope): (String, String) = tx.query_row(
-        &format!("SELECT kind, {MEMORY_SCOPE} FROM memories m WHERE source_id=?1"),
-        [source],
-        |r| Ok((r.get(0)?, r.get(1)?)),
-    )?;
-    retire(&tx, source, "deleted")?;
-    tx.commit()?;
-    let _ = lexical::sync(c);
-    Ok(json!({
-        "action": "archive",
-        "archived": id,
-        "kind": kind,
-        "scope": scope,
-        "reversible_by": format!("footnote memory-restore {id}"),
-    }))
-}
+mod mutate;
+pub use mutate::{archive_memory, reanchor, supersede_memory, undo_reanchor};
 
 #[cfg(test)]
 mod tests;

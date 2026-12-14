@@ -2,6 +2,7 @@
 //! code as it was before the change; the new paths must return exactly what these return.
 
 use super::*;
+use crate::params;
 use crate::test_alloc::count_allocs;
 
 // ---- Reference (pre-#436) implementations -------------------------------------------------------
@@ -641,7 +642,7 @@ fn disk_text_lends_cached_text_without_cloning_it() {
     let ctx = RepoAnchorContext::load(dir.path(), None).unwrap();
     // First call reads and caches; later calls must not copy the 64 KB file.
     assert!(ctx.disk_text("src/a.rs", |t| {
-        t.is_some_and(|t| contains_identifier_token(t, "needle"))
+        t.is_some_and(|t| has_ascii_word(t, "needle"))
     }));
     let (hit, allocs) = count_allocs(|| {
         (0..100)

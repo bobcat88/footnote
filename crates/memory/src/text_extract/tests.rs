@@ -1,8 +1,11 @@
 //! Parity and cost tests for the #436 text-extraction changes. Expected values in `GOLDEN` were
 //! recorded from the code before the change; the `reference_*` helpers are that code.
 
+use super::commands::*;
+use super::errors::*;
 use super::*;
 use crate::test_alloc::count_allocs;
+use crate::{MAX_AUTO_ANCHORS, anchor};
 
 fn strip_calls() -> u32 {
     STRIP_URL_CALLS.with(std::cell::Cell::get)
@@ -396,4 +399,84 @@ fn text_extraction_allocation_report() {
     assert!(anchors.iter().any(|a| a == "src/lib.rs"));
     // Far below one allocation per word or per line: the word loop no longer allocates.
     assert!(exit_allocs < 50, "{exit_allocs}");
+}
+
+// ---- Shell and text surfaces share one table ---------------------------------------------------
+
+fn text_sigs(text: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    extract_text_command_exit_signatures(text, &mut out);
+    out
+}
+
+#[test]
+fn shell_and_text_surfaces_differ_only_where_the_table_says() {
+    // Same table, same spelling for a listed subcommand.
+    assert_eq!(
+        normalize_command_tool("cargo test -p x").as_deref(),
+        Some("cargo_test")
+    );
+    assert_eq!(
+        text_sigs("cargo test failed, exit code 101"),
+        ["err:cmd:cargo_test:exit101"]
+    );
+    assert_eq!(
+        normalize_command_tool("git cherry-pick abc").as_deref(),
+        Some("git_cherry_pick")
+    );
+    assert_eq!(
+        text_sigs("git cherry-pick failed, exit code 1"),
+        ["err:cmd:git_cherry_pick:exit1"]
+    );
+
+    // Shell skips leading flags; text reads only the next word.
+    assert_eq!(
+        normalize_command_tool("cargo +nightly fmt").as_deref(),
+        Some("cargo_fmt")
+    );
+    assert_eq!(
+        text_sigs("cargo +nightly fmt failed, exit code 1"),
+        ["err:cmd:cargo:exit1"]
+    );
+
+    // `go`, `gh` and `uv` need a subcommand in prose, not on a command line.
+    for tool in ["go", "gh", "uv"] {
+        assert_eq!(normalize_command_tool(tool).as_deref(), Some(tool));
+        assert!(
+            text_sigs(&format!("{tool} is great, exit code 2")).is_empty(),
+            "{tool}"
+        );
+    }
+
+    // Tool sets: `webpack` is text-only, `make` and `curl` are shell-only. `python -m pytest` is one
+    // `pytest` command on the shell surface; the text surface sees two words, `python` and `pytest`.
+    assert_eq!(normalize_command_tool("webpack --mode production"), None);
+    assert_eq!(
+        text_sigs("webpack failed, exit code 1"),
+        ["err:cmd:webpack:exit1"]
+    );
+    assert_eq!(normalize_command_tool("make all").as_deref(), Some("make"));
+    assert!(text_sigs("make all failed, exit code 2").is_empty());
+    assert_eq!(
+        normalize_command_tool("python -m pytest").as_deref(),
+        Some("pytest")
+    );
+    assert_eq!(
+        normalize_command_tool("g++ -O2 a.cpp").as_deref(),
+        Some("gpppp")
+    );
+    assert_eq!(
+        text_sigs("python -m pytest failed, exit code 1"),
+        ["err:cmd:python:exit1", "err:cmd:pytest:exit1"]
+    );
+
+    // `run <script>` reports the script on both surfaces.
+    assert_eq!(
+        normalize_command_tool("npm run build-prod").as_deref(),
+        Some("npm_build_prod")
+    );
+    assert_eq!(
+        text_sigs("npm run lint failed, exit code 1"),
+        ["err:cmd:npm_lint:exit1"]
+    );
 }
