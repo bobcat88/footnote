@@ -290,178 +290,200 @@ fn scriptless_touch(
     None
 }
 
+/// Counts a read of watch `i`: the caller gets a `Seen::Read`, and a later scriptless command in the slice may count
+/// as its run.
+fn mark_read(i: usize, read_in_slice: &mut [bool], out: &mut Vec<(usize, Seen)>) {
+    read_in_slice[i] = true;
+    out.push((i, Seen::Read));
+}
+
+/// What one shell command does to the watched skills, the same in every session format: each `SKILL.md` it reads is
+/// recorded at once, and the run it starts is returned for the caller to settle with the command's result. That run
+/// is the first watched skill whose script it runs (`touches` stops there) or, only when the command touches no
+/// watched skill at all, the read scriptless skill it names, with an empty script.
+#[must_use]
+fn classify_command(
+    cmd: &str,
+    watches: &[Watch],
+    keys: &[Key],
+    read_in_slice: &mut [bool],
+    out: &mut Vec<(usize, Seen)>,
+) -> Option<(usize, String)> {
+    let touched = touches(cmd, keys);
+    if touched.is_empty() {
+        return scriptless_touch(cmd, watches, read_in_slice, keys).map(|i| (i, String::new()));
+    }
+    for t in touched {
+        match t {
+            Touch::Read(i) => mark_read(i, read_in_slice, out),
+            Touch::Script(i, script) => return Some((i, script)),
+        }
+    }
+    None
+}
+
+/// What `scan` carries from one line of the session file to the next.
+struct ScanState {
+    /// Per watch: read before this slice (`Watch::read`) or earlier in it, which a scriptless run needs.
+    read_in_slice: Vec<bool>,
+    /// Claude Code: runs waiting for their `tool_result`, by `tool_use` id.
+    running: HashMap<String, (usize, String)>,
+    /// Antigravity: one slot per tool call in call order, taken oldest first by the `GENERIC` result rows.
+    agy_pending: VecDeque<Option<(usize, String)>>,
+    out: Vec<(usize, Seen)>,
+}
+
+impl ScanState {
+    fn new(watches: &[Watch]) -> Self {
+        Self {
+            read_in_slice: watches.iter().map(|w| w.read).collect(),
+            running: HashMap::new(),
+            agy_pending: VecDeque::new(),
+            out: vec![],
+        }
+    }
+
+    /// A file-read tool call (Claude Code `Read`, Antigravity `read_file` or `view_file`): a read of the watched
+    /// skill whose `SKILL.md` the path is, if any.
+    fn read_path(&mut self, raw_path: &str, keys: &[Key]) {
+        let path = norm(raw_path);
+        if let Some(i) = keys.iter().position(|k| reads_skill(&path, k)) {
+            mark_read(i, &mut self.read_in_slice, &mut self.out);
+        }
+    }
+
+    /// `classify_command` on this scan's reads and output.
+    fn command(&mut self, cmd: &str, watches: &[Watch], keys: &[Key]) -> Option<(usize, String)> {
+        classify_command(cmd, watches, keys, &mut self.read_in_slice, &mut self.out)
+    }
+}
+
+/// A Codex `CommandExecution` row: the command and its exit code are on one line, so its run is recorded at once, or
+/// dropped when the command never reached an exit code. Returns whether the line was one.
+fn scan_codex_line(line: &[u8], watches: &[Watch], keys: &[Key], st: &mut ScanState) -> bool {
+    let Some((cmd, ok)) = codex_command(line) else {
+        return false;
+    };
+    // Classified whatever the exit code: a read counts even when the command never finished.
+    let run = st.command(&cmd, watches, keys);
+    if let (Some((i, script)), Some(ok)) = (run, ok) {
+        st.out.push((i, Seen::Run { ok, script }));
+    }
+    true
+}
+
+/// The first of `names` that is a string in an Antigravity tool call's `args`, unwrapped; empty when none is.
+fn agy_arg(args: &Value, names: [&str; 2]) -> String {
+    names
+        .into_iter()
+        .find_map(|name| unwrap_agy_arg(&args[name]))
+        .unwrap_or_default()
+}
+
+/// What one Antigravity tool call leaves in the result queue: the run its `GENERIC` row will settle, or `None` for a
+/// file read, a command that starts no watched run, or any other tool.
+fn agy_tool_call(
+    tc: &Value,
+    watches: &[Watch],
+    keys: &[Key],
+    st: &mut ScanState,
+) -> Option<(usize, String)> {
+    let args = &tc["args"];
+    match tc["name"].as_str().unwrap_or_default() {
+        "read_file" | "view_file" => {
+            st.read_path(&agy_arg(args, ["Path", "AbsolutePath"]), keys);
+            None
+        }
+        "run_command" | "run_terminal" => {
+            st.command(&agy_arg(args, ["CommandLine", "command"]), watches, keys)
+        }
+        _ => None,
+    }
+}
+
+/// An Antigravity transcript row: a `PLANNER_RESPONSE` queues one slot per tool call, and a `GENERIC` row is the
+/// result of the oldest queued call. Returns whether the line was one of the two.
+fn scan_agy_line(line: &[u8], watches: &[Watch], keys: &[Key], st: &mut ScanState) -> bool {
+    let planner = has(line, b"\"type\":\"PLANNER_RESPONSE\"");
+    let generic = has(line, b"\"type\":\"GENERIC\"");
+    if !planner && !generic {
+        return false;
+    }
+    let Ok(v) = serde_json::from_slice::<Value>(line) else {
+        return false;
+    };
+    if planner && v["type"] == "PLANNER_RESPONSE" {
+        if let Some(calls) = v["tool_calls"].as_array() {
+            for tc in calls {
+                let slot = agy_tool_call(tc, watches, keys, st);
+                st.agy_pending.push_back(slot);
+            }
+        }
+        true
+    } else if generic && v["type"] == "GENERIC" {
+        if let Some(Some((i, script))) = st.agy_pending.pop_front()
+            && let Some(ok) = v["content"].as_str().and_then(agy_run_status)
+        {
+            st.out.push((i, Seen::Run { ok, script }));
+        }
+        true
+    } else {
+        false
+    }
+}
+
+/// A Claude Code message row: a `tool_use` part records a read or holds a run under its id, and the `tool_result`
+/// part with that id settles it.
+fn scan_claude_line(line: &[u8], watches: &[Watch], keys: &[Key], st: &mut ScanState) {
+    if !has(line, b"\"tool_use\"") && !has(line, b"\"tool_result\"") {
+        return;
+    }
+    let Ok(v) = serde_json::from_slice::<Value>(line) else {
+        return;
+    };
+    let Some(parts) = v["message"]["content"].as_array() else {
+        return;
+    };
+    for p in parts {
+        match p["type"].as_str() {
+            Some("tool_use") => {
+                let input = &p["input"];
+                if p["name"] == "Read" {
+                    st.read_path(input["file_path"].as_str().unwrap_or_default(), keys);
+                } else if let Some(cmd) = input["command"].as_str() {
+                    // Classified even without an id: a shell read needs none.
+                    let run = st.command(cmd, watches, keys);
+                    if let (Some(run), Some(id)) = (run, p["id"].as_str()) {
+                        st.running.insert(id.to_string(), run);
+                    }
+                }
+            }
+            Some("tool_result") => {
+                let id = p["tool_use_id"].as_str();
+                if let Some((i, script)) = id.and_then(|id| st.running.remove(id)) {
+                    let ok = !failed(p);
+                    st.out.push((i, Seen::Run { ok, script }));
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
 /// Reads and script runs of the watched skills in a slice of a session file (Claude Code JSONL, Codex rollout, or
 /// Antigravity ACP `transcript.jsonl`), as `(watch index, what)`. Only tool names, the read path, the command and the
 /// result's error flag or exit code are looked at; nothing is kept.
 pub fn scan(chunk: &[u8], watches: &[Watch]) -> Vec<(usize, Seen)> {
     let keys: Vec<Key> = watches.iter().map(keys).collect();
-    let mut read_in_slice: Vec<bool> = watches.iter().map(|w| w.read).collect();
-    let mut out = vec![];
-    let mut running: HashMap<String, (usize, String)> = HashMap::new();
-    let mut agy_pending: VecDeque<Option<(usize, String)>> = VecDeque::new();
+    let mut st = ScanState::new(watches);
     for line in chunk.split(|&b| b == b'\n') {
-        if let Some((cmd, ok)) = codex_command(line) {
-            let mut matched_touch = false;
-            for t in touches(&cmd, &keys) {
-                matched_touch = true;
-                match (t, ok) {
-                    (Touch::Read(i), _) => {
-                        read_in_slice[i] = true;
-                        out.push((i, Seen::Read));
-                    }
-                    (Touch::Script(i, script), Some(ok)) => {
-                        out.push((i, Seen::Run { ok, script }));
-                    }
-                    (Touch::Script(..), None) => {}
-                }
-            }
-            if !matched_touch
-                && let (Some(i), Some(ok)) =
-                    (scriptless_touch(&cmd, watches, &read_in_slice, &keys), ok)
-            {
-                out.push((
-                    i,
-                    Seen::Run {
-                        ok,
-                        script: String::new(),
-                    },
-                ));
-            }
-            continue;
-        }
-        if has(line, b"\"type\":\"PLANNER_RESPONSE\"")
-            && let Ok(v) = serde_json::from_slice::<Value>(line)
-            && v["type"] == "PLANNER_RESPONSE"
+        if !scan_codex_line(line, watches, &keys, &mut st)
+            && !scan_agy_line(line, watches, &keys, &mut st)
         {
-            if let Some(calls) = v["tool_calls"].as_array() {
-                for tc in calls {
-                    let name = tc["name"].as_str().unwrap_or_default();
-                    let args = &tc["args"];
-                    if matches!(name, "read_file" | "view_file") {
-                        let raw_path = args["Path"]
-                            .as_str()
-                            .and_then(|_| unwrap_agy_arg(&args["Path"]))
-                            .or_else(|| {
-                                args["AbsolutePath"]
-                                    .as_str()
-                                    .and_then(|_| unwrap_agy_arg(&args["AbsolutePath"]))
-                            })
-                            .unwrap_or_default();
-                        let path = norm(&raw_path);
-                        if let Some(i) = keys.iter().position(|k| reads_skill(&path, k)) {
-                            read_in_slice[i] = true;
-                            out.push((i, Seen::Read));
-                        }
-                        agy_pending.push_back(None);
-                    } else if matches!(name, "run_command" | "run_terminal") {
-                        let cmd = args["CommandLine"]
-                            .as_str()
-                            .and_then(|_| unwrap_agy_arg(&args["CommandLine"]))
-                            .or_else(|| unwrap_agy_arg(&args["command"]))
-                            .unwrap_or_default();
-                        let mut slot = None;
-                        let mut matched_touch = false;
-                        for t in touches(&cmd, &keys) {
-                            matched_touch = true;
-                            match t {
-                                Touch::Read(i) => {
-                                    read_in_slice[i] = true;
-                                    out.push((i, Seen::Read));
-                                }
-                                Touch::Script(i, script) => {
-                                    slot = Some((i, script));
-                                    break;
-                                }
-                            }
-                        }
-                        if !matched_touch
-                            && slot.is_none()
-                            && let Some(i) = scriptless_touch(&cmd, watches, &read_in_slice, &keys)
-                        {
-                            slot = Some((i, String::new()));
-                        }
-                        agy_pending.push_back(slot);
-                    } else {
-                        agy_pending.push_back(None);
-                    }
-                }
-            }
-            continue;
-        }
-        if has(line, b"\"type\":\"GENERIC\"")
-            && let Ok(v) = serde_json::from_slice::<Value>(line)
-            && v["type"] == "GENERIC"
-        {
-            if let Some(Some((i, script))) = agy_pending.pop_front()
-                && let Some(ok) = v["content"].as_str().and_then(agy_run_status)
-            {
-                out.push((i, Seen::Run { ok, script }));
-            }
-            continue;
-        }
-        if !has(line, b"\"tool_use\"") && !has(line, b"\"tool_result\"") {
-            continue;
-        }
-        let Ok(v) = serde_json::from_slice::<Value>(line) else {
-            continue;
-        };
-        let Some(parts) = v["message"]["content"].as_array() else {
-            continue;
-        };
-        for p in parts {
-            match p["type"].as_str() {
-                Some("tool_use") => {
-                    let input = &p["input"];
-                    if p["name"] == "Read" {
-                        let path = norm(input["file_path"].as_str().unwrap_or_default());
-                        if let Some(i) = keys.iter().position(|k| reads_skill(&path, k)) {
-                            read_in_slice[i] = true;
-                            out.push((i, Seen::Read));
-                        }
-                    } else if let Some(cmd) = input["command"].as_str() {
-                        let mut matched_touch = false;
-                        for t in touches(cmd, &keys) {
-                            matched_touch = true;
-                            match t {
-                                Touch::Read(i) => {
-                                    read_in_slice[i] = true;
-                                    out.push((i, Seen::Read));
-                                }
-                                Touch::Script(i, script) => {
-                                    if let Some(id) = p["id"].as_str() {
-                                        running.insert(id.to_string(), (i, script));
-                                    }
-                                }
-                            }
-                        }
-                        if !matched_touch
-                            && let (Some(i), Some(id)) = (
-                                scriptless_touch(cmd, watches, &read_in_slice, &keys),
-                                p["id"].as_str(),
-                            )
-                        {
-                            running.insert(id.to_string(), (i, String::new()));
-                        }
-                    }
-                }
-                Some("tool_result") => {
-                    if let Some((i, script)) =
-                        p["tool_use_id"].as_str().and_then(|id| running.remove(id))
-                    {
-                        out.push((
-                            i,
-                            Seen::Run {
-                                ok: !failed(p),
-                                script,
-                            },
-                        ));
-                    }
-                }
-                _ => {}
-            }
+            scan_claude_line(line, watches, &keys, &mut st);
         }
     }
-    out
+    st.out
 }
 
 /// Appends one event row, dropping the older half of the log past `MAX_LOG`. Best effort.
@@ -812,5 +834,47 @@ mod tests {
                 (1, run(false, "")),
             ]
         );
+    }
+
+    #[test]
+    fn an_antigravity_command_holds_only_the_first_watched_script_it_runs() {
+        let w = [watch("/s/alpha"), watch("/s/beta")];
+        let chunk = [
+            line(json!({
+                "type": "PLANNER_RESPONSE",
+                "model": "gemini-4-neon",
+                "tool_calls": [
+                    // Two watched scripts: only the first watch's is held, in one slot.
+                    {"name": "run_command", "args": {"CommandLine": "\"node alpha/scripts/a.mjs && node beta/scripts/b.mjs\""}},
+                    // A read of one skill, then a script of the next: the read counts at once, the script is held.
+                    {"name": "run_command", "args": {"CommandLine": "\"cat /s/alpha/SKILL.md; node beta/scripts/c.mjs\""}}
+                ]
+            })),
+            line(json!({"type": "GENERIC", "content": "Command exited with code 1\nboom"})),
+            line(json!({"type": "GENERIC", "content": "Command exited with code 0"})),
+        ]
+        .concat();
+        assert_eq!(
+            scan(chunk.as_bytes(), &w),
+            vec![
+                (0, Seen::Read),
+                (0, run(false, "a.mjs")),
+                (1, run(true, "c.mjs")),
+            ]
+        );
+    }
+
+    #[test]
+    fn a_shell_read_of_a_scriptless_skill_is_not_also_its_run() {
+        let t = tempfile::tempdir().unwrap();
+        let dir = t.path().join("alpha");
+        fs::create_dir_all(&dir).unwrap();
+        let w = [watch(dir.to_str().unwrap())];
+        let chunk = [
+            tool_use("a", "Bash", json!({"command": "cat ./alpha/SKILL.md"})),
+            tool_result("a", false, "ok"),
+        ]
+        .concat();
+        assert_eq!(scan(chunk.as_bytes(), &w), vec![(0, Seen::Read)]);
     }
 }
