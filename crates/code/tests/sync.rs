@@ -1242,3 +1242,107 @@ fn polling_updating_does_not_make_try_sync_skip() {
         stop.store(true, std::sync::atomic::Ordering::Relaxed);
     });
 }
+
+// ---------------------------------------------------------------------------------------------------------------------
+// #245: `index_fast` patches a warm parser graph instead of rebuilding it.
+
+/// `index_fast` on `p`, which must patch the parser graph (never rebuild it), and leave it equal to a cold parser build.
+fn fast_and_check(p: &Project, what: &str) -> Value {
+    let (out, _) = footnote_code::index_fast(&p.root, &p.db).unwrap();
+    assert_eq!(out["indexer"], "tree-sitter (synced)", "{what}: {out}");
+    assert_eq!(out["origin"], "resolved", "{what}: {out}");
+    assert_parity(p, what);
+    out
+}
+
+/// Each change of the seven-change protocol: the patched graph answers like a cold build, including when a file changes an
+/// exported symbol, is deleted, or is renamed (moved).
+#[test]
+fn index_fast_patches_a_parser_graph_like_a_cold_build() {
+    type Change = fn(&Fixture, &Path);
+    let changes: [(&str, Change); 6] = [
+        ("body edit", |f, root| {
+            edit(root, f.app, f.add_call.0, f.add_call.1);
+        }),
+        ("exported signature", |f, root| {
+            for (file, from, to) in f.signature {
+                edit(root, file, from, to);
+            }
+        }),
+        ("rename across files", |f, root| {
+            for file in [f.lib, f.app] {
+                let path = root.join(file);
+                let text = std::fs::read_to_string(&path).unwrap();
+                std::fs::write(&path, text.replace("helper", "helper2")).unwrap();
+            }
+        }),
+        ("delete", |f, root| {
+            std::fs::remove_file(root.join(f.lib)).unwrap();
+        }),
+        ("add", |f, root| write_all(root, &[f.new_file])),
+        ("move", |f, root| {
+            let (from, to, rewrites) = f.moved;
+            std::fs::create_dir_all(root.join(to).parent().unwrap()).unwrap();
+            std::fs::rename(root.join(from), root.join(to)).unwrap();
+            write_all(root, &rewrites);
+        }),
+    ];
+    each(|f, lang| {
+        for (name, change) in &changes {
+            let p = project(f.files);
+            change(f, &p.root);
+            let what = format!("{lang}: {name}");
+            fast_and_check(&p, &what);
+            // The answers a reader sees agree with the cold build too, not only the rows.
+            let cold = p.fresh.clone();
+            for symbol in ["helper", "helper2", "spare", "extra", "main_entry"] {
+                assert_eq!(
+                    callers(&p.db, symbol),
+                    callers(&cold, symbol),
+                    "{what}: callers of {symbol}"
+                );
+                let (a, b) = (
+                    footnote_code::lookup(&p.db, symbol, 20).unwrap(),
+                    footnote_code::lookup(&cold, symbol, 20).unwrap(),
+                );
+                assert_eq!(a["symbols"], b["symbols"], "{what}: lookup {symbol}");
+            }
+        }
+    });
+}
+
+/// Nothing changed: `index_fast` reads and rewrites nothing (the graph file keeps its content and timestamp).
+#[test]
+fn index_fast_leaves_an_unchanged_parser_graph_alone() {
+    each(|f, lang| {
+        let p = project(f.files);
+        let (before, stamp) = (
+            dump(&p.db),
+            std::fs::metadata(&p.db).unwrap().modified().unwrap(),
+        );
+        let out = fast_and_check(&p, lang);
+        assert_eq!(dump(&p.db), before, "{lang}");
+        assert_eq!(
+            std::fs::metadata(&p.db).unwrap().modified().unwrap(),
+            stamp,
+            "{lang}: the graph was rewritten"
+        );
+        assert!(out["symbols"].as_u64().unwrap() >= 3, "{lang}: {out}");
+    });
+}
+
+/// Parser facts of another release cannot be patched inline: the full build runs, and the graph is still right.
+#[test]
+fn index_fast_rebuilds_when_the_facts_are_gone() {
+    let p = project(PY.files);
+    edit(&p.root, PY.app, PY.add_call.0, PY.add_call.1);
+    for suffix in ["", "-wal", "-shm"] {
+        let mut f = footnote_code::sync::facts_path(&p.db).into_os_string();
+        f.push(suffix);
+        let _ = std::fs::remove_file(f);
+    }
+    let (out, _) = footnote_code::index_fast(&p.root, &p.db).unwrap();
+    assert_eq!(out["indexer"], "tree-sitter", "{out}");
+    assert_parity(&p, "facts gone");
+    assert_eq!(callers(&p.db, "spare"), vec!["main_entry"]);
+}

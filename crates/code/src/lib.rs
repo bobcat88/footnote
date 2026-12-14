@@ -696,22 +696,29 @@ pub fn index_fast(root: &Path, db: &Path) -> Result<(Value, bool)> {
     let _lock = sync::lock(db)?;
     let snap = sync::Snapshot::take(root);
     let probe = precise_probe(root, &snap.all);
-    if probe.is_ok()
-        && db.is_file()
+    // A warm graph is patched, not rebuilt (#245): a compiler graph while its indexer is still there, a parser graph always
+    // (its files with a stored fact are not read again). `NEEDS_FULL` (facts of another release, too many files to read
+    // inline, too many changes to patch a compiler graph) falls through to the full build below.
+    if db.is_file()
         && let Some(warm) = sync::warm_summary(db)
         && warm.tracked
-        && warm.origin == "compiler"
+        && (warm.origin == "resolved" || (warm.origin == "compiler" && probe.is_ok()))
         && let Ok(sync_res) = sync::sync_patch_locked(root, db)
         && sync_res["sync"] != sync::NEEDS_FULL
         && let Some(after) = sync::warm_summary(db)
-        && after.origin == "compiler"
+        && after.origin == warm.origin
     {
-        let need_precise = after.reparsed > 0 || sync_res["changed"].as_u64().unwrap_or(0) > 0;
-        let out = json!({
+        let compiler = after.origin == "compiler";
+        let need_precise = if compiler {
+            after.reparsed > 0 || sync_res["changed"].as_u64().unwrap_or(0) > 0
+        } else {
+            probe.is_ok()
+        };
+        let mut out = json!({
             "root": root,
             "db": db,
-            "indexer": "compiler (synced)",
-            "origin": "compiler",
+            "indexer": if compiler { "compiler (synced)" } else { "tree-sitter (synced)" },
+            "origin": after.origin,
             "also_parsed": 0,
             "files": after.files,
             "symbols": after.symbols,
@@ -719,7 +726,13 @@ pub fn index_fast(root: &Path, db: &Path) -> Result<(Value, bool)> {
             "precise_upgrade": if need_precise { "background" } else { "up_to_date" },
             "total_ms": started.elapsed().as_millis(),
         });
-        let mut out = out;
+        if !compiler && let Err(hint) = &probe {
+            // As the full build answers: no compiler indexer, so the answer says what would make the graph precise.
+            if let Some(o) = out.as_object_mut() {
+                o.remove("precise_upgrade");
+            }
+            out["upgrade"] = json!(hint);
+        }
         // From the graph, not the sync: "nothing changed" and "stamps refreshed" read no file, yet the cut still holds.
         if let Some(why) = &after.truncated {
             out["truncated"] = json!(sync::truncated_note(why));
