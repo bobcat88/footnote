@@ -1,6 +1,40 @@
 //! Deterministic local detector for secrets and personal data in non-personal writes.
 
-use super::has_ascii_word;
+use super::{has_ascii_word, is_word_byte};
+
+// Boundary rules, one per kind of scan:
+// - Keywords and labels (`authorization`, `account`, `cvv`, `ssn`, an IBAN's first letter): the byte
+//   before must not be an ASCII letter or digit (`keyword_left_ok`). `_` and `-` still count as
+//   separators, so `HTTP_AUTHORIZATION`, `my_account` and `user_ssn` match while `xaccount` does not.
+// - Credential prefixes (`ghp_`, `AKIA`, `sk-`, ...): the byte before must not be an identifier byte
+//   (`is_word_byte`, which also rejects `_`), so a prefix inside a longer name is not a key.
+// - Whole phrases (`has_ascii_word`): identifier boundaries on both sides.
+
+/// Left boundary of a keyword or label match starting at `start`.
+fn keyword_left_ok(bytes: &[u8], start: usize) -> bool {
+    start == 0 || !bytes[start - 1].is_ascii_alphanumeric()
+}
+
+/// Every `(start, end)` byte span of `keyword` in `lower` that passes `keyword_left_ok` and, when
+/// `whole_word` is set, does not run on into a letter or digit. Overlapping occurrences are visited.
+/// `keyword` must start with an ASCII character, so each resume point is a character boundary.
+fn keyword_spans<'a>(
+    lower: &'a str,
+    keyword: &'a str,
+    whole_word: bool,
+) -> impl Iterator<Item = (usize, usize)> + 'a {
+    let bytes = lower.as_bytes();
+    let mut from = 0;
+    std::iter::from_fn(move || {
+        let start = from + lower.get(from..)?.find(keyword)?;
+        from = start + 1;
+        Some((start, start + keyword.len()))
+    })
+    .filter(move |&(start, end)| {
+        keyword_left_ok(bytes, start)
+            && (!whole_word || end >= bytes.len() || !bytes[end].is_ascii_alphanumeric())
+    })
+}
 
 /// Credential prefixes, in the order of the match indices used by `secret_prefix_matches`.
 const SECRET_PREFIXES: [&str; 10] = [
@@ -84,13 +118,12 @@ fn secret_prefix_matches(pattern: usize, rest: &str) -> bool {
 /// Single pass over `text` for a credential prefix at a left word boundary with a valid tail.
 fn secret_prefix_scan(text: &str) -> bool {
     let b = text.as_bytes();
-    let is_word = |c: u8| c.is_ascii_alphanumeric() || c == b'_';
     // Overlapping search: a prefix rejected at one position must not hide one starting inside it.
     secret_prefix_automaton()
         .find_overlapping_iter(text)
         .any(|m| {
             let i = m.start();
-            (i == 0 || !is_word(b[i - 1]))
+            (i == 0 || !is_word_byte(b[i - 1]))
                 && secret_prefix_matches(m.pattern().as_usize(), &text[i..])
         })
 }
@@ -102,38 +135,40 @@ fn contains_private_key_or_token(text: &str) -> bool {
     if secret_prefix_scan(text) {
         return true;
     }
-    let lower = text.to_ascii_lowercase();
-    if let Some(mut pos) = lower.find("authorization") {
-        loop {
-            let rest = lower[pos + "authorization".len()..].trim_start();
-            if let Some(after_colon) = rest.strip_prefix(':') {
-                let after_ws = after_colon.trim_start();
-                for scheme in ["bearer", "basic"] {
-                    if let Some(after_scheme) = after_ws.strip_prefix(scheme)
-                        && after_scheme.starts_with(char::is_whitespace)
-                    {
-                        let tok = after_scheme.trim_start();
-                        let len = tok
-                            .bytes()
-                            .take_while(|c| {
-                                c.is_ascii_alphanumeric()
-                                    || matches!(*c, b'.' | b'_' | b'~' | b'+' | b'/' | b'=' | b'-')
-                            })
-                            .count();
-                        if len >= 8 {
-                            return true;
-                        }
-                    }
-                }
-            }
-            let next_start = pos + 1;
-            match lower[next_start..].find("authorization") {
-                Some(rel) => pos = next_start + rel,
-                None => break,
-            }
-        }
-    }
-    // Embedded URL credentials: scheme://user:pass@host
+    contains_authorization_secret(&text.to_ascii_lowercase())
+        || contains_url_credentials(text)
+        || contains_key_value_secret(text)
+        || contains_vendor_token(text)
+}
+
+/// `Authorization: Bearer|Basic <token>` with a token of 8+ credential bytes. `lower` is lowercased.
+fn contains_authorization_secret(lower: &str) -> bool {
+    keyword_spans(lower, "authorization", false).any(|(_, end)| {
+        let Some(after_colon) = lower[end..].trim_start().strip_prefix(':') else {
+            return false;
+        };
+        let after_ws = after_colon.trim_start();
+        ["bearer", "basic"].iter().any(|scheme| {
+            after_ws
+                .strip_prefix(scheme)
+                .filter(|after_scheme| after_scheme.starts_with(char::is_whitespace))
+                .is_some_and(|after_scheme| {
+                    after_scheme
+                        .trim_start()
+                        .bytes()
+                        .take_while(|c| {
+                            c.is_ascii_alphanumeric()
+                                || matches!(*c, b'.' | b'_' | b'~' | b'+' | b'/' | b'=' | b'-')
+                        })
+                        .count()
+                        >= 8
+                })
+        })
+    })
+}
+
+/// Embedded URL credentials: `scheme://user:pass@host`.
+fn contains_url_credentials(text: &str) -> bool {
     let mut search = 0;
     while let Some(rel) = text[search..].find("://") {
         let idx = search + rel;
@@ -164,7 +199,7 @@ fn contains_private_key_or_token(text: &str) -> bool {
         }
         search = idx + 3;
     }
-    contains_key_value_secret(text) || contains_vendor_token(text)
+    false
 }
 
 /// Vendor credential prefixes the generic scan does not know, with the minimum tail length and the
@@ -190,8 +225,7 @@ fn contains_vendor_token(text: &str) -> bool {
     let b = text.as_bytes();
     VENDOR_PREFIXES.iter().any(|&(prefix, min_tail, extra)| {
         text.match_indices(prefix).any(|(i, _)| {
-            let left_ok = i == 0 || !(b[i - 1].is_ascii_alphanumeric() || b[i - 1] == b'_');
-            left_ok
+            (i == 0 || !is_word_byte(b[i - 1]))
                 && b[i + prefix.len()..]
                     .iter()
                     .take_while(|c| c.is_ascii_alphanumeric() || extra.contains(c))
@@ -310,8 +344,7 @@ fn contains_iban(text: &str) -> bool {
     let b = text.as_bytes();
     let mut i = 0;
     while i + 15 <= b.len() {
-        let prev_ok = i == 0 || !b[i - 1].is_ascii_alphanumeric();
-        if prev_ok
+        if keyword_left_ok(b, i)
             && b[i].is_ascii_alphabetic()
             && b[i + 1].is_ascii_alphabetic()
             && b[i + 2].is_ascii_digit()
@@ -419,31 +452,25 @@ fn contains_bank_account_or_statement(text: &str) -> bool {
         }
     }
     for label in ["account", "acct", "routing", "bsb", "bic", "swift"] {
-        let mut from = 0;
-        while let Some(rel) = lower[from..].find(label) {
-            let start = from + rel;
-            let left_ok = start == 0 || !lower.as_bytes()[start - 1].is_ascii_alphanumeric();
-            if left_ok {
-                let mut rest = lower[start + label.len()..].trim_start();
-                for suffix in ["number", "no.", "no", "#", "id"] {
-                    if let Some(after) = rest.strip_prefix(suffix) {
-                        rest = after.trim_start();
-                        break;
-                    }
-                }
-                if let Some(after_sep) = rest.strip_prefix(':').or_else(|| rest.strip_prefix('=')) {
-                    let val = after_sep.trim_start();
-                    let digits: usize = val
-                        .bytes()
-                        .take_while(|c| c.is_ascii_digit() || *c == b' ' || *c == b'-')
-                        .filter(|c| c.is_ascii_digit())
-                        .count();
-                    if digits >= 6 {
-                        return true;
-                    }
+        for (_, end) in keyword_spans(&lower, label, false) {
+            let mut rest = lower[end..].trim_start();
+            for suffix in ["number", "no.", "no", "#", "id"] {
+                if let Some(after) = rest.strip_prefix(suffix) {
+                    rest = after.trim_start();
+                    break;
                 }
             }
-            from = start + 1;
+            if let Some(after_sep) = rest.strip_prefix(':').or_else(|| rest.strip_prefix('=')) {
+                let val = after_sep.trim_start();
+                let digits: usize = val
+                    .bytes()
+                    .take_while(|c| c.is_ascii_digit() || *c == b' ' || *c == b'-')
+                    .filter(|c| c.is_ascii_digit())
+                    .count();
+                if digits >= 6 {
+                    return true;
+                }
+            }
         }
     }
     false
@@ -501,13 +528,9 @@ fn contains_payment_card(text: &str) -> bool {
     .any(|w| has_ascii_word(&lower, w));
     if has_card_ctx {
         for cv in ["cvv", "cvc"] {
-            let mut from = 0;
-            while let Some(rel) = lower[from..].find(cv) {
-                let start = from + rel;
-                let left_ok = start == 0 || !lower.as_bytes()[start - 1].is_ascii_alphanumeric();
-                let after = &lower[start + cv.len()..];
-                if left_ok && after.starts_with(|c: char| c == ':' || c == '=' || c.is_whitespace())
-                {
+            for (_, end) in keyword_spans(&lower, cv, false) {
+                let after = &lower[end..];
+                if after.starts_with(|c: char| c == ':' || c == '=' || c.is_whitespace()) {
                     let val = after
                         .trim_start_matches(|c: char| c == ':' || c == '=' || c.is_whitespace());
                     let d = val.bytes().take_while(|c| c.is_ascii_digit()).count();
@@ -515,7 +538,6 @@ fn contains_payment_card(text: &str) -> bool {
                         return true;
                     }
                 }
-                from = start + 1;
             }
         }
     }
@@ -595,20 +617,12 @@ fn contains_ssn_or_tax_id(text: &str) -> bool {
         "siret",
         "siren",
     ] {
-        let mut from = 0;
-        while let Some(rel) = lower[from..].find(marker) {
-            let start = from + rel;
-            let end = start + marker.len();
-            let left_ok = start == 0 || !lower.as_bytes()[start - 1].is_ascii_alphanumeric();
-            let right_ok = end >= lower.len() || !lower.as_bytes()[end].is_ascii_alphanumeric();
-            if left_ok && right_ok {
-                let tail: String = lower[end..].chars().take(28).collect();
-                let digits = tail.bytes().filter(|c| c.is_ascii_digit()).count();
-                if digits >= 5 {
-                    return true;
-                }
+        for (_, end) in keyword_spans(&lower, marker, true) {
+            let tail: String = lower[end..].chars().take(28).collect();
+            let digits = tail.bytes().filter(|c| c.is_ascii_digit()).count();
+            if digits >= 5 {
+                return true;
             }
-            from = start + 1;
         }
     }
     false
@@ -1003,5 +1017,66 @@ mod credential_shapes {
         ] {
             assert!(!hit(text), "{text}");
         }
+    }
+}
+
+#[cfg(test)]
+mod keyword_boundaries {
+    //! Every keyword detector applies the same left boundary: a letter or digit before the keyword
+    //! hides it (`xaccount`), while `_`, `-`, spaces and punctuation do not (`my_account`).
+
+    use super::*;
+
+    /// A detector and a sample text with the keyword written as `{}`.
+    type Case = (fn(&str) -> bool, &'static str);
+
+    const SAMPLES: [Case; 5] = [
+        (contains_private_key_or_token, "{}: Bearer abcdefgh12345678"),
+        (contains_iban, "{}GB82WEST12345698765432"),
+        (contains_payment_card, "visa card {}: 123"),
+        (contains_ssn_or_tax_id, "{}ssn 123456789"),
+        (contains_bank_account_or_statement, "{}account: 12345678"),
+    ];
+
+    /// Keyword prefixes that sit next to the label: the first is a plain boundary, the rest embed it.
+    const KEYWORDS: [[&str; 3]; 5] = [
+        ["Authorization", "HTTP_Authorization", "xAuthorization"],
+        ["", "id_", "id"],
+        ["cvv", "my_cvv", "xcvv"],
+        ["", "user_", "x"],
+        ["", "my_", "x"],
+    ];
+
+    #[test]
+    fn letters_and_digits_before_a_keyword_hide_it_but_separators_do_not() {
+        for (i, (detect, template)) in SAMPLES.iter().enumerate() {
+            let [plain, separated, embedded] = KEYWORDS[i];
+            let sample = |kw: &str| template.replace("{}", kw);
+            assert!(
+                detect(&sample(plain)),
+                "plain form must be flagged: {}",
+                sample(plain)
+            );
+            assert!(
+                detect(&sample(separated)),
+                "separator before the keyword must still be flagged: {}",
+                sample(separated)
+            );
+            assert!(
+                !detect(&sample(embedded)),
+                "keyword glued to a letter must not be flagged: {}",
+                sample(embedded)
+            );
+        }
+    }
+
+    #[test]
+    fn keyword_spans_visit_overlaps_and_honor_both_boundaries() {
+        let spans = |t: &str, whole: bool| keyword_spans(t, "aa", whole).collect::<Vec<_>>();
+        assert_eq!(spans("aaa", false), [(0, 2)]);
+        assert_eq!(spans("a aa", false), [(2, 4)]);
+        assert_eq!(spans("_aa-", true), [(1, 3)]);
+        assert!(spans("aab", true).is_empty());
+        assert!(spans("baa", false).is_empty());
     }
 }

@@ -192,20 +192,30 @@ pub(crate) fn attach_possible_supersedes(
     Ok(())
 }
 
-pub(crate) fn has_ascii_word(lower: &str, word: &str) -> bool {
-    let bytes = lower.as_bytes();
-    let w = word.as_bytes();
-    let is_word = |b: u8| b.is_ascii_alphanumeric() || b == b'_';
+/// An identifier byte: ASCII letter, digit or `_`. The word-boundary test shared by every scanner.
+pub(crate) fn is_word_byte(b: u8) -> bool {
+    b.is_ascii_alphanumeric() || b == b'_'
+}
+
+/// Whether `word` occurs in `text` bounded on both sides by non-identifier bytes (or the text edge).
+/// The one word-boundary scan for sweep, text extraction and the sensitive-content detector; an empty
+/// `word` never matches. Pass lowercased text for a case-insensitive match.
+pub(crate) fn has_ascii_word(text: &str, word: &str) -> bool {
+    if word.is_empty() {
+        return false;
+    }
+    let bytes = text.as_bytes();
     let mut from = 0;
-    while let Some(pos) = lower[from..].find(word) {
+    while let Some(pos) = text[from..].find(word) {
         let start = from + pos;
-        let end = start + w.len();
-        let left_ok = start == 0 || !is_word(bytes[start - 1]);
-        let right_ok = end == bytes.len() || !is_word(bytes[end]);
+        let end = start + word.len();
+        let left_ok = start == 0 || !is_word_byte(bytes[start - 1]);
+        let right_ok = end == bytes.len() || !is_word_byte(bytes[end]);
         if left_ok && right_ok {
             return true;
         }
-        from = start + 1;
+        // Resume one character on, so overlapping candidates are still seen.
+        from = start + word.chars().next().map_or(1, char::len_utf8);
     }
     false
 }
