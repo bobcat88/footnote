@@ -4,7 +4,7 @@ use super::pool::{Encoded, check_identity, encode};
 use super::quant::quantize_into;
 use super::{
     BATCH, MAX_MODELS, chunk_signature, chunk_text, chunk_vector_signature, helper_hash, identity,
-    old_chunk_signature, read_snapshot, record_signature, record_text,
+    old_chunk_signature, read_snapshot, record_signature, record_text, stored_helper,
 };
 use crate::manifest::ModelManifest;
 use crate::store::{IN_BATCH_SIZE, in_placeholders, write_tx};
@@ -303,8 +303,108 @@ pub(super) fn invalidate_needs_rebuild_clean(db_path: &str, identity: &str) {
     NEEDS_REBUILD_CLEAN.retain(|k| !(k.0 == db_path && k.2 == identity));
 }
 
+/// Whether `manifest` names a runtime this build supports and a valid dimension, and lists a hash for every model file, each
+/// present and non-empty in `model`. Reads file metadata only: nothing is hashed and no weights are loaded.
+fn model_files_ready(model: &Path, manifest: &str) -> bool {
+    let Ok(parsed) = ModelManifest::parse(manifest) else {
+        return false;
+    };
+    let runtime = parsed.runtime.as_str();
+    if runtime == "llama.cpp" {
+        if cfg!(not(feature = "llama")) {
+            return false;
+        }
+    } else if runtime != "onnx" {
+        return false;
+    }
+    if parsed.dimension_in_range().is_none() {
+        return false;
+    }
+    for name in crate::encoder::files(runtime) {
+        if parsed.file_hash(name).unwrap_or("").is_empty() {
+            return false;
+        }
+        let Ok(meta) = std::fs::metadata(model.join(name)) else {
+            return false;
+        };
+        if !meta.is_file() || meta.len() == 0 {
+            return false;
+        }
+    }
+    true
+}
+
+/// Whether the vectors stored for `identity` are exactly the live corpus: one per indexed chunk and per record, each under its
+/// current signature, none of an unknown kind or for a row that is gone. Read-only; strict about the signature form (see `needs_rebuild`).
+fn embeddings_match_corpus(c: &Connection, identity: &str) -> Result<bool> {
+    let mut have_chunks: HashMap<i64, String> = HashMap::new();
+    let mut have_records: HashMap<i64, String> = HashMap::new();
+    {
+        let mut s = c.prepare("SELECT kind,id,signature FROM embeddings WHERE model=?1")?;
+        let mut rows = s.query([identity])?;
+        while let Some(r) = rows.next()? {
+            let kind: String = r.get(0)?;
+            let id: i64 = r.get(1)?;
+            let sig: String = r.get(2)?;
+            match kind.as_str() {
+                "chunk" => {
+                    have_chunks.insert(id, sig);
+                }
+                "record" => {
+                    have_records.insert(id, sig);
+                }
+                _ => return Ok(false),
+            }
+        }
+    }
+
+    let mut live_chunks = 0usize;
+    {
+        let mut s = c.prepare(
+            "SELECT c.id,c.heading,c.text FROM chunks c JOIN sources s ON s.id=c.source_id WHERE s.status='indexed'",
+        )?;
+        let mut rows = s.query([])?;
+        while let Some(r) = rows.next()? {
+            let id: i64 = r.get(0)?;
+            let heading: String = r.get(1)?;
+            let text: String = r.get(2)?;
+            let sig = chunk_vector_signature(&heading, &text);
+            if have_chunks.get(&id) != Some(&sig) {
+                return Ok(false);
+            }
+            live_chunks += 1;
+        }
+    }
+    if have_chunks.len() != live_chunks {
+        return Ok(false);
+    }
+
+    let mut live_records = 0usize;
+    {
+        let mut s = c.prepare("SELECT id,payload_sha256,revision FROM records")?;
+        let mut rows = s.query([])?;
+        while let Some(r) = rows.next()? {
+            let id: i64 = r.get(0)?;
+            let sha: String = r.get(1)?;
+            let rev: i64 = r.get(2)?;
+            let sig = record_signature(&sha, rev);
+            if have_records.get(&id) != Some(&sig) {
+                return Ok(false);
+            }
+            live_records += 1;
+        }
+    }
+    Ok(have_records.len() == live_records)
+}
+
 /// Fast read-only check whether `rebuild` would do any work (embedding, migration, removal, or model verification).
 /// Inspects `manifest.json` and artifact metadata without hashing/loading model weights, and queries SQLite with zero write locks.
+///
+/// Chunk signatures are compared in the current form only (`chunk_vector_signature`). A vector still stored under the form used
+/// before 17 Nov 2026 (`old_chunk_signature`) therefore reports `true`: `rebuild` has to move its signature to the current form
+/// (`plan_model`'s `sig_updates`), which is work even though nothing is re-embedded. `cache::verify` accepts both forms
+/// (`chunk_signature_matches`) for the opposite reason: it decides whether a search may use a stored vector, and a database
+/// not yet rebuilt since the change must stay searchable. Do not share one comparison between the two.
 pub fn needs_rebuild(c: &Connection, models: &[PathBuf]) -> Result<bool> {
     if models.is_empty() || models.len() > MAX_MODELS {
         bail!("give 1 to {MAX_MODELS} --model directories");
@@ -319,42 +419,10 @@ pub fn needs_rebuild(c: &Connection, models: &[PathBuf]) -> Result<bool> {
             Ok(pair) => pair,
             Err(_) => return Ok(true),
         };
-        let parsed = match ModelManifest::parse(&manifest) {
-            Ok(v) => v,
-            Err(_) => return Ok(true),
-        };
-        let runtime = parsed.runtime.as_str();
-        if runtime == "llama.cpp" {
-            if cfg!(not(feature = "llama")) {
-                return Ok(true);
-            }
-        } else if runtime != "onnx" {
+        if !model_files_ready(model, &manifest) {
             return Ok(true);
         }
-        if parsed.dimension_in_range().is_none() {
-            return Ok(true);
-        }
-        for name in crate::encoder::files(runtime) {
-            let expected_hash = parsed.file_hash(name).unwrap_or("");
-            if expected_hash.is_empty() {
-                return Ok(true);
-            }
-            let Ok(meta) = std::fs::metadata(model.join(name)) else {
-                return Ok(true);
-            };
-            if !meta.is_file() || meta.len() == 0 {
-                return Ok(true);
-            }
-        }
-
-        let stored: Option<String> = c
-            .query_row(
-                "SELECT helper_sha256 FROM embedding_models WHERE identity=?1",
-                [&identity],
-                |r| r.get(0),
-            )
-            .optional()?;
-        if stored.as_deref() != Some(helper.as_str()) {
+        if stored_helper(c, &identity)?.as_deref() != Some(helper.as_str()) {
             return Ok(true);
         }
 
@@ -390,64 +458,7 @@ pub fn needs_rebuild(c: &Connection, models: &[PathBuf]) -> Result<bool> {
             continue;
         }
 
-        let mut have_chunks: HashMap<i64, String> = HashMap::new();
-        let mut have_records: HashMap<i64, String> = HashMap::new();
-        {
-            let mut s = c.prepare("SELECT kind,id,signature FROM embeddings WHERE model=?1")?;
-            let mut rows = s.query([&identity])?;
-            while let Some(r) = rows.next()? {
-                let kind: String = r.get(0)?;
-                let id: i64 = r.get(1)?;
-                let sig: String = r.get(2)?;
-                match kind.as_str() {
-                    "chunk" => {
-                        have_chunks.insert(id, sig);
-                    }
-                    "record" => {
-                        have_records.insert(id, sig);
-                    }
-                    _ => return Ok(true),
-                }
-            }
-        }
-
-        let mut live_chunks = 0usize;
-        {
-            let mut s = c.prepare(
-                "SELECT c.id,c.heading,c.text FROM chunks c JOIN sources s ON s.id=c.source_id WHERE s.status='indexed'",
-            )?;
-            let mut rows = s.query([])?;
-            while let Some(r) = rows.next()? {
-                let id: i64 = r.get(0)?;
-                let heading: String = r.get(1)?;
-                let text: String = r.get(2)?;
-                let sig = chunk_vector_signature(&heading, &text);
-                if have_chunks.get(&id) != Some(&sig) {
-                    return Ok(true);
-                }
-                live_chunks += 1;
-            }
-        }
-        if have_chunks.len() != live_chunks {
-            return Ok(true);
-        }
-
-        let mut live_records = 0usize;
-        {
-            let mut s = c.prepare("SELECT id,payload_sha256,revision FROM records")?;
-            let mut rows = s.query([])?;
-            while let Some(r) = rows.next()? {
-                let id: i64 = r.get(0)?;
-                let sha: String = r.get(1)?;
-                let rev: i64 = r.get(2)?;
-                let sig = record_signature(&sha, rev);
-                if have_records.get(&id) != Some(&sig) {
-                    return Ok(true);
-                }
-                live_records += 1;
-            }
-        }
-        if have_records.len() != live_records {
+        if !embeddings_match_corpus(c, &identity)? {
             return Ok(true);
         }
         record_needs_rebuild_clean(c, db_path, &identity);
@@ -809,14 +820,7 @@ fn plan_model(
     let dim = ModelManifest::parse(&manifest)?
         .dimension_in_range()
         .context("manifest lists no valid dimension")?;
-    let stored: Option<String> = c
-        .query_row(
-            "SELECT helper_sha256 FROM embedding_models WHERE identity=?1",
-            [&identity],
-            |r| r.get(0),
-        )
-        .optional()?;
-    let need_model_reset = stored.as_deref() != Some(helper);
+    let need_model_reset = stored_helper(c, &identity)?.as_deref() != Some(helper);
     // Kind as in `Matrix::keys`: 0 = chunk, 1 = record.
     let mut have: HashMap<(u8, i64), Arc<str>> = HashMap::new();
     // Map text signature -> donor chunk id without reading every vector blob into RAM up front (#208).

@@ -10,7 +10,7 @@ use self::quant::quantize;
 use self::rebuild::NEEDS_REBUILD_CLEAN;
 use crate::manifest::ModelManifest;
 use anyhow::Result;
-use rusqlite::Connection;
+use rusqlite::{Connection, OptionalExtension};
 use serde_json::Value;
 use std::path::Path;
 mod cache;
@@ -75,6 +75,18 @@ pub fn identity(model: &Path) -> Result<(String, String)> {
 const RECIPE: &str = "d69ec768e02c6700472d7d8fed979fa67f576b276f939eee792a9d392ecfcccb";
 fn helper_hash() -> Result<String> {
     Ok(RECIPE.to_string())
+}
+
+/// The recipe hash stored with `identity`'s vectors (`embedding_models.helper_sha256`), or `None` when this database has no row
+/// for the model. The caller decides what an absent row means: a rebuild is due (`needs_rebuild`), the model is reset
+/// (`plan_model`), or the search is refused (`check_recipes`).
+fn stored_helper(c: &Connection, identity: &str) -> Result<Option<String>> {
+    Ok(c.query_row(
+        "SELECT helper_sha256 FROM embedding_models WHERE identity=?1",
+        [identity],
+        |r| r.get(0),
+    )
+    .optional()?)
 }
 
 /// Drop every loaded encoder, resident vector matrix, open lexical index and remembered query vector (a resident daemon left
@@ -295,6 +307,19 @@ mod resident_tests {
         let _ = unload();
         assert_eq!(unload(), 0);
         assert_eq!(unload(), 0);
+    }
+
+    /// #488: no row is `None`, a row is its hash, and a database without the table is an error, never `None`.
+    #[test]
+    fn stored_helper_is_none_without_a_row_and_an_error_without_the_table() {
+        let c = Connection::open_in_memory().unwrap();
+        assert!(stored_helper(&c, "m").is_err(), "no embedding_models table");
+        c.execute_batch(MIGRATION).unwrap();
+        assert_eq!(stored_helper(&c, "m").unwrap(), None);
+        c.execute("INSERT INTO embedding_models VALUES('m','{}','h',384)", [])
+            .unwrap();
+        assert_eq!(stored_helper(&c, "m").unwrap().as_deref(), Some("h"));
+        assert_eq!(stored_helper(&c, "other").unwrap(), None, "per identity");
     }
 }
 
