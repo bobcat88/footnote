@@ -8,7 +8,7 @@ use super::pool::query_vectors;
 use super::quant::dot_i8;
 use super::{
     ALPHA, MAX_MODELS, POOL, SHORTLIST, chunk_signature_matches, chunk_text, helper_hash, identity,
-    read_snapshot, record_signature, scan_limit,
+    read_snapshot, record_signature, scan_limit, stored_helper,
 };
 use crate::store::{IN_BATCH_SIZE, in_placeholders};
 use anyhow::{Context, Result, bail};
@@ -134,12 +134,10 @@ pub fn search_resolved(
 fn check_recipes(c: &Connection, recipes: &[ResolvedModel]) -> Result<()> {
     let helper = helper_hash()?;
     for (_, identity, _) in recipes {
-        let stored: String = c
-            .query_row(
-                "SELECT helper_sha256 FROM embedding_models WHERE identity=?1",
-                [identity],
-                |r| r.get(0),
-            )
+        let stored = stored_helper(c, identity)
+            .and_then(|stored| {
+                stored.ok_or_else(|| anyhow::Error::from(rusqlite::Error::QueryReturnedNoRows))
+            })
             .context("model not indexed; run rebuild-embeddings explicitly")?;
         if stored != helper {
             bail!("embedding recipe changed; run rebuild-embeddings");
@@ -966,5 +964,34 @@ mod tests {
             assert_eq!(warm, cold, "{rows}: warm and cold decisions agree");
         }
         assert_eq!(warm_vector_count(&c, "other").unwrap(), None, "per model");
+    }
+
+    #[test]
+    fn check_recipes_reports_missing_stale_and_current_rows() {
+        let c = Connection::open_in_memory().unwrap();
+        c.execute_batch(crate::semantic::MIGRATION).unwrap();
+        let recipes = vec![(PathBuf::from("m"), "m".to_string(), "{}".to_string())];
+        let missing = check_recipes(&c, &recipes).unwrap_err();
+        assert_eq!(
+            format!("{missing:#}"),
+            "model not indexed; run rebuild-embeddings explicitly: Query returned no rows"
+        );
+        c.execute(
+            "INSERT INTO embedding_models VALUES('m','{}','stale',384)",
+            [],
+        )
+        .unwrap();
+        let stale = check_recipes(&c, &recipes).unwrap_err();
+        assert_eq!(
+            format!("{stale:#}"),
+            "embedding recipe changed; run rebuild-embeddings"
+        );
+        let current = helper_hash().unwrap();
+        c.execute(
+            "UPDATE embedding_models SET helper_sha256=?1 WHERE identity='m'",
+            [&current],
+        )
+        .unwrap();
+        check_recipes(&c, &recipes).unwrap();
     }
 }
