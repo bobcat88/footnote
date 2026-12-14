@@ -3,10 +3,9 @@
 //! the same file, through the file's imports (a project module or an outside package), or to a name defined once in the
 //! project. An ambiguous call gets no link: precision over recall. Links made here are graded `resolved`, not `compiler`.
 //! The output has the same shape as a SCIP index, so the graph, lookups and the map need nothing new.
-use crate::scip::{
-    DEFINITION, Document, GUESS, MACRO_ARG, Occurrence, PROPAGATED_LITERAL, Symbol, TEST,
-    Unresolved,
-};
+use crate::scip::Document;
+#[cfg(test)]
+use crate::scip::{DEFINITION, TEST};
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
 use std::path::Path;
@@ -15,6 +14,8 @@ use tree_sitter::{Language, Node, Parser, Query, QueryCursor, Tree};
 
 mod c;
 pub(crate) mod cobol;
+mod link;
+mod resolve;
 
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
 enum Lang {
@@ -344,17 +345,16 @@ pub(crate) fn index_with(
     all: Vec<String>,
     cache: &mut dyn FactsCache,
 ) -> anyhow::Result<Parsed> {
-    let (docs, resolved, rules, seen, truncated) =
-        parse(root, project, all, cache, MAX_FILES, MAX_TOTAL_BYTES)?;
+    let built = parse(root, project, all, cache, MAX_FILES, MAX_TOTAL_BYTES)?;
     // Measurement hook: FOOTNOTE_CODE_RULES=<file> writes every link with its rule (file, line, name, target file, rule).
     if let Some(out) = std::env::var_os("FOOTNOTE_CODE_RULES") {
-        let _ = std::fs::write(out, rules.join("\n"));
+        let _ = std::fs::write(out, built.rules.join("\n"));
     }
     Ok(Parsed {
-        docs,
-        resolved,
-        seen,
-        truncated,
+        docs: built.docs,
+        resolved: built.resolved,
+        seen: built.seen,
+        truncated: built.truncated,
     })
 }
 
@@ -447,7 +447,53 @@ fn macro_fingerprint(macros: &HashMap<String, bool>) -> String {
     v.join(",")
 }
 
-#[allow(clippy::type_complexity)]
+/// What the load stage read: the files under the caps with their stamps, and the project-wide facts found beside them.
+struct Loaded {
+    files: Vec<(String, Lang, Vec<u8>)>,
+    seen: Vec<Seen>,
+    tsconfigs: TsConfigMap,
+    /// Rust workspace crates by the name code uses (`footnote_core`) -> their folder (`crates/core/`).
+    crates: HashMap<String, String>,
+    /// JavaScript and TypeScript files by their path without extension.
+    js_stems: HashSet<String>,
+    truncated: Option<&'static str>,
+}
+
+/// What the extract stage read from the files, merged in file order: definitions and calls with file indexes, and the
+/// per-file tables (imports, re-exports, fields, supertypes) indexed by file.
+struct Extracted {
+    defs: Vec<Def>,
+    calls: Vec<Call>,
+    imports: Vec<HashMap<String, String>>, // file -> bound name -> module
+    top_imports: Vec<HashSet<String>>,
+    conflicting: Vec<HashSet<String>>,
+    /// file -> its `export ... from` statements, and the names bound by `import * as ns` (a namespace, not a class).
+    reexports: Vec<Vec<ReExport>>,
+    namespaces: Vec<HashSet<String>>,
+    /// Python, per file: the names its imports bind (with the name each takes from its module) and its `__all__` (#411).
+    py_imports: Vec<Vec<PyImport>>,
+    py_all: Vec<PyAll>,
+    /// Per-class fields, (file, class, field) -> declarations/assignments: one step of a receiver chain (`self.store.save()`).
+    raw_fields: FieldMap,
+    /// Every field name declared or assigned on (file, class), including untyped ones, so it hides an inherited method.
+    field_names: HashSet<(usize, String, String)>,
+    /// Inheritance: (file, class) -> the types a class or interface extends or implements.
+    supers: HashMap<(usize, String), Vec<String>>,
+    /// Rust trait relations as written: (file, an `impl`'s type or a trait, the trait it implements or the supertrait) (#406).
+    rust_links: Vec<(usize, String, String)>,
+}
+
+/// A finished parser build, before `index_with` hands it on: `rules` is every link with the rule that made it.
+struct Built {
+    docs: Vec<Document>,
+    resolved: usize,
+    rules: Vec<String>,
+    seen: Vec<Seen>,
+    truncated: Option<&'static str>,
+}
+
+/// The build, in stages: `load` the files, `extract` each file's facts (cached or parsed), index them into tables and
+/// resolvers (`resolve.rs`), and link every call over them (`link.rs`).
 fn parse(
     root: &Path,
     project: &str,
@@ -455,41 +501,37 @@ fn parse(
     cache: &mut dyn FactsCache,
     max_files: usize,
     max_bytes: u64,
-) -> anyhow::Result<(
-    Vec<Document>,
-    usize,
-    Vec<String>,
-    Vec<Seen>,
-    Option<&'static str>,
-)> {
+) -> anyhow::Result<Built> {
     let guesses = std::env::var_os("FOOTNOTE_CODE_GUESSES").is_some_and(|v| v == "1");
+    let loaded = load(root, all, max_files, max_bytes);
+    let facts = extract_all(&loaded.files, &loaded.seen, cache);
+    let tables = resolve::Tables::new(&loaded, &facts);
+    let resolver = resolve::Resolver::new(&tables, &facts.rust_links);
+    let linked = link::link_calls(project, &resolver, &facts.calls, guesses);
+    Ok(Built {
+        docs: linked.docs,
+        resolved: linked.resolved,
+        rules: linked.rules,
+        seen: loaded.seen,
+        truncated: loaded.truncated,
+    })
+}
+
+/// Read the source files among `all`, in order, until a cap ends the walk, and the project-wide facts beside them.
+fn load(root: &Path, all: Vec<String>, max_files: usize, max_bytes: u64) -> Loaded {
     let mut files: Vec<(String, Lang, Vec<u8>)> = Vec::new();
     let mut seen: Vec<Seen> = Vec::new();
     let tsconfigs = load_tsconfigs(root, &all);
     let canon_root = std::fs::canonicalize(root).ok();
     let mut clean_dirs = HashSet::new();
     let mut bad_dirs = HashSet::new();
-    // Rust workspace crates by the name code uses (`footnote_core`) -> their folder (`crates/core/`).
-    let crates: HashMap<String, String> = all
-        .iter()
-        .filter(|p| p.ends_with("Cargo.toml"))
-        .filter_map(|p| {
-            let bytes = safe_read_repo_bytes(
-                root,
-                canon_root.as_deref(),
-                p,
-                MAX_FILE,
-                &mut clean_dirs,
-                &mut bad_dirs,
-            )?;
-            let text = String::from_utf8(bytes).ok()?;
-            let name = text.split("[package]").nth(1)?.lines().find_map(|l| {
-                let (k, v) = l.split_once('=')?;
-                (k.trim() == "name").then(|| v.trim().trim_matches('"').replace('-', "_"))
-            })?;
-            Some((name, p.trim_end_matches("Cargo.toml").to_string()))
-        })
-        .collect();
+    let crates = workspace_crates(
+        root,
+        canon_root.as_deref(),
+        &all,
+        &mut clean_dirs,
+        &mut bad_dirs,
+    );
     let mut js_stems: HashSet<String> = HashSet::new();
     let cpp_dirs = c::cpp_dirs(all.iter());
     let mut truncated = None;
@@ -535,29 +577,49 @@ fn parse(
             files.push((rel, l, b));
         }
     }
-    let mut defs: Vec<Def> = Vec::new();
-    let mut calls: Vec<Call> = Vec::new();
-    let mut imports: Vec<HashMap<String, String>> = vec![HashMap::new(); files.len()]; // file -> bound name -> module
-    let mut top_imports: Vec<HashSet<String>> = vec![HashSet::new(); files.len()];
-    let mut conflicting: Vec<HashSet<String>> = vec![HashSet::new(); files.len()];
-    // file -> its `export ... from` statements, and the names bound by `import * as ns` (a namespace, not a class).
-    let mut reexports: Vec<Vec<ReExport>> = (0..files.len()).map(|_| Vec::new()).collect();
-    let mut namespaces: Vec<HashSet<String>> = vec![HashSet::new(); files.len()];
-    // Python, per file: the names its imports bind (with the name each takes from its module) and its `__all__` (#411).
-    let mut py_imports: Vec<Vec<PyImport>> = (0..files.len()).map(|_| Vec::new()).collect();
-    let mut py_all: Vec<PyAll> = vec![PyAll::Absent; files.len()];
-    // Per-class fields, (file, class, field) -> declarations/assignments: one step of a receiver chain (`self.store.save()`).
-    let mut raw_fields: HashMap<(usize, String, String), Vec<FieldSpec>> = HashMap::new();
-    // Every field name declared or assigned on (file, class), including untyped ones, so it hides an inherited method.
-    let mut field_names: HashSet<(usize, String, String)> = HashSet::new();
-    // Inheritance: (file, class) -> the types a class or interface extends or implements.
-    let mut supers: HashMap<(usize, String), Vec<String>> = HashMap::new();
-    // Rust trait relations as written: (file, an `impl`'s type or a trait, the trait it implements or the supertrait) (#406).
-    let mut rust_links: Vec<(usize, String, String)> = Vec::new();
+    Loaded {
+        files,
+        seen,
+        tsconfigs,
+        crates,
+        js_stems,
+        truncated,
+    }
+}
+
+/// The Rust workspace crates among `all`, by the name code uses (`footnote_core`) -> their folder (`crates/core/`).
+fn workspace_crates(
+    root: &Path,
+    canon_root: Option<&Path>,
+    all: &[String],
+    clean_dirs: &mut HashSet<String>,
+    bad_dirs: &mut HashSet<String>,
+) -> HashMap<String, String> {
+    all.iter()
+        .filter(|p| p.ends_with("Cargo.toml"))
+        .filter_map(|p| {
+            let bytes = safe_read_repo_bytes(root, canon_root, p, MAX_FILE, clean_dirs, bad_dirs)?;
+            let text = String::from_utf8(bytes).ok()?;
+            let name = text.split("[package]").nth(1)?.lines().find_map(|l| {
+                let (k, v) = l.split_once('=')?;
+                (k.trim() == "name").then(|| v.trim().trim_matches('"').replace('-', "_"))
+            })?;
+            Some((name, p.trim_end_matches("Cargo.toml").to_string()))
+        })
+        .collect()
+}
+
+/// The facts of every file: read from the cache where the file's content and the project's closure macros are unchanged,
+/// parsed otherwise.
+fn extract_all(
+    files: &[(String, Lang, Vec<u8>)],
+    seen: &[Seen],
+    cache: &mut dyn FactsCache,
+) -> Extracted {
     let rust_fields = Query::new(&tree_sitter_rust::LANGUAGE.into(), RUST_FIELDS).ok();
     // Rust macros defined in the project that turn `m!(name, |..| body)` into a function (#413), name -> is a test wrapper.
     let shas: Vec<&str> = seen.iter().map(|f| f.sha.as_str()).collect();
-    let closure_macros = project_closure_macros(&files, &shas, &mut Parser::new(), cache);
+    let closure_macros = project_closure_macros(files, &shas, &mut Parser::new(), cache);
     let macro_fp = macro_fingerprint(&closure_macros);
     let fps: Vec<&str> = files
         .iter()
@@ -577,7 +639,7 @@ fn parse(
         .collect();
     let missing: Vec<usize> = (0..files.len()).filter(|&i| cached[i].is_none()).collect();
     let extracted = extract_files(
-        &files,
+        files,
         &missing,
         rust_fields.as_ref(),
         &closure_macros,
@@ -587,1243 +649,71 @@ fn parse(
         cache.put_facts(&files[i].0, shas[i], fps[i], &f);
         cached[i] = Some(f);
     }
-    let mut c_fp_types: HashSet<String> = HashSet::new();
-    let mut c_members: Vec<(usize, c::Member)> = Vec::new();
-    // Merged in file order, so ids and links do not depend on how many threads parsed.
-    for (i, facts) in cached.into_iter().enumerate() {
-        let Some(facts) = facts else { continue };
-        for mut d in facts.defs {
-            d.file = i;
-            defs.push(d);
-        }
-        for mut c in facts.calls {
-            c.file = i;
-            calls.push(c);
-        }
-        imports[i] = facts.imports;
-        top_imports[i] = facts.top_imports;
-        conflicting[i] = facts.conflicting;
-        reexports[i] = facts.reexports;
-        namespaces[i] = facts.namespaces;
-        py_imports[i] = facts.py_imports;
-        py_all[i] = facts.py_all;
-        for (class, field, specs) in facts.raw_fields {
-            raw_fields.insert((i, class, field), specs);
-        }
-        for (class, field) in facts.field_names {
-            field_names.insert((i, class, field));
-        }
-        for (class, list) in facts.supers {
-            supers.insert((i, class), list);
-        }
-        rust_links.extend(facts.rust_links.into_iter().map(|(a, b)| (i, a, b)));
-        c_fp_types.extend(facts.fp_types);
-        c_members.extend(facts.members.into_iter().map(|m| (i, m)));
-    }
-    // C members typed by a function pointer typedef (`lua_Alloc frealloc;`) are definitions: what `g->frealloc(..)` calls.
-    for (i, m) in c_members {
-        if c_fp_types.contains(&m.ty) {
-            let mut d = m.def;
-            d.file = i;
-            defs.push(d);
-        }
-    }
+    Extracted::merge(cached)
+}
 
-    // Which modules are the project's own: relative paths, `crate`/`self`/`super`, or a name some project path carries.
-    let stems: HashSet<String> = files
-        .iter()
-        .flat_map(|(p, ..)| {
-            p.split('/')
-                .map(|s| s.split('.').next().unwrap_or(s).replace('-', "_"))
-                .collect::<Vec<_>>()
-        })
-        .collect();
-    // Java packages the project holds, as every tail of a source folder: `org/acme/store` for `src/main/java/org/acme/store`.
-    // Its folders are named `java` and `main` too, so a stem match would call `java.util.Set` local.
-    let java_dirs: HashSet<String> = files
-        .iter()
-        .filter(|f| f.1 == Lang::Java)
-        .filter_map(|f| f.0.rsplit_once('/').map(|d| d.0))
-        .flat_map(|d| {
-            d.char_indices()
-                .filter(|&(_, c)| c == '/')
-                .map(|(i, _)| &d[i + 1..])
-                .chain([d])
-        })
-        .map(str::to_string)
-        .collect();
-    let local = |m: &str, file: usize| {
-        if files[file].1 == Lang::Java {
-            // `a.b.C` or `a.b.C.f` (a static import): the package is `a/b` or `a/b/C`'s parent.
-            let path = m.replace('.', "/");
-            return std::iter::successors(Some(path.as_str()), |p| p.rsplit_once('/').map(|x| x.0))
-                .skip(1)
-                .take(2)
-                .any(|d| java_dirs.contains(d));
-        }
-        if matches!(files[file].1, Lang::Ts | Lang::Tsx | Lang::Js)
-            && resolve_js_alias(&tsconfigs, &files[file].0, m, &js_stems).is_some()
-        {
-            return true;
-        }
-        m.starts_with('.')
-            || m.starts_with('/')
-            || ["crate", "self", "super"].contains(&first(m))
-            || stems.contains(&first(m).replace('-', "_"))
-            || crates.contains_key(first(m)) // a workspace crate (`use deep::helper`)
-    };
-    // A class `constructor` is a definition for its calls' caller only: no name, owner or method lookup reaches it (#405).
-    let by_name: HashMap<&str, Vec<usize>> = defs
-        .iter()
-        .enumerate()
-        .filter(|(_, d)| !d.ctor && !d.variant)
-        .fold(HashMap::new(), |mut m, (i, d)| {
-            m.entry(d.name.as_str()).or_default().push(i);
-            m
-        });
-    // Method tables: (type, method) -> its definitions, from every `impl Type` and `trait Type` block.
-    let methods: HashMap<(&str, &str), Vec<usize>> =
-        defs.iter()
-            .enumerate()
-            .fold(HashMap::new(), |mut m, (i, d)| {
-                if let Some(o) = d.owner.as_ref().filter(|_| !d.ctor) {
-                    m.entry((o.as_str(), d.name.as_str())).or_default().push(i);
-                }
-                m
-            });
-    let type_name = |ty: &str, file: usize| -> Option<String> {
-        if files[file].1 == Lang::Rust {
-            if ty.contains("::") {
-                return None;
-            }
-            let h = head(ty);
-            (!h.is_empty()).then_some(h)
-        } else {
-            head_dyn(ty)
-        }
-    };
-    // Rust, per file: the folder of the workspace crate that holds it (the deepest `Cargo.toml` above it).
-    let rust_dir: Vec<Option<&str>> = files
-        .iter()
-        .map(|(p, l, _)| {
-            (*l == Lang::Rust)
-                .then(|| {
-                    crates
-                        .values()
-                        .map(String::as_str)
-                        .filter(|d| p.starts_with(d))
-                        .max_by_key(|d| d.len())
-                })
-                .flatten()
-        })
-        .collect();
-    // The module a `src/` file is: `src/a/mod.rs` and `src/a.rs` are `a`, `lib.rs` and `main.rs` the crate root.
-    let rust_mod = |f: usize| -> Option<Vec<&str>> {
-        let rel = files[f].0.strip_prefix(rust_dir[f]?)?;
-        let rel = rel.strip_prefix("src/")?.strip_suffix(".rs")?;
-        let rel = rel.strip_suffix("/mod").unwrap_or(rel);
-        Some(if matches!(rel, "lib" | "main") {
-            Vec::new()
-        } else {
-            rel.split('/').collect()
-        })
-    };
-    // `use <module>::<name>` in a Rust file, followed to the type it names (#406). The module is a workspace crate
-    // (`grep_regex::..`) or a path inside the file's own (`crate::`, `self::`, `super::`); anything else (`std`, a
-    // dependency) is not ours, so a dependency's type never binds to a project type of the same name. In that crate the
-    // type is the one defined in the named module; when the module only re-exports it, the one of that name in the crate.
-    // Two candidates at either step abstain.
-    let rust_import_type = |name: &str, file: usize, module: &str| -> Option<usize> {
-        let mut segs = module.split("::");
-        let head = segs.next()?;
-        let (dir, mut at) = match head {
-            "crate" => (rust_dir[file]?, Vec::new()),
-            "self" => (rust_dir[file]?, rust_mod(file)?),
-            "super" => {
-                let mut m = rust_mod(file)?;
-                m.pop();
-                (rust_dir[file]?, m)
-            }
-            h => (crates.get(h)?.as_str(), Vec::new()),
+impl Extracted {
+    /// The files' facts in file order, so ids and links do not depend on how many threads parsed.
+    fn merge(cached: Vec<Option<FileFacts>>) -> Self {
+        let n = cached.len();
+        let mut x = Self {
+            defs: Vec::new(),
+            calls: Vec::new(),
+            imports: vec![HashMap::new(); n],
+            top_imports: vec![HashSet::new(); n],
+            conflicting: vec![HashSet::new(); n],
+            reexports: (0..n).map(|_| Vec::new()).collect(),
+            namespaces: vec![HashSet::new(); n],
+            py_imports: (0..n).map(|_| Vec::new()).collect(),
+            py_all: vec![PyAll::Absent; n],
+            raw_fields: HashMap::new(),
+            field_names: HashSet::new(),
+            supers: HashMap::new(),
+            rust_links: Vec::new(),
         };
-        for s in segs {
-            if s == "super" {
-                at.pop();
-            } else {
-                at.push(s);
+        let mut c_fp_types: HashSet<String> = HashSet::new();
+        let mut c_members: Vec<(usize, c::Member)> = Vec::new();
+        for (i, facts) in cached.into_iter().enumerate() {
+            let Some(facts) = facts else { continue };
+            for mut d in facts.defs {
+                d.file = i;
+                x.defs.push(d);
+            }
+            for mut c in facts.calls {
+                c.file = i;
+                x.calls.push(c);
+            }
+            x.imports[i] = facts.imports;
+            x.top_imports[i] = facts.top_imports;
+            x.conflicting[i] = facts.conflicting;
+            x.reexports[i] = facts.reexports;
+            x.namespaces[i] = facts.namespaces;
+            x.py_imports[i] = facts.py_imports;
+            x.py_all[i] = facts.py_all;
+            for (class, field, specs) in facts.raw_fields {
+                x.raw_fields.insert((i, class, field), specs);
+            }
+            for (class, field) in facts.field_names {
+                x.field_names.insert((i, class, field));
+            }
+            for (class, list) in facts.supers {
+                x.supers.insert((i, class), list);
+            }
+            x.rust_links
+                .extend(facts.rust_links.into_iter().map(|(a, b)| (i, a, b)));
+            c_fp_types.extend(facts.fp_types);
+            c_members.extend(facts.members.into_iter().map(|m| (i, m)));
+        }
+        // C members typed by a function pointer typedef (`lua_Alloc frealloc;`) are definitions: what `g->frealloc(..)` calls.
+        for (i, m) in c_members {
+            if c_fp_types.contains(&m.ty) {
+                let mut d = m.def;
+                d.file = i;
+                x.defs.push(d);
             }
         }
-        // `use a::Kind::Variant` and the like name a member of a type, not a type of a module.
-        if at.last().is_some_and(|s| s.starts_with(char::is_uppercase)) {
-            return None;
-        }
-        let relative = matches!(head, "self" | "super");
-        let all: Vec<usize> = by_name
-            .get(name)?
-            .iter()
-            .copied()
-            .filter(|&d| defs[d].kind == "type" && rust_dir[defs[d].file] == Some(dir))
-            .collect();
-        let there: Vec<usize> = all
-            .iter()
-            .copied()
-            .filter(|&d| {
-                rust_mod(defs[d].file).is_some_and(|m| m == at)
-                    // `mod tests { use super::Store; }` sits in the file that defines it.
-                    || (relative && defs[d].file == file)
-            })
-            .collect();
-        match if there.is_empty() { &all } else { &there }[..] {
-            [d] => Some(d),
-            _ => None,
-        }
-    };
-    // The one type definition a Rust type name denotes in `file`: through its `use`, else (`local_ok`) the only one the
-    // file defines (an item hides a glob import), else the only one in the project. A call's qualifier keeps only its last
-    // word (`io::Error::new` is `Error`), so path calls pass `local_ok = false` and keep the project-wide rule.
-    let rtype = |ty: &str, file: usize, local_ok: bool| -> Option<usize> {
-        let name = type_name(ty, file)?;
-        if let Some(m) = imports[file].get(&name) {
-            return (!conflicting[file].contains(&name))
-                .then(|| rust_import_type(&name, file, m))
-                .flatten();
-        }
-        let types: Vec<usize> = by_name
-            .get(name.as_str())?
-            .iter()
-            .copied()
-            .filter(|&d| defs[d].kind == "type")
-            .collect();
-        if local_ok
-            && let [d] = types
-                .iter()
-                .copied()
-                .filter(|&d| defs[d].file == file)
-                .collect::<Vec<_>>()[..]
-        {
-            return Some(d);
-        }
-        match types[..] {
-            [d] => Some(d),
-            _ => None,
-        }
-    };
-    // Rust method tables keyed by the type definition, not its name: crates can define a `Builder` each.
-    let rust_methods: HashMap<(usize, &str), Vec<usize>> =
-        defs.iter()
-            .enumerate()
-            .fold(HashMap::new(), |mut m, (i, d)| {
-                if files[d.file].1 == Lang::Rust
-                    && !d.qualified_owner
-                    && let Some(t) = d
-                        .owner
-                        .as_deref()
-                        .filter(|o| !o.is_empty())
-                        .and_then(|o| rtype(o, d.file, true))
-                {
-                    m.entry((t, d.name.as_str())).or_default().push(i);
-                }
-                m
-            });
-    let plain_owner = |ty: &str, file: usize| {
-        if files[file].1 == Lang::Rust {
-            return rtype(ty, file, true).map(|d| defs[d].name.clone());
-        }
-        // Imported type identity is not established by this table, except a TypeScript or Python class imported from
-        // the project's own module: its name is checked unique below.
-        let owner = type_name(ty, file)?;
-        if imports[file].get(&owner).is_some_and(|m| !local(m, file)) {
-            return None;
-        }
-        // Equal short names in different modules are distinct types. Never combine their method tables.
-        let types = by_name.get(owner.as_str())?;
-        if types.iter().filter(|&&d| defs[d].kind == "type").count() != 1 {
-            return None;
-        }
-        Some(owner)
-    };
-    // Python modules by the dotted name they are imported as (#411), with the folder that name is relative to (its import
-    // root): a file belongs to the package its folders form while they hold an `__init__.py` or sit inside a package that
-    // does (an implicit namespace package), so `src/flask/sansio/app.py` is `flask.sansio.app` under `src`.
-    let init_dirs: HashSet<&str> = files
-        .iter()
-        .filter(|(p, l, _)| *l == Lang::Python && p.rsplit('/').next() == Some("__init__.py"))
-        .map(|(p, ..)| dir_of(p))
-        .collect();
-    let mut py_modules: HashMap<String, Vec<(usize, &str)>> = HashMap::new();
-    let mut py_paths: HashMap<&str, usize> = HashMap::new();
-    for (i, (p, l, _)) in files.iter().enumerate() {
-        if *l != Lang::Python {
-            continue;
-        }
-        py_paths.insert(p.as_str(), i);
-        let stem = p.strip_suffix(".py").unwrap_or(p);
-        let comps: Vec<&str> = stem.split('/').collect();
-        let (file_part, dirs) = comps.split_last().unwrap_or((&"", &[]));
-        let mut parts: Vec<&str> = if *file_part == "__init__" {
-            Vec::new()
-        } else {
-            vec![file_part]
-        };
-        let mut k = dirs.len();
-        let dir_at = |k: usize| -> &str {
-            let end = dirs[..k]
-                .iter()
-                .map(|d| d.len() + 1)
-                .sum::<usize>()
-                .saturating_sub(1);
-            &p[..end]
-        };
-        while k > 0 && (init_dirs.contains(dir_at(k)) || init_dirs.contains(dir_at(k - 1))) {
-            parts.push(dirs[k - 1]);
-            k -= 1;
-        }
-        if parts.is_empty() {
-            continue;
-        }
-        parts.reverse();
-        py_modules
-            .entry(parts.join("."))
-            .or_default()
-            .push((i, dir_at(k)));
-        // Folders above the package without an `__init__.py` are namespace packages, importable from a root higher up.
-        while k > 0 {
-            k -= 1;
-            parts.insert(0, dirs[k]);
-            py_modules
-                .entry(parts.join("."))
-                .or_default()
-                .push((i, dir_at(k)));
-        }
+        x
     }
-    // The files a Python module path names from `from`: `.mod` and `..` are relative to the importing file's folder. An
-    // absolute path names the module of the importing file's own tree when it has one, else the one nearest the project
-    // root; a tie, or a standard library name, names nothing.
-    let py_module_files = |from: usize, module: &str| -> Vec<usize> {
-        let dots = module.chars().take_while(|c| *c == '.').count();
-        let rest = &module[dots..];
-        if dots == 0 {
-            let head = rest.split('.').next().unwrap_or("");
-            if rest.is_empty() || PY_STDLIB.split(' ').any(|s| s == head) {
-                return Vec::new();
-            }
-            let Some(found) = py_modules.get(rest) else {
-                return Vec::new();
-            };
-            let mine = dir_of(&files[from].0);
-            let own: Vec<usize> = found
-                .iter()
-                .filter(|(_, root)| {
-                    root.is_empty() || mine == *root || mine.starts_with(&format!("{root}/"))
-                })
-                .map(|f| f.0)
-                .collect();
-            if own.len() == 1 {
-                return own;
-            }
-            let depth = |root: &str| {
-                if root.is_empty() {
-                    0
-                } else {
-                    root.split('/').count()
-                }
-            };
-            let shallow = found.iter().map(|(_, r)| depth(r)).min().unwrap_or(0);
-            return match found
-                .iter()
-                .filter(|(_, r)| depth(r) == shallow)
-                .map(|f| f.0)
-                .collect::<Vec<_>>()[..]
-            {
-                [one] if own.is_empty() => vec![one],
-                _ => Vec::new(),
-            };
-        }
-        let rest = rest.replace('.', "/");
-        let mut parts: Vec<&str> = dir_of(&files[from].0)
-            .split('/')
-            .filter(|s| !s.is_empty())
-            .collect();
-        for _ in 1..dots {
-            if parts.pop().is_none() {
-                return Vec::new();
-            }
-        }
-        let join = |a: &str, b: &str| match (a.is_empty(), b.is_empty()) {
-            (true, _) => b.to_string(),
-            (_, true) => a.to_string(),
-            _ => format!("{a}/{b}"),
-        };
-        let stem = join(&parts.join("/"), &rest);
-        let module_file = (!rest.is_empty()).then(|| format!("{stem}.py"));
-        module_file
-            .into_iter()
-            .chain([join(&stem, "__init__.py")])
-            .filter_map(|p| py_paths.get(p.as_str()).copied())
-            .collect()
-    };
-    // The module-level functions and classes named `name` that a Python module reaches (#411): its own, or, when it has
-    // none, those its `from .mod import name [as ..]` and `from .mod import *` statements hand on (a star import only
-    // passes what the module's `__all__` lists, or its public names when it has none), at most `MAX_REEXPORT_HOPS` hops away.
-    // The caller links only a single definition, so two re-exports of different ones, a cycle or a dead end abstain.
-    let py_defs = |start: Vec<usize>, name: &str| -> Vec<usize> {
-        let mut found: Vec<usize> = Vec::new();
-        let mut seen: HashSet<(usize, String)> = HashSet::new();
-        let mut work: Vec<(usize, String, u8)> = start
-            .into_iter()
-            .map(|f| (f, name.to_string(), 0))
-            .collect();
-        while let Some((f, n, hops)) = work.pop() {
-            if !seen.insert((f, n.clone())) {
-                continue;
-            }
-            let before = found.len();
-            found.extend(
-                by_name
-                    .get(n.as_str())
-                    .into_iter()
-                    .flatten()
-                    .copied()
-                    .filter(|&d| {
-                        defs[d].file == f
-                            && defs[d].owner.is_none()
-                            && defs[d].span[1] == 0
-                            && matches!(defs[d].kind, "function" | "type")
-                    }),
-            );
-            if found.len() > before || hops >= MAX_REEXPORT_HOPS {
-                continue;
-            }
-            let named: Vec<&PyImport> = py_imports[f]
-                .iter()
-                .filter(|r| r.module_level && r.bound == n && r.name.is_some())
-                .collect();
-            if named.is_empty() {
-                for r in py_imports[f].iter().filter(|r| r.module_level && r.star) {
-                    for g in py_module_files(f, &r.module) {
-                        let passes = match &py_all[g] {
-                            PyAll::Absent => !n.starts_with('_'),
-                            PyAll::Unknown => false,
-                            PyAll::Names(set) => set.contains(&n),
-                        };
-                        if passes {
-                            work.push((g, n.clone(), hops + 1));
-                        }
-                    }
-                }
-            }
-            for r in named {
-                for g in py_module_files(f, &r.module) {
-                    work.push((g, r.name.clone().unwrap_or_default(), hops + 1));
-                }
-            }
-        }
-        found.sort_unstable();
-        found.dedup();
-        found
-    };
-    // The module files a name in `file` stands for: `import a [as p]`, or `from a import b` where `b` is a submodule and not
-    // something `a` defines. One binding only: a name bound twice has no single identity.
-    let py_qualifier_modules = |file: usize, q: &str| -> Vec<usize> {
-        let mut bound: Vec<(&str, Option<&str>)> = py_imports[file]
-            .iter()
-            .filter(|r| r.bound == q && !r.star)
-            .map(|r| (r.module.as_str(), r.name.as_deref()))
-            .collect();
-        bound.sort_unstable();
-        bound.dedup();
-        let [(module, name)] = bound[..] else {
-            return Vec::new();
-        };
-        let at = py_module_files(file, module);
-        let Some(name) = name else { return at };
-        if !py_defs(at, name).is_empty() {
-            return Vec::new(); // it is a class or a function of that module, not a module
-        }
-        let sub = if module.ends_with('.') {
-            format!("{module}{name}")
-        } else {
-            format!("{module}.{name}")
-        };
-        py_module_files(file, &sub)
-    };
-    // The one class a Python type name denotes in `file`: through its import (followed across re-exports), else the only
-    // class the file defines, or `pkg.Name` through an imported module. Two candidates abstain (#411).
-    let py_cls = |ty: &str, file: usize| -> Option<usize> {
-        if files[file].1 != Lang::Python {
-            return None;
-        }
-        let ty = ty.trim().trim_matches(['"', '\'']);
-        let plain = |s: &str| !s.is_empty() && s.chars().all(is_ident);
-        let one = |v: Vec<usize>| -> Option<usize> {
-            match v.into_iter().filter(|&d| defs[d].class).collect::<Vec<_>>()[..] {
-                [d] => Some(d),
-                _ => None,
-            }
-        };
-        if let Some((q, n)) = ty.split_once('.') {
-            return (plain(q) && plain(n))
-                .then(|| one(py_defs(py_qualifier_modules(file, q), n)))
-                .flatten();
-        }
-        let name = type_name(ty, file)?;
-        let binds: Vec<&PyImport> = py_imports[file]
-            .iter()
-            .filter(|r| r.bound == name)
-            .collect();
-        let Some(first) = binds.first() else {
-            return match by_name
-                .get(name.as_str())?
-                .iter()
-                .copied()
-                .filter(|&d| defs[d].file == file && defs[d].class && defs[d].span[1] == 0)
-                .collect::<Vec<_>>()[..]
-            {
-                [d] => Some(d),
-                _ => None,
-            };
-        };
-        let original = first.name.as_ref()?;
-        if binds
-            .iter()
-            .any(|r| r.module != first.module || r.name.as_ref() != Some(original))
-        {
-            return None;
-        }
-        one(py_defs(py_module_files(file, &first.module), original))
-    };
-    // Python: the class by identity, else the only class of that name in the project (what every table did before).
-    let py_class_of = |ty: &str, file: usize| -> Option<usize> {
-        py_cls(ty, file).or_else(|| {
-            let name = plain_owner(ty, file)?;
-            match by_name
-                .get(name.as_str())?
-                .iter()
-                .copied()
-                .filter(|&d| defs[d].kind == "type")
-                .collect::<Vec<_>>()[..]
-            {
-                [d] => Some(d),
-                _ => None,
-            }
-        })
-    };
-    let owner = |ty: &str, file: usize| {
-        if files[file].1 == Lang::Python {
-            return py_class_of(ty, file).map(|d| defs[d].name.clone());
-        }
-        plain_owner(ty, file)
-    };
-    // The file that declares a type, when the name is unique.
-    let home = |o: &str| -> Option<usize> {
-        match by_name
-            .get(o)?
-            .iter()
-            .filter(|&&d| defs[d].kind == "type")
-            .collect::<Vec<_>>()[..]
-        {
-            [d] => Some(defs[*d].file),
-            _ => None,
-        }
-    };
-    // Exact class `(file, name)` for field lookup: prefers a type declared directly in `file` (so `this`/`self` in
-    // `hono-base.ts` stays distinct from `hono.ts`), else falls back to a project-unique type.
-    let class_home = |ty: &str, file: usize| -> Option<(usize, String)> {
-        if let Some(d) = py_class_of(ty, file) {
-            return Some((defs[d].file, defs[d].name.clone()));
-        }
-        let rust = files[file].1 == Lang::Rust;
-        let name = type_name(ty, file)?;
-        if rust && imports[file].contains_key(&name) {
-            return rtype(ty, file, true).map(|d| (defs[d].file, name));
-        }
-        if imports[file].get(&name).is_some_and(|m| !local(m, file)) {
-            return None;
-        }
-        let types = by_name.get(name.as_str())?;
-        if !imports[file].contains_key(&name)
-            && types
-                .iter()
-                .any(|&d| defs[d].kind == "type" && defs[d].file == file)
-        {
-            return Some((file, name));
-        }
-        match types
-            .iter()
-            .filter(|&&d| defs[d].kind == "type")
-            .collect::<Vec<_>>()[..]
-        {
-            [d] => Some((defs[*d].file, name)),
-            _ => None,
-        }
-    };
-    // One definition, or the first of several in one file with one owner in Python, TypeScript and JavaScript: `@overload`
-    // signatures and property setters are one symbol there. Java and Rust overloads are different functions: abstain.
-    let pick = |found: &[usize]| -> Option<usize> {
-        match found {
-            [one] => Some(*one),
-            [first, rest @ ..]
-                if matches!(
-                    files[defs[*first].file].1,
-                    Lang::Python | Lang::Ts | Lang::Tsx | Lang::Js
-                ) && rest.iter().all(|&d| {
-                    defs[d].file == defs[*first].file
-                        && defs[d].owner == defs[*first].owner
-                        && defs[d].kind == defs[*first].kind
-                }) =>
-            {
-                Some(*first)
-            }
-            _ => None,
-        }
-    };
-    // The traits a type implements and the supertraits of a trait, as type definitions: where a default method is found.
-    let mut rust_traits: HashMap<usize, Vec<usize>> = HashMap::new();
-    for (file, ty, tr) in &rust_links {
-        if let (Some(t), Some(r)) = (rtype(ty, *file, true), rtype(tr, *file, true))
-            && t != r
-            && !rust_traits.get(&t).is_some_and(|v| v.contains(&r))
-        {
-            rust_traits.entry(t).or_default().push(r);
-        }
-    }
-    // The method `name` of a Rust type definition: its own impls (they win), else the nearest traits that define it, as a
-    // default method: one definition or none.
-    let rust_method = |t: usize, name: &str, args: Option<usize>| -> Option<usize> {
-        let mut level = vec![t];
-        let mut seen: HashSet<usize> = level.iter().copied().collect();
-        for _ in 0..8 {
-            let found: Vec<usize> = level
-                .iter()
-                .filter_map(|t| rust_methods.get(&(*t, name)))
-                .flatten()
-                .copied()
-                .collect();
-            if !found.is_empty() {
-                return pick(&narrow(&defs, &found, args));
-            }
-            level = level
-                .iter()
-                .flat_map(|t| rust_traits.get(t).into_iter().flatten().copied())
-                .filter(|t| seen.insert(*t))
-                .collect();
-            if level.is_empty() {
-                return None;
-            }
-        }
-        None
-    };
-    // Python method tables keyed by the class definition, not its name: two packages can define a `Blueprint` each (#411).
-    let py_methods: HashMap<(usize, &str), Vec<usize>> =
-        defs.iter()
-            .enumerate()
-            .fold(HashMap::new(), |mut m, (i, d)| {
-                if files[d.file].1 == Lang::Python
-                    && let Some(o) = d.owner.as_deref().filter(|o| !o.is_empty())
-                    // The innermost class of that name in this file whose body holds the method.
-                    && let Some(&c) = by_name
-                        .get(o)
-                        .into_iter()
-                        .flatten()
-                        .filter(|&&c| {
-                            defs[c].file == d.file
-                                && defs[c].class
-                                && defs[c].span[0] <= d.span[0]
-                                && d.span[2] <= defs[c].span[2]
-                        })
-                        .min_by_key(|&&c| defs[c].span[2] - defs[c].span[0])
-                {
-                    m.entry((c, d.name.as_str())).or_default().push(i);
-                }
-                m
-            });
-    // The method `name` of a Python class definition, or else of the nearest bases that define it: one of them, or none.
-    let py_method = |cls: usize, name: &str, args: Option<usize>| -> Option<usize> {
-        let mut level = vec![cls];
-        let mut seen: HashSet<usize> = level.iter().copied().collect();
-        for _ in 0..8 {
-            let found: Vec<usize> = level
-                .iter()
-                .filter_map(|c| py_methods.get(&(*c, name)))
-                .flatten()
-                .copied()
-                .collect();
-            if !found.is_empty() {
-                return pick(&narrow(&defs, &found, args));
-            }
-            // A field of that name hides the base's method: unknown, not the base's.
-            if level.iter().any(|&c| {
-                field_names.contains(&(defs[c].file, defs[c].name.clone(), name.to_string()))
-            }) {
-                return None;
-            }
-            let mut next = Vec::new();
-            for &c in &level {
-                for s in supers
-                    .get(&(defs[c].file, defs[c].name.clone()))
-                    .into_iter()
-                    .flatten()
-                {
-                    if let Some(b) = py_class_of(s, defs[c].file)
-                        && seen.insert(b)
-                    {
-                        next.push(b);
-                    }
-                }
-            }
-            level = next;
-            if level.is_empty() {
-                return None;
-            }
-        }
-        None
-    };
-    // The method of that type, or else of the nearest ancestors that define the name: one of them, or none.
-    let method = |ty: &str, name: &str, file: usize, args: Option<usize>| {
-        if files[file].1 == Lang::Rust {
-            return rust_method(rtype(ty, file, true)?, name, args);
-        }
-        if files[file].1 == Lang::Python {
-            return py_method(py_class_of(ty, file)?, name, args);
-        }
-        let mut level = vec![owner(ty, file)?];
-        let mut seen: HashSet<String> = level.iter().cloned().collect();
-        for _ in 0..8 {
-            let defined: Vec<&Vec<usize>> = level
-                .iter()
-                .filter_map(|o| methods.get(&(o.as_str(), name)))
-                .collect();
-            if !defined.is_empty() {
-                let found: Vec<usize> = defined
-                    .iter()
-                    .flat_map(|v| narrow(&defs, v, args))
-                    .collect();
-                return pick(&found);
-            }
-            // A field of that name (`match = match` in a class) hides the base's method: unknown, not the base's.
-            if level.iter().any(|o| {
-                home(o).is_some_and(|f| field_names.contains(&(f, o.clone(), name.to_string())))
-            }) {
-                return None;
-            }
-            level = level
-                .iter()
-                .flat_map(|o| {
-                    let at = home(o);
-                    at.and_then(|f| supers.get(&(f, o.clone())))
-                        .into_iter()
-                        .flatten()
-                        .filter_map(move |s| owner(s, at?))
-                })
-                .filter(|o| seen.insert(o.clone()))
-                .collect();
-            if level.is_empty() {
-                return None;
-            }
-        }
-        None
-    };
-    // `Type::f()` on a call's qualifier, which is only the path's last word.
-    let path_method = |q: &str, name: &str, file: usize, args: Option<usize>| {
-        rust_method(rtype(q, file, false)?, name, args)
-    };
-    let env = TypeEnv {
-        defs: &defs,
-        imports: &imports,
-        local: &local,
-        by_name: &by_name,
-        raw_fields: &raw_fields,
-        supers: &supers,
-        type_name: &type_name,
-        owner: &owner,
-        class_home: &class_home,
-        method: &method,
-    };
-    let type_of = |b: &Base, steps: &[Step], file: usize| resolve_type(&env, b, steps, file, 0);
-    // JavaScript and TypeScript files by their path without extension: what a `./x` import names, as `x` or `x/index`.
-    let mut stem_files: HashMap<&str, Vec<usize>> = HashMap::new();
-    for (i, f) in files.iter().enumerate() {
-        if matches!(f.1, Lang::Ts | Lang::Tsx | Lang::Js) {
-            stem_files.entry(strip_js_ext(&f.0)).or_default().push(i);
-        }
-    }
-    let module_files = |from: usize, module: &str| -> Vec<usize> {
-        let base = if module.starts_with('.') {
-            relative(&files[from].0, module)
-        } else {
-            resolve_js_alias(&tsconfigs, &files[from].0, module, &js_stems)
-        };
-        let Some(base) = base else {
-            return Vec::new();
-        };
-        let index = format!("{base}/index");
-        [base.as_str(), index.as_str()]
-            .iter()
-            .flat_map(|s| stem_files.get(s).into_iter().flatten().copied())
-            .collect()
-    };
-    // The definitions the name `name` imported from `module` reaches: the module's own, or, when it has none (a barrel
-    // `index.ts`) and `follow` is set, those its `export ... from` statements hand on, through renames and `export *`, at most
-    // `MAX_REEXPORT_HOPS` hops away. A named re-export hides a star one, as in the language. The caller links only a single
-    // definition, so two barrels that hand on different ones, a cycle or a dead end abstain (#404).
-    let exported = |from: usize, module: &str, name: &str, follow: bool| -> Vec<usize> {
-        let mut found: Vec<usize> = Vec::new();
-        let mut seen: HashSet<(usize, String)> = HashSet::new();
-        let mut work: Vec<(usize, String, u8)> = module_files(from, module)
-            .into_iter()
-            .map(|f| (f, name.to_string(), 0))
-            .collect();
-        while let Some((f, n, hops)) = work.pop() {
-            if !seen.insert((f, n.clone())) {
-                continue;
-            }
-            let before = found.len();
-            found.extend(
-                by_name
-                    .get(n.as_str())
-                    .into_iter()
-                    .flatten()
-                    .copied()
-                    // Past the first module, a method of a class is no export.
-                    .filter(|&d| defs[d].file == f && (hops == 0 || defs[d].owner.is_none())),
-            );
-            if found.len() > before || !follow || hops >= MAX_REEXPORT_HOPS {
-                continue;
-            }
-            let mut next: Vec<(&str, String)> = Vec::new();
-            for r in &reexports[f] {
-                for (exported, original) in r.names.iter().flatten() {
-                    if *exported == n {
-                        next.push((r.module.as_str(), original.clone()));
-                    }
-                }
-            }
-            if next.is_empty() {
-                next.extend(
-                    reexports[f]
-                        .iter()
-                        .filter(|r| r.names.is_none())
-                        .map(|r| (r.module.as_str(), n.clone())),
-                );
-            }
-            for (module, name) in next {
-                for g in module_files(f, module) {
-                    work.push((g, name.clone(), hops + 1));
-                }
-            }
-        }
-        found.sort_unstable();
-        found.dedup();
-        found
-    };
-    let in_module = |cands: &[usize], module: &str| -> Vec<usize> {
-        let last = module
-            .trim_start_matches(['.', '/'])
-            .rsplit(['/', '.', ':'])
-            .find(|s| !s.is_empty())
-            .unwrap_or("");
-        cands
-            .iter()
-            .copied()
-            .filter(|&d| {
-                files[defs[d].file]
-                    .0
-                    .split('/')
-                    .enumerate()
-                    // A folder by its name, the file by its exact stem: `./hono` is not `hono.test.ts` (hono).
-                    .any(|(i, seg)| {
-                        let file = i + 1 == files[defs[d].file].0.split('/').count();
-                        Some(last)
-                            == if file {
-                                seg.rsplit_once('.').map(|s| s.0)
-                            } else {
-                                Some(seg)
-                            }
-                    })
-            })
-            .collect()
-    };
-
-    // Python (#411): the definitions a call reaches through its imports. A bare `Name(..)` is the name its `from m import
-    // Orig as Name` takes from `m`, a package re-export followed; `pkg.Name(..)` is `Name` in the module `pkg` stands for.
-    let py_call_defs = |c: &Call| -> Vec<usize> {
-        if !c.member && c.qualifier.is_empty() {
-            let mut bound: Vec<(&str, &str)> = py_imports[c.file]
-                .iter()
-                .filter(|r| r.bound == c.name && !r.star)
-                .filter_map(|r| Some((r.module.as_str(), r.name.as_deref()?)))
-                .collect();
-            bound.sort_unstable();
-            bound.dedup();
-            return match bound[..] {
-                [(module, name)]
-                    if py_imports[c.file]
-                        .iter()
-                        .filter(|r| r.bound == c.name)
-                        .count()
-                        == bound.len().max(1) =>
-                {
-                    py_defs(py_module_files(c.file, module), name)
-                }
-                _ => Vec::new(),
-            };
-        }
-        c.module_alias.as_deref().map_or_else(Vec::new, |q| {
-            py_defs(py_qualifier_modules(c.file, q), &c.name)
-        })
-    };
-    let sym = |d: &Def| {
-        format!(
-            "treesitter local {project} . {}/{}:{}{}",
-            files[d.file].0,
-            d.name,
-            d.range[0],
-            match d.kind {
-                "function" => "().",
-                "module" => "/",
-                _ => "#",
-            }
-        )
-    };
-    let mut docs: Vec<Document> = files
-        .iter()
-        .map(|(p, ..)| Document {
-            path: p.clone(),
-            occurrences: vec![],
-            symbols: vec![],
-            unresolved: vec![],
-        })
-        .collect();
-    for d in &defs {
-        let s = sym(d);
-        docs[d.file].symbols.push(Symbol {
-            symbol: s.clone(),
-            display_name: d.name.clone(),
-            signature: d.signature.clone(),
-        });
-        docs[d.file].occurrences.push(Occurrence {
-            range: d.range,
-            symbol: s,
-            roles: if d.is_test {
-                DEFINITION | TEST
-            } else {
-                DEFINITION
-            },
-            enclosing: Some(d.span),
-            ..Default::default()
-        });
-    }
-    let mut resolved = 0;
-    let mut rules: Vec<String> = Vec::new();
-    // For `binds_locally`: each file decoded once, its line offsets and its own definitions.
-    let texts: Vec<String> = files
-        .iter()
-        .map(|f| String::from_utf8_lossy(&f.2).into_owned())
-        .collect();
-    let starts: Vec<Vec<usize>> = texts
-        .iter()
-        .map(|t| {
-            std::iter::once(0)
-                .chain(t.match_indices('\n').map(|(i, _)| i + 1))
-                .collect()
-        })
-        .collect();
-    let mut mine: Vec<Vec<usize>> = vec![Vec::new(); files.len()];
-    for (i, d) in defs.iter().enumerate() {
-        mine[d.file].push(i);
-    }
-    // C: the files each file includes, directly and through its headers.
-    let c_seen = c::visible(&files, &imports);
-    // COBOL: the programs, labels and copybooks of the project, by upper-case name.
-    let cobol_ix = cobol::index(
-        &defs,
-        |f| files[f].1 == Lang::Cobol,
-        |f| files[f].0.as_str(),
-    );
-    for c in &calls {
-        // `new X(..)` reaches a class `X` and nothing else, through the same import and same-file rules as a call.
-        let cands: Vec<usize> = by_name
-            .get(c.name.as_str())
-            .map_or(&[][..], |v| v.as_slice())
-            .iter()
-            .copied()
-            .filter(|&d| !c.is_new || defs[d].class)
-            .collect();
-        let cands = cands.as_slice();
-        let same: Vec<usize> = cands
-            .iter()
-            .copied()
-            .filter(|&d| defs[d].file == c.file)
-            // A bare Rust call (`write_help(..)`) never reaches a method; clap's `Command::write_help` caught this.
-            .filter(|&d| {
-                !(c.qualifier.is_empty() && defs[d].owner.is_some())
-                    // A bare Java call is on `this` or on a class around it, never on another class of the file.
-                    || defs[d].owner.as_ref().is_some_and(|o| c.within.contains(o))
-            })
-            .collect();
-        let same = narrow(&defs, &same, c.args);
-        let bare = c.qualifier.is_empty() && !c.member;
-        let via = if c.member && c.qualifier.is_empty() {
-            None // called on a computed value (`new Hono().get()`): never through an import (hono, 18 Nov 2026)
-        } else if c.qualifier.is_empty() {
-            imports[c.file].get(&c.name)
-        } else {
-            imports[c.file].get(&c.qualifier)
-        };
-        // A name the calling item binds itself (a closure in a `let`, a parameter) is not a project function.
-        let is_c = files[c.file].1 == Lang::C;
-        // (C reads its locals from the tree, when the call is extracted.)
-        let is_cobol = files[c.file].1 == Lang::Cobol;
-        if bare
-            && !is_c
-            && !is_cobol
-            && binds_locally(&texts[c.file], &starts[c.file], &defs, &mine[c.file], c)
-        {
-            continue;
-        }
-        let rust = files[c.file].1 == Lang::Rust;
-        // `Type::f()` or `Class.f()`: the `f` defined in the file that defines `Type`, when that is one definition.
-        let owned_by = |q: &str| -> Option<usize> {
-            if q.is_empty() {
-                return None;
-            }
-            let homes: HashSet<usize> = by_name
-                .get(q)
-                .into_iter()
-                .flatten()
-                .filter(|&&d| defs[d].kind == "type")
-                .map(|&d| defs[d].file)
-                .collect();
-            let in_homes: Vec<usize> = cands
-                .iter()
-                .copied()
-                .filter(|d| homes.contains(&defs[*d].file))
-                .collect();
-            pick(&narrow(&defs, &in_homes, c.args))
-        };
-        // Each link names the rule that made it, so its precision can be measured per rule (FOOTNOTE_CODE_RULES below).
-        let typed = c
-            .recv
-            .as_ref()
-            .and_then(|(b, s)| type_of(b, s, c.file))
-            .and_then(|(t, file)| method(&t, &c.name, file, c.args));
-        let by_field = files[c.file].1 != Lang::Rust
-            && c.recv.as_ref().is_some_and(|(_, s)| {
-                s.iter()
-                    .rev()
-                    .find(|x| !matches!(x, Step::Try))
-                    .is_some_and(|x| matches!(x, Step::Field(_)))
-            });
-        let by_return = matches!(&c.recv, Some((Base::Call(f), _)) if owner(f, c.file).is_none());
-        // `Builder::new()` on a Rust type that the file imports (#406). A name defined here or once in the project is
-        // `type_path` below; an import would otherwise reach any `new` of its crate.
-        let imported_path = (rust && !c.member && imports[c.file].contains_key(&c.qualifier))
-            .then(|| path_method(&c.qualifier, &c.name, c.file, c.args))
-            .flatten();
-        let target: Option<(usize, &str)> = if is_c {
-            c::target(c, cands, &defs, &files, &c_seen[c.file])
-        } else if files[c.file].1 == Lang::Cobol {
-            cobol::target(c, &cobol_ix)
-        } else if let Some(d) = typed {
-            Some((
-                d,
-                if by_field {
-                    "field_type"
-                } else if by_return {
-                    "return_type"
-                } else {
-                    "receiver_type"
-                },
-            ))
-        } else if let Some(d) = imported_path {
-            Some((d, "type_path"))
-        } else if !same.is_empty()
-            // A name imported at the top of the file wins over a same-file definition of it (hono's
-            // `Deno.upgradeWebSocket = ...` in a test). Only the top: `use super::f` inside `mod tests` must not hide `f`.
-            && ((bare && !top_imports[c.file].contains(&c.name))
-                || ["self", "this", "Self"].contains(&c.qualifier.as_str()))
-        {
-            Some((same[0], "same_file"))
-        } else if let Some(module) = via {
-            if !local(module, c.file) {
-                // A call into an outside package: counted for the architecture map, never linked.
-                let pkg = package_of(files[c.file].1, module);
-                docs[c.file].occurrences.push(Occurrence {
-                    range: c.range,
-                    symbol: format!("treesitter pkg {pkg} . {}.", c.name),
-                    roles: 0,
-                    enclosing: None,
-                    ..Default::default()
-                });
-                continue;
-            }
-            // From a workspace crate: its definitions, narrowed by the module path inside it when one is given.
-            let found = match crates.get(first(module)) {
-                Some(home) => {
-                    let inside: Vec<usize> = cands
-                        .iter()
-                        .copied()
-                        .filter(|&x| files[defs[x].file].0.starts_with(home.as_str()))
-                        .collect();
-                    if module.contains("::") && in_module(&inside, module).len() == 1 {
-                        in_module(&inside, module)
-                    } else {
-                        inside
-                    }
-                }
-                // A relative or tsconfig/jsconfig-aliased JavaScript/TypeScript import names one file: `./websocket` or
-                // `@/lib/ws`, as a file or a folder's index; `adapter/bun/` must not reach `helper/websocket/` (hono, 18 Nov 2026).
-                None if matches!(files[c.file].1, Lang::Ts | Lang::Tsx | Lang::Js)
-                    && (module.starts_with('.')
-                        || resolve_js_alias(&tsconfigs, &files[c.file].0, module, &js_stems)
-                            .is_some()) =>
-                {
-                    // A name reaches through a barrel's re-exports bare or through `import * as ns`; a class
-                    // (`Foo.create()`) could name any member, so it stays on the module's own definitions.
-                    let follow =
-                        c.qualifier.is_empty() || namespaces[c.file].contains(&c.qualifier);
-                    exported(c.file, module, &c.name, follow)
-                        .into_iter()
-                        .filter(|&x| !c.is_new || defs[x].class)
-                        .collect()
-                }
-                // A Python package: the definition its imports reach, or else the module's own by name.
-                None if files[c.file].1 == Lang::Python => match py_call_defs(c)[..] {
-                    [one] => vec![one],
-                    _ => in_module(cands, module),
-                },
-                None => in_module(cands, module),
-            };
-            pick(&narrow(&defs, &found, c.args)).map(|d| (d, "import"))
-        } else if c.member {
-            None // a method on some value: its type is unknown here, and std or a dependency may define it
-        } else if let Some(one) = if rust {
-            // Rust: only a method of that very type. The file rule linked `ByteBuf::default()` (derived) to a neighbour's
-            // `impl Default for Phase` (brotli, 18 Nov 2026).
-            path_method(&c.qualifier, &c.name, c.file, c.args)
-        } else {
-            owned_by(&c.qualifier)
-        } {
-            Some((one, "type_path"))
-        } else if rust && rtype(&c.qualifier, c.file, false).is_some() {
-            None // a project type without that method: derived, a trait default, or a trait from a dependency
-        } else if !c.qualifier.is_empty() {
-            // `footnote_core::hash()`, `store::open()`: the qualifier names a crate (its folder) or a module (its file).
-            let home = crates.get(c.qualifier.as_str());
-            let found: Vec<usize> = match home {
-                Some(d) => cands
-                    .iter()
-                    .copied()
-                    .filter(|&x| files[defs[x].file].0.starts_with(d.as_str()))
-                    .collect(),
-                None => in_module(cands, &c.qualifier),
-            };
-            match found.as_slice() {
-                [one] => Some((*one, "module_path")),
-                _ => None,
-            }
-        } else {
-            // A bare name defined in another file, not imported: measured 0 right in 12 (17 Nov 2026), so never linked.
-            None
-        };
-        if let Some((t, rule)) = target {
-            let mut roles = if c.in_macro { MACRO_ARG } else { 0 };
-            let occ_rule = if rule == "propagated_literal" {
-                roles |= PROPAGATED_LITERAL;
-                "propagated_literal"
-            } else {
-                ""
-            };
-            docs[c.file].occurrences.push(Occurrence {
-                range: c.range,
-                symbol: sym(&defs[t]),
-                roles,
-                enclosing: None,
-                rule: occ_rule,
-            });
-            rules.push(format!(
-                "{}\t{}\t{}\t{}\t{rule}",
-                files[c.file].0,
-                c.range[0] + 1,
-                c.name,
-                files[defs[t].file].0
-            ));
-            resolved += 1;
-        } else if c.is_new && cands.is_empty() {
-            // `new Map()`, `new Error()`, a class of a dependency: not a project class, so nothing to report.
-        } else {
-            // Lower tiers (opt-in, FOOTNOTE_CODE_GUESSES=1): kept apart from the links above, so the default graph is unchanged.
-            let by_receiver_name = || {
-                // `store.save()`: a receiver named like a project type (`Store`, `my_store` -> `MyStore`), when that type has the method.
-                let ty: String = c
-                    .qualifier
-                    .split('_')
-                    .map(|w| {
-                        let mut ch = w.chars();
-                        ch.next()
-                            .map(|f| f.to_uppercase().chain(ch).collect::<String>())
-                            .unwrap_or_default()
-                    })
-                    .collect();
-                (c.member && !ty.is_empty() && c.qualifier.chars().all(is_ident))
-                    .then(|| method(&ty, &c.name, c.file, c.args))
-                    .flatten()
-            };
-            // Tried and dropped (19 Nov 2026): a name defined once in the project (member 0.04 to 0.69, bare 0.0 to 0.65 precision).
-            let guess: Option<(usize, &'static str)> = if guesses {
-                by_receiver_name().map(|d| (d, "guess_receiver_name"))
-            } else {
-                None
-            };
-            if let Some((t, rule)) = guess {
-                docs[c.file].occurrences.push(Occurrence {
-                    range: c.range,
-                    symbol: sym(&defs[t]),
-                    roles: GUESS,
-                    enclosing: None,
-                    rule,
-                });
-                rules.push(format!(
-                    "{}	{}	{}	{}	{rule}",
-                    files[c.file].0,
-                    c.range[0] + 1,
-                    c.name,
-                    files[defs[t].file].0
-                ));
-            }
-            // The report: where the call is and which project definitions share its name, so an agent knows where to grep.
-            // Five at most, the nearest first (#406): this file, the imported module, this crate, then the longest shared folder.
-            let mut near: Vec<usize> = cands.to_vec();
-            near.sort_by_cached_key(|&d| {
-                let at = &files[defs[d].file].0;
-                let shared = at
-                    .split('/')
-                    .zip(files[c.file].0.split('/'))
-                    .take_while(|(x, y)| x == y)
-                    .count();
-                let imported = via.is_some_and(|m| match crates.get(first(m)) {
-                    Some(dir) if files[c.file].1 == Lang::Rust => at.starts_with(dir.as_str()),
-                    _ => !in_module(&[d], m).is_empty(),
-                });
-                (
-                    defs[d].file != c.file,
-                    !imported,
-                    rust_dir[defs[d].file] != rust_dir[c.file],
-                    std::cmp::Reverse(shared),
-                )
-            });
-            docs[c.file].unresolved.push(Unresolved {
-                line: c.range[0] + 1,
-                name: c.name.clone(),
-                candidates: near
-                    .iter()
-                    .take(5)
-                    .map(|&d| format!("{}:{}", files[defs[d].file].0, defs[d].range[0] + 1))
-                    .collect(),
-            });
-        }
-    }
-    Ok((docs, resolved, rules, seen, truncated))
 }
 
 /// Compiled tree-sitter queries per language: tags, imports and (JavaScript and TypeScript) re-exports. A language whose
@@ -6173,7 +5063,7 @@ mod tests {
 
     /// A full parser build of `root` without the facts cache.
     fn parse(root: &Path, project: &str) -> anyhow::Result<(Vec<Document>, usize, Vec<String>)> {
-        let (docs, resolved, rules, ..) = super::parse(
+        let built = super::parse(
             root,
             project,
             candidates(root),
@@ -6181,7 +5071,7 @@ mod tests {
             MAX_FILES,
             MAX_TOTAL_BYTES,
         )?;
-        Ok((docs, resolved, rules))
+        Ok((built.docs, built.resolved, built.rules))
     }
 
     /// #517: the parser stops reading once the next file would pass the byte budget, in path order, and says so.
@@ -6200,7 +5090,7 @@ mod tests {
             std::fs::write(t.path().join(name), src).unwrap();
         }
         let run = |max_files: usize, max_bytes: usize| {
-            let (docs, _, _, seen, truncated) = super::parse(
+            let built = super::parse(
                 t.path(),
                 "demo",
                 candidates(t.path()),
@@ -6209,8 +5099,8 @@ mod tests {
                 max_bytes as u64,
             )
             .unwrap();
-            let paths: Vec<String> = seen.into_iter().map(|s| s.path).collect();
-            (docs.len(), paths, truncated)
+            let paths: Vec<String> = built.seen.into_iter().map(|s| s.path).collect();
+            (built.docs.len(), paths, built.truncated)
         };
         let total = small.len() * 2 + big.len();
         assert_eq!(
