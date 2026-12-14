@@ -17,7 +17,7 @@ pub fn status() -> Result<Value> {
         "policy_file": policy.as_ref().filter(|p| p.exists()),
         "products": {
             "library": {"built": cfg!(feature = "library"), "enabled": enabled(&state, "library"),
-                        "corpora": crate::find::listing(&crate::find::corpora(&state))},
+                        "corpora": crate::find::status_corpora(&state, &crate::find::corpora(&state))},
             "memory": memory(&state)?,
             "code": code(&state),
         },

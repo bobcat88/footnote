@@ -291,7 +291,7 @@ footnote --db $DB install --dry-run
 footnote --db $DB install
 ```
 
-Re-running `index` skips files whose size and timestamps match the last run and re-hashes about 1 in 16 of them each time. After files were rewritten with their old modification time restored (some sync tools, `touch -r`), or for a verified full pass, add `--rehash` to read and hash every file: `footnote --db "$DB" index --root "$HOME/notes" --allow "$HOME/notes" --rehash`. The report's `hashed` then equals the number of files scanned.
+Re-running `index` skips files whose size and timestamps match the last run and re-hashes about 1 in 16 of them each time. After files were rewritten with their old modification time restored (some sync tools, `touch -r`), or for a verified full pass, add `--rehash` to read and hash every file: `footnote --db "$DB" index --root "$HOME/notes" --allow "$HOME/notes" --rehash`. The report's `hashed` then equals the number of files scanned, and `previous_scan_partial` reports whether the previous scan of that root failed or was interrupted mid-run.
 
 Index any local folder directly into `<state>/corpora/` offline (or use the Launcher Library **Index local folder** / read-only **Import** buttons for existing `.db` or `.fnbundle` corpora), add shared crawled docs once per machine, and keep stale entries tidy:
 

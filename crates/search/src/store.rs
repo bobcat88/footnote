@@ -116,6 +116,22 @@ pub fn open(path: &Path, write: bool) -> Result<Connection> {
     finish_open(c, write)
 }
 
+/// Open an existing unencrypted store with a short lock timeout and zero mmap for fast read-only probes (#586).
+pub fn open_probe(path: &Path, timeout: Duration) -> Result<Connection> {
+    no_links(path)?;
+    let c = Connection::open_with_flags(
+        path,
+        OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+    )?;
+    c.busy_timeout(timeout)?;
+    c.execute_batch("PRAGMA temp_store=MEMORY; PRAGMA mmap_size=0;")?;
+    let version: i64 = c.pragma_query_value(None, "user_version", |r| r.get(0))?;
+    if version != SCHEMA {
+        bail!("unsupported or unmigrated schema");
+    }
+    Ok(c)
+}
+
 /// Experimental building block: the caller must supply a securely managed key and protect derived data.
 #[cfg(feature = "encryption")]
 pub fn open_encrypted(path: &Path, write: bool, key: &[u8; 32]) -> Result<Connection> {
@@ -1563,6 +1579,28 @@ mod fastpath_tests {
             .pragma_query_value(None, "busy_timeout", |r| r.get(0))
             .unwrap();
         assert_eq!(ms, BUSY.as_millis() as i64);
+    }
+
+    #[test]
+    fn open_probe_opens_current_schema_read_only_and_rejects_unmigrated() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("probe.db");
+        drop(open(&db, true).unwrap());
+
+        let probe = open_probe(&db, Duration::from_millis(200)).unwrap();
+        assert!(probe.is_readonly(rusqlite::MAIN_DB).unwrap());
+        let ms: i64 = probe
+            .pragma_query_value(None, "busy_timeout", |r| r.get(0))
+            .unwrap();
+        assert_eq!(ms, 200);
+        let mmap: i64 = probe
+            .pragma_query_value(None, "mmap_size", |r| r.get(0))
+            .unwrap();
+        assert_eq!(mmap, 0);
+
+        let raw_path = dir.path().join("unmigrated.db");
+        Connection::open(&raw_path).unwrap();
+        assert!(open_probe(&raw_path, Duration::from_millis(200)).is_err());
     }
 
     #[test]

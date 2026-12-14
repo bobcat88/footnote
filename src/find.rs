@@ -421,6 +421,46 @@ fn write(state: &Path, list: &[PathBuf]) -> Result<()> {
     Ok(done?)
 }
 
+const PROBE_TIMEOUT: std::time::Duration = std::time::Duration::from_millis(200);
+
+fn open_folder_corpus(state: &Path, db: &Path) -> Option<rusqlite::Connection> {
+    if doc_site(state, db).is_some() || crate::app::personal_dir(db).is_some() {
+        return None;
+    }
+    footnote_search::store::open_probe(db, PROBE_TIMEOUT).ok()
+}
+
+#[cfg(feature = "library")]
+fn corpus_partial_scans(state: &Path, db: &Path, c: &rusqlite::Connection) -> Option<Vec<Value>> {
+    let scans = footnote_library::partial_scans(c).ok()?;
+    if !scans.is_empty() && folder_indexing(state, db) {
+        return Some(Vec::new());
+    }
+    Some(scans)
+}
+
+/// The corpus list as `footnote status` shows it: `exists` plus `partial_scans` on folder corpora (#586).
+#[must_use]
+pub fn status_corpora(state: &Path, list: &[PathBuf]) -> Vec<Value> {
+    #[cfg(not(feature = "library"))]
+    {
+        let _ = state;
+        listing(list)
+    }
+    #[cfg(feature = "library")]
+    {
+        let mut rows = listing(list);
+        for (row, db) in rows.iter_mut().zip(list) {
+            if row["exists"] == true {
+                let partial =
+                    open_folder_corpus(state, db).and_then(|c| corpus_partial_scans(state, db, &c));
+                row["partial_scans"] = json!(partial);
+            }
+        }
+        rows
+    }
+}
+
 /// The corpus list as the launcher and `status` show it: `exists` is `true`, `false` (known to be gone) or `null` (cannot
 /// be checked), the same reading `prune --missing` acts on.
 pub fn listing(list: &[PathBuf]) -> Vec<Value> {
@@ -827,6 +867,7 @@ pub fn corpora_index_with(
         "indexed": report["indexed"],
         "unchanged": report["unchanged"],
         "chunks": report["chunks"],
+        "previous_scan_partial": report["previous_scan_partial"],
         "lexical_index": lexical_state,
         "embedding": embedding,
     }))
@@ -856,17 +897,34 @@ pub(crate) fn build_index(db: &Path) -> Result<Value> {
     }))
 }
 
-/// The keyword index of a registered folder corpus (#425), read without building it. Doc sites are left out (`docs list`
-/// reports theirs, and probing every cached site here would slow this list down), and so are encrypted personal stores.
-fn folder_index(state: &Path, db: &Path) -> Option<&'static str> {
-    if doc_site(state, db).is_some() || crate::app::personal_dir(db).is_some() {
-        return None;
-    }
-    let c = footnote_search::store::open(db, false).ok()?;
-    footnote_search::lexical::index_state(&c)
+struct CorpusState {
+    index: Option<&'static str>,
+    #[cfg(feature = "library")]
+    partial_scans: Option<Vec<Value>>,
+}
+
+/// The keyword index and unfinished scan state of a registered folder corpus (#425, #586), read without building it. Doc
+/// sites are left out (`docs list` reports theirs, and probing every cached site here would slow this list down), and so
+/// are encrypted personal stores.
+fn corpus_state(state: &Path, db: &Path) -> CorpusState {
+    let Some(c) = open_folder_corpus(state, db) else {
+        return CorpusState {
+            index: None,
+            #[cfg(feature = "library")]
+            partial_scans: None,
+        };
+    };
+    let index = footnote_search::lexical::index_state(&c)
         .ok()
         .flatten()
-        .map(footnote_search::lexical::IndexState::as_str)
+        .map(footnote_search::lexical::IndexState::as_str);
+    #[cfg(feature = "library")]
+    let partial_scans = corpus_partial_scans(state, db, &c);
+    CorpusState {
+        index,
+        #[cfg(feature = "library")]
+        partial_scans,
+    }
 }
 
 /// `(site, version)` when `db` is a cached doc site, `<state>/docs/<site>/<version>.db`.
@@ -974,7 +1032,12 @@ pub fn corpora_command(action: Option<(&str, &Path)>) -> Result<Value> {
     let mut rows = listing(&list);
     for (row, db) in rows.iter_mut().zip(&list) {
         if row["exists"] == true {
-            row["index"] = json!(folder_index(&state, db));
+            let cs = corpus_state(&state, db);
+            row["index"] = json!(cs.index);
+            #[cfg(feature = "library")]
+            {
+                row["partial_scans"] = json!(cs.partial_scans);
+            }
         }
     }
     Ok(json!({

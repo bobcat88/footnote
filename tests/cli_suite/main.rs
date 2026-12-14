@@ -22,6 +22,8 @@ mod install_memory;
 mod metrics;
 mod models;
 mod pack;
+#[cfg(feature = "library")]
+mod partial_scan;
 mod per_source;
 mod plugins;
 mod records;
