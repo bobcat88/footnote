@@ -2,7 +2,7 @@
 //! prototypes and has no calls, so a C file is read by a walk of its tree instead: function definitions (a name wrapped in
 //! parentheses or a pointer return included), function-like macros, struct members that hold a function pointer, and calls
 //! made by name or through a member (`ctx->read(..)`). `#include` lines come out as imports, so a call can be resolved to a
-//! definition the caller's headers show it. The linking itself is in `parse` (`ts.rs`).
+//! definition the caller's headers show it. The linking itself is in `ts/link.rs`.
 use super::{Call, Def, FileFacts, Lang, Link, narrow, range};
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};

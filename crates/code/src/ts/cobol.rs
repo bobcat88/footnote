@@ -11,7 +11,7 @@
 //! Definitions: a program (`PROGRAM-ID`), and each section and paragraph of its procedure division, as flat spans (a label runs
 //! to the next one), as a cross-reference listing gives them. Calls: `PERFORM name`, `GO TO name ..` and `CALL 'literal'`. The
 //! end of `PERFORM a THRU b` is not linked: a listing records it as a reference, not a call. The linking is `target`, called
-//! from `parse` (`ts.rs`).
+//! from `link_calls` (`ts/link.rs`).
 //!
 //! Copybooks (#290): `COPY name [OF|IN library] [REPLACING ..]` and `EXEC SQL INCLUDE name END-EXEC` are calls to the copybook
 //! (qualifier `COPY`, the library in `within`), and a file that is a copybook defines one `type` named by its file stem, so

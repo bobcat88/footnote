@@ -1,0 +1,539 @@
+//! The link stage of the tree-sitter base layer: each call goes to the one definition it reaches, by the first rule that
+//! names one, or is reported unresolved with its nearest candidates. Precision over recall: two candidates abstain.
+use super::resolve::{Resolver, Tables};
+use super::{
+    Base, Call, Def, Lang, Step, binds_locally, c, cobol, first, is_ident, narrow, package_of,
+    resolve_js_alias,
+};
+use crate::scip::{
+    DEFINITION, Document, GUESS, MACRO_ARG, Occurrence, PROPAGATED_LITERAL, Symbol, TEST,
+    Unresolved,
+};
+use std::collections::HashSet;
+
+/// What the link stage made: one document per file, how many calls resolved, and each link with the rule that made it.
+pub(super) struct Linked {
+    pub docs: Vec<Document>,
+    pub resolved: usize,
+    pub rules: Vec<String>,
+}
+
+/// Link every call in `calls`. `project` names the project's own package in symbols; `guesses` also records the lower,
+/// opt-in tier (`FOOTNOTE_CODE_GUESSES=1`), kept apart from the links so the default graph is unchanged.
+pub(super) fn link_calls(
+    project: &str,
+    res: &Resolver<'_>,
+    calls: &[Call],
+    guesses: bool,
+) -> Linked {
+    let mut linker = Linker::new(project, res, guesses);
+    for c in calls {
+        linker.link(c);
+    }
+    Linked {
+        docs: linker.docs,
+        resolved: linker.resolved,
+        rules: linker.rules,
+    }
+}
+
+/// Where a call goes.
+enum Target {
+    /// A project definition, with the name of the rule that made the link.
+    Def(usize, &'static str),
+    /// A call into an outside package (named): counted for the architecture map, never linked.
+    Outside(String),
+    None,
+}
+
+impl Target {
+    fn found(t: Option<(usize, &'static str)>) -> Self {
+        t.map_or(Self::None, |(d, rule)| Self::Def(d, rule))
+    }
+}
+
+/// One call and the project definitions its name could reach.
+struct Scope<'c> {
+    c: &'c Call,
+    /// Definitions of that name; `new X(..)` reaches a class `X` and nothing else.
+    cands: Vec<usize>,
+    /// Those in the call's own file that a call of this shape can reach.
+    same: Vec<usize>,
+    bare: bool,
+    /// The module the call's name or qualifier was imported from.
+    via: Option<&'c str>,
+    rust: bool,
+}
+
+impl<'c> Scope<'c> {
+    fn new(t: &Tables<'c>, c: &'c Call) -> Self {
+        let cands: Vec<usize> = t
+            .by_name
+            .get(c.name.as_str())
+            .map_or(&[][..], |v| v.as_slice())
+            .iter()
+            .copied()
+            .filter(|&d| !c.is_new || t.defs[d].class)
+            .collect();
+        let same: Vec<usize> = cands
+            .iter()
+            .copied()
+            .filter(|&d| t.defs[d].file == c.file)
+            // A bare Rust call (`write_help(..)`) never reaches a method; clap's `Command::write_help` caught this.
+            .filter(|&d| {
+                !(c.qualifier.is_empty() && t.defs[d].owner.is_some())
+                    // A bare Java call is on `this` or on a class around it, never on another class of the file.
+                    || t.defs[d].owner.as_ref().is_some_and(|o| c.within.contains(o))
+            })
+            .collect();
+        let via = if c.member && c.qualifier.is_empty() {
+            None // called on a computed value (`new Hono().get()`): never through an import (hono, 18 Nov 2026)
+        } else if c.qualifier.is_empty() {
+            t.imports[c.file].get(&c.name)
+        } else {
+            t.imports[c.file].get(&c.qualifier)
+        };
+        Self {
+            c,
+            cands,
+            same: narrow(t.defs, &same, c.args),
+            bare: c.qualifier.is_empty() && !c.member,
+            via: via.map(String::as_str),
+            rust: t.files[c.file].1 == Lang::Rust,
+        }
+    }
+}
+
+struct Linker<'a> {
+    project: &'a str,
+    res: &'a Resolver<'a>,
+    guesses: bool,
+    docs: Vec<Document>,
+    resolved: usize,
+    rules: Vec<String>,
+    // For `binds_locally`: each file decoded once, its line offsets and its own definitions.
+    texts: Vec<String>,
+    starts: Vec<Vec<usize>>,
+    mine: Vec<Vec<usize>>,
+    /// C: the files each file includes, directly and through its headers.
+    c_seen: Vec<HashSet<usize>>,
+    /// COBOL: the programs, labels and copybooks of the project, by upper-case name.
+    cobol_ix: cobol::Index,
+}
+
+impl<'a> Linker<'a> {
+    fn new(project: &'a str, res: &'a Resolver<'a>, guesses: bool) -> Self {
+        let t = res.t;
+        let texts: Vec<String> = t
+            .files
+            .iter()
+            .map(|f| String::from_utf8_lossy(&f.2).into_owned())
+            .collect();
+        let starts: Vec<Vec<usize>> = texts
+            .iter()
+            .map(|text| {
+                std::iter::once(0)
+                    .chain(text.match_indices('\n').map(|(i, _)| i + 1))
+                    .collect()
+            })
+            .collect();
+        let mut mine: Vec<Vec<usize>> = vec![Vec::new(); t.files.len()];
+        for (i, d) in t.defs.iter().enumerate() {
+            mine[d.file].push(i);
+        }
+        Self {
+            project,
+            res,
+            guesses,
+            docs: Self::definition_docs(project, t),
+            resolved: 0,
+            rules: Vec::new(),
+            texts,
+            starts,
+            mine,
+            c_seen: c::visible(t.files, t.imports),
+            cobol_ix: cobol::index(
+                t.defs,
+                |f| t.files[f].1 == Lang::Cobol,
+                |f| t.files[f].0.as_str(),
+            ),
+        }
+    }
+
+    /// One document per file, holding the file's definitions.
+    fn definition_docs(project: &str, t: &Tables<'_>) -> Vec<Document> {
+        let mut docs: Vec<Document> = t
+            .files
+            .iter()
+            .map(|(p, ..)| Document {
+                path: p.clone(),
+                occurrences: vec![],
+                symbols: vec![],
+                unresolved: vec![],
+            })
+            .collect();
+        for d in t.defs {
+            let s = symbol(project, t, d);
+            docs[d.file].symbols.push(Symbol {
+                symbol: s.clone(),
+                display_name: d.name.clone(),
+                signature: d.signature.clone(),
+            });
+            docs[d.file].occurrences.push(Occurrence {
+                range: d.range,
+                symbol: s,
+                roles: if d.is_test {
+                    DEFINITION | TEST
+                } else {
+                    DEFINITION
+                },
+                enclosing: Some(d.span),
+                ..Default::default()
+            });
+        }
+        docs
+    }
+
+    fn link(&mut self, c: &Call) {
+        let t = self.res.t;
+        let scope = Scope::new(t, c);
+        // A name the calling item binds itself (a closure in a `let`, a parameter) is not a project function.
+        // (C reads its locals from the tree, when the call is extracted.)
+        let lang = t.files[c.file].1;
+        if scope.bare
+            && lang != Lang::C
+            && lang != Lang::Cobol
+            && binds_locally(
+                &self.texts[c.file],
+                &self.starts[c.file],
+                t.defs,
+                &self.mine[c.file],
+                c,
+            )
+        {
+            return;
+        }
+        match self.target(&scope) {
+            Target::Def(d, rule) => self.link_to(c, d, rule),
+            Target::Outside(pkg) => self.docs[c.file].occurrences.push(Occurrence {
+                range: c.range,
+                symbol: format!("treesitter pkg {pkg} . {}.", c.name),
+                roles: 0,
+                enclosing: None,
+                ..Default::default()
+            }),
+            // `new Map()`, `new Error()`, a class of a dependency: not a project class, so nothing to report.
+            Target::None if c.is_new && scope.cands.is_empty() => {}
+            Target::None => self.report_unresolved(&scope),
+        }
+    }
+
+    /// The definition a call reaches, by the first rule that names one. Each link names its rule, so its precision can be
+    /// measured per rule (FOOTNOTE_CODE_RULES).
+    fn target(&self, s: &Scope<'_>) -> Target {
+        let (c, t) = (s.c, self.res.t);
+        match t.files[c.file].1 {
+            Lang::C => {
+                return Target::found(c::target(
+                    c,
+                    &s.cands,
+                    t.defs,
+                    t.files,
+                    &self.c_seen[c.file],
+                ));
+            }
+            Lang::Cobol => return Target::found(cobol::target(c, &self.cobol_ix)),
+            _ => {}
+        }
+        if let Some((d, rule)) = self.typed(s) {
+            return Target::Def(d, rule);
+        }
+        // `Builder::new()` on a Rust type that the file imports (#406). A name defined here or once in the project is
+        // `type_path` below; an import would otherwise reach any `new` of its crate.
+        if s.rust
+            && !c.member
+            && t.imports[c.file].contains_key(&c.qualifier)
+            && let Some(d) = self
+                .res
+                .rust
+                .path_method(&c.qualifier, &c.name, c.file, c.args)
+        {
+            return Target::Def(d, "type_path");
+        }
+        if !s.same.is_empty()
+            // A name imported at the top of the file wins over a same-file definition of it (hono's
+            // `Deno.upgradeWebSocket = ...` in a test). Only the top: `use super::f` inside `mod tests` must not hide `f`.
+            && ((s.bare && !t.top_imports[c.file].contains(&c.name))
+                || ["self", "this", "Self"].contains(&c.qualifier.as_str()))
+        {
+            return Target::Def(s.same[0], "same_file");
+        }
+        if let Some(module) = s.via {
+            return self.through_import(s, module);
+        }
+        if c.member {
+            return Target::None; // a method on some value: its type is unknown here, and std or a dependency may define it
+        }
+        self.through_path(s)
+    }
+
+    /// A method call on a receiver whose type the method tables can follow.
+    fn typed(&self, s: &Scope<'_>) -> Option<(usize, &'static str)> {
+        let (c, res) = (s.c, self.res);
+        let d = c
+            .recv
+            .as_ref()
+            .and_then(|(b, st)| res.type_of(b, st, c.file))
+            .and_then(|(ty, file)| res.method(&ty, &c.name, file, c.args))?;
+        let by_field = !s.rust
+            && c.recv.as_ref().is_some_and(|(_, st)| {
+                st.iter()
+                    .rev()
+                    .find(|x| !matches!(x, Step::Try))
+                    .is_some_and(|x| matches!(x, Step::Field(_)))
+            });
+        let by_return =
+            matches!(&c.recv, Some((Base::Call(f), _)) if res.owner(f, c.file).is_none());
+        Some((
+            d,
+            if by_field {
+                "field_type"
+            } else if by_return {
+                "return_type"
+            } else {
+                "receiver_type"
+            },
+        ))
+    }
+
+    /// A name or qualifier the file imports from `module`.
+    fn through_import(&self, s: &Scope<'_>, module: &str) -> Target {
+        let (c, t) = (s.c, self.res.t);
+        if !t.local(module, c.file) {
+            // A call into an outside package: counted for the architecture map, never linked.
+            return Target::Outside(package_of(t.files[c.file].1, module));
+        }
+        let found = self.import_candidates(s, module);
+        match t.pick(&narrow(t.defs, &found, c.args)) {
+            Some(d) => Target::Def(d, "import"),
+            None => Target::None,
+        }
+    }
+
+    /// The definitions a project module's import reaches, before they are narrowed to one.
+    fn import_candidates(&self, s: &Scope<'_>, module: &str) -> Vec<usize> {
+        let (c, t) = (s.c, self.res.t);
+        let lang = t.files[c.file].1;
+        match t.crates.get(first(module)) {
+            // From a workspace crate: its definitions, narrowed by the module path inside it when one is given.
+            Some(home) => {
+                let inside: Vec<usize> = s
+                    .cands
+                    .iter()
+                    .copied()
+                    .filter(|&x| t.files[t.defs[x].file].0.starts_with(home.as_str()))
+                    .collect();
+                if module.contains("::") && t.in_module(&inside, module).len() == 1 {
+                    t.in_module(&inside, module)
+                } else {
+                    inside
+                }
+            }
+            // A relative or tsconfig/jsconfig-aliased JavaScript/TypeScript import names one file: `./websocket` or
+            // `@/lib/ws`, as a file or a folder's index; `adapter/bun/` must not reach `helper/websocket/` (hono, 18 Nov 2026).
+            None if matches!(lang, Lang::Ts | Lang::Tsx | Lang::Js)
+                && (module.starts_with('.')
+                    || resolve_js_alias(t.tsconfigs, &t.files[c.file].0, module, t.js_stems)
+                        .is_some()) =>
+            {
+                // A name reaches through a barrel's re-exports bare or through `import * as ns`; a class
+                // (`Foo.create()`) could name any member, so it stays on the module's own definitions.
+                let follow = c.qualifier.is_empty() || t.namespaces[c.file].contains(&c.qualifier);
+                self.res
+                    .js
+                    .exported(c.file, module, &c.name, follow)
+                    .into_iter()
+                    .filter(|&x| !c.is_new || t.defs[x].class)
+                    .collect()
+            }
+            // A Python package: the definition its imports reach, or else the module's own by name.
+            None if lang == Lang::Python => match self.res.py.call_defs(c)[..] {
+                [one] => vec![one],
+                _ => t.in_module(&s.cands, module),
+            },
+            None => t.in_module(&s.cands, module),
+        }
+    }
+
+    /// A call not made through an import: `Type::f()`, `Class.f()`, or `crate::f()` and `module::f()`.
+    fn through_path(&self, s: &Scope<'_>) -> Target {
+        let (c, t) = (s.c, self.res.t);
+        let by_type = if s.rust {
+            // Rust: only a method of that very type. The file rule linked `ByteBuf::default()` (derived) to a neighbour's
+            // `impl Default for Phase` (brotli, 18 Nov 2026).
+            self.res
+                .rust
+                .path_method(&c.qualifier, &c.name, c.file, c.args)
+        } else {
+            self.owned_by(s, &c.qualifier)
+        };
+        if let Some(one) = by_type {
+            return Target::Def(one, "type_path");
+        }
+        if s.rust && self.res.rust.rtype(&c.qualifier, c.file, false).is_some() {
+            return Target::None; // a project type without that method: derived, a trait default, or a trait from a dependency
+        }
+        if c.qualifier.is_empty() {
+            // A bare name defined in another file, not imported: measured 0 right in 12 (17 Nov 2026), so never linked.
+            return Target::None;
+        }
+        // `footnote_core::hash()`, `store::open()`: the qualifier names a crate (its folder) or a module (its file).
+        let found: Vec<usize> = match t.crates.get(c.qualifier.as_str()) {
+            Some(d) => s
+                .cands
+                .iter()
+                .copied()
+                .filter(|&x| t.files[t.defs[x].file].0.starts_with(d.as_str()))
+                .collect(),
+            None => t.in_module(&s.cands, &c.qualifier),
+        };
+        match found.as_slice() {
+            [one] => Target::Def(*one, "module_path"),
+            _ => Target::None,
+        }
+    }
+
+    /// `Type::f()` or `Class.f()`: the `f` defined in the file that defines `Type`, when that is one definition.
+    fn owned_by(&self, s: &Scope<'_>, q: &str) -> Option<usize> {
+        if q.is_empty() {
+            return None;
+        }
+        let t = self.res.t;
+        let homes: HashSet<usize> = t
+            .by_name
+            .get(q)
+            .into_iter()
+            .flatten()
+            .filter(|&&d| t.defs[d].kind == "type")
+            .map(|&d| t.defs[d].file)
+            .collect();
+        let in_homes: Vec<usize> = s
+            .cands
+            .iter()
+            .copied()
+            .filter(|d| homes.contains(&t.defs[*d].file))
+            .collect();
+        t.pick(&narrow(t.defs, &in_homes, s.c.args))
+    }
+
+    fn link_to(&mut self, c: &Call, target: usize, rule: &'static str) {
+        let mut roles = if c.in_macro { MACRO_ARG } else { 0 };
+        let occ_rule = if rule == "propagated_literal" {
+            roles |= PROPAGATED_LITERAL;
+            "propagated_literal"
+        } else {
+            ""
+        };
+        self.docs[c.file].occurrences.push(Occurrence {
+            range: c.range,
+            symbol: symbol(self.project, self.res.t, &self.res.t.defs[target]),
+            roles,
+            enclosing: None,
+            rule: occ_rule,
+        });
+        self.log_rule(c, target, rule);
+        self.resolved += 1;
+    }
+
+    /// FOOTNOTE_CODE_RULES: the call's file, line and name, the target's file and the rule.
+    fn log_rule(&mut self, c: &Call, target: usize, rule: &str) {
+        let t = self.res.t;
+        self.rules.push(format!(
+            "{}\t{}\t{}\t{}\t{rule}",
+            t.files[c.file].0,
+            c.range[0] + 1,
+            c.name,
+            t.files[t.defs[target].file].0
+        ));
+    }
+
+    /// An unresolved call: the opt-in guess tier first, then the report, so an agent knows where to grep.
+    fn report_unresolved(&mut self, s: &Scope<'_>) {
+        let (c, t) = (s.c, self.res.t);
+        // Tried and dropped (19 Nov 2026): a name defined once in the project (member 0.04 to 0.69, bare 0.0 to 0.65 precision).
+        if self.guesses
+            && let Some(d) = self.by_receiver_name(c)
+        {
+            self.docs[c.file].occurrences.push(Occurrence {
+                range: c.range,
+                symbol: symbol(self.project, t, &t.defs[d]),
+                roles: GUESS,
+                enclosing: None,
+                rule: "guess_receiver_name",
+            });
+            self.log_rule(c, d, "guess_receiver_name");
+        }
+        // Five candidates at most, the nearest first (#406): this file, the imported module, this crate, then the longest
+        // shared folder.
+        let mut near: Vec<usize> = s.cands.clone();
+        near.sort_by_cached_key(|&d| {
+            let at = &t.files[t.defs[d].file].0;
+            let shared = at
+                .split('/')
+                .zip(t.files[c.file].0.split('/'))
+                .take_while(|(x, y)| x == y)
+                .count();
+            let imported = s.via.is_some_and(|m| match t.crates.get(first(m)) {
+                Some(dir) if s.rust => at.starts_with(dir.as_str()),
+                _ => !t.in_module(&[d], m).is_empty(),
+            });
+            (
+                t.defs[d].file != c.file,
+                !imported,
+                t.rust_dir[t.defs[d].file] != t.rust_dir[c.file],
+                std::cmp::Reverse(shared),
+            )
+        });
+        self.docs[c.file].unresolved.push(Unresolved {
+            line: c.range[0] + 1,
+            name: c.name.clone(),
+            candidates: near
+                .iter()
+                .take(5)
+                .map(|&d| format!("{}:{}", t.files[t.defs[d].file].0, t.defs[d].range[0] + 1))
+                .collect(),
+        });
+    }
+
+    /// `store.save()`: a receiver named like a project type (`Store`, `my_store` -> `MyStore`), when that type has the method.
+    fn by_receiver_name(&self, c: &Call) -> Option<usize> {
+        let ty: String = c
+            .qualifier
+            .split('_')
+            .map(|w| {
+                let mut ch = w.chars();
+                ch.next()
+                    .map(|f| f.to_uppercase().chain(ch).collect::<String>())
+                    .unwrap_or_default()
+            })
+            .collect();
+        (c.member && !ty.is_empty() && c.qualifier.chars().all(is_ident))
+            .then(|| self.res.method(&ty, &c.name, c.file, c.args))
+            .flatten()
+    }
+}
+
+/// The SCIP-style symbol of a definition.
+fn symbol(project: &str, t: &Tables<'_>, d: &Def) -> String {
+    format!(
+        "treesitter local {project} . {}/{}:{}{}",
+        t.files[d.file].0,
+        d.name,
+        d.range[0],
+        match d.kind {
+            "function" => "().",
+            "module" => "/",
+            _ => "#",
+        }
+    )
+}
