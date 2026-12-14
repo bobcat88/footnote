@@ -1,26 +1,16 @@
 import { cleanup, render, screen } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
-const footnoteMock = vi.fn();
-
-vi.mock("./data.js", async () => {
-  const actual = await vi.importActual("./data.js");
-  return {
-    ...actual,
-    inApp: false,
-    footnote: (...args) => footnoteMock(...args),
-    pollVisible: (fn) => {
-      fn();
-      return () => {};
-    },
-    reportReady: vi.fn(),
-    switchTo: vi.fn(),
-  };
-});
-
 import Mini from "./Mini.jsx";
 
+const immediatePoll = (fn) => {
+  fn();
+  return () => {};
+};
+
 describe("Mini window", () => {
+  const footnoteMock = vi.fn();
+
   beforeEach(() => {
     footnoteMock.mockReset();
     Element.prototype.scrollTo = vi.fn();
@@ -59,7 +49,7 @@ describe("Mini window", () => {
       return Promise.resolve({});
     });
 
-    render(<Mini />);
+    render(<Mini run={footnoteMock} poll={immediatePoll} />);
 
     expect(await screen.findByText("42")).toBeTruthy();
     expect(screen.getByText("5 saved · 19 recalls this week")).toBeTruthy();

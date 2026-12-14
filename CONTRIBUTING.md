@@ -15,6 +15,25 @@ python scripts/setup_tests.py     # prepares all of it: .venv, the test models, 
 
 All three must pass. Tests that need a model are in `tests/hybrid*.rs`; they use the models under `artifacts/models/`.
 
+### Agent lint rules
+
+`scripts/check.sh` starts with small custom checks (each under a second, stdlib only) for the mistakes agents repeat: dropped results on writes, `unsafe` without `// SAFETY:`, unchecked indexing and arithmetic in the SCIP, PDF and Office parsers, a network crate outside `footnote-library` and `footnote`, a crate dependency against the layering of [ADR 0001](docs/adr/0001-repository-structure.md), blind `except` / `shell=True` / missing timeouts in Python scripts, and Launcher JavaScript that mocks modules, lacks a colocated test, misnames a component or writes a raw color or size. A failure names the `file:line`, what to write instead and the section of [docs/RUST-RULES.md](docs/RUST-RULES.md#6-agent-directing-lint-rules) that explains it. Rules that existing code still breaks are ratcheted: today's count per file is in `scripts/lint-baseline.json` and only goes down (`--update-baseline` after you fix some; never raise it). Run one directly: `python scripts/lint_rust_rules.py`, `python scripts/check_network_boundary.py`, `node scripts/lint_launcher.mjs`.
+
+### Where tests live
+
+`python scripts/check_repo_hygiene.py --strict` fails a test outside the place `scripts/check.sh` runs it from:
+
+| Tests for | Live in | Run by |
+|---|---|---|
+| Rust units | a `#[cfg(test)] mod tests` (or a sibling `tests.rs` / `*_tests.rs`) under `src/` | `cargo test` |
+| Rust integration | `tests/` (root binary) or `crates/<name>/tests/` | `cargo test` |
+| Python scripts | `scripts/test_*.py`, directly in `scripts/` (unittest discovery does not enter subfolders) | `unittest discover` |
+| Launcher logic and components | `apps/launcher/src/<module>.test.js` / `.test.jsx`, next to the module | `node --test`, `vitest` |
+| Node scripts | `scripts/<name>.test.mjs` | `node --test` |
+| Test data | `tests/fixtures/` | read by the tests |
+
+`skills/` ships its own packages and keeps its own layout.
+
 ## Build and install a local release binary
 
 The engine links no llama.cpp (#458). GGUF models such as `jina-v5-nano` run on the optional GGUF runtime

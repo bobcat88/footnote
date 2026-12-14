@@ -112,6 +112,61 @@ class TestCheckRepoHygiene(unittest.TestCase):
         # 6 violating bench files + 3 violating docs files = 9
         self.assertEqual(report.target_cleanup_delta, 9)
 
+    def test_tests_in_their_folders_pass(self) -> None:
+        files = CLEAN_SAMPLE + [
+            "scripts/test_check_repo_hygiene.py",
+            "scripts/lint_launcher.test.mjs",
+            "apps/launcher/src/format.test.js",
+            "apps/launcher/src/Plugins.test.jsx",
+            "crates/core/tests/audit.rs",
+            "skills/foo/scripts/test_bar.py",
+            "skills/foo/scripts/tests/bar.test.mjs",
+            "tests/fixtures/lean-search/pytest-traceback.txt",
+        ]
+        self.assertEqual(hygiene.find_misplaced_tests(files), [])
+        self.assertFalse(hygiene.analyze_files(files).has_violations)
+
+    def test_misplaced_tests_are_flagged_with_the_convention(self) -> None:
+        files = CLEAN_SAMPLE + [
+            "scripts/sub/test_nested.py",
+            "tools/embed_test.py",
+            "site/build.test.mjs",
+            "apps/launcher/src-tauri/ui.test.js",
+            "tests/notes.txt",
+            "crates/core/tests/data.json",
+        ]
+        found = hygiene.find_misplaced_tests(files)
+        self.assertEqual(
+            [f.split(":", 1)[0] for f in found],
+            [
+                "apps/launcher/src-tauri/ui.test.js",
+                "crates/core/tests/data.json",
+                "scripts/sub/test_nested.py",
+                "site/build.test.mjs",
+                "tests/notes.txt",
+                "tools/embed_test.py",
+            ],
+        )
+        self.assertIn("directly in scripts/", found[2])
+        self.assertIn("tests/fixtures/", found[1])
+        report = hygiene.analyze_files(files)
+        self.assertTrue(report.has_violations)
+        self.assertEqual(len(report.misplaced_tests), 6)
+
+    def test_rust_tests_outside_src_and_tests_are_flagged_by_content(self) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            tmp = Path(tmpdir)
+            (tmp / "bench").mkdir()
+            (tmp / "crates" / "core" / "src").mkdir(parents=True)
+            (tmp / "bench" / "probe.rs").write_text("fn a() {}\n\n#[test]\nfn t() {}\n", encoding="utf-8")
+            (tmp / "bench" / "plain.rs").write_text("fn a() {}\n", encoding="utf-8")
+            (tmp / "crates" / "core" / "src" / "lib.rs").write_text("#[cfg(test)]\nmod t {}\n", encoding="utf-8")
+            files = ["bench/probe.rs", "bench/plain.rs", "crates/core/src/lib.rs"]
+            found = hygiene.find_misplaced_tests(files, root=tmp)
+            self.assertEqual(len(found), 1)
+            self.assertTrue(found[0].startswith("bench/probe.rs:3: Rust tests live in tests/"))
+            self.assertEqual(hygiene.find_misplaced_tests(files), [])  # no root: paths only
+
     def test_cli_exit_codes_report_vs_strict_and_json(self) -> None:
         dirty = CLEAN_SAMPLE + ["docs/roadmap/BACKLOG.md"]
 

@@ -15,13 +15,13 @@ const readSlide = () => {
   try { return Number(localStorage.getItem(KEY)) || 0; } catch { return 0; }
 };
 
-function useEngine(args, every) {
+function useEngine(args, every, run = footnote, poll = pollVisible) {
   const [v, setV] = useState({});
   const key = args.join(" ");
   useEffect(() => {
     let live = true;
-    const stop = pollVisible(
-      () => footnote(...args).then((data) => live && setV({ data }), (error) => live && setV({ error: String(error) })),
+    const stop = poll(
+      () => run(...args).then((data) => live && setV({ data }), (error) => live && setV({ error: String(error) })),
       every,
       { immediate: true },
     );
@@ -30,20 +30,20 @@ function useEngine(args, every) {
       stop();
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [key, every]);
+  }, [key, every, run, poll]);
   return v;
 }
 
-export default function Mini() {
+export default function Mini({ run = footnote, poll = pollVisible } = {}) {
   useEffect(() => {
     if (!inApp) return;
     const id = requestAnimationFrame(() => { reportReady().catch(() => {}); });
     return () => cancelAnimationFrame(id);
   }, []);
-  const status = useEngine(["status", "--memory"], 30_000);
-  const usage = useEngine(["usage", "--days", "1"], 60_000);
-  const projects = useEngine(["projects"], 60_000);
-  const options = useEngine(["options"], 60_000);
+  const status = useEngine(["status", "--memory"], 30_000, run, poll);
+  const usage = useEngine(["usage", "--days", "1"], 60_000, run, poll);
+  const projects = useEngine(["projects"], 60_000, run, poll);
+  const options = useEngine(["options"], 60_000, run, poll);
   const track = useRef(null);
   const [at, setAt] = useState(readSlide);
 

@@ -53,6 +53,12 @@ INLINE_LINK_RE = re.compile(r"!?\[[^\[\]]*\]\(([^)\r\n]+)\)")
 REF_DEF_RE = re.compile(r"^[ \t]{0,3}\[[^\]]+\]:[ \t]*(.+)$")
 URL_SCHEME_RE = re.compile(r"^[A-Za-z][A-Za-z0-9+.-]*:")
 
+# Where tests live (#327, CONTRIBUTING.md "Where tests live"). skills/ ships its own packages and keeps its own layout.
+PY_TEST_RE = re.compile(r"(?:^|/)(?:test_[^/]+|[^/]+_test)\.py$")
+JS_TEST_RE = re.compile(r"\.(?:test|spec)\.(?:m?js|cjs|jsx|tsx?)$")
+RUST_TEST_RE = re.compile(r"#\[\s*(?:tokio::)?test\b|#\[cfg\(test\)\]")
+TEST_DIRS = frozenset({"src", "tests", "benches", "examples"})
+
 
 @dataclass
 class HygieneReport:
@@ -67,6 +73,7 @@ class HygieneReport:
     one_off_scripts: list[str] = field(default_factory=list)
     internal_docs_files: list[str] = field(default_factory=list)
     broken_doc_links: list[str] = field(default_factory=list)
+    misplaced_tests: list[str] = field(default_factory=list)
 
     @property
     def violation_files(self) -> set[str]:
@@ -88,6 +95,7 @@ class HygieneReport:
             or self.one_off_scripts
             or self.internal_docs_files
             or self.broken_doc_links
+            or self.misplaced_tests
         )
 
     @property
@@ -116,6 +124,7 @@ class HygieneReport:
                 "one_off_scripts": self.one_off_scripts,
                 "internal_docs_files": self.internal_docs_files,
                 "broken_doc_links": self.broken_doc_links,
+                "misplaced_tests": self.misplaced_tests,
             },
             "violation_counts": {
                 "disallowed_top_level": len(self.disallowed_top_level),
@@ -125,6 +134,7 @@ class HygieneReport:
                 "one_off_scripts": len(self.one_off_scripts),
                 "internal_docs_files": len(self.internal_docs_files),
                 "broken_doc_links": len(self.broken_doc_links),
+                "misplaced_tests": len(self.misplaced_tests),
             },
             "target_cleanup_delta": self.target_cleanup_delta,
             "has_violations": self.has_violations,
@@ -272,6 +282,46 @@ def find_broken_doc_links(files: list[str], root: Path = ROOT) -> list[str]:
     return broken
 
 
+def _rust_has_tests(text: str) -> int:
+    """Line number of the first test attribute in Rust source, or 0."""
+    m = RUST_TEST_RE.search(text)
+    return text.count("\n", 0, m.start()) + 1 if m else 0
+
+
+def find_misplaced_tests(files: list[str], root: Path | None = None) -> list[str]:
+    """Tests outside the places scripts/check.sh runs them from (see CONTRIBUTING.md "Where tests live")."""
+    out: list[str] = []
+    for raw in sorted(files):
+        path = raw.replace("\\", "/")
+        if path.startswith("skills/"):
+            continue
+        parts = path.split("/")
+        if PY_TEST_RE.search(path) and not (len(parts) == 2 and parts[0] == "scripts"):
+            out.append(
+                f"{path}:1: Python tests live directly in scripts/ as test_*.py; "
+                "unittest discover in scripts/check.sh does not enter subfolders"
+            )
+        elif JS_TEST_RE.search(path) and not (
+            path.startswith("apps/launcher/src/") or (len(parts) == 2 and parts[0] == "scripts")
+        ):
+            out.append(
+                f"{path}:1: JS tests live next to their module in apps/launcher/src/ "
+                "(or in scripts/ for Node scripts); scripts/check.sh runs no others"
+            )
+        elif "tests" in parts[:-1] and not path.endswith(".rs") and "fixtures" not in parts[:-1]:
+            out.append(f"{path}:1: data under tests/ lives in tests/fixtures/")
+        elif path.endswith(".rs") and root is not None and not TEST_DIRS.intersection(parts[:-1]):
+            try:
+                line = _rust_has_tests((root / path).read_text(encoding="utf-8", errors="replace"))
+            except OSError:
+                line = 0
+            if line:
+                out.append(
+                    f"{path}:{line}: Rust tests live in tests/, crates/<name>/tests/ or a #[cfg(test)] module under src/"
+                )
+    return out
+
+
 def analyze_files(
     files: list[str],
     bench_budget: int = DEFAULT_BENCH_BUDGET,
@@ -313,6 +363,7 @@ def analyze_files(
     bench_count = counts.get("bench", 0)
     bench_over_budget = max(0, bench_count - bench_budget)
     broken_doc_links = find_broken_doc_links(files, root=root) if root is not None else []
+    misplaced_tests = find_misplaced_tests(files, root=root)
 
     ordered_counts = dict(sorted(counts.items(), key=lambda kv: (-kv[1], kv[0])))
 
@@ -328,6 +379,7 @@ def analyze_files(
         one_off_scripts=one_off_scripts,
         internal_docs_files=internal_docs_files,
         broken_doc_links=broken_doc_links,
+        misplaced_tests=misplaced_tests,
     )
 
 
@@ -368,6 +420,9 @@ def format_report(report: HygieneReport, max_samples: int = 10) -> str:
     lines.append(
         f"  - Broken relative docs links   : {len(report.broken_doc_links)}"
     )
+    lines.append(
+        f"  - Tests outside their folders  : {len(report.misplaced_tests)}"
+    )
 
     def _emit_section(title: str, items: list[str]) -> None:
         if not items:
@@ -385,6 +440,7 @@ def format_report(report: HygieneReport, max_samples: int = 10) -> str:
     _emit_section("One-off scripts (*_trial.py / *_replay.py in bench/ or docs/)", report.one_off_scripts)
     _emit_section("Internal docs (docs/research/ and docs/roadmap/)", report.internal_docs_files)
     _emit_section("Broken relative links in docs/**/*.md", report.broken_doc_links)
+    _emit_section("Tests outside the folders check.sh runs (CONTRIBUTING.md, Where tests live)", report.misplaced_tests)
 
     lines.append("")
     if report.has_violations:

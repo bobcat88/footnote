@@ -9,12 +9,22 @@
  *   - no-var: `var` declarations
  *   - eqeqeq-null: loose `==` / `!=` (except `== null` / `!= null`)
  *
+ * Ratcheted rules (#327, baseline in scripts/lint-baseline.json, counts only go down):
+ *   - no-module-mock: vi.mock / vi.doMock / jest.mock / mock.module in tests
+ *   - colocated-test: every logic `*.js` module has a sibling `*.test.js`
+ *   - component-filename: a PascalCase `*.jsx` file exports the component it is named after
+ *   - raw-color / raw-size: colors, font sizes and radii written inline instead of as styles.css tokens
+ *
  * Suppression: `// lint-ignore: <rule> — <reason>` on the same line or line immediately above.
+ * `--update-baseline` lowers the recorded counts to today's (it never raises one).
  */
 
 import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
+
+const HERE = path.dirname(fileURLToPath(import.meta.url));
+const BASELINE_PATH = path.join(HERE, "lint-baseline.json");
 
 const REGEX_PREV_PUNCT = new Set([
   "=", "(", "[", "{", ",", ";", ":", "!", "&", "|", "?", "+", "-", "*", "%",
@@ -47,6 +57,7 @@ function isDigit(ch) {
 export function tokenize(source) {
   const tokens = [];
   const comments = [];
+  const strings = []; // text of every string and template chunk, for the design-token rules
   let i = 0;
   let line = 1;
   let col = 1;
@@ -116,6 +127,7 @@ export function tokenize(source) {
     // String literal
     if (ch === "'" || ch === '"') {
       const quote = advance();
+      const textStart = i;
       while (i < len && source[i] !== quote) {
         if (source[i] === "\\") {
           advance();
@@ -124,6 +136,7 @@ export function tokenize(source) {
           advance();
         }
       }
+      strings.push({ text: source.slice(textStart, i), line: startLine });
       if (i < len) advance();
       tokens.push({ type: "string", value: quote, line: startLine, col: startCol });
       continue;
@@ -221,16 +234,19 @@ export function tokenize(source) {
   function scanTemplateChunk() {
     const chunkLine = line;
     const chunkCol = col;
+    const chunkStart = i;
     while (i < len) {
       const c = source[i];
       if (c === "\\") {
         advance();
         if (i < len) advance();
       } else if (c === "`") {
+        strings.push({ text: source.slice(chunkStart, i), line: chunkLine });
         advance();
         tokens.push({ type: "string", value: "`", line: chunkLine, col: chunkCol });
         return;
       } else if (c === "$" && source[i + 1] === "{") {
+        strings.push({ text: source.slice(chunkStart, i), line: chunkLine });
         advance();
         advance();
         templateBraceStack.push(0);
@@ -241,7 +257,7 @@ export function tokenize(source) {
     }
   }
 
-  return { tokens, comments };
+  return { tokens, comments, strings };
 }
 
 function buildSuppressionMap(comments) {
@@ -370,39 +386,292 @@ export function lintSource(source, filePath = "<input>") {
   return findings;
 }
 
+// ---------------------------------------------------------------------------------------------
+// Ratcheted rules (#327): structure and design-token rules rolled out by baseline.
+//
+// A rule that already has findings records its count per file in scripts/lint-baseline.json. A file may
+// never exceed its count (a new file: zero), and a file under its count fails too until the baseline is
+// lowered with `--update-baseline`, so the number only goes down. A rule with no entry is an error at the
+// first finding. The same file and rules of thought drive scripts/agent_lint.py.
+// ---------------------------------------------------------------------------------------------
+
+export const RATCHET_RULES = [
+  "no-module-mock",
+  "colocated-test",
+  "component-filename",
+  "raw-color",
+  "raw-size",
+];
+
+export const RATCHET_HELP = {
+  "no-module-mock":
+    "Do not mock modules (vi.mock, jest.mock, mock.module): take the dependency as a parameter or prop and pass a plain fake in the test. See docs/RUST-RULES.md#launcher-javascript.",
+  "colocated-test":
+    "Add <module>.test.js next to every logic module (node --test runs it in scripts/check.sh). See docs/RUST-RULES.md#launcher-javascript.",
+  "component-filename":
+    "Name a component file after the component it exports (Library.jsx exports Library, default or named). See docs/RUST-RULES.md#launcher-javascript.",
+  "raw-color":
+    "Use a color token (var(--acc), var(--panel), ...) from :root in apps/launcher/src/styles.css; define a new color there, not inline. See DESIGN.md section 11 and docs/RUST-RULES.md#launcher-javascript.",
+  "raw-size":
+    "Use a size token (var(--t-m) for text, var(--r-card) or var(--r-ctl) for radius) from apps/launcher/src/styles.css, not a raw px/rem value. See DESIGN.md section 11 and docs/RUST-RULES.md#launcher-javascript.",
+};
+
+const COLOR_RE = /(?<![\w&])#(?:[0-9a-fA-F]{8}|[0-9a-fA-F]{6}|[0-9a-fA-F]{3,4})\b|\b(?:rgba?|hsla?|oklch|oklab|lab|lch)\(/g;
+const SIZE_RE = /(?<![\w.#-])\d*\.?\d+(?:px|rem|em)\b/g;
+const SIZE_DECL_RE = /(?<![\w-])(?:font-size|border(?:-(?:top|bottom)-(?:left|right))?-radius)\s*:\s*([^;}]*)/g;
+// Logic modules whose tests would only restate data.
+const COLOCATION_EXEMPT = new Set(["fixtures.js"]);
+
+const isTestPath = (p) => /\.test\.jsx?$/.test(p);
+const baseName = (p) => p.slice(p.lastIndexOf("/") + 1);
+const blankKeepingNewlines = (text) => text.replace(/[^\n]/g, " ");
+
+function exportedNames(tokens) {
+  const names = new Set();
+  const punct = (t, v) => t && t.type === "punct" && t.value === v;
+  for (let i = 0; i < tokens.length; i++) {
+    const t = tokens[i];
+    if (!(t.type === "ident" && t.value === "export")) continue;
+    let j = i + 1;
+    if (tokens[j]?.type === "ident" && tokens[j].value === "default") {
+      j++;
+      if (tokens[j]?.type === "ident" && ["async", "function", "class"].includes(tokens[j].value)) {
+        j++;
+        if (tokens[j]?.type === "ident" && tokens[j].value === "function") j++;
+        if (punct(tokens[j], "*")) j++;
+      }
+      if (tokens[j]?.type === "ident") names.add(tokens[j].value);
+      continue;
+    }
+    if (punct(tokens[j], "{")) {
+      j++;
+      let last = null;
+      while (j < tokens.length && !punct(tokens[j], "}")) {
+        if (tokens[j].type === "ident") {
+          if (tokens[j].value === "as") {
+            j++;
+            if (tokens[j]?.type === "ident") names.add(tokens[j].value);
+            last = null;
+          } else {
+            if (last) names.add(last);
+            last = tokens[j].value;
+          }
+        } else if (punct(tokens[j], ",") && last) {
+          names.add(last);
+          last = null;
+        }
+        j++;
+      }
+      if (last) names.add(last);
+      continue;
+    }
+    while (tokens[j]?.type === "ident" && ["async", "function", "const", "let", "class"].includes(tokens[j].value)) j++;
+    if (tokens[j]?.type === "ident") names.add(tokens[j].value);
+  }
+  return names;
+}
+
+function cssWithoutTokens(source) {
+  // Comments and custom-property declarations (`--token: value;`, where tokens are defined) are blanked, lines kept.
+  return source
+    .replace(/\/\*[\s\S]*?\*\//g, blankKeepingNewlines)
+    .replace(/--[\w-]+\s*:[^;]*;/g, blankKeepingNewlines);
+}
+
+function lineOf(text, index) {
+  let line = 1;
+  for (let k = text.indexOf("\n"); k !== -1 && k < index; k = text.indexOf("\n", k + 1)) line++;
+  return line;
+}
+
+/** files: [{ path, source }] with `/` separators. Returns findings for the ratcheted rules. */
+export function lintStructure(files) {
+  const findings = [];
+  const paths = new Set(files.map((f) => f.path));
+  const add = (file, line, rule, message) => findings.push({ file, line, col: 1, rule, message });
+
+  for (const { path: file, source } of files) {
+    const name = baseName(file);
+    const test = isTestPath(file);
+
+    if (file.endsWith(".css")) {
+      const css = cssWithoutTokens(source);
+      for (const m of css.matchAll(COLOR_RE)) {
+        add(file, lineOf(css, m.index), "raw-color", `raw color \`${m[0]}\` outside a custom-property token`);
+      }
+      for (const decl of css.matchAll(SIZE_DECL_RE)) {
+        for (const m of decl[1].matchAll(SIZE_RE)) {
+          add(file, lineOf(css, decl.index), "raw-size", `raw size \`${m[0]}\` in \`${decl[0].split(":")[0].trim()}\``);
+        }
+      }
+      continue;
+    }
+
+    const { tokens, strings } = tokenize(source);
+
+    if (test) {
+      for (let i = 0; i + 2 < tokens.length; i++) {
+        const [a, dot, b] = [tokens[i], tokens[i + 1], tokens[i + 2]];
+        if (a.type !== "ident" || dot.value !== "." || b.type !== "ident") continue;
+        const mocks =
+          ((a.value === "vi" || a.value === "jest") && (b.value === "mock" || b.value === "doMock")) ||
+          (a.value === "mock" && b.value === "module");
+        if (mocks) add(file, a.line, "no-module-mock", `\`${a.value}.${b.value}\` mocks a module`);
+      }
+      continue;
+    }
+
+    if (file.endsWith(".js") && !COLOCATION_EXEMPT.has(name) && !paths.has(file.replace(/\.js$/, ".test.js"))) {
+      add(file, 1, "colocated-test", `no ${name.replace(/\.js$/, ".test.js")} next to this logic module`);
+    }
+
+    if (file.endsWith(".jsx") && /^[A-Z]/.test(name)) {
+      const stem = name.replace(/\.jsx$/, "");
+      const exported = exportedNames(tokens);
+      if (!exported.has(stem)) {
+        const seen = [...exported].join(", ") || "nothing";
+        add(file, 1, "component-filename", `${name} does not export \`${stem}\` (exports: ${seen})`);
+      }
+    }
+
+    if (name !== "fixtures.js") {
+      for (const s of strings) {
+        for (const m of s.text.matchAll(COLOR_RE)) {
+          add(file, s.line + lineOf(s.text, m.index) - 1, "raw-color", `raw color \`${m[0]}\` in a string`);
+        }
+        for (const m of s.text.matchAll(SIZE_RE)) {
+          add(file, s.line + lineOf(s.text, m.index) - 1, "raw-size", `raw size \`${m[0]}\` in a string`);
+        }
+      }
+    }
+  }
+  return findings;
+}
+
+export function loadBaseline(file = BASELINE_PATH) {
+  try {
+    const raw = JSON.parse(fs.readFileSync(file, "utf8"));
+    return Object.fromEntries(Object.entries(raw).filter(([k]) => !k.startsWith("_")));
+  } catch (err) {
+    if (err && err.code === "ENOENT") return {};
+    throw err;
+  }
+}
+
+export function saveBaseline(data, file = BASELINE_PATH) {
+  const sorted = (o) => Object.fromEntries(Object.entries(o).sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0)));
+  const out = {
+    _doc: "Ratchet baselines for the agent lint rules (#327). Counts only go down; see docs/RUST-RULES.md#lint-ratchet.",
+  };
+  for (const rule of Object.keys(data).sort()) out[rule] = sorted(data[rule]);
+  fs.writeFileSync(file, `${JSON.stringify(out, null, 2)}\n`, "utf8");
+}
+
+function countByFile(findings, rule) {
+  const counts = {};
+  for (const f of findings) if (f.rule === rule) counts[f.file] = (counts[f.file] ?? 0) + 1;
+  return counts;
+}
+
+/** Returns { errors, stale } for the ratcheted rules against a baseline ({ rule: { file: count } }). */
+export function ratchet(findings, baseline, rules = RATCHET_RULES) {
+  const errors = [];
+  const stale = [];
+  for (const rule of rules) {
+    const allowed = baseline[rule] ?? {};
+    const current = countByFile(findings, rule);
+    for (const [file, count] of Object.entries(current).sort()) {
+      const base = allowed[file] ?? 0;
+      if (count > base) {
+        const note = base ? ` (baseline ${base}, now ${count})` : "";
+        for (const f of findings.filter((x) => x.rule === rule && x.file === file)) errors.push({ ...f, note });
+      }
+    }
+    for (const [file, base] of Object.entries(allowed).sort()) {
+      const count = current[file] ?? 0;
+      if (count < base) stale.push(`${file}: ${rule}: baseline ${base}, now ${count}; lower it with --update-baseline`);
+    }
+  }
+  return { errors, stale };
+}
+
+/** Baseline with every ratcheted rule set to today's counts (never raises one). */
+export function updatedBaseline(findings, baseline, rules = RATCHET_RULES) {
+  const next = { ...baseline };
+  for (const rule of rules) {
+    const current = countByFile(findings, rule);
+    const old = baseline[rule];
+    next[rule] = old
+      ? Object.fromEntries(Object.entries(current).map(([f, c]) => [f, Math.min(c, old[f] ?? c)]))
+      : current;
+  }
+  return next;
+}
+
+const LINT_EXTENSIONS = [".js", ".jsx", ".css"];
+
 function collectFiles(dirPath, out = []) {
   for (const entry of fs.readdirSync(dirPath, { withFileTypes: true })) {
     const full = path.join(dirPath, entry.name);
     if (entry.isDirectory()) {
       collectFiles(full, out);
-    } else if (entry.isFile() && (entry.name.endsWith(".js") || entry.name.endsWith(".jsx"))) {
+    } else if (entry.isFile() && LINT_EXTENSIONS.some((ext) => entry.name.endsWith(ext))) {
       out.push(full);
     }
   }
   return out;
 }
 
-export function lintDirectory(dirPath) {
+export function lintDirectory(dirPath, repoRoot = path.resolve(HERE, "..")) {
   const files = collectFiles(dirPath).sort();
   const findings = [];
+  const loaded = [];
   for (const file of files) {
-    const src = fs.readFileSync(file, "utf8");
-    findings.push(...lintSource(src, file));
+    const source = fs.readFileSync(file, "utf8");
+    const rel = path.relative(repoRoot, file).replaceAll("\\", "/");
+    loaded.push({ path: rel, source });
+    if (!file.endsWith(".css")) findings.push(...lintSource(source, file));
   }
-  return { filesScanned: files.length, findings };
+  const structure = lintStructure(loaded); // repo-relative paths, the baseline keys
+  return { filesScanned: files.length, findings, structure };
 }
 
 const isMain = process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url);
 if (isMain) {
-  const targetDir = process.argv[2] ? path.resolve(process.argv[2]) : path.resolve("apps/launcher/src");
-  const { filesScanned, findings } = lintDirectory(targetDir);
-  if (findings.length > 0) {
-    for (const f of findings) {
-      const rel = path.relative(process.cwd(), f.file).replaceAll("\\", "/");
-      console.error(`${rel}:${f.line}:${f.col} [${f.rule}] ${f.message}`);
-    }
-    console.error(`Launcher lint failed: ${findings.length} finding(s) across ${filesScanned} files.`);
+  const args = process.argv.slice(2);
+  const update = args.includes("--update-baseline");
+  const dirArg = args.find((a) => !a.startsWith("--"));
+  const targetDir = dirArg ? path.resolve(dirArg) : path.resolve("apps/launcher/src");
+  const repoRoot = path.resolve(HERE, "..");
+  const rel = (file) => path.relative(repoRoot, file).replaceAll("\\", "/");
+  const { filesScanned, findings, structure } = lintDirectory(targetDir, repoRoot);
+
+  const relStructure = structure;
+  let baseline = loadBaseline();
+  if (update) {
+    baseline = updatedBaseline(relStructure, baseline);
+    saveBaseline(baseline);
+  }
+  const { errors, stale } = ratchet(relStructure, baseline);
+
+  for (const f of findings) {
+    console.error(`${rel(f.file)}:${f.line}:${f.col} [${f.rule}] ${f.message}`);
+  }
+  for (const f of errors) {
+    console.error(`${f.file}:${f.line}:${f.col} [${f.rule}] ${f.message}${f.note}`);
+  }
+  for (const line of stale) console.error(line);
+  const failed = findings.length + errors.length + stale.length;
+  if (failed > 0) {
+    const hinted = new Set(errors.map((f) => f.rule));
+    for (const rule of RATCHET_RULES) if (hinted.has(rule)) console.error(`launcher-lint: [${rule}] ${RATCHET_HELP[rule]}`);
+    console.error(`Launcher lint failed: ${failed} finding(s) across ${filesScanned} files.`);
     process.exit(1);
   }
-  console.log(`Launcher lint clean: 0 findings across ${filesScanned} files.`);
+  const summary = RATCHET_RULES.map((rule) => {
+    const now = relStructure.filter((f) => f.rule === rule).length;
+    const base = Object.values(baseline[rule] ?? {}).reduce((a, b) => a + b, 0);
+    return `${rule} ${now}/${base}`;
+  }).join(", ");
+  console.log(`Launcher lint clean: 0 findings across ${filesScanned} files (ratchet now/baseline: ${summary}).`);
 }
