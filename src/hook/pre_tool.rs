@@ -35,394 +35,87 @@ pub(super) const JIT_DOCS_MAX_CHARS: usize = 240;
 pub(super) const JIT_DOCS_SCORE: f64 = 0.80;
 
 #[cfg(feature = "library")]
-pub(super) fn jit_pypi_name(module: &str) -> String {
-    match module {
-        "yaml" => "pyyaml",
-        "PIL" => "pillow",
-        "cv2" => "opencv-python",
-        "sklearn" => "scikit-learn",
-        "skimage" => "scikit-image",
-        "bs4" => "beautifulsoup4",
-        "dotenv" => "python-dotenv",
-        "dateutil" => "python-dateutil",
-        "jwt" => "pyjwt",
-        "git" => "gitpython",
-        "attr" => "attrs",
-        "serial" => "pyserial",
-        "OpenSSL" => "pyopenssl",
-        "Crypto" => "pycryptodome",
-        "docx" => "python-docx",
-        "magic" => "python-magic",
-        other => return other.to_ascii_lowercase().replace(['_', '.'], "-"),
-    }
-    .to_string()
-}
-
-#[cfg(feature = "library")]
-pub(super) fn normalize_npm_specifier(raw: &str) -> Option<String> {
-    let spec = raw.trim();
-    if spec.is_empty()
-        || spec.starts_with('.')
-        || spec.starts_with('/')
-        || spec.starts_with("node:")
-        || spec.contains("://")
-    {
-        return None;
-    }
-    let pkg = if let Some(rest) = spec.strip_prefix('@') {
-        let mut parts = rest.splitn(3, '/');
-        let scope = parts.next().filter(|s| !s.is_empty())?;
-        let name = parts.next().filter(|s| !s.is_empty())?;
-        format!("@{scope}/{name}")
-    } else {
-        spec.split('/')
-            .next()
-            .filter(|s| !s.is_empty())?
-            .to_string()
-    };
-    const NODE_BUILTINS: &[&str] = &[
-        "assert",
-        "async_hooks",
-        "buffer",
-        "child_process",
-        "cluster",
-        "console",
-        "constants",
-        "crypto",
-        "dgram",
-        "diagnostics_channel",
-        "dns",
-        "domain",
-        "events",
-        "fs",
-        "http",
-        "http2",
-        "https",
-        "inspector",
-        "module",
-        "net",
-        "os",
-        "path",
-        "perf_hooks",
-        "process",
-        "punycode",
-        "querystring",
-        "readline",
-        "repl",
-        "stream",
-        "string_decoder",
-        "sys",
-        "test",
-        "timers",
-        "tls",
-        "trace_events",
-        "tty",
-        "url",
-        "util",
-        "v8",
-        "vm",
-        "wasi",
-        "worker_threads",
-        "zlib",
-    ];
-    (!NODE_BUILTINS.contains(&pkg.as_str())).then_some(pkg)
-}
-
-#[cfg(feature = "library")]
-pub(super) fn parse_rust_imports(
-    text: &str,
-    out: &mut std::collections::BTreeSet<(String, String)>,
-) {
-    static USE_RE: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
-    static BRACE_RE: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
-    static EXTERN_RE: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
-
-    #[expect(clippy::expect_used, reason = "static regex literal is infallible")]
-    let use_re = USE_RE.get_or_init(|| {
-        regex::Regex::new(
-            r"^(?:pub(?:\([^)]*\))?\s+)?use\s+(?:::\s*)?([A-Za-z_][A-Za-z0-9_]*)\s*(?:::|;)",
-        )
-        .expect("valid rust use regex")
-    });
-    #[expect(clippy::expect_used, reason = "static regex literal is infallible")]
-    let brace_re = BRACE_RE.get_or_init(|| {
-        regex::Regex::new(r"([A-Za-z_][A-Za-z0-9_]*)\s*::").expect("valid rust brace regex")
-    });
-    #[expect(clippy::expect_used, reason = "static regex literal is infallible")]
-    let extern_re = EXTERN_RE.get_or_init(|| {
-        regex::Regex::new(r"^(?:pub(?:\([^)]*\))?\s+)?extern\s+crate\s+([A-Za-z_][A-Za-z0-9_]*)")
-            .expect("valid rust extern regex")
-    });
-
-    const RUST_STD: &[&str] = &[
-        "std",
-        "core",
-        "alloc",
-        "proc_macro",
-        "test",
-        "crate",
-        "self",
-        "super",
-    ];
-    let mut in_use_brace = false;
-    for raw in text.lines() {
-        let line = raw.split("//").next().unwrap_or("").trim();
-        if line.is_empty() {
-            continue;
-        }
-        if let Some(c) = extern_re.captures(line) {
-            let name = c[1].to_ascii_lowercase();
-            if !RUST_STD.contains(&name.as_str()) {
-                out.insert(("cargo".into(), name));
-            }
-            continue;
-        }
-        if let Some(c) = use_re.captures(line) {
-            let name = c[1].to_ascii_lowercase();
-            if !RUST_STD.contains(&name.as_str()) {
-                out.insert(("cargo".into(), name));
-            }
-            continue;
-        }
-        if line.starts_with("use {")
-            || line.starts_with("pub use {")
-            || (line.starts_with("pub(") && line.contains("use {"))
-        {
-            in_use_brace = true;
-        }
-        if in_use_brace {
-            for c in brace_re.captures_iter(line) {
-                let name = c[1].to_ascii_lowercase();
-                if !RUST_STD.contains(&name.as_str()) {
-                    out.insert(("cargo".into(), name));
-                }
-            }
-            if line.contains(';') {
-                in_use_brace = false;
-            }
-        }
-    }
-}
-
-#[cfg(feature = "library")]
-#[expect(clippy::expect_used, reason = "static regex literal is infallible")]
-pub(super) fn parse_python_imports(
-    text: &str,
-    out: &mut std::collections::BTreeSet<(String, String)>,
-) {
-    static FROM_RE: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
-    let from_re = FROM_RE.get_or_init(|| {
-        regex::Regex::new(r"^from\s+([A-Za-z_][A-Za-z0-9_]*)(?:\.[A-Za-z0-9_.]*)?\s+import\b")
-            .expect("valid python from regex")
-    });
-    const PY_STD: &[&str] = &[
-        "__future__",
-        "abc",
-        "argparse",
-        "asyncio",
-        "base64",
-        "builtins",
-        "codecs",
-        "collections",
-        "concurrent",
-        "contextlib",
-        "copy",
-        "csv",
-        "dataclasses",
-        "datetime",
-        "decimal",
-        "email",
-        "enum",
-        "errno",
-        "fnmatch",
-        "fractions",
-        "functools",
-        "getpass",
-        "glob",
-        "gzip",
-        "hashlib",
-        "hmac",
-        "html",
-        "http",
-        "importlib",
-        "inspect",
-        "io",
-        "itertools",
-        "json",
-        "locale",
-        "logging",
-        "math",
-        "multiprocessing",
-        "os",
-        "pathlib",
-        "pickle",
-        "platform",
-        "queue",
-        "random",
-        "re",
-        "secrets",
-        "shutil",
-        "signal",
-        "socket",
-        "sqlite3",
-        "ssl",
-        "stat",
-        "statistics",
-        "string",
-        "struct",
-        "subprocess",
-        "sys",
-        "tarfile",
-        "tempfile",
-        "textwrap",
-        "threading",
-        "time",
-        "traceback",
-        "types",
-        "typing",
-        "unittest",
-        "urllib",
-        "uuid",
-        "warnings",
-        "weakref",
-        "xml",
-        "zipfile",
-    ];
-    let push_py = |raw_mod: &str, out: &mut std::collections::BTreeSet<(String, String)>| {
-        let top = raw_mod
-            .trim()
-            .split(|c: char| c == '.' || c.is_ascii_whitespace())
-            .next()
-            .unwrap_or("");
-        if !top.is_empty()
-            && !PY_STD.contains(&top)
-            && top.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
-        {
-            out.insert(("pypi".into(), jit_pypi_name(top)));
-        }
-    };
-    for raw in text.lines() {
-        let line = raw.split('#').next().unwrap_or("").trim();
-        if line.is_empty() {
-            continue;
-        }
-        if let Some(c) = from_re.captures(line) {
-            push_py(&c[1], out);
-        } else if let Some(rest) = line.strip_prefix("import")
-            && rest.chars().next().is_some_and(char::is_whitespace)
-        {
-            for item in rest.split(',') {
-                let first = item.split_whitespace().next().unwrap_or("");
-                push_py(first, out);
-            }
-        }
-    }
-}
-
-#[cfg(feature = "library")]
-#[expect(clippy::expect_used, reason = "static regex literals are infallible")]
-pub(super) fn parse_js_imports(text: &str, out: &mut std::collections::BTreeSet<(String, String)>) {
-    static FROM_RE: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
-    static SIDE_RE: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
-    static CALL_RE: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
-
-    let from_re = FROM_RE.get_or_init(|| {
-        regex::Regex::new(r#"\bfrom\s+['"]([^'"]+)['"]"#).expect("valid js from regex")
-    });
-    let side_re = SIDE_RE.get_or_init(|| {
-        regex::Regex::new(r#"(?m)^\s*import\s+['"]([^'"]+)['"]"#).expect("valid js import regex")
-    });
-    let call_re = CALL_RE.get_or_init(|| {
-        regex::Regex::new(r#"\b(?:require|import)\s*\(\s*['"]([^'"]+)['"]\s*\)"#)
-            .expect("valid js call regex")
-    });
-
-    for re in [from_re, side_re, call_re] {
-        for c in re.captures_iter(text) {
-            if let Some(pkg) = normalize_npm_specifier(&c[1]) {
-                out.insert(("npm".into(), pkg));
-            }
-        }
-    }
-}
-
-#[cfg(feature = "library")]
-#[expect(clippy::expect_used, reason = "static regex literal is infallible")]
-pub(super) fn parse_go_imports(text: &str, out: &mut std::collections::BTreeSet<(String, String)>) {
-    static STR_RE: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
-    let str_re = STR_RE
-        .get_or_init(|| regex::Regex::new(r#"["`]([^"`]+)["`]"#).expect("valid go str regex"));
-    let push_go = |path: &str, out: &mut std::collections::BTreeSet<(String, String)>| {
-        let segs: Vec<&str> = path.split('/').filter(|s| !s.is_empty()).collect();
-        let Some(host) = segs.first() else {
-            return;
-        };
-        if !host.contains('.') {
-            return;
-        }
-        let candidate =
-            if matches!(*host, "github.com" | "gitlab.com" | "bitbucket.org") && segs.len() >= 3 {
-                segs[2]
-            } else {
-                segs.last().copied().unwrap_or("")
-            };
-        let clean = candidate
-            .split('.')
-            .next()
-            .unwrap_or(candidate)
-            .to_ascii_lowercase();
-        if !clean.is_empty() {
-            out.insert(("go".into(), clean));
-        }
-    };
-    let mut in_block = false;
-    for raw in text.lines() {
-        let line = raw.split("//").next().unwrap_or("").trim();
-        if line.is_empty() {
-            continue;
-        }
-        if in_block {
-            if line.starts_with(')') {
-                in_block = false;
-                continue;
-            }
-            if let Some(c) = str_re.captures(line) {
-                push_go(&c[1], out);
-            }
-        } else if let Some(rest) = line.strip_prefix("import")
-            && rest.chars().next().is_some_and(char::is_whitespace)
-        {
-            let rest = rest.trim();
-            if rest.starts_with('(') {
-                in_block = !rest.contains(')');
-                for c in str_re.captures_iter(rest) {
-                    push_go(&c[1], out);
-                }
-            } else if let Some(c) = str_re.captures(rest) {
-                push_go(&c[1], out);
-            }
-        }
-    }
-}
-
-#[cfg(feature = "library")]
-pub(super) fn extract_file_imports_from_text(ext: &str, text: &str) -> Vec<(String, String)> {
-    let mut out = std::collections::BTreeSet::new();
+fn import_lang(ext: &str) -> Option<&'static str> {
     match ext {
-        "rs" => parse_rust_imports(text, &mut out),
-        "py" | "pyi" => parse_python_imports(text, &mut out),
-        "go" => parse_go_imports(text, &mut out),
-        _ => parse_js_imports(text, &mut out),
+        "rs" => Some("rust"),
+        "py" | "pyi" => Some("python"),
+        "go" => Some("go"),
+        "js" | "jsx" | "mjs" | "cjs" => Some("javascript"),
+        "ts" | "mts" | "cts" => Some("typescript"),
+        "tsx" => Some("tsx"),
+        _ => None,
     }
-    out.into_iter().take(64).collect()
 }
 
 #[cfg(feature = "library")]
 fn is_import_ext(ext: &str) -> bool {
-    matches!(
-        ext,
-        "rs" | "py" | "pyi" | "js" | "jsx" | "mjs" | "cjs" | "ts" | "tsx" | "mts" | "cts" | "go"
-    )
+    import_lang(ext).is_some()
+}
+
+#[cfg(all(feature = "library", feature = "code"))]
+fn go_doc_name(path: &str) -> Option<String> {
+    let segs: Vec<&str> = path.split('/').filter(|s| !s.is_empty()).collect();
+    let host = segs.first()?;
+    if !host.contains('.') {
+        return None;
+    }
+    let candidate =
+        if matches!(*host, "github.com" | "gitlab.com" | "bitbucket.org") && segs.len() >= 3 {
+            segs[2]
+        } else {
+            segs.last().copied().unwrap_or("")
+        };
+    let clean = candidate
+        .split('.')
+        .next()
+        .unwrap_or(candidate)
+        .to_ascii_lowercase();
+    (!clean.is_empty()).then_some(clean)
+}
+
+#[cfg(all(feature = "library", feature = "code"))]
+fn floor_utf8(s: &str, max_bytes: usize) -> &str {
+    if s.len() <= max_bytes {
+        return s;
+    }
+    let mut end = max_bytes;
+    while end > 0 && !s.is_char_boundary(end) {
+        end -= 1;
+    }
+    &s[..end]
+}
+
+#[cfg(all(feature = "library", feature = "code"))]
+pub(super) fn extract_file_imports_from_text(ext: &str, text: &str) -> Vec<(String, String)> {
+    let Some(lang) = import_lang(ext) else {
+        return Vec::new();
+    };
+    let text = floor_utf8(text, JIT_DOCS_MAX_FILE_BYTES as usize);
+    let mut out = std::collections::BTreeSet::new();
+    for (src_lang, pkg) in footnote_code::imports_in_source(lang, text) {
+        match src_lang {
+            "rust" => {
+                out.insert(("cargo".into(), pkg.to_ascii_lowercase()));
+            }
+            "python" => {
+                out.insert(("pypi".into(), footnote_code::pypi_name(&pkg)));
+            }
+            "go" => {
+                if let Some(name) = go_doc_name(&pkg) {
+                    out.insert(("go".into(), name));
+                }
+            }
+            _ => {
+                out.insert(("npm".into(), pkg));
+            }
+        }
+    }
+    out.into_iter().take(64).collect()
+}
+
+#[cfg(all(feature = "library", not(feature = "code")))]
+pub(super) fn extract_file_imports_from_text(_ext: &str, _text: &str) -> Vec<(String, String)> {
+    Vec::new()
 }
 
 #[cfg(feature = "library")]
@@ -1216,10 +909,8 @@ pub(super) fn handle_pre_tool_use(
             let cached_anchor_text: Option<String> = None;
             (impact_lines, impact_mapped, dependents, cached_anchor_text)
         };
-        #[cfg(all(feature = "code", not(feature = "library")))]
+        #[cfg(not(feature = "library"))]
         let _ = cached_anchor_text;
-        #[cfg(not(all(feature = "library", not(feature = "code"))))]
-        let _ = &cached_anchor_text;
         let dependents_line = if !dependents.is_empty() {
             let shown_deps: Vec<&str> = dependents
                 .iter()
