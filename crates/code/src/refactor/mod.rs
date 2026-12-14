@@ -1240,6 +1240,14 @@ pub fn plan_refactor(
 // Rename planner
 // ---------------------------------------------------------------------------
 
+struct ResolvedRenameTarget {
+    def: DefEntry,
+    def_lang: CodeLang,
+    def_live: LiveFile,
+    def_tree: Tree,
+    def_info: DefAstInfo,
+}
+
 fn plan_rename(
     root: &Path,
     root_str: &str,
@@ -1248,19 +1256,85 @@ fn plan_rename(
     target: &str,
     to: &str,
 ) -> Result<RefactorPlan> {
-    let trimmed_target = target.trim();
     let trimmed_to = to.trim();
-    if trimmed_target.is_empty() {
+    let mut conflicts = Vec::new();
+
+    // Stage 1: Resolve target symbol and validate replacement identifier & live definition file.
+    let Some(resolved) =
+        resolve_rename_target(root, canon_root, graph, target, trimmed_to, &mut conflicts)?
+    else {
         return Ok(blocked_plan(
             RefactorKind::Rename,
             root_str.to_string(),
             target,
             to,
-            vec![RefactorConflict::new(
-                "invalid_identifier",
-                "target symbol cannot be empty",
-            )],
+            conflicts,
         ));
+    };
+
+    // Stage 2: Scan candidate files and collect per-file rename edits.
+    let (mut file_plans, cross_file_ref_count) = collect_rename_file_plans(
+        root,
+        canon_root,
+        graph,
+        &resolved,
+        trimmed_to,
+        &mut conflicts,
+    )?;
+
+    // Stage 3: Check visibility boundaries and finalize deterministic plan.
+    check_rename_visibility_boundaries(
+        &resolved.def,
+        resolved.def_lang,
+        trimmed_to,
+        cross_file_ref_count,
+        &file_plans,
+        &mut conflicts,
+    );
+
+    file_plans.sort_by(|a, b| a.path.cmp(&b.path));
+    sort_dedup_conflicts(&mut conflicts);
+
+    let safe = conflicts.is_empty();
+    let total_edits: usize = file_plans.iter().map(|f| f.edits.len()).sum();
+    let summary = if safe {
+        format!(
+            "rename `{}` -> `{trimmed_to}` across {} file(s) ({total_edits} edit(s))",
+            resolved.def.name,
+            file_plans.len()
+        )
+    } else {
+        format!("blocked: {} conflict(s)", conflicts.len())
+    };
+
+    Ok(RefactorPlan {
+        version: REFACTOR_PLAN_VERSION,
+        kind: RefactorKind::Rename,
+        root: root_str.to_string(),
+        target: target.to_string(),
+        to: to.to_string(),
+        safe,
+        conflicts,
+        files: if safe { file_plans } else { vec![] },
+        summary,
+    })
+}
+
+fn resolve_rename_target(
+    root: &Path,
+    canon_root: &Path,
+    graph: &GraphData,
+    target: &str,
+    trimmed_to: &str,
+    conflicts: &mut Vec<RefactorConflict>,
+) -> Result<Option<ResolvedRenameTarget>> {
+    let trimmed_target = target.trim();
+    if trimmed_target.is_empty() {
+        conflicts.push(RefactorConflict::new(
+            "invalid_identifier",
+            "target symbol cannot be empty",
+        ));
+        return Ok(None);
     }
 
     let (sym_name, qualifier, file_filter) = match parse_symbol_query(trimmed_target) {
@@ -1270,18 +1344,13 @@ fn plan_rename(
             file_filter,
         } => (name, qualifier, file_filter),
         _ => {
-            return Ok(blocked_plan(
-                RefactorKind::Rename,
-                root_str.to_string(),
-                target,
-                to,
-                vec![RefactorConflict::new(
-                    "invalid_identifier",
-                    format!(
-                        "`{trimmed_target}` is a path/slice; pass a symbol name (e.g. `helper` or `src/a.rs::helper`)"
-                    ),
-                )],
+            conflicts.push(RefactorConflict::new(
+                "invalid_identifier",
+                format!(
+                    "`{trimmed_target}` is a path/slice; pass a symbol name (e.g. `helper` or `src/a.rs::helper`)"
+                ),
             ));
+            return Ok(None);
         }
     };
 
@@ -1293,115 +1362,95 @@ fn plan_rename(
         file_filter.as_deref(),
     );
     if matching.is_empty() {
-        return Ok(blocked_plan(
-            RefactorKind::Rename,
-            root_str.to_string(),
-            target,
-            to,
-            vec![RefactorConflict::new(
-                "symbol_not_found",
-                format!("symbol `{trimmed_target}` was not found in the workspace code graph"),
-            )],
+        conflicts.push(RefactorConflict::new(
+            "symbol_not_found",
+            format!("symbol `{trimmed_target}` was not found in the workspace code graph"),
         ));
+        return Ok(None);
     }
     if matching.len() > 1 {
         let locs: Vec<String> = matching
             .iter()
             .map(|d| format!("{}:{}", d.path, d.line))
             .collect();
-        return Ok(blocked_plan(
-            RefactorKind::Rename,
-            root_str.to_string(),
-            target,
-            to,
-            vec![RefactorConflict::new(
-                "ambiguous_symbol",
-                format!(
-                    "multiple definitions match `{trimmed_target}` ({}); qualify with `file::{sym_name}` or `Owner::{sym_name}`",
-                    locs.join(", ")
-                ),
-            )],
+        conflicts.push(RefactorConflict::new(
+            "ambiguous_symbol",
+            format!(
+                "multiple definitions match `{trimmed_target}` ({}); qualify with `file::{sym_name}` or `Owner::{sym_name}`",
+                locs.join(", ")
+            ),
         ));
+        return Ok(None);
     }
 
-    let def = &matching[0];
+    let def = matching[0].clone();
     let Some(def_lang) = CodeLang::from_path(&def.path) else {
-        return Ok(blocked_plan(
-            RefactorKind::Rename,
-            root_str.to_string(),
-            target,
-            to,
-            vec![RefactorConflict::at(
-                "unsupported_language",
-                &def.path,
-                Some(def.line),
-                format!("unsupported language for `{}`", def.path),
-            )],
+        conflicts.push(RefactorConflict::at(
+            "unsupported_language",
+            &def.path,
+            Some(def.line),
+            format!("unsupported language for `{}`", def.path),
         ));
+        return Ok(None);
     };
 
     if trimmed_to == def.name {
-        return Ok(blocked_plan(
-            RefactorKind::Rename,
-            root_str.to_string(),
-            target,
-            to,
-            vec![RefactorConflict::at(
-                "invalid_identifier",
-                &def.path,
-                Some(def.line),
-                format!("new name `{trimmed_to}` matches existing symbol name"),
-            )],
+        conflicts.push(RefactorConflict::at(
+            "invalid_identifier",
+            &def.path,
+            Some(def.line),
+            format!("new name `{trimmed_to}` matches existing symbol name"),
         ));
+        return Ok(None);
     }
     if let Err(msg) = validate_identifier(def_lang, trimmed_to) {
-        return Ok(blocked_plan(
-            RefactorKind::Rename,
-            root_str.to_string(),
-            target,
-            to,
-            vec![RefactorConflict::at(
-                "invalid_identifier",
-                &def.path,
-                Some(def.line),
-                format!("invalid replacement identifier `{trimmed_to}`: {msg}"),
-            )],
+        conflicts.push(RefactorConflict::at(
+            "invalid_identifier",
+            &def.path,
+            Some(def.line),
+            format!("invalid replacement identifier `{trimmed_to}`: {msg}"),
         ));
+        return Ok(None);
     }
 
-    let mut conflicts = Vec::new();
     if let Err(c) = validate_repo_path(root, canon_root, &def.path, true) {
         conflicts.push(c);
-        return Ok(blocked_plan(
-            RefactorKind::Rename,
-            root_str.to_string(),
-            target,
-            to,
-            conflicts,
-        ));
+        return Ok(None);
     }
     let def_live = match read_live_file(root, &def.path) {
         Ok(lf) => lf,
         Err(c) => {
             conflicts.push(c);
-            return Ok(blocked_plan(
-                RefactorKind::Rename,
-                root_str.to_string(),
-                target,
-                to,
-                conflicts,
-            ));
+            return Ok(None);
         }
     };
     let def_tree = parse_tree(def_lang, &def_live.guarded.rel_path, &def_live.guarded.text)?;
 
     // Inspect definition AST node to determine whether it is a member and its export/visibility state.
-    let def_info = inspect_definition_ast(def_lang, def_tree.root_node(), def_live.bytes(), def);
+    let def_info = inspect_definition_ast(def_lang, def_tree.root_node(), def_live.bytes(), &def);
 
+    Ok(Some(ResolvedRenameTarget {
+        def,
+        def_lang,
+        def_live,
+        def_tree,
+        def_info,
+    }))
+}
+
+fn collect_rename_file_plans(
+    root: &Path,
+    canon_root: &Path,
+    graph: &GraphData,
+    resolved: &ResolvedRenameTarget,
+    trimmed_to: &str,
+    conflicts: &mut Vec<RefactorConflict>,
+) -> Result<(Vec<FilePlan>, usize)> {
+    let def = &resolved.def;
     let crates = discover_rust_crates(root, &graph.files);
     let def_mod = rust_module_path(&crates, &def.path);
 
-    // Collect DB reference lines per file for this symbol_id (plus all symbols matching def.id).
+    // Collect DB reference lines per file for this symbol_id.
     let mut ref_lines_by_file: HashMap<String, BTreeSet<usize>> = HashMap::new();
     for r in &graph.refs {
         if r.symbol_id == def.id {
@@ -1420,10 +1469,13 @@ fn plan_rename(
     for p in ref_lines_by_file.keys() {
         candidate_files.insert(p.clone());
     }
-    if def_info.is_pub || def_lang != CodeLang::Rust || !def_info.is_member {
+    if resolved.def_info.is_pub
+        || resolved.def_lang != CodeLang::Rust
+        || !resolved.def_info.is_member
+    {
         for p in &graph.files {
             if let Some(l) = CodeLang::from_path(p)
-                && l.same_family(def_lang)
+                && l.same_family(resolved.def_lang)
             {
                 candidate_files.insert(p.clone());
             }
@@ -1431,21 +1483,17 @@ fn plan_rename(
     }
 
     let mut file_plans: Vec<FilePlan> = Vec::new();
-    let mut live_cache: HashMap<String, (LiveFile, Tree, CodeLang)> = HashMap::new();
-
     for path in candidate_files {
         let Some(lang) = CodeLang::from_path(&path) else {
             continue;
         };
-        if !lang.same_family(def_lang) {
+        if !lang.same_family(resolved.def_lang) {
             continue;
         }
+
+        let mut owned_live_tree: Option<(LiveFile, Tree)> = None;
         let (live, tree) = if path == def.path {
-            let tree = parse_tree(lang, &def_live.guarded.rel_path, &def_live.guarded.text)?;
-            let lf = LiveFile {
-                guarded: def_live.guarded.clone(),
-            };
-            (lf, tree)
+            (&resolved.def_live, &resolved.def_tree)
         } else {
             if let Err(c) = validate_repo_path(root, canon_root, &path, true) {
                 if ref_lines_by_file.contains_key(&path) {
@@ -1460,23 +1508,24 @@ fn plan_rename(
             if !lf.guarded.text.contains(&def.name) && !ref_lines_by_file.contains_key(&path) {
                 continue;
             }
-            let tree = parse_tree(lang, &lf.guarded.rel_path, &lf.guarded.text)?;
-            (lf, tree)
+            let parsed = parse_tree(lang, &lf.guarded.rel_path, &lf.guarded.text)?;
+            let (lf_ref, tree_ref) = owned_live_tree.insert((lf, parsed));
+            (&*lf_ref, &*tree_ref)
         };
 
         let db_lines = ref_lines_by_file.get(&path);
         let edits = collect_rename_edits_in_file(
             &path,
             lang,
-            &tree,
+            tree,
             live.bytes(),
             def,
-            &def_info,
+            &resolved.def_info,
             def_mod.as_ref(),
             &crates,
             trimmed_to,
             db_lines,
-            &mut conflicts,
+            conflicts,
         );
 
         if !edits.is_empty() {
@@ -1484,15 +1533,13 @@ fn plan_rename(
                 cross_file_ref_count += 1;
             }
             validate_non_overlapping_edits(&path, &edits)?;
-            let sha = live.guarded.sha256.clone();
             file_plans.push(FilePlan {
-                path: path.clone(),
-                sha256: sha,
+                path,
+                sha256: live.guarded.sha256.clone(),
                 action: FileAction::Edit,
                 edits,
                 content: None,
             });
-            live_cache.insert(path, (live, tree, lang));
         } else if path == def.path {
             // Definition site must be found on live file; otherwise index is stale against disk.
             conflicts.push(RefactorConflict::at(
@@ -1507,63 +1554,46 @@ fn plan_rename(
         }
     }
 
-    // Rename visibility boundary checks (Python `_private`, Go lowercase unexported).
-    if cross_file_ref_count > 0 {
-        if def_lang == CodeLang::Python && !def.name.starts_with('_') && trimmed_to.starts_with('_')
-        {
-            conflicts.push(RefactorConflict::at(
-                "visibility_conflict",
-                &def.path,
-                Some(def.line),
-                format!(
-                    "renaming `{}` to `{trimmed_to}` marks it module-private while referenced from other files",
-                    def.name
-                ),
-            ));
-        }
-        if def_lang == CodeLang::Go
-            && def.name.starts_with(|c: char| c.is_ascii_uppercase())
-            && trimmed_to.starts_with(|c: char| c.is_ascii_lowercase())
-            && cross_package_refs(&def.path, &file_plans)
-        {
-            conflicts.push(RefactorConflict::at(
-                "visibility_conflict",
-                &def.path,
-                Some(def.line),
-                format!(
-                    "renaming exported Go symbol `{}` to unexported `{trimmed_to}` breaks cross-package references",
-                    def.name
-                ),
-            ));
-        }
+    Ok((file_plans, cross_file_ref_count))
+}
+
+fn check_rename_visibility_boundaries(
+    def: &DefEntry,
+    def_lang: CodeLang,
+    trimmed_to: &str,
+    cross_file_ref_count: usize,
+    file_plans: &[FilePlan],
+    conflicts: &mut Vec<RefactorConflict>,
+) {
+    if cross_file_ref_count == 0 {
+        return;
     }
-
-    file_plans.sort_by(|a, b| a.path.cmp(&b.path));
-    sort_dedup_conflicts(&mut conflicts);
-
-    let safe = conflicts.is_empty();
-    let total_edits: usize = file_plans.iter().map(|f| f.edits.len()).sum();
-    let summary = if safe {
-        format!(
-            "rename `{}` -> `{trimmed_to}` across {} file(s) ({total_edits} edit(s))",
-            def.name,
-            file_plans.len()
-        )
-    } else {
-        format!("blocked: {} conflict(s)", conflicts.len())
-    };
-
-    Ok(RefactorPlan {
-        version: REFACTOR_PLAN_VERSION,
-        kind: RefactorKind::Rename,
-        root: root_str.to_string(),
-        target: target.to_string(),
-        to: to.to_string(),
-        safe,
-        conflicts,
-        files: if safe { file_plans } else { vec![] },
-        summary,
-    })
+    if def_lang == CodeLang::Python && !def.name.starts_with('_') && trimmed_to.starts_with('_') {
+        conflicts.push(RefactorConflict::at(
+            "visibility_conflict",
+            &def.path,
+            Some(def.line),
+            format!(
+                "renaming `{}` to `{trimmed_to}` marks it module-private while referenced from other files",
+                def.name
+            ),
+        ));
+    }
+    if def_lang == CodeLang::Go
+        && def.name.starts_with(|c: char| c.is_ascii_uppercase())
+        && trimmed_to.starts_with(|c: char| c.is_ascii_lowercase())
+        && cross_package_refs(&def.path, file_plans)
+    {
+        conflicts.push(RefactorConflict::at(
+            "visibility_conflict",
+            &def.path,
+            Some(def.line),
+            format!(
+                "renaming exported Go symbol `{}` to unexported `{trimmed_to}` breaks cross-package references",
+                def.name
+            ),
+        ));
+    }
 }
 
 fn cross_package_refs(def_path: &str, plans: &[FilePlan]) -> bool {
@@ -3406,28 +3436,36 @@ fn opt_vec_eq_slice(a: Option<Vec<String>>, b: Option<&[String]>) -> bool {
 // Move and Dissolve planners
 // ---------------------------------------------------------------------------
 
-fn plan_move(
+struct TransferContext {
+    crates: Vec<RustCrate>,
+    old_mod: Option<RustModPath>,
+    new_mod: Option<RustModPath>,
+    plan_cache: PlanFileCache,
+}
+
+fn validate_transfer_paths(
     root: &Path,
-    root_str: &str,
     canon_root: &Path,
-    graph: &GraphData,
     target: &str,
     to: &str,
-) -> Result<RefactorPlan> {
-    let mut conflicts = Vec::new();
-    let from_res = validate_repo_path(root, canon_root, target, true);
-    let to_res = validate_repo_path(root, canon_root, to, false);
-
-    let from_norm = match from_res {
+    to_must_exist: bool,
+    same_path_detail: &str,
+    conflicts: &mut Vec<RefactorConflict>,
+) -> Option<(String, String, LiveFile)> {
+    let from_norm = match validate_repo_path(root, canon_root, target, true) {
         Ok(p) => p,
         Err(c) => {
             conflicts.push(c);
             String::new()
         }
     };
-    let to_norm = match to_res {
+    let to_norm = match validate_repo_path(root, canon_root, to, to_must_exist) {
         Ok(p) => p,
-        Err(c) => {
+        Err(mut c) => {
+            if to_must_exist && c.kind == "source_missing" {
+                c.kind = "destination_missing".into();
+                c.detail = format!("dissolve target `{to}` does not exist");
+            }
             conflicts.push(c);
             String::new()
         }
@@ -3437,70 +3475,54 @@ fn plan_move(
             "invalid_target",
             &from_norm,
             None,
-            "source and destination paths are identical",
+            same_path_detail,
         ));
     }
     if !conflicts.is_empty() {
-        return Ok(blocked_plan(
-            RefactorKind::Move,
-            root_str.to_string(),
-            target,
-            to,
-            conflicts,
-        ));
+        return None;
     }
 
-    let from_live = match read_live_file(root, &from_norm) {
-        Ok(lf) => lf,
+    match read_live_file(root, &from_norm) {
+        Ok(from_live) => Some((from_norm, to_norm, from_live)),
         Err(c) => {
             conflicts.push(c);
-            return Ok(blocked_plan(
-                RefactorKind::Move,
-                root_str.to_string(),
-                target,
-                to,
-                conflicts,
-            ));
+            None
         }
-    };
-
-    let from_lang = CodeLang::from_path(&from_norm);
-    let to_lang = CodeLang::from_path(&to_norm);
-    if let (Some(fl), Some(tl)) = (from_lang, to_lang)
-        && !fl.same_family(tl)
-    {
-        conflicts.push(RefactorConflict::at(
-            "unsupported_language",
-            &to_norm,
-            None,
-            format!("cannot move `{from_norm}` across incompatible language extension `{to_norm}`"),
-        ));
     }
+}
 
+#[allow(clippy::too_many_arguments)]
+fn validate_transfer_module_graph(
+    root: &Path,
+    graph: &GraphData,
+    from_lang: Option<CodeLang>,
+    from_norm: &str,
+    to_norm: &str,
+    from_live: &LiveFile,
+    is_dissolve: bool,
+    conflicts: &mut Vec<RefactorConflict>,
+) -> Result<TransferContext> {
     // Check child modules conflict for Rust (`src/foo.rs` or `src/foo/mod.rs` owning `src/foo/*.rs`).
-    if from_lang == Some(CodeLang::Rust) && has_rust_child_modules(&from_norm, &graph.files) {
+    if from_lang == Some(CodeLang::Rust) && has_rust_child_modules(from_norm, &graph.files) {
+        let action_hint = if is_dissolve {
+            "dissolve child modules first"
+        } else {
+            "move or dissolve child modules first"
+        };
         conflicts.push(RefactorConflict::at(
             "has_child_modules",
-            &from_norm,
+            from_norm,
             None,
-            format!("`{from_norm}` owns child module files; move or dissolve child modules first"),
+            format!("`{from_norm}` owns child module files; {action_hint}"),
         ));
     }
 
     let crates = discover_rust_crates(root, &graph.files);
-    let old_mod = rust_module_path(&crates, &from_norm);
-    let new_mod = rust_module_path(&crates, &to_norm);
+    let old_mod = rust_module_path(&crates, from_norm);
+    let new_mod = rust_module_path(&crates, to_norm);
 
     if let (Some(om), Some(nm)) = (&old_mod, &new_mod) {
-        check_rust_cross_boundary_visibility(
-            root,
-            &from_live,
-            om,
-            nm,
-            &crates,
-            graph,
-            &mut conflicts,
-        )?;
+        check_rust_cross_boundary_visibility(root, from_live, om, nm, &crates, graph, conflicts)?;
     }
 
     // One read and one parse per workspace file, shared by the cycle check and the import rewrite.
@@ -3510,89 +3532,40 @@ fn plan_move(
         &mut plan_cache,
         &graph.files,
         &crates,
-        &from_norm,
-        &to_norm,
-        false,
-        &mut conflicts,
+        from_norm,
+        to_norm,
+        is_dissolve,
+        conflicts,
     );
 
-    if !conflicts.is_empty() {
-        return Ok(blocked_plan(
-            RefactorKind::Move,
-            root_str.to_string(),
-            target,
-            to,
-            conflicts,
-        ));
-    }
+    Ok(TransferContext {
+        crates,
+        old_mod,
+        new_mod,
+        plan_cache,
+    })
+}
 
-    // Build all FilePlans cleanly:
-    // 1. Rewritten content for `to_norm` (updating internal relative imports/`super::` if dir/parent changed).
-    let moved_content = rewrite_moved_file_contents(
-        from_lang,
-        &from_live.guarded.text,
-        &from_norm,
-        &to_norm,
-        old_mod.as_ref(),
-        new_mod.as_ref(),
-        &mut conflicts,
-    )?;
-
-    let mut edits_by_file: BTreeMap<String, Vec<TextEdit>> = BTreeMap::new();
-    let mut shas: HashMap<String, String> = HashMap::new();
-    let mut created_files: BTreeMap<String, String> = BTreeMap::new();
-    created_files.insert(to_norm.clone(), moved_content);
-
-    // 2. Rust `mod` declarations updates across parent files (and intermediate `mod.rs` creation if needed).
-    if let (Some(om), Some(nm)) = (&old_mod, &new_mod) {
-        plan_rust_mod_updates_on_move(
-            root,
-            &crates,
-            &graph.files,
-            om,
-            nm,
-            &mut edits_by_file,
-            &mut shas,
-            &mut created_files,
-            &mut conflicts,
-        )?;
-    }
-
-    // 3. Import / `use` / qualified path rewrites across other workspace files.
-    rewrite_workspace_imports(
-        root,
-        &mut plan_cache,
-        canon_root,
-        &graph.files,
-        &crates,
-        &from_norm,
-        &to_norm,
-        old_mod.as_ref(),
-        new_mod.as_ref(),
-        false,
-        &mut edits_by_file,
-        &mut shas,
-        &mut conflicts,
-    )?;
-
-    if !conflicts.is_empty() {
-        return Ok(blocked_plan(
-            RefactorKind::Move,
-            root_str.to_string(),
-            target,
-            to,
-            conflicts,
-        ));
-    }
-
-    let mut files = Vec::new();
-    files.push(FilePlan {
-        path: from_norm.clone(),
-        sha256: from_live.guarded.sha256.clone(),
+#[allow(clippy::too_many_arguments)]
+fn build_transfer_plan(
+    kind: RefactorKind,
+    root_str: &str,
+    target: &str,
+    to: &str,
+    from_norm: &str,
+    from_sha256: &str,
+    created_files: BTreeMap<String, String>,
+    edits_by_file: BTreeMap<String, Vec<TextEdit>>,
+    shas: &HashMap<String, String>,
+    summary_prefix: &str,
+) -> Result<RefactorPlan> {
+    let mut files = vec![FilePlan {
+        path: from_norm.to_string(),
+        sha256: from_sha256.to_string(),
         action: FileAction::Delete,
         edits: vec![],
         content: None,
-    });
+    }];
     for (cpath, content) in created_files {
         files.push(FilePlan {
             path: cpath,
@@ -3622,13 +3595,10 @@ fn plan_move(
     }
     files.sort_by(|a, b| a.path.cmp(&b.path).then_with(|| a.action.cmp(&b.action)));
 
-    let summary = format!(
-        "move `{from_norm}` -> `{to_norm}` ({} file operation(s))",
-        files.len()
-    );
+    let summary = format!("{summary_prefix} ({} file operation(s))", files.len());
     Ok(RefactorPlan {
         version: REFACTOR_PLAN_VERSION,
-        kind: RefactorKind::Move,
+        kind,
         root: root_str.to_string(),
         target: target.to_string(),
         to: to.to_string(),
@@ -3637,6 +3607,140 @@ fn plan_move(
         files,
         summary,
     })
+}
+
+fn plan_move(
+    root: &Path,
+    root_str: &str,
+    canon_root: &Path,
+    graph: &GraphData,
+    target: &str,
+    to: &str,
+) -> Result<RefactorPlan> {
+    let mut conflicts = Vec::new();
+
+    // Stage 1: Validate paths and read the source file.
+    let Some((from_norm, to_norm, from_live)) = validate_transfer_paths(
+        root,
+        canon_root,
+        target,
+        to,
+        false,
+        "source and destination paths are identical",
+        &mut conflicts,
+    ) else {
+        return Ok(blocked_plan(
+            RefactorKind::Move,
+            root_str.to_string(),
+            target,
+            to,
+            conflicts,
+        ));
+    };
+
+    // Stage 2: Check language compatibility, Rust module visibility, and projected import cycles.
+    let from_lang = CodeLang::from_path(&from_norm);
+    let to_lang = CodeLang::from_path(&to_norm);
+    if let (Some(fl), Some(tl)) = (from_lang, to_lang)
+        && !fl.same_family(tl)
+    {
+        conflicts.push(RefactorConflict::at(
+            "unsupported_language",
+            &to_norm,
+            None,
+            format!("cannot move `{from_norm}` across incompatible language extension `{to_norm}`"),
+        ));
+    }
+
+    let mut ctx = validate_transfer_module_graph(
+        root,
+        graph,
+        from_lang,
+        &from_norm,
+        &to_norm,
+        &from_live,
+        false,
+        &mut conflicts,
+    )?;
+    if !conflicts.is_empty() {
+        return Ok(blocked_plan(
+            RefactorKind::Move,
+            root_str.to_string(),
+            target,
+            to,
+            conflicts,
+        ));
+    }
+
+    // Stage 3: Rewrite moved file contents, parent Rust `mod` declarations, and workspace imports.
+    let moved_content = rewrite_moved_file_contents(
+        from_lang,
+        &from_live.guarded.text,
+        &from_norm,
+        &to_norm,
+        ctx.old_mod.as_ref(),
+        ctx.new_mod.as_ref(),
+        &mut conflicts,
+    )?;
+
+    let mut edits_by_file: BTreeMap<String, Vec<TextEdit>> = BTreeMap::new();
+    let mut shas: HashMap<String, String> = HashMap::new();
+    let mut created_files: BTreeMap<String, String> = BTreeMap::new();
+    created_files.insert(to_norm.clone(), moved_content);
+
+    if let (Some(om), Some(nm)) = (&ctx.old_mod, &ctx.new_mod) {
+        plan_rust_mod_updates_on_move(
+            root,
+            &ctx.crates,
+            &graph.files,
+            om,
+            nm,
+            &mut edits_by_file,
+            &mut shas,
+            &mut created_files,
+            &mut conflicts,
+        )?;
+    }
+
+    rewrite_workspace_imports(
+        root,
+        &mut ctx.plan_cache,
+        canon_root,
+        &graph.files,
+        &ctx.crates,
+        &from_norm,
+        &to_norm,
+        ctx.old_mod.as_ref(),
+        ctx.new_mod.as_ref(),
+        false,
+        &mut edits_by_file,
+        &mut shas,
+        &mut conflicts,
+    )?;
+
+    if !conflicts.is_empty() {
+        return Ok(blocked_plan(
+            RefactorKind::Move,
+            root_str.to_string(),
+            target,
+            to,
+            conflicts,
+        ));
+    }
+
+    // Stage 4: Assemble deterministic file plans.
+    build_transfer_plan(
+        RefactorKind::Move,
+        root_str,
+        target,
+        to,
+        &from_norm,
+        &from_live.guarded.sha256,
+        created_files,
+        edits_by_file,
+        &shas,
+        &format!("move `{from_norm}` -> `{to_norm}`"),
+    )
 }
 
 fn plan_dissolve(
@@ -3648,33 +3752,17 @@ fn plan_dissolve(
     to: &str,
 ) -> Result<RefactorPlan> {
     let mut conflicts = Vec::new();
-    let from_norm = match validate_repo_path(root, canon_root, target, true) {
-        Ok(p) => p,
-        Err(c) => {
-            conflicts.push(c);
-            String::new()
-        }
-    };
-    let to_norm = match validate_repo_path(root, canon_root, to, true) {
-        Ok(p) => p,
-        Err(mut c) => {
-            if c.kind == "source_missing" {
-                c.kind = "destination_missing".into();
-                c.detail = format!("dissolve target `{to}` does not exist");
-            }
-            conflicts.push(c);
-            String::new()
-        }
-    };
-    if !from_norm.is_empty() && from_norm == to_norm {
-        conflicts.push(RefactorConflict::at(
-            "invalid_target",
-            &from_norm,
-            None,
-            "cannot dissolve a file into itself",
-        ));
-    }
-    if !conflicts.is_empty() {
+
+    // Stage 1: Validate paths, read source/destination, and parse both ASTs.
+    let Some((from_norm, to_norm, from_live)) = validate_transfer_paths(
+        root,
+        canon_root,
+        target,
+        to,
+        true,
+        "cannot dissolve a file into itself",
+        &mut conflicts,
+    ) else {
         return Ok(blocked_plan(
             RefactorKind::Dissolve,
             root_str.to_string(),
@@ -3682,21 +3770,8 @@ fn plan_dissolve(
             to,
             conflicts,
         ));
-    }
-
-    let from_live = match read_live_file(root, &from_norm) {
-        Ok(lf) => lf,
-        Err(c) => {
-            conflicts.push(c);
-            return Ok(blocked_plan(
-                RefactorKind::Dissolve,
-                root_str.to_string(),
-                target,
-                to,
-                conflicts,
-            ));
-        }
     };
+
     let to_live = match read_live_file(root, &to_norm) {
         Ok(lf) => lf,
         Err(c) => {
@@ -3735,68 +3810,27 @@ fn plan_dissolve(
     let from_tree = parse_tree(lang, &from_live.guarded.rel_path, &from_live.guarded.text)?;
     let to_tree = parse_tree(lang, &to_live.guarded.rel_path, &to_live.guarded.text)?;
 
-    if lang == CodeLang::Rust && has_rust_child_modules(&from_norm, &graph.files) {
-        conflicts.push(RefactorConflict::at(
-            "has_child_modules",
-            &from_norm,
-            None,
-            format!("`{from_norm}` owns child module files; dissolve child modules first"),
-        ));
-    }
-
-    // Check top-level definition name collisions between `from` and `to`.
-    let from_decls =
-        collect_file_declarations(lang, from_tree.root_node(), from_live.bytes(), None);
-    let to_decls = collect_file_declarations(lang, to_tree.root_node(), to_live.bytes(), None);
-    for (name, to_line) in &to_decls.top_level {
-        if let Some(from_line) = from_decls.top_level.get(name) {
-            // Skip duplicate imports; focus on conflicting definitions (allow matching imports or check defs).
-            // Flag true definition collisions (`from` and `to` both define the same symbol);
-            // imports inside `to` pointing to `from` are removed during dissolve.
-            if has_non_import_def(lang, from_tree.root_node(), from_live.bytes(), name)
-                && has_non_import_def(lang, to_tree.root_node(), to_live.bytes(), name)
-            {
-                conflicts.push(RefactorConflict::at(
-                    "name_collision",
-                    &to_norm,
-                    Some(*to_line),
-                    format!(
-                        "`{name}` is defined in both `{from_norm}:{from_line}` and `{to_norm}:{to_line}`"
-                    ),
-                ));
-            }
-        }
-    }
-
-    let crates = discover_rust_crates(root, &graph.files);
-    let old_mod = rust_module_path(&crates, &from_norm);
-    let new_mod = rust_module_path(&crates, &to_norm);
-
-    if let (Some(om), Some(nm)) = (&old_mod, &new_mod) {
-        check_rust_cross_boundary_visibility(
-            root,
-            &from_live,
-            om,
-            nm,
-            &crates,
-            graph,
-            &mut conflicts,
-        )?;
-    }
-
-    // One read and one parse per workspace file, shared by the cycle check and the import rewrite.
-    let mut plan_cache = PlanFileCache::default();
-    check_import_cycle_after_rewrite(
-        root,
-        &mut plan_cache,
-        &graph.files,
-        &crates,
+    // Stage 2: Check symbol collisions, child modules, Rust visibility, and import cycles.
+    check_dissolve_name_collisions(
+        lang,
         &from_norm,
         &to_norm,
-        true,
+        &from_tree,
+        &to_tree,
+        from_live.bytes(),
+        to_live.bytes(),
         &mut conflicts,
     );
-
+    let mut ctx = validate_transfer_module_graph(
+        root,
+        graph,
+        Some(lang),
+        &from_norm,
+        &to_norm,
+        &from_live,
+        true,
+        &mut conflicts,
+    )?;
     if !conflicts.is_empty() {
         return Ok(blocked_plan(
             RefactorKind::Dissolve,
@@ -3807,110 +3841,59 @@ fn plan_dissolve(
         ));
     }
 
+    // Stage 3: Remove dissolved `mod`/self-imports, append dissolved body, and rewrite workspace imports.
     let mut edits_by_file: BTreeMap<String, Vec<TextEdit>> = BTreeMap::new();
     let mut shas: HashMap<String, String> = HashMap::new();
     shas.insert(to_norm.clone(), to_live.guarded.sha256.clone());
 
-    // 1. Remove `mod <from_mod>;` in `from`'s parent module file(s).
-    if let Some(om) = &old_mod {
-        for parent_file in find_rust_parent_files(root, &crates, om, &graph.files) {
-            let Ok(plive) = read_live_file(root, &parent_file) else {
-                continue;
-            };
-            let ptree = parse_tree(CodeLang::Rust, &plive.guarded.rel_path, &plive.guarded.text)?;
-            let old_name = om.segments.last().map(String::as_str).unwrap_or("");
-            if let Some(RustModDecl { span, attrs, .. }) =
-                find_rust_mod_decl(ptree.root_node(), plive.bytes(), old_name)
-            {
-                // The declaration is removed with its attributes, so a `#[cfg]` would be lost and
-                // the body compiled everywhere. Doc comments are the only ones safe to drop.
-                if let Some(attr) = attrs.iter().find(|a| a.starts_with('#')) {
-                    conflicts.push(RefactorConflict::at(
-                        "mod_attribute",
-                        &parent_file,
-                        Some(span.2),
-                        format!(
-                            "`mod {old_name};` has `{attr}`; dissolving would drop it. \
-                             Remove the attribute or inline the module by hand"
-                        ),
-                    ));
-                }
-                let rm_span = expand_to_full_line(plive.bytes(), span.0, span.1);
-                shas.insert(parent_file.clone(), plive.guarded.sha256.clone());
-                edits_by_file
-                    .entry(parent_file)
-                    .or_default()
-                    .push(TextEdit {
-                        start_byte: rm_span.0,
-                        end_byte: rm_span.1,
-                        line: span.2,
-                        old_text: std::str::from_utf8(&plive.bytes()[rm_span.0..rm_span.1])?
-                            .to_string(),
-                        new_text: String::new(),
-                    });
-            }
-        }
+    if let Some(om) = &ctx.old_mod {
+        remove_dissolved_rust_mod_decls(
+            root,
+            &ctx.crates,
+            &graph.files,
+            om,
+            &mut edits_by_file,
+            &mut shas,
+            &mut conflicts,
+        )?;
     }
 
-    // 2. Remove imports inside `to_norm` that imported from `from_norm` (and strip `old_mod::` prefix calls in `to_norm`).
-    if let Some(om) = &old_mod
+    if let Some(om) = &ctx.old_mod
         && lang == CodeLang::Rust
     {
         remove_self_dissolved_rust_refs(
             &to_tree,
             to_live.bytes(),
             om,
-            new_mod.as_ref(),
-            rust_crate_for_file(&crates, &to_norm),
+            ctx.new_mod.as_ref(),
+            rust_crate_for_file(&ctx.crates, &to_norm),
             edits_by_file.entry(to_norm.clone()).or_default(),
         );
     }
 
-    // 3. Append dissolved content of `from_norm` onto EOF of `to_norm` (omitting redundant imports pointing back to `to_norm`).
-    let eol = if to_live.guarded.text.contains("\r\n") {
-        "\r\n"
-    } else {
-        "\n"
-    };
-    let dissolved_body = prepare_dissolved_body(
+    append_dissolved_body_edit(
         lang,
         &from_tree,
         &from_live,
+        &to_live,
         &from_norm,
         &to_norm,
-        old_mod.as_ref(),
-        new_mod.as_ref(),
-        &crates,
+        ctx.old_mod.as_ref(),
+        ctx.new_mod.as_ref(),
+        &ctx.crates,
+        edits_by_file.entry(to_norm.clone()).or_default(),
     );
-    let prefix = if to_live.guarded.text.ends_with('\n') {
-        eol
-    } else {
-        &format!("{eol}{eol}")
-    };
-    let insert_pos = to_live.bytes().len();
-    let end_line = to_live.guarded.text.lines().count().max(1);
-    edits_by_file
-        .entry(to_norm.clone())
-        .or_default()
-        .push(TextEdit {
-            start_byte: insert_pos,
-            end_byte: insert_pos,
-            line: end_line,
-            old_text: String::new(),
-            new_text: format!("{prefix}{dissolved_body}"),
-        });
 
-    // 4. Rewrite imports in other workspace files pointing to `from_norm` -> `to_norm`.
     rewrite_workspace_imports(
         root,
-        &mut plan_cache,
+        &mut ctx.plan_cache,
         canon_root,
         &graph.files,
-        &crates,
+        &ctx.crates,
         &from_norm,
         &to_norm,
-        old_mod.as_ref(),
-        new_mod.as_ref(),
+        ctx.old_mod.as_ref(),
+        ctx.new_mod.as_ref(),
         true,
         &mut edits_by_file,
         &mut shas,
@@ -3927,48 +3910,138 @@ fn plan_dissolve(
         ));
     }
 
-    let mut files = vec![FilePlan {
-        path: from_norm.clone(),
-        sha256: from_live.guarded.sha256.clone(),
-        action: FileAction::Delete,
-        edits: vec![],
-        content: None,
-    }];
-    for (epath, mut edits) in edits_by_file {
-        edits.sort_by_key(|e| (e.start_byte, e.end_byte));
-        validate_non_overlapping_edits(&epath, &edits)?;
-        if edits.is_empty() {
-            continue;
-        }
-        let sha = shas
-            .get(&epath)
-            .cloned()
-            .context("missing sha256 for edited file")?;
-        files.push(FilePlan {
-            path: epath,
-            sha256: sha,
-            action: FileAction::Edit,
-            edits,
-            content: None,
-        });
-    }
-    files.sort_by(|a, b| a.path.cmp(&b.path).then_with(|| a.action.cmp(&b.action)));
+    // Stage 4: Assemble deterministic file plans.
+    build_transfer_plan(
+        RefactorKind::Dissolve,
+        root_str,
+        target,
+        to,
+        &from_norm,
+        &from_live.guarded.sha256,
+        BTreeMap::new(),
+        edits_by_file,
+        &shas,
+        &format!("dissolve `{from_norm}` into `{to_norm}`"),
+    )
+}
 
-    let summary = format!(
-        "dissolve `{from_norm}` into `{to_norm}` ({} file operation(s))",
-        files.len()
+#[allow(clippy::too_many_arguments)]
+fn check_dissolve_name_collisions(
+    lang: CodeLang,
+    from_norm: &str,
+    to_norm: &str,
+    from_tree: &Tree,
+    to_tree: &Tree,
+    from_bytes: &[u8],
+    to_bytes: &[u8],
+    conflicts: &mut Vec<RefactorConflict>,
+) {
+    let from_decls = collect_file_declarations(lang, from_tree.root_node(), from_bytes, None);
+    let to_decls = collect_file_declarations(lang, to_tree.root_node(), to_bytes, None);
+    for (name, to_line) in &to_decls.top_level {
+        if let Some(from_line) = from_decls.top_level.get(name) {
+            // Flag true definition collisions (`from` and `to` both define the same symbol);
+            // imports inside `to` pointing to `from` are removed during dissolve.
+            if has_non_import_def(lang, from_tree.root_node(), from_bytes, name)
+                && has_non_import_def(lang, to_tree.root_node(), to_bytes, name)
+            {
+                conflicts.push(RefactorConflict::at(
+                    "name_collision",
+                    to_norm,
+                    Some(*to_line),
+                    format!(
+                        "`{name}` is defined in both `{from_norm}:{from_line}` and `{to_norm}:{to_line}`"
+                    ),
+                ));
+            }
+        }
+    }
+}
+
+fn remove_dissolved_rust_mod_decls(
+    root: &Path,
+    crates: &[RustCrate],
+    files: &[String],
+    old_mod: &RustModPath,
+    edits_by_file: &mut BTreeMap<String, Vec<TextEdit>>,
+    shas: &mut HashMap<String, String>,
+    conflicts: &mut Vec<RefactorConflict>,
+) -> Result<()> {
+    for parent_file in find_rust_parent_files(root, crates, old_mod, files) {
+        let Ok(plive) = read_live_file(root, &parent_file) else {
+            continue;
+        };
+        let ptree = parse_tree(CodeLang::Rust, &plive.guarded.rel_path, &plive.guarded.text)?;
+        let old_name = old_mod.segments.last().map(String::as_str).unwrap_or("");
+        if let Some(RustModDecl { span, attrs, .. }) =
+            find_rust_mod_decl(ptree.root_node(), plive.bytes(), old_name)
+        {
+            // The declaration is removed with its attributes, so a `#[cfg]` would be lost and
+            // the body compiled everywhere. Doc comments are the only ones safe to drop.
+            if let Some(attr) = attrs.iter().find(|a| a.starts_with('#')) {
+                conflicts.push(RefactorConflict::at(
+                    "mod_attribute",
+                    &parent_file,
+                    Some(span.2),
+                    format!(
+                        "`mod {old_name};` has `{attr}`; dissolving would drop it. \
+                         Remove the attribute or inline the module by hand"
+                    ),
+                ));
+            }
+            let rm_span = expand_to_full_line(plive.bytes(), span.0, span.1);
+            shas.insert(parent_file.clone(), plive.guarded.sha256.clone());
+            edits_by_file
+                .entry(parent_file)
+                .or_default()
+                .push(TextEdit {
+                    start_byte: rm_span.0,
+                    end_byte: rm_span.1,
+                    line: span.2,
+                    old_text: std::str::from_utf8(&plive.bytes()[rm_span.0..rm_span.1])?
+                        .to_string(),
+                    new_text: String::new(),
+                });
+        }
+    }
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn append_dissolved_body_edit(
+    lang: CodeLang,
+    from_tree: &Tree,
+    from_live: &LiveFile,
+    to_live: &LiveFile,
+    from_norm: &str,
+    to_norm: &str,
+    old_mod: Option<&RustModPath>,
+    new_mod: Option<&RustModPath>,
+    crates: &[RustCrate],
+    out: &mut Vec<TextEdit>,
+) {
+    let eol = if to_live.guarded.text.contains("\r\n") {
+        "\r\n"
+    } else {
+        "\n"
+    };
+    let dissolved_body = prepare_dissolved_body(
+        lang, from_tree, from_live, from_norm, to_norm, old_mod, new_mod, crates,
     );
-    Ok(RefactorPlan {
-        version: REFACTOR_PLAN_VERSION,
-        kind: RefactorKind::Dissolve,
-        root: root_str.to_string(),
-        target: target.to_string(),
-        to: to.to_string(),
-        safe: true,
-        conflicts: vec![],
-        files,
-        summary,
-    })
+    let prefix = if to_live.guarded.text.ends_with('\n') {
+        eol.to_string()
+    } else {
+        format!("{eol}{eol}")
+    };
+    let insert_pos = to_live.bytes().len();
+    let end_line = to_live.guarded.text.lines().count().max(1);
+    out.push(TextEdit {
+        start_byte: insert_pos,
+        end_byte: insert_pos,
+        line: end_line,
+        old_text: String::new(),
+        new_text: format!("{prefix}{dissolved_body}"),
+    });
 }
 
 fn has_non_import_def(lang: CodeLang, root: Node<'_>, bytes: &[u8], name: &str) -> bool {
@@ -4814,6 +4887,50 @@ fn expand_to_full_line(bytes: &[u8], mut sb: usize, mut eb: usize) -> (usize, us
     (sb, eb)
 }
 
+fn quote_js_specifier(raw_quoted: &str, spec: &str) -> String {
+    let quote = if raw_quoted.starts_with('\'') {
+        '\''
+    } else {
+        '"'
+    };
+    format!("{quote}{spec}{quote}")
+}
+
+fn node_text_edit(node: Node<'_>, bytes: &[u8], new_text: String) -> TextEdit {
+    TextEdit {
+        start_byte: node.start_byte(),
+        end_byte: node.end_byte(),
+        line: node.start_position().row + 1,
+        old_text: node_text(node, bytes).to_string(),
+        new_text,
+    }
+}
+
+fn quoted_js_text_edit(src: Node<'_>, bytes: &[u8], new_spec: &str) -> TextEdit {
+    let raw_quoted = node_text(src, bytes);
+    node_text_edit(src, bytes, quote_js_specifier(raw_quoted, new_spec))
+}
+
+fn collect_moved_js_specifier_edits<'a>(
+    sources: impl IntoIterator<Item = Node<'a>>,
+    bytes: &[u8],
+    from_dir: &str,
+    new_dir: &str,
+    edits: &mut Vec<TextEdit>,
+) {
+    for src in sources {
+        let raw = strip_quotes(node_text(src, bytes));
+        // The specifier's target is joined as written (extension kept), whether or not the file exists.
+        if raw.starts_with('.')
+            && let Some(resolved) = normalize_repo_path(from_dir, raw)
+            && !resolved.is_empty()
+        {
+            let updated = make_relative_specifier(new_dir, &resolved);
+            edits.push(quoted_js_text_edit(src, bytes, &updated));
+        }
+    }
+}
+
 fn rewrite_moved_file_contents(
     lang: Option<CodeLang>,
     text: &str,
@@ -4832,7 +4949,7 @@ fn rewrite_moved_file_contents(
         Err(_) => return Ok(text.to_string()),
     };
     let bytes = text.as_bytes();
-    let mut edits: Vec<(usize, usize, String)> = Vec::new();
+    let mut edits: Vec<TextEdit> = Vec::new();
 
     match lang {
         CodeLang::Rust => {
@@ -4862,7 +4979,7 @@ fn rewrite_moved_file_contents(
                             if let Some(p) = n.parent()
                                 && node_text(p, bytes).starts_with("super::")
                             {
-                                edits.push((n.start_byte(), n.end_byte(), replacement.clone()));
+                                edits.push(node_text_edit(n, bytes, replacement.clone()));
                                 continue;
                             }
                         }
@@ -4875,49 +4992,25 @@ fn rewrite_moved_file_contents(
             }
         }
         CodeLang::Ts | CodeLang::Tsx | CodeLang::Js => {
+            let from_dir = dir_of(from_norm);
             let new_dir = dir_of(to_norm);
-            for src in js_import_sources(tree.root_node()) {
-                let raw = strip_quotes(node_text(src, bytes));
-                // The specifier's target is joined as written (extension kept), whether or not the file exists.
-                if raw.starts_with('.')
-                    && let Some(resolved) = normalize_repo_path(dir_of(from_norm), raw)
-                    && !resolved.is_empty()
-                {
-                    let updated = make_relative_specifier(new_dir, &resolved);
-                    let quote = if node_text(src, bytes).starts_with('\'') {
-                        '\''
-                    } else {
-                        '"'
-                    };
-                    edits.push((
-                        src.start_byte(),
-                        src.end_byte(),
-                        format!("{quote}{updated}{quote}"),
-                    ));
-                }
-            }
+            collect_moved_js_specifier_edits(
+                js_import_sources(tree.root_node()),
+                bytes,
+                from_dir,
+                new_dir,
+                &mut edits,
+            );
             // `import("./x")` / `require("./x")` in the body resolve against the file's folder too. Rewrite the plain
             // string literals; an argument that is not one (variable, template, concatenation) cannot be checked.
-            if dir_of(from_norm) != new_dir {
-                for src in js_dynamic_import_sources(tree.root_node(), bytes) {
-                    let raw = strip_quotes(node_text(src, bytes));
-                    if raw.starts_with('.')
-                        && let Some(resolved) = normalize_repo_path(dir_of(from_norm), raw)
-                        && !resolved.is_empty()
-                    {
-                        let updated = make_relative_specifier(new_dir, &resolved);
-                        let quote = if node_text(src, bytes).starts_with('\'') {
-                            '\''
-                        } else {
-                            '"'
-                        };
-                        edits.push((
-                            src.start_byte(),
-                            src.end_byte(),
-                            format!("{quote}{updated}{quote}"),
-                        ));
-                    }
-                }
+            if from_dir != new_dir {
+                collect_moved_js_specifier_edits(
+                    js_dynamic_import_sources(tree.root_node(), bytes),
+                    bytes,
+                    from_dir,
+                    new_dir,
+                    &mut edits,
+                );
                 for arg in js_dynamic_opaque_arguments(tree.root_node(), bytes) {
                     conflicts.push(RefactorConflict::at(
                         "dynamic_import",
@@ -4934,7 +5027,7 @@ fn rewrite_moved_file_contents(
         CodeLang::Python | CodeLang::Go | CodeLang::Java => {}
     }
 
-    Ok(apply_raw_replacements(text, edits))
+    Ok(apply_text_edits(text, edits))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -5129,222 +5222,39 @@ fn rewrite_workspace_imports(
         let Some(lang) = CodeLang::from_path(f) else {
             continue;
         };
-        if validate_repo_path(root, canon_root, f, true).is_err() {
-            continue;
-        }
-        let Some(cached) = cache.get(root, f, lang) else {
-            continue;
-        };
-        let live = &cached.live;
-        let tree = match &cached.tree {
-            Ok(tree) => tree,
-            Err(ParseFailure::Depth(path)) => {
-                return Err(ParseDepthExceeded { path: path.clone() }.into());
-            }
-            Err(ParseFailure::Other(msg)) => bail!("{msg}"),
-        };
-        let mut file_edits: Vec<TextEdit> = Vec::new();
 
-        match lang {
+        // Stage 1: Validate and load cached live file + parsed AST.
+        let Some((live, tree)) = load_cached_file_for_rewrite(root, canon_root, cache, f, lang)?
+        else {
+            continue;
+        };
+
+        // Stage 2: Dispatch per-language import rewriter.
+        let file_edits = match lang {
             CodeLang::Rust => {
-                if let (Some(om), Some(nm)) = (old_mod, new_mod) {
-                    let file_mod = rust_module_path(crates, f);
-                    let crate_ref = rust_crate_for_file(crates, f);
-                    let mut module_aliases: HashSet<String> = HashSet::new();
-
-                    // First pass: rewrite `use` statements and record any unaliased `use crate::old_mod;` bindings.
-                    let mut stack = vec![tree.root_node()];
-                    while let Some(node) = stack.pop() {
-                        if node.kind() == "use_declaration"
-                            && let Some(arg) = node.child_by_field_name("argument")
-                        {
-                            rewrite_rust_use_mod_prefix(
-                                arg,
-                                live.bytes(),
-                                &[],
-                                om,
-                                nm,
-                                file_mod.as_ref(),
-                                crate_ref,
-                                &mut module_aliases,
-                                &mut file_edits,
-                            );
-                            continue;
-                        }
-                        if matches!(node.kind(), "scoped_identifier" | "scoped_type_identifier")
-                            && !node.parent().is_some_and(|p| {
-                                matches!(p.kind(), "scoped_identifier" | "scoped_type_identifier")
-                            })
-                        {
-                            rewrite_rust_path_mod_prefix(
-                                node,
-                                live.bytes(),
-                                om,
-                                nm,
-                                file_mod.as_ref(),
-                                crate_ref,
-                                &module_aliases,
-                                &mut file_edits,
-                            );
-                            continue;
-                        }
-                        let mut cur = node.walk();
-                        for ch in node.children(&mut cur) {
-                            stack.push(ch);
-                        }
-                    }
-
-                    // If file imported whole module `use crate::old_mod;` unaliased AND last segment changed (`old_mod -> new_mod`),
-                    // update qualified `old_mod::foo` calls across file too!
-                    let old_last = om.segments.last();
-                    let new_last = nm.segments.last();
-                    if !module_aliases.is_empty()
-                        && old_last != new_last
-                        && let Some(nl) = new_last
-                    {
-                        let mut stack = vec![tree.root_node()];
-                        while let Some(node) = stack.pop() {
-                            if node.kind() == "use_declaration" {
-                                continue;
-                            }
-                            if matches!(node.kind(), "scoped_identifier" | "scoped_type_identifier")
-                                && !node.parent().is_some_and(|p| {
-                                    matches!(
-                                        p.kind(),
-                                        "scoped_identifier" | "scoped_type_identifier"
-                                    )
-                                })
-                            {
-                                let mut nodes = Vec::new();
-                                flatten_rust_path_nodes(node, &mut nodes);
-                                if let Some(first) = nodes.first()
-                                    && module_aliases.contains(node_text(*first, live.bytes()))
-                                {
-                                    let sb = first.start_byte();
-                                    let eb = first.end_byte();
-                                    if !file_edits
-                                        .iter()
-                                        .any(|e| e.start_byte == sb && e.end_byte == eb)
-                                    {
-                                        file_edits.push(TextEdit {
-                                            start_byte: sb,
-                                            end_byte: eb,
-                                            line: first.start_position().row + 1,
-                                            old_text: node_text(*first, live.bytes()).to_string(),
-                                            new_text: nl.clone(),
-                                        });
-                                    }
-                                }
-                                continue;
-                            }
-                            let mut cur = node.walk();
-                            for ch in node.children(&mut cur) {
-                                stack.push(ch);
-                            }
-                        }
-                    }
-                }
+                rewrite_rust_imports(f, tree.root_node(), live.bytes(), crates, old_mod, new_mod)
             }
-            CodeLang::Ts | CodeLang::Tsx | CodeLang::Js => {
-                let imp_dir = dir_of(f);
-                for src in js_import_sources(tree.root_node()) {
-                    let raw_quoted = node_text(src, live.bytes());
-                    let raw = strip_quotes(raw_quoted);
-                    if let Some(hit) = resolve_relative_js_import(f, raw, |c| c == from_norm) {
-                        let target = retarget_js_specifier(raw, hit.wrote_ext, from_norm, to_norm);
-                        let rel_spec = make_relative_specifier(imp_dir, &target);
-                        let quote = if raw_quoted.starts_with('\'') {
-                            '\''
-                        } else {
-                            '"'
-                        };
-                        file_edits.push(TextEdit {
-                            start_byte: src.start_byte(),
-                            end_byte: src.end_byte(),
-                            line: src.start_position().row + 1,
-                            old_text: raw_quoted.to_string(),
-                            new_text: format!("{quote}{rel_spec}{quote}"),
-                        });
-                    }
-                }
-                // `import("./a")` / `require("./a")` cannot be rewritten safely (the argument is an expression), so
-                // report them rather than leave a broken reference.
-                for src in js_dynamic_import_sources(tree.root_node(), live.bytes()) {
-                    let raw = strip_quotes(node_text(src, live.bytes()));
-                    if resolve_relative_js_import(f, raw, |c| c == from_norm).is_some() {
-                        conflicts.push(RefactorConflict::at(
-                            "dynamic_import",
-                            f,
-                            Some(src.start_position().row + 1),
-                            format!(
-                                "dynamic import or require of `{raw}` names `{from_norm}`, which this refactor moves; update it by hand"
-                            ),
-                        ));
-                    }
-                }
-            }
-            CodeLang::Python => {
-                let imp_dir = f.rsplit_once('/').map_or("", |(d, _)| d);
-                let mut stack = vec![tree.root_node()];
-                while let Some(node) = stack.pop() {
-                    match node.kind() {
-                        "import_statement" => {
-                            let mut cur = node.walk();
-                            for ch in node.children(&mut cur) {
-                                let name_node = if ch.kind() == "dotted_name" {
-                                    Some(ch)
-                                } else if ch.kind() == "aliased_import" {
-                                    ch.child_by_field_name("name")
-                                } else {
-                                    None
-                                };
-                                if let Some(nn) = name_node
-                                    && node_text(nn, live.bytes()) == from_dot
-                                {
-                                    file_edits.push(TextEdit {
-                                        start_byte: nn.start_byte(),
-                                        end_byte: nn.end_byte(),
-                                        line: nn.start_position().row + 1,
-                                        old_text: from_dot.clone(),
-                                        new_text: to_dot.clone(),
-                                    });
-                                }
-                            }
-                        }
-                        "import_from_statement" => {
-                            if let Some(mnode) = node.child_by_field_name("module_name") {
-                                let mtxt = node_text(mnode, live.bytes());
-                                if mtxt == from_dot
-                                    || resolve_python_from(imp_dir, mtxt).as_deref()
-                                        == Some(from_norm)
-                                {
-                                    let new_mod_txt = if mtxt.starts_with('.') {
-                                        make_python_relative_import(imp_dir, to_norm)
-                                    } else {
-                                        to_dot.clone()
-                                    };
-                                    file_edits.push(TextEdit {
-                                        start_byte: mnode.start_byte(),
-                                        end_byte: mnode.end_byte(),
-                                        line: mnode.start_position().row + 1,
-                                        old_text: mtxt.to_string(),
-                                        new_text: new_mod_txt,
-                                    });
-                                }
-                            }
-                        }
-                        _ => {
-                            let mut cur = node.walk();
-                            for ch in node.children(&mut cur) {
-                                stack.push(ch);
-                            }
-                        }
-                    }
-                }
-            }
-            CodeLang::Go | CodeLang::Java => {}
-        }
+            CodeLang::Ts | CodeLang::Tsx | CodeLang::Js => rewrite_ts_imports(
+                f,
+                tree.root_node(),
+                live.bytes(),
+                from_norm,
+                to_norm,
+                conflicts,
+            ),
+            CodeLang::Python => rewrite_python_imports(
+                f,
+                tree.root_node(),
+                live.bytes(),
+                from_norm,
+                to_norm,
+                &from_dot,
+                &to_dot,
+            ),
+            CodeLang::Go | CodeLang::Java => Vec::new(),
+        };
 
+        // Stage 3: Record file precondition SHA-256 and edits.
         if !file_edits.is_empty() {
             shas.insert(f.clone(), live.guarded.sha256.clone());
             edits_by_file
@@ -5354,6 +5264,233 @@ fn rewrite_workspace_imports(
         }
     }
     Ok(())
+}
+
+fn load_cached_file_for_rewrite<'a>(
+    root: &Path,
+    canon_root: &Path,
+    cache: &'a mut PlanFileCache,
+    path: &str,
+    lang: CodeLang,
+) -> Result<Option<(&'a LiveFile, &'a Tree)>> {
+    if validate_repo_path(root, canon_root, path, true).is_err() {
+        return Ok(None);
+    }
+    let Some(cached) = cache.get(root, path, lang) else {
+        return Ok(None);
+    };
+    let tree = match &cached.tree {
+        Ok(tree) => tree,
+        Err(ParseFailure::Depth(deep_path)) => {
+            return Err(ParseDepthExceeded {
+                path: deep_path.clone(),
+            }
+            .into());
+        }
+        Err(ParseFailure::Other(msg)) => bail!("{msg}"),
+    };
+    Ok(Some((&cached.live, tree)))
+}
+
+fn rewrite_rust_imports(
+    importer_path: &str,
+    root: Node<'_>,
+    bytes: &[u8],
+    crates: &[RustCrate],
+    old_mod: Option<&RustModPath>,
+    new_mod: Option<&RustModPath>,
+) -> Vec<TextEdit> {
+    let (Some(om), Some(nm)) = (old_mod, new_mod) else {
+        return Vec::new();
+    };
+    let mut file_edits = Vec::new();
+    let file_mod = rust_module_path(crates, importer_path);
+    let crate_ref = rust_crate_for_file(crates, importer_path);
+    let mut module_aliases: HashSet<String> = HashSet::new();
+
+    // First pass: rewrite `use` statements and record any unaliased `use crate::old_mod;` bindings.
+    let mut stack = vec![root];
+    while let Some(node) = stack.pop() {
+        if node.kind() == "use_declaration"
+            && let Some(arg) = node.child_by_field_name("argument")
+        {
+            rewrite_rust_use_mod_prefix(
+                arg,
+                bytes,
+                &[],
+                om,
+                nm,
+                file_mod.as_ref(),
+                crate_ref,
+                &mut module_aliases,
+                &mut file_edits,
+            );
+            continue;
+        }
+        if matches!(node.kind(), "scoped_identifier" | "scoped_type_identifier")
+            && !node
+                .parent()
+                .is_some_and(|p| matches!(p.kind(), "scoped_identifier" | "scoped_type_identifier"))
+        {
+            rewrite_rust_path_mod_prefix(
+                node,
+                bytes,
+                om,
+                nm,
+                file_mod.as_ref(),
+                crate_ref,
+                &mut file_edits,
+            );
+            continue;
+        }
+        let mut cur = node.walk();
+        for ch in node.children(&mut cur) {
+            stack.push(ch);
+        }
+    }
+
+    // If file imported whole module `use crate::old_mod;` unaliased AND last segment changed (`old_mod -> new_mod`),
+    // update qualified `old_mod::foo` calls across file too!
+    if !module_aliases.is_empty()
+        && om.segments.last() != nm.segments.last()
+        && let Some(nl) = nm.segments.last()
+    {
+        rewrite_rust_module_alias_refs(root, bytes, &module_aliases, nl, &mut file_edits);
+    }
+    file_edits
+}
+
+fn rewrite_rust_module_alias_refs(
+    root: Node<'_>,
+    bytes: &[u8],
+    module_aliases: &HashSet<String>,
+    new_last: &str,
+    file_edits: &mut Vec<TextEdit>,
+) {
+    let mut stack = vec![root];
+    while let Some(node) = stack.pop() {
+        if node.kind() == "use_declaration" {
+            continue;
+        }
+        if matches!(node.kind(), "scoped_identifier" | "scoped_type_identifier")
+            && !node
+                .parent()
+                .is_some_and(|p| matches!(p.kind(), "scoped_identifier" | "scoped_type_identifier"))
+        {
+            let mut nodes = Vec::new();
+            flatten_rust_path_nodes(node, &mut nodes);
+            if let Some(first) = nodes.first()
+                && module_aliases.contains(node_text(*first, bytes))
+            {
+                let sb = first.start_byte();
+                let eb = first.end_byte();
+                if !file_edits
+                    .iter()
+                    .any(|e| e.start_byte == sb && e.end_byte == eb)
+                {
+                    file_edits.push(node_text_edit(*first, bytes, new_last.to_string()));
+                }
+            }
+            continue;
+        }
+        let mut cur = node.walk();
+        for ch in node.children(&mut cur) {
+            stack.push(ch);
+        }
+    }
+}
+
+fn rewrite_ts_imports(
+    importer_path: &str,
+    root: Node<'_>,
+    bytes: &[u8],
+    from_norm: &str,
+    to_norm: &str,
+    conflicts: &mut Vec<RefactorConflict>,
+) -> Vec<TextEdit> {
+    let mut file_edits = Vec::new();
+    let imp_dir = dir_of(importer_path);
+    for src in js_import_sources(root) {
+        let raw = strip_quotes(node_text(src, bytes));
+        if let Some(hit) = resolve_relative_js_import(importer_path, raw, |c| c == from_norm) {
+            let target = retarget_js_specifier(raw, hit.wrote_ext, from_norm, to_norm);
+            let rel_spec = make_relative_specifier(imp_dir, &target);
+            file_edits.push(quoted_js_text_edit(src, bytes, &rel_spec));
+        }
+    }
+    // `import("./a")` / `require("./a")` cannot be rewritten safely (the argument is an expression), so
+    // report them rather than leave a broken reference.
+    for src in js_dynamic_import_sources(root, bytes) {
+        let raw = strip_quotes(node_text(src, bytes));
+        if resolve_relative_js_import(importer_path, raw, |c| c == from_norm).is_some() {
+            conflicts.push(RefactorConflict::at(
+                "dynamic_import",
+                importer_path,
+                Some(src.start_position().row + 1),
+                format!(
+                    "dynamic import or require of `{raw}` names `{from_norm}`, which this refactor moves; update it by hand"
+                ),
+            ));
+        }
+    }
+    file_edits
+}
+
+fn rewrite_python_imports(
+    importer_path: &str,
+    root: Node<'_>,
+    bytes: &[u8],
+    from_norm: &str,
+    to_norm: &str,
+    from_dot: &str,
+    to_dot: &str,
+) -> Vec<TextEdit> {
+    let mut file_edits = Vec::new();
+    let imp_dir = importer_path.rsplit_once('/').map_or("", |(d, _)| d);
+    let mut stack = vec![root];
+    while let Some(node) = stack.pop() {
+        match node.kind() {
+            "import_statement" => {
+                let mut cur = node.walk();
+                for ch in node.children(&mut cur) {
+                    let name_node = if ch.kind() == "dotted_name" {
+                        Some(ch)
+                    } else if ch.kind() == "aliased_import" {
+                        ch.child_by_field_name("name")
+                    } else {
+                        None
+                    };
+                    if let Some(nn) = name_node
+                        && node_text(nn, bytes) == from_dot
+                    {
+                        file_edits.push(node_text_edit(nn, bytes, to_dot.to_string()));
+                    }
+                }
+            }
+            "import_from_statement" => {
+                if let Some(mnode) = node.child_by_field_name("module_name") {
+                    let mtxt = node_text(mnode, bytes);
+                    if mtxt == from_dot
+                        || resolve_python_from(imp_dir, mtxt).as_deref() == Some(from_norm)
+                    {
+                        let new_mod_txt = if mtxt.starts_with('.') {
+                            make_python_relative_import(imp_dir, to_norm)
+                        } else {
+                            to_dot.to_string()
+                        };
+                        file_edits.push(node_text_edit(mnode, bytes, new_mod_txt));
+                    }
+                }
+            }
+            _ => {
+                let mut cur = node.walk();
+                for ch in node.children(&mut cur) {
+                    stack.push(ch);
+                }
+            }
+        }
+    }
+    file_edits
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -5470,7 +5607,6 @@ fn rewrite_rust_path_mod_prefix(
     new_mod: &RustModPath,
     file_mod: Option<&RustModPath>,
     crate_ref: Option<&RustCrate>,
-    _module_aliases: &HashSet<String>,
     out: &mut Vec<TextEdit>,
 ) {
     let mut nodes = Vec::new();
@@ -5521,7 +5657,6 @@ fn try_rewrite_rust_nodes_prefix(
             let new_text = format_rust_mod_replacement(
                 &local_segs[..split],
                 outer_prefix,
-                old_mod,
                 new_mod,
                 file_mod,
                 crate_ref,
@@ -5544,7 +5679,6 @@ fn try_rewrite_rust_nodes_prefix(
 fn format_rust_mod_replacement(
     local_prefix: &[String],
     outer_prefix: &[String],
-    _old_mod: &RustModPath,
     new_mod: &RustModPath,
     file_mod: Option<&RustModPath>,
     crate_ref: Option<&RustCrate>,
@@ -5732,6 +5866,14 @@ fn make_python_relative_import(from_dir: &str, target_py: &str) -> String {
     let dots = ".".repeat(ups);
     let tail = to_parts[common..].join(".");
     format!("{dots}{tail}")
+}
+
+fn apply_text_edits(text: &str, edits: Vec<TextEdit>) -> String {
+    let raw = edits
+        .into_iter()
+        .map(|e| (e.start_byte, e.end_byte, e.new_text))
+        .collect();
+    apply_raw_replacements(text, raw)
 }
 
 fn apply_raw_replacements(text: &str, mut edits: Vec<(usize, usize, String)>) -> String {
