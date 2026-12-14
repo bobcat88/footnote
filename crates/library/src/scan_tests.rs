@@ -387,3 +387,361 @@ fn permission_denied_directory_is_skipped_not_fatal() {
         assert_eq!(counts(&v, &["deleted", "skipped"]), [0, 1], "{v}");
     }
 }
+
+#[test]
+fn scan_that_errors_partway_is_partial_until_the_root_is_scanned_again() {
+    let s = share();
+    for i in 0..250 {
+        s.write(
+            &format!("f{i:03}.md"),
+            &format!("# F{i}\nbody {i}\n"),
+            Some(DAY),
+        );
+    }
+    let mut c = s.open("k.db");
+    c.execute_batch(
+        "CREATE TRIGGER boom BEFORE INSERT ON sources WHEN NEW.path LIKE '%f150.md' \
+         BEGIN SELECT RAISE(ABORT, 'boom'); END;",
+    )
+    .unwrap();
+    let err = index_with(
+        &mut c,
+        &s.root,
+        std::slice::from_ref(&s.root),
+        10_000,
+        1_024,
+        NO_VERIFY,
+        &mut |_, _| {},
+    )
+    .unwrap_err();
+    assert!(err.to_string().contains("boom"), "{err}");
+    let indexed: i64 = c
+        .query_row("SELECT count(*) FROM sources", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(indexed, 100);
+    let partial = partial_scans(&c).unwrap();
+    assert_eq!(partial.len(), 1, "{partial:?}");
+    let expected_root = display_scan_root(
+        fs::canonicalize(&s.root)
+            .unwrap()
+            .to_string_lossy()
+            .as_ref(),
+    );
+    assert_eq!(partial[0]["root"], expected_root);
+    assert!(!partial[0]["root"].as_str().unwrap().starts_with(r"\\?\"));
+    assert!(partial[0]["started_at_ms"].is_u64(), "{partial:?}");
+
+    c.execute_batch("DROP TRIGGER boom;").unwrap();
+    let second = index_with(
+        &mut c,
+        &s.root,
+        std::slice::from_ref(&s.root),
+        10_000,
+        1_024,
+        NO_VERIFY,
+        &mut |_, _| {},
+    )
+    .unwrap();
+    assert_eq!(second["previous_scan_partial"], true, "{second}");
+    assert_eq!(second["indexed"], 150, "{second}");
+    assert_eq!(second["unchanged"], 100, "{second}");
+    assert!(partial_scans(&c).unwrap().is_empty());
+
+    let third = index_with(
+        &mut c,
+        &s.root,
+        std::slice::from_ref(&s.root),
+        10_000,
+        1_024,
+        NO_VERIFY,
+        &mut |_, _| {},
+    )
+    .unwrap();
+    assert_eq!(third["previous_scan_partial"], false, "{third}");
+}
+
+#[test]
+fn walk_time_bail_records_nothing() {
+    let s = share();
+    s.write("a.md", "# A\nalpha\n", Some(DAY));
+    s.write("b.md", "# B\nbravo\n", Some(DAY));
+    let mut c = s.open("k.db");
+    let err = index_with(
+        &mut c,
+        &s.root,
+        std::slice::from_ref(&s.root),
+        1,
+        1_024,
+        NO_VERIFY,
+        &mut |_, _| {},
+    )
+    .unwrap_err();
+    assert!(err.to_string().contains("file limit"), "{err}");
+    assert!(!has_table(&c, "index_scans").unwrap());
+    assert!(partial_scans(&c).unwrap().is_empty());
+
+    // An existing partial mark survives a walk-time bail on the same root.
+    let canonical = fs::canonicalize(&s.root)
+        .unwrap()
+        .to_string_lossy()
+        .into_owned();
+    let mut applier = Applier::new(&mut c, canonical, 1_000_000_000);
+    applier
+        .push(WorkResult {
+            path: "a.md".into(),
+            stamp: None,
+            bytes_len: 1,
+            kind: WorkKind::KeptAfterTransient,
+        })
+        .unwrap();
+    applier.write_batch(None).unwrap();
+    drop(applier);
+    assert_eq!(partial_scans(&c).unwrap().len(), 1);
+
+    let err = index_with(
+        &mut c,
+        &s.root,
+        std::slice::from_ref(&s.root),
+        1,
+        1_024,
+        NO_VERIFY,
+        &mut |_, _| {},
+    )
+    .unwrap_err();
+    assert!(err.to_string().contains("file limit"), "{err}");
+    assert_eq!(partial_scans(&c).unwrap().len(), 1);
+}
+
+#[test]
+fn error_in_the_only_transaction_leaves_no_mark() {
+    let s = share();
+    for i in 0..3 {
+        s.write(&format!("f{i}.md"), &format!("# F{i}\nbody\n"), Some(DAY));
+    }
+    let mut c = s.open("k.db");
+    c.execute_batch(
+        "CREATE TRIGGER boom BEFORE INSERT ON sources WHEN NEW.path LIKE '%f2.md' \
+         BEGIN SELECT RAISE(ABORT, 'boom'); END;",
+    )
+    .unwrap();
+    let err = index_with(
+        &mut c,
+        &s.root,
+        std::slice::from_ref(&s.root),
+        10_000,
+        1_024,
+        NO_VERIFY,
+        &mut |_, _| {},
+    )
+    .unwrap_err();
+    assert!(err.to_string().contains("boom"), "{err}");
+    let sources: i64 = c
+        .query_row("SELECT count(*) FROM sources", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(sources, 0);
+    assert!(partial_scans(&c).unwrap().is_empty());
+}
+
+#[test]
+fn killed_after_a_batch_commit_reads_as_partial() {
+    let s = share();
+    let mut c = s.open("k.db");
+    let root = fs::canonicalize(&s.root)
+        .unwrap()
+        .to_string_lossy()
+        .into_owned();
+    let mut applier = Applier::new(&mut c, root.clone(), 1_000_000_000);
+    applier
+        .push(WorkResult {
+            path: "a.md".into(),
+            stamp: None,
+            bytes_len: 1,
+            kind: WorkKind::KeptAfterTransient,
+        })
+        .unwrap();
+    applier.write_batch(None).unwrap();
+    drop(applier);
+    let partial = partial_scans(&c).unwrap();
+    assert_eq!(partial.len(), 1, "{partial:?}");
+    assert_eq!(partial[0]["root"], display_scan_root(&root));
+    assert!(!partial[0]["root"].as_str().unwrap().starts_with(r"\\?\"));
+    assert_eq!(partial[0]["started_at_ms"], 1000);
+}
+
+#[test]
+fn partial_marks_are_per_root() {
+    let dir = tempfile::tempdir().unwrap();
+    let root_a = dir.path().join("a");
+    let root_b = dir.path().join("b");
+    fs::create_dir_all(&root_a).unwrap();
+    fs::create_dir_all(&root_b).unwrap();
+    for i in 0..250 {
+        fs::write(
+            root_a.join(format!("f{i:03}.md")),
+            format!("# A{i}\nbody\n"),
+        )
+        .unwrap();
+    }
+    fs::write(root_b.join("b.md"), "# B\nbody\n").unwrap();
+
+    let mut c = footnote_search::store::open(&dir.path().join("k.db"), true).unwrap();
+    c.execute_batch(
+        "CREATE TRIGGER boom BEFORE INSERT ON sources WHEN NEW.path LIKE '%f150.md' \
+         BEGIN SELECT RAISE(ABORT, 'boom'); END;",
+    )
+    .unwrap();
+    index_with(
+        &mut c,
+        &root_a,
+        std::slice::from_ref(&root_a),
+        10_000,
+        1_024,
+        NO_VERIFY,
+        &mut |_, _| {},
+    )
+    .unwrap_err();
+    c.execute_batch("DROP TRIGGER boom;").unwrap();
+
+    let b_report = index_with(
+        &mut c,
+        &root_b,
+        std::slice::from_ref(&root_b),
+        10_000,
+        1_024,
+        NO_VERIFY,
+        &mut |_, _| {},
+    )
+    .unwrap();
+    assert_eq!(b_report["previous_scan_partial"], false, "{b_report}");
+    let partial = partial_scans(&c).unwrap();
+    assert_eq!(partial.len(), 1, "{partial:?}");
+    assert_eq!(
+        partial[0]["root"],
+        display_scan_root(
+            fs::canonicalize(&root_a)
+                .unwrap()
+                .to_string_lossy()
+                .as_ref()
+        )
+    );
+    assert!(!partial[0]["root"].as_str().unwrap().starts_with(r"\\?\"));
+}
+
+#[test]
+fn empty_scan_completes_and_clears_the_mark() {
+    let s = share();
+    let mut c = s.open("k.db");
+    let root = fs::canonicalize(&s.root)
+        .unwrap()
+        .to_string_lossy()
+        .into_owned();
+    let mut applier = Applier::new(&mut c, root, 1_000_000_000);
+    applier
+        .push(WorkResult {
+            path: "a.md".into(),
+            stamp: None,
+            bytes_len: 1,
+            kind: WorkKind::KeptAfterTransient,
+        })
+        .unwrap();
+    applier.write_batch(None).unwrap();
+    drop(applier);
+    assert_eq!(partial_scans(&c).unwrap().len(), 1);
+
+    let report = s.index("k.db", NO_VERIFY);
+    assert_eq!(report["previous_scan_partial"], true, "{report}");
+    assert!(partial_scans(&c).unwrap().is_empty());
+}
+
+#[test]
+fn old_database_reads_as_not_partial_on_a_read_only_connection() {
+    let s = share();
+    let db_path = s.dir.path().join("legacy.db");
+    {
+        let c = footnote_search::store::open(&db_path, true).unwrap();
+        c.execute_batch(
+            "CREATE TABLE IF NOT EXISTS index_runs(root TEXT PRIMARY KEY,runs INTEGER NOT NULL);
+             INSERT INTO index_runs(root,runs) VALUES('legacy', 1);",
+        )
+        .unwrap();
+        assert!(!has_table(&c, "index_scans").unwrap());
+    }
+    let ro = footnote_search::store::open(&db_path, false).unwrap();
+    assert_eq!(partial_scans(&ro).unwrap(), Vec::<Value>::new());
+    assert!(!has_table(&ro, "index_scans").unwrap());
+}
+
+#[test]
+fn an_earlier_start_time_does_not_fake_a_finished_scan() {
+    let s = share();
+    let mut c = s.open("k.db");
+    let root = fs::canonicalize(&s.root)
+        .unwrap()
+        .to_string_lossy()
+        .into_owned();
+    let applier = Applier::new(&mut c, root.clone(), i64::MAX / 2);
+    applier
+        .finish(Outcome {
+            seen: std::collections::HashSet::new(),
+            unchanged: 0,
+            hashed: 0,
+            problems: Problems::default(),
+        })
+        .unwrap();
+    assert!(partial_scans(&c).unwrap().is_empty());
+
+    let mut partial_applier = Applier::new(&mut c, root.clone(), 1_000_000_000);
+    partial_applier
+        .push(WorkResult {
+            path: "a.md".into(),
+            stamp: None,
+            bytes_len: 1,
+            kind: WorkKind::KeptAfterTransient,
+        })
+        .unwrap();
+    partial_applier.write_batch(None).unwrap();
+    drop(partial_applier);
+
+    let partial = partial_scans(&c).unwrap();
+    assert_eq!(partial.len(), 1, "{partial:?}");
+    assert_eq!(partial[0]["root"], display_scan_root(&root));
+    assert!(!partial[0]["root"].as_str().unwrap().starts_with(r"\\?\"));
+    assert_eq!(partial[0]["started_at_ms"], 1000);
+}
+
+#[test]
+fn display_scan_root_handles_windows_verbatim_prefixes_safely() {
+    #[cfg(windows)]
+    {
+        assert_eq!(display_scan_root(r"\\?\C:\notes"), r"C:\notes");
+        assert_eq!(
+            display_scan_root(r"\\?\UNC\server\share\notes"),
+            r"\\server\share\notes"
+        );
+        assert_eq!(
+            display_scan_root(r"\\?\unc\server\share\notes"),
+            r"\\server\share\notes"
+        );
+        assert_eq!(
+            display_scan_root(r"\\?\Volume{01234567-89ab-cdef-0123-456789abcdef}\notes"),
+            r"\\?\Volume{01234567-89ab-cdef-0123-456789abcdef}\notes"
+        );
+        assert_eq!(
+            display_scan_root(r"\\?\GLOBALROOT\Device\HarddiskVolume1\notes"),
+            r"\\?\GLOBALROOT\Device\HarddiskVolume1\notes"
+        );
+        assert_eq!(display_scan_root(r"\\?\é🔥\notes"), r"\\?\é🔥\notes");
+        assert_eq!(display_scan_root(r"\\?\C:"), r"\\?\C:");
+        assert_eq!(display_scan_root(r"\\?\UNC\"), r"\\?\UNC\");
+        assert_eq!(display_scan_root(r"C:\notes"), r"C:\notes");
+    }
+    #[cfg(not(windows))]
+    {
+        assert_eq!(display_scan_root(r"\\?\C:\notes"), r"\\?\C:\notes");
+        assert_eq!(
+            display_scan_root(r"\\?\UNC\server\share\notes"),
+            r"\\?\UNC\server\share\notes"
+        );
+        assert_eq!(display_scan_root("/tmp/notes"), "/tmp/notes");
+    }
+}

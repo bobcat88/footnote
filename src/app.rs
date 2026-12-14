@@ -889,6 +889,13 @@ fn run_with_db(cli: Cli) -> Result<Value> {
         Action::Get { id } => footnote_search::store::public_chunk(&c, id)?
             .ok_or_else(|| anyhow::anyhow!("chunk not found: id={id}")),
         Action::Backup { output } => backup(&c, &output),
+        #[cfg(feature = "library")]
+        Action::Stats => {
+            let mut v = stats(&c)?;
+            v["partial_scans"] = json!(footnote_library::partial_scans(&c)?);
+            Ok(v)
+        }
+        #[cfg(not(feature = "library"))]
         Action::Stats => stats(&c),
         #[cfg(feature = "memory")]
         Action::Remember { model, project } => {

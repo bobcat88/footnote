@@ -146,7 +146,8 @@ struct Known {
 }
 
 const STAT_TABLES: &str = "CREATE TABLE IF NOT EXISTS source_stats(source_id INTEGER PRIMARY KEY,size INTEGER NOT NULL,mtime_ns INTEGER NOT NULL,aux_ns INTEGER NOT NULL,hashed_at_ns INTEGER NOT NULL);
-    CREATE TABLE IF NOT EXISTS index_runs(root TEXT PRIMARY KEY,runs INTEGER NOT NULL);";
+    CREATE TABLE IF NOT EXISTS index_runs(root TEXT PRIMARY KEY,runs INTEGER NOT NULL);
+    CREATE TABLE IF NOT EXISTS index_scans(root TEXT PRIMARY KEY,started_at_ns INTEGER NOT NULL,finished_at_ns INTEGER);";
 const DELETE_SOURCE_FTS: &str =
     "DELETE FROM search_fts WHERE rowid IN (SELECT id FROM chunks WHERE source_id=?1)";
 
@@ -321,7 +322,7 @@ pub fn index_with(
     let root_s = root.to_string_lossy().to_string();
     let max_bytes = max_mib.saturating_mul(1024 * 1024);
     let scan_start = epoch_ns(std::time::SystemTime::now()).unwrap_or(i64::MIN);
-    let (next_run, known) = load_known(c, &root_s)?;
+    let (next_run, previous_partial, known) = load_known(c, &root_s)?;
     let Collected {
         seen,
         unchanged,
@@ -371,12 +372,14 @@ pub fn index_with(
         let _ = applier.write_batch(None);
         return Err(e);
     }
-    applier.finish(Outcome {
+    let mut report = applier.finish(Outcome {
         seen,
         unchanged,
         hashed,
         problems,
-    })
+    })?;
+    report["previous_scan_partial"] = json!(previous_partial);
+    Ok(report)
 }
 
 fn validate_root(c: &Connection, root: &Path, allow: &[PathBuf]) -> Result<PathBuf> {
@@ -401,18 +404,64 @@ fn validate_root(c: &Connection, root: &Path, allow: &[PathBuf]) -> Result<PathB
     Ok(root)
 }
 
+fn has_table(c: &Connection, name: &str) -> Result<bool> {
+    Ok(c.query_row(
+        "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name=?1)",
+        [name],
+        |r| r.get::<_, i64>(0),
+    )? != 0)
+}
+
+/// Strip Windows extended-length prefixes (`\\?\C:\...` and `\\?\UNC\...`) for JSON display
+/// while leaving volume/device verbatim paths and all Unix paths untouched.
+#[must_use]
+fn display_scan_root(root: &str) -> String {
+    #[cfg(windows)]
+    if let Some(rest) = root.strip_prefix(r"\\?\") {
+        if rest.len() > 4
+            && rest
+                .as_bytes()
+                .get(..4)
+                .is_some_and(|prefix| prefix.eq_ignore_ascii_case(br"UNC\"))
+        {
+            return format!(r"\\{}", &rest[4..]);
+        }
+        if rest.as_bytes().first().is_some_and(u8::is_ascii_alphabetic)
+            && rest.as_bytes().get(1..3) == Some(b":\\")
+        {
+            return rest.to_string();
+        }
+    }
+    root.to_string()
+}
+
+/// Roots whose last scan committed batches without finishing. An actively running multi-batch scan also has an open
+/// entry until its final commit.
+pub fn partial_scans(c: &Connection) -> Result<Vec<Value>> {
+    if !has_table(c, "index_scans")? {
+        return Ok(Vec::new());
+    }
+    let mut stmt = c.prepare(
+        "SELECT root,started_at_ns FROM index_scans WHERE finished_at_ns IS NULL ORDER BY started_at_ns,root",
+    )?;
+    let rows = stmt.query_map([], |r| {
+        let root: String = r.get(0)?;
+        let started_ns: i64 = r.get(1)?;
+        let started_at_ms = (started_ns > 0).then_some(started_ns / 1_000_000);
+        Ok(json!({
+            "root": display_scan_root(&root),
+            "started_at_ms": started_at_ms,
+        }))
+    })?;
+    rows.collect::<rusqlite::Result<Vec<_>>>()
+        .map_err(Into::into)
+}
+
 fn load_known(
     c: &Connection,
     root_s: &str,
-) -> Result<(i64, std::collections::HashMap<String, Known>)> {
-    let has_table = |name: &str| -> Result<bool> {
-        Ok(c.query_row(
-            "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name=?1)",
-            [name],
-            |r| r.get::<_, i64>(0),
-        )? != 0)
-    };
-    let next_run: i64 = if has_table("index_runs")? {
+) -> Result<(i64, bool, std::collections::HashMap<String, Known>)> {
+    let next_run: i64 = if has_table(c, "index_runs")? {
         c.query_row(
             "SELECT runs FROM index_runs WHERE root=?1",
             [&root_s],
@@ -424,7 +473,18 @@ fn load_known(
     } else {
         1
     };
-    let has_stats = has_table("source_stats")?;
+    let previous_partial = if has_table(c, "index_scans")? {
+        c.query_row(
+            "SELECT finished_at_ns IS NULL FROM index_scans WHERE root=?1",
+            [root_s],
+            |r| r.get::<_, bool>(0),
+        )
+        .optional()?
+        .unwrap_or(false)
+    } else {
+        false
+    };
+    let has_stats = has_table(c, "source_stats")?;
     let known_sql = if has_stats {
         "SELECT s.id,s.path,s.sha256,s.extractor,t.size,t.mtime_ns,t.aux_ns,t.hashed_at_ns FROM sources s LEFT JOIN source_stats t ON t.source_id=s.id WHERE s.status='indexed'"
     } else {
@@ -458,7 +518,7 @@ fn load_known(
         let (p, k) = row?;
         known.insert(p, k);
     }
-    Ok((next_run, known))
+    Ok((next_run, previous_partial, known))
 }
 
 struct CollectConfig {
@@ -827,6 +887,15 @@ impl<'a> Applier<'a> {
                 |r| r.get(0),
             )?;
         }
+        let finished_at: Option<i64> = last.is_some().then(|| {
+            epoch_ns(std::time::SystemTime::now())
+                .unwrap_or(scan_start)
+                .max(scan_start)
+        });
+        tx.execute(
+            "INSERT INTO index_scans(root,started_at_ns,finished_at_ns) VALUES(?1,?2,?3) ON CONFLICT(root) DO UPDATE SET started_at_ns=excluded.started_at_ns,finished_at_ns=excluded.finished_at_ns",
+            params![root_s, scan_start, finished_at],
+        )?;
         let (mut indexed, mut failed, mut hash_matched) = (0, 0, 0);
         let mut failures = Vec::new();
         {
