@@ -1,6 +1,7 @@
 //! Versioned recovery material shared by copyable text and QR encoding.
 //!
 //! This is not connected to a UI or key store. The caller must protect the returned secret.
+use crate::recovery_qr;
 use anyhow::{Result, bail};
 use footnote_core::Sha256;
 use zeroize::Zeroizing;
@@ -47,24 +48,10 @@ fn push_hex(out: &mut String, bytes: &[u8]) {
 
 /// Return a square matrix of 0 (light) and 1 (dark) modules. The matrix is the secret.
 /// The eventual renderer must add a four-module quiet zone and protect the displayed image.
+/// Every intermediate buffer is wiped by the in-repo encoder (ADR 0016).
 pub fn qr(key: &[u8; 32]) -> Result<(usize, Zeroizing<Vec<u8>>)> {
     let payload = encode(key);
-    let code = qrcode::QrCode::new(payload.as_bytes())?;
-    let width = code.width();
-    // Take the code's own matrix out so it can be overwritten; the code is gone once it is converted.
-    let mut colors = code.into_colors();
-    let modules = Zeroizing::new(
-        colors
-            .iter()
-            .map(|&c| u8::from(c == qrcode::Color::Dark))
-            .collect::<Vec<u8>>(),
-    );
-    // shortcut: `qrcode::Color` has no `Zeroize`, so this is a plain overwrite kept alive with `black_box`, not a
-    // guaranteed wipe, and the encoder's own temporaries (bit stream, codewords) are out of reach. A volatile wipe would
-    // need `unsafe`, or a QR encoder of our own.
-    colors.fill(qrcode::Color::Light);
-    std::hint::black_box(&colors);
-    Ok((width, modules))
+    recovery_qr::encode(payload.as_bytes())
 }
 
 fn hex_pair(a: u8, b: u8) -> Option<u8> {
