@@ -1,7 +1,7 @@
 use super::{
-    Job, Path, PathBuf, Result, Value, bail, cache_db_path, crawl, embed_todo, ensure, entries,
-    find, index, jobs, json, now_with_queue, recover_interrupted_swap, remove_sqlite_files,
-    rollback_part_and_pages, safe, status_with_total,
+    Job, Path, PathBuf, Result, Value, bail, cache_db_path, checkpoint_to_single_file, crawl,
+    embed_todo, ensure, entries, find, index, jobs, json, now_with_queue, recover_interrupted_swap,
+    remove_sqlite_files, rollback_part_and_pages, safe, status_with_total,
 };
 
 pub struct Add<'a> {
@@ -204,151 +204,25 @@ pub(crate) fn add_keyword_with_pin(state: &Path, a: &Add, pin_host: bool) -> Res
     let unit = if a.url.is_some() { "pages" } else { "files" };
     let mut job = Job::start(state, "docs.crawl", &site, unit).ok();
     let res = (|| -> Result<Value> {
-        if let Some(parent) = db.parent() {
-            std::fs::create_dir_all(parent)?;
-        }
-        // Crawl/build beside the final paths and swap at the end, so a failed run (including `--force`) leaves existing data intact.
-        let part = db.with_extension("db.part");
-        // Before anything is cleared: a run killed mid-swap left the only copy of the old pages at `pages.old` (#622).
-        recover_interrupted_swap(
-            &part,
-            &db.with_extension("pages"),
-            &db.with_extension("pages.old"),
-        );
-        remove_sqlite_files(&part);
-        // An index an earlier run left at the `.part` name describes another database (#422): removed under its lock.
-        let _ = crate::lexical::remove_orphan(&part);
-        // The crawled pages stay beside the database: `docs refresh` re-checks them and re-indexes only what changed.
-        let pages = db.with_extension("pages");
-        let pages_part = db.with_extension("pages.part");
-        let pages_old = db.with_extension("pages.old");
-        let _ = std::fs::remove_dir_all(&pages_part);
-        let _ = std::fs::remove_dir_all(&pages_old);
-        let mut had_pages = false;
-        let mut crawl_quarantined = 0u64;
-        let mut crawl_quarantined_pages = Value::Null;
-        let folder = match (a.url, a.from) {
-            (Some(u), _) => {
-                let hosts_file = state.join("crawl-hosts.json");
-                let mut hosts: serde_json::Map<String, Value> =
-                    std::fs::read_to_string(&hosts_file)
-                        .ok()
-                        .and_then(|s| serde_json::from_str(&s).ok())
-                        .unwrap_or_default();
-                let host = url::Url::parse(u)
-                    .ok()
-                    .and_then(|parsed| parsed.host_str().map(str::to_string))
-                    .unwrap_or_default();
-                let remembered = hosts.get(&host).and_then(Value::as_u64).map(|n| n as usize);
-                let options = crawl::Options {
-                    start: u,
-                    max_pages: a.max_pages,
-                    exclude: None,
-                    concurrency: remembered.unwrap_or(2),
-                    pin_host,
-                    allowed_hosts: None,
-                };
-                let res = crawl::crawl(&pages_part, &options, &mut |done, total| {
-                    if let Some(j) = job.as_mut() {
-                        j.progress(done, Some(total));
-                    }
-                });
-                let report = res?;
-                crawl_quarantined = report["quarantined"].as_u64().unwrap_or(0);
-                crawl_quarantined_pages = report["quarantined_pages"].clone();
-                if report["pages"].as_u64().unwrap_or(0) == 0 {
-                    if crawl_quarantined > 0 {
-                        let _ = std::fs::remove_dir_all(&pages_part);
-                        let unit = if crawl_quarantined == 1 {
-                            "page"
-                        } else {
-                            "pages"
-                        };
-                        bail!(
-                            "{crawl_quarantined} {unit} quarantined; no safe pages left to index"
-                        );
-                    }
-                    if let Some(empty) = report["empty_pages"].as_u64()
-                        && empty > 0
-                    {
-                        let _ = std::fs::remove_dir_all(&pages_part);
-                        let unit = if empty == 1 { "page" } else { "pages" };
-                        bail!("{empty} {unit}, no text: the site may need JavaScript");
-                    }
-                }
-                if let (false, Some(n)) = (host.is_empty(), report["concurrency"].as_u64()) {
-                    hosts.insert(host, json!(n));
-                    let _ = std::fs::write(&hosts_file, Value::Object(hosts).to_string());
-                }
-                had_pages = pages.exists();
-                // Marks the swap as unfinished until `swap_in` renames it away, so a crash from here on is recoverable (#622).
-                std::fs::File::create(&part)?;
-                if had_pages {
-                    std::fs::rename(&pages, &pages_old)?;
-                }
-                if let Err(e) = std::fs::rename(&pages_part, &pages) {
-                    if had_pages {
-                        let _ = std::fs::rename(&pages_old, &pages);
-                    }
-                    return Err(e.into());
-                }
-                pages.clone()
+        let s = Staging::prepare(&db)?;
+        let crawled = match a.url {
+            Some(u) => {
+                crawl_into_pages(state, u, a.max_pages, pin_host, &s.pages_part, job.as_mut())?
             }
-            (None, Some(f)) => f.to_path_buf(),
-            (None, None) => bail!("give a start URL or --from <folder>"),
+            None => CrawlOutcome::default(),
         };
-        let built = (|| {
-            let mut c = crate::app::open(&part, true)?;
-            // Before its index exists, so the index of the version this one replaces never reads as this one's (#286).
-            crate::lexical::assign_identity(&c)?;
-            let report = index(
-                &mut c,
-                &folder,
-                std::slice::from_ref(&folder),
-                100_000,
-                2_048,
-                &mut |_, _| {},
-            )?;
-            // A failure only means searches fall back to FTS5, as for `index`.
-            let _ = crate::lexical::sync(&c);
-            c.execute_batch("PRAGMA wal_checkpoint(TRUNCATE); PRAGMA journal_mode = DELETE;")?;
-            Ok::<_, anyhow::Error>(report)
-        })();
-        // An unreachable site or empty folder must not be cached as an empty corpus that later reads as ready.
-        let built = built.and_then(|r| {
-            ensure!(
-                r["indexed"].as_u64().unwrap_or(0) > 0,
-                "no pages found to index"
-            );
-            Ok(r)
-        });
-        let report = match built {
-            Ok(r) => r,
-            Err(e) => {
-                rollback_part_and_pages(&part, &pages, &pages_old, a.url.is_some(), had_pages);
-                return Err(e);
-            }
-        };
-        // The lexical index was built beside `<db>.part` and moves with it, or the next search would build it inline (#421,
-        // #422). The earlier version's index goes first, and the swap stops if it cannot (#286).
-        if let Err(e) = crate::lexical::swap_in(&part, &db) {
-            rollback_part_and_pages(&part, &pages, &pages_old, a.url.is_some(), had_pages);
-            return Err(e);
-        }
-        if a.url.is_some() {
-            let _ = std::fs::remove_dir_all(&pages_old);
-        }
+        let report = swap_in_build(&db, &s, a.from)?;
         find::register(state, &db)?;
         let mut out = json!({
             "site": site,
             "version": version,
             "db": db,
             "reused": false,
-            "quarantined": crawl_quarantined,
+            "quarantined": crawled.quarantined,
             "index": report
         });
-        if crawl_quarantined > 0 {
-            out["quarantined_pages"] = crawl_quarantined_pages;
+        if crawled.quarantined > 0 {
+            out["quarantined_pages"] = crawled.quarantined_pages;
         }
         Ok(out)
     })();
@@ -356,6 +230,202 @@ pub(crate) fn add_keyword_with_pin(state: &Path, a: &Add, pin_host: bool) -> Res
         j.finish(&res);
     }
     res
+}
+
+/// The concurrency level each host reached on its last crawl (`<state>/crawl-hosts.json`), so a site that slowed us
+/// down starts low next time. Advisory: an unreadable file is an empty memory, and a failed write is dropped.
+struct HostConcurrency {
+    file: PathBuf,
+    levels: serde_json::Map<String, Value>,
+    host: String,
+}
+
+impl HostConcurrency {
+    fn load(state: &Path, url: &str) -> Self {
+        let file = state.join("crawl-hosts.json");
+        let levels = std::fs::read_to_string(&file)
+            .ok()
+            .and_then(|s| serde_json::from_str(&s).ok())
+            .unwrap_or_default();
+        let host = url::Url::parse(url)
+            .ok()
+            .and_then(|parsed| parsed.host_str().map(str::to_string))
+            .unwrap_or_default();
+        Self { file, levels, host }
+    }
+
+    /// The level this host reached last time, if any.
+    fn remembered(&self) -> Option<usize> {
+        self.levels
+            .get(&self.host)
+            .and_then(Value::as_u64)
+            .map(|n| n as usize)
+    }
+
+    /// Record the level the crawl ended at; nothing is written without a host or a level.
+    fn remember(mut self, level: Option<u64>) {
+        if let (false, Some(n)) = (self.host.is_empty(), level) {
+            self.levels.insert(self.host, json!(n));
+            let _ = std::fs::write(&self.file, Value::Object(self.levels).to_string());
+        }
+    }
+}
+
+/// What a crawl that may be indexed adds to the `docs add` answer.
+#[derive(Default)]
+struct CrawlOutcome {
+    quarantined: u64,
+    quarantined_pages: Value,
+}
+
+/// Crawl `url` into `pages_part`. An error leaves no `pages_part` behind. Touches only `pages_part` and the host memory.
+fn crawl_into_pages(
+    state: &Path,
+    url: &str,
+    max_pages: usize,
+    pin_host: bool,
+    pages_part: &Path,
+    mut job: Option<&mut Job>,
+) -> Result<CrawlOutcome> {
+    let memory = HostConcurrency::load(state, url);
+    let options = crawl::Options {
+        start: url,
+        max_pages,
+        exclude: None,
+        concurrency: memory.remembered().unwrap_or(2),
+        pin_host,
+        allowed_hosts: None,
+    };
+    let crawled = crawl::crawl(pages_part, &options, &mut |done, total| {
+        if let Some(j) = job.as_deref_mut() {
+            j.progress(done, Some(total));
+        }
+    })
+    .and_then(|report| ensure_pages_kept(&report).map(|()| report));
+    let report = match crawled {
+        Ok(report) => report,
+        Err(e) => {
+            let _ = std::fs::remove_dir_all(pages_part);
+            return Err(e);
+        }
+    };
+    memory.remember(report["concurrency"].as_u64());
+    Ok(CrawlOutcome {
+        quarantined: report["quarantined"].as_u64().unwrap_or(0),
+        quarantined_pages: report["quarantined_pages"].clone(),
+    })
+}
+
+/// A crawl that kept no page because every one was quarantined, or had no text, fails with its reason. One that found
+/// nothing at all is left to the build ("no pages found to index").
+fn ensure_pages_kept(report: &Value) -> Result<()> {
+    if report["pages"].as_u64().unwrap_or(0) > 0 {
+        return Ok(());
+    }
+    let quarantined = report["quarantined"].as_u64().unwrap_or(0);
+    if quarantined > 0 {
+        let unit = if quarantined == 1 { "page" } else { "pages" };
+        bail!("{quarantined} {unit} quarantined; no safe pages left to index");
+    }
+    if let Some(empty) = report["empty_pages"].as_u64()
+        && empty > 0
+    {
+        let unit = if empty == 1 { "page" } else { "pages" };
+        bail!("{empty} {unit}, no text: the site may need JavaScript");
+    }
+    Ok(())
+}
+
+/// Index `folder` into a new database at `part`, with its keyword index beside it. The connection is closed on return,
+/// so the caller may rename or remove `part`.
+fn build_part(part: &Path, folder: &Path) -> Result<Value> {
+    let mut c = crate::app::open(part, true)?;
+    // Before its index exists, so the index of the version this one replaces never reads as this one's (#286).
+    crate::lexical::assign_identity(&c)?;
+    let allow = [folder.to_path_buf()];
+    let report = index(&mut c, folder, &allow, 100_000, 2_048, &mut |_, _| {})?;
+    // A failure only means searches fall back to FTS5, as for `index`.
+    let _ = crate::lexical::sync(&c);
+    checkpoint_to_single_file(&c)?;
+    // An unreachable site or empty folder must not be cached as an empty corpus that later reads as ready.
+    ensure!(
+        report["indexed"].as_u64().unwrap_or(0) > 0,
+        "no pages found to index"
+    );
+    Ok(report)
+}
+
+/// Where one build of a database works: beside the final paths, so a failed run (including `--force`) leaves
+/// existing data intact.
+struct Staging {
+    part: PathBuf,
+    /// The crawled pages stay beside the database: `docs refresh` re-checks them and re-indexes only what changed.
+    pages: PathBuf,
+    pages_part: PathBuf,
+    pages_old: PathBuf,
+}
+
+impl Staging {
+    fn prepare(db: &Path) -> Result<Self> {
+        if let Some(parent) = db.parent() {
+            std::fs::create_dir_all(parent)?;
+        }
+        let s = Self {
+            part: db.with_extension("db.part"),
+            pages: db.with_extension("pages"),
+            pages_part: db.with_extension("pages.part"),
+            pages_old: db.with_extension("pages.old"),
+        };
+        // Before anything is cleared: a run killed mid-swap left the only copy of the old pages at `pages.old` (#622).
+        recover_interrupted_swap(&s.part, &s.pages, &s.pages_old);
+        remove_sqlite_files(&s.part);
+        // An index an earlier run left at the `.part` name describes another database (#422): removed under its lock.
+        let _ = crate::lexical::remove_orphan(&s.part);
+        let _ = std::fs::remove_dir_all(&s.pages_part);
+        let _ = std::fs::remove_dir_all(&s.pages_old);
+        Ok(s)
+    }
+}
+
+/// Put a finished crawl (`from` is `None`) or the folder `from` in place as `db`. Every undo of a failed build is here
+/// and only here: on an error the database, its index and its pages are the ones that were there before.
+fn swap_in_build(db: &Path, s: &Staging, from: Option<&Path>) -> Result<Value> {
+    let crawled = from.is_none();
+    let had_pages = crawled && s.pages.exists();
+    // Set once the earlier pages are out of the way: from then on `pages` is this build's, and an undo may remove it.
+    let mut pages_swapped = false;
+    let built = (|| -> Result<Value> {
+        if crawled {
+            // Marks the swap as unfinished until `swap_in` renames it away, so a crash from here on is recoverable (#622).
+            std::fs::File::create(&s.part)?;
+            if had_pages {
+                std::fs::rename(&s.pages, &s.pages_old)?;
+                pages_swapped = true;
+            }
+            std::fs::rename(&s.pages_part, &s.pages)?;
+            pages_swapped = true;
+        }
+        let report = build_part(&s.part, from.unwrap_or(&s.pages))?;
+        // The lexical index was built beside `<db>.part` and moves with it, or the next search would build it inline
+        // (#421, #422). The earlier version's index goes first, and the swap stops if it cannot (#286).
+        crate::lexical::swap_in(&s.part, db)?;
+        Ok(report)
+    })();
+    match built {
+        Ok(report) => {
+            if crawled {
+                let _ = std::fs::remove_dir_all(&s.pages_old);
+            }
+            Ok(report)
+        }
+        Err(e) => {
+            rollback_part_and_pages(&s.part, &s.pages, &s.pages_old, pages_swapped, had_pages);
+            if crawled {
+                let _ = std::fs::remove_dir_all(&s.pages_part);
+            }
+            Err(e)
+        }
+    }
 }
 
 /// Whether a crawl of `site` is running (`docs add` labels its job with the site).
@@ -416,4 +486,72 @@ pub fn reindex(state: &Path, site: &str, version: Option<&str>) -> Result<Value>
         bail!("{}", errors.join("; "));
     }
     Ok(json!({"built": out}))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_swap_that_fails_before_the_pages_move_keeps_the_live_pages() {
+        let t = tempfile::tempdir().unwrap();
+        let db = t.path().join("site.db");
+        let s = Staging::prepare(&db).unwrap();
+        std::fs::create_dir_all(&s.pages).unwrap();
+        std::fs::write(s.pages.join("old.md"), b"# Old\n").unwrap();
+        std::fs::create_dir_all(&s.pages_part).unwrap();
+        // A directory at `part` makes `File::create(&s.part)` fail on every OS.
+        std::fs::create_dir_all(&s.part).unwrap();
+
+        let err = swap_in_build(&db, &s, None).unwrap_err();
+        assert!(!err.to_string().is_empty());
+        assert!(s.pages.join("old.md").exists(), "live pages must stay");
+        assert!(!s.pages_part.exists(), "pages.part must be cleaned");
+        assert!(!s.pages_old.exists(), "pages.old must not exist");
+    }
+
+    #[test]
+    fn a_failed_build_puts_the_old_pages_back_and_leaves_no_staging() {
+        let t = tempfile::tempdir().unwrap();
+        let db = t.path().join("site.db");
+        let s = Staging::prepare(&db).unwrap();
+        std::fs::write(&db, b"live-db-sentinel").unwrap();
+        std::fs::create_dir_all(&s.pages).unwrap();
+        std::fs::write(s.pages.join("old.md"), b"# Old\n").unwrap();
+        // Empty `pages_part` causes `build_part` to fail with "no pages found to index".
+        std::fs::create_dir_all(&s.pages_part).unwrap();
+
+        let err = swap_in_build(&db, &s, None).unwrap_err();
+        assert!(
+            err.to_string().contains("no pages found to index"),
+            "unexpected error: {err:#}"
+        );
+        assert_eq!(std::fs::read(&db).unwrap(), b"live-db-sentinel");
+        assert!(
+            s.pages.join("old.md").exists(),
+            "old pages must be restored"
+        );
+        assert!(!s.part.exists(), "part db must be removed");
+        assert!(
+            !PathBuf::from(format!("{}.tantivy", s.part.display())).exists(),
+            "part tantivy index must be removed"
+        );
+        assert!(!s.pages_part.exists(), "pages.part must be removed");
+        assert!(!s.pages_old.exists(), "pages.old must be removed");
+    }
+
+    #[test]
+    fn a_checkpoint_leaves_one_file_in_rollback_journal_mode() {
+        let t = tempfile::tempdir().unwrap();
+        let db = t.path().join("single.db");
+        let c = crate::app::open(&db, true).unwrap();
+        checkpoint_to_single_file(&c).unwrap();
+        let mode: String = c
+            .query_row("PRAGMA journal_mode;", [], |r| r.get(0))
+            .unwrap();
+        drop(c);
+        assert_eq!(mode.to_lowercase(), "delete");
+        assert!(!PathBuf::from(format!("{}-wal", db.display())).exists());
+        assert!(!PathBuf::from(format!("{}-shm", db.display())).exists());
+    }
 }

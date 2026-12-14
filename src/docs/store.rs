@@ -97,6 +97,13 @@ pub(crate) fn remove_sqlite_files(db: &Path) {
     }
 }
 
+/// Fold the write-ahead log into `c`'s database file and leave WAL mode, so the database is one file (no `-wal`, no
+/// `-shm`) that can be renamed or hashed once `c` is dropped.
+pub(crate) fn checkpoint_to_single_file(c: &rusqlite::Connection) -> Result<()> {
+    c.execute_batch("PRAGMA wal_checkpoint(TRUNCATE); PRAGMA journal_mode = DELETE;")?;
+    Ok(())
+}
+
 /// Undo a `--force` crawl that was killed between moving the old pages aside and swapping the new database in (#622).
 /// The live database still describes `pages_old`, which is then the only copy of its pages: put it back. Once the swap
 /// completed, `part` is gone and `pages_old` is leftover. The crawl creates `part` before it touches `pages`.

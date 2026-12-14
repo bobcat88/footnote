@@ -374,9 +374,8 @@ fn install_file(state: &Path, file: &Path, trust: &[String]) -> Result<Value> {
         );
         if stripped {
             let c = crate::app::open(&part, true)?;
-            c.execute_batch(
-                "DELETE FROM embeddings; DELETE FROM embedding_models; PRAGMA wal_checkpoint(TRUNCATE); PRAGMA journal_mode = DELETE;",
-            )?;
+            c.execute_batch("DELETE FROM embeddings; DELETE FROM embedding_models;")?;
+            docs::checkpoint_to_single_file(&c)?;
             drop(c);
         }
     }
@@ -659,8 +658,7 @@ mod tests {
                 [],
             )
             .unwrap();
-            c.execute_batch("PRAGMA wal_checkpoint(TRUNCATE); PRAGMA journal_mode = DELETE;")
-                .unwrap();
+            docs::checkpoint_to_single_file(&c).unwrap();
         }
         let db_bytes = std::fs::read(&src_db).unwrap();
         let mut h = Sha256::new();
