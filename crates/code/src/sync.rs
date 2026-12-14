@@ -1101,16 +1101,51 @@ pub(crate) fn truncated_note(why: &str) -> String {
     format!("the parser stopped at its {why}: later files in path order have no documents")
 }
 
-/// Per graph: when checked, the graph file's time, the shared clean check's time, and the result.
-type CheckCache = HashMap<
-    PathBuf,
-    (
-        Instant,
-        Option<std::time::SystemTime>,
-        Option<std::time::SystemTime>,
-        Freshness,
-    ),
->;
+/// Which graph a check read. Both parts are taken before the rows they vouch for, so a writer landing in between
+/// leaves an id that no longer matches: the error is always "check again", never "trust an old check".
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct GraphId {
+    mtime: Option<std::time::SystemTime>,
+    stamped_at: Option<String>,
+}
+
+impl GraphId {
+    /// An id without a generation (untracked graph, shared clean check) vouches for nothing.
+    fn still(&self, now: &GraphId) -> bool {
+        self.stamped_at.is_some() && self == now
+    }
+}
+
+#[derive(Clone, Debug)]
+struct Checked {
+    freshness: Freshness,
+    graph: GraphId,
+}
+
+#[cfg(test)]
+thread_local! {
+    static PHASES: std::cell::RefCell<Vec<(&'static str, Duration)>> =
+        const { std::cell::RefCell::new(Vec::new()) };
+}
+
+#[inline]
+fn phase<T>(name: &'static str, f: impl FnOnce() -> T) -> T {
+    #[cfg(test)]
+    {
+        let t = Instant::now();
+        let out = f();
+        PHASES.with(|p| p.borrow_mut().push((name, t.elapsed())));
+        out
+    }
+    #[cfg(not(test))]
+    {
+        let _ = name;
+        f()
+    }
+}
+
+/// Per graph: when checked, the shared clean check's time, and the checked result (including the graph file's time).
+type CheckCache = HashMap<PathBuf, (Instant, Option<std::time::SystemTime>, Checked)>;
 
 fn check_cache() -> &'static Mutex<CheckCache> {
     static C: OnceLock<Mutex<CheckCache>> = OnceLock::new();
@@ -1121,43 +1156,53 @@ fn db_mtime(db: &Path) -> Option<std::time::SystemTime> {
     std::fs::metadata(db).and_then(|m| m.modified()).ok()
 }
 
-/// Compare the graph with the disk (cheap: folder listings, hashing only files whose stamp moved). Reused for a moment
-/// inside one process; a graph rewritten since is checked again.
-pub fn check(db: &Path) -> Result<Freshness> {
+fn checked(db: &Path) -> Result<Checked> {
     let stamp = db_mtime(db);
     // The shared clean check's time is part of the key: the edit hook deletes that file, which ends this process's cached
     // answer too (an MCP server would otherwise call a just-edited graph fresh for up to `CHECK_TTL`).
     let shared = clean_stamp(db);
     if let Ok(cache) = check_cache().lock()
-        && let Some((at, m, sh, f)) = cache.get(db)
+        && let Some((at, sh, c)) = cache.get(db)
         && at.elapsed() < CHECK_TTL
-        && *m == stamp
+        && c.graph.mtime == stamp
         && *sh == shared
     {
-        let mut f = f.clone();
-        f.updating = updating(db);
-        return Ok(f);
+        let mut c = c.clone();
+        c.freshness.updating = updating(db);
+        return Ok(c);
     }
-    let f = match read_clean(db, stamp) {
+    let c = match read_clean(db, stamp) {
         Some(mut f) => {
             f.updating = updating(db);
-            f
+            Checked {
+                freshness: f,
+                graph: GraphId {
+                    mtime: stamp,
+                    stamped_at: None,
+                },
+            }
         }
         None => {
-            let f = check_now(db)?;
-            if f.clean() {
-                write_clean(db, stamp, &f);
+            let c = check_now(db, stamp)?;
+            if c.freshness.clean() {
+                write_clean(db, stamp, &c.freshness);
             }
-            f
+            c
         }
     };
     if let Ok(mut cache) = check_cache().lock() {
         cache.insert(
             db.to_path_buf(),
-            (Instant::now(), stamp, clean_stamp(db), f.clone()),
+            (Instant::now(), clean_stamp(db), c.clone()),
         );
     }
-    Ok(f)
+    Ok(c)
+}
+
+/// Compare the graph with the disk (cheap: folder listings, hashing only files whose stamp moved). Reused for a moment
+/// inside one process; a graph rewritten since is checked again.
+pub fn check(db: &Path) -> Result<Freshness> {
+    checked(db).map(|c| c.freshness)
 }
 
 fn clean_stamp(db: &Path) -> Option<std::time::SystemTime> {
@@ -1232,11 +1277,15 @@ fn stamps_usable(c: &Connection) -> bool {
     meta(c, "sync_version").as_deref() == Some(SYNC_VERSION) && has_table(c, "stamps")
 }
 
-/// The start of the racy window: a stamp whose time is at or after it may hide a same-tick change.
-fn racy_from(c: &Connection) -> i64 {
-    meta(c, "stamped_at")
+fn racy_from_stamp(stamped_at: Option<&str>) -> i64 {
+    stamped_at
         .and_then(|v| v.parse::<i64>().ok())
         .map_or(i64::MIN, |at| at.saturating_sub(RACY_NS))
+}
+
+/// The start of the racy window: a stamp whose time is at or after it may hide a same-tick change.
+fn racy_from(c: &Connection) -> i64 {
+    racy_from_stamp(meta(c, "stamped_at").as_deref())
 }
 
 fn is_racy(mtime: i64, racy_from: i64) -> bool {
@@ -1253,147 +1302,162 @@ pub(crate) fn stamp_holds(meta: &std::fs::Metadata, size: u64, mtime: i64, racy_
     meta.len() == size && ts::mtime_ns(meta) == mtime && !is_racy(mtime, racy_from)
 }
 
-fn check_now(db: &Path) -> Result<Freshness> {
-    let c = crate::open_reader(db)?;
-    let root = PathBuf::from(meta(&c, "root").context("graph has no root")?);
-    let mut f = Freshness {
-        origin: crate::origin(&c)?,
-        indexed_at: meta(&c, "indexed_at").and_then(|v| v.parse().ok()),
-        precise_at: meta(&c, "precise_at").and_then(|v| v.parse().ok()),
-        reparsed: meta(&c, "reparsed")
-            .and_then(|v| serde_json::from_str(&v).ok())
-            .unwrap_or_default(),
-        updating: updating(db),
-        parser_failed: meta(&c, "parser_failed_at")
-            .and_then(|at| at.parse().ok())
-            .zip(meta(&c, "parser_failed")),
-        truncated: meta(&c, "parser_truncated"),
-        ..Freshness::default()
-    };
-    if f.indexed_at.is_none() {
-        // Graphs from before #415 carry no build time: the file's own time is the closest.
-        f.indexed_at = std::fs::metadata(db)
-            .and_then(|m| m.modified())
-            .ok()
-            .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
-            .and_then(|d| i64::try_from(d.as_secs()).ok());
-    }
-    if !stamps_usable(&c) {
-        return Ok(f);
-    }
-    f.tracked = true;
-    let mut stamps: HashMap<String, (u64, i64, String)> = HashMap::new();
-    {
-        let mut q = c.prepare("SELECT path, size, mtime, sha256 FROM stamps")?;
-        for row in q.query_map([], |r| {
-            Ok((
-                r.get::<_, String>(0)?,
-                r.get::<_, i64>(1)?,
-                r.get::<_, i64>(2)?,
-                r.get::<_, String>(3)?,
-            ))
-        })? {
-            let (p, size, mtime, sha) = row?;
-            stamps.insert(p, (u64::try_from(size).unwrap_or(0), mtime, sha));
+fn check_now(db: &Path, mtime: Option<std::time::SystemTime>) -> Result<Checked> {
+    phase("check", || {
+        let c = crate::open_reader(db)?;
+        let stamped_at = meta(&c, "stamped_at");
+        let root = PathBuf::from(meta(&c, "root").context("graph has no root")?);
+        let mut f = Freshness {
+            origin: crate::origin(&c)?,
+            indexed_at: meta(&c, "indexed_at").and_then(|v| v.parse().ok()),
+            precise_at: meta(&c, "precise_at").and_then(|v| v.parse().ok()),
+            reparsed: meta(&c, "reparsed")
+                .and_then(|v| serde_json::from_str(&v).ok())
+                .unwrap_or_default(),
+            updating: updating(db),
+            parser_failed: meta(&c, "parser_failed_at")
+                .and_then(|at| at.parse().ok())
+                .zip(meta(&c, "parser_failed")),
+            truncated: meta(&c, "parser_truncated"),
+            ..Freshness::default()
+        };
+        if f.indexed_at.is_none() {
+            // Graphs from before #415 carry no build time: the file's own time is the closest.
+            f.indexed_at = std::fs::metadata(db)
+                .and_then(|m| m.modified())
+                .ok()
+                .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+                .and_then(|d| i64::try_from(d.as_secs()).ok());
         }
-    }
-    let dirs: HashMap<String, i64> = {
-        let mut q = c.prepare("SELECT path, mtime FROM stamp_dirs")?;
-        q.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?
-            .collect::<rusqlite::Result<_>>()?
-    };
-    let racy_from = racy_from(&c);
-    drop(c);
-    let mut by_dir: HashMap<&str, Vec<(&str, &str)>> = HashMap::new();
-    for p in stamps.keys() {
-        let (dir, name) = p.rsplit_once('/').unwrap_or(("", p.as_str()));
-        by_dir.entry(dir).or_default().push((name, p.as_str()));
-    }
-    // Folders are read in parallel: on Windows each costs a handle open and a listing, about 30 microseconds.
-    let dir_list: Vec<(&String, &i64)> = dirs.iter().collect();
-    let workers = std::thread::available_parallelism().map_or(4, |n| n.get().clamp(1, 8));
-    let chunk = dir_list.len().div_ceil(workers).max(64);
-    let scans: Vec<(&str, DirScan)> = std::thread::scope(|s| {
-        let handles: Vec<_> = dir_list
-            .chunks(chunk)
-            .map(|part| {
-                let (root, by_dir) = (&root, &by_dir);
-                s.spawn(move || {
-                    part.iter()
-                        .filter_map(|(dir, stored)| {
-                            let has_files = by_dir.contains_key(dir.as_str());
-                            scan_dir(root, dir, **stored, racy_from, has_files)
-                                .map(|scan| (dir.as_str(), scan))
-                        })
-                        .collect::<Vec<_>>()
+        if !stamps_usable(&c) {
+            return Ok(Checked {
+                freshness: f,
+                graph: GraphId {
+                    mtime,
+                    stamped_at: None,
+                },
+            });
+        }
+        f.tracked = true;
+        let mut stamps: HashMap<String, (u64, i64, String)> = HashMap::new();
+        {
+            let mut q = c.prepare("SELECT path, size, mtime, sha256 FROM stamps")?;
+            for row in q.query_map([], |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, i64>(1)?,
+                    r.get::<_, i64>(2)?,
+                    r.get::<_, String>(3)?,
+                ))
+            })? {
+                let (p, size, mtime, sha) = row?;
+                stamps.insert(p, (u64::try_from(size).unwrap_or(0), mtime, sha));
+            }
+        }
+        let dirs: HashMap<String, i64> = {
+            let mut q = c.prepare("SELECT path, mtime FROM stamp_dirs")?;
+            q.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?
+                .collect::<rusqlite::Result<_>>()?
+        };
+        let racy_from = racy_from_stamp(stamped_at.as_deref());
+        drop(c);
+        let mut by_dir: HashMap<&str, Vec<(&str, &str)>> = HashMap::new();
+        for p in stamps.keys() {
+            let (dir, name) = p.rsplit_once('/').unwrap_or(("", p.as_str()));
+            by_dir.entry(dir).or_default().push((name, p.as_str()));
+        }
+        // Folders are read in parallel: on Windows each costs a handle open and a listing, about 30 microseconds.
+        let dir_list: Vec<(&String, &i64)> = dirs.iter().collect();
+        let workers = std::thread::available_parallelism().map_or(4, |n| n.get().clamp(1, 8));
+        let chunk = dir_list.len().div_ceil(workers).max(64);
+        let scans: Vec<(&str, DirScan)> = std::thread::scope(|s| {
+            let handles: Vec<_> = dir_list
+                .chunks(chunk)
+                .map(|part| {
+                    let (root, by_dir) = (&root, &by_dir);
+                    s.spawn(move || {
+                        part.iter()
+                            .filter_map(|(dir, stored)| {
+                                let has_files = by_dir.contains_key(dir.as_str());
+                                scan_dir(root, dir, **stored, racy_from, has_files)
+                                    .map(|scan| (dir.as_str(), scan))
+                            })
+                            .collect::<Vec<_>>()
+                    })
                 })
-            })
-            .collect();
-        handles
-            .into_iter()
-            .flat_map(|h| h.join().unwrap_or_default())
-            .collect()
-    });
-    let mut ignore: Option<ignore::gitignore::Gitignore> = None;
-    for (dir, scan) in scans {
-        let DirScan {
-            moved,
-            racy,
-            listed,
-        } = scan;
-        for (name, rel) in by_dir.get(dir).into_iter().flatten() {
-            match listed.get(*name) {
-                Some((size, mtime, false)) => {
-                    let (s0, m0, sha0) = &stamps[*rel];
-                    // A folder listing can lag behind the file on Windows: a real stat settles a difference.
-                    let stat_moved = (size != s0 || mtime != m0)
-                        && std::fs::metadata(root.join(rel))
-                            .map_or(true, |m| m.len() != *s0 || ts::mtime_ns(&m) != *m0);
-                    if stat_moved || is_racy(*m0, racy_from) {
-                        if hash_file(&root, rel).as_deref() != Some(sha0.as_str()) {
-                            f.edited.push((*rel).to_string());
-                        } else if stat_moved {
-                            f.touched += 1;
+                .collect();
+            handles
+                .into_iter()
+                .flat_map(|h| h.join().unwrap_or_default())
+                .collect()
+        });
+        let mut ignore: Option<ignore::gitignore::Gitignore> = None;
+        for (dir, scan) in scans {
+            let DirScan {
+                moved,
+                racy,
+                listed,
+            } = scan;
+            for (name, rel) in by_dir.get(dir).into_iter().flatten() {
+                match listed.get(*name) {
+                    Some((size, mtime, false)) => {
+                        let (s0, m0, sha0) = &stamps[*rel];
+                        // A folder listing can lag behind the file on Windows: a real stat settles a difference.
+                        let stat_moved = (size != s0 || mtime != m0)
+                            && std::fs::metadata(root.join(rel))
+                                .map_or(true, |m| m.len() != *s0 || ts::mtime_ns(&m) != *m0);
+                        if stat_moved || is_racy(*m0, racy_from) {
+                            if hash_file(&root, rel).as_deref() != Some(sha0.as_str()) {
+                                f.edited.push((*rel).to_string());
+                            } else if stat_moved {
+                                f.touched += 1;
+                            }
                         }
                     }
+                    _ => f.missing.push((*rel).to_string()),
                 }
-                _ => f.missing.push((*rel).to_string()),
+            }
+            if !moved && !racy {
+                continue;
+            }
+            let ig = ignore.get_or_insert_with(|| ts::load_footnote_ignore(&root));
+            let before = f.added.len();
+            for (name, (_, _, is_dir)) in &listed {
+                let rel = if dir.is_empty() {
+                    name.clone()
+                } else {
+                    format!("{dir}/{name}")
+                };
+                if *is_dir {
+                    if !dirs.contains_key(&rel)
+                        && !name.starts_with('.')
+                        && !ts::is_skipped_dir(name)
+                    {
+                        f.added.extend(new_files(&root, &rel, ig));
+                    }
+                } else if !stamps.contains_key(&rel)
+                    && is_tracked_name(&rel)
+                    && !ts::is_ignored_rel(ig, &rel)
+                {
+                    f.added.push(rel);
+                }
+            }
+            if f.added.len() == before && moved {
+                f.touched += 1;
             }
         }
-        if !moved && !racy {
-            continue;
+        for v in [&mut f.edited, &mut f.added, &mut f.missing] {
+            v.sort();
+            v.dedup();
         }
-        let ig = ignore.get_or_insert_with(|| ts::load_footnote_ignore(&root));
-        let before = f.added.len();
-        for (name, (_, _, is_dir)) in &listed {
-            let rel = if dir.is_empty() {
-                name.clone()
-            } else {
-                format!("{dir}/{name}")
-            };
-            if *is_dir {
-                if !dirs.contains_key(&rel) && !name.starts_with('.') && !ts::is_skipped_dir(name) {
-                    f.added.extend(new_files(&root, &rel, ig));
-                }
-            } else if !stamps.contains_key(&rel)
-                && is_tracked_name(&rel)
-                && !ts::is_ignored_rel(ig, &rel)
-            {
-                f.added.push(rel);
-            }
-        }
-        if f.added.len() == before && moved {
-            f.touched += 1;
-        }
-    }
-    for v in [&mut f.edited, &mut f.added, &mut f.missing] {
-        v.sort();
-        v.dedup();
-    }
-    // A new file counts only when a build would list it: generated files that `.gitignore` or `.git/info/exclude` keeps
-    // out (`_version.py`, compiler output) are not out of date, and do not start syncs.
-    f.added = ts::keep_listed(&root, std::mem::take(&mut f.added));
-    Ok(f)
+        // A new file counts only when a build would list it: generated files that `.gitignore` or `.git/info/exclude` keeps
+        // out (`_version.py`, compiler output) are not out of date, and do not start syncs.
+        f.added = ts::keep_listed(&root, std::mem::take(&mut f.added));
+        Ok(Checked {
+            freshness: f,
+            graph: GraphId { mtime, stamped_at },
+        })
+    })
 }
 
 /// One stamped folder on disk: whether its time moved (or is too recent to trust), and its entries when they are needed
@@ -1504,6 +1568,13 @@ struct Old {
 }
 
 impl Old {
+    fn stamped_at(&self) -> Option<String> {
+        self.graph
+            .borrow()
+            .as_ref()
+            .and_then(|c| meta(c, "stamped_at"))
+    }
+
     /// Every symbol the old graph defines in `path`: what goes when no stored compiler document says more.
     fn symbols_in(&self, path: &str) -> Vec<String> {
         let graph = self.graph.borrow();
@@ -1559,13 +1630,14 @@ fn with_lock(
     root: &Path,
     db: &Path,
     inline: bool,
+    checked: Option<Checked>,
     acquire: impl FnOnce() -> Result<Option<GraphLock>>,
 ) -> Result<Option<Value>> {
     ensure_graph(db)?;
     let Some(_lock) = acquire()? else {
         return Ok(None);
     };
-    let out = sync_locked(root, db, inline);
+    let out = sync_locked(root, db, inline, checked);
     forget_check(db);
     out.map(Some)
 }
@@ -1573,20 +1645,28 @@ fn with_lock(
 /// Bring the graph of `root` up to date with the files on disk: waits for any running build or sync of it first. A graph
 /// without sync tables (built before #416), or a compiler graph with a large change set, is rebuilt in full (`index`).
 pub fn sync(root: &Path, db: &Path) -> Result<Value> {
-    with_lock(root, db, false, || lock(db).map(Some)).map(Option::unwrap_or_default)
+    with_lock(root, db, false, None, || lock(db).map(Some)).map(Option::unwrap_or_default)
 }
 
 /// `sync` when this graph's lock is free, else `None` at once (another build or sync is running). Made for queries: it never
 /// runs a full build, which can take minutes with a compiler indexer; when one is needed the answer's `sync` is
 /// `NEEDS_FULL` and the graph is left as it was.
 pub fn try_sync(root: &Path, db: &Path) -> Result<Option<Value>> {
-    with_lock(root, db, true, || try_lock_settled(db))
+    try_sync_with_freshness(root, db, None)
+}
+
+fn try_sync_with_freshness(
+    root: &Path,
+    db: &Path,
+    checked: Option<Checked>,
+) -> Result<Option<Value>> {
+    with_lock(root, db, true, checked, || try_lock_settled(db))
 }
 
 /// What hooks run after an edit: `sync`, with at most one process waiting behind a running sync. `None` when another one
 /// already waits: it takes the lock after the running sync and sees this change too.
 pub fn sync_queued(root: &Path, db: &Path) -> Result<Option<Value>> {
-    with_lock(root, db, false, || {
+    with_lock(root, db, false, None, || {
         let queue = std::fs::File::options()
             .read(true)
             .write(true)
@@ -1666,7 +1746,7 @@ pub(crate) fn warm_summary(db: &Path) -> Option<WarmSummary> {
 /// Syncs start from a graph; `code-index` builds the first one.
 /// Run an incremental patch sync while `<graph>.lock` is already held (`NEEDS_FULL` when a full rebuild is required).
 pub(crate) fn sync_patch_locked(root: &Path, db: &Path) -> Result<Value> {
-    let out = sync_locked(root, db, true);
+    let out = sync_locked(root, db, true, None);
     forget_check(db);
     out
 }
@@ -1787,7 +1867,7 @@ fn verified_sizes(old: &Old, fresh: &Freshness) -> HashMap<String, u64> {
 
 /// `inline`: inside a query, so a full build is not run (`NEEDS_FULL`). Otherwise it is, of the kind the graph has: a parser
 /// graph stays one, and a compiler graph runs the precise pass again (in the background, so its time costs no answer).
-fn sync_locked(root: &Path, db: &Path, inline: bool) -> Result<Value> {
+fn sync_locked(root: &Path, db: &Path, inline: bool, checked: Option<Checked>) -> Result<Value> {
     let started = Instant::now();
     let needs_full = |why: &str| -> Value {
         json!({"root": root, "db": db, "sync": NEEDS_FULL, "reason": why, "total_ms": started.elapsed().as_millis()})
@@ -1820,7 +1900,15 @@ fn sync_locked(root: &Path, db: &Path, inline: bool) -> Result<Value> {
         v["sync"] = json!("full: the graph had no change tracking");
         return Ok(v);
     };
-    let before = check_now(db)?;
+    // #510: reuse the caller's check only while the graph is the one it read; every writer holds this lock.
+    let now = GraphId {
+        mtime: db_mtime(db),
+        stamped_at: old.stamped_at(),
+    };
+    let before = match checked {
+        Some(c) if !c.freshness.clean() && c.graph.still(&now) => c.freshness,
+        _ => check_now(db, now.mtime)?.freshness,
+    };
     if before.clean() {
         return Ok(
             json!({"root": root, "db": db, "sync": "nothing changed", "total_ms": started.elapsed().as_millis()}),
@@ -1853,9 +1941,11 @@ fn sync_locked(root: &Path, db: &Path, inline: bool) -> Result<Value> {
             ));
         }
     }
-    let snap = Snapshot::take(root);
+    let snap = phase("snapshot", || Snapshot::take(root));
     let project = crate::project_name(root);
-    let parsed = ts::index_with(root, &project, snap.all.clone(), &mut store)?;
+    let parsed = phase("facts", || {
+        ts::index_with(root, &project, snap.all.clone(), &mut store)
+    })?;
     let ig = ts::load_footnote_ignore(root);
     let mut pdocs = parsed.docs;
     pdocs.retain(|d| normalize_rel_path(&d.path).is_ok_and(|p| !ts::is_ignored_rel(&ig, &p)));
@@ -1945,7 +2035,9 @@ fn sync_locked(root: &Path, db: &Path, inline: bool) -> Result<Value> {
         .iter()
         .map(|s| (s.path.clone(), s.sha.clone()))
         .collect();
-    let counts = crate::write_known(&building, root, &docs, &old.origin, &flags, &known)?;
+    let counts = phase("write", || {
+        crate::write_known(&building, root, &docs, &old.origin, &flags, &known)
+    })?;
     let keep: HashSet<(String, String)> = rows
         .iter()
         .filter(|r| r.kind == DocKind::Compiler)
@@ -1956,17 +2048,19 @@ fn sync_locked(root: &Path, db: &Path, inline: bool) -> Result<Value> {
         .filter(|r| r.kind == DocKind::Reparsed)
         .map(|r| r.path.clone())
         .collect();
-    record(
-        &building,
-        &Record {
-            snapshot: &snap,
-            seen: &parsed.seen,
-            docs: rows,
-            precise_at: old.precise_at,
-            truncated: parsed.truncated,
-        },
-    )?;
-    crate::replace_db(&building, db)?;
+    phase("write", || {
+        record(
+            &building,
+            &Record {
+                snapshot: &snap,
+                seen: &parsed.seen,
+                docs: rows,
+                precise_at: old.precise_at,
+                truncated: parsed.truncated,
+            },
+        )
+    })?;
+    phase("replace", || crate::replace_db(&building, db))?;
     guard.disarm();
     store.commit(&parsed.seen)?;
     if old.origin == "compiler" {
@@ -2568,7 +2662,8 @@ pub fn reconcile(
     }
     let started = Instant::now();
     loop {
-        let f = check(db)?;
+        let c = checked(db)?;
+        let f = &c.freshness;
         if f.clean() {
             return Ok(Reconciled::Fresh);
         }
@@ -2587,13 +2682,14 @@ pub fn reconcile(
         if f.updating && !f.tracked {
             return Ok(Reconciled::Updating);
         }
+        let changed = f.changed();
         if !f.updating
-            && let Some(v) = try_sync(root, db)?
+            && let Some(v) = try_sync_with_freshness(root, db, Some(c))?
         {
             if v["sync"] == NEEDS_FULL {
                 return Ok(Reconciled::Background);
             }
-            return Ok(if f.changed() == 0 {
+            return Ok(if changed == 0 {
                 Reconciled::Fresh
             } else {
                 Reconciled::Synced(v)
@@ -3027,6 +3123,327 @@ mod tests {
         assert!(
             old.symbols_in("a.py").is_empty(),
             "closed before the graph is replaced"
+        );
+    }
+
+    fn small_py_graph() -> (tempfile::TempDir, PathBuf, PathBuf) {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("demo");
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::write(root.join("pyproject.toml"), "[project]\nname = \"demo\"\n").unwrap();
+        std::fs::write(root.join("a.py"), "def alpha():\n    return 1\n").unwrap();
+        std::fs::write(
+            root.join("b.py"),
+            "from a import alpha\n\ndef beta():\n    return alpha()\n",
+        )
+        .unwrap();
+        let db = dir.path().join("g.db");
+        crate::index_parser(&root, &db).unwrap();
+        (dir, root, db)
+    }
+
+    fn phases_since(mark: usize) -> Vec<(&'static str, Duration)> {
+        PHASES.with(|p| p.borrow()[mark..].to_vec())
+    }
+
+    fn phase_mark() -> usize {
+        PHASES.with(|p| p.borrow().len())
+    }
+
+    /// #510: a dirty query checks the disk once across `reconcile` and `try_sync`.
+    #[test]
+    fn a_dirty_query_checks_the_disk_once() {
+        let (_dir, root, db) = small_py_graph();
+        std::fs::write(root.join("a.py"), "def alpha():\n    return 2\n").unwrap();
+        forget_check(&db);
+        let mark = phase_mark();
+        let r = reconcile(&root, &db, 32, Duration::from_secs(2)).unwrap();
+        assert!(matches!(r, Reconciled::Synced(_)), "{r:?}");
+        let ps = phases_since(mark);
+        let checks = ps.iter().filter(|(n, _)| *n == "check").count();
+        let facts = ps.iter().filter(|(n, _)| *n == "facts").count();
+        assert_eq!(checks, 1, "expected 1 check, got phases: {ps:?}");
+        assert_eq!(facts, 1, "expected 1 facts phase, got phases: {ps:?}");
+    }
+
+    /// #510: if another writer replaces the graph before `GraphLock` is acquired, the pre-lock check is discarded.
+    #[test]
+    fn a_graph_replaced_after_the_check_is_checked_again() {
+        let (_dir, root, db) = small_py_graph();
+        std::fs::write(root.join("a.py"), "def alpha():\n    return 2\n").unwrap();
+        forget_check(&db);
+        let pre = checked(&db).unwrap();
+        assert_eq!(pre.freshness.changed(), 1);
+        sync(&root, &db).unwrap();
+        let mark = phase_mark();
+        let v = try_sync_with_freshness(&root, &db, Some(pre))
+            .unwrap()
+            .unwrap();
+        assert_eq!(v["sync"], "nothing changed", "{v}");
+        let names: Vec<&str> = phases_since(mark).into_iter().map(|(n, _)| n).collect();
+        assert_eq!(names, vec!["check"]);
+    }
+
+    /// #510: an in-place restamp in the same filesystem clock tick still invalidates the carried check via `stamped_at`.
+    #[test]
+    fn a_graph_restamped_in_the_same_tick_is_checked_again() {
+        let (_dir, root, db) = small_py_graph();
+        std::fs::write(root.join("a.py"), "def alpha():\n    return 2\n").unwrap();
+        forget_check(&db);
+        let pre = checked(&db).unwrap();
+        let prev_mtime = pre.graph.mtime.unwrap();
+        let prev_stamped = pre.graph.stamped_at.as_deref().unwrap().to_string();
+        let next_stamped = prev_stamped
+            .parse::<i64>()
+            .unwrap()
+            .saturating_add(1)
+            .to_string();
+        {
+            let c = Connection::open(&db).unwrap();
+            c.execute(
+                "UPDATE meta SET value = ?1 WHERE key = 'stamped_at'",
+                [&next_stamped],
+            )
+            .unwrap();
+        }
+        std::fs::OpenOptions::new()
+            .write(true)
+            .open(&db)
+            .unwrap()
+            .set_modified(prev_mtime)
+            .unwrap();
+        assert_eq!(db_mtime(&db), pre.graph.mtime);
+        let mark = phase_mark();
+        let v = try_sync_with_freshness(&root, &db, Some(pre))
+            .unwrap()
+            .unwrap();
+        assert_eq!(v["sync"], "incremental", "{v}");
+        let checks = phases_since(mark)
+            .iter()
+            .filter(|(n, _)| *n == "check")
+            .count();
+        assert_eq!(checks, 1);
+    }
+
+    /// #510: a carried clean check is never trusted under the lock.
+    #[test]
+    fn a_carried_clean_check_is_never_trusted() {
+        let (_dir, root, db) = small_py_graph();
+        forget_check(&db);
+        let pre = checked(&db).unwrap();
+        assert!(pre.freshness.clean());
+        std::fs::write(root.join("a.py"), "def alpha():\n    return 3\n").unwrap();
+        let mark = phase_mark();
+        let v = try_sync_with_freshness(&root, &db, Some(pre))
+            .unwrap()
+            .unwrap();
+        assert_eq!(v["sync"], "incremental", "{v}");
+        let checks = phases_since(mark)
+            .iter()
+            .filter(|(n, _)| *n == "check")
+            .count();
+        assert_eq!(checks, 1);
+    }
+
+    #[test]
+    #[ignore = "benchmark: set FOOTNOTE_RUN_BENCHES=1 to run"]
+    fn bench_dirty_query_510() {
+        if std::env::var_os("FOOTNOTE_RUN_BENCHES").is_none_or(|v| v != "1") {
+            return;
+        }
+        if cfg!(debug_assertions) {
+            eprintln!("bench_dirty_query_510: skipped in debug build; run with --release");
+            return;
+        }
+        let n_files: usize = std::env::var("FOOTNOTE_SYNC_BENCH_FILES")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(2400)
+            .max(2);
+        let dir = match std::env::var_os("FOOTNOTE_BENCH_WORK_DIR") {
+            Some(base) => tempfile::tempdir_in(base).unwrap(),
+            None => tempfile::tempdir().unwrap(),
+        };
+        let root = dir.path().join("repo");
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::write(root.join("pyproject.toml"), "[project]\nname = \"bench\"\n").unwrap();
+        let per_dir = 50usize;
+        for i in 0..n_files {
+            let d = root.join(format!("m{}", i / per_dir));
+            if i % per_dir == 0 {
+                std::fs::create_dir_all(&d).unwrap();
+            }
+            let next = (i + 1) % n_files;
+            let body = format!(
+                "from m{}.f{next} import fn_{next}\n\ndef fn_{i}(x):\n    return fn_{next}(x + 1)\n",
+                next / per_dir
+            );
+            std::fs::write(d.join(format!("f{i}.py")), body).unwrap();
+        }
+        let git_ok = std::process::Command::new("git")
+            .args(["init", "-q"])
+            .current_dir(&root)
+            .output()
+            .is_ok_and(|o| o.status.success());
+        let listing = if git_ok {
+            let _ = std::process::Command::new("git")
+                .args(["add", "."])
+                .current_dir(&root)
+                .output();
+            "git"
+        } else {
+            "walker"
+        };
+        // Avoid racy timestamps on the 2,399 unchanged files so `check` does not re-hash the entire tree.
+        std::thread::sleep(Duration::from_nanos(
+            u64::try_from(RACY_NS).unwrap_or(3_000_000_000) + 100_000_000,
+        ));
+        let db = dir.path().join("graph.db");
+        crate::index_parser(&root, &db).unwrap();
+
+        #[derive(Default)]
+        struct Sample {
+            check: f64,
+            snapshot: f64,
+            facts: f64,
+            write: f64,
+            replace: f64,
+            other: f64,
+            total: f64,
+        }
+
+        let edit_target = root.join("m0/f0.py");
+        let mut iter_seq = 1usize;
+        let mut run_arm = |after: bool| -> Sample {
+            iter_seq += 1;
+            let body = format!(
+                "from m0.f1 import fn_1\n\ndef fn_0(x):\n    return fn_1(x + {iter_seq})\n"
+            );
+            std::fs::write(&edit_target, body).unwrap();
+            forget_check(&db);
+            PHASES.with(|p| p.borrow_mut().clear());
+            let t0 = Instant::now();
+            if after {
+                let r = reconcile(&root, &db, 32, Duration::from_secs(2)).unwrap();
+                match r {
+                    Reconciled::Synced(v) => {
+                        assert_eq!(v["sync"], "incremental", "{v}");
+                        assert_eq!(v["changed"], 1, "{v}");
+                    }
+                    other => panic!("expected Synced, got {other:?}"),
+                }
+            } else {
+                let c = checked(&db).unwrap();
+                assert_eq!(c.freshness.changed(), 1);
+                let v = try_sync_with_freshness(&root, &db, None).unwrap().unwrap();
+                assert_eq!(v["sync"], "incremental", "{v}");
+                assert_eq!(v["changed"], 1, "{v}");
+            }
+            let total = t0.elapsed().as_secs_f64() * 1000.0;
+            let ps = PHASES.with(|p| p.borrow().clone());
+            let checks = ps.iter().filter(|(n, _)| *n == "check").count();
+            assert_eq!(checks, if after { 1 } else { 2 }, "phases={ps:?}");
+            let sum = |name: &str| -> f64 {
+                ps.iter()
+                    .filter(|(n, _)| *n == name)
+                    .map(|(_, d)| d.as_secs_f64() * 1000.0)
+                    .sum()
+            };
+            let check = sum("check");
+            let snapshot = sum("snapshot");
+            let facts = sum("facts");
+            let write = sum("write");
+            let replace = sum("replace");
+            let other = (total - (check + snapshot + facts + write + replace)).max(0.0);
+            Sample {
+                check,
+                snapshot,
+                facts,
+                write,
+                replace,
+                other,
+                total,
+            }
+        };
+
+        let warmups = 2usize;
+        let pairs = 15usize;
+        for w in 0..warmups {
+            if w % 2 == 0 {
+                let _ = run_arm(false);
+                let _ = run_arm(true);
+            } else {
+                let _ = run_arm(true);
+                let _ = run_arm(false);
+            }
+        }
+        let mut before_samples = Vec::with_capacity(pairs);
+        let mut after_samples = Vec::with_capacity(pairs);
+        let mut deltas = Vec::with_capacity(pairs);
+        for p in 0..pairs {
+            let (b, a) = if p % 2 == 0 {
+                let b = run_arm(false);
+                let a = run_arm(true);
+                (b, a)
+            } else {
+                let a = run_arm(true);
+                let b = run_arm(false);
+                (b, a)
+            };
+            deltas.push(a.total - b.total);
+            before_samples.push(b);
+            after_samples.push(a);
+        }
+
+        let stats = |mut v: Vec<f64>| -> (f64, f64, f64) {
+            v.sort_by(f64::total_cmp);
+            let mid = v.len() / 2;
+            let med = if v.len() % 2 == 1 {
+                v[mid]
+            } else {
+                (v[mid - 1] + v[mid]) / 2.0
+            };
+            (med, v[0], v[v.len() - 1])
+        };
+        let fmt_phase = |samples: &[Sample], f: fn(&Sample) -> f64| -> String {
+            let (med, lo, hi) = stats(samples.iter().map(f).collect());
+            format!("{med:.2} ({lo:.2}..{hi:.2})")
+        };
+        let (b_med, _, _) = stats(before_samples.iter().map(|s| s.total).collect());
+        let (a_med, _, _) = stats(after_samples.iter().map(|s| s.total).collect());
+        let (d_med, _, _) = stats(deltas);
+        let pct = if b_med > 0.0 {
+            d_med / b_med * 100.0
+        } else {
+            0.0
+        };
+        let cpus = std::thread::available_parallelism().map_or(1, usize::from);
+        eprintln!(
+            "bench_dirty_query_510 files={n_files} changed=1 pairs={pairs} listing={listing} fs={} cpus={cpus}",
+            dir.path().display()
+        );
+        eprintln!(
+            "phase_ms after:  check={} snapshot={} facts={} write={} replace={} other={} total={}",
+            fmt_phase(&after_samples, |s| s.check),
+            fmt_phase(&after_samples, |s| s.snapshot),
+            fmt_phase(&after_samples, |s| s.facts),
+            fmt_phase(&after_samples, |s| s.write),
+            fmt_phase(&after_samples, |s| s.replace),
+            fmt_phase(&after_samples, |s| s.other),
+            fmt_phase(&after_samples, |s| s.total),
+        );
+        eprintln!(
+            "phase_ms before: check={}(x2) snapshot={} facts={} write={} replace={} other={} total={}",
+            fmt_phase(&before_samples, |s| s.check),
+            fmt_phase(&before_samples, |s| s.snapshot),
+            fmt_phase(&before_samples, |s| s.facts),
+            fmt_phase(&before_samples, |s| s.write),
+            fmt_phase(&before_samples, |s| s.replace),
+            fmt_phase(&before_samples, |s| s.other),
+            fmt_phase(&before_samples, |s| s.total),
+        );
+        eprintln!(
+            "reconcile+try_sync ms: before={b_med:.2} after={a_med:.2} paired_delta_median={d_med:+.2} ({pct:+.1}%)"
         );
     }
 }
