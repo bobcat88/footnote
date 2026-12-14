@@ -7,10 +7,10 @@ const DEFAULT_MAX_FILES: usize = 250_000;
 #[cfg(feature = "library")]
 const DEFAULT_MAX_MIB: u64 = 4096;
 #[cfg(all(feature = "encryption", windows))]
-const AFTER_HELP: &str = "Product groups:\n  Setup & Status:       status, install, uninstall, update, rollback, config, options, models, gpu, plugins, jobs, personal\n  Library:              find, search, get, index, crawl, docs, corpora, skills, rebuild-embeddings\n  Memory:               memory-recall, memory-pack, remember, forget, memory-restore, memory-list, memory-review, memory-clean, memory (health), memory-tag, memory-rescope, projects, activity, agent-ask, agent-commit\n  Code:                 code-index, code-sync, code-map, code-io, code, code-unresolved, code-impact (impact), code-refactor, frame, stack, pack, grep\n  Lean & Usage:         run, output, gain, usage\n  Advanced / Internal:  serve, mcp, hook, metrics, audit, audit-prefix, propose, validate, get-record, backup, stats";
+const AFTER_HELP: &str = "Product groups:\n  Setup & Status:       status, install, uninstall, update, rollback, config, options, models, gpu, plugins, jobs, personal\n  Library:              find, search, get, index, crawl, docs, corpora, skills, rebuild-embeddings\n  Memory:               memory-recall, memory-pack, remember, forget, memory-restore, memory-list, memory-review, memory-clean, memory (health), memory-tag, memory-rescope, projects, activity, agent-ask, agent-commit\n  Code:                 code-index, code-sync, code-map, code-io, code, code-unresolved, code-impact (impact), code-refactor, frame, stack, pack, grep, readiness\n  Lean & Usage:         run, output, gain, usage\n  Advanced / Internal:  serve, mcp, hook, metrics, audit, audit-prefix, propose, validate, get-record, backup, stats";
 
 #[cfg(not(all(feature = "encryption", windows)))]
-const AFTER_HELP: &str = "Product groups:\n  Setup & Status:       status, install, uninstall, update, rollback, config, options, models, gpu, plugins, jobs\n  Library:              find, search, get, index, crawl, docs, corpora, skills, rebuild-embeddings\n  Memory:               memory-recall, memory-pack, remember, forget, memory-restore, memory-list, memory-review, memory-clean, memory (health), memory-tag, memory-rescope, projects, activity, agent-ask, agent-commit\n  Code:                 code-index, code-sync, code-map, code-io, code, code-unresolved, code-impact (impact), code-refactor, frame, stack, pack, grep\n  Lean & Usage:         run, output, gain, usage\n  Advanced / Internal:  serve, mcp, hook, metrics, audit, audit-prefix, propose, validate, get-record, backup, stats";
+const AFTER_HELP: &str = "Product groups:\n  Setup & Status:       status, install, uninstall, update, rollback, config, options, models, gpu, plugins, jobs\n  Library:              find, search, get, index, crawl, docs, corpora, skills, rebuild-embeddings\n  Memory:               memory-recall, memory-pack, remember, forget, memory-restore, memory-list, memory-review, memory-clean, memory (health), memory-tag, memory-rescope, projects, activity, agent-ask, agent-commit\n  Code:                 code-index, code-sync, code-map, code-io, code, code-unresolved, code-impact (impact), code-refactor, frame, stack, pack, grep, readiness\n  Lean & Usage:         run, output, gain, usage\n  Advanced / Internal:  serve, mcp, hook, metrics, audit, audit-prefix, propose, validate, get-record, backup, stats";
 
 #[derive(Parser)]
 #[command(
@@ -832,6 +832,19 @@ pub(crate) enum Action {
         #[arg(long, default_value_t = 80)]
         limit: usize,
         /// Emit structured JSON instead of compact file-grouped text.
+        #[arg(long)]
+        json: bool,
+    },
+    /// Report agent readiness: a maturity level (1-5) across eight areas, with file:line evidence.
+    ///
+    /// Deterministic checks of the folder's files, local git history and, when one exists, its code graph. Each failed
+    /// check names one fix. Reads only: no model, no network, nothing written.
+    #[command(display_order = 80)]
+    Readiness {
+        /// Project folder.
+        #[arg(default_value = ".")]
+        path: PathBuf,
+        /// Emit structured JSON instead of the text report.
         #[arg(long)]
         json: bool,
     },

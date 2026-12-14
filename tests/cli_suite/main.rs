@@ -26,6 +26,7 @@ mod pack;
 mod partial_scan;
 mod per_source;
 mod plugins;
+mod readiness;
 mod records;
 mod run;
 mod run_search;

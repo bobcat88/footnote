@@ -280,6 +280,7 @@ fn needs_db(command: &Action, has_db: bool) -> bool {
         | Action::Gpu { .. }
         | Action::Plugins { .. }
         | Action::Grep { .. }
+        | Action::Readiness { .. }
         | Action::Audit { .. }
         | Action::AuditPrefix { .. }
         | Action::Run { .. }
@@ -753,6 +754,7 @@ fn run_without_db(cli: &Cli) -> Result<Value> {
             probe_mcp,
             timeout_secs,
         } => crate::audit_prefix::run(root, agent, *probe_mcp, *timeout_secs),
+        Action::Readiness { path, json } => crate::readiness::run(path, *json),
         #[cfg(feature = "library")]
         Action::Docs { action } => docs_command(action),
         #[cfg(feature = "library")]
@@ -2154,6 +2156,7 @@ fn action_name(a: &Action) -> &'static str {
         Action::Embed { .. } => "embed",
         Action::Metrics { .. } => "metrics",
         Action::Grep { .. } => "grep",
+        Action::Readiness { .. } => "readiness",
         Action::AuditPrefix { .. } => "audit-prefix",
     }
 }
@@ -2320,6 +2323,7 @@ pub fn run() {
     let serving = matches!(cli.command, Action::Serve { .. } | Action::Mcp);
     let raw_stdout = serving
         || matches!(cli.command, Action::Grep { json: false, .. })
+        || matches!(cli.command, Action::Readiness { json: false, .. })
         || matches!(&cli.command, Action::Pack { format, .. } if format == "markdown");
     // No response cap for bulk output by design (`embed`), nor for the inventories the launcher shows whole: a Library
     // with thousands of stale corpora must still list them, so they can be cleared (#122). `corpora prune` cuts its own
@@ -2492,6 +2496,7 @@ mod dispatch_tests {
             &["usage"],
             &["config", "get"],
             &["options"],
+            &["readiness"],
         ] {
             assert!(!needs(args), "{args:?}");
         }
