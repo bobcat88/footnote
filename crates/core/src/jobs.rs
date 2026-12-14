@@ -251,9 +251,9 @@ fn read_records(state: &Path) -> impl Iterator<Item = (PathBuf, Value)> {
         })
 }
 
-#[cfg(any(test, all(unix, not(target_os = "linux"))))]
+/// Test oracle for the production probes.
+#[cfg(test)]
 fn alive(pid: u32) -> bool {
-    // PID 0 on Unix makes `kill -0 0` signal the caller's own process group and succeed.
     if pid == 0 {
         return false;
     }
@@ -263,6 +263,8 @@ fn alive(pid: u32) -> bool {
         use windows_sys::Win32::System::Threading::{
             GetExitCodeProcess, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION,
         };
+        // SAFETY: `OpenProcess` takes plain integers. A non-null result is a handle this block owns: it is read
+        // through the live out-pointer `&mut code` and closed exactly once before the block ends.
         unsafe {
             let h = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
             if h.is_null() {
@@ -276,13 +278,7 @@ fn alive(pid: u32) -> bool {
     }
     #[cfg(unix)]
     {
-        let Ok(pid) = libc::pid_t::try_from(pid) else {
-            return false;
-        };
-        // SAFETY: `pid` is a positive `pid_t` and signal `0` performs only an existence/permission check.
-        let rc = unsafe { libc::kill(pid, 0) };
-        let errno = std::io::Error::last_os_error().raw_os_error().unwrap_or(0);
-        kill_result_is_alive(rc, errno)
+        unix_pid_exists(pid)
     }
     #[cfg(not(any(windows, unix)))]
     {
@@ -297,16 +293,7 @@ fn alive_identity(pid: u32, recorded_start: Option<u64>) -> bool {
     }
     #[cfg(target_os = "linux")]
     {
-        if pid == 0 {
-            return false;
-        }
-        let Ok(pid_t) = libc::pid_t::try_from(pid) else {
-            return false;
-        };
-        // SAFETY: positive pid and signal 0 only probes process existence.
-        let rc = unsafe { libc::kill(pid_t, 0) };
-        let errno = std::io::Error::last_os_error().raw_os_error().unwrap_or(0);
-        if !kill_result_is_alive(rc, errno) {
+        if !unix_pid_exists(pid) {
             return false;
         }
         let Some((state, start)) = linux_process_identity(pid) else {
@@ -326,7 +313,7 @@ fn alive_identity(pid: u32, recorded_start: Option<u64>) -> bool {
     }
     #[cfg(all(unix, not(any(target_os = "linux", target_os = "macos"))))]
     {
-        if !alive(pid) {
+        if !unix_pid_exists(pid) {
             return false;
         }
         // Legacy PID-only records remain readable on Unix platforms without a start-time API.
@@ -360,63 +347,73 @@ pub fn process_is_alive(pid: u32) -> bool {
     alive_identity(pid, None)
 }
 
+/// Creation time of the process behind `handle` as one number (100 ns ticks since 1601): the start identity stored
+/// in job records. `None` when the query fails.
+#[cfg(windows)]
+fn creation_time(handle: windows_sys::Win32::Foundation::HANDLE) -> Option<u64> {
+    use windows_sys::Win32::{Foundation::FILETIME, System::Threading};
+    let zero = FILETIME {
+        dwLowDateTime: 0,
+        dwHighDateTime: 0,
+    };
+    let (mut created, mut exit, mut kernel, mut user) = (zero, zero, zero, zero);
+    // SAFETY: the four out-pointers are distinct, live, writable `FILETIME`s for the whole call, and the call writes
+    // nothing else. `handle` is only handed to the kernel, which validates it and fails the call for an invalid one.
+    let ok = unsafe {
+        Threading::GetProcessTimes(handle, &mut created, &mut exit, &mut kernel, &mut user)
+    } != 0;
+    ok.then_some((u64::from(created.dwHighDateTime) << 32) | u64::from(created.dwLowDateTime))
+}
+
 #[cfg(windows)]
 fn windows_alive_identity(pid: u32, recorded_start: Option<u64>) -> bool {
     use windows_sys::Win32::{
         Foundation::{CloseHandle, WAIT_TIMEOUT},
         System::Threading::{
-            GetProcessTimes, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SYNCHRONIZE,
+            OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SYNCHRONIZE,
             WaitForSingleObject,
         },
     };
     if pid == 0 {
         return false;
     }
-    unsafe {
-        let handle = OpenProcess(
+    // SAFETY: `OpenProcess` takes plain integers and returns null or a handle this function owns.
+    let handle = unsafe {
+        OpenProcess(
             PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_SYNCHRONIZE,
             0,
             pid,
-        );
-        if handle.is_null() {
-            return false;
-        }
-        let alive = WaitForSingleObject(handle, 0) == WAIT_TIMEOUT;
-        let (mut created, mut exit, mut kernel, mut user) = (
-            std::mem::zeroed(),
-            std::mem::zeroed(),
-            std::mem::zeroed(),
-            std::mem::zeroed(),
-        );
-        let ok = GetProcessTimes(handle, &mut created, &mut exit, &mut kernel, &mut user) != 0;
-        let identity =
-            ok.then_some(((created.dwHighDateTime as u64) << 32) | created.dwLowDateTime as u64);
-        CloseHandle(handle);
-        alive && recorded_start.is_none_or(|expected| identity == Some(expected))
+        )
+    };
+    if handle.is_null() {
+        return false;
     }
+    // SAFETY: `handle` is the live handle opened above with `PROCESS_SYNCHRONIZE`; a zero timeout only polls it.
+    let alive = unsafe { WaitForSingleObject(handle, 0) } == WAIT_TIMEOUT;
+    let ok = alive && recorded_start.is_none_or(|expected| creation_time(handle) == Some(expected));
+    // SAFETY: `handle` was opened above, is closed exactly once here and is not used afterwards.
+    unsafe { CloseHandle(handle) };
+    ok
 }
 
-#[cfg(target_os = "windows")]
+#[cfg(windows)]
 fn process_start(pid: u32) -> Option<u64> {
     use windows_sys::Win32::{
         Foundation::CloseHandle,
-        System::Threading::{GetProcessTimes, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION},
+        System::Threading::{OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION},
     };
-    unsafe {
-        let handle = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
-        if handle.is_null() {
-            return None;
-        }
-        let (mut created, mut exit, mut kernel, mut user) = (
-            std::mem::zeroed(),
-            std::mem::zeroed(),
-            std::mem::zeroed(),
-            std::mem::zeroed(),
-        );
-        let ok = GetProcessTimes(handle, &mut created, &mut exit, &mut kernel, &mut user) != 0;
-        CloseHandle(handle);
-        ok.then_some(((created.dwHighDateTime as u64) << 32) | created.dwLowDateTime as u64)
+    if pid == 0 {
+        return None;
     }
+    // SAFETY: `OpenProcess` takes plain integers and returns null or a handle this function owns.
+    let handle = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid) };
+    if handle.is_null() {
+        return None;
+    }
+    let created = creation_time(handle);
+    // SAFETY: `handle` was opened above, is closed exactly once here and is not used afterwards.
+    unsafe { CloseHandle(handle) };
+    created
 }
 
 #[cfg(target_os = "linux")]
@@ -436,7 +433,11 @@ fn process_start(pid: u32) -> Option<u64> {
 
 #[cfg(target_os = "macos")]
 fn process_start(pid: u32) -> Option<u64> {
+    if pid == 0 {
+        return None;
+    }
     let pid = libc::c_int::try_from(pid).ok()?;
+    // SAFETY: `proc_bsdinfo` is a plain C struct of integers and byte arrays; all-zero bytes are a valid value.
     let mut info: libc::proc_bsdinfo = unsafe { std::mem::zeroed() };
     let size = libc::c_int::try_from(std::mem::size_of::<libc::proc_bsdinfo>()).ok()?;
     // SAFETY: proc_pidinfo writes one proc_bsdinfo into this correctly sized buffer for the positive PID.
@@ -464,7 +465,25 @@ fn process_start(_pid: u32) -> Option<u64> {
     None
 }
 
-#[cfg(unix)]
+/// Whether signal 0 reaches `pid`: the process exists and this user may signal it. The one PID probe on Unix.
+#[cfg(all(unix, any(test, not(target_os = "macos"))))]
+fn unix_pid_exists(pid: u32) -> bool {
+    // PID 0 would probe the caller's own process group and succeed; a PID above `pid_t::MAX` would wrap negative
+    // and name a group.
+    let Ok(pid) = libc::pid_t::try_from(pid) else {
+        return false;
+    };
+    if pid == 0 {
+        return false;
+    }
+    // SAFETY: the call takes two plain integers and touches no memory of this process. `pid` is a positive `pid_t`,
+    // so it names one process, never a group; signal 0 delivers nothing and only checks existence and permission.
+    let rc = unsafe { libc::kill(pid, 0) };
+    let errno = std::io::Error::last_os_error().raw_os_error().unwrap_or(0);
+    kill_result_is_alive(rc, errno)
+}
+
+#[cfg(all(unix, any(test, not(target_os = "macos"))))]
 fn kill_result_is_alive(rc: i32, _errno: i32) -> bool {
     rc == 0
 }
@@ -767,13 +786,19 @@ mod tests {
 
     #[test]
     fn alive_reports_current_process_as_live() {
-        assert!(alive(std::process::id()));
+        let pid = std::process::id();
+        assert!(alive(pid));
+        assert!(process_is_alive(pid));
     }
 
     #[test]
     fn alive_rejects_zero_and_pid_overflow() {
         assert!(!alive(0));
         assert!(!alive(u32::MAX));
+        assert!(!process_is_alive(0));
+        assert!(!process_is_alive(u32::MAX));
+        assert!(process_start_identity(0).is_none());
+        assert!(process_start_identity(u32::MAX).is_none());
     }
 
     #[test]
@@ -793,6 +818,7 @@ mod tests {
         let status = child.wait().unwrap();
         assert!(status.success());
         assert!(!alive(child_pid));
+        assert!(!process_is_alive(child_pid));
     }
 
     #[cfg(unix)]
