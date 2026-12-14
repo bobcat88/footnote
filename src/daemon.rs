@@ -407,6 +407,20 @@ fn connect_endpoint(endpoint: &str) -> Result<Stream> {
     Ok(Stream::connect(name_of(endpoint)?)?)
 }
 
+/// Whether a daemon currently holds the single-instance lock for `db` in `state`, without connecting to its socket or
+/// opening a session (#562).
+#[cfg(any(feature = "memory", test))]
+pub fn is_running(state: &Path, db: &Path) -> bool {
+    let lock_path = state.join(format!("{}.lock", endpoint_of(db)));
+    let Ok(file) = std::fs::File::open(lock_path) else {
+        return false;
+    };
+    matches!(
+        file.try_lock_shared(),
+        Err(std::fs::TryLockError::WouldBlock)
+    )
+}
+
 /// Connect to this corpus's daemon. Never spawns anything itself; `proxy` and the memory hook start one when none
 /// answers, through `hook::spawn_background`, which keeps the agent's stdout pipe out of the child (a daemon that
 /// inherited it on Windows would hold the pipe open after this process exits and hang the agent).
@@ -1229,5 +1243,30 @@ mod tests {
             "duplicate listener on same pipe must fail closed"
         );
         drop(first);
+    }
+
+    #[test]
+    fn is_running_probes_lock_without_opening_daemon_session() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = dir.path();
+        let db = state.join("memory.db");
+        std::fs::write(&db, b"").unwrap();
+        assert!(!is_running(state, &db), "absent lock means not running");
+
+        let lock_path = state.join(format!("{}.lock", endpoint_name(&db)));
+        let lock = std::fs::OpenOptions::new()
+            .create(true)
+            .truncate(false)
+            .write(true)
+            .open(&lock_path)
+            .unwrap();
+        lock.try_lock().unwrap();
+        assert!(is_running(state, &db), "held lock means running");
+
+        drop(lock);
+        assert!(
+            !is_running(state, &db),
+            "stale lock file after daemon exit must report not running"
+        );
     }
 }

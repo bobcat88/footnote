@@ -23,6 +23,7 @@ pub(crate) fn allowed(args: &[String]) -> bool {
     let a: Vec<&str> = args.iter().map(String::as_str).collect();
     match a.as_slice() {
         ["status"]
+        | ["status", "--memory"]
         | ["projects"]
         | ["projects", "--quick"]
         | ["activity"]
@@ -225,6 +226,8 @@ mod tests {
     fn only_read_commands_pass() {
         assert!(
             ok("status")
+                && ok("status --memory")
+                && !ok("status --bad")
                 && ok("jobs")
                 && ok("models list")
                 && ok("code lookup --root D:/p")

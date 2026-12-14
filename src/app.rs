@@ -178,9 +178,10 @@ fn audit_command(action: &AuditAction) -> Result<Value> {
     }
 }
 /// The reads the desktop window may ask the resident daemon to run in its own process (#258): the exact argument lists it
-/// sends on every start and focus, none of which opens a database, writes anything or probes the GPU (`status`, `gain` and
+/// sends on every start, focus, and Mini poll, none of which writes anything or probes the GPU (`status`, `gain` and
 /// `models list` stay on the spawned path). Anything else is refused; there is no pattern to widen.
 const WINDOW_READS: &[&[&str]] = &[
+    &["status", "--memory"],
     &["jobs"],
     &["projects"],
     &["projects", "--quick"],
@@ -267,7 +268,7 @@ fn needs_db(command: &Action, has_db: bool) -> bool {
         | Action::Hook { .. }
         | Action::Embed { .. }
         | Action::Metrics { .. }
-        | Action::Status
+        | Action::Status { .. }
         | Action::Jobs { .. }
         | Action::Corpora { .. }
         | Action::Pack { .. }
@@ -643,7 +644,13 @@ fn run_without_db(cli: &Cli) -> Result<Value> {
             root.as_deref(),
             *apply,
         ),
-        Action::Status => crate::status::status(),
+        Action::Status { memory } => {
+            if *memory {
+                crate::status::status_memory()
+            } else {
+                crate::status::status()
+            }
+        }
         #[cfg(feature = "library")]
         Action::Crawl {
             url,
@@ -2123,7 +2130,7 @@ fn action_name(a: &Action) -> &'static str {
         #[cfg(feature = "code")]
         Action::CodeIo { .. } => "code-io",
         Action::Options => "options",
-        Action::Status => "status",
+        Action::Status { .. } => "status",
         #[cfg(feature = "library")]
         Action::Crawl { .. } => "crawl",
         Action::Jobs { .. } => "jobs",
@@ -2330,7 +2337,7 @@ pub fn run() {
     // list of paths.
     let uncapped = matches!(
         cli.command,
-        Action::Embed { .. } | Action::Status | Action::Corpora { .. }
+        Action::Embed { .. } | Action::Status { .. } | Action::Corpora { .. }
     );
     crate::metrics::started!(format!("cli.{}", action_name(&cli.command)));
     match crate::metrics::timed!(format!("cli.{}", action_name(&cli.command)), execute(cli)) {
@@ -2492,6 +2499,7 @@ mod dispatch_tests {
     fn database_free_commands_skip_the_database() {
         for args in [
             &["status"][..],
+            &["status", "--memory"],
             &["install"],
             &["usage"],
             &["config", "get"],
@@ -2518,5 +2526,50 @@ mod dispatch_tests {
     fn index_opens_the_database_only_when_one_is_given() {
         assert!(!needs(&["index", "docs"]));
         assert!(needs(&["--db", "x.db", "index", "docs"]));
+    }
+}
+
+#[cfg(test)]
+mod window_read_tests {
+    use super::*;
+
+    fn parse_read_table(source: &str, const_name: &str) -> Vec<Vec<String>> {
+        let marker = format!("const {const_name}: &[&[&str]] = &[");
+        let start = source
+            .find(&marker)
+            .unwrap_or_else(|| panic!("missing {const_name}"));
+        let body = &source[start + marker.len()..];
+        let end = body.find("];").expect("unterminated read table");
+        body[..end]
+            .lines()
+            .filter_map(|line| {
+                let line = line.trim();
+                let inner = line.strip_prefix("&[")?.strip_suffix("],")?;
+                let items = inner
+                    .split(',')
+                    .map(|part| part.trim().trim_matches('"').to_string())
+                    .collect::<Vec<_>>();
+                Some(items)
+            })
+            .collect()
+    }
+
+    #[test]
+    fn window_reads_match_launcher_daemon_reads() {
+        let launcher_src = include_str!("../apps/launcher/src-tauri/src/daemon.rs");
+        let launcher_reads = parse_read_table(launcher_src, "READS");
+        let engine_reads: Vec<Vec<String>> = WINDOW_READS
+            .iter()
+            .map(|r| r.iter().map(|s| (*s).to_string()).collect())
+            .collect();
+        assert_eq!(engine_reads, launcher_reads);
+    }
+
+    #[test]
+    fn status_memory_is_a_window_read_and_full_status_is_not() {
+        let s = |a: &[&str]| a.iter().map(|x| (*x).to_string()).collect::<Vec<_>>();
+        assert!(is_window_read(&s(&["status", "--memory"])));
+        assert!(!is_window_read(&s(&["status"])));
+        assert!(!is_window_read(&s(&["status", "--other"])));
     }
 }

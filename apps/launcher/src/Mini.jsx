@@ -40,9 +40,10 @@ export default function Mini() {
     const id = requestAnimationFrame(() => { reportReady().catch(() => {}); });
     return () => cancelAnimationFrame(id);
   }, []);
-  const status = useEngine(["status"], 30_000);
+  const status = useEngine(["status", "--memory"], 30_000);
   const usage = useEngine(["usage", "--days", "1"], 60_000);
   const projects = useEngine(["projects"], 60_000);
+  const options = useEngine(["options"], 60_000);
   const track = useRef(null);
   const [at, setAt] = useState(readSlide);
 
@@ -52,6 +53,10 @@ export default function Mini() {
   const broken = agents.filter((a) => !a.hooks || !a.mcp_server);
   const dirty = (projects.data?.projects ?? []).filter((x) => x.git?.uncommitted > 0);
   const t = usage.data?.totals;
+  const libOpt = options.data?.options?.find((o) => o.key === "library.enabled");
+  const libOn = p?.library ? (p.library.built && p.library.enabled !== false) : (libOpt ? libOpt.value !== false : null);
+  const libEnabled = p?.library ? p.library.enabled !== false : (libOpt ? libOpt.value !== false : null);
+  const codeGraphs = p?.code?.graphs ?? (projects.data?.projects ? projects.data.projects.filter((x) => x.code_graph).length : null);
 
   const slides = [
     { id: "memory", Icon: Brain, label: "Memory", go: "memory", open: "Memory",
@@ -67,8 +72,8 @@ export default function Mini() {
       big: agents.length ? `${agents.length - broken.length}/${agents.length}` : "–",
       sub: broken.length ? `Needs repair: ${broken.map((a) => AGENTS[a.agent] ?? a.agent).join(", ")}` : "Hooks and MCP connected" },
     { id: "library", Icon: LibraryIcon, label: "Library · Code", go: "library", open: "Library",
-      big: p ? `${p.library?.built && p.library.enabled !== false ? "On" : "Off"} · ${num(p.code?.graphs ?? 0)}` : "–",
-      sub: p ? `Docs search ${p.library?.enabled === false ? "off" : "on"} · ${num(p.code?.graphs ?? 0)} code graphs` : "" },
+      big: libOn !== null ? `${libOn ? "On" : "Off"} · ${num(codeGraphs ?? 0)}` : "–",
+      sub: libEnabled !== null ? `Docs search ${libEnabled ? "on" : "off"} · ${num(codeGraphs ?? 0)} code graphs` : "" },
   ];
   const n = slides.length;
 

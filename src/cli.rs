@@ -446,7 +446,11 @@ pub(crate) enum Action {
     },
     /// Show installation, daemon, and weekly memory status.
     #[command(display_order = 10)]
-    Status,
+    Status {
+        /// Return only the `products.memory` block (fast path for the Mini window).
+        #[arg(long)]
+        memory: bool,
+    },
     /// Show or cancel running and recent background jobs (cancel).
     #[command(display_order = 19)]
     Jobs {

@@ -10,23 +10,27 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 pub fn status() -> Result<Value> {
     let state = crate::state::state_dir()?;
+    status_in(&state)
+}
+
+pub(crate) fn status_in(state: &Path) -> Result<Value> {
     let policy = footnote_core::config::policy_path();
     let mut out = json!({
         "version": env!("CARGO_PKG_VERSION"),
         "state_dir": state,
         "policy_file": policy.as_ref().filter(|p| p.exists()),
         "products": {
-            "library": {"built": cfg!(feature = "library"), "enabled": enabled(&state, "library"),
-                        "corpora": crate::find::status_corpora(&state, &crate::find::corpora(&state))},
-            "memory": memory(&state)?,
-            "code": code(&state),
+            "library": {"built": cfg!(feature = "library"), "enabled": enabled(state, "library"),
+                        "corpora": crate::find::status_corpora(state, &crate::find::corpora(state))},
+            "memory": memory(state)?,
+            "code": code(state),
         },
-        "models": crate::models::list(&state)?,
-        "embedding_device": embedding_device(&state),
+        "models": crate::models::list(state)?,
+        "embedding_device": embedding_device(state),
         // Optional engine plugins that are installed (#388); `footnote plugins list` shows the available ones too.
-        "plugins": crate::plugins::status_summary(&state),
+        "plugins": crate::plugins::status_summary(state),
         // Steps that failed again and again in the last 24 hours (#517), from metrics.jsonl when `memory.metrics` is on.
-        "failing": failing(&state),
+        "failing": failing(state),
         // Every Footnote process running now with its role and RAM, so the several `footnote.exe` in Task Manager can be told
         // apart (#376).
         "running": crate::procs::running(),
@@ -36,6 +40,21 @@ pub fn status() -> Result<Value> {
         out["wsl"] = wsl;
     }
     Ok(out)
+}
+
+/// Narrow `footnote status --memory`: only the `products.memory` block (same shape Mini reads), skipping hardware, GPU,
+/// models, processes, corpora, and code indexers (#562).
+pub fn status_memory() -> Result<Value> {
+    let state = crate::state::state_dir()?;
+    status_memory_in(&state)
+}
+
+pub(crate) fn status_memory_in(state: &Path) -> Result<Value> {
+    Ok(json!({
+        "products": {
+            "memory": memory(state)?,
+        },
+    }))
 }
 
 const DEVICE_FILE: &str = "embed-device.txt";
@@ -573,7 +592,7 @@ fn memory(state: &Path) -> Result<Value> {
         "db": db,
         "encrypted": crate::app::personal_dir(&db).is_some(),
         "agents": crate::install::memory_registrations()?,
-        "daemon_running": crate::daemon::connect(&db).is_ok(),
+        "daemon_running": crate::daemon::is_running(state, &db),
     });
     let models: Vec<std::path::PathBuf> =
         serde_json::from_value(settings["models"].clone()).unwrap_or_default();
@@ -944,5 +963,106 @@ exit 1
         } else {
             assert_eq!(v["built"], false);
         }
+    }
+
+    #[test]
+    fn status_memory_returns_only_products_memory_and_matches_full_status_memory_block() {
+        let t = tempfile::tempdir().unwrap();
+        let state = t.path();
+        #[cfg(feature = "memory")]
+        {
+            let db = state.join("memory.db");
+            let c = crate::app::open(&db, true).unwrap();
+            c.execute(
+                "INSERT INTO sources(root, path, sha256, revision, status, extractor) VALUES ('r', 'p.md', 's', 1, 'indexed', 'md')",
+                [],
+            )
+            .unwrap();
+            let src_id = c.last_insert_rowid();
+            c.execute(
+                "INSERT INTO memories (source_id, kind, scope, observed_at) VALUES (?1, 'fact', 'global', date('now'))",
+                rusqlite::params![src_id],
+            )
+            .unwrap();
+        }
+
+        let narrow = status_memory_in(state).unwrap();
+        let full = status_in(state).unwrap();
+
+        let top = narrow.as_object().unwrap();
+        assert_eq!(top.len(), 1);
+        assert!(top.contains_key("products"));
+        let products = narrow["products"].as_object().unwrap();
+        assert_eq!(products.len(), 1);
+        assert!(products.contains_key("memory"));
+        assert_eq!(narrow["products"]["memory"], full["products"]["memory"]);
+    }
+
+    #[cfg(feature = "memory")]
+    #[test]
+    fn status_poll_does_not_open_daemon_session() {
+        #[cfg(not(windows))]
+        use interprocess::local_socket::GenericFilePath;
+        #[cfg(windows)]
+        use interprocess::local_socket::GenericNamespaced;
+        use interprocess::local_socket::{ListenerOptions, Stream, prelude::*};
+        use std::sync::Arc;
+
+        let t = tempfile::tempdir().unwrap();
+        let state = t.path();
+        let db = state.join("memory.db");
+        crate::app::open(&db, true).unwrap();
+        let endpoint = crate::daemon::endpoint_name(&db);
+
+        let name = {
+            #[cfg(windows)]
+            {
+                endpoint.clone().to_ns_name::<GenericNamespaced>().unwrap()
+            }
+            #[cfg(not(windows))]
+            {
+                state
+                    .join(format!("{endpoint}.sock"))
+                    .to_fs_name::<GenericFilePath>()
+                    .unwrap()
+            }
+        };
+        let listener = ListenerOptions::new()
+            .name(name.clone())
+            .create_sync()
+            .unwrap();
+        let accepts = Arc::new(AtomicUsize::new(0));
+        let accepts_srv = Arc::clone(&accepts);
+        let server = std::thread::spawn(move || {
+            let _stream = listener.accept().unwrap();
+            accepts_srv.fetch_add(1, Ordering::SeqCst);
+        });
+
+        let lock_path = state.join(format!("{endpoint}.lock"));
+        let lock = std::fs::OpenOptions::new()
+            .create(true)
+            .truncate(false)
+            .write(true)
+            .open(&lock_path)
+            .unwrap();
+        lock.try_lock().unwrap();
+
+        let narrow = status_memory_in(state).unwrap();
+        assert_eq!(narrow["products"]["memory"]["daemon_running"], true);
+        let full = status_in(state).unwrap();
+        assert_eq!(full["products"]["memory"]["daemon_running"], true);
+        assert_eq!(
+            accepts.load(Ordering::SeqCst),
+            0,
+            "status must not connect to the daemon listener"
+        );
+
+        drop(lock);
+        let after_drop = status_memory_in(state).unwrap();
+        assert_eq!(after_drop["products"]["memory"]["daemon_running"], false);
+
+        // Unblock the listener thread cleanly without having opened any session during `status`.
+        let _unblock = Stream::connect(name).unwrap();
+        server.join().unwrap();
     }
 }
