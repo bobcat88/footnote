@@ -60,8 +60,15 @@ pub struct OptionSpec {
     pub cost: &'static str,
 }
 
+static CATALOGUE: std::sync::LazyLock<Vec<OptionSpec>> = std::sync::LazyLock::new(build_catalogue);
+
+/// Every option, built once per process.
 #[must_use]
-pub fn catalogue() -> Vec<OptionSpec> {
+pub fn catalogue() -> &'static [OptionSpec] {
+    CATALOGUE.as_slice()
+}
+
+fn build_catalogue() -> Vec<OptionSpec> {
     vec![
         OptionSpec {
             key: "memory.enabled",
@@ -355,11 +362,14 @@ pub fn catalogue() -> Vec<OptionSpec> {
     ]
 }
 
-fn spec(key: &str) -> Result<OptionSpec> {
-    catalogue()
-        .into_iter()
-        .find(|o| o.key == key)
-        .with_context(|| format!("unknown option `{key}`; `footnote options` lists them"))
+#[must_use]
+fn spec(key: &str) -> Option<&'static OptionSpec> {
+    catalogue().iter().find(|o| o.key == key)
+}
+
+/// `spec`, or the error the command line shows for an unknown key.
+fn required_spec(key: &str) -> Result<&'static OptionSpec> {
+    spec(key).with_context(|| format!("unknown option `{key}`; `footnote options` lists them"))
 }
 
 fn settings_file(state: &Path, product: &str) -> PathBuf {
@@ -737,41 +747,48 @@ pub fn product_settings(state: &Path, product: &str) -> Result<Value> {
     product_settings_arc(state, product).map(|v| (*v).clone())
 }
 
+/// One option as `footnote options` and `footnote config get` report it: the policy's value, else the user's, else
+/// the default. `user` is the settings map of the option's own product.
+#[must_use]
+fn effective(o: &OptionSpec, policy: &Map<String, Value>, user: &Map<String, Value>) -> Value {
+    let name = o.key.split_once('.').map_or(o.key, |(_, name)| name);
+    let (value, source, reason) = match policy.get(o.key) {
+        Some(f) => (f["value"].clone(), "policy", f["reason"].clone()),
+        None => match user.get(name) {
+            Some(v) => (v.clone(), "user", Value::Null),
+            None => (o.default.clone(), "default", Value::Null),
+        },
+    };
+    let mut entry = json!({
+        "key": o.key,
+        "value": value,
+        "source": source,
+        "locked": source == "policy",
+        "reason": reason,
+        "default": o.default,
+        "range": o.range,
+        "gain": o.gain,
+        "cost": o.cost,
+    });
+    if let Some(choices) = o.choices {
+        entry["choices"] = json!(choices);
+    }
+    entry
+}
+
 /// `footnote options`: every option with its value, where the value comes from, gain and cost.
 pub fn options(state: &Path) -> Result<Value> {
-    let policy = policy_at_arc(policy_path())?;
-    let mut out = Vec::new();
-    // One read per product, not per option: the catalogue has ~25 keys over a few products.
+    let policy = policy_arc()?;
+    let mut out = Vec::with_capacity(catalogue().len());
+    // One read per product, not per option: the catalogue spans a few products.
     let mut users: std::collections::HashMap<&str, std::sync::Arc<Map<String, Value>>> =
         Default::default();
     for o in catalogue() {
-        let (product, name) = o.key.split_once('.').unwrap_or(("", o.key));
+        let (product, _) = o.key.split_once('.').unwrap_or(("", o.key));
         if !users.contains_key(product) {
             users.insert(product, read_user_arc(state, product)?);
         }
-        let user = &users[product];
-        let (value, source, reason) = match policy.get(o.key) {
-            Some(f) => (f["value"].clone(), "policy", f["reason"].clone()),
-            None => match user.get(name) {
-                Some(v) => (v.clone(), "user", Value::Null),
-                None => (o.default.clone(), "default", Value::Null),
-            },
-        };
-        let mut entry = json!({
-            "key": o.key,
-            "value": value,
-            "source": source,
-            "locked": source == "policy",
-            "reason": reason,
-            "default": o.default,
-            "range": o.range,
-            "gain": o.gain,
-            "cost": o.cost,
-        });
-        if let Some(choices) = o.choices {
-            entry["choices"] = json!(choices);
-        }
-        out.push(entry);
+        out.push(effective(o, &policy, &users[product]));
     }
     Ok(json!({"options": out, "policy_file": policy_path()}))
 }
@@ -871,15 +888,21 @@ pub fn validate_dir_option(key: &str, raw: &str) -> Result<String> {
     Ok(trimmed.to_string())
 }
 
-/// `footnote config set`: checks the key, the type, the range and the policy; keeps every other setting of the file.
-pub fn set(state: &Path, key: &str, raw: &str) -> Result<Value> {
-    let o = spec(key)?;
-    if let Some(f) = policy()?.get(key) {
+/// The one refusal for a key the company policy sets.
+fn refuse_if_forced(key: &str) -> Result<()> {
+    if let Some(f) = policy_arc()?.get(key) {
         bail!(
             "`{key}` is set by your company policy: {}",
             f["reason"].as_str().unwrap_or("no reason given")
         );
     }
+    Ok(())
+}
+
+/// `footnote config set`: checks the key, the type, the range and the policy; keeps every other setting of the file.
+pub fn set(state: &Path, key: &str, raw: &str) -> Result<Value> {
+    let o = required_spec(key)?;
+    refuse_if_forced(key)?;
     let value = if let Some(choices) = o.choices {
         if choices.contains(&raw) {
             json!(raw)
@@ -901,20 +924,19 @@ pub fn set(state: &Path, key: &str, raw: &str) -> Result<Value> {
         }
     };
     let (product, name) = key.split_once('.').unwrap_or(("", key));
-    set_value(state, product, name, value.clone())?;
+    write_value(state, product, name, value.clone())?;
     Ok(json!({"key": key, "value": value}))
 }
 
 /// Write one setting of a product's file (also used for values outside the catalogue, such as the model list), unless the
 /// company policy sets it; every other setting in the file is kept.
 pub fn set_value(state: &Path, product: &str, name: &str, value: Value) -> Result<()> {
-    let key = format!("{product}.{name}");
-    if let Some(f) = policy()?.get(&key) {
-        bail!(
-            "`{key}` is set by your company policy: {}",
-            f["reason"].as_str().unwrap_or("no reason given")
-        );
-    }
+    refuse_if_forced(&format!("{product}.{name}"))?;
+    write_value(state, product, name, value)
+}
+
+/// The write itself; the caller has checked the company policy.
+fn write_value(state: &Path, product: &str, name: &str, value: Value) -> Result<()> {
     let dest = settings_file(state, product);
     crate::no_links(&dest)?;
     crate::state::ensure_private_dir(state)?;
@@ -954,17 +976,14 @@ pub fn set_value(state: &Path, product: &str, name: &str, value: Value) -> Resul
 
 /// `footnote config get`: one option's effective value, or every option.
 pub fn get(state: &Path, key: Option<&str>) -> Result<Value> {
-    let all = options(state)?;
-    match key {
-        None => Ok(all),
-        Some(k) => {
-            spec(k)?;
-            Ok(all["options"]
-                .as_array()
-                .and_then(|list| list.iter().find(|o| o["key"] == k).cloned())
-                .unwrap_or(Value::Null))
-        }
-    }
+    let Some(key) = key else {
+        return options(state);
+    };
+    let o = required_spec(key)?;
+    let policy = policy_arc()?;
+    let (product, _) = o.key.split_once('.').unwrap_or(("", o.key));
+    let user = read_user_arc(state, product)?;
+    Ok(effective(o, &policy, &user))
 }
 
 #[cfg(test)]
@@ -974,7 +993,7 @@ mod tests {
     #[test]
     fn routing_provider_choices_match_the_provider_table() {
         let spec = catalogue()
-            .into_iter()
+            .iter()
             .find(|s| s.key == "routing.provider")
             .unwrap();
         let mut choices: Vec<&str> = spec.choices.unwrap().to_vec();
@@ -1617,5 +1636,83 @@ mod tests {
             std::os::unix::fs::symlink(&target, &link_state).unwrap();
             assert!(super::product_settings(&link_state, "memory").is_err());
         }
+    }
+
+    #[test]
+    fn get_one_key_reads_only_that_keys_product_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = dir.path();
+        std::fs::write(state.join("memory.json"), r#"{"recall_limit": 9}"#).unwrap();
+        // Every other product's file is unreadable.
+        let others: std::collections::BTreeSet<&str> = catalogue()
+            .iter()
+            .filter_map(|o| o.key.split_once('.'))
+            .map(|(product, _)| product)
+            .filter(|product| *product != "memory")
+            .collect();
+        assert!(others.contains("library"));
+        for product in &others {
+            std::fs::write(state.join(format!("{product}.json")), "{broken").unwrap();
+        }
+        let one = get(state, Some("memory.recall_limit")).unwrap();
+        assert_eq!(one["value"], 9);
+        assert_eq!(one["source"], "user");
+        // Nothing is masked: the broken files still fail their own keys and the full listing.
+        assert!(get(state, Some("library.enabled")).is_err());
+        assert!(get(state, None).is_err());
+        assert!(get(state, Some("memory.nope")).is_err());
+    }
+
+    #[test]
+    fn get_one_key_equals_its_entry_in_the_full_listing() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = dir.path();
+        set(state, "memory.recall_limit", "9").unwrap();
+        set(state, "library.embed_effort", "high").unwrap();
+        let all = get(state, None).unwrap();
+        let listed = all["options"].as_array().unwrap();
+        assert_eq!(listed.len(), catalogue().len());
+        for (o, entry) in catalogue().iter().zip(listed) {
+            assert_eq!(&get(state, Some(o.key)).unwrap(), entry, "{}", o.key);
+        }
+    }
+
+    #[test]
+    fn the_catalogue_is_built_once_and_spec_borrows_from_it() {
+        assert!(std::ptr::eq(catalogue().as_ptr(), catalogue().as_ptr()));
+        assert!(std::ptr::eq(
+            super::spec("memory.enabled").unwrap(),
+            &catalogue()[0]
+        ));
+        assert!(super::spec("memory.nope").is_none());
+    }
+
+    #[test]
+    fn effective_prefers_policy_value_and_reports_locked_and_reason() {
+        let spec = super::spec("memory.recall_limit").unwrap();
+        let mut user = serde_json::Map::new();
+        user.insert("recall_limit".into(), serde_json::json!(9));
+
+        let mut with_reason = serde_json::Map::new();
+        with_reason.insert(
+            "memory.recall_limit".into(),
+            serde_json::json!({ "value": 4, "reason": "company baseline" }),
+        );
+        let forced = super::effective(spec, &with_reason, &user);
+        assert_eq!(forced["value"], 4);
+        assert_eq!(forced["source"], "policy");
+        assert_eq!(forced["locked"], true);
+        assert_eq!(forced["reason"], "company baseline");
+
+        let mut without_reason = serde_json::Map::new();
+        without_reason.insert(
+            "memory.recall_limit".into(),
+            serde_json::json!({ "value": 5 }),
+        );
+        let forced_plain = super::effective(spec, &without_reason, &user);
+        assert_eq!(forced_plain["value"], 5);
+        assert_eq!(forced_plain["source"], "policy");
+        assert_eq!(forced_plain["locked"], true);
+        assert!(forced_plain["reason"].is_null());
     }
 }
