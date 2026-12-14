@@ -1035,6 +1035,7 @@ dependencies = [
  "footnote-fellowship",
  "getrandom 0.4.3",
  "libc",
+ "memchr",
  "ring",
  "serde",
  "serde_json",

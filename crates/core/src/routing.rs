@@ -5,11 +5,32 @@
 //! folder, for example `{"ladders": {"<provider>": ["<cheapest>", "<next>", "<strongest>"]}}`. No model name lives in code and
 //! none ships by default, so an unset ladder is empty. [`pick`] chooses a rung (#264). `Tier`, detection precedence and
 //! `pick` are owned by `footnote-fellowship` (#415) and re-exported here.
+//!
+//! # The routing log is bounded (#469)
+//!
+//! `routing.jsonl` holds decision and outcome records, one JSON object per line. It keeps two generations: the
+//! live `routing.jsonl` and one backup, `routing.jsonl.1`. An append that finds the live file at
+//! [`MAX_LOG_BYTES`] (16 MiB) or more first renames it to `routing.jsonl.1`, replacing the previous backup, and
+//! then starts a new live file. Each file stays under `MAX_LOG_BYTES` plus one record, and records older than
+//! the backup are dropped.
+//!
+//! Every reader sees both generations. [`decision_exists`] and [`append_outcome`] search the live file and then
+//! the backup, newest line first, so an outcome that arrives after a rotation still finds its decision.
+//! [`read_linked_outcomes`] reads the backup and then the live file, oldest first, and joins outcomes to
+//! decisions across the two. Once a second rotation has dropped a decision, a new outcome for it is refused as
+//! unknown, and an outcome already written stays in the log unjoined.
+//!
+//! All of this runs under `routing.jsonl.lock`, a lock file that is never renamed: shared for readers, exclusive
+//! for appends and the rotation. The two data files are opened only while that lock is held and closed before
+//! it is released, so no Footnote process has either file open during the rename. On Windows a program outside
+//! Footnote can still block the rename; the append then goes ahead and the next append tries again. Links are
+//! refused for all three paths, and every reader skips a line longer than 4 MiB.
 use crate::config::product_settings;
-use anyhow::{Result, bail, ensure};
+use anyhow::{Context, Result, bail, ensure};
 pub use footnote_fellowship::{
     Host, Ladders, Pick, PickRequest, Route, Source, TaskFlags, Tier, pick,
 };
+use memchr::{memchr, memmem, memrchr};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::{
@@ -17,7 +38,7 @@ use std::{
     collections::HashMap,
     fs::{File, OpenOptions},
     io::{BufRead, BufReader, Read, Seek, SeekFrom},
-    path::Path,
+    path::{Path, PathBuf},
 };
 
 #[derive(Deserialize)]
@@ -34,6 +55,11 @@ enum RoutingRecord {
     Decision(DecisionRecord),
     Outcome(OutcomeRecord),
 }
+
+/// Longest record line a reader accepts. A longer line is skipped and never buffered.
+const MAX_LINE_BYTES: usize = 4 * 1024 * 1024;
+/// Bytes read per step of the backwards lookup.
+const SCAN_CHUNK_BYTES: usize = 64 * 1024;
 
 /// Environment variables a host sets in its child processes, and the provider each one means.
 const HOST_ENV: &[(&str, &str)] = &[
@@ -186,8 +212,128 @@ pub fn new_decision_id() -> Result<String> {
     crate::state::random_hex(8)
 }
 
-pub fn append_decision(path: &Path, record: &DecisionRecord) -> Result<()> {
+/// Size at which `routing.jsonl` is moved to `routing.jsonl.1` before the next append.
+pub const MAX_LOG_BYTES: u64 = 16 * 1024 * 1024;
+const ROTATE_RETRY: std::time::Duration = std::time::Duration::from_millis(50);
+
+fn with_suffix(path: &Path, suffix: &str) -> PathBuf {
+    let mut name = path.as_os_str().to_owned();
+    name.push(suffix);
+    PathBuf::from(name)
+}
+
+/// The single rotated generation kept beside the log: `routing.jsonl.1`.
+fn backup_path(path: &Path) -> PathBuf {
+    with_suffix(path, ".1")
+}
+
+/// The lock file for the log and its backup: `routing.jsonl.lock`. It is never renamed or removed.
+fn lock_path(path: &Path) -> PathBuf {
+    with_suffix(path, ".lock")
+}
+
+/// The held log lock. Unlocks explicitly on drop, as `GraphLock` does in `footnote-code`.
+struct LogLock(File);
+
+impl Drop for LogLock {
+    fn drop(&mut self) {
+        let _ = self.0.unlock();
+    }
+}
+
+#[derive(Clone, Copy)]
+enum LockMode {
+    Shared,
+    Exclusive,
+}
+
+fn lock_log(path: &Path, mode: LockMode) -> Result<LogLock> {
+    let lock = lock_path(path);
+    crate::no_links(&lock)?;
+    let file = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(&lock)?;
+    match mode {
+        LockMode::Shared => file.lock_shared()?,
+        LockMode::Exclusive => file.lock()?,
+    }
+    Ok(LogLock(file))
+}
+
+/// Refuse links on both generations, then report whether either exists. Runs before the lock file is created,
+/// so a lookup on a missing log leaves nothing behind.
+fn any_generation_exists(path: &Path) -> Result<bool> {
+    let backup = backup_path(path);
+    crate::no_links(path)?;
+    crate::no_links(&backup)?;
+    Ok(path.exists() || backup.exists())
+}
+
+/// Open one generation for reading, `None` when it does not exist. Call only while holding the log lock.
+fn open_generation(path: &Path) -> Result<Option<File>> {
+    crate::no_links(path)?;
+    match File::open(path) {
+        Ok(file) => Ok(Some(file)),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(e.into()),
+    }
+}
+
+/// Windows only: a program outside Footnote holds one of the two files without delete sharing
+/// (`ERROR_ACCESS_DENIED`, `ERROR_SHARING_VIOLATION` 32, `ERROR_LOCK_VIOLATION` 33).
+fn rename_blocked(err: &std::io::Error) -> bool {
+    cfg!(windows)
+        && (err.kind() == std::io::ErrorKind::PermissionDenied
+            || matches!(err.raw_os_error(), Some(32 | 33)))
+}
+
+/// Move a full log to its backup, replacing the previous backup. Returns whether it rotated. `_held` is the
+/// exclusive lock. The caller must have no handle open on `path` or its backup.
+fn rotate_if_full(path: &Path, max_bytes: u64, _held: &LogLock) -> Result<bool> {
+    let len = match std::fs::metadata(path) {
+        Ok(meta) => meta.len(),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+        Err(e) => return Err(e.into()),
+    };
+    if len == 0 || len < max_bytes {
+        return Ok(false);
+    }
+    let backup = backup_path(path);
+    crate::no_links(&backup)?;
+    match crate::state::rename_retrying(path, &backup, ROTATE_RETRY) {
+        Ok(()) => Ok(true),
+        Err(e) if rename_blocked(&e) => Ok(false),
+        Err(e) => {
+            Err(e).with_context(|| format!("rotate {} to {}", path.display(), backup.display()))
+        }
+    }
+}
+
+/// Rotate if the log is full, then append one record. The data file is opened after the rename and closed
+/// on return, before the caller releases `lock`.
+fn append_rotating<T: Serialize>(
+    path: &Path,
+    record: &T,
+    max_bytes: u64,
+    lock: &LogLock,
+) -> Result<()> {
+    rotate_if_full(path, max_bytes, lock)?;
     crate::state::append_record(path, record)
+}
+
+/// Append a decision to the routing log, rotating it first when it has reached [`MAX_LOG_BYTES`].
+pub fn append_decision(path: &Path, record: &DecisionRecord) -> Result<()> {
+    append_decision_capped(path, record, MAX_LOG_BYTES)
+}
+
+fn append_decision_capped(path: &Path, record: &DecisionRecord, max_bytes: u64) -> Result<()> {
+    crate::no_links(path)?;
+    crate::state::ensure_parent(path)?;
+    let lock = lock_log(path, LockMode::Exclusive)?;
+    append_rotating(path, record, max_bytes, &lock)
 }
 
 /// Trust-ordered signal explaining how an outcome's `resolved` status was determined (#267).
@@ -340,92 +486,151 @@ pub struct OutcomeRecord {
     pub low_confidence: bool,
 }
 
-/// Return `true` if `path` contains a `"decision"` record with `decision_id`.
+/// Return `true` if the routing log at `path`, or its backup `path.1`, holds a `"decision"` record with `decision_id`.
 pub fn decision_exists(path: &Path, decision_id: &str) -> Result<bool> {
-    crate::no_links(path)?;
-    if !path.exists() {
+    if !any_generation_exists(path)? {
         return Ok(false);
     }
-    let mut file = File::open(path)?;
-    file.lock_shared()?;
-    decision_exists_locked(&mut file, decision_id)
+    let _lock = lock_log(path, LockMode::Shared)?;
+    decision_exists_locked(path, decision_id)
 }
 
-fn decision_exists_locked(file: &mut File, decision_id: &str) -> Result<bool> {
-    const MAX_LINE_BYTES: usize = 4 * 1024 * 1024;
-    let mut pos = file.metadata()?.len();
-    let mut reversed_line = Vec::new();
-    let mut oversized = false;
-    let mut window = [0_u8; 8192];
-    while pos > 0 {
-        let start = pos.saturating_sub(window.len() as u64);
-        let len = (pos - start) as usize;
-        file.seek(SeekFrom::Start(start))?;
-        file.read_exact(&mut window[..len])?;
-        for &byte in window[..len].iter().rev() {
-            if byte == b'\n' {
-                if !oversized {
-                    reversed_line.reverse();
-                    if matches_lookup(&reversed_line, decision_id) {
-                        return Ok(true);
-                    }
+/// Newest generation first. The caller holds the log lock. Both files are closed before this returns.
+fn decision_exists_locked(path: &Path, decision_id: &str) -> Result<bool> {
+    let lookup = Lookup::new(decision_id);
+    for generation in [path.to_path_buf(), backup_path(path)] {
+        if let Some(mut file) = open_generation(&generation)?
+            && scan_for_decision(&mut file, &lookup, SCAN_CHUNK_BYTES, MAX_LINE_BYTES)?
+        {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+/// One id to look up. `finder` is set when the id is plain (non-empty ASCII graphic, no `"` or `\`): a record
+/// carrying such an id has it verbatim in the line, because serde_json escapes none of those characters.
+struct Lookup<'a> {
+    id: &'a str,
+    finder: Option<memmem::Finder<'a>>,
+}
+
+impl<'a> Lookup<'a> {
+    fn new(id: &'a str) -> Self {
+        let plain = !id.is_empty()
+            && id
+                .bytes()
+                .all(|b| b.is_ascii_graphic() && b != b'"' && b != b'\\');
+        Self {
+            id,
+            finder: plain.then(|| memmem::Finder::new(id.as_bytes())),
+        }
+    }
+
+    /// False only when `bytes` cannot hold a matching record. Always true for an id that is not plain.
+    fn may_match(&self, bytes: &[u8]) -> bool {
+        self.finder.as_ref().is_none_or(|f| f.find(bytes).is_some())
+    }
+
+    fn matches(&self, line: &[u8]) -> bool {
+        if !self.may_match(line) {
+            return false;
+        }
+        let Ok(line) = std::str::from_utf8(line) else {
+            return false;
+        };
+        serde_json::from_str::<DecisionLookup<'_>>(line)
+            .ok()
+            .is_some_and(|v| v.kind == "decision" && v.decision_id == self.id)
+    }
+}
+
+fn read_at<R: Read + Seek>(src: &mut R, offset: u64, buf: &mut [u8]) -> std::io::Result<()> {
+    src.seek(SeekFrom::Start(offset))?;
+    src.read_exact(buf)
+}
+
+/// Offset of the first byte of the line that ends at or after `before`, found by scanning back for the
+/// previous `\n`. Keeps no line bytes, so an oversized line costs no memory.
+fn line_start_before<R: Read + Seek>(
+    src: &mut R,
+    mut before: u64,
+    window: &mut [u8],
+) -> std::io::Result<u64> {
+    while before > 0 {
+        let start = before.saturating_sub(window.len() as u64);
+        let len = (before - start) as usize;
+        read_at(src, start, &mut window[..len])?;
+        if let Some(nl) = memrchr(b'\n', &window[..len]) {
+            return Ok(start + nl as u64 + 1);
+        }
+        before = start;
+    }
+    Ok(0)
+}
+
+/// Whether `src` holds a `"decision"` record with this id on a line of at most `max_line` bytes.
+/// Scans newest line first in windows of `chunk` bytes.
+fn scan_for_decision<R: Read + Seek>(
+    src: &mut R,
+    lookup: &Lookup<'_>,
+    chunk: usize,
+    max_line: usize,
+) -> Result<bool> {
+    let fits = |line: &[u8]| line.len() <= max_line && lookup.matches(line);
+    let mut window = vec![0_u8; chunk.max(1)];
+    let mut long_line = Vec::new();
+    // Everything from `end` on is examined. `end` is the end of the file or the offset of a `\n`,
+    // so a line always ends exactly at `end` and no partial line is carried between windows.
+    let mut end = src.seek(SeekFrom::End(0))?;
+    loop {
+        let start = end.saturating_sub(window.len() as u64);
+        let len = (end - start) as usize;
+        read_at(src, start, &mut window[..len])?;
+        let buf = &window[..len];
+        let mut cur = len;
+        if lookup.may_match(buf) {
+            while let Some(nl) = memrchr(b'\n', &buf[..cur]) {
+                if fits(&buf[nl + 1..cur]) {
+                    return Ok(true);
                 }
-                reversed_line.clear();
-                oversized = false;
-            } else if !oversized {
-                if reversed_line.len() >= MAX_LINE_BYTES {
-                    oversized = true;
-                    reversed_line.clear();
-                } else {
-                    reversed_line.push(byte);
-                }
+                cur = nl;
+            }
+        } else if let Some(nl) = memchr(b'\n', buf) {
+            // No id bytes in the window: skip every complete line in it with one search.
+            cur = nl;
+        }
+        // `buf[..cur]` has no newline: it is the head of the line that ends at `start + cur`.
+        if start == 0 {
+            return Ok(fits(&buf[..cur]));
+        }
+        if cur < len {
+            end = start + cur as u64; // re-read that line whole, as the tail of the next window
+            continue;
+        }
+        // The whole window lies inside one line longer than the window.
+        let line_start = line_start_before(src, start, &mut window)?;
+        let line_len = end - line_start;
+        if line_len <= max_line as u64 {
+            long_line.resize(line_len as usize, 0);
+            read_at(src, line_start, &mut long_line)?;
+            if lookup.matches(&long_line) {
+                return Ok(true);
             }
         }
-        pos = start;
-    }
-    if oversized {
-        return Ok(false);
-    }
-    reversed_line.reverse();
-    Ok(matches_lookup(&reversed_line, decision_id))
-}
-
-fn matches_lookup(line: &[u8], decision_id: &str) -> bool {
-    // A record carrying this id has it verbatim in the line (writers use serde_json, which escapes no plain id
-    // character), so a line without the id bytes is rejected before the UTF-8 check and the JSON parse.
-    if !decision_id.is_empty()
-        && decision_id
-            .bytes()
-            .all(|b| b.is_ascii_graphic() && b != b'"' && b != b'\\')
-        && !contains_bytes(line, decision_id.as_bytes())
-    {
-        return false;
-    }
-    let Ok(line) = std::str::from_utf8(line) else {
-        return false;
-    };
-    serde_json::from_str::<DecisionLookup<'_>>(line)
-        .ok()
-        .is_some_and(|v| v.kind == "decision" && v.decision_id == decision_id)
-}
-
-fn contains_bytes(haystack: &[u8], needle: &[u8]) -> bool {
-    let Some(&first) = needle.first() else {
-        return true;
-    };
-    let mut rest = haystack;
-    while let Some(at) = rest.iter().position(|&b| b == first) {
-        rest = &rest[at..];
-        if rest.starts_with(needle) {
-            return true;
+        if line_start == 0 {
+            return Ok(false);
         }
-        rest = &rest[1..];
+        end = line_start - 1;
     }
-    false
 }
 
-/// Append an [`OutcomeRecord`] to `path`, failing closed if `decision_id` is not present.
+/// Append an [`OutcomeRecord`], failing closed if `decision_id` is in neither the log nor its backup.
 pub fn append_outcome(path: &Path, record: &OutcomeRecord) -> Result<()> {
+    append_outcome_capped(path, record, MAX_LOG_BYTES)
+}
+
+fn append_outcome_capped(path: &Path, record: &OutcomeRecord, max_bytes: u64) -> Result<()> {
     ensure!(
         !record.decision_id.trim().is_empty(),
         "decision_id must not be empty"
@@ -439,39 +644,49 @@ pub fn append_outcome(path: &Path, record: &OutcomeRecord) -> Result<()> {
         "outcome record cost_source must be 'billed'"
     );
     record.billed.validate()?;
-    crate::no_links(path)?;
-    let mut file = match OpenOptions::new().read(true).append(true).open(path) {
-        Ok(file) => file,
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
-            bail!(
-                "unknown decision_id `{}`; no matching decision in routing log",
-                record.decision_id
-            )
-        }
-        Err(err) => return Err(err.into()),
-    };
-    file.lock()?;
-    if !decision_exists_locked(&mut file, &record.decision_id)? {
+    if !any_generation_exists(path)? {
         bail!(
             "unknown decision_id `{}`; no matching decision in routing log",
             record.decision_id
         );
     }
-    crate::state::append_record_locked(&mut file, record)
+    let lock = lock_log(path, LockMode::Exclusive)?;
+    if !decision_exists_locked(path, &record.decision_id)? {
+        bail!(
+            "unknown decision_id `{}`; no matching decision in routing log",
+            record.decision_id
+        );
+    }
+    append_rotating(path, record, max_bytes, &lock)
 }
 
-/// Read `routing.jsonl` and join each [`DecisionRecord`] with its linked [`OutcomeRecord`]s.
+/// Read the routing log, backup first, and join each [`DecisionRecord`] with its linked [`OutcomeRecord`]s.
 pub fn read_linked_outcomes(path: &Path) -> Result<Vec<(DecisionRecord, Vec<OutcomeRecord>)>> {
-    crate::no_links(path)?;
-    if !path.exists() {
+    if !any_generation_exists(path)? {
         return Ok(Vec::new());
     }
-    let file = File::open(path)?;
-    file.lock_shared()?;
-    const MAX_LINE_BYTES: usize = 4 * 1024 * 1024;
-    let mut reader = BufReader::new(file);
+    let _lock = lock_log(path, LockMode::Shared)?;
     let mut decisions: Vec<DecisionRecord> = Vec::new();
     let mut outcomes: HashMap<String, Vec<OutcomeRecord>> = HashMap::new();
+    for generation in [backup_path(path), path.to_path_buf()] {
+        if let Some(file) = open_generation(&generation)? {
+            read_generation(file, &mut decisions, &mut outcomes)?;
+        }
+    }
+    let mut joined = Vec::with_capacity(decisions.len());
+    for d in decisions {
+        let matched = outcomes.get(&d.decision_id).cloned().unwrap_or_default();
+        joined.push((d, matched));
+    }
+    Ok(joined)
+}
+
+fn read_generation(
+    file: File,
+    decisions: &mut Vec<DecisionRecord>,
+    outcomes: &mut HashMap<String, Vec<OutcomeRecord>>,
+) -> Result<()> {
+    let mut reader = BufReader::new(file);
     let mut buf = Vec::new();
     loop {
         buf.clear();
@@ -505,12 +720,7 @@ pub fn read_linked_outcomes(path: &Path) -> Result<Vec<(DecisionRecord, Vec<Outc
             _ => {}
         }
     }
-    let mut joined = Vec::with_capacity(decisions.len());
-    for d in decisions {
-        let matched = outcomes.get(&d.decision_id).cloned().unwrap_or_default();
-        joined.push((d, matched));
-    }
-    Ok(joined)
+    Ok(())
 }
 
 #[cfg(test)]
@@ -987,6 +1197,7 @@ mod tests {
         let missing = path.with_file_name("missing.jsonl");
         assert!(append_outcome(&missing, &retry_outcome).is_err());
         assert!(!missing.exists());
+        assert!(!lock_path(&missing).exists());
 
         append_outcome(&path, &retry_outcome).unwrap();
         append_outcome(&path, &resolved_outcome).unwrap();
@@ -1088,17 +1299,436 @@ mod tests {
 
     #[test]
     fn decision_lookup_skips_parse_for_lines_without_the_id() {
-        assert!(contains_bytes(b"abc", b""));
-        assert!(contains_bytes(b"xxabcxx", b"abc"));
-        assert!(contains_bytes(b"aabc", b"abc"));
-        assert!(!contains_bytes(b"ab", b"abc"));
-        assert!(!contains_bytes(b"", b"a"));
         let line = br#"{"kind":"decision","decision_id":"d-abc12"}"#;
-        assert!(matches_lookup(line, "d-abc12"));
-        assert!(!matches_lookup(line, "d-abc1"));
-        assert!(!matches_lookup(line, "d-zzz"));
+        assert!(Lookup::new("d-abc12").finder.is_some());
+        assert!(Lookup::new("d-abc12").matches(line));
+        assert!(!Lookup::new("d-abc1").matches(line));
+        assert!(!Lookup::new("d-zzz").matches(line));
         // an id with characters JSON may escape is never pre-filtered
         let escaped = br#"{"kind":"decision","decision_id":"a\"b"}"#;
-        assert!(matches_lookup(escaped, "a\"b"));
+        assert!(Lookup::new("a\"b").finder.is_none() && Lookup::new("").finder.is_none());
+        assert!(Lookup::new("a\"b").matches(escaped));
+    }
+
+    fn legacy_exists<R: Read + Seek>(src: &mut R, decision_id: &str) -> Result<bool> {
+        let mut pos = src.seek(SeekFrom::End(0))?;
+        let mut reversed_line = Vec::new();
+        let mut oversized = false;
+        let mut window = [0_u8; 8192];
+        while pos > 0 {
+            let start = pos.saturating_sub(window.len() as u64);
+            let len = (pos - start) as usize;
+            src.seek(SeekFrom::Start(start))?;
+            src.read_exact(&mut window[..len])?;
+            for &byte in window[..len].iter().rev() {
+                if byte == b'\n' {
+                    if !oversized {
+                        reversed_line.reverse();
+                        if legacy_matches(&reversed_line, decision_id) {
+                            return Ok(true);
+                        }
+                    }
+                    reversed_line.clear();
+                    oversized = false;
+                } else if !oversized {
+                    if reversed_line.len() >= MAX_LINE_BYTES {
+                        oversized = true;
+                        reversed_line.clear();
+                    } else {
+                        reversed_line.push(byte);
+                    }
+                }
+            }
+            pos = start;
+        }
+        if oversized {
+            return Ok(false);
+        }
+        reversed_line.reverse();
+        Ok(legacy_matches(&reversed_line, decision_id))
+    }
+
+    fn legacy_matches(line: &[u8], decision_id: &str) -> bool {
+        if !decision_id.is_empty()
+            && decision_id
+                .bytes()
+                .all(|b| b.is_ascii_graphic() && b != b'"' && b != b'\\')
+            && !legacy_contains(line, decision_id.as_bytes())
+        {
+            return false;
+        }
+        let Ok(line) = std::str::from_utf8(line) else {
+            return false;
+        };
+        serde_json::from_str::<DecisionLookup<'_>>(line)
+            .ok()
+            .is_some_and(|v| v.kind == "decision" && v.decision_id == decision_id)
+    }
+
+    fn legacy_contains(haystack: &[u8], needle: &[u8]) -> bool {
+        let Some(&first) = needle.first() else {
+            return true;
+        };
+        let mut rest = haystack;
+        while let Some(at) = rest.iter().position(|&b| b == first) {
+            rest = &rest[at..];
+            if rest.starts_with(needle) {
+                return true;
+            }
+            rest = &rest[1..];
+        }
+        false
+    }
+
+    fn dec_line(id: &str) -> String {
+        format!(r#"{{"kind":"decision","decision_id":"{id}"}}"#)
+    }
+
+    /// A decision line of exactly `n` bytes.
+    fn padded(id: &str, n: usize) -> String {
+        let empty = format!(r#"{{"kind":"decision","decision_id":"{id}","p":""}}"#);
+        format!(
+            r#"{{"kind":"decision","decision_id":"{id}","p":"{}"}}"#,
+            "a".repeat(n - empty.len())
+        )
+    }
+
+    /// Scan at every chunk size and assert each run agrees with a plain split on `\n`, and the
+    /// production sizes agree with the scan this replaced. Returns the answer.
+    fn scan_all(bytes: &[u8], id: &str, max_line: usize) -> bool {
+        use std::io::Cursor;
+        let lookup = Lookup::new(id);
+        let want = bytes
+            .split(|&b| b == b'\n')
+            .any(|l| l.len() <= max_line && lookup.matches(l));
+        for chunk in (1..=bytes.len() + 2).chain([4096, SCAN_CHUNK_BYTES]) {
+            let got = scan_for_decision(&mut Cursor::new(bytes), &lookup, chunk, max_line).unwrap();
+            assert_eq!(got, want, "chunk {chunk}, id {id:?}");
+        }
+        assert_eq!(
+            scan_for_decision(
+                &mut Cursor::new(bytes),
+                &lookup,
+                SCAN_CHUNK_BYTES,
+                MAX_LINE_BYTES
+            )
+            .unwrap(),
+            legacy_exists(&mut Cursor::new(bytes), id).unwrap(),
+            "legacy, id {id:?}"
+        );
+        want
+    }
+
+    fn decision(id: &str) -> DecisionRecord {
+        DecisionRecord {
+            kind: "decision".into(),
+            decision_id: id.into(),
+            ts_ms: 1,
+            session: None,
+            client: None,
+            task_sha256: "00".into(),
+            task_len: 1,
+            provider: None,
+            provider_source: None,
+            tier: Tier::Executor,
+            floor: false,
+            advisory: false,
+            chosen_model: None,
+            used_model: None,
+            seat: None,
+            reason: "test".into(),
+            shadow: false,
+        }
+    }
+
+    fn outcome(id: &str) -> OutcomeRecord {
+        OutcomeRecord {
+            kind: "outcome".into(),
+            decision_id: id.into(),
+            ts_ms: 1_700_000_001_000,
+            model_used: Some("claude-haiku-4-5".into()),
+            task_class: Some("mechanical".into()),
+            turns: 1,
+            retries: 0,
+            escalations: 0,
+            escalated_to: None,
+            billed: BilledCost::default(),
+            cost_source: "billed".into(),
+            resolved: true,
+            signal: ResolvedSignal::TestsGreen,
+            confidence: Confidence::High,
+            low_confidence: false,
+        }
+    }
+
+    #[test]
+    fn routing_lookup_unknown_id() {
+        let log = format!("{}\n{}\n", dec_line("d-a"), dec_line("d-b"));
+        assert!(!scan_all(log.as_bytes(), "d-zzz", MAX_LINE_BYTES));
+        assert!(!scan_all(log.as_bytes(), "d-", MAX_LINE_BYTES));
+        assert!(scan_all(log.as_bytes(), "d-a", MAX_LINE_BYTES));
+        assert!(scan_all(log.as_bytes(), "d-b", MAX_LINE_BYTES));
+        assert!(!scan_all(b"", "d-a", MAX_LINE_BYTES));
+        assert!(!scan_all(b"\n\n\n", "d-a", MAX_LINE_BYTES));
+    }
+
+    #[test]
+    fn routing_lookup_outcome_only_id() {
+        let log = format!(
+            "{}\n{{\"kind\":\"outcome\",\"decision_id\":\"only-out\"}}\n{{\"kind\":\"decision\",\"decision_id\":\"d-b\",\"session\":\"only-out\"}}\n",
+            dec_line("d-a")
+        );
+        assert!(!scan_all(log.as_bytes(), "only-out", MAX_LINE_BYTES));
+        assert!(scan_all(log.as_bytes(), "d-b", MAX_LINE_BYTES));
+    }
+
+    #[test]
+    fn routing_lookup_malformed_lines() {
+        let log = format!(
+            "{}\n{{\"kind\":\"decision\",\"decision_id\":\"cut\"\n{}\nnot json\n{{\"kind\":\"decision\",\"decision_id\":\"torn\",\"ts",
+            dec_line("d-a"),
+            dec_line("d-b")
+        );
+        assert!(!scan_all(log.as_bytes(), "cut", MAX_LINE_BYTES));
+        assert!(!scan_all(log.as_bytes(), "torn", MAX_LINE_BYTES));
+        assert!(scan_all(log.as_bytes(), "d-a", MAX_LINE_BYTES));
+        assert!(scan_all(log.as_bytes(), "d-b", MAX_LINE_BYTES));
+    }
+
+    #[test]
+    fn routing_lookup_missing_trailing_newline() {
+        let log = format!("\n\n{}\r\n\n{}", dec_line("d-a"), dec_line("last"));
+        assert!(scan_all(log.as_bytes(), "d-a", MAX_LINE_BYTES));
+        assert!(scan_all(log.as_bytes(), "last", MAX_LINE_BYTES));
+        let solo = dec_line("solo");
+        assert!(scan_all(solo.as_bytes(), "solo", MAX_LINE_BYTES));
+    }
+
+    #[test]
+    fn routing_lookup_oversized_lines() {
+        let log1 = format!(
+            "{}\n{}\n{}\n{}\n",
+            dec_line("before"),
+            padded("big", 65),
+            padded("fits", 64),
+            dec_line("after")
+        );
+        assert!(!scan_all(log1.as_bytes(), "big", 64));
+        assert!(scan_all(log1.as_bytes(), "fits", 64));
+        assert!(scan_all(log1.as_bytes(), "before", 64));
+        assert!(scan_all(log1.as_bytes(), "after", 64));
+
+        let log2 = format!(
+            "{}\n{}\n{}",
+            padded("big", 200),
+            dec_line("mid"),
+            padded("big", 65)
+        );
+        assert!(!scan_all(log2.as_bytes(), "big", 64));
+        assert!(scan_all(log2.as_bytes(), "mid", 64));
+    }
+
+    #[test]
+    fn routing_lookup_non_utf8() {
+        let mut log = Vec::new();
+        log.extend_from_slice(dec_line("d-a").as_bytes());
+        log.push(b'\n');
+        log.extend_from_slice(b"\xff\xfe\x80\n");
+        log.extend_from_slice(br#"{"kind":"decision","decision_id":"bad8","p":""#);
+        log.push(0xff);
+        log.extend_from_slice(b"\"}\n");
+        log.extend_from_slice(r#"{"kind":"decision","decision_id":"ok8","p":"é"}"#.as_bytes());
+        log.push(b'\n');
+        assert!(!scan_all(&log, "bad8", MAX_LINE_BYTES));
+        assert!(scan_all(&log, "ok8", MAX_LINE_BYTES));
+        assert!(scan_all(&log, "d-a", MAX_LINE_BYTES));
+    }
+
+    #[test]
+    fn routing_lookup_line_and_id_straddle_the_chunk_boundary() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("routing.jsonl");
+        let target = dec_line("straddle");
+        // The window boundary falls 5 bytes before the end of the target line: inside the id.
+        let tail = "x\n".repeat((SCAN_CHUNK_BYTES - 6) / 2);
+        assert!(tail.len() < SCAN_CHUNK_BYTES && tail.len() + 6 == SCAN_CHUNK_BYTES);
+        let log = format!("{}{target}\n{tail}", "y\n".repeat(40_000));
+        std::fs::write(&path, log).unwrap();
+        assert!(decision_exists(&path, "straddle").unwrap());
+        assert!(!decision_exists(&path, "missing").unwrap());
+    }
+
+    #[test]
+    fn routing_log_rotates_at_the_cap_and_keeps_one_backup() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("routing.jsonl");
+        let rec_len = serde_json::to_vec(&decision("d-000")).unwrap().len() as u64 + 1;
+        let cap = 3 * rec_len;
+
+        for i in 0..3 {
+            append_decision_capped(&path, &decision(&format!("d-{i:03}")), cap).unwrap();
+        }
+        assert_eq!(std::fs::metadata(&path).unwrap().len(), cap);
+        assert!(!backup_path(&path).exists());
+
+        append_decision_capped(&path, &decision("d-003"), cap).unwrap();
+        let backup = backup_path(&path);
+        assert_eq!(backup, dir.path().join("routing.jsonl.1"));
+        assert_eq!(std::fs::metadata(&backup).unwrap().len(), cap);
+        assert_eq!(std::fs::metadata(&path).unwrap().len(), rec_len);
+
+        assert!(decision_exists(&path, "d-000").unwrap());
+        append_outcome_capped(&path, &outcome("d-000"), cap).unwrap();
+        assert!(append_outcome_capped(&path, &outcome("nope"), cap).is_err());
+
+        let linked = read_linked_outcomes(&path).unwrap();
+        let ids: Vec<&str> = linked.iter().map(|(d, _)| d.decision_id.as_str()).collect();
+        assert_eq!(ids, vec!["d-000", "d-001", "d-002", "d-003"]);
+        assert_eq!(linked[0].1, vec![outcome("d-000")]);
+
+        let mut i = 4_u32;
+        while decision_exists(&path, "d-000").unwrap() {
+            assert!(i < 16, "d-000 should be evicted by the second rotation");
+            append_decision_capped(&path, &decision(&format!("d-{i:03}")), cap).unwrap();
+            i += 1;
+        }
+
+        assert!(append_outcome_capped(&path, &outcome("d-000"), cap).is_err());
+        assert!(decision_exists(&path, "d-003").unwrap());
+        let total =
+            std::fs::metadata(&path).unwrap().len() + std::fs::metadata(&backup).unwrap().len();
+        assert!(total <= 2 * (cap + rec_len));
+        let linked = read_linked_outcomes(&path).unwrap();
+        assert!(linked.iter().all(|(d, _)| d.decision_id != "d-000"));
+        let mut names: Vec<String> = std::fs::read_dir(dir.path())
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        names.sort();
+        assert_eq!(
+            names,
+            vec!["routing.jsonl", "routing.jsonl.1", "routing.jsonl.lock"]
+        );
+    }
+
+    #[test]
+    fn routing_outcome_rotates_a_full_log_after_finding_its_decision() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("routing.jsonl");
+        let rec_len = serde_json::to_vec(&decision("d-000")).unwrap().len() as u64 + 1;
+        let cap = 3 * rec_len;
+        for i in 0..3 {
+            append_decision_capped(&path, &decision(&format!("d-{i:03}")), cap).unwrap();
+        }
+        append_outcome_capped(&path, &outcome("d-002"), cap).unwrap();
+        let live = std::fs::read_to_string(&path).unwrap();
+        assert_eq!(live.lines().count(), 1);
+        let linked = read_linked_outcomes(&path).unwrap();
+        assert_eq!(linked[2].1, vec![outcome("d-002")]);
+    }
+
+    #[test]
+    fn routing_rotation_tolerates_open_reader_handles() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("routing.jsonl");
+        let rec_len = serde_json::to_vec(&decision("d-000")).unwrap().len() as u64 + 1;
+        let cap = 3 * rec_len;
+        for i in 0..3 {
+            append_decision_capped(&path, &decision(&format!("d-{i:03}")), cap).unwrap();
+        }
+        let _reader_live = File::open(&path).unwrap();
+        append_decision_capped(&path, &decision("d-003"), cap).unwrap();
+        let backup = backup_path(&path);
+        assert!(backup.exists());
+
+        for i in 4..7 {
+            append_decision_capped(&path, &decision(&format!("d-{i:03}")), cap).unwrap();
+        }
+        let _reader_backup = File::open(&backup).unwrap();
+        append_decision_capped(&path, &decision("d-late"), cap).unwrap();
+        assert!(decision_exists(&path, "d-late").unwrap());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn routing_rotation_refuses_a_linked_backup() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("routing.jsonl");
+        let rec_len = serde_json::to_vec(&decision("d-000")).unwrap().len() as u64 + 1;
+        let cap = 3 * rec_len;
+        for i in 0..3 {
+            append_decision_capped(&path, &decision(&format!("d-{i:03}")), cap).unwrap();
+        }
+        let target = dir.path().join("victim");
+        std::fs::write(&target, "keep").unwrap();
+        std::os::unix::fs::symlink(&target, backup_path(&path)).unwrap();
+
+        assert!(append_decision_capped(&path, &decision("d-003"), cap).is_err());
+        assert_eq!(std::fs::read_to_string(&target).unwrap(), "keep");
+        assert!(decision_exists(&path, "d-000").is_err());
+        assert!(read_linked_outcomes(&path).is_err());
+    }
+
+    #[test]
+    fn routing_lookup_on_a_missing_log_creates_nothing() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("absent.jsonl");
+        assert!(!decision_exists(&path, "d-000").unwrap());
+        assert!(read_linked_outcomes(&path).unwrap().is_empty());
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 0);
+    }
+
+    #[test]
+    fn routing_lookup_bench_100mb_unknown_id() {
+        if std::env::var_os("FOOTNOTE_ROUTING_BENCH").is_none() {
+            return;
+        }
+        use std::io::Write;
+        use std::time::{Duration, Instant};
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("routing.jsonl");
+        {
+            let mut f = std::io::BufWriter::new(File::create(&path).unwrap());
+            let mut line = serde_json::to_vec(&decision("d-0000000000000000")).unwrap();
+            line.push(b'\n');
+            let target_bytes = 100 * 1024 * 1024;
+            let mut written = 0usize;
+            while written < target_bytes {
+                f.write_all(&line).unwrap();
+                written += line.len();
+            }
+            f.flush().unwrap();
+        }
+
+        let mut file = File::open(&path).unwrap();
+        let mut best_old = Duration::MAX;
+        for _ in 0..3 {
+            let t0 = Instant::now();
+            assert!(!legacy_exists(&mut file, "unknown-decision-id").unwrap());
+            best_old = best_old.min(t0.elapsed());
+        }
+
+        let lookup = Lookup::new("unknown-decision-id");
+        let mut best_new = Duration::MAX;
+        for _ in 0..3 {
+            let t0 = Instant::now();
+            assert!(
+                !scan_for_decision(&mut file, &lookup, SCAN_CHUNK_BYTES, MAX_LINE_BYTES).unwrap()
+            );
+            best_new = best_new.min(t0.elapsed());
+        }
+
+        let speedup = best_old.as_secs_f64() / best_new.as_secs_f64();
+        println!(
+            "100 MB unknown-id lookup: legacy={:.2}ms new={:.2}ms speedup={:.1}x",
+            best_old.as_secs_f64() * 1000.0,
+            best_new.as_secs_f64() * 1000.0,
+            speedup
+        );
+        assert!(
+            speedup >= 5.0,
+            "expected >= 5x speedup, got {speedup:.2}x (legacy={best_old:?}, new={best_new:?})"
+        );
     }
 }
