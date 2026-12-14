@@ -685,12 +685,148 @@ fn unix(ts: &str) -> Option<i64> {
 /// Bumped when FileState gains what old indexes lack, so every file is read again once.
 const FORMAT: u32 = 4; // 4: session metadata for by_activity classification
 
+/// Layout version of `state/usage/index.json`. 0/absent is the legacy monolithic `Index`; 2 is the small manifest
+/// pointing to per-transcript shards under `state/usage/files/<sha256>.json`.
+const LAYOUT: u32 = 2;
+
+/// Longest `--days` window the CLI accepts (`cli.rs`: `1..=365`).
+const MAX_DAYS: u64 = 365;
+/// Extra days kept beyond `MAX_DAYS` (or a larger programmatic `days`) so transcripts near the boundary are never
+/// evicted while still reachable.
+const RETENTION_SLACK_DAYS: u64 = 35;
+/// Documented retention horizon (400 days): transcripts whose file mtime is older than this are evicted from the
+/// manifest and their shard files deleted, keeping index disk size bounded.
+const RETENTION_DAYS: u64 = MAX_DAYS + RETENTION_SLACK_DAYS;
+
 #[derive(Default, Serialize, Deserialize)]
 struct Index {
     prices: String,
     #[serde(default)]
     format: u32,
     files: BTreeMap<String, FileState>,
+}
+
+/// Small manifest stored at `state/usage/index.json` (layout 2). Holds only paths, stamps, newest row date, and
+/// rate-limit snapshots; per-transcript `FileState` (rows, `recent` dedup keys, session metadata) lives in
+/// `state/usage/files/<sha256>.json`. Never stores prompt, reply, or tool text.
+#[derive(Default, Serialize, Deserialize)]
+struct Manifest {
+    #[serde(default)]
+    layout: u32,
+    #[serde(default)]
+    prices: String,
+    #[serde(default)]
+    format: u32,
+    #[serde(default)]
+    entries: BTreeMap<String, Entry>,
+}
+
+#[derive(Clone, Default, PartialEq, Serialize, Deserialize)]
+struct Entry {
+    offset: u64,
+    #[serde(default)]
+    mtime_secs: Option<i64>,
+    #[serde(default)]
+    mtime_ns: Option<u32>,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    newest_date: String,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    limits: BTreeMap<String, Limit>,
+}
+
+impl Entry {
+    fn of(st: &FileState) -> Self {
+        let newest_date = st
+            .rows
+            .keys()
+            .filter_map(|k| k.split('|').next())
+            .max()
+            .unwrap_or("")
+            .to_string();
+        Self {
+            offset: st.offset,
+            mtime_secs: st.mtime_secs,
+            mtime_ns: st.mtime_ns,
+            newest_date,
+            limits: st.limits.clone(),
+        }
+    }
+}
+
+#[derive(Deserialize)]
+struct Shard {
+    key: String,
+    prices: String,
+    format: u32,
+    state: FileState,
+}
+
+#[derive(Serialize)]
+struct ShardRef<'a> {
+    key: &'a str,
+    prices: &'a str,
+    format: u32,
+    state: &'a FileState,
+}
+
+fn shard_filename(key: &str) -> String {
+    format!("{}.json", footnote_core::hash(key.as_bytes()))
+}
+
+fn shard_path(files_dir: &Path, key: &str) -> PathBuf {
+    files_dir.join(shard_filename(key))
+}
+
+fn is_shard_filename(name: &str) -> bool {
+    let Some(stem) = name.strip_suffix(".json") else {
+        return false;
+    };
+    stem.len() == 64 && stem.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+}
+
+/// Read a per-transcript shard, refusing symlinks (`no_links` propagates `Err`). Missing, unreadable, corrupt, or
+/// mismatched (`key`/`prices`/`format`) shards return `Ok(None)` so the caller re-reads only that transcript.
+fn read_shard(
+    path: &Path,
+    expected_key: &str,
+    price_version: &str,
+) -> Result<Option<(FileState, Vec<u8>)>> {
+    footnote_core::no_links(path)?;
+    let bytes = match std::fs::read(path) {
+        Ok(b) => b,
+        Err(_) => return Ok(None),
+    };
+    let Ok(shard) = serde_json::from_slice::<Shard>(&bytes) else {
+        return Ok(None);
+    };
+    if shard.key != expected_key || shard.prices != price_version || shard.format != FORMAT {
+        return Ok(None);
+    }
+    Ok(Some((shard.state, bytes)))
+}
+
+/// Best-effort sweep of orphan `[0-9a-f]{64}.json` regular files in `files_dir` that are not in `live_names`.
+/// Uses `DirEntry::file_type()` so symlinks are never followed, and leaves non-shard names (such as concurrent
+/// temp files) untouched.
+fn sweep_orphan_shards(files_dir: &Path, live_names: &std::collections::HashSet<String>) {
+    let Ok(rd) = std::fs::read_dir(files_dir) else {
+        return;
+    };
+    for entry in rd.flatten() {
+        let Ok(ft) = entry.file_type() else {
+            continue;
+        };
+        if !ft.is_file() {
+            continue;
+        }
+        let name = entry.file_name();
+        let Some(name_str) = name.to_str() else {
+            continue;
+        };
+        if is_shard_filename(name_str) && !live_names.contains(name_str) {
+            let _ = std::fs::remove_file(entry.path());
+        }
+    }
 }
 
 const HEAD: u64 = 4096;
@@ -1696,76 +1832,241 @@ fn usage_with_sources(
         (None, Some(b)) => format!("{PRICES}+bundled:{b}"),
         (None, None) => PRICES.to_string(),
     };
-    let path = state.join("usage").join("index.json");
-    let mut index: Index = std::fs::read(&path)
-        .ok()
-        .and_then(|b| serde_json::from_slice(&b).ok())
-        .unwrap_or_default();
-    let rebuilt = !path.exists() || index.prices != price_version || index.format != FORMAT;
-    if index.prices != price_version || index.format != FORMAT {
-        index = Index {
-            prices: price_version,
-            format: FORMAT,
-            ..Default::default()
-        };
+    let usage_dir = state.join("usage");
+    let path = usage_dir.join("index.json");
+    let files_dir = usage_dir.join("files");
+    footnote_core::no_links(&path)?;
+    footnote_core::no_links(&files_dir)?;
+
+    let first = (time::OffsetDateTime::now_utc().date()
+        - time::Duration::days(i64::from(days) - 1))
+    .to_string();
+    let retention_days = RETENTION_DAYS.max(u64::from(days).saturating_add(RETENTION_SLACK_DAYS));
+    let cutoff = std::time::SystemTime::now()
+        .checked_sub(std::time::Duration::from_secs(
+            retention_days.saturating_mul(86_400),
+        ))
+        .unwrap_or(std::time::UNIX_EPOCH);
+
+    let mut manifest = Manifest {
+        layout: LAYOUT,
+        prices: price_version.clone(),
+        format: FORMAT,
+        entries: BTreeMap::new(),
+    };
+    let mut legacy_files: BTreeMap<String, FileState> = BTreeMap::new();
+    let mut rebuilt = true;
+    if let Ok(raw) = std::fs::read(&path)
+        && let Ok(parsed) = serde_json::from_slice::<Manifest>(&raw)
+        && parsed.prices == price_version
+        && parsed.format == FORMAT
+    {
+        if parsed.layout == LAYOUT {
+            manifest = parsed;
+            rebuilt = false;
+        } else if parsed.layout == 0
+            && let Ok(legacy) = serde_json::from_slice::<Index>(&raw)
+        {
+            legacy_files = legacy.files;
+            rebuilt = true;
+        }
     }
 
+    if rebuilt {
+        footnote_core::state::ensure_private_dir(&files_dir)?;
+    }
+
+    struct WorkItem {
+        key: String,
+        agent: &'static str,
+        file: PathBuf,
+        parse: Parse,
+        existing: Option<Entry>,
+        legacy: Option<FileState>,
+    }
+
+    let mut prev_entries = std::mem::take(&mut manifest.entries);
     let mut seen_keys = std::collections::BTreeSet::new();
-    let mut work: Vec<(String, &'static str, PathBuf, Parse, Option<FileState>)> = Vec::new();
+    let mut work: Vec<WorkItem> = Vec::new();
     for &(agent, ref dir, parse) in source_list {
         for file in sessions(agent, dir) {
             let key = file.to_string_lossy().into_owned();
             if seen_keys.insert(key.clone()) {
-                let existing = index.files.remove(&key);
-                work.push((key, agent, file, parse, existing));
+                let existing = prev_entries.remove(&key);
+                let legacy = legacy_files.remove(&key);
+                work.push(WorkItem {
+                    key,
+                    agent,
+                    file,
+                    parse,
+                    existing,
+                    legacy,
+                });
             }
         }
     }
-    // Any entry left in `index.files` was removed on disk.
-    let mut removed = index.files.len();
-    index.files.clear();
+    // Any entry left in `prev_entries` was removed on disk.
+    let mut remove_keys: Vec<String> = prev_entries.into_keys().collect();
+    let mut dropped = remove_keys.len();
+    let mut entries_changed = dropped > 0;
 
-    let (mut files, mut new_bytes, mut any_state_changed) = (0usize, 0u64, false);
+    enum WorkerOutcome {
+        Kept {
+            key: String,
+            entry: Entry,
+        },
+        Read {
+            key: String,
+            entry: Entry,
+            state: Box<FileState>,
+            bytes: u64,
+            shard_written: bool,
+            entry_changed: bool,
+        },
+        Aged {
+            key: String,
+            had_entry: bool,
+        },
+        Failed {
+            key: String,
+            had_entry: bool,
+        },
+        Fatal(anyhow::Error),
+    }
+
+    let (mut files, mut new_bytes, mut shards_written) = (0usize, 0u64, 0usize);
+    let mut loaded_states: BTreeMap<String, FileState> = BTreeMap::new();
     {
-        type Done = std::result::Result<(String, FileState, u64, bool), bool>;
-        let outcomes: Vec<Done> = par_map(work, |(key, agent, file, parse, existing)| {
-            let is_new = existing.is_none();
-            let mut st = existing.unwrap_or_default();
-            match read_file_delta(&file, agent, parse, &mut st) {
-                Ok((bytes, changed)) => Ok((key, st, bytes, changed || is_new)),
-                Err(_) => Err(!is_new),
+        let outcomes: Vec<WorkerOutcome> = par_map(work, |item| {
+            let WorkItem {
+                key,
+                agent,
+                file,
+                parse,
+                existing,
+                legacy,
+            } = item;
+            let had_entry = existing.is_some() || legacy.is_some();
+            let Ok(meta) = std::fs::metadata(&file) else {
+                return WorkerOutcome::Failed { key, had_entry };
+            };
+            if meta.modified().ok().is_some_and(|t| t < cutoff) {
+                return WorkerOutcome::Aged { key, had_entry };
+            }
+            let len = meta.len();
+            let mtime = file_mtime(&meta);
+            if legacy.is_none()
+                && let Some(e) = &existing
+                && len == e.offset
+                && mtime.is_some()
+                && mtime == e.mtime_secs.zip(e.mtime_ns)
+                && e.newest_date.as_str() < first.as_str()
+            {
+                return WorkerOutcome::Kept {
+                    key,
+                    entry: e.clone(),
+                };
+            }
+            let sp = shard_path(&files_dir, &key);
+            let (mut st, prev_bytes) = if let Some(leg) = legacy {
+                (leg, None)
+            } else if existing.is_some() {
+                match read_shard(&sp, &key, &price_version) {
+                    Ok(Some((s, b))) => (s, Some(b)),
+                    Ok(None) => (FileState::default(), None),
+                    Err(e) => return WorkerOutcome::Fatal(e),
+                }
+            } else {
+                (FileState::default(), None)
+            };
+            let (bytes, changed) = match read_file_delta(&file, agent, parse, &mut st) {
+                Ok(r) => r,
+                Err(_) => return WorkerOutcome::Failed { key, had_entry },
+            };
+            let mut shard_written = false;
+            if prev_bytes.is_none() || changed {
+                let shard_ref = ShardRef {
+                    key: &key,
+                    prices: &price_version,
+                    format: FORMAT,
+                    state: &st,
+                };
+                let serialized = match serde_json::to_vec(&shard_ref) {
+                    Ok(v) => v,
+                    Err(e) => return WorkerOutcome::Fatal(e.into()),
+                };
+                if prev_bytes.as_deref() != Some(serialized.as_slice()) {
+                    if let Err(e) = crate::atomic::write_bytes_atomic(&sp, &serialized) {
+                        return WorkerOutcome::Fatal(e);
+                    }
+                    shard_written = true;
+                }
+            }
+            let entry = Entry::of(&st);
+            let entry_changed = existing.as_ref() != Some(&entry);
+            WorkerOutcome::Read {
+                key,
+                entry,
+                state: Box::new(st),
+                bytes,
+                shard_written,
+                entry_changed,
             }
         });
         for outcome in outcomes {
             match outcome {
-                Ok((key, st, bytes, changed)) => {
-                    new_bytes += bytes;
-                    any_state_changed |= changed;
+                WorkerOutcome::Kept { key, entry } => {
                     files += 1;
-                    index.files.insert(key, st);
+                    manifest.entries.insert(key, entry);
                 }
-                Err(had_prior) => {
-                    // unreadable now (locked, permissions): drop from live set
-                    if had_prior {
-                        removed += 1;
+                WorkerOutcome::Read {
+                    key,
+                    entry,
+                    state: st,
+                    bytes,
+                    shard_written,
+                    entry_changed,
+                } => {
+                    new_bytes += bytes;
+                    if shard_written {
+                        shards_written += 1;
+                    }
+                    entries_changed |= entry_changed;
+                    files += 1;
+                    manifest.entries.insert(key.clone(), entry);
+                    loaded_states.insert(key, *st);
+                }
+                WorkerOutcome::Aged { key, had_entry }
+                | WorkerOutcome::Failed { key, had_entry } => {
+                    if had_entry {
+                        dropped += 1;
+                        entries_changed = true;
+                        remove_keys.push(key);
                     }
                 }
+                WorkerOutcome::Fatal(err) => return Err(err),
             }
         }
     }
 
-    let dirty = rebuilt || new_bytes > 0 || any_state_changed || removed > 0;
-    if dirty {
-        crate::atomic::write_bytes_atomic(&path, &serde_json::to_vec(&index)?)?;
+    let manifest_dirty = rebuilt || entries_changed;
+    if manifest_dirty {
+        crate::atomic::write_bytes_atomic(&path, &serde_json::to_vec(&manifest)?)?;
     }
+    for key in &remove_keys {
+        let _ = std::fs::remove_file(shard_path(&files_dir, key));
+    }
+    if rebuilt || dropped > 0 {
+        let live_names: std::collections::HashSet<String> =
+            manifest.entries.keys().map(|k| shard_filename(k)).collect();
+        sweep_orphan_shards(&files_dir, &live_names);
+    }
+    let dirty = manifest_dirty || shards_written > 0 || dropped > 0;
 
     let rules = load_activity_rules(state);
-    let first = (time::OffsetDateTime::now_utc().date()
-        - time::Duration::days(i64::from(days) - 1))
-    .to_string();
     let mut rows: BTreeMap<(String, String, String), Tokens> = BTreeMap::new();
     let mut by_activity: HashMap<String, Tokens> = HashMap::new();
-    for st in index.files.values() {
+    for st in loaded_states.values() {
         let activity = rules.classify(&st.meta);
         for (k, t) in &st.rows {
             let mut p = k.splitn(3, '|');
@@ -1843,7 +2144,10 @@ fn usage_with_sources(
         "by_model": list(&by[2], "model"),
         "by_activity": list(&by_activity, "activity"),
         "unpriced_models": unpriced,
-        "limits": limits(&index, time::OffsetDateTime::now_utc().unix_timestamp()),
+        "limits": current_limits(
+            manifest.entries.values().flat_map(|e| &e.limits),
+            time::OffsetDateTime::now_utc().unix_timestamp(),
+        ),
         "measured_savings": measured_savings_in(state, &first),
         "read": {"files": files, "new_bytes": new_bytes, "ms": started.elapsed().as_millis()},
     });
@@ -1856,10 +2160,13 @@ fn usage_with_sources(
 
 /// The newest limit per agent and window across all files, for windows that have not reset yet (a past reset means the
 /// share used is no longer known). Read from local session files only; no account endpoint is called.
-fn limits(index: &Index, now: i64) -> Value {
+fn current_limits<'a>(
+    entries: impl IntoIterator<Item = (&'a String, &'a Limit)>,
+    now: i64,
+) -> Value {
     let mut newest: BTreeMap<&str, Limit> = BTreeMap::new();
-    for (k, l) in index.files.values().flat_map(|st| &st.limits) {
-        let e = newest.entry(k).or_insert(*l);
+    for (k, l) in entries {
+        let e = newest.entry(k.as_str()).or_insert(*l);
         if l.seen >= e.seen {
             *e = *l;
         }
@@ -1875,6 +2182,11 @@ fn limits(index: &Index, now: i64) -> Value {
         .collect();
     json!({"current": current,
            "note": "from the agents' session files only: Codex writes the share used on every turn; Claude Code writes a limit only when one is hit (100 %), so it shows here only until that limit resets; times in Unix seconds"})
+}
+
+#[cfg(test)]
+fn limits(index: &Index, now: i64) -> Value {
+    current_limits(index.files.values().flat_map(|st| &st.limits), now)
 }
 
 fn measured_savings_in(state: &Path, first: &str) -> Value {
@@ -4583,5 +4895,794 @@ mod tests {
                 },
             ]
         );
+    }
+
+    fn usage_snapshot(state: &Path) -> BTreeMap<String, (u64, std::time::SystemTime, Vec<u8>)> {
+        let root = state.join("usage");
+        let mut out = BTreeMap::new();
+        if !root.exists() {
+            return out;
+        }
+        for entry in walkdir::WalkDir::new(&root)
+            .into_iter()
+            .filter_map(Result::ok)
+        {
+            if !entry.file_type().is_file() {
+                continue;
+            }
+            let Ok(rel) = entry.path().strip_prefix(&root) else {
+                continue;
+            };
+            let rel_key = rel.to_string_lossy().replace('\\', "/");
+            let meta = std::fs::metadata(entry.path()).unwrap();
+            let mtime = meta.modified().unwrap_or(std::time::UNIX_EPOCH);
+            let bytes = std::fs::read(entry.path()).unwrap();
+            out.insert(rel_key, (meta.len(), mtime, bytes));
+        }
+        out
+    }
+
+    fn snapshot_diff(
+        before: &BTreeMap<String, (u64, std::time::SystemTime, Vec<u8>)>,
+        after: &BTreeMap<String, (u64, std::time::SystemTime, Vec<u8>)>,
+    ) -> (Vec<String>, u64) {
+        let mut changed = Vec::new();
+        let mut bytes_written = 0u64;
+        for (k, (len, mtime, bytes)) in after {
+            let is_changed = match before.get(k) {
+                Some((blen, bmtime, bbytes)) => blen != len || bmtime != mtime || bbytes != bytes,
+                None => true,
+            };
+            if is_changed {
+                changed.push(k.clone());
+                bytes_written += *len;
+            }
+        }
+        (changed, bytes_written)
+    }
+
+    #[test]
+    #[ignore = "synthetic 1,000-transcript benchmark; run with FOOTNOTE_RUN_BENCHES=1 in --release"]
+    fn bench_usage_index_growth() {
+        use std::io::Write;
+
+        if std::env::var_os("FOOTNOTE_RUN_BENCHES").is_none_or(|v| v != "1") {
+            return;
+        }
+        if cfg!(debug_assertions) {
+            eprintln!("bench_usage_index_growth: skipped in debug build; run with --release");
+            return;
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let state = dir.path().join("state");
+        let claude_dir = dir.path().join("claude/projects/bench");
+        std::fs::create_dir_all(&claude_dir).unwrap();
+
+        let today = time::OffsetDateTime::now_utc().date();
+        let mut expected_in_window_requests = 0u64;
+        let num_files = 1000usize;
+        let lines_per_file = 260usize;
+
+        for i in 0..num_files {
+            let age = (i % 120) as i64;
+            let date = (today - time::Duration::days(age)).to_string();
+            if age < 7 {
+                expected_in_window_requests += lines_per_file as u64;
+            }
+            let path = claude_dir.join(format!("session-{i:04}.jsonl"));
+            let mut buf = String::with_capacity(lines_per_file * 260);
+            for j in 0..lines_per_file {
+                buf.push_str(&format!(
+                    "{{\"type\":\"assistant\",\"timestamp\":\"{date}T10:00:00.000Z\",\"requestId\":\"req_011C{i:04}X{j:04}abcdef\",\"message\":{{\"id\":\"msg_01{i:04}Y{j:04}abcdef\",\"model\":\"claude-sonnet-5-5\",\"usage\":{{\"input_tokens\":100,\"output_tokens\":20,\"cache_read_input_tokens\":500,\"cache_creation_input_tokens\":50}}}}}}\n"
+                ));
+            }
+            std::fs::write(&path, buf).unwrap();
+        }
+
+        let srcs = vec![("claude-code", claude_dir.clone(), claude_line as Parse)];
+
+        // Cold run
+        let before_cold = usage_snapshot(&state);
+        let t0 = std::time::Instant::now();
+        let (cold_v, cold_wrote) = usage_with_sources(&state, &srcs, 7).unwrap();
+        let cold_ms = t0.elapsed().as_secs_f64() * 1000.0;
+        let after_cold = usage_snapshot(&state);
+        let (cold_files, cold_bytes) = snapshot_diff(&before_cold, &after_cold);
+        assert!(cold_wrote);
+        assert_eq!(cold_v["totals"]["requests"], expected_in_window_requests);
+
+        let is_sharded = state.join("usage/files").is_dir();
+
+        // Warm runs (5x)
+        let mut warm_times = Vec::new();
+        let mut warm_files_max = 0usize;
+        let mut warm_bytes_max = 0u64;
+        for _ in 0..5 {
+            let before = usage_snapshot(&state);
+            let t = std::time::Instant::now();
+            let (v, wrote) = usage_with_sources(&state, &srcs, 7).unwrap();
+            warm_times.push(t.elapsed().as_secs_f64() * 1000.0);
+            let after = usage_snapshot(&state);
+            let (files, bytes) = snapshot_diff(&before, &after);
+            assert!(!wrote);
+            assert_eq!(v["totals"]["requests"], expected_in_window_requests);
+            warm_files_max = warm_files_max.max(files.len());
+            warm_bytes_max = warm_bytes_max.max(bytes);
+        }
+        warm_times.sort_by(|a, b| a.total_cmp(b));
+        let warm_med = warm_times[warm_times.len() / 2];
+
+        // 1-transcript growth runs (5x)
+        let live_path = claude_dir.join("session-0000.jsonl");
+        let today_str = today.to_string();
+        let mut growth_times = Vec::new();
+        let mut growth_files_last = 0usize;
+        let mut growth_bytes_last = 0u64;
+        for step in 0..5 {
+            let extra = format!(
+                "{{\"type\":\"assistant\",\"timestamp\":\"{today_str}T11:00:0{step}.000Z\",\"requestId\":\"req_011CGROW{step:04}abcdef\",\"message\":{{\"id\":\"msg_01GROW{step:04}abcdef\",\"model\":\"claude-sonnet-5-5\",\"usage\":{{\"input_tokens\":100,\"output_tokens\":20,\"cache_read_input_tokens\":500,\"cache_creation_input_tokens\":50}}}}}}\n"
+            );
+            std::fs::OpenOptions::new()
+                .append(true)
+                .open(&live_path)
+                .unwrap()
+                .write_all(extra.as_bytes())
+                .unwrap();
+            expected_in_window_requests += 1;
+
+            let before = usage_snapshot(&state);
+            let t = std::time::Instant::now();
+            let (v, wrote) = usage_with_sources(&state, &srcs, 7).unwrap();
+            growth_times.push(t.elapsed().as_secs_f64() * 1000.0);
+            let after = usage_snapshot(&state);
+            let (files, bytes) = snapshot_diff(&before, &after);
+            assert!(wrote);
+            assert_eq!(v["totals"]["requests"], expected_in_window_requests);
+            growth_files_last = files.len();
+            growth_bytes_last = bytes;
+        }
+        growth_times.sort_by(|a, b| a.total_cmp(b));
+        let growth_med = growth_times[growth_times.len() / 2];
+
+        // Config change run
+        std::fs::write(
+            state.join("usage.json"),
+            r#"{"activity_rules":{"reviewing":{"label":["bench-review"]}}}"#,
+        )
+        .unwrap();
+        let before_cfg = usage_snapshot(&state);
+        let t_cfg = std::time::Instant::now();
+        let (cfg_v, cfg_wrote) = usage_with_sources(&state, &srcs, 7).unwrap();
+        let cfg_ms = t_cfg.elapsed().as_secs_f64() * 1000.0;
+        let after_cfg = usage_snapshot(&state);
+        let (cfg_files, cfg_bytes) = snapshot_diff(&before_cfg, &after_cfg);
+        assert!(!cfg_wrote);
+        assert_eq!(cfg_v["totals"]["requests"], expected_in_window_requests);
+
+        let manifest_bytes = std::fs::metadata(state.join("usage/index.json"))
+            .map(|m| m.len())
+            .unwrap_or(0);
+        println!(
+            "bench_usage_index_growth (sharded={is_sharded}, files={num_files}, lines={lines_per_file}):\n  cold:   {cold_ms:.2} ms, files_written={}, bytes_written={cold_bytes}\n  warm:   median {warm_med:.2} ms, max_files_written={warm_files_max}, max_bytes_written={warm_bytes_max}\n  growth: median {growth_med:.2} ms, files_written={growth_files_last}, bytes_written={growth_bytes_last}\n  config: {cfg_ms:.2} ms, files_written={}, bytes_written={cfg_bytes}\n  index.json size: {manifest_bytes} bytes",
+            cold_files.len(),
+            cfg_files.len()
+        );
+
+        if is_sharded {
+            assert_eq!(warm_files_max, 0);
+            assert_eq!(cfg_files.len(), 0);
+            assert_eq!(growth_files_last, 2);
+            assert!(
+                growth_bytes_last < 512 * 1024,
+                "expected growth bytes < 512 KiB, got {growth_bytes_last}"
+            );
+        }
+    }
+
+    fn claude_assistant_line(id: &str, req: &str, date: &str, input: u64, text: &str) -> String {
+        format!(
+            "{{\"type\":\"assistant\",\"timestamp\":\"{date}T10:00:00.000Z\",\"requestId\":\"{req}\",\"message\":{{\"id\":\"{id}\",\"model\":\"claude-sonnet-5-5\",\"content\":[{{\"type\":\"text\",\"text\":\"{text}\"}}],\"usage\":{{\"input_tokens\":{input},\"output_tokens\":20}}}}}}\n"
+        )
+    }
+
+    #[test]
+    fn usage_index_is_a_manifest_and_each_transcript_has_its_own_shard() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = dir.path().join("state");
+        let claude_dir = dir.path().join("claude");
+        std::fs::create_dir_all(&claude_dir).unwrap();
+        let today = time::OffsetDateTime::now_utc().date().to_string();
+        let sentinel = "SENTINEL_SECRET_PROMPT_AND_REPLY_TEXT";
+        let f1 = claude_dir.join("s1.jsonl");
+        let f2 = claude_dir.join("s2.jsonl");
+        std::fs::write(
+            &f1,
+            claude_assistant_line("m1", "r1", &today, 100, sentinel),
+        )
+        .unwrap();
+        std::fs::write(
+            &f2,
+            claude_assistant_line("m2", "r2", &today, 200, sentinel),
+        )
+        .unwrap();
+
+        let srcs = vec![("claude-code", claude_dir, claude_line as Parse)];
+        let (v, wrote) = usage_with_sources(&state, &srcs, 7).unwrap();
+        assert!(wrote);
+        assert_eq!(v["totals"]["input"], 300);
+
+        let index_text = std::fs::read_to_string(state.join("usage/index.json")).unwrap();
+        let manifest: Manifest = serde_json::from_str(&index_text).unwrap();
+        assert_eq!(manifest.layout, LAYOUT);
+        assert_eq!(manifest.format, FORMAT);
+        assert_eq!(manifest.entries.len(), 2);
+        for forbidden in ["\"recent\"", "\"rows\"", "\"head\"", sentinel] {
+            assert!(
+                !index_text.contains(forbidden),
+                "index.json must not contain {forbidden}"
+            );
+        }
+
+        let files_dir = state.join("usage/files");
+        let shard_names: std::collections::BTreeSet<String> = std::fs::read_dir(&files_dir)
+            .unwrap()
+            .filter_map(Result::ok)
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .collect();
+        let expected: std::collections::BTreeSet<String> = [&f1, &f2]
+            .into_iter()
+            .map(|p| shard_filename(&p.to_string_lossy()))
+            .collect();
+        assert_eq!(shard_names, expected);
+
+        for (_, (_, _, bytes)) in usage_snapshot(&state) {
+            let text = String::from_utf8_lossy(&bytes);
+            assert!(
+                !text.contains(sentinel),
+                "no file under state/usage may store prompt/reply/tool text"
+            );
+        }
+    }
+
+    #[test]
+    fn a_warm_run_and_a_config_change_rewrite_no_usage_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = dir.path().join("state");
+        let claude_dir = dir.path().join("claude");
+        std::fs::create_dir_all(&claude_dir).unwrap();
+        let today = time::OffsetDateTime::now_utc().date().to_string();
+        std::fs::write(
+            claude_dir.join("s1.jsonl"),
+            claude_assistant_line("m1", "r1", &today, 100, "x"),
+        )
+        .unwrap();
+
+        let srcs = vec![("claude-code", claude_dir, claude_line as Parse)];
+        let (_, wrote1) = usage_with_sources(&state, &srcs, 7).unwrap();
+        assert!(wrote1);
+        let snap1 = usage_snapshot(&state);
+
+        let (warm, wrote2) = usage_with_sources(&state, &srcs, 7).unwrap();
+        assert!(!wrote2);
+        assert_eq!(warm["totals"]["input"], 100);
+        assert_eq!(usage_snapshot(&state), snap1);
+
+        std::fs::write(
+            state.join("usage.json"),
+            r#"{"activity_rules":{"reviewing":{"label":["custom"]}}}"#,
+        )
+        .unwrap();
+        let (cfg, wrote3) = usage_with_sources(&state, &srcs, 7).unwrap();
+        assert!(!wrote3);
+        assert_eq!(cfg["totals"]["input"], 100);
+        assert_eq!(usage_snapshot(&state), snap1);
+    }
+
+    #[test]
+    fn one_grown_transcript_rewrites_only_its_shard_and_the_manifest() {
+        use std::io::Write;
+        let dir = tempfile::tempdir().unwrap();
+        let state = dir.path().join("state");
+        let claude_dir = dir.path().join("claude");
+        std::fs::create_dir_all(&claude_dir).unwrap();
+        let today = time::OffsetDateTime::now_utc().date().to_string();
+        let f1 = claude_dir.join("s1.jsonl");
+        let f2 = claude_dir.join("s2.jsonl");
+        let line1 = claude_assistant_line("m1", "r1", &today, 100, "a");
+        std::fs::write(&f1, &line1).unwrap();
+        std::fs::write(&f2, claude_assistant_line("m2", "r2", &today, 200, "b")).unwrap();
+
+        let srcs = vec![("claude-code", claude_dir, claude_line as Parse)];
+        let (_, wrote1) = usage_with_sources(&state, &srcs, 7).unwrap();
+        assert!(wrote1);
+        let before = usage_snapshot(&state);
+
+        // Append a duplicate of m1|r1 plus a new m3|r3 to f1.
+        let extra = format!(
+            "{}{}",
+            line1,
+            claude_assistant_line("m3", "r3", &today, 50, "c")
+        );
+        std::fs::OpenOptions::new()
+            .append(true)
+            .open(&f1)
+            .unwrap()
+            .write_all(extra.as_bytes())
+            .unwrap();
+
+        let (v, wrote2) = usage_with_sources(&state, &srcs, 7).unwrap();
+        assert!(wrote2);
+        assert_eq!(v["read"]["new_bytes"], extra.len() as u64);
+        assert_eq!(v["totals"]["requests"], 3);
+        assert_eq!(v["totals"]["input"], 350);
+
+        let after = usage_snapshot(&state);
+        let (changed, _) = snapshot_diff(&before, &after);
+        let mut expected = vec![
+            "index.json".to_string(),
+            format!("files/{}", shard_filename(&f1.to_string_lossy())),
+        ];
+        expected.sort();
+        assert_eq!(changed, expected);
+    }
+
+    #[test]
+    fn shards_outside_the_days_window_are_not_loaded_and_a_wider_window_counts_them() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = dir.path().join("state");
+        let claude_dir = dir.path().join("claude");
+        std::fs::create_dir_all(&claude_dir).unwrap();
+        let today = time::OffsetDateTime::now_utc().date();
+        let old_date = (today - time::Duration::days(30)).to_string();
+        let today_str = today.to_string();
+        let f_old = claude_dir.join("old.jsonl");
+        let f_new = claude_dir.join("new.jsonl");
+        std::fs::write(
+            &f_old,
+            claude_assistant_line("m1", "r1", &old_date, 400, "old"),
+        )
+        .unwrap();
+        std::fs::write(
+            &f_new,
+            claude_assistant_line("m2", "r2", &today_str, 100, "new"),
+        )
+        .unwrap();
+
+        let srcs = vec![("claude-code", claude_dir, claude_line as Parse)];
+        let (cold, wrote1) = usage_with_sources(&state, &srcs, 7).unwrap();
+        assert!(wrote1);
+        assert_eq!(cold["totals"]["input"], 100);
+
+        // Corrupt the out-of-window shard on disk.
+        let old_shard = shard_path(&state.join("usage/files"), &f_old.to_string_lossy());
+        std::fs::write(&old_shard, b"{not valid json").unwrap();
+        let snap_corrupt = usage_snapshot(&state);
+
+        // Narrow window (days=7) must NOT load or repair the out-of-window shard.
+        let (narrow, wrote2) = usage_with_sources(&state, &srcs, 7).unwrap();
+        assert!(!wrote2);
+        assert_eq!(narrow["totals"]["input"], 100);
+        assert_eq!(usage_snapshot(&state), snap_corrupt);
+
+        // Wider window (days=60) loads the old shard, sees corruption, re-reads only that file, and gets exact totals.
+        let (wide, wrote3) = usage_with_sources(&state, &srcs, 60).unwrap();
+        assert!(wrote3);
+        assert_eq!(wide["totals"]["input"], 500);
+        assert_eq!(wide["totals"]["requests"], 2);
+    }
+
+    #[test]
+    fn a_corrupt_missing_or_foreign_shard_rereads_only_that_transcript() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = dir.path().join("state");
+        let claude_dir = dir.path().join("claude");
+        std::fs::create_dir_all(&claude_dir).unwrap();
+        let today = time::OffsetDateTime::now_utc().date().to_string();
+        let f1 = claude_dir.join("s1.jsonl");
+        let f2 = claude_dir.join("s2.jsonl");
+        let f1_content = claude_assistant_line("m1", "r1", &today, 100, "a");
+        std::fs::write(&f1, &f1_content).unwrap();
+        std::fs::write(&f2, claude_assistant_line("m2", "r2", &today, 200, "b")).unwrap();
+
+        let srcs = vec![("claude-code", claude_dir, claude_line as Parse)];
+        let (_, wrote1) = usage_with_sources(&state, &srcs, 7).unwrap();
+        assert!(wrote1);
+        let index_bytes = std::fs::read(state.join("usage/index.json")).unwrap();
+        let sp1 = shard_path(&state.join("usage/files"), &f1.to_string_lossy());
+
+        // 1. Corrupt shard
+        std::fs::write(&sp1, b"garbage").unwrap();
+        let (v, wrote) = usage_with_sources(&state, &srcs, 7).unwrap();
+        assert!(wrote);
+        assert_eq!(v["read"]["new_bytes"], f1_content.len() as u64);
+        assert_eq!(v["totals"]["input"], 300);
+        assert_eq!(
+            std::fs::read(state.join("usage/index.json")).unwrap(),
+            index_bytes
+        );
+
+        // 2. Deleted shard
+        std::fs::remove_file(&sp1).unwrap();
+        let (v, wrote) = usage_with_sources(&state, &srcs, 7).unwrap();
+        assert!(wrote);
+        assert_eq!(v["read"]["new_bytes"], f1_content.len() as u64);
+        assert_eq!(v["totals"]["input"], 300);
+        assert_eq!(
+            std::fs::read(state.join("usage/index.json")).unwrap(),
+            index_bytes
+        );
+
+        // 3. Foreign key or wrong prices in shard
+        let mut raw: Value = serde_json::from_slice(&std::fs::read(&sp1).unwrap()).unwrap();
+        raw["key"] = json!("other/path.jsonl");
+        std::fs::write(&sp1, serde_json::to_vec(&raw).unwrap()).unwrap();
+        let (v, wrote) = usage_with_sources(&state, &srcs, 7).unwrap();
+        assert!(wrote);
+        assert_eq!(v["read"]["new_bytes"], f1_content.len() as u64);
+        assert_eq!(v["totals"]["input"], 300);
+        assert_eq!(
+            std::fs::read(state.join("usage/index.json")).unwrap(),
+            index_bytes
+        );
+    }
+
+    #[test]
+    fn a_corrupt_index_is_rebuilt_from_the_transcripts_and_stale_shards_are_swept() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = dir.path().join("state");
+        let claude_dir = dir.path().join("claude");
+        std::fs::create_dir_all(&claude_dir).unwrap();
+        let today = time::OffsetDateTime::now_utc().date().to_string();
+        std::fs::write(
+            claude_dir.join("s1.jsonl"),
+            claude_assistant_line("m1", "r1", &today, 120, "a"),
+        )
+        .unwrap();
+
+        let srcs = vec![("claude-code", claude_dir, claude_line as Parse)];
+        let (_, _) = usage_with_sources(&state, &srcs, 7).unwrap();
+
+        let files_dir = state.join("usage/files");
+        let orphan = files_dir.join(format!("{}.json", "a".repeat(64)));
+        let temp_file = files_dir.join(".tmp-concurrent-writer");
+        std::fs::write(&orphan, b"{}").unwrap();
+        std::fs::write(&temp_file, b"keep").unwrap();
+        std::fs::write(state.join("usage/index.json"), b"{corrupt").unwrap();
+
+        let (v, wrote) = usage_with_sources(&state, &srcs, 7).unwrap();
+        assert!(wrote);
+        assert_eq!(v["totals"]["input"], 120);
+        assert!(!orphan.exists(), "orphan shard must be swept on rebuild");
+        assert!(temp_file.exists(), "non-shard temp file must be left alone");
+    }
+
+    #[test]
+    fn a_linked_index_or_shard_is_never_followed() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = dir.path().join("state");
+        let claude_dir = dir.path().join("claude");
+        std::fs::create_dir_all(state.join("usage/files")).unwrap();
+        std::fs::create_dir_all(&claude_dir).unwrap();
+        let today = time::OffsetDateTime::now_utc().date().to_string();
+        let f1 = claude_dir.join("s1.jsonl");
+        std::fs::write(&f1, claude_assistant_line("m1", "r1", &today, 100, "a")).unwrap();
+        let srcs = vec![("claude-code", claude_dir, claude_line as Parse)];
+
+        let target = dir.path().join("outside-target.json");
+        std::fs::write(&target, b"ORIGINAL").unwrap();
+
+        let make_symlink = |src: &Path, dst: &Path| -> std::io::Result<()> {
+            #[cfg(unix)]
+            {
+                std::os::unix::fs::symlink(src, dst)
+            }
+            #[cfg(windows)]
+            {
+                std::os::windows::fs::symlink_file(src, dst)
+            }
+        };
+
+        let index_path = state.join("usage/index.json");
+        if make_symlink(&target, &index_path).is_err() {
+            // Symlink creation may require privilege on Windows; skip cleanly.
+            return;
+        }
+        assert!(usage_with_sources(&state, &srcs, 7).is_err());
+        assert_eq!(std::fs::read(&target).unwrap(), b"ORIGINAL");
+
+        std::fs::remove_file(&index_path).unwrap();
+        let (_, wrote) = usage_with_sources(&state, &srcs, 7).unwrap();
+        assert!(wrote);
+
+        let sp = shard_path(&state.join("usage/files"), &f1.to_string_lossy());
+        std::fs::remove_file(&sp).unwrap();
+        if make_symlink(&target, &sp).is_err() {
+            return;
+        }
+        assert!(usage_with_sources(&state, &srcs, 7).is_err());
+        assert_eq!(std::fs::read(&target).unwrap(), b"ORIGINAL");
+    }
+
+    #[test]
+    fn a_legacy_monolithic_index_is_migrated_without_rereading_or_losing_totals() {
+        use std::io::Write;
+        let dir = tempfile::tempdir().unwrap();
+        let state = dir.path().join("state");
+        let claude_dir = dir.path().join("claude");
+        std::fs::create_dir_all(&claude_dir).unwrap();
+        let today = time::OffsetDateTime::now_utc().date().to_string();
+        let f1 = claude_dir.join("s1.jsonl");
+        let line1 = claude_assistant_line("m1", "r1", &today, 150, "a");
+        std::fs::write(&f1, &line1).unwrap();
+
+        let srcs = vec![("claude-code", claude_dir, claude_line as Parse)];
+        let (mut expected, _) = usage_with_sources(&state, &srcs, 7).unwrap();
+
+        // Reconstruct a legacy layout-0 monolithic Index from the shard, remove files/, plant a stale shard.
+        let files_dir = state.join("usage/files");
+        let sp = shard_path(&files_dir, &f1.to_string_lossy());
+        let shard: Shard = serde_json::from_slice(&std::fs::read(&sp).unwrap()).unwrap();
+        let legacy = Index {
+            prices: shard.prices,
+            format: shard.format,
+            files: BTreeMap::from([(shard.key, shard.state)]),
+        };
+        std::fs::remove_dir_all(&files_dir).unwrap();
+        std::fs::create_dir_all(&files_dir).unwrap();
+        let orphan = files_dir.join(format!("{}.json", "b".repeat(64)));
+        std::fs::write(&orphan, b"{}").unwrap();
+        std::fs::write(
+            state.join("usage/index.json"),
+            serde_json::to_vec(&legacy).unwrap(),
+        )
+        .unwrap();
+
+        let (mut migrated, wrote) = usage_with_sources(&state, &srcs, 7).unwrap();
+        assert!(wrote);
+        assert_eq!(migrated["read"]["new_bytes"], 0);
+        expected["read"]["ms"] = json!(0);
+        migrated["read"]["ms"] = json!(0);
+        expected["read"]["new_bytes"] = json!(0);
+        assert_eq!(migrated, expected);
+        assert!(!orphan.exists());
+
+        // Second run is a warm no-op.
+        let (_, wrote2) = usage_with_sources(&state, &srcs, 7).unwrap();
+        assert!(!wrote2);
+
+        // RECENT dedup keys survived migration: re-appending m1|r1 is not double-counted.
+        std::fs::OpenOptions::new()
+            .append(true)
+            .open(&f1)
+            .unwrap()
+            .write_all(line1.as_bytes())
+            .unwrap();
+        let (after_dup, _) = usage_with_sources(&state, &srcs, 7).unwrap();
+        assert_eq!(after_dup["totals"]["requests"], 1);
+        assert_eq!(after_dup["totals"]["input"], 150);
+    }
+
+    #[test]
+    fn a_legacy_index_with_another_format_is_rebuilt_not_migrated() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = dir.path().join("state");
+        let claude_dir = dir.path().join("claude");
+        std::fs::create_dir_all(state.join("usage")).unwrap();
+        std::fs::create_dir_all(&claude_dir).unwrap();
+        let today = time::OffsetDateTime::now_utc().date().to_string();
+        let f1 = claude_dir.join("s1.jsonl");
+        let line1 = claude_assistant_line("m1", "r1", &today, 150, "a");
+        std::fs::write(&f1, &line1).unwrap();
+
+        let legacy = Index {
+            prices: PRICES.to_string(),
+            format: FORMAT.saturating_sub(1),
+            files: BTreeMap::new(),
+        };
+        std::fs::write(
+            state.join("usage/index.json"),
+            serde_json::to_vec(&legacy).unwrap(),
+        )
+        .unwrap();
+
+        let srcs = vec![("claude-code", claude_dir, claude_line as Parse)];
+        let (v, wrote) = usage_with_sources(&state, &srcs, 7).unwrap();
+        assert!(wrote);
+        assert_eq!(v["read"]["new_bytes"], line1.len() as u64);
+        assert_eq!(v["totals"]["input"], 150);
+    }
+
+    #[test]
+    fn a_removed_transcript_loses_its_entry_and_its_shard() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = dir.path().join("state");
+        let claude_dir = dir.path().join("claude");
+        std::fs::create_dir_all(&claude_dir).unwrap();
+        let today = time::OffsetDateTime::now_utc().date().to_string();
+        let f1 = claude_dir.join("s1.jsonl");
+        let f2 = claude_dir.join("s2.jsonl");
+        std::fs::write(&f1, claude_assistant_line("m1", "r1", &today, 100, "a")).unwrap();
+        std::fs::write(&f2, claude_assistant_line("m2", "r2", &today, 200, "b")).unwrap();
+
+        let srcs = vec![("claude-code", claude_dir, claude_line as Parse)];
+        let (_, _) = usage_with_sources(&state, &srcs, 7).unwrap();
+        let before = usage_snapshot(&state);
+        let sp1 = shard_path(&state.join("usage/files"), &f1.to_string_lossy());
+        let sp2_rel = format!("files/{}", shard_filename(&f2.to_string_lossy()));
+
+        std::fs::remove_file(&f1).unwrap();
+        let (v, wrote) = usage_with_sources(&state, &srcs, 7).unwrap();
+        assert!(wrote);
+        assert_eq!(v["totals"]["input"], 200);
+        assert!(!sp1.exists());
+
+        let after = usage_snapshot(&state);
+        assert_eq!(after.get(&sp2_rel), before.get(&sp2_rel));
+    }
+
+    #[test]
+    fn transcripts_past_the_retention_horizon_are_evicted_and_come_back_whole_when_appended() {
+        use std::io::Write;
+        let dir = tempfile::tempdir().unwrap();
+        let state = dir.path().join("state");
+        let claude_dir = dir.path().join("claude");
+        std::fs::create_dir_all(&claude_dir).unwrap();
+        let today = time::OffsetDateTime::now_utc().date();
+        let today_str = today.to_string();
+        let f1 = claude_dir.join("aged.jsonl");
+        std::fs::write(&f1, claude_assistant_line("m1", "r1", &today_str, 100, "a")).unwrap();
+
+        let srcs = vec![("claude-code", claude_dir, claude_line as Parse)];
+        let (_, wrote1) = usage_with_sources(&state, &srcs, 7).unwrap();
+        assert!(wrote1);
+        let sp = shard_path(&state.join("usage/files"), &f1.to_string_lossy());
+        assert!(sp.exists());
+
+        // Backdate file mtime to 401 days ago (past RETENTION_DAYS = 400).
+        let old_time = std::time::SystemTime::now()
+            - std::time::Duration::from_secs((RETENTION_DAYS + 1) * 86_400);
+        std::fs::OpenOptions::new()
+            .write(true)
+            .open(&f1)
+            .unwrap()
+            .set_modified(old_time)
+            .unwrap();
+
+        let (evicted, wrote2) = usage_with_sources(&state, &srcs, 7).unwrap();
+        assert!(wrote2);
+        assert_eq!(evicted["read"]["files"], 0);
+        assert_eq!(evicted["totals"]["requests"], 0);
+        assert!(!sp.exists());
+
+        // Next run is a clean warm no-op.
+        let (warm, wrote3) = usage_with_sources(&state, &srcs, 7).unwrap();
+        assert!(!wrote3);
+        assert_eq!(warm["read"]["new_bytes"], 0);
+
+        // Appending refreshes mtime -> file is read whole from byte 0, each request counted once.
+        std::fs::OpenOptions::new()
+            .append(true)
+            .open(&f1)
+            .unwrap()
+            .write_all(claude_assistant_line("m2", "r2", &today_str, 200, "b").as_bytes())
+            .unwrap();
+        let (back, wrote4) = usage_with_sources(&state, &srcs, 7).unwrap();
+        assert!(wrote4);
+        assert_eq!(back["totals"]["requests"], 2);
+        assert_eq!(back["totals"]["input"], 300);
+        assert!(sp.exists());
+    }
+
+    #[test]
+    fn a_window_longer_than_the_horizon_keeps_older_transcripts() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = dir.path().join("state");
+        let claude_dir = dir.path().join("claude");
+        std::fs::create_dir_all(&claude_dir).unwrap();
+        let old_date =
+            (time::OffsetDateTime::now_utc().date() - time::Duration::days(450)).to_string();
+        let f1 = claude_dir.join("deep.jsonl");
+        std::fs::write(&f1, claude_assistant_line("m1", "r1", &old_date, 333, "a")).unwrap();
+        let old_time = std::time::SystemTime::now() - std::time::Duration::from_secs(450 * 86_400);
+        std::fs::OpenOptions::new()
+            .write(true)
+            .open(&f1)
+            .unwrap()
+            .set_modified(old_time)
+            .unwrap();
+
+        let srcs = vec![("claude-code", claude_dir, claude_line as Parse)];
+        let (v, wrote) = usage_with_sources(&state, &srcs, 500).unwrap();
+        assert!(wrote);
+        assert_eq!(v["totals"]["input"], 333);
+        assert_eq!(v["read"]["files"], 1);
+    }
+
+    #[test]
+    fn limits_come_from_the_manifest_when_the_shard_is_not_loaded() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = dir.path().join("state");
+        let codex_dir = dir.path().join("codex");
+        std::fs::create_dir_all(&codex_dir).unwrap();
+        let now = time::OffsetDateTime::now_utc();
+        let old_date = (now.date() - time::Duration::days(30)).to_string();
+        let future_reset = now.unix_timestamp() + 3600;
+        let f1 = codex_dir.join("rollout.jsonl");
+        std::fs::write(
+            &f1,
+            format!(
+                concat!(
+                    "{{\"timestamp\":\"{old_date}T10:00:00Z\",\"type\":\"turn_context\",\"payload\":{{\"model\":\"gpt-6.1-sol\"}}}}\n",
+                    "{{\"timestamp\":\"{old_date}T10:00:00Z\",\"type\":\"token_usage_record\",\"payload\":{{\"response_id\":\"r1\",\"usage\":{{\"input_tokens\":100,\"cached_input_tokens\":0,\"output_tokens\":10}}}}}}\n",
+                    "{{\"timestamp\":\"{old_date}T10:01:00Z\",\"type\":\"event_msg\",\"payload\":{{\"type\":\"token_count\",\"rate_limits\":{{\"primary\":{{\"used_percent\":42.0,\"window_minutes\":300,\"resets_at\":{future_reset}}}}}}}}}\n"
+                ),
+                old_date = old_date,
+                future_reset = future_reset
+            ),
+        )
+        .unwrap();
+
+        let srcs = vec![("codex", codex_dir, codex_line as Parse)];
+        let (_, wrote1) = usage_with_sources(&state, &srcs, 7).unwrap();
+        assert!(wrote1);
+
+        // Corrupt the out-of-window shard so we prove limits are read from the manifest, not the shard.
+        let sp = shard_path(&state.join("usage/files"), &f1.to_string_lossy());
+        std::fs::write(&sp, b"{corrupt").unwrap();
+
+        let (v, wrote2) = usage_with_sources(&state, &srcs, 7).unwrap();
+        assert!(!wrote2);
+        let current = v["limits"]["current"].as_array().unwrap();
+        assert_eq!(current.len(), 1);
+        assert_eq!(current[0]["agent"], "codex");
+        assert_eq!(current[0]["used_percent"], 42.0);
+    }
+
+    #[test]
+    fn a_half_written_last_line_does_not_rewrite_the_shard_every_run() {
+        use std::io::Write;
+        let dir = tempfile::tempdir().unwrap();
+        let state = dir.path().join("state");
+        let claude_dir = dir.path().join("claude");
+        std::fs::create_dir_all(&claude_dir).unwrap();
+        let today = time::OffsetDateTime::now_utc().date().to_string();
+        let f1 = claude_dir.join("s1.jsonl");
+        std::fs::write(&f1, claude_assistant_line("m1", "r1", &today, 100, "a")).unwrap();
+
+        let srcs = vec![("claude-code", claude_dir, claude_line as Parse)];
+        let (_, _) = usage_with_sources(&state, &srcs, 7).unwrap();
+
+        // Append a partial line with no trailing newline.
+        std::fs::OpenOptions::new()
+            .append(true)
+            .open(&f1)
+            .unwrap()
+            .write_all(b"{\"type\":\"assistant\",\"partial\":true")
+            .unwrap();
+
+        // First run observes the new mtime and records it once.
+        let (_, _) = usage_with_sources(&state, &srcs, 7).unwrap();
+        let snap = usage_snapshot(&state);
+
+        // Second run with the same half-written tail must rewrite zero files.
+        let (v, wrote) = usage_with_sources(&state, &srcs, 7).unwrap();
+        assert!(!wrote);
+        assert_eq!(v["totals"]["input"], 100);
+        assert_eq!(usage_snapshot(&state), snap);
+    }
+
+    #[test]
+    fn shard_names_are_the_sha256_of_the_transcript_path() {
+        let key = r"C:\Users\dev\.claude\projects\demo\s1.jsonl";
+        let name = shard_filename(key);
+        assert!(is_shard_filename(&name));
+        assert_eq!(
+            name,
+            format!("{}.json", footnote_core::hash(key.as_bytes()))
+        );
+        assert!(!is_shard_filename("index.json"));
+        assert!(!is_shard_filename(".tmp123"));
+        assert!(!is_shard_filename(&format!("{}.json", "G".repeat(64))));
     }
 }
