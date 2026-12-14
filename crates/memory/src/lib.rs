@@ -13,6 +13,8 @@
 pub mod personal_store;
 #[cfg(feature = "encryption")]
 pub mod recovery;
+#[cfg(feature = "encryption")]
+mod recovery_qr;
 #[cfg(all(feature = "encryption", windows))]
 pub mod windows_keystore;
 use footnote_core::hash;
