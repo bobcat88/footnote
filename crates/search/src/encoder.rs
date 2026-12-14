@@ -342,6 +342,9 @@ fn onnx_session(model: &Path, m: &ModelManifest, threads: usize) -> Result<OnnxS
         .map_err(err)?
         .commit_from_memory(&bytes)
         .map_err(err)?;
+    drop(bytes);
+    // Return freed ModelProto / graph-optimization heap buffers to the OS on glibc Linux (#403).
+    crate::semantic::trim_allocator_heap();
     let inputs = session
         .inputs()
         .iter()
@@ -401,6 +404,7 @@ impl Encoder {
             pad_token,
             ..Default::default()
         }));
+        crate::semantic::trim_allocator_heap();
         Ok(Self {
             model_sha256: footnote_core::hash(&manifest_bytes),
             backend: Backend::Onnx {

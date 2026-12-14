@@ -93,6 +93,58 @@ use footnote_memory as memory;
 use footnote_search::lexical;
 use footnote_search::{records, semantic};
 
+/// Whether the top-level CLI subcommand starts a long-lived resident daemon or MCP server.
+#[cfg_attr(all(windows, target_env = "msvc"), allow(dead_code))]
+fn is_daemon_or_mcp_command<I, S>(args: I) -> bool
+where
+    I: IntoIterator<Item = S>,
+    S: AsRef<std::ffi::OsStr>,
+{
+    let mut skip_next = false;
+    for arg in args.into_iter().skip(1) {
+        if skip_next {
+            skip_next = false;
+            continue;
+        }
+        let Some(s) = arg.as_ref().to_str() else {
+            return false;
+        };
+        if s == "--db" {
+            skip_next = true;
+            continue;
+        }
+        if s.starts_with("--db=") || s.starts_with('-') {
+            continue;
+        }
+        return matches!(s, "serve" | "mcp");
+    }
+    false
+}
+
+/// Cap glibc malloc arenas and disable dynamic mmap-threshold escalation before spawning threads in long-lived
+/// daemon/MCP processes on Linux GNU (#403). Two arenas match the two parallel query encoders without letting
+/// ORT/tokenizer thread pools fragment RSS across per-thread 64 MB arenas or trap freed load buffers in `[heap]`.
+#[cfg_attr(all(windows, target_env = "msvc"), allow(dead_code))]
+fn tune_daemon_allocator_if_needed() {
+    #[cfg(all(target_os = "linux", target_env = "gnu"))]
+    if is_daemon_or_mcp_command(std::env::args_os()) {
+        unsafe extern "C" {
+            fn mallopt(param: std::ffi::c_int, value: std::ffi::c_int) -> std::ffi::c_int;
+        }
+        const M_TRIM_THRESHOLD: std::ffi::c_int = -1;
+        const M_MMAP_THRESHOLD: std::ffi::c_int = -3;
+        const M_ARENA_MAX: std::ffi::c_int = -8;
+        const MMAP_THRESHOLD_BYTES: std::ffi::c_int = 128 * 1024;
+        // SAFETY: `mallopt` is a thread-safe glibc call taking integer tuning constants and no pointers;
+        // called before spawning the worker thread so `M_ARENA_MAX` applies process-wide.
+        unsafe {
+            let _ = mallopt(M_ARENA_MAX, 2);
+            let _ = mallopt(M_MMAP_THRESHOLD, MMAP_THRESHOLD_BYTES);
+            let _ = mallopt(M_TRIM_THRESHOLD, MMAP_THRESHOLD_BYTES);
+        }
+    }
+}
+
 /// MSVC builds link with an 8 MB main-thread stack (build.rs), so the command runs on the main thread (#247).
 #[cfg(all(windows, target_env = "msvc"))]
 fn main() {
@@ -104,6 +156,7 @@ fn main() {
 /// process with its code.
 #[cfg(not(all(windows, target_env = "msvc")))]
 fn main() {
+    tune_daemon_allocator_if_needed();
     let worker = match std::thread::Builder::new()
         .stack_size(8 << 20)
         .spawn(app::run)
@@ -116,5 +169,40 @@ fn main() {
     };
     if worker.join().is_err() {
         std::process::exit(101); // a panic, already reported by the default hook
+    }
+}
+
+#[cfg(test)]
+mod allocator_tuning_tests {
+    use super::*;
+
+    #[test]
+    fn detects_serve_and_mcp_subcommands_only() {
+        assert!(is_daemon_or_mcp_command([
+            "footnote", "serve", "--mcp", "--daemon"
+        ]));
+        assert!(is_daemon_or_mcp_command([
+            "footnote", "--db", "m.db", "mcp"
+        ]));
+        assert!(is_daemon_or_mcp_command([
+            "footnote",
+            "--db=serve",
+            "serve"
+        ]));
+        assert!(!is_daemon_or_mcp_command([
+            "footnote", "--db", "mcp", "search", "q"
+        ]));
+        assert!(!is_daemon_or_mcp_command([
+            "footnote",
+            "rebuild-embeddings",
+            "--model",
+            "m"
+        ]));
+        assert!(!is_daemon_or_mcp_command(["footnote"]));
+    }
+
+    #[test]
+    fn tune_daemon_allocator_is_safe_to_call() {
+        tune_daemon_allocator_if_needed();
     }
 }
