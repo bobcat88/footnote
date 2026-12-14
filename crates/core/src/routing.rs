@@ -27,6 +27,9 @@
 //! refused for all three paths, and every reader skips a line longer than 4 MiB.
 use crate::config::product_settings;
 use anyhow::{Context, Result, bail, ensure};
+pub use footnote_fellowship::routing_estimator::{
+    self, Basis, Decision, Estimator, PairStats, pick_with_estimator,
+};
 pub use footnote_fellowship::{
     Host, Ladders, Pick, PickRequest, Route, Source, TaskFlags, Tier, pick,
 };
@@ -679,6 +682,36 @@ pub fn read_linked_outcomes(path: &Path) -> Result<Vec<(DecisionRecord, Vec<Outc
         joined.push((d, matched));
     }
     Ok(joined)
+}
+
+/// Estimator samples from linked log records (#268). An outcome joins the sample set when it names a task class and
+/// the model that ran it; `billed_cost_usd` is the cost, so a record without one is kept but unpriced and skipped by
+/// the estimator. Low-confidence outcomes count like any other: the estimator's resolve-rate floor guards them.
+#[must_use]
+pub fn estimator_samples(
+    linked: &[(DecisionRecord, Vec<OutcomeRecord>)],
+) -> Vec<routing_estimator::Sample> {
+    linked
+        .iter()
+        .flat_map(|(_, outcomes)| outcomes)
+        .filter_map(|o| {
+            Some(routing_estimator::Sample {
+                task_class: o.task_class.clone()?,
+                model: o.model_used.clone()?,
+                cost_usd: o.billed.billed_cost_usd,
+                retries: o.retries,
+                escalations: o.escalations,
+                resolved: o.resolved,
+            })
+        })
+        .collect()
+}
+
+/// [`Estimator`] over the routing log at `path` and its backup. An absent log gives an empty estimator, which keeps
+/// every pick on Layer 1.
+pub fn read_estimator(path: &Path) -> Result<Estimator> {
+    let linked = read_linked_outcomes(path)?;
+    Ok(Estimator::from_samples(&estimator_samples(&linked)))
 }
 
 fn read_generation(
@@ -1730,5 +1763,55 @@ mod tests {
             speedup >= 5.0,
             "expected >= 5x speedup, got {speedup:.2}x (legacy={best_old:?}, new={best_new:?})"
         );
+    }
+
+    #[test]
+    fn routing_estimator_reads_the_log_and_skips_unattributable_outcomes() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("routing.jsonl");
+        assert_eq!(read_estimator(&path).unwrap().stats("bugfix", "m"), None);
+        let add = |i: usize, model: Option<&str>, class: Option<&str>, cost: Option<f64>, ok| {
+            let id = format!("d-{i}");
+            append_decision(&path, &decision(&id)).unwrap();
+            let mut o = outcome(&id);
+            o.model_used = model.map(Into::into);
+            o.task_class = class.map(Into::into);
+            o.billed.billed_cost_usd = cost;
+            o.resolved = ok;
+            append_outcome(&path, &o).unwrap();
+        };
+        for i in 0..20 {
+            add(i, Some("cheap"), Some("bugfix"), Some(0.2), i % 4 == 0); // 25%: $0.80 per resolved
+            add(100 + i, Some("strong"), Some("bugfix"), Some(0.5), true); // $0.50 per resolved
+        }
+        add(200, None, Some("bugfix"), Some(0.5), true);
+        add(201, Some("strong"), None, Some(0.5), true);
+        add(202, Some("strong"), Some("bugfix"), None, true);
+        let est = read_estimator(&path).unwrap();
+        let strong = est.stats("bugfix", "strong").unwrap();
+        assert_eq!(strong.samples, 20);
+        let cheap = est.stats("bugfix", "cheap").unwrap();
+        assert_eq!((cheap.samples, cheap.resolved), (20, 5));
+
+        let route = Route {
+            provider: "p".into(),
+            source: Source::Manual,
+            ladder: vec!["cheap".into(), "strong".into()],
+        };
+        let flags = TaskFlags::default();
+        let req = |tier| PickRequest {
+            route: &route,
+            tier,
+            flags: &flags,
+            host: Host::Steerable,
+            seat: None,
+        };
+        let d = pick_with_estimator(&req(Tier::Mechanical), Some("bugfix"), &est);
+        assert_eq!(
+            (d.basis, d.pick.model.as_deref()),
+            (Basis::Estimator, Some("strong"))
+        );
+        let d = pick_with_estimator(&req(Tier::Mechanical), Some("other"), &est);
+        assert_eq!(d.pick, pick(&req(Tier::Mechanical)));
     }
 }

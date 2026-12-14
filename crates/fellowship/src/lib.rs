@@ -17,6 +17,11 @@
 //! 4. Guardrail floors (security, destructive, review) never take the cheapest rung: `bar.max(1).min(n - 1)`. A higher
 //!    tier keeps its rung; a one-rung ladder keeps rung 0. [`classify`] raises a floor hit to `Reasoning`
 //!    and reports `floor`; [`pick`] clamps an explicit tier carrying a floor flag.
+//!
+//! Layer 2 (#268) lives in [`routing_estimator`]: expected cost per resolved task per `(task_class, model)`, used only
+//! where a pair has enough outcome data and never for a floor; everywhere else [`pick`] decides.
+
+pub mod routing_estimator;
 
 use serde::{Deserialize, Serialize};
 use std::{collections::BTreeMap, sync::OnceLock};
