@@ -500,6 +500,47 @@ fn rotate_candidates(items: &mut Vec<&Memory>, after_id: i64, max: usize) -> i64
 
 pub(crate) use footnote_core::resolve_on_path as resolve_agent_on_path;
 
+/// One cleaning run: where it reads and writes, what it may change, and the stale-anchor sweep's scope.
+struct Run<'a> {
+    db: &'a Path,
+    state: &'a Path,
+    dry_run: bool,
+    passes: Passes,
+    root: Option<&'a Path>,
+    project: Option<&'a str>,
+    code_db: Option<&'a Path>,
+    skip_model: Option<&'static str>,
+}
+
+/// One memory a run retires or would retire, the reason, and who picked it (`"rule"` or `"model"`).
+struct Retirement {
+    id: i64,
+    why: String,
+    by: &'static str,
+}
+
+/// The retire passes' picks in apply order (rule picks first, then model picks, each by ascending id).
+struct RetireReview {
+    picks: Vec<Retirement>,
+    review: &'static str,
+    usage: Value,
+    next_cursor: i64,
+}
+
+/// The cursors the next run starts from.
+#[derive(Clone, Copy)]
+struct Cursors {
+    review: i64,
+    merge: i64,
+}
+
+/// What was applied: the first `retired` picks were forgotten (0 on a dry run or under a zero cap).
+struct Applied {
+    cap: usize,
+    over_cap: bool,
+    retired: usize,
+}
+
 #[allow(clippy::too_many_arguments)]
 fn clean(
     db: &Path,
@@ -539,9 +580,17 @@ fn clean(
             other => bail!("unknown agent `{other}`: use claude or codex"),
         }
     };
-    let mut report = clean_with_inner(
-        db, state, dry_run, &agent, passes, root, project, code_db, skip_model, &ask,
-    )?;
+    let run = Run {
+        db,
+        state,
+        dry_run,
+        passes,
+        root,
+        project,
+        code_db,
+        skip_model,
+    };
+    let mut report = clean_with_inner(&run, &ask)?;
     report["agent"] = json!(agent);
     report["model"] = json!(model);
     Ok(report)
@@ -553,71 +602,128 @@ fn clean_with(
     db: &Path,
     state: &Path,
     dry_run: bool,
-    agent: &str,
-    passes: Passes,
-    root: Option<&Path>,
-    project: Option<&str>,
-    code_db: Option<&Path>,
-    ask: Ask<'_>,
-) -> Result<Value> {
-    clean_with_inner(
-        db, state, dry_run, agent, passes, root, project, code_db, None, ask,
-    )
-}
-
-#[allow(clippy::too_many_arguments)]
-fn clean_with_inner(
-    db: &Path,
-    state: &Path,
-    dry_run: bool,
     _agent: &str,
     passes: Passes,
     root: Option<&Path>,
     project: Option<&str>,
     code_db: Option<&Path>,
-    skip_model: Option<&'static str>,
     ask: Ask<'_>,
 ) -> Result<Value> {
+    let run = Run {
+        db,
+        state,
+        dry_run,
+        passes,
+        root,
+        project,
+        code_db,
+        skip_model: None,
+    };
+    clean_with_inner(&run, ask)
+}
+
+fn clean_with_inner(run: &Run<'_>, ask: Ask<'_>) -> Result<Value> {
     // The run's state and proposal are written last, and their writer refuses a link on the path: refuse it now, before
     // the agent is paid and memories are retired.
-    footnote_core::no_links(&file(state))?;
-    footnote_core::no_links(&proposal_file(state))?;
-    let read = crate::app::open(db, false)?;
+    footnote_core::no_links(&file(run.state))?;
+    footnote_core::no_links(&proposal_file(run.state))?;
+    let read = crate::app::open(run.db, false)?;
     let live = live(&read)?;
-    let stale_anchors = sweep_with_conn(&read, state, root, project, code_db, false)?;
-    let mut prev_state = read_state(state);
+    let stale_anchors =
+        sweep_with_conn(&read, run.state, run.root, run.project, run.code_db, false)?;
+    let prev_state = read_state(run.state);
     let review_cursor = prev_state["review_cursor"].as_i64().unwrap_or(0);
     let merge_cursor = prev_state["merge_cursor"].as_i64().unwrap_or(0);
-    let mut retire = if passes.retire {
-        deterministic(
+    let review = retire_pass(run, &live, review_cursor, ask)?;
+    let merging = if run.passes.merge {
+        let taken: HashSet<i64> = review.picks.iter().map(|r| r.id).collect();
+        Some(merge_pass(
+            &read,
             &live,
-            &footnote_core::config::memory_ttl(state),
-            footnote_memory::now_secs(),
-        )
+            &taken,
+            merge_cursor,
+            run.skip_model,
+            ask,
+        )?)
     } else {
-        vec![]
+        None
     };
-    let taken: HashSet<i64> = retire.iter().map(|r| r.0).collect();
+    let next = Cursors {
+        review: review.next_cursor,
+        merge: merging.as_ref().map_or(merge_cursor, |m| m.next_cursor),
+    };
+    let merge_sources: usize = merging
+        .iter()
+        .flat_map(|m| &m.groups)
+        .map(|g| g.proposal.ids.len())
+        .sum();
+    let applied = apply_retirements(
+        run,
+        live.len(),
+        &review.picks,
+        merge_sources,
+        prev_state,
+        next,
+    )?;
+    if let Some(m) = &merging {
+        save_proposal(
+            run.state,
+            &m.groups,
+            applied.cap.saturating_sub(applied.retired),
+        )?;
+    }
+    Ok(build_report(
+        run,
+        &live,
+        &review,
+        merging.as_ref(),
+        &applied,
+        next,
+        &stale_anchors,
+    ))
+}
+
+fn retire_pass(
+    run: &Run<'_>,
+    live: &[Memory],
+    after_id: i64,
+    ask: Ask<'_>,
+) -> Result<RetireReview> {
+    if !run.passes.retire {
+        return Ok(RetireReview {
+            picks: vec![],
+            review: "not_run",
+            usage: Value::Null,
+            next_cursor: after_id,
+        });
+    }
+    let mut picks: Vec<Retirement> = deterministic(
+        live,
+        &footnote_core::config::memory_ttl(run.state),
+        footnote_memory::now_secs(),
+    )
+    .into_iter()
+    .map(|(id, why, by)| Retirement { id, why, by })
+    .collect();
+    let taken: HashSet<i64> = picks.iter().map(|r| r.id).collect();
     let mut candidates: Vec<&Memory> = live
         .iter()
         .filter(|m| m.scope != "global" && !taken.contains(&m.id))
         .collect();
-    let next_review_cursor = if passes.retire && skip_model.is_none() {
-        rotate_candidates(&mut candidates, review_cursor, MAX_CANDIDATES)
+    let next_cursor = if run.skip_model.is_none() {
+        rotate_candidates(&mut candidates, after_id, MAX_CANDIDATES)
     } else {
-        review_cursor
+        after_id
     };
     let mut usage = Value::Null;
-    let model_review = if !passes.retire {
-        "not_run"
-    } else if let Some(why) = skip_model {
+    let review = if let Some(why) = run.skip_model {
         why
     } else if candidates.is_empty() {
         "no_candidates"
     } else {
         "completed"
     };
-    if model_review == "completed" {
+    if review == "completed" {
         let prompt = candidates.iter().fold(PROMPT.to_string(), |mut p, m| {
             let text: String = m.text.chars().take(TEXT_CHARS).collect();
             p += &json!({"id": m.id, "kind": m.kind, "scope": m.scope, "date": m.date, "text": text}).to_string();
@@ -627,76 +733,88 @@ fn clean_with_inner(
         let (reply, u) = ask(&prompt)?;
         usage = u;
         let allowed: HashSet<i64> = candidates.iter().map(|m| m.id).collect();
-        retire.extend(
+        picks.extend(
             parse_reply(&reply, &allowed)?
                 .into_iter()
-                .map(|(id, why)| (id, why, "model")),
+                .map(|(id, why)| Retirement {
+                    id,
+                    why,
+                    by: "model",
+                }),
         );
     }
     // Deduplicate retire ids and prioritize deterministic rule retirements (oldest first) before model picks.
     let mut seen_retire = HashSet::new();
-    retire.retain(|(id, ..)| seen_retire.insert(*id));
-    retire.sort_by_key(|(id, _, by)| (usize::from(*by != "rule"), *id));
+    picks.retain(|r| seen_retire.insert(r.id));
+    picks.sort_by_key(|r| (usize::from(r.by != "rule"), r.id));
+    Ok(RetireReview {
+        picks,
+        review,
+        usage,
+        next_cursor,
+    })
+}
 
-    let merging = if passes.merge {
-        let taken: HashSet<i64> = retire.iter().map(|r| r.0).collect();
-        Some(merge_pass(
-            &read,
-            &live,
-            &taken,
-            merge_cursor,
-            skip_model,
-            ask,
-        )?)
-    } else {
-        None
-    };
-    let next_merge_cursor = merging.as_ref().map_or(merge_cursor, |m| m.next_cursor);
-    let merge_sources: usize = merging
-        .iter()
-        .flat_map(|m| &m.groups)
-        .map(|g| g.proposal.ids.len())
-        .sum();
-    let cap = live.len() * CAP_PERCENT / 100;
-    let apply_n = retire.len().min(cap);
-    let over_cap = retire.len() + merge_sources > cap;
+fn apply_retirements(
+    run: &Run<'_>,
+    live_len: usize,
+    picks: &[Retirement],
+    merge_sources: usize,
+    mut st: Value,
+    next: Cursors,
+) -> Result<Applied> {
+    let cap = live_len * CAP_PERCENT / 100;
+    let over_cap = picks.len() + merge_sources > cap;
+    let retired = if run.dry_run { 0 } else { picks.len().min(cap) };
+    if retired > 0 {
+        let mut w = crate::app::open(run.db, true)?;
+        for r in &picks[..retired] {
+            crate::memory::forget(&mut w, r.id)?;
+        }
+    }
+    if !run.dry_run && (run.passes.retire || run.passes.merge) {
+        if run.passes.retire {
+            st["review_cursor"] = json!(next.review);
+        }
+        if run.passes.merge {
+            st["merge_cursor"] = json!(next.merge);
+        }
+        write_state(run.state, &st)?;
+    }
+    Ok(Applied {
+        cap,
+        over_cap,
+        retired,
+    })
+}
+
+#[must_use]
+fn build_report(
+    run: &Run<'_>,
+    live: &[Memory],
+    review: &RetireReview,
+    merging: Option<&MergeReview>,
+    applied: &Applied,
+    next: Cursors,
+    stale_anchors: &Value,
+) -> Value {
     let by_id: HashMap<i64, &Memory> = live.iter().map(|m| (m.id, m)).collect();
-    let to_json = |slice: &[(i64, String, &'static str)]| -> Vec<Value> {
+    let to_json = |slice: &[Retirement]| -> Vec<Value> {
         slice
             .iter()
-            .map(|(id, why, by)| {
-                let m = by_id[id];
-                json!({"id": id, "kind": m.kind, "scope": m.scope, "reason": why, "by": by})
+            .map(|r| {
+                let m = by_id[&r.id];
+                json!({"id": r.id, "kind": m.kind, "scope": m.scope, "reason": r.why, "by": r.by})
             })
             .collect()
     };
-    let applied = &retire[..apply_n];
-    let deferred = &retire[apply_n..];
-    let applied_list = to_json(applied);
-    let deferred_list = to_json(deferred);
-    let all_list = to_json(&retire);
-    let changed = !dry_run && !applied.is_empty();
-    if changed {
-        let mut w = crate::app::open(db, true)?;
-        for (id, ..) in applied {
-            crate::memory::forget(&mut w, *id)?;
-        }
-    }
-    if !dry_run && (passes.retire || passes.merge) {
-        if passes.retire {
-            prev_state["review_cursor"] = json!(next_review_cursor);
-        }
-        if passes.merge {
-            prev_state["merge_cursor"] = json!(next_merge_cursor);
-        }
-        write_state(state, &prev_state)?;
-    }
+    let (retired, would_retire) = review.picks.split_at(applied.retired);
     let mut report = json!({
-        "dry_run": dry_run, "model_review": model_review, "usage": usage,
-        "live": live.len(), "cap": cap, "over_cap": over_cap,
-        "review_cursor": next_review_cursor, "merge_cursor": next_merge_cursor,
-        "retired": if changed { applied_list } else { vec![] },
-        "would_retire": if changed { deferred_list } else { all_list },
+        "dry_run": run.dry_run, "model_review": review.review, "usage": review.usage,
+        "live": live.len(), "cap": applied.cap, "over_cap": applied.over_cap,
+        "review_cursor": next.review, "merge_cursor": next.merge,
+        "retired": to_json(retired),
+        "would_retire": to_json(would_retire),
         "stale_anchors": stale_anchors,
         "how": "`footnote memory-restore <id>` brings a retired or merged memory back; `footnote memory-clean --stale-anchors` inspects stale code anchors without deleting memories; `footnote config set memory.clean_days 0` turns the schedule off.",
     });
@@ -708,12 +826,10 @@ fn clean_with_inner(
             .map(|(i, g)| g.describe(i + 1, &by_id))
             .collect();
         let mut out = json!({"review": m.review, "clusters": m.clusters.len(), "skipped": m.skipped, "usage": m.usage});
-        if dry_run {
+        if run.dry_run {
             out["candidates"] = json!(m.clusters); // ids only: the near-duplicate clusters the model is (or would be) shown
         }
-        let retired = if changed { applied.len() } else { 0 };
-        save_proposal(state, &m.groups, cap.saturating_sub(retired))?;
-        if !passes.retire || dry_run {
+        if !run.passes.retire || run.dry_run {
             out["proposed"] = json!(described);
             out["how"] = json!(
                 "`footnote memory-clean --merge --approve all` (or group numbers, such as `--approve 1,3`) applies them as listed; a group left out is skipped"
@@ -723,7 +839,7 @@ fn clean_with_inner(
         }
         report["merge"] = out;
     }
-    Ok(report)
+    report
 }
 
 /// The groups the model proposed and code accepted, with how they were found.
