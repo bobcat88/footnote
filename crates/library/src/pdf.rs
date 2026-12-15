@@ -4,9 +4,10 @@
 //! At runtime, discovers an already-installed PDFium shared library (`pdfium.dll` /
 //! `libpdfium.so` / `libpdfium.dylib`) in this order:
 //!   1. `FOOTNOTE_PDFIUM_PATH` (explicit file or directory override; empty string disables)
-//!   2. `<state>/modules/pdfium/`
-//!   3. `.venv/.../pypdfium2_raw/` (near `FOOTNOTE_PYTHON`, executable, or checkout root)
-//!   4. System library search path (non-Windows hosts)
+//!   2. `<state>/plugins/pdfium/` (signed `#388` plugin, verified against policy, receipt, and SHA-256)
+//!   3. `<state>/modules/pdfium/`
+//!   4. `.venv/.../pypdfium2_raw/` (near `FOOTNOTE_PYTHON`, executable, or checkout root)
+//!   5. System library search path (non-Windows hosts)
 //!
 //! When dynamic PDFium is unavailable or any page triggers OCR escalation (scans,
 //! low-text watermarked scans, or raster images covering >= 25% of page area), the caller
@@ -24,6 +25,11 @@ use std::{
 };
 
 pub const PDF_EXTRACTOR: &str = "native-pdfium-v1";
+/// Plugin id for the optional signed PDFium shared-library plugin (#388, #650).
+pub const PDFIUM_PLUGIN_ID: &str = "pdfium";
+/// Plugin ABI version expected by this engine's `pdfium-render` loader.
+pub const PDFIUM_ABI_VERSION: u32 = 1;
+const MAX_PLUGIN_RECEIPT_BYTES: u64 = 64 * 1024;
 pub const MAX_PAGES: usize = extract::MAX_PAGES;
 pub const MAX_CHARS: usize = extract::MAX_CHARS;
 const MAX_UTF8_BYTES: usize = extract::MAX_UTF8_BYTES;
@@ -74,7 +80,7 @@ fn load_pdfium() -> Option<Pdfium> {
         return try_bind_path(&target);
     }
 
-    // 2 & 3. Ordered local discovery: <state>/modules/pdfium/ -> .venv/.../pypdfium2_raw/.
+    // 2..4. Ordered local discovery: <state>/plugins/pdfium/ -> <state>/modules/pdfium/ -> .venv/.../pypdfium2_raw/.
     let state = footnote_core::state::state_dir().ok();
     let exe = std::env::current_exe().ok();
     let python = std::env::var_os("FOOTNOTE_PYTHON").map(PathBuf::from);
@@ -84,7 +90,22 @@ fn load_pdfium() -> Option<Pdfium> {
         python.as_deref(),
         lib_name_str,
     );
+    let plugin_candidate = state
+        .as_deref()
+        .map(|s| s.join("plugins").join(PDFIUM_PLUGIN_ID).join(lib_name_str));
     for path in candidates {
+        if plugin_candidate.as_deref() == Some(path.as_path())
+            && let Some(state_dir) = state.as_deref()
+            && let Err(why) = verify_plugin_pdfium(state_dir, &path)
+        {
+            if std::fs::symlink_metadata(&path).is_ok() {
+                eprintln!(
+                    "footnote: not loading pdfium plugin at {}: {why}",
+                    path.display()
+                );
+            }
+            continue;
+        }
         if let Some(instance) = try_bind_path(&path) {
             return Some(instance);
         }
@@ -119,6 +140,120 @@ fn is_safe_library_path(path: &Path) -> bool {
     footnote_core::no_links(path).is_ok() && path.is_file()
 }
 
+fn verify_plugin_pdfium(state: &Path, lib_path: &Path) -> std::result::Result<(), String> {
+    verify_plugin_pdfium_at(state, lib_path, footnote_core::config::policy_path())
+}
+
+/// Verify `<state>/plugins/pdfium/<lib>` against company policy, its `installed.json` receipt
+/// (id, ABI, engine version, platform), symlink safety, and its recorded SHA-256 without writing.
+fn verify_plugin_pdfium_at(
+    state: &Path,
+    lib_path: &Path,
+    policy_file: Option<PathBuf>,
+) -> std::result::Result<(), String> {
+    use std::io::Read as _;
+
+    footnote_core::no_links(lib_path).map_err(|e| format!("{e:#}"))?;
+    let meta = std::fs::symlink_metadata(lib_path)
+        .map_err(|_| format!("{} is missing", lib_path.display()))?;
+    if !meta.is_file() {
+        return Err(format!("{} is not a regular file", lib_path.display()));
+    }
+
+    match footnote_core::config::plugin_policy_at(policy_file, PDFIUM_PLUGIN_ID) {
+        Err(e) => return Err(format!("the company policy is unreadable ({e:#})")),
+        Ok(Some(rule)) if rule.action == footnote_core::config::PluginPolicyAction::Forbid => {
+            return Err(format!(
+                "plugin {PDFIUM_PLUGIN_ID} is forbidden by your company policy: {}",
+                rule.reason.as_deref().unwrap_or("no reason given")
+            ));
+        }
+        Ok(_) => {}
+    }
+
+    let receipt_path = state
+        .join("plugins")
+        .join(PDFIUM_PLUGIN_ID)
+        .join("installed.json");
+    footnote_core::no_links(&receipt_path).map_err(|e| format!("{e:#}"))?;
+    let receipt_meta = std::fs::symlink_metadata(&receipt_path)
+        .map_err(|_| format!("no install receipt at {}", receipt_path.display()))?;
+    if !receipt_meta.is_file() {
+        return Err(format!("{} is not a regular file", receipt_path.display()));
+    }
+    let mut bytes = Vec::new();
+    std::fs::File::open(&receipt_path)
+        .and_then(|f| {
+            f.take(MAX_PLUGIN_RECEIPT_BYTES.saturating_add(1))
+                .read_to_end(&mut bytes)
+        })
+        .map_err(|e| format!("could not read {}: {e}", receipt_path.display()))?;
+    if bytes.len() as u64 > MAX_PLUGIN_RECEIPT_BYTES {
+        return Err(format!(
+            "{} is larger than {MAX_PLUGIN_RECEIPT_BYTES} bytes",
+            receipt_path.display()
+        ));
+    }
+    let v: serde_json::Value = serde_json::from_slice(&bytes).map_err(|e| {
+        format!(
+            "install receipt {} is not valid ({e})",
+            receipt_path.display()
+        )
+    })?;
+    let text = |key: &str| {
+        v.get(key)
+            .and_then(serde_json::Value::as_str)
+            .map(str::to_string)
+            .ok_or_else(|| format!("install receipt {} has no {key}", receipt_path.display()))
+    };
+    let id = text("id")?;
+    let version = text("version")?;
+    let abi_version = v
+        .get("abi_version")
+        .and_then(serde_json::Value::as_u64)
+        .ok_or_else(|| {
+            format!(
+                "install receipt {} has no abi_version",
+                receipt_path.display()
+            )
+        })?;
+    let platform = text("platform")?;
+    let expected_sha256 = text("sha256")?.to_ascii_lowercase();
+
+    if id != PDFIUM_PLUGIN_ID {
+        return Err(format!("the install receipt names another plugin ({id})"));
+    }
+    if abi_version != u64::from(PDFIUM_ABI_VERSION) {
+        return Err(format!(
+            "ABI version mismatch: installed ABI {abi_version} but this engine needs ABI {PDFIUM_ABI_VERSION}"
+        ));
+    }
+    let engine = env!("CARGO_PKG_VERSION");
+    if version != engine {
+        return Err(format!(
+            "engine version mismatch: installed for {version} but this engine is {engine}"
+        ));
+    }
+    let host_platform = footnote_search::device::current_platform();
+    if platform != host_platform {
+        return Err(format!(
+            "platform mismatch: installed for {platform} but this engine is {host_platform}"
+        ));
+    }
+
+    let file = std::fs::File::open(lib_path)
+        .map_err(|e| format!("could not open {}: {e}", lib_path.display()))?;
+    let actual_sha256 = footnote_core::hash_reader(file)
+        .map_err(|e| format!("could not hash {}: {e}", lib_path.display()))?;
+    if actual_sha256 != expected_sha256 {
+        return Err(format!(
+            "SHA-256 mismatch: {} hashes to {actual_sha256} but receipt records {expected_sha256}",
+            lib_path.display()
+        ));
+    }
+    Ok(())
+}
+
 fn try_bind_path(path: &Path) -> Option<Pdfium> {
     if !is_safe_library_path(path) {
         return None;
@@ -145,8 +280,10 @@ fn discovery_candidates(
         }
     };
 
-    // Priority 2: <state>/modules/pdfium/<libname>
+    // Priority 2: <state>/plugins/pdfium/<libname> (signed #388 plugin)
+    // Priority 3: <state>/modules/pdfium/<libname> (manual/legacy module path)
     if let Some(state) = state_dir {
+        push_unique(state.join("plugins").join(PDFIUM_PLUGIN_ID).join(lib_name));
         push_unique(state.join("modules").join("pdfium").join(lib_name));
     }
 
@@ -757,6 +894,11 @@ mod tests {
         let candidates = discovery_candidates(Some(&state), Some(&exe), None, lib);
         assert_eq!(
             candidates[0],
+            state.join("plugins").join("pdfium").join("libpdfium.so"),
+            "state/plugins/pdfium must come first"
+        );
+        assert_eq!(
+            candidates[1],
             state.join("modules").join("pdfium").join("libpdfium.so"),
             "state/modules/pdfium must come before .venv"
         );
@@ -899,18 +1041,21 @@ mod tests {
             "symlinked pypdfium2_raw must be rejected: {candidates_b:?}"
         );
 
-        // Case C: symlinked <state>/modules/pdfium directory.
+        // Case C: symlinked <state>/plugins/pdfium and <state>/modules/pdfium directories.
         let bad_state = base.join("bad_state");
+        fs::create_dir_all(bad_state.join("plugins")).unwrap();
         fs::create_dir_all(bad_state.join("modules")).unwrap();
+        create_dir_link(&outside, &bad_state.join("plugins").join("pdfium"));
         create_dir_link(&outside, &bad_state.join("modules").join("pdfium"));
         let candidates_c = discovery_candidates(Some(&bad_state), None, None, lib);
         assert!(
             candidates_c.is_empty(),
-            "symlinked state/modules/pdfium must be rejected: {candidates_c:?}"
+            "symlinked state/plugins/pdfium and state/modules/pdfium must be rejected: {candidates_c:?}"
         );
 
         // Case D: real trusted roots keep expected priority order (including Unix-style symlinked bin/python).
         let good_state = base.join("good_state");
+        fs::create_dir_all(good_state.join("plugins").join("pdfium")).unwrap();
         fs::create_dir_all(good_state.join("modules").join("pdfium")).unwrap();
 
         let py_venv = base.join("py_venv");
@@ -953,6 +1098,7 @@ mod tests {
 
         let candidates_d =
             discovery_candidates(Some(&good_state), Some(&exe_d), Some(&py_exe), lib);
+        let expected_plugin = good_state.join("plugins").join("pdfium").join(lib);
         let expected_state = good_state.join("modules").join("pdfium").join(lib);
         let expected_py = py_raw.join(lib);
         let expected_exe_dir = exe_dir_raw.join(lib);
@@ -969,13 +1115,139 @@ mod tests {
                     )
                 })
         };
+        let plugin_idx = pos(&expected_plugin);
         let state_idx = pos(&expected_state);
         let py_idx = pos(&expected_py);
         let exe_dir_idx = pos(&expected_exe_dir);
         let repo_idx = pos(&expected_repo);
+        assert!(plugin_idx < state_idx);
         assert!(state_idx < py_idx);
         assert!(py_idx < exe_dir_idx);
         assert!(exe_dir_idx < repo_idx);
+    }
+
+    #[test]
+    fn verify_plugin_pdfium_checks_receipt_hash_policy_and_links() {
+        let (_dir, base) = clean_tempdir();
+        let state = base.join("state");
+        let plugin_dir = state.join("plugins").join(PDFIUM_PLUGIN_ID);
+        fs::create_dir_all(&plugin_dir).unwrap();
+
+        let lib_name = Pdfium::pdfium_platform_library_name();
+        let lib_path = plugin_dir.join(&lib_name);
+        let payload = b"fake-pdfium-binary";
+        fs::write(&lib_path, payload).unwrap();
+        let sha256 = footnote_core::hash(payload);
+
+        let write_receipt = |id: &str, version: &str, abi: u32, platform: &str, hash: &str| {
+            let receipt = serde_json::json!({
+                "id": id,
+                "name": "PDFium",
+                "platform": platform,
+                "version": version,
+                "abi_version": abi,
+                "sha256": hash,
+                "size_bytes": payload.len(),
+                "source": "https://example.com",
+                "path": lib_path,
+                "installed_at": 1,
+                "verified_at": 1,
+            });
+            fs::write(
+                plugin_dir.join("installed.json"),
+                serde_json::to_vec(&receipt).unwrap(),
+            )
+            .unwrap();
+        };
+
+        let missing_policy = Some(base.join("missing-policy.json"));
+        let platform = footnote_search::device::current_platform();
+        let engine = env!("CARGO_PKG_VERSION");
+
+        // Missing receipt must fail.
+        assert!(verify_plugin_pdfium_at(&state, &lib_path, missing_policy.clone()).is_err());
+
+        // Valid receipt + matching hash must pass.
+        write_receipt(
+            PDFIUM_PLUGIN_ID,
+            engine,
+            PDFIUM_ABI_VERSION,
+            platform,
+            &sha256,
+        );
+        assert!(
+            verify_plugin_pdfium_at(&state, &lib_path, missing_policy.clone()).is_ok(),
+            "valid pdfium plugin install must verify"
+        );
+
+        // Wrong SHA-256 must fail.
+        write_receipt(
+            PDFIUM_PLUGIN_ID,
+            engine,
+            PDFIUM_ABI_VERSION,
+            platform,
+            &"0".repeat(64),
+        );
+        assert!(verify_plugin_pdfium_at(&state, &lib_path, missing_policy.clone()).is_err());
+
+        // Wrong engine version, ABI, platform, or id must fail.
+        write_receipt(
+            PDFIUM_PLUGIN_ID,
+            "0.0.0",
+            PDFIUM_ABI_VERSION,
+            platform,
+            &sha256,
+        );
+        assert!(verify_plugin_pdfium_at(&state, &lib_path, missing_policy.clone()).is_err());
+        write_receipt(
+            PDFIUM_PLUGIN_ID,
+            engine,
+            PDFIUM_ABI_VERSION + 1,
+            platform,
+            &sha256,
+        );
+        assert!(verify_plugin_pdfium_at(&state, &lib_path, missing_policy.clone()).is_err());
+        write_receipt(
+            PDFIUM_PLUGIN_ID,
+            engine,
+            PDFIUM_ABI_VERSION,
+            "other-arch",
+            &sha256,
+        );
+        assert!(verify_plugin_pdfium_at(&state, &lib_path, missing_policy.clone()).is_err());
+        write_receipt(
+            "other-plugin",
+            engine,
+            PDFIUM_ABI_VERSION,
+            platform,
+            &sha256,
+        );
+        assert!(verify_plugin_pdfium_at(&state, &lib_path, missing_policy.clone()).is_err());
+
+        // Policy forbid must fail even when receipt and hash match.
+        write_receipt(
+            PDFIUM_PLUGIN_ID,
+            engine,
+            PDFIUM_ABI_VERSION,
+            platform,
+            &sha256,
+        );
+        let policy_path = base.join("policy.json");
+        fs::write(
+            &policy_path,
+            r#"{"plugins": {"pdfium": {"action": "forbid", "reason": "no pdfium"}}}"#,
+        )
+        .unwrap();
+        let err = verify_plugin_pdfium_at(&state, &lib_path, Some(policy_path)).unwrap_err();
+        assert!(err.contains("no pdfium"), "{err}");
+
+        // Symlinked library leaf must fail when symlinks are permitted.
+        let outside = base.join("outside.bin");
+        fs::write(&outside, payload).unwrap();
+        let linked_lib = plugin_dir.join("linked_pdfium.bin");
+        if try_create_file_link(&outside, &linked_lib) {
+            assert!(verify_plugin_pdfium_at(&state, &linked_lib, missing_policy).is_err());
+        }
     }
 
     #[test]
