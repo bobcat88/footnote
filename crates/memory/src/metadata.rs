@@ -58,6 +58,10 @@ pub(crate) fn has_anchors(c: &Connection) -> Result<bool> {
     has_table(c, "memory_anchors")
 }
 
+pub(crate) fn has_handoff_context(c: &Connection) -> Result<bool> {
+    has_table(c, "memory_handoff_context")
+}
+
 fn has_origins(c: &Connection) -> Result<bool> {
     has_table(c, "memory_origin")
 }

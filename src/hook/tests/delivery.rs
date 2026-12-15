@@ -1910,3 +1910,173 @@ fn a_failed_daemon_spawn_does_not_drop_the_pipelined_recall() {
         "local recall result expected: {hits}"
     );
 }
+
+#[test]
+fn t3_subagent_env_detection_uses_binding_pack_preserves_handoff_and_skips_stop_block() {
+    let base_event = json!({"hook_event_name": "SessionStart", "session_id": "s1", "cwd": "."});
+    let normalized = Event::normalize(&base_event);
+
+    assert!(!is_subagent_event_with_env(
+        &base_event,
+        &normalized,
+        &|_| { None }
+    ));
+    assert!(!is_subagent_event_with_env(
+        &base_event,
+        &normalized,
+        &|k| match k {
+            "FOOTNOTE_SUBAGENT" | "T3_DELEGATED_TASK" => Some("0".into()),
+            "T3_PARENT_THREAD_ID" => Some("   ".into()),
+            "T3_THREAD_ID" => Some("main-thread-1".into()),
+            _ => None,
+        }
+    ));
+    for (var, val) in [
+        ("FOOTNOTE_SUBAGENT", "1"),
+        ("T3_DELEGATED_TASK", "1"),
+        ("T3_PARENT_THREAD_ID", "thread-parent-1"),
+        ("T3_THREAD_ID", "t3-delegated-task-abc"),
+    ] {
+        assert!(
+            is_subagent_event_with_env(&base_event, &normalized, &|k| {
+                (k == var).then(|| val.into())
+            }),
+            "expected {var}={val} to be detected as subagent"
+        );
+    }
+
+    let t = tempfile::tempdir().unwrap();
+    let repo = t.path().join("proj-repo");
+    fs::create_dir(&repo).unwrap();
+    let ok = Command::new("git")
+        .args(["init", "-q"])
+        .current_dir(&repo)
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .unwrap()
+        .success();
+    assert!(ok, "git init");
+
+    let state = t.path().join("state");
+    fs::create_dir_all(&state).unwrap();
+    let db = state.join("memory.db");
+    let project = crate::hook::project_of(&repo.to_string_lossy());
+    let wt_ctx = crate::hook::handoff_context_of(&repo.to_string_lossy());
+    assert!(wt_ctx.is_some());
+
+    let today = time::OffsetDateTime::now_utc().date().to_string();
+    let mut c = crate::app::open(&db, true).unwrap();
+    crate::memory::remember_in_context(
+        &mut c,
+        &json!([{
+            "kind": "preference",
+            "scope": "global",
+            "text": "Always keep edits minimal.",
+            "observed_at": today,
+            "tags": ["binding"]
+        }]),
+        &[],
+        "cli",
+        Some(&project),
+        None,
+    )
+    .unwrap();
+    crate::memory::remember_in_context(
+        &mut c,
+        &json!([{
+            "kind": "session",
+            "scope": project,
+            "text": "Coordinator unfinished handoff state.",
+            "observed_at": today,
+            "tags": ["handoff"]
+        }]),
+        &[],
+        "mcp",
+        Some(&project),
+        wt_ctx.as_deref(),
+    )
+    .unwrap();
+    drop(c);
+
+    let settings = Settings {
+        db: Some(db.clone()),
+        every_turns: 1,
+        ..Default::default()
+    };
+
+    // Subagent SessionStart via T3_PARENT_THREAD_ID gets Binding pack and does not consume handoff.
+    let sub_start = handle_with_env(
+        &state,
+        &settings,
+        &json!({
+            "hook_event_name": "SessionStart",
+            "session_id": "t3-sub-1",
+            "cwd": repo.to_string_lossy()
+        }),
+        &|k| (k == "T3_PARENT_THREAD_ID").then(|| "parent-thread".into()),
+    )
+    .unwrap()
+    .expect("subagent SessionStart returns binding context");
+    let sub_ctx = sub_start["hookSpecificOutput"]["additionalContext"]
+        .as_str()
+        .unwrap();
+    assert!(
+        sub_ctx.contains("Binding rules for this user and project"),
+        "expected Binding pack title, got: {sub_ctx}"
+    );
+    assert!(
+        !sub_ctx.contains("Coordinator unfinished handoff state."),
+        "subagent must not receive coordinator handoff: {sub_ctx}"
+    );
+
+    // Subagent Stop skips blocking SAVE/HANDOFF even with every_turns=1.
+    let _ = handle_with_env(
+        &state,
+        &settings,
+        &json!({
+            "hook_event_name": "UserPromptSubmit",
+            "session_id": "t3-sub-1",
+            "cwd": repo.to_string_lossy(),
+            "prompt": "do delegated work"
+        }),
+        &|k| (k == "T3_PARENT_THREAD_ID").then(|| "parent-thread".into()),
+    )
+    .unwrap();
+    let sub_stop = handle_with_env(
+        &state,
+        &settings,
+        &json!({
+            "hook_event_name": "Stop",
+            "session_id": "t3-sub-1",
+            "cwd": repo.to_string_lossy()
+        }),
+        &|k| (k == "T3_PARENT_THREAD_ID").then(|| "parent-thread".into()),
+    )
+    .unwrap();
+    assert!(
+        sub_stop.is_none(),
+        "T3 subagent Stop must be non-blocking: {sub_stop:?}"
+    );
+
+    // Coordinator SessionStart still receives the unconsumed handoff.
+    let coord_start = handle_with_env(
+        &state,
+        &settings,
+        &json!({
+            "hook_event_name": "SessionStart",
+            "session_id": "coord-1",
+            "cwd": repo.to_string_lossy()
+        }),
+        &|_| None,
+    )
+    .unwrap()
+    .expect("coordinator SessionStart returns pack");
+    let coord_ctx = coord_start["hookSpecificOutput"]["additionalContext"]
+        .as_str()
+        .unwrap();
+    assert!(
+        coord_ctx.contains("Coordinator unfinished handoff state."),
+        "coordinator must still receive the handoff: {coord_ctx}"
+    );
+}
