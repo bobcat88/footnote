@@ -6,6 +6,7 @@
 //! (`rust-analyzer scip` for Rust); Footnote keeps the project's definitions, references and who calls whom in one SQLite file.
 //! Every edge says how it was made (`origin`: `compiler` here); the tree-sitter pass for other languages comes later.
 mod bridges;
+pub mod cobol_dead;
 pub mod deep;
 pub mod io_map;
 mod lookup_shape;
@@ -16,6 +17,10 @@ pub mod scip;
 mod stakes;
 pub mod sync;
 mod ts;
+pub use cobol_dead::{
+    CobolDeadReport, DeadLabel, ProgramDeadReport, ProgramStatus, UNREFERENCED_IN_SOURCES,
+    analyze_cobol_source, cobol_dead_candidates,
+};
 pub use io_map::{DEFAULT_IO_LIMIT, IoMapOptions, MAX_IO_FILES, MAX_IO_LIMIT, io_map};
 pub use radius::{
     EDIT_IMPACT_DEPTH, EditImpact, EditSite, ImpactCounts, LineRange, Radius, Spread, SymbolImpact,

@@ -39,10 +39,10 @@ const COPY: &str = "COPY";
 const COPYBOOK_SIG: &str = "COPYBOOK ";
 
 /// The signature prefix that marks a program among the definitions (a label's signature is `NAME.` or `NAME SECTION.`).
-const PROGRAM_SIG: &str = "PROGRAM-ID. ";
+pub(crate) const PROGRAM_SIG: &str = "PROGRAM-ID. ";
 
 #[derive(Clone, Copy, PartialEq)]
-enum Kind {
+pub(crate) enum Kind {
     Word,
     Lit,
     CicsProgLit,
@@ -51,23 +51,23 @@ enum Kind {
     Other,
 }
 
-struct Tok {
-    kind: Kind,
+pub(crate) struct Tok {
+    pub(crate) kind: Kind,
     /// The word as written, or a literal's text without its quotes.
-    raw: String,
+    pub(crate) raw: String,
     /// `raw` in upper case (words only).
-    up: String,
-    row: i32,
-    col: i32,
-    end: i32,
+    pub(crate) up: String,
+    pub(crate) row: i32,
+    pub(crate) col: i32,
+    pub(crate) end: i32,
     /// First token of its line, and starting in area A (columns 8-11) of a fixed-format line.
-    area_a: bool,
+    pub(crate) area_a: bool,
     /// Read as free format.
-    free: bool,
+    pub(crate) free: bool,
 }
 
 impl Tok {
-    fn is(&self, w: &str) -> bool {
+    pub(crate) fn is(&self, w: &str) -> bool {
         self.kind == Kind::Word && self.up == w
     }
 }
@@ -148,7 +148,7 @@ pub(crate) fn exec_blocks(text: &str) -> Vec<ExecBlock> {
 }
 
 /// The tokens of a source file, comments, `EXEC` blocks and continuation lines handled.
-fn tokens(text: &str) -> (Vec<Tok>, i32) {
+pub(crate) fn tokens(text: &str) -> (Vec<Tok>, i32) {
     tokens_inner(text, None)
 }
 
@@ -516,7 +516,7 @@ fn push(out: &mut Vec<Tok>, t: Tok, exec: &mut Exec, blocks: Option<&mut Vec<Exe
 }
 
 /// Words a sentence of one word can be without being a paragraph name.
-fn statement_word(up: &str) -> bool {
+pub(crate) fn statement_word(up: &str) -> bool {
     // A scope terminator by name: `END-PROGRAM` and `End-Program` are legal paragraph names (CICS GenApp).
     matches!(
         up,
@@ -552,7 +552,7 @@ fn statement_word(up: &str) -> bool {
 }
 
 /// Words that follow `PERFORM` without naming a paragraph.
-fn perform_clause(up: &str) -> bool {
+pub(crate) fn perform_clause(up: &str) -> bool {
     matches!(
         up,
         "UNTIL" | "VARYING" | "WITH" | "TEST" | "FOREVER" | "AFTER"
@@ -1202,7 +1202,7 @@ pub(super) fn extract(src: &[u8], path: &str, out: &mut FileFacts) {
 
 /// What the tokens from a candidate name on make of it: 1 for `NAME .`, 2 for `NAME SECTION [n] .`, else `None`. The number is
 /// how many tokens the label takes.
-fn label_kind(toks: &[Tok]) -> Option<usize> {
+pub(crate) fn label_kind(toks: &[Tok]) -> Option<usize> {
     let second = toks.get(1)?;
     if second.kind == Kind::Period {
         return Some(1);
