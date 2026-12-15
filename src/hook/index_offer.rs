@@ -1,0 +1,352 @@
+use super::workspace::{CodeGraphSummary, code_block_depth2, product_enabled};
+use anyhow::{Context, Result, bail};
+use serde::{Deserialize, Serialize};
+use std::path::{Path, PathBuf};
+use std::time::Duration;
+
+/// Default suppression duration for `"later"` (7 days in seconds).
+#[cfg_attr(not(test), allow(dead_code))]
+pub(crate) const DEFAULT_LATER_TTL_SECS: u64 = 7 * 24 * 60 * 60;
+
+/// Schema version for persisted per-canonical-root indexing offer preferences.
+pub(crate) const PREF_SCHEMA_VERSION: u32 = 1;
+
+/// Persisted user decision for a workspace's first-time Code Graph indexing offer (#653, #656).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum OfferChoice {
+    Later,
+    Ignore,
+}
+
+/// Per-canonical-root preference stored under `<state>/code/index-offers/<key>.json`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct IndexOfferPref {
+    pub(crate) version: u32,
+    pub(crate) canonical_root: String,
+    pub(crate) choice: OfferChoice,
+    pub(crate) updated_at_unix: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) expires_at_unix: Option<u64>,
+}
+
+/// Result of probing the local Code Graph without subprocesses, recursive walks, or network.
+pub(crate) enum CodeGraphStatus {
+    Disabled,
+    Present(CodeGraphSummary),
+    Empty,
+    Inaccessible(String),
+    Absent,
+}
+
+/// Decision for the SessionStart hook regarding Code Graph indexing offers and diagnostics.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum OfferOutcome {
+    Silent,
+    Diagnostic(String),
+    Suggest(String),
+}
+
+/// Normalize `root` to an absolute path with `.` / `..` / trailing separators resolved.
+pub(crate) fn canonical_root(root: &Path) -> Result<PathBuf> {
+    let abs = crate::app::canonical(root)?;
+    Ok(abs.components().collect())
+}
+
+/// Stable 16-hex key derived from the canonical root path.
+#[must_use]
+pub(crate) fn root_key(canonical: &Path) -> String {
+    let hex = footnote_core::hash(canonical.to_string_lossy().as_bytes());
+    hex.get(..16).unwrap_or(&hex).to_string()
+}
+
+/// Path to the persisted per-canonical-root preference JSON file in `state`.
+pub(crate) fn pref_path(state: &Path, root: &Path) -> Result<PathBuf> {
+    let canon = canonical_root(root)?;
+    Ok(state
+        .join("code")
+        .join("index-offers")
+        .join(format!("{}.json", root_key(&canon))))
+}
+
+/// Read the persisted preference for `root`, returning `None` when absent.
+pub(crate) fn read_pref(state: &Path, root: &Path) -> Result<Option<IndexOfferPref>> {
+    let path = pref_path(state, root)?;
+    footnote_core::no_links(&path)?;
+    let bytes = match std::fs::read(&path) {
+        Ok(b) => b,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(e).with_context(|| format!("read {}", path.display())),
+    };
+    let pref: IndexOfferPref =
+        serde_json::from_slice(&bytes).with_context(|| format!("parse {}", path.display()))?;
+    if pref.version != PREF_SCHEMA_VERSION {
+        bail!(
+            "unsupported index-offer preference version {}",
+            pref.version
+        );
+    }
+    Ok(Some(pref))
+}
+
+#[cfg_attr(not(test), allow(dead_code))]
+fn write_pref(state: &Path, root: &Path, pref: &IndexOfferPref) -> Result<()> {
+    let path = pref_path(state, root)?;
+    footnote_core::no_links(&path)?;
+    if let Some(parent) = path.parent() {
+        footnote_core::state::ensure_private_dir(parent)?;
+    }
+    let bytes = serde_json::to_vec_pretty(pref)?;
+    crate::atomic::write_bytes_atomic(&path, &bytes)
+}
+
+/// Suppress indexing offers for `root` until `now_unix + ttl_secs` (7 days by default).
+#[cfg_attr(not(test), allow(dead_code))]
+pub(crate) fn set_later(
+    state: &Path,
+    root: &Path,
+    now_unix: u64,
+    ttl_secs: Option<u64>,
+) -> Result<IndexOfferPref> {
+    let canon = canonical_root(root)?;
+    let ttl = ttl_secs.unwrap_or(DEFAULT_LATER_TTL_SECS);
+    let pref = IndexOfferPref {
+        version: PREF_SCHEMA_VERSION,
+        canonical_root: canon.to_string_lossy().into_owned(),
+        choice: OfferChoice::Later,
+        updated_at_unix: now_unix,
+        expires_at_unix: Some(now_unix.saturating_add(ttl)),
+    };
+    write_pref(state, &canon, &pref)?;
+    Ok(pref)
+}
+
+/// Permanently suppress indexing offers for `root` (revocable via [`revoke_pref`]).
+#[cfg_attr(not(test), allow(dead_code))]
+pub(crate) fn set_ignore(state: &Path, root: &Path, now_unix: u64) -> Result<IndexOfferPref> {
+    let canon = canonical_root(root)?;
+    let pref = IndexOfferPref {
+        version: PREF_SCHEMA_VERSION,
+        canonical_root: canon.to_string_lossy().into_owned(),
+        choice: OfferChoice::Ignore,
+        updated_at_unix: now_unix,
+        expires_at_unix: None,
+    };
+    write_pref(state, &canon, &pref)?;
+    Ok(pref)
+}
+
+/// Remove any persisted indexing offer preference for `root`. Returns `true` if a file was removed.
+#[cfg_attr(not(test), allow(dead_code))]
+pub(crate) fn revoke_pref(state: &Path, root: &Path) -> Result<bool> {
+    let path = pref_path(state, root)?;
+    footnote_core::no_links(&path)?;
+    match std::fs::remove_file(&path) {
+        Ok(()) => Ok(true),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(false),
+        Err(e) => Err(e).with_context(|| format!("remove {}", path.display())),
+    }
+}
+
+/// Whether `pref` suppresses the indexing offer at `now_unix`.
+#[must_use]
+pub(crate) fn is_suppressed(pref: &IndexOfferPref, now_unix: u64) -> bool {
+    match pref.choice {
+        OfferChoice::Ignore => true,
+        OfferChoice::Later => pref.expires_at_unix.is_some_and(|exp| now_unix < exp),
+    }
+}
+
+fn classify_sqlite_error(err: &rusqlite::Error) -> &'static str {
+    match err {
+        rusqlite::Error::SqliteFailure(e, _)
+            if matches!(
+                e.code,
+                rusqlite::ErrorCode::DatabaseBusy | rusqlite::ErrorCode::DatabaseLocked
+            ) =>
+        {
+            "locked"
+        }
+        _ => "corrupt or unreadable",
+    }
+}
+
+fn probe_single_code_db(db_path: &Path) -> CodeGraphStatus {
+    let meta = match std::fs::symlink_metadata(db_path) {
+        Ok(m) => m,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return CodeGraphStatus::Absent,
+        Err(e) => {
+            return CodeGraphStatus::Inaccessible(format!("inaccessible ({})", e.kind()));
+        }
+    };
+    if footnote_core::no_links(db_path).is_err() || !meta.is_file() {
+        return CodeGraphStatus::Inaccessible("inaccessible (symlink or non-file)".to_string());
+    }
+    let conn = match rusqlite::Connection::open_with_flags(
+        db_path,
+        rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX,
+    ) {
+        Ok(c) => c,
+        Err(e) => return CodeGraphStatus::Inaccessible(classify_sqlite_error(&e).to_string()),
+    };
+    if let Err(e) = conn.busy_timeout(Duration::from_millis(50)) {
+        return CodeGraphStatus::Inaccessible(classify_sqlite_error(&e).to_string());
+    }
+    let mut stmt = match conn.prepare("SELECT path FROM files") {
+        Ok(s) => s,
+        Err(e) => return CodeGraphStatus::Inaccessible(classify_sqlite_error(&e).to_string()),
+    };
+    let rows = match stmt.query_map([], |r| r.get::<_, String>(0)) {
+        Ok(r) => r,
+        Err(e) => return CodeGraphStatus::Inaccessible(classify_sqlite_error(&e).to_string()),
+    };
+    let mut files = 0usize;
+    let mut blocks = std::collections::BTreeSet::new();
+    for row in rows {
+        match row {
+            Ok(path) => {
+                files = files.saturating_add(1);
+                blocks.insert(code_block_depth2(&path));
+            }
+            Err(e) => {
+                return CodeGraphStatus::Inaccessible(classify_sqlite_error(&e).to_string());
+            }
+        }
+    }
+    if files == 0 {
+        return CodeGraphStatus::Empty;
+    }
+    let sym_count = match conn.query_row(
+        "SELECT count(*) FROM symbols WHERE kind != 'module'",
+        [],
+        |r| r.get::<_, i64>(0),
+    ) {
+        Ok(n) => n,
+        Err(e) => return CodeGraphStatus::Inaccessible(classify_sqlite_error(&e).to_string()),
+    };
+    let symbols = usize::try_from(sym_count).unwrap_or(0);
+    let origin = conn
+        .query_row("SELECT value FROM meta WHERE key = 'origin'", [], |r| {
+            r.get::<_, String>(0)
+        })
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| {
+            !s.is_empty()
+                && s.len() <= 24
+                && s.bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
+        })
+        .unwrap_or_else(|| "compiler".to_string());
+    CodeGraphStatus::Present(CodeGraphSummary {
+        origin,
+        files,
+        blocks: blocks.len(),
+        symbols,
+    })
+}
+
+/// Probe the Code Graph across `main_root` and `cwd` without subprocesses or recursive walks.
+#[must_use]
+pub(crate) fn probe_code_graph_status(
+    state: &Path,
+    main_root: &Path,
+    cwd: &Path,
+) -> CodeGraphStatus {
+    if !product_enabled(state, "code") {
+        return CodeGraphStatus::Disabled;
+    }
+    let mut roots: Vec<&Path> = Vec::with_capacity(2);
+    if !main_root.as_os_str().is_empty() && main_root.is_dir() {
+        roots.push(main_root);
+    }
+    if cwd != main_root && !cwd.as_os_str().is_empty() && cwd.is_dir() {
+        roots.push(cwd);
+    }
+    let mut saw_empty = false;
+    for root in roots {
+        let Ok(db_path) = crate::app::code_db_in(state, root) else {
+            continue;
+        };
+        match probe_single_code_db(&db_path) {
+            CodeGraphStatus::Absent => continue,
+            CodeGraphStatus::Empty => {
+                saw_empty = true;
+            }
+            other => return other,
+        }
+    }
+    if saw_empty {
+        CodeGraphStatus::Empty
+    } else {
+        CodeGraphStatus::Absent
+    }
+}
+
+/// Single-level, non-recursive check for at least one real non-hidden entry in `root`.
+fn has_workspace_entries(root: &Path) -> bool {
+    if root.as_os_str().is_empty() || footnote_core::no_links(root).is_err() {
+        return false;
+    }
+    let Ok(entries) = std::fs::read_dir(root) else {
+        return false;
+    };
+    for entry in entries.flatten().take(64) {
+        let Ok(ft) = entry.file_type() else {
+            continue;
+        };
+        if ft.is_symlink() {
+            continue;
+        }
+        let Some(name) = entry.file_name().to_str().map(str::to_string) else {
+            continue;
+        };
+        if !name.starts_with('.') {
+            return true;
+        }
+    }
+    false
+}
+
+/// Evaluate whether to emit an indexing suggestion, a diagnostic, or stay silent.
+#[must_use]
+pub(crate) fn evaluate_offer_from_status(
+    state: &Path,
+    main_root: &Path,
+    cwd: &Path,
+    status: &CodeGraphStatus,
+    session_offered: bool,
+    now_unix: u64,
+) -> OfferOutcome {
+    match status {
+        CodeGraphStatus::Disabled | CodeGraphStatus::Present(_) | CodeGraphStatus::Empty => {
+            OfferOutcome::Silent
+        }
+        CodeGraphStatus::Inaccessible(reason) => OfferOutcome::Diagnostic(format!(
+            "Footnote: local code index is {reason}; skipping indexing offer. Check permissions or run `footnote doctor` (do not run `footnote code-index` without human confirmation)."
+        )),
+        CodeGraphStatus::Absent => {
+            if session_offered {
+                return OfferOutcome::Silent;
+            }
+            let check_root = if !main_root.as_os_str().is_empty() && main_root.is_dir() {
+                main_root
+            } else {
+                cwd
+            };
+            if !has_workspace_entries(check_root) {
+                return OfferOutcome::Silent;
+            }
+            match read_pref(state, check_root) {
+                Ok(Some(pref)) if is_suppressed(&pref, now_unix) => OfferOutcome::Silent,
+                Ok(_) => OfferOutcome::Suggest(
+                    "Footnote: this workspace is not yet indexed for code navigation. Ask the user for confirmation before running `footnote code-index` (human confirmation required; never run automatically)."
+                        .to_string(),
+                ),
+                Err(err) => OfferOutcome::Diagnostic(format!(
+                    "Footnote: code-index preference file is unreadable ({err}); skipping indexing offer."
+                )),
+            }
+        }
+    }
+}

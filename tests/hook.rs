@@ -1073,6 +1073,10 @@ fn pack_recall_save_and_stop_loop_match_the_existing_contract() {
         st.as_object_mut().unwrap().remove("reset_epoch"),
         Some(json!(1))
     );
+    // One-time Code Graph indexing offer flag (#653): boolean only, never text.
+    if let Some(offered) = st.as_object_mut().unwrap().remove("code_index_offered") {
+        assert_eq!(offered, json!(true));
+    }
     assert_eq!(
         st,
         json!({"turns":3,"asked_at":3,"embed":false,"handoff_asked":false})

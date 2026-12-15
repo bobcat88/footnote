@@ -3,6 +3,8 @@ mod budget;
 mod daemon;
 mod delivery;
 mod git;
+#[cfg(feature = "code")]
+pub(crate) mod index_offer;
 mod post_tool;
 mod pre_tool;
 mod untrusted;
@@ -42,7 +44,8 @@ use self::untrusted::{idle_handoff_minutes_hit, scan_skills, transcript_model, t
 use self::untrusted::{scan_untrusted_transcript, watch_skills};
 #[cfg(feature = "code")]
 use self::workspace::{
-    WORKSPACE_CAPABILITIES_SCORE, probe_cold_workspace_orientation, probe_workspace_capabilities,
+    WORKSPACE_CAPABILITIES_SCORE, probe_cold_workspace_orientation,
+    probe_workspace_capabilities_with_code,
 };
 
 use crate::session_context::Delivery;
@@ -398,6 +401,9 @@ struct Session {
     /// Whether the large-diff slice cue was already shown in this session (#330).
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     diff_slice_shown: bool,
+    /// Whether the one-time Code Graph indexing suggestion was already emitted in this session (#653).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    code_index_offered: bool,
     /// Whether this session was already asked for a skill edit (#446): at most once.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     skill_edit_asked: bool,
@@ -1023,24 +1029,71 @@ fn handle_session_start(cx: EventCtx<'_>) -> Result<Option<Value>> {
         );
     }
     #[cfg(feature = "code")]
-    if !binding
-        && let Some(cap_line) =
-            probe_workspace_capabilities(state, Path::new(&main_root), Path::new(&e.cwd)).or_else(
+    let mut pending_offer_text: Option<String> = None;
+    #[cfg(feature = "code")]
+    if !binding {
+        let main_root_path = Path::new(&main_root);
+        let cwd_path = Path::new(&e.cwd);
+        let code_status = index_offer::probe_code_graph_status(state, main_root_path, cwd_path);
+        let code_summary = match &code_status {
+            index_offer::CodeGraphStatus::Present(summary) => Some(summary),
+            _ => None,
+        };
+        if let Some(cap_line) =
+            probe_workspace_capabilities_with_code(state, main_root_path, code_summary).or_else(
                 || {
                     s.lean_rules
-                        .then(|| probe_cold_workspace_orientation(Path::new(&main_root)))
+                        .then(|| probe_cold_workspace_orientation(main_root_path))
                         .flatten()
                 },
             )
-    {
-        alloc.push_block(
-            TurnSection::WorkspaceCapabilities,
-            WORKSPACE_CAPABILITIES_SCORE,
-            0,
-            cap_line,
-        );
+        {
+            alloc.push_block(
+                TurnSection::WorkspaceCapabilities,
+                WORKSPACE_CAPABILITIES_SCORE,
+                0,
+                cap_line,
+            );
+        }
+        let state_initialized =
+            db.exists() || state.join("code.json").exists() || state.join("code").exists();
+        if state_initialized {
+            match index_offer::evaluate_offer_from_status(
+                state,
+                main_root_path,
+                cwd_path,
+                &code_status,
+                st.code_index_offered,
+                now_unix_ms() / 1000,
+            ) {
+                index_offer::OfferOutcome::Silent => {}
+                index_offer::OfferOutcome::Diagnostic(diag) => {
+                    alloc.push_block(
+                        TurnSection::WorkspaceCapabilities,
+                        WORKSPACE_CAPABILITIES_SCORE - 0.01,
+                        1,
+                        diag,
+                    );
+                }
+                index_offer::OfferOutcome::Suggest(offer) => {
+                    pending_offer_text = Some(offer.clone());
+                    alloc.push_block(
+                        TurnSection::WorkspaceCapabilities,
+                        WORKSPACE_CAPABILITIES_SCORE - 0.01,
+                        1,
+                        offer,
+                    );
+                }
+            }
+        }
     }
     let allocated = alloc.allocate();
+    #[cfg(feature = "code")]
+    if let Some(offer) = pending_offer_text
+        && allocated.text.contains(&offer)
+    {
+        st.code_index_offered = true;
+    }
     let mut pack_selected_vals: Vec<Value> = Vec::new();
     let mut branch_selected_vals: Vec<Value> = Vec::new();
     for (section, m, delivered) in &allocated.memories {

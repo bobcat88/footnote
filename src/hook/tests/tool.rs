@@ -1177,7 +1177,8 @@ fn branch_cue_working_tree_diff_and_repo_filter_guard() {
         ..Default::default()
     };
 
-    // Clean `main` checkout -> zero noise.
+    // Clean `main` checkout -> zero branch-cue noise (disable code offer to isolate branch cue).
+    fs::write(state.join("code.json"), r#"{"enabled":false}"#).unwrap();
     assert!(
         handle(
             &state,

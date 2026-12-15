@@ -1178,17 +1178,17 @@ fn session_start_surfaces_cold_workspace_orientation_only_when_lean_rules_enable
         })
     };
 
-    // With lean_rules=false and no Code Graph/memories, SessionStart stays silent (0B).
+    // With lean_rules=false and no Code Graph/memories, SessionStart omits cold workspace orientation.
     let no_lean = Settings {
         resident: false,
         clean_days: 0,
         lean_rules: false,
         ..Default::default()
     };
+    let no_lean_ctx = hook_context(handle(&state, &no_lean, &ev("cold-nolean")).unwrap());
     assert!(
-        handle(&state, &no_lean, &ev("cold-nolean"))
-            .unwrap()
-            .is_none()
+        !no_lean_ctx.contains("Footnote workspace: "),
+        "{no_lean_ctx}"
     );
 
     // With lean_rules=true, cold unindexed repos still get top/git/scripts orientation.
