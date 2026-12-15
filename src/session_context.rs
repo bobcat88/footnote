@@ -60,6 +60,8 @@ struct RawFileBinding {
     session: String,
     project: String,
     cwd: PathBuf,
+    #[serde(default)]
+    conversation_id: Option<String>,
 }
 
 /// Validated session-context binding shared between hooks and MCP.
@@ -69,6 +71,36 @@ pub(crate) struct Binding {
     kind: BindingKind,
     project: String,
     cwd: PathBuf,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    conversation_id: Option<String>,
+}
+
+/// Environment variables checked (in priority order) to isolate concurrent
+/// conversations/threads sharing the same parent process and workspace.
+const CONVERSATION_ID_ENV_VARS: &[&str] = &[
+    "FOOTNOTE_CONVERSATION_ID",
+    "T3_THREAD_ID",
+    "CLAUDE_SESSION_ID",
+    "CODEX_THREAD_ID",
+    "FOOTNOTE_SESSION",
+];
+
+fn conversation_id_from_env_with<F>(mut get_var: F) -> Option<String>
+where
+    F: FnMut(&str) -> Option<String>,
+{
+    for name in CONVERSATION_ID_ENV_VARS {
+        if let Some(val) = get_var(name) {
+            let trimmed = val.trim();
+            if !trimmed.is_empty()
+                && trimmed.chars().count() <= 256
+                && !trimmed.chars().any(char::is_control)
+            {
+                return Some(trimmed.to_string());
+            }
+        }
+    }
+    None
 }
 
 fn normalize_project(raw: &str) -> String {
@@ -120,13 +152,32 @@ impl Binding {
             },
             project: raw.project,
             cwd: raw.cwd,
+            conversation_id: raw.conversation_id.or_else(Self::conversation_id_from_env),
         }
         .validate()
     }
 
+    /// Resolve the active conversation/thread discriminator from process environment.
+    #[must_use]
+    pub(crate) fn conversation_id_from_env() -> Option<String> {
+        conversation_id_from_env_with(|name| std::env::var(name).ok())
+    }
+
     /// Construct a validated parent-process binding for `(proc, project, cwd)`.
+    #[cfg(test)]
     #[must_use]
     pub(crate) fn from_process(proc: ProcessIdentity, project: &str, cwd: &Path) -> Option<Self> {
+        Self::from_process_with_conversation(proc, project, cwd, None)
+    }
+
+    /// Construct a validated parent-process binding for `(proc, project, cwd, conversation_id)`.
+    #[must_use]
+    pub(crate) fn from_process_with_conversation(
+        proc: ProcessIdentity,
+        project: &str,
+        cwd: &Path,
+        conversation_id: Option<&str>,
+    ) -> Option<Self> {
         let abs_cwd = if cwd.is_absolute() {
             cwd.to_path_buf()
         } else {
@@ -139,13 +190,15 @@ impl Binding {
             },
             project: normalize_project(project),
             cwd: abs_cwd,
+            conversation_id: conversation_id.map(str::to_string),
         }
         .validate()
     }
 
     /// Resolve the binding for an MCP client process (`serve --mcp` or `mcp` proxy).
     /// Honors `FOOTNOTE_CONTEXT_SESSION_FILE` exclusively when set; otherwise binds
-    /// to the immediate parent agent process `(ppid, start_time, project, cwd)`.
+    /// to the immediate parent agent process `(ppid, start_time, project, cwd)` and
+    /// any active conversation/thread env discriminator.
     #[must_use]
     pub(crate) fn load_for_mcp(project: Option<&str>, cwd: &Path) -> Option<Self> {
         if Self::has_explicit_env() {
@@ -153,7 +206,8 @@ impl Binding {
         }
         let project = project?;
         let parent = current_parent_process()?;
-        Self::from_process(parent, project, cwd)
+        let conv_id = Self::conversation_id_from_env();
+        Self::from_process_with_conversation(parent, project, cwd, conv_id.as_deref())
     }
 
     /// Resolve bindings for a hook invocation.
@@ -174,12 +228,16 @@ impl Binding {
         let Some(parent) = current_parent_process() else {
             return out;
         };
-        if let Some(b) = Self::from_process(parent, project, cwd) {
+        let conv_id = Self::conversation_id_from_env();
+        if let Some(b) =
+            Self::from_process_with_conversation(parent, project, cwd, conv_id.as_deref())
+        {
             out.push(b);
         }
         if let Some(grandparent) = hook_shell_grandparent(parent)
             && grandparent != parent
-            && let Some(b) = Self::from_process(grandparent, project, cwd)
+            && let Some(b) =
+                Self::from_process_with_conversation(grandparent, project, cwd, conv_id.as_deref())
         {
             out.push(b);
         }
@@ -209,6 +267,15 @@ impl Binding {
                 if *parent_pid == 0 || *parent_start == 0 {
                     return None;
                 }
+            }
+        }
+        if let Some(raw_conv) = self.conversation_id.take() {
+            let trimmed = raw_conv.trim();
+            if !trimmed.is_empty() {
+                if trimmed.chars().count() > 256 || trimmed.chars().any(char::is_control) {
+                    return None;
+                }
+                self.conversation_id = Some(trimmed.to_string());
             }
         }
         self.project = project;
@@ -251,7 +318,7 @@ impl Binding {
     }
 
     #[must_use]
-    fn key(&self, db: &Path) -> Option<[u8; 32]> {
+    pub(crate) fn key(&self, db: &Path) -> Option<[u8; 32]> {
         let db = db.canonicalize().ok()?;
         let mut hash = Sha256::new();
         let mut feed = |field: &[u8]| {
@@ -275,6 +342,10 @@ impl Binding {
         feed(self.project.as_bytes());
         feed(self.cwd.as_os_str().as_encoded_bytes());
         feed(db.as_os_str().as_encoded_bytes());
+        if let Some(conv_id) = self.conversation_id.as_deref().filter(|s| !s.is_empty()) {
+            feed(b"conv");
+            feed(conv_id.as_bytes());
+        }
         Some(hash.finalize())
     }
 
@@ -1174,6 +1245,7 @@ mod tests {
             },
             project: "proj".into(),
             cwd: cwd.clone(),
+            conversation_id: None,
         };
         let mut framed = Vec::new();
         for field in [
@@ -1204,6 +1276,7 @@ mod tests {
                 },
                 project: "project".into(),
                 cwd: root.path().canonicalize().unwrap(),
+                conversation_id: None,
             }
             .validate()
             .unwrap()
@@ -1702,5 +1775,117 @@ mod tests {
         );
         assert_eq!(parse_ps_output(1, out), None);
         assert_eq!(parse_ps_output(0, out), None);
+    }
+
+    #[test]
+    fn binding_key_isolates_conversation_ids_and_preserves_fallback() {
+        let root = tempfile::tempdir().unwrap();
+        let state_dir = root.path().join("memory-hook");
+        let cwd = root.path().join("repo");
+        fs::create_dir_all(&cwd).unwrap();
+        let db = root.path().join("memory.db");
+        fs::write(&db, "").unwrap();
+
+        let proc_id = ProcessIdentity {
+            pid: 5100,
+            start_time: 20_000_001,
+        };
+
+        // (a) Distinct conversation IDs in the same workspace produce distinct keys
+        // and never overwrite each other's delivery state.
+        let bind_conv_1 =
+            Binding::from_process_with_conversation(proc_id, "alpha", &cwd, Some("conv-1"))
+                .unwrap();
+        let bind_conv_2 =
+            Binding::from_process_with_conversation(proc_id, "alpha", &cwd, Some("conv-2"))
+                .unwrap();
+        let key_1 = bind_conv_1.key(&db).unwrap();
+        let key_2 = bind_conv_2.key(&db).unwrap();
+        assert_ne!(key_1, key_2);
+        assert_ne!(
+            bind_conv_1.process_filenames(&db),
+            bind_conv_2.process_filenames(&db)
+        );
+
+        let mut d1 = Delivery::new(&bind_conv_1, &db).unwrap();
+        assert!(d1.note_verified(101, "alpha", "Thread one memory."));
+        save_process_delivery(&state_dir, &bind_conv_1, &db, &d1).unwrap();
+
+        let mut d2 = Delivery::new(&bind_conv_2, &db).unwrap();
+        assert!(d2.note_verified(202, "alpha", "Thread two memory."));
+        save_process_delivery(&state_dir, &bind_conv_2, &db, &d2).unwrap();
+
+        let loaded_1 = load_process_delivery(&state_dir, &bind_conv_1, &db).unwrap();
+        let loaded_2 = load_process_delivery(&state_dir, &bind_conv_2, &db).unwrap();
+        assert_eq!(loaded_1.shown_ids().collect::<Vec<_>>(), vec![101]);
+        assert_eq!(loaded_2.shown_ids().collect::<Vec<_>>(), vec![202]);
+
+        // (b) Same conversation ID is deterministic (including whitespace trimming & serde roundtrip).
+        let bind_conv_1_again =
+            Binding::from_process_with_conversation(proc_id, "alpha", &cwd, Some("  conv-1  "))
+                .unwrap();
+        assert_eq!(bind_conv_1_again.key(&db), Some(key_1));
+        let roundtrip: Binding =
+            serde_json::from_value(serde_json::to_value(&bind_conv_1).unwrap())
+                .ok()
+                .and_then(Binding::validate)
+                .unwrap();
+        assert_eq!(roundtrip.key(&db), Some(key_1));
+
+        // (c) Empty/unset conversation ID preserves backwards-compatible fallback key.
+        let bind_none = Binding::from_process(proc_id, "alpha", &cwd).unwrap();
+        let bind_empty =
+            Binding::from_process_with_conversation(proc_id, "alpha", &cwd, Some("")).unwrap();
+        let bind_spaces =
+            Binding::from_process_with_conversation(proc_id, "alpha", &cwd, Some("   ")).unwrap();
+        let fallback_key = bind_none.key(&db).unwrap();
+        assert_eq!(bind_empty.key(&db), Some(fallback_key));
+        assert_eq!(bind_spaces.key(&db), Some(fallback_key));
+        assert_ne!(fallback_key, key_1);
+        assert_ne!(fallback_key, key_2);
+
+        // Verify fallback key matches the legacy hash without any "conv" field.
+        let canon_cwd = cwd.canonicalize().unwrap();
+        let canon_db = db.canonicalize().unwrap();
+        let mut expected = Sha256::new();
+        for field in [
+            b"proc".as_slice(),
+            &proc_id.pid.to_le_bytes(),
+            &proc_id.start_time.to_le_bytes(),
+            b"alpha",
+            canon_cwd.as_os_str().as_encoded_bytes(),
+            canon_db.as_os_str().as_encoded_bytes(),
+        ] {
+            expected.update((field.len() as u64).to_le_bytes());
+            expected.update(field);
+        }
+        assert_eq!(fallback_key, expected.finalize());
+
+        // Control characters in conversation_id fail closed in validate().
+        assert!(
+            Binding::from_process_with_conversation(proc_id, "alpha", &cwd, Some("bad\nid"))
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn conversation_id_from_env_precedence_and_empty_skip() {
+        let resolved = conversation_id_from_env_with(|name| match name {
+            "FOOTNOTE_CONVERSATION_ID" => Some("   ".to_string()),
+            "T3_THREAD_ID" => Some("t3-thread-42".to_string()),
+            "CLAUDE_SESSION_ID" => Some("claude-99".to_string()),
+            _ => None,
+        });
+        assert_eq!(resolved.as_deref(), Some("t3-thread-42"));
+
+        let explicit = conversation_id_from_env_with(|name| match name {
+            "FOOTNOTE_CONVERSATION_ID" => Some("explicit-conv".to_string()),
+            "T3_THREAD_ID" => Some("t3-thread-42".to_string()),
+            _ => None,
+        });
+        assert_eq!(explicit.as_deref(), Some("explicit-conv"));
+
+        let none_set = conversation_id_from_env_with(|_| None);
+        assert_eq!(none_set, None);
     }
 }
