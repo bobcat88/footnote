@@ -44,16 +44,35 @@ pub fn anchored(c: &Connection, anchors: &[String], limit: usize) -> Result<Vec<
     if !has_anchors(c)? || anchors.is_empty() {
         return Ok(vec![]);
     }
-    let mut s = c.prepare(&format!(
+    let map_row = |r: &rusqlite::Row<'_>| {
+        Ok(json!({
+            "id": r.get::<_, i64>(0)?,
+            "text": r.get::<_, String>(1)?,
+            "observed_at": r.get::<_, String>(2)?,
+        }))
+    };
+    if let [single] = anchors {
+        let mut s = c.prepare_cached(&format!(
+            "SELECT ch.id, ch.text, m.observed_at FROM memory_anchors a JOIN sources s ON s.id=a.source_id
+             JOIN memories m ON m.source_id=s.id JOIN chunks ch ON ch.source_id=s.id
+             WHERE {} AND a.anchor = ?1
+             ORDER BY m.observed_at DESC, ch.id DESC LIMIT ?2",
+            live_where(ScopeFilter::Any)
+        ))?;
+        let rows = s.query_map(params![single, limit as i64], map_row)?;
+        return Ok(rows.collect::<rusqlite::Result<_>>()?);
+    }
+    let mut s = c.prepare_cached(&format!(
         "SELECT DISTINCT ch.id, ch.text, m.observed_at FROM memory_anchors a JOIN sources s ON s.id=a.source_id
          JOIN memories m ON m.source_id=s.id JOIN chunks ch ON ch.source_id=s.id
          WHERE {} AND a.anchor IN (SELECT value FROM json_each(?1))
          ORDER BY m.observed_at DESC, ch.id DESC LIMIT ?2",
         live_where(ScopeFilter::Any)
     ))?;
-    let rows = s.query_map(params![serde_json::to_string(anchors)?, limit as i64], |r| {
-        Ok(json!({"id": r.get::<_, i64>(0)?, "text": r.get::<_, String>(1)?, "observed_at": r.get::<_, String>(2)?}))
-    })?;
+    let rows = s.query_map(
+        params![serde_json::to_string(anchors)?, limit as i64],
+        map_row,
+    )?;
     Ok(rows.collect::<rusqlite::Result<_>>()?)
 }
 
@@ -68,42 +87,74 @@ pub fn anchored_in_scope(
     if !has_anchors(c)? || anchors.is_empty() || limit == 0 {
         return Ok(vec![]);
     }
-    let mut normalized: Vec<String> = anchors.iter().filter_map(|a| anchor(a)).collect();
-    normalized.sort_unstable();
-    normalized.dedup();
-    if normalized.is_empty() {
-        return Ok(vec![]);
+    let mut single_buf: Option<String> = None;
+    let mut normalized: Vec<String> = Vec::new();
+    if let [raw] = anchors {
+        let Some(norm) = anchor(raw) else {
+            return Ok(vec![]);
+        };
+        single_buf = Some(norm);
+    } else {
+        normalized = anchors.iter().filter_map(|a| anchor(a)).collect();
+        normalized.sort_unstable();
+        normalized.dedup();
+        if normalized.is_empty() {
+            return Ok(vec![]);
+        }
+        if normalized.len() == 1 {
+            single_buf = normalized.pop();
+        }
     }
-    let mut s = c.prepare(&format!(
-        "SELECT DISTINCT ch.id, m.kind, {MEMORY_SCOPE}, m.observed_at, ch.text
-         FROM memory_anchors a
-         JOIN sources s ON s.id=a.source_id
-         JOIN memories m ON m.source_id=s.id
-         JOIN chunks ch ON ch.source_id=s.id
-         WHERE {}
-           AND a.anchor IN (SELECT value FROM json_each(?2))
-         ORDER BY CASE WHEN m.kind='fix' THEN 0 ELSE 1 END, m.observed_at DESC, ch.id DESC
-         LIMIT ?3",
-        live_where(ScopeFilter::GlobalOrOptional("?1"))
-    ))?;
-    let rows = s
-        .query_map(
+
+    let scoped_project = project.map(normalize_scope);
+    let map_row = |r: &rusqlite::Row<'_>| {
+        Ok((
+            r.get::<_, i64>(0)?,
+            r.get::<_, String>(1)?,
+            r.get::<_, String>(2)?,
+            r.get::<_, String>(3)?,
+            r.get::<_, String>(4)?,
+        ))
+    };
+    let rows = if let Some(single) = single_buf {
+        let mut s = c.prepare_cached(&format!(
+            "SELECT ch.id, m.kind, {MEMORY_SCOPE}, m.observed_at, ch.text
+             FROM memory_anchors a
+             JOIN sources s ON s.id=a.source_id
+             JOIN memories m ON m.source_id=s.id
+             JOIN chunks ch ON ch.source_id=s.id
+             WHERE {}
+               AND a.anchor = ?2
+             ORDER BY CASE WHEN m.kind='fix' THEN 0 ELSE 1 END, m.observed_at DESC, ch.id DESC
+             LIMIT ?3",
+            live_where(ScopeFilter::GlobalOrOptional("?1"))
+        ))?;
+        s.query_map(params![scoped_project, single, limit as i64], map_row)?
+            .collect::<rusqlite::Result<Vec<_>>>()?
+    } else {
+        let mut s = c.prepare_cached(&format!(
+            "SELECT DISTINCT ch.id, m.kind, {MEMORY_SCOPE}, m.observed_at, ch.text
+             FROM memory_anchors a
+             JOIN sources s ON s.id=a.source_id
+             JOIN memories m ON m.source_id=s.id
+             JOIN chunks ch ON ch.source_id=s.id
+             WHERE {}
+               AND a.anchor IN (SELECT value FROM json_each(?2))
+             ORDER BY CASE WHEN m.kind='fix' THEN 0 ELSE 1 END, m.observed_at DESC, ch.id DESC
+             LIMIT ?3",
+            live_where(ScopeFilter::GlobalOrOptional("?1"))
+        ))?;
+        s.query_map(
             params![
-                project.map(normalize_scope),
+                scoped_project,
                 serde_json::to_string(&normalized)?,
                 limit as i64
             ],
-            |r| {
-                Ok((
-                    r.get::<_, i64>(0)?,
-                    r.get::<_, String>(1)?,
-                    r.get::<_, String>(2)?,
-                    r.get::<_, String>(3)?,
-                    r.get::<_, String>(4)?,
-                ))
-            },
+            map_row,
         )?
-        .collect::<rusqlite::Result<Vec<_>>>()?;
+        .collect::<rusqlite::Result<Vec<_>>>()?
+    };
+
     let row_ids: Vec<i64> = rows.iter().map(|(id, ..)| *id).collect();
     let hydrated = Hydrated::load(c, &row_ids)?;
     Ok(rows
@@ -667,3 +718,6 @@ mod tests {
         Ok(())
     }
 }
+
+#[cfg(test)]
+mod bench;
