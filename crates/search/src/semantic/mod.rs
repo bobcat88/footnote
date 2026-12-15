@@ -27,7 +27,8 @@ pub use self::rebuild::{
     rebuild_while_in_state, rebuild_with,
 };
 pub use self::search::{
-    ResolvedModel, embedded_among, embedded_with, resolve, search, search_resolved, similar_chunks,
+    ResolvedModel, embedded_among, embedded_with, resolve, search, search_resolved,
+    search_with_cap, similar_chunks,
 };
 
 pub const MIGRATION: &str = "CREATE TABLE embedding_models(identity TEXT PRIMARY KEY,manifest TEXT NOT NULL,helper_sha256 TEXT NOT NULL,dimension INTEGER NOT NULL); CREATE TABLE embeddings(model TEXT NOT NULL REFERENCES embedding_models(identity),kind TEXT NOT NULL,id INTEGER NOT NULL,signature TEXT NOT NULL,vector TEXT NOT NULL,PRIMARY KEY(model,kind,id)); CREATE TABLE IF NOT EXISTS embedding_generation(model TEXT PRIMARY KEY,gen INTEGER NOT NULL DEFAULT 0); CREATE TRIGGER IF NOT EXISTS embedding_generation_i AFTER INSERT ON embeddings BEGIN INSERT INTO embedding_generation(model,gen) VALUES(NEW.model,1) ON CONFLICT(model) DO UPDATE SET gen=gen+1; END; CREATE TRIGGER IF NOT EXISTS embedding_generation_u AFTER UPDATE OF signature,vector ON embeddings BEGIN INSERT INTO embedding_generation(model,gen) VALUES(NEW.model,1) ON CONFLICT(model) DO UPDATE SET gen=gen+1; END; CREATE TRIGGER IF NOT EXISTS embedding_generation_d AFTER DELETE ON embeddings BEGIN INSERT INTO embedding_generation(model,gen) VALUES(OLD.model,1) ON CONFLICT(model) DO UPDATE SET gen=gen+1; END;";

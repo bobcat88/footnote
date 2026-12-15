@@ -3365,3 +3365,57 @@ fn recall_per_session_diversity_caps_sessions_and_preserves_untagged() {
         assert!(got_untagged.contains(id));
     }
 }
+
+#[test]
+fn recall_per_session_overfetch_survives_noisy_session_beyond_20() {
+    let (_dir, mut c) = test_db();
+    let mut batch: Vec<serde_json::Value> = (0..25)
+        .map(|i| {
+            serde_json::json!({
+                "text": format!("quartz beacon quartz beacon quartz beacon item {i}"),
+                "kind": "fact",
+                "scope": "alpha",
+                "observed_at": "2026-12-01",
+                "session": "sess-a"
+            })
+        })
+        .collect();
+    for (i, sess) in ["sess-b", "sess-b", "sess-c", "sess-c"]
+        .into_iter()
+        .enumerate()
+    {
+        batch.push(serde_json::json!({
+            "text": format!("quartz beacon evidence {i}"),
+            "kind": "fact",
+            "scope": "alpha",
+            "observed_at": "2026-12-02",
+            "session": sess
+        }));
+    }
+    let ids = save_test(&mut c, serde_json::Value::Array(batch));
+    let sess_a = &ids[..25];
+    let sess_bc = &ids[25..];
+
+    let out = super::recall_with_options(
+        &c,
+        "quartz beacon",
+        Some("alpha"),
+        5,
+        &[],
+        &[],
+        super::RecallOptions {
+            per_session: Some(2),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let got: Vec<i64> = out["memories"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|m| m["id"].as_i64().unwrap())
+        .collect();
+    assert_eq!(got.len(), 5);
+    assert_eq!(got.iter().filter(|id| sess_a.contains(id)).count(), 2);
+    assert_eq!(got.iter().filter(|id| sess_bc.contains(id)).count(), 3);
+}

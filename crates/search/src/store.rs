@@ -1054,8 +1054,28 @@ pub fn search(
     limit: usize,
     filters: &crate::records::Filters,
 ) -> Result<Value> {
-    if q.len() > 512 || q.trim().is_empty() || !(1..=20).contains(&limit) {
-        bail!("query must be 1..512 bytes and limit 1..20");
+    search_with_max(c, q, limit, 20, filters)
+}
+
+/// Internal/over-fetch lexical search allowing `limit` up to [`crate::MAX_INTERNAL_LIMIT`].
+pub fn search_with_cap(
+    c: &Connection,
+    q: &str,
+    limit: usize,
+    filters: &crate::records::Filters,
+) -> Result<Value> {
+    search_with_max(c, q, limit, crate::MAX_INTERNAL_LIMIT, filters)
+}
+
+fn search_with_max(
+    c: &Connection,
+    q: &str,
+    limit: usize,
+    max_limit: usize,
+    filters: &crate::records::Filters,
+) -> Result<Value> {
+    if q.len() > 512 || q.trim().is_empty() || !(1..=max_limit).contains(&limit) {
+        bail!("query must be 1..512 bytes and limit 1..{max_limit}");
     }
     // Any query word may match and BM25 ranks the chunks. Requiring every word returned nothing for natural-language questions
     // (bench v1: SciFact nDCG@10 0.017 with AND, 0.663 with OR).
