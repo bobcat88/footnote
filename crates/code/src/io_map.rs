@@ -796,9 +796,14 @@ fn is_cobol_ext(ext: &str) -> bool {
     matches!(ext, "cbl" | "cob" | "cobol" | "cpy" | "copy")
 }
 
+fn is_jcl_ext(ext: &str) -> bool {
+    matches!(ext, "jcl" | "proc" | "prc")
+}
+
 fn is_analyzable_source(path: &str) -> bool {
     let ext = file_ext(path).to_ascii_lowercase();
     is_cobol_ext(&ext)
+        || is_jcl_ext(&ext)
         || matches!(
             ext.as_str(),
             "rs" | "ts"
@@ -882,6 +887,10 @@ fn analyze_source_file(
     let ext = file_ext(path).to_ascii_lowercase();
     if is_cobol_ext(&ext) {
         scan_cobol_exec_io(text, path, ranges, collector);
+        return;
+    }
+    if is_jcl_ext(&ext) {
+        scan_jcl_dd_io(text, path, ranges, collector);
         return;
     }
     let is_sql_file = ext == "sql";
@@ -977,6 +986,30 @@ fn analyze_source_file(
         extract_config_refs(trimmed, path, line_no, collector);
         extract_sql_tables(trimmed, false, path, line_no, collector);
         extract_routes(trimmed, lang, path, line_no, collector);
+    }
+}
+
+/// Extracts `DD` datasets (`DSN=` / `DSNAME=`) from JCL sources (#293).
+fn scan_jcl_dd_io(
+    text: &str,
+    path: &str,
+    ranges: Option<&[(usize, usize)]>,
+    collector: &mut Collector,
+) {
+    for item in ts::jcl::jcl_dd_datasets(text) {
+        if !line_in_ranges(item.line, ranges) {
+            continue;
+        }
+        let dir = match item.disp.as_deref() {
+            Some("NEW" | "MOD") => Direction::Output,
+            _ => Direction::Input,
+        };
+        let detail = if item.dd_name.is_empty() {
+            "jcl:dd".to_string()
+        } else {
+            format!("jcl:dd:{}", item.dd_name)
+        };
+        collector.add(IoCategory::Files, &item.dsn, dir, &detail, path, item.line);
     }
 }
 
@@ -3359,5 +3392,40 @@ Create TABLE audit (id int)
             find("tables", "SQLCA").is_none(),
             "INCLUDE is not a table: {res}"
         );
+    }
+
+    #[test]
+    fn jcl_dd_datasets_record_files_and_directions() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        fs::create_dir_all(root.join("app/jcl")).unwrap();
+        fs::write(
+            root.join("app/jcl/POSTTRAN.jcl"),
+            "//POSTTRAN JOB 'POSTTRAN',CLASS=A
+//* Comment line
+//STEP15 EXEC PGM=CBTRN02C
+//TRANFILE DD DISP=SHR,
+//         DSN=AWS.M2.CARDDEMO.TRANSACT.VSAM.KSDS
+//DALYREJS DD DISP=(NEW,CATLG,DELETE),
+//         DSNAME=AWS.M2.CARDDEMO.DALYREJS(+1)
+",
+        )
+        .unwrap();
+
+        let res = io_map(None, root, IoMapOptions::default()).unwrap();
+        let find = |name: &str| {
+            res["files"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|v| v["name"] == name)
+                .cloned()
+        };
+        let tran = find("AWS.M2.CARDDEMO.TRANSACT.VSAM.KSDS").unwrap_or_else(|| panic!("{res}"));
+        assert_eq!(tran["direction"], "input");
+        assert_eq!(tran["detail"], "jcl:dd:TRANFILE");
+        let rejs = find("AWS.M2.CARDDEMO.DALYREJS(+1)").unwrap_or_else(|| panic!("{res}"));
+        assert_eq!(rejs["direction"], "output");
+        assert_eq!(rejs["detail"], "jcl:dd:DALYREJS");
     }
 }

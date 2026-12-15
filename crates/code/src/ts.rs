@@ -14,6 +14,7 @@ use tree_sitter::{Language, Node, Parser, Query, QueryCursor, Tree};
 
 mod c;
 pub(crate) mod cobol;
+pub(crate) mod jcl;
 mod link;
 mod resolve;
 
@@ -28,6 +29,7 @@ enum Lang {
     Go,
     C,
     Cobol,
+    Jcl,
 }
 
 fn lang_of(path: &str) -> Option<Lang> {
@@ -45,6 +47,7 @@ fn lang_of(path: &str) -> Option<Lang> {
         "cbl" | "cob" | "cobol" | "cpy" | "copy" | "CBL" | "COB" | "COBOL" | "CPY" | "COPY" => {
             Lang::Cobol
         }
+        "jcl" | "proc" | "prc" | "JCL" | "PROC" | "PRC" => Lang::Jcl,
         _ => return None,
     })
 }
@@ -60,6 +63,7 @@ pub(crate) fn lang_name(path: &str) -> Option<&'static str> {
         Lang::Go => "go",
         Lang::C => "c",
         Lang::Cobol => "cobol",
+        Lang::Jcl => "jcl",
     })
 }
 
@@ -74,8 +78,8 @@ pub(crate) fn lang_cache_key(path: &str) -> Option<&'static str> {
         Lang::Java => "java",
         Lang::Go => "go",
         Lang::C => "c",
-        // `cobol::extract` records path-relative metadata (`file` / program fallback), so skip cross-project sharing.
-        Lang::Cobol => return None,
+        // `cobol::extract` and `jcl::extract` record path-relative metadata (`file` / program / proc fallback), so skip cross-project sharing.
+        Lang::Cobol | Lang::Jcl => return None,
     })
 }
 
@@ -118,7 +122,7 @@ fn grammar(l: Lang) -> Option<(Language, &'static str, &'static str)> {
             "(import_spec) @imp",
         ),
         Lang::C => (tree_sitter_c::LANGUAGE.into(), c::TYPES, c::INCLUDES),
-        Lang::Cobol => return None,
+        Lang::Cobol | Lang::Jcl => return None,
     })
 }
 
@@ -821,6 +825,11 @@ fn extract_files(
                 // A line scanner, no grammar.
                 let mut f = FileFacts::default();
                 cobol::extract(src, path, &mut f);
+                f
+            } else if *l == Lang::Jcl {
+                // A line scanner, no grammar.
+                let mut f = FileFacts::default();
+                jcl::extract(src, path, &mut f);
                 f
             } else {
                 extract(l, src, &mut w, &compiled, rust_fields, closure_macros)
@@ -4047,7 +4056,7 @@ fn bindings(l: Lang, text: &str) -> Vec<(String, String)> {
             };
             vec![(bound, module)]
         }
-        Lang::Cobol => vec![],
+        Lang::Cobol | Lang::Jcl => vec![],
         // `#include "a/b.h"`: bound by its path as written, so a lookup by function name never meets it.
         Lang::C => {
             let path = c::include_path(text);
@@ -4293,7 +4302,7 @@ fn last_import_keyword_end(l: Lang, bytes: &[u8]) -> Option<usize> {
                 .as_ref()?,
             true,
         ),
-        Lang::Java | Lang::C | Lang::Cobol => return None,
+        Lang::Java | Lang::C | Lang::Cobol | Lang::Jcl => return None,
     };
 
     let mut last_end = None;
@@ -4669,7 +4678,7 @@ fn outside_import_lang(l: Lang, module: &str) -> Option<&'static str> {
         Lang::Js | Lang::Ts | Lang::Tsx => (!module.starts_with("node:")
             && !NODE_BUILTINS.split(' ').any(|s| s == head))
         .then_some("javascript"),
-        Lang::Java | Lang::C | Lang::Cobol => None,
+        Lang::Java | Lang::C | Lang::Cobol | Lang::Jcl => None,
     }
 }
 
@@ -4711,7 +4720,7 @@ fn source_import_queries(l: Lang) -> Option<&'static SourceImportQueries> {
         Lang::Js => &JS,
         Lang::Ts => &TS,
         Lang::Tsx => &TSX,
-        Lang::Java | Lang::C | Lang::Cobol => return None,
+        Lang::Java | Lang::C | Lang::Cobol | Lang::Jcl => return None,
     };
     slot.get_or_init(|| {
         let (language, _, default_imp) = grammar(l)?;
@@ -4799,7 +4808,7 @@ pub fn imports_in_source(lang: &str, text: &str) -> Vec<(&'static str, String)> 
                     }
                 }
             }
-            Lang::Java | Lang::C | Lang::Cobol => {}
+            Lang::Java | Lang::C | Lang::Cobol | Lang::Jcl => {}
         }
     }
     if let Some(dyn_q) = qs.dynamic_query.as_ref()
@@ -4912,7 +4921,8 @@ fn import_counts_with_stats(
     let mut js_stems: HashSet<String> = HashSet::new();
     let mut held: u64 = 0;
     for rel in &all {
-        let Some(l) = lang_of(rel).filter(|l| !matches!(l, Lang::Java | Lang::C | Lang::Cobol))
+        let Some(l) =
+            lang_of(rel).filter(|l| !matches!(l, Lang::Java | Lang::C | Lang::Cobol | Lang::Jcl))
         else {
             continue;
         };
@@ -8447,6 +8457,101 @@ procedure division.
             [
                 ("app/main.cbl".to_string(), "dynamic:TBL(IDX)".to_string()),
                 ("app/main.cbl".to_string(), "dynamic:WS-UNK-PGM".to_string()),
+            ]
+        );
+    }
+
+    #[test]
+    fn jcl_steps_procs_and_dd_datasets_link_in_graph() {
+        let prog1 = "       IDENTIFICATION DIVISION.
+       PROGRAM-ID. CBTRN02C.
+       PROCEDURE DIVISION.
+           GOBACK.
+";
+        let proc_prc = "\
+//REPROC   PROC
+//PRC001   EXEC PGM=IEFBR14
+//FILEIN   DD DISP=SHR,DSN=AWS.M2.CARDDEMO.TRANSACT.VSAM.KSDS
+//         PEND
+";
+        let implicit_proc = "\
+//BLDSTEP  EXEC PGM=CBTRN02C
+//INDD     DD DISP=SHR,DSN=AWS.M2.CARDDEMO.TRANSACT.VSAM.KSDS
+";
+        let job_jcl = "\
+//POSTTRAN JOB 'POSTTRAN',CLASS=A
+//* Inline proc
+//INLPROC  PROC
+//INLSTEP  EXEC PGM=CBTRN02C
+//         PEND
+//STEP05   EXEC PROC=REPROC
+//STEP10   EXEC INLPROC
+//STEP15   EXEC BLDPROC
+//STEP20   EXEC PGM=CBTRN02C
+//TRANFILE DD DISP=SHR,
+//            DSN=AWS.M2.CARDDEMO.TRANSACT.VSAM.KSDS
+//DALYREJS DD DISP=(NEW,CATLG,DELETE),
+//            DSNAME=AWS.M2.CARDDEMO.DALYREJS(+1)
+//STEP99   EXEC MISSINGP
+";
+        let refs = [
+            ("app/cbl/CBTRN02C.cbl", prog1),
+            ("app/proc/TRANREPT.prc", proc_prc),
+            ("app/proc/BLDPROC.proc", implicit_proc),
+            ("app/jcl/POSTTRAN.jcl", job_jcl),
+        ];
+        let (syms, rules) = c_project(&refs);
+        let jcl_syms = syms.iter().find(|s| s.0 == "app/jcl/POSTTRAN.jcl").unwrap();
+        assert!(jcl_syms.1.contains(&"POSTTRAN".to_string()));
+        assert!(jcl_syms.1.contains(&"INLPROC".to_string()));
+        assert!(jcl_syms.1.contains(&"STEP20".to_string()));
+        assert!(
+            rules.contains(
+                &"app/jcl/POSTTRAN.jcl\t4\tCBTRN02C\tapp/cbl/CBTRN02C.cbl\tjcl_program".to_string()
+            ),
+            "{rules:?}"
+        );
+        assert!(
+            rules.contains(
+                &"app/jcl/POSTTRAN.jcl\t6\tREPROC\tapp/proc/TRANREPT.prc\tjcl_proc".to_string()
+            ),
+            "{rules:?}"
+        );
+        assert!(
+            rules.contains(
+                &"app/jcl/POSTTRAN.jcl\t7\tINLPROC\tapp/jcl/POSTTRAN.jcl\tjcl_proc".to_string()
+            ),
+            "{rules:?}"
+        );
+        assert!(
+            rules.contains(
+                &"app/jcl/POSTTRAN.jcl\t8\tBLDPROC\tapp/proc/BLDPROC.proc\tjcl_proc".to_string()
+            ),
+            "{rules:?}"
+        );
+        assert!(
+            rules.contains(
+                &"app/jcl/POSTTRAN.jcl\t9\tCBTRN02C\tapp/cbl/CBTRN02C.cbl\tjcl_program".to_string()
+            ),
+            "{rules:?}"
+        );
+        assert!(
+            rules.iter().any(|r| r
+                .starts_with("app/jcl/POSTTRAN.jcl\t10\tAWS.M2.CARDDEMO.TRANSACT.VSAM.KSDS\t")
+                && r.ends_with("\tjcl_dataset")),
+            "{rules:?}"
+        );
+        assert!(
+            rules.contains(
+                &"app/jcl/POSTTRAN.jcl\t12\tAWS.M2.CARDDEMO.DALYREJS(+1)\tapp/jcl/POSTTRAN.jcl\tjcl_dataset".to_string()
+            ),
+            "{rules:?}"
+        );
+        assert_eq!(
+            unresolved_of(&refs),
+            [
+                ("app/jcl/POSTTRAN.jcl".to_string(), "MISSINGP".to_string()),
+                ("app/proc/TRANREPT.prc".to_string(), "IEFBR14".to_string()),
             ]
         );
     }

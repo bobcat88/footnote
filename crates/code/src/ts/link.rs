@@ -2,7 +2,7 @@
 //! names one, or is reported unresolved with its nearest candidates. Precision over recall: two candidates abstain.
 use super::resolve::{Resolver, Tables};
 use super::{
-    Base, Call, Def, Lang, Step, binds_locally, c, cobol, first, is_ident, narrow, package_of,
+    Base, Call, Def, Lang, Step, binds_locally, c, cobol, first, is_ident, jcl, narrow, package_of,
     resolve_js_alias,
 };
 use crate::scip::{
@@ -119,6 +119,8 @@ struct Linker<'a> {
     c_seen: Vec<HashSet<usize>>,
     /// COBOL: the programs, labels and copybooks of the project, by upper-case name.
     cobol_ix: cobol::Index,
+    /// JCL: the procs and datasets of the project, by upper-case name.
+    jcl_ix: jcl::Index,
 }
 
 impl<'a> Linker<'a> {
@@ -157,6 +159,7 @@ impl<'a> Linker<'a> {
                 |f| t.files[f].1 == Lang::Cobol,
                 |f| t.files[f].0.as_str(),
             ),
+            jcl_ix: jcl::index(t.defs, |f| t.files[f].1 == Lang::Jcl),
         }
     }
 
@@ -203,6 +206,7 @@ impl<'a> Linker<'a> {
         if scope.bare
             && lang != Lang::C
             && lang != Lang::Cobol
+            && lang != Lang::Jcl
             && binds_locally(
                 &self.texts[c.file],
                 &self.starts[c.file],
@@ -243,6 +247,7 @@ impl<'a> Linker<'a> {
                 ));
             }
             Lang::Cobol => return Target::found(cobol::target(c, &self.cobol_ix)),
+            Lang::Jcl => return Target::found(jcl::target(c, &self.jcl_ix, &self.cobol_ix)),
             _ => {}
         }
         if let Some((d, rule)) = self.typed(s) {
