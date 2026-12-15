@@ -67,10 +67,17 @@ fn is_busy(e: &anyhow::Error) -> bool {
 }
 
 fn read_blob(c: &Connection, sql: &str, p: &[&str]) -> Option<Vec<u8>> {
-    c.query_row(sql, rusqlite::params_from_iter(p), |r| r.get(0))
+    count_queried(1);
+    let mut stmt = c.prepare_cached(sql).ok()?;
+    let out: Option<Vec<u8>> = stmt
+        .query_row(rusqlite::params_from_iter(p), |r| r.get(0))
         .optional()
         .ok()
-        .flatten()
+        .flatten();
+    if let Some(ref b) = out {
+        count_bytes_read(b.len() as u64);
+    }
+    out
 }
 
 fn remove_sqlite_files(base: &Path) {
@@ -326,6 +333,78 @@ impl Snapshot {
     }
 }
 
+/// Fast path when `check_now` proved no files were added/removed and no folder mtimes moved: reuse `stamps` and
+/// `stamp_dirs` from the previous graph instead of spawning `git ls-files` and walking empty folders.
+fn snapshot_from_stamps(root: &Path, old: &Old, before: &Freshness) -> Option<Snapshot> {
+    if !before.tracked
+        || !before.added.is_empty()
+        || !before.missing.is_empty()
+        || before.touched != 0
+        || before.truncated.is_some()
+    {
+        return None;
+    }
+    let graph = old.graph.borrow();
+    let c = graph.as_ref()?;
+    if !stamps_usable(c) || meta(c, "parser_truncated").is_some() {
+        return None;
+    }
+    let edited: HashSet<&str> = before.edited.iter().map(String::as_str).collect();
+    let mut all = Vec::new();
+    let mut inputs = Vec::new();
+    {
+        let mut q = c
+            .prepare("SELECT path, size, mtime, sha256 FROM stamps ORDER BY path")
+            .ok()?;
+        let rows = q
+            .query_map([], |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, i64>(1)?,
+                    r.get::<_, i64>(2)?,
+                    r.get::<_, String>(3)?,
+                ))
+            })
+            .ok()?;
+        for row in rows {
+            let (path, size, mtime, sha) = row.ok()?;
+            if path.ends_with(".h") {
+                return None;
+            }
+            if is_input(&path) || path == ts::IGNORE_FILE || path == ".gitignore" {
+                if edited.contains(path.as_str()) {
+                    if let Some(s) = stamp_file(root, &path) {
+                        inputs.push(s);
+                    }
+                } else {
+                    inputs.push(Seen {
+                        path: path.clone(),
+                        size: u64::try_from(size).unwrap_or(0),
+                        mtime,
+                        sha,
+                    });
+                }
+            }
+            all.push(path);
+        }
+    }
+    let dirs: Vec<(String, i64)> = {
+        let mut q = c
+            .prepare("SELECT path, mtime FROM stamp_dirs ORDER BY path")
+            .ok()?;
+        q.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))
+            .ok()?
+            .collect::<rusqlite::Result<_>>()
+            .ok()?
+    };
+    Some(Snapshot {
+        all,
+        inputs,
+        dirs,
+        at: footnote_core::now_ns(),
+    })
+}
+
 /// A file's stamp: metadata first, then the content's hash (a change in between shows as a newer stamp later).
 fn stamp_file(root: &Path, rel: &str) -> Option<Seen> {
     let path = root.join(rel);
@@ -367,7 +446,12 @@ fn read_regular(root: &Path, rel: &str) -> Option<Vec<u8>> {
         .take(MAX_READ + 1)
         .read_to_end(&mut out)
         .ok()?;
-    (out.len() as u64 <= MAX_READ).then_some(out)
+    if out.len() as u64 <= MAX_READ {
+        count_bytes_read(out.len() as u64);
+        Some(out)
+    } else {
+        None
+    }
 }
 
 // ---------------------------------------------------------------------------------------------------------------------
@@ -533,14 +617,23 @@ impl GlobalCache {
     }
 }
 
+type MacroEntry = Vec<(String, Option<bool>)>;
+type FactEntry = ((String, String, String), FileFacts);
+
 /// Per-file parser facts and compiler documents, in `<graph>.facts`. A cache: a missing or bad row means "read the file".
 pub(crate) struct Store {
     c: Connection,
+    db: PathBuf,
     /// A full build ignores what is stored (it reads every file) but still writes it.
     fresh: bool,
     pending_facts: Vec<(String, String, String, Vec<u8>)>,
     pending_macros: Vec<(String, String, Vec<u8>)>,
     global: Option<GlobalCache>,
+    global_probed: bool,
+    known_facts: std::cell::OnceCell<HashSet<(String, String)>>,
+    preloaded_loaded: bool,
+    preloaded_facts: HashMap<(String, String, String), FileFacts>,
+    preloaded_macros: HashMap<(String, String), MacroEntry>,
     pending_global_facts: Vec<(&'static str, String, String, Vec<u8>)>,
     pending_global_macros: Vec<(String, Vec<u8>)>,
     touched_global_facts: Vec<(&'static str, String, String)>,
@@ -615,16 +708,112 @@ impl Store {
         }
         Ok(Store {
             c,
+            db: db.to_path_buf(),
             fresh,
             pending_facts: Vec::new(),
             pending_macros: Vec::new(),
-            global: GlobalCache::open(db),
+            global: None,
+            global_probed: false,
+            known_facts: std::cell::OnceCell::new(),
+            preloaded_loaded: false,
+            preloaded_facts: HashMap::new(),
+            preloaded_macros: HashMap::new(),
             pending_global_facts: Vec::new(),
             pending_global_macros: Vec::new(),
             touched_global_facts: Vec::new(),
             touched_global_macros: Vec::new(),
             global_hits: 0,
         })
+    }
+
+    fn global_cache(&mut self) -> Option<&mut GlobalCache> {
+        if !self.global_probed {
+            self.global_probed = true;
+            self.global = GlobalCache::open(&self.db);
+        }
+        self.global.as_mut()
+    }
+
+    fn ensure_preloaded(&mut self) {
+        if self.fresh || self.preloaded_loaded {
+            return;
+        }
+        self.preloaded_loaded = true;
+        let mut fact_rows: Vec<(String, String, String, Vec<u8>)> = Vec::new();
+        let mut total_bytes: u64 = 0;
+        count_queried(1);
+        if let Ok(mut q) = self.c.prepare("SELECT path, sha, fp, body FROM facts")
+            && let Ok(rows) = q.query_map([], |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, String>(2)?,
+                    r.get::<_, Vec<u8>>(3)?,
+                ))
+            })
+        {
+            for row in rows.flatten() {
+                total_bytes += row.3.len() as u64;
+                fact_rows.push(row);
+            }
+        }
+        count_queried(1);
+        if let Ok(mut q) = self.c.prepare("SELECT path, sha, body FROM macros")
+            && let Ok(rows) = q.query_map([], |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, Vec<u8>>(2)?,
+                ))
+            })
+        {
+            for (p, s, b) in rows.flatten() {
+                total_bytes += b.len() as u64;
+                if let Ok(m) = serde_json::from_slice(&b) {
+                    self.preloaded_macros.insert((p, s), m);
+                }
+            }
+        }
+        count_bytes_read(total_bytes);
+        if fact_rows.is_empty() {
+            return;
+        }
+        count_deserialized(fact_rows.len());
+        let workers = std::thread::available_parallelism().map_or(1, |n| n.get().clamp(1, 8));
+        if fact_rows.len() >= 64 && workers > 1 {
+            let chunk = fact_rows.len().div_ceil(workers);
+            let parts: Vec<Vec<FactEntry>> = std::thread::scope(|s| {
+                let handles: Vec<_> = fact_rows
+                    .chunks(chunk)
+                    .map(|part| {
+                        s.spawn(move || {
+                            part.iter()
+                                .filter_map(|(p, sha, fp, b)| {
+                                    serde_json::from_slice::<FileFacts>(b)
+                                        .ok()
+                                        .map(|f| ((p.clone(), sha.clone(), fp.clone()), f))
+                                })
+                                .collect::<Vec<_>>()
+                        })
+                    })
+                    .collect();
+                handles
+                    .into_iter()
+                    .map(|h| h.join().unwrap_or_default())
+                    .collect()
+            });
+            self.preloaded_facts.reserve(fact_rows.len());
+            for part in parts {
+                self.preloaded_facts.extend(part);
+            }
+        } else {
+            self.preloaded_facts.reserve(fact_rows.len());
+            for (p, sha, fp, b) in fact_rows {
+                if let Ok(f) = serde_json::from_slice::<FileFacts>(&b) {
+                    self.preloaded_facts.insert((p, sha, fp), f);
+                }
+            }
+        }
     }
 
     /// Parser `FileFacts` / macro entries satisfied from the cross-worktree L2 cache (`shared.facts-cache`).
@@ -649,10 +838,23 @@ impl Store {
 
     /// Whether parser facts of `path` with content `sha` are stored (under any macro set).
     pub fn has_facts(&self, path: &str, sha: &str) -> bool {
-        self.c
-            .prepare_cached("SELECT 1 FROM facts WHERE path = ?1 AND sha = ?2 LIMIT 1")
-            .and_then(|mut q| q.exists([path, sha]))
-            .unwrap_or(false)
+        if self.fresh {
+            return false;
+        }
+        let set = self.known_facts.get_or_init(|| {
+            count_queried(1);
+            let mut out = HashSet::new();
+            if let Ok(mut q) = self.c.prepare("SELECT path, sha FROM facts")
+                && let Ok(rows) =
+                    q.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))
+            {
+                for (p, s) in rows.flatten() {
+                    out.insert((p, s));
+                }
+            }
+            out
+        });
+        set.contains(&(path.to_string(), sha.to_string()))
     }
 
     fn blob(&self, sql: &str, p: &[&str]) -> Option<Vec<u8>> {
@@ -755,20 +957,22 @@ impl Store {
                     .collect::<rusqlite::Result<_>>()?
             };
             for (p, s) in rows {
-                // The version a stored compiler document was built from stays: a later sync compares with it.
-                let base: bool = tx
-                    .query_row(
-                        "SELECT 1 FROM compiler WHERE path = ?1 AND sha = ?2",
-                        params![p, s],
-                        |_| Ok(()),
-                    )
-                    .optional()?
-                    .is_some();
-                if current.get(p.as_str()) != Some(&s.as_str()) && !base {
-                    tx.execute(
-                        &format!("DELETE FROM {table} WHERE path = ?1 AND sha = ?2"),
-                        params![p, s],
-                    )?;
+                if current.get(p.as_str()) != Some(&s.as_str()) {
+                    // The version a stored compiler document was built from stays: a later sync compares with it.
+                    let base: bool = tx
+                        .query_row(
+                            "SELECT 1 FROM compiler WHERE path = ?1 AND sha = ?2",
+                            params![p, s],
+                            |_| Ok(()),
+                        )
+                        .optional()?
+                        .is_some();
+                    if !base {
+                        tx.execute(
+                            &format!("DELETE FROM {table} WHERE path = ?1 AND sha = ?2"),
+                            params![p, s],
+                        )?;
+                    }
                 }
             }
         }
@@ -777,7 +981,12 @@ impl Store {
         let macros = std::mem::take(&mut self.pending_global_macros);
         let touched_facts = std::mem::take(&mut self.touched_global_facts);
         let touched_macros = std::mem::take(&mut self.touched_global_macros);
-        if let Some(g) = self.global.as_mut() {
+        if (!facts.is_empty()
+            || !macros.is_empty()
+            || !touched_facts.is_empty()
+            || !touched_macros.is_empty())
+            && let Some(g) = self.global_cache()
+        {
             // L2 is purely an opportunistic cache; lock contention or quota errors never fail the build.
             let _ = g.commit(facts, macros, touched_facts, touched_macros);
         }
@@ -787,17 +996,18 @@ impl Store {
 
 impl FactsCache for Store {
     fn facts(&mut self, path: &str, sha: &str, fp: &str) -> Option<FileFacts> {
-        if !self.fresh
-            && let Some(b) = self.blob(
-                "SELECT body FROM facts WHERE path = ?1 AND sha = ?2 AND fp = ?3",
-                &[path, sha, fp],
-            )
-            && let Ok(f) = serde_json::from_slice(&b)
-        {
-            return Some(f);
+        if !self.fresh {
+            self.ensure_preloaded();
+            if let Some(f) =
+                self.preloaded_facts
+                    .remove(&(path.to_string(), sha.to_string(), fp.to_string()))
+            {
+                return Some(f);
+            }
         }
         let lang = ts::lang_cache_key(path)?;
-        let b = self.global.as_ref()?.facts(lang, sha, fp)?;
+        let b = self.global_cache()?.facts(lang, sha, fp)?;
+        count_deserialized(1);
         let parsed: FileFacts = serde_json::from_slice(&b).ok()?;
         // Promote into L1 on commit without rewriting the L2 blob.
         self.pending_facts
@@ -808,8 +1018,9 @@ impl FactsCache for Store {
         Some(parsed)
     }
     fn put_facts(&mut self, path: &str, sha: &str, fp: &str, facts: &FileFacts) {
+        count_parsed(1);
         if let Ok(b) = serde_json::to_vec(facts) {
-            if self.global.is_some()
+            if global_facts_path(&self.db).is_some()
                 && let Some(lang) = ts::lang_cache_key(path)
             {
                 self.pending_global_facts
@@ -820,17 +1031,17 @@ impl FactsCache for Store {
         }
     }
     fn macros(&mut self, path: &str, sha: &str) -> Option<Vec<(String, Option<bool>)>> {
-        if !self.fresh
-            && let Some(b) = self.blob(
-                "SELECT body FROM macros WHERE path = ?1 AND sha = ?2",
-                &[path, sha],
-            )
-            && let Ok(m) = serde_json::from_slice(&b)
-        {
-            return Some(m);
+        if !self.fresh {
+            self.ensure_preloaded();
+            if let Some(m) = self
+                .preloaded_macros
+                .remove(&(path.to_string(), sha.to_string()))
+            {
+                return Some(m);
+            }
         }
         let _ = ts::lang_cache_key(path)?;
-        let b = self.global.as_ref()?.macros(sha)?;
+        let b = self.global_cache()?.macros(sha)?;
         let parsed: Vec<(String, Option<bool>)> = serde_json::from_slice(&b).ok()?;
         self.pending_macros.push((path.into(), sha.into(), b));
         self.touched_global_macros.push(sha.into());
@@ -839,7 +1050,7 @@ impl FactsCache for Store {
     }
     fn put_macros(&mut self, path: &str, sha: &str, macros: &[(String, Option<bool>)]) {
         if let Ok(b) = serde_json::to_vec(macros) {
-            if self.global.is_some() && ts::lang_cache_key(path).is_some() {
+            if global_facts_path(&self.db).is_some() && ts::lang_cache_key(path).is_some() {
                 self.pending_global_macros.push((sha.into(), b.clone()));
             }
             self.pending_macros.push((path.into(), sha.into(), b));
@@ -980,20 +1191,25 @@ pub(crate) fn digests(docs: &[scip::Document]) -> HashMap<String, String> {
             *n += 1;
         }
     }
-    let mut out = HashMap::new();
+    use std::fmt::Write as _;
+    let mut out = HashMap::with_capacity(docs.len());
+    let mut text = String::new();
     for d in docs {
-        let mut text = String::new();
+        text.clear();
         for o in &d.occurrences {
             let sym = names
                 .get(o.symbol.as_str())
                 .map_or(o.symbol.as_str(), String::as_str);
-            text.push_str(&format!(
-                "{:?} {} {} {} {:?}\n",
+            // lint-ignore: let-underscore-write - fmt::Write for String is infallible
+            let _ = writeln!(
+                text,
+                "{:?} {} {} {} {:?}",
                 o.range, o.roles, sym, o.rule, o.enclosing
-            ));
+            );
         }
         for u in &d.unresolved {
-            text.push_str(&format!("u {} {}\n", u.line, u.name));
+            // lint-ignore: let-underscore-write - fmt::Write for String is infallible
+            let _ = writeln!(text, "u {} {}", u.line, u.name);
         }
         let path = normalize_rel_path(&d.path).unwrap_or_else(|_| d.path.clone());
         out.insert(path, footnote_core::hash(text.as_bytes()));
@@ -1123,9 +1339,73 @@ struct Checked {
 }
 
 #[cfg(test)]
+#[derive(Clone, Copy, Default, Debug)]
+pub(crate) struct PhaseCounters {
+    pub files_queried: usize,
+    pub facts_deserialized: usize,
+    pub files_parsed: usize,
+    pub bytes_read: u64,
+}
+
+#[cfg(test)]
 thread_local! {
     static PHASES: std::cell::RefCell<Vec<(&'static str, Duration)>> =
         const { std::cell::RefCell::new(Vec::new()) };
+    static COUNTERS: std::cell::Cell<PhaseCounters> =
+        const { std::cell::Cell::new(PhaseCounters {
+            files_queried: 0,
+            facts_deserialized: 0,
+            files_parsed: 0,
+            bytes_read: 0,
+        }) };
+}
+
+#[inline]
+fn count_queried(n: usize) {
+    #[cfg(test)]
+    COUNTERS.with(|c| {
+        let mut v = c.get();
+        v.files_queried += n;
+        c.set(v);
+    });
+    #[cfg(not(test))]
+    let _ = n;
+}
+
+#[inline]
+fn count_deserialized(n: usize) {
+    #[cfg(test)]
+    COUNTERS.with(|c| {
+        let mut v = c.get();
+        v.facts_deserialized += n;
+        c.set(v);
+    });
+    #[cfg(not(test))]
+    let _ = n;
+}
+
+#[inline]
+fn count_parsed(n: usize) {
+    #[cfg(test)]
+    COUNTERS.with(|c| {
+        let mut v = c.get();
+        v.files_parsed += n;
+        c.set(v);
+    });
+    #[cfg(not(test))]
+    let _ = n;
+}
+
+#[inline]
+fn count_bytes_read(n: u64) {
+    #[cfg(test)]
+    COUNTERS.with(|c| {
+        let mut v = c.get();
+        v.bytes_read += n;
+        c.set(v);
+    });
+    #[cfg(not(test))]
+    let _ = n;
 }
 
 #[inline]
@@ -1941,7 +2221,9 @@ fn sync_locked(root: &Path, db: &Path, inline: bool, checked: Option<Checked>) -
             ));
         }
     }
-    let snap = phase("snapshot", || Snapshot::take(root));
+    let snap = phase("snapshot", || {
+        snapshot_from_stamps(root, &old, &before).unwrap_or_else(|| Snapshot::take(root))
+    });
     let project = crate::project_name(root);
     let parsed = phase("facts", || {
         ts::index_with(root, &project, snap.all.clone(), &mut store)
@@ -1972,8 +2254,11 @@ fn sync_locked(root: &Path, db: &Path, inline: bool, checked: Option<Checked>) -
         )
         .collect();
     let inputs_moved = {
-        let c = Connection::open_with_flags(db, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
-        let mut q = c.prepare("SELECT sha256 FROM stamps WHERE path = ?1")?;
+        let graph = old.graph.borrow();
+        let c = graph
+            .as_ref()
+            .context("old graph connection unexpectedly closed")?;
+        let mut q = c.prepare_cached("SELECT sha256 FROM stamps WHERE path = ?1")?;
         let mut moved = false;
         for s in &snap.inputs {
             let was: Option<String> = q.query_row([&s.path], |r| r.get(0)).optional()?;
@@ -3184,6 +3469,140 @@ mod tests {
         assert_eq!(names, vec!["check"]);
     }
 
+    #[derive(Debug, PartialEq, Eq)]
+    struct GraphSnapshot {
+        files: Vec<(String, String)>,
+        symbols: Vec<(String, String, i64)>,
+        docs: Vec<(String, String, String, String)>,
+    }
+
+    fn graph_snapshot(db: &Path) -> GraphSnapshot {
+        let c = Connection::open_with_flags(db, OpenFlags::SQLITE_OPEN_READ_ONLY).unwrap();
+        let files = {
+            let mut q = c
+                .prepare("SELECT path, sha256 FROM files ORDER BY path")
+                .unwrap();
+            q.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))
+                .unwrap()
+                .collect::<rusqlite::Result<Vec<_>>>()
+                .unwrap()
+        };
+        let symbols = {
+            let mut q = c
+                .prepare(
+                    "SELECT f.path, s.scip, s.line FROM symbols s JOIN files f ON f.id = s.file_id ORDER BY f.path, s.scip, s.line",
+                )
+                .unwrap();
+            q.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
+                .unwrap()
+                .collect::<rusqlite::Result<Vec<_>>>()
+                .unwrap()
+        };
+        let docs = {
+            let mut q = c
+                .prepare("SELECT path, kind, sha256, digest FROM docs ORDER BY path")
+                .unwrap();
+            q.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))
+                .unwrap()
+                .collect::<rusqlite::Result<Vec<_>>>()
+                .unwrap()
+        };
+        GraphSnapshot {
+            files,
+            symbols,
+            docs,
+        }
+    }
+
+    #[test]
+    fn incremental_sync_matches_clean_rebuild_across_edits_renames_and_deletions() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("demo");
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::write(root.join("pyproject.toml"), "[project]\nname = \"demo\"\n").unwrap();
+        std::fs::write(root.join("a.py"), "def alpha():\n    return 1\n").unwrap();
+        std::fs::write(
+            root.join("b.py"),
+            "from a import alpha\n\ndef beta():\n    return alpha()\n",
+        )
+        .unwrap();
+        std::fs::write(root.join("c.py"), "def gamma():\n    return 3\n").unwrap();
+        let db_inc = dir.path().join("inc.db");
+        crate::index_parser(&root, &db_inc).unwrap();
+
+        // Edit a.py, rename b.py -> b_moved.py, delete c.py, add d.py.
+        std::fs::write(root.join("a.py"), "def alpha():\n    return 42\n").unwrap();
+        std::fs::rename(root.join("b.py"), root.join("b_moved.py")).unwrap();
+        std::fs::remove_file(root.join("c.py")).unwrap();
+        std::fs::write(
+            root.join("d.py"),
+            "from b_moved import beta\n\ndef delta():\n    return beta()\n",
+        )
+        .unwrap();
+
+        let v = sync(&root, &db_inc).unwrap();
+        assert_eq!(v["sync"], "incremental", "{v}");
+
+        let db_clean = dir.path().join("clean.db");
+        crate::index_parser(&root, &db_clean).unwrap();
+        assert_eq!(graph_snapshot(&db_inc), graph_snapshot(&db_clean));
+    }
+
+    #[test]
+    fn incremental_sync_recovers_from_corrupt_facts_caches() {
+        let (_dir, root, db) = small_py_graph();
+        std::fs::write(facts_path(&db), b"corrupt sqlite bytes").unwrap();
+        if let Some(g) = global_facts_path(&db) {
+            std::fs::write(g, b"corrupt global bytes").unwrap();
+        }
+        std::fs::write(root.join("a.py"), "def alpha():\n    return 99\n").unwrap();
+        let v = sync(&root, &db).unwrap();
+        assert_eq!(v["sync"], "incremental", "{v}");
+        let db_clean = root.parent().unwrap().join("clean.db");
+        crate::index_parser(&root, &db_clean).unwrap();
+        assert_eq!(graph_snapshot(&db), graph_snapshot(&db_clean));
+    }
+
+    #[test]
+    fn try_sync_respects_lock_contention_and_resumes_after_unlock() {
+        let (_dir, root, db) = small_py_graph();
+        std::fs::write(root.join("a.py"), "def alpha():\n    return 7\n").unwrap();
+        forget_check(&db);
+        let held = lock(&db).unwrap();
+        assert!(
+            try_sync(&root, &db).unwrap().is_none(),
+            "try_sync must skip while GraphLock is held"
+        );
+        drop(held);
+        let v = try_sync(&root, &db).unwrap().unwrap();
+        assert_eq!(v["sync"], "incremental", "{v}");
+    }
+
+    #[test]
+    fn schema_version_invalidation_forces_full_then_rebuilds_cleanly() {
+        let (_dir, root, db) = small_py_graph();
+        {
+            let c = Connection::open(facts_path(&db)).unwrap();
+            c.execute(
+                "UPDATE meta SET value = 'stale-v0' WHERE key = 'version'",
+                [],
+            )
+            .unwrap();
+        }
+        std::fs::write(root.join("a.py"), "def alpha():\n    return 11\n").unwrap();
+        forget_check(&db);
+        assert!(!Store::facts_current(&db));
+        let inline = try_sync(&root, &db).unwrap().unwrap();
+        assert_eq!(inline["sync"], NEEDS_FULL, "{inline}");
+
+        let bg = sync(&root, &db).unwrap();
+        assert_eq!(bg["sync"], "incremental", "{bg}");
+        assert!(Store::facts_current(&db));
+        let db_clean = root.parent().unwrap().join("clean.db");
+        crate::index_parser(&root, &db_clean).unwrap();
+        assert_eq!(graph_snapshot(&db), graph_snapshot(&db_clean));
+    }
+
     /// #510: an in-place restamp in the same filesystem clock tick still invalidates the carried check via `stamped_at`.
     #[test]
     fn a_graph_restamped_in_the_same_tick_is_checked_again() {
@@ -3447,3 +3866,7 @@ mod tests {
         );
     }
 }
+
+#[cfg(test)]
+#[path = "sync/phase_bench.rs"]
+mod phase_bench;
