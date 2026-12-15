@@ -56,6 +56,7 @@ pub(super) fn code_tool(args: &Value) -> Result<Value> {
             "frame",
             "refactor",
             "search",
+            "orientation",
         ],
         "symbol",
     )?;
@@ -106,6 +107,16 @@ pub(super) fn code_tool(args: &Value) -> Result<Value> {
             let limit = number("limit", 50, 50)?;
             code_search(&root, &[pat.to_string()], limit)
         }
+        // Compact architectural orientation (#657): blocks, entry points, deps, hotspots, and memories.
+        "orientation" => super::orientation::orientation_tool(
+            &root,
+            number("depth", 5, 2)?,
+            number(
+                "limit",
+                50,
+                super::orientation::DEFAULT_SECTION_LIMIT as u64,
+            )?,
+        ),
         // Architecture map (blocks, inter-block links, outside packages) (#345); `target` keeps one block (#529).
         "map" => {
             let mut map = footnote_code::map(

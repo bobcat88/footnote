@@ -2952,3 +2952,130 @@ fn footnote_route_mcp_roundtrip_and_shadow_log() {
     assert!(!log_raw.contains("security audit of auth token"));
     assert_eq!(log_raw.lines().count(), 2);
 }
+
+#[cfg(feature = "code")]
+#[test]
+fn footnote_code_orientation_mcp_roundtrip_unknown_and_absent() {
+    let t = tmp();
+    let db = fixture(&t);
+    let state = t.path().join("state");
+    fs::create_dir_all(&state).unwrap();
+    fs::write(state.join("memory.json"), r#"{"resident": false}"#).unwrap();
+
+    // 1. Indexed repo with a verified `main` entry point and cross-file reference.
+    let repo = t.path().join("indexed-repo");
+    fs::create_dir_all(repo.join("src/core")).unwrap();
+    fs::write(
+        repo.join("src/main.rs"),
+        "mod core;\nfn main() { core::run(); }\n",
+    )
+    .unwrap();
+    fs::write(repo.join("src/core/mod.rs"), "pub fn run() {}\n").unwrap();
+    cmd(&db)
+        .env("FOOTNOTE_STATE_DIR", &state)
+        .arg("code-index")
+        .arg(&repo)
+        .assert()
+        .success();
+
+    // 2. Known project with absent Code Graph (registered in <state>/projects, no code.db).
+    let unindexed = t.path().join("known-unindexed");
+    fs::create_dir_all(&unindexed).unwrap();
+    fs::write(unindexed.join("lib.rs"), "pub fn hello() {}\n").unwrap();
+    let projects_dir = state.join("projects");
+    fs::create_dir_all(&projects_dir).unwrap();
+    fs::write(
+        projects_dir.join("known.json"),
+        json!({ "path": unindexed.to_string_lossy() }).to_string(),
+    )
+    .unwrap();
+
+    // 3. Unknown project (never registered, never indexed).
+    let unknown = t.path().join("unknown-repo");
+    fs::create_dir_all(&unknown).unwrap();
+
+    let calls = [
+        json!({
+            "jsonrpc": "2.0", "id": 1, "method": "tools/call",
+            "params": {
+                "name": "footnote_code",
+                "arguments": {"op": "orientation", "root": repo.to_string_lossy()}
+            }
+        }),
+        json!({
+            "jsonrpc": "2.0", "id": 2, "method": "tools/call",
+            "params": {
+                "name": "footnote_code",
+                "arguments": {"op": "orientation", "root": unindexed.to_string_lossy()}
+            }
+        }),
+        json!({
+            "jsonrpc": "2.0", "id": 3, "method": "tools/call",
+            "params": {
+                "name": "footnote_code",
+                "arguments": {"op": "orientation", "root": unknown.to_string_lossy()}
+            }
+        }),
+    ];
+    let stdin: String = calls.iter().map(|c| format!("{c}\n")).collect();
+    let out = cmd(&db)
+        .env("FOOTNOTE_STATE_DIR", &state)
+        .args(["serve", "--mcp"])
+        .write_stdin(stdin)
+        .assert()
+        .success()
+        .get_output()
+        .stdout
+        .clone();
+    let replies = responses(&String::from_utf8(out).unwrap());
+    assert_eq!(replies.len(), 3);
+
+    // 1. Present orientation within 8 KiB.
+    assert_eq!(
+        replies[0]["result"]["isError"],
+        json!(false),
+        "{}",
+        replies[0]
+    );
+    let raw_text = text(&replies[0]["result"]);
+    assert!(
+        raw_text.len() <= 8192,
+        "orientation payload exceeded 8 KiB: {} bytes",
+        raw_text.len()
+    );
+    let orient: Value = serde_json::from_str(&raw_text).unwrap();
+    assert_eq!(orient["status"], "present");
+    assert!(
+        orient["entry_points"]["verified"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|e| e["symbol"] == "main" && e["evidence"] == "symbol_main"),
+        "expected verified main entry point: {orient}"
+    );
+    assert!(!orient["blocks"].as_array().unwrap().is_empty());
+
+    // 2. Absent Code Graph returns V1-B compatible status without triggering indexing.
+    assert_eq!(
+        replies[1]["result"]["isError"],
+        json!(false),
+        "{}",
+        replies[1]
+    );
+    let absent: Value = serde_json::from_str(&text(&replies[1]["result"])).unwrap();
+    assert_eq!(absent["status"], "absent");
+    assert_eq!(absent["indexing_triggered"], false);
+    assert!(
+        absent["action"]
+            .as_str()
+            .is_some_and(|s| s.contains("code-index"))
+    );
+
+    // 3. Unknown project is strictly rejected.
+    assert_eq!(
+        replies[2]["result"]["isError"],
+        json!(true),
+        "{}",
+        replies[2]
+    );
+}
