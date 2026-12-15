@@ -15,6 +15,10 @@ pub const MIN_FREE_BYTES: u64 = 1 << 30;
 
 /// A first batch of fewer documents than this is embedded on the CPU without starting the GPU: loading the model onto the device
 /// and building its pipelines costs about a second, which the CPU spends on about a dozen chunks.
+///
+/// On Apple Silicon unified memory (Metal), weight and tensor buffers are shared with the CPU with zero PCIe copy overhead,
+/// but Metal still pays shader-library compilation and pipeline warmup on first load, so the same threshold avoids paying
+/// startup cost for small batches.
 pub const MIN_FIRST_BATCH: usize = 16;
 
 /// One device the backend found, as plain data.
@@ -23,15 +27,37 @@ pub struct Candidate {
     /// Index in the backend's device list, what the model loader takes.
     pub index: usize,
     pub name: String,
-    /// "Vulkan" for the devices this module may use.
+    /// Backend name reported by ggml ("Vulkan" on Windows/Linux, "Metal" on macOS).
     pub backend: String,
-    /// A discrete GPU. An integrated one shares the CPU's memory and power, and is never chosen.
+    /// A discrete GPU. On Windows/Linux, integrated GPUs share the CPU's memory and power and are never chosen; on macOS,
+    /// Apple Silicon unified-memory Metal devices report `false` and are accepted.
     pub discrete: bool,
+    /// Free device memory in bytes (on Metal, remaining recommended working-set headroom).
     pub memory_free: u64,
 }
 
-/// The discrete Vulkan GPU with the most free memory, or why there is none (a sentence for the status line).
+/// The best usable GPU for embedding, or why there is none (a sentence for the status line).
+///
+/// On Windows and Linux this picks the discrete Vulkan GPU with the most free memory (integrated GPUs are never chosen).
+/// On macOS this picks the Metal device with at least [`MIN_FREE_BYTES`] of free / recommended-working-set memory, including
+/// Apple Silicon unified-memory GPUs (`discrete == false`).
 pub fn pick(devices: &[Candidate]) -> Result<&Candidate, String> {
+    pick_for_os(devices, cfg!(target_os = "macos"))
+}
+
+fn pick_for_os(devices: &[Candidate], is_macos: bool) -> Result<&Candidate, String> {
+    if is_macos {
+        let metal: Vec<&Candidate> = devices.iter().filter(|d| d.backend == "Metal").collect();
+        if metal.is_empty() {
+            return Err("no Metal device found".into());
+        }
+        return metal
+            .into_iter()
+            .filter(|d| d.memory_free >= MIN_FREE_BYTES)
+            .max_by_key(|d| (d.discrete, d.memory_free))
+            .ok_or_else(|| "the GPU has less than 1 GiB of free memory".into());
+    }
+
     let vulkan: Vec<&Candidate> = devices.iter().filter(|d| d.backend == "Vulkan").collect();
     if vulkan.is_empty() {
         return Err("no Vulkan device found".into());
@@ -412,7 +438,7 @@ impl<G> Slot<G> {
         }
         let opened = found().and_then(|list| {
             let d = pick(&list)?;
-            Ok((load(d)?, format!("{} (Vulkan)", d.name)))
+            Ok((load(d)?, format!("{} ({})", d.name, d.backend)))
         });
         *self = match opened {
             Ok((g, name)) => Slot::On(g, name),
@@ -502,7 +528,7 @@ pub fn describe() -> (&'static str, String) {
         allow_gpu_for_bulk();
         match crate::llama::gpu_candidates() {
             Ok(found) => match pick(&found) {
-                Ok(d) => return ("gpu", format!("{} (Vulkan)", d.name)),
+                Ok(d) => return ("gpu", format!("{} ({})", d.name, d.backend)),
                 Err(why) => return ("cpu", why),
             },
             Err(e) => return ("cpu", format!("the GPU backend did not start: {e}")),
@@ -534,38 +560,85 @@ mod tests {
             dev(1, "Vulkan", false, 20.0),
             dev(2, "CPU", false, 40.0),
         ];
-        assert_eq!(pick(&found).unwrap().index, 0);
+        assert_eq!(pick_for_os(&found, false).unwrap().index, 0);
     }
 
     #[test]
     fn the_integrated_gpu_alone_is_not_used() {
         let found = [dev(0, "Vulkan", false, 20.0), dev(1, "CPU", false, 40.0)];
-        assert!(pick(&found).unwrap_err().contains("integrated"));
+        assert!(
+            pick_for_os(&found, false)
+                .unwrap_err()
+                .contains("integrated")
+        );
     }
 
     #[test]
     fn no_vulkan_device_means_the_cpu() {
-        assert!(pick(&[]).unwrap_err().contains("no Vulkan device"));
         assert!(
-            pick(&[dev(0, "CPU", false, 40.0)])
+            pick_for_os(&[], false)
                 .unwrap_err()
                 .contains("no Vulkan device")
         );
-        // a CUDA or Metal device is not this module's to use
-        assert!(pick(&[dev(0, "CUDA", true, 20.0)]).is_err());
+        assert!(
+            pick_for_os(&[dev(0, "CPU", false, 40.0)], false)
+                .unwrap_err()
+                .contains("no Vulkan device")
+        );
+        // a CUDA or Metal device is not used on Windows/Linux
+        assert!(pick_for_os(&[dev(0, "CUDA", true, 20.0)], false).is_err());
+        assert!(pick_for_os(&[dev(0, "Metal", false, 24.0)], false).is_err());
     }
 
     #[test]
     fn a_gpu_with_no_room_is_left_alone() {
         let found = [dev(0, "Vulkan", true, 0.4)];
-        assert!(pick(&found).unwrap_err().contains("1 GiB"));
+        assert!(pick_for_os(&found, false).unwrap_err().contains("1 GiB"));
+    }
+
+    #[test]
+    fn macos_selects_unified_memory_metal_device() {
+        let found = [dev(0, "Metal", false, 16.0), dev(1, "CPU", false, 32.0)];
+        let chosen = pick_for_os(&found, true).unwrap();
+        assert_eq!(chosen.index, 0);
+        assert_eq!(chosen.backend, "Metal");
+    }
+
+    #[test]
+    fn macos_metal_memory_floor_rejects_low_working_set() {
+        let found = [dev(0, "Metal", false, 0.5), dev(1, "CPU", false, 32.0)];
+        let err = pick_for_os(&found, true).unwrap_err();
+        assert!(err.contains("1 GiB"), "unexpected error: {err}");
+    }
+
+    #[test]
+    fn metal_is_platform_gated_and_vulkan_rejected_on_macos() {
+        let metal_only = [dev(0, "Metal", false, 24.0)];
+        assert!(
+            pick_for_os(&metal_only, false)
+                .unwrap_err()
+                .contains("no Vulkan device")
+        );
+        assert_eq!(pick_for_os(&metal_only, true).unwrap().index, 0);
+
+        let vulkan_only = [dev(0, "Vulkan", true, 16.0)];
+        assert!(
+            pick_for_os(&vulkan_only, true)
+                .unwrap_err()
+                .contains("no Metal device")
+        );
+        assert_eq!(pick_for_os(&vulkan_only, false).unwrap().index, 0);
     }
 
     fn gpu_list() -> Result<Vec<Candidate>, String> {
-        Ok(vec![
-            dev(0, "Vulkan", true, 15.0),
-            dev(1, "Vulkan", false, 20.0),
-        ])
+        if cfg!(target_os = "macos") {
+            Ok(vec![dev(0, "Metal", false, 16.0)])
+        } else {
+            Ok(vec![
+                dev(0, "Vulkan", true, 15.0),
+                dev(1, "Vulkan", false, 20.0),
+            ])
+        }
     }
 
     #[test]
@@ -588,7 +661,12 @@ mod tests {
             || Ok(vec![dev(0, "CPU", false, 40.0)]),
             |_| panic!("nothing to load on"),
         );
-        assert!(slot.why_off().unwrap().contains("no Vulkan device"));
+        let expected = if cfg!(target_os = "macos") {
+            "no Metal device"
+        } else {
+            "no Vulkan device"
+        };
+        assert!(slot.why_off().unwrap().contains(expected));
         assert_eq!(slot.run(|_| Ok(1)), None);
     }
 

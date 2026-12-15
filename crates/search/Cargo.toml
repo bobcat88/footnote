@@ -16,6 +16,8 @@ llama = ["dep:windows-sys"]
 gpu-module = ["llama"]
 # Marks a build for the GPU tests (`tests/gpu_embedding.rs`); the Vulkan module itself is built by `crates/gguf-runtime --features vulkan`.
 vulkan = ["gpu-module"]
+# Marks a build for Metal GPU tests on macOS (#603); the Metal backend itself is built by `crates/gguf-runtime --features metal`.
+metal = ["gpu-module"]
 encryption = ["rusqlite/bundled-sqlcipher-vendored-openssl", "rusqlite/codec", "dep:zeroize", "dep:url"]
 
 [dependencies]
