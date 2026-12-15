@@ -5,9 +5,9 @@ use super::{
     MEMORY_SCOPE, MemoryTtl, PUBLIC_MEMORY, PathBuf, RECALL_SNIPPET_LIMIT, Result,
     SUPERSESSION_COSINE_THRESHOLD, Value, anchor_list, attach_possible_supersedes, bail,
     current_utc_date, date, end_of_day, expired_sessions, extract_text_anchors, field, has_files,
-    has_tags, json, lexical, live_memory_source, memory_source, mentions_project, normalize_scope,
-    now_secs, params, project_scope, reindex, retire, retire_status, semantic,
-    sensitive_content_reason, source_status, tag_list, undo_merges,
+    has_handoff_context, has_tags, json, lexical, live_memory_source, memory_source,
+    mentions_project, normalize_scope, now_secs, params, project_scope, reindex, retire,
+    retire_status, semantic, sensitive_content_reason, source_status, tag_list, undo_merges,
 };
 use crate::store_ops::{
     MemoryRecord, RecurrenceState, agent_memory_source, ensure_write_tables, write_memory_tx,
@@ -321,24 +321,40 @@ fn remove_dedup_candidates(
     }
 }
 
-/// Retire same-scope handoffs observed no later than the new handoff.
+/// Retire same-scope (and same branch/worktree when scoped) handoffs observed no later than the new handoff.
 fn retire_older_handoffs_in_tx(
     tx: &Connection,
     keep_source_id: i64,
     scope: &str,
     observed_at: &str,
+    handoff_context: Option<&str>,
 ) -> Result<Vec<i64>> {
     let mut retired = Vec::new();
     if has_tags(tx)? {
+        let ctx_sql = if has_handoff_context(tx)? {
+            if handoff_context.is_some() {
+                " AND EXISTS(SELECT 1 FROM memory_handoff_context hc WHERE hc.source_id=s.id AND hc.context=?4)"
+            } else {
+                " AND NOT EXISTS(SELECT 1 FROM memory_handoff_context hc WHERE hc.source_id=s.id)"
+            }
+        } else {
+            ""
+        };
         let mut stmt = tx.prepare(&format!(
             "SELECT m.source_id FROM memories m JOIN sources s ON s.id=m.source_id
              WHERE s.status='indexed' AND {PUBLIC_MEMORY} AND {MEMORY_SCOPE}=?1 AND m.kind='session'
                AND m.source_id<>?2 AND m.observed_at<=?3
-               AND s.id IN (SELECT source_id FROM memory_tags WHERE tag='handoff')"
+               AND s.id IN (SELECT source_id FROM memory_tags WHERE tag='handoff'){ctx_sql}"
         ))?;
-        let ids: Vec<i64> = stmt
-            .query_map(params![scope, keep_source_id, observed_at], |r| r.get(0))?
-            .collect::<rusqlite::Result<_>>()?;
+        let ids: Vec<i64> = if let Some(ctx) = handoff_context.filter(|_| !ctx_sql.is_empty()) {
+            stmt.query_map(params![scope, keep_source_id, observed_at, ctx], |r| {
+                r.get(0)
+            })?
+            .collect::<rusqlite::Result<_>>()?
+        } else {
+            stmt.query_map(params![scope, keep_source_id, observed_at], |r| r.get(0))?
+                .collect::<rusqlite::Result<_>>()?
+        };
         for sid in ids {
             retire(tx, sid, "superseded")?;
             retired.push(sid);
@@ -390,6 +406,18 @@ pub fn remember_in_project(
     origin: &str,
     current_project: Option<&str>,
 ) -> Result<Value> {
+    remember_in_context(c, items, models, origin, current_project, None)
+}
+
+/// Like `remember_in_project`, tagging any saved handoff with `handoff_context` (branch/worktree key, #666).
+pub fn remember_in_context(
+    c: &mut Connection,
+    items: &Value,
+    models: &[PathBuf],
+    origin: &str,
+    current_project: Option<&str>,
+    handoff_context: Option<&str>,
+) -> Result<Value> {
     let items = items
         .as_array()
         .filter(|a| !a.is_empty() && a.len() <= MAX_BATCH)
@@ -402,7 +430,7 @@ pub fn remember_in_project(
     });
     let tx = c.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
     ensure_write_tables(&tx)?;
-    let mut batch = SaveBatch::new(&tx, origin);
+    let mut batch = SaveBatch::new(&tx, origin, handoff_context);
     // Each item is checked against the rows the items before it wrote, as if they were saved one by one.
     for m in items {
         let item = parse_remember_item(&tx, m, origin, routing_project.as_deref())?;
@@ -527,6 +555,7 @@ pub(crate) fn parse_remember_item<'a>(
 /// What one `remember` call has saved so far in its transaction, and what the post-commit stage needs.
 pub(crate) struct SaveBatch<'a> {
     origin: &'a str,
+    handoff_context: Option<&'a str>,
     ttl: MemoryTtl,
     saved_now: i64,
     stored: Vec<Value>,
@@ -547,9 +576,10 @@ pub(crate) struct SaveBatch<'a> {
 }
 
 impl<'a> SaveBatch<'a> {
-    pub(crate) fn new(tx: &Connection, origin: &'a str) -> Self {
+    pub(crate) fn new(tx: &Connection, origin: &'a str, handoff_context: Option<&'a str>) -> Self {
         Self {
             origin,
+            handoff_context: handoff_context.map(str::trim).filter(|s| !s.is_empty()),
             ttl: ttl_for(tx),
             saved_now: now_secs(),
             stored: Vec::new(),
@@ -624,6 +654,7 @@ impl<'a> SaveBatch<'a> {
                 saved_at: self.saved_now,
                 revive: !personal_proposal,
                 recurrence: RecurrenceState::Keep,
+                handoff_context: self.handoff_context,
             },
         )?
         else {
@@ -732,7 +763,7 @@ impl<'a> SaveBatch<'a> {
             end_of_day(observed).unwrap_or(self.saved_now)
         };
         let mut retired_sources = if is_handoff {
-            retire_older_handoffs_in_tx(tx, id, scope, observed)?
+            retire_older_handoffs_in_tx(tx, id, scope, observed, self.handoff_context)?
         } else {
             Vec::new()
         };

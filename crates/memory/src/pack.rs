@@ -1,8 +1,9 @@
 //! Pending and handoff reads and the startup pack.
 
 use super::{
-    Connection, Context, MEMORY_SCOPE, PUBLIC_MEMORY, Result, ScopeFilter, Value, has_tags, json,
-    live_where, normalize_scope, origins_for_ids, params, retire, rows_where,
+    Connection, Context, MEMORY_SCOPE, PUBLIC_MEMORY, Result, ScopeFilter, Value,
+    has_handoff_context, has_tags, json, live_where, normalize_scope, origins_for_ids, params,
+    retire, rows_where,
 };
 
 pub(crate) fn row(r: &rusqlite::Row<'_>) -> rusqlite::Result<Value> {
@@ -31,8 +32,48 @@ pub fn public_pending_count(c: &Connection) -> Result<i64> {
     )?)
 }
 
-/// The project's newest live session handoff in the date window (#250).
-fn handoff(c: &Connection, project: &str, since: &str, today: &str) -> Result<Option<Value>> {
+/// The project's newest live session handoff in the date window (#250, #666).
+/// When `branch_or_worktree` is `Some`, prefers handoffs tagged with that context and falls back
+/// to legacy project-only handoffs with no context row, while excluding other branches/worktrees.
+fn handoff(
+    c: &Connection,
+    project: &str,
+    branch_or_worktree: Option<&str>,
+    since: &str,
+    today: &str,
+) -> Result<Option<Value>> {
+    let bw = branch_or_worktree.map(str::trim).filter(|s| !s.is_empty());
+    if has_handoff_context(c)? {
+        if let Some(bw) = bw {
+            let mut s = c.prepare(&format!(
+                "SELECT c.id,m.kind,{MEMORY_SCOPE},m.observed_at,c.text
+                 FROM memories m JOIN sources s ON s.id=m.source_id JOIN chunks c ON c.source_id=s.id
+                 LEFT JOIN memory_handoff_context hc ON hc.source_id=s.id
+                 WHERE {} AND m.kind='session'
+                   AND m.observed_at BETWEEN ?2 AND ?3
+                   AND s.id IN (SELECT source_id FROM memory_tags WHERE tag='handoff')
+                   AND (hc.context=?4 OR hc.context IS NULL)
+                 ORDER BY (hc.context=?4) DESC, m.observed_at DESC, c.id DESC LIMIT 1",
+                live_where(ScopeFilter::Exact("?1"))
+            ))?;
+            return Ok(s
+                .query_map(params![project, since, today, bw], row)?
+                .next()
+                .transpose()?);
+        }
+        let mut s = c.prepare(&format!(
+            "{} AND m.kind='session'
+             AND m.observed_at BETWEEN ?2 AND ?3
+             AND s.id IN (SELECT source_id FROM memory_tags WHERE tag='handoff')
+             AND NOT EXISTS(SELECT 1 FROM memory_handoff_context hc WHERE hc.source_id=s.id)
+             ORDER BY m.observed_at DESC, c.id DESC LIMIT 1",
+            rows_where(&live_where(ScopeFilter::Exact("?1")))
+        ))?;
+        return Ok(s
+            .query_map([project, since, today], row)?
+            .next()
+            .transpose()?);
+    }
     let mut s = c.prepare(&format!(
         "{} AND m.kind='session'
          AND m.observed_at BETWEEN ?2 AND ?3 AND s.id IN (SELECT source_id FROM memory_tags WHERE tag='handoff')
@@ -47,16 +88,59 @@ fn handoff(c: &Connection, project: &str, since: &str, today: &str) -> Result<Op
 /// Retire the project's handoffs once one has been delivered: a handoff serves one next session, and older ones are
 /// stale. Status `recalled`, so `restore` brings one back. Returns how many were retired.
 pub fn consume_handoffs(c: &mut Connection, project: &str, delivered_id: i64) -> Result<usize> {
+    consume_handoffs_for_worktree(c, project, None, delivered_id)
+}
+
+/// Like [`consume_handoffs`], scoped to `(project, branch_or_worktree)` (#666) so consuming a
+/// handoff in one branch/worktree never retires handoffs belonging to another branch/worktree.
+pub fn consume_handoffs_for_worktree(
+    c: &mut Connection,
+    project: &str,
+    branch_or_worktree: Option<&str>,
+    delivered_id: i64,
+) -> Result<usize> {
+    let bw = branch_or_worktree.map(str::trim).filter(|s| !s.is_empty());
     let tx = c.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
-    let ids: Vec<i64> = tx
-        .prepare(&format!("SELECT s.id FROM memories m JOIN sources s ON s.id=m.source_id JOIN chunks c ON c.source_id=s.id
+    let project = normalize_scope(project);
+    let ids: Vec<i64> = if has_handoff_context(&tx)? {
+        if let Some(bw) = bw {
+            tx.prepare(&format!(
+                "SELECT s.id FROM memories m JOIN sources s ON s.id=m.source_id JOIN chunks c ON c.source_id=s.id
                   WHERE {} AND m.kind='session'
                     AND s.id IN (SELECT source_id FROM memory_tags WHERE tag='handoff')
+                    AND (NOT EXISTS(SELECT 1 FROM memory_handoff_context hc WHERE hc.source_id=s.id)
+                         OR EXISTS(SELECT 1 FROM memory_handoff_context hc WHERE hc.source_id=s.id AND hc.context=?3))
                     AND (m.observed_at, c.id) <= (SELECT chosen.observed_at, ?2 FROM memories chosen
                                                  JOIN chunks ch ON ch.source_id=chosen.source_id WHERE ch.id=?2)",
-                  live_where(ScopeFilter::Exact("?1"))))?
-        .query_map(params![normalize_scope(project), delivered_id], |r| r.get(0))?
-        .collect::<rusqlite::Result<_>>()?;
+                live_where(ScopeFilter::Exact("?1"))
+            ))?
+            .query_map(params![project, delivered_id, bw], |r| r.get(0))?
+            .collect::<rusqlite::Result<_>>()?
+        } else {
+            tx.prepare(&format!(
+                "SELECT s.id FROM memories m JOIN sources s ON s.id=m.source_id JOIN chunks c ON c.source_id=s.id
+                  WHERE {} AND m.kind='session'
+                    AND s.id IN (SELECT source_id FROM memory_tags WHERE tag='handoff')
+                    AND NOT EXISTS(SELECT 1 FROM memory_handoff_context hc WHERE hc.source_id=s.id)
+                    AND (m.observed_at, c.id) <= (SELECT chosen.observed_at, ?2 FROM memories chosen
+                                                 JOIN chunks ch ON ch.source_id=chosen.source_id WHERE ch.id=?2)",
+                live_where(ScopeFilter::Exact("?1"))
+            ))?
+            .query_map(params![project, delivered_id], |r| r.get(0))?
+            .collect::<rusqlite::Result<_>>()?
+        }
+    } else {
+        tx.prepare(&format!(
+            "SELECT s.id FROM memories m JOIN sources s ON s.id=m.source_id JOIN chunks c ON c.source_id=s.id
+              WHERE {} AND m.kind='session'
+                AND s.id IN (SELECT source_id FROM memory_tags WHERE tag='handoff')
+                AND (m.observed_at, c.id) <= (SELECT chosen.observed_at, ?2 FROM memories chosen
+                                             JOIN chunks ch ON ch.source_id=chosen.source_id WHERE ch.id=?2)",
+            live_where(ScopeFilter::Exact("?1"))
+        ))?
+        .query_map(params![project, delivered_id], |r| r.get(0))?
+        .collect::<rusqlite::Result<_>>()?
+    };
     for &id in &ids {
         retire(&tx, id, "recalled")?;
     }
@@ -77,6 +161,21 @@ pub enum PackMode {
 pub fn startup_pack(
     c: &Connection,
     project: Option<&str>,
+    max_chars: usize,
+    limit: usize,
+    since: &str,
+    today: &str,
+    mode: PackMode,
+) -> Result<(Value, Option<i64>)> {
+    startup_pack_for_worktree(c, project, None, max_chars, limit, since, today, mode)
+}
+
+/// Like [`startup_pack`], scoping handoff selection to `(project, branch_or_worktree)` (#666).
+#[allow(clippy::too_many_arguments)]
+pub fn startup_pack_for_worktree(
+    c: &Connection,
+    project: Option<&str>,
+    branch_or_worktree: Option<&str>,
     max_chars: usize,
     limit: usize,
     since: &str,
@@ -123,7 +222,7 @@ pub fn startup_pack(
         ),
     };
     let handoff = if tagged && !p.is_empty() && mode != PackMode::Binding {
-        handoff(c, p, since, today)?
+        handoff(c, p, branch_or_worktree, since, today)?
     } else {
         None
     };
@@ -251,6 +350,111 @@ mod tests {
         let (pack_chars, _) =
             startup_pack(&c, Some("proj"), 20, 10, today, today, PackMode::Compact)?;
         assert!(pack_chars["chars"].as_u64().unwrap() <= 20);
+        Ok(())
+    }
+
+    #[test]
+    fn worktree_scoped_handoff_isolation_and_legacy_fallback() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let mut c = footnote_search::store::open(&dir.path().join("mem.db"), true)?;
+        let today = "2026-12-03";
+
+        // Save one legacy project-only handoff (no worktree context), plus two branch-scoped handoffs.
+        let legacy = crate::write::remember_in_context(
+            &mut c,
+            &json!([{"kind": "session", "scope": "proj", "text": "legacy handoff", "observed_at": "2026-12-01", "tags": ["handoff"]}]),
+            &[],
+            "mcp",
+            Some("proj"),
+            None,
+        )?;
+        let legacy_id = legacy["stored"][0]["id"].as_i64().unwrap();
+
+        let wt_a = crate::write::remember_in_context(
+            &mut c,
+            &json!([{"kind": "session", "scope": "proj", "text": "worktree-a handoff", "observed_at": today, "tags": ["handoff"]}]),
+            &[],
+            "mcp",
+            Some("proj"),
+            Some("wt-a"),
+        )?;
+        let wt_a_id = wt_a["stored"][0]["id"].as_i64().unwrap();
+
+        let wt_b = crate::write::remember_in_context(
+            &mut c,
+            &json!([{"kind": "session", "scope": "proj", "text": "worktree-b handoff", "observed_at": today, "tags": ["handoff"]}]),
+            &[],
+            "mcp",
+            Some("proj"),
+            Some("wt-b"),
+        )?;
+        let wt_b_id = wt_b["stored"][0]["id"].as_i64().unwrap();
+
+        // Worktree A gets wt-a handoff, Worktree B gets wt-b handoff.
+        let (_, got_a) = startup_pack_for_worktree(
+            &c,
+            Some("proj"),
+            Some("wt-a"),
+            2000,
+            10,
+            "2026-12-01",
+            today,
+            PackMode::Compact,
+        )?;
+        assert_eq!(got_a, Some(wt_a_id));
+
+        let (_, got_b) = startup_pack_for_worktree(
+            &c,
+            Some("proj"),
+            Some("wt-b"),
+            2000,
+            10,
+            "2026-12-01",
+            today,
+            PackMode::Compact,
+        )?;
+        assert_eq!(got_b, Some(wt_b_id));
+
+        // Worktree C (no scoped handoff) falls back to legacy project-only handoff, never wt-a/wt-b.
+        let (_, got_c) = startup_pack_for_worktree(
+            &c,
+            Some("proj"),
+            Some("wt-c"),
+            2000,
+            10,
+            "2026-12-01",
+            today,
+            PackMode::Compact,
+        )?;
+        assert_eq!(got_c, Some(legacy_id));
+
+        // Binding mode (subagents) never selects a handoff.
+        let (binding_pack, got_sub) = startup_pack_for_worktree(
+            &c,
+            Some("proj"),
+            Some("wt-a"),
+            2000,
+            10,
+            "2026-12-01",
+            today,
+            PackMode::Binding,
+        )?;
+        assert_eq!(got_sub, None);
+        assert!(binding_pack["memories"].as_array().unwrap().is_empty());
+
+        // Consuming Worktree A's handoff leaves Worktree B's handoff intact.
+        consume_handoffs_for_worktree(&mut c, "proj", Some("wt-a"), wt_a_id)?;
+        let (_, got_b_after) = startup_pack_for_worktree(
+            &c,
+            Some("proj"),
+            Some("wt-b"),
+            2000,
+            10,
+            "2026-12-01",
+            today,
+            PackMode::Compact,
+        )?;
+        assert_eq!(got_b_after, Some(wt_b_id));
         Ok(())
     }
 }

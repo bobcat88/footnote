@@ -201,6 +201,7 @@ pub fn merge(c: &mut Connection, ids: &[i64], text: &str) -> Result<Value> {
             saved_at: now_secs(),
             revive: true,
             recurrence: RecurrenceState::Reset,
+            handoff_context: None,
         },
     )?;
     let id = match written {

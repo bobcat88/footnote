@@ -4,8 +4,8 @@
 //! every side table (`memories`, tags, anchors, origin, `memory_saved_at`, the guarded marker) are written the same way.
 
 use super::{
-    ANCHORS, Connection, Context, ORIGINS, OptionalExtension, PREFIX, PUBLIC_MEMORY, Result,
-    SAVED_AT, ScopeFilter, TAGS, has_table, hash, live_where, params,
+    ANCHORS, Connection, Context, HANDOFF_CONTEXT, ORIGINS, OptionalExtension, PREFIX,
+    PUBLIC_MEMORY, Result, SAVED_AT, ScopeFilter, TAGS, has_table, hash, live_where, params,
 };
 
 /// The `sources.path` of a memory: its scope, kind and text hashed, so the same memory twice is one row.
@@ -32,6 +32,7 @@ pub(crate) fn ensure_write_tables(tx: &Connection) -> Result<()> {
     tx.execute_batch(ANCHORS)?;
     tx.execute_batch(ORIGINS)?;
     tx.execute_batch(SAVED_AT)?;
+    tx.execute_batch(HANDOFF_CONTEXT)?;
     Ok(())
 }
 
@@ -60,6 +61,8 @@ pub(crate) struct MemoryRecord<'a, T: AsRef<str>> {
     /// Whether a forgotten or superseded twin comes back; when false, any existing row is left alone.
     pub revive: bool,
     pub recurrence: RecurrenceState,
+    /// Optional branch/worktree key scoping a `session` + `handoff` memory (#666).
+    pub handoff_context: Option<&'a str>,
 }
 
 /// Store `m` in `tx`: a new source, or a retired twin revived at a new revision. Returns its source id, or `None` when a
@@ -133,6 +136,19 @@ pub(crate) fn write_memory_tx<T: AsRef<str>>(
         "INSERT OR REPLACE INTO memory_saved_at VALUES(?1,?2)",
         params![id, m.saved_at],
     )?;
+    tx.execute(
+        "DELETE FROM memory_handoff_context WHERE source_id=?1",
+        [id],
+    )?;
+    if m.kind == "session"
+        && m.tags.iter().any(|t| t.as_ref() == "handoff")
+        && let Some(ctx) = m.handoff_context.map(str::trim).filter(|s| !s.is_empty())
+    {
+        tx.execute(
+            "INSERT OR REPLACE INTO memory_handoff_context VALUES(?1,?2)",
+            params![id, ctx],
+        )?;
+    }
     footnote_search::store::add_chunk(
         tx,
         id,

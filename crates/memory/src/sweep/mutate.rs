@@ -197,7 +197,7 @@ pub fn supersede_memory(
     // The replacement goes through the same checks and write as any `remember` item.
     ensure_memory_db(&live)?;
     ensure_write_tables(&live)?;
-    let mut batch = SaveBatch::new(&live, "cli");
+    let mut batch = SaveBatch::new(&live, "cli", None);
     let parsed = parse_remember_item(&live, &item, "cli", None)?;
     batch.save(&live, parsed)?;
     live.commit()?;

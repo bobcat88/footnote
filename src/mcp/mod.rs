@@ -1307,12 +1307,17 @@ fn dispatch(
             } else {
                 model_args(db, args)?
             };
-            let report = crate::memory::remember_in_project(
+            let handoff_context = session_meta
+                .root
+                .as_deref()
+                .and_then(|r| crate::hook::handoff_context_of(&r.to_string_lossy()));
+            let report = crate::memory::remember_in_context(
                 &mut memory_db(db)?,
                 &args["memories"],
                 &models,
                 "mcp",
                 session_project,
+                handoff_context.as_deref(),
             )?;
             crate::activity::log_save(db, &report);
             Ok(report)

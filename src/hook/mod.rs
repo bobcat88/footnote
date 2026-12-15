@@ -31,9 +31,10 @@ use self::delivery::{
     SharedDeliverySync, TurnIntent, load_session, safe_session_id, save_session_ending_turn,
     save_session_preserving_delivery, session_path,
 };
+pub(crate) use self::git::handoff_context_of;
 use self::git::{
-    Repo, changed_hint, fix_commits_since, primary_root_of_repo, project_of_repo, read_repo,
-    stop_git_status,
+    Repo, changed_hint, fix_commits_since, handoff_context_of_repo, primary_root_of_repo,
+    project_of_repo, read_repo, stop_git_status,
 };
 #[cfg(feature = "code")]
 use self::post_tool::code_sync_after_tool_with_settings;
@@ -744,7 +745,13 @@ fn note_recall_outcome(
     write_activity_row(s, dir, &row);
 }
 
+type EnvLookup<'a> = &'a dyn Fn(&str) -> Option<String>;
+
 fn is_subagent_event(event: &Value, e: &Event) -> bool {
+    is_subagent_event_with_env(event, e, &|k| std::env::var(k).ok())
+}
+
+fn is_subagent_event_with_env(event: &Value, e: &Event, env: EnvLookup<'_>) -> bool {
     let has_nonempty = |keys: &[&str]| {
         keys.iter()
             .any(|k| event[k].as_str().is_some_and(|s| !s.trim().is_empty()))
@@ -754,6 +761,17 @@ fn is_subagent_event(event: &Value, e: &Event) -> bool {
             .replace('\\', "/")
             .to_ascii_lowercase()
             .contains("/subagents/");
+    let env_nonempty = |key: &str| env(key).is_some_and(|v| !v.trim().is_empty());
+    let env_flag = |key: &str| {
+        env(key).is_some_and(|v| {
+            let t = v.trim();
+            !t.is_empty() && t != "0"
+        })
+    };
+    let t3_subagent = env_flag("FOOTNOTE_SUBAGENT")
+        || env_flag("T3_DELEGATED_TASK")
+        || env_nonempty("T3_PARENT_THREAD_ID")
+        || env("T3_THREAD_ID").is_some_and(|v| v.to_ascii_lowercase().contains("delegated-task"));
     event["subagent"] == true
         || event["is_sidechain"] == true
         || event["isSidechain"] == true
@@ -766,7 +784,7 @@ fn is_subagent_event(event: &Value, e: &Event) -> bool {
             "agentId",
         ])
         || transcript_subagent
-        || std::env::var_os("FOOTNOTE_SUBAGENT").is_some_and(|v| !v.is_empty() && v != "0")
+        || t3_subagent
 }
 
 /// What a session event handler reads: fixed for the whole hook call.
@@ -804,7 +822,27 @@ fn handle(state: &Path, s: &Settings, event: &Value) -> Result<Option<Value>> {
     handle_event(state, s, &Event::normalize(event), event)
 }
 
+#[cfg(test)]
+fn handle_with_env(
+    state: &Path,
+    s: &Settings,
+    event: &Value,
+    env: EnvLookup<'_>,
+) -> Result<Option<Value>> {
+    handle_event_with_env(state, s, &Event::normalize(event), event, Some(env))
+}
+
 fn handle_event(state: &Path, s: &Settings, e: &Event, event: &Value) -> Result<Option<Value>> {
+    handle_event_with_env(state, s, e, event, None)
+}
+
+fn handle_event_with_env(
+    state: &Path,
+    s: &Settings,
+    e: &Event,
+    event: &Value,
+    env: Option<EnvLookup<'_>>,
+) -> Result<Option<Value>> {
     if e.name == "PreToolUse" {
         return handle_pre_tool_use(state, s, e, event);
     }
@@ -837,7 +875,10 @@ fn handle_event(state: &Path, s: &Settings, e: &Event, event: &Value) -> Result<
             None
         };
     let mut st = load_session(&path);
-    st.subagent |= is_subagent_event(event, e);
+    st.subagent |= match env {
+        Some(f) => is_subagent_event_with_env(event, e, f),
+        None => is_subagent_event(event, e),
+    };
     let observed = Observed {
         reset_epoch: st.reset_epoch,
         turn_epoch: st.turn_epoch,
@@ -1009,9 +1050,10 @@ fn handle_session_start(cx: EventCtx<'_>) -> Result<Option<Value>> {
     st.guardrail_shown.clear();
     st.shown.clear();
     let binding = s.subagent_context == "binding" || st.subagent;
+    let branch_or_worktree = handoff_context_of_repo(&e.cwd, repo);
     let mut alloc = TurnAllocator::new(s.session_start_budget(binding));
     let (delivered_handoff, had_branch_candidates) =
-        push_startup_pack(env, st, binding, &mut alloc)?;
+        push_startup_pack(env, st, binding, branch_or_worktree.as_deref(), &mut alloc)?;
     if let Some(model) = unloadable_model(&s.models) {
         alloc.push_block(
             TurnSection::KeywordOnlyNotice,
@@ -1144,13 +1186,20 @@ fn handle_session_start(cx: EventCtx<'_>) -> Result<Option<Value>> {
             0,
         );
     }
-    // Compaction can replay the handoff this session just saved for the next one.
+    // Compaction can replay the handoff this session just saved for the next one; subagents never consume handoffs (#666).
     if let Some(id) = delivered_handoff
+        && !st.subagent
         && e.source != "compact"
         && st.shown.contains(&id)
     {
-        let _ = crate::app::open(db, true)
-            .and_then(|mut w| crate::memory::consume_handoffs(&mut w, project, id));
+        let _ = crate::app::open(db, true).and_then(|mut w| {
+            crate::memory::consume_handoffs_for_worktree(
+                &mut w,
+                project,
+                branch_or_worktree.as_deref(),
+                id,
+            )
+        });
     }
     Ok(context(e, allocated.text))
 }
@@ -1161,9 +1210,11 @@ fn push_startup_pack(
     env: HookEnv<'_>,
     st: &mut Session,
     binding: bool,
+    branch_or_worktree: Option<&str>,
     alloc: &mut TurnAllocator,
 ) -> Result<(Option<i64>, bool)> {
     let HookEnv {
+        state,
         s,
         repo,
         project,
@@ -1184,8 +1235,21 @@ fn push_startup_pack(
         } else {
             (PackMode::Compact, 3000)
         };
-        let (memories, handoff_id) =
-            crate::app::startup_memory_pack(&conn, Some(project), max_chars, usize::MAX, mode)?;
+        let ttl = footnote_core::config::memory_ttl(state);
+        let now = time::OffsetDateTime::now_utc();
+        let today = now.date();
+        let hours = i64::try_from(ttl.handoff_hours).unwrap_or(i64::MAX / 3600);
+        let since = (now - time::Duration::hours(hours)).date();
+        let (memories, handoff_id) = crate::memory::startup_pack_for_worktree(
+            &conn,
+            Some(project),
+            branch_or_worktree,
+            max_chars,
+            usize::MAX,
+            &since.to_string(),
+            &today.to_string(),
+            mode,
+        )?;
         delivered_handoff = handoff_id;
         let pack_title = if binding {
             "Binding rules for this user and project"
@@ -1859,7 +1923,7 @@ fn handle_stop(cx: EventCtx<'_>) -> Result<Option<Value>> {
         st.embed = false;
         st.turn_prompt_hash = None;
         embed_in_background(s, db)?;
-    } else if agy_non_normal {
+    } else if agy_non_normal || disposable_subagent {
         st.turn_prompt_hash = None;
     } else if let Some(tokens) = size_handoff {
         // A long session: every call re-reads all of it (83% of a week's cost was on calls past 200k, #238).

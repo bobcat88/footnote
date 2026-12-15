@@ -842,6 +842,29 @@ pub(crate) fn project_of(cwd: &str) -> String {
     project_of_repo(cwd, &read_repo(cwd))
 }
 
+/// Deterministic branch/worktree key for scoping session handoffs (#666).
+pub(super) fn handoff_context_of_repo(cwd: &str, repo: &Repo) -> Option<String> {
+    match repo {
+        Repo::Read(facts) => Some(facts.branch_context_hash()),
+        Repo::AskGit => {
+            let head = git(cwd, &["rev-parse", "--abbrev-ref", "HEAD"]);
+            let git_dir = git(cwd, &["rev-parse", "--git-dir"]);
+            if head.is_empty() && git_dir.is_empty() {
+                None
+            } else {
+                let key = format!("{git_dir}\0{head}");
+                Some(footnote_core::hash(key.as_bytes())[..16].to_string())
+            }
+        }
+        Repo::Absent => None,
+    }
+}
+
+/// Deterministic branch/worktree key for `cwd`, used by both hooks and MCP `footnote_remember` (#666).
+pub(crate) fn handoff_context_of(cwd: &str) -> Option<String> {
+    handoff_context_of_repo(cwd, &read_repo(cwd))
+}
+
 pub(super) fn project_from_git(cwd: &str) -> String {
     let name = name_in_remote(&git(cwd, &["remote", "get-url", "origin"]));
     if !name.is_empty() {
