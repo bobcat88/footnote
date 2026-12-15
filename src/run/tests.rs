@@ -1280,3 +1280,128 @@ Caused by:
             .contains("Application Control")
     );
 }
+
+#[test]
+fn output_spooler_keeps_head_tail_errors_and_persists_handle() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut raw = String::new();
+    for i in 1..=100 {
+        if i == 50 {
+            raw.push_str("error: middle failure on line 50\n");
+        } else {
+            raw.push_str(&format!("normal output line {i}\n"));
+        }
+    }
+
+    let mut sp = OutputSpooler::new(true, Some(dir.path()));
+    for chunk in raw.as_bytes().chunks(64) {
+        sp.push_chunk(chunk);
+    }
+    let (summary, total_bytes, handle_id) = sp.finish(CommandFamily::Generic, false);
+    let id = handle_id.expect("handle should be persisted");
+    assert!(id.starts_with("h-"), "{id}");
+    assert_eq!(total_bytes, raw.len());
+
+    let stored = fs::read_to_string(dir.path().join(format!("{id}.txt"))).unwrap();
+    assert_eq!(stored, raw);
+
+    assert!(summary.contains("normal output line 1\n"), "{summary}");
+    assert!(summary.contains("normal output line 20\n"), "{summary}");
+    assert!(!summary.contains("normal output line 40\n"), "{summary}");
+    assert!(
+        summary.contains("L50: error: middle failure on line 50"),
+        "{summary}"
+    );
+    assert!(summary.contains("normal output line 100\n"), "{summary}");
+    assert!(summary.contains("100 total lines"), "{summary}");
+    assert!(summary.contains(&format!("{total_bytes}B")), "{summary}");
+    assert!(
+        summary.contains(&format!("footnote output {id}")),
+        "{summary}"
+    );
+}
+
+#[test]
+fn output_spooler_never_persists_secrets_and_cleans_up_tmp() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut sp = OutputSpooler::new(true, Some(dir.path()));
+    sp.push_chunk(b"line 1: ok\n");
+    // Split a GitHub token across two chunks to verify boundary detection.
+    sp.push_chunk(b"token: ghp_1234567890");
+    sp.push_chunk(b"abcdefghij1234567890\nline 3: end\n");
+
+    let (summary, _, handle_id) = sp.finish(CommandFamily::Generic, false);
+    assert!(handle_id.is_none());
+    assert!(
+        summary.contains("potential credentials detected"),
+        "{summary}"
+    );
+    assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 0);
+}
+
+#[test]
+fn output_spooler_bounds_single_gigantic_line() {
+    let dir = tempfile::tempdir().unwrap();
+    let raw = "x".repeat(50_000);
+    let mut sp = OutputSpooler::new(true, Some(dir.path()));
+    sp.push_chunk(raw.as_bytes());
+    let (summary, total_bytes, handle_id) = sp.finish(CommandFamily::Generic, false);
+    let id = handle_id.expect("handle should be persisted");
+    assert_eq!(total_bytes, 50_000);
+    assert!(summary.len() < 4096, "summary len {}", summary.len());
+    assert!(summary.contains("[line truncated]"), "{summary}");
+    assert_eq!(
+        fs::read_to_string(dir.path().join(format!("{id}.txt")))
+            .unwrap()
+            .len(),
+        50_000
+    );
+}
+
+#[test]
+fn spawn_and_capture_with_spools_above_cap_and_preserves_exit_code() {
+    let dir = tempfile::tempdir().unwrap();
+    #[cfg(windows)]
+    let cmd: Vec<String> = vec![
+        "cmd".into(),
+        "/C".into(),
+        "(for /L %i in (1,1,120) do @echo line %i) & exit /b 7".into(),
+    ];
+    #[cfg(not(windows))]
+    let cmd: Vec<String> = vec![
+        "sh".into(),
+        "-c".into(),
+        "i=1; while [ $i -le 120 ]; do echo \"line $i\"; i=$((i+1)); done; exit 7".into(),
+    ];
+
+    let cfg = CaptureConfig {
+        raw: false,
+        no_store: false,
+        no_footer: false,
+        raw_stderr: false,
+        stop_on_wac: false,
+        family: CommandFamily::Generic,
+        max_store_bytes: 512,
+        outputs_dir: Some(dir.path()),
+    };
+    let mut out_buf = Vec::new();
+    let (captured, exit_code, blocked) = spawn_and_capture_with(&cmd, &cfg, &mut out_buf).unwrap();
+    assert!(captured.is_none());
+    assert_eq!(exit_code, 7);
+    assert!(!blocked);
+
+    let summary = String::from_utf8(out_buf).unwrap();
+    assert!(summary.contains("line 1"), "{summary}");
+    assert!(summary.contains("line 120"), "{summary}");
+    assert!(!summary.contains("line 50"), "{summary}");
+    assert!(summary.contains("footnote output h-"), "{summary}");
+
+    let handle_id = summary
+        .split("footnote output ")
+        .nth(1)
+        .and_then(|s| s.split_whitespace().next())
+        .unwrap();
+    let stored = fs::read_to_string(dir.path().join(format!("{handle_id}.txt"))).unwrap();
+    assert!(stored.contains("line 50"), "{stored}");
+    assert!(stored.len() > 512);
+}

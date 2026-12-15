@@ -785,17 +785,26 @@ sys.exit(101)
 }
 
 #[test]
-fn oversized_stdin_passes_through_without_a_handle() {
+fn oversized_stdin_spools_to_disk_with_bounded_summary_and_handle() {
     let dir = tempfile::tempdir().unwrap();
     let input = vec![b'x'; 8 * 1024 * 1024 + 1];
     let mut cmd = assert_cmd::Command::new(assert_cmd::cargo::cargo_bin!("footnote"));
     let result = cmd
         .env("FOOTNOTE_STATE_DIR", dir.path())
         .args(["run", "--stdin"])
-        .write_stdin(input.clone())
+        .write_stdin(input)
         .assert()
         .success();
-    assert!(result.get_output().stdout == input);
+    let stdout = String::from_utf8(result.get_output().stdout.clone()).unwrap();
+    assert!(
+        stdout.len() < 16 * 1024,
+        "oversized stdin must emit bounded summary, got {} bytes",
+        stdout.len()
+    );
+    assert!(
+        stdout.contains("footnote output h-"),
+        "oversized stdin must include a retrievable handle pointer: {stdout}"
+    );
 }
 
 /// Windows Application Control blocks the first build script cargo compiled (os error 4551, #392). The run ends there
