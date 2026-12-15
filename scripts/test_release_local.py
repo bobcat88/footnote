@@ -91,6 +91,43 @@ class TestReleaseLocal(unittest.TestCase):
         self.assertNotIn(expected_guarded, backup_text)
         self.assertEqual(ci_text.replace(' && $RUN_GITLAB_RELEASE == "1"', "", 1), backup_text)
 
+    def test_find_inno_setup_detects_per_user_localappdata(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            iscc = Path(tmp) / "Programs" / "Inno Setup 6" / "ISCC.exe"
+            iscc.parent.mkdir(parents=True)
+            iscc.write_bytes(b"stub")
+            with mock.patch.dict("os.environ", {"LOCALAPPDATA": tmp}, clear=False):
+                with mock.patch.object(
+                    Path,
+                    "is_file",
+                    autospec=True,
+                    side_effect=lambda self_p: self_p == iscc,
+                ):
+                    found = release_local.find_inno_setup(which_fn=lambda _: None)
+            self.assertEqual(found, iscc)
+
+    def test_publish_release_uses_posix_wiki_script_path(self) -> None:
+        recorded: list[list[str]] = []
+
+        def fake_runner(cmd, **kwargs):
+            recorded.append(list(cmd))
+            return subprocess.CompletedProcess(args=cmd, returncode=0, stdout="", stderr="")
+
+        with tempfile.TemporaryDirectory() as tmp:
+            asset = Path(tmp) / "footnote.zip"
+            asset.write_bytes(b"zip")
+            release_local.publish_release(
+                ROOT,
+                "0.18.0",
+                [asset],
+                "### New\n- Release\n",
+                dry_run=False,
+                runner=fake_runner,
+            )
+        self.assertGreaterEqual(len(recorded), 1)
+        self.assertEqual(recorded[0][:3], ["bash", "scripts/publish_wiki.sh", "v0.18.0"])
+        self.assertNotIn("\\", recorded[0][1])
+
 
 if __name__ == "__main__":
     unittest.main()
