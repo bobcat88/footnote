@@ -1,6 +1,8 @@
 #[cfg(feature = "code")]
 mod code;
 #[cfg(feature = "code")]
+mod code_dead;
+#[cfg(feature = "code")]
 mod code_deep;
 #[cfg(feature = "code")]
 mod code_io;

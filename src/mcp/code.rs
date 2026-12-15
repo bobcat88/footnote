@@ -51,6 +51,7 @@ pub(super) fn code_tool(args: &Value) -> Result<Value> {
             "unresolved",
             "map",
             "io",
+            "dead",
             "stack",
             "frame",
             "refactor",
@@ -127,6 +128,8 @@ pub(super) fn code_tool(args: &Value) -> Result<Value> {
                 },
             )
         }
+        // Opt-in COBOL dead-code reachability analysis (#294).
+        "dead" => app::code_dead_command(&root),
         // The libraries the project uses, from manifests, else imports; reports the difference from the recorded
         // stack but records nothing (recording is `footnote stack` on the command line).
         "stack" => crate::stack::run(&root, &[], false),

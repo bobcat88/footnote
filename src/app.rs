@@ -304,6 +304,7 @@ fn needs_db(command: &Action, has_db: bool) -> bool {
         | Action::CodeSync { .. }
         | Action::CodeMap { .. }
         | Action::CodeIo { .. }
+        | Action::CodeDead { .. }
         | Action::Code { .. }
         | Action::CodeUnresolved { .. }
         | Action::Frame { .. }
@@ -609,6 +610,8 @@ fn run_without_db(cli: &Cli) -> Result<Value> {
             root,
             limit,
         } => footnote_code::unresolved(&code_db_fresh(root)?, target, *limit),
+        #[cfg(feature = "code")]
+        Action::CodeDead { root } => code_dead_command(root),
         #[cfg(feature = "code")]
         Action::Code {
             name,
@@ -1121,6 +1124,13 @@ fn code_map_command(root: &Path, depth: usize, block: Option<&str>, io: bool) ->
     let mut map = footnote_code::map(&code_db_fresh(root)?, depth.max(1), block)?;
     crate::find::add_block_memories(&mut map, &canonical(root)?);
     Ok(map)
+}
+
+#[cfg(feature = "code")]
+pub(crate) fn code_dead_command(root: &Path) -> Result<Value> {
+    let (abs, db) = (canonical(root)?, code_db_fresh(root)?);
+    let report = footnote_code::cobol_dead_candidates(&db, &abs)?;
+    Ok(serde_json::to_value(report)?)
 }
 
 #[cfg(feature = "code")]
@@ -2151,6 +2161,8 @@ fn action_name(a: &Action) -> &'static str {
         Action::CodeMap { .. } => "code-map",
         #[cfg(feature = "code")]
         Action::CodeIo { .. } => "code-io",
+        #[cfg(feature = "code")]
+        Action::CodeDead { .. } => "code-dead",
         Action::Options => "options",
         Action::Status { .. } => "status",
         #[cfg(feature = "library")]

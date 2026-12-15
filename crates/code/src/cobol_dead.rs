@@ -10,9 +10,9 @@
 //!   transfers (`GO TO`, `STOP RUN`, `GOBACK`, `EXIT PROGRAM`, `EXEC CICS RETURN|XCTL|ABEND`).
 //!
 //! Unreachable paragraphs/sections within a program are reported as dead-code candidates.
-//! Programs with zero callers in the indexed workspace are reported as
-//! `"unreferenced in these sources"`, never as dead (JCL, CICS transaction tables, or
-//! external callers may invoke them).
+//! Programs with zero callers in the indexed workspace (COBOL `CALL`/`EXEC CICS` or JCL
+//! `EXEC PGM=` steps) are reported as `"unreferenced in these sources"`, never as dead
+//! (external JCL, CICS transaction tables, or outside callers may invoke them).
 
 use crate::read::safe_read_source;
 use crate::ts::cobol::{
@@ -1045,5 +1045,72 @@ mod tests {
         assert_eq!(sub_rep.status_label, "referenced");
         assert_eq!(sub_rep.callers_count, 1);
         assert!(sub_rep.dead_candidates.is_empty());
+    }
+
+    #[test]
+    fn workspace_counts_jcl_exec_pgm_callers_as_referenced() {
+        let dir = tempfile::tempdir().unwrap();
+        let repo = dir.path().join("repo");
+        std::fs::create_dir_all(&repo).unwrap();
+        std::fs::write(
+            repo.join("job.jcl"),
+            "//DAILYJOB JOB 'DAILY',CLASS=A\n//STEP01   EXEC PGM=BATCHPGM\n",
+        )
+        .unwrap();
+        std::fs::write(
+            repo.join("batch.cbl"),
+            "       IDENTIFICATION DIVISION.
+       PROGRAM-ID. BATCHPGM.
+       PROCEDURE DIVISION.
+       MAIN-PARA.
+           STOP RUN.
+       DEAD-IN-BATCH.
+           DISPLAY 'DEAD'.
+",
+        )
+        .unwrap();
+        std::fs::write(
+            repo.join("orphan.cbl"),
+            "       IDENTIFICATION DIVISION.
+       PROGRAM-ID. ORPHANPGM.
+       PROCEDURE DIVISION.
+       ONLY-PARA.
+           GOBACK.
+",
+        )
+        .unwrap();
+
+        let db = dir.path().join("graph.db");
+        crate::index(&repo, &db).unwrap();
+        let rep = cobol_dead_candidates(&db, &repo).unwrap();
+
+        assert_eq!(rep.total_programs, 2);
+        assert_eq!(rep.unreferenced_programs, vec!["ORPHANPGM"]);
+
+        let batch = rep
+            .programs
+            .iter()
+            .find(|p| p.program == "BATCHPGM")
+            .unwrap();
+        assert_eq!(batch.status, ProgramStatus::Referenced);
+        assert_eq!(batch.status_label, "referenced");
+        assert_eq!(batch.callers_count, 1);
+        assert_eq!(
+            batch
+                .dead_candidates
+                .iter()
+                .map(|d| d.name.as_str())
+                .collect::<Vec<_>>(),
+            vec!["DEAD-IN-BATCH"]
+        );
+
+        let orphan = rep
+            .programs
+            .iter()
+            .find(|p| p.program == "ORPHANPGM")
+            .unwrap();
+        assert_eq!(orphan.status, ProgramStatus::UnreferencedInTheseSources);
+        assert_eq!(orphan.status_label, "unreferenced in these sources");
+        assert_eq!(orphan.callers_count, 0);
     }
 }
