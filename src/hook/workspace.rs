@@ -1,7 +1,7 @@
-#[cfg(any(feature = "code", feature = "library"))]
-use std::path::Path;
 #[cfg(feature = "code")]
-use std::time::Duration;
+use std::path::Path;
+#[cfg(all(not(feature = "code"), feature = "library"))]
+use std::path::Path;
 
 #[cfg(feature = "code")]
 pub(super) const WORKSPACE_CAPABILITIES_SCORE: f64 = 0.74;
@@ -22,7 +22,7 @@ pub(super) fn product_enabled(state: &Path, product: &str) -> bool {
 }
 
 #[cfg(feature = "code")]
-pub(super) struct CodeGraphSummary {
+pub(crate) struct CodeGraphSummary {
     pub(super) origin: String,
     pub(super) files: usize,
     pub(super) blocks: usize,
@@ -58,83 +58,10 @@ pub(super) fn probe_code_graph(
     main_root: &Path,
     cwd: &Path,
 ) -> Option<CodeGraphSummary> {
-    if !product_enabled(state, "code") {
-        return None;
+    match super::index_offer::probe_code_graph_status(state, main_root, cwd) {
+        super::index_offer::CodeGraphStatus::Present(summary) => Some(summary),
+        _ => None,
     }
-    let mut roots: Vec<&Path> = Vec::with_capacity(2);
-    if !main_root.as_os_str().is_empty() && main_root.is_dir() {
-        roots.push(main_root);
-    }
-    if cwd != main_root && !cwd.as_os_str().is_empty() && cwd.is_dir() {
-        roots.push(cwd);
-    }
-    for root in roots {
-        let Ok(db_path) = crate::app::code_db_in(state, root) else {
-            continue;
-        };
-        if !db_path.is_file() || footnote_core::no_links(&db_path).is_err() {
-            continue;
-        }
-        let Ok(conn) = rusqlite::Connection::open_with_flags(
-            &db_path,
-            rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX,
-        ) else {
-            continue;
-        };
-        let _ = conn.busy_timeout(Duration::from_millis(50));
-        let Ok(mut stmt) = conn.prepare("SELECT path FROM files") else {
-            continue;
-        };
-        let Ok(rows) = stmt.query_map([], |r| r.get::<_, String>(0)) else {
-            continue;
-        };
-        let mut files = 0usize;
-        let mut blocks = std::collections::BTreeSet::new();
-        let mut failed = false;
-        for row in rows {
-            match row {
-                Ok(path) => {
-                    files += 1;
-                    blocks.insert(code_block_depth2(&path));
-                }
-                Err(_) => {
-                    failed = true;
-                    break;
-                }
-            }
-        }
-        if failed || files == 0 {
-            continue;
-        }
-        let Ok(sym_count) = conn.query_row(
-            "SELECT count(*) FROM symbols WHERE kind != 'module'",
-            [],
-            |r| r.get::<_, i64>(0),
-        ) else {
-            continue;
-        };
-        let symbols = usize::try_from(sym_count).unwrap_or(0);
-        let origin = conn
-            .query_row("SELECT value FROM meta WHERE key = 'origin'", [], |r| {
-                r.get::<_, String>(0)
-            })
-            .ok()
-            .map(|s| s.trim().to_string())
-            .filter(|s| {
-                !s.is_empty()
-                    && s.len() <= 24
-                    && s.bytes()
-                        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
-            })
-            .unwrap_or_else(|| "compiler".to_string());
-        return Some(CodeGraphSummary {
-            origin,
-            files,
-            blocks: blocks.len(),
-            symbols,
-        });
-    }
-    None
 }
 
 #[cfg(all(feature = "code", feature = "library"))]
@@ -369,17 +296,16 @@ pub(super) fn runtime_layout_cue(main_root: &Path) -> Option<String> {
 
 #[cfg(feature = "code")]
 #[must_use]
-pub(super) fn probe_workspace_capabilities(
+pub(super) fn probe_workspace_capabilities_with_code(
     state: &Path,
     main_root: &Path,
-    cwd: &Path,
+    code: Option<&CodeGraphSummary>,
 ) -> Option<String> {
-    let code = probe_code_graph(state, main_root, cwd);
     #[cfg(feature = "library")]
     let docs = probe_cached_docs(state, main_root);
     #[cfg(not(feature = "library"))]
     let docs: Vec<String> = Vec::new();
-    let mut line = format_workspace_capabilities(code.as_ref(), &docs)?;
+    let mut line = format_workspace_capabilities(code, &docs)?;
     for part in collect_orientation_parts(main_root) {
         let candidate = format!("{}; {part}.", line.trim_end_matches('.'));
         if candidate.len() <= MAX_WORKSPACE_CAPABILITY_BYTES {
@@ -387,6 +313,18 @@ pub(super) fn probe_workspace_capabilities(
         }
     }
     Some(line)
+}
+
+#[cfg(feature = "code")]
+#[must_use]
+#[allow(dead_code)]
+pub(super) fn probe_workspace_capabilities(
+    state: &Path,
+    main_root: &Path,
+    cwd: &Path,
+) -> Option<String> {
+    let code = probe_code_graph(state, main_root, cwd);
+    probe_workspace_capabilities_with_code(state, main_root, code.as_ref())
 }
 
 #[cfg(feature = "code")]
