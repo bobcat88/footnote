@@ -7,6 +7,21 @@ section is also its GitHub release notes.
 
 ## [Unreleased]
 
+## 0.20.0 - 2026-12-15
+
+### New
+
+- **ONNX Runtime `ort-dynamic` Cargo feature and signed `onnxruntime` plugin (#649, ADR 0018)**: added opt-in `ort-dynamic` (`ort/load-dynamic`) with verified `<state>/plugins/onnxruntime/` dynamic loading (`no_links` guard, `ORT_DYLIB_PATH` override) and registered `"onnxruntime"` in `src/plugins.rs`, cutting the Windows `footnote.exe` release binary by **`21.50 MiB (−42.99%)`** (`50.02 MiB` → `28.51 MiB`) while keeping default static offline builds unchanged.
+- **Optional signed `pdfium` plugin for in-process PDF extraction (#650)**: registered `"pdfium"` in `src/plugins.rs` (`pdfium.dll` / `libpdfium.so` / `libpdfium.dylib` under `<state>/plugins/pdfium/`) and wired verified plugin loading with `no_links` guards into `crates/library/src/pdf.rs`, enabling fast in-process digital PDF extraction without a Python `.venv` or installer bloat.
+- **Deterministic routing task difficulty classifier (#263)**: added `crates/fellowship/src/routing_classify.rs` (`TaskShape`, `DetailedClassification`, `classify_text`, `classify_with_shape`, guardrail floors, `blast_radius` escalation) backed by a checked-in 36-prompt labeled set (`crates/fellowship/tests/fixtures/routing_classify_set.json`) scoring `100.00% (36/36)` with zero network or LLM calls.
+- **Opt-in bounded routing exploration with budget (#269)**: added `crates/fellowship/src/routing_explore.rs` (`ExploreConfig::default().enabled == false`, total exploration and cost budgets, strict `low_risk && reversible && has_verifiable_signal` gating, never exploring `Reasoning` or guardrail-floored tasks, with automatic escalation back to the incumbent on failure).
+- **macOS `metal` Cargo feature and unified-memory GPU selection (#603)**: added `metal` (`llama-cpp-2/metal`) in `Cargo.toml`, `crates/search/Cargo.toml`, and `crates/gguf-runtime/Cargo.toml`, and extended `crates/search/src/device.rs` to select Apple Silicon unified-memory `"Metal"` GPUs within safe working-set bounds while preserving Windows/Linux discrete-Vulkan filtering.
+
+### Operations & Architecture
+
+- **First-install footprint audit and side-download plan (#387, ADR 0017)**: recorded the measured post-`#458` Windows footprint (`62.27 MiB`), built-in vs. side-download decisions for every `>= 1 MB` component, and follow-up plugin roadmap (`#649`, `#650`, `#651`).
+- **Hardened Windows local release script (`scripts/release_local.py`)**: honors out-of-tree `CARGO_TARGET_DIR` for `footnote-launcher.exe`, falls back to `%LOCALAPPDATA%\Programs\footnote` for VC++ CRT DLLs, prefers Git Bash over WSL `bash.exe` so `WIKI_REMOTE` propagates cleanly, and sets `CMAKE_BUILD_PARALLEL_LEVEL=1` for optional Windows Vulkan `gguf-runtime` builds.
+
 ## 0.19.0 - 2026-12-15
 
 ### New
