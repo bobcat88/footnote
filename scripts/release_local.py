@@ -81,6 +81,53 @@ def extract_changelog_notes(changelog_path: Path, version: str) -> str:
     return body + "\n"
 
 
+def find_git_bash(which_fn: Callable[[str], str | None] = shutil.which) -> str:
+    """Prefer Git Bash over WSL bash.exe on Windows so env vars like WIKI_REMOTE propagate."""
+    if os.name == "nt":
+        for candidate in (
+            Path(r"C:\Program Files\Git\bin\bash.exe"),
+            Path(r"C:\Program Files\Git\usr\bin\bash.exe"),
+        ):
+            if candidate.is_file():
+                return str(candidate)
+    return which_fn("bash") or "bash"
+
+
+def find_launcher_exe(root: Path, target_dir: Path) -> Path | None:
+    """Locate footnote-launcher.exe under CARGO_TARGET_DIR or apps/launcher/src-tauri/target."""
+    candidates = [
+        target_dir / "release" / "footnote-launcher.exe",
+        root / "apps" / "launcher" / "src-tauri" / "target" / "release" / "footnote-launcher.exe",
+    ]
+    for candidate in candidates:
+        if candidate.is_file():
+            return candidate
+    return None
+
+
+def collect_vcrt_dlls(dst_dir: Path, search_dirs: Sequence[Path] | None = None) -> list[Path]:
+    """Copy required VC++ CRT DLLs from System32 or an existing per-user Footnote install."""
+    if search_dirs is None:
+        sys32 = Path(os.environ.get("SystemRoot", r"C:\Windows")) / "System32"
+        local_app_data = os.environ.get("LOCALAPPDATA")
+        installed_dir = (
+            Path(local_app_data) / "Programs" / "footnote"
+            if local_app_data
+            else Path.home() / "AppData" / "Local" / "Programs" / "footnote"
+        )
+        search_dirs = [sys32, installed_dir]
+    copied: list[Path] = []
+    for dll_name in ("vcruntime140.dll", "vcruntime140_1.dll", "msvcp140.dll", "msvcp140_1.dll", "vcomp140.dll"):
+        for directory in search_dirs:
+            src_dll = directory / dll_name
+            if src_dll.is_file():
+                dst = dst_dir / dll_name
+                shutil.copy2(src_dll, dst)
+                copied.append(dst)
+                break
+    return copied
+
+
 def find_inno_setup(which_fn: Callable[[str], str | None] = shutil.which) -> Path | None:
     """Locate Inno Setup ISCC.exe on PATH or at standard per-machine/per-user Windows paths."""
     for candidate in ("iscc", "ISCC.exe"):
@@ -225,10 +272,13 @@ def build_artifacts(
             "--manifest-path",
             str(gguf_manifest),
         ]
+        gguf_env: dict[str, str] | None = None
         if has_vulkan:
             gguf_cmd.extend(["--features", "vulkan"])
+            if os.name == "nt":
+                gguf_env = {"CMAKE_BUILD_PARALLEL_LEVEL": "1"}
         try:
-            _run(gguf_cmd, cwd=root, runner=runner)
+            _run(gguf_cmd, cwd=root, env=gguf_env, runner=runner)
             copied_gguf = _copy_if_exists(release_dir / "footnote_gguf.dll", out_dir)
             if copied_gguf:
                 built.append(copied_gguf)
@@ -262,17 +312,16 @@ def build_artifacts(
         npx_cmd = which_fn("npx.cmd") or which_fn("npx") or "npx"
         _run([npm_cmd, "ci", "--ignore-scripts"], cwd=launcher_dir, runner=runner)
         _run([npx_cmd, "tauri", "build", "--no-bundle"], cwd=launcher_dir, runner=runner)
-        launcher_exe = launcher_dir / "src-tauri" / "target" / "release" / "footnote-launcher.exe"
-        if not launcher_exe.is_file():
-            raise ReleaseError(f"expected launcher binary not found: {launcher_exe}")
+        launcher_exe = find_launcher_exe(root, target_dir)
+        if launcher_exe is None:
+            raise ReleaseError(
+                f"expected launcher binary not found under {target_dir / 'release'} "
+                f"or {launcher_dir / 'src-tauri' / 'target' / 'release'}"
+            )
 
         with tempfile.TemporaryDirectory(prefix="footnote-vcrt-") as tmp_rt:
             rt_dir = Path(tmp_rt)
-            sys32 = Path(os.environ.get("SystemRoot", r"C:\Windows")) / "System32"
-            for dll_name in ("vcruntime140.dll", "vcruntime140_1.dll", "msvcp140.dll", "msvcp140_1.dll", "vcomp140.dll"):
-                src_dll = sys32 / dll_name
-                if src_dll.is_file():
-                    shutil.copy2(src_dll, rt_dir / dll_name)
+            collect_vcrt_dlls(rt_dir)
             _run(
                 [
                     str(iscc),
@@ -389,7 +438,7 @@ def publish_release(
         return
 
     _run(
-        ["bash", "scripts/publish_wiki.sh", tag],
+        [find_git_bash(), "scripts/publish_wiki.sh", tag],
         cwd=root,
         env={"WIKI_REMOTE": WIKI_REMOTE},
         runner=runner,
