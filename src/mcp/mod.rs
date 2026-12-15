@@ -26,6 +26,8 @@ use crate::app;
 #[cfg(feature = "code")]
 mod code;
 #[cfg(feature = "code")]
+mod orientation;
+#[cfg(feature = "code")]
 use code::{code_tool, joined_code};
 
 /// Protocol version used when the client does not request one.
@@ -1596,9 +1598,19 @@ fn known_project(state: &std::path::Path, root: &std::path::Path) -> bool {
         return true;
     }
     // `app::code_db` keys on `std::path::absolute` (no Windows `\\?\` prefix), so check ancestors of the absolute path.
-    std::path::absolute(root).is_ok_and(|abs| {
+    if std::path::absolute(root).is_ok_and(|abs| {
         abs.ancestors()
             .any(|dir| app::code_db(dir).is_ok_and(|db| db.is_file()))
+    }) {
+        return true;
+    }
+    // Fresh linked worktrees inherit the main checkout's project registration or code DB (#657, #667).
+    app::worktree_main_root(root).is_some_and(|main_root| {
+        canon(&main_root).is_some_and(|m| {
+            recorded_project_roots(state)
+                .iter()
+                .any(|p| m.starts_with(p))
+        }) || app::code_db_in(state, &main_root).is_ok_and(|db| db.is_file())
     })
 }
 
@@ -3679,7 +3691,7 @@ fn tool_definitions() -> Value {
             "inputSchema": {
                 "type": "object",
                 "properties": {
-                    "op": {"type": "string", "enum": ["symbol", "read", "impact", "outline", "unresolved", "map", "io", "dead", "stack", "frame", "refactor", "search"], "default": "symbol"},
+                    "op": {"type": "string", "enum": ["symbol", "read", "impact", "outline", "unresolved", "map", "io", "dead", "stack", "frame", "refactor", "search", "orientation"], "default": "symbol"},
                     "target": {"type": ["string", "array"], "items": {"type": "string"}, "description": "Symbol, path[:a-b], regex/glob:/git:, or array."},
                     "to": {"type": "string", "description": "Target name/path (refactor)."},
                     "kind": {"type": "string", "enum": ["rename", "move", "dissolve"]},
