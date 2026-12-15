@@ -416,7 +416,7 @@ impl PushOrPullContext {
 
     #[must_use]
     pub(super) fn round_trip_cost_tokens(self) -> f64 {
-        ((self.context_tokens as f64) * 0.75).clamp(MIN_RT_COST_TOKENS, MAX_RT_COST_TOKENS)
+        ((self.context_tokens as f64) * 0.25).clamp(MIN_RT_COST_TOKENS, MAX_RT_COST_TOKENS)
     }
 
     #[must_use]
