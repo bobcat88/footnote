@@ -7,6 +7,23 @@ section is also its GitHub release notes.
 
 ## [Unreleased]
 
+## 0.19.0 - 2026-12-15
+
+### New
+
+- **JCL step, proc, and DD dataset scanner (#293)**: Footnote Code now indexes mainframe JCL jobs and procs (`.jcl`, `.proc`, `.prc`) via `crates/code/src/ts/jcl.rs`, reading `JOB`, inline and cataloged `PROC`/`PEND`, `EXEC PGM=`, `EXEC [PROC=]`, `DD DSN=`/`DSNAME=`, `//*` comments, and continuations, linking steps to COBOL program/proc nodes and recording `DD` datasets with `DISP=` direction in `io_map` (`P=1.000` / `R=1.000` on CardDemo and cics-genapp).
+- **COBOL dead-code reachability analysis and CLI/MCP surface (#294)**: added `crates/code/src/cobol_dead.rs`, `footnote code-dead [--root <PATH>]`, and MCP `footnote_code(op="dead")` following `PERFORM`, `THRU` ranges, `GO TO` / `DEPENDING ON`, sequential fall-through, `EXEC CICS HANDLE ABEND`, `ALTER`, and `DECLARATIVES`, while recognizing JCL `EXEC PGM=` callers and reporting uncalled programs as `"unreferenced in these sources"` rather than dead (`P=1.000` / `R=1.000` on CardDemo and cics-genapp).
+- **Opt-in per-session diversity on memory recall (`--per-session <N>`)**: added `--per-session <N>` on `footnote memory-recall` and `per_session` on MCP `footnote_recall` with a 60-candidate internal over-fetch so multi-session recall queries avoid single-session flooding while keeping default recall unchanged.
+- **macOS in-process RAM query and Metal GPU detection (#606)**: replaced the `sysctl` subprocess in `src/hardware.rs` with in-process `libc::sysctlbyname("hw.memsize")` and added ARM64-safe Metal GPU detection (`MTLCopyAllDevices`, device name, `recommendedMaxWorkingSetSize`, and `hasUnifiedMemory`) with null-pointer guards for headless hosts.
+
+### Performance
+
+- **Apple Silicon 16 KB SQLite pages and APFS `clonefile(2)` backups (#608)**: new unencrypted SQLite databases on `aarch64-apple-darwin` now default to 16 KB pages matching Apple Silicon's hardware page size, scale `mmap_size` by host RAM (`128 MiB` at `>= 16 GiB`, `256 MiB` at `>= 32 GiB`), and use copy-on-write `clonefile(2)` with `std::fs::copy` fallback for `store::backup`.
+
+### Operations
+
+- **Local Windows release workflow (`scripts/release_local.py`)**: added a stdlib-only local Windows build, Ed25519 signing/verification, and GitLab/GitHub/wiki publishing workflow with `.gitlab-ci.yml` backup (`docs/gitlab-ci.hosted-backup.yml`), POSIX `scripts/publish_wiki.sh` invocation under Git Bash, and automatic detection of per-user `%LOCALAPPDATA%\Programs\Inno Setup 6\ISCC.exe`.
+
 ## 0.18.0 - 2026-12-14
 
 ### New
