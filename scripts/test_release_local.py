@@ -125,8 +125,32 @@ class TestReleaseLocal(unittest.TestCase):
                 runner=fake_runner,
             )
         self.assertGreaterEqual(len(recorded), 1)
-        self.assertEqual(recorded[0][:3], ["bash", "scripts/publish_wiki.sh", "v0.18.0"])
+        self.assertTrue(recorded[0][0].endswith(("bash", "bash.exe")))
+        self.assertEqual(recorded[0][1:3], ["scripts/publish_wiki.sh", "v0.18.0"])
         self.assertNotIn("\\", recorded[0][1])
+
+    def test_find_launcher_exe_honors_cargo_target_dir(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp) / "repo"
+            target_dir = Path(tmp) / "custom-target"
+            launcher = target_dir / "release" / "footnote-launcher.exe"
+            launcher.parent.mkdir(parents=True)
+            launcher.write_bytes(b"exe")
+            self.assertEqual(release_local.find_launcher_exe(root, target_dir), launcher)
+
+    def test_collect_vcrt_dlls_falls_back_to_second_dir(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            sys32 = Path(tmp) / "sys32"
+            fallback = Path(tmp) / "installed"
+            dst = Path(tmp) / "out"
+            sys32.mkdir()
+            fallback.mkdir()
+            dst.mkdir()
+            (sys32 / "vcruntime140.dll").write_bytes(b"sys")
+            (fallback / "vcruntime140_1.dll").write_bytes(b"fb")
+            copied = release_local.collect_vcrt_dlls(dst, search_dirs=[sys32, fallback])
+            names = sorted(p.name for p in copied)
+            self.assertEqual(names, ["vcruntime140.dll", "vcruntime140_1.dll"])
 
 
 if __name__ == "__main__":
