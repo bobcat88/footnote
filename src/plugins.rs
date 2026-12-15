@@ -35,8 +35,17 @@ pub const GPU_VULKAN: &str = footnote_search::device::GPU_PLUGIN_ID;
 /// The GGUF runtime (#458): llama.cpp for GGUF embedding models, loaded by the engine only after its files are verified.
 #[cfg(feature = "llama")]
 pub const GGUF_RUNTIME: &str = footnote_search::llama::RUNTIME_PLUGIN_ID;
+/// The optional PDFium plugin (#650): in-process digital PDF text extraction without a Python `.venv`.
+#[cfg(feature = "library")]
+pub const PDFIUM: &str = footnote_library::pdf::PDFIUM_PLUGIN_ID;
+#[cfg(not(feature = "library"))]
+pub const PDFIUM: &str = "pdfium";
 /// The plugin ABI this engine loads.
 pub const ABI_VERSION: u32 = footnote_search::device::PLUGIN_ABI_VERSION;
+#[cfg(feature = "library")]
+const PDFIUM_ABI_VERSION: u32 = footnote_library::pdf::PDFIUM_ABI_VERSION;
+#[cfg(not(feature = "library"))]
+const PDFIUM_ABI_VERSION: u32 = 1;
 /// This build's platform, as release files name it.
 pub use footnote_search::device::current_platform;
 
@@ -54,6 +63,16 @@ const GPU_ASSET: &str = "ggml-vulkan.dll";
 const GPU_ASSET: &str = "libggml-vulkan.dylib";
 #[cfg(all(unix, not(target_os = "macos")))]
 const GPU_ASSET: &str = "libggml-vulkan.so";
+
+#[cfg(windows)]
+const PDFIUM_ASSET: &str = "pdfium.dll";
+#[cfg(target_os = "macos")]
+const PDFIUM_ASSET: &str = "libpdfium.dylib";
+#[cfg(all(unix, not(target_os = "macos")))]
+const PDFIUM_ASSET: &str = "libpdfium.so";
+
+/// Estimated download size of the PDFium shared library (ADR 0017: 7.47 MiB on Windows).
+const PDFIUM_ESTIMATED_BYTES: u64 = 7_830_000;
 
 /// Where a plugin's file goes in the state folder.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -241,9 +260,32 @@ pub(crate) fn gguf_spec(version: &str) -> Option<PluginSpec> {
     })
 }
 
+/// The PDFium plugin's manifest entry for release `version`.
+pub(crate) fn pdfium_spec(version: &str) -> PluginSpec {
+    PluginSpec {
+        id: PDFIUM,
+        name: "PDFium PDF extractor",
+        purpose: "Extract text from digital PDFs in-process without a Python .venv",
+        trigger: "A Library folder holds PDF documents and no local PDFium is installed",
+        platform: current_platform(),
+        asset_name: PDFIUM_ASSET,
+        companions: &[],
+        version: version.to_string(),
+        abi_version: PDFIUM_ABI_VERSION,
+        estimated_bytes: PDFIUM_ESTIMATED_BYTES,
+        pinned_sha256: None,
+        install_kind: InstallKind::PluginDir,
+        release_base_url: RELEASE_API_BASE,
+        job_kind: "pdfium.download",
+    }
+}
+
 /// The plugins this engine knows.
 pub fn catalog() -> Vec<PluginSpec> {
-    let specs = vec![gpu_spec(env!("CARGO_PKG_VERSION"))];
+    let specs = vec![
+        gpu_spec(env!("CARGO_PKG_VERSION")),
+        pdfium_spec(env!("CARGO_PKG_VERSION")),
+    ];
     #[cfg(feature = "llama")]
     let specs: Vec<PluginSpec> = specs
         .into_iter()
@@ -2845,5 +2887,97 @@ mod tests {
             footnote_search::llama::runtime_receipt_path(t.path())
         );
         assert!(catalog().iter().any(|s| s.id == GGUF_RUNTIME));
+    }
+
+    #[test]
+    fn the_pdfium_entry_describes_the_plugin_and_installs_verifies_and_removes() {
+        let spec = pdfium_spec(env!("CARGO_PKG_VERSION"));
+        assert_eq!(spec.id, PDFIUM);
+        assert_eq!(spec.install_kind, InstallKind::PluginDir);
+        assert_eq!(spec.abi_version, PDFIUM_ABI_VERSION);
+        assert_eq!(spec.job_kind, "pdfium.download");
+        assert!(spec.companions.is_empty());
+        assert!(spec.validate().is_ok());
+        #[cfg(windows)]
+        assert_eq!(spec.asset_name, "pdfium.dll");
+        #[cfg(target_os = "macos")]
+        assert_eq!(spec.asset_name, "libpdfium.dylib");
+        #[cfg(all(unix, not(target_os = "macos")))]
+        assert_eq!(spec.asset_name, "libpdfium.so");
+        assert!(find(PDFIUM).is_ok());
+        assert!(catalog().iter().any(|s| s.id == PDFIUM));
+
+        let f = Fixture::new();
+        let state = f.state();
+        let expected_bin = state.join("plugins").join("pdfium").join(spec.asset_name);
+        assert_eq!(spec.binary_path(&state), expected_bin);
+
+        // Prepare a signed local file for offline install.
+        let src_dir = tempfile::tempdir().unwrap();
+        let payload = b"fake-pdfium-shared-library";
+        let local_file = src_dir.path().join(spec.asset_name);
+        std::fs::write(&local_file, payload).unwrap();
+        let sig_text = crate::signing::sign_detached(
+            &f.pkcs8,
+            spec.asset_name,
+            &spec.version,
+            &footnote_core::hash(payload),
+        )
+        .unwrap();
+        let sig_file = src_dir.path().join(format!("{}.sig", spec.asset_name));
+        std::fs::write(&sig_file, &sig_text).unwrap();
+
+        // Offer-first consent: without --yes nothing is installed.
+        let offer_out =
+            install_with(&state, &spec, false, Some(&local_file), None, "", &f.ctx()).unwrap();
+        assert_eq!(offer_out["needs_consent"], true);
+        assert!(!expected_bin.exists());
+
+        // Bad signature must be refused and nothing placed.
+        let bad_sig = src_dir.path().join("bad.sig");
+        let wrong_sig = crate::signing::sign_detached(
+            &f.pkcs8,
+            spec.asset_name,
+            &spec.version,
+            &"f".repeat(64),
+        )
+        .unwrap();
+        std::fs::write(&bad_sig, wrong_sig).unwrap();
+        assert!(
+            install_with(
+                &state,
+                &spec,
+                true,
+                Some(&local_file),
+                Some(&bad_sig),
+                "",
+                &f.ctx(),
+            )
+            .is_err()
+        );
+        assert!(!expected_bin.exists());
+
+        // Consented local install places binary + receipt and verifies cleanly.
+        let done =
+            install_with(&state, &spec, true, Some(&local_file), None, "", &f.ctx()).unwrap();
+        assert_eq!(done["installed"], true, "{done}");
+        assert!(expected_bin.is_file());
+        assert!(verify_spec(&state, &spec, Some(f.policy())).is_ok());
+
+        let listed = list_with(&state, std::slice::from_ref(&spec), Some(f.policy()));
+        let row = &listed["plugins"][0];
+        assert_eq!(row["id"], PDFIUM);
+        assert_eq!(row["installed"], true);
+        assert_eq!(row["verified"], true);
+
+        // Tampering with the installed binary must fail verification.
+        std::fs::write(&expected_bin, b"tampered").unwrap();
+        assert!(verify_readonly(&state, &spec, Some(f.policy())).is_err());
+
+        // Remove cleans up the binary and receipt.
+        let removed = remove_spec(&state, &spec).unwrap();
+        assert_eq!(removed["removed"], true);
+        assert!(!expected_bin.exists());
+        assert!(!receipt_path(&state, PDFIUM).exists());
     }
 }
