@@ -111,7 +111,16 @@ export function classifyCommand(rawArgs) {
     // Even without `--yes`, company `pre_approve` installs/upgrades at once, so invalidate caches.
     return { kind: "mutation", domains: ["plugins", "status", "options"] };
   }
-  if (cmd === "code-index") return { kind: "mutation", domains: ["projects", "status", "code-map"] };
+  if (cmd === "code-index") {
+    return args.includes("--preview")
+      ? { kind: "uncached" }
+      : { kind: "mutation", domains: ["projects", "status", "code-map"] };
+  }
+  if (cmd === "code-index-offer") {
+    return sub === "status"
+      ? { kind: "uncached" }
+      : { kind: "mutation", domains: ["projects", "status"] };
+  }
   if (cmd === "agent-ask" || cmd === "agent-commit") return { kind: "mutation", domains: ["projects", "activity"] };
   if (cmd === "install" || cmd === "uninstall") return { kind: "mutation", domains: ["status", "options"] };
   return { kind: "uncached" };

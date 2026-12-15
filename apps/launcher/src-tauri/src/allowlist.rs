@@ -46,7 +46,15 @@ pub(crate) fn allowed(args: &[String]) -> bool {
         ["usage", "--days", d, "--sync-prices"] => d.parse::<u16>().is_ok(),
         ["code-map", "--root", root] => local_path(root),
         // Parser graph of one project (no `--deep`, so no project code runs). The engine refuses a missing folder.
-        ["code-index", root] => plain(root),
+        ["code-index", root] => local_path(root),
+        // Bounded read-only size estimation before confirming `code-index` (#656).
+        ["code-index", "--preview", root] => local_path(root),
+        // Per-repository indexing offer preferences synchronized with `src/hook/index_offer.rs` (#656).
+        [
+            "code-index-offer",
+            "status" | "later" | "ignore" | "revoke",
+            root,
+        ] => local_path(root),
         // On-demand working-tree diff impact radius (#652), bounded traversal depth 1..=5.
         ["code-impact", "--diff", "--root", root] => local_path(root),
         ["code-impact", "--diff", "--depth", d, "--root", root] => {
@@ -316,6 +324,26 @@ mod tests {
                 && !ok("docs add x")
         );
         assert!(ok("code-index D:/x") && !ok("code-index --deep") && !ok("code-index a b"));
+        assert!(
+            ok("code-index --preview D:/x")
+                && !ok("code-index --preview")
+                && !ok("code-index --preview --deep D:/x")
+                && !ok("code-index --preview --bad")
+                && !ok("code-index --preview https://example.com/repo")
+                && !ok("code-index --preview D:/x extra")
+        );
+        assert!(
+            ok("code-index-offer status D:/x")
+                && ok("code-index-offer later D:/x")
+                && ok("code-index-offer ignore D:/x")
+                && ok("code-index-offer revoke D:/x")
+                && !ok("code-index-offer")
+                && !ok("code-index-offer later")
+                && !ok("code-index-offer bad D:/x")
+                && !ok("code-index-offer later --bad")
+                && !ok("code-index-offer ignore https://example.com/repo")
+                && !ok("code-index-offer later D:/x extra")
+        );
         assert!(!ok("code --root . --root") && !ok("code-map --root . --depth 2;rm"));
         assert!(
             ok("code-map --root . --block crates/code/src") && ok("code-map --root . --block src")

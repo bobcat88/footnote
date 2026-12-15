@@ -7,10 +7,10 @@ const DEFAULT_MAX_FILES: usize = 250_000;
 #[cfg(feature = "library")]
 const DEFAULT_MAX_MIB: u64 = 4096;
 #[cfg(all(feature = "encryption", windows))]
-const AFTER_HELP: &str = "Product groups:\n  Setup & Status:       status, install, uninstall, update, rollback, config, options, models, gpu, plugins, jobs, personal\n  Library:              find, search, get, index, crawl, docs, corpora, skills, rebuild-embeddings\n  Memory:               memory-recall, memory-pack, remember, forget, memory-restore, memory-list, memory-review, memory-clean, memory (health), memory-tag, memory-rescope, projects, activity, agent-ask, agent-commit\n  Code:                 code-index, code-sync, code-map, code-io, code-dead, code, code-unresolved, code-impact (impact), code-refactor, frame, stack, pack, grep, readiness\n  Lean & Usage:         run, output, gain, usage\n  Advanced / Internal:  serve, mcp, hook, metrics, audit, audit-prefix, propose, validate, get-record, backup, stats";
+const AFTER_HELP: &str = "Product groups:\n  Setup & Status:       status, install, uninstall, update, rollback, config, options, models, gpu, plugins, jobs, personal\n  Library:              find, search, get, index, crawl, docs, corpora, skills, rebuild-embeddings\n  Memory:               memory-recall, memory-pack, remember, forget, memory-restore, memory-list, memory-review, memory-clean, memory (health), memory-tag, memory-rescope, projects, activity, agent-ask, agent-commit\n  Code:                 code-index, code-index-offer, code-sync, code-map, code-io, code-dead, code, code-unresolved, code-impact (impact), code-refactor, frame, stack, pack, grep, readiness\n  Lean & Usage:         run, output, gain, usage\n  Advanced / Internal:  serve, mcp, hook, metrics, audit, audit-prefix, propose, validate, get-record, backup, stats";
 
 #[cfg(not(all(feature = "encryption", windows)))]
-const AFTER_HELP: &str = "Product groups:\n  Setup & Status:       status, install, uninstall, update, rollback, config, options, models, gpu, plugins, jobs\n  Library:              find, search, get, index, crawl, docs, corpora, skills, rebuild-embeddings\n  Memory:               memory-recall, memory-pack, remember, forget, memory-restore, memory-list, memory-review, memory-clean, memory (health), memory-tag, memory-rescope, projects, activity, agent-ask, agent-commit\n  Code:                 code-index, code-sync, code-map, code-io, code-dead, code, code-unresolved, code-impact (impact), code-refactor, frame, stack, pack, grep, readiness\n  Lean & Usage:         run, output, gain, usage\n  Advanced / Internal:  serve, mcp, hook, metrics, audit, audit-prefix, propose, validate, get-record, backup, stats";
+const AFTER_HELP: &str = "Product groups:\n  Setup & Status:       status, install, uninstall, update, rollback, config, options, models, gpu, plugins, jobs\n  Library:              find, search, get, index, crawl, docs, corpora, skills, rebuild-embeddings\n  Memory:               memory-recall, memory-pack, remember, forget, memory-restore, memory-list, memory-review, memory-clean, memory (health), memory-tag, memory-rescope, projects, activity, agent-ask, agent-commit\n  Code:                 code-index, code-index-offer, code-sync, code-map, code-io, code-dead, code, code-unresolved, code-impact (impact), code-refactor, frame, stack, pack, grep, readiness\n  Lean & Usage:         run, output, gain, usage\n  Advanced / Internal:  serve, mcp, hook, metrics, audit, audit-prefix, propose, validate, get-record, backup, stats";
 
 #[derive(Parser)]
 #[command(
@@ -38,6 +38,35 @@ pub(crate) enum StackWrite {
         /// Confirm: write the file.
         #[arg(long)]
         yes: bool,
+    },
+}
+
+#[cfg(feature = "code")]
+#[derive(Subcommand)]
+pub(crate) enum CodeIndexOfferAction {
+    /// Show the saved indexing offer preference for a repository.
+    Status {
+        /// Project folder.
+        #[arg(default_value = ".")]
+        root: PathBuf,
+    },
+    /// Defer the indexing offer for this repository for 7 days.
+    Later {
+        /// Project folder.
+        #[arg(default_value = ".")]
+        root: PathBuf,
+    },
+    /// Ignore future indexing offers for this repository.
+    Ignore {
+        /// Project folder.
+        #[arg(default_value = ".")]
+        root: PathBuf,
+    },
+    /// Remove any saved indexing offer preference for this repository.
+    Revoke {
+        /// Project folder.
+        #[arg(default_value = ".")]
+        root: PathBuf,
     },
 }
 
@@ -643,6 +672,16 @@ pub(crate) enum Action {
         /// Detached pass 2: run the compiler indexer in the background and merge onto the fast parser graph.
         #[arg(long, hide = true, conflicts_with_all = ["deep", "yes", "no_install"])]
         precise_upgrade: bool,
+        /// Estimate eligible files and byte volume without building the graph.
+        #[arg(long, conflicts_with_all = ["deep", "yes", "no_install", "precise_upgrade"])]
+        preview: bool,
+    },
+    /// Manage first-time code-graph indexing offer preferences for a repository.
+    #[cfg(feature = "code")]
+    #[command(display_order = 71)]
+    CodeIndexOffer {
+        #[command(subcommand)]
+        action: CodeIndexOfferAction,
     },
     /// Bring the code graph up to date with the files on disk.
     ///

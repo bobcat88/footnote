@@ -2,12 +2,12 @@
 //! and prints its JSON result. Most modules are reached from here, so it is the place to start reading. Hook and `run`
 //! output belong to the agent's protocol and skip the JSON wrapper.
 pub use crate::cli::AuditAction;
-#[cfg(feature = "code")]
-use crate::cli::StackWrite;
 use crate::cli::{
     Action, Cli, ConfigAction, CorporaAction, GpuAction, HookStep, JobsAction, ModelsAction,
     PluginsAction,
 };
+#[cfg(feature = "code")]
+use crate::cli::{CodeIndexOfferAction, StackWrite};
 #[cfg(feature = "library")]
 use crate::cli::{DocsAction, SkillsAction};
 #[cfg(feature = "memory")]
@@ -301,6 +301,7 @@ fn needs_db(command: &Action, has_db: bool) -> bool {
         | Action::Activity { .. } => false,
         #[cfg(feature = "code")]
         Action::CodeIndex { .. }
+        | Action::CodeIndexOffer { .. }
         | Action::CodeSync { .. }
         | Action::CodeMap { .. }
         | Action::CodeIo { .. }
@@ -561,7 +562,25 @@ fn run_without_db(cli: &Cli) -> Result<Value> {
             yes,
             no_install,
             precise_upgrade,
-        } => code_index_command(root, *deep, *yes, *no_install, *precise_upgrade),
+            preview,
+        } => {
+            if *preview {
+                #[cfg(feature = "memory")]
+                {
+                    Ok(serde_json::to_value(
+                        crate::hook::index_offer::preview_index(root)?,
+                    )?)
+                }
+                #[cfg(not(feature = "memory"))]
+                {
+                    anyhow::bail!("code-index --preview requires the memory feature")
+                }
+            } else {
+                code_index_command(root, *deep, *yes, *no_install, *precise_upgrade)
+            }
+        }
+        #[cfg(feature = "code")]
+        Action::CodeIndexOffer { action } => code_index_offer_command(action),
         #[cfg(feature = "code")]
         Action::CodeSync { root, queued } => code_sync_command(root, *queued),
         #[cfg(feature = "code")]
@@ -1588,6 +1607,41 @@ fn embed_command(model: &Path, kind: &str) -> Result<Value> {
     crate::semantic::embed(model, &texts, kind)
 }
 
+#[cfg(all(feature = "code", feature = "memory"))]
+fn code_index_offer_command(action: &CodeIndexOfferAction) -> Result<Value> {
+    let state = crate::state::state_dir()?;
+    let now_unix = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs();
+    match action {
+        CodeIndexOfferAction::Status { root } => {
+            let pref = crate::hook::index_offer::read_pref(&state, root)?;
+            let suppressed = pref
+                .as_ref()
+                .is_some_and(|p| crate::hook::index_offer::is_suppressed(p, now_unix));
+            Ok(json!({ "suppressed": suppressed, "pref": pref }))
+        }
+        CodeIndexOfferAction::Later { root } => {
+            let pref = crate::hook::index_offer::set_later(&state, root, now_unix, None)?;
+            Ok(serde_json::to_value(pref)?)
+        }
+        CodeIndexOfferAction::Ignore { root } => {
+            let pref = crate::hook::index_offer::set_ignore(&state, root, now_unix)?;
+            Ok(serde_json::to_value(pref)?)
+        }
+        CodeIndexOfferAction::Revoke { root } => {
+            let removed = crate::hook::index_offer::revoke_pref(&state, root)?;
+            Ok(json!({ "removed": removed }))
+        }
+    }
+}
+
+#[cfg(all(feature = "code", not(feature = "memory")))]
+fn code_index_offer_command(_action: &CodeIndexOfferAction) -> Result<Value> {
+    anyhow::bail!("code-index-offer requires the memory feature")
+}
+
 #[cfg(feature = "code")]
 #[allow(clippy::fn_params_excessive_bools)]
 fn code_index_command(
@@ -2237,6 +2291,8 @@ fn action_name(a: &Action) -> &'static str {
         Action::Output { .. } => "output",
         #[cfg(feature = "code")]
         Action::CodeIndex { .. } => "code-index",
+        #[cfg(feature = "code")]
+        Action::CodeIndexOffer { .. } => "code-index-offer",
         #[cfg(feature = "code")]
         Action::CodeSync { .. } => "code-sync",
         #[cfg(feature = "code")]
