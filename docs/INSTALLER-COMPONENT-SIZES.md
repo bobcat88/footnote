@@ -1,6 +1,6 @@
 # Installer component sizes and decisions
 
-Issue #387. Measured 4 December 2026 from the locally installed Windows 0.16.0 files. This was a design note; #458 then made the GGUF runtime optional, and [its result](#result-of-458-the-gguf-runtime-is-optional) is measured below.
+Issue #387. Measured 4 December 2026 from the locally installed Windows 0.16.0 files. This was a design note; #458 then made the GGUF runtime optional, and [its result](#result-of-458-the-gguf-runtime-is-optional) is measured below. The post-#458 `0.18.0` crate-level breakdown, component decisions, and follow-up plan are recorded in [ADR 0017](adr/0017-light-first-install-and-side-downloads.md).
 
 ## Measurement boundary
 
