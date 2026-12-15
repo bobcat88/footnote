@@ -1,0 +1,96 @@
+#!/usr/bin/env python3
+"""Unit tests for scripts/release_local.py and the hosted CI backup."""
+
+from __future__ import annotations
+
+import subprocess
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+from unittest import mock
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import release_local  # noqa: E402
+
+ROOT = Path(__file__).resolve().parent.parent
+
+
+class TestReleaseLocal(unittest.TestCase):
+    def test_normalize_version(self) -> None:
+        self.assertEqual(release_local.normalize_version("0.18.0"), "0.18.0")
+        self.assertEqual(release_local.normalize_version("v0.18.0"), "0.18.0")
+        self.assertEqual(release_local.normalize_version("  v1.2.3  "), "1.2.3")
+        for bad in ("", "0.18", "0.18.0-rc.1", "v0.18.0+build", "abc"):
+            with self.assertRaises(release_local.ReleaseError):
+                release_local.normalize_version(bad)
+
+    def test_extract_changelog_notes(self) -> None:
+        sample = (
+            "# Changelog\n\n"
+            "## [Unreleased]\n\n"
+            "## 0.18.0 - 2026-12-14\n\n"
+            "### New\n\n"
+            "- Added local release script.\n\n"
+            "## 0.17.0 - 2026-12-08\n\n"
+            "- Older entry.\n"
+        )
+        with tempfile.TemporaryDirectory() as tmp:
+            changelog = Path(tmp) / "CHANGELOG.md"
+            changelog.write_text(sample, encoding="utf-8")
+            notes = release_local.extract_changelog_notes(changelog, "v0.18.0")
+            self.assertIn("### New", notes)
+            self.assertIn("- Added local release script.", notes)
+            self.assertNotIn("0.17.0", notes)
+            with self.assertRaises(release_local.ReleaseError):
+                release_local.extract_changelog_notes(changelog, "0.99.0")
+
+    def test_missing_key_fails(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            missing = Path(tmp) / "does-not-exist.hex"
+            fake_ok = subprocess.CompletedProcess(args=["ok"], returncode=0, stdout="", stderr="")
+            with mock.patch.object(release_local, "validate_preconditions") as mocked_val:
+                mocked_val.side_effect = release_local.ReleaseError(f"signing key file not found: {missing}")
+                rc = release_local.main(["--dry-run", "--key-file", str(missing)])
+                self.assertEqual(rc, 1)
+
+            with self.assertRaises(release_local.ReleaseError):
+                release_local.validate_preconditions(
+                    ROOT,
+                    missing,
+                    dry_run=True,
+                    runner=lambda *a, **kw: fake_ok,
+                )
+
+    def test_dry_run_succeeds_with_mocked_checks(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            key_file = Path(tmp) / "release-signing-key.hex"
+            key_file.write_text("placeholder", encoding="ascii")
+            fake_ok = subprocess.CompletedProcess(args=["ok"], returncode=0, stdout="", stderr="")
+            with mock.patch.object(release_local.subprocess, "run", return_value=fake_ok):
+                rc = release_local.main(["--dry-run", "--key-file", str(key_file), "--out-dir", tmp])
+            self.assertEqual(rc, 0)
+
+    def test_gitlab_ci_backup_parity_and_guard(self) -> None:
+        ci_path = ROOT / ".gitlab-ci.yml"
+        backup_path = ROOT / "docs" / "gitlab-ci.hosted-backup.yml"
+        self.assertTrue(backup_path.is_file(), "docs/gitlab-ci.hosted-backup.yml must exist")
+
+        ci_text = ci_path.read_text(encoding="utf-8")
+        backup_text = backup_path.read_text(encoding="utf-8")
+
+        expected_guarded = (
+            '- if: $CI_COMMIT_TAG =~ /^v[0-9]+\\.[0-9]+\\.[0-9]+$/ '
+            '&& $CI_COMMIT_REF_PROTECTED == "true" && $RUN_GITLAB_RELEASE == "1"'
+        )
+        expected_unguarded = (
+            '- if: $CI_COMMIT_TAG =~ /^v[0-9]+\\.[0-9]+\\.[0-9]+$/ '
+            '&& $CI_COMMIT_REF_PROTECTED == "true"'
+        )
+        self.assertIn(expected_guarded, ci_text)
+        self.assertNotIn(expected_guarded, backup_text)
+        self.assertEqual(ci_text.replace(' && $RUN_GITLAB_RELEASE == "1"', "", 1), backup_text)
+
+
+if __name__ == "__main__":
+    unittest.main()
