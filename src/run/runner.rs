@@ -179,14 +179,34 @@ pub(super) fn read_input(opts: &RunOptions, cwd: &Path) -> Result<Input> {
             .by_ref()
             .take(MAX_STORE_BYTES as u64 + 1)
             .read_to_end(&mut bytes)?;
+        let family = opts.family_override.unwrap_or(CommandFamily::Generic);
         if bytes.len() > MAX_STORE_BYTES {
             let mut output = std::io::stdout().lock();
-            output.write_all(&bytes)?;
-            std::io::copy(&mut input, &mut output)?;
+            if opts.raw {
+                output.write_all(&bytes)?;
+                std::io::copy(&mut input, &mut output)?;
+                return Ok(Input::Done(0));
+            }
+            let mut spooler = OutputSpooler::new(!opts.no_store, None);
+            spooler.push_chunk(&bytes);
+            let mut buf = [0u8; 32 * 1024];
+            loop {
+                let n = match input.read(&mut buf) {
+                    Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                    result => result?,
+                };
+                if n == 0 {
+                    break;
+                }
+                spooler.push_chunk(&buf[..n]);
+            }
+            let (summary, total_bytes, handle_id) = spooler.finish(family, opts.no_footer);
+            output.write_all(summary.as_bytes())?;
+            output.flush()?;
+            log_lean_run(family, total_bytes, summary.len(), handle_id.as_deref(), 0);
             return Ok(Input::Done(0));
         }
         let raw_output = String::from_utf8(bytes).context("read stdin")?;
-        let family = opts.family_override.unwrap_or(CommandFamily::Generic);
         return Ok(Input::Captured {
             raw_output,
             exit_code: 0,
@@ -210,7 +230,18 @@ pub(super) fn read_input(opts: &RunOptions, cwd: &Path) -> Result<Input> {
         ));
         return Ok(Input::Done(101));
     }
-    let (combined, exit_code, blocked) = spawn_and_capture(&opts.command, opts.raw_stderr, cargo)?;
+    let cfg = CaptureConfig {
+        raw: opts.raw,
+        no_store: opts.no_store,
+        no_footer: opts.no_footer,
+        raw_stderr: opts.raw_stderr,
+        stop_on_wac: cargo,
+        family,
+        max_store_bytes: MAX_STORE_BYTES,
+        outputs_dir: None,
+    };
+    let (combined, exit_code, blocked) =
+        spawn_and_capture_with(&opts.command, &cfg, &mut std::io::stdout().lock())?;
     if blocked {
         record_wac_block(cwd, &opts.command);
     }
@@ -661,12 +692,265 @@ pub(super) fn is_batch(program: &std::ffi::OsStr) -> bool {
         .is_some_and(|e| e.eq_ignore_ascii_case("bat") || e.eq_ignore_ascii_case("cmd"))
 }
 
-/// Runs `cmd` and returns its output (`None` once it outgrew the store and was streamed), its exit code, and whether Windows
-/// Application Control blocked a program it started. With `stop_on_wac` (cargo), the first block ends the run.
+const SPOOL_HEAD_LINES: usize = 20;
+const SPOOL_TAIL_LINES: usize = 20;
+const SPOOL_MAX_ERROR_LINES: usize = 40;
+const SPOOL_MAX_LINE_BYTES: usize = 2048;
+const SPOOL_SECRET_OVERLAP_BYTES: usize = 256;
+
+/// Configuration for `spawn_and_capture_with`.
+pub(super) struct CaptureConfig<'a> {
+    pub raw: bool,
+    pub no_store: bool,
+    pub no_footer: bool,
+    pub raw_stderr: bool,
+    pub stop_on_wac: bool,
+    pub family: CommandFamily,
+    pub max_store_bytes: usize,
+    pub outputs_dir: Option<&'a Path>,
+}
+
+/// Bounded streaming collector + disk spooler for output that exceeds `MAX_STORE_BYTES`.
+pub(super) struct OutputSpooler {
+    spool: Option<SpoolFile>,
+    has_secrets: bool,
+    secret_overlap: Vec<u8>,
+    total_bytes: usize,
+    total_lines: usize,
+    head_lines: Vec<String>,
+    tail_lines: std::collections::VecDeque<(usize, String)>,
+    error_lines: Vec<(usize, String)>,
+    line_buf: Vec<u8>,
+    line_truncated: bool,
+}
+
+impl OutputSpooler {
+    pub(super) fn new(store_to_disk: bool, dir_override: Option<&Path>) -> Self {
+        let spool = if store_to_disk {
+            let dir = match dir_override {
+                Some(d) => Ok(d.to_path_buf()),
+                None => outputs_dir(),
+            };
+            dir.and_then(SpoolFile::create).ok()
+        } else {
+            None
+        };
+        Self {
+            spool,
+            has_secrets: false,
+            secret_overlap: Vec::new(),
+            total_bytes: 0,
+            total_lines: 0,
+            head_lines: Vec::new(),
+            tail_lines: std::collections::VecDeque::new(),
+            error_lines: Vec::new(),
+            line_buf: Vec::new(),
+            line_truncated: false,
+        }
+    }
+
+    fn check_chunk_secrets(&mut self, chunk: &[u8]) {
+        if self.has_secrets {
+            return;
+        }
+        let mut found = contains_secrets(&String::from_utf8_lossy(chunk));
+        if !found && !self.secret_overlap.is_empty() {
+            let take = chunk.len().min(SPOOL_SECRET_OVERLAP_BYTES);
+            let mut boundary = Vec::with_capacity(self.secret_overlap.len() + take);
+            boundary.extend_from_slice(&self.secret_overlap);
+            boundary.extend_from_slice(&chunk[..take]);
+            found = contains_secrets(&String::from_utf8_lossy(&boundary));
+        }
+        if found {
+            self.has_secrets = true;
+            self.spool = None;
+            self.secret_overlap.clear();
+            return;
+        }
+        if chunk.len() >= SPOOL_SECRET_OVERLAP_BYTES {
+            self.secret_overlap.clear();
+            self.secret_overlap
+                .extend_from_slice(&chunk[chunk.len() - SPOOL_SECRET_OVERLAP_BYTES..]);
+        } else {
+            let combined_len = self.secret_overlap.len().saturating_add(chunk.len());
+            if combined_len > SPOOL_SECRET_OVERLAP_BYTES {
+                let drop_n = combined_len - SPOOL_SECRET_OVERLAP_BYTES;
+                self.secret_overlap.drain(..drop_n);
+            }
+            self.secret_overlap.extend_from_slice(chunk);
+        }
+    }
+
+    fn record_line(&mut self) {
+        self.total_lines = self.total_lines.saturating_add(1);
+        let line_no = self.total_lines;
+        let raw_line = String::from_utf8_lossy(&self.line_buf);
+        let trimmed = raw_line.strip_suffix('\r').unwrap_or(&raw_line);
+        let line = if self.line_truncated {
+            format!("{trimmed} ... [line truncated]")
+        } else {
+            trimmed.to_string()
+        };
+        self.line_buf.clear();
+        self.line_truncated = false;
+
+        if self.head_lines.len() < SPOOL_HEAD_LINES {
+            self.head_lines.push(line);
+            return;
+        }
+        if self.error_lines.len() < SPOOL_MAX_ERROR_LINES && is_important_line(&line) {
+            self.error_lines.push((line_no, line.clone()));
+        }
+        if self.tail_lines.len() == SPOOL_TAIL_LINES {
+            self.tail_lines.pop_front();
+        }
+        self.tail_lines.push_back((line_no, line));
+    }
+
+    pub(super) fn push_chunk(&mut self, chunk: &[u8]) {
+        if chunk.is_empty() {
+            return;
+        }
+        self.total_bytes = self.total_bytes.saturating_add(chunk.len());
+        self.check_chunk_secrets(chunk);
+        if let Some(spool) = self.spool.as_mut()
+            && spool.write_all(chunk).is_err()
+        {
+            self.spool = None;
+        }
+        for &b in chunk {
+            if b == b'\n' {
+                self.record_line();
+            } else if !self.line_truncated {
+                if self.line_buf.len() < SPOOL_MAX_LINE_BYTES {
+                    self.line_buf.push(b);
+                } else {
+                    self.line_truncated = true;
+                }
+            }
+        }
+    }
+
+    pub(super) fn finish(
+        mut self,
+        family: CommandFamily,
+        no_footer: bool,
+    ) -> (String, usize, Option<String>) {
+        if !self.line_buf.is_empty() || self.line_truncated {
+            self.record_line();
+        }
+        let handle_id = self.spool.take().and_then(|s| s.finish().ok());
+        let first_tail_ln = self.tail_lines.front().map_or(usize::MAX, |(ln, _)| *ln);
+        let kept_errors: Vec<(usize, String)> = self
+            .error_lines
+            .iter()
+            .filter(|(ln, _)| *ln < first_tail_ln)
+            .cloned()
+            .collect();
+        let omitted = self
+            .total_lines
+            .saturating_sub(self.head_lines.len())
+            .saturating_sub(self.tail_lines.len())
+            .saturating_sub(kept_errors.len());
+
+        let mut out: Vec<String> = Vec::new();
+        out.extend(self.head_lines.iter().cloned());
+        if !self.tail_lines.is_empty() && (omitted > 0 || !kept_errors.is_empty()) {
+            out.push(format!(
+                "[... {omitted} lines omitted ({} total lines, {}B), {} diagnostic lines kept ...]",
+                self.total_lines,
+                self.total_bytes,
+                kept_errors.len()
+            ));
+            for (ln, line) in &kept_errors {
+                out.push(format!("L{ln}: {line}"));
+            }
+            out.push("[... tail ...]".to_string());
+        }
+        for (_, line) in &self.tail_lines {
+            out.push(line.clone());
+        }
+        let body = out.join("\n");
+        let footer = if no_footer {
+            "\n".to_string()
+        } else {
+            let pct = 100usize.saturating_sub(
+                body.len()
+                    .saturating_mul(100)
+                    .checked_div(self.total_bytes)
+                    .unwrap_or(100),
+            );
+            let fam = family.as_str();
+            match handle_id.as_deref() {
+                Some(id) => format!(
+                    "\n[footnote: {fam} {}B -> {}B (-{pct}%) | {} lines | full: footnote output {id} [--grep pat --tail|--head|--tail|--lines]]\n",
+                    self.total_bytes,
+                    body.len(),
+                    self.total_lines
+                ),
+                None if self.has_secrets => format!(
+                    "\n[footnote: {fam} {}B -> {}B (-{pct}%) | {} lines | full output not stored: potential credentials detected]\n",
+                    self.total_bytes,
+                    body.len(),
+                    self.total_lines
+                ),
+                None => format!(
+                    "\n[footnote: {fam} {}B -> {}B (-{pct}%) | {} lines | full output not stored]\n",
+                    self.total_bytes,
+                    body.len(),
+                    self.total_lines
+                ),
+            }
+        };
+        (format!("{body}{footer}"), self.total_bytes, handle_id)
+    }
+}
+
+fn check_wac_in_tail(tail: &mut Vec<u8>, chunk: &[u8]) -> bool {
+    let prev_len = tail.len();
+    tail.extend_from_slice(chunk);
+    let from = tail.len().saturating_sub(chunk.len() + WAC_BLOCK.len() - 1);
+    let found = tail[from..]
+        .windows(WAC_BLOCK.len())
+        .any(|w| w == WAC_BLOCK);
+    if !found {
+        let keep = (WAC_BLOCK.len() - 1).min(tail.len());
+        let drain_n = tail.len().saturating_sub(keep);
+        if drain_n > 0 {
+            tail.drain(..drain_n);
+        }
+    } else if prev_len == 0 && tail.len() > WAC_BLOCK.len() {
+        tail.clear();
+    }
+    found
+}
+
+/// Runs `cmd` and returns its output (`None` once it outgrew the store and was spooled or streamed), its exit code,
+/// and whether Windows Application Control blocked a program it started. With `stop_on_wac` (cargo), the first block
+/// ends the run.
+#[cfg(test)]
 pub(super) fn spawn_and_capture(
     cmd: &[String],
     raw_stderr: bool,
     stop_on_wac: bool,
+) -> Result<(Option<String>, i32, bool)> {
+    let cfg = CaptureConfig {
+        raw: false,
+        no_store: false,
+        no_footer: false,
+        raw_stderr,
+        stop_on_wac,
+        family: CommandFamily::Generic,
+        max_store_bytes: MAX_STORE_BYTES,
+        outputs_dir: None,
+    };
+    spawn_and_capture_with(cmd, &cfg, &mut std::io::stdout().lock())
+}
+
+pub(super) fn spawn_and_capture_with(
+    cmd: &[String],
+    cfg: &CaptureConfig<'_>,
+    out_stream: &mut dyn Write,
 ) -> Result<(Option<String>, i32, bool)> {
     let mut command = Command::new(resolve_program(&cmd[0]));
     for arg in &cmd[1..] {
@@ -675,7 +959,7 @@ pub(super) fn spawn_and_capture(
     let mut child = command
         .stdin(Stdio::inherit())
         .stdout(Stdio::piped())
-        .stderr(if raw_stderr {
+        .stderr(if cfg.raw_stderr {
             Stdio::inherit()
         } else {
             Stdio::piped()
@@ -685,8 +969,8 @@ pub(super) fn spawn_and_capture(
 
     let out = child.stdout.take().context("child stdout")?;
     let err = child.stderr.take();
-    // Drain both pipes concurrently. Once the combined budget is exceeded, bypass
-    // compaction and forward bytes as they arrive without persisting raw output.
+    // Drain both pipes concurrently. Once the combined budget is exceeded, spool
+    // to disk and emit a bounded summary instead of holding >8 MiB in RAM.
     let (sender, receiver) = std::sync::mpsc::sync_channel(4);
     let pump = |mut pipe: Box<dyn Read + Send>,
                 stderr,
@@ -708,28 +992,62 @@ pub(super) fn spawn_and_capture(
     let err_reader = err.map(|err| pump(Box::new(err), true, sender.clone()));
     let out_reader = pump(Box::new(out), false, sender);
     let (mut stdout_bytes, mut stderr_bytes) = (Vec::new(), Vec::new());
-    let mut streaming = false;
+    let mut spooler: Option<OutputSpooler> = None;
+    let mut streaming_raw = false;
+    let mut wac_tail: Vec<u8> = Vec::new();
     let mut blocked = false;
-    let mut output = std::io::stdout().lock();
     let drained = (|| -> std::io::Result<()> {
         for (stderr, chunk) in receiver {
-            if !streaming && stdout_bytes.len() + stderr_bytes.len() + chunk.len() > MAX_STORE_BYTES
+            if !streaming_raw
+                && spooler.is_none()
+                && stdout_bytes
+                    .len()
+                    .saturating_add(stderr_bytes.len())
+                    .saturating_add(chunk.len())
+                    > cfg.max_store_bytes
             {
-                streaming = true;
-                output.write_all(&stderr_bytes)?;
-                output.write_all(&stdout_bytes)?;
-                stdout_bytes.clear();
-                stderr_bytes.clear();
+                if cfg.raw {
+                    streaming_raw = true;
+                    out_stream.write_all(&stderr_bytes)?;
+                    out_stream.write_all(&stdout_bytes)?;
+                    stdout_bytes.clear();
+                    stderr_bytes.clear();
+                    stdout_bytes.shrink_to_fit();
+                    stderr_bytes.shrink_to_fit();
+                } else {
+                    let mut sp = OutputSpooler::new(!cfg.no_store, cfg.outputs_dir);
+                    if !stderr_bytes.is_empty() {
+                        sp.push_chunk(&stderr_bytes);
+                        if !stdout_bytes.is_empty() && !stderr_bytes.ends_with(b"\n") {
+                            sp.push_chunk(b"\n");
+                        }
+                    }
+                    if !stdout_bytes.is_empty() {
+                        sp.push_chunk(&stdout_bytes);
+                    }
+                    stdout_bytes.clear();
+                    stderr_bytes.clear();
+                    stdout_bytes.shrink_to_fit();
+                    stderr_bytes.shrink_to_fit();
+                    spooler = Some(sp);
+                }
             }
-            if streaming {
-                output.write_all(&chunk)?;
+            if streaming_raw {
+                out_stream.write_all(&chunk)?;
+            } else if let Some(sp) = spooler.as_mut() {
+                sp.push_chunk(&chunk);
+                if cfg.stop_on_wac && !blocked && stderr && check_wac_in_tail(&mut wac_tail, &chunk)
+                {
+                    blocked = true;
+                    footnote_core::kill_process_tree(&mut child);
+                }
             } else if stderr {
                 stderr_bytes.extend_from_slice(&chunk);
                 // Only the new bytes, plus enough before them for a mark split across two reads.
                 let from = stderr_bytes
                     .len()
                     .saturating_sub(chunk.len() + WAC_BLOCK.len() - 1);
-                if stop_on_wac
+                if cfg.stop_on_wac
                     && !blocked
                     && stderr_bytes[from..]
                         .windows(WAC_BLOCK.len())
@@ -762,7 +1080,21 @@ pub(super) fn spawn_and_capture(
             .map_err(|_| anyhow::anyhow!("stderr reader failed"))??;
     }
     drained?;
-    if streaming {
+    if streaming_raw {
+        out_stream.flush()?;
+        return Ok((None, exit_code, blocked));
+    }
+    if let Some(sp) = spooler {
+        let (summary, total_bytes, handle_id) = sp.finish(cfg.family, cfg.no_footer);
+        out_stream.write_all(summary.as_bytes())?;
+        out_stream.flush()?;
+        log_lean_run(
+            cfg.family,
+            total_bytes,
+            summary.len(),
+            handle_id.as_deref(),
+            exit_code,
+        );
         return Ok((None, exit_code, blocked));
     }
 

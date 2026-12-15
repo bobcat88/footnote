@@ -36,23 +36,91 @@ pub(super) fn outputs_dir() -> Result<PathBuf> {
     Ok(dir)
 }
 
-pub(crate) fn store_raw_output(raw: &str) -> Result<String> {
-    let dir = outputs_dir()?;
-    prune_handles(&dir);
+pub(super) fn generate_handle_id(total_bytes: usize, head_sample: &[u8]) -> String {
     let now = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .unwrap_or_default()
         .as_nanos();
-    let seed = format!("{now}:{}:{}", std::process::id(), raw.len());
+    let seed = format!("{now}:{}:{total_bytes}", std::process::id());
     let mut hash_input = seed.into_bytes();
-    hash_input.extend_from_slice(&raw.as_bytes()[..raw.len().min(4096)]);
+    hash_input.extend_from_slice(&head_sample[..head_sample.len().min(4096)]);
     let digest = footnote_core::hash(&hash_input);
-    let id = format!("h-{}", &digest[..12]);
+    format!("h-{}", &digest[..12])
+}
+
+pub(crate) fn store_raw_output(raw: &str) -> Result<String> {
+    let dir = outputs_dir()?;
+    prune_handles(&dir);
+    let id = generate_handle_id(raw.len(), raw.as_bytes());
     let target = dir.join(format!("{id}.txt"));
     let tmp = dir.join(format!(".{id}.{}.tmp", std::process::id()));
     fs::write(&tmp, raw.as_bytes()).with_context(|| format!("write {}", tmp.display()))?;
     fs::rename(&tmp, &target).with_context(|| format!("persist {}", target.display()))?;
     Ok(id)
+}
+
+/// Streaming spool file in `outputs_dir` that persists to an `h-xxxx` handle on `finish()`,
+/// or cleans up its temporary file if dropped/aborted.
+pub(super) struct SpoolFile {
+    dir: PathBuf,
+    tmp_path: PathBuf,
+    writer: Option<std::io::BufWriter<fs::File>>,
+    total_bytes: usize,
+    head_sample: Vec<u8>,
+}
+
+impl SpoolFile {
+    pub(super) fn create(dir: PathBuf) -> Result<Self> {
+        let now = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos();
+        let tmp_path = dir.join(format!(".spool-{}-{now}.tmp", std::process::id()));
+        let file = fs::File::create(&tmp_path)
+            .with_context(|| format!("create {}", tmp_path.display()))?;
+        Ok(Self {
+            dir,
+            tmp_path,
+            writer: Some(std::io::BufWriter::new(file)),
+            total_bytes: 0,
+            head_sample: Vec::new(),
+        })
+    }
+
+    pub(super) fn write_all(&mut self, bytes: &[u8]) -> std::io::Result<()> {
+        if self.head_sample.len() < 4096 {
+            let take = (4096 - self.head_sample.len()).min(bytes.len());
+            self.head_sample.extend_from_slice(&bytes[..take]);
+        }
+        self.total_bytes = self.total_bytes.saturating_add(bytes.len());
+        if let Some(writer) = self.writer.as_mut() {
+            writer.write_all(bytes)?;
+        }
+        Ok(())
+    }
+
+    pub(super) fn finish(mut self) -> Result<String> {
+        if let Some(mut writer) = self.writer.take() {
+            writer
+                .flush()
+                .with_context(|| format!("flush {}", self.tmp_path.display()))?;
+        }
+        prune_handles(&self.dir);
+        let id = generate_handle_id(self.total_bytes, &self.head_sample);
+        let target = self.dir.join(format!("{id}.txt"));
+        fs::rename(&self.tmp_path, &target)
+            .with_context(|| format!("persist {}", target.display()))?;
+        Ok(id)
+    }
+}
+
+impl Drop for SpoolFile {
+    fn drop(&mut self) {
+        self.writer.take();
+        if self.tmp_path.exists() {
+            let _ = fs::remove_file(&self.tmp_path);
+        }
+    }
 }
 
 pub(super) fn remove_handle(id: &str) {
