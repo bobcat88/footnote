@@ -82,14 +82,20 @@ def extract_changelog_notes(changelog_path: Path, version: str) -> str:
 
 
 def find_inno_setup(which_fn: Callable[[str], str | None] = shutil.which) -> Path | None:
-    """Locate Inno Setup ISCC.exe on PATH or at the standard Windows install path."""
+    """Locate Inno Setup ISCC.exe on PATH or at standard per-machine/per-user Windows paths."""
     for candidate in ("iscc", "ISCC.exe"):
         found = which_fn(candidate)
         if found:
             return Path(found)
-    standard = Path(r"C:\Program Files (x86)\Inno Setup 6\ISCC.exe")
-    if standard.is_file():
-        return standard
+    candidates = [Path(r"C:\Program Files (x86)\Inno Setup 6\ISCC.exe")]
+    local_app_data = os.environ.get("LOCALAPPDATA")
+    if local_app_data:
+        candidates.append(Path(local_app_data) / "Programs" / "Inno Setup 6" / "ISCC.exe")
+    else:
+        candidates.append(Path.home() / "AppData" / "Local" / "Programs" / "Inno Setup 6" / "ISCC.exe")
+    for path in candidates:
+        if path.is_file():
+            return path
     return None
 
 
@@ -383,7 +389,7 @@ def publish_release(
         return
 
     _run(
-        ["bash", str(root / "scripts" / "publish_wiki.sh"), tag],
+        ["bash", "scripts/publish_wiki.sh", tag],
         cwd=root,
         env={"WIKI_REMOTE": WIKI_REMOTE},
         runner=runner,
