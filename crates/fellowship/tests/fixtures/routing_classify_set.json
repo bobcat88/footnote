@@ -1,0 +1,169 @@
+[
+  {
+    "prompt": "Fix the typo in the README install section",
+    "expected": "mechanical"
+  },
+  {
+    "prompt": "Bump serde to 1.0.230",
+    "expected": "mechanical"
+  },
+  {
+    "prompt": "Rename `load_key` to `read_key` in crates/core",
+    "expected": "mechanical"
+  },
+  {
+    "prompt": "Run cargo fmt and fix clippy warnings in crates/code",
+    "expected": "mechanical"
+  },
+  {
+    "prompt": "Update the changelog for 0.13.1",
+    "expected": "mechanical"
+  },
+  {
+    "prompt": "Reword the error message shown when the daemon is not running",
+    "expected": "mechanical"
+  },
+  {
+    "prompt": "Add the missing labels to issues 375 to 384",
+    "expected": "mechanical"
+  },
+  {
+    "prompt": "Fix broken links in docs/ISSUE-RULES.md",
+    "expected": "mechanical"
+  },
+  {
+    "prompt": "Add a docstring to `TaskShape::default`",
+    "expected": "mechanical"
+  },
+  {
+    "prompt": "Trim trailing whitespace in scripts/check.sh",
+    "expected": "mechanical"
+  },
+  {
+    "prompt": "Fix spelling of `classification` in comments",
+    "expected": "mechanical"
+  },
+  {
+    "prompt": "Format JSON fixtures in crates/fellowship/tests",
+    "expected": "mechanical"
+  },
+  {
+    "prompt": "Add a --json flag to `footnote status` that prints the same fields",
+    "expected": "executor"
+  },
+  {
+    "prompt": "Implement the launcher toggle for GPU embedding with a SHA-256 check",
+    "expected": "executor"
+  },
+  {
+    "prompt": "Add a unit test for parse_dependencies covering empty bodies",
+    "expected": "executor"
+  },
+  {
+    "prompt": "Add pagination to the memory list command",
+    "expected": "executor"
+  },
+  {
+    "prompt": "Wire the new route crate into the MCP server as footnote_route",
+    "expected": "executor"
+  },
+  {
+    "prompt": "Show the last sync time in the Library screen header",
+    "expected": "executor"
+  },
+  {
+    "prompt": "Make search return the snippet offsets in the JSON output",
+    "expected": "executor"
+  },
+  {
+    "prompt": "Expose `--limit` on `footnote recall` and pass it through to the query",
+    "expected": "executor"
+  },
+  {
+    "prompt": "Add a CSV export option for the usage summary table",
+    "expected": "executor"
+  },
+  {
+    "prompt": "Rename `old_name` across two modules",
+    "shape": {
+      "named_paths": 2,
+      "tool_count": 2,
+      "plan_present": true,
+      "context_tokens": 4500,
+      "blast_radius": 6
+    },
+    "expected": "executor"
+  },
+  {
+    "prompt": "Apply the three-step patch to update CLI flag parsing",
+    "shape": {
+      "named_paths": 3,
+      "tool_mix": ["read_file", "edit_file", "run_command"],
+      "plan_present": true,
+      "context_tokens": 6000
+    },
+    "expected": "executor"
+  },
+  {
+    "prompt": "Return HTTP 404 when the requested snapshot ID is missing",
+    "expected": "executor"
+  },
+  {
+    "prompt": "Investigate why the indexer stalls on large monorepos",
+    "expected": "reasoning"
+  },
+  {
+    "prompt": "Design the storage layout for per-seat quota tracking",
+    "expected": "reasoning"
+  },
+  {
+    "prompt": "Debug the flaky watcher test on Windows",
+    "expected": "reasoning"
+  },
+  {
+    "prompt": "Plan the migration from SQLCipher 4 to 5",
+    "expected": "reasoning"
+  },
+  {
+    "prompt": "Find the root cause of the memory leak in the daemon",
+    "expected": "reasoning"
+  },
+  {
+    "prompt": "Benchmark the encoder against the previous release",
+    "expected": "reasoning"
+  },
+  {
+    "prompt": "Review PR 373 for correctness",
+    "expected": "reasoning",
+    "expected_floor": true
+  },
+  {
+    "prompt": "Audit the hooks for prompt injection paths",
+    "expected": "reasoning",
+    "expected_floor": true
+  },
+  {
+    "prompt": "Rotate the leaked credentials and purge them from history",
+    "expected": "reasoning",
+    "expected_floor": true
+  },
+  {
+    "prompt": "Fix a typo in the encryption key rotation docs",
+    "expected": "reasoning",
+    "expected_floor": true
+  },
+  {
+    "prompt": "Refactor the crawl pipeline so office and PDF extraction share one queue",
+    "expected": "reasoning"
+  },
+  {
+    "prompt": "Rename `CoreConfig` to `WorkspaceConfig`",
+    "shape": {
+      "named_paths": 1,
+      "blast_radius": 24,
+      "context_tokens": 8000
+    },
+    "expected": "reasoning",
+    "expected_floor": false
+  }
+]

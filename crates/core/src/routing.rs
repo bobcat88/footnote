@@ -27,11 +27,15 @@
 //! refused for all three paths, and every reader skips a line longer than 4 MiB.
 use crate::config::product_settings;
 use anyhow::{Context, Result, bail, ensure};
+pub use footnote_fellowship::routing_classify::{
+    self, DetailedClassification, TaskShape, classify_text, classify_with_shape,
+};
 pub use footnote_fellowship::routing_estimator::{
     self, Basis, Decision, Estimator, PairStats, pick_with_estimator,
 };
 pub use footnote_fellowship::{
-    Host, Ladders, Pick, PickRequest, Route, Source, TaskFlags, Tier, pick,
+    Classification, Host, Ladders, Pick, PickRequest, Route, Source, TaskFlags, Tier, classify,
+    pick,
 };
 use memchr::{memchr, memmem, memrchr};
 use serde::{Deserialize, Serialize};
