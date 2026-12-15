@@ -21,7 +21,6 @@ use std::{
     fs,
     io::{BufRead, BufReader, BufWriter, Write},
     path::{Path, PathBuf},
-    sync::OnceLock,
     time::Instant,
 };
 use tokenizers::{
@@ -38,15 +37,7 @@ fn err(e: impl std::fmt::Display) -> anyhow::Error {
 }
 
 fn ort_env() -> Result<&'static ort::environment::Environment> {
-    static ENV: OnceLock<Result<ort::environment::Environment, String>> = OnceLock::new();
-    ENV.get_or_init(|| {
-        ort::init()
-            .with_telemetry(false)
-            .build()
-            .map_err(|e| e.to_string())
-    })
-    .as_ref()
-    .map_err(err)
+    footnote_search::encoder::ort_env()
 }
 
 #[derive(Deserialize)]

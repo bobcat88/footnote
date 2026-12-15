@@ -19,6 +19,9 @@ vulkan = ["gpu-module"]
 # Marks a build for Metal GPU tests on macOS (#603); the Metal backend itself is built by `crates/gguf-runtime --features metal`.
 metal = ["gpu-module"]
 encryption = ["rusqlite/bundled-sqlcipher-vendored-openssl", "rusqlite/codec", "dep:zeroize", "dep:url"]
+# Opt-in dynamic ONNX Runtime loading (#649): disables static linking and loads onnxruntime from `<state>/plugins/onnxruntime/`
+# (verified #388 plugin) or `ORT_DYLIB_PATH`.
+ort-dynamic = ["ort/load-dynamic"]
 
 [dependencies]
 footnote-core.workspace = true
