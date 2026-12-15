@@ -23,8 +23,13 @@
 
 pub mod routing_classify;
 pub mod routing_estimator;
+pub mod routing_explore;
 
 pub use routing_classify::{DetailedClassification, TaskShape, classify_text, classify_with_shape};
+pub use routing_explore::{
+    ExploreBudget, ExploreConfig, ExploreDecision, ExploreState, ExploreTaskContext,
+    pick_with_exploration,
+};
 
 use serde::{Deserialize, Serialize};
 use std::{collections::BTreeMap, sync::OnceLock};

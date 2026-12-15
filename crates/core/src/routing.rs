@@ -33,6 +33,10 @@ pub use footnote_fellowship::routing_classify::{
 pub use footnote_fellowship::routing_estimator::{
     self, Basis, Decision, Estimator, PairStats, pick_with_estimator,
 };
+pub use footnote_fellowship::routing_explore::{
+    self, ExploreBudget, ExploreConfig, ExploreDecision, ExploreState, ExploreTaskContext,
+    pick_with_exploration,
+};
 pub use footnote_fellowship::{
     Classification, Host, Ladders, Pick, PickRequest, Route, Source, TaskFlags, Tier, classify,
     pick,
