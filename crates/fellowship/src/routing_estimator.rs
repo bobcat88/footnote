@@ -82,7 +82,7 @@ pub struct Estimator {
 }
 
 /// Task classes compare case-insensitively and trimmed; blank means no class.
-fn norm_class(class: &str) -> Option<String> {
+pub(crate) fn norm_class(class: &str) -> Option<String> {
     let c = class.trim().to_lowercase();
     (!c.is_empty()).then_some(c)
 }
