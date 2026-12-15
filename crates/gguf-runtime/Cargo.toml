@@ -22,15 +22,25 @@ crate-type = ["cdylib", "rlib"]
 [features]
 # ggml's Vulkan module (ggml-vulkan.dll), the GPU release asset (#657, #677). Needs the Vulkan SDK (glslc, headers).
 vulkan = ["llama-cpp-2/vulkan"]
+# ggml's Metal backend on macOS (#603).
+metal = ["llama-cpp-2/metal"]
 
 [dependencies]
 anyhow = "1"
 serde_json = "1"
 # ggml's backends as run-time modules (#677): llama.dll, ggml.dll and ggml-base.dll beside this library, one CPU module chosen
 # for the host, and the Vulkan module from `<state>/gpu/` when it was downloaded.
-llama-cpp-2 = { version = "=0.1.161", default-features = false, features = ["openmp", "dynamic-backends"] }
+llama-cpp-2 = { version = "=0.1.161", default-features = false, features = ["dynamic-backends"] }
 # Same pinned version as llama-cpp-2's own: module loading and registration.
 llama-cpp-sys-2 = { version = "=0.1.161" }
+
+# Apple Clang does not ship OpenMP; enable it only on non-macOS targets (#603).
+[target.'cfg(not(target_os = "macos"))'.dependencies]
+llama-cpp-2 = { version = "=0.1.161", default-features = false, features = ["openmp"] }
+
+# Wire Metal on macOS (#603).
+[target.'cfg(target_os = "macos")'.dependencies]
+llama-cpp-2 = { version = "=0.1.161", default-features = false, features = ["metal"] }
 
 [target.'cfg(windows)'.dependencies]
 windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_System_Diagnostics_Debug", "Win32_System_LibraryLoader"] }
