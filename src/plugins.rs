@@ -40,12 +40,15 @@ pub const GGUF_RUNTIME: &str = footnote_search::llama::RUNTIME_PLUGIN_ID;
 pub const PDFIUM: &str = footnote_library::pdf::PDFIUM_PLUGIN_ID;
 #[cfg(not(feature = "library"))]
 pub const PDFIUM: &str = "pdfium";
+/// The optional ONNX Runtime plugin (#649): dynamic ONNX Runtime library for `ort-dynamic` builds.
+pub const ONNXRUNTIME: &str = footnote_search::encoder::ORT_PLUGIN_ID;
 /// The plugin ABI this engine loads.
 pub const ABI_VERSION: u32 = footnote_search::device::PLUGIN_ABI_VERSION;
 #[cfg(feature = "library")]
 const PDFIUM_ABI_VERSION: u32 = footnote_library::pdf::PDFIUM_ABI_VERSION;
 #[cfg(not(feature = "library"))]
 const PDFIUM_ABI_VERSION: u32 = 1;
+const ONNXRUNTIME_ABI_VERSION: u32 = footnote_search::encoder::ORT_ABI_VERSION;
 /// This build's platform, as release files name it.
 pub use footnote_search::device::current_platform;
 
@@ -73,6 +76,8 @@ const PDFIUM_ASSET: &str = "libpdfium.so";
 
 /// Estimated download size of the PDFium shared library (ADR 0017: 7.47 MiB on Windows).
 const PDFIUM_ESTIMATED_BYTES: u64 = 7_830_000;
+/// Estimated download size of the ONNX Runtime shared library (#649).
+const ONNXRUNTIME_ESTIMATED_BYTES: u64 = 18_000_000;
 
 /// Where a plugin's file goes in the state folder.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -280,11 +285,32 @@ pub(crate) fn pdfium_spec(version: &str) -> PluginSpec {
     }
 }
 
+/// The ONNX Runtime plugin's manifest entry for release `version` (#649).
+pub(crate) fn onnxruntime_spec(version: &str) -> PluginSpec {
+    PluginSpec {
+        id: ONNXRUNTIME,
+        name: "ONNX Runtime",
+        purpose: "Run built-in ONNX embedding models (bekko-a8m, gte-small) in ort-dynamic builds",
+        trigger: "An ONNX embedding model is loaded in an ort-dynamic build",
+        platform: current_platform(),
+        asset_name: footnote_search::encoder::ORT_ASSET,
+        companions: &[],
+        version: version.to_string(),
+        abi_version: ONNXRUNTIME_ABI_VERSION,
+        estimated_bytes: ONNXRUNTIME_ESTIMATED_BYTES,
+        pinned_sha256: None,
+        install_kind: InstallKind::PluginDir,
+        release_base_url: RELEASE_API_BASE,
+        job_kind: "onnxruntime.download",
+    }
+}
+
 /// The plugins this engine knows.
 pub fn catalog() -> Vec<PluginSpec> {
     let specs = vec![
         gpu_spec(env!("CARGO_PKG_VERSION")),
         pdfium_spec(env!("CARGO_PKG_VERSION")),
+        onnxruntime_spec(env!("CARGO_PKG_VERSION")),
     ];
     #[cfg(feature = "llama")]
     let specs: Vec<PluginSpec> = specs
@@ -2979,5 +3005,75 @@ mod tests {
         assert_eq!(removed["removed"], true);
         assert!(!expected_bin.exists());
         assert!(!receipt_path(&state, PDFIUM).exists());
+    }
+
+    #[test]
+    fn the_onnxruntime_entry_describes_the_plugin_and_installs_verifies_and_removes() {
+        let spec = onnxruntime_spec(env!("CARGO_PKG_VERSION"));
+        assert_eq!(spec.id, ONNXRUNTIME);
+        assert_eq!(spec.install_kind, InstallKind::PluginDir);
+        assert_eq!(spec.abi_version, ONNXRUNTIME_ABI_VERSION);
+        assert_eq!(spec.job_kind, "onnxruntime.download");
+        assert!(spec.companions.is_empty());
+        assert!(spec.validate().is_ok());
+        #[cfg(windows)]
+        assert_eq!(spec.asset_name, "onnxruntime.dll");
+        #[cfg(target_os = "macos")]
+        assert_eq!(spec.asset_name, "libonnxruntime.dylib");
+        #[cfg(all(unix, not(target_os = "macos")))]
+        assert_eq!(spec.asset_name, "libonnxruntime.so");
+        assert!(find(ONNXRUNTIME).is_ok());
+        assert!(catalog().iter().any(|s| s.id == ONNXRUNTIME));
+
+        let f = Fixture::new();
+        let state = f.state();
+        let expected_bin = state
+            .join("plugins")
+            .join(ONNXRUNTIME)
+            .join(spec.asset_name);
+        assert_eq!(spec.binary_path(&state), expected_bin);
+
+        let src_dir = tempfile::tempdir().unwrap();
+        let payload = b"fake-onnxruntime-shared-library";
+        let local_file = src_dir.path().join(spec.asset_name);
+        std::fs::write(&local_file, payload).unwrap();
+        let sig_text = crate::signing::sign_detached(
+            &f.pkcs8,
+            spec.asset_name,
+            &spec.version,
+            &footnote_core::hash(payload),
+        )
+        .unwrap();
+        let sig_file = src_dir.path().join(format!("{}.sig", spec.asset_name));
+        std::fs::write(&sig_file, &sig_text).unwrap();
+
+        // Offer-first consent: without --yes nothing is installed.
+        let offer_out =
+            install_with(&state, &spec, false, Some(&local_file), None, "", &f.ctx()).unwrap();
+        assert_eq!(offer_out["needs_consent"], true);
+        assert!(!expected_bin.exists());
+
+        // Consented local install places binary + receipt and verifies cleanly.
+        let done =
+            install_with(&state, &spec, true, Some(&local_file), None, "", &f.ctx()).unwrap();
+        assert_eq!(done["installed"], true, "{done}");
+        assert!(expected_bin.is_file());
+        assert!(verify_spec(&state, &spec, Some(f.policy())).is_ok());
+
+        let listed = list_with(&state, std::slice::from_ref(&spec), Some(f.policy()));
+        let row = &listed["plugins"][0];
+        assert_eq!(row["id"], ONNXRUNTIME);
+        assert_eq!(row["installed"], true);
+        assert_eq!(row["verified"], true);
+
+        // Tampering with the installed binary must fail verification.
+        std::fs::write(&expected_bin, b"tampered").unwrap();
+        assert!(verify_readonly(&state, &spec, Some(f.policy())).is_err());
+
+        // Remove cleans up the binary and receipt.
+        let removed = remove_spec(&state, &spec).unwrap();
+        assert_eq!(removed["removed"], true);
+        assert!(!expected_bin.exists());
+        assert!(!receipt_path(&state, ONNXRUNTIME).exists());
     }
 }
