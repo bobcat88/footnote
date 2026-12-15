@@ -12,7 +12,9 @@ fn push_or_pull_rule_decides_full_pointer_or_omit_from_session_economics() {
     assert_eq!(early.decide(0.85, 200, 60), PushDecision::Full);
     // Moderate relevance below push min (0.35 < 0.45): Pointer.
     assert_eq!(early.decide(0.35, 200, 60), PushDecision::Pointer);
-    // Very large item early in session (delta = 210 tok * 38 = 7980 > 0.85 * 9000 = 7650): Pointer.
+    // Large item early in session (delta = 100 tok * 38 = 3800 >= 0.85 * 3000 = 2550): Pointer.
+    assert_eq!(early.decide(0.85, 460, 60), PushDecision::Pointer);
+    // Very large item early in session (delta = 210 tok * 38 = 7980 > 0.85 * 3000 = 2550): Pointer.
     assert_eq!(early.decide(0.85, 900, 60), PushDecision::Pointer);
     // Late in a 154k session (C_rt = 38_500, calls_left = 10): pull_expected (0.85 * 38_500 = 32_725) > 100 * 10 -> Full.
     let late = PushOrPullContext::from_session(18, Some(154_000));
@@ -22,6 +24,21 @@ fn push_or_pull_rule_decides_full_pointer_or_omit_from_session_economics() {
     assert!(recall_relevance_prob(&json!({"dense_cosine": 0.75}), 0) >= 0.85);
     assert!(recall_relevance_prob(&json!({"dense_cosine": 0.50}), 2) < PUSH_FULL_MIN_PROB);
     assert!(recall_relevance_prob(&json!({"dense_cosine": 0.38}), 2) < PUSH_POINTER_FLOOR);
+}
+
+#[test]
+fn round_trip_cost_tokens_uses_025_c_ctx_with_clamp() {
+    let default_ctx = PushOrPullContext::from_session(1, Some(12_000));
+    assert!((default_ctx.round_trip_cost_tokens() - 3_000.0).abs() < f64::EPSILON);
+
+    let small_ctx = PushOrPullContext::from_session(1, Some(2_000));
+    assert!((small_ctx.round_trip_cost_tokens() - MIN_RT_COST_TOKENS).abs() < f64::EPSILON);
+
+    let mid_ctx = PushOrPullContext::from_session(10, Some(154_000));
+    assert!((mid_ctx.round_trip_cost_tokens() - 38_500.0).abs() < f64::EPSILON);
+
+    let huge_ctx = PushOrPullContext::from_session(10, Some(200_000));
+    assert!((huge_ctx.round_trip_cost_tokens() - MAX_RT_COST_TOKENS).abs() < f64::EPSILON);
 }
 
 #[test]
