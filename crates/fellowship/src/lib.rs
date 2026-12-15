@@ -21,7 +21,10 @@
 //! Layer 2 (#268) lives in [`routing_estimator`]: expected cost per resolved task per `(task_class, model)`, used only
 //! where a pair has enough outcome data and never for a floor; everywhere else [`pick`] decides.
 
+pub mod routing_classify;
 pub mod routing_estimator;
+
+pub use routing_classify::{DetailedClassification, TaskShape, classify_text, classify_with_shape};
 
 use serde::{Deserialize, Serialize};
 use std::{collections::BTreeMap, sync::OnceLock};
@@ -162,121 +165,10 @@ pub struct Classification {
     pub reason: String,
 }
 
-const FLOOR: &[&str] = &[
-    "security",
-    "vulnerability",
-    "exploit",
-    "auth",
-    "authentication",
-    "secret",
-    "secrets",
-    "credential",
-    "credentials",
-    "encryption",
-    "review",
-    "audit",
-    "destructive",
-    "force-push",
-    "rm -rf",
-    "drop table",
-    "delete data",
-    "data loss",
-    "production",
-];
-const REASONING: &[&str] = &[
-    "design",
-    "architecture",
-    "investigate",
-    "root cause",
-    "why",
-    "debug",
-    "race",
-    "deadlock",
-    "flaky",
-    "plan",
-    "research",
-    "benchmark",
-    "trade-off",
-    "tradeoff",
-    "refactor",
-    "performance",
-    "regression",
-    "epic",
-    "migrate",
-    "migration",
-    "concurrency",
-    "leak",
-    "intermittent",
-];
-const MECHANICAL: &[&str] = &[
-    "rename",
-    "typo",
-    "typos",
-    "bump",
-    "format",
-    "formatting",
-    "fmt",
-    "lint",
-    "clippy",
-    "comment",
-    "comments",
-    "docstring",
-    "readme",
-    "label",
-    "labels",
-    "changelog",
-    "spelling",
-    "reword",
-    "wording",
-    "whitespace",
-    "link",
-    "links",
-];
-/// Above this a task is treated as long-horizon whatever its words say.
-const LONG_TASK_CHARS: usize = 1500;
-/// A mechanical cue only counts on a short task.
-const SHORT_TASK_CHARS: usize = 300;
-
-/// Keyword and shape heuristics, no model call (#376).
-/// shortcut: bag-of-words cues, upgrade once the #385 shadow table gives labeled data to tune against.
+/// Keyword and shape heuristics, no model call (#376, #263).
+/// shortcut: bag-of-words cues + shape heuristics, upgrade once the #385 shadow table gives labeled data to tune against.
 pub fn classify(task: &str) -> Classification {
-    let lower = task.to_lowercase();
-    let words: Vec<&str> = lower
-        .split(|c: char| !(c.is_alphanumeric() || c == '-'))
-        .filter(|w| !w.is_empty())
-        .collect();
-    let hit = |cues: &[&'static str]| -> Option<&'static str> {
-        cues.iter().copied().find(|c| {
-            if c.contains(' ') {
-                lower.contains(c)
-            } else {
-                words.contains(c)
-            }
-        })
-    };
-    let out = |tier, floor: bool, reason: String| Classification {
-        tier,
-        floor,
-        reason,
-    };
-
-    if let Some(c) = hit(FLOOR) {
-        return out(Tier::Reasoning, true, format!("guardrail floor: `{c}`"));
-    }
-    if task.len() > LONG_TASK_CHARS {
-        return out(
-            Tier::Reasoning,
-            false,
-            format!("long task ({} chars)", task.len()),
-        );
-    }
-    if let Some(c) = hit(REASONING) {
-        return out(Tier::Reasoning, false, format!("reasoning cue: `{c}`"));
-    }
-    if let Some(c) = hit(MECHANICAL).filter(|_| task.len() < SHORT_TASK_CHARS) {
-        return out(Tier::Mechanical, false, format!("mechanical cue: `{c}`"));
-    }
-    out(Tier::Executor, false, "no strong cue: executor".into())
+    routing_classify::classify_text(task).into()
 }
 
 /// The detected provider and its ladder (may be empty).
