@@ -1,6 +1,6 @@
 //! What the machine offers for embedding models: CPU threads, RAM, GPUs with their dedicated memory, from any vendor.
 //! Windows: the display adapters' registry keys (the driver's 64-bit memory size; WMI caps VRAM at 4 GB). Linux: /proc and
-//! /sys/class/drm. macOS: RAM only for now.
+//! /sys/class/drm. macOS: sysctlbyname("hw.memsize") and Metal devices.
 use serde_json::{Value, json};
 #[cfg(any(windows, debug_assertions))]
 use std::path::PathBuf;
@@ -167,7 +167,24 @@ fn ram_bytes() -> Option<u64> {
     Some(kb * 1024)
 }
 
-#[cfg(not(any(windows, target_os = "linux")))]
+#[cfg(target_os = "macos")]
+fn ram_bytes() -> Option<u64> {
+    let mut val: u64 = 0;
+    let mut size = std::mem::size_of::<u64>();
+    // SAFETY: `c"hw.memsize"` is a NUL-terminated C string, `val` is a writable `u64` of `size` bytes, and `newp` is null.
+    let rc = unsafe {
+        libc::sysctlbyname(
+            c"hw.memsize".as_ptr(),
+            (&mut val as *mut u64).cast(),
+            &mut size,
+            std::ptr::null_mut(),
+            0,
+        )
+    };
+    (rc == 0 && size == std::mem::size_of::<u64>() && val > 0).then_some(val)
+}
+
+#[cfg(not(any(windows, target_os = "linux", target_os = "macos")))]
 fn ram_bytes() -> Option<u64> {
     let out = std::process::Command::new("sysctl")
         .args(["-n", "hw.memsize"])
@@ -280,7 +297,130 @@ fn gpus() -> Vec<Value> {
     out
 }
 
-#[cfg(not(any(windows, target_os = "linux")))]
+/// Formats a Metal device's metadata into the `gpus` JSON shape.
+#[cfg_attr(not(any(target_os = "macos", test)), allow(dead_code))]
+fn metal_gpu_info(name: &str, max_working_set_bytes: u64, has_unified_memory: bool) -> Value {
+    let vram_bytes = (max_working_set_bytes > 0).then_some(max_working_set_bytes);
+    json!({
+        "name": name,
+        "vram_bytes": vram_bytes,
+        "discrete": !has_unified_memory,
+    })
+}
+
+#[cfg(target_os = "macos")]
+fn gpus() -> Vec<Value> {
+    use std::ffi::{CStr, c_void};
+
+    #[link(name = "Metal", kind = "framework")]
+    unsafe extern "C" {
+        fn MTLCopyAllDevices() -> *mut c_void;
+    }
+
+    #[link(name = "Foundation", kind = "framework")]
+    unsafe extern "C" {}
+
+    #[link(name = "objc")]
+    unsafe extern "C" {
+        fn sel_registerName(str: *const libc::c_char) -> *mut c_void;
+        fn objc_msgSend();
+    }
+
+    // SAFETY: `MTLCopyAllDevices` returns a retained `NSArray<id<MTLDevice>>*` or null on headless/CI hosts.
+    let devices = unsafe { MTLCopyAllDevices() };
+    if devices.is_null() {
+        return vec![];
+    }
+
+    // SAFETY: `objc_msgSend` is cast to the exact non-variadic signature for each Objective-C selector call.
+    let count: usize = unsafe {
+        let sel = sel_registerName(c"count".as_ptr());
+        let f: unsafe extern "C" fn(*mut c_void, *mut c_void) -> usize =
+            std::mem::transmute(objc_msgSend as *const ());
+        f(devices, sel)
+    };
+
+    // SAFETY: `sel_registerName` accepts NUL-terminated C strings and returns valid selector pointers.
+    let (sel_object_at, sel_name, sel_utf8, sel_working_set, sel_unified, sel_release) = unsafe {
+        (
+            sel_registerName(c"objectAtIndex:".as_ptr()),
+            sel_registerName(c"name".as_ptr()),
+            sel_registerName(c"UTF8String".as_ptr()),
+            sel_registerName(c"recommendedMaxWorkingSetSize".as_ptr()),
+            sel_registerName(c"hasUnifiedMemory".as_ptr()),
+            sel_registerName(c"release".as_ptr()),
+        )
+    };
+
+    let mut out = Vec::with_capacity(count);
+    for i in 0..count {
+        // SAFETY: `i < count` is bounds-checked against `NSArray.count`; `device` is borrowed from `devices`.
+        let device: *mut c_void = unsafe {
+            let f: unsafe extern "C" fn(*mut c_void, *mut c_void, usize) -> *mut c_void =
+                std::mem::transmute(objc_msgSend as *const ());
+            f(devices, sel_object_at, i)
+        };
+        if device.is_null() {
+            continue;
+        }
+
+        // SAFETY: `device` is a non-null `id<MTLDevice>`; `name` returns an `NSString*` or null.
+        let ns_name: *mut c_void = unsafe {
+            let f: unsafe extern "C" fn(*mut c_void, *mut c_void) -> *mut c_void =
+                std::mem::transmute(objc_msgSend as *const ());
+            f(device, sel_name)
+        };
+        let name = if ns_name.is_null() {
+            "Metal GPU".to_owned()
+        } else {
+            // SAFETY: `ns_name` is a non-null `NSString*`; `UTF8String` returns a NUL-terminated C string or null.
+            let utf8: *const libc::c_char = unsafe {
+                let f: unsafe extern "C" fn(*mut c_void, *mut c_void) -> *const libc::c_char =
+                    std::mem::transmute(objc_msgSend as *const ());
+                f(ns_name, sel_utf8)
+            };
+            if utf8.is_null() {
+                "Metal GPU".to_owned()
+            } else {
+                // SAFETY: `utf8` is a non-null NUL-terminated C string valid for the lifetime of `ns_name`.
+                unsafe { CStr::from_ptr(utf8) }
+                    .to_string_lossy()
+                    .into_owned()
+            }
+        };
+
+        // SAFETY: `device` is a non-null `id<MTLDevice>`; `recommendedMaxWorkingSetSize` returns `u64`.
+        let max_working_set_bytes: u64 = unsafe {
+            let f: unsafe extern "C" fn(*mut c_void, *mut c_void) -> u64 =
+                std::mem::transmute(objc_msgSend as *const ());
+            f(device, sel_working_set)
+        };
+
+        // SAFETY: `device` is a non-null `id<MTLDevice>`; `hasUnifiedMemory` returns ObjC `BOOL` (`u8`).
+        let has_unified_memory: bool = unsafe {
+            let f: unsafe extern "C" fn(*mut c_void, *mut c_void) -> u8 =
+                std::mem::transmute(objc_msgSend as *const ());
+            f(device, sel_unified) != 0
+        };
+
+        out.push(metal_gpu_info(
+            &name,
+            max_working_set_bytes,
+            has_unified_memory,
+        ));
+    }
+
+    // SAFETY: `devices` was returned by `MTLCopyAllDevices` (+1 retain) and is released once here.
+    unsafe {
+        let f: unsafe extern "C" fn(*mut c_void, *mut c_void) =
+            std::mem::transmute(objc_msgSend as *const ());
+        f(devices, sel_release);
+    }
+
+    out
+}
+
+#[cfg(not(any(windows, target_os = "linux", target_os = "macos")))]
 fn gpus() -> Vec<Value> {
     vec![]
 }
@@ -349,6 +489,27 @@ mod tests {
                 json!({"name": "Intel(R) Graphics", "vram_bytes": null, "discrete": false})
             ]),
             None
+        );
+    }
+
+    #[test]
+    fn metal_gpu_info_classifies_unified_and_discrete() {
+        let unified = metal_gpu_info("Apple M2 Max", 64 << 30, true);
+        assert_eq!(
+            unified,
+            json!({"name": "Apple M2 Max", "vram_bytes": 64u64 << 30, "discrete": false})
+        );
+
+        let discrete = metal_gpu_info("AMD Radeon Pro 5500M", 8 << 30, false);
+        assert_eq!(
+            discrete,
+            json!({"name": "AMD Radeon Pro 5500M", "vram_bytes": 8u64 << 30, "discrete": true})
+        );
+
+        let zero_vram = metal_gpu_info("Apple M1", 0, true);
+        assert_eq!(
+            zero_vram,
+            json!({"name": "Apple M1", "vram_bytes": null, "discrete": false})
         );
     }
 }
