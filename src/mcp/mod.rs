@@ -3723,7 +3723,7 @@ fn tool_definitions() -> Value {
             "inputSchema": {
                 "type": "object",
                 "properties": {
-                    "op": {"type": "string", "enum": ["symbol", "read", "impact", "outline", "unresolved", "map", "io", "stack", "frame", "refactor", "search"], "default": "symbol"},
+                    "op": {"type": "string", "enum": ["symbol", "read", "impact", "outline", "unresolved", "map", "io", "dead", "stack", "frame", "refactor", "search"], "default": "symbol"},
                     "target": {"type": ["string", "array"], "items": {"type": "string"}, "description": "Symbol, path[:a-b], regex/glob:/git:, or array."},
                     "to": {"type": "string", "description": "Target name/path (refactor)."},
                     "kind": {"type": "string", "enum": ["rename", "move", "dissolve"]},
