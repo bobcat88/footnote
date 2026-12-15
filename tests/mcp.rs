@@ -2108,16 +2108,23 @@ fn joined_recall_by_file_path_returns_memories_code_block_and_cross_links() {
         "{sym}"
     );
 
-    let top = joined["results"].as_array().unwrap();
+    // Joined response keeps product-grouped results without a duplicate top-level `results` array.
     assert!(
-        top.iter()
-            .any(|x| x["product"] == "code" && x["kind"] == "code_block"),
-        "expected code_block in unified results: {joined}"
+        joined.get("results").is_none(),
+        "joined_find must not duplicate products into a top-level results array: {joined}"
     );
-    assert!(
-        top.iter()
-            .any(|x| x["product"] == "memory" && x["id"] == alpha_id),
-        "expected memory in unified results: {joined}"
+    let products = joined["products"].as_array().unwrap();
+    let product_names: Vec<&str> = products
+        .iter()
+        .filter_map(|p| p["product"].as_str())
+        .collect();
+    assert_eq!(product_names, vec!["memory", "library", "code"]);
+
+    let raw_joined = text(&r[0]);
+    assert_eq!(
+        raw_joined.matches("pub fn index_crate").count(),
+        1,
+        "code hit snippet must appear once in serialized JSON: {raw_joined}"
     );
 
     // Issue #512 lookup returns the anchored memory with its file/block/issue cross-links.
