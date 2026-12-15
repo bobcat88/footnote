@@ -5,8 +5,37 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 /// Default suppression duration for `"later"` (7 days in seconds).
-#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) const DEFAULT_LATER_TTL_SECS: u64 = 7 * 24 * 60 * 60;
+
+/// Hard file-count cap for bounded local indexing preview (#656).
+pub(crate) const PREVIEW_MAX_FILES: usize = 50_000;
+
+/// Hard wall-clock time cap for bounded local indexing preview (#656).
+pub(crate) const PREVIEW_MAX_DURATION: Duration = Duration::from_millis(1_500);
+
+/// Thresholds above which the launcher asks for an extra confirmation step (#656).
+pub(crate) const PREVIEW_LARGE_FILES: usize = 5_000;
+pub(crate) const PREVIEW_LARGE_BYTES: u64 = 50 * 1024 * 1024;
+
+const PREVIEW_SKIP_DIRS: &[&str] = &[
+    ".git",
+    "target",
+    "node_modules",
+    "dist",
+    "build",
+    "out",
+    ".next",
+    "vendor",
+    ".venv",
+    "venv",
+    "__pycache__",
+    ".tox",
+    ".mypy_cache",
+    ".gradle",
+    "bin",
+    "obj",
+    "coverage",
+];
 
 /// Schema version for persisted per-canonical-root indexing offer preferences.
 pub(crate) const PREF_SCHEMA_VERSION: u32 = 1;
@@ -89,7 +118,6 @@ pub(crate) fn read_pref(state: &Path, root: &Path) -> Result<Option<IndexOfferPr
     Ok(Some(pref))
 }
 
-#[cfg_attr(not(test), allow(dead_code))]
 fn write_pref(state: &Path, root: &Path, pref: &IndexOfferPref) -> Result<()> {
     let path = pref_path(state, root)?;
     footnote_core::no_links(&path)?;
@@ -101,7 +129,6 @@ fn write_pref(state: &Path, root: &Path, pref: &IndexOfferPref) -> Result<()> {
 }
 
 /// Suppress indexing offers for `root` until `now_unix + ttl_secs` (7 days by default).
-#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) fn set_later(
     state: &Path,
     root: &Path,
@@ -122,7 +149,6 @@ pub(crate) fn set_later(
 }
 
 /// Permanently suppress indexing offers for `root` (revocable via [`revoke_pref`]).
-#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) fn set_ignore(state: &Path, root: &Path, now_unix: u64) -> Result<IndexOfferPref> {
     let canon = canonical_root(root)?;
     let pref = IndexOfferPref {
@@ -137,7 +163,6 @@ pub(crate) fn set_ignore(state: &Path, root: &Path, now_unix: u64) -> Result<Ind
 }
 
 /// Remove any persisted indexing offer preference for `root`. Returns `true` if a file was removed.
-#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) fn revoke_pref(state: &Path, root: &Path) -> Result<bool> {
     let path = pref_path(state, root)?;
     footnote_core::no_links(&path)?;
@@ -349,4 +374,105 @@ pub(crate) fn evaluate_offer_from_status(
             }
         }
     }
+}
+
+/// Bounded local estimation of repository size before running `code-index` (#656).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub(crate) struct IndexPreview {
+    pub(crate) canonical_root: String,
+    pub(crate) files: usize,
+    pub(crate) bytes: u64,
+    pub(crate) truncated: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) truncated_reason: Option<&'static str>,
+    pub(crate) large_repo: bool,
+    pub(crate) elapsed_ms: u64,
+}
+
+/// Estimate eligible file count and byte volume under `root` within default bounds.
+pub(crate) fn preview_index(root: &Path) -> Result<IndexPreview> {
+    preview_index_with_limits(root, PREVIEW_MAX_FILES, PREVIEW_MAX_DURATION)
+}
+
+/// Bounded walk of `root` honoring ignore rules and refusing symlinks/junctions escaping `root`.
+pub(crate) fn preview_index_with_limits(
+    root: &Path,
+    max_files: usize,
+    max_duration: Duration,
+) -> Result<IndexPreview> {
+    if root.as_os_str().is_empty() {
+        bail!("project folder is empty");
+    }
+    footnote_core::no_links(root)?;
+    let canon = canonical_root(root)?;
+    if !canon.is_dir() {
+        bail!("{} is not a directory", canon.display());
+    }
+
+    let started = std::time::Instant::now();
+    let mut builder = ignore::WalkBuilder::new(&canon);
+    builder
+        .hidden(false)
+        .follow_links(false)
+        .git_ignore(true)
+        .git_global(false)
+        .git_exclude(true)
+        .require_git(false)
+        .filter_entry(|entry| {
+            if entry.depth() == 0 {
+                return true;
+            }
+            if footnote_core::is_link(entry.path()) {
+                return false;
+            }
+            let is_dir = entry.file_type().is_some_and(|ft| ft.is_dir());
+            if !is_dir {
+                return true;
+            }
+            let name = entry.file_name().to_string_lossy();
+            !(name.starts_with('.') || PREVIEW_SKIP_DIRS.contains(&name.as_ref()))
+        });
+
+    let mut files = 0usize;
+    let mut bytes = 0u64;
+    let mut truncated = false;
+    let mut truncated_reason = None;
+
+    for entry in builder.build().flatten() {
+        if started.elapsed() >= max_duration {
+            truncated = true;
+            truncated_reason = Some("time_cap");
+            break;
+        }
+        if entry.depth() == 0 {
+            continue;
+        }
+        if footnote_core::is_link(entry.path()) {
+            continue;
+        }
+        if !entry.file_type().is_some_and(|ft| ft.is_file()) {
+            continue;
+        }
+        if files >= max_files {
+            truncated = true;
+            truncated_reason = Some("file_cap");
+            break;
+        }
+        let size = entry.metadata().map(|m| m.len()).unwrap_or(0);
+        files = files.saturating_add(1);
+        bytes = bytes.saturating_add(size);
+    }
+
+    let elapsed_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
+    let large_repo = truncated || files >= PREVIEW_LARGE_FILES || bytes >= PREVIEW_LARGE_BYTES;
+
+    Ok(IndexPreview {
+        canonical_root: canon.to_string_lossy().into_owned(),
+        files,
+        bytes,
+        truncated,
+        truncated_reason,
+        large_repo,
+        elapsed_ms,
+    })
 }

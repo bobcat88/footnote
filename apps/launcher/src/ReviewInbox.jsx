@@ -16,6 +16,7 @@ import { Row } from "./Memory.jsx";
 import { Diff, Provenance, skillArgs, useSkillDiffs } from "./Skills.jsx";
 import { buildReviewInbox, readInbox } from "./reviewInbox.js";
 import { diffKey, pendingKey } from "./skills.js";
+import IndexOffer from "./IndexOffer.jsx";
 import { PathPill, Tabs, Trash, Verdict, toast, useSpotlight } from "./ui.jsx";
 
 const SKILL_KIND = {
@@ -45,7 +46,7 @@ export default function ReviewInbox({ initialTab = "all", status, projects, go, 
   const [readFail, setReadFail] = useState({ failed: [], error: null });
   const [busyKey, setBusyKey] = useState(null);
   const [busySkill, setBusySkill] = useState(null);
-  const [indexingAll, setIndexingAll] = useState(false);
+  const [offerRepos, setOfferRepos] = useState([]);
   const [pruning, setPruning] = useState(false);
   const [openMemos, setOpenMemos] = useState(() => new Set());
   const [openDiffs, setOpenDiffs] = useState(() => new Set());
@@ -208,38 +209,30 @@ export default function ReviewInbox({ initialTab = "all", status, projects, go, 
     }
   };
 
-  const indexProject = async (proj) => {
-    setBusyKey(`code:${proj.root}`);
-    try {
-      await footnote("code-index", proj.root);
-      toast(`Indexed code graph for ${proj.name}`);
-      await refreshAll(["status", "projects"]);
-    } catch (e) {
-      toast(String(e), "warn");
-    } finally {
-      setBusyKey(null);
-    }
+  const indexProject = (proj) => {
+    setOfferRepos([{ name: proj.name, root: proj.root }]);
   };
 
-  const indexAllMissing = async () => {
-    if (indexingAll || model.missingCodeGraphs.length === 0) return;
-    setIndexingAll(true);
-    try {
-      let ok = 0;
-      for (const proj of model.missingCodeGraphs) {
-        setBusyKey(`code:${proj.root}`);
-        try {
-          await footnote("code-index", proj.root);
-          ok += 1;
-        } catch (e) {
-          toast(`${proj.name}: ${String(e)}`, "warn");
-        }
+  const indexAllMissing = () => {
+    if (model.missingCodeGraphs.length === 0) return;
+    setOfferRepos(model.missingCodeGraphs.map((p) => ({ name: p.name, root: p.root })));
+  };
+
+  const handleOfferDone = async ({ succeeded, failed }) => {
+    if (succeeded.length > 0) {
+      toast(
+        succeeded.length === 1
+          ? `Indexed code graph for ${succeeded[0].name}`
+          : `Built code graphs for ${num(succeeded.length)} projects`,
+      );
+    }
+    if (failed.length > 0) {
+      for (const f of failed) {
+        toast(`${f.repo.name}: ${f.error}`, "warn");
       }
-      if (ok > 0) toast(`Built code ${ok === 1 ? "graph" : "graphs"} for ${num(ok)} ${ok === 1 ? "project" : "projects"}`);
+    }
+    if (succeeded.length > 0) {
       await refreshAll(["status", "projects"]);
-    } finally {
-      setBusyKey(null);
-      setIndexingAll(false);
     }
   };
 
@@ -663,19 +656,17 @@ export default function ReviewInbox({ initialTab = "all", status, projects, go, 
                     <button
                       type="button"
                       className="btn primary"
-                      disabled={indexingAll || busyKey !== null}
+                      disabled={offerRepos.length > 0 || busyKey !== null}
                       onClick={indexAllMissing}
                     >
-                      {indexingAll ? "Indexing…" : "Index all missing"}
+                      Index all missing
                     </button>
                   </div>
                   <p className="dimmed small">
                     Build symbol &amp; call graphs so agents navigate callers and impact instead of grepping blind.
                   </p>
                   <ul className="inbox-health-list">
-                    {model.missingCodeGraphs.map((p) => {
-                      const busy = busyKey === `code:${p.root}`;
-                      return (
+                    {model.missingCodeGraphs.map((p) => (
                         <li key={p.root} className="inbox-health-row">
                           <span className="inbox-row-name">{p.name}</span>
                           <PathPill
@@ -686,14 +677,13 @@ export default function ReviewInbox({ initialTab = "all", status, projects, go, 
                           <button
                             type="button"
                             className="btn"
-                            disabled={busy || indexingAll}
+                            disabled={offerRepos.length > 0}
                             onClick={() => indexProject(p)}
                           >
-                            {busy ? "Indexing…" : "Build graph"}
+                            Build graph
                           </button>
                         </li>
-                      );
-                    })}
+                    ))}
                   </ul>
                 </div>
               )}
@@ -707,6 +697,11 @@ export default function ReviewInbox({ initialTab = "all", status, projects, go, 
           )}
         </>
       )}
+      <IndexOffer
+        repos={offerRepos}
+        onClose={() => setOfferRepos([])}
+        onDone={handleOfferDone}
+      />
     </div>
   );
 }

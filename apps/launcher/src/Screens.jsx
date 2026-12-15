@@ -20,6 +20,7 @@ import {
 import { cancelInstall, footnote, mb, num, openLicense, openProjectFolder, openReceipt, pollVisible, seen, shortDate } from "./data.js";
 import { sessionName, takenLine, waitingTip } from "./asks.js";
 import AddProject, { ImportGguf } from "./Folders.jsx";
+import IndexOffer from "./IndexOffer.jsx";
 import { KindIcon } from "./Memory.jsx";
 import { Failed, PathPill, Scroll, Select, Tabs, Tip, clip, toast, useRead } from "./ui.jsx";
 import { modelCards } from "./models.js";
@@ -202,25 +203,24 @@ function GraphBuild({ size = 14 }) {
 
 export function Projects({ projects, refresh }) {
   const list = projects?.projects;
-  const [busy, setBusy] = useState(null);
-  const [step, setStep] = useState(null); // { i, n }: real position in the batch, shown on the button
+  const [offerRepos, setOfferRepos] = useState([]);
   const [error, setError] = useState(null);
-  // One at a time: indexing is heavy, and a failure names its project instead of stopping the rest.
-  const index = async (paths) => {
+  const openOffer = (repos) => {
     setError(null);
-    for (const [i, path] of paths.entries()) {
-      setBusy(path);
-      setStep({ i: i + 1, n: paths.length });
-      try { await footnote("code-index", path); } catch (e) { setError(`${path}: ${e}`); }
+    setOfferRepos(repos);
+  };
+  const handleOfferDone = ({ succeeded, failed }) => {
+    if (failed.length > 0) {
+      setError(failed.map((f) => `${f.repo.root}: ${f.error}`).join("; "));
     }
-    setBusy(null);
-    setStep(null);
-    refresh?.(["projects", "status"]);
+    if (succeeded.length > 0) {
+      refresh?.(["projects", "status"]);
+    }
   };
   if (!list) return <div className="body"><span className="skel" /></div>;
   // A project whose folder is gone is noise: it is not shown (its memories stay; a new session there lists it again).
   const shown = list.filter((p) => p.exists);
-  const todo = shown.filter((p) => !p.code_graph).map((p) => p.path);
+  const todo = shown.filter((p) => !p.code_graph).map((p) => ({ name: p.name, root: p.path }));
   const graphs = shown.filter((p) => p.code_graph).length;
   const memories = shown.reduce((n, p) => n + (p.memories ?? 0), 0);
   const dirty = shown.filter((p) => p.git?.uncommitted > 0);
@@ -241,9 +241,9 @@ export function Projects({ projects, refresh }) {
           </div>
           <div className="hero-actions">
             {todo.length > 0 && (
-              <button type="button" className={`btn primary${busy ? " working" : ""}`} disabled={busy !== null} aria-busy={busy !== null}
-                onClick={() => index(todo)}>
-                {busy ? <><GraphBuild /> {step?.n > 1 ? `Indexing ${step.i} of ${step.n}` : "Indexing"}…</> : `Index ${todo.length} without a graph`}
+              <button type="button" className="btn primary" disabled={offerRepos.length > 0}
+                onClick={() => openOffer(todo)}>
+                {`Index ${todo.length} without a graph`}
               </button>
             )}
             <AddProject refresh={refresh} />
@@ -255,10 +255,11 @@ export function Projects({ projects, refresh }) {
         <p className="empty">No project yet. A project appears here when an agent starts a session in it.</p>
       ) : (
         <div className="proj-grid">
-          {shown.map((p) => <ProjectCard key={p.path} p={p} busy={busy} onIndex={(path) => index([path])} refresh={refresh} />)}
+          {shown.map((p) => <ProjectCard key={p.path} p={p} busy={null} onIndex={(path) => openOffer([{ name: p.name, root: path }])} refresh={refresh} />)}
         </div>
       )}
       <Ignored names={projects.ignored ?? []} refresh={refresh} />
+      <IndexOffer repos={offerRepos} onClose={() => setOfferRepos([])} onDone={handleOfferDone} />
     </div>
   );
 }

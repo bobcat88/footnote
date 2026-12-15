@@ -1,8 +1,9 @@
 use super::*;
 use crate::hook::index_offer::{
-    CodeGraphStatus, DEFAULT_LATER_TTL_SECS, OfferChoice, OfferOutcome, canonical_root,
-    evaluate_offer_from_status, pref_path, probe_code_graph_status, read_pref, revoke_pref,
-    root_key, set_ignore, set_later,
+    CodeGraphStatus, DEFAULT_LATER_TTL_SECS, OfferChoice, OfferOutcome, PREVIEW_MAX_DURATION,
+    PREVIEW_MAX_FILES, canonical_root, evaluate_offer_from_status, pref_path,
+    preview_index_with_limits, probe_code_graph_status, read_pref, revoke_pref, root_key,
+    set_ignore, set_later,
 };
 use std::time::{Duration, Instant};
 
@@ -297,5 +298,74 @@ fn warm_probe_latency_p95_is_under_five_milliseconds() {
     assert!(
         p95 < Duration::from_millis(5),
         "warm p95 probe latency too high: {p95:?}"
+    );
+}
+
+#[test]
+fn preview_index_honors_gitignore_and_caps() {
+    let t = tempfile::tempdir().unwrap();
+    let repo = t.path().join("repo");
+    fs::create_dir_all(repo.join("src")).unwrap();
+    fs::create_dir_all(repo.join("node_modules/pkg")).unwrap();
+    fs::create_dir_all(repo.join(".git/objects")).unwrap();
+    fs::write(repo.join(".gitignore"), "*.log\nignored_dir/\n").unwrap();
+    fs::create_dir_all(repo.join("ignored_dir")).unwrap();
+    fs::write(repo.join("src/main.rs"), "fn main() {}\n").unwrap();
+    fs::write(repo.join("src/lib.rs"), "pub fn a() {}\n").unwrap();
+    fs::write(repo.join("debug.log"), "secret").unwrap();
+    fs::write(repo.join("ignored_dir/skip.rs"), "fn skip() {}").unwrap();
+    fs::write(
+        repo.join("node_modules/pkg/index.js"),
+        "module.exports = 1;",
+    )
+    .unwrap();
+    fs::write(repo.join(".git/objects/abc"), "git").unwrap();
+
+    let preview =
+        preview_index_with_limits(&repo, PREVIEW_MAX_FILES, PREVIEW_MAX_DURATION).unwrap();
+    assert!(!preview.truncated);
+    assert_eq!(preview.truncated_reason, None);
+    // .gitignore + src/main.rs + src/lib.rs = 3 files
+    assert_eq!(preview.files, 3);
+    assert!(preview.bytes > 0);
+    assert!(!preview.large_repo);
+
+    // File cap stops early and marks truncated.
+    let capped = preview_index_with_limits(&repo, 2, PREVIEW_MAX_DURATION).unwrap();
+    assert!(capped.truncated);
+    assert_eq!(capped.truncated_reason, Some("file_cap"));
+    assert_eq!(capped.files, 2);
+    assert!(capped.large_repo);
+
+    // Time cap stops early and marks truncated.
+    let timed = preview_index_with_limits(&repo, PREVIEW_MAX_FILES, Duration::ZERO).unwrap();
+    assert!(timed.truncated);
+    assert_eq!(timed.truncated_reason, Some("time_cap"));
+    assert!(timed.large_repo);
+}
+
+#[test]
+fn preview_index_refuses_symlink_or_junction_root() {
+    let t = tempfile::tempdir().unwrap();
+    let real_dir = t.path().join("real");
+    let link_dir = t.path().join("link");
+    fs::create_dir_all(&real_dir).unwrap();
+    fs::write(real_dir.join("a.rs"), "fn a() {}").unwrap();
+
+    #[cfg(unix)]
+    std::os::unix::fs::symlink(&real_dir, &link_dir).unwrap();
+    #[cfg(windows)]
+    {
+        if std::os::windows::fs::symlink_dir(&real_dir, &link_dir).is_err() {
+            // Unprivileged Windows without Developer Mode cannot create symlinks; skip safely.
+            return;
+        }
+    }
+
+    let err =
+        preview_index_with_limits(&link_dir, PREVIEW_MAX_FILES, PREVIEW_MAX_DURATION).unwrap_err();
+    assert!(
+        err.to_string().contains("symlinks/reparse points"),
+        "unexpected error: {err}"
     );
 }

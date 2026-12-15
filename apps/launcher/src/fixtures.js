@@ -526,6 +526,11 @@ export const fixtures = {
     "memory-review": review(pending), "skills list": { themes: [{ theme: "agents", skills: 25 }, { theme: "claude-codex", skills: 18 }], agent: [], detected: [{ theme: "agents", skills: 25, indexed: true, folders: [] }] },
     "skills sync": { themes: [{ theme: "agents", skills: 25 }, { theme: "claude-codex", skills: 18 }], synced: [], skipped_themes: [], agent: [], detected: [] },
     "skills approve": {}, "skills reject": {}, "memory-restore": {}, forget: {}, "corpora remove": { removed: 1 }, "code-index": { indexed: true },
+    "code-index --preview": { canonical_root: "D:/work/shop-api", files: 342, bytes: 1_840_000, truncated: false, large_repo: false, elapsed_ms: 14 },
+    "code-index-offer later": { version: 1, canonical_root: "D:/work/shop-api", choice: "later", updated_at_unix: 1_764_000_000, expires_at_unix: 1_764_604_800 },
+    "code-index-offer ignore": { version: 1, canonical_root: "D:/work/shop-api", choice: "ignore", updated_at_unix: 1_764_000_000 },
+    "code-index-offer status": { suppressed: false, pref: null },
+    "code-index-offer revoke": { removed: true },
     "docs auto": {
       enabled: true,
       crawler_enabled: true,
