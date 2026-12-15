@@ -2005,11 +2005,12 @@ fn recall(db: &Path, args: &Value, session_meta: &SessionMeta) -> Result<Value> 
     #[allow(unused_mut)]
     let mut filters = filters;
     let is_mem = is_memory_store(db, &c)?;
-    let fetch_limit = if is_mem && per_session.is_some() {
+    let overfetch = is_mem && per_session.is_some();
+    let fetch_limit = if overfetch {
         limit
             .saturating_mul(4)
             .max(limit.saturating_add(30))
-            .min(20)
+            .min(footnote_search::MAX_INTERNAL_LIMIT)
     } else {
         limit
     };
@@ -2038,7 +2039,11 @@ fn recall(db: &Path, args: &Value, session_meta: &SessionMeta) -> Result<Value> 
     };
     // A missing model or a build without llama.cpp degrades recall to lexical instead of stopping it (#511).
     let lexical = |why: anyhow::Error| -> Result<Value> {
-        let mut v = app::search(&c, &query, fetch_limit, &filters)?;
+        let mut v = if overfetch {
+            footnote_search::store::search_with_cap(&c, &query, fetch_limit, &filters)?
+        } else {
+            app::search(&c, &query, fetch_limit, &filters)?
+        };
         v["note"] = json!(format!(
             "hybrid recall unavailable, lexical results instead: {why:#}"
         ));
@@ -2046,10 +2051,19 @@ fn recall(db: &Path, args: &Value, session_meta: &SessionMeta) -> Result<Value> 
     };
     #[allow(unused_mut)]
     let mut out = match app::search_models(&c, mode.as_deref(), given) {
-        Ok(models) if models.is_empty() => app::search(&c, &query, fetch_limit, &filters)?,
-        Ok(models) => {
-            crate::semantic::search(&c, &query, fetch_limit, &filters, &models).or_else(lexical)?
+        Ok(models) if models.is_empty() => {
+            if overfetch {
+                footnote_search::store::search_with_cap(&c, &query, fetch_limit, &filters)?
+            } else {
+                app::search(&c, &query, fetch_limit, &filters)?
+            }
         }
+        Ok(models) => if overfetch {
+            crate::semantic::search_with_cap(&c, &query, fetch_limit, &filters, &models)
+        } else {
+            crate::semantic::search(&c, &query, fetch_limit, &filters, &models)
+        }
+        .or_else(lexical)?,
         Err(e) if mode.as_deref() == Some("hybrid") => lexical(e)?,
         Err(e) => return Err(e),
     };

@@ -589,12 +589,18 @@ pub fn recall_with_options(
         limit
             .saturating_mul(4)
             .max(limit.saturating_add(30))
-            .min(20)
+            .min(footnote_search::MAX_INTERNAL_LIMIT)
     } else {
         20
     };
     // Ask for the maximum; the scope check below stays as a guard.
-    let found = if models.is_empty() {
+    let found = if options.per_session.is_some() {
+        if models.is_empty() {
+            footnote_search::store::search_with_cap(c, query, fetch_limit, &filters)?
+        } else {
+            semantic::search_with_cap(c, query, fetch_limit, &filters, models)?
+        }
+    } else if models.is_empty() {
         footnote_search::store::search(c, query, fetch_limit, &filters)?
     } else {
         semantic::search(c, query, fetch_limit, &filters, models)?

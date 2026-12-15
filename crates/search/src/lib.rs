@@ -33,6 +33,9 @@ pub mod records;
 pub mod semantic;
 pub mod store;
 
+/// Maximum internal candidate over-fetch limit for callers that post-filter ranked hits (e.g. per-session diversity).
+pub const MAX_INTERNAL_LIMIT: usize = 60;
+
 use footnote_core::{metrics, state};
 
 /// Tests that count what the process-wide caches (open indexes, vector matrices) hold, or that unload them, take this, so no

@@ -60,8 +60,12 @@ pub fn embedded_among(c: &Connection, models: &[ResolvedModel]) -> Vec<ResolvedM
 }
 
 pub(super) fn check_request(q: &str, limit: usize, models: usize) -> Result<()> {
-    if q.len() > 512 || q.trim().is_empty() || !(1..=20).contains(&limit) {
-        bail!("query must be 1..512 bytes and limit 1..20");
+    check_request_with_max(q, limit, 20, models)
+}
+
+fn check_request_with_max(q: &str, limit: usize, max_limit: usize, models: usize) -> Result<()> {
+    if q.len() > 512 || q.trim().is_empty() || !(1..=max_limit).contains(&limit) {
+        bail!("query must be 1..512 bytes and limit 1..{max_limit}");
     }
     if models == 0 || models > MAX_MODELS {
         bail!("give 1 to {MAX_MODELS} embedding models");
@@ -84,6 +88,22 @@ pub fn search(
     search_resolved(c, q, limit, f, &models)
 }
 
+/// Internal/over-fetch hybrid search allowing `limit` up to [`crate::MAX_INTERNAL_LIMIT`].
+pub fn search_with_cap(
+    c: &Connection,
+    q: &str,
+    limit: usize,
+    f: &crate::records::Filters,
+    models: &[PathBuf],
+) -> Result<Value> {
+    check_request_with_max(q, limit, crate::MAX_INTERNAL_LIMIT, models.len())?;
+    let models = models
+        .iter()
+        .map(|m| resolve(m))
+        .collect::<Result<Vec<_>>>()?;
+    search_resolved_with_max(c, q, limit, crate::MAX_INTERNAL_LIMIT, f, &models)
+}
+
 /// `search` with models resolved by the caller (`resolve`), so a request over many databases reads each model's files once.
 /// The encoder still checks that the model it runs has the resolved identity, so a model replaced since fails the search.
 pub fn search_resolved(
@@ -93,7 +113,18 @@ pub fn search_resolved(
     f: &crate::records::Filters,
     recipes: &[ResolvedModel],
 ) -> Result<Value> {
-    check_request(q, limit, recipes.len())?;
+    search_resolved_with_max(c, q, limit, 20, f, recipes)
+}
+
+fn search_resolved_with_max(
+    c: &Connection,
+    q: &str,
+    limit: usize,
+    max_limit: usize,
+    f: &crate::records::Filters,
+    recipes: &[ResolvedModel],
+) -> Result<Value> {
+    check_request_with_max(q, limit, max_limit, recipes.len())?;
     check_recipes(c, recipes)?;
     let structured = f.has_record_filters();
     let eligible = crate::records::eligible(c, f)?;
