@@ -27,4 +27,5 @@ The product README is [../README.md](../README.md) and the cross-platform Linux/
 | [`HOOK-MCP-BUDGET.md`](HOOK-MCP-BUDGET.md) | Unified hook + MCP turn budget allocator, push-or-pull thresholds, and shared shown-log (`#60`, `#242`) |
 | [`CODE-GRAPH-DESIGN.md`](CODE-GRAPH-DESIGN.md) | Code graph design, two-tier indexing, and architecture map |
 | [`FEDERATION-DESIGN.md`](FEDERATION-DESIGN.md) | Federated multi-index enterprise design |
-| [`adr/`](adr/) | Architecture Decision Records (including [`0006`](adr/0006-cross-encoder-reranker.md) reranker, [`0007`](adr/0007-pure-rust-bert-and-model2vec.md) pure-Rust BERT / Model2Vec, and [`0008`](adr/0008-docs-embedding-model.md) docs embedding models) |
+| [`INSTALLER-COMPONENT-SIZES.md`](INSTALLER-COMPONENT-SIZES.md) | Windows/Linux installer component size measurements (`#387`, `#458`) |
+| [`adr/`](adr/) | Architecture Decision Records (including [`0006`](adr/0006-cross-encoder-reranker.md) reranker, [`0007`](adr/0007-pure-rust-bert-and-model2vec.md) pure-Rust BERT / Model2Vec, [`0008`](adr/0008-docs-embedding-model.md) docs embedding models, and [`0017`](adr/0017-light-first-install-and-side-downloads.md) light first install and side downloads) |
