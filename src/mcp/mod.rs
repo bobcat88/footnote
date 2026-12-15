@@ -1641,7 +1641,7 @@ fn edit_impact_rpc(args: &Value) -> Result<Value> {
         "`sites` exceeds max of {MAX_SITES}"
     );
 
-    let db = app::code_db_in(&state, &root)?;
+    let db = app::resolve_code_db_in(&state, &root)?;
     if !db.is_file() {
         return Ok(json!({ "impact_lines": [], "mapped": [], "dependents": [] }));
     }
