@@ -973,8 +973,18 @@ fn run_with_db(cli: Cli) -> Result<Value> {
             resident,
             tag,
             infer_tags,
+            per_session,
         } => memory_recall_command(
-            &c, db, &query, project, limit, &model, resident, tag, infer_tags,
+            &c,
+            db,
+            &query,
+            project,
+            limit,
+            &model,
+            resident,
+            tag,
+            infer_tags,
+            per_session.map(|n| n as usize),
         ),
         // `needs_db` sends every other command to `run_without_db`.
         _ => unreachable!("not a database command: {}", action_name(&cli.command)),
@@ -1053,6 +1063,7 @@ fn memory_recall_command(
     resident: bool,
     mut tag: Vec<String>,
     infer_tags: bool,
+    per_session: Option<usize>,
 ) -> Result<Value> {
     if resident {
         let models: Vec<String> = model
@@ -1062,13 +1073,24 @@ fn memory_recall_command(
         crate::daemon::call(
             db,
             "footnote_memory_recall",
-            &json!({"query": query, "project": project, "limit": limit, "tags": tag, "infer_tags": infer_tags, "model": if models.is_empty() { Value::Null } else { json!(models) }}),
+            &json!({"query": query, "project": project, "limit": limit, "tags": tag, "infer_tags": infer_tags, "per_session": per_session, "model": if models.is_empty() { Value::Null } else { json!(models) }}),
         )
     } else {
         if infer_tags && tag.is_empty() {
             tag = crate::memory::prompt_tags(c, query)?;
         }
-        crate::memory::recall(c, query, project.as_deref(), limit.into(), model, &tag)
+        crate::memory::recall_with_options(
+            c,
+            query,
+            project.as_deref(),
+            limit.into(),
+            model,
+            &tag,
+            crate::memory::RecallOptions {
+                per_session,
+                ..Default::default()
+            },
+        )
     }
 }
 

@@ -1990,6 +1990,7 @@ fn recall(db: &Path, args: &Value, session_meta: &SessionMeta) -> Result<Value> 
         .then(|| enum_arg(args, "mode", &["lexical", "hybrid"], "hybrid"))
         .transpose()?;
     let limit = limit_arg(args, 8)?;
+    let per_session = per_session_arg(args)?;
     let filters = filters_arg(args)?;
     if !db.exists() && is_configured_memory_db(db) {
         return Ok(json!({
@@ -2004,6 +2005,14 @@ fn recall(db: &Path, args: &Value, session_meta: &SessionMeta) -> Result<Value> 
     #[allow(unused_mut)]
     let mut filters = filters;
     let is_mem = is_memory_store(db, &c)?;
+    let fetch_limit = if is_mem && per_session.is_some() {
+        limit
+            .saturating_mul(4)
+            .max(limit.saturating_add(30))
+            .min(20)
+    } else {
+        limit
+    };
     #[cfg(feature = "memory")]
     let recall_project = filters.project.clone();
     // On a memory database, `project` is the memory's scope (its own memories plus the global ones), with or without tags.
@@ -2029,22 +2038,33 @@ fn recall(db: &Path, args: &Value, session_meta: &SessionMeta) -> Result<Value> 
     };
     // A missing model or a build without llama.cpp degrades recall to lexical instead of stopping it (#511).
     let lexical = |why: anyhow::Error| -> Result<Value> {
-        let mut v = app::search(&c, &query, limit, &filters)?;
+        let mut v = app::search(&c, &query, fetch_limit, &filters)?;
         v["note"] = json!(format!(
             "hybrid recall unavailable, lexical results instead: {why:#}"
         ));
         Ok(v)
     };
-    let out = match app::search_models(&c, mode.as_deref(), given) {
-        Ok(models) if models.is_empty() => app::search(&c, &query, limit, &filters)?,
+    #[allow(unused_mut)]
+    let mut out = match app::search_models(&c, mode.as_deref(), given) {
+        Ok(models) if models.is_empty() => app::search(&c, &query, fetch_limit, &filters)?,
         Ok(models) => {
-            crate::semantic::search(&c, &query, limit, &filters, &models).or_else(lexical)?
+            crate::semantic::search(&c, &query, fetch_limit, &filters, &models).or_else(lexical)?
         }
         Err(e) if mode.as_deref() == Some("hybrid") => lexical(e)?,
         Err(e) => return Err(e),
     };
     #[cfg(feature = "memory")]
     if is_mem {
+        if per_session.is_some()
+            && let Some(results) = out["results"].as_array().cloned()
+        {
+            out["results"] = json!(crate::memory::filter_results_by_session(
+                &c,
+                results,
+                limit,
+                per_session,
+            )?);
+        }
         let ids: Vec<i64> = out["results"]
             .as_array()
             .into_iter()
@@ -2061,7 +2081,7 @@ fn recall(db: &Path, args: &Value, session_meta: &SessionMeta) -> Result<Value> 
         );
     }
     #[cfg(not(feature = "memory"))]
-    let _ = (is_mem, session_meta);
+    let _ = (is_mem, session_meta, per_session);
     Ok(out)
 }
 
@@ -2756,6 +2776,7 @@ fn anchors_arg(args: &Value) -> Result<Vec<String>> {
 fn memory_recall(db: &Path, args: &Value) -> Result<Value> {
     let query = query_arg(args)?;
     let limit = limit_arg(args, 3)?;
+    let per_session = per_session_arg(args)?;
     let project = optional_text(args, "project", MAX_FILTER)?;
     let models = if args["model"].is_null() {
         Vec::new()
@@ -2768,7 +2789,18 @@ fn memory_recall(db: &Path, args: &Value) -> Result<Value> {
     if tags.is_empty() && args["infer_tags"] == true {
         tags = crate::memory::prompt_tags(&c, &query)?;
     }
-    let mut v = crate::memory::recall(&c, &query, project.as_deref(), limit, &models, &tags)?;
+    let mut v = crate::memory::recall_with_options(
+        &c,
+        &query,
+        project.as_deref(),
+        limit,
+        &models,
+        &tags,
+        crate::memory::RecallOptions {
+            per_session,
+            ..Default::default()
+        },
+    )?;
     if !anchors.is_empty() {
         let anchored = crate::memory::anchored_in_scope(&c, &anchors, project.as_deref(), limit)?;
         merge_anchored(&mut v, anchored);
@@ -3161,6 +3193,16 @@ fn optional_text(args: &Value, key: &str, max: usize) -> Result<Option<String>> 
     }
 }
 
+fn per_session_arg(args: &Value) -> Result<Option<usize>> {
+    match args.get("per_session") {
+        None | Some(Value::Null) => Ok(None),
+        Some(v) => match v.as_u64() {
+            Some(n) if n >= 1 => Ok(Some(n as usize)),
+            _ => bail!("`per_session` must be an integer >= 1"),
+        },
+    }
+}
+
 fn filters_arg(args: &Value) -> Result<crate::records::Filters> {
     let status = optional_text(args, "status", MAX_FILTER)?;
     if let Some(ref s) = status
@@ -3548,6 +3590,7 @@ fn tool_definitions() -> Value {
                     "status": {"type": "string", "enum": ["proposal", "validated", "superseded"]},
                     "tags": {"type": "array", "items": {"type": "string"}},
                     "per_source": {"type": "integer", "description": "Max per file."},
+                    "per_session": {"type": "integer"},
                     "model": {"type": ["string", "array"], "items": {"type": "string"}},
                     "verbose": {"type": "boolean"}
                 },

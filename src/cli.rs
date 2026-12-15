@@ -293,6 +293,9 @@ pub(crate) enum Action {
         /// Take the tags from the query's own words (the tag engine the hook uses when `infer_tags` is on).
         #[arg(long)]
         infer_tags: bool,
+        /// Max memories per session (for multi-session diversity).
+        #[arg(long, value_name = "N", value_parser = clap::value_parser!(u64).range(1..))]
+        per_session: Option<u64>,
     },
     /// Serve the knowledge base to an agent (`--mcp` for MCP stdio transport).
     #[command(display_order = 100)]
