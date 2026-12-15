@@ -1231,6 +1231,16 @@ pub(super) struct Index {
     copybooks: HashMap<String, Vec<Copybook>>,
 }
 
+impl Index {
+    /// Look up a unique COBOL `PROGRAM-ID` definition by upper-case name.
+    pub(super) fn program(&self, name: &str) -> Option<usize> {
+        match self.programs.get(&name.to_uppercase())?.as_slice() {
+            [one] => Some(*one),
+            _ => None,
+        }
+    }
+}
+
 struct Copybook {
     def: usize,
     file: usize,
