@@ -3237,3 +3237,131 @@ fn candidate_pool_and_recall_exclude_personal_memories() {
     assert_eq!(found, [ids[0]]);
     assert_eq!(out["candidates"], 1);
 }
+
+#[test]
+fn recall_per_session_diversity_caps_sessions_and_preserves_untagged() {
+    let (_dir, mut c) = test_db();
+    // 4 high-scoring hits in sess-a (dense keyword matches) + 1 in sess-b + 1 in sess-c.
+    let ids = save_test(
+        &mut c,
+        serde_json::json!([
+            {"text": "cobalt router cobalt router cobalt router", "kind": "fact", "scope": "alpha", "observed_at": "2026-12-01", "session": "sess-a"},
+            {"text": "cobalt router cobalt router shard one", "kind": "fact", "scope": "alpha", "observed_at": "2026-12-02", "session": "sess-a"},
+            {"text": "cobalt router cobalt router shard two", "kind": "fact", "scope": "alpha", "observed_at": "2026-12-03", "session": "sess-a"},
+            {"text": "cobalt router cobalt router shard three", "kind": "fact", "scope": "alpha", "observed_at": "2026-12-04", "session": "sess-a"},
+            {"text": "cobalt router evidence beta", "kind": "fact", "scope": "alpha", "observed_at": "2026-12-05", "session": "sess-b"},
+            {"text": "cobalt router evidence gamma", "kind": "fact", "scope": "alpha", "observed_at": "2026-12-06", "session": "sess-c"}
+        ]),
+    );
+    let sess_a = &ids[0..4];
+    let sess_b = ids[4];
+    let sess_c = ids[5];
+
+    let ids_from = |v: &serde_json::Value| -> Vec<i64> {
+        v["memories"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|m| m["id"].as_i64().unwrap())
+            .collect()
+    };
+
+    // per_session: None is bit-identical to recall(...).
+    let baseline = super::recall(&c, "cobalt router", Some("alpha"), 3, &[], &[]).unwrap();
+    let none_opt = super::recall_with_options(
+        &c,
+        "cobalt router",
+        Some("alpha"),
+        3,
+        &[],
+        &[],
+        super::RecallOptions::default(),
+    )
+    .unwrap();
+    assert_eq!(baseline, none_opt);
+
+    // per_session: Some(1) with limit=3 includes sess-a (1x), sess-b, sess-c.
+    let cap1 = super::recall_with_options(
+        &c,
+        "cobalt router",
+        Some("alpha"),
+        3,
+        &[],
+        &[],
+        super::RecallOptions {
+            per_session: Some(1),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let cap1_ids = ids_from(&cap1);
+    assert_eq!(cap1_ids.len(), 3);
+    assert_eq!(cap1_ids.iter().filter(|id| sess_a.contains(id)).count(), 1);
+    assert!(cap1_ids.contains(&sess_b));
+    assert!(cap1_ids.contains(&sess_c));
+
+    // per_session: Some(2) with limit=4 caps sess-a at 2 and admits sess-b and sess-c.
+    let cap2 = super::recall_with_options(
+        &c,
+        "cobalt router",
+        Some("alpha"),
+        4,
+        &[],
+        &[],
+        super::RecallOptions {
+            per_session: Some(2),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let cap2_ids = ids_from(&cap2);
+    assert_eq!(cap2_ids.len(), 4);
+    assert_eq!(cap2_ids.iter().filter(|id| sess_a.contains(id)).count(), 2);
+    assert!(cap2_ids.contains(&sess_b));
+    assert!(cap2_ids.contains(&sess_c));
+
+    // per_session: Some(0) is rejected cleanly.
+    let err = super::recall_with_options(
+        &c,
+        "cobalt router",
+        Some("alpha"),
+        3,
+        &[],
+        &[],
+        super::RecallOptions {
+            per_session: Some(0),
+            ..Default::default()
+        },
+    )
+    .unwrap_err();
+    assert!(err.to_string().contains("per_session"));
+
+    // Untagged (session: None) memories are each their own group and never crowd each other out.
+    let (_dir2, mut c2) = test_db();
+    let untagged_ids = save_test(
+        &mut c2,
+        serde_json::json!([
+            {"text": "amber lantern untagged one", "kind": "fact", "scope": "alpha", "observed_at": "2026-12-01"},
+            {"text": "amber lantern untagged two", "kind": "fact", "scope": "alpha", "observed_at": "2026-12-02"},
+            {"text": "amber lantern untagged three", "kind": "fact", "scope": "alpha", "observed_at": "2026-12-03"}
+        ]),
+    );
+    let untagged = super::recall_with_options(
+        &c2,
+        "amber lantern",
+        Some("alpha"),
+        3,
+        &[],
+        &[],
+        super::RecallOptions {
+            per_session: Some(1),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let got_untagged = ids_from(&untagged);
+    assert_eq!(got_untagged.len(), 3);
+    for id in &untagged_ids {
+        assert!(got_untagged.contains(id));
+    }
+}

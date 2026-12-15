@@ -2,8 +2,8 @@
 
 use super::{
     Connection, HashMap, HashSet, Hydrated, MEMORY_SCOPE, MemoryMeta, PathBuf, Result, ScopeFilter,
-    Value, anchors_for_ids, hydrate_chunked, json, live_where, metadata_for_ids, normalize_scope,
-    parse_days, records, semantic, tag,
+    Value, anchors_for_ids, bail, hydrate_chunked, json, live_where, metadata_for_ids,
+    normalize_scope, parse_days, records, semantic, tag,
 };
 
 /// Weights for the unified activation score in [`recall_with_config`] (#667, #668).
@@ -26,6 +26,110 @@ impl ActivationConfig {
         w_error_fix: 0.20,
         alpha: 0.35,
     };
+}
+
+impl Default for ActivationConfig {
+    fn default() -> Self {
+        Self::DEFAULT
+    }
+}
+
+/// Options for [`recall_with_options`].
+#[derive(Clone, Copy, Debug, Default)]
+pub struct RecallOptions {
+    pub activation: ActivationConfig,
+    /// Cap the number of returned memories sharing the same non-empty `session`.
+    /// Memories with no session (or whitespace-only) are treated as distinct.
+    pub per_session: Option<usize>,
+}
+
+struct SessionCap {
+    cap: Option<usize>,
+    counts: HashMap<String, usize>,
+}
+
+impl SessionCap {
+    fn new(cap: Option<usize>) -> Self {
+        Self {
+            cap,
+            counts: HashMap::new(),
+        }
+    }
+
+    fn allow(&mut self, session: Option<&str>) -> bool {
+        let Some(cap) = self.cap else {
+            return true;
+        };
+        let Some(sess) = session.map(str::trim).filter(|s| !s.is_empty()) else {
+            return true;
+        };
+        let count = self.counts.entry(sess.to_string()).or_insert(0);
+        if *count >= cap {
+            return false;
+        }
+        *count += 1;
+        true
+    }
+}
+
+/// Batch-load `session` for live memory chunk ids.
+fn sessions_for_ids(c: &Connection, ids: &[i64]) -> Result<HashMap<i64, Option<String>>> {
+    let mut out: HashMap<i64, Option<String>> = HashMap::new();
+    if ids.is_empty() {
+        return Ok(out);
+    }
+    hydrate_chunked(
+        c,
+        &[],
+        ids,
+        |ph| {
+            format!(
+                "SELECT c.id, m.session
+             FROM memories m
+             JOIN sources s ON s.id=m.source_id
+             JOIN chunks c ON c.source_id=m.source_id
+             WHERE c.id IN ({ph}) AND {}",
+                live_where(ScopeFilter::Any)
+            )
+        },
+        |r| {
+            out.insert(r.get(0)?, r.get(1)?);
+            Ok(())
+        },
+    )?;
+    Ok(out)
+}
+
+/// Filter ranked result objects in order, keeping at most `per_session` per non-empty session up to `limit`.
+pub fn filter_results_by_session(
+    c: &Connection,
+    results: Vec<Value>,
+    limit: usize,
+    per_session: Option<usize>,
+) -> Result<Vec<Value>> {
+    if per_session == Some(0) {
+        bail!("per_session must be at least 1");
+    }
+    let Some(cap) = per_session else {
+        return Ok(results.into_iter().take(limit).collect());
+    };
+    let ids: Vec<i64> = results.iter().filter_map(|r| r["id"].as_i64()).collect();
+    let sessions = sessions_for_ids(c, &ids)?;
+    let mut gate = SessionCap::new(Some(cap));
+    let mut out = Vec::with_capacity(limit.min(results.len()));
+    for item in results {
+        if out.len() >= limit {
+            break;
+        }
+        let session = item["id"]
+            .as_i64()
+            .and_then(|id| sessions.get(&id))
+            .and_then(|s| s.as_deref());
+        if gate.allow(session) {
+            out.push(item);
+        }
+    }
+    Ok(out)
 }
 
 fn query_tokens(query: &str) -> std::collections::HashSet<String> {
@@ -182,6 +286,7 @@ struct NeighborRow {
     kind: String,
     scope: String,
     observed_at: String,
+    session: Option<String>,
     text: String,
 }
 
@@ -197,7 +302,7 @@ fn neighbors_for_ids(c: &Connection, ids: &[i64]) -> Result<HashMap<i64, Neighbo
         ids,
         |ph| {
             format!(
-                "SELECT c.id, m.kind, {MEMORY_SCOPE}, m.observed_at, c.text
+                "SELECT c.id, m.kind, {MEMORY_SCOPE}, m.observed_at, m.session, c.text
              FROM memories m
              JOIN sources s ON s.id=m.source_id
              JOIN chunks c ON c.source_id=s.id
@@ -212,7 +317,8 @@ fn neighbors_for_ids(c: &Connection, ids: &[i64]) -> Result<HashMap<i64, Neighbo
                     kind: r.get(1)?,
                     scope: r.get(2)?,
                     observed_at: r.get(3)?,
-                    text: r.get(4)?,
+                    session: r.get(4)?,
+                    text: r.get(5)?,
                 },
             );
             Ok(())
@@ -436,6 +542,34 @@ pub fn recall_with_config(
     tags: &[String],
     cfg: ActivationConfig,
 ) -> Result<Value> {
+    recall_with_options(
+        c,
+        query,
+        project,
+        limit,
+        models,
+        tags,
+        RecallOptions {
+            activation: cfg,
+            per_session: None,
+        },
+    )
+}
+
+/// Like [`recall`], with explicit [`RecallOptions`] (activation weights and optional per-session diversity cap).
+pub fn recall_with_options(
+    c: &Connection,
+    query: &str,
+    project: Option<&str>,
+    limit: usize,
+    models: &[PathBuf],
+    tags: &[String],
+    options: RecallOptions,
+) -> Result<Value> {
+    if options.per_session == Some(0) {
+        bail!("per_session must be at least 1");
+    }
+    let cfg = options.activation;
     for t in tags {
         tag(t)?;
     }
@@ -451,11 +585,19 @@ pub fn recall_with_config(
         only: Some(ids),
         ..Default::default()
     };
+    let fetch_limit = if options.per_session.is_some() {
+        limit
+            .saturating_mul(4)
+            .max(limit.saturating_add(30))
+            .min(20)
+    } else {
+        20
+    };
     // Ask for the maximum; the scope check below stays as a guard.
     let found = if models.is_empty() {
-        footnote_search::store::search(c, query, 20, &filters)?
+        footnote_search::store::search(c, query, fetch_limit, &filters)?
     } else {
-        semantic::search(c, query, 20, &filters, models)?
+        semantic::search(c, query, fetch_limit, &filters, models)?
     };
     // Take the include-list back instead of cloning it; the scope guard below stays.
     let only = filters.only.take().unwrap_or_default();
@@ -486,6 +628,7 @@ pub fn recall_with_config(
         rank_idx: usize,
         init_score: f64,
         has_fusion: bool,
+        session: Option<String>,
         entry: Value,
     }
 
@@ -523,6 +666,7 @@ pub fn recall_with_config(
             rank_idx,
             init_score,
             has_fusion: fusion_opt.is_some(),
+            session: meta.session.clone(),
             entry,
         });
     }
@@ -562,14 +706,15 @@ pub fn recall_with_config(
         .collect();
     new_ids.sort_unstable();
 
-    let mut scored: Vec<(f64, usize, Value)> = Vec::with_capacity(direct.len() + new_ids.len());
+    let mut scored: Vec<(f64, usize, Option<String>, Value)> =
+        Vec::with_capacity(direct.len() + new_ids.len());
     for mut d in direct {
         let assoc = assoc_map.get(&d.id).copied().unwrap_or(0.0);
         let activation = d.init_score + assoc;
         if d.has_fusion {
             d.entry["score"] = json!(activation);
         }
-        scored.push((activation, d.rank_idx, d.entry));
+        scored.push((activation, d.rank_idx, d.session, d.entry));
     }
 
     if !new_ids.is_empty() {
@@ -593,20 +738,25 @@ pub fn recall_with_config(
             } else {
                 Value::Null
             };
-            scored.push((activation, usize::MAX, entry));
+            scored.push((activation, usize::MAX, nr.session.clone(), entry));
         }
     }
 
     scored.sort_by(|a, b| {
         b.0.total_cmp(&a.0)
             .then_with(|| a.1.cmp(&b.1))
-            .then_with(|| b.2["id"].as_i64().cmp(&a.2["id"].as_i64()))
+            .then_with(|| b.3["id"].as_i64().cmp(&a.3["id"].as_i64()))
     });
-    let out: Vec<Value> = scored
-        .into_iter()
-        .take(limit)
-        .map(|(_, _, entry)| entry)
-        .collect();
+    let mut gate = SessionCap::new(options.per_session);
+    let mut out: Vec<Value> = Vec::with_capacity(limit.min(scored.len()));
+    for (_, _, session, entry) in scored {
+        if out.len() >= limit {
+            break;
+        }
+        if gate.allow(session.as_deref()) {
+            out.push(entry);
+        }
+    }
     // shortcut: no relevance threshold yet, the top `limit` are returned; calibrate one on held-out data before auto-injection ships.
     Ok(
         json!({"kind": "memory_recall", "mode": found["mode"], "tags_used": tags, "candidates": pool, "memories": out}),
