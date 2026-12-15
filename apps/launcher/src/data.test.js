@@ -1,6 +1,13 @@
 import assert from "node:assert/strict";
 import { describe, it } from "node:test";
-import { classifyCommand, createFootnoteClient, pollVisible } from "./data.js";
+import {
+  clampDiffImpactDepth,
+  classifyCommand,
+  createFootnoteClient,
+  pollVisible,
+  readDeadCode,
+  readDiffImpact,
+} from "./data.js";
 
 function deferred() {
   let resolve;
@@ -68,6 +75,8 @@ describe("classifyCommand", () => {
     assert.equal(classifyCommand(["jobs"]).kind, "uncached");
     assert.equal(classifyCommand(["find", "--", "query"]).kind, "uncached");
     assert.equal(classifyCommand(["skills", "diff", "tdd"]).kind, "uncached");
+    assert.equal(classifyCommand(["code-impact", "--diff", "--depth", "3", "--root", "/repo"]).kind, "uncached");
+    assert.equal(classifyCommand(["code-dead", "--root", "/repo"]).kind, "uncached");
   });
 
   it("caches the plugin list and invalidates plugins on install, upgrade, remove, verify and gpu changes (#388)", () => {
@@ -418,5 +427,32 @@ describe("pollVisible resume", () => {
     doc.setHidden(false);
     assert.equal(runs, 2);
     stop();
+  });
+});
+
+describe("code analysis command helpers (#652)", () => {
+  it("clamps diff impact depth to 1..=5 and defaults invalid values to 3", () => {
+    assert.equal(clampDiffImpactDepth(undefined), 3);
+    assert.equal(clampDiffImpactDepth("abc"), 3);
+    assert.equal(clampDiffImpactDepth(0), 1);
+    assert.equal(clampDiffImpactDepth(-4), 1);
+    assert.equal(clampDiffImpactDepth(2.9), 2);
+    assert.equal(clampDiffImpactDepth(9), 5);
+  });
+
+  it("builds allowlisted code-impact --diff and code-dead invocations", async () => {
+    const calls = [];
+    const exec = async (...args) => {
+      calls.push(args);
+      return { ok: true };
+    };
+    await readDiffImpact("D:/repo", { depth: 4, exec });
+    await readDiffImpact("D:/repo", { depth: 99, exec });
+    await readDeadCode("D:/repo", { exec });
+    assert.deepEqual(calls, [
+      ["code-impact", "--diff", "--depth", "4", "--root", "D:/repo"],
+      ["code-impact", "--diff", "--depth", "5", "--root", "D:/repo"],
+      ["code-dead", "--root", "D:/repo"],
+    ]);
   });
 });

@@ -47,8 +47,15 @@ pub(crate) fn allowed(args: &[String]) -> bool {
         ["code-map", "--root", root] => local_path(root),
         // Parser graph of one project (no `--deep`, so no project code runs). The engine refuses a missing folder.
         ["code-index", root] => plain(root),
+        // On-demand working-tree diff impact radius (#652), bounded traversal depth 1..=5.
+        ["code-impact", "--diff", "--root", root] => local_path(root),
+        ["code-impact", "--diff", "--depth", d, "--root", root] => {
+            d.parse::<u8>().is_ok_and(|d| (1..=5).contains(&d)) && local_path(root)
+        }
         // The impact radius before a change: a read, like `code`.
         ["code-impact", name, "--root", root] => !name.starts_with('-') && local_path(root),
+        // On-demand dead-code candidates and unreferenced programs (#652).
+        ["code-dead", "--root", root] => local_path(root),
         // The query follows `--`, so text starting with a dash is never read as an option.
         ["find", "--", q] => !q.trim().is_empty() && q.chars().count() <= 500,
         // One model by its catalogue name; the engine refuses names it does not know.
@@ -460,6 +467,26 @@ mod tests {
                 && ok("config set memory.lean_prose ultra")
                 && !ok("config set memory.lean_prose turbo")
                 && !ok("config set memory.lean_prose ")
+        );
+        assert!(
+            ok("code-impact --diff --root .")
+                && ok("code-impact --diff --depth 1 --root D:/p")
+                && ok("code-impact --diff --depth 5 --root D:/p")
+                && !ok("code-impact --diff")
+                && !ok("code-impact --diff main --root .")
+                && !ok("code-impact --diff --depth 0 --root .")
+                && !ok("code-impact --diff --depth 6 --root .")
+                && !ok("code-impact --diff --depth -1 --root .")
+                && !ok("code-impact --diff --depth abc --root .")
+                && !ok("code-impact --diff --depth 2 --root . --extra")
+                && !ok("code-impact --diff --root --bad")
+                && !ok("code-impact --diff --root https://example.com/repo")
+                && ok("code-dead --root .")
+                && ok("code-dead --root D:/p")
+                && !ok("code-dead")
+                && !ok("code-dead --root . --extra")
+                && !ok("code-dead --root --bad")
+                && !ok("code-dead --root https://example.com/repo")
         );
     }
 }

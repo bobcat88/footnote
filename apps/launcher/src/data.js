@@ -441,6 +441,27 @@ export function invalidateCache(domains) {
   defaultClient.invalidate(domains);
 }
 
+export const DIFF_IMPACT_DEPTH_MIN = 1;
+export const DIFF_IMPACT_DEPTH_MAX = 5;
+export const DEFAULT_DIFF_IMPACT_DEPTH = 3;
+
+/** Clamp diff-impact traversal depth to the allowlisted `1..=5` range. */
+export function clampDiffImpactDepth(depth) {
+  const n = Number(depth);
+  if (!Number.isFinite(n)) return DEFAULT_DIFF_IMPACT_DEPTH;
+  return Math.min(DIFF_IMPACT_DEPTH_MAX, Math.max(DIFF_IMPACT_DEPTH_MIN, Math.trunc(n)));
+}
+
+/** Run `code-impact --diff` on demand for working-tree changes against HEAD. */
+export function readDiffImpact(root, { depth = DEFAULT_DIFF_IMPACT_DEPTH, exec = footnote } = {}) {
+  return exec("code-impact", "--diff", "--depth", String(clampDiffImpactDepth(depth)), "--root", root);
+}
+
+/** Run `code-dead` on demand for unreachable-label and unreferenced-program candidates. */
+export function readDeadCode(root, { exec = footnote } = {}) {
+  return exec("code-dead", "--root", root);
+}
+
 /** Run an async poller on `ms` cadence while visible, pausing on `document.hidden` with an in-flight guard. */
 export function pollVisible(
   fn,

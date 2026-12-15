@@ -1,5 +1,5 @@
-import { Suspense, lazy, useState } from "react";
-import { compactNum, num } from "./data.js";
+import { Suspense, lazy, useEffect, useRef, useState } from "react";
+import { compactNum, DEFAULT_DIFF_IMPACT_DEPTH, footnote, num, readDeadCode, readDiffImpact } from "./data.js";
 import { Failed, Select, Tabs, Tip, useRead } from "./ui.jsx";
 import { Boxes, ChevronLeft, ChevronRight, FileCode2, FolderGit2, GitFork, Waypoints } from "lucide-react";
 
@@ -8,7 +8,7 @@ const CodeMap = lazy(() => import("./CodeMap.jsx"));
 // Code, by zoom level (DESIGN.md section 11): the architecture map of a project and its blocks' files (CodeMap.jsx), then
 // one symbol's callers and callees.
 // Never the whole graph at once.
-export default function Code({ projects, view, go }) {
+export default function Code({ projects, view, go, exec = footnote }) {
   const graphs = (projects?.projects ?? []).filter((p) => p.code_graph && p.exists);
   const [root, setRoot] = useState(null);
   // With several graphs the screen opens on all of them; one graph opens straight on its map.
@@ -36,12 +36,28 @@ export default function Code({ projects, view, go }) {
         ) : (
           <b>{project.name}</b>
         )}
-        <Tabs value={view || "map"} options={[["map", "Architecture"], ["io", "Inputs & Outputs"], ["layers", "Layers"], ["symbol", "Symbol"]]} onChange={go} label="Code view" />
+        <Tabs
+          value={view || "map"}
+          options={[
+            ["map", "Architecture"],
+            ["io", "Inputs & Outputs"],
+            ["layers", "Layers"],
+            ["symbol", "Symbol"],
+            ["impact", "Current changes"],
+            ["dead", "Unused candidates"],
+          ]}
+          onChange={go}
+          label="Code view"
+        />
       </div>
       {view === "symbol" ? (
         <Symbol root={project.path} key={project.path} />
       ) : view === "layers" ? (
         <Layers root={project.path} key={project.path} />
+      ) : view === "impact" ? (
+        <DiffImpact root={project.path} exec={exec} key={project.path} />
+      ) : view === "dead" ? (
+        <DeadCandidates root={project.path} exec={exec} key={project.path} />
       ) : (
         <Suspense fallback={<span className="skel big" />}>
           <CodeMap
@@ -343,5 +359,330 @@ function Ego({ s }) {
         <figcaption className="dimmed">Showing the first {show} on each side; the full lists are on the right.</figcaption>
       )}
     </figure>
+  );
+}
+
+const DEPTH_OPTIONS = [1, 2, 3, 4, 5].map((d) => ({
+  value: d,
+  label: `${d} ${d === 1 ? "hop" : "hops"}`,
+}));
+
+function useOnDemandRun() {
+  const [state, setState] = useState({});
+  const reqId = useRef(0);
+  useEffect(() => () => { reqId.current += 1; }, []);
+  const start = (fn) => {
+    const id = ++reqId.current;
+    setState({ loading: true });
+    Promise.resolve()
+      .then(fn)
+      .then(
+        (data) => { if (reqId.current === id) setState({ data }); },
+        (error) => { if (reqId.current === id) setState({ error: String(error) }); },
+      );
+  };
+  return [state, start];
+}
+
+function StaleGraphNotice({ data }) {
+  const staleFiles = data?.stale ?? [];
+  const reparsedNote = data?.graph?.reparsed_note;
+  const reparsedCount = data?.graph?.reparsed ?? 0;
+  if (!staleFiles.length && !reparsedNote && !reparsedCount) return null;
+  return (
+    <>
+      {staleFiles.length > 0 && (
+        <p className="warn" role="status">
+          Changed since indexing: {staleFiles.join(", ")}. Run <code>footnote code-index</code>.
+        </p>
+      )}
+      {reparsedNote ? (
+        <p className="warn" role="status">{reparsedNote}</p>
+      ) : reparsedCount > 0 ? (
+        <p className="warn" role="status">
+          {num(reparsedCount)} file(s) were re-parsed after edits. Run <code>footnote code-index</code> to refresh the graph.
+        </p>
+      ) : null}
+    </>
+  );
+}
+
+/** On-demand working-tree diff impact (`code-impact --diff`) without typing a symbol name (#652). */
+function DiffImpact({ root, exec }) {
+  const [depth, setDepth] = useState(DEFAULT_DIFF_IMPACT_DEPTH);
+  const [state, start] = useOnDemandRun();
+  const run = () => start(() => readDiffImpact(root, { depth, exec }));
+  const data = state.data;
+  const changedFiles = data?.changed_files ?? [];
+  const changedSymbols = data?.changed_symbols ?? [];
+  const callers = data?.callers ?? [];
+  const tests = data?.tests ?? [];
+  const files = data?.files ?? [];
+  const blocks = data?.blocks ?? [];
+  const untracked = data?.untracked_files ?? [];
+  const counts = data?.counts ?? {};
+  const totalCallers = counts.callers ?? callers.length;
+  const totalTests = counts.tests ?? tests.length;
+  const truncated = totalCallers > callers.length || totalTests > tests.length;
+  const isEmptyDiff =
+    data &&
+    changedFiles.length === 0 &&
+    changedSymbols.length === 0 &&
+    files.length === 0 &&
+    callers.length === 0 &&
+    tests.length === 0 &&
+    untracked.length === 0;
+
+  return (
+    <div className="map">
+      <div className="bar wrap">
+        <Select value={depth} options={DEPTH_OPTIONS} onChange={setDepth} label="Traversal depth" />
+        <button type="button" className="btn primary" disabled={state.loading} onClick={run}>
+          {state.loading ? "Analyzing…" : data ? "Refresh diff impact" : "Analyze current changes"}
+        </button>
+        {data && (
+          <span className="dimmed">
+            Traversal limit: {num(data.depth ?? depth)} {Number(data.depth ?? depth) === 1 ? "hop" : "hops"}
+            {data.origin ? ` · ${data.origin} graph` : ""}
+          </span>
+        )}
+      </div>
+
+      {state.error ? (
+        <Failed error={state.error} />
+      ) : state.loading ? (
+        <span className="skel" role="status" aria-label="Analyzing current changes" />
+      ) : !data ? (
+        <p className="dimmed">
+          Inspects pending working-tree <code>git diff</code> changes against <code>HEAD</code> without typing a symbol
+          name. Runs only when you ask.
+        </p>
+      ) : (
+        <>
+          <StaleGraphNotice data={data} />
+          {truncated && (
+            <p className="warn" role="status">
+              Truncated to engine limit: showing {num(callers.length)} of {num(totalCallers)} callers and{" "}
+              {num(tests.length)} of {num(totalTests)} tests.
+            </p>
+          )}
+          {isEmptyDiff ? (
+            <p className="empty">No pending working-tree changes against <code>HEAD</code>.</p>
+          ) : (
+            <div className="split">
+              <div className="map">
+                <section aria-label="Changed symbols">
+                  <h3 className="section">Changed symbols · {num(changedSymbols.length)}</h3>
+                  {changedSymbols.length === 0 ? (
+                    <p className="dimmed">No indexed symbols inside the changed hunks.</p>
+                  ) : (
+                    <ul className="plain">
+                      {changedSymbols.map((s) => (
+                        <li key={`${s.path}:${s.name}:${s.lines?.[0] ?? 0}`} className="place">
+                          <span className="mono">{s.name}</span>
+                          <span className="mono dimmed">
+                            {s.kind} · {s.path}
+                            {s.lines?.length >= 2 ? `:${s.lines[0]}–${s.lines[1]}` : ""}
+                          </span>
+                        </li>
+                      ))}
+                    </ul>
+                  )}
+                </section>
+
+                <section aria-label="Impacted callers">
+                  <h3 className="section">Impacted callers · {num(totalCallers)}</h3>
+                  {callers.length === 0 ? (
+                    <p className="dimmed">No external callers reached within {num(data.depth ?? depth)} hops.</p>
+                  ) : (
+                    <ul className="plain impact">
+                      {callers.map((c) => (
+                        <li key={`${c.path}:${c.name}:${c.line}:${c.level}`}>
+                          <span>
+                            <span className="lvl">L{c.level}</span>{" "}
+                            <span className="mono">{c.name}</span>
+                          </span>
+                          <span className="mono dimmed">{c.path}:{c.line}</span>
+                        </li>
+                      ))}
+                    </ul>
+                  )}
+                </section>
+
+                <section aria-label="Impacted tests">
+                  <h3 className="section">Impacted tests · {num(totalTests)}</h3>
+                  {tests.length === 0 ? (
+                    <p className="dimmed">No tests reached within {num(data.depth ?? depth)} hops.</p>
+                  ) : (
+                    <ul className="plain impact">
+                      {tests.map((t) => (
+                        <li key={`${t.path}:${t.name}:${t.line}:${t.level}`}>
+                          <span>
+                            <span className="lvl">L{t.level}</span>{" "}
+                            <span className="mono">{t.name}</span>
+                          </span>
+                          <span className="mono dimmed">{t.path}:{t.line}</span>
+                        </li>
+                      ))}
+                    </ul>
+                  )}
+                </section>
+              </div>
+
+              <aside className="panel">
+                <h2 className="title">Impact summary</h2>
+                <p className="dimmed">
+                  {num(counts.changed_files ?? changedFiles.length)} changed · {num(counts.files ?? files.length)} impacted files ·{" "}
+                  {num(totalCallers)} callers · {num(totalTests)} tests
+                </p>
+                <h3 className="section">Impacted files · {num(files.length)}</h3>
+                {files.length === 0 ? (
+                  <p className="dimmed">None.</p>
+                ) : (
+                  <ul className="plain">
+                    {files.map((f) => (
+                      <li key={f}><span className="mono">{f}</span></li>
+                    ))}
+                  </ul>
+                )}
+                {changedFiles.length > 0 && (
+                  <>
+                    <h3 className="section">Changed files · {num(changedFiles.length)}</h3>
+                    <ul className="plain">
+                      {changedFiles.map((f) => (
+                        <li key={f.path ?? f}><span className="mono">{f.path ?? f}</span></li>
+                      ))}
+                    </ul>
+                  </>
+                )}
+                {blocks.length > 0 && (
+                  <>
+                    <h3 className="section">Impacted blocks · {num(blocks.length)}</h3>
+                    <ul className="plain">
+                      {blocks.map((b) => (
+                        <li key={b}><span className="mono">{b}</span></li>
+                      ))}
+                    </ul>
+                  </>
+                )}
+                {untracked.length > 0 && (
+                  <>
+                    <h3 className="section">Untracked files · {num(untracked.length)}</h3>
+                    <ul className="plain">
+                      {untracked.map((u) => (
+                        <li key={u}><span className="mono">{u}</span></li>
+                      ))}
+                    </ul>
+                  </>
+                )}
+              </aside>
+            </div>
+          )}
+        </>
+      )}
+    </div>
+  );
+}
+
+/** On-demand dead-code candidates and unreferenced-program hypotheses (`code-dead`, #652). */
+function DeadCandidates({ root, exec }) {
+  const [state, start] = useOnDemandRun();
+  const run = () => start(() => readDeadCode(root, { exec }));
+  const data = state.data;
+  const programs = data?.programs ?? [];
+  const unreferenced = data?.unreferenced_programs ?? [];
+  const totalPrograms = data?.total_programs ?? programs.length;
+  const totalLabels = data?.total_labels ?? 0;
+  const totalDead = data?.total_dead_candidates ?? 0;
+  const programsWithDead = programs.filter((p) => (p.dead_candidates?.length ?? 0) > 0);
+  const isEmpty = data && totalPrograms === 0 && programs.length === 0 && unreferenced.length === 0;
+
+  return (
+    <div className="map">
+      <div className="bar wrap">
+        <button type="button" className="btn primary" disabled={state.loading} onClick={run}>
+          {state.loading ? "Scanning…" : data ? "Rescan unused candidates" : "Scan unused candidates"}
+        </button>
+        {data && (
+          <span className="dimmed">
+            {num(totalPrograms)} programs · {num(totalLabels)} labels · {num(totalDead)} unreachable label candidates ·{" "}
+            {num(unreferenced.length)} unreferenced in these sources
+          </span>
+        )}
+      </div>
+
+      {state.error ? (
+        <Failed error={state.error} />
+      ) : state.loading ? (
+        <span className="skel" role="status" aria-label="Scanning unused candidates" />
+      ) : !data ? (
+        <p className="dimmed">
+          Scans indexed programs for unreachable labels and programs with no callers in these sources. Results are
+          static-analysis hypotheses, not guaranteed dead code. Runs only when you ask.
+        </p>
+      ) : (
+        <>
+          <StaleGraphNotice data={data} />
+          <p className="dimmed">
+            Programs marked <b>unreferenced in these sources</b> have no callers in the indexed files. This is a
+            static-analysis hypothesis, not guaranteed dead code—external JCL, CICS tables, or dynamic callers may
+            still invoke them.
+          </p>
+          {isEmpty ? (
+            <p className="empty">No indexed COBOL programs found in this project.</p>
+          ) : (
+            <div className="split">
+              <div className="map">
+                <section aria-label="Unreachable label candidates">
+                  <h3 className="section">Unreachable label candidates · {num(totalDead)}</h3>
+                  {programsWithDead.length === 0 ? (
+                    <p className="dimmed">No unreachable paragraphs or sections found in the indexed programs.</p>
+                  ) : (
+                    programsWithDead.map((p) => (
+                      <div key={`${p.program}:${p.path}:${p.line}`} className="panel">
+                        <div className="bar wrap">
+                          <b className="mono">{p.program}</b>
+                          <span className="mono dimmed">{p.path}:{p.line}</span>
+                          <span className="dimmed">
+                            {p.status_label || (p.callers_count === 0 ? "unreferenced in these sources" : "referenced")}
+                          </span>
+                        </div>
+                        <ul className="plain">
+                          {p.dead_candidates.map((d) => (
+                            <li key={`${d.name}:${d.line}`}>
+                              <span className="mono">{d.name}</span>
+                              <span className="mono dimmed">
+                                {d.is_section ? "section" : "paragraph"} · {d.line}–{d.end_line}
+                              </span>
+                            </li>
+                          ))}
+                        </ul>
+                      </div>
+                    ))
+                  )}
+                </section>
+              </div>
+
+              <aside className="panel">
+                <h2 className="title">Unreferenced in these sources</h2>
+                <p className="dimmed">Hypotheses only (zero callers found in indexed workspace).</p>
+                {unreferenced.length === 0 ? (
+                  <p className="dimmed">None.</p>
+                ) : (
+                  <ul className="plain">
+                    {unreferenced.map((name) => (
+                      <li key={name}>
+                        <span className="mono">{name}</span>
+                        <span className="dimmed">unreferenced in these sources</span>
+                      </li>
+                    ))}
+                  </ul>
+                )}
+              </aside>
+            </div>
+          )}
+        </>
+      )}
+    </div>
   );
 }
