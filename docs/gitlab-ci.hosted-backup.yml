@@ -1,0 +1,1006 @@
+# Footnote's pipeline on GitLab (ADR 0013). CI here is for releases and packaging; the test gate stays local (ADR 0002:
+# scripts/check.sh, run by .githooks/pre-push). The only check on merge requests is the cheap commit-message and version rule.
+#
+# Pipelines run for:
+# - a protected release tag vX.Y.Z: plan, build (Linux, Windows), the Windows installer and its Vulkan module, dist's global
+#   artifacts (installers, checksums), then the user wiki check (wiki:verify, before the release), publish (generic package +
+#   GitLab release), the install smoke test and the Docker image (registry.gitlab.com/johanproust/footnote). Protect the
+#   pattern `v*` in Settings > Repository > Protected tags: an unprotected tag starts no pipeline at all.
+# - merge requests: the commit rule; the installer build and the Docker smoke suite as manual jobs when their files change.
+# - "Run pipeline" by hand (web): the install smoke test against the latest release; installer and Docker as manual jobs.
+# - schedules (CI/CD > Schedules, weekly): the dependency report that replaces Dependabot, and the Linux install smoke test.
+#
+# Release contract (shared with the release mirror of #304): every file of tag vX.Y.Z goes to the generic package
+# `footnote/X.Y.Z`; the release has one asset link per file (name = file name, direct_asset_path = /<file>), so
+# https://gitlab.com/johanproust/footnote/-/releases/permalink/latest/downloads/<file> works and the updater finds them.
+# Installs up to v0.14.0 read GitHub instead: the github:release job below copies each release there (#359). If it fails,
+# scripts/github_bridge_release.py publishes it by hand with the same file names and verifies it (docs/VERSIONING.md, #305).
+#
+# Hardening: every downloaded tool is pinned by version and SHA-256, every image by version and digest. GitLab variables reach
+# the shell as environment variables (never pasted into the script text), and the only values from a person (tag, MR title)
+# are quoted; the workflow rules only admit tags matching vX.Y.Z. Jobs use CI_JOB_TOKEN and CI_REGISTRY_PASSWORD, scoped to
+# this project and this job. CI holds no token for the wiki: the maintainer publishes it with their own SSH key
+# (scripts/publish_wiki.sh, #354), and wiki:verify reads it anonymously. One long-lived token remains, because the job token
+# cannot push to GitHub: GITHUB_RELEASE_TOKEN, a fine-grained GitHub token for bobcat88/footnote only, as a masked and
+# protected CI/CD variable with the environment scope `github`, so only the github:release job of a protected release tag
+# sees it, not the jobs that run third-party build code (#359). Keep the CI/CD job token allowlist empty.
+#
+# Runners: GitLab.com hosted. Linux: saas-linux-small-amd64 (cost factor 1). Windows: saas-windows-medium-amd64 (Windows
+# Server 2022, Windows PowerShell 5.1, VS Build Tools, CMake; no Rust, LLVM or a recent Node, so the jobs install them, pinned).
+# To build on your own runner instead, set LINUX_RUNNER / WINDOWS_RUNNER as CI/CD variables to that runner's tag.
+
+workflow:
+  rules:
+    - if: $CI_COMMIT_TAG =~ /^v[0-9]+\.[0-9]+\.[0-9]+$/ && $CI_COMMIT_REF_PROTECTED == "true"
+    - if: $CI_PIPELINE_SOURCE == "merge_request_event"
+    - if: $CI_PIPELINE_SOURCE == "web"
+    - if: $CI_PIPELINE_SOURCE == "schedule"
+
+stages:
+  - plan
+  - build
+  - package
+  - publish
+  - verify
+
+variables:
+  LINUX_RUNNER: saas-linux-small-amd64
+  WINDOWS_RUNNER: saas-windows-medium-amd64
+  CARGO_TERM_COLOR: always
+  # Images, pinned by version and digest.
+  UBUNTU_IMAGE: ubuntu:noble-20261110.1@sha256:562111b88caa79c71391c0c4d3c2114a7d5c35915c20561fd893cb1e07929e6b
+  DEBIAN_IMAGE: debian:13.8@sha256:3cda3ca472ce45507a5109c6a3907093e24d9ae67d55954c9a07a45665dafba2
+  RUST_IMAGE: rust:1.100.0-slim-trixie@sha256:24516ae4487ab804e3db145c93f7240e58e225587ab9b7c62ea31a218727bf67
+  ALPINE_IMAGE: alpine:3.24.4@sha256:f59abe656b692d901e184be3445e084786602108599d2a51d229c0f5a48c71bf
+  DOCKER_IMAGE: docker:29.10.0-cli@sha256:34507eb5069d8be82c95dd3b6987d4250fd5fee49b82e2509b7d7a7030740d6d
+  DIND_IMAGE: docker:29.10.0-dind@sha256:4bbc7223f81db790097c6dea42fb93e05b8fead4f0431fbe6ccaba6e8473201c
+  # Tools, pinned by version and SHA-256 (rustup verifies the toolchain it installs against Rust's signed channel manifest).
+  RUST_VERSION: "1.100.0"
+  RUSTUP_INIT_LINUX_URL: https://static.rust-lang.org/rustup/archive/1.29.3/x86_64-unknown-linux-gnu/rustup-init
+  RUSTUP_INIT_LINUX_SHA256: b1c8cb14e30889e7e2999e6b69e62d9e9b9ffc0f4df8180564d306d9680e6c55
+  RUSTUP_INIT_WINDOWS_URL: https://static.rust-lang.org/rustup/archive/1.29.3/x86_64-pc-windows-msvc/rustup-init.exe
+  RUSTUP_INIT_WINDOWS_SHA256: 38027d51d69a5d05493627a0634dbea52d6cd793c8f072d2373d3f4163eec7db
+  # dist-workspace.toml names the same version.
+  DIST_LINUX_URL: https://github.com/axodotdev/cargo-dist/releases/download/v0.34.0/cargo-dist-x86_64-unknown-linux-gnu.tar.xz
+  DIST_LINUX_SHA256: 7fee44ff3ff71ed0064b32d4ec62fee6b58bd37c5887b12a86aedddc5af0c7b5
+  DIST_WINDOWS_URL: https://github.com/axodotdev/cargo-dist/releases/download/v0.34.0/cargo-dist-x86_64-pc-windows-msvc.zip
+  DIST_WINDOWS_SHA256: 7bb53fbc998321f77a3bbb044084a52747c8ed041cf6d6a604802aa57b9c80c6
+  # libclang for llama.cpp's bindings (bindgen); the hosted Windows image has no LLVM.
+  LLVM_WINDOWS_URL: https://github.com/llvm/llvm-project/releases/download/llvmorg-23.1.5/LLVM-23.1.5-win64.msi
+  LLVM_WINDOWS_SHA256: 288ab326377157a9e02e6fb9724914cc2b55963882d493a405f31dc66e837c12
+  # The launcher's Vite 8 needs Node 20.19+ or 22.12+; the hosted Windows image has Node 21.
+  NODE_WINDOWS_URL: https://nodejs.org/dist/v24.22.3/node-v24.22.3-win-x64.zip
+  NODE_WINDOWS_SHA256: e612af99f626ab415ea225af6bce5c971feb448cb5cae250bb1c3fa50c5f7d9f
+  INNO_URL: https://github.com/jrsoftware/issrc/releases/download/is-6_7_3/innosetup-6.7.3.exe
+  INNO_SHA256: 9c73c3bae7ed48d44112a0f48e66742c00090bdb5bef71d9d3c056c66e97b732
+  # Vulkan SDK 1.4.363.1; hash from sdk.lunarg.com/sdk/sha/1.4.363.1/windows/vulkansdk-windows-X64-1.4.363.1.exe.json
+  VULKAN_SDK_URL: https://sdk.lunarg.com/sdk/download/1.4.363.1/windows/vulkansdk-windows-X64-1.4.363.1.exe
+  VULKAN_SDK_SHA256: c02932bd9a968b22d404536108adaacac908c081cd6b0113f5bfefc523dd0a6a
+  # LunarG publishes no hash for this file; taken on 2026-11-24.
+  VULKAN_RT_URL: https://sdk.lunarg.com/sdk/download/1.4.363.0/windows/vulkan-runtime-components.zip
+  VULKAN_RT_SHA256: a25a927aa8b9f0371048f1861cf88ac3b9bc9b1fb332c42d897c8ab32695769a
+  # Ninja avoids MSBuild's .tlog FileTracker / MAX_PATH crash (MSB6003) and shader-generator race inside llama.cpp's nested vulkan-shaders-gen build.
+  NINJA_WINDOWS_URL: https://github.com/ninja-build/ninja/releases/download/v1.13.2/ninja-win.zip
+  NINJA_WINDOWS_SHA256: 07fc8261b42b20e71d1720b39068c2e14ffcee6396b76fb7a795fb460b78dc65
+
+default:
+  interruptible: false
+  retry:
+    max: 1
+    when: [runner_system_failure, scheduler_failure, api_failure]
+
+# --- Templates -------------------------------------------------------------------------------------------------------------
+
+.release-only:
+  rules:
+    - if: $CI_COMMIT_TAG
+
+# Rust and dist in a Linux container. ubuntu:24.04 for the shipped Linux binary (glibc 2.39 floor, GCC 13 for ONNX Runtime).
+.linux-rust:
+  image: $UBUNTU_IMAGE
+  tags: [$LINUX_RUNNER]
+  before_script:
+    - |
+      export DEBIAN_FRONTEND=noninteractive
+      apt-get update -qq
+      apt-get install -y -qq --no-install-recommends build-essential cmake clang libclang-dev pkg-config libssl-dev \
+        ca-certificates curl git xz-utils python3 > /dev/null
+      curl --proto '=https' --tlsv1.2 -sSfL -o /tmp/rustup-init "$RUSTUP_INIT_LINUX_URL"
+      echo "$RUSTUP_INIT_LINUX_SHA256  /tmp/rustup-init" | sha256sum -c -
+      chmod +x /tmp/rustup-init
+      /tmp/rustup-init -y --no-modify-path --profile minimal --default-toolchain "$RUST_VERSION"
+      curl --proto '=https' --tlsv1.2 -sSfL -o /tmp/dist.tar.xz "$DIST_LINUX_URL"
+      echo "$DIST_LINUX_SHA256  /tmp/dist.tar.xz" | sha256sum -c -
+      tar -xJf /tmp/dist.tar.xz -C /tmp
+      install -m 0755 /tmp/cargo-dist-x86_64-unknown-linux-gnu/dist /usr/local/bin/dist
+    - export PATH="$HOME/.cargo/bin:$PATH"
+    - git config --global --add safe.directory "$CI_PROJECT_DIR"
+
+# Windows: Windows PowerShell 5.1 on the hosted runner, so no pwsh-only syntax. A short target folder keeps llama.cpp's
+# MSBuild paths under 260 characters (CONTRIBUTING.md).
+.windows:
+  tags: [$WINDOWS_RUNNER]
+  variables:
+    CARGO_TARGET_DIR: 'C:\t'
+  before_script:
+    - |
+      $ErrorActionPreference = 'Stop'
+      $ProgressPreference = 'SilentlyContinue'
+      [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
+      function Save-Pinned([string] $Url, [string] $Sha256, [string] $OutFile) {
+        Invoke-WebRequest -UseBasicParsing -Uri $Url -OutFile $OutFile
+        $hash = (Get-FileHash $OutFile -Algorithm SHA256).Hash.ToLower()
+        if ($hash -ne $Sha256) { throw "SHA-256 mismatch for ${Url}: $hash" }
+      }
+    - |
+      Save-Pinned $env:RUSTUP_INIT_WINDOWS_URL $env:RUSTUP_INIT_WINDOWS_SHA256 "$env:TEMP\rustup-init.exe"
+      & "$env:TEMP\rustup-init.exe" -y --no-modify-path --profile minimal --default-toolchain $env:RUST_VERSION
+      if ($LASTEXITCODE) { exit $LASTEXITCODE }
+      $env:PATH = "$env:USERPROFILE\.cargo\bin;$env:PATH"
+      rustc --version
+    - |
+      Save-Pinned $env:LLVM_WINDOWS_URL $env:LLVM_WINDOWS_SHA256 "$env:TEMP\llvm.msi"
+      $p = Start-Process msiexec.exe -ArgumentList '/i', "`"$env:TEMP\llvm.msi`"", '/qn', '/norestart' -Wait -PassThru
+      if ($p.ExitCode) { throw "LLVM install: exit $($p.ExitCode)" }
+      $env:LIBCLANG_PATH = "$env:ProgramFiles\LLVM\bin"
+      if (-not (Test-Path "$env:LIBCLANG_PATH\libclang.dll")) { throw "no libclang.dll in $env:LIBCLANG_PATH" }
+
+# --- Merge requests: the one cheap check ------------------------------------------------------------------------------------
+
+mr:commits:
+  stage: plan
+  image: $ALPINE_IMAGE
+  tags: [$LINUX_RUNNER]
+  interruptible: true
+  timeout: 10m
+  variables:
+    GIT_DEPTH: "0"
+  rules:
+    - if: $CI_PIPELINE_SOURCE == "merge_request_event"
+  script:
+    - apk add --no-cache python3 git > /dev/null
+    - git config --global --add safe.directory "$CI_PROJECT_DIR"
+    # Conventional Commits (scripts/check-commits.py): commit subjects at most 72 characters, the MR title at most 60.
+    - python3 scripts/check-commits.py "$CI_MERGE_REQUEST_DIFF_BASE_SHA" "$CI_COMMIT_SHA"
+    # The title is read live: a retried job would otherwise judge the title the pipeline started with.
+    - python3 scripts/check-commits.py --mr-title
+    # docs/VERSIONING.md: every manifest carries the same version.
+    - python3 scripts/next-version.py --check
+
+# The github:release job's order (#362) is tested offline against a fake GitHub. check.sh runs it locally, but only where jq
+# exists; here jq is installed and FOOTNOTE_REQUIRE_JQ makes a missing tool a failure, never a silent skip.
+test:release-job:
+  stage: plan
+  image: $ALPINE_IMAGE
+  tags: [$LINUX_RUNNER]
+  interruptible: true
+  timeout: 10m
+  variables:
+    FOOTNOTE_REQUIRE_JQ: "1"
+  rules:
+    - if: $CI_PIPELINE_SOURCE == "merge_request_event"
+      changes:
+        - .gitlab-ci.yml
+        - scripts/test_github_release_job.py
+  script:
+    - apk add --no-cache python3 jq > /dev/null
+    - python3 scripts/test_github_release_job.py
+
+# --- Release: plan ---------------------------------------------------------------------------------------------------------
+
+# Cheap gate before the long builds: the tag matches the manifests and CHANGELOG.md, and dist knows where the files will live.
+plan:
+  stage: plan
+  extends: .release-only
+  image: $RUST_IMAGE
+  tags: [$LINUX_RUNNER]
+  timeout: 20m
+  script:
+    - apt-get update -qq && apt-get install -y -qq --no-install-recommends curl xz-utils git python3 > /dev/null
+    - curl --proto '=https' --tlsv1.2 -sSfL -o /tmp/dist.tar.xz "$DIST_LINUX_URL"
+    - echo "$DIST_LINUX_SHA256  /tmp/dist.tar.xz" | sha256sum -c -
+    - tar -xJf /tmp/dist.tar.xz -C /tmp && install -m 0755 /tmp/cargo-dist-x86_64-unknown-linux-gnu/dist /usr/local/bin/dist
+    - git config --global --add safe.directory "$CI_PROJECT_DIR"
+    - python3 scripts/next-version.py --check
+    # No release without its wiki pages: every page written (scripts/check_wiki.py --release). wiki:verify then checks the wiki.
+    - python3 scripts/check_wiki.py --release
+    - python3 scripts/dist_gitlab_hosting.py "$CI_COMMIT_TAG"
+    - dist plan --tag="$CI_COMMIT_TAG" --output-format=json > plan-dist-manifest.json
+    - echo "dist plan ran for $CI_COMMIT_TAG"
+  artifacts:
+    expire_in: 1 week
+    paths:
+      - target/distrib/gitlab-hosting-dist-manifest.json
+      - plan-dist-manifest.json
+
+# --- Release: build --------------------------------------------------------------------------------------------------------
+
+build:linux:
+  stage: build
+  extends: [.linux-rust, .release-only]
+  needs: [plan]
+  timeout: 2h
+  script:
+    - dist build --tag="$CI_COMMIT_TAG" --print=linkage --output-format=json --artifacts=local --target=x86_64-unknown-linux-gnu > dist-manifest.json
+    - cp dist-manifest.json target/distrib/x86_64-unknown-linux-gnu-dist-manifest.json
+    - ls -l target/distrib
+  artifacts:
+    expire_in: 1 week
+    paths:
+      - target/distrib/
+
+build:windows:
+  stage: build
+  extends: [.windows, .release-only]
+  needs: [plan]
+  timeout: 2h
+  script:
+    - |
+      Save-Pinned $env:DIST_WINDOWS_URL $env:DIST_WINDOWS_SHA256 "$env:TEMP\dist.zip"
+      Expand-Archive "$env:TEMP\dist.zip" "$env:TEMP\dist"
+      $env:PATH = "$env:TEMP\dist;$env:PATH"
+    - |
+      # dist writes into $CARGO_TARGET_DIR\distrib; it reads the hosting manifest from there too.
+      New-Item -ItemType Directory -Force "$env:CARGO_TARGET_DIR\distrib" | Out-Null
+      Copy-Item target\distrib\gitlab-hosting-dist-manifest.json "$env:CARGO_TARGET_DIR\distrib\"
+      # cmd's redirection keeps dist's UTF-8 JSON byte for byte (Windows PowerShell would re-encode it as UTF-16).
+      cmd /c "dist build --tag=%CI_COMMIT_TAG% --print=linkage --output-format=json --artifacts=local --target=x86_64-pc-windows-msvc > dist-manifest.json"
+      if ($LASTEXITCODE) { exit $LASTEXITCODE }
+      $files = cmd /c "dist print-upload-files-from-manifest --manifest dist-manifest.json"
+      if ($LASTEXITCODE) { exit $LASTEXITCODE }
+      foreach ($f in $files) { if ($f.Trim()) { Copy-Item $f.Trim() target\distrib\ } }
+      Copy-Item dist-manifest.json target\distrib\x86_64-pc-windows-msvc-dist-manifest.json
+      Get-ChildItem target\distrib | ForEach-Object { "$($_.Name) $([math]::Round($_.Length / 1MB, 1)) MB" }
+  artifacts:
+    expire_in: 1 week
+    paths:
+      - target/distrib/
+
+# The Windows installer (#125): engine + tray launcher in one Inno Setup installer, smoke-tested on this fresh machine, and the
+# optional downloads: the GGUF runtime (#458: footnote_gguf.dll, llama.cpp's libraries, one file per CPU module) and
+# ggml-vulkan.dll, the Vulkan module the launcher downloads (#677), both built by crates/gguf-runtime. The engine is built here
+# with `--features gpu-module` (the GGUF loader, no llama.cpp), not taken from dist's archive. On a merge request it is built
+# and kept as a job artifact only.
+installer:windows:
+  stage: build
+  extends: .windows
+  needs:
+    - job: plan
+      optional: true
+      artifacts: false
+  timeout: 3h
+  rules:
+    - if: $CI_COMMIT_TAG
+    - if: $CI_PIPELINE_SOURCE == "merge_request_event"
+      changes:
+        - installer/**/*
+        - crates/search/**/*
+        - crates/gguf-runtime/**/*
+        - Cargo.toml
+        - Cargo.lock
+        - apps/launcher/**/*
+        - .gitlab-ci.yml
+      when: manual
+      allow_failure: true
+    - if: $CI_PIPELINE_SOURCE == "web"
+      when: manual
+      allow_failure: true
+  script:
+    - |
+      if ($env:CI_COMMIT_TAG) {
+        $version = $env:CI_COMMIT_TAG -replace '^v', ''
+      } elseif ($env:CI_MERGE_REQUEST_IID) {
+        $version = "0.0.0-mr$env:CI_MERGE_REQUEST_IID"
+      } else {
+        $version = '0.0.0-dev'
+      }
+      Write-Host "installer version $version"
+    - |
+      Save-Pinned $env:NODE_WINDOWS_URL $env:NODE_WINDOWS_SHA256 "$env:TEMP\node.zip"
+      Expand-Archive "$env:TEMP\node.zip" "$env:TEMP\node"
+      $env:PATH = "$((Get-ChildItem "$env:TEMP\node" -Directory | Select-Object -First 1).FullName);$env:PATH"
+      node --version
+    - |
+      # Vulkan SDK (builds the Vulkan module)
+      Save-Pinned $env:VULKAN_SDK_URL $env:VULKAN_SDK_SHA256 "$env:TEMP\vulkansdk.exe"
+      $root = 'C:\VulkanSDK'
+      Start-Process "$env:TEMP\vulkansdk.exe" -ArgumentList '--root', $root, '--accept-licenses', '--default-answer', '--confirm-command', 'install' -Wait
+      $env:VULKAN_SDK = $root
+      $env:PATH = "$root\Bin;$env:PATH"
+      if (-not (Test-Path "$root\Bin\glslc.exe")) { throw 'Vulkan SDK: no glslc.exe' }
+    - |
+      # Ninja avoids MSBuild's .tlog crash (MSB6003) and shader-generator install race inside llama.cpp's nested
+      # vulkan-shaders-gen build on Windows Server runners.
+      Save-Pinned $env:NINJA_WINDOWS_URL $env:NINJA_WINDOWS_SHA256 "$env:TEMP\ninja.zip"
+      Expand-Archive "$env:TEMP\ninja.zip" "$env:TEMP\ninja"
+      if (-not (Test-Path "$env:TEMP\ninja\ninja.exe")) { throw 'Ninja: no ninja.exe' }
+      $env:PATH = "$env:TEMP\ninja;$env:PATH"
+      ninja --version
+      if ($LASTEXITCODE) { exit $LASTEXITCODE }
+    - |
+      # The optional GGUF runtime and the Vulkan module (#458, #677): crates/gguf-runtime builds llama.cpp, with the Ninja
+      # generator scoped to this build. Up to two tries against transient runner glitches.
+      $env:CMAKE_GENERATOR = 'Ninja'
+      foreach ($try in 1..2) {
+        cargo build --release --locked --manifest-path crates/gguf-runtime/Cargo.toml --features vulkan
+        if (-not $LASTEXITCODE) { break }
+        if ($try -eq 2) { exit $LASTEXITCODE }
+        Write-Host "build attempt $try failed; trying again"
+      }
+      Remove-Item Env:\CMAKE_GENERATOR
+      # llama-cpp-sys-2 leaves its libraries in its build folder: bin\ (llama, ggml, ggml-base) and backends\ (modules). The
+      # runtime does not import llama-common.dll, so it is not shipped.
+      $backends = Get-ChildItem "$env:CARGO_TARGET_DIR\release\build" -Recurse -Directory -Filter backends |
+        Where-Object { Test-Path "$($_.FullName)\ggml-vulkan.dll" } | Select-Object -First 1
+      if (-not $backends) { throw 'no ggml-vulkan.dll in the build' }
+      New-Item -ItemType Directory gguf, gpu | Out-Null
+      Copy-Item "$env:CARGO_TARGET_DIR\release\footnote_gguf.dll" gguf\
+      foreach ($f in 'llama.dll', 'ggml.dll', 'ggml-base.dll') { Copy-Item "$($backends.Parent.FullName)\bin\$f" gguf\ }
+      Copy-Item "$($backends.FullName)\ggml-cpu-*.dll" gguf\
+      Copy-Item "$($backends.FullName)\ggml-vulkan.dll" gpu\
+      # Each runtime file is a release asset of its own, with its SHA-256 (#458): the engine downloads only the CPU module its
+      # processor needs.
+      foreach ($f in Get-ChildItem gguf\*.dll) {
+        $h = (Get-FileHash $f.FullName -Algorithm SHA256).Hash.ToLower()
+        "$h  $($f.Name)" | Set-Content -NoNewline -Encoding ascii "$($f.FullName).sha256"
+      }
+      Get-ChildItem gguf, gpu | ForEach-Object { "$($_.Name) $([math]::Round($_.Length / 1MB, 2)) MB" }
+      $engine = "$env:CARGO_TARGET_DIR\release\footnote.exe"
+      $gguf = (Resolve-Path gguf).Path
+      $gpuModule = (Resolve-Path gpu\ggml-vulkan.dll).Path
+      # The Vulkan module's SHA-256, for the launcher's GPU download (#677) and pinned into the engine (#388): the engine then
+      # refuses any other ggml-vulkan.dll, whatever the release's .sha256 says.
+      $gsha = (Get-FileHash $gpuModule -Algorithm SHA256).Hash.ToLower()
+      if ($gsha -notmatch '^[0-9a-f]{64}$') { throw "unexpected SHA-256 of ggml-vulkan.dll: $gsha" }
+      "$gsha  ggml-vulkan.dll" | Set-Content -NoNewline -Encoding ascii "$gpuModule.sha256"
+      $env:FOOTNOTE_PLUGIN_PINNED_SHA256_GPU_VULKAN = $gsha
+      # The engine (#458): the GGUF loader only, no llama.cpp, so no CMake.
+      cargo build --release --locked --features gpu-module
+      if ($LASTEXITCODE) { exit $LASTEXITCODE }
+      Remove-Item Env:\FOOTNOTE_PLUGIN_PINNED_SHA256_GPU_VULKAN
+      if ((Get-FileHash "$($backends.FullName)\ggml-vulkan.dll" -Algorithm SHA256).Hash.ToLower() -ne $gsha) {
+        throw 'the engine build changed ggml-vulkan.dll'
+      }
+      # The engine must not load llama.cpp at start (#458): no llama, ggml or ggml-base import.
+      $imports = & "$env:ProgramFiles\LLVM\bin\llvm-objdump.exe" -p $engine | Select-String 'DLL Name:'
+      $imports | ForEach-Object { $_.Line.Trim() }
+      if ($imports -match '(?i)llama|ggml') { throw 'footnote.exe imports a llama.cpp library at start' }
+      # The engine must carry the pin: its offer (no --yes, so nothing is fetched) says so, and names its own version.
+      New-Item -ItemType Directory pincheck | Out-Null
+      $env:FOOTNOTE_STATE_DIR = (Resolve-Path pincheck).Path
+      $ErrorActionPreference = 'Continue'
+      $offer = & $engine plugins install gpu-vulkan 2>&1 | Out-String
+      $code = $LASTEXITCODE
+      $ggufOffer = & $engine plugins install gguf-runtime 2>&1 | Out-String
+      $ErrorActionPreference = 'Stop'
+      Remove-Item Env:\FOOTNOTE_STATE_DIR
+      Write-Host $offer
+      Write-Host $ggufOffer
+      if ($code) { exit $code }
+      if ($offer -notmatch 'SHA-256 pinned in this engine') { throw 'the engine was built without the GPU module''s pinned SHA-256' }
+      if ($offer -notmatch '"version":\s*"([^"]+)"') { throw 'the engine''s plugin offer names no version' }
+      $engineVersion = $Matches[1]
+      # The GGUF runtime files this runner's processor gets: the engine's own choice of CPU module.
+      $ggufFiles = @(($ggufOffer | ConvertFrom-Json).plugin.files)
+      if ($ggufFiles.Count -ne 5 -or @($ggufFiles | Where-Object { $_ -like 'ggml-cpu-*.dll' }).Count -ne 1) {
+        throw "the GGUF runtime offer names unexpected files: $($ggufFiles -join ', ')"
+      }
+    - |
+      # Visual C++ runtime for app-local deployment, from the Build Tools' redistributable folder (vswhere needs -products *
+      # to see Build Tools). Fallback, with a warning: the same DLLs from System32, where the runner's VC++ runtime put them.
+      $vs = & "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe" -latest -products * -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath
+      $redist = Get-ChildItem "$vs\VC\Redist\MSVC" -Directory -ErrorAction SilentlyContinue | Where-Object Name -match '^\d' | Sort-Object { [version]$_.Name } | Select-Object -Last 1
+      $crt = $null; $omp = $null
+      if ($redist) {
+        $crt = Get-ChildItem "$($redist.FullName)\x64" -Directory -Filter 'Microsoft.VC14*.CRT' -ErrorAction SilentlyContinue | Select-Object -First 1
+        $omp = Get-ChildItem "$($redist.FullName)\x64" -Directory -Filter 'Microsoft.VC14*.OpenMP' -ErrorAction SilentlyContinue | Select-Object -First 1
+      }
+      New-Item -ItemType Directory runtime | Out-Null
+      foreach ($f in 'vcruntime140.dll', 'vcruntime140_1.dll', 'msvcp140.dll', 'msvcp140_1.dll', 'vcomp140.dll') {
+        $dir = if ($f -eq 'vcomp140.dll') { $omp } else { $crt }
+        if ($dir -and (Test-Path "$($dir.FullName)\$f")) {
+          Copy-Item "$($dir.FullName)\$f" runtime\
+        } else {
+          Write-Warning "$f not in the Build Tools' redistributable folder; taking System32's"
+          Copy-Item "$env:SystemRoot\System32\$f" runtime\
+        }
+      }
+      Get-ChildItem runtime | ForEach-Object { "$($_.Name) $($_.VersionInfo.FileVersion)" }
+      $runtime = (Resolve-Path runtime).Path
+    - |
+      # A clean install has no llama.cpp (#458): the engine alone, with the VC++ runtime, starts and reports its status.
+      New-Item -ItemType Directory probe, probe\state\gpu, probe\clean | Out-Null
+      Copy-Item $engine, "$runtime\*.dll" probe\
+      $env:FOOTNOTE_STATE_DIR = (Resolve-Path probe\clean).Path
+      $ErrorActionPreference = 'Continue'
+      $status = & probe\footnote.exe status 2>&1 | Out-String
+      $code = $LASTEXITCODE
+      $plugins = & probe\footnote.exe plugins list 2>&1 | Out-String
+      $ErrorActionPreference = 'Stop'
+      Remove-Item Env:\FOOTNOTE_STATE_DIR
+      if ($code) { Write-Host $status; throw "footnote status without the GGUF runtime failed with exit code $code" }
+      if (($plugins | ConvertFrom-Json).plugins | Where-Object { $_.id -eq 'gguf-runtime' -and $_.installed }) { throw 'a clean install has the GGUF runtime' }
+      Write-Host 'footnote status runs without llama.cpp; the GGUF runtime is offered, not installed'
+    - |
+      # The engine loads the GGUF runtime and the separate Vulkan module only as verified plugins. This runner has no GPU driver,
+      # so Vulkan cannot start and the engine must say so and stay on the CPU; what it can prove is that the runtime loads and
+      # starts from its plugin folder, and that the Vulkan module itself loads (its ggml-base and vulkan-1 imports resolve) and
+      # exports ggml's backend entry point.
+      # A user's GPU driver installs the Vulkan loader (vulkan-1.dll); this runner has none, so the probe gets LunarG's,
+      # beside the engine only. Never shipped.
+      Save-Pinned $env:VULKAN_RT_URL $env:VULKAN_RT_SHA256 "$env:TEMP\vulkan-rt.zip"
+      Expand-Archive "$env:TEMP\vulkan-rt.zip" "$env:TEMP\vulkan-rt"
+      Copy-Item (Get-ChildItem "$env:TEMP\vulkan-rt" -Recurse -Filter vulkan-1.dll | Where-Object { $_.Directory.Name -eq 'x64' }).FullName probe\
+      # Since #388 the engine loads the module only with its recorded hash and an install receipt that matches this engine
+      # (id, ABI, version, platform, SHA-256), as `footnote plugins install gpu-vulkan --yes` writes them.
+      Copy-Item $gpuModule, "$gpuModule.sha256" probe\state\gpu\
+      New-Item -ItemType Directory probe\state\plugins\gpu-vulkan, probe\state\plugins\gguf-runtime | Out-Null
+      $now = [DateTimeOffset]::UtcNow.ToUnixTimeSeconds()
+      [ordered]@{
+        id = 'gpu-vulkan'; name = 'Vulkan GPU acceleration'; platform = 'windows-x64'; version = $engineVersion
+        abi_version = 1; sha256 = $gsha; size_bytes = (Get-Item $gpuModule).Length; source = 'ci-probe'
+        path = (Resolve-Path probe\state\gpu\ggml-vulkan.dll).Path; installed_at = $now; verified_at = $now
+        signature_key_id = $null; manifest_verified = $false; files = @()
+      } | ConvertTo-Json -Compress | Set-Content -NoNewline -Encoding ascii probe\state\plugins\gpu-vulkan\installed.json
+      # The GGUF runtime (#458) as `footnote plugins install gguf-runtime --yes` places it: the files the engine named, and a
+      # receipt with each one's SHA-256.
+      $rtDir = (Resolve-Path probe\state\plugins\gguf-runtime).Path
+      foreach ($f in $ggufFiles) { Copy-Item "$gguf\$f" $rtDir }
+      $companions = @($ggufFiles | Select-Object -Skip 1 | ForEach-Object {
+        [ordered]@{ name = $_; sha256 = (Get-FileHash "$rtDir\$_" -Algorithm SHA256).Hash.ToLower(); size_bytes = (Get-Item "$rtDir\$_").Length }
+      })
+      [ordered]@{
+        id = 'gguf-runtime'; name = 'GGUF runtime (llama.cpp)'; platform = 'windows-x64'; version = $engineVersion
+        abi_version = 1; sha256 = (Get-FileHash "$rtDir\$($ggufFiles[0])" -Algorithm SHA256).Hash.ToLower()
+        size_bytes = (Get-Item "$rtDir\$($ggufFiles[0])").Length; source = 'ci-probe'; path = "$rtDir\$($ggufFiles[0])"
+        installed_at = $now; verified_at = $now; signature_key_id = $null; manifest_verified = $false; files = $companions
+      } | ConvertTo-Json -Compress -Depth 4 | Set-Content -NoNewline -Encoding ascii "$rtDir\installed.json"
+      $env:FOOTNOTE_STATE_DIR = (Resolve-Path probe\state).Path
+      # The release engine verifies its own module and receipt against the SHA-256 pinned into it, and the runtime's files.
+      $ErrorActionPreference = 'Continue'
+      $verify = & probe\footnote.exe plugins verify 2>&1 | Out-String
+      $code = $LASTEXITCODE
+      $ErrorActionPreference = 'Stop'
+      Write-Host $verify
+      if ($code -or ($verify | ConvertFrom-Json).verified -ne $true) { Remove-Item Env:\FOOTNOTE_STATE_DIR; throw "plugins verify failed (exit code $code)" }
+      # Windows PowerShell turns a native program's redirected stderr into errors; the engine notes the CPU fallback there.
+      $ErrorActionPreference = 'Continue'
+      $out = & probe\footnote.exe models list 2>&1 | Out-String
+      $code = $LASTEXITCODE
+      $ErrorActionPreference = 'Stop'
+      Remove-Item Env:\FOOTNOTE_STATE_DIR
+      Write-Host $out
+      if ($code) {
+        Write-Host ("probe failed with exit code {0} (0x{1:X8})" -f $code, ([uint32]($code -band 0xFFFFFFFF)))
+        foreach ($d in 'vcruntime140', 'vcruntime140_1', 'msvcp140', 'msvcp140_1', 'vcomp140', 'd3d12', 'dxgi', 'directml') {
+          Write-Host "  $d.dll: probe=$(Test-Path "probe\$d.dll") system32=$(Test-Path "$env:SystemRoot\System32\$d.dll")"
+        }
+        exit $code
+      }
+      if ($out -notmatch '"ready":\s*true') { throw 'the engine did not accept the installed GGUF runtime' }
+      if ($out -match 'not installed') { throw 'the engine did not find the Vulkan module' }
+      if ($out -notmatch '"documents":"cpu"') { throw 'without a GPU driver, documents must stay on the CPU' }
+      Add-Type -Namespace Probe -Name Dll -MemberDefinition @'
+      [DllImport("kernel32", SetLastError = true, CharSet = CharSet.Unicode)] public static extern IntPtr LoadLibraryExW(string path, IntPtr file, uint flags);
+      [DllImport("kernel32", CharSet = CharSet.Ansi)] public static extern IntPtr GetProcAddress(IntPtr module, string name);
+      '@
+      # LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR | LOAD_LIBRARY_SEARCH_DEFAULT_DIRS: imports from the module's folder, then the system
+      New-Item -ItemType Directory probe\vk | Out-Null
+      Copy-Item probe\state\gpu\ggml-vulkan.dll, "$gguf\ggml-base.dll", probe\vulkan-1.dll, "$runtime\*.dll" probe\vk\
+      $module = [Probe.Dll]::LoadLibraryExW((Resolve-Path probe\vk\ggml-vulkan.dll).Path, [IntPtr]::Zero, 0x1100)
+      if ($module -eq [IntPtr]::Zero) { throw "ggml-vulkan.dll does not load beside ggml-base.dll (error $([Runtime.InteropServices.Marshal]::GetLastWin32Error()))" }
+      if ([Probe.Dll]::GetProcAddress($module, 'ggml_backend_init') -eq [IntPtr]::Zero) { throw 'ggml-vulkan.dll has no ggml_backend_init' }
+      Write-Host 'ggml-vulkan.dll loads beside the runtime''s ggml-base.dll and exports ggml_backend_init'
+    - |
+      # Launcher (its own Cargo workspace: its own target folder)
+      Push-Location apps/launcher
+      npm ci --ignore-scripts
+      if ($LASTEXITCODE) { exit $LASTEXITCODE }
+      $env:CARGO_TARGET_DIR = 'C:\tl'
+      npx tauri build --no-bundle
+      if ($LASTEXITCODE) { exit $LASTEXITCODE }
+      $env:CARGO_TARGET_DIR = 'C:\t'
+      $launcher = @('C:\tl\release\footnote-launcher.exe', 'src-tauri\target\release\footnote-launcher.exe') | Where-Object { Test-Path $_ } | Select-Object -First 1
+      if (-not $launcher) { throw 'no footnote-launcher.exe' }
+      $launcher = (Resolve-Path $launcher).Path
+      Pop-Location
+    - |
+      # Inno Setup, then the installer
+      Save-Pinned $env:INNO_URL $env:INNO_SHA256 "$env:TEMP\innosetup.exe"
+      $inno = "$env:TEMP\inno"
+      Start-Process "$env:TEMP\innosetup.exe" -ArgumentList '/VERYSILENT', '/SUPPRESSMSGBOXES', '/NORESTART', '/SP-', '/CURRENTUSER', "/DIR=$inno" -Wait
+      Push-Location installer
+      & "$inno\ISCC.exe" /Q "/DAppVersion=$version" "/DEngine=$engine" "/DLauncher=$launcher" "/DRuntimeDir=$runtime" "/DOutDir=$PWD\out" footnote.iss
+      if ($LASTEXITCODE) { exit $LASTEXITCODE }
+      Pop-Location
+      $setup = Get-ChildItem installer\out -Filter 'Footnote-Setup-*.exe' | Select-Object -First 1
+      $sha = (Get-FileHash $setup.FullName -Algorithm SHA256).Hash.ToLower()
+      "$sha  $($setup.Name)" | Set-Content -NoNewline -Encoding ascii "$($setup.FullName).sha256"
+      Write-Host "$($setup.Name): $([math]::Round($setup.Length / 1MB, 1)) MB, sha256 $sha"
+      # The Vulkan module shipped with its SHA-256 (#677) must be the one pinned into the engine.
+      if ((Get-FileHash $gpuModule -Algorithm SHA256).Hash.ToLower() -ne $gsha) { throw 'gpu\ggml-vulkan.dll changed after it was pinned' }
+      if ((Get-Content -Raw "$gpuModule.sha256") -ne "$gsha  ggml-vulkan.dll") { throw 'gpu\ggml-vulkan.dll.sha256 does not record the pinned SHA-256' }
+    - |
+      # The launcher is a WebView2 app; Windows 10/11 ship the runtime, Windows Server 2022 does not. Install Microsoft's
+      # Evergreen bootstrapper when it is missing, after checking its Authenticode signature.
+      $wv = 'HKLM:\SOFTWARE\WOW6432Node\Microsoft\EdgeUpdate\Clients\{F3017226-FE2A-4295-8BDF-00C3A9A7E4C5}'
+      if (-not (Get-ItemProperty $wv -Name pv -ErrorAction SilentlyContinue)) {
+        Invoke-WebRequest -UseBasicParsing -Uri 'https://go.microsoft.com/fwlink/p/?LinkId=2124703' -OutFile "$env:TEMP\MicrosoftEdgeWebview2Setup.exe"
+        $sig = Get-AuthenticodeSignature "$env:TEMP\MicrosoftEdgeWebview2Setup.exe"
+        if ($sig.Status -ne 'Valid' -or $sig.SignerCertificate.Subject -notmatch 'O=Microsoft Corporation') { throw "WebView2 bootstrapper signature: $($sig.Status)" }
+        $p = Start-Process "$env:TEMP\MicrosoftEdgeWebview2Setup.exe" -ArgumentList '/silent', '/install' -Wait -PassThru
+        Write-Host "WebView2 runtime: exit $($p.ExitCode)"
+      }
+    - .\installer\smoke-test.ps1 -Setup $setup.FullName
+  artifacts:
+    expire_in: 1 week
+    paths:
+      - installer/out/Footnote-Setup-*
+      - gpu/ggml-vulkan.dll
+      - gpu/ggml-vulkan.dll.sha256
+      - gguf/
+
+# The optional GGUF runtime for Linux (#458): libfootnote_gguf.so, llama.cpp's libraries and every CPU module, each a release
+# asset with its SHA-256; the engine downloads the one CPU module its processor needs. The Linux engine (dist, `--features
+# llama`) holds the loader only. llama-cpp-sys-2 0.1.161 hard-links its libraries into `<build dir>/deps`, which cargo's
+# build-dir layout does not create; the job makes it first.
+gguf-runtime:linux:
+  stage: build
+  extends: [.linux-rust, .release-only]
+  needs: [plan]
+  timeout: 1h
+  script:
+    - mkdir -p target/release/build/deps
+    - CARGO_TARGET_DIR="$PWD/target" cargo build --release --locked --manifest-path crates/gguf-runtime/Cargo.toml
+    - |
+      set -euo pipefail
+      out="$(dirname "$(find target/release/build -type d -name backends | head -1)")"
+      test -d "$out/lib" || { echo "no llama.cpp libraries in the build"; exit 1; }
+      mkdir -p gguf-linux
+      # The SONAMEs (libggml.so.0, ...) are matched by the engine's loader, which opens each file by full path in order.
+      cp -L target/release/libfootnote_gguf.so "$out/lib/libggml-base.so" "$out/lib/libggml.so" "$out/lib/libllama.so" gguf-linux/
+      cp -L "$out"/backends/libggml-cpu-*.so gguf-linux/
+      # llama.cpp's CMake build keeps symbols: about 0.8 MB of the runtime (#458). The dynamic symbols stay.
+      strip --strip-unneeded gguf-linux/*.so
+      readelf -d gguf-linux/libfootnote_gguf.so | grep -E 'NEEDED|RUNPATH'
+      for f in gguf-linux/*.so; do (cd gguf-linux && sha256sum "$(basename "$f")" > "$(basename "$f").sha256"); done
+      ls -l gguf-linux
+  artifacts:
+    expire_in: 1 week
+    paths:
+      - gguf-linux/
+
+# --- Release: dist's global artifacts (installers, sha256.sum, source archive, merged manifest with the release notes) -------
+
+build:global:
+  stage: package
+  extends: .release-only
+  image: $RUST_IMAGE
+  tags: [$LINUX_RUNNER]
+  needs: [plan, build:linux, build:windows]
+  timeout: 20m
+  script:
+    - apt-get update -qq && apt-get install -y -qq --no-install-recommends curl xz-utils git > /dev/null
+    - curl --proto '=https' --tlsv1.2 -sSfL -o /tmp/dist.tar.xz "$DIST_LINUX_URL"
+    - echo "$DIST_LINUX_SHA256  /tmp/dist.tar.xz" | sha256sum -c -
+    - tar -xJf /tmp/dist.tar.xz -C /tmp && install -m 0755 /tmp/cargo-dist-x86_64-unknown-linux-gnu/dist /usr/local/bin/dist
+    - git config --global --add safe.directory "$CI_PROJECT_DIR"
+    - dist build --tag="$CI_COMMIT_TAG" --output-format=json --artifacts=global > dist-manifest.json
+    # The installers must download from GitLab (dist-workspace.toml); stop here rather than publish one that does not.
+    - grep -q "packages/generic/footnote/${CI_COMMIT_TAG#v}\"" target/distrib/footnote-installer.sh
+    - grep -q "packages/generic/footnote/${CI_COMMIT_TAG#v}\"" target/distrib/footnote-installer.ps1
+    - ls -l target/distrib
+  artifacts:
+    expire_in: 1 week
+    paths:
+      - target/distrib/
+      - dist-manifest.json
+
+# --- Release: detached signatures for the installer and the GPU module (#560) -----------------------------------------------
+
+# The engine checks `<file>.sig` against public keys compiled into it (src/signing.rs) before it puts an update or the GPU
+# module in place, so a release edited by someone else (with its .sha256 replaced too) is refused. RELEASE_SIGNING_KEY is the
+# hex of the Ed25519 PKCS#8 private key, a masked and protected CI/CD variable with the environment scope `release`: only
+# this job of a protected release tag sees it, never a merge request job or a job that runs third-party build code. It
+# signs with OpenSSL here and checks its own output against the pinned public key before publish uploads anything
+# (docs/VERSIONING.md).
+sign:release:
+  stage: package
+  image: $ALPINE_IMAGE
+  tags: [$LINUX_RUNNER]
+  environment:
+    name: release
+  needs: [installer:windows, gguf-runtime:linux]
+  timeout: 10m
+  variables:
+    RELEASE_PUBLIC_KEY: 4a08bd33adfabb61a2965677d0bf6fdd1ad6419a1643683b79acd028800d4e41
+  rules:
+    - if: $CI_COMMIT_TAG =~ /^v[0-9]+\.[0-9]+\.[0-9]+$/ && $CI_COMMIT_REF_PROTECTED == "true"
+  script:
+    - apk add --no-cache python3 openssl > /dev/null
+    - |
+      set -euo pipefail
+      test -n "${RELEASE_SIGNING_KEY:-}" || { echo "RELEASE_SIGNING_KEY is not set for the release environment (see above)"; exit 1; }
+      VERSION="${CI_COMMIT_TAG#v}"
+      SETUP="Footnote-Setup-${VERSION}-x64.exe"
+      test -f "installer/out/$SETUP" -a -f gpu/ggml-vulkan.dll || { echo "installer:windows left no $SETUP or ggml-vulkan.dll"; exit 1; }
+      test -f gguf/footnote_gguf.dll -a -f gguf-linux/libfootnote_gguf.so || { echo "no GGUF runtime for Windows or Linux"; exit 1; }
+      # The GGUF runtime (#458): every file, each signed and listed in the manifest under gguf-runtime.
+      # (Alpine's sh has no arrays: the argument lists are built in "$@".)
+      set -- --file "installer/out/$SETUP" --file gpu/ggml-vulkan.dll
+      for f in gguf/*.dll gguf-linux/*.so; do set -- "$@" --file "$f"; done
+      python3 scripts/sign_release.py --key-env RELEASE_SIGNING_KEY --version "$VERSION" "$@"
+      python3 scripts/sign_release.py --verify --pubkey "$RELEASE_PUBLIC_KEY" --version "$VERSION" "$@"
+      # The plugin manifest (#388): sizes and SHA-256 of the plugin files this build produced, signed like them.
+      set -- --plugin gpu-vulkan:windows-x64:gpu/ggml-vulkan.dll
+      for f in gguf/*.dll; do set -- "$@" --plugin "gguf-runtime:windows-x64:$f"; done
+      for f in gguf-linux/*.so; do set -- "$@" --plugin "gguf-runtime:linux-x64:$f"; done
+      python3 scripts/plugins_manifest.py --version "$VERSION" --out plugins-manifest.json "$@"
+      python3 scripts/sign_release.py --key-env RELEASE_SIGNING_KEY --version "$VERSION" --file plugins-manifest.json
+      python3 scripts/sign_release.py --verify --pubkey "$RELEASE_PUBLIC_KEY" --version "$VERSION" \
+        --file plugins-manifest.json
+  artifacts:
+    expire_in: 1 week
+    paths:
+      - installer/out/*.sig
+      - gpu/*.sig
+      - gguf/*.sig
+      - gguf-linux/*.sig
+      - plugins-manifest.json
+      - plugins-manifest.json.sig
+
+# --- Release: the user wiki, verified before the release ----------------------------------------------------------------------
+
+# The maintainer publishes the wiki with their own SSH key (scripts/publish_wiki.sh vX.Y.Z), so CI holds no token for it
+# (#354). This job reads the wiki anonymously and fails unless it equals the build of the tag (scripts/wiki_verify.py):
+# a wiki that differs, or one never published, stops the release before publish creates it. publish waits for this job.
+wiki:verify:
+  stage: publish
+  image: $ALPINE_IMAGE
+  tags: [$LINUX_RUNNER]
+  needs:
+    - job: build:global
+      artifacts: false
+    - job: installer:windows
+      artifacts: false
+  timeout: 10m
+  rules:
+    - if: $CI_COMMIT_TAG =~ /^v[0-9]+\.[0-9]+\.[0-9]+$/ && $CI_COMMIT_REF_PROTECTED == "true"
+  script:
+    - apk add --no-cache git python3 > /dev/null
+    - |
+      set -euo pipefail
+      WIKI_URL="${CI_SERVER_URL}/${CI_PROJECT_PATH}.wiki.git"
+      git clone --quiet "$WIKI_URL" wiki || { echo "cannot clone $WIKI_URL: publish the wiki first (scripts/publish_wiki.sh $CI_COMMIT_TAG)"; exit 1; }
+      python3 scripts/check_wiki.py build --ref "$CI_COMMIT_TAG" --base-url "$CI_PROJECT_URL" --out wiki
+      python3 scripts/wiki_verify.py wiki --tag "$CI_COMMIT_TAG"
+
+# --- Release: publish (generic package, then the release with one link per file) --------------------------------------------
+
+publish:
+  stage: publish
+  image: $ALPINE_IMAGE
+  tags: [$LINUX_RUNNER]
+  needs: [build:global, installer:windows, gguf-runtime:linux, sign:release, wiki:verify]
+  resource_group: release
+  timeout: 30m
+  rules:
+    - if: $CI_COMMIT_TAG =~ /^v[0-9]+\.[0-9]+\.[0-9]+$/ && $CI_COMMIT_REF_PROTECTED == "true"
+  script:
+    - apk add --no-cache curl jq python3 > /dev/null
+    - |
+      set -euo pipefail
+      VERSION="${CI_COMMIT_TAG#v}"
+      PKG="${CI_API_V4_URL}/projects/${CI_PROJECT_ID}/packages/generic/footnote/${VERSION}"
+      SETUP="Footnote-Setup-${VERSION}-x64.exe"
+      test -f "installer/out/$SETUP" || { echo "no installer/out/$SETUP"; exit 1; }
+      # The engine refuses an update or GPU module without its signature (#560): never publish one without.
+      test -f "installer/out/$SETUP.sig" -a -f gpu/ggml-vulkan.dll.sig || { echo "sign:release left no $SETUP.sig or ggml-vulkan.dll.sig"; exit 1; }
+      test -f plugins-manifest.json -a -f plugins-manifest.json.sig || { echo "sign:release left no signed plugins-manifest.json"; exit 1; }
+      for f in gguf/*.dll gguf-linux/*.so; do
+        test -f "$f.sha256" -a -f "$f.sig" || { echo "no checksum or signature for $f"; exit 1; }
+      done
+
+      # Every file of the release: dist's (without its per-job manifests), the merged manifest, the installer, the GPU module.
+      mkdir release
+      find target/distrib -maxdepth 1 -type f ! -name '*dist-manifest.json' -exec cp {} release/ \;
+      cp dist-manifest.json release/dist-manifest.json
+      cp "installer/out/$SETUP" "installer/out/$SETUP.sha256" "installer/out/$SETUP.sig" \
+        gpu/ggml-vulkan.dll gpu/ggml-vulkan.dll.sha256 gpu/ggml-vulkan.dll.sig \
+        plugins-manifest.json plugins-manifest.json.sig release/
+      # The GGUF runtime's files (#458), each with its .sha256 and .sig.
+      cp gguf/*.dll gguf/*.dll.sha256 gguf/*.dll.sig gguf-linux/*.so gguf-linux/*.so.sha256 gguf-linux/*.so.sig release/
+      # sha256.sum covers the installer, the GPU module and the GGUF runtime too (installer/README.md tells users to check
+      # against it).
+      (cd release && sha256sum "$SETUP" ggml-vulkan.dll $(cd ../gguf && ls *.dll) $(cd ../gguf-linux && ls *.so) | sed 's/  / */' >> sha256.sum)
+      ls -l release
+
+      # Release notes: dist's body (changelog, install lines, download table), then the installer first (#125).
+      jq -r '.announcement_github_body // empty' dist-manifest.json > notes.md
+      test -s notes.md || { echo "dist produced no release notes"; exit 1; }
+      TITLE="$(jq -r '.announcement_title // empty' dist-manifest.json)"
+      python3 scripts/format_release_notes.py --notes-file notes.md --tag "$CI_COMMIT_TAG" --project "$CI_PROJECT_PATH" \
+        --setup-name "$SETUP" --setup-bytes "$(stat -c %s "release/$SETUP")"
+
+      # Upload to the generic package; collect one release link per file.
+      : > links.jsonl
+      for f in release/*; do
+        name="$(basename "$f")"
+        case "$name" in *.sha256|*.sig|sha256.sum|dist-manifest.json|plugins-manifest.json) kind=other ;; *) kind=package ;; esac
+        echo "upload $name"
+        curl --fail-with-body -sS --retry 3 --header "JOB-TOKEN: ${CI_JOB_TOKEN}" --upload-file "$f" "${PKG}/${name}" > /dev/null
+        jq -cn --arg name "$name" --arg url "${PKG}/${name}" --arg path "/${name}" --arg type "$kind" \
+          '{name: $name, url: $url, direct_asset_path: $path, link_type: $type}' >> links.jsonl
+      done
+
+      RELEASES="${CI_API_V4_URL}/projects/${CI_PROJECT_ID}/releases"
+      status="$(curl -sS -o existing.json -w '%{http_code}' --header "JOB-TOKEN: ${CI_JOB_TOKEN}" "${RELEASES}/${CI_COMMIT_TAG}")"
+      if [ "$status" = 404 ]; then
+        jq -n --arg tag "$CI_COMMIT_TAG" --arg name "${TITLE:-$CI_COMMIT_TAG}" --rawfile notes notes.md --arg ref "$CI_COMMIT_SHA" \
+          --slurpfile links links.jsonl '{tag_name: $tag, name: $name, description: $notes, ref: $ref, assets: {links: $links}}' > release.json
+        curl --fail-with-body -sS --header "JOB-TOKEN: ${CI_JOB_TOKEN}" --header 'Content-Type: application/json' \
+          --data @release.json "$RELEASES" > /dev/null
+        echo "created release $CI_COMMIT_TAG with $(wc -l < links.jsonl) files"
+      elif [ "$status" = 200 ]; then
+        # A retried job: refresh the notes and add the links the release does not have yet.
+        jq -n --arg name "${TITLE:-$CI_COMMIT_TAG}" --rawfile notes notes.md '{name: $name, description: $notes}' > release.json
+        curl --fail-with-body -sS -X PUT --header "JOB-TOKEN: ${CI_JOB_TOKEN}" --header 'Content-Type: application/json' \
+          --data @release.json "${RELEASES}/${CI_COMMIT_TAG}" > /dev/null
+        while read -r link; do
+          name="$(printf '%s' "$link" | jq -r .name)"
+          if jq -e --arg name "$name" '.assets.links | any(.name == $name)' existing.json > /dev/null; then continue; fi
+          curl --fail-with-body -sS --header "JOB-TOKEN: ${CI_JOB_TOKEN}" --header 'Content-Type: application/json' \
+            --data "$link" "${RELEASES}/${CI_COMMIT_TAG}/assets/links" > /dev/null
+          echo "linked $name"
+        done < links.jsonl
+        echo "updated release $CI_COMMIT_TAG"
+      else
+        echo "GET release: HTTP $status"; cat existing.json; exit 1
+      fi
+  artifacts:
+    expire_in: 1 week
+    paths:
+      - release/
+      - notes.md
+
+# --- Release: the GitHub mirror's release (#305, #359) ------------------------------------------------------------------------
+
+# GitHub (bobcat88/footnote) is a read-only mirror of this project, and every release also appears there, for visibility.
+# Installs up to v0.14.0 ask GitHub (releases/latest) for updates and download the Windows installer and its .sha256 from
+# there; later versions ask GitLab. So each release goes to GitHub as its latest release with those two files and the
+# installer's .sig (#560), and the first GitLab-era one moves old installs to GitLab. Allowed to fail: a GitHub outage never fails a release; retry the job. It
+# needs GITHUB_RELEASE_TOKEN: a fine-grained GitHub token for bobcat88/footnote only, Contents read and write, as a masked
+# and protected CI/CD variable with the environment scope `github` (docs/VERSIONING.md).
+github:release:
+  stage: publish
+  image: $ALPINE_IMAGE
+  tags: [$LINUX_RUNNER]
+  environment:
+    name: github
+  needs: [publish]
+  resource_group: github
+  timeout: 20m
+  variables:
+    GITHUB_REPO: bobcat88/footnote
+  rules:
+    - if: $CI_COMMIT_TAG =~ /^v[0-9]+\.[0-9]+\.[0-9]+$/ && $CI_COMMIT_REF_PROTECTED == "true"
+      allow_failure: true
+  script:
+    - apk add --no-cache curl jq > /dev/null
+    - |
+      set -euo pipefail
+      test -n "${GITHUB_RELEASE_TOKEN:-}" || { echo "GITHUB_RELEASE_TOKEN is not set for the github environment (see above)"; exit 1; }
+      SETUP="Footnote-Setup-${CI_COMMIT_TAG#v}-x64.exe"
+      test -f "release/$SETUP" -a -f "release/$SETUP.sha256" -a -f "release/$SETUP.sig" || { echo "publish left no release/$SETUP with its .sha256 and .sig"; exit 1; }
+      API="https://api.github.com/repos/${GITHUB_REPO}"
+      gh() { curl --fail-with-body -sS --retry 3 -H "Authorization: Bearer ${GITHUB_RELEASE_TOKEN}" \
+        -H 'Accept: application/vnd.github+json' -H 'X-GitHub-Api-Version: 2022-11-28' "$@"; }
+
+      # Draft first, published last (#362): releases/latest names a release the moment it is published, so a release
+      # published before its installer is up would send a v0.14.0 install to a release without it. A draft is not
+      # returned by releases/tags/<tag>, so look for the tag in the release list: that also finds the draft of a
+      # run that was interrupted, which is finished here instead of duplicated.
+      gh "${API}/releases?per_page=100" | jq -c --arg t "$CI_COMMIT_TAG" '[.[] | select(.tag_name == $t)] | first // empty' > existing.json
+      if [ ! -s existing.json ]; then
+        { printf 'Footnote is developed on GitLab: %s. This GitHub repository is a read-only mirror; open issues and merge requests on GitLab.\n\n' "$CI_PROJECT_URL"
+          cat notes.md; } > body.md
+        jq -n --arg tag "$CI_COMMIT_TAG" --arg sha "$CI_COMMIT_SHA" --rawfile body body.md \
+          '{tag_name: $tag, target_commitish: $sha, name: $tag, body: $body, draft: true, prerelease: false}' \
+          > gh-release.json
+        gh -X POST --data @gh-release.json "${API}/releases" > existing.json
+        echo "created the draft GitHub release $CI_COMMIT_TAG"
+      fi
+      ID="$(jq -r '.id' existing.json)"
+      UPLOAD="$(jq -r '.upload_url' existing.json | sed 's/{.*//')"
+      for name in "$SETUP" "$SETUP.sha256" "$SETUP.sig"; do
+        if jq -e --arg n "$name" '.assets | any(.name == $n and .state == "uploaded")' existing.json > /dev/null; then echo "has $name"; continue; fi
+        # An asset left half-uploaded by an interrupted run blocks the same name: remove it first.
+        jq -r --arg n "$name" '.assets[] | select(.name == $n) | .id' existing.json | while read -r stale; do
+          gh -X DELETE "${API}/releases/assets/${stale}" > /dev/null
+          echo "removed the incomplete $name"
+        done
+        gh -X POST -H 'Content-Type: application/octet-stream' --data-binary "@release/$name" "${UPLOAD}?name=${name}" > /dev/null
+        echo "uploaded $name"
+      done
+      # Read the release back by id and publish it only when all three files are listed.
+      gh "${API}/releases/${ID}" > release.json
+      for name in "$SETUP" "$SETUP.sha256" "$SETUP.sig"; do
+        jq -e --arg n "$name" '.assets | any(.name == $n and .state == "uploaded")' release.json > /dev/null \
+          || { echo "the GitHub release $CI_COMMIT_TAG lacks $name; left as a draft"; exit 1; }
+      done
+      # Not a pre-release, and marked latest: releases/latest is what installs up to v0.14.0 read.
+      gh -X PATCH -H 'Content-Type: application/json' --data '{"draft": false, "prerelease": false, "make_latest": "true"}' "${API}/releases/${ID}" > /dev/null
+      echo "published the GitHub release $CI_COMMIT_TAG"
+      # What a v0.14.0 install will see.
+      latest="$(curl -sS --fail-with-body "${API}/releases/latest" | jq -r '.tag_name')"
+      test "$latest" = "$CI_COMMIT_TAG" || { echo "GitHub's latest release is $latest, not $CI_COMMIT_TAG"; exit 1; }
+      echo "GitHub's latest release is $CI_COMMIT_TAG"
+
+# --- After a release, by hand, and weekly: the README's one-command installs on clean machines (#335) -----------------------
+
+# The latest release's shell installer in minimal Linux containers: the documented prerequisites first, then the engine starts.
+.install-smoke-linux:
+  stage: verify
+  tags: [$LINUX_RUNNER]
+  needs:
+    - job: publish
+      optional: true
+      artifacts: false
+  timeout: 15m
+  variables:
+    GIT_STRATEGY: none
+  rules:
+    - if: $CI_COMMIT_TAG
+    - if: $CI_PIPELINE_SOURCE == "web"
+    - if: $CI_PIPELINE_SOURCE == "schedule"
+  script:
+    - apt-get update -qq
+    - apt-get install -y -qq curl ca-certificates xz-utils libgomp1 libssl3t64 > /dev/null || apt-get install -y -qq curl ca-certificates xz-utils libgomp1 libssl3 > /dev/null
+    - curl --proto '=https' --tlsv1.2 -LsSf https://gitlab.com/johanproust/footnote/-/releases/permalink/latest/downloads/footnote-installer.sh | sh
+    - ~/.cargo/bin/footnote --version
+    - FOOTNOTE_STATE_DIR="$CI_PROJECT_DIR/smoke-state" ~/.cargo/bin/footnote status > /dev/null
+
+install-smoke:ubuntu:
+  extends: .install-smoke-linux
+  image: $UBUNTU_IMAGE
+
+install-smoke:debian:
+  extends: .install-smoke-linux
+  image: $DEBIAN_IMAGE
+
+# Its PowerShell installer in a Windows Server container (not Server Core: it lacks DirectML.dll, which desktop Windows ships),
+# which, unlike the runner itself, has no Visual C++ runtime. Manual: it pulls a multi-gigabyte image on Windows minutes.
+install-smoke:windows:
+  stage: verify
+  tags: [$WINDOWS_RUNNER]
+  needs:
+    - job: publish
+      optional: true
+      artifacts: false
+  timeout: 40m
+  variables:
+    GIT_STRATEGY: none
+  rules:
+    - if: $CI_COMMIT_TAG
+      when: manual
+      allow_failure: true
+    - if: $CI_PIPELINE_SOURCE == "web"
+      when: manual
+      allow_failure: true
+  script:
+    - |
+      $ErrorActionPreference = 'Stop'
+      Start-Service docker
+      $work = Join-Path $env:CI_PROJECT_DIR 'smoke'
+      New-Item -ItemType Directory -Force $work | Out-Null
+      $script = @'
+      $ErrorActionPreference = 'Stop'
+      $ProgressPreference = 'SilentlyContinue'
+      # Without the runtime the engine cannot start (VCRUNTIME140.dll); record it, to keep the README's prerequisite honest.
+      irm https://gitlab.com/johanproust/footnote/-/releases/permalink/latest/downloads/footnote-installer.ps1 | iex
+      $exe = Join-Path $env:USERPROFILE '.cargo\bin\footnote.exe'
+      $p = Start-Process $exe -ArgumentList '--version' -Wait -PassThru -NoNewWindow
+      Write-Host "without the Visual C++ runtime: exit $($p.ExitCode)"
+      Invoke-WebRequest https://aka.ms/vs/17/release/vc_redist.x64.exe -OutFile C:\vc_redist.x64.exe -UseBasicParsing
+      $r = Start-Process C:\vc_redist.x64.exe -ArgumentList '/install', '/quiet', '/norestart' -Wait -PassThru
+      Write-Host "vc_redist: exit $($r.ExitCode)"
+      foreach ($d in 'vcruntime140', 'vcruntime140_1', 'msvcp140', 'msvcp140_1', 'vcomp140', 'd3d12', 'dxgi', 'directml') {
+        Write-Host "$d.dll in System32: $(Test-Path "$env:SystemRoot\System32\$d.dll")"
+      }
+      & $exe --version
+      Write-Host "with the runtime: exit $LASTEXITCODE"
+      if ($LASTEXITCODE) { exit 1 }
+      $env:FOOTNOTE_STATE_DIR = 'C:\state'
+      & $exe status | Out-Null
+      exit $LASTEXITCODE
+      '@
+      Set-Content "$work\smoke.ps1" $script
+      docker run --rm -v "${work}:C:\w" mcr.microsoft.com/windows/server:ltsc2022 powershell -NoProfile -ExecutionPolicy Bypass -File C:\w\smoke.ps1
+      if ($LASTEXITCODE) { exit $LASTEXITCODE }
+
+# --- Docker image (#392): build, smoke suite, and on a release tag push to registry.gitlab.com/johanproust/footnote ----------
+
+docker:image:
+  stage: build
+  image: $DOCKER_IMAGE
+  services:
+    - name: $DIND_IMAGE
+      alias: docker
+  tags: [$LINUX_RUNNER]
+  needs:
+    - job: plan
+      optional: true
+      artifacts: false
+  timeout: 1h30m
+  variables:
+    DOCKER_HOST: tcp://docker:2376
+    DOCKER_TLS_CERTDIR: /certs
+    DOCKER_TLS_VERIFY: "1"
+    DOCKER_CERT_PATH: /certs/client
+  rules:
+    - if: $CI_COMMIT_TAG
+    - if: $CI_PIPELINE_SOURCE == "merge_request_event"
+      changes:
+        - Dockerfile
+        - .dockerignore
+        - compose.yaml
+        - .env.example
+        - scripts/docker-smoke.sh
+        - scripts/docker-agents.sh
+        - scripts/docker-agents.ps1
+        - .gitlab-ci.yml
+      when: manual
+      allow_failure: true
+    - if: $CI_PIPELINE_SOURCE == "web"
+      when: manual
+      allow_failure: true
+  script:
+    - apk add --no-cache bash python3 > /dev/null
+    - docker build -t footnote:local .
+    # Every service, the `net` profile's included, with the shipped .env.example as the settings.
+    - cp .env.example .env
+    - FOOTNOTE_WORKSPACES="$PWD" docker compose --profile net config --quiet
+    # Non-root user and scoped git trust, hardened one-shot CLI, code-index and grep on a read-only mount, MCP tools/list
+    # budget, memory persistence, Windows path mapping, a mounted repository's .git/config that must not run, the long-lived
+    # daemon behind `docker exec -i`, scripts/docker-agents.sh against that daemon. Its bind mounts are resolved by the dind
+    # service, which shares the builds folder with this job, so its scratch folder lives there too (TMPDIR).
+    - mkdir -p "$CI_PROJECT_DIR/.smoke-tmp"
+    - TMPDIR="$CI_PROJECT_DIR/.smoke-tmp" bash scripts/docker-smoke.sh footnote:local
+    - |
+      if [ -n "${CI_COMMIT_TAG:-}" ]; then
+        set -eu
+        VERSION="${CI_COMMIT_TAG#v}"
+        printf '%s' "$CI_REGISTRY_PASSWORD" | docker login --username "$CI_REGISTRY_USER" --password-stdin "$CI_REGISTRY"
+        docker tag footnote:local "$CI_REGISTRY_IMAGE:$VERSION"
+        docker tag footnote:local "$CI_REGISTRY_IMAGE:latest"
+        docker push "$CI_REGISTRY_IMAGE:$VERSION"
+        docker push "$CI_REGISTRY_IMAGE:latest"
+        docker logout "$CI_REGISTRY"
+      fi
+
+# --- Weekly: what Dependabot did (ADR 0013) ---------------------------------------------------------------------------------
+
+# No bot account and no write token: this job opens nothing and pushes nothing. It fails, so the schedule's owner gets
+# GitLab's failed-pipeline mail, when THIRD-PARTY-NOTICES.md no longer matches the locks or a licence is off the allowlist,
+# and it lists the semver-compatible updates `cargo update` would make, for a person to apply with the local checks.
+deps:report:
+  stage: verify
+  image: $RUST_IMAGE
+  tags: [$LINUX_RUNNER]
+  timeout: 20m
+  rules:
+    - if: $CI_PIPELINE_SOURCE == "schedule"
+  script:
+    - apt-get update -qq && apt-get install -y -qq --no-install-recommends python3 git > /dev/null
+    - git config --global --add safe.directory "$CI_PROJECT_DIR"
+    - cargo update --dry-run --verbose 2>&1 | tee cargo-updates.txt
+    - cargo update --dry-run --verbose --manifest-path apps/launcher/src-tauri/Cargo.toml 2>&1 | tee launcher-cargo-updates.txt
+    - cargo update --dry-run --verbose --manifest-path crates/gguf-runtime/Cargo.toml 2>&1 | tee gguf-runtime-cargo-updates.txt
+    - python3 scripts/third_party.py --check
+  artifacts:
+    when: always
+    expire_in: 4 weeks
+    paths:
+      - cargo-updates.txt
+      - launcher-cargo-updates.txt
+      - gguf-runtime-cargo-updates.txt

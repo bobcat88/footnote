@@ -1,0 +1,483 @@
+#!/usr/bin/env python3
+"""Local Windows release workflow bypassing GitLab CI (#ci-quota).
+
+Validates version/wiki/git/signing-key preconditions, builds Windows release
+artifacts, packages and Ed25519-signs them with scripts/sign_release.py,
+verifies signatures against the pinned public key, and publishes to the
+GitLab wiki, GitLab Releases (glab), and the GitHub mirror (gh).
+"""
+
+from __future__ import annotations
+
+import argparse
+import hashlib
+import os
+import re
+import shutil
+import subprocess
+import sys
+import tempfile
+import zipfile
+from pathlib import Path
+from typing import Callable, Mapping, Sequence
+
+ROOT = Path(__file__).resolve().parent.parent
+DEFAULT_KEY_FILE = Path("~/.footnote-signing/release-signing-key.hex")
+DEFAULT_OUT_DIR = Path("target/release-local")
+RELEASE_PUBLIC_KEY = "4a08bd33adfabb61a2965677d0bf6fdd1ad6419a1643683b79acd028800d4e41"
+INNO_URL = "https://github.com/jrsoftware/issrc/releases/download/is-6_7_3/innosetup-6.7.3.exe"
+INNO_SHA256 = "9c73c3bae7ed48d44112a0f48e66742c00090bdb5bef71d9d3c056c66e97b732"
+WIKI_REMOTE = "https://gitlab.com/johanproust/footnote.wiki.git"
+GITLAB_PROJECT_URL = "https://gitlab.com/johanproust/footnote"
+GITHUB_REPO = "bobcat88/footnote"
+VERSION_RE = re.compile(r"^\d+\.\d+\.\d+$")
+
+
+class ReleaseError(Exception):
+    """Actionable failure in the local release workflow."""
+
+
+def normalize_version(version: str) -> str:
+    """Drop an optional leading 'v' and validate X.Y.Z semver."""
+    cleaned = version.strip()
+    if cleaned.startswith("v"):
+        cleaned = cleaned[1:]
+    if not VERSION_RE.fullmatch(cleaned):
+        raise ReleaseError(f"invalid release version {version!r}; expected X.Y.Z or vX.Y.Z")
+    return cleaned
+
+
+def workspace_version(root: Path = ROOT) -> str:
+    """Read [workspace.package].version from Cargo.toml."""
+    cargo_toml = root / "Cargo.toml"
+    text = cargo_toml.read_text(encoding="utf-8")
+    match = re.search(r'\[workspace\.package\]\s*\nversion = "([^"]+)"', text)
+    if not match:
+        raise ReleaseError(f"could not find [workspace.package] version in {cargo_toml}")
+    return normalize_version(match.group(1))
+
+
+def extract_changelog_notes(changelog_path: Path, version: str) -> str:
+    """Extract the CHANGELOG.md section for `version` (with or without leading v)."""
+    ver = normalize_version(version)
+    if not changelog_path.is_file():
+        raise ReleaseError(f"changelog not found: {changelog_path}")
+    lines = changelog_path.read_text(encoding="utf-8").splitlines()
+    heading_re = re.compile(rf"^##\s+\[?v?{re.escape(ver)}\]?(?:\s|$|-)")
+    start: int | None = None
+    end = len(lines)
+    for idx, line in enumerate(lines):
+        if start is None:
+            if heading_re.match(line):
+                start = idx + 1
+        elif line.startswith("## "):
+            end = idx
+            break
+    if start is None:
+        raise ReleaseError(f"no CHANGELOG.md section found for version {ver}")
+    body = "\n".join(lines[start:end]).strip()
+    if not body:
+        raise ReleaseError(f"CHANGELOG.md section for version {ver} is empty")
+    return body + "\n"
+
+
+def find_inno_setup(which_fn: Callable[[str], str | None] = shutil.which) -> Path | None:
+    """Locate Inno Setup ISCC.exe on PATH or at the standard Windows install path."""
+    for candidate in ("iscc", "ISCC.exe"):
+        found = which_fn(candidate)
+        if found:
+            return Path(found)
+    standard = Path(r"C:\Program Files (x86)\Inno Setup 6\ISCC.exe")
+    if standard.is_file():
+        return standard
+    return None
+
+
+def file_sha256(path: Path) -> str:
+    """Return lowercase hex SHA-256 of `path`."""
+    h = hashlib.sha256()
+    with path.open("rb") as f:
+        for chunk in iter(lambda: f.read(1 << 20), b""):
+            h.update(chunk)
+    return h.hexdigest()
+
+
+def write_sha256_file(path: Path) -> Path:
+    """Write `<file>.sha256` beside `path` and return its path."""
+    digest = file_sha256(path)
+    out = path.with_name(path.name + ".sha256")
+    out.write_text(f"{digest}  {path.name}\n", encoding="ascii", newline="\n")
+    return out
+
+
+def _run(
+    cmd: Sequence[str],
+    *,
+    cwd: Path = ROOT,
+    env: Mapping[str, str] | None = None,
+    capture: bool = False,
+    runner: Callable[..., subprocess.CompletedProcess[str]] = subprocess.run,
+) -> subprocess.CompletedProcess[str]:
+    merged_env = dict(os.environ)
+    if env:
+        merged_env.update(env)
+    try:
+        proc = runner(
+            list(cmd),
+            cwd=str(cwd),
+            env=merged_env,
+            text=True,
+            encoding="utf-8",
+            capture_output=capture,
+            check=False,
+        )
+    except OSError as err:
+        raise ReleaseError(f"failed to run {cmd[0]}: {err}") from None
+    if proc.returncode != 0:
+        detail = ""
+        if capture and proc.stderr:
+            detail = f": {proc.stderr.strip()}"
+        raise ReleaseError(f"command failed ({proc.returncode}): {' '.join(cmd)}{detail}")
+    return proc
+
+
+def validate_preconditions(
+    root: Path,
+    key_file: Path,
+    *,
+    dry_run: bool,
+    runner: Callable[..., subprocess.CompletedProcess[str]] = subprocess.run,
+) -> None:
+    """Validate version consistency, wiki readiness, clean git tree, and key existence."""
+    _run([sys.executable, str(root / "scripts" / "next-version.py"), "--check"], cwd=root, runner=runner)
+    _run([sys.executable, str(root / "scripts" / "check_wiki.py"), "--release"], cwd=root, runner=runner)
+
+    status = _run(["git", "status", "--porcelain"], cwd=root, capture=True, runner=runner).stdout.strip()
+    if status and not dry_run:
+        raise ReleaseError("git working tree is not clean; commit or stash changes before releasing")
+    if status and dry_run:
+        print("[dry-run] note: git working tree has uncommitted changes (ignored in --dry-run)")
+
+    resolved_key = key_file.expanduser()
+    if not resolved_key.is_file():
+        raise ReleaseError(f"signing key file not found: {resolved_key}")
+
+
+def _copy_if_exists(src: Path, dst_dir: Path) -> Path | None:
+    if not src.is_file():
+        return None
+    dst = dst_dir / src.name
+    shutil.copy2(src, dst)
+    return dst
+
+
+def build_artifacts(
+    root: Path,
+    version: str,
+    out_dir: Path,
+    *,
+    dry_run: bool,
+    runner: Callable[..., subprocess.CompletedProcess[str]] = subprocess.run,
+    which_fn: Callable[[str], str | None] = shutil.which,
+) -> list[Path]:
+    """Build Windows release engine, optional gguf-runtime, and launcher/installer."""
+    iscc = find_inno_setup(which_fn=which_fn)
+    if iscc is None:
+        print(
+            "Inno Setup (ISCC.exe) not found on PATH or at "
+            r"C:\Program Files (x86)\Inno Setup 6\ISCC.exe."
+        )
+        print(f"Pinned download URL: {INNO_URL}")
+        print(f"Pinned SHA-256:      {INNO_SHA256}")
+
+    setup_name = f"Footnote-Setup-{version}-x64.exe"
+    zip_name = "footnote-x86_64-pc-windows-msvc.zip"
+
+    if dry_run:
+        print(f"[dry-run] cargo build --locked --release (in {root})")
+        print(f"[dry-run] optional: cargo build --release --locked --manifest-path crates/gguf-runtime/Cargo.toml")
+        if iscc is not None:
+            print(f"[dry-run] build apps/launcher and run {iscc} installer/footnote.iss -> {out_dir / setup_name}")
+        else:
+            print("[dry-run] skip launcher/installer build (ISCC.exe missing)")
+        return [out_dir / zip_name] + ([out_dir / setup_name] if iscc is not None else [])
+
+    out_dir.mkdir(parents=True, exist_ok=True)
+    target_dir = Path(os.environ.get("CARGO_TARGET_DIR") or (root / "target"))
+    release_dir = target_dir / "release"
+
+    built: list[Path] = []
+    vulkan_dll: Path | None = None
+    gguf_manifest = root / "crates" / "gguf-runtime" / "Cargo.toml"
+    if gguf_manifest.is_file():
+        has_vulkan = bool(os.environ.get("VULKAN_SDK") or which_fn("glslc"))
+        gguf_cmd = [
+            "cargo",
+            "build",
+            "--release",
+            "--locked",
+            "--manifest-path",
+            str(gguf_manifest),
+        ]
+        if has_vulkan:
+            gguf_cmd.extend(["--features", "vulkan"])
+        try:
+            _run(gguf_cmd, cwd=root, runner=runner)
+            copied_gguf = _copy_if_exists(release_dir / "footnote_gguf.dll", out_dir)
+            if copied_gguf:
+                built.append(copied_gguf)
+            for candidate in (release_dir / "build").rglob("ggml-vulkan.dll"):
+                vulkan_dll = _copy_if_exists(candidate, out_dir)
+                if vulkan_dll:
+                    built.append(vulkan_dll)
+                break
+        except ReleaseError as err:
+            print(f"warning: optional gguf-runtime build skipped/failed: {err}", file=sys.stderr)
+
+    engine_cmd = ["cargo", "build", "--locked", "--release"]
+    engine_env: dict[str, str] = {}
+    if vulkan_dll is not None:
+        engine_cmd.extend(["--features", "gpu-module"])
+        engine_env["FOOTNOTE_PLUGIN_PINNED_SHA256_GPU_VULKAN"] = file_sha256(vulkan_dll)
+    _run(engine_cmd, cwd=root, env=engine_env, runner=runner)
+
+    engine_exe = release_dir / "footnote.exe"
+    if not engine_exe.is_file():
+        raise ReleaseError(f"expected release binary not found: {engine_exe}")
+
+    zip_path = out_dir / zip_name
+    with zipfile.ZipFile(zip_path, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+        zf.write(engine_exe, arcname="footnote.exe")
+    built.append(zip_path)
+
+    if iscc is not None:
+        launcher_dir = root / "apps" / "launcher"
+        npm_cmd = which_fn("npm.cmd") or which_fn("npm") or "npm"
+        npx_cmd = which_fn("npx.cmd") or which_fn("npx") or "npx"
+        _run([npm_cmd, "ci", "--ignore-scripts"], cwd=launcher_dir, runner=runner)
+        _run([npx_cmd, "tauri", "build", "--no-bundle"], cwd=launcher_dir, runner=runner)
+        launcher_exe = launcher_dir / "src-tauri" / "target" / "release" / "footnote-launcher.exe"
+        if not launcher_exe.is_file():
+            raise ReleaseError(f"expected launcher binary not found: {launcher_exe}")
+
+        with tempfile.TemporaryDirectory(prefix="footnote-vcrt-") as tmp_rt:
+            rt_dir = Path(tmp_rt)
+            sys32 = Path(os.environ.get("SystemRoot", r"C:\Windows")) / "System32"
+            for dll_name in ("vcruntime140.dll", "vcruntime140_1.dll", "msvcp140.dll", "msvcp140_1.dll", "vcomp140.dll"):
+                src_dll = sys32 / dll_name
+                if src_dll.is_file():
+                    shutil.copy2(src_dll, rt_dir / dll_name)
+            _run(
+                [
+                    str(iscc),
+                    "/Q",
+                    f"/DAppVersion={version}",
+                    f"/DEngine={engine_exe}",
+                    f"/DLauncher={launcher_exe}",
+                    f"/DRuntimeDir={rt_dir}",
+                    f"/DOutDir={out_dir.resolve()}",
+                    str(root / "installer" / "footnote.iss"),
+                ],
+                cwd=root / "installer",
+                runner=runner,
+            )
+        setup_path = out_dir / setup_name
+        if not setup_path.is_file():
+            raise ReleaseError(f"expected installer not found: {setup_path}")
+        built.append(setup_path)
+
+    return built
+
+
+def _collect_release_files(out_dir: Path) -> list[Path]:
+    if not out_dir.is_dir():
+        raise ReleaseError(f"output directory does not exist: {out_dir}")
+    files = [
+        p
+        for p in sorted(out_dir.iterdir())
+        if p.is_file()
+        and not p.name.endswith((".sha256", ".sig"))
+        and p.name != "sha256.sum"
+    ]
+    if not files:
+        raise ReleaseError(f"no release artifacts found in {out_dir}")
+    return files
+
+
+def package_and_sign(
+    root: Path,
+    version: str,
+    out_dir: Path,
+    key_file: Path,
+    *,
+    dry_run: bool,
+    runner: Callable[..., subprocess.CompletedProcess[str]] = subprocess.run,
+) -> list[Path]:
+    """Generate .sha256 checksums, sign artifacts, and verify with the pinned pubkey."""
+    resolved_key = key_file.expanduser()
+    sign_script = root / "scripts" / "sign_release.py"
+
+    if dry_run:
+        sample = out_dir / f"Footnote-Setup-{version}-x64.exe"
+        print(
+            f"[dry-run] {sys.executable} {sign_script} "
+            f"--key-file {resolved_key} --version {version} --file {sample}"
+        )
+        print(
+            f"[dry-run] {sys.executable} {sign_script} "
+            f"--verify --pubkey {RELEASE_PUBLIC_KEY} --version {version} --file {sample}"
+        )
+        return []
+
+    files = _collect_release_files(out_dir)
+    all_assets: list[Path] = []
+    sum_lines: list[str] = []
+    for artifact in files:
+        all_assets.append(artifact)
+        all_assets.append(write_sha256_file(artifact))
+        sum_lines.append(f"{file_sha256(artifact)} *{artifact.name}")
+
+    sum_path = out_dir / "sha256.sum"
+    sum_path.write_text("\n".join(sum_lines) + "\n", encoding="ascii", newline="\n")
+    all_assets.append(sum_path)
+
+    file_args: list[str] = []
+    for artifact in files:
+        file_args.extend(["--file", str(artifact)])
+
+    _run(
+        [sys.executable, str(sign_script), "--key-file", str(resolved_key), "--version", version, *file_args],
+        cwd=root,
+        runner=runner,
+    )
+    _run(
+        [sys.executable, str(sign_script), "--verify", "--pubkey", RELEASE_PUBLIC_KEY, "--version", version, *file_args],
+        cwd=root,
+        runner=runner,
+    )
+
+    for artifact in files:
+        sig_path = artifact.with_name(artifact.name + ".sig")
+        if not sig_path.is_file():
+            raise ReleaseError(f"missing signature after signing: {sig_path}")
+        all_assets.append(sig_path)
+
+    return all_assets
+
+
+def publish_release(
+    root: Path,
+    version: str,
+    assets: Sequence[Path],
+    notes: str,
+    *,
+    dry_run: bool,
+    runner: Callable[..., subprocess.CompletedProcess[str]] = subprocess.run,
+) -> None:
+    """Publish wiki, GitLab release via glab, and GitHub mirror release via gh."""
+    tag = f"v{version}"
+    if dry_run:
+        print(f"[dry-run] WIKI_REMOTE={WIKI_REMOTE} bash scripts/publish_wiki.sh {tag}")
+        print(f"[dry-run] glab release create {tag} --name {tag} ({len(assets)} assets)")
+        print(f"[dry-run] gh release create {tag} --repo {GITHUB_REPO} --title {tag}")
+        return
+
+    _run(
+        ["bash", str(root / "scripts" / "publish_wiki.sh"), tag],
+        cwd=root,
+        env={"WIKI_REMOTE": WIKI_REMOTE},
+        runner=runner,
+    )
+
+    with tempfile.TemporaryDirectory(prefix="footnote-release-notes-") as tmp:
+        notes_file = Path(tmp) / "notes.md"
+        notes_file.write_text(notes, encoding="utf-8", newline="\n")
+
+        glab_cmd = [
+            "glab",
+            "release",
+            "create",
+            tag,
+            "--name",
+            tag,
+            "--notes-file",
+            str(notes_file),
+            *[str(a) for a in assets],
+        ]
+        _run(glab_cmd, cwd=root, runner=runner)
+
+        gh_notes_file = Path(tmp) / "gh-notes.md"
+        mirror_header = (
+            f"Footnote is developed on GitLab: {GITLAB_PROJECT_URL}. "
+            "This GitHub repository is a read-only mirror; open issues and merge requests on GitLab.\n\n"
+        )
+        gh_notes_file.write_text(mirror_header + notes, encoding="utf-8", newline="\n")
+        gh_cmd = [
+            "gh",
+            "release",
+            "create",
+            tag,
+            "--repo",
+            GITHUB_REPO,
+            "--title",
+            tag,
+            "--notes-file",
+            str(gh_notes_file),
+            *[str(a) for a in assets],
+        ]
+        _run(gh_cmd, cwd=root, runner=runner)
+
+
+def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
+    parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
+    parser.add_argument(
+        "--version",
+        help="Release version (X.Y.Z or vX.Y.Z; defaults to Cargo.toml workspace version)",
+    )
+    parser.add_argument(
+        "--key-file",
+        type=Path,
+        default=DEFAULT_KEY_FILE,
+        help=f"Path to Ed25519 signing key hex file (default: {DEFAULT_KEY_FILE})",
+    )
+    parser.add_argument("--dry-run", action="store_true", help="Validate and print steps without building or publishing")
+    parser.add_argument("--skip-build", action="store_true", help="Skip cargo/launcher builds and package existing artifacts")
+    parser.add_argument("--skip-publish", action="store_true", help="Skip wiki, GitLab, and GitHub publishing")
+    parser.add_argument(
+        "--out-dir",
+        type=Path,
+        default=DEFAULT_OUT_DIR,
+        help=f"Output directory for packaged artifacts (default: {DEFAULT_OUT_DIR})",
+    )
+    return parser.parse_args(argv)
+
+
+def main(argv: Sequence[str] | None = None) -> int:
+    args = parse_args(argv)
+    try:
+        version = normalize_version(args.version) if args.version else workspace_version(ROOT)
+        out_dir = args.out_dir if args.out_dir.is_absolute() else (ROOT / args.out_dir)
+        notes = extract_changelog_notes(ROOT / "CHANGELOG.md", version)
+        validate_preconditions(ROOT, args.key_file, dry_run=args.dry_run)
+
+        if args.skip_build:
+            print("skipping build (--skip-build)")
+        else:
+            build_artifacts(ROOT, version, out_dir, dry_run=args.dry_run)
+
+        assets = package_and_sign(ROOT, version, out_dir, args.key_file, dry_run=args.dry_run)
+
+        if args.skip_publish:
+            print("skipping publish (--skip-publish)")
+        else:
+            publish_release(ROOT, version, assets, notes, dry_run=args.dry_run)
+
+        print(f"release_local: v{version} {'dry-run ' if args.dry_run else ''}complete")
+        return 0
+    except ReleaseError as err:
+        print(f"release_local: {err}", file=sys.stderr)
+        return 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())

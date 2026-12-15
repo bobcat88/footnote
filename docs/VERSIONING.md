@@ -75,6 +75,20 @@ bash scripts/publish_wiki.sh vX.Y.Z             # commits and pushes it (never f
 Run it on the release commit, before its tag is pushed (it builds from that checkout's `docs/wiki/`). The first publication to an empty wiki may need its `home` page created once in the web
 UI. If `wiki:verify` fails with "differs from the build", publish the wiki, then retry that job.
 
+### Local release (bypassing GitLab CI)
+
+When GitLab CI runner quota is unavailable, tag pipelines in `.gitlab-ci.yml` are gated behind `$RUN_GITLAB_RELEASE == "1"` so pushing `vX.Y.Z` tags does not spawn failing hosted pipelines. A verbatim backup of the full hosted pipeline is kept at `docs/gitlab-ci.hosted-backup.yml`.
+
+Use `scripts/release_local.py` to run the Windows release locally using the offline Ed25519 key (`~/.footnote-signing/release-signing-key.hex`), `glab`, and `gh`:
+
+```bash
+python scripts/release_local.py --dry-run                    # validate preconditions and print steps
+python scripts/release_local.py --version 0.18.0             # build, sign, verify, and publish
+python scripts/release_local.py --skip-build --skip-publish  # package and sign existing --out-dir artifacts only
+```
+
+The script verifies `next-version.py --check`, `check_wiki.py --release`, a clean git tree (unless `--dry-run`), and the presence of `--key-file`, builds `footnote.exe` (and optional `crates/gguf-runtime` / `apps/launcher` installer when Inno Setup `ISCC.exe` is installed), signs and self-verifies artifacts via `scripts/sign_release.py`, publishes the wiki with `WIKI_REMOTE=https://gitlab.com/johanproust/footnote.wiki.git`, and creates both the GitLab release (`glab`) and GitHub mirror release (`gh`) with notes from `CHANGELOG.md`.
+
 ### Release signatures (#560)
 
 `footnote update --download` and `footnote gpu enable` refuse the Windows installer or `ggml-vulkan.dll` unless the release
