@@ -864,7 +864,7 @@ pub(super) fn handle_pre_tool_use(
         #[cfg(feature = "code")]
         let code_db = graph_anchor
             .as_ref()
-            .and_then(|_| crate::app::code_db_in(state, Path::new(&e.cwd)).ok())
+            .and_then(|_| crate::app::resolve_code_db_in(state, Path::new(&e.cwd)).ok())
             .filter(|p| p.is_file());
         #[cfg(feature = "code")]
         let (impact_lines, impact_mapped, dependents, cached_anchor_text) =

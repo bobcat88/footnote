@@ -577,7 +577,7 @@ fn run_without_db(cli: &Cli) -> Result<Value> {
             target,
             limit,
         } => {
-            let (abs, db) = (canonical(root)?, code_db(root).ok());
+            let (abs, db) = (canonical(root)?, resolve_code_db(root).ok());
             footnote_code::io_map(
                 db.as_deref(),
                 &abs,
@@ -1111,7 +1111,7 @@ fn code_sync_command(root: &Path, queued: bool) -> Result<Value> {
 fn code_map_command(root: &Path, depth: usize, block: Option<&str>, io: bool) -> Result<Value> {
     if io || depth == 0 {
         let abs = canonical(root)?;
-        let db = code_db(root).ok();
+        let db = resolve_code_db(root).ok();
         return footnote_code::io_map(
             db.as_deref(),
             &abs,
@@ -1951,6 +1951,97 @@ pub(crate) fn code_db(root: &Path) -> Result<PathBuf> {
     code_db_in(&crate::state::state_dir()?, root)
 }
 
+/// Resolve the git main repository root when `root` (or an ancestor) is a linked git worktree.
+/// Returns `None` for regular checkouts (`.git` directory), submodules (no `commondir`), or non-git paths.
+#[cfg(feature = "code")]
+pub(crate) fn worktree_main_root(root: &Path) -> Option<PathBuf> {
+    let abs_root = std::path::absolute(root).ok()?;
+    for dir in abs_root.ancestors() {
+        let dot_git = dir.join(".git");
+        let meta = match std::fs::symlink_metadata(&dot_git) {
+            Ok(m) => m,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(_) => return None,
+        };
+        if footnote_core::is_link(&dot_git) || meta.is_dir() || !meta.is_file() || meta.len() > 4096
+        {
+            return None;
+        }
+        let text = std::fs::read_to_string(&dot_git).ok()?;
+        let target = text
+            .lines()
+            .find_map(|line| line.trim().strip_prefix("gitdir:"))?
+            .trim();
+        if target.is_empty() {
+            return None;
+        }
+        let raw_git_dir = if Path::new(target).is_absolute() {
+            PathBuf::from(target)
+        } else {
+            dir.join(target)
+        };
+        if footnote_core::is_link(&raw_git_dir) {
+            return None;
+        }
+        let git_dir = std::path::absolute(&raw_git_dir).ok()?;
+        let commondir_path = git_dir.join("commondir");
+        let common_meta = std::fs::symlink_metadata(&commondir_path).ok()?;
+        if footnote_core::is_link(&commondir_path)
+            || !common_meta.is_file()
+            || common_meta.len() > 4096
+        {
+            return None;
+        }
+        let common_text = std::fs::read_to_string(&commondir_path).ok()?;
+        let common_rel = common_text.trim();
+        if common_rel.is_empty() {
+            return None;
+        }
+        let raw_common = if Path::new(common_rel).is_absolute() {
+            PathBuf::from(common_rel)
+        } else {
+            git_dir.join(common_rel)
+        };
+        if footnote_core::is_link(&raw_common) {
+            return None;
+        }
+        let common_dir = std::path::absolute(&raw_common).ok()?;
+        if common_dir.file_name() != Some(std::ffi::OsStr::new(".git")) {
+            return None;
+        }
+        let main_root = common_dir.parent()?.to_path_buf();
+        if main_root == dir {
+            return None;
+        }
+        return Some(main_root);
+    }
+    None
+}
+
+/// Resolve the Code Graph DB for read-only lookups: prefers `root`'s own `code_db`,
+/// falling back to `main_root`'s `code_db` when `root` is inside a linked git worktree
+/// and only `main_root`'s DB exists on disk.
+#[cfg(feature = "code")]
+pub(crate) fn resolve_code_db_in(state: &Path, root: &Path) -> Result<PathBuf> {
+    let db = code_db_in(state, root)?;
+    if db.is_file() {
+        return Ok(db);
+    }
+    if let Some(main_root) = worktree_main_root(root) {
+        let main_db = code_db_in(state, &main_root)?;
+        if main_db.is_file() {
+            return Ok(main_db);
+        }
+    }
+    Ok(db)
+}
+
+/// Resolve the Code Graph DB for read-only lookups in the default state directory.
+#[cfg(feature = "code")]
+pub(crate) fn resolve_code_db(root: &Path) -> Result<PathBuf> {
+    resolve_code_db_in(&crate::state::state_dir()?, root)
+}
+
 /// Files that may change before a query syncs inside it; more go to a background `code-sync` (#416).
 #[cfg(feature = "code")]
 const CODE_SYNC_INLINE: usize = 32;
@@ -1961,7 +2052,10 @@ const CODE_SYNC_INLINE: usize = 32;
 #[cfg(feature = "code")]
 pub(crate) fn code_db_fresh(root: &Path) -> Result<PathBuf> {
     let db = code_db(root)?;
-    if footnote_code::sync::autosync_enabled() && db.is_file() {
+    if !db.is_file() {
+        return resolve_code_db(root);
+    }
+    if footnote_code::sync::autosync_enabled() {
         let abs = canonical(root)?;
         crate::code_pool::global_pool().evict(&db);
         if let Ok(footnote_code::Reconciled::Background) = footnote_code::reconcile(
@@ -2063,7 +2157,7 @@ fn code_refactor(
             anyhow::anyhow!("`--to` is required with --rename, --move, or --dissolve")
         })?;
         let abs_root = canonical(root_opt.unwrap_or_else(|| Path::new(".")))?;
-        let db = code_db(&abs_root).ok().filter(|p| p.is_file());
+        let db = resolve_code_db(&abs_root).ok().filter(|p| p.is_file());
         let plan = plan_refactor(db.as_deref(), &abs_root, kind, target, to)?;
         (abs_root, plan)
     };
@@ -2086,7 +2180,7 @@ fn code_refactor(
     }
 
     if apply {
-        let db = code_db(&abs_root).ok().filter(|p| p.is_file());
+        let db = resolve_code_db(&abs_root).ok().filter(|p| p.is_file());
         let report = apply_plan(&abs_root, db.as_deref(), &plan)?;
         return Ok(report.to_json());
     }
@@ -2605,5 +2699,72 @@ mod window_read_tests {
         assert!(is_window_read(&s(&["status", "--memory"])));
         assert!(!is_window_read(&s(&["status"])));
         assert!(!is_window_read(&s(&["status", "--other"])));
+    }
+
+    #[cfg(feature = "code")]
+    #[test]
+    fn linked_worktree_falls_back_to_main_root_code_db_when_absent() {
+        let tmp = tempfile::tempdir().unwrap();
+        let state = tmp.path().join("state");
+        let main_repo = tmp.path().join("main-repo");
+        let wt_git = main_repo.join(".git").join("worktrees").join("wt1");
+        let wt_root = tmp.path().join("wt1");
+        std::fs::create_dir_all(&wt_git).unwrap();
+        std::fs::create_dir_all(&wt_root).unwrap();
+        std::fs::write(
+            wt_root.join(".git"),
+            format!("gitdir: {}\n", wt_git.display()),
+        )
+        .unwrap();
+        std::fs::write(wt_git.join("commondir"), "../..\n").unwrap();
+
+        let main_db = super::code_db_in(&state, &main_repo).unwrap();
+        std::fs::create_dir_all(main_db.parent().unwrap()).unwrap();
+        std::fs::write(&main_db, b"main-db").unwrap();
+
+        assert_eq!(super::worktree_main_root(&wt_root), Some(main_repo.clone()));
+        assert_eq!(
+            super::resolve_code_db_in(&state, &wt_root).unwrap(),
+            main_db
+        );
+    }
+
+    #[cfg(feature = "code")]
+    #[test]
+    fn linked_worktree_prefers_own_code_db_when_present() {
+        let tmp = tempfile::tempdir().unwrap();
+        let state = tmp.path().join("state");
+        let main_repo = tmp.path().join("main-repo");
+        let wt_git = main_repo.join(".git").join("worktrees").join("wt1");
+        let wt_root = tmp.path().join("wt1");
+        std::fs::create_dir_all(&wt_git).unwrap();
+        std::fs::create_dir_all(&wt_root).unwrap();
+        std::fs::write(
+            wt_root.join(".git"),
+            "gitdir: ../main-repo/.git/worktrees/wt1\n",
+        )
+        .unwrap();
+        std::fs::write(wt_git.join("commondir"), "../..\n").unwrap();
+
+        let main_db = super::code_db_in(&state, &main_repo).unwrap();
+        let wt_db = super::code_db_in(&state, &wt_root).unwrap();
+        std::fs::create_dir_all(main_db.parent().unwrap()).unwrap();
+        std::fs::write(&main_db, b"main-db").unwrap();
+        std::fs::write(&wt_db, b"wt-db").unwrap();
+
+        assert_eq!(super::resolve_code_db_in(&state, &wt_root).unwrap(), wt_db);
+    }
+
+    #[cfg(feature = "code")]
+    #[test]
+    fn regular_repo_has_no_worktree_fallback() {
+        let tmp = tempfile::tempdir().unwrap();
+        let state = tmp.path().join("state");
+        let repo = tmp.path().join("regular-repo");
+        std::fs::create_dir_all(repo.join(".git")).unwrap();
+
+        assert_eq!(super::worktree_main_root(&repo), None);
+        let expected = super::code_db_in(&state, &repo).unwrap();
+        assert_eq!(super::resolve_code_db_in(&state, &repo).unwrap(), expected);
     }
 }

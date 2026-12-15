@@ -693,7 +693,7 @@ pub(super) fn find_indexed_root_for_file(
     for root in candidate_workspace_roots(event) {
         if let Ok(canon_root) = fs::canonicalize(&root)
             && let Ok(rel) = canon_file.strip_prefix(&canon_root)
-            && let Ok(db) = crate::app::code_db(&root)
+            && let Ok(db) = crate::app::resolve_code_db(&root)
             && db.exists()
         {
             return Some((db, canon_root, rel.to_string_lossy().replace('\\', "/")));
@@ -702,7 +702,7 @@ pub(super) fn find_indexed_root_for_file(
     let mut cur = canon_file.parent();
     for _ in 0..8 {
         let Some(dir) = cur else { break };
-        if let Ok(db) = crate::app::code_db(dir)
+        if let Ok(db) = crate::app::resolve_code_db(dir)
             && db.exists()
             && let Ok(rel) = canon_file.strip_prefix(dir)
         {
@@ -721,7 +721,7 @@ pub(super) fn find_indexed_root_for_file(
 pub(super) fn agy_grep_guidance(event: &Value) -> Option<String> {
     let has_index = candidate_workspace_roots(event)
         .into_iter()
-        .any(|root| crate::app::code_db(&root).is_ok_and(|db| db.exists()));
+        .any(|root| crate::app::resolve_code_db(&root).is_ok_and(|db| db.exists()));
     has_index.then(|| {
         "Footnote Code index is available for this workspace; prefer `footnote_code` (op: \"symbol\" / \"read\") \
          or `footnote grep` for symbol-aware matches."

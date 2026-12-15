@@ -1135,7 +1135,7 @@ pub(super) fn has_error_markers(text: &str) -> bool {
 /// Link failing tests or compiler errors to their symbols in the project's Footnote Code graph (read-only).
 #[cfg(feature = "code")]
 pub(super) fn resolve_code_links(cwd: &Path, digest: &str) -> String {
-    let Ok(db) = crate::app::code_db(cwd) else {
+    let Ok(db) = crate::app::resolve_code_db(cwd) else {
         return String::new();
     };
     if !db.is_file() {

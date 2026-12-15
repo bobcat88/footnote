@@ -633,7 +633,7 @@ fn collect_code_slice(
     if !enabled {
         return ("off", Vec::new());
     }
-    let Ok(code_db) = crate::app::code_db_in(state, abs_root) else {
+    let Ok(code_db) = crate::app::resolve_code_db_in(state, abs_root) else {
         return ("missing_index", Vec::new());
     };
     if !code_db.is_file() {
