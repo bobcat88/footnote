@@ -763,3 +763,18 @@ code.cmd { font-family: var(--f-mono); font-size: var(--t-s); color: var(--text)
 .chip.warn { color: var(--warn); border-color: color-mix(in srgb, var(--warn) 45%, transparent); }
 .chip.acc { color: var(--acc); border-color: color-mix(in srgb, var(--acc) 45%, transparent); }
 .chip.muted { color: var(--dim); }
+
+/* Project Health (#661) */
+.health-controls { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+.health-select, .health-input {
+  background: var(--panel); color: var(--ink); border: 1px solid var(--line);
+  border-radius: var(--r-ctl); padding: 4px 8px; font: inherit; font-size: var(--t-s);
+}
+.health-status-row { display: inline-flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+.health-block { display: flex; flex-direction: column; gap: 6px; padding-top: 8px; border-top: 1px solid var(--rule); }
+.health-proposal { display: flex; flex-direction: column; gap: 8px; padding: 12px; }
+.health-input-row { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+.health-input-row .health-input { flex: 1; min-width: 180px; }
+.health-stale-entry { display: flex; flex-direction: column; gap: 6px; padding-top: 8px; border-top: 1px solid var(--rule); }
+.health-stale-entry:first-child { padding-top: 0; border-top: 0; }
+.health-footer { display: flex; align-items: center; padding-top: 4px; }

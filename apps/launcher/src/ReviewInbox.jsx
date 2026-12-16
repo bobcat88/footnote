@@ -17,6 +17,7 @@ import { Diff, Provenance, skillArgs, useSkillDiffs } from "./Skills.jsx";
 import { buildReviewInbox, readInbox } from "./reviewInbox.js";
 import { diffKey, pendingKey } from "./skills.js";
 import IndexOffer from "./IndexOffer.jsx";
+import ProjectHealth from "./ProjectHealth.jsx";
 import { PathPill, Tabs, Trash, Verdict, toast, useSpotlight } from "./ui.jsx";
 
 const SKILL_KIND = {
@@ -693,6 +694,14 @@ export default function ReviewInbox({ initialTab = "all", status, projects, go, 
                 model.unreadableCorpora.length === 0 && (
                   <p className="empty small">All document corpora exist on disk and every local project has a code graph.</p>
                 )}
+
+              <ProjectHealth projects={projects} onIndexProject={indexProject} />
+            </section>
+          )}
+
+          {tab === "all" && !showIndex && (projects?.projects?.length ?? 0) > 0 && (
+            <section className="inbox-sec" aria-label="Project Health">
+              <ProjectHealth projects={projects} onIndexProject={indexProject} />
             </section>
           )}
         </>

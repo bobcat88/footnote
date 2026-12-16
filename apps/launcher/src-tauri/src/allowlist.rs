@@ -16,6 +16,11 @@ pub(crate) fn local_path(s: &str) -> bool {
         && !s.contains("://")
 }
 
+/// A code anchor argument (`--from` / `--to`): bounded (1..=300), no option prefix, no control characters.
+pub(crate) fn anchor_arg(s: &str) -> bool {
+    !s.is_empty() && s.len() <= 300 && !s.starts_with('-') && !s.chars().any(char::is_control)
+}
+
 /// The engine commands the window may run: read-only ones and a few reversible writes: a product's on/off switch, the
 /// skill-rewriting switch (a company policy still wins, enforced by the engine), approving or refusing an agent's
 /// pending skill change, switching installed models, browsing/forgetting memories, and managing corpora.
@@ -64,6 +69,17 @@ pub(crate) fn allowed(args: &[String]) -> bool {
         ["code-impact", name, "--root", root] => !name.starts_with('-') && local_path(root),
         // On-demand dead-code candidates and unreferenced programs (#652).
         ["code-dead", "--root", root] => local_path(root),
+        // On-demand readiness and graph freshness diagnostics (#661).
+        ["readiness", root, "--json"] => local_path(root),
+        // On-demand stale-anchor sweep and reversible re-anchor / undo (#661).
+        ["memory-clean", "--stale-anchors", "--root", root] => local_path(root),
+        ["memory-clean", "--reanchor", id, "--from", from, "--to", to] => {
+            id.parse::<i64>().is_ok_and(|n| n > 0)
+                && anchor_arg(from)
+                && anchor_arg(to)
+                && from != to
+        }
+        ["memory-clean", "--undo-reanchor", id] => id.parse::<i64>().is_ok_and(|n| n > 0),
         // The query follows `--`, so text starting with a dash is never read as an option.
         ["find", "--", q] => !q.trim().is_empty() && q.chars().count() <= 500,
         // One model by its catalogue name; the engine refuses names it does not know.
@@ -515,6 +531,30 @@ mod tests {
                 && !ok("code-dead --root . --extra")
                 && !ok("code-dead --root --bad")
                 && !ok("code-dead --root https://example.com/repo")
+        );
+        assert!(
+            ok("readiness D:/p --json")
+                && !ok("readiness")
+                && !ok("readiness D:/p")
+                && !ok("readiness -bad --json")
+                && !ok("readiness https://example.com/repo --json")
+                && ok("memory-clean --stale-anchors --root D:/p")
+                && !ok("memory-clean")
+                && !ok("memory-clean --merge")
+                && !ok("memory-clean --stale-anchors")
+                && !ok("memory-clean --stale-anchors --root -bad")
+                && !ok("memory-clean --stale-anchors --root https://example.com/repo")
+                && ok("memory-clean --reanchor 42 --from src/old.rs --to src/new.rs")
+                && !ok("memory-clean --reanchor 0 --from src/old.rs --to src/new.rs")
+                && !ok("memory-clean --reanchor -1 --from src/old.rs --to src/new.rs")
+                && !ok("memory-clean --reanchor abc --from src/old.rs --to src/new.rs")
+                && !ok("memory-clean --reanchor 42 --from src/a.rs --to src/a.rs")
+                && !ok("memory-clean --reanchor 42 --from -flag --to src/new.rs")
+                && !ok("memory-clean --reanchor 42 --from src/old.rs --to -flag")
+                && ok("memory-clean --undo-reanchor 42")
+                && !ok("memory-clean --undo-reanchor 0")
+                && !ok("memory-clean --undo-reanchor -1")
+                && !ok("memory-clean --undo-reanchor abc")
         );
     }
 }
