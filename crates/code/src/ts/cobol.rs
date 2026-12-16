@@ -18,6 +18,7 @@
 //! "who includes this copybook" is the callers of that definition and `file_dependents` lists the including files. A name with
 //! no file in the project, or with several and no way to tell, stays unresolved: never guessed.
 use super::{Call, Def, FileFacts, Link};
+use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
 
 /// What a call qualifier holds for a `CALL 'literal'` (a reserved word, so no program is called that).
@@ -634,11 +635,158 @@ fn is_call_keyword(up: &str) -> bool {
     )
 }
 
+/// Kind of reference to a COBOL data item (#296).
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Serialize, Deserialize)]
+pub(crate) enum FieldRefKind {
+    Read,
+    Write,
+    Redefines,
+}
+
+/// A COBOL `DATA DIVISION` `REDEFINES` edge or `PROCEDURE DIVISION` field read/write (#296).
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub(crate) struct FieldRef {
+    pub(crate) name: String,
+    pub(crate) prog: String,
+    pub(crate) within: Option<String>,
+    pub(crate) file: usize,
+    pub(crate) range: [i32; 4],
+    pub(crate) kind: FieldRefKind,
+}
+
+fn is_data_clause_keyword(up: &str) -> bool {
+    matches!(
+        up,
+        "PIC"
+            | "PICTURE"
+            | "REDEFINES"
+            | "OCCURS"
+            | "VALUE"
+            | "VALUES"
+            | "USAGE"
+            | "COMP"
+            | "COMP-1"
+            | "COMP-2"
+            | "COMP-3"
+            | "COMP-4"
+            | "COMP-5"
+            | "COMPUTATIONAL"
+            | "COMPUTATIONAL-1"
+            | "COMPUTATIONAL-2"
+            | "COMPUTATIONAL-3"
+            | "COMPUTATIONAL-4"
+            | "COMPUTATIONAL-5"
+            | "BINARY"
+            | "PACKED-DECIMAL"
+            | "DISPLAY"
+            | "POINTER"
+            | "PROCEDURE-POINTER"
+            | "FUNCTION-POINTER"
+            | "INDEX"
+            | "SIGN"
+            | "SYNCHRONIZED"
+            | "SYNC"
+            | "JUSTIFIED"
+            | "JUST"
+            | "BLANK"
+            | "EXTERNAL"
+            | "GLOBAL"
+            | "RENAMES"
+            | "DEPENDING"
+            | "INDEXED"
+            | "ASCENDING"
+            | "DESCENDING"
+            | "KEY"
+            | "THRU"
+            | "THROUGH"
+            | "IS"
+            | "ARE"
+            | "TIMES"
+            | "TO"
+            | "ON"
+    )
+}
+
+fn is_number_word(up: &str) -> bool {
+    !up.is_empty()
+        && up
+            .chars()
+            .all(|c| c.is_ascii_digit() || matches!(c, '.' | '+' | '-'))
+        && up.chars().any(|c| c.is_ascii_digit())
+}
+
+fn is_non_field_word(up: &str) -> bool {
+    is_number_word(up)
+        || is_figurative_or_nonvar(up)
+        || is_move_stop_word(up)
+        || matches!(
+            up,
+            "AND"
+                | "OR"
+                | "NOT"
+                | "IS"
+                | "ARE"
+                | "EQUAL"
+                | "EQUALS"
+                | "GREATER"
+                | "LESS"
+                | "THAN"
+                | "TO"
+                | "FROM"
+                | "BY"
+                | "GIVING"
+                | "ROUNDED"
+                | "REMAINDER"
+                | "INTO"
+                | "OF"
+                | "IN"
+                | "ON"
+                | "SIZE"
+                | "ERROR"
+                | "NUMERIC"
+                | "ALPHABETIC"
+                | "ALPHABETIC-LOWER"
+                | "ALPHABETIC-UPPER"
+                | "POSITIVE"
+                | "NEGATIVE"
+                | "TRUE"
+                | "FALSE"
+                | "CLASS"
+                | "DBCS"
+                | "KANJI"
+                | "OMITTED"
+                | "CORR"
+                | "CORRESPONDING"
+                | "NEXT"
+                | "SENTENCE"
+                | "AT"
+                | "END"
+                | "INVALID"
+                | "KEY"
+                | "RECORD"
+                | "PREVIOUS"
+                | "WITH"
+                | "NO"
+                | "LOCK"
+                | "ADVANCING"
+                | "BEFORE"
+                | "AFTER"
+                | "UPON"
+        )
+}
+
+struct DataItem {
+    up: String,
+    children: Vec<usize>,
+}
+
 #[derive(Default)]
 struct ProgState {
-    data_item: Option<String>,
     lits: HashMap<String, HashSet<String>>,
     var_moves: Vec<(String, String)>,
+    data_items: Vec<DataItem>,
+    data_by_name: HashMap<String, Vec<usize>>,
+    group_stack: Vec<(u8, Option<usize>)>,
 }
 
 struct DynPending {
@@ -755,6 +903,7 @@ struct Prog {
     /// The upper-case `PROGRAM-ID`, empty before the first one (a copybook, or text with no header).
     name: String,
     def: Option<usize>,
+    in_data: bool,
     in_proc: bool,
     /// The label that is open (its index in `defs`), until the next label or the end of the program closes it.
     label: Option<usize>,
@@ -821,10 +970,12 @@ pub(super) fn extract(src: &[u8], path: &str, out: &mut FileFacts) {
     let (toks, nlines) = tokens(&text);
     let (stem, ext) = stem_ext(path);
     let mut states: Vec<ProgState> = vec![ProgState::default()];
+    let copybook_in_proc = procedure_copybook(&ext, &toks);
     let mut progs: Vec<Prog> = vec![Prog {
         name: String::new(),
         def: None,
-        in_proc: procedure_copybook(&ext, &toks),
+        in_data: !copybook_in_proc,
+        in_proc: copybook_in_proc,
         label: None,
         state_idx: 0,
     }];
@@ -869,6 +1020,7 @@ pub(super) fn extract(src: &[u8], path: &str, out: &mut FileFacts) {
                         progs.push(Prog {
                             name,
                             def: Some(out.defs.len() - 1),
+                            in_data: false,
                             in_proc: false,
                             label: None,
                             state_idx,
@@ -936,8 +1088,21 @@ pub(super) fn extract(src: &[u8], path: &str, out: &mut FileFacts) {
                         continue;
                     }
                 }
+                "DATA" if next.is_some_and(|n| n.is("DIVISION")) => {
+                    progs[top].in_data = true;
+                    i += 2;
+                    continue;
+                }
+                "WORKING-STORAGE" | "LINKAGE" | "FILE" | "LOCAL-STORAGE"
+                    if next.is_some_and(|n| n.is("SECTION")) =>
+                {
+                    progs[top].in_data = true;
+                    i += 2;
+                    continue;
+                }
                 "PROCEDURE" if next.is_some_and(|n| n.is("DIVISION")) => {
                     progs[top].in_proc = true;
+                    progs[top].in_data = false;
                     header = true;
                     i += 2;
                     continue;
@@ -946,37 +1111,18 @@ pub(super) fn extract(src: &[u8], path: &str, out: &mut FileFacts) {
             }
         }
         if !progs[top].in_proc {
-            let st = &mut states[progs[top].state_idx];
-            if t.kind == Kind::Period {
-                st.data_item = None;
-            } else if at_start && t.kind == Kind::Word {
-                if let Ok(lvl) = t.up.parse::<u8>()
-                    && matches!(lvl, 1..=49 | 77)
-                    && let Some(n) = next.filter(|n| n.kind == Kind::Word)
-                    && !n.is("FILLER")
-                    && !n.is("PIC")
-                    && !n.is("PICTURE")
-                    && !n.is("VALUE")
-                {
-                    st.data_item = Some(n.up.clone());
-                } else {
-                    st.data_item = None;
-                }
-            } else if (t.is("VALUE") || t.is("VALUES"))
-                && let Some(item) = st.data_item.clone()
+            if progs[top].in_data
+                && at_start
+                && t.kind == Kind::Word
+                && let Ok(lvl) = t.up.parse::<u8>()
+                && matches!(lvl, 1..=49 | 66 | 77 | 88)
             {
-                let mut k = i + 1;
-                if toks.get(k).is_some_and(|x| x.is("IS") || x.is("ARE")) {
-                    k += 1;
-                }
-                if let Some(lit) = toks.get(k).filter(|x| x.kind == Kind::Lit)
-                    && is_prog_lit(&lit.raw)
-                {
-                    st.lits
-                        .entry(item)
-                        .or_default()
-                        .insert(lit.raw.trim().to_uppercase());
-                }
+                let prog = progs[top].name.clone();
+                let st = &mut states[progs[top].state_idx];
+                let consumed = parse_data_item(&toks[i..], lvl, st, &prog, out);
+                i = i.saturating_add(consumed);
+                sentence_start = true;
+                continue;
             }
             i += 1;
             continue;
@@ -1051,7 +1197,17 @@ pub(super) fn extract(src: &[u8], path: &str, out: &mut FileFacts) {
                 j += 1;
             }
         } else if t.is("MOVE") {
-            collect_move(&toks[i..], &mut states[progs[top].state_idx]);
+            let st = &mut states[progs[top].state_idx];
+            collect_move(&toks[i..], st);
+            collect_move_refs(&toks[i..], st, &prog, &mut out.cobol_field_refs);
+        } else if t.is("COMPUTE") {
+            collect_compute_refs(&toks[i..], &prog, &mut out.cobol_field_refs);
+        } else if t.is("ADD") {
+            collect_add_refs(&toks[i..], &prog, &mut out.cobol_field_refs);
+        } else if t.is("IF") {
+            collect_if_refs(&toks[i..], &prog, &mut out.cobol_field_refs);
+        } else if t.is("READ") {
+            collect_read_refs(&toks[i..], &prog, &mut out.cobol_field_refs);
         } else if t.is("CALL") {
             if let Some(n) = next.filter(|n| n.kind == Kind::Lit)
                 && !n.raw.trim().is_empty()
@@ -1200,6 +1356,559 @@ pub(super) fn extract(src: &[u8], path: &str, out: &mut FileFacts) {
     }
 }
 
+fn format_pic_tokens(toks: &[Tok]) -> String {
+    let mut out = String::new();
+    for t in toks {
+        if t.kind == Kind::Lit {
+            out.push_str(&t.raw);
+        } else {
+            out.push_str(&t.up);
+        }
+    }
+    out
+}
+
+fn parse_data_item(
+    toks: &[Tok],
+    lvl: u8,
+    st: &mut ProgState,
+    prog: &str,
+    out: &mut FileFacts,
+) -> usize {
+    let Some(lvl_tok) = toks.first() else {
+        return 1;
+    };
+    let mut j = 1usize;
+    let name_tok = toks
+        .get(1)
+        .filter(|n| n.kind == Kind::Word && !n.is("FILLER") && !is_data_clause_keyword(&n.up));
+    if name_tok.is_some() || toks.get(1).is_some_and(|n| n.is("FILLER")) {
+        j = 2;
+    }
+
+    let mut pic: Option<String> = None;
+    let mut redefines: Option<&Tok> = None;
+    let mut occurs: Option<String> = None;
+    let mut end_row = lvl_tok.row;
+
+    while let Some(tok) = toks.get(j) {
+        end_row = end_row.max(tok.row);
+        if tok.kind == Kind::Period {
+            j = j.saturating_add(1);
+            break;
+        }
+        if tok.kind == Kind::Word {
+            if tok.is("PIC") || tok.is("PICTURE") {
+                let mut k = j.saturating_add(1);
+                if toks.get(k).is_some_and(|x| x.is("IS")) {
+                    k = k.saturating_add(1);
+                }
+                let start = k;
+                while let Some(pt) = toks.get(k) {
+                    if pt.kind == Kind::Period
+                        || (pt.kind == Kind::Word && is_data_clause_keyword(&pt.up))
+                    {
+                        break;
+                    }
+                    k = k.saturating_add(1);
+                }
+                if k > start {
+                    pic = Some(format_pic_tokens(&toks[start..k]));
+                }
+                j = k;
+                continue;
+            }
+            if tok.is("REDEFINES") {
+                if let Some(tgt) = toks
+                    .get(j.saturating_add(1))
+                    .filter(|x| x.kind == Kind::Word)
+                {
+                    redefines = Some(tgt);
+                    j = j.saturating_add(2);
+                    continue;
+                }
+            } else if tok.is("OCCURS") {
+                if let Some(cnt) = toks
+                    .get(j.saturating_add(1))
+                    .filter(|x| x.kind == Kind::Word)
+                {
+                    let mut occ = cnt.up.clone();
+                    let mut k = j.saturating_add(2);
+                    if toks.get(k).is_some_and(|x| x.is("TO"))
+                        && let Some(hi) = toks
+                            .get(k.saturating_add(1))
+                            .filter(|x| x.kind == Kind::Word)
+                    {
+                        occ.push_str(" TO ");
+                        occ.push_str(&hi.up);
+                        k = k.saturating_add(2);
+                    }
+                    occurs = Some(occ);
+                    j = k;
+                    continue;
+                }
+            } else if (tok.is("VALUE") || tok.is("VALUES"))
+                && matches!(lvl, 1..=49 | 77)
+                && let Some(n) = name_tok
+            {
+                let mut k = j.saturating_add(1);
+                if toks.get(k).is_some_and(|x| x.is("IS") || x.is("ARE")) {
+                    k = k.saturating_add(1);
+                }
+                if let Some(lit) = toks.get(k).filter(|x| x.kind == Kind::Lit)
+                    && is_prog_lit(&lit.raw)
+                {
+                    st.lits
+                        .entry(n.up.clone())
+                        .or_default()
+                        .insert(lit.raw.trim().to_uppercase());
+                }
+            }
+        }
+        j = j.saturating_add(1);
+    }
+
+    if !matches!(lvl, 66 | 88) {
+        while st.group_stack.last().is_some_and(|(l, _)| *l >= lvl) {
+            st.group_stack.pop();
+        }
+    }
+    let parent_idx = st.group_stack.last().and_then(|(_, idx)| *idx);
+
+    if let Some(n) = name_tok {
+        let idx = st.data_items.len();
+        st.data_items.push(DataItem {
+            up: n.up.clone(),
+            children: Vec::new(),
+        });
+        if let Some(p_idx) = parent_idx
+            && let Some(p) = st.data_items.get_mut(p_idx)
+        {
+            p.children.push(idx);
+        }
+        st.data_by_name.entry(n.up.clone()).or_default().push(idx);
+        if !matches!(lvl, 66 | 88) {
+            st.group_stack.push((lvl, Some(idx)));
+        }
+
+        let mut sig = format!("{lvl:02} {}", n.raw);
+        if let Some(ref p) = pic {
+            sig.push_str(" PIC ");
+            sig.push_str(p);
+        }
+        if let Some(r) = redefines {
+            sig.push_str(" REDEFINES ");
+            sig.push_str(&r.raw);
+        }
+        if let Some(ref o) = occurs {
+            sig.push_str(" OCCURS ");
+            sig.push_str(o);
+        }
+        let mut def = new_def(&n.raw, sig, n, Some(prog.to_string()));
+        def.kind = "value";
+        def.span = [lvl_tok.row, lvl_tok.col, end_row.max(lvl_tok.row), 1000];
+        out.defs.push(def);
+
+        if let Some(r) = redefines {
+            out.cobol_field_refs.push(FieldRef {
+                name: r.up.clone(),
+                prog: prog.to_string(),
+                within: None,
+                file: 0,
+                range: [r.row, r.col, r.row, r.end],
+                kind: FieldRefKind::Redefines,
+            });
+        }
+    } else if !matches!(lvl, 66 | 88) {
+        st.group_stack.push((lvl, None));
+    }
+
+    j
+}
+
+fn emit_subscript_reads(toks: &[Tok], prog: &str, refs: &mut Vec<FieldRef>) {
+    let mut k = 0usize;
+    while let Some(t) = toks.get(k) {
+        if t.kind == Kind::Word && t.is("FUNCTION") {
+            k = k.saturating_add(2);
+            continue;
+        }
+        if t.kind == Kind::Word && !is_non_field_word(&t.up) {
+            let mut within = None;
+            let mut next = k.saturating_add(1);
+            if toks.get(next).is_some_and(|x| x.is("OF") || x.is("IN"))
+                && let Some(q) = toks
+                    .get(next.saturating_add(1))
+                    .filter(|x| x.kind == Kind::Word)
+            {
+                within = Some(q.up.clone());
+                next = skip_qualification(toks, next);
+            }
+            refs.push(FieldRef {
+                name: t.up.clone(),
+                prog: prog.to_string(),
+                within,
+                file: 0,
+                range: [t.row, t.col, t.row, t.end],
+                kind: FieldRefKind::Read,
+            });
+            k = next;
+            continue;
+        }
+        k = k.saturating_add(1);
+    }
+}
+
+/// Parse `<name> [(OF|IN <qual>)*] [(<subscript>)]` starting at `j`, emitting `kind` on `<name>` and `Read` on subscripts.
+fn parse_field_ref<'a>(
+    toks: &'a [Tok],
+    j: usize,
+    prog: &str,
+    kind: FieldRefKind,
+    refs: &mut Vec<FieldRef>,
+) -> Option<(usize, &'a Tok, Option<String>)> {
+    let tok = toks.get(j)?;
+    if tok.kind != Kind::Word || is_non_field_word(&tok.up) {
+        return None;
+    }
+    let mut k = j.saturating_add(1);
+    let mut within = None;
+    while toks.get(k).is_some_and(|x| x.is("OF") || x.is("IN"))
+        && let Some(q) = toks
+            .get(k.saturating_add(1))
+            .filter(|x| x.kind == Kind::Word)
+    {
+        if within.is_none() {
+            within = Some(q.up.clone());
+        }
+        k = k.saturating_add(2);
+    }
+    if let Some(close_idx) = balanced_parens_end(toks, k) {
+        if close_idx > k.saturating_add(1) {
+            emit_subscript_reads(&toks[k.saturating_add(1)..close_idx], prog, refs);
+        }
+        k = close_idx.saturating_add(1);
+    }
+    refs.push(FieldRef {
+        name: tok.up.clone(),
+        prog: prog.to_string(),
+        within: within.clone(),
+        file: 0,
+        range: [tok.row, tok.col, tok.row, tok.end],
+        kind,
+    });
+    Some((k, tok, within))
+}
+
+fn collect_descendants(
+    st: &ProgState,
+    group_idx: usize,
+    group_up: &str,
+    out: &mut Vec<(String, String)>,
+) {
+    let Some(group) = st.data_items.get(group_idx) else {
+        return;
+    };
+    for &child_idx in &group.children {
+        let Some(child) = st.data_items.get(child_idx) else {
+            continue;
+        };
+        if child.children.is_empty() {
+            out.push((child.up.clone(), group_up.to_string()));
+        } else {
+            collect_descendants(st, child_idx, &child.up, out);
+        }
+    }
+}
+
+fn collect_move_refs(toks: &[Tok], st: &ProgState, prog: &str, refs: &mut Vec<FieldRef>) {
+    let Some(first) = toks.get(1) else {
+        return;
+    };
+    if first.is("CORR") || first.is("CORRESPONDING") {
+        let Some(src_tok) = toks.get(2).filter(|t| t.kind == Kind::Word) else {
+            return;
+        };
+        let mut j = skip_qualification(toks, 3);
+        if !toks.get(j).is_some_and(|x| x.is("TO")) {
+            return;
+        }
+        j = j.saturating_add(1);
+        let Some(dst_tok) = toks.get(j).filter(|t| t.kind == Kind::Word) else {
+            return;
+        };
+        let Some(src_idx) = st
+            .data_by_name
+            .get(&src_tok.up)
+            .and_then(|v| v.first().copied())
+        else {
+            return;
+        };
+        let Some(dst_idx) = st
+            .data_by_name
+            .get(&dst_tok.up)
+            .and_then(|v| v.first().copied())
+        else {
+            return;
+        };
+        let mut src_desc = Vec::new();
+        let mut dst_desc = Vec::new();
+        collect_descendants(st, src_idx, &src_tok.up, &mut src_desc);
+        collect_descendants(st, dst_idx, &dst_tok.up, &mut dst_desc);
+        let dst_map: HashMap<String, String> = dst_desc.into_iter().collect();
+        for (child_up, src_parent) in src_desc {
+            if let Some(dst_parent) = dst_map.get(&child_up) {
+                refs.push(FieldRef {
+                    name: child_up.clone(),
+                    prog: prog.to_string(),
+                    within: Some(src_parent),
+                    file: 0,
+                    range: [src_tok.row, src_tok.col, src_tok.row, src_tok.end],
+                    kind: FieldRefKind::Read,
+                });
+                refs.push(FieldRef {
+                    name: child_up,
+                    prog: prog.to_string(),
+                    within: Some(dst_parent.clone()),
+                    file: 0,
+                    range: [dst_tok.row, dst_tok.col, dst_tok.row, dst_tok.end],
+                    kind: FieldRefKind::Write,
+                });
+            }
+        }
+        return;
+    }
+
+    let mut j = if first.kind == Kind::Lit
+        || is_figurative_or_nonvar(&first.up)
+        || is_number_word(&first.up)
+    {
+        if first.is("FUNCTION") {
+            let mut k = 3usize;
+            if let Some(close_idx) = balanced_parens_end(toks, k) {
+                if close_idx > k.saturating_add(1) {
+                    emit_subscript_reads(&toks[k.saturating_add(1)..close_idx], prog, refs);
+                }
+                k = close_idx.saturating_add(1);
+            }
+            k
+        } else {
+            2
+        }
+    } else if let Some((next_j, _, _)) = parse_field_ref(toks, 1, prog, FieldRefKind::Read, refs) {
+        next_j
+    } else {
+        return;
+    };
+
+    if !toks.get(j).is_some_and(|x| x.is("TO")) {
+        return;
+    }
+    j = j.saturating_add(1);
+    while let Some(dst) = toks.get(j) {
+        if dst.kind == Kind::Period {
+            break;
+        }
+        if dst.kind == Kind::Other && dst.raw == "," {
+            j = j.saturating_add(1);
+            continue;
+        }
+        if dst.kind != Kind::Word
+            || (dst.area_a && label_kind(&toks[j..]).is_some())
+            || is_move_stop_word(&dst.up)
+        {
+            break;
+        }
+        if let Some((next_j, _, _)) = parse_field_ref(toks, j, prog, FieldRefKind::Write, refs) {
+            j = next_j;
+        } else {
+            j = j.saturating_add(1);
+        }
+    }
+}
+
+fn is_stmt_end(toks: &[Tok], j: usize) -> bool {
+    let Some(t) = toks.get(j) else {
+        return true;
+    };
+    if t.kind == Kind::Period {
+        return true;
+    }
+    if t.kind == Kind::Word {
+        if t.area_a && label_kind(&toks[j..]).is_some() {
+            return true;
+        }
+        if is_move_stop_word(&t.up) {
+            return true;
+        }
+    }
+    false
+}
+
+fn collect_expr_reads(toks: &[Tok], mut j: usize, prog: &str, refs: &mut Vec<FieldRef>) {
+    while let Some(t) = toks.get(j) {
+        if is_stmt_end(toks, j) {
+            break;
+        }
+        if t.kind == Kind::Word && (t.is("ON") || t.is("NOT")) {
+            let next_up = toks.get(j.saturating_add(1)).map(|x| x.up.as_str());
+            if matches!(next_up, Some("SIZE" | "ON")) {
+                break;
+            }
+        }
+        if t.kind == Kind::Word && t.is("FUNCTION") {
+            j = j.saturating_add(2);
+            continue;
+        }
+        if let Some((next_j, _, _)) = parse_field_ref(toks, j, prog, FieldRefKind::Read, refs) {
+            j = next_j;
+        } else {
+            j = j.saturating_add(1);
+        }
+    }
+}
+
+fn collect_compute_refs(toks: &[Tok], prog: &str, refs: &mut Vec<FieldRef>) {
+    let mut j = 1usize;
+    let mut eq_idx = None;
+    while let Some(t) = toks.get(j) {
+        if is_stmt_end(toks, j) {
+            return;
+        }
+        if t.kind == Kind::Other && t.raw == "=" {
+            eq_idx = Some(j);
+            break;
+        }
+        if t.kind == Kind::Word && t.is("ROUNDED") {
+            j = j.saturating_add(1);
+            continue;
+        }
+        if let Some((next_j, _, _)) = parse_field_ref(toks, j, prog, FieldRefKind::Write, refs) {
+            j = next_j;
+        } else {
+            j = j.saturating_add(1);
+        }
+    }
+    if let Some(eq) = eq_idx {
+        collect_expr_reads(toks, eq.saturating_add(1), prog, refs);
+    }
+}
+
+fn collect_add_refs(toks: &[Tok], prog: &str, refs: &mut Vec<FieldRef>) {
+    let mut j = 1usize;
+    while let Some(t) = toks.get(j) {
+        if is_stmt_end(toks, j) || t.is("TO") || t.is("GIVING") {
+            break;
+        }
+        if let Some((next_j, _, _)) = parse_field_ref(toks, j, prog, FieldRefKind::Read, refs) {
+            j = next_j;
+        } else {
+            j = j.saturating_add(1);
+        }
+    }
+    let mut has_giving = false;
+    let mut k = j;
+    while let Some(t) = toks.get(k) {
+        if is_stmt_end(toks, k) {
+            break;
+        }
+        if t.is("GIVING") {
+            has_giving = true;
+            break;
+        }
+        k = k.saturating_add(1);
+    }
+    if toks.get(j).is_some_and(|t| t.is("TO")) {
+        j = j.saturating_add(1);
+        while let Some(t) = toks.get(j) {
+            if is_stmt_end(toks, j) || t.is("GIVING") {
+                break;
+            }
+            if t.kind == Kind::Word && (t.is("ON") || t.is("NOT")) {
+                let next_up = toks.get(j.saturating_add(1)).map(|x| x.up.as_str());
+                if matches!(next_up, Some("SIZE" | "ON")) {
+                    break;
+                }
+            }
+            if t.kind == Kind::Word && t.is("ROUNDED") {
+                j = j.saturating_add(1);
+                continue;
+            }
+            if let Some((next_j, _, _)) = parse_field_ref(toks, j, prog, FieldRefKind::Read, refs) {
+                if !has_giving {
+                    let _ = parse_field_ref(toks, j, prog, FieldRefKind::Write, refs);
+                }
+                j = next_j;
+            } else {
+                j = j.saturating_add(1);
+            }
+        }
+    }
+    if toks.get(j).is_some_and(|t| t.is("GIVING")) {
+        j = j.saturating_add(1);
+        while let Some(t) = toks.get(j) {
+            if is_stmt_end(toks, j) {
+                break;
+            }
+            if t.kind == Kind::Word && (t.is("ON") || t.is("NOT")) {
+                let next_up = toks.get(j.saturating_add(1)).map(|x| x.up.as_str());
+                if matches!(next_up, Some("SIZE" | "ON")) {
+                    break;
+                }
+            }
+            if t.kind == Kind::Word && t.is("ROUNDED") {
+                j = j.saturating_add(1);
+                continue;
+            }
+            if let Some((next_j, _, _)) = parse_field_ref(toks, j, prog, FieldRefKind::Write, refs)
+            {
+                j = next_j;
+            } else {
+                j = j.saturating_add(1);
+            }
+        }
+    }
+}
+
+fn collect_if_refs(toks: &[Tok], prog: &str, refs: &mut Vec<FieldRef>) {
+    let mut j = 1usize;
+    while let Some(t) = toks.get(j) {
+        if is_stmt_end(toks, j) || t.is("THEN") || t.is("NEXT") {
+            break;
+        }
+        if t.kind == Kind::Word && t.is("FUNCTION") {
+            j = j.saturating_add(2);
+            continue;
+        }
+        if let Some((next_j, _, _)) = parse_field_ref(toks, j, prog, FieldRefKind::Read, refs) {
+            j = next_j;
+        } else {
+            j = j.saturating_add(1);
+        }
+    }
+}
+
+fn collect_read_refs(toks: &[Tok], prog: &str, refs: &mut Vec<FieldRef>) {
+    let mut j = 1usize;
+    while let Some(t) = toks.get(j) {
+        if is_stmt_end(toks, j) || t.is("AT") || t.is("INVALID") {
+            break;
+        }
+        if t.is("NOT")
+            && toks
+                .get(j.saturating_add(1))
+                .is_some_and(|x| x.is("AT") || x.is("INVALID") || x.is("END"))
+        {
+            break;
+        }
+        if t.is("INTO") {
+            let _ = parse_field_ref(toks, j.saturating_add(1), prog, FieldRefKind::Write, refs);
+            break;
+        }
+        j = j.saturating_add(1);
+    }
+}
+
 /// What the tokens from a candidate name on make of it: 1 for `NAME .`, 2 for `NAME SECTION [n] .`, else `None`. The number is
 /// how many tokens the label takes.
 pub(crate) fn label_kind(toks: &[Tok]) -> Option<usize> {
@@ -1222,13 +1931,21 @@ pub(crate) fn label_kind(toks: &[Tok]) -> Option<usize> {
     None
 }
 
-/// The programs, labels and copybooks of a project, by upper-case name.
+/// The programs, labels, copybooks and data items of a project, by upper-case name.
 pub(super) struct Index {
     programs: HashMap<String, Vec<usize>>,
     /// (file, program, label) -> definitions.
     labels: HashMap<(usize, String, String), Vec<usize>>,
     /// File stem -> the files of that name: their copybook definition (or first program), folders and extension kind.
     copybooks: HashMap<String, Vec<Copybook>>,
+    /// (file, program, data-item upper name) -> definitions.
+    data_items: HashMap<(usize, String, String), Vec<usize>>,
+    /// (file, data-item upper name) -> definitions in copybooks (no program owner).
+    copybook_items: HashMap<(usize, String), Vec<usize>>,
+    /// Data-item definition index -> ancestor group names in upper case.
+    ancestors: HashMap<usize, Vec<String>>,
+    /// File -> upper-case copybook names `COPY`'d by this file.
+    copied_by: HashMap<usize, Vec<String>>,
 }
 
 impl Index {
@@ -1252,6 +1969,7 @@ struct Copybook {
 
 pub(super) fn index<'a>(
     defs: &[Def],
+    calls: &[Call],
     is_cobol: impl Fn(usize) -> bool,
     path_of: impl Fn(usize) -> &'a str,
 ) -> Index {
@@ -1259,11 +1977,44 @@ pub(super) fn index<'a>(
         programs: HashMap::new(),
         labels: HashMap::new(),
         copybooks: HashMap::new(),
+        data_items: HashMap::new(),
+        copybook_items: HashMap::new(),
+        ancestors: HashMap::new(),
+        copied_by: HashMap::new(),
     };
     // Per file, the definition a `COPY` of it reaches: its copybook definition, else its first program.
     let mut stands: HashMap<usize, (usize, bool)> = HashMap::new();
+    let mut group_stacks: HashMap<(usize, String), Vec<(u8, String)>> = HashMap::new();
     for (i, d) in defs.iter().enumerate() {
         if !is_cobol(d.file) {
+            continue;
+        }
+        if d.kind == "value" {
+            let prog = d.owner.clone().unwrap_or_default();
+            let up = d.name.to_uppercase();
+            let stack = group_stacks.entry((d.file, prog.clone())).or_default();
+            let lvl = d
+                .signature
+                .get(..2)
+                .and_then(|s| s.parse::<u8>().ok())
+                .unwrap_or(1);
+            if !matches!(lvl, 66 | 88) {
+                while stack.last().is_some_and(|(l, _)| *l >= lvl) {
+                    stack.pop();
+                }
+            }
+            let anc: Vec<String> = stack.iter().map(|(_, n)| n.clone()).collect();
+            if !anc.is_empty() {
+                ix.ancestors.insert(i, anc);
+            }
+            if !matches!(lvl, 66 | 88) {
+                stack.push((lvl, up.clone()));
+            }
+            if prog.is_empty() {
+                ix.copybook_items.entry((d.file, up)).or_default().push(i);
+            } else {
+                ix.data_items.entry((d.file, prog, up)).or_default().push(i);
+            }
             continue;
         }
         match &d.owner {
@@ -1283,6 +2034,14 @@ pub(super) fn index<'a>(
                 .or_default()
                 .push(i),
             None => {}
+        }
+    }
+    for c in calls {
+        if is_cobol(c.file) && c.qualifier == COPY {
+            let up = c.name.trim().to_uppercase();
+            let base = up.rsplit(['/', '\\']).next().unwrap_or(&up);
+            let stem = base.rsplit_once('.').map_or(base, |(s, _)| s).to_string();
+            ix.copied_by.entry(c.file).or_default().push(stem);
         }
     }
     for (file, (def, _)) in stands {
@@ -1368,6 +2127,58 @@ pub(super) fn target(c: &Call, ix: &Index) -> Option<(usize, &'static str)> {
     }
 }
 
+fn pick_field_candidate(cands: &[usize], within: Option<&str>, ix: &Index) -> Option<usize> {
+    if let [one] = cands {
+        return Some(*one);
+    }
+    if let Some(w) = within {
+        let filtered: Vec<usize> = cands
+            .iter()
+            .copied()
+            .filter(|d| {
+                ix.ancestors
+                    .get(d)
+                    .is_some_and(|anc| anc.iter().any(|a| a == w))
+            })
+            .collect();
+        if let [one] = filtered.as_slice() {
+            return Some(*one);
+        }
+    }
+    None
+}
+
+/// Resolve a COBOL data-item reference (field read, write, or `REDEFINES`) to its definition (#296).
+pub(super) fn target_field(r: &FieldRef, ix: &Index) -> Option<usize> {
+    if let Some(cands) = ix.data_items.get(&(r.file, r.prog.clone(), r.name.clone()))
+        && let Some(one) = pick_field_candidate(cands, r.within.as_deref(), ix)
+    {
+        return Some(one);
+    }
+    if r.prog.is_empty()
+        && let Some(cands) = ix.copybook_items.get(&(r.file, r.name.clone()))
+        && let Some(one) = pick_field_candidate(cands, r.within.as_deref(), ix)
+    {
+        return Some(one);
+    }
+    if let Some(copies) = ix.copied_by.get(&r.file) {
+        let mut cands = Vec::new();
+        for stem in copies {
+            if let Some(cbs) = ix.copybooks.get(stem) {
+                for cb in cbs {
+                    if let Some(items) = ix.copybook_items.get(&(cb.file, r.name.clone())) {
+                        cands.extend(items.iter().copied());
+                    }
+                }
+            }
+        }
+        if let Some(one) = pick_field_candidate(&cands, r.within.as_deref(), ix) {
+            return Some(one);
+        }
+    }
+    None
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1382,7 +2193,7 @@ mod tests {
     fn names(f: &FileFacts) -> Vec<String> {
         f.defs
             .iter()
-            .filter(|d| !d.signature.starts_with(COPYBOOK_SIG))
+            .filter(|d| !d.signature.starts_with(COPYBOOK_SIG) && d.kind != "value")
             .map(|d| d.name.clone())
             .collect()
     }
@@ -1732,9 +2543,16 @@ HELPER.
         let d = scan(data, "cpy");
         assert!(names(&d).is_empty());
         // The file stands for a copybook by its stem, whatever its case.
-        assert_eq!(d.defs.len(), 1);
-        assert_eq!(d.defs[0].name, "demo");
-        assert_eq!(d.defs[0].kind, "type");
+        let cb: Vec<&Def> = d.defs.iter().filter(|x| x.kind == "type").collect();
+        assert_eq!(cb.len(), 1);
+        assert_eq!(cb[0].name, "demo");
+        let items: Vec<&str> = d
+            .defs
+            .iter()
+            .filter(|x| x.kind == "value")
+            .map(|x| x.name.as_str())
+            .collect();
+        assert_eq!(items, ["WS-REC", "A"]);
     }
 
     /// (name, qualifier, library, line) of each copybook call.
@@ -1848,5 +2666,181 @@ HELPER.
         );
         let fragment = scan("           MOVE 1 TO X.\n", "cob");
         assert!(fragment.defs.iter().any(|d| d.signature == "COPYBOOK demo"));
+    }
+
+    #[test]
+    fn data_division_extracts_items_metadata_redefines_and_ignores_filler() {
+        let src = "\
+       IDENTIFICATION DIVISION.
+       PROGRAM-ID. DATADEMO.
+       DATA DIVISION.
+       FILE SECTION.
+       FD  IN-FILE.
+       01  IN-REC.
+           05 IN-KEY          PIC X(10).
+           05 FILLER          PIC X(70).
+       WORKING-STORAGE SECTION.
+       77  WS-TOTAL           PIC S9(7)V99 VALUE ZEROS.
+       01  WS-RAW             PIC X(20).
+       01  WS-PARSED REDEFINES WS-RAW.
+           05 WS-PART-A       PIC X(10).
+           05 WS-PART-B       PIC 9(5) OCCURS 2 TIMES.
+       01  WS-FLAG            PIC X VALUE 'N'.
+           88 FLAG-OK         VALUE 'Y'.
+       66  WS-ALIAS           RENAMES WS-PART-A.
+       LOCAL-STORAGE SECTION.
+       01  LS-TMP             PICTURE IS 9(4).
+       LINKAGE SECTION.
+       01  LK-PARM            PIC X(100).
+       PROCEDURE DIVISION.
+           GOBACK.
+";
+        let f = scan(src, "cbl");
+        let items: Vec<(&str, &str, &str)> = f
+            .defs
+            .iter()
+            .filter(|d| d.kind == "value")
+            .map(|d| {
+                (
+                    d.name.as_str(),
+                    d.signature.as_str(),
+                    d.owner.as_deref().unwrap_or(""),
+                )
+            })
+            .collect();
+        assert_eq!(
+            items,
+            [
+                ("IN-REC", "01 IN-REC", "DATADEMO"),
+                ("IN-KEY", "05 IN-KEY PIC X(10)", "DATADEMO"),
+                ("WS-TOTAL", "77 WS-TOTAL PIC S9(7)V99", "DATADEMO"),
+                ("WS-RAW", "01 WS-RAW PIC X(20)", "DATADEMO"),
+                ("WS-PARSED", "01 WS-PARSED REDEFINES WS-RAW", "DATADEMO"),
+                ("WS-PART-A", "05 WS-PART-A PIC X(10)", "DATADEMO"),
+                ("WS-PART-B", "05 WS-PART-B PIC 9(5) OCCURS 2", "DATADEMO"),
+                ("WS-FLAG", "01 WS-FLAG PIC X", "DATADEMO"),
+                ("FLAG-OK", "88 FLAG-OK", "DATADEMO"),
+                ("WS-ALIAS", "66 WS-ALIAS", "DATADEMO"),
+                ("LS-TMP", "01 LS-TMP PIC 9(4)", "DATADEMO"),
+                ("LK-PARM", "01 LK-PARM PIC X(100)", "DATADEMO"),
+            ]
+        );
+        let redefs: Vec<(&str, i32)> = f
+            .cobol_field_refs
+            .iter()
+            .filter(|r| r.kind == FieldRefKind::Redefines)
+            .map(|r| (r.name.as_str(), r.range[0] + 1))
+            .collect();
+        assert_eq!(redefs, [("WS-RAW", 12)]);
+    }
+
+    #[test]
+    fn procedure_division_emits_read_and_write_edges() {
+        let src = "\
+       IDENTIFICATION DIVISION.
+       PROGRAM-ID. FLDUSAGE.
+       DATA DIVISION.
+       WORKING-STORAGE SECTION.
+       01  WS-A               PIC 9(4).
+       01  WS-B               PIC 9(4).
+       01  WS-C               PIC 9(4).
+       01  WS-D               PIC 9(4).
+       01  WS-E               PIC 9(4).
+       01  WS-IDX             PIC 9(2).
+       01  WS-TBL.
+           05 WS-CELL         PIC 9(4) OCCURS 10.
+       01  WS-REC             PIC X(80).
+       01  WS-FLAG            PIC X.
+           88 FLAG-DONE       VALUE 'Y'.
+       PROCEDURE DIVISION.
+       MAIN-PARA.
+           MOVE WS-A TO WS-B WS-C.
+           COMPUTE WS-D ROUNDED = WS-A + WS-B * 2.
+           ADD WS-A 10 TO WS-B.
+           ADD WS-A TO WS-B GIVING WS-E.
+           IF WS-A > 0 AND FLAG-DONE
+               MOVE WS-CELL(WS-IDX) TO WS-C
+           END-IF.
+           READ IN-FILE INTO WS-REC.
+           GOBACK.
+";
+        let f = scan(src, "cbl");
+        let refs: Vec<(&str, FieldRefKind, i32)> = f
+            .cobol_field_refs
+            .iter()
+            .map(|r| (r.name.as_str(), r.kind, r.range[0] + 1))
+            .collect();
+        assert_eq!(
+            refs,
+            [
+                // MOVE WS-A TO WS-B WS-C
+                ("WS-A", FieldRefKind::Read, 18),
+                ("WS-B", FieldRefKind::Write, 18),
+                ("WS-C", FieldRefKind::Write, 18),
+                // COMPUTE WS-D ROUNDED = WS-A + WS-B * 2
+                ("WS-D", FieldRefKind::Write, 19),
+                ("WS-A", FieldRefKind::Read, 19),
+                ("WS-B", FieldRefKind::Read, 19),
+                // ADD WS-A 10 TO WS-B (without GIVING: WS-B read & written)
+                ("WS-A", FieldRefKind::Read, 20),
+                ("WS-B", FieldRefKind::Read, 20),
+                ("WS-B", FieldRefKind::Write, 20),
+                // ADD WS-A TO WS-B GIVING WS-E (with GIVING: WS-B read only, WS-E written)
+                ("WS-A", FieldRefKind::Read, 21),
+                ("WS-B", FieldRefKind::Read, 21),
+                ("WS-E", FieldRefKind::Write, 21),
+                // IF WS-A > 0 AND FLAG-DONE
+                ("WS-A", FieldRefKind::Read, 22),
+                ("FLAG-DONE", FieldRefKind::Read, 22),
+                // MOVE WS-CELL(WS-IDX) TO WS-C
+                ("WS-IDX", FieldRefKind::Read, 23),
+                ("WS-CELL", FieldRefKind::Read, 23),
+                ("WS-C", FieldRefKind::Write, 23),
+                // READ IN-FILE INTO WS-REC
+                ("WS-REC", FieldRefKind::Write, 25),
+            ]
+        );
+    }
+
+    #[test]
+    fn move_corresponding_expands_matching_child_fields() {
+        let src = "\
+       IDENTIFICATION DIVISION.
+       PROGRAM-ID. CORRDEMO.
+       DATA DIVISION.
+       WORKING-STORAGE SECTION.
+       01  WS-IN-REC.
+           05 CUST-ID         PIC 9(6).
+           05 CUST-NAME       PIC X(20).
+           05 IN-ONLY         PIC X(5).
+       01  WS-OUT-REC.
+           05 CUST-NAME       PIC X(20).
+           05 OUT-ONLY        PIC X(5).
+           05 CUST-ID         PIC 9(6).
+       PROCEDURE DIVISION.
+       MAIN-PARA.
+           MOVE CORRESPONDING WS-IN-REC TO WS-OUT-REC.
+           MOVE CORR WS-IN-REC TO WS-OUT-REC.
+           GOBACK.
+";
+        let f = scan(src, "cbl");
+        let refs: Vec<(&str, Option<&str>, FieldRefKind, i32)> = f
+            .cobol_field_refs
+            .iter()
+            .map(|r| (r.name.as_str(), r.within.as_deref(), r.kind, r.range[0] + 1))
+            .collect();
+        assert_eq!(
+            refs,
+            [
+                ("CUST-ID", Some("WS-IN-REC"), FieldRefKind::Read, 15),
+                ("CUST-ID", Some("WS-OUT-REC"), FieldRefKind::Write, 15),
+                ("CUST-NAME", Some("WS-IN-REC"), FieldRefKind::Read, 15),
+                ("CUST-NAME", Some("WS-OUT-REC"), FieldRefKind::Write, 15),
+                ("CUST-ID", Some("WS-IN-REC"), FieldRefKind::Read, 16),
+                ("CUST-ID", Some("WS-OUT-REC"), FieldRefKind::Write, 16),
+                ("CUST-NAME", Some("WS-IN-REC"), FieldRefKind::Read, 16),
+                ("CUST-NAME", Some("WS-OUT-REC"), FieldRefKind::Write, 16),
+            ]
+        );
     }
 }
