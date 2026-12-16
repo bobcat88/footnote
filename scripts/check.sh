@@ -18,12 +18,13 @@ elif [[ -x .venv/bin/python ]]; then PY=.venv/bin/python
 fi
 PY_SYS="$(pick_python python3 python || true)"
 
-# sccache can overflow the Windows command line (os error 206, #389); retry that step once without it.
+# sccache can overflow the Windows command line (os error 206, #389) or drop its server connection
+# (`sccache: error:`, e.g. os error 10054); retry that step once without it.
 cargo_retry() {
   local log status=0
   log="$(mktemp)"
   "$@" 2>&1 | tee "$log" || status=$?
-  if [[ $status -ne 0 ]] && grep -q 'os error 206' "$log"; then
+  if [[ $status -ne 0 ]] && grep -qE 'os error 206|sccache: error:' "$log"; then
     rm -f "$log"
     RUSTC_WRAPPER= "$@"
     return

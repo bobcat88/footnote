@@ -65,6 +65,9 @@ variables:
   DIST_LINUX_SHA256: 7fee44ff3ff71ed0064b32d4ec62fee6b58bd37c5887b12a86aedddc5af0c7b5
   DIST_WINDOWS_URL: https://github.com/axodotdev/cargo-dist/releases/download/v0.34.0/cargo-dist-x86_64-pc-windows-msvc.zip
   DIST_WINDOWS_SHA256: 7bb53fbc998321f77a3bbb044084a52747c8ed041cf6d6a604802aa57b9c80c6
+  # Advisory auditing in the weekly deps:report job (EmbarkStudios/cargo-deny).
+  CARGO_DENY_LINUX_URL: https://github.com/EmbarkStudios/cargo-deny/releases/download/0.22.3/cargo-deny-0.22.3-x86_64-unknown-linux-musl.tar.gz
+  CARGO_DENY_LINUX_SHA256: f035cdae94653ba549241b4ef9e442b35649e9f7f5c1ee462381571763a9ff8c
   # libclang for llama.cpp's bindings (bindgen); the hosted Windows image has no LLVM.
   LLVM_WINDOWS_URL: https://github.com/llvm/llvm-project/releases/download/llvmorg-23.1.5/LLVM-23.1.5-win64.msi
   LLVM_WINDOWS_SHA256: 288ab326377157a9e02e6fb9724914cc2b55963882d493a405f31dc66e837c12
@@ -978,11 +981,36 @@ docker:image:
         docker logout "$CI_REGISTRY"
       fi
 
+# Linux launcher compile check (webkit2gtk-4.1 / gtk3 / appindicator parity on Tauri/launcher updates).
+launcher:linux-check:
+  stage: verify
+  image: $RUST_IMAGE
+  tags: [$LINUX_RUNNER]
+  interruptible: true
+  timeout: 30m
+  needs: []
+  rules:
+    - if: $CI_PIPELINE_SOURCE == "merge_request_event"
+      changes:
+        - apps/launcher/src-tauri/**/*
+        - .gitlab-ci.yml
+      when: manual
+      allow_failure: true
+    - if: $CI_PIPELINE_SOURCE == "web"
+      when: manual
+      allow_failure: true
+  script:
+    - export DEBIAN_FRONTEND=noninteractive
+    - apt-get update -qq && apt-get install -y -qq --no-install-recommends build-essential pkg-config libwebkit2gtk-4.1-dev libayatana-appindicator3-dev librsvg2-dev libxdo-dev > /dev/null
+    - mkdir -p apps/launcher/dist
+    - cargo check --locked --manifest-path apps/launcher/src-tauri/Cargo.toml --all-targets
+
 # --- Weekly: what Dependabot did (ADR 0013) ---------------------------------------------------------------------------------
 
 # No bot account and no write token: this job opens nothing and pushes nothing. It fails, so the schedule's owner gets
-# GitLab's failed-pipeline mail, when THIRD-PARTY-NOTICES.md no longer matches the locks or a licence is off the allowlist,
-# and it lists the semver-compatible updates `cargo update` would make, for a person to apply with the local checks.
+# GitLab's failed-pipeline mail, when THIRD-PARTY-NOTICES.md no longer matches the locks, a licence is off the allowlist,
+# or cargo-deny reports a RustSec advisory or yanked crate, and it lists the semver-compatible updates `cargo update`
+# would make, for a person to apply with the local checks.
 deps:report:
   stage: verify
   image: $RUST_IMAGE
@@ -991,12 +1019,26 @@ deps:report:
   rules:
     - if: $CI_PIPELINE_SOURCE == "schedule"
   script:
-    - apt-get update -qq && apt-get install -y -qq --no-install-recommends python3 git > /dev/null
+    - apt-get update -qq && apt-get install -y -qq --no-install-recommends python3 git curl ca-certificates > /dev/null
+    - curl --proto '=https' --tlsv1.2 -sSfL -o /tmp/cargo-deny.tar.gz "$CARGO_DENY_LINUX_URL"
+    - echo "$CARGO_DENY_LINUX_SHA256  /tmp/cargo-deny.tar.gz" | sha256sum -c -
+    - tar -xzf /tmp/cargo-deny.tar.gz -C /tmp && install -m 0755 /tmp/cargo-deny-0.22.3-x86_64-unknown-linux-musl/cargo-deny /usr/local/bin/cargo-deny
     - git config --global --add safe.directory "$CI_PROJECT_DIR"
     - cargo update --dry-run --verbose 2>&1 | tee cargo-updates.txt
     - cargo update --dry-run --verbose --manifest-path apps/launcher/src-tauri/Cargo.toml 2>&1 | tee launcher-cargo-updates.txt
     - cargo update --dry-run --verbose --manifest-path crates/gguf-runtime/Cargo.toml 2>&1 | tee gguf-runtime-cargo-updates.txt
-    - python3 scripts/third_party.py --check
+    - |
+      deny_rc=0
+      : > cargo-advisories.txt
+      for manifest in Cargo.toml apps/launcher/src-tauri/Cargo.toml crates/gguf-runtime/Cargo.toml; do
+        printf '=== %s ===\n' "$manifest" >> cargo-advisories.txt
+        if ! cargo deny --manifest-path "$manifest" check advisories >> cargo-advisories.txt 2>&1; then
+          deny_rc=1
+        fi
+      done
+      cat cargo-advisories.txt
+      python3 scripts/third_party.py --check
+      exit "$deny_rc"
   artifacts:
     when: always
     expire_in: 4 weeks
@@ -1004,3 +1046,4 @@ deps:report:
       - cargo-updates.txt
       - launcher-cargo-updates.txt
       - gguf-runtime-cargo-updates.txt
+      - cargo-advisories.txt

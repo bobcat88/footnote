@@ -2454,6 +2454,8 @@ mod tests {
         out[dir_off + 64..dir_off + 66]
             .copy_from_slice(&((root_name.len() * 2) as u16).to_le_bytes());
         out[dir_off + 66] = 5; // Root Storage
+        out[dir_off + 68..dir_off + 72].copy_from_slice(&0xFFFF_FFFFu32.to_le_bytes()); // left_sibling = NOSTREAM
+        out[dir_off + 72..dir_off + 76].copy_from_slice(&0xFFFF_FFFFu32.to_le_bytes()); // right_sibling = NOSTREAM
         out[dir_off + 76..dir_off + 80].copy_from_slice(&1u32.to_le_bytes()); // child = 1
         out[dir_off + 116..dir_off + 120].copy_from_slice(&0xFFFF_FFFEu32.to_le_bytes());
 

@@ -295,9 +295,16 @@ fn warm_probe_latency_p95_is_under_five_milliseconds() {
     samples.sort_unstable();
     let p95 = samples[94];
     eprintln!("index_offer warm probe p95 = {p95:?}");
+    // Wall-clock p95 < 5 ms is contended under parallel check.sh load (#673); enforce strictly
+    // under FOOTNOTE_RUN_BENCHES=1 (idle machine) and keep a generous regression guard otherwise.
+    let limit = if std::env::var_os("FOOTNOTE_RUN_BENCHES").is_some_and(|v| v == "1") {
+        Duration::from_millis(5)
+    } else {
+        Duration::from_millis(250)
+    };
     assert!(
-        p95 < Duration::from_millis(5),
-        "warm p95 probe latency too high: {p95:?}"
+        p95 < limit,
+        "warm p95 probe latency too high: {p95:?} (limit {limit:?})"
     );
 }
 
