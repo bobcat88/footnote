@@ -175,6 +175,14 @@
   outline: 2px solid var(--acc); outline-offset: 2px; }
 .cmap-panel .hint { color: var(--mute); font-size: 13px; }
 .cmap-panel .chip { display: inline-block; font: 11px var(--f-mono); color: var(--mute); border: 1px solid var(--line); border-radius: 999px; padding: 0 7px; margin: 2px 2px 0 0; }
+.cmap-actions { display: flex; flex-wrap: wrap; gap: 0.5em; margin-top: 0.9em; }
+.cmap-actions .primary { margin-top: 0; }
+.cmap-notice { margin-top: 0.6em; font-size: var(--t-s); color: var(--mute); overflow-wrap: anywhere; }
+.nav-hist { display: inline-flex; align-items: center; gap: 0.35em; }
+.place-btn { width: 100%; display: flex; justify-content: space-between; align-items: baseline; gap: 0.6em; text-align: left;
+  background: none; border: 0; padding: 0.3em 0.4em; border-radius: var(--r-ctl); color: inherit; font: inherit; cursor: pointer; }
+.place-btn:hover { background: var(--panel); }
+.place-btn:focus-visible { outline: 2px solid var(--acc); outline-offset: 2px; }
 
 /* On-demand Inputs & Outputs split view (#16) & language layout segmented toggle: launcher palette tokens only. */
 .cmap-lang-switch { display: inline-flex; align-items: center; gap: 2px; padding: 2px 3px 2px 8px;
