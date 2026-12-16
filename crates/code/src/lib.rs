@@ -41,6 +41,10 @@ pub use refactor::{
     RefactorPlan, TextEdit, apply_plan, plan_refactor,
 };
 pub use sync::{Freshness, Reconciled, annotate, check, reconcile, sync, try_sync, updating};
+pub use ts::cpp_plugin::{
+    LANG_CPP_ABI_VERSION, LANG_CPP_ASSET, LANG_CPP_PLUGIN_ID, detect_cpp_sources,
+    load_cpp_language_from, plugin_path_in,
+};
 pub use ts::{import_counts, imports, imports_in_source, pypi_name};
 
 use anyhow::{Context, Result, bail};

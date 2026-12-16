@@ -42,6 +42,11 @@ pub const PDFIUM: &str = footnote_library::pdf::PDFIUM_PLUGIN_ID;
 pub const PDFIUM: &str = "pdfium";
 /// The optional ONNX Runtime plugin (#649): dynamic ONNX Runtime library for `ort-dynamic` builds.
 pub const ONNXRUNTIME: &str = footnote_search::encoder::ORT_PLUGIN_ID;
+/// The optional C++ tree-sitter grammar plugin (#386): dynamic C++ parsing without linking `tree-sitter-cpp`.
+#[cfg(feature = "code")]
+pub const LANG_CPP: &str = footnote_code::LANG_CPP_PLUGIN_ID;
+#[cfg(not(feature = "code"))]
+pub const LANG_CPP: &str = "lang-cpp";
 /// The plugin ABI this engine loads.
 pub const ABI_VERSION: u32 = footnote_search::device::PLUGIN_ABI_VERSION;
 #[cfg(feature = "library")]
@@ -49,6 +54,10 @@ const PDFIUM_ABI_VERSION: u32 = footnote_library::pdf::PDFIUM_ABI_VERSION;
 #[cfg(not(feature = "library"))]
 const PDFIUM_ABI_VERSION: u32 = 1;
 const ONNXRUNTIME_ABI_VERSION: u32 = footnote_search::encoder::ORT_ABI_VERSION;
+#[cfg(feature = "code")]
+const LANG_CPP_ABI_VERSION: u32 = footnote_code::LANG_CPP_ABI_VERSION;
+#[cfg(not(feature = "code"))]
+const LANG_CPP_ABI_VERSION: u32 = 1;
 /// This build's platform, as release files name it.
 pub use footnote_search::device::current_platform;
 
@@ -74,10 +83,23 @@ const PDFIUM_ASSET: &str = "libpdfium.dylib";
 #[cfg(all(unix, not(target_os = "macos")))]
 const PDFIUM_ASSET: &str = "libpdfium.so";
 
+#[cfg(feature = "code")]
+const LANG_CPP_ASSET: &str = footnote_code::LANG_CPP_ASSET;
+#[cfg(all(not(feature = "code"), windows))]
+const LANG_CPP_ASSET: &str = "footnote-lang-cpp-x86_64-pc-windows-msvc.dll";
+#[cfg(all(not(feature = "code"), target_os = "macos", target_arch = "aarch64"))]
+const LANG_CPP_ASSET: &str = "footnote-lang-cpp-aarch64-apple-darwin.dylib";
+#[cfg(all(not(feature = "code"), target_os = "macos", target_arch = "x86_64"))]
+const LANG_CPP_ASSET: &str = "footnote-lang-cpp-x86_64-apple-darwin.dylib";
+#[cfg(all(not(feature = "code"), unix, not(target_os = "macos")))]
+const LANG_CPP_ASSET: &str = "footnote-lang-cpp-x86_64-unknown-linux-gnu.so";
+
 /// Estimated download size of the PDFium shared library (ADR 0017: 7.47 MiB on Windows).
 const PDFIUM_ESTIMATED_BYTES: u64 = 7_830_000;
 /// Estimated download size of the ONNX Runtime shared library (#649).
 const ONNXRUNTIME_ESTIMATED_BYTES: u64 = 18_000_000;
+/// Estimated download size of the C++ tree-sitter grammar shared library (#386).
+const LANG_CPP_ESTIMATED_BYTES: u64 = 3_600_000;
 
 /// Where a plugin's file goes in the state folder.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -305,12 +327,33 @@ pub(crate) fn onnxruntime_spec(version: &str) -> PluginSpec {
     }
 }
 
+/// The C++ tree-sitter grammar plugin's manifest entry for release `version` (#386).
+pub(crate) fn lang_cpp_spec(version: &str) -> PluginSpec {
+    PluginSpec {
+        id: LANG_CPP,
+        name: "C++ tree-sitter grammar",
+        purpose: "Index C++ sources and headers (.cpp, .cc, .cxx, .hpp, .hh, .hxx) in Footnote Code without bundling tree-sitter-cpp",
+        trigger: "A Code project holds C++ source or header files",
+        platform: current_platform(),
+        asset_name: LANG_CPP_ASSET,
+        companions: &[],
+        version: version.to_string(),
+        abi_version: LANG_CPP_ABI_VERSION,
+        estimated_bytes: LANG_CPP_ESTIMATED_BYTES,
+        pinned_sha256: None,
+        install_kind: InstallKind::PluginDir,
+        release_base_url: RELEASE_API_BASE,
+        job_kind: "lang-cpp.download",
+    }
+}
+
 /// The plugins this engine knows.
 pub fn catalog() -> Vec<PluginSpec> {
     let specs = vec![
         gpu_spec(env!("CARGO_PKG_VERSION")),
         pdfium_spec(env!("CARGO_PKG_VERSION")),
         onnxruntime_spec(env!("CARGO_PKG_VERSION")),
+        lang_cpp_spec(env!("CARGO_PKG_VERSION")),
     ];
     #[cfg(feature = "llama")]
     let specs: Vec<PluginSpec> = specs
@@ -3075,5 +3118,86 @@ mod tests {
         assert_eq!(removed["removed"], true);
         assert!(!expected_bin.exists());
         assert!(!receipt_path(&state, ONNXRUNTIME).exists());
+    }
+
+    #[test]
+    fn the_lang_cpp_entry_describes_the_plugin_and_installs_verifies_and_removes() {
+        let spec = lang_cpp_spec(env!("CARGO_PKG_VERSION"));
+        assert_eq!(spec.id, LANG_CPP);
+        assert_eq!(spec.install_kind, InstallKind::PluginDir);
+        assert_eq!(spec.abi_version, LANG_CPP_ABI_VERSION);
+        assert_eq!(spec.job_kind, "lang-cpp.download");
+        assert!(spec.companions.is_empty());
+        assert!(spec.validate().is_ok());
+        #[cfg(windows)]
+        assert_eq!(
+            spec.asset_name,
+            "footnote-lang-cpp-x86_64-pc-windows-msvc.dll"
+        );
+        #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+        assert_eq!(
+            spec.asset_name,
+            "footnote-lang-cpp-aarch64-apple-darwin.dylib"
+        );
+        #[cfg(all(target_os = "macos", target_arch = "x86_64"))]
+        assert_eq!(
+            spec.asset_name,
+            "footnote-lang-cpp-x86_64-apple-darwin.dylib"
+        );
+        #[cfg(all(unix, not(target_os = "macos")))]
+        assert_eq!(
+            spec.asset_name,
+            "footnote-lang-cpp-x86_64-unknown-linux-gnu.so"
+        );
+        assert!(find(LANG_CPP).is_ok());
+        assert!(catalog().iter().any(|s| s.id == LANG_CPP));
+
+        let f = Fixture::new();
+        let state = f.state();
+        let expected_bin = state.join("plugins").join(LANG_CPP).join(spec.asset_name);
+        assert_eq!(spec.binary_path(&state), expected_bin);
+
+        let src_dir = tempfile::tempdir().unwrap();
+        let payload = b"fake-lang-cpp-shared-library";
+        let local_file = src_dir.path().join(spec.asset_name);
+        std::fs::write(&local_file, payload).unwrap();
+        let sig_text = crate::signing::sign_detached(
+            &f.pkcs8,
+            spec.asset_name,
+            &spec.version,
+            &footnote_core::hash(payload),
+        )
+        .unwrap();
+        let sig_file = src_dir.path().join(format!("{}.sig", spec.asset_name));
+        std::fs::write(&sig_file, &sig_text).unwrap();
+
+        // Offer-first consent: without --yes nothing is installed.
+        let offer_out =
+            install_with(&state, &spec, false, Some(&local_file), None, "", &f.ctx()).unwrap();
+        assert_eq!(offer_out["needs_consent"], true);
+        assert!(!expected_bin.exists());
+
+        // Consented local install places binary + receipt and verifies cleanly.
+        let done =
+            install_with(&state, &spec, true, Some(&local_file), None, "", &f.ctx()).unwrap();
+        assert_eq!(done["installed"], true, "{done}");
+        assert!(expected_bin.is_file());
+        assert!(verify_spec(&state, &spec, Some(f.policy())).is_ok());
+
+        let listed = list_with(&state, std::slice::from_ref(&spec), Some(f.policy()));
+        let row = &listed["plugins"][0];
+        assert_eq!(row["id"], LANG_CPP);
+        assert_eq!(row["installed"], true);
+        assert_eq!(row["verified"], true);
+
+        // Tampering with the installed binary must fail verification.
+        std::fs::write(&expected_bin, b"tampered").unwrap();
+        assert!(verify_readonly(&state, &spec, Some(f.policy())).is_err());
+
+        // Remove cleans up the binary and receipt.
+        let removed = remove_spec(&state, &spec).unwrap();
+        assert_eq!(removed["removed"], true);
+        assert!(!expected_bin.exists());
+        assert!(!receipt_path(&state, LANG_CPP).exists());
     }
 }
