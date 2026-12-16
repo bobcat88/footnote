@@ -1,5 +1,182 @@
 {
   "_comment": "Owner-reviewed tiers (mechanical | executor | reasoning) by issue number. Read by scripts/backlog_rank.py --tiers, which prints the agreement with its proposals. This is the labeled set #263 measures its classifier on. Add entries as {\"272\": {\"tier\": \"executor\", \"note\": \"why\"}}.",
   "version": 1,
-  "labels": {}
+  "labels": {
+    "12": {
+      "tier": "reasoning",
+      "note": "Six-system paired memory rematch requiring cross-system evaluation design and fair LLM/judge parity."
+    },
+    "16": {
+      "tier": "executor",
+      "note": "Structured QLoop visual critic pass over existing launcher screens."
+    },
+    "17": {
+      "tier": "executor",
+      "note": "Scoped icon family asset creation and integration."
+    },
+    "18": {
+      "tier": "executor",
+      "note": "Cross-platform Linux and macOS Tauri launcher CI packaging rather than new architecture."
+    },
+    "19": {
+      "tier": "reasoning",
+      "note": "LAN/tailnet mobile QR pairing involves networking, auth tokens, and security boundaries."
+    },
+    "20": {
+      "tier": "reasoning",
+      "note": "Encryption guardrail: live memory migration with rollback."
+    },
+    "21": {
+      "tier": "reasoning",
+      "note": "Encryption guardrail: QR key recovery and cross-machine restore."
+    },
+    "22": {
+      "tier": "reasoning",
+      "note": "Encryption guardrail: macOS and Linux OS keystore integration."
+    },
+    "23": {
+      "tier": "reasoning",
+      "note": "Encryption guardrail: independent security review."
+    },
+    "24": {
+      "tier": "reasoning",
+      "note": "Privacy/sensitivity classification for personal-corpus triage carries data-safety risk."
+    },
+    "25": {
+      "tier": "executor",
+      "note": "French OCR scoring rules and harness are already locked; remaining work is running approved real scans."
+    },
+    "26": {
+      "tier": "reasoning",
+      "note": "Encryption guardrail: encrypted Library corpus."
+    },
+    "27": {
+      "tier": "reasoning",
+      "note": "Conversion pipeline linking secure originals to editable Markdown via SHA-256."
+    },
+    "28": {
+      "tier": "executor",
+      "note": "Folder-by-folder operational migration once the conversion pipeline exists."
+    },
+    "30": {
+      "tier": "reasoning",
+      "note": "Multi-backend hardware speed grid (stage A3, llama.cpp, ROCm RX 6800) with tuning trade-offs."
+    },
+    "31": {
+      "tier": "reasoning",
+      "note": "Architectural storage-backend comparison (SQLite+Tantivy vs Postgres/LanceDB/HelixDB)."
+    },
+    "32": {
+      "tier": "executor",
+      "note": "Aggregating existing benchmark receipts into a final cross-layer ranking."
+    },
+    "40": {
+      "tier": "reasoning",
+      "note": "Evaluating, improving, or dropping curated skills requires qualitative and empirical judgment."
+    },
+    "41": {
+      "tier": "executor",
+      "note": "Standard launcher UI tab for skills search, themes, and toggles."
+    },
+    "42": {
+      "tier": "executor",
+      "note": "Displaying measured skill gain badges from existing evaluation data."
+    },
+    "54": {
+      "tier": "mechanical",
+      "note": "Running cargo bloat and build-time measurements and recording the numbers."
+    },
+    "55": {
+      "tier": "reasoning",
+      "note": "Evaluating runtime speed candidates (PGO, compio, SIMD) with profiling and regression gates."
+    },
+    "60": {
+      "tier": "reasoning",
+      "note": "Designing and measuring repeated-work harness learning."
+    },
+    "61": {
+      "tier": "executor",
+      "note": "Bounded client config/prompt benchmark pointing Codex and Gemini at footnote grep."
+    },
+    "64": {
+      "tier": "executor",
+      "note": "Repeatable benchmark run for one extra hook adapter per client."
+    },
+    "65": {
+      "tier": "reasoning",
+      "note": "Evaluating concise memory writes without losing decision quality requires retrieval judgment."
+    },
+    "66": {
+      "tier": "reasoning",
+      "note": "Measuring minimum code context for correct next actions requires agent-trajectory evaluation."
+    },
+    "68": {
+      "tier": "executor",
+      "note": "Hardware stress test of GPU embedding alongside a game/video; no broad code rewrite."
+    },
+    "72": {
+      "tier": "mechanical",
+      "note": "7-day telemetry observation and report on save asks and fix capture."
+    },
+    "73": {
+      "tier": "executor",
+      "note": "Follow-up recall and oracle checks for C/C++ unsafe-pattern analysis."
+    },
+    "265": {
+      "tier": "reasoning",
+      "note": "Calibrating and shipping routing priors from benchmark results."
+    },
+    "271": {
+      "tier": "executor",
+      "note": "Generating the picker vs static routing benchmark report from logged outcomes."
+    },
+    "272": {
+      "tier": "executor",
+      "note": "Well-scoped triage table and wave-picker wiring in backlog_rank.py."
+    },
+    "298": {
+      "tier": "reasoning",
+      "note": "C++ tree-sitter call-graph resolution (templates, namespaces, overloads, receivers)."
+    },
+    "302": {
+      "tier": "reasoning",
+      "note": "New C# language indexer with scip-dotnet ground-truth calibration."
+    },
+    "335": {
+      "tier": "executor",
+      "note": "Distilling an existing skill into the curated catalog."
+    },
+    "338": {
+      "tier": "reasoning",
+      "note": "Exploratory learned tier classifier spike across hardware backends."
+    },
+    "382": {
+      "tier": "reasoning",
+      "note": "Cross-client agent benchmark runner architecture for cost per accepted delivery."
+    },
+    "383": {
+      "tier": "reasoning",
+      "note": "Raising all language indexers to the 0.90 precision and recall bar."
+    },
+    "386": {
+      "tier": "reasoning",
+      "note": "Dynamic shared-library C++ grammar plugin loader, ABI checks, signing, and UX wiring."
+    },
+    "607": {
+      "tier": "executor",
+      "note": "Targeted single-platform CoreML EP benchmark on macOS."
+    },
+    "609": {
+      "tier": "executor",
+      "note": "Targeted GPU_TUNING and UMA zero-copy mmap verification on Apple Silicon."
+    },
+    "621": {
+      "tier": "mechanical",
+      "note": "Checklist verification of GGUF runtime CI release job outputs on the next tag."
+    },
+    "674": {
+      "tier": "mechanical",
+      "note": "Verifying live deps:report cargo-deny CI job once runner quota resets."
+    }
+  }
 }
