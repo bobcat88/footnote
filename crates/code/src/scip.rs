@@ -11,6 +11,9 @@ fn rule<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Rule, D::Error> {
     Ok(match String::deserialize(d)?.as_str() {
         "guess_receiver_name" => "guess_receiver_name",
         "propagated_literal" => "propagated_literal",
+        "cobol_read" => "cobol_read",
+        "cobol_write" => "cobol_write",
+        "cobol_redefines" => "cobol_redefines",
         _ => "",
     })
 }
@@ -53,6 +56,10 @@ pub struct Document {
 
 /// Role bit for a definition (`SymbolRole.Definition`).
 pub const DEFINITION: i32 = 1;
+/// Role bit for a write access (`SymbolRole.WriteAccess`).
+pub const WRITE_ACCESS: i32 = 4;
+/// Role bit for a read access (`SymbolRole.ReadAccess`).
+pub const READ_ACCESS: i32 = 8;
 /// Footnote's own flag, not SCIP's: a call the parser found inside macro arguments, which rust-analyzer's index leaves out
 /// (`assert_eq!(run(), 1)`, #197). Merged into a compiler-graded file, its link stays graded `resolved`.
 pub const MACRO_ARG: i32 = 1 << 30;

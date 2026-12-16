@@ -6,8 +6,8 @@ use super::{
     resolve_js_alias,
 };
 use crate::scip::{
-    DEFINITION, Document, GUESS, MACRO_ARG, Occurrence, PROPAGATED_LITERAL, Symbol, TEST,
-    Unresolved,
+    DEFINITION, Document, GUESS, MACRO_ARG, Occurrence, PROPAGATED_LITERAL, READ_ACCESS, Symbol,
+    TEST, Unresolved, WRITE_ACCESS,
 };
 use std::collections::HashSet;
 
@@ -24,11 +24,15 @@ pub(super) fn link_calls(
     project: &str,
     res: &Resolver<'_>,
     calls: &[Call],
+    cobol_field_refs: &[cobol::FieldRef],
     guesses: bool,
 ) -> Linked {
-    let mut linker = Linker::new(project, res, guesses);
+    let mut linker = Linker::new(project, res, calls, guesses);
     for c in calls {
         linker.link(c);
+    }
+    for r in cobol_field_refs {
+        linker.link_cobol_field(r);
     }
     Linked {
         docs: linker.docs,
@@ -124,7 +128,7 @@ struct Linker<'a> {
 }
 
 impl<'a> Linker<'a> {
-    fn new(project: &'a str, res: &'a Resolver<'a>, guesses: bool) -> Self {
+    fn new(project: &'a str, res: &'a Resolver<'a>, calls: &[Call], guesses: bool) -> Self {
         let t = res.t;
         let texts: Vec<String> = t
             .files
@@ -156,6 +160,7 @@ impl<'a> Linker<'a> {
             c_seen: c::visible(t.files, t.imports),
             cobol_ix: cobol::index(
                 t.defs,
+                calls,
                 |f| t.files[f].1 == Lang::Cobol,
                 |f| t.files[f].0.as_str(),
             ),
@@ -195,6 +200,30 @@ impl<'a> Linker<'a> {
             });
         }
         docs
+    }
+
+    fn link_cobol_field(&mut self, r: &cobol::FieldRef) {
+        let Some(target) = cobol::target_field(r, &self.cobol_ix) else {
+            return;
+        };
+        let (roles, rule) = match r.kind {
+            cobol::FieldRefKind::Read => (READ_ACCESS, "cobol_read"),
+            cobol::FieldRefKind::Write => (WRITE_ACCESS, "cobol_write"),
+            cobol::FieldRefKind::Redefines => (0, "cobol_redefines"),
+        };
+        let Some(doc) = self.docs.get_mut(r.file) else {
+            return;
+        };
+        let Some(def) = self.res.t.defs.get(target) else {
+            return;
+        };
+        doc.occurrences.push(Occurrence {
+            range: r.range,
+            symbol: symbol(self.project, self.res.t, def),
+            roles,
+            enclosing: None,
+            rule,
+        });
     }
 
     fn link(&mut self, c: &Call) {
@@ -538,6 +567,7 @@ fn symbol(project: &str, t: &Tables<'_>, d: &Def) -> String {
         match d.kind {
             "function" => "().",
             "module" => "/",
+            "value" => ".",
             _ => "#",
         }
     )

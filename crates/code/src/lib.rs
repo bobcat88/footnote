@@ -1726,6 +1726,10 @@ fn write_known(
                     "resolved"
                 } else if o.roles & scip::PROPAGATED_LITERAL != 0 {
                     "propagated_literal"
+                } else if o.roles & scip::WRITE_ACCESS != 0 {
+                    "write"
+                } else if o.roles & scip::READ_ACCESS != 0 {
+                    "read"
                 } else {
                     origin
                 };

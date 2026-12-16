@@ -210,12 +210,13 @@ enum Link {
 /// A definition's kind. An alias, so serde's derive does not read it as text borrowed from the input.
 type Kind = &'static str;
 
-/// A cached definition's kind, back to the `'static` text the parser gives it (`function`, `type` or `module`).
+/// A cached definition's kind, back to the `'static` text the parser gives it (`function`, `type`, `module` or `value`).
 fn def_kind<'de, D: serde::Deserializer<'de>>(d: D) -> Result<&'static str, D::Error> {
     match String::deserialize(d)?.as_str() {
         "function" => Ok("function"),
         "type" => Ok("type"),
         "module" => Ok("module"),
+        "value" => Ok("value"),
         other => Err(serde::de::Error::custom(format!("unknown kind {other}"))),
     }
 }
@@ -435,6 +436,8 @@ pub(crate) struct FileFacts {
     fp_types: Vec<String>,
     #[serde(default)]
     members: Vec<c::Member>,
+    #[serde(default)]
+    cobol_field_refs: Vec<cobol::FieldRef>,
 }
 
 impl FileFacts {
@@ -485,6 +488,7 @@ struct Extracted {
     supers: HashMap<(usize, String), Vec<String>>,
     /// Rust trait relations as written: (file, an `impl`'s type or a trait, the trait it implements or the supertrait) (#406).
     rust_links: Vec<(usize, String, String)>,
+    cobol_field_refs: Vec<cobol::FieldRef>,
 }
 
 /// A finished parser build, before `index_with` hands it on: `rules` is every link with the rule that made it.
@@ -511,7 +515,13 @@ fn parse(
     let facts = extract_all(&loaded.files, &loaded.seen, cache);
     let tables = resolve::Tables::new(&loaded, &facts);
     let resolver = resolve::Resolver::new(&tables, &facts.rust_links);
-    let linked = link::link_calls(project, &resolver, &facts.calls, guesses);
+    let linked = link::link_calls(
+        project,
+        &resolver,
+        &facts.calls,
+        &facts.cobol_field_refs,
+        guesses,
+    );
     Ok(Built {
         docs: linked.docs,
         resolved: linked.resolved,
@@ -674,6 +684,7 @@ impl Extracted {
             field_names: HashSet::new(),
             supers: HashMap::new(),
             rust_links: Vec::new(),
+            cobol_field_refs: Vec::new(),
         };
         let mut c_fp_types: HashSet<String> = HashSet::new();
         let mut c_members: Vec<(usize, c::Member)> = Vec::new();
@@ -707,6 +718,10 @@ impl Extracted {
                 .extend(facts.rust_links.into_iter().map(|(a, b)| (i, a, b)));
             c_fp_types.extend(facts.fp_types);
             c_members.extend(facts.members.into_iter().map(|m| (i, m)));
+            for mut r in facts.cobol_field_refs {
+                r.file = i;
+                x.cobol_field_refs.push(r);
+            }
         }
         // C members typed by a function pointer typedef (`lua_Alloc frealloc;`) are definitions: what `g->frealloc(..)` calls.
         for (i, m) in c_members {
@@ -8554,5 +8569,118 @@ procedure division.
                 ("app/proc/TRANREPT.prc".to_string(), "IEFBR14".to_string()),
             ]
         );
+    }
+
+    #[test]
+    fn cobol_data_items_and_field_usage_link_in_graph() {
+        let cpy = "       01  CPY-REC.
+           05 CPY-FIELD       PIC X(10).
+";
+        let prog = "       IDENTIFICATION DIVISION.
+       PROGRAM-ID. FIELDAPP.
+       DATA DIVISION.
+       WORKING-STORAGE SECTION.
+       COPY CPYREC.
+       01  WS-RAW             PIC X(10).
+       01  WS-VIEW REDEFINES WS-RAW.
+           05 WS-CODE         PIC X(4) OCCURS 2.
+       01  WS-SRC.
+           05 ITEM-A          PIC 9(4).
+           05 ITEM-B          PIC 9(4).
+       01  WS-DST.
+           05 ITEM-A          PIC 9(4).
+           05 ITEM-B          PIC 9(4).
+       01  WS-OUT             PIC 9(4).
+       PROCEDURE DIVISION.
+       MAIN-PARA.
+           MOVE CPY-FIELD TO WS-RAW.
+           COMPUTE WS-OUT = ITEM-A OF WS-SRC + 1.
+           ADD ITEM-B OF WS-SRC TO WS-OUT.
+           MOVE CORR WS-SRC TO WS-DST.
+           IF WS-OUT > 0
+               READ IN-FILE INTO WS-RAW
+           END-IF.
+           GOBACK.
+";
+        let t = tempfile::tempdir().unwrap();
+        let cpy_path = t.path().join("app/cpy/CPYREC.cpy");
+        let prog_path = t.path().join("app/cbl/FIELDAPP.cbl");
+        std::fs::create_dir_all(cpy_path.parent().unwrap()).unwrap();
+        std::fs::create_dir_all(prog_path.parent().unwrap()).unwrap();
+        std::fs::write(&cpy_path, cpy).unwrap();
+        std::fs::write(&prog_path, prog).unwrap();
+
+        let (docs, _, _) = parse(t.path(), "demo").unwrap();
+        let prog_doc = docs
+            .iter()
+            .find(|d| d.path == "app/cbl/FIELDAPP.cbl")
+            .unwrap();
+
+        // Data-item symbols carry level/PIC/REDEFINES/OCCURS metadata.
+        let view_sym = prog_doc
+            .symbols
+            .iter()
+            .find(|s| s.display_name == "WS-VIEW")
+            .unwrap();
+        assert_eq!(view_sym.signature, "01 WS-VIEW REDEFINES WS-RAW");
+        let code_sym = prog_doc
+            .symbols
+            .iter()
+            .find(|s| s.display_name == "WS-CODE")
+            .unwrap();
+        assert_eq!(code_sym.signature, "05 WS-CODE PIC X(4) OCCURS 2");
+
+        // REDEFINES reference edge points to WS-RAW.
+        let raw_sym = prog_doc
+            .symbols
+            .iter()
+            .find(|s| s.display_name == "WS-RAW")
+            .unwrap();
+        assert!(prog_doc.occurrences.iter().any(|o| {
+            o.symbol == raw_sym.symbol && o.rule == "cobol_redefines" && o.roles == 0
+        }));
+
+        // Copybook field CPY-FIELD is read via COPY CPYREC.
+        let cpy_doc = docs
+            .iter()
+            .find(|d| d.path == "app/cpy/CPYREC.cpy")
+            .unwrap();
+        let cpy_field_sym = cpy_doc
+            .symbols
+            .iter()
+            .find(|s| s.display_name == "CPY-FIELD")
+            .unwrap();
+        assert!(prog_doc.occurrences.iter().any(|o| {
+            o.symbol == cpy_field_sym.symbol && (o.roles & crate::scip::READ_ACCESS) != 0
+        }));
+
+        // WS-OUT is written by COMPUTE and ADD (read & written), and read by IF.
+        let out_sym = prog_doc
+            .symbols
+            .iter()
+            .find(|s| s.display_name == "WS-OUT")
+            .unwrap();
+        let out_reads = prog_doc
+            .occurrences
+            .iter()
+            .filter(|o| o.symbol == out_sym.symbol && (o.roles & crate::scip::READ_ACCESS) != 0)
+            .count();
+        let out_writes = prog_doc
+            .occurrences
+            .iter()
+            .filter(|o| o.symbol == out_sym.symbol && (o.roles & crate::scip::WRITE_ACCESS) != 0)
+            .count();
+        assert_eq!(out_reads, 2); // ADD target + IF
+        assert_eq!(out_writes, 2); // COMPUTE + ADD target
+
+        // MOVE CORR WS-SRC TO WS-DST expands to reads on WS-SRC's children and writes on WS-DST's children.
+        let dst_item_a = prog_doc
+            .symbols
+            .iter()
+            .find(|s| s.display_name == "ITEM-A" && s.symbol.contains(":12."))
+            .unwrap();
+        assert!(prog_doc.occurrences.iter().any(|o| {
+            o.symbol == dst_item_a.symbol && (o.roles & crate::scip::WRITE_ACCESS) != 0
+        }));
     }
 }
