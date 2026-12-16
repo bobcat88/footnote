@@ -164,6 +164,9 @@ class TestReleaseLocal(unittest.TestCase):
                 "footnote-x86_64-pc-windows-msvc-0.21.0.zip.sha256",
                 "ggml-vulkan.dll",
                 "ggml-vulkan.dll.sig",
+                "footnote-lang-cpp-x86_64-pc-windows-msvc.dll",
+                "footnote-lang-cpp-x86_64-pc-windows-msvc.dll.sha256",
+                "footnote-lang-cpp-x86_64-pc-windows-msvc.dll.sig",
                 "sha256.sum",
             ]
             for name in stale:
@@ -225,6 +228,45 @@ class TestReleaseLocal(unittest.TestCase):
             names = [p.name for p in copied]
             self.assertIn("footnote-gguf-runtime-x86_64-pc-windows-msvc.dll", names)
             self.assertTrue((out_dir / "footnote-gguf-runtime-x86_64-pc-windows-msvc.dll").is_file())
+
+    def test_collect_local_plugin_dlls_finds_lang_cpp_from_release_dir_and_plugins(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            lad = Path(tmp) / "localappdata"
+            target_dir = Path(tmp) / "target"
+            out_dir = Path(tmp) / "out"
+
+            (target_dir / "release").mkdir(parents=True)
+            (target_dir / "release" / "footnote_lang_cpp.dll").write_bytes(b"cpp-release")
+
+            copied = release_local.collect_local_plugin_dlls(
+                out_dir, local_app_data=lad, target_dir=target_dir, dry_run=False
+            )
+            names = [p.name for p in copied]
+            self.assertIn("footnote-lang-cpp-x86_64-pc-windows-msvc.dll", names)
+            self.assertEqual(
+                (out_dir / "footnote-lang-cpp-x86_64-pc-windows-msvc.dll").read_bytes(),
+                b"cpp-release",
+            )
+
+        with tempfile.TemporaryDirectory() as tmp:
+            lad = Path(tmp) / "localappdata"
+            target_dir = Path(tmp) / "target"
+            out_dir = Path(tmp) / "out"
+
+            (target_dir / "release").mkdir(parents=True)
+            plugin_dir = lad / "footnote" / "plugins" / "lang-cpp"
+            plugin_dir.mkdir(parents=True)
+            (plugin_dir / "footnote-lang-cpp-x86_64-pc-windows-msvc.dll").write_bytes(b"cpp-installed")
+
+            copied = release_local.collect_local_plugin_dlls(
+                out_dir, local_app_data=lad, target_dir=target_dir, dry_run=False
+            )
+            names = [p.name for p in copied]
+            self.assertIn("footnote-lang-cpp-x86_64-pc-windows-msvc.dll", names)
+            self.assertEqual(
+                (out_dir / "footnote-lang-cpp-x86_64-pc-windows-msvc.dll").read_bytes(),
+                b"cpp-installed",
+            )
 
     def test_package_and_sign_includes_plugin_dlls(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:

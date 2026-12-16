@@ -179,11 +179,23 @@ def collect_local_plugin_dlls(
         ]
     )
 
+    lang_cpp_candidates: list[Path] = []
+    if default_target:
+        lang_cpp_candidates.append(ROOT / "crates" / "lang-cpp" / "target" / "release" / "footnote_lang_cpp.dll")
+    lang_cpp_candidates.extend(
+        [
+            release_dir / "footnote_lang_cpp.dll",
+            local_app_data / "footnote" / "plugins" / "lang-cpp" / "footnote-lang-cpp-x86_64-pc-windows-msvc.dll",
+            local_app_data / "footnote" / "plugins" / "lang-cpp" / "footnote_lang_cpp.dll",
+        ]
+    )
+
     plugin_sources: tuple[tuple[str, tuple[Path, ...]], ...] = (
         ("ggml-vulkan.dll", (local_app_data / "footnote" / "gpu" / "ggml-vulkan.dll",)),
         ("pdfium.dll", (local_app_data / "footnote" / "plugins" / "pdfium" / "pdfium.dll",)),
         ("onnxruntime.dll", (local_app_data / "footnote" / "plugins" / "onnxruntime" / "onnxruntime.dll",)),
         ("footnote-gguf-runtime-x86_64-pc-windows-msvc.dll", tuple(gguf_candidates)),
+        ("footnote-lang-cpp-x86_64-pc-windows-msvc.dll", tuple(lang_cpp_candidates)),
     )
 
     out_dir.mkdir(parents=True, exist_ok=True)
@@ -320,7 +332,8 @@ def build_artifacts(
 
     if dry_run:
         print(f"[dry-run] cargo build --locked --release (in {root})")
-        print(f"[dry-run] optional: cargo build --release --locked --manifest-path crates/gguf-runtime/Cargo.toml")
+        print("[dry-run] optional: cargo build --release --locked --manifest-path crates/gguf-runtime/Cargo.toml")
+        print("[dry-run] optional: cargo build --release --locked --manifest-path crates/lang-cpp/Cargo.toml")
         if iscc is not None:
             print(f"[dry-run] build apps/launcher and run {iscc} installer/footnote.iss -> {out_dir / setup_name}")
         else:
@@ -376,6 +389,28 @@ def build_artifacts(
                 break
         except ReleaseError as err:
             print(f"warning: optional gguf-runtime build skipped/failed: {err}", file=sys.stderr)
+
+    lang_cpp_manifest = root / "crates" / "lang-cpp" / "Cargo.toml"
+    if lang_cpp_manifest.is_file():
+        lang_cpp_cmd = [
+            "cargo",
+            "build",
+            "--release",
+            "--locked",
+            "--manifest-path",
+            str(lang_cpp_manifest),
+        ]
+        try:
+            _run(lang_cpp_cmd, cwd=root, runner=runner)
+            lang_cpp_src = root / "crates" / "lang-cpp" / "target" / "release" / "footnote_lang_cpp.dll"
+            if not lang_cpp_src.is_file():
+                lang_cpp_src = release_dir / "footnote_lang_cpp.dll"
+            if lang_cpp_src.is_file():
+                lang_cpp_dst = out_dir / "footnote-lang-cpp-x86_64-pc-windows-msvc.dll"
+                shutil.copy2(lang_cpp_src, lang_cpp_dst)
+                built.append(lang_cpp_dst)
+        except ReleaseError as err:
+            print(f"warning: optional lang-cpp build skipped/failed: {err}", file=sys.stderr)
 
     engine_cmd = ["cargo", "build", "--locked", "--release"]
     engine_env: dict[str, str] = {}
