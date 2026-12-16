@@ -2,8 +2,8 @@
 //! names one, or is reported unresolved with its nearest candidates. Precision over recall: two candidates abstain.
 use super::resolve::{Resolver, Tables};
 use super::{
-    Base, Call, Def, Lang, Step, binds_locally, c, cobol, first, is_ident, jcl, narrow, package_of,
-    resolve_js_alias,
+    Base, Call, Def, Lang, Step, binds_locally, c, cobol, first, hlasm, is_ident, jcl, narrow,
+    package_of, resolve_js_alias,
 };
 use crate::scip::{
     DEFINITION, Document, GUESS, MACRO_ARG, Occurrence, PROPAGATED_LITERAL, READ_ACCESS, Symbol,
@@ -125,6 +125,8 @@ struct Linker<'a> {
     cobol_ix: cobol::Index,
     /// JCL: the procs and datasets of the project, by upper-case name.
     jcl_ix: jcl::Index,
+    /// HLASM: CSECT/RSECT/ENTRY entry points and macro/copybook files, by upper-case name.
+    hlasm_ix: hlasm::Index,
 }
 
 impl<'a> Linker<'a> {
@@ -165,6 +167,7 @@ impl<'a> Linker<'a> {
                 |f| t.files[f].0.as_str(),
             ),
             jcl_ix: jcl::index(t.defs, |f| t.files[f].1 == Lang::Jcl),
+            hlasm_ix: hlasm::index(t.defs, |f| t.files[f].1 == Lang::Hlasm),
         }
     }
 
@@ -236,6 +239,7 @@ impl<'a> Linker<'a> {
             && lang != Lang::C
             && lang != Lang::Cobol
             && lang != Lang::Jcl
+            && lang != Lang::Hlasm
             && binds_locally(
                 &self.texts[c.file],
                 &self.starts[c.file],
@@ -275,8 +279,14 @@ impl<'a> Linker<'a> {
                     &self.c_seen[c.file],
                 ));
             }
-            Lang::Cobol => return Target::found(cobol::target(c, &self.cobol_ix)),
+            Lang::Cobol => {
+                return Target::found(
+                    cobol::target(c, &self.cobol_ix)
+                        .or_else(|| hlasm::target_from_cobol(c, &self.hlasm_ix)),
+                );
+            }
             Lang::Jcl => return Target::found(jcl::target(c, &self.jcl_ix, &self.cobol_ix)),
+            Lang::Hlasm => return Target::found(hlasm::target(c, &self.hlasm_ix, &self.cobol_ix)),
             _ => {}
         }
         if let Some((d, rule)) = self.typed(s) {
