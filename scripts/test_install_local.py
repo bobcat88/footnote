@@ -213,6 +213,54 @@ class TestInstallLocal(unittest.TestCase):
             Path(r"D:\t\x"),
         )
 
+    def test_launcher_dry_run_and_command_planning(self) -> None:
+        self.assertEqual(
+            install_local.build_launcher_cmd(),
+            ["npx", "tauri", "build", "--no-bundle"],
+        )
+        with tempfile.TemporaryDirectory() as tmp:
+            buf = io.StringIO()
+            with redirect_stdout(buf):
+                rc = install_local.main(["--install-dir", tmp, "--launcher", "--dry-run"])
+            self.assertEqual(rc, 0)
+            plan = json.loads(buf.getvalue())
+            self.assertTrue(plan["launcher"])
+            self.assertEqual(plan["launcher_cmd"], ["npx", "tauri", "build", "--no-bundle"])
+            self.assertEqual(plan["launcher_cwd"], str(Path("apps") / "launcher"))
+            self.assertEqual(
+                plan["launcher_target_exe"],
+                str(Path(tmp) / "footnote-launcher.exe"),
+            )
+
+    def test_launcher_built_exe_resolution_respects_cargo_target_dir(self) -> None:
+        self.assertEqual(
+            install_local.launcher_built_exe({}),
+            Path("apps") / "launcher" / "src-tauri" / "target" / "release" / "footnote-launcher.exe",
+        )
+        self.assertEqual(
+            install_local.launcher_built_exe({"CARGO_TARGET_DIR": r"D:\t\x"}),
+            Path(r"D:\t\x") / "release" / "footnote-launcher.exe",
+        )
+
+    def test_install_launcher_binary_rotates_existing(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            built = root / "target" / "release" / "footnote-launcher.exe"
+            built.parent.mkdir(parents=True)
+            built.write_bytes(b"new-launcher")
+
+            install_dir = root / "install"
+            install_dir.mkdir()
+            old = install_dir / "footnote-launcher.exe"
+            old.write_bytes(b"old-launcher")
+
+            now = dt.datetime(2026, 12, 16, 9, 0, 0)
+            dest = install_local.install_binary(built, install_dir, now=now)
+            self.assertEqual(dest.read_bytes(), b"new-launcher")
+            rotated = install_dir / "footnote-launcher.exe.replaced-20261216-090000"
+            self.assertTrue(rotated.is_file())
+            self.assertEqual(rotated.read_bytes(), b"old-launcher")
+
 
 if __name__ == "__main__":
     unittest.main()

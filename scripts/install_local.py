@@ -23,6 +23,8 @@ BINARY_MARKERS = (b"llama.dll", b"ggml-vulkan.dll", b"footnote_gguf")
 # What installers and local builds before #458 put beside the engine; the engine no longer loads them from there.
 LLAMA_DLLS = ("llama.dll", "ggml.dll", "ggml-base.dll", "llama-common.dll")
 RUNTIME_MANIFEST = Path("crates") / "gguf-runtime" / "Cargo.toml"
+LAUNCHER_DIR = Path("apps") / "launcher"
+LAUNCHER_EXE = "footnote-launcher.exe"
 
 
 def default_install_dir(
@@ -147,6 +149,29 @@ def build_cargo_cmd(features: str) -> list[str]:
     if features:
         cmd.extend(["--features", features])
     return cmd
+
+
+def build_launcher_cmd() -> list[str]:
+    """Build the Tauri CLI command list for the launcher release binary."""
+    return ["npx", "tauri", "build", "--no-bundle"]
+
+
+def launcher_target_dir(
+    env: Mapping[str, str],
+    launcher_dir: Path = LAUNCHER_DIR,
+) -> Path:
+    """Cargo target directory for apps/launcher: CARGO_TARGET_DIR when set, else src-tauri/target."""
+    if env.get("CARGO_TARGET_DIR"):
+        return Path(env["CARGO_TARGET_DIR"])
+    return launcher_dir / "src-tauri" / "target"
+
+
+def launcher_built_exe(
+    env: Mapping[str, str],
+    launcher_dir: Path = LAUNCHER_DIR,
+) -> Path:
+    """Resolve the built footnote-launcher.exe path."""
+    return launcher_target_dir(env, launcher_dir=launcher_dir) / "release" / LAUNCHER_EXE
 
 
 def stale_llama_dlls(install_dir: Path) -> list[Path]:
@@ -349,6 +374,11 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
         help="Also build crates/gguf-runtime and place it in the state folder for this machine (local build, unsigned).",
     )
     parser.add_argument(
+        "--launcher",
+        action="store_true",
+        help="Also rebuild and rotate footnote-launcher.exe via npx tauri build --no-bundle in apps/launcher.",
+    )
+    parser.add_argument(
         "--dry-run",
         action="store_true",
         help="Print planned build/install JSON without building or copying.",
@@ -390,8 +420,14 @@ def main(argv: Sequence[str] | None = None) -> int:
             "target_exe": str(target_exe),
             "expect_gpu_module": use_gpu_module,
             "gguf_runtime": args.gguf_runtime,
+            "launcher": args.launcher,
             "stale_llama_dlls": [str(p) for p in stale_llama_dlls(install_dir)],
         }
+        if args.launcher:
+            plan["launcher_cmd"] = build_launcher_cmd()
+            plan["launcher_cwd"] = str(LAUNCHER_DIR)
+            plan["launcher_built_exe"] = str(launcher_built_exe(env))
+            plan["launcher_target_exe"] = str(install_dir / LAUNCHER_EXE)
         print(json.dumps(plan, indent=2))
         return 0
 
@@ -407,6 +443,20 @@ def main(argv: Sequence[str] | None = None) -> int:
         receipt = install_gguf_runtime(installed_exe, runtime_target_dir(env), env)
         print(f"Placed the GGUF runtime ({receipt})")
     print(f"Installed {installed_exe} (gpu_module={use_gpu_module})")
+    if args.launcher:
+        launcher_cmd = build_launcher_cmd()
+        launcher_cmd[0] = shutil.which(launcher_cmd[0]) or launcher_cmd[0]
+        launcher_res = subprocess.run(launcher_cmd, cwd=LAUNCHER_DIR, env=env, check=False)
+        if launcher_res.returncode != 0:
+            return launcher_res.returncode
+        built_launcher = launcher_built_exe(env)
+        if not built_launcher.is_file():
+            raise RuntimeError(f"missing built launcher binary: {built_launcher}")
+        had_existing_launcher = (install_dir / LAUNCHER_EXE).exists()
+        installed_launcher = install_binary(built_launcher, install_dir)
+        print(f"Installed {installed_launcher}")
+        if had_existing_launcher:
+            print("Note: if footnote-launcher.exe is currently running in the tray, restart it to use the updated binary.")
     return 0
 
 
