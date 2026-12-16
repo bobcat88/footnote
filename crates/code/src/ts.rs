@@ -15,6 +15,7 @@ use tree_sitter::{Language, Node, Parser, Query, QueryCursor, Tree};
 mod c;
 pub(crate) mod cobol;
 pub(crate) mod cpp_plugin;
+pub(crate) mod hlasm;
 pub(crate) mod jcl;
 mod link;
 mod resolve;
@@ -31,6 +32,7 @@ enum Lang {
     C,
     Cobol,
     Jcl,
+    Hlasm,
 }
 
 fn lang_of(path: &str) -> Option<Lang> {
@@ -49,6 +51,9 @@ fn lang_of(path: &str) -> Option<Lang> {
             Lang::Cobol
         }
         "jcl" | "proc" | "prc" | "JCL" | "PROC" | "PRC" => Lang::Jcl,
+        "hlasm" | "mlc" | "hlasm390" | "asm" | "s" | "HLASM" | "MLC" | "HLASM390" | "ASM" | "S" => {
+            Lang::Hlasm
+        }
         _ => return None,
     })
 }
@@ -65,6 +70,7 @@ pub(crate) fn lang_name(path: &str) -> Option<&'static str> {
         Lang::C => "c",
         Lang::Cobol => "cobol",
         Lang::Jcl => "jcl",
+        Lang::Hlasm => "hlasm",
     })
 }
 
@@ -79,8 +85,8 @@ pub(crate) fn lang_cache_key(path: &str) -> Option<&'static str> {
         Lang::Java => "java",
         Lang::Go => "go",
         Lang::C => "c",
-        // `cobol::extract` and `jcl::extract` record path-relative metadata (`file` / program / proc fallback), so skip cross-project sharing.
-        Lang::Cobol | Lang::Jcl => return None,
+        // `cobol::extract`, `jcl::extract`, and `hlasm::extract` record path-relative metadata, so skip cross-project sharing.
+        Lang::Cobol | Lang::Jcl | Lang::Hlasm => return None,
     })
 }
 
@@ -123,7 +129,7 @@ fn grammar(l: Lang) -> Option<(Language, &'static str, &'static str)> {
             "(import_spec) @imp",
         ),
         Lang::C => (tree_sitter_c::LANGUAGE.into(), c::TYPES, c::INCLUDES),
-        Lang::Cobol | Lang::Jcl => return None,
+        Lang::Cobol | Lang::Jcl | Lang::Hlasm => return None,
     })
 }
 
@@ -572,6 +578,10 @@ fn load(root: &Path, all: Vec<String>, max_files: usize, max_bytes: u64) -> Load
             &mut clean_dirs,
             &mut bad_dirs,
         ) {
+            // `.asm`/`.s` files are HLASM only when they contain mainframe HLASM markers (never x86/ARM).
+            if l == Lang::Hlasm && hlasm::needs_marker_sniff(&rel) && !hlasm::looks_like_hlasm(&b) {
+                continue;
+            }
             // Deterministic: the first file that would pass the budget ends the walk, so a later small file is not
             // taken in its place and the same repository always yields the same set.
             let len = b.len() as u64;
@@ -846,6 +856,11 @@ fn extract_files(
                 // A line scanner, no grammar.
                 let mut f = FileFacts::default();
                 jcl::extract(src, path, &mut f);
+                f
+            } else if *l == Lang::Hlasm {
+                // A line scanner, no grammar.
+                let mut f = FileFacts::default();
+                hlasm::extract(src, path, &mut f);
                 f
             } else {
                 extract(l, src, &mut w, &compiled, rust_fields, closure_macros)
@@ -4072,7 +4087,7 @@ fn bindings(l: Lang, text: &str) -> Vec<(String, String)> {
             };
             vec![(bound, module)]
         }
-        Lang::Cobol | Lang::Jcl => vec![],
+        Lang::Cobol | Lang::Jcl | Lang::Hlasm => vec![],
         // `#include "a/b.h"`: bound by its path as written, so a lookup by function name never meets it.
         Lang::C => {
             let path = c::include_path(text);
@@ -4318,7 +4333,7 @@ fn last_import_keyword_end(l: Lang, bytes: &[u8]) -> Option<usize> {
                 .as_ref()?,
             true,
         ),
-        Lang::Java | Lang::C | Lang::Cobol | Lang::Jcl => return None,
+        Lang::Java | Lang::C | Lang::Cobol | Lang::Jcl | Lang::Hlasm => return None,
     };
 
     let mut last_end = None;
@@ -4694,7 +4709,7 @@ fn outside_import_lang(l: Lang, module: &str) -> Option<&'static str> {
         Lang::Js | Lang::Ts | Lang::Tsx => (!module.starts_with("node:")
             && !NODE_BUILTINS.split(' ').any(|s| s == head))
         .then_some("javascript"),
-        Lang::Java | Lang::C | Lang::Cobol | Lang::Jcl => None,
+        Lang::Java | Lang::C | Lang::Cobol | Lang::Jcl | Lang::Hlasm => None,
     }
 }
 
@@ -4736,7 +4751,7 @@ fn source_import_queries(l: Lang) -> Option<&'static SourceImportQueries> {
         Lang::Js => &JS,
         Lang::Ts => &TS,
         Lang::Tsx => &TSX,
-        Lang::Java | Lang::C | Lang::Cobol | Lang::Jcl => return None,
+        Lang::Java | Lang::C | Lang::Cobol | Lang::Jcl | Lang::Hlasm => return None,
     };
     slot.get_or_init(|| {
         let (language, _, default_imp) = grammar(l)?;
@@ -4824,7 +4839,7 @@ pub fn imports_in_source(lang: &str, text: &str) -> Vec<(&'static str, String)> 
                     }
                 }
             }
-            Lang::Java | Lang::C | Lang::Cobol | Lang::Jcl => {}
+            Lang::Java | Lang::C | Lang::Cobol | Lang::Jcl | Lang::Hlasm => {}
         }
     }
     if let Some(dyn_q) = qs.dynamic_query.as_ref()
@@ -4937,9 +4952,12 @@ fn import_counts_with_stats(
     let mut js_stems: HashSet<String> = HashSet::new();
     let mut held: u64 = 0;
     for rel in &all {
-        let Some(l) =
-            lang_of(rel).filter(|l| !matches!(l, Lang::Java | Lang::C | Lang::Cobol | Lang::Jcl))
-        else {
+        let Some(l) = lang_of(rel).filter(|l| {
+            !matches!(
+                l,
+                Lang::Java | Lang::C | Lang::Cobol | Lang::Jcl | Lang::Hlasm
+            )
+        }) else {
             continue;
         };
         if files.len() >= max_files {
@@ -8683,5 +8701,136 @@ procedure division.
         assert!(prog_doc.occurrences.iter().any(|o| {
             o.symbol == dst_item_a.symbol && (o.roles & crate::scip::WRITE_ACCESS) != 0
         }));
+    }
+
+    #[test]
+    fn hlasm_and_cobol_cross_language_calls_link_in_graph() {
+        let cob_caller = "\
+       IDENTIFICATION DIVISION.
+       PROGRAM-ID. MAINCOB.
+       PROCEDURE DIVISION.
+           CALL 'ASMSUB'.
+           CALL 'ALTENT'.
+           STOP RUN.
+";
+        let cob_callee = "\
+       IDENTIFICATION DIVISION.
+       PROGRAM-ID. COBPROG.
+       PROCEDURE DIVISION.
+           GOBACK.
+";
+        let hlasm_sub = "\
+ASMSUB   CSECT
+         ENTRY ALTENT
+         COPY  MYMAC
+         CALL  COBPROG,(PARM1)
+         LINK  EP=COBPROG
+         BR    14
+";
+        let hlasm_mac = "\
+MYMAC    DSECT
+FLD1     DS    CL8
+";
+        let x86_asm = "\
+; generic x86 assembly
+section .text
+global _start
+_start:
+    mov rax, 60
+    syscall
+";
+        let arm_s = "\
+// generic ARM64 assembly
+.global main
+main:
+    mov x0, #0
+    ret
+";
+        let t = tempfile::tempdir().unwrap();
+        let files = [
+            ("app/cbl/MAINCOB.cbl", cob_caller),
+            ("app/cbl/COBPROG.cbl", cob_callee),
+            ("app/asm/ASMSUB.asm", hlasm_sub),
+            ("app/mac/MYMAC.hlasm", hlasm_mac),
+            ("native/x86.asm", x86_asm),
+            ("native/arm.s", arm_s),
+        ];
+        for (rel, body) in files {
+            let p = t.path().join(rel);
+            std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+            std::fs::write(&p, body).unwrap();
+        }
+
+        let (docs, _, _) = parse(t.path(), "demo").unwrap();
+        // Generic x86/ARM files must NOT be classified or indexed as HLASM.
+        assert!(!docs.iter().any(|d| d.path == "native/x86.asm"));
+        assert!(!docs.iter().any(|d| d.path == "native/arm.s"));
+        assert!(docs.iter().any(|d| d.path == "app/asm/ASMSUB.asm"));
+        assert!(docs.iter().any(|d| d.path == "app/mac/MYMAC.hlasm"));
+
+        let (_syms, rules) = c_project(&files);
+        // COBOL CALL 'ASMSUB' -> HLASM CSECT
+        assert!(
+            rules.iter().any(|r| r.starts_with("app/cbl/MAINCOB.cbl\t")
+                && r.ends_with("\tASMSUB\tapp/asm/ASMSUB.asm\thlasm_entry")),
+            "{rules:?}"
+        );
+        // COBOL CALL 'ALTENT' -> HLASM ENTRY
+        assert!(
+            rules.iter().any(|r| r.starts_with("app/cbl/MAINCOB.cbl\t")
+                && r.ends_with("\tALTENT\tapp/asm/ASMSUB.asm\thlasm_entry")),
+            "{rules:?}"
+        );
+        // HLASM CALL COBPROG -> COBOL PROGRAM-ID
+        assert!(
+            rules.iter().any(|r| r.starts_with("app/asm/ASMSUB.asm\t")
+                && r.ends_with("\tCOBPROG\tapp/cbl/COBPROG.cbl\thlasm_call")),
+            "{rules:?}"
+        );
+        // HLASM LINK EP=COBPROG -> COBOL PROGRAM-ID
+        assert!(
+            rules.iter().any(|r| r.starts_with("app/asm/ASMSUB.asm\t")
+                && r.ends_with("\tCOBPROG\tapp/cbl/COBPROG.cbl\thlasm_link")),
+            "{rules:?}"
+        );
+        // HLASM COPY MYMAC -> HLASM macro/DSECT file
+        assert!(
+            rules.iter().any(|r| r.starts_with("app/asm/ASMSUB.asm\t")
+                && r.ends_with("\tMYMAC\tapp/mac/MYMAC.hlasm\thlasm_copy")),
+            "{rules:?}"
+        );
+
+        // End-to-end SQLite index_fast check.
+        let db = t.path().join(".footnote/code.db");
+        crate::index_fast(t.path(), &db).unwrap();
+        let conn = crate::open_reader(&db).unwrap();
+        let ref_count: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM refs r
+                 JOIN symbols s ON s.id = r.symbol_id
+                 WHERE s.name = 'ASMSUB'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(ref_count, 1);
+        let cob_ref_count: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM refs r
+                 JOIN symbols s ON s.id = r.symbol_id
+                 WHERE s.name = 'COBPROG'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(cob_ref_count, 2);
+        let native_docs: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM files WHERE path IN ('native/x86.asm', 'native/arm.s')",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(native_docs, 0);
     }
 }

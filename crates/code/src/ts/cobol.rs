@@ -1956,6 +1956,14 @@ impl Index {
             _ => None,
         }
     }
+
+    /// Look up a unique COBOL copybook definition by upper-case stem.
+    pub(super) fn copybook(&self, name: &str) -> Option<usize> {
+        match copybook_files(name, self) {
+            [one] => Some(one.def),
+            _ => None,
+        }
+    }
 }
 
 struct Copybook {
