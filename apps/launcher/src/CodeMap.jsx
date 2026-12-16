@@ -13,9 +13,15 @@ import {
   Route,
   Search,
   SlidersHorizontal,
+  Sparkles,
   X,
 } from "lucide-react";
 import "./codemap.css";
+import {
+  constellationNeighbors,
+  layoutConstellation,
+  prefersReducedMotion,
+} from "./codeMap/coolView.js";
 import { footnote, num } from "./data.js";
 import {
   IO_CATEGORIES,
@@ -276,7 +282,7 @@ export default function CodeMap({
   onSnapshot,
   onNavigate,
 }) {
-  const stage = useRef(null), vp = useRef(null), measure = useRef(null);
+  const stage = useRef(null), vp = useRef(null), coolVp = useRef(null), measure = useRef(null);
   const drawn = useRef(null);
   const view = useRef({ x: 0, y: 0, k: 1 });
   const pendingRestoreRef = useRef(null);
@@ -295,6 +301,9 @@ export default function CodeMap({
     const next = saveLangLayout(mode);
     setLangLayout(next);
   }, []);
+  const [coolView, setCoolView] = useState(false);
+  const [hoveredId, setHoveredId] = useState(null);
+  const [reducedMotion, setReducedMotion] = useState(() => prefersReducedMotion());
   const [ioOpen, setIoOpen] = useState(Boolean(ioRequested));
   const [ioState, setIoState] = useState({ status: "idle" });
   const [ioReloadSeq, setIoReloadSeq] = useState(0);
@@ -306,7 +315,16 @@ export default function CodeMap({
   const prevRequested = useRef(Boolean(ioRequested));
   const at = trail[trail.length - 1];
   const engine = at === "engine";
-  const reduced = typeof matchMedia !== "undefined" && matchMedia("(prefers-reduced-motion: reduce)").matches;
+  const reduced = reducedMotion;
+
+  useEffect(() => {
+    if (typeof window === "undefined" || typeof window.matchMedia !== "function") return;
+    const mq = window.matchMedia("(prefers-reduced-motion: reduce)");
+    const sync = () => setReducedMotion(Boolean(mq.matches));
+    sync();
+    mq.addEventListener?.("change", sync);
+    return () => mq.removeEventListener?.("change", sync);
+  }, []);
 
   // Sync with the top-level Code tab (`#/code/io` vs `#/code/map`) without auto-running on startup.
   useEffect(() => {
@@ -340,21 +358,28 @@ export default function CodeMap({
 
   const apply = useCallback(() => {
     const { x, y, k } = view.current;
-    vp.current?.setAttribute("transform", `translate(${x},${y}) scale(${k})`);
+    const tr = `translate(${x},${y}) scale(${k})`;
+    vp.current?.setAttribute("transform", tr);
+    coolVp.current?.setAttribute("transform", tr);
     if (stage.current) {
       stage.current.style.backgroundSize = `${24 * k}px ${24 * k}px`;
       stage.current.style.backgroundPosition = `${x}px ${y}px`;
     }
   }, []);
+  const constellation = useMemo(
+    () => (coolView && level.L ? layoutConstellation(level.L, { reducedMotion }) : null),
+    [coolView, level.L, reducedMotion],
+  );
   // The whole level, centred below the caption and above the legend.
   const fit = useCallback(() => {
-    const G = level.G, s = stage.current;
+    const G = coolView ? constellation : level.G;
+    const s = stage.current;
     if (!G || !s) return;
     const r = s.getBoundingClientRect(), top = 76, bottom = 64;
     const k = Math.min((r.width - 48) / G.width, (r.height - top - bottom) / G.height, 1.1);
     view.current = { k, x: (r.width - G.width * k) / 2, y: top + (r.height - top - bottom - G.height * k) / 2 };
     apply();
-  }, [level.G, apply]);
+  }, [coolView, constellation, level.G, apply]);
   const zoomAt = (f, px, py) => {
     const v = view.current, k = Math.min(2.5, Math.max(0.25, v.k * f)), r = k / v.k;
     view.current = { k, x: px - (px - v.x) * r, y: py - (py - v.y) * r };
@@ -448,6 +473,18 @@ export default function CodeMap({
   const edges = useMemo(() => level.L?.edges ?? [], [level.L]);
   const up = useMemo(() => (sel ? closure(edges, sel, "up", hops) : new Set()), [edges, sel, hops]);
   const down = useMemo(() => (sel ? closure(edges, sel, "down", hops) : new Set()), [edges, sel, hops]);
+  const activeFocusId = hoveredId ?? sel;
+  const constellationFocus = useMemo(
+    () => (coolView && level.L ? constellationNeighbors(edges, activeFocusId) : null),
+    [coolView, level.L, edges, activeFocusId],
+  );
+  useEffect(() => {
+    setHoveredId(null);
+    if (!coolView || constellation) {
+      const raf = requestAnimationFrame(() => fit());
+      return () => cancelAnimationFrame(raf);
+    }
+  }, [coolView, constellation, fit]);
   useEffect(() => {
     const D = drawn.current;
     if (!D || !level.G) return;
@@ -669,6 +706,16 @@ export default function CodeMap({
         )}
         <button
           type="button"
+          className={`cmap-cool-toggle${coolView ? " on" : ""}`}
+          aria-pressed={coolView}
+          onClick={() => setCoolView((v) => !v)}
+          title="Toggle whole-graph constellation view"
+        >
+          <Sparkles size={13} strokeWidth={1.9} aria-hidden="true" />
+          <span>Constellation</span>
+        </button>
+        <button
+          type="button"
           className={`cmap-io-toggle${ioOpen ? " on" : ""}`}
           aria-pressed={ioOpen}
           aria-controls={ioPanelId}
@@ -681,7 +728,7 @@ export default function CodeMap({
       <div className={`cmap-main${ioOpen ? " io-open" : ""}`}>
         <div className="stage" ref={stage} aria-label={engine ? "Architecture map" : `Files of ${at.slice(6)}`} role="group"
           onPointerDown={(ev) => {
-            if (ev.target.closest(".card, .zoom")) return;
+            if (ev.target.closest(".card, .zoom, .cm-c-node")) return;
             drag.current = { x: ev.clientX, y: ev.clientY, vx: view.current.x, vy: view.current.y, moved: false };
             ev.currentTarget.setPointerCapture(ev.pointerId);
           }}
@@ -704,7 +751,7 @@ export default function CodeMap({
             ev.preventDefault();
             if (sel === n.id && n.drill && ev.key === "Enter") go(n.drill); else setSel(n.id);
           }}>
-          <svg xmlns={NS}>
+          <svg xmlns={NS} style={coolView ? { display: "none" } : undefined}>
             <defs>
               {["base", "boundary", "outside", "bridge", "up", "down"].map((id) => (
                 <marker key={id} id={`cm-${id}`} viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" markerUnits="userSpaceOnUse" orient="auto-start-reverse">
@@ -714,10 +761,94 @@ export default function CodeMap({
             </defs>
             <g ref={vp} className={level.loading && !reduced ? "swap" : ""} />
           </svg>
+          {coolView && constellation && (
+            <svg
+              xmlns={NS}
+              className={`cmap-constellation${reducedMotion ? " is-static" : ""}`}
+              data-reduced-motion={reducedMotion ? "true" : "false"}
+              aria-label="Whole-graph constellation view"
+            >
+              <g ref={coolVp}>
+                <g className="cm-c-edges">
+                  {constellation.edges.map((edge) => {
+                    const hot = constellationFocus?.incidentEdgeIndices.has(edge.idx);
+                    const dim = Boolean(activeFocusId && !hot);
+                    const cls = `cm-c-edge ${edge.kind}${hot ? " is-hot" : ""}${dim ? " is-dim" : ""}`;
+                    return (
+                      <path
+                        key={`ce-${edge.idx}`}
+                        d={edge.d}
+                        className={cls}
+                        strokeWidth={edge.strokeWidth}
+                      />
+                    );
+                  })}
+                </g>
+                <g className="cm-c-nodes">
+                  {constellation.nodes.map((n) => {
+                    const isSel = n.id === sel;
+                    const isHover = n.id === hoveredId;
+                    const isNeighbor = Boolean(constellationFocus?.neighbors.has(n.id));
+                    const isDim = Boolean(activeFocusId && n.id !== activeFocusId && !isNeighbor);
+                    const cls = `cm-c-node k-${n.node.kind}${isSel ? " is-sel" : ""}${isHover ? " is-hover" : ""}${isNeighbor ? " is-neighbor" : ""}${isDim ? " is-dim" : ""}`;
+                    const orbStyle = {
+                      "--node-acc": n.accent,
+                      "--drift-x": n.drift.ax,
+                      "--drift-y": n.drift.ay,
+                      "--drift-dur": `${n.drift.duration}s`,
+                      "--drift-delay": `-${n.drift.phase}s`,
+                    };
+                    return (
+                      <g
+                        key={n.id}
+                        className={cls}
+                        data-id={n.id}
+                        transform={`translate(${n.x},${n.y})`}
+                        tabIndex={0}
+                        role="button"
+                        aria-pressed={isSel}
+                        aria-label={`${n.node.title}${n.node.kind ? `, ${KIND[n.node.kind]}` : ""}`}
+                        onMouseEnter={() => setHoveredId(n.id)}
+                        onMouseLeave={() => setHoveredId((prev) => (prev === n.id ? null : prev))}
+                        onClick={(ev) => {
+                          ev.stopPropagation();
+                          setSel(n.id);
+                        }}
+                        onDoubleClick={(ev) => {
+                          ev.stopPropagation();
+                          if (n.node.drill) go(n.node.drill);
+                        }}
+                        onKeyDown={(ev) => {
+                          if (ev.key !== "Enter" && ev.key !== " ") return;
+                          ev.preventDefault();
+                          ev.stopPropagation();
+                          if (sel === n.id && n.node.drill && ev.key === "Enter") go(n.node.drill);
+                          else setSel(n.id);
+                        }}
+                      >
+                        <g className="cm-c-orb" style={orbStyle}>
+                          <circle className="cm-c-halo" r={n.r + 7} />
+                          <circle className="cm-c-core" r={n.r} />
+                          <text className="cm-c-label" y={n.r + 14} textAnchor="middle">
+                            {clipLabel(n.node.title, 22)}
+                          </text>
+                        </g>
+                      </g>
+                    );
+                  })}
+                </g>
+              </g>
+            </svg>
+          )}
           <div className="overlay caption">
             <b>{engine ? project : at.slice(6)}</b>
-            <span>{engine ? "Left to right: who calls whom. Line width is the number of code references."
-              : "Files of this block, linked by the code they use from each other. Select one to see its direct links."}</span>
+            <span>
+              {coolView
+                ? "Whole-graph constellation: hover a node to trace neighbors, click to inspect."
+                : engine
+                  ? "Left to right: who calls whom. Line width is the number of code references."
+                  : "Files of this block, linked by the code they use from each other. Select one to see its direct links."}
+            </span>
           </div>
           <div className="overlay legend">
             <span><i className="ln" />code reference, width = count</span>
