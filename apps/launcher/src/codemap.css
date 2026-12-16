@@ -195,12 +195,12 @@
 .cmap-lang-switch button.on { background: color-mix(in srgb, var(--acc) 14%, var(--raise)); color: var(--acc); font-weight: 600; }
 .cmap-lang-switch button:focus-visible { outline: 2px solid var(--acc); outline-offset: 1px; }
 
-.cmap-io-toggle, .cmap-lang-toggle { display: inline-flex; align-items: center; gap: 6px; padding: 4px 11px; border: 1px solid var(--line2); border-radius: var(--r-ctl);
+.cmap-io-toggle, .cmap-lang-toggle, .cmap-cool-toggle { display: inline-flex; align-items: center; gap: 6px; padding: 4px 11px; border: 1px solid var(--line2); border-radius: var(--r-ctl);
   background: var(--panel); color: var(--mute); font: 500 var(--t-s) var(--f-ui); cursor: pointer;
   transition: color var(--fast) var(--ease), border-color var(--fast) var(--ease), background-color var(--fast) var(--ease); }
-.cmap-io-toggle:hover, .cmap-lang-toggle:hover { color: var(--text); border-color: var(--dim); }
-.cmap-io-toggle.on, .cmap-lang-toggle.on { color: var(--acc); border-color: color-mix(in srgb, var(--acc) 55%, var(--line)); background: color-mix(in srgb, var(--acc) 11%, var(--panel)); }
-.cmap-io-toggle:focus-visible, .cmap-lang-toggle:focus-visible { outline: 2px solid var(--acc); outline-offset: 2px; }
+.cmap-io-toggle:hover, .cmap-lang-toggle:hover, .cmap-cool-toggle:hover { color: var(--text); border-color: var(--dim); }
+.cmap-io-toggle.on, .cmap-lang-toggle.on, .cmap-cool-toggle.on { color: var(--acc); border-color: color-mix(in srgb, var(--acc) 55%, var(--line)); background: color-mix(in srgb, var(--acc) 11%, var(--panel)); }
+.cmap-io-toggle:focus-visible, .cmap-lang-toggle:focus-visible, .cmap-cool-toggle:focus-visible { outline: 2px solid var(--acc); outline-offset: 2px; }
 
 .bridge-list { list-style: none; margin: 0; padding: 0; display: flex; flex-direction: column; gap: 8px; }
 .bridge-item { padding: 8px 10px; background: var(--panel); border: 1px solid var(--line); border-left: 3px solid var(--cm-bridge);
@@ -298,4 +298,81 @@
 .io-reset:hover { border-color: var(--acc); }
 .io-reset:focus-visible { outline: 2px solid var(--acc); outline-offset: 2px; }
 
-@media (prefers-reduced-motion: reduce) { .cmap *, .cmap *::before, .cmap *::after { transition: none !important; animation: none !important; } }
+/* Whole-graph constellation view (#15): launcher tokens only, reduced-motion safe. */
+.cmap-constellation .cm-c-edge {
+  fill: none;
+  stroke: var(--cm-edge);
+  stroke-linecap: round;
+  stroke-opacity: 0.48;
+  transition: opacity var(--fast) var(--ease), stroke var(--fast) var(--ease);
+}
+.cmap-constellation .cm-c-edge.bridge { stroke: var(--cm-bridge); stroke-dasharray: 7 4 2 4; stroke-opacity: 0.72; }
+.cmap-constellation .cm-c-edge.boundary { stroke: var(--cm-accent); stroke-dasharray: 5 4; }
+.cmap-constellation .cm-c-edge.outside { stroke: var(--dim); stroke-dasharray: 2 5; stroke-opacity: 0.4; }
+.cmap-constellation .cm-c-edge.is-hot {
+  stroke: var(--acc);
+  stroke-opacity: 0.95;
+  filter: drop-shadow(0 0 6px color-mix(in srgb, var(--acc) 55%, transparent));
+}
+.cmap-constellation .cm-c-edge.bridge.is-hot { stroke: var(--cm-bridge); }
+.cmap-constellation .cm-c-edge.is-dim { opacity: 0.1; }
+
+.cmap-constellation .cm-c-node { cursor: pointer; outline: none; transition: opacity var(--fast) var(--ease); }
+.cmap-constellation .cm-c-node.is-dim { opacity: 0.22; }
+.cmap-constellation .cm-c-orb {
+  animation: cm-constellation-drift var(--drift-dur, 8s) ease-in-out var(--drift-delay, 0s) infinite alternate;
+}
+.cmap-constellation.is-static .cm-c-orb { animation: none; }
+@keyframes cm-constellation-drift {
+  0% { transform: translate(0, 0); }
+  50% { transform: translate(calc(var(--drift-x, 0) * 1px), calc(var(--drift-y, 0) * -1px)); }
+  100% { transform: translate(calc(var(--drift-x, 0) * -0.7px), calc(var(--drift-y, 0) * 0.8px)); }
+}
+
+.cmap-constellation .cm-c-halo {
+  fill: color-mix(in srgb, var(--node-acc, var(--acc)) 14%, transparent);
+  stroke: color-mix(in srgb, var(--node-acc, var(--acc)) 30%, transparent);
+  stroke-width: 1;
+  transition: transform var(--fast) var(--ease), fill var(--fast) var(--ease);
+}
+.cmap-constellation .cm-c-core {
+  fill: var(--panel);
+  stroke: var(--node-acc, var(--acc));
+  stroke-width: 2;
+  transition: fill var(--fast) var(--ease), stroke var(--fast) var(--ease);
+}
+.cmap-constellation .cm-c-node.k-outside .cm-c-core { stroke-dasharray: 4 3; fill: var(--bg); }
+.cmap-constellation .cm-c-node.k-actor .cm-c-core { fill: var(--side); }
+.cmap-constellation .cm-c-node:hover .cm-c-core,
+.cmap-constellation .cm-c-node.is-hover .cm-c-core {
+  fill: color-mix(in srgb, var(--node-acc, var(--acc)) 22%, var(--panel));
+}
+.cmap-constellation .cm-c-node.is-sel .cm-c-core {
+  fill: color-mix(in srgb, var(--acc) 26%, var(--panel));
+  stroke: var(--acc);
+  stroke-width: 2.5;
+}
+.cmap-constellation .cm-c-node.is-sel .cm-c-halo {
+  fill: color-mix(in srgb, var(--acc) 24%, transparent);
+  stroke: var(--acc);
+}
+.cmap-constellation .cm-c-node.is-neighbor .cm-c-core {
+  stroke: var(--warn);
+}
+.cmap-constellation .cm-c-node:focus-visible .cm-c-halo {
+  stroke: var(--acc);
+  stroke-width: 2;
+}
+.cmap-constellation .cm-c-label {
+  fill: var(--text);
+  font-family: var(--f-mono);
+  font-size: var(--t-xs);
+  font-weight: 500;
+  pointer-events: none;
+}
+.cmap-constellation .cm-c-node.is-dim .cm-c-label { fill: var(--mute); }
+
+@media (prefers-reduced-motion: reduce) {
+  .cmap *, .cmap *::before, .cmap *::after { transition: none !important; animation: none !important; }
+  .cmap-constellation .cm-c-orb { animation: none !important; transform: none !important; }
+}
