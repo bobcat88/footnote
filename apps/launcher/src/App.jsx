@@ -292,7 +292,7 @@ export default function App() {
           ) : screen === "skills" ? (
             <Skills onChange={() => refresh(["status"])} />
           ) : screen === "code" ? (
-            <Code projects={projects} view={["symbol", "layers", "impact", "dead"].includes(view) ? view : "map"} go={(v) => go(`code/${v}`)} />
+            <Code projects={projects} status={status} view={["symbol", "layers", "impact", "dead"].includes(view) ? view : "map"} go={(v) => go(`code/${v}`)} onRefresh={refresh} />
           ) : (
             <Overview status={status} projects={projects} activity={activity} refresh={refresh} go={go} />
           )}
