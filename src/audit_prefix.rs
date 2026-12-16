@@ -141,7 +141,11 @@ fn parse_json_mcp_servers(
     let Ok(root) = serde_json::from_str::<Value>(&raw) else {
         return;
     };
-    let Some(servers) = root.get("mcpServers").and_then(Value::as_object) else {
+    let Some(servers) = root
+        .get("mcpServers")
+        .or_else(|| root.get("servers"))
+        .and_then(Value::as_object)
+    else {
         return;
     };
     for (name, cfg) in servers {
@@ -155,6 +159,7 @@ fn parse_json_mcp_servers(
         let url = obj
             .get("url")
             .or_else(|| obj.get("serverUrl"))
+            .or_else(|| obj.get("httpUrl"))
             .and_then(Value::as_str);
         let transport = if command.is_some() {
             "stdio"
@@ -618,6 +623,113 @@ fn probe_stdio_mcp(entry: &McpEntry, root: &Path, home: &Path, timeout: Duration
     note_send_error(outcome, send_error)
 }
 
+/// Detect T3 Code isolated Antigravity config directories (`~/.t3/userdata/providers/antigravity/<id>/config`)
+/// and `$GEMINI_HOME/config` when `GEMINI_HOME` points inside `home`.
+fn t3_antigravity_config_dirs(home: &Path) -> Vec<PathBuf> {
+    let mut dirs = Vec::new();
+    let t3_root = home.join(".t3/userdata/providers/antigravity");
+    if let Ok(entries) = fs::read_dir(&t3_root) {
+        let mut found: Vec<PathBuf> = entries
+            .filter_map(std::result::Result::ok)
+            .map(|e| e.path())
+            .filter(|p| p.join("config").is_dir() || p.join("antigravity-acp").is_dir())
+            .map(|p| p.join("config"))
+            .collect();
+        found.sort();
+        dirs.extend(found);
+    }
+    if let Some(gh) = std::env::var_os("GEMINI_HOME").filter(|v| !v.is_empty()) {
+        let gh = PathBuf::from(gh);
+        if gh.starts_with(home) && gh.is_dir() {
+            let cfg = gh.join("config");
+            if !dirs.contains(&cfg) {
+                dirs.push(cfg);
+            }
+        }
+    }
+    dirs
+}
+
+/// Detect T3 Code userdata-level MCP configuration files under `~/.t3/userdata/` (and `T3_USERDATA_DIR` inside `home`).
+fn t3_userdata_mcp_configs(home: &Path) -> Vec<PathBuf> {
+    let mut roots = vec![home.join(".t3/userdata")];
+    if let Some(dir) = std::env::var_os("T3_USERDATA_DIR").filter(|v| !v.is_empty()) {
+        let p = PathBuf::from(dir);
+        if p.starts_with(home) && !roots.contains(&p) {
+            roots.push(p);
+        }
+    }
+    let mut files = Vec::new();
+    for root in roots {
+        if !root.is_dir() {
+            continue;
+        }
+        for name in ["mcp_config.json", "mcp.json", "settings.json"] {
+            let candidate = root.join(name);
+            if candidate.is_file() {
+                files.push(candidate);
+            }
+        }
+        let providers = root.join("providers");
+        if let Ok(kinds) = fs::read_dir(&providers) {
+            let mut kind_dirs: Vec<PathBuf> = kinds
+                .filter_map(std::result::Result::ok)
+                .map(|e| e.path())
+                .filter(|p| p.is_dir() && p.file_name() != Some(OsStr::new("antigravity")))
+                .collect();
+            kind_dirs.sort();
+            for kd in kind_dirs {
+                if let Ok(instances) = fs::read_dir(&kd) {
+                    let mut inst_dirs: Vec<PathBuf> = instances
+                        .filter_map(std::result::Result::ok)
+                        .map(|e| e.path())
+                        .filter(|p| p.is_dir())
+                        .collect();
+                    inst_dirs.sort();
+                    for inst in inst_dirs {
+                        for rel in ["mcp_config.json", "mcp.json", "config/mcp_config.json"] {
+                            let candidate = inst.join(rel);
+                            if candidate.is_file() {
+                                files.push(candidate);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    files
+}
+
+/// Summarize detected T3 Code surfaces and environment marker names (never values).
+fn t3_code_metadata(home: &Path) -> Value {
+    let agy_dirs: Vec<String> = t3_antigravity_config_dirs(home)
+        .into_iter()
+        .map(|p| portable(&p))
+        .collect();
+    let userdata_configs: Vec<String> = t3_userdata_mcp_configs(home)
+        .into_iter()
+        .map(|p| portable(&p))
+        .collect();
+    let env_markers: Vec<&'static str> = [
+        "T3_ACP_MCP_NODE",
+        "T3_ACP_MCP_CALL",
+        "T3_ACP_MCP_ENTRYPOINT",
+        "T3_CODE_HOME",
+        "T3_USERDATA_DIR",
+    ]
+    .into_iter()
+    .filter(|name| std::env::var_os(name).is_some_and(|v| !v.is_empty()))
+    .collect();
+    let detected = !agy_dirs.is_empty() || !userdata_configs.is_empty() || !env_markers.is_empty();
+    json!({
+        "detected": detected,
+        "antigravity_config_dirs": agy_dirs,
+        "userdata_mcp_configs": userdata_configs,
+        "env_markers": env_markers,
+    })
+}
+
 pub fn run(root: &Path, agent_filter: &str, probe_mcp: bool, timeout_secs: u64) -> Result<Value> {
     let home = home_dir()?;
     run_with_home(root, &home, agent_filter, probe_mcp, timeout_secs)
@@ -688,9 +800,14 @@ pub(crate) fn run_with_home(
     if want_agent(agent_filter, "gemini") {
         add_instruction("user", "gemini", &home.join(".gemini/GEMINI.md"));
     }
-    if want_agent(agent_filter, "antigravity") {
+    if want_agent(agent_filter, "antigravity") || want_agent(agent_filter, "t3-code") {
         for p in collect_md_files(&home.join(".gemini/config/rules"), None) {
             add_instruction("user", "antigravity", &p);
+        }
+        for cfg in t3_antigravity_config_dirs(home) {
+            for p in collect_md_files(&cfg.join("rules"), None) {
+                add_instruction("user", "antigravity", &p);
+            }
         }
     }
 
@@ -755,12 +872,25 @@ pub(crate) fn run_with_home(
             add_skill("user", "gemini", &p);
         }
     }
-    if want_agent(agent_filter, "antigravity") {
+    if want_agent(agent_filter, "antigravity") || want_agent(agent_filter, "t3-code") {
         for p in collect_md_files(&home.join(".gemini/config/skills"), Some("SKILL.md")) {
             add_skill("user", "antigravity", &p);
         }
         for p in collect_md_files(&home.join(".gemini/antigravity/skills"), Some("SKILL.md")) {
             add_skill("user", "antigravity", &p);
+        }
+        for cfg in t3_antigravity_config_dirs(home) {
+            for p in collect_md_files(&cfg.join("skills"), Some("SKILL.md")) {
+                add_skill("user", "antigravity", &p);
+            }
+            if let Some(parent) = cfg.parent() {
+                for p in collect_md_files(
+                    &parent.join("antigravity-acp/builtin/skills"),
+                    Some("SKILL.md"),
+                ) {
+                    add_skill("user", "antigravity", &p);
+                }
+            }
         }
     }
 
@@ -796,13 +926,26 @@ pub(crate) fn run_with_home(
             &mut mcp_entries,
         );
     }
-    if want_agent(agent_filter, "antigravity") {
+    if want_agent(agent_filter, "antigravity") || want_agent(agent_filter, "t3-code") {
         parse_json_mcp_servers(
             &home.join(".gemini/config/mcp_config.json"),
             "antigravity",
             McpScope::User,
             &mut mcp_entries,
         );
+        for cfg in t3_antigravity_config_dirs(home) {
+            parse_json_mcp_servers(
+                &cfg.join("mcp_config.json"),
+                "antigravity",
+                McpScope::User,
+                &mut mcp_entries,
+            );
+        }
+    }
+    if want_agent(agent_filter, "t3-code") {
+        for cfg_file in t3_userdata_mcp_configs(home) {
+            parse_json_mcp_servers(&cfg_file, "t3-code", McpScope::User, &mut mcp_entries);
+        }
     }
 
     // Dedup MCP servers by (agent, name)
@@ -938,6 +1081,7 @@ pub(crate) fn run_with_home(
         "instructions": instructions,
         "skills": skills,
         "mcp_servers": mcp_servers,
+        "t3_code": t3_code_metadata(home),
         "note": "The local scan reports paths, counts, and command basenames. It omits file contents, arguments, and environment values. Pass --probe-mcp to measure exact tools/list bytes for user-level stdio servers."
     }))
 }
@@ -1102,5 +1246,87 @@ mod tests {
             None,
         );
         assert_eq!(sent.note.as_deref(), Some("timed out after 1s"));
+    }
+
+    #[test]
+    fn audit_prefix_scans_t3_code_surfaces_and_handles_missing_paths() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("project");
+        let home = temp.path().join("home");
+        fs::create_dir_all(&root).unwrap();
+        fs::create_dir_all(&home).unwrap();
+
+        // Nonexistent T3 Code paths should succeed with zero entries and no error.
+        let empty = run_with_home(&root, &home, "t3-code", false, 1).unwrap();
+        assert_eq!(empty["totals"]["mcp_servers"], 0);
+        assert_eq!(empty["totals"]["instruction_files"], 0);
+        assert_eq!(empty["totals"]["skills"], 0);
+
+        // Populate isolated T3 Code antigravity provider dir + userdata mcp.json.
+        let t3_cfg = home.join(".t3/userdata/providers/antigravity/prov1/config");
+        let t3_rules = t3_cfg.join("rules");
+        let t3_skill = t3_cfg.join("skills/t3-demo");
+        let t3_builtin = home.join(
+            ".t3/userdata/providers/antigravity/prov1/antigravity-acp/builtin/skills/t3-builtin",
+        );
+        fs::create_dir_all(&t3_rules).unwrap();
+        fs::create_dir_all(&t3_skill).unwrap();
+        fs::create_dir_all(&t3_builtin).unwrap();
+        fs::write(t3_rules.join("workspace.md"), "rule body").unwrap();
+        fs::write(
+            t3_skill.join("SKILL.md"),
+            "---\nname: t3-demo\n---\nbody text\n",
+        )
+        .unwrap();
+        fs::write(
+            t3_builtin.join("SKILL.md"),
+            "---\nname: t3-builtin\n---\nbuiltin body\n",
+        )
+        .unwrap();
+        fs::write(
+            t3_cfg.join("mcp_config.json"),
+            json!({
+                "mcpServers": {
+                    "footnote-memory": { "command": "footnote", "args": ["mcp"] }
+                }
+            })
+            .to_string(),
+        )
+        .unwrap();
+        fs::write(
+            home.join(".t3/userdata/mcp.json"),
+            json!({
+                "servers": {
+                    "t3-code": { "url": "http://127.0.0.1:9999/mcp" }
+                }
+            })
+            .to_string(),
+        )
+        .unwrap();
+
+        let report = run_with_home(&root, &home, "t3-code", false, 1).unwrap();
+        assert_eq!(report["totals"]["instruction_files"], 1);
+        assert_eq!(report["totals"]["skills"], 2);
+        assert_eq!(report["totals"]["mcp_servers"], 2);
+        assert_eq!(report["t3_code"]["detected"], true);
+        assert_eq!(
+            report["t3_code"]["antigravity_config_dirs"]
+                .as_array()
+                .unwrap()
+                .len(),
+            1
+        );
+        assert_eq!(
+            report["t3_code"]["userdata_mcp_configs"]
+                .as_array()
+                .unwrap()
+                .len(),
+            1
+        );
+
+        // `--agent antigravity` should also see the isolated T3 Code antigravity surface.
+        let agy_report = run_with_home(&root, &home, "antigravity", false, 1).unwrap();
+        assert_eq!(agy_report["totals"]["mcp_servers"], 1);
+        assert_eq!(agy_report["mcp_servers"][0]["name"], "footnote-memory");
     }
 }

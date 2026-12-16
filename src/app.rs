@@ -275,6 +275,7 @@ fn needs_db(command: &Action, has_db: bool) -> bool {
         | Action::Find { .. }
         | Action::Usage { .. }
         | Action::Gain { .. }
+        | Action::CacheDiagnose { .. }
         | Action::Models { .. }
         | Action::Options
         | Action::Config { .. }
@@ -764,6 +765,7 @@ fn run_without_db(cli: &Cli) -> Result<Value> {
             attrib,
             missed,
         } => crate::usage::gain(*days, *attrib, *missed),
+        Action::CacheDiagnose { days, root } => crate::cache_diagnose::run(*days, root),
         Action::Grep {
             pattern,
             path,
@@ -2332,6 +2334,7 @@ fn action_name(a: &Action) -> &'static str {
         Action::Activity { .. } => "activity",
         Action::Usage { .. } => "usage",
         Action::Gain { .. } => "gain",
+        Action::CacheDiagnose { .. } => "cache-diagnose",
         Action::Find { .. } => "find",
         Action::Pack { .. } => "pack",
         Action::Corpora { .. } => "corpora",
