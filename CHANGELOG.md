@@ -7,6 +7,19 @@ section is also its GitHub release notes.
 
 ## [Unreleased]
 
+## 0.24.0 - 2026-12-16
+
+### New
+
+- **Opt-in multi-hop Forward-Push PPR recall (#381)**: added bounded lockstep Forward-Push Personalized PageRank (`Spread::ForwardPush`) behind opt-in config in `crates/memory/src/recall.rs` while keeping `Spread::OneHop` as the default (preserving `--per-session` diversity), and recorded the pre-registered `MEM-38` benchmark decision in `bench/DECISION.md` and `BENCHMARKS.md`.
+- **Backlog triage blast-radius tiers & merged-MR outcome log (#272)**: extended `scripts/backlog_rank.py` to incorporate `#263` structural signals (`blast_radius` and named symbol references via `--blast-radius-json` / `--code-root` / `--footnote-bin`) into tier proposals and added `--record-merged` to log merged-MR outcomes into `routing.jsonl` matching `crates/core/src/routing.rs`.
+
+### Documentation & Operations
+
+- **Seat quota headroom finding (#270)**: documented in `docs/routing/seat-quota-finding.md` which local agent sources expose rate-limit headroom and why the routing picker remains tier-only until per-seat mapping is available.
+- **ADR 0019 — Spec-first code-graph planning (#333)**: recorded the measured No-Go decision in `docs/adr/0019-spec-first-code-graph-planning.md` showing pre-built graph planning does not outperform plain search on recall or token cost.
+- **Automated `footnote_gguf.dll` collection with CPU fallback (`scripts/release_local.py`)**: local Windows releases now locate `footnote_gguf.dll` directly and fall back to a CPU-only `crates/gguf-runtime` build if `--features vulkan` fails on VS 2026, automating signing and upload for all 4 Windows plugins.
+
 ## 0.23.0 - 2026-12-16
 
 ### New
