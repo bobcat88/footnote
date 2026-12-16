@@ -7,6 +7,19 @@ section is also its GitHub release notes.
 
 ## [Unreleased]
 
+## 0.22.0 - 2026-12-16
+
+### New
+
+- **SQLite Experiment Ledger & MCP `footnote_pack` (#668)**: added `crates/memory/src/experiment.rs` (`experiments` table, `record_experiment`, `list_experiments`, `compare_experiments`) and `footnote experiment record|list|compare --baseline best --last 5` so multi-worktree missions and benchmark loops preserve structured scientific continuity across compactions, and exposed `footnote_pack` in MCP `tools/list` within the 4,000-byte tool-definition budget.
+- **C/C++ build compaction, partial test deltas, and `read_file` slice dedup (#669)**: added `CBuild`/`CTest`/`cargo bench` compaction (`src/run/cbuild.rs`), folding C++ template cascades while keeping primary errors and `file:line:col`; added `footnote output --diff <h1|prev> <h2|last>`; added `fixed / unchanged / new` semantic deltas for repeated test failures; and extended `agy_reread_check_and_record` to deduplicate identical and sub-slice `read_file` ranges with mtime/size invalidation.
+- **Prompt cache diagnostics & T3 Code `audit-prefix` (#670)**: added `footnote cache-diagnose [--days N] [--root PATH]` reporting cache hit ratio, consecutive cold writes, mid-session prefix invalidations, tool-schema churn, hot rereads, and post-compaction rebuild cost, and extended `audit-prefix` (`--agent t3-code`) to scan T3 Code's MCP, skills, and rules surfaces.
+- **Zero-noise auto-recall & micro-prompt abstention (#671)**: added deterministic `is_micro_prompt()` abstention on `UserPromptSubmit` / `PreInvocation` (skipping noisy recall and skill suggestions on `"ok"`, `"go"`, `"continue"`, etc.) and added `memory.stop_defer_tokens` (default `70,000`) to defer periodic `Stop` save prompts on large context windows while preserving handoffs and fix-commit prompts.
+
+### Security & Maintenance
+
+- **Dependency advisories & CI hardening (`9455a763`)**: patched dependency security advisories, refreshed locked crates, and hardened CI checks.
+
 ## 0.21.0 - 2026-12-16
 
 ### New
