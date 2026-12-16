@@ -311,9 +311,33 @@ impl Dense {
         lex: &HashMap<(u8, i64), f64>,
         z_weights: &[f64],
     ) -> Result<Dense> {
+        Self::shortlist_weighted_filtered(c, recipes, qvecs, lex, z_weights, &|_, _| true)
+    }
+
+    pub(super) fn shortlist_weighted_filtered(
+        c: &Connection,
+        recipes: &[(PathBuf, String, String)],
+        qvecs: &[Vec<f64>],
+        lex: &HashMap<(u8, i64), f64>,
+        z_weights: &[f64],
+        keep: &impl Fn(&str, i64) -> bool,
+    ) -> Result<Dense> {
         const SHORTLIST_BATCH: usize = 250;
         let mut keys: Vec<(u8, i64)> = lex.keys().cloned().collect();
+        if !recipes.is_empty() {
+            let above_scan_limit = match super::cache::warm_rabitq_count(c, &recipes[0].1)? {
+                Some(n) => n > super::SCAN_LIMIT,
+                None => super::search::exceeds_scan_limit(c, &recipes[0].1, super::SCAN_LIMIT)?,
+            };
+            if above_scan_limit {
+                for ((_, identity, _), qv) in recipes.iter().zip(qvecs) {
+                    let rabitq = super::cache::rabitq_index(c, identity)?;
+                    keys.extend(rabitq.top_m(qv, super::SHORTLIST, keep)?);
+                }
+            }
+        }
         keys.sort();
+        keys.dedup();
         let mut sigs: Vec<Box<str>> = vec![Box::from(""); keys.len()];
         let mut cos: Vec<Vec<f32>> = vec![vec![f32::NAN; keys.len()]; recipes.len()];
         let mut ok = vec![true; keys.len()];
