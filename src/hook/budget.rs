@@ -368,6 +368,178 @@ pub(super) fn build_recall_query(prompt: &str, signals: &TaskSignals) -> String 
     q
 }
 
+fn has_dotted_ident(s: &str) -> bool {
+    let bytes = s.as_bytes();
+    bytes
+        .windows(3)
+        .any(|w| w[0].is_ascii_alphanumeric() && w[1] == b'.' && w[2].is_ascii_alphanumeric())
+        || bytes
+            .windows(2)
+            .any(|w| w[0] == b'.' && w[1].is_ascii_alphabetic())
+}
+
+fn has_issue_ref(s: &str) -> bool {
+    s.as_bytes()
+        .windows(2)
+        .any(|w| w[0] == b'#' && w[1].is_ascii_digit())
+}
+
+fn has_camel_case(tok: &str) -> bool {
+    let mut prev_lower = false;
+    for c in tok.chars() {
+        if c.is_ascii_uppercase() && prev_lower {
+            return true;
+        }
+        prev_lower = c.is_ascii_lowercase();
+    }
+    false
+}
+
+fn fold_micro_word(w: &str) -> String {
+    w.chars()
+        .flat_map(|c| c.to_lowercase())
+        .map(|c| match c {
+            'à' | 'â' | 'ä' => 'a',
+            'ç' => 'c',
+            'é' | 'è' | 'ê' | 'ë' => 'e',
+            'î' | 'ï' => 'i',
+            'ô' | 'ö' => 'o',
+            'ù' | 'û' | 'ü' => 'u',
+            other => other,
+        })
+        .collect()
+}
+
+fn is_micro_ack_word(w: &str) -> bool {
+    matches!(
+        w,
+        "ok" | "okay"
+            | "k"
+            | "kk"
+            | "go"
+            | "yes"
+            | "yep"
+            | "yeah"
+            | "yup"
+            | "ya"
+            | "y"
+            | "no"
+            | "nope"
+            | "nah"
+            | "n"
+            | "continue"
+            | "cont"
+            | "proceed"
+            | "ack"
+            | "done"
+            | "good"
+            | "great"
+            | "nice"
+            | "cool"
+            | "fine"
+            | "sure"
+            | "alright"
+            | "thanks"
+            | "thank"
+            | "you"
+            | "thx"
+            | "ty"
+            | "tysm"
+            | "lgtm"
+            | "sgtm"
+            | "ship"
+            | "merge"
+            | "retry"
+            | "again"
+            | "next"
+            | "resume"
+            | "start"
+            | "stop"
+            | "wait"
+            | "please"
+            | "pls"
+            | "plz"
+            | "it"
+            | "all"
+            | "this"
+            | "that"
+            | "on"
+            | "ahead"
+            | "do"
+            | "keep"
+            | "going"
+            | "run"
+            | "sounds"
+            | "looks"
+            | "oui"
+            | "ouais"
+            | "ouaip"
+            | "non"
+            | "merci"
+            | "vas"
+            | "vas-y"
+            | "vasy"
+            | "allez"
+            | "enchaine"
+            | "continuez"
+            | "continuer"
+            | "suivant"
+            | "parfait"
+            | "super"
+            | "nickel"
+            | "top"
+            | "ca"
+            | "marche"
+            | "roule"
+            | "banco"
+            | "tout"
+            | "fais"
+            | "le"
+            | "la"
+            | "les"
+            | "c'est"
+            | "bon"
+            | "bien"
+    )
+}
+
+/// Returns true when `prompt` is empty, purely punctuation/symbols, or a <=3-word
+/// acknowledgment/control phrase with no code, path, symbol, issue, or substantive
+/// question signal (#671).
+pub(super) fn is_micro_prompt(prompt: &str) -> bool {
+    let trimmed = prompt.trim();
+    if trimmed.is_empty() || !trimmed.chars().any(char::is_alphanumeric) {
+        return true;
+    }
+    if trimmed.contains('`')
+        || trimmed.contains("::")
+        || trimmed.contains('_')
+        || trimmed.contains('/')
+        || trimmed.contains('\\')
+        || has_dotted_ident(trimmed)
+        || has_issue_ref(trimmed)
+    {
+        return false;
+    }
+    let words: Vec<String> = trimmed
+        .split_whitespace()
+        .filter_map(|raw| {
+            let w = raw.trim_matches(|c: char| !c.is_alphanumeric() && c != '\'' && c != '-');
+            (!w.is_empty()).then(|| fold_micro_word(w))
+        })
+        .collect();
+    if words.is_empty() {
+        return true;
+    }
+    if words.len() > 3 {
+        return false;
+    }
+    if trimmed.split_whitespace().any(has_camel_case) {
+        return false;
+    }
+    words.iter().all(|w| is_micro_ack_word(w))
+}
+
 /// Estimated UTF-8 bytes per LLM token (matches `footnote-code`'s `bytes.div_ceil(4)` convention).
 pub(super) const BYTES_PER_TOKEN: usize = 4;
 /// Default hard per-turn UTF-8 byte budgets (inclusive of headers, footers, and separators) (#60).

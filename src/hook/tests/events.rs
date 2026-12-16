@@ -202,3 +202,154 @@ fn event_reads_the_repository_once_and_shares_it() {
     assert!(std::ptr::eq(first, second));
     assert!(matches!(e.repo(), Repo::Read(_) | Repo::AskGit));
 }
+
+#[test]
+fn micro_prompt_detection_abstains_on_acks_and_keeps_substantive_prompts() {
+    for ack in [
+        "",
+        "   ",
+        "...",
+        "👍",
+        "ok",
+        "OK!",
+        "go",
+        "yes",
+        "no",
+        "continue",
+        "oui",
+        "non",
+        "merci",
+        "thanks",
+        "lgtm",
+        "ship it",
+        "go all",
+        "enchaine",
+        "enchaîne",
+        "do it",
+        "proceed",
+        "vas-y",
+        "c'est bon",
+    ] {
+        assert!(is_micro_prompt(ack), "expected micro prompt: {ack:?}");
+    }
+
+    for keep in [
+        "Explain allocator scoring",
+        "fix auth",
+        "why?",
+        "what failed?",
+        "src/hook/mod.rs",
+        "check foo::bar",
+        "fix my_symbol",
+        "check mod.rs",
+        "fix #123",
+        "check buildQuery",
+        "`ok`",
+        "ok, now update the allocator budget",
+    ] {
+        assert!(
+            !is_micro_prompt(keep),
+            "expected non-micro prompt: {keep:?}"
+        );
+    }
+}
+
+#[test]
+fn prompt_handler_abstains_on_micro_prompt_and_logs_recall_skip() {
+    let (_t, state, repo) = fixture();
+    let s = settings();
+    let event = json!({
+        "hook_event_name": "UserPromptSubmit",
+        "session_id": "ev-micro",
+        "cwd": repo.to_string_lossy(),
+        "prompt": "ship it"
+    });
+    let mut st = Session::default();
+    let mut sync = None;
+    let out = with_ctx(&state, &s, &event, &mut st, &mut sync, |cx| {
+        let e = cx.env.e;
+        *cx.sync = Some(SharedDeliverySync::open(
+            cx.env.dir,
+            cx.st,
+            e,
+            cx.env.project,
+            cx.env.db,
+            false,
+        ));
+        handle_prompt_submit(cx)
+    })
+    .unwrap();
+    assert!(out.is_none(), "micro prompt should inject nothing: {out:?}");
+    let act_raw = fs::read_to_string(state.join("memory-hook/activity.jsonl")).unwrap();
+    let rows: Vec<Value> = act_raw
+        .lines()
+        .map(|l| serde_json::from_str(l).unwrap())
+        .collect();
+    assert!(
+        rows.iter().any(|r| r["session"] == "ev-micro"
+            && r["event"] == "recall_skip"
+            && r["reason"] == "micro_prompt"),
+        "{rows:?}"
+    );
+}
+
+#[test]
+fn stop_handler_defers_periodic_save_above_stop_defer_tokens() {
+    let (t, state, repo) = fixture();
+    let transcript = t.path().join("transcript.jsonl");
+    let write_tokens = |tokens: u64| {
+        let row = json!({
+            "type": "assistant",
+            "timestamp": "2026-12-16T05:00:00Z",
+            "message": { "usage": { "input_tokens": tokens } }
+        });
+        fs::write(&transcript, format!("{row}\n")).unwrap();
+    };
+    let event = json!({
+        "hook_event_name": "Stop",
+        "session_id": "ev-defer",
+        "cwd": repo.to_string_lossy(),
+        "transcript_path": transcript.to_string_lossy()
+    });
+
+    // Above default threshold (70k) and below handoff_tokens (140k): periodic save is deferred.
+    let s = settings();
+    assert_eq!(s.stop_defer_tokens, 70_000);
+    write_tokens(85_000);
+    let mut st = Session {
+        turns: s.every_turns,
+        turn_prompt_hash: Some("h".into()),
+        ..Default::default()
+    };
+    let out = with_ctx(&state, &s, &event, &mut st, &mut None, handle_stop).unwrap();
+    assert!(out.is_none(), "expected deferral above 70k: {out:?}");
+    assert_eq!(st.asked_at, 0, "deferred save must not mark asked_at");
+    assert_eq!(st.turn_prompt_hash, None);
+
+    // Below threshold (69_999): periodic save fires normally.
+    write_tokens(69_999);
+    let mut st = Session {
+        turns: s.every_turns,
+        ..Default::default()
+    };
+    let out = with_ctx(&state, &s, &event, &mut st, &mut None, handle_stop)
+        .unwrap()
+        .expect("low-context save request");
+    assert_eq!(out["decision"], "block");
+    assert_eq!(st.asked_at, s.every_turns);
+
+    // Threshold 0 disables deferral even at 85k.
+    write_tokens(85_000);
+    let s_disabled = Settings {
+        stop_defer_tokens: 0,
+        ..settings()
+    };
+    let mut st = Session {
+        turns: s_disabled.every_turns,
+        ..Default::default()
+    };
+    let out = with_ctx(&state, &s_disabled, &event, &mut st, &mut None, handle_stop)
+        .unwrap()
+        .expect("save request when stop_defer_tokens=0");
+    assert_eq!(out["decision"], "block");
+}
