@@ -7,6 +7,18 @@ section is also its GitHub release notes.
 
 ## [Unreleased]
 
+## 0.27.1 - 2026-12-16
+
+### Performance
+
+- **Stack-allocated `SmallVec` on hot code-graph & memory paths (#678)**: linked existing workspace `smallvec 1.16.6` (zero new transitive crates) into `footnote-code` (`ts.rs`, `ts/link.rs`, `ts/resolve.rs`) and `footnote-memory` (`recall.rs`), cutting cold parser `footnote code-index` wall-clock time by **`22.7%`** (`2,246.1 → 1,735.3 ms`) and `footnote-memory` release tests by **`12.3%`** (`7,870.7 → 6,906.3 ms`) with only `+23.0 KB` binary growth and exact symbol/ref parity.
+- **`FxHashMap`/`FxHashSet` on internal trusted-key maps (`crates/code`, `crates/search`, `crates/memory`)**: linked existing `rustc-hash 2.1.5` (zero new transitive crates) for internal symbol tables, call-edge deduplication, and integer-ID score maps (`−6.4%` cold `code-index` independently, `1,768.7 → 1,656.3 ms`) while preserving deterministic sorted outputs.
+- **Partial sorting (`select_nth_unstable_by`) & SQLite `prepare_cached` (#677)**: replaced remaining top-`k` `sort` + `truncate` sites (`crates/memory/src/recall.rs`, `src/run/json.rs`, `src/clean.rs`, `src/activity.rs`) with `select_nth_unstable_by` and converted 6 static-SQL `c.prepare(...)` calls in `crates/code/src/read.rs` to `c.prepare_cached(...)`.
+
+### Architecture
+
+- **ADR 0021 — Tree-sitter grammar plugin split evaluation (#651)**: recorded exact MSVC `/MAP` stripped binary sizes for all 7 built-in grammars (`6.04 MB` / `11.32%` total) and the No-Go decision to keep everyday grammars built-in while reserving `#388` plugins for heavy/specialized grammars (`lang-cpp`, future `csharp`).
+
 ## 0.27.0 - 2026-12-16
 
 ### New
