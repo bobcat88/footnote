@@ -9,7 +9,7 @@ use crate::scip::{
     DEFINITION, Document, GUESS, MACRO_ARG, Occurrence, PROPAGATED_LITERAL, READ_ACCESS, Symbol,
     TEST, Unresolved, WRITE_ACCESS,
 };
-use std::collections::HashSet;
+use rustc_hash::FxHashSet;
 
 /// What the link stage made: one document per file, how many calls resolved, and each link with the rule that made it.
 pub(super) struct Linked {
@@ -120,7 +120,7 @@ struct Linker<'a> {
     starts: Vec<Vec<usize>>,
     mine: Vec<Vec<usize>>,
     /// C: the files each file includes, directly and through its headers.
-    c_seen: Vec<HashSet<usize>>,
+    c_seen: Vec<FxHashSet<usize>>,
     /// COBOL: the programs, labels and copybooks of the project, by upper-case name.
     cobol_ix: cobol::Index,
     /// JCL: the procs and datasets of the project, by upper-case name.
@@ -453,7 +453,7 @@ impl<'a> Linker<'a> {
             return None;
         }
         let t = self.res.t;
-        let homes: HashSet<usize> = t
+        let homes: FxHashSet<usize> = t
             .by_name
             .get(q)
             .into_iter()

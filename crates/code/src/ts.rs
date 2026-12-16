@@ -6,8 +6,8 @@
 use crate::scip::Document;
 #[cfg(test)]
 use crate::scip::{DEFINITION, TEST};
+use rustc_hash::{FxHashMap, FxHashSet};
 use serde::{Deserialize, Serialize};
-use std::collections::{HashMap, HashSet};
 use std::path::Path;
 use streaming_iterator::StreamingIterator;
 use tree_sitter::{Language, Node, Parser, Query, QueryCursor, Tree};
@@ -427,11 +427,11 @@ impl FactsCache for NoCache {
 pub(crate) struct FileFacts {
     defs: Vec<Def>,
     calls: Vec<Call>,
-    imports: HashMap<String, String>,
-    top_imports: HashSet<String>,
-    conflicting: HashSet<String>,
+    imports: FxHashMap<String, String>,
+    top_imports: FxHashSet<String>,
+    conflicting: FxHashSet<String>,
     reexports: Vec<ReExport>,
-    namespaces: HashSet<String>,
+    namespaces: FxHashSet<String>,
     py_imports: Vec<PyImport>,
     py_all: PyAll,
     raw_fields: Vec<(String, String, Vec<FieldSpec>)>,
@@ -455,7 +455,7 @@ impl FileFacts {
 }
 
 /// Stable text of the project's closure macros: Rust facts extracted under another set are read again.
-fn macro_fingerprint(macros: &HashMap<String, bool>) -> String {
+fn macro_fingerprint(macros: &FxHashMap<String, bool>) -> String {
     let mut v: Vec<String> = macros.iter().map(|(n, t)| format!("{n}={t}")).collect();
     v.sort();
     v.join(",")
@@ -467,9 +467,9 @@ struct Loaded {
     seen: Vec<Seen>,
     tsconfigs: TsConfigMap,
     /// Rust workspace crates by the name code uses (`footnote_core`) -> their folder (`crates/core/`).
-    crates: HashMap<String, String>,
+    crates: FxHashMap<String, String>,
     /// JavaScript and TypeScript files by their path without extension.
-    js_stems: HashSet<String>,
+    js_stems: FxHashSet<String>,
     truncated: Option<&'static str>,
 }
 
@@ -478,21 +478,21 @@ struct Loaded {
 struct Extracted {
     defs: Vec<Def>,
     calls: Vec<Call>,
-    imports: Vec<HashMap<String, String>>, // file -> bound name -> module
-    top_imports: Vec<HashSet<String>>,
-    conflicting: Vec<HashSet<String>>,
+    imports: Vec<FxHashMap<String, String>>, // file -> bound name -> module
+    top_imports: Vec<FxHashSet<String>>,
+    conflicting: Vec<FxHashSet<String>>,
     /// file -> its `export ... from` statements, and the names bound by `import * as ns` (a namespace, not a class).
     reexports: Vec<Vec<ReExport>>,
-    namespaces: Vec<HashSet<String>>,
+    namespaces: Vec<FxHashSet<String>>,
     /// Python, per file: the names its imports bind (with the name each takes from its module) and its `__all__` (#411).
     py_imports: Vec<Vec<PyImport>>,
     py_all: Vec<PyAll>,
     /// Per-class fields, (file, class, field) -> declarations/assignments: one step of a receiver chain (`self.store.save()`).
     raw_fields: FieldMap,
     /// Every field name declared or assigned on (file, class), including untyped ones, so it hides an inherited method.
-    field_names: HashSet<(usize, String, String)>,
+    field_names: FxHashSet<(usize, String, String)>,
     /// Inheritance: (file, class) -> the types a class or interface extends or implements.
-    supers: HashMap<(usize, String), Vec<String>>,
+    supers: FxHashMap<(usize, String), Vec<String>>,
     /// Rust trait relations as written: (file, an `impl`'s type or a trait, the trait it implements or the supertrait) (#406).
     rust_links: Vec<(usize, String, String)>,
     cobol_field_refs: Vec<cobol::FieldRef>,
@@ -544,8 +544,8 @@ fn load(root: &Path, all: Vec<String>, max_files: usize, max_bytes: u64) -> Load
     let mut seen: Vec<Seen> = Vec::new();
     let tsconfigs = load_tsconfigs(root, &all);
     let canon_root = std::fs::canonicalize(root).ok();
-    let mut clean_dirs = HashSet::new();
-    let mut bad_dirs = HashSet::new();
+    let mut clean_dirs = FxHashSet::default();
+    let mut bad_dirs = FxHashSet::default();
     let crates = workspace_crates(
         root,
         canon_root.as_deref(),
@@ -553,7 +553,7 @@ fn load(root: &Path, all: Vec<String>, max_files: usize, max_bytes: u64) -> Load
         &mut clean_dirs,
         &mut bad_dirs,
     );
-    let mut js_stems: HashSet<String> = HashSet::new();
+    let mut js_stems: FxHashSet<String> = FxHashSet::default();
     let cpp_dirs = c::cpp_dirs(all.iter());
     let mut truncated = None;
     let mut held: u64 = 0;
@@ -617,9 +617,9 @@ fn workspace_crates(
     root: &Path,
     canon_root: Option<&Path>,
     all: &[String],
-    clean_dirs: &mut HashSet<String>,
-    bad_dirs: &mut HashSet<String>,
-) -> HashMap<String, String> {
+    clean_dirs: &mut FxHashSet<String>,
+    bad_dirs: &mut FxHashSet<String>,
+) -> FxHashMap<String, String> {
     all.iter()
         .filter(|p| p.ends_with("Cargo.toml"))
         .filter_map(|p| {
@@ -684,20 +684,20 @@ impl Extracted {
         let mut x = Self {
             defs: Vec::new(),
             calls: Vec::new(),
-            imports: vec![HashMap::new(); n],
-            top_imports: vec![HashSet::new(); n],
-            conflicting: vec![HashSet::new(); n],
+            imports: vec![FxHashMap::default(); n],
+            top_imports: vec![FxHashSet::default(); n],
+            conflicting: vec![FxHashSet::default(); n],
             reexports: (0..n).map(|_| Vec::new()).collect(),
-            namespaces: vec![HashSet::new(); n],
+            namespaces: vec![FxHashSet::default(); n],
             py_imports: (0..n).map(|_| Vec::new()).collect(),
             py_all: vec![PyAll::Absent; n],
-            raw_fields: HashMap::new(),
-            field_names: HashSet::new(),
-            supers: HashMap::new(),
+            raw_fields: FxHashMap::default(),
+            field_names: FxHashSet::default(),
+            supers: FxHashMap::default(),
             rust_links: Vec::new(),
             cobol_field_refs: Vec::new(),
         };
-        let mut c_fp_types: HashSet<String> = HashSet::new();
+        let mut c_fp_types: FxHashSet<String> = FxHashSet::default();
         let mut c_members: Vec<(usize, c::Member)> = Vec::new();
         for (i, facts) in cached.into_iter().enumerate() {
             let Some(facts) = facts else { continue };
@@ -748,7 +748,7 @@ impl Extracted {
 
 /// Compiled tree-sitter queries per language: tags, imports and (JavaScript and TypeScript) re-exports. A language whose
 /// queries do not compile has no entry, and its files read as empty.
-type Compiled = HashMap<Lang, (Language, Query, Query, Option<Query>)>;
+type Compiled = FxHashMap<Lang, (Language, Query, Query, Option<Query>)>;
 
 /// The queries of one language (see `Compiled`).
 fn compile(l: Lang) -> Option<(Language, Query, Query, Option<Query>)> {
@@ -825,10 +825,10 @@ fn extract_files(
     files: &[(String, Lang, Vec<u8>)],
     work: &[usize],
     rust_fields: Option<&Query>,
-    closure_macros: &HashMap<String, bool>,
+    closure_macros: &FxHashMap<String, bool>,
     threads: usize,
 ) -> Vec<FileFacts> {
-    let mut compiled: Compiled = HashMap::new();
+    let mut compiled: Compiled = FxHashMap::default();
     for &i in work {
         let l = files[i].1;
         if let std::collections::hash_map::Entry::Vacant(e) = compiled.entry(l)
@@ -909,15 +909,15 @@ fn extract(
     w: &mut Worker,
     compiled: &Compiled,
     rust_fields: Option<&Query>,
-    closure_macros: &HashMap<String, bool>,
+    closure_macros: &FxHashMap<String, bool>,
 ) -> FileFacts {
     let mut out = FileFacts::default();
     // Per-class fields, (class, field) -> declarations/assignments: one step of a receiver chain (`self.store.save()`).
-    let mut raw_fields: HashMap<(String, String), Vec<FieldSpec>> = HashMap::new();
+    let mut raw_fields: FxHashMap<(String, String), Vec<FieldSpec>> = FxHashMap::default();
     // Every field name declared or assigned on a class, including untyped ones, so it hides an inherited method.
-    let mut field_names: HashSet<(String, String)> = HashSet::new();
+    let mut field_names: FxHashSet<(String, String)> = FxHashSet::default();
     // Inheritance: class -> the types a class or interface extends or implements.
-    let mut supers: HashMap<String, Vec<String>> = HashMap::new();
+    let mut supers: FxHashMap<String, Vec<String>> = FxHashMap::default();
     let Some((lang, tags, imp, reexp)) = compiled.get(l) else {
         return out;
     };
@@ -989,7 +989,7 @@ fn extract(
         }
     }
     let names = tags.capture_names();
-    let mut seen = HashSet::new();
+    let mut seen = FxHashSet::default();
     let mut it = w.cursor.matches(tags, tree.root_node(), src);
     while let Some(m) = it.next() {
         let mut name = None;
@@ -1744,7 +1744,7 @@ fn rust_macro_closures(
     l: Lang,
     tree: &Tree,
     src: &[u8],
-    macros: &HashMap<String, bool>,
+    macros: &FxHashMap<String, bool>,
 ) -> Option<(Tree, Vec<u8>, Vec<MacroFn>)> {
     if l != Lang::Rust || macros.is_empty() {
         return None;
@@ -1808,13 +1808,13 @@ fn project_closure_macros(
     shas: &[&str],
     parser: &mut Parser,
     cache: &mut dyn FactsCache,
-) -> HashMap<String, bool> {
-    let mut found: HashMap<String, Option<bool>> = HashMap::new();
+) -> FxHashMap<String, bool> {
+    let mut found: FxHashMap<String, Option<bool>> = FxHashMap::default();
     if parser
         .set_language(&tree_sitter_rust::LANGUAGE.into())
         .is_err()
     {
-        return HashMap::new();
+        return FxHashMap::default();
     }
     for (i, (path, _, src)) in files.iter().enumerate().filter(|f| f.1.1 == Lang::Rust) {
         if !src.windows(12).any(|w| w == b"macro_rules!") {
@@ -1850,7 +1850,7 @@ fn macro_fn(
     buf: &[u8],
     at: usize,
     end: usize,
-    macros: &HashMap<String, bool>,
+    macros: &FxHashMap<String, bool>,
 ) -> Option<MacroFn> {
     let call = t
         .root_node()
@@ -1942,15 +1942,15 @@ fn swap_self_base(b: Base, owner: Option<&str>) -> Option<Base> {
 
 type ClassHomeFn<'a> = dyn Fn(&str, usize) -> Option<(usize, String)> + 'a;
 type MethodFn<'a> = dyn Fn(&str, &str, usize, Option<usize>) -> Option<usize> + 'a;
-type FieldMap = HashMap<(usize, String, String), Vec<FieldSpec>>;
+type FieldMap = FxHashMap<(usize, String, String), Vec<FieldSpec>>;
 
 struct TypeEnv<'a> {
     defs: &'a [Def],
-    imports: &'a [HashMap<String, String>],
+    imports: &'a [FxHashMap<String, String>],
     local: &'a dyn Fn(&str, usize) -> bool,
-    by_name: &'a HashMap<&'a str, Vec<usize>>,
+    by_name: &'a FxHashMap<&'a str, Vec<usize>>,
     raw_fields: &'a FieldMap,
-    supers: &'a HashMap<(usize, String), Vec<String>>,
+    supers: &'a FxHashMap<(usize, String), Vec<String>>,
     type_name: &'a dyn Fn(&str, usize) -> Option<String>,
     owner: &'a dyn Fn(&str, usize) -> Option<String>,
     class_home: &'a ClassHomeFn<'a>,
@@ -2059,7 +2059,7 @@ fn resolve_type(
             }
             Step::Field(f) => {
                 let mut level = vec![(env.class_home)(&t, context)?];
-                let mut seen: HashSet<(usize, String)> = level.iter().cloned().collect();
+                let mut seen: FxHashSet<(usize, String)> = level.iter().cloned().collect();
                 let mut hit = None;
                 for _ in 0..8 {
                     let hits: Vec<(String, usize)> = level
@@ -3088,8 +3088,8 @@ pub const IGNORE_FILE: &str = ".footnoteignore";
 fn safe_repo_file_meta(
     root: &Path,
     rel: &str,
-    clean_dirs: &mut HashSet<String>,
-    bad_dirs: &mut HashSet<String>,
+    clean_dirs: &mut FxHashSet<String>,
+    bad_dirs: &mut FxHashSet<String>,
 ) -> Option<(String, std::fs::Metadata)> {
     let norm = crate::read::normalize_rel_path(rel).ok()?;
     let parts: Vec<&str> = norm.split('/').collect();
@@ -3129,8 +3129,8 @@ fn safe_read_repo_bytes(
     canon_root: Option<&Path>,
     rel: &str,
     max_bytes: u64,
-    clean_dirs: &mut HashSet<String>,
-    bad_dirs: &mut HashSet<String>,
+    clean_dirs: &mut FxHashSet<String>,
+    bad_dirs: &mut FxHashSet<String>,
 ) -> Option<Vec<u8>> {
     safe_read_repo_file(root, canon_root, rel, max_bytes, clean_dirs, bad_dirs).map(|(b, _)| b)
 }
@@ -3141,8 +3141,8 @@ fn safe_read_repo_file(
     canon_root: Option<&Path>,
     rel: &str,
     max_bytes: u64,
-    clean_dirs: &mut HashSet<String>,
-    bad_dirs: &mut HashSet<String>,
+    clean_dirs: &mut FxHashSet<String>,
+    bad_dirs: &mut FxHashSet<String>,
 ) -> Option<(Vec<u8>, std::fs::Metadata)> {
     use std::io::Read as _;
     let (norm, meta) = safe_repo_file_meta(root, rel, clean_dirs, bad_dirs)?;
@@ -3174,8 +3174,8 @@ fn listed(root: &Path) -> Vec<String> {
         .ok()
         .filter(|o| o.status.success() && !o.stdout.is_empty())
     {
-        let mut clean_dirs = HashSet::new();
-        let mut bad_dirs = HashSet::new();
+        let mut clean_dirs = FxHashSet::default();
+        let mut bad_dirs = FxHashSet::default();
         return out
             .stdout
             .split(|&b| b == 0)
@@ -3196,7 +3196,7 @@ pub(crate) fn keep_listed(root: &Path, rels: Vec<String>) -> Vec<String> {
     if rels.is_empty() {
         return rels;
     }
-    let mut kept: HashSet<String> = HashSet::new();
+    let mut kept: FxHashSet<String> = FxHashSet::default();
     for chunk in rels.chunks(200) {
         let git = footnote_core::git_command(root).and_then(|mut cmd| {
             cmd.args(["ls-files", "-co", "--exclude-standard", "-z", "--"])
@@ -3212,7 +3212,7 @@ pub(crate) fn keep_listed(root: &Path, rels: Vec<String>) -> Vec<String> {
                     .map(|p| String::from_utf8_lossy(p).replace('\\', "/")),
             ),
             None => {
-                let mut cache = HashMap::new();
+                let mut cache = FxHashMap::default();
                 return rels
                     .into_iter()
                     .filter(|r| !gitignored_outside_git(root, r, &mut cache))
@@ -3229,7 +3229,7 @@ pub(crate) fn keep_listed(root: &Path, rels: Vec<String>) -> Vec<String> {
 fn gitignored_outside_git(
     root: &Path,
     rel: &str,
-    cache: &mut HashMap<(std::path::PathBuf, &'static str), Option<ignore::gitignore::Gitignore>>,
+    cache: &mut FxHashMap<(std::path::PathBuf, &'static str), Option<ignore::gitignore::Gitignore>>,
 ) -> bool {
     let file = root.join(rel);
     let Some(folder) = file.parent() else {
@@ -3542,11 +3542,11 @@ struct TsConfig {
 
 #[derive(Default)]
 struct TsConfigMap {
-    by_dir: HashMap<String, TsConfig>,
+    by_dir: FxHashMap<String, TsConfig>,
 }
 
 fn load_tsconfigs(root: &Path, all: &[String]) -> TsConfigMap {
-    let mut files_by_dir: HashMap<String, &str> = HashMap::new();
+    let mut files_by_dir: FxHashMap<String, &str> = FxHashMap::default();
     for rel in all {
         let name = rel.rsplit('/').next().unwrap_or(rel);
         if name == "tsconfig.json" {
@@ -3557,9 +3557,9 @@ fn load_tsconfigs(root: &Path, all: &[String]) -> TsConfigMap {
                 .or_insert(rel.as_str());
         }
     }
-    let mut by_dir = HashMap::new();
+    let mut by_dir = FxHashMap::default();
     for (dir, rel) in files_by_dir {
-        let mut visited = HashSet::new();
+        let mut visited = FxHashSet::default();
         if let Some(cfg) = parse_tsconfig_file(root, rel, 0, &mut visited)
             && (cfg.base_url.is_some() || !cfg.paths.is_empty())
         {
@@ -3583,7 +3583,7 @@ fn parse_tsconfig_file(
     root: &Path,
     rel: &str,
     depth: usize,
-    visited: &mut HashSet<String>,
+    visited: &mut FxHashSet<String>,
 ) -> Option<TsConfig> {
     if depth >= MAX_TSCONFIG_EXTENDS_DEPTH || !visited.insert(rel.to_string()) {
         return None;
@@ -3679,7 +3679,7 @@ fn parse_tsconfig_file(
     Some(cfg)
 }
 
-fn match_js_stem(cand: String, js_stems: &HashSet<String>) -> Option<String> {
+fn match_js_stem(cand: String, js_stems: &FxHashSet<String>) -> Option<String> {
     let stripped = strip_js_ext(&cand).to_string();
     if js_stems.contains(&stripped) {
         return Some(stripped);
@@ -3696,7 +3696,7 @@ fn resolve_js_alias(
     configs: &TsConfigMap,
     from_file: &str,
     module: &str,
-    js_stems: &HashSet<String>,
+    js_stems: &FxHashSet<String>,
 ) -> Option<String> {
     if module.is_empty() || module.starts_with('.') || configs.by_dir.is_empty() {
         return None;
@@ -3926,7 +3926,7 @@ enum PyAll {
     #[default]
     Absent,
     Unknown,
-    Names(HashSet<String>),
+    Names(FxHashSet<String>),
 }
 
 fn python_all(root: Node, src: &[u8]) -> PyAll {
@@ -4946,10 +4946,10 @@ fn import_counts_with_stats(
     let all = candidates(root);
     let tsconfigs = load_tsconfigs(root, &all);
     let canon_root = std::fs::canonicalize(root).ok();
-    let mut clean_dirs = HashSet::new();
-    let mut bad_dirs = HashSet::new();
+    let mut clean_dirs = FxHashSet::default();
+    let mut bad_dirs = FxHashSet::default();
     let mut files: Vec<ImportFile> = Vec::new();
-    let mut js_stems: HashSet<String> = HashSet::new();
+    let mut js_stems: FxHashSet<String> = FxHashSet::default();
     let mut held: u64 = 0;
     for rel in &all {
         let Some(l) = lang_of(rel).filter(|l| {
@@ -4982,7 +4982,7 @@ fn import_counts_with_stats(
             files.push((rel.clone(), l, b));
         }
     }
-    let stems: HashSet<String> = all
+    let stems: FxHashSet<String> = all
         .iter()
         .flat_map(|p| {
             p.split('/')
@@ -4990,7 +4990,7 @@ fn import_counts_with_stats(
         })
         .collect();
     // The project's own names: Rust workspace crates (as code spells them) and the Go module path.
-    let own: HashSet<String> = all
+    let own: FxHashSet<String> = all
         .iter()
         .filter(|p| p.ends_with("Cargo.toml") || p.ends_with("go.mod"))
         .filter_map(|p| {
@@ -5661,7 +5661,7 @@ func G() {}
             })
             .collect();
         let work: Vec<usize> = (0..files.len()).collect();
-        let none = HashMap::new();
+        let none = FxHashMap::default();
         let fresh: Vec<String> = files
             .iter()
             .map(|(_, l, src)| {

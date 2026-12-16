@@ -6,33 +6,33 @@ use super::{
     PyImport, ReExport, Step, TsConfigMap, TypeEnv, dir_of, first, head, head_dyn, is_ident,
     narrow, relative, resolve_js_alias, resolve_type, strip_js_ext,
 };
-use std::collections::{HashMap, HashSet};
+use rustc_hash::{FxHashMap, FxHashSet};
 
 /// The project-wide tables every resolver reads: the files, what `extract` read from them, and the name indexes on top.
 pub(super) struct Tables<'a> {
     pub files: &'a [(String, Lang, Vec<u8>)],
     pub defs: &'a [Def],
-    pub imports: &'a [HashMap<String, String>],
-    pub top_imports: &'a [HashSet<String>],
-    pub conflicting: &'a [HashSet<String>],
+    pub imports: &'a [FxHashMap<String, String>],
+    pub top_imports: &'a [FxHashSet<String>],
+    pub conflicting: &'a [FxHashSet<String>],
     pub reexports: &'a [Vec<ReExport>],
-    pub namespaces: &'a [HashSet<String>],
+    pub namespaces: &'a [FxHashSet<String>],
     pub py_imports: &'a [Vec<PyImport>],
     pub py_all: &'a [PyAll],
     pub raw_fields: &'a FieldMap,
-    pub field_names: &'a HashSet<(usize, String, String)>,
-    pub supers: &'a HashMap<(usize, String), Vec<String>>,
-    pub crates: &'a HashMap<String, String>,
+    pub field_names: &'a FxHashSet<(usize, String, String)>,
+    pub supers: &'a FxHashMap<(usize, String), Vec<String>>,
+    pub crates: &'a FxHashMap<String, String>,
     pub tsconfigs: &'a TsConfigMap,
-    pub js_stems: &'a HashSet<String>,
+    pub js_stems: &'a FxHashSet<String>,
     /// Definition name -> its indexes. A class `constructor` is a definition for its calls' caller only: no name, owner or
     /// method lookup reaches it (#405).
-    pub by_name: HashMap<&'a str, Vec<usize>>,
+    pub by_name: FxHashMap<&'a str, Vec<usize>>,
     /// Method tables: (type, method) -> its definitions, from every `impl Type` and `trait Type` block.
-    pub methods: HashMap<(&'a str, &'a str), Vec<usize>>,
+    pub methods: FxHashMap<(&'a str, &'a str), Vec<usize>>,
     /// Which modules are the project's own: every path component, without extension.
-    stems: HashSet<String>,
-    java_dirs: HashSet<String>,
+    stems: FxHashSet<String>,
+    java_dirs: FxHashSet<String>,
     /// Rust, per file: the folder of the workspace crate that holds it (the deepest `Cargo.toml` above it).
     pub rust_dir: Vec<Option<&'a str>>,
 }
@@ -41,18 +41,18 @@ impl<'a> Tables<'a> {
     pub(super) fn new(src: &'a Loaded, x: &'a Extracted) -> Self {
         let files = src.files.as_slice();
         let defs = x.defs.as_slice();
-        let by_name: HashMap<&str, Vec<usize>> = defs
+        let by_name: FxHashMap<&str, Vec<usize>> = defs
             .iter()
             .enumerate()
             .filter(|(_, d)| !d.ctor && !d.variant)
-            .fold(HashMap::new(), |mut m, (i, d)| {
+            .fold(FxHashMap::default(), |mut m, (i, d)| {
                 m.entry(d.name.as_str()).or_default().push(i);
                 m
             });
-        let methods: HashMap<(&str, &str), Vec<usize>> =
+        let methods: FxHashMap<(&str, &str), Vec<usize>> =
             defs.iter()
                 .enumerate()
-                .fold(HashMap::new(), |mut m, (i, d)| {
+                .fold(FxHashMap::default(), |mut m, (i, d)| {
                     if let Some(o) = d.owner.as_ref().filter(|_| !d.ctor) {
                         m.entry((o.as_str(), d.name.as_str())).or_default().push(i);
                     }
@@ -198,7 +198,7 @@ impl<'a> Tables<'a> {
 }
 
 /// Every component of every project path, without extension: a module name that matches one is the project's own.
-fn path_stems(files: &[(String, Lang, Vec<u8>)]) -> HashSet<String> {
+fn path_stems(files: &[(String, Lang, Vec<u8>)]) -> FxHashSet<String> {
     files
         .iter()
         .flat_map(|(p, ..)| {
@@ -211,7 +211,7 @@ fn path_stems(files: &[(String, Lang, Vec<u8>)]) -> HashSet<String> {
 
 /// Java packages the project holds, as every tail of a source folder: `org/acme/store` for `src/main/java/org/acme/store`.
 /// Its folders are named `java` and `main` too, so a stem match would call `java.util.Set` local.
-fn java_package_dirs(files: &[(String, Lang, Vec<u8>)]) -> HashSet<String> {
+fn java_package_dirs(files: &[(String, Lang, Vec<u8>)]) -> FxHashSet<String> {
     files
         .iter()
         .filter(|f| f.1 == Lang::Java)
@@ -230,29 +230,29 @@ fn java_package_dirs(files: &[(String, Lang, Vec<u8>)]) -> HashSet<String> {
 pub(super) struct RustResolver<'a> {
     t: &'a Tables<'a>,
     /// Method tables keyed by the type definition, not its name: crates can define a `Builder` each.
-    methods: HashMap<(usize, &'a str), Vec<usize>>,
+    methods: FxHashMap<(usize, &'a str), Vec<usize>>,
     /// The traits a type implements and the supertraits of a trait, as type definitions: where a default method is found.
-    traits: HashMap<usize, Vec<usize>>,
+    traits: FxHashMap<usize, Vec<usize>>,
 }
 
 impl<'a> RustResolver<'a> {
     fn new(t: &'a Tables<'a>, links: &[(usize, String, String)]) -> Self {
         let mut r = Self {
             t,
-            methods: HashMap::new(),
-            traits: HashMap::new(),
+            methods: FxHashMap::default(),
+            traits: FxHashMap::default(),
         };
         r.methods = r.method_table();
         r.traits = r.trait_table(links);
         r
     }
 
-    fn method_table(&self) -> HashMap<(usize, &'a str), Vec<usize>> {
+    fn method_table(&self) -> FxHashMap<(usize, &'a str), Vec<usize>> {
         let t = self.t;
         t.defs
             .iter()
             .enumerate()
-            .fold(HashMap::new(), |mut m, (i, d)| {
+            .fold(FxHashMap::default(), |mut m, (i, d)| {
                 if t.files[d.file].1 == Lang::Rust
                     && !d.qualified_owner
                     && let Some(ty) = d
@@ -267,8 +267,8 @@ impl<'a> RustResolver<'a> {
             })
     }
 
-    fn trait_table(&self, links: &[(usize, String, String)]) -> HashMap<usize, Vec<usize>> {
-        let mut traits: HashMap<usize, Vec<usize>> = HashMap::new();
+    fn trait_table(&self, links: &[(usize, String, String)]) -> FxHashMap<usize, Vec<usize>> {
+        let mut traits: FxHashMap<usize, Vec<usize>> = FxHashMap::default();
         for (file, ty, tr) in links {
             if let (Some(t), Some(r)) = (self.rtype(ty, *file, true), self.rtype(tr, *file, true))
                 && t != r
@@ -383,7 +383,7 @@ impl<'a> RustResolver<'a> {
     /// default method: one definition or none.
     pub(super) fn method(&self, ty: usize, name: &str, args: Option<usize>) -> Option<usize> {
         let mut level = vec![ty];
-        let mut seen: HashSet<usize> = level.iter().copied().collect();
+        let mut seen: FxHashSet<usize> = level.iter().copied().collect();
         for _ in 0..8 {
             let found: Vec<usize> = level
                 .iter()
@@ -422,10 +422,10 @@ impl<'a> RustResolver<'a> {
 pub(super) struct PyResolver<'a> {
     t: &'a Tables<'a>,
     /// Python modules by the dotted name they are imported as, with the folder that name is relative to (its import root).
-    modules: HashMap<String, Vec<(usize, &'a str)>>,
-    paths: HashMap<&'a str, usize>,
+    modules: FxHashMap<String, Vec<(usize, &'a str)>>,
+    paths: FxHashMap<&'a str, usize>,
     /// Method tables keyed by the class definition, not its name: two packages can define a `Blueprint` each.
-    methods: HashMap<(usize, &'a str), Vec<usize>>,
+    methods: FxHashMap<(usize, &'a str), Vec<usize>>,
 }
 
 impl<'a> PyResolver<'a> {
@@ -433,10 +433,10 @@ impl<'a> PyResolver<'a> {
         let modules = module_index(t.files);
         let paths = module_paths(t.files);
         let defs = t.defs;
-        let methods: HashMap<(usize, &str), Vec<usize>> =
+        let methods: FxHashMap<(usize, &str), Vec<usize>> =
             defs.iter()
                 .enumerate()
-                .fold(HashMap::new(), |mut m, (i, d)| {
+                .fold(FxHashMap::default(), |mut m, (i, d)| {
                     if t.files[d.file].1 == Lang::Python
                     && let Some(o) = d.owner.as_deref().filter(|o| !o.is_empty())
                     // The innermost class of that name in this file whose body holds the method.
@@ -540,7 +540,7 @@ impl<'a> PyResolver<'a> {
     pub(super) fn defs_named(&self, start: Vec<usize>, name: &str) -> Vec<usize> {
         let t = self.t;
         let mut found: Vec<usize> = Vec::new();
-        let mut seen: HashSet<(usize, String)> = HashSet::new();
+        let mut seen: FxHashSet<(usize, String)> = FxHashSet::default();
         let mut work: Vec<(usize, String, u8)> = start
             .into_iter()
             .map(|f| (f, name.to_string(), 0))
@@ -704,13 +704,13 @@ impl<'a> PyResolver<'a> {
 /// Python modules by the dotted name they are imported as (#411), with the folder that name is relative to (its import
 /// root): a file belongs to the package its folders form while they hold an `__init__.py` or sit inside a package that
 /// does (an implicit namespace package), so `src/flask/sansio/app.py` is `flask.sansio.app` under `src`.
-fn module_index(files: &[(String, Lang, Vec<u8>)]) -> HashMap<String, Vec<(usize, &str)>> {
-    let init_dirs: HashSet<&str> = files
+fn module_index(files: &[(String, Lang, Vec<u8>)]) -> FxHashMap<String, Vec<(usize, &str)>> {
+    let init_dirs: FxHashSet<&str> = files
         .iter()
         .filter(|(p, l, _)| *l == Lang::Python && p.rsplit('/').next() == Some("__init__.py"))
         .map(|(p, ..)| dir_of(p))
         .collect();
-    let mut py_modules: HashMap<String, Vec<(usize, &str)>> = HashMap::new();
+    let mut py_modules: FxHashMap<String, Vec<(usize, &str)>> = FxHashMap::default();
     for (i, (p, l, _)) in files.iter().enumerate() {
         if *l != Lang::Python {
             continue;
@@ -758,7 +758,7 @@ fn module_index(files: &[(String, Lang, Vec<u8>)]) -> HashMap<String, Vec<(usize
 }
 
 /// The Python files by path: what a module name resolves to once its file name is known.
-fn module_paths(files: &[(String, Lang, Vec<u8>)]) -> HashMap<&str, usize> {
+fn module_paths(files: &[(String, Lang, Vec<u8>)]) -> FxHashMap<&str, usize> {
     files
         .iter()
         .enumerate()
@@ -771,12 +771,12 @@ fn module_paths(files: &[(String, Lang, Vec<u8>)]) -> HashMap<&str, usize> {
 pub(super) struct JsResolver<'a> {
     t: &'a Tables<'a>,
     /// The files by their path without extension: what a `./x` import names, as `x` or `x/index`.
-    stem_files: HashMap<&'a str, Vec<usize>>,
+    stem_files: FxHashMap<&'a str, Vec<usize>>,
 }
 
 impl<'a> JsResolver<'a> {
     fn new(t: &'a Tables<'a>) -> Self {
-        let mut stem_files: HashMap<&str, Vec<usize>> = HashMap::new();
+        let mut stem_files: FxHashMap<&str, Vec<usize>> = FxHashMap::default();
         for (i, f) in t.files.iter().enumerate() {
             if matches!(f.1, Lang::Ts | Lang::Tsx | Lang::Js) {
                 stem_files.entry(strip_js_ext(&f.0)).or_default().push(i);
@@ -815,7 +815,7 @@ impl<'a> JsResolver<'a> {
     ) -> Vec<usize> {
         let t = self.t;
         let mut found: Vec<usize> = Vec::new();
-        let mut seen: HashSet<(usize, String)> = HashSet::new();
+        let mut seen: FxHashSet<(usize, String)> = FxHashSet::default();
         let mut work: Vec<(usize, String, u8)> = self
             .module_files(from, module)
             .into_iter()
@@ -981,7 +981,7 @@ impl<'a> Resolver<'a> {
     fn py_method(&self, cls: usize, name: &str, args: Option<usize>) -> Option<usize> {
         let t = self.t;
         let mut level = vec![cls];
-        let mut seen: HashSet<usize> = level.iter().copied().collect();
+        let mut seen: FxHashSet<usize> = level.iter().copied().collect();
         for _ in 0..8 {
             let found: Vec<usize> = level
                 .iter()
@@ -1040,7 +1040,7 @@ impl<'a> Resolver<'a> {
             return self.py_method(self.py_class_of(ty, file)?, name, args);
         }
         let mut level = vec![self.owner(ty, file)?];
-        let mut seen: HashSet<String> = level.iter().cloned().collect();
+        let mut seen: FxHashSet<String> = level.iter().cloned().collect();
         for _ in 0..8 {
             let defined: Vec<&Vec<usize>> = level
                 .iter()
