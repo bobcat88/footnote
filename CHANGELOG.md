@@ -7,6 +7,18 @@ section is also its GitHub release notes.
 
 ## [Unreleased]
 
+## 0.23.0 - 2026-12-16
+
+### New
+
+- **COBOL data items and field usage (#296)**: extended `crates/code/src/ts/cobol.rs` to extract `WORKING-STORAGE`, `LINKAGE`, `FILE`, and `LOCAL-STORAGE` data items (carrying level, `PIC`/`PICTURE`, `REDEFINES` edges, `OCCURS`, and group hierarchy) and `PROCEDURE DIVISION` field read/write edges for `MOVE`, `MOVE CORRESPONDING` (expanding matching child fields), `COMPUTE`, `ADD [GIVING]`, `IF`, and `READ INTO`.
+- **Local launcher rebuild and rotation (#676)**: added `python scripts/install_local.py --launcher` (with `--dry-run`) building `footnote-launcher.exe` safely via `npx tauri build --no-bundle` (preserving embedded `custom-protocol` assets) and rotating any running local binary to `.replaced-<timestamp>`.
+
+### Operations & Fixes
+
+- **Linux launcher `-D warnings` gating (#675)**: gated Windows-only helpers (`hotkey_error_message`, `toggle_palette`) in `apps/launcher/src-tauri/src/main.rs` with narrow `#[cfg(...)]` attributes and enforced `RUSTFLAGS="-D warnings"` in GitLab's `launcher:linux-check`.
+- **Clean release staging & automatic plugin DLL signing (`scripts/release_local.py`)**: local Windows releases now automatically clean stale previous-version files from `out_dir` and collect, hash, Ed25519-sign, verify, and upload the 4 Windows plugin DLLs (`ggml-vulkan.dll`, `pdfium.dll`, `onnxruntime.dll`, `footnote-gguf-runtime-x86_64-pc-windows-msvc.dll`) in one command (`--no-plugins` to opt out).
+
 ## 0.22.0 - 2026-12-16
 
 ### New
