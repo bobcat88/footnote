@@ -433,8 +433,8 @@ fn spread_both(
     seeds: &[(i64, f64)],
     params: super::PprParams,
 ) -> (
-    std::collections::HashMap<i64, f64>,
-    std::collections::HashMap<i64, f64>,
+    rustc_hash::FxHashMap<i64, f64>,
+    rustc_hash::FxHashMap<i64, f64>,
     super::PushStats,
 ) {
     let pool = super::metadata::candidate_pool(c, Some("alpha"), &[]).unwrap();

@@ -1,5 +1,7 @@
 //! Recall: activation scoring and associative (PPR) neighbours.
 
+use rustc_hash::{FxHashMap, FxHashSet};
+
 use super::{
     Connection, HashMap, HashSet, Hydrated, MEMORY_SCOPE, MemoryMeta, PathBuf, Result, ScopeFilter,
     Value, anchors_for_ids, bail, hydrate_chunked, json, live_where, metadata_for_ids,
@@ -139,8 +141,8 @@ impl SessionCap {
 }
 
 /// Batch-load `session` for live memory chunk ids.
-fn sessions_for_ids(c: &Connection, ids: &[i64]) -> Result<HashMap<i64, Option<String>>> {
-    let mut out: HashMap<i64, Option<String>> = HashMap::new();
+fn sessions_for_ids(c: &Connection, ids: &[i64]) -> Result<FxHashMap<i64, Option<String>>> {
+    let mut out: FxHashMap<i64, Option<String>> = FxHashMap::default();
     if ids.is_empty() {
         return Ok(out);
     }
@@ -384,8 +386,8 @@ struct NeighborRow {
 }
 
 /// Batch-load text and display metadata only for non-direct 1-hop neighbors (#668).
-fn neighbors_for_ids(c: &Connection, ids: &[i64]) -> Result<HashMap<i64, NeighborRow>> {
-    let mut out: HashMap<i64, NeighborRow> = HashMap::new();
+fn neighbors_for_ids(c: &Connection, ids: &[i64]) -> Result<FxHashMap<i64, NeighborRow>> {
+    let mut out: FxHashMap<i64, NeighborRow> = FxHashMap::default();
     if ids.is_empty() {
         return Ok(out);
     }
@@ -445,7 +447,7 @@ fn spread_feature(
     seeds_for_feature: &HashMap<String, Vec<(i64, f64)>>,
     only: &HashSet<i64>,
     weight_for_df: impl Fn(usize) -> f64,
-    assoc: &mut HashMap<i64, f64>,
+    assoc: &mut FxHashMap<i64, f64>,
 ) {
     for (feat, ids) in by_feature {
         let df = ids.len();
@@ -500,7 +502,7 @@ fn spread_sql_feature(
     seeds: &HashMap<String, Vec<(i64, f64)>>,
     feature: Feature,
     weight_for_df: impl Fn(usize) -> f64,
-    assoc: &mut HashMap<i64, f64>,
+    assoc: &mut FxHashMap<i64, f64>,
 ) -> Result<()> {
     if seeds.is_empty() {
         return Ok(());
@@ -542,9 +544,9 @@ pub(crate) fn associative_neighbors(
     seeds: &[SeedInfo],
     tags_map: &HashMap<i64, Vec<String>>,
     meta_map: &HashMap<i64, MemoryMeta>,
-) -> Result<HashMap<i64, f64>> {
+) -> Result<FxHashMap<i64, f64>> {
     if seeds.is_empty() {
-        return Ok(HashMap::new());
+        return Ok(FxHashMap::default());
     }
     let seed_ids: Vec<i64> = seeds.iter().map(|s| s.id).collect();
     let anchors_map = anchors_for_ids(c, &seed_ids)?;
@@ -587,10 +589,10 @@ pub(crate) fn associative_neighbors(
     }
 
     if anchor_seeds.is_empty() && tag_seeds.is_empty() && session_seeds.is_empty() {
-        return Ok(HashMap::new());
+        return Ok(FxHashMap::default());
     }
 
-    let mut assoc: HashMap<i64, f64> = HashMap::new();
+    let mut assoc: FxHashMap<i64, f64> = FxHashMap::default();
 
     spread_sql_feature(
         c,
@@ -802,7 +804,7 @@ pub(crate) fn forward_push_neighbors(
     params: PprParams,
     tags_map: &HashMap<i64, Vec<String>>,
     meta_map: &HashMap<i64, MemoryMeta>,
-) -> Result<(HashMap<i64, f64>, PushStats)> {
+) -> Result<(FxHashMap<i64, f64>, PushStats)> {
     use std::collections::BTreeMap;
 
     let mut graph = PushGraph {
@@ -815,7 +817,7 @@ pub(crate) fn forward_push_neighbors(
         stats: PushStats::default(),
     };
     if seeds.is_empty() {
-        return Ok((HashMap::new(), graph.stats));
+        return Ok((FxHashMap::default(), graph.stats));
     }
     let teleport = params.teleport;
     let keep = 1.0 - teleport;
@@ -896,7 +898,7 @@ pub(crate) fn forward_push_neighbors(
 
     // Leftover residuals are dropped; the scale makes one round equal the one-hop credit `score * P(s, v)`.
     let scale = teleport * keep;
-    let mut assoc: HashMap<i64, f64> = HashMap::new();
+    let mut assoc: FxHashMap<i64, f64> = FxHashMap::default();
     for (s, mut m) in seeds.iter().zip(mass) {
         m.remove(&s.id);
         for (v, pv) in m {
@@ -1071,7 +1073,8 @@ fn recall_traced_with_options(
     }
 
     let mut direct: Vec<DirectHit> = Vec::with_capacity(raw_hits.len());
-    let mut direct_ids: HashSet<i64> = HashSet::with_capacity(raw_hits.len());
+    let mut direct_ids: FxHashSet<i64> =
+        FxHashSet::with_capacity_and_hasher(raw_hits.len(), Default::default());
     for (rank_idx, id, hit) in raw_hits {
         let Some(meta) = meta_map.get(&id) else {
             continue;
@@ -1121,7 +1124,7 @@ fn recall_traced_with_options(
     seed_candidates.truncate(ASSOC_SEEDS);
 
     let (mut assoc_map, push_stats) = if cfg.alpha <= 0.0 {
-        (HashMap::new(), None)
+        (FxHashMap::default(), None)
     } else {
         match cfg.spread {
             Spread::OneHop => (
