@@ -834,12 +834,12 @@ pub fn outline_batch_entries_in(
     let cap_usize = limit.max(1);
     let guard = LazyCell::new(|| GuardCtx::new(root));
     let cap = i64::try_from(cap_usize).unwrap_or(i64::MAX);
-    let mut stmt_file = c.prepare("SELECT id FROM files WHERE path = ?1")?;
-    let mut stmt_count = c.prepare(
+    let mut stmt_file = c.prepare_cached("SELECT id FROM files WHERE path = ?1")?;
+    let mut stmt_count = c.prepare_cached(
         "SELECT count(*) FROM symbols \
          WHERE file_id = ?1 AND kind != 'module' AND kind != 'other' AND trim(name) != ''",
     )?;
-    let mut stmt_syms = c.prepare(
+    let mut stmt_syms = c.prepare_cached(
         "SELECT name, kind, line, end_line FROM symbols \
          WHERE file_id = ?1 AND kind != 'module' AND kind != 'other' AND trim(name) != '' \
          ORDER BY line LIMIT ?2",
@@ -1032,7 +1032,7 @@ fn outline_bounded_inner_in(
         |r| r.get::<_, i64>(0),
     )? as usize;
 
-    let mut stmt = c.prepare(
+    let mut stmt = c.prepare_cached(
         "SELECT s.name, s.kind, s.signature, s.line, s.end_line
          FROM symbols s
          WHERE s.file_id = ?1 AND s.kind != 'module'
@@ -1656,7 +1656,7 @@ fn graph_read_file(
         [file_id],
         |r| r.get::<_, i64>(0),
     )? as usize;
-    let mut stmt = c.prepare(
+    let mut stmt = c.prepare_cached(
         "SELECT s.name, s.kind, s.line, s.end_line
          FROM symbols s
          WHERE s.file_id = ?1 AND s.kind != 'module' AND s.kind != 'other' AND trim(name) != ''
@@ -1854,7 +1854,7 @@ fn graph_read_file_slice(
         opts.max_body_bytes,
     );
 
-    let mut stmt = c.prepare(
+    let mut stmt = c.prepare_cached(
         "SELECT s.name, s.kind, s.signature, s.line, s.end_line
          FROM symbols s
          WHERE s.file_id = ?1 AND s.kind != 'module' AND s.line <= ?2 AND s.end_line >= ?3
