@@ -255,8 +255,12 @@ pub fn activity(days: u16) -> Result<Value> {
         r["memories"] = json!(ids.into_iter().map(about).collect::<Vec<_>>());
     }
     let mut top: Vec<(i64, u64)> = used.into_iter().collect();
-    top.sort_by(|a, b| b.1.cmp(&a.1).then(a.0.cmp(&b.0)));
-    top.truncate(10);
+    let cmp = |a: &(i64, u64), b: &(i64, u64)| b.1.cmp(&a.1).then(a.0.cmp(&b.0));
+    if top.len() > 10 {
+        top.select_nth_unstable_by(9, cmp);
+        top.truncate(10);
+    }
+    top.sort_unstable_by(cmp);
     let mut most_used = Vec::new();
     for (id, times) in top {
         let memory = conn.as_ref().and_then(|c| {

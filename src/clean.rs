@@ -995,8 +995,12 @@ fn clusters_after(live: &[Memory], taken: &HashSet<i64>, after_id: i64) -> (Vec<
         .into_values()
         .filter(|g| g.len() >= 2)
         .map(|mut g| {
-            g.sort_unstable_by_key(|id| std::cmp::Reverse(*id));
-            g.truncate(footnote_memory::MAX_MERGE_GROUP);
+            if g.len() > footnote_memory::MAX_MERGE_GROUP {
+                if footnote_memory::MAX_MERGE_GROUP > 0 {
+                    g.select_nth_unstable_by(footnote_memory::MAX_MERGE_GROUP - 1, |a, b| b.cmp(a));
+                }
+                g.truncate(footnote_memory::MAX_MERGE_GROUP);
+            }
             g.sort_unstable();
             g
         })

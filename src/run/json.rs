@@ -342,8 +342,14 @@ pub(super) fn push_head_mid_tail<F>(
             })
             .collect();
         let total_mid_anomalies = mid_anomalies.len();
-        mid_anomalies.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
-        mid_anomalies.truncate(max_anomalies);
+        if mid_anomalies.len() > max_anomalies {
+            if max_anomalies > 0 {
+                mid_anomalies.select_nth_unstable_by(max_anomalies - 1, |a, b| {
+                    b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0))
+                });
+            }
+            mid_anomalies.truncate(max_anomalies);
+        }
         let mut selected_mid: Vec<usize> = mid_anomalies.into_iter().map(|(i, _)| i).collect();
         selected_mid.sort_unstable();
 

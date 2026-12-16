@@ -856,8 +856,12 @@ pub(crate) fn forward_push_neighbors(
                 .filter(|(u, _)| !graph.adjacency.contains_key(u))
                 .map(|(&u, &ru)| (u, ru))
                 .collect();
-            unloaded.sort_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
-            unloaded.truncate(room);
+            if unloaded.len() > room {
+                unloaded.select_nth_unstable_by(room - 1, |a, b| {
+                    b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0))
+                });
+                unloaded.truncate(room);
+            }
             let mut batch: Vec<i64> = unloaded.into_iter().map(|(u, _)| u).collect();
             batch.sort_unstable();
             graph.load(&batch, None, None)?;
