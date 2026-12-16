@@ -300,7 +300,6 @@ fn stop_handler_defers_periodic_save_above_stop_defer_tokens() {
     let write_tokens = |tokens: u64| {
         let row = json!({
             "type": "assistant",
-            "timestamp": "2026-12-16T05:00:00Z",
             "message": { "usage": { "input_tokens": tokens } }
         });
         fs::write(&transcript, format!("{row}\n")).unwrap();

@@ -334,12 +334,27 @@ pub(super) struct AgyReadCache {
     entries: BTreeMap<String, AgyReadEntry>,
 }
 
+const fn default_true() -> bool {
+    true
+}
+
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+pub(super) struct AgyReadSlice {
+    step: u64,
+    start_line: u64,
+    end_line: u64,
+}
+
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub(super) struct AgyReadEntry {
     step: u64,
     size: u64,
     mtime_ns: u64,
     content_hash: String,
+    #[serde(default = "default_true")]
+    whole_read: bool,
+    #[serde(default)]
+    slices: Vec<AgyReadSlice>,
 }
 
 pub(super) fn tool_input_object(event: &Value) -> Option<&serde_json::Map<String, Value>> {
@@ -389,6 +404,7 @@ pub(super) fn is_agy_edit_tool(tool: &str) -> bool {
         .any(|known| tool.eq_ignore_ascii_case(known))
 }
 
+#[cfg(feature = "code")]
 pub(super) fn has_slice_args(input: &serde_json::Map<String, Value>) -> bool {
     [
         "offset",
@@ -528,18 +544,83 @@ pub(super) fn prune_reread_cache_dir(dir: &Path) {
     }
 }
 
-/// Unchanged whole-file re-read guard for Antigravity (#569).
+/// Extract `(start_line, end_line)` for slice reads, `Ok(None)` for whole-file reads,
+/// or `Err(())` for unsupported slice modes (e.g. `ByteOffset` or invalid bounds) that should fail open.
+pub(super) fn extract_slice_range(
+    input: &serde_json::Map<String, Value>,
+) -> std::result::Result<Option<(u64, u64)>, ()> {
+    if input.get("ByteOffset").is_some_and(|v| !v.is_null()) {
+        return Err(());
+    }
+    let start_val = input
+        .get("StartLine")
+        .or_else(|| input.get("start_line"))
+        .filter(|v| !v.is_null());
+    let end_val = input
+        .get("EndLine")
+        .or_else(|| input.get("end_line"))
+        .filter(|v| !v.is_null());
+    if start_val.is_some() || end_val.is_some() {
+        let start = match start_val {
+            Some(v) => v.as_u64().ok_or(())?,
+            None => 1,
+        };
+        let end = match end_val {
+            Some(v) => v.as_u64().ok_or(())?,
+            None => u64::MAX,
+        };
+        if start == 0 || end < start {
+            return Err(());
+        }
+        return Ok(Some((start, end)));
+    }
+    let offset_val = input.get("offset").filter(|v| !v.is_null());
+    let limit_val = input.get("limit").filter(|v| !v.is_null());
+    if offset_val.is_some() || limit_val.is_some() {
+        let start = match offset_val {
+            Some(v) => v.as_u64().ok_or(())?,
+            None => 1,
+        };
+        let end = match limit_val {
+            Some(v) => {
+                let lim = v.as_u64().ok_or(())?;
+                if lim == 0 {
+                    return Err(());
+                }
+                start.saturating_add(lim.saturating_sub(1))
+            }
+            None => u64::MAX,
+        };
+        if start == 0 || end < start {
+            return Err(());
+        }
+        return Ok(Some((start, end)));
+    }
+    Ok(None)
+}
+
+/// Unchanged whole-file and slice re-read guard for Antigravity (#569, #669).
 ///
-/// Denies an identical full-file repeat read within `AGY_REREAD_WINDOW_STEPS` when `(canonical_path, size, mtime, sha256)`
-/// matches the last full read in the same conversation. Always fails open on slices, images/binaries, edits, file changes,
-/// expired step windows, missing metadata, or I/O errors.
+/// Denies an identical repeat read (whole-file, identical slice, or sub-slice of an already-read
+/// unchanged range) within `AGY_REREAD_WINDOW_STEPS` when `(canonical_path, size, mtime, sha256)`
+/// matches. Always fails open on `ByteOffset`, images/binaries, edits, file changes, expired step
+/// windows, missing metadata, or I/O errors.
 pub(super) fn agy_reread_check_and_record(
     event: &Value,
     input: &serde_json::Map<String, Value>,
 ) -> Option<String> {
-    if has_slice_args(input) {
+    let state = crate::state::state_dir().ok()?;
+    agy_reread_check_and_record_in(event, input, &state)
+}
+
+pub(super) fn agy_reread_check_and_record_in(
+    event: &Value,
+    input: &serde_json::Map<String, Value>,
+    state: &Path,
+) -> Option<String> {
+    let Ok(slice_range) = extract_slice_range(input) else {
         return None;
-    }
+    };
     let conv_id = conversation_key(event)?;
     let (display_path, file) =
         extract_path_arg(event, input, &["Path", "path", "file_path", "AbsolutePath"])?;
@@ -565,28 +646,80 @@ pub(super) fn agy_reread_check_and_record(
     }
     let content_hash = footnote_core::hash(&bytes);
     let path_key = canonical_path_hash(&file)?;
-    let state = crate::state::state_dir().ok()?;
-    let cache_path = reread_cache_file(&state, conv_id);
+    let cache_path = reread_cache_file(state, conv_id);
     let cache_dir = cache_path.parent()?;
     let mut cache = load_reread_cache(&cache_path);
     let current_step = event["stepIdx"]
         .as_u64()
         .unwrap_or_else(|| cache.last_step.saturating_add(1));
 
-    if let Some(prev) = cache.entries.get(&path_key)
+    if let Some(prev) = cache.entries.get_mut(&path_key)
         && prev.size == size
         && prev.mtime_ns == mtime_ns
         && prev.content_hash == content_hash
-        && current_step >= prev.step
-        && current_step - prev.step <= AGY_REREAD_WINDOW_STEPS
     {
-        let prev_step = prev.step;
+        match slice_range {
+            None => {
+                if prev.whole_read
+                    && current_step >= prev.step
+                    && current_step - prev.step <= AGY_REREAD_WINDOW_STEPS
+                {
+                    let prev_step = prev.step;
+                    cache.last_step = cache.last_step.max(current_step);
+                    save_reread_cache(cache_dir, &cache_path, &mut cache);
+                    return Some(format!(
+                        "{display_path} is unchanged since step {prev_step} (same size and content hash). \
+                         Reuse the earlier read from context, or pass StartLine and EndLine for a specific range."
+                    ));
+                }
+                prev.whole_read = true;
+                prev.step = current_step;
+            }
+            Some((req_start, req_end)) => {
+                if prev.whole_read
+                    && current_step >= prev.step
+                    && current_step - prev.step <= AGY_REREAD_WINDOW_STEPS
+                {
+                    let prev_step = prev.step;
+                    cache.last_step = cache.last_step.max(current_step);
+                    save_reread_cache(cache_dir, &cache_path, &mut cache);
+                    return Some(format!(
+                        "{display_path} (lines {req_start}-{req_end}) is unchanged since whole-file read at step {prev_step} \
+                         (same size and content hash). Reuse the earlier read from context."
+                    ));
+                }
+                if let Some(cov) = prev.slices.iter().find(|s| {
+                    s.start_line <= req_start
+                        && req_end <= s.end_line
+                        && current_step >= s.step
+                        && current_step - s.step <= AGY_REREAD_WINDOW_STEPS
+                }) {
+                    let cov_step = cov.step;
+                    let cov_start = cov.start_line;
+                    let cov_end = cov.end_line;
+                    cache.last_step = cache.last_step.max(current_step);
+                    save_reread_cache(cache_dir, &cache_path, &mut cache);
+                    return Some(format!(
+                        "{display_path} (lines {req_start}-{req_end}) is unchanged since step {cov_step} \
+                         (covered by lines {cov_start}-{cov_end}). Reuse the earlier read from context."
+                    ));
+                }
+                prev.slices.retain(|s| {
+                    current_step >= s.step && current_step - s.step <= AGY_REREAD_WINDOW_STEPS
+                });
+                if prev.slices.len() >= 16 {
+                    prev.slices.remove(0);
+                }
+                prev.slices.push(AgyReadSlice {
+                    step: current_step,
+                    start_line: req_start,
+                    end_line: req_end,
+                });
+            }
+        }
         cache.last_step = cache.last_step.max(current_step);
         save_reread_cache(cache_dir, &cache_path, &mut cache);
-        return Some(format!(
-            "{display_path} is unchanged since step {prev_step} (same size and content hash). \
-             Reuse the earlier read from context, or pass StartLine and EndLine for a specific range."
-        ));
+        return None;
     }
 
     cache.last_step = cache.last_step.max(current_step);
@@ -597,6 +730,16 @@ pub(super) fn agy_reread_check_and_record(
             size,
             mtime_ns,
             content_hash,
+            whole_read: slice_range.is_none(),
+            slices: slice_range
+                .map(|(start_line, end_line)| {
+                    vec![AgyReadSlice {
+                        step: current_step,
+                        start_line,
+                        end_line,
+                    }]
+                })
+                .unwrap_or_default(),
         },
     );
     save_reread_cache(cache_dir, &cache_path, &mut cache);

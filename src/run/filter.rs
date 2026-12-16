@@ -26,6 +26,8 @@ pub(super) fn filter_output_inner(
     match family {
         CommandFamily::CargoTest => filter_cargo_test(raw),
         CommandFamily::CargoBuild => filter_cargo_build(raw),
+        CommandFamily::CBuild => filter_c_build(raw),
+        CommandFamily::CTest => filter_c_test(raw),
         CommandFamily::TestRunner => filter_test_runner_with_exit(raw, exit_code),
         CommandFamily::Git => filter_git(subcommand, raw),
         CommandFamily::Search => filter_search(raw),
@@ -433,6 +435,9 @@ pub(super) fn filter_cargo_test(raw: &str) -> String {
         in_diag = false;
 
         if (trimmed.starts_with("test ") && trimmed.contains("FAILED"))
+            || (trimmed.starts_with("test ") && trimmed.contains("... bench:"))
+            || trimmed.starts_with("Benchmarking ")
+            || (trimmed.contains("time:") && trimmed.contains('['))
             || trimmed.contains("panicked at")
             || trimmed.contains("assertion")
             || trimmed.starts_with("error")

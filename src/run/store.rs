@@ -170,9 +170,42 @@ pub(super) fn validate_handle_id(id: &str) -> Result<()> {
     Ok(())
 }
 
+pub(super) fn resolve_handle_id(dir: &Path, spec: &str) -> Result<String> {
+    if spec == "last" || spec == "prev" {
+        let mut handles: Vec<(SystemTime, String)> = Vec::new();
+        if let Ok(rd) = fs::read_dir(dir) {
+            for entry in rd.flatten() {
+                let path = entry.path();
+                if path.extension().and_then(|e| e.to_str()) != Some("txt") {
+                    continue;
+                }
+                let Some(stem) = path.file_stem().and_then(|s| s.to_str()) else {
+                    continue;
+                };
+                if !stem.starts_with("h-") {
+                    continue;
+                }
+                let mtime = entry
+                    .metadata()
+                    .and_then(|m| m.modified())
+                    .unwrap_or(UNIX_EPOCH);
+                handles.push((mtime, stem.to_string()));
+            }
+        }
+        handles.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| b.1.cmp(&a.1)));
+        let idx = if spec == "last" { 0 } else { 1 };
+        return handles
+            .get(idx)
+            .map(|(_, id)| id.clone())
+            .with_context(|| format!("not enough stored output handles to resolve `{spec}`"));
+    }
+    validate_handle_id(spec)?;
+    Ok(spec.to_string())
+}
+
 #[derive(Debug, Clone)]
 pub struct OutputQuery {
-    pub id: String,
+    pub id: Option<String>,
     pub grep: Option<String>,
     pub head: Option<usize>,
     pub tail: Option<usize>,
@@ -183,29 +216,230 @@ pub struct OutputQuery {
     pub regex: bool,
     /// Result blocks to skip, to read the next page of a search.
     pub skip: usize,
+    /// Compare two stored handles (`--diff <h1|prev> <h2|last>`).
+    pub diff: Option<(String, String)>,
 }
 
-/// Read or search a stored full output handle (`footnote output <id>`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum DiffOp<'a> {
+    Equal(&'a str),
+    Remove(&'a str),
+    Add(&'a str),
+}
+
+/// Compute a compact unified diff between two stored output texts.
+pub(super) fn unified_diff(
+    id1: &str,
+    text1: &str,
+    id2: &str,
+    text2: &str,
+) -> (String, usize, usize) {
+    let a: Vec<&str> = text1.lines().collect();
+    let b: Vec<&str> = text2.lines().collect();
+    if a == b {
+        return (format!("identical ({} lines)", a.len()), 0, 0);
+    }
+
+    let prefix = a.iter().zip(b.iter()).take_while(|(x, y)| x == y).count();
+    let a_rem = &a[prefix..];
+    let b_rem = &b[prefix..];
+    let suffix = a_rem
+        .iter()
+        .rev()
+        .zip(b_rem.iter().rev())
+        .take_while(|(x, y)| x == y)
+        .count();
+
+    let mid_a = &a_rem[..a_rem.len().saturating_sub(suffix)];
+    let mid_b = &b_rem[..b_rem.len().saturating_sub(suffix)];
+
+    let mut ops: Vec<DiffOp<'_>> = Vec::with_capacity(a.len() + b.len());
+    for line in &a[..prefix] {
+        ops.push(DiffOp::Equal(line));
+    }
+
+    if mid_a.len().saturating_mul(mid_b.len()) <= 250_000 {
+        let n = mid_a.len();
+        let m = mid_b.len();
+        let mut dp = vec![0usize; (n + 1) * (m + 1)];
+        let stride = m + 1;
+        for i in (0..n).rev() {
+            for j in (0..m).rev() {
+                dp[i * stride + j] = if mid_a[i] == mid_b[j] {
+                    dp[(i + 1) * stride + (j + 1)].saturating_add(1)
+                } else {
+                    dp[(i + 1) * stride + j].max(dp[i * stride + (j + 1)])
+                };
+            }
+        }
+        let (mut i, mut j) = (0, 0);
+        while i < n && j < m {
+            if mid_a[i] == mid_b[j] {
+                ops.push(DiffOp::Equal(mid_a[i]));
+                i += 1;
+                j += 1;
+            } else if dp[(i + 1) * stride + j] >= dp[i * stride + (j + 1)] {
+                ops.push(DiffOp::Remove(mid_a[i]));
+                i += 1;
+            } else {
+                ops.push(DiffOp::Add(mid_b[j]));
+                j += 1;
+            }
+        }
+        while i < n {
+            ops.push(DiffOp::Remove(mid_a[i]));
+            i += 1;
+        }
+        while j < m {
+            ops.push(DiffOp::Add(mid_b[j]));
+            j += 1;
+        }
+    } else {
+        for line in mid_a {
+            ops.push(DiffOp::Remove(line));
+        }
+        for line in mid_b {
+            ops.push(DiffOp::Add(line));
+        }
+    }
+
+    for line in &a[a.len().saturating_sub(suffix)..] {
+        ops.push(DiffOp::Equal(line));
+    }
+
+    let mut added = 0usize;
+    let mut removed = 0usize;
+    for op in &ops {
+        match op {
+            DiffOp::Add(_) => added = added.saturating_add(1),
+            DiffOp::Remove(_) => removed = removed.saturating_add(1),
+            DiffOp::Equal(_) => {}
+        }
+    }
+
+    const CTX: usize = 2;
+    let mut out = format!(
+        "--- {id1} ({} lines)\n+++ {id2} ({} lines)\n",
+        a.len(),
+        b.len()
+    );
+    let mut idx = 0usize;
+    let mut line_a = 1usize;
+    let mut line_b = 1usize;
+    while idx < ops.len() {
+        if matches!(ops[idx], DiffOp::Equal(_)) {
+            idx += 1;
+            line_a += 1;
+            line_b += 1;
+            continue;
+        }
+        let hunk_start = idx.saturating_sub(CTX);
+        let ctx_before = idx - hunk_start;
+        let hunk_a_start = line_a.saturating_sub(ctx_before);
+        let hunk_b_start = line_b.saturating_sub(ctx_before);
+
+        let mut hunk_end = idx;
+        let mut last_change = idx;
+        while hunk_end < ops.len() {
+            if !matches!(ops[hunk_end], DiffOp::Equal(_)) {
+                last_change = hunk_end;
+            } else if hunk_end.saturating_sub(last_change) > CTX * 2 {
+                break;
+            }
+            hunk_end += 1;
+        }
+        hunk_end = (last_change + CTX + 1).min(ops.len());
+
+        let mut hunk_a_len = 0usize;
+        let mut hunk_b_len = 0usize;
+        let mut body = String::new();
+        for op in &ops[hunk_start..hunk_end] {
+            match op {
+                DiffOp::Equal(l) => {
+                    hunk_a_len += 1;
+                    hunk_b_len += 1;
+                    body.push(' ');
+                    body.push_str(l);
+                    body.push('\n');
+                }
+                DiffOp::Remove(l) => {
+                    hunk_a_len += 1;
+                    body.push('-');
+                    body.push_str(l);
+                    body.push('\n');
+                }
+                DiffOp::Add(l) => {
+                    hunk_b_len += 1;
+                    body.push('+');
+                    body.push_str(l);
+                    body.push('\n');
+                }
+            }
+        }
+        out.push_str(&format!(
+            "@@ -{hunk_a_start},{hunk_a_len} +{hunk_b_start},{hunk_b_len} @@\n{body}"
+        ));
+
+        for op in &ops[idx..hunk_end] {
+            match op {
+                DiffOp::Equal(_) => {
+                    line_a += 1;
+                    line_b += 1;
+                }
+                DiffOp::Remove(_) => line_a += 1,
+                DiffOp::Add(_) => line_b += 1,
+            }
+        }
+        idx = hunk_end;
+    }
+
+    (out.trim_end_matches('\n').to_string(), added, removed)
+}
+
+/// Read, diff, or search a stored full output handle (`footnote output <id>`).
 pub fn output_cli(q: &OutputQuery) -> Result<Value> {
-    validate_handle_id(&q.id)?;
-    let path = outputs_dir()?.join(format!("{}.txt", q.id));
+    let dir = outputs_dir()?;
+    if let Some((first_spec, second_spec)) = &q.diff {
+        let id1 = resolve_handle_id(&dir, first_spec)?;
+        let id2 = resolve_handle_id(&dir, second_spec)?;
+        let path1 = dir.join(format!("{id1}.txt"));
+        let path2 = dir.join(format!("{id2}.txt"));
+        if !path1.is_file() {
+            bail!("output handle `{id1}` not found (expired, pruned, or not stored)");
+        }
+        if !path2.is_file() {
+            bail!("output handle `{id2}` not found (expired, pruned, or not stored)");
+        }
+        let text1 =
+            fs::read_to_string(&path1).with_context(|| format!("read {}", path1.display()))?;
+        let text2 =
+            fs::read_to_string(&path2).with_context(|| format!("read {}", path2.display()))?;
+        let (diff_text, added, removed) = unified_diff(&id1, &text1, &id2, &text2);
+        log_lean_retrieve(&id2, diff_text.len());
+        return Ok(json!({
+            "first": id1,
+            "second": id2,
+            "identical": added == 0 && removed == 0,
+            "added": added,
+            "removed": removed,
+            "diff": diff_text,
+        }));
+    }
+
+    let raw_id = q.id.as_deref().context("missing output handle id")?;
+    let id = resolve_handle_id(&dir, raw_id)?;
+    let path = dir.join(format!("{id}.txt"));
     if !path.is_file() {
-        bail!(
-            "output handle `{}` not found (expired, pruned, or not stored)",
-            q.id
-        );
+        bail!("output handle `{id}` not found (expired, pruned, or not stored)");
     }
     if let Some(pat) = &q.search {
         let matcher = crate::run_search::Matcher::new(pat, q.regex)?;
         if fs::metadata(&path).is_ok_and(|m| m.len() > MAX_STORE_BYTES as u64) {
-            bail!(
-                "output handle `{}` is over the 8 MiB store cap; use --grep with --tail",
-                q.id
-            );
+            bail!("output handle `{id}` is over the 8 MiB store cap; use --grep with --tail");
         }
         let text = fs::read_to_string(&path).with_context(|| format!("read {}", path.display()))?;
-        let out = crate::run_search::search(&q.id, &text, &matcher, q.skip)?;
-        log_lean_retrieve(&q.id, out["content"].as_str().map_or(0, str::len));
+        let out = crate::run_search::search(&id, &text, &matcher, q.skip)?;
+        log_lean_retrieve(&id, out["content"].as_str().map_or(0, str::len));
         return Ok(out);
     }
     let text = fs::read_to_string(&path).with_context(|| format!("read {}", path.display()))?;
@@ -246,10 +480,10 @@ pub fn output_cli(q: &OutputQuery) -> Result<Value> {
         .collect::<Vec<_>>()
         .join("\n");
 
-    log_lean_retrieve(&q.id, rendered.len());
+    log_lean_retrieve(&id, rendered.len());
 
     Ok(json!({
-        "id": q.id,
+        "id": id,
         "total_lines": total_lines,
         "returned_lines": selected.len(),
         "content": rendered,

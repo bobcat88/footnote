@@ -545,6 +545,7 @@ fn run_without_db(cli: &Cli) -> Result<Value> {
             search,
             regex,
             skip,
+            diff,
         } => crate::run::output_cli(&crate::run::OutputQuery {
             id: id.clone(),
             grep: grep.clone(),
@@ -554,6 +555,9 @@ fn run_without_db(cli: &Cli) -> Result<Value> {
             search: search.clone(),
             regex: *regex,
             skip: skip.unwrap_or(0),
+            diff: diff
+                .as_ref()
+                .and_then(|v| (v.len() == 2).then(|| (v[0].clone(), v[1].clone()))),
         }),
         #[cfg(feature = "code")]
         Action::CodeIndex {

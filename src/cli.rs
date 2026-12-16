@@ -958,8 +958,9 @@ pub(crate) enum Action {
     /// Inspect or search raw output stored by `footnote run` under a handle id.
     #[command(display_order = 91)]
     Output {
-        /// Output handle id (e.g. `h-a1b2c3d4e5f6`).
-        id: String,
+        /// Output handle id (e.g. `h-a1b2c3d4e5f6`, or `prev` / `last`).
+        #[arg(required_unless_present = "diff")]
+        id: Option<String>,
         /// Keep only lines matching this regular expression (or substring).
         #[arg(long)]
         grep: Option<String>,
@@ -982,6 +983,14 @@ pub(crate) enum Action {
         /// With `--search`: skip the first N result blocks (the `next_skip` of the previous page).
         #[arg(long, requires = "search")]
         skip: Option<usize>,
+        /// Compare two stored output handles (or `prev` / `last` for the two most recent).
+        #[arg(
+            long,
+            num_args = 2,
+            value_names = ["FIRST", "SECOND"],
+            conflicts_with_all = ["grep", "head", "tail", "lines", "search", "regex", "skip"]
+        )]
+        diff: Option<Vec<String>>,
     },
 }
 #[derive(Clone, clap::ValueEnum)]
