@@ -3,6 +3,7 @@ mod budget;
 mod daemon;
 mod delivery;
 mod git;
+mod impact_memory;
 #[cfg(feature = "code")]
 pub(crate) mod index_offer;
 mod post_tool;

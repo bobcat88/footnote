@@ -167,6 +167,74 @@ pub fn anchored_in_scope(
         .collect())
 }
 
+/// Like [`anchored_in_scope`], but records one matching anchor in `matched_anchor` on each returned memory
+/// in a single SQL query (`GROUP BY ch.id`) so callers can explain indirect matches without extra round-trips.
+pub fn anchored_in_scope_with_anchor(
+    c: &Connection,
+    anchors: &[String],
+    project: Option<&str>,
+    limit: usize,
+) -> Result<Vec<Value>> {
+    if !has_anchors(c)? || anchors.is_empty() || limit == 0 {
+        return Ok(vec![]);
+    }
+    let mut normalized: Vec<String> = anchors.iter().filter_map(|a| anchor(a)).collect();
+    normalized.sort_unstable();
+    normalized.dedup();
+    if normalized.is_empty() {
+        return Ok(vec![]);
+    }
+
+    let scoped_project = project.map(normalize_scope);
+    let mut s = c.prepare_cached(&format!(
+        "SELECT ch.id, m.kind, {MEMORY_SCOPE}, m.observed_at, ch.text, MIN(a.anchor) AS matched_anchor
+         FROM memory_anchors a
+         JOIN sources s ON s.id=a.source_id
+         JOIN memories m ON m.source_id=s.id
+         JOIN chunks ch ON ch.source_id=s.id
+         WHERE {}
+           AND a.anchor IN (SELECT value FROM json_each(?2))
+         GROUP BY ch.id
+         ORDER BY CASE WHEN m.kind='fix' THEN 0 ELSE 1 END, m.observed_at DESC, ch.id DESC
+         LIMIT ?3",
+        live_where(ScopeFilter::GlobalOrOptional("?1"))
+    ))?;
+    let rows = s
+        .query_map(
+            params![
+                scoped_project,
+                serde_json::to_string(&normalized)?,
+                limit as i64
+            ],
+            |r| {
+                Ok((
+                    r.get::<_, i64>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, String>(2)?,
+                    r.get::<_, String>(3)?,
+                    r.get::<_, String>(4)?,
+                    r.get::<_, String>(5)?,
+                ))
+            },
+        )?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+
+    if rows.is_empty() {
+        return Ok(vec![]);
+    }
+    let row_ids: Vec<i64> = rows.iter().map(|(id, ..)| *id).collect();
+    let hydrated = Hydrated::load(c, &row_ids)?;
+    Ok(rows
+        .into_iter()
+        .map(|(id, kind, sc, date, text, matched)| {
+            let mut v = hydrated.entry(id, &kind, &sc, &date, json!(text));
+            v["match"] = json!("anchor");
+            v["matched_anchor"] = json!(matched);
+            v
+        })
+        .collect())
+}
+
 /// Fast, deterministic lookup of active `fix` (and tagged `gotcha`/`locked`/`decision` on strong
 /// Tier-1 signatures) memories matching normalized failure signatures (#84).
 ///

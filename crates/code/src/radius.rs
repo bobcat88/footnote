@@ -207,6 +207,14 @@ pub struct EditSite<'a> {
 }
 
 /// The summaries of an edit, highest radius first.
+/// A direct (depth-1) caller of an edited definition, collected during [`edit_impact_in`].
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct DirectCaller {
+    pub path: String,
+    pub name: String,
+    pub is_test: bool,
+}
+
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct EditImpact {
     pub symbols: Vec<SymbolImpact>,
@@ -214,6 +222,8 @@ pub struct EditImpact {
     pub more: usize,
     /// Edited paths that gave no definition: not in the graph, changed since indexing, or no definition on those lines.
     pub unmapped: Vec<String>,
+    /// Unique direct (depth-1) callers across all summarized definitions, non-test callers first.
+    pub direct_callers: Vec<DirectCaller>,
 }
 
 struct Def {
@@ -282,14 +292,27 @@ fn in_rust_test_module(c: &Connection, def: &Def) -> Result<bool> {
     Ok(false)
 }
 
-fn summarize(c: &Connection, def: &Def, source: Option<&str>) -> Result<SymbolImpact> {
+fn summarize(
+    c: &Connection,
+    def: &Def,
+    source: Option<&str>,
+) -> Result<(SymbolImpact, Vec<DirectCaller>)> {
     let (callers, _) = super::walk_impact_callers(c, &[def.id], EDIT_IMPACT_DEPTH, WALK_LIMIT)?;
     let capped = callers.len() >= WALK_CAP;
     let mut distinct: HashSet<(&str, &str, i64)> = HashSet::new();
+    let mut direct_seen: HashSet<(&str, &str)> = HashSet::new();
+    let mut direct_callers: Vec<DirectCaller> = Vec::new();
     let (mut files, mut prod_files): (BTreeSet<&str>, BTreeSet<&str>) = Default::default();
     let (mut tests, mut depth) = (0usize, 0usize);
     let mut spread = Spread::default();
     for caller in &callers {
+        if caller.level == 1 && direct_seen.insert((caller.path.as_str(), caller.name.as_str())) {
+            direct_callers.push(DirectCaller {
+                path: caller.path.clone(),
+                name: caller.name.clone(),
+                is_test: caller.is_test,
+            });
+        }
         if distinct.insert((caller.path.as_str(), caller.name.as_str(), caller.line)) {
             files.insert(caller.path.as_str());
             depth = depth.max(caller.level);
@@ -307,23 +330,26 @@ fn summarize(c: &Connection, def: &Def, source: Option<&str>) -> Result<SymbolIm
     let is_test = super::is_test_caller(&def.path, &def.name, &def.kind, Some(&def.scip))
         || in_rust_test_module(c, def)?;
     let has_external_caller = files.iter().any(|&p| p != def.path.as_str());
-    Ok(SymbolImpact {
-        name: def.name.clone(),
-        kind: def.kind.clone(),
-        path: def.path.clone(),
-        lines: [def.line, def.end_line],
-        counts: ImpactCounts {
-            callers: distinct.len(),
-            files: files.len(),
-            depth,
-            tests,
-            public: is_public(&def.path, &def.name, &def.signature, line),
-            spread,
-            has_external_caller,
+    Ok((
+        SymbolImpact {
+            name: def.name.clone(),
+            kind: def.kind.clone(),
+            path: def.path.clone(),
+            lines: [def.line, def.end_line],
+            counts: ImpactCounts {
+                callers: distinct.len(),
+                files: files.len(),
+                depth,
+                tests,
+                public: is_public(&def.path, &def.name, &def.signature, line),
+                spread,
+                has_external_caller,
+            },
+            capped,
+            is_test,
         },
-        capped,
-        is_test,
-    })
+        direct_callers,
+    ))
 }
 
 fn by_radius(a: &SymbolImpact, b: &SymbolImpact) -> std::cmp::Ordering {
@@ -408,9 +434,18 @@ pub fn edit_impact_in(c: &Connection, sites: &[EditSite<'_>]) -> Result<EditImpa
             }
         }
     }
+    let mut seen_direct: HashSet<(String, String)> = HashSet::new();
     for (def, source) in &picked {
-        out.symbols.push(summarize(c, def, *source)?);
+        let (sym, callers) = summarize(c, def, *source)?;
+        out.symbols.push(sym);
+        for caller in callers {
+            if seen_direct.insert((caller.path.clone(), caller.name.clone())) {
+                out.direct_callers.push(caller);
+            }
+        }
     }
+    out.direct_callers
+        .sort_by(|a, b| (a.is_test, &a.path, &a.name).cmp(&(b.is_test, &b.path, &b.name)));
     out.symbols.sort_by(by_radius);
     Ok(out)
 }
@@ -446,7 +481,7 @@ pub fn symbol_impacts(db: &Path, root: Option<&Path>, name: &str) -> Result<Vec<
         let source = sources
             .entry(def.path.clone())
             .or_insert_with(|| root.and_then(|r| read_source(r, &def.path)));
-        out.push(summarize(&c, def, source.as_deref())?);
+        out.push(summarize(&c, def, source.as_deref())?.0);
     }
     out.sort_by(by_radius);
     Ok(out)
