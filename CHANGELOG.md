@@ -7,6 +7,15 @@ section is also its GitHub release notes.
 
 ## [Unreleased]
 
+## 0.25.0 - 2026-12-16
+
+### New
+
+- **Dynamic optional `lang-cpp` tree-sitter grammar plugin (#386)**: added standalone excluded cdylib crate `crates/lang-cpp/` (`tree-sitter-cpp =0.23.4`, ~3.36 MiB outside the default `footnote` binary), dynamic `libloading` loader with tree-sitter ABI verification and C++ source detection in `crates/code/src/ts/cpp_plugin.rs`, Ed25519 + SHA-256 plugin catalog entry `"lang-cpp"` in `src/plugins.rs`, and automated Windows packaging/signing in `scripts/release_local.py`.
+- **C/C++ unsafe-pattern hot spots (#299)**: added `crates/code/src/c_unsafe.rs` (`c_unsafe_hotspots`, `analyze_c_function_body`, `UnsafeHotspotReport` with deterministic ranking and `safest_first` / `migration_order()`) counting manual allocation, unbounded string/memory calls, casts, unions, `goto`, `setjmp`/`longjmp`, and inline assembly per indexed C/C++ function alongside caller counts.
+- **C/C++ module boundary analysis (#300)**: added `crates/code/src/c_boundary.rs` (`c_module_boundaries`) listing header-declared functions called across translation units (`header_exports`) and exact cross-boundary call edges (`migrated_to_unmigrated` / `unmigrated_to_migrated`) between migrated and unmigrated files.
+- **HLASM line scanner next to COBOL (#301)**: added lightweight mainframe HLASM line scanner `crates/code/src/ts/hlasm.rs` extracting `CSECT`/`RSECT`, `ENTRY`, `COPY`, `CALL`, and `LINK`/`XCTL`/`ATTACH`/`LOAD EP=` edges with bidirectional COBOL <-> HLASM resolution while skipping generic x86/ARM assembly files.
+
 ## 0.24.0 - 2026-12-16
 
 ### New
