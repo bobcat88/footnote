@@ -7,6 +7,29 @@ section is also its GitHub release notes.
 
 ## [Unreleased]
 
+## 0.21.0 - 2026-12-16
+
+### New
+
+- **Compact architectural orientation over MCP (#657)**: added `footnote_code(op="orientation")` returning a deterministic, `<= 8 KiB` JSON overview in one MCP call — dominant blocks, verified vs. connectivity-heuristic entry points, inter-block dependencies, coupling hotspots, and anchored non-personal decisions, with V1-B compatible absent-graph status.
+- **Launcher bounded index preview, confirmation, and preference sync (#656, #653)**: added `footnote code-index --preview <ROOT>` (bounded at 50,000 files / 1,500 ms, honoring `.gitignore` and refusing escaping symlinks), `footnote code-index-offer <status|later|ignore|revoke>`, once-per-session unindexed workspace offers (`p95 < 5 ms`), and the unified `IndexOffer` dialog across Review Inbox and Screens with batch deselection and mid-batch cancel.
+- **Launcher symbol identity, Back/Forward history, and safe editor jump (#659)**: preserved full `(project, root, file, line, symbol)` identity across homonyms, labeled ambiguous name-only impact, added `Alt+Left` / `Alt+Right` navigation history, and added shell-free `open_source_location` with clipboard fallback on missing files.
+- **Launcher diff impact, dead-code view, and Project Health / Stale Code Anchors (#652, #661)**: exposed `code-impact --diff` and `code-dead` in the Launcher, and added the on-demand `ProjectHealth` panel in Review Inbox separating absent/inaccessible/stale/fresh graphs, disappeared/renamed/modified code anchors, and explicit reversible re-anchoring with undo.
+- **Direct-caller impact memories on pre-edit hooks (#660)**: pre-edit impact analysis now surfaces up to 2 depth-1 decisions/fixes anchored on direct callers (`via direct caller`), preserving direct-anchor priority, token budgets, and strict scope isolation.
+- **Worktree-aware Code Graph fallback (#667)**: fresh linked git worktrees now fall back to `main_root`'s warm Code Graph DB with zero subprocess spawns (`.git` file + `commondir` parsing) for read-only hook, pack, filter, and MCP lookups.
+
+### Performance
+
+- **Incremental Code Graph refresh speedup (#658)**: added `snapshot_from_stamps` fast path, bulk SQLite preloading with parallel `FileFacts` deserialization, and lazy `GlobalCache::open`, cutting incremental 1-file-edit `p50` by **21.8%** on 2,400-file repos (`362.6 → 283.6 ms`) and **32.0%** on 10,000-file repos (`1330.0 → 904.6 ms`) while reducing SQLite file queries from `O(N)` to `O(changed)`.
+- **Lexical filter & anchored recall hot-path optimizations (#654, #655)**: reduced lexical filter setup allocations (`−49%` 1k dense, `−30%` 100k dense, `−91%` 100k negative) and added a single-anchor `prepare_cached` fast path in `crates/memory/src/anchored.rs`.
+- **Deduplicated `joined_find()` MCP payload (#663)**: removed the redundant cloned `results` array from `footnote_recall(all=true)`, roughly halving joined search response size.
+
+### Fixes
+
+- **Hook round-trip budget alignment (#662)**: aligned `round_trip_cost_tokens` in `src/hook/budget.rs` from `0.75 * C_ctx` to `0.25 * C_ctx` matching `docs/HOOK-MCP-BUDGET.md`.
+- **Safe disk spooling for >8 MiB command outputs (#664)**: replaced the raw stdout fallback above `MAX_STORE_BYTES` with streaming `SpoolFile` persistence, chunk-boundary secret detection, and a bounded head/tail/error summary with a retrievable `h-` handle.
+- **Concurrent session & T3 subagent isolation (#665, #666)**: included `conversation_id` in `Binding::key()` (with legacy fallback), scoped handoffs per branch/worktree, made subagent handoff reads non-destructive, and detected T3 Code delegated subagents (`PackMode::Binding`, non-blocking `Stop`).
+
 ## 0.20.0 - 2026-12-15
 
 ### New
