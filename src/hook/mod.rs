@@ -22,8 +22,8 @@ use self::budget::{
     AllocatedTurn, FULL_RECALL_CHARS, MemoryFitPolicy, MemoryLineStyle, POINTER_RECALL_CHARS,
     PROMPT_TURN_BUDGET_BYTES, PushDecision, PushOrPullContext, SESSION_START_BINDING_BUDGET_BYTES,
     SESSION_START_BUDGET_BYTES, TurnAllocator, TurnSection, branch_cue_score, build_recall_query,
-    extract_task_signals, passes_floors, recall_relevance_prob, render_lean_rules_for,
-    startup_memory_score,
+    extract_task_signals, is_micro_prompt, passes_floors, recall_relevance_prob,
+    render_lean_rules_for, startup_memory_score,
 };
 use self::daemon::{embed_in_background, follow_up_hits, recall};
 #[cfg(feature = "library")]
@@ -186,6 +186,8 @@ struct Settings {
     skills: bool,
     /// Context size, in tokens, past which Stop asks once for a handoff and a fresh session (#250, #379); 0 never asks.
     handoff_tokens: u64,
+    /// Context size, in tokens, past which periodic Stop save prompts are deferred (#671); 0 disables.
+    stop_defer_tokens: u64,
     /// Idle minutes past which a resumed session with >= `idle_handoff_min_tokens` asks for a handoff (#379); 0 disables.
     idle_handoff_minutes: u64,
     /// Minimum context tokens before idle-expiry handoff triggers (#379).
@@ -240,6 +242,7 @@ impl Default for Settings {
             skill_trial_uses: 5,
             clean_days: 7,
             handoff_tokens: 140_000,
+            stop_defer_tokens: 70_000,
             idle_handoff_minutes: 55,
             idle_handoff_min_tokens: 60_000,
             diff_slice_lines: 400,
@@ -1429,7 +1432,11 @@ fn handle_prompt_submit(cx: EventCtx<'_>) -> Result<Option<Value>> {
         recall_reason = recalled.reason;
         recall_candidates_present = recalled.candidates_present;
         #[cfg(feature = "library")]
-        if s.skills && !trimmed_prompt.is_empty() && !trimmed_prompt.starts_with('/') {
+        if s.skills
+            && !trimmed_prompt.is_empty()
+            && !trimmed_prompt.starts_with('/')
+            && !is_micro_prompt(trimmed_prompt)
+        {
             let picked = match recalled.prefetched_skills {
                 Some(list) => list,
                 None => suggest_skills(env.state, db, s, &e.prompt, env.project, &st.skills_shown),
@@ -1638,6 +1645,8 @@ fn push_recalled_memories(
         Some("empty_prompt")
     } else if trimmed_prompt.starts_with('/') {
         Some("slash_command")
+    } else if is_micro_prompt(trimmed_prompt) {
+        Some("micro_prompt")
     } else {
         None
     };
@@ -1903,9 +1912,13 @@ fn handle_stop(cx: EventCtx<'_>) -> Result<Option<Value>> {
         e.agy && !e.termination_reason.is_empty() && e.termination_reason != "NO_TOOL_CALL";
     let disposable_subagent = st.subagent;
     let allow_handoff = !disposable_subagent;
-    let tail = (allow_handoff && !st.handoff_asked && !e.transcript.is_empty())
-        .then(|| transcript_tail(Path::new(&e.transcript)))
-        .flatten();
+    let tail = (allow_handoff
+        && (!st.handoff_asked || s.stop_defer_tokens > 0)
+        && !e.transcript.is_empty())
+    .then(|| transcript_tail(Path::new(&e.transcript)))
+    .flatten();
+    let high_context_defer =
+        s.stop_defer_tokens > 0 && tail.is_some_and(|t| t.tokens >= s.stop_defer_tokens);
     let size_handoff = (allow_handoff && s.handoff_tokens > 0 && !st.handoff_asked)
         .then(|| tail.map(|t| t.tokens))
         .flatten()
@@ -2018,6 +2031,7 @@ fn handle_stop(cx: EventCtx<'_>) -> Result<Option<Value>> {
             out = Some(stop_ask(e, reason));
         }
     } else if !disposable_subagent
+        && !high_context_defer
         && (st.turns.saturating_sub(st.asked_at) >= s.every_turns || st.work_due(s.every_steps))
     {
         st.mark_asked();

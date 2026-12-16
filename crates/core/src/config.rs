@@ -271,6 +271,14 @@ fn build_catalogue() -> Vec<OptionSpec> {
             cost: "Lower: more often asked to save a handoff and clear the session",
         },
         OptionSpec {
+            key: "memory.stop_defer_tokens",
+            default: json!(70_000),
+            range: Some((0, 2_000_000)),
+            choices: None,
+            gain: "Lower: defers periodic mid-session Stop save prompts once context exceeds this token count, avoiding expensive re-reads (0: never defer)",
+            cost: "Lower: relies more on handoff or end-of-session saves in large contexts",
+        },
+        OptionSpec {
             key: "memory.idle_handoff_minutes",
             default: json!(55),
             range: Some((0, 1_440)),
