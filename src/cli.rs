@@ -7,10 +7,10 @@ const DEFAULT_MAX_FILES: usize = 250_000;
 #[cfg(feature = "library")]
 const DEFAULT_MAX_MIB: u64 = 4096;
 #[cfg(all(feature = "encryption", windows))]
-const AFTER_HELP: &str = "Product groups:\n  Setup & Status:       status, install, uninstall, update, rollback, config, options, models, gpu, plugins, jobs, personal\n  Library:              find, search, get, index, crawl, docs, corpora, skills, rebuild-embeddings\n  Memory:               memory-recall, memory-pack, remember, forget, memory-restore, memory-list, memory-review, memory-clean, memory (health), memory-tag, memory-rescope, projects, activity, agent-ask, agent-commit\n  Code:                 code-index, code-index-offer, code-sync, code-map, code-io, code-dead, code, code-unresolved, code-impact (impact), code-refactor, frame, stack, pack, grep, readiness\n  Lean & Usage:         run, output, gain, usage, cache-diagnose\n  Advanced / Internal:  serve, mcp, hook, metrics, audit, audit-prefix, propose, validate, get-record, backup, stats";
+const AFTER_HELP: &str = "Product groups:\n  Setup & Status:       status, install, uninstall, update, rollback, config, options, models, gpu, plugins, jobs, personal\n  Library:              find, search, get, index, crawl, docs, corpora, skills, rebuild-embeddings\n  Memory:               memory-recall, memory-pack, remember, forget, memory-restore, memory-list, memory-review, memory-clean, memory (health), memory-tag, memory-rescope, experiment, projects, activity, agent-ask, agent-commit\n  Code:                 code-index, code-index-offer, code-sync, code-map, code-io, code-dead, code, code-unresolved, code-impact (impact), code-refactor, frame, stack, pack, grep, readiness\n  Lean & Usage:         run, output, gain, usage, cache-diagnose\n  Advanced / Internal:  serve, mcp, hook, metrics, audit, audit-prefix, propose, validate, get-record, backup, stats";
 
 #[cfg(not(all(feature = "encryption", windows)))]
-const AFTER_HELP: &str = "Product groups:\n  Setup & Status:       status, install, uninstall, update, rollback, config, options, models, gpu, plugins, jobs\n  Library:              find, search, get, index, crawl, docs, corpora, skills, rebuild-embeddings\n  Memory:               memory-recall, memory-pack, remember, forget, memory-restore, memory-list, memory-review, memory-clean, memory (health), memory-tag, memory-rescope, projects, activity, agent-ask, agent-commit\n  Code:                 code-index, code-index-offer, code-sync, code-map, code-io, code-dead, code, code-unresolved, code-impact (impact), code-refactor, frame, stack, pack, grep, readiness\n  Lean & Usage:         run, output, gain, usage, cache-diagnose\n  Advanced / Internal:  serve, mcp, hook, metrics, audit, audit-prefix, propose, validate, get-record, backup, stats";
+const AFTER_HELP: &str = "Product groups:\n  Setup & Status:       status, install, uninstall, update, rollback, config, options, models, gpu, plugins, jobs\n  Library:              find, search, get, index, crawl, docs, corpora, skills, rebuild-embeddings\n  Memory:               memory-recall, memory-pack, remember, forget, memory-restore, memory-list, memory-review, memory-clean, memory (health), memory-tag, memory-rescope, experiment, projects, activity, agent-ask, agent-commit\n  Code:                 code-index, code-index-offer, code-sync, code-map, code-io, code-dead, code, code-unresolved, code-impact (impact), code-refactor, frame, stack, pack, grep, readiness\n  Lean & Usage:         run, output, gain, usage, cache-diagnose\n  Advanced / Internal:  serve, mcp, hook, metrics, audit, audit-prefix, propose, validate, get-record, backup, stats";
 
 #[derive(Parser)]
 #[command(
@@ -630,6 +630,13 @@ pub(crate) enum Action {
         limit: usize,
         #[arg(long, default_value_t = 0)]
         offset: usize,
+    },
+    /// Record, list, and compare structured experiment runs in the SQLite Experiment Ledger.
+    #[cfg(feature = "memory")]
+    #[command(display_order = 56)]
+    Experiment {
+        #[command(subcommand)]
+        action: ExperimentAction,
     },
     /// Manage local embedding models (list, install, use, remove, import, recommend).
     #[command(display_order = 17)]
@@ -1292,6 +1299,54 @@ pub(crate) enum SkillsAction {
     },
     /// Suggest a muted skill again (#448): one never read in 10 suggestions an agent could be seen to skip.
     Unmute { name: String },
+}
+
+#[cfg(feature = "memory")]
+#[derive(Subcommand)]
+pub(crate) enum ExperimentAction {
+    /// Record one experiment run with parameters, metrics, status, and rationale.
+    Record {
+        #[arg(long)]
+        project: String,
+        #[arg(long)]
+        slot: String,
+        #[arg(long)]
+        branch: Option<String>,
+        #[arg(long)]
+        commit: Option<String>,
+        #[arg(long)]
+        params: Option<String>,
+        #[arg(long)]
+        metrics: Option<String>,
+        #[arg(long)]
+        metric: Option<String>,
+        #[arg(long)]
+        value: Option<f64>,
+        #[arg(long)]
+        status: String,
+        #[arg(long)]
+        why: String,
+    },
+    /// List recent experiment runs, optionally filtered by project and slot.
+    List {
+        #[arg(long)]
+        project: Option<String>,
+        #[arg(long)]
+        slot: Option<String>,
+        #[arg(long, default_value_t = 20)]
+        last: usize,
+    },
+    /// Compare recent experiment runs against a baseline (`best` or an experiment id).
+    Compare {
+        #[arg(long)]
+        project: Option<String>,
+        #[arg(long)]
+        slot: Option<String>,
+        #[arg(long, default_value = "best")]
+        baseline: String,
+        #[arg(long, default_value_t = 5)]
+        last: usize,
+    },
 }
 
 #[derive(Subcommand)]

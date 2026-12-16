@@ -1251,7 +1251,7 @@ fn dispatch(
     if name == "footnote_recall" && args["all"] == true {
         return joined_recall_response(db, args, session_meta);
     }
-    // Lightweight read-only context packet helper (#83); omitted from tools/list to keep schema overhead flat.
+    // Lightweight read-only context packet helper (#83, #668).
     if name == "footnote_pack" {
         return pack_tool(db, args, session_project);
     }
@@ -3565,20 +3565,20 @@ fn tool_definitions() -> Value {
     let mut tools = json!([
         {
             "name": "footnote_recall",
-            "description": "Search Memory (all=true adds Library, docs cache, code).",
+            "description": "Search Memory (all=true: +Library, code).",
             "inputSchema": {
                 "type": "object",
                 "properties": {
                     "query": {"type": "string"},
                     "all": {"type": "boolean"},
                     "mode": {"type": "string", "enum": ["lexical", "hybrid"]},
-                    "limit": {"type": "integer", "default": 8},
+                    "limit": {"type": "integer"},
                     "technology": {"type": "string"},
                     "project": {"type": "string"},
-                    "tested_version": {"type": "string", "description": "component=version"},
+                    "tested_version": {"type": "string"},
                     "status": {"type": "string", "enum": ["proposal", "validated", "superseded"]},
                     "tags": {"type": "array", "items": {"type": "string"}},
-                    "per_source": {"type": "integer", "description": "Max per file."},
+                    "per_source": {"type": "integer"},
                     "per_session": {"type": "integer"},
                     "model": {"type": ["string", "array"], "items": {"type": "string"}},
                     "verbose": {"type": "boolean"}
@@ -3624,7 +3624,7 @@ fn tool_definitions() -> Value {
         },
         {
             "name": "footnote_remember",
-            "description": "Save memories (scope: repo, user, personal; personal reviewed).",
+            "description": "Save memories (scope: repo|user|personal).",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -3634,7 +3634,7 @@ fn tool_definitions() -> Value {
                             "text": {"type": "string"},
                             "kind": {"type": "string", "enum": ["preference", "fact", "fix", "session"]},
                             "scope": {"type": "string"},
-                            "observed_at": {"type": "string", "description": "YYYY-MM-DD"},
+                            "observed_at": {"type": "string"},
                             "session": {"type": "string"},
                             "supersedes": {"type": "integer"},
                             "tags": {"type": "array", "items": {"type": "string"}},
@@ -3658,7 +3658,7 @@ fn tool_definitions() -> Value {
         },
         {
             "name": "footnote_tag",
-            "description": "Add/remove tags (<=10 lowercase) by id.",
+            "description": "Add/remove tags by id.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -3688,27 +3688,43 @@ fn tool_definitions() -> Value {
                 },
                 "required": ["task"]
             }
+        },
+        {
+            "name": "footnote_pack",
+            "description": "Bounded context packet.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "task": {"type": "string"},
+                    "root": {"type": "string"},
+                    "files": {"type": "array", "items": {"type": "string"}},
+                    "project": {"type": "string"},
+                    "budget": {"type": "integer"},
+                    "format": {"type": "string", "enum": ["markdown", "json"]}
+                },
+                "required": ["task"]
+            }
         }
     ]);
     #[cfg(feature = "code")]
     if let Some(list) = tools.as_array_mut() {
         list.push(json!({
             "name": "footnote_code",
-            "description": "Code graph & batch search (op=refactor: plan only, needs to).",
+            "description": "Code graph & batch search.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
                     "op": {"type": "string", "enum": ["symbol", "read", "impact", "outline", "unresolved", "map", "io", "dead", "stack", "frame", "refactor", "search", "orientation"], "default": "symbol"},
-                    "target": {"type": ["string", "array"], "items": {"type": "string"}, "description": "Symbol, path[:a-b], regex/glob:/git:, or array."},
-                    "to": {"type": "string", "description": "Target name/path (refactor)."},
+                    "target": {"type": ["string", "array"], "items": {"type": "string"}},
+                    "to": {"type": "string"},
                     "kind": {"type": "string", "enum": ["rename", "move", "dissolve"]},
-                    "base": {"type": "string", "description": "Git base (impact)."},
-                    "body": {"type": "boolean", "description": "Def source (<=150L)."},
+                    "base": {"type": "string"},
+                    "body": {"type": "boolean"},
                     "callers": {"type": "boolean"},
                     "targeted": {"type": "boolean"},
-                    "depth": {"type": "integer", "description": "map 1-5, impact 1-6"},
+                    "depth": {"type": "integer"},
                     "root": {"type": "string"},
-                    "limit": {"type": "integer", "default": 30}
+                    "limit": {"type": "integer"}
                 }
             }
         }));
