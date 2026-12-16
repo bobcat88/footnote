@@ -4548,3 +4548,664 @@ fn recall_per_session_overfetch_survives_noisy_session_beyond_20() {
     assert_eq!(got.iter().filter(|id| sess_a.contains(id)).count(), 2);
     assert_eq!(got.iter().filter(|id| sess_bc.contains(id)).count(), 3);
 }
+
+#[test]
+fn recall_min_score_validates_and_filters() {
+    let (_dir, mut c) = test_db();
+    save_test(
+        &mut c,
+        serde_json::json!([
+            {"text": "cobalt router uses port 8443", "kind": "fact", "scope": "alpha", "observed_at": "2026-12-01"}
+        ]),
+    );
+
+    assert!(super::RecallOptions::default().min_score.is_none());
+
+    let err = super::recall_with_options(
+        &c,
+        "cobalt router",
+        Some("alpha"),
+        5,
+        &[],
+        &[],
+        super::RecallOptions {
+            min_score: Some(f32::NAN),
+            ..Default::default()
+        },
+    )
+    .unwrap_err();
+    assert!(err.to_string().contains("min_score"));
+
+    // An impossibly high threshold abstains cleanly with zero hits.
+    let abstained = super::recall_with_options(
+        &c,
+        "cobalt router",
+        Some("alpha"),
+        5,
+        &[],
+        &[],
+        super::RecallOptions {
+            min_score: Some(100.0),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert!(abstained["memories"].as_array().unwrap().is_empty());
+}
+
+#[test]
+fn mem39_abstention_eval_on_agent_memories() {
+    struct MemSpec {
+        text: &'static str,
+        kind: &'static str,
+        scope: &'static str,
+        observed_at: &'static str,
+        session: &'static str,
+        tags: &'static [&'static str],
+    }
+    struct PromptSpec {
+        query: &'static str,
+        project: Option<&'static str>,
+        expected_idx: Option<usize>,
+        category: &'static str,
+    }
+
+    let memories = [
+        // Project alpha (8)
+        MemSpec {
+            text: "alpha PostgreSQL pool max_connections is capped at 32 per pod to avoid exhausting RDS slots",
+            kind: "fact",
+            scope: "alpha",
+            observed_at: "2026-12-01",
+            session: "s-alpha-1",
+            tags: &["postgres", "rds"],
+        },
+        MemSpec {
+            text: "Fixed alpha JWT validation failure by allowing 30s clock skew leeway on exp and nbf claims",
+            kind: "fix",
+            scope: "alpha",
+            observed_at: "2026-12-02",
+            session: "s-alpha-1",
+            tags: &["auth", "jwt"],
+        },
+        MemSpec {
+            text: "Decided alpha backend uses sqlx compile-time checked queries instead of Diesel ORM",
+            kind: "fact",
+            scope: "alpha",
+            observed_at: "2026-12-03",
+            session: "s-alpha-2",
+            tags: &["sqlx", "database", "decision"],
+        },
+        MemSpec {
+            text: "Fixed Redis sliding-window rate limiter off-by-one burst in alpha API gateway",
+            kind: "fix",
+            scope: "alpha",
+            observed_at: "2026-12-04",
+            session: "s-alpha-2",
+            tags: &["redis", "rate-limit"],
+        },
+        MemSpec {
+            text: "alpha gRPC internal channel sets keepalive_time to 20s and permit_without_calls true",
+            kind: "fact",
+            scope: "alpha",
+            observed_at: "2026-12-05",
+            session: "s-alpha-3",
+            tags: &["grpc"],
+        },
+        MemSpec {
+            text: "Decided alpha HTTP error responses follow RFC 7807 problem-details JSON with trace_id",
+            kind: "fact",
+            scope: "alpha",
+            observed_at: "2026-12-06",
+            session: "s-alpha-3",
+            tags: &["http", "errors", "decision"],
+        },
+        MemSpec {
+            text: "Fixed duplicate billing charges by keying Stripe webhook retries on event.id in alpha",
+            kind: "fix",
+            scope: "alpha",
+            observed_at: "2026-12-07",
+            session: "s-alpha-4",
+            tags: &["stripe", "webhooks"],
+        },
+        MemSpec {
+            text: "alpha S3 presigned download URLs expire after 900 seconds (15 minutes)",
+            kind: "fact",
+            scope: "alpha",
+            observed_at: "2026-12-08",
+            session: "s-alpha-4",
+            tags: &["s3"],
+        },
+        // Project beta (8)
+        MemSpec {
+            text: "beta Windows builds use CARGO_TARGET_DIR=D:\\t\\beta to stay under MAX_PATH limits",
+            kind: "preference",
+            scope: "beta",
+            observed_at: "2026-12-01",
+            session: "s-beta-1",
+            tags: &["windows", "cargo"],
+        },
+        MemSpec {
+            text: "Decided beta Linux release CLI ships as a static x86_64-unknown-linux-musl binary",
+            kind: "fact",
+            scope: "beta",
+            observed_at: "2026-12-02",
+            session: "s-beta-1",
+            tags: &["linux", "release", "decision"],
+        },
+        MemSpec {
+            text: "Fixed CI drift in beta by passing --locked to every cargo check and cargo test step",
+            kind: "fix",
+            scope: "beta",
+            observed_at: "2026-12-03",
+            session: "s-beta-2",
+            tags: &["ci", "cargo"],
+        },
+        MemSpec {
+            text: "Decided beta search index uses Tantivy with en_stem tokenizer and BM25 ranking",
+            kind: "fact",
+            scope: "beta",
+            observed_at: "2026-12-04",
+            session: "s-beta-2",
+            tags: &["tantivy", "search", "decision"],
+        },
+        MemSpec {
+            text: "Fixed Windows sccache os error 206 failures in beta by retrying once with RUSTC_WRAPPER cleared",
+            kind: "fix",
+            scope: "beta",
+            observed_at: "2026-12-05",
+            session: "s-beta-3",
+            tags: &["windows", "sccache"],
+        },
+        MemSpec {
+            text: "beta daemon rotates JSONL audit logs at 50 MB and keeps 5 compressed archives",
+            kind: "fact",
+            scope: "beta",
+            observed_at: "2026-12-06",
+            session: "s-beta-3",
+            tags: &["logging", "daemon"],
+        },
+        MemSpec {
+            text: "Decided every beta CLI subcommand supports --json for machine-readable stdout",
+            kind: "fact",
+            scope: "beta",
+            observed_at: "2026-12-07",
+            session: "s-beta-4",
+            tags: &["cli", "json", "decision"],
+        },
+        MemSpec {
+            text: "Fixed SQLite busy lock errors in beta by enabling WAL mode with busy_timeout=5000ms",
+            kind: "fix",
+            scope: "beta",
+            observed_at: "2026-12-08",
+            session: "s-beta-4",
+            tags: &["sqlite"],
+        },
+        // Global (8)
+        MemSpec {
+            text: "Global preference: use pytest instead of unittest for all Python test suites",
+            kind: "preference",
+            scope: "global",
+            observed_at: "2026-12-01",
+            session: "s-global-1",
+            tags: &["python", "testing"],
+        },
+        MemSpec {
+            text: "Global preference: use pnpm rather than npm for JavaScript monorepo workspaces",
+            kind: "preference",
+            scope: "global",
+            observed_at: "2026-12-02",
+            session: "s-global-1",
+            tags: &["javascript", "pnpm"],
+        },
+        MemSpec {
+            text: "Always run cargo fmt --all --check before committing Rust changes",
+            kind: "preference",
+            scope: "global",
+            observed_at: "2026-12-03",
+            session: "s-global-2",
+            tags: &["rust", "formatting"],
+        },
+        MemSpec {
+            text: "Never swallow I/O or parse errors with unwrap_or_default in production code",
+            kind: "fact",
+            scope: "global",
+            observed_at: "2026-12-04",
+            session: "s-global-2",
+            tags: &["rust", "errors", "decision"],
+        },
+        MemSpec {
+            text: "Prefer small single-purpose helper functions with shallow nesting and early returns",
+            kind: "preference",
+            scope: "global",
+            observed_at: "2026-12-05",
+            session: "s-global-3",
+            tags: &["style"],
+        },
+        MemSpec {
+            text: "Use ripgrep (rg) for fast workspace symbol and regex searches",
+            kind: "preference",
+            scope: "global",
+            observed_at: "2026-12-06",
+            session: "s-global-3",
+            tags: &["search"],
+        },
+        MemSpec {
+            text: "Never run git push --force on shared integration branches",
+            kind: "fact",
+            scope: "global",
+            observed_at: "2026-12-07",
+            session: "s-global-4",
+            tags: &["git", "decision"],
+        },
+        MemSpec {
+            text: "Comments should explain non-obvious invariants and why, not restate what the code does",
+            kind: "preference",
+            scope: "global",
+            observed_at: "2026-12-08",
+            session: "s-global-4",
+            tags: &["style"],
+        },
+    ];
+
+    let prompts = [
+        // Answerable (15)
+        PromptSpec {
+            query: "What is the PostgreSQL max_connections limit per pod in alpha?",
+            project: Some("alpha"),
+            expected_idx: Some(0),
+            category: "answerable",
+        },
+        PromptSpec {
+            query: "How did we fix JWT clock skew validation failures in alpha?",
+            project: Some("alpha"),
+            expected_idx: Some(1),
+            category: "answerable",
+        },
+        PromptSpec {
+            query: "Which database query library did alpha choose instead of Diesel?",
+            project: Some("alpha"),
+            expected_idx: Some(2),
+            category: "answerable",
+        },
+        PromptSpec {
+            query: "Why did Stripe webhook retries cause duplicate charges in alpha?",
+            project: Some("alpha"),
+            expected_idx: Some(6),
+            category: "answerable",
+        },
+        PromptSpec {
+            query: "How long do alpha S3 presigned download URLs remain valid?",
+            project: Some("alpha"),
+            expected_idx: Some(7),
+            category: "answerable",
+        },
+        PromptSpec {
+            query: "Which Linux target triple does the beta CLI release use?",
+            project: Some("beta"),
+            expected_idx: Some(9),
+            category: "answerable",
+        },
+        PromptSpec {
+            query: "How did we fix CI dependency drift in beta?",
+            project: Some("beta"),
+            expected_idx: Some(10),
+            category: "answerable",
+        },
+        PromptSpec {
+            query: "Which tokenizer and ranking algorithm does beta Tantivy search use?",
+            project: Some("beta"),
+            expected_idx: Some(11),
+            category: "answerable",
+        },
+        PromptSpec {
+            query: "How do we recover from Windows sccache os error 206 in beta?",
+            project: Some("beta"),
+            expected_idx: Some(12),
+            category: "answerable",
+        },
+        PromptSpec {
+            query: "What SQLite settings fixed busy lock errors in beta?",
+            project: Some("beta"),
+            expected_idx: Some(15),
+            category: "answerable",
+        },
+        PromptSpec {
+            query: "Which Python test framework should we use by preference?",
+            project: Some("alpha"),
+            expected_idx: Some(16),
+            category: "answerable",
+        },
+        PromptSpec {
+            query: "Which package manager is preferred for JavaScript monorepos?",
+            project: Some("beta"),
+            expected_idx: Some(17),
+            category: "answerable",
+        },
+        PromptSpec {
+            query: "What Rust formatting check must run before committing?",
+            project: None,
+            expected_idx: Some(18),
+            category: "answerable",
+        },
+        PromptSpec {
+            query: "Should production code silence parse errors with unwrap_or_default?",
+            project: None,
+            expected_idx: Some(19),
+            category: "answerable",
+        },
+        PromptSpec {
+            query: "What is our rule about git push --force on shared branches?",
+            project: None,
+            expected_idx: Some(22),
+            category: "answerable",
+        },
+        // Written no-answer: unrelated topics (5)
+        PromptSpec {
+            query: "Which Kubernetes Helm ingress annotations configure TLS passthrough?",
+            project: Some("alpha"),
+            expected_idx: None,
+            category: "no_answer_unrelated",
+        },
+        PromptSpec {
+            query: "How do we set WebGL fragment shader float precision on mobile Safari?",
+            project: Some("beta"),
+            expected_idx: None,
+            category: "no_answer_unrelated",
+        },
+        PromptSpec {
+            query: "What is the Kafka consumer group session rebalance timeout?",
+            project: Some("alpha"),
+            expected_idx: None,
+            category: "no_answer_unrelated",
+        },
+        PromptSpec {
+            query: "Which DynamoDB table holds Terraform remote state locks?",
+            project: None,
+            expected_idx: None,
+            category: "no_answer_unrelated",
+        },
+        PromptSpec {
+            query: "How are GraphQL subscription websocket keepalive pings scheduled?",
+            project: Some("alpha"),
+            expected_idx: None,
+            category: "no_answer_unrelated",
+        },
+        // Written no-answer: unrecorded decisions / missing facts (5)
+        PromptSpec {
+            query: "What Redis cluster sentinel failover quorum did alpha pick?",
+            project: Some("alpha"),
+            expected_idx: None,
+            category: "no_answer_unrecorded",
+        },
+        PromptSpec {
+            query: "Which Authenticode certificate thumbprint signs beta Windows MSI installers?",
+            project: Some("beta"),
+            expected_idx: None,
+            category: "no_answer_unrecorded",
+        },
+        PromptSpec {
+            query: "What OTLP gRPC collector endpoint does beta export distributed traces to?",
+            project: Some("beta"),
+            expected_idx: None,
+            category: "no_answer_unrecorded",
+        },
+        PromptSpec {
+            query: "What GraphQL cursor pagination encoding did alpha standardize on?",
+            project: Some("alpha"),
+            expected_idx: None,
+            category: "no_answer_unrecorded",
+        },
+        PromptSpec {
+            query: "Which Ruby bundler version constraint is preferred globally?",
+            project: None,
+            expected_idx: None,
+            category: "no_answer_unrecorded",
+        },
+        // Written no-answer: surface-word distractors / cross-project out-of-scope (5)
+        PromptSpec {
+            query: "How did we fix the OAuth PKCE mobile deep-link redirect in alpha?",
+            project: Some("alpha"),
+            expected_idx: None,
+            category: "no_answer_distractor",
+        },
+        PromptSpec {
+            query: "Why did beta switch Linux release builds to Zig cross-compilation?",
+            project: Some("beta"),
+            expected_idx: None,
+            category: "no_answer_distractor",
+        },
+        PromptSpec {
+            query: "What is the Windows sccache os error 206 retry policy in alpha?",
+            project: Some("alpha"),
+            expected_idx: None,
+            category: "no_answer_distractor",
+        },
+        PromptSpec {
+            query: "Which Stripe webhook idempotency header does beta validate?",
+            project: Some("beta"),
+            expected_idx: None,
+            category: "no_answer_distractor",
+        },
+        PromptSpec {
+            query: "Which Biome formatter rule did we disable globally?",
+            project: None,
+            expected_idx: None,
+            category: "no_answer_distractor",
+        },
+    ];
+
+    let items: Vec<serde_json::Value> = memories
+        .iter()
+        .map(|m| {
+            serde_json::json!({
+                "text": m.text,
+                "kind": m.kind,
+                "scope": m.scope,
+                "observed_at": m.observed_at,
+                "session": m.session,
+                "tags": m.tags,
+            })
+        })
+        .collect();
+
+    let models = ppr_bench::find_models();
+    let (_dir, c, ids) = ppr_bench::build_and_embed(&items, &models);
+    let id_to_scope: std::collections::HashMap<i64, &str> = ids
+        .iter()
+        .copied()
+        .zip(memories.iter().map(|m| m.scope))
+        .collect();
+
+    #[derive(Clone, Copy)]
+    struct HitScore {
+        id: i64,
+        score: Option<f64>,
+    }
+
+    let evaluate_mode = |mode_label: &str, mode_models: &[std::path::PathBuf]| {
+        let mut baseline_hits: Vec<Vec<HitScore>> = Vec::with_capacity(prompts.len());
+        let mut baseline_hits_pass2: Vec<Vec<i64>> = Vec::with_capacity(prompts.len());
+        let mut scope_leaks = 0usize;
+
+        for p in &prompts {
+            let out1 = super::recall_with_options(
+                &c,
+                p.query,
+                p.project,
+                5,
+                mode_models,
+                &[],
+                super::RecallOptions::default(),
+            )
+            .unwrap();
+            let out2 = super::recall_with_options(
+                &c,
+                p.query,
+                p.project,
+                5,
+                mode_models,
+                &[],
+                super::RecallOptions::default(),
+            )
+            .unwrap();
+
+            let hits1: Vec<HitScore> = out1["memories"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|m| HitScore {
+                    id: m["id"].as_i64().unwrap(),
+                    score: m["score"].as_f64(),
+                })
+                .collect();
+            let ids1: Vec<i64> = hits1.iter().map(|h| h.id).collect();
+            let ids2: Vec<i64> = out2["memories"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|m| m["id"].as_i64().unwrap())
+                .collect();
+            assert_eq!(
+                ids1, ids2,
+                "MEM-39 non-deterministic ranking in {mode_label}"
+            );
+            let req_scope = p.project.unwrap_or("global");
+            if ids1
+                .iter()
+                .any(|id| id_to_scope[id] != "global" && id_to_scope[id] != req_scope)
+            {
+                scope_leaks += 1;
+            }
+            baseline_hits.push(hits1);
+            baseline_hits_pass2.push(ids2);
+        }
+        assert_eq!(scope_leaks, 0, "MEM-39 scope leak in {mode_label}");
+
+        let n_ans = prompts.iter().filter(|p| p.expected_idx.is_some()).count();
+        let n_no = prompts.iter().filter(|p| p.expected_idx.is_none()).count();
+        let baseline_any5 = prompts
+            .iter()
+            .zip(&baseline_hits)
+            .filter(|(p, hits)| {
+                p.expected_idx
+                    .is_some_and(|idx| hits.iter().any(|h| h.id == ids[idx]))
+            })
+            .count() as f64
+            / n_ans as f64;
+        let baseline_no_abstain = prompts
+            .iter()
+            .zip(&baseline_hits)
+            .filter(|(p, hits)| p.expected_idx.is_none() && hits.is_empty())
+            .count() as f64
+            / n_no as f64;
+
+        eprintln!(
+            "MEM-39 [{mode_label}] baseline: answerable any@5={baseline_any5:.4} ({n_ans}q), no-answer abstain={baseline_no_abstain:.4} ({n_no}q), scope_leaks={scope_leaks}"
+        );
+
+        for t in [0.25_f32, 0.50, 0.75, 1.00, 1.25, 1.50] {
+            let mut gated_ans_hit = 0usize;
+            let mut fp_abstained_ans = 0usize;
+            let mut tp_abstained_no = 0usize;
+            for p in &prompts {
+                let out = super::recall_with_options(
+                    &c,
+                    p.query,
+                    p.project,
+                    5,
+                    mode_models,
+                    &[],
+                    super::RecallOptions {
+                        min_score: Some(t),
+                        ..Default::default()
+                    },
+                )
+                .unwrap();
+                let returned_ids: Vec<i64> = out["memories"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .map(|m| m["id"].as_i64().unwrap())
+                    .collect();
+                match p.expected_idx {
+                    Some(idx) => {
+                        if returned_ids.is_empty() {
+                            fp_abstained_ans += 1;
+                        }
+                        if returned_ids.contains(&ids[idx]) {
+                            gated_ans_hit += 1;
+                        }
+                    }
+                    None => {
+                        if returned_ids.is_empty() {
+                            tp_abstained_no += 1;
+                        }
+                    }
+                }
+            }
+            let gated_any5 = gated_ans_hit as f64 / n_ans as f64;
+            let recall_drop = baseline_any5 - gated_any5;
+            let no_abstain = tp_abstained_no as f64 / n_no as f64;
+            let precision = if tp_abstained_no + fp_abstained_ans == 0 {
+                0.0
+            } else {
+                tp_abstained_no as f64 / (tp_abstained_no + fp_abstained_ans) as f64
+            };
+            let f1 = if precision + no_abstain == 0.0 {
+                0.0
+            } else {
+                2.0 * precision * no_abstain / (precision + no_abstain)
+            };
+            let passes = no_abstain >= 0.80 && recall_drop <= 0.02 && f1 >= 0.80;
+            eprintln!(
+                "MEM-39 [{mode_label}] min_score={t:.2}: gated_any@5={gated_any5:.4} drop={recall_drop:+.4} no_answer_abstain={no_abstain:.4} P={precision:.4} F1={f1:.4} rule_pass={passes}"
+            );
+        }
+
+        // Also print top-1 score summary for answerable vs no-answer
+        let mut ans_scores: Vec<f64> = Vec::new();
+        let mut no_scores: Vec<f64> = Vec::new();
+        for (p, hits) in prompts.iter().zip(&baseline_hits) {
+            if let Some(HitScore {
+                score: Some(sc), ..
+            }) = hits.first()
+            {
+                if p.expected_idx.is_some() {
+                    ans_scores.push(*sc);
+                } else {
+                    no_scores.push(*sc);
+                }
+            }
+        }
+        if !ans_scores.is_empty() || !no_scores.is_empty() {
+            ans_scores.sort_by(f64::total_cmp);
+            no_scores.sort_by(f64::total_cmp);
+            eprintln!(
+                "MEM-39 [{mode_label}] top1 score ans(n={})={:?} no_ans(n={})={:?}",
+                ans_scores.len(),
+                ans_scores
+                    .first()
+                    .zip(ans_scores.last())
+                    .map(|(a, b)| format!("[{a:.4}, {b:.4}]")),
+                no_scores.len(),
+                no_scores
+                    .first()
+                    .zip(no_scores.last())
+                    .map(|(a, b)| format!("[{a:.4}, {b:.4}]")),
+            );
+        }
+        assert_eq!(
+            prompts
+                .iter()
+                .filter(|p| p.category == "no_answer_distractor")
+                .count(),
+            5
+        );
+    };
+
+    evaluate_mode("lexical", &[]);
+    if !models.is_empty() {
+        evaluate_mode("hybrid", &models);
+    }
+}

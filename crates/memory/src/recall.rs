@@ -104,6 +104,9 @@ pub struct RecallOptions {
     /// Cap the number of returned memories sharing the same non-empty `session`.
     /// Memories with no session (or whitespace-only) are treated as distinct.
     pub per_session: Option<usize>,
+    /// Optional minimum activation score required to return a memory (abstention floor).
+    /// `None` (default) disables score-based abstention.
+    pub min_score: Option<f32>,
 }
 
 struct SessionCap {
@@ -930,11 +933,12 @@ pub fn recall_with_config(
         RecallOptions {
             activation: cfg,
             per_session: None,
+            min_score: None,
         },
     )
 }
 
-/// Like [`recall`], with explicit [`RecallOptions`] (activation weights and optional per-session diversity cap).
+/// Like [`recall`], with explicit [`RecallOptions`] (activation weights, per-session diversity cap, and optional `min_score` abstention floor).
 pub fn recall_with_options(
     c: &Connection,
     query: &str,
@@ -968,6 +972,7 @@ pub(crate) fn recall_traced(
         RecallOptions {
             activation: cfg,
             per_session: None,
+            min_score: None,
         },
     )
 }
@@ -983,6 +988,11 @@ fn recall_traced_with_options(
 ) -> Result<(Value, Option<PushStats>)> {
     if options.per_session == Some(0) {
         bail!("per_session must be at least 1");
+    }
+    if let Some(min_score) = options.min_score
+        && !min_score.is_finite()
+    {
+        bail!("min_score must be finite");
     }
     let cfg = options.activation;
     if let Spread::ForwardPush(params) = cfg.spread {
@@ -1189,17 +1199,21 @@ fn recall_traced_with_options(
             .then_with(|| a.1.cmp(&b.1))
             .then_with(|| b.3["id"].as_i64().cmp(&a.3["id"].as_i64()))
     });
+    let min_score = options.min_score.map(f64::from);
     let mut gate = SessionCap::new(options.per_session);
     let mut out: Vec<Value> = Vec::with_capacity(limit.min(scored.len()));
-    for (_, _, session, entry) in scored {
+    for (activation, _, session, entry) in scored {
         if out.len() >= limit {
+            break;
+        }
+        if min_score.is_some_and(|min| activation < min) {
             break;
         }
         if gate.allow(session.as_deref()) {
             out.push(entry);
         }
     }
-    // shortcut: no relevance threshold yet, the top `limit` are returned; calibrate one on held-out data before auto-injection ships.
+    // shortcut: default min_score is None; callers may opt into Some(t) for score-based abstention (MEM-39).
     Ok((
         json!({"kind": "memory_recall", "mode": found["mode"], "tags_used": tags, "candidates": pool, "memories": out}),
         push_stats,

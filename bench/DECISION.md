@@ -279,6 +279,50 @@ seeing results requires a dated entry in the log saying why.
   median allocations 7,389 to 14,436 (1.95x), at most 168 of 256 nodes loaded, noise under 1%. Conditions 1, 2, 3, 4 and 8 fail;
   `Spread::ForwardPush` stays an opt-in configuration.
 
+## Abstention v2 on agent-written memories (pre-registered 2026-12-16, #11)
+
+Written 2026-12-16, before building the fixture or running any abstention threshold sweep. Tests whether a score-based abstention
+threshold (`min_score: Option<f32>` on `RecallOptions`) reliably rejects written no-answer prompts on realistic agent-written memories
+without dropping answerable recall.
+
+1. **Fixture design (self-contained, deterministic, in `crates/memory/src/tests.rs`):**
+   - **Memories:** realistic agent-written memories spanning `fact`, `fix`, `decision`, and `preference` kinds across multiple projects
+     (`alpha`, `beta`) and `global` scope, with realistic tags, sessions, and `observed_at` timestamps.
+   - **Answerable prompts:** queries targeting specific stored facts, fixes, decisions, and preferences (both exact-term and paraphrased,
+     project-scoped and `global`), each paired with its expected relevant memory ID(s).
+   - **Written no-answer prompts:** explicitly authored unanswerable queries across three categories:
+     1. *Unrelated topics* with no matching domain in the memory store.
+     2. *Unrecorded decisions / missing facts* plausible for `alpha` or `beta` but never saved.
+     3. *Surface-word distractors* sharing vocabulary with stored memories (or targeting another project's scope) where no stored memory
+        answers the question.
+2. **Candidate mechanism & sweep:**
+   - Filter returned hits in `recall_with_options` when `RecallOptions::min_score` is `Some(t)` by requiring `activation >= t as f64`.
+   - Sweep `min_score` over `{0.25, 0.50, 0.75, 1.00, 1.25, 1.50}` in hybrid mode (`bekko-a8m` + `gte-small`, `limit = 5`), and also
+     measure lexical-mode (`Tantivy BM25`) top-1 activation / query-token-overlap separation as context.
+3. **Metrics (evaluated at `limit = 5`):**
+   - `no_answer_abstain_rate` (specificity on no-answer prompts): fraction of no-answer prompts returning `0` memories.
+   - `answerable_recall_drop`: `baseline_any@5 - gated_any@5` on answerable prompts.
+   - `F1`: abstention-detection F1 where positive = no-answer prompt (`TP` = abstained no-answer, `FP` = abstained answerable,
+     `FN` = non-abstained no-answer; `P = TP / (TP + FP)`, `R = no_answer_abstain_rate`, `F1 = 2 * P * R / (P + R)`).
+4. **Adoption rule:**
+   - **Adopt as default** (`RecallOptions::default().min_score = Some(t*)`) **ONLY IF** a threshold `t*` in the sweep achieves:
+     1. `no_answer_abstain_rate >= 0.80`, AND
+     2. `answerable_recall_drop <= 0.02`, AND
+     3. `F1 >= 0.80` (with `0` scope leaks and deterministic repeated runs).
+   - **Otherwise:** keep `RecallOptions::default().min_score = None` (opt-in only) and record the measured `MEM-39` results honestly in
+     `BENCHMARKS.md` and `bench/DECISION.md`.
+- **Outcome (recorded 2026-12-16, `MEM-39`): not adopted; `RecallOptions::default().min_score` stays `None` (opt-in only).**
+  On the self-contained 24-memory / 30-query fixture (`15` answerable + `15` written no-answer across unrelated, unrecorded, and
+  surface-word distractor categories; `0` scope leaks and deterministic 2-pass rankings in both modes):
+  - **Hybrid (`bekko-a8m` + `gte-small`, `limit = 5`):** baseline `any@5 = 1.0000`, `no_answer_abstain_rate = 0.0000`. Top-1 activation
+    scores overlapped (`[2.0563, 3.7200]` answerable vs `[0.0459, 2.6263]` no-answer) because `semantic::fuse` emits query-relative
+    z-scores plus tag/kind/recency priors. Across the pre-registered sweep `min_score` `{0.25, 0.50, 0.75, 1.00, 1.25, 1.50}`:
+    `gated_any@5 = 1.0000` (`drop = 0.0000`) at every step, while `no_answer_abstain_rate` reached `0.0667 / 0.0667 / 0.1333 / 0.2667 / 0.4667 / 0.6000`
+    (`F1` `0.1250 / 0.1250 / 0.2353 / 0.4211 / 0.6364 / 0.7500`). Every threshold failed `no_answer_abstain_rate >= 0.80` and `F1 >= 0.80`.
+  - **Lexical (`Tantivy BM25`, `limit = 5`):** baseline `any@5 = 1.0000`, `no_answer_abstain_rate = 0.1333`. Because lexical `base_score`
+    is rank-based (`1.0 - 0.02 * rank`) plus priors, `min_score = 1.00` dropped `any@5` to `0.9333` (`drop = +0.0667`, `no_answer_abstain = 0.2667`,
+    `F1 = 0.4000`) and `1.25` dropped `any@5` to `0.4667` (`drop = +0.5333`, `no_answer_abstain = 0.8667`, `F1 = 0.7222`). Every threshold failed.
+
 ## Log of changes to this file
 
 - 2026-11-11: created.
@@ -298,3 +342,5 @@ seeing results requires a dated entry in the log saying why.
 - 2026-11-26: #48 Phase B sealed results recorded (ADR 0009, DOC-22): Footnote `v2` leads Grounded Docs 3.4.1 (`+0.0775*` raw / `+0.0628*` grouped) and Context7 (`+0.1579*` raw / `+0.1447*` grouped) on 60 blind queries (`uv`, `typer`, `ratatui`).
 - 2026-12-14: pre-registered multi-hop associative recall rules (#381).
 - 2026-12-14: #381 results recorded (MEM-38): the frozen Forward-Push arm (teleport 0.50) fails conditions 1, 2, 3, 4 and 8 on held-out; the default stays one-hop and `Spread::ForwardPush` stays opt-in.
+- 2026-12-16: pre-registered MEM-39 abstention v2 rules on agent-written memories (#11).
+- 2026-12-16: #11 results recorded (MEM-39): every threshold in the pre-registered `min_score` sweep fails `no_answer_abstain_rate >= 0.80` and `F1 >= 0.80`; `RecallOptions::default().min_score` stays `None` (opt-in).
