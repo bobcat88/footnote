@@ -128,6 +128,69 @@ def collect_vcrt_dlls(dst_dir: Path, search_dirs: Sequence[Path] | None = None) 
     return copied
 
 
+def clean_stale_artifacts(out_dir: Path) -> list[Path]:
+    """Remove previous-version installers, zips, DLLs, and checksums from `out_dir`."""
+    if not out_dir.is_dir():
+        return []
+    removed: list[Path] = []
+    seen: set[Path] = set()
+    for pattern in ("Footnote-Setup-*.exe*", "footnote-x86_64-*.zip*", "*.dll*", "sha256.sum"):
+        for path in sorted(out_dir.glob(pattern)):
+            if path not in seen and path.is_file():
+                seen.add(path)
+                path.unlink()
+                removed.append(path)
+    return removed
+
+
+def collect_local_plugin_dlls(
+    out_dir: Path,
+    *,
+    local_app_data: Path | None = None,
+    target_dir: Path | None = None,
+    dry_run: bool = False,
+) -> list[Path]:
+    """Copy available local Windows plugin DLLs into `out_dir` for signing and upload."""
+    if dry_run:
+        print(f"[dry-run] collect local plugin DLLs into {out_dir}")
+        return []
+
+    if local_app_data is None:
+        env_lad = os.environ.get("LOCALAPPDATA")
+        local_app_data = Path(env_lad) if env_lad else Path.home() / "AppData" / "Local"
+    if target_dir is None:
+        target_dir = Path(os.environ.get("CARGO_TARGET_DIR") or (ROOT / "target"))
+    release_dir = target_dir / "release"
+
+    plugin_sources: tuple[tuple[str, tuple[Path, ...]], ...] = (
+        ("ggml-vulkan.dll", (local_app_data / "footnote" / "gpu" / "ggml-vulkan.dll",)),
+        ("pdfium.dll", (local_app_data / "footnote" / "plugins" / "pdfium" / "pdfium.dll",)),
+        ("onnxruntime.dll", (local_app_data / "footnote" / "plugins" / "onnxruntime" / "onnxruntime.dll",)),
+        (
+            "footnote-gguf-runtime-x86_64-pc-windows-msvc.dll",
+            (
+                release_dir / "footnote_gguf_runtime.dll",
+                local_app_data / "footnote" / "plugins" / "gguf-runtime" / "footnote_gguf_runtime.dll",
+                local_app_data / "footnote" / "plugins" / "gguf" / "footnote_gguf_runtime.dll",
+                local_app_data / "Programs" / "footnote" / "footnote_gguf_runtime.dll",
+            ),
+        ),
+    )
+
+    out_dir.mkdir(parents=True, exist_ok=True)
+    copied: list[Path] = []
+    for dst_name, candidates in plugin_sources:
+        dst = out_dir / dst_name
+        if dst.is_file():
+            continue
+        for src in candidates:
+            if src.is_file():
+                shutil.copy2(src, dst)
+                copied.append(dst)
+                break
+    return copied
+
+
 def find_inno_setup(which_fn: Callable[[str], str | None] = shutil.which) -> Path | None:
     """Locate Inno Setup ISCC.exe on PATH or at standard per-machine/per-user Windows paths."""
     for candidate in ("iscc", "ISCC.exe"):
@@ -255,6 +318,7 @@ def build_artifacts(
             print("[dry-run] skip launcher/installer build (ISCC.exe missing)")
         return [out_dir / zip_name] + ([out_dir / setup_name] if iscc is not None else [])
 
+    clean_stale_artifacts(out_dir)
     out_dir.mkdir(parents=True, exist_ok=True)
     target_dir = Path(os.environ.get("CARGO_TARGET_DIR") or (root / "target"))
     release_dir = target_dir / "release"
@@ -497,6 +561,7 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
     )
     parser.add_argument("--dry-run", action="store_true", help="Validate and print steps without building or publishing")
     parser.add_argument("--skip-build", action="store_true", help="Skip cargo/launcher builds and package existing artifacts")
+    parser.add_argument("--no-plugins", action="store_true", help="Skip collecting local plugin DLLs into out-dir")
     parser.add_argument("--skip-publish", action="store_true", help="Skip wiki, GitLab, and GitHub publishing")
     parser.add_argument(
         "--out-dir",
@@ -519,6 +584,9 @@ def main(argv: Sequence[str] | None = None) -> int:
             print("skipping build (--skip-build)")
         else:
             build_artifacts(ROOT, version, out_dir, dry_run=args.dry_run)
+
+        if not args.no_plugins:
+            collect_local_plugin_dlls(out_dir, dry_run=args.dry_run)
 
         assets = package_and_sign(ROOT, version, out_dir, args.key_file, dry_run=args.dry_run)
 

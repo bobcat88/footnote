@@ -152,6 +152,89 @@ class TestReleaseLocal(unittest.TestCase):
             names = sorted(p.name for p in copied)
             self.assertEqual(names, ["vcruntime140.dll", "vcruntime140_1.dll"])
 
+    def test_clean_stale_artifacts_removes_old_release_files_only(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            out_dir = Path(tmp) / "out"
+            out_dir.mkdir()
+            stale = [
+                "Footnote-Setup-0.21.0-x64.exe",
+                "Footnote-Setup-0.21.0-x64.exe.sha256",
+                "Footnote-Setup-0.21.0-x64.exe.sig",
+                "footnote-x86_64-pc-windows-msvc-0.21.0.zip",
+                "footnote-x86_64-pc-windows-msvc-0.21.0.zip.sha256",
+                "ggml-vulkan.dll",
+                "ggml-vulkan.dll.sig",
+                "sha256.sum",
+            ]
+            for name in stale:
+                (out_dir / name).write_bytes(b"old")
+            keep = out_dir / "notes.txt"
+            keep.write_text("keep", encoding="utf-8")
+
+            removed = release_local.clean_stale_artifacts(out_dir)
+            self.assertEqual(sorted(p.name for p in removed), sorted(stale))
+            self.assertTrue(keep.is_file())
+            for name in stale:
+                self.assertFalse((out_dir / name).exists())
+
+    def test_collect_local_plugin_dlls_copies_and_skips_dry_run(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            lad = Path(tmp) / "localappdata"
+            target_dir = Path(tmp) / "target"
+            out_dir = Path(tmp) / "out"
+
+            (lad / "footnote" / "gpu").mkdir(parents=True)
+            (lad / "footnote" / "gpu" / "ggml-vulkan.dll").write_bytes(b"vk")
+            (lad / "footnote" / "plugins" / "pdfium").mkdir(parents=True)
+            (lad / "footnote" / "plugins" / "pdfium" / "pdfium.dll").write_bytes(b"pdf")
+            (target_dir / "release").mkdir(parents=True)
+            (target_dir / "release" / "footnote_gguf_runtime.dll").write_bytes(b"gguf")
+
+            dry = release_local.collect_local_plugin_dlls(
+                out_dir, local_app_data=lad, target_dir=target_dir, dry_run=True
+            )
+            self.assertEqual(dry, [])
+            self.assertFalse(out_dir.exists())
+
+            copied = release_local.collect_local_plugin_dlls(
+                out_dir, local_app_data=lad, target_dir=target_dir, dry_run=False
+            )
+            self.assertEqual(
+                sorted(p.name for p in copied),
+                [
+                    "footnote-gguf-runtime-x86_64-pc-windows-msvc.dll",
+                    "ggml-vulkan.dll",
+                    "pdfium.dll",
+                ],
+            )
+            self.assertFalse((out_dir / "onnxruntime.dll").exists())
+
+    def test_package_and_sign_includes_plugin_dlls(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            out_dir = Path(tmp) / "out"
+            out_dir.mkdir()
+            key_file = Path(tmp) / "key.hex"
+            key_file.write_text("00" * 32, encoding="ascii")
+            (out_dir / "footnote-x86_64-pc-windows-msvc-0.22.0.zip").write_bytes(b"zip")
+            (out_dir / "pdfium.dll").write_bytes(b"pdf")
+
+            def fake_runner(cmd, **kwargs):
+                if "--verify" not in cmd:
+                    for idx, arg in enumerate(cmd):
+                        if arg == "--file" and idx + 1 < len(cmd):
+                            p = Path(cmd[idx + 1])
+                            p.with_name(p.name + ".sig").write_text("sig", encoding="ascii")
+                return subprocess.CompletedProcess(args=cmd, returncode=0, stdout="", stderr="")
+
+            assets = release_local.package_and_sign(
+                ROOT, "0.22.0", out_dir, key_file, dry_run=False, runner=fake_runner
+            )
+            names = {p.name for p in assets}
+            self.assertIn("pdfium.dll", names)
+            self.assertIn("pdfium.dll.sha256", names)
+            self.assertIn("pdfium.dll.sig", names)
+            self.assertIn("sha256.sum", names)
+
 
 if __name__ == "__main__":
     unittest.main()
