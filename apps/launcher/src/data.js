@@ -95,6 +95,12 @@ export function classifyCommand(rawArgs) {
       : { kind: "read", domain: "usage" };
   }
   if (cmd === "code-map") return { kind: "read", domain: "code-map" };
+  if (cmd === "readiness") return { kind: "uncached" };
+  if (cmd === "memory-clean") {
+    return args.includes("--stale-anchors")
+      ? { kind: "uncached" }
+      : { kind: "mutation", domains: ["memory", "status", "activity", "projects"] };
+  }
   if (cmd === "memory" && sub === "health") {
     return args.length === 3 && args[2] === "--last"
       ? { kind: "read", domain: "memory-health" }

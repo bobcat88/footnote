@@ -77,6 +77,10 @@ describe("classifyCommand", () => {
     assert.equal(classifyCommand(["skills", "diff", "tdd"]).kind, "uncached");
     assert.equal(classifyCommand(["code-impact", "--diff", "--depth", "3", "--root", "/repo"]).kind, "uncached");
     assert.equal(classifyCommand(["code-dead", "--root", "/repo"]).kind, "uncached");
+    assert.equal(classifyCommand(["readiness", "/repo", "--json"]).kind, "uncached");
+    assert.equal(classifyCommand(["memory-clean", "--stale-anchors", "--root", "/repo"]).kind, "uncached");
+    assert.equal(classifyCommand(["memory-clean", "--reanchor", "42", "--from", "a", "--to", "b"]).kind, "mutation");
+    assert.equal(classifyCommand(["memory-clean", "--undo-reanchor", "42"]).kind, "mutation");
   });
 
   it("caches the plugin list and invalidates plugins on install, upgrade, remove, verify and gpu changes (#388)", () => {
