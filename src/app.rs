@@ -1710,13 +1710,27 @@ fn code_index_command(
     no_install: bool,
     precise_upgrade: bool,
 ) -> Result<Value> {
+    let state = crate::state::state_dir()?;
+    code_index_command_in(&state, root, deep, yes, no_install, precise_upgrade)
+}
+
+#[cfg(feature = "code")]
+#[allow(clippy::fn_params_excessive_bools)]
+fn code_index_command_in(
+    state: &Path,
+    root: &Path,
+    deep: bool,
+    yes: bool,
+    no_install: bool,
+    precise_upgrade: bool,
+) -> Result<Value> {
     use std::io::IsTerminal;
     let abs = canonical(root)?;
-    let db = code_db(root)?;
+    let db = code_db_in(state, root)?;
     if precise_upgrade {
         return footnote_code::upgrade_precise(&abs, &db);
     }
-    let (out, spawn_precise) = if deep {
+    let (mut out, spawn_precise) = if deep {
         let mode = if yes {
             footnote_code::deep::Mode::Yes
         } else if no_install || !std::io::stdin().is_terminal() {
@@ -1734,12 +1748,16 @@ fn code_index_command(
         footnote_code::index_fast(&abs, &db)?
     };
     #[cfg(feature = "library")]
-    let mut out = out;
-    #[cfg(feature = "library")]
     {
-        let state = crate::state::state_dir()?;
-        if let Ok(auto) = crate::docs_auto::on_code_index(&state, &abs) {
+        if let Ok(auto) = crate::docs_auto::on_code_index(state, &abs) {
             out["auto_docs"] = auto;
+        }
+    }
+    if !footnote_code::plugin_path_in(state).is_file() {
+        let skipped_cpp_files = footnote_code::detect_cpp_sources(&abs);
+        if skipped_cpp_files > 0 {
+            out["skipped_cpp_files"] = json!(skipped_cpp_files);
+            out["cpp_module_hint"] = json!("footnote plugins install lang-cpp --yes");
         }
     }
     if spawn_precise {
@@ -2887,5 +2905,60 @@ mod window_read_tests {
         assert_eq!(super::worktree_main_root(&repo), None);
         let expected = super::code_db_in(&state, &repo).unwrap();
         assert_eq!(super::resolve_code_db_in(&state, &repo).unwrap(), expected);
+    }
+}
+
+#[cfg(all(test, feature = "code"))]
+mod cpp_detect_tests {
+    use super::*;
+
+    #[test]
+    fn code_index_reports_skipped_cpp_files_and_hint_when_lang_cpp_is_absent() {
+        let tmp = tempfile::tempdir().unwrap();
+        let state = tmp.path().join("state");
+        let project = tmp.path().join("project");
+        std::fs::create_dir_all(&state).unwrap();
+        std::fs::create_dir_all(&project).unwrap();
+        std::fs::write(project.join("main.cpp"), "int main() { return 0; }\n").unwrap();
+        std::fs::write(project.join("util.hpp"), "struct Helper {};\n").unwrap();
+        std::fs::write(project.join("lib.rs"), "pub fn ok() {}\n").unwrap();
+
+        let out = code_index_command_in(&state, &project, false, false, true, false).unwrap();
+        assert_eq!(out["skipped_cpp_files"], 2);
+        assert_eq!(
+            out["cpp_module_hint"],
+            "footnote plugins install lang-cpp --yes"
+        );
+        assert!(!footnote_code::plugin_path_in(&state).exists());
+    }
+
+    #[test]
+    fn code_index_omits_cpp_hint_when_no_cpp_files_exist() {
+        let tmp = tempfile::tempdir().unwrap();
+        let state = tmp.path().join("state");
+        let project = tmp.path().join("project");
+        std::fs::create_dir_all(&state).unwrap();
+        std::fs::create_dir_all(&project).unwrap();
+        std::fs::write(project.join("lib.rs"), "pub fn ok() {}\n").unwrap();
+
+        let out = code_index_command_in(&state, &project, false, false, true, false).unwrap();
+        assert!(out.get("skipped_cpp_files").is_none(), "{out}");
+        assert!(out.get("cpp_module_hint").is_none(), "{out}");
+    }
+
+    #[test]
+    fn code_index_omits_cpp_hint_when_lang_cpp_is_installed() {
+        let tmp = tempfile::tempdir().unwrap();
+        let state = tmp.path().join("state");
+        let project = tmp.path().join("project");
+        std::fs::create_dir_all(&project).unwrap();
+        std::fs::write(project.join("main.cpp"), "int main() { return 0; }\n").unwrap();
+        let plugin = footnote_code::plugin_path_in(&state);
+        std::fs::create_dir_all(plugin.parent().unwrap()).unwrap();
+        std::fs::write(&plugin, b"fake-lang-cpp").unwrap();
+
+        let out = code_index_command_in(&state, &project, false, false, true, false).unwrap();
+        assert!(out.get("skipped_cpp_files").is_none(), "{out}");
+        assert!(out.get("cpp_module_hint").is_none(), "{out}");
     }
 }

@@ -527,6 +527,16 @@ fn probe_indexers(state: &Path) -> [Probe; 3] {
     )
 }
 
+#[cfg(feature = "code")]
+fn lang_cpp_installed(state: &Path) -> bool {
+    footnote_code::plugin_path_in(state).is_file()
+}
+
+#[cfg(not(feature = "code"))]
+fn lang_cpp_installed(_state: &Path) -> bool {
+    false
+}
+
 /// Footnote Code: built in or not, how many project graphs exist, and which precise indexers are on PATH (#345).
 fn code(state: &Path) -> Value {
     if !cfg!(feature = "code") {
@@ -547,6 +557,7 @@ fn code(state: &Path) -> Value {
         .filter(|(_, p)| *p == Probe::Unresponsive)
         .map(|((key, _), _)| *key)
         .collect();
+    let lang_cpp = lang_cpp_installed(state);
     json!({
         "built": true,
         "enabled": enabled,
@@ -558,6 +569,9 @@ fn code(state: &Path) -> Value {
             "scip_python": py,
         },
         "indexers_not_responding": not_responding,
+        "language_modules": {
+            "lang_cpp": lang_cpp,
+        },
     })
 }
 
@@ -960,9 +974,23 @@ exit 1
             assert!(v["indexers"]["scip_typescript"].is_boolean());
             assert!(v["indexers"]["scip_python"].is_boolean());
             assert!(v["indexers_not_responding"].is_array());
+            assert!(v["language_modules"]["lang_cpp"].is_boolean());
         } else {
             assert_eq!(v["built"], false);
         }
+    }
+
+    #[cfg(feature = "code")]
+    #[test]
+    fn code_status_reports_lang_cpp_module_when_installed() {
+        let t = tempfile::tempdir().unwrap();
+        let state = t.path();
+        assert_eq!(code(state)["language_modules"]["lang_cpp"], false);
+
+        let plugin = footnote_code::plugin_path_in(state);
+        std::fs::create_dir_all(plugin.parent().unwrap()).unwrap();
+        std::fs::write(&plugin, b"fake-lang-cpp").unwrap();
+        assert_eq!(code(state)["language_modules"]["lang_cpp"], true);
     }
 
     #[test]
