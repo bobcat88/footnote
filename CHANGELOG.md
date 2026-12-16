@@ -5,12 +5,15 @@ Notable changes to Footnote, newest first. Versions follow semantic versioning, 
 Conventional Commits with git-cliff (`cliff.toml`) and are edited for readers; earlier entries were written by hand. A version's
 section is also its GitHub release notes.
 
-## [Unreleased]
+## 0.28.0 - 2026-12-16
 
 ### Added
 
-- Footnote Code now indexes C++ definitions and calls with the optional `lang-cpp` module (#298, #386).
-  Run `footnote plugins install lang-cpp --yes` and rebuild the graph with `footnote code-index .`.
+- **C++ Code Graph indexing via optional signed `lang-cpp` plugin (#298, #386)**: Footnote Code now indexes C++ definitions, templates, namespaces, overloads, receiver types, and header-to-source declarations through the optional `lang-cpp` grammar plugin (`footnote plugins install lang-cpp --yes`), keeping `tree-sitter-cpp` out of the default binary (`+174.5 KiB` default growth) and automatically invalidating cached graphs when the plugin is installed or removed. Passes the `0.80 / 0.65` quality bar across all three benchmark projects (`tinyxml2` `0.9079 / 0.7579`, `leveldb` `0.9275 / 0.8890`, `fmt 11.2.0` `0.8276 / 0.6718`).
+
+### Routing & Documentation
+
+- **Reviewed issue-triage tier labels (#272)**: recorded owner-reviewed difficulty tiers (`mechanical`, `executor`, `reasoning`) for all 44 open non-epic issues in `docs/routing/tier-labels.json` (`44/44` reviewed, `68%` baseline agreement with `scripts/backlog_rank.py --tiers`) as the labeled calibration set for `#263`.
 
 ## 0.27.1 - 2026-12-16
 
