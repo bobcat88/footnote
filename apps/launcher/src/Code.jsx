@@ -1,6 +1,7 @@
 import { Suspense, lazy, useCallback, useEffect, useRef, useState } from "react";
 import { compactNum, DEFAULT_DIFF_IMPACT_DEPTH, footnote, num, readDeadCode, readDiffImpact } from "./data.js";
-import { Failed, Select, Tabs, Tip, useRead } from "./ui.jsx";
+import { Failed, Select, Tabs, Tip, toast, useRead } from "./ui.jsx";
+import { dismissCppProject, formatCppOfferMessage, loadDismissedCppProjects, shouldOfferCppModule } from "./code/cppModuleOffer.js";
 import { Boxes, ChevronLeft, ChevronRight, ExternalLink, FileCode2, FolderGit2, GitFork, Waypoints } from "lucide-react";
 
 const CodeMap = lazy(() => import("./CodeMap.jsx"));
@@ -73,12 +74,16 @@ const sameSymbolTarget = (a, b) =>
 // Code, by zoom level (DESIGN.md section 11): the architecture map of a project and its blocks' files (CodeMap.jsx), then
 // one symbol's callers and callees.
 // Never the whole graph at once.
-export default function Code({ projects, view, go, exec = footnote, openSource = defaultOpenSource }) {
+export default function Code({ projects, status = null, view, go, exec = footnote, openSource = defaultOpenSource, onRefresh }) {
   const graphs = (projects?.projects ?? []).filter((p) => p.code_graph && p.exists);
   const [root, setRoot] = useState(null);
   // With several graphs the screen opens on all of them; one graph opens straight on its map.
   const project = graphs.find((p) => p.path === root) ?? (graphs.length === 1 ? graphs[0] : null);
   const [activeView, setActiveView] = useState(view || "map");
+  const [dismissedCppProjects, setDismissedCppProjects] = useState(() => loadDismissedCppProjects());
+  const [cppInstalled, setCppInstalled] = useState(false);
+  const [cppInstalling, setCppInstalling] = useState(false);
+  const [cppInstallError, setCppInstallError] = useState(null);
   const bodyRef = useRef(null);
   const mapSnapshotRef = useRef({ trail: ["engine"], selectedNodeId: null, mapView: null });
   const [restoreSeq, setRestoreSeq] = useState(0);
@@ -102,6 +107,10 @@ export default function Code({ projects, view, go, exec = footnote, openSource =
   useEffect(() => {
     setActiveView(view || "map");
   }, [view]);
+
+  useEffect(() => {
+    setCppInstallError(null);
+  }, [project?.path]);
 
   const currentEntry = nav.entries[nav.index] ?? nav.entries[0];
   const canBack = nav.index > 0;
@@ -228,6 +237,36 @@ export default function Code({ projects, view, go, exec = footnote, openSource =
       </div>
     );
   const effectiveView = activeView || "map";
+  const skippedCppFiles = project?.skipped_cpp_files ?? 0;
+  const langCppInstalled = Boolean(status?.products?.code?.language_modules?.lang_cpp) || cppInstalled;
+  const offerCpp = shouldOfferCppModule({
+    projectPath: project?.path,
+    skippedCppFiles,
+    langCppInstalled,
+    dismissedProjects: dismissedCppProjects,
+  });
+
+  const dismissCppOffer = () => {
+    if (!project?.path || cppInstalling) return;
+    setCppInstallError(null);
+    setDismissedCppProjects(dismissCppProject(undefined, project.path));
+  };
+
+  const installCppModule = async () => {
+    if (cppInstalling) return;
+    setCppInstalling(true);
+    setCppInstallError(null);
+    try {
+      await exec("plugins", "install", "lang-cpp", "--yes");
+      setCppInstalled(true);
+      toast("C++ module installed. Re-index to graph C++ files.");
+      onRefresh?.(["status", "plugins"]);
+    } catch (err) {
+      setCppInstallError(String(err));
+    } finally {
+      setCppInstalling(false);
+    }
+  };
   return (
     <div
       className="body"
@@ -293,6 +332,30 @@ export default function Code({ projects, view, go, exec = footnote, openSource =
           label="Code view"
         />
       </div>
+      {offerCpp && (
+        <div className="confirm" role="region" aria-label="Optional C++ module">
+          <p>{formatCppOfferMessage(skippedCppFiles)}</p>
+          {cppInstallError && <p className="warn small" role="alert">{cppInstallError}</p>}
+          <div className="actions">
+            <button
+              type="button"
+              className="btn primary"
+              disabled={cppInstalling}
+              onClick={installCppModule}
+            >
+              {cppInstalling ? "Installing C++ module…" : "Install C++ module"}
+            </button>
+            <button
+              type="button"
+              className="btn"
+              disabled={cppInstalling}
+              onClick={dismissCppOffer}
+            >
+              Not now
+            </button>
+          </div>
+        </div>
+      )}
       {effectiveView === "symbol" ? (
         <Symbol
           root={project.path}
