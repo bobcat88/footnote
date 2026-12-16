@@ -6,6 +6,7 @@
 //! (`rust-analyzer scip` for Rust); Footnote keeps the project's definitions, references and who calls whom in one SQLite file.
 //! Every edge says how it was made (`origin`: `compiler` here); the tree-sitter pass for other languages comes later.
 mod bridges;
+pub mod c_boundary;
 pub mod cobol_dead;
 pub mod deep;
 pub mod io_map;
@@ -17,6 +18,9 @@ pub mod scip;
 mod stakes;
 pub mod sync;
 mod ts;
+pub use c_boundary::{
+    BoundaryCall, BoundaryDirection, HeaderExport, ModuleBoundaryReport, c_module_boundaries,
+};
 pub use cobol_dead::{
     CobolDeadReport, DeadLabel, ProgramDeadReport, ProgramStatus, UNREFERENCED_IN_SOURCES,
     analyze_cobol_source, cobol_dead_candidates,
