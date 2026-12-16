@@ -158,23 +158,32 @@ def collect_local_plugin_dlls(
     if local_app_data is None:
         env_lad = os.environ.get("LOCALAPPDATA")
         local_app_data = Path(env_lad) if env_lad else Path.home() / "AppData" / "Local"
+    default_target = target_dir is None
     if target_dir is None:
         target_dir = Path(os.environ.get("CARGO_TARGET_DIR") or (ROOT / "target"))
     release_dir = target_dir / "release"
+
+    gguf_candidates: list[Path] = []
+    if default_target:
+        gguf_candidates.append(ROOT / "crates" / "gguf-runtime" / "target" / "release" / "footnote_gguf.dll")
+    gguf_candidates.extend(
+        [
+            release_dir / "footnote_gguf.dll",
+            local_app_data / "footnote" / "plugins" / "gguf-runtime" / "footnote_gguf.dll",
+            local_app_data / "footnote" / "plugins" / "gguf" / "footnote_gguf.dll",
+            local_app_data / "Programs" / "footnote" / "footnote_gguf.dll",
+            release_dir / "footnote_gguf_runtime.dll",
+            local_app_data / "footnote" / "plugins" / "gguf-runtime" / "footnote_gguf_runtime.dll",
+            local_app_data / "footnote" / "plugins" / "gguf" / "footnote_gguf_runtime.dll",
+            local_app_data / "Programs" / "footnote" / "footnote_gguf_runtime.dll",
+        ]
+    )
 
     plugin_sources: tuple[tuple[str, tuple[Path, ...]], ...] = (
         ("ggml-vulkan.dll", (local_app_data / "footnote" / "gpu" / "ggml-vulkan.dll",)),
         ("pdfium.dll", (local_app_data / "footnote" / "plugins" / "pdfium" / "pdfium.dll",)),
         ("onnxruntime.dll", (local_app_data / "footnote" / "plugins" / "onnxruntime" / "onnxruntime.dll",)),
-        (
-            "footnote-gguf-runtime-x86_64-pc-windows-msvc.dll",
-            (
-                release_dir / "footnote_gguf_runtime.dll",
-                local_app_data / "footnote" / "plugins" / "gguf-runtime" / "footnote_gguf_runtime.dll",
-                local_app_data / "footnote" / "plugins" / "gguf" / "footnote_gguf_runtime.dll",
-                local_app_data / "Programs" / "footnote" / "footnote_gguf_runtime.dll",
-            ),
-        ),
+        ("footnote-gguf-runtime-x86_64-pc-windows-msvc.dll", tuple(gguf_candidates)),
     )
 
     out_dir.mkdir(parents=True, exist_ok=True)
@@ -328,7 +337,7 @@ def build_artifacts(
     gguf_manifest = root / "crates" / "gguf-runtime" / "Cargo.toml"
     if gguf_manifest.is_file():
         has_vulkan = bool(os.environ.get("VULKAN_SDK") or which_fn("glslc"))
-        gguf_cmd = [
+        gguf_base_cmd = [
             "cargo",
             "build",
             "--release",
@@ -336,16 +345,30 @@ def build_artifacts(
             "--manifest-path",
             str(gguf_manifest),
         ]
+        gguf_cmd = list(gguf_base_cmd)
         gguf_env: dict[str, str] | None = None
         if has_vulkan:
             gguf_cmd.extend(["--features", "vulkan"])
             if os.name == "nt":
                 gguf_env = {"CMAKE_BUILD_PARALLEL_LEVEL": "1"}
         try:
-            _run(gguf_cmd, cwd=root, env=gguf_env, runner=runner)
-            copied_gguf = _copy_if_exists(release_dir / "footnote_gguf.dll", out_dir)
-            if copied_gguf:
-                built.append(copied_gguf)
+            try:
+                _run(gguf_cmd, cwd=root, env=gguf_env, runner=runner)
+            except ReleaseError as err:
+                if not has_vulkan:
+                    raise
+                print(
+                    f"warning: vulkan gguf-runtime build failed ({err}); retrying CPU-only",
+                    file=sys.stderr,
+                )
+                _run(gguf_base_cmd, cwd=root, env=gguf_env, runner=runner)
+            gguf_src = root / "crates" / "gguf-runtime" / "target" / "release" / "footnote_gguf.dll"
+            if not gguf_src.is_file():
+                gguf_src = release_dir / "footnote_gguf.dll"
+            if gguf_src.is_file():
+                gguf_dst = out_dir / "footnote-gguf-runtime-x86_64-pc-windows-msvc.dll"
+                shutil.copy2(gguf_src, gguf_dst)
+                built.append(gguf_dst)
             for candidate in (release_dir / "build").rglob("ggml-vulkan.dll"):
                 vulkan_dll = _copy_if_exists(candidate, out_dir)
                 if vulkan_dll:

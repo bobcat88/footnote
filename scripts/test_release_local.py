@@ -209,6 +209,23 @@ class TestReleaseLocal(unittest.TestCase):
             )
             self.assertFalse((out_dir / "onnxruntime.dll").exists())
 
+    def test_collect_local_plugin_dlls_finds_footnote_gguf_dll(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            lad = Path(tmp) / "localappdata"
+            target_dir = Path(tmp) / "target"
+            out_dir = Path(tmp) / "out"
+
+            (lad / "footnote" / "plugins" / "gguf-runtime").mkdir(parents=True)
+            (lad / "footnote" / "plugins" / "gguf-runtime" / "footnote_gguf.dll").write_bytes(b"gguf2")
+            (target_dir / "release").mkdir(parents=True)
+
+            copied = release_local.collect_local_plugin_dlls(
+                out_dir, local_app_data=lad, target_dir=target_dir, dry_run=False
+            )
+            names = [p.name for p in copied]
+            self.assertIn("footnote-gguf-runtime-x86_64-pc-windows-msvc.dll", names)
+            self.assertTrue((out_dir / "footnote-gguf-runtime-x86_64-pc-windows-msvc.dll").is_file())
+
     def test_package_and_sign_includes_plugin_dlls(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             out_dir = Path(tmp) / "out"
