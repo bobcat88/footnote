@@ -393,131 +393,411 @@ fn associative_ppr_tie_breaking_is_deterministic() {
     }
 }
 
+fn result_ids(res: &serde_json::Value) -> Vec<i64> {
+    res["memories"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|m| m["id"].as_i64().unwrap())
+        .collect()
+}
+
+fn ppr_config(params: super::PprParams) -> super::ActivationConfig {
+    let mut cfg = super::ActivationConfig::DEFAULT;
+    cfg.spread = super::Spread::ForwardPush(params);
+    cfg
+}
+
+/// Seed (matches the query) with one anchor, one rare-tag and one session sibling, and 8 distractors.
+fn gateway_fixture(c: &mut rusqlite::Connection) -> Vec<i64> {
+    let mut items = vec![
+        serde_json::json!({"text": "Orchard primary gateway listens on port 8080.", "kind": "fact", "scope": "alpha",
+            "observed_at": "2026-11-20", "tags": ["gateway-cluster"], "code": ["src/gateway.rs"], "session": "sess-gateway-1"}),
+        serde_json::json!({"text": "TLS certificates rotate every ninety days via certbot.", "kind": "fact", "scope": "alpha",
+            "observed_at": "2026-11-20", "code": ["src/gateway.rs"]}),
+        serde_json::json!({"text": "Upstream timeouts default to five seconds.", "kind": "fact", "scope": "alpha",
+            "observed_at": "2026-11-20", "tags": ["gateway-cluster"]}),
+        serde_json::json!({"text": "Rate limiter bucket refills at ten tokens per second.", "kind": "fact", "scope": "alpha",
+            "observed_at": "2026-11-20", "session": "sess-gateway-1"}),
+    ];
+    for i in 0..8 {
+        items.push(serde_json::json!({"text": format!("Unrelated distractor record {i} about billing ledger."),
+            "kind": "fact", "scope": "alpha", "observed_at": "2026-11-20", "tags": ["billing"]}));
+    }
+    save_test(c, serde_json::Value::Array(items))
+}
+
+/// Both spreads for `seeds` over the `alpha` candidate pool, as recall would call them.
+fn spread_both(
+    c: &rusqlite::Connection,
+    seeds: &[(i64, f64)],
+    params: super::PprParams,
+) -> (
+    std::collections::HashMap<i64, f64>,
+    std::collections::HashMap<i64, f64>,
+    super::PushStats,
+) {
+    let pool = super::metadata::candidate_pool(c, Some("alpha"), &[]).unwrap();
+    let ids: Vec<i64> = seeds.iter().map(|s| s.0).collect();
+    let tags = super::tags_for_ids(c, &ids).unwrap();
+    let meta = super::metadata_for_ids(c, &ids).unwrap();
+    let seeds: Vec<super::SeedInfo> = seeds
+        .iter()
+        .map(|&(id, score)| super::SeedInfo { id, score })
+        .collect();
+    let one =
+        super::associative_neighbors(c, "alpha", &pool.ids, pool.memories, &seeds, &tags, &meta)
+            .unwrap();
+    let (push, stats) = super::forward_push_neighbors(
+        c,
+        "alpha",
+        &pool.ids,
+        pool.memories,
+        &seeds,
+        params,
+        &tags,
+        &meta,
+    )
+    .unwrap();
+    (one, push, stats)
+}
+
+#[test]
+fn ppr_default_is_one_hop_and_output_identical() {
+    assert_eq!(
+        super::ActivationConfig::DEFAULT.spread,
+        super::Spread::OneHop
+    );
+    let (_dir, mut c) = test_db();
+    gateway_fixture(&mut c);
+    let mut explicit = super::ActivationConfig::DEFAULT;
+    explicit.spread = super::Spread::OneHop;
+    let via_recall =
+        super::recall(&c, "orchard primary gateway", Some("alpha"), 10, &[], &[]).unwrap();
+    let (traced, stats) = super::recall_traced(
+        &c,
+        "orchard primary gateway",
+        Some("alpha"),
+        10,
+        &[],
+        &[],
+        explicit,
+    )
+    .unwrap();
+    assert_eq!(via_recall, traced);
+    assert_eq!(stats, None);
+}
+
+#[test]
+fn ppr_single_round_matches_one_hop() {
+    let (_dir, mut c) = test_db();
+    let ids = gateway_fixture(&mut c);
+    let params = super::PprParams {
+        max_rounds: 1,
+        epsilon: 1e-12,
+        ..super::PprParams::DEFAULT
+    };
+    let (one, push, stats) = spread_both(&c, &[(ids[0], 0.8)], params);
+    assert_eq!(stats.rounds, 1);
+    let mut one_keys: Vec<i64> = one.keys().copied().collect();
+    let mut push_keys: Vec<i64> = push.keys().copied().collect();
+    one_keys.sort_unstable();
+    push_keys.sort_unstable();
+    assert_eq!(one_keys, vec![ids[1], ids[2], ids[3]]);
+    assert_eq!(one_keys, push_keys);
+    for (id, v) in &one {
+        assert!((v - push[id]).abs() <= 1e-12, "{id}: {v} vs {}", push[id]);
+    }
+    let one_hop_ids = result_ids(
+        &super::recall(&c, "orchard primary gateway", Some("alpha"), 10, &[], &[]).unwrap(),
+    );
+    let push_ids = result_ids(
+        &super::recall_with_config(
+            &c,
+            "orchard primary gateway",
+            Some("alpha"),
+            10,
+            &[],
+            &[],
+            ppr_config(params),
+        )
+        .unwrap(),
+    );
+    assert_eq!(one_hop_ids, push_ids);
+}
+
+#[test]
+fn ppr_reaches_two_hop_neighbor_one_hop_misses() {
+    let (_dir, mut c) = test_db();
+    let mut items = vec![
+        serde_json::json!({"text": "Orchard primary gateway listens on port 8080.", "kind": "fact", "scope": "alpha",
+            "observed_at": "2026-11-20", "code": ["src/gateway.rs"]}),
+        serde_json::json!({"text": "TLS certificates rotate every ninety days.", "kind": "fact", "scope": "alpha",
+            "observed_at": "2026-11-20", "code": ["src/gateway.rs"], "tags": ["zeta-cluster"]}),
+        serde_json::json!({"text": "Certbot renewals run from the ops runner.", "kind": "fact", "scope": "alpha",
+            "observed_at": "2026-11-20", "tags": ["zeta-cluster"]}),
+    ];
+    for i in 0..8 {
+        items.push(serde_json::json!({"text": format!("Unrelated distractor record {i} about billing ledger."),
+            "kind": "fact", "scope": "alpha", "observed_at": "2026-11-20", "tags": ["billing"]}));
+    }
+    let ids = save_test(&mut c, serde_json::Value::Array(items));
+    let (seed, sibling, two_hop) = (ids[0], ids[1], ids[2]);
+    let one_hop = result_ids(
+        &super::recall(&c, "orchard primary gateway", Some("alpha"), 10, &[], &[]).unwrap(),
+    );
+    assert_eq!(one_hop, vec![seed, sibling]);
+    let push = result_ids(
+        &super::recall_with_config(
+            &c,
+            "orchard primary gateway",
+            Some("alpha"),
+            10,
+            &[],
+            &[],
+            ppr_config(super::PprParams::DEFAULT),
+        )
+        .unwrap(),
+    );
+    assert_eq!(push, vec![seed, sibling, two_hop]);
+}
+
+#[test]
+fn ppr_respects_push_node_and_round_budgets() {
+    let (_dir, mut c) = test_db();
+    let items: Vec<serde_json::Value> = (0..40)
+        .map(|i| {
+            serde_json::json!({"text": format!("Budget fixture memory {i} about orchard gateway."), "kind": "fact",
+                "scope": "alpha", "observed_at": "2026-11-20", "tags": [format!("topic-{}", i % 5)],
+                "code": [format!("src/mod_{}.rs", i % 4)], "session": format!("sess-{}", i % 8)})
+        })
+        .collect();
+    save_test(&mut c, serde_json::Value::Array(items));
+    let cases = [
+        super::PprParams {
+            max_nodes: 3,
+            max_pushes: 5,
+            max_rounds: 2,
+            epsilon: 0.0,
+            ..super::PprParams::DEFAULT
+        },
+        super::PprParams {
+            max_rounds: 1,
+            ..super::PprParams::DEFAULT
+        },
+        super::PprParams {
+            max_pushes: 1,
+            epsilon: 0.0,
+            ..super::PprParams::DEFAULT
+        },
+        super::PprParams::DEFAULT,
+    ];
+    for params in cases {
+        let (out, stats) = super::recall_traced(
+            &c,
+            "orchard gateway",
+            Some("alpha"),
+            10,
+            &[],
+            &[],
+            ppr_config(params),
+        )
+        .unwrap();
+        let stats = stats.unwrap();
+        assert!(stats.nodes_loaded >= 1, "{params:?}: {stats:?}");
+        assert!(
+            stats.nodes_loaded <= params.max_nodes,
+            "{params:?}: {stats:?}"
+        );
+        assert!(stats.pushes <= params.max_pushes, "{params:?}: {stats:?}");
+        assert!(stats.rounds <= params.max_rounds, "{params:?}: {stats:?}");
+        assert_eq!(result_ids(&out).len(), 10);
+    }
+}
+
+#[test]
+fn ppr_is_deterministic() {
+    let (_dir, mut c) = test_db();
+    let items: Vec<serde_json::Value> = (0..30)
+        .map(|i| {
+            serde_json::json!({"text": format!("Determinism memory {i} about orchard gateway."), "kind": "fact",
+                "scope": "alpha", "observed_at": "2026-11-20", "tags": [format!("topic-{}", i % 6)],
+                "code": [format!("src/mod_{}.rs", i % 4)], "session": format!("sess-{}", i % 7)})
+        })
+        .collect();
+    let ids = save_test(&mut c, serde_json::Value::Array(items));
+    let seeds = [(ids[0], 0.9), (ids[5], 0.7), (ids[11], 0.6), (ids[17], 0.4)];
+    let snapshot = || {
+        let (_, push, stats) = spread_both(&c, &seeds, super::PprParams::DEFAULT);
+        let mut bits: Vec<(i64, u64)> = push.iter().map(|(&id, v)| (id, v.to_bits())).collect();
+        bits.sort_unstable();
+        let ranked = result_ids(
+            &super::recall_with_config(
+                &c,
+                "orchard gateway",
+                Some("alpha"),
+                10,
+                &[],
+                &[],
+                ppr_config(super::PprParams::DEFAULT),
+            )
+            .unwrap(),
+        );
+        (bits, stats, ranked)
+    };
+    let first = snapshot();
+    assert!(!first.0.is_empty());
+    for _ in 0..7 {
+        assert_eq!(snapshot(), first);
+    }
+}
+
+#[test]
+fn ppr_never_crosses_scope_or_meta_tag() {
+    let (_dir, mut c) = test_db();
+    let mut items = vec![
+        // 0: seed, alpha.
+        serde_json::json!({"text": "Orchard primary gateway listens on port 8080.", "kind": "fact", "scope": "alpha",
+            "observed_at": "2026-11-20", "code": ["src/gateway.rs"], "tags": ["locked"]}),
+        // 1: other project, shares the anchor.
+        serde_json::json!({"text": "Beta service note about certificates.", "kind": "fact", "scope": "beta",
+            "observed_at": "2026-11-20", "code": ["src/gateway.rs"], "tags": ["beta-zone"]}),
+        // 2: alpha, reachable only through the beta memory.
+        serde_json::json!({"text": "Echo record kept for the runbook.", "kind": "fact", "scope": "alpha",
+            "observed_at": "2026-11-20", "tags": ["beta-zone"]}),
+        // 3: alpha, shares only a meta tag with the seed.
+        serde_json::json!({"text": "Delta record kept for the runbook.", "kind": "fact", "scope": "alpha",
+            "observed_at": "2026-11-20", "tags": ["locked"]}),
+        // 4: global, shares the anchor: allowed.
+        serde_json::json!({"text": "Shared global note on certificates.", "kind": "fact", "scope": "global",
+            "observed_at": "2026-11-20", "code": ["src/gateway.rs"]}),
+    ];
+    for i in 0..8 {
+        items.push(serde_json::json!({"text": format!("Unrelated distractor record {i} about billing ledger."),
+            "kind": "fact", "scope": "alpha", "observed_at": "2026-11-20", "tags": ["billing"]}));
+    }
+    let ids = save_test(&mut c, serde_json::Value::Array(items));
+    let generous = super::PprParams {
+        epsilon: 0.0,
+        max_rounds: 6,
+        ..super::PprParams::DEFAULT
+    };
+    for params in [super::PprParams::DEFAULT, generous] {
+        let got = result_ids(
+            &super::recall_with_config(
+                &c,
+                "orchard primary gateway",
+                Some("alpha"),
+                10,
+                &[],
+                &[],
+                ppr_config(params),
+            )
+            .unwrap(),
+        );
+        assert_eq!(got, vec![ids[0], ids[4]], "{params:?}");
+    }
+}
+
+#[test]
+fn ppr_seed_gets_no_self_mass() {
+    let (_dir, mut c) = test_db();
+    let ids = gateway_fixture(&mut c);
+    let params = super::PprParams {
+        epsilon: 0.0,
+        max_rounds: 4,
+        ..super::PprParams::DEFAULT
+    };
+    let (_, push, stats) = spread_both(&c, &[(ids[0], 1.0)], params);
+    // The siblings push mass back to the seed in round 2, which the seed then pushes on.
+    assert!(stats.rounds >= 2, "{stats:?}");
+    assert!(stats.pushes > 3, "{stats:?}");
+    assert!(!push.contains_key(&ids[0]), "{push:?}");
+    for id in &ids[1..4] {
+        assert!(push[id] > 0.0);
+    }
+}
+
+#[test]
+fn ppr_rejects_invalid_params() {
+    let (_dir, mut c) = test_db();
+    gateway_fixture(&mut c);
+    let d = super::PprParams::DEFAULT;
+    let bad = [
+        super::PprParams { teleport: 0.0, ..d },
+        super::PprParams { teleport: 1.0, ..d },
+        super::PprParams {
+            teleport: -0.1,
+            ..d
+        },
+        super::PprParams {
+            teleport: f64::NAN,
+            ..d
+        },
+        super::PprParams {
+            teleport: f64::INFINITY,
+            ..d
+        },
+        super::PprParams {
+            epsilon: -1e-9,
+            ..d
+        },
+        super::PprParams {
+            epsilon: f64::NAN,
+            ..d
+        },
+        super::PprParams {
+            epsilon: f64::INFINITY,
+            ..d
+        },
+        super::PprParams { max_rounds: 0, ..d },
+        super::PprParams { max_pushes: 0, ..d },
+        super::PprParams { max_nodes: 0, ..d },
+    ];
+    for params in bad {
+        let err = super::recall_with_config(
+            &c,
+            "orchard primary gateway",
+            Some("alpha"),
+            10,
+            &[],
+            &[],
+            ppr_config(params),
+        )
+        .unwrap_err();
+        assert!(
+            err.to_string().contains("invalid recall spread"),
+            "{params:?}: {err}"
+        );
+    }
+    let ok = super::PprParams { epsilon: 0.0, ..d };
+    assert!(
+        super::recall_with_config(
+            &c,
+            "orchard primary gateway",
+            Some("alpha"),
+            10,
+            &[],
+            &[],
+            ppr_config(ok),
+        )
+        .is_ok()
+    );
+}
+
 #[test]
 #[ignore = "ablation benchmark; run with --ignored --nocapture"]
 fn ablation_associative_ppr_eval() {
-    if std::env::var_os("FOOTNOTE_RUN_BENCHES").is_none() {
+    if std::env::var("FOOTNOTE_RUN_BENCHES").as_deref() != Ok("1") {
         eprintln!("skipping ablation_associative_ppr_eval (set FOOTNOTE_RUN_BENCHES=1 to run)");
         return;
     }
-    fn find_models() -> Vec<std::path::PathBuf> {
-        let Ok(local) = std::env::var("LOCALAPPDATA") else {
-            return vec![];
-        };
-        let base = std::path::PathBuf::from(local)
-            .join("Footnote")
-            .join("models");
-        let m1 = base.join("bekko-a8m");
-        let m2 = base.join("gte-small");
-        if m1.is_dir() && m2.is_dir() {
-            vec![m1, m2]
-        } else {
-            vec![]
-        }
-    }
 
-    fn build_and_embed(
-        items: &[serde_json::Value],
-        models: &[std::path::PathBuf],
-    ) -> (tempfile::TempDir, rusqlite::Connection, Vec<i64>) {
-        let (dir, mut c) = test_db();
-        let mut ids = Vec::with_capacity(items.len());
-        for chunk in items.chunks(50) {
-            ids.extend(save_test(&mut c, serde_json::Value::Array(chunk.to_vec())));
-        }
-        if !models.is_empty() {
-            footnote_search::semantic::rebuild(&mut c, models).unwrap();
-        }
-        (dir, c, ids)
-    }
-
-    let models = find_models();
+    let models = ppr_bench::find_models();
     eprintln!("Models found: {}", models.len());
 
     // 1. Synthetic multi-decision associative suite (4 clusters x 3 sibling decisions + 20 distractors)
-    let mut syn_items = vec![
-        // Cluster A (0, 1, 2): Code-map & context delivery (simulating 217/228/268)
-        serde_json::json!({
-            "text": "Code map architecture rule: keep module summaries under 120 tokens.",
-            "kind": "preference", "scope": "alpha", "observed_at": "2026-11-22",
-            "tags": ["context-pack", "locked"], "code": ["src/hook.rs"], "session": "sess-217"
-        }),
-        serde_json::json!({
-            "text": "Hook injection caps startup memories at three records and 810 bytes.",
-            "kind": "fact", "scope": "alpha", "observed_at": "2026-11-22",
-            "tags": ["context-pack"], "code": ["src/hook.rs"], "session": "sess-217"
-        }),
-        serde_json::json!({
-            "text": "Prompt recall skips duplicate IDs already delivered in the pack.",
-            "kind": "fact", "scope": "alpha", "observed_at": "2026-11-22",
-            "tags": ["context-pack"], "session": "sess-217"
-        }),
-        // Cluster B (3, 4, 5): SQLite hydration
-        serde_json::json!({
-            "text": "SQLite hydration must avoid per-hit sqlite_master schema checks.",
-            "kind": "fix", "scope": "alpha", "observed_at": "2026-11-23",
-            "tags": ["sqlite-hydration"], "code": ["crates/memory/src/lib.rs"], "session": "sess-42"
-        }),
-        serde_json::json!({
-            "text": "Chunk IN-clause queries at 200 IDs to stay well below variable limits.",
-            "kind": "fact", "scope": "alpha", "observed_at": "2026-11-23",
-            "tags": ["sqlite-hydration"], "code": ["crates/memory/src/lib.rs"]
-        }),
-        serde_json::json!({
-            "text": "Batch tag and origin lookups cut recall overhead below two milliseconds.",
-            "kind": "fact", "scope": "alpha", "observed_at": "2026-11-23",
-            "session": "sess-42"
-        }),
-        // Cluster C (6, 7, 8): GPU loader
-        serde_json::json!({
-            "text": "GPU embedding ships as a separate ggml-vulkan.dll loader asset.",
-            "kind": "fact", "scope": "alpha", "observed_at": "2026-11-24",
-            "tags": ["vulkan-loader"], "code": ["apps/launcher/src/main.rs"], "session": "sess-77"
-        }),
-        serde_json::json!({
-            "text": "Installer and default engine stay CPU-only with SHA-256 verification.",
-            "kind": "fact", "scope": "alpha", "observed_at": "2026-11-24",
-            "tags": ["vulkan-loader"], "session": "sess-77"
-        }),
-        serde_json::json!({
-            "text": "Launcher toggle restarts the background worker after download.",
-            "kind": "fact", "scope": "alpha", "observed_at": "2026-11-24",
-            "code": ["apps/launcher/src/main.rs"]
-        }),
-        // Cluster D (9, 10, 11): Personal store encryption
-        serde_json::json!({
-            "text": "Personal store keys live in Windows Credential Manager via DPAPI.",
-            "kind": "fact", "scope": "alpha", "observed_at": "2026-11-21",
-            "tags": ["personal-store"], "code": ["crates/memory/src/personal_store.rs"], "session": "sess-99"
-        }),
-        serde_json::json!({
-            "text": "Recovery phrase uses 24-word BIP39 entropy outside the database.",
-            "kind": "fact", "scope": "alpha", "observed_at": "2026-11-21",
-            "tags": ["personal-store"], "session": "sess-99"
-        }),
-        serde_json::json!({
-            "text": "Private memories wait for explicit user approval before indexing.",
-            "kind": "fact", "scope": "alpha", "observed_at": "2026-11-21",
-            "code": ["crates/memory/src/personal_store.rs"]
-        }),
-    ];
-    for i in 0..20 {
-        syn_items.push(serde_json::json!({
-            "text": format!("Distractor billing note {i}: invoice export runs at 03:00 UTC."),
-            "kind": "fact", "scope": "alpha", "observed_at": "2026-11-10",
-            "tags": ["billing"]
-        }));
-    }
-    let (_syn_dir, syn_c, syn_ids) = build_and_embed(&syn_items, &models);
-    let syn_queries: [(&str, [usize; 3]); 4] = [
-        ("code map architecture module summaries", [0, 1, 2]),
-        ("sqlite hydration sqlite_master schema checks", [3, 4, 5]),
-        ("gpu embedding ggml-vulkan loader asset", [6, 7, 8]),
-        (
-            "personal store windows credential manager dpapi",
-            [9, 10, 11],
-        ),
-    ];
+    let syn = ppr_bench::Synthetic::build(&models);
 
     struct HookSuite {
         _dir: tempfile::TempDir,
@@ -533,7 +813,7 @@ fn ablation_associative_ppr_eval() {
     let hook_suite = std::fs::read_to_string(&hook_path).ok().map(|raw| {
         let hook_json: serde_json::Value = serde_json::from_str(&raw).unwrap();
         let hook_mems = hook_json["memories"].as_array().unwrap().clone();
-        let (dir, conn, hook_ids) = build_and_embed(&hook_mems, &models);
+        let (dir, conn, hook_ids) = ppr_bench::build_and_embed(&hook_mems, &models);
         let mut label_to_id = std::collections::HashMap::new();
         for (m, &id) in hook_mems.iter().zip(hook_ids.iter()) {
             label_to_id.insert(m["label"].as_str().unwrap().to_string(), id);
@@ -556,46 +836,13 @@ fn ablation_associative_ppr_eval() {
     }
 
     // 3. Latency DB (210 memories)
-    let mut lat_items = Vec::new();
-    for i in 0..210 {
-        lat_items.push(serde_json::json!({
-            "text": format!("Latency benchmark memory {i} about orchard gateway config."),
-            "kind": if i % 2 == 0 { "fact" } else { "fix" },
-            "scope": "alpha",
-            "observed_at": "2026-11-20",
-            "tags": [format!("topic-{}", i % 15)],
-            "code": [format!("src/mod_{}.rs", i % 10)],
-            "session": format!("sess-{}", i % 30),
-        }));
-    }
-    let (_lat_dir, lat_c, _) = build_and_embed(&lat_items, &[]);
+    let (_lat_dir, lat_c, _) = ppr_bench::build_and_embed(&ppr_bench::latency_items(), &[]);
 
     for alpha in [0.0, 0.15, 0.25, 0.35] {
         let mut cfg = super::ActivationConfig::DEFAULT;
         cfg.alpha = alpha;
 
-        // Synthetic associative multi-decision eval (hybrid if models available, else lexical)
-        let (mut syn_all4, mut syn_rec4, mut syn_mrr4) = (0.0, 0.0, 0.0);
-        for (q, want_idx) in &syn_queries {
-            let res =
-                super::recall_with_config(&syn_c, q, Some("alpha"), 4, &models, &[], cfg).unwrap();
-            let got: Vec<i64> = res["memories"]
-                .as_array()
-                .unwrap()
-                .iter()
-                .map(|m| m["id"].as_i64().unwrap())
-                .collect();
-            let want: Vec<i64> = want_idx.iter().map(|&i| syn_ids[i]).collect();
-            let hits = want.iter().filter(|id| got.contains(id)).count();
-            if hits == 3 {
-                syn_all4 += 1.0;
-            }
-            syn_rec4 += (hits as f64) / 3.0;
-            if let Some(pos) = got.iter().position(|id| want.contains(id)) {
-                syn_mrr4 += 1.0 / ((pos + 1) as f64);
-            }
-        }
-        let nq = syn_queries.len() as f64;
+        let (syn_all4, syn_rec4, syn_mrr4) = syn.score(&models, cfg);
 
         // memory-hook-prompts eval
         let hook_summary = if let Some(suite) = &hook_suite {
@@ -645,49 +892,931 @@ fn ablation_associative_ppr_eval() {
             "hook skipped (dataset in footnote-lab)".to_string()
         };
 
-        // Latency benchmark (50 warmup + 200 timed)
-        for _ in 0..50 {
-            let _ = super::recall_with_config(
-                &lat_c,
-                "orchard gateway config",
-                Some("alpha"),
-                10,
-                &[],
-                &[],
-                cfg,
-            )
-            .unwrap();
-        }
-        let mut times_us = Vec::with_capacity(200);
-        for _ in 0..200 {
-            let t0 = std::time::Instant::now();
-            let _ = super::recall_with_config(
-                &lat_c,
-                "orchard gateway config",
-                Some("alpha"),
-                10,
-                &[],
-                &[],
-                cfg,
-            )
-            .unwrap();
-            times_us.push(t0.elapsed().as_secs_f64() * 1000.0);
-        }
-        times_us.sort_by(|a, b| a.total_cmp(b));
-        let p50 = times_us[times_us.len() / 2];
-        let p95 = times_us[(times_us.len() * 95) / 100];
-
+        let cost = ppr_bench::measure_cost(&lat_c, cfg);
         eprintln!(
             "alpha={:.2} | syn all@4={:.3} rec@4={:.3} MRR@4={:.4} | {} | lat p50={:.3}ms p95={:.3}ms",
-            alpha,
-            syn_all4 / nq,
-            syn_rec4 / nq,
-            syn_mrr4 / nq,
-            hook_summary,
-            p50,
-            p95
+            alpha, syn_all4, syn_rec4, syn_mrr4, hook_summary, cost.p50, cost.p95
         );
     }
+
+    // 4. Multi-hop Forward-Push arms on the fr_en dev split only (#381, rules in bench/DECISION.md).
+    let fr = ppr_bench::FrEn::load();
+    eprintln!(
+        "fr_en dataset sha256={} (pinned {})",
+        fr.sha256,
+        ppr_bench::DATASET_SHA256
+    );
+    assert_eq!(fr.sha256, ppr_bench::DATASET_SHA256);
+    let dev: Vec<&ppr_bench::Query> = fr.dev_queries();
+    assert_eq!(dev.len(), 46);
+    assert_eq!(dev.iter().filter(|q| !q.abstain).count(), 37);
+    let arms = ppr_bench::arms();
+
+    let mut hybrid_dev: Vec<(Option<f64>, f64)> = Vec::new();
+    for (mode, mode_models) in ppr_bench::modes(&models) {
+        let corpus = ppr_bench::Corpus::build(&fr, &mode_models);
+        for &teleport in &arms {
+            let cfg = ppr_bench::arm_config(teleport);
+            let run = corpus.run(&dev, &mode_models, cfg);
+            let summary = ppr_bench::summarize(&fr, &dev, &run.rankings);
+            eprintln!(
+                "dev {mode:7} {:12} | {} | leaks scope={} superseded={} | max nodes={} edges={}",
+                ppr_bench::arm_label(teleport),
+                summary.line(),
+                summary.scope_leaks,
+                summary.superseded_leaks,
+                run.max_nodes,
+                run.max_edges,
+            );
+            for (cat, m) in &summary.by_category {
+                eprintln!("    {cat:26} {}", m.line());
+            }
+            if mode == "hybrid" {
+                hybrid_dev.push((teleport, summary.overall.ndcg10));
+            }
+        }
+    }
+    if hybrid_dev.is_empty() {
+        eprintln!("dev freeze: hybrid not run (models missing); the default stays OneHop");
+    } else {
+        let frozen = ppr_bench::freeze(&hybrid_dev);
+        eprintln!("dev freeze (pre-registered rule): teleport={frozen:.2}");
+    }
+
+    for &teleport in &arms {
+        let cfg = ppr_bench::arm_config(teleport);
+        let (all4, rec4, mrr4) = syn.score(&models, cfg);
+        eprintln!(
+            "synthetic {:12} | all@4={all4:.3} rec@4={rec4:.3} MRR@4={mrr4:.4}",
+            ppr_bench::arm_label(teleport)
+        );
+    }
+    ppr_bench::report_costs(&lat_c, &arms);
+}
+
+/// Shared harness for the #381 multi-hop recall benchmarks (`ablation_associative_ppr_eval`, `heldout_associative_ppr_once`).
+mod ppr_bench {
+    use crate::{ActivationConfig, PprParams, Spread};
+    use serde_json::{Value, json};
+    use std::collections::{BTreeMap, HashMap, HashSet};
+    use std::path::PathBuf;
+
+    pub(super) const DATASET_SHA256: &str =
+        "e6a67f4948d3d91db0043f59f534bf0526e7783fb4b50c30b295a91cb27cc743";
+    /// Dev ids, verbatim from `bench/DECISION.md` (#381).
+    pub(super) const DEV_IDS: [&str; 46] = [
+        "q-001", "q-004", "q-005", "q-012", "q-015", "q-021", "q-022", "q-029", "q-030", "q-032",
+        "q-034", "q-040", "q-041", "q-047", "q-048", "q-050", "q-053", "q-057", "q-058", "q-060",
+        "q-062", "q-072", "q-073", "q-078", "q-081", "q-083", "q-084", "q-090", "q-098", "q-099",
+        "q-100", "q-102", "q-105", "q-106", "q-111", "q-112", "q-120", "q-121", "q-122", "q-124",
+        "q-126", "q-128", "q-131", "q-142", "q-143", "q-148",
+    ];
+    pub(super) const TELEPORTS: [f64; 3] = [0.25, 0.50, 0.75];
+
+    pub(super) fn find_models() -> Vec<PathBuf> {
+        let mut roots =
+            vec![PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../artifacts/models")];
+        if let Ok(local) = std::env::var("LOCALAPPDATA") {
+            roots.push(PathBuf::from(local).join("Footnote").join("models"));
+        }
+        if let Some(home) = std::env::var_os("HOME").or_else(|| std::env::var_os("USERPROFILE")) {
+            roots.push(PathBuf::from(home).join(".local/share/footnote/models"));
+        }
+        for base in roots {
+            let m1 = base.join("bekko-a8m");
+            let m2 = base.join("gte-small");
+            if m1.join("manifest.json").is_file() && m2.join("manifest.json").is_file() {
+                return vec![m1, m2];
+            }
+        }
+        vec![]
+    }
+
+    pub(super) fn build_and_embed(
+        items: &[Value],
+        models: &[PathBuf],
+    ) -> (tempfile::TempDir, rusqlite::Connection, Vec<i64>) {
+        let (dir, mut c) = super::test_db();
+        let mut ids = Vec::with_capacity(items.len());
+        for chunk in items.chunks(50) {
+            ids.extend(super::save_test(&mut c, Value::Array(chunk.to_vec())));
+        }
+        if !models.is_empty() {
+            footnote_search::semantic::rebuild(&mut c, models).unwrap();
+        }
+        (dir, c, ids)
+    }
+
+    /// `None` is the one-hop baseline, `Some(t)` Forward-Push with teleport `t`.
+    pub(super) fn arms() -> Vec<Option<f64>> {
+        std::iter::once(None)
+            .chain(TELEPORTS.iter().copied().map(Some))
+            .collect()
+    }
+
+    pub(super) fn arm_config(teleport: Option<f64>) -> ActivationConfig {
+        let mut cfg = ActivationConfig::DEFAULT;
+        cfg.alpha = 0.35;
+        cfg.spread = match teleport {
+            None => Spread::OneHop,
+            Some(teleport) => Spread::ForwardPush(PprParams {
+                teleport,
+                ..PprParams::DEFAULT
+            }),
+        };
+        cfg
+    }
+
+    pub(super) fn arm_label(teleport: Option<f64>) -> String {
+        teleport.map_or_else(|| "one-hop".to_string(), |t| format!("push t={t:.2}"))
+    }
+
+    /// `(mode, models)`: lexical always, hybrid when the shipped pair is installed.
+    pub(super) fn modes(models: &[PathBuf]) -> Vec<(&'static str, Vec<PathBuf>)> {
+        let mut out = vec![("lexical", Vec::new())];
+        if !models.is_empty() {
+            out.push(("hybrid", models.to_vec()));
+        }
+        out
+    }
+
+    /// The pre-registered dev rule: best nDCG@10, ties within 0.005 go to the larger teleport, and 0.50 when no
+    /// candidate beats one-hop by at least +0.005.
+    pub(super) fn freeze(dev: &[(Option<f64>, f64)]) -> f64 {
+        let base = dev
+            .iter()
+            .find(|(t, _)| t.is_none())
+            .map_or(0.0, |(_, n)| *n);
+        let cands: Vec<(f64, f64)> = dev.iter().filter_map(|(t, n)| t.map(|t| (t, *n))).collect();
+        let best = cands.iter().map(|c| c.1).fold(f64::NEG_INFINITY, f64::max);
+        if best < base + 0.005 {
+            return 0.50;
+        }
+        cands
+            .iter()
+            .filter(|c| c.1 >= best - 0.005)
+            .map(|c| c.0)
+            .fold(f64::NEG_INFINITY, f64::max)
+    }
+
+    // ---- synthetic 4-cluster suite (MEM-25 guard) ----
+
+    pub(super) struct Synthetic {
+        _dir: tempfile::TempDir,
+        conn: rusqlite::Connection,
+        ids: Vec<i64>,
+    }
+
+    const SYN_QUERIES: [(&str, [usize; 3]); 4] = [
+        ("code map architecture module summaries", [0, 1, 2]),
+        ("sqlite hydration sqlite_master schema checks", [3, 4, 5]),
+        ("gpu embedding ggml-vulkan loader asset", [6, 7, 8]),
+        (
+            "personal store windows credential manager dpapi",
+            [9, 10, 11],
+        ),
+    ];
+
+    impl Synthetic {
+        pub(super) fn build(models: &[PathBuf]) -> Self {
+            let mut items = vec![
+                // Cluster A (0, 1, 2): Code-map & context delivery (simulating 217/228/268)
+                json!({
+                    "text": "Code map architecture rule: keep module summaries under 120 tokens.",
+                    "kind": "preference", "scope": "alpha", "observed_at": "2026-11-22",
+                    "tags": ["context-pack", "locked"], "code": ["src/hook.rs"], "session": "sess-217"
+                }),
+                json!({
+                    "text": "Hook injection caps startup memories at three records and 810 bytes.",
+                    "kind": "fact", "scope": "alpha", "observed_at": "2026-11-22",
+                    "tags": ["context-pack"], "code": ["src/hook.rs"], "session": "sess-217"
+                }),
+                json!({
+                    "text": "Prompt recall skips duplicate IDs already delivered in the pack.",
+                    "kind": "fact", "scope": "alpha", "observed_at": "2026-11-22",
+                    "tags": ["context-pack"], "session": "sess-217"
+                }),
+                // Cluster B (3, 4, 5): SQLite hydration
+                json!({
+                    "text": "SQLite hydration must avoid per-hit sqlite_master schema checks.",
+                    "kind": "fix", "scope": "alpha", "observed_at": "2026-11-23",
+                    "tags": ["sqlite-hydration"], "code": ["crates/memory/src/lib.rs"], "session": "sess-42"
+                }),
+                json!({
+                    "text": "Chunk IN-clause queries at 200 IDs to stay well below variable limits.",
+                    "kind": "fact", "scope": "alpha", "observed_at": "2026-11-23",
+                    "tags": ["sqlite-hydration"], "code": ["crates/memory/src/lib.rs"]
+                }),
+                json!({
+                    "text": "Batch tag and origin lookups cut recall overhead below two milliseconds.",
+                    "kind": "fact", "scope": "alpha", "observed_at": "2026-11-23",
+                    "session": "sess-42"
+                }),
+                // Cluster C (6, 7, 8): GPU loader
+                json!({
+                    "text": "GPU embedding ships as a separate ggml-vulkan.dll loader asset.",
+                    "kind": "fact", "scope": "alpha", "observed_at": "2026-11-24",
+                    "tags": ["vulkan-loader"], "code": ["apps/launcher/src/main.rs"], "session": "sess-77"
+                }),
+                json!({
+                    "text": "Installer and default engine stay CPU-only with SHA-256 verification.",
+                    "kind": "fact", "scope": "alpha", "observed_at": "2026-11-24",
+                    "tags": ["vulkan-loader"], "session": "sess-77"
+                }),
+                json!({
+                    "text": "Launcher toggle restarts the background worker after download.",
+                    "kind": "fact", "scope": "alpha", "observed_at": "2026-11-24",
+                    "code": ["apps/launcher/src/main.rs"]
+                }),
+                // Cluster D (9, 10, 11): Personal store encryption
+                json!({
+                    "text": "Personal store keys live in Windows Credential Manager via DPAPI.",
+                    "kind": "fact", "scope": "alpha", "observed_at": "2026-11-21",
+                    "tags": ["personal-store"], "code": ["crates/memory/src/personal_store.rs"], "session": "sess-99"
+                }),
+                json!({
+                    "text": "Recovery phrase uses 24-word BIP39 entropy outside the database.",
+                    "kind": "fact", "scope": "alpha", "observed_at": "2026-11-21",
+                    "tags": ["personal-store"], "session": "sess-99"
+                }),
+                json!({
+                    "text": "Private memories wait for explicit user approval before indexing.",
+                    "kind": "fact", "scope": "alpha", "observed_at": "2026-11-21",
+                    "code": ["crates/memory/src/personal_store.rs"]
+                }),
+            ];
+            for i in 0..20 {
+                items.push(json!({
+                    "text": format!("Distractor billing note {i}: invoice export runs at 03:00 UTC."),
+                    "kind": "fact", "scope": "alpha", "observed_at": "2026-11-10",
+                    "tags": ["billing"]
+                }));
+            }
+            let (dir, conn, ids) = build_and_embed(&items, models);
+            Self {
+                _dir: dir,
+                conn,
+                ids,
+            }
+        }
+
+        /// `(all@4, recall@4, MRR@4)` over the four cluster queries.
+        pub(super) fn score(&self, models: &[PathBuf], cfg: ActivationConfig) -> (f64, f64, f64) {
+            let (mut all4, mut rec4, mut mrr4) = (0.0, 0.0, 0.0);
+            for (q, want_idx) in &SYN_QUERIES {
+                let res =
+                    crate::recall_with_config(&self.conn, q, Some("alpha"), 4, models, &[], cfg)
+                        .unwrap();
+                let got = super::result_ids(&res);
+                let want: Vec<i64> = want_idx.iter().map(|&i| self.ids[i]).collect();
+                let hits = want.iter().filter(|id| got.contains(id)).count();
+                if hits == 3 {
+                    all4 += 1.0;
+                }
+                rec4 += (hits as f64) / 3.0;
+                if let Some(pos) = got.iter().position(|id| want.contains(id)) {
+                    mrr4 += 1.0 / ((pos + 1) as f64);
+                }
+            }
+            let nq = SYN_QUERIES.len() as f64;
+            (all4 / nq, rec4 / nq, mrr4 / nq)
+        }
+    }
+
+    // ---- cost on the 210-memory latency database ----
+
+    pub(super) fn latency_items() -> Vec<Value> {
+        (0..210)
+            .map(|i| {
+                json!({
+                    "text": format!("Latency benchmark memory {i} about orchard gateway config."),
+                    "kind": if i % 2 == 0 { "fact" } else { "fix" },
+                    "scope": "alpha",
+                    "observed_at": "2026-11-20",
+                    "tags": [format!("topic-{}", i % 15)],
+                    "code": [format!("src/mod_{}.rs", i % 10)],
+                    "session": format!("sess-{}", i % 30),
+                })
+            })
+            .collect()
+    }
+
+    pub(super) struct Cost {
+        pub(super) p50: f64,
+        pub(super) p95: f64,
+        pub(super) allocs_median: u64,
+        pub(super) max_nodes: u32,
+        pub(super) max_edges: u32,
+        pub(super) node_budget_held: bool,
+    }
+
+    /// 50 warm-up and 200 timed lexical recalls; allocations counted on the same calls.
+    pub(super) fn measure_cost(c: &rusqlite::Connection, cfg: ActivationConfig) -> Cost {
+        let call = || {
+            crate::recall_traced(
+                c,
+                "orchard gateway config",
+                Some("alpha"),
+                10,
+                &[],
+                &[],
+                cfg,
+            )
+            .unwrap()
+        };
+        for _ in 0..50 {
+            std::hint::black_box(call());
+        }
+        let budget = match cfg.spread {
+            Spread::ForwardPush(p) => p.max_nodes,
+            Spread::OneHop => u32::MAX,
+        };
+        let mut times = Vec::with_capacity(200);
+        let mut allocs = Vec::with_capacity(200);
+        let (mut max_nodes, mut max_edges, mut held) = (0, 0, true);
+        for _ in 0..200 {
+            let t0 = std::time::Instant::now();
+            let ((out, stats), n) = crate::test_alloc::count_allocs(call);
+            times.push(t0.elapsed().as_secs_f64() * 1000.0);
+            std::hint::black_box(out);
+            allocs.push(n);
+            if let Some(s) = stats {
+                max_nodes = max_nodes.max(s.nodes_loaded);
+                max_edges = max_edges.max(s.edges_loaded);
+                held &= s.nodes_loaded <= budget;
+            }
+        }
+        times.sort_by(|a, b| a.total_cmp(b));
+        allocs.sort_unstable();
+        Cost {
+            p50: times[times.len() / 2],
+            p95: times[(times.len() * 95) / 100],
+            allocs_median: allocs[allocs.len() / 2],
+            max_nodes,
+            max_edges,
+            node_budget_held: held,
+        }
+    }
+
+    /// Two interleaved passes per arm; the first pass is judged, the second gives run-to-run noise on p50.
+    /// Returns, per arm, `(first, second)`.
+    pub(super) fn report_costs(
+        c: &rusqlite::Connection,
+        arms: &[Option<f64>],
+    ) -> Vec<(Option<f64>, Cost, Cost)> {
+        let first: Vec<Cost> = arms
+            .iter()
+            .map(|&t| measure_cost(c, arm_config(t)))
+            .collect();
+        let second: Vec<Cost> = arms
+            .iter()
+            .map(|&t| measure_cost(c, arm_config(t)))
+            .collect();
+        let mut out = Vec::new();
+        for ((&t, a), b) in arms.iter().zip(first).zip(second) {
+            let noise = (a.p50 - b.p50).abs() / a.p50.min(b.p50);
+            eprintln!(
+                "cost {:12} | p50={:.3}ms p95={:.3}ms (re-run p50={:.3}ms p95={:.3}ms, noise {:.1}%) | allocs median={} | max nodes={} edges={} | nodes<=max_nodes: {}",
+                arm_label(t),
+                a.p50,
+                a.p95,
+                b.p50,
+                b.p95,
+                noise * 100.0,
+                a.allocs_median,
+                a.max_nodes.max(b.max_nodes),
+                a.max_edges.max(b.max_edges),
+                a.node_budget_held && b.node_budget_held,
+            );
+            out.push((t, a, b));
+        }
+        out
+    }
+
+    // ---- fr_en_memory_eval_v1 ----
+
+    pub(super) struct Query {
+        pub(super) id: String,
+        query: String,
+        project: String,
+        pub(super) category: String,
+        pub(super) abstain: bool,
+        relevant: BTreeMap<String, f64>,
+    }
+
+    pub(super) struct FrEn {
+        pub(super) sha256: String,
+        memories: Vec<Value>,
+        pub(super) queries: Vec<Query>,
+        scope: HashMap<String, String>,
+        superseded: HashSet<String>,
+    }
+
+    impl FrEn {
+        pub(super) fn load() -> Self {
+            let path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+                .join("../../bench/datasets/fr_en_memory_eval_v1.json");
+            let raw = std::fs::read(&path).unwrap();
+            let sha256 = footnote_core::hash(&raw);
+            let data: Value = serde_json::from_slice(&raw).unwrap();
+            let default_project = data["default_project"].as_str().unwrap().to_string();
+            let memories = data["memories"].as_array().unwrap().clone();
+            let scope = memories
+                .iter()
+                .map(|m| {
+                    (
+                        m["id"].as_str().unwrap().to_string(),
+                        m["scope"].as_str().unwrap().to_string(),
+                    )
+                })
+                .collect();
+            let superseded = memories
+                .iter()
+                .filter_map(|m| m["supersedes_id"].as_str().map(str::to_string))
+                .collect();
+            let queries = data["queries"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|q| Query {
+                    id: q["id"].as_str().unwrap().to_string(),
+                    query: q["query"].as_str().unwrap().to_string(),
+                    project: q["project"]
+                        .as_str()
+                        .unwrap_or(&default_project)
+                        .to_string(),
+                    category: q["category"].as_str().unwrap().to_string(),
+                    abstain: q["expect_abstain"].as_bool().unwrap(),
+                    relevant: q["relevant"]
+                        .as_object()
+                        .map(|o| {
+                            o.iter()
+                                .map(|(k, v)| (k.clone(), v.as_f64().unwrap()))
+                                .collect()
+                        })
+                        .unwrap_or_default(),
+                })
+                .collect();
+            Self {
+                sha256,
+                memories,
+                queries,
+                scope,
+                superseded,
+            }
+        }
+
+        pub(super) fn dev_queries(&self) -> Vec<&Query> {
+            self.queries
+                .iter()
+                .filter(|q| DEV_IDS.contains(&q.id.as_str()))
+                .collect()
+        }
+
+        pub(super) fn heldout_queries(&self) -> Vec<&Query> {
+            self.queries
+                .iter()
+                .filter(|q| !DEV_IDS.contains(&q.id.as_str()))
+                .collect()
+        }
+    }
+
+    pub(super) struct Corpus {
+        _dir: tempfile::TempDir,
+        conn: rusqlite::Connection,
+        chunk_to_mem: HashMap<i64, String>,
+    }
+
+    pub(super) struct Run {
+        pub(super) rankings: BTreeMap<String, Vec<String>>,
+        pub(super) max_nodes: u32,
+        pub(super) max_edges: u32,
+        pub(super) node_budget_held: bool,
+    }
+
+    impl Run {
+        pub(super) fn digest(&self) -> String {
+            footnote_core::hash(serde_json::to_string(&self.rankings).unwrap().as_bytes())
+        }
+    }
+
+    impl Corpus {
+        /// Ingest base memories first, then the superseding ones pointing at them (as `scripts/eval_fr_en_memory.py` does).
+        pub(super) fn build(fr: &FrEn, models: &[PathBuf]) -> Self {
+            let (dir, mut conn) = super::test_db();
+            let mut mem_to_chunk: HashMap<String, i64> = HashMap::new();
+            let mut chunk_to_mem: HashMap<i64, String> = HashMap::new();
+            for superseding in [false, true] {
+                let batch: Vec<&Value> = fr
+                    .memories
+                    .iter()
+                    .filter(|m| m["supersedes_id"].is_string() == superseding)
+                    .collect();
+                for chunk in batch.chunks(50) {
+                    let payload: Vec<Value> = chunk
+                        .iter()
+                        .map(|m| {
+                            let mut obj = json!({
+                                "text": m["text"], "kind": m["kind"], "scope": m["scope"],
+                                "observed_at": m["observed_at"],
+                            });
+                            for key in ["tags", "code"] {
+                                if m[key].as_array().is_some_and(|a| !a.is_empty()) {
+                                    obj[key] = m[key].clone();
+                                }
+                            }
+                            if m["session"].is_string() {
+                                obj["session"] = m["session"].clone();
+                            }
+                            if let Some(old) = m["supersedes_id"].as_str() {
+                                obj["supersedes"] = json!(mem_to_chunk[old]);
+                            }
+                            obj
+                        })
+                        .collect();
+                    let ids = super::save_test(&mut conn, Value::Array(payload));
+                    assert_eq!(ids.len(), chunk.len());
+                    for (m, id) in chunk.iter().zip(ids) {
+                        let mid = m["id"].as_str().unwrap().to_string();
+                        mem_to_chunk.insert(mid.clone(), id);
+                        chunk_to_mem.insert(id, mid);
+                    }
+                }
+            }
+            if !models.is_empty() {
+                footnote_search::semantic::rebuild(&mut conn, models).unwrap();
+            }
+            Self {
+                _dir: dir,
+                conn,
+                chunk_to_mem,
+            }
+        }
+
+        pub(super) fn run(
+            &self,
+            queries: &[&Query],
+            models: &[PathBuf],
+            cfg: ActivationConfig,
+        ) -> Run {
+            let budget = match cfg.spread {
+                Spread::ForwardPush(p) => p.max_nodes,
+                Spread::OneHop => u32::MAX,
+            };
+            let mut run = Run {
+                rankings: BTreeMap::new(),
+                max_nodes: 0,
+                max_edges: 0,
+                node_budget_held: true,
+            };
+            for q in queries {
+                let (res, stats) = crate::recall_traced(
+                    &self.conn,
+                    &q.query,
+                    Some(&q.project),
+                    10,
+                    models,
+                    &[],
+                    cfg,
+                )
+                .unwrap();
+                let ranking = super::result_ids(&res)
+                    .into_iter()
+                    .map(|id| self.chunk_to_mem[&id].clone())
+                    .collect();
+                if let Some(s) = stats {
+                    run.max_nodes = run.max_nodes.max(s.nodes_loaded);
+                    run.max_edges = run.max_edges.max(s.edges_loaded);
+                    run.node_budget_held &= s.nodes_loaded <= budget;
+                }
+                run.rankings.insert(q.id.clone(), ranking);
+            }
+            run
+        }
+    }
+
+    /// Per-query answerable metrics, formulas of `scripts/eval_fr_en_memory.py`.
+    #[derive(Clone, Copy, Default)]
+    pub(super) struct Metrics {
+        pub(super) ndcg10: f64,
+        pub(super) recall5: f64,
+        pub(super) all5: f64,
+        pub(super) mrr10: f64,
+    }
+
+    impl Metrics {
+        pub(super) fn of(ranking: &[String], rel: &BTreeMap<String, f64>) -> Self {
+            let dcg = |gains: &[f64]| -> f64 {
+                gains
+                    .iter()
+                    .enumerate()
+                    .map(|(i, g)| g / ((i + 2) as f64).log2())
+                    .sum()
+            };
+            let gains: Vec<f64> = ranking
+                .iter()
+                .take(10)
+                .map(|d| rel.get(d).copied().unwrap_or(0.0))
+                .collect();
+            let mut ideal: Vec<f64> = rel.values().copied().collect();
+            ideal.sort_by(|a, b| b.total_cmp(a));
+            ideal.truncate(10);
+            let top5: HashSet<&String> = ranking.iter().take(5).collect();
+            let hit5 = rel.keys().filter(|d| top5.contains(d)).count();
+            let mrr10 = ranking
+                .iter()
+                .take(10)
+                .position(|d| rel.contains_key(d))
+                .map_or(0.0, |p| 1.0 / ((p + 1) as f64));
+            Self {
+                ndcg10: dcg(&gains) / dcg(&ideal),
+                recall5: hit5 as f64 / rel.len() as f64,
+                all5: if hit5 == rel.len() { 1.0 } else { 0.0 },
+                mrr10,
+            }
+        }
+
+        fn mean(items: &[Self]) -> Self {
+            let n = items.len().max(1) as f64;
+            let mut m = Self::default();
+            for x in items {
+                m.ndcg10 += x.ndcg10 / n;
+                m.recall5 += x.recall5 / n;
+                m.all5 += x.all5 / n;
+                m.mrr10 += x.mrr10 / n;
+            }
+            m
+        }
+
+        pub(super) fn line(&self) -> String {
+            format!(
+                "nDCG@10={:.4} R@5={:.4} all@5={:.4} MRR@10={:.4}",
+                self.ndcg10, self.recall5, self.all5, self.mrr10
+            )
+        }
+    }
+
+    pub(super) struct Summary {
+        pub(super) n_answerable: usize,
+        pub(super) overall: Metrics,
+        pub(super) by_category: BTreeMap<String, Metrics>,
+        pub(super) per_query: BTreeMap<String, Metrics>,
+        pub(super) scope_leaks: usize,
+        pub(super) superseded_leaks: usize,
+    }
+
+    impl Summary {
+        pub(super) fn line(&self) -> String {
+            format!("n={} {}", self.n_answerable, self.overall.line())
+        }
+    }
+
+    pub(super) fn summarize(
+        fr: &FrEn,
+        queries: &[&Query],
+        rankings: &BTreeMap<String, Vec<String>>,
+    ) -> Summary {
+        let mut per_query = BTreeMap::new();
+        let mut by_cat: BTreeMap<String, Vec<Metrics>> = BTreeMap::new();
+        let (mut scope_leaks, mut superseded_leaks) = (0, 0);
+        for q in queries {
+            let ranking = &rankings[&q.id];
+            if ranking
+                .iter()
+                .any(|m| fr.scope[m] != "global" && fr.scope[m] != q.project)
+            {
+                scope_leaks += 1;
+            }
+            if ranking.iter().any(|m| fr.superseded.contains(m)) {
+                superseded_leaks += 1;
+            }
+            if q.abstain {
+                continue;
+            }
+            let m = Metrics::of(ranking, &q.relevant);
+            per_query.insert(q.id.clone(), m);
+            by_cat.entry(q.category.clone()).or_default().push(m);
+        }
+        let all: Vec<Metrics> = per_query.values().copied().collect();
+        Summary {
+            n_answerable: all.len(),
+            overall: Metrics::mean(&all),
+            by_category: by_cat
+                .into_iter()
+                .map(|(k, v)| (k, Metrics::mean(&v)))
+                .collect(),
+            per_query,
+            scope_leaks,
+            superseded_leaks,
+        }
+    }
+
+    fn splitmix64(state: &mut u64) -> u64 {
+        *state = state.wrapping_add(0x9E37_79B9_7F4A_7C15);
+        let mut z = *state;
+        z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+        z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+        z ^ (z >> 31)
+    }
+
+    /// Percentile 95% interval of the mean paired difference over `resamples` query resamples (SplitMix64, `seed`).
+    pub(super) fn bootstrap_ci(diffs: &[f64], seed: u64, resamples: usize) -> (f64, f64) {
+        let n = diffs.len();
+        let mut state = seed;
+        let mut means: Vec<f64> = (0..resamples)
+            .map(|_| {
+                (0..n)
+                    .map(|_| diffs[(splitmix64(&mut state) % n as u64) as usize])
+                    .sum::<f64>()
+                    / n as f64
+            })
+            .collect();
+        means.sort_by(|a, b| a.total_cmp(b));
+        let lo = means[resamples * 25 / 1000];
+        let hi = means[resamples * 975 / 1000 - 1];
+        (lo, hi)
+    }
+}
+
+#[test]
+#[ignore = "held-out benchmark, run once with the frozen arm: FOOTNOTE_RUN_BENCHES=1 FOOTNOTE_PPR_ARM=<teleport>"]
+fn heldout_associative_ppr_once() {
+    if std::env::var("FOOTNOTE_RUN_BENCHES").as_deref() != Ok("1") {
+        eprintln!("skipping heldout_associative_ppr_once (set FOOTNOTE_RUN_BENCHES=1 to run)");
+        return;
+    }
+    let raw = std::env::var("FOOTNOTE_PPR_ARM")
+        .expect("set FOOTNOTE_PPR_ARM to the teleport frozen on dev (0.25, 0.50 or 0.75)");
+    let frozen: f64 = raw.parse().expect("FOOTNOTE_PPR_ARM must be a number");
+    assert!(
+        ppr_bench::TELEPORTS.contains(&frozen),
+        "FOOTNOTE_PPR_ARM must be one of the pre-registered teleports {:?}, got {frozen}",
+        ppr_bench::TELEPORTS
+    );
+    let fr = ppr_bench::FrEn::load();
+    eprintln!(
+        "fr_en dataset sha256={} (pinned {})",
+        fr.sha256,
+        ppr_bench::DATASET_SHA256
+    );
+    assert_eq!(fr.sha256, ppr_bench::DATASET_SHA256);
+    let heldout = fr.heldout_queries();
+    assert_eq!(heldout.len(), 104);
+    assert_eq!(heldout.iter().filter(|q| !q.abstain).count(), 83);
+    let all: Vec<&ppr_bench::Query> = fr.queries.iter().collect();
+    let models = ppr_bench::find_models();
+    eprintln!(
+        "frozen arm: push teleport={frozen:.2} vs one-hop (alpha 0.35); models found: {}",
+        models.len()
+    );
+    let base_cfg = ppr_bench::arm_config(None);
+    let arm_cfg = ppr_bench::arm_config(Some(frozen));
+
+    let mut verdict: Vec<(String, bool)> = Vec::new();
+    for (mode, mode_models) in ppr_bench::modes(&models) {
+        let corpus = ppr_bench::Corpus::build(&fr, &mode_models);
+        let base1 = corpus.run(&all, &mode_models, base_cfg);
+        let arm1 = corpus.run(&all, &mode_models, arm_cfg);
+        let base2 = corpus.run(&all, &mode_models, base_cfg);
+        let arm2 = corpus.run(&all, &mode_models, arm_cfg);
+        let deterministic = base1.digest() == base2.digest() && arm1.digest() == arm2.digest();
+        eprintln!(
+            "{mode}: rankings digest one-hop {} / {} | push {} / {} | deterministic={deterministic}",
+            base1.digest(),
+            base2.digest(),
+            arm1.digest(),
+            arm2.digest()
+        );
+        let all_base = ppr_bench::summarize(&fr, &all, &base1.rankings);
+        let all_arm = ppr_bench::summarize(&fr, &all, &arm1.rankings);
+        let leaks = all_base.scope_leaks
+            + all_base.superseded_leaks
+            + all_arm.scope_leaks
+            + all_arm.superseded_leaks;
+        eprintln!(
+            "{mode}: leaks over 150 queries one-hop scope={} superseded={} | push scope={} superseded={} | push max nodes={} edges={} nodes<=max_nodes: {}",
+            all_base.scope_leaks,
+            all_base.superseded_leaks,
+            all_arm.scope_leaks,
+            all_arm.superseded_leaks,
+            arm1.max_nodes.max(arm2.max_nodes),
+            arm1.max_edges.max(arm2.max_edges),
+            arm1.node_budget_held && arm2.node_budget_held,
+        );
+        let sb = ppr_bench::summarize(&fr, &heldout, &base1.rankings);
+        let sa = ppr_bench::summarize(&fr, &heldout, &arm1.rankings);
+        let diffs: Vec<f64> = sb
+            .per_query
+            .iter()
+            .map(|(id, b)| sa.per_query[id].ndcg10 - b.ndcg10)
+            .collect();
+        let delta = sa.overall.ndcg10 - sb.overall.ndcg10;
+        let (lo, hi) = ppr_bench::bootstrap_ci(&diffs, 381, 10_000);
+        let (wins, ties, losses) = diffs.iter().fold((0, 0, 0), |(w, t, l), d| {
+            if *d > 1e-12 {
+                (w + 1, t, l)
+            } else if *d < -1e-12 {
+                (w, t, l + 1)
+            } else {
+                (w, t + 1, l)
+            }
+        });
+        eprintln!("{mode} held-out one-hop | {}", sb.line());
+        eprintln!("{mode} held-out push    | {}", sa.line());
+        eprintln!(
+            "{mode} held-out delta nDCG@10={delta:+.4} 95% CI [{lo:+.4}, {hi:+.4}] (10,000 resamples, seed 381) wins/ties/losses={wins}/{ties}/{losses}"
+        );
+        let mut worst_slice = f64::INFINITY;
+        for (cat, b) in &sb.by_category {
+            let a = sa.by_category[cat];
+            let d = a.ndcg10 - b.ndcg10;
+            worst_slice = worst_slice.min(d);
+            eprintln!(
+                "    {cat:26} one-hop {} | push {} | delta nDCG@10={d:+.4}",
+                b.line(),
+                a.line()
+            );
+        }
+        let mh_b = sb.by_category["fr_en_multi_hop"];
+        let mh_a = sa.by_category["fr_en_multi_hop"];
+        if mode == "hybrid" {
+            verdict.push((
+                format!("1 hybrid delta nDCG@10 {delta:+.4} >= +0.010 and CI low {lo:+.4} > 0"),
+                delta >= 0.010 && lo > 0.0,
+            ));
+            verdict.push((
+                format!("2 hybrid worst category slice {worst_slice:+.4} >= -0.020"),
+                worst_slice >= -0.020,
+            ));
+            verdict.push((
+                format!(
+                    "3 hybrid fr_en_multi_hop all@5 {:.4} -> {:.4} does not drop",
+                    mh_b.all5, mh_a.all5
+                ),
+                mh_a.all5 >= mh_b.all5,
+            ));
+        } else {
+            verdict.push((
+                format!("4 lexical delta nDCG@10 {delta:+.4} >= -0.005"),
+                delta >= -0.005,
+            ));
+        }
+        verdict.push((format!("5 {mode} leaks {leaks} == 0"), leaks == 0));
+        verdict.push((
+            format!("7 {mode} two passes identical: {deterministic}"),
+            deterministic,
+        ));
+    }
+    if models.is_empty() {
+        verdict.push(("1-3 hybrid not run (models missing)".to_string(), false));
+    }
+
+    let syn = ppr_bench::Synthetic::build(&models);
+    let (all4, rec4, mrr4) = syn.score(&models, arm_cfg);
+    eprintln!("synthetic push t={frozen:.2} | all@4={all4:.3} rec@4={rec4:.3} MRR@4={mrr4:.4}");
+    verdict.push((
+        format!("6 synthetic all@4 {all4:.3} == 1.000"),
+        (all4 - 1.0).abs() < 1e-12,
+    ));
+
+    let (_lat_dir, lat_c, _) = ppr_bench::build_and_embed(&ppr_bench::latency_items(), &[]);
+    let costs = ppr_bench::report_costs(&lat_c, &[None, Some(frozen)]);
+    let (_, b1, b2) = &costs[0];
+    let (_, a1, a2) = &costs[1];
+    let noise = |x: &ppr_bench::Cost, y: &ppr_bench::Cost| (x.p50 - y.p50).abs() / x.p50.min(y.p50);
+    let quiet = noise(b1, b2) < 0.10 && noise(a1, a2) < 0.10;
+    verdict.push((
+        format!(
+            "8 cost p50 {:.3} <= {:.3}+2.0, p95 {:.3} <= {:.3}+5.0, allocs {} <= 2x{}, nodes<=max_nodes {}, noise <10% {}",
+            a1.p50,
+            b1.p50,
+            a1.p95,
+            b1.p95,
+            a1.allocs_median,
+            b1.allocs_median,
+            a1.node_budget_held && a2.node_budget_held,
+            quiet
+        ),
+        a1.p50 <= b1.p50 + 2.0
+            && a1.p95 <= b1.p95 + 5.0
+            && a1.allocs_median <= 2 * b1.allocs_median
+            && a1.node_budget_held
+            && a2.node_budget_held
+            && quiet,
+    ));
+
+    let adopt = verdict.iter().all(|(_, ok)| *ok);
+    for (line, ok) in &verdict {
+        eprintln!("[{}] {line}", if *ok { "pass" } else { "FAIL" });
+    }
+    eprintln!(
+        "verdict: {}",
+        if adopt {
+            "ADOPT (all conditions hold)"
+        } else {
+            "NOT ADOPTED (default stays OneHop)"
+        }
+    );
 }
 
 #[test]

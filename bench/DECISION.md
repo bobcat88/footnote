@@ -232,6 +232,53 @@ Written 2026-11-26 prior to running any `#48` dev A/B experiments or sealed comp
 - **Outcomes:** `README.md`, `BENCHMARKS.md`, and an ADR record the final paired results verbatim with CIs and receipts regardless of win/tie/loss.
 - **Phase B outcome (recorded 2026-11-26 after sealed run, `DOC-22` / `ADR 0009`):** Across all `60` blind queries (`20/20` primary URLs crawled on all 3 sites; `0` determinism rank diffs; `0` Context7 empty responses, `102/200` quota remaining), Footnote `v2` hybrid (CPU `serve --mcp`, `14.06 ms` p50 / `15.79 ms` p95) reached **`0.8926`** `nDCG@5` (`0.9222` `MRR@5`, `1.0000` `Hit@3`), beating pre-`#48` Footnote `v1` (`0.8632`, `+0.0294* [+0.0011, +0.0598]`; lexical `+0.0930* [+0.0435, +0.1480]` `0.7287 -> 0.8216` at `4.76 ms` p50), Grounded Docs `3.4.1` GPU hybrid (`0.8151` raw / `0.8298` grouped: `+0.0775* [+0.0258, +0.1345]` raw / `+0.0628* [+0.0119, +0.1183]` grouped; same-text grouped `+0.0530* [+0.0019, +0.1093]`; lexical vs GD FTS `+0.2074* [+0.1232, +0.2917]`), and Context7 `/api/v2/context` (`0.7348` raw / `0.7479` grouped: `+0.1579* [+0.0834, +0.2354]` raw / `+0.1447* [+0.0714, +0.2216]` grouped). Crawl took `13.22 s` (`+ 92.78 s` CPU embed) vs Grounded Docs `475.09 s`.
 
+## Multi-hop associative recall rules (pre-registered 2026-12-14, #381)
+
+Written 2026-12-14, before implementing the multi-hop recall path or running any PPR benchmark. The rules below are fixed; changing them after
+seeing results requires a dated entry in the log saying why.
+
+1. **Hypothesis:** A bounded Forward-Push personalized PageRank (PPR) over the anchors, non-meta tags and sessions that memories share recalls
+   better memories than today's one-hop spreading (`Spread::OneHop`), at a cost a prompt hook can pay.
+2. **Dataset:** `bench/datasets/fr_en_memory_eval_v1.json` (150 queries, 120 answerable, 130 memories), SHA-256
+   `e6a67f4948d3d91db0043f59f534bf0526e7783fb4b50c30b295a91cb27cc743`, 136,087 bytes, matching
+   `bench/datasets/fr_en_memory_eval_v1.sha256.json`. Caveat: full-set baselines (MEM-31, #398, #401) have already been seen on this set, so the
+   held-out split is not blind to the dataset; no PPR parameter has ever been tuned on it.
+3. **Split:** Stratified by `category`. Within each category, query ids are sorted by `sha256("fn381:" + id)` (lowercase hex); the first
+   `ceil(30%)` go to dev and the rest to held-out. Dev holds 46 queries (37 answerable), held-out 104 queries (83 answerable). The
+   `fr_en_multi_hop` slice has 6 dev and 14 held-out queries. Dev ids, verbatim:
+   `q-001 q-004 q-005 q-012 q-015 q-021 q-022 q-029 q-030 q-032 q-034 q-040 q-041 q-047 q-048 q-050 q-053 q-057 q-058 q-060 q-062 q-072 q-073 q-078 q-081 q-083 q-084 q-090 q-098 q-099 q-100 q-102 q-105 q-106 q-111 q-112 q-120 q-121 q-122 q-124 q-126 q-128 q-131 q-142 q-143 q-148`
+4. **Arms:** Baseline `Spread::OneHop` at `alpha = 0.35` (today's default). Candidates `Spread::ForwardPush` with `teleport` in
+   `{0.25, 0.50, 0.75}`; every other parameter fixed at `PprParams::DEFAULT` (`epsilon = 1e-3`, `max_rounds = 3`, `max_pushes = 1024`,
+   `max_nodes = 256`) and `alpha = 0.35`.
+5. **Primary mode:** Hybrid recall with the shipped model pair (`bekko-a8m` + `gte-small`), top 10. If the models are missing on the benchmark
+   host, the hybrid decision is recorded as *not run* and the default stays `OneHop`; the lexical, latency and allocation measurements are still
+   run and recorded.
+6. **Dev selection:** Freeze the candidate with the best dev nDCG@10 in hybrid mode. Candidates within 0.005 of the best are tied, and the tie
+   goes to the larger `teleport`. If no candidate beats `OneHop` by at least +0.005 on dev, freeze `teleport = 0.50` anyway and run held-out once
+   to record the result.
+7. **Held-out:** Run once, frozen arm against the baseline, with no parameter edited afterwards.
+8. **Primary metric:** nDCG@10 with graded gains 1 and 2 (the formula of `scripts/eval_fr_en_memory.py`) on the 83 answerable held-out queries.
+9. **Adopt as the default only if all eight conditions hold on held-out:**
+   1. `Delta nDCG@10 >= +0.010` and the lower bound of the 95% paired-bootstrap interval is above 0 (10,000 query resamples, fixed seed 381).
+   2. No category slice loses more than 0.020 nDCG@10.
+   3. `fr_en_multi_hop` all@5 does not drop (reported alongside Recall@5 and MRR@10).
+   4. Lexical mode loses at most 0.005 nDCG@10.
+   5. 0 scope leaks and 0 superseded leaks across all 150 queries, in both modes.
+   6. The synthetic 4-cluster suite keeps `all@4 = 1.000` (the MEM-25 guard).
+   7. Two passes give identical rankings.
+   8. Cost budget on the 210-memory latency database (lexical, `--release`, idle machine, 50 warm-up and 200 timed calls): p50 at most one-hop
+      p50 + 2.0 ms and p95 at most one-hop p95 + 5.0 ms; median allocations per recall at most 2.0x one-hop; `nodes_loaded <= max_nodes` in every
+      call; run-to-run noise below 10% on the median (the same arm re-run twice), otherwise the timing is void and the condition fails.
+10. **Otherwise:** the default stays `Spread::OneHop`, `Spread::ForwardPush` stays available as an opt-in configuration, and the result is
+    recorded in `BENCHMARKS.md` (`MEM-38`) whatever it is.
+- **Outcome (recorded 2026-12-14 after the single held-out run, `MEM-38`): not adopted, the default stays `Spread::OneHop`.** Dev hybrid
+  nDCG@10: one-hop 0.9107; teleport 0.25 / 0.50 / 0.75: 0.9083 / 0.8973 / 0.9050. No candidate beat one-hop by +0.005, so the rule froze
+  `teleport = 0.50`. Held-out (83 answerable): hybrid 0.8770 to 0.8753 (-0.0017, 95% interval [-0.0158, +0.0143]); worst slice
+  `fr_en_multi_hop` -0.0256, whose all@5 drops 0.5714 to 0.5000; lexical 0.6084 to 0.5811 (-0.0272). 0 leaks in both modes, identical
+  rankings on two passes, synthetic all@4 1.000. Cost: p50 2.723 to 5.606 ms (+2.88 ms against a +2.0 ms budget), p95 3.093 to 6.165 ms,
+  median allocations 7,389 to 14,436 (1.95x), at most 168 of 256 nodes loaded, noise under 1%. Conditions 1, 2, 3, 4 and 8 fail;
+  `Spread::ForwardPush` stays an opt-in configuration.
+
 ## Log of changes to this file
 
 - 2026-11-11: created.
@@ -249,3 +296,5 @@ Written 2026-11-26 prior to running any `#48` dev A/B experiments or sealed comp
 - 2026-11-26: pre-registered documentation search quality and competitor sealed final rules (#48).
 - 2026-11-26: recorded #48 Phase A outcome (kept Tantivy `url` slug at weight 1.0; rejected Pilcrow, query rewrite, and `ALPHA` shift) and froze Phase B 60-query blind benchmark (`uv`, `typer`, `ratatui`).
 - 2026-11-26: #48 Phase B sealed results recorded (ADR 0009, DOC-22): Footnote `v2` leads Grounded Docs 3.4.1 (`+0.0775*` raw / `+0.0628*` grouped) and Context7 (`+0.1579*` raw / `+0.1447*` grouped) on 60 blind queries (`uv`, `typer`, `ratatui`).
+- 2026-12-14: pre-registered multi-hop associative recall rules (#381).
+- 2026-12-14: #381 results recorded (MEM-38): the frozen Forward-Push arm (teleport 0.50) fails conditions 1, 2, 3, 4 and 8 on held-out; the default stays one-hop and `Spread::ForwardPush` stays opt-in.
