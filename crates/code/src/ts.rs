@@ -14,6 +14,7 @@ use tree_sitter::{Language, Node, Parser, Query, QueryCursor, Tree};
 
 mod c;
 pub(crate) mod cobol;
+pub(crate) mod cpp_plugin;
 pub(crate) mod jcl;
 mod link;
 mod resolve;

@@ -1,0 +1,31 @@
+# Optional C++ tree-sitter grammar plugin (#386): built as its own shared library and downloaded as a signed plugin.
+# Outside the main workspace (see root Cargo.toml `exclude`) so `footnote` itself never links the large C++ parser.
+# Build: `cargo build --release --manifest-path crates/lang-cpp/Cargo.toml`
+[package]
+name = "footnote-lang-cpp"
+version = "0.0.0"
+edition = "2024"
+license = "Apache-2.0"
+repository = "https://gitlab.com/johanproust/footnote"
+rust-version = "1.100"
+publish = false
+
+[lib]
+name = "footnote_lang_cpp"
+crate-type = ["cdylib"]
+
+[dependencies]
+tree-sitter-cpp = "=0.23.4"
+tree-sitter-language = "0.1"
+
+[lints.clippy]
+unwrap_used = "warn"
+expect_used = "warn"
+wildcard_imports = "warn"
+fn_params_excessive_bools = "warn"
+
+[profile.release]
+opt-level = "z"
+lto = "thin"
+codegen-units = 1
+strip = "symbols"
