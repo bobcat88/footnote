@@ -63,7 +63,7 @@ fn antigravity_unchanged_reread_guard_denies_hot_repeat_and_respects_all_fail_op
     assert!(reason.contains("unchanged since step 4"), "{reason}");
     assert!(reason.contains("StartLine and EndLine"), "{reason}");
 
-    // 3. A line-range read (StartLine/EndLine) is NEVER blocked even inside the window.
+    // 3. A line-range sub-slice of an already whole-file-read unchanged file is deduplicated (#669).
     let ranged = run_lean_hook(
         &state,
         &agy_read_event(
@@ -72,7 +72,12 @@ fn antigravity_unchanged_reread_guard_denies_hot_repeat_and_respects_all_fail_op
             json!({"Path": path_str, "StartLine": 1, "EndLine": 2}),
         ),
     );
-    assert_eq!(ranged, json!({"decision": "allow"}));
+    assert_eq!(ranged["decision"], "deny", "{ranged}");
+    let ranged_reason = ranged["reason"].as_str().unwrap();
+    assert!(
+        ranged_reason.contains("unchanged since whole-file read at step 4"),
+        "{ranged_reason}"
+    );
 
     // 4. A different conversation is never blocked by the first conversation's cache.
     let other_conv = run_lean_hook(

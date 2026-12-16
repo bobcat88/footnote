@@ -48,6 +48,7 @@ const MAX_HANDLES: usize = 200;
 /// Cap the raw output stored per handle (8 MiB) to bound disk usage.
 pub(crate) const MAX_STORE_BYTES: usize = 8 * 1024 * 1024;
 
+mod cbuild;
 mod classify;
 mod config;
 mod filter;
@@ -61,6 +62,7 @@ mod runner;
 mod search;
 mod store;
 mod tabular;
+use self::cbuild::*;
 pub use self::classify::*;
 pub use self::config::*;
 pub use self::filter::*;

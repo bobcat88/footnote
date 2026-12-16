@@ -1405,3 +1405,195 @@ fn spawn_and_capture_with_spools_above_cap_and_preserves_exit_code() {
     assert!(stored.contains("line 50"), "{stored}");
     assert!(stored.len() > 512);
 }
+
+#[test]
+fn classifies_cbuild_ctest_and_cargo_bench() {
+    let v = |s: &str| s.split_whitespace().map(str::to_string).collect::<Vec<_>>();
+    assert_eq!(
+        classify_command(&v("cmake -B build")),
+        CommandFamily::CBuild
+    );
+    assert_eq!(
+        classify_command(&v("ninja -C build")),
+        CommandFamily::CBuild
+    );
+    assert_eq!(
+        classify_command(&v("gcc -O2 main.c")),
+        CommandFamily::CBuild
+    );
+    assert_eq!(
+        classify_command(&v("g++ -std=c++20 main.cpp")),
+        CommandFamily::CBuild
+    );
+    assert_eq!(
+        classify_command(&v("clang++ main.cpp")),
+        CommandFamily::CBuild
+    );
+    assert_eq!(
+        classify_command(&v("cl /EHsc main.cpp")),
+        CommandFamily::CBuild
+    );
+    assert_eq!(
+        classify_command(&v("msbuild app.sln")),
+        CommandFamily::CBuild
+    );
+    assert_eq!(
+        classify_command(&v("ctest --test-dir build")),
+        CommandFamily::CTest
+    );
+    assert_eq!(
+        classify_command(&v("cargo bench")),
+        CommandFamily::CargoTest
+    );
+}
+
+#[test]
+fn cargo_bench_preserves_bench_lines() {
+    let raw = "\
+   Compiling app v0.1.0
+    Finished `bench` profile [optimized] target(s) in 1.20s
+     Running benches/my_bench.rs
+running 2 tests
+test bench_fast ... bench:          12 ns/iter (+/- 1)
+test bench_slow ... bench:       1,234 ns/iter (+/- 50)
+test result: ok. 0 passed; 0 failed; 0 ignored; 2 measured; 0 filtered out; finished in 1.00s
+";
+    let out = filter_output(CommandFamily::CargoTest, Some("bench"), raw);
+    assert!(out.contains("test bench_fast ... bench:"), "{out}");
+    assert!(out.contains("test bench_slow ... bench:"), "{out}");
+    assert!(!out.contains("Compiling app"), "{out}");
+}
+
+#[test]
+fn output_diff_and_prev_last_resolution() {
+    let dir = tempfile::tempdir().unwrap();
+    let p1 = dir.path().join("h-111111111111.txt");
+    let p2 = dir.path().join("h-222222222222.txt");
+    fs::write(&p1, "alpha\nbeta\ngamma\n").unwrap();
+    std::thread::sleep(std::time::Duration::from_millis(20));
+    fs::write(&p2, "alpha\nbeta_mod\ngamma\ndelta\n").unwrap();
+
+    let prev = resolve_handle_id(dir.path(), "prev").unwrap();
+    let last = resolve_handle_id(dir.path(), "last").unwrap();
+    assert_eq!(prev, "h-111111111111");
+    assert_eq!(last, "h-222222222222");
+
+    let (diff, added, removed) = unified_diff(
+        &prev,
+        "alpha\nbeta\ngamma\n",
+        &last,
+        "alpha\nbeta_mod\ngamma\ndelta\n",
+    );
+    assert_eq!(added, 2);
+    assert_eq!(removed, 1);
+    assert!(diff.contains("-beta"), "{diff}");
+    assert!(diff.contains("+beta_mod"), "{diff}");
+    assert!(diff.contains("+delta"), "{diff}");
+}
+
+#[test]
+fn partial_failure_semantic_delta_formats_fixed_unchanged_and_new() {
+    let prev_raw = "\
+test a ... FAILED
+test b ... FAILED
+
+---- a stdout ----
+panicked at a
+---- b stdout ----
+panicked at b
+test result: FAILED. 0 passed; 2 failed; 0 ignored;
+";
+    let curr_raw = "\
+test b ... FAILED
+test c ... FAILED
+
+---- b stdout ----
+panicked at b
+---- c stdout ----
+panicked at c
+test result: FAILED. 1 passed; 2 failed; 0 ignored;
+";
+    let prev_failed = extract_failed_tests(prev_raw);
+    let curr_failed = extract_failed_tests(curr_raw);
+    assert_eq!(prev_failed, vec!["a", "b"]);
+    assert_eq!(curr_failed, vec!["b", "c"]);
+
+    let delta = PartialFailureDelta {
+        prior_handle: "h-prev123".to_string(),
+        fixed: vec!["a".to_string()],
+        unchanged: vec!["b".to_string()],
+        new: vec!["c".to_string()],
+    };
+    let out = format_partial_delta(&delta, curr_raw, curr_raw);
+    assert!(out.contains("fixed: [a]"), "{out}");
+    assert!(out.contains("unchanged: [b]"), "{out}");
+    assert!(out.contains("new: [c]"), "{out}");
+    assert!(out.contains("panicked at c"), "{out}");
+    assert!(!out.contains("panicked at b"), "{out}");
+}
+
+#[test]
+fn agy_reread_deduplicates_slices_and_invalidates_on_change() {
+    let dir = tempfile::tempdir().unwrap();
+    let state_dir = dir.path().join("state");
+    fs::create_dir_all(&state_dir).unwrap();
+
+    let file = dir.path().join("sample.rs");
+    fs::write(&file, "line1\nline2\nline3\nline4\nline5\n").unwrap();
+
+    let make_event = |step: u64, start: Option<u64>, end: Option<u64>| {
+        let mut args = serde_json::Map::new();
+        args.insert("Path".into(), json!(file.to_string_lossy().to_string()));
+        if let Some(s) = start {
+            args.insert("StartLine".into(), json!(s));
+        }
+        if let Some(e) = end {
+            args.insert("EndLine".into(), json!(e));
+        }
+        json!({
+            "hookEventName": "PreToolUse",
+            "conversationId": "conv-slice-test",
+            "stepIdx": step,
+            "toolCall": {
+                "name": "read_file",
+                "args": args
+            }
+        })
+    };
+
+    // 1. First slice read (1..10): allowed
+    let ev1 = make_event(1, Some(1), Some(10));
+    assert!(
+        agy_reread_check_and_record_in(&ev1, tool_input_object(&ev1).unwrap(), &state_dir)
+            .is_none()
+    );
+
+    // 2. Identical slice read (1..10): denied
+    let ev2 = make_event(2, Some(1), Some(10));
+    let deny2 = agy_reread_check_and_record_in(&ev2, tool_input_object(&ev2).unwrap(), &state_dir);
+    assert!(
+        deny2.is_some(),
+        "expected identical slice to be deduplicated"
+    );
+
+    // 3. Sub-slice read (3..7): denied
+    let ev3 = make_event(3, Some(3), Some(7));
+    let deny3 = agy_reread_check_and_record_in(&ev3, tool_input_object(&ev3).unwrap(), &state_dir);
+    assert!(deny3.is_some(), "expected sub-slice to be deduplicated");
+
+    // 4. Disjoint slice read (11..20): allowed
+    let ev4 = make_event(4, Some(11), Some(20));
+    assert!(
+        agy_reread_check_and_record_in(&ev4, tool_input_object(&ev4).unwrap(), &state_dir)
+            .is_none()
+    );
+
+    // 5. Modify file -> invalidates cache -> slice (1..10) allowed again
+    std::thread::sleep(std::time::Duration::from_millis(20));
+    fs::write(&file, "line1\nchanged\nline3\nline4\nline5\n").unwrap();
+    let ev5 = make_event(5, Some(1), Some(10));
+    assert!(
+        agy_reread_check_and_record_in(&ev5, tool_input_object(&ev5).unwrap(), &state_dir)
+            .is_none()
+    );
+}

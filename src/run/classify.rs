@@ -5,6 +5,8 @@ use super::*;
 pub enum CommandFamily {
     CargoTest,
     CargoBuild,
+    CBuild,
+    CTest,
     TestRunner,
     Git,
     Search,
@@ -20,6 +22,8 @@ impl CommandFamily {
         match self {
             Self::CargoTest => "cargo-test",
             Self::CargoBuild => "cargo-build",
+            Self::CBuild => "c-build",
+            Self::CTest => "c-test",
             Self::TestRunner => "tests",
             Self::Git => "git",
             Self::Search => "search",
@@ -35,6 +39,8 @@ impl CommandFamily {
         match name {
             "cargo-test" => Some(Self::CargoTest),
             "cargo-build" => Some(Self::CargoBuild),
+            "c-build" => Some(Self::CBuild),
+            "c-test" => Some(Self::CTest),
             "tests" => Some(Self::TestRunner),
             "git" => Some(Self::Git),
             "search" => Some(Self::Search),
@@ -62,10 +68,14 @@ pub fn classify_command(cmd: &[String]) -> CommandFamily {
 
     match bin.as_str() {
         "cargo" => match sub.as_deref() {
-            Some("test" | "nextest") => CommandFamily::CargoTest,
+            Some("test" | "nextest" | "bench") => CommandFamily::CargoTest,
             Some("build" | "check" | "clippy" | "doc" | "b" | "c") => CommandFamily::CargoBuild,
             _ => CommandFamily::Generic,
         },
+        "cmake" | "ninja" | "gcc" | "g++" | "clang" | "clang++" | "cl" | "msbuild" => {
+            CommandFamily::CBuild
+        }
+        "ctest" => CommandFamily::CTest,
         "git" => match sub.as_deref() {
             Some("grep") => CommandFamily::Search,
             Some(

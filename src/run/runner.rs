@@ -298,7 +298,12 @@ pub(super) struct RunCtx<'a> {
 /// Print `ctx.raw_output` unchanged and log it. When `fail_sig` is given (a failing diagnostic run that passed
 /// through raw), quietly keep a handle so an identical retry can emit a 3-line repeat delta without losing access to
 /// the full diagnostic (#381).
-pub(super) fn emit_raw(ctx: &RunCtx, family: CommandFamily, fail_sig: Option<String>) -> i32 {
+pub(super) fn emit_raw(
+    ctx: &RunCtx,
+    family: CommandFamily,
+    fail_sig: Option<String>,
+    failed_tests: Vec<String>,
+) -> i32 {
     let raw_bytes = ctx.raw_output.len();
     if let Some(sig) = fail_sig
         && (512..=MAX_STORE_BYTES).contains(&raw_bytes)
@@ -311,6 +316,7 @@ pub(super) fn emit_raw(ctx: &RunCtx, family: CommandFamily, fail_sig: Option<Str
             id,
             ctx.exit_code,
             raw_bytes,
+            failed_tests,
         );
     }
     emit_stdout_with_hint(
@@ -480,6 +486,8 @@ pub(super) fn run_inner(opts: &RunOptions) -> Result<i32> {
             effective_family,
             CommandFamily::CargoTest
                 | CommandFamily::CargoBuild
+                | CommandFamily::CBuild
+                | CommandFamily::CTest
                 | CommandFamily::TestRunner
                 | CommandFamily::Linter
         );
@@ -488,8 +496,32 @@ pub(super) fn run_inner(opts: &RunOptions) -> Result<i32> {
         Err(code) => return Ok(code),
     };
 
+    let failed_tests = if repeat_eligible
+        && exit_code != 0
+        && matches!(
+            effective_family,
+            CommandFamily::CargoTest | CommandFamily::CTest | CommandFamily::TestRunner
+        ) {
+        extract_failed_tests(&raw_output)
+    } else {
+        Vec::new()
+    };
+
+    let filtered_body = if let Some(ref sig) = fail_sig
+        && let Some(delta) = check_partial_delta(&cwd, &opts.command, sig, &failed_tests)
+    {
+        let partial = format_partial_delta(&delta, &raw_output, &filtered_body);
+        if partial.len() < raw_bytes {
+            partial
+        } else {
+            filtered_body
+        }
+    } else {
+        filtered_body
+    };
+
     if filtered_body.len() >= raw_bytes {
-        return Ok(emit_raw(&ctx, effective_family, fail_sig));
+        return Ok(emit_raw(&ctx, effective_family, fail_sig, failed_tests));
     }
 
     #[cfg(feature = "code")]
@@ -516,7 +548,7 @@ pub(super) fn run_inner(opts: &RunOptions) -> Result<i32> {
         opts.no_footer,
         has_secrets,
     ) else {
-        return Ok(emit_raw(&ctx, effective_family, fail_sig));
+        return Ok(emit_raw(&ctx, effective_family, fail_sig, failed_tests));
     };
 
     // Only write handle after confirming shortening saves bytes and output is credential-free.
@@ -538,11 +570,19 @@ pub(super) fn run_inner(opts: &RunOptions) -> Result<i32> {
         if let Some(id) = &handle_id {
             remove_handle(id);
         }
-        return Ok(emit_raw(&ctx, effective_family, None));
+        return Ok(emit_raw(&ctx, effective_family, None, Vec::new()));
     }
 
     if let (Some(sig), Some(id)) = (fail_sig, &handle_id) {
-        record_repeat_entry(&cwd, &opts.command, sig, id.clone(), exit_code, raw_bytes);
+        record_repeat_entry(
+            &cwd,
+            &opts.command,
+            sig,
+            id.clone(),
+            exit_code,
+            raw_bytes,
+            failed_tests,
+        );
     }
     let emitted = emit_stdout_with_hint(&final_out, &cwd, exit_code, &raw_output, opts.stdin_mode);
     log_lean_run(

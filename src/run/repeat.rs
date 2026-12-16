@@ -8,6 +8,15 @@ pub(super) struct RepeatEntry {
     raw_bytes: usize,
     count: u32,
     updated_at_secs: u64,
+    #[serde(default)]
+    failed_tests: Vec<String>,
+}
+
+pub(super) struct PartialFailureDelta {
+    pub(super) prior_handle: String,
+    pub(super) fixed: Vec<String>,
+    pub(super) unchanged: Vec<String>,
+    pub(super) new: Vec<String>,
 }
 
 pub(super) fn repeat_state_path() -> Result<PathBuf> {
@@ -130,6 +139,7 @@ pub(super) fn record_repeat_entry(
     handle: String,
     exit_code: i32,
     raw_bytes: usize,
+    failed_tests: Vec<String>,
 ) {
     let Ok(path) = repeat_state_path() else {
         return;
@@ -144,9 +154,163 @@ pub(super) fn record_repeat_entry(
             raw_bytes,
             count: 1,
             updated_at_secs: footnote_core::now_secs(),
+            failed_tests,
         },
     );
     save_repeat_state(&path, map);
+}
+
+/// Extract failing test names from cargo test, nextest, pytest, go test, or ctest output.
+pub(super) fn extract_failed_tests(text: &str) -> Vec<String> {
+    let clean = strip_ansi(text);
+    let mut names: Vec<String> = Vec::new();
+    let mut push = |name: &str| {
+        let trimmed = name.trim();
+        if !trimmed.is_empty() && !names.iter().any(|n| n == trimmed) {
+            names.push(trimmed.to_string());
+        }
+    };
+    for line in clean.lines() {
+        let t = line.trim();
+        if let Some(rest) = t.strip_prefix("test ")
+            && let Some(name) = rest.strip_suffix(" ... FAILED")
+        {
+            push(name);
+        } else if let Some(rest) = t.strip_prefix("---- ")
+            && let Some(name) = rest.strip_suffix(" stdout ----")
+        {
+            push(name);
+        } else if let Some(rest) = t.strip_prefix("FAILED ") {
+            let name = rest.split(" - ").next().unwrap_or(rest);
+            push(name);
+        } else if let Some(rest) = t.strip_prefix("--- FAIL: ") {
+            let name = rest.split_whitespace().next().unwrap_or(rest);
+            push(name);
+        } else if t.contains(" Test #")
+            && t.contains("***Failed")
+            && let Some((_, after_hash)) = t.split_once(" Test #")
+            && let Some((_, after_colon)) = after_hash.split_once(':')
+        {
+            let name = after_colon.split('.').next().unwrap_or(after_colon).trim();
+            push(name);
+        }
+    }
+    names
+}
+
+pub(super) fn check_partial_delta(
+    cwd: &Path,
+    cmd: &[String],
+    sig: &str,
+    curr_failed: &[String],
+) -> Option<PartialFailureDelta> {
+    if curr_failed.is_empty() {
+        return None;
+    }
+    let path = repeat_state_path().ok()?;
+    let map = load_repeat_state(&path);
+    let entry = map.get(&repeat_key(cwd, cmd))?;
+    let now = footnote_core::now_secs();
+    if now.saturating_sub(entry.updated_at_secs) > REPEAT_WINDOW_SECS
+        || entry.sig == sig
+        || entry.failed_tests.is_empty()
+    {
+        return None;
+    }
+    let fixed: Vec<String> = entry
+        .failed_tests
+        .iter()
+        .filter(|t| !curr_failed.contains(t))
+        .cloned()
+        .collect();
+    let unchanged: Vec<String> = curr_failed
+        .iter()
+        .filter(|t| entry.failed_tests.contains(t))
+        .cloned()
+        .collect();
+    let new: Vec<String> = curr_failed
+        .iter()
+        .filter(|t| !entry.failed_tests.contains(t))
+        .cloned()
+        .collect();
+    if fixed.is_empty() && new.is_empty() {
+        return None;
+    }
+    Some(PartialFailureDelta {
+        prior_handle: entry.handle.clone(),
+        fixed,
+        unchanged,
+        new,
+    })
+}
+
+/// Format a partial-failure semantic delta with `fixed`, `unchanged`, `new` + diagnostics for `new` failures.
+pub(super) fn format_partial_delta(
+    delta: &PartialFailureDelta,
+    raw_output: &str,
+    filtered_body: &str,
+) -> String {
+    let mut out = vec![
+        format!("partial-failure delta (prior: {}):", delta.prior_handle),
+        format!("fixed: [{}]", delta.fixed.join(", ")),
+        format!("unchanged: [{}]", delta.unchanged.join(", ")),
+        format!("new: [{}]", delta.new.join(", ")),
+    ];
+
+    if !delta.new.is_empty() {
+        let clean = strip_ansi(raw_output);
+        let mut in_section_for_new = false;
+        let mut in_section_for_unchanged = false;
+        let mut diag_lines: Vec<String> = Vec::new();
+
+        for line in clean.lines() {
+            let t = line.trim();
+            if let Some(rest) = t.strip_prefix("---- ")
+                && let Some(name) = rest.strip_suffix(" stdout ----")
+            {
+                let name = name.trim();
+                in_section_for_new = delta.new.iter().any(|n| n == name);
+                in_section_for_unchanged = delta.unchanged.iter().any(|n| n == name);
+                if in_section_for_new {
+                    diag_lines.push(line.to_string());
+                }
+                continue;
+            }
+            if t == "failures:" || t.starts_with("test result:") {
+                in_section_for_new = false;
+                in_section_for_unchanged = false;
+                diag_lines.push(line.to_string());
+                continue;
+            }
+            if in_section_for_new {
+                diag_lines.push(line.to_string());
+                continue;
+            }
+            if in_section_for_unchanged {
+                continue;
+            }
+            if delta.new.iter().any(|n| t.contains(n.as_str()))
+                && (t.contains("FAILED") || t.contains("***Failed") || t.contains("FAIL:"))
+            {
+                diag_lines.push(line.to_string());
+            }
+        }
+
+        if diag_lines.is_empty() {
+            // Fallback to filtered_body lines that don't mention unchanged tests
+            for line in filtered_body.lines() {
+                if !delta.unchanged.iter().any(|u| line.contains(u.as_str())) {
+                    diag_lines.push(line.to_string());
+                }
+            }
+        }
+        if !diag_lines.is_empty() {
+            out.push(String::new());
+            out.extend(diag_lines);
+        }
+    }
+
+    out.join("\n")
 }
 
 pub(super) fn format_repeat_delta(
