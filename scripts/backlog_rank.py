@@ -11,7 +11,9 @@ Usage:
     python scripts/backlog_rank.py --untriaged [--project group/name]
     python scripts/backlog_rank.py --apply-json triage.json [--dry-run] [--project group/name]
     python scripts/backlog_rank.py --top 10 [--include-inactive] [--project group/name]
-    python scripts/backlog_rank.py --pick 4 --mix 3+1 [--project group/name]
+    python scripts/backlog_rank.py --pick 4 --mix 3+1 [--blast-radius-json FILE | --code-root DIR] [--project group/name]
+    python scripts/backlog_rank.py --tiers [--blast-radius-json FILE | --code-root DIR] [--project group/name]
+    python scripts/backlog_rank.py --record-merged --routing-log FILE [--mrs-input FILE] [--dry-run] [--project group/name]
     python scripts/backlog_rank.py --html matrix.html [--project group/name]
 
 `--project` defaults to the `origin` remote; `--repo` is a deprecated alias. Reads are public;
@@ -23,16 +25,24 @@ with `Parent: #N` in the description (as the migrated backlog does), so no extra
 from __future__ import annotations
 
 import argparse
+import contextlib
+import hashlib
 import html
 import json
 import math
+import os
 import re
+import shutil
+import subprocess
 import sys
 from collections import defaultdict
+from collections.abc import Callable
 from dataclasses import asdict, dataclass, field
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from urllib.parse import quote
 
+from agent_metrics import parse_signature
 from gitlab_api import GitLab, detect_project, project_ref
 
 LABELS: dict[str, tuple[str, str]] = {
@@ -139,6 +149,66 @@ MECHANICAL_CUES = (
 LONG_SCOPE_CHARS = 3500
 SHORT_TASK_CHARS = 300
 
+# Structural difficulty thresholds mirrored from crates/fellowship/src/routing_classify.rs (#263).
+BLAST_RADIUS_REASONING = 15
+BLAST_RADIUS_EXECUTOR = 5
+NAMED_PATHS_REASONING = 6
+NAMED_PATHS_EXECUTOR = 2
+CODE_IMPACT_TIMEOUT_S = 20
+MAX_IMPACT_SYMBOLS = 8
+PATH_EXTS = frozenset(
+    {"rs", "py", "md", "json", "toml", "js", "jsx", "mjs", "ts", "tsx", "sh", "ps1", "yml", "yaml", "css", "html"}
+)
+BACKTICK_RE = re.compile(r"`([^`\n]{1,200})`")
+SYMBOL_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*(?:::[A-Za-z_][A-Za-z0-9_]*)*(?:\(\))?$")
+
+# Routing log schema and rotation constants mirrored from crates/core/src/routing.rs (#266, #267, #469).
+DECISION_FIELDS = (
+    "kind",
+    "decision_id",
+    "ts_ms",
+    "session",
+    "client",
+    "task_sha256",
+    "task_len",
+    "provider",
+    "provider_source",
+    "tier",
+    "floor",
+    "advisory",
+    "chosen_model",
+    "used_model",
+    "seat",
+    "reason",
+    "shadow",
+)
+OUTCOME_FIELDS = (
+    "kind",
+    "decision_id",
+    "ts_ms",
+    "model_used",
+    "task_class",
+    "turns",
+    "retries",
+    "escalations",
+    "escalated_to",
+    "billed",
+    "cost_source",
+    "resolved",
+    "signal",
+    "confidence",
+    "low_confidence",
+)
+MAX_LOG_BYTES = 16 * 1024 * 1024
+MAX_LINE_BYTES = 4 * 1024 * 1024
+MR_LINK_CLAUSE_RE = re.compile(
+    r"(?i)\b(?:close[sd]?|closing|fix(?:e[sd]|ing)?|resolve[sd]?|resolving|relates?\s+to)"
+    r"\s*:?((?:\s*#\d+(?:\s*[,/&]\s*|\s+and\s+)?)+)"
+)
+BRANCH_ISSUE_RE = re.compile(r"^[a-z]+/(\d+)-")
+REVERT_RE = re.compile(r'(?i)^(?:revert(?:\([^)]*\))?!?:\s|Revert ")')
+FIX_TITLE_RE = re.compile(r"(?i)^fix(?:\(|!|:)")
+
 
 @dataclass
 class ScoredIssue:
@@ -168,6 +238,9 @@ class TierProposal:
     reason: str
     provider: str
     model: str
+    named_paths: int = 0
+    blast_radius: int | None = None
+    signals: list[str] = field(default_factory=list)
 
 
 def load_ladders(path: Path | None = None) -> dict:
@@ -193,10 +266,20 @@ def load_tier_labels(path: Path | None = None) -> dict[int, str]:
     return out
 
 
-def tier_agreement(items: list[ScoredIssue], labels: dict[int, str], ladders: dict | None = None) -> tuple[int, int]:
+def tier_agreement(
+    items: list[ScoredIssue],
+    labels: dict[int, str],
+    ladders: dict | None = None,
+    blast: dict[int, int] | None = None,
+) -> tuple[int, int]:
     """Return (agreeing, reviewed) over open issues that carry an owner label."""
     reviewed = [it for it in items if it.number in labels]
-    agree = sum(1 for it in reviewed if propose_tier(it, ladders=ladders).tier == labels[it.number])
+    blast_map = blast or {}
+    agree = sum(
+        1
+        for it in reviewed
+        if propose_tier(it, ladders=ladders, blast_radius=blast_map.get(it.number)).tier == labels[it.number]
+    )
     return agree, len(reviewed)
 
 
@@ -302,61 +385,277 @@ def _select_provider_model(
     return provider, tier
 
 
+def extract_named_refs(body: str) -> tuple[list[str], list[str]]:
+    """Extract unique backticked file paths and code-shaped symbols from an issue body."""
+    cleaned = _strip_issue_boilerplate(body)
+    if not cleaned:
+        return [], []
+    paths: list[str] = []
+    symbols: list[str] = []
+    seen_paths: set[str] = set()
+    seen_symbols: set[str] = set()
+
+    for span in BACKTICK_RE.findall(cleaned):
+        raw = span.strip()
+        if not raw or raw.startswith("-") or any(ch.isspace() for ch in raw):
+            continue
+        if "://" in raw:
+            continue
+
+        is_path = "/" in raw
+        if not is_path and "." in raw:
+            stem, ext = raw.rsplit(".", 1)
+            if stem and ext.lower() in PATH_EXTS:
+                is_path = True
+
+        if is_path:
+            if raw not in seen_paths:
+                seen_paths.add(raw)
+                paths.append(raw)
+            continue
+
+        if not SYMBOL_RE.match(raw):
+            continue
+        has_camel = any(ch.isupper() for ch in raw[1:]) and any(ch.islower() for ch in raw)
+        is_code_shaped = "::" in raw or "_" in raw or raw.endswith("()") or has_camel
+        if not is_code_shaped:
+            continue
+        sym = raw[:-2] if raw.endswith("()") else raw
+        sym = sym.rsplit("::", 1)[-1]
+        if sym and sym not in seen_symbols:
+            seen_symbols.add(sym)
+            symbols.append(sym)
+
+    return paths, symbols
+
+
+def load_blast_radius_json(path: Path) -> dict[int, int]:
+    """Load an issue-number -> blast_radius JSON map (`null` entries are ignored)."""
+    try:
+        raw = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, UnicodeDecodeError, json.JSONDecodeError) as exc:
+        raise SystemExit(f"--blast-radius-json: {exc}") from exc
+    if not isinstance(raw, dict):
+        raise SystemExit("--blast-radius-json: root must be a JSON object mapping issue numbers to integers")
+    out: dict[int, int] = {}
+    for key, val in raw.items():
+        if not isinstance(key, str) or not key.isdigit():
+            raise SystemExit(f"--blast-radius-json: invalid issue number key {key!r}")
+        if val is None:
+            continue
+        if isinstance(val, bool) or not isinstance(val, int) or val < 0:
+            raise SystemExit(f"--blast-radius-json: issue #{key} radius must be a non-negative integer or null")
+        out[int(key)] = val
+    return out
+
+
+def code_impact_radius(
+    symbols: list[str],
+    code_root: Path,
+    footnote_bin: str | None,
+    runner: Callable[..., subprocess.CompletedProcess] = subprocess.run,
+) -> int | None:
+    """Compute union impacted-file count across named symbols via `footnote code-impact`."""
+    if not footnote_bin or not symbols:
+        return None
+    impacted: set[str] = set()
+    resolved_any = False
+    env = {**os.environ, "FOOTNOTE_CODE_AUTOSYNC": "0"}
+    for sym in symbols[:MAX_IMPACT_SYMBOLS]:
+        cmd = [footnote_bin, "code-impact", sym, "--root", str(code_root), "--depth", "2", "--limit", "200"]
+        try:
+            proc = runner(
+                cmd,
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                timeout=CODE_IMPACT_TIMEOUT_S,
+                check=False,
+                env=env,
+            )
+        except FileNotFoundError:
+            break
+        except (OSError, subprocess.SubprocessError):
+            continue
+        if proc.returncode != 0 or not proc.stdout:
+            continue
+        try:
+            payload = json.loads(proc.stdout)
+        except json.JSONDecodeError:
+            continue
+        if not isinstance(payload, dict):
+            continue
+        sym_files: set[str] = set()
+        found = payload.get("found")
+        if isinstance(found, list):
+            for entry in found:
+                if isinstance(entry, dict) and isinstance(entry.get("path"), str) and entry["path"]:
+                    sym_files.add(entry["path"].replace("\\", "/"))
+        files = payload.get("files")
+        if isinstance(files, list):
+            for entry in files:
+                if isinstance(entry, str) and entry:
+                    sym_files.add(entry.replace("\\", "/"))
+                elif isinstance(entry, dict) and isinstance(entry.get("path"), str) and entry["path"]:
+                    sym_files.add(entry["path"].replace("\\", "/"))
+        if sym_files or (isinstance(found, list) and len(found) > 0):
+            resolved_any = True
+            impacted.update(sym_files)
+    return len(impacted) if resolved_any else None
+
+
+def blast_radii(
+    items: list[ScoredIssue],
+    *,
+    json_path: Path | None = None,
+    code_root: Path | None = None,
+    footnote_bin: str | None = None,
+    runner: Callable[..., subprocess.CompletedProcess] = subprocess.run,
+) -> dict[int, int]:
+    """Resolve per-issue blast radius from JSON overrides or local `footnote code-impact`."""
+    if json_path is not None:
+        return load_blast_radius_json(json_path)
+    if code_root is None:
+        return {}
+    binary = footnote_bin if footnote_bin is not None else shutil.which("footnote")
+    if not binary:
+        print("note: footnote binary not found; blast radius skipped", file=sys.stderr)
+        return {}
+    missing_bin = False
+
+    def _tracked_runner(*args, **kwargs):
+        nonlocal missing_bin
+        try:
+            return runner(*args, **kwargs)
+        except FileNotFoundError:
+            missing_bin = True
+            raise
+
+    out: dict[int, int] = {}
+    for it in items:
+        _, symbols = extract_named_refs(it.body)
+        if not symbols:
+            continue
+        radius = code_impact_radius(symbols, code_root, binary, runner=_tracked_runner)
+        if missing_bin:
+            print("note: footnote binary not found; blast radius skipped", file=sys.stderr)
+            break
+        if radius is not None:
+            out[it.number] = radius
+    return out
+
+
 def propose_tier(
-    issue: ScoredIssue, body: str = "", ladders: dict | None = None, seats: tuple[str, ...] | None = None
+    issue: ScoredIssue,
+    body: str = "",
+    ladders: dict | None = None,
+    seats: tuple[str, ...] | None = None,
+    blast_radius: int | None = None,
 ) -> TierProposal:
     """Propose a difficulty tier and advisory provider/model for an issue (shadow mode)."""
     active_ladders = ladders if ladders is not None else load_ladders()
     text_body = body if body else issue.body
     cleaned = _strip_issue_boilerplate(text_body)
     scope_prob = _section_text(cleaned, ("problem", "scope")) or cleaned
+    paths, symbols = extract_named_refs(text_body)
+    named_count = len(paths) + len(symbols)
     labels_set = set(issue.labels)
     title_lower = issue.title.lower()
     title_words = set(re.findall(r"[a-z0-9-]+", title_lower))
     scope_lower = scope_prob.lower()
     scope_words = set(re.findall(r"[a-z0-9-]+", scope_lower))
     is_docs = "docs" in labels_set or title_lower.startswith("docs")
+    signals: list[str] = []
 
     def _finish(tier: str, floor: bool, reason: str) -> TierProposal:
         provider, model = _select_provider_model(issue.labels, tier, active_ladders, seats)
-        return TierProposal(tier=tier, floor=floor, reason=reason, provider=provider, model=model)
+        return TierProposal(
+            tier=tier,
+            floor=floor,
+            reason=reason,
+            provider=provider,
+            model=model,
+            named_paths=named_count,
+            blast_radius=blast_radius,
+            signals=list(signals),
+        )
 
     for lbl in issue.labels:
         if lbl in FLOOR_LABELS:
+            signals.append(f"guardrail_floor:{lbl}")
             return _finish("reasoning", True, f"guardrail floor: label `{lbl}`")
     if cue := _hit_cue(TITLE_FLOOR_CUES, title_lower, title_words):
+        signals.append(f"guardrail_floor:{cue}")
         return _finish("reasoning", True, f"guardrail floor: `{cue}`")
     if not is_docs:
         if cue := _hit_cue(BODY_FLOOR_CUES, scope_lower, scope_words):
+            signals.append(f"guardrail_floor:{cue}")
             return _finish("reasoning", True, f"guardrail floor: `{cue}`")
         if ("long-lived token" in title_lower or "secret" in scope_words) and "ci" in title_words:
+            signals.append("guardrail_floor:secret")
             return _finish("reasoning", True, "guardrail floor: `secret`")
 
+    # Collect structural escalation signals (#263): blast radius takes priority over named paths.
+    reasoning_struct_reason: str | None = None
+    executor_struct_reason: str | None = None
+    if blast_radius is not None:
+        if blast_radius >= BLAST_RADIUS_REASONING:
+            signals.append(f"blast_radius_reasoning:{blast_radius}")
+            reasoning_struct_reason = f"high blast radius ({blast_radius} >= {BLAST_RADIUS_REASONING})"
+        elif blast_radius >= BLAST_RADIUS_EXECUTOR:
+            signals.append(f"blast_radius_executor:{blast_radius}")
+            executor_struct_reason = f"moderate blast radius ({blast_radius} >= {BLAST_RADIUS_EXECUTOR})"
+    if named_count >= NAMED_PATHS_REASONING:
+        signals.append(f"named_paths_reasoning:{named_count}")
+        if reasoning_struct_reason is None:
+            reasoning_struct_reason = f"many named paths ({named_count} >= {NAMED_PATHS_REASONING})"
+    elif named_count >= NAMED_PATHS_EXECUTOR:
+        signals.append(f"named_paths_executor:{named_count}")
+        if executor_struct_reason is None:
+            executor_struct_reason = f"multiple named paths ({named_count} >= {NAMED_PATHS_EXECUTOR})"
+
     if issue.conf == "low":
+        signals.append("conf:low")
         return _finish("reasoning", False, "low confidence (conf:low)")
     if issue.spd in (1, 2):
+        signals.append(f"spd:{issue.spd}")
         return _finish("reasoning", False, f"low speed (spd:{issue.spd})")
     if issue.lane in ("research", "epic") or "lane:research" in labels_set or "lane:epic" in labels_set:
-        return _finish("reasoning", False, f"lane:{issue.lane or 'research'}")
+        lane_name = issue.lane or "research"
+        signals.append(f"lane:{lane_name}")
+        return _finish("reasoning", False, f"lane:{lane_name}")
     if _has_open_questions(cleaned):
+        signals.append("open_questions")
         return _finish("reasoning", False, "open questions")
 
     if cue := _hit_cue(TITLE_REASONING_CUES, title_lower, title_words):
+        signals.append(f"reasoning_cue:{cue}")
         return _finish("reasoning", False, f"reasoning cue: `{cue}`")
     if cue := _hit_cue(SCOPE_REASONING_CUES, scope_lower, scope_words):
+        signals.append(f"reasoning_cue:{cue}")
         return _finish("reasoning", False, f"reasoning cue: `{cue}`")
     if len(scope_prob) > LONG_SCOPE_CHARS:
+        signals.append(f"long_scope_chars:{len(scope_prob)}")
         return _finish("reasoning", False, f"large scope ({len(scope_prob)} chars)")
+
+    if reasoning_struct_reason is not None:
+        return _finish("reasoning", False, reasoning_struct_reason)
+    if executor_struct_reason is not None:
+        return _finish("executor", False, executor_struct_reason)
 
     mech_cue = _hit_cue(MECHANICAL_CUES, title_lower, title_words)
     if (issue.spd or 0) >= 4 and issue.conf == "high" and (mech_cue or is_docs or len(scope_prob) < 500):
         why = f"mechanical cue: `{mech_cue}`" if mech_cue else ("quick-win docs" if is_docs else f"quick-win (spd:{issue.spd}, conf:high)")
+        signals.append(f"mechanical_cue:{mech_cue}" if mech_cue else ("quick_win_docs" if is_docs else "quick_win"))
         return _finish("mechanical", False, why)
     if (issue.spd or 0) >= 5 and issue.conf == "high":
+        signals.append("trivial")
         return _finish("mechanical", False, f"trivial (spd:{issue.spd}, conf:high)")
     if mech_cue and len(scope_prob) < 300 and (issue.spd or 0) >= 3:
+        signals.append(f"mechanical_cue:{mech_cue}")
         return _finish("mechanical", False, f"mechanical cue: `{mech_cue}`")
 
+    signals.append("default_executor")
     return _finish("executor", False, "standard implementation")
 
 
@@ -493,7 +792,11 @@ def compute_scores(raw_issues: list[dict]) -> tuple[list[ScoredIssue], list[Scor
 
 
 def pick_wave(
-    items: list[ScoredIssue], n: int, mix: str | None = None, seats: tuple[str, ...] | None = None
+    items: list[ScoredIssue],
+    n: int,
+    mix: str | None = None,
+    seats: tuple[str, ...] | None = None,
+    blast: dict[int, int] | None = None,
 ) -> list[dict]:
     """Select an execution wave of up to `n` runnable issues (`Q+B` or `pure`)."""
     if n <= 0:
@@ -547,7 +850,7 @@ def pick_wave(
 
     if effective_mix == "pure":
         _take_disjoint(runnable, n, "Quick Win")
-        return _annotate_tiers(picked, seats)
+        return _annotate_tiers(picked, seats, blast)
 
     quick_only = [it for it in runnable if (it.spd or 0) >= 4]
     _take_disjoint(quick_only, q_target, "Quick Win")
@@ -564,18 +867,25 @@ def pick_wave(
         fallback = [it for it in runnable if it.number not in picked_nums]
         _take_disjoint(fallback, min(n, len(runnable)) - len(picked), "Quick Win")
 
-    return _annotate_tiers(picked, seats)
+    return _annotate_tiers(picked, seats, blast)
 
 
-def _annotate_tiers(picked: list[dict], seats: tuple[str, ...] | None) -> list[dict]:
+def _annotate_tiers(
+    picked: list[dict], seats: tuple[str, ...] | None, blast: dict[int, int] | None = None
+) -> list[dict]:
     ladders = load_ladders()
+    blast_map = blast or {}
     for entry in picked:
-        prop = propose_tier(entry["issue"], ladders=ladders, seats=seats)
+        it = entry["issue"]
+        prop = propose_tier(it, ladders=ladders, seats=seats, blast_radius=blast_map.get(it.number))
         entry["tier"] = prop.tier
         entry["tier_floor"] = prop.floor
         entry["tier_reason"] = prop.reason
         entry["proposed_provider"] = prop.provider
         entry["proposed_model"] = prop.model
+        entry["named_paths"] = prop.named_paths
+        entry["blast_radius"] = prop.blast_radius
+        entry["tier_signals"] = prop.signals
     return picked
 
 
@@ -713,32 +1023,566 @@ def format_wave_table(wave: list[dict]) -> str:
 
 
 def format_tiers_table(
-    items: list[ScoredIssue], ladders: dict | None = None, labels: dict[int, str] | None = None
+    items: list[ScoredIssue],
+    ladders: dict | None = None,
+    labels: dict[int, str] | None = None,
+    blast: dict[int, int] | None = None,
+    seats: tuple[str, ...] | None = None,
 ) -> str:
     if not items:
         return "No matching issues."
     active_ladders = ladders if ladders is not None else load_ladders()
+    blast_map = blast or {}
     header = (
-        f"{'#':>4}  {'Tier':10}  {'Floor':5}  {'Spd':>3} {'Conf':4}  {'Area':15}  "
+        f"{'#':>4}  {'Tier':10}  {'Floor':5}  {'Blast':>5}  {'Spd':>3} {'Conf':4}  {'Area':15}  "
         f"{'Provider / Model':32}  {'Reason':28}  {'Owner':10}  Title"
     )
     owner_labels = labels or {}
     lines = [header, "-" * len(header)]
     for it in items:
-        prop = propose_tier(it, ladders=active_ladders)
+        prop = propose_tier(it, ladders=active_ladders, seats=seats, blast_radius=blast_map.get(it.number))
         spd_s = str(it.spd) if it.spd is not None else "-"
         conf_s = (it.conf or "-")[:4]
         floor_s = "yes" if prop.floor else "-"
+        blast_s = str(prop.blast_radius) if prop.blast_radius is not None else "-"
         pm_s = f"{prop.provider}/{prop.model}"
         lines.append(
-            f"#{it.number:<4} {prop.tier:10}  {floor_s:5}  {spd_s:>3} {conf_s:4}  {it.area:15}  "
+            f"#{it.number:<4} {prop.tier:10}  {floor_s:5}  {blast_s:>5}  {spd_s:>3} {conf_s:4}  {it.area:15}  "
             f"{pm_s:32}  {prop.reason[:28]:28}  {owner_labels.get(it.number, '-'):10}  {it.title}"
         )
-    agree, reviewed = tier_agreement(items, owner_labels, active_ladders)
+    agree, reviewed = tier_agreement(items, owner_labels, active_ladders, blast=blast_map)
     if reviewed:
         lines.append(f"Owner-reviewed: {reviewed} of {len(items)}; proposal agrees on {agree} ({agree / reviewed:.0%}).")
     else:
         lines.append(f"Owner-reviewed: 0 of {len(items)}; record corrections in docs/routing/tier-labels.json.")
+    return "\n".join(lines)
+
+
+def resolve_outcome(
+    tests_passed: bool | None = None,
+    build_passed: bool | None = None,
+    user_reprompted: bool | None = None,
+    escalated: bool = False,
+) -> dict:
+    """Derive outcome status, signal, and confidence in trust order (mirrors crates/core/src/routing.rs)."""
+    if tests_passed is not None:
+        return {
+            "resolved": bool(tests_passed),
+            "signal": "tests_green" if tests_passed else "tests_failed",
+            "confidence": "high",
+            "low_confidence": False,
+        }
+    if build_passed is not None:
+        return {
+            "resolved": bool(build_passed),
+            "signal": "build_green" if build_passed else "build_failed",
+            "confidence": "high",
+            "low_confidence": False,
+        }
+    if escalated:
+        resolved, signal = False, "escalated"
+    elif user_reprompted is True:
+        resolved, signal = False, "reprompted"
+    elif user_reprompted is False:
+        resolved, signal = True, "no_reprompt"
+    else:
+        resolved, signal = True, "no_escalation"
+    return {
+        "resolved": resolved,
+        "signal": signal,
+        "confidence": "low",
+        "low_confidence": True,
+    }
+
+
+def _parse_utc_iso(value: object) -> datetime | None:
+    if not isinstance(value, str):
+        return None
+    text = value.strip()
+    if not text:
+        return None
+    if text.endswith(("Z", "z")):
+        text = text[:-1] + "+00:00"
+    try:
+        dt = datetime.fromisoformat(text)
+    except ValueError:
+        return None
+    if dt.tzinfo is None:
+        return dt.replace(tzinfo=timezone.utc)
+    return dt.astimezone(timezone.utc)
+
+
+def normalize_mr(row: dict) -> dict | None:
+    """Normalize a raw GitLab merge-request payload for merged-MR outcome classification."""
+    if not isinstance(row, dict):
+        return None
+    iid = row.get("iid")
+    if isinstance(iid, bool) or not isinstance(iid, int) or iid <= 0:
+        return None
+    if row.get("state") != "merged":
+        return None
+    merged_at = _parse_utc_iso(row.get("merged_at"))
+    if merged_at is None:
+        return None
+    updated_at = _parse_utc_iso(row.get("updated_at")) or merged_at
+
+    title = str(row.get("title") or "")
+    body = str(row.get("description") if row.get("description") is not None else (row.get("body") or ""))
+    source_branch = str(row.get("source_branch") or "")
+    labels = [
+        lbl["name"] if isinstance(lbl, dict) else str(lbl)
+        for lbl in (row.get("labels") or [])
+        if lbl
+    ]
+
+    issues: list[int] = []
+    seen_issues: set[int] = set()
+    for match in MR_LINK_CLAUSE_RE.finditer(f"{title}\n{body}"):
+        for num_str in ISSUE_NUM_RE.findall(match.group(1)):
+            num = int(num_str)
+            if num not in seen_issues:
+                seen_issues.add(num)
+                issues.append(num)
+    branch_match = BRANCH_ISSUE_RE.match(source_branch)
+    if branch_match:
+        num = int(branch_match.group(1))
+        if num not in seen_issues:
+            seen_issues.add(num)
+            issues.append(num)
+
+    shas: list[str] = []
+    seen_shas: set[str] = set()
+    for key in ("merge_commit_sha", "squash_commit_sha", "sha"):
+        raw_sha = row.get(key)
+        if isinstance(raw_sha, str):
+            cleaned_sha = raw_sha.strip().lower()
+            if len(cleaned_sha) >= 8 and cleaned_sha not in seen_shas:
+                seen_shas.add(cleaned_sha)
+                shas.append(cleaned_sha)
+
+    return {
+        "number": iid,
+        "title": title,
+        "body": body,
+        "url": str(row.get("web_url") or row.get("url") or ""),
+        "labels": labels,
+        "source_branch": source_branch,
+        "merged_at": merged_at,
+        "updated_at": updated_at,
+        "issues": issues,
+        "shas": shas,
+    }
+
+
+def load_mrs_input(path: Path) -> list[dict]:
+    """Load raw GitLab MR payloads from an offline JSON list or `{"merge_requests": [...]}`."""
+    try:
+        raw = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, UnicodeDecodeError, json.JSONDecodeError) as exc:
+        raise SystemExit(f"--mrs-input: {exc}") from exc
+    if isinstance(raw, list):
+        return raw
+    if isinstance(raw, dict) and isinstance(raw.get("merge_requests"), list):
+        return raw["merge_requests"]
+    raise SystemExit('--mrs-input: expected a JSON list or {"merge_requests": [...]}')
+
+
+def fetch_merged_mrs(
+    project: str,
+    client: GitLab | None = None,
+    limit: int = 200,
+    since_days: int = 60,
+    now: datetime | None = None,
+) -> list[dict]:
+    """Fetch merged MRs updated within `since_days`, newest first, normalized."""
+    client = client or GitLab()
+    ref_now = now if now is not None else datetime.now(timezone.utc)
+    updated_after = (ref_now - timedelta(days=since_days)).isoformat().replace("+00:00", "Z")
+    rows = client.paginate(
+        f"/projects/{project_ref(project)}/merge_requests",
+        {
+            "state": "merged",
+            "scope": "all",
+            "order_by": "updated_at",
+            "sort": "desc",
+            "updated_after": updated_after,
+        },
+        limit=limit,
+    )
+    return [m for r in rows if (m := normalize_mr(r)) is not None]
+
+
+def _mentions_mr(text: str, mr_number: int) -> bool:
+    return re.search(rf"(?<!\w)!{mr_number}\b", text) is not None
+
+
+def _is_revert_of(candidate: dict, target: dict) -> bool:
+    if candidate["number"] == target["number"]:
+        return False
+    if not REVERT_RE.match(candidate["title"].strip()):
+        return False
+    if candidate["merged_at"] <= target["merged_at"]:
+        return False
+    cand_text = f"{candidate['title']}\n{candidate['body']}"
+    cand_lower = cand_text.lower()
+    if any(sha[:8] in cand_lower for sha in target["shas"]):
+        return True
+    if _mentions_mr(cand_text, target["number"]):
+        return True
+    return candidate["title"].strip() == f'Revert "{target["title"].strip()}"'
+
+
+def _is_fix_followup(candidate: dict, target: dict, rework_window: timedelta) -> bool:
+    if candidate["number"] == target["number"]:
+        return False
+    if not FIX_TITLE_RE.match(candidate["title"].strip()):
+        return False
+    delta = candidate["merged_at"] - target["merged_at"]
+    if not (timedelta(0) < delta <= rework_window):
+        return False
+    if set(target["issues"]) & set(candidate["issues"]):
+        return True
+    return _mentions_mr(f"{candidate['title']}\n{candidate['body']}", target["number"])
+
+
+def classify_merged(
+    mrs: list[dict],
+    now: datetime,
+    rework_days: int = 14,
+    limit_hit: bool = False,
+) -> list[dict]:
+    """Classify normalized merged MRs into resolved, reworked, pending, revert, or unjudged."""
+    rework_window = timedelta(days=rework_days)
+    cutoff = min((m["updated_at"] for m in mrs), default=None) if limit_hit else None
+    out: list[dict] = []
+
+    for mr in sorted(mrs, key=lambda m: (m["merged_at"], m["number"])):
+        if REVERT_RE.match(mr["title"].strip()):
+            out.append({**mr, "status": "revert", "status_reason": "revert MR"})
+            continue
+
+        reverter = next((cand for cand in mrs if _is_revert_of(cand, mr)), None)
+        if reverter is not None:
+            out.append({**mr, "status": "reworked", "status_reason": f"reverted by !{reverter['number']}"})
+            continue
+
+        fixer = next((cand for cand in mrs if _is_fix_followup(cand, mr, rework_window)), None)
+        if fixer is not None:
+            out.append({**mr, "status": "reworked", "status_reason": f"fix follow-up !{fixer['number']}"})
+            continue
+
+        if limit_hit and cutoff is not None and mr["merged_at"] <= cutoff:
+            out.append({**mr, "status": "unjudged", "status_reason": "truncated by --mr-limit"})
+            continue
+
+        if (now - mr["merged_at"]) < rework_window:
+            out.append({**mr, "status": "pending", "status_reason": f"within {rework_days}d rework window"})
+            continue
+
+        out.append({**mr, "status": "resolved", "status_reason": f"no rework within {rework_days}d"})
+
+    return out
+
+
+def _synthetic_issue_from_mr(mr: dict) -> ScoredIssue:
+    area, bench_only = extract_area(mr["labels"])
+    val_raw = _extract_scoped_label(mr["labels"], "val:")
+    spd_raw = _extract_scoped_label(mr["labels"], "spd:")
+    conf = _extract_scoped_label(mr["labels"], "conf:")
+    lane = _extract_scoped_label(mr["labels"], "lane:")
+    return ScoredIssue(
+        number=mr["issues"][0] if mr["issues"] else mr["number"],
+        title=mr["title"],
+        url=mr["url"],
+        labels=list(mr["labels"]),
+        area=area,
+        is_bench_only=bench_only,
+        val=int(val_raw) if val_raw and val_raw.isdigit() else None,
+        spd=int(spd_raw) if spd_raw and spd_raw.isdigit() else None,
+        conf=conf if conf in CONF_MULT else None,
+        lane=lane,
+        body=mr["body"],
+    )
+
+
+def build_routing_records(
+    project: str,
+    classified: list[dict],
+    now: datetime,
+    issues_by_num: dict[int, ScoredIssue] | None = None,
+    ladders: dict | None = None,
+    seats: tuple[str, ...] | None = None,
+    blast: dict[int, int] | None = None,
+) -> tuple[list[tuple[dict, dict]], list[dict]]:
+    """Build `#267` `(decision, outcome)` record pairs and safe display rows for classified MRs."""
+    active_ladders = ladders if ladders is not None else load_ladders()
+    issue_map = issues_by_num or {}
+    blast_map = blast or {}
+    proj_hash = hashlib.sha256(project.encode("utf-8")).hexdigest()[:8]
+    ts_ms = int(now.timestamp() * 1000)
+
+    pairs: list[tuple[dict, dict]] = []
+    rows: list[dict] = []
+
+    for mr in classified:
+        linked_num = next((n for n in mr["issues"] if n in issue_map), mr["issues"][0] if mr["issues"] else None)
+        status = mr["status"]
+        if status not in ("resolved", "reworked"):
+            rows.append(
+                {
+                    "mr": mr["number"],
+                    "issue": linked_num,
+                    "status": status,
+                    "tier": None,
+                    "provider": None,
+                    "model": None,
+                    "decision_id": None,
+                    "reason": mr["status_reason"],
+                }
+            )
+            continue
+
+        target_issue = issue_map.get(linked_num) if linked_num is not None else None
+        if target_issue is None:
+            target_issue = _synthetic_issue_from_mr(mr)
+        radius = blast_map.get(linked_num) if linked_num is not None else None
+        prop = propose_tier(target_issue, ladders=active_ladders, seats=seats, blast_radius=radius)
+        decision_id = f"mr-{proj_hash}-{mr['number']}"
+
+        task_bytes = f"{target_issue.title}\n\n{target_issue.body}".encode("utf-8")
+        task_sha256 = hashlib.sha256(task_bytes).hexdigest()
+        sig = parse_signature(mr["body"])
+        used_model = sig[1].strip() or None if sig is not None else None
+        advisory = bool(active_ladders.get(prop.provider, {}).get("advisory_only"))
+
+        decision = {
+            "kind": "decision",
+            "decision_id": decision_id,
+            "ts_ms": ts_ms,
+            "session": None,
+            "client": "backlog_rank",
+            "task_sha256": task_sha256,
+            "task_len": len(task_bytes),
+            "provider": prop.provider,
+            "provider_source": None,
+            "tier": prop.tier,
+            "floor": prop.floor,
+            "advisory": advisory,
+            "chosen_model": prop.model,
+            "used_model": used_model,
+            "seat": prop.provider,
+            "reason": f"backlog_rank retro shadow: {prop.reason}",
+            "shadow": True,
+        }
+        outcome_sig = resolve_outcome(
+            tests_passed=None,
+            build_passed=None,
+            user_reprompted=(status == "reworked"),
+            escalated=False,
+        )
+        outcome = {
+            "kind": "outcome",
+            "decision_id": decision_id,
+            "ts_ms": ts_ms,
+            "model_used": used_model,
+            "task_class": prop.tier,
+            "turns": 1,
+            "retries": 0,
+            "escalations": 0,
+            "escalated_to": None,
+            "billed": {},
+            "cost_source": "billed",
+            **outcome_sig,
+        }
+        pairs.append((decision, outcome))
+        rows.append(
+            {
+                "mr": mr["number"],
+                "issue": linked_num,
+                "status": status,
+                "tier": prop.tier,
+                "provider": prop.provider,
+                "model": prop.model,
+                "decision_id": decision_id,
+                "reason": mr["status_reason"],
+            }
+        )
+
+    return pairs, rows
+
+
+def _reject_routing_symlinks(path: Path) -> None:
+    for candidate in (path, Path(f"{path}.1"), Path(f"{path}.lock")):
+        if candidate.is_symlink():
+            raise SystemExit(f"refusing symlink routing log path: {candidate}")
+
+
+def _scan_routing_log(path: Path) -> tuple[set[str], set[str]]:
+    """Stream `<path>.1` then `<path>` collecting seen `decision_id` sets by record kind."""
+    _reject_routing_symlinks(path)
+    seen_decisions: set[str] = set()
+    seen_outcomes: set[str] = set()
+    for generation in (Path(f"{path}.1"), path):
+        if not generation.exists():
+            continue
+        with open(generation, "rb") as fh:
+            while True:
+                raw = fh.readline(MAX_LINE_BYTES + 1)
+                if not raw:
+                    break
+                if len(raw) > MAX_LINE_BYTES:
+                    if not raw.endswith(b"\n"):
+                        while True:
+                            chunk = fh.readline(65536)
+                            if not chunk or chunk.endswith(b"\n"):
+                                break
+                    continue
+                try:
+                    text = raw.decode("utf-8").strip()
+                except UnicodeDecodeError:
+                    continue
+                if not text:
+                    continue
+                try:
+                    obj = json.loads(text)
+                except json.JSONDecodeError:
+                    continue
+                if not isinstance(obj, dict):
+                    continue
+                kind = obj.get("kind")
+                did = obj.get("decision_id")
+                if isinstance(did, str) and did:
+                    if kind == "decision":
+                        seen_decisions.add(did)
+                    elif kind == "outcome":
+                        seen_outcomes.add(did)
+    return seen_decisions, seen_outcomes
+
+
+@contextlib.contextmanager
+def _lock_routing_log(lock_path: Path):
+    if lock_path.is_symlink():
+        raise SystemExit(f"refusing symlink routing log path: {lock_path}")
+    fd = os.open(str(lock_path), os.O_RDWR | os.O_CREAT, 0o600)
+    locked = False
+    try:
+        if os.name == "nt":
+            # shortcut: msvcrt.locking locks byte 0; interop with Rust's LockFileEx on Windows is unverified.
+            import msvcrt
+
+            try:
+                os.lseek(fd, 0, os.SEEK_SET)
+                msvcrt.locking(fd, msvcrt.LK_LOCK, 1)
+                locked = True
+            except OSError as exc:
+                raise SystemExit("routing log busy") from exc
+        else:
+            import fcntl
+
+            try:
+                fcntl.flock(fd, fcntl.LOCK_EX)
+                locked = True
+            except OSError as exc:
+                raise SystemExit("routing log busy") from exc
+        yield
+    finally:
+        if locked:
+            if os.name == "nt":
+                import msvcrt
+
+                try:
+                    os.lseek(fd, 0, os.SEEK_SET)
+                    msvcrt.locking(fd, msvcrt.LK_UNLCK, 1)
+                except OSError:
+                    pass
+            else:
+                import fcntl
+
+                try:
+                    fcntl.flock(fd, fcntl.LOCK_UN)
+                except OSError:
+                    pass
+        os.close(fd)
+
+
+def _rotate_if_full(live: Path, backup: Path, max_bytes: int) -> None:
+    try:
+        size = live.stat().st_size
+    except FileNotFoundError:
+        return
+    if size <= 0 or size < max_bytes:
+        return
+    if backup.is_symlink():
+        raise SystemExit(f"refusing symlink routing log path: {backup}")
+    try:
+        os.replace(live, backup)
+    except OSError as exc:
+        if os.name == "nt" and (isinstance(exc, PermissionError) or getattr(exc, "winerror", None) in (5, 32, 33)):
+            return
+        raise
+
+
+def append_routing_records(
+    path: Path,
+    pairs: list[tuple[dict, dict]],
+    max_bytes: int = MAX_LOG_BYTES,
+) -> tuple[int, int]:
+    """Safely append deduplicated `(decision, outcome)` pairs to `routing.jsonl` with locking and rotation."""
+    live = Path(path)
+    backup = Path(f"{live}.1")
+    lock_file = Path(f"{live}.lock")
+    _reject_routing_symlinks(live)
+    live.parent.mkdir(parents=True, exist_ok=True)
+
+    recorded = 0
+    already_recorded = 0
+    with _lock_routing_log(lock_file):
+        _reject_routing_symlinks(live)
+        seen_decisions, seen_outcomes = _scan_routing_log(live)
+        for dec, out in pairs:
+            did = out["decision_id"]
+            if did in seen_outcomes:
+                already_recorded += 1
+                continue
+            _rotate_if_full(live, backup, max_bytes)
+            to_write = [out] if did in seen_decisions else [dec, out]
+            for rec in to_write:
+                payload = (json.dumps(rec, separators=(",", ":"), ensure_ascii=False) + "\n").encode("utf-8")
+                with open(live, "a+b") as fh:
+                    fh.seek(0, os.SEEK_END)
+                    if fh.tell() > 0:
+                        fh.seek(-1, os.SEEK_END)
+                        if fh.read(1) != b"\n":
+                            fh.seek(0, os.SEEK_END)
+                            fh.write(b"\n")
+                    fh.seek(0, os.SEEK_END)
+                    fh.write(payload)
+                    fh.flush()
+                    os.fsync(fh.fileno())
+            seen_decisions.add(did)
+            seen_outcomes.add(did)
+            recorded += 1
+    return recorded, already_recorded
+
+
+def format_merged_table(rows: list[dict]) -> str:
+    if not rows:
+        return "No merged MRs found."
+    header = (
+        f"{'!MR':>6}  {'#Issue':>6}  {'Status':8}  {'Tier':10}  "
+        f"{'Provider/Model':32}  {'decision_id':20}  Reason"
+    )
+    lines = [header, "-" * len(header)]
+    for row in rows:
+        mr_s = f"!{row['mr']}"
+        issue_s = f"#{row['issue']}" if row["issue"] is not None else "-"
+        tier_s = row["tier"] or "-"
+        pm_s = f"{row['provider']}/{row['model']}" if row["provider"] and row["model"] else "-"
+        did_s = row["decision_id"] or "-"
+        lines.append(
+            f"{mr_s:>6}  {issue_s:>6}  {row['status']:8}  {tier_s:10}  "
+            f"{pm_s:32}  {did_s:20}  {row['reason']}"
+        )
     return "\n".join(lines)
 
 
@@ -1008,7 +1852,7 @@ def main() -> int:
     parser.add_argument("--input", type=Path, default=None, help="Offline JSON snapshot of normalized issues (number,title,labels,body,url)")
     parser.add_argument("--bootstrap-labels", action="store_true", help="Create/update the 16 score/lane labels on GitLab")
     parser.add_argument("--apply-json", type=Path, default=None, help="Apply val/spd/conf/lane labels from JSON mapping")
-    parser.add_argument("--dry-run", action="store_true", help="Preview --apply-json label edits without writing")
+    parser.add_argument("--dry-run", action="store_true", help="Preview --apply-json or --record-merged edits without writing")
     parser.add_argument("--untriaged", action="store_true", help="List open non-epic issues missing val:* or spd:*")
     parser.add_argument("--top", type=int, default=None, metavar="N", help="Print top N runnable issues")
     parser.add_argument("--all", action="store_true", help="Print all scored runnable issues")
@@ -1018,24 +1862,56 @@ def main() -> int:
     parser.add_argument("--tiers", action="store_true", help="Print shadow-mode tier proposals for all open non-epic issues")
     parser.add_argument("--seats", default=None, help="Providers available now, comma-separated (anthropic,openai,google); wave and tier proposals use only these")
     parser.add_argument("--labels", type=Path, default=None, help="Owner tier labels JSON (default: docs/routing/tier-labels.json)")
+    parser.add_argument("--blast-radius-json", type=Path, default=None, help="JSON map of issue number -> blast radius int (or null)")
+    parser.add_argument("--code-root", type=Path, default=None, help="Repo root indexed with Footnote Code for `footnote code-impact` blast radius")
+    parser.add_argument("--footnote-bin", default=None, help="Path to `footnote` binary for `--code-root` blast radius (default: PATH lookup)")
+    parser.add_argument("--record-merged", action="store_true", help="Classify merged MRs and record #267 routing decision+outcome pairs")
+    parser.add_argument("--mrs-input", type=Path, default=None, help="Offline JSON list or {\"merge_requests\": [...]} of raw GitLab MR payloads")
+    parser.add_argument("--routing-log", type=Path, default=None, help="Target routing.jsonl path for --record-merged (required unless --dry-run)")
+    parser.add_argument("--rework-days", type=int, default=14, metavar="N", help="Observation window in days for fix follow-up rework detection (default: 14)")
+    parser.add_argument("--since-days", type=int, default=60, metavar="N", help="Lookback window in days for fetching merged MRs (default: 60)")
+    parser.add_argument("--mr-limit", type=int, default=200, metavar="N", help="Maximum merged MRs to fetch from GitLab (default: 200)")
+    parser.add_argument("--now", default=None, help="UTC ISO-8601 clock override for deterministic --record-merged runs")
     parser.add_argument("--html", type=Path, default=None, help="Write standalone 2D Value x Speed HTML matrix report")
     parser.add_argument("--format", choices=("table", "json"), default="table", help="Output format")
     args = parser.parse_args()
 
-    repo = args.project or ("offline" if args.input else detect_project(None))
+    now_dt: datetime | None = None
+    if args.record_merged:
+        if args.routing_log is None and not args.dry_run:
+            raise SystemExit("--record-merged needs --routing-log PATH or --dry-run")
+        if args.rework_days < 0:
+            raise SystemExit("--rework-days must be >= 0")
+        if args.since_days <= 0:
+            raise SystemExit("--since-days must be > 0")
+        if args.mr_limit <= 0:
+            raise SystemExit("--mr-limit must be > 0")
+        if args.now is not None:
+            now_dt = _parse_utc_iso(args.now)
+            if now_dt is None:
+                raise SystemExit(f"--now: invalid ISO-8601 timestamp {args.now!r}")
+        else:
+            now_dt = datetime.now(timezone.utc)
+
+    repo = args.project or ("offline" if (args.input or args.mrs_input) else detect_project(None))
     if args.bootstrap_labels:
         bootstrap_labels(repo)
-        if not (args.apply_json or args.untriaged or args.top or args.all or args.pick or args.html):
+        if not (args.apply_json or args.untriaged or args.record_merged or args.top or args.all or args.pick or args.html):
             return 0
 
-    raw_issues = json.loads(args.input.read_text(encoding="utf-8")) if args.input else fetch_open_issues(repo)
+    if args.input:
+        raw_issues = json.loads(args.input.read_text(encoding="utf-8"))
+    elif args.record_merged and args.mrs_input is not None:
+        raw_issues = []
+    else:
+        raw_issues = fetch_open_issues(repo)
 
     if args.apply_json:
         if args.input:
             raise SystemExit("--apply-json cannot be used with offline --input")
         updated, skipped = apply_triage_json(repo, args.apply_json, raw_issues, dry_run=args.dry_run)
         print(f"apply-json complete: {updated} updated, {skipped} unchanged/skipped")
-        if not (args.untriaged or args.top or args.all or args.pick or args.html):
+        if not (args.untriaged or args.record_merged or args.top or args.all or args.pick or args.html):
             return 0
         raw_issues = fetch_open_issues(repo)
 
@@ -1057,8 +1933,100 @@ def main() -> int:
                 print(f"  #{it.number:<4} [{it.area}] {it.title}")
         return 0
 
+    blast = blast_radii(
+        scored,
+        json_path=args.blast_radius_json,
+        code_root=args.code_root,
+        footnote_bin=args.footnote_bin,
+    )
+
+    if args.record_merged:
+        assert now_dt is not None
+        if args.mrs_input is not None:
+            raw_mrs = load_mrs_input(args.mrs_input)
+            mrs = [m for r in raw_mrs if (m := normalize_mr(r)) is not None]
+            skipped_raw = len(raw_mrs) - len(mrs)
+            limit_hit = False
+        else:
+            mrs = fetch_merged_mrs(repo, limit=args.mr_limit, since_days=args.since_days, now=now_dt)
+            skipped_raw = 0
+            limit_hit = len(mrs) >= args.mr_limit
+
+        classified = classify_merged(mrs, now=now_dt, rework_days=args.rework_days, limit_hit=limit_hit)
+        issues_by_num = {it.number: it for it in scored}
+        ladders = load_ladders()
+        pairs, rows = build_routing_records(
+            repo, classified, now=now_dt, issues_by_num=issues_by_num, ladders=ladders, seats=seats, blast=blast
+        )
+
+        pending = sum(1 for c in classified if c["status"] == "pending")
+        reworked = sum(1 for c in classified if c["status"] == "reworked")
+        unjudged = sum(1 for c in classified if c["status"] == "unjudged")
+        reverts = sum(1 for c in classified if c["status"] == "revert")
+        skipped = skipped_raw + reverts
+
+        if args.dry_run:
+            if args.routing_log is not None:
+                seen_decisions, seen_outcomes = _scan_routing_log(args.routing_log)
+            else:
+                seen_decisions, seen_outcomes = set(), set()
+            dry_records: list[dict] = []
+            recorded = 0
+            already = 0
+            for dec, out in pairs:
+                did = out["decision_id"]
+                if did in seen_outcomes:
+                    already += 1
+                    continue
+                if did not in seen_decisions:
+                    dry_records.append(dec)
+                dry_records.append(out)
+                seen_decisions.add(did)
+                seen_outcomes.add(did)
+                recorded += 1
+            summary_dict = {
+                "recorded": recorded,
+                "already": already,
+                "pending": pending,
+                "reworked": reworked,
+                "unjudged": unjudged,
+                "skipped": skipped,
+            }
+            summary_line = (
+                f"recorded {recorded}, already {already}, pending {pending}, "
+                f"reworked {reworked}, unjudged {unjudged}, skipped {skipped}"
+            )
+            if args.format == "json":
+                print(json.dumps({"records": dry_records, "summary": summary_dict, "items": rows}, indent=2))
+            else:
+                for rec in dry_records:
+                    print(json.dumps(rec, separators=(",", ":"), ensure_ascii=False))
+                print(format_merged_table(rows), file=sys.stderr)
+                print(summary_line, file=sys.stderr)
+        else:
+            assert args.routing_log is not None
+            recorded, already = append_routing_records(args.routing_log, pairs)
+            summary_dict = {
+                "recorded": recorded,
+                "already": already,
+                "pending": pending,
+                "reworked": reworked,
+                "unjudged": unjudged,
+                "skipped": skipped,
+            }
+            summary_line = (
+                f"recorded {recorded}, already {already}, pending {pending}, "
+                f"reworked {reworked}, unjudged {unjudged}, skipped {skipped}"
+            )
+            if args.format == "json":
+                print(json.dumps({"summary": summary_dict, "items": rows}, indent=2))
+            else:
+                print(format_merged_table(rows))
+                print(summary_line)
+        return 0
+
     if args.html:
-        wave_for_html = pick_wave(scored, args.pick or 4, args.mix, seats)
+        wave_for_html = pick_wave(scored, args.pick or 4, args.mix, seats, blast=blast)
         args.html.parent.mkdir(parents=True, exist_ok=True)
         args.html.write_text(build_html_report(repo, scored, wave_for_html), encoding="utf-8")
         print(f"Wrote HTML matrix to {args.html}")
@@ -1068,7 +2036,7 @@ def main() -> int:
         if args.format == "json":
             rows = []
             for it in scored:
-                prop = propose_tier(it, ladders=ladders, seats=seats)
+                prop = propose_tier(it, ladders=ladders, seats=seats, blast_radius=blast.get(it.number))
                 rows.append({
                     **asdict(it),
                     "tier": prop.tier,
@@ -1076,15 +2044,18 @@ def main() -> int:
                     "tier_reason": prop.reason,
                     "proposed_provider": prop.provider,
                     "proposed_model": prop.model,
+                    "named_paths": prop.named_paths,
+                    "blast_radius": prop.blast_radius,
+                    "tier_signals": prop.signals,
                     "owner_tier": owner_labels.get(it.number),
                 })
             print(json.dumps(rows, indent=2))
         else:
-            print(format_tiers_table(scored, ladders=ladders, labels=owner_labels))
+            print(format_tiers_table(scored, ladders=ladders, labels=owner_labels, blast=blast, seats=seats))
         return 0
 
     if args.pick is not None:
-        wave = pick_wave(scored, args.pick, args.mix, seats)
+        wave = pick_wave(scored, args.pick, args.mix, seats, blast=blast)
         if args.format == "json":
             print(
                 json.dumps(
@@ -1096,6 +2067,9 @@ def main() -> int:
                             "tier_reason": e["tier_reason"],
                             "proposed_provider": e["proposed_provider"],
                             "proposed_model": e["proposed_model"],
+                            "named_paths": e["named_paths"],
+                            "blast_radius": e["blast_radius"],
+                            "tier_signals": e["tier_signals"],
                             **asdict(e["issue"]),
                         }
                         for e in wave
