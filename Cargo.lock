@@ -1001,6 +1001,7 @@ dependencies = [
  "ignore",
  "libloading",
  "rusqlite",
+ "rustc-hash",
  "serde",
  "serde_json",
  "streaming-iterator",

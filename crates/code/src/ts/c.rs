@@ -4,8 +4,8 @@
 //! made by name or through a member (`ctx->read(..)`). `#include` lines come out as imports, so a call can be resolved to a
 //! definition the caller's headers show it. The linking itself is in `ts/link.rs`.
 use super::{Call, Def, FileFacts, Lang, Link, narrow, range};
+use rustc_hash::{FxHashMap, FxHashSet};
 use serde::{Deserialize, Serialize};
-use std::collections::{HashMap, HashSet};
 use tree_sitter::Node;
 
 /// Types: the grammar's own patterns for them, without its prototype pattern (`function_declarator` also matches a `.h` line).
@@ -25,7 +25,7 @@ const CPP_EXT: &[&str] = &[
 
 /// Folders of the project that hold C++ sources. A `.h` file in one of them is left alone: it is far more likely C++ there,
 /// and the C grammar would read its classes as errors.
-pub(super) fn cpp_dirs<'a>(paths: impl Iterator<Item = &'a String>) -> HashSet<String> {
+pub(super) fn cpp_dirs<'a>(paths: impl Iterator<Item = &'a String>) -> FxHashSet<String> {
     paths
         .filter_map(|p| {
             let (dir, name) = p.rsplit_once('/').unwrap_or(("", p));
@@ -210,8 +210,8 @@ fn function_pointer_member<'t>(d: Node<'t>, leaf: &str) -> Option<Node<'t>> {
 
 /// The names a function declares for itself: parameters and locals (a function pointer among them). A call to one of these
 /// names is a call through that variable, not to a project function.
-fn locals(func: Node, src: &[u8]) -> HashSet<String> {
-    fn declared(d: Node, src: &[u8], out: &mut HashSet<String>) {
+fn locals(func: Node, src: &[u8]) -> FxHashSet<String> {
+    fn declared(d: Node, src: &[u8], out: &mut FxHashSet<String>) {
         match d.kind() {
             "identifier" => {
                 out.insert(text(d, src).into());
@@ -240,7 +240,7 @@ fn locals(func: Node, src: &[u8]) -> HashSet<String> {
             _ => {}
         }
     }
-    let mut out = HashSet::new();
+    let mut out = FxHashSet::default();
     let mut stack = vec![func];
     while let Some(n) = stack.pop() {
         if matches!(n.kind(), "parameter_declaration" | "declaration") {
@@ -364,7 +364,7 @@ fn position(src: &[u8], at: usize) -> [i32; 2] {
 
 /// Everything a C file defines or calls, into `out` (its imports come from the include query).
 pub(super) fn extract(root: Node, src: &[u8], out: &mut FileFacts) {
-    let mut local_names: HashMap<usize, HashSet<String>> = HashMap::new();
+    let mut local_names: FxHashMap<usize, FxHashSet<String>> = FxHashMap::default();
     let mut stack = vec![root];
     while let Some(n) = stack.pop() {
         match n.kind() {
@@ -536,9 +536,9 @@ fn normalize(path: &str) -> Option<String> {
 /// when several end the same way, the ones nearest the includer.
 pub(super) fn visible(
     files: &[(String, Lang, Vec<u8>)],
-    imports: &[HashMap<String, String>],
-) -> Vec<HashSet<usize>> {
-    let mut by_base: HashMap<&str, Vec<usize>> = HashMap::new();
+    imports: &[FxHashMap<String, String>],
+) -> Vec<FxHashSet<usize>> {
+    let mut by_base: FxHashMap<&str, Vec<usize>> = FxHashMap::default();
     for (i, f) in files.iter().enumerate().filter(|(_, f)| f.1 == Lang::C) {
         by_base
             .entry(f.0.rsplit('/').next().unwrap_or(&f.0))
@@ -590,7 +590,7 @@ pub(super) fn visible(
         .collect();
     (0..files.len())
         .map(|i| {
-            let mut seen: HashSet<usize> = HashSet::new();
+            let mut seen: FxHashSet<usize> = FxHashSet::default();
             let mut todo = direct[i].clone();
             while let Some(j) = todo.pop() {
                 if j != i && seen.insert(j) {
@@ -613,7 +613,7 @@ pub(super) fn target(
     cands: &[usize],
     defs: &[Def],
     files: &[(String, Lang, Vec<u8>)],
-    seen: &HashSet<usize>,
+    seen: &FxHashSet<usize>,
 ) -> Option<(usize, &'static str)> {
     let mine: Vec<usize> = cands
         .iter()
