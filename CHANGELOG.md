@@ -7,6 +7,15 @@ section is also its GitHub release notes.
 
 ## [Unreleased]
 
+## 0.26.0 - 2026-12-16
+
+### New
+
+- **Code Architecture Map whole-graph Constellation toggle (#15)**: added an opt-in **Constellation** whole-graph view toggle beside the structured map controls in `apps/launcher/src/CodeMap.jsx` (off by default, deterministic radial + force-relaxed layout in `codeMap/coolView.js`, hover neighbor highlighting, click-to-inspect, theme tokens, and static rendering under `prefers-reduced-motion`).
+- **Landing page 3D interactive particle-wave hero (#47)**: upgraded `site/src/stream.js` to a denser 3D perspective particle wave (`#5FD3C3` on `#09120B`, ~1.9 KB brotli) with depth-attenuated size/alpha, spring-damper pointer perturbation, responsive device caps, `IntersectionObserver` / `visibilitychange` pausing, and a static reduced-motion frame.
+- **`footnote code-unsafe` and `footnote code-boundaries` CLI (#299, #300)**: exposed `footnote code-unsafe [--root <PATH>]` and `footnote code-boundaries [--root <PATH>] [--migrated <FILE>]...` in `src/cli.rs` and `src/app.rs` for C/C++ to Rust migration planning.
+- **Skipped C++ file detection & `lang-cpp` install hint (#386)**: `footnote code-index` now reports `skipped_cpp_files` and `cpp_module_hint` when C++ sources are present and `lang-cpp` is not installed (without downloading anything), and `footnote status` reports `products.code.language_modules.lang_cpp`.
+
 ## 0.25.0 - 2026-12-16
 
 ### New
