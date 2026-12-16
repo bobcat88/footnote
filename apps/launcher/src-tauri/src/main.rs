@@ -9,6 +9,7 @@
 
 mod allowlist;
 mod daemon;
+mod source_location;
 
 use allowlist::{allowed, plain};
 use serde_json::Value;
@@ -483,6 +484,33 @@ fn open_project_folder(path: String) -> Result<(), String> {
         return Err("not a Footnote project".into());
     }
     open_folder(std::path::Path::new(&path))
+}
+
+/// Open a project source file at a specific line in the user's configured editor (#659).
+/// Validates the path stays inside a known Footnote project root and returns a structured
+/// fallback indicator when the file is missing or no editor is configured.
+#[tauri::command(async)]
+fn open_source_location(
+    root: String,
+    path: String,
+    line: Option<u32>,
+    editor: Option<String>,
+) -> Result<Value, String> {
+    let projects = footnote(vec!["projects".into(), "--quick".into()])?;
+    let known = projects["projects"].as_array().is_some_and(|list| {
+        list.iter().any(|p| {
+            p["path"].as_str().is_some_and(|known_path| {
+                known_path == root
+                    || Path::new(known_path).canonicalize().ok()
+                        == Path::new(&root).canonicalize().ok()
+            })
+        })
+    });
+    if !known {
+        return Err("not a Footnote project".into());
+    }
+    source_location::open_source_location(Path::new(&root), &path, line, editor.as_deref())
+        .map(|o| o.to_json())
 }
 
 /// Restart to update (22 Nov 2026): the page has already had the engine download and verify the installer
@@ -2028,6 +2056,7 @@ fn main() {
             open_skill_folder,
             open_receipt,
             open_project_folder,
+            open_source_location,
             browse_folders,
             install_update,
             restart_app,

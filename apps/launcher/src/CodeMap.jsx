@@ -4,6 +4,7 @@ import {
   Boxes,
   ChevronLeft,
   Database,
+  ExternalLink,
   FileCode2,
   FileText,
   KeyRound,
@@ -264,10 +265,22 @@ const IO_ICONS = {
   routes: Route,
 };
 
-export default function CodeMap({ root, project, ioRequested = false, onIoChange }) {
+export default function CodeMap({
+  root,
+  project,
+  ioRequested = false,
+  onIoChange,
+  exec = footnote,
+  openSource,
+  restore,
+  onSnapshot,
+  onNavigate,
+}) {
   const stage = useRef(null), vp = useRef(null), measure = useRef(null);
   const drawn = useRef(null);
   const view = useRef({ x: 0, y: 0, k: 1 });
+  const pendingRestoreRef = useRef(null);
+  const lastRestoreSeq = useRef(0);
   const ioPanelId = useId();
   const ioSearchId = useId();
   const [trail, setTrail] = useState(["engine"]);
@@ -275,6 +288,8 @@ export default function CodeMap({ root, project, ioRequested = false, onIoChange
   const [raw, setRaw] = useState({ loading: true });
   const [level, setLevel] = useState({ loading: true });
   const [sel, setSel] = useState(null);
+  const [sourceNotice, setSourceNotice] = useState("");
+  const [focusedCite, setFocusedCite] = useState(null);
   const [langLayout, setLangLayout] = useState(() => loadLangLayout());
   const setLangMode = useCallback((mode) => {
     const next = saveLangLayout(mode);
@@ -308,7 +323,7 @@ export default function CodeMap({ root, project, ioRequested = false, onIoChange
     if (ioState.status === "ready" && ioReloadSeq === 0) return;
     let live = true;
     setIoState((prev) => ({ ...prev, status: "loading", error: null }));
-    footnote("code-map", "--root", root, "--depth", "0")
+    exec("code-map", "--root", root, "--depth", "0")
       .then((data) => live && setIoState({ status: "ready", data }))
       .catch((err) => live && setIoState({ status: "error", error: String(err) }));
     return () => { live = false; };
@@ -351,9 +366,9 @@ export default function CodeMap({ root, project, ioRequested = false, onIoChange
     let live = true;
     setRaw({ loading: true });
     setLevel((l) => ({ ...l, loading: true }));
-    setSel(null);
+    if (!pendingRestoreRef.current) setSel(null);
     const args = engine ? ["code-map", "--root", root] : ["code-map", "--root", root, "--block", at.slice(6)];
-    footnote(...args)
+    exec(...args)
       .then(async (data) => {
         const L = engine ? engineLevel(data) : filesLevel(data, at.slice(6));
         await document.fonts?.ready;
@@ -362,7 +377,25 @@ export default function CodeMap({ root, project, ioRequested = false, onIoChange
       })
       .catch((err) => live && setRaw({ error: String(err) }));
     return () => { live = false; };
-  }, [root, at]);
+  }, [root, at, exec]);
+
+  // Restore trail, selection, and pan/zoom view when parent history navigates Back/Forward.
+  useEffect(() => {
+    if (!restore || restore.seq === lastRestoreSeq.current) return;
+    lastRestoreSeq.current = restore.seq;
+    const nextTrail = restore.trail?.length ? restore.trail : ["engine"];
+    pendingRestoreRef.current = restore;
+    setTrail(nextTrail);
+    setSel(restore.selectedNodeId ?? null);
+    if (restore.mapView) {
+      view.current = restore.mapView;
+      apply();
+    }
+  }, [restore, apply]);
+
+  useEffect(() => {
+    onSnapshot?.({ trail, selectedNodeId: sel, mapView: view.current });
+  }, [trail, sel, onSnapshot]);
 
   // Lay out and draw whenever level data or language swimlane grouping changes.
   useEffect(() => {
@@ -384,7 +417,19 @@ export default function CodeMap({ root, project, ioRequested = false, onIoChange
     return () => { live = false; };
   }, [raw, langLayout, project, engine]);
 
-  useEffect(() => { if (level.G) fit(); }, [level.G, fit]);
+  useEffect(() => {
+    if (!level.G) return;
+    const pending = pendingRestoreRef.current;
+    if (pending) {
+      pendingRestoreRef.current = null;
+      if (pending.mapView) {
+        view.current = pending.mapView;
+        apply();
+        return;
+      }
+    }
+    fit();
+  }, [level.G, fit, apply]);
   useEffect(() => {
     if (!level.G) return;
     const raf = requestAnimationFrame(() => fit());
@@ -429,8 +474,19 @@ export default function CodeMap({ root, project, ioRequested = false, onIoChange
     }
   }, [level.G, sel, up, down, engine, hops]);
 
-  const go = (to) => setTrail((t) => [...t, to]);
-  const upLevel = useCallback(() => setTrail((t) => (t.length > 1 ? t.slice(0, -1) : t)), []);
+  const go = (to) => {
+    const nextTrail = [...trail, to];
+    setTrail(nextTrail);
+    onNavigate?.({ trail: nextTrail, selectedNodeId: null, mapView: view.current });
+  };
+  const upLevel = useCallback(() => {
+    setTrail((t) => {
+      if (t.length <= 1) return t;
+      const next = t.slice(0, -1);
+      onNavigate?.({ trail: next, selectedNodeId: null, mapView: view.current });
+      return next;
+    });
+  }, [onNavigate]);
   useEffect(() => {
     const key = (e) => {
       if (e.key !== "Escape" || e.target.closest?.("input, select, textarea, [role='listbox']")) return;
@@ -473,10 +529,33 @@ export default function CodeMap({ root, project, ioRequested = false, onIoChange
       }),
     [ioState.data, ioCat, ioDir, ioQuery, activeScopeId, engine],
   );
+  const handleOpenInEditor = async (relPath, line = 1) => {
+    const refText = line && line > 0 ? `${relPath}:${line}` : relPath;
+    try {
+      const res = openSource
+        ? await openSource({ root, path: relPath, line })
+        : typeof window !== "undefined" && "__TAURI_INTERNALS__" in window
+          ? await (await import("@tauri-apps/api/core")).invoke("open_source_location", { root, path: relPath, line })
+          : { opened: false, fallback_copy: true, reference: refText, message: "No editor configured; copied reference instead." };
+      if (res?.opened) {
+        setSourceNotice(`Opened ${res.reference || refText}`);
+      } else {
+        const copyText = res?.reference || refText;
+        navigator?.clipboard?.writeText?.(copyText).catch(() => {});
+        setSourceNotice(`${res?.message || "Could not open file"} — copied ${copyText}`);
+      }
+    } catch (err) {
+      navigator?.clipboard?.writeText?.(refText).catch(() => {});
+      setSourceNotice(`${String(err)} — copied ${refText}`);
+    }
+  };
+
   const focusCitation = (ev) => {
     const cite = typeof ev === "string" ? ev : (ev.cite || `${ev.path}:${ev.line}`);
     const evPath = typeof ev === "string" ? ev.replace(/:\d+$/, "") : ev.path;
+    const evLine = typeof ev === "string" ? Number(ev.match(/:(\d+)$/)?.[1] ?? 1) : (ev.line ?? 1);
     const targetId = nodeIdForEvidence(evPath, L?.nodes, engine);
+    setFocusedCite({ path: evPath, line: evLine, cite });
     if (targetId) {
       setSel(targetId);
       drawn.current?.cards[targetId]?.focus({ preventScroll: true });
@@ -541,14 +620,23 @@ export default function CodeMap({ root, project, ioRequested = false, onIoChange
     <div className="cmap">
       <div className="cmap-bar">
         {!engine && (
-          <button type="button" className="back" onClick={() => setTrail(["engine"])}><ChevronLeft size={14} strokeWidth={2} /> All blocks</button>
+          <button type="button" className="back" onClick={() => {
+            setTrail(["engine"]);
+            onNavigate?.({ trail: ["engine"], selectedNodeId: null, mapView: view.current });
+          }}><ChevronLeft size={14} strokeWidth={2} /> All blocks</button>
         )}
         <nav className="crumbs" aria-label="Zoom level">
           {trail.map((t, i) => (
             <span key={t}>
               {i > 0 && <span className="sep" aria-hidden="true">›</span>}
               <button type="button" aria-current={i === trail.length - 1 ? "page" : undefined}
-                onClick={() => i < trail.length - 1 && setTrail(trail.slice(0, i + 1))}>
+                onClick={() => {
+                  if (i < trail.length - 1) {
+                    const nextTrail = trail.slice(0, i + 1);
+                    setTrail(nextTrail);
+                    onNavigate?.({ trail: nextTrail, selectedNodeId: null, mapView: view.current });
+                  }
+                }}>
                 {t === "engine" ? project : t.slice(6)}
               </button>
             </span>
@@ -668,7 +756,9 @@ export default function CodeMap({ root, project, ioRequested = false, onIoChange
               activeScopeNode={activeScopeNode}
               ioScoped={ioScoped}
               setIoScoped={setIoScoped}
-              notice={ioNotice}
+              focusedCite={focusedCite}
+              onOpenCite={(citeObj) => handleOpenInEditor(citeObj.path, citeObj.line)}
+              notice={sourceNotice || ioNotice}
               onCite={focusCitation}
               onRefresh={() => setIoReloadSeq((n) => n + 1)}
               onClose={toggleIo}
@@ -739,6 +829,19 @@ export default function CodeMap({ root, project, ioRequested = false, onIoChange
                 <div className="stats">{Object.entries(node.stats).map(([k, v]) => <div key={k}>{num(v)}<small>{k}</small></div>)}</div>
               )}
               {node.drill && <button type="button" className="primary" onClick={() => go(node.drill)}>Open its files ↗</button>}
+              {node.kind === "file" && node.path && (
+                <div className="cmap-actions">
+                  <button
+                    type="button"
+                    className="btn primary"
+                    onClick={() => handleOpenInEditor(node.path, 1)}
+                    aria-label={`Open ${node.path} in editor`}
+                  >
+                    <ExternalLink size={13} strokeWidth={2} aria-hidden="true" /> Open in editor
+                  </button>
+                </div>
+              )}
+              {sourceNotice && <p className="cmap-notice" role="status">{sourceNotice}</p>}
               {node.memories?.length > 0 && (
                 <>
                   <h3>Memories anchored here · {node.memoryCount}</h3>
@@ -773,7 +876,7 @@ export default function CodeMap({ root, project, ioRequested = false, onIoChange
       </div>
       <div ref={measure} className="cmap-measure" aria-hidden="true" />
       <div className="sr-only" aria-live="polite">
-        {ioNotice || (node ? `${node.title} selected. ${up.size} affected if it changes, relies on ${down.size}.` : "")}
+        {sourceNotice || ioNotice || (node ? `${node.title} selected. ${up.size} affected if it changes, relies on ${down.size}.` : "")}
       </div>
     </div>
   );
@@ -794,6 +897,8 @@ function IoSplitPane({
   ioScoped,
   setIoScoped,
   notice,
+  focusedCite,
+  onOpenCite,
   onCite,
   onRefresh,
   onClose,
@@ -965,6 +1070,16 @@ function IoSplitPane({
               {ioState.data?.truncated ? " · bounded" : ""}
             </span>
             {notice && <span className="io-notice mono">{notice}</span>}
+            {focusedCite && onOpenCite && (
+              <button
+                type="button"
+                className="io-cite mono"
+                onClick={() => onOpenCite(focusedCite)}
+                aria-label={`Open ${focusedCite.cite} in editor`}
+              >
+                Open in editor
+              </button>
+            )}
           </div>
 
           {filtered.visibleTotal === 0 ? (

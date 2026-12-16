@@ -1,18 +1,221 @@
-import { Suspense, lazy, useEffect, useRef, useState } from "react";
+import { Suspense, lazy, useCallback, useEffect, useRef, useState } from "react";
 import { compactNum, DEFAULT_DIFF_IMPACT_DEPTH, footnote, num, readDeadCode, readDiffImpact } from "./data.js";
 import { Failed, Select, Tabs, Tip, useRead } from "./ui.jsx";
-import { Boxes, ChevronLeft, ChevronRight, FileCode2, FolderGit2, GitFork, Waypoints } from "lucide-react";
+import { Boxes, ChevronLeft, ChevronRight, ExternalLink, FileCode2, FolderGit2, GitFork, Waypoints } from "lucide-react";
 
 const CodeMap = lazy(() => import("./CodeMap.jsx"));
+
+export async function defaultOpenSource({ root, path, line }) {
+  const reference = line && line > 0 ? `${path}:${line}` : path;
+  if (typeof window !== "undefined" && "__TAURI_INTERNALS__" in window) {
+    const { invoke } = await import("@tauri-apps/api/core");
+    return invoke("open_source_location", { root, path, line: line ?? null });
+  }
+  return {
+    status: "no_editor",
+    opened: false,
+    fallback_copy: true,
+    reference,
+    message: "No editor configured; copied reference instead.",
+  };
+}
+
+export async function openOrCopySource({ root, path, line, openSource = defaultOpenSource, onNotice }) {
+  const fallbackRef = line && line > 0 ? `${path}:${line}` : path;
+  try {
+    const res = await openSource({ root, path, line: line ?? null });
+    if (res?.opened) {
+      onNotice?.(`Opened ${res.reference || fallbackRef}`);
+      return res;
+    }
+    const refText = res?.reference || fallbackRef;
+    navigator?.clipboard?.writeText?.(refText).catch(() => {});
+    onNotice?.(`${res?.message || "Could not open file"} — copied ${refText}`);
+    return res ?? { opened: false, fallback_copy: true, reference: refText };
+  } catch (err) {
+    navigator?.clipboard?.writeText?.(fallbackRef).catch(() => {});
+    onNotice?.(`${String(err)} — copied ${fallbackRef}`);
+    return { opened: false, fallback_copy: true, reference: fallbackRef, message: String(err) };
+  }
+}
+
+function useExecRead(args, exec = footnote) {
+  const [state, setState] = useState(() => (args ? { loading: true } : {}));
+  const key = args ? args.join("\u0000") : "";
+  useEffect(() => {
+    if (!args) {
+      setState((prev) => (Object.keys(prev).length === 0 ? prev : {}));
+      return;
+    }
+    let live = true;
+    setState({ loading: true });
+    Promise.resolve()
+      .then(() => exec(...args))
+      .then(
+        (data) => live && setState({ data }),
+        (error) => live && setState({ error: String(error) }),
+      );
+    return () => {
+      live = false;
+    };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [key, exec]);
+  return state;
+}
+
+const sameSymbolTarget = (a, b) =>
+  Boolean(a && b) &&
+  a.root === b.root &&
+  a.file === b.file &&
+  Number(a.line ?? 0) === Number(b.line ?? 0) &&
+  a.symbol === b.symbol;
 
 // Code, by zoom level (DESIGN.md section 11): the architecture map of a project and its blocks' files (CodeMap.jsx), then
 // one symbol's callers and callees.
 // Never the whole graph at once.
-export default function Code({ projects, view, go, exec = footnote }) {
+export default function Code({ projects, view, go, exec = footnote, openSource = defaultOpenSource }) {
   const graphs = (projects?.projects ?? []).filter((p) => p.code_graph && p.exists);
   const [root, setRoot] = useState(null);
   // With several graphs the screen opens on all of them; one graph opens straight on its map.
   const project = graphs.find((p) => p.path === root) ?? (graphs.length === 1 ? graphs[0] : null);
+  const [activeView, setActiveView] = useState(view || "map");
+  const bodyRef = useRef(null);
+  const mapSnapshotRef = useRef({ trail: ["engine"], selectedNodeId: null, mapView: null });
+  const [restoreSeq, setRestoreSeq] = useState(0);
+  const [mapRestore, setMapRestore] = useState(null);
+  const [nav, setNav] = useState(() => ({
+    entries: [
+      {
+        root: project?.path ?? null,
+        view: view || "map",
+        trail: ["engine"],
+        selectedNodeId: null,
+        mapView: null,
+        scrollTop: 0,
+        symbolTarget: null,
+        symbolSide: "both",
+      },
+    ],
+    index: 0,
+  }));
+
+  useEffect(() => {
+    setActiveView(view || "map");
+  }, [view]);
+
+  const currentEntry = nav.entries[nav.index] ?? nav.entries[0];
+  const canBack = nav.index > 0;
+  const canForward = nav.index < nav.entries.length - 1;
+
+  const pushHistory = useCallback(
+    (patch) => {
+      const snap = mapSnapshotRef.current;
+      const scrollTop = bodyRef.current?.scrollTop ?? 0;
+      setNav((prev) => {
+        const cur = prev.entries[prev.index];
+        const updatedCur = {
+          ...cur,
+          root: project?.path ?? cur.root,
+          view: activeView,
+          trail: snap.trail ?? cur.trail,
+          selectedNodeId: snap.selectedNodeId ?? null,
+          mapView: snap.mapView ?? cur.mapView,
+          scrollTop,
+        };
+        const nextEntry = {
+          ...updatedCur,
+          ...patch,
+          scrollTop: patch.scrollTop ?? 0,
+        };
+        const head = [...prev.entries.slice(0, prev.index), updatedCur, nextEntry];
+        return { entries: head, index: head.length - 1 };
+      });
+    },
+    [project?.path, activeView],
+  );
+
+  const navigateHistory = useCallback(
+    (delta) => {
+      const snap = mapSnapshotRef.current;
+      const scrollTop = bodyRef.current?.scrollTop ?? 0;
+      setNav((prev) => {
+        const targetIdx = prev.index + delta;
+        if (targetIdx < 0 || targetIdx >= prev.entries.length) return prev;
+        const cur = prev.entries[prev.index];
+        const updatedCur = {
+          ...cur,
+          root: project?.path ?? cur.root,
+          view: activeView,
+          trail: snap.trail ?? cur.trail,
+          selectedNodeId: snap.selectedNodeId ?? null,
+          mapView: snap.mapView ?? cur.mapView,
+          scrollTop,
+        };
+        const entries = prev.entries.map((e, idx) => (idx === prev.index ? updatedCur : e));
+        const target = entries[targetIdx];
+        if (target.root && target.root !== project?.path) setRoot(target.root);
+        setActiveView(target.view || "map");
+        go?.(target.view || "map");
+        setRestoreSeq((s) => {
+          const nextSeq = s + 1;
+          setMapRestore({
+            seq: nextSeq,
+            trail: target.trail ?? ["engine"],
+            selectedNodeId: target.selectedNodeId ?? null,
+            mapView: target.mapView ?? null,
+          });
+          return nextSeq;
+        });
+        requestAnimationFrame(() => {
+          if (bodyRef.current) bodyRef.current.scrollTop = target.scrollTop ?? 0;
+        });
+        return { entries, index: targetIdx };
+      });
+    },
+    [project?.path, activeView, go],
+  );
+
+  const goBack = useCallback(() => navigateHistory(-1), [navigateHistory]);
+  const goForward = useCallback(() => navigateHistory(1), [navigateHistory]);
+
+  const handleTabChange = (nextView) => {
+    setActiveView(nextView);
+    go?.(nextView);
+    pushHistory({ view: nextView });
+  };
+
+  const inspectSymbol = useCallback(
+    (target) => {
+      if (!target) return;
+      const fullTarget = {
+        project: target.project ?? project?.name ?? "",
+        root: target.root ?? project?.path ?? "",
+        file: target.file ?? "",
+        line: target.line ?? 1,
+        symbol: target.symbol,
+      };
+      setActiveView("symbol");
+      go?.("symbol");
+      pushHistory({ view: "symbol", symbolTarget: fullTarget });
+    },
+    [project?.name, project?.path, go, pushHistory],
+  );
+
+  const selectSymbolTarget = useCallback(
+    (target) => {
+      if (!target || sameSymbolTarget(currentEntry?.symbolTarget, target)) return;
+      pushHistory({ view: "symbol", symbolTarget: target });
+    },
+    [currentEntry?.symbolTarget, pushHistory],
+  );
+
+  const changeSymbolSide = useCallback(
+    (side) => {
+      if (currentEntry?.symbolSide === side) return;
+      pushHistory({ view: "symbol", symbolSide: side });
+    },
+    [currentEntry?.symbolSide, pushHistory],
+  );
 
   if (!projects) return <div className="body"><span className="skel" /></div>;
   if (graphs.length > 1 && !project) return <Graphs graphs={graphs} open={setRoot} />;
@@ -24,20 +227,60 @@ export default function Code({ projects, view, go, exec = footnote }) {
         </p>
       </div>
     );
+  const effectiveView = activeView || "map";
   return (
-    <div className="body">
+    <div
+      className="body"
+      ref={bodyRef}
+      onKeyDown={(e) => {
+        if (e.altKey && !e.ctrlKey && !e.metaKey && !e.target.closest?.("input, select, textarea")) {
+          if (e.key === "ArrowLeft" && canBack) {
+            e.preventDefault();
+            goBack();
+          } else if (e.key === "ArrowRight" && canForward) {
+            e.preventDefault();
+            goForward();
+          }
+        }
+      }}
+    >
       <div className="bar">
         {graphs.length > 1 && (
           <button type="button" className="btn back-btn" onClick={() => setRoot(null)}><ChevronLeft size={14} strokeWidth={2} /> All graphs</button>
         )}
+        <div className="nav-hist" role="group" aria-label="Navigation history">
+          <button
+            type="button"
+            className="btn"
+            onClick={goBack}
+            disabled={!canBack}
+            aria-label="Back in code navigation"
+            title="Back (Alt+Left)"
+          >
+            <ChevronLeft size={14} strokeWidth={2} aria-hidden="true" /> Back
+          </button>
+          <button
+            type="button"
+            className="btn"
+            onClick={goForward}
+            disabled={!canForward}
+            aria-label="Forward in code navigation"
+            title="Forward (Alt+Right)"
+          >
+            Forward <ChevronRight size={14} strokeWidth={2} aria-hidden="true" />
+          </button>
+        </div>
         {graphs.length > 1 ? (
-          <Select value={project.path} options={graphs.map((p) => ({ value: p.path, label: p.name }))} onChange={setRoot}
+          <Select value={project.path} options={graphs.map((p) => ({ value: p.path, label: p.name }))} onChange={(nextRoot) => {
+            setRoot(nextRoot);
+            pushHistory({ root: nextRoot, trail: ["engine"], selectedNodeId: null, mapView: null, symbolTarget: null });
+          }}
             label="Project" icon={FolderGit2} />
         ) : (
           <b>{project.name}</b>
         )}
         <Tabs
-          value={view || "map"}
+          value={effectiveView}
           options={[
             ["map", "Architecture"],
             ["io", "Inputs & Outputs"],
@@ -46,17 +289,27 @@ export default function Code({ projects, view, go, exec = footnote }) {
             ["impact", "Current changes"],
             ["dead", "Unused candidates"],
           ]}
-          onChange={go}
+          onChange={handleTabChange}
           label="Code view"
         />
       </div>
-      {view === "symbol" ? (
-        <Symbol root={project.path} key={project.path} />
-      ) : view === "layers" ? (
+      {effectiveView === "symbol" ? (
+        <Symbol
+          root={project.path}
+          projectName={project.name}
+          target={currentEntry?.symbolTarget}
+          side={currentEntry?.symbolSide ?? "both"}
+          onSelectTarget={selectSymbolTarget}
+          onSideChange={changeSymbolSide}
+          exec={exec}
+          openSource={openSource}
+          key={project.path}
+        />
+      ) : effectiveView === "layers" ? (
         <Layers root={project.path} key={project.path} />
-      ) : view === "impact" ? (
-        <DiffImpact root={project.path} exec={exec} key={project.path} />
-      ) : view === "dead" ? (
+      ) : effectiveView === "impact" ? (
+        <DiffImpact root={project.path} projectName={project.name} exec={exec} onInspectSymbol={inspectSymbol} key={project.path} />
+      ) : effectiveView === "dead" ? (
         <DeadCandidates root={project.path} exec={exec} key={project.path} />
       ) : (
         <Suspense fallback={<span className="skel big" />}>
@@ -64,9 +317,25 @@ export default function Code({ projects, view, go, exec = footnote }) {
             root={project.path}
             project={project.name}
             key={project.path}
-            ioRequested={view === "io"}
+            exec={exec}
+            openSource={openSource}
+            restore={mapRestore}
+            ioRequested={effectiveView === "io"}
+            onSnapshot={(snap) => {
+              mapSnapshotRef.current = snap;
+            }}
+            onNavigate={(snap) => {
+              mapSnapshotRef.current = snap;
+              pushHistory({
+                view: effectiveView,
+                trail: snap.trail,
+                selectedNodeId: snap.selectedNodeId,
+                mapView: snap.mapView,
+              });
+            }}
+            onOpenSymbol={inspectSymbol}
             onIoChange={(open) => {
-              if (!open && view === "io") go("map");
+              if (!open && effectiveView === "io") handleTabChange("map");
             }}
           />
         </Suspense>
@@ -210,18 +479,69 @@ function Layers({ root }) {
   );
 }
 
-function Symbol({ root }) {
-  const [name, setName] = useState("");
-  const [asked, setAsked] = useState(null);
-  const { data, error, loading } = useRead(asked && ["code", asked, "--root", root]);
-  const [i, setI] = useState(0);
-  const [side, setSide] = useState("both");
+function Symbol({
+  root,
+  projectName,
+  target,
+  side = "both",
+  onSelectTarget,
+  onSideChange,
+  exec = footnote,
+  openSource = defaultOpenSource,
+}) {
+  const [name, setName] = useState(target?.symbol ?? "");
+  const [asked, setAsked] = useState(target?.symbol ?? null);
+  const [sourceNotice, setSourceNotice] = useState("");
+  const { data, error, loading } = useExecRead(asked && ["code", asked, "--root", root], exec);
+
+  useEffect(() => {
+    if (target?.symbol) {
+      setName(target.symbol);
+      setAsked(target.symbol);
+    }
+  }, [target?.symbol, target?.file, target?.line]);
+
   const found = data?.symbols ?? [];
-  const s = found[Math.min(i, found.length - 1)];
+  const matchedIdx = (() => {
+    if (!found.length) return 0;
+    if (target?.file) {
+      const exact = found.findIndex(
+        (f) => f.path === target.file && (!target.line || f.lines?.[0] === target.line),
+      );
+      if (exact >= 0) return exact;
+      const byFile = found.findIndex((f) => f.path === target.file);
+      if (byFile >= 0) return byFile;
+    }
+    return 0;
+  })();
+  const s = found[matchedIdx];
+  const symKey = s ? `${root}:${s.path}:${s.lines?.[0] ?? 0}:${s.name}` : "";
+
+  const handleOpenInEditor = () => {
+    if (!s) return;
+    openOrCopySource({
+      root,
+      path: s.path,
+      line: s.lines?.[0] ?? 1,
+      openSource,
+      onNotice: setSourceNotice,
+    });
+  };
+
   return (
     <div className="split">
       <div className="map">
-        <form className="ask" onSubmit={(e) => { e.preventDefault(); const n = name.trim(); if (n) { setI(0); setAsked(n); } }}>
+        <form
+          className="ask"
+          onSubmit={(e) => {
+            e.preventDefault();
+            const n = name.trim();
+            if (n) {
+              setAsked(n);
+              onSelectTarget?.({ project: projectName, root, file: "", line: 0, symbol: n });
+            }
+          }}
+        >
           <label htmlFor="sym" className="sr-only">Symbol name</label>
           <input id="sym" className="input mono" placeholder="A function or type, e.g. lookup" value={name}
             onChange={(e) => setName(e.target.value)} autoComplete="off" spellCheck="false" />
@@ -233,29 +553,86 @@ function Symbol({ root }) {
           <p className="empty">Nothing named <code>{asked}</code> in this project&apos;s graph.</p>
         ) : (
           <>
-            <Tabs value={side} options={SIDES} onChange={setSide} label="Which side" />
-            {side === "up" ? <Radius s={s} root={root} key={s.name} /> : <Ego s={side === "down" ? { ...s, callers: [] } : s} />}
+            <Tabs value={side} options={SIDES} onChange={(next) => onSideChange?.(next)} label="Which side" />
+            {side === "up" ? (
+              <Radius s={s} root={root} projectName={projectName} definitionCount={found.length} exec={exec} key={symKey} />
+            ) : (
+              <Ego s={side === "down" ? { ...s, callers: [] } : s} key={symKey} />
+            )}
           </>
         )}
       </div>
-      <aside className="panel">
+      <aside className="panel" aria-label="Symbol details">
         {s && (
           <>
             {found.length > 1 && (
               <span className="dimmed bar">
                 {found.length} definitions
-                <Select value={i} options={found.map((f, k) => ({ value: k, label: `${f.path}:${f.lines[0]}` }))} onChange={setI}
-                  label="Definition" />
+                <Select
+                  value={matchedIdx}
+                  options={found.map((f, k) => ({ value: k, label: `${f.path}:${f.lines[0]}` }))}
+                  onChange={(k) => {
+                    const picked = found[Number(k)];
+                    if (picked) {
+                      onSelectTarget?.({
+                        project: projectName,
+                        root,
+                        file: picked.path,
+                        line: picked.lines?.[0] ?? 1,
+                        symbol: picked.name,
+                      });
+                    }
+                  }}
+                  label="Definition"
+                />
               </span>
             )}
+            <p className="dimmed mono" data-testid="symbol-identity">
+              {projectName} · {s.path}:{s.lines[0]} · {s.name}
+            </p>
             <h2 className="title mono">{s.name}</h2>
             <p className="mono sig">{s.signature || s.kind}</p>
             <p className="mono dimmed">{s.path}:{s.lines[0]}–{s.lines[1]}</p>
+            <div className="cmap-actions">
+              <button
+                type="button"
+                className="btn primary"
+                onClick={handleOpenInEditor}
+                aria-label={`Open ${s.path} at line ${s.lines?.[0] ?? 1} in editor`}
+              >
+                <ExternalLink size={13} strokeWidth={2} aria-hidden="true" /> Open in editor
+              </button>
+            </div>
+            {sourceNotice && <p className="cmap-notice" role="status">{sourceNotice}</p>}
             {data.stale?.length > 0 && (
               <p className="warn">Changed since indexing: {data.stale.join(", ")}. Run <code>footnote code-index</code>.</p>
             )}
-            <Places label={`Called by · ${s.callers.length}`} items={s.callers} />
-            <Places label={`Calls · ${s.callees.length} in project`} items={s.callees} />
+            <Places
+              label={`Called by · ${s.callers.length}`}
+              items={s.callers}
+              onSelect={(c) =>
+                onSelectTarget?.({
+                  project: projectName,
+                  root,
+                  file: c.path,
+                  line: c.lines?.[0] ?? 1,
+                  symbol: c.name,
+                })
+              }
+            />
+            <Places
+              label={`Calls · ${s.callees.length} in project`}
+              items={s.callees}
+              onSelect={(c) =>
+                onSelectTarget?.({
+                  project: projectName,
+                  root,
+                  file: c.path,
+                  line: c.lines?.[0] ?? 1,
+                  symbol: c.name,
+                })
+              }
+            />
           </>
         )}
       </aside>
@@ -263,16 +640,30 @@ function Symbol({ root }) {
   );
 }
 
-function Places({ label, items }) {
+function Places({ label, items, onSelect }) {
   return (
     <>
       <h3 className="section">{label}</h3>
       {items.length === 0 ? <p className="dimmed">None.</p> : (
         <ul className="plain">
           {items.map((c) => (
-            <li key={c.name + c.path} className="place">
-              <span>{c.name}</span>
-              <span className="mono dimmed">{c.path}:{c.lines[0]}</span>
+            <li key={`${c.name}:${c.path}:${c.lines?.[0] ?? 0}`}>
+              {onSelect ? (
+                <button
+                  type="button"
+                  className="place-btn"
+                  onClick={() => onSelect(c)}
+                  aria-label={`Inspect ${c.name} at ${c.path}:${c.lines?.[0] ?? 1}`}
+                >
+                  <span>{c.name}</span>
+                  <span className="mono dimmed">{c.path}:{c.lines[0]}</span>
+                </button>
+              ) : (
+                <div className="place">
+                  <span>{c.name}</span>
+                  <span className="mono dimmed">{c.path}:{c.lines[0]}</span>
+                </div>
+              )}
             </li>
           ))}
         </ul>
@@ -285,51 +676,67 @@ const SIDES = [["both", "Both sides"], ["up", "Affected if it changes"], ["down"
 
 /** The blast radius upstream (#360): callers by level from `code-impact`, the farthest on the left, the symbol on the right.
  *  The index records levels, not which caller calls which, so one arrow joins each pair of columns. */
-function Radius({ s, root }) {
-  const { data, error, loading } = useRead(["code-impact", s.name, "--root", root]);
+function Radius({ s, root, projectName, definitionCount = 1, exec = footnote }) {
+  const { data, error, loading } = useExecRead(["code-impact", s.name, "--root", root], exec);
   if (error) return <Failed error={error} />;
   if (loading || !data) return <span className="skel" />;
   const levels = [...new Set(data.callers.map((c) => c.level))].sort((a, b) => b - a);
-  if (!levels.length) return <p className="dimmed">Nothing in the project calls <code>{s.name}</code>, so a change stays inside it.</p>;
+  const ambiguous = definitionCount > 1;
+  const ambiguityBanner = ambiguous ? (
+    <p className="warn" role="status">
+      Name-only impact (ambiguous): {num(definitionCount)} definitions share <code>{s.name}</code>. Results may include callers of other definitions, not exclusively <code>{s.path}:{s.lines?.[0] ?? 1}</code>.
+    </p>
+  ) : null;
+  if (!levels.length) {
+    return (
+      <>
+        {ambiguityBanner}
+        <p className="dimmed">Nothing in the project calls <code>{s.name}</code>, so a change stays inside it.</p>
+      </>
+    );
+  }
   const show = 7, cw = 176, gx = 56, rowH = 44, top = 34;
   const cols = [...levels.map((l) => data.callers.filter((c) => c.level === l)), null];
   const tall = Math.max(...cols.map((c) => (c ? Math.min(show, c.length) + (c.length > show ? 1 : 0) : 1)));
   const H = top + tall * rowH + 8, W = cols.length * (cw + gx) - gx;
   const mid = top + (tall * rowH) / 2;
   return (
-    <figure className="ego">
-      <svg viewBox={`0 0 ${W} ${H}`} width="100%" style={{ maxWidth: W }} role="img"
-        aria-label={`${s.name}: ${data.counts.callers} callers over ${levels.length} levels, ${data.counts.tests} tests`}>
-        <defs>
-          <marker id="arrow" viewBox="0 0 8 8" refX="7" refY="4" markerWidth="8" markerHeight="8" markerUnits="userSpaceOnUse" orient="auto">
-            <path d="M0 0 L8 4 L0 8 z" className="arrowhead" />
-          </marker>
-        </defs>
-        {cols.map((list, i) => {
-          const x = i * (cw + gx);
-          const items = list ? list.slice(0, show) : [{ name: s.name }];
-          const y0 = mid - (Math.min(show, items.length + (list?.length > show ? 1 : 0)) * rowH) / 2;
-          return (
-            <g key={i}>
-              <text x={x} y={14} className="zone-t">{list ? `Level ${levels[i]} · ${list.length}` : "The symbol"}</text>
-              {i < cols.length - 1 && <path className="link on" markerEnd="url(#arrow)" d={`M${x + cw + 6} ${mid} L${x + cw + gx - 6} ${mid}`} />}
-              {items.map((c, k) => (
-                <g key={c.name + (c.path ?? "") + k} className={list ? "block" : "block on"}>
-                  <rect x={x} y={y0 + k * rowH} width={cw} height={36} rx="8" />
-                  <text x={x + 12} y={y0 + k * rowH + 23}>{c.name.length > 19 ? c.name.slice(0, 18) + "…" : c.name}
-                    <title>{c.path ? `${c.name} · ${c.path}:${c.line}` : c.name}</title></text>
-                </g>
-              ))}
-              {list?.length > show && <text x={x + 12} y={y0 + show * rowH + 20} className="link-t">+ {list.length - show} more</text>}
-            </g>
-          );
-        })}
-      </svg>
-      <figcaption className="dimmed">
-        A change to <code>{s.name}</code> reaches {num(data.counts.callers)} callers and {num(data.counts.tests)} tests in{" "}
-        {num(data.counts.files)} files, up to {data.depth} levels. Arrows point from callers to what they call.
-      </figcaption>
-    </figure>
+    <>
+      {ambiguityBanner}
+      <figure className="ego">
+        <svg viewBox={`0 0 ${W} ${H}`} width="100%" style={{ maxWidth: W }} role="img"
+          aria-label={`${s.name} (${s.path}:${s.lines?.[0] ?? 1}): ${data.counts.callers} callers over ${levels.length} levels, ${data.counts.tests} tests${ambiguous ? ", name-only across multiple definitions" : ""}`}>
+          <defs>
+            <marker id="arrow" viewBox="0 0 8 8" refX="7" refY="4" markerWidth="8" markerHeight="8" markerUnits="userSpaceOnUse" orient="auto">
+              <path d="M0 0 L8 4 L0 8 z" className="arrowhead" />
+            </marker>
+          </defs>
+          {cols.map((list, i) => {
+            const x = i * (cw + gx);
+            const items = list ? list.slice(0, show) : [{ name: s.name }];
+            const y0 = mid - (Math.min(show, items.length + (list?.length > show ? 1 : 0)) * rowH) / 2;
+            return (
+              <g key={i}>
+                <text x={x} y={14} className="zone-t">{list ? `Level ${levels[i]} · ${list.length}` : "The symbol"}</text>
+                {i < cols.length - 1 && <path className="link on" markerEnd="url(#arrow)" d={`M${x + cw + 6} ${mid} L${x + cw + gx - 6} ${mid}`} />}
+                {items.map((c, k) => (
+                  <g key={c.name + (c.path ?? "") + k} className={list ? "block" : "block on"}>
+                    <rect x={x} y={y0 + k * rowH} width={cw} height={36} rx="8" />
+                    <text x={x + 12} y={y0 + k * rowH + 23}>{c.name.length > 19 ? c.name.slice(0, 18) + "…" : c.name}
+                      <title>{c.path ? `${c.name} · ${c.path}:${c.line}` : `${s.name} · ${s.path}:${s.lines?.[0] ?? 1}`}</title></text>
+                  </g>
+                ))}
+                {list?.length > show && <text x={x + 12} y={y0 + show * rowH + 20} className="link-t">+ {list.length - show} more</text>}
+              </g>
+            );
+          })}
+        </svg>
+        <figcaption className="dimmed">
+          {projectName ? `${projectName} · ` : ""}<code>{s.path}:{s.lines?.[0] ?? 1}</code> · A change to <code>{s.name}</code>{ambiguous ? " (name-only query)" : ""} reaches {num(data.counts.callers)} callers and {num(data.counts.tests)} tests in{" "}
+          {num(data.counts.files)} files, up to {data.depth} levels. Arrows point from callers to what they call.
+        </figcaption>
+      </figure>
+    </>
   );
 }
 
@@ -408,7 +815,7 @@ function StaleGraphNotice({ data }) {
 }
 
 /** On-demand working-tree diff impact (`code-impact --diff`) without typing a symbol name (#652). */
-function DiffImpact({ root, exec }) {
+function DiffImpact({ root, projectName, exec, onInspectSymbol }) {
   const [depth, setDepth] = useState(DEFAULT_DIFF_IMPACT_DEPTH);
   const [state, start] = useOnDemandRun();
   const run = () => start(() => readDiffImpact(root, { depth, exec }));
@@ -478,12 +885,27 @@ function DiffImpact({ root, exec }) {
                   ) : (
                     <ul className="plain">
                       {changedSymbols.map((s) => (
-                        <li key={`${s.path}:${s.name}:${s.lines?.[0] ?? 0}`} className="place">
-                          <span className="mono">{s.name}</span>
-                          <span className="mono dimmed">
-                            {s.kind} · {s.path}
-                            {s.lines?.length >= 2 ? `:${s.lines[0]}–${s.lines[1]}` : ""}
-                          </span>
+                        <li key={`${s.path}:${s.name}:${s.lines?.[0] ?? 0}`}>
+                          <button
+                            type="button"
+                            className="place-btn"
+                            onClick={() =>
+                              onInspectSymbol?.({
+                                project: projectName,
+                                root,
+                                file: s.path,
+                                line: s.lines?.[0] ?? 1,
+                                symbol: s.name,
+                              })
+                            }
+                            aria-label={`Inspect ${s.name} at ${s.path}:${s.lines?.[0] ?? 1}`}
+                          >
+                            <span className="mono">{s.name}</span>
+                            <span className="mono dimmed">
+                              {s.kind} · {s.path}
+                              {s.lines?.length >= 2 ? `:${s.lines[0]}–${s.lines[1]}` : ""}
+                            </span>
+                          </button>
                         </li>
                       ))}
                     </ul>
@@ -498,11 +920,26 @@ function DiffImpact({ root, exec }) {
                     <ul className="plain impact">
                       {callers.map((c) => (
                         <li key={`${c.path}:${c.name}:${c.line}:${c.level}`}>
-                          <span>
-                            <span className="lvl">L{c.level}</span>{" "}
-                            <span className="mono">{c.name}</span>
-                          </span>
-                          <span className="mono dimmed">{c.path}:{c.line}</span>
+                          <button
+                            type="button"
+                            className="place-btn"
+                            onClick={() =>
+                              onInspectSymbol?.({
+                                project: projectName,
+                                root,
+                                file: c.path,
+                                line: c.line ?? 1,
+                                symbol: c.name,
+                              })
+                            }
+                            aria-label={`Inspect caller ${c.name} at ${c.path}:${c.line}`}
+                          >
+                            <span>
+                              <span className="lvl">L{c.level}</span>{" "}
+                              <span className="mono">{c.name}</span>
+                            </span>
+                            <span className="mono dimmed">{c.path}:{c.line}</span>
+                          </button>
                         </li>
                       ))}
                     </ul>
@@ -517,11 +954,26 @@ function DiffImpact({ root, exec }) {
                     <ul className="plain impact">
                       {tests.map((t) => (
                         <li key={`${t.path}:${t.name}:${t.line}:${t.level}`}>
-                          <span>
-                            <span className="lvl">L{t.level}</span>{" "}
-                            <span className="mono">{t.name}</span>
-                          </span>
-                          <span className="mono dimmed">{t.path}:{t.line}</span>
+                          <button
+                            type="button"
+                            className="place-btn"
+                            onClick={() =>
+                              onInspectSymbol?.({
+                                project: projectName,
+                                root,
+                                file: t.path,
+                                line: t.line ?? 1,
+                                symbol: t.name,
+                              })
+                            }
+                            aria-label={`Inspect test ${t.name} at ${t.path}:${t.line}`}
+                          >
+                            <span>
+                              <span className="lvl">L{t.level}</span>{" "}
+                              <span className="mono">{t.name}</span>
+                            </span>
+                            <span className="mono dimmed">{t.path}:{t.line}</span>
+                          </button>
                         </li>
                       ))}
                     </ul>

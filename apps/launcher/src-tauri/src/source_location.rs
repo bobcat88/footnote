@@ -1,0 +1,649 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright 2026 Johan P. Part of Footnote, https://gitlab.com/johanproust/footnote.
+
+//! Safe source-location validation and editor launch for the launcher (#659).
+//!
+//! All paths are validated as relative paths inside a known project root:
+//! external absolute paths, `..` traversal, out-of-root symlinks/junctions,
+//! and flag-like paths starting with `-` are refused. Editor commands are parsed
+//! into separate argv tokens with zero shell interpolation.
+
+use serde_json::{Value, json};
+use std::path::{Component, Path, PathBuf};
+use std::process::Command;
+
+/// Parsed editor command ready to spawn with separate argv tokens.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct EditorCommand {
+    pub program: String,
+    pub args: Vec<String>,
+}
+
+/// Outcome status of an open-source-location request.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum OpenStatus {
+    Opened,
+    MissingFile,
+    NoEditor,
+    SpawnError,
+}
+
+impl OpenStatus {
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::Opened => "opened",
+            Self::MissingFile => "missing_file",
+            Self::NoEditor => "no_editor",
+            Self::SpawnError => "spawn_error",
+        }
+    }
+}
+
+/// Structured result returned to the launcher UI so missing files or unconfigured
+/// editors fall back cleanly to copying the `file:line` reference.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OpenOutcome {
+    pub status: OpenStatus,
+    pub opened: bool,
+    pub fallback_copy: bool,
+    pub reference: String,
+    pub message: String,
+    pub resolved_path: Option<PathBuf>,
+}
+
+impl OpenOutcome {
+    pub fn to_json(&self) -> Value {
+        json!({
+            "status": self.status.as_str(),
+            "opened": self.opened,
+            "fallback_copy": self.fallback_copy,
+            "reference": self.reference,
+            "message": self.message,
+        })
+    }
+}
+
+fn format_reference(rel_path: &str, line: Option<u32>) -> String {
+    match line {
+        Some(l) if l > 0 => format!("{rel_path}:{l}"),
+        _ => rel_path.to_string(),
+    }
+}
+
+fn has_windows_drive_prefix(s: &str) -> bool {
+    let bytes = s.as_bytes();
+    bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':'
+}
+
+/// Validate `rel_path` as a safe relative path inside `root`, returning:
+/// - `Ok(Some(canon_file))` when the file exists inside `root`,
+/// - `Ok(None)` when the path is valid and stays inside `root` but the file is missing/deleted,
+/// - `Err(reason)` when the path is malformed, absolute, traverses `..`, starts with `-`,
+///   or escapes `root` via a symlink or junction.
+pub fn resolve_source_path(root: &Path, rel_path: &str) -> Result<Option<PathBuf>, String> {
+    if rel_path.is_empty() {
+        return Err("source path is empty".to_string());
+    }
+    if rel_path.bytes().any(|b| b == 0 || b < 0x20) {
+        return Err("source path contains control characters".to_string());
+    }
+    let trimmed = rel_path.trim_start();
+    if trimmed.starts_with('-') {
+        return Err("refusing flag-like source path starting with '-'".to_string());
+    }
+    if rel_path.starts_with('/') || rel_path.starts_with('\\') || has_windows_drive_prefix(rel_path)
+    {
+        return Err("refusing external or absolute source path".to_string());
+    }
+
+    let canon_root = root
+        .canonicalize()
+        .map_err(|e| format!("invalid project root: {e}"))?;
+
+    let normalized = rel_path.replace('\\', "/");
+    let mut clean_rel = PathBuf::new();
+    for part in normalized.split('/') {
+        if part.is_empty() || part == "." {
+            continue;
+        }
+        if part == ".." {
+            return Err("refusing '..' path traversal".to_string());
+        }
+        clean_rel.push(part);
+    }
+
+    if clean_rel.as_os_str().is_empty() {
+        return Err("source path resolves to project root".to_string());
+    }
+
+    for comp in clean_rel.components() {
+        match comp {
+            Component::Normal(_) => {}
+            Component::ParentDir => return Err("refusing '..' path traversal".to_string()),
+            Component::Prefix(_) | Component::RootDir | Component::CurDir => {
+                return Err("refusing non-relative source path".to_string());
+            }
+        }
+    }
+
+    // Check every existing prefix along the path so an intermediate symlink/junction
+    // pointing outside `canon_root` is caught even when the leaf file is missing.
+    let mut cursor = canon_root.clone();
+    for comp in clean_rel.components() {
+        cursor.push(comp);
+        match std::fs::symlink_metadata(&cursor) {
+            Ok(_) => {
+                let canon_step = cursor
+                    .canonicalize()
+                    .map_err(|e| format!("cannot resolve path inside project root: {e}"))?;
+                if !canon_step.starts_with(&canon_root) {
+                    return Err("refusing symlink or junction outside project root".to_string());
+                }
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(e) => return Err(format!("cannot inspect source path: {e}")),
+        }
+    }
+
+    let canon_file = cursor
+        .canonicalize()
+        .map_err(|e| format!("cannot resolve source file: {e}"))?;
+    if !canon_file.starts_with(&canon_root) {
+        return Err("refusing symlink or junction outside project root".to_string());
+    }
+    if !canon_file.is_file() {
+        return Err("source target is not a file".to_string());
+    }
+    Ok(Some(canon_file))
+}
+
+const DISALLOWED_SHELLS: &[&str] = &[
+    "sh",
+    "bash",
+    "zsh",
+    "fish",
+    "dash",
+    "ash",
+    "ksh",
+    "csh",
+    "tcsh",
+    "cmd",
+    "powershell",
+    "pwsh",
+    "wsl",
+];
+
+fn program_stem(program: &str) -> String {
+    let file_name = Path::new(program)
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_else(|| program.to_string());
+    let lower = file_name.to_ascii_lowercase();
+    lower
+        .strip_suffix(".exe")
+        .or_else(|| lower.strip_suffix(".cmd"))
+        .or_else(|| lower.strip_suffix(".bat"))
+        .unwrap_or(&lower)
+        .to_string()
+}
+
+/// Split an explicit editor command into separate argv tokens without invoking a shell.
+pub fn parse_editor_tokens(raw: &str) -> Result<Vec<String>, String> {
+    let mut tokens = Vec::new();
+    let mut current = String::new();
+    let mut in_token = false;
+    let mut quote: Option<char> = None;
+    let mut chars = raw.chars().peekable();
+
+    while let Some(c) = chars.next() {
+        match quote {
+            Some(q) if c == q => {
+                quote = None;
+                in_token = true;
+            }
+            Some('"') if c == '\\' => {
+                if let Some(&next) = chars.peek()
+                    && (next == '"' || next == '\\')
+                {
+                    current.push(next);
+                    chars.next();
+                } else {
+                    current.push(c);
+                }
+            }
+            Some(_) => current.push(c),
+            None if c == '\'' || c == '"' => {
+                quote = Some(c);
+                in_token = true;
+            }
+            None if c.is_whitespace() => {
+                if in_token {
+                    tokens.push(std::mem::take(&mut current));
+                    in_token = false;
+                }
+            }
+            None => {
+                current.push(c);
+                in_token = true;
+            }
+        }
+    }
+
+    if quote.is_some() {
+        return Err("unclosed quote in editor command".to_string());
+    }
+    if in_token {
+        tokens.push(current);
+    }
+    if tokens.is_empty() {
+        return Err("editor command is empty".to_string());
+    }
+
+    let stem = program_stem(&tokens[0]);
+    if DISALLOWED_SHELLS.contains(&stem.as_str()) {
+        return Err(format!(
+            "refusing shell interpreter '{stem}' as editor command"
+        ));
+    }
+
+    Ok(tokens)
+}
+
+/// Build an `EditorCommand` with separate argv tokens for opening `file` at `line`.
+pub fn build_editor_command(
+    editor_raw: &str,
+    file: &Path,
+    line: Option<u32>,
+) -> Result<EditorCommand, String> {
+    let mut tokens = parse_editor_tokens(editor_raw)?;
+    let program = tokens.remove(0);
+    let file_str = file.to_string_lossy().into_owned();
+    let line_num = line.filter(|&l| l > 0);
+    let line_str = line_num.unwrap_or(1).to_string();
+
+    let has_placeholders = tokens
+        .iter()
+        .any(|t| t.contains("{file}") || t.contains("{line}"));
+
+    if has_placeholders {
+        let args = tokens
+            .into_iter()
+            .map(|t| t.replace("{file}", &file_str).replace("{line}", &line_str))
+            .collect();
+        return Ok(EditorCommand { program, args });
+    }
+
+    let mut args = tokens;
+    let stem = program_stem(&program);
+    match stem.as_str() {
+        "code" | "code-insiders" | "codium" | "cursor" | "windsurf" => {
+            if let Some(l) = line_num {
+                args.push("--goto".to_string());
+                args.push(format!("{file_str}:{l}"));
+            } else {
+                args.push(file_str);
+            }
+        }
+        "subl" | "sublime_text" | "zed" | "zeditor" => {
+            if let Some(l) = line_num {
+                args.push(format!("{file_str}:{l}"));
+            } else {
+                args.push(file_str);
+            }
+        }
+        "hx" | "helix" | "nvim" | "vim" | "vi" | "nano" | "emacs" | "kate" => {
+            if let Some(l) = line_num {
+                args.push(format!("+{l}"));
+            }
+            args.push(file_str);
+        }
+        "idea" | "idea64" | "rustrover" | "rustrover64" | "clion" | "clion64" | "pycharm"
+        | "pycharm64" | "webstorm" | "goland" => {
+            if let Some(l) = line_num {
+                args.push("--line".to_string());
+                args.push(l.to_string());
+            }
+            args.push(file_str);
+        }
+        "notepad++" => {
+            if let Some(l) = line_num {
+                args.push(format!("-n{l}"));
+            }
+            args.push(file_str);
+        }
+        _ => {
+            args.push(file_str);
+        }
+    }
+
+    Ok(EditorCommand { program, args })
+}
+
+/// Resolve the configured editor command from an explicit override or environment variables.
+pub fn configured_editor(explicit: Option<&str>) -> Option<String> {
+    if let Some(cmd) = explicit.map(str::trim).filter(|s| !s.is_empty()) {
+        return Some(cmd.to_string());
+    }
+    for key in ["FOOTNOTE_EDITOR", "VISUAL", "EDITOR"] {
+        if let Ok(val) = std::env::var(key) {
+            let trimmed = val.trim();
+            if !trimmed.is_empty() {
+                return Some(trimmed.to_string());
+            }
+        }
+    }
+    None
+}
+
+/// Validate `rel_path` under `root`, build the editor command, and spawn it via `spawn_fn`.
+pub fn open_source_location_with<F>(
+    root: &Path,
+    rel_path: &str,
+    line: Option<u32>,
+    editor: Option<&str>,
+    spawn_fn: F,
+) -> Result<OpenOutcome, String>
+where
+    F: FnOnce(&EditorCommand) -> std::io::Result<()>,
+{
+    let resolved = resolve_source_path(root, rel_path)?;
+    let reference = format_reference(rel_path, line);
+
+    let Some(canon_file) = resolved else {
+        return Ok(OpenOutcome {
+            status: OpenStatus::MissingFile,
+            opened: false,
+            fallback_copy: true,
+            reference: reference.clone(),
+            message: format!("Source file not found: {reference}"),
+            resolved_path: None,
+        });
+    };
+
+    let Some(editor_cmd_str) = editor.map(str::trim).filter(|s| !s.is_empty()) else {
+        return Ok(OpenOutcome {
+            status: OpenStatus::NoEditor,
+            opened: false,
+            fallback_copy: true,
+            reference,
+            message: "No editor configured (set FOOTNOTE_EDITOR, VISUAL, or EDITOR)".to_string(),
+            resolved_path: Some(canon_file),
+        });
+    };
+
+    let cmd = build_editor_command(editor_cmd_str, &canon_file, line)?;
+    match spawn_fn(&cmd) {
+        Ok(()) => Ok(OpenOutcome {
+            status: OpenStatus::Opened,
+            opened: true,
+            fallback_copy: false,
+            reference: reference.clone(),
+            message: format!("Opened {reference}"),
+            resolved_path: Some(canon_file),
+        }),
+        Err(e) => Ok(OpenOutcome {
+            status: OpenStatus::SpawnError,
+            opened: false,
+            fallback_copy: true,
+            reference,
+            message: format!("Could not launch editor '{}': {e}", cmd.program),
+            resolved_path: Some(canon_file),
+        }),
+    }
+}
+
+/// Validate `rel_path` under `root` and launch the configured editor directly via `Command`.
+pub fn open_source_location(
+    root: &Path,
+    rel_path: &str,
+    line: Option<u32>,
+    explicit_editor: Option<&str>,
+) -> Result<OpenOutcome, String> {
+    let editor = configured_editor(explicit_editor);
+    open_source_location_with(root, rel_path, line, editor.as_deref(), |cmd| {
+        let mut proc_cmd = Command::new(&cmd.program);
+        proc_cmd.args(&cmd.args);
+        proc_cmd.spawn().map(|_| ())
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::cell::RefCell;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    static TEMP_SEQ: AtomicU64 = AtomicU64::new(1);
+
+    struct TempDir {
+        path: PathBuf,
+    }
+
+    impl TempDir {
+        fn new(label: &str) -> Result<Self, String> {
+            let seq = TEMP_SEQ.fetch_add(1, Ordering::Relaxed);
+            let dir = std::env::temp_dir().join(format!(
+                "footnote-src-loc-{label}-{}-{seq}",
+                std::process::id()
+            ));
+            std::fs::create_dir_all(&dir).map_err(|e| format!("create temp dir: {e}"))?;
+            Ok(Self { path: dir })
+        }
+
+        fn write_file(&self, rel: &str, content: &str) -> Result<PathBuf, String> {
+            let target = self.path.join(rel);
+            if let Some(parent) = target.parent() {
+                std::fs::create_dir_all(parent).map_err(|e| format!("create parent: {e}"))?;
+            }
+            std::fs::write(&target, content).map_err(|e| format!("write file: {e}"))?;
+            Ok(target)
+        }
+    }
+
+    impl Drop for TempDir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.path);
+        }
+    }
+
+    #[test]
+    fn opens_homonym_paths_distinctly_with_separate_argv() -> Result<(), String> {
+        let tmp = TempDir::new("homonym")?;
+        let file_a = tmp.write_file("crates/alpha/src/lib.rs", "pub fn run() {}\n")?;
+        let file_b = tmp.write_file("crates/beta/src/lib.rs", "pub fn run() {}\n")?;
+        let canon_a = file_a.canonicalize().map_err(|e| e.to_string())?;
+        let canon_b = file_b.canonicalize().map_err(|e| e.to_string())?;
+
+        let spawned: RefCell<Vec<EditorCommand>> = RefCell::new(Vec::new());
+        let out_a = open_source_location_with(
+            &tmp.path,
+            "crates/alpha/src/lib.rs",
+            Some(12),
+            Some("code --reuse-window"),
+            |cmd| {
+                spawned.borrow_mut().push(cmd.clone());
+                Ok(())
+            },
+        )?;
+        let out_b = open_source_location_with(
+            &tmp.path,
+            "crates/beta/src/lib.rs",
+            Some(44),
+            Some("code --reuse-window"),
+            |cmd| {
+                spawned.borrow_mut().push(cmd.clone());
+                Ok(())
+            },
+        )?;
+
+        assert_eq!(out_a.status, OpenStatus::Opened);
+        assert_eq!(out_b.status, OpenStatus::Opened);
+        assert_eq!(out_a.reference, "crates/alpha/src/lib.rs:12");
+        assert_eq!(out_b.reference, "crates/beta/src/lib.rs:44");
+        assert_ne!(out_a.resolved_path, out_b.resolved_path);
+
+        let cmds = spawned.borrow();
+        assert_eq!(cmds.len(), 2);
+        assert_eq!(cmds[0].program, "code");
+        assert_eq!(
+            cmds[0].args,
+            vec![
+                "--reuse-window".to_string(),
+                "--goto".to_string(),
+                format!("{}:12", canon_a.display())
+            ]
+        );
+        assert_eq!(
+            cmds[1].args,
+            vec![
+                "--reuse-window".to_string(),
+                "--goto".to_string(),
+                format!("{}:44", canon_b.display())
+            ]
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn preserves_spaces_in_paths_and_editor_executable() -> Result<(), String> {
+        let tmp = TempDir::new("spaces")?;
+        let file = tmp.write_file("src/my module/hello world.rs", "fn main() {}\n")?;
+        let canon = file.canonicalize().map_err(|e| e.to_string())?;
+
+        let spawned: RefCell<Option<EditorCommand>> = RefCell::new(None);
+        let outcome = open_source_location_with(
+            &tmp.path,
+            "src/my module/hello world.rs",
+            Some(7),
+            Some("\"C:/Program Files/Editor/zed.exe\" --wait"),
+            |cmd| {
+                *spawned.borrow_mut() = Some(cmd.clone());
+                Ok(())
+            },
+        )?;
+
+        assert!(outcome.opened);
+        let cmd = spawned
+            .into_inner()
+            .ok_or_else(|| "expected editor command".to_string())?;
+        assert_eq!(cmd.program, "C:/Program Files/Editor/zed.exe");
+        assert_eq!(
+            cmd.args,
+            vec!["--wait".to_string(), format!("{}:7", canon.display())]
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn missing_or_deleted_file_returns_structured_fallback_without_spawning() -> Result<(), String>
+    {
+        let tmp = TempDir::new("missing")?;
+        let spawned = RefCell::new(false);
+
+        let outcome = open_source_location_with(
+            &tmp.path,
+            "src/deleted_file.rs",
+            Some(99),
+            Some("code"),
+            |_| {
+                *spawned.borrow_mut() = true;
+                Ok(())
+            },
+        )?;
+
+        assert!(!*spawned.borrow());
+        assert_eq!(outcome.status, OpenStatus::MissingFile);
+        assert!(!outcome.opened);
+        assert!(outcome.fallback_copy);
+        assert_eq!(outcome.reference, "src/deleted_file.rs:99");
+        let json = outcome.to_json();
+        assert_eq!(json["status"], "missing_file");
+        assert_eq!(json["fallback_copy"], true);
+        Ok(())
+    }
+
+    #[test]
+    fn no_editor_configured_returns_fallback_without_spawning() -> Result<(), String> {
+        let tmp = TempDir::new("no-editor")?;
+        tmp.write_file("src/lib.rs", "pub fn x() {}\n")?;
+        let spawned = RefCell::new(false);
+
+        let outcome = open_source_location_with(&tmp.path, "src/lib.rs", Some(5), None, |_| {
+            *spawned.borrow_mut() = true;
+            Ok(())
+        })?;
+
+        assert!(!*spawned.borrow());
+        assert_eq!(outcome.status, OpenStatus::NoEditor);
+        assert!(!outcome.opened);
+        assert!(outcome.fallback_copy);
+        assert_eq!(outcome.reference, "src/lib.rs:5");
+        Ok(())
+    }
+
+    #[test]
+    fn refuses_parent_traversal_and_external_absolute_paths() -> Result<(), String> {
+        let tmp = TempDir::new("traversal")?;
+        tmp.write_file("src/lib.rs", "pub fn ok() {}\n")?;
+
+        for bad in [
+            "../secret.txt",
+            "src/../../etc/passwd",
+            "src\\..\\..\\secret.txt",
+            "/etc/passwd",
+            "\\Windows\\System32\\cmd.exe",
+            "C:\\Windows\\System32\\cmd.exe",
+            "D:/outside/file.rs",
+            "\\\\server\\share\\file.rs",
+        ] {
+            let res = resolve_source_path(&tmp.path, bad);
+            assert!(res.is_err(), "expected refusal for {bad}");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn refuses_injected_flag_paths_and_shell_interpreters() -> Result<(), String> {
+        let tmp = TempDir::new("flags")?;
+        tmp.write_file("src/lib.rs", "pub fn ok() {}\n")?;
+
+        for bad in ["-e", "--goto=foo", "  --version", "-"] {
+            let res = resolve_source_path(&tmp.path, bad);
+            assert!(res.is_err(), "expected flag refusal for {bad}");
+        }
+
+        for shell in ["sh -c", "bash", "cmd /C", "powershell.exe", "pwsh"] {
+            let res = parse_editor_tokens(shell);
+            assert!(res.is_err(), "expected shell refusal for {shell}");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn refuses_out_of_root_symlink() -> Result<(), String> {
+        let root = TempDir::new("sym-root")?;
+        let outside = TempDir::new("sym-outside")?;
+        let secret = outside.write_file("secret.rs", "const SECRET: &str = \"x\";\n")?;
+        let link_path = root.path.join("src").join("escape.rs");
+        if let Some(parent) = link_path.parent() {
+            std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+        }
+
+        #[cfg(unix)]
+        let link_res = std::os::unix::fs::symlink(&secret, &link_path);
+        #[cfg(windows)]
+        let link_res = std::os::windows::fs::symlink_file(&secret, &link_path);
+
+        if let Err(e) = link_res {
+            // On Windows without Developer Mode, symlink_file may return ERROR_PRIVILEGE_NOT_HELD (os error 1314).
+            if cfg!(windows) && e.raw_os_error() == Some(1314) {
+                return Ok(());
+            }
+            return Err(format!("create symlink: {e}"));
+        }
+
+        let res = resolve_source_path(&root.path, "src/escape.rs");
+        assert!(res.is_err(), "expected out-of-root symlink to be refused");
+        Ok(())
+    }
+}
