@@ -12,8 +12,12 @@ Inside a project you trust:
 footnote code-index .
 ```
 
-- **Every supported language** gets a graph from Footnote's built-in parser. It needs no outside tool and runs none of
-  your project's code. The languages are Rust, TypeScript and TSX, JavaScript, Python, Java, Go, C (`.c`, and `.h` unless C++ sources sit in the same folder) and COBOL (`.cbl`, `.cob`, `.cobol`, `.cpy`; fixed and free format).
+- **The built-in parser** reads Rust, TypeScript and TSX, JavaScript, Python, Java, Go, C and COBOL without running project code.
+  C covers `.c` and C headers. COBOL covers `.cbl`, `.cob`, `.cobol` and `.cpy` in fixed and free formats.
+- **For C++**, run `footnote plugins install lang-cpp --yes` once, then rerun `footnote code-index .`.
+  Without the module, Footnote skips C++ files and reports the count and install command.
+  A `.h` file follows its folder's sources. In a mostly C++ project, headers in a separate include folder also use C++.
+  Template calls can point to several visible overloads because the parser does not instantiate templates.
 - **Compiler-grade links** replace the parser's links for Rust, TypeScript or JavaScript, and Python when
   `rust-analyzer`, `scip-typescript` or `scip-python` is installed. `footnote code-index --deep --no-install .` reports
   which are present and never installs anything.

@@ -329,6 +329,10 @@ fn make_def(
         qualified_owner: false,
         variant: false,
         link: super::Link::default(),
+        decl: false,
+        min_args: None,
+        overload: String::new(),
+        ns: String::new(),
     }
 }
 
@@ -345,6 +349,8 @@ fn make_call(name: String, qualifier: &'static str, range: [i32; 4]) -> Call {
         in_macro: false,
         is_new: false,
         module_alias: None,
+        decl: false,
+        ns: String::new(),
     }
 }
 

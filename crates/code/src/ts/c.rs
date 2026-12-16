@@ -18,11 +18,6 @@ pub(super) const TYPES: &str =
 /// `#include "x.h"` and `#include <x/y.h>`: the path as written, with its quotes.
 pub(super) const INCLUDES: &str = "(preproc_include path: (_) @imp)";
 
-/// Extensions of C++ sources: a `.h` file beside one of them is C++ and is not read as C.
-const CPP_EXT: &[&str] = &[
-    "cc", "cpp", "cxx", "c++", "hpp", "hh", "hxx", "h++", "ipp", "inl", "tpp",
-];
-
 /// Folders of the project that hold C++ sources. A `.h` file in one of them is left alone: it is far more likely C++ there,
 /// and the C grammar would read its classes as errors.
 pub(super) fn cpp_dirs<'a>(paths: impl Iterator<Item = &'a String>) -> FxHashSet<String> {
@@ -30,7 +25,7 @@ pub(super) fn cpp_dirs<'a>(paths: impl Iterator<Item = &'a String>) -> FxHashSet
         .filter_map(|p| {
             let (dir, name) = p.rsplit_once('/').unwrap_or(("", p));
             let ext = name.rsplit_once('.')?.1;
-            CPP_EXT.contains(&ext).then(|| dir.to_string())
+            super::cpp_plugin::is_cpp_extension(ext).then(|| dir.to_string())
         })
         .collect()
 }
@@ -148,6 +143,10 @@ fn new_def(
         qualified_owner: false,
         variant: false,
         link,
+        decl: false,
+        min_args: None,
+        overload: String::new(),
+        ns: String::new(),
     }
 }
 
@@ -420,6 +419,8 @@ pub(super) fn extract(root: Node, src: &[u8], out: &mut FileFacts) {
                             in_macro: false,
                             is_new: false,
                             module_alias: None,
+                            decl: false,
+                            ns: String::new(),
                         });
                     }
                 }
@@ -504,6 +505,8 @@ pub(super) fn extract(root: Node, src: &[u8], out: &mut FileFacts) {
                             in_macro: false,
                             is_new: false,
                             module_alias: None,
+                            decl: false,
+                            ns: String::new(),
                         });
                     }
                 }
@@ -539,7 +542,11 @@ pub(super) fn visible(
     imports: &[FxHashMap<String, String>],
 ) -> Vec<FxHashSet<usize>> {
     let mut by_base: FxHashMap<&str, Vec<usize>> = FxHashMap::default();
-    for (i, f) in files.iter().enumerate().filter(|(_, f)| f.1 == Lang::C) {
+    for (i, f) in files
+        .iter()
+        .enumerate()
+        .filter(|(_, f)| matches!(f.1, Lang::C | Lang::Cpp))
+    {
         by_base
             .entry(f.0.rsplit('/').next().unwrap_or(&f.0))
             .or_default()
@@ -549,7 +556,7 @@ pub(super) fn visible(
         .iter()
         .enumerate()
         .map(|(i, f)| {
-            if f.1 != Lang::C {
+            if !matches!(f.1, Lang::C | Lang::Cpp) {
                 return Vec::new();
             }
             let dir = f.0.rsplit_once('/').map_or("", |d| d.0);

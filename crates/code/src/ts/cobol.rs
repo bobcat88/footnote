@@ -941,6 +941,10 @@ fn new_def(name: &str, sig: String, tok: &Tok, owner: Option<String>) -> Def {
         qualified_owner: false,
         variant: false,
         link: Link::default(),
+        decl: false,
+        min_args: None,
+        overload: String::new(),
+        ns: String::new(),
     }
 }
 
@@ -1083,6 +1087,8 @@ pub(super) fn extract(src: &[u8], path: &str, out: &mut FileFacts) {
                             in_macro: false,
                             is_new: false,
                             module_alias: None,
+                            decl: false,
+                            ns: String::new(),
                         });
                         i = j;
                         continue;
@@ -1296,6 +1302,8 @@ pub(super) fn extract(src: &[u8], path: &str, out: &mut FileFacts) {
             in_macro: false,
             is_new: false,
             module_alias: None,
+            decl: false,
+            ns: String::new(),
         });
     }
     for st in &mut states {
@@ -1336,6 +1344,8 @@ pub(super) fn extract(src: &[u8], path: &str, out: &mut FileFacts) {
                     in_macro: false,
                     is_new: false,
                     module_alias: None,
+                    decl: false,
+                    ns: String::new(),
                 });
             }
         } else {
@@ -1351,6 +1361,8 @@ pub(super) fn extract(src: &[u8], path: &str, out: &mut FileFacts) {
                 in_macro: false,
                 is_new: false,
                 module_alias: None,
+                decl: false,
+                ns: String::new(),
             });
         }
     }

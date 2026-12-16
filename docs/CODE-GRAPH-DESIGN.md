@@ -762,7 +762,7 @@ Measured on Windows 11, release build, warm cache:
 ### C (#297, 30 November 2026)
 
 `tree-sitter-c` 0.24.2 (exact pin, MIT, grammar about 0.66 MB; the release binary grew by 0.63 MiB). `.c` and `.h` files are read;
-a `.h` file in a folder that also holds C++ sources is left alone (C++ has no grammar yet). The grammar's tags query tags
+the C parser skips `.h` files beside C++ sources. The grammar's tags query tags
 prototypes and has no calls, so `crates/code/src/ts/c.rs` walks the tree instead:
 
 - **Definitions:** every `function_definition`, also with a macro in the head (`int ZEXPORT f(..)`), a name in parentheses
@@ -784,6 +784,21 @@ Measured against `scip-clang` keys of the lab (strict precision / recall, lab re
 as references from the header were worth +0.07 recall on `lua` and +0.23 on `zlib`; reading functions inside an ERROR was worth
 +0.05 recall on `zlib` (nothing on `lua`) and cost 0.06 precision there, because the key's own parser cannot see those functions and gives their calls to
 the file. Tried and dropped: calls spelled in a `#define` body (+0 recall, -0.02 precision on `lua`).
+
+### C++ (#298, #386, 16 December 2026)
+
+The engine loads the ABI-checked `lang-cpp` grammar from its state folder. The default executable contains the
+tree walk and linker. A missing grammar leaves C++ files out of the graph. The parser cache distinguishes C and
+C++ interpretations of the same `.h` file, including shared headers in a separate include directory.
+
+The linker follows includes, namespace imports, aliases and receiver types. It matches declarations to bodies by
+signature and narrows overloads by arity and receiver constness. For dependent calls it records the visible template
+overload set before substitution. Those references can include overloads that a particular instantiation would discard.
+The parser also follows visible macro wrappers that assign to a temporary with a unique assignment operator.
+It does not run a preprocessor or instantiate templates.
+
+To exercise the C++ tests without installing the plugin, set `FOOTNOTE_LANG_CPP_PATH` to the standalone library
+built from `crates/lang-cpp/Cargo.toml`, then run `cargo test -p footnote-code`. Only tests use this override.
 
 ### COBOL (#289, 1 December 2026)
 

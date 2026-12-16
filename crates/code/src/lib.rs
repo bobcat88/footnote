@@ -717,12 +717,12 @@ pub fn index_fast(root: &Path, db: &Path) -> Result<(Value, bool)> {
     // (its files with a stored fact are not read again). `NEEDS_FULL` (facts of another release, too many files to read
     // inline, too many changes to patch a compiler graph) falls through to the full build below.
     if db.is_file()
-        && let Some(warm) = sync::warm_summary(db)
+        && let Some(warm) = sync::warm_summary(db, &snap)
         && warm.tracked
         && (warm.origin == "resolved" || (warm.origin == "compiler" && probe.is_ok()))
         && let Ok(sync_res) = sync::sync_patch_locked(root, db)
         && sync_res["sync"] != sync::NEEDS_FULL
-        && let Some(after) = sync::warm_summary(db)
+        && let Some(after) = sync::warm_summary(db, &snap)
         && after.origin == warm.origin
     {
         let compiler = after.origin == "compiler";
