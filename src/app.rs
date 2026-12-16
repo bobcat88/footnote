@@ -11,7 +11,7 @@ use crate::cli::{CodeIndexOfferAction, StackWrite};
 #[cfg(feature = "library")]
 use crate::cli::{DocsAction, SkillsAction};
 #[cfg(feature = "memory")]
-use crate::cli::{MemoryAction, ProjectsAction};
+use crate::cli::{ExperimentAction, MemoryAction, ProjectsAction};
 use anyhow::{Result, bail};
 use clap::Parser;
 use serde_json::{Value, json};
@@ -255,6 +255,7 @@ fn needs_db(command: &Action, has_db: bool) -> bool {
         | Action::MemoryTag { .. }
         | Action::MemoryRescope { .. }
         | Action::MemoryList { .. }
+        | Action::Experiment { .. }
         | Action::MemoryPack { .. }
         | Action::MemoryRecall { .. } => true,
         #[cfg(all(feature = "encryption", windows))]
@@ -849,6 +850,7 @@ fn run_with_db(cli: Cli) -> Result<Value> {
         None => match &cli.command {
             #[cfg(feature = "memory")]
             Action::MemoryList { .. }
+            | Action::Experiment { .. }
             | Action::MemoryRecall { .. }
             | Action::MemoryPack { .. }
             | Action::Forget { .. }
@@ -974,6 +976,8 @@ fn run_with_db(cli: Cli) -> Result<Value> {
             limit,
             offset,
         } => crate::memory::list(&c, project.as_deref(), kind.as_deref(), limit, offset),
+        #[cfg(feature = "memory")]
+        Action::Experiment { action } => experiment_command(&c, action),
         #[cfg(feature = "memory")]
         Action::MemoryPack {
             project,
@@ -1254,6 +1258,55 @@ fn projects_command(action: &Option<ProjectsAction>, quick: bool) -> Result<Valu
             crate::projects::ignore(&state, project, false)
         }
         None => crate::projects::list(&state, quick),
+    }
+}
+
+#[cfg(feature = "memory")]
+fn experiment_command(c: &rusqlite::Connection, action: ExperimentAction) -> Result<Value> {
+    match action {
+        ExperimentAction::Record {
+            project,
+            slot,
+            branch,
+            commit,
+            params,
+            metrics,
+            metric,
+            value,
+            status,
+            why,
+        } => crate::memory::record_experiment(
+            c,
+            &crate::memory::NewExperiment {
+                project: &project,
+                slot: &slot,
+                branch: branch.as_deref(),
+                commit_sha: commit.as_deref(),
+                params_json: params.as_deref(),
+                metrics_json: metrics.as_deref(),
+                primary_metric: metric.as_deref(),
+                primary_value: value,
+                status: &status,
+                why: &why,
+            },
+        ),
+        ExperimentAction::List {
+            project,
+            slot,
+            last,
+        } => crate::memory::list_experiments(c, project.as_deref(), slot.as_deref(), Some(last)),
+        ExperimentAction::Compare {
+            project,
+            slot,
+            baseline,
+            last,
+        } => crate::memory::compare_experiments_in_slot(
+            c,
+            project.as_deref(),
+            slot.as_deref(),
+            &baseline,
+            last,
+        ),
     }
 }
 
@@ -1729,7 +1782,10 @@ fn writes(a: &Action) -> bool {
         | Action::Forget { .. }
         | Action::MemoryRestore { .. }
         | Action::MemoryTag { .. }
-        | Action::MemoryRescope { .. } => true,
+        | Action::MemoryRescope { .. }
+        | Action::Experiment {
+            action: ExperimentAction::Record { .. },
+        } => true,
         Action::Propose { .. } | Action::Validate { .. } | Action::RebuildEmbeddings { .. } => true,
         _ => false,
     }
@@ -2344,6 +2400,8 @@ fn action_name(a: &Action) -> &'static str {
         Action::Skills { .. } => "skills",
         #[cfg(feature = "memory")]
         Action::MemoryList { .. } => "memory-list",
+        #[cfg(feature = "memory")]
+        Action::Experiment { .. } => "experiment",
         Action::Models { .. } => "models",
         Action::Uninstall { .. } => "uninstall",
         Action::Config { .. } => "config",

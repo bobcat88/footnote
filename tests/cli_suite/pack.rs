@@ -559,9 +559,9 @@ fn mcp_footnote_pack_helper_returns_deterministic_bounded_packet_without_bloatin
         .collect();
     assert_eq!(resps.len(), 4);
 
-    // tools/list stays compact and does not bloat the Turn-1 schema surface.
+    // tools/list stays compact and within the Turn-1 schema budget.
     let tools = resps[0]["result"]["tools"].as_array().unwrap();
-    assert_eq!(tools.len(), if cfg!(feature = "code") { 9 } else { 8 });
+    assert_eq!(tools.len(), if cfg!(feature = "code") { 10 } else { 9 });
 
     // JSON response.
     assert_eq!(resps[1]["result"]["isError"], false);

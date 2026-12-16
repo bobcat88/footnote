@@ -139,6 +139,7 @@ const MAX_AUTO_ANCHORS: usize = 16;
 
 mod anchored;
 mod dates;
+mod experiment;
 mod health;
 mod merge;
 mod metadata;
@@ -156,6 +157,7 @@ mod write;
 
 pub use anchored::*;
 pub use dates::*;
+pub use experiment::*;
 pub use health::*;
 pub use merge::*;
 pub use metadata::*;

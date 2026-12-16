@@ -180,7 +180,7 @@ fn tools_list_returns_compact_tools_with_valid_input_schemas_and_within_budget()
         "tools/list serialized schema is {bytes} bytes, exceeding budget of {BUDGET} bytes"
     );
     let tools = rs[0]["result"]["tools"].as_array().unwrap();
-    assert_eq!(tools.len(), if cfg!(feature = "code") { 9 } else { 8 });
+    assert_eq!(tools.len(), if cfg!(feature = "code") { 10 } else { 9 });
     let names: Vec<&str> = tools.iter().map(|t| t["name"].as_str().unwrap()).collect();
     for expected in [
         "footnote_recall",
@@ -190,6 +190,7 @@ fn tools_list_returns_compact_tools_with_valid_input_schemas_and_within_budget()
         "footnote_remember",
         "footnote_forget",
         "footnote_tag",
+        "footnote_pack",
     ] {
         assert!(names.contains(&expected), "missing tool {expected}");
     }
