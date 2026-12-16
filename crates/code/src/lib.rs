@@ -7,6 +7,7 @@
 //! Every edge says how it was made (`origin`: `compiler` here); the tree-sitter pass for other languages comes later.
 mod bridges;
 pub mod c_boundary;
+pub mod c_unsafe;
 pub mod cobol_dead;
 pub mod deep;
 pub mod io_map;
@@ -20,6 +21,9 @@ pub mod sync;
 mod ts;
 pub use c_boundary::{
     BoundaryCall, BoundaryDirection, HeaderExport, ModuleBoundaryReport, c_module_boundaries,
+};
+pub use c_unsafe::{
+    UnsafeCounts, UnsafeHotspot, UnsafeHotspotReport, analyze_c_function_body, c_unsafe_hotspots,
 };
 pub use cobol_dead::{
     CobolDeadReport, DeadLabel, ProgramDeadReport, ProgramStatus, UNREFERENCED_IN_SOURCES,
