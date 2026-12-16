@@ -5,7 +5,7 @@ use super::rebuild::prepare_shortlist;
 use super::{PARALLEL_SCAN_MAX_THREADS, PARALLEL_SCAN_THRESHOLD};
 use anyhow::{Result, bail};
 use rusqlite::Connection;
-use std::collections::HashMap;
+use rustc_hash::FxHashMap;
 use std::path::PathBuf;
 use std::sync::Arc;
 
@@ -298,7 +298,7 @@ impl Dense {
         c: &Connection,
         recipes: &[(PathBuf, String, String)],
         qvecs: &[Vec<f64>],
-        lex: &HashMap<(u8, i64), f64>,
+        lex: &FxHashMap<(u8, i64), f64>,
     ) -> Result<Dense> {
         let equal = vec![1.0 / recipes.len().max(1) as f64; recipes.len()];
         Self::shortlist_weighted(c, recipes, qvecs, lex, &equal)
@@ -308,7 +308,7 @@ impl Dense {
         c: &Connection,
         recipes: &[(PathBuf, String, String)],
         qvecs: &[Vec<f64>],
-        lex: &HashMap<(u8, i64), f64>,
+        lex: &FxHashMap<(u8, i64), f64>,
         z_weights: &[f64],
     ) -> Result<Dense> {
         Self::shortlist_weighted_filtered(c, recipes, qvecs, lex, z_weights, &|_, _| true)
@@ -318,7 +318,7 @@ impl Dense {
         c: &Connection,
         recipes: &[(PathBuf, String, String)],
         qvecs: &[Vec<f64>],
-        lex: &HashMap<(u8, i64), f64>,
+        lex: &FxHashMap<(u8, i64), f64>,
         z_weights: &[f64],
         keep: &impl Fn(&str, i64) -> bool,
     ) -> Result<Dense> {
@@ -562,7 +562,8 @@ mod tests {
     use crate::semantic::quant::{dot_i8, dot_i8_scalar, quantize, quantize_query};
     use crate::semantic::{ALPHA, DIM, MIGRATION, POOL};
     use rusqlite::{Connection, params};
-    use std::collections::{HashMap, HashSet};
+    use rustc_hash::FxHashMap;
+    use std::collections::HashSet;
     use std::path::PathBuf;
     use std::sync::Arc;
 
@@ -816,7 +817,7 @@ mod tests {
                 v2: (0.3, 0.95),
             },
         ];
-        let mut lex: HashMap<(u8, i64), f64> = HashMap::new();
+        let mut lex: FxHashMap<(u8, i64), f64> = FxHashMap::default();
         for e in &entries {
             let kname = if e.kind == 1 { "record" } else { "chunk" };
             c.execute(
@@ -921,7 +922,7 @@ mod tests {
             )
             .unwrap();
         }
-        let mut lex: HashMap<(u8, i64), f64> = HashMap::new();
+        let mut lex: FxHashMap<(u8, i64), f64> = FxHashMap::default();
         lex.insert((0, 2), 2.0);
         lex.insert((0, 3), 1.0);
 
@@ -1594,7 +1595,7 @@ mod tests {
             c.execute("INSERT INTO embedding_models VALUES(?1,'{}','h',384)", [m])
                 .unwrap();
         }
-        let mut lex: HashMap<(u8, i64), f64> = HashMap::new();
+        let mut lex: FxHashMap<(u8, i64), f64> = FxHashMap::default();
         // 610 chunks + 20 records exercises multiple 250-id IN batches.
         let tx = c.unchecked_transaction().unwrap();
         for i in 1..=630i64 {
@@ -1659,7 +1660,7 @@ mod tests {
             c.execute("INSERT INTO embedding_models VALUES(?1,'{}','h',384)", [m])
                 .unwrap();
         }
-        let mut lex: HashMap<(u8, i64), f64> = HashMap::new();
+        let mut lex: FxHashMap<(u8, i64), f64> = FxHashMap::default();
         let tx = c.unchecked_transaction().unwrap();
         for i in 1..=280i64 {
             let kind_u8 = u8::from(i > 260);

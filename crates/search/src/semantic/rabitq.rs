@@ -462,7 +462,7 @@ mod tests {
     use crate::semantic::fuse::Dense;
     use crate::semantic::quant::quantize;
     use rusqlite::params;
-    use std::collections::HashMap;
+    use rustc_hash::FxHashMap;
     use std::path::PathBuf;
 
     fn unit_vec(seed: u64, dim: usize) -> Vec<f64> {
@@ -677,7 +677,7 @@ mod tests {
             )
             .unwrap();
         }
-        let mut lex = HashMap::new();
+        let mut lex = FxHashMap::default();
         lex.insert((0u8, 2i64), 1.0);
         let qvecs = vec![unit_vec(1, 384)];
         let recipes = vec![(PathBuf::from("m1"), "m1".to_string(), "{}".to_string())];

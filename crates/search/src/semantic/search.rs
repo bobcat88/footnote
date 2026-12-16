@@ -13,6 +13,7 @@ use super::{
 use crate::store::{IN_BATCH_SIZE, in_placeholders};
 use anyhow::{Context, Result, bail};
 use rusqlite::{Connection, params};
+use rustc_hash::{FxHashMap, FxHashSet};
 use serde_json::{Value, json};
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -184,7 +185,7 @@ fn lexical_shortlist(
     f: &crate::records::Filters,
     only: Option<&HashSet<i64>>,
     private: &HashSet<i64>,
-) -> Result<HashMap<(u8, i64), f64>> {
+) -> Result<FxHashMap<(u8, i64), f64>> {
     let chunk_lex: Vec<(i64, f64)> = if f.has_record_filters() {
         vec![]
     } else {
@@ -194,7 +195,7 @@ fn lexical_shortlist(
         )?
     };
     let record_lex = crate::records::lexical_hits(c, &crate::store::match_expr(q), POOL, f)?;
-    let mut lex: HashMap<(u8, i64), f64> = HashMap::new();
+    let mut lex: FxHashMap<(u8, i64), f64> = FxHashMap::default();
     for (id, s) in &chunk_lex {
         lex.insert((0, *id), *s);
     }
@@ -231,7 +232,7 @@ fn dense_scores(
     c: &Connection,
     recipes: &[ResolvedModel],
     qvecs: &[Vec<f64>],
-    lex: &HashMap<(u8, i64), f64>,
+    lex: &FxHashMap<(u8, i64), f64>,
     scan: bool,
     keep: impl Fn(&str, i64) -> bool,
     z_weights: &[f64],
@@ -269,7 +270,7 @@ fn dense_scores(
 /// The keys to validate, sorted: the best lexical entries plus the best dense ones.
 /// Only the best lexical entries can reach the fusion (it keeps the top POOL by score); twice that many are checked so that
 /// entries dropped as stale or deleted are replaced by the next ones. Validating the whole shortlist cost one query and one hash each.
-fn candidate_keys(lex: &HashMap<(u8, i64), f64>, dense: &Dense) -> Vec<(u8, i64)> {
+fn candidate_keys(lex: &FxHashMap<(u8, i64), f64>, dense: &Dense) -> Vec<(u8, i64)> {
     let mut lex_order: Vec<((u8, i64), f64)> = lex.iter().map(|(k, v)| (*k, *v)).collect();
     lex_order.sort_by(|a, b| b.1.total_cmp(&a.1).then(a.0.cmp(&b.0)));
     let mut wanted: Vec<(u8, i64)> = lex_order.iter().take(2 * POOL).map(|(k, _)| *k).collect();
@@ -282,9 +283,9 @@ fn candidate_keys(lex: &HashMap<(u8, i64), f64>, dense: &Dense) -> Vec<(u8, i64)
 /// What candidate validation keeps: the live chunks with the columns the answer needs, the live record ids, and the
 /// `(kind, id)` keys whose stored vector no longer matches the live row (the row stays a candidate, without its vector).
 struct Validated {
-    hits: HashMap<i64, crate::store::HitFields>,
-    records: HashSet<i64>,
-    stale: HashSet<(u8, i64)>,
+    hits: FxHashMap<i64, crate::store::HitFields>,
+    records: FxHashSet<i64>,
+    stale: FxHashSet<(u8, i64)>,
 }
 
 /// Check each wanted key against the live chunk or record. With a verified set (full scan), an id it lacks is dropped and the
@@ -302,7 +303,7 @@ fn validate_candidates<'d>(
             .map(|(_, id)| *id)
             .collect()
     };
-    let mut stale = HashSet::new();
+    let mut stale = FxHashSet::default();
     let hits = live_in_batches(
         0,
         &ids(0),
@@ -360,11 +361,11 @@ fn live_in_batches<'d, T>(
     ids: &[i64],
     verified: Option<&HashSet<i64>>,
     sig: &impl Fn(&(u8, i64)) -> Option<&'d str>,
-    stale: &mut HashSet<(u8, i64)>,
+    stale: &mut FxHashSet<(u8, i64)>,
     mut fetch: impl FnMut(&[i64]) -> Result<Vec<(i64, T)>>,
     matches: impl Fn(&T, &str) -> bool,
-) -> Result<HashMap<i64, T>> {
-    let mut live = HashMap::with_capacity(ids.len());
+) -> Result<FxHashMap<i64, T>> {
+    let mut live = FxHashMap::with_capacity_and_hasher(ids.len(), Default::default());
     for batch in ids.chunks(IN_BATCH_SIZE) {
         for (id, row) in fetch(batch)? {
             match verified {
@@ -388,7 +389,7 @@ fn fusion_candidates(
     wanted: Vec<(u8, i64)>,
     valid: &Validated,
     dense: &Dense,
-    lex: &HashMap<(u8, i64), f64>,
+    lex: &FxHashMap<(u8, i64), f64>,
 ) -> (Vec<Cand>, usize) {
     let mut cands: Vec<Cand> = Vec::new();
     let mut with_vectors = 0usize;
@@ -422,7 +423,7 @@ fn build_answer(
     c: &Connection,
     ranked: &[(usize, f64)],
     cands: &[Cand],
-    hits: &mut HashMap<i64, crate::store::HitFields>,
+    hits: &mut FxHashMap<i64, crate::store::HitFields>,
     f: &crate::records::Filters,
     limit: usize,
 ) -> Result<(Vec<Value>, Vec<Value>)> {
@@ -819,8 +820,8 @@ mod tests {
             vec![fresh, edited],
             "stale rows stay live, missing ids do not"
         );
-        assert_eq!(v.records, HashSet::from([current, revised]));
-        assert_eq!(v.stale, HashSet::from([(0, edited), (1, revised)]));
+        assert_eq!(v.records, FxHashSet::from_iter([current, revised]));
+        assert_eq!(v.stale, FxHashSet::from_iter([(0, edited), (1, revised)]));
 
         let verified = Verified {
             current: vec![],
@@ -829,7 +830,7 @@ mod tests {
         };
         let v = validate_candidates(&c, &wanted, Some(&verified), sig).unwrap();
         assert_eq!(v.hits.keys().copied().collect::<Vec<_>>(), vec![edited]);
-        assert_eq!(v.records, HashSet::from([current]));
+        assert_eq!(v.records, FxHashSet::from_iter([current]));
         assert!(
             v.stale.is_empty(),
             "the verified set vouches for signatures"

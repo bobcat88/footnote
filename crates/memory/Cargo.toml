@@ -17,6 +17,7 @@ aho-corasick.workspace = true
 anyhow.workspace = true
 rusqlite.workspace = true
 serde_json.workspace = true
+rustc-hash = "2.1"
 getrandom = { workspace = true, optional = true }
 zeroize = { version = "1", optional = true }
 

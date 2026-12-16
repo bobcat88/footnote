@@ -36,6 +36,7 @@ ort.workspace = true
 tokenizers.workspace = true
 zeroize = { version = "1", optional = true }
 url = { workspace = true, optional = true }
+rustc-hash = "2.1"
 
 [target.'cfg(windows)'.dependencies]
 windows-sys = { workspace = true, optional = true, features = ["Win32_System_Diagnostics_Debug", "Win32_System_LibraryLoader"] }
