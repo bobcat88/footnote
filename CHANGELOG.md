@@ -7,6 +7,18 @@ section is also its GitHub release notes.
 
 ## [Unreleased]
 
+## 0.27.0 - 2026-12-16
+
+### New
+
+- **1-bit RaBitQ quantized prefilter above `SCAN_LIMIT` (#225)**: added 100% safe Rust `crates/search/src/semantic/rabitq.rs` (two-round FWHT + Rademacher rotation, packed 1-bit codes `5.71x` smaller than int8, 6-bit bit-plane POPCNT inner-product estimator, Cauchy-Schwarz bounds) wired strictly above `SCAN_LIMIT` (50,000 rows) to restore pure-paraphrase and cross-lingual recall while preserving exact z-score parity at `<= 50k`.
+- **Launcher one-time `lang-cpp` offer banner (#386)**: added `apps/launcher/src/code/cppModuleOffer.js` and an accessible one-time consent-gated banner in `Code.jsx` offering to install the optional C++ grammar module when `skipped_cpp_files > 0`, with per-project "Not now" persistence.
+- **Opt-in `RecallOptions::min_score` & `MEM-39` abstention evaluation (#11)**: pre-registered `MEM-39` in `bench/DECISION.md`, added finite-validated opt-in `min_score: Option<f32>` (default `None`) in `crates/memory/src/recall.rs`, and evaluated a deterministic 24-memory / 30-query fixture with written no-answer prompts (verdict: keep default abstention off, best hybrid F1 `0.7500 < 0.80`).
+
+### Documentation
+
+- **ADR 0020 — Declarative process modeling & static export (#53)**: recorded the architectural evaluation and decision in `docs/adr/0020-declarative-process-modeling-and-static-export.md`.
+
 ## 0.26.0 - 2026-12-16
 
 ### New
