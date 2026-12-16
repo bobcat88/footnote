@@ -26,7 +26,9 @@ pub const LANG_CPP_ASSET: &str = "footnote-lang-cpp-x86_64-apple-darwin.dylib";
 pub const LANG_CPP_ASSET: &str = "footnote-lang-cpp-x86_64-unknown-linux-gnu.so";
 
 /// C++ source and header file extensions detected when `lang-cpp` is not installed.
-pub const CPP_EXTENSIONS: &[&str] = &["cpp", "cc", "cxx", "hpp", "hh", "hxx"];
+pub const CPP_EXTENSIONS: &[&str] = &[
+    "cpp", "cc", "cxx", "hpp", "hh", "hxx", "c++", "h++", "ipp", "inl", "tpp",
+];
 
 /// Returns `true` when `ext` (without leading dot) is a recognized C++ extension.
 #[must_use]
@@ -43,6 +45,20 @@ pub fn plugin_path_in(state: &Path) -> PathBuf {
         .join("plugins")
         .join(LANG_CPP_PLUGIN_ID)
         .join(LANG_CPP_ASSET)
+}
+
+/// Only load from Footnote's state directory, never from the repository being indexed.
+/// A test run can point at the standalone crate's build without installing it.
+pub(crate) fn language() -> Option<Language> {
+    static LOADED: OnceLock<Language> = OnceLock::new();
+    let path = plugin_path_in(&footnote_core::state::state_dir().ok()?);
+    #[cfg(test)]
+    let path = std::env::var_os("FOOTNOTE_LANG_CPP_PATH").map_or(path, PathBuf::from);
+    if let Some(lang) = LOADED.get() {
+        return path.is_file().then(|| lang.clone());
+    }
+    let lang = load_cpp_language_from(&path).ok()?;
+    Some(LOADED.get_or_init(|| lang).clone())
 }
 
 /// Loads the `tree-sitter-cpp` grammar from a shared library at `path`.

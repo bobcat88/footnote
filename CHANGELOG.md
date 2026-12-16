@@ -7,6 +7,11 @@ section is also its GitHub release notes.
 
 ## [Unreleased]
 
+### Added
+
+- Footnote Code now indexes C++ definitions and calls with the optional `lang-cpp` module (#298, #386).
+  Run `footnote plugins install lang-cpp --yes` and rebuild the graph with `footnote code-index .`.
+
 ## 0.27.1 - 2026-12-16
 
 ### Performance

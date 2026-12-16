@@ -2,8 +2,8 @@
 //! names one, or is reported unresolved with its nearest candidates. Precision over recall: two candidates abstain.
 use super::resolve::{Resolver, Tables};
 use super::{
-    Base, Call, Def, Lang, SmallIdx, Step, binds_locally, c, cobol, first, hlasm, is_ident, jcl,
-    narrow, package_of, resolve_js_alias,
+    Base, Call, Def, Lang, SmallIdx, Step, binds_locally, c, cobol, cpp, first, hlasm, is_ident,
+    jcl, narrow, package_of, resolve_js_alias,
 };
 use crate::scip::{
     DEFINITION, Document, GUESS, MACRO_ARG, Occurrence, PROPAGATED_LITERAL, READ_ACCESS, Symbol,
@@ -121,6 +121,8 @@ struct Linker<'a> {
     mine: Vec<Vec<usize>>,
     /// C: the files each file includes, directly and through its headers.
     c_seen: Vec<FxHashSet<usize>>,
+    /// C++: class, overload and namespace resolution index.
+    cpp_ix: Option<cpp::Index<'a>>,
     /// COBOL: the programs, labels and copybooks of the project, by upper-case name.
     cobol_ix: cobol::Index,
     /// JCL: the procs and datasets of the project, by upper-case name.
@@ -160,6 +162,7 @@ impl<'a> Linker<'a> {
             starts,
             mine,
             c_seen: c::visible(t.files, t.imports),
+            cpp_ix: (!t.cpp.is_empty()).then(|| cpp::Index::new(t)),
             cobol_ix: cobol::index(
                 t.defs,
                 calls,
@@ -233,10 +236,11 @@ impl<'a> Linker<'a> {
         let t = self.res.t;
         let scope = Scope::new(t, c);
         // A name the calling item binds itself (a closure in a `let`, a parameter) is not a project function.
-        // (C reads its locals from the tree, when the call is extracted.)
+        // (C and C++ read their locals from the tree, when the call is extracted.)
         let lang = t.files[c.file].1;
         if scope.bare
             && lang != Lang::C
+            && lang != Lang::Cpp
             && lang != Lang::Cobol
             && lang != Lang::Jcl
             && lang != Lang::Hlasm
@@ -248,6 +252,18 @@ impl<'a> Linker<'a> {
                 c,
             )
         {
+            return;
+        }
+        if lang == Lang::Cpp {
+            let Some(ix) = &self.cpp_ix else { return };
+            let seen = &self.c_seen[c.file];
+            let targets = ix.targets(c, seen);
+            if targets.is_empty() && !c.is_new {
+                self.report_unresolved(&scope);
+            }
+            for (d, rule) in targets {
+                self.link_to(c, d, rule);
+            }
             return;
         }
         match self.target(&scope) {
@@ -285,6 +301,7 @@ impl<'a> Linker<'a> {
                         .or_else(|| hlasm::target_from_cobol(c, &self.hlasm_ix)),
                 );
             }
+
             Lang::Jcl => return Target::found(jcl::target(c, &self.jcl_ix, &self.cobol_ix)),
             Lang::Hlasm => return Target::found(hlasm::target(c, &self.hlasm_ix, &self.cobol_ix)),
             _ => {}

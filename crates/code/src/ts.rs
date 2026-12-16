@@ -15,6 +15,7 @@ use tree_sitter::{Language, Node, Parser, Query, QueryCursor, Tree};
 
 mod c;
 pub(crate) mod cobol;
+mod cpp;
 pub(crate) mod cpp_plugin;
 pub(crate) mod hlasm;
 pub(crate) mod jcl;
@@ -34,6 +35,7 @@ enum Lang {
     Cobol,
     Jcl,
     Hlasm,
+    Cpp,
 }
 
 fn lang_of(path: &str) -> Option<Lang> {
@@ -55,6 +57,7 @@ fn lang_of(path: &str) -> Option<Lang> {
         "hlasm" | "mlc" | "hlasm390" | "asm" | "s" | "HLASM" | "MLC" | "HLASM390" | "ASM" | "S" => {
             Lang::Hlasm
         }
+        ext if cpp_plugin::is_cpp_extension(ext) => Lang::Cpp,
         _ => return None,
     })
 }
@@ -72,6 +75,7 @@ pub(crate) fn lang_name(path: &str) -> Option<&'static str> {
         Lang::Cobol => "cobol",
         Lang::Jcl => "jcl",
         Lang::Hlasm => "hlasm",
+        Lang::Cpp => "cpp",
     })
 }
 
@@ -86,6 +90,7 @@ pub(crate) fn lang_cache_key(path: &str) -> Option<&'static str> {
         Lang::Java => "java",
         Lang::Go => "go",
         Lang::C => "c",
+        Lang::Cpp => "cpp",
         // `cobol::extract`, `jcl::extract`, and `hlasm::extract` record path-relative metadata, so skip cross-project sharing.
         Lang::Cobol | Lang::Jcl | Lang::Hlasm => return None,
     })
@@ -130,6 +135,7 @@ fn grammar(l: Lang) -> Option<(Language, &'static str, &'static str)> {
             "(import_spec) @imp",
         ),
         Lang::C => (tree_sitter_c::LANGUAGE.into(), c::TYPES, c::INCLUDES),
+        Lang::Cpp => (cpp_plugin::language()?, cpp::TYPES, c::INCLUDES),
         Lang::Cobol | Lang::Jcl | Lang::Hlasm => return None,
     })
 }
@@ -203,6 +209,20 @@ struct Def {
     variant: bool,
     #[serde(default)]
     link: Link,
+    /// C++: a declaration without a body (a prototype, a method declared in its class), which stands for the definition
+    /// elsewhere when the project has one (`cpp::finish` drops it then).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    decl: bool,
+    /// C++: how few arguments a call may pass (the parameters without a default value), with `arity` the most.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    min_args: Option<usize>,
+    /// C++: the parameter types and the `const` of a method, as written without names or defaults: what tells overloads
+    /// apart, and a declaration from the definition of the same overload.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    overload: String,
+    /// C++: enclosing namespace path (`"lib::detail"`), empty for global namespace.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    ns: String,
 }
 
 /// C: how far a definition is seen. A `static` function is the file's own; a function-like macro is a definition of last
@@ -253,7 +273,7 @@ struct PyImport {
 
 /// What a Rust method call is called on, as steps the method tables can follow: `self.store.open()?` is the impl's type,
 /// then field `store`, then method `open`, then `?`.
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 enum Base {
     Type(String),
     /// `Type::f()`: whatever `f` returns.
@@ -262,7 +282,7 @@ enum Base {
     /// `make` declares it returns.
     Call(String),
 }
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 enum Step {
     Field(String),
     Call(String),
@@ -300,6 +320,12 @@ struct Call {
     /// Python member calls: the receiver, when it is one plain name that no enclosing function rebinds (`flask` in
     /// `flask.Flask()`), so an import of that name may be the module the call goes through (#411).
     module_alias: Option<String>,
+    /// C++: the call is a method or function declaration's own name, a reference to the definition from the declaring file.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    decl: bool,
+    /// C++: enclosing namespace path (`"lib::detail"`), empty for global namespace.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    ns: String,
 }
 
 /// Calls inside a Rust macro's token tree: an identifier right before a `(..)` group, bare (`run(..)`) or after a path
@@ -426,6 +452,8 @@ impl FactsCache for NoCache {
 /// file indexes set to 0 and renumbered when the build assembles them.
 #[derive(Default, Serialize, Deserialize)]
 pub(crate) struct FileFacts {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    cpp: Option<Box<cpp::Facts>>,
     defs: Vec<Def>,
     calls: Vec<Call>,
     imports: FxHashMap<String, String>,
@@ -477,6 +505,7 @@ struct Loaded {
 /// What the extract stage read from the files, merged in file order: definitions and calls with file indexes, and the
 /// per-file tables (imports, re-exports, fields, supertypes) indexed by file.
 struct Extracted {
+    cpp: FxHashMap<usize, cpp::Facts>,
     defs: Vec<Def>,
     calls: Vec<Call>,
     imports: Vec<FxHashMap<String, String>>, // file -> bound name -> module
@@ -556,15 +585,37 @@ fn load(root: &Path, all: Vec<String>, max_files: usize, max_bytes: u64) -> Load
     );
     let mut js_stems: FxHashSet<String> = FxHashSet::default();
     let cpp_dirs = c::cpp_dirs(all.iter());
+    let cpp_enabled = !cpp_dirs.is_empty() && cpp_plugin::language().is_some();
     let mut truncated = None;
     let mut held: u64 = 0;
+    let c_dirs: FxHashSet<String> = all
+        .iter()
+        .filter(|p| p.ends_with(".c"))
+        .map(|p| p.rsplit_once('/').map_or("", |d| d.0).to_string())
+        .collect();
+    // A project with more C++ sources than C ones: its headers in a folder with no source of either are C++.
+    let cpp_majority = cpp_enabled
+        && all
+            .iter()
+            .filter(|p| {
+                p.rsplit_once('.').is_some_and(|e| {
+                    cpp_plugin::is_cpp_extension(e.1) && !e.1.starts_with(['h', 'H'])
+                })
+            })
+            .count()
+            > all.iter().filter(|p| p.ends_with(".c")).count();
     for rel in all {
         let Some(l) = lang_of(&rel) else { continue };
-        // A `.h` file beside C++ sources is C++, which has no grammar here: left out rather than read as C.
-        if l == Lang::C
-            && rel.ends_with(".h")
-            && cpp_dirs.contains(rel.rsplit_once('/').map_or("", |d| d.0))
-        {
+        // A `.h` file beside C++ sources is C++, as are isolated headers in a mostly C++ project.
+        let l = if l == Lang::C && rel.ends_with(".h") && {
+            let dir = rel.rsplit_once('/').map_or("", |d| d.0);
+            cpp_dirs.contains(dir) || (cpp_majority && !c_dirs.contains(dir))
+        } {
+            Lang::Cpp
+        } else {
+            l
+        };
+        if l == Lang::Cpp && !cpp_enabled {
             continue;
         }
         if files.len() >= max_files {
@@ -652,6 +703,9 @@ fn extract_all(
         .map(|f| {
             if f.1 == Lang::Rust {
                 macro_fp.as_str()
+            } else if f.1 == Lang::Cpp {
+                // The same .h can be parsed as C in another project or after a source is removed.
+                "cpp-v1"
             } else {
                 ""
             }
@@ -675,7 +729,11 @@ fn extract_all(
         cache.put_facts(&files[i].0, shas[i], fps[i], &f);
         cached[i] = Some(f);
     }
-    Extracted::merge(cached)
+    let mut extracted = Extracted::merge(cached);
+    if files.iter().any(|f| f.1 == Lang::Cpp) {
+        cpp::finish(&mut extracted.defs, files);
+    }
+    extracted
 }
 
 impl Extracted {
@@ -683,6 +741,7 @@ impl Extracted {
     fn merge(cached: Vec<Option<FileFacts>>) -> Self {
         let n = cached.len();
         let mut x = Self {
+            cpp: FxHashMap::default(),
             defs: Vec::new(),
             calls: Vec::new(),
             imports: vec![FxHashMap::default(); n],
@@ -702,6 +761,9 @@ impl Extracted {
         let mut c_members: Vec<(usize, c::Member)> = Vec::new();
         for (i, facts) in cached.into_iter().enumerate() {
             let Some(facts) = facts else { continue };
+            if let Some(cpp) = facts.cpp {
+                x.cpp.insert(i, *cpp);
+            }
             for mut d in facts.defs {
                 d.file = i;
                 x.defs.push(d);
@@ -925,6 +987,9 @@ fn extract(
     if !w.load(*l, lang) {
         return out;
     }
+    // C++: an export macro between `class` and its name hides the class from the grammar.
+    let masked = (*l == Lang::Cpp).then(|| cpp::mask(src));
+    let src = masked.as_deref().unwrap_or(src);
     let Some(tree) = w.parser.parse(src, None) else {
         return out;
     };
@@ -957,6 +1022,10 @@ fn extract(
             qualified_owner: false,
             variant: false,
             link: Link::default(),
+            decl: false,
+            min_args: None,
+            overload: String::new(),
+            ns: String::new(),
         });
     }
     if *l == Lang::Rust {
@@ -986,6 +1055,10 @@ fn extract(
                 qualified_owner: false,
                 variant: true,
                 link: Link::default(),
+                decl: false,
+                min_args: None,
+                overload: String::new(),
+                ns: String::new(),
             });
         }
     }
@@ -1097,6 +1170,10 @@ fn extract(
                 qualified_owner,
                 variant: false,
                 link: Link::default(),
+                decl: false,
+                min_args: None,
+                overload: String::new(),
+                ns: String::new(),
             });
         } else if cap == "reference.class" {
             // `new X(..)` is a call to the class `X` (#405). The TypeScript and JavaScript queries both tag it; only a plain
@@ -1114,6 +1191,8 @@ fn extract(
                     in_macro: false,
                     is_new: true,
                     module_alias: None,
+                    decl: false,
+                    ns: String::new(),
                 });
             }
         } else if macro_fns.iter().any(|m| m.macro_at == n.start_byte()) {
@@ -1181,6 +1260,8 @@ fn extract(
                             .and_then(|o| py_module_name(o, src))
                     })
                     .flatten(),
+                decl: false,
+                ns: String::new(),
             });
         } else if *l == Lang::Rust {
             // A macro's arguments are an unparsed token tree: `f(..)` and `a::f(..)` inside them are calls (#197).
@@ -1197,6 +1278,8 @@ fn extract(
                     in_macro: true,
                     is_new: false,
                     module_alias: None,
+                    decl: false,
+                    ns: String::new(),
                 });
             }
         }
@@ -1207,6 +1290,16 @@ fn extract(
     }
     if *l == Lang::C {
         c::extract(tree.root_node(), src, &mut out);
+    }
+    if *l == Lang::Cpp {
+        cpp::extract(
+            tree.root_node(),
+            src,
+            &mut out,
+            &mut raw_fields,
+            &mut field_names,
+            &mut supers,
+        );
     }
     if let (Lang::Rust, Some(q)) = (l, rust_fields) {
         let mut it = w.cursor.matches(q, tree.root_node(), src);
@@ -4092,7 +4185,7 @@ fn bindings(l: Lang, text: &str) -> Vec<(String, String)> {
         }
         Lang::Cobol | Lang::Jcl | Lang::Hlasm => vec![],
         // `#include "a/b.h"`: bound by its path as written, so a lookup by function name never meets it.
-        Lang::C => {
+        Lang::C | Lang::Cpp => {
             let path = c::include_path(text);
             if path.is_empty() {
                 vec![]
@@ -4336,7 +4429,7 @@ fn last_import_keyword_end(l: Lang, bytes: &[u8]) -> Option<usize> {
                 .as_ref()?,
             true,
         ),
-        Lang::Java | Lang::C | Lang::Cobol | Lang::Jcl | Lang::Hlasm => return None,
+        Lang::Java | Lang::C | Lang::Cpp | Lang::Cobol | Lang::Jcl | Lang::Hlasm => return None,
     };
 
     let mut last_end = None;
@@ -4712,7 +4805,7 @@ fn outside_import_lang(l: Lang, module: &str) -> Option<&'static str> {
         Lang::Js | Lang::Ts | Lang::Tsx => (!module.starts_with("node:")
             && !NODE_BUILTINS.split(' ').any(|s| s == head))
         .then_some("javascript"),
-        Lang::Java | Lang::C | Lang::Cobol | Lang::Jcl | Lang::Hlasm => None,
+        Lang::Java | Lang::C | Lang::Cpp | Lang::Cobol | Lang::Jcl | Lang::Hlasm => None,
     }
 }
 
@@ -4754,7 +4847,7 @@ fn source_import_queries(l: Lang) -> Option<&'static SourceImportQueries> {
         Lang::Js => &JS,
         Lang::Ts => &TS,
         Lang::Tsx => &TSX,
-        Lang::Java | Lang::C | Lang::Cobol | Lang::Jcl | Lang::Hlasm => return None,
+        Lang::Java | Lang::C | Lang::Cpp | Lang::Cobol | Lang::Jcl | Lang::Hlasm => return None,
     };
     slot.get_or_init(|| {
         let (language, _, default_imp) = grammar(l)?;
@@ -4842,7 +4935,7 @@ pub fn imports_in_source(lang: &str, text: &str) -> Vec<(&'static str, String)> 
                     }
                 }
             }
-            Lang::Java | Lang::C | Lang::Cobol | Lang::Jcl | Lang::Hlasm => {}
+            Lang::Java | Lang::C | Lang::Cpp | Lang::Cobol | Lang::Jcl | Lang::Hlasm => {}
         }
     }
     if let Some(dyn_q) = qs.dynamic_query.as_ref()
@@ -4958,7 +5051,7 @@ fn import_counts_with_stats(
         let Some(l) = lang_of(rel).filter(|l| {
             !matches!(
                 l,
-                Lang::Java | Lang::C | Lang::Cobol | Lang::Jcl | Lang::Hlasm
+                Lang::Java | Lang::C | Lang::Cpp | Lang::Cobol | Lang::Jcl | Lang::Hlasm
             )
         }) else {
             continue;
@@ -8249,16 +8342,496 @@ int run(struct ops *o, char *b) {
         );
     }
 
+    /// The links of a C++ project, including declaration references.
+    fn cpp_links(files: &[(&str, &str)]) -> Vec<String> {
+        c_project(files).1
+    }
+
+    fn has(rules: &[String], want: &str) -> bool {
+        rules.iter().any(|r| r == want)
+    }
+
     #[test]
-    fn c_header_beside_cpp_sources_is_not_read_as_c() {
+    fn cpp_header_language_follows_its_folder_then_the_project() {
+        if cpp_plugin::language().is_none() {
+            return;
+        }
         let (syms, _) = c_project(&[
             ("lib/api.h", "int api(void);\nint api(void) { return 1; }\n"),
+            ("lib/api.c", "int api2(void) { return 1; }\n"),
             ("cxx/api.h", "class A { public: int f(); };\n"),
             ("cxx/a.cpp", "int main() { return 0; }\n"),
+            (
+                "include/b.h",
+                "class B { public: int g() { return 1; } };\n",
+            ),
+            ("b.cc", "int b() { return 0; }\n"),
         ]);
-        let paths: Vec<&str> = syms.iter().map(|s| s.0.as_str()).collect();
-        assert!(paths.contains(&"lib/api.h"), "{paths:?}");
-        assert!(!paths.contains(&"cxx/api.h"), "{paths:?}");
+        let names = |p: &str| -> Vec<String> {
+            syms.iter()
+                .find(|s| s.0 == p)
+                .map(|s| s.1.clone())
+                .unwrap_or_default()
+        };
+        // `lib` holds a C source: its header is C (a function `api` and no class); `cxx` holds C++: a class `A`.
+        assert_eq!(names("lib/api.h"), ["api"], "{syms:?}");
+        assert!(names("cxx/api.h").contains(&"A".to_string()), "{syms:?}");
+        // `include` has no source of its own, and the project has more C++ sources than C: C++, so `B` is a class.
+        assert!(names("include/b.h").contains(&"B".to_string()), "{syms:?}");
+    }
+
+    #[test]
+    fn cpp_member_calls_follow_the_declared_type_of_the_receiver() {
+        if cpp_plugin::language().is_none() {
+            return;
+        }
+        let rules = cpp_links(&[
+            (
+                "a.h",
+                "class Cache { public: void put(int k) { (void)k; } void drop(); };\n\
+                 class Store {\n public:\n  void save(int x);\n  int load() const;\n  Cache cache_;\n  Cache* ptr_;\n};\n",
+            ),
+            (
+                "a.cpp",
+                "#include \"a.h\"\n\
+                 void Store::save(int x) { cache_.put(x); ptr_->put(x); load(); this->load(); }\n\
+                 int Store::load() const { return 1; }\n\
+                 void run(Store& s, Store* p) {\n  s.save(1);\n  p->load();\n  Store t;\n  t.save(2);\n  auto n = new Store();\n  n->save(3);\n  auto m = n;\n  m->load();\n  s.cache_.drop();\n}\n",
+            ),
+        ]);
+        // A field, a pointer field, an implicit `this`, an explicit one.
+        assert!(
+            has(&rules, "a.cpp\t2\tput\ta.h\treceiver_type"),
+            "{rules:?}"
+        );
+        assert!(
+            has(&rules, "a.cpp\t2\tload\ta.cpp\tthis_method"),
+            "{rules:?}"
+        );
+        // A parameter, a pointer parameter, a local, `auto` from `new`, `auto` from a local, a chain through a field.
+        assert!(
+            has(&rules, "a.cpp\t5\tsave\ta.cpp\treceiver_type"),
+            "{rules:?}"
+        );
+        assert!(
+            has(&rules, "a.cpp\t6\tload\ta.cpp\treceiver_type"),
+            "{rules:?}"
+        );
+        assert!(
+            has(&rules, "a.cpp\t8\tsave\ta.cpp\treceiver_type"),
+            "{rules:?}"
+        );
+        assert!(
+            has(&rules, "a.cpp\t10\tsave\ta.cpp\treceiver_type"),
+            "{rules:?}"
+        );
+        assert!(
+            has(&rules, "a.cpp\t12\tload\ta.cpp\treceiver_type"),
+            "{rules:?}"
+        );
+        assert!(
+            has(&rules, "a.cpp\t13\tdrop\ta.h\treceiver_type"),
+            "{rules:?}"
+        );
+    }
+
+    #[test]
+    fn cpp_a_header_declaration_is_a_reference_to_the_one_definition() {
+        if cpp_plugin::language().is_none() {
+            return;
+        }
+        let rules = cpp_links(&[
+            (
+                "a.h",
+                "class A {\n public:\n  void f(int x);\n  void f(const char* s);\n  void g();\n};\nvoid free_fn(int);\n",
+            ),
+            (
+                "a.cpp",
+                "#include \"a.h\"\nvoid A::f(int x) {}\nvoid A::f(const char* s) {}\nvoid free_fn(int) {}\n",
+            ),
+        ]);
+        // Each declaration points at the definition of its own overload; `g` has none and does not self-loop.
+        assert!(has(&rules, "a.h\t3\tf\ta.cpp\tdeclaration"), "{rules:?}");
+        assert!(has(&rules, "a.h\t4\tf\ta.cpp\tdeclaration"), "{rules:?}");
+        assert!(
+            !rules.iter().any(|r| r.starts_with("a.h\t5\tg\t")),
+            "{rules:?}"
+        );
+        assert!(
+            has(&rules, "a.h\t7\tfree_fn\ta.cpp\tdeclaration"),
+            "{rules:?}"
+        );
+    }
+
+    #[test]
+    fn cpp_overloads_narrow_by_arity_and_constness_and_abstain_otherwise() {
+        if cpp_plugin::language().is_none() {
+            return;
+        }
+        let rules = cpp_links(&[(
+            "a.cpp",
+            "class A {\n public:\n  int get(int a) { return a; }\n  int get(int a, int b) { return a + b; }\n  int pick() { return 1; }\n  int pick() const { return 2; }\n  void put(int a) {}\n  void put(char* a) {}\n};\n\
+             void run(A& m, const A& c) {\n  m.get(1);\n  m.get(1, 2);\n  m.pick();\n  c.pick();\n  m.put(1);\n}\n",
+        )]);
+        assert!(
+            has(&rules, "a.cpp\t11\tget\ta.cpp\treceiver_type"),
+            "{rules:?}"
+        );
+        assert!(
+            has(&rules, "a.cpp\t12\tget\ta.cpp\treceiver_type"),
+            "{rules:?}"
+        );
+        // Same arity and constness the receiver decides: the mutable one for `m`, the `const` one for `c`.
+        assert!(
+            has(&rules, "a.cpp\t13\tpick\ta.cpp\treceiver_type"),
+            "{rules:?}"
+        );
+        assert!(
+            has(&rules, "a.cpp\t14\tpick\ta.cpp\treceiver_type"),
+            "{rules:?}"
+        );
+        // Two `put` of one arity that differ only in a parameter's type: no link.
+        assert!(
+            !rules.iter().any(|r| r.starts_with("a.cpp\t15\tput")),
+            "{rules:?}"
+        );
+    }
+
+    #[test]
+    fn cpp_qualified_calls_namespaces_and_templates() {
+        if cpp_plugin::language().is_none() {
+            return;
+        }
+        let rules = cpp_links(&[(
+            "a.cpp",
+            "namespace util { int twice(int x) { return 2 * x; } }\n\
+             template <typename T> T mk(T v) { return v; }\n\
+             class K { public: static int make() { return 1; } };\n\
+             int sort(int);\n\
+             void run() {\n  util::twice(1);\n  K::make();\n  mk<int>(3);\n  std::sort(1);\n  std::min(1, 2);\n}\n",
+        )]);
+        assert!(
+            has(&rules, "a.cpp\t6\ttwice\ta.cpp\tsame_file"),
+            "{rules:?}"
+        );
+        assert!(
+            has(&rules, "a.cpp\t7\tmake\ta.cpp\tclass_path"),
+            "{rules:?}"
+        );
+        // `f<T>(x)` is a call to `f`.
+        assert!(has(&rules, "a.cpp\t8\tmk\ta.cpp\tsame_file"), "{rules:?}");
+        // `std::sort` is not the project's `sort`.
+        assert!(
+            !rules.iter().any(|r| r.starts_with("a.cpp\t9\t")),
+            "{rules:?}"
+        );
+    }
+
+    #[test]
+    fn cpp_constructors_and_initialisers_reach_the_class_and_its_fields() {
+        if cpp_plugin::language().is_none() {
+            return;
+        }
+        let rules = cpp_links(&[(
+            "a.cpp",
+            "class Base { public: Base(int x) {} };\n\
+             class Part { public: Part() {} };\n\
+             class D : public Base {\n public:\n  D(int x) : Base(x), part_(), n_(x) {}\n  Part part_;\n  int n_;\n};\n\
+             void run() {\n  D a(1);\n  D* b = new D(2);\n  Part p = Part();\n}\n",
+        )]);
+        assert!(has(&rules, "a.cpp\t5\tBase\ta.cpp\tclass"), "{rules:?}");
+        assert!(
+            has(&rules, "a.cpp\t5\tpart_\ta.cpp\tfield_init"),
+            "{rules:?}"
+        );
+        assert!(has(&rules, "a.cpp\t5\tn_\ta.cpp\tfield_init"), "{rules:?}");
+        assert!(has(&rules, "a.cpp\t10\tD\ta.cpp\tclass"), "{rules:?}");
+        assert!(has(&rules, "a.cpp\t11\tD\ta.cpp\tclass"), "{rules:?}");
+        assert!(has(&rules, "a.cpp\t12\tPart\ta.cpp\tclass"), "{rules:?}");
+    }
+
+    #[test]
+    fn cpp_virtual_calls_land_on_the_declaration_the_type_shows() {
+        if cpp_plugin::language().is_none() {
+            return;
+        }
+        let rules = cpp_links(&[(
+            "a.cpp",
+            "class Shape { public: virtual int area() const = 0; int twice() const { return area() * 2; } };\n\
+             class Sq : public Shape { public: int area() const override { return 4; } };\n\
+             int run(Shape* s, Sq q) {\n  q.twice();\n  return s->area();\n}\n",
+        )]);
+        // Through a `Shape*` the call reaches `Shape::area`; `Sq` inherits `twice`.
+        assert!(
+            has(&rules, "a.cpp\t5\tarea\ta.cpp\treceiver_type"),
+            "{rules:?}"
+        );
+        assert!(
+            has(&rules, "a.cpp\t4\ttwice\ta.cpp\treceiver_type"),
+            "{rules:?}"
+        );
+        assert!(
+            has(&rules, "a.cpp\t1\tarea\ta.cpp\tthis_method"),
+            "{rules:?}"
+        );
+    }
+
+    #[test]
+    fn cpp_same_named_classes_are_told_apart_by_nesting() {
+        if cpp_plugin::language().is_none() {
+            return;
+        }
+        let rules = cpp_links(&[(
+            "a.cpp",
+            "class Iterator { public: bool Valid() const { return true; } };\n\
+             class List {\n public:\n  class Iterator { public: bool Valid() const { return false; } };\n  bool ok(Iterator& i) { return i.Valid(); }\n};\n\
+             bool top(Iterator& i) { return i.Valid(); }\n",
+        )]);
+        // Inside `List` the name is the nested class, outside it is the top-level one.
+        assert!(
+            has(&rules, "a.cpp\t5\tValid\ta.cpp\treceiver_type"),
+            "{rules:?}"
+        );
+        assert!(
+            has(&rules, "a.cpp\t7\tValid\ta.cpp\treceiver_type"),
+            "{rules:?}"
+        );
+        assert_eq!(
+            rules.iter().filter(|r| r.contains("\tValid\t")).count(),
+            2,
+            "{rules:?}"
+        );
+    }
+
+    #[test]
+    fn cpp_a_receiver_of_unknown_type_links_only_a_method_the_project_has_once() {
+        if cpp_plugin::language().is_none() {
+            return;
+        }
+        let rules = cpp_links(&[(
+            "a.cpp",
+            "class A { public: int solo() { return 1; } int size() { return 1; } };\n\
+             class B { public: int size() { return 2; } };\n\
+             int run(std::vector<A>& items, std::vector<int>& v) {\n  items[0].solo();\n  items[0].size();\n  return v.size();\n}\n",
+        )]);
+        assert!(
+            has(&rules, "a.cpp\t4\tsolo\ta.cpp\tunique_method"),
+            "{rules:?}"
+        );
+        // `size` is defined by two classes, and `v` is a standard container: no link.
+        assert!(!rules.iter().any(|r| r.contains("\tsize\t")), "{rules:?}");
+    }
+
+    #[test]
+    fn cpp_export_and_annotation_macros_and_asserts_do_not_hide_code() {
+        if cpp_plugin::language().is_none() {
+            return;
+        }
+        let rules = cpp_links(&[
+            ("main.cpp", "int main() { return 0; }\n"),
+            (
+                "a.h",
+                "class API_EXPORT Widget {\n public:\n  void draw();\n  void lock() EXCLUSIVE_LOCKS_REQUIRED(mu_);\n  int n_ GUARDED_BY(mu_);\n};\n\
+             void use(Widget& w) {\n  assert(w.draw());\n  TOOL_ASSERT(w.draw());\n  w.draw();\n}\n",
+            ),
+        ]);
+        assert!(
+            has(&rules, "a.h\t10\tdraw\ta.h\treceiver_type"),
+            "{rules:?}"
+        );
+        // `lock` is a method (not a call to the macro) and the calls in an assert are not links.
+        assert!(
+            !rules
+                .iter()
+                .any(|r| r.contains("GUARDED_BY") || r.contains("EXCLUSIVE")),
+            "{rules:?}"
+        );
+        assert!(
+            !rules
+                .iter()
+                .any(|r| r.starts_with("a.h\t8\t") || r.starts_with("a.h\t9\t")),
+            "{rules:?}"
+        );
+    }
+
+    #[test]
+    fn cpp_namespaces_inline_using_and_std_filtering() {
+        if cpp_plugin::language().is_none() {
+            return;
+        }
+        let rules = cpp_links(&[
+            (
+                "lib.h",
+                "namespace lib {\ninline namespace v2 {\nnamespace detail {\nvoid write_it(int x) {}\n}\nvoid format_it(int x) {}\n}\n}\nclass string {};\n",
+            ),
+            (
+                "main.cpp",
+                "#include \"lib.h\"\nnamespace lib { namespace detail { void local_helper() {} } }\nvoid format_it(int x) {}\nvoid run() {\n  lib::detail::write_it(1);\n  lib::format_it(2);\n  std::string s;\n  using lib::detail::write_it;\n  write_it(3);\n}\n",
+            ),
+        ]);
+        // `lib::detail::write_it` strips `inline namespace v2`.
+        assert!(
+            has(&rules, "main.cpp\t5\twrite_it\tlib.h\texternal"),
+            "{rules:?}"
+        );
+        // `lib::format_it` does NOT match the global `format_it` in `main.cpp`.
+        assert!(
+            has(&rules, "main.cpp\t6\tformat_it\tlib.h\texternal"),
+            "{rules:?}"
+        );
+        // `std::string` never links to the project's `class string`.
+        assert!(!rules.iter().any(|r| r.contains("\tstring\t")), "{rules:?}");
+        // `using lib::detail::write_it;` resolves bare `write_it(3)`.
+        assert!(
+            has(&rules, "main.cpp\t9\twrite_it\tlib.h\texternal"),
+            "{rules:?}"
+        );
+    }
+
+    #[test]
+    fn cpp_type_aliases_trailing_returns_and_brace_init() {
+        if cpp_plugin::language().is_none() {
+            return;
+        }
+        let rules = cpp_links(&[
+            (
+                "a.h",
+                "LIB_BEGIN_EXPORT\ntemplate <typename C>\nclass basic_buf {\n public:\n  int size() const { return 0; }\n};\nusing buf = basic_buf<char>;\nauto make_buf() -> buf { return buf{}; }\nLIB_END_EXPORT\n",
+            ),
+            (
+                "a.cpp",
+                "#include \"a.h\"\nvoid use() {\n  buf b{1};\n  b.size();\n  auto b2 = make_buf();\n  b2.size();\n}\n",
+            ),
+        ]);
+        assert!(
+            has(&rules, "a.cpp\t4\tsize\ta.h\treceiver_type"),
+            "{rules:?}"
+        );
+        assert!(
+            has(&rules, "a.cpp\t6\tsize\ta.h\treceiver_type"),
+            "{rules:?}"
+        );
+    }
+
+    #[test]
+    fn cpp_template_overload_sets_narrow_by_include_and_namespace() {
+        if cpp_plugin::language().is_none() {
+            return;
+        }
+        let rules = cpp_links(&[
+            (
+                "core.h",
+                "namespace detail {\ntemplate <typename T> void write_val(T v) {}\ntemplate <typename T> void write_val(const T* v) {}\n}\n",
+            ),
+            (
+                "test/other_test.cc",
+                "namespace detail {\nvoid write_val(int v) {}\n}\n",
+            ),
+            (
+                "user.cpp",
+                "#include \"core.h\"\nvoid run() { detail::write_val(1); }\n",
+            ),
+        ]);
+        assert!(
+            has(&rules, "user.cpp\t2\twrite_val\tcore.h\texternal"),
+            "{rules:?}"
+        );
+        assert!(
+            !rules.iter().any(|r| r.contains("other_test.cc")),
+            "{rules:?}"
+        );
+    }
+
+    #[test]
+    fn cpp_dependent_lookup_keeps_only_visible_overload_signatures() {
+        if cpp_plugin::language().is_none() {
+            return;
+        }
+        let rules = cpp_links(&[
+            (
+                "op.hpp",
+                "namespace ops {\ntemplate<class T> void send(T) {}\ntemplate<class T> void send(T*) {}\n}\n",
+            ),
+            (
+                "hidden.hpp",
+                "namespace ops { template<class T> void send(T&) {} }\n",
+            ),
+            (
+                "send.cpp",
+                "#include \"op.hpp\"\ntemplate<class T> void relay(T x) { ops::send(x); }\nvoid concrete(int x) { ops::send(x); }\n",
+            ),
+        ]);
+        assert_eq!(
+            rules
+                .iter()
+                .filter(|r| r.as_str() == "send.cpp\t2\tsend\top.hpp\ttemplate_overload")
+                .count(),
+            2,
+            "{rules:?}"
+        );
+        assert!(
+            !rules
+                .iter()
+                .any(|r| r.contains("hidden.hpp") || r.starts_with("send.cpp\t3\tsend\t")),
+            "{rules:?}"
+        );
+    }
+
+    #[test]
+    fn cpp_nested_macro_assignment_follows_visible_wrappers_only() {
+        if cpp_plugin::language().is_none() {
+            return;
+        }
+        let rules = cpp_links(&[
+            (
+                "log.hpp",
+                "struct Log { void operator=(int) const; };\n#define LOG_IMPL(v) Log() = (v)\n#define LOG_CALL(cb,v) cb(v)\n#define LOG_VALUE(v) LOG_CALL(LOG_IMPL,v)\n#define LOOP(v) LOOP(v)\n",
+            ),
+            ("hidden.hpp", "#define HIDDEN(v) Log() = (v)\n"),
+            (
+                "log.cpp",
+                "#include \"log.hpp\"\nvoid Log::operator=(int) const {}\nvoid run() { LOG_VALUE(42); LOOP(1); HIDDEN(2); }\n",
+            ),
+        ]);
+        assert!(
+            has(&rules, "log.cpp\t3\tLOG_VALUE\tlog.cpp\tmacro_operator"),
+            "{rules:?}"
+        );
+        assert!(
+            !rules
+                .iter()
+                .any(|r| r.contains("\tLOOP\t") || r.contains("\tHIDDEN\t")),
+            "{rules:?}"
+        );
+    }
+
+    #[test]
+    fn cpp_no_plugin_keeps_c_and_skips_cpp() {
+        if cpp_plugin::language().is_some() {
+            return;
+        }
+        let (syms, _) = c_project(&[
+            ("a.cpp", "void cpp_fn() {}"),
+            ("inc.hpp", "class Thing {};"),
+            ("b.c", "void c_fn(void) {}"),
+        ]);
+        assert_eq!(syms, [("b.c".to_string(), vec!["c_fn".to_string()])]);
+    }
+
+    #[test]
+    fn cpp_macro_field_declarations_and_self_loops_are_ignored() {
+        if cpp_plugin::language().is_none() {
+            return;
+        }
+        let rules = cpp_links(&[(
+            "a.hpp",
+            "namespace testing {\nclass Foo {\n public:\n  void orphan();\n  GTEST_DISALLOW_COPY_AND_ASSIGN_(Foo);\n};\n}\n",
+        )]);
+        assert!(!rules.iter().any(|r| r.contains("orphan")), "{rules:?}");
+        assert!(
+            !rules.iter().any(|r| r.contains("GTEST_DISALLOW")),
+            "{rules:?}"
+        );
     }
 
     #[test]

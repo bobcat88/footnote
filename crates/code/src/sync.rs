@@ -221,7 +221,11 @@ pub(crate) fn is_input(rel: &str) -> bool {
 
 /// A file the graph tracks: a source the parser reads, or an input.
 fn is_tracked_name(rel: &str) -> bool {
-    ts::lang_name(rel).is_some() || is_input(rel)
+    match ts::lang_name(rel) {
+        Some("cpp") => ts::cpp_plugin::language().is_some(),
+        Some(_) => true,
+        None => is_input(rel),
+    }
 }
 
 /// The folders that hold `paths`, with every folder above them up to the root (`""`).
@@ -1145,7 +1149,24 @@ pub(crate) fn record(building: &Path, r: &Record) -> Result<()> {
     Ok(())
 }
 
+/// A grammar install or removal changes the graph even if every source stamp still matches.
+fn cpp_state(snap: &Snapshot) -> Option<bool> {
+    snap.all
+        .iter()
+        .any(|p| {
+            p.rsplit_once('.')
+                .is_some_and(|(_, ext)| ts::cpp_plugin::is_cpp_extension(ext))
+        })
+        .then(|| ts::cpp_plugin::language().is_some())
+}
+
 fn write_stamps(tx: &rusqlite::Transaction, snap: &Snapshot, seen: &[Seen]) -> Result<()> {
+    if let Some(enabled) = cpp_state(snap) {
+        tx.execute(
+            "INSERT OR REPLACE INTO meta VALUES('lang_cpp', ?1)",
+            [enabled.to_string()],
+        )?;
+    }
     tx.execute("DELETE FROM stamps", [])?;
     tx.execute("DELETE FROM stamp_dirs", [])?;
     let mut add = tx.prepare("INSERT OR REPLACE INTO stamps VALUES(?1, ?2, ?3, ?4)")?;
@@ -1554,7 +1575,9 @@ fn meta(c: &Connection, key: &str) -> Option<String> {
 
 /// Whether the graph's `stamps` can be trusted (written by this sync version), as [`check`] decides it.
 fn stamps_usable(c: &Connection) -> bool {
-    meta(c, "sync_version").as_deref() == Some(SYNC_VERSION) && has_table(c, "stamps")
+    meta(c, "sync_version").as_deref() == Some(SYNC_VERSION)
+        && has_table(c, "stamps")
+        && meta(c, "lang_cpp").is_none_or(|v| (v == "true") == ts::cpp_plugin::language().is_some())
 }
 
 fn racy_from_stamp(stamped_at: Option<&str>) -> i64 {
@@ -1881,7 +1904,7 @@ fn read_old(db: &Path) -> Result<Option<Old>> {
         return Ok(None);
     }
     let c = open_graph(db)?;
-    if meta(&c, "sync_version").as_deref() != Some(SYNC_VERSION) || !has_table(&c, "docs") {
+    if !stamps_usable(&c) || !has_table(&c, "docs") {
         return Ok(None);
     }
     let docs = {
@@ -1998,11 +2021,12 @@ pub(crate) fn read_doc_shas(db: &Path) -> HashMap<String, String> {
 }
 
 /// Read existing graph grade, tracking status, and counts without modifying the database.
-pub(crate) fn warm_summary(db: &Path) -> Option<WarmSummary> {
+pub(crate) fn warm_summary(db: &Path, snap: &Snapshot) -> Option<WarmSummary> {
     let c = Connection::open_with_flags(db, OpenFlags::SQLITE_OPEN_READ_ONLY).ok()?;
     let origin = crate::origin(&c).ok()?;
+    // An older graph may predate C++ support and have no module stamp at all.
     let tracked =
-        meta(&c, "sync_version").as_deref() == Some(SYNC_VERSION) && has_table(&c, "stamps");
+        stamps_usable(&c) && (meta(&c, "lang_cpp").is_some() || cpp_state(snap).is_none());
     let reparsed = meta(&c, "reparsed")
         .and_then(|v| serde_json::from_str::<Vec<String>>(&v).ok())
         .map_or(0, |v| v.len());
@@ -3380,6 +3404,29 @@ mod tests {
                 .unwrap()
         };
         assert_eq!(shas, vec!["s2", "s3", "s4"]);
+    }
+
+    #[test]
+    fn cpp_grammar_change_invalidates_unchanged_sources() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("demo");
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::write(root.join("a.cpp"), "void hello() {}").unwrap();
+        let db = dir.path().join("g.db");
+        crate::index_parser(&root, &db).unwrap();
+        let c = Connection::open(&db).unwrap();
+        let enabled = ts::cpp_plugin::language().is_some();
+        c.execute(
+            "INSERT OR REPLACE INTO meta VALUES('lang_cpp', ?1)",
+            [(!enabled).to_string()],
+        )
+        .unwrap();
+        drop(c);
+        assert!(read_old(&db).unwrap().is_none());
+        let (summary, _) = crate::index_fast(&root, &db).unwrap();
+        assert_eq!(summary["files"], usize::from(enabled));
+        let c = Connection::open(&db).unwrap();
+        assert_eq!(meta(&c, "lang_cpp"), Some(enabled.to_string()));
     }
 
     /// #420 item 3: a sync opens the old graph once, however many files ask for their old symbols.
