@@ -6,6 +6,67 @@ use super::{
     normalize_scope, parse_days, records, semantic, tag,
 };
 
+/// How recall spreads activation from its best direct hits to the memories they share an anchor, tag or session with (#381).
+#[derive(Clone, Copy, Debug, PartialEq)]
+#[non_exhaustive]
+pub enum Spread {
+    /// One hop: each seed credits the memories sharing a feature with it (the shipped default).
+    OneHop,
+    /// Bounded Forward-Push personalized PageRank over the same features, which also reaches memories two or more hops away.
+    ForwardPush(PprParams),
+}
+
+/// Budgets and restart probability for [`Spread::ForwardPush`].
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct PprParams {
+    /// Restart probability, in `(0, 1)`: a larger value keeps the mass closer to the seeds.
+    pub teleport: f64,
+    /// A node pushes only while its residual is above this.
+    pub epsilon: f64,
+    /// Push rounds after the seeds' own expansion.
+    pub max_rounds: u32,
+    /// Pushes over all seeds and rounds.
+    pub max_pushes: u32,
+    /// Memories whose neighbours are loaded, seeds included.
+    pub max_nodes: u32,
+}
+
+impl PprParams {
+    pub const DEFAULT: Self = Self {
+        teleport: 0.5,
+        epsilon: 1e-3,
+        max_rounds: 3,
+        max_pushes: 1024,
+        max_nodes: 256,
+    };
+
+    /// Refuse parameters the push cannot run with.
+    fn validate(&self) -> Result<()> {
+        if !(self.teleport.is_finite() && self.teleport > 0.0 && self.teleport < 1.0) {
+            anyhow::bail!(
+                "invalid recall spread: teleport must be a finite number strictly between 0 and 1, got {}",
+                self.teleport
+            );
+        }
+        if !(self.epsilon.is_finite() && self.epsilon >= 0.0) {
+            anyhow::bail!(
+                "invalid recall spread: epsilon must be a finite number at least 0, got {}",
+                self.epsilon
+            );
+        }
+        for (name, value) in [
+            ("max_rounds", self.max_rounds),
+            ("max_pushes", self.max_pushes),
+            ("max_nodes", self.max_nodes),
+        ] {
+            if value < 1 {
+                anyhow::bail!("invalid recall spread: {name} must be at least 1, got {value}");
+            }
+        }
+        Ok(())
+    }
+}
+
 /// Weights for the unified activation score in [`recall_with_config`] (#667, #668).
 #[derive(Clone, Copy, Debug)]
 pub struct ActivationConfig {
@@ -15,6 +76,7 @@ pub struct ActivationConfig {
     pub w_locked: f64,
     pub w_error_fix: f64,
     pub alpha: f64,
+    pub spread: Spread,
 }
 
 impl ActivationConfig {
@@ -25,6 +87,7 @@ impl ActivationConfig {
         w_locked: 0.25,
         w_error_fix: 0.20,
         alpha: 0.35,
+        spread: Spread::OneHop,
     };
 }
 
@@ -277,9 +340,36 @@ const ASSOC_ANCHOR_WEIGHT: f64 = 1.0;
 const ASSOC_SESSION_WEIGHT: f64 = 0.4;
 const ASSOC_SESSION_MAX_DF: usize = 8;
 
-struct SeedInfo {
-    id: i64,
-    score: f64,
+/// Edge weight of a shared code anchor, whatever its document frequency.
+#[must_use]
+fn anchor_weight(_df: usize) -> f64 {
+    ASSOC_ANCHOR_WEIGHT
+}
+
+/// Edge weight of a shared non-meta tag: its IDF over the `n_mem` memories in scope, scaled to `[0, 1]`.
+#[must_use]
+fn tag_weight(df: usize, n_mem: i64) -> f64 {
+    if n_mem <= 1 {
+        0.0
+    } else {
+        ((n_mem as f64) / (1.0 + df as f64)).ln().max(0.0) / (1.0 + n_mem as f64).ln()
+    }
+}
+
+/// Edge weight of a shared session: only small sessions link their memories.
+#[must_use]
+fn session_weight(df: usize) -> f64 {
+    if df <= ASSOC_SESSION_MAX_DF {
+        ASSOC_SESSION_WEIGHT
+    } else {
+        0.0
+    }
+}
+
+/// A direct hit activation spreads from, with its activation.
+pub(crate) struct SeedInfo {
+    pub(crate) id: i64,
+    pub(crate) score: f64,
 }
 
 struct NeighborRow {
@@ -414,6 +504,18 @@ fn spread_sql_feature(
     }
     let mut features: Vec<String> = seeds.keys().cloned().collect();
     features.sort_unstable();
+    let by_feat = feature_members(c, project, feature, &features)?;
+    spread_feature(by_feat, seeds, only, weight_for_df, assoc);
+    Ok(())
+}
+
+/// The live global and project memories holding each of `values` of `feature`, in ascending chunk id.
+fn feature_members(
+    c: &Connection,
+    project: &str,
+    feature: Feature,
+    values: &[String],
+) -> Result<std::collections::BTreeMap<String, Vec<i64>>> {
     let Feature { from, column } = feature;
     let sql = |ph: &str| {
         format!(
@@ -426,12 +528,10 @@ fn spread_sql_feature(
             live_where(ScopeFilter::GlobalOr("?1"))
         )
     };
-    let by_feat = query_feature_ids(c, sql, &features, project)?;
-    spread_feature(by_feat, seeds, only, weight_for_df, assoc);
-    Ok(())
+    query_feature_ids(c, sql, values, project)
 }
 
-fn associative_neighbors(
+pub(crate) fn associative_neighbors(
     c: &Connection,
     project: &str,
     only: &HashSet<i64>,
@@ -495,7 +595,7 @@ fn associative_neighbors(
         only,
         &anchor_seeds,
         Feature::ANCHOR,
-        |_| ASSOC_ANCHOR_WEIGHT,
+        anchor_weight,
         &mut assoc,
     )?;
     spread_sql_feature(
@@ -504,13 +604,7 @@ fn associative_neighbors(
         only,
         &tag_seeds,
         Feature::TAG,
-        |df| {
-            if n_mem <= 1 {
-                0.0
-            } else {
-                ((n_mem as f64) / (1.0 + df as f64)).ln().max(0.0) / (1.0 + n_mem as f64).ln()
-            }
-        },
+        |df| tag_weight(df, n_mem),
         &mut assoc,
     )?;
     spread_sql_feature(
@@ -519,17 +613,301 @@ fn associative_neighbors(
         only,
         &session_seeds,
         Feature::SESSION,
-        |df| {
-            if df <= ASSOC_SESSION_MAX_DF {
-                ASSOC_SESSION_WEIGHT
-            } else {
-                0.0
-            }
-        },
+        session_weight,
         &mut assoc,
     )?;
 
     Ok(assoc)
+}
+
+/// The kinds of feature an edge of the push graph comes from, in the order they are loaded.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+enum FeatureKind {
+    Anchor,
+    Tag,
+    Session,
+}
+
+impl FeatureKind {
+    const ALL: [Self; 3] = [Self::Anchor, Self::Tag, Self::Session];
+
+    #[must_use]
+    fn feature(self) -> Feature {
+        match self {
+            Self::Anchor => Feature::ANCHOR,
+            Self::Tag => Feature::TAG,
+            Self::Session => Feature::SESSION,
+        }
+    }
+
+    /// The same weights [`associative_neighbors`] spreads with.
+    #[must_use]
+    fn weight(self, df: usize, n_mem: i64) -> f64 {
+        match self {
+            Self::Anchor => anchor_weight(df),
+            Self::Tag => tag_weight(df, n_mem),
+            Self::Session => session_weight(df),
+        }
+    }
+}
+
+/// What one [`Spread::ForwardPush`] recall did, to check its budgets.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct PushStats {
+    /// Push rounds run after the seeds' own expansion.
+    pub(crate) rounds: u32,
+    /// Pushes over all seeds.
+    pub(crate) pushes: u32,
+    /// Memories whose neighbours were loaded.
+    pub(crate) nodes_loaded: u32,
+    /// Weighted edges loaded for them.
+    pub(crate) edges_loaded: u32,
+}
+
+/// The part of the memory graph a push has loaded so far, built on demand from the candidate pool (no cache across recalls).
+struct PushGraph<'a> {
+    c: &'a Connection,
+    project: &'a str,
+    only: &'a HashSet<i64>,
+    n_mem: i64,
+    /// Feature value to `(weight / df, members inside the pool)`; `df` counts every live global and project memory.
+    features: std::collections::BTreeMap<(FeatureKind, String), (f64, Vec<i64>)>,
+    /// Row-normalized transition weights `P(u, v)`, sorted by `v`.
+    adjacency: std::collections::BTreeMap<i64, Vec<(i64, f64)>>,
+    stats: PushStats,
+}
+
+impl PushGraph<'_> {
+    /// Load the neighbours of `ids` (sorted, none loaded yet). `tags` and `meta` stand in for queries when the caller already has them.
+    fn load(
+        &mut self,
+        ids: &[i64],
+        tags: Option<&HashMap<i64, Vec<String>>>,
+        meta: Option<&HashMap<i64, MemoryMeta>>,
+    ) -> Result<()> {
+        if ids.is_empty() {
+            return Ok(());
+        }
+        let anchors = anchors_for_ids(self.c, ids)?;
+        let loaded_tags;
+        let tags = if let Some(t) = tags {
+            t
+        } else {
+            loaded_tags = crate::metadata::tags_for_ids(self.c, ids)?;
+            &loaded_tags
+        };
+        let loaded_meta;
+        let meta = if let Some(m) = meta {
+            m
+        } else {
+            loaded_meta = metadata_for_ids(self.c, ids)?;
+            &loaded_meta
+        };
+
+        let mut node_features: Vec<(i64, std::collections::BTreeSet<(FeatureKind, String)>)> =
+            Vec::with_capacity(ids.len());
+        for &id in ids {
+            let mut feats = std::collections::BTreeSet::new();
+            for a in anchors.get(&id).into_iter().flatten() {
+                feats.insert((FeatureKind::Anchor, a.clone()));
+            }
+            for t in tags.get(&id).into_iter().flatten() {
+                if !crate::metadata::is_meta_tag(t) {
+                    feats.insert((FeatureKind::Tag, t.clone()));
+                }
+            }
+            if let Some(sess) = meta
+                .get(&id)
+                .and_then(|m| m.session.as_deref())
+                .map(str::trim)
+                .filter(|v| !v.is_empty())
+            {
+                feats.insert((FeatureKind::Session, sess.to_string()));
+            }
+            node_features.push((id, feats));
+        }
+
+        for kind in FeatureKind::ALL {
+            let missing: std::collections::BTreeSet<&String> = node_features
+                .iter()
+                .flat_map(|(_, feats)| feats.iter())
+                .filter(|(k, v)| *k == kind && !self.features.contains_key(&(kind, v.clone())))
+                .map(|(_, v)| v)
+                .collect();
+            if missing.is_empty() {
+                continue;
+            }
+            let values: Vec<String> = missing.into_iter().cloned().collect();
+            let mut members = feature_members(self.c, self.project, kind.feature(), &values)?;
+            for value in values {
+                let ids = members.remove(&value).unwrap_or_default();
+                let df = ids.len();
+                let w = kind.weight(df, self.n_mem);
+                let entry = if df < 2 || w <= 0.0 {
+                    (0.0, Vec::new())
+                } else {
+                    let in_pool: Vec<i64> =
+                        ids.into_iter().filter(|v| self.only.contains(v)).collect();
+                    (w / (df as f64), in_pool)
+                };
+                self.features.insert((kind, value), entry);
+            }
+        }
+
+        for (u, feats) in node_features {
+            let mut weights: Vec<(i64, f64)> = Vec::new();
+            for f in &feats {
+                if let Some((step, members)) = self.features.get(f) {
+                    weights.extend(members.iter().filter(|&&v| v != u).map(|&v| (v, *step)));
+                }
+            }
+            // Stable: equal targets keep the feature order, so the sums are the same bits on every run.
+            weights.sort_by_key(|&(v, _)| v);
+            let mut row: Vec<(i64, f64)> = Vec::with_capacity(weights.len());
+            for (v, w) in weights {
+                match row.last_mut() {
+                    Some((last, sum)) if *last == v => *sum += w,
+                    _ => row.push((v, w)),
+                }
+            }
+            let degree = row.iter().map(|&(_, w)| w).sum::<f64>().max(1.0);
+            for (_, w) in &mut row {
+                *w /= degree;
+            }
+            self.stats.nodes_loaded = self.stats.nodes_loaded.saturating_add(1);
+            self.stats.edges_loaded = self
+                .stats
+                .edges_loaded
+                .saturating_add(u32::try_from(row.len()).unwrap_or(u32::MAX));
+            self.adjacency.insert(u, row);
+        }
+        Ok(())
+    }
+}
+
+/// Multi-hop associative scores (#381): a lockstep Forward-Push personalized PageRank from each seed over the memories that share an
+/// anchor, non-meta tag or small session, inside the candidate pool. The seed's own restart mass is excluded and the remaining
+/// residuals are discarded, so with one round and a tiny `epsilon` the scores equal [`associative_neighbors`] whenever no seed's
+/// edge weights sum above 1.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn forward_push_neighbors(
+    c: &Connection,
+    project: &str,
+    only: &HashSet<i64>,
+    n_mem: i64,
+    seeds: &[SeedInfo],
+    params: PprParams,
+    tags_map: &HashMap<i64, Vec<String>>,
+    meta_map: &HashMap<i64, MemoryMeta>,
+) -> Result<(HashMap<i64, f64>, PushStats)> {
+    use std::collections::BTreeMap;
+
+    let mut graph = PushGraph {
+        c,
+        project,
+        only,
+        n_mem,
+        features: BTreeMap::new(),
+        adjacency: BTreeMap::new(),
+        stats: PushStats::default(),
+    };
+    if seeds.is_empty() {
+        return Ok((HashMap::new(), graph.stats));
+    }
+    let teleport = params.teleport;
+    let keep = 1.0 - teleport;
+    let max_nodes = usize::try_from(params.max_nodes).unwrap_or(usize::MAX);
+
+    // Round 0: expand the seeds (best first, within the node budget) without crediting them any mass.
+    let mut seed_ids: Vec<i64> = seeds.iter().map(|s| s.id).take(max_nodes).collect();
+    seed_ids.sort_unstable();
+    graph.load(&seed_ids, Some(tags_map), Some(meta_map))?;
+
+    let mut residual: Vec<BTreeMap<i64, f64>> = vec![BTreeMap::new(); seeds.len()];
+    let mut mass: Vec<BTreeMap<i64, f64>> = vec![BTreeMap::new(); seeds.len()];
+    for (s, r) in seeds.iter().zip(residual.iter_mut()) {
+        for &(v, p) in graph.adjacency.get(&s.id).into_iter().flatten() {
+            *r.entry(v).or_insert(0.0) += keep * p;
+        }
+    }
+
+    'rounds: for _ in 0..params.max_rounds {
+        let mut active: BTreeMap<i64, f64> = BTreeMap::new();
+        for r in &residual {
+            for (&u, &ru) in r {
+                if ru > params.epsilon {
+                    let best = active.entry(u).or_insert(ru);
+                    if ru > *best {
+                        *best = ru;
+                    }
+                }
+            }
+        }
+        if active.is_empty() {
+            break;
+        }
+        let room = max_nodes.saturating_sub(graph.adjacency.len());
+        if room > 0 {
+            let mut unloaded: Vec<(i64, f64)> = active
+                .iter()
+                .filter(|(u, _)| !graph.adjacency.contains_key(u))
+                .map(|(&u, &ru)| (u, ru))
+                .collect();
+            unloaded.sort_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+            unloaded.truncate(room);
+            let mut batch: Vec<i64> = unloaded.into_iter().map(|(u, _)| u).collect();
+            batch.sort_unstable();
+            graph.load(&batch, None, None)?;
+        }
+        graph.stats.rounds = graph.stats.rounds.saturating_add(1);
+
+        let mut pushed_this_round = false;
+        for (r, m) in residual.iter_mut().zip(mass.iter_mut()) {
+            // Start-of-round snapshot, in ascending id: mass pushed during the round moves on next round.
+            let snapshot: Vec<(i64, f64)> = r
+                .iter()
+                .filter(|(u, ru)| **ru > params.epsilon && graph.adjacency.contains_key(u))
+                .map(|(&u, &ru)| (u, ru))
+                .collect();
+            for (u, ru) in snapshot {
+                if graph.stats.pushes >= params.max_pushes {
+                    break 'rounds;
+                }
+                graph.stats.pushes = graph.stats.pushes.saturating_add(1);
+                pushed_this_round = true;
+                *m.entry(u).or_insert(0.0) += teleport * ru;
+                *r.entry(u).or_insert(0.0) -= ru;
+                for &(v, p) in graph.adjacency.get(&u).into_iter().flatten() {
+                    *r.entry(v).or_insert(0.0) += keep * ru * p;
+                }
+            }
+        }
+        if !pushed_this_round {
+            break;
+        }
+    }
+
+    // Leftover residuals are dropped; the scale makes one round equal the one-hop credit `score * P(s, v)`.
+    let scale = teleport * keep;
+    let mut assoc: HashMap<i64, f64> = HashMap::new();
+    for (s, mut m) in seeds.iter().zip(mass) {
+        m.remove(&s.id);
+        for (v, pv) in m {
+            let credit = s.score * pv / scale;
+            if credit > 0.0 {
+                *assoc.entry(v).or_insert(0.0) += credit;
+            }
+        }
+    }
+    assoc.retain(|_, v| *v > 0.0);
+    let stats = graph.stats;
+    debug_assert!(stats.nodes_loaded <= params.max_nodes);
+    debug_assert!(stats.pushes <= params.max_pushes && stats.rounds <= params.max_rounds);
+    debug_assert!(
+        u64::from(stats.edges_loaded)
+            <= u64::from(stats.nodes_loaded).saturating_mul(only.len() as u64)
+    );
+    Ok((assoc, stats))
 }
 
 /// Like [`recall`], with explicit [`ActivationConfig`] weights for ablation and tuning (#667, #668).
@@ -566,10 +944,50 @@ pub fn recall_with_options(
     tags: &[String],
     options: RecallOptions,
 ) -> Result<Value> {
+    recall_traced_with_options(c, query, project, limit, models, tags, options).map(|(out, _)| out)
+}
+
+/// [`recall_with_config`], also returning what a [`Spread::ForwardPush`] spread did (`None` when it did not run).
+#[cfg(test)]
+pub(crate) fn recall_traced(
+    c: &Connection,
+    query: &str,
+    project: Option<&str>,
+    limit: usize,
+    models: &[PathBuf],
+    tags: &[String],
+    cfg: ActivationConfig,
+) -> Result<(Value, Option<PushStats>)> {
+    recall_traced_with_options(
+        c,
+        query,
+        project,
+        limit,
+        models,
+        tags,
+        RecallOptions {
+            activation: cfg,
+            per_session: None,
+        },
+    )
+}
+
+fn recall_traced_with_options(
+    c: &Connection,
+    query: &str,
+    project: Option<&str>,
+    limit: usize,
+    models: &[PathBuf],
+    tags: &[String],
+    options: RecallOptions,
+) -> Result<(Value, Option<PushStats>)> {
     if options.per_session == Some(0) {
         bail!("per_session must be at least 1");
     }
     let cfg = options.activation;
+    if let Spread::ForwardPush(params) = cfg.spread {
+        params.validate()?;
+    }
     for t in tags {
         tag(t)?;
     }
@@ -688,18 +1106,36 @@ pub fn recall_with_options(
     seed_candidates.sort_by(|a, b| b.score.total_cmp(&a.score).then_with(|| b.id.cmp(&a.id)));
     seed_candidates.truncate(ASSOC_SEEDS);
 
-    let mut assoc_map = if cfg.alpha <= 0.0 {
-        HashMap::new()
+    let (mut assoc_map, push_stats) = if cfg.alpha <= 0.0 {
+        (HashMap::new(), None)
     } else {
-        associative_neighbors(
-            c,
-            &project,
-            &only,
-            n_mem,
-            &seed_candidates,
-            &hydrated.tags,
-            &meta_map,
-        )?
+        match cfg.spread {
+            Spread::OneHop => (
+                associative_neighbors(
+                    c,
+                    &project,
+                    &only,
+                    n_mem,
+                    &seed_candidates,
+                    &hydrated.tags,
+                    &meta_map,
+                )?,
+                None,
+            ),
+            Spread::ForwardPush(params) => {
+                let (assoc, stats) = forward_push_neighbors(
+                    c,
+                    &project,
+                    &only,
+                    n_mem,
+                    &seed_candidates,
+                    params,
+                    &hydrated.tags,
+                    &meta_map,
+                )?;
+                (assoc, Some(stats))
+            }
+        }
     };
     for score in assoc_map.values_mut() {
         *score *= cfg.alpha;
@@ -764,7 +1200,8 @@ pub fn recall_with_options(
         }
     }
     // shortcut: no relevance threshold yet, the top `limit` are returned; calibrate one on held-out data before auto-injection ships.
-    Ok(
+    Ok((
         json!({"kind": "memory_recall", "mode": found["mode"], "tags_used": tags, "candidates": pool, "memories": out}),
-    )
+        push_stats,
+    ))
 }
