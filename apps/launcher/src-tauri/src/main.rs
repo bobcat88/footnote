@@ -1135,6 +1135,7 @@ fn remember_memory(
 }
 
 /// Format a Win32 `RegisterHotKey` error code into an actionable user message.
+#[cfg(any(windows, test))]
 fn hotkey_error_message(code: u32) -> String {
     const ERROR_HOTKEY_ALREADY_REGISTERED: u32 = 1409;
     if code == ERROR_HOTKEY_ALREADY_REGISTERED {
@@ -1942,6 +1943,7 @@ fn show_palette_at(app: &tauri::AppHandle) {
     }
 }
 
+#[cfg(windows)]
 fn toggle_palette(app: &tauri::AppHandle) {
     if let Some(w) = app.get_webview_window("palette")
         && w.is_visible().unwrap_or(false)
