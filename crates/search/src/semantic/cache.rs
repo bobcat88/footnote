@@ -349,6 +349,10 @@ pub(super) fn matrix_key(c: &Connection, identity: &str) -> Result<MatrixKey> {
 pub(super) type MatrixKey = (String, i64, String);
 pub(super) static MATRICES: ConnScopedCache<EmbeddingFingerprint, Arc<Matrix>> =
     ConnScopedCache::new(MAX_MATRICES, "vector cache poisoned");
+pub(super) static RABITQ_INDICES: ConnScopedCache<
+    EmbeddingFingerprint,
+    Arc<super::rabitq::RabitqIndex>,
+> = ConnScopedCache::new(MAX_MATRICES, "rabitq cache poisoned");
 
 /// The vectors of `identity`, from the cache when its connection state or embedding fingerprint still matches.
 /// Every rebuild that adds, replaces or removes a vector changes one of the two; damaged vectors are refused while loading, never ranked.
@@ -371,6 +375,28 @@ pub(super) fn matrix_with_fp(
 /// How many vectors `identity` holds, when the resident matrix is warm for this connection state (no SQL runs); `None` otherwise.
 pub(super) fn warm_vector_count(c: &Connection, identity: &str) -> Result<Option<usize>> {
     MATRICES.peek_state(c, &matrix_key(c, identity)?, |fp| {
+        usize::try_from(fp.total).unwrap_or(0)
+    })
+}
+
+/// Compact 1-bit RaBitQ index for `identity` (used only above `SCAN_LIMIT`), cached per connection state and fingerprint.
+pub(super) fn rabitq_index(
+    c: &Connection,
+    identity: &str,
+) -> Result<Arc<super::rabitq::RabitqIndex>> {
+    Ok(RABITQ_INDICES
+        .get_or_build(
+            c,
+            matrix_key(c, identity)?,
+            || embedding_fingerprint(c, identity),
+            |_| Ok(Arc::new(super::rabitq::RabitqIndex::from_db(c, identity)?)),
+        )?
+        .0)
+}
+
+/// How many vectors `identity` holds when the RaBitQ index is warm for this connection state; `None` otherwise.
+pub(super) fn warm_rabitq_count(c: &Connection, identity: &str) -> Result<Option<usize>> {
+    RABITQ_INDICES.peek_state(c, &matrix_key(c, identity)?, |fp| {
         usize::try_from(fp.total).unwrap_or(0)
     })
 }

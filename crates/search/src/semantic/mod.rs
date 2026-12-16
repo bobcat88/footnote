@@ -4,7 +4,7 @@
 //! stored in SQLite, so a query never scans the corpus and memory does not grow with it. Two models are blended 50/50 (z-scores over the
 //! shortlist), then fused with the BM25 scores: `0.55 * dense + 0.45 * lexical`, each z-scored over its own top-100. Query encoding goes
 //! through a resident helper process (one per model), so the model is loaded once and a query costs milliseconds.
-use self::cache::{MATRICES, VERIFIED};
+use self::cache::{MATRICES, RABITQ_INDICES, VERIFIED};
 use self::pool::{ENCODERS, QUERY_VECTOR_GATES, QUERY_VECTORS};
 use self::quant::quantize;
 use self::rebuild::NEEDS_REBUILD_CLEAN;
@@ -18,6 +18,7 @@ mod fuse;
 mod lang;
 mod pool;
 pub(crate) mod quant;
+mod rabitq;
 mod rebuild;
 mod search;
 pub(crate) use self::pool::trim_allocator_heap;
@@ -96,6 +97,7 @@ fn stored_helper(c: &Connection, identity: &str) -> Result<Option<String>> {
 /// The matrices of a `find` across many corpora and their Tantivy readers stayed in RAM for the life of the daemon before #670.
 pub fn unload() -> usize {
     MATRICES.clear();
+    RABITQ_INDICES.clear();
     VERIFIED.clear();
     NEEDS_REBUILD_CLEAN.clear();
     if let Some(mut cache) = QUERY_VECTORS.get().and_then(|c| c.lock().ok()) {

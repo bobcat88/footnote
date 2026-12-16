@@ -218,7 +218,7 @@ fn scans_within(c: &Connection, identity: &str, limit: usize) -> Result<bool> {
 }
 
 /// Whether `identity` holds more than `limit` vectors, by stepping over `limit` index entries.
-fn exceeds_scan_limit(c: &Connection, identity: &str, limit: usize) -> Result<bool> {
+pub(super) fn exceeds_scan_limit(c: &Connection, identity: &str, limit: usize) -> Result<bool> {
     Ok(c.query_row(
         "SELECT EXISTS(SELECT 1 FROM embeddings WHERE model=?1 LIMIT 1 OFFSET ?2)",
         params![identity, limit as i64],
@@ -238,7 +238,7 @@ fn dense_scores(
 ) -> Result<(Dense, Option<Arc<Verified>>)> {
     if !scan {
         return Ok((
-            Dense::shortlist_weighted(c, recipes, qvecs, lex, z_weights)?,
+            Dense::shortlist_weighted_filtered(c, recipes, qvecs, lex, z_weights, &keep)?,
             None,
         ));
     }
