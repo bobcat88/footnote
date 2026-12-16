@@ -23,8 +23,8 @@ pub use cobol_dead::{
 };
 pub use io_map::{DEFAULT_IO_LIMIT, IoMapOptions, MAX_IO_FILES, MAX_IO_LIMIT, io_map};
 pub use radius::{
-    EDIT_IMPACT_DEPTH, EditImpact, EditSite, ImpactCounts, LineRange, Radius, Spread, SymbolImpact,
-    changed_ranges, edit_impact, edit_impact_in, replacement_ranges, symbol_impacts,
+    DirectCaller, EDIT_IMPACT_DEPTH, EditImpact, EditSite, ImpactCounts, LineRange, Radius, Spread,
+    SymbolImpact, changed_ranges, edit_impact, edit_impact_in, replacement_ranges, symbol_impacts,
 };
 pub use read::{
     BodyMode, BoundedSlice, DEFAULT_MAX_BODY_BYTES, DEFAULT_MAX_BODY_LINES,

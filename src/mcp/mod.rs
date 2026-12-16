@@ -1660,7 +1660,9 @@ fn edit_impact_rpc(args: &Value) -> Result<Value> {
 
     let db = app::resolve_code_db_in(&state, &root)?;
     if !db.is_file() {
-        return Ok(json!({ "impact_lines": [], "mapped": [], "dependents": [] }));
+        return Ok(
+            json!({ "impact_lines": [], "mapped": [], "dependents": [], "direct_callers": [] }),
+        );
     }
 
     let mut owned: Vec<(String, String, Vec<footnote_code::LineRange>)> = Vec::new();
@@ -1701,8 +1703,12 @@ fn edit_impact_rpc(args: &Value) -> Result<Value> {
     }
 
     crate::code_pool::global_pool().with_conn(&db, |conn| {
-        let (impact_lines, mapped): (Vec<(String, String)>, Vec<String>) = if owned.is_empty() {
-            (vec![], vec![])
+        let (impact_lines, mapped, direct_callers): (
+            Vec<(String, String)>,
+            Vec<String>,
+            Vec<footnote_code::DirectCaller>,
+        ) = if owned.is_empty() {
+            (vec![], vec![], vec![])
         } else {
             let sites: Vec<footnote_code::EditSite<'_>> = owned
                 .iter()
@@ -1729,7 +1735,7 @@ fn edit_impact_rpc(args: &Value) -> Result<Value> {
                     (line, key)
                 })
                 .collect();
-            (lines, mapped)
+            (lines, mapped, impact.direct_callers)
         };
         let dependents = if mapped.contains(&anchor) {
             vec![]
@@ -1740,6 +1746,7 @@ fn edit_impact_rpc(args: &Value) -> Result<Value> {
             "impact_lines": impact_lines,
             "mapped": mapped,
             "dependents": dependents,
+            "direct_callers": direct_callers,
         }))
     })
 }

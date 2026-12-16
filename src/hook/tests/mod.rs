@@ -12,6 +12,8 @@ mod delivery;
 
 mod events;
 
+mod impact_memory;
+
 #[cfg(feature = "code")]
 mod index_offer;
 

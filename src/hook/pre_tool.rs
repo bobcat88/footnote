@@ -14,6 +14,7 @@ use super::{
         safe_session_id, session_path,
     },
     git::project_of,
+    impact_memory::{DirectCallerRef, indirect_memories_for_edit},
     note_recall_outcome,
     post_tool::has_memory_tag,
 };
@@ -594,10 +595,10 @@ fn edit_impact_from_owned(
     conn: &rusqlite::Connection,
     owned: &[OwnedEditSite],
     shown: &[String],
-) -> (Vec<(String, String)>, Vec<String>) {
+) -> (Vec<(String, String)>, Vec<String>, Vec<DirectCallerRef>) {
     use footnote_code::EditSite;
     if owned.is_empty() {
-        return (vec![], vec![]);
+        return (vec![], vec![], vec![]);
     }
     let sites: Vec<EditSite<'_>> = owned
         .iter()
@@ -608,14 +609,27 @@ fn edit_impact_from_owned(
         })
         .collect();
     let Ok(impact) = footnote_code::edit_impact_in(conn, &sites) else {
-        return (vec![], vec![]);
+        return (vec![], vec![], vec![]);
     };
     let mapped: Vec<String> = owned
         .iter()
         .map(|(path, _, _)| path.replace('\\', "/"))
         .filter(|p| !impact.unmapped.contains(p))
         .collect();
-    (unshown_impact_lines(&impact.symbols, shown), mapped)
+    let direct_callers = impact
+        .direct_callers
+        .into_iter()
+        .map(|c| DirectCallerRef {
+            path: c.path,
+            name: c.name,
+            is_test: c.is_test,
+        })
+        .collect();
+    (
+        unshown_impact_lines(&impact.symbols, shown),
+        mapped,
+        direct_callers,
+    )
 }
 
 #[cfg(feature = "code")]
@@ -623,6 +637,7 @@ struct DaemonImpactReply {
     lines: Vec<(String, String)>,
     mapped: Vec<String>,
     deps: Vec<String>,
+    direct_callers: Vec<DirectCallerRef>,
 }
 
 #[cfg(feature = "code")]
@@ -680,10 +695,25 @@ fn daemon_edit_impact(
         .filter_map(Value::as_str)
         .map(str::to_string)
         .collect();
+    let direct_callers: Vec<DirectCallerRef> = reply["direct_callers"]
+        .as_array()
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|c| {
+                    Some(DirectCallerRef {
+                        path: c["path"].as_str()?.to_string(),
+                        name: c["name"].as_str().unwrap_or_default().to_string(),
+                        is_test: c["is_test"].as_bool().unwrap_or(false),
+                    })
+                })
+                .collect()
+        })
+        .unwrap_or_default();
     Some(DaemonImpactReply {
         lines,
         mapped,
         deps,
+        direct_callers,
     })
 }
 
@@ -867,7 +897,7 @@ pub(super) fn handle_pre_tool_use(
             .and_then(|_| crate::app::resolve_code_db_in(state, Path::new(&e.cwd)).ok())
             .filter(|p| p.is_file());
         #[cfg(feature = "code")]
-        let (impact_lines, impact_mapped, dependents, cached_anchor_text) =
+        let (impact_lines, impact_mapped, dependents, direct_callers, cached_anchor_text) =
             if let (Some(db_path), Some(rel_anchor)) = (code_db.as_ref(), graph_anchor.as_ref()) {
                 let (owned, cached_text) =
                     collect_edit_sites(Path::new(&e.cwd), rel_anchor, &plans);
@@ -877,11 +907,17 @@ pub(super) fn handle_pre_tool_use(
                     None
                 };
                 if let Some(reply) = via_daemon {
-                    (reply.lines, reply.mapped, reply.deps, cached_text)
+                    (
+                        reply.lines,
+                        reply.mapped,
+                        reply.deps,
+                        reply.direct_callers,
+                        cached_text,
+                    )
                 } else {
                     let conn = footnote_code::open_reader(db_path).ok();
-                    let (lines, mapped) = conn.as_ref().map_or_else(
-                        || (vec![], vec![]),
+                    let (lines, mapped, direct_callers) = conn.as_ref().map_or_else(
+                        || (vec![], vec![], vec![]),
                         |c| edit_impact_from_owned(c, &owned, &st.impact_shown),
                     );
                     let deps = conn
@@ -896,18 +932,25 @@ pub(super) fn handle_pre_tool_use(
                             .ok()
                         })
                         .unwrap_or_default();
-                    (lines, mapped, deps, cached_text)
+                    (lines, mapped, deps, direct_callers, cached_text)
                 }
             } else {
-                (vec![], vec![], vec![], None)
+                (vec![], vec![], vec![], vec![], None)
             };
         #[cfg(not(feature = "code"))]
-        let (impact_lines, impact_mapped, dependents, cached_anchor_text) = {
+        let (impact_lines, impact_mapped, dependents, direct_callers, cached_anchor_text) = {
             let impact_lines: Vec<(String, String)> = vec![];
             let impact_mapped: Vec<String> = vec![];
             let dependents: Vec<String> = vec![];
+            let direct_callers: Vec<DirectCallerRef> = vec![];
             let cached_anchor_text: Option<String> = None;
-            (impact_lines, impact_mapped, dependents, cached_anchor_text)
+            (
+                impact_lines,
+                impact_mapped,
+                dependents,
+                direct_callers,
+                cached_anchor_text,
+            )
         };
         #[cfg(not(feature = "library"))]
         let _ = cached_anchor_text;
@@ -948,7 +991,23 @@ pub(super) fn handle_pre_tool_use(
                 .map_err(|_| anyhow::anyhow!("anchored-memory read panicked"))??,
             None => (0, vec![]),
         };
+        let mut indirect_memories =
+            if db.is_file() && (!direct_callers.is_empty() || !dependents.is_empty()) {
+                indirect_memories_for_edit(
+                    &db,
+                    &project,
+                    &anchor,
+                    &direct_callers,
+                    &dependents,
+                    &st.shown,
+                    &memories,
+                )
+                .unwrap_or_default()
+            } else {
+                Vec::new()
+            };
         if memories.is_empty()
+            && indirect_memories.is_empty()
             && dependents_line.is_none()
             && doc_hints.is_empty()
             && impact_lines.is_empty()
@@ -979,8 +1038,10 @@ pub(super) fn handle_pre_tool_use(
         crate::state::ensure_private_dir(&dir)?;
         let sync = SharedDeliverySync::open(&dir, &mut st, e, &project, &db, false);
         memories.retain(|m| m["id"].as_i64().is_some_and(|id| !st.shown.contains(&id)));
+        indirect_memories.retain(|m| m["id"].as_i64().is_some_and(|id| !st.shown.contains(&id)));
         doc_hints.retain(|site| !st.docs_shown.iter().any(|s| s.eq_ignore_ascii_case(site)));
         if memories.is_empty()
+            && indirect_memories.is_empty()
             && dependents_line.is_none()
             && doc_hints.is_empty()
             && impact_lines.is_empty()
@@ -1004,6 +1065,7 @@ pub(super) fn handle_pre_tool_use(
             TurnSection::ToolMemories,
             format!("Anchored memories for {anchor}"),
         );
+        let direct_len = memories.len();
         for (idx, m) in memories.into_iter().enumerate() {
             let fit = if s.pointer_packing && idx >= s.recall_full_top_k.min(TOOL_MOMENT_LIMIT) {
                 MemoryFitPolicy::PointerOnly
@@ -1014,6 +1076,21 @@ pub(super) fn handle_pre_tool_use(
                 TurnSection::ToolMemories,
                 0.92 - (idx as f64) * 0.03,
                 idx,
+                m,
+                MemoryLineStyle::ShortRecall,
+                fit,
+            );
+        }
+        for (idx, m) in indirect_memories.into_iter().enumerate() {
+            let fit = if s.pointer_packing {
+                MemoryFitPolicy::PointerOnly
+            } else {
+                MemoryFitPolicy::FullOrPointer
+            };
+            alloc.push_memory(
+                TurnSection::ToolMemories,
+                0.82 - (idx as f64) * 0.02,
+                direct_len + idx,
                 m,
                 MemoryLineStyle::ShortRecall,
                 fit,
