@@ -278,21 +278,21 @@ const TABLE: &[Row] = &[
 
 /// One request's tokens. `input` is uncached input only; reads and writes are the cached parts.
 #[derive(Clone, Copy, Default, Serialize, Deserialize, PartialEq, Debug)]
-struct Tokens {
-    input: u64,
-    output: u64,
-    cache_read: u64,
-    cache_write_5m: u64,
-    cache_write_1h: u64,
-    requests: u64,
+pub(crate) struct Tokens {
+    pub(crate) input: u64,
+    pub(crate) output: u64,
+    pub(crate) cache_read: u64,
+    pub(crate) cache_write_5m: u64,
+    pub(crate) cache_write_1h: u64,
+    pub(crate) requests: u64,
     /// What the priced requests would cost at list API prices; requests of a model not in `TABLE` are counted apart.
-    api_price_usd: f64,
+    pub(crate) api_price_usd: f64,
     /// `api_price_usd` split by bucket (#238): cache traffic, not output, is most of an agent's bill.
-    cost_cache_read: f64,
-    cost_cache_write: f64,
-    cost_input: f64,
-    cost_output: f64,
-    unpriced_requests: u64,
+    pub(crate) cost_cache_read: f64,
+    pub(crate) cost_cache_write: f64,
+    pub(crate) cost_input: f64,
+    pub(crate) cost_output: f64,
+    pub(crate) unpriced_requests: u64,
 }
 
 impl Tokens {
@@ -635,7 +635,7 @@ fn load_activity_rules(state: &Path) -> ActivityRules {
 
 /// What is kept for one session file between runs.
 #[derive(Default, Serialize, Deserialize)]
-struct FileState {
+pub(crate) struct FileState {
     /// Bytes read so far (whole lines only), and a hash of the first bytes to notice a rewritten file.
     offset: u64,
     head: String,
@@ -1133,7 +1133,7 @@ fn claude_reply_value(line: &[u8]) -> Option<ClaudeReply> {
 }
 
 /// Claude Code: assistant lines carry `message.usage`; one request is written once per content block, so dedupe on ids.
-fn claude_line(line: &[u8], st: &mut FileState) -> Option<(String, String, Tokens)> {
+pub(crate) fn claude_line(line: &[u8], st: &mut FileState) -> Option<(String, String, Tokens)> {
     if has(line, b"\"rate_limit_info\"") {
         // A refused request: Claude Code writes the limit that was hit and when it resets, never the share used before.
         let v: Value = serde_json::from_slice(line).ok()?;
@@ -1239,7 +1239,10 @@ fn antigravity_has_meta(line: &[u8]) -> bool {
 
 /// Antigravity (`agy` CLI / IDE / ACP / T3 Code): each `PLANNER_RESPONSE` line carries `model`, `input_tokens`
 /// (uncached input), `cache_read_tokens`, `output_tokens`, and `created_at` (RFC 3339).
-fn antigravity_line(line: &[u8], st: &mut FileState) -> Option<(String, String, Tokens)> {
+pub(crate) fn antigravity_line(
+    line: &[u8],
+    st: &mut FileState,
+) -> Option<(String, String, Tokens)> {
     let is_planner = has(line, b"\"PLANNER_RESPONSE\"");
     let has_meta = antigravity_has_meta(line);
     if !is_planner && !has_meta {
@@ -1298,7 +1301,7 @@ fn dsh_has_meta(line: &[u8]) -> bool {
 
 /// DeepSeek Harness: each `assistant/message` line carries its reply's `usage` (input excludes cache reads) and the model in
 /// `message.source.model`; `time` is in milliseconds.
-fn dsh_line(line: &[u8], st: &mut FileState) -> Option<(String, String, Tokens)> {
+pub(crate) fn dsh_line(line: &[u8], st: &mut FileState) -> Option<(String, String, Tokens)> {
     let has_usage = has(line, b"\"usage\"");
     let has_meta = dsh_has_meta(line);
     if !has_usage && !has_meta {
@@ -1385,7 +1388,7 @@ fn record_codex_session_meta(payload: &Value, st: &mut FileState) {
 }
 
 /// Codex: `session_meta` sets session metadata; `turn_context` sets the model (and cwd); each `token_usage_record` is one response, input including its cached part.
-fn codex_line(line: &[u8], st: &mut FileState) -> Option<(String, String, Tokens)> {
+pub(crate) fn codex_line(line: &[u8], st: &mut FileState) -> Option<(String, String, Tokens)> {
     let (meta, turn, record) = (
         has(line, b"\"session_meta\""),
         has(line, b"\"turn_context\""),
@@ -1463,7 +1466,7 @@ fn codex_limits(line: &[u8], st: &mut FileState) -> Option<()> {
     Some(())
 }
 
-type Parse = fn(&[u8], &mut FileState) -> Option<(String, String, Tokens)>;
+pub(crate) type Parse = fn(&[u8], &mut FileState) -> Option<(String, String, Tokens)>;
 
 fn file_mtime(meta: &std::fs::Metadata) -> Option<(i64, u32)> {
     let t = meta.modified().ok()?;
@@ -1707,7 +1710,7 @@ fn fixed_overhead(
     (Some(prompt), floor.map(|f| (f * 1000.0).round() / 1000.0))
 }
 
-fn sessions(agent: &str, dir: &Path) -> Vec<PathBuf> {
+pub(crate) fn sessions(agent: &str, dir: &Path) -> Vec<PathBuf> {
     walkdir::WalkDir::new(dir)
         .into_iter()
         .filter_map(|e| e.ok())
@@ -1729,7 +1732,7 @@ fn sessions(agent: &str, dir: &Path) -> Vec<PathBuf> {
 /// Where each agent keeps its sessions: Claude Code under `CLAUDE_CONFIG_DIR` (default `~/.claude`) `/projects`, Codex under
 /// `CODEX_HOME` (default `~/.codex`) `/sessions`, DeepSeek Harness under `DSH_HOME` (default `~/.dsh`) `/sessions`, and
 /// Antigravity under `GEMINI_HOME` (default `~/.gemini`) `/antigravity*/brain` plus T3 Code's isolated provider roots.
-fn sources() -> Vec<(&'static str, PathBuf, Parse)> {
+pub(crate) fn sources() -> Vec<(&'static str, PathBuf, Parse)> {
     let home = crate::home::home_dir();
     let dir = |var: &str, default: &str| {
         std::env::var_os(var)
@@ -3471,7 +3474,7 @@ fn ledger_date_of(t: &Value) -> Option<String> {
         .map(|t| t.date().to_string())
 }
 
-fn lean_ledger(state: &Path, first: &str) -> Value {
+pub(crate) fn lean_ledger(state: &Path, first: &str) -> Value {
     let dir = state.join("usage");
     let texts: Vec<String> = ["lean.jsonl.old", "lean.jsonl"]
         .iter()

@@ -12,6 +12,7 @@ mod atomic;
 mod audit_prefix;
 #[cfg(feature = "library")]
 mod bundle;
+mod cache_diagnose;
 #[cfg(feature = "memory")]
 mod clean;
 mod cli;
