@@ -7,10 +7,10 @@ const DEFAULT_MAX_FILES: usize = 250_000;
 #[cfg(feature = "library")]
 const DEFAULT_MAX_MIB: u64 = 4096;
 #[cfg(all(feature = "encryption", windows))]
-const AFTER_HELP: &str = "Product groups:\n  Setup & Status:       status, install, uninstall, update, rollback, config, options, models, gpu, plugins, jobs, personal\n  Library:              find, search, get, index, crawl, docs, corpora, skills, rebuild-embeddings\n  Memory:               memory-recall, memory-pack, remember, forget, memory-restore, memory-list, memory-review, memory-clean, memory (health), memory-tag, memory-rescope, experiment, projects, activity, agent-ask, agent-commit\n  Code:                 code-index, code-index-offer, code-sync, code-map, code-io, code-dead, code, code-unresolved, code-impact (impact), code-refactor, frame, stack, pack, grep, readiness\n  Lean & Usage:         run, output, gain, usage, cache-diagnose\n  Advanced / Internal:  serve, mcp, hook, metrics, audit, audit-prefix, propose, validate, get-record, backup, stats";
+const AFTER_HELP: &str = "Product groups:\n  Setup & Status:       status, install, uninstall, update, rollback, config, options, models, gpu, plugins, jobs, personal\n  Library:              find, search, get, index, crawl, docs, corpora, skills, rebuild-embeddings\n  Memory:               memory-recall, memory-pack, remember, forget, memory-restore, memory-list, memory-review, memory-clean, memory (health), memory-tag, memory-rescope, experiment, projects, activity, agent-ask, agent-commit\n  Code:                 code-index, code-index-offer, code-sync, code-map, code-io, code-dead, code-unsafe, code-boundaries, code, code-unresolved, code-impact (impact), code-refactor, frame, stack, pack, grep, readiness\n  Lean & Usage:         run, output, gain, usage, cache-diagnose\n  Advanced / Internal:  serve, mcp, hook, metrics, audit, audit-prefix, propose, validate, get-record, backup, stats";
 
 #[cfg(not(all(feature = "encryption", windows)))]
-const AFTER_HELP: &str = "Product groups:\n  Setup & Status:       status, install, uninstall, update, rollback, config, options, models, gpu, plugins, jobs\n  Library:              find, search, get, index, crawl, docs, corpora, skills, rebuild-embeddings\n  Memory:               memory-recall, memory-pack, remember, forget, memory-restore, memory-list, memory-review, memory-clean, memory (health), memory-tag, memory-rescope, experiment, projects, activity, agent-ask, agent-commit\n  Code:                 code-index, code-index-offer, code-sync, code-map, code-io, code-dead, code, code-unresolved, code-impact (impact), code-refactor, frame, stack, pack, grep, readiness\n  Lean & Usage:         run, output, gain, usage, cache-diagnose\n  Advanced / Internal:  serve, mcp, hook, metrics, audit, audit-prefix, propose, validate, get-record, backup, stats";
+const AFTER_HELP: &str = "Product groups:\n  Setup & Status:       status, install, uninstall, update, rollback, config, options, models, gpu, plugins, jobs\n  Library:              find, search, get, index, crawl, docs, corpora, skills, rebuild-embeddings\n  Memory:               memory-recall, memory-pack, remember, forget, memory-restore, memory-list, memory-review, memory-clean, memory (health), memory-tag, memory-rescope, experiment, projects, activity, agent-ask, agent-commit\n  Code:                 code-index, code-index-offer, code-sync, code-map, code-io, code-dead, code-unsafe, code-boundaries, code, code-unresolved, code-impact (impact), code-refactor, frame, stack, pack, grep, readiness\n  Lean & Usage:         run, output, gain, usage, cache-diagnose\n  Advanced / Internal:  serve, mcp, hook, metrics, audit, audit-prefix, propose, validate, get-record, backup, stats";
 
 #[derive(Parser)]
 #[command(
@@ -791,6 +791,29 @@ pub(crate) enum Action {
         #[arg(long, default_value = ".")]
         root: PathBuf,
     },
+    /// Report C/C++ unsafe-pattern hot spots across indexed functions.
+    ///
+    /// Footnote Code: scans indexed C/C++ functions for unsafe memory, string, format, and pointer patterns to prioritize migration.
+    #[cfg(feature = "code")]
+    #[command(display_order = 80)]
+    CodeUnsafe {
+        /// Project folder indexed with `code-index`.
+        #[arg(long)]
+        root: Option<PathBuf>,
+    },
+    /// Report C/C++ header exports and migration boundary crossings.
+    ///
+    /// Footnote Code: analyzes indexed C/C++ header exports and cross-boundary calls between migrated and unmigrated files.
+    #[cfg(feature = "code")]
+    #[command(display_order = 81)]
+    CodeBoundaries {
+        /// Project folder indexed with `code-index`.
+        #[arg(long)]
+        root: Option<PathBuf>,
+        /// File already migrated (repeatable).
+        #[arg(long)]
+        migrated: Vec<String>,
+    },
     /// Score project readiness (0-100) and surface the next action.
     ///
     /// Project framing: a readiness score (0-100) from weighted checks (stack, dependency file, cached docs, README or goal, test command, git) with the one next action for each, the questions still open and a verdict (ready 80+, almost 50-79, not yet below 50). `--set goal="..."` stores an answer in project memory; it counts next time. Local, no model.
@@ -1446,4 +1469,70 @@ pub enum AuditAction {
         #[arg(long)]
         allow_legacy: bool,
     },
+}
+
+#[cfg(all(test, feature = "code"))]
+#[allow(clippy::unwrap_used)]
+mod tests {
+    use super::*;
+
+    /// Parsing the full `Cli` needs an 8 MB stack (#265); a test thread has 2 MB.
+    fn parse(args: &[&str]) -> std::result::Result<Cli, clap::Error> {
+        let owned: Vec<String> = std::iter::once("footnote")
+            .chain(args.iter().copied())
+            .map(str::to_string)
+            .collect();
+        std::thread::scope(|scope| {
+            std::thread::Builder::new()
+                .stack_size(8 << 20)
+                .spawn_scoped(scope, move || Cli::try_parse_from(owned))
+                .unwrap()
+                .join()
+                .unwrap()
+        })
+    }
+
+    #[test]
+    fn code_unsafe_parses_default_and_root() {
+        let cli = parse(&["code-unsafe"]).expect("code-unsafe without --root");
+        assert!(matches!(cli.command, Action::CodeUnsafe { root: None }));
+
+        let cli = parse(&["code-unsafe", "--root", "/tmp/c-proj"]).expect("code-unsafe --root");
+        match cli.command {
+            Action::CodeUnsafe { root } => {
+                assert_eq!(root, Some(PathBuf::from("/tmp/c-proj")));
+            }
+            _ => panic!("expected Action::CodeUnsafe"),
+        }
+    }
+
+    #[test]
+    fn code_boundaries_parses_default_root_and_migrated() {
+        let cli = parse(&["code-boundaries"]).expect("code-boundaries without flags");
+        assert!(matches!(
+            cli.command,
+            Action::CodeBoundaries {
+                root: None,
+                ref migrated
+            } if migrated.is_empty()
+        ));
+
+        let cli = parse(&[
+            "code-boundaries",
+            "--root",
+            "/tmp/c-proj",
+            "--migrated",
+            "src/a.c",
+            "--migrated",
+            "src/b.c",
+        ])
+        .expect("code-boundaries with --root and --migrated");
+        match cli.command {
+            Action::CodeBoundaries { root, migrated } => {
+                assert_eq!(root, Some(PathBuf::from("/tmp/c-proj")));
+                assert_eq!(migrated, vec!["src/a.c", "src/b.c"]);
+            }
+            _ => panic!("expected Action::CodeBoundaries"),
+        }
+    }
 }
