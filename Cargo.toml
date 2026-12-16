@@ -78,6 +78,8 @@ libc = "0.2"
 libloading = "0.9"
 # Minimal LanguageFn wrapper for tree-sitter grammar plugins (#386); already locked in Cargo.lock.
 tree-sitter-language = "0.1"
+# Small stack-allocated vectors (#678); already locked in Cargo.lock (1.16.6).
+smallvec = "1.16"
 
 [package]
 name = "footnote"

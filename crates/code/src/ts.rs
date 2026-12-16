@@ -8,6 +8,7 @@ use crate::scip::Document;
 use crate::scip::{DEFINITION, TEST};
 use rustc_hash::{FxHashMap, FxHashSet};
 use serde::{Deserialize, Serialize};
+use smallvec::SmallVec;
 use std::path::Path;
 use streaming_iterator::StreamingIterator;
 use tree_sitter::{Language, Node, Parser, Query, QueryCursor, Tree};
@@ -1303,16 +1304,18 @@ fn extract(
     out
 }
 
+pub(super) type SmallIdx = SmallVec<[usize; 8]>;
+
 /// Java overloads: of several definitions of one name, those taking as many parameters as the call has arguments. Abstains
 /// (keeps them all) when the count is unknown or one of them is varargs, and leaves a single definition alone.
-fn narrow(defs: &[Def], v: &[usize], args: Option<usize>) -> Vec<usize> {
+fn narrow(defs: &[Def], v: &[usize], args: Option<usize>) -> SmallIdx {
     match args {
         Some(n) if v.len() > 1 && v.iter().all(|&d| defs[d].arity.is_some()) => v
             .iter()
             .copied()
             .filter(|&d| defs[d].arity == Some(n))
             .collect(),
-        _ => v.to_vec(),
+        _ => SmallIdx::from_slice(v),
     }
 }
 
@@ -1323,7 +1326,7 @@ fn java_arity(node: Node, l: Lang) -> Option<usize> {
     }
     let params = node.child_by_field_name("parameters")?;
     let mut c = params.walk();
-    let kinds: Vec<&str> = params.named_children(&mut c).map(|p| p.kind()).collect();
+    let kinds: SmallVec<[&str; 8]> = params.named_children(&mut c).map(|p| p.kind()).collect();
     (!kinds.contains(&"spread_parameter"))
         .then(|| kinds.iter().filter(|k| **k == "formal_parameter").count())
 }

@@ -8,6 +8,8 @@ use super::{
     normalize_scope, parse_days, records, semantic, tag,
 };
 
+use smallvec::SmallVec;
+
 /// How recall spreads activation from its best direct hits to the memories they share an anchor, tag or session with (#381).
 #[derive(Clone, Copy, Debug, PartialEq)]
 #[non_exhaustive]
@@ -221,7 +223,7 @@ fn soft_tag_boost(tags: &[String], q_tok: &HashSet<String>, w_tag: f64) -> f64 {
     if w_tag == 0.0 || q_tok.is_empty() {
         return 0.0;
     }
-    let non_meta: Vec<&str> = tags
+    let non_meta: SmallVec<[&str; 8]> = tags
         .iter()
         .map(String::as_str)
         .filter(|t| !crate::metadata::is_meta_tag(t))
@@ -548,7 +550,7 @@ pub(crate) fn associative_neighbors(
     if seeds.is_empty() {
         return Ok(FxHashMap::default());
     }
-    let seed_ids: Vec<i64> = seeds.iter().map(|s| s.id).collect();
+    let seed_ids: SmallVec<[i64; 8]> = seeds.iter().map(|s| s.id).collect();
     let anchors_map = anchors_for_ids(c, &seed_ids)?;
 
     let mut anchor_seeds: HashMap<String, Vec<(i64, f64)>> = HashMap::new();
@@ -824,7 +826,7 @@ pub(crate) fn forward_push_neighbors(
     let max_nodes = usize::try_from(params.max_nodes).unwrap_or(usize::MAX);
 
     // Round 0: expand the seeds (best first, within the node budget) without crediting them any mass.
-    let mut seed_ids: Vec<i64> = seeds.iter().map(|s| s.id).take(max_nodes).collect();
+    let mut seed_ids: SmallVec<[i64; 8]> = seeds.iter().map(|s| s.id).take(max_nodes).collect();
     seed_ids.sort_unstable();
     graph.load(&seed_ids, Some(tags_map), Some(meta_map))?;
 
@@ -853,7 +855,7 @@ pub(crate) fn forward_push_neighbors(
         }
         let room = max_nodes.saturating_sub(graph.adjacency.len());
         if room > 0 {
-            let mut unloaded: Vec<(i64, f64)> = active
+            let mut unloaded: SmallVec<[(i64, f64); 16]> = active
                 .iter()
                 .filter(|(u, _)| !graph.adjacency.contains_key(u))
                 .map(|(&u, &ru)| (u, ru))
@@ -864,7 +866,7 @@ pub(crate) fn forward_push_neighbors(
                 });
                 unloaded.truncate(room);
             }
-            let mut batch: Vec<i64> = unloaded.into_iter().map(|(u, _)| u).collect();
+            let mut batch: SmallVec<[i64; 16]> = unloaded.into_iter().map(|(u, _)| u).collect();
             batch.sort_unstable();
             graph.load(&batch, None, None)?;
         }

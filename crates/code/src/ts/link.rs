@@ -2,8 +2,8 @@
 //! names one, or is reported unresolved with its nearest candidates. Precision over recall: two candidates abstain.
 use super::resolve::{Resolver, Tables};
 use super::{
-    Base, Call, Def, Lang, Step, binds_locally, c, cobol, first, hlasm, is_ident, jcl, narrow,
-    package_of, resolve_js_alias,
+    Base, Call, Def, Lang, SmallIdx, Step, binds_locally, c, cobol, first, hlasm, is_ident, jcl,
+    narrow, package_of, resolve_js_alias,
 };
 use crate::scip::{
     DEFINITION, Document, GUESS, MACRO_ARG, Occurrence, PROPAGATED_LITERAL, READ_ACCESS, Symbol,
@@ -60,9 +60,9 @@ impl Target {
 struct Scope<'c> {
     c: &'c Call,
     /// Definitions of that name; `new X(..)` reaches a class `X` and nothing else.
-    cands: Vec<usize>,
+    cands: SmallIdx,
     /// Those in the call's own file that a call of this shape can reach.
-    same: Vec<usize>,
+    same: SmallIdx,
     bare: bool,
     /// The module the call's name or qualifier was imported from.
     via: Option<&'c str>,
@@ -71,7 +71,7 @@ struct Scope<'c> {
 
 impl<'c> Scope<'c> {
     fn new(t: &Tables<'c>, c: &'c Call) -> Self {
-        let cands: Vec<usize> = t
+        let cands: SmallIdx = t
             .by_name
             .get(c.name.as_str())
             .map_or(&[][..], |v| v.as_slice())
@@ -79,7 +79,7 @@ impl<'c> Scope<'c> {
             .copied()
             .filter(|&d| !c.is_new || t.defs[d].class)
             .collect();
-        let same: Vec<usize> = cands
+        let same: SmallIdx = cands
             .iter()
             .copied()
             .filter(|&d| t.defs[d].file == c.file)
@@ -365,13 +365,13 @@ impl<'a> Linker<'a> {
     }
 
     /// The definitions a project module's import reaches, before they are narrowed to one.
-    fn import_candidates(&self, s: &Scope<'_>, module: &str) -> Vec<usize> {
+    fn import_candidates(&self, s: &Scope<'_>, module: &str) -> SmallIdx {
         let (c, t) = (s.c, self.res.t);
         let lang = t.files[c.file].1;
         match t.crates.get(first(module)) {
             // From a workspace crate: its definitions, narrowed by the module path inside it when one is given.
             Some(home) => {
-                let inside: Vec<usize> = s
+                let inside: SmallIdx = s
                     .cands
                     .iter()
                     .copied()
@@ -402,7 +402,7 @@ impl<'a> Linker<'a> {
             }
             // A Python package: the definition its imports reach, or else the module's own by name.
             None if lang == Lang::Python => match self.res.py.call_defs(c)[..] {
-                [one] => vec![one],
+                [one] => smallvec::smallvec![one],
                 _ => t.in_module(&s.cands, module),
             },
             None => t.in_module(&s.cands, module),
@@ -432,7 +432,7 @@ impl<'a> Linker<'a> {
             return Target::None;
         }
         // `footnote_core::hash()`, `store::open()`: the qualifier names a crate (its folder) or a module (its file).
-        let found: Vec<usize> = match t.crates.get(c.qualifier.as_str()) {
+        let found: SmallIdx = match t.crates.get(c.qualifier.as_str()) {
             Some(d) => s
                 .cands
                 .iter()
@@ -461,7 +461,7 @@ impl<'a> Linker<'a> {
             .filter(|&&d| t.defs[d].kind == "type")
             .map(|&d| t.defs[d].file)
             .collect();
-        let in_homes: Vec<usize> = s
+        let in_homes: SmallIdx = s
             .cands
             .iter()
             .copied()
@@ -519,7 +519,7 @@ impl<'a> Linker<'a> {
         }
         // Five candidates at most, the nearest first (#406): this file, the imported module, this crate, then the longest
         // shared folder.
-        let mut near: Vec<usize> = s.cands.clone();
+        let mut near: SmallIdx = s.cands.clone();
         near.sort_by_cached_key(|&d| {
             let at = &t.files[t.defs[d].file].0;
             let shared = at

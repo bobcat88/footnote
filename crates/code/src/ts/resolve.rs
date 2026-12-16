@@ -3,10 +3,11 @@
 //! method), abstaining whenever two definitions could be meant; the call-by-call linking that uses them is in `link.rs`.
 use super::{
     Base, Call, Def, Extracted, FieldMap, Lang, Loaded, MAX_REEXPORT_HOPS, PY_STDLIB, PyAll,
-    PyImport, ReExport, Step, TsConfigMap, TypeEnv, dir_of, first, head, head_dyn, is_ident,
-    narrow, relative, resolve_js_alias, resolve_type, strip_js_ext,
+    PyImport, ReExport, SmallIdx, Step, TsConfigMap, TypeEnv, dir_of, first, head, head_dyn,
+    is_ident, narrow, relative, resolve_js_alias, resolve_type, strip_js_ext,
 };
 use rustc_hash::{FxHashMap, FxHashSet};
+use smallvec::SmallVec;
 
 /// The project-wide tables every resolver reads: the files, what `extract` read from them, and the name indexes on top.
 pub(super) struct Tables<'a> {
@@ -139,7 +140,7 @@ impl<'a> Tables<'a> {
             .get(o)?
             .iter()
             .filter(|&&d| self.defs[d].kind == "type")
-            .collect::<Vec<_>>()[..]
+            .collect::<SmallVec<[&usize; 4]>>()[..]
         {
             [d] => Some(self.defs[*d].file),
             _ => None,
@@ -169,7 +170,7 @@ impl<'a> Tables<'a> {
     }
 
     /// The candidates `cands` that sit in the module `module` names: a folder by its name, the file by its exact stem.
-    pub(super) fn in_module(&self, cands: &[usize], module: &str) -> Vec<usize> {
+    pub(super) fn in_module(&self, cands: &[usize], module: &str) -> SmallIdx {
         let last = module
             .trim_start_matches(['.', '/'])
             .rsplit(['/', '.', ':'])
@@ -281,13 +282,13 @@ impl<'a> RustResolver<'a> {
     }
 
     /// The module a `src/` file is: `src/a/mod.rs` and `src/a.rs` are `a`, `lib.rs` and `main.rs` the crate root.
-    fn module_of(&self, f: usize) -> Option<Vec<&'a str>> {
+    fn module_of(&self, f: usize) -> Option<SmallVec<[&'a str; 6]>> {
         let t = self.t;
         let rel = t.files[f].0.strip_prefix(t.rust_dir[f]?)?;
         let rel = rel.strip_prefix("src/")?.strip_suffix(".rs")?;
         let rel = rel.strip_suffix("/mod").unwrap_or(rel);
         Some(if matches!(rel, "lib" | "main") {
-            Vec::new()
+            SmallVec::new()
         } else {
             rel.split('/').collect()
         })
@@ -303,14 +304,14 @@ impl<'a> RustResolver<'a> {
         let mut segs = module.split("::");
         let head = segs.next()?;
         let (dir, mut at) = match head {
-            "crate" => (t.rust_dir[file]?, Vec::new()),
+            "crate" => (t.rust_dir[file]?, SmallVec::new()),
             "self" => (t.rust_dir[file]?, self.module_of(file)?),
             "super" => {
                 let mut m = self.module_of(file)?;
                 m.pop();
                 (t.rust_dir[file]?, m)
             }
-            h => (t.crates.get(h)?.as_str(), Vec::new()),
+            h => (t.crates.get(h)?.as_str(), SmallVec::new()),
         };
         for s in segs {
             if s == "super" {
@@ -324,14 +325,14 @@ impl<'a> RustResolver<'a> {
             return None;
         }
         let relative = matches!(head, "self" | "super");
-        let all: Vec<usize> = t
+        let all: SmallIdx = t
             .by_name
             .get(name)?
             .iter()
             .copied()
             .filter(|&d| t.defs[d].kind == "type" && t.rust_dir[t.defs[d].file] == Some(dir))
             .collect();
-        let there: Vec<usize> = all
+        let there: SmallIdx = all
             .iter()
             .copied()
             .filter(|&d| {
@@ -357,7 +358,7 @@ impl<'a> RustResolver<'a> {
                 .then(|| self.import_type(&name, file, m))
                 .flatten();
         }
-        let types: Vec<usize> = t
+        let types: SmallIdx = t
             .by_name
             .get(name.as_str())?
             .iter()
@@ -369,7 +370,7 @@ impl<'a> RustResolver<'a> {
                 .iter()
                 .copied()
                 .filter(|&d| t.defs[d].file == file)
-                .collect::<Vec<_>>()[..]
+                .collect::<SmallIdx>()[..]
         {
             return Some(d);
         }
@@ -382,10 +383,10 @@ impl<'a> RustResolver<'a> {
     /// The method `name` of a Rust type definition: its own impls (they win), else the nearest traits that define it, as a
     /// default method: one definition or none.
     pub(super) fn method(&self, ty: usize, name: &str, args: Option<usize>) -> Option<usize> {
-        let mut level = vec![ty];
+        let mut level: SmallIdx = smallvec::smallvec![ty];
         let mut seen: FxHashSet<usize> = level.iter().copied().collect();
         for _ in 0..8 {
-            let found: Vec<usize> = level
+            let found: SmallIdx = level
                 .iter()
                 .filter_map(|t| self.methods.get(&(*t, name)))
                 .flatten()
@@ -468,20 +469,20 @@ impl<'a> PyResolver<'a> {
     /// The files a Python module path names from `from`: `.mod` and `..` are relative to the importing file's folder. An
     /// absolute path names the module of the importing file's own tree when it has one, else the one nearest the project
     /// root; a tie, or a standard library name, names nothing.
-    pub(super) fn module_files(&self, from: usize, module: &str) -> Vec<usize> {
+    pub(super) fn module_files(&self, from: usize, module: &str) -> SmallIdx {
         let files = self.t.files;
         let dots = module.chars().take_while(|c| *c == '.').count();
         let rest = &module[dots..];
         if dots == 0 {
             let head = rest.split('.').next().unwrap_or("");
             if rest.is_empty() || PY_STDLIB.split(' ').any(|s| s == head) {
-                return Vec::new();
+                return SmallIdx::new();
             }
             let Some(found) = self.modules.get(rest) else {
-                return Vec::new();
+                return SmallIdx::new();
             };
             let mine = dir_of(&files[from].0);
-            let own: Vec<usize> = found
+            let own: SmallIdx = found
                 .iter()
                 .filter(|(_, root)| {
                     root.is_empty() || mine == *root || mine.starts_with(&format!("{root}/"))
@@ -503,20 +504,20 @@ impl<'a> PyResolver<'a> {
                 .iter()
                 .filter(|(_, r)| depth(r) == shallow)
                 .map(|f| f.0)
-                .collect::<Vec<_>>()[..]
+                .collect::<SmallIdx>()[..]
             {
-                [one] if own.is_empty() => vec![one],
-                _ => Vec::new(),
+                [one] if own.is_empty() => smallvec::smallvec![one],
+                _ => SmallIdx::new(),
             };
         }
         let rest = rest.replace('.', "/");
-        let mut parts: Vec<&str> = dir_of(&files[from].0)
+        let mut parts: SmallVec<[&str; 8]> = dir_of(&files[from].0)
             .split('/')
             .filter(|s| !s.is_empty())
             .collect();
         for _ in 1..dots {
             if parts.pop().is_none() {
-                return Vec::new();
+                return SmallIdx::new();
             }
         }
         let join = |a: &str, b: &str| match (a.is_empty(), b.is_empty()) {
@@ -537,12 +538,13 @@ impl<'a> PyResolver<'a> {
     /// none, those its `from .mod import name [as ..]` and `from .mod import *` statements hand on (a star import only
     /// passes what the module's `__all__` lists, or its public names when it has none), at most `MAX_REEXPORT_HOPS` hops
     /// away. The caller links only a single definition, so two re-exports of different ones, a cycle or a dead end abstain.
-    pub(super) fn defs_named(&self, start: Vec<usize>, name: &str) -> Vec<usize> {
+    pub(super) fn defs_named(&self, start: &[usize], name: &str) -> SmallIdx {
         let t = self.t;
-        let mut found: Vec<usize> = Vec::new();
+        let mut found: SmallIdx = SmallIdx::new();
         let mut seen: FxHashSet<(usize, String)> = FxHashSet::default();
-        let mut work: Vec<(usize, String, u8)> = start
-            .into_iter()
+        let mut work: SmallVec<[(usize, String, u8); 4]> = start
+            .iter()
+            .copied()
             .map(|f| (f, name.to_string(), 0))
             .collect();
         while let Some((f, n, hops)) = work.pop() {
@@ -597,8 +599,8 @@ impl<'a> PyResolver<'a> {
 
     /// The module files a name in `file` stands for: `import a [as p]`, or `from a import b` where `b` is a submodule and not
     /// something `a` defines. One binding only: a name bound twice has no single identity.
-    pub(super) fn qualifier_modules(&self, file: usize, q: &str) -> Vec<usize> {
-        let mut bound: Vec<(&str, Option<&str>)> = self.t.py_imports[file]
+    pub(super) fn qualifier_modules(&self, file: usize, q: &str) -> SmallIdx {
+        let mut bound: SmallVec<[(&str, Option<&str>); 4]> = self.t.py_imports[file]
             .iter()
             .filter(|r| r.bound == q && !r.star)
             .map(|r| (r.module.as_str(), r.name.as_deref()))
@@ -606,12 +608,12 @@ impl<'a> PyResolver<'a> {
         bound.sort_unstable();
         bound.dedup();
         let [(module, name)] = bound[..] else {
-            return Vec::new();
+            return SmallIdx::new();
         };
         let at = self.module_files(file, module);
         let Some(name) = name else { return at };
-        if !self.defs_named(at, name).is_empty() {
-            return Vec::new(); // it is a class or a function of that module, not a module
+        if !self.defs_named(&at, name).is_empty() {
+            return SmallIdx::new(); // it is a class or a function of that module, not a module
         }
         let sub = if module.ends_with('.') {
             format!("{module}{name}")
@@ -630,11 +632,11 @@ impl<'a> PyResolver<'a> {
         }
         let ty = ty.trim().trim_matches(['"', '\'']);
         let plain = |s: &str| !s.is_empty() && s.chars().all(is_ident);
-        let one = |v: Vec<usize>| -> Option<usize> {
+        let one = |v: SmallIdx| -> Option<usize> {
             match v
                 .into_iter()
                 .filter(|&d| t.defs[d].class)
-                .collect::<Vec<_>>()[..]
+                .collect::<SmallIdx>()[..]
             {
                 [d] => Some(d),
                 _ => None,
@@ -642,7 +644,7 @@ impl<'a> PyResolver<'a> {
         };
         if let Some((q, n)) = ty.split_once('.') {
             return (plain(q) && plain(n))
-                .then(|| one(self.defs_named(self.qualifier_modules(file, q), n)))
+                .then(|| one(self.defs_named(&self.qualifier_modules(file, q), n)))
                 .flatten();
         }
         let name = t.type_name(ty, file)?;
@@ -670,15 +672,15 @@ impl<'a> PyResolver<'a> {
         {
             return None;
         }
-        one(self.defs_named(self.module_files(file, &first.module), original))
+        one(self.defs_named(&self.module_files(file, &first.module), original))
     }
 
     /// The definitions a call reaches through its imports. A bare `Name(..)` is the name its `from m import Orig as Name`
     /// takes from `m`, a package re-export followed; `pkg.Name(..)` is `Name` in the module `pkg` stands for.
-    pub(super) fn call_defs(&self, c: &Call) -> Vec<usize> {
+    pub(super) fn call_defs(&self, c: &Call) -> SmallIdx {
         let imports = &self.t.py_imports[c.file];
         if !c.member && c.qualifier.is_empty() {
-            let mut bound: Vec<(&str, &str)> = imports
+            let mut bound: SmallVec<[(&str, &str); 4]> = imports
                 .iter()
                 .filter(|r| r.bound == c.name && !r.star)
                 .filter_map(|r| Some((r.module.as_str(), r.name.as_deref()?)))
@@ -690,13 +692,13 @@ impl<'a> PyResolver<'a> {
                     if imports.iter().filter(|r| r.bound == c.name).count()
                         == bound.len().max(1) =>
                 {
-                    self.defs_named(self.module_files(c.file, module), name)
+                    self.defs_named(&self.module_files(c.file, module), name)
                 }
-                _ => Vec::new(),
+                _ => SmallIdx::new(),
             };
         }
-        c.module_alias.as_deref().map_or_else(Vec::new, |q| {
-            self.defs_named(self.qualifier_modules(c.file, q), &c.name)
+        c.module_alias.as_deref().map_or_else(SmallIdx::new, |q| {
+            self.defs_named(&self.qualifier_modules(c.file, q), &c.name)
         })
     }
 }
@@ -806,15 +808,9 @@ impl<'a> JsResolver<'a> {
     /// `index.ts`) and `follow` is set, those its `export ... from` statements hand on, through renames and `export *`, at
     /// most `MAX_REEXPORT_HOPS` hops away. A named re-export hides a star one, as in the language. The caller links only a
     /// single definition, so two barrels that hand on different ones, a cycle or a dead end abstain (#404).
-    pub(super) fn exported(
-        &self,
-        from: usize,
-        module: &str,
-        name: &str,
-        follow: bool,
-    ) -> Vec<usize> {
+    pub(super) fn exported(&self, from: usize, module: &str, name: &str, follow: bool) -> SmallIdx {
         let t = self.t;
-        let mut found: Vec<usize> = Vec::new();
+        let mut found: SmallIdx = SmallIdx::new();
         let mut seen: FxHashSet<(usize, String)> = FxHashSet::default();
         let mut work: Vec<(usize, String, u8)> = self
             .module_files(from, module)
