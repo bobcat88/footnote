@@ -22,6 +22,14 @@ fn check_policy() -> Result<()> {
     Ok(())
 }
 
+fn check_enable_plugin_policy(policy_file: Option<std::path::PathBuf>) -> Result<()> {
+    footnote_core::plugin_verify::check_plugin_policy_at(
+        policy_file,
+        footnote_search::device::GPU_PLUGIN_ID,
+    )
+    .map_err(|e| anyhow::anyhow!("{e}"))
+}
+
 /// The GPU add-on's own change lock, shared by enable, disable and restart.
 pub(crate) fn lock_change(state: &Path) -> Result<crate::plugins::FileLock> {
     crate::plugins::lock_file(
@@ -103,6 +111,7 @@ fn enable_with_ctx(
     ctx: &crate::plugins::Ctx,
 ) -> Result<Value> {
     check_policy()?;
+    check_enable_plugin_policy(ctx.policy_file.clone())?;
     ensure_ready(discrete_gpu, vulkan_driver)?;
     let spec = crate::plugins::gpu_spec(version);
     let done = crate::plugins::install_release(state, &spec, release_api_url, ctx)?;
@@ -139,12 +148,13 @@ fn enable_with_keys(
 /// beside it) must verify; no network request is made.
 pub fn enable_from_file(state: &Path, from: &Path, sig: Option<&Path>) -> Result<Value> {
     check_policy()?;
+    let ctx = crate::plugins::Ctx::runtime();
+    check_enable_plugin_policy(ctx.policy_file.clone())?;
     let (discrete, vulkan_driver) = detect_readiness();
     ensure_ready(discrete, vulkan_driver)?;
     let version = env!("CARGO_PKG_VERSION");
     let spec = crate::plugins::gpu_spec(version);
-    let done =
-        crate::plugins::install_file(state, &spec, from, sig, &crate::plugins::Ctx::runtime())?;
+    let done = crate::plugins::install_file(state, &spec, from, sig, &ctx)?;
     turn_on(state, &done, version)
 }
 

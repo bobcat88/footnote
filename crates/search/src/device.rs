@@ -77,52 +77,26 @@ fn pick_for_os(devices: &[Candidate], is_macos: bool) -> Result<&Candidate, Stri
 pub const GPU_PLUGIN_ID: &str = "gpu-vulkan";
 /// The plugin ABI this engine loads; a module installed for another ABI is refused.
 pub const PLUGIN_ABI_VERSION: u32 = 1;
-/// Largest install receipt read before a load.
-const MAX_RECEIPT_BYTES: u64 = 64 * 1024;
 
 /// This build's platform, as release files and plugin receipts name it.
 pub const fn current_platform() -> &'static str {
-    if cfg!(all(windows, target_arch = "x86_64")) {
-        "windows-x64"
-    } else if cfg!(all(windows, target_arch = "aarch64")) {
-        "windows-arm64"
-    } else if cfg!(all(target_os = "linux", target_arch = "x86_64")) {
-        "linux-x64"
-    } else if cfg!(all(target_os = "linux", target_arch = "aarch64")) {
-        "linux-arm64"
-    } else if cfg!(all(target_os = "macos", target_arch = "aarch64")) {
-        "macos-arm64"
-    } else if cfg!(all(target_os = "macos", target_arch = "x86_64")) {
-        "macos-x64"
-    } else {
-        "other"
-    }
+    footnote_core::plugin_verify::current_platform()
 }
 
 /// The GPU add-on's install receipt: `<state>/plugins/gpu-vulkan/installed.json`.
 pub fn gpu_plugin_receipt_path(state: &Path) -> PathBuf {
-    state
-        .join("plugins")
-        .join(GPU_PLUGIN_ID)
-        .join("installed.json")
+    footnote_core::plugin_verify::receipt_path(state, GPU_PLUGIN_ID)
 }
 
 /// Why the company policy forbids the GPU add-on (`plugins` rules, #388), or `None` when it does not. An unreadable policy
 /// forbids it.
 fn plugin_policy_refusal() -> Option<String> {
-    use footnote_core::config::{PluginPolicyAction, plugin_policy};
-    match plugin_policy(GPU_PLUGIN_ID) {
-        Err(e) => Some(format!("the company policy is unreadable ({e:#})")),
-        Ok(Some(rule)) if rule.action == PluginPolicyAction::Forbid => Some(format!(
-            "plugin {GPU_PLUGIN_ID} is forbidden by your company policy: {}",
-            rule.reason.as_deref().unwrap_or("no reason given")
-        )),
-        Ok(_) => None,
-    }
+    footnote_core::plugin_verify::check_plugin_policy(GPU_PLUGIN_ID)
+        .err()
+        .map(|e| e.to_string())
 }
 
 fn policy_gpu_disabled_reason() -> Option<&'static str> {
-    use footnote_core::config::PluginPolicyAction;
     match footnote_core::config::policy() {
         Err(_) => return Some("disabled by company policy (unreadable)"),
         Ok(policy)
@@ -134,12 +108,14 @@ fn policy_gpu_disabled_reason() -> Option<&'static str> {
         }
         Ok(_) => {}
     }
-    match footnote_core::config::plugin_policy(GPU_PLUGIN_ID) {
-        Err(_) => Some("disabled by company policy (unreadable)"),
-        Ok(Some(rule)) if rule.action == PluginPolicyAction::Forbid => {
+    match footnote_core::plugin_verify::check_plugin_policy(GPU_PLUGIN_ID) {
+        Err(footnote_core::plugin_verify::PolicyRefusal::Unreadable(_)) => {
+            Some("disabled by company policy (unreadable)")
+        }
+        Err(footnote_core::plugin_verify::PolicyRefusal::Forbidden { .. }) => {
             Some("disabled by company policy")
         }
-        Ok(_) => None,
+        Ok(()) => None,
     }
 }
 
@@ -223,87 +199,32 @@ pub fn recorded_gpu_module_hash(module: &Path) -> Option<String> {
     (hex.len() == 64 && hex.bytes().all(|b| b.is_ascii_hexdigit())).then_some(hex)
 }
 
-/// The fields of the GPU add-on's install receipt that a load checks.
-#[derive(Debug, Clone, PartialEq, Eq)]
-struct GpuReceipt {
-    id: String,
-    version: String,
-    abi_version: u64,
-    platform: String,
-    sha256: String,
-}
-
 /// The receipt's size and write time, so an edited receipt is checked again.
 type Stamp = (u64, Option<std::time::SystemTime>);
 
 /// Read the GPU add-on's receipt: a plain file, not reached through a link, at most 64 KiB of JSON.
-fn read_gpu_receipt(state: &Path) -> Result<(GpuReceipt, Stamp), String> {
-    use std::io::Read as _;
-    let path = gpu_plugin_receipt_path(state);
-    footnote_core::no_links(&path).map_err(|e| format!("{e:#}"))?;
-    let meta = std::fs::symlink_metadata(&path)
-        .map_err(|_| format!("no install receipt at {}", path.display()))?;
-    if !meta.is_file() {
-        return Err(format!("{} is not a regular file", path.display()));
-    }
-    let mut bytes = Vec::new();
-    std::fs::File::open(&path)
-        .and_then(|f| f.take(MAX_RECEIPT_BYTES + 1).read_to_end(&mut bytes))
-        .map_err(|e| format!("could not read {}: {e}", path.display()))?;
-    if bytes.len() as u64 > MAX_RECEIPT_BYTES {
-        return Err(format!(
-            "{} is larger than {MAX_RECEIPT_BYTES} bytes",
-            path.display()
-        ));
-    }
-    let v: serde_json::Value = serde_json::from_slice(&bytes)
-        .map_err(|e| format!("install receipt {} is not valid ({e})", path.display()))?;
-    let text = |key: &str| {
-        v[key]
-            .as_str()
-            .map(str::to_string)
-            .ok_or_else(|| format!("install receipt {} has no {key}", path.display()))
-    };
-    let receipt = GpuReceipt {
-        id: text("id")?,
-        version: text("version")?,
-        abi_version: v["abi_version"]
-            .as_u64()
-            .ok_or_else(|| format!("install receipt {} has no abi_version", path.display()))?,
-        platform: text("platform")?,
-        sha256: text("sha256")?.to_ascii_lowercase(),
-    };
-    Ok((receipt, (meta.len(), meta.modified().ok())))
+fn read_gpu_receipt(
+    state: &Path,
+) -> Result<(footnote_core::plugin_verify::PluginReceipt, Stamp), String> {
+    let receipt = footnote_core::plugin_verify::read_receipt(state, GPU_PLUGIN_ID)
+        .map_err(|e| format!("{e:#}"))?;
+    let stamp = receipt.stamp;
+    Ok((receipt, stamp))
 }
 
 /// Check the receipt against this engine and the module's recorded hash; the error names what differs.
-fn check_gpu_receipt(r: &GpuReceipt, recorded: &str) -> Result<(), String> {
-    let engine = env!("CARGO_PKG_VERSION");
-    if r.id != GPU_PLUGIN_ID {
-        return Err(format!(
-            "the install receipt names another plugin ({})",
-            r.id
-        ));
-    }
-    if r.abi_version != u64::from(PLUGIN_ABI_VERSION) {
-        return Err(format!(
-            "ABI version mismatch: installed ABI {} but this engine needs ABI {PLUGIN_ABI_VERSION}",
-            r.abi_version
-        ));
-    }
-    if r.version != engine {
-        return Err(format!(
-            "engine version mismatch: installed for {} but this engine is {engine}",
-            r.version
-        ));
-    }
-    if r.platform != current_platform() {
-        return Err(format!(
-            "platform mismatch: installed for {} but this engine is {}",
-            r.platform,
-            current_platform()
-        ));
-    }
+fn check_gpu_receipt(
+    r: &footnote_core::plugin_verify::PluginReceipt,
+    recorded: &str,
+) -> Result<(), String> {
+    footnote_core::plugin_verify::validate_receipt_fields(
+        r,
+        GPU_PLUGIN_ID,
+        PLUGIN_ABI_VERSION,
+        env!("CARGO_PKG_VERSION"),
+        current_platform(),
+    )
+    .map_err(|e| format!("{e:#}"))?;
     if r.sha256 != recorded {
         return Err(format!(
             "SHA-256 mismatch: the receipt records {} but the module's recorded hash is {recorded}",

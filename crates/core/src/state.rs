@@ -721,6 +721,26 @@ pub(crate) fn rename_retrying(
     }
 }
 
+/// Atomically write `bytes` to `path` via a unique private sibling temp file (`create_new`,
+/// owner-only ACL / mode 0600, `sync_all`, then rename). Rejects any symlink along `path`.
+pub fn write_atomic_private(path: &Path, bytes: &[u8]) -> Result<()> {
+    crate::no_links(path)?;
+    let dir = path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .with_context(|| format!("path has no parent directory: {}", path.display()))?;
+    let prefix = path
+        .file_name()
+        .map(|n| format!(".{}.tmp", n.to_string_lossy()))
+        .unwrap_or_else(|| ".tmp".to_string());
+    let temp = write_unique_temp(dir, &prefix, bytes, true)?;
+    if let Err(e) = rename_retrying(&temp, path, std::time::Duration::from_millis(250)) {
+        let _ = std::fs::remove_file(&temp);
+        return Err(e).with_context(|| format!("atomically place {}", path.display()));
+    }
+    Ok(())
+}
+
 /// Create `path` with `make_bytes()` unless it already exists, and never expose a partial
 /// file: when missing, content is written to a private temp file, then hard-linked into
 /// place (the link fails if the target exists, so two first runs cannot overwrite

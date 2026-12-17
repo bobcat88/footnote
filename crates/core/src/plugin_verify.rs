@@ -1,0 +1,475 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright 2026 Johan P. Part of Footnote, https://gitlab.com/johanproust/footnote.
+
+//! Shared plugin policy, install receipt, SHA-256 verification, and restricted DLL search helpers (#685).
+//!
+//! Used by every native plugin loader (`onnxruntime`, `gguf-runtime`, `gpu-vulkan`, `pdfium`,
+//! `lang-cpp`) so policy checks, symlink rejection, receipt validation, SHA-256 verification,
+//! and safe Windows DLL search order stay consistent across crates.
+
+use anyhow::{Context, Result, bail, ensure};
+use std::fmt;
+use std::io::Read as _;
+use std::path::{Path, PathBuf};
+use std::time::SystemTime;
+
+/// Largest `installed.json` receipt read before loading a plugin.
+pub const MAX_RECEIPT_BYTES: u64 = 64 * 1024;
+
+/// This build's platform identifier, as release assets and plugin receipts name it.
+#[must_use]
+pub const fn current_platform() -> &'static str {
+    if cfg!(all(windows, target_arch = "x86_64")) {
+        "windows-x64"
+    } else if cfg!(all(windows, target_arch = "aarch64")) {
+        "windows-arm64"
+    } else if cfg!(all(target_os = "linux", target_arch = "x86_64")) {
+        "linux-x64"
+    } else if cfg!(all(target_os = "linux", target_arch = "aarch64")) {
+        "linux-arm64"
+    } else if cfg!(all(target_os = "macos", target_arch = "aarch64")) {
+        "macos-arm64"
+    } else if cfg!(all(target_os = "macos", target_arch = "x86_64")) {
+        "macos-x64"
+    } else {
+        "other"
+    }
+}
+
+/// Path to a plugin's install receipt: `<state>/plugins/<plugin_id>/installed.json`.
+#[must_use]
+pub fn receipt_path(state: &Path, plugin_id: &str) -> PathBuf {
+    state.join("plugins").join(plugin_id).join("installed.json")
+}
+
+/// Returns `true` when `hex` is a valid 64-character ASCII hex SHA-256 digest.
+#[must_use]
+pub fn is_valid_sha256(hex: &str) -> bool {
+    hex.len() == 64 && hex.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
+/// Why company policy refused a plugin. Both variants must fail closed.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PolicyRefusal {
+    /// The policy file could not be read or parsed (fail closed).
+    Unreadable(String),
+    /// A policy rule explicitly forbids this plugin.
+    Forbidden { plugin_id: String, reason: String },
+}
+
+impl fmt::Display for PolicyRefusal {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Unreadable(msg) => write!(f, "the company policy is unreadable ({msg})"),
+            Self::Forbidden { plugin_id, reason } => {
+                write!(
+                    f,
+                    "plugin {plugin_id} is forbidden by your company policy: {reason}"
+                )
+            }
+        }
+    }
+}
+
+impl std::error::Error for PolicyRefusal {}
+
+/// Check the active company policy for `plugin_id`. Fails closed on `Forbid` or unreadable policy.
+pub fn check_plugin_policy(plugin_id: &str) -> std::result::Result<(), PolicyRefusal> {
+    check_plugin_policy_at(crate::config::policy_path(), plugin_id)
+}
+
+/// Check company policy at `policy_file` for `plugin_id`. Fails closed on `Forbid` or unreadable policy.
+pub fn check_plugin_policy_at(
+    policy_file: Option<PathBuf>,
+    plugin_id: &str,
+) -> std::result::Result<(), PolicyRefusal> {
+    match crate::config::plugin_policy_at(policy_file, plugin_id) {
+        Err(e) => Err(PolicyRefusal::Unreadable(format!("{e:#}"))),
+        Ok(Some(rule)) if rule.action == crate::config::PluginPolicyAction::Forbid => {
+            Err(PolicyRefusal::Forbidden {
+                plugin_id: plugin_id.to_string(),
+                reason: rule.reason.unwrap_or_else(|| "no reason given".to_string()),
+            })
+        }
+        Ok(_) => Ok(()),
+    }
+}
+
+/// Parsed fields of a plugin's `installed.json` receipt plus its file stamp and raw JSON.
+#[derive(Debug, Clone)]
+pub struct PluginReceipt {
+    pub id: String,
+    pub version: String,
+    pub abi_version: u64,
+    pub platform: String,
+    pub sha256: String,
+    pub raw: serde_json::Value,
+    pub stamp: (u64, Option<SystemTime>),
+}
+
+/// Read `<state>/plugins/<plugin_id>/installed.json` safely (`no_links`, regular file, bounded size).
+pub fn read_receipt(state: &Path, plugin_id: &str) -> Result<PluginReceipt> {
+    let path = receipt_path(state, plugin_id);
+    crate::no_links(&path).context("install receipt failed symlink check")?;
+    let meta = std::fs::symlink_metadata(&path)
+        .with_context(|| format!("no install receipt at {}", path.display()))?;
+    ensure!(meta.is_file(), "{} is not a regular file", path.display());
+
+    let mut bytes = Vec::new();
+    std::fs::File::open(&path)
+        .and_then(|f| {
+            f.take(MAX_RECEIPT_BYTES.saturating_add(1))
+                .read_to_end(&mut bytes)
+        })
+        .with_context(|| format!("could not read {}", path.display()))?;
+    ensure!(
+        bytes.len() as u64 <= MAX_RECEIPT_BYTES,
+        "{} is larger than {MAX_RECEIPT_BYTES} bytes",
+        path.display()
+    );
+
+    let raw: serde_json::Value = serde_json::from_slice(&bytes)
+        .with_context(|| format!("install receipt {} is not valid", path.display()))?;
+    let text = |key: &str| {
+        raw.get(key)
+            .and_then(serde_json::Value::as_str)
+            .map(str::to_string)
+            .with_context(|| format!("install receipt {} has no {key}", path.display()))
+    };
+    let id = text("id")?;
+    let version = text("version")?;
+    let abi_version = raw
+        .get("abi_version")
+        .and_then(serde_json::Value::as_u64)
+        .with_context(|| format!("install receipt {} has no abi_version", path.display()))?;
+    let platform = text("platform")?;
+    let sha256 = text("sha256")?.to_ascii_lowercase();
+    let stamp = (meta.len(), meta.modified().ok());
+
+    Ok(PluginReceipt {
+        id,
+        version,
+        abi_version,
+        platform,
+        sha256,
+        raw,
+        stamp,
+    })
+}
+
+/// Validate receipt metadata (`id`, `abi_version`, `version`, `platform`, and SHA-256 syntax).
+pub fn validate_receipt_fields(
+    receipt: &PluginReceipt,
+    expected_id: &str,
+    expected_abi: u32,
+    expected_engine: &str,
+    expected_platform: &str,
+) -> Result<()> {
+    ensure!(
+        receipt.id == expected_id,
+        "the install receipt names another plugin ({})",
+        receipt.id
+    );
+    ensure!(
+        receipt.abi_version == u64::from(expected_abi),
+        "ABI version mismatch: installed ABI {} but this engine needs ABI {expected_abi}",
+        receipt.abi_version
+    );
+    ensure!(
+        receipt.version == expected_engine,
+        "engine version mismatch: installed for {} but this engine is {expected_engine}",
+        receipt.version
+    );
+    ensure!(
+        receipt.platform == expected_platform,
+        "platform mismatch: installed for {} but this engine is {expected_platform}",
+        receipt.platform
+    );
+    ensure!(
+        is_valid_sha256(&receipt.sha256),
+        "install receipt for {expected_id} has an unreadable SHA-256"
+    );
+    Ok(())
+}
+
+/// Verify that `path` has no symlink segments, is a regular file, and hashes to `expected_sha256`.
+pub fn verify_file_sha256(path: &Path, expected_sha256: &str) -> Result<()> {
+    let expected = expected_sha256.to_ascii_lowercase();
+    ensure!(
+        is_valid_sha256(&expected),
+        "expected SHA-256 for {} is not 64 hex digits",
+        path.display()
+    );
+    crate::no_links(path).with_context(|| format!("{} failed symlink check", path.display()))?;
+    let meta = std::fs::symlink_metadata(path)
+        .with_context(|| format!("{} is missing", path.display()))?;
+    ensure!(meta.is_file(), "{} is not a regular file", path.display());
+    let file =
+        std::fs::File::open(path).with_context(|| format!("could not open {}", path.display()))?;
+    let actual =
+        crate::hash_reader(file).with_context(|| format!("could not hash {}", path.display()))?;
+    if actual != expected {
+        bail!(
+            "SHA-256 mismatch: {} hashes to {actual} but receipt records {expected}",
+            path.display()
+        );
+    }
+    Ok(())
+}
+
+/// Outcome error of [`verify_single_file_plugin_at`], separating policy refusals from install/integrity errors.
+#[derive(Debug)]
+pub enum VerifyPluginError {
+    Policy(PolicyRefusal),
+    Other(anyhow::Error),
+}
+
+impl VerifyPluginError {
+    #[must_use]
+    pub fn is_policy_refusal(&self) -> bool {
+        matches!(self, Self::Policy(_))
+    }
+}
+
+impl fmt::Display for VerifyPluginError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Policy(p) => write!(f, "{p}"),
+            Self::Other(e) => write!(f, "{e:#}"),
+        }
+    }
+}
+
+impl std::error::Error for VerifyPluginError {}
+
+/// Verify a single-library plugin against company policy, `no_links`, regular-file metadata,
+/// its `installed.json` receipt (`id`, `abi_version`, `version`, `platform`), and SHA-256.
+pub fn verify_single_file_plugin_at(
+    state: &Path,
+    plugin_id: &str,
+    expected_abi: u32,
+    expected_engine: &str,
+    lib_path: &Path,
+    policy_file: Option<PathBuf>,
+) -> std::result::Result<PluginReceipt, VerifyPluginError> {
+    check_plugin_policy_at(policy_file, plugin_id).map_err(VerifyPluginError::Policy)?;
+    crate::no_links(lib_path)
+        .with_context(|| format!("plugin {plugin_id} path failed symlink check"))
+        .map_err(VerifyPluginError::Other)?;
+    let meta = std::fs::symlink_metadata(lib_path)
+        .with_context(|| format!("{} is missing", lib_path.display()))
+        .map_err(VerifyPluginError::Other)?;
+    if !meta.is_file() {
+        return Err(VerifyPluginError::Other(anyhow::anyhow!(
+            "{} is not a regular file",
+            lib_path.display()
+        )));
+    }
+    let receipt = read_receipt(state, plugin_id).map_err(VerifyPluginError::Other)?;
+    validate_receipt_fields(
+        &receipt,
+        plugin_id,
+        expected_abi,
+        expected_engine,
+        current_platform(),
+    )
+    .map_err(VerifyPluginError::Other)?;
+    verify_file_sha256(lib_path, &receipt.sha256).map_err(VerifyPluginError::Other)?;
+    Ok(receipt)
+}
+
+/// Process-default Windows DLL search flags: application directory and System32 only (never CWD or `PATH`).
+#[cfg(windows)]
+pub const WINDOWS_DLL_SEARCH_DIRS: u32 = {
+    use windows_sys::Win32::System::LibraryLoader::{
+        LOAD_LIBRARY_SEARCH_APPLICATION_DIR, LOAD_LIBRARY_SEARCH_SYSTEM32,
+    };
+    LOAD_LIBRARY_SEARCH_APPLICATION_DIR | LOAD_LIBRARY_SEARCH_SYSTEM32
+};
+
+/// Restricted `LoadLibraryExW` flags for loading a verified plugin DLL and its same-folder dependencies.
+#[cfg(windows)]
+pub const WINDOWS_DLL_LOAD_FLAGS: u32 = {
+    use windows_sys::Win32::System::LibraryLoader::{
+        LOAD_LIBRARY_SEARCH_APPLICATION_DIR, LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR,
+        LOAD_LIBRARY_SEARCH_SYSTEM32,
+    };
+    LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR
+        | LOAD_LIBRARY_SEARCH_APPLICATION_DIR
+        | LOAD_LIBRARY_SEARCH_SYSTEM32
+};
+
+/// Restrict the process-default Windows DLL search order to the application directory and System32,
+/// preventing `LoadLibrary` / `Library::new` from searching the current working directory or `PATH`.
+pub fn restrict_dll_search() -> std::io::Result<()> {
+    #[cfg(windows)]
+    {
+        use windows_sys::Win32::System::LibraryLoader::SetDefaultDllDirectories;
+        // SAFETY: `WINDOWS_DLL_SEARCH_DIRS` is a documented bitmask for `SetDefaultDllDirectories`.
+        if unsafe { SetDefaultDllDirectories(WINDOWS_DLL_SEARCH_DIRS) } == 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+    }
+    Ok(())
+}
+
+/// RAII handle for a DLL preloaded with restricted `LOAD_LIBRARY_SEARCH_*` flags on Windows.
+/// Dropping it decrements the module reference count via `FreeLibrary`.
+#[cfg(windows)]
+pub struct PreloadedLibrary(*mut std::ffi::c_void);
+
+#[cfg(windows)]
+impl Drop for PreloadedLibrary {
+    fn drop(&mut self) {
+        use windows_sys::Win32::Foundation::FreeLibrary;
+        if !self.0.is_null() {
+            // SAFETY: `self.0` is a live module handle returned by `LoadLibraryExW`.
+            unsafe {
+                FreeLibrary(self.0);
+            }
+        }
+    }
+}
+
+/// Restrict default DLL directories and preload `path` using `LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR |
+/// LOAD_LIBRARY_SEARCH_APPLICATION_DIR | LOAD_LIBRARY_SEARCH_SYSTEM32`.
+///
+/// Useful before delegating to third-party loaders (`ort::init_from`, `pdfium-render`) that call
+/// `Library::new` with `flags = 0`: once preloaded, Windows resolves the already-loaded module
+/// without searching CWD or `PATH`, and dropping the guard releases our extra reference count.
+#[cfg(windows)]
+pub fn preload_library_restricted(path: &Path) -> Result<PreloadedLibrary> {
+    use std::os::windows::ffi::OsStrExt;
+    use windows_sys::Win32::System::Diagnostics::Debug::{
+        GetThreadErrorMode, SEM_FAILCRITICALERRORS, SetThreadErrorMode,
+    };
+    use windows_sys::Win32::System::LibraryLoader::LoadLibraryExW;
+
+    restrict_dll_search().context("restrict Windows DLL search directories")?;
+    ensure!(
+        path.is_absolute(),
+        "refused to load non-absolute library path: {}",
+        path.display()
+    );
+    let mut wide: Vec<u16> = path.as_os_str().encode_wide().collect();
+    ensure!(
+        !wide.contains(&0),
+        "library path contains a NUL byte: {}",
+        path.display()
+    );
+    wide.push(0);
+
+    // SAFETY: `wide` is a NUL-terminated absolute UTF-16 path; flags are documented
+    // `LOAD_LIBRARY_SEARCH_*` constants; thread error mode is restored after the call.
+    let module = unsafe {
+        let mode = GetThreadErrorMode();
+        let quiet = SetThreadErrorMode(mode | SEM_FAILCRITICALERRORS, std::ptr::null_mut()) != 0;
+        let module = LoadLibraryExW(wide.as_ptr(), std::ptr::null_mut(), WINDOWS_DLL_LOAD_FLAGS);
+        if quiet {
+            SetThreadErrorMode(mode, std::ptr::null_mut());
+        }
+        module
+    };
+    if module.is_null() {
+        bail!(
+            "failed to load {} with restricted DLL search flags: {}",
+            path.display(),
+            std::io::Error::last_os_error()
+        );
+    }
+    Ok(PreloadedLibrary(module))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::fs;
+    use tempfile::tempdir;
+
+    #[test]
+    fn verify_single_file_plugin_checks_policy_receipt_hash_and_links() {
+        let tmp = tempdir().unwrap();
+        let state = tmp.path().join("state");
+        let plugin_dir = state.join("plugins").join("demo");
+        fs::create_dir_all(&plugin_dir).unwrap();
+        let lib_path = plugin_dir.join("demo.bin");
+        let payload = b"demo-plugin-bytes";
+        fs::write(&lib_path, payload).unwrap();
+        let sha = crate::hash(payload);
+
+        let missing_policy = Some(tmp.path().join("no-policy.json"));
+        let engine = "1.2.3";
+
+        // Missing receipt fails.
+        let err = verify_single_file_plugin_at(
+            &state,
+            "demo",
+            1,
+            engine,
+            &lib_path,
+            missing_policy.clone(),
+        )
+        .unwrap_err();
+        assert!(!err.is_policy_refusal());
+
+        // Valid receipt passes.
+        let write_receipt = |id: &str, version: &str, abi: u32, platform: &str, hash: &str| {
+            let receipt = serde_json::json!({
+                "id": id,
+                "version": version,
+                "abi_version": abi,
+                "platform": platform,
+                "sha256": hash,
+            });
+            fs::write(
+                plugin_dir.join("installed.json"),
+                serde_json::to_vec(&receipt).unwrap(),
+            )
+            .unwrap();
+        };
+        write_receipt("demo", engine, 1, current_platform(), &sha);
+        assert!(
+            verify_single_file_plugin_at(
+                &state,
+                "demo",
+                1,
+                engine,
+                &lib_path,
+                missing_policy.clone()
+            )
+            .is_ok()
+        );
+
+        // Policy forbid returns PolicyRefusal.
+        let policy = tmp.path().join("policy.json");
+        fs::write(
+            &policy,
+            r#"{"plugins": {"demo": {"action": "forbid", "reason": "blocked"}}}"#,
+        )
+        .unwrap();
+        let err = verify_single_file_plugin_at(
+            &state,
+            "demo",
+            1,
+            engine,
+            &lib_path,
+            Some(policy.clone()),
+        )
+        .unwrap_err();
+        assert!(err.is_policy_refusal());
+        assert!(err.to_string().contains("blocked"));
+
+        // Unreadable policy also returns PolicyRefusal (fail closed).
+        fs::write(&policy, b"{not json").unwrap();
+        let err = verify_single_file_plugin_at(&state, "demo", 1, engine, &lib_path, Some(policy))
+            .unwrap_err();
+        assert!(err.is_policy_refusal());
+
+        // Invalid SHA-256 in receipt fails.
+        write_receipt("demo", engine, 1, current_platform(), "not-a-sha");
+        assert!(
+            verify_single_file_plugin_at(&state, "demo", 1, engine, &lib_path, missing_policy)
+                .is_err()
+        );
+    }
+}

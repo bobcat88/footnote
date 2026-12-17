@@ -47,38 +47,117 @@ pub fn plugin_path_in(state: &Path) -> PathBuf {
         .join(LANG_CPP_ASSET)
 }
 
+/// Verify `<state>/plugins/lang-cpp/<asset>` against company policy, `no_links`, regular-file
+/// metadata, its `installed.json` receipt (`id`, `abi_version`, `version`, `platform`), and SHA-256 (#685).
+pub fn verify_cpp_plugin_at(
+    state: &Path,
+    lib_path: &Path,
+    policy_file: Option<PathBuf>,
+) -> Result<(), String> {
+    footnote_core::plugin_verify::verify_single_file_plugin_at(
+        state,
+        LANG_CPP_PLUGIN_ID,
+        LANG_CPP_ABI_VERSION,
+        env!("CARGO_PKG_VERSION"),
+        lib_path,
+        policy_file,
+    )
+    .map(|_| ())
+    .map_err(|e| e.to_string())
+}
+
 /// Only load from Footnote's state directory, never from the repository being indexed.
 /// A test run can point at the standalone crate's build without installing it.
 pub(crate) fn language() -> Option<Language> {
     static LOADED: OnceLock<Language> = OnceLock::new();
-    let path = plugin_path_in(&footnote_core::state::state_dir().ok()?);
+    // Enforce company policy both before first load and on every subsequent call (#685).
+    footnote_core::plugin_verify::check_plugin_policy(LANG_CPP_PLUGIN_ID).ok()?;
+
     #[cfg(test)]
-    let path = std::env::var_os("FOOTNOTE_LANG_CPP_PATH").map_or(path, PathBuf::from);
-    if let Some(lang) = LOADED.get() {
-        return path.is_file().then(|| lang.clone());
+    if let Some(override_raw) = std::env::var_os("FOOTNOTE_LANG_CPP_PATH").filter(|v| !v.is_empty())
+    {
+        let path = PathBuf::from(override_raw);
+        footnote_core::no_links(&path).ok()?;
+        if !std::fs::symlink_metadata(&path).ok()?.is_file() {
+            return None;
+        }
+        if let Some(lang) = LOADED.get() {
+            return Some(lang.clone());
+        }
+        let lang = load_cpp_language_from(&path).ok()?;
+        return Some(LOADED.get_or_init(|| lang).clone());
     }
+
+    let state = footnote_core::state::state_dir().ok()?;
+    let path = plugin_path_in(&state);
+    if let Some(lang) = LOADED.get() {
+        let valid_file = footnote_core::no_links(&path).is_ok()
+            && std::fs::symlink_metadata(&path).is_ok_and(|m| m.is_file());
+        return valid_file.then(|| lang.clone());
+    }
+    verify_cpp_plugin_at(&state, &path, footnote_core::config::policy_path()).ok()?;
     let lang = load_cpp_language_from(&path).ok()?;
     Some(LOADED.get_or_init(|| lang).clone())
 }
 
+/// Open a dynamic library with restricted Windows DLL search flags (`LOAD_LIBRARY_SEARCH_*`)
+/// instead of `Library::new(flags=0)` (#685).
+fn open_library_restricted(path: &Path) -> Result<libloading::Library, String> {
+    let absolute = std::path::absolute(path).map_err(|e| {
+        format!(
+            "failed to resolve C++ grammar plugin {}: {e}",
+            path.display()
+        )
+    })?;
+    footnote_core::plugin_verify::restrict_dll_search()
+        .map_err(|e| format!("failed to restrict DLL search order: {e}"))?;
+
+    #[cfg(windows)]
+    {
+        // SAFETY: `absolute` was checked with `no_links` and `symlink_metadata().is_file()`,
+        // and `WINDOWS_DLL_LOAD_FLAGS` restricts dependent DLL lookup to the DLL's folder,
+        // application directory, and System32.
+        let win_lib = unsafe {
+            libloading::os::windows::Library::load_with_flags(
+                &absolute,
+                footnote_core::plugin_verify::WINDOWS_DLL_LOAD_FLAGS,
+            )
+        }
+        .map_err(|e| format!("failed to load C++ grammar plugin {}: {e}", path.display()))?;
+        Ok(win_lib.into())
+    }
+    #[cfg(not(windows))]
+    {
+        // SAFETY: `absolute` was checked with `no_links` and `symlink_metadata().is_file()`.
+        unsafe { libloading::Library::new(&absolute) }
+            .map_err(|e| format!("failed to load C++ grammar plugin {}: {e}", path.display()))
+    }
+}
+
 /// Loads the `tree-sitter-cpp` grammar from a shared library at `path`.
 ///
-/// Validates that `footnote_lang_cpp_abi()` is within
-/// `tree_sitter::MIN_COMPATIBLE_LANGUAGE_VERSION..=tree_sitter::LANGUAGE_VERSION` and
+/// Enforces `no_links`, regular-file metadata, and restricted Windows DLL search flags,
+/// validates that `footnote_lang_cpp_abi()` is within
+/// `tree_sitter::MIN_COMPATIBLE_LANGUAGE_VERSION..=tree_sitter::LANGUAGE_VERSION`, and
 /// keeps the `libloading::Library` handle alive in a `OnceLock` so the returned
 /// `tree_sitter::Language` function pointers remain valid for `'static`.
 pub fn load_cpp_language_from(path: &Path) -> Result<Language, String> {
-    if !path.is_file() {
+    footnote_core::no_links(path).map_err(|e| {
+        format!(
+            "C++ grammar plugin {} failed symlink check: {e:#}",
+            path.display()
+        )
+    })?;
+    let meta = std::fs::symlink_metadata(path)
+        .map_err(|_| format!("C++ grammar plugin not found at {}", path.display()))?;
+    if !meta.is_file() {
         return Err(format!(
-            "C++ grammar plugin not found at {}",
+            "C++ grammar plugin not found at {} (not a regular file)",
             path.display()
         ));
     }
 
-    // SAFETY: `path` points to a regular file; `libloading::Library::new` loads the shared
-    // library and we validate its exported C ABI symbols before using them.
-    let lib = unsafe { libloading::Library::new(path) }
-        .map_err(|e| format!("failed to load C++ grammar plugin {}: {e}", path.display()))?;
+    let lib = open_library_restricted(path)?;
 
     // SAFETY: `footnote_lang_cpp_abi` is an `extern "C" fn() -> u32` exported by `footnote-lang-cpp`.
     let abi_sym: libloading::Symbol<'_, unsafe extern "C" fn() -> u32> =
@@ -212,5 +291,111 @@ mod tests {
         fs::write(dir.path().join("lib.rs"), "fn main() {}\n").unwrap();
 
         assert_eq!(detect_cpp_sources(dir.path()), 6);
+    }
+
+    #[test]
+    fn verify_cpp_plugin_checks_policy_receipt_sha256_and_links() {
+        let dir = tempdir().unwrap();
+        let state = dir.path().join("state");
+        let plugin_dir = state.join("plugins").join(LANG_CPP_PLUGIN_ID);
+        fs::create_dir_all(&plugin_dir).unwrap();
+        let lib_path = plugin_path_in(&state);
+        let payload = b"fake-cpp-grammar-dll";
+        fs::write(&lib_path, payload).unwrap();
+        let sha = footnote_core::hash(payload);
+        let missing_policy = Some(dir.path().join("no-policy.json"));
+
+        // Missing receipt fails.
+        assert!(verify_cpp_plugin_at(&state, &lib_path, missing_policy.clone()).is_err());
+
+        // Valid receipt passes.
+        let write_receipt = |id: &str, version: &str, abi: u32, platform: &str, hash: &str| {
+            let receipt = serde_json::json!({
+                "id": id,
+                "version": version,
+                "abi_version": abi,
+                "platform": platform,
+                "sha256": hash,
+            });
+            fs::write(
+                plugin_dir.join("installed.json"),
+                serde_json::to_vec(&receipt).unwrap(),
+            )
+            .unwrap();
+        };
+        let platform = footnote_core::plugin_verify::current_platform();
+        let engine = env!("CARGO_PKG_VERSION");
+        write_receipt(
+            LANG_CPP_PLUGIN_ID,
+            engine,
+            LANG_CPP_ABI_VERSION,
+            platform,
+            &sha,
+        );
+        assert!(verify_cpp_plugin_at(&state, &lib_path, missing_policy.clone()).is_ok());
+
+        // Wrong SHA-256 fails.
+        write_receipt(
+            LANG_CPP_PLUGIN_ID,
+            engine,
+            LANG_CPP_ABI_VERSION,
+            platform,
+            &"0".repeat(64),
+        );
+        assert!(verify_cpp_plugin_at(&state, &lib_path, missing_policy.clone()).is_err());
+
+        // Wrong version / ABI / platform fails.
+        write_receipt(
+            LANG_CPP_PLUGIN_ID,
+            "0.0.0",
+            LANG_CPP_ABI_VERSION,
+            platform,
+            &sha,
+        );
+        assert!(verify_cpp_plugin_at(&state, &lib_path, missing_policy.clone()).is_err());
+        write_receipt(
+            LANG_CPP_PLUGIN_ID,
+            engine,
+            LANG_CPP_ABI_VERSION + 1,
+            platform,
+            &sha,
+        );
+        assert!(verify_cpp_plugin_at(&state, &lib_path, missing_policy.clone()).is_err());
+        write_receipt(
+            LANG_CPP_PLUGIN_ID,
+            engine,
+            LANG_CPP_ABI_VERSION,
+            "other-arch",
+            &sha,
+        );
+        assert!(verify_cpp_plugin_at(&state, &lib_path, missing_policy.clone()).is_err());
+
+        // Policy forbid fails even when receipt and hash are valid.
+        write_receipt(
+            LANG_CPP_PLUGIN_ID,
+            engine,
+            LANG_CPP_ABI_VERSION,
+            platform,
+            &sha,
+        );
+        let policy = dir.path().join("policy.json");
+        fs::write(
+            &policy,
+            r#"{"plugins": {"lang-cpp": {"action": "forbid", "reason": "no cpp"}}}"#,
+        )
+        .unwrap();
+        let err = verify_cpp_plugin_at(&state, &lib_path, Some(policy)).unwrap_err();
+        assert!(err.contains("no cpp"), "{err}");
+
+        // Symlinked library fails no_links in both verifier and loader.
+        let sym = dir.path().join("sym-cpp.dll");
+        #[cfg(windows)]
+        let linked = std::os::windows::fs::symlink_file(&lib_path, &sym).is_ok();
+        #[cfg(unix)]
+        let linked = std::os::unix::fs::symlink(&lib_path, &sym).is_ok();
+        if linked {
+            assert!(verify_cpp_plugin_at(&state, &sym, missing_policy).is_err());
+            assert!(load_cpp_language_from(&sym).is_err());
+        }
     }
 }
