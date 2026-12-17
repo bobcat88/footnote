@@ -334,6 +334,12 @@ impl<'a> Linker<'a> {
             return self.through_import(s, module);
         }
         if c.member {
+            if matches!(t.files[c.file].1, Lang::Ts | Lang::Tsx | Lang::Js)
+                && c.qualifier.starts_with(char::is_uppercase)
+                && let Some(one) = self.owned_by(s, &c.qualifier)
+            {
+                return Target::Def(one, "type_path");
+            }
             return Target::None; // a method on some value: its type is unknown here, and std or a dependency may define it
         }
         self.through_path(s)
@@ -374,6 +380,34 @@ impl<'a> Linker<'a> {
         if !t.local(module, c.file) {
             // A call into an outside package: counted for the architecture map, never linked.
             return Target::Outside(package_of(t.files[c.file].1, module));
+        }
+        if matches!(t.files[c.file].1, Lang::Ts | Lang::Tsx | Lang::Js)
+            && c.member
+            && !c.qualifier.is_empty()
+            && !t.namespaces[c.file].contains(&c.qualifier)
+        {
+            let targets = self.res.js.exported(c.file, module, &c.qualifier, true);
+            if let [d] = targets[..] {
+                let (cls, need_static) = if t.defs[d].kind == "type" {
+                    (Some(d), true)
+                } else if t.defs[d].kind == "value" {
+                    (
+                        t.defs[d]
+                            .ret
+                            .as_deref()
+                            .and_then(|r| self.res.js.cls(r, t.defs[d].file)),
+                        false,
+                    )
+                } else {
+                    (None, false)
+                };
+                if let Some(m) = cls.and_then(|id| {
+                    self.res
+                        .js_method_filtered(id, &c.name, c.args, need_static)
+                }) {
+                    return Target::Def(m, "import");
+                }
+            }
         }
         let found = self.import_candidates(s, module);
         match t.pick(&narrow(t.defs, &found, c.args)) {
@@ -473,6 +507,13 @@ impl<'a> Linker<'a> {
             return None;
         }
         let t = self.res.t;
+        if matches!(t.files[s.c.file].1, Lang::Ts | Lang::Tsx | Lang::Js)
+            && let Some(cls) = self.res.js.cls(q, s.c.file)
+        {
+            return self
+                .res
+                .js_method_filtered(cls, &s.c.name, s.c.args, s.c.member);
+        }
         let homes: FxHashSet<usize> = t
             .by_name
             .get(q)

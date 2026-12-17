@@ -577,10 +577,11 @@ pub(super) fn visible(
 
 /// The definition a C call reaches, with the rule that linked it, or `None` when it is not decided.
 ///
-/// A bare call goes to the definition in its own file (two of that name in one file are `#if` variants: abstain), else the
-/// one in a header it includes, else the one external definition of that name in the project, narrowed by argument count and
-/// then by the headers it includes. A function-like macro is taken only when no function has the name. `a->f(..)` goes to
-/// the function-pointer member `f` when the project has one member of that name.
+/// A bare call goes to the definition in its own file, else the one in a header it includes, else the one external
+/// definition of that name in the project, narrowed by argument count and then by the headers it includes. Multiple
+/// definitions of the same name in a single file are `#if` preprocessor variants of one function, so they resolve to that
+/// file; definitions in distinct files abstain. A function-like macro is taken only when no function has the name.
+/// `a->f(..)` goes to the function-pointer member `f` when the project has one member of that name.
 pub(super) fn target(
     c: &Call,
     cands: &[usize],
@@ -596,6 +597,15 @@ pub(super) fn target(
     let only = |v: &[usize], rule: &'static str| match v {
         [one] => Some((*one, rule)),
         _ => None,
+    };
+    let only_file = |v: &[usize], rule: &'static str| {
+        let narrowed = narrow(defs, v, c.args);
+        let slice = if narrowed.is_empty() { v } else { &narrowed };
+        let (&first, rest) = slice.split_first()?;
+        let file = defs[first].file;
+        rest.iter()
+            .all(|&d| defs[d].file == file)
+            .then_some((first, rule))
     };
     if c.member {
         let members: Vec<usize> = mine
@@ -615,7 +625,7 @@ pub(super) fn target(
             .copied()
             .filter(|&d| defs[d].owner.is_none() && seen.contains(&defs[d].file))
             .collect();
-        return only(&macros, "macro_included");
+        return only_file(&macros, "macro_included");
     }
     let same: Vec<usize> = funcs
         .iter()
@@ -623,14 +633,14 @@ pub(super) fn target(
         .filter(|&d| defs[d].file == c.file)
         .collect();
     if !same.is_empty() {
-        return only(&same, "same_file");
+        return only_file(&same, "same_file");
     }
     let shown: Vec<usize> = funcs
         .iter()
         .copied()
         .filter(|&d| seen.contains(&defs[d].file))
         .collect();
-    if let Some(hit) = only(&shown, "included") {
+    if let Some(hit) = only_file(&shown, "included") {
         return Some(hit);
     }
     let external: Vec<usize> = funcs
@@ -638,6 +648,67 @@ pub(super) fn target(
         .copied()
         .filter(|&d| defs[d].link != Link::Internal)
         .collect();
-    let external = narrow(defs, &external, c.args);
-    only(&external, "external")
+    only_file(&external, "external")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn def(file: usize, name: &str, link: Link, arity: Option<usize>) -> Def {
+        let mut d = Def::new(name.into(), "function", [0; 4], [0; 4], String::new());
+        d.file = file;
+        d.link = link;
+        d.arity = arity;
+        d
+    }
+
+    #[test]
+    fn target_resolves_ifdef_variants_in_same_file() {
+        let files = vec![
+            ("a.c".into(), Lang::C, Vec::new()),
+            ("b.c".into(), Lang::C, Vec::new()),
+        ];
+        let defs = vec![
+            def(0, "longest_match", Link::Internal, Some(2)),
+            def(0, "longest_match", Link::Internal, Some(2)),
+            def(1, "gzprintf", Link::External, None),
+            def(1, "gzprintf", Link::External, Some(22)),
+        ];
+        let seen = FxHashSet::default();
+
+        let mut call_same = Call::new("longest_match".into(), String::new(), [0; 4]);
+        call_same.file = 0;
+        call_same.args = Some(2);
+        assert_eq!(
+            target(&call_same, &[0, 1], &defs, &files, &seen),
+            Some((0, "same_file"))
+        );
+
+        let mut call_ext = Call::new("gzprintf".into(), String::new(), [0; 4]);
+        call_ext.file = 0;
+        call_ext.args = Some(3);
+        assert_eq!(
+            target(&call_ext, &[2, 3], &defs, &files, &seen),
+            Some((2, "external"))
+        );
+    }
+
+    #[test]
+    fn target_abstains_across_distinct_files() {
+        let files = vec![
+            ("caller.c".into(), Lang::C, Vec::new()),
+            ("a.c".into(), Lang::C, Vec::new()),
+            ("b.c".into(), Lang::C, Vec::new()),
+        ];
+        let defs = vec![
+            def(1, "helper", Link::External, Some(1)),
+            def(2, "helper", Link::External, Some(1)),
+        ];
+        let seen = FxHashSet::default();
+        let mut call = Call::new("helper".into(), String::new(), [0; 4]);
+        call.file = 0;
+        call.args = Some(1);
+        assert_eq!(target(&call, &[0, 1], &defs, &files, &seen), None);
+    }
 }

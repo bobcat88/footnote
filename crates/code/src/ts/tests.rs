@@ -4216,3 +4216,164 @@ main:
         .unwrap();
     assert_eq!(native_docs, 0);
 }
+
+#[test]
+fn ts_decorators_callable_consts_and_barrel_static_or_value_calls() {
+    let (docs, rules) = reexport_project(&[
+        (
+            "dec.ts",
+            "function makeDec() { return () => {}; }\nexport const Get = makeDec();\n",
+        ),
+        (
+            "svc.ts",
+            "export class DiscoveryService {\n  static createDecorator() { return () => {}; }\n}\n",
+        ),
+        (
+            "factory.ts",
+            "export interface INestApp { listen(): void; }\nexport class NestFactoryStatic {\n  async create<T extends INestApp = INestApp>(): Promise<T> { return null as any; }\n}\nexport const NestFactory = new NestFactoryStatic();\n",
+        ),
+        (
+            "barrel.ts",
+            "export * from './dec';\nexport * from './svc';\nexport * from './factory';\n",
+        ),
+        (
+            "app.ts",
+            "import { Get, DiscoveryService, NestFactory, type INestApp } from './barrel';\nexport const MyDec = DiscoveryService.createDecorator();\nclass Ctrl {\n  @Get()\n  handle(app: INestApp) { app.listen(); }\n}\nasync function main() {\n  const app = await NestFactory.create();\n  app.listen();\n}\n",
+        ),
+    ]);
+    assert!(
+        rules
+            .iter()
+            .any(|r| r == "app.ts\t2\tcreateDecorator\tsvc.ts\timport"),
+        "{rules:?}"
+    );
+    assert!(
+        rules.iter().any(|r| r == "app.ts\t4\tGet\tdec.ts\timport"),
+        "{rules:?}"
+    );
+    assert!(
+        rules
+            .iter()
+            .any(|r| r == "app.ts\t5\tlisten\tfactory.ts\treceiver_type"),
+        "{rules:?}"
+    );
+    assert!(
+        rules
+            .iter()
+            .any(|r| r == "app.ts\t8\tcreate\tfactory.ts\timport"),
+        "{rules:?}"
+    );
+    assert!(
+        rules
+            .iter()
+            .any(|r| r == "app.ts\t9\tlisten\tfactory.ts\treceiver_type"),
+        "{rules:?}"
+    );
+    // `@Get()` is attributed to `Ctrl.handle`, not `Ctrl` or file scope, and `MyDec` does not steal `createDecorator`.
+    let app_doc = docs.iter().find(|d| d.path == "app.ts").unwrap();
+    let handle_sym = app_doc
+        .symbols
+        .iter()
+        .find(|s| s.display_name == "handle")
+        .unwrap();
+    let handle_def = app_doc
+        .occurrences
+        .iter()
+        .find(|o| o.symbol == handle_sym.symbol && o.enclosing.is_some())
+        .unwrap();
+    let enc = handle_def.enclosing.unwrap();
+    assert!(
+        enc[0] <= 3,
+        "expected @Get() (line 4 -> 0-based 3) inside handle span: {enc:?}"
+    );
+}
+
+#[test]
+fn ts_non_unique_imports_getters_and_type_aliases() {
+    let (_, rules) = reexport_project(&[
+        ("a/foo.ts", "export class FooService { ping() {} }\n"),
+        ("b/foo.ts", "export class FooService { ping() {} }\n"),
+        (
+            "iface.ts",
+            "export interface BaseSer { serialize(): void; }\nexport type ProdSer = BaseSer;\n",
+        ),
+        (
+            "host.ts",
+            "import { FooService } from './a/foo';\nimport type { ProdSer } from './iface';\nexport class Host {\n  constructor(private readonly foo: FooService, private ser: ProdSer) {}\n  get inner() { return this.foo; }\n  go() {\n    this.inner.ping();\n    this.ser.serialize();\n  }\n}\n",
+        ),
+    ]);
+    assert!(
+        rules
+            .iter()
+            .any(|r| r == "host.ts\t7\tping\ta/foo.ts\tfield_type"),
+        "{rules:?}"
+    );
+    assert!(
+        rules
+            .iter()
+            .any(|r| r == "host.ts\t8\tserialize\tiface.ts\tfield_type"),
+        "{rules:?}"
+    );
+}
+
+#[test]
+fn ts_casts_instanceof_super_fluent_and_callable_fields() {
+    let (_, rules) = reexport_project(&[
+        (
+            "types.ts",
+            "export class Base { onBase() {} }\nexport class Err { getCode() {} }\nexport class Builder {\n  step(): this { return this; }\n  build() {}\n}\nexport interface Reply { header(): void; }\nexport class Ctx {\n  getRes<T = any>(): T { return null as any; }\n}\n",
+        ),
+        (
+            "use.ts",
+            "import { Base, Err, Builder, type Reply, Ctx } from './types';\nclass Sub extends Base {\n  protected onErr: (m: string) => void;\n  run(x: unknown, ctx: Ctx, fallback?: Err) {\n    super.onBase();\n    if (x instanceof Err) { x.getCode(); }\n    if (!(x instanceof Err)) { return; }\n    x.getCode();\n    (x as any as Err).getCode();\n    ctx.getRes<Reply>().header();\n    new Builder().step().build();\n    (fallback || x).getCode();\n    this.onErr('boom');\n  }\n}\n",
+        ),
+    ]);
+    assert!(
+        rules
+            .iter()
+            .any(|r| r == "use.ts\t5\tonBase\ttypes.ts\treceiver_type"),
+        "{rules:?}"
+    );
+    assert!(
+        rules
+            .iter()
+            .any(|r| r == "use.ts\t6\tgetCode\ttypes.ts\treceiver_type"),
+        "{rules:?}"
+    );
+    assert!(
+        rules
+            .iter()
+            .any(|r| r == "use.ts\t8\tgetCode\ttypes.ts\treceiver_type"),
+        "{rules:?}"
+    );
+    assert!(
+        rules
+            .iter()
+            .any(|r| r == "use.ts\t9\tgetCode\ttypes.ts\treceiver_type"),
+        "{rules:?}"
+    );
+    assert!(
+        rules
+            .iter()
+            .any(|r| r == "use.ts\t10\theader\ttypes.ts\treceiver_type"),
+        "{rules:?}"
+    );
+    assert!(
+        rules
+            .iter()
+            .any(|r| r == "use.ts\t11\tbuild\ttypes.ts\treceiver_type"),
+        "{rules:?}"
+    );
+    assert!(
+        rules
+            .iter()
+            .any(|r| r == "use.ts\t12\tgetCode\ttypes.ts\treceiver_type"),
+        "{rules:?}"
+    );
+    assert!(
+        rules
+            .iter()
+            .any(|r| r == "use.ts\t13\tonErr\tuse.ts\treceiver_type"),
+        "{rules:?}"
+    );
+}
