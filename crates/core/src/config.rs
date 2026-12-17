@@ -860,7 +860,7 @@ fn retry_permission_denied<T>(mut read: impl FnMut() -> Result<T>) -> Result<T> 
         match read() {
             Err(e)
                 if e.downcast_ref::<std::io::Error>()
-                    .is_some_and(|io| io.kind() == std::io::ErrorKind::PermissionDenied) =>
+                    .is_some_and(crate::state::is_windows_sharing_or_lock_error) =>
             {
                 std::thread::sleep(std::time::Duration::from_millis(delay_ms));
             }
