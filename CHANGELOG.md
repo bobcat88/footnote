@@ -5,6 +5,17 @@ Notable changes to Footnote, newest first. Versions follow semantic versioning, 
 Conventional Commits with git-cliff (`cliff.toml`) and are edited for readers; earlier entries were written by hand. A version's
 section is also its GitHub release notes.
 
+## 0.28.6 - 2026-12-17
+
+### Performance & Maintenance
+
+- **Schema v6 external-content FTS5 & search cleanup (#689)**: migrates `search_fts` to a VIEW-backed external-content FTS5 table (`search_fts_content` over `chunks` + `sources.status='indexed'`, storing `chunks.title`) with status-aware `chunks_ai`/`chunks_ad`/`chunks_au`/`sources_status_au` triggers and external-content `records_fts`, removes obsolete manual `search_fts` writes in `crates/library` and `crates/memory`, deduplicates search/GPU helpers, and clears `crates/search/` and `src/gpu.rs` from `scripts/lint-baseline.json` (`undocumented-unsafe` reduced to `2/2` workspace-wide).
+- **SQLite hydration, Tantivy reload & VNNI/RaBitQ SIMD (#688)**: adds leading `source_status` index on `sources(status)` with `CROSS JOIN` join-order pinning on scoped `candidate_pool` queries (`crates/memory/src/metadata.rs`) so `memory_scope_norm` stays outer, batches `json_each` chunk/record/embed-cache hydration, defers chunk text reads until top-K selection, switches lexical appends to `reader.reload()` plus incremental RAM index updates on encrypted stores, hoists `sum(qi)` out of `dot_i8_vnni`, and bounds candidate top-K selection.
+- **HTML parsing (`html5ever`) & library/find/grep overhead (#699)**: replaces `dom_query` double HTML parse/serialize in `strip_hidden_html` with a lean `html5ever` `TreeSink`, eliminates duplicate directory metadata syscalls and DDL in `crates/library`, defers `grep` relative path computation and `find` JSON formatting/`SearchModels::installed` hashing, reuses prepared SQL in `frame`, opens `embed_queue` read-only, and fixes `status_with_conn` reporting `"ready"` at `0` chunks.
+- **CLI startup fast-path, `status` polls & Windows HW probing (#709)**: fast-paths `--version`/`-V` and `hook` invocations before thread spawn/clap parse, defers `current_exe()` PDF registration off non-library commands, streams `activity.jsonl` recalls and caches agent config/Codex session checks, adds `.jsonl.zstd` / early date-filter / hash-drift checks in `cache-diagnose`, orders hybrid Intel P-cores first in `cores`, and converts `hardware::reg_sz` to dynamic sizing (`src/hardware.rs` lint baseline -> `0`).
+- **Core helper deduplication & zero core/sqlcipher lint baseline (#683)**: unifies `git_command_with` (eliminating `set_var("PATH")` test races), `FileStamp::stat`, `retry_windows_sharing`, `with_suffix`, `pwstr_as_u16_slice`, and `read_bounded_line`, replaces `timed_in` booleans with `TimingMode`, adds `#[must_use]` attributes, and clears `crates/core/` and `crates/sqlcipher-rust/` from `scripts/lint-baseline.json`.
+- **CI dependency advisories live verification (#674)**: verified live scheduled `deps:report` execution on GitLab (`cargo-deny 0.22.3` SHA-256 verification and `advisories ok` across `Cargo.toml`, `apps/launcher/src-tauri/Cargo.toml`, `crates/gguf-runtime/Cargo.toml`, and `crates/lang-cpp/Cargo.toml`, plus `cargo-advisories.txt` artifact upload).
+
 ## 0.28.5 - 2026-12-17
 
 ### Accessibility, Security & Reliability
