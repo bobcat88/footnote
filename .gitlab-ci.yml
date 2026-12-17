@@ -1003,7 +1003,8 @@ launcher:linux-check:
     - export DEBIAN_FRONTEND=noninteractive
     - apt-get update -qq && apt-get install -y -qq --no-install-recommends build-essential pkg-config libwebkit2gtk-4.1-dev libayatana-appindicator3-dev librsvg2-dev libxdo-dev > /dev/null
     - mkdir -p apps/launcher/dist
-    - RUSTFLAGS="-D warnings" cargo check --locked --manifest-path apps/launcher/src-tauri/Cargo.toml --all-targets
+    - cargo fmt --manifest-path apps/launcher/src-tauri/Cargo.toml --check
+    - cargo clippy --manifest-path apps/launcher/src-tauri/Cargo.toml --all-targets -- -D warnings
 
 # --- Weekly: what Dependabot did (ADR 0013) ---------------------------------------------------------------------------------
 

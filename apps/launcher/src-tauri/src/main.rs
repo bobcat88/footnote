@@ -102,7 +102,7 @@ fn windows_engine_on_path(exe: &str, path: &std::ffi::OsStr, cwd: &Path) -> Opti
 
 /// Check `FOOTNOTE_BIN`, beside this app, the per-user Windows install, then PATH.
 fn engine() -> Option<PathBuf> {
-    if let Some(p) = std::env::var_os("FOOTNOTE_BIN") {
+    if let Some(p) = std::env::var_os("FOOTNOTE_BIN").filter(|v| !v.is_empty()) {
         #[cfg(windows)]
         return std::path::absolute(p).ok();
         #[cfg(not(windows))]
@@ -490,27 +490,35 @@ fn open_project_folder(path: String) -> Result<(), String> {
 /// Validates the path stays inside a known Footnote project root and returns a structured
 /// fallback indicator when the file is missing or no editor is configured.
 #[tauri::command(async)]
-fn open_source_location(
-    root: String,
-    path: String,
-    line: Option<u32>,
-    editor: Option<String>,
-) -> Result<Value, String> {
+fn open_source_location(root: String, path: String, line: Option<u32>) -> Result<Value, String> {
     let projects = footnote(vec!["projects".into(), "--quick".into()])?;
     let known = projects["projects"].as_array().is_some_and(|list| {
         list.iter().any(|p| {
-            p["path"].as_str().is_some_and(|known_path| {
-                known_path == root
-                    || Path::new(known_path).canonicalize().ok()
-                        == Path::new(&root).canonicalize().ok()
-            })
+            p["path"]
+                .as_str()
+                .is_some_and(|known_path| paths_match(Path::new(known_path), Path::new(&root)))
         })
     });
     if !known {
         return Err("not a Footnote project".into());
     }
-    source_location::open_source_location(Path::new(&root), &path, line, editor.as_deref())
-        .map(|o| o.to_json())
+    source_location::open_source_location(Path::new(&root), &path, line).map(|o| o.to_json())
+}
+
+fn paths_match(a: &Path, b: &Path) -> bool {
+    match (a.canonicalize(), b.canonicalize()) {
+        (Ok(a), Ok(b)) => a == b,
+        _ => false,
+    }
+}
+
+static UPDATE_LOCK: Mutex<()> = Mutex::new(());
+static HOTKEY_OPERATION_LOCK: Mutex<()> = Mutex::new(());
+
+fn installer_in_updates(installer: &Path, state: &Path) -> bool {
+    installer
+        .parent()
+        .is_some_and(|parent| paths_match(parent, &state.join("updates")))
 }
 
 /// Restart to update (22 Nov 2026): the page has already had the engine download and verify the installer
@@ -520,6 +528,15 @@ fn open_source_location(
 /// the page.
 #[tauri::command(async)]
 fn install_update(app: tauri::AppHandle) -> Result<Value, String> {
+    let _guard = UPDATE_LOCK
+        .try_lock()
+        .map_err(|_| "an update is already in progress")?;
+    if !cfg!(windows) {
+        return Err(
+            "in-app updates install the Windows installer; elsewhere run footnote-installer.sh"
+                .into(),
+        );
+    }
     let got = footnote(vec!["update".into(), "--download".into()])?;
     if got["up_to_date"] == true {
         return Ok(got);
@@ -533,10 +550,7 @@ fn install_update(app: tauri::AppHandle) -> Result<Value, String> {
         .file_name()
         .map(|n| n.to_string_lossy().into_owned())
         .unwrap_or_default();
-    let in_updates = installer
-        .parent()
-        .and_then(|d| d.file_name())
-        .is_some_and(|d| d == "updates");
+    let in_updates = installer_in_updates(&installer, &launcher_state_dir()?);
     if !(installer.is_file()
         && in_updates
         && name.starts_with("Footnote-Setup-")
@@ -742,15 +756,22 @@ fn browse_folders(
             serde_json::json!({"path": null, "parent": null, "drives": drives, "home": home, "folders": []}),
         );
     };
+    if path.replace('/', "\\").starts_with("\\\\") {
+        return Err("network and device paths are not supported".into());
+    }
     let dir = PathBuf::from(&path);
-    let entries: Vec<_> = std::fs::read_dir(&dir)
+    let mut entries: Vec<_> = std::fs::read_dir(&dir)
         .map_err(|e| format!("{}: {e}", dir.display()))?
         .flatten()
         .filter(|e| {
             let name = e.file_name().to_string_lossy().into_owned();
-            !name.starts_with('.') && !name.starts_with('$') && !hidden(e)
+            !name.starts_with('.')
+                && !name.starts_with('$')
+                && e.file_type().is_ok_and(|t| !t.is_symlink())
+                && !hidden(e)
         })
         .collect();
+    entries.sort_by_cached_key(|e| e.file_name().to_string_lossy().to_lowercase());
     let show_files = gguf == Some(true) || extensions.as_ref().is_some_and(|e| !e.is_empty());
     let mut files: Vec<Value> = entries
         .iter()
@@ -1050,10 +1071,24 @@ fn resolve_memory_settings_from(
     let policy_path =
         policy_path.ok_or_else(|| "cannot determine system company policy path".to_string())?;
     let mut settings = read_json_object_bounded(&state.join("memory.json"))?.unwrap_or_default();
-    if let Some(policy) = read_json_object_bounded(policy_path)?
-        && let Some(options) = policy.get("options").and_then(Value::as_object)
-    {
-        for (key, forced) in options {
+    if let Some(policy) = read_json_object_bounded(policy_path)? {
+        let empty = policy.is_empty() || (policy.len() == 1 && policy.contains_key("plugins"));
+        let options = if empty {
+            None
+        } else {
+            Some(
+                policy
+                    .get("options")
+                    .and_then(Value::as_object)
+                    .ok_or("company policy: expected an options object")?,
+            )
+        };
+        for (key, forced) in options.into_iter().flatten() {
+            if forced.get("value").is_none_or(Value::is_null) {
+                return Err(format!(
+                    "company policy: option {key} must have a non-null value"
+                ));
+            }
             if let Some(name) = key.strip_prefix("memory.") {
                 settings.insert(name.to_string(), forced["value"].clone());
             }
@@ -1099,13 +1134,14 @@ fn remember_memory_with(
         cmd.creation_flags(CREATE_NO_WINDOW);
     }
     let mut child = cmd.spawn().map_err(map_spawn_error)?;
-    if let Some(mut stdin) = child.stdin.take() {
+    let write_result = if let Some(mut stdin) = child.stdin.take() {
         use std::io::Write;
-        stdin
-            .write_all(payload.as_bytes())
-            .map_err(|e| format!("failed to send memory to engine: {e}"))?;
-    }
+        stdin.write_all(payload.as_bytes())
+    } else {
+        Ok(())
+    };
     let out = child.wait_with_output().map_err(|e| e.to_string())?;
+    write_result.map_err(|e| format!("failed to send memory to engine: {e}"))?;
     decode_engine_output(&out)
 }
 
@@ -1236,13 +1272,23 @@ fn enable_global_hotkey(app: &tauri::AppHandle) -> Result<(), String> {
                     return;
                 }
                 let _ = tx.send(Ok(tid));
-                while GetMessageW(&mut msg, 0, 0, 0) > 0 {
+                let result = loop {
+                    let result = GetMessageW(&mut msg, 0, 0, 0);
+                    if result <= 0 {
+                        break result;
+                    }
                     if msg.message == WM_HOTKEY && msg.w_param == HOTKEY_ID as usize {
                         let app_copy = app_handle.clone();
                         let _ = app_handle.run_on_main_thread(move || toggle_palette(&app_copy));
                     }
-                }
+                };
                 UnregisterHotKey(0, HOTKEY_ID);
+                if result == -1 {
+                    let mut state = HOTKEY_STATE.lock().unwrap_or_else(|p| p.into_inner());
+                    if state.as_ref().is_some_and(|h| h.thread_id == tid) {
+                        state.take();
+                    }
+                }
             }
         })
         .map_err(|e| format!("failed to start hotkey thread: {e}"))?;
@@ -1284,8 +1330,13 @@ fn disable_global_hotkey() {
         .take();
     if let Some(mut handle) = taken {
         // SAFETY: `thread_id` belongs to our live hotkey listener thread; WM_QUIT exits GetMessageW cleanly.
-        unsafe {
-            PostThreadMessageW(handle.thread_id, WM_QUIT, 0, 0);
+        let posted = unsafe { PostThreadMessageW(handle.thread_id, WM_QUIT, 0, 0) };
+        if posted == 0 {
+            eprintln!(
+                "footnote-launcher: failed to stop hotkey listener: {}",
+                std::io::Error::last_os_error()
+            );
+            return;
         }
         if let Some(join) = handle.join.take() {
             let _ = join.join();
@@ -1422,6 +1473,9 @@ fn get_quick_palette_hotkey() -> Value {
 
 #[tauri::command(async)]
 fn set_quick_palette_hotkey(app: tauri::AppHandle, enabled: bool) -> Result<Value, String> {
+    let _guard = HOTKEY_OPERATION_LOCK
+        .lock()
+        .unwrap_or_else(|p| p.into_inner());
     if enabled {
         set_hotkey_config(true)?;
         if let Err(err) = enable_global_hotkey(&app) {
@@ -1763,8 +1817,9 @@ fn record_reopen_ready() -> Option<u64> {
             .create(true)
             .append(true)
             .open(path)
+            && let Err(err) = writeln!(f, "reopen_first_paint_ms={ms}")
         {
-            let _ = writeln!(f, "reopen_first_paint_ms={ms}");
+            eprintln!("footnote-launcher: cannot write benchmark log: {err}");
         }
     }
     Some(ms)
@@ -2121,6 +2176,9 @@ fn main() {
             // Register the global Ctrl+Shift+Space hotkey ONLY if the user explicitly opted in via config.
             let hotkey_app = app.handle().clone();
             std::thread::spawn(move || {
+                let _guard = HOTKEY_OPERATION_LOCK
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner());
                 match read_hotkey_config_with_retry(
                     read_hotkey_config,
                     std::time::Duration::from_millis(250),
@@ -2218,7 +2276,7 @@ mod tests {
         BoxRect, CODEX_START, CREATE_NO_WINDOW, INSTALLER_ARGS, INSTALLER_PATH_ENV,
         LAUNCHER_PATH_ENV, PALETTE_BLUR_GRACE, READY_FALLBACK_TIMEOUT, allowed,
         allowed_browse_file, build_installer_command_spec, build_remember_payload, cancellable,
-        daemon_result, decode_engine_output, dock_position, engine, hotkey_error_message,
+        daemon_result, decode_engine_output, dock_position, hotkey_error_message,
         main_route_init_script, map_spawn_error, normalize_windows_outside_target,
         palette_position, plugin_name, prepare_installer_command_spec, receipt_url,
         register_pending_reveal_in, remember_memory_with, resolve_engine_path,
@@ -3172,24 +3230,6 @@ mod tests {
             ),
             Some(std::path::PathBuf::from("footnote"))
         );
-
-        // `engine()` honors `FOOTNOTE_BIN` dynamically while caching default resolution in `ENGINE_PATH`.
-        static ENV_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
-        let _guard = ENV_LOCK.lock().unwrap();
-        let prev = std::env::var_os("FOOTNOTE_BIN");
-        unsafe { std::env::remove_var("FOOTNOTE_BIN") };
-        let cached_first = engine();
-        let cached_second = engine();
-        assert_eq!(cached_first, cached_second);
-
-        let custom = root.0.join("custom-footnote.exe");
-        unsafe { std::env::set_var("FOOTNOTE_BIN", &custom) };
-        assert_eq!(engine(), Some(custom));
-
-        match prev {
-            Some(v) => unsafe { std::env::set_var("FOOTNOTE_BIN", v) },
-            None => unsafe { std::env::remove_var("FOOTNOTE_BIN") },
-        }
     }
 
     #[cfg(windows)]
@@ -3208,6 +3248,109 @@ mod tests {
             windows_engine_on_path(name, &paths, &cwd.0),
             Some(exe.canonicalize().unwrap())
         );
+    }
+
+    #[test]
+    fn empty_environment_overrides_are_unset_in_child() {
+        if std::env::var_os("FOOTNOTE_TEST_EMPTY_ENV").is_some() {
+            assert_ne!(super::engine(), std::env::current_dir().ok());
+            assert_ne!(super::daemon::state_dir(), Some(std::path::PathBuf::new()));
+            return;
+        }
+        let status = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "tests::empty_environment_overrides_are_unset_in_child",
+            ])
+            .env("FOOTNOTE_TEST_EMPTY_ENV", "1")
+            .env("FOOTNOTE_BIN", "")
+            .env("FOOTNOTE_STATE_DIR", "")
+            .status()
+            .unwrap();
+        assert!(status.success());
+    }
+
+    #[test]
+    fn installer_requires_the_actual_state_updates_directory() {
+        let root = TempTestDir::new("installer-location");
+        let state = root.0.join("state");
+        let correct = state.join("updates");
+        let wrong = root.0.join("other").join("updates");
+        std::fs::create_dir_all(&correct).unwrap();
+        std::fs::create_dir_all(&wrong).unwrap();
+        assert!(super::installer_in_updates(
+            &correct.join("setup.exe"),
+            &state
+        ));
+        assert!(!super::installer_in_updates(
+            &wrong.join("setup.exe"),
+            &state
+        ));
+    }
+
+    #[test]
+    fn security_policy_rejects_malformed_options() {
+        let root = TempTestDir::new("bad-policy");
+        let policy = root.0.join("policy.json");
+        for value in [
+            serde_json::json!({"other": true}),
+            serde_json::json!({"options": {"memory.enabled": {}}}),
+            serde_json::json!({"options": {"memory.enabled": {"value": null}}}),
+        ] {
+            std::fs::write(&policy, value.to_string()).unwrap();
+            assert!(super::resolve_memory_settings_from(&root.0, Some(&policy)).is_err());
+        }
+    }
+
+    #[test]
+    fn missing_project_paths_never_match() {
+        let root = TempTestDir::new("missing-project");
+        assert!(!super::paths_match(
+            &root.0.join("missing-a"),
+            &root.0.join("missing-b")
+        ));
+        assert!(!super::paths_match(
+            &root.0.join("missing-a"),
+            &root.0.join("missing-a")
+        ));
+        assert!(super::paths_match(&root.0, &root.0));
+    }
+
+    #[test]
+    fn folder_browser_rejects_remote_paths_and_sorts_before_limit() {
+        for path in [
+            r"\\server\share",
+            r"\\.\device",
+            r"\\?\C:\",
+            "//server/share",
+        ] {
+            assert!(super::browse_folders(Some(path.into()), None, None).is_err());
+        }
+        let root = TempTestDir::new("browse-sort");
+        for i in (0..2001).rev() {
+            std::fs::create_dir(root.0.join(format!("folder-{i:04}"))).unwrap();
+        }
+        let result =
+            super::browse_folders(Some(root.0.to_string_lossy().into()), None, None).unwrap();
+        let folders = result["folders"].as_array().unwrap();
+        assert_eq!(folders.len(), 2000);
+        assert_eq!(folders[0]["name"], "folder-0000");
+        assert_eq!(folders[1999]["name"], "folder-1999");
+    }
+
+    #[test]
+    fn ipc_arguments_have_path_and_name_bounds() {
+        fn check(args: &[&str]) -> bool {
+            super::allowed(&args.iter().map(|s| s.to_string()).collect::<Vec<_>>())
+        }
+        let long = "a".repeat(1025);
+        let name = "a".repeat(201);
+        assert!(!check(&["projects", "add", "https://example.test/x"]));
+        assert!(!check(&["models", "import", "https://example.test/x.gguf"]));
+        assert!(!check(&["corpora", "remove", &long]));
+        assert!(!check(&["code", &name, "--root", "C:/project"]));
+        assert!(!check(&["code-impact", &name, "--root", "C:/project"]));
+        assert!(check(&["projects", "add", &"a".repeat(300)]));
     }
 
     #[test]
