@@ -1,7 +1,10 @@
 """The pre-push decision: `python scripts/test_pre_push.py`."""
 import importlib.util
+import io
+import subprocess
 import unittest
 from pathlib import Path
+from unittest import mock
 
 spec = importlib.util.spec_from_file_location("pre_push", Path(__file__).with_name("pre_push.py"))
 pp = importlib.util.module_from_spec(spec)
@@ -41,6 +44,37 @@ class Decide(unittest.TestCase):
     def test_other_commit_or_dirty_tree_is_refused(self):
         self.assertEqual(decide(head="b" * 40), 1)
         self.assertEqual(decide(dirty=True), 1)
+
+    def test_main_runs_check_commits_on_cache_hit_and_peels_tag(self):
+        tag_sha = "c" * 40
+        commit_sha = "d" * 40
+
+        def fake_git(*args):
+            if args == ("fetch", "-q", "origin", "main"):
+                return ""
+            if args == ("rev-parse", "HEAD"):
+                return commit_sha
+            if args == ("status", "--porcelain"):
+                return ""
+            if args == ("rev-parse", f"{tag_sha}^{{commit}}"):
+                return commit_sha
+            if args == ("merge-base", "origin/main", commit_sha):
+                return "e" * 40
+            if args[:3] == ("diff", "--name-only", "-z"):
+                return "src/main.rs"
+            if args == ("rev-parse", f"{commit_sha}^{{tree}}"):
+                return "t1"
+            raise AssertionError(f"unexpected git call: {args}")
+
+        stdin_data = f"refs/tags/v0.28.1 {tag_sha} refs/tags/v0.28.1 {'0'*40}\n"
+        with mock.patch.object(pp, "git", side_effect=fake_git), \
+             mock.patch.object(pp, "passed_trees", return_value={"t1"}), \
+             mock.patch.object(pp.subprocess, "run", return_value=subprocess.CompletedProcess(args=[], returncode=0)), \
+             mock.patch.object(pp, "check_commits", return_value=1) as m_cc, \
+             mock.patch.object(pp.sys, "stdin", io.StringIO(stdin_data)):
+            rc = pp.main()
+        m_cc.assert_called_once_with(commit_sha)
+        self.assertEqual(rc, 1)
 
 
 if __name__ == "__main__":

@@ -22,7 +22,7 @@ function PathEntries { @(((Get-ItemProperty HKCU:\Environment -ErrorAction Silen
 function Launchers { @(Get-Process footnote-launcher -ErrorAction SilentlyContinue) }
 # Wait for this process only: Start-Process -Wait would also wait for the launcher the installer starts, which never exits.
 function RunAndWait([string] $exe, [string[]] $arguments) {
-    $p = Start-Process $exe -ArgumentList $arguments -PassThru
+    $p = Start-Process -FilePath $exe -ArgumentList $arguments -PassThru
     $p.WaitForExit()
     $p.ExitCode
 }
@@ -57,7 +57,10 @@ $probeState = Join-Path ([IO.Path]::GetTempPath()) "footnote-smoke-$PID"
 $env:FOOTNOTE_STATE_DIR = $probeState
 $status = & (Join-Path $app 'footnote.exe') status 2>$null
 Check 'footnote status runs without the GGUF runtime' ($LASTEXITCODE -eq 0 -and "$status" -like '*{*')
-$runtime = (& (Join-Path $app 'footnote.exe') plugins list 2>$null | ConvertFrom-Json).plugins | Where-Object id -eq 'gguf-runtime'
+$pluginsJson = & (Join-Path $app 'footnote.exe') plugins list 2>$null
+$pluginsCode = $LASTEXITCODE
+$runtime = if ($pluginsCode -eq 0 -and $pluginsJson) { ($pluginsJson | ConvertFrom-Json).plugins | Where-Object id -eq 'gguf-runtime' } else { $null }
+Check 'footnote plugins list succeeds' ($pluginsCode -eq 0)
 Check 'the GGUF runtime is offered, not installed' ($runtime -and -not $runtime.installed)
 Remove-Item Env:\FOOTNOTE_STATE_DIR
 Remove-Item -Recurse -Force $probeState -ErrorAction SilentlyContinue
@@ -70,7 +73,7 @@ Write-Host '== open the Start menu shortcut while it runs'
 WaitFor { @(Launchers | Where-Object { $_.MainWindowTitle -like '*-siw' }).Count -ge 1 } 15 | Out-Null
 Start-Sleep -Seconds 1
 $before = @(Launchers).Count
-Start-Process $startMenu
+Start-Process -FilePath $startMenu
 $shown = WaitFor { @(Launchers | Where-Object { $_.MainWindowTitle -eq 'Footnote' }).Count -ge 1 } 20
 if ($env:GITLAB_CI -eq 'true' -and -not $shown) {
     # Hosted runners have no visible desktop, so no window title shows up there; checked on a real desktop instead.
@@ -94,7 +97,8 @@ Check "no other .replaced-* copy left ($(@($copies | Where-Object Name -notlike 
 if (-not $KeepInstalled) {
     Write-Host '== uninstall'
     # The uninstaller relaunches itself from a temporary copy, so wait for the files to go rather than for the first process.
-    RunAndWait (Join-Path $app 'unins000.exe') @('/VERYSILENT', '/SUPPRESSMSGBOXES', '/NORESTART') | Out-Null
+    $uninsCode = RunAndWait (Join-Path $app 'unins000.exe') @('/VERYSILENT', '/SUPPRESSMSGBOXES', '/NORESTART')
+    Check "uninstaller exit code 0 (got $uninsCode)" ($uninsCode -eq 0)
     Check 'program files removed' (WaitFor { -not (Test-Path (Join-Path $app 'footnote.exe')) -and -not (Test-Path (Join-Path $app 'unins000.exe')) } 60)
     # The PATH entry goes last (post-uninstall step), after the files: wait for the temporary uninstaller (_iu*.tmp) to exit.
     WaitFor { -not (Get-Process | Where-Object { $_.Path -like '*\_iu*.tmp' }) } 60 | Out-Null

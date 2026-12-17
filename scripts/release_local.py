@@ -134,7 +134,7 @@ def clean_stale_artifacts(out_dir: Path) -> list[Path]:
         return []
     removed: list[Path] = []
     seen: set[Path] = set()
-    for pattern in ("Footnote-Setup-*.exe*", "footnote-x86_64-*.zip*", "*.dll*", "sha256.sum"):
+    for pattern in ("Footnote-Setup-*.exe*", "footnote-x86_64-*.zip*", "*.dll*", "sha256.sum", "plugins-manifest.json*"):
         for path in sorted(out_dir.glob(pattern)):
             if path not in seen and path.is_file():
                 seen.add(path)
@@ -209,6 +209,20 @@ def collect_local_plugin_dlls(
                 shutil.copy2(src, dst)
                 copied.append(dst)
                 break
+
+    gguf_plugin_dir = local_app_data / "footnote" / "plugins" / "gguf-runtime"
+    if gguf_plugin_dir.is_dir():
+        for name in ("footnote_gguf.dll", "llama.dll", "ggml.dll", "ggml-base.dll"):
+            src = gguf_plugin_dir / name
+            dst = out_dir / name
+            if src.is_file() and not dst.is_file():
+                shutil.copy2(src, dst)
+                copied.append(dst)
+        for src in sorted(gguf_plugin_dir.glob("ggml-cpu-*.dll")):
+            dst = out_dir / src.name
+            if src.is_file() and not dst.is_file():
+                shutil.copy2(src, dst)
+                copied.append(dst)
     return copied
 
 
@@ -382,11 +396,44 @@ def build_artifacts(
                 gguf_dst = out_dir / "footnote-gguf-runtime-x86_64-pc-windows-msvc.dll"
                 shutil.copy2(gguf_src, gguf_dst)
                 built.append(gguf_dst)
-            for candidate in (release_dir / "build").rglob("ggml-vulkan.dll"):
-                vulkan_dll = _copy_if_exists(candidate, out_dir)
-                if vulkan_dll:
-                    built.append(vulkan_dll)
-                break
+                gguf_direct = _copy_if_exists(gguf_src, out_dir)
+                if gguf_direct:
+                    built.append(gguf_direct)
+            build_roots = [
+                root / "crates" / "gguf-runtime" / "target" / "release" / "build",
+                release_dir / "build",
+            ]
+            backends_dir: Path | None = None
+            for build_root in build_roots:
+                if not build_root.is_dir():
+                    continue
+                for candidate in build_root.rglob("ggml-vulkan.dll"):
+                    vulkan_dll = _copy_if_exists(candidate, out_dir)
+                    if vulkan_dll:
+                        built.append(vulkan_dll)
+                    backends_dir = candidate.parent
+                    break
+                if backends_dir is not None:
+                    break
+            if backends_dir is None:
+                for build_root in build_roots:
+                    if not build_root.is_dir():
+                        continue
+                    for candidate in build_root.rglob("ggml-cpu-*.dll"):
+                        backends_dir = candidate.parent
+                        break
+                    if backends_dir is not None:
+                        break
+            if backends_dir is not None:
+                bin_dir = backends_dir.parent / "bin"
+                for dll_name in ("llama.dll", "ggml.dll", "ggml-base.dll"):
+                    copied_dll = _copy_if_exists(bin_dir / dll_name, out_dir)
+                    if copied_dll:
+                        built.append(copied_dll)
+                for cpu_dll in sorted(backends_dir.glob("ggml-cpu-*.dll")):
+                    copied_cpu = _copy_if_exists(cpu_dll, out_dir)
+                    if copied_cpu:
+                        built.append(copied_cpu)
         except ReleaseError as err:
             print(f"warning: optional gguf-runtime build skipped/failed: {err}", file=sys.stderr)
 
@@ -474,11 +521,28 @@ def _collect_release_files(out_dir: Path) -> list[Path]:
         for p in sorted(out_dir.iterdir())
         if p.is_file()
         and not p.name.endswith((".sha256", ".sig"))
-        and p.name != "sha256.sum"
+        and p.name not in ("sha256.sum", "plugins-manifest.json")
     ]
     if not files:
         raise ReleaseError(f"no release artifacts found in {out_dir}")
     return files
+
+
+def _plugin_manifest_specs(out_dir: Path) -> list[str]:
+    """Build `--plugin id:platform:path` args for plugins present in `out_dir`."""
+    specs: list[str] = []
+    vulkan = out_dir / "ggml-vulkan.dll"
+    if vulkan.is_file():
+        specs.extend(["--plugin", f"gpu-vulkan:windows-x64:{vulkan}"])
+    gguf_files: list[Path] = []
+    for name in ("footnote_gguf.dll", "llama.dll", "ggml.dll", "ggml-base.dll"):
+        p = out_dir / name
+        if p.is_file():
+            gguf_files.append(p)
+    gguf_files.extend(sorted(out_dir.glob("ggml-cpu-*.dll")))
+    for p in gguf_files:
+        specs.extend(["--plugin", f"gguf-runtime:windows-x64:{p}"])
+    return specs
 
 
 def package_and_sign(
@@ -518,8 +582,21 @@ def package_and_sign(
     sum_path.write_text("\n".join(sum_lines) + "\n", encoding="ascii", newline="\n")
     all_assets.append(sum_path)
 
+    to_sign = list(files)
+    plugin_specs = _plugin_manifest_specs(out_dir)
+    if plugin_specs:
+        manifest_script = root / "scripts" / "plugins_manifest.py"
+        manifest_path = out_dir / "plugins-manifest.json"
+        _run(
+            [sys.executable, str(manifest_script), "--version", version, "--out", str(manifest_path), *plugin_specs],
+            cwd=root,
+            runner=runner,
+        )
+        all_assets.append(manifest_path)
+        to_sign.append(manifest_path)
+
     file_args: list[str] = []
-    for artifact in files:
+    for artifact in to_sign:
         file_args.extend(["--file", str(artifact)])
 
     _run(
@@ -533,7 +610,7 @@ def package_and_sign(
         runner=runner,
     )
 
-    for artifact in files:
+    for artifact in to_sign:
         sig_path = artifact.with_name(artifact.name + ".sig")
         if not sig_path.is_file():
             raise ReleaseError(f"missing signature after signing: {sig_path}")

@@ -8,6 +8,8 @@ Public reads work without a token. Writes need one, found in this order:
 
 from __future__ import annotations
 
+import datetime
+import email.utils
 import json
 import os
 import re
@@ -86,6 +88,54 @@ def find_token() -> tuple[str, str] | None:
     return None
 
 
+def is_gitlab_url(url: str) -> bool:
+    """True only for https://gitlab.com URLs (no off-host or HTTP downgrade)."""
+    parsed = urllib.parse.urlsplit(url)
+    return (
+        parsed.scheme == "https"
+        and (parsed.hostname or "").lower() == HOST
+        and parsed.port in (None, 443)
+    )
+
+
+def parse_retry_after(value: str | None, default: float) -> float:
+    """Parse an HTTP Retry-After header (seconds or HTTP-date), falling back to default."""
+    if not value:
+        return default
+    raw = value.strip()
+    try:
+        secs = float(raw)
+        if secs == secs and secs < float("inf"):
+            return max(0.0, secs)
+    except ValueError:
+        pass
+    try:
+        dt = email.utils.parsedate_to_datetime(raw)
+    except (TypeError, ValueError):
+        return default
+    if dt is None:
+        return default
+    if dt.tzinfo is None:
+        dt = dt.replace(tzinfo=datetime.timezone.utc)
+    delta = (dt - datetime.datetime.now(datetime.timezone.utc)).total_seconds()
+    return max(0.0, delta)
+
+
+class _SafeRedirectHandler(urllib.request.HTTPRedirectHandler):
+    """Strip GitLab auth headers when a 30x redirect leaves https://gitlab.com."""
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        new_req = super().redirect_request(req, fp, code, msg, headers, newurl)
+        if new_req is not None and not is_gitlab_url(new_req.full_url):
+            for store in (new_req.headers, new_req.unredirected_hdrs):
+                for key in [k for k in store if k.lower() in ("private-token", "job-token")]:
+                    del store[key]
+        return new_req
+
+
+_OPENER = urllib.request.build_opener(_SafeRedirectHandler())
+
+
 def next_page_url(link_header: str | None) -> str | None:
     """Extract the rel="next" target from an RFC 8288 ``Link`` header."""
     for part in (link_header or "").split(","):
@@ -113,10 +163,11 @@ class GitLab:
     def _open(self, req: urllib.request.Request):
         for attempt in range(MAX_RETRIES):
             try:
-                return urllib.request.urlopen(req, timeout=60)
+                return _OPENER.open(req, timeout=60)
             except urllib.error.HTTPError as exc:
                 if exc.code == 429 and attempt < MAX_RETRIES - 1:
-                    wait = float(exc.headers.get("Retry-After") or 2 ** attempt)
+                    retry_after = exc.headers.get("Retry-After") if exc.headers else None
+                    wait = parse_retry_after(retry_after, float(2 ** attempt))
                     print(f"rate limited; retrying in {wait:.0f}s", file=sys.stderr)
                     time.sleep(min(wait, 120))
                     continue
@@ -142,7 +193,7 @@ class GitLab:
         url: str | None = f"{API_BASE}{path}?{urllib.parse.urlencode(query)}"
         out: list[dict] = []
         while url:
-            req = urllib.request.Request(url, headers=self._headers())
+            req = urllib.request.Request(url, headers=self._headers(with_auth=is_gitlab_url(url)))
             with self._open(req) as resp:
                 out.extend(json.loads(resp.read().decode("utf-8")))
                 next_page = resp.headers.get("x-next-page")

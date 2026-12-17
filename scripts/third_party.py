@@ -25,16 +25,81 @@ ALLOWED = {
 }
 
 
+_TOKEN_RE = re.compile(r"\s*(\(|\)|AND|OR|WITH|[A-Za-z0-9.+-]+)\s*")
+
+
+def _tokenize_spdx(expr: str) -> list[str] | None:
+    tokens: list[str] = []
+    pos = 0
+    while pos < len(expr):
+        m = _TOKEN_RE.match(expr, pos)
+        if not m:
+            return None
+        tokens.append(m.group(1))
+        pos = m.end()
+    return tokens
+
+
 def allowed(expr):
     """True when the SPDX expression can be satisfied with allowed licences (old `/` means OR)."""
-    if not expr:
+    if not expr or not isinstance(expr, str):
         return False
-    expr = expr.replace("/", " OR ")
-    expr = re.sub(r"Apache-2\.0 WITH LLVM-exception", "Apache-2.0", expr)
-    # Evaluate as a boolean formula: each licence id becomes True or False.
-    tokens = re.findall(r"\(|\)|AND|OR|[A-Za-z0-9.+-]+", expr)
-    py = " ".join({"AND": "and", "OR": "or", "(": "(", ")": ")"}.get(t, str(t in ALLOWED)) for t in tokens)
-    return bool(eval(py))  # only True/False/and/or/parentheses reach here
+    normalized = expr.replace("/", " OR ").strip()
+    if not normalized:
+        return False
+    tokens = _tokenize_spdx(normalized)
+    if not tokens:
+        return False
+
+    idx = 0
+
+    def parse_or() -> bool:
+        val = parse_and()
+        while idx < len(tokens) and tokens[idx] == "OR":
+            nonlocal_adv()
+            rhs = parse_and()
+            val = val or rhs
+        return val
+
+    def nonlocal_adv() -> str:
+        nonlocal idx
+        tok = tokens[idx]
+        idx += 1
+        return tok
+
+    def parse_and() -> bool:
+        val = parse_primary()
+        while idx < len(tokens) and tokens[idx] == "AND":
+            nonlocal_adv()
+            rhs = parse_primary()
+            val = val and rhs
+        return val
+
+    def parse_primary() -> bool:
+        if idx >= len(tokens):
+            raise ValueError("unexpected end of SPDX expression")
+        tok = nonlocal_adv()
+        if tok == "(":
+            val = parse_or()
+            if idx >= len(tokens) or tokens[idx] != ")":
+                raise ValueError("unclosed parenthesis")
+            nonlocal_adv()
+            return val
+        if tok in (")", "AND", "OR", "WITH"):
+            raise ValueError(f"unexpected token {tok!r}")
+        if idx < len(tokens) and tokens[idx] == "WITH":
+            nonlocal_adv()
+            if idx >= len(tokens) or tokens[idx] in ("(", ")", "AND", "OR", "WITH"):
+                raise ValueError("missing exception after WITH")
+            exc = nonlocal_adv()
+            return f"{tok} WITH {exc}" in ALLOWED
+        return tok in ALLOWED
+
+    try:
+        result = parse_or()
+    except ValueError:
+        return False
+    return result and idx == len(tokens)
 
 
 def cargo(manifest):

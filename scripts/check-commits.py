@@ -71,7 +71,7 @@ def main() -> int:
     base = sys.argv[1]
     head = sys.argv[2] if len(sys.argv) > 2 else "HEAD"
     log = subprocess.run(["git", "log", "--no-merges", "--format=%h%x09%at%x09%s", f"{base}..{head}"],
-                         capture_output=True, text=True, check=True).stdout
+                         capture_output=True, text=True, encoding="utf-8", errors="replace", check=True).stdout
     failures = 0
     for line in log.splitlines():
         sha, when, subject = line.split("\t", 2)

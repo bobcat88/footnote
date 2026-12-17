@@ -143,13 +143,14 @@ class HygieneReport:
 
 def git_ls_files(root: Path = ROOT) -> list[str]:
     proc = subprocess.run(
-        ["git", "ls-files"],
+        ["git", "ls-files", "-z"],
         cwd=root,
         capture_output=True,
         text=True,
+        encoding="utf-8",
         check=True,
     )
-    return [line.strip().replace("\\", "/") for line in proc.stdout.splitlines() if line.strip()]
+    return [line.replace("\\", "/") for line in proc.stdout.split("\0") if line]
 
 
 def _strip_inline_code(line: str) -> str:

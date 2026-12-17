@@ -36,12 +36,14 @@ cargo_retry() {
 # Agent-directing lint rules (#327, docs/RUST-RULES.md): each runs in well under a second, so they go first and
 # fail fast with the file:line and what to write instead. Ratchet baselines live in scripts/lint-baseline.json.
 PYL="${PY:-$PY_SYS}"
+GATE_SKIPPED=0
 if [[ -n $PYL ]]; then
   "$PYL" scripts/check_network_boundary.py
   "$PYL" scripts/check_crate_layering.py
   "$PYL" scripts/lint_rust_rules.py
   "$PYL" scripts/lint_python_rules.py
 else
+  GATE_SKIPPED=1
   printf '%s\n' 'python not found: skipped the agent lint rules (network boundary, crate layering, Rust and Python rules)' >&2
 fi
 
@@ -133,7 +135,7 @@ aux_log="$(mktemp)"
     node scripts/lint_launcher.mjs
     node --test scripts/lint_launcher.test.mjs
     node --test "apps/launcher/src/**/*.test.js"
-    if [[ ! -x apps/launcher/node_modules/.bin/vitest ]]; then
+    if [[ ! -x apps/launcher/node_modules/.bin/vitest || apps/launcher/package-lock.json -nt apps/launcher/node_modules/.package-lock.json ]]; then
       npm --prefix apps/launcher ci --ignore-scripts --no-audit --no-fund
     fi
     npm --prefix apps/launcher run test:components
@@ -144,6 +146,7 @@ aux_log="$(mktemp)"
     exit 1
   else
     printf '%s\n' 'node not found: skipped Launcher JS lint, tests and site build (no Launcher or site change)' >&2
+    touch "$aux_log.skipped"
   fi
 
   mkdir -p apps/launcher/dist
@@ -154,6 +157,8 @@ aux_log="$(mktemp)"
     Linux*)
       if command -v pkg-config >/dev/null 2>&1 && pkg-config --exists webkit2gtk-4.1; then
         cargo_retry timed cargo test --locked --no-fail-fast --manifest-path apps/launcher/src-tauri/Cargo.toml
+      else
+        touch "$aux_log.skipped"
       fi
       ;;
   esac
@@ -164,16 +169,17 @@ if [[ $USE_NEXTEST -eq 1 ]]; then
   if [[ -f artifacts/models/gte-small/manifest.json ]]; then
     cargo_retry timed cargo nextest run "${NEXTEST_CFG[@]}" --locked --workspace --all-targets --no-fail-fast --run-ignored all
   else
+    GATE_SKIPPED=1
     printf '%s\n' 'Optional artifacts/models/gte-small missing: skipping background_embeddings_and_opt_in_resident_recall' >&2
     cargo_retry timed cargo nextest run "${NEXTEST_CFG[@]}" --locked --workspace --all-targets --no-fail-fast --run-ignored all -E 'not test(=background_embeddings_and_opt_in_resident_recall)'
   fi
   # SQLCipher build (docs/adr/0003-encryption-backend.md): encryption tests in search plus the root encryption binaries.
-  cargo_retry timed cargo nextest run "${NEXTEST_CFG[@]}" --locked --no-fail-fast -p footnote-search --features encryption --lib --test encrypted_store -E 'binary(encrypted_store) | test(sqlcipher) | test(encrypt)'
-  cargo_retry timed cargo nextest run "${NEXTEST_CFG[@]}" --locked --no-fail-fast -p footnote --features encryption --test sqlcipher_rust --test personal_cli
+  cargo_retry timed cargo nextest run "${NEXTEST_CFG[@]}" --locked --no-fail-fast -p footnote-search -p footnote --features encryption --lib --test encrypted_store --test sqlcipher_rust --test personal_cli -E '(package(footnote-search) & (binary(encrypted_store) | test(sqlcipher) | test(encrypt))) | package(footnote)'
 else
   if [[ -f artifacts/models/gte-small/manifest.json ]]; then
     cargo_retry timed cargo test --locked --workspace --all-targets --no-fail-fast -- --include-ignored
   else
+    GATE_SKIPPED=1
     printf '%s\n' 'Optional artifacts/models/gte-small missing: skipping background_embeddings_and_opt_in_resident_recall' >&2
     cargo_retry timed cargo test --locked --workspace --all-targets --no-fail-fast -- --include-ignored --skip background_embeddings_and_opt_in_resident_recall
   fi
@@ -200,6 +206,10 @@ rel_pid=$!
 aux_status=0
 wait "$aux_pid" || aux_status=$?
 aux_pid=""
+if [[ -f "$aux_log.skipped" ]]; then
+  GATE_SKIPPED=1
+  rm -f "$aux_log.skipped"
+fi
 cat "$aux_log"
 rm -f "$aux_log"
 aux_log=""
@@ -225,6 +235,7 @@ if [[ -n $PY ]]; then
     "$PY" -m pip check
   fi
 else
+  GATE_SKIPPED=1
   printf '%s\n' 'Optional .venv missing: skipped Python environment check' >&2
 fi
 PYX="${PY:-$PY_SYS}"
@@ -243,7 +254,7 @@ fi
 git diff --check
 
 # Record the tree that passed so the pre-push hook does not rerun the gate for it (scripts/pre_push.py).
-# Only a clean worktree counts: otherwise the files tested are not the commit pushed.
-if [[ -z $(git status --porcelain) ]]; then
+# Only a clean worktree with no skipped checks counts: otherwise the files tested are not the full gate.
+if [[ -z $(git status --porcelain) && $GATE_SKIPPED -eq 0 ]]; then
   git rev-parse 'HEAD^{tree}' >>"$(git rev-parse --git-common-dir)/footnote-gate-passed"
 fi

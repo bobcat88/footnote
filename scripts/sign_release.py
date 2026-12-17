@@ -102,9 +102,11 @@ def private_file(directory: Path, name: str, data: bytes) -> Path:
 
 def openssl(*args: str) -> bytes:
     try:
-        done = subprocess.run(["openssl", *args], capture_output=True, check=False)
+        done = subprocess.run(["openssl", *args], capture_output=True, check=False, timeout=30)
     except FileNotFoundError:
         raise SignError("openssl is not installed") from None
+    except subprocess.TimeoutExpired:
+        raise SignError(f"openssl {args[0]} timed out") from None
     if done.returncode != 0:
         # OpenSSL's own message names files and algorithms, not key bytes.
         raise SignError(f"openssl {args[0]} failed: {done.stderr.decode(errors='replace').strip()}")
@@ -147,7 +149,10 @@ def sign_files(key_text: str, version: str, files: list[Path]) -> list[Path]:
 def parse_sig(text: bytes) -> dict[str, str]:
     if b"\r" in text or not text.endswith(b"\n"):
         raise SignError("malformed signature file")
-    lines = text[:-1].decode("ascii").split("\n")
+    try:
+        lines = text[:-1].decode("ascii").split("\n")
+    except UnicodeDecodeError:
+        raise SignError("malformed signature file") from None
     names = ["key_id", "asset", "version", "sha256", "sig"]
     if len(lines) != 6 or lines[0] != FORMAT:
         raise SignError("malformed signature file")
@@ -169,6 +174,7 @@ def verify_files(public_hex: str, version: str, files: list[Path]) -> None:
         pub_pem = work / "pub.pem"
         pub_pem.write_bytes(pem("PUBLIC KEY", SPKI_PREFIX + public))
         for path in files:
+            check_asset(path.name)
             sig_path = path.with_name(path.name + ".sig")
             if not sig_path.is_file():
                 raise SignError(f"{sig_path.name} is missing")
@@ -215,7 +221,10 @@ def main(argv: list[str] | None = None) -> int:
             if not key_text.strip():
                 raise SignError(f"{args.key_env} is not set")
         elif args.key_file:
-            key_text = args.key_file.read_text(encoding="ascii")
+            try:
+                key_text = args.key_file.read_text(encoding="ascii")
+            except (OSError, UnicodeDecodeError) as e:
+                raise SignError(f"cannot read key file {args.key_file}: {e}") from None
         else:
             raise SignError("signing needs --key-env or --key-file")
         for out in sign_files(key_text, args.version, args.file):

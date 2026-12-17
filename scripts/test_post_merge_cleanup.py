@@ -4,7 +4,8 @@
 import unittest
 from unittest import mock
 
-from post_merge_cleanup import mr_merged, plan
+from pathlib import Path
+from post_merge_cleanup import is_commit_merged, mr_merged, plan
 
 
 class PlanTests(unittest.TestCase):
@@ -29,6 +30,34 @@ class PlanTests(unittest.TestCase):
     def test_missing_branches_are_skipped(self) -> None:
         steps, _ = plan("feat/x", True, None, False, False, False)
         self.assertEqual(steps, ["prune remote refs and worktree records", "fast-forward main"])
+
+    def test_reused_unmerged_local_branch_refuses(self) -> None:
+        steps, refusal = plan("feat/x", True, None, False, False, True, local_merged=False)
+        self.assertEqual(steps, [])
+        self.assertIn("unmerged commits", refusal)
+
+    def test_reused_unmerged_remote_branch_refuses(self) -> None:
+        steps, refusal = plan("feat/x", True, None, False, True, False, remote_merged=False)
+        self.assertEqual(steps, [])
+        self.assertIn("unmerged commits", refusal)
+
+    def test_is_commit_merged_checks_mr_sha_fallback(self) -> None:
+        with mock.patch("post_merge_cleanup.git") as m_git:
+            m_git.side_effect = [
+                (0, "mainsha"),
+                (1, ""),
+                (0, "mainsha2"),
+                (1, ""),
+            ]
+            self.assertTrue(is_commit_merged(Path("."), "abc123", ["abc123"]))
+            m_git.side_effect = [
+                (0, "mainsha"),
+                (1, ""),
+                (0, "mainsha2"),
+                (1, ""),
+                (1, ""),
+            ]
+            self.assertFalse(is_commit_merged(Path("."), "newcommit", ["oldmrsha"]))
 
 
 class MergedCheckTests(unittest.TestCase):

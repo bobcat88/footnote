@@ -1586,6 +1586,12 @@ def format_merged_table(rows: list[dict]) -> str:
     return "\n".join(lines)
 
 
+def _safe_http_url(url: str) -> str:
+    """Return url if it uses http/https, else empty string (blocks javascript:/data:)."""
+    cleaned = (url or "").strip()
+    return cleaned if re.match(r"^https?://", cleaned, re.IGNORECASE) else ""
+
+
 def build_html_report(repo: str, scored: list[ScoredIssue], wave: list[dict]) -> str:
     """Render a self-contained offline 2D Value x Speed scatter matrix HTML report."""
     wave_slots = {entry["issue"].number: entry["slot"] for entry in wave}
@@ -1602,7 +1608,7 @@ def build_html_report(repo: str, scored: list[ScoredIssue], wave: list[dict]) ->
             {
                 "number": it.number,
                 "title": it.title,
-                "url": it.url,
+                "url": _safe_http_url(it.url),
                 "area": it.area,
                 "val": it.val,
                 "spd": it.spd,
@@ -1621,7 +1627,7 @@ def build_html_report(repo: str, scored: list[ScoredIssue], wave: list[dict]) ->
     for entry in wave:
         it: ScoredIssue = entry["issue"]
         slot_cls = "bet" if entry["slot"] == "Big Bet" else "qw"
-        href = html.escape(it.url or f"https://gitlab.com/{repo}/-/issues/{it.number}")
+        href = html.escape(_safe_http_url(it.url) or f"https://gitlab.com/{quote(repo, safe='/')}/-/issues/{it.number}", quote=True)
         wave_cards.append(
             f'<a class="wcard {slot_cls}" href="{href}" target="_blank" rel="noopener">'
             f'<div class="wmeta"><span class="badge {slot_cls}">{html.escape(entry["slot"])}</span>'
@@ -1798,29 +1804,37 @@ function render() {{
       opacity:d.status === "deferred" ? 0.45 : 0.92, style:"cursor:pointer"
     }});
     c.addEventListener("mouseenter", () => showDetail(d));
-    c.addEventListener("click", () => {{ if (d.url) window.open(d.url, "_blank"); }});
+    c.addEventListener("click", () => {{ const u = safeUrl(d.url); if (u) window.open(u, "_blank", "noopener"); }});
     if (d.slot) add("text", {{ x:cx, y:cy - 11, fill:"#e6edf3", "text-anchor":"middle", "font-size":10, "font-weight":700 }}, `#${{d.number}}`);
   }}
 
   const tbody = document.getElementById("rows");
   tbody.innerHTML = vis.map(d => {{
-    const url = d.url || "#";
-    const slotTag = d.slot ? ` <strong>[${{d.slot}}]</strong>` : "";
-    return `<tr><td><a class="ilink" href="${{url}}" target="_blank">#${{d.number}}</a></td>`
+    const url = escHtml(safeUrl(d.url) || "#");
+    const slotTag = d.slot ? ` <strong>[${{escHtml(d.slot)}}]</strong>` : "";
+    return `<tr><td><a class="ilink" href="${{url}}" target="_blank" rel="noopener">#${{d.number}}</a></td>`
       + `<td class="num"><b>${{d.score.toFixed(2)}}</b></td><td class="num">${{d.val}}</td><td class="num">${{d.spd}}</td>`
-      + `<td>${{d.conf}}</td><td>${{d.area}}</td><td>${{d.status}}${{slotTag}}</td><td>${{d.title.replace(/</g,"&lt;")}}</td></tr>`;
+      + `<td>${{escHtml(d.conf)}}</td><td>${{escHtml(d.area)}}</td><td>${{escHtml(d.status)}}${{slotTag}}</td><td>${{escHtml(d.title)}}</td></tr>`;
   }}).join("");
+}}
+
+function escHtml(s) {{
+  return String(s).replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;").replace(/"/g, "&quot;").replace(/'/g, "&#39;");
+}}
+function safeUrl(u) {{
+  return typeof u === "string" && /^https?:\\/\\//i.test(u.trim()) ? u.trim() : "";
 }}
 
 function showDetail(d) {{
   const deps = d.open_deps.length ? `<br>Open deps: ${{d.open_deps.map(x => "#" + x).join(", ")}}` : "";
-  const slot = d.slot ? `<br>Wave slot: <b>${{d.slot}}</b>` : "";
+  const slot = d.slot ? `<br>Wave slot: <b>${{escHtml(d.slot)}}</b>` : "";
+  const safe = safeUrl(d.url);
   document.getElementById("detail").innerHTML = `
-    <h3>#${{d.number}} — ${{d.title.replace(/</g,"&lt;")}}</h3>
+    <h3>#${{d.number}} — ${{escHtml(d.title)}}</h3>
     <div style="font-size:13px;line-height:1.7">
-      Score: <b>${{d.score.toFixed(2)}}</b> (val:${{d.val}} &times; spd:${{d.spd}} &times; ${{d.conf}}${{d.unblocks ? " &times; unblock+" + d.unblocks : ""}})<br>
-      Area: <b>${{d.area}}</b><br>Status: <b>${{d.status}}</b>${{slot}}${{deps}}<br>
-      ${{d.url ? `<a class="ilink" href="${{d.url}}" target="_blank">Open on GitLab &rarr;</a>` : ""}}
+      Score: <b>${{d.score.toFixed(2)}}</b> (val:${{d.val}} &times; spd:${{d.spd}} &times; ${{escHtml(d.conf)}}${{d.unblocks ? " &times; unblock+" + d.unblocks : ""}})<br>
+      Area: <b>${{escHtml(d.area)}}</b><br>Status: <b>${{escHtml(d.status)}}</b>${{slot}}${{deps}}<br>
+      ${{safe ? `<a class="ilink" href="${{escHtml(safe)}}" target="_blank" rel="noopener">Open on GitLab &rarr;</a>` : ""}}
     </div>`;
 }}
 
