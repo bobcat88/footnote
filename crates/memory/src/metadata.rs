@@ -2,7 +2,8 @@
 
 use super::{
     Connection, Context, HashMap, MAX_TAGS, MEMORY_SCOPE, Result, ScopeFilter, TAGS, ToSql, Value,
-    bail, json, live_where, memory_source, normalize_padded, normalize_scope, params,
+    agent_memory_source, bail, json, live_where, memory_source, normalize_padded, normalize_scope,
+    params,
 };
 
 /// A tag is one short lowercase word or hyphenated phrase: `rust`, `windows`, `bugfix`, `daemon`, `resolved`.
@@ -403,15 +404,42 @@ pub fn retag(
     remove: &[String],
     agent: bool,
 ) -> Result<Value> {
+    retag_inner(c, id, add, remove, agent, None)
+}
+
+/// `retag` for an agent session: only a live (`indexed`), public memory that is global or belongs to `project` (#690),
+/// and never modifying any tag in [`META_TAGS`].
+pub fn retag_for_agent(
+    c: &mut Connection,
+    id: i64,
+    add: &[String],
+    remove: &[String],
+    project: Option<&str>,
+) -> Result<Value> {
+    retag_inner(c, id, add, remove, true, project)
+}
+
+fn retag_inner(
+    c: &mut Connection,
+    id: i64,
+    add: &[String],
+    remove: &[String],
+    agent: bool,
+    project: Option<&str>,
+) -> Result<Value> {
     for t in add.iter().chain(remove) {
         tag(t)?;
         anyhow::ensure!(
-            !agent || t != "binding",
-            "set the binding tag with footnote memory-tag"
+            !agent || !is_meta_tag(t),
+            "set the {t} tag with footnote memory-tag"
         );
     }
     let tx = c.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
-    let (source, _) = memory_source(&tx, id, agent)?;
+    let source = if agent {
+        agent_memory_source(&tx, id, project)?
+    } else {
+        memory_source(&tx, id, false)?.0
+    };
     tx.execute_batch(TAGS)?;
     for t in remove {
         tx.execute(
