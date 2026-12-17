@@ -1,6 +1,8 @@
 //! Dense scores from the resident matrices or the lexical shortlist, and their fusion with BM25.
 use super::cache::{Matrix, Verified};
-use super::quant::{blob_i8, check_blob, dot_i8, dot_kernel, quantize_query};
+use super::quant::{
+    blob_i8, check_blob, dot_kernel, dot_query_vnni_kernel, quantize_query, sum_i8_simd_prefix,
+};
 use super::rebuild::prepare_shortlist;
 use super::{PARALLEL_SCAN_MAX_THREADS, PARALLEL_SCAN_THRESHOLD};
 use anyhow::{Result, bail};
@@ -38,9 +40,9 @@ impl DenseMeta {
 
 pub(super) struct Dense {
     pub(super) meta: DenseMeta,
-    pub(super) z: Vec<f64>,
+    pub(super) z: Vec<f32>,
     /// Mean raw cosine similarity across models (NaN when invalid), used for optional relevance floors (#356).
-    pub(super) cos: Vec<f64>,
+    pub(super) cos: Vec<f32>,
 }
 impl Dense {
     #[allow(dead_code)]
@@ -53,8 +55,8 @@ impl Dense {
     /// as the unweighted cross-model mean so configured cosine floors stay calibrated (#398).
     pub(super) fn blend_weighted(meta: DenseMeta, cos: Vec<Vec<f32>>, z_weights: &[f64]) -> Dense {
         let len = meta.keys().len();
-        let mut z = vec![0.0; len];
-        let mut mean_cos = vec![0.0; len];
+        let mut z = vec![0.0f64; len];
+        let mut mean_cos = vec![0.0f64; len];
         let inv_models = 1.0 / cos.len().max(1) as f64;
         for (mi, per_model) in cos.iter().enumerate() {
             let w = z_weights.get(mi).copied().unwrap_or(inv_models);
@@ -93,8 +95,8 @@ impl Dense {
         }
         Dense {
             meta,
-            z,
-            cos: mean_cos,
+            z: z.into_iter().map(|v| v as f32).collect(),
+            cos: mean_cos.into_iter().map(|v| v as f32).collect(),
         }
     }
     /// Exact: score every stored vector of every model (eligible entries only).
@@ -201,8 +203,14 @@ impl Dense {
         } else {
             1
         };
+        let vnni_query_dot = if std::ptr::fn_addr_eq(dot, dot_kernel()) {
+            dot_query_vnni_kernel()
+        } else {
+            None
+        };
         for (mi, (m, qv)) in mats.iter().zip(qvecs).enumerate() {
             let (qi, q_scale) = quantize_query(qv);
+            let sum_qi_simd = vnni_query_dot.map_or(0, |_| sum_i8_simd_prefix(&qi));
             let mut v = vec![f32::NAN; n];
             // Sorted unique keys fast-path: O(1) cursor on aligned/shifted layouts, galloping fallback for gaps,
             // and binary_search fallback if an out-of-order synthetic matrix is passed in tests (#206).
@@ -252,7 +260,11 @@ impl Dense {
                     match j {
                         Some(j) if m.sigs[j] == m0.sigs[i] => {
                             let row = &m.q[j * m.dim..(j + 1) * m.dim];
-                            *out = (dot(row, &qi) as f32) * (m.scale[j] * q_scale);
+                            let d = match vnni_query_dot {
+                                Some(vnni) => vnni(row, &qi, sum_qi_simd),
+                                None => dot(row, &qi),
+                            };
+                            *out = (d as f32) * (m.scale[j] * q_scale);
                         }
                         _ => *ok = false,
                     }
@@ -339,8 +351,11 @@ impl Dense {
         let mut ok = vec![true; keys.len()];
         let chunk_end = keys.partition_point(|&(k, _)| k == 0);
         let mut full_stmt: Option<rusqlite::CachedStatement<'_>> = None;
+        let dot_fn = dot_kernel();
+        let vnni_query_dot = dot_query_vnni_kernel();
         for (mi, ((_, identity, _), qv)) in recipes.iter().zip(qvecs).enumerate() {
             let (qi, q_scale) = quantize_query(qv);
+            let sum_qi_simd = vnni_query_dot.map_or(0, |_| sum_i8_simd_prefix(&qi));
             for (kind_name, range) in [("chunk", 0..chunk_end), ("record", chunk_end..keys.len())] {
                 let active: Vec<usize> = range.filter(|&i| ok[i]).collect();
                 for batch in active.chunks(SHORTLIST_BATCH) {
@@ -362,7 +377,10 @@ impl Dense {
                             sigs[i] = sig.into();
                         }
                         matched[pos] = true;
-                        let dot = dot_i8(blob_i8(blob), &qi);
+                        let dot = match vnni_query_dot {
+                            Some(vnni) => vnni(blob_i8(blob), &qi, sum_qi_simd),
+                            None => dot_fn(blob_i8(blob), &qi),
+                        };
                         cos[mi][i] = (dot as f32) * (scale * q_scale);
                         Ok(())
                     };
@@ -416,23 +434,54 @@ impl Dense {
     }
     pub(super) fn get(&self, key: &(u8, i64)) -> Option<(f64, f64, &str)> {
         let i = self.meta.keys().binary_search(key).ok()?;
-        (!self.z[i].is_nan()).then(|| (self.z[i], self.cos[i], self.meta.sig(i)))
+        (!self.z[i].is_nan()).then(|| (self.z[i] as f64, self.cos[i] as f64, self.meta.sig(i)))
     }
     /// The `n` best keys by blended score (ties by key).
     pub(super) fn top(&self, n: usize) -> Vec<(u8, i64)> {
-        let keys = self.meta.keys();
-        let mut idx: Vec<usize> = (0..keys.len()).filter(|i| !self.z[*i].is_nan()).collect();
-        let cmp = |a: &usize, b: &usize| {
-            self.z[*b]
-                .total_cmp(&self.z[*a])
-                .then(keys[*a].cmp(&keys[*b]))
-        };
-        if idx.len() > n {
-            idx.select_nth_unstable_by(n, cmp);
-            idx.truncate(n);
+        if n == 0 {
+            return Vec::new();
         }
-        idx.sort_by(cmp);
-        idx.into_iter().map(|i| keys[i]).collect()
+        #[derive(Clone, Copy)]
+        struct Entry {
+            key: (u8, i64),
+            z: f32,
+        }
+        impl PartialEq for Entry {
+            fn eq(&self, other: &Self) -> bool {
+                self.key == other.key && self.z.to_bits() == other.z.to_bits()
+            }
+        }
+        impl Eq for Entry {}
+        impl PartialOrd for Entry {
+            fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
+                Some(self.cmp(other))
+            }
+        }
+        impl Ord for Entry {
+            fn cmp(&self, other: &Self) -> std::cmp::Ordering {
+                // Reverse order so BinaryHeap::peek() is the worst item in the top-n.
+                other
+                    .z
+                    .total_cmp(&self.z)
+                    .then_with(|| self.key.cmp(&other.key))
+            }
+        }
+        let keys = self.meta.keys();
+        let mut heap = std::collections::BinaryHeap::with_capacity(n.min(keys.len()));
+        for (&key, &z) in keys.iter().zip(&self.z) {
+            if z.is_nan() {
+                continue;
+            }
+            let entry = Entry { key, z };
+            if heap.len() < n {
+                heap.push(entry);
+            } else if let Some(mut worst) = heap.peek_mut()
+                && entry < *worst
+            {
+                *worst = entry;
+            }
+        }
+        heap.into_sorted_vec().into_iter().map(|e| e.key).collect()
     }
 }
 
@@ -1006,7 +1055,7 @@ mod tests {
 
         let mut max_diff = 0.0f64;
         for (i, &(_, exact)) in ref_cos.iter().enumerate() {
-            let diff = (dense.cos[i] - exact as f64).abs();
+            let diff = (dense.cos[i] as f64 - exact as f64).abs();
             if diff > max_diff {
                 max_diff = diff;
             }

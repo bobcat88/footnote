@@ -331,8 +331,17 @@ impl RabitqIndex {
     /// Stream stored int8 vectors for `identity` from SQLite directly into a compact `RabitqIndex`
     /// without allocating a full int8 `Matrix`.
     pub(crate) fn from_db(c: &Connection, identity: &str) -> Result<Self> {
-        let mut stmt =
-            c.prepare("SELECT kind,id,vector FROM embeddings WHERE model=?1 ORDER BY kind,id")?;
+        let has_corpus_tables: bool = c
+            .prepare_cached(
+                "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='chunks') AND EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='sources') AND EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='records')",
+            )?
+            .query_row([], |r| r.get(0))?;
+        let sql = if has_corpus_tables {
+            "SELECT e.kind,e.id,e.vector FROM embeddings e WHERE e.model=?1 AND ((e.kind='chunk' AND EXISTS(SELECT 1 FROM chunks c JOIN sources s ON s.id=c.source_id WHERE c.id=e.id AND s.status='indexed')) OR (e.kind='record' AND EXISTS(SELECT 1 FROM records r WHERE r.id=e.id))) ORDER BY e.kind,e.id"
+        } else {
+            "SELECT kind,id,vector FROM embeddings WHERE model=?1 ORDER BY kind,id"
+        };
+        let mut stmt = c.prepare(sql)?;
         let mut rows = stmt.query([identity])?;
         let mut keys = Vec::new();
         let mut words = Vec::new();
@@ -424,34 +433,55 @@ impl RabitqIndex {
             return Ok(Vec::new());
         };
 
-        let mut scored: Vec<(usize, f32)> = Vec::with_capacity(self.keys.len());
-        for (i, (&(kind, id), (&factor, o_words))) in self
-            .keys
-            .iter()
-            .zip(
-                self.o_bar_dot_o
-                    .iter()
-                    .zip(self.words.chunks_exact(self.words_per_row)),
-            )
-            .enumerate()
-        {
+        #[derive(Clone, Copy)]
+        struct Entry {
+            key: (u8, i64),
+            est: f32,
+        }
+        impl PartialEq for Entry {
+            fn eq(&self, other: &Self) -> bool {
+                self.key == other.key && self.est.to_bits() == other.est.to_bits()
+            }
+        }
+        impl Eq for Entry {}
+        impl PartialOrd for Entry {
+            fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
+                Some(self.cmp(other))
+            }
+        }
+        impl Ord for Entry {
+            fn cmp(&self, other: &Self) -> std::cmp::Ordering {
+                // Reverse order so BinaryHeap::peek() is the worst item in the top-m.
+                other
+                    .est
+                    .total_cmp(&self.est)
+                    .then_with(|| self.key.cmp(&other.key))
+            }
+        }
+
+        let mut heap = std::collections::BinaryHeap::with_capacity(m.min(self.keys.len()));
+        for (&(kind, id), (&factor, o_words)) in self.keys.iter().zip(
+            self.o_bar_dot_o
+                .iter()
+                .zip(self.words.chunks_exact(self.words_per_row)),
+        ) {
             if !keep(if kind == 1 { "record" } else { "chunk" }, id) {
                 continue;
             }
-            let est = qq.estimate_ip(o_words, factor);
-            scored.push((i, est));
+            let entry = Entry {
+                key: (kind, id),
+                est: qq.estimate_ip(o_words, factor),
+            };
+            if heap.len() < m {
+                heap.push(entry);
+            } else if let Some(mut worst) = heap.peek_mut()
+                && entry < *worst
+            {
+                *worst = entry;
+            }
         }
 
-        let cmp = |a: &(usize, f32), b: &(usize, f32)| {
-            b.1.total_cmp(&a.1)
-                .then_with(|| self.keys[a.0].cmp(&self.keys[b.0]))
-        };
-        if scored.len() > m {
-            scored.select_nth_unstable_by(m, cmp);
-            scored.truncate(m);
-        }
-        scored.sort_by(cmp);
-        Ok(scored.into_iter().map(|(i, _)| self.keys[i]).collect())
+        Ok(heap.into_sorted_vec().into_iter().map(|e| e.key).collect())
     }
 }
 

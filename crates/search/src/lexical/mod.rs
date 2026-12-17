@@ -66,6 +66,15 @@ struct Open {
     reader: IndexReader,
     body: Field,
     url: Field,
+    meta_stamp: Option<(u64, std::time::SystemTime)>,
+}
+
+fn read_meta_stamp(dir: &Path) -> Option<(u64, std::time::SystemTime)> {
+    let meta = fs::symlink_metadata(dir.join(META)).ok()?;
+    if meta.file_type().is_symlink() {
+        return None;
+    }
+    Some((meta.len(), meta.modified().ok()?))
 }
 
 enum OpenMode {
@@ -637,6 +646,10 @@ fn index_chunks_and_commit(
     let mut writer: IndexWriter = index
         .writer(writer_heap(chunks.max(0) as u64))
         .context("lexical index is locked")?;
+    let mut policy = tantivy::merge_policy::LogMergePolicy::default();
+    policy.set_min_num_segments(4);
+    policy.set_min_layer_size(1_000);
+    writer.set_merge_policy(Box::new(policy));
     if let Err(err) = add_chunks(c, &mut writer, id, body, url, after, seq)
         .and_then(|()| commit_with_seq(&mut writer, seq))
     {
@@ -683,6 +696,21 @@ fn open_locked(c: &Connection, dir: PathBuf, cipher_salt: Option<String>) -> Res
     open_with_state(c, dir, cipher_salt, seq, OpenMode::Locked)
 }
 
+fn find_cached(
+    dir: &Path,
+    cipher_salt: &Option<String>,
+    db_id: Option<i64>,
+) -> Option<std::sync::Arc<Open>> {
+    OPEN.get()
+        .and_then(|cell| cell.lock().ok())
+        .and_then(|cache| {
+            cache
+                .iter()
+                .find(|o| o.dir == dir && &o.cipher_salt == cipher_salt && o.db_id == db_id)
+                .cloned()
+        })
+}
+
 fn open_with_state(
     c: &Connection,
     dir: PathBuf,
@@ -693,6 +721,23 @@ fn open_with_state(
     OPENED.with(|n| n.set(n.get() + 1));
     let (schema, id, body, url) = schema();
     if cipher_salt.is_some() {
+        if let Some(cached) = find_cached(&dir, &cipher_salt, None)
+            && seq > cached.built_seq
+        {
+            let index = cached.reader.searcher().index().clone();
+            index_chunks_and_commit(c, &index, id, body, url, cached.built_seq, seq)?;
+            cached.reader.reload()?;
+            return Ok(Some(Open {
+                dir,
+                built_seq: seq,
+                db_id: None,
+                cipher_salt,
+                reader: cached.reader.clone(),
+                body,
+                url,
+                meta_stamp: None,
+            }));
+        }
         let index = Index::create_in_ram(schema);
         index.tokenizers().register(ANALYZER, analyzer());
         index_chunks_and_commit(c, &index, id, body, url, 0, seq)?;
@@ -708,6 +753,7 @@ fn open_with_state(
             reader,
             body,
             url,
+            meta_stamp: None,
         }));
     }
 
@@ -747,6 +793,7 @@ fn open_with_state(
         }
     };
 
+    let mut reused_reader: Option<IndexReader> = None;
     let (index, built_seq) = match built {
         Some(meta_seq) => {
             let index = Index::open_in_dir(&dir).with_context(|| {
@@ -778,9 +825,13 @@ fn open_with_state(
                     if is_ready_only() {
                         return Ok(None);
                     }
-                    evict_cached(&dir, &cipher_salt);
                     index_chunks_and_commit(c, &index, id, body, url, committed_seq, seq)?;
                     write_built(&dir, seq, db_id)?;
+                    if let Some(cached) = find_cached(&dir, &cipher_salt, db_id)
+                        && cached.reader.reload().is_ok()
+                    {
+                        reused_reader = Some(cached.reader.clone());
+                    }
                     (index, seq)
                 } else {
                     if committed_seq > meta_seq && locked && !is_ready_only() {
@@ -803,10 +854,14 @@ fn open_with_state(
             (index, seq)
         }
     };
-    let reader = index
-        .reader_builder()
-        .reload_policy(tantivy::ReloadPolicy::Manual)
-        .try_into()?;
+    let reader = match reused_reader {
+        Some(r) => r,
+        None => index
+            .reader_builder()
+            .reload_policy(tantivy::ReloadPolicy::Manual)
+            .try_into()?,
+    };
+    let meta_stamp = read_meta_stamp(&dir);
     Ok(Some(Open {
         dir,
         built_seq: seq.max(built_seq),
@@ -815,6 +870,7 @@ fn open_with_state(
         reader,
         body,
         url,
+        meta_stamp,
     }))
 }
 /// Where a database's derived index stands, for listings (#425).
@@ -931,6 +987,7 @@ fn take_current_cached(
     // must not wait on filesystem reads. The caller checked the index directory and its ancestors.
     let current = cached.built_seq == seq
         && (cached.cipher_salt.is_some()
+            || (cached.meta_stamp.is_some() && read_meta_stamp(dir) == cached.meta_stamp)
             || matches!(
                 read_built_with(dir, leaf_no_link, db_id),
                 Ok(MetaState::Ready(built)) if built >= seq

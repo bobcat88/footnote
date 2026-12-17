@@ -96,11 +96,10 @@ pub(crate) fn public_chunk_filter(
 }
 
 pub fn is_memory_db(c: &Connection) -> Result<bool> {
-    Ok(c.query_row(
-        "SELECT EXISTS(SELECT 1 FROM sources WHERE path LIKE 'memory:%')",
-        [],
-        |r| r.get(0),
-    )?)
+    Ok(c.prepare_cached(
+        "SELECT EXISTS(SELECT 1 FROM sources WHERE path>='memory:' AND path<'memory;')",
+    )?
+    .query_row([], |r| r.get(0))?)
 }
 
 pub fn open(path: &Path, write: bool) -> Result<Connection> {
@@ -344,7 +343,9 @@ const BUSY: Duration = Duration::from_secs(5);
 /// Openers that lost the WAL race wait on that lock, and when the disk is busy the fsyncs outlast `BUSY`.
 const OPEN_BUSY: Duration = Duration::from_secs(30);
 
-/// Build `memory_scope_norm` once on files that predate it. The lookup keeps later opens from taking a write lock.
+const SOURCE_STATUS_INDEX: &str = "CREATE INDEX IF NOT EXISTS source_status ON sources(status)";
+
+/// Build `memory_scope_norm` and `source_status` once on files that predate them. The lookup keeps later opens from taking a write lock.
 fn ensure_memory_scope_index(c: &Connection) -> Result<()> {
     let present: bool = c
         .prepare_cached(
@@ -353,6 +354,14 @@ fn ensure_memory_scope_index(c: &Connection) -> Result<()> {
         .query_row([], |r| r.get(0))?;
     if !present {
         c.execute_batch(MEMORY_SCOPE_NORM_INDEX)?;
+    }
+    let status_present: bool = c
+        .prepare_cached(
+            "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='index' AND name='source_status')",
+        )?
+        .query_row([], |r| r.get(0))?;
+    if !status_present {
+        c.execute_batch(SOURCE_STATUS_INDEX)?;
     }
     Ok(())
 }
@@ -538,7 +547,7 @@ fn finish_open(mut c: Connection, write: bool) -> Result<Connection> {
             tx.execute_batch(crate::records::MIGRATION)?;
         }
         if version < 3 {
-            tx.execute_batch("CREATE INDEX source_hash ON sources(sha256,status); CREATE INDEX chunk_source ON chunks(source_id);")?;
+            tx.execute_batch("CREATE INDEX source_hash ON sources(sha256,status); CREATE INDEX source_status ON sources(status); CREATE INDEX chunk_source ON chunks(source_id);")?;
         }
         if version < 4 {
             tx.execute_batch(crate::semantic::MIGRATION)?;
@@ -931,30 +940,60 @@ pub(crate) fn in_placeholders(n: usize) -> String {
     std::iter::repeat_n("?", n).collect::<Vec<_>>().join(",")
 }
 
-/// Hydrates public, indexed chunk hits by id in batches of [`IN_BATCH_SIZE`]. Ids that are missing, private or not indexed
+/// Hydrates public, indexed chunk hits by id. Ids that are missing, private or not indexed
 /// are absent from the map; with `first_copy_only`, so are later copies of duplicate content (see [`FIRST_COPY_DEDUP`]).
 pub(crate) fn fetch_hits_by_ids(
     c: &Connection,
     ids: &[i64],
     first_copy_only: bool,
 ) -> Result<HashMap<i64, HitFields>> {
+    if ids.is_empty() {
+        return Ok(HashMap::new());
+    }
     let public = public_chunk_sql();
     let dedup = if first_copy_only {
         format!(" AND {FIRST_COPY_DEDUP}")
     } else {
         String::new()
     };
+    let sql = format!(
+        "{HIT} WHERE c.id IN (SELECT value FROM json_each(?1)) AND {public} AND s.status='indexed'{dedup}"
+    );
+    let keys_json = serde_json::to_string(ids)?;
+    let mut s = c.prepare_cached(&sql)?;
+    let mut rows = s.query([keys_json])?;
     let mut out = HashMap::with_capacity(ids.len());
-    for batch in ids.chunks(IN_BATCH_SIZE) {
-        let mut s = c.prepare(&format!(
-            "{HIT} WHERE c.id IN ({}) AND {public} AND s.status='indexed'{dedup}",
-            in_placeholders(batch.len())
-        ))?;
-        let mut rows = s.query(rusqlite::params_from_iter(batch))?;
-        while let Some(row) = rows.next()? {
-            let fields = HitFields::from_row(row)?;
-            out.insert(fields.id, fields);
-        }
+    while let Some(row) = rows.next()? {
+        let fields = HitFields::from_row(row)?;
+        out.insert(fields.id, fields);
+    }
+    Ok(out)
+}
+
+/// Returns `(id -> path)` for public, indexed chunks without transferring full chunk text.
+fn fetch_candidate_paths_by_ids(
+    c: &Connection,
+    ids: &[i64],
+    first_copy_only: bool,
+) -> Result<HashMap<i64, String>> {
+    if ids.is_empty() {
+        return Ok(HashMap::new());
+    }
+    let public = public_chunk_sql();
+    let dedup = if first_copy_only {
+        format!(" AND {FIRST_COPY_DEDUP}")
+    } else {
+        String::new()
+    };
+    let sql = format!(
+        "SELECT c.id,s.path FROM chunks c JOIN sources s ON s.id=c.source_id WHERE c.id IN (SELECT value FROM json_each(?1)) AND {public} AND s.status='indexed'{dedup}"
+    );
+    let keys_json = serde_json::to_string(ids)?;
+    let mut s = c.prepare_cached(&sql)?;
+    let mut rows = s.query([keys_json])?;
+    let mut out = HashMap::with_capacity(ids.len());
+    while let Some(row) = rows.next()? {
+        out.insert(row.get(0)?, row.get(1)?);
     }
     Ok(out)
 }
@@ -1101,7 +1140,7 @@ fn search_with_max(
     // Chunk ranking comes from the derived Tantivy index when there is one (BM25, stemming); FTS5 is used for in-memory DBs.
     // Fails closed if an existing derived Tantivy index is corrupt or unreadable (#354).
     let mut fresh = FreshnessCache::new();
-    let mut results = Vec::new();
+    let mut selected_ids = Vec::with_capacity(text_limit);
     let mut cap = PerSource::new(filters.per_source);
     // The Tantivy index is append-only, so deleted, superseded and duplicate chunks rank with live ones and SQL drops them.
     // Widen the window while hydration leaves too few hits and Tantivy filled the last one (#480); ids already
@@ -1117,20 +1156,20 @@ fn search_with_max(
         let ids: Vec<_> = ids.into_iter().filter(|(id, _)| seen.insert(*id)).collect();
         if !ids.is_empty() {
             let chunk_ids: Vec<i64> = ids.iter().map(|(id, _)| *id).collect();
-            let mut hydrated = fetch_hits_by_ids(c, &chunk_ids, true)?;
+            let paths = fetch_candidate_paths_by_ids(c, &chunk_ids, true)?;
             for (id, _) in ids {
-                if results.len() >= text_limit {
+                if selected_ids.len() >= text_limit {
                     break;
                 }
-                if let Some(hit) = hydrated.remove(&id)
-                    && cap.allow(&hit.path)
+                if let Some(path) = paths.get(&id)
+                    && cap.allow(path)
                 {
-                    results.push(cached_hit_fields(hit, false, &mut fresh)?);
+                    selected_ids.push(id);
                 }
             }
         }
         ranked = true;
-        if results.len() < text_limit && full {
+        if selected_ids.len() < text_limit && full {
             window = window.saturating_mul(4);
             continue;
         }
@@ -1138,6 +1177,13 @@ fn search_with_max(
     }
     // A later, wider query that finds no index keeps the hits already ranked instead of mixing in FTS5.
     if ranked {
+        let mut hydrated = fetch_hits_by_ids(c, &selected_ids, false)?;
+        let mut results = Vec::with_capacity(selected_ids.len());
+        for id in selected_ids {
+            if let Some(hit) = hydrated.remove(&id) {
+                results.push(cached_hit_fields(hit, false, &mut fresh)?);
+            }
+        }
         return Ok(
             json!({"mode":"lexical_bm25","results":lean(results),"records":records,"trust":TRUST}),
         );
@@ -1152,6 +1198,7 @@ fn search_with_max(
         .map(|(id, _)| id)
         .collect();
     let mut hydrated = fetch_hits_by_ids(c, &ids, true)?;
+    let mut results = Vec::new();
     for id in ids {
         if results.len() >= text_limit {
             break;

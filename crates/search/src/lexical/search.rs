@@ -7,8 +7,7 @@ use std::{
 use tantivy::{
     DocAddress, DocId, Score, SegmentOrdinal, SegmentReader, Term,
     collector::{
-        Collector, ComparableDoc, SegmentCollector, TopDocs, TopNComputer,
-        sort_key::NaturalComparator,
+        Collector, ComparableDoc, SegmentCollector, TopNComputer, sort_key::NaturalComparator,
     },
     columnar::ColumnValues,
     query::{BooleanQuery, Occur, Query, TermQuery},
@@ -176,6 +175,11 @@ impl SegmentCollector for IdFilteredSegmentCollector {
     }
 }
 
+thread_local! {
+    static QUERY_ANALYZER: std::cell::RefCell<tantivy::tokenizer::TextAnalyzer> =
+        std::cell::RefCell::new(analyzer());
+}
+
 pub(super) fn query_hits(
     open: &Open,
     query: &str,
@@ -186,12 +190,14 @@ pub(super) fn query_hits(
     if n == 0 {
         return Ok(vec![]);
     }
-    let mut analyzer = analyzer();
     let mut terms = BTreeSet::new();
-    let mut stream = analyzer.token_stream(query);
-    while stream.advance() {
-        terms.insert(stream.token().text.clone());
-    }
+    QUERY_ANALYZER.with(|cell| {
+        let mut analyzer = cell.borrow_mut();
+        let mut stream = analyzer.token_stream(query);
+        while stream.advance() {
+            terms.insert(stream.token().text.clone());
+        }
+    });
     if terms.is_empty() {
         return Ok(vec![]);
     }
@@ -217,40 +223,18 @@ pub(super) fn query_hits(
 
     let searcher = open.reader.searcher();
     let query = BooleanQuery::new(clauses);
-    // Validate the fast field before the collector so a missing column remains an error.
-    for segment in searcher.segment_readers() {
-        segment.fast_fields().u64("id")?;
-    }
 
     let only_filter = only.map(|ids| Arc::new(IdFilter::new(ids)));
     if only_filter.as_ref().is_some_and(|f| f.is_empty_bits()) {
+        for segment in searcher.segment_readers() {
+            segment.fast_fields().u64("id")?;
+        }
         return Ok(vec![]);
     }
     let except_filter = except
         .map(IdFilter::new)
         .filter(|f| !f.is_empty_bits())
         .map(Arc::new);
-
-    if only_filter.is_none() && except_filter.is_none() {
-        // Stable tie-break: equal scores rank by chunk id, independent of segment layout.
-        let top = TopDocs::with_limit(n).tweak_score(|segment: &SegmentReader| {
-            let ids = segment
-                .fast_fields()
-                .u64("id")
-                .map(|column| column.first_or_default_col(u64::MAX));
-            move |doc: DocId, score: Score| {
-                let id = ids.as_ref().map_or(u64::MAX, |column| column.get_val(doc));
-                (score, std::cmp::Reverse(id))
-            }
-        });
-        let hits = searcher.search(&query, &top)?;
-        return Ok(hits
-            .into_iter()
-            // A chunk without an id gets `u64::MAX`; it is skipped, as before.
-            .filter(|((_, std::cmp::Reverse(id)), _)| *id != u64::MAX)
-            .map(|((score, std::cmp::Reverse(id)), _)| (id as i64, score))
-            .collect());
-    }
 
     let collector = IdFilteredTopDocs {
         limit: n,
@@ -331,6 +315,7 @@ mod tests {
             reader,
             body,
             url,
+            meta_stamp: None,
         }
     }
 
@@ -521,6 +506,7 @@ mod tests {
             reader,
             body,
             url,
+            meta_stamp: None,
         };
         let empty = HashSet::new();
         let neg: HashSet<i64> = [-1, -2].into_iter().collect();

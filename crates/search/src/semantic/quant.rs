@@ -90,16 +90,16 @@ pub(super) fn dot_kernel() -> DotFn {
         #[cfg(target_arch = "x86_64")]
         {
             if std::arch::is_x86_feature_detected!("avxvnni") {
-                return dot_i8_vnni_checked;
+                return dot_i8_vnni_dispatch;
             }
             if std::arch::is_x86_feature_detected!("avx2") {
-                return dot_i8_avx2_checked;
+                return dot_i8_avx2_dispatch;
             }
         }
         #[cfg(target_arch = "aarch64")]
         {
             if std::arch::is_aarch64_feature_detected!("dotprod") {
-                return dot_i8_dotprod_checked;
+                return dot_i8_dotprod_dispatch;
             }
             return dot_i8_neon_checked;
         }
@@ -108,16 +108,62 @@ pub(super) fn dot_kernel() -> DotFn {
     })
 }
 
-/// Safe entry to `dot_i8_avx2`; only handed out by `dot_kernel` (or tests) after AVX2 was detected.
+pub(super) type DotQueryFn = fn(&[i8], &[i8], i32) -> i32;
+
+/// Returns a pre-resolved query-hoisted dot kernel when AVX-VNNI is active, so row loops can
+/// hoist `sum(qi)` out of `dot_i8_vnni` without per-row feature detection.
+pub(super) fn dot_query_vnni_kernel() -> Option<DotQueryFn> {
+    static KERNEL: std::sync::OnceLock<Option<DotQueryFn>> = std::sync::OnceLock::new();
+    *KERNEL.get_or_init(|| {
+        #[cfg(target_arch = "x86_64")]
+        if std::arch::is_x86_feature_detected!("avxvnni") {
+            return Some(dot_i8_vnni_with_sum_dispatch);
+        }
+        None
+    })
+}
+
+/// Sum of the 32-byte-aligned prefix of `b` used by `dot_i8_vnni_with_sum`.
+#[inline]
+pub(super) fn sum_i8_simd_prefix(b: &[i8]) -> i32 {
+    let simd_len = b.len() & !31;
+    b[..simd_len].iter().map(|&x| x as i32).sum()
+}
+
 #[cfg(target_arch = "x86_64")]
+fn dot_i8_avx2_dispatch(a: &[i8], b: &[i8]) -> i32 {
+    // SAFETY: only handed out by `dot_kernel` after `is_x86_feature_detected!("avx2")` succeeded.
+    unsafe { dot_i8_avx2(a, b) }
+}
+
+#[cfg(target_arch = "x86_64")]
+fn dot_i8_vnni_dispatch(a: &[i8], b: &[i8]) -> i32 {
+    // SAFETY: only handed out by `dot_kernel` after `is_x86_feature_detected!("avxvnni")` succeeded.
+    unsafe { dot_i8_vnni(a, b) }
+}
+
+#[cfg(target_arch = "x86_64")]
+fn dot_i8_vnni_with_sum_dispatch(a: &[i8], b: &[i8], sum_b_simd: i32) -> i32 {
+    // SAFETY: only handed out by `dot_query_vnni_kernel` after `is_x86_feature_detected!("avxvnni")` succeeded.
+    unsafe { dot_i8_vnni_with_sum(a, b, sum_b_simd) }
+}
+
+#[cfg(target_arch = "aarch64")]
+fn dot_i8_dotprod_dispatch(a: &[i8], b: &[i8]) -> i32 {
+    // SAFETY: only handed out by `dot_kernel` after `is_aarch64_feature_detected!("dotprod")` succeeded.
+    unsafe { dot_i8_dotprod(a, b) }
+}
+
+/// Safe entry to `dot_i8_avx2`; only used in tests after AVX2 was detected.
+#[cfg(all(test, target_arch = "x86_64"))]
 pub(super) fn dot_i8_avx2_checked(a: &[i8], b: &[i8]) -> i32 {
     assert!(std::arch::is_x86_feature_detected!("avx2"));
     // SAFETY: the assert above guarantees AVX2 is supported.
     unsafe { dot_i8_avx2(a, b) }
 }
 
-/// Safe entry to `dot_i8_vnni`; only handed out by `dot_kernel` (or tests) after AVX-VNNI was detected.
-#[cfg(target_arch = "x86_64")]
+/// Safe entry to `dot_i8_vnni`; only used in tests after AVX-VNNI was detected.
+#[cfg(all(test, target_arch = "x86_64"))]
 pub(super) fn dot_i8_vnni_checked(a: &[i8], b: &[i8]) -> i32 {
     assert!(std::arch::is_x86_feature_detected!("avxvnni"));
     // SAFETY: the assert above guarantees AVX-VNNI (and AVX2) is supported.
@@ -131,8 +177,8 @@ pub(super) fn dot_i8_neon_checked(a: &[i8], b: &[i8]) -> i32 {
     unsafe { dot_i8_neon(a, b) }
 }
 
-/// Safe entry to `dot_i8_dotprod`; only handed out by `dot_kernel` (or tests) after `dotprod` was detected.
-#[cfg(target_arch = "aarch64")]
+/// Safe entry to `dot_i8_dotprod`; only used in tests after `dotprod` was detected.
+#[cfg(all(test, target_arch = "aarch64"))]
 pub(super) fn dot_i8_dotprod_checked(a: &[i8], b: &[i8]) -> i32 {
     assert!(std::arch::is_aarch64_feature_detected!("dotprod"));
     // SAFETY: the assert above guarantees `dotprod` is supported.
@@ -269,6 +315,68 @@ pub(super) unsafe fn dot_i8_vnni(a: &[i8], b: &[i8]) -> i32 {
     let sum64 = _mm_add_epi32(sum128, _mm_unpackhi_epi64(sum128, sum128));
     let sum32 = _mm_add_epi32(sum64, _mm_shuffle_epi32::<0x01>(sum64));
     let mut total = _mm_cvtsi128_si32(sum32);
+
+    while i < len {
+        // SAFETY: `i < len <= a.len().min(b.len())`.
+        total += unsafe { (*a_ptr.add(i) as i32) * (*b_ptr.add(i) as i32) };
+        i += 1;
+    }
+    total
+}
+
+/// AVX-VNNI `i8 x i8 -> i32` dot product with `sum(b[..len & !31])` hoisted out of the row loop.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,avxvnni")]
+pub(super) unsafe fn dot_i8_vnni_with_sum(a: &[i8], b: &[i8], sum_b_simd: i32) -> i32 {
+    use std::arch::x86_64::{
+        __m256i, _mm_add_epi32, _mm_cvtsi128_si32, _mm_shuffle_epi32, _mm_unpackhi_epi64,
+        _mm256_add_epi32, _mm256_castsi256_si128, _mm256_dpbusd_avx_epi32,
+        _mm256_extracti128_si256, _mm256_loadu_si256, _mm256_set1_epi8, _mm256_setzero_si256,
+        _mm256_xor_si256,
+    };
+
+    let len = a.len().min(b.len());
+    let a_ptr = a.as_ptr();
+    let b_ptr = b.as_ptr();
+    let bias = _mm256_set1_epi8(i8::MIN);
+    let mut dot0 = _mm256_setzero_si256();
+    let mut dot1 = _mm256_setzero_si256();
+    let mut i = 0usize;
+
+    while i + 64 <= len {
+        // SAFETY: `i + 64 <= len <= a.len().min(b.len())` ensures 64 bytes are in-bounds for both `a` and `b`.
+        let (va0, vb0, va1, vb1) = unsafe {
+            (
+                _mm256_loadu_si256(a_ptr.add(i) as *const __m256i),
+                _mm256_loadu_si256(b_ptr.add(i) as *const __m256i),
+                _mm256_loadu_si256(a_ptr.add(i + 32) as *const __m256i),
+                _mm256_loadu_si256(b_ptr.add(i + 32) as *const __m256i),
+            )
+        };
+        dot0 = _mm256_dpbusd_avx_epi32(dot0, _mm256_xor_si256(va0, bias), vb0);
+        dot1 = _mm256_dpbusd_avx_epi32(dot1, _mm256_xor_si256(va1, bias), vb1);
+        i += 64;
+    }
+    while i + 32 <= len {
+        // SAFETY: `i + 32 <= len <= a.len().min(b.len())` ensures 32 bytes are in-bounds for both `a` and `b`.
+        let (va, vb) = unsafe {
+            (
+                _mm256_loadu_si256(a_ptr.add(i) as *const __m256i),
+                _mm256_loadu_si256(b_ptr.add(i) as *const __m256i),
+            )
+        };
+        dot0 = _mm256_dpbusd_avx_epi32(dot0, _mm256_xor_si256(va, bias), vb);
+        i += 32;
+    }
+
+    let dot = _mm256_add_epi32(dot0, dot1);
+    let sum128 = _mm_add_epi32(
+        _mm256_castsi256_si128(dot),
+        _mm256_extracti128_si256::<1>(dot),
+    );
+    let sum64 = _mm_add_epi32(sum128, _mm_unpackhi_epi64(sum128, sum128));
+    let sum32 = _mm_add_epi32(sum64, _mm_shuffle_epi32::<0x01>(sum64));
+    let mut total = _mm_cvtsi128_si32(sum32).wrapping_sub(sum_b_simd.wrapping_shl(7));
 
     while i < len {
         // SAFETY: `i < len <= a.len().min(b.len())`.
