@@ -658,6 +658,27 @@ pub(super) fn code_sync_after_tool_with_settings(
 }
 
 #[cfg(feature = "code")]
+pub(super) fn path_within_root(path: &Path, root: &Path) -> bool {
+    let norm = |p: &Path| {
+        let p = std::fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf());
+        let s = p.to_string_lossy().replace('\\', "/");
+        let s = s.strip_prefix("//?/").unwrap_or(&s);
+        let s = s.trim_end_matches('/');
+        if cfg!(windows) {
+            s.to_ascii_lowercase()
+        } else {
+            s.to_string()
+        }
+    };
+    let p = norm(path);
+    let r = norm(root);
+    if r.is_empty() {
+        return false;
+    }
+    p == r || p.strip_prefix(&r).is_some_and(|rest| rest.starts_with('/'))
+}
+
+#[cfg(feature = "code")]
 pub(super) fn code_sync_after_tool_with(
     state: &Path,
     e: &Event,
@@ -685,7 +706,8 @@ pub(super) fn code_sync_after_tool_with(
             if !footnote_code::sync::is_tracked_path(raw) {
                 return CodeSyncOutcome::NotApplicable;
             }
-            let p = Path::new(raw.trim());
+            let mapped = footnote_core::path_map::map_host_path(raw.trim());
+            let p = Path::new(&mapped);
             (
                 Some(if p.is_absolute() {
                     p.to_path_buf()
@@ -716,7 +738,7 @@ pub(super) fn code_sync_after_tool_with(
     }
     roots.push(PathBuf::from(&e.cwd));
     for root in roots {
-        if edited.as_ref().is_some_and(|p| !p.starts_with(&root)) {
+        if edited.as_ref().is_some_and(|p| !path_within_root(p, &root)) {
             continue;
         }
         let Ok(db) = crate::app::code_db_in(state, &root) else {

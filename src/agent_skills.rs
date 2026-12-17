@@ -467,7 +467,11 @@ fn lint(files: &Path) -> Result<()> {
     );
     for e in walkdir::WalkDir::new(files) {
         let e = e?;
-        if !e.file_type().is_file() || e.path().extension().is_none_or(|x| x != "md") {
+        if !e.file_type().is_file()
+            || e.path()
+                .extension()
+                .is_none_or(|x| !x.eq_ignore_ascii_case("md"))
+        {
             continue;
         }
         let text = fs::read_to_string(e.path())?;
@@ -517,6 +521,42 @@ fn normalize(p: &Path) -> PathBuf {
     out
 }
 
+fn stage_and_validate(
+    name: &str,
+    from: Option<&Path>,
+    changes: &Map<String, Value>,
+    origin: Origin,
+    files: &Path,
+) -> Result<()> {
+    match from {
+        Some(from) => copy_skill(from, files)?,
+        None => fs::create_dir_all(files)?,
+    }
+    for (rel, content) in changes {
+        let path = files.join(inside(rel)?);
+        match content {
+            Value::String(text) => {
+                if let Some(parent) = path.parent() {
+                    fs::create_dir_all(parent)?;
+                }
+                fs::write(&path, text)?;
+            }
+            Value::Null if path.is_file() => fs::remove_file(&path)?,
+            Value::Null => {}
+            _ => bail!("{rel}: new content is a string, or null to delete the file"),
+        }
+    }
+    let md = fs::read_to_string(files.join("SKILL.md")).context("a skill needs a SKILL.md")?;
+    let (found, _) = crate::skills::front_matter(&md)
+        .context("SKILL.md needs front matter with a name and a description")?;
+    ensure!(found == name, "SKILL.md names `{found}`, not `{name}`");
+    fits(files)?; // the caps apply to the result too
+    if origin == Origin::Agent {
+        lint(files)?;
+    }
+    Ok(())
+}
+
 /// Records a new revision: the files of `from` (when given) with `changes` applied on top, checked, then made live unless
 /// it waits for review.
 #[allow(clippy::too_many_arguments)]
@@ -536,36 +576,7 @@ fn commit(
     let n = next_revision(&hist);
     let rev = hist.join(n.to_string());
     let files = rev.join("files");
-    let made = (|| -> Result<()> {
-        match from {
-            Some(from) => copy_skill(from, &files)?,
-            None => fs::create_dir_all(&files)?,
-        }
-        for (rel, content) in changes {
-            let path = files.join(inside(rel)?);
-            match content {
-                Value::String(text) => {
-                    if let Some(parent) = path.parent() {
-                        fs::create_dir_all(parent)?;
-                    }
-                    fs::write(&path, text)?;
-                }
-                Value::Null if path.is_file() => fs::remove_file(&path)?,
-                Value::Null => {}
-                _ => bail!("{rel}: new content is a string, or null to delete the file"),
-            }
-        }
-        let md = fs::read_to_string(files.join("SKILL.md")).context("a skill needs a SKILL.md")?;
-        let (found, _) = crate::skills::front_matter(&md)
-            .context("SKILL.md needs front matter with a name and a description")?;
-        ensure!(found == name, "SKILL.md names `{found}`, not `{name}`");
-        fits(&files)?; // the caps apply to the result too
-        if origin == Origin::Agent {
-            lint(&files)?;
-        }
-        Ok(())
-    })();
-    if let Err(e) = made {
+    if let Err(e) = stage_and_validate(name, from, changes, origin, &files) {
         let _ = fs::remove_dir_all(&rev);
         return Err(e);
     }
@@ -804,30 +815,12 @@ pub fn change_with_provenance(
         "a change to `{name}` is already waiting for the user's review; tell the user that `footnote skills approve {name}` or `reject` settles it"
     );
     let target = live(state, scope, &stem);
-    let from = if meta["dropped"] == false && target.is_dir() {
-        Some(target.clone())
+    let (from, curated_base) = if meta["dropped"] == false && target.is_dir() {
+        (Some(target.clone()), None)
     } else if let Some((theme, folder)) = curated(state, name) {
-        let n = commit(
-            state,
-            name,
-            scope,
-            Some(&folder),
-            &Map::new(),
-            &format!("copied from the curated skill (theme {theme})"),
-            Origin::User,
-            true,
-            &Provenance::default(),
-        )?;
-        meta["base"] = json!(format!(
-            "{name}@{}",
-            sha256(&folder.join("SKILL.md")).unwrap_or_default()
-        ));
-        meta["base_path"] = json!(folder);
-        meta["revision"] = json!(n);
-        meta["dropped"] = json!(false);
-        Some(target.clone())
+        (Some(folder.clone()), Some((theme, folder)))
     } else {
-        None
+        (None, None)
     };
     // Hold an agent change when it touches non-Markdown scripts, rewrites more than `rewrite_limit` (#470),
     // or comes from a session that read untrusted external content (#58).
@@ -864,22 +857,66 @@ pub fn change_with_provenance(
         None
     };
     let goes_live = review_reason.is_none();
+    let mut seeded_rev: Option<u64> = None;
+    let commit_from = if let Some((theme, folder)) = curated_base {
+        // Validate the proposed change before seeding rev-1 from the curated skill so a validation error
+        // never leaks an orphan baseline revision or live directory.
+        let stage = tempfile::tempdir()?;
+        stage_and_validate(
+            name,
+            Some(&folder),
+            changes,
+            origin,
+            &stage.path().join("files"),
+        )?;
+        let base_n = commit(
+            state,
+            name,
+            scope,
+            Some(&folder),
+            &Map::new(),
+            &format!("copied from the curated skill (theme {theme})"),
+            Origin::User,
+            true,
+            &Provenance::default(),
+        )?;
+        seeded_rev = Some(base_n);
+        meta["base"] = json!(format!(
+            "{name}@{}",
+            sha256(&folder.join("SKILL.md")).unwrap_or_default()
+        ));
+        meta["base_path"] = json!(folder);
+        meta["revision"] = json!(base_n);
+        meta["dropped"] = json!(false);
+        Some(target.clone())
+    } else {
+        from
+    };
     let live_before = if meta["dropped"] == false {
         meta["revision"].clone()
     } else {
         Value::Null
     };
-    let n = commit(
+    let n = match commit(
         state,
         name,
         scope,
-        from.as_deref(),
+        commit_from.as_deref(),
         changes,
         reason,
         origin,
         goes_live,
         provenance,
-    )?;
+    ) {
+        Ok(n) => n,
+        Err(e) => {
+            if let Some(base_rev) = seeded_rev {
+                let _ = fs::remove_dir_all(history(state, scope, &stem).join(base_rev.to_string()));
+                let _ = fs::remove_dir_all(&target);
+            }
+            return Err(e);
+        }
+    };
     if goes_live {
         meta["revision"] = json!(n);
         meta["dropped"] = json!(false);
@@ -2838,5 +2875,62 @@ mod tests {
         )
         .unwrap_err();
         assert!(!history(state, "blocked", "commit-fail").join("1").exists());
+    }
+
+    #[test]
+    fn lint_checks_uppercase_md_extensions() {
+        let dir = tempfile::tempdir().unwrap();
+        let files = dir.path();
+        fs::write(files.join("SKILL.md"), skill_md("upper-md", "body")).unwrap();
+        fs::write(
+            files.join("NOTES.MD"),
+            "See [missing](references/nope.md).\n",
+        )
+        .unwrap();
+        let err = lint(files).unwrap_err();
+        assert!(
+            err.to_string().contains("NOTES.MD"),
+            "expected uppercase .MD broken link to fail lint: {err:#}"
+        );
+    }
+
+    #[test]
+    fn curated_skill_validation_error_does_not_leak_orphan_rev_one() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = dir.path();
+        let curated_root = state.join("curated-src");
+        let curated_skill = curated_root.join("demo-curated");
+        fs::create_dir_all(&curated_skill).unwrap();
+        fs::write(
+            curated_skill.join("SKILL.md"),
+            skill_md("demo-curated", "original curated body"),
+        )
+        .unwrap();
+        crate::skills::index(state, "general", &[curated_root]).unwrap();
+
+        let bad_md = format!(
+            "{}\nSee [broken](missing.md).\n",
+            skill_md("demo-curated", "updated body")
+        );
+        let err = change_with_provenance(
+            state,
+            "demo-curated",
+            "global",
+            &changes(&[("SKILL.md", &bad_md)]),
+            "try broken link",
+            Origin::Agent,
+            &Provenance::default(),
+        )
+        .unwrap_err();
+        assert!(err.to_string().contains("missing.md"), "{err:#}");
+        let stem = crate::skills::file_stem("demo-curated");
+        assert!(
+            !history(state, "global", &stem).join("1").exists(),
+            "validation error must not leave orphan rev-1"
+        );
+        assert!(
+            !live(state, "global", &stem).exists(),
+            "validation error must not create live folder"
+        );
     }
 }

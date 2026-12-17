@@ -1,5 +1,25 @@
 use super::*;
 
+/// Whether Lean's `PreToolUse` hook is enabled in `usage` product settings (default: `true`).
+#[cfg(any(feature = "memory", test))]
+#[must_use]
+pub fn lean_enabled_in(state: &Path) -> bool {
+    footnote_core::config::product_settings(state, "usage")
+        .ok()
+        .and_then(|v| v["lean_enabled"].as_bool())
+        .unwrap_or(true)
+}
+
+/// Like [`pre_tool_use_hook`], but respects `usage.lean_enabled` in `state`.
+#[cfg(any(feature = "memory", test))]
+#[must_use]
+pub fn pre_tool_use_hook_in(state: &Path, event: &Value) -> Option<Value> {
+    if !lean_enabled_in(state) {
+        return None;
+    }
+    pre_tool_use_hook(event)
+}
+
 /// Handle a PreToolUse hook event from Claude Code, Codex or Antigravity:
 /// rewrite eligible shell commands to `footnote run -- <cmd>` using each CLI's native wire format.
 /// Returns `None` when the event is not a rewritable shell call (passthrough untouched).
@@ -473,6 +493,21 @@ pub(super) fn reread_cache_file(state: &Path, conv_id: &str) -> PathBuf {
         .join(format!("{}.json", &conv_hash[..16]))
 }
 
+pub(super) fn lock_reread_cache(dir: &Path, path: &Path) -> Option<fs::File> {
+    crate::state::ensure_private_dir(dir).ok()?;
+    let lock_path = path.with_extension("lock");
+    footnote_core::no_links(&lock_path).ok()?;
+    let file = fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(&lock_path)
+        .ok()?;
+    file.lock().ok()?;
+    Some(file)
+}
+
 pub(super) fn load_reread_cache(path: &Path) -> AgyReadCache {
     fs::read_to_string(path)
         .ok()
@@ -493,22 +528,11 @@ pub(super) fn save_reread_cache(dir: &Path, path: &Path, cache: &mut AgyReadCach
             cache.entries.remove(&key);
         }
     }
-    if crate::state::ensure_private_dir(dir).is_err() {
-        return;
-    }
     let Ok(body) = serde_json::to_string(cache) else {
         return;
     };
-    let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
-        return;
-    };
-    let tmp = dir.join(format!("{name}.{}.tmp", std::process::id()));
-    if fs::write(&tmp, body).is_ok() {
-        if fs::rename(&tmp, path).is_err() {
-            let _ = fs::remove_file(&tmp);
-        } else {
-            prune_reread_cache_dir(dir);
-        }
+    if crate::atomic::write_bytes_atomic(path, body.as_bytes()).is_ok() {
+        prune_reread_cache_dir(dir);
     }
 }
 
@@ -648,6 +672,7 @@ pub(super) fn agy_reread_check_and_record_in(
     let path_key = canonical_path_hash(&file)?;
     let cache_path = reread_cache_file(state, conv_id);
     let cache_dir = cache_path.parent()?;
+    let _lock = lock_reread_cache(cache_dir, &cache_path)?;
     let mut cache = load_reread_cache(&cache_path);
     let current_step = event["stepIdx"]
         .as_u64()
@@ -765,12 +790,15 @@ pub(super) fn agy_reread_invalidate(event: &Value, input: &serde_json::Map<Strin
         return;
     };
     let cache_path = reread_cache_file(&state, conv_id);
-    if !cache_path.exists() {
-        return;
-    }
     let Some(cache_dir) = cache_path.parent() else {
         return;
     };
+    let Some(_lock) = lock_reread_cache(cache_dir, &cache_path) else {
+        return;
+    };
+    if !cache_path.exists() {
+        return;
+    }
     let mut cache = load_reread_cache(&cache_path);
     let removed = cache.entries.remove(&path_key).is_some();
     if let Some(step) = event["stepIdx"].as_u64() {
@@ -793,12 +821,15 @@ pub(super) fn agy_reread_note_step(event: &Value) {
         return;
     };
     let cache_path = reread_cache_file(&state, conv_id);
-    if !cache_path.exists() {
-        return;
-    }
     let Some(cache_dir) = cache_path.parent() else {
         return;
     };
+    let Some(_lock) = lock_reread_cache(cache_dir, &cache_path) else {
+        return;
+    };
+    if !cache_path.exists() {
+        return;
+    }
     let mut cache = load_reread_cache(&cache_path);
     cache.last_step = cache.last_step.saturating_add(1);
     save_reread_cache(cache_dir, &cache_path, &mut cache);
@@ -998,8 +1029,20 @@ pub(super) fn outline_instead(event: &Value, agent: &str) -> Option<String> {
     ))
 }
 
+pub(super) fn looks_like_agy_raw(raw: &str) -> bool {
+    if let Ok(event) = serde_json::from_str::<Value>(raw)
+        && event.is_object()
+    {
+        return hook_agent_tool(&event).0 == "antigravity";
+    }
+    raw.contains("\"toolCall\"")
+        || raw.contains("\"conversationId\"")
+        || raw.contains("\"hookEventName\"")
+}
+
 /// Standalone `footnote hook lean` entrypoint: fast, SQLite-free PreToolUse command rewriter.
-/// Never fails closed against the user's shell; any parse or I/O error passes through silently.
+/// Never fails closed against the user's shell; any parse or I/O error passes through silently
+/// (or emits `{"decision":"allow"}` for Antigravity, which treats empty stdout as denial).
 pub fn run_lean_hook() {
     const MAX_HOOK_EVENT: u64 = 2 * 1024 * 1024;
     let state = crate::state::state_dir().ok();
@@ -1027,16 +1070,25 @@ pub fn run_lean_hook() {
         .is_err()
     {
         log("unknown", "", None, &HookDecision::Error("read-error"));
+        if looks_like_agy_raw(&raw) {
+            println!("{{\"decision\":\"allow\"}}");
+        }
         return;
     }
     if raw.len() as u64 > MAX_HOOK_EVENT {
         log("unknown", "", None, &HookDecision::Error("too-large"));
+        if looks_like_agy_raw(&raw) {
+            println!("{{\"decision\":\"allow\"}}");
+        }
         return;
     }
     let event = match serde_json::from_str::<Value>(&raw) {
         Ok(event) if event.is_object() => event,
         _ => {
             log("unknown", "", None, &HookDecision::Error("invalid-event"));
+            if looks_like_agy_raw(&raw) {
+                println!("{{\"decision\":\"allow\"}}");
+            }
             return;
         }
     };

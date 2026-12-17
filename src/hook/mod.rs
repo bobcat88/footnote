@@ -1046,7 +1046,9 @@ fn handle_session_start(cx: EventCtx<'_>) -> Result<Option<Value>> {
     if !matches!(project, "" | "global" | "personal") {
         let _ = crate::projects::seen(state, project, &main_root, agent_of(e));
     }
-    embed_in_background(s, db)?;
+    if let Err(err) = embed_in_background(s, db).context("embed spawn") {
+        log_hook_error(state, &err);
+    }
     // Best effort: a cleaning that cannot start must not cost the agent its memory pack.
     let _ = crate::clean::start_if_due(state, s.clean_days);
     st.handoff_asked = false; // after a compaction the context is small again
@@ -1945,7 +1947,9 @@ fn handle_stop(cx: EventCtx<'_>) -> Result<Option<Value>> {
     if e.stop_active || st.embed {
         st.embed = false;
         st.turn_prompt_hash = None;
-        embed_in_background(s, db)?;
+        if let Err(err) = embed_in_background(s, db).context("embed spawn") {
+            log_hook_error(state, &err);
+        }
     } else if agy_non_normal || disposable_subagent {
         st.turn_prompt_hash = None;
     } else if let Some(tokens) = size_handoff {
@@ -2077,11 +2081,34 @@ fn run_hook_embed(s: &Settings, state: &Path) -> Result<()> {
     Ok(())
 }
 
+fn looks_like_agy_pre_tool_use(raw: &str) -> bool {
+    if let Ok(event) = serde_json::from_str::<Value>(raw)
+        && event.is_object()
+    {
+        let norm = Event::normalize(&event);
+        return norm.agy && norm.name == "PreToolUse";
+    }
+    let has_agy = raw.contains("\"conversationId\"")
+        || raw.contains("\"toolCall\"")
+        || raw.contains("\"workspacePaths\"")
+        || raw.contains("\"continuationActive\"")
+        || raw.contains("\"lastUserInput\"")
+        || raw.contains("\"terminationReason\"");
+    has_agy
+        && (raw.contains("\"PreToolUse\"")
+            || (raw.contains("\"toolCall\"") && !raw.contains("\"toolResponse\"")))
+}
+
+fn log_hook_error(state: &Path, err: &anyhow::Error) {
+    // Keep only the outer stage, never the error chain: SQLite/parser errors can quote user text or paths.
+    let dir = state.join("memory-hook");
+    if crate::state::ensure_private_dir(&dir).is_ok() {
+        let _ = crate::state::append_line(&dir.join("hook.log"), &log_line(err));
+    }
+}
+
 fn format_hook_stdout(norm: &Event, enabled: bool, out: Option<Value>) -> Option<String> {
     if norm.agy && norm.name == "PreToolUse" {
-        if !enabled {
-            return Some(json!({"decision": "allow"}).to_string());
-        }
         let val = match out {
             Some(mut v) => {
                 if let Some(obj) = v.as_object_mut() {
@@ -2102,52 +2129,82 @@ fn format_hook_stdout(norm: &Event, enabled: bool, out: Option<Value>) -> Option
     }
 }
 
-fn run_inner(state: &Path, embed: bool) -> Result<()> {
+fn run_embed(state: &Path) -> Result<()> {
     let s = Settings::load(state).context("settings")?;
-    if embed {
-        if !s.enabled {
-            return Ok(());
-        }
-        return timed("hook.embed", SpanStart::Emit, || run_hook_embed(&s, state))
-            .context("embedding");
+    if !s.enabled {
+        return Ok(());
     }
-    let mut input = String::new();
-    std::io::stdin()
-        .take(MAX_EVENT + 1)
-        .read_to_string(&mut input)
-        .context("event read")?;
+    timed("hook.embed", SpanStart::Emit, || run_hook_embed(&s, state)).context("embedding")
+}
+
+fn run_event_input(state: &Path, input: &str) -> Result<Option<String>> {
+    let s = Settings::load(state).context("settings")?;
     ensure!(input.len() as u64 <= MAX_EVENT, "event too large");
     let event = if input.is_empty() {
         json!({})
     } else {
-        serde_json::from_str(&input).context("event JSON")?
+        serde_json::from_str(input).context("event JSON")?
     };
     ensure!(event.is_object(), "event must be an object");
     let norm = Event::normalize(&event);
     let out = if s.enabled {
         handle_event(state, &s, &norm, &event).context("event handling")?
+    } else if norm.agy && norm.name == "PreToolUse" {
+        crate::run::pre_tool_use_hook_in(state, &event)
     } else {
         None
     };
-    if let Some(line) = format_hook_stdout(&norm, s.enabled, out) {
-        println!("{line}");
-    }
-    Ok(())
+    Ok(format_hook_stdout(&norm, s.enabled, out))
 }
 
 pub fn run(embed: bool) {
+    if embed {
+        // Set by `footnote memory-clean` on the agent it runs, so that session neither recalls nor saves memories.
+        if std::env::var_os("FOOTNOTE_HOOK_OFF").is_some() {
+            return;
+        }
+        let Ok(state) = crate::state::state_dir() else {
+            return;
+        };
+        if let Err(e) = run_embed(&state) {
+            log_hook_error(&state, &e);
+        }
+        return;
+    }
+
+    let mut input = String::new();
+    let read_res = std::io::stdin()
+        .take(MAX_EVENT + 1)
+        .read_to_string(&mut input);
+
     // Set by `footnote memory-clean` on the agent it runs, so that session neither recalls nor saves memories.
     if std::env::var_os("FOOTNOTE_HOOK_OFF").is_some() {
+        if looks_like_agy_pre_tool_use(&input) {
+            println!("{{\"decision\":\"allow\"}}");
+        }
         return;
     }
     let Ok(state) = crate::state::state_dir() else {
+        if looks_like_agy_pre_tool_use(&input) {
+            println!("{{\"decision\":\"allow\"}}");
+        }
         return;
     };
-    if let Err(e) = run_inner(&state, embed) {
-        // Keep only the outer stage, never the error chain: SQLite/parser errors can quote user text or paths.
-        let dir = state.join("memory-hook");
-        if crate::state::ensure_private_dir(&dir).is_ok() {
-            let _ = crate::state::append_line(&dir.join("hook.log"), &log_line(&e));
+    if let Err(e) = read_res.context("event read") {
+        log_hook_error(&state, &e);
+        if looks_like_agy_pre_tool_use(&input) {
+            println!("{{\"decision\":\"allow\"}}");
+        }
+        return;
+    }
+    match run_event_input(&state, &input) {
+        Ok(Some(line)) => println!("{line}"),
+        Ok(None) => {}
+        Err(e) => {
+            log_hook_error(&state, &e);
+            if looks_like_agy_pre_tool_use(&input) {
+                println!("{{\"decision\":\"allow\"}}");
+            }
         }
     }
 }

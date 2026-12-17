@@ -491,12 +491,22 @@ fn claude_status(part: &Value, result: &Value) -> Option<bool> {
     if part["is_error"] != true {
         return (result["interrupted"] == false && result["stdout"].is_string()).then_some(true);
     }
-    let text = part["content"].as_str()?;
-    let code = text
-        .trim_start()
-        .strip_prefix("Exit code ")?
-        .split_whitespace()
-        .next()?;
+    fn exit_code(text: &str) -> Option<&str> {
+        text.trim_start()
+            .strip_prefix("Exit code ")?
+            .split_whitespace()
+            .next()
+    }
+    let code = part["content"].as_str().and_then(exit_code).or_else(|| {
+        part["content"].as_array()?.iter().find_map(|block| {
+            block["type"]
+                .as_str()
+                .is_none_or(|t| t == "text")
+                .then(|| block["text"].as_str())
+                .flatten()
+                .and_then(exit_code)
+        })
+    })?;
     matches!(code, "1" | "101").then_some(false)
 }
 
@@ -571,5 +581,30 @@ mod tests {
         let miss = scan_of(codex_command(elsewhere.to_str().unwrap(), at));
         assert!(!miss.commit);
         assert_eq!(miss.steps, 1);
+    }
+
+    #[test]
+    fn claude_status_parses_block_array_tool_result_content() {
+        let ok_result = json!({"interrupted": false, "stdout": ""});
+        let block_101 = json!({
+            "is_error": true,
+            "content": [
+                {"type": "image", "source": {}},
+                {"type": "text", "text": "  Exit code 101\ntest failed"}
+            ]
+        });
+        assert_eq!(claude_status(&block_101, &ok_result), Some(false));
+
+        let block_1 = json!({
+            "is_error": true,
+            "content": [{"type": "text", "text": "Exit code 1\nassertion failed"}]
+        });
+        assert_eq!(claude_status(&block_1, &ok_result), Some(false));
+
+        let block_2 = json!({
+            "is_error": true,
+            "content": [{"type": "text", "text": "Exit code 2\nusage error"}]
+        });
+        assert_eq!(claude_status(&block_2, &ok_result), None);
     }
 }

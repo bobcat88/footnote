@@ -1597,3 +1597,75 @@ fn agy_reread_deduplicates_slices_and_invalidates_on_change() {
             .is_none()
     );
 }
+
+#[test]
+fn concurrent_reread_cache_updates_do_not_lose_entries() {
+    let dir = tempfile::tempdir().unwrap();
+    let state_dir = dir.path().join("state");
+    fs::create_dir_all(&state_dir).unwrap();
+    let files: Vec<PathBuf> = (0..6)
+        .map(|i| {
+            let p = dir.path().join(format!("file_{i}.txt"));
+            fs::write(&p, format!("content {i}\nline2\n")).unwrap();
+            p
+        })
+        .collect();
+
+    let barrier = std::sync::Barrier::new(files.len());
+    std::thread::scope(|scope| {
+        for (i, file) in files.iter().enumerate() {
+            let (barrier, state_dir) = (&barrier, &state_dir);
+            scope.spawn(move || {
+                let ev = json!({
+                    "hookEventName": "PreToolUse",
+                    "conversationId": "conv-concurrent",
+                    "stepIdx": (i as u64) + 1,
+                    "toolCall": {
+                        "name": "read_file",
+                        "args": {
+                            "Path": file.to_string_lossy()
+                        }
+                    }
+                });
+                barrier.wait();
+                assert!(
+                    agy_reread_check_and_record_in(&ev, tool_input_object(&ev).unwrap(), state_dir)
+                        .is_none()
+                );
+            });
+        }
+    });
+
+    let cache_path = reread_cache_file(&state_dir, "conv-concurrent");
+    let raw: Value = serde_json::from_str(&fs::read_to_string(&cache_path).unwrap()).unwrap();
+    let entries = raw["entries"].as_object().unwrap();
+    assert_eq!(
+        entries.len(),
+        files.len(),
+        "concurrent lean-read-cache RMW lost entries: {:?}",
+        entries.keys().collect::<Vec<_>>()
+    );
+}
+
+#[test]
+fn pre_tool_use_hook_in_respects_usage_lean_enabled() {
+    let dir = tempfile::tempdir().unwrap();
+    let state = dir.path();
+    let ev = json!({
+        "hookEventName": "PreToolUse",
+        "conversationId": "conv-lean-flag",
+        "toolCall": {
+            "name": "run_command",
+            "args": {"CommandLine": "cargo test"}
+        }
+    });
+    assert!(
+        pre_tool_use_hook_in(state, &ev).is_some(),
+        "default usage.lean_enabled should rewrite"
+    );
+    fs::write(state.join("usage.json"), r#"{"lean_enabled": false}"#).unwrap();
+    assert!(
+        pre_tool_use_hook_in(state, &ev).is_none(),
+        "usage.lean_enabled = false must suppress PreToolUse Lean rewrite"
+    );
+}

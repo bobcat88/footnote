@@ -2178,3 +2178,159 @@ fn t3_subagent_env_detection_uses_binding_pack_preserves_handoff_and_skips_stop_
         "coordinator must still receive the handoff: {coord_ctx}"
     );
 }
+
+#[test]
+fn session_saves_preserve_concurrent_fields_and_do_not_resurrect_pre_reset_flags() {
+    let t = tempfile::tempdir().unwrap();
+    let dir = t.path().join("memory-hook");
+    fs::create_dir_all(&dir).unwrap();
+    let path = session_path(&dir, "s-epoch-race");
+    let db = t.path().join("memory.db");
+
+    // 1. Concurrent writer updates impact_shown, guardrail_shown, skills_shown, turns, steps on disk.
+    let mut disk_st = Session {
+        turns: 4,
+        steps: 9,
+        impact_shown: vec!["imp-disk".into()],
+        guardrail_shown: vec![42],
+        skills_shown: vec!["skill-disk".into()],
+        reset_epoch: 1,
+        turn_epoch: 2,
+        ..Session::default()
+    };
+    save_session_preserving_delivery(&dir, &path, &mut disk_st).unwrap();
+
+    // Another hook loaded an earlier snapshot in the same epoch and saves via save_session_preserving_delivery.
+    let mut concurrent_st = Session {
+        turns: 2,
+        steps: 3,
+        impact_shown: vec!["imp-local".into()],
+        guardrail_shown: vec![7],
+        skills_shown: vec!["skill-local".into()],
+        reset_epoch: 1,
+        turn_epoch: 1,
+        ..Session::default()
+    };
+    save_session_preserving_delivery(&dir, &path, &mut concurrent_st).unwrap();
+    let after_preserve = load_session(&path);
+    assert_eq!(after_preserve.turns, 4);
+    assert_eq!(after_preserve.steps, 9);
+    assert!(
+        after_preserve
+            .impact_shown
+            .contains(&"imp-disk".to_string())
+    );
+    assert!(
+        after_preserve
+            .impact_shown
+            .contains(&"imp-local".to_string())
+    );
+    assert!(after_preserve.guardrail_shown.contains(&42));
+    assert!(after_preserve.guardrail_shown.contains(&7));
+    assert!(
+        after_preserve
+            .skills_shown
+            .contains(&"skill-disk".to_string())
+    );
+    assert!(
+        after_preserve
+            .skills_shown
+            .contains(&"skill-local".to_string())
+    );
+
+    // 2. commit_and_save (empty bindings) in same epoch must also preserve concurrent fields.
+    let mut commit_st = Session {
+        turns: 3,
+        steps: 5,
+        impact_shown: vec!["imp-commit".into()],
+        guardrail_shown: vec![99],
+        skills_shown: vec!["skill-commit".into()],
+        reset_epoch: 1,
+        turn_epoch: 2,
+        ..Session::default()
+    };
+    let e = Event::normalize(&json!({
+        "hook_event_name": "UserPromptSubmit",
+        "session_id": "s-epoch-race",
+        "cwd": t.path().to_string_lossy()
+    }));
+    let sync = SharedDeliverySync::open(&dir, &mut commit_st, &e, "proj", &db, false);
+    sync.commit_and_save(&dir, &path, &mut commit_st, &db)
+        .unwrap();
+    let after_commit = load_session(&path);
+    assert_eq!(after_commit.turns, 4);
+    assert_eq!(after_commit.steps, 9);
+    assert!(after_commit.impact_shown.contains(&"imp-disk".to_string()));
+    assert!(
+        after_commit
+            .impact_shown
+            .contains(&"imp-commit".to_string())
+    );
+    assert!(after_commit.guardrail_shown.contains(&42));
+    assert!(after_commit.guardrail_shown.contains(&99));
+    assert!(
+        after_commit
+            .skills_shown
+            .contains(&"skill-disk".to_string())
+    );
+    assert!(
+        after_commit
+            .skills_shown
+            .contains(&"skill-commit".to_string())
+    );
+
+    // 3. SessionStart advances reset_epoch to 2 and clears per-context flags/lists.
+    let mut reset_st = Session {
+        turns: 4,
+        steps: 9,
+        handoff_asked: false,
+        diff_slice_shown: false,
+        idle_handoff_due: None,
+        ..Session::default()
+    };
+    let reset_sync = SharedDeliverySync::open(&dir, &mut reset_st, &e, "proj", &db, true);
+    reset_sync
+        .commit_and_save(&dir, &path, &mut reset_st, &db)
+        .unwrap();
+    let post_reset = load_session(&path);
+    assert_eq!(post_reset.reset_epoch, 2);
+
+    // 4. A stale pre-reset Stop calling save_session_ending_turn must NOT resurrect pre-reset flags or lists.
+    let mut stale_stop = Session {
+        turns: 4,
+        steps: 9,
+        handoff_asked: true,
+        diff_slice_shown: true,
+        idle_handoff_due: Some((60, 120_000)),
+        skills_shown: vec!["stale-skill".into()],
+        impact_shown: vec!["stale-imp".into()],
+        guardrail_shown: vec![42],
+        reset_epoch: 1,
+        turn_epoch: 2,
+        ..Session::default()
+    };
+    save_session_ending_turn(&dir, &path, &mut stale_stop, 1, 2, 4).unwrap();
+    let after_stale_stop = load_session(&path);
+    assert_eq!(after_stale_stop.reset_epoch, 2);
+    assert!(!after_stale_stop.handoff_asked, "resurrected handoff_asked");
+    assert!(
+        !after_stale_stop.diff_slice_shown,
+        "resurrected diff_slice_shown"
+    );
+    assert!(
+        after_stale_stop.idle_handoff_due.is_none(),
+        "resurrected idle_handoff_due"
+    );
+    assert!(
+        after_stale_stop.skills_shown.is_empty(),
+        "resurrected skills_shown"
+    );
+    assert!(
+        after_stale_stop.impact_shown.is_empty(),
+        "resurrected impact_shown"
+    );
+    assert!(
+        after_stale_stop.guardrail_shown.is_empty(),
+        "resurrected guardrail_shown"
+    );
+}
