@@ -23,7 +23,6 @@ name = "footnote-lang-cpp"
 version = "0.0.0"
 dependencies = [
  "tree-sitter-cpp",
- "tree-sitter-language",
 ]
 
 [[package]]

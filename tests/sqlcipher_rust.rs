@@ -4,7 +4,7 @@
 //! tamper-detection, and `#22`/`#23` (`copy_encrypted` + `footnote-recovery-v1`) tests.
 
 use aes::Aes256;
-use aes::cipher::{BlockDecryptMut, BlockEncryptMut, KeyIvInit, consts::U16, inout::InOutBuf};
+use aes::cipher::{BlockModeDecrypt, BlockModeEncrypt, KeyIvInit, consts::U16, inout::InOutBuf};
 use core::num::NonZeroU32;
 use footnote_memory::recovery;
 use footnote_search::store;
@@ -144,7 +144,7 @@ fn sqlcipher_v4_wire_format_byte_exact_kat_both_directions() {
         let (blocks, rem) = InOutBuf::from(pt.as_mut_slice()).into_chunks::<U16>();
         assert!(rem.is_empty());
         let mut dec = cbc::Decryptor::<Aes256>::new((&key1).into(), iv.into());
-        dec.decrypt_blocks_inout_mut(blocks);
+        dec.decrypt_blocks_inout(blocks);
 
         if pgno == 1 {
             // Bytes 16..100 of SQLite header appear at offset 0..84 of decrypted page 1.
@@ -188,7 +188,7 @@ fn sqlcipher_v4_wire_format_byte_exact_kat_both_directions() {
         let (blocks, rem) = InOutBuf::from(ct.as_mut_slice()).into_chunks::<U16>();
         assert!(rem.is_empty());
         let mut enc = cbc::Encryptor::<Aes256>::new((&key2).into(), (&iv).into());
-        enc.encrypt_blocks_inout_mut(blocks);
+        enc.encrypt_blocks_inout(blocks);
         page[start..ct_end].copy_from_slice(&ct);
 
         let mac = compute_v4_page_hmac(&hmac_key2, &page[start..iv_end], pgno);
