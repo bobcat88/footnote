@@ -21,11 +21,104 @@ use std::{
     sync::{
         Arc,
         atomic::{AtomicU64, AtomicUsize, Ordering},
+        mpsc::{Receiver, RecvTimeoutError, SyncSender, sync_channel},
     },
     time::{Duration, Instant},
 };
 
-fn write_startup_record(state: &Path) -> Result<()> {
+struct SessionGuard;
+impl SessionGuard {
+    fn acquire() -> Option<Self> {
+        if ACTIVE.fetch_add(1, Ordering::SeqCst) >= MAX_SESSIONS {
+            ACTIVE.fetch_sub(1, Ordering::SeqCst);
+            return None;
+        }
+        Some(Self)
+    }
+}
+
+impl Drop for SessionGuard {
+    fn drop(&mut self) {
+        if let Some(started) = STARTED.get() {
+            LAST_END.store(started.elapsed().as_secs(), Ordering::SeqCst);
+        }
+        ACTIVE.fetch_sub(1, Ordering::SeqCst);
+    }
+}
+
+pub(crate) const DEFAULT_IDLE_SECONDS: u64 = 1800;
+
+/// A new request completion rearms the watcher, even if a whole idle interval passed between ticks.
+fn unload_due(
+    idle: Option<Duration>,
+    now: u64,
+    last: u64,
+    in_flight: usize,
+    unloaded: &mut Option<u64>,
+) -> bool {
+    let seconds = idle.map_or(DEFAULT_IDLE_SECONDS, |d| d.as_secs());
+    if in_flight != 0 || now.saturating_sub(last) < seconds || *unloaded == Some(last) {
+        return false;
+    }
+    *unloaded = Some(last);
+    true
+}
+
+#[cfg(windows)]
+type Owner = String;
+#[cfg(unix)]
+type Owner = libc::uid_t;
+
+fn current_owner() -> Result<Owner> {
+    #[cfg(windows)]
+    return crate::state::current_user_sid_string();
+    #[cfg(unix)]
+    // SAFETY: geteuid has no arguments or preconditions.
+    Ok(unsafe { libc::geteuid() })
+}
+
+fn verify_peer(stream: &Stream, owner: &Owner) -> Result<()> {
+    // interprocess uses GetNamedPipeClientProcessId on accepted pipes and
+    // SO_PEERCRED on Linux (the local equivalent on other Unix systems).
+    let peer = stream.peer_creds()?;
+    #[cfg(windows)]
+    let actual =
+        crate::state::process_user_sid_string(peer.pid().context("missing pipe peer PID")?)?;
+    #[cfg(unix)]
+    let actual = peer.euid().context("missing socket peer UID")?;
+    anyhow::ensure!(&actual == owner, "daemon peer belongs to a different user");
+    Ok(())
+}
+
+// Several corpora may share a state directory. Serialize publication and cleanup
+// so an older daemon cannot remove a newer daemon's discovery files.
+fn records_lock(state: &Path) -> Result<std::fs::File> {
+    let lock = std::fs::OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .write(true)
+        .open(state.join("daemon.records.lock"))?;
+    lock.lock()?;
+    Ok(lock)
+}
+
+fn remove_startup_record(state: &Path) -> Result<()> {
+    let _lock = records_lock(state)?;
+    if std::fs::read_to_string(state.join("daemon.pid"))? != std::process::id().to_string() {
+        return Ok(());
+    }
+    for name in [ENDPOINT_FILE, "daemon.identity", "daemon.pid"] {
+        if let Err(e) = std::fs::remove_file(state.join(name))
+            && e.kind() != std::io::ErrorKind::NotFound
+        {
+            eprintln!("footnote daemon: could not remove {name}: {e}");
+        }
+    }
+    Ok(())
+}
+
+fn write_startup_record(state: &Path, endpoint: &str) -> Result<()> {
+    let _lock = records_lock(state)?;
     let pid = std::process::id();
     let identity = serde_json::json!({
         "pid": pid,
@@ -35,7 +128,8 @@ fn write_startup_record(state: &Path) -> Result<()> {
     crate::atomic::write_bytes_atomic(
         &state.join("daemon.identity"),
         &serde_json::to_vec(&identity)?,
-    )
+    )?;
+    crate::atomic::write_bytes_atomic(&state.join(ENDPOINT_FILE), endpoint.as_bytes())
 }
 
 /// The state-folder file that names the running daemon's endpoint (#258).
@@ -55,46 +149,47 @@ static ACTIVE: AtomicUsize = AtomicUsize::new(0);
 static LAST_END: AtomicU64 = AtomicU64::new(0);
 static STARTED: std::sync::OnceLock<Instant> = std::sync::OnceLock::new();
 
-/// Bounds the initial pre-authentication handshake read so a silent client cannot stall an active session thread (#256).
-/// Once a newline-terminated line arrives, reads pass straight through without extra timeout or polling overhead.
-struct HandshakeTimeoutReader<'a> {
+/// Bound the whole CLI exchange, or just the first line for incoming sessions.
+struct DeadlineReader<'a> {
     stream: &'a Stream,
-    deadline: Instant,
-    handshake_done: bool,
+    deadline: Option<Instant>,
+    first_line_only: bool,
 }
 
-impl<'a> HandshakeTimeoutReader<'a> {
+impl<'a> DeadlineReader<'a> {
     fn new(stream: &'a Stream, timeout: Duration) -> Self {
         Self {
             stream,
-            deadline: Instant::now() + timeout,
-            handshake_done: false,
+            deadline: Some(Instant::now() + timeout),
+            first_line_only: false,
         }
+    }
+
+    fn handshake(stream: &'a Stream, timeout: Duration) -> Self {
+        Self {
+            first_line_only: true,
+            ..Self::new(stream, timeout)
+        }
+    }
+
+    fn remaining(deadline: Instant) -> std::io::Result<Duration> {
+        deadline
+            .checked_duration_since(Instant::now())
+            .filter(|t| !t.is_zero())
+            .ok_or_else(|| {
+                std::io::Error::new(std::io::ErrorKind::TimedOut, "daemon read timed out")
+            })
     }
 
     #[cfg(not(windows))]
-    fn read_handshake(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
-        let Some(remaining) = self
-            .deadline
-            .checked_duration_since(Instant::now())
-            .filter(|d| !d.is_zero())
-        else {
-            return Err(std::io::Error::new(
-                std::io::ErrorKind::TimedOut,
-                "daemon authentication timed out",
-            ));
-        };
-        self.stream.set_recv_timeout(Some(remaining))?;
-        let n = self.stream.read(buf)?;
-        if n > 0 && buf[..n].contains(&b'\n') {
-            self.handshake_done = true;
-            let _ = self.stream.set_recv_timeout(None);
-        }
-        Ok(n)
+    fn read_until_deadline(&mut self, buf: &mut [u8], deadline: Instant) -> std::io::Result<usize> {
+        self.stream
+            .set_recv_timeout(Some(Self::remaining(deadline)?))?;
+        self.stream.read(buf)
     }
 
     #[cfg(windows)]
-    fn read_handshake(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+    fn read_until_deadline(&mut self, buf: &mut [u8], deadline: Instant) -> std::io::Result<usize> {
         use std::os::windows::io::{AsHandle, AsRawHandle};
         use windows_sys::Win32::System::Pipes::PeekNamedPipe;
         const ERROR_BROKEN_PIPE: i32 = 109;
@@ -103,6 +198,7 @@ impl<'a> HandshakeTimeoutReader<'a> {
         let Stream::NamedPipe(pipe) = self.stream;
         let handle = pipe.as_handle().as_raw_handle();
         loop {
+            let remaining = Self::remaining(deadline)?;
             let mut avail: u32 = 0;
             // SAFETY: `handle` borrows this stream's live pipe handle for `PeekNamedPipe` and `avail` is stack-allocated.
             let ok = unsafe {
@@ -117,22 +213,8 @@ impl<'a> HandshakeTimeoutReader<'a> {
             };
             if ok != 0 {
                 if avail > 0 {
-                    let n = self.stream.read(buf)?;
-                    if n > 0 && buf[..n].contains(&b'\n') {
-                        self.handshake_done = true;
-                    }
-                    return Ok(n);
+                    return self.stream.read(buf);
                 }
-                let Some(remaining) = self
-                    .deadline
-                    .checked_duration_since(Instant::now())
-                    .filter(|d| !d.is_zero())
-                else {
-                    return Err(std::io::Error::new(
-                        std::io::ErrorKind::TimedOut,
-                        "daemon authentication timed out",
-                    ));
-                };
                 std::thread::sleep(Duration::from_millis(2).min(remaining));
             } else {
                 let err = std::io::Error::last_os_error();
@@ -148,19 +230,45 @@ impl<'a> HandshakeTimeoutReader<'a> {
     }
 }
 
-impl Read for HandshakeTimeoutReader<'_> {
+impl Read for DeadlineReader<'_> {
     fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
-        if self.handshake_done {
+        let Some(deadline) = self.deadline else {
             return self.stream.read(buf);
+        };
+        let n = self.read_until_deadline(buf, deadline)?;
+        if self.first_line_only && buf[..n].contains(&b'\n') {
+            self.deadline = None;
+            #[cfg(unix)]
+            self.stream.set_recv_timeout(None)?;
         }
-        self.read_handshake(buf)
+        Ok(n)
+    }
+}
+
+#[cfg(unix)]
+impl Drop for DeadlineReader<'_> {
+    fn drop(&mut self) {
+        if self.deadline.is_some() {
+            let _ = self.stream.set_recv_timeout(None);
+        }
     }
 }
 
 /// Endpoint name derived from the corpus path, so separate databases never share
 /// a daemon and a moved corpus gets its own.
 pub fn endpoint_name(db: &Path) -> String {
-    let canonical = std::fs::canonicalize(db).unwrap_or_else(|_| db.to_path_buf());
+    // Resolve only the directory. On Windows canonicalize adds the verbatim prefix,
+    // so falling back to the original path until the database exists changes the hash.
+    let absolute = std::path::absolute(db).unwrap_or_else(|_| db.to_owned());
+    let canonical = absolute
+        .parent()
+        .and_then(|parent| {
+            parent.ancestors().find_map(|dir| {
+                let base = std::fs::canonicalize(dir).ok()?;
+                Some(base.join(absolute.strip_prefix(dir).ok()?))
+            })
+        })
+        .unwrap_or(absolute);
     let digest = crate::app::hash(canonical.to_string_lossy().as_bytes());
     format!("footnote-{}", &digest[..16])
 }
@@ -196,6 +304,9 @@ pub fn run(shared: Shared, idle: Option<Duration>) -> Result<()> {
         eprintln!("footnote daemon: another daemon already serves this corpus; exiting");
         return Ok(());
     };
+    let owner = current_owner()?;
+    let state = crate::state::state_dir()?;
+    crate::state::fix_private_dir(&state)?;
     let options = ListenerOptions::new().name(name_of(&endpoint)?);
     // A crashed daemon leaves its socket file behind; replace it (the client connects first, so a live daemon is found).
     #[cfg(not(windows))]
@@ -222,25 +333,14 @@ pub fn run(shared: Shared, idle: Option<Duration>) -> Result<()> {
             shared.db.display()
         ))
     })?;
-    // Record the pid so operators (and tests) can stop an owned daemon without
-    // killing every other footnote process on the machine.
-    if let Ok(state) = crate::state::state_dir() {
-        let _ = crate::state::ensure_private_dir(&state);
-        if let Err(e) = crate::state::fix_private_dir(&state) {
-            eprintln!("footnote: the state folder may be readable by others: {e:#}");
-        }
-        if let Err(e) = write_startup_record(&state) {
-            eprintln!("footnote: could not safely record daemon identity: {e:#}");
-        }
-        // Where the desktop window finds a daemon without knowing which corpus it serves (#258); it still has to prove it
-        // holds the token, so a stale or squatted name gets nothing.
-        let _ = std::fs::write(state.join(ENDPOINT_FILE), &endpoint);
-        // Free what interrupted builds left (#286), off the startup path: the folders of hundreds of corpora are read.
-        let sweep_state = state.clone();
-        std::thread::spawn(move || {
-            crate::find::sweep_orphan_indexes(&sweep_state, false);
-        });
+    if let Err(e) = write_startup_record(&state, &endpoint) {
+        eprintln!("footnote: could not safely record daemon identity: {e:#}");
     }
+    // Free what interrupted builds left (#286), off the startup path.
+    let sweep_state = state.clone();
+    std::thread::spawn(move || {
+        crate::find::sweep_orphan_indexes(&sweep_state, false);
+    });
     // Idle exit, when started on demand (the memory hook): leave once no session has been open for `idle`, so nothing
     // stays resident that nobody uses. Agents' MCP sessions stay open, so the daemon lives as long as one of them does.
     // Update exit (#515): leave between requests once `footnote update` (or anything else) replaces the binary, so a fix
@@ -249,21 +349,20 @@ pub fn run(shared: Shared, idle: Option<Duration>) -> Result<()> {
     let exe = std::env::current_exe().ok();
     let built = exe.as_deref().and_then(binary_stamp);
     // The memory health check (#312) rides on this watcher: once at start, then looked at once an hour (it runs once a day).
-    #[cfg(feature = "memory")]
-    let health_state = crate::state::state_dir().ok();
     std::thread::spawn(move || {
+        let mut unloaded = None;
+        let started_at = footnote_core::now_secs();
         #[cfg(feature = "memory")]
         let mut next_health = Instant::now();
         loop {
             #[cfg(feature = "memory")]
-            if let Some(state) = &health_state
-                && Instant::now() >= next_health
-            {
-                crate::memory_health::run_if_due(state);
+            if Instant::now() >= next_health {
+                crate::memory_health::run_if_due(&state);
                 next_health = Instant::now() + Duration::from_secs(3600);
             }
             std::thread::sleep(
-                idle.map_or(Duration::from_secs(5), |i| Duration::from_secs(5).min(i)),
+                idle.unwrap_or(Duration::from_secs(5))
+                    .clamp(Duration::from_secs(1), Duration::from_secs(5)),
             );
             if let (Some(exe), Some(built)) = (&exe, built)
                 && replaced(exe, built)
@@ -272,26 +371,40 @@ pub fn run(shared: Shared, idle: Option<Duration>) -> Result<()> {
                 eprintln!(
                     "footnote daemon: the binary was replaced; exiting so the new build serves"
                 );
-                std::process::exit(0);
+                break;
             }
-            let Some(idle) = idle else { continue };
-            let active = ACTIVE.load(Ordering::SeqCst);
-            let last_end = LAST_END.load(Ordering::SeqCst);
-            let now_secs = started.elapsed().as_secs();
-            if idle_elapsed(now_secs, active, last_end, idle) && ACTIVE.load(Ordering::SeqCst) == 0
+            if let Some(limit) = idle
+                && idle_elapsed(
+                    started.elapsed().as_secs(),
+                    ACTIVE.load(Ordering::SeqCst),
+                    LAST_END.load(Ordering::SeqCst),
+                    limit,
+                )
+                && ACTIVE.load(Ordering::SeqCst) == 0
             {
-                std::process::exit(0);
+                break;
             }
-            // Agents keep sessions open all day, so idle is also counted on requests (#515): the models leave RAM
-            // (`memory.idle_seconds`, the Models screen's "Keep in memory") and the next recall loads them again.
-            let unused = footnote_core::now_secs()
-                .saturating_sub(crate::mcp::LAST_REQUEST.load(Ordering::SeqCst));
-            if unused >= idle.as_secs() && crate::mcp::IN_FLIGHT.load(Ordering::SeqCst) == 0 {
+            // An open session keeps the process alive, but unused models and graphs can leave RAM.
+            let in_flight = crate::mcp::IN_FLIGHT.load(Ordering::SeqCst);
+            let last = crate::mcp::LAST_REQUEST
+                .load(Ordering::SeqCst)
+                .max(started_at);
+            if unload_due(
+                idle,
+                footnote_core::now_secs(),
+                last,
+                in_flight,
+                &mut unloaded,
+            ) {
                 footnote_search::semantic::unload();
                 #[cfg(feature = "code")]
                 crate::code_pool::global_pool().clear();
             }
         }
+        if let Err(e) = remove_startup_record(&state) {
+            eprintln!("footnote daemon: could not clear discovery files: {e:#}");
+        }
+        std::process::exit(0);
     });
     let shared = Arc::new(shared);
     for connection in listener.incoming() {
@@ -302,26 +415,25 @@ pub fn run(shared: Shared, idle: Option<Duration>) -> Result<()> {
                 continue;
             }
         };
-        // Bound the number of concurrent sessions so a flood of connections
-        // cannot exhaust threads or memory. Real use is a handful of agents.
-        if ACTIVE.fetch_add(1, Ordering::SeqCst) >= MAX_SESSIONS {
-            ACTIVE.fetch_sub(1, Ordering::SeqCst);
-            eprintln!("footnote daemon: refused a connection (limit {MAX_SESSIONS})");
+        if let Err(e) = verify_peer(&stream, &owner) {
+            eprintln!("footnote daemon: refused a connection: {e:#}");
             continue;
         }
+        // Bound the number of concurrent sessions so a flood of connections
+        // cannot exhaust threads or memory. Real use is a handful of agents.
+        let Some(slot) = SessionGuard::acquire() else {
+            eprintln!("footnote daemon: refused a connection (limit {MAX_SESSIONS})");
+            continue;
+        };
         let shared = Arc::clone(&shared);
         std::thread::spawn(move || {
-            let mut reader =
-                BufReader::new(HandshakeTimeoutReader::new(&stream, HANDSHAKE_TIMEOUT));
+            let _slot = slot;
+            let mut reader = BufReader::new(DeadlineReader::handshake(&stream, HANDSHAKE_TIMEOUT));
             let mut out = &stream;
             if let Err(e) = session_loop(&mut reader, &mut out, &shared, true) {
                 // A rejected handshake or a dropped agent is routine, not fatal.
                 eprintln!("footnote daemon: session ended: {e:#}");
             }
-            if let Some(started) = STARTED.get() {
-                LAST_END.store(started.elapsed().as_secs(), Ordering::SeqCst);
-            }
-            ACTIVE.fetch_sub(1, Ordering::SeqCst);
         });
     }
     Ok(())
@@ -425,7 +537,9 @@ pub fn is_running(state: &Path, db: &Path) -> bool {
 /// answers, through `hook::spawn_background`, which keeps the agent's stdout pipe out of the child (a daemon that
 /// inherited it on Windows would hold the pipe open after this process exits and hang the agent).
 pub fn connect(db: &Path) -> Result<Stream> {
-    connect_endpoint(&endpoint_of(db))
+    let stream = connect_endpoint(&endpoint_of(db))?;
+    verify_peer(&stream, &current_owner()?)?;
+    Ok(stream)
 }
 
 /// One tool call on the running daemon (`memory-recall --resident`, `footnote find`). Fails when no daemon runs: the caller falls back.
@@ -456,12 +570,27 @@ pub fn call_many_over(
     if calls.is_empty() {
         return Ok(Vec::new());
     }
-    let mut reader = BufReader::new(stream);
+    call_many_with_timeout(
+        stream,
+        calls,
+        &crate::state::load_or_create_token()?,
+        // One deadline across authentication and all replies, including notifications.
+        Duration::from_secs(60),
+    )
+}
+
+fn call_many_with_timeout(
+    stream: &Stream,
+    calls: &[(&str, &serde_json::Value)],
+    token: &str,
+    timeout: Duration,
+) -> Result<Vec<Result<serde_json::Value>>> {
+    let mut reader = BufReader::new(DeadlineReader::new(stream, timeout));
     let mut writer = stream;
     call_many_over_rw(
         &mut reader,
         &mut writer,
-        &crate::state::load_or_create_token()?,
+        token,
         &crate::state::random_hex(32)?,
         calls,
     )
@@ -534,6 +663,9 @@ pub(crate) fn call_many_over_rw<R: BufRead, W: Write>(
         }
         let reply: serde_json::Value =
             serde_json::from_str(&line).context("daemon reply: not JSON")?;
+        if reply.get("id").is_some_and(serde_json::Value::is_null) && !reply["error"].is_null() {
+            anyhow::bail!("daemon: {}", reply["error"]);
+        }
         let Some(id_num) = reply["id"].as_u64() else {
             continue; // notification
         };
@@ -651,11 +783,29 @@ pub fn proxy(shared: &Shared) -> Result<()> {
 const MAX_RECONNECTS: usize = 3;
 
 fn proxy_over_stream(stream: Stream, shared: &Shared) -> Result<()> {
-    let stdin = std::io::stdin();
-    let mut reader = BufReader::new(stdin.lock());
+    // A single stdin reader survives reconnects. Neither a blocked stdin read nor a
+    // blocked daemon read can prevent the other side from reporting EOF.
+    let (send, events) = sync_channel(1);
+    let agent = send.clone();
+    std::thread::spawn(move || {
+        let mut reader = std::io::stdin().lock();
+        loop {
+            let line = next_line(&mut reader);
+            let stop = !matches!(line, Ok(Some(_)));
+            if agent.send(Event::Input(line)).is_err() || stop {
+                return;
+            }
+        }
+    });
     let (mut stream, mut pending, mut reconnects) = (stream, Vec::new(), 0);
     loop {
-        let lost = match relay(stream, &mut reader, std::mem::take(&mut pending))? {
+        let lost = match relay(
+            stream,
+            &events,
+            send.clone(),
+            reconnects,
+            std::mem::take(&mut pending),
+        )? {
             Relay::Done => return Ok(()),
             Relay::DaemonLost(line) => line,
         };
@@ -682,7 +832,10 @@ fn proxy_over_stream(stream: Stream, shared: &Shared) -> Result<()> {
                 eprintln!(
                     "footnote: the shared daemon closed; serving in-process for the rest of this session"
                 );
-                let mut rest = std::io::Cursor::new(lost).chain(reader);
+                let mut rest = BufReader::new(AgentInput {
+                    pending: Some(std::io::Cursor::new(lost)),
+                    events,
+                });
                 return session_loop(&mut rest, &mut std::io::stdout().lock(), shared, false);
             }
         }
@@ -690,94 +843,140 @@ fn proxy_over_stream(stream: Stream, shared: &Shared) -> Result<()> {
 }
 
 enum Relay {
-    /// The agent closed its input.
+    /// The agent closed its input or output.
     Done,
-    /// A write to the daemon failed; holds the request that did not go through.
+    /// The daemon disconnected. Keep any request that did not go through.
     DaemonLost(Vec<u8>),
 }
 
-/// Pump one authenticated daemon connection to and from the agent's stdio until the agent closes its input or the daemon
-/// goes away. `first` is a request to send before reading more from the agent.
-fn relay(stream: Stream, reader: &mut impl BufRead, first: Vec<u8>) -> Result<Relay> {
+enum Event {
+    Input(std::io::Result<Option<Vec<u8>>>),
+    // A failed write can race a response from the old connection.
+    Output(usize, Option<Vec<u8>>),
+}
+
+fn next_line(reader: &mut impl BufRead) -> std::io::Result<Option<Vec<u8>>> {
+    let mut line = Vec::new();
+    Ok((reader.read_until(b'\n', &mut line)? != 0).then_some(line))
+}
+
+/// Adapt the same stdin queue to session_loop when reconnects run out.
+struct AgentInput {
+    pending: Option<std::io::Cursor<Vec<u8>>>,
+    events: Receiver<Event>,
+}
+
+impl Read for AgentInput {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        while let Some(pending) = &mut self.pending {
+            let n = pending.read(buf)?;
+            if n > 0 || buf.is_empty() {
+                return Ok(n);
+            }
+            match self.events.recv() {
+                Ok(Event::Input(line)) => self.pending = line?.map(std::io::Cursor::new),
+                Ok(Event::Output(..)) => continue,
+                Err(_) => self.pending = None,
+            }
+        }
+        Ok(0)
+    }
+}
+
+fn has_rpc_id(line: &[u8]) -> bool {
+    serde_json::from_slice::<serde_json::Value>(line).is_ok_and(|v| v.get("id").is_some())
+}
+
+fn relay(
+    stream: Stream,
+    events: &Receiver<Event>,
+    send: SyncSender<Event>,
+    attempt: usize,
+    first: Vec<u8>,
+) -> Result<Relay> {
     let token = crate::state::load_or_create_token()?;
     {
-        // Mutual challenge-response: the token is never sent, and nothing is
-        // forwarded to a peer that cannot prove it holds the token.
-        let mut reader = BufReader::new(&stream);
-        let mut writer = &stream;
-        let meta = crate::mcp::local_session_meta();
-        crate::mcp::client_handshake_with_meta(
+        // A full daemon drops the pipe before sending a hello. Never send agent
+        // traffic until the peer proves it holds the token.
+        let mut reader = BufReader::new(DeadlineReader::new(&stream, HANDSHAKE_TIMEOUT));
+        if let Err(e) = crate::mcp::client_handshake_with_meta(
             &mut reader,
-            &mut writer,
+            &mut &stream,
             &token,
             &crate::state::random_hex(32)?,
-            &meta,
-        )?;
+            &crate::mcp::local_session_meta(),
+        ) {
+            eprintln!("footnote: daemon handshake failed: {e:#}");
+            return Ok(Relay::DaemonLost(first));
+        }
     }
     let stream = Arc::new(stream);
-    let requests = Arc::new(AtomicUsize::new(0));
-    let responses = Arc::new(AtomicUsize::new(0));
-
-    // Daemon -> agent.
-    let reader_stream = Arc::clone(&stream);
-    let sent_responses = Arc::clone(&responses);
-    let pump_out = std::thread::spawn(move || -> Result<()> {
-        let mut reader = BufReader::new(&*reader_stream);
-        let stdout = std::io::stdout();
-        let mut out = stdout.lock();
-        let mut line = Vec::new();
-        loop {
-            line.clear();
-            if reader.read_until(b'\n', &mut line)? == 0 {
-                break;
+    let incoming = Arc::clone(&stream);
+    std::thread::spawn(move || {
+        let mut reader = BufReader::new(&*incoming);
+        while let Ok(Some(line)) = next_line(&mut reader) {
+            if send.send(Event::Output(attempt, Some(line))).is_err() {
+                return;
             }
-            out.write_all(&line)?;
-            out.flush()?;
-            sent_responses.fetch_add(1, Ordering::Relaxed);
         }
-        Ok(())
+        let _ = send.send(Event::Output(attempt, None));
     });
 
-    // Agent -> daemon.
     let mut writer = &*stream;
-    let mut line = first;
-    let mut have_line = !line.is_empty();
+    let mut out = std::io::stdout().lock();
+    let mut outstanding = 0usize;
+    let mut pending = (!first.is_empty()).then_some(first);
+    let mut drain = None::<Instant>;
     loop {
-        if !have_line {
-            line.clear();
-            if reader.read_until(b'\n', &mut line)? == 0 {
-                break;
+        let event = if let Some(line) = pending.take() {
+            Event::Input(Ok(Some(line)))
+        } else if let Some(deadline) = drain {
+            if outstanding == 0 || Instant::now() >= deadline {
+                return Ok(Relay::Done);
+            }
+            match events.recv_timeout(deadline.saturating_duration_since(Instant::now())) {
+                Ok(event) => event,
+                Err(RecvTimeoutError::Timeout | RecvTimeoutError::Disconnected) => {
+                    return Ok(Relay::Done);
+                }
+            }
+        } else {
+            events.recv()?
+        };
+        match event {
+            Event::Input(line) => {
+                let Some(line) = line? else {
+                    drain = Some(Instant::now() + Duration::from_secs(3));
+                    continue;
+                };
+                if line.iter().all(u8::is_ascii_whitespace) {
+                    continue;
+                }
+                if writer
+                    .write_all(&line)
+                    .and_then(|()| writer.flush())
+                    .is_err()
+                {
+                    return Ok(Relay::DaemonLost(line));
+                }
+                outstanding += usize::from(has_rpc_id(&line));
+            }
+            Event::Output(from, _) if from != attempt => continue,
+            Event::Output(_, None) if drain.is_some() => return Ok(Relay::Done),
+            Event::Output(_, None) => return Ok(Relay::DaemonLost(Vec::new())),
+            Event::Output(_, Some(line)) => {
+                if let Err(e) = out.write_all(&line).and_then(|()| out.flush()) {
+                    if e.kind() == std::io::ErrorKind::BrokenPipe {
+                        return Ok(Relay::Done);
+                    }
+                    return Err(e.into());
+                }
+                if has_rpc_id(&line) {
+                    outstanding = outstanding.saturating_sub(1);
+                }
             }
         }
-        have_line = false;
-        if line.iter().all(u8::is_ascii_whitespace) {
-            continue;
-        }
-        // Count requests (messages carrying an id) so we know when the last
-        // response has been delivered before exiting on stdin EOF.
-        if String::from_utf8_lossy(&line).contains("\"id\"") {
-            requests.fetch_add(1, Ordering::Relaxed);
-        }
-        if writer
-            .write_all(&line)
-            .and_then(|()| writer.flush())
-            .is_err()
-        {
-            let _ = pump_out.join(); // it ends on the closed socket and releases stdout
-            return Ok(Relay::DaemonLost(line));
-        }
     }
-
-    // Drain the last reply(s) so a closing agent does not lose its answer. The
-    // daemon keeps the socket open until we go away, so this thread is not
-    // joined: process exit ends it, which is also what releases the connection.
-    let deadline = Instant::now() + Duration::from_secs(3);
-    while Instant::now() < deadline
-        && responses.load(Ordering::Relaxed) < requests.load(Ordering::Relaxed)
-    {
-        std::thread::sleep(Duration::from_millis(10));
-    }
-    Ok(Relay::Done)
 }
 
 #[cfg(test)]
@@ -785,9 +984,186 @@ mod tests {
     use super::*;
 
     #[test]
+    fn default_idle_unloads_once_and_rearms_after_work() {
+        let mut unloaded = None;
+        assert!(!unload_due(None, 1899, 100, 0, &mut unloaded));
+        assert!(!unload_due(None, 1900, 100, 1, &mut unloaded));
+        assert!(unload_due(None, 1900, 100, 0, &mut unloaded));
+        assert!(!unload_due(None, 1905, 100, 0, &mut unloaded));
+        assert!(unload_due(None, 3800, 2000, 0, &mut unloaded));
+    }
+
+    #[test]
+    fn explicit_idle_unloads_only_once_per_window() {
+        let mut unloaded = None;
+        let idle = Some(Duration::from_secs(5));
+        assert!(unload_due(idle, 10, 5, 0, &mut unloaded));
+        assert!(!unload_due(idle, 15, 5, 0, &mut unloaded));
+    }
+
+    #[test]
+    fn session_slots_recover_after_limit_and_panic() {
+        let slots: Vec<_> = (0..MAX_SESSIONS - 1)
+            .map(|_| SessionGuard::acquire().unwrap())
+            .collect();
+        let last = SessionGuard::acquire().unwrap();
+        assert!(SessionGuard::acquire().is_none());
+        let panic = std::panic::catch_unwind(move || {
+            let _slot = last;
+            panic!("session panic");
+        });
+        assert!(panic.is_err());
+        assert!(SessionGuard::acquire().is_some());
+        drop(slots);
+        assert_eq!(ACTIVE.load(Ordering::SeqCst), 0);
+    }
+
+    #[test]
+    fn request_panic_releases_in_flight() {
+        // Other tests serve sessions concurrently. Isolate the process-wide counter.
+        if std::env::var_os("FOOTNOTE_TEST_REQUEST_PANIC").is_none() {
+            let result = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", "daemon::tests::request_panic_releases_in_flight"])
+                .env("FOOTNOTE_TEST_REQUEST_PANIC", "1")
+                .output()
+                .unwrap();
+            assert!(
+                result.status.success(),
+                "{}",
+                String::from_utf8_lossy(&result.stdout)
+            );
+            return;
+        }
+        struct PanicWriter;
+        impl Write for PanicWriter {
+            fn write(&mut self, _: &[u8]) -> std::io::Result<usize> {
+                panic!("write panic")
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+        let panic = std::panic::catch_unwind(|| {
+            let shared = Shared::new(Path::new("memory.db"), None, None);
+            let mut input = &b"{\"id\":1,\"method\":\"ping\"}\n"[..];
+            let _ = session_loop(&mut input, &mut PanicWriter, &shared, false);
+        });
+        assert!(panic.is_err());
+        assert_eq!(crate::mcp::IN_FLIGHT.load(Ordering::SeqCst), 0);
+        assert_ne!(crate::mcp::LAST_REQUEST.load(Ordering::SeqCst), 0);
+    }
+
+    fn connected_pair(label: &str) -> (Stream, Stream) {
+        let dir = tempfile::tempdir().unwrap();
+        let name = test_name(dir.path(), &format!("{label}-{}", std::process::id()));
+        let listener = ListenerOptions::new()
+            .name(name.clone())
+            .create_sync()
+            .unwrap();
+        let client = Stream::connect(name).unwrap();
+        (client, listener.accept().unwrap())
+    }
+
+    #[test]
+    fn peer_owner_mismatch_is_rejected() {
+        let (_client, server) = connected_pair("owner");
+        #[cfg(windows)]
+        let wrong = "S-1-0-0".to_owned();
+        #[cfg(unix)]
+        let wrong = libc::uid_t::MAX;
+        verify_peer(&server, &current_owner().unwrap()).unwrap();
+        assert!(verify_peer(&server, &wrong).is_err());
+    }
+
+    #[test]
+    fn silent_after_handshake_times_out_pipeline() {
+        let (client, server) = connected_pair("deadline");
+        let token = "a".repeat(64);
+        let secret = token.clone();
+        let (send, recv) = std::sync::mpsc::channel::<()>();
+        let worker = std::thread::spawn(move || {
+            let mut reader = BufReader::new(&server);
+            server_handshake(&mut reader, &mut &server, &secret, SN).unwrap();
+            let mut line = String::new();
+            reader.read_line(&mut line).unwrap();
+            let _ = recv.recv_timeout(Duration::from_secs(3));
+        });
+        let result = call_many_with_timeout(
+            &client,
+            &[("test", &serde_json::Value::Null)],
+            &token,
+            Duration::from_millis(500),
+        );
+        drop(send);
+        drop(client);
+        worker.join().unwrap();
+        let err = result.unwrap_err();
+        assert!(
+            err.downcast_ref::<std::io::Error>()
+                .is_some_and(|e| matches!(
+                    e.kind(),
+                    std::io::ErrorKind::TimedOut | std::io::ErrorKind::WouldBlock
+                )),
+            "{err:#}"
+        );
+    }
+
+    #[test]
+    fn endpoint_survives_database_creation() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join(".").join("memory.db");
+        let before = endpoint_name(&db);
+        std::fs::write(&db, []).unwrap();
+        assert_eq!(before, endpoint_name(&db));
+        assert_eq!(before, endpoint_name(&std::fs::canonicalize(db).unwrap()));
+    }
+
+    #[test]
+    fn null_id_error_ends_pipeline_immediately() {
+        let token = "a".repeat(64);
+        let input = format!(
+            "{{\"footnote\":{{\"hello\":{{\"nonce\":\"{SN}\"}}}}}}\n\
+             {{\"footnote\":{{\"ready\":{{\"proof\":\"{}\"}}}}}}\n\
+             {{\"id\":null,\"error\":{{\"code\":-32700,\"message\":\"malformed\"}}}}\n",
+            proof(&token, "s", SN, CN)
+        );
+        let err = call_over_rw(
+            &mut input.as_bytes(),
+            &mut Vec::new(),
+            &token,
+            CN,
+            "test",
+            &serde_json::Value::Null,
+        )
+        .unwrap_err();
+        assert!(err.to_string().contains("malformed"), "{err:#}");
+    }
+
+    #[test]
+    fn pre_handshake_disconnect_preserves_pending_request() {
+        let (client, server) = connected_pair("refuse");
+        drop(server);
+        let pending = b"pending\n".to_vec();
+        let (send, events) = sync_channel(1);
+        let outcome = relay(client, &events, send, 0, pending.clone()).unwrap();
+        assert!(matches!(outcome, Relay::DaemonLost(line) if line == pending));
+    }
+
+    #[test]
+    fn cleanup_preserves_another_daemons_records() {
+        let t = tempfile::tempdir().unwrap();
+        write_startup_record(t.path(), "footnote-other").unwrap();
+        std::fs::write(t.path().join("daemon.pid"), "0").unwrap();
+        remove_startup_record(t.path()).unwrap();
+        for name in [ENDPOINT_FILE, "daemon.pid", "daemon.identity"] {
+            assert!(t.path().join(name).exists());
+        }
+    }
+
+    #[test]
     fn startup_identity_is_atomic_bounded_and_pid_bound() {
         let t = tempfile::tempdir().unwrap();
-        write_startup_record(t.path()).unwrap();
+        write_startup_record(t.path(), "footnote-test").unwrap();
         let pid: u32 = std::fs::read_to_string(t.path().join("daemon.pid"))
             .unwrap()
             .parse()
@@ -1141,7 +1517,7 @@ mod tests {
         let (tx, rx) = std::sync::mpsc::channel();
         let server = std::thread::spawn(move || {
             let stream = listener.accept().unwrap();
-            let mut reader = BufReader::new(HandshakeTimeoutReader::new(
+            let mut reader = BufReader::new(DeadlineReader::handshake(
                 &stream,
                 Duration::from_millis(150),
             ));
@@ -1183,7 +1559,7 @@ mod tests {
                 let shared = Arc::clone(&shared);
                 workers.push(std::thread::spawn(move || {
                     let mut reader =
-                        BufReader::new(HandshakeTimeoutReader::new(&stream, HANDSHAKE_TIMEOUT));
+                        BufReader::new(DeadlineReader::handshake(&stream, HANDSHAKE_TIMEOUT));
                     let mut out = &stream;
                     let _ = session_loop(&mut reader, &mut out, &shared, true);
                 }));

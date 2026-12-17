@@ -135,6 +135,20 @@ fn initialize_returns_server_info_and_echoes_requested_protocol_version() {
 }
 
 #[test]
+fn notification_method_with_an_id_gets_a_reply() {
+    let t = tmp();
+    let db = fixture(&t);
+    let out = session(
+        &db,
+        &[json!({"jsonrpc":"2.0","id":"n","method":"notifications/initialized"})],
+    );
+    let replies = responses(&out);
+    assert_eq!(replies.len(), 1);
+    assert_eq!(replies[0]["id"], "n");
+    assert_eq!(replies[0]["error"]["code"], -32601);
+}
+
+#[test]
 fn notifications_never_produce_an_output_line() {
     let t = tmp();
     let db = fixture(&t);

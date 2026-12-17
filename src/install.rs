@@ -186,7 +186,10 @@ fn windows_task_command(exe: &Path, db: &Path) -> Result<String> {
             );
         }
     }
-    Ok(format!("\"{exe}\" --db \"{db}\" serve --mcp --daemon"))
+    Ok(format!(
+        "\"{exe}\" --db \"{db}\" serve --mcp --daemon --idle-seconds {}",
+        crate::daemon::DEFAULT_IDLE_SECONDS
+    ))
 }
 
 fn command(db: &Path) -> Result<Value> {
@@ -3828,7 +3831,7 @@ trust = true
         let cmd = super::windows_task_command(ok, Path::new("C:/a$b`c;d&e|f/db")).unwrap();
         assert_eq!(
             cmd,
-            "\"C:/Program Files/Footnote/footnote.exe\" --db \"C:/a$b`c;d&e|f/db\" serve --mcp --daemon"
+            "\"C:/Program Files/Footnote/footnote.exe\" --db \"C:/a$b`c;d&e|f/db\" serve --mcp --daemon --idle-seconds 1800"
         );
     }
 
@@ -3862,7 +3865,7 @@ trust = true
         );
         assert_eq!(
             super::windows_task_command(exe, db).unwrap(),
-            format!("\"{exe_s}\" --db \"{db_s}\" serve --mcp --daemon")
+            format!("\"{exe_s}\" --db \"{db_s}\" serve --mcp --daemon --idle-seconds 1800")
         );
         for dir in [
             "/usr/local/bin",
