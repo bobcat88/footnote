@@ -532,3 +532,85 @@ fn mcp_footnote_pack_helper_returns_deterministic_bounded_packet_without_bloatin
     // Unknown argument fails closed as tool error.
     assert_eq!(resps[3]["result"]["isError"], true);
 }
+
+#[cfg(feature = "code")]
+#[test]
+fn pack_preserves_cross_file_caller_priority_and_reports_truncated_edge_counts() {
+    let dir = tempfile::tempdir().unwrap();
+    let state = dir.path().join("state");
+    let repo = dir.path().join("pack-trunc");
+    fs::create_dir_all(&repo).unwrap();
+    fs::write(
+        repo.join("a_def.py"),
+        "def helper(x):\n    return x + 1\n\n\
+         def local_a(x):\n    return helper(x)\n\n\
+         def local_b(x):\n    return helper(x)\n\n\
+         def quiet(x):\n    return x\n\n\
+         def quiet_caller(x):\n    return quiet(x)\n",
+    )
+    .unwrap();
+    for file in ["b", "c", "d", "e"] {
+        fs::write(
+            repo.join(format!("{file}.py")),
+            format!("from a_def import helper\n\ndef call_{file}(x):\n    return helper(x)\n"),
+        )
+        .unwrap();
+    }
+
+    let root = repo.to_str().unwrap();
+    let indexed = run_json(&state, &["code-index", root]);
+    assert!(indexed["symbols"].as_u64().unwrap() >= 6, "{indexed}");
+
+    // Truncated (> 4 callers): cross-file callers b..e crowd into the top 4 ahead of a_def.py,
+    // Markdown shows 3 + "(+3 more)", and JSON carries more_callers/total_callers.
+    let res = run_json(
+        &state,
+        &[
+            "pack",
+            "--task",
+            "Inspect helper and quiet in a_def.py",
+            "--root",
+            root,
+            "--files",
+            "a_def.py",
+            "--budget",
+            "2400",
+        ],
+    );
+    assert_eq!(res["code"]["state"], "ok", "{res}");
+    let syms = res["code"]["symbols"].as_array().unwrap();
+    let helper = syms
+        .iter()
+        .find(|s| s["name"] == "helper")
+        .unwrap_or_else(|| panic!("missing helper in {res}"));
+    let helper_callers: Vec<&str> = helper["callers"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(Value::as_str)
+        .collect();
+    assert_eq!(helper_callers.len(), 4, "{helper}");
+    assert!(
+        helper_callers.iter().all(|c| !c.contains("a_def.py")),
+        "expected cross-file callers b..e before same-file a_def.py callers: {helper}"
+    );
+    assert_eq!(helper["more_callers"], true, "{helper}");
+    assert_eq!(helper["total_callers"], 6, "{helper}");
+    assert!(helper.get("more_callees").is_none(), "{helper}");
+    assert!(helper.get("total_callees").is_none(), "{helper}");
+
+    let packet = res["packet"].as_str().unwrap();
+    assert!(
+        packet.contains("(+3 more)"),
+        "expected markdown caller truncation note in packet:\n{packet}"
+    );
+
+    // Non-truncated symbol (`quiet` has 1 caller) omits truncation keys cleanly.
+    let quiet = syms
+        .iter()
+        .find(|s| s["name"] == "quiet")
+        .unwrap_or_else(|| panic!("missing quiet in {res}"));
+    assert_eq!(quiet["callers"].as_array().unwrap().len(), 1, "{quiet}");
+    assert!(quiet.get("more_callers").is_none(), "{quiet}");
+    assert!(quiet.get("total_callers").is_none(), "{quiet}");
+}
