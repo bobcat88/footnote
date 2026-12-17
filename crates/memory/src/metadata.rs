@@ -42,8 +42,6 @@ pub(crate) fn tag_list(v: &Value) -> Result<Vec<&str>> {
     Ok(out)
 }
 
-pub(crate) const HYDRATE_CHUNK: usize = 200;
-
 pub(crate) fn has_table(c: &Connection, name: &str) -> Result<bool> {
     let mut s = c.prepare_cached(
         "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name=?1)",
@@ -67,37 +65,61 @@ fn has_origins(c: &Connection) -> Result<bool> {
     has_table(c, "memory_origin")
 }
 
-pub(crate) fn in_placeholders(start: usize, count: usize) -> String {
-    (start..start + count)
-        .map(|i| format!("?{i}"))
-        .collect::<Vec<_>>()
-        .join(",")
-}
-
 /// Who wrote each memory (#207): `mcp` (an agent through the MCP tools) or `cli` (a person at the command line). Kept in its
 /// own table, created on first write, so older databases need no migration and simply show no origin.
 pub(crate) const ORIGINS: &str = "CREATE TABLE IF NOT EXISTS memory_origin(source_id INTEGER PRIMARY KEY REFERENCES sources(id),origin TEXT NOT NULL)";
 
-/// Run the query `sql(placeholders)` once per batch of `keys` (#668): `lead` binds first as `?1`, `?2`, ..., the batch
-/// binds after it at the placeholders, and `each` reads every row.
-pub(crate) fn hydrate_chunked<K: ToSql>(
+pub(crate) trait JsonKey {
+    fn write_json(&self, out: &mut String) -> Result<()>;
+}
+
+impl JsonKey for i64 {
+    fn write_json(&self, out: &mut String) -> Result<()> {
+        use std::fmt::Write;
+        write!(out, "{self}")?;
+        Ok(())
+    }
+}
+
+impl JsonKey for String {
+    fn write_json(&self, out: &mut String) -> Result<()> {
+        out.push_str(&serde_json::to_string(self)?);
+        Ok(())
+    }
+}
+
+/// Run the query `sql(subquery)` once for all `keys` (#668, #692): `lead` binds first as `?1`, `?2`, ..., `keys`
+/// binds as a JSON array at the next parameter via `json_each(?N)` (keeping a single cached statement regardless of
+/// batch length), and `each` reads every row.
+pub(crate) fn hydrate_chunked<K: JsonKey>(
     c: &Connection,
     lead: &[&dyn ToSql],
     keys: &[K],
     sql: impl Fn(&str) -> String,
     mut each: impl FnMut(&rusqlite::Row<'_>) -> rusqlite::Result<()>,
 ) -> Result<()> {
-    for chunk in keys.chunks(HYDRATE_CHUNK) {
-        let mut s = c.prepare_cached(&sql(&in_placeholders(lead.len() + 1, chunk.len())))?;
-        let params: Vec<&dyn ToSql> = lead
-            .iter()
-            .copied()
-            .chain(chunk.iter().map(|k| k as &dyn ToSql))
-            .collect();
-        let mut rows = s.query(params.as_slice())?;
-        while let Some(r) = rows.next()? {
-            each(r)?;
+    if keys.is_empty() {
+        return Ok(());
+    }
+    let mut json_keys = String::with_capacity(keys.len() * 6 + 2);
+    json_keys.push('[');
+    for (i, k) in keys.iter().enumerate() {
+        if i > 0 {
+            json_keys.push(',');
         }
+        k.write_json(&mut json_keys)?;
+    }
+    json_keys.push(']');
+    let placeholder = format!("SELECT value FROM json_each(?{})", lead.len() + 1);
+    let mut s = c.prepare_cached(&sql(&placeholder))?;
+    let params: Vec<&dyn ToSql> = lead
+        .iter()
+        .copied()
+        .chain(std::iter::once(&json_keys as &dyn ToSql))
+        .collect();
+    let mut rows = s.query(params.as_slice())?;
+    while let Some(r) = rows.next()? {
+        each(r)?;
     }
     Ok(())
 }

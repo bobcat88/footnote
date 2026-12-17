@@ -189,37 +189,53 @@ pub fn startup_pack_for_worktree(
         .unwrap_or("");
     let tagged = has_tags(c)?;
     let binding = "m.kind='preference' AND EXISTS(SELECT 1 FROM memory_tags t WHERE t.source_id=s.id AND t.tag='binding')";
-    let (name, filter, order) = match mode {
-        PackMode::Full => (
-            "full",
-            if tagged {
-                "m.kind<>'session' OR (m.observed_at BETWEEN ?2 AND ?3 AND NOT EXISTS(SELECT 1 FROM memory_tags t WHERE t.source_id=s.id AND t.tag='handoff'))"
-            } else {
-                "m.kind<>'session' OR m.observed_at BETWEEN ?2 AND ?3"
+    let session_filter = if tagged {
+        "m.observed_at BETWEEN ?2 AND ?3 AND NOT EXISTS(SELECT 1 FROM memory_tags t WHERE t.source_id=s.id AND t.tag='handoff')"
+    } else {
+        "m.observed_at BETWEEN ?2 AND ?3"
+    };
+    let (name, buckets): (&str, Vec<(bool, String)>) = match mode {
+        PackMode::Full => {
+            let mut b = vec![(true, "m.kind='preference'".to_string())];
+            if !p.is_empty() {
+                b.push((false, "m.kind='preference'".to_string()));
+                b.push((false, "m.kind IN ('fact','fix')".to_string()));
+                b.push((false, format!("m.kind='session' AND {session_filter}")));
             }
-            .to_string(),
-            format!(
-                "CASE WHEN m.kind='preference' AND {MEMORY_SCOPE}='global' THEN 0 WHEN {MEMORY_SCOPE}=?1 AND m.kind='preference' THEN 1 WHEN {MEMORY_SCOPE}=?1 AND m.kind IN ('fact','fix') THEN 2 WHEN {MEMORY_SCOPE}=?1 THEN 3 ELSE 4 END"
-            ),
-        ),
-        PackMode::Binding => (
-            "binding",
-            if tagged { binding } else { "0" }.to_string(),
-            format!("{MEMORY_SCOPE}<>'global'"),
-        ),
-        PackMode::Compact => (
-            "compact",
-            if tagged {
-                format!(
-                    "({binding}) OR ({MEMORY_SCOPE}=?1 AND m.kind IN ('fact','fix') AND EXISTS(SELECT 1 FROM memory_tags t WHERE t.source_id=s.id AND t.tag='project-context'))"
-                )
+            b.push((
+                true,
+                format!("(m.kind IN ('fact','fix') OR (m.kind='session' AND {session_filter}))"),
+            ));
+            ("full", b)
+        }
+        PackMode::Binding => {
+            let b = if tagged {
+                let mut v = vec![(true, binding.to_string())];
+                if !p.is_empty() {
+                    v.push((false, binding.to_string()));
+                }
+                v
             } else {
-                "0".to_string()
-            },
-            format!(
-                "CASE WHEN m.kind='preference' AND {MEMORY_SCOPE}='global' THEN 0 WHEN m.kind='preference' THEN 1 ELSE 2 END"
-            ),
-        ),
+                vec![]
+            };
+            ("binding", b)
+        }
+        PackMode::Compact => {
+            let b = if tagged {
+                let mut v = vec![(true, binding.to_string())];
+                if !p.is_empty() {
+                    v.push((false, binding.to_string()));
+                    v.push((
+                        false,
+                        "m.kind IN ('fact','fix') AND EXISTS(SELECT 1 FROM memory_tags t WHERE t.source_id=s.id AND t.tag='project-context')".to_string(),
+                    ));
+                }
+                v
+            } else {
+                vec![]
+            };
+            ("compact", b)
+        }
     };
     let handoff = if tagged && !p.is_empty() && mode != PackMode::Binding {
         handoff(c, p, branch_or_worktree, since, today)?
@@ -246,42 +262,71 @@ pub fn startup_pack_for_worktree(
             out.push(v);
         }
     }
-    if out.len() < limit && used < max_chars {
-        let mut s = c.prepare_cached(&format!(
-            "{} AND ({filter}) ORDER BY {order}, m.observed_at DESC, c.id DESC",
-            rows_where(&live_where(ScopeFilter::GlobalOrNonEmpty("?1")))
-        ))?;
-        let mut rows = if mode == PackMode::Full {
-            s.query(params![p, since, today])?
+    for (scope_global, filter) in buckets {
+        if out.len() >= limit || used >= max_chars {
+            break;
+        }
+        let base_where = rows_where(&live_where(if scope_global {
+            ScopeFilter::Exact("'global'")
         } else {
-            s.query([p])?
-        };
-        while let Some(r) = rows.next()? {
-            if out.len() >= limit || used == max_chars {
+            ScopeFilter::Exact("?1")
+        }));
+        let mut cursor: Option<(String, i64)> = None;
+        loop {
+            if out.len() >= limit || used >= max_chars {
                 break;
             }
-            let id: i64 = r.get(0)?;
-            if delivered_handoff == Some(id) {
-                continue;
+            let batch_limit = (limit - out.len()).saturating_mul(2).clamp(16, 64) as i64;
+            let mut s = if cursor.is_some() {
+                c.prepare_cached(&format!(
+                    "{base_where} AND ({filter}) AND (m.observed_at<?4 OR (m.observed_at=?4 AND c.id<?5)) ORDER BY m.observed_at DESC, c.id DESC LIMIT ?6"
+                ))?
+            } else {
+                c.prepare_cached(&format!(
+                    "{base_where} AND ({filter}) ORDER BY m.observed_at DESC, c.id DESC LIMIT ?4"
+                ))?
+            };
+            let mut rows = if let Some((ref obs, id)) = cursor {
+                s.query(params![p, since, today, obs, id, batch_limit])?
+            } else {
+                s.query(params![p, since, today, batch_limit])?
+            };
+            let mut seen = 0i64;
+            let mut last: Option<(String, i64)> = None;
+            while let Some(r) = rows.next()? {
+                seen += 1;
+                let id: i64 = r.get(0)?;
+                let obs = r.get_ref(3)?.as_str()?;
+                last = Some((obs.to_owned(), id));
+                if out.len() >= limit || used == max_chars {
+                    break;
+                }
+                if delivered_handoff == Some(id) {
+                    continue;
+                }
+                let kind = r.get_ref(1)?.as_str()?;
+                let text = r.get_ref(4)?.as_str()?;
+                let n = text.chars().count();
+                let is_binding = mode == PackMode::Compact && kind == "preference";
+                if n > max_chars - used || (is_binding && binding_chars + n > 800) {
+                    continue;
+                }
+                if is_binding {
+                    binding_chars += n;
+                }
+                if selected_handoff == Some(id) {
+                    delivered_handoff = Some(id);
+                }
+                used += n;
+                out.push(row(r)?);
+                if out.len() >= limit || used == max_chars {
+                    break;
+                }
             }
-            let kind = r.get_ref(1)?.as_str()?;
-            let text = r.get_ref(4)?.as_str()?;
-            let n = text.chars().count();
-            let is_binding = mode == PackMode::Compact && kind == "preference";
-            if n > max_chars - used || (is_binding && binding_chars + n > 800) {
-                continue;
-            }
-            if is_binding {
-                binding_chars += n;
-            }
-            if selected_handoff == Some(id) {
-                delivered_handoff = Some(id);
-            }
-            used += n;
-            out.push(row(r)?);
-            if out.len() >= limit || used == max_chars {
+            if seen < batch_limit || last.is_none() {
                 break;
             }
+            cursor = last;
         }
     }
     let pack_ids: Vec<i64> = out.iter().filter_map(|v| v["id"].as_i64()).collect();

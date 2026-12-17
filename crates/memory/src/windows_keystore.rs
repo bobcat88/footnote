@@ -47,7 +47,9 @@ struct Credential(*mut CREDENTIALW);
 
 impl Drop for Credential {
     fn drop(&mut self) {
-        // CredReadW returns one allocation; wipe its blob before releasing it through CredFree.
+        // SAFETY: `self.0` is a valid non-null `CREDENTIALW` pointer returned by `CredReadW` and
+        // exclusively owned by this `Credential` wrapper; `CredentialBlob` points within that
+        // allocation for `CredentialBlobSize` bytes when non-null and non-zero.
         unsafe {
             let credential = &mut *self.0;
             if !credential.CredentialBlob.is_null() && credential.CredentialBlobSize > 0 {
@@ -66,7 +68,8 @@ impl Drop for Credential {
 pub fn load(id: &KeyId) -> Result<Option<Zeroizing<[u8; 32]>>> {
     let target = id.target();
     let mut raw = ptr::null_mut();
-    // The target is NUL terminated, and CredFree owns the allocation returned on success.
+    // SAFETY: `target` is a NUL-terminated wide string that outlives the call, and `raw` is a
+    // valid out-pointer; `CredFree` owns the allocation returned on success.
     let ok = unsafe { CredReadW(target.as_ptr(), CRED_TYPE_GENERIC, 0, &mut raw) };
     if ok == 0 {
         let error = std::io::Error::last_os_error();
@@ -79,12 +82,15 @@ pub fn load(id: &KeyId) -> Result<Option<Zeroizing<[u8; 32]>>> {
         bail!("Windows credential store returned an invalid credential");
     }
     let credential = Credential(raw);
+    // SAFETY: `raw` was checked non-null after `CredReadW` succeeded and `credential` keeps it
+    // alive for the duration of this borrow.
     let value = unsafe { &*credential.0 };
     if value.CredentialBlobSize != 32 || value.CredentialBlob.is_null() {
         bail!("stored personal memory key has an invalid length");
     }
     let mut key = Zeroizing::new([0_u8; 32]);
-    // CredReadW guarantees that the blob points inside its returned allocation.
+    // SAFETY: `value.CredentialBlob` was checked non-null with `CredentialBlobSize == 32`, and
+    // `CredReadW` guarantees the blob points to 32 readable bytes within `credential.0`.
     unsafe { key.copy_from_slice(std::slice::from_raw_parts(value.CredentialBlob, 32)) };
     Ok(Some(key))
 }
@@ -106,7 +112,8 @@ pub fn insert(key: &[u8; 32]) -> Result<KeyId> {
         Persist: CRED_PERSIST_LOCAL_MACHINE,
         ..Default::default()
     };
-    // CredWriteW reads the supplied blob synchronously; the key stays owned by the caller.
+    // SAFETY: `credential.TargetName` is NUL-terminated and `credential.CredentialBlob` points
+    // to 32 readable bytes of `key`; both outlive the synchronous `CredWriteW` call.
     if unsafe { CredWriteW(&credential, 0) } == 0 {
         return Err(std::io::Error::last_os_error())
             .context("cannot write the Windows credential store");
@@ -151,6 +158,7 @@ mod tests {
     impl Drop for Cleanup {
         fn drop(&mut self) {
             let target = self.0.target();
+            // SAFETY: `target` is a NUL-terminated wide string that outlives `CredDeleteW`.
             unsafe { CredDeleteW(target.as_ptr(), CRED_TYPE_GENERIC, 0) };
         }
     }
@@ -205,6 +213,8 @@ mod tests {
             Persist: CRED_PERSIST_LOCAL_MACHINE,
             ..Default::default()
         };
+        // SAFETY: `credential.TargetName` is NUL-terminated and `credential.CredentialBlob` points
+        // to the 1-byte `invalid` buffer; both outlive the synchronous `CredWriteW` call.
         assert_ne!(unsafe { CredWriteW(&credential, 0) }, 0);
         assert!(load(&id).is_err());
         drop(cleanup);

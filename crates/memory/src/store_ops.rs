@@ -26,13 +26,14 @@ pub(crate) fn memory_heading(kind: &str, scope: &str, observed: &str) -> String 
     format!("{kind} · {scope} · {observed}")
 }
 
-/// Create the side tables a memory write fills; they are created on first write, not by a schema version.
+/// Create the side tables and indexes a memory write fills; they are created on first write, not by a schema version.
 pub(crate) fn ensure_write_tables(tx: &Connection) -> Result<()> {
     tx.execute_batch(TAGS)?;
     tx.execute_batch(ANCHORS)?;
     tx.execute_batch(ORIGINS)?;
     tx.execute_batch(SAVED_AT)?;
     tx.execute_batch(HANDOFF_CONTEXT)?;
+    tx.execute_batch("CREATE INDEX IF NOT EXISTS memory_session ON memories(session)")?;
     Ok(())
 }
 
