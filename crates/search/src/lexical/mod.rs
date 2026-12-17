@@ -294,6 +294,7 @@ fn swap_in_with(
     }
     if fs::symlink_metadata(&dst).is_err() {
         if src.is_dir() {
+            // lint-ignore: let-underscore-write - best-effort derived index sidecar restore; rebuilt on next open if missing
             let _ = fs::rename(&src, &dst);
         }
     } else if src.is_dir() {
@@ -684,6 +685,7 @@ fn build_fresh_in_staging(
     guard.disarm();
     #[cfg(not(windows))]
     if let Ok(d) = fs::File::open(parent_dir(dir)) {
+        // lint-ignore: let-underscore-write - best-effort parent directory sync after atomic index publish
         let _ = d.sync_all();
     }
     Ok(())

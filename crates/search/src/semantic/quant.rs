@@ -218,10 +218,14 @@ pub(super) unsafe fn dot_i8_avx2(a: &[i8], b: &[i8]) -> i32 {
 
     while i + 32 <= len {
         // SAFETY: `i + 32 <= len <= a.len().min(b.len())` ensures 32 bytes are in-bounds.
-        let va0 = unsafe { _mm_loadu_si128(a_ptr.add(i) as *const __m128i) };
-        let vb0 = unsafe { _mm_loadu_si128(b_ptr.add(i) as *const __m128i) };
-        let va1 = unsafe { _mm_loadu_si128(a_ptr.add(i + 16) as *const __m128i) };
-        let vb1 = unsafe { _mm_loadu_si128(b_ptr.add(i + 16) as *const __m128i) };
+        let (va0, vb0, va1, vb1) = unsafe {
+            (
+                _mm_loadu_si128(a_ptr.add(i) as *const __m128i),
+                _mm_loadu_si128(b_ptr.add(i) as *const __m128i),
+                _mm_loadu_si128(a_ptr.add(i + 16) as *const __m128i),
+                _mm_loadu_si128(b_ptr.add(i + 16) as *const __m128i),
+            )
+        };
 
         let p0 = _mm256_madd_epi16(_mm256_cvtepi8_epi16(va0), _mm256_cvtepi8_epi16(vb0));
         let p1 = _mm256_madd_epi16(_mm256_cvtepi8_epi16(va1), _mm256_cvtepi8_epi16(vb1));
@@ -233,8 +237,12 @@ pub(super) unsafe fn dot_i8_avx2(a: &[i8], b: &[i8]) -> i32 {
     let mut acc = _mm256_add_epi32(acc0, acc1);
     while i + 16 <= len {
         // SAFETY: `i + 16 <= len <= a.len().min(b.len())` ensures 16 bytes are in-bounds.
-        let va = unsafe { _mm_loadu_si128(a_ptr.add(i) as *const __m128i) };
-        let vb = unsafe { _mm_loadu_si128(b_ptr.add(i) as *const __m128i) };
+        let (va, vb) = unsafe {
+            (
+                _mm_loadu_si128(a_ptr.add(i) as *const __m128i),
+                _mm_loadu_si128(b_ptr.add(i) as *const __m128i),
+            )
+        };
         let p = _mm256_madd_epi16(_mm256_cvtepi8_epi16(va), _mm256_cvtepi8_epi16(vb));
         acc = _mm256_add_epi32(acc, p);
         i += 16;
@@ -285,10 +293,14 @@ pub(super) unsafe fn dot_i8_vnni(a: &[i8], b: &[i8]) -> i32 {
 
     while i + 64 <= len {
         // SAFETY: `i + 64 <= len <= a.len().min(b.len())` ensures 64 bytes are in-bounds.
-        let va0 = unsafe { _mm256_loadu_si256(a_ptr.add(i) as *const __m256i) };
-        let vb0 = unsafe { _mm256_loadu_si256(b_ptr.add(i) as *const __m256i) };
-        let va1 = unsafe { _mm256_loadu_si256(a_ptr.add(i + 32) as *const __m256i) };
-        let vb1 = unsafe { _mm256_loadu_si256(b_ptr.add(i + 32) as *const __m256i) };
+        let (va0, vb0, va1, vb1) = unsafe {
+            (
+                _mm256_loadu_si256(a_ptr.add(i) as *const __m256i),
+                _mm256_loadu_si256(b_ptr.add(i) as *const __m256i),
+                _mm256_loadu_si256(a_ptr.add(i + 32) as *const __m256i),
+                _mm256_loadu_si256(b_ptr.add(i + 32) as *const __m256i),
+            )
+        };
         dot0 = _mm256_dpbusd_avx_epi32(dot0, _mm256_xor_si256(va0, bias), vb0);
         sum0 = _mm256_dpbusd_avx_epi32(sum0, ones, vb0);
         dot1 = _mm256_dpbusd_avx_epi32(dot1, _mm256_xor_si256(va1, bias), vb1);
@@ -297,8 +309,12 @@ pub(super) unsafe fn dot_i8_vnni(a: &[i8], b: &[i8]) -> i32 {
     }
     while i + 32 <= len {
         // SAFETY: `i + 32 <= len <= a.len().min(b.len())` ensures 32 bytes are in-bounds.
-        let va = unsafe { _mm256_loadu_si256(a_ptr.add(i) as *const __m256i) };
-        let vb = unsafe { _mm256_loadu_si256(b_ptr.add(i) as *const __m256i) };
+        let (va, vb) = unsafe {
+            (
+                _mm256_loadu_si256(a_ptr.add(i) as *const __m256i),
+                _mm256_loadu_si256(b_ptr.add(i) as *const __m256i),
+            )
+        };
         dot0 = _mm256_dpbusd_avx_epi32(dot0, _mm256_xor_si256(va, bias), vb);
         sum0 = _mm256_dpbusd_avx_epi32(sum0, ones, vb);
         i += 32;
@@ -406,10 +422,14 @@ pub(super) unsafe fn dot_i8_neon(a: &[i8], b: &[i8]) -> i32 {
 
     while i + 32 <= len {
         // SAFETY: `i + 32 <= len <= a.len().min(b.len())` ensures 32 bytes are in-bounds.
-        let va0 = unsafe { vld1q_s8(a_ptr.add(i)) };
-        let vb0 = unsafe { vld1q_s8(b_ptr.add(i)) };
-        let va1 = unsafe { vld1q_s8(a_ptr.add(i + 16)) };
-        let vb1 = unsafe { vld1q_s8(b_ptr.add(i + 16)) };
+        let (va0, vb0, va1, vb1) = unsafe {
+            (
+                vld1q_s8(a_ptr.add(i)),
+                vld1q_s8(b_ptr.add(i)),
+                vld1q_s8(a_ptr.add(i + 16)),
+                vld1q_s8(b_ptr.add(i + 16)),
+            )
+        };
 
         let p0_lo = vmull_s8(vget_low_s8(va0), vget_low_s8(vb0));
         let p0_hi = vmull_s8(vget_high_s8(va0), vget_high_s8(vb0));
@@ -426,8 +446,7 @@ pub(super) unsafe fn dot_i8_neon(a: &[i8], b: &[i8]) -> i32 {
     let mut acc = vaddq_s32(acc0, acc1);
     while i + 16 <= len {
         // SAFETY: `i + 16 <= len <= a.len().min(b.len())` ensures 16 bytes are in-bounds.
-        let va = unsafe { vld1q_s8(a_ptr.add(i)) };
-        let vb = unsafe { vld1q_s8(b_ptr.add(i)) };
+        let (va, vb) = unsafe { (vld1q_s8(a_ptr.add(i)), vld1q_s8(b_ptr.add(i))) };
         let p_lo = vmull_s8(vget_low_s8(va), vget_low_s8(vb));
         let p_hi = vmull_s8(vget_high_s8(va), vget_high_s8(vb));
         acc = vpadalq_s16(acc, p_lo);

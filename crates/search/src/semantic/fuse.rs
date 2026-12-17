@@ -102,7 +102,7 @@ impl Dense {
     /// Exact: score every stored vector of every model (eligible entries only).
     /// With `verified`, only entries that are live and whose vector matches their text are scored; the other models must then
     /// carry the same signature, so they match the text too.
-    #[allow(dead_code)]
+    #[cfg(test)]
     pub(super) fn scan(
         mats: &[Arc<Matrix>],
         qvecs: &[Vec<f64>],
@@ -131,7 +131,7 @@ impl Dense {
         )
     }
 
-    #[allow(dead_code)]
+    #[cfg(test)]
     pub(super) fn scan_with_dot(
         mats: &[Arc<Matrix>],
         qvecs: &[Vec<f64>],
@@ -150,7 +150,8 @@ impl Dense {
         )
     }
 
-    #[allow(dead_code, clippy::too_many_arguments)]
+    #[cfg(test)]
+    #[allow(clippy::too_many_arguments)]
     pub(super) fn scan_with_options(
         mats: &[Arc<Matrix>],
         qvecs: &[Vec<f64>],
@@ -305,7 +306,7 @@ impl Dense {
         }
     }
     /// Large corpora: only the lexical shortlist is scored, from vectors fetched in batched `IN (...)` queries (#207).
-    #[allow(dead_code)]
+    #[cfg(test)]
     pub(super) fn shortlist(
         c: &Connection,
         recipes: &[(PathBuf, String, String)],
@@ -316,6 +317,7 @@ impl Dense {
         Self::shortlist_weighted(c, recipes, qvecs, lex, &equal)
     }
 
+    #[cfg(test)]
     pub(super) fn shortlist_weighted(
         c: &Connection,
         recipes: &[(PathBuf, String, String)],

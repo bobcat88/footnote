@@ -51,22 +51,31 @@ pub(crate) fn lock_change(state: &Path) -> Result<crate::plugins::FileLock> {
     )
 }
 
-fn ensure_ready(discrete_gpu: bool, vulkan_driver: bool) -> Result<()> {
-    ensure!(discrete_gpu, "no discrete GPU detected on this machine");
+#[derive(Clone, Copy)]
+pub struct GpuReadiness {
+    pub discrete_gpu: bool,
+    pub vulkan_driver: bool,
+}
+
+fn ensure_ready(readiness: GpuReadiness) -> Result<()> {
     ensure!(
-        vulkan_driver,
+        readiness.discrete_gpu,
+        "no discrete GPU detected on this machine"
+    );
+    ensure!(
+        readiness.vulkan_driver,
         "no Vulkan driver (vulkan-1.dll) found; install your GPU vendor's graphics driver (no Vulkan SDK needed)"
     );
     Ok(())
 }
 
 /// Discrete GPU and Vulkan driver, as detected on this machine.
-fn detect_readiness() -> (bool, bool) {
+fn detect_readiness() -> GpuReadiness {
     let hw = crate::hardware::detect();
-    (
-        hw["discrete_gpu"].is_string(),
-        hw["vulkan_driver"].as_bool().unwrap_or(false),
-    )
+    GpuReadiness {
+        discrete_gpu: hw["discrete_gpu"].is_string(),
+        vulkan_driver: hw["vulkan_driver"].as_bool().unwrap_or(false),
+    }
 }
 
 /// Turn GPU embedding on once the module is in place, and report it.
@@ -87,14 +96,13 @@ fn turn_on(state: &Path, done: &crate::plugins::Installed, version: &str) -> Res
 /// and `.sig` from the matching release through the plugin manager (#388), which verifies the checksum and the signature by
 /// a pinned release key (#560) before atomic placement, and persist `library.embed_gpu = true`.
 pub fn enable(state: &Path) -> Result<Value> {
-    let (discrete, vulkan_driver) = detect_readiness();
+    let readiness = detect_readiness();
     let version = env!("CARGO_PKG_VERSION");
     enable_with(
         state,
         &crate::plugins::gpu_spec(version).release_api_url(),
         version,
-        discrete,
-        vulkan_driver,
+        readiness,
     )
 }
 
@@ -102,15 +110,13 @@ pub fn enable_with(
     state: &Path,
     release_api_url: &str,
     version: &str,
-    discrete_gpu: bool,
-    vulkan_driver: bool,
+    readiness: GpuReadiness,
 ) -> Result<Value> {
     enable_with_ctx(
         state,
         release_api_url,
         version,
-        discrete_gpu,
-        vulkan_driver,
+        readiness,
         &crate::plugins::Ctx::runtime(),
     )
 }
@@ -119,13 +125,12 @@ fn enable_with_ctx(
     state: &Path,
     release_api_url: &str,
     version: &str,
-    discrete_gpu: bool,
-    vulkan_driver: bool,
+    readiness: GpuReadiness,
     ctx: &crate::plugins::Ctx,
 ) -> Result<Value> {
     check_policy()?;
     check_enable_plugin_policy(ctx.policy_file.clone())?;
-    ensure_ready(discrete_gpu, vulkan_driver)?;
+    ensure_ready(readiness)?;
     let spec = crate::plugins::gpu_spec(version);
     let done = crate::plugins::install_release(state, &spec, release_api_url, ctx)?;
     turn_on(state, &done, version)
@@ -137,8 +142,7 @@ fn enable_with_keys(
     state: &Path,
     release_api_url: &str,
     version: &str,
-    discrete_gpu: bool,
-    vulkan_driver: bool,
+    readiness: GpuReadiness,
     pinned_keys: &[&str],
     revoked_ids: &[&str],
 ) -> Result<Value> {
@@ -147,14 +151,7 @@ fn enable_with_keys(
         pinned: pinned_keys.iter().map(|s| (*s).to_string()).collect(),
         revoked: revoked_ids.iter().map(|s| (*s).to_string()).collect(),
     };
-    enable_with_ctx(
-        state,
-        release_api_url,
-        version,
-        discrete_gpu,
-        vulkan_driver,
-        &ctx,
-    )
+    enable_with_ctx(state, release_api_url, version, readiness, &ctx)
 }
 
 /// Enable GPU bulk embedding from a downloaded `ggml-vulkan.dll` on an offline machine: its signature (`sig`, or the `.sig`
@@ -163,8 +160,8 @@ pub fn enable_from_file(state: &Path, from: &Path, sig: Option<&Path>) -> Result
     check_policy()?;
     let ctx = crate::plugins::Ctx::runtime();
     check_enable_plugin_policy(ctx.policy_file.clone())?;
-    let (discrete, vulkan_driver) = detect_readiness();
-    ensure_ready(discrete, vulkan_driver)?;
+    let readiness = detect_readiness();
+    ensure_ready(readiness)?;
     let version = env!("CARGO_PKG_VERSION");
     let spec = crate::plugins::gpu_spec(version);
     let done = crate::plugins::install_file(state, &spec, from, sig, &ctx)?;
@@ -340,6 +337,7 @@ fn handle_image_name(h: windows_sys::Win32::Foundation::HANDLE) -> Option<String
     use windows_sys::Win32::System::Threading::QueryFullProcessImageNameW;
     let mut buf = [0u16; 1024];
     let mut len = buf.len() as u32;
+    // SAFETY: `h` is a valid process handle with `PROCESS_QUERY_LIMITED_INFORMATION`; `buf` is a 1024-element UTF-16 buffer and `len` is initialized to its capacity.
     if unsafe { QueryFullProcessImageNameW(h, 0, buf.as_mut_ptr(), &mut len) } == 0 {
         return None;
     }
@@ -355,6 +353,7 @@ fn process_image_name(pid: u32) -> Option<String> {
     use windows_sys::Win32::System::Threading::{
         OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SYNCHRONIZE, WaitForSingleObject,
     };
+    // SAFETY: `OpenProcess` returns either null or an owned process handle, which is checked before use and closed via `CloseHandle`.
     unsafe {
         let h = OpenProcess(
             PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_SYNCHRONIZE,
@@ -391,6 +390,7 @@ fn stop_pid_if(pid: u32, expected_start: u64, accept: impl FnOnce(&str) -> bool)
         GetProcessTimes, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SYNCHRONIZE,
         PROCESS_TERMINATE, TerminateProcess, WaitForSingleObject,
     };
+    // SAFETY: `OpenProcess` returns either null or an owned process handle; `FILETIME` structs are valid zero-initialized out-params and `h` is closed on every exit path.
     unsafe {
         let h = OpenProcess(
             PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_TERMINATE | PROCESS_SYNCHRONIZE,
@@ -749,8 +749,10 @@ mod tests {
             state,
             "http://127.0.0.1:1/never-called",
             "0.9.0",
-            true,
-            false,
+            GpuReadiness {
+                discrete_gpu: true,
+                vulkan_driver: false,
+            },
         )
         .unwrap_err()
         .to_string();
@@ -834,8 +836,10 @@ mod tests {
                 state,
                 &format!("{base}/release"),
                 env!("CARGO_PKG_VERSION"),
-                true,
-                true,
+                GpuReadiness {
+                    discrete_gpu: true,
+                    vulkan_driver: true,
+                },
                 &[&public],
                 &[],
             )
@@ -971,8 +975,10 @@ mod tests {
             state,
             &format!("{base}/release"),
             "0.9.0",
-            true,
-            true,
+            GpuReadiness {
+                discrete_gpu: true,
+                vulkan_driver: true,
+            },
             &[&public],
             &[],
         )
@@ -1005,9 +1011,17 @@ mod tests {
             .to_string()
             .into_bytes();
         let (base, srv) = spawn_mock_release_server(vec![("/release".into(), 200, release_json)]);
-        let err = enable_with(state, &format!("{base}/release"), "0.9.0", true, true)
-            .unwrap_err()
-            .to_string();
+        let err = enable_with(
+            state,
+            &format!("{base}/release"),
+            "0.9.0",
+            GpuReadiness {
+                discrete_gpu: true,
+                vulkan_driver: true,
+            },
+        )
+        .unwrap_err()
+        .to_string();
         stop_server(&base, srv);
         assert!(err.contains("does not publish"), "{err}");
         assert!(!footnote_search::device::gpu_module_path(state).exists());
@@ -1065,8 +1079,10 @@ mod tests {
             state,
             &format!("{}/release", server.base),
             "0.9.0",
-            true,
-            true,
+            GpuReadiness {
+                discrete_gpu: true,
+                vulkan_driver: true,
+            },
             &[public],
             revoked,
         )
@@ -1137,7 +1153,18 @@ mod tests {
     fn non_https_addresses_are_refused_before_any_request() {
         let t = tempfile::tempdir().unwrap();
         for bad in ["http://example.com/release", "file:///C:/release.json"] {
-            let err = enable_with_keys(t.path(), bad, "0.9.0", true, true, &[], &[]).unwrap_err();
+            let err = enable_with_keys(
+                t.path(),
+                bad,
+                "0.9.0",
+                GpuReadiness {
+                    discrete_gpu: true,
+                    vulkan_driver: true,
+                },
+                &[],
+                &[],
+            )
+            .unwrap_err();
             assert!(format!("{err:#}").contains("HTTPS"), "{err:#}");
         }
         let (pkcs8, public) = crate::signing::testkit::keypair();
@@ -1209,7 +1236,7 @@ mod tests {
             .unwrap()
             .to_string_lossy()
             .to_ascii_lowercase();
-        // The current-process pseudo-handle is a valid handle with query rights.
+        // SAFETY: The current-process pseudo-handle is a valid handle with query rights.
         let h = unsafe { windows_sys::Win32::System::Threading::GetCurrentProcess() };
         assert_eq!(handle_image_name(h).as_deref(), Some(want.as_str()));
     }

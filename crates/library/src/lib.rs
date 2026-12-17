@@ -148,8 +148,6 @@ struct Known {
 const STAT_TABLES: &str = "CREATE TABLE IF NOT EXISTS source_stats(source_id INTEGER PRIMARY KEY,size INTEGER NOT NULL,mtime_ns INTEGER NOT NULL,aux_ns INTEGER NOT NULL,hashed_at_ns INTEGER NOT NULL);
     CREATE TABLE IF NOT EXISTS index_runs(root TEXT PRIMARY KEY,runs INTEGER NOT NULL);
     CREATE TABLE IF NOT EXISTS index_scans(root TEXT PRIMARY KEY,started_at_ns INTEGER NOT NULL,finished_at_ns INTEGER);";
-const DELETE_SOURCE_FTS: &str =
-    "DELETE FROM search_fts WHERE rowid IN (SELECT id FROM chunks WHERE source_id=?1)";
 
 /// Index a folder with the default change scan ([`Scan::default`]).
 pub fn index(
@@ -888,7 +886,6 @@ impl<'a> Applier<'a> {
             let mut upsert_source = tx.prepare_cached(
                 "INSERT INTO sources(root,path,sha256,revision,status,extractor) VALUES(?1,?2,?3,1,?4,?5) ON CONFLICT(path) DO UPDATE SET root=excluded.root,sha256=excluded.sha256,revision=sources.revision+1,status=excluded.status,extractor=excluded.extractor RETURNING id",
             )?;
-            let mut delete_fts = tx.prepare_cached(DELETE_SOURCE_FTS)?;
             let mut delete_chunks = tx.prepare_cached("DELETE FROM chunks WHERE source_id=?1")?;
             let mut record_stat = |id: i64, st: Option<Stamp>| -> Result<()> {
                 if let Some(s) = st {
@@ -928,7 +925,6 @@ impl<'a> Applier<'a> {
                             |r| r.get(0),
                         )?;
                         record_stat(id, item.stamp)?;
-                        delete_fts.execute([id])?;
                         delete_chunks.execute([id])?;
                         if extraction.status == "indexed" {
                             for p in extraction.pages {
@@ -957,7 +953,6 @@ impl<'a> Applier<'a> {
             let mut mark_deleted = tx.prepare_cached(
                 "UPDATE sources SET status='deleted',revision=revision+1 WHERE id=?1",
             )?;
-            let mut drop_fts = tx.prepare_cached(DELETE_SOURCE_FTS)?;
             for (id, p) in paths {
                 // A path under a skipped entry was not looked at, so it is not known to be gone.
                 if !seen.contains(&p)
@@ -967,7 +962,6 @@ impl<'a> Applier<'a> {
                         .any(|(s, _)| Path::new(&p).starts_with(s))
                 {
                     mark_deleted.execute([id])?;
-                    drop_fts.execute([id])?;
                     deleted += 1;
                 }
             }

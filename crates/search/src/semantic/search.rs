@@ -64,9 +64,7 @@ pub(super) fn check_request(q: &str, limit: usize, models: usize) -> Result<()> 
 }
 
 fn check_request_with_max(q: &str, limit: usize, max_limit: usize, models: usize) -> Result<()> {
-    if q.len() > 512 || q.trim().is_empty() || !(1..=max_limit).contains(&limit) {
-        bail!("query must be 1..512 bytes and limit 1..{max_limit}");
-    }
+    crate::store::check_query_limit(q, limit, max_limit)?;
     if models == 0 || models > MAX_MODELS {
         bail!("give 1 to {MAX_MODELS} embedding models");
     }
@@ -572,8 +570,9 @@ pub fn similar_chunks(
             }
         }
         if !hits.is_empty() {
-            hits.sort_by(|a, b| b.1.total_cmp(&a.1).then_with(|| b.0.cmp(&a.0)));
-            hits.truncate(limit);
+            super::fuse::top_sorted(&mut hits, limit, |a, b| {
+                b.1.total_cmp(&a.1).then_with(|| b.0.cmp(&a.0))
+            });
             out.insert(tid, hits);
         }
     }

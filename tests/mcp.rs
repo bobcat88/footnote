@@ -258,7 +258,7 @@ fn mcp_jsonrpc_protocol_and_tools_list_contract() {
     assert_eq!(stats_res["isError"], false);
     assert_eq!(stats_res["content"][0]["type"], "text");
     let stats: Value = serde_json::from_str(&text(stats_res)).unwrap();
-    assert_eq!(stats["schema"], 5);
+    assert_eq!(stats["schema"], 6);
     assert_eq!(stats["sources"], 1);
     assert!(stats["chunks"].as_i64().unwrap() >= 1);
     assert_eq!(stats["records"], 0);
@@ -381,7 +381,7 @@ fn recall_get_health_wake_up_and_export_round_trip() {
 
     let health = call(&db, "footnote_health", json!({}));
     let health: Value = serde_json::from_str(&text(&health)).unwrap();
-    assert_eq!(health["schema"], 5);
+    assert_eq!(health["schema"], 6);
     assert_eq!(health["embeddings_present"], false);
     assert_eq!(health["semantic_state"], "lexical_only");
     assert_eq!(health["records_by_status"], json!({}));

@@ -323,23 +323,35 @@ pub fn gpu_backend_in(state: &Path) -> Option<PathBuf> {
 /// it may load the GPU module (`--features gpu-module`), the Vulkan module is installed, and so is the GGUF runtime (#458).
 pub fn gpu_installed() -> bool {
     gpu_installed_with(
-        cfg!(target_os = "macos"),
-        cfg!(feature = "gpu-module"),
+        if cfg!(target_os = "macos") {
+            GpuPlatform::MacOs
+        } else {
+            GpuPlatform::Other {
+                has_gpu_module_feature: cfg!(feature = "gpu-module"),
+            }
+        },
         || gpu_backend().is_some(),
         crate::gguf_runtime_ready,
     )
 }
 
+#[derive(Clone, Copy)]
+enum GpuPlatform {
+    MacOs,
+    Other { has_gpu_module_feature: bool },
+}
+
 fn gpu_installed_with(
-    is_macos: bool,
-    has_gpu_module_feature: bool,
+    platform: GpuPlatform,
     has_vulkan_backend: impl FnOnce() -> bool,
     runtime_ready: impl FnOnce() -> bool,
 ) -> bool {
-    if is_macos {
-        return runtime_ready();
+    match platform {
+        GpuPlatform::MacOs => runtime_ready(),
+        GpuPlatform::Other {
+            has_gpu_module_feature,
+        } => has_gpu_module_feature && has_vulkan_backend() && runtime_ready(),
     }
-    has_gpu_module_feature && has_vulkan_backend() && runtime_ready()
 }
 
 /// Whether GPU embedding is persistently disabled by company policy or `library.embed_gpu = false` in `state`
@@ -1072,9 +1084,21 @@ mod tests {
 
     #[test]
     fn macos_metal_is_not_blocked_by_missing_vulkan_module() {
-        assert!(gpu_installed_with(true, false, || false, || true));
-        assert!(!gpu_installed_with(true, false, || false, || false));
-        assert!(!gpu_installed_with(false, true, || false, || true));
-        assert!(gpu_installed_with(false, true, || true, || true));
+        assert!(gpu_installed_with(GpuPlatform::MacOs, || false, || true));
+        assert!(!gpu_installed_with(GpuPlatform::MacOs, || false, || false));
+        assert!(!gpu_installed_with(
+            GpuPlatform::Other {
+                has_gpu_module_feature: true
+            },
+            || false,
+            || true
+        ));
+        assert!(gpu_installed_with(
+            GpuPlatform::Other {
+                has_gpu_module_feature: true
+            },
+            || true,
+            || true
+        ));
     }
 }

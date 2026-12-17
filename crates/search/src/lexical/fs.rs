@@ -172,6 +172,7 @@ fn write_meta_payload(dir: &Path, payload: &str) -> Result<()> {
             .map_err(|e| e.error)
             .with_context(|| format!("persist {}", target.display()))?;
         if let Ok(d) = fs::File::open(dir) {
+            // lint-ignore: let-underscore-write - best-effort parent directory sync after atomic persist
             let _ = d.sync_all();
         }
     }
