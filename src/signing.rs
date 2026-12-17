@@ -266,7 +266,7 @@ pub fn fetch_text_with_limit(url: &str, user_agent: &str, max_bytes: u64) -> Res
     use ureq::ResponseExt as _;
     ensure!(
         valid_download_url(url),
-        "refused to fetch {url}: release files must come over HTTPS"
+        "refused to fetch {url}: release files must come over HTTPS only"
     );
     let response = crate::models::agent()
         .get(url)

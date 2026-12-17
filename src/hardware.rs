@@ -112,7 +112,8 @@ pub fn vulkan_loader_present() -> bool {
             .and_then(|p| p.parent().map(|d| d.join("vulkan-1.dll")))
             .is_some_and(|p| p.is_file());
         let sys = std::env::var_os("SystemRoot")
-            .or_else(|| std::env::var_os("WINDIR"))
+            .filter(|v| !v.is_empty())
+            .or_else(|| std::env::var_os("WINDIR").filter(|v| !v.is_empty()))
             .map(PathBuf::from)
             .unwrap_or_else(|| PathBuf::from(r"C:\Windows"))
             .join("System32")

@@ -64,6 +64,11 @@ fn file(state: &Path) -> std::path::PathBuf {
     state.join("memory-clean.json")
 }
 
+fn lock_clean_state(state: &Path) -> Result<crate::session_context::FileLock> {
+    footnote_core::state::ensure_private_dir(state)?;
+    crate::session_context::lock_file_exclusive(&state.join("memory-clean.lock"))
+}
+
 fn read_state(state: &Path) -> Value {
     std::fs::read(file(state))
         .ok()
@@ -90,6 +95,7 @@ pub(crate) fn start_if_due(state: &Path, interval_days: u64) -> Result<()> {
     if interval_days == 0 || std::env::var_os("FOOTNOTE_NO_LIVE_FETCH").is_some() {
         return Ok(());
     }
+    let lock = lock_clean_state(state)?;
     let mut st = read_state(state);
     let now = today();
     match st["next_due"].as_str() {
@@ -102,6 +108,7 @@ pub(crate) fn start_if_due(state: &Path, interval_days: u64) -> Result<()> {
     }
     st["next_due"] = json!(days_after(now, 1)); // claimed; the run moves it on
     write_state(state, &st)?;
+    drop(lock);
     crate::hook::spawn_background(
         Command::new(std::env::current_exe()?).args(["memory-clean", "--scheduled"]),
     )
@@ -274,6 +281,7 @@ pub fn run_with_options(opts: &Options<'_>) -> Result<Value> {
         opts.code_db,
     );
     if opts.scheduled {
+        let _lock = lock_clean_state(&state)?;
         let interval = settings["clean_days"].as_u64().unwrap_or(7);
         let st = next_state(read_state(&state), &outcome, today(), interval);
         write_state(&state, &st)?;
@@ -286,7 +294,11 @@ fn norm_path_key(p: &Path) -> String {
         .unwrap_or_else(|_| p.to_path_buf())
         .to_string_lossy()
         .replace('\\', "/");
-    let s = s.strip_prefix("//?/").unwrap_or(&s);
+    let s = if let Some(rest) = s.strip_prefix("//?/UNC/") {
+        format!("//{rest}")
+    } else {
+        s.strip_prefix("//?/").unwrap_or(&s).to_string()
+    };
     let s = s.trim_end_matches('/');
     if cfg!(windows) {
         s.to_ascii_lowercase()
@@ -298,20 +310,29 @@ fn norm_path_key(p: &Path) -> String {
 /// Locate the Code Graph SQLite DB for `root` in `<state>/code/` without requiring the `code` feature (#86).
 fn find_code_db(state: &Path, root: &Path, explicit: Option<&Path>) -> Option<std::path::PathBuf> {
     if let Some(p) = explicit {
-        return p.is_file().then(|| p.to_path_buf());
+        return (footnote_core::no_links(p).is_ok() && p.is_file()).then(|| p.to_path_buf());
+    }
+    #[cfg(feature = "code")]
+    if let Ok(direct) = crate::app::code_db_in(state, root)
+        && footnote_core::no_links(&direct).is_ok()
+        && direct.is_file()
+    {
+        return Some(direct);
     }
     let abs = std::path::absolute(root).ok()?;
     let key = footnote_core::hash(abs.to_string_lossy().as_bytes());
     let direct = state.join("code").join(format!("{}.db", &key[..16]));
-    if direct.is_file() {
+    if footnote_core::no_links(&direct).is_ok() && direct.is_file() {
         return Some(direct);
     }
     // Fallback: match normalized `meta.root` across `<state>/code/*.db` to tolerate Windows `/` vs `\` differences.
     let target_key = norm_path_key(&abs);
-    let entries = std::fs::read_dir(state.join("code")).ok()?;
+    let code_dir = state.join("code");
+    footnote_core::no_links(&code_dir).ok()?;
+    let entries = std::fs::read_dir(&code_dir).ok()?;
     for entry in entries.flatten() {
         let path = entry.path();
-        if !path.extension().is_some_and(|x| x == "db") {
+        if !path.extension().is_some_and(|x| x == "db") || footnote_core::no_links(&path).is_err() {
             continue;
         }
         let Ok(conn) = rusqlite::Connection::open_with_flags(
@@ -469,10 +490,12 @@ fn sweep_with_conn(
 
     let mut loaded: Vec<(String, footnote_memory::RepoAnchorContext)> = Vec::new();
     for (name, repo_root) in targets {
-        let graph_db = find_code_db(state, &repo_root, code_db);
-        if let Ok(ctx) = footnote_memory::RepoAnchorContext::load(&repo_root, graph_db.as_deref()) {
-            loaded.push((name, ctx));
+        if !repo_root.is_dir() {
+            continue;
         }
+        let graph_db = find_code_db(state, &repo_root, code_db);
+        let ctx = footnote_memory::RepoAnchorContext::load(&repo_root, graph_db.as_deref())?;
+        loaded.push((name, ctx));
     }
     let refs: Vec<(&str, &footnote_memory::RepoAnchorContext)> = loaded
         .iter()
@@ -1092,7 +1115,7 @@ fn apply_merges(db: &Path, settings: &Value, groups: &[Group]) -> Result<(Vec<Va
         .filter_map(|m| m.as_str().map(std::path::PathBuf::from))
         .collect();
     if !done.is_empty() && !models.is_empty() {
-        let _ = crate::semantic::rebuild(&mut w, &models);
+        crate::semantic::rebuild(&mut w, &models)?;
     }
     Ok((done, failed))
 }
@@ -2719,6 +2742,15 @@ mod tests {
         assert!(
             !retired.contains_key(&12),
             "newest duplicate must stay: {retired:?}"
+        );
+    }
+
+    #[test]
+    fn find_code_db_handles_unc_key_and_rejects_symlinks() {
+        let unc = super::norm_path_key(Path::new(r"\\?\UNC\server\share\repo"));
+        assert!(
+            !unc.contains("unc/") && unc.starts_with("//server/share/repo"),
+            "UNC prefix must normalize to //server/share/repo, got {unc}"
         );
     }
 }

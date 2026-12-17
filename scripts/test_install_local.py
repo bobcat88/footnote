@@ -261,6 +261,87 @@ class TestInstallLocal(unittest.TestCase):
             self.assertTrue(rotated.is_file())
             self.assertEqual(rotated.read_bytes(), b"old-launcher")
 
+    def test_install_binary_rolls_back_when_copy_fails(self) -> None:
+        from unittest import mock
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            built = root / "footnote.exe"
+            built.write_bytes(b"new-bin")
+            install_dir = root / "install"
+            install_dir.mkdir()
+            dest = install_dir / "footnote.exe"
+            dest.write_bytes(b"old-bin")
+
+            with mock.patch.object(install_local.shutil, "copy2", side_effect=OSError("disk full")):
+                with self.assertRaises(OSError):
+                    install_local.install_binary(built, install_dir, now=dt.datetime(2026, 12, 17, 10, 0, 0))
+            self.assertTrue(dest.is_file(), "existing binary must be restored on copy2 failure")
+            self.assertEqual(dest.read_bytes(), b"old-bin")
+
+    def test_set_aside_avoids_same_second_collision(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            d = Path(tmp)
+            now = dt.datetime(2026, 12, 17, 10, 0, 0)
+            (d / "llama.dll.replaced-20261217-100000").write_bytes(b"first")
+            dll = d / "llama.dll"
+            dll.write_bytes(b"second")
+            moved = install_local.set_aside([dll], now=now)
+            self.assertEqual(len(moved), 1)
+            self.assertNotEqual(moved[0].name, "llama.dll.replaced-20261217-100000")
+            self.assertEqual((d / "llama.dll.replaced-20261217-100000").read_bytes(), b"first")
+            self.assertEqual(moved[0].read_bytes(), b"second")
+
+    def test_has_binary_markers_streams_without_read_bytes(self) -> None:
+        from unittest import mock
+
+        with tempfile.TemporaryDirectory() as tmp:
+            exe = Path(tmp) / "footnote.exe"
+            # Put marker across a 1 MiB chunk boundary to verify overlap handling too.
+            exe.write_bytes(b"A" * ((1 << 20) - 5) + b"footnote_gguf" + b"B" * 100)
+            with mock.patch.object(Path, "read_bytes", side_effect=AssertionError("must not read whole file")):
+                self.assertTrue(install_local._has_binary_markers(exe))
+
+    def test_install_gguf_runtime_without_llama_does_not_crash(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            exe = root / "footnote.exe"
+            exe.write_bytes(b"exe")
+            target = root / "target"
+            calls = []
+
+            def fake_run(cmd, **kwargs):
+                calls.append(cmd)
+                if cmd[0] == "cargo":
+                    return subprocess.CompletedProcess(cmd, 0, "", "")
+                return subprocess.CompletedProcess(cmd, 0, json.dumps({"note": "built without llama"}), "")
+
+            res = install_local.install_gguf_runtime(exe, target, {}, runner=fake_run)
+            self.assertIsNone(res)
+
+    def test_place_gguf_runtime_rejects_symlinks(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            real = root / "real.dll"
+            real.write_bytes(b"dll")
+            sym = root / "footnote_gguf.dll"
+            try:
+                sym.symlink_to(real)
+            except OSError:
+                self.skipTest("symlink privilege unavailable")
+            offer = {
+                "plugin": {
+                    "id": "gguf-runtime",
+                    "name": "GGUF runtime",
+                    "platform": "windows-x64",
+                    "version": "0.17.0",
+                    "abi_version": 1,
+                    "files": ["footnote_gguf.dll"],
+                }
+            }
+            with self.assertRaises(RuntimeError):
+                install_local.place_gguf_runtime(offer, {"footnote_gguf.dll": sym}, root / "state", now=1)
+
 
 if __name__ == "__main__":
     unittest.main()

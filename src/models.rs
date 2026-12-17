@@ -474,18 +474,9 @@ pub(crate) fn parse_checksum(text: &str) -> Result<String> {
 }
 
 /// Read `url` as text, sending `user_agent`. The address is checked before any request: HTTPS only (and loopback in
-/// debug builds, for tests).
+/// debug builds, for tests), redirects cannot leave HTTPS, non-2xx statuses fail, and responses over 1 MiB are refused.
 pub(crate) fn get_text(url: &str, user_agent: &str) -> Result<String> {
-    ensure!(
-        crate::signing::valid_download_url(url),
-        "refused to read {url}: release files come over HTTPS only"
-    );
-    let mut r = agent()
-        .get(url)
-        .header("User-Agent", user_agent)
-        .call()
-        .with_context(|| format!("read {url}"))?;
-    Ok(r.body_mut().read_to_string()?)
+    crate::signing::fetch_text_with_limit(url, user_agent, 1024 * 1024)
 }
 
 /// One download checked before it is placed (see [`fetch_verified`]).
@@ -1967,5 +1958,47 @@ mod tests {
         if linked {
             assert!(super::import_checked(&state, &sym, &|_| Ok(Some(384))).is_err());
         }
+    }
+
+    #[test]
+    fn get_text_rejects_oversized_and_http_error_status() {
+        use std::io::{Read, Write};
+        use std::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let srv = std::thread::spawn(move || {
+            for _ in 0..2 {
+                if let Ok((mut stream, _)) = listener.accept() {
+                    let mut buf = [0u8; 1024];
+                    let n = stream.read(&mut buf).unwrap_or(0);
+                    let req = String::from_utf8_lossy(&buf[..n]);
+                    if req.contains("GET /big") {
+                        let body = vec![b'a'; 1024 * 1024 + 64];
+                        let header = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                            body.len()
+                        );
+                        let _ = stream.write_all(header.as_bytes());
+                        let _ = stream.write_all(&body);
+                    } else {
+                        let resp = "HTTP/1.1 404 Not Found\r\nContent-Length: 3\r\nConnection: close\r\n\r\n404";
+                        let _ = stream.write_all(resp.as_bytes());
+                    }
+                }
+            }
+        });
+
+        let big_url = format!("http://{addr}/big");
+        assert!(
+            super::get_text(&big_url, "test").is_err(),
+            "oversized body must be rejected"
+        );
+        let err_url = format!("http://{addr}/missing");
+        assert!(
+            super::get_text(&err_url, "test").is_err(),
+            "non-2xx status must be rejected"
+        );
+        let _ = srv.join();
     }
 }

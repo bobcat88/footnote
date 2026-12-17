@@ -11,6 +11,8 @@ pub fn pick_home(
     userprofile: Option<OsString>,
     windows: bool,
 ) -> Option<PathBuf> {
+    let home = home.filter(|v| !v.is_empty());
+    let userprofile = userprofile.filter(|v| !v.is_empty());
     let chosen = if windows { userprofile.or(home) } else { home };
     chosen.map(PathBuf::from)
 }
@@ -61,5 +63,15 @@ mod tests {
     fn nothing_set_gives_none() {
         assert_eq!(pick_home(None, None, true), None);
         assert_eq!(pick_home(None, None, false), None);
+    }
+
+    #[test]
+    fn empty_env_is_ignored() {
+        assert_eq!(pick_home(os(""), None, false), None);
+        assert_eq!(pick_home(os(""), os(""), true), None);
+        assert_eq!(
+            pick_home(os("C:/msys/home/x"), os(""), true),
+            Some(PathBuf::from("C:/msys/home/x"))
+        );
     }
 }

@@ -20,8 +20,7 @@
     "src/run/repeat.rs": 1,
     "src/run/runner.rs": 5,
     "src/session_context.rs": 1,
-    "src/status.rs": 1,
-    "src/update.rs": 2
+    "src/status.rs": 1
   },
   "no-module-mock": {
     "apps/launcher/src/ActivityWeek.test.jsx": 1,

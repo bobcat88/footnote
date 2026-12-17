@@ -56,11 +56,20 @@ def _has_gpu_dlls(install_dir: Path) -> bool:
 def _has_binary_markers(exe_path: Path) -> bool:
     if not exe_path.is_file():
         return False
+    overlap = max((len(m) for m in BINARY_MARKERS), default=1) - 1
+    tail = b""
     try:
-        data = exe_path.read_bytes()
+        with exe_path.open("rb") as f:
+            while True:
+                chunk = f.read(1 << 20)
+                if not chunk:
+                    return False
+                window = tail + chunk
+                if any(marker in window for marker in BINARY_MARKERS):
+                    return True
+                tail = window[-overlap:] if overlap > 0 else b""
     except OSError:
         return False
-    return any(marker in data for marker in BINARY_MARKERS)
 
 
 def _status_indicates_gpu_module(
@@ -189,6 +198,10 @@ def set_aside(paths: Sequence[Path], now: dt.datetime | None = None) -> list[Pat
     moved = []
     for p in paths:
         dest = p.with_name(f"{p.name}.replaced-{stamp}")
+        counter = 1
+        while dest.exists() or dest.is_symlink():
+            dest = p.with_name(f"{p.name}.replaced-{stamp}-{counter}")
+            counter += 1
         p.rename(dest)
         moved.append(dest)
     return moved
@@ -246,17 +259,57 @@ def file_sha256(path: Path) -> str:
     return h.hexdigest()
 
 
+def _reject_symlink(path: Path) -> None:
+    if path.is_symlink():
+        raise RuntimeError(f"refusing symlinked path: {path}")
+
+
+def _atomic_write_text(path: Path, text: str) -> None:
+    import tempfile
+
+    _reject_symlink(path)
+    fd, tmp_name = tempfile.mkstemp(dir=path.parent, prefix=f".{path.name}.", suffix=".tmp")
+    tmp = Path(tmp_name)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            f.write(text)
+            f.flush()
+            os.fsync(f.fileno())
+        os.replace(tmp, path)
+    except BaseException:
+        tmp.unlink(missing_ok=True)
+        raise
+
+
 def place_gguf_runtime(offer: Mapping[str, Any], built: Mapping[str, Path], state_dir: Path, now: int) -> Path:
     """Place the runtime files the engine's offer names (its CPU module for this processor) and the install receipt, as
     `footnote plugins install gguf-runtime` writes them. Returns the receipt path."""
+    import tempfile
+
     plugin = offer["plugin"]
     names = list(plugin["files"])
-    dest = state_dir / "plugins" / plugin["id"]
+    _reject_symlink(state_dir)
+    plugins_dir = state_dir / "plugins"
+    _reject_symlink(plugins_dir)
+    dest = plugins_dir / plugin["id"]
+    _reject_symlink(dest)
     dest.mkdir(parents=True, exist_ok=True)
     for name in names:
         if name not in built:
             raise RuntimeError(f"the runtime build has no {name}")
-        shutil.copy2(built[name], dest / name)
+        src = built[name]
+        _reject_symlink(src)
+        target = dest / name
+        _reject_symlink(target)
+        fd, tmp_name = tempfile.mkstemp(dir=dest, prefix=f".{name}.", suffix=".tmp")
+        os.close(fd)
+        tmp = Path(tmp_name)
+        try:
+            shutil.copy2(src, tmp)
+            os.replace(tmp, target)
+        except BaseException:
+            tmp.unlink(missing_ok=True)
+            raise
     # A library the receipt does not list would make the engine refuse the folder.
     for stray in dest.iterdir():
         if (stray.suffix.lower() in (".dll", ".so") or ".so." in stray.name.lower()) and stray.name not in names:
@@ -272,7 +325,7 @@ def place_gguf_runtime(offer: Mapping[str, Any], built: Mapping[str, Path], stat
         ],
     }
     path = dest / "installed.json"
-    path.write_text(json.dumps(receipt, indent=2), encoding="utf-8")
+    _atomic_write_text(path, json.dumps(receipt, indent=2))
     return path
 
 
@@ -281,7 +334,7 @@ def install_gguf_runtime(
     target_dir: Path,
     env: Mapping[str, str],
     runner: Callable[..., subprocess.CompletedProcess[str]] = subprocess.run,
-) -> Path:
+) -> Path | None:
     """Build crates/gguf-runtime and place it for the installed engine."""
     res = runner(["cargo", "build", "--locked", "--release", "--manifest-path", str(RUNTIME_MANIFEST)], env=dict(env), check=False)
     if res.returncode != 0:
@@ -289,9 +342,13 @@ def install_gguf_runtime(
     offer_res = runner(
         [str(exe_path), "plugins", "install", "gguf-runtime"], capture_output=True, text=True, encoding="utf-8", check=False
     )
+    if offer_res.returncode != 0:
+        raise RuntimeError(f"querying gguf-runtime offer failed (exit {offer_res.returncode}): {offer_res.stderr.strip()}")
     offer = json.loads(offer_res.stdout)
     if not offer.get("needs_consent") and offer.get("installed"):
         raise RuntimeError("the engine installed the GGUF runtime itself (company pre-approval); nothing to place")
+    if "plugin" not in offer:
+        return None
     return place_gguf_runtime(offer, runtime_build_files(target_dir), default_state_dir(), int(dt.datetime.now().timestamp()))
 
 
@@ -303,6 +360,7 @@ def install_binary(
     """Rotate any existing binary to .replaced-<timestamp> and copy the new one."""
     install_dir.mkdir(parents=True, exist_ok=True)
     dest = install_dir / built_exe.name
+    backup: Path | None = None
     if dest.exists():
         stamp = (now or dt.datetime.now()).strftime("%Y%m%d-%H%M%S")
         backup = install_dir / f"{built_exe.name}.replaced-{stamp}"
@@ -311,7 +369,12 @@ def install_binary(
             backup = install_dir / f"{built_exe.name}.replaced-{stamp}-{counter}"
             counter += 1
         dest.rename(backup)
-    shutil.copy2(built_exe, dest)
+    try:
+        shutil.copy2(built_exe, dest)
+    except BaseException:
+        if backup is not None and backup.exists() and not dest.exists():
+            backup.rename(dest)
+        raise
     return dest
 
 
@@ -441,7 +504,10 @@ def main(argv: Sequence[str] | None = None) -> int:
     verify_installed(installed_exe, expect_gpu_module=use_gpu_module)
     if args.gguf_runtime:
         receipt = install_gguf_runtime(installed_exe, runtime_target_dir(env), env)
-        print(f"Placed the GGUF runtime ({receipt})")
+        if receipt is not None:
+            print(f"Placed the GGUF runtime ({receipt})")
+        else:
+            print("Skipped GGUF runtime placement (engine built without llama)")
     print(f"Installed {installed_exe} (gpu_module={use_gpu_module})")
     if args.launcher:
         launcher_cmd = build_launcher_cmd()

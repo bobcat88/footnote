@@ -40,6 +40,9 @@ pub fn seen(state: &Path, project: &str, root: &str, agent: &str) -> Result<()> 
     }
     let dir = state.join("projects");
     footnote_core::state::ensure_private_dir(&dir)?;
+    let _lock = crate::session_context::lock_file_exclusive(
+        &dir.join(format!("{}.lock", file_name(project))),
+    )?;
     let path = dir.join(format!("{}.json", file_name(project)));
     let prev = fs::read(&path)
         .ok()
@@ -105,12 +108,28 @@ pub fn list(state: &Path, quick: bool) -> Result<Value> {
         .iter()
         .map(|p| p["path"].as_str().unwrap_or_default().to_string())
         .collect();
-    let gits: Vec<Option<Value>> = std::thread::scope(|s| {
-        let runs: Vec<_> = roots
-            .iter()
-            .map(|root| s.spawn(move || Path::new(root).is_dir().then(|| git_state(root))))
+    const LIST_GIT_WORKERS: usize = 8;
+    let next = std::sync::atomic::AtomicUsize::new(0);
+    let mut gits: Vec<Option<Value>> = vec![None; roots.len()];
+    std::thread::scope(|s| {
+        let workers: Vec<_> = (0..roots.len().min(LIST_GIT_WORKERS))
+            .map(|_| {
+                s.spawn(|| {
+                    let mut done = Vec::new();
+                    loop {
+                        let i = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                        let Some(root) = roots.get(i) else { break };
+                        done.push((i, Path::new(root).is_dir().then(|| git_state(root))));
+                    }
+                    done
+                })
+            })
             .collect();
-        runs.into_iter().map(|h| h.join().ok().flatten()).collect()
+        for w in workers {
+            for (i, git) in w.join().unwrap_or_default() {
+                gits[i] = git;
+            }
+        }
     });
     for ((p, root), git) in projects.iter_mut().zip(&roots).zip(gits) {
         let name = p["name"].as_str().unwrap_or_default().to_string();
@@ -182,6 +201,8 @@ pub fn add(state: &Path, folder: &str) -> Result<Value> {
 /// starts a session there; its memories stay. Unignored, it comes back with its next session.
 pub fn ignore(state: &Path, project: &str, on: bool) -> Result<Value> {
     anyhow::ensure!(!project.trim().is_empty(), "name a project");
+    footnote_core::state::ensure_private_dir(state)?;
+    let _lock = crate::session_context::lock_file_exclusive(&state.join("projects-ignored.lock"))?;
     let mut names = ignored(state);
     if on {
         names.insert(project.to_string());
@@ -408,7 +429,7 @@ fn run_push(root: &str, args: &[String]) -> Result<()> {
         s
     });
     let Some(status) = child.wait_timeout(COMMIT_TIMEOUT)? else {
-        let _ = child.kill();
+        footnote_core::kill_process_tree(&mut child);
         let _ = child.wait();
         anyhow::bail!(
             "`git push` was stopped after {} minutes",
@@ -514,7 +535,7 @@ fn run_agent_command(
         s
     });
     let Some(status) = child.wait_timeout(COMMIT_TIMEOUT)? else {
-        let _ = child.kill();
+        footnote_core::kill_process_tree(&mut child);
         let _ = child.wait();
         anyhow::bail!(
             "`{agent}` was stopped after {} minutes",
@@ -591,6 +612,11 @@ pub fn turn_with_model(
     if ignored(state).contains(project) {
         return Ok(());
     }
+    let sessions_dir = state.join("agent-sessions");
+    footnote_core::state::ensure_private_dir(&sessions_dir)?;
+    let _lock = crate::session_context::lock_file_exclusive(
+        &sessions_dir.join(format!("{}.lock", file_name(project))),
+    )?;
     let prev = last_session(state, project).filter(|l| l["session"] == session);
     let agent = if agent.is_empty() {
         prev.as_ref()
@@ -1344,5 +1370,29 @@ mod tests {
         let s3 = super::git_state(root_str);
         assert!(s3["uncommitted"].is_null(), "{s3}");
         assert_eq!(s3["unpushed"], 1, "{s3}");
+    }
+
+    #[test]
+    fn concurrent_ignore_preserves_all_updates_via_lock() {
+        let t = tempfile::tempdir().unwrap();
+        let state = t.path();
+        std::thread::scope(|s| {
+            for i in 0..8 {
+                s.spawn(move || {
+                    super::ignore(state, &format!("proj-{i}"), true).unwrap();
+                });
+            }
+        });
+        let got = super::ignored(state);
+        for i in 0..8 {
+            assert!(
+                got.contains(&format!("proj-{i}")),
+                "lost proj-{i} in concurrent ignore RMW: {got:?}"
+            );
+        }
+        assert!(
+            state.join("projects-ignored.lock").is_file(),
+            "projects-ignored RMW must use a lock file"
+        );
     }
 }
