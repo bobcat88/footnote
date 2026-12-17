@@ -995,6 +995,25 @@ fn branch_cue_surfaces_locked_decision_fix_anchored_respects_budget_scope_dedup_
     assert!(!start_ctx.contains("Other-repo locked note"));
     assert!(!start_ctx.contains("Old session note"));
 
+    let Repo::Read(mut facts) = read_repo(&repo.to_string_lossy()) else {
+        panic!("expected repo facts");
+    };
+    facts.head = HeadState::Branch("feat/auth-88;marker".into());
+    let (title, hits) = collect_branch_cue_candidates(
+        &state,
+        &settings,
+        &db,
+        None,
+        "cue-alpha",
+        "unsafe-label",
+        &facts,
+        &[],
+    )
+    .unwrap()
+    .expect("branch cue without the unsafe label");
+    assert_eq!(title, "Branch context memories");
+    assert!(!hits.is_empty());
+
     // 2. Prompt on the SAME branch does not re-trigger branch cue.
     let same_branch = handle(
         &state,
@@ -1256,12 +1275,12 @@ fn manifest_scripts_reads_plain_files_and_rejects_links() {
     fs::create_dir_all(&real_root).unwrap();
     fs::write(
         real_root.join("package.json"),
-        r#"{"scripts":{"test":"vitest","build":"vite build"}}"#,
+        r#"{"scripts":{"test":"vitest","build":"vite build","lint:fix":"lint","bad\nname":"fixture","bad;name":"fixture","bad\u001bname":"fixture","bad\u2028name":"fixture"}}"#,
     )
     .unwrap();
     assert_eq!(
         super::workspace::manifest_scripts(&real_root).as_deref(),
-        Some("build, test")
+        Some("build, lint:fix, test")
     );
 
     let linked_root = t.path().join("linked");
@@ -1284,7 +1303,11 @@ fn manifest_scripts_reads_plain_files_and_rejects_links() {
 
     let real_mk = t.path().join("real_mk");
     fs::create_dir_all(&real_mk).unwrap();
-    fs::write(real_mk.join("Makefile"), "lint:\n\techo ok\n").unwrap();
+    fs::write(
+        real_mk.join("Makefile"),
+        "lint:\n\techo ok\nbad;generate:\nbad\x1btarget:\nbad\u{2028}target:\n",
+    )
+    .unwrap();
     assert_eq!(
         super::workspace::manifest_scripts(&real_mk).as_deref(),
         Some("lint")
@@ -1305,6 +1328,18 @@ fn manifest_scripts_reads_plain_files_and_rejects_links() {
     assert!(
         super::workspace::manifest_scripts(&linked_mk).is_none(),
         "linked Makefile root must be rejected"
+    );
+    assert!(super::workspace::top_level_entries(&linked_mk, "").is_none());
+    assert_eq!(
+        super::workspace::top_level_entries(t.path(), "").as_deref(),
+        Some("real/, real_mk/")
+    );
+    fs::write(real_root.join("bad;name.txt"), "").unwrap();
+    fs::write(real_root.join("ignored.txt"), "").unwrap();
+    fs::write(real_root.join(".footnoteignore"), "ignored.txt\n").unwrap();
+    assert_eq!(
+        super::workspace::top_level_entries(&real_root, "").as_deref(),
+        Some("package.json")
     );
 }
 

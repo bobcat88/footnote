@@ -1,5 +1,5 @@
 #[cfg(feature = "library")]
-use super::pre_tool::{hook_tool_input, hook_tool_name, is_shell_tool};
+use super::pre_tool::{hook_tool_input_value, hook_tool_name, is_shell_tool};
 use super::{Event, Session, Settings};
 use serde_json::Value;
 use std::{fs, io::Read, path::Path};
@@ -203,7 +203,31 @@ pub(super) fn scan_skills(state: &Path, st: &mut Session, e: &Event, project: &s
 
 #[cfg(feature = "library")]
 pub(super) fn is_footnote_mcp_server(server: &str) -> bool {
-    server == "footnote" || server.starts_with("footnote-") || server.starts_with("footnote_")
+    matches!(server, "footnote" | "footnote-memory" | "footnote_memory")
+}
+
+#[cfg(feature = "library")]
+fn is_flat_footnote_mcp_call(call: &str) -> bool {
+    // A single underscore also occurs inside server names, so check the tool name too.
+    ["footnote_", "footnote-memory_", "footnote_memory_"]
+        .into_iter()
+        .filter_map(|prefix| call.strip_prefix(prefix))
+        .any(|tool| {
+            matches!(
+                tool.strip_prefix("footnote_").unwrap_or(tool),
+                "recall"
+                    | "get"
+                    | "info"
+                    | "wake_up"
+                    | "remember"
+                    | "forget"
+                    | "tag"
+                    | "route"
+                    | "pack"
+                    | "code"
+                    | "skill_edit"
+            )
+        })
 }
 
 #[cfg(feature = "library")]
@@ -390,14 +414,12 @@ pub(super) fn split_shell_commands(cmd: &str, syntax: ShellSyntax) -> Vec<Vec<St
             frame.word.get_or_insert_with(String::new).push(c);
         }
     }
-    if cmd.len() > MAX_SHELL_BYTES {
-        // The last word may be truncated. The earlier words still identify a command.
-        for frame in frames.iter_mut().rev() {
+    for frame in frames.iter_mut().rev() {
+        if cmd.len() > MAX_SHELL_BYTES {
+            // The last word may be truncated. The earlier words still identify a command.
             frame.word = None;
-            frame.flush_command(&mut commands);
         }
-    } else if frames.len() == 1 && frames[0].quote.is_none() {
-        frames[0].flush_command(&mut commands);
+        frame.flush_command(&mut commands);
     }
     commands
 }
@@ -567,8 +589,12 @@ pub(super) fn shell_network_source(mut args: &[String], depth: u8) -> Option<Str
                 return None;
             }
             let script = shell_command_script(syntax, rest)?;
+            // PowerShell treats all remaining arguments as the -Command script.
+            if syntax == ShellSyntax::PowerShell && script.len() > 1 {
+                return shell_network_downloader(&script.join(" "), syntax, depth + 1);
+            }
             return shell_network_downloader(script.first()?, syntax, depth + 1).or_else(|| {
-                if syntax != ShellSyntax::Posix && script.len() > 1 {
+                if syntax == ShellSyntax::Cmd && script.len() > 1 {
                     shell_network_source(script, depth + 1)
                 } else {
                     None
@@ -648,21 +674,17 @@ pub(super) fn untrusted_tool_source(tool: &str, cmd: Option<&str>) -> Option<Str
     }
     for (prefix, sep) in [("mcp__", "__"), ("mcp.", "."), ("mcp:", ":")] {
         if let Some(rest) = low.strip_prefix(prefix) {
-            let server = rest.split(sep).next().unwrap_or("");
-            if !server.is_empty() && !is_footnote_mcp_server(server) {
-                return Some(trimmed.to_string());
-            }
-            return None;
+            let (server, name) = rest.rsplit_once(sep)?;
+            return (!server.is_empty() && !name.is_empty() && !is_footnote_mcp_server(server))
+                .then(|| trimmed.to_string());
         }
     }
     if let Some(rest) = low.strip_prefix("mcp_") {
         let (server, name) = rest.split_once('_')?;
-        return (!server.is_empty() && !name.is_empty() && !is_footnote_mcp_server(server))
+        return (!server.is_empty() && !name.is_empty() && !is_flat_footnote_mcp_call(rest))
             .then(|| trimmed.to_string());
     }
-    if (trimmed.is_empty()
-        || matches!(low.as_str(), "exec_command" | "pwsh" | "cmd")
-        || is_shell_tool(trimmed))
+    if (trimmed.is_empty() || matches!(low.as_str(), "pwsh" | "cmd") || is_shell_tool(trimmed))
         && let Some(c) = cmd
     {
         let syntax = match low.as_str() {
@@ -676,19 +698,43 @@ pub(super) fn untrusted_tool_source(tool: &str, cmd: Option<&str>) -> Option<Str
 }
 
 #[cfg(feature = "library")]
-pub(super) fn command_from_input(input: &serde_json::Map<String, Value>) -> Option<&str> {
-    ["command", "CommandLine", "cmd", "script"]
-        .into_iter()
-        .find_map(|k| input.get(k).and_then(Value::as_str))
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
+fn untrusted_call_input(tool: &str, input: &Value) -> Option<String> {
+    let classify = |command: &Value| match command {
+        Value::Array(_) if is_shell_tool(tool) => untrusted_command_value(command),
+        _ => untrusted_tool_source(tool, command.as_str()),
+    };
+    if let Some(fields) = input.as_object() {
+        return ["command", "CommandLine", "cmd", "script", "input"]
+            .into_iter()
+            .filter_map(|key| fields.get(key))
+            .find_map(classify)
+            .or_else(|| untrusted_tool_source(tool, None));
+    }
+    classify(input)
 }
 
 #[cfg(feature = "library")]
 pub(super) fn untrusted_source_in_event(event: &Value) -> Option<String> {
     let tool = hook_tool_name(event);
-    let cmd = hook_tool_input(event).and_then(command_from_input);
-    untrusted_tool_source(tool, cmd)
+    untrusted_call_input(tool, hook_tool_input_value(event)).or_else(|| opaque_exec_source(tool))
+}
+
+#[cfg(feature = "library")]
+fn opaque_exec_source(tool: &str) -> Option<String> {
+    // Codex exec can dispatch tools through JavaScript. A shell parser cannot establish its provenance.
+    tool.eq_ignore_ascii_case("exec")
+        .then(|| "shell:exec".into())
+}
+
+#[cfg(feature = "library")]
+fn untrusted_codex_input(tool: &str, input: &Value) -> Option<String> {
+    if let Some(raw) = input.as_str()
+        && raw.trim_start().starts_with(['{', '['])
+        && let Ok(parsed) = serde_json::from_str::<Value>(raw)
+    {
+        return untrusted_call_input(tool, &parsed);
+    }
+    untrusted_call_input(tool, input)
 }
 
 #[cfg(feature = "library")]
@@ -779,18 +825,11 @@ pub(super) fn scan_untrusted_transcript(state: &Path, st: &mut Session, e: &Even
             v["payload"]["type"].as_str(),
             Some("function_call" | "custom_tool_call")
         ) {
-            let name = v["payload"]["name"].as_str().unwrap_or_default();
-            let args_cmd = v["payload"]["arguments"]
-                .as_str()
-                .and_then(|raw| serde_json::from_str::<Value>(raw).ok())
-                .and_then(|a| {
-                    a.as_object()
-                        .and_then(command_from_input)
-                        .map(str::to_string)
-                });
-            if let Some(src) = untrusted_tool_source(name, args_cmd.as_deref()) {
-                first_source = Some(src);
-            }
+            let payload = &v["payload"];
+            let name = payload["name"].as_str().unwrap_or_default();
+            first_source = untrusted_codex_input(name, &payload["arguments"])
+                .or_else(|| untrusted_codex_input(name, &payload["input"]))
+                .or_else(|| opaque_exec_source(name));
         } else if v["type"] == "PLANNER_RESPONSE" {
             if let Some(calls) = v["tool_calls"].as_array() {
                 for tc in calls {
@@ -809,8 +848,7 @@ pub(super) fn scan_untrusted_transcript(state: &Path, st: &mut Session, e: &Even
             for p in parts {
                 if p["type"] == "tool_use" {
                     let name = p["name"].as_str().unwrap_or_default();
-                    let cmd = p["input"].as_object().and_then(command_from_input);
-                    if let Some(src) = untrusted_tool_source(name, cmd) {
+                    if let Some(src) = untrusted_call_input(name, &p["input"]) {
                         first_source = Some(src);
                         break;
                     }

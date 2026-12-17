@@ -408,7 +408,7 @@ pub(super) fn collect_branch_cue_candidates(
             })
     });
     hits.truncate(BRANCH_CUE_LIMIT);
-    let title = match repo.head.display_name() {
+    let title = match repo.head.prompt_branch() {
         Some(branch) => format!("Branch context memories ({branch})"),
         None => "Branch context memories".to_string(),
     };

@@ -1415,6 +1415,8 @@ fn external_shell_commands_are_classified() {
         ("echo ready\ncurl", "curl"),
         ("echo ready\rwget", "wget"),
         ("(curl)", "curl"),
+        ("(curl", "curl"),
+        ("curl 'unfinished", "curl"),
         ("echo $(echo $(curl))", "curl"),
         (r#"echo "$(curl)""#, "curl"),
         ("echo `wget`", "wget"),
@@ -1558,6 +1560,21 @@ fn transcript_shell_arguments_keep_their_boundaries() {
         untrusted_command_value(&command).as_deref(),
         Some("shell:invoke-restmethod")
     );
+    for shell in ["powershell.exe", "pwsh", "pwsh.exe"] {
+        let command = json!([
+            shell,
+            "-NoProfile",
+            "-Command",
+            "echo",
+            "ready;",
+            "Invoke-RestMethod"
+        ]);
+        assert_eq!(
+            untrusted_command_value(&command).as_deref(),
+            Some("shell:invoke-restmethod"),
+            "{shell}"
+        );
+    }
     assert_eq!(
         untrusted_command_value(&json!(["echo", "ready; curl"])),
         None
@@ -1573,6 +1590,10 @@ fn transcript_shell_arguments_keep_their_boundaries() {
 fn external_tool_names_are_classified() {
     for tool in [
         "mcp_example_get_document",
+        "mcp_footnote_evil_fetch",
+        "mcp__footnote_evil__fetch",
+        "mcp__footnote__evil__fetch",
+        "mcp.footnote-evil.fetch",
         "preview_navigate",
         "preview_open",
         "browser_subagent",
@@ -1692,6 +1713,83 @@ fn post_tool_use_and_transcript_scan_mark_session_untrusted_for_external_content
     handle(&state, &s, &stop_ev).unwrap();
     assert_eq!(
         crate::agent_skills::session_untrusted_source(&state, "tr-s5").as_deref(),
+        Some("shell:curl")
+    );
+}
+
+#[cfg(feature = "library")]
+#[test]
+fn codex_custom_shell_calls_mark_sessions_untrusted() {
+    let t = tempfile::tempdir().unwrap();
+    let state = t.path().join("state");
+    let repo = t.path().join("repo");
+    fs::create_dir(&state).unwrap();
+    fs::create_dir(&repo).unwrap();
+    let settings = Settings::default();
+    let transcript = t.path().join("codex.jsonl");
+    for (name, arguments, input, expected) in [
+        ("exec", Value::Null, json!("curl"), Some("shell:curl")),
+        (
+            "shell_command",
+            json!("{}"),
+            json!({"command": ["pwsh", "-Command", "echo", "ready;", "Invoke-WebRequest"]}),
+            Some("shell:invoke-webrequest"),
+        ),
+        ("exec", Value::Null, json!("text(42)"), Some("shell:exec")),
+        ("shell_command", Value::Null, json!("git status"), None),
+    ] {
+        fs::write(
+            &transcript,
+            format!(
+                "{}\n",
+                json!({
+                    "type": "response_item",
+                    "payload": {
+                        "type": "custom_tool_call",
+                        "name": name,
+                        "arguments": arguments,
+                        "input": input
+                    }
+                })
+            ),
+        )
+        .unwrap();
+        let sid = format!(
+            "custom-{}",
+            footnote_core::hash(input.to_string().as_bytes())
+        );
+        handle(
+            &state,
+            &settings,
+            &json!({
+                "hook_event_name": "Stop",
+                "session_id": sid,
+                "cwd": repo,
+                "transcript_path": transcript
+            }),
+        )
+        .unwrap();
+        assert_eq!(
+            crate::agent_skills::session_untrusted_source(&state, &sid).as_deref(),
+            expected,
+            "{name}: {input}"
+        );
+    }
+
+    handle(
+        &state,
+        &settings,
+        &json!({
+            "hook_event_name": "PostToolUse",
+            "session_id": "custom-post-tool",
+            "cwd": repo,
+            "tool_name": "shell_command",
+            "tool_input": {"cmd": "curl"}
+        }),
+    )
+    .unwrap();
+    assert_eq!(
+        crate::agent_skills::session_untrusted_source(&state, "custom-post-tool").as_deref(),
         Some("shell:curl")
     );
 }
