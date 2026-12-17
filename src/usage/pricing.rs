@@ -1,0 +1,325 @@
+use anyhow::{Context, Result};
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
+
+pub(super) const PRICES: &str = "2026-11-25";
+
+pub(super) const LITELLM_URL: &str =
+    "https://raw.githubusercontent.com/BerriAI/litellm/main/model_prices_and_context_window.json";
+pub(super) const LITELLM_SITE: &str = "https://models.litellm.ai";
+
+#[derive(Clone, Copy, Serialize, Deserialize)]
+pub(super) struct Price {
+    pub(super) input: f64,
+    pub(super) write_5m: f64,
+    pub(super) write_1h: f64,
+    pub(super) read: f64,
+    pub(super) output: f64,
+}
+
+#[derive(Clone, Serialize, Deserialize, Default)]
+pub(super) struct LiteLlmCache {
+    pub(super) synced_at: String,
+    pub(super) models: HashMap<String, Price>,
+}
+
+pub(super) fn litellm_cache_path() -> Result<PathBuf> {
+    Ok(crate::state::state_dir()?
+        .join("usage")
+        .join("litellm_prices.json"))
+}
+
+pub(super) fn load_litellm_cache() -> Option<LiteLlmCache> {
+    let path = litellm_cache_path().ok()?;
+    let bytes = std::fs::read(path).ok()?;
+    serde_json::from_slice(&bytes).ok()
+}
+
+pub(super) fn write_litellm_cache(path: &Path, cache: &LiteLlmCache) -> Result<()> {
+    crate::atomic::write_bytes_atomic(path, &serde_json::to_vec(cache)?)
+}
+
+/// Download LiteLLM's public model price catalog and store a compact local cache for `footnote usage`.
+pub fn sync_prices() -> Result<Value> {
+    use ureq::tls::{RootCerts, TlsConfig, TlsProvider};
+    let agent = ureq::Agent::config_builder()
+        .tls_config(
+            TlsConfig::builder()
+                .provider(TlsProvider::Rustls)
+                .root_certs(RootCerts::PlatformVerifier)
+                .build(),
+        )
+        .timeout_global(Some(std::time::Duration::from_secs(20)))
+        .build()
+        .new_agent();
+    let bytes = agent
+        .get(LITELLM_URL)
+        .call()
+        .context("fetch LiteLLM model prices")?
+        .into_body()
+        .with_config()
+        .limit(32 * 1024 * 1024)
+        .read_to_vec()
+        .context("read LiteLLM model prices body")?;
+    let raw: HashMap<String, Value> =
+        serde_json::from_slice(&bytes).context("parse LiteLLM model prices JSON")?;
+    let mut models = HashMap::new();
+    for (k, v) in raw {
+        let Some(inp) = v.get("input_cost_per_token").and_then(Value::as_f64) else {
+            continue;
+        };
+        let Some(out) = v.get("output_cost_per_token").and_then(Value::as_f64) else {
+            continue;
+        };
+        if !(inp.is_finite() && out.is_finite() && inp >= 0.0 && out >= 0.0) {
+            continue;
+        }
+        let read = v
+            .get("cache_read_input_token_cost")
+            .and_then(Value::as_f64)
+            .filter(|x| x.is_finite() && *x >= 0.0)
+            .unwrap_or(inp);
+        let write_5m = v
+            .get("cache_creation_input_token_cost")
+            .and_then(Value::as_f64)
+            .filter(|x| x.is_finite() && *x >= 0.0)
+            .unwrap_or(inp);
+        let write_1h = v
+            .get("cache_creation_input_token_cost_above_1hr")
+            .and_then(Value::as_f64)
+            .filter(|x| x.is_finite() && *x >= 0.0)
+            .unwrap_or(write_5m);
+        models.insert(
+            k.to_ascii_lowercase(),
+            Price {
+                input: inp * 1e6,
+                write_5m: write_5m * 1e6,
+                write_1h: write_1h * 1e6,
+                read: read * 1e6,
+                output: out * 1e6,
+            },
+        );
+    }
+    let synced_at = time::OffsetDateTime::now_utc().date().to_string();
+    let count = models.len();
+    let cache = LiteLlmCache {
+        synced_at: synced_at.clone(),
+        models,
+    };
+    let path = litellm_cache_path()?;
+    write_litellm_cache(&path, &cache)?;
+    Ok(json!({
+        "source": "LiteLLM",
+        "url": LITELLM_SITE,
+        "synced_at": synced_at,
+        "models": count,
+    }))
+}
+
+pub(super) fn litellm_price_lookup(cache: &LiteLlmCache, model: &str) -> Option<Price> {
+    let m = model.to_ascii_lowercase();
+    if let Some(&p) = cache.models.get(&m) {
+        return Some(p);
+    }
+    // Strip common effort suffixes (e.g. `-xhigh`, `-high`, `-medium`, `-low`, `-minimal`).
+    let mut stripped = m.as_str();
+    for suffix in ["-xhigh", "-high", "-medium", "-low", "-minimal"] {
+        if let Some(s) = stripped.strip_suffix(suffix) {
+            stripped = s;
+            break;
+        }
+    }
+    if let Some(&p) = cache.models.get(stripped) {
+        return Some(p);
+    }
+    // Try `provider/model` keys in LiteLLM (e.g. `anthropic/claude-...`, `vertex_ai/gemini-...`).
+    for prefix in [
+        "anthropic/",
+        "openai/",
+        "gemini/",
+        "vertex_ai/",
+        "deepseek/",
+    ] {
+        if let Some(&p) = cache.models.get(&format!("{prefix}{stripped}")) {
+            return Some(p);
+        }
+    }
+    None
+}
+
+pub(super) static LITELLM_ACTIVE: std::sync::RwLock<Option<LiteLlmCache>> =
+    std::sync::RwLock::new(None);
+pub(super) static BUNDLED_LITELLM: std::sync::OnceLock<Option<LiteLlmCache>> =
+    std::sync::OnceLock::new();
+
+pub(super) fn bundled_litellm() -> Option<&'static LiteLlmCache> {
+    BUNDLED_LITELLM
+        .get_or_init(|| serde_json::from_str(include_str!("../litellm_bundled.json")).ok())
+        .as_ref()
+}
+
+pub(super) const fn p(input: f64, write_5m: f64, write_1h: f64, read: f64, output: f64) -> Price {
+    Price {
+        input,
+        write_5m,
+        write_1h,
+        read,
+        output,
+    }
+}
+
+/// A model id prefix, its price, and the price for prompts above a number of tokens.
+pub(super) type Row = (&'static str, Price, Option<(u64, Price)>);
+
+pub(super) const TABLE: &[Row] = &[
+    ("claude-fable-5-2", p(8.0, 10.0, 16.0, 0.20, 40.0), None),
+    ("claude-fable-5-1", p(10.0, 12.5, 20.0, 0.25, 50.0), None),
+    ("claude-fable-5", p(10.0, 12.5, 20.0, 1.0, 50.0), None),
+    ("claude-opus-5-5", p(4.0, 5.0, 8.0, 0.20, 20.0), None),
+    ("claude-opus-5", p(5.0, 6.25, 10.0, 0.50, 25.0), None),
+    ("claude-opus-4", p(5.0, 6.25, 10.0, 0.50, 25.0), None),
+    ("claude-sonnet-5-5", p(2.0, 2.5, 4.0, 0.10, 10.0), None),
+    ("claude-sonnet-5", p(2.0, 2.5, 4.0, 0.20, 10.0), None),
+    ("claude-sonnet-4", p(3.0, 3.75, 6.0, 0.30, 15.0), None),
+    (
+        "claude-haiku-5-5",
+        p(0.10, 0.125, 0.20, 0.01, 0.50),
+        Some((100_000, p(0.50, 0.625, 1.0, 0.05, 2.50))),
+    ),
+    ("claude-haiku-4-5", p(1.0, 1.25, 2.0, 0.10, 5.0), None),
+    // OpenAI has no cache-write price: written tokens are plain input there.
+    (
+        "gpt-6.2-sol",
+        p(2.0, 2.0, 2.0, 0.10, 10.0),
+        Some((272_000, p(4.0, 4.0, 4.0, 0.20, 15.0))),
+    ),
+    (
+        "gpt-6.1-sol",
+        p(2.0, 2.0, 2.0, 0.10, 10.0),
+        Some((272_000, p(4.0, 4.0, 4.0, 0.20, 15.0))),
+    ),
+    (
+        "gpt-6.1-terra",
+        p(1.0, 1.0, 1.0, 0.05, 5.0),
+        Some((272_000, p(2.0, 2.0, 2.0, 0.10, 7.5))),
+    ),
+    (
+        "gpt-6-astra",
+        p(10.0, 10.0, 10.0, 1.0, 50.0),
+        Some((272_000, p(20.0, 20.0, 20.0, 2.0, 75.0))),
+    ),
+    (
+        "gpt-6-sol",
+        p(2.0, 2.0, 2.0, 0.20, 10.0),
+        Some((272_000, p(4.0, 4.0, 4.0, 0.40, 15.0))),
+    ),
+    (
+        "gpt-6-luna",
+        p(0.10, 0.10, 0.10, 0.01, 0.50),
+        Some((272_000, p(0.20, 0.20, 0.20, 0.02, 0.75))),
+    ),
+    ("gpt-5.3-codex", p(1.75, 1.75, 1.75, 0.175, 14.0), None),
+    // DeepSeek standard/peak list rates (https://api-docs.deepseek.com/quick_start/pricing, 20 Nov 2026; off-peak 50% discount not modelled).
+    ("deepseek-flash", p(0.30, 0.30, 0.30, 0.006, 1.20), None),
+    ("deepseek-v4-pro", p(1.32, 1.32, 1.32, 0.044, 3.96), None),
+    // Google Gemini global standard list rates (https://ai.google.dev/gemini-api/docs/pricing, 21 Nov 2026; no cache-write fee).
+    ("gemini-4-neon", p(3.00, 3.00, 3.00, 0.15, 15.0), None),
+    ("gemini-4-hydrogen", p(1.50, 1.50, 1.50, 0.075, 7.50), None),
+    ("gemini-4-argon", p(4.00, 4.00, 4.00, 0.20, 20.0), None),
+    ("gemini-4-carbon", p(4.00, 4.00, 4.00, 0.20, 20.0), None),
+    // Antigravity harness aliases for the Gemini 4 models above.
+    (
+        "gemini-pro-orchestrator-neon",
+        p(3.00, 3.00, 3.00, 0.15, 15.0),
+        None,
+    ),
+    (
+        "gemini-flash-worker-agy",
+        p(1.50, 1.50, 1.50, 0.075, 7.50),
+        None,
+    ),
+    (
+        "gemini-pro-orchestrator",
+        p(4.00, 4.00, 4.00, 0.20, 20.0),
+        None,
+    ),
+    ("gemini-3.1-pro", p(2.00, 2.00, 2.00, 0.20, 12.0), None),
+    ("gemini-2.5-pro", p(0.30, 0.30, 0.30, 0.03, 2.50), None),
+    ("gemini-2.5-flash", p(0.30, 0.30, 0.30, 0.03, 2.50), None),
+];
+
+/// One request's tokens. `input` is uncached input only; reads and writes are the cached parts.
+#[derive(Clone, Copy, Default, Serialize, Deserialize, PartialEq, Debug)]
+pub(crate) struct Tokens {
+    pub(crate) input: u64,
+    pub(crate) output: u64,
+    pub(crate) cache_read: u64,
+    pub(crate) cache_write_5m: u64,
+    pub(crate) cache_write_1h: u64,
+    pub(crate) requests: u64,
+    /// What the priced requests would cost at list API prices; requests of a model not in `TABLE` are counted apart.
+    pub(crate) api_price_usd: f64,
+    /// `api_price_usd` split by bucket (#238): cache traffic, not output, is most of an agent's bill.
+    pub(crate) cost_cache_read: f64,
+    pub(crate) cost_cache_write: f64,
+    pub(crate) cost_input: f64,
+    pub(crate) cost_output: f64,
+    pub(crate) unpriced_requests: u64,
+}
+
+impl Tokens {
+    pub(super) fn add(&mut self, o: &Tokens) {
+        self.input += o.input;
+        self.output += o.output;
+        self.cache_read += o.cache_read;
+        self.cache_write_5m += o.cache_write_5m;
+        self.cache_write_1h += o.cache_write_1h;
+        self.requests += o.requests;
+        self.api_price_usd += o.api_price_usd;
+        self.cost_cache_read += o.cost_cache_read;
+        self.cost_cache_write += o.cost_cache_write;
+        self.cost_input += o.cost_input;
+        self.cost_output += o.cost_output;
+        self.unpriced_requests += o.unpriced_requests;
+    }
+}
+
+pub(super) fn price(model: &str) -> Option<&'static Row> {
+    TABLE
+        .iter()
+        .filter(|(id, ..)| model.starts_with(id))
+        .max_by_key(|(id, ..)| id.len())
+}
+
+/// One request, priced: our curated `TABLE` overrides take priority, then the local LiteLLM catalog if synced, then
+/// the bundled release LiteLLM snapshot. The long-context price applies when the whole prompt (input, reads, writes)
+/// passes the threshold.
+pub(super) fn request(model: &str, mut t: Tokens) -> Tokens {
+    t.requests = 1;
+    let prompt = t.input + t.cache_read + t.cache_write_5m + t.cache_write_1h;
+    let p = if let Some((_, base, long)) = price(model) {
+        match long {
+            Some((above, long)) if prompt > *above => *long,
+            _ => *base,
+        }
+    } else if let Some(lp) = LITELLM_ACTIVE
+        .read()
+        .ok()
+        .and_then(|g| g.as_ref().and_then(|c| litellm_price_lookup(c, model)))
+        .or_else(|| bundled_litellm().and_then(|c| litellm_price_lookup(c, model)))
+    {
+        lp
+    } else {
+        t.unpriced_requests = 1;
+        return t;
+    };
+    t.cost_input = t.input as f64 * p.input / 1e6;
+    t.cost_cache_write =
+        (t.cache_write_5m as f64 * p.write_5m + t.cache_write_1h as f64 * p.write_1h) / 1e6;
+    t.cost_cache_read = t.cache_read as f64 * p.read / 1e6;
+    t.cost_output = t.output as f64 * p.output / 1e6;
+    t.api_price_usd = t.cost_input + t.cost_cache_write + t.cost_cache_read + t.cost_output;
+    t
+}

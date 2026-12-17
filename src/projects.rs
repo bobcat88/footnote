@@ -65,9 +65,19 @@ pub fn seen(state: &Path, project: &str, root: &str, agent: &str) -> Result<()> 
     } else {
         agent.to_string()
     };
+    let today_str = today();
+    if let Some(ref v) = prev
+        && v["name"].as_str() == Some(project)
+        && v["path"].as_str() == Some(kept_root)
+        && v["first_seen"].as_str() == Some(first.as_str())
+        && v["last_seen"].as_str() == Some(today_str.as_str())
+        && v["agent"].as_str() == Some(agent.as_str())
+    {
+        return Ok(());
+    }
     write_atomic(
         &path,
-        &json!({"name": project, "path": kept_root, "first_seen": first, "last_seen": today(), "agent": agent}),
+        &json!({"name": project, "path": kept_root, "first_seen": first, "last_seen": today_str, "agent": agent}),
     )
 }
 

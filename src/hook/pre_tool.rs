@@ -74,23 +74,11 @@ fn go_doc_name(path: &str) -> Option<String> {
 }
 
 #[cfg(all(feature = "library", feature = "code"))]
-fn floor_utf8(s: &str, max_bytes: usize) -> &str {
-    if s.len() <= max_bytes {
-        return s;
-    }
-    let mut end = max_bytes;
-    while end > 0 && !s.is_char_boundary(end) {
-        end -= 1;
-    }
-    &s[..end]
-}
-
-#[cfg(all(feature = "library", feature = "code"))]
 pub(super) fn extract_file_imports_from_text(ext: &str, text: &str) -> Vec<(String, String)> {
     let Some(lang) = import_lang(ext) else {
         return Vec::new();
     };
-    let text = floor_utf8(text, JIT_DOCS_MAX_FILE_BYTES as usize);
+    let text = &text[..text.floor_char_boundary(JIT_DOCS_MAX_FILE_BYTES as usize)];
     let mut out = std::collections::BTreeSet::new();
     for (src_lang, pkg) in footnote_code::imports_in_source(lang, text) {
         match src_lang {
@@ -866,345 +854,9 @@ pub(super) fn handle_pre_tool_use(
     let Some(input) = hook_tool_input(event) else {
         return Ok(lean_out);
     };
-    let cwd_path = canonical_cwd(&e.cwd);
-    let cwd_str = cwd_path.to_str().unwrap_or(&e.cwd);
-    let project = project_of(cwd_str);
-    if project.is_empty() || project == "personal" {
-        return Ok(lean_out);
-    }
-    let dir = state.join("memory-hook");
-    let session_id = safe_session_id(&e.session);
-    let path = session_path(&dir, &e.session);
-    let db = s.db(state);
 
     if is_edit_tool(tool) {
-        let plans = planned_edits(input, cwd_str);
-        let Some(anchor) =
-            extract_edit_path(input, cwd_str).or_else(|| plans.first().map(|p| p.anchor.clone()))
-        else {
-            return Ok(lean_out);
-        };
-        let mut st = load_session(&path);
-        let ceiling = s.host_turn_budget();
-        let intent = TurnIntent::from_tool_event(e, &st);
-        if resolve_turn_state(Some(&st), &intent, ceiling, ceiling).effective_budget == 0 {
-            if s.activity {
-                crate::state::ensure_private_dir(&dir)?;
-                note_recall_outcome(
-                    s,
-                    &dir,
-                    "tool_moment_skip",
-                    &project,
-                    &session_id,
-                    &[],
-                    Some("budget_full"),
-                    0,
-                );
-            }
-            return Ok(lean_out);
-        }
-        // The anchored-memory read runs beside the daemon round trip and the doc-hint probe below instead of ahead of
-        // them: each was a serial wait on the edit's critical path (#612). Same rows, same `shown` filter.
-        let memory_job = db.is_file().then(|| {
-            let (db, anchor, project, shown) = (
-                db.clone(),
-                anchor.clone(),
-                project.clone(),
-                st.shown.clone(),
-            );
-            std::thread::spawn(move || anchored_memories_for_edit(&db, &anchor, &project, &shown))
-        });
-        // The impact radius of the edited definitions replaces the file-level dependents line; a file with no
-        // definition on the edited lines (or not in the graph, or changed since indexing) keeps that line (#417).
-        // Prefer the warm daemon pool when a resident daemon is running, falling back to a single local reader (#592, #597).
-        // A file outside the project (another repo, a linked worktree) skips the code graph entirely (#602).
-        #[cfg(feature = "code")]
-        let graph_anchor = code_graph_anchor(&anchor);
-        #[cfg(feature = "code")]
-        let code_db = graph_anchor.as_ref().and_then(|_| {
-            crate::app::resolve_code_db_in(state, &cwd_path)
-                .ok()
-                .filter(|p| p.is_file())
-                .or_else(|| {
-                    crate::app::resolve_code_db_in(state, Path::new(&e.cwd))
-                        .ok()
-                        .filter(|p| p.is_file())
-                })
-        });
-        #[cfg(feature = "code")]
-        let (impact_lines, impact_mapped, dependents, direct_callers, cached_anchor_text) =
-            if let (Some(db_path), Some(rel_anchor)) = (code_db.as_ref(), graph_anchor.as_ref()) {
-                let (owned, cached_text) = collect_edit_sites(&cwd_path, rel_anchor, &plans);
-                let via_daemon = if s.resident {
-                    daemon_edit_impact(state, &db, cwd_str, rel_anchor, &owned, &st.impact_shown)
-                } else {
-                    None
-                };
-                if let Some(reply) = via_daemon {
-                    (
-                        reply.lines,
-                        reply.mapped,
-                        reply.deps,
-                        reply.direct_callers,
-                        cached_text,
-                    )
-                } else {
-                    let conn = footnote_code::open_reader(db_path).ok();
-                    let (lines, mapped, direct_callers) = conn.as_ref().map_or_else(
-                        || (vec![], vec![], vec![]),
-                        |c| edit_impact_from_owned(c, &owned, &st.impact_shown),
-                    );
-                    let deps = conn
-                        .as_ref()
-                        .filter(|_| !mapped.contains(rel_anchor))
-                        .and_then(|c| {
-                            footnote_code::file_dependents_in(
-                                c,
-                                rel_anchor,
-                                TOOL_MOMENT_DEPENDENTS_LIMIT + 1,
-                            )
-                            .ok()
-                        })
-                        .unwrap_or_default();
-                    (lines, mapped, deps, direct_callers, cached_text)
-                }
-            } else {
-                (vec![], vec![], vec![], vec![], None)
-            };
-        #[cfg(not(feature = "code"))]
-        let (impact_lines, impact_mapped, dependents, direct_callers, cached_anchor_text) = {
-            let impact_lines: Vec<(String, String)> = vec![];
-            let impact_mapped: Vec<String> = vec![];
-            let dependents: Vec<String> = vec![];
-            let direct_callers: Vec<DirectCallerRef> = vec![];
-            let cached_anchor_text: Option<String> = None;
-            (
-                impact_lines,
-                impact_mapped,
-                dependents,
-                direct_callers,
-                cached_anchor_text,
-            )
-        };
-        #[cfg(not(feature = "library"))]
-        let _ = cached_anchor_text;
-        let dependents_line = if !dependents.is_empty() {
-            let shown_deps: Vec<&str> = dependents
-                .iter()
-                .take(TOOL_MOMENT_DEPENDENTS_LIMIT)
-                .map(String::as_str)
-                .collect();
-            let more = if dependents.len() > TOOL_MOMENT_DEPENDENTS_LIMIT {
-                ", …"
-            } else {
-                ""
-            };
-            let line = format!(
-                "Code-graph dependents of {anchor}: {}{more}",
-                shown_deps.join(", ")
-            );
-            let key = footnote_core::hash(line.as_bytes())[..16].to_string();
-            (!st.impact_shown.contains(&key)).then_some((line, key))
-        } else {
-            None
-        };
-        #[cfg(feature = "library")]
-        let mut doc_hints = probe_jit_doc_hints_with_text(
-            state,
-            Path::new(&e.cwd),
-            &anchor,
-            &st.docs_shown,
-            cached_anchor_text.as_deref(),
-        );
-        #[cfg(not(feature = "library"))]
-        let mut doc_hints: Vec<String> = vec![];
-
-        let (raw_count, mut memories) = match memory_job {
-            Some(job) => job
-                .join()
-                .map_err(|_| anyhow::anyhow!("anchored-memory read panicked"))??,
-            None => (0, vec![]),
-        };
-        let mut indirect_memories =
-            if db.is_file() && (!direct_callers.is_empty() || !dependents.is_empty()) {
-                indirect_memories_for_edit(
-                    &db,
-                    &project,
-                    &anchor,
-                    &direct_callers,
-                    &dependents,
-                    &st.shown,
-                    &memories,
-                )
-                .unwrap_or_default()
-            } else {
-                Vec::new()
-            };
-        if memories.is_empty()
-            && indirect_memories.is_empty()
-            && dependents_line.is_none()
-            && doc_hints.is_empty()
-            && impact_lines.is_empty()
-        {
-            if s.activity {
-                crate::state::ensure_private_dir(&dir)?;
-                note_recall_outcome(
-                    s,
-                    &dir,
-                    "tool_moment_skip",
-                    &project,
-                    &session_id,
-                    &[],
-                    Some(
-                        if raw_count > 0 || !impact_mapped.is_empty() || !dependents.is_empty() {
-                            "already_shown"
-                        } else {
-                            "no_match"
-                        },
-                    ),
-                    0,
-                );
-            }
-            return Ok(lean_out);
-        }
-
-        // Open SharedDeliverySync only when there is at least one candidate to arbitrate (#592).
-        crate::state::ensure_private_dir(&dir)?;
-        let sync = SharedDeliverySync::open(&dir, &mut st, e, &project, &db, false);
-        memories.retain(|m| m["id"].as_i64().is_some_and(|id| !st.shown.contains(&id)));
-        indirect_memories.retain(|m| m["id"].as_i64().is_some_and(|id| !st.shown.contains(&id)));
-        doc_hints.retain(|site| !st.docs_shown.iter().any(|s| s.eq_ignore_ascii_case(site)));
-        if memories.is_empty()
-            && indirect_memories.is_empty()
-            && dependents_line.is_none()
-            && doc_hints.is_empty()
-            && impact_lines.is_empty()
-        {
-            note_recall_outcome(
-                s,
-                &dir,
-                "tool_moment_skip",
-                &project,
-                &session_id,
-                &[],
-                Some("already_shown"),
-                0,
-            );
-            return Ok(lean_out);
-        }
-
-        let mut alloc = TurnAllocator::new(ceiling);
-        alloc.set_compact_join();
-        alloc.set_title(
-            TurnSection::ToolMemories,
-            format!("Anchored memories for {anchor}"),
-        );
-        let direct_len = memories.len();
-        for (idx, m) in memories.into_iter().enumerate() {
-            let fit = if s.pointer_packing && idx >= s.recall_full_top_k.min(TOOL_MOMENT_LIMIT) {
-                MemoryFitPolicy::PointerOnly
-            } else {
-                MemoryFitPolicy::FullOrPointer
-            };
-            alloc.push_memory(
-                TurnSection::ToolMemories,
-                0.92 - (idx as f64) * 0.03,
-                idx,
-                m,
-                MemoryLineStyle::ShortRecall,
-                fit,
-            );
-        }
-        for (idx, m) in indirect_memories.into_iter().enumerate() {
-            let fit = if s.pointer_packing {
-                MemoryFitPolicy::PointerOnly
-            } else {
-                MemoryFitPolicy::FullOrPointer
-            };
-            alloc.push_memory(
-                TurnSection::ToolMemories,
-                0.82 - (idx as f64) * 0.02,
-                direct_len + idx,
-                m,
-                MemoryLineStyle::ShortRecall,
-                fit,
-            );
-        }
-        if let Some((line, _)) = &dependents_line {
-            alloc.push_block(TurnSection::CodeDependents, 0.85, 0, line.clone());
-        }
-        for (rank, (line, _)) in impact_lines.iter().enumerate() {
-            alloc.push_block(
-                TurnSection::CodeDependents,
-                0.85 - (rank as f64) * 0.01,
-                rank,
-                line.clone(),
-            );
-        }
-        #[cfg(feature = "library")]
-        let doc_hint_sites =
-            if let Some((line, emitted_sites)) = format_jit_doc_hint(&anchor, &doc_hints) {
-                alloc.push_block(TurnSection::DocHints, JIT_DOCS_SCORE, 0, line);
-                emitted_sites
-            } else {
-                Vec::new()
-            };
-        #[cfg(not(feature = "library"))]
-        let doc_hint_sites: Vec<String> = Vec::new();
-        let allocated = sync.allocate_and_commit(
-            &dir,
-            &path,
-            &mut st,
-            &db,
-            &intent,
-            ceiling,
-            ceiling,
-            alloc,
-            &doc_hint_sites,
-            false,
-            |st, allocated| {
-                let mut delivered: Vec<String> = impact_lines
-                    .iter()
-                    .filter(|(line, _)| allocated.text.contains(line.as_str()))
-                    .map(|(_, key)| key.clone())
-                    .collect();
-                if let Some((line, key)) = &dependents_line
-                    && allocated.text.contains(line.as_str())
-                {
-                    delivered.push(key.clone());
-                }
-                merge_impact_shown(&mut st.impact_shown, &delivered);
-            },
-        )?;
-        if allocated.text.is_empty() {
-            note_recall_outcome(
-                s,
-                &dir,
-                "tool_moment_skip",
-                &project,
-                &session_id,
-                &[],
-                Some("budget_full"),
-                0,
-            );
-            return Ok(lean_out);
-        }
-        let hit_ids: Vec<Value> = allocated
-            .memories
-            .iter()
-            .map(|(_, m, _)| m["id"].clone())
-            .collect();
-        note_recall_outcome(
-            s,
-            &dir,
-            "tool_moment",
-            &project,
-            &session_id,
-            &hit_ids,
-            Some("file_edit"),
-            hit_ids.len(),
-        );
-        return Ok(merge_tool_context(e, lean_out, allocated.text));
+        return handle_pre_tool_edit(state, s, e, input, lean_out);
     }
 
     let issue_query = if is_shell_tool(tool) {
@@ -1220,135 +872,502 @@ pub(super) fn handle_pre_tool_use(
     };
 
     if let Some(query) = issue_query {
-        if !db.exists() {
-            return Ok(lean_out);
-        }
-        crate::state::ensure_private_dir(&dir)?;
-        let mut st = load_session(&path);
-        let ceiling = s.host_turn_budget();
-        let intent = TurnIntent::from_tool_event(e, &st);
-        if resolve_turn_state(Some(&st), &intent, ceiling, ceiling).effective_budget == 0 {
-            note_recall_outcome(
-                s,
-                &dir,
-                "tool_moment_skip",
-                &project,
-                &session_id,
-                &[],
-                Some("budget_full"),
-                0,
-            );
-            return Ok(lean_out);
-        }
-        let sync = SharedDeliverySync::open(&dir, &mut st, e, &project, &db, false);
-        let signals = extract_task_signals(&query, &e.cwd);
-        let recall_q = build_recall_query(&query, &signals);
-        let mut hits = recall(s, &db, &project, &recall_q, &signals.anchors, 12)?;
-        let mut raw_count = 0usize;
-        let mut picked = Vec::new();
-        if let Some(list) = hits["memories"].as_array_mut() {
-            list.retain(|m| {
-                is_non_personal_in_scope(m, &project)
-                    && passes_floors(m, s.effective_cos_floor(), s.inject_floor)
-            });
-            raw_count = list.len();
-            list.retain(|m| m["id"].as_i64().is_some_and(|id| !st.shown.contains(&id)));
-            list.sort_by_key(|m| !has_memory_tag(m, "locked"));
-            list.truncate(TOOL_MOMENT_LIMIT);
-            picked = list.clone();
-        }
-        if picked.is_empty() {
-            note_recall_outcome(
-                s,
-                &dir,
-                "tool_moment_skip",
-                &project,
-                &session_id,
-                &[],
-                Some(if raw_count > 0 {
-                    "already_shown"
-                } else {
-                    "no_match"
-                }),
-                0,
-            );
-            return Ok(lean_out);
-        }
-        let mut alloc = TurnAllocator::new(ceiling);
-        alloc.set_title(
-            TurnSection::ToolMemories,
-            "Relevant decisions and memories for issue",
-        );
-        for (idx, m) in picked.into_iter().enumerate() {
-            let score = if has_memory_tag(&m, "locked") {
-                0.95 - (idx as f64) * 0.01
-            } else {
-                recall_relevance_prob(&m, idx)
-            };
-            let fit = if s.pointer_packing && idx >= s.recall_full_top_k.min(TOOL_MOMENT_LIMIT) {
-                MemoryFitPolicy::PointerOnly
-            } else {
-                MemoryFitPolicy::FullOrPointer
-            };
-            alloc.push_memory(
-                TurnSection::ToolMemories,
-                score,
-                idx,
-                m,
-                MemoryLineStyle::ShortRecall,
-                fit,
-            );
-        }
-        let allocated = sync.allocate_and_commit(
-            &dir,
-            &path,
-            &mut st,
-            &db,
-            &intent,
-            ceiling,
-            ceiling,
-            alloc,
-            &[],
-            false,
-            |_, _| {},
-        )?;
-        if allocated.memories.is_empty() {
-            note_recall_outcome(
-                s,
-                &dir,
-                "tool_moment_skip",
-                &project,
-                &session_id,
-                &[],
-                Some("budget_full"),
-                0,
-            );
-            return Ok(lean_out);
-        }
-        let hit_ids: Vec<Value> = allocated
-            .memories
-            .iter()
-            .map(|(_, m, _)| m["id"].clone())
-            .collect();
-        let anchor_hits = allocated
-            .memories
-            .iter()
-            .filter(|(_, m, _)| m["match"] == "anchor")
-            .count();
-        note_recall_outcome(
-            s,
-            &dir,
-            "tool_moment",
-            &project,
-            &session_id,
-            &hit_ids,
-            Some("issue_create"),
-            anchor_hits,
-        );
-        return Ok(merge_tool_context(e, lean_out, allocated.text));
+        return handle_pre_tool_issue_create(state, s, e, &query, lean_out);
     }
 
     Ok(lean_out)
+}
+
+fn handle_pre_tool_edit(
+    state: &Path,
+    s: &Settings,
+    e: &Event,
+    input: &serde_json::Map<String, Value>,
+    lean_out: Option<Value>,
+) -> Result<Option<Value>> {
+    let cwd_path = canonical_cwd(&e.cwd);
+    let cwd_str = cwd_path.to_str().unwrap_or(&e.cwd);
+    let project = project_of(cwd_str);
+    if project.is_empty() || project == "personal" {
+        return Ok(lean_out);
+    }
+    let dir = state.join("memory-hook");
+    let session_id = safe_session_id(&e.session);
+    let path = session_path(&dir, &e.session);
+    let db = s.db(state);
+
+    let plans = planned_edits(input, cwd_str);
+    let Some(anchor) =
+        extract_edit_path(input, cwd_str).or_else(|| plans.first().map(|p| p.anchor.clone()))
+    else {
+        return Ok(lean_out);
+    };
+    let mut st = load_session(&path);
+    let ceiling = s.host_turn_budget();
+    let intent = TurnIntent::from_tool_event(e, &st);
+    if resolve_turn_state(Some(&st), &intent, ceiling, ceiling).effective_budget == 0 {
+        if s.activity {
+            crate::state::ensure_private_dir(&dir)?;
+            note_recall_outcome(
+                s,
+                &dir,
+                "tool_moment_skip",
+                &project,
+                &session_id,
+                &[],
+                Some("budget_full"),
+                0,
+            );
+        }
+        return Ok(lean_out);
+    }
+    // The anchored-memory read runs beside the daemon round trip and the doc-hint probe below instead of ahead of
+    // them: each was a serial wait on the edit's critical path (#612). Same rows, same `shown` filter.
+    let memory_job = db.is_file().then(|| {
+        let (db, anchor, project, shown) = (
+            db.clone(),
+            anchor.clone(),
+            project.clone(),
+            st.shown.clone(),
+        );
+        std::thread::spawn(move || anchored_memories_for_edit(&db, &anchor, &project, &shown))
+    });
+    // The impact radius of the edited definitions replaces the file-level dependents line; a file with no
+    // definition on the edited lines (or not in the graph, or changed since indexing) keeps that line (#417).
+    // Prefer the warm daemon pool when a resident daemon is running, falling back to a single local reader (#592, #597).
+    // A file outside the project (another repo, a linked worktree) skips the code graph entirely (#602).
+    #[cfg(feature = "code")]
+    let graph_anchor = code_graph_anchor(&anchor);
+    #[cfg(feature = "code")]
+    let code_db = graph_anchor.as_ref().and_then(|_| {
+        crate::app::resolve_code_db_in(state, &cwd_path)
+            .ok()
+            .filter(|p| p.is_file())
+            .or_else(|| {
+                crate::app::resolve_code_db_in(state, Path::new(&e.cwd))
+                    .ok()
+                    .filter(|p| p.is_file())
+            })
+    });
+    #[cfg(feature = "code")]
+    let (impact_lines, impact_mapped, dependents, direct_callers, cached_anchor_text) =
+        if let (Some(db_path), Some(rel_anchor)) = (code_db.as_ref(), graph_anchor.as_ref()) {
+            let (owned, cached_text) = collect_edit_sites(&cwd_path, rel_anchor, &plans);
+            let via_daemon = if s.resident {
+                daemon_edit_impact(state, &db, cwd_str, rel_anchor, &owned, &st.impact_shown)
+            } else {
+                None
+            };
+            if let Some(reply) = via_daemon {
+                (
+                    reply.lines,
+                    reply.mapped,
+                    reply.deps,
+                    reply.direct_callers,
+                    cached_text,
+                )
+            } else {
+                let conn = footnote_code::open_reader(db_path).ok();
+                let (lines, mapped, direct_callers) = conn.as_ref().map_or_else(
+                    || (vec![], vec![], vec![]),
+                    |c| edit_impact_from_owned(c, &owned, &st.impact_shown),
+                );
+                let deps = conn
+                    .as_ref()
+                    .filter(|_| !mapped.contains(rel_anchor))
+                    .and_then(|c| {
+                        footnote_code::file_dependents_in(
+                            c,
+                            rel_anchor,
+                            TOOL_MOMENT_DEPENDENTS_LIMIT + 1,
+                        )
+                        .ok()
+                    })
+                    .unwrap_or_default();
+                (lines, mapped, deps, direct_callers, cached_text)
+            }
+        } else {
+            (vec![], vec![], vec![], vec![], None)
+        };
+    #[cfg(not(feature = "code"))]
+    let (impact_lines, impact_mapped, dependents, direct_callers, cached_anchor_text) = {
+        let impact_lines: Vec<(String, String)> = vec![];
+        let impact_mapped: Vec<String> = vec![];
+        let dependents: Vec<String> = vec![];
+        let direct_callers: Vec<DirectCallerRef> = vec![];
+        let cached_anchor_text: Option<String> = None;
+        (
+            impact_lines,
+            impact_mapped,
+            dependents,
+            direct_callers,
+            cached_anchor_text,
+        )
+    };
+    #[cfg(not(feature = "library"))]
+    let _ = cached_anchor_text;
+    let dependents_line = if !dependents.is_empty() {
+        let shown_deps: Vec<&str> = dependents
+            .iter()
+            .take(TOOL_MOMENT_DEPENDENTS_LIMIT)
+            .map(String::as_str)
+            .collect();
+        let more = if dependents.len() > TOOL_MOMENT_DEPENDENTS_LIMIT {
+            ", …"
+        } else {
+            ""
+        };
+        let line = format!(
+            "Code-graph dependents of {anchor}: {}{more}",
+            shown_deps.join(", ")
+        );
+        let key = footnote_core::hash(line.as_bytes())[..16].to_string();
+        (!st.impact_shown.contains(&key)).then_some((line, key))
+    } else {
+        None
+    };
+    #[cfg(feature = "library")]
+    let mut doc_hints = probe_jit_doc_hints_with_text(
+        state,
+        Path::new(&e.cwd),
+        &anchor,
+        &st.docs_shown,
+        cached_anchor_text.as_deref(),
+    );
+    #[cfg(not(feature = "library"))]
+    let mut doc_hints: Vec<String> = vec![];
+
+    let (raw_count, mut memories) = match memory_job {
+        Some(job) => job
+            .join()
+            .map_err(|_| anyhow::anyhow!("anchored-memory read panicked"))??,
+        None => (0, vec![]),
+    };
+    let mut indirect_memories =
+        if db.is_file() && (!direct_callers.is_empty() || !dependents.is_empty()) {
+            indirect_memories_for_edit(
+                &db,
+                &project,
+                &anchor,
+                &direct_callers,
+                &dependents,
+                &st.shown,
+                &memories,
+            )
+            .unwrap_or_default()
+        } else {
+            Vec::new()
+        };
+    if memories.is_empty()
+        && indirect_memories.is_empty()
+        && dependents_line.is_none()
+        && doc_hints.is_empty()
+        && impact_lines.is_empty()
+    {
+        if s.activity {
+            crate::state::ensure_private_dir(&dir)?;
+            note_recall_outcome(
+                s,
+                &dir,
+                "tool_moment_skip",
+                &project,
+                &session_id,
+                &[],
+                Some(
+                    if raw_count > 0 || !impact_mapped.is_empty() || !dependents.is_empty() {
+                        "already_shown"
+                    } else {
+                        "no_match"
+                    },
+                ),
+                0,
+            );
+        }
+        return Ok(lean_out);
+    }
+
+    // Open SharedDeliverySync only when there is at least one candidate to arbitrate (#592).
+    crate::state::ensure_private_dir(&dir)?;
+    let sync = SharedDeliverySync::open(&dir, &mut st, e, &project, &db, false);
+    memories.retain(|m| m["id"].as_i64().is_some_and(|id| !st.shown.contains(&id)));
+    indirect_memories.retain(|m| m["id"].as_i64().is_some_and(|id| !st.shown.contains(&id)));
+    doc_hints.retain(|site| !st.docs_shown.iter().any(|s| s.eq_ignore_ascii_case(site)));
+    if memories.is_empty()
+        && indirect_memories.is_empty()
+        && dependents_line.is_none()
+        && doc_hints.is_empty()
+        && impact_lines.is_empty()
+    {
+        note_recall_outcome(
+            s,
+            &dir,
+            "tool_moment_skip",
+            &project,
+            &session_id,
+            &[],
+            Some("already_shown"),
+            0,
+        );
+        return Ok(lean_out);
+    }
+
+    let mut alloc = TurnAllocator::new(ceiling);
+    alloc.set_compact_join();
+    alloc.set_title(
+        TurnSection::ToolMemories,
+        format!("Anchored memories for {anchor}"),
+    );
+    let direct_len = memories.len();
+    for (idx, m) in memories.into_iter().enumerate() {
+        let fit = if s.pointer_packing && idx >= s.recall_full_top_k.min(TOOL_MOMENT_LIMIT) {
+            MemoryFitPolicy::PointerOnly
+        } else {
+            MemoryFitPolicy::FullOrPointer
+        };
+        alloc.push_memory(
+            TurnSection::ToolMemories,
+            0.92 - (idx as f64) * 0.03,
+            idx,
+            m,
+            MemoryLineStyle::ShortRecall,
+            fit,
+        );
+    }
+    for (idx, m) in indirect_memories.into_iter().enumerate() {
+        let fit = if s.pointer_packing {
+            MemoryFitPolicy::PointerOnly
+        } else {
+            MemoryFitPolicy::FullOrPointer
+        };
+        alloc.push_memory(
+            TurnSection::ToolMemories,
+            0.82 - (idx as f64) * 0.02,
+            direct_len + idx,
+            m,
+            MemoryLineStyle::ShortRecall,
+            fit,
+        );
+    }
+    if let Some((line, _)) = &dependents_line {
+        alloc.push_block(TurnSection::CodeDependents, 0.85, 0, line.clone());
+    }
+    for (rank, (line, _)) in impact_lines.iter().enumerate() {
+        alloc.push_block(
+            TurnSection::CodeDependents,
+            0.85 - (rank as f64) * 0.01,
+            rank,
+            line.clone(),
+        );
+    }
+    #[cfg(feature = "library")]
+    let doc_hint_sites =
+        if let Some((line, emitted_sites)) = format_jit_doc_hint(&anchor, &doc_hints) {
+            alloc.push_block(TurnSection::DocHints, JIT_DOCS_SCORE, 0, line);
+            emitted_sites
+        } else {
+            Vec::new()
+        };
+    #[cfg(not(feature = "library"))]
+    let doc_hint_sites: Vec<String> = Vec::new();
+    let allocated = sync.allocate_and_commit(
+        &dir,
+        &path,
+        &mut st,
+        &db,
+        &intent,
+        ceiling,
+        ceiling,
+        alloc,
+        &doc_hint_sites,
+        false,
+        |st, allocated| {
+            let mut delivered: Vec<String> = impact_lines
+                .iter()
+                .filter(|(line, _)| allocated.text.contains(line.as_str()))
+                .map(|(_, key)| key.clone())
+                .collect();
+            if let Some((line, key)) = &dependents_line
+                && allocated.text.contains(line.as_str())
+            {
+                delivered.push(key.clone());
+            }
+            merge_impact_shown(&mut st.impact_shown, &delivered);
+        },
+    )?;
+    if allocated.text.is_empty() {
+        note_recall_outcome(
+            s,
+            &dir,
+            "tool_moment_skip",
+            &project,
+            &session_id,
+            &[],
+            Some("budget_full"),
+            0,
+        );
+        return Ok(lean_out);
+    }
+    let hit_ids: Vec<Value> = allocated
+        .memories
+        .iter()
+        .map(|(_, m, _)| m["id"].clone())
+        .collect();
+    note_recall_outcome(
+        s,
+        &dir,
+        "tool_moment",
+        &project,
+        &session_id,
+        &hit_ids,
+        Some("file_edit"),
+        hit_ids.len(),
+    );
+    Ok(merge_tool_context(e, lean_out, allocated.text))
+}
+
+fn handle_pre_tool_issue_create(
+    state: &Path,
+    s: &Settings,
+    e: &Event,
+    query: &str,
+    lean_out: Option<Value>,
+) -> Result<Option<Value>> {
+    let cwd_path = canonical_cwd(&e.cwd);
+    let cwd_str = cwd_path.to_str().unwrap_or(&e.cwd);
+    let project = project_of(cwd_str);
+    if project.is_empty() || project == "personal" {
+        return Ok(lean_out);
+    }
+    let db = s.db(state);
+    if !db.exists() {
+        return Ok(lean_out);
+    }
+    let dir = state.join("memory-hook");
+    let session_id = safe_session_id(&e.session);
+    let path = session_path(&dir, &e.session);
+    crate::state::ensure_private_dir(&dir)?;
+    let mut st = load_session(&path);
+    let ceiling = s.host_turn_budget();
+    let intent = TurnIntent::from_tool_event(e, &st);
+    if resolve_turn_state(Some(&st), &intent, ceiling, ceiling).effective_budget == 0 {
+        note_recall_outcome(
+            s,
+            &dir,
+            "tool_moment_skip",
+            &project,
+            &session_id,
+            &[],
+            Some("budget_full"),
+            0,
+        );
+        return Ok(lean_out);
+    }
+    let sync = SharedDeliverySync::open(&dir, &mut st, e, &project, &db, false);
+    let signals = extract_task_signals(query, &e.cwd);
+    let recall_q = build_recall_query(query, &signals);
+    let mut hits = recall(s, &db, &project, &recall_q, &signals.anchors, 12)?;
+    let mut raw_count = 0usize;
+    let mut picked = Vec::new();
+    if let Some(list) = hits["memories"].as_array_mut() {
+        list.retain(|m| {
+            is_non_personal_in_scope(m, &project)
+                && passes_floors(m, s.effective_cos_floor(), s.inject_floor)
+        });
+        raw_count = list.len();
+        list.retain(|m| m["id"].as_i64().is_some_and(|id| !st.shown.contains(&id)));
+        list.sort_by_key(|m| !has_memory_tag(m, "locked"));
+        list.truncate(TOOL_MOMENT_LIMIT);
+        picked = list.clone();
+    }
+    if picked.is_empty() {
+        note_recall_outcome(
+            s,
+            &dir,
+            "tool_moment_skip",
+            &project,
+            &session_id,
+            &[],
+            Some(if raw_count > 0 {
+                "already_shown"
+            } else {
+                "no_match"
+            }),
+            0,
+        );
+        return Ok(lean_out);
+    }
+    let mut alloc = TurnAllocator::new(ceiling);
+    alloc.set_title(
+        TurnSection::ToolMemories,
+        "Relevant decisions and memories for issue",
+    );
+    for (idx, m) in picked.into_iter().enumerate() {
+        let score = if has_memory_tag(&m, "locked") {
+            0.95 - (idx as f64) * 0.01
+        } else {
+            recall_relevance_prob(&m, idx)
+        };
+        let fit = if s.pointer_packing && idx >= s.recall_full_top_k.min(TOOL_MOMENT_LIMIT) {
+            MemoryFitPolicy::PointerOnly
+        } else {
+            MemoryFitPolicy::FullOrPointer
+        };
+        alloc.push_memory(
+            TurnSection::ToolMemories,
+            score,
+            idx,
+            m,
+            MemoryLineStyle::ShortRecall,
+            fit,
+        );
+    }
+    let allocated = sync.allocate_and_commit(
+        &dir,
+        &path,
+        &mut st,
+        &db,
+        &intent,
+        ceiling,
+        ceiling,
+        alloc,
+        &[],
+        false,
+        |_, _| {},
+    )?;
+    if allocated.memories.is_empty() {
+        note_recall_outcome(
+            s,
+            &dir,
+            "tool_moment_skip",
+            &project,
+            &session_id,
+            &[],
+            Some("budget_full"),
+            0,
+        );
+        return Ok(lean_out);
+    }
+    let hit_ids: Vec<Value> = allocated
+        .memories
+        .iter()
+        .map(|(_, m, _)| m["id"].clone())
+        .collect();
+    let anchor_hits = allocated
+        .memories
+        .iter()
+        .filter(|(_, m, _)| m["match"] == "anchor")
+        .count();
+    note_recall_outcome(
+        s,
+        &dir,
+        "tool_moment",
+        &project,
+        &session_id,
+        &hit_ids,
+        Some("issue_create"),
+        anchor_hits,
+    );
+    Ok(merge_tool_context(e, lean_out, allocated.text))
 }
 
 #[cfg(all(test, feature = "code"))]

@@ -4,7 +4,7 @@ use serde_json::Value;
 use std::{
     collections::HashMap,
     fs,
-    io::{Read, Seek, SeekFrom},
+    io::Read,
     path::{Path, PathBuf},
 };
 
@@ -66,11 +66,48 @@ impl Capture {
         }
     }
 
+    #[cfg(test)]
     pub(crate) fn scan(&mut self, transcript: &str, cwd: &str) -> Scan {
         self.read(transcript, cwd).unwrap_or_default()
     }
 
+    pub(crate) fn next_scan_from(&mut self, transcript: &str, cwd: &str, len: u64) -> Option<u64> {
+        self.sync(transcript, cwd, len);
+        let bounded = len - self.offset > MAX_SCAN;
+        let from = if bounded { len - MAX_SCAN } else { self.offset };
+        (from < len).then_some(from)
+    }
+
+    pub(crate) fn scan_slice(
+        &mut self,
+        transcript: &str,
+        cwd: &str,
+        len: u64,
+        base_from: u64,
+        buf: &[u8],
+    ) -> Scan {
+        self.sync(transcript, cwd, len);
+        let bounded = len - self.offset > MAX_SCAN;
+        let from = if bounded {
+            self.failed.clear();
+            len - MAX_SCAN
+        } else {
+            self.offset
+        };
+        if from >= len || from < base_from {
+            return Scan::default();
+        }
+        let start = (from - base_from) as usize;
+        let Some(bytes) = buf.get(start..) else {
+            return Scan::default();
+        };
+        self.process_bytes(cwd, from, bounded, bytes)
+            .unwrap_or_default()
+    }
+
+    #[cfg(test)]
     fn read(&mut self, transcript: &str, cwd: &str) -> Option<Scan> {
+        use std::io::{Seek, SeekFrom};
         let mut file = fs::File::open(transcript).ok()?;
         let len = file.metadata().ok()?.len();
         self.sync(transcript, cwd, len);
@@ -87,6 +124,10 @@ impl Capture {
         file.seek(SeekFrom::Start(from)).ok()?;
         let mut bytes = Vec::new();
         file.take(len - from).read_to_end(&mut bytes).ok()?;
+        self.process_bytes(cwd, from, bounded, &bytes)
+    }
+
+    fn process_bytes(&mut self, cwd: &str, from: u64, bounded: bool, bytes: &[u8]) -> Option<Scan> {
         let end = bytes.iter().rposition(|&byte| byte == b'\n')? + 1;
         self.offset = from + end as u64;
         let chunk = &bytes[..end];
@@ -130,102 +171,123 @@ impl Capture {
             if !needles.iter().any(|needle| needle.find(line).is_some()) {
                 continue;
             }
-            let Ok(row) = serde_json::from_slice::<Value>(line) else {
-                continue;
-            };
-            scan.steps += completed_calls(&row);
-            let Some(at) = timestamp(&row) else {
-                continue;
-            };
-            if row["type"] == "event_msg" && row["payload"]["type"] == "item_completed" {
-                let item = &row["payload"]["item"];
-                match item["type"].as_str() {
-                    Some("CommandExecution") => {
-                        if codex_status(item) == Some(true)
-                            && same_directory(&mut dirs, &item["cwd"], cwd)
-                            && codex_raw(item).is_some_and(|raw| mentions_commit(&raw))
-                        {
-                            scan.commit = true;
-                        }
-                        if let (Some(ok), Some(key)) = (codex_status(item), codex_key(item))
-                            && same_directory(&mut dirs, &item["cwd"], cwd)
-                        {
-                            let event_time = if ok {
-                                command_start(item, at)
-                            } else {
-                                Some(at)
-                            };
-                            if let Some(event_time) = event_time {
-                                self.test(key, ok, event_time, &mut scan.offer, recoveries);
-                            }
-                        }
-                    }
-                    Some("FileChange") if item["status"] == "completed" => {
-                        if let Some(changes) = item["changes"].as_object() {
-                            for (path, change) in changes {
-                                if matches!(change["type"].as_str(), Some("add" | "update")) {
-                                    self.edit(
-                                        change["move_path"].as_str().unwrap_or(path),
-                                        cwd,
-                                        root,
-                                        at,
-                                        &mut scan.touched,
-                                    );
-                                }
-                            }
-                        }
-                    }
-                    _ => {}
-                }
-                continue;
-            }
-            let Some(parts) = row["message"]["content"].as_array() else {
-                continue;
-            };
-            for part in parts {
-                match part["type"].as_str() {
-                    Some("tool_use") if row["type"] == "assistant" => {
-                        if let (Some(id), Some(action)) =
-                            (part["id"].as_str(), claude_action(part, at))
-                            && same_directory(&mut dirs, &row["cwd"], cwd)
-                        {
-                            running.insert(id.to_owned(), action);
-                        }
-                    }
-                    Some("tool_result") if row["type"] == "user" => {
-                        let Some(action) = part["tool_use_id"]
-                            .as_str()
-                            .and_then(|id| running.remove(id))
-                        else {
-                            continue;
-                        };
-                        let result = &row["toolUseResult"];
-                        match action {
-                            Action::Test(key, started_at) => {
-                                if let Some(ok) = claude_status(part, result) {
-                                    self.test(
-                                        key,
-                                        ok,
-                                        if ok { started_at } else { at },
-                                        &mut scan.offer,
-                                        recoveries,
-                                    );
-                                }
-                            }
-                            Action::Edit(path)
-                                if part["is_error"] != true && result["filePath"] == path =>
-                            {
-                                self.edit(&path, cwd, root, at, &mut scan.touched);
-                            }
-                            Action::Commit if part["is_error"] != true => scan.commit = true,
-                            Action::Edit(_) | Action::Commit => {}
-                        }
-                    }
-                    _ => {}
-                }
-            }
+            self.process_line(
+                line,
+                cwd,
+                root,
+                &mut running,
+                &mut dirs,
+                &mut scan,
+                recoveries,
+            );
         }
         scan
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn process_line(
+        &mut self,
+        line: &[u8],
+        cwd: &Path,
+        root: &Path,
+        running: &mut HashMap<String, Action>,
+        dirs: &mut HashMap<String, bool>,
+        scan: &mut Scan,
+        recoveries: &mut Vec<i64>,
+    ) {
+        let Ok(row) = serde_json::from_slice::<Value>(line) else {
+            return;
+        };
+        scan.steps += completed_calls(&row);
+        let Some(at) = timestamp(&row) else {
+            return;
+        };
+        if row["type"] == "event_msg" && row["payload"]["type"] == "item_completed" {
+            let item = &row["payload"]["item"];
+            match item["type"].as_str() {
+                Some("CommandExecution") => {
+                    if codex_status(item) == Some(true)
+                        && same_directory(dirs, &item["cwd"], cwd)
+                        && codex_raw(item).is_some_and(|raw| mentions_commit(&raw))
+                    {
+                        scan.commit = true;
+                    }
+                    if let (Some(ok), Some(key)) = (codex_status(item), codex_key(item))
+                        && same_directory(dirs, &item["cwd"], cwd)
+                    {
+                        let event_time = if ok {
+                            command_start(item, at)
+                        } else {
+                            Some(at)
+                        };
+                        if let Some(event_time) = event_time {
+                            self.test(key, ok, event_time, &mut scan.offer, recoveries);
+                        }
+                    }
+                }
+                Some("FileChange") if item["status"] == "completed" => {
+                    if let Some(changes) = item["changes"].as_object() {
+                        for (path, change) in changes {
+                            if matches!(change["type"].as_str(), Some("add" | "update")) {
+                                self.edit(
+                                    change["move_path"].as_str().unwrap_or(path),
+                                    cwd,
+                                    root,
+                                    at,
+                                    &mut scan.touched,
+                                );
+                            }
+                        }
+                    }
+                }
+                _ => {}
+            }
+            return;
+        }
+        let Some(parts) = row["message"]["content"].as_array() else {
+            return;
+        };
+        for part in parts {
+            match part["type"].as_str() {
+                Some("tool_use") if row["type"] == "assistant" => {
+                    if let (Some(id), Some(action)) = (part["id"].as_str(), claude_action(part, at))
+                        && same_directory(dirs, &row["cwd"], cwd)
+                    {
+                        running.insert(id.to_owned(), action);
+                    }
+                }
+                Some("tool_result") if row["type"] == "user" => {
+                    let Some(action) = part["tool_use_id"]
+                        .as_str()
+                        .and_then(|id| running.remove(id))
+                    else {
+                        continue;
+                    };
+                    let result = &row["toolUseResult"];
+                    match action {
+                        Action::Test(key, started_at) => {
+                            if let Some(ok) = claude_status(part, result) {
+                                self.test(
+                                    key,
+                                    ok,
+                                    if ok { started_at } else { at },
+                                    &mut scan.offer,
+                                    recoveries,
+                                );
+                            }
+                        }
+                        Action::Edit(path)
+                            if part["is_error"] != true && result["filePath"] == path =>
+                        {
+                            self.edit(&path, cwd, root, at, &mut scan.touched);
+                        }
+                        Action::Commit if part["is_error"] != true => scan.commit = true,
+                        Action::Edit(_) | Action::Commit => {}
+                    }
+                }
+                _ => {}
+            }
+        }
     }
 
     fn test(
@@ -289,7 +351,9 @@ fn to_unix_ms(ts: i64) -> i64 {
 
 /// Scans `transcript` for test recoveries in `cwd`'s checkout and returns their Unix-millisecond timestamps.
 pub(crate) fn scan_recovery_timestamps(transcript: &Path, cwd: &Path) -> Vec<i64> {
-    let Ok(bytes) = fs::read(transcript) else {
+    use std::io::BufRead;
+    const MAX_RECOVERY_BYTES: u64 = 64 * 1024 * 1024;
+    let Ok(file) = fs::File::open(transcript) else {
         return Vec::new();
     };
     let Ok(cwd) = fs::canonicalize(cwd) else {
@@ -298,8 +362,39 @@ pub(crate) fn scan_recovery_timestamps(transcript: &Path, cwd: &Path) -> Vec<i64
     let Some(root) = checkout_of(&cwd) else {
         return Vec::new();
     };
+    let mut reader = std::io::BufReader::new(file.take(MAX_RECOVERY_BYTES));
+    let mut line = Vec::new();
+    let mut capture = Capture::default();
+    let mut running = HashMap::new();
+    let mut dirs = HashMap::new();
     let mut recoveries = Vec::new();
-    Capture::default().events_into(&bytes, &cwd, root, &mut recoveries);
+    let needles = [
+        "\"CommandExecution\"",
+        "\"FileChange\"",
+        "\"tool_use\"",
+        "\"tool_result\"",
+    ]
+    .map(memchr::memmem::Finder::new);
+    loop {
+        line.clear();
+        match reader.read_until(b'\n', &mut line) {
+            Ok(0) | Err(_) => break,
+            Ok(_) => {}
+        }
+        if !needles.iter().any(|needle| needle.find(&line).is_some()) {
+            continue;
+        }
+        let mut scan = Scan::default();
+        capture.process_line(
+            &line,
+            &cwd,
+            root,
+            &mut running,
+            &mut dirs,
+            &mut scan,
+            &mut recoveries,
+        );
+    }
     recoveries
 }
 

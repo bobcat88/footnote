@@ -1,0 +1,691 @@
+use super::activity::load_activity_rules;
+use super::delta::{
+    self, Entry, FORMAT, FileState, Index, LAYOUT, Limit, Manifest, RETENTION_DAYS,
+    RETENTION_SLACK_DAYS, ShardRef, file_mtime, read_file_delta, read_shard, shard_filename,
+    shard_path, sweep_orphan_shards,
+};
+use super::gain::{hook_decisions, lean_ledger, missed_commands};
+use super::parsers::{Parse, antigravity_line, claude_line, codex_line, dsh_line};
+use super::pricing::{
+    LITELLM_ACTIVE, LITELLM_SITE, PRICES, Tokens, bundled_litellm, load_litellm_cache,
+};
+use anyhow::{Context, Result};
+use serde_json::{Value, json};
+use std::collections::{BTreeMap, HashMap};
+use std::path::{Path, PathBuf};
+/// Price one session file (#223), Claude Code, Codex, DeepSeek Harness, or Antigravity, found by which reader recognises it:
+/// tokens per category, list price, priced and unpriced requests, per model. The benchmark collector calls this instead of copying the price table.
+pub fn session(path: &Path) -> Result<Value> {
+    use std::io::{BufRead, Read};
+
+    let candidates: [(&str, Parse); 4] = [
+        ("claude-code", claude_line as Parse),
+        ("codex", codex_line),
+        ("antigravity", antigravity_line),
+        ("deepseek-harness", dsh_line),
+    ];
+    let mut states: [FileState; 4] = Default::default();
+    for st in &mut states {
+        delta::record_path_meta(path, st);
+    }
+    let mut states = states.map(Some);
+    let mut winner: Option<(usize, u64)> = None;
+
+    let mut feed_line = |line: &[u8]| {
+        if let Some((idx, _)) = winner {
+            let parse = candidates[idx].1;
+            let agent = candidates[idx].0;
+            if let Some(st) = states[idx].as_mut()
+                && let Some((date, model, t)) = parse(line, st)
+            {
+                st.rows
+                    .entry(format!("{date}|{agent}|{model}"))
+                    .or_default()
+                    .add(&t);
+            }
+            return;
+        }
+        for (idx, &(agent, parse)) in candidates.iter().enumerate() {
+            if let Some(st) = states[idx].as_mut()
+                && let Some((date, model, t)) = parse(line, st)
+            {
+                let first_prompt = t.input + t.cache_read + t.cache_write_5m + t.cache_write_1h;
+                st.rows
+                    .entry(format!("{date}|{agent}|{model}"))
+                    .or_default()
+                    .add(&t);
+                winner = Some((idx, first_prompt));
+                for (other, slot) in states.iter_mut().enumerate() {
+                    if other != idx {
+                        *slot = None;
+                    }
+                }
+                break;
+            }
+        }
+    };
+
+    let f = std::fs::File::open(path)?;
+    let len = f.metadata()?.len();
+    if path.extension().is_some_and(|x| x == "zstd") {
+        delta::stream_zstd_lines(f.take(len), delta::MAX_ZSTD_SESSION_BYTES, &mut feed_line)?;
+    } else {
+        let mut reader = std::io::BufReader::new(f.take(len));
+        let mut line = Vec::new();
+        loop {
+            line.clear();
+            if reader.read_until(b'\n', &mut line)? == 0 {
+                break;
+            }
+            if line.last() == Some(&b'\n') {
+                line.pop();
+            }
+            if line.last() == Some(&b'\r') {
+                line.pop();
+            }
+            feed_line(&line);
+        }
+    }
+
+    let (idx, first_prompt) = winner
+        .context("no Claude Code, Codex, Antigravity, or DeepSeek token counts in this file")?;
+    let agent = candidates[idx].0;
+    let st = states[idx]
+        .take()
+        .context("winning session state missing")?;
+
+    let (mut totals, mut by_model) = (Tokens::default(), BTreeMap::<String, Tokens>::new());
+    for (key, t) in &st.rows {
+        totals.add(t);
+        by_model
+            .entry(key.rsplit('|').next().unwrap_or_default().to_string())
+            .or_default()
+            .add(t);
+    }
+    let by_model: Vec<Value> = by_model
+        .into_iter()
+        .map(|(model, t)| {
+            let mut v = serde_json::to_value(t).unwrap_or_default();
+            v["model"] = json!(model);
+            v
+        })
+        .collect();
+    let rules = crate::state::state_dir()
+        .map(|s| load_activity_rules(&s))
+        .unwrap_or_default();
+    let activity = rules.classify(&st.meta);
+    let (fixed, floor) =
+        fixed_overhead_from_first(first_prompt, totals.requests, totals.cache_read);
+    Ok(
+        json!({"file": path.display().to_string(), "agent": agent, "activity": activity, "prices": PRICES, "totals": totals, "by_model": by_model,
+            "fixed_overhead": {"first_prompt_tokens": fixed, "share_of_cache_reads_at_least": floor,
+                "note": "the first request's whole prompt: system prompt, tool schemas, CLAUDE.md, skills, hook text and the first message; every later turn reads it again. A resumed session starts larger, so this is only a clean measure on a fresh one."}}),
+    )
+}
+
+/// The first request's prompt size, and the share of all cache reads that re-reading it every later turn accounts for at
+/// least (#238).
+pub(super) fn fixed_overhead_from_first(
+    prompt: u64,
+    requests: u64,
+    cache_read: u64,
+) -> (Option<u64>, Option<f64>) {
+    let floor = (cache_read > 0)
+        .then(|| ((prompt * requests.saturating_sub(1)) as f64 / cache_read as f64).min(1.0));
+    (Some(prompt), floor.map(|f| (f * 1000.0).round() / 1000.0))
+}
+
+pub(crate) fn sessions(agent: &str, dir: &Path) -> Vec<PathBuf> {
+    walkdir::WalkDir::new(dir)
+        .into_iter()
+        .filter_map(|e| e.ok())
+        .filter(|e| {
+            if !e.file_type().is_file() {
+                return false;
+            }
+            let name = e.file_name().to_string_lossy();
+            if agent == "antigravity" {
+                // Antigravity writes both `transcript.jsonl` and `transcript_full.jsonl` with identical steps; count only `transcript.jsonl`.
+                return name == "transcript.jsonl";
+            }
+            name.ends_with(".jsonl") || name.ends_with(".jsonl.zstd")
+        })
+        .map(|e| e.into_path())
+        .collect()
+}
+
+/// Where each agent keeps its sessions: Claude Code under `CLAUDE_CONFIG_DIR` (default `~/.claude`) `/projects`, Codex under
+/// `CODEX_HOME` (default `~/.codex`) `/sessions`, DeepSeek Harness under `DSH_HOME` (default `~/.dsh`) `/sessions`, and
+/// Antigravity under `GEMINI_HOME` (default `~/.gemini`) `/antigravity*/brain` plus T3 Code's isolated provider roots.
+pub(crate) fn sources() -> Vec<(&'static str, PathBuf, Parse)> {
+    let home = crate::home::home_dir();
+    let dir = |var: &str, default: &str| {
+        std::env::var_os(var)
+            .map(PathBuf::from)
+            .or_else(|| home.as_ref().map(|h| h.join(default)))
+    };
+    let mut out: Vec<(&'static str, PathBuf, Parse)> = Vec::new();
+    if let Some(d) = dir("CLAUDE_CONFIG_DIR", ".claude") {
+        out.push(("claude-code", d.join("projects"), claude_line));
+    }
+    if let Some(d) = dir("CODEX_HOME", ".codex") {
+        out.push(("codex", d.join("sessions"), codex_line));
+        // Archiving moves a session here; without it the session drops out of the totals (#238 audit: 83 responses in 7 days).
+        out.push(("codex", d.join("archived_sessions"), codex_line));
+    }
+    if let Some(d) = dir("DSH_HOME", ".dsh") {
+        out.push(("deepseek-harness", d.join("sessions"), dsh_line));
+    }
+    if let Some(d) = dir("GEMINI_HOME", ".gemini") {
+        for sub in [
+            "antigravity/brain",
+            "antigravity-cli/brain",
+            "antigravity-ide/brain",
+            "antigravity-acp/brain",
+        ] {
+            let p = d.join(sub);
+            if p.is_dir() {
+                out.push(("antigravity", p, antigravity_line));
+            }
+        }
+    }
+    if let Some(h) = &home {
+        let providers = h.join(".t3/userdata/providers/antigravity");
+        if let Ok(entries) = std::fs::read_dir(&providers) {
+            for entry in entries.flatten() {
+                let brain = entry.path().join("antigravity-acp/brain");
+                if brain.is_dir() {
+                    out.push(("antigravity", brain, antigravity_line));
+                }
+            }
+        }
+    }
+    out
+}
+
+/// Run `f` over `work` on up to 8 threads. One queue, one lock per item taken: each worker owns the item it pops,
+/// previous state included, and keeps its own results, so no per-item lock and no copy of a file's state.
+pub(super) fn par_map<T: Send, R: Send>(work: Vec<T>, f: impl Fn(T) -> R + Sync) -> Vec<R> {
+    if work.is_empty() {
+        return Vec::new();
+    }
+    let workers = std::thread::available_parallelism()
+        .map_or(4, |n| n.get().clamp(2, 8))
+        .min(work.len());
+    let queue = std::sync::Mutex::new(work.into_iter());
+    let f = &f;
+    std::thread::scope(|s| {
+        let handles: Vec<_> = (0..workers)
+            .map(|_| {
+                s.spawn(|| {
+                    let mut mine = Vec::new();
+                    loop {
+                        let next = queue.lock().ok().and_then(|mut q| q.next());
+                        let Some(item) = next else {
+                            break;
+                        };
+                        mine.push(f(item));
+                    }
+                    mine
+                })
+            })
+            .collect();
+        handles
+            .into_iter()
+            .flat_map(|h| h.join().unwrap_or_else(|e| std::panic::resume_unwind(e)))
+            .collect()
+    })
+}
+
+pub fn usage(days: u16) -> Result<Value> {
+    let state = crate::state::state_dir()?;
+    usage_with_sources(&state, &sources(), days).map(|(v, _)| v)
+}
+
+pub(super) fn usage_with_sources(
+    state: &Path,
+    source_list: &[(&'static str, PathBuf, Parse)],
+    days: u16,
+) -> Result<(Value, bool)> {
+    let started = std::time::Instant::now();
+    let litellm = load_litellm_cache();
+    let litellm_synced_at = litellm.as_ref().map(|c| c.synced_at.clone());
+    if let Ok(mut g) = LITELLM_ACTIVE.write() {
+        *g = litellm;
+    }
+    let bundled_synced_at = bundled_litellm().map(|c| c.synced_at.as_str());
+    let price_version = match (&litellm_synced_at, bundled_synced_at) {
+        (Some(d), Some(b)) => format!("{PRICES}+litellm:{d}+bundled:{b}"),
+        (Some(d), None) => format!("{PRICES}+litellm:{d}"),
+        (None, Some(b)) => format!("{PRICES}+bundled:{b}"),
+        (None, None) => PRICES.to_string(),
+    };
+    let usage_dir = state.join("usage");
+    let path = usage_dir.join("index.json");
+    let files_dir = usage_dir.join("files");
+    footnote_core::no_links(&path)?;
+    footnote_core::no_links(&files_dir)?;
+
+    let first = (time::OffsetDateTime::now_utc().date()
+        - time::Duration::days(i64::from(days) - 1))
+    .to_string();
+    let retention_days = RETENTION_DAYS.max(u64::from(days).saturating_add(RETENTION_SLACK_DAYS));
+    let cutoff = std::time::SystemTime::now()
+        .checked_sub(std::time::Duration::from_secs(
+            retention_days.saturating_mul(86_400),
+        ))
+        .unwrap_or(std::time::UNIX_EPOCH);
+
+    let mut manifest = Manifest {
+        layout: LAYOUT,
+        prices: price_version.clone(),
+        format: FORMAT,
+        entries: BTreeMap::new(),
+    };
+    let mut legacy_files: BTreeMap<String, FileState> = BTreeMap::new();
+    let mut rebuilt = true;
+    if let Ok(raw) = std::fs::read(&path)
+        && let Ok(parsed) = serde_json::from_slice::<Manifest>(&raw)
+        && parsed.prices == price_version
+        && parsed.format == FORMAT
+    {
+        if parsed.layout == LAYOUT {
+            manifest = parsed;
+            rebuilt = false;
+        } else if parsed.layout == 0
+            && let Ok(legacy) = serde_json::from_slice::<Index>(&raw)
+        {
+            legacy_files = legacy.files;
+            rebuilt = true;
+        }
+    }
+
+    if rebuilt {
+        footnote_core::state::ensure_private_dir(&files_dir)?;
+    }
+
+    struct WorkItem {
+        key: String,
+        agent: &'static str,
+        file: PathBuf,
+        parse: Parse,
+        existing: Option<Entry>,
+        legacy: Option<FileState>,
+    }
+
+    let mut prev_entries = std::mem::take(&mut manifest.entries);
+    let mut seen_keys = std::collections::BTreeSet::new();
+    let mut work: Vec<WorkItem> = Vec::new();
+    for &(agent, ref dir, parse) in source_list {
+        for file in sessions(agent, dir) {
+            let key = file.to_string_lossy().into_owned();
+            if seen_keys.insert(key.clone()) {
+                let existing = prev_entries.remove(&key);
+                let legacy = legacy_files.remove(&key);
+                work.push(WorkItem {
+                    key,
+                    agent,
+                    file,
+                    parse,
+                    existing,
+                    legacy,
+                });
+            }
+        }
+    }
+    // Any entry left in `prev_entries` was removed on disk.
+    let mut remove_keys: Vec<String> = prev_entries.into_keys().collect();
+    let mut dropped = remove_keys.len();
+    let mut entries_changed = dropped > 0;
+
+    enum WorkerOutcome {
+        Kept {
+            key: String,
+            entry: Entry,
+        },
+        Read {
+            key: String,
+            entry: Entry,
+            state: Box<FileState>,
+            bytes: u64,
+            shard_written: bool,
+            entry_changed: bool,
+        },
+        Aged {
+            key: String,
+            had_entry: bool,
+        },
+        Failed {
+            key: String,
+            had_entry: bool,
+        },
+        Fatal(anyhow::Error),
+    }
+
+    let (mut files, mut new_bytes, mut shards_written) = (0usize, 0u64, 0usize);
+    let mut loaded_states: BTreeMap<String, FileState> = BTreeMap::new();
+    {
+        let outcomes: Vec<WorkerOutcome> = par_map(work, |item| {
+            let WorkItem {
+                key,
+                agent,
+                file,
+                parse,
+                existing,
+                legacy,
+            } = item;
+            let had_entry = existing.is_some() || legacy.is_some();
+            let Ok(meta) = std::fs::metadata(&file) else {
+                return WorkerOutcome::Failed { key, had_entry };
+            };
+            if meta.modified().ok().is_some_and(|t| t < cutoff) {
+                return WorkerOutcome::Aged { key, had_entry };
+            }
+            let len = meta.len();
+            let mtime = file_mtime(&meta);
+            if legacy.is_none()
+                && let Some(e) = &existing
+                && len == e.offset
+                && mtime.is_some()
+                && mtime == e.mtime_secs.zip(e.mtime_ns)
+                && e.newest_date.as_str() < first.as_str()
+            {
+                return WorkerOutcome::Kept {
+                    key,
+                    entry: e.clone(),
+                };
+            }
+            let sp = shard_path(&files_dir, &key);
+            let (mut st, prev_bytes) = if let Some(leg) = legacy {
+                (leg, None)
+            } else if existing.is_some() {
+                match read_shard(&sp, &key, &price_version) {
+                    Ok(Some((s, b))) => (s, Some(b)),
+                    Ok(None) => (FileState::default(), None),
+                    Err(e) => return WorkerOutcome::Fatal(e),
+                }
+            } else {
+                (FileState::default(), None)
+            };
+            let (bytes, changed) = match read_file_delta(&file, agent, parse, &mut st) {
+                Ok(r) => r,
+                Err(_) => return WorkerOutcome::Failed { key, had_entry },
+            };
+            let mut shard_written = false;
+            if prev_bytes.is_none() || changed {
+                let shard_ref = ShardRef {
+                    key: &key,
+                    prices: &price_version,
+                    format: FORMAT,
+                    state: &st,
+                };
+                let serialized = match serde_json::to_vec(&shard_ref) {
+                    Ok(v) => v,
+                    Err(e) => return WorkerOutcome::Fatal(e.into()),
+                };
+                if prev_bytes.as_deref() != Some(serialized.as_slice()) {
+                    if let Err(e) = crate::atomic::write_bytes_atomic(&sp, &serialized) {
+                        return WorkerOutcome::Fatal(e);
+                    }
+                    shard_written = true;
+                }
+            }
+            let entry = Entry::of(&st);
+            let entry_changed = existing.as_ref() != Some(&entry);
+            WorkerOutcome::Read {
+                key,
+                entry,
+                state: Box::new(st),
+                bytes,
+                shard_written,
+                entry_changed,
+            }
+        });
+        for outcome in outcomes {
+            match outcome {
+                WorkerOutcome::Kept { key, entry } => {
+                    files += 1;
+                    manifest.entries.insert(key, entry);
+                }
+                WorkerOutcome::Read {
+                    key,
+                    entry,
+                    state: st,
+                    bytes,
+                    shard_written,
+                    entry_changed,
+                } => {
+                    new_bytes += bytes;
+                    if shard_written {
+                        shards_written += 1;
+                    }
+                    entries_changed |= entry_changed;
+                    files += 1;
+                    manifest.entries.insert(key.clone(), entry);
+                    loaded_states.insert(key, *st);
+                }
+                WorkerOutcome::Aged { key, had_entry }
+                | WorkerOutcome::Failed { key, had_entry } => {
+                    if had_entry {
+                        dropped += 1;
+                        entries_changed = true;
+                        remove_keys.push(key);
+                    }
+                }
+                WorkerOutcome::Fatal(err) => return Err(err),
+            }
+        }
+    }
+
+    let manifest_dirty = rebuilt || entries_changed;
+    if manifest_dirty {
+        crate::atomic::write_bytes_atomic(&path, &serde_json::to_vec(&manifest)?)?;
+    }
+    for key in &remove_keys {
+        let _ = std::fs::remove_file(shard_path(&files_dir, key));
+    }
+    if rebuilt || dropped > 0 {
+        let live_names: std::collections::HashSet<String> =
+            manifest.entries.keys().map(|k| shard_filename(k)).collect();
+        sweep_orphan_shards(&files_dir, &live_names);
+    }
+    let dirty = manifest_dirty || shards_written > 0 || dropped > 0;
+
+    let rules = load_activity_rules(state);
+    let mut rows: BTreeMap<(String, String, String), Tokens> = BTreeMap::new();
+    let mut by_activity: HashMap<String, Tokens> = HashMap::new();
+    for st in loaded_states.values() {
+        let activity = rules.classify(&st.meta);
+        for (k, t) in &st.rows {
+            let mut p = k.splitn(3, '|');
+            let (date, agent, model) = (
+                p.next().unwrap_or(""),
+                p.next().unwrap_or(""),
+                p.next().unwrap_or(""),
+            );
+            if date >= first.as_str() {
+                rows.entry((date.into(), agent.into(), model.into()))
+                    .or_default()
+                    .add(t);
+                by_activity.entry(activity.to_string()).or_default().add(t);
+            }
+        }
+    }
+    let mut totals = Tokens::default();
+    let mut by: [HashMap<String, Tokens>; 3] = Default::default();
+    let mut by_day_agent: BTreeMap<(String, String), Tokens> = BTreeMap::new();
+    for ((date, agent, model), t) in &rows {
+        totals.add(t);
+        for (i, k) in [date, agent, model].into_iter().enumerate() {
+            by[i].entry(k.clone()).or_default().add(t);
+        }
+        by_day_agent
+            .entry((date.clone(), agent.clone()))
+            .or_default()
+            .add(t);
+    }
+    let day_agent_list: Vec<Value> = by_day_agent
+        .into_iter()
+        .map(|((date, agent), t)| {
+            let mut o = json!(t);
+            o["date"] = json!(date);
+            o["agent"] = json!(agent);
+            o
+        })
+        .collect();
+    let list = |m: &HashMap<String, Tokens>, name: &str| {
+        let mut v: Vec<Value> = m
+            .iter()
+            .map(|(k, t)| {
+                let mut o = json!(t);
+                o[name] = json!(k);
+                o
+            })
+            .collect();
+        v.sort_by(|a, b| a[name].as_str().cmp(&b[name].as_str()));
+        v
+    };
+    let unpriced: std::collections::BTreeSet<&str> = rows
+        .iter()
+        .filter(|(_, t)| t.unpriced_requests > 0)
+        .map(|((_, _, m), _)| m.as_str())
+        .collect();
+    #[cfg_attr(not(feature = "memory"), allow(unused_mut))]
+    let mut payload = json!({
+        "days": days,
+        "agents_not_measured": [
+            "grok: keeps no token counts on this computer (only a general log)"
+        ],
+        "note": "dates in UTC; counts only, no prompt or answer text is kept; api_price_usd is what the priced requests would cost at list API prices, not what a subscription pays, and cost_cache_read, cost_cache_write, cost_input and cost_output split it by bucket; unpriced_requests are of models without a price yet",
+        "prices": PRICES,
+        "price_source": {
+            "name": "LiteLLM",
+            "url": LITELLM_SITE,
+            "synced_at": litellm_synced_at,
+            "bundled_at": bundled_synced_at,
+            "overrides_date": PRICES,
+        },
+        "totals": totals,
+        "by_day": list(&by[0], "date"),
+        "by_day_agent": day_agent_list,
+        "by_agent": list(&by[1], "agent"),
+        "by_model": list(&by[2], "model"),
+        "by_activity": list(&by_activity, "activity"),
+        "unpriced_models": unpriced,
+        "limits": current_limits(
+            manifest.entries.values().flat_map(|e| &e.limits),
+            time::OffsetDateTime::now_utc().unix_timestamp(),
+        ),
+        "measured_savings": measured_savings_in(state, &first),
+        "read": {"files": files, "new_bytes": new_bytes, "ms": started.elapsed().as_millis()},
+    });
+    #[cfg(feature = "memory")]
+    {
+        payload["fix_recall_helpfulness"] = crate::fix_help::report(state, &first);
+    }
+    Ok((payload, dirty))
+}
+
+/// The newest limit per agent and window across all files, for windows that have not reset yet (a past reset means the
+/// share used is no longer known). Read from local session files only; no account endpoint is called.
+pub(super) fn current_limits<'a>(
+    entries: impl IntoIterator<Item = (&'a String, &'a Limit)>,
+    now: i64,
+) -> Value {
+    let mut newest: BTreeMap<&str, Limit> = BTreeMap::new();
+    for (k, l) in entries {
+        let e = newest.entry(k.as_str()).or_insert(*l);
+        if l.seen >= e.seen {
+            *e = *l;
+        }
+    }
+    let current: Vec<Value> = newest
+        .into_iter()
+        .filter(|(_, l)| l.resets_at > now)
+        .map(|(k, l)| {
+            let (agent, window) = k.split_once('|').unwrap_or((k, ""));
+            json!({"agent": agent, "window": window, "used_percent": l.used_percent, "resets_at": l.resets_at,
+                   "resets_in_minutes": (l.resets_at - now + 59) / 60, "seen_at": l.seen})
+        })
+        .collect();
+    json!({"current": current,
+           "note": "from the agents' session files only: Codex writes the share used on every turn; Claude Code writes a limit only when one is hit (100 %), so it shows here only until that limit resets; times in Unix seconds"})
+}
+
+#[cfg(test)]
+pub(super) fn limits(index: &Index, now: i64) -> Value {
+    current_limits(index.files.values().flat_map(|st| &st.limits), now)
+}
+
+pub(super) fn measured_savings_in(state: &Path, first: &str) -> Value {
+    let not_measured = json!([
+        "behaviour skills: a saving exists only against a benchmark without them, so it is an estimate, not shown here"
+    ]);
+    let ledger = lean_ledger(state, first);
+    json!({
+        "source": "Footnote Lean (usage/lean.jsonl: shell output filters and trimmed search results)",
+        "note": "bytes measured directly before and after filtering; tokens estimated as bytes / 4; not priced, because trimmed output would also have been re-read at cache rates on later turns",
+        "shell": ledger["shell"],
+        "footnote": ledger["footnote"],
+        "total_saved_bytes": ledger["total_saved_bytes"],
+        "total_saved_tokens_estimate": ledger["total_saved_tokens_estimate"],
+        "not_measured": not_measured,
+    })
+}
+
+/// `footnote gain [--days N] [--attrib] [--missed]`: Footnote Lean savings ledger (shell output filters, handle
+/// re-retrieval miss rate, trimmed MCP search results), optional token/cache-bucket attribution, and uncovered
+/// shell command discovery (#351, #381).
+pub fn gain(days: u16, attrib: bool, missed: bool) -> Result<Value> {
+    let state = crate::state::state_dir()?;
+    let first = (time::OffsetDateTime::now_utc().date()
+        - time::Duration::days(i64::from(days) - 1))
+    .to_string();
+    let ledger = lean_ledger(&state, &first);
+    let mut out = json!({
+        "days": days,
+        "from": first,
+        "source": "Footnote Lean (usage/lean.jsonl)",
+        "shell": ledger["shell"],
+        "footnote": ledger["footnote"],
+        "hook_decisions": hook_decisions(&state, &first),
+        "total_saved_bytes": ledger["total_saved_bytes"],
+        "total_saved_tokens_estimate": ledger["total_saved_tokens_estimate"],
+    });
+    if attrib {
+        let u = usage(days)?;
+        let t = &u["totals"];
+        let input = t["input"].as_u64().unwrap_or(0);
+        let cache_read = t["cache_read"].as_u64().unwrap_or(0);
+        let cache_write =
+            t["cache_write_5m"].as_u64().unwrap_or(0) + t["cache_write_1h"].as_u64().unwrap_or(0);
+        let prompt_total = input + cache_read + cache_write;
+        let cache_hit_share = if prompt_total > 0 {
+            ((cache_read as f64 / prompt_total as f64) * 1000.0).round() / 1000.0
+        } else {
+            0.0
+        };
+        out["attribution"] = json!({
+            "prices": u["prices"],
+            "totals": u["totals"],
+            "cache_hit_share": cache_hit_share,
+            "by_agent": u["by_agent"],
+            "by_model": u["by_model"],
+            "by_day": u["by_day"],
+        });
+    }
+    if missed {
+        out["missed"] = missed_commands(&state, days, &first);
+        // No session was found: inside WSL, say when that is because the agent runs on Windows (#353).
+        if out["missed"]["files_scanned"] == 0 {
+            let warnings = crate::wsl::warnings();
+            if !warnings.is_empty() {
+                out["missed"]["wsl_note"] = json!(format!(
+                    "No agent sessions were found here. {}",
+                    warnings.join(" ")
+                ));
+            }
+        }
+    }
+    Ok(out)
+}

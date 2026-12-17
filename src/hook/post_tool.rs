@@ -836,15 +836,16 @@ pub(super) fn handle_post_tool_failure(
     }
     let sync = SharedDeliverySync::open(&dir, &mut st, e, &project, &db, false);
     let signals = extract_task_signals(&combined, &e.cwd);
-    let mut list = timed("hook.failed_command", SpanStart::Skip, || {
+    let (conn, mut list) = timed("hook.failed_command", SpanStart::Skip, || -> Result<_> {
         let conn = crate::app::open(&db, false)?;
-        crate::memory::match_error_signatures(
+        let list = crate::memory::match_error_signatures(
             &conn,
             &signatures,
             &signals.anchors,
             Some(&project),
             TOOL_MOMENT_LIMIT * 4,
-        )
+        )?;
+        Ok((conn, list))
     })?;
     list.retain(|m| {
         is_non_personal_in_scope(m, &project)
@@ -883,9 +884,7 @@ pub(super) fn handle_post_tool_failure(
     };
     let mut guardrail_cues: std::collections::HashMap<i64, String> =
         std::collections::HashMap::new();
-    if st.guardrail_shown.is_empty()
-        && let Ok(conn) = crate::app::open(&db, false)
-    {
+    if st.guardrail_shown.is_empty() {
         let fix_ids: Vec<i64> = fixes
             .iter()
             .filter(|m| m["kind"].as_str() == Some("fix"))
