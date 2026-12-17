@@ -15,9 +15,9 @@ tauri-build = { version = "=2.8.1", features = [] }
 [dependencies]
 tauri = { version = "=2.13.1", features = ["tray-icon"] }
 serde_json = "1"
-# The daemon handshake (#258): HMAC-SHA256 over a nonce, both already in the tree through tauri.
-sha2 = "0.10"
-getrandom = "0.3"
+# The daemon handshake (#258): HMAC-SHA256 over a nonce; sha2 0.11 matches tauri-codegen/wry and getrandom 0.4 matches the tree.
+sha2 = "0.11"
+getrandom = "0.4"
 tauri-plugin-single-instance = "=2.5.5"
 
 [features]

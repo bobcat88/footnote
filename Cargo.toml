@@ -25,8 +25,8 @@ footnote-library = { path = "crates/library" }
 footnote-memory = { path = "crates/memory" }
 footnote-code = { path = "crates/code" }
 footnote-fellowship = { path = "crates/fellowship" }
-aes = { version = "0.8", features = ["zeroize"] }
-cbc = { version = "0.1", default-features = false, features = ["zeroize"] }
+aes = { version = "0.9", features = ["zeroize"] }
+cbc = { version = "0.2", default-features = false, features = ["zeroize"] }
 anyhow = "1"
 clap = { version = "4", features = ["derive"] }
 rusqlite = { version = "0.43", features = ["bundled", "backup"] }
@@ -65,7 +65,7 @@ assert_cmd = "2"
 url = "2"
 regex = "1"
 dom_query = "0.30"
-html-to-markdown-rs = { version = "3.22.2", default-features = false }
+html-to-markdown-rs = { version = "4.1", default-features = false }
 # Pure-Rust Office (.docx, .pptx, .xlsx/.xls/.ods) extraction (#370; all MIT).
 zip = { version = "9.8", default-features = false, features = ["deflate-flate2"] }
 quick-xml = { version = "0.42", default-features = false }
@@ -134,7 +134,6 @@ tempfile.workspace = true
 wait-timeout.workspace = true
 time.workspace = true
 interprocess.workspace = true
-getrandom.workspace = true
 ureq.workspace = true
 ring.workspace = true
 regex.workspace = true

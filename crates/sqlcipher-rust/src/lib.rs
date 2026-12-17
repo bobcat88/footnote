@@ -6,8 +6,8 @@
 //!
 //! Implements SQLCipher's 17-field `sqlcipher_provider` vtable (ADR 0003) using:
 //! - `ring 0.17` for HMAC-SHA1/SHA256/SHA512 and PBKDF2-HMAC-SHA1/SHA256/SHA512
-//! - RustCrypto `aes 0.8` (`zeroize` feature, hardware AES-NI / ARMv8 Crypto / constant-time
-//!   `fixslice` fallback) + `cbc 0.1` (`zeroize` feature) for no-padding AES-256-CBC
+//! - RustCrypto `aes 0.9` (`zeroize` feature, hardware AES-NI / ARMv8 Crypto / constant-time
+//!   `fixslice` fallback) + `cbc 0.2` (`zeroize` feature) for no-padding AES-256-CBC
 //! - `getrandom 0.4` for OS CSPRNG entropy
 //!
 //! Every `extern "C"` callback validates all pointers and lengths, avoids aliasing UB even when
@@ -15,7 +15,7 @@
 //! unexpected Rust panic at the FFI boundary.
 
 use aes::cipher::{
-    BlockDecryptMut, BlockEncryptMut, InnerIvInit, KeyInit, consts::U16, inout::InOutBuf,
+    BlockModeDecrypt, BlockModeEncrypt, InnerIvInit, KeyInit, consts::U16, inout::InOutBuf,
 };
 use aes::{Aes256Dec, Aes256Enc};
 use core::ffi::{CStr, c_char, c_int, c_void};
@@ -555,16 +555,15 @@ unsafe extern "C" fn provider_cipher(
                 {
                     cached_cipher.clone()
                 } else {
-                    let cipher = Aes256Enc::new(key_copy.as_ref().into());
+                    let cipher = Aes256Enc::new((&*key_copy).into());
                     cache.enc = Some((Zeroizing::new(*key_copy), cipher.clone()));
                     cipher
                 }
             } else {
-                Aes256Enc::new(key_copy.as_ref().into())
+                Aes256Enc::new((&*key_copy).into())
             };
-            let mut enc =
-                cbc::Encryptor::<Aes256Enc>::inner_iv_init(cipher, iv_copy.as_ref().into());
-            enc.encrypt_blocks_inout_mut(blocks);
+            let mut enc = cbc::Encryptor::<Aes256Enc>::inner_iv_init(cipher, (&*iv_copy).into());
+            enc.encrypt_blocks_inout(blocks);
         } else {
             let cipher = if let Some(provider_ctx) = provider_ctx {
                 let mut cache = provider_ctx.0.lock().unwrap_or_else(|e| e.into_inner());
@@ -573,16 +572,15 @@ unsafe extern "C" fn provider_cipher(
                 {
                     cached_cipher.clone()
                 } else {
-                    let cipher = Aes256Dec::new(key_copy.as_ref().into());
+                    let cipher = Aes256Dec::new((&*key_copy).into());
                     cache.dec = Some((Zeroizing::new(*key_copy), cipher.clone()));
                     cipher
                 }
             } else {
-                Aes256Dec::new(key_copy.as_ref().into())
+                Aes256Dec::new((&*key_copy).into())
             };
-            let mut dec =
-                cbc::Decryptor::<Aes256Dec>::inner_iv_init(cipher, iv_copy.as_ref().into());
-            dec.decrypt_blocks_inout_mut(blocks);
+            let mut dec = cbc::Decryptor::<Aes256Dec>::inner_iv_init(cipher, (&*iv_copy).into());
+            dec.decrypt_blocks_inout(blocks);
         }
 
         SQLITE_OK
