@@ -10,7 +10,6 @@ use super::{
     ALPHA, MAX_MODELS, POOL, SHORTLIST, chunk_signature_matches, chunk_text, helper_hash, identity,
     read_snapshot, record_signature, scan_limit, stored_helper,
 };
-use crate::store::{IN_BATCH_SIZE, in_placeholders};
 use anyhow::{Context, Result, bail};
 use rusqlite::{Connection, params};
 use rustc_hash::{FxHashMap, FxHashSet};
@@ -148,13 +147,13 @@ fn search_resolved_with_max(
     )?;
     // 4. candidates: the lexical shortlist plus the best dense entries, each checked against the live source and its signature
     let wanted = candidate_keys(&lex, &dense);
-    let mut valid = validate_candidates(c, &wanted, verified.as_deref(), |k| {
+    let valid = validate_candidates(c, &wanted, verified.as_deref(), |k| {
         dense.get(k).map(|(_, _, sig)| sig)
     })?;
     let (cands, with_vectors) = fusion_candidates(wanted, &valid, &dense, &lex);
     let ranked = fuse(&cands, POOL, ALPHA);
     // 5. build the answer: same hit shape as lexical search, de-duplicated by content
-    let (results, records) = build_answer(c, &ranked, &cands, &mut valid.hits, f, limit)?;
+    let (results, records) = build_answer(c, &ranked, &cands, f, limit)?;
     Ok(json!({
         "mode":"hybrid_cc","results":crate::store::lean(results),"records":records,"trust":crate::store::TRUST,
         "strategy":if scan {"full_dense_scan"} else {"lexical_shortlist"},"candidates":cands.len(),"with_vectors":with_vectors
@@ -290,10 +289,10 @@ fn candidate_keys(lex: &FxHashMap<(u8, i64), f64>, dense: &Dense) -> Vec<(u8, i6
     wanted
 }
 
-/// What candidate validation keeps: the live chunks with the columns the answer needs, the live record ids, and the
+/// What candidate validation keeps: the live chunk ids, the live record ids, and the
 /// `(kind, id)` keys whose stored vector no longer matches the live row (the row stays a candidate, without its vector).
 struct Validated {
-    hits: FxHashMap<i64, crate::store::HitFields>,
+    chunks: FxHashSet<i64>,
     records: FxHashSet<i64>,
     stale: FxHashSet<(u8, i64)>,
 }
@@ -313,84 +312,67 @@ fn validate_candidates<'d>(
             .map(|(_, id)| *id)
             .collect()
     };
-    let mut stale = FxHashSet::default();
-    let hits = live_in_batches(
-        0,
-        &ids(0),
-        verified.map(|v| &v.chunks),
-        &sig,
-        &mut stale,
-        |batch| {
-            Ok(crate::store::fetch_hits_by_ids(c, batch, false)?
+    let chunk_ids = ids(0);
+    let record_ids = ids(1);
+    if let Some(v) = verified {
+        return Ok(Validated {
+            chunks: chunk_ids
                 .into_iter()
-                .collect())
-        },
-        |hit, s| {
-            chunk_signature_matches(
-                s,
-                &chunk_text(&hit.heading, &hit.text),
-                &hit.sha,
-                hit.revision,
-            )
-        },
-    )?;
-    let records = live_in_batches(
-        1,
-        &ids(1),
-        verified.map(|v| &v.records),
-        &sig,
-        &mut stale,
-        |batch| {
-            let mut stmt = c.prepare(&format!(
-                "SELECT id,payload_sha256,revision FROM records WHERE id IN ({})",
-                in_placeholders(batch.len())
-            ))?;
-            let rows = stmt.query_map(rusqlite::params_from_iter(batch), |r| {
-                Ok((
-                    r.get::<_, i64>(0)?,
-                    (r.get::<_, String>(1)?, r.get::<_, i64>(2)?),
-                ))
-            })?;
-            let rows = rows.collect::<rusqlite::Result<_>>()?;
-            Ok(rows)
-        },
-        |(sha, revision), s| s == record_signature(sha, *revision),
-    )?;
-    Ok(Validated {
-        hits,
-        records: records.into_keys().collect(),
-        stale,
-    })
-}
-
-/// The validation loop chunks and records share: `fetch` reads the live rows among `ids`, `IN_BATCH_SIZE` ids at a time.
-/// With a `verified` id set, a row it lacks is dropped; without one, a row whose stored vector signature (`sig`) fails
-/// `matches` stays live and its key goes to `stale`.
-fn live_in_batches<'d, T>(
-    kind: u8,
-    ids: &[i64],
-    verified: Option<&HashSet<i64>>,
-    sig: &impl Fn(&(u8, i64)) -> Option<&'d str>,
-    stale: &mut FxHashSet<(u8, i64)>,
-    mut fetch: impl FnMut(&[i64]) -> Result<Vec<(i64, T)>>,
-    matches: impl Fn(&T, &str) -> bool,
-) -> Result<FxHashMap<i64, T>> {
-    let mut live = FxHashMap::with_capacity_and_hasher(ids.len(), Default::default());
-    for batch in ids.chunks(IN_BATCH_SIZE) {
-        for (id, row) in fetch(batch)? {
-            match verified {
-                Some(v) if !v.contains(&id) => continue,
-                Some(_) => {}
-                None => {
-                    if sig(&(kind, id)).is_some_and(|s| !matches(&row, s)) {
-                        stale.insert((kind, id));
-                    }
+                .filter(|id| v.chunks.contains(id))
+                .collect(),
+            records: record_ids
+                .into_iter()
+                .filter(|id| v.records.contains(id))
+                .collect(),
+            stale: FxHashSet::default(),
+        });
+    }
+    let mut stale = FxHashSet::default();
+    let public = crate::store::public_chunk_sql();
+    let chunk_sql = format!(
+        "SELECT c.id,s.sha256,s.revision,c.heading,c.text FROM chunks c JOIN sources s ON s.id=c.source_id WHERE c.id IN (SELECT value FROM json_each(?1)) AND {public} AND s.status='indexed'"
+    );
+    let mut chunks = FxHashSet::with_capacity_and_hasher(chunk_ids.len(), Default::default());
+    if !chunk_ids.is_empty() {
+        let mut stmt = c.prepare_cached(&chunk_sql)?;
+        let mut rows = stmt.query([serde_json::to_string(&chunk_ids)?])?;
+        while let Some(r) = rows.next()? {
+            let id: i64 = r.get(0)?;
+            if let Some(s) = sig(&(0, id)) {
+                let sha = r.get_ref(1)?.as_str()?;
+                let revision: i64 = r.get(2)?;
+                let heading = r.get_ref(3)?.as_str()?;
+                let text = r.get_ref(4)?.as_str()?;
+                if !chunk_signature_matches(s, &chunk_text(heading, text), sha, revision) {
+                    stale.insert((0, id));
                 }
             }
-            live.insert(id, row);
+            chunks.insert(id);
         }
     }
-    Ok(live)
+    let mut records = FxHashSet::with_capacity_and_hasher(record_ids.len(), Default::default());
+    if !record_ids.is_empty() {
+        let mut stmt = c.prepare_cached(
+            "SELECT id,payload_sha256,revision FROM records WHERE id IN (SELECT value FROM json_each(?1))",
+        )?;
+        let mut rows = stmt.query([serde_json::to_string(&record_ids)?])?;
+        while let Some(r) = rows.next()? {
+            let id: i64 = r.get(0)?;
+            if let Some(s) = sig(&(1, id)) {
+                let sha = r.get_ref(1)?.as_str()?;
+                let revision: i64 = r.get(2)?;
+                if s != record_signature(sha, revision) {
+                    stale.insert((1, id));
+                }
+            }
+            records.insert(id);
+        }
+    }
+    Ok(Validated {
+        chunks,
+        records,
+        stale,
+    })
 }
 
 /// Fusion candidates for the wanted keys still live, with their lexical score and their dense score unless the vector is
@@ -404,8 +386,7 @@ fn fusion_candidates(
     let mut cands: Vec<Cand> = Vec::new();
     let mut with_vectors = 0usize;
     for (kind, id) in wanted {
-        if (kind == 0 && !valid.hits.contains_key(&id))
-            || (kind == 1 && !valid.records.contains(&id))
+        if (kind == 0 && !valid.chunks.contains(&id)) || (kind == 1 && !valid.records.contains(&id))
         {
             continue;
         }
@@ -433,23 +414,50 @@ fn build_answer(
     c: &Connection,
     ranked: &[(usize, f64)],
     cands: &[Cand],
-    hits: &mut FxHashMap<i64, crate::store::HitFields>,
     f: &crate::records::Filters,
     limit: usize,
 ) -> Result<(Vec<Value>, Vec<Value>)> {
+    let record_ids: Vec<i64> = ranked
+        .iter()
+        .filter(|(i, _)| cands[*i].kind == 1)
+        .take(limit)
+        .map(|(i, _)| cands[*i].id)
+        .collect();
+    let mut record_map = crate::records::get_batch(c, &record_ids)?;
+
     let mut results = Vec::new();
     let mut records = Vec::new();
     let mut seen = HashSet::new();
     let mut cap = crate::store::PerSource::new(f.per_source);
     let mut fresh = crate::store::FreshnessCache::new();
-    for (i, score) in ranked {
+    let mut hits: HashMap<i64, crate::store::HitFields> = HashMap::new();
+    let mut hydrated_up_to = 0usize;
+
+    for (pos, (i, score)) in ranked.iter().enumerate() {
         if results.len() + records.len() >= limit {
             break;
         }
         let cand = &cands[*i];
         let mut v = if cand.kind == 1 {
-            crate::records::get(c, cand.id, false, None)?
+            record_map
+                .remove(&cand.id)
+                .ok_or_else(|| anyhow::Error::from(rusqlite::Error::QueryReturnedNoRows))?
         } else {
+            if pos >= hydrated_up_to {
+                let remaining = limit - (results.len() + records.len());
+                let batch_size = (remaining * 2).max(16);
+                let mut batch_ids = Vec::with_capacity(batch_size);
+                let mut end = pos;
+                while end < ranked.len() && batch_ids.len() < batch_size {
+                    let c_cand = &cands[ranked[end].0];
+                    if c_cand.kind == 0 {
+                        batch_ids.push(c_cand.id);
+                    }
+                    end += 1;
+                }
+                hydrated_up_to = end;
+                hits.extend(crate::store::fetch_hits_by_ids(c, &batch_ids, false)?);
+            }
             let Some(fields) = hits.remove(&cand.id) else {
                 continue;
             };
@@ -818,7 +826,7 @@ mod tests {
         wanted.sort_unstable();
 
         let v = validate_candidates(&c, &wanted, None, sig).unwrap();
-        let mut hits: Vec<i64> = v.hits.keys().copied().collect();
+        let mut hits: Vec<i64> = v.chunks.iter().copied().collect();
         hits.sort_unstable();
         assert_eq!(
             hits,
@@ -834,7 +842,7 @@ mod tests {
             records: HashSet::from([current]),
         };
         let v = validate_candidates(&c, &wanted, Some(&verified), sig).unwrap();
-        assert_eq!(v.hits.keys().copied().collect::<Vec<_>>(), vec![edited]);
+        assert_eq!(v.chunks.iter().copied().collect::<Vec<_>>(), vec![edited]);
         assert_eq!(v.records, FxHashSet::from_iter([current]));
         assert!(
             v.stale.is_empty(),

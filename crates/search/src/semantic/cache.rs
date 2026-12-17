@@ -434,7 +434,10 @@ fn load_matrix(
         m.keys.push((u8::from(kind == "record"), id));
         m.sigs.push(sig);
         m.scale.push(scale);
-        m.q.extend(blob[4..].iter().map(|b| *b as i8));
+        let src = &blob[4..];
+        // SAFETY: `u8` and `i8` have identical size (1 byte) and alignment (1), and every bit pattern is valid for both.
+        let src_i8 = unsafe { std::slice::from_raw_parts(src.as_ptr().cast::<i8>(), src.len()) };
+        m.q.extend_from_slice(src_i8);
     }
     Ok(Arc::new(m))
 }

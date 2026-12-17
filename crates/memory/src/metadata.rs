@@ -376,11 +376,13 @@ pub fn candidate_pool(
         "?2 IS NOT NULL".to_string()
     };
     // Same rows as `GlobalOrOptional`, but SQLite only searches `memory_scope_norm` when no `?1 IS NULL` branch
-    // sits beside the scope terms (#475).
-    let filter = if scope.is_some() {
-        ScopeFilter::GlobalOr("?1")
+    // sits beside the scope terms (#475). With `source_status` on `sources(status)`, `CROSS JOIN` keeps
+    // `memories` outer when a scope is given so SQLite drives from `memory_scope_norm` instead of scanning
+    // every indexed source across all projects.
+    let (filter, join) = if scope.is_some() {
+        (ScopeFilter::GlobalOr("?1"), "CROSS JOIN")
     } else {
-        ScopeFilter::Any
+        (ScopeFilter::Any, "JOIN")
     };
     // One row per chunk (a memory without chunks gives one row with a NULL id); `first` marks one row per memory so the
     // memories are counted once, `keep` the rows the tag filter lets through.
@@ -388,7 +390,7 @@ pub fn candidate_pool(
         "SELECT c.id, m.observed_at,
                 c.id IS NULL OR NOT EXISTS(SELECT 1 FROM chunks c2 WHERE c2.source_id=m.source_id AND c2.id<c.id),
                 {by_tag}
-         FROM memories m JOIN sources s ON s.id=m.source_id LEFT JOIN chunks c ON c.source_id=s.id WHERE {}",
+         FROM memories m {join} sources s ON s.id=m.source_id LEFT JOIN chunks c ON c.source_id=s.id WHERE {}",
         live_where(filter)
     ))?;
     let mut rows = s.query(params![

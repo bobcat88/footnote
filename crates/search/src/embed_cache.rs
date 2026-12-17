@@ -500,13 +500,12 @@ impl EmbedCache {
                     }
                 }
                 if !touched.is_empty() {
+                    let touched_json = serde_json::to_string(&touched)?;
                     let mut touch = tx.prepare_cached(
-                        "UPDATE embed_cache SET last_used=?1 WHERE model_sha256=?2 AND content_key=?3",
+                        "UPDATE embed_cache SET last_used=?1+(SELECT j.key+1 FROM json_each(?3) AS j WHERE j.value=embed_cache.content_key) WHERE model_sha256=?2 AND content_key IN (SELECT value FROM json_each(?3))",
                     )?;
-                    for key in &touched {
-                        seq = seq.saturating_add(1);
-                        touch.execute(params![seq, model_sha256, key])?;
-                    }
+                    touch.execute(params![seq, model_sha256, touched_json])?;
+                    seq = seq.saturating_add(touched.len() as i64);
                 }
                 write_meta(tx, seq, count, total_bytes)?;
                 Ok(())

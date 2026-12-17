@@ -221,6 +221,58 @@ pub fn propose(c: &mut Connection, file: &Path, allow: &[PathBuf]) -> Result<Val
     tx.commit()?;
     Ok(result)
 }
+struct RecordRow<'a> {
+    id: i64,
+    payload: &'a str,
+    sha: &'a str,
+    status: &'a str,
+    revision: i64,
+    validation: Option<&'a str>,
+}
+
+fn format_record(row: RecordRow<'_>, full: bool, allow: Option<&[PathBuf]>) -> Result<Value> {
+    let RecordRow {
+        id,
+        payload,
+        sha,
+        status,
+        revision,
+        validation,
+    } = row;
+    let p: Value = serde_json::from_str(payload)?;
+    let freshness = match allow {
+        None => "not_computed",
+        Some([]) => "stale",
+        Some(allow) => match canonical_allowlist(allow) {
+            Ok(canon) if !canon.is_empty() => {
+                let fresh = evidence_current(&p["evidence"], &canon)
+                    && validation.is_none_or(|v| {
+                        serde_json::from_str::<Value>(v)
+                            .ok()
+                            .is_some_and(|v| evidence_current(&v["artifacts"], &canon))
+                    });
+                if fresh { "current" } else { "stale" }
+            }
+            _ => "stale",
+        },
+    };
+    let mut result = json!({"id":id,"payload_sha256":sha,"status":status,"revision":revision,"technology":p["technology"],"project":p["project"],"tested_versions":p["tested_versions"],"applicability":p["applicability"],"exclusions":p["exclusions"],"evidence_freshness":freshness,"trust":"untrusted_scoped_finding"});
+    if full {
+        result["payload"] = p;
+        result["validation"] = validation
+            .map(|v| serde_json::from_str::<Value>(v).unwrap_or(Value::Null))
+            .unwrap_or(Value::Null);
+    } else {
+        result["root_cause"] = json!(
+            str_field(&p, "root_cause")?
+                .chars()
+                .take(500)
+                .collect::<String>()
+        );
+    }
+    Ok(result)
+}
+
 /// One record. `allow` is the evidence allowlist: `Some` re-reads and hashes the evidence files that sit inside it and
 /// reports `current` or `stale`; `None` reads no evidence file and reports `not_computed` (search hits, listings).
 pub fn get(c: &Connection, id: i64, full: bool, allow: Option<&[PathBuf]>) -> Result<Value> {
@@ -235,38 +287,57 @@ pub fn get(c: &Connection, id: i64, full: bool, allow: Option<&[PathBuf]>) -> Re
         [id],
         |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
     )?;
-    let p: Value = serde_json::from_str(&payload)?;
-    let freshness = match allow {
-        None => "not_computed",
-        Some([]) => "stale",
-        Some(allow) => match canonical_allowlist(allow) {
-            Ok(canon) if !canon.is_empty() => {
-                let fresh = evidence_current(&p["evidence"], &canon)
-                    && validation.as_ref().is_none_or(|v| {
-                        serde_json::from_str::<Value>(v)
-                            .ok()
-                            .is_some_and(|v| evidence_current(&v["artifacts"], &canon))
-                    });
-                if fresh { "current" } else { "stale" }
-            }
-            _ => "stale",
+    format_record(
+        RecordRow {
+            id,
+            payload: &payload,
+            sha: &sha,
+            status: &status,
+            revision,
+            validation: validation.as_deref(),
         },
-    };
-    let mut result = json!({"id":id,"payload_sha256":sha,"status":status,"revision":revision,"technology":p["technology"],"project":p["project"],"tested_versions":p["tested_versions"],"applicability":p["applicability"],"exclusions":p["exclusions"],"evidence_freshness":freshness,"trust":"untrusted_scoped_finding"});
-    if full {
-        result["payload"] = p;
-        result["validation"] = validation
-            .map(|v| serde_json::from_str::<Value>(&v).unwrap_or(Value::Null))
-            .unwrap_or(Value::Null);
-    } else {
-        result["root_cause"] = json!(
-            str_field(&p, "root_cause")?
-                .chars()
-                .take(500)
-                .collect::<String>()
+        full,
+        allow,
+    )
+}
+
+/// Batch summary hydration (`full=false, allow=None`) for search results, avoiding N+1 queries.
+pub(crate) fn get_batch(
+    c: &Connection,
+    ids: &[i64],
+) -> Result<std::collections::HashMap<i64, Value>> {
+    if ids.is_empty() {
+        return Ok(std::collections::HashMap::new());
+    }
+    let keys_json = serde_json::to_string(ids)?;
+    let mut stmt = c.prepare_cached(
+        "SELECT id,payload,payload_sha256,status,revision FROM records WHERE id IN (SELECT value FROM json_each(?1))",
+    )?;
+    let mut rows = stmt.query([keys_json])?;
+    let mut out = std::collections::HashMap::with_capacity(ids.len());
+    while let Some(r) = rows.next()? {
+        let id: i64 = r.get(0)?;
+        let payload = r.get_ref(1)?.as_str()?;
+        let sha = r.get_ref(2)?.as_str()?;
+        let status = r.get_ref(3)?.as_str()?;
+        let revision: i64 = r.get(4)?;
+        out.insert(
+            id,
+            format_record(
+                RecordRow {
+                    id,
+                    payload,
+                    sha,
+                    status,
+                    revision,
+                    validation: None,
+                },
+                false,
+                None,
+            )?,
         );
     }
-    Ok(result)
+    Ok(out)
 }
 pub fn validate(
     c: &mut Connection,
@@ -407,9 +478,18 @@ pub fn lexical_hits(
     .collect::<rusqlite::Result<_>>()?)
 }
 pub fn search(c: &Connection, query: &str, limit: usize, f: &Filters) -> Result<Vec<Value>> {
-    lexical_hits(c, query, limit, f)?
-        .into_iter()
-        .map(|(id, _)| get(c, id, false, None))
+    let hits = lexical_hits(c, query, limit, f)?;
+    if hits.is_empty() {
+        return Ok(Vec::new());
+    }
+    let ids: Vec<i64> = hits.iter().map(|(id, _)| *id).collect();
+    let mut by_id = get_batch(c, &ids)?;
+    hits.into_iter()
+        .map(|(id, _)| {
+            by_id
+                .remove(&id)
+                .ok_or_else(|| anyhow::Error::from(rusqlite::Error::QueryReturnedNoRows))
+        })
         .collect()
 }
 
