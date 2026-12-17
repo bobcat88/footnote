@@ -160,6 +160,7 @@ enum Backend {
         dir: PathBuf,
         query: Option<OnnxSession>,
         bulk: Option<OnnxSession>,
+        bulk_last_used: Option<std::time::Instant>,
     },
     #[cfg(feature = "llama")]
     Llama(Box<LlamaSlots>),
@@ -297,10 +298,15 @@ impl LlamaSlots {
                 Ok(g)
             },
         );
-        self.gpu.run(|g| {
+        let done = self.gpu.run(|g| {
             let rows = g.embed_many(texts).map_err(|e| format!("{e:#}"))?;
             Encoded::from_rows(m.dimension, texts.len(), &rows).map_err(|e| format!("{e:#}"))
-        })
+        });
+        if done.is_some() {
+            // Drop cached CPU weights once the GPU session is active so both copies do not stay in RAM (#687).
+            self.cpu = None;
+        }
+        done
     }
 
     fn encode(
@@ -538,6 +544,7 @@ impl Encoder {
                 dir: model.to_path_buf(),
                 query: None,
                 bulk: None,
+                bulk_last_used: None,
             },
             m,
         })
@@ -584,6 +591,23 @@ impl Encoder {
         }
     }
 
+    /// Drop the `bulk` ONNX session if it has been idle for at least `max_idle`, keeping `query` resident (#687).
+    pub fn drop_idle_bulk(&mut self, max_idle: std::time::Duration) -> bool {
+        if let Backend::Onnx {
+            bulk,
+            bulk_last_used,
+            ..
+        } = &mut self.backend
+            && bulk.is_some()
+            && bulk_last_used.is_some_and(|t| t.elapsed() >= max_idle)
+        {
+            *bulk = None;
+            *bulk_last_used = None;
+            return true;
+        }
+        false
+    }
+
     pub fn encode(&mut self, texts: &[String], kind: &str) -> Result<Encoded> {
         let prefix = match kind {
             "query" => &self.m.query_prefix,
@@ -602,7 +626,18 @@ impl Encoder {
                 dir,
                 query,
                 bulk,
-            } => encode_onnx(&self.m, tokenizer, dir, query, bulk, texts, prefix, kind),
+                bulk_last_used,
+            } => encode_onnx(
+                &self.m,
+                tokenizer,
+                dir,
+                query,
+                bulk,
+                bulk_last_used,
+                texts,
+                prefix,
+                kind,
+            ),
             #[cfg(feature = "llama")]
             Backend::Llama(slots) => slots.encode(&self.m, texts, prefix, kind),
         }
@@ -616,13 +651,15 @@ fn encode_onnx(
     dir: &Path,
     query: &mut Option<OnnxSession>,
     bulk: &mut Option<OnnxSession>,
+    bulk_last_used: &mut Option<std::time::Instant>,
     texts: &[String],
     prefix: &str,
     kind: &str,
 ) -> Result<Encoded> {
     let reuse_query_for_tiny_passage =
         kind == "passage" && texts.len() <= 2 && query.is_some() && bulk.is_none();
-    let (slot, threads) = if kind == "passage" && !reuse_query_for_tiny_passage {
+    let use_bulk = kind == "passage" && !reuse_query_for_tiny_passage;
+    let (slot, threads) = if use_bulk {
         (bulk, bulk_threads())
     } else {
         // Queries, and tiny passage batches (<= 2 texts) when only the query session is loaded,
@@ -634,6 +671,9 @@ fn encode_onnx(
         Some(session) => session,
         None => slot.insert(onnx_session(dir, m, threads)?),
     };
+    if use_bulk {
+        *bulk_last_used = Some(std::time::Instant::now());
+    }
     let mut vectors = Vectors::with_capacity(DIM, texts.len());
     let mut truncated = 0;
     for part in texts.chunks(ONNX_BATCH) {
@@ -759,6 +799,11 @@ mod tests {
         let p_cold = cold.encode(&["cold passage".into()], "passage").unwrap();
         assert_eq!(p_cold.vectors.len(), 1);
         assert_eq!(cold.loaded_sessions(), (false, true));
+
+        // Idle bulk session is dropped without touching query (#687).
+        assert!(enc.drop_idle_bulk(std::time::Duration::ZERO));
+        assert_eq!(enc.loaded_sessions(), (true, false));
+        assert!(!enc.drop_idle_bulk(std::time::Duration::ZERO));
     }
 
     #[test]
