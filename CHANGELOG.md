@@ -5,6 +5,20 @@ Notable changes to Footnote, newest first. Versions follow semantic versioning, 
 Conventional Commits with git-cliff (`cliff.toml`) and are edited for readers; earlier entries were written by hand. A version's
 section is also its GitHub release notes.
 
+## 0.30.0 - 2026-12-17
+
+### Features
+
+- **Cross-file caller prioritization & edge truncation metadata (`#715`, `COD-28`)**: orders cross-file callers ahead of same-file callers in default `footnote code` / `footnote_code` lookup (`ORDER BY (f.path = ?3), f.path`) and emits sparse `more_callers` / `total_callers` and `more_callees` / `total_callees` fields via `limit + 1` probing only when truncated (`<= limit` stays byte-identical with zero extra SQL queries). Also fixes `targeted_hit` truncation flags at `limit <= 2`. Paired live benchmark (`12` tasks × `2` repeats = `48` runs, `gemini-4-hydrogen --effort low`, pure-parser mode): accepted rate rose from `0.9167` (`22/24`) to **`1.0000` (`24/24`, `+8.33 pp`)** while mean I/O tokens per accepted task dropped **`−4.22%`** (`49,710.7 -> 47,611.3`, paired 95% CI `[−9.73%, +4.26%]`).
+- **Propagated truncation counts across `pack`, MCP trimmer & Launcher (`#716`)**:
+  - `footnote pack` (`src/pack.rs`): preserves incoming cross-file-first edge order in `format_edges`, adds `(+N more)` in Markdown packets, and emits `more_callers` / `total_callers` + `more_callees` / `total_callees` in `code_to_json` only when truncated.
+  - MCP budget trimmer (`src/mcp/code.rs`): preserves/attaches `more_*` and `total_*` when popping caller/callee arrays under tight budgets (`serialized_len(val) <= budget` preserved).
+  - Launcher Code view (`apps/launcher/src/Code.jsx`): displays `Called by · X of Y` and `Calls · X of Y in project` when truncated.
+
+### Benchmarks & Docs
+
+- **Wave 32 benchmark receipts (`#65`, `#66`, `MEM-40`, `COD-27`)**: recorded pre-registered **`DO NOT ADOPT` / `KEEP_ARM_A`** results in `BENCHMARKS.md` confirming that aggressive initial shrinkage (`--targeted` preview or concise memory excerpts) increases follow-up turns and total session tokens.
+
 ## 0.29.0 - 2026-12-17
 
 ### Features
