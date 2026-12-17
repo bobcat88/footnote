@@ -41,12 +41,15 @@ use self::git::{
 use self::post_tool::code_sync_after_tool_with_settings;
 use self::post_tool::{BRANCH_CUE_LIMIT, collect_branch_cue_candidates, handle_post_tool_failure};
 use self::pre_tool::handle_pre_tool_use;
-use self::untrusted::{idle_handoff_minutes_hit, scan_skills, transcript_model, transcript_tail};
+use self::untrusted::{
+    bounded_scan_from, idle_handoff_minutes_hit, read_transcript_from, scan_skills_in,
+    transcript_model, transcript_tail, transcript_tail_in,
+};
 #[cfg(feature = "library")]
-use self::untrusted::{scan_untrusted_transcript, watch_skills};
+use self::untrusted::{scan_untrusted_transcript_in, watch_skills};
 #[cfg(feature = "code")]
 use self::workspace::{
-    WORKSPACE_CAPABILITIES_SCORE, probe_cold_workspace_orientation,
+    WORKSPACE_CAPABILITIES_SCORE, probe_cold_workspace_orientation_with_repo,
     probe_workspace_capabilities_with_code,
 };
 
@@ -1096,13 +1099,14 @@ fn handle_session_start(cx: EventCtx<'_>) -> Result<Option<Value>> {
             _ => None,
         };
         if let Some(cap_line) =
-            probe_workspace_capabilities_with_code(state, main_root_path, code_summary).or_else(
-                || {
+            probe_workspace_capabilities_with_code(state, main_root_path, code_summary, Some(repo))
+                .or_else(|| {
                     s.lean_rules
-                        .then(|| probe_cold_workspace_orientation(main_root_path))
+                        .then(|| {
+                            probe_cold_workspace_orientation_with_repo(main_root_path, Some(repo))
+                        })
                         .flatten()
-                },
-            )
+                })
         {
             alloc.push_block(
                 TurnSection::WorkspaceCapabilities,
@@ -1353,7 +1357,7 @@ fn push_startup_pack(
             // An agent's change to a skill's scripts waits for the user (#445): every one is worth a line.
             #[cfg(feature = "library")]
             {
-                let skills = crate::agent_skills::pending(env.state).len();
+                let skills = crate::agent_skills::pending_count(env.state);
                 if skills > 0 {
                     alloc.push_block(
                         TurnSection::SkillsReviewNotice,
@@ -1874,11 +1878,73 @@ fn handle_stop(cx: EventCtx<'_>) -> Result<Option<Value>> {
         db,
         ..
     } = env;
+    if e.stop_active {
+        st.embed = false;
+        st.turn_prompt_hash = None;
+        if let Err(err) = embed_in_background(s, db).context("embed spawn") {
+            log_hook_error(state, &err);
+        }
+        return Ok(None);
+    }
     let mut out = None;
+    let agy_non_normal =
+        e.agy && !e.termination_reason.is_empty() && e.termination_reason != "NO_TOOL_CALL";
+    let disposable_subagent = st.subagent;
+    let allow_handoff = !disposable_subagent;
+    let need_tail = allow_handoff && (!st.handoff_asked || s.stop_defer_tokens > 0);
+    let need_skills = s.activity && !st.skill_watch.is_empty();
+    let need_fix_capture = !st.embed && !e.agy && st.fix_capture.is_some();
+
+    let transcript_buf = if !e.transcript.is_empty()
+        && let Ok(len) = fs::metadata(&e.transcript).map(|m| m.len())
+        && len > 0
+    {
+        let mut min_from: Option<u64> = None;
+        #[cfg(feature = "library")]
+        {
+            let f = bounded_scan_from(len, st.taint_scan_from);
+            if f < len {
+                min_from = Some(f);
+            }
+        }
+        if need_skills {
+            let f = bounded_scan_from(len, st.scan_from);
+            if f < len {
+                min_from = Some(min_from.map_or(f, |m| m.min(f)));
+            }
+        }
+        if need_fix_capture
+            && let Some(capture) = st.fix_capture.as_mut()
+            && let Some(f) = capture.next_scan_from(&e.transcript, &e.cwd, len)
+        {
+            min_from = Some(min_from.map_or(f, |m| m.min(f)));
+        }
+        if need_tail {
+            let f = len.saturating_sub(512 * 1024);
+            min_from = Some(min_from.map_or(f, |m| m.min(f)));
+        }
+        min_from.and_then(|from| read_transcript_from(Path::new(&e.transcript), from))
+    } else {
+        None
+    };
+
     #[cfg(feature = "library")]
-    scan_untrusted_transcript(state, st, e, project);
-    if s.activity {
-        scan_skills(state, st, e, project);
+    if let Some((len, base_from, ref buf)) = transcript_buf {
+        let f = bounded_scan_from(len, st.taint_scan_from);
+        if f < len
+            && let Some(slice) = buf.get((f - base_from) as usize..)
+        {
+            scan_untrusted_transcript_in(state, st, e, project, f, slice);
+        }
+    }
+    if need_skills && let Some((_, base_from, ref buf)) = transcript_buf {
+        let len = base_from + buf.len() as u64;
+        let f = bounded_scan_from(len, st.scan_from);
+        if f < len
+            && let Some(slice) = buf.get((f - base_from) as usize..)
+        {
+            scan_skills_in(state, st, project, f, slice);
+        }
     }
     // Trials of agents' skill edits end here, from the outcome log (#447). Off with `skill_rewrite`. Best effort.
     #[cfg(feature = "library")]
@@ -1895,12 +1961,11 @@ fn handle_stop(cx: EventCtx<'_>) -> Result<Option<Value>> {
     // failed and then passed after an edit (#693). A Stop that continues for a hook request does not read it, so
     // the agent's reply to a request is counted at the next one.
     let mut recovery = None;
-    if !e.stop_active
-        && !st.embed
-        && !e.agy
+    if need_fix_capture
+        && let Some((len, base_from, ref buf)) = transcript_buf
         && let Some(capture) = st.fix_capture.as_mut()
     {
-        let scan = capture.scan(&e.transcript, &e.cwd);
+        let scan = capture.scan_slice(&e.transcript, &e.cwd, len, base_from, buf);
         recovery = scan.offer;
         if recovery.is_some() {
             write_activity_row(
@@ -1919,15 +1984,13 @@ fn handle_stop(cx: EventCtx<'_>) -> Result<Option<Value>> {
         }
         st.commit_seen |= scan.commit;
     }
-    let agy_non_normal =
-        e.agy && !e.termination_reason.is_empty() && e.termination_reason != "NO_TOOL_CALL";
-    let disposable_subagent = st.subagent;
-    let allow_handoff = !disposable_subagent;
-    let tail = (allow_handoff
-        && (!st.handoff_asked || s.stop_defer_tokens > 0)
-        && !e.transcript.is_empty())
-    .then(|| transcript_tail(Path::new(&e.transcript)))
-    .flatten();
+    let tail = if need_tail {
+        transcript_buf
+            .as_ref()
+            .and_then(|(_, _, buf)| transcript_tail_in(buf))
+    } else {
+        None
+    };
     let high_context_defer =
         s.stop_defer_tokens > 0 && tail.is_some_and(|t| t.tokens >= s.stop_defer_tokens);
     let size_handoff = (allow_handoff && s.handoff_tokens > 0 && !st.handoff_asked)

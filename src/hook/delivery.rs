@@ -773,28 +773,51 @@ fn adopt_post_reset_session_fields(st: &mut Session, disk: &Session) {
     }
 }
 
-pub(super) fn save_session_preserving_delivery(
+fn save_session_with(
     dir: &Path,
     path: &Path,
     st: &mut Session,
+    observed_reset_epoch: Option<u64>,
+    on_same_epoch: impl FnOnce(&mut Session, &Session),
+    on_new_file: impl FnOnce(&mut Session),
 ) -> Result<()> {
     let _lock = crate::session_context::lock_file_exclusive(&session_lock_path(path))?;
     if path.exists() {
         let disk = load_session_unlocked(path);
         st.delivery = disk.delivery.clone();
-        if st.reset_epoch < disk.reset_epoch {
+        let obs_reset = observed_reset_epoch.unwrap_or(st.reset_epoch);
+        if obs_reset < disk.reset_epoch {
             adopt_post_reset_session_fields(st, &disk);
         } else {
             st.shown = disk.shown.clone();
             st.docs_shown = disk.docs_shown.clone();
             st.reset_epoch = disk.reset_epoch;
+            on_same_epoch(st, &disk);
+            merge_concurrent_session_fields(st, &disk);
+        }
+    } else {
+        on_new_file(st);
+    }
+    write_session_unlocked(dir, path, st)
+}
+
+pub(super) fn save_session_preserving_delivery(
+    dir: &Path,
+    path: &Path,
+    st: &mut Session,
+) -> Result<()> {
+    save_session_with(
+        dir,
+        path,
+        st,
+        None,
+        |st, disk| {
             st.turn_key = disk.turn_key.clone();
             st.turn_emitted_bytes = disk.turn_emitted_bytes;
             st.turn_epoch = disk.turn_epoch;
-            merge_concurrent_session_fields(st, &disk);
-        }
-    }
-    write_session_unlocked(dir, path, st)
+        },
+        |_| {},
+    )
 }
 
 pub(super) fn save_session_ending_turn(
@@ -805,16 +828,12 @@ pub(super) fn save_session_ending_turn(
     observed_turn_epoch: u64,
     observed_turns: u64,
 ) -> Result<()> {
-    let _lock = crate::session_context::lock_file_exclusive(&session_lock_path(path))?;
-    if path.exists() {
-        let disk = load_session_unlocked(path);
-        st.delivery = disk.delivery.clone();
-        if observed_reset_epoch < disk.reset_epoch {
-            adopt_post_reset_session_fields(st, &disk);
-        } else {
-            st.shown = disk.shown.clone();
-            st.docs_shown = disk.docs_shown.clone();
-            st.reset_epoch = disk.reset_epoch;
+    save_session_with(
+        dir,
+        path,
+        st,
+        Some(observed_reset_epoch),
+        |st, disk| {
             if observed_turns < disk.turns || observed_turn_epoch < disk.turn_epoch {
                 st.turn_prompt_hash = disk.turn_prompt_hash.clone();
                 st.turn_key = disk.turn_key.clone();
@@ -830,13 +849,12 @@ pub(super) fn save_session_ending_turn(
                     disk.turn_epoch
                 };
             }
-            merge_concurrent_session_fields(st, &disk);
-        }
-    } else {
-        st.turn_key = None;
-        st.turn_emitted_bytes = 0;
-    }
-    write_session_unlocked(dir, path, st)
+        },
+        |st| {
+            st.turn_key = None;
+            st.turn_emitted_bytes = 0;
+        },
+    )
 }
 
 pub(super) fn load_session_unlocked(path: &Path) -> Session {

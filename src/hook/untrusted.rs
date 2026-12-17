@@ -1,6 +1,8 @@
 #[cfg(feature = "library")]
+use super::Event;
+#[cfg(feature = "library")]
 use super::pre_tool::{hook_tool_input_value, hook_tool_name, is_shell_tool};
-use super::{Event, Session, Settings};
+use super::{Session, Settings};
 use serde_json::Value;
 use std::{fs, io::Read, path::Path};
 
@@ -8,6 +10,27 @@ use std::{fs, io::Read, path::Path};
 pub(super) struct TranscriptTail {
     pub(super) tokens: u64,
     pub(super) last_ts_unix: Option<i64>,
+}
+
+/// Reads the `[min_from..len]` byte range of `path` once, returning `(len, from, bytes)`.
+pub(super) fn read_transcript_from(path: &Path, min_from: u64) -> Option<(u64, u64, Vec<u8>)> {
+    use std::io::{Seek, SeekFrom};
+    let mut f = fs::File::open(path).ok()?;
+    let len = f.metadata().ok()?.len();
+    let from = min_from.min(len);
+    let mut buf = Vec::with_capacity((len - from) as usize);
+    f.seek(SeekFrom::Start(from)).ok()?;
+    f.take(len - from).read_to_end(&mut buf).ok()?;
+    Some((len, from, buf))
+}
+
+/// Computes the bounded scan start offset for a saved cursor (`saved`), clamped to `[len - MAX_SCAN, len]`.
+pub(super) fn bounded_scan_from(len: u64, saved: u64) -> u64 {
+    if saved > len {
+        0
+    } else {
+        saved.max(len.saturating_sub(MAX_SCAN))
+    }
 }
 
 /// The prompt size and last assistant timestamp from the tail of a Claude Code or Antigravity session file.
@@ -20,8 +43,13 @@ pub(super) fn transcript_tail(transcript: &Path) -> Option<TranscriptTail> {
         .ok()?;
     let mut buf = Vec::new();
     f.read_to_end(&mut buf).ok()?;
-    buf.split(|&b| b == b'\n').rev().find_map(|line| {
-        if line.windows(18).any(|w| w == b"\"PLANNER_RESPONSE\"") {
+    transcript_tail_in(&buf)
+}
+
+pub(super) fn transcript_tail_in(buf: &[u8]) -> Option<TranscriptTail> {
+    let tail = &buf[buf.len().saturating_sub(512 * 1024)..];
+    tail.split(|&b| b == b'\n').rev().find_map(|line| {
+        if memchr::memmem::find(line, b"\"PLANNER_RESPONSE\"").is_some() {
             let v: Value = serde_json::from_slice(line).ok()?;
             if v["type"] != "PLANNER_RESPONSE" {
                 return None;
@@ -43,9 +71,7 @@ pub(super) fn transcript_tail(transcript: &Path) -> Option<TranscriptTail> {
                 last_ts_unix,
             });
         }
-        if !line.windows(7).any(|w| w == b"\"usage\"") {
-            return None;
-        }
+        memchr::memmem::find(line, b"\"usage\"")?;
         let v: Value = serde_json::from_slice(line).ok()?;
         let u = v["message"].get("usage")?;
         let n = |k: &str| u[k].as_u64().unwrap_or(0);
@@ -76,10 +102,9 @@ pub(super) fn transcript_model(transcript: &Path) -> Option<String> {
         .ok()?;
     let mut buf = Vec::new();
     f.read_to_end(&mut buf).ok()?;
+    let finder = memchr::memmem::Finder::new(b"\"model\"");
     buf.split(|&b| b == b'\n').rev().find_map(|line| {
-        if !line.windows(7).any(|w| w == b"\"model\"") {
-            return None;
-        }
+        finder.find(line)?;
         let v: Value = serde_json::from_slice(line).ok()?;
         let found = match v["type"].as_str() {
             Some("assistant") => v["message"]["model"].as_str(),
@@ -152,22 +177,23 @@ pub(super) fn watch_skills(
 }
 
 /// Scans the session file written since the last scan for reads and script runs of watched skills (#443). Best effort.
+#[cfg(all(test, feature = "library"))]
 pub(super) fn scan_skills(state: &Path, st: &mut Session, e: &Event, project: &str) {
-    use std::io::{Seek, SeekFrom};
     if st.skill_watch.is_empty() || e.transcript.is_empty() {
         return;
     }
-    let Ok(mut f) = fs::File::open(&e.transcript) else {
+    let Ok(len) = fs::metadata(&e.transcript).map(|m| m.len()) else {
         return;
     };
-    let len = f.metadata().map_or(0, |m| m.len());
-    let from = if st.scan_from > len {
-        0 // a new file at the same path
-    } else {
-        st.scan_from.max(len.saturating_sub(MAX_SCAN))
+    let from = bounded_scan_from(len, st.scan_from);
+    let Some((_, from, buf)) = read_transcript_from(Path::new(&e.transcript), from) else {
+        return;
     };
-    let mut buf = Vec::new();
-    if f.seek(SeekFrom::Start(from)).is_err() || f.take(len - from).read_to_end(&mut buf).is_err() {
+    scan_skills_in(state, st, project, from, &buf);
+}
+
+pub(super) fn scan_skills_in(state: &Path, st: &mut Session, project: &str, from: u64, buf: &[u8]) {
+    if st.skill_watch.is_empty() || buf.is_empty() {
         return;
     }
     // Only whole lines: a line still being written is scanned next time.
@@ -751,11 +777,6 @@ pub(super) fn unwrap_transcript_arg(v: &Value) -> Option<String> {
 }
 
 #[cfg(feature = "library")]
-pub(super) fn has_bytes(line: &[u8], needle: &[u8]) -> bool {
-    line.windows(needle.len()).any(|w| w == needle)
-}
-
-#[cfg(feature = "library")]
 pub(super) fn untrusted_command_value(command: &Value) -> Option<String> {
     match command {
         Value::String(s) => untrusted_tool_source("", Some(s)),
@@ -772,39 +793,32 @@ pub(super) fn untrusted_command_value(command: &Value) -> Option<String> {
 }
 
 #[cfg(feature = "library")]
-pub(super) fn scan_untrusted_transcript(state: &Path, st: &mut Session, e: &Event, project: &str) {
-    use std::io::{Seek, SeekFrom};
-    if e.transcript.is_empty() {
-        return;
-    }
-    let Ok(mut f) = fs::File::open(&e.transcript) else {
-        return;
-    };
-    let len = f.metadata().map_or(0, |m| m.len());
-    let from = if st.taint_scan_from > len {
-        0
-    } else {
-        st.taint_scan_from.max(len.saturating_sub(MAX_SCAN))
-    };
-    if from >= len {
-        return;
-    }
-    let mut buf = Vec::new();
-    if f.seek(SeekFrom::Start(from)).is_err() || f.take(len - from).read_to_end(&mut buf).is_err() {
+pub(super) fn scan_untrusted_transcript_in(
+    state: &Path,
+    st: &mut Session,
+    e: &Event,
+    project: &str,
+    from: u64,
+    buf: &[u8],
+) {
+    if buf.is_empty() {
         return;
     }
     let Some(end) = buf.iter().rposition(|&b| b == b'\n').map(|i| i + 1) else {
         return;
     };
+    let needles = [
+        b"\"tool_use\"".as_slice(),
+        b"\"PLANNER_RESPONSE\"".as_slice(),
+        b"\"CommandExecution\"".as_slice(),
+        b"\"function_call\"".as_slice(),
+        b"\"custom_tool_call\"".as_slice(),
+        b"\"mcp_tool_call\"".as_slice(),
+    ]
+    .map(memchr::memmem::Finder::new);
     let mut first_source: Option<String> = None;
     for line in buf[..end].split(|&b| b == b'\n') {
-        let interesting = has_bytes(line, b"\"tool_use\"")
-            || has_bytes(line, b"\"PLANNER_RESPONSE\"")
-            || has_bytes(line, b"\"CommandExecution\"")
-            || has_bytes(line, b"\"function_call\"")
-            || has_bytes(line, b"\"custom_tool_call\"")
-            || has_bytes(line, b"\"mcp_tool_call\"");
-        if !interesting {
+        if !needles.iter().any(|finder| finder.find(line).is_some()) {
             continue;
         }
         let Ok(v) = serde_json::from_slice::<Value>(line) else {

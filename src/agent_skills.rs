@@ -1038,6 +1038,27 @@ pub fn reject(state: &Path, name: &str, scope: &str) -> Result<Value> {
     Ok(json!({"name": name, "scope": scope, "revision": n, "status": "rejected"}))
 }
 
+/// Count of agent changes waiting for the user's review, without computing line diffs.
+pub fn pending_count(state: &Path) -> usize {
+    all(state)
+        .into_iter()
+        .filter(|m| {
+            let Some(n) = m["pending"]["revision"].as_u64() else {
+                return false;
+            };
+            let (Some(name), Some(scope)) = (m["name"].as_str(), m["scope"].as_str()) else {
+                return false;
+            };
+            read_json(
+                &history(state, scope, &crate::skills::file_stem(name))
+                    .join(n.to_string())
+                    .join("meta.json"),
+            )
+            .is_some()
+        })
+        .count()
+}
+
 /// Agent changes waiting for the user's review, with what they change, the line diff, and why.
 pub fn pending(state: &Path) -> Vec<Value> {
     all(state)

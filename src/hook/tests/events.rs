@@ -352,3 +352,43 @@ fn stop_handler_defers_periodic_save_above_stop_defer_tokens() {
         .expect("save request when stop_defer_tokens=0");
     assert_eq!(out["decision"], "block");
 }
+
+#[test]
+fn stop_active_returns_early_without_scanning_transcript() {
+    let (_t, state, repo) = fixture();
+    let transcript = repo.join("transcript.jsonl");
+    std::fs::write(
+        &transcript,
+        concat!(
+            r#"{"type":"assistant","timestamp":"2026-11-19T10:00:00Z","message":{"role":"assistant","usage":{"input_tokens":190000,"cache_read_input_tokens":0,"cache_creation_input_tokens":0}}}"#,
+            "\n"
+        ),
+    )
+    .unwrap();
+    let s = settings();
+    let event = json!({
+        "hook_event_name": "Stop",
+        "session_id": "ev-stop-active",
+        "cwd": repo.to_string_lossy(),
+        "transcript_path": transcript.to_string_lossy(),
+        "stop_hook_active": true
+    });
+    let before_capture = serde_json::to_value(crate::fix_capture::Capture::default()).unwrap();
+    let mut st = Session {
+        turns: s.every_turns,
+        turn_prompt_hash: Some("h".into()),
+        fix_capture: Some(crate::fix_capture::Capture::default()),
+        ..Default::default()
+    };
+    let out = with_ctx(&state, &s, &event, &mut st, &mut None, handle_stop).unwrap();
+    assert!(out.is_none());
+    assert!(!st.handoff_asked);
+    assert_eq!(st.turn_prompt_hash, None);
+    // Confirm the transcript was never scanned (scan_from/taint_scan_from/fix_capture offset stay 0).
+    assert_eq!(st.scan_from, 0);
+    assert_eq!(st.taint_scan_from, 0);
+    assert_eq!(
+        serde_json::to_value(st.fix_capture.as_ref().unwrap()).unwrap(),
+        before_capture
+    );
+}

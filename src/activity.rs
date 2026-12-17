@@ -233,27 +233,6 @@ pub fn activity(days: u16) -> Result<Value> {
     // The newest recalls first, each with what reached the agent (never the prompt, which is not recorded).
     recent.reverse();
     recent.truncate(RECENT);
-    let about = |id: i64| {
-        conn.as_ref().and_then(|c| {
-            c.query_row(
-                &format!("SELECT m.kind, m.scope, m.observed_at, c.text FROM chunks c JOIN memories m ON m.source_id=c.source_id WHERE c.id=?1 AND {public}"),
-                [id],
-                |r| Ok(json!({"id": id, "kind": r.get::<_, String>(0)?, "scope": r.get::<_, String>(1)?, "observed_at": r.get::<_, String>(2)?,
-                    "text": r.get::<_, String>(3)?.chars().take(120).collect::<String>()})),
-            )
-            .ok()
-        })
-        .unwrap_or_else(|| json!({"id": id, "gone": true}))
-    };
-    for r in &mut recent {
-        let ids: Vec<i64> = r["ids"]
-            .as_array()
-            .into_iter()
-            .flatten()
-            .filter_map(Value::as_i64)
-            .collect();
-        r["memories"] = json!(ids.into_iter().map(about).collect::<Vec<_>>());
-    }
     let mut top: Vec<(i64, u64)> = used.into_iter().collect();
     let cmp = |a: &(i64, u64), b: &(i64, u64)| b.1.cmp(&a.1).then(a.0.cmp(&b.0));
     if top.len() > 10 {
@@ -261,15 +240,75 @@ pub fn activity(days: u16) -> Result<Value> {
         top.truncate(10);
     }
     top.sort_unstable_by(cmp);
+
+    let mut needed_ids: Vec<i64> = recent
+        .iter()
+        .flat_map(|r| {
+            r["ids"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(Value::as_i64)
+        })
+        .chain(top.iter().map(|(id, _)| *id))
+        .collect();
+    needed_ids.sort_unstable();
+    needed_ids.dedup();
+
+    let mut meta_by_id: HashMap<i64, (String, String, String, String)> = HashMap::new();
+    if let Some(c) = &conn
+        && !needed_ids.is_empty()
+    {
+        let ids_json = serde_json::to_string(&needed_ids)?;
+        let mut stmt = c.prepare(&format!(
+            "SELECT c.id, m.kind, m.scope, m.observed_at, c.text FROM chunks c JOIN memories m ON m.source_id=c.source_id WHERE c.id IN (SELECT value FROM json_each(?1)) AND {public}"
+        ))?;
+        for row in stmt.query_map([ids_json], |r| {
+            Ok((
+                r.get::<_, i64>(0)?,
+                (
+                    r.get::<_, String>(1)?,
+                    r.get::<_, String>(2)?,
+                    r.get::<_, String>(3)?,
+                    r.get::<_, String>(4)?,
+                ),
+            ))
+        })? {
+            let (id, info) = row?;
+            meta_by_id.insert(id, info);
+        }
+    }
+
+    for r in &mut recent {
+        let ids: Vec<i64> = r["ids"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(Value::as_i64)
+            .collect();
+        let memories: Vec<Value> = ids
+            .into_iter()
+            .map(|id| match meta_by_id.get(&id) {
+                Some((kind, scope, observed_at, text)) => json!({
+                    "id": id,
+                    "kind": kind,
+                    "scope": scope,
+                    "observed_at": observed_at,
+                    "text": text.chars().take(120).collect::<String>(),
+                }),
+                None => json!({"id": id, "gone": true}),
+            })
+            .collect();
+        r["memories"] = json!(memories);
+    }
     let mut most_used = Vec::new();
     for (id, times) in top {
-        let memory = conn.as_ref().and_then(|c| {
-            c.query_row(
-                &format!("SELECT m.kind, m.scope, c.text FROM chunks c JOIN memories m ON m.source_id=c.source_id WHERE c.id=?1 AND {public}"),
-                [id],
-                |r| Ok(json!({"kind": r.get::<_, String>(0)?, "scope": r.get::<_, String>(1)?, "text": r.get::<_, String>(2)?.chars().take(160).collect::<String>()})),
-            )
-            .ok()
+        let memory = meta_by_id.get(&id).map(|(kind, scope, _, text)| {
+            json!({
+                "kind": kind,
+                "scope": scope,
+                "text": text.chars().take(160).collect::<String>(),
+            })
         });
         most_used.push(json!({"id": id, "times": times, "memory": memory}));
     }

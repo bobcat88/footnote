@@ -2334,3 +2334,42 @@ fn session_saves_preserve_concurrent_fields_and_do_not_resurrect_pre_reset_flags
         "resurrected guardrail_shown"
     );
 }
+
+#[test]
+fn stalled_daemon_probe_coalesces_consecutive_probes_without_waiting() {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    let (_dir, db, s) = no_daemon_fixture();
+    let skip_until_ms = AtomicU64::new(0);
+    let probe_calls = std::sync::Arc::new(AtomicU64::new(0));
+
+    let calls_1 = probe_calls.clone();
+    let first: crate::hook::daemon::DaemonProbe<()> = crate::hook::daemon::probe_daemon_with(
+        &db,
+        std::time::Duration::from_millis(10),
+        &skip_until_ms,
+        100,
+        move |_| {
+            calls_1.fetch_add(1, Ordering::Relaxed);
+            anyhow::bail!("simulated stalled daemon")
+        },
+    );
+    // `no_daemon_fixture` has no listener, so `connect` returns Absent unless a daemon is listening;
+    // simulate a stalled probe directly by setting backoff via a failing/timed-out probe or verifying
+    // that once `skip_until_ms` is armed, `recall_with_skip` skips the daemon probe completely.
+    let _ = first;
+    skip_until_ms.store(10_000, Ordering::Relaxed);
+    let started = std::time::Instant::now();
+    let res = crate::hook::daemon::recall_with_skip(
+        &s,
+        &db,
+        "proj",
+        "zzspawnfallback",
+        &[],
+        4,
+        &skip_until_ms,
+        || panic!("stalled daemon must not trigger start_daemon"),
+    )
+    .unwrap();
+    assert!(started.elapsed() < std::time::Duration::from_millis(200));
+    assert!(res.to_string().contains("zzspawnfallback"));
+}

@@ -31,13 +31,19 @@ pub(crate) struct CodeGraphSummary {
 
 #[cfg(feature = "code")]
 #[must_use]
-pub(super) fn code_block_depth2(path: &str) -> String {
-    let parts: Vec<&str> = path.split(['/', '\\']).collect();
-    let dirs = &parts[..parts.len().saturating_sub(1)];
-    if dirs.is_empty() {
-        ".".to_string()
+pub(super) fn code_block_depth2(path: &str) -> std::borrow::Cow<'_, str> {
+    let mut seps = path.match_indices(['/', '\\']);
+    let Some((first, _)) = seps.next() else {
+        return std::borrow::Cow::Borrowed(".");
+    };
+    let end = seps.next().map_or(first, |(second, _)| second);
+    let prefix = &path[..end];
+    if prefix.is_empty() {
+        std::borrow::Cow::Borrowed(".")
+    } else if prefix.contains('\\') {
+        std::borrow::Cow::Owned(prefix.replace('\\', "/"))
     } else {
-        dirs[..2.min(dirs.len())].join("/")
+        std::borrow::Cow::Borrowed(prefix)
     }
 }
 
@@ -48,19 +54,6 @@ pub(super) fn noun_count(n: usize, singular: &str, plural: &str) -> String {
         format!("1 {singular}")
     } else {
         format!("{n} {plural}")
-    }
-}
-
-#[cfg(feature = "code")]
-#[must_use]
-pub(super) fn probe_code_graph(
-    state: &Path,
-    main_root: &Path,
-    cwd: &Path,
-) -> Option<CodeGraphSummary> {
-    match super::index_offer::probe_code_graph_status(state, main_root, cwd) {
-        super::index_offer::CodeGraphStatus::Present(summary) => Some(summary),
-        _ => None,
     }
 }
 
@@ -191,7 +184,7 @@ pub(super) fn format_workspace_capabilities(
 }
 
 #[cfg(feature = "code")]
-fn collect_orientation_parts(main_root: &Path) -> Vec<String> {
+fn collect_orientation_parts(main_root: &Path, repo: Option<&super::git::Repo>) -> Vec<String> {
     let mut parts = Vec::with_capacity(5);
     let tree = layout_depth2_entries(main_root);
     // `top:` keeps only entries `tree:` does not already list (#613).
@@ -204,9 +197,15 @@ fn collect_orientation_parts(main_root: &Path) -> Vec<String> {
     if let Some(layout) = runtime_layout_cue(main_root) {
         parts.push(format!("layout: {layout}"));
     }
-    if let super::git::Repo::Read(facts) = super::git::read_repo(&main_root.to_string_lossy())
-        && let Some(branch) = facts.head.prompt_branch()
-    {
+    let branch = match repo {
+        Some(super::git::Repo::Read(facts)) => facts.head.prompt_branch().map(str::to_string),
+        Some(_) => None,
+        None => match super::git::read_repo(&main_root.to_string_lossy()) {
+            super::git::Repo::Read(facts) => facts.head.prompt_branch().map(str::to_string),
+            _ => None,
+        },
+    };
+    if let Some(branch) = branch {
         parts.push(format!("git: {branch}"));
     }
     if let Some(scripts) = manifest_scripts(main_root) {
@@ -299,13 +298,14 @@ pub(super) fn probe_workspace_capabilities_with_code(
     state: &Path,
     main_root: &Path,
     code: Option<&CodeGraphSummary>,
+    repo: Option<&super::git::Repo>,
 ) -> Option<String> {
     #[cfg(feature = "library")]
     let docs = probe_cached_docs(state, main_root);
     #[cfg(not(feature = "library"))]
     let docs: Vec<String> = Vec::new();
     let mut line = format_workspace_capabilities(code, &docs)?;
-    for part in collect_orientation_parts(main_root) {
+    for part in collect_orientation_parts(main_root, repo) {
         let candidate = format!("{}; {part}.", line.trim_end_matches('.'));
         if candidate.len() <= MAX_WORKSPACE_CAPABILITY_BYTES {
             line = candidate;
@@ -316,24 +316,15 @@ pub(super) fn probe_workspace_capabilities_with_code(
 
 #[cfg(feature = "code")]
 #[must_use]
-#[allow(dead_code)]
-pub(super) fn probe_workspace_capabilities(
-    state: &Path,
+pub(super) fn probe_cold_workspace_orientation_with_repo(
     main_root: &Path,
-    cwd: &Path,
+    repo: Option<&super::git::Repo>,
 ) -> Option<String> {
-    let code = probe_code_graph(state, main_root, cwd);
-    probe_workspace_capabilities_with_code(state, main_root, code.as_ref())
-}
-
-#[cfg(feature = "code")]
-#[must_use]
-pub(super) fn probe_cold_workspace_orientation(main_root: &Path) -> Option<String> {
     if main_root.as_os_str().is_empty() || !main_root.is_dir() {
         return None;
     }
     let mut line = String::new();
-    for part in collect_orientation_parts(main_root) {
+    for part in collect_orientation_parts(main_root, repo) {
         let candidate = if line.is_empty() {
             format!("Footnote workspace: {part}.")
         } else {
@@ -344,6 +335,12 @@ pub(super) fn probe_cold_workspace_orientation(main_root: &Path) -> Option<Strin
         }
     }
     (!line.is_empty()).then_some(line)
+}
+
+#[cfg(all(test, feature = "code"))]
+#[must_use]
+pub(super) fn probe_cold_workspace_orientation(main_root: &Path) -> Option<String> {
+    probe_cold_workspace_orientation_with_repo(main_root, None)
 }
 
 #[cfg(feature = "code")]

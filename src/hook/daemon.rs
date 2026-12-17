@@ -1,7 +1,65 @@
 use super::{Event, Settings};
 use anyhow::{Context, Result};
 use serde_json::{Value, json};
-use std::{fs, io::Read, path::Path, process::Command, time::Duration};
+use std::{
+    fs,
+    io::Read,
+    path::Path,
+    process::Command,
+    sync::{
+        OnceLock,
+        atomic::{AtomicU64, Ordering},
+    },
+    time::{Duration, Instant},
+};
+
+const DAEMON_PROBE_TIMEOUT: Duration = Duration::from_secs(2);
+const DAEMON_STALL_BACKOFF_MS: u64 = 15_000;
+static DAEMON_SKIP_UNTIL_MS: AtomicU64 = AtomicU64::new(0);
+
+fn daemon_now_ms() -> u64 {
+    static START: OnceLock<Instant> = OnceLock::new();
+    let elapsed = START.get_or_init(Instant::now).elapsed().as_millis();
+    u64::try_from(elapsed).unwrap_or(u64::MAX).saturating_add(1)
+}
+
+pub(super) enum DaemonProbe<T> {
+    Ok(T),
+    Absent,
+    Stalled,
+}
+
+pub(super) fn probe_daemon_with<T: Send + 'static>(
+    db: &Path,
+    timeout: Duration,
+    skip_until_ms: &AtomicU64,
+    now_ms: u64,
+    call: impl FnOnce(&interprocess::local_socket::Stream) -> Result<T> + Send + 'static,
+) -> DaemonProbe<T> {
+    if now_ms < skip_until_ms.load(Ordering::Relaxed) {
+        return DaemonProbe::Stalled;
+    }
+    let (send, recv) = std::sync::mpsc::channel();
+    let resident_db = db.to_path_buf();
+    std::thread::spawn(move || {
+        let _ = send.send(
+            crate::daemon::connect(&resident_db)
+                .ok()
+                .map(|stream| call(&stream)),
+        );
+    });
+    match recv.recv_timeout(timeout) {
+        Ok(Some(Ok(v))) => DaemonProbe::Ok(v),
+        Ok(None) => DaemonProbe::Absent,
+        Ok(Some(Err(_))) | Err(_) => {
+            skip_until_ms.store(
+                now_ms.saturating_add(DAEMON_STALL_BACKOFF_MS),
+                Ordering::Relaxed,
+            );
+            DaemonProbe::Stalled
+        }
+    }
+}
 
 #[cfg(windows)]
 pub(super) fn windows_arg(arg: &std::ffi::OsStr) -> Vec<u16> {
@@ -233,25 +291,33 @@ pub(super) fn suggest_skills(
     project: &str,
     seen: &[String],
 ) -> Vec<Value> {
+    suggest_skills_with(state, db, s, prompt, project, seen, &DAEMON_SKIP_UNTIL_MS)
+}
+
+#[cfg(feature = "library")]
+pub(super) fn suggest_skills_with(
+    state: &Path,
+    db: &Path,
+    s: &Settings,
+    prompt: &str,
+    project: &str,
+    seen: &[String],
+    skip_until_ms: &AtomicU64,
+) -> Vec<Value> {
     if s.resident && !s.models.is_empty() {
-        let (send, recv) = std::sync::mpsc::channel();
-        let (resident_db, args) = (
-            db.to_path_buf(),
-            json!({
-                "query": prompt,
-                "project": project,
-                "seen": seen,
-                "model": s.models,
-            }),
-        );
-        std::thread::spawn(move || {
-            let _ =
-                send.send(crate::daemon::connect(&resident_db).ok().map(|stream| {
-                    crate::daemon::call_over(&stream, "footnote_skills_suggest", &args)
-                }));
+        let args = json!({
+            "query": prompt,
+            "project": project,
+            "seen": seen,
+            "model": s.models,
         });
-        if let Ok(Some(Ok(v))) = recv.recv_timeout(Duration::from_secs(2))
-            && let Some(list) = v["skills"].as_array()
+        if let DaemonProbe::Ok(v) = probe_daemon_with(
+            db,
+            DAEMON_PROBE_TIMEOUT,
+            skip_until_ms,
+            daemon_now_ms(),
+            move |stream| crate::daemon::call_over(stream, "footnote_skills_suggest", &args),
+        ) && let Some(list) = v["skills"].as_array()
         {
             return list.clone();
         }
@@ -270,17 +336,18 @@ pub(super) fn call_running_daemon(
     if !state.join("daemon.pid").is_file() {
         return None;
     }
-    let (send, recv) = std::sync::mpsc::channel();
-    let resident_db = mem_db.to_path_buf();
     let tool_name = tool.to_string();
     let args_owned = args.clone();
-    std::thread::spawn(move || {
-        let res = crate::daemon::connect(&resident_db)
-            .ok()
-            .and_then(|stream| crate::daemon::call_over(&stream, &tool_name, &args_owned).ok());
-        let _ = send.send(res);
-    });
-    recv.recv_timeout(timeout).ok().flatten()
+    match probe_daemon_with(
+        mem_db,
+        timeout,
+        &DAEMON_SKIP_UNTIL_MS,
+        daemon_now_ms(),
+        move |stream| crate::daemon::call_over(stream, &tool_name, &args_owned),
+    ) {
+        DaemonProbe::Ok(v) => Some(v),
+        DaemonProbe::Absent | DaemonProbe::Stalled => None,
+    }
 }
 
 #[cfg(feature = "library")]
@@ -359,8 +426,6 @@ pub(super) fn recall_and_skills_pipelined_with(
     seen: &[String],
     start_daemon: impl FnOnce(),
 ) -> Result<(Value, Vec<Value>)> {
-    let (send, recv) = std::sync::mpsc::channel();
-    let resident_db = db.to_path_buf();
     let r_args = recall_args(s, project, recall_query, anchors, recall_limit);
     let s_args = json!({
         "query": prompt,
@@ -368,24 +433,27 @@ pub(super) fn recall_and_skills_pipelined_with(
         "seen": seen,
         "model": s.models,
     });
-    std::thread::spawn(move || {
-        let _ = send.send(crate::daemon::connect(&resident_db).ok().map(|stream| {
+    let (daemon_recall, daemon_skills) = match probe_daemon_with(
+        db,
+        DAEMON_PROBE_TIMEOUT,
+        &DAEMON_SKIP_UNTIL_MS,
+        daemon_now_ms(),
+        move |stream| {
             crate::daemon::call_many_over(
-                &stream,
+                stream,
                 &[
                     ("footnote_memory_recall", &r_args),
                     ("footnote_skills_suggest", &s_args),
                 ],
             )
-        }));
-    });
-    let (daemon_recall, daemon_skills) = match recv.recv_timeout(Duration::from_secs(2)) {
-        Ok(Some(Ok(replies))) => decode_pipelined_prompt_replies(replies),
-        Ok(None) => {
+        },
+    ) {
+        DaemonProbe::Ok(replies) => decode_pipelined_prompt_replies(replies),
+        DaemonProbe::Absent => {
             start_daemon();
             (None, None)
         }
-        Ok(Some(Err(_))) | Err(_) => (None, None),
+        DaemonProbe::Stalled => (None, None),
     };
     let hits = match daemon_recall {
         Some(v) => v,
@@ -420,28 +488,46 @@ pub(super) fn recall_with(
     limit: usize,
     start_daemon: impl FnOnce(),
 ) -> Result<Value> {
+    recall_with_skip(
+        s,
+        db,
+        project,
+        query,
+        anchors,
+        limit,
+        &DAEMON_SKIP_UNTIL_MS,
+        start_daemon,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) fn recall_with_skip(
+    s: &Settings,
+    db: &Path,
+    project: &str,
+    query: &str,
+    anchors: &[String],
+    limit: usize,
+    skip_until_ms: &AtomicU64,
+    start_daemon: impl FnOnce(),
+) -> Result<Value> {
     if s.resident && !s.models.is_empty() {
-        let (send, recv) = std::sync::mpsc::channel();
-        let (resident_db, args) = (
-            db.to_path_buf(),
-            recall_args(s, project, query, anchors, limit),
-        );
-        // `None`: no daemon accepted the connection. Connecting happens in the worker too, so nothing can hold up the prompt.
-        std::thread::spawn(move || {
-            let _ =
-                send.send(crate::daemon::connect(&resident_db).ok().map(|stream| {
-                    crate::daemon::call_over(&stream, "footnote_memory_recall", &args)
-                }));
-        });
+        let args = recall_args(s, project, query, anchors, limit);
         // A stalled daemon must not hold up the user's prompt. Its worker ends when this hook process exits.
-        match recv.recv_timeout(Duration::from_secs(2)) {
-            Ok(Some(Ok(value))) => return Ok(value),
+        match probe_daemon_with(
+            db,
+            DAEMON_PROBE_TIMEOUT,
+            skip_until_ms,
+            daemon_now_ms(),
+            move |stream| crate::daemon::call_over(stream, "footnote_memory_recall", &args),
+        ) {
+            DaemonProbe::Ok(value) => return Ok(value),
             // No daemon: start one for the next prompts; this one is answered by keyword.
-            Ok(None) => start_daemon(),
+            DaemonProbe::Absent => start_daemon(),
             // A daemon is there but late (still loading its models after a start, or busy) or it failed this call: answer
             // by keyword and leave it alone. Another daemon would take its socket over (on Unix the new listener replaces
             // the socket file) and leave this one holding its models with no new connection.
-            Ok(Some(Err(_))) | Err(_) => {}
+            DaemonProbe::Stalled => {}
         }
     }
     recall_local(db, s, project, query, anchors, limit)

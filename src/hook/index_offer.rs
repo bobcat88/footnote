@@ -221,21 +221,27 @@ fn probe_single_code_db(db_path: &Path) -> CodeGraphStatus {
         Ok(s) => s,
         Err(e) => return CodeGraphStatus::Inaccessible(classify_sqlite_error(&e).to_string()),
     };
-    let rows = match stmt.query_map([], |r| r.get::<_, String>(0)) {
+    let mut rows = match stmt.query([]) {
         Ok(r) => r,
         Err(e) => return CodeGraphStatus::Inaccessible(classify_sqlite_error(&e).to_string()),
     };
     let mut files = 0usize;
-    let mut blocks = std::collections::BTreeSet::new();
-    for row in rows {
-        match row {
-            Ok(path) => {
-                files = files.saturating_add(1);
-                blocks.insert(code_block_depth2(&path));
-            }
-            Err(e) => {
-                return CodeGraphStatus::Inaccessible(classify_sqlite_error(&e).to_string());
-            }
+    let mut blocks = std::collections::HashSet::new();
+    while let Some(row) = match rows.next() {
+        Ok(r) => r,
+        Err(e) => return CodeGraphStatus::Inaccessible(classify_sqlite_error(&e).to_string()),
+    } {
+        let path = match row
+            .get_ref(0)
+            .and_then(|v| v.as_str().map_err(rusqlite::Error::from))
+        {
+            Ok(p) => p,
+            Err(e) => return CodeGraphStatus::Inaccessible(classify_sqlite_error(&e).to_string()),
+        };
+        files = files.saturating_add(1);
+        let block = code_block_depth2(path);
+        if !blocks.contains(block.as_ref()) {
+            blocks.insert(block.into_owned());
         }
     }
     if files == 0 {
