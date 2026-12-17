@@ -5,6 +5,12 @@ Notable changes to Footnote, newest first. Versions follow semantic versioning, 
 Conventional Commits with git-cliff (`cliff.toml`) and are edited for readers; earlier entries were written by hand. A version's
 section is also its GitHub release notes.
 
+## 0.28.3 - 2026-12-17
+
+### Release Packaging
+
+- **Complete `plugins-manifest.json` for local Windows releases**: include `pdfium`, `onnxruntime`, and `lang-cpp` alongside `gpu-vulkan` and `gguf-runtime` in `scripts/release_local.py::_plugin_manifest_specs` so `footnote plugins upgrade --yes` and `footnote plugins verify` succeed for all 5 Windows plugins against signed release manifests.
+
 ## 0.28.2 - 2026-12-17
 
 ### Security & Reliability
