@@ -384,9 +384,18 @@ pub(crate) fn index_with(
     all: Vec<String>,
     cache: &mut dyn FactsCache,
 ) -> anyhow::Result<Parsed> {
-    let built = parse(root, project, all, cache, MAX_FILES, MAX_TOTAL_BYTES)?;
+    let rules_out = std::env::var_os("FOOTNOTE_CODE_RULES");
+    let built = parse(
+        root,
+        project,
+        all,
+        cache,
+        MAX_FILES,
+        MAX_TOTAL_BYTES,
+        rules_out.is_some(),
+    )?;
     // Measurement hook: FOOTNOTE_CODE_RULES=<file> writes every link with its rule (file, line, name, target file, rule).
-    if let Some(out) = std::env::var_os("FOOTNOTE_CODE_RULES") {
+    if let Some(out) = rules_out {
         let _ = std::fs::write(out, built.rules.join("\n"));
     }
     Ok(Parsed {
@@ -546,6 +555,7 @@ fn parse(
     cache: &mut dyn FactsCache,
     max_files: usize,
     max_bytes: u64,
+    record_rules: bool,
 ) -> anyhow::Result<Built> {
     let guesses = std::env::var_os("FOOTNOTE_CODE_GUESSES").is_some_and(|v| v == "1");
     let loaded = load(root, all, max_files, max_bytes);
@@ -558,6 +568,7 @@ fn parse(
         &facts.calls,
         &facts.cobol_field_refs,
         guesses,
+        record_rules,
     );
     Ok(Built {
         docs: linked.docs,
@@ -1611,26 +1622,32 @@ fn binds_locally(text: &str, starts: &[usize], defs: &[Def], mine: &[usize], c: 
     };
     let at = |line: i32| starts.get(line as usize).copied().unwrap_or(text.len());
     let before = &text[at(item.span[0])..at(c.range[0] + 1)];
-    let n = &c.name;
-    [
-        format!("let {n} "),
-        format!("let {n}="),
-        format!("let mut {n} "),
-        format!("const {n} "),
-        format!("const {n}="),
-        format!("var {n} "),
-        format!("var {n}="),
-        format!("{n} := "),
-        format!(" {n} = "),
-        format!("({n}:"),
-        format!(", {n}:"),
-        format!("|{n}|"),
-        format!("|{n},"),
-        format!("({n},"),
-        format!("({n})"),
-    ]
-    .iter()
-    .any(|p| before.contains(p.as_str()))
+    let n = c.name.as_str();
+    if n.is_empty() {
+        return false;
+    }
+    let mut start = 0;
+    while let Some(rel) = before[start..].find(n) {
+        let pos = start + rel;
+        let pre = &before[..pos];
+        let suf = &before[pos + n.len()..];
+        let matched = suf.starts_with(" := ")
+            || (pre.ends_with("let ") && (suf.starts_with(' ') || suf.starts_with('=')))
+            || (pre.ends_with("let mut ") && suf.starts_with(' '))
+            || (pre.ends_with("const ") && (suf.starts_with(' ') || suf.starts_with('=')))
+            || (pre.ends_with("var ") && (suf.starts_with(' ') || suf.starts_with('=')))
+            || (pre.ends_with(' ') && suf.starts_with(" = "))
+            || (pre.ends_with('(')
+                && (suf.starts_with(':') || suf.starts_with(',') || suf.starts_with(')')))
+            || (pre.ends_with(", ") && suf.starts_with(':'))
+            || (pre.ends_with('|') && (suf.starts_with('|') || suf.starts_with(',')));
+        if matched {
+            return true;
+        }
+        let step = before[pos..].chars().next().map_or(1, char::len_utf8);
+        start = pos + step;
+    }
+    false
 }
 
 /// The type an `impl` block is for (`impl<T> Trait for Store<T>` -> `Store`), or a trait's name.
@@ -2418,24 +2435,35 @@ fn class_fields(root: Node, src: &[u8]) -> Vec<(String, String, Option<FieldSpec
     let clean_ty = |t: String| t.trim_start_matches(':').trim().to_string();
     let mut out = Vec::new();
     // Stack carries (node, enclosing class name, whether inside constructor/init directly, function nesting depth).
-    let mut stack = vec![(root, String::new(), false, 0usize)];
+    let mut stack: Vec<(Node, Option<std::rc::Rc<str>>, bool, usize)> =
+        vec![(root, None, false, 0)];
     while let Some((n, outer, in_ctor, fn_depth)) = stack.pop() {
         let (cls, next_ctor, next_depth) = match n.kind() {
             "class_definition"
             | "class_declaration"
             | "abstract_class_declaration"
-            | "interface_declaration" => (owner_name(&n, src).unwrap_or_default(), false, 0),
+            | "interface_declaration" => (
+                owner_name(&n, src)
+                    .filter(|s| !s.is_empty())
+                    .map(std::rc::Rc::<str>::from),
+                false,
+                0,
+            ),
             // Anonymous `class { ... }` expression or non-arrow JS/TS function gets its own `this`.
-            "class" => (owner_name(&n, src).unwrap_or_default(), false, 0),
-            "function_declaration" | "function_expression" | "function" => {
-                (String::new(), false, 0)
-            }
+            "class" => (
+                owner_name(&n, src)
+                    .filter(|s| !s.is_empty())
+                    .map(std::rc::Rc::<str>::from),
+                false,
+                0,
+            ),
+            "function_declaration" | "function_expression" | "function" => (None, false, 0),
             "function_definition" => {
                 let name = n
                     .child_by_field_name("name")
                     .and_then(|k| k.utf8_text(src).ok())
                     .unwrap_or("");
-                let ctor = !outer.is_empty() && fn_depth == 0 && name == "__init__";
+                let ctor = outer.is_some() && fn_depth == 0 && name == "__init__";
                 (outer, ctor, fn_depth + 1)
             }
             "method_definition" => {
@@ -2443,18 +2471,18 @@ fn class_fields(root: Node, src: &[u8]) -> Vec<(String, String, Option<FieldSpec
                     .child_by_field_name("name")
                     .and_then(|k| k.utf8_text(src).ok())
                     .unwrap_or("");
-                let ctor = !outer.is_empty() && fn_depth == 0 && name == "constructor";
+                let ctor = outer.is_some() && fn_depth == 0 && name == "constructor";
                 (outer, ctor, fn_depth + 1)
             }
             _ => (outer, in_ctor, fn_depth),
         };
-        if !cls.is_empty() {
+        if let Some(cls_name) = cls.as_deref() {
             let assign_spec = |rhs: Node| -> Option<FieldSpec> {
                 if is_null_literal(rhs) {
                     return None;
                 }
                 let resolved = receiver_dyn(rhs, src, 0)
-                    .and_then(|(b, s)| Some((swap_self_base(b, Some(&cls))?, s)));
+                    .and_then(|(b, s)| Some((swap_self_base(b, Some(cls_name))?, s)));
                 Some(if in_ctor {
                     FieldSpec::Init(resolved)
                 } else {
@@ -2487,7 +2515,7 @@ fn class_fields(root: Node, src: &[u8]) -> Vec<(String, String, Option<FieldSpec
                                 if class_body_field {
                                     (!is_null_literal(rhs)).then(|| {
                                         FieldSpec::Init(receiver_dyn(rhs, src, 0).and_then(
-                                            |(b, s)| Some((swap_self_base(b, Some(&cls))?, s)),
+                                            |(b, s)| Some((swap_self_base(b, Some(cls_name))?, s)),
                                         ))
                                     })
                                 } else {
@@ -2496,25 +2524,24 @@ fn class_fields(root: Node, src: &[u8]) -> Vec<(String, String, Option<FieldSpec
                             } else {
                                 None
                             };
-                            out.push((cls.clone(), text(f), spec));
+                            out.push((cls_name.to_string(), text(f), spec));
                         }
                     }
                 }
                 "public_field_definition" => {
                     if let Some(f) = n.child_by_field_name("name") {
-                        let spec =
-                            if let Some(t) = n.child_by_field_name("type") {
-                                Some(FieldSpec::Explicit(clean_ty(text(t))))
-                            } else if let Some(val) = n.child_by_field_name("value") {
-                                (!is_null_literal(val)).then(|| {
-                                    FieldSpec::Init(receiver_dyn(val, src, 0).and_then(|(b, s)| {
-                                        Some((swap_self_base(b, Some(&cls))?, s))
-                                    }))
-                                })
-                            } else {
-                                None
-                            };
-                        out.push((cls.clone(), text(f), spec));
+                        let spec = if let Some(t) = n.child_by_field_name("type") {
+                            Some(FieldSpec::Explicit(clean_ty(text(t))))
+                        } else if let Some(val) = n.child_by_field_name("value") {
+                            (!is_null_literal(val)).then(|| {
+                                FieldSpec::Init(receiver_dyn(val, src, 0).and_then(|(b, s)| {
+                                    Some((swap_self_base(b, Some(cls_name))?, s))
+                                }))
+                            })
+                        } else {
+                            None
+                        };
+                        out.push((cls_name.to_string(), text(f), spec));
                     }
                 }
                 "property_signature"
@@ -2524,7 +2551,7 @@ fn class_fields(root: Node, src: &[u8]) -> Vec<(String, String, Option<FieldSpec
                         (n.child_by_field_name("name"), n.child_by_field_name("type"))
                     {
                         out.push((
-                            cls.clone(),
+                            cls_name.to_string(),
                             text(f),
                             Some(FieldSpec::Explicit(clean_ty(text(t)))),
                         ));
@@ -2543,7 +2570,7 @@ fn class_fields(root: Node, src: &[u8]) -> Vec<(String, String, Option<FieldSpec
                         )
                     {
                         out.push((
-                            cls.clone(),
+                            cls_name.to_string(),
                             text(pat),
                             Some(FieldSpec::Explicit(clean_ty(text(ty)))),
                         ));
@@ -2972,25 +2999,35 @@ fn assigns(t: &str, name: &str) -> bool {
 fn java_fields(root: Node, src: &[u8]) -> Vec<(String, String, Option<FieldSpec>)> {
     let text = |n: Node| n.utf8_text(src).unwrap_or("").to_string();
     let mut out = Vec::new();
-    let mut stack = vec![(root, String::new(), false)];
+    let mut stack: Vec<(Node, Option<std::rc::Rc<str>>, bool)> = vec![(root, None, false)];
     while let Some((n, outer, in_ctor)) = stack.pop() {
         let (cls, next_ctor) = match n.kind() {
             "class_declaration"
             | "record_declaration"
             | "enum_declaration"
-            | "interface_declaration" => (owner_name(&n, src).unwrap_or_default(), false),
+            | "interface_declaration" => (
+                owner_name(&n, src)
+                    .filter(|s| !s.is_empty())
+                    .map(std::rc::Rc::<str>::from),
+                false,
+            ),
             "class_body"
                 if n.parent().is_some_and(|c| {
                     matches!(c.kind(), "object_creation_expression" | "enum_constant")
                 }) =>
             {
-                (String::new(), false)
+                (None, false)
             }
-            "constructor_declaration" => (outer.clone(), !outer.is_empty()),
-            "method_declaration" => (outer.clone(), false),
+            "constructor_declaration" => {
+                let ctor = outer.is_some();
+                (outer, ctor)
+            }
+            "method_declaration" => (outer, false),
             _ => (outer, in_ctor),
         };
-        if matches!(n.kind(), "class_declaration" | "record_declaration") && !cls.is_empty() {
+        if matches!(n.kind(), "class_declaration" | "record_declaration")
+            && let Some(cls_name) = cls.as_deref()
+        {
             if let Some(body) = n.child_by_field_name("body") {
                 let mut c = body.walk();
                 for f in body
@@ -3007,7 +3044,7 @@ fn java_fields(root: Node, src: &[u8]) -> Vec<(String, String, Option<FieldSpec>
                     {
                         if let Some(name) = d.child_by_field_name("name") {
                             out.push((
-                                cls.clone(),
+                                cls_name.to_string(),
                                 text(name),
                                 Some(FieldSpec::Explicit(text(ty))),
                             ));
@@ -3024,12 +3061,16 @@ fn java_fields(root: Node, src: &[u8]) -> Vec<(String, String, Option<FieldSpec>
                     if let (Some(name), Some(ty)) =
                         (p.child_by_field_name("name"), p.child_by_field_name("type"))
                     {
-                        out.push((cls.clone(), text(name), Some(FieldSpec::Explicit(text(ty)))));
+                        out.push((
+                            cls_name.to_string(),
+                            text(name),
+                            Some(FieldSpec::Explicit(text(ty))),
+                        ));
                     }
                 }
             }
         } else if n.kind() == "assignment_expression"
-            && !cls.is_empty()
+            && let Some(cls_name) = cls.as_deref()
             && let (Some(left), Some(right)) = (
                 n.child_by_field_name("left"),
                 n.child_by_field_name("right"),
@@ -3042,14 +3083,14 @@ fn java_fields(root: Node, src: &[u8]) -> Vec<(String, String, Option<FieldSpec>
         {
             let spec = (!is_null_literal(right)).then(|| {
                 let resolved = receiver_java(right, src, 0)
-                    .and_then(|(b, s)| Some((swap_self_base(b, Some(&cls))?, s)));
+                    .and_then(|(b, s)| Some((swap_self_base(b, Some(cls_name))?, s)));
                 if next_ctor {
                     FieldSpec::Init(resolved)
                 } else {
                     FieldSpec::Reassign(resolved)
                 }
             });
-            out.push((cls.clone(), text(field), spec));
+            out.push((cls_name.to_string(), text(field), spec));
         }
         let mut c = n.walk();
         for k in n.children(&mut c) {
@@ -5210,6 +5251,7 @@ mod tests {
             &mut NoCache,
             MAX_FILES,
             MAX_TOTAL_BYTES,
+            true,
         )?;
         Ok((built.docs, built.resolved, built.rules))
     }
@@ -5237,6 +5279,7 @@ mod tests {
                 &mut NoCache,
                 max_files,
                 max_bytes as u64,
+                false,
             )
             .unwrap();
             let paths: Vec<String> = built.seen.into_iter().map(|s| s.path).collect();

@@ -785,17 +785,28 @@ impl Store {
         count_deserialized(fact_rows.len());
         let workers = std::thread::available_parallelism().map_or(1, |n| n.get().clamp(1, 8));
         if fact_rows.len() >= 64 && workers > 1 {
-            let chunk = fact_rows.len().div_ceil(workers);
+            let total = fact_rows.len();
+            let chunk = total.div_ceil(workers);
             let parts: Vec<Vec<FactEntry>> = std::thread::scope(|s| {
                 let handles: Vec<_> = fact_rows
-                    .chunks(chunk)
+                    .chunks_mut(chunk)
                     .map(|part| {
                         s.spawn(move || {
-                            part.iter()
+                            part.iter_mut()
                                 .filter_map(|(p, sha, fp, b)| {
-                                    serde_json::from_slice::<FileFacts>(b)
-                                        .ok()
-                                        .map(|f| ((p.clone(), sha.clone(), fp.clone()), f))
+                                    let bytes = std::mem::take(b);
+                                    let decoded = serde_json::from_slice::<FileFacts>(&bytes).ok();
+                                    drop(bytes);
+                                    decoded.map(|f| {
+                                        (
+                                            (
+                                                std::mem::take(p),
+                                                std::mem::take(sha),
+                                                std::mem::take(fp),
+                                            ),
+                                            f,
+                                        )
+                                    })
                                 })
                                 .collect::<Vec<_>>()
                         })
@@ -806,14 +817,17 @@ impl Store {
                     .map(|h| h.join().unwrap_or_default())
                     .collect()
             });
-            self.preloaded_facts.reserve(fact_rows.len());
+            drop(fact_rows);
+            self.preloaded_facts.reserve(total);
             for part in parts {
                 self.preloaded_facts.extend(part);
             }
         } else {
             self.preloaded_facts.reserve(fact_rows.len());
             for (p, sha, fp, b) in fact_rows {
-                if let Ok(f) = serde_json::from_slice::<FileFacts>(&b) {
+                let decoded = serde_json::from_slice::<FileFacts>(&b).ok();
+                drop(b);
+                if let Some(f) = decoded {
                     self.preloaded_facts.insert((p, sha, fp), f);
                 }
             }
@@ -925,12 +939,12 @@ impl Store {
                 .collect::<rusqlite::Result<_>>()?
         };
         let tx = self.c.transaction()?;
-        for (p, s) in rows {
-            if !paths.contains(&p) && !keep.contains(&(p.clone(), s.clone())) {
-                tx.execute(
-                    "DELETE FROM compiler WHERE path = ?1 AND sha = ?2",
-                    params![p, s],
-                )?;
+        {
+            let mut del = tx.prepare("DELETE FROM compiler WHERE path = ?1 AND sha = ?2")?;
+            for (p, s) in rows {
+                if !paths.contains(&p) && !keep.contains(&(p.clone(), s.clone())) {
+                    del.execute(params![p, s])?;
+                }
             }
         }
         tx.commit()?;
@@ -960,22 +974,19 @@ impl Store {
                 q.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?
                     .collect::<rusqlite::Result<_>>()?
             };
+            let mut has_compiler =
+                tx.prepare("SELECT 1 FROM compiler WHERE path = ?1 AND sha = ?2")?;
+            let mut del =
+                tx.prepare(&format!("DELETE FROM {table} WHERE path = ?1 AND sha = ?2"))?;
             for (p, s) in rows {
                 if current.get(p.as_str()) != Some(&s.as_str()) {
                     // The version a stored compiler document was built from stays: a later sync compares with it.
-                    let base: bool = tx
-                        .query_row(
-                            "SELECT 1 FROM compiler WHERE path = ?1 AND sha = ?2",
-                            params![p, s],
-                            |_| Ok(()),
-                        )
+                    let base: bool = has_compiler
+                        .query_row(params![&p, &s], |_| Ok(()))
                         .optional()?
                         .is_some();
                     if !base {
-                        tx.execute(
-                            &format!("DELETE FROM {table} WHERE path = ?1 AND sha = ?2"),
-                            params![p, s],
-                        )?;
+                        del.execute(params![p, s])?;
                     }
                 }
             }
@@ -1111,6 +1122,9 @@ pub(crate) struct Record<'a> {
 
 pub(crate) fn record(building: &Path, r: &Record) -> Result<()> {
     let mut c = Connection::open(building)?;
+    c.execute_batch(
+        "PRAGMA synchronous = OFF; PRAGMA journal_mode = OFF; PRAGMA temp_store = MEMORY;",
+    )?;
     let tx = c.transaction()?;
     tx.execute_batch(
         "CREATE TABLE stamps(path TEXT PRIMARY KEY, size INTEGER NOT NULL, mtime INTEGER NOT NULL, sha256 TEXT NOT NULL);
@@ -1151,7 +1165,11 @@ pub(crate) fn record(building: &Path, r: &Record) -> Result<()> {
 
 /// A grammar install or removal changes the graph even if every source stamp still matches.
 fn cpp_state(snap: &Snapshot) -> Option<bool> {
-    snap.all
+    cpp_state_paths(&snap.all)
+}
+
+fn cpp_state_paths(paths: &[String]) -> Option<bool> {
+    paths
         .iter()
         .any(|p| {
             p.rsplit_once('.')
@@ -2020,13 +2038,25 @@ pub(crate) fn read_doc_shas(db: &Path) -> HashMap<String, String> {
     out
 }
 
+/// Read tracked paths (`stamps`, covering both source files and manifest inputs) from an existing graph without
+/// walking the repository on disk.
+pub(crate) fn warm_paths(db: &Path) -> Option<Vec<String>> {
+    let c = Connection::open_with_flags(db, OpenFlags::SQLITE_OPEN_READ_ONLY).ok()?;
+    if !stamps_usable(&c) {
+        return None;
+    }
+    let mut q = c.prepare("SELECT path FROM stamps").ok()?;
+    let rows = q.query_map([], |r| r.get::<_, String>(0)).ok()?;
+    Some(rows.flatten().collect())
+}
+
 /// Read existing graph grade, tracking status, and counts without modifying the database.
-pub(crate) fn warm_summary(db: &Path, snap: &Snapshot) -> Option<WarmSummary> {
+pub(crate) fn warm_summary_paths(db: &Path, paths: &[String]) -> Option<WarmSummary> {
     let c = Connection::open_with_flags(db, OpenFlags::SQLITE_OPEN_READ_ONLY).ok()?;
     let origin = crate::origin(&c).ok()?;
     // An older graph may predate C++ support and have no module stamp at all.
     let tracked =
-        stamps_usable(&c) && (meta(&c, "lang_cpp").is_some() || cpp_state(snap).is_none());
+        stamps_usable(&c) && (meta(&c, "lang_cpp").is_some() || cpp_state_paths(paths).is_none());
     let reparsed = meta(&c, "reparsed")
         .and_then(|v| serde_json::from_str::<Vec<String>>(&v).ok())
         .map_or(0, |v| v.len());
@@ -2303,9 +2333,9 @@ fn sync_locked(root: &Path, db: &Path, inline: bool, checked: Option<Checked>) -
             json!({"root": root, "db": db, "sync": "stamps refreshed", "total_ms": started.elapsed().as_millis()}),
         );
     }
-    let digests = digests(&pdocs);
     let (docs, flags, rows) = if old.origin == "compiler" {
-        match compose_compiler(root, &old, &pdocs, &sha_of, &digests, &store)? {
+        let digests = digests(&pdocs);
+        match compose_compiler(root, &old, pdocs, &sha_of, &digests, &store)? {
             Some(c) => c,
             None if inline => {
                 return Ok(needs_full(
@@ -2329,7 +2359,7 @@ fn sync_locked(root: &Path, db: &Path, inline: bool, checked: Option<Checked>) -
                 sha: sha_of
                     .get(d.path.as_str())
                     .map_or_else(String::new, |s| (*s).to_string()),
-                digest: digests.get(&d.path).cloned().unwrap_or_default(),
+                digest: String::new(),
             })
             .collect();
         let flags = vec![false; pdocs.len()];
@@ -2654,39 +2684,19 @@ fn carry(
     (occ, syms, lost.into_iter().collect())
 }
 
-fn translate(d: &scip::Document, t: &HashMap<String, String>) -> scip::Document {
-    let tr = |s: &str| t.get(s).cloned().unwrap_or_else(|| s.to_string());
-    scip::Document {
-        path: d.path.clone(),
-        occurrences: d
-            .occurrences
-            .iter()
-            .map(|o| scip::Occurrence {
-                range: o.range,
-                symbol: tr(&o.symbol),
-                roles: o.roles,
-                enclosing: o.enclosing,
-                rule: o.rule,
-            })
-            .collect(),
-        symbols: d
-            .symbols
-            .iter()
-            .map(|s| scip::Symbol {
-                symbol: tr(&s.symbol),
-                display_name: s.display_name.clone(),
-                signature: s.signature.clone(),
-            })
-            .collect(),
-        unresolved: d
-            .unresolved
-            .iter()
-            .map(|u| scip::Unresolved {
-                line: u.line,
-                name: u.name.clone(),
-                candidates: u.candidates.clone(),
-            })
-            .collect(),
+fn translate_in_place(d: &mut scip::Document, t: &HashMap<String, String>) {
+    if t.is_empty() {
+        return;
+    }
+    for o in &mut d.occurrences {
+        if let Some(mapped) = t.get(&o.symbol) {
+            o.symbol.clone_from(mapped);
+        }
+    }
+    for s in &mut d.symbols {
+        if let Some(mapped) = t.get(&s.symbol) {
+            s.symbol.clone_from(mapped);
+        }
     }
 }
 
@@ -2703,7 +2713,7 @@ type Composed = (Vec<scip::Document>, Vec<bool>, Vec<DocRow>);
 fn compose_compiler(
     root: &Path,
     old: &Old,
-    pdocs: &[scip::Document],
+    pdocs: Vec<scip::Document>,
     sha_of: &HashMap<&str, &str>,
     digests: &HashMap<String, String>,
     store: &Store,
@@ -2861,17 +2871,28 @@ fn compose_compiler(
             translate_map.extend(map_defs(p, k, true));
         }
     }
-    let mut docs = Vec::new();
-    let mut flags = Vec::new();
-    let mut rows = Vec::new();
+    drop(parsed);
+    let old_kind: HashMap<&str, DocKind> =
+        old.docs.iter().map(|(q, k, ..)| (q.as_str(), *k)).collect();
+    let mut parsed_owned: HashMap<String, scip::Document> = HashMap::with_capacity(pdocs.len());
+    let mut ppaths: Vec<String> = Vec::with_capacity(pdocs.len());
+    for d in pdocs {
+        ppaths.push(d.path.clone());
+        parsed_owned.insert(d.path.clone(), d);
+    }
+    let mut docs = Vec::with_capacity(old.docs.len().max(ppaths.len()));
+    let mut flags = Vec::with_capacity(old.docs.len().max(ppaths.len()));
+    let mut rows = Vec::with_capacity(old.docs.len().max(ppaths.len()));
     let mut placed: HashSet<&str> = HashSet::new();
-    let place = |path: &str,
-                 docs: &mut Vec<scip::Document>,
-                 flags: &mut Vec<bool>,
-                 rows: &mut Vec<DocRow>| {
+    let mut place = |path: &str,
+                     docs: &mut Vec<scip::Document>,
+                     flags: &mut Vec<bool>,
+                     rows: &mut Vec<DocRow>| {
         let digest = digests.get(path).cloned().unwrap_or_default();
-        if let Some(k) = keep.get(path).filter(|_| !downgrade.contains(path)) {
-            docs.push(translate(k, &HashMap::new()));
+        if !downgrade.contains(path)
+            && let Some(k) = keep.remove(path)
+        {
+            docs.push(k);
             flags.push(true);
             rows.push(DocRow {
                 path: path.to_string(),
@@ -2881,35 +2902,24 @@ fn compose_compiler(
             });
             return;
         }
-        let Some(p) = parsed.get(path) else {
+        let Some(mut p) = parsed_owned.remove(path) else {
             return; // deleted, or a compiler file the parser cannot read: its rows go
         };
-        let was = old
-            .docs
-            .iter()
-            .find(|(q, ..)| q == path)
-            .map(|(_, k, ..)| *k);
+        let was = old_kind.get(path).copied();
         let covered = match was {
             Some(DocKind::Parser) => false,
             Some(_) => true,
             None => covered_ext.contains(ext(path)),
         };
         // Uncovered files are written as a fresh compiler build writes them: parser symbols, no renaming.
-        let doc = if covered {
-            let mut d = translate(p, &translate_map);
-            if let Some((occ, syms)) = carried.get(path) {
-                d.occurrences.extend(occ.iter().map(clone_occurrence));
-                d.symbols.extend(syms.iter().map(|s| scip::Symbol {
-                    symbol: s.symbol.clone(),
-                    display_name: s.display_name.clone(),
-                    signature: s.signature.clone(),
-                }));
+        if covered {
+            translate_in_place(&mut p, &translate_map);
+            if let Some((occ, syms)) = carried.remove(path) {
+                p.occurrences.extend(occ);
+                p.symbols.extend(syms);
             }
-            d
-        } else {
-            translate(p, &HashMap::new())
-        };
-        docs.push(doc);
+        }
+        docs.push(p);
         flags.push(false);
         rows.push(DocRow {
             path: path.to_string(),
@@ -2929,9 +2939,9 @@ fn compose_compiler(
             place(path, &mut docs, &mut flags, &mut rows);
         }
     }
-    for d in pdocs {
-        if placed.insert(d.path.as_str()) {
-            place(&d.path, &mut docs, &mut flags, &mut rows);
+    for path in &ppaths {
+        if placed.insert(path.as_str()) {
+            place(path, &mut docs, &mut flags, &mut rows);
         }
     }
     Ok(Some((docs, flags, rows)))
@@ -3004,10 +3014,18 @@ pub fn reconcile(
                 Reconciled::Synced(v)
             });
         }
-        if started.elapsed() >= wait {
-            return Ok(Reconciled::Updating);
+        // Wait on the graph lock itself instead of re-running a full-repo `check_now` every 40 ms.
+        loop {
+            let elapsed = started.elapsed();
+            if elapsed >= wait {
+                return Ok(Reconciled::Updating);
+            }
+            let remaining = wait.saturating_sub(elapsed);
+            std::thread::sleep(remaining.min(Duration::from_millis(40)));
+            if !updating(db) {
+                break;
+            }
         }
-        std::thread::sleep(Duration::from_millis(40));
         forget_check(db);
     }
 }

@@ -173,31 +173,33 @@ impl<'a> Tables<'a> {
 
     /// The candidates `cands` that sit in the module `module` names: a folder by its name, the file by its exact stem.
     pub(super) fn in_module(&self, cands: &[usize], module: &str) -> SmallIdx {
-        let last = module
-            .trim_start_matches(['.', '/'])
-            .rsplit(['/', '.', ':'])
-            .find(|s| !s.is_empty())
-            .unwrap_or("");
+        let last = module_last(module);
         cands
             .iter()
             .copied()
-            .filter(|&d| {
-                let path = &self.files[self.defs[d].file].0;
-                path.split('/')
-                    .enumerate()
-                    // A folder by its name, the file by its exact stem: `./hono` is not `hono.test.ts` (hono).
-                    .any(|(i, seg)| {
-                        let file = i + 1 == path.split('/').count();
-                        Some(last)
-                            == if file {
-                                seg.rsplit_once('.').map(|s| s.0)
-                            } else {
-                                Some(seg)
-                            }
-                    })
-            })
+            .filter(|&d| path_in_module(&self.files[self.defs[d].file].0, last))
             .collect()
     }
+}
+
+pub(super) fn module_last(module: &str) -> &str {
+    module
+        .trim_start_matches(['.', '/'])
+        .rsplit(['/', '.', ':'])
+        .find(|s| !s.is_empty())
+        .unwrap_or("")
+}
+
+pub(super) fn path_in_module(path: &str, last: &str) -> bool {
+    let (dir, file) = match path.rsplit_once('/') {
+        Some((d, f)) => (Some(d), f),
+        None => (None, path),
+    };
+    // A folder by its name, the file by its exact stem: `./hono` is not `hono.test.ts` (hono).
+    if file.rsplit_once('.').map(|s| s.0) == Some(last) {
+        return true;
+    }
+    dir.is_some_and(|d| d.split('/').any(|seg| seg == last))
 }
 
 /// Every component of every project path, without extension: a module name that matches one is the project's own.
