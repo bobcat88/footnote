@@ -61,6 +61,7 @@ cargo_retry cargo clippy --manifest-path apps/launcher/src-tauri/Cargo.toml --al
 # The optional GGUF runtime (#458) is outside the workspace: its formatting is checked here; building it needs CMake and a C++
 # toolchain, so its clippy and tests run where it is built (crates/gguf-runtime/Cargo.toml, CI release jobs).
 cargo fmt --manifest-path crates/gguf-runtime/Cargo.toml --check
+cargo fmt --manifest-path crates/lang-cpp/Cargo.toml --check
 cargo_retry cargo clippy --locked --workspace --all-targets -- -D warnings
 cargo_retry cargo clippy --locked --workspace --all-targets --no-default-features --features library -- -D warnings
 cargo_retry cargo clippy --locked --workspace --all-targets --no-default-features --features memory -- -D warnings

@@ -34,7 +34,7 @@ PIN_VAR = "FOOTNOTE_PLUGIN_PINNED_SHA256_GPU_VULKAN"
 def ci_job(name: str) -> str:
     """The text of CI job `name`, up to the next top-level key."""
     ci = (ROOT / ".gitlab-ci.yml").read_text(encoding="utf-8")
-    match = re.search(rf"^{re.escape(name)}:\n(.*?)(?=^\S)", ci, re.M | re.S)
+    match = re.search(rf"^{re.escape(name)}:\n(.*?)(?=^\S|\Z)", ci, re.M | re.S)
     if match is None:
         raise AssertionError(f"no {name} job in .gitlab-ci.yml")
     return match.group(1)
@@ -215,6 +215,53 @@ class ManifestTest(unittest.TestCase):
                     plugins_manifest.manifest("1.0.0", [spec])
             with self.assertRaises(ValueError):
                 plugins_manifest.manifest("1.0 0", [f"x:windows-x64:{ok}"])
+
+
+class LangCppReleaseTest(unittest.TestCase):
+    """The optional C++ grammar plugin (#386, #701) is built, signed, manifested, published, and deps-reported."""
+
+    def test_windows_lang_cpp_is_built_and_exported(self) -> None:
+        job = installer_windows_script()
+        self.assertIn("cargo build --release --locked --manifest-path crates/lang-cpp/Cargo.toml", job)
+        self.assertIn("footnote-lang-cpp-x86_64-pc-windows-msvc.dll", job)
+        self.assertRegex(job, r"(?m)^      - lang-cpp/$")
+
+    def test_linux_lang_cpp_job_builds_the_plugin(self) -> None:
+        job = ci_job("lang-cpp:linux")
+        self.assertIn("cargo build --release --locked --manifest-path crates/lang-cpp/Cargo.toml", job)
+        self.assertIn("footnote-lang-cpp-x86_64-unknown-linux-gnu.so", job)
+        self.assertIn("- lang-cpp-linux/", job)
+
+    def test_lang_cpp_is_signed_listed_published_and_deps_reported(self) -> None:
+        sign = ci_job("sign:release")
+        self.assertIn("lang-cpp:linux", sign.split("needs:")[1].splitlines()[0])
+        self.assertIn("lang-cpp/*.dll", sign)
+        self.assertIn("lang-cpp-linux/*.so", sign)
+        self.assertIn('--plugin "lang-cpp:windows-x64:$f"', sign)
+        self.assertIn('--plugin "lang-cpp:linux-x64:$f"', sign)
+        for path in ("lang-cpp/*.sig", "lang-cpp-linux/*.sig"):
+            self.assertIn(f"- {path}", sign)
+
+        publish = ci_job("publish")
+        self.assertIn("lang-cpp:linux", publish.split("needs:")[1].splitlines()[0])
+        self.assertIn("lang-cpp/*.dll", publish)
+        self.assertIn("lang-cpp-linux/*.so", publish)
+
+        deps = ci_job("deps:report")
+        self.assertIn("crates/lang-cpp/Cargo.toml", deps)
+
+    def test_rust_lang_cpp_asset_covers_x86_64_and_aarch64(self) -> None:
+        for rel in ("crates/code/src/ts/cpp_plugin.rs", "src/plugins.rs"):
+            text = (ROOT / rel).read_text(encoding="utf-8")
+            for asset in (
+                "footnote-lang-cpp-x86_64-pc-windows-msvc.dll",
+                "footnote-lang-cpp-aarch64-pc-windows-msvc.dll",
+                "footnote-lang-cpp-aarch64-apple-darwin.dylib",
+                "footnote-lang-cpp-x86_64-apple-darwin.dylib",
+                "footnote-lang-cpp-x86_64-unknown-linux-gnu.so",
+                "footnote-lang-cpp-aarch64-unknown-linux-gnu.so",
+            ):
+                self.assertIn(asset, text, f"{asset} missing from {rel}")
 
 
 if __name__ == "__main__":

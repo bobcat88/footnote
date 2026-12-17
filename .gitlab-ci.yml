@@ -281,6 +281,7 @@ installer:windows:
         - installer/**/*
         - crates/search/**/*
         - crates/gguf-runtime/**/*
+        - crates/lang-cpp/**/*
         - Cargo.toml
         - Cargo.lock
         - apps/launcher/**/*
@@ -334,6 +335,14 @@ installer:windows:
         Write-Host "build attempt $try failed; trying again"
       }
       Remove-Item Env:\CMAKE_GENERATOR
+      # The optional C++ tree-sitter grammar plugin (#386, #701).
+      cargo build --release --locked --manifest-path crates/lang-cpp/Cargo.toml
+      if ($LASTEXITCODE) { exit $LASTEXITCODE }
+      New-Item -ItemType Directory lang-cpp | Out-Null
+      $langCppAsset = 'footnote-lang-cpp-x86_64-pc-windows-msvc.dll'
+      Copy-Item "$env:CARGO_TARGET_DIR\release\footnote_lang_cpp.dll" "lang-cpp\$langCppAsset"
+      $lsha = (Get-FileHash "lang-cpp\$langCppAsset" -Algorithm SHA256).Hash.ToLower()
+      "$lsha  $langCppAsset" | Set-Content -NoNewline -Encoding ascii "lang-cpp\$langCppAsset.sha256"
       # llama-cpp-sys-2 leaves its libraries in its build folder: bin\ (llama, ggml, ggml-base) and backends\ (modules). The
       # runtime does not import llama-common.dll, so it is not shipped.
       $backends = Get-ChildItem "$env:CARGO_TARGET_DIR\release\build" -Recurse -Directory -Filter backends |
@@ -556,6 +565,7 @@ installer:windows:
       - gpu/ggml-vulkan.dll
       - gpu/ggml-vulkan.dll.sha256
       - gguf/
+      - lang-cpp/
 
 # The optional GGUF runtime for Linux (#458): libfootnote_gguf.so, llama.cpp's libraries and every CPU module, each a release
 # asset with its SHA-256; the engine downloads the one CPU module its processor needs. The Linux engine (dist, `--features
@@ -586,6 +596,27 @@ gguf-runtime:linux:
     expire_in: 1 week
     paths:
       - gguf-linux/
+
+# The optional C++ tree-sitter grammar plugin for Linux (#386, #701): footnote-lang-cpp-x86_64-unknown-linux-gnu.so
+# with its SHA-256; the engine downloads it on demand via `footnote plugins install lang-cpp`.
+lang-cpp:linux:
+  stage: build
+  extends: [.linux-rust, .release-only]
+  needs: [plan]
+  timeout: 30m
+  script:
+    - CARGO_TARGET_DIR="$PWD/target" cargo build --release --locked --manifest-path crates/lang-cpp/Cargo.toml
+    - |
+      set -euo pipefail
+      mkdir -p lang-cpp-linux
+      cp -L target/release/libfootnote_lang_cpp.so lang-cpp-linux/footnote-lang-cpp-x86_64-unknown-linux-gnu.so
+      strip --strip-unneeded lang-cpp-linux/footnote-lang-cpp-x86_64-unknown-linux-gnu.so
+      (cd lang-cpp-linux && sha256sum footnote-lang-cpp-x86_64-unknown-linux-gnu.so > footnote-lang-cpp-x86_64-unknown-linux-gnu.so.sha256)
+      ls -l lang-cpp-linux
+  artifacts:
+    expire_in: 1 week
+    paths:
+      - lang-cpp-linux/
 
 # --- Release: dist's global artifacts (installers, sha256.sum, source archive, merged manifest with the release notes) -------
 
@@ -627,7 +658,7 @@ sign:release:
   tags: [$LINUX_RUNNER]
   environment:
     name: release
-  needs: [installer:windows, gguf-runtime:linux]
+  needs: [installer:windows, gguf-runtime:linux, lang-cpp:linux]
   timeout: 10m
   variables:
     RELEASE_PUBLIC_KEY: 4a08bd33adfabb61a2965677d0bf6fdd1ad6419a1643683b79acd028800d4e41
@@ -642,16 +673,20 @@ sign:release:
       SETUP="Footnote-Setup-${VERSION}-x64.exe"
       test -f "installer/out/$SETUP" -a -f gpu/ggml-vulkan.dll || { echo "installer:windows left no $SETUP or ggml-vulkan.dll"; exit 1; }
       test -f gguf/footnote_gguf.dll -a -f gguf-linux/libfootnote_gguf.so || { echo "no GGUF runtime for Windows or Linux"; exit 1; }
+      test -f lang-cpp/footnote-lang-cpp-x86_64-pc-windows-msvc.dll -a -f lang-cpp-linux/footnote-lang-cpp-x86_64-unknown-linux-gnu.so || { echo "no lang-cpp plugin for Windows or Linux"; exit 1; }
       # The GGUF runtime (#458): every file, each signed and listed in the manifest under gguf-runtime.
       # (Alpine's sh has no arrays: the argument lists are built in "$@".)
       set -- --file "installer/out/$SETUP" --file gpu/ggml-vulkan.dll
       for f in gguf/*.dll gguf-linux/*.so; do set -- "$@" --file "$f"; done
+      for f in lang-cpp/*.dll lang-cpp-linux/*.so; do set -- "$@" --file "$f"; done
       python3 scripts/sign_release.py --key-env RELEASE_SIGNING_KEY --version "$VERSION" "$@"
       python3 scripts/sign_release.py --verify --pubkey "$RELEASE_PUBLIC_KEY" --version "$VERSION" "$@"
       # The plugin manifest (#388): sizes and SHA-256 of the plugin files this build produced, signed like them.
       set -- --plugin gpu-vulkan:windows-x64:gpu/ggml-vulkan.dll
       for f in gguf/*.dll; do set -- "$@" --plugin "gguf-runtime:windows-x64:$f"; done
       for f in gguf-linux/*.so; do set -- "$@" --plugin "gguf-runtime:linux-x64:$f"; done
+      for f in lang-cpp/*.dll; do set -- "$@" --plugin "lang-cpp:windows-x64:$f"; done
+      for f in lang-cpp-linux/*.so; do set -- "$@" --plugin "lang-cpp:linux-x64:$f"; done
       python3 scripts/plugins_manifest.py --version "$VERSION" --out plugins-manifest.json "$@"
       python3 scripts/sign_release.py --key-env RELEASE_SIGNING_KEY --version "$VERSION" --file plugins-manifest.json
       python3 scripts/sign_release.py --verify --pubkey "$RELEASE_PUBLIC_KEY" --version "$VERSION" \
@@ -663,6 +698,8 @@ sign:release:
       - gpu/*.sig
       - gguf/*.sig
       - gguf-linux/*.sig
+      - lang-cpp/*.sig
+      - lang-cpp-linux/*.sig
       - plugins-manifest.json
       - plugins-manifest.json.sig
 
@@ -698,7 +735,7 @@ publish:
   stage: publish
   image: $ALPINE_IMAGE
   tags: [$LINUX_RUNNER]
-  needs: [build:global, installer:windows, gguf-runtime:linux, sign:release, wiki:verify]
+  needs: [build:global, installer:windows, gguf-runtime:linux, lang-cpp:linux, sign:release, wiki:verify]
   resource_group: release
   timeout: 30m
   rules:
@@ -714,7 +751,7 @@ publish:
       # The engine refuses an update or GPU module without its signature (#560): never publish one without.
       test -f "installer/out/$SETUP.sig" -a -f gpu/ggml-vulkan.dll.sig || { echo "sign:release left no $SETUP.sig or ggml-vulkan.dll.sig"; exit 1; }
       test -f plugins-manifest.json -a -f plugins-manifest.json.sig || { echo "sign:release left no signed plugins-manifest.json"; exit 1; }
-      for f in gguf/*.dll gguf-linux/*.so; do
+      for f in gguf/*.dll gguf-linux/*.so lang-cpp/*.dll lang-cpp-linux/*.so; do
         test -f "$f.sha256" -a -f "$f.sig" || { echo "no checksum or signature for $f"; exit 1; }
       done
 
@@ -727,9 +764,10 @@ publish:
         plugins-manifest.json plugins-manifest.json.sig release/
       # The GGUF runtime's files (#458), each with its .sha256 and .sig.
       cp gguf/*.dll gguf/*.dll.sha256 gguf/*.dll.sig gguf-linux/*.so gguf-linux/*.so.sha256 gguf-linux/*.so.sig release/
+      cp lang-cpp/*.dll lang-cpp/*.dll.sha256 lang-cpp/*.dll.sig lang-cpp-linux/*.so lang-cpp-linux/*.so.sha256 lang-cpp-linux/*.so.sig release/
       # sha256.sum covers the installer, the GPU module and the GGUF runtime too (installer/README.md tells users to check
       # against it).
-      (cd release && sha256sum "$SETUP" ggml-vulkan.dll $(cd ../gguf && ls *.dll) $(cd ../gguf-linux && ls *.so) | sed 's/  / */' >> sha256.sum)
+      (cd release && sha256sum "$SETUP" ggml-vulkan.dll $(cd ../gguf && ls *.dll) $(cd ../gguf-linux && ls *.so) $(cd ../lang-cpp && ls *.dll) $(cd ../lang-cpp-linux && ls *.so) | sed 's/  / */' >> sha256.sum)
       ls -l release
 
       # Release notes: dist's body (changelog, install lines, download table), then the installer first (#125).
@@ -1049,10 +1087,11 @@ deps:report:
     - cargo update --dry-run --verbose 2>&1 | tee cargo-updates.txt
     - cargo update --dry-run --verbose --manifest-path apps/launcher/src-tauri/Cargo.toml 2>&1 | tee launcher-cargo-updates.txt
     - cargo update --dry-run --verbose --manifest-path crates/gguf-runtime/Cargo.toml 2>&1 | tee gguf-runtime-cargo-updates.txt
+    - cargo update --dry-run --verbose --manifest-path crates/lang-cpp/Cargo.toml 2>&1 | tee lang-cpp-cargo-updates.txt
     - |
       deny_rc=0
       : > cargo-advisories.txt
-      for manifest in Cargo.toml apps/launcher/src-tauri/Cargo.toml crates/gguf-runtime/Cargo.toml; do
+      for manifest in Cargo.toml apps/launcher/src-tauri/Cargo.toml crates/gguf-runtime/Cargo.toml crates/lang-cpp/Cargo.toml; do
         printf '=== %s ===\n' "$manifest" >> cargo-advisories.txt
         if ! cargo deny --manifest-path "$manifest" check advisories >> cargo-advisories.txt 2>&1; then
           deny_rc=1
@@ -1068,4 +1107,5 @@ deps:report:
       - cargo-updates.txt
       - launcher-cargo-updates.txt
       - gguf-runtime-cargo-updates.txt
+      - lang-cpp-cargo-updates.txt
       - cargo-advisories.txt

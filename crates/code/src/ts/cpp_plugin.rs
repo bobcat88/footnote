@@ -16,14 +16,35 @@ pub const LANG_CPP_PLUGIN_ID: &str = "lang-cpp";
 pub const LANG_CPP_ABI_VERSION: u32 = 1;
 
 /// Platform-specific release asset name for `footnote-lang-cpp`.
-#[cfg(windows)]
+#[cfg(all(windows, target_arch = "aarch64"))]
+pub const LANG_CPP_ASSET: &str = "footnote-lang-cpp-aarch64-pc-windows-msvc.dll";
+#[cfg(all(windows, not(target_arch = "aarch64")))]
 pub const LANG_CPP_ASSET: &str = "footnote-lang-cpp-x86_64-pc-windows-msvc.dll";
 #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
 pub const LANG_CPP_ASSET: &str = "footnote-lang-cpp-aarch64-apple-darwin.dylib";
 #[cfg(all(target_os = "macos", target_arch = "x86_64"))]
 pub const LANG_CPP_ASSET: &str = "footnote-lang-cpp-x86_64-apple-darwin.dylib";
-#[cfg(all(unix, not(target_os = "macos")))]
+#[cfg(all(unix, not(target_os = "macos"), target_arch = "aarch64"))]
+pub const LANG_CPP_ASSET: &str = "footnote-lang-cpp-aarch64-unknown-linux-gnu.so";
+#[cfg(all(unix, not(target_os = "macos"), not(target_arch = "aarch64")))]
 pub const LANG_CPP_ASSET: &str = "footnote-lang-cpp-x86_64-unknown-linux-gnu.so";
+
+/// Returns the release asset file name for `footnote-lang-cpp` on `(target_os, target_arch)`.
+///
+/// Accepts Rust `target_arch` (`"x86_64"`, `"aarch64"`) and `"arm64"`.
+#[cfg(test)]
+#[must_use]
+pub fn lang_cpp_asset_for(target_os: &str, target_arch: &str) -> Option<&'static str> {
+    match (target_os, target_arch) {
+        ("windows", "x86_64") => Some("footnote-lang-cpp-x86_64-pc-windows-msvc.dll"),
+        ("windows", "aarch64" | "arm64") => Some("footnote-lang-cpp-aarch64-pc-windows-msvc.dll"),
+        ("macos", "aarch64" | "arm64") => Some("footnote-lang-cpp-aarch64-apple-darwin.dylib"),
+        ("macos", "x86_64") => Some("footnote-lang-cpp-x86_64-apple-darwin.dylib"),
+        ("linux", "x86_64") => Some("footnote-lang-cpp-x86_64-unknown-linux-gnu.so"),
+        ("linux", "aarch64" | "arm64") => Some("footnote-lang-cpp-aarch64-unknown-linux-gnu.so"),
+        _ => None,
+    }
+}
 
 /// C++ source and header file extensions detected when `lang-cpp` is not installed.
 pub const CPP_EXTENSIONS: &[&str] = &[
@@ -397,5 +418,64 @@ mod tests {
             assert!(verify_cpp_plugin_at(&state, &sym, missing_policy).is_err());
             assert!(load_cpp_language_from(&sym).is_err());
         }
+    }
+
+    #[test]
+    fn lang_cpp_asset_resolves_for_x86_64_and_aarch64_across_platforms() {
+        let cases = [
+            (
+                "windows",
+                "x86_64",
+                "footnote-lang-cpp-x86_64-pc-windows-msvc.dll",
+            ),
+            (
+                "windows",
+                "aarch64",
+                "footnote-lang-cpp-aarch64-pc-windows-msvc.dll",
+            ),
+            (
+                "windows",
+                "arm64",
+                "footnote-lang-cpp-aarch64-pc-windows-msvc.dll",
+            ),
+            (
+                "macos",
+                "aarch64",
+                "footnote-lang-cpp-aarch64-apple-darwin.dylib",
+            ),
+            (
+                "macos",
+                "arm64",
+                "footnote-lang-cpp-aarch64-apple-darwin.dylib",
+            ),
+            (
+                "macos",
+                "x86_64",
+                "footnote-lang-cpp-x86_64-apple-darwin.dylib",
+            ),
+            (
+                "linux",
+                "x86_64",
+                "footnote-lang-cpp-x86_64-unknown-linux-gnu.so",
+            ),
+            (
+                "linux",
+                "aarch64",
+                "footnote-lang-cpp-aarch64-unknown-linux-gnu.so",
+            ),
+            (
+                "linux",
+                "arm64",
+                "footnote-lang-cpp-aarch64-unknown-linux-gnu.so",
+            ),
+        ];
+        for (os, arch, expected) in cases {
+            assert_eq!(lang_cpp_asset_for(os, arch), Some(expected), "{os}/{arch}");
+        }
+        assert_eq!(lang_cpp_asset_for("windows", "riscv64"), None);
+        assert_eq!(
+            lang_cpp_asset_for(std::env::consts::OS, std::env::consts::ARCH),
+            Some(LANG_CPP_ASSET)
+        );
     }
 }
