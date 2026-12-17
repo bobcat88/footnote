@@ -593,6 +593,9 @@ pub(super) fn extract(
             if !seen.insert(node.id()) {
                 continue; // Rust methods match both `definition.method` and `definition.function`
             }
+            if matches!(l, Lang::Ts | Lang::Tsx | Lang::Js) && has_enclosing_ts_fn(node) {
+                continue;
+            }
             let kind = match cap {
                 "definition.function" | "definition.method" | "definition.constructor" => {
                     "function"
@@ -651,6 +654,8 @@ pub(super) fn extract(
                         let resolved = if matches!(l, Lang::Ts | Lang::Tsx | Lang::Js) {
                             let r = if r == "this" { "Self" } else { r };
                             ts_resolve_type_param(node, r, src).unwrap_or_else(|| r.to_string())
+                        } else if *l == Lang::Python && (r == "Self" || r.ends_with(".Self")) {
+                            "Self".to_string()
                         } else {
                             r.to_string()
                         };
@@ -668,9 +673,9 @@ pub(super) fn extract(
                 (None, None)
             };
             let span = if matches!(l, Lang::Ts | Lang::Tsx | Lang::Js)
-                && node.kind() == "method_definition"
+                && matches!(node.kind(), "method_definition" | "function_declaration")
             {
-                ts_decorated_span(&node)
+                ts_decorated_span(&node, text, src)
             } else {
                 range(
                     &node
@@ -797,6 +802,13 @@ pub(super) fn extract(
     if matches!(l, Lang::Ts | Lang::Tsx | Lang::Js) {
         ts_const_defs(tree.root_node(), src, &mut out.defs);
         ts_callable_fields(tree.root_node(), src, &mut out.defs);
+        if matches!(l, Lang::Ts | Lang::Tsx) {
+            ts_generic_calls(tree.root_node(), src, &mut out.calls);
+        }
+    }
+    if *l == Lang::Python {
+        py_callable_fields(tree.root_node(), src, &mut out.defs);
+        py_value_defs(tree.root_node(), src, &mut out.defs);
     }
     if *l == Lang::Rust {
         out.rust_links
@@ -1974,6 +1986,26 @@ pub(super) fn resolve_type(
             Step::Try => unwrap_ty(&t)?,
             Step::Call(m) if m == "unwrap" || m == "expect" => unwrap_ty(&t)?,
             Step::Call(m) if m == "__iter__" => iter_elem_ty(&t)?,
+            Step::Call(m) if m == "get" && t.contains("ContextVar") => unwrap_ty(&t)?,
+            Step::Call(m) if m == "iter" => py_elem_ty(&t, false)?,
+            Step::Call(m) if m == "index" => py_elem_ty(&t, true)?,
+            Step::Call(m) if matches!(m.as_str(), "shift" | "pop") => {
+                let trimmed = t.trim();
+                trimmed
+                    .strip_suffix("[]")
+                    .map(str::trim)
+                    .map(str::to_string)
+                    .or_else(|| {
+                        trimmed
+                            .strip_prefix("Array<")
+                            .and_then(|s| s.strip_suffix('>'))
+                            .map(|s| s.trim().to_string())
+                    })?
+            }
+            Step::Field(f) if f.starts_with('#') => {
+                let idx: usize = f[1..].parse().ok()?;
+                ts_tuple_elem(&t, idx)?
+            }
             Step::Call(m) => {
                 if let Some(d_id) = (env.method)(&t, m, context, None) {
                     let d = &env.defs[d_id];
@@ -2068,9 +2100,16 @@ pub(super) fn generic_arg(t: &str) -> Option<&str> {
     Some(inner.trim())
 }
 
-/// What `?`, `unwrap()` or `expect()` leaves of a `Result` or an `Option`.
+/// What `?`, `unwrap()`, `expect()` or `ContextVar.get()` leaves of a `Result`, `Option`, `Promise` or `ContextVar`.
 pub(super) fn unwrap_ty(t: &str) -> Option<String> {
     let s = t.trim().trim_start_matches('&').trim_start();
+    if let Some(inner) = s
+        .strip_prefix("ContextVar[")
+        .or_else(|| s.rsplit_once(".ContextVar[").map(|(_, r)| r))
+        .and_then(|r| r.strip_suffix(']'))
+    {
+        return Some(inner.trim().to_string());
+    }
     let name = s.split('<').next()?.rsplit("::").next()?.trim();
     // `Promise`: what TypeScript's `await` leaves.
     ["Result", "Option", "Promise"]
@@ -2481,6 +2520,26 @@ pub(super) fn class_fields(root: Node, src: &[u8]) -> Vec<(String, String, Optio
                     .child_by_field_name("name")
                     .and_then(|k| k.utf8_text(src).ok())
                     .unwrap_or("");
+                if fn_depth == 0
+                    && let Some(cls_name) = outer.as_deref()
+                    && !name.is_empty()
+                    && n.parent().is_some_and(|p| {
+                        p.kind() == "decorated_definition" && {
+                            let mut dc = p.walk();
+                            p.named_children(&mut dc).any(|d| {
+                                d.kind() == "decorator"
+                                    && d.utf8_text(src).is_ok_and(|t| t.trim() == "@property")
+                            })
+                        }
+                    })
+                    && let Some(ty) = n.child_by_field_name("return_type")
+                {
+                    out.push((
+                        cls_name.to_string(),
+                        name.to_string(),
+                        Some(FieldSpec::Explicit(clean_ty(text(ty)))),
+                    ));
+                }
                 let ctor = outer.is_some() && fn_depth == 0 && name == "__init__";
                 (outer, ctor, fn_depth + 1)
             }
@@ -2662,17 +2721,22 @@ pub(super) fn receiver_dyn(e: Node, src: &[u8], depth: u8) -> Option<(Base, Vec<
             let obj = e.child_by_field_name("object")?;
             let m = member(e)?;
             then(obj, Step::Field(m.clone())).or_else(|| {
-                (e.kind() == "member_expression"
+                ((e.kind() == "member_expression"
                     && obj.kind() == "identifier"
                     && text(obj)?.starts_with(char::is_uppercase))
-                .then(|| Some((Base::Type(text(obj)?), vec![Step::Field(m)])))
-                .flatten()
+                    || (e.kind() == "attribute" && obj.kind() == "identifier"))
+                    .then(|| Some((Base::Type(text(obj)?), vec![Step::Field(m)])))
+                    .flatten()
             })
         }
         "call_expression" | "call" => {
             if e.kind() == "call_expression"
                 && !e.parent().is_some_and(|p| p.kind() == "await_expression")
-                && let Some(ta) = e.child_by_field_name("type_arguments")
+                && let Some(ta) = {
+                    let mut kc = e.walk();
+                    e.named_children(&mut kc)
+                        .find(|k| k.kind() == "type_arguments")
+                }
                 && ta.named_child_count() == 1
                 && let Some(arg) = ta.named_child(0)
                 && let Some(ty_text) = text(arg)
@@ -2701,6 +2765,14 @@ pub(super) fn receiver_dyn(e: Node, src: &[u8], depth: u8) -> Option<(Base, Vec<
                     then(obj, Step::Call(m.clone())).or_else(|| {
                         // Python `pkg.Store(..)`: a class (or function) reached through an imported module (#411).
                         if f.kind() == "attribute" {
+                            if m == "ensure_object"
+                                && let Some(args) = e.child_by_field_name("arguments")
+                                && args.named_child_count() == 1
+                                && let Some(arg) =
+                                    args.named_child(0).filter(|a| a.kind() == "identifier")
+                            {
+                                return Some((Base::Type(text(arg)?), vec![]));
+                            }
                             let module = py_module_name(obj, src)?;
                             return Some((Base::Call(format!("{module}.{m}")), vec![]));
                         }
@@ -2711,6 +2783,9 @@ pub(super) fn receiver_dyn(e: Node, src: &[u8], depth: u8) -> Option<(Base, Vec<
                     })
                 }
                 // `Store(...)` is a constructor when `Store` is a project class, else `make(...)` returns its declared type.
+                "identifier" if e.kind() == "call" && text(f).as_deref() == Some("super") => {
+                    py_super_name(e, src).map(|s| (Base::Type(s), vec![]))
+                }
                 "identifier" => Some((Base::Call(text(f)?), vec![])),
                 _ => None,
             }
@@ -2720,6 +2795,10 @@ pub(super) fn receiver_dyn(e: Node, src: &[u8], depth: u8) -> Option<(Base, Vec<
                 .child_by_field_name("constructor")
                 .filter(|c| c.kind() == "identifier")?;
             Some((Base::Type(text(c)?), vec![]))
+        }
+        "subscript" => {
+            let val = e.child_by_field_name("value")?;
+            then(val, Step::Call("index".into()))
         }
         "await_expression" => then(e.named_child(0)?, Step::Try),
         "await" | "parenthesized_expression" | "non_null_expression" => {
@@ -2780,6 +2859,11 @@ pub(super) fn declared_dyn(e: Node, src: &[u8], depth: u8) -> Option<(Base, Vec<
                 let mut c = p.walk();
                 let before: Vec<Node> = p
                     .named_children(&mut c)
+                    .filter(|k| {
+                        k.kind() != "comment"
+                            && !(k.kind() == "expression_statement"
+                                && k.named_child(0).is_some_and(|x| x.kind() == "string"))
+                    })
                     .take_while(|k| k.end_byte() <= child.start_byte())
                     .collect();
                 let mut saw_rebind = false;
@@ -2789,6 +2873,12 @@ pub(super) fn declared_dyn(e: Node, src: &[u8], depth: u8) -> Option<(Base, Vec<
                         && let Some(ty) = ts_guard_instanceof(*s, name, src)
                     {
                         return Some((Base::Type(ty), vec![]));
+                    }
+                    if s.kind() == "with_statement" {
+                        if let Some(val) = py_with_binding(*s, name, src) {
+                            return receiver_dyn(val, src, depth + 1);
+                        }
+                        continue;
                     }
                     if let Some((ty, value)) = binding(*s, name, src) {
                         return match ty {
@@ -2803,6 +2893,14 @@ pub(super) fn declared_dyn(e: Node, src: &[u8], depth: u8) -> Option<(Base, Vec<
                             None if !saw_rebind => receiver_dyn(value?, src, depth + 1),
                             None => None,
                         };
+                    }
+                    if p.kind() == "statement_block"
+                        && !saw_rebind
+                        && let Some((idx, value)) = ts_array_binding(*s, name, src)
+                        && let Some((b, mut steps)) = receiver_dyn(value, src, depth + 1)
+                    {
+                        steps.push(Step::Field(format!("#{idx}")));
+                        return Some((b, steps));
                     }
                     if is_ts_direct_rebind(*s, name, src)
                         || (p.kind() != "statement_block" && rebinds(text(*s), name))
@@ -2853,9 +2951,13 @@ pub(super) fn declared_dyn(e: Node, src: &[u8], depth: u8) -> Option<(Base, Vec<
                 if let Some(cond) = p.child_by_field_name("condition")
                     && p.child_by_field_name("consequence")
                         .is_some_and(|c| c.id() == child.id())
-                    && let Some(ty) = ts_pos_instanceof(cond, name, src)
                 {
-                    return Some((Base::Type(ty), vec![]));
+                    if let Some(val) = py_named_expr(cond, name, src) {
+                        return receiver_dyn(val, src, depth + 1);
+                    }
+                    if let Some(ty) = ts_pos_instanceof(cond, name, src) {
+                        return Some((Base::Type(ty), vec![]));
+                    }
                 }
             }
             "binary_expression" => {
@@ -2870,8 +2972,24 @@ pub(super) fn declared_dyn(e: Node, src: &[u8], depth: u8) -> Option<(Base, Vec<
                     return Some((Base::Type(ty), vec![]));
                 }
             }
-            "for_statement" | "for_in_statement" | "with_statement" | "except_clause"
-            | "catch_clause"
+            "for_statement" => {
+                if let Some(left) = p.child_by_field_name("left")
+                    && left.kind() == "identifier"
+                    && left.utf8_text(src).ok() == Some(name)
+                    && let Some(right) = p.child_by_field_name("right")
+                    && let Some((b, mut steps)) = receiver_dyn(right, src, depth + 1)
+                {
+                    steps.push(Step::Call("iter".into()));
+                    return Some((b, steps));
+                }
+                if has_word(
+                    &String::from_utf8_lossy(&src[p.start_byte()..child.start_byte()]),
+                    name,
+                ) {
+                    return None;
+                }
+            }
+            "for_in_statement" | "with_statement" | "except_clause" | "catch_clause"
                 if has_word(
                     &String::from_utf8_lossy(&src[p.start_byte()..child.start_byte()]),
                     name,
@@ -2981,6 +3099,11 @@ pub(super) fn declared_java(e: Node, src: &[u8], depth: u8) -> Option<(Base, Vec
                 let mut c = p.walk();
                 let before: Vec<Node> = p
                     .named_children(&mut c)
+                    .filter(|k| {
+                        k.kind() != "comment"
+                            && !(k.kind() == "expression_statement"
+                                && k.named_child(0).is_some_and(|x| x.kind() == "string"))
+                    })
                     .take_while(|k| k.end_byte() <= child.start_byte())
                     .collect();
                 for s in before.iter().rev() {
@@ -3347,12 +3470,16 @@ pub(super) fn rebinds(t: &str, name: &str) -> bool {
     word_at(t, name).into_iter().any(|i| {
         let after = t[i + name.len()..].trim_start();
         let before = t[..i].trim_end();
-        (after.starts_with('=') && !after.starts_with("=="))
-            || after.starts_with(':')
-            || after
-                .strip_prefix(['+', '-', '*', '/', '|', '&', '%'])
-                .is_some_and(|r| r.starts_with('='))
-            || after.starts_with(',')
+        (!before.ends_with('.')
+            && ((after.starts_with('=') && !after.starts_with("=="))
+                || (after.starts_with(':')
+                    && !["with", "if", "elif", "while", "except", "return", "yield"]
+                        .iter()
+                        .any(|w| before.ends_with(w)))
+                || after
+                    .strip_prefix(['+', '-', '*', '/', '|', '&', '%'])
+                    .is_some_and(|r| r.starts_with('='))
+                || after.starts_with(',')))
             || [
                 "for", "as", "let", "const", "var", "def", "class", "import", ",",
             ]
@@ -3361,11 +3488,38 @@ pub(super) fn rebinds(t: &str, name: &str) -> bool {
     })
 }
 
-/// Extend a TypeScript/JavaScript `method_definition` span backwards to include any preceding `decorator` siblings.
-pub(super) fn ts_decorated_span(node: &Node) -> [i32; 4] {
-    let mut first = *node;
+/// Extend a TypeScript/JavaScript `method_definition` or `function_declaration` span backwards to include any
+/// preceding `decorator` siblings and immediately preceding same-name overload signatures (`method_signature` /
+/// `function_signature`, including wrapped in `export_statement`).
+pub(super) fn ts_decorated_span(node: &Node, name: &str, src: &[u8]) -> [i32; 4] {
+    let matches_overload = |n: Node| -> bool {
+        let sig = if n.kind() == "export_statement" {
+            let mut c = n.walk();
+            n.named_children(&mut c)
+                .find(|k| k.kind() == "function_signature")
+        } else {
+            Some(n)
+        };
+        let Some(sig) = sig else {
+            return false;
+        };
+        matches!(sig.kind(), "method_signature" | "function_signature")
+            && sig
+                .child_by_field_name("name")
+                .and_then(|k| k.utf8_text(src).ok())
+                == Some(name)
+    };
+    let mut first = if node.kind() == "function_declaration"
+        && node
+            .parent()
+            .is_some_and(|p| p.kind() == "export_statement")
+    {
+        node.parent().unwrap_or(*node)
+    } else {
+        *node
+    };
     while let Some(prev) = first.prev_named_sibling() {
-        if prev.kind() == "decorator" {
+        if prev.kind() == "decorator" || matches_overload(prev) {
             first = prev;
         } else {
             break;
@@ -3758,4 +3912,346 @@ pub(super) fn ts_guard_instanceof(stmt: Node, name: &str, src: &[u8]) -> Option<
             .named_children(&mut c)
             .any(|k| matches!(k.kind(), "return_statement" | "throw_statement"));
     exits.then_some(ty)
+}
+
+/// The first base class name of the enclosing Python `class_definition` around `super()`.
+pub(super) fn py_super_name(node: Node, src: &[u8]) -> Option<String> {
+    let mut cur = node.parent();
+    while let Some(n) = cur {
+        if n.kind() == "class_definition" {
+            let sup = n.child_by_field_name("superclasses")?;
+            let mut c = sup.walk();
+            for k in sup.named_children(&mut c) {
+                match k.kind() {
+                    "identifier" | "attribute" => {
+                        return k.utf8_text(src).ok().map(str::to_string);
+                    }
+                    "subscript" => {
+                        return k
+                            .child_by_field_name("value")
+                            .and_then(|v| v.utf8_text(src).ok())
+                            .map(str::to_string);
+                    }
+                    _ => {}
+                }
+            }
+            return None;
+        }
+        cur = n.parent();
+    }
+    None
+}
+
+/// Extract element/value type from Python `list[T]`, `Sequence[T]`, `Iterable[T]`, `dict[K, V]`, `Mapping[K, V]`.
+fn py_elem_ty(ty: &str, is_index: bool) -> Option<String> {
+    let s = ty.trim();
+    let open = s.find('[')?;
+    let close = s.rfind(']')?;
+    let head = s[..open].rsplit('.').next().unwrap_or("").trim();
+    let inner = &s[open + 1..close];
+    if is_index && matches!(head, "dict" | "Dict" | "Mapping" | "MutableMapping") {
+        let mut depth = 0usize;
+        for (i, ch) in inner.char_indices() {
+            match ch {
+                '[' | '(' => depth += 1,
+                ']' | ')' => depth = depth.saturating_sub(1),
+                ',' if depth == 0 => return Some(inner[i + 1..].trim().to_string()),
+                _ => {}
+            }
+        }
+        return None;
+    }
+    if matches!(
+        head,
+        "list"
+            | "List"
+            | "set"
+            | "Set"
+            | "Sequence"
+            | "Iterable"
+            | "Collection"
+            | "tuple"
+            | "Tuple"
+    ) {
+        let first = inner.split(',').next()?.trim();
+        return (!first.is_empty()).then(|| first.to_string());
+    }
+    None
+}
+
+/// Find `(name := expr)` inside a Python condition node.
+fn py_named_expr<'a>(node: Node<'a>, name: &str, src: &[u8]) -> Option<Node<'a>> {
+    let mut stack = vec![node];
+    while let Some(n) = stack.pop() {
+        if n.kind() == "named_expression"
+            && n.child_by_field_name("name")
+                .and_then(|k| k.utf8_text(src).ok())
+                == Some(name)
+        {
+            return n.child_by_field_name("value");
+        }
+        let mut c = n.walk();
+        for k in n.named_children(&mut c) {
+            stack.push(k);
+        }
+    }
+    None
+}
+
+/// `with expr as name:` -> `expr`.
+fn py_with_binding<'a>(stmt: Node<'a>, name: &str, src: &[u8]) -> Option<Node<'a>> {
+    let mut c = stmt.walk();
+    for clause in stmt.named_children(&mut c) {
+        if clause.kind() != "with_clause" {
+            continue;
+        }
+        let mut ic = clause.walk();
+        for item in clause.named_children(&mut ic) {
+            if item.kind() != "with_item" {
+                continue;
+            }
+            if let Some(pat) = item.named_child(0).filter(|k| k.kind() == "as_pattern")
+                && pat
+                    .child_by_field_name("alias")
+                    .and_then(|a| a.utf8_text(src).ok())
+                    .map(str::trim)
+                    == Some(name)
+            {
+                return pat.named_child(0);
+            }
+        }
+    }
+    None
+}
+
+/// Extract Python class-body attribute assignments (`response_class = Response`, `jinja_environment = Environment`,
+/// etc.) as callable methods on the enclosing class so `self.response_class()` and `app.request_class()` link.
+pub(super) fn py_callable_fields(root: Node, src: &[u8], defs: &mut Vec<Def>) {
+    let existing: FxHashSet<(String, [i32; 4])> =
+        defs.iter().map(|d| (d.name.clone(), d.range)).collect();
+    let mut stack: Vec<(Node, Option<String>)> = vec![(root, None)];
+    while let Some((n, outer)) = stack.pop() {
+        if n.kind() == "class_definition" {
+            let cls_name = owner_name(&n, src).filter(|s| !s.is_empty());
+            if let Some(cls) = cls_name.as_deref()
+                && let Some(body) = n.child_by_field_name("body")
+            {
+                let mut bc = body.walk();
+                for stmt in body.named_children(&mut bc) {
+                    if stmt.kind() == "expression_statement"
+                        && let Some(assign) =
+                            stmt.named_child(0).filter(|a| a.kind() == "assignment")
+                        && let Some(left) = assign
+                            .child_by_field_name("left")
+                            .filter(|l| l.kind() == "identifier")
+                        && let Ok(name) = left.utf8_text(src)
+                        && !existing.contains(&(name.to_string(), range(&left)))
+                    {
+                        let sig = truncate_sig(
+                            stmt.utf8_text(src)
+                                .unwrap_or("")
+                                .lines()
+                                .next()
+                                .unwrap_or("")
+                                .trim(),
+                        );
+                        let mut def = Def::new(
+                            name.to_string(),
+                            "function",
+                            range(&left),
+                            range(&stmt),
+                            sig,
+                        );
+                        def.owner = Some(cls.to_string());
+                        defs.push(def);
+                    }
+                }
+            }
+            let mut c = n.walk();
+            for k in n.named_children(&mut c) {
+                stack.push((k, cls_name.clone()));
+            }
+            continue;
+        }
+        let mut c = n.walk();
+        for k in n.named_children(&mut c) {
+            stack.push((k, outer.clone()));
+        }
+    }
+}
+
+/// Extract module-level Python annotated/call-initialized globals (`current_app: FlaskProxy = ...`,
+/// `g: _AppCtxGlobalsProxy = ...`, `app = Flask(...)`) as `value` definitions.
+pub(super) fn py_value_defs(root: Node, src: &[u8], defs: &mut Vec<Def>) {
+    let existing: FxHashSet<(String, [i32; 4])> =
+        defs.iter().map(|d| (d.name.clone(), d.range)).collect();
+    let mut c = root.walk();
+    for stmt in root.named_children(&mut c) {
+        if stmt.kind() != "expression_statement" {
+            continue;
+        }
+        let Some(assign) = stmt.named_child(0).filter(|a| a.kind() == "assignment") else {
+            continue;
+        };
+        let Some(left) = assign
+            .child_by_field_name("left")
+            .filter(|l| l.kind() == "identifier")
+        else {
+            continue;
+        };
+        let Ok(name) = left.utf8_text(src) else {
+            continue;
+        };
+        let r = range(&left);
+        let ret = assign
+            .child_by_field_name("type")
+            .and_then(|t| t.utf8_text(src).ok())
+            .map(|t| t.trim_start_matches(':').trim().to_string())
+            .or_else(|| {
+                let rhs = assign.child_by_field_name("right")?;
+                match receiver_dyn(rhs, src, 0) {
+                    Some((Base::Call(f), s)) if s.is_empty() => {
+                        Some(f.rsplit('.').next().unwrap_or(&f).to_string())
+                    }
+                    Some((Base::Type(t), s)) if s.is_empty() => Some(t),
+                    _ => None,
+                }
+            });
+        if let Some(ret) = ret {
+            if let Some(d) = defs
+                .iter_mut()
+                .find(|d| d.name == name && d.range == r && d.kind == "type")
+            {
+                d.kind = "value";
+                d.ret = Some(ret);
+                continue;
+            }
+            if existing.contains(&(name.to_string(), r)) {
+                continue;
+            }
+            let sig = truncate_sig(
+                stmt.utf8_text(src)
+                    .unwrap_or("")
+                    .lines()
+                    .next()
+                    .unwrap_or("")
+                    .trim(),
+            );
+            let mut def = Def::new(name.to_string(), "value", r, range(&stmt), sig);
+            def.ret = Some(ret);
+            defs.push(def);
+        }
+    }
+}
+
+/// Extract TypeScript `call_expression` nodes with `type_arguments` (`this.validate<T>(...)`, `foo<T>(...)`)
+/// that tree-sitter-typescript's built-in `TAGS_QUERY` skips.
+pub(super) fn ts_generic_calls(root: Node, src: &[u8], calls: &mut Vec<Call>) {
+    let existing: FxHashSet<[i32; 4]> = calls.iter().map(|c| c.range).collect();
+    let mut stack = vec![root];
+    while let Some(node) = stack.pop() {
+        if node.kind() == "call_expression"
+            && {
+                let mut kc = node.walk();
+                node.named_children(&mut kc)
+                    .any(|k| k.kind() == "type_arguments")
+            }
+            && let Some(f) = node.child_by_field_name("function")
+        {
+            let name_node = match f.kind() {
+                "identifier" => Some(f),
+                "member_expression" => f.child_by_field_name("property"),
+                _ => None,
+            };
+            if let Some(n) = name_node
+                && let Ok(text) = n.utf8_text(src)
+            {
+                let r = range(&n);
+                if !existing.contains(&r) {
+                    let (qualifier, member) = qualifier(&node, &n, src);
+                    let recv = if member {
+                        f.child_by_field_name("object")
+                            .and_then(|o| receiver_dyn(o, src, 0))
+                    } else {
+                        None
+                    };
+                    let mut call = Call::new(text.into(), qualifier, r);
+                    call.member = member;
+                    call.recv = recv;
+                    calls.push(call);
+                }
+            }
+        }
+        let mut c = node.walk();
+        for k in node.named_children(&mut c) {
+            stack.push(k);
+        }
+    }
+}
+
+/// `const [_, x] = expr` -> `(1, expr)`.
+fn ts_array_binding<'a>(s: Node<'a>, name: &str, src: &[u8]) -> Option<(usize, Node<'a>)> {
+    if !matches!(s.kind(), "lexical_declaration" | "variable_declaration") {
+        return None;
+    }
+    let mut c = s.walk();
+    for d in s.named_children(&mut c) {
+        if d.kind() != "variable_declarator" {
+            continue;
+        }
+        let Some(pat) = d
+            .child_by_field_name("name")
+            .filter(|n| n.kind() == "array_pattern")
+        else {
+            continue;
+        };
+        let mut pc = pat.walk();
+        for (idx, elem) in pat.named_children(&mut pc).enumerate() {
+            if elem.kind() == "identifier" && elem.utf8_text(src).ok() == Some(name) {
+                return Some((idx, d.child_by_field_name("value")?));
+            }
+        }
+    }
+    None
+}
+
+/// Extract the `idx`-th element of a TS tuple type `[A, B, ...]`.
+fn ts_tuple_elem(ty: &str, idx: usize) -> Option<String> {
+    let inner = ty.trim().strip_prefix('[')?.strip_suffix(']')?;
+    let mut depth = 0usize;
+    let mut start = 0usize;
+    let mut cur_idx = 0usize;
+    for (i, ch) in inner.char_indices() {
+        match ch {
+            '<' | '(' | '[' | '{' => depth += 1,
+            '>' | ')' | ']' | '}' => depth = depth.saturating_sub(1),
+            ',' if depth == 0 => {
+                if cur_idx == idx {
+                    return Some(inner[start..i].trim().to_string());
+                }
+                cur_idx += 1;
+                start = i + 1;
+            }
+            _ => {}
+        }
+    }
+    (cur_idx == idx).then(|| inner[start..].trim().to_string())
+}
+
+/// Whether a TS/JS definition node sits inside an enclosing function/method body (a local function/class).
+fn has_enclosing_ts_fn(mut node: Node) -> bool {
+    while let Some(p) = node.parent() {
+        if matches!(
+            p.kind(),
+            "function_declaration"
+                | "method_definition"
+                | "function_expression"
+                | "function"
+                | "arrow_function"
+        ) {
+            return true;
+        }
+        node = p;
+    }
+    false
 }

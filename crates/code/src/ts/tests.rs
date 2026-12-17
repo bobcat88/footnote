@@ -4572,3 +4572,148 @@ pub fn run(items: Vec<Cmd>) {
         "{rules:?}"
     );
 }
+
+#[test]
+fn python_383_flask_patterns() {
+    let (_, rules) = reexport_project(&[
+        (
+            "src/flask/__init__.py",
+            "from .app import Flask as Flask\nfrom .helpers import url_for as url_for\nfrom .globals import current_app as current_app\nfrom . import json as json\n",
+        ),
+        ("src/flask/helpers.py", "def url_for(ep):\n    return ep\n"),
+        (
+            "src/flask/json/__init__.py",
+            "def dumps(obj):\n    return ''\n",
+        ),
+        (
+            "src/flask/app.py",
+            "class Flask:\n    def open_resource(self, name):\n        pass\n    def route(self, rule):\n        pass\n    def test_client(self):\n        pass\n",
+        ),
+        (
+            "src/flask/globals.py",
+            "from __future__ import annotations\nimport typing as t\nif t.TYPE_CHECKING:\n    from .app import Flask\n    T = t.TypeVar('T')\n    class ProxyMixin(t.Protocol[T]):\n        def _get_current_object(self) -> T: ...\n    class FlaskProxy(ProxyMixin[Flask], Flask): ...\ncurrent_app: FlaskProxy = LocalProxy(\n    _cv_app, 'app'\n)\n",
+        ),
+        (
+            "src/flask/views.py",
+            "class View:\n    @classmethod\n    def as_view(cls, name):\n        pass\nclass MethodView(View):\n    pass\n",
+        ),
+        (
+            "examples/javascript/js_example/__init__.py",
+            "from flask import Flask\napp = Flask(__name__)\n",
+        ),
+        (
+            "examples/javascript/js_example/views.py",
+            "from . import app\n@app.route('/')\ndef index():\n    pass\n",
+        ),
+        (
+            "tests/test_views.py",
+            "import flask\nfrom flask import current_app\nfrom flask.views import MethodView\ndef test_a():\n    class Index(MethodView):\n        pass\n    Index.as_view('x')\n    flask.url_for('a')\n    flask.json.dumps({})\n    current_app.open_resource('a')\n    app = flask.Flask(__name__)\n    app.test_client()\n",
+        ),
+    ]);
+    assert!(
+        rules
+            .iter()
+            .any(|r| r.contains("\tas_view\tsrc/flask/views.py\t")),
+        "{rules:?}"
+    );
+    assert!(
+        rules
+            .iter()
+            .any(|r| r.contains("\turl_for\tsrc/flask/helpers.py\t")),
+        "{rules:?}"
+    );
+    assert!(
+        rules
+            .iter()
+            .any(|r| r.contains("\tdumps\tsrc/flask/json/__init__.py\t")),
+        "{rules:?}"
+    );
+    assert!(
+        rules
+            .iter()
+            .any(|r| r.contains("\topen_resource\tsrc/flask/app.py\t")),
+        "{rules:?}"
+    );
+    assert!(
+        rules
+            .iter()
+            .any(|r| r.contains("\ttest_client\tsrc/flask/app.py\t")),
+        "{rules:?}"
+    );
+    assert!(
+        rules
+            .iter()
+            .any(|r| r.contains("views.py\t2\troute\tsrc/flask/app.py\t")),
+        "{rules:?}"
+    );
+}
+
+#[test]
+fn python_383_super_with_walrus_for_subscript_and_callable_fields() {
+    let (_, rules) = reexport_project(&[
+        (
+            "ctx.py",
+            "class Base:\n    def __init__(self) -> None:\n        pass\n    def greet(self) -> None:\n        pass\nclass Sub(Base):\n    helper = Base\n    def run(self) -> None:\n        super().__init__()\n        self.helper()\n",
+        ),
+        (
+            "app.py",
+            "from contextvars import ContextVar\nclass Env:\n    def ping(self) -> None:\n        pass\nclass Holder:\n    def __init__(self, env: Env, items: list[Env], table: dict[str, Env]) -> None:\n        self.env = env\n        self.items = items\n        self.table = table\n    def check(self) -> None:\n        # comment mentioning env, should not rebind\n        self.env.ping()\n        for item in self.items:\n            item.ping()\n        self.table['k'].ping()\n_cv: ContextVar[Holder] = ContextVar('cv')\ndef use() -> None:\n    if (h := _cv.get(None)) is not None:\n        h.env.ping()\n",
+        ),
+    ]);
+    assert!(
+        rules
+            .iter()
+            .any(|r| r == "ctx.py\t9\t__init__\tctx.py\treceiver_type"),
+        "{rules:?}"
+    );
+    assert!(
+        rules
+            .iter()
+            .any(|r| r == "ctx.py\t10\thelper\tctx.py\treceiver_type"),
+        "{rules:?}"
+    );
+    assert!(
+        rules
+            .iter()
+            .any(|r| r == "app.py\t14\tping\tapp.py\treceiver_type"),
+        "{rules:?}"
+    );
+    assert!(
+        rules
+            .iter()
+            .any(|r| r == "app.py\t15\tping\tapp.py\treceiver_type"),
+        "{rules:?}"
+    );
+    assert!(
+        rules
+            .iter()
+            .any(|r| r == "app.py\t19\tping\tapp.py\tfield_type"),
+        "{rules:?}"
+    );
+}
+
+#[test]
+fn ts_383_generic_calls_union_tuple_and_overload_spans() {
+    let (_, rules) = reexport_project(&[(
+        "a.ts",
+        "export class Wrapper {\n  isStatic(): boolean { return true; }\n}\nexport interface Server {\n  reply(x: string): void;\n}\nexport class Adapter implements Server {\n  reply(x: string): void {}\n}\nexport function getPairs(): Array<[string, Wrapper]> { return []; }\nexport class Pipe {\n  validate<T>(x: T): T { return x; }\n  run(app: Adapter | Server) {\n    this.validate<string>('ok');\n    app.reply('hi');\n    const [_, host] = getPairs().shift()!;\n    host.isStatic();\n  }\n}\n",
+    )]);
+    assert!(
+        rules
+            .iter()
+            .any(|r| r == "a.ts\t14\tvalidate\ta.ts\treceiver_type"),
+        "{rules:?}"
+    );
+    assert!(
+        rules
+            .iter()
+            .any(|r| r == "a.ts\t15\treply\ta.ts\treceiver_type"),
+        "{rules:?}"
+    );
+    assert!(
+        rules
+            .iter()
+            .any(|r| r == "a.ts\t17\tisStatic\ta.ts\tfield_type"),
+        "{rules:?}"
+    );
+}

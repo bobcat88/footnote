@@ -637,27 +637,40 @@ pub(super) fn python_all(root: Node, src: &[u8]) -> PyAll {
 /// The plain name a Python call goes through (`flask` in `flask.Flask()`), unless the function around the call binds that
 /// name itself (a parameter, an assignment, a loop variable), in which case it is a value and not an imported module.
 pub(super) fn py_module_name(obj: Node, src: &[u8]) -> Option<String> {
-    if obj.kind() != "identifier" {
+    let mut parts: Vec<&str> = Vec::new();
+    let mut cur = obj;
+    while cur.kind() == "attribute" {
+        let attr = cur.child_by_field_name("attribute")?.utf8_text(src).ok()?;
+        parts.push(attr);
+        cur = cur.child_by_field_name("object")?;
+    }
+    if cur.kind() != "identifier" {
         return None;
     }
-    let name = obj.utf8_text(src).ok()?;
+    let name = cur.utf8_text(src).ok()?;
     if matches!(name, "self" | "cls") {
         return None;
     }
-    let mut p = obj.parent();
+    let mut p = cur.parent();
     while let Some(x) = p {
         if matches!(x.kind(), "function_definition" | "lambda") {
             let text = x.utf8_text(src).ok()?;
-            if rebinds(text, name)
-                || x.child_by_field_name("parameters")
-                    .is_some_and(|ps| ps.utf8_text(src).is_ok_and(|t| has_word(t, name)))
-            {
+            let in_params = x
+                .child_by_field_name("parameters")
+                .is_some_and(|ps| ps.utf8_text(src).is_ok_and(|t| has_word(t, name)));
+            let rebound_non_import = text.lines().any(|line| {
+                let t = line.trim_start();
+                !t.starts_with("import ") && !t.starts_with("from ") && rebinds(line, name)
+            });
+            if in_params || rebound_non_import {
                 return None;
             }
         }
         p = x.parent();
     }
-    Some(name.to_string())
+    parts.push(name);
+    parts.reverse();
+    Some(parts.join("."))
 }
 
 /// Names an import statement binds, each with the module it comes from.

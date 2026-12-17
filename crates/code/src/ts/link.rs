@@ -372,17 +372,52 @@ impl<'a> Linker<'a> {
                             .first()
                             .is_some_and(|o| t.defs[s.same[0]].owner.as_deref() == Some(o.as_str())))))
         {
-            return Target::Def(s.same[0], "same_file");
+            let chosen = if t.files[c.file].1 == Lang::Python && s.bare && s.same.len() > 1 {
+                let enc = |row: i32| {
+                    t.defs
+                        .iter()
+                        .enumerate()
+                        .filter(|&(_, d)| {
+                            d.file == c.file
+                                && d.kind == "function"
+                                && d.span[0] <= row
+                                && row <= d.span[2]
+                        })
+                        .min_by_key(|&(_, d)| d.span[2] - d.span[0])
+                        .map(|(i, _)| i)
+                };
+                let c_enc = enc(c.range[0]);
+                s.same
+                    .iter()
+                    .copied()
+                    .filter(|&d| t.defs[d].range[0] <= c.range[0])
+                    .max_by_key(|&d| {
+                        let same_enc = c_enc.is_some() && enc(t.defs[d].range[0]) == c_enc;
+                        (same_enc, t.defs[d].range[0])
+                    })
+                    .unwrap_or(s.same[0])
+            } else {
+                s.same[0]
+            };
+            return Target::Def(chosen, "same_file");
         }
         if let Some(module) = s.via {
             return self.through_import(s, module);
         }
         if c.member {
-            if matches!(t.files[c.file].1, Lang::Ts | Lang::Tsx | Lang::Js)
-                && c.qualifier.starts_with(char::is_uppercase)
+            if matches!(
+                t.files[c.file].1,
+                Lang::Ts | Lang::Tsx | Lang::Js | Lang::Python
+            ) && c.qualifier.starts_with(char::is_uppercase)
                 && let Some(one) = self.owned_by(s, &c.qualifier)
             {
                 return Target::Def(one, "type_path");
+            }
+            if t.files[c.file].1 == Lang::Python
+                && c.module_alias.is_some()
+                && let [one] = self.res.py.call_defs(c)[..]
+            {
+                return Target::Def(one, "import");
             }
             return Target::None; // a method on some value: its type is unknown here, and std or a dependency may define it
         }
@@ -451,6 +486,23 @@ impl<'a> Linker<'a> {
                 }) {
                     return Target::Def(m, "import");
                 }
+            }
+        }
+        if t.files[c.file].1 == Lang::Python
+            && c.member
+            && !c.qualifier.is_empty()
+            && c.module_alias.is_some()
+        {
+            let targets = self
+                .res
+                .py
+                .defs_named_with_values(&self.res.py.module_files(c.file, module), &c.qualifier);
+            if let [d] = targets[..]
+                && t.defs[d].kind == "value"
+                && let Some(ret) = t.defs[d].ret.as_deref()
+                && let Some(m) = self.res.method(ret, &c.name, t.defs[d].file, c.args)
+            {
+                return Target::Def(m, "import");
             }
         }
         let found = self.import_candidates(s, module);
@@ -577,6 +629,23 @@ impl<'a> Linker<'a> {
             return self
                 .res
                 .js_method_filtered(cls, &s.c.name, s.c.args, s.c.member);
+        }
+        if t.files[s.c.file].1 == Lang::Python {
+            if let Some(m) = self.res.method(q, &s.c.name, s.c.file, s.c.args) {
+                return Some(m);
+            }
+            let same_cls_methods: SmallIdx = t
+                .by_name
+                .get(q)
+                .into_iter()
+                .flatten()
+                .copied()
+                .filter(|&d| t.defs[d].file == s.c.file && t.defs[d].class)
+                .filter_map(|cls| self.res.py_method(cls, &s.c.name, s.c.args))
+                .collect();
+            if let Some(one) = t.pick(&same_cls_methods) {
+                return Some(one);
+            }
         }
         let homes: FxHashSet<usize> = t
             .by_name
