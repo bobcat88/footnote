@@ -51,8 +51,8 @@ fn now_ms() -> u64 {
 }
 
 /// The engine's state folder (`footnote_core::state::state_dir`), which holds the endpoint name and the token.
-fn state_dir() -> Option<PathBuf> {
-    if let Some(dir) = std::env::var_os("FOOTNOTE_STATE_DIR") {
+pub(super) fn state_dir() -> Option<PathBuf> {
+    if let Some(dir) = std::env::var_os("FOOTNOTE_STATE_DIR").filter(|v| !v.is_empty()) {
         return Some(dir.into());
     }
     let base = if cfg!(windows) {

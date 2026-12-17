@@ -320,10 +320,7 @@ pub fn build_editor_command(
 }
 
 /// Resolve the configured editor command from an explicit override or environment variables.
-pub fn configured_editor(explicit: Option<&str>) -> Option<String> {
-    if let Some(cmd) = explicit.map(str::trim).filter(|s| !s.is_empty()) {
-        return Some(cmd.to_string());
-    }
+pub fn configured_editor() -> Option<String> {
     for key in ["FOOTNOTE_EDITOR", "VISUAL", "EDITOR"] {
         if let Ok(val) = std::env::var(key) {
             let trimmed = val.trim();
@@ -397,9 +394,8 @@ pub fn open_source_location(
     root: &Path,
     rel_path: &str,
     line: Option<u32>,
-    explicit_editor: Option<&str>,
 ) -> Result<OpenOutcome, String> {
-    let editor = configured_editor(explicit_editor);
+    let editor = configured_editor();
     open_source_location_with(root, rel_path, line, editor.as_deref(), |cmd| {
         let mut proc_cmd = Command::new(&cmd.program);
         proc_cmd.args(&cmd.args);

@@ -54,6 +54,8 @@ launcher_changed() {
 }
 
 cargo fmt --all --check
+cargo fmt --manifest-path apps/launcher/src-tauri/Cargo.toml --check
+cargo_retry cargo clippy --manifest-path apps/launcher/src-tauri/Cargo.toml --all-targets -- -D warnings
 # The optional GGUF runtime (#458) is outside the workspace: its formatting is checked here; building it needs CMake and a C++
 # toolchain, so its clippy and tests run where it is built (crates/gguf-runtime/Cargo.toml, CI release jobs).
 cargo fmt --manifest-path crates/gguf-runtime/Cargo.toml --check
@@ -144,6 +146,7 @@ aux_log="$(mktemp)"
     printf '%s\n' 'node not found: skipped Launcher JS lint, tests and site build (no Launcher or site change)' >&2
   fi
 
+  mkdir -p apps/launcher/dist
   case "$(uname -s)" in
     MINGW*|MSYS*|CYGWIN*)
       cargo_retry timed cargo test --locked --no-fail-fast --manifest-path apps/launcher/src-tauri/Cargo.toml

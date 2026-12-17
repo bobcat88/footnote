@@ -7,7 +7,6 @@
     "apps/launcher/src/Screens.jsx": 1
   },
   "let-underscore-write": {
-    "apps/launcher/src-tauri/src/main.rs": 1,
     "crates/code/src/ts.rs": 1,
     "crates/core/src/metrics.rs": 2,
     "crates/library/src/office.rs": 5,
@@ -66,7 +65,6 @@
     "apps/launcher/src/styles.css": 30
   },
   "undocumented-unsafe": {
-    "apps/launcher/src-tauri/src/main.rs": 4,
     "crates/core/src/audit.rs": 1,
     "crates/core/src/lib.rs": 2,
     "crates/memory/src/test_alloc.rs": 4,

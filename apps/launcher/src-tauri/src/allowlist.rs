@@ -46,7 +46,7 @@ pub(crate) fn allowed(args: &[String]) -> bool {
         // Build one corpus's keyword search index now (#425): rebuildable derived data, nothing is deleted.
         ["docs", "reindex", site, "--version", version] => plain(site) && plain(version),
         ["corpora", "reindex", db] => local_path(db) && db.to_ascii_lowercase().ends_with(".db"),
-        ["code", name, "--root", root] => !name.starts_with('-') && local_path(root),
+        ["code", name, "--root", root] => plain(name) && local_path(root),
         ["activity" | "usage" | "gain", "--days", d] => d.parse::<u16>().is_ok(),
         ["usage", "--days", d, "--sync-prices"] => d.parse::<u16>().is_ok(),
         ["code-map", "--root", root] => local_path(root),
@@ -66,7 +66,7 @@ pub(crate) fn allowed(args: &[String]) -> bool {
             d.parse::<u8>().is_ok_and(|d| (1..=5).contains(&d)) && local_path(root)
         }
         // The impact radius before a change: a read, like `code`.
-        ["code-impact", name, "--root", root] => !name.starts_with('-') && local_path(root),
+        ["code-impact", name, "--root", root] => plain(name) && local_path(root),
         // On-demand dead-code candidates and unreferenced programs (#652).
         ["code-dead", "--root", root] => local_path(root),
         // On-demand readiness and graph freshness diagnostics (#661).
@@ -88,7 +88,9 @@ pub(crate) fn allowed(args: &[String]) -> bool {
         ["models", "install", name, "--yes"] => model_name(name),
         // Switch which installed models Memory uses (1 to 3 valid catalogue names).
         // Load a GGUF model (#556): the file the user picked in the window's browser; the engine checks it is an embedding model.
-        ["models", "import", file] => plain(file) && file.to_ascii_lowercase().ends_with(".gguf"),
+        ["models", "import", file] => {
+            local_path(file) && file.to_ascii_lowercase().ends_with(".gguf")
+        }
         ["models", "use", m1] => model_name(m1),
         ["models", "use", m1, m2] => model_name(m1) && model_name(m2),
         ["models", "use", m1, m2, m3] => model_name(m1) && model_name(m2) && model_name(m3),
@@ -116,9 +118,7 @@ pub(crate) fn allowed(args: &[String]) -> bool {
         // Forget rejects a pending global preference (#207); memory-restore approves it.
         ["forget" | "memory-restore", id] => id.parse::<i64>().is_ok(),
         // Remove a corpus registration from Library (never deletes the database file on disk).
-        ["corpora", "remove", p] => {
-            !p.is_empty() && !p.starts_with('-') && !p.chars().any(char::is_control)
-        }
+        ["corpora", "remove", p] => local_path(p),
         // Index a local folder offline and register its corpus, attach a Footnote `.db`, or install a local `.fnbundle` (#135).
         ["corpora", "index", folder] => local_path(folder),
         ["corpora", "add", file] => local_path(file) && file.to_ascii_lowercase().ends_with(".db"),
@@ -204,7 +204,7 @@ pub(crate) fn allowed(args: &[String]) -> bool {
         // The Projects screen's Ignore button and its undo: Footnote stops listing and recording a project (22 Nov 2026).
         ["projects", "ignore" | "unignore", project] => plain(project),
         // Add project: the folder the user picked in the window's folder browser.
-        ["projects", "add", folder] => plain(folder),
+        ["projects", "add", folder] => local_path(folder),
         // Options (22 Nov 2026): compare with the latest GitLab release, fetch and verify its installer (run by
         // `install_update`, never by the page), and reconnect the agents whose hooks or MCP server are missing.
         ["update", "--check"] | ["update", "--download"] => true,
