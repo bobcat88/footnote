@@ -18,7 +18,7 @@ import { buildReviewInbox, readInbox } from "./reviewInbox.js";
 import { diffKey, pendingKey } from "./skills.js";
 import IndexOffer from "./IndexOffer.jsx";
 import ProjectHealth from "./ProjectHealth.jsx";
-import { PathPill, Tabs, Trash, Verdict, toast, useSpotlight } from "./ui.jsx";
+import { PathPill, Tabs, Trash, Verdict, toast } from "./ui.jsx";
 
 const SKILL_KIND = {
   script: ["new script", "warn"],
@@ -54,7 +54,6 @@ export default function ReviewInbox({ initialTab = "all", status, projects, go, 
   const [diffCache, diffs] = useSkillDiffs();
   const latestRead = useRef(0);
   const titleId = useId();
-  const rootRef = useSpotlight();
 
   useEffect(() => {
     setTab(initialTab);
@@ -263,7 +262,7 @@ export default function ReviewInbox({ initialTab = "all", status, projects, go, 
   const readFailed = readFail.failed.length > 0;
 
   return (
-    <div ref={rootRef} className="body" aria-labelledby={titleId}>
+    <div className="body" aria-labelledby={titleId}>
       <header className="inbox-head">
         <div>
           <h1 id={titleId}>Review Inbox</h1>

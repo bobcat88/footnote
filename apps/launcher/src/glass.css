@@ -13,7 +13,7 @@
    use the same look without full-card backdrop blurs so scrolling and large cards stay power-efficient. */
 .lglass, .surface { background: var(--obj-bg); border: 1px solid var(--obj-border);
   box-shadow: var(--obj-shadow); }
-.lglass { backdrop-filter: blur(12px) saturate(1.25); }
+.lglass:not(.hero) { backdrop-filter: blur(12px) saturate(1.25); }
 .side, .top { background: transparent; backdrop-filter: none; }
 @media (prefers-reduced-transparency: reduce) {
   .lglass, .surface, .card, .feed, .menu, .tip, .lic-pop, .ent-showcase, .rail-kpi, .chart-tip, .usage-hero, .totals-strip, .lean-card {
@@ -582,7 +582,7 @@ button.stat.clear-missing-stat.armed:focus-visible .stat-ic { color: var(--bad);
   font: var(--t-xs) var(--f-mono); color: var(--dim); font-variant-numeric: tabular-nums; }
 .act-foot b { color: var(--text); font-weight: 500; }
 .act-tip { position: absolute; left: 0; top: 0; pointer-events: none;
-  background: color-mix(in srgb, var(--raise) 90%, transparent); backdrop-filter: blur(10px) saturate(1.2);
+  background: color-mix(in srgb, var(--raise) 95%, transparent);
   border: 1px solid var(--line2); border-radius: 12px; padding: 6px 10px;
   font: var(--t-xs) / 1.45 var(--f-mono); color: var(--text); white-space: nowrap;
   opacity: 0; scale: 0.94; translate: var(--tx, 0px) calc(var(--ty, 0px) + 4px); transform-origin: top center;
@@ -674,7 +674,7 @@ button.stat.clear-missing-stat.armed:focus-visible .stat-ic { color: var(--bad);
 /* A commit request on its way to the agent: accent, and the send mark drifts until a turn takes it. */
 .stat.sent { color: var(--acc); border-color: color-mix(in srgb, var(--acc) 55%, transparent); }
 .stat.sent .stat-ic { color: var(--acc-ink); background: var(--acc); }
-.stat.sent .stat-ic svg { animation: sent-drift 1.6s var(--ease) infinite; }
+
 button.stat.sent:hover:not(:disabled) { color: var(--text); }
 button.stat.sent:hover:not(:disabled) .stat-ic { color: var(--acc-ink); }
 @keyframes sent-drift { 0%, 100% { translate: 0 0; } 50% { translate: 1.5px -1.5px; } }
@@ -997,7 +997,7 @@ html.mini-win, html.mini-win body { background: var(--bg); }
   stroke-dasharray: 100; stroke-dashoffset: 0;
   filter: drop-shadow(0 0 6px color-mix(in srgb, var(--tile-c) 65%, transparent));
 }
-.ent-tile.is-cycling .ent-contour-bar { stroke-dashoffset: 100; animation: ent-trace 4s linear forwards; }
+.ent-tile.is-cycling .ent-contour-bar { stroke-dashoffset: 0; }
 .ent-tile.is-paused .ent-contour-bar,
 .ent-showcase:has(.ent-tile:focus-visible) .ent-contour-bar { animation-play-state: paused; }
 @keyframes ent-trace { from { stroke-dashoffset: 100; } to { stroke-dashoffset: 0; } }

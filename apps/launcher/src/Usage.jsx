@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import { ExternalLink, Info, Lock, RefreshCw } from "lucide-react";
 import { footnote, mb, num, openSupport, shortDate } from "./data.js";
 import {
@@ -46,6 +46,8 @@ function smoothPath(pts) {
 
 function DailyChart({ byDay, byDayAgent, agents, metric }) {
   const [hover, setHover] = useState(null);
+  const frame = useRef(0);
+  useEffect(() => () => cancelAnimationFrame(frame.current), []);
   const W = 640, H = 196, padL = 48, padR = 14, padT = 14, padB = 26;
   const cw = W - padL - padR;
   const ch = H - padT - padB;
@@ -101,9 +103,13 @@ function DailyChart({ byDay, byDayAgent, agents, metric }) {
   const fmtTick = (v) => (metric === "cost" ? usd.format(v) : tokens(Math.round(v)));
   const hi = hover != null && hover < dates.length ? hover : null;
   const pick = (e) => {
-    const r = e.currentTarget.getBoundingClientRect();
-    const vx = ((e.clientX - r.left) / r.width) * W;
-    setHover(dates.length === 1 ? 0 : Math.max(0, Math.min(dates.length - 1, Math.round(((vx - padL) / cw) * (dates.length - 1)))));
+    const target = e.currentTarget, clientX = e.clientX;
+    cancelAnimationFrame(frame.current);
+    frame.current = requestAnimationFrame(() => {
+      const r = target.getBoundingClientRect();
+      const vx = ((clientX - r.left) / r.width) * W;
+      setHover(dates.length === 1 ? 0 : Math.max(0, Math.min(dates.length - 1, Math.round(((vx - padL) / cw) * (dates.length - 1)))));
+    });
   };
   const onKey = (e) => {
     if (e.key === "ArrowLeft" || e.key === "ArrowRight") {
@@ -119,7 +125,7 @@ function DailyChart({ byDay, byDayAgent, agents, metric }) {
       <div className="usage-chart-title">{title}</div>
       <div className="usage-chart-plot">
       <svg viewBox={`0 0 ${W} ${H}`} width="100%" role="img" aria-label={`${title}. Hover or use arrow keys to read each day.`} tabIndex={0}
-        onMouseMove={pick} onMouseLeave={() => setHover(null)} onKeyDown={onKey} onBlur={() => setHover(null)}>
+        onMouseMove={pick} onMouseLeave={() => { cancelAnimationFrame(frame.current); setHover(null); }} onKeyDown={onKey} onBlur={() => { cancelAnimationFrame(frame.current); setHover(null); }}>
         <defs>
           {series.map((s) => (
             <linearGradient key={s.id} id={`ug-${s.id}`} x1="0" y1="0" x2="0" y2="1">

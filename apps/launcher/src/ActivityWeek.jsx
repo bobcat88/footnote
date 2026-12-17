@@ -1,6 +1,6 @@
 // Overview "Activity this week" column (#635): a 7-day × 24-hour bubble grid. The grid is one focusable chart
 // (like the Usage chart): hover a cell or use the arrow keys to read it, instead of 168 tiny tab stops.
-import { useId, useLayoutEffect, useRef, useState } from "react";
+import { useId, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { GRID_W, ROW_H, SLOT, buildActivityGrid, hh } from "./activityGrid.js";
 import { num } from "./data.js";
 
@@ -13,7 +13,7 @@ export default function ActivityWeek({ activity }) {
   const colRef = useRef(null);
   const tipRef = useRef(null);
   const tipId = useId();
-  const grid = activity ? buildActivityGrid(activity) : null;
+  const grid = useMemo(() => activity ? buildActivityGrid(activity) : null, [activity]);
 
   useLayoutEffect(() => {
     const col = colRef.current;

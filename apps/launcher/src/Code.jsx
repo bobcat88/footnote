@@ -419,10 +419,21 @@ function Graphs({ graphs, open }) {
 }
 
 // The rim light follows a fine pointer in the card's own coordinates (design-bank "bordure éclairée").
+let spotFrame = 0;
+let spotTarget = null;
+let spotX = 0, spotY = 0;
 const spot = (e) => {
-  const r = e.currentTarget.getBoundingClientRect();
-  e.currentTarget.style.setProperty("--x", `${e.clientX - r.left}px`);
-  e.currentTarget.style.setProperty("--y", `${e.clientY - r.top}px`);
+  spotTarget = e.currentTarget;
+  spotX = e.clientX;
+  spotY = e.clientY;
+  if (spotFrame) return;
+  spotFrame = requestAnimationFrame(() => {
+    spotFrame = 0;
+    if (!spotTarget?.isConnected) return;
+    const r = spotTarget.getBoundingClientRect();
+    spotTarget.style.setProperty("--x", `${spotX - r.left}px`);
+    spotTarget.style.setProperty("--y", `${spotY - r.top}px`);
+  });
 };
 
 function GraphCard({ p, i, open }) {

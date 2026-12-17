@@ -23,7 +23,7 @@ function useEngine(args, every, run = footnote, poll = pollVisible) {
     const stop = poll(
       () => run(...args).then((data) => live && setV({ data }), (error) => live && setV({ error: String(error) })),
       every,
-      { immediate: true },
+      { immediate: true, nativeVisible: true },
     );
     return () => {
       live = false;

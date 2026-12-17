@@ -1,7 +1,10 @@
 import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import CodeMap from "./CodeMap.jsx";
+
+const worker = { terminate: vi.fn() };
+const createLayoutEngine = () => ({ layout: () => new Promise(() => {}), terminateWorker: worker.terminate });
 
 const SAMPLE_MAP = {
   root: "D:/work/atlas",
@@ -27,7 +30,7 @@ describe("CodeMap Constellation whole-graph toggle (#15)", () => {
     const user = userEvent.setup();
     const exec = async (cmd) => (cmd === "code-map" ? SAMPLE_MAP : {});
 
-    const { container } = render(<CodeMap root="D:/work/atlas" project="atlas" exec={exec} />);
+    const { container } = render(<CodeMap root="D:/work/atlas" project="atlas" exec={exec} createLayoutEngine={createLayoutEngine} />);
 
     const toggle = await screen.findByRole("button", { name: /Constellation/i });
     expect(toggle.getAttribute("aria-pressed")).toBe("false");
@@ -35,6 +38,8 @@ describe("CodeMap Constellation whole-graph toggle (#15)", () => {
 
     await user.click(toggle);
     expect(toggle.getAttribute("aria-pressed")).toBe("true");
+    expect(worker.terminate).toHaveBeenCalled();
+    expect(container.querySelector(".stage > svg:not(.cmap-constellation)")).toBeNull();
 
     await waitFor(() => {
       expect(container.querySelector(".cmap-constellation")).not.toBeNull();
@@ -71,7 +76,7 @@ describe("CodeMap Constellation whole-graph toggle (#15)", () => {
 
     try {
       const exec = async (cmd) => (cmd === "code-map" ? SAMPLE_MAP : {});
-      const { container } = render(<CodeMap root="D:/work/atlas" project="atlas" exec={exec} />);
+      const { container } = render(<CodeMap root="D:/work/atlas" project="atlas" exec={exec} createLayoutEngine={createLayoutEngine} />);
 
       const toggle = await screen.findByRole("button", { name: /Constellation/i });
       await user.click(toggle);

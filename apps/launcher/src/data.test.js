@@ -460,3 +460,22 @@ describe("code analysis command helpers (#652)", () => {
     ]);
   });
 });
+
+it("does not run native-window polls while the window is hidden or after cleanup", async () => {
+  let visible = false;
+  let calls = 0;
+  const stop = pollVisible(() => { calls += 1; }, 10, {
+    immediate: true,
+    nativeVisible: true,
+    isWindowVisible: async () => visible,
+  });
+  await new Promise((resolve) => setTimeout(resolve, 25));
+  assert.equal(calls, 0);
+  visible = true;
+  await new Promise((resolve) => setTimeout(resolve, 25));
+  assert.ok(calls > 0);
+  stop();
+  const stoppedCalls = calls;
+  await new Promise((resolve) => setTimeout(resolve, 20));
+  assert.equal(calls, stoppedCalls);
+});
