@@ -35,13 +35,21 @@ pub(super) fn scope_dir(start: &Url) -> &str {
     }
 }
 
+pub(super) fn same_origin(a: &Url, b: &Url) -> bool {
+    a.scheme().eq_ignore_ascii_case(b.scheme())
+        && a.host_str()
+            .zip(b.host_str())
+            .is_some_and(|(ha, hb)| ha.eq_ignore_ascii_case(hb))
+        && a.port_or_known_default() == b.port_or_known_default()
+}
+
 /// Scope of a crawl whose start URL answered from `last`. Within the site the original URL stays the scope (tailwindcss.com/docs
 /// redirects to one page, /docs/installation/using-vite, and the scope must stay /docs). Another host is a move of the site
 /// (vitejs.dev/guide/ to vite.dev/guide/; docs.pydantic.dev/latest/ to pydantic.dev/docs/validation/latest/get-started/): the
 /// scope is the original folder as it sits in the target's path (/docs/validation/latest), or the target's own folder when the
 /// original folder does not appear there.
 pub(super) fn redirect_scope(start: &Url, last: &Url) -> Url {
-    if last.host_str() == start.host_str() {
+    if same_origin(last, start) {
         let trimmed = start.path().trim_end_matches('/');
         if !start.path().ends_with('/')
             && !trimmed.is_empty()
@@ -62,11 +70,13 @@ pub(super) fn redirect_scope(start: &Url, last: &Url) -> Url {
     scope
 }
 
-/// Same host, under the start path, http(s), no fragment, not excluded.
+/// Same scheme, host, and port, under the start path, http(s), no userinfo, not excluded.
 pub(super) fn in_scope(u: &Url, start: &Url, exclude: &Option<regex::Regex>) -> bool {
     let dir = scope_dir(start);
     matches!(u.scheme(), "http" | "https")
-        && u.host_str() == start.host_str()
+        && u.username().is_empty()
+        && u.password().is_none()
+        && same_origin(u, start)
         && (u.path() == dir || u.path().strip_prefix(dir).is_some_and(|tail| tail.starts_with('/'))) // "/3" must not take "/3.11/"
         && !exclude.as_ref().is_some_and(|re| re.is_match(u.as_str()))
 }
@@ -74,6 +84,8 @@ pub(super) fn in_scope(u: &Url, start: &Url, exclude: &Option<regex::Regex>) -> 
 pub(super) fn normalize(mut u: Url) -> Url {
     u.set_fragment(None);
     u.set_query(None);
+    let _ = u.set_username("");
+    let _ = u.set_password(None);
     u
 }
 

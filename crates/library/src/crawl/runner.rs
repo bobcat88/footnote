@@ -119,16 +119,43 @@ struct Prepared {
     initial_page: Option<FetchedPage>,
 }
 
+fn handle_start_error(start: &Url, err: ureq::Error) -> Result<()> {
+    match err {
+        ureq::Error::StatusCode(403) => {
+            bail!("refusing cross-host or disallowed redirect from {start}");
+        }
+        ureq::Error::HostNotFound => {
+            bail!("refusing to crawl host resolving to private or unresolvable address: {start}");
+        }
+        _ => Ok(()),
+    }
+}
+
+fn refresh_loopback_policy(
+    start: &Url,
+    prev_allow_loopback: bool,
+    agent: ureq::Agent,
+) -> (bool, ureq::Agent) {
+    let allow_loopback = is_loopback_host(start);
+    let agent = if allow_loopback == prev_allow_loopback {
+        agent
+    } else {
+        agent_for(allow_loopback)
+    };
+    (allow_loopback, agent)
+}
+
 /// Validate the start URL and host pinning, fetch the start page, read robots.txt and discover the seeds.
 fn prepare(out: &Path, o: &Options) -> Result<Prepared> {
-    let start = normalize(Url::parse(o.start).context("start URL")?);
-    if !matches!(start.scheme(), "http" | "https") {
+    let raw_start = Url::parse(o.start).context("start URL")?;
+    if !matches!(raw_start.scheme(), "http" | "https") {
         bail!("only http and https URLs can be crawled");
     }
-    let allow_loopback = is_loopback_host(&start);
-    if !validate_target(&start, allow_loopback) {
-        bail!("refusing to crawl private, link-local, or loopback address: {start}");
+    let allow_loopback = is_loopback_host(&raw_start);
+    if !validate_target(&raw_start, allow_loopback) {
+        bail!("refusing to crawl private, link-local, or loopback address: {raw_start}");
     }
+    let start = normalize(raw_start);
     let pinned: Option<Vec<String>> = if let Some(hosts) = &o.allowed_hosts {
         Some(hosts.clone())
     } else if o.pin_host {
@@ -163,11 +190,12 @@ fn prepare(out: &Path, o: &Options) -> Result<Prepared> {
             }
             None => start,
         },
-        Err(ureq::Error::StatusCode(403)) => {
-            bail!("refusing cross-host or disallowed redirect from {start}");
+        Err(err) => {
+            handle_start_error(&start, err)?;
+            start
         }
-        Err(_) => start,
     };
+    let (allow_loopback, agent) = refresh_loopback_policy(&start, allow_loopback, agent);
     let robots = match robots(&agent, &start, allow_loopback, pinned.as_deref()) {
         Ok(rules) => rules,
         Err(why) => bail!(
@@ -502,6 +530,8 @@ fn run_pool(
     progress: &mut dyn FnMut(u64, u64),
 ) -> Result<()> {
     const MAX_REORDER_BUFFER: usize = MAX_CONCURRENCY * 8;
+    const REQUEST_MULTIPLIER: usize = 4;
+    let max_requests = state.max_pages.saturating_mul(REQUEST_MULTIPLIER);
     let (task_tx, task_rx) = mpsc::channel::<CrawlTask>();
     let task_rx = Mutex::new(task_rx);
     thread::scope(|scope| {
@@ -509,6 +539,7 @@ fn run_pool(
         let task_tx = task_tx;
         let res_rx = spawn_workers(scope, pool, &task_rx);
         let mut in_flight = 0usize;
+        let mut requests = 0usize;
         let mut next_seq = 0u64;
         let mut next_commit_seq = 0u64;
         let mut ready: BTreeMap<u64, WorkerResult> = BTreeMap::new();
@@ -523,11 +554,15 @@ fn run_pool(
             while pacer.draining_wait.is_none()
                 && in_flight < pacer.level
                 && state.pages + ready_usable < state.max_pages
+                && requests < max_requests
                 && ready.len() < MAX_REORDER_BUFFER
             {
                 let Some((url, prefetched)) = state.next_task(allowed) else {
                     break;
                 };
+                if prefetched.is_none() {
+                    requests += 1;
+                }
                 let seq = next_seq;
                 next_seq += 1;
                 if task_tx
@@ -578,6 +613,9 @@ fn run_pool(
                 break;
             }
             if in_flight == 0 {
+                if requests >= max_requests {
+                    break;
+                }
                 pacer.pause_when_idle(state.has_queued());
             }
         }
@@ -767,5 +805,31 @@ mod tests {
             assert_eq!(state.queue.front(), Some(&u));
             assert!(!state.flags.is_taken(u.as_str()));
         });
+    }
+
+    #[test]
+    fn loopback_policy_does_not_persist_after_external_redirect() {
+        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = l.local_addr().unwrap().port();
+        let external = url("https://example.com/docs/");
+        let (allow_loopback, agent) = refresh_loopback_policy(&external, true, agent_for(true));
+        assert!(!allow_loopback);
+        let err = agent
+            .get(&format!("http://127.0.0.1:{port}/"))
+            .call()
+            .unwrap_err();
+        assert!(matches!(err, ureq::Error::HostNotFound), "got {err:?}");
+    }
+
+    #[test]
+    fn start_host_not_found_is_preserved_as_ssrf_error() {
+        let start = url("https://private-dns.example/docs/");
+        let err = handle_start_error(&start, ureq::Error::HostNotFound)
+            .unwrap_err()
+            .to_string();
+        assert!(
+            err.contains("private") || err.contains("unresolvable"),
+            "unexpected error: {err}"
+        );
     }
 }

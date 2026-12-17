@@ -151,7 +151,10 @@ pub(crate) fn loopback_name(host: &str) -> bool {
 /// Reject non-http(s) URLs and any private, loopback, link-local, or cloud-metadata address unless the crawl itself
 /// started explicitly on loopback (e.g. local test servers).
 pub(crate) fn validate_target(url: &Url, allow_loopback: bool) -> bool {
-    if !matches!(url.scheme(), "http" | "https") {
+    if !matches!(url.scheme(), "http" | "https")
+        || !url.username().is_empty()
+        || url.password().is_some()
+    {
         return false;
     }
     let Some(host) = url.host_str() else {
@@ -174,13 +177,14 @@ pub fn is_safe_url(url: &Url, allow_loopback: bool) -> bool {
     validate_target(url, allow_loopback)
 }
 
-/// Canonical host (and explicit port when present) token for pinning redirects to a target URL.
+/// Canonical `scheme://host:port` token (using known default port when omitted) for pinning redirects.
 pub fn pinned_host_for(url: &Url) -> Option<String> {
     let host = url.host_str()?.to_ascii_lowercase();
-    Some(match url.port() {
-        Some(p) => format!("{host}:{p}"),
-        None => host,
-    })
+    let port = url.port_or_known_default()?;
+    Some(format!(
+        "{}://{host}:{port}",
+        url.scheme().to_ascii_lowercase()
+    ))
 }
 
 pub(crate) fn host_matches(url: &Url, allowed: &str) -> bool {
@@ -191,6 +195,14 @@ pub(crate) fn host_matches(url: &Url, allowed: &str) -> bool {
     if allow.is_empty() {
         return false;
     }
+    let allow = if let Some((scheme, rest)) = allow.split_once("://") {
+        if !url.scheme().eq_ignore_ascii_case(scheme) {
+            return false;
+        }
+        rest
+    } else {
+        allow.as_str()
+    };
     if let Some(rest) = allow.strip_prefix('[') {
         if let Some((ip, tail)) = rest.split_once(']') {
             let bracketed = format!("[{ip}]");

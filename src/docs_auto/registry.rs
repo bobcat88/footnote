@@ -102,14 +102,22 @@ pub(super) fn get_json(
     } else {
         agent
     };
-    let (mut res, _) =
-        footnote_library::http::get_validated(active_agent, url, allow_loopback, pinned.as_deref())
-            .map_err(|e| match e {
-                ureq::Error::StatusCode(403) => {
-                    format!("refused cross-host or unsafe redirect for {url}")
-                }
-                other => format!("request to {url} failed: {other}"),
-            })?;
+    let (mut res, _) = if allow_loopback && base.scheme() == "http" {
+        footnote_library::http::get_validated(active_agent, url, true, pinned.as_deref())
+    } else {
+        footnote_library::http::get_validated_https(
+            active_agent,
+            url,
+            allow_loopback,
+            pinned.as_deref(),
+        )
+    }
+    .map_err(|e| match e {
+        ureq::Error::StatusCode(403) => {
+            format!("refused cross-host or unsafe redirect for {url}")
+        }
+        other => format!("request to {url} failed: {other}"),
+    })?;
     let code = res.status().as_u16();
     if code == 404 {
         return Ok(None);

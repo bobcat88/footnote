@@ -742,6 +742,18 @@ mod tests {
     }
 
     #[test]
+    fn get_json_rejects_plain_http_when_not_loopback() {
+        let agent = registry::http_agent(false);
+        let base = Url::parse("http://crates.io").unwrap();
+        let url = Url::parse("http://crates.io/api/v1/crates/serde").unwrap();
+        let err = get_json(&agent, &url, &base, false).unwrap_err();
+        assert!(
+            err.contains("cross-host") || err.contains("unsafe"),
+            "unexpected error: {err}"
+        );
+    }
+
+    #[test]
     fn resolve_library_docs_refuses_ssrf_private_and_metadata_urls() {
         assert!(
             validate_resolved_docs_url("http://169.254.169.254/latest/meta-data/".into(), true)
