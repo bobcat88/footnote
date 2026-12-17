@@ -750,7 +750,10 @@ fn stream_workers(
             gate.cancel();
         }
         drop(rx);
-        let panicked = handles.into_iter().any(|h| h.join().is_err());
+        let mut panicked = false;
+        for handle in handles {
+            panicked |= handle.join().is_err();
+        }
         if panicked {
             bail!("library worker thread panicked");
         }

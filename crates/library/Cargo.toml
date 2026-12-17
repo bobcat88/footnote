@@ -31,6 +31,7 @@ flate2 = { version = "1", default-features = false, features = ["rust_backend"] 
 zip.workspace = true
 quick-xml.workspace = true
 calamine.workspace = true
+cfb.workspace = true
 pdfium-render.workspace = true
 
 [lints]

@@ -430,14 +430,25 @@ fn inspect_page_objects(
     page: &PdfPage<'_>,
     page_area: f64,
     trimmed_chars: usize,
-) -> PageObjectStats {
+) -> Result<PageObjectStats> {
     let mut stats = PageObjectStats::default();
-    for obj in page.objects().iter() {
-        if visit_object(&obj, 1.0, page_area, 0, trimmed_chars, &mut stats) {
-            break;
+    let objects = page.objects();
+    visit_objects(objects.as_range().map(|idx| objects.get(idx)), |obj| {
+        visit_object(obj, 1.0, page_area, 0, trimmed_chars, &mut stats)
+    })?;
+    Ok(stats)
+}
+
+fn visit_objects<T>(
+    objects: impl Iterator<Item = std::result::Result<T, PdfiumError>>,
+    mut visit: impl FnMut(&T) -> Result<bool>,
+) -> Result<bool> {
+    for obj in objects {
+        if visit(&obj.context("loading PDF page object")?)? {
+            return Ok(true);
         }
     }
-    stats
+    Ok(false)
 }
 
 /// Returns `true` when the scan can stop because the page needs OCR.
@@ -448,26 +459,27 @@ fn visit_object(
     depth: usize,
     trimmed_chars: usize,
     stats: &mut PageObjectStats,
-) -> bool {
+) -> Result<bool> {
     match obj {
         PdfPageObject::Image(img) => {
             stats.has_images = true;
             stats.has_non_text_objects = true;
-            if page_area > 0.0
-                && let Ok(bounds) = img.bounds()
-            {
-                let w = f64::from(bounds.width().value).abs();
-                let h = f64::from(bounds.height().value).abs();
-                let ratio = (w * h * area_scale) / page_area;
-                if ratio > stats.max_image_area_ratio {
-                    stats.max_image_area_ratio = ratio;
-                }
+            if stats.needs_ocr(trimmed_chars) {
+                return Ok(true);
             }
-            stats.needs_ocr(trimmed_chars)
+            let bounds = img.bounds().context("reading PDF image bounds")?;
+            let w = f64::from(bounds.width().value).abs();
+            let h = f64::from(bounds.height().value).abs();
+            let ratio = (w * h * area_scale) / page_area;
+            if !ratio.is_finite() {
+                bail!("invalid PDF image area");
+            }
+            stats.max_image_area_ratio = stats.max_image_area_ratio.max(ratio);
+            Ok(stats.needs_ocr(trimmed_chars))
         }
         PdfPageObject::XObjectForm(form) => {
             if depth >= MAX_FORM_DEPTH {
-                return false;
+                return Ok(false);
             }
             let child_scale = form
                 .matrix()
@@ -483,9 +495,9 @@ fn visit_object(
                     }
                 })
                 .unwrap_or(area_scale);
-            form.iter().any(|child| {
+            visit_objects(form.as_range().map(|idx| form.get(idx)), |child| {
                 visit_object(
-                    &child,
+                    child,
                     child_scale,
                     page_area,
                     depth + 1,
@@ -494,10 +506,10 @@ fn visit_object(
                 )
             })
         }
-        PdfPageObject::Text(_) => false,
+        PdfPageObject::Text(_) => Ok(false),
         _ => {
             stats.has_non_text_objects = true;
-            stats.needs_ocr(trimmed_chars)
+            Ok(stats.needs_ocr(trimmed_chars))
         }
     }
 }
@@ -543,6 +555,20 @@ fn extract_page_text(page: &PdfPage<'_>, remaining_chars: usize) -> Result<Strin
     Ok(normalize_newlines(&raw))
 }
 
+fn checked_page_area(width: f32, height: f32) -> Result<f64> {
+    let area = (f64::from(width) * f64::from(height)).abs();
+    if !area.is_finite() || area == 0.0 {
+        bail!("invalid PDF page area");
+    }
+    Ok(area)
+}
+
+fn load_pdf_page<'a>(pages: &PdfPages<'a>, idx: PdfPageIndex) -> Result<PdfPage<'a>> {
+    pages
+        .get(idx)
+        .with_context(|| format!("loading PDF page {}", idx.saturating_add(1)))
+}
+
 /// Attempt to extract a digital PDF in-process via dynamically loaded PDFium.
 ///
 /// - Returns `Ok(PdfOutcome::Unavailable)` when no dynamic PDFium library is installed.
@@ -572,21 +598,24 @@ fn extract_with_pdfium(pdfium: &Pdfium, bytes: &[u8]) -> Result<PdfOutcome> {
             other => anyhow::anyhow!("PDFium failed to open PDF: {other}"),
         })?;
 
-    let page_count = usize::try_from(doc.pages().len())
+    let pdf_pages = doc.pages();
+    let page_count = pdf_pages.len();
+    let page_capacity = usize::try_from(page_count)
         .map_err(|_| anyhow::anyhow!("PDF reported negative page count"))?;
-    if page_count > MAX_PAGES {
+    if page_capacity > MAX_PAGES {
         bail!("PDF page limit exceeded ({page_count} > {MAX_PAGES})");
     }
 
-    let mut pages = Vec::with_capacity(page_count);
+    let mut pages = Vec::with_capacity(page_capacity);
     let mut total_chars: usize = 0;
     let mut total_bytes: usize = 0;
 
-    for (idx, page) in doc.pages().iter().enumerate() {
+    for idx in 0..page_count {
+        let page = load_pdf_page(pdf_pages, idx)?;
         let text = extract_page_text(&page, MAX_CHARS.saturating_sub(total_chars))?;
-        let page_area = (f64::from(page.width().value) * f64::from(page.height().value)).abs();
+        let page_area = checked_page_area(page.width().value, page.height().value)?;
         let trimmed_chars = text.trim().chars().count();
-        let stats = inspect_page_objects(&page, page_area, trimmed_chars);
+        let stats = inspect_page_objects(&page, page_area, trimmed_chars)?;
         if stats.needs_ocr(trimmed_chars) {
             return Ok(PdfOutcome::NeedsOcr);
         }
@@ -598,7 +627,7 @@ fn extract_with_pdfium(pdfium: &Pdfium, bytes: &[u8]) -> Result<PdfOutcome> {
         }
 
         pages.push(Page {
-            page: i64::try_from(idx + 1).context("page index overflow")?,
+            page: i64::from(idx).saturating_add(1),
             text,
         });
     }
@@ -832,6 +861,46 @@ mod tests {
         assert!(!stats.needs_ocr(OCR_MIN_TEXT_CHARS));
         stats.max_image_area_ratio = OCR_IMAGE_AREA_RATIO;
         assert!(stats.needs_ocr(OCR_MIN_TEXT_CHARS));
+    }
+
+    #[test]
+    fn pdf_object_load_error_stops_inspection_with_an_error() {
+        let objects = [
+            Ok(1),
+            Err(PdfiumError::PdfiumLibraryInternalError(
+                PdfiumInternalError::PageError,
+            )),
+            Ok(2),
+        ];
+        let mut visited = Vec::new();
+        let err = visit_objects(objects.into_iter(), |object| {
+            visited.push(*object);
+            Ok(false)
+        })
+        .unwrap_err();
+        assert_eq!(visited, [1]);
+        assert!(
+            err.to_string().contains("loading PDF page object"),
+            "{err:#}"
+        );
+    }
+
+    #[test]
+    fn pdf_page_lookup_error_is_reported() {
+        let Some(pdfium) = pdfium() else { return };
+        let bytes = multi_page_pdf(2);
+        let doc = pdfium.load_pdf_from_byte_slice(&bytes, None).unwrap();
+        load_pdf_page(doc.pages(), 1).unwrap();
+        let err = load_pdf_page(doc.pages(), 2).err().unwrap();
+        assert!(err.to_string().contains("loading PDF page 3"), "{err:#}");
+    }
+
+    #[test]
+    fn invalid_pdf_page_area_cannot_skip_ocr_checks_and_be_indexed() {
+        assert!(checked_page_area(f32::NAN, 72.0).is_err());
+        assert!(checked_page_area(f32::INFINITY, 72.0).is_err());
+        assert!(checked_page_area(0.0, 72.0).is_err());
+        assert_eq!(checked_page_area(72.0, 144.0).unwrap(), 10_368.0);
     }
 
     fn clean_tempdir() -> (tempfile::TempDir, PathBuf) {

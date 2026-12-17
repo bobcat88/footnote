@@ -31,11 +31,11 @@
     "apps/launcher/src/Skills.test.jsx": 1
   },
   "parser-arithmetic": {
-    "crates/library/src/office.rs": 55,
-    "crates/library/src/pdf.rs": 12
+    "crates/library/src/office.rs": 25,
+    "crates/library/src/pdf.rs": 11
   },
   "parser-indexing": {
-    "crates/library/src/office.rs": 64
+    "crates/library/src/office.rs": 32
   },
   "py-blind-except": {
     "bench/engines.py": 2,

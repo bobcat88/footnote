@@ -90,22 +90,30 @@ fn decode_text(bytes: &[u8]) -> String {
 /// pages; `.md` is cleaned for search. The extractor stays [`crate::UTF8_EXTRACTOR`] so stored rows stay current.
 #[must_use]
 pub fn extract_text(bytes: &[u8], ext: &str) -> Extraction {
-    let text = decode_text(bytes);
-    let mut pages = vec![Page { page: 0, text }];
-    if Extraction::validate_pages(&pages, "").is_err() {
-        return Extraction {
-            status: "failed".into(),
-            extractor: crate::UTF8_EXTRACTOR.into(),
-            pages: vec![],
-        };
-    }
-    if ext.eq_ignore_ascii_case("md") {
-        pages[0].text = crate::clean::search_markdown(&pages[0].text);
+    let mut page = Page {
+        page: 0,
+        text: decode_text(bytes),
+    };
+    let within_limits =
+        |page: &Page| Extraction::validate_pages(std::slice::from_ref(page), "").is_ok();
+    if within_limits(&page) {
+        let clean_markdown = ext.eq_ignore_ascii_case("md");
+        if clean_markdown {
+            page.text = crate::clean::search_markdown(&page.text);
+        }
+        // Markdown cleanup adds a newline to an unterminated final line.
+        if !clean_markdown || within_limits(&page) {
+            return Extraction {
+                status: status_of(std::slice::from_ref(&page)).into(),
+                extractor: crate::UTF8_EXTRACTOR.into(),
+                pages: vec![page],
+            };
+        }
     }
     Extraction {
-        status: status_of(&pages).into(),
+        status: "failed".into(),
         extractor: crate::UTF8_EXTRACTOR.into(),
-        pages,
+        pages: vec![],
     }
 }
 
@@ -228,29 +236,27 @@ impl WarmWorker {
         })
     }
 
-    fn extract_path(&mut self, source: &Path) -> Result<Extraction> {
-        self.extract_path_with_timeout(source, EXTRACT_TIMEOUT)
-    }
-
-    fn extract_path_with_timeout(
-        &mut self,
-        source: &Path,
-        timeout: Duration,
-    ) -> Result<Extraction> {
+    fn extract_path(&mut self, source: &Path, timeout: Duration) -> Result<Extraction> {
         let path_str = source.to_str().context("non-UTF-8 snapshot path")?;
         let encoded_path = serde_json::to_string(path_str)?;
         self.request_tx
             .send(encoded_path)
-            .context("sending path to warm OCR worker")?;
+            .context("sending path to warm OCR worker")
+            .context(TransientExtraction)?;
 
         let line = match self.stdout_rx.recv_timeout(timeout) {
             Ok(Ok(line)) => line,
-            Ok(Err(e)) => return Err(e).context("reading from warm OCR worker"),
+            Ok(Err(e)) if e.kind() == std::io::ErrorKind::InvalidData => {
+                return Err(e).context("invalid warm OCR worker output");
+            }
+            Ok(Err(e)) => return Err(e).context(TransientExtraction),
             Err(mpsc::RecvTimeoutError::Timeout) => bail!("extractor timed out"),
-            Err(mpsc::RecvTimeoutError::Disconnected) => bail!("warm OCR worker exited"),
+            Err(e @ mpsc::RecvTimeoutError::Disconnected) => {
+                return Err(e).context(TransientExtraction);
+            }
         };
         self.docs_processed += 1;
-        let result: Extraction = serde_json::from_str(&line)?;
+        let result: Extraction = serde_json::from_str(&line).context(TransientExtraction)?;
         finalize_extraction(result)
     }
 }
@@ -372,12 +378,12 @@ fn extract_one_shot(python: &Path, dir: &Path, source: &Path) -> Result<Extracti
     let mut cmd = Command::new(python);
     cmd.args(["-I", "-c", HELPER])
         .arg(source)
-        .stdout(fs::File::create(&output)?)
+        .stdout(fs::File::create(&output).context(TransientExtraction)?)
         .stderr(Stdio::null())
         .stdin(Stdio::null());
     // Untrusted documents are parsed here: never hand the agent's credentials on.
     footnote_core::helper_env(&mut cmd);
-    let mut child = cmd.spawn()?;
+    let mut child = cmd.spawn().context(TransientExtraction)?;
     let Some(status) = child.wait_timeout(EXTRACT_TIMEOUT)? else {
         child.kill()?;
         child.wait()?;
@@ -390,33 +396,30 @@ fn extract_one_shot(python: &Path, dir: &Path, source: &Path) -> Result<Extracti
     finalize_extraction(result)
 }
 
-fn try_extract_warm(python: &Path, source: &Path) -> Option<Result<Extraction>> {
+fn try_extract_warm(python: &Path, source: &Path, timeout: Duration) -> Option<Result<Extraction>> {
     WARM_WORKER.with(|cell| {
         let mut slot = cell.borrow_mut();
         let worker_opt = slot.as_mut()?;
         if worker_opt.is_none() {
             match WarmWorker::spawn(python) {
                 Ok(w) => *worker_opt = Some(w),
-                Err(e) => return Some(Err(e)),
+                Err(_) => return None, // Try the one-shot helper if the warm worker could not start.
             }
         }
         let worker = worker_opt.as_mut()?;
-        let res = worker.extract_path(source);
-        if res.as_ref().is_err()
-            || res
-                .as_ref()
-                .is_ok_and(|extraction| extraction.status == "failed")
-            || worker.docs_processed >= WARM_MAX_DOCS
-        {
+        let res = worker.extract_path(source, timeout);
+        if res.is_err() || worker.docs_processed >= WARM_MAX_DOCS {
             // Drop kills and waits on the child so the next document respawns a clean worker.
             *worker_opt = None;
         }
-        Some(res)
+        match res {
+            Err(ref err) if is_transient(err) => None,
+            res => Some(res),
+        }
     })
 }
 
-/// Marks an extraction error as environmental (helper missing, spawn failure, timeout, crash),
-/// not a verdict on the file's content. Test with [`is_transient`].
+/// Marks an unavailable extractor or a broken helper connection. Test with [`is_transient`].
 #[derive(Debug)]
 pub(crate) struct TransientExtraction;
 
@@ -548,21 +551,26 @@ pub fn extract(bytes: &[u8], ext: &str) -> Result<Extraction> {
         }
         Kind::Helper => {}
     }
-    extract_with_helper(bytes, ext).map_err(|e| e.context(TransientExtraction))
+    extract_with_helper(bytes, ext)
 }
 
 fn extract_with_helper(bytes: &[u8], ext: &str) -> Result<Extraction> {
-    let scratch = footnote_core::scratch_dir()?;
-    let dir = tempfile::tempdir_in(scratch)?;
+    let scratch = footnote_core::scratch_dir().context(TransientExtraction)?;
+    let dir = tempfile::tempdir_in(scratch).context(TransientExtraction)?;
     let source = dir.path().join(format!("snapshot.{ext}"));
-    fs::write(&source, bytes)?;
-    let python = python_interpreter()?;
-    if let Some(Ok(extraction)) = try_extract_warm(&python, &source)
-        && extraction.status != "failed"
-    {
-        return Ok(extraction);
-    }
-    extract_one_shot(&python, dir.path(), &source)
+    fs::write(&source, bytes).context(TransientExtraction)?;
+    let python = python_interpreter().context(TransientExtraction)?;
+    extract_with_python(&python, dir.path(), &source, EXTRACT_TIMEOUT)
+}
+
+fn extract_with_python(
+    python: &Path,
+    dir: &Path,
+    source: &Path,
+    timeout: Duration,
+) -> Result<Extraction> {
+    try_extract_warm(python, source, timeout)
+        .unwrap_or_else(|| extract_one_shot(python, dir, source))
 }
 
 #[cfg(test)]
@@ -604,9 +612,13 @@ def extract(path):
             'pages': [{'page': 1, 'text': Path(path).read_text() + ':' + str(loads)}]}
 "#;
         let mut worker = WarmWorker::spawn_with_helper(&python, helper).unwrap();
-        let extraction = worker.extract_path(fixture.path()).unwrap();
+        let extraction = worker
+            .extract_path(fixture.path(), EXTRACT_TIMEOUT)
+            .unwrap();
         assert_eq!(extraction.pages[0].text, "first fixture:1");
-        let next = worker.extract_path(next_fixture.path()).unwrap();
+        let next = worker
+            .extract_path(next_fixture.path(), EXTRACT_TIMEOUT)
+            .unwrap();
         assert_eq!(next.pages[0].text, "second fixture:1");
         assert!(extraction.extractor.contains("fixture-ocr-v1"));
     }
@@ -620,11 +632,75 @@ def extract(path):
             return;
         }
         let helper = "import time\ndef extract(path):\n    time.sleep(60)\n";
-        let mut worker = WarmWorker::spawn_with_helper(&python, helper).unwrap();
-        let err = worker
-            .extract_path_with_timeout(Path::new("fixture.png"), Duration::from_millis(100))
-            .unwrap_err();
+        let err = run_warm_fixture(&python, helper, Duration::from_millis(100)).unwrap_err();
         assert!(err.to_string().contains("timed out"), "{err:#}");
+        assert!(!is_transient(&err));
+    }
+
+    fn run_warm_fixture(python: &Path, helper: &str, timeout: Duration) -> Result<Extraction> {
+        let dir = tempfile::tempdir().unwrap();
+        let _scope = WarmOcrScope::enter();
+        let worker = WarmWorker::spawn_with_helper(python, helper).unwrap();
+        WARM_WORKER.with(|slot| *slot.borrow_mut() = Some(Some(worker)));
+        // A one-shot retry would create output.json before trying to start Python.
+        let result = extract_with_python(python, dir.path(), Path::new("fixture.png"), timeout);
+        assert!(!dir.path().join("output.json").exists());
+        result
+    }
+
+    #[test]
+    fn warm_helper_clean_failure_is_returned_without_retry() {
+        let Ok(python) = python_interpreter() else {
+            return;
+        };
+        if !python.is_file() {
+            return;
+        }
+        let helper = "def extract(path):\n    return {'status': 'failed', 'extractor': 'fixture', 'pages': []}\n";
+        let extraction = run_warm_fixture(&python, helper, EXTRACT_TIMEOUT).unwrap();
+        assert_eq!(extraction.status, "failed");
+    }
+
+    #[test]
+    fn warm_helper_cap_rejection_is_terminal() {
+        let Ok(python) = python_interpreter() else {
+            return;
+        };
+        if !python.is_file() {
+            return;
+        }
+        let helper = format!(
+            "def extract(path):\n    return {{'status': 'empty', 'extractor': 'fixture', 'pages': [{{'page': 1, 'text': ''}}] * {}}}\n",
+            MAX_PAGES + 1
+        );
+        let err = run_warm_fixture(&python, &helper, EXTRACT_TIMEOUT).unwrap_err();
+        assert!(
+            err.to_string().contains("response exceeded limits"),
+            "{err:#}"
+        );
+        assert!(!is_transient(&err));
+    }
+
+    #[test]
+    fn one_shot_spawn_failure_is_transient() {
+        let dir = tempfile::tempdir().unwrap();
+        let err = extract_one_shot(
+            &dir.path().join("missing-python"),
+            dir.path(),
+            Path::new("fixture.png"),
+        )
+        .unwrap_err();
+        assert!(is_transient(&err));
+    }
+
+    #[test]
+    fn markdown_limit_counts_the_newline_added_by_cleanup() {
+        let text = vec![b'x'; MAX_CHARS];
+        assert_eq!(extract_text(&text, "md").status, "failed");
+        assert_eq!(extract_text(&text, "txt").status, "indexed");
+        let md = extract_text(&text[..MAX_CHARS - 1], "md");
+        assert_eq!(md.pages[0].text.chars().count(), MAX_CHARS);
+        assert!(md.pages[0].text.ends_with('\n'));
     }
 
     /// Re-invoked as a child by the isolation tests below; inert in a normal run.
