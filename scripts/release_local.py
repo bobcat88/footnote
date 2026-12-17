@@ -531,9 +531,15 @@ def _collect_release_files(out_dir: Path) -> list[Path]:
 def _plugin_manifest_specs(out_dir: Path) -> list[str]:
     """Build `--plugin id:platform:path` args for plugins present in `out_dir`."""
     specs: list[str] = []
-    vulkan = out_dir / "ggml-vulkan.dll"
-    if vulkan.is_file():
-        specs.extend(["--plugin", f"gpu-vulkan:windows-x64:{vulkan}"])
+    for plugin_id, filename in (
+        ("gpu-vulkan", "ggml-vulkan.dll"),
+        ("pdfium", "pdfium.dll"),
+        ("onnxruntime", "onnxruntime.dll"),
+        ("lang-cpp", "footnote-lang-cpp-x86_64-pc-windows-msvc.dll"),
+    ):
+        p = out_dir / filename
+        if p.is_file():
+            specs.extend(["--plugin", f"{plugin_id}:windows-x64:{p}"])
     gguf_files: list[Path] = []
     for name in ("footnote_gguf.dll", "llama.dll", "ggml.dll", "ggml-base.dll"):
         p = out_dir / name

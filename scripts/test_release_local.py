@@ -278,7 +278,10 @@ class TestReleaseLocal(unittest.TestCase):
             (out_dir / "pdfium.dll").write_bytes(b"pdf")
 
             def fake_runner(cmd, **kwargs):
-                if "--verify" not in cmd:
+                if len(cmd) > 1 and "plugins_manifest.py" in str(cmd[1]):
+                    out_idx = cmd.index("--out") + 1
+                    Path(cmd[out_idx]).write_text('{"format":1,"version":"0.22.0","plugins":[]}\n', encoding="utf-8")
+                elif "--verify" not in cmd:
                     for idx, arg in enumerate(cmd):
                         if arg == "--file" and idx + 1 < len(cmd):
                             p = Path(cmd[idx + 1])
@@ -292,6 +295,8 @@ class TestReleaseLocal(unittest.TestCase):
             self.assertIn("pdfium.dll", names)
             self.assertIn("pdfium.dll.sha256", names)
             self.assertIn("pdfium.dll.sig", names)
+            self.assertIn("plugins-manifest.json", names)
+            self.assertIn("plugins-manifest.json.sig", names)
             self.assertIn("sha256.sum", names)
 
     def test_package_and_sign_generates_plugins_manifest(self) -> None:
@@ -300,14 +305,24 @@ class TestReleaseLocal(unittest.TestCase):
             out_dir.mkdir()
             key_file = Path(tmp) / "key.hex"
             key_file.write_text("00" * 32, encoding="ascii")
-            for name in ("ggml-vulkan.dll", "footnote_gguf.dll", "llama.dll", "ggml.dll", "ggml-base.dll", "ggml-cpu-x64.dll"):
+            for name in (
+                "ggml-vulkan.dll",
+                "pdfium.dll",
+                "onnxruntime.dll",
+                "footnote-lang-cpp-x86_64-pc-windows-msvc.dll",
+                "footnote_gguf.dll",
+                "llama.dll",
+                "ggml.dll",
+                "ggml-base.dll",
+                "ggml-cpu-x64.dll",
+            ):
                 (out_dir / name).write_bytes(name.encode("ascii"))
 
             seen_cmds: list[list[str]] = []
 
             def fake_runner(cmd, **kwargs):
                 seen_cmds.append(list(cmd))
-                if "plugins_manifest.py" in str(cmd[1]):
+                if len(cmd) > 1 and "plugins_manifest.py" in str(cmd[1]):
                     out_idx = cmd.index("--out") + 1
                     Path(cmd[out_idx]).write_text('{"format":1,"version":"0.22.0","plugins":[]}\n', encoding="utf-8")
                 elif "--verify" not in cmd:
@@ -323,7 +338,17 @@ class TestReleaseLocal(unittest.TestCase):
             names = {p.name for p in assets}
             self.assertIn("plugins-manifest.json", names)
             self.assertIn("plugins-manifest.json.sig", names)
-            self.assertTrue(any("plugins_manifest.py" in str(c[1]) for c in seen_cmds))
+            manifest_cmds = [c for c in seen_cmds if len(c) > 1 and "plugins_manifest.py" in str(c[1])]
+            self.assertEqual(len(manifest_cmds), 1)
+            plugin_args = [manifest_cmds[0][i + 1] for i, a in enumerate(manifest_cmds[0]) if a == "--plugin"]
+            for prefix in (
+                "gpu-vulkan:windows-x64:",
+                "pdfium:windows-x64:",
+                "onnxruntime:windows-x64:",
+                "lang-cpp:windows-x64:",
+                "gguf-runtime:windows-x64:",
+            ):
+                self.assertTrue(any(p.startswith(prefix) for p in plugin_args), f"missing {prefix} in {plugin_args}")
 
 
 if __name__ == "__main__":
