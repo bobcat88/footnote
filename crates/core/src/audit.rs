@@ -19,6 +19,8 @@ use std::{
 /// Previous-hash value for the first entry in a log.
 pub const GENESIS: &str = "0000000000000000000000000000000000000000000000000000000000000000";
 
+const MAX_LINE_BYTES: usize = 4 * 1024 * 1024;
+
 pub use crate::now_ms;
 
 /// A per-server-run label, not a secret: it groups entries from one session.
@@ -219,8 +221,18 @@ pub struct Audit {
     fail_after: Option<usize>,
 }
 
+#[cfg(unix)]
+type FileId = (u64, u64);
 #[cfg(windows)]
-fn file_id(file: &File) -> Option<(u32, u32, u32)> {
+type FileId = (u32, u32, u32);
+
+#[cfg(unix)]
+fn file_id(file: &File) -> Option<FileId> {
+    file.metadata().ok().map(|m| (m.dev(), m.ino()))
+}
+
+#[cfg(windows)]
+fn file_id(file: &File) -> Option<FileId> {
     use std::os::windows::io::AsRawHandle;
     use windows_sys::Win32::Storage::FileSystem::{
         BY_HANDLE_FILE_INFORMATION, GetFileInformationByHandle,
@@ -235,6 +247,78 @@ fn file_id(file: &File) -> Option<(u32, u32, u32)> {
         info.nFileIndexHigh,
         info.nFileIndexLow,
     ))
+}
+
+fn open_audit_file(path: &Path) -> Result<File> {
+    let mut opts = OpenOptions::new();
+    opts.read(true).write(true).create(true).truncate(false);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
+    }
+    let file = opts
+        .open(path)
+        .with_context(|| format!("open audit log {}", path.display()))?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let meta = file
+            .metadata()
+            .with_context(|| format!("stat audit log {}", path.display()))?;
+        if meta.permissions().mode() & 0o077 != 0 {
+            crate::state::make_file_private(path)?;
+        }
+    }
+    #[cfg(windows)]
+    {
+        if crate::state::dir_needs_acl_restriction(path)? {
+            crate::state::make_file_private(path)?;
+        }
+    }
+    Ok(file)
+}
+
+#[cfg(any(unix, windows))]
+fn path_matches_open_file(path: &Path, known_id: Option<FileId>) -> Result<bool> {
+    let meta = match std::fs::symlink_metadata(path) {
+        Ok(m) => m,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+        Err(e) => return Err(e.into()),
+    };
+    if crate::is_link_meta(&meta) {
+        bail!(
+            "symlinks/reparse points are not allowed: {}",
+            path.display()
+        );
+    }
+    #[cfg(unix)]
+    {
+        Ok(known_id == Some((meta.dev(), meta.ino())))
+    }
+    #[cfg(windows)]
+    {
+        Ok(match OpenOptions::new().read(true).open(path) {
+            Ok(probe) => known_id.is_some() && file_id(&probe) == known_id,
+            Err(_) => false,
+        })
+    }
+}
+
+#[cfg(not(any(unix, windows)))]
+fn path_matches_open_file(path: &Path, _known_id: Option<()>) -> Result<bool> {
+    let meta = match std::fs::symlink_metadata(path) {
+        Ok(m) => m,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+        Err(e) => return Err(e.into()),
+    };
+    if crate::is_link_meta(&meta) {
+        bail!(
+            "symlinks/reparse points are not allowed: {}",
+            path.display()
+        );
+    }
+    Ok(true)
 }
 
 struct AuditHead {
@@ -288,21 +372,13 @@ impl Audit {
             crate::state::ensure_private_dir(parent)
                 .with_context(|| format!("create audit directory {}", parent.display()))?;
         }
-        let file = OpenOptions::new()
-            .read(true)
-            .write(true)
-            .create(true)
-            .truncate(false)
-            .open(path)
-            .with_context(|| format!("open audit log {}", path.display()))?;
+        let file = open_audit_file(path)?;
         let meta = file
             .metadata()
             .with_context(|| format!("stat audit log {}", path.display()))?;
         let file_len = meta.len();
         let known_len = (file_len == verified_len).then_some(file_len);
-        #[cfg(unix)]
-        let known_id = Some((meta.dev(), meta.ino()));
-        #[cfg(windows)]
+        #[cfg(any(unix, windows))]
         let known_id = file_id(&file);
         Ok(Self {
             path: path.to_path_buf(),
@@ -331,24 +407,18 @@ impl Audit {
         let result_sha256 = canonical_hash(result)?;
         // Several processes share one log (an MCP server per agent session). Under an exclusive lock, continue from the line that is
         // really last, not from the one this process saw: otherwise two sessions both write the next number and the chain forks.
-        // The `no_links` walk runs when the log is (re)opened below. Between appends the cached handle is reused only if
-        // the path still names the same file and is not a link itself; a swapped parent shows up as another file id.
-        if self.file.is_some() {
-            #[cfg(unix)]
-            let reusable = match std::fs::symlink_metadata(&self.path) {
-                Ok(meta) => self.known_id == Some((meta.dev(), meta.ino())),
-                Err(_) => false,
-            };
-            #[cfg(windows)]
-            let reusable = std::fs::symlink_metadata(&self.path)
-                .is_ok_and(|meta| !crate::is_link_meta(&meta))
-                && match OpenOptions::new().read(true).open(&self.path) {
-                    Ok(probe) => self.known_id.is_some() && file_id(&probe) == self.known_id,
-                    Err(_) => false,
-                };
-            #[cfg(not(any(unix, windows)))]
-            let reusable = std::fs::symlink_metadata(&self.path).is_ok();
-            if !reusable {
+        // The `no_links` walk runs when the log is (re)opened below, and `path_matches_open_file` re-verifies under `file.lock()`
+        // so a rotation or swap while waiting for the lock is detected before appending.
+        let mut attempts = 0_u8;
+        let locked = loop {
+            attempts += 1;
+            if attempts > 8 {
+                bail!(
+                    "audit log {} changed repeatedly under lock",
+                    self.path.display()
+                );
+            }
+            if self.file.is_some() && !path_matches_open_file(&self.path, self.known_id)? {
                 self.file = None;
                 self.known_len = None;
                 #[cfg(any(unix, windows))]
@@ -356,37 +426,35 @@ impl Audit {
                     self.known_id = None;
                 }
             }
-        }
-        if self.file.is_none() {
-            crate::no_links(&self.path)?;
-            let file = OpenOptions::new()
-                .read(true)
-                .write(true)
-                .create(true)
-                .truncate(false)
-                .open(&self.path)
-                .with_context(|| format!("append audit log {}", self.path.display()))?;
-            #[cfg(unix)]
-            {
-                let meta = file
-                    .metadata()
-                    .with_context(|| format!("stat audit log {}", self.path.display()))?;
-                self.known_id = Some((meta.dev(), meta.ino()));
+            if self.file.is_none() {
+                crate::no_links(&self.path)?;
+                let file = open_audit_file(&self.path)?;
+                #[cfg(any(unix, windows))]
+                {
+                    self.known_id = file_id(&file);
+                }
+                self.known_len = None;
+                self.file = Some(file);
             }
-            #[cfg(windows)]
-            {
-                self.known_id = file_id(&file);
+            let file = self
+                .file
+                .as_mut()
+                .context("cached audit file handle missing")?;
+            file.lock()
+                .with_context(|| format!("lock audit log {}", self.path.display()))?;
+            let guard = UnlockGuard(file);
+            if !path_matches_open_file(&self.path, self.known_id)? {
+                drop(guard);
+                self.file = None;
+                self.known_len = None;
+                #[cfg(any(unix, windows))]
+                {
+                    self.known_id = None;
+                }
+                continue;
             }
-            self.known_len = None;
-            self.file = Some(file);
-        }
-        let file = self
-            .file
-            .as_mut()
-            .context("cached audit file handle missing")?;
-        file.lock()
-            .with_context(|| format!("lock audit log {}", self.path.display()))?;
-        let locked = UnlockGuard(file);
+            break guard;
+        };
         let cur_len = locked.0.seek(SeekFrom::End(0))?;
         if self.known_len != Some(cur_len) {
             self.known_len = None;
@@ -395,7 +463,7 @@ impl Audit {
                 drop_torn_tail(locked.0, offset, &self.path)?;
             }
             ensure_trailing_newline(locked.0)?;
-            self.head = last_entry(locked.0)?.unwrap_or_default();
+            self.head = last_entry(locked.0, self.key.as_deref())?.unwrap_or_default();
         }
         if self.head.mac_version == MacVersion::FullEntry && self.key.is_none() {
             bail!(
@@ -480,22 +548,34 @@ fn torn_tail_offset(file: &mut File) -> Result<Option<u64>> {
         return Ok(None);
     }
     let mut start = len;
-    let mut tail: Vec<u8> = Vec::new();
-    while start > 0 {
-        let step = start.min(65_536);
-        start -= step;
-        file.seek(SeekFrom::Start(start))?;
-        let mut chunk = vec![0_u8; usize::try_from(step).context("audit tail window")?];
-        file.read_exact(&mut chunk)?;
-        chunk.extend_from_slice(&tail);
-        tail = chunk;
-        if let Some(pos) = tail.iter().rposition(|&b| b == b'\n') {
-            let offset = start + pos as u64 + 1;
-            tail.drain(..=pos);
-            return Ok(unterminated_garbage(&tail).then_some(offset));
+    let mut scanned = 0_u64;
+    let mut buf = [0_u8; 65_536];
+    let found_offset = loop {
+        if start == 0 {
+            break None;
         }
+        let remaining_cap = (MAX_LINE_BYTES as u64).saturating_sub(scanned);
+        if remaining_cap == 0 {
+            bail!("audit tail exceeds {MAX_LINE_BYTES} bytes without a newline");
+        }
+        let step = start.min(buf.len() as u64).min(remaining_cap) as usize;
+        start -= step as u64;
+        scanned += step as u64;
+        file.seek(SeekFrom::Start(start))?;
+        file.read_exact(&mut buf[..step])?;
+        if let Some(pos) = buf[..step].iter().rposition(|&b| b == b'\n') {
+            break Some(start + pos as u64 + 1);
+        }
+    };
+    let offset = found_offset.unwrap_or(0);
+    let tail_len = usize::try_from(len - offset).context("audit tail window")?;
+    if tail_len > MAX_LINE_BYTES {
+        bail!("audit tail exceeds {MAX_LINE_BYTES} bytes");
     }
-    Ok(unterminated_garbage(&tail).then_some(0))
+    let mut tail = vec![0_u8; tail_len];
+    file.seek(SeekFrom::Start(offset))?;
+    file.read_exact(&mut tail)?;
+    Ok(unterminated_garbage(&tail).then_some(offset))
 }
 
 fn unterminated_garbage(tail: &[u8]) -> bool {
@@ -554,7 +634,7 @@ fn recover_torn_tail(path: &Path) -> Result<()> {
 /// Head of the last line, or `None` for an empty log. Reads a 64 KiB byte window from the
 /// end (growing if a single entry or trailing blank span exceeds it) so a seek into a multi-byte
 /// UTF-8 character on an earlier line is skipped at the next `\n`.
-fn last_entry(file: &mut File) -> Result<Option<AuditHead>> {
+fn last_entry(file: &mut File, key: Option<&ring::hmac::Key>) -> Result<Option<AuditHead>> {
     let len = file.seek(SeekFrom::End(0))?;
     if len == 0 {
         return Ok(None);
@@ -587,14 +667,37 @@ fn last_entry(file: &mut File) -> Result<Option<AuditHead>> {
     };
     let line = std::str::from_utf8(&last_line).context("last audit line: invalid UTF-8")?;
     let entry: Value = serde_json::from_str(line).context("last audit line: not JSON")?;
-    match (entry["seq"].as_u64(), entry["hash"].as_str()) {
-        (Some(seq), Some(h)) => Ok(Some(AuditHead {
-            seq,
-            hash: h.to_string(),
-            mac_version: mac_version(&entry).context("last audit line")?,
-        })),
-        _ => bail!("last audit line: no seq or hash"),
+    let (Some(seq), Some(declared_hash), Some(prev)) = (
+        entry["seq"].as_u64(),
+        entry["hash"].as_str(),
+        entry["prev"].as_str(),
+    ) else {
+        bail!("last audit line: no seq, hash, or prev");
+    };
+    let version = mac_version(&entry).context("last audit line")?;
+    let declared_hash = declared_hash.to_string();
+    let prev = prev.to_string();
+    let mut body = entry;
+    body.as_object_mut()
+        .context("last audit line: not a JSON object")?
+        .remove("hash");
+    if version == MacVersion::FullEntry {
+        body.sort_all_objects();
     }
+    let expected = entry_hash(&prev, &body)?;
+    if expected != declared_hash {
+        bail!("last audit line: hash mismatch (line was modified)");
+    }
+    if let Some(key) = key
+        && !verify_entry_mac(key, version, body)
+    {
+        bail!("last audit line: MAC mismatch (wrong key or tampered entry)");
+    }
+    Ok(Some(AuditHead {
+        seq,
+        hash: declared_hash,
+        mac_version: version,
+    }))
 }
 
 /// Recompute the chain. Returns `(entry_count, last_hash)` or the first break.
@@ -638,7 +741,6 @@ fn verify_inner(path: &Path, key: Option<&[u8]>) -> Result<(AuditHead, u64, usiz
         .with_context(|| format!("lock audit log {}", path.display()))?;
     let key = key.map(hmac_key);
     let mut head = AuditHead::default();
-    const MAX_LINE_BYTES: usize = 4 * 1024 * 1024;
     let mut reader = BufReader::new(file);
     // One buffer for every line. Reading raw bytes first avoids failing with UTF-8 errors when
     // a multi-byte code point straddles MAX_LINE_BYTES + 1.
@@ -1020,6 +1122,96 @@ mod tests {
     }
 
     #[test]
+    fn audit_open_creates_private_file() {
+        let (_t, root) = clean_tempdir();
+        let parent = root.join("loose");
+        std::fs::create_dir_all(&parent).unwrap();
+        #[cfg(windows)]
+        {
+            let grant = std::process::Command::new("icacls")
+                .arg(&parent)
+                .args(["/grant", "*S-1-1-0:(OI)(CI)R"])
+                .output()
+                .unwrap();
+            assert!(grant.status.success(), "{grant:?}");
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&parent, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        let path = parent.join("audit.jsonl");
+        let _audit = Audit::open(&path, None).unwrap();
+        #[cfg(windows)]
+        {
+            let out = std::process::Command::new("icacls")
+                .arg(&path)
+                .output()
+                .unwrap();
+            let listing = String::from_utf8_lossy(&out.stdout).to_lowercase();
+            assert!(
+                !listing.contains("(i)"),
+                "inherited ACE survived: {listing}"
+            );
+            assert!(
+                !listing.contains("everyone"),
+                "Everyone survived: {listing}"
+            );
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(&path).unwrap().permissions().mode();
+            assert_eq!(mode & 0o777, 0o600);
+        }
+    }
+
+    #[test]
+    fn audit_append_verifies_last_entry_on_tamper() {
+        let (_t, root) = clean_tempdir();
+        let path = root.join("audit.jsonl");
+        let key = vec![0x42; 32];
+        let mut audit = Audit::open(&path, Some(key)).unwrap();
+        audit
+            .append("s1", "tool_ok", &json!({}), true, &json!({}), 1)
+            .unwrap();
+
+        let original = std::fs::read_to_string(&path).unwrap();
+        let mut tampered: Value = serde_json::from_str(original.trim()).unwrap();
+        tampered["tool"] = json!("tampered_tool_name");
+        std::fs::write(&path, format!("{tampered}\n")).unwrap();
+
+        let err = audit
+            .append("s1", "next", &json!({}), true, &json!({}), 1)
+            .err()
+            .expect("append must reject tampered last entry when file length changed");
+        assert!(
+            format!("{err:#}").contains("mismatch"),
+            "unexpected error: {err:#}"
+        );
+    }
+
+    #[test]
+    fn torn_tail_offset_rejects_line_exceeding_max_line_bytes() {
+        let (_t, root) = clean_tempdir();
+        let path = root.join("giant_torn.jsonl");
+        let mut file = File::create(&path).unwrap();
+        let chunk = vec![b'x'; 65_536];
+        for _ in 0..65 {
+            file.write_all(&chunk).unwrap();
+        }
+        file.flush().unwrap();
+        drop(file);
+
+        let mut file = File::open(&path).unwrap();
+        let res = torn_tail_offset(&mut file);
+        assert!(
+            res.is_err(),
+            "torn_tail_offset must fail when unterminated tail exceeds MAX_LINE_BYTES"
+        );
+    }
+
+    #[test]
     fn explicit_unknown_mac_versions_are_rejected() {
         let (_t, root) = clean_tempdir();
         let path = root.join("unknown.jsonl");
@@ -1310,12 +1502,12 @@ mod tests {
         let empty = root.join("empty.jsonl");
         std::fs::write(&empty, b"").unwrap();
         let mut f = File::open(&empty).unwrap();
-        assert!(last_entry(&mut f).unwrap().is_none());
+        assert!(last_entry(&mut f, None).unwrap().is_none());
 
         let blanks = root.join("blanks.jsonl");
         std::fs::write(&blanks, b" \n\r\n\t\n").unwrap();
         let mut f = File::open(&blanks).unwrap();
-        assert!(last_entry(&mut f).unwrap().is_none());
+        assert!(last_entry(&mut f, None).unwrap().is_none());
     }
 
     #[test]

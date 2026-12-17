@@ -493,8 +493,17 @@ fn no_links_with_leaf_meta(p: &Path) -> Result<Option<fs::Metadata>> {
                             }
                             *last_meta = Some(m);
                         }
-                        Err(_) => {
+                        Err(e)
+                            if matches!(
+                                e.kind(),
+                                io::ErrorKind::NotFound | io::ErrorKind::NotADirectory
+                            ) =>
+                        {
                             *last_meta = None;
+                        }
+                        Err(e) => {
+                            return Err(anyhow::Error::new(e)
+                                .context(format!("inspect path component {}", cur.display())));
                         }
                     }
                 }
@@ -517,9 +526,20 @@ fn no_links_with_leaf_meta(p: &Path) -> Result<Option<fs::Metadata>> {
         (Some(Component::RootDir), _) if !cfg!(windows) => {
             walk_components(&mut cur, p.components(), &mut last_meta)?;
         }
-        (Some(Component::Prefix(_)), _) | (Some(Component::RootDir), _) => {
-            let abs = std::path::absolute(p)?;
-            walk_components(&mut cur, abs.components(), &mut last_meta)?;
+        (Some(Component::Prefix(pr)), _) => {
+            let base = std::path::absolute(Path::new(pr.as_os_str()))?;
+            walk_components(&mut cur, base.components(), &mut last_meta)?;
+            let mut rest = p.components();
+            rest.next();
+            walk_components(&mut cur, rest, &mut last_meta)?;
+        }
+        (Some(Component::RootDir), _) => {
+            let root = std::path::absolute(Path::new("\\"))?;
+            let mut root_comps = root.components();
+            if let Some(Component::Prefix(pr)) = root_comps.next() {
+                cur.push(pr.as_os_str());
+            }
+            walk_components(&mut cur, p.components(), &mut last_meta)?;
         }
         _ => {
             let cwd = std::env::current_dir()?;
@@ -732,6 +752,78 @@ mod no_links_tests {
             crate::config::validate_dir_option("library.corpora_dir", &trailing).is_err(),
             "validate_dir_option should reject trailing slash on symlink: {trailing}"
         );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn no_links_rejects_root_relative_parent_traversal_through_junction() {
+        let temp = tempfile::tempdir().unwrap();
+        let target = temp.path().join("target");
+        let junc = temp.path().join("junc");
+        std::fs::create_dir(&target).unwrap();
+        let status = std::process::Command::new("cmd")
+            .args(["/C", "mklink", "/J"])
+            .arg(&junc)
+            .arg(&target)
+            .status()
+            .unwrap();
+        assert!(status.success(), "mklink /J failed");
+
+        let traversal = junc.join("..").join("target");
+        let s = traversal.to_string_lossy();
+        if let Some(rest) = s.strip_prefix("C:").or_else(|| s.strip_prefix("c:"))
+            && rest.starts_with('\\')
+            && std::env::current_dir()
+                .ok()
+                .and_then(|c| {
+                    c.to_str()
+                        .map(|cs| cs.starts_with("C:") || cs.starts_with("c:"))
+                })
+                .unwrap_or(false)
+        {
+            assert!(
+                no_links(std::path::Path::new(rest)).is_err(),
+                "no_links should reject root-relative .. traversal through junction: {rest}"
+            );
+        }
+    }
+
+    #[test]
+    fn no_links_propagates_permission_denied() {
+        let temp = tempfile::tempdir().unwrap();
+        let locked = temp.path().join("locked");
+        std::fs::create_dir(&locked).unwrap();
+        let probe = locked.join("child");
+        std::fs::write(&probe, b"x").unwrap();
+
+        #[cfg(windows)]
+        {
+            let out = std::process::Command::new("icacls")
+                .arg(&locked)
+                .args(["/inheritance:r", "/deny", "*S-1-1-0:(OI)(CI)F"])
+                .output()
+                .unwrap();
+            assert!(out.status.success(), "icacls failed: {out:?}");
+            let res = no_links(&probe);
+            let _ = std::process::Command::new("icacls")
+                .arg(&locked)
+                .args(["/reset"])
+                .output();
+            assert!(res.is_err(), "no_links must propagate PermissionDenied");
+        }
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o000)).unwrap();
+            let is_root = std::fs::symlink_metadata(&probe)
+                .is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound);
+            let res = no_links(&probe);
+            let _ = std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o700));
+            if !is_root {
+                assert!(res.is_err(), "no_links must propagate PermissionDenied");
+            }
+        }
     }
 
     #[test]

@@ -56,20 +56,57 @@ pub fn append_line(path: &Path, line: &str) -> std::io::Result<()> {
 /// Size past which a capped log ([`append_line_capped`]) moves to `<name>.old` and starts over.
 pub const LOG_CAP: u64 = 512 * 1024;
 
+struct IoUnlockGuard(std::fs::File);
+
+impl Drop for IoUnlockGuard {
+    fn drop(&mut self) {
+        let _ = self.0.unlock();
+    }
+}
+
 /// [`append_line`] to a log that keeps at most two generations: once the file is past `cap` bytes it is renamed to
 /// `<path>.old` (replacing an older one) and the line starts a new file. Creates the parent folder. Refuses links, both
 /// for the log and for the `.old` name, so a planted link cannot redirect the write or the rename.
 pub fn append_line_capped(path: &Path, line: &str, cap: u64) -> std::io::Result<()> {
+    reject_parent_dir(path).map_err(std::io::Error::other)?;
     crate::no_links(path).map_err(std::io::Error::other)?;
-    if let Some(parent) = path.parent() {
-        std::fs::create_dir_all(parent)?;
+    if let Some(parent) = path.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        ensure_private_dir(parent).map_err(std::io::Error::other)?;
     }
-    if std::fs::metadata(path).is_ok_and(|m| m.len() > cap) {
+    let mut lock_os = path.as_os_str().to_owned();
+    lock_os.push(".lock");
+    let lock_path = PathBuf::from(lock_os);
+    crate::no_links(&lock_path).map_err(std::io::Error::other)?;
+    let lock_file = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(&lock_path)?;
+    lock_file.lock()?;
+    let _guard = IoUnlockGuard(lock_file);
+
+    crate::no_links(path).map_err(std::io::Error::other)?;
+    let should_rotate = match std::fs::symlink_metadata(path) {
+        Ok(m) => {
+            if crate::is_link_meta(&m) {
+                return Err(std::io::Error::other(
+                    "symlinks/reparse points are not allowed",
+                ));
+            }
+            m.len() > cap
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => false,
+        Err(e) => return Err(e),
+    };
+    if should_rotate {
         let mut old = path.as_os_str().to_owned();
         old.push(".old");
         let old = PathBuf::from(old);
         crate::no_links(&old).map_err(std::io::Error::other)?;
-        std::fs::rename(path, &old)?;
+        rename_retrying(path, &old, std::time::Duration::from_millis(250))?;
     }
     append_line(path, line)
 }
@@ -162,20 +199,48 @@ pub(crate) fn append_record_locked<T: serde::Serialize>(
     Ok(())
 }
 
+fn reject_parent_dir(path: &Path) -> Result<()> {
+    if path
+        .components()
+        .any(|c| matches!(c, std::path::Component::ParentDir))
+    {
+        bail!("path cannot contain `..`: {}", path.display());
+    }
+    Ok(())
+}
+
 /// Create the state directory and, when this call creates it, make it private to
 /// the current user. On Windows the profile's inherited ACL is not enough: groups
 /// such as the Codex sandbox users can read `%LOCALAPPDATA%`, which would expose
 /// the token and the MAC key to sandboxed agents. Inheritance is removed and only
 /// the user and SYSTEM keep access; files created inside inherit that.
 pub fn ensure_private_dir(dir: &Path) -> Result<()> {
+    reject_parent_dir(dir)?;
     crate::no_links(dir)?;
     let mut missing = Vec::new();
     let mut cur = dir;
-    while !cur.as_os_str().is_empty() && !cur.exists() {
-        missing.push(cur);
-        match cur.parent() {
-            Some(parent) if !parent.as_os_str().is_empty() => cur = parent,
-            _ => break,
+    while !cur.as_os_str().is_empty() {
+        match std::fs::symlink_metadata(cur) {
+            Ok(meta) => {
+                if crate::is_link_meta(&meta) {
+                    bail!("symlinks/reparse points are not allowed: {}", cur.display());
+                }
+                if !meta.file_type().is_dir() {
+                    bail!("expected directory, found non-directory: {}", cur.display());
+                }
+                break;
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                missing.push(cur);
+                match cur.parent() {
+                    Some(parent) if !parent.as_os_str().is_empty() => cur = parent,
+                    _ => break,
+                }
+            }
+            Err(e) => {
+                return Err(e)
+                    .with_context(|| format!("inspect state directory {}", cur.display()));
+            }
         }
     }
     for ancestor in missing.into_iter().rev() {
@@ -186,7 +251,22 @@ pub fn ensure_private_dir(dir: &Path) -> Result<()> {
             use std::os::unix::fs::DirBuilderExt;
             match std::fs::DirBuilder::new().mode(0o700).create(ancestor) {
                 Ok(()) => {}
-                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists && ancestor.is_dir() => {}
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+                    let meta = std::fs::symlink_metadata(ancestor).with_context(|| {
+                        format!("inspect state directory {}", ancestor.display())
+                    })?;
+                    if crate::is_link_meta(&meta) {
+                        bail!(
+                            "symlinks/reparse points are not allowed: {}",
+                            ancestor.display()
+                        );
+                    }
+                    if !meta.file_type().is_dir() {
+                        return Err(e).with_context(|| {
+                            format!("create state directory {}", ancestor.display())
+                        });
+                    }
+                }
                 Err(e) => {
                     return Err(e)
                         .with_context(|| format!("create state directory {}", ancestor.display()));
@@ -200,12 +280,37 @@ pub fn ensure_private_dir(dir: &Path) -> Result<()> {
 /// Make a file readable and writable by the current user only (0600; on Windows an access list with no inherited entries),
 /// for secrets written outside the private state folder, such as a `docs keygen` signing key.
 pub fn make_file_private(path: &Path) -> Result<()> {
+    reject_parent_dir(path)?;
+    crate::no_links(path)?;
+    let meta =
+        std::fs::symlink_metadata(path).with_context(|| format!("inspect {}", path.display()))?;
+    if crate::is_link_meta(&meta) {
+        bail!(
+            "symlinks/reparse points are not allowed: {}",
+            path.display()
+        );
+    }
+    if !meta.file_type().is_file() {
+        bail!("expected regular file: {}", path.display());
+    }
     #[cfg(windows)]
     restrict_to_current_user(path, false)?;
     #[cfg(not(windows))]
     {
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))?;
+        use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+        let file = std::fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_NOFOLLOW)
+            .open(path)
+            .with_context(|| format!("open {}", path.display()))?;
+        let handle_meta = file
+            .metadata()
+            .with_context(|| format!("inspect {}", path.display()))?;
+        if !handle_meta.file_type().is_file() {
+            bail!("expected regular file: {}", path.display());
+        }
+        file.set_permissions(std::fs::Permissions::from_mode(0o600))
+            .with_context(|| format!("restrict permissions on {}", path.display()))?;
     }
     Ok(())
 }
@@ -214,8 +319,17 @@ pub fn make_file_private(path: &Path) -> Result<()> {
 /// Called at session and daemon start, not on every write. Windows: a restricted folder keeps `SE_DACL_PROTECTED` and no
 /// inherited ACEs (`INHERITED_ACE`).
 pub fn fix_private_dir(dir: &Path) -> Result<()> {
+    reject_parent_dir(dir)?;
     crate::no_links(dir)?;
-    if !dir.is_dir() {
+    let meta = match std::fs::symlink_metadata(dir) {
+        Ok(m) => m,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(e) => return Err(e).with_context(|| format!("inspect {}", dir.display())),
+    };
+    if crate::is_link_meta(&meta) {
+        bail!("symlinks/reparse points are not allowed: {}", dir.display());
+    }
+    if !meta.file_type().is_dir() {
         return Ok(());
     }
     #[cfg(windows)]
@@ -226,9 +340,15 @@ pub fn fix_private_dir(dir: &Path) -> Result<()> {
     }
     #[cfg(not(windows))]
     {
-        use std::os::unix::fs::PermissionsExt;
-        if std::fs::metadata(dir)?.permissions().mode() & 0o077 != 0 {
-            std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700))?;
+        use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+        if meta.permissions().mode() & 0o077 != 0 {
+            let file = std::fs::OpenOptions::new()
+                .read(true)
+                .custom_flags(libc::O_NOFOLLOW | libc::O_DIRECTORY)
+                .open(dir)
+                .with_context(|| format!("open {}", dir.display()))?;
+            file.set_permissions(std::fs::Permissions::from_mode(0o700))
+                .with_context(|| format!("restrict permissions on {}", dir.display()))?;
         }
     }
     Ok(())
@@ -454,11 +574,75 @@ pub fn create_private_file_new(path: &Path) -> Result<std::fs::File> {
 }
 
 #[cfg(windows)]
+fn open_handle_no_follow(
+    path: &Path,
+    expect_dir: Option<bool>,
+    access: u32,
+) -> Result<OwnedHandle> {
+    use windows_sys::Win32::Foundation::INVALID_HANDLE_VALUE;
+    use windows_sys::Win32::Storage::FileSystem::{
+        BY_HANDLE_FILE_INFORMATION, CreateFileW, FILE_ATTRIBUTE_DIRECTORY,
+        FILE_ATTRIBUTE_REPARSE_POINT, FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT,
+        FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE, GetFileInformationByHandle,
+        OPEN_EXISTING,
+    };
+
+    let wide = to_wide_os(path.as_os_str())?;
+    let flags = FILE_FLAG_OPEN_REPARSE_POINT
+        | if expect_dir != Some(false) {
+            FILE_FLAG_BACKUP_SEMANTICS
+        } else {
+            0
+        };
+    // SAFETY: `wide` is NUL-terminated UTF-16; `CreateFileW` opens the leaf without following
+    // reparse points (`FILE_FLAG_OPEN_REPARSE_POINT`).
+    let handle = unsafe {
+        CreateFileW(
+            wide.as_ptr(),
+            access,
+            FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+            std::ptr::null(),
+            OPEN_EXISTING,
+            flags,
+            std::ptr::null_mut(),
+        )
+    };
+    if handle == INVALID_HANDLE_VALUE {
+        return Err(std::io::Error::last_os_error())
+            .with_context(|| format!("open {}", path.display()));
+    }
+    let owned = OwnedHandle(handle);
+    // SAFETY: `BY_HANDLE_FILE_INFORMATION` is a plain Win32 struct of integers/timestamps.
+    let mut info: BY_HANDLE_FILE_INFORMATION = unsafe { std::mem::zeroed() };
+    // SAFETY: `owned.0` is a valid open handle and `info` is a writable `BY_HANDLE_FILE_INFORMATION`.
+    if unsafe { GetFileInformationByHandle(owned.0, &raw mut info) } == 0 {
+        return Err(std::io::Error::last_os_error())
+            .with_context(|| format!("inspect {}", path.display()));
+    }
+    if info.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+        bail!(
+            "symlinks/reparse points are not allowed: {}",
+            path.display()
+        );
+    }
+    let is_handle_dir = info.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY != 0;
+    if expect_dir == Some(true) && !is_handle_dir {
+        bail!("expected directory: {}", path.display());
+    }
+    if expect_dir == Some(false) && is_handle_dir {
+        bail!("expected regular file: {}", path.display());
+    }
+    Ok(owned)
+}
+
+#[cfg(windows)]
 fn create_private_dir_win(dir: &Path) -> Result<()> {
     use windows_sys::Win32::Foundation::{ERROR_ALREADY_EXISTS, GetLastError};
     use windows_sys::Win32::Security::SECURITY_ATTRIBUTES;
     use windows_sys::Win32::Storage::FileSystem::CreateDirectoryW;
 
+    reject_parent_dir(dir)?;
+    crate::no_links(dir)?;
     let sd = private_security_descriptor(true)?;
     let wide_dir = to_wide_os(dir.as_os_str())?;
     let sa = SECURITY_ATTRIBUTES {
@@ -471,11 +655,18 @@ fn create_private_dir_win(dir: &Path) -> Result<()> {
     if unsafe { CreateDirectoryW(wide_dir.as_ptr(), &raw const sa) } == 0 {
         // SAFETY: `GetLastError` reads the error from the immediately preceding `CreateDirectoryW`.
         let err = unsafe { GetLastError() };
-        if err == ERROR_ALREADY_EXISTS && dir.is_dir() {
-            if dir_needs_acl_restriction(dir)? {
-                restrict_to_current_user(dir, true)?;
+        if err == ERROR_ALREADY_EXISTS {
+            let meta = std::fs::symlink_metadata(dir)
+                .with_context(|| format!("inspect state directory {}", dir.display()))?;
+            if crate::is_link_meta(&meta) {
+                bail!("symlinks/reparse points are not allowed: {}", dir.display());
             }
-            return Ok(());
+            if meta.file_type().is_dir() {
+                if dir_needs_acl_restriction(dir)? {
+                    restrict_to_current_user(dir, true)?;
+                }
+                return Ok(());
+            }
         }
         return Err(std::io::Error::from_raw_os_error(err as i32))
             .with_context(|| format!("create state directory {}", dir.display()));
@@ -484,27 +675,28 @@ fn create_private_dir_win(dir: &Path) -> Result<()> {
 }
 
 #[cfg(windows)]
-fn dir_needs_acl_restriction(dir: &Path) -> Result<bool> {
+pub(crate) fn dir_needs_acl_restriction(dir: &Path) -> Result<bool> {
     use windows_sys::Win32::Foundation::ERROR_SUCCESS;
     use windows_sys::Win32::Security::Authorization::{
-        ConvertSidToStringSidW, GetNamedSecurityInfoW, SE_FILE_OBJECT,
+        ConvertSidToStringSidW, GetSecurityInfo, SE_FILE_OBJECT,
     };
     use windows_sys::Win32::Security::{
         ACCESS_ALLOWED_ACE, ACCESS_DENIED_ACE, ACE_HEADER, ACL, ACL_SIZE_INFORMATION,
         AclSizeInformation, DACL_SECURITY_INFORMATION, GetAce, GetAclInformation,
         GetSecurityDescriptorControl, INHERITED_ACE, PSECURITY_DESCRIPTOR, PSID, SE_DACL_PROTECTED,
     };
+    use windows_sys::Win32::Storage::FileSystem::READ_CONTROL;
     const ACCESS_ALLOWED_ACE_TYPE: u32 = 0;
     const ACCESS_DENIED_ACE_TYPE: u32 = 1;
 
-    let wide = to_wide_os(dir.as_os_str())?;
+    let handle = open_handle_no_follow(dir, None, READ_CONTROL)?;
     let mut dacl: *mut ACL = std::ptr::null_mut();
     let mut sd_raw: PSECURITY_DESCRIPTOR = std::ptr::null_mut();
-    // SAFETY: `wide` is NUL-terminated UTF-16 and `dacl`/`sd_raw` are valid out-pointers;
+    // SAFETY: `handle.0` is an open file/directory handle and `dacl`/`sd_raw` are valid out-pointers;
     // `sd_raw` is unconditionally managed and freed by `_sd`.
     let err = unsafe {
-        GetNamedSecurityInfoW(
-            wide.as_ptr(),
+        GetSecurityInfo(
+            handle.0,
             SE_FILE_OBJECT,
             DACL_SECURITY_INFORMATION,
             std::ptr::null_mut(),
@@ -609,12 +801,14 @@ fn dir_needs_acl_restriction(dir: &Path) -> Result<bool> {
 #[cfg(windows)]
 fn restrict_to_current_user(path: &Path, is_dir: bool) -> Result<()> {
     use windows_sys::Win32::Foundation::ERROR_SUCCESS;
-    use windows_sys::Win32::Security::Authorization::{SE_FILE_OBJECT, SetNamedSecurityInfoW};
+    use windows_sys::Win32::Security::Authorization::{SE_FILE_OBJECT, SetSecurityInfo};
     use windows_sys::Win32::Security::{
         ACL, DACL_SECURITY_INFORMATION, GetSecurityDescriptorDacl,
         PROTECTED_DACL_SECURITY_INFORMATION,
     };
+    use windows_sys::Win32::Storage::FileSystem::{READ_CONTROL, WRITE_DAC};
 
+    let handle = open_handle_no_follow(path, Some(is_dir), READ_CONTROL | WRITE_DAC)?;
     let sd = private_security_descriptor(is_dir)?;
     let mut present = 0;
     let mut dacl: *mut ACL = std::ptr::null_mut();
@@ -628,11 +822,10 @@ fn restrict_to_current_user(path: &Path, is_dir: bool) -> Result<()> {
         return Err(std::io::Error::last_os_error())
             .context("extract DACL from security descriptor");
     }
-    let wide = to_wide_os(path.as_os_str())?;
-    // SAFETY: `wide` is NUL-terminated UTF-16 and `dacl` points into `sd`.
+    // SAFETY: `handle.0` is a non-reparse leaf handle and `dacl` points into `sd`.
     let err = unsafe {
-        SetNamedSecurityInfoW(
-            wide.as_ptr(),
+        SetSecurityInfo(
+            handle.0,
             SE_FILE_OBJECT,
             DACL_SECURITY_INFORMATION | PROTECTED_DACL_SECURITY_INFORMATION,
             std::ptr::null_mut(),
@@ -692,6 +885,12 @@ pub(crate) fn write_unique_temp(
     )
 }
 
+#[cfg(windows)]
+pub(crate) fn is_windows_sharing_or_lock_error(err: &std::io::Error) -> bool {
+    err.kind() == std::io::ErrorKind::PermissionDenied
+        || matches!(err.raw_os_error(), Some(32 | 33))
+}
+
 /// Rename a state temp file into place, retrying Windows sharing violations for a bounded time.
 pub(crate) fn rename_retrying(
     from: &Path,
@@ -704,7 +903,7 @@ pub(crate) fn rename_retrying(
         let mut waited = std::time::Duration::ZERO;
         loop {
             match std::fs::rename(from, to) {
-                Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied && waited < budget => {
+                Err(e) if is_windows_sharing_or_lock_error(&e) && waited < budget => {
                     let pause = delay.min(budget - waited);
                     std::thread::sleep(pause);
                     waited += pause;
@@ -807,20 +1006,21 @@ pub fn random_hex(bytes: usize) -> Result<String> {
 
 /// The audit MAC key, generated on first use.
 pub fn load_or_create_key() -> Result<PathBuf> {
-    let path = key_path()?;
-    write_private_lazy(&path, || {
+    load_or_create_key_at(&key_path()?)
+}
+
+fn load_or_create_key_at(path: &Path) -> Result<PathBuf> {
+    write_private_lazy(path, || {
         Ok(std::borrow::Cow::Owned(random_hex(32)?.into_bytes()))
     })?;
-    let raw = std::fs::read_to_string(&path)
-        .with_context(|| format!("read MAC key {}", path.display()))?;
-    if raw.trim().len() < 32 {
+    crate::audit::load_key(path).with_context(|| {
         // Never overwrite: replacing a key silently invalidates the whole audit chain.
-        bail!(
+        format!(
             "MAC key {} is malformed; restore it from backup (or delete it together with the audit log to start over)",
             path.display()
-        );
-    }
-    Ok(path)
+        )
+    })?;
+    Ok(path.to_path_buf())
 }
 
 /// The daemon token, generated on first use. Both the daemon and its local proxy
@@ -1131,6 +1331,47 @@ mod append_tests {
             super::append_line_capped(&junction.join("lean.jsonl"), "row", super::LOG_CAP).is_err()
         );
         assert!(!target.join("lean.jsonl").exists());
+    }
+
+    #[test]
+    fn append_line_capped_concurrent_rotation_preserves_history_and_private_dir() {
+        let t = tempfile::tempdir().unwrap();
+        let dir = t.path().join("usage");
+        let path = dir.join("lean.jsonl");
+        let old = dir.join("lean.jsonl.old");
+        let workers: Vec<_> = (0..8)
+            .map(|w| {
+                let path = path.clone();
+                std::thread::spawn(move || {
+                    for i in 0..25 {
+                        let line = format!(r#"{{"w":{w},"i":{i},"pad":"{}"}}"#, "x".repeat(60));
+                        super::append_line_capped(&path, &line, 512).unwrap();
+                    }
+                })
+            })
+            .collect();
+        for w in workers {
+            w.join().unwrap();
+        }
+        assert!(path.exists());
+        assert!(old.exists(), "expected rotation to create .old");
+        let old_lines = std::fs::read_to_string(&old).unwrap();
+        assert!(
+            old_lines.lines().count() >= 4,
+            "concurrent rotation overwrote .old with too few lines: {}",
+            old_lines.lines().count()
+        );
+        #[cfg(windows)]
+        assert!(
+            !super::dir_needs_acl_restriction(&dir).unwrap(),
+            "parent dir created by append_line_capped should have private ACL"
+        );
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(&dir).unwrap().permissions().mode();
+            assert_eq!(mode & 0o777, 0o700);
+        }
     }
 }
 
@@ -1468,6 +1709,76 @@ mod write_private_tests {
         assert!(
             err.to_string().contains("link") || err.to_string().contains("junction"),
             "unexpected error: {err}"
+        );
+    }
+
+    #[test]
+    fn load_or_create_key_accepts_raw_32_byte_non_utf8_key() {
+        let t = tempfile::tempdir().unwrap();
+        let key_file = t.path().join("audit.key");
+        let raw_key = [0xff_u8; 32];
+        std::fs::write(&key_file, raw_key).unwrap();
+        let loaded = load_or_create_key_at(&key_file).unwrap();
+        assert_eq!(loaded, key_file);
+        assert_eq!(std::fs::read(&key_file).unwrap(), raw_key);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_sharing_and_lock_errors_are_retried() {
+        assert!(is_windows_sharing_or_lock_error(
+            &std::io::Error::from_raw_os_error(32)
+        ));
+        assert!(is_windows_sharing_or_lock_error(
+            &std::io::Error::from_raw_os_error(33)
+        ));
+        assert!(is_windows_sharing_or_lock_error(&std::io::Error::new(
+            std::io::ErrorKind::PermissionDenied,
+            "denied"
+        )));
+    }
+
+    #[test]
+    fn make_file_private_and_ensure_private_dir_reject_links_and_parent_dir() {
+        let t = tempfile::tempdir().unwrap();
+        let real_dir = t.path().join("real");
+        std::fs::create_dir_all(&real_dir).unwrap();
+        let secret = real_dir.join("secret.key");
+        std::fs::write(&secret, b"secret").unwrap();
+
+        assert!(
+            ensure_private_dir(&real_dir.join("sub").join("..").join("state")).is_err(),
+            "ensure_private_dir must reject ParentDir"
+        );
+        assert!(
+            make_file_private(&real_dir.join("sub").join("..").join("secret.key")).is_err(),
+            "make_file_private must reject ParentDir"
+        );
+
+        let link_dir = t.path().join("link");
+        let linked = {
+            #[cfg(windows)]
+            {
+                std::process::Command::new("cmd")
+                    .args(["/C", "mklink", "/J"])
+                    .arg(&link_dir)
+                    .arg(&real_dir)
+                    .output()
+                    .is_ok_and(|o| o.status.success())
+            }
+            #[cfg(unix)]
+            {
+                std::os::unix::fs::symlink(&real_dir, &link_dir).is_ok()
+            }
+        };
+        assert!(linked, "creating directory link failed");
+        assert!(
+            ensure_private_dir(&link_dir).is_err(),
+            "ensure_private_dir must reject existing link"
+        );
+        assert!(
+            make_file_private(&link_dir.join("secret.key")).is_err(),
+            "make_file_private must reject path through link"
         );
     }
 }
