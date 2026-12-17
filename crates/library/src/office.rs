@@ -40,7 +40,8 @@ fn read_zip_entry(archive: &mut ZipArchive<Cursor<&[u8]>>, name: &str) -> Result
     let Ok(file) = archive.by_name(name) else {
         return Ok(None);
     };
-    let cap = (file.size().min(MAX_XML_BYTES)) as usize;
+    // Cap initial allocation so a forged ZIP header cannot pre-allocate 16 MiB for a tiny entry.
+    let cap = (file.size().min(64 * 1024)) as usize;
     let mut buf = Vec::with_capacity(cap);
     file.take(MAX_XML_BYTES + 1)
         .read_to_end(&mut buf)
@@ -782,10 +783,13 @@ fn ensure_sheet_bounds(xlsx: &mut Xlsx<Cursor<&[u8]>>, name: &str) -> Result<u64
     Ok(area)
 }
 
-fn ods_exact_attr(e: &quick_xml::events::BytesStart<'_>, target: &str) -> Option<String> {
+fn ods_exact_attr<'a>(
+    e: &'a quick_xml::events::BytesStart<'a>,
+    target: &str,
+) -> Option<std::borrow::Cow<'a, str>> {
     for attr in e.attributes().flatten() {
         if attr.key.as_ref() == target {
-            return Some(attr.value.as_ref().to_string());
+            return Some(attr.value);
         }
     }
     None
@@ -809,13 +813,20 @@ struct OdsCell {
 impl OdsCell {
     fn new(e: &quick_xml::events::BytesStart<'_>) -> Result<Self> {
         let mut cell = Self {
-            repeats: ods_parse_repeat(e, "table:number-columns-repeated")?,
+            repeats: 1,
             non_empty: false,
             text_bytes: 0,
         };
         for attr in e.attributes() {
             let attr = attr?;
             match attr.key.as_ref() {
+                "table:number-columns-repeated" => {
+                    let val = attr.value.as_ref();
+                    cell.repeats = val
+                        .trim()
+                        .parse::<u64>()
+                        .with_context(|| format!("invalid ODS repeat count {val:?}"))?;
+                }
                 "office:string-value"
                 | "office:date-value"
                 | "office:time-value"

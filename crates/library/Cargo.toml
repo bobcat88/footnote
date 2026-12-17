@@ -25,7 +25,9 @@ ureq.workspace = true
 encoding_rs.workspace = true
 url.workspace = true
 regex.workspace = true
-dom_query.workspace = true
+html5ever.workspace = true
+markup5ever.workspace = true
+tendril.workspace = true
 html-to-markdown-rs.workspace = true
 flate2 = { version = "1", default-features = false, features = ["rust_backend"] }
 zip.workspace = true
