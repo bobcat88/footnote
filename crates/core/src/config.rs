@@ -35,7 +35,8 @@ impl Default for MemoryTtl {
 /// to the defaults, so a damaged settings file never makes recall retire everything.
 #[must_use]
 pub fn memory_ttl(state: &Path) -> MemoryTtl {
-    let settings = product_settings(state, "memory").unwrap_or(Value::Null);
+    let settings =
+        product_settings_arc(state, "memory").unwrap_or_else(|_| std::sync::Arc::new(Value::Null));
     let pick = |name: &str, lo: u64, hi: u64, default: u64| {
         settings[name]
             .as_u64()
@@ -454,7 +455,7 @@ pub fn policy_path() -> Option<PathBuf> {
 const MAX_CONFIG_CACHE: usize = 64;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
-struct FileStamp {
+pub(crate) struct FileStamp {
     exists: bool,
     len: u64,
     modified: Option<std::time::SystemTime>,
@@ -466,7 +467,13 @@ struct FileStamp {
     creation_time: u64,
 }
 
-fn file_stamp(path: &Path) -> Result<FileStamp> {
+impl FileStamp {
+    pub(crate) fn is_cacheable(&self) -> bool {
+        !self.exists || self.modified.is_some()
+    }
+}
+
+pub(crate) fn file_stamp(path: &Path) -> Result<FileStamp> {
     match std::fs::symlink_metadata(path) {
         Ok(meta) => {
             if crate::is_link_meta(&meta) {
@@ -505,11 +512,18 @@ fn file_stamp(path: &Path) -> Result<FileStamp> {
 
 type PolicyCacheMap = HashMap<PathBuf, (FileStamp, std::sync::Arc<Map<String, Value>>)>;
 static POLICY_CACHE: OnceLock<Mutex<PolicyCacheMap>> = OnceLock::new();
+type PluginPolicyCacheMap =
+    HashMap<PathBuf, (FileStamp, std::sync::Arc<HashMap<String, PluginPolicyRule>>)>;
+static PLUGIN_POLICY_CACHE: OnceLock<Mutex<PluginPolicyCacheMap>> = OnceLock::new();
 type UserCacheMap = HashMap<PathBuf, (FileStamp, std::sync::Arc<Map<String, Value>>)>;
 static USER_CACHE: OnceLock<Mutex<UserCacheMap>> = OnceLock::new();
 
 fn policy_cache() -> &'static Mutex<PolicyCacheMap> {
     POLICY_CACHE.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn plugin_policy_cache() -> &'static Mutex<PluginPolicyCacheMap> {
+    PLUGIN_POLICY_CACHE.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
 fn user_cache() -> &'static Mutex<UserCacheMap> {
@@ -522,6 +536,11 @@ fn evict_policy_cache(path: &Path) {
         Err(p) => p.into_inner(),
     };
     guard.remove(path);
+    let mut plugin_guard = match plugin_policy_cache().lock() {
+        Ok(g) => g,
+        Err(p) => p.into_inner(),
+    };
+    plugin_guard.remove(path);
 }
 
 fn invalidate_user_cache(path: &Path) {
@@ -587,17 +606,47 @@ pub fn plugin_policy(id: &str) -> Result<Option<PluginPolicyRule>> {
 /// `plugin_policy` against the policy file at `path`.
 pub fn plugin_policy_at(path: Option<PathBuf>, id: &str) -> Result<Option<PluginPolicyRule>> {
     let path = path.context("cannot determine system company policy path")?;
-    if !file_stamp(&path)?.exists {
-        return Ok(None);
+    let stamp = file_stamp(&path)?;
+    if (!stamp.exists || stamp.modified.is_some())
+        && let Ok(guard) = plugin_policy_cache().lock()
+        && let Some((cached_stamp, cached_rules)) = guard.get(&path)
+        && *cached_stamp == stamp
+    {
+        return Ok(cached_rules
+            .get(id)
+            .or_else(|| cached_rules.get("*"))
+            .cloned());
     }
-    crate::no_links(&path)?;
-    let v: Value = serde_json::from_slice(&crate::bounded_read_checked(&path)?)
-        .with_context(|| format!("company policy {}", path.display()))?;
-    let Some(root) = v.as_object() else {
-        bail!("company policy {}: expected a JSON object", path.display());
+    let parsed = (|| -> Result<HashMap<String, PluginPolicyRule>> {
+        if !stamp.exists {
+            return Ok(HashMap::new());
+        }
+        crate::no_links(&path)?;
+        let v: Value = serde_json::from_slice(&crate::bounded_read_checked(&path)?)
+            .with_context(|| format!("company policy {}", path.display()))?;
+        let Some(root) = v.as_object() else {
+            bail!("company policy {}: expected a JSON object", path.display());
+        };
+        plugin_rules(root, &path)
+    })();
+    let rules = match parsed {
+        Ok(r) => std::sync::Arc::new(r),
+        Err(e) => {
+            evict_policy_cache(&path);
+            return Err(e);
+        }
     };
-    let mut rules = plugin_rules(root, &path)?;
-    Ok(rules.remove(id).or_else(|| rules.remove("*")))
+    if !stamp.exists || stamp.modified.is_some() {
+        let mut guard = match plugin_policy_cache().lock() {
+            Ok(g) => g,
+            Err(p) => p.into_inner(),
+        };
+        if guard.len() >= MAX_CONFIG_CACHE && !guard.contains_key(&path) {
+            guard.clear();
+        }
+        guard.insert(path, (stamp, std::sync::Arc::clone(&rules)));
+    }
+    Ok(rules.get(id).or_else(|| rules.get("*")).cloned())
 }
 
 /// The `plugins` section of a policy, checked: every entry is `{"action": "forbid"|"allow"|"pre_approve", "reason"?: string}`.

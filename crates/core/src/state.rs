@@ -41,8 +41,12 @@ where
 /// to a file opened for appending, so lines from processes writing at the same moment never interleave; formatting straight
 /// into the file wrote each line in many small pieces, and lines from the launcher's parallel reads came out shuffled.
 pub fn append_line(path: &Path, line: &str) -> std::io::Result<()> {
-    use std::io::Write;
     crate::no_links(path).map_err(std::io::Error::other)?;
+    append_line_unchecked(path, line)
+}
+
+fn append_line_unchecked(path: &Path, line: &str) -> std::io::Result<()> {
+    use std::io::Write;
     let mut buf = String::with_capacity(line.len() + 1);
     buf.push_str(line.trim_end_matches('\n'));
     buf.push('\n');
@@ -108,7 +112,8 @@ pub fn append_line_capped(path: &Path, line: &str, cap: u64) -> std::io::Result<
         crate::no_links(&old).map_err(std::io::Error::other)?;
         rename_retrying(path, &old, std::time::Duration::from_millis(250))?;
     }
-    append_line(path, line)
+    // `path` was checked under `lock_file.lock()` above (and `old` if rotated); append directly without re-walking.
+    append_line_unchecked(path, line)
 }
 
 /// Discard bytes up to and including the next newline using only `reader`'s internal buffer,
@@ -394,8 +399,14 @@ fn to_wide_os(s: &std::ffi::OsStr) -> Result<Vec<u16>> {
 
 #[cfg(windows)]
 pub fn current_user_sid_string() -> Result<String> {
+    static SID: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+    if let Some(sid) = SID.get() {
+        return Ok(sid.clone());
+    }
     // SAFETY: this pseudo-handle is always valid for our own process.
-    process_user_sid(unsafe { windows_sys::Win32::System::Threading::GetCurrentProcess() })
+    let sid =
+        process_user_sid(unsafe { windows_sys::Win32::System::Threading::GetCurrentProcess() })?;
+    Ok(SID.get_or_init(|| sid).clone())
 }
 
 /// Resolve the owner of the process identified by the OS on a local pipe.

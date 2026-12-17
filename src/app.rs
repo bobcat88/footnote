@@ -26,7 +26,7 @@ pub(crate) use footnote_search::store::{HIT, backup, hit, search, stats};
 pub(crate) fn startup_pack_mode() -> crate::memory::PackMode {
     use crate::memory::PackMode;
     let full = crate::state::state_dir()
-        .and_then(|state| footnote_core::config::product_settings(&state, "memory"))
+        .and_then(|state| footnote_core::config::product_settings_arc(&state, "memory"))
         .is_ok_and(|settings| settings["startup_pack"] == "full");
     if full {
         PackMode::Full
@@ -450,8 +450,7 @@ fn serve_command(
 
 fn mcp_command(db: &Option<PathBuf>) -> Result<Value> {
     let db = require_db(db)?;
-    let (audit_path, key_path) = managed_audit(false, &None, &None)?;
-    let shared = crate::mcp::Shared::new_lazy_audit(db, audit_path, key_path);
+    let shared = crate::mcp::Shared::new_lazy_managed_audit(db, crate::state::audit_path()?);
     crate::daemon::proxy(&shared)?;
     Ok(Value::Null)
 }
@@ -1996,7 +1995,7 @@ fn diff_anchored_memories(
     let Ok(state) = crate::state::state_dir() else {
         return (vec![], vec![], vec![]);
     };
-    let enabled = footnote_core::config::product_settings(&state, "memory")
+    let enabled = footnote_core::config::product_settings_arc(&state, "memory")
         .map_or(true, |s| s["enabled"].as_bool().unwrap_or(true));
     if !enabled {
         return (vec![], vec![], vec![]);
@@ -2216,14 +2215,20 @@ pub(crate) fn code_db_fresh(root: &Path) -> Result<PathBuf> {
     }
     if footnote_code::sync::autosync_enabled() {
         let abs = canonical(root)?;
-        crate::code_pool::global_pool().evict(&db);
-        if let Ok(footnote_code::Reconciled::Background) = footnote_code::reconcile(
+        match footnote_code::reconcile(
             &abs,
             &db,
             CODE_SYNC_INLINE,
             std::time::Duration::from_secs(2),
         ) {
-            let _ = spawn_code_sync(&abs);
+            Ok(footnote_code::Reconciled::Synced(_)) => {
+                crate::code_pool::global_pool().evict(&db);
+            }
+            Ok(footnote_code::Reconciled::Background) => {
+                crate::code_pool::global_pool().evict(&db);
+                let _ = spawn_code_sync(&abs);
+            }
+            _ => {}
         }
     }
     Ok(db)

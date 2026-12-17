@@ -1198,6 +1198,43 @@ pub(crate) fn find_local(query: &str, limit: usize) -> Result<Value> {
     Ok(out)
 }
 
+/// Library-only variant of [`find_local`] for `joined_recall_response`, which replaces Memory and
+/// Code with its own joined products and only needs to know whether those two are `off`/`not_built`.
+pub(crate) fn find_local_library(query: &str, limit: usize) -> Result<Value> {
+    let query = query.trim();
+    ensure!(
+        !query.is_empty() && query.chars().count() <= 500,
+        "the query must hold 1 to 500 characters"
+    );
+    let timing = FindTiming::from_env();
+    let total_start = timing.start();
+    let state = crate::state::state_dir()?;
+    #[cfg(feature = "library")]
+    let models = {
+        let t_mod = timing.start();
+        let m = resolve_search_models(&state);
+        FindTiming::add(&timing.model_resolve_us, t_mod);
+        m
+    };
+    #[cfg(feature = "memory")]
+    let mem = off(&state, "memory")
+        .unwrap_or_else(|| json!({"product": "memory", "state": "ok", "results": []}));
+    #[cfg(not(feature = "memory"))]
+    let mem = not_built("memory");
+    #[cfg(feature = "library")]
+    let lib = library(&state, query, limit, &models, &timing);
+    #[cfg(not(feature = "library"))]
+    let lib = library(&state, query, limit, &timing);
+    #[cfg(feature = "code")]
+    let cd = off(&state, "code")
+        .unwrap_or_else(|| json!({"product": "code", "state": "ok", "results": []}));
+    #[cfg(not(feature = "code"))]
+    let cd = not_built("code");
+    let out = json!({"query": query, "products": [mem, lib, cd]});
+    timing.emit(total_start);
+    Ok(out)
+}
+
 /// What Memory and Library hold about a code symbol, added to `footnote code` answers (CODE-GRAPH-DESIGN.md section 12): past
 /// fixes and decisions that name it, and documentation passages about it. Keyword search only: a symbol name is an exact word,
 /// and a lookup must stay fast (no model load). A corpus whose derived lexical index is missing, behind or being built is

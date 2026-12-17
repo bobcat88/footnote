@@ -1471,17 +1471,13 @@ fn attach_bounded_related(v: &mut Value, mut related: Value, max_bytes: usize) -
 }
 
 #[cfg(all(feature = "code", feature = "memory"))]
-fn graph_root(g: &Path) -> Option<String> {
-    let c = Connection::open_with_flags(g, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY).ok()?;
+fn graph_root_in(c: &Connection) -> Option<String> {
     c.query_row("SELECT value FROM meta WHERE key='root'", [], |r| r.get(0))
         .ok()
 }
 
 #[cfg(feature = "code")]
-fn graph_has_file(g: &Path, norm_path: &str) -> bool {
-    let Ok(c) = Connection::open_with_flags(g, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY) else {
-        return false;
-    };
+fn graph_has_file_in(c: &Connection, norm_path: &str) -> bool {
     c.query_row(
         "SELECT count(*) > 0 FROM files WHERE path = ?1",
         [norm_path],
@@ -1548,7 +1544,14 @@ pub(super) fn joined_code(
     #[cfg(feature = "memory")]
     let roots: std::collections::HashMap<PathBuf, String> = graphs
         .iter()
-        .map(|g| (g.clone(), graph_root(g).unwrap_or_default()))
+        .map(|g| {
+            let root = crate::code_pool::global_pool()
+                .with_conn(g, |c| Ok(graph_root_in(c)))
+                .ok()
+                .flatten()
+                .unwrap_or_default();
+            (g.clone(), root)
+        })
         .collect();
     #[cfg(feature = "memory")]
     if let Some(proj) = project {
@@ -1595,8 +1598,27 @@ pub(super) fn joined_code(
         #[cfg(not(feature = "memory"))]
         let effective_scope = project;
 
+        // Query file-presence, outline, and symbol lookup on a single pooled connection per graph.
+        let (has_file, outline_res, lookup_res) = crate::code_pool::global_pool()
+            .with_conn(g, |c| {
+                let has_file = looks_like_file && graph_has_file_in(c, &norm_path);
+                let outline_res = has_file
+                    .then(|| footnote_code::outline_in(c, &norm_path))
+                    .transpose()
+                    .ok()
+                    .flatten();
+                let lookup_res = if is_symbol_query {
+                    let symbol = *segments.last().unwrap_or(&query);
+                    footnote_code::lookup_in(c, symbol, limit).ok()
+                } else {
+                    None
+                };
+                Ok((has_file, outline_res, lookup_res))
+            })
+            .unwrap_or((false, None, None));
+
         // 1. File path lookup: outline symbols + owning code-map block + scoped memory cross-links.
-        if looks_like_file && graph_has_file(g, &norm_path) {
+        if has_file {
             let block_name = block_of_path(&norm_path);
             if !blocks.iter().any(|b: &Value| b["name"] == block_name)
                 && let Ok(map) = footnote_code::map(g, 2, None)
@@ -1613,7 +1635,7 @@ pub(super) fn joined_code(
                 }
                 blocks.push(blk);
             }
-            if let Ok(outline) = footnote_code::outline(g, &norm_path) {
+            if let Some(outline) = outline_res {
                 for s in outline["symbols"]
                     .as_array()
                     .into_iter()
@@ -1645,43 +1667,40 @@ pub(super) fn joined_code(
         }
 
         // 2. Symbol lookup: exact or qualified identifier + scoped memory cross-links.
-        if is_symbol_query {
-            let symbol = *segments.last().unwrap_or(&query);
+        if let Some(v) = lookup_res {
             let qualifier = (segments.len() > 1).then(|| segments[..segments.len() - 1].join("::"));
-            if let Ok(v) = footnote_code::lookup(g, symbol, limit) {
-                for s in v["symbols"].as_array().into_iter().flatten() {
-                    let path_str = s["path"].as_str().unwrap_or_default();
-                    let sym_name = s["name"].as_str().unwrap_or_default();
-                    let sig = s["signature"].as_str().unwrap_or_default();
-                    if let Some(ref q) = qualifier {
-                        let ql = q.to_ascii_lowercase();
-                        let hay = format!("{path_str} {sig} {sym_name}").to_ascii_lowercase();
-                        if !hay.contains(&ql) && !ql.split("::").any(|part| hay.contains(part)) {
-                            continue;
-                        }
-                    }
-                    let block_name = block_of_path(path_str);
-                    let line = s["lines"][0].as_i64().unwrap_or(0);
-                    let title = format!(
-                        "{} {}",
-                        truncate_chars(s["kind"].as_str().unwrap_or(""), 20),
-                        truncate_chars(sym_name, 200)
-                    );
-                    let detail = format!("{}:{line}", truncate_chars(path_str, 400));
-                    if !seen_results.insert((title.clone(), detail.clone())) {
+            for s in v["symbols"].as_array().into_iter().flatten() {
+                let path_str = s["path"].as_str().unwrap_or_default();
+                let sym_name = s["name"].as_str().unwrap_or_default();
+                let sig = s["signature"].as_str().unwrap_or_default();
+                if let Some(ref q) = qualifier {
+                    let ql = q.to_ascii_lowercase();
+                    let hay = format!("{path_str} {sig} {sym_name}").to_ascii_lowercase();
+                    if !hay.contains(&ql) && !ql.split("::").any(|part| hay.contains(part)) {
                         continue;
                     }
-                    let (mem_ids, _) =
-                        code_cross_links(mem_conn, &[path_str, sym_name], effective_scope, limit);
-                    results.push(json!({
-                        "title": title,
-                        "detail": detail,
-                        "snippet": truncate_chars(sig, 300),
-                        "references": s["references"],
-                        "block": block_name,
-                        "links": {"memory_ids": mem_ids, "block": block_name},
-                    }));
                 }
+                let block_name = block_of_path(path_str);
+                let line = s["lines"][0].as_i64().unwrap_or(0);
+                let title = format!(
+                    "{} {}",
+                    truncate_chars(s["kind"].as_str().unwrap_or(""), 20),
+                    truncate_chars(sym_name, 200)
+                );
+                let detail = format!("{}:{line}", truncate_chars(path_str, 400));
+                if !seen_results.insert((title.clone(), detail.clone())) {
+                    continue;
+                }
+                let (mem_ids, _) =
+                    code_cross_links(mem_conn, &[path_str, sym_name], effective_scope, limit);
+                results.push(json!({
+                    "title": title,
+                    "detail": detail,
+                    "snippet": truncate_chars(sig, 300),
+                    "references": s["references"],
+                    "block": block_name,
+                    "links": {"memory_ids": mem_ids, "block": block_name},
+                }));
             }
         }
     }
