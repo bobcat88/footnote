@@ -1,7 +1,7 @@
 {
   "name": "footnote-launcher",
   "private": true,
-  "version": "0.28.3",
+  "version": "0.28.4",
   "license": "Apache-2.0",
   "type": "module",
   "scripts": {

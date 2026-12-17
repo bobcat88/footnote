@@ -256,6 +256,12 @@ pub fn valid_download_url(url: &str) -> bool {
 /// Read a small text file (`.sha256`, `.sig`) from a release: the address is checked before any request, a redirect may not
 /// leave HTTPS, and more than `MAX_TEXT_METADATA_BYTES` is refused.
 pub fn fetch_small_text(url: &str, user_agent: &str) -> Result<String> {
+    fetch_text_with_limit(url, user_agent, MAX_TEXT_METADATA_BYTES)
+}
+
+/// Read bounded UTF-8 metadata text (e.g. `.sha256`, `.sig`, or signed `plugins-manifest.json`) from a release: the
+/// address is checked before any request, a redirect may not leave HTTPS, and more than `max_bytes` is refused.
+pub fn fetch_text_with_limit(url: &str, user_agent: &str, max_bytes: u64) -> Result<String> {
     use std::io::Read as _;
     use ureq::ResponseExt as _;
     ensure!(
@@ -281,12 +287,12 @@ pub fn fetch_small_text(url: &str, user_agent: &str) -> Result<String> {
     response
         .into_body()
         .into_reader()
-        .take(MAX_TEXT_METADATA_BYTES + 1)
+        .take(max_bytes.saturating_add(1))
         .read_to_end(&mut bytes)
         .with_context(|| format!("read {url}"))?;
     ensure!(
-        bytes.len() as u64 <= MAX_TEXT_METADATA_BYTES,
-        "read {url}: more than {MAX_TEXT_METADATA_BYTES} bytes"
+        bytes.len() as u64 <= max_bytes,
+        "read {url}: more than {max_bytes} bytes"
     );
     String::from_utf8(bytes).with_context(|| format!("read {url}: not UTF-8 text"))
 }
