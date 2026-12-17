@@ -401,3 +401,82 @@ fn existing_encrypted_v5_store_migrates_to_v6_external_content_fts5() {
     )
     .unwrap();
 }
+
+#[test]
+fn existing_encrypted_v5_store_opens_read_only_and_copies_before_migration() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("v5_enc_ro.db");
+    let backup = dir.path().join("v5_enc_ro_backup.db");
+    let key = [0x43; 32];
+    {
+        let c = store::open_encrypted(&path, true, &key).unwrap();
+        c.execute_batch(
+            "DROP TRIGGER IF EXISTS chunks_ai;
+             DROP TRIGGER IF EXISTS chunks_ad;
+             DROP TRIGGER IF EXISTS chunks_au;
+             DROP TRIGGER IF EXISTS sources_status_au;
+             DROP TABLE search_fts;
+             DROP VIEW IF EXISTS search_fts_content;
+             ALTER TABLE chunks DROP COLUMN title;
+             CREATE VIRTUAL TABLE search_fts USING fts5(text,heading, tokenize='unicode61 remove_diacritics 2');
+             DROP TRIGGER IF EXISTS records_ai;
+             DROP TRIGGER IF EXISTS records_ad;
+             DROP TRIGGER IF EXISTS records_au;
+             DROP TABLE records_fts;
+             CREATE VIRTUAL TABLE records_fts USING fts5(body,tokenize='unicode61 remove_diacritics 2');
+             INSERT INTO sources(id,root,path,sha256,revision,status,extractor) VALUES(1,'','a.md','h1',1,'indexed','md');
+             INSERT INTO chunks(id,source_id,heading,page,line,text) VALUES(1,1,'H1',NULL,1,'encrypted legacy alpha');
+             INSERT INTO search_fts(rowid,text,heading) VALUES(1,'encrypted legacy alpha','H1');
+             INSERT INTO records(id,fingerprint,payload,payload_sha256,status,revision) VALUES(1,'fp1',json_object('root_cause','encrypted legacy gamma'),'sha1','validated',1);
+             INSERT INTO records_fts(rowid,body) VALUES(1,'encrypted legacy gamma');
+             PRAGMA user_version=5;",
+        )
+        .unwrap();
+    }
+    let before = std::fs::read(&path).unwrap();
+
+    let ro = store::open_encrypted_existing(&path, false, &key).unwrap();
+    assert!(ro.is_readonly(rusqlite::MAIN_DB).unwrap());
+    assert_eq!(
+        ro.pragma_query_value(None, "user_version", |r| r.get::<_, i64>(0))
+            .unwrap(),
+        5
+    );
+    let chunk_hits: i64 = ro
+        .query_row(
+            "SELECT count(*) FROM search_fts WHERE search_fts MATCH 'alpha'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(chunk_hits, 1);
+    let rec_hits: i64 = ro
+        .query_row(
+            "SELECT count(*) FROM records_fts WHERE records_fts MATCH 'gamma'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(rec_hits, 1);
+    assert_eq!(store::stats(&ro).unwrap()["schema"], 5);
+    drop(ro);
+    assert_eq!(std::fs::read(&path).unwrap(), before);
+
+    store::copy_encrypted(&path, &backup, &key).unwrap();
+    assert_eq!(std::fs::read(&path).unwrap(), before);
+    let ro_backup = store::open_encrypted_existing(&backup, false, &key).unwrap();
+    assert_eq!(
+        ro_backup
+            .pragma_query_value(None, "user_version", |r| r.get::<_, i64>(0))
+            .unwrap(),
+        5
+    );
+    drop(ro_backup);
+
+    let rw = store::open_encrypted_existing(&path, true, &key).unwrap();
+    assert_eq!(
+        rw.pragma_query_value(None, "user_version", |r| r.get::<_, i64>(0))
+            .unwrap(),
+        store::SCHEMA
+    );
+}
