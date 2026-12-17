@@ -47,7 +47,28 @@ const PRODUCT_NOTE = {
   not_a_symbol: "Code searches exact symbol names (e.g. fetch_page).",
 };
 
-export default function Palette() {
+function handleRovingKey(e, values, current, onSelect, roleSelector) {
+  let nextIdx = -1;
+  const idx = Math.max(0, values.indexOf(current));
+  if (e.key === "ArrowRight" || e.key === "ArrowDown") {
+    nextIdx = (idx + 1) % values.length;
+  } else if (e.key === "ArrowLeft" || e.key === "ArrowUp") {
+    nextIdx = (idx - 1 + values.length) % values.length;
+  } else if (e.key === "Home") {
+    nextIdx = 0;
+  } else if (e.key === "End") {
+    nextIdx = values.length - 1;
+  }
+  if (nextIdx < 0) return;
+  e.preventDefault();
+  onSelect(values[nextIdx]);
+  const container = e.currentTarget;
+  requestAnimationFrame(() => {
+    container.querySelectorAll(roleSelector)[nextIdx]?.focus();
+  });
+}
+
+export default function Palette({ run = footnote } = {}) {
   const initial = useMemo(() => parsePaletteParams(location.search, location.hash), []);
   const [mode, setMode] = useState(initial.mode); // "search" | "capture"
   const [query, setQuery] = useState(initial.mode === "search" ? initial.query : "");
@@ -63,6 +84,7 @@ export default function Palette() {
   const [captureError, setCaptureError] = useState(null);
   const [notice, setNotice] = useState(null);
 
+  const cardRef = useRef(null);
   const inputRef = useRef(null);
   const listRef = useRef(null);
   const seqRef = useRef(0);
@@ -93,7 +115,11 @@ export default function Palette() {
   }, [focusInput]);
 
   useEffect(() => {
-    const onFocus = () => focusInput();
+    const onFocus = () => {
+      if (!cardRef.current?.contains(document.activeElement)) {
+        focusInput();
+      }
+    };
     addEventListener("focus", onFocus);
     return () => removeEventListener("focus", onFocus);
   }, [focusInput]);
@@ -101,7 +127,7 @@ export default function Palette() {
   // Lightweight project list for Capture scope chips (skips git status via `--quick`).
   useEffect(() => {
     let live = true;
-    footnote("projects", "--quick")
+    run("projects", "--quick")
       .then((res) => {
         if (!live) return;
         const names = (res?.projects ?? [])
@@ -111,7 +137,7 @@ export default function Palette() {
       })
       .catch(() => {});
     return () => { live = false; };
-  }, []);
+  }, [run]);
 
   // Unified lookup across Memory, Library, and Code through `footnote find`.
   const runSearch = useCallback((raw) => {
@@ -122,7 +148,7 @@ export default function Palette() {
       return;
     }
     setSearchState((prev) => ({ ...prev, loading: true, error: null }));
-    footnote("find", "--", q).then(
+    run("find", "--", q).then(
       (data) => {
         if (seqRef.current !== id) return;
         setSearchState({ loading: false, data, error: null });
@@ -132,7 +158,7 @@ export default function Palette() {
         setSearchState({ loading: false, data: null, error: String(err) });
       },
     );
-  }, []);
+  }, [run]);
 
   const firstRunRef = useRef(true);
   useEffect(() => {
@@ -283,13 +309,34 @@ export default function Palette() {
       closePalette().catch(() => {});
       return;
     }
+    if (e.key === "Tab") {
+      const card = cardRef.current;
+      if (!card) return;
+      const focusables = [...card.querySelectorAll(
+        'button:not([disabled]), input:not([disabled]), [href], select:not([disabled]), textarea:not([disabled]), [tabindex]:not([tabindex="-1"])',
+      )].filter((el) => el.getAttribute("aria-hidden") !== "true" && el.tabIndex >= 0);
+      if (focusables.length === 0) return;
+      const first = focusables[0];
+      const last = focusables[focusables.length - 1];
+      const idx = focusables.indexOf(document.activeElement);
+      if (e.shiftKey) {
+        if (idx <= 0) {
+          e.preventDefault();
+          last.focus();
+        }
+      } else if (idx === -1 || idx >= focusables.length - 1) {
+        e.preventDefault();
+        first.focus();
+      }
+      return;
+    }
     if ((e.ctrlKey || e.altKey) && (e.key === "1" || e.key === "2")) {
       e.preventDefault();
       switchMode(e.key === "1" ? "search" : "capture");
       return;
     }
     if (mode === "capture") {
-      if (e.key === "Enter" && !e.shiftKey) {
+      if (e.key === "Enter" && !e.shiftKey && e.target === inputRef.current) {
         e.preventDefault();
         submitCapture();
       } else if (e.key === "Backspace" && !captureText && document.activeElement === inputRef.current) {
@@ -298,6 +345,8 @@ export default function Palette() {
       }
       return;
     }
+    const inInputOrList = e.target === inputRef.current || Boolean(e.target?.closest?.('[role="listbox"]'));
+    if (!inInputOrList) return;
     if (e.key === "ArrowDown") {
       e.preventDefault();
       setActive((cur) => moveSelection(cur, 1, items.length));
@@ -329,7 +378,7 @@ export default function Palette() {
 
   return (
     <div className="pal-shell" onKeyDown={onKeyDown}>
-      <div className="pal-card" role="dialog" aria-label="Footnote Quick Palette">
+      <div ref={cardRef} className="pal-card" role="dialog" aria-modal="true" aria-label="Footnote Quick Palette">
         <header className="pal-head">
           <span className={`pal-mode-ic${mode === "capture" ? " is-capture" : ""}`} aria-hidden="true">
             {mode === "capture" ? <Plus size={16} strokeWidth={2.1} /> : <SearchIcon size={16} strokeWidth={2} />}
@@ -360,11 +409,17 @@ export default function Palette() {
             value={mode === "capture" ? captureText : query}
             onChange={onInputChange}
           />
-          <div className="pal-modes" role="tablist" aria-label="Palette mode">
+          <div
+            className="pal-modes"
+            role="tablist"
+            aria-label="Palette mode"
+            onKeyDown={(e) => handleRovingKey(e, ["search", "capture"], mode, (m) => switchMode(m), '[role="tab"]')}
+          >
             <button
               type="button"
               role="tab"
               aria-selected={mode === "search"}
+              tabIndex={mode === "search" ? 0 : -1}
               className="pal-mode-btn"
               onClick={() => switchMode("search")}
             >
@@ -374,6 +429,7 @@ export default function Palette() {
               type="button"
               role="tab"
               aria-selected={mode === "capture"}
+              tabIndex={mode === "capture" ? 0 : -1}
               className="pal-mode-btn"
               onClick={() => switchMode("capture")}
             >
@@ -392,15 +448,21 @@ export default function Palette() {
         </header>
 
         {mode === "search" && trimmedQuery && (
-          <div className="pal-filters" role="tablist" aria-label="Filter results by product">
+          <div
+            className="pal-filters"
+            role="tablist"
+            aria-label="Filter results by product"
+            onKeyDown={(e) => handleRovingKey(e, SEARCH_FILTERS.map((f) => f.id), filter, setFilter, '[role="tab"]')}
+          >
             {SEARCH_FILTERS.map((f) => (
               <button
                 key={f.id}
                 type="button"
                 role="tab"
                 aria-selected={filter === f.id}
+                tabIndex={filter === f.id ? 0 : -1}
                 className="pal-filter"
-                onClick={() => { setFilter(f.id); focusInput(); }}
+                onClick={() => setFilter(f.id)}
               >
                 <span>{f.label}</span>
                 {searchState.data && <span className="pal-cnt mono">{counts[f.id]}</span>}
@@ -414,9 +476,9 @@ export default function Palette() {
             <CapturePanel
               projects={projects}
               scope={scope}
-              setScope={(s) => { setScope(s); focusInput(); }}
+              setScope={setScope}
               kind={kind}
-              setKind={(k) => { setKind(k); focusInput(); }}
+              setKind={setKind}
               parsed={parsedCapture}
               saving={saving}
               saved={saved}
@@ -457,17 +519,19 @@ export default function Palette() {
                           return (
                             <div
                               key={item.id}
-                              id={item.domId}
-                              role="option"
-                              aria-selected={isSelected}
                               className={`pal-row${isSelected ? " is-active" : ""}`}
                               onMouseEnter={() => setActive(idx)}
-                              onClick={() => activateItem(item, false)}
                             >
                               <span className={`pal-ic ${item.product}`} aria-hidden="true">
                                 <meta.Icon size={14} strokeWidth={1.9} />
                               </span>
-                              <div className="pal-row-main">
+                              <div
+                                id={item.domId}
+                                role="option"
+                                aria-selected={isSelected}
+                                className="pal-row-main"
+                                onClick={() => activateItem(item, false)}
+                              >
                                 <div className="pal-row-title">{item.title}</div>
                                 <div className="pal-row-meta mono">
                                   {item.memoryId != null && <span className="pal-id">#{item.memoryId}</span>}
@@ -479,7 +543,7 @@ export default function Palette() {
                                 <button
                                   type="button"
                                   className="pal-act"
-                                  tabIndex={-1}
+                                  tabIndex={isSelected ? 0 : -1}
                                   title="Copy (Enter)"
                                   aria-label={`Copy ${item.title}`}
                                   onClick={(e) => { e.stopPropagation(); copyItem(item); }}
@@ -489,7 +553,7 @@ export default function Palette() {
                                 <button
                                   type="button"
                                   className="pal-act"
-                                  tabIndex={-1}
+                                  tabIndex={isSelected ? 0 : -1}
                                   title={`Open in ${meta.label} (Shift+Enter)`}
                                   aria-label={`Open ${meta.label}`}
                                   onClick={(e) => { e.stopPropagation(); openInMain(item.route); }}
@@ -620,15 +684,22 @@ function CapturePanel({ projects, scope, setScope, kind, setKind, parsed, saving
     <div className="pal-capture">
       <div className="pal-cap-row">
         <span className="pal-cap-lbl">Scope</span>
-        <div className="pal-chips" role="radiogroup" aria-label="Memory scope">
-          {scopes.map((s) => {
+        <div
+          className="pal-chips"
+          role="radiogroup"
+          aria-label="Memory scope"
+          onKeyDown={(e) => handleRovingKey(e, scopes, scopes.includes(activeScope) ? activeScope : scopes[0], setScope, '[role="radio"]')}
+        >
+          {scopes.map((s, i) => {
             const selected = activeScope === s;
+            const focusable = selected || (!scopes.includes(activeScope) && i === 0);
             return (
               <button
                 key={s}
                 type="button"
                 role="radio"
                 aria-checked={selected}
+                tabIndex={focusable ? 0 : -1}
                 className={`pal-chip${selected ? " on" : ""}`}
                 onClick={() => setScope(s)}
               >
@@ -648,7 +719,12 @@ function CapturePanel({ projects, scope, setScope, kind, setKind, parsed, saving
 
       <div className="pal-cap-row">
         <span className="pal-cap-lbl">Kind</span>
-        <div className="pal-chips" role="radiogroup" aria-label="Memory kind">
+        <div
+          className="pal-chips"
+          role="radiogroup"
+          aria-label="Memory kind"
+          onKeyDown={(e) => handleRovingKey(e, MEMORY_KINDS.map((k) => k.id), parsed.kind, setKind, '[role="radio"]')}
+        >
           {MEMORY_KINDS.map((k) => {
             const selected = parsed.kind === k.id;
             return (
@@ -657,6 +733,7 @@ function CapturePanel({ projects, scope, setScope, kind, setKind, parsed, saving
                 type="button"
                 role="radio"
                 aria-checked={selected}
+                tabIndex={selected ? 0 : -1}
                 className={`pal-chip${selected ? " on" : ""}`}
                 title={k.hint}
                 onClick={() => setKind(k.id)}

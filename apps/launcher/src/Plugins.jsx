@@ -38,6 +38,21 @@ export default function Plugins() {
   const [header, setHeader] = useState(null); // Verify all result: { ok, text }
   const [live, setLive] = useState(""); // what the screen reader hears
   const cancelledRef = useRef(false); // the running download was cancelled here: its "cancelled" error is expected
+  const returnFocusRef = useRef(null);
+  const prevModalOpenRef = useRef(false);
+
+  const captureFocus = () => {
+    if (document.activeElement instanceof HTMLElement) returnFocusRef.current = document.activeElement;
+  };
+  const modalOpen = panel?.type === "consent" || panel?.type === "remove" || Boolean(upgrade) || Boolean(restart);
+  useEffect(() => {
+    if (prevModalOpenRef.current && !modalOpen) {
+      const el = returnFocusRef.current;
+      returnFocusRef.current = null;
+      if (el && el.isConnected && !el.disabled) el.focus();
+    }
+    prevModalOpenRef.current = modalOpen;
+  }, [modalOpen]);
 
   const reload = useCallback(() => setRound((r) => r + 1), []);
 
@@ -105,6 +120,7 @@ export default function Plugins() {
   const askInstall = (p) => {
     // A company pre-approval skips the offer in the engine: go straight to `--yes` so progress, Cancel and caching work.
     if (p.policy?.action === "pre_approve") return confirmInstall(p, { preApproved: true });
+    captureFocus();
     return run(p.id, "offer", async () => {
       setPanel(null);
       try {
@@ -221,6 +237,7 @@ export default function Plugins() {
     if (due.length > 0 && due.every((p) => p.policy?.action === "pre_approve")) {
       return confirmUpgrade(due.map((p) => p.id));
     }
+    captureFocus();
     return run(null, "upgrade-offer", async () => {
       try {
         const res = upgradeSummary(await footnote("plugins", "upgrade"));
@@ -369,7 +386,7 @@ export default function Plugins() {
               onConfirm={() => confirmInstall(p)}
               onCancel={() => cancelDownload(p.id)}
               onVerify={() => verify(p)}
-              onAskRemove={() => setPanel({ id: p.id, type: "remove" })}
+              onAskRemove={() => { captureFocus(); setPanel({ id: p.id, type: "remove" }); }}
               onRemove={() => remove(p)}
               onUpgrade={askUpgrade}
               onFileInstalled={(r, path) => {

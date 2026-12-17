@@ -46,7 +46,7 @@ export function Tip({ tip, children, side = "top", className = "" }) {
       onFocus={show} onBlur={hide} onKeyDown={(e) => e.key === "Escape" && hide()}>
       {child}
       {mounted && (
-        <span ref={ref} id={id} role="tooltip" popover="manual" className={`tip tip-${side}`} style={{ "--anchor": anchor }}>{tip}</span>
+        <div ref={ref} id={id} role="tooltip" popover="manual" className={`tip tip-${side}`} style={{ "--anchor": anchor }}>{tip}</div>
       )}
     </span>
   );
@@ -365,7 +365,8 @@ export function Scroll({ children, className = "", label, compact = false }) {
     const el = box.current;
     const rail = e.currentTarget.getBoundingClientRect();
     const f = Math.min(1, Math.max(0, (e.clientY - rail.top) / rail.height));
-    el.scrollTo({ top: f * el.scrollHeight - el.clientHeight / 2, behavior: smooth ? "smooth" : "instant" });
+    const reduceMotion = typeof matchMedia === "function" && matchMedia("(prefers-reduced-motion: reduce)").matches;
+    el.scrollTo({ top: f * el.scrollHeight - el.clientHeight / 2, behavior: smooth && !reduceMotion ? "smooth" : "instant" });
   };
   const point = (e) => {
     const r = e.currentTarget.getBoundingClientRect();

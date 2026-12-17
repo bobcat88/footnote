@@ -1,4 +1,4 @@
-import { cleanup, render, screen } from "@testing-library/react";
+import { cleanup, fireEvent, render, screen } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import Mini from "./Mini.jsx";
@@ -58,5 +58,25 @@ describe("Mini window", () => {
 
     expect(footnoteMock).toHaveBeenCalledWith("status", "--memory");
     expect(footnoteMock).not.toHaveBeenCalledWith("status");
+  });
+
+  it("Mini.to uses instant scroll behavior when prefers-reduced-motion is reduce", async () => {
+    const origMatchMedia = window.matchMedia;
+    window.matchMedia = vi.fn().mockImplementation((query) => ({
+      matches: query === "(prefers-reduced-motion: reduce)",
+      media: query,
+      addEventListener: vi.fn(),
+      removeEventListener: vi.fn(),
+    }));
+    footnoteMock.mockResolvedValue({});
+    try {
+      render(<Mini run={footnoteMock} poll={immediatePoll} />);
+      Element.prototype.scrollTo.mockClear();
+      fireEvent.keyDown(window, { key: "ArrowRight" });
+      expect(Element.prototype.scrollTo).toHaveBeenCalled();
+      expect(Element.prototype.scrollTo.mock.calls[0][0].behavior).toBe("instant");
+    } finally {
+      window.matchMedia = origMatchMedia;
+    }
   });
 });

@@ -562,7 +562,15 @@ export default function Usage() {
                   return (
                     <li key={`${l.agent}|${l.window}`}>
                       <span className="small"><b>{agentInfo(l.agent).label}</b> <span className="dimmed">{l.window}</span></span>
-                      <span className="meter" role="meter" aria-valuemin={0} aria-valuemax={100} aria-valuenow={Math.round(pct)} aria-label={`${agentInfo(l.agent).label} ${l.window} limit used`}>
+                      <span
+                        className="meter"
+                        role="meter"
+                        aria-valuemin={0}
+                        aria-valuemax={100}
+                        aria-valuenow={Math.round(pct)}
+                        aria-valuetext={`${Math.round(pct)}%, resets in ${resetsIn(l.resets_in_minutes)}`}
+                        aria-label={`${agentInfo(l.agent).label} ${l.window} limit used`}
+                      >
                         <span className={pct >= 90 ? "warn-fill" : ""} style={{ width: `${pct}%` }} />
                       </span>
                       <span className="mono small">{Math.round(pct)}%</span>
@@ -577,7 +585,11 @@ export default function Usage() {
           {segs.length > 0 && (
             <section className="usage-types">
               <h2 className="section">Tokens by type</h2>
-              <div className="stack-bar" role="img" aria-label="Token share by type">
+              <div
+                className="stack-bar"
+                role="img"
+                aria-label={`Token share by type: ${[...segs, ...saved].map((s) => `${s.k} ${tokens(s.n)}`).join(", ")}`}
+              >
                 {segs.map((s) => (
                   <span key={s.k} style={{ width: `${Math.max(0.4, (100 * s.n) / barTotal)}%`, background: s.color }} title={`${s.k}: ${tokens(s.n)}`} />
                 ))}

@@ -12,10 +12,11 @@ const KIND_ICON = { preference: Heart, fact: Lightbulb, fix: Wrench, session: Me
 /** A memory's kind as a pictogram in its own colour; the word is in the tooltip and for screen readers. */
 export function KindIcon({ kind, small }) {
   const Icon = KIND_ICON[kind] ?? Layers;
+  const label = kind || "memory";
   return (
     <Tip tip={kind}>
-      <span className={`kind-ic ${kind}`} role="img" aria-label={kind} style={small ? { width: 20, height: 20 } : undefined}>
-        <Icon size={small ? 11 : 13} strokeWidth={2} />
+      <span className={`kind-ic ${kind}`} role="img" aria-label={label} tabIndex={0} style={small ? { width: 20, height: 20 } : undefined}>
+        <Icon size={small ? 11 : 13} strokeWidth={2} aria-hidden="true" />
       </span>
     </Tip>
   );
