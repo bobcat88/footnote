@@ -5,6 +5,12 @@ Notable changes to Footnote, newest first. Versions follow semantic versioning, 
 Conventional Commits with git-cliff (`cliff.toml`) and are edited for readers; earlier entries were written by hand. A version's
 section is also its GitHub release notes.
 
+## 0.28.4 - 2026-12-17
+
+### Plugins & Reliability
+
+- **Raise signed `plugins-manifest.json` fetch cap & cache upgrade metadata**: allow signed `plugins-manifest.json` files up to `256 KiB` (keeping the `4 KiB` cap for `.sha256` and `.sig` files) and reuse the release metadata and verified manifest across plugins during `footnote plugins upgrade` so multi-plugin upgrades do not burst duplicate GitLab requests or reject multi-plugin manifests.
+
 ## 0.28.3 - 2026-12-17
 
 ### Release Packaging

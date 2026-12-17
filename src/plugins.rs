@@ -68,6 +68,7 @@ const MAX_RECEIPT_BYTES: u64 = 16 * 1024;
 /// The signed list of the plugin files a release ships (`scripts/plugins_manifest.py`).
 const MANIFEST_NAME: &str = "plugins-manifest.json";
 const MANIFEST_FORMAT: u32 = 1;
+const MAX_MANIFEST_BYTES: u64 = 256 * 1024;
 
 #[cfg(windows)]
 const GPU_ASSET: &str = "ggml-vulkan.dll";
@@ -711,11 +712,18 @@ struct ReleaseFiles {
 }
 
 /// `plugins-manifest.json` as `scripts/plugins_manifest.py` writes it.
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Clone, Deserialize)]
 struct Manifest {
     format: u32,
     version: String,
     plugins: Vec<ManifestEntry>,
+}
+
+/// Shared release metadata and verified manifest cache across a multi-plugin upgrade batch.
+#[derive(Default)]
+struct ReleaseCache {
+    releases: std::collections::HashMap<String, Value>,
+    manifests: std::collections::HashMap<(String, String, String), Manifest>,
 }
 
 /// One plugin file of a release.
@@ -730,17 +738,30 @@ struct ManifestEntry {
     sha256: String,
 }
 
-fn release_files(release_api_url: &str, spec: &PluginSpec) -> Result<ReleaseFiles> {
+fn release_files_cached(
+    release_api_url: &str,
+    spec: &PluginSpec,
+    cache: &mut ReleaseCache,
+) -> Result<ReleaseFiles> {
     let version = &spec.version;
-    let raw = crate::models::get_text(release_api_url, USER_AGENT).with_context(|| {
-        format!(
-            "could not read release v{version} on GitLab (the release or its {} may not be published yet)",
-            spec.name
-        )
-    })?;
-    let release: Value =
-        serde_json::from_str(&raw).context("GitLab release metadata is not valid JSON")?;
-    let assets = crate::update::asset_links(&release)
+    if !cache.releases.contains_key(release_api_url) {
+        let raw = crate::models::get_text(release_api_url, USER_AGENT).with_context(|| {
+            format!(
+                "could not read release v{version} on GitLab (the release or its {} may not be published yet)",
+                spec.name
+            )
+        })?;
+        let release: Value =
+            serde_json::from_str(&raw).context("GitLab release metadata is not valid JSON")?;
+        cache.releases.insert(release_api_url.to_string(), release);
+    }
+    let release = &cache.releases[release_api_url];
+    release_files_from(release, spec)
+}
+
+fn release_files_from(release: &Value, spec: &PluginSpec) -> Result<ReleaseFiles> {
+    let version = &spec.version;
+    let assets = crate::update::asset_links(release)
         .with_context(|| format!("release v{version} has no published assets yet"))?;
     let find = |wanted: &str| assets.iter().find(|a| a["name"].as_str() == Some(wanted));
     let url = |asset: &Value, of: &str, what: &str| -> Result<String> {
@@ -810,13 +831,18 @@ fn is_sha256(s: &str) -> bool {
 }
 
 /// Fetch the release's `plugins-manifest.json` and its `.sig`, check the signature before reading any field, then its format
-/// and version.
-fn verified_manifest(
+/// and version, caching verified manifests per `(manifest_url, sig_url, version)` in a batch.
+fn verified_manifest_cached(
     (manifest_url, sig_url): &(String, String),
     spec: &PluginSpec,
     ctx: &Ctx,
+    cache: &mut ReleaseCache,
 ) -> Result<Manifest> {
-    let raw = crate::signing::fetch_small_text(manifest_url, USER_AGENT)?;
+    let key = (manifest_url.clone(), sig_url.clone(), spec.version.clone());
+    if let Some(cached) = cache.manifests.get(&key) {
+        return Ok(cached.clone());
+    }
+    let raw = crate::signing::fetch_text_with_limit(manifest_url, USER_AGENT, MAX_MANIFEST_BYTES)?;
     let sig = crate::signing::fetch_small_text(sig_url, USER_AGENT)?;
     let manifest_sha = footnote_core::hash(raw.as_bytes());
     ctx.verify_asset(&sig, MANIFEST_NAME, &spec.version, &manifest_sha)
@@ -834,6 +860,7 @@ fn verified_manifest(
         manifest.version,
         spec.version
     );
+    cache.manifests.insert(key, manifest.clone());
     Ok(manifest)
 }
 
@@ -924,11 +951,22 @@ pub(crate) fn install_release(
     release_api_url: &str,
     ctx: &Ctx,
 ) -> Result<Installed> {
+    let mut cache = ReleaseCache::default();
+    install_release_cached(state, spec, release_api_url, ctx, &mut cache)
+}
+
+fn install_release_cached(
+    state: &Path,
+    spec: &PluginSpec,
+    release_api_url: &str,
+    ctx: &Ctx,
+    cache: &mut ReleaseCache,
+) -> Result<Installed> {
     use crate::signing::fetch_small_text;
     spec.validate()?;
     ensure_allowed(spec, policy_rule(spec, ctx.policy_file.clone())?.as_ref())?;
     let _lock = change_lock(state, spec)?;
-    let files = release_files(release_api_url, spec)?;
+    let files = release_files_cached(release_api_url, spec, cache)?;
     // Refuse a release whose signature does not cover a file's checksum before downloading anything.
     let mut checked = Vec::with_capacity(files.assets.len());
     for links in &files.assets {
@@ -948,7 +986,8 @@ pub(crate) fn install_release(
     }
     // `fetch_checksum` already held the main file's checksum to a SHA-256 pinned in the engine.
     if let Some(m) = &files.manifest {
-        let manifest = verified_manifest(m, spec, ctx).context("nothing was downloaded")?;
+        let manifest =
+            verified_manifest_cached(m, spec, ctx, cache).context("nothing was downloaded")?;
         for c in &mut checked {
             c.entry = Some(
                 manifest_entry(&manifest, spec, c.links.name, &c.expected)
@@ -1660,20 +1699,33 @@ fn upgrade_installed_with(
 
 /// Replace an installed plugin's file, recorded hash and receipt with the release at `release_api_url`. Unlike an install,
 /// it never turns anything on: the GPU add-on keeps `library.embed_gpu` as it was and no hardware is probed.
+fn upgrade_spec_cached(
+    state: &Path,
+    spec: &PluginSpec,
+    release_api_url: &str,
+    ctx: &Ctx,
+    cache: &mut ReleaseCache,
+) -> Result<Value> {
+    install_release_cached(state, spec, release_api_url, ctx, cache).map(|done| done.to_json(spec))
+}
+
+#[cfg(test)]
 fn upgrade_spec(
     state: &Path,
     spec: &PluginSpec,
     release_api_url: &str,
     ctx: &Ctx,
 ) -> Result<Value> {
-    install_release(state, spec, release_api_url, ctx).map(|done| done.to_json(spec))
+    let mut cache = ReleaseCache::default();
+    upgrade_spec_cached(state, spec, release_api_url, ctx, &mut cache)
 }
 
 /// `footnote plugins upgrade`.
 pub fn upgrade_installed(state: &Path, yes: bool) -> Value {
     let ctx = Ctx::runtime();
+    let mut cache = ReleaseCache::default();
     upgrade_installed_with(state, &catalog(), yes, ctx.policy_file.clone(), |spec| {
-        upgrade_spec(state, spec, &spec.release_api_url(), &ctx)
+        upgrade_spec_cached(state, spec, &spec.release_api_url(), &ctx, &mut cache)
     })
 }
 
@@ -3199,5 +3251,151 @@ mod tests {
         assert_eq!(removed["removed"], true);
         assert!(!expected_bin.exists());
         assert!(!receipt_path(&state, LANG_CPP).exists());
+    }
+
+    #[test]
+    fn signed_manifest_larger_than_4kib_is_accepted() {
+        let f = Fixture::new();
+        let spec = test_spec("0.28.4");
+        let bytes = b"payload-over-4kib-manifest";
+        let files = [(spec.asset_name, bytes.to_vec())];
+        let mut plugins = vec![json!({
+            "id": spec.id,
+            "platform": current_platform(),
+            "asset": spec.asset_name,
+            "version": spec.version,
+            "abi_version": spec.abi_version,
+            "size": bytes.len(),
+            "sha256": footnote_core::hash(bytes),
+        })];
+        for i in 0..30 {
+            plugins.push(json!({
+                "id": format!("extra-plugin-{i}"),
+                "platform": "linux-x64",
+                "asset": format!("libextra-{i}.so"),
+                "version": spec.version,
+                "abi_version": 1,
+                "size": 1234,
+                "sha256": "0".repeat(64),
+            }));
+        }
+        let manifest_raw = format!(
+            "{}\n",
+            serde_json::to_string_pretty(&json!({
+                "format": 1,
+                "version": spec.version,
+                "plugins": plugins,
+            }))
+            .unwrap()
+        );
+        assert!(
+            manifest_raw.len() > crate::signing::MAX_TEXT_METADATA_BYTES as usize,
+            "expected > 4 KiB manifest, got {} bytes",
+            manifest_raw.len()
+        );
+        let manifest_sig = sign_manifest(&f.pkcs8, &manifest_raw, &spec.version);
+        let server = multi_release(
+            &files,
+            &[],
+            sign_all(&f, &files, &spec.version),
+            Some((manifest_raw, manifest_sig)),
+        );
+        let out = f.install(&spec, &server, true).unwrap();
+        assert_eq!(out["installed"], true);
+        assert_eq!(out["result"]["manifest_verified"], true);
+    }
+
+    #[test]
+    fn upgrade_installed_reuses_release_and_manifest_across_plugins() {
+        let f = Fixture::new();
+        let state = f.state();
+        let p1_old = test_spec("0.28.3");
+        let p2_old = PluginSpec {
+            id: "second-plugin",
+            asset_name: "second-plugin.bin",
+            ..test_spec("0.28.3")
+        };
+        let p1_new = test_spec("0.28.4");
+        let p2_new = PluginSpec {
+            id: "second-plugin",
+            asset_name: "second-plugin.bin",
+            ..test_spec("0.28.4")
+        };
+
+        // Pre-install old versions cleanly via multi_release.
+        for spec in [&p1_old, &p2_old] {
+            let files = [(spec.asset_name, format!("old-{}", spec.id).into_bytes())];
+            let server = multi_release(&files, &[], sign_all(&f, &files, &spec.version), None);
+            f.install(spec, &server, true).unwrap();
+        }
+
+        let new_files = [
+            (p1_new.asset_name, b"new-one".to_vec()),
+            (p2_new.asset_name, b"new-two".to_vec()),
+        ];
+        let manifest_raw = format!(
+            "{}\n",
+            serde_json::to_string_pretty(&json!({
+                "format": 1,
+                "version": "0.28.4",
+                "plugins": [
+                    {
+                        "id": p1_new.id,
+                        "platform": current_platform(),
+                        "asset": p1_new.asset_name,
+                        "version": "0.28.4",
+                        "abi_version": p1_new.abi_version,
+                        "size": new_files[0].1.len(),
+                        "sha256": footnote_core::hash(&new_files[0].1),
+                    },
+                    {
+                        "id": p2_new.id,
+                        "platform": current_platform(),
+                        "asset": p2_new.asset_name,
+                        "version": "0.28.4",
+                        "abi_version": p2_new.abi_version,
+                        "size": new_files[1].1.len(),
+                        "sha256": footnote_core::hash(&new_files[1].1),
+                    },
+                ],
+            }))
+            .unwrap()
+        );
+        let manifest_sig = sign_manifest(&f.pkcs8, &manifest_raw, "0.28.4");
+        let server = multi_release(
+            &new_files,
+            &[],
+            sign_all(&f, &new_files, "0.28.4"),
+            Some((manifest_raw, manifest_sig)),
+        );
+
+        let ctx = f.ctx();
+        let release_url = format!("{}/release", server.base);
+        let mut cache = ReleaseCache::default();
+        let out = upgrade_installed_with(
+            &state,
+            &[p1_new.clone(), p2_new.clone()],
+            true,
+            ctx.policy_file.clone(),
+            |spec| upgrade_spec_cached(&state, spec, &release_url, &ctx, &mut cache),
+        );
+        assert_eq!(out["upgraded"].as_array().unwrap().len(), 2, "{out}");
+        assert_eq!(out["failed"].as_array().unwrap().len(), 0, "{out}");
+        let hits = server.hits();
+        assert_eq!(
+            hits.iter().filter(|h| *h == "/release").count(),
+            1,
+            "expected 1 /release fetch: {hits:?}"
+        );
+        assert_eq!(
+            hits.iter().filter(|h| *h == "/manifest").count(),
+            1,
+            "expected 1 /manifest fetch: {hits:?}"
+        );
+        assert_eq!(
+            hits.iter().filter(|h| *h == "/manifest.sig").count(),
+            1,
+            "expected 1 /manifest.sig fetch: {hits:?}"
+        );
     }
 }
