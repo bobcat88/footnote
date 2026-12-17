@@ -825,6 +825,103 @@ mod tests {
         assert!(!texts.contains(&"nested `src/main.rs`"), "{texts:?}");
         Ok(())
     }
+
+    #[test]
+    fn memories_anchored_to_code_are_found_by_symbol_or_file_and_forgotten_excluded() -> Result<()>
+    {
+        let dir = tempfile::tempdir()?;
+        let mut c = footnote_search::store::open(&dir.path().join("mem.db"), true)?;
+        let stored = remember(
+            &mut c,
+            &json!([
+                {
+                    "text": "The usage reader counts Codex limits.",
+                    "kind": "fact",
+                    "scope": "footnote",
+                    "observed_at": "2026-11-17",
+                    "code": ["src\\usage.rs", "./claude_line"]
+                },
+                {
+                    "text": "Unanchored note.",
+                    "kind": "fact",
+                    "scope": "footnote",
+                    "observed_at": "2026-11-17"
+                }
+            ]),
+            &[],
+            "cli",
+        )?;
+        assert_eq!(
+            stored["stored"][0]["code"],
+            json!(["claude_line", "src/usage.rs"])
+        );
+        let by = |c: &Connection, anchors: &[&str]| {
+            let anchors: Vec<String> = anchors.iter().map(|s| s.to_string()).collect();
+            anchored(c, &anchors, 5).unwrap()
+        };
+        assert_eq!(by(&c, &["src/usage.rs"]).len(), 1);
+        assert_eq!(by(&c, &["claude_line", "src/usage.rs"]).len(), 1);
+        assert!(by(&c, &["src/find.rs"]).is_empty());
+        let under = |f: &str| anchored_under(&c, f, None, 5).unwrap().0;
+        assert_eq!(
+            (
+                under("src"),
+                under("sr"),
+                under("src/usage.rs"),
+                under("crates")
+            ),
+            (1, 0, 1, 0)
+        );
+        let id = stored["stored"][0]["id"].as_i64().unwrap();
+        crate::forget(&mut c, id)?;
+        assert!(
+            by(&c, &["src/usage.rs"]).is_empty(),
+            "a forgotten memory is not returned"
+        );
+        let bad = remember(
+            &mut c,
+            &json!([{
+                "text": "x",
+                "kind": "fact",
+                "scope": "footnote",
+                "observed_at": "2026-11-17",
+                "code": "src/usage.rs"
+            }]),
+            &[],
+            "cli",
+        );
+        assert!(
+            bad.unwrap_err()
+                .to_string()
+                .contains("`code` must be an array")
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn anchored_in_scope_respects_project_boundaries_and_prefers_fixes() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let mut c = footnote_search::store::open(&dir.path().join("mem.db"), true)?;
+        remember(
+            &mut c,
+            &json!([
+                {"text": "Fact about main entrypoint.", "kind": "fact", "scope": "footnote", "observed_at": "2026-11-18", "code": ["src/main.rs"]},
+                {"text": "Fix: moved 8MB stack thread to main.", "kind": "fix", "scope": "footnote", "observed_at": "2026-11-17", "code": ["src/main.rs"]},
+                {"text": "Global fix on shared helper.", "kind": "fix", "scope": "global", "observed_at": "2026-11-16", "code": ["src/main.rs"]},
+                {"text": "Other project crash in main.", "kind": "fix", "scope": "other-repo", "observed_at": "2026-11-20", "code": ["src/main.rs"]},
+            ]),
+            &[],
+            "cli",
+        )?;
+        let hits = anchored_in_scope(&c, &["./src\\main.rs".into()], Some("footnote"), 10)?;
+        assert_eq!(hits.len(), 3, "{hits:?}");
+        assert!(hits.iter().all(|h| h["scope"] != "other-repo"), "{hits:?}");
+        assert_eq!(hits[0]["kind"], "fix", "{hits:?}");
+        assert_eq!(hits[1]["kind"], "fix", "{hits:?}");
+        assert_eq!(hits[2]["kind"], "fact", "{hits:?}");
+        assert_eq!(hits[0]["match"], "anchor", "{hits:?}");
+        Ok(())
+    }
 }
 
 #[cfg(test)]

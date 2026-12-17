@@ -3025,4 +3025,34 @@ end
         let looked = crate::lookup(&db, "targetFn", 10).unwrap();
         assert_eq!(looked["stale"], json!(["src/use.js"]), "{looked}");
     }
+
+    #[test]
+    fn body_slice_caps_enforced_for_long_functions() {
+        let dir = tempfile::tempdir().unwrap();
+        let repo = dir.path().join("repo");
+        let db = dir.path().join("code.db");
+        fs::create_dir_all(repo.join("src")).unwrap();
+
+        let mut long_fn = String::from("pub fn mega_fn(mut x: i64) -> i64 {\n");
+        for i in 0..190 {
+            long_fn.push_str(&format!("    x += {i};\n"));
+        }
+        long_fn.push_str("    x\n}\n");
+        fs::write(repo.join("src/long.rs"), long_fn).unwrap();
+        crate::index_parser(&repo, &db).unwrap();
+
+        let (v, _) = graph_read(&db, &repo, "mega_fn", ReadOptions::default()).unwrap();
+        let sym = &v["symbols"][0];
+        assert_eq!(sym["body_cut_at"], 150, "{sym}");
+        assert_eq!(sym["body"].as_str().unwrap().lines().count(), 150);
+
+        let tight = ReadOptions {
+            max_body_bytes: 128,
+            ..ReadOptions::default()
+        };
+        let (v_tight, _) = graph_read(&db, &repo, "mega_fn", tight).unwrap();
+        let sym_tight = &v_tight["symbols"][0];
+        assert_eq!(sym_tight["body_truncated_bytes"], true, "{sym_tight}");
+        assert!(sym_tight["body"].as_str().unwrap().len() <= 128);
+    }
 }

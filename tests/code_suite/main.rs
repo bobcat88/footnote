@@ -1,3 +1,6 @@
+#[path = "../common/mod.rs"]
+mod common;
+
 #[cfg(feature = "code")]
 mod code;
 #[cfg(feature = "code")]

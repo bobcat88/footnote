@@ -304,3 +304,75 @@ pub(super) fn parse_fixed_width_table(lines: &[&str]) -> Option<(&'static str, V
     (parsed.len() >= 12 && mismatches * 10 <= parsed.len())
         .then(|| ("fixed-width", build_tabular_rows(&keys, parsed)))
 }
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn tabular_csv_markdown_and_fixed_width_preserve_anomalies_and_guard_secrets() {
+        let csv = "id,service,region,status,latency_ms\n".to_string()
+            + &(0..120)
+                .map(|i| {
+                    let st = if i == 60 { "ERROR_TIMEOUT" } else { "ok" };
+                    let lat = if i == 75 { 9850 } else { 12 + (i % 5) };
+                    format!("{i},billing-api,eu-west-1,{st},{lat}")
+                })
+                .collect::<Vec<_>>()
+                .join("\n");
+        let csv_txt = filter_tabular(&csv).expect("compacts csv");
+        assert!(csv_txt.len() < csv.len(), "{csv_txt}");
+        assert!(csv_txt.contains("table (csv): 120 items"), "{csv_txt}");
+        assert!(
+            csv_txt.contains("ERROR_TIMEOUT") && csv_txt.contains("9850"),
+            "{csv_txt}"
+        );
+
+        let md = "| id | worker | status | latency |\n|---|---|---|---|\n".to_string()
+            + &(0..100)
+                .map(|i| {
+                    let st = if i == 45 { "FAIL" } else { "pass" };
+                    let lat = if i == 65 { 4200 } else { 20 + (i % 4) };
+                    format!("| {i} | idx-{i} | {st} | {lat} |")
+                })
+                .collect::<Vec<_>>()
+                .join("\n");
+        let md_txt = filter_tabular(&md).expect("compacts markdown");
+        assert!(md_txt.len() < md.len(), "{md_txt}");
+        assert!(md_txt.contains("table (markdown): 100 items"), "{md_txt}");
+        assert!(
+            md_txt.contains("FAIL") && md_txt.contains("4200"),
+            "{md_txt}"
+        );
+
+        let kubectl = "NAME                            READY   STATUS             RESTARTS   AGE\n"
+            .to_string()
+            + &(0..120)
+                .map(|i| {
+                    if i == 88 {
+                        format!(
+                            "{:<32}0/1     CrashLoopBackOff   14         2m",
+                            format!("api-pod-{i}")
+                        )
+                    } else {
+                        format!(
+                            "{:<32}1/1     Running            0          14d",
+                            format!("api-pod-{i}")
+                        )
+                    }
+                })
+                .collect::<Vec<_>>()
+                .join("\n");
+        let k_txt = filter_tabular(&kubectl).expect("compacts fixed-width");
+        assert!(k_txt.len() < kubectl.len(), "{k_txt}");
+        assert!(k_txt.contains("table (fixed-width): 120 items"), "{k_txt}");
+        assert!(
+            k_txt.contains("CrashLoopBackOff") && k_txt.contains("api-pod-88"),
+            "{k_txt}"
+        );
+
+        let sec_csv = csv.replace("eu-west-1", "token=ghp_1234567890abcdef1234567890abcdef");
+        assert!(filter_tabular(&sec_csv).is_none());
+    }
+}

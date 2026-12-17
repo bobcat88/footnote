@@ -129,14 +129,16 @@ fn an_agent_gets_working_tools_and_automatic_security_state() {
     assert_no_daemon_spawned(&state);
 }
 
+/// Dry-run writes nothing, then real install registers detected agents so the user does not hand-edit files.
 #[test]
-fn install_dry_run_writes_nothing() {
+fn install_dry_run_and_registers_detected_agents() {
     let t = tmp();
     let db = fixture(&t);
     let home = t.path().join("home");
     fs::create_dir_all(home.join(".codex")).unwrap();
+    fs::create_dir_all(home.join(".gemini/config")).unwrap();
 
-    let out = bin()
+    let dry = bin()
         .env("USERPROFILE", &home)
         .env("HOME", &home)
         .arg("--db")
@@ -144,8 +146,8 @@ fn install_dry_run_writes_nothing() {
         .args(["install", "--dry-run"])
         .output()
         .unwrap();
-    assert!(out.status.success(), "{out:?}");
-    let report: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert!(dry.status.success(), "{dry:?}");
+    let report: Value = serde_json::from_slice(&dry.stdout).unwrap();
     assert_eq!(report["dry_run"], true);
     // Windows registers a logon task (dry run: nothing created); elsewhere registration is manual for now.
     let expected = if cfg!(windows) {
@@ -158,16 +160,10 @@ fn install_dry_run_writes_nothing() {
         !home.join(".codex/config.toml").exists(),
         "dry run wrote an agent config"
     );
-}
-
-/// The install path really writes config, so the user does not hand-edit files.
-#[test]
-fn install_registers_detected_agents() {
-    let t = tmp();
-    let db = fixture(&t);
-    let home = t.path().join("home");
-    fs::create_dir_all(home.join(".codex")).unwrap();
-    fs::create_dir_all(home.join(".gemini/config")).unwrap();
+    assert!(
+        !home.join(".gemini/config/mcp_config.json").exists(),
+        "dry run wrote an agent config"
+    );
 
     let out = bin()
         .env("USERPROFILE", &home)

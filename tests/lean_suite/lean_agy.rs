@@ -159,27 +159,21 @@ fn antigravity_unchanged_reread_guard_denies_hot_repeat_and_respects_all_fail_op
             "plaintext conversationId leaked: {raw}"
         );
     }
-}
 
-#[test]
-fn antigravity_write_file_also_invalidates_cached_read_and_missing_step_idx_still_works() {
-    let tmp = TempDir::new().unwrap();
-    let state = tmp.path().join("state");
-    let file = tmp.path().join("config.toml");
-    fs::write(&file, "mode = \"fast\"\n").unwrap();
-    let path_str = file.to_string_lossy().into_owned();
-
-    // Without stepIdx, the fallback monotonic counter tracks steps cleanly.
+    // 10. Without stepIdx, the fallback monotonic counter tracks steps cleanly, and write_file invalidates the entry.
+    let cfg = tmp.path().join("config.toml");
+    fs::write(&cfg, "mode = \"fast\"\n").unwrap();
+    let cfg_str = cfg.to_string_lossy().into_owned();
     assert_eq!(
         run_lean_hook(
             &state,
-            &agy_read_event("conv-nostep", None, json!({"Path": path_str}))
+            &agy_read_event("conv-nostep", None, json!({"Path": cfg_str}))
         ),
         json!({"decision": "allow"})
     );
     let repeat = run_lean_hook(
         &state,
-        &agy_read_event("conv-nostep", None, json!({"Path": path_str})),
+        &agy_read_event("conv-nostep", None, json!({"Path": cfg_str})),
     );
     assert_eq!(repeat["decision"], "deny", "{repeat}");
     assert!(
@@ -189,14 +183,12 @@ fn antigravity_write_file_also_invalidates_cached_read_and_missing_step_idx_stil
             .contains("unchanged since step 1"),
         "{repeat}"
     );
-
-    // write_file invalidates the entry immediately.
     let write_ev = json!({
         "hookEventName": "PreToolUse",
         "conversationId": "conv-nostep",
         "toolCall": {
             "name": "write_file",
-            "args": {"Path": path_str}
+            "args": {"Path": cfg_str}
         }
     });
     assert_eq!(
@@ -206,7 +198,7 @@ fn antigravity_write_file_also_invalidates_cached_read_and_missing_step_idx_stil
     assert_eq!(
         run_lean_hook(
             &state,
-            &agy_read_event("conv-nostep", None, json!({"Path": path_str}))
+            &agy_read_event("conv-nostep", None, json!({"Path": cfg_str}))
         ),
         json!({"decision": "allow"})
     );
@@ -327,13 +319,8 @@ fn antigravity_large_indexed_code_file_gets_outline_and_grep_search_gets_guidanc
         run_lean_hook(&state, &grep_unindexed),
         json!({"decision": "allow"})
     );
-}
 
-#[cfg(feature = "code")]
-#[test]
-fn antigravity_huge_unindexed_file_gets_read_cap_summary_with_start_end_hint() {
-    let tmp = TempDir::new().unwrap();
-    let state = tmp.path().join("state");
+    // 5. Huge unindexed file gets read-cap summary with StartLine/EndLine hint.
     let log_file = tmp.path().join("huge.log");
     let body: String = (1..=2500).map(|i| format!("log line {i}\n")).collect();
     fs::write(&log_file, body).unwrap();
@@ -343,8 +330,7 @@ fn antigravity_huge_unindexed_file_gets_read_cap_summary_with_start_end_hint() {
         json!({"type": "USER_INPUT", "content": "Investigate the failure"}).to_string(),
     )
     .unwrap();
-
-    let ev = json!({
+    let cap_ev = json!({
         "hookEventName": "PreToolUse",
         "conversationId": "conv-cap",
         "stepIdx": 1,
@@ -354,11 +340,11 @@ fn antigravity_huge_unindexed_file_gets_read_cap_summary_with_start_end_hint() {
             "args": {"Path": log_file.to_string_lossy()}
         }
     });
-    let resp = run_lean_hook(&state, &ev);
-    assert_eq!(resp["decision"], "deny", "{resp}");
-    let reason = resp["reason"].as_str().unwrap();
-    assert!(reason.contains("2500 lines"), "{reason}");
-    assert!(reason.contains("StartLine and EndLine"), "{reason}");
+    let cap_resp = run_lean_hook(&state, &cap_ev);
+    assert_eq!(cap_resp["decision"], "deny", "{cap_resp}");
+    let cap_reason = cap_resp["reason"].as_str().unwrap();
+    assert!(cap_reason.contains("2500 lines"), "{cap_reason}");
+    assert!(cap_reason.contains("StartLine and EndLine"), "{cap_reason}");
 }
 
 #[test]

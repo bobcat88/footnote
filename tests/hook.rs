@@ -1087,46 +1087,6 @@ fn pack_recall_save_and_stop_loop_match_the_existing_contract() {
 }
 
 #[test]
-fn remember_aliases_and_legacy_state_keep_only_counters() {
-    let t = tempfile::tempdir().unwrap();
-    let state = t.path();
-    fs::create_dir(state.join("memory-hook")).unwrap();
-    fs::write(state.join("memory-hook/s2.json"), json!({"turns":2,"asked_at":0,"embed":false,"cwd":"secret folder","transcript":"secret text"}).to_string()).unwrap();
-    hook(
-        state,
-        json!({"hookEventName":"UserPromptSubmit","sessionId":"s2","workspaceRoot":env!("CARGO_MANIFEST_DIR"),"userPrompt":"/remember"}),
-    );
-    let mut legacy = read(&state.join("memory-hook/s2.json"));
-    assert!(
-        legacy
-            .as_object_mut()
-            .unwrap()
-            .remove("started_at")
-            .unwrap()
-            .is_u64()
-    );
-    assert_eq!(
-        legacy,
-        json!({"turns":3,"asked_at":0,"embed":true,"shown":[],"handoff_asked":false})
-    );
-    assert_eq!(
-        hook(state, json!({"hookEventName":"Stop","sessionId":"s2"})),
-        ""
-    );
-    assert_eq!(read(&state.join("memory-hook/s2.json"))["embed"], false);
-    hook(
-        state,
-        json!({"hook_event_name":"UserPromptSubmit","session_id":"../bad:id","prompt":"private prompt"}),
-    );
-    assert!(state.join("memory-hook/___bad_id.json").exists());
-    assert!(
-        !fs::read_to_string(state.join("memory-hook/___bad_id.json"))
-            .unwrap()
-            .contains("private prompt")
-    );
-}
-
-#[test]
 fn invalid_events_settings_and_database_fail_open_without_retaining_input() {
     let t = tempfile::tempdir().unwrap();
     let state = t.path();
@@ -1172,29 +1132,53 @@ fn missing_database_and_command_prompts_do_not_inject_context() {
     let state = t.path();
     assert_eq!(hook(state, event("SessionStart", "")), "");
     assert!(!state.join("memory.db").exists());
+
+    // Legacy state file keeps only counters; `/remember` aliases arm embed and bad session IDs are sanitized.
+    fs::create_dir_all(state.join("memory-hook")).unwrap();
+    fs::write(
+        state.join("memory-hook/s2.json"),
+        json!({"turns":2,"asked_at":0,"embed":false,"cwd":"secret folder","transcript":"secret text"})
+            .to_string(),
+    )
+    .unwrap();
+    hook(
+        state,
+        json!({"hookEventName":"UserPromptSubmit","sessionId":"s2","workspaceRoot":env!("CARGO_MANIFEST_DIR"),"userPrompt":"/remember"}),
+    );
+    let mut legacy = read(&state.join("memory-hook/s2.json"));
+    assert!(
+        legacy
+            .as_object_mut()
+            .unwrap()
+            .remove("started_at")
+            .unwrap()
+            .is_u64()
+    );
+    assert_eq!(
+        legacy,
+        json!({"turns":3,"asked_at":0,"embed":true,"shown":[],"handoff_asked":false})
+    );
+    assert_eq!(
+        hook(state, json!({"hookEventName":"Stop","sessionId":"s2"})),
+        ""
+    );
+    assert_eq!(read(&state.join("memory-hook/s2.json"))["embed"], false);
+    hook(
+        state,
+        json!({"hook_event_name":"UserPromptSubmit","session_id":"../bad:id","prompt":"private prompt"}),
+    );
+    assert!(state.join("memory-hook/___bad_id.json").exists());
+    assert!(
+        !fs::read_to_string(state.join("memory-hook/___bad_id.json"))
+            .unwrap()
+            .contains("private prompt")
+    );
+
     seed(state, &[]);
     for prompt in ["", "  ", "/help", "/remember"] {
         assert_eq!(hook(state, event("UserPromptSubmit", prompt)), "");
     }
     assert_eq!(read(&state.join("memory-hook/s1.json"))["turns"], 4);
-}
-
-#[test]
-fn hook_metrics_respect_settings_and_report_recall_failure() {
-    let t = tempfile::tempdir().unwrap();
-    let state = t.path();
-    fs::write(state.join("memory.json"), r#"{"metrics":true}"#).unwrap();
-    fs::write(state.join("memory.db"), "bad db").unwrap();
-    assert_eq!(hook(state, event("UserPromptSubmit", "private prompt")), "");
-    let rows: Vec<Value> = fs::read_to_string(state.join("metrics.jsonl"))
-        .unwrap()
-        .lines()
-        .map(|s| serde_json::from_str(s).unwrap())
-        .collect();
-    assert_eq!(rows.len(), 1);
-    assert_eq!(rows[0]["span"], "hook.recall");
-    assert_eq!(rows[0]["ok"], false);
-    assert!(!rows[0].to_string().contains("private prompt"));
 }
 
 #[test]
@@ -1903,49 +1887,23 @@ fn skills_are_suggested_only_when_on_and_matching() {
         .trim()
         .is_empty()
     );
+    // #278/#469: prompts starting with >500 bytes of pasted logs/stack traces still match the skill stated at the end.
+    let log_block = "Traceback (most recent call last):\n  at Module._compile (node:internal/modules/cjs/loader:1469:14)\n".repeat(10);
+    assert!(log_block.len() > 700);
+    let long_prompt =
+        format!("```\n{log_block}```\nPlease add a CSS transition to the dropdown modal.");
+    let long_out = hook(state, event_in("s-long", "UserPromptSubmit", &long_prompt));
+    assert!(
+        long_out.contains("css-transitions") && long_out.contains("SKILL.md"),
+        "{long_out}"
+    );
+    assert!(!long_out.contains("sql-queries"), "{long_out}");
+
     command(state)
         .args(["skills", "remove", "web"])
         .assert()
         .success();
     assert!(!hook(state, event_in("s2", "UserPromptSubmit", prompt)).contains("css-transitions"));
-}
-
-/// #278/#469: prompts starting with >500 bytes of pasted logs/stack traces still match the skill stated at the end.
-#[test]
-fn skill_task_query_extracts_task_after_long_logs_in_hook() {
-    let t = tempfile::tempdir().unwrap();
-    let state = t.path();
-    let skills = state.join("my-skills");
-    for (name, desc) in [
-        (
-            "css-transitions",
-            "Add CSS transitions to dropdowns, modals and toasts.",
-        ),
-        ("sql-queries", "Write and tune SQL queries for Postgres."),
-    ] {
-        fs::create_dir_all(skills.join(name)).unwrap();
-        fs::write(
-            skills.join(name).join("SKILL.md"),
-            format!("---\nname: {name}\ndescription: >-\n  {desc}\n---\n# Body\nLong body text.\n"),
-        )
-        .unwrap();
-    }
-    command(state)
-        .args(["skills", "index", "web"])
-        .arg(&skills)
-        .assert()
-        .success();
-    fs::write(state.join("memory.json"), r#"{"skills":true}"#).unwrap();
-
-    let log_block = "Traceback (most recent call last):\n  at Module._compile (node:internal/modules/cjs/loader:1469:14)\n".repeat(10);
-    assert!(log_block.len() > 700);
-    let prompt = format!("```\n{log_block}```\nPlease add a CSS transition to the dropdown modal.");
-    let out = hook(state, event("UserPromptSubmit", &prompt));
-    assert!(
-        out.contains("css-transitions") && out.contains("SKILL.md"),
-        "{out}"
-    );
-    assert!(!out.contains("sql-queries"), "{out}");
 }
 
 /// #443: a suggested skill is watched in the session file; at Stop its read and script runs are logged with names and
@@ -2463,12 +2421,31 @@ fn skill_mute_stops_suggesting_skills_never_read() {
         serde_json::from_slice::<Value>(&out).unwrap()["muted"].clone()
     };
 
-    for _ in 0..10 {
-        assert!(session(&other_agent), "unreadable sessions never mute");
-    }
-    for _ in 0..10 {
-        assert!(session(&claude_reply));
-    }
+    // Unreadable agent transcript does not count as checked and never mutes.
+    assert!(session(&other_agent), "unreadable sessions never mute");
+    let log_path = state.join("memory-hook/skill-outcomes.jsonl");
+    assert!(
+        !fs::read_to_string(&log_path)
+            .unwrap_or_default()
+            .contains("\"checked\""),
+        "unreadable session must not log checked"
+    );
+    // Seed 9 prior unread `checked` outcomes (full 10/12 hysteresis is covered by src/skills.rs unit test),
+    // so 1 unread Claude session triggers the 10th checked outcome and mutes the skill.
+    fs::create_dir_all(log_path.parent().unwrap()).unwrap();
+    let seeded: String = (1..=9)
+        .map(|i| {
+            format!(
+                "{}\n",
+                json!({"skill": "css-transitions", "theme": "web", "project": "footnote", "event": "checked", "t": i})
+            )
+        })
+        .collect();
+    fs::write(&log_path, seeded).unwrap();
+    assert!(
+        session(&claude_reply),
+        "10th suggestion lands and Stop mutes it"
+    );
     assert!(!session(&claude_reply), "muted after 10 unread suggestions");
     assert!(muted().get("css-transitions").is_some());
 
@@ -2478,15 +2455,21 @@ fn skill_mute_stops_suggesting_skills_never_read() {
         .success();
     assert!(muted().get("css-transitions").is_none());
     assert!(session(&claude_read), "suggested again, and read this time");
-    for _ in 0..12 {
-        assert!(session(&claude_reply), "one read keeps it");
-    }
+    assert!(session(&claude_reply), "one read keeps it unmuted");
 }
 
 #[test]
 fn binding_subagent_pack_and_pointer_packing_stay_compact_without_leaking_text() {
     let t = tempfile::tempdir().unwrap();
     let state = t.path();
+    // #239: compact `"binding"` subagent pack omits Lean B rules even before a DB exists.
+    fs::write(
+        state.join("memory.json"),
+        r#"{"lean_rules":true,"subagent_context":"binding"}"#,
+    )
+    .unwrap();
+    assert_eq!(hook(state, event_in("lb4", "SessionStart", "")), "");
+
     let long_fact_1 = format!("Rust workspace layout detail one: {}", "x".repeat(160));
     let long_fact_2 = format!("Rust workspace layout detail two: {}", "y".repeat(160));
     let long_fact_3 = format!("Rust workspace layout detail three: {}", "z".repeat(160));
@@ -2525,10 +2508,11 @@ fn binding_subagent_pack_and_pointer_packing_stay_compact_without_leaking_text()
     assert_eq!(mems.len(), 1);
     assert_eq!(mems[0]["kind"], "preference");
 
-    // 2. Hook `subagent_context: "binding"` + `pointer_packing: true` + `metrics: true`.
+    // 2. Hook `subagent_context: "binding"` + `lean_rules: true` + `pointer_packing: true` + `metrics: true`.
     fs::write(
         state.join("memory.json"),
         json!({
+            "lean_rules": true,
             "subagent_context": "binding",
             "pointer_packing": true,
             "recall_full_top_k": 2,
@@ -2548,6 +2532,10 @@ fn binding_subagent_pack_and_pointer_packing_stay_compact_without_leaking_text()
         "{pack}"
     );
     assert!(pack.contains("decision rule"), "{pack}");
+    assert!(
+        !pack.contains("Code ladder"),
+        "binding pack omits Lean B rules: {pack}"
+    );
     assert!(
         !pack.contains("Session summary"),
         "binding pack excludes sessions: {pack}"
@@ -2591,27 +2579,6 @@ fn binding_subagent_pack_and_pointer_packing_stay_compact_without_leaking_text()
             "metrics leaked {secret}: {metrics}"
         );
     }
-}
-
-/// Cache-stable injections (#242): the same memories and the same prompt give byte-identical context in two sessions, so
-/// the provider's prompt cache keeps hitting. No timestamps, no random order.
-#[test]
-fn two_runs_on_the_same_input_inject_byte_identical_context() {
-    let t = tempfile::tempdir().unwrap();
-    let state = t.path();
-    seed(state, &[]);
-    let pack = |s: &str| hook(state, event_in(s, "SessionStart", ""));
-    assert!(pack("a").contains("relative % gaps"));
-    assert_eq!(pack("a2"), pack("b"));
-    let recall = |s: &str| {
-        hook(
-            state,
-            event_in(s, "UserPromptSubmit", "- benchmark tables gaps"),
-        )
-    };
-    let first = recall("c");
-    assert!(first.contains("relative % gaps"), "{first}");
-    assert_eq!(first, recall("d"));
 }
 
 /// #241: memory-first recall surfaces code-anchored fixes before rediscovery, packs error lines from long prompts,
@@ -2801,60 +2768,6 @@ fn memory_first_recall_surfaces_anchored_fixes_and_logs_hits_misses_skips() {
         status_json["products"]["memory"]["recalls_last_7_days"], 2,
         "{status_json}"
     );
-}
-
-/// #239: Lean B rules are off by default, injected deterministically at SessionStart when enabled,
-/// honor `lean_prose: "off"` (code rules only), and are omitted from compact `"binding"` subagent packs.
-#[test]
-fn lean_b_rules_are_opt_in_and_cache_stable_at_session_start() {
-    let t = tempfile::tempdir().unwrap();
-    let state = t.path();
-
-    // Off by default (even without a DB).
-    assert_eq!(hook(state, event_in("lb0", "SessionStart", "")), "");
-
-    // Opt-in with default prose ("full") injects even before any memory.db exists.
-    fs::write(state.join("memory.json"), r#"{"lean_rules":true}"#).unwrap();
-    let full_raw = hook(state, event_in("lb1", "SessionStart", ""));
-    let full_v: Value = serde_json::from_str(&full_raw).unwrap();
-    let full_ctx = full_v["hookSpecificOutput"]["additionalContext"]
-        .as_str()
-        .unwrap();
-    assert!(
-        full_ctx.contains("Code ladder")
-            && full_ctx.contains("Never cut")
-            && full_ctx.contains("prose level: lite")
-            && full_ctx.contains("docs, commits, PR/issue bodies"),
-        "{full_ctx}"
-    );
-    // Byte-identical across sessions (#242 cache stability).
-    assert_eq!(full_raw, hook(state, event_in("lb2", "SessionStart", "")));
-
-    // `lean_prose: "off"` keeps sections 1-3 (code rules) and omits section 4 prose levels.
-    fs::write(
-        state.join("memory.json"),
-        r#"{"lean_rules":true,"lean_prose":"off"}"#,
-    )
-    .unwrap();
-    let off_raw = hook(state, event_in("lb3", "SessionStart", ""));
-    let off_v: Value = serde_json::from_str(&off_raw).unwrap();
-    let off_ctx = off_v["hookSpecificOutput"]["additionalContext"]
-        .as_str()
-        .unwrap();
-    assert!(
-        off_ctx.contains("Code ladder")
-            && off_ctx.contains("Never cut")
-            && !off_ctx.contains("## 4. Prose levels"),
-        "{off_ctx}"
-    );
-
-    // Compact `"binding"` subagent pack omits Lean B rules.
-    fs::write(
-        state.join("memory.json"),
-        r#"{"lean_rules":true,"subagent_context":"binding"}"#,
-    )
-    .unwrap();
-    assert_eq!(hook(state, event_in("lb4", "SessionStart", "")), "");
 }
 
 /// A GGUF model on a build without llama.cpp, or without the GGUF runtime installed (#458): recall falls back to keywords, and
@@ -3776,6 +3689,7 @@ fn unified_turn_budget_and_cache_stability_cli() {
         "prompt len {} > 480:\n{pctx}",
         pctx.len()
     );
+    assert!(pctx.contains("allocation unique"), "{pctx}");
 }
 
 #[test]
@@ -4549,6 +4463,20 @@ fn hook_spans_use_the_shared_metrics_switch() {
     let _ = fs::remove_file(state.join("metrics.jsonl"));
     fs::write(state.join("memory.json"), r#"{"metrics":true}"#).unwrap();
     assert!(!hook_spans(state, None).is_empty());
+
+    // Recall failure on a corrupt DB logs `ok: false` without leaking the prompt text.
+    let _ = fs::remove_file(state.join("metrics.jsonl"));
+    fs::write(state.join("memory.db"), "bad db").unwrap();
+    assert_eq!(hook(state, event("UserPromptSubmit", "private prompt")), "");
+    let rows: Vec<Value> = fs::read_to_string(state.join("metrics.jsonl"))
+        .unwrap()
+        .lines()
+        .map(|s| serde_json::from_str(s).unwrap())
+        .collect();
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0]["span"], "hook.recall");
+    assert_eq!(rows[0]["ok"], false);
+    assert!(!rows[0].to_string().contains("private prompt"));
 }
 
 #[test]

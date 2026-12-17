@@ -502,4 +502,19 @@ ValueError: bad <obj at {addr}> after {secs}
         assert!(search("h-t", "x ghp_1234567890abcdef1234567890abcdef\n", &m, 0).is_err());
         assert!(search("h-t", &"x\n".repeat(MAX_STORE_BYTES), &m, 0).is_err());
     }
+
+    #[test]
+    fn rows_across_blocks_are_returned_in_descending_line_order() {
+        let text = "test a ... FAILED\nline\ntest b ... FAILED\nline\ntest c ... FAILED\nline\ntest d ... FAILED\n";
+        let v = run(text, "... FAILED");
+        assert_eq!(v["blocks"], 4, "{v}");
+        let rows: Vec<usize> = v["content"]
+            .as_str()
+            .unwrap()
+            .lines()
+            .filter(|l| !l.starts_with("=="))
+            .filter_map(|l| l.split_once(": ")?.0.parse().ok())
+            .collect();
+        assert_eq!(rows, vec![7, 5, 3, 1]);
+    }
 }

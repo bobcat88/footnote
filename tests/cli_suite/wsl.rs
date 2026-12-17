@@ -60,10 +60,13 @@ fn expected(tool: &str, name: &str, path: &Path) -> String {
 }
 
 #[test]
-fn status_lists_the_agents_in_wsl() {
+fn wsl_reports_windows_agents_and_clears_when_absent() {
     let e = env();
-    let v = run(&e, true, &["status"]);
     let claude = e.bin.join("claude");
+    let want = expected("claude", "Claude Code", &claude);
+
+    // 1. status lists Windows vs Linux vs missing agents and emits the warning.
+    let v = run(&e, true, &["status"]);
     assert_eq!(v["wsl"]["agents"]["claude"]["runs"], "windows", "{v}");
     assert_eq!(
         v["wsl"]["agents"]["claude"]["path"],
@@ -72,48 +75,32 @@ fn status_lists_the_agents_in_wsl() {
     assert_eq!(v["wsl"]["agents"]["codex"]["runs"], "linux", "{v}");
     assert_eq!(v["wsl"]["agents"]["agy"]["runs"], "missing", "{v}");
     assert_eq!(v["wsl"]["agents"]["agy"]["path"], Value::Null);
-    assert_eq!(
-        v["wsl"]["warnings"],
-        serde_json::json!([expected("claude", "Claude Code", &claude)])
-    );
-}
+    assert_eq!(v["wsl"]["warnings"], serde_json::json!([want]));
 
-#[test]
-fn lean_install_warns_in_wsl_and_changes_nothing_in_a_dry_run() {
-    let e = env();
-    let v = run(&e, true, &["install", "--lean", "--dry-run"]);
-    let want = expected("claude", "Claude Code", &e.bin.join("claude"));
-    let warnings = v["warnings"].as_array().unwrap();
+    // 2. install --lean --dry-run warns once for claude, not codex, and writes nothing.
+    let dry = run(&e, true, &["install", "--lean", "--dry-run"]);
+    let warnings = dry["warnings"].as_array().unwrap();
     assert_eq!(
         warnings.iter().filter(|w| **w == want.as_str()).count(),
         1,
-        "{v}"
+        "{dry}"
     );
     assert!(
         !warnings
             .iter()
             .any(|w| w.as_str().unwrap().contains("`codex`")),
-        "{v}"
+        "{dry}"
     );
     assert!(!e.home.path().join(".claude").exists());
-}
 
-#[test]
-fn gain_missed_names_the_windows_agent_when_no_session_was_found() {
-    let e = env();
-    let v = run(&e, true, &["gain", "--missed"]);
-    assert_eq!(v["missed"]["files_scanned"], 0, "{v}");
-    let note = v["missed"]["wsl_note"].as_str().expect("wsl_note");
-    assert!(
-        note.contains(&expected("claude", "Claude Code", &e.bin.join("claude"))),
-        "{note}"
-    );
-}
+    // 3. gain --missed names the Windows agent when no sessions are found.
+    let gain = run(&e, true, &["gain", "--missed"]);
+    assert_eq!(gain["missed"]["files_scanned"], 0, "{gain}");
+    let note = gain["missed"]["wsl_note"].as_str().expect("wsl_note");
+    assert!(note.contains(&want), "{note}");
 
-#[test]
-fn nothing_is_said_without_a_windows_agent() {
-    let e = env();
-    fs::remove_file(e.bin.join("claude")).unwrap();
+    // 4. Without a Windows agent, none of the commands emit WSL warnings.
+    fs::remove_file(&claude).unwrap();
     let st = run(&e, true, &["status"]);
     assert_eq!(st["wsl"]["warnings"], serde_json::json!([]), "{st}");
     assert_eq!(st["wsl"]["agents"]["claude"]["runs"], "missing", "{st}");

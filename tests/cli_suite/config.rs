@@ -22,11 +22,12 @@ fn option<'a>(all: &'a Value, key: &str) -> &'a Value {
 }
 
 #[test]
-fn the_switch_silences_the_hook_and_company_policy_wins() {
+fn config_options_validation_hook_silence_corpora_and_policy_locks() {
     let dir = tempfile::tempdir().unwrap();
     let (state, policy) = (dir.path().join("state"), dir.path().join("policy.json"));
     fs::create_dir_all(&state).unwrap();
 
+    // 1. Default option metadata (`memory.enabled`, `memory.lean_rules`, `memory.lean_prose`).
     let all = footnote(&state, &policy, &["options"]);
     let enabled = option(&all, "memory.enabled");
     assert_eq!(
@@ -37,28 +38,41 @@ fn the_switch_silences_the_hook_and_company_policy_wins() {
         enabled["gain"].as_str().unwrap().len() > 10
             && enabled["cost"].as_str().unwrap().len() > 10
     );
+    let lean_rules = option(&all, "memory.lean_rules");
+    assert_eq!(lean_rules["value"], false);
+    assert_eq!(lean_rules["default"], false);
+    let lean_prose = option(&all, "memory.lean_prose");
+    assert_eq!(lean_prose["value"], "lite");
+    assert_eq!(
+        lean_prose["choices"],
+        json!(["off", "lite", "full", "ultra"])
+    );
 
-    // Bad values are refused and nothing is written.
+    // 2. Bad values are refused and nothing is written.
+    for args in [
+        &["config", "set", "memory.recall_limit", "99"][..],
+        &["config", "set", "memory.enabled", "maybe"],
+        &["config", "set", "memory.nope", "1"],
+        &["config", "set", "memory.lean_prose", "verbose"],
+        &["config", "set", "library.corpora_dir", "relative/dir"],
+    ] {
+        assert!(
+            footnote(&state, &policy, args)["error"].is_string(),
+            "{args:?}"
+        );
+    }
+    let traversal = format!("{}/../escape", dir.path().display());
     assert!(
         footnote(
             &state,
             &policy,
-            &["config", "set", "memory.recall_limit", "99"]
+            &["config", "set", "library.corpora_dir", &traversal]
         )["error"]
             .is_string()
     );
-    assert!(
-        footnote(
-            &state,
-            &policy,
-            &["config", "set", "memory.enabled", "maybe"]
-        )["error"]
-            .is_string()
-    );
-    assert!(footnote(&state, &policy, &["config", "set", "memory.nope", "1"])["error"].is_string());
     assert!(!state.join("memory.json").exists());
 
-    // Off: the hook answers nothing and keeps no session state; other settings in the file survive.
+    // 3. Off: the hook answers nothing and keeps no session state; other settings in the file survive.
     fs::write(state.join("memory.json"), r#"{"every_turns": 4}"#).unwrap();
     assert_eq!(
         footnote(
@@ -87,50 +101,7 @@ fn the_switch_silences_the_hook_and_company_policy_wins() {
         "a switched-off hook wrote state"
     );
 
-    // Company policy: forced value, shown as locked with its reason, and the user cannot change it.
-    fs::write(&policy, r#"{"options": {"memory.enabled": {"value": true, "reason": "required on managed laptops"}}}"#).unwrap();
-    let locked = footnote(&state, &policy, &["config", "get", "memory.enabled"]);
-    assert_eq!(
-        (locked["value"].clone(), locked["locked"].clone()),
-        (json!(true), json!(true))
-    );
-    assert_eq!(locked["reason"], "required on managed laptops");
-    let refused = footnote(
-        &state,
-        &policy,
-        &["config", "set", "memory.enabled", "false"],
-    );
-    assert!(
-        refused["error"]
-            .as_str()
-            .unwrap()
-            .contains("required on managed laptops"),
-        "{refused}"
-    );
-
-    // A broken policy file is an error, never a silent unlock.
-    fs::write(&policy, "{not json").unwrap();
-    assert!(footnote(&state, &policy, &["options"])["error"].is_string());
-}
-
-#[test]
-fn lean_rules_and_prose_options_validate_choices_and_policy_locks() {
-    let dir = tempfile::tempdir().unwrap();
-    let (state, policy) = (dir.path().join("state"), dir.path().join("policy.json"));
-    fs::create_dir_all(&state).unwrap();
-
-    let all = footnote(&state, &policy, &["options"]);
-    let lean_rules = option(&all, "memory.lean_rules");
-    assert_eq!(lean_rules["value"], false);
-    assert_eq!(lean_rules["default"], false);
-
-    let lean_prose = option(&all, "memory.lean_prose");
-    assert_eq!(lean_prose["value"], "lite");
-    assert_eq!(
-        lean_prose["choices"],
-        json!(["off", "lite", "full", "ultra"])
-    );
-
+    // 4. Lean rules/prose choices and corpora_dir set + empty reset.
     assert_eq!(
         footnote(
             &state,
@@ -149,42 +120,6 @@ fn lean_rules_and_prose_options_validate_choices_and_policy_locks() {
             level
         );
     }
-    assert!(
-        footnote(
-            &state,
-            &policy,
-            &["config", "set", "memory.lean_prose", "verbose"]
-        )["error"]
-            .is_string()
-    );
-
-    fs::write(
-        &policy,
-        r#"{"options": {"memory.lean_prose": {"value": "lite", "reason": "readable prose in team sessions"}}}"#,
-    )
-    .unwrap();
-    let locked = footnote(&state, &policy, &["config", "get", "memory.lean_prose"]);
-    assert_eq!(locked["value"], "lite");
-    assert_eq!(locked["locked"], true);
-    let refused = footnote(
-        &state,
-        &policy,
-        &["config", "set", "memory.lean_prose", "ultra"],
-    );
-    assert!(
-        refused["error"]
-            .as_str()
-            .unwrap()
-            .contains("readable prose")
-    );
-}
-
-#[test]
-fn corpora_dir_option_validates_paths_resets_and_enforces_policy() {
-    let dir = tempfile::tempdir().unwrap();
-    let (state, policy) = (dir.path().join("state"), dir.path().join("policy.json"));
-    fs::create_dir_all(&state).unwrap();
-
     let custom = dir.path().join("custom-corpora");
     let set_custom = footnote(
         &state,
@@ -205,40 +140,23 @@ fn corpora_dir_option_validates_paths_resets_and_enforces_policy() {
         footnote(&state, &policy, &["config", "get", "library.corpora_dir"])["value"],
         custom.to_str().unwrap()
     );
-
-    // Relative and traversal paths fail cleanly.
-    assert!(
+    assert_eq!(
         footnote(
             &state,
             &policy,
-            &["config", "set", "library.corpora_dir", "relative/dir"]
-        )["error"]
-            .is_string()
-    );
-    let traversal = format!("{}/../escape", dir.path().display());
-    assert!(
-        footnote(
-            &state,
-            &policy,
-            &["config", "set", "library.corpora_dir", &traversal]
-        )["error"]
-            .is_string()
+            &["config", "set", "library.corpora_dir", ""]
+        )["value"],
+        ""
     );
 
-    // Empty string resets to default `<state>/corpora/`.
-    let reset = footnote(
-        &state,
-        &policy,
-        &["config", "set", "library.corpora_dir", ""],
-    );
-    assert_eq!(reset["value"], "", "{reset}");
-
-    // Policy lock overrides user settings and blocks overrides.
+    // 5. Company policy: forced values are locked with reasons and refuse overrides across all options.
     let policy_dir = dir.path().join("policy-corpora");
     fs::write(
         &policy,
         json!({
             "options": {
+                "memory.enabled": {"value": true, "reason": "required on managed laptops"},
+                "memory.lean_prose": {"value": "lite", "reason": "readable prose in team sessions"},
                 "library.corpora_dir": {
                     "value": policy_dir.to_str().unwrap(),
                     "reason": "managed laptops store corpora in the company directory"
@@ -248,24 +166,67 @@ fn corpora_dir_option_validates_paths_resets_and_enforces_policy() {
         .to_string(),
     )
     .unwrap();
-    let locked = footnote(&state, &policy, &["config", "get", "library.corpora_dir"]);
-    assert_eq!(locked["value"], policy_dir.to_str().unwrap(), "{locked}");
-    assert_eq!(locked["locked"], true, "{locked}");
-    let refused = footnote(
-        &state,
-        &policy,
-        &[
-            "config",
-            "set",
-            "library.corpora_dir",
-            custom.to_str().unwrap(),
-        ],
+
+    let locked = footnote(&state, &policy, &["config", "get", "memory.enabled"]);
+    assert_eq!(
+        (locked["value"].clone(), locked["locked"].clone()),
+        (json!(true), json!(true))
+    );
+    assert_eq!(locked["reason"], "required on managed laptops");
+    assert!(
+        footnote(
+            &state,
+            &policy,
+            &["config", "set", "memory.enabled", "false"]
+        )["error"]
+            .as_str()
+            .unwrap()
+            .contains("required on managed laptops")
+    );
+
+    let locked_prose = footnote(&state, &policy, &["config", "get", "memory.lean_prose"]);
+    assert_eq!(
+        (
+            locked_prose["value"].clone(),
+            locked_prose["locked"].clone()
+        ),
+        (json!("lite"), json!(true))
     );
     assert!(
-        refused["error"]
+        footnote(
+            &state,
+            &policy,
+            &["config", "set", "memory.lean_prose", "ultra"]
+        )["error"]
+            .as_str()
+            .unwrap()
+            .contains("readable prose")
+    );
+
+    let locked_dir = footnote(&state, &policy, &["config", "get", "library.corpora_dir"]);
+    assert_eq!(
+        locked_dir["value"],
+        policy_dir.to_str().unwrap(),
+        "{locked_dir}"
+    );
+    assert_eq!(locked_dir["locked"], true, "{locked_dir}");
+    assert!(
+        footnote(
+            &state,
+            &policy,
+            &[
+                "config",
+                "set",
+                "library.corpora_dir",
+                custom.to_str().unwrap()
+            ]
+        )["error"]
             .as_str()
             .unwrap_or("")
-            .contains("company directory"),
-        "{refused}"
+            .contains("company directory")
     );
+
+    // 6. A broken policy file is an error, never a silent unlock.
+    fs::write(&policy, "{not json").unwrap();
+    assert!(footnote(&state, &policy, &["options"])["error"].is_string());
 }

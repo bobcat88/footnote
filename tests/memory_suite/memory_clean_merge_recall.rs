@@ -33,6 +33,23 @@ impl Env {
     fn json(&self, args: &[&str]) -> Value {
         serde_json::from_slice(&self.cmd(args).assert().success().get_output().stdout).unwrap()
     }
+    #[cfg(feature = "memory")]
+    fn remember(&self, items: &[Value]) -> Vec<i64> {
+        let mut c = footnote_search::store::open(&self.db(), true).unwrap();
+        let mut ids = vec![];
+        for batch in items.chunks(40) {
+            let v = footnote_memory::remember(&mut c, &json!(batch), &[], "cli").unwrap();
+            ids.extend(
+                v["stored"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .map(|m| m["id"].as_i64().unwrap()),
+            );
+        }
+        ids
+    }
+    #[cfg(not(feature = "memory"))]
     fn remember(&self, items: &[Value]) -> Vec<i64> {
         let mut ids = vec![];
         for batch in items.chunks(40) {
@@ -55,8 +72,24 @@ impl Env {
         }
         ids
     }
-    /// The texts a recall of `query` in `project` returns, best first.
+    /// The texts an in-process recall of `query` in `project` returns, best first.
+    #[cfg(feature = "memory")]
     fn recall(&self, query: &str, project: &str) -> Vec<String> {
+        let c = footnote_search::store::open(&self.db(), false).unwrap();
+        let v = footnote_memory::recall(&c, query, Some(project), 4, &[], &[]).unwrap();
+        v["memories"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|m| m["text"].as_str().unwrap().to_string())
+            .collect()
+    }
+    #[cfg(not(feature = "memory"))]
+    fn recall(&self, query: &str, project: &str) -> Vec<String> {
+        self.recall_cli(query, project)
+    }
+    /// CLI smoke helper for `memory-recall`.
+    fn recall_cli(&self, query: &str, project: &str) -> Vec<String> {
         let v = self.json(&[
             "--db",
             self.db().to_str().unwrap(),
@@ -222,6 +255,12 @@ fn merging_near_duplicates_keeps_recall_changes_nothing_else_and_restore_undoes_
         (1.0, 1.0),
         "every fact is findable before"
     );
+    // CLI `memory-recall` smoke check before merge.
+    assert!(
+        env.recall_cli("quokka timeout", "alpha")
+            .iter()
+            .any(|t| t.contains("val0x0"))
+    );
     const OUTSIDE: &str = "SELECT group_concat(x) FROM (SELECT s.id||':'||s.status||':'||s.revision AS x FROM sources s JOIN memories m ON m.source_id=s.id
          WHERE m.scope IN ('beta','global') ORDER BY s.id)";
     let outside: String = env.sql(OUTSIDE);
@@ -258,6 +297,12 @@ fn merging_near_duplicates_keeps_recall_changes_nothing_else_and_restore_undoes_
         "{merged_after} {all_after}"
     );
     assert_eq!((merged_after, all_after), (1.0, 1.0));
+    // CLI `memory-recall` smoke check after merge.
+    assert!(
+        env.recall_cli("quokka timeout", "alpha")
+            .iter()
+            .any(|t| t.contains("val0x0"))
+    );
     // Rule 2: nothing outside the groups changed.
     assert_eq!(env.sql::<String>(OUTSIDE), outside);
     // Rule 3: each merged memory carries the union of its sources' tags and anchors.
@@ -297,6 +342,18 @@ fn a_merge_run_over_the_15_percent_cap_changes_nothing() {
         ));
     }
     let ids = env.remember(&items);
+    // Approving before any merge proposal exists fails cleanly (flag conflicts are in src/cli.rs).
+    let missing = env
+        .cmd(&["memory-clean", "--merge", "--approve", "all"])
+        .assert()
+        .failure();
+    let said = format!(
+        "{}{}",
+        String::from_utf8_lossy(&missing.get_output().stdout),
+        String::from_utf8_lossy(&missing.get_output().stderr)
+    );
+    assert!(said.contains("no saved merge proposal"), "{said}");
+
     write_proposal(env.dir.path(), &[(ids[..2].to_vec(), lossless(0))]);
     let report = env.json(&["memory-clean", "--merge", "--approve", "all"]);
     assert_eq!(report["over_cap"], true);
@@ -309,29 +366,4 @@ fn a_merge_run_over_the_15_percent_cap_changes_nothing() {
         env.dir.path().join("memory-clean-merge.json").exists(),
         "the proposal stays for a smaller approval"
     );
-}
-
-#[test]
-fn approve_needs_merge_and_a_saved_proposal_and_merge_is_not_a_scheduled_flag() {
-    let env = Env::new();
-    env.cmd(&["memory-clean", "--approve", "all"])
-        .assert()
-        .failure();
-    env.cmd(&["memory-clean", "--merge", "--scheduled"])
-        .assert()
-        .failure();
-    env.cmd(&["memory-clean", "--merge", "--approve", "all", "--dry-run"])
-        .assert()
-        .failure();
-    env.remember(&[mem("A fact.", "fact", "alpha", &[], &[])]);
-    let out = env
-        .cmd(&["memory-clean", "--merge", "--approve", "all"])
-        .assert()
-        .failure();
-    let said = format!(
-        "{}{}",
-        String::from_utf8_lossy(&out.get_output().stdout),
-        String::from_utf8_lossy(&out.get_output().stderr)
-    );
-    assert!(said.contains("no saved merge proposal"), "{said}");
 }

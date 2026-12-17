@@ -90,6 +90,38 @@ fn remember_succeeds_when_the_embedding_model_cannot_load() {
 }
 
 #[test]
+fn scoped_recall_keeps_a_match_below_the_global_shortlist() {
+    let (_dir, mut c) = test_db();
+    let date = "2026-11-20";
+    save_test(
+        &mut c,
+        serde_json::json!([{
+            "text": "The north project checkpoint policy is recorded in its maintenance guide.",
+            "kind": "fact",
+            "scope": "north",
+            "observed_at": date
+        }]),
+    );
+    for batch in 0..13 {
+        let rows: Vec<_> = (0..50)
+            .map(|i| {
+                serde_json::json!({
+                    "text": format!("checkpoint checkpoint {}", batch * 50 + i),
+                    "kind": "fact",
+                    "scope": "south",
+                    "observed_at": date
+                })
+            })
+            .collect();
+        save_test(&mut c, serde_json::Value::Array(rows));
+    }
+    let recalled = super::recall(&c, "checkpoint", Some("north"), 10, &[], &[]).unwrap();
+    assert_eq!(recalled["candidates"], 1);
+    assert_eq!(recalled["memories"].as_array().unwrap().len(), 1);
+    assert_eq!(recalled["memories"][0]["scope"], "north");
+}
+
+#[test]
 fn parse_days_handles_leap_years_and_invalid_dates() {
     let d1 = super::parse_days("2024-02-28").unwrap();
     let d2 = super::parse_days("2024-03-01").unwrap();

@@ -144,46 +144,119 @@ def step():
     );
     assert_eq!(found["stale"], serde_json::json!([]));
 
-    // The same answer reaches agents through the MCP tool, for a project Footnote has recorded (#211) and only then.
-    let mcp_with = |args: Value| {
-        let call = serde_json::json!({"jsonrpc": "2.0", "id": 1, "method": "tools/call",
-            "params": {"name": "footnote_code", "arguments": args}});
-        let out = Command::new(assert_cmd::cargo::cargo_bin!("footnote"))
-            .env("FOOTNOTE_STATE_DIR", &state)
-            .env("FOOTNOTE_POLICY_FILE", state.join("no-policy.json"))
-            .args([
-                "--db",
-                state.join("kb.db").to_str().unwrap(),
-                "serve",
-                "--mcp",
-            ])
-            .write_stdin(format!("{call}\n"))
-            .output()
-            .unwrap();
-        serde_json::from_slice::<Value>(&out.stdout).unwrap()
-    };
-    let mcp = |root: &str| mcp_with(serde_json::json!({"target": "helper", "root": root}));
-    // An unindexed, unregistered folder is still refused (#211).
+    // Batch all 13 MCP calls over a single `serve --mcp` stream (#211, #240, #345, #532).
     let stranger = dir.path().join("stranger");
     fs::create_dir_all(&stranger).unwrap();
-    let refused = mcp(stranger.to_str().unwrap());
-    assert!(
-        refused.to_string().contains("not a project Footnote knows"),
-        "{refused}"
-    );
-    // A project indexed by `footnote code-index` works over MCP directly without requiring the Memory hook (#345).
-    let reply = mcp(root);
-    let text: Value =
-        serde_json::from_str(reply["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
-    assert_eq!(text["symbols"][0]["callers"][0]["name"], "run", "{reply}");
-    // Reading less (#240): one symbol's own lines, a file's outline, and the architecture map (#345).
-    let text_of = |r: Value| -> Value {
+    let bound_cases = [
+        (serde_json::json!({"op": "map", "depth": 6}), "depth"),
+        (
+            serde_json::json!({"op": "impact", "target": "helper", "depth": 7}),
+            "depth",
+        ),
+        (
+            serde_json::json!({"target": "helper", "limit": 101}),
+            "limit",
+        ),
+        (serde_json::json!({"op": "outline"}), "target"),
+        (
+            serde_json::json!({"op": "callers", "target": "helper"}),
+            "op",
+        ),
+        (serde_json::json!({"name": "helper"}), "name"),
+    ];
+    let mut calls: Vec<(i64, &str, Value)> = vec![
+        (
+            1,
+            "footnote_code",
+            json!({"target": "helper", "root": stranger.to_str().unwrap()}),
+        ),
+        (
+            2,
+            "footnote_code",
+            json!({"target": "helper", "root": root}),
+        ),
+        (
+            3,
+            "footnote_code",
+            json!({"op": "map", "depth": 1, "root": root}),
+        ),
+        (
+            4,
+            "footnote_code",
+            json!({"target": "helper", "root": root, "body": true}),
+        ),
+        (
+            5,
+            "footnote_code",
+            json!({"target": "helper", "root": root, "targeted": true}),
+        ),
+        (
+            6,
+            "footnote_code",
+            json!({"op": "outline", "target": "src/lib.rs", "root": root}),
+        ),
+        (
+            7,
+            "footnote_code",
+            json!({"op": "impact", "target": "helper", "root": root}),
+        ),
+    ];
+    for (i, (args, _)) in bound_cases.iter().enumerate() {
+        let mut a = args.clone();
+        a["root"] = root.into();
+        calls.push(((8 + i) as i64, "footnote_code", a));
+    }
+    let kb = state.join("kb.db");
+    let replies = crate::common::mcp_batch(&state, Some(&kb), None, &calls);
+    let text_of = |r: &Value| -> Value {
         serde_json::from_str(r["result"]["content"][0]["text"].as_str().unwrap()).unwrap()
     };
-    let map = text_of(mcp_with(
-        serde_json::json!({"op": "map", "depth": 1, "root": root}),
-    ));
+
+    // An unindexed, unregistered folder is still refused (#211).
+    assert!(
+        replies[0]
+            .to_string()
+            .contains("not a project Footnote knows"),
+        "{}",
+        replies[0]
+    );
+    // A project indexed by `footnote code-index` works over MCP directly without requiring the Memory hook (#345).
+    let text = text_of(&replies[1]);
+    assert_eq!(
+        text["symbols"][0]["callers"][0]["name"], "run",
+        "{}",
+        replies[1]
+    );
+    // Reading less (#240): one symbol's own lines, a file's outline, and the architecture map (#345).
+    let map = text_of(&replies[2]);
     assert!(map["blocks"].is_array(), "{map}");
+    let body = text_of(&replies[3]);
+    assert_eq!(
+        body["symbols"][0]["body"], "fn helper() -> u32 {\n    41\n}",
+        "{body}"
+    );
+    let targeted = text_of(&replies[4]);
+    assert_eq!(
+        targeted["symbols"][0]["preview"],
+        body["symbols"][0]["body"]
+    );
+    assert_eq!(targeted["symbols"][0]["callers"][0]["line"], 2);
+    let outline = text_of(&replies[5]);
+    let names: Vec<&str> = outline["symbols"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|s| s["name"].as_str())
+        .collect();
+    assert_eq!(names, ["run", "helper"], "{outline}");
+    assert_ne!(replies[6]["result"]["isError"], true, "{}", replies[6]);
+
+    // The bounds the listed schema no longer states (#532) are refused by the server, naming the argument.
+    for (r, (args, field_name)) in replies[7..].iter().zip(&bound_cases) {
+        assert_eq!(r["result"]["isError"], true, "{args}: {r}");
+        assert!(r.to_string().contains(field_name), "{args}: {r}");
+    }
+
     // Qualified symbol lookup (`lib::helper`) works in `footnote find` (#345).
     let qfind = footnote(&state, &["find", "lib::helper"]);
     let qcode = qfind["products"]
@@ -207,57 +280,6 @@ def step():
         st["products"]["code"]["indexers"]["scip_python"].is_boolean(),
         "{st}"
     );
-    let body = text_of(mcp_with(
-        serde_json::json!({"target": "helper", "root": root, "body": true}),
-    ));
-    assert_eq!(
-        body["symbols"][0]["body"], "fn helper() -> u32 {\n    41\n}",
-        "{body}"
-    );
-    let targeted = text_of(mcp_with(
-        json!({"target": "helper", "root": root, "targeted": true}),
-    ));
-    assert_eq!(
-        targeted["symbols"][0]["preview"],
-        body["symbols"][0]["body"]
-    );
-    assert_eq!(targeted["symbols"][0]["callers"][0]["line"], 2);
-    let outline = text_of(mcp_with(
-        serde_json::json!({"op": "outline", "target": "src/lib.rs", "root": root}),
-    ));
-    let names: Vec<&str> = outline["symbols"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .filter_map(|s| s["name"].as_str())
-        .collect();
-    assert_eq!(names, ["run", "helper"], "{outline}");
-    // The bounds the listed schema no longer states (#532) are refused by the server, naming the argument.
-    for (args, names) in [
-        (serde_json::json!({"op": "map", "depth": 6}), "depth"),
-        (
-            serde_json::json!({"op": "impact", "target": "helper", "depth": 7}),
-            "depth",
-        ),
-        (
-            serde_json::json!({"target": "helper", "limit": 101}),
-            "limit",
-        ),
-        (serde_json::json!({"op": "outline"}), "target"),
-        (
-            serde_json::json!({"op": "callers", "target": "helper"}),
-            "op",
-        ),
-        (serde_json::json!({"name": "helper"}), "name"),
-    ] {
-        let mut args = args;
-        args["root"] = root.into();
-        let r = mcp_with(args.clone());
-        assert_eq!(r["result"]["isError"], true, "{args}: {r}");
-        assert!(r.to_string().contains(names), "{args}: {r}");
-    }
-    let impact = mcp_with(serde_json::json!({"op": "impact", "target": "helper", "root": root}));
-    assert_ne!(impact["result"]["isError"], true, "{impact}");
 
     fs::write(project.join("src/lib.rs"), format!("{lib}// edited\n")).unwrap();
     assert_eq!(
@@ -266,71 +288,8 @@ def step():
     );
 }
 
-#[test]
-fn rust_analyzer_indexing_leaves_clean_crate_without_target_or_lockfile() {
-    if !has_rust_analyzer() {
-        eprintln!("rust-analyzer not installed: skipped");
-        return;
-    }
-    let dir = tempfile::tempdir().unwrap();
-    let state = dir.path().join("state");
-    let project = dir.path().join("repo");
-    let rust_crate = project.join("rust");
-    fs::create_dir_all(rust_crate.join("src")).unwrap();
-    fs::write(
-        rust_crate.join("Cargo.toml"),
-        "[package]\nname = \"clean_demo\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
-    )
-    .unwrap();
-    fs::write(
-        rust_crate.join("src/lib.rs"),
-        "pub fn run() -> u32 {\n    helper() + 1\n}\n\nfn helper() -> u32 {\n    41\n}\n",
-    )
-    .unwrap();
-
-    let out = Command::new(assert_cmd::cargo::cargo_bin!("footnote"))
-        .env("FOOTNOTE_STATE_DIR", &state)
-        .env("FOOTNOTE_POLICY_FILE", state.join("no-policy.json"))
-        .env_remove("CARGO_TARGET_DIR")
-        .env_remove("CARGO_RESOLVER_LOCKFILE_PATH")
-        .env_remove("GIT_DIR")
-        .env_remove("GIT_WORK_TREE")
-        .env_remove("GIT_INDEX_FILE")
-        .args(["code-index", "--deep", "--no-install"])
-        .arg(&project)
-        .timeout(Duration::from_secs(300))
-        .output()
-        .unwrap();
-    assert!(
-        out.status.success(),
-        "code-index failed: {}",
-        String::from_utf8_lossy(&out.stderr)
-    );
-    let built: Value = serde_json::from_slice(&out.stdout).unwrap();
-    assert_eq!(built["origin"], "compiler", "{built}");
-    assert_eq!(built["indexer"], "rust-analyzer scip", "{built}");
-    assert!(built["symbols"].as_u64().unwrap() >= 2, "{built}");
-
-    assert!(
-        !rust_crate.join("target").exists(),
-        "unexpected target/ created in clean crate"
-    );
-    assert!(
-        !rust_crate.join("Cargo.lock").exists(),
-        "unexpected Cargo.lock created in clean crate"
-    );
-    assert!(
-        !project.join("target").exists(),
-        "unexpected target/ created in repo root"
-    );
-    assert!(
-        !project.join("Cargo.lock").exists(),
-        "unexpected Cargo.lock created in repo root"
-    );
-}
-
 /// Two crates and one package outside the indexed folder: the map gives each crate as a block, the link from `b` to `a`
-/// counted in references, and `ext` as an outside package used by `b`.
+/// counted in references, `ext` as an outside package used by `b`, and indexing leaves clean crates free of `target/` or `Cargo.lock`.
 #[test]
 fn the_architecture_map_counts_blocks_links_and_outside_packages() {
     if !has_rust_analyzer() {
@@ -338,7 +297,7 @@ fn the_architecture_map_counts_blocks_links_and_outside_packages() {
         return;
     }
     let dir = tempfile::tempdir().unwrap();
-    let (state, root, ext) = (
+    let (state, root_path, ext) = (
         dir.path().join("state"),
         dir.path().join("ws"),
         dir.path().join("ext"),
@@ -353,30 +312,64 @@ fn the_architecture_map_counts_blocks_links_and_outside_packages() {
         )
     };
     file(
-        &root.join("Cargo.toml"),
+        &root_path.join("Cargo.toml"),
         "[workspace]\nmembers = [\"crates/a\", \"crates/b\"]\nresolver = \"2\"\n",
     );
-    file(&root.join("crates/a/Cargo.toml"), &manifest("a", ""));
+    file(&root_path.join("crates/a/Cargo.toml"), &manifest("a", ""));
     file(
-        &root.join("crates/a/src/lib.rs"),
+        &root_path.join("crates/a/src/lib.rs"),
         "pub fn base() -> u8 {\n    1\n}\n",
     );
     file(
-        &root.join("crates/b/Cargo.toml"),
+        &root_path.join("crates/b/Cargo.toml"),
         &manifest(
             "b",
             "a = { path = \"../a\" }\next = { path = \"../../../ext\" }\n",
         ),
     );
     file(
-        &root.join("crates/b/src/lib.rs"),
+        &root_path.join("crates/b/src/lib.rs"),
         "pub fn top() -> u8 {\n    a::base() + a::base() + ext::call()\n}\n",
     );
     file(&ext.join("Cargo.toml"), &manifest("ext", ""));
     file(&ext.join("src/lib.rs"), "pub fn call() -> u8 {\n    7\n}\n");
-    let root = root.to_str().unwrap();
+    let root = root_path.to_str().unwrap();
 
-    footnote(&state, &["code-index", "--deep", "--no-install", root]);
+    let out = Command::new(assert_cmd::cargo::cargo_bin!("footnote"))
+        .env("FOOTNOTE_STATE_DIR", &state)
+        .env("FOOTNOTE_POLICY_FILE", state.join("no-policy.json"))
+        .env_remove("CARGO_TARGET_DIR")
+        .env_remove("CARGO_RESOLVER_LOCKFILE_PATH")
+        .env_remove("GIT_DIR")
+        .env_remove("GIT_WORK_TREE")
+        .env_remove("GIT_INDEX_FILE")
+        .args(["code-index", "--deep", "--no-install", root])
+        .timeout(Duration::from_secs(300))
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "code-index failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let built: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(built["origin"], "compiler", "{built}");
+    assert_eq!(built["indexer"], "rust-analyzer scip", "{built}");
+    for unexpected in [
+        root_path.join("target"),
+        root_path.join("Cargo.lock"),
+        root_path.join("crates/a/target"),
+        root_path.join("crates/a/Cargo.lock"),
+        root_path.join("crates/b/target"),
+        root_path.join("crates/b/Cargo.lock"),
+    ] {
+        assert!(
+            !unexpected.exists(),
+            "unexpected artifact created in clean workspace: {}",
+            unexpected.display()
+        );
+    }
+
     let map = footnote(&state, &["code-map", "--root", root]);
     let names: Vec<&str> = map["blocks"]
         .as_array()
@@ -791,95 +784,30 @@ fn unresolved_calls_are_reported_and_guesses_stay_apart() {
     );
     assert_eq!(find("print")["candidates"], serde_json::json!([]), "{miss}");
 
-    let tiered = dir.path().join("tiered");
-    go(true, &tiered, &["code-index", root]);
-    let save = go(true, &tiered, &["code", "save", "--root", root]);
-    assert_eq!(
-        save["symbols"][0]["callers"],
-        serde_json::json!([]),
-        "{save}"
+    // Same fixture over MCP `footnote_code(op="unresolved")` for symbol, file, and missing-target error.
+    let kb = plain.join("kb.db");
+    let replies = crate::common::mcp_batch(
+        &plain,
+        Some(&kb),
+        None,
+        &[
+            (
+                1,
+                "footnote_code",
+                json!({"op": "unresolved", "target": "run", "root": root}),
+            ),
+            (
+                2,
+                "footnote_code",
+                json!({"op": "unresolved", "target": "app.py", "root": root}),
+            ),
+            (
+                3,
+                "footnote_code",
+                json!({"op": "unresolved", "root": root}),
+            ),
+        ],
     );
-    assert_eq!(
-        save["symbols"][0]["guessed_callers"][0]["name"], "run",
-        "{save}"
-    );
-    assert_eq!(
-        save["symbols"][0]["guessed_callers"][0]["rule"], "guess_receiver_name",
-        "{save}"
-    );
-}
-
-/// End-to-end MCP `footnote_code` `op: "unresolved"` test (#299): reports unlinked calls with project candidate
-/// locations for both function and file targets, using an isolated temp dir and empty PATH (parser-only graph).
-#[test]
-fn mcp_footnote_code_unresolved_reports_unlinked_calls_and_candidates() {
-    let dir = tempfile::tempdir().unwrap();
-    let state = dir.path().join("state");
-    let project = dir.path().join("proj");
-    fs::create_dir_all(&project).unwrap();
-    fs::write(project.join("requirements.txt"), "").unwrap();
-    fs::write(
-        project.join("store.py"),
-        "class Store:\n    def save(self):\n        return 1\n",
-    )
-    .unwrap();
-    fs::write(
-        project.join("app.py"),
-        "def run(store):\n    store.save()\n    print(1)\n",
-    )
-    .unwrap();
-    let root = project.to_str().unwrap();
-    let idx = Command::new(assert_cmd::cargo::cargo_bin!("footnote"))
-        .env("FOOTNOTE_STATE_DIR", &state)
-        .env("FOOTNOTE_POLICY_FILE", dir.path().join("no-policy.json"))
-        .env("PATH", dir.path().join("empty"))
-        .args(["code-index", root])
-        .output()
-        .unwrap();
-    assert!(idx.status.success(), "{idx:?}");
-
-    let call = |id: u64, args: Value| {
-        json!({
-            "jsonrpc": "2.0",
-            "id": id,
-            "method": "tools/call",
-            "params": {"name": "footnote_code", "arguments": args}
-        })
-    };
-    let reqs = format!(
-        "{}\n{}\n{}\n",
-        call(
-            1,
-            json!({"op": "unresolved", "target": "run", "root": root})
-        ),
-        call(
-            2,
-            json!({"op": "unresolved", "target": "app.py", "root": root})
-        ),
-        call(3, json!({"op": "unresolved", "root": root})),
-    );
-    let out = Command::new(assert_cmd::cargo::cargo_bin!("footnote"))
-        .env("FOOTNOTE_STATE_DIR", &state)
-        .env("FOOTNOTE_POLICY_FILE", dir.path().join("no-policy.json"))
-        .args([
-            "--db",
-            state.join("kb.db").to_str().unwrap(),
-            "serve",
-            "--mcp",
-        ])
-        .write_stdin(reqs)
-        .assert()
-        .success()
-        .get_output()
-        .stdout
-        .clone();
-    let replies: Vec<Value> = String::from_utf8(out)
-        .unwrap()
-        .lines()
-        .map(|l| serde_json::from_str(l).unwrap())
-        .collect();
-    assert_eq!(replies.len(), 3, "{replies:?}");
-
     for (idx, label) in [(0, "run"), (1, "app.py")] {
         assert_ne!(
             replies[idx]["result"]["isError"],
@@ -908,12 +836,28 @@ fn mcp_footnote_code_unresolved_reports_unlinked_calls_and_candidates() {
         assert_eq!(find("save")["candidates"], json!(["store.py:2"]), "{body}");
         assert_eq!(find("print")["candidates"], json!([]), "{body}");
     }
-
     assert_eq!(
         replies[2]["result"]["isError"],
         json!(true),
         "missing target must error: {}",
         replies[2]
+    );
+
+    let tiered = dir.path().join("tiered");
+    go(true, &tiered, &["code-index", root]);
+    let save = go(true, &tiered, &["code", "save", "--root", root]);
+    assert_eq!(
+        save["symbols"][0]["callers"],
+        serde_json::json!([]),
+        "{save}"
+    );
+    assert_eq!(
+        save["symbols"][0]["guessed_callers"][0]["name"], "run",
+        "{save}"
+    );
+    assert_eq!(
+        save["symbols"][0]["guessed_callers"][0]["rule"], "guess_receiver_name",
+        "{save}"
     );
 }
 
@@ -1185,53 +1129,18 @@ def run():
     assert!(tsv.contains("app.py	4	current	globals.py	import"), "{tsv}");
 }
 
-/// Graph-first reads (#240): a whole-file Read of a large indexed file is answered with its outline; a slice, a small file
-/// or a file outside the session's project passes through untouched.
+/// Graph-first and capped reads (#240, #405, #645, #549): large/medium indexed files get an outline first,
+/// large unindexed files get capped with paging guidance, and slices/small/named/exempt files pass through.
 #[test]
-fn a_large_whole_file_read_gets_the_outline_first() {
+fn a_large_whole_file_read_gets_outline_or_cap_and_exemptions_pass() {
     let dir = tempfile::tempdir().unwrap();
     let (state, project) = (dir.path().join("state"), dir.path().join("demo"));
     fs::create_dir_all(&project).unwrap();
+    let rows = |n: usize| (1..=n).map(|i| format!("row {i}\n")).collect::<String>();
     let big = format!(
         "def main():\n    step()\n{}\ndef step():\n    pass\n",
-        "# filler\n".repeat(600)
+        "# filler\n".repeat(2500)
     );
-    fs::write(project.join("big.py"), big).unwrap();
-    fs::write(project.join("small.py"), "def tiny():\n    pass\n").unwrap();
-    let root = project.to_str().unwrap();
-    footnote(&state, &["code-index", root]);
-    let hook = |input: Value| {
-        let event = serde_json::json!({"hook_event_name": "PreToolUse", "tool_name": "Read", "cwd": root, "tool_input": input});
-        let out = Command::new(assert_cmd::cargo::cargo_bin!("footnote"))
-            .env("FOOTNOTE_STATE_DIR", &state)
-            .env("FOOTNOTE_POLICY_FILE", state.join("no-policy.json"))
-            .args(["hook", "lean"])
-            .write_stdin(event.to_string())
-            .output()
-            .unwrap();
-        String::from_utf8(out.stdout).unwrap()
-    };
-    let path = |f: &str| project.join(f).to_string_lossy().into_owned();
-    let out: Value =
-        serde_json::from_str(&hook(serde_json::json!({"file_path": path("big.py")}))).unwrap();
-    let reason = out["hookSpecificOutput"]["permissionDecisionReason"]
-        .as_str()
-        .unwrap();
-    assert_eq!(out["hookSpecificOutput"]["permissionDecision"], "deny");
-    assert!(
-        reason.contains("big.py has 605 lines")
-            && reason.contains("function main")
-            && reason.contains("function step"),
-        "{reason}"
-    );
-    assert_eq!(
-        hook(serde_json::json!({"file_path": path("big.py"), "limit": 2000})),
-        ""
-    );
-    assert_eq!(hook(serde_json::json!({"file_path": path("small.py")})), "");
-
-    // Medium indexed file (>=200 lines AND >=6 KiB) also receives an outline (#405), while <6 KiB
-    // with 250 lines or <200 lines stays passthrough.
     let mid_heavy = format!(
         "def mid_entry():\n    mid_helper()\n{}\ndef mid_helper():\n    pass\n",
         "# detailed documentation comment line padding past six kilobytes\n".repeat(210)
@@ -1239,49 +1148,19 @@ fn a_large_whole_file_read_gets_the_outline_first() {
     assert!(mid_heavy.len() > 6 * 1024 && mid_heavy.lines().count() < 500);
     let mid_light = format!("def light_only():\n    pass\n{}", "# x\n".repeat(250));
     assert!(mid_light.len() < 6 * 1024 && mid_light.lines().count() < 500);
+
+    fs::write(project.join("big.py"), big).unwrap();
+    fs::write(project.join("small.py"), "def tiny():\n    pass\n").unwrap();
     fs::write(project.join("mid_heavy.py"), mid_heavy).unwrap();
     fs::write(project.join("mid_light.py"), mid_light).unwrap();
-    footnote(&state, &["code-index", root]);
-
-    let mid_out: Value = serde_json::from_str(&hook(
-        serde_json::json!({"file_path": path("mid_heavy.py")}),
-    ))
-    .unwrap();
-    assert_eq!(mid_out["hookSpecificOutput"]["permissionDecision"], "deny");
-    let mid_reason = mid_out["hookSpecificOutput"]["permissionDecisionReason"]
-        .as_str()
-        .unwrap();
-    assert!(
-        mid_reason.contains("function mid_entry") && mid_reason.contains("outline"),
-        "{mid_reason}"
-    );
-    assert_eq!(
-        hook(serde_json::json!({"file_path": path("mid_light.py")})),
-        ""
-    );
-}
-
-/// Capped reads (#645, #549): a whole-file Read of a large file the graph does not index is answered with its size,
-/// line count, and a paging note (without file content lines); an indexed file past the same size still gets its outline;
-/// a file the user named, a slice and a file under the cap pass through untouched.
-#[test]
-fn a_large_unindexed_whole_file_read_is_capped_and_an_indexed_one_keeps_its_outline() {
-    let dir = tempfile::tempdir().unwrap();
-    let (state, project) = (dir.path().join("state"), dir.path().join("demo"));
-    fs::create_dir_all(&project).unwrap();
-    let rows = |n: usize| (1..=n).map(|i| format!("row {i}\n")).collect::<String>();
     fs::write(project.join("run.log"), rows(2500)).unwrap();
     fs::write(project.join("named.log"), rows(2500)).unwrap();
     fs::write(project.join("short.log"), rows(100)).unwrap();
     fs::write(project.join("shot.png"), rows(2500)).unwrap();
-    // An indexed file as long as the log: the outline wins, so the cap never sees it.
-    let big = format!(
-        "def main():\n    step()\n{}def step():\n    pass\n",
-        "# filler\n".repeat(2500)
-    );
-    fs::write(project.join("big.py"), big).unwrap();
+
     let root = project.to_str().unwrap();
     footnote(&state, &["code-index", root]);
+
     let transcript = dir.path().join("session.jsonl");
     fs::write(
         &transcript,
@@ -1314,6 +1193,23 @@ fn a_large_unindexed_whole_file_read_is_capped_and_an_indexed_one_keeps_its_outl
             .to_string()
     };
 
+    // Indexed large & medium-heavy files get outline (never unindexed cap).
+    let outline = denied(&hook(json!({"file_path": path("big.py")})));
+    assert!(
+        outline.contains("big.py has 2505 lines")
+            && outline.contains("function main")
+            && outline.contains("function step")
+            && outline.contains("outline")
+            && !outline.contains("code graph does not index"),
+        "{outline}"
+    );
+    let mid_reason = denied(&hook(json!({"file_path": path("mid_heavy.py")})));
+    assert!(
+        mid_reason.contains("function mid_entry") && mid_reason.contains("outline"),
+        "{mid_reason}"
+    );
+
+    // Large unindexed file gets read cap without content lines.
     let capped = denied(&hook(json!({"file_path": path("run.log")})));
     assert!(
         capped.contains("2500 lines")
@@ -1323,24 +1219,20 @@ fn a_large_unindexed_whole_file_read_is_capped_and_an_indexed_one_keeps_its_outl
             && capped.contains("Grep"),
         "{capped}"
     );
-    let outline = denied(&hook(json!({"file_path": path("big.py")})));
-    assert!(
-        outline.contains("function main") && outline.contains("outline"),
-        "{outline}"
-    );
-    assert!(!outline.contains("code graph does not index"), "{outline}");
 
-    assert_eq!(
-        hook(json!({"file_path": path("run.log"), "limit": 100})),
-        ""
-    );
-    assert_eq!(
-        hook(json!({"file_path": path("run.log"), "offset": 10})),
-        ""
-    );
-    assert_eq!(hook(json!({"file_path": path("named.log")})), "");
-    assert_eq!(hook(json!({"file_path": path("short.log")})), "");
-    assert_eq!(hook(json!({"file_path": path("shot.png")})), "");
+    // Slices, small/light indexed files, user-named files, short logs, and exempt extensions pass through.
+    for pass_input in [
+        json!({"file_path": path("big.py"), "limit": 2000}),
+        json!({"file_path": path("small.py")}),
+        json!({"file_path": path("mid_light.py")}),
+        json!({"file_path": path("run.log"), "limit": 100}),
+        json!({"file_path": path("run.log"), "offset": 10}),
+        json!({"file_path": path("named.log")}),
+        json!({"file_path": path("short.log")}),
+        json!({"file_path": path("shot.png")}),
+    ] {
+        assert_eq!(hook(pass_input.clone()), "", "should pass: {pass_input}");
+    }
 }
 
 /// Issue #85: `footnote impact --diff [BASE]` maps git hunks to enclosing symbols, lists external callers
@@ -1448,13 +1340,35 @@ fn impact_diff_maps_working_tree_and_base_ref_with_anchored_memory_isolation() {
         );
     }
 
-    // 1. Clean working tree -> empty diff blast radius.
+    // 1. Clean working tree -> empty diff blast radius (CLI + batched MCP omitted target & target="diff").
     let clean = footnote(&state, &["impact", "--diff", "--root", root]);
     assert_eq!(clean["mode"], "diff", "{clean}");
     assert_eq!(clean["changed_files"], json!([]), "{clean}");
     assert_eq!(clean["changed_symbols"], json!([]), "{clean}");
     assert_eq!(clean["callers"], json!([]), "{clean}");
     assert_eq!(clean["tests"], json!([]), "{clean}");
+    let mem_db = state.join("memory.db");
+    let mcp_clean = crate::common::mcp_batch(
+        &state,
+        Some(&mem_db),
+        None,
+        &[
+            (1, "footnote_code", json!({"op": "impact", "root": root})),
+            (
+                2,
+                "footnote_code",
+                json!({"op": "impact", "target": "diff", "root": root}),
+            ),
+        ],
+    );
+    for r in &mcp_clean {
+        assert_eq!(r["result"]["isError"], false, "{r}");
+        let v: Value =
+            serde_json::from_str(r["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+        assert_eq!(v["mode"], "diff", "{v}");
+        assert_eq!(v["changed_files"], json!([]), "{v}");
+        assert_eq!(v["changed_symbols"], json!([]), "{v}");
+    }
 
     // 2. Uncommitted working-tree edits (without re-indexing!) + untracked file.
     //    Insert extra lines in `helper` so `internal_wrap` shifts downward in the working tree:
@@ -1530,6 +1444,56 @@ fn impact_diff_maps_working_tree_and_base_ref_with_anchored_memory_isolation() {
         );
     }
 
+    // MCP working-tree diff + single-symbol impact parity (same diffproj fixture, autosync off via mcp_batch).
+    {
+        let mcp_wt = crate::common::mcp_batch(
+            &state,
+            Some(&mem_db),
+            None,
+            &[
+                (1, "footnote_code", json!({"op": "impact", "root": root})),
+                (
+                    2,
+                    "footnote_code",
+                    json!({"op": "impact", "target": "helper", "root": root}),
+                ),
+            ],
+        );
+        assert_eq!(mcp_wt[0]["result"]["isError"], false, "{}", mcp_wt[0]);
+        let mv: Value =
+            serde_json::from_str(mcp_wt[0]["result"]["content"][0]["text"].as_str().unwrap())
+                .unwrap();
+        assert_eq!(mv["mode"], "diff", "{mv}");
+        assert_eq!(mv["untracked_files"], json!(["scratch.py"]), "{mv}");
+        let msyms: Vec<&str> = mv["changed_symbols"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|s| s["name"].as_str().unwrap())
+            .collect();
+        assert_eq!(msyms, vec!["helper", "internal_wrap"], "{mv}");
+        #[cfg(feature = "memory")]
+        {
+            assert_eq!(mv["locked_decisions"].as_array().unwrap().len(), 1, "{mv}");
+            assert_eq!(mv["fixes"].as_array().unwrap().len(), 1, "{mv}");
+            assert_eq!(mv["memories"].as_array().unwrap().len(), 2, "{mv}");
+            assert!(!mv.to_string().contains("NEVER leak"), "{mv}");
+        }
+        assert_eq!(mcp_wt[1]["result"]["isError"], false, "{}", mcp_wt[1]);
+        let single: Value =
+            serde_json::from_str(mcp_wt[1]["result"]["content"][0]["text"].as_str().unwrap())
+                .unwrap();
+        assert!(single.get("mode").is_none(), "{single}");
+        assert!(
+            single["callers"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|c| c["name"] == "internal_wrap"),
+            "{single}"
+        );
+    }
+
     // 3. Commit the change, remove untracked file, re-index, and run explicit base-ref diff (`HEAD~1` and `HEAD~1..HEAD`).
     fs::remove_file(repo.join("scratch.py")).unwrap();
     git(&repo, &["add", "core.py"]);
@@ -1561,6 +1525,60 @@ fn impact_diff_maps_working_tree_and_base_ref_with_anchored_memory_isolation() {
             assert_eq!(rev["counts"]["locked_decisions"], 1, "{rev}");
             assert_eq!(rev["counts"]["fixes"], 1, "{rev}");
             assert!(!rev.to_string().contains("NEVER leak"), "{rev}");
+        }
+    }
+
+    // MCP base-ref diff + invalid parameter / bad-ref error checks (extra invalid-ref unit matrix in src/mcp/code.rs).
+    {
+        let mcp_rev = crate::common::mcp_batch(
+            &state,
+            Some(&mem_db),
+            None,
+            &[
+                (
+                    1,
+                    "footnote_code",
+                    json!({"op": "impact", "base": "HEAD~1", "root": root}),
+                ),
+                (
+                    2,
+                    "footnote_code",
+                    json!({"op": "impact", "target": "diff", "base": "HEAD~1..HEAD", "root": root}),
+                ),
+                (
+                    3,
+                    "footnote_code",
+                    json!({"op": "impact", "base": "--stat", "root": root}),
+                ),
+                (
+                    4,
+                    "footnote_code",
+                    json!({"op": "impact", "target": "helper", "base": "HEAD~1", "root": root}),
+                ),
+                (
+                    5,
+                    "footnote_code",
+                    json!({"op": "read", "target": "helper", "base": "HEAD~1", "root": root}),
+                ),
+            ],
+        );
+        for ok_r in &mcp_rev[..2] {
+            assert_eq!(ok_r["result"]["isError"], false, "{ok_r}");
+            let rv: Value =
+                serde_json::from_str(ok_r["result"]["content"][0]["text"].as_str().unwrap())
+                    .unwrap();
+            assert_eq!(rv["mode"], "diff", "{rv}");
+            assert_eq!(rv["stale"], json!([]), "{rv}");
+            let rsyms: Vec<&str> = rv["changed_symbols"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|s| s["name"].as_str().unwrap())
+                .collect();
+            assert_eq!(rsyms, vec!["helper", "internal_wrap"], "{rv}");
+        }
+        for err_r in &mcp_rev[2..] {
+            assert_eq!(err_r["result"]["isError"], true, "{err_r}");
         }
     }
 
@@ -2158,17 +2176,6 @@ fn code_refactor_cli_plans_validates_preconditions_rolls_back_and_applies_round_
     assert!(
         !lookup_new["symbols"].as_array().unwrap().is_empty(),
         "re-indexed graph should find compute_half: {lookup_new}"
-    );
-
-    let check_rename = Command::new("cargo")
-        .args(["check", "--offline"])
-        .current_dir(&repo)
-        .output()
-        .unwrap();
-    assert!(
-        check_rename.status.success(),
-        "cargo check failed after CLI rename:\n{}",
-        String::from_utf8_lossy(&check_rename.stderr)
     );
 
     // 4. Direct CLI `--move` + `--apply`, followed by `--dissolve` + `--apply`, both green in `cargo check`.

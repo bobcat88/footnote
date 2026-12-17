@@ -309,99 +309,50 @@ fn pack_is_deterministic_excludes_personal_and_inactive_and_ranks_decisions_firs
             .to_string()
             .contains("PERSONAL_SECRET_SENTINEL")
     );
-}
 
-#[cfg(feature = "memory")]
-#[test]
-fn pack_enforces_strict_byte_budget_and_utf8_boundaries_in_json_and_markdown() {
-    let dir = tempfile::tempdir().unwrap();
-    let state = dir.path().join("state");
-    let repo = dir.path().join("budget-repo");
-    fs::create_dir_all(repo.join("src")).unwrap();
-    common::init_git_repo(&repo);
-    fs::write(repo.join("src/core.rs"), "pub fn run_budget_test() {}\n").unwrap();
-
-    let mem_db = state.join("memory.db");
-    fs::create_dir_all(&state).unwrap();
-
-    let mut batch = Vec::new();
-    for i in 0..18 {
-        batch.push(json!({
-            "text": format!(
-                "Décision verrouillée #{i} — règle d'architecture importante sur src/core.rs avec détail étendu pour dépasser largement le budget strict ({}).",
-                "x".repeat(120)
-            ),
-            "kind": if i % 2 == 0 { "fix" } else { "fact" },
-            "scope": "budget-repo",
-            "observed_at": format!("2026-11-{:02}", 1 + (i % 25)),
-            "tags": if i < 6 { json!(["locked"]) } else { json!([]) },
-            "code": ["src/core.rs"]
-        }));
-    }
-    remember(&state, &mem_db, Value::Array(batch));
-
-    let root = repo.to_str().unwrap();
-    for budget in [256usize, 512, 1024, 1800, 2048] {
-        let budget_s = budget.to_string();
-        let json_res = run_json(
-            &state,
-            &[
-                "pack",
-                "--task",
-                "Audit run_budget_test in src/core.rs for UTF-8 truncation",
-                "--root",
-                root,
-                "--files",
-                "src/core.rs",
-                "--budget",
-                &budget_s,
-            ],
-        );
-        let packet = json_res["packet"].as_str().unwrap();
-        assert!(
-            packet.len() <= budget,
-            "JSON packet exceeded budget {budget}: got {} bytes\n{packet}",
-            packet.len()
-        );
-        assert_eq!(
-            json_res["packet_bytes"].as_u64().unwrap() as usize,
-            packet.len()
-        );
-        if budget <= 1800 {
-            assert_eq!(
-                json_res["truncated"], true,
-                "expected truncation at budget={budget}"
-            );
-        }
-
-        let md_out = run_raw(
-            &state,
-            &[
-                "pack",
-                "--task",
-                "Audit run_budget_test in src/core.rs for UTF-8 truncation",
-                "--root",
-                root,
-                "--files",
-                "src/core.rs",
-                "--budget",
-                &budget_s,
-                "--format",
-                "markdown",
-            ],
-        );
-        assert!(md_out.status.success());
-        let md_str = String::from_utf8(md_out.stdout).expect("valid utf-8 markdown");
-        assert!(
-            md_str.len() <= budget,
-            "markdown stdout exceeded budget {budget}: got {} bytes",
-            md_str.len()
-        );
-        assert_eq!(
-            md_str, packet,
-            "markdown mode and JSON `packet` must be byte-identical"
-        );
-    }
+    // Tight 256 B budget: JSON packet and `--format markdown` stdout stay <=256 B and byte-identical
+    // (full 5-budget UTF-8 sweep is covered in `src/pack.rs` unit tests).
+    let tight_json = run_json(
+        &state,
+        &[
+            "pack",
+            "--task",
+            "Refactor checkpoint_wal in src/wal.rs",
+            "--root",
+            root,
+            "--files",
+            "src/wal.rs",
+            "--budget",
+            "256",
+        ],
+    );
+    let tight_pkt = tight_json["packet"].as_str().unwrap();
+    assert!(tight_pkt.len() <= 256, "len={}", tight_pkt.len());
+    assert_eq!(
+        tight_json["packet_bytes"].as_u64().unwrap() as usize,
+        tight_pkt.len()
+    );
+    let tight_md = run_raw(
+        &state,
+        &[
+            "pack",
+            "--task",
+            "Refactor checkpoint_wal in src/wal.rs",
+            "--root",
+            root,
+            "--files",
+            "src/wal.rs",
+            "--budget",
+            "256",
+            "--format",
+            "markdown",
+        ],
+    );
+    assert!(tight_md.status.success());
+    assert_eq!(
+        String::from_utf8(tight_md.stdout).expect("utf-8 markdown"),
+        tight_pkt
+    );
 }
 
 #[cfg(feature = "code")]

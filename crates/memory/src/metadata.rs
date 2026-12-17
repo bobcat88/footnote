@@ -477,3 +477,27 @@ pub fn has_files(c: &Connection) -> Result<bool> {
         |r| r.get(0),
     )?)
 }
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn tag_list_rejects_bad_shape_and_more_than_ten_tags() {
+        let bad = json!(["Not Valid"]);
+        assert!(
+            tag_list(&bad)
+                .unwrap_err()
+                .to_string()
+                .contains("lowercase")
+        );
+        let eleven = json!((0..11).map(|i| format!("t{i}")).collect::<Vec<_>>());
+        assert!(
+            tag_list(&eleven)
+                .unwrap_err()
+                .to_string()
+                .contains("at most 10")
+        );
+    }
+}

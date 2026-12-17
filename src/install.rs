@@ -4026,4 +4026,61 @@ trust = true
             "{restored}"
         );
     }
+
+    #[test]
+    fn remove_rtk_entries_cleans_only_legacy_codex_rule_and_honors_dry_run() {
+        use std::fs;
+        let home = tempfile::tempdir().unwrap();
+        let rules = home.path().join(".codex/rules/default.rules");
+        fs::create_dir_all(rules.parent().unwrap()).unwrap();
+        let before = concat!(
+            "# Keep this comment\r\n",
+            "prefix_rule(pattern=[\"cargo\", \"test\"], decision=\"allow\")\r\n",
+        );
+        let legacy = concat!(
+            "# RTK is mandatory for these local repositories. It is installed under\r\n",
+            "# C:\\example\\rtk and already present in Codex's\r\n",
+            "# inherited PATH, but the elevated Windows sandbox cannot execute it directly.\r\n",
+            "prefix_rule(\r\n",
+            "    pattern = [\"rtk\"],\r\n",
+            "    decision = \"allow\",\r\n",
+            "    justification = \"RTK is the required command wrapper for local development tasks\",\r\n",
+            "    match = [\r\n",
+            "        \"rtk --version\",\r\n",
+            "    ],\r\n",
+            ")\r\n",
+        );
+        let after = "# A rule the user added\r\nprefix_rule(pattern=[\"rtk\", \"git\"], decision=\"prompt\")";
+        let original = format!("{before}{legacy}{after}");
+        let expected = format!("{before}{after}");
+        fs::write(&rules, &original).unwrap();
+
+        let dry = super::remove_rtk_entries(home.path(), true).unwrap();
+        assert!(
+            dry.iter()
+                .any(|e| e["what"] == "rtk prefix rule" && e["status"] == "removed")
+        );
+        assert_eq!(fs::read_to_string(&rules).unwrap(), original);
+        assert!(!rules.with_extension("rules.footnote-backup").exists());
+
+        let applied = super::remove_rtk_entries(home.path(), false).unwrap();
+        assert!(
+            applied
+                .iter()
+                .any(|e| e["what"] == "rtk prefix rule" && e["status"] == "removed")
+        );
+        assert_eq!(fs::read_to_string(&rules).unwrap(), expected);
+        assert_eq!(
+            fs::read_to_string(rules.with_extension("rules.footnote-backup")).unwrap(),
+            original
+        );
+
+        let second = super::remove_rtk_entries(home.path(), false).unwrap();
+        assert!(
+            second
+                .iter()
+                .any(|e| e["what"] == "rtk prefix rule" && e["status"] == "not present")
+        );
+        assert_eq!(fs::read_to_string(&rules).unwrap(), expected);
+    }
 }

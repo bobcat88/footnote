@@ -1,7 +1,11 @@
 use crate::support;
 use assert_cmd::Command;
 use serde_json::Value;
-use std::{fs, path::Path};
+use std::{
+    fs,
+    path::{Path, PathBuf},
+    sync::OnceLock,
+};
 fn cmd(db: &Path, args: &[&str]) -> Command {
     let mut c = Command::new(assert_cmd::cargo::cargo_bin!("footnote"));
     c.arg("--db").arg(db).args(args);
@@ -11,6 +15,65 @@ fn run(db: &Path, args: &[&str]) -> Value {
     serde_json::from_slice(&cmd(db, args).assert().success().get_output().stdout).unwrap()
 }
 const MODEL: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/artifacts/models/minilm");
+
+struct WalTemplate {
+    _dir: tempfile::TempDir,
+    db: PathBuf,
+    tantivy: PathBuf,
+}
+
+fn wal_template() -> &'static WalTemplate {
+    static TPL: OnceLock<WalTemplate> = OnceLock::new();
+    TPL.get_or_init(|| {
+        let dir = tempfile::tempdir_in(
+            std::env::var("TMPDIR")
+                .unwrap_or_else(|_| std::env::temp_dir().to_string_lossy().into()),
+        )
+        .unwrap();
+        let root = dir.path().join("notes");
+        fs::create_dir(&root).unwrap();
+        fs::write(
+            root.join("wal.md"),
+            "# WAL\nCheckpoint frames and concurrent readers.\n",
+        )
+        .unwrap();
+        let db = dir.path().join("k.db");
+        let r = root.to_str().unwrap();
+        run(&db, &["index", "--root", r, "--allow", r]);
+        run(&db, &["rebuild-embeddings", "--model", MODEL]);
+        let tantivy = dir.path().join("k.db.tantivy");
+        WalTemplate {
+            _dir: dir,
+            db,
+            tantivy,
+        }
+    })
+}
+
+fn copy_dir_recursive(src: &Path, dst: &Path) {
+    fs::create_dir_all(dst).unwrap();
+    for entry in fs::read_dir(src).unwrap() {
+        let entry = entry.unwrap();
+        let ty = entry.file_type().unwrap();
+        let to = dst.join(entry.file_name());
+        if ty.is_dir() {
+            copy_dir_recursive(&entry.path(), &to);
+        } else {
+            fs::copy(entry.path(), &to).unwrap();
+        }
+    }
+}
+
+fn clone_wal_template(dest: &Path) -> PathBuf {
+    let tpl = wal_template();
+    let db = dest.join("k.db");
+    fs::copy(&tpl.db, &db).unwrap();
+    if tpl.tantivy.is_dir() {
+        copy_dir_recursive(&tpl.tantivy, &dest.join("k.db.tantivy"));
+    }
+    db
+}
+
 #[test]
 fn zero_norm_derived_vectors_are_refused_instead_of_ranked() {
     if !(support::model("minilm")) {
@@ -20,17 +83,7 @@ fn zero_norm_derived_vectors_are_refused_instead_of_ranked() {
         std::env::var("TMPDIR").unwrap_or_else(|_| std::env::temp_dir().to_string_lossy().into()),
     )
     .unwrap();
-    let root = t.path().join("notes");
-    fs::create_dir(&root).unwrap();
-    fs::write(
-        root.join("wal.md"),
-        "# WAL\nCheckpoint frames and concurrent readers.",
-    )
-    .unwrap();
-    let db = t.path().join("k.db");
-    let r = root.to_str().unwrap();
-    run(&db, &["index", "--root", r, "--allow", r]);
-    run(&db, &["rebuild-embeddings", "--model", MODEL]);
+    let db = clone_wal_template(t.path());
     let c = rusqlite::Connection::open(&db).unwrap();
     c.execute("UPDATE embeddings SET vector=zeroblob(388)", [])
         .unwrap();
@@ -116,17 +169,7 @@ fn corrupt_model_rebuild_rolls_back() {
         std::env::var("TMPDIR").unwrap_or_else(|_| std::env::temp_dir().to_string_lossy().into()),
     )
     .unwrap();
-    let root = t.path().join("notes");
-    fs::create_dir(&root).unwrap();
-    fs::write(
-        root.join("wal.md"),
-        "# WAL\nCheckpoint frames and concurrent readers.",
-    )
-    .unwrap();
-    let db = t.path().join("k.db");
-    let r = root.to_str().unwrap();
-    run(&db, &["index", "--root", r, "--allow", r]);
-    run(&db, &["rebuild-embeddings", "--model", MODEL]);
+    let db = clone_wal_template(t.path());
     let model = t.path().join("model");
     fs::create_dir(&model).unwrap();
     fs::copy(
@@ -223,17 +266,7 @@ fn vectors_signed_the_old_way_stay_in_use_and_convert_without_reembedding() {
         return;
     }
     let t = tempfile::tempdir().unwrap();
-    let root = t.path().join("notes");
-    fs::create_dir(&root).unwrap();
-    fs::write(
-        root.join("a.md"),
-        "# WAL\nCheckpoint frames and concurrent readers.\n",
-    )
-    .unwrap();
-    let db = t.path().join("k.db");
-    let r = root.to_str().unwrap();
-    run(&db, &["index", "--root", r, "--allow", r]);
-    run(&db, &["rebuild-embeddings", "--model", MODEL]);
+    let db = clone_wal_template(t.path());
     {
         let c = rusqlite::Connection::open(&db).unwrap();
         let rows: Vec<(i64, String)> = c

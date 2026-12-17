@@ -1079,3 +1079,29 @@ fn windows_junction_target_child_and_gitdir_are_rejected() {
     );
     assert_eq!(assess(wt.path()).unwrap().summary.git, "unavailable");
 }
+
+#[test]
+fn assess_is_byte_identical_across_repeated_runs_and_fixtures() {
+    let dir = tempfile::tempdir().unwrap();
+    let repo = dir.path().join("gold");
+    gold(&repo);
+    let r1 = serde_json::to_string(&assess(&repo).unwrap()).unwrap();
+    let r2 = serde_json::to_string(&assess(&repo).unwrap()).unwrap();
+    assert_eq!(r1, r2, "assess output must be deterministic on git fixture");
+
+    let non_git = dir.path().join("poly");
+    write_file(
+        &non_git,
+        "package.json",
+        "{\n  \"name\": \"polyglot\",\n  \"scripts\": {\"test\": \"pytest\"}\n}\n",
+    );
+    write_file(&non_git, "requirements.txt", "flask==3.0.0\n");
+    write_file(&non_git, "src/app.py", "def ok():\n    return True\n");
+    let p1 = assess(&non_git).unwrap();
+    let p2 = assess(&non_git).unwrap();
+    assert_eq!(p1.summary.git, "absent");
+    assert_eq!(
+        serde_json::to_string(&p1).unwrap(),
+        serde_json::to_string(&p2).unwrap()
+    );
+}

@@ -57,9 +57,17 @@ fn live(db: &std::path::Path) -> i64 {
 }
 
 #[test]
-fn dry_run_lists_candidates_changes_nothing_and_records_nothing() {
+fn memory_health_dry_run_config_override_retire_and_last_run() {
     let (dir, db) = fixture();
     let before = live(&db);
+
+    // 1. Before any run, `--last` is null and reports default session TTL.
+    let (ok, last_before) = run(dir.path(), &["memory", "health", "--last"], None);
+    assert!(ok, "{last_before}");
+    assert_eq!(last_before["last"], Value::Null);
+    assert_eq!(last_before["session_ttl_days"], 14);
+
+    // 2. Dry-run lists candidates, changes nothing, and records nothing.
     let (ok, r) = run(dir.path(), &["memory", "health", "--dry-run"], None);
     assert!(ok, "{r}");
     assert_eq!(r["dry_run"], true);
@@ -67,12 +75,38 @@ fn dry_run_lists_candidates_changes_nothing_and_records_nothing() {
     assert_eq!(r["handoff_ttl_hours"], 48);
     assert_eq!(live(&db), before);
     assert!(!dir.path().join("memory-health.json").exists());
-}
 
-#[test]
-fn a_run_retires_only_the_expired_handoff_and_records_its_counts() {
-    let (dir, db) = fixture();
-    let before = live(&db);
+    // 3. Config lifetime (`200h`) keeps the 100h handoff; `--handoff-ttl 24` overrides it; `0` is refused.
+    let (ok, _) = run(
+        dir.path(),
+        &["config", "set", "memory.handoff_ttl_hours", "200"],
+        None,
+    );
+    assert!(ok);
+    let (_, r) = run(dir.path(), &["memory", "health", "--dry-run"], None);
+    assert_eq!(r["handoff_ttl_hours"], 200);
+    assert_eq!(r["would_retire"].as_array().unwrap().len(), 0, "{r}");
+    let (_, r) = run(
+        dir.path(),
+        &["memory", "health", "--dry-run", "--handoff-ttl", "24"],
+        None,
+    );
+    assert_eq!(r["would_retire"].as_array().unwrap().len(), 1, "{r}");
+    assert_eq!(live(&db), before);
+    let (ok, _) = run(
+        dir.path(),
+        &["config", "set", "memory.handoff_ttl_hours", "0"],
+        None,
+    );
+    assert!(!ok);
+
+    // 4. Reset config to 48h and run live: retires only the expired handoff and records counts.
+    let (ok, _) = run(
+        dir.path(),
+        &["config", "set", "memory.handoff_ttl_hours", "48"],
+        None,
+    );
+    assert!(ok);
     let (ok, r) = run(dir.path(), &["memory", "health"], None);
     assert!(ok, "{r}");
     assert_eq!(
@@ -88,46 +122,6 @@ fn a_run_retires_only_the_expired_handoff_and_records_its_counts() {
     assert_eq!(last["last"]["handoffs"], 1);
     assert!(last["last"]["ran_at"].as_i64().unwrap() > 0);
     assert_eq!(last["last"]["error"], Value::Null);
-}
-
-#[test]
-fn the_lifetime_comes_from_config_and_the_flag_overrides_it() {
-    let (dir, db) = fixture();
-    let before = live(&db);
-    // 200 hours keeps the 100-hour-old handoff.
-    let (ok, _) = run(
-        dir.path(),
-        &["config", "set", "memory.handoff_ttl_hours", "200"],
-        None,
-    );
-    assert!(ok);
-    let (_, r) = run(dir.path(), &["memory", "health", "--dry-run"], None);
-    assert_eq!(r["handoff_ttl_hours"], 200);
-    assert_eq!(r["would_retire"].as_array().unwrap().len(), 0, "{r}");
-    // The flag wins for one run.
-    let (_, r) = run(
-        dir.path(),
-        &["memory", "health", "--dry-run", "--handoff-ttl", "24"],
-        None,
-    );
-    assert_eq!(r["would_retire"].as_array().unwrap().len(), 1, "{r}");
-    assert_eq!(live(&db), before);
-    // Out-of-range values are refused by the one validator.
-    let (ok, _) = run(
-        dir.path(),
-        &["config", "set", "memory.handoff_ttl_hours", "0"],
-        None,
-    );
-    assert!(!ok);
-}
-
-#[test]
-fn the_last_run_is_null_before_any_run() {
-    let dir = tempfile::tempdir().unwrap();
-    let (ok, r) = run(dir.path(), &["memory", "health", "--last"], None);
-    assert!(ok);
-    assert_eq!(r["last"], Value::Null);
-    assert_eq!(r["session_ttl_days"], 14);
 }
 
 #[test]

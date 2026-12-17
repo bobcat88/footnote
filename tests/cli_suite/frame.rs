@@ -40,11 +40,13 @@ fn flask(dir: &Path) -> std::path::PathBuf {
 }
 
 #[test]
-fn empty_folder_scores_low_and_names_next_actions() {
+fn frame_workflow_scores_answers_validation_and_json_shape() {
     let dir = tempfile::tempdir().unwrap();
-    let (state, p) = (dir.path().join("state"), dir.path().join("empty"));
-    fs::create_dir_all(&p).unwrap();
-    let v = frame(&state, &p, &[]);
+    let (state, empty) = (dir.path().join("state"), dir.path().join("empty"));
+    fs::create_dir_all(&empty).unwrap();
+
+    // 1. Empty folder scores 0 ("not yet"), lists 4 questions and next actions, and has stable JSON shape.
+    let v = frame(&state, &empty, &[]);
     assert_eq!(
         (v["score"].as_u64(), v["band"].as_str()),
         (Some(0), Some("not yet")),
@@ -59,70 +61,6 @@ fn empty_folder_scores_low_and_names_next_actions() {
     );
     assert_eq!(v["questions"].as_array().unwrap().len(), 4);
     assert!(v["text"].as_str().unwrap().contains("Readiness 0/100"));
-}
-
-#[test]
-fn flask_project_with_cached_docs_scores_higher_and_a_goal_raises_it() {
-    let dir = tempfile::tempdir().unwrap();
-    let state = dir.path().join("state");
-    let p = flask(dir.path());
-    let empty = dir.path().join("empty");
-    fs::create_dir_all(&empty).unwrap();
-    let bare = frame(&state, &p, &[]);
-    assert_eq!(check(&bare, "docs_cached")["passed"], false);
-    fs::create_dir_all(state.join("docs").join("flask")).unwrap();
-    fs::write(state.join("docs").join("flask").join("3.0.0.db"), b"x").unwrap();
-    let docs = frame(&state, &p, &[]);
-    // stack 15 + dependency file 10 + docs 20 + readme 5 + tests 10 + git 5
-    assert_eq!(
-        (docs["score"].as_u64(), docs["band"].as_str()),
-        (Some(65), Some("almost")),
-        "{docs}"
-    );
-    assert!(docs["score"].as_u64() > bare["score"].as_u64());
-    assert!(
-        docs["questions"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .all(|q| q["key"] != "tests")
-    );
-
-    let set = frame(
-        &state,
-        &p,
-        &[
-            "--set",
-            "goal=track team bookmarks",
-            "--set",
-            "users=the support team",
-        ],
-    );
-    assert_eq!(set["score"], 95, "{set}");
-    assert_eq!(set["band"], "ready");
-    // Counted on the next run, from project memory.
-    let again = frame(&state, &p, &[]);
-    assert_eq!(again["answers"]["goal"], "track team bookmarks");
-    assert_eq!(check(&again, "goal")["passed"], true);
-    // Changing an answer replaces it.
-    let changed = frame(&state, &p, &["--set", "goal=track bookmarks"]);
-    assert_eq!(changed["answers"]["goal"], "track bookmarks");
-}
-
-#[test]
-fn bad_answers_are_refused_and_json_shape_is_stable() {
-    let dir = tempfile::tempdir().unwrap();
-    let state = dir.path().join("state");
-    let p = flask(dir.path());
-    let bad = Command::new(assert_cmd::cargo::cargo_bin!("footnote"))
-        .env("FOOTNOTE_STATE_DIR", &state)
-        .args(["frame"])
-        .arg(&p)
-        .args(["--set", "colour=red"])
-        .output()
-        .unwrap();
-    assert!(!bad.status.success());
-    let v = frame(&state, &p, &[]);
     for k in [
         "root",
         "score",
@@ -168,4 +106,54 @@ fn bad_answers_are_refused_and_json_shape_is_stable() {
             assert!(c.get(k).is_some(), "{k} in {c}");
         }
     }
+
+    // 2. Flask project: cached docs raise score; bad answers are refused; valid answers persist and update.
+    let p = flask(dir.path());
+    let bare = frame(&state, &p, &[]);
+    assert_eq!(check(&bare, "docs_cached")["passed"], false);
+
+    let bad = Command::new(assert_cmd::cargo::cargo_bin!("footnote"))
+        .env("FOOTNOTE_STATE_DIR", &state)
+        .args(["frame"])
+        .arg(&p)
+        .args(["--set", "colour=red"])
+        .output()
+        .unwrap();
+    assert!(!bad.status.success());
+
+    fs::create_dir_all(state.join("docs").join("flask")).unwrap();
+    fs::write(state.join("docs").join("flask").join("3.0.0.db"), b"x").unwrap();
+    let docs = frame(&state, &p, &[]);
+    // stack 15 + dependency file 10 + docs 20 + readme 5 + tests 10 + git 5
+    assert_eq!(
+        (docs["score"].as_u64(), docs["band"].as_str()),
+        (Some(65), Some("almost")),
+        "{docs}"
+    );
+    assert!(docs["score"].as_u64() > bare["score"].as_u64());
+    assert!(
+        docs["questions"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|q| q["key"] != "tests")
+    );
+
+    let set = frame(
+        &state,
+        &p,
+        &[
+            "--set",
+            "goal=track team bookmarks",
+            "--set",
+            "users=the support team",
+        ],
+    );
+    assert_eq!(set["score"], 95, "{set}");
+    assert_eq!(set["band"], "ready");
+    let again = frame(&state, &p, &[]);
+    assert_eq!(again["answers"]["goal"], "track team bookmarks");
+    assert_eq!(check(&again, "goal")["passed"], true);
+    let changed = frame(&state, &p, &["--set", "goal=track bookmarks"]);
+    assert_eq!(changed["answers"]["goal"], "track bookmarks");
 }

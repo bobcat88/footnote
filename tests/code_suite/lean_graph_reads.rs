@@ -10,6 +10,7 @@ use serde_json::{Value, json};
 use std::collections::BTreeSet;
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::OnceLock;
 
 fn run_footnote(state: &Path, args: &[&str]) -> Value {
     let out = Command::new(assert_cmd::cargo::cargo_bin!("footnote"))
@@ -302,25 +303,109 @@ fn index_fixture_treesitter(root: &Path, db: &Path) {
     );
 }
 
+struct SharedFixture {
+    _dir: tempfile::TempDir,
+    repo: PathBuf,
+    state: PathBuf,
+    direct_db: PathBuf,
+}
+
+fn shared_fixture() -> &'static SharedFixture {
+    static FIXTURE: OnceLock<SharedFixture> = OnceLock::new();
+    FIXTURE.get_or_init(|| {
+        let dir = tempfile::tempdir().unwrap();
+        let repo = dir.path().join("repo");
+        let state = dir.path().join("state");
+        fs::create_dir_all(&state).unwrap();
+        build_fixture_repo(&repo);
+        let root_str = repo.to_string_lossy().into_owned();
+        run_footnote(&state, &["code-index", &root_str]);
+        let direct_db = dir.path().join("direct.db");
+        index_fixture_treesitter(&repo, &direct_db);
+        SharedFixture {
+            _dir: dir,
+            repo,
+            state,
+            direct_db,
+        }
+    })
+}
+
+fn copy_dir_recursive(src: &Path, dst: &Path) {
+    fs::create_dir_all(dst).unwrap();
+    for entry in fs::read_dir(src).unwrap() {
+        let entry = entry.unwrap();
+        let ty = entry.file_type().unwrap();
+        let to = dst.join(entry.file_name());
+        if ty.is_dir() {
+            copy_dir_recursive(&entry.path(), &to);
+        } else {
+            fs::copy(entry.path(), &to).unwrap();
+        }
+    }
+}
+
 #[test]
 fn mcp_graph_first_read_symbol_outline_slice_fallback_and_telemetry() {
+    let tpl = shared_fixture();
     let dir = tempfile::tempdir().unwrap();
     let state = dir.path().join("state");
-    let repo = dir.path().join("repo");
-    fs::create_dir_all(&state).unwrap();
-    build_fixture_repo(&repo);
-
-    let root_str = repo.to_string_lossy().into_owned();
-    run_footnote(&state, &["code-index", &root_str]);
+    copy_dir_recursive(&tpl.state, &state);
+    let root_str = tpl.repo.to_string_lossy().into_owned();
     let mem_db = state.join("memory.db");
 
-    // 1. Single graph-first symbol read: body + callers + callees in one call.
-    let sym = mcp_json(&mcp_call(
+    // Batch 8 read-only MCP calls over one server stream.
+    let replies = crate::common::mcp_batch(
         &state,
-        &mem_db,
-        "footnote_code",
-        json!({"op": "read", "target": "compute_fee", "root": root_str}),
-    ));
+        Some(&mem_db),
+        None,
+        &[
+            (
+                1,
+                "footnote_code",
+                json!({"op": "read", "target": "compute_fee", "root": root_str}),
+            ),
+            (
+                2,
+                "footnote_code",
+                json!({"op": "read", "target": "billing::validate", "root": root_str}),
+            ),
+            (
+                3,
+                "footnote_code",
+                json!({"op": "read", "target": "src/billing.rs", "root": root_str}),
+            ),
+            (
+                4,
+                "footnote_code",
+                json!({"op": "outline", "target": "src/billing.rs", "root": root_str, "limit": 100}),
+            ),
+            (
+                5,
+                "footnote_code",
+                json!({"op": "read", "target": "src/tiny.rs", "root": root_str}),
+            ),
+            (
+                6,
+                "footnote_code",
+                json!({"op": "read", "target": "config/settings.toml", "root": root_str}),
+            ),
+            (
+                7,
+                "footnote_code",
+                json!({"op": "read", "target": "definitely_missing_sym", "root": root_str}),
+            ),
+            (
+                8,
+                "footnote_code",
+                json!({"op": "read", "target": ["src/tiny.rs", "config/settings.toml"], "root": root_str}),
+            ),
+        ],
+    );
+    let parse_ok = |r: &Value| -> Value { mcp_json(&r["result"]) };
+
+    // 1. Single graph-first symbol read: body + callers + callees in one call.
+    let sym = parse_ok(&replies[0]);
     assert_eq!(sym["mode"], "symbol", "{sym}");
     let hit = &sym["symbols"][0];
     assert_eq!(hit["path"], "src/billing.rs", "{sym}");
@@ -353,12 +438,7 @@ fn mcp_graph_first_read_symbol_outline_slice_fallback_and_telemetry() {
     );
 
     // 2. Qualified symbol disambiguation (`billing::validate` vs `auth::validate`).
-    let qualified = mcp_json(&mcp_call(
-        &state,
-        &mem_db,
-        "footnote_code",
-        json!({"op": "read", "target": "billing::validate", "root": root_str}),
-    ));
+    let qualified = parse_ok(&replies[1]);
     let qsyms = qualified["symbols"].as_array().unwrap();
     assert_eq!(
         qsyms.len(),
@@ -369,12 +449,7 @@ fn mcp_graph_first_read_symbol_outline_slice_fallback_and_telemetry() {
     assert!(qsyms[0]["body"].as_str().unwrap().contains("10_000_000"));
 
     // 3. Large indexed file -> compact outline FIRST before any slice is read.
-    let large = mcp_json(&mcp_call(
-        &state,
-        &mem_db,
-        "footnote_code",
-        json!({"op": "read", "target": "src/billing.rs", "root": root_str}),
-    ));
+    let large = parse_ok(&replies[2]);
     assert_eq!(large["mode"], "outline_first", "{large}");
     assert!(
         large["body"].is_null(),
@@ -394,12 +469,7 @@ fn mcp_graph_first_read_symbol_outline_slice_fallback_and_telemetry() {
     );
 
     // 3b. `op: "outline"` keeps structured `symbols` with live line/byte metadata.
-    let structured_outline = mcp_json(&mcp_call(
-        &state,
-        &mem_db,
-        "footnote_code",
-        json!({"op": "outline", "target": "src/billing.rs", "root": root_str, "limit": 100}),
-    ));
+    let structured_outline = parse_ok(&replies[3]);
     assert_eq!(structured_outline["indexed"], true);
     assert!(structured_outline["total_lines"].as_u64().unwrap() > 400);
     assert!(
@@ -411,12 +481,7 @@ fn mcp_graph_first_read_symbol_outline_slice_fallback_and_telemetry() {
     );
 
     // 4. Small indexed file -> outline + bounded body in one call.
-    let small = mcp_json(&mcp_call(
-        &state,
-        &mem_db,
-        "footnote_code",
-        json!({"op": "read", "target": "src/tiny.rs", "root": root_str}),
-    ));
+    let small = parse_ok(&replies[4]);
     assert_eq!(small["mode"], "file_slice", "{small}");
     assert!(small["body"].as_str().unwrap().contains("pong"), "{small}");
 
@@ -447,32 +512,17 @@ fn mcp_graph_first_read_symbol_outline_slice_fallback_and_telemetry() {
     );
 
     // 6. Unindexed file and unknown symbol -> clean fallback leaving Read/Grep/Glob available.
-    let unindexed = mcp_json(&mcp_call(
-        &state,
-        &mem_db,
-        "footnote_code",
-        json!({"op": "read", "target": "config/settings.toml", "root": root_str}),
-    ));
+    let unindexed = parse_ok(&replies[5]);
     assert_eq!(unindexed["mode"], "fallback", "{unindexed}");
     assert_eq!(unindexed["indexed"], false);
     assert!(unindexed["body"].is_null());
 
-    let missing_sym = mcp_json(&mcp_call(
-        &state,
-        &mem_db,
-        "footnote_code",
-        json!({"op": "read", "target": "definitely_missing_sym", "root": root_str}),
-    ));
+    let missing_sym = parse_ok(&replies[6]);
     assert_eq!(missing_sym["mode"], "fallback", "{missing_sym}");
     assert_eq!(missing_sym["indexed"], false);
 
     // 6b. Batch `op="read"` reads both indexed small files and unindexed text/config files with one hoisted `graph`.
-    let batch_read = mcp_json(&mcp_call(
-        &state,
-        &mem_db,
-        "footnote_code",
-        json!({"op": "read", "target": ["src/tiny.rs", "config/settings.toml"], "root": root_str}),
-    ));
+    let batch_read = parse_ok(&replies[7]);
     assert_eq!(batch_read["batch"], true, "{batch_read}");
     assert!(batch_read.get("graph").is_some(), "{batch_read}");
     let bres = batch_read["results"].as_array().unwrap();
@@ -575,260 +625,12 @@ fn mcp_call_isolated(state: &Path, db: &Path, tool: &str, arguments: Value) -> V
 }
 
 #[test]
-fn mcp_impact_diff_working_tree_base_ref_memories_and_validation() {
-    let git = |cwd: &Path, args: &[&str]| {
-        let out = std::process::Command::new("git")
-            .current_dir(cwd)
-            .env_remove("GIT_DIR")
-            .env_remove("GIT_WORK_TREE")
-            .env_remove("GIT_INDEX_FILE")
-            .args(args)
-            .output()
-            .expect("spawn git");
-        assert!(
-            out.status.success(),
-            "git {:?} failed: {}",
-            args,
-            String::from_utf8_lossy(&out.stderr)
-        );
-    };
-
-    let dir = tempfile::tempdir().unwrap();
-    let state = dir.path().join("state");
-    let repo = dir.path().join("diffproj");
-    fs::create_dir_all(&state).unwrap();
-    fs::create_dir_all(repo.join("tests")).unwrap();
-
-    fs::write(
-        repo.join("core.py"),
-        "def helper(x):\n    return x + 1\n\ndef internal_wrap(x):\n    return helper(x)\n\ndef untouched_sibling(x):\n    return helper(x)\n",
-    )
-    .unwrap();
-    fs::write(
-        repo.join("api.py"),
-        "from core import internal_wrap\n\ndef endpoint(x):\n    return internal_wrap(x)\n",
-    )
-    .unwrap();
-    fs::write(
-        repo.join("tests/test_api.py"),
-        "from api import endpoint\n\ndef test_endpoint():\n    return endpoint(1)\n",
-    )
-    .unwrap();
-
-    git(&repo, &["init", "-b", "main"]);
-    git(&repo, &["config", "user.name", "Test User"]);
-    git(&repo, &["config", "user.email", "test@example.com"]);
-    git(&repo, &["add", "."]);
-    git(&repo, &["commit", "-m", "initial"]);
-
-    let root = repo.to_str().unwrap();
-    run_footnote(&state, &["code-index", root]);
-    let mem_db = state.join("memory.db");
-
-    #[cfg(feature = "memory")]
-    {
-        let memories = json!([
-            {
-                "text": "Locked rule: core.py helper must stay pure and deterministic.",
-                "kind": "preference",
-                "scope": "diffproj",
-                "observed_at": "2026-11-24",
-                "tags": ["locked"],
-                "code": ["core.py"]
-            },
-            {
-                "text": "Past fix: helper overflowed on negative inputs before clamping.",
-                "kind": "fix",
-                "scope": "global",
-                "observed_at": "2026-11-23",
-                "tags": ["bugfix"],
-                "code": ["helper"]
-            },
-            {
-                "text": "Foreign project locked rule that must not leak into diffproj.",
-                "kind": "preference",
-                "scope": "otherproj",
-                "observed_at": "2026-11-25",
-                "tags": ["locked"],
-                "code": ["core.py", "helper"]
-            },
-            {
-                "text": "Private personal note anchored to core.py that must NEVER leak.",
-                "kind": "fix",
-                "scope": "personal",
-                "observed_at": "2026-11-25",
-                "tags": ["locked"],
-                "code": ["core.py", "helper"]
-            }
-        ]);
-        let rem = Command::new(assert_cmd::cargo::cargo_bin!("footnote"))
-            .env("FOOTNOTE_STATE_DIR", &state)
-            .env("FOOTNOTE_POLICY_FILE", state.join("no-policy.json"))
-            .args(["--db", mem_db.to_str().unwrap(), "remember"])
-            .write_stdin(memories.to_string())
-            .output()
-            .unwrap();
-        assert!(
-            rem.status.success(),
-            "remember failed: {}{}",
-            String::from_utf8_lossy(&rem.stdout),
-            String::from_utf8_lossy(&rem.stderr)
-        );
-    }
-
-    // 1. Clean tree: both omitted `target` and `target: "diff"` return empty diff impact.
-    for args in [
-        json!({"op": "impact", "root": root}),
-        json!({"op": "impact", "target": "diff", "root": root}),
-    ] {
-        let clean = mcp_json(&mcp_call_isolated(&state, &mem_db, "footnote_code", args));
-        assert_eq!(clean["mode"], "diff", "{clean}");
-        assert_eq!(clean["changed_files"], json!([]), "{clean}");
-        assert_eq!(clean["changed_symbols"], json!([]), "{clean}");
-        assert_eq!(clean["callers"], json!([]), "{clean}");
-        assert_eq!(clean["tests"], json!([]), "{clean}");
-    }
-
-    // 2. Modified working tree + untracked file (without re-indexing).
-    fs::write(
-        repo.join("core.py"),
-        "def helper(x):\n    y = x + 1\n    z = y + 1\n    return z\n\ndef internal_wrap(x):\n    return helper(x) + 2\n\ndef untouched_sibling(x):\n    return helper(x)\n",
-    )
-    .unwrap();
-    fs::write(repo.join("scratch.py"), "def tmp():\n    pass\n").unwrap();
-
-    let wt = mcp_json(&mcp_call_isolated(
-        &state,
-        &mem_db,
-        "footnote_code",
-        json!({"op": "impact", "root": root}),
-    ));
-    assert_eq!(wt["mode"], "diff", "{wt}");
-    assert!(wt["base"].is_null(), "{wt}");
-    assert_eq!(wt["untracked_files"], json!(["scratch.py"]), "{wt}");
-    assert_eq!(wt["stale"], json!(["core.py"]), "{wt}");
-    let syms: Vec<&str> = wt["changed_symbols"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .map(|s| s["name"].as_str().unwrap())
-        .collect();
-    assert_eq!(syms, vec!["helper", "internal_wrap"], "{wt}");
-    let callers: Vec<(&str, u64)> = wt["callers"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .map(|c| (c["name"].as_str().unwrap(), c["level"].as_u64().unwrap()))
-        .collect();
-    assert_eq!(
-        callers,
-        vec![("endpoint", 1), ("untouched_sibling", 1)],
-        "{wt}"
-    );
-    let tests: Vec<(&str, u64)> = wt["tests"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .map(|c| (c["name"].as_str().unwrap(), c["level"].as_u64().unwrap()))
-        .collect();
-    assert_eq!(tests, vec![("test_endpoint", 2)], "{wt}");
-
-    #[cfg(feature = "memory")]
-    {
-        assert_eq!(wt["locked_decisions"].as_array().unwrap().len(), 1, "{wt}");
-        assert_eq!(wt["fixes"].as_array().unwrap().len(), 1, "{wt}");
-        assert_eq!(wt["memories"].as_array().unwrap().len(), 2, "{wt}");
-        let dumped = wt.to_string();
-        assert!(!dumped.contains("NEVER leak"), "{wt}");
-        assert!(!dumped.contains("Foreign project"), "{wt}");
-    }
-
-    // Single-symbol `op="impact"` behavior stays unchanged when `target` is a symbol name.
-    let single = mcp_json(&mcp_call_isolated(
-        &state,
-        &mem_db,
-        "footnote_code",
-        json!({"op": "impact", "target": "helper", "root": root}),
-    ));
-    assert!(single.get("mode").is_none(), "{single}");
-    assert!(
-        single["callers"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .any(|c| c["name"] == "internal_wrap"),
-        "{single}"
-    );
-
-    // 3. Commit changes, re-index, and compare against `HEAD~1` and `HEAD~1..HEAD`.
-    fs::remove_file(repo.join("scratch.py")).unwrap();
-    git(&repo, &["add", "core.py"]);
-    git(&repo, &["commit", "-m", "update helper and internal_wrap"]);
-    run_footnote(&state, &["code-index", root]);
-
-    for args in [
-        json!({"op": "impact", "base": "HEAD~1", "root": root}),
-        json!({"op": "impact", "target": "diff", "base": "HEAD~1..HEAD", "root": root}),
-    ] {
-        let rev = mcp_json(&mcp_call_isolated(&state, &mem_db, "footnote_code", args));
-        assert_eq!(rev["mode"], "diff", "{rev}");
-        assert_eq!(rev["stale"], json!([]), "{rev}");
-        let rev_syms: Vec<&str> = rev["changed_symbols"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .map(|s| s["name"].as_str().unwrap())
-            .collect();
-        assert_eq!(rev_syms, vec!["helper", "internal_wrap"], "{rev}");
-        let rev_callers: Vec<&str> = rev["callers"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .map(|c| c["name"].as_str().unwrap())
-            .collect();
-        assert_eq!(rev_callers, vec!["endpoint", "untouched_sibling"], "{rev}");
-        let rev_tests: Vec<&str> = rev["tests"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .map(|c| c["name"].as_str().unwrap())
-            .collect();
-        assert_eq!(rev_tests, vec!["test_endpoint"], "{rev}");
-        #[cfg(feature = "memory")]
-        {
-            assert_eq!(rev["counts"]["locked_decisions"], 1, "{rev}");
-            assert_eq!(rev["counts"]["fixes"], 1, "{rev}");
-            assert!(!rev.to_string().contains("NEVER leak"), "{rev}");
-        }
-    }
-
-    // 4. Reject invalid base refs, control characters, and invalid parameter combinations.
-    for bad_args in [
-        json!({"op": "impact", "base": "--stat", "root": root}),
-        json!({"op": "impact", "base": "HEAD\n--stat", "root": root}),
-        json!({"op": "impact", "base": "\n", "root": root}),
-        json!({"op": "impact", "base": "nonexistent-ref-999", "root": root}),
-        json!({"op": "impact", "target": "helper", "base": "HEAD~1", "root": root}),
-        json!({"op": "read", "target": "helper", "base": "HEAD~1", "root": root}),
-    ] {
-        let res = mcp_call_isolated(&state, &mem_db, "footnote_code", bad_args.clone());
-        assert_eq!(
-            res["isError"], true,
-            "expected tool error for {bad_args}: {res}"
-        );
-    }
-}
-
-#[test]
 fn mcp_read_attaches_bounded_related_memories_and_library_hits() {
+    let tpl = shared_fixture();
     let dir = tempfile::tempdir().unwrap();
     let state = dir.path().join("state");
-    let repo = dir.path().join("repo");
-    fs::create_dir_all(&state).unwrap();
-    build_fixture_repo(&repo);
-
-    let root_str = repo.to_string_lossy().into_owned();
-    run_footnote(&state, &["code-index", &root_str]);
+    copy_dir_recursive(&tpl.state, &state);
+    let root_str = tpl.repo.to_string_lossy().into_owned();
     let mem_db = state.join("memory.db");
 
     #[cfg(feature = "memory")]
@@ -1089,37 +891,6 @@ fn mcp_read_attaches_bounded_related_memories_and_library_hits() {
 }
 
 #[test]
-fn body_slice_caps_enforced_for_long_functions() {
-    let dir = tempfile::tempdir().unwrap();
-    let repo = dir.path().join("repo");
-    let db = dir.path().join("code.db");
-    fs::create_dir_all(repo.join("src")).unwrap();
-
-    let mut long_fn = String::from("pub fn mega_fn(mut x: i64) -> i64 {\n");
-    for i in 0..190 {
-        long_fn.push_str(&format!("    x += {i};\n"));
-    }
-    long_fn.push_str("    x\n}\n");
-    fs::write(repo.join("src/long.rs"), long_fn).unwrap();
-    footnote_code::index(&repo, &db).unwrap();
-
-    let (v, _) = graph_read(&db, &repo, "mega_fn", ReadOptions::default()).unwrap();
-    let sym = &v["symbols"][0];
-    assert_eq!(sym["body_cut_at"], 150, "{sym}");
-    assert_eq!(sym["body"].as_str().unwrap().lines().count(), 150);
-
-    // Tight byte cap truncates cleanly without panicking.
-    let tight = ReadOptions {
-        max_body_bytes: 128,
-        ..ReadOptions::default()
-    };
-    let (v_tight, _) = graph_read(&db, &repo, "mega_fn", tight).unwrap();
-    let sym_tight = &v_tight["symbols"][0];
-    assert_eq!(sym_tight["body_truncated_bytes"], true, "{sym_tight}");
-    assert!(sym_tight["body"].as_str().unwrap().len() <= 128);
-}
-
-#[test]
 fn source_guards_refuse_traversal_symlink_oversized_and_binary_files() {
     let dir = tempfile::tempdir().unwrap();
     let repo = dir.path().join("repo");
@@ -1362,12 +1133,11 @@ struct TaskAnswer {
 /// Run with `-- --nocapture` to print the full per-task paired table.
 #[test]
 fn paired_benchmark_graph_first_reads_reduces_tokens_and_turns() {
+    let tpl = shared_fixture();
     let dir = tempfile::tempdir().unwrap();
-    let repo = dir.path().join("repo");
-    let db = dir.path().join("code.db");
+    let repo = tpl.repo.clone();
+    let db = tpl.direct_db.clone();
     let log_path = dir.path().join("lean_c1_tasks.jsonl");
-    build_fixture_repo(&repo);
-    index_fixture_treesitter(&repo, &db);
 
     let opts = ReadOptions::default();
     let mut bare_results = Vec::new();
