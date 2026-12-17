@@ -189,10 +189,10 @@ fn lock_file(path: &Path) -> Result<std::fs::File> {
 /// Read-modify-write `.roots.json` (folder to database file name) under its own lock, so two `corpora index` runs never
 /// drop each other's entry (#623). The map is re-read under the lock; a missing or broken file reads as empty.
 #[cfg(feature = "library")]
-fn update_roots(
+fn update_roots<T>(
     dir: &Path,
-    f: impl FnOnce(&mut std::collections::BTreeMap<String, String>),
-) -> Result<()> {
+    f: impl FnOnce(&mut std::collections::BTreeMap<String, String>) -> T,
+) -> Result<T> {
     let path = dir.join(".roots.json");
     footnote_core::no_links(&path)?;
     let _lock = lock_file(&dir.join(".roots.json.lock"))?;
@@ -200,8 +200,9 @@ fn update_roots(
         .ok()
         .and_then(|b| serde_json::from_slice(&b).ok())
         .unwrap_or_default();
-    f(&mut roots);
-    crate::atomic::write_bytes_atomic(&path, &serde_json::to_vec_pretty(&roots)?)
+    let out = f(&mut roots);
+    crate::atomic::write_bytes_atomic(&path, &serde_json::to_vec_pretty(&roots)?)?;
+    Ok(out)
 }
 
 /// Read-modify-write `corpora.json` under a lock file, so two writers (an `index`, a `docs add`, a launcher click) never
@@ -742,29 +743,28 @@ pub fn corpora_index_with(
     let resolved = resolve_corpora_dir(state)?;
     let dir = resolved.dir;
 
-    let roots_path = dir.join(".roots.json");
-    footnote_core::no_links(&roots_path)?;
-    let roots: std::collections::BTreeMap<String, String> = std::fs::read(&roots_path)
-        .ok()
-        .and_then(|b| serde_json::from_slice(&b).ok())
-        .unwrap_or_default();
     let folder_key = searched_key(&canonical);
     let slug = folder_slug(&canonical);
     let plain_file =
         |f: &str| f.ends_with(".db") && !f.starts_with('.') && !f.contains(['/', '\\']);
-    let filename = match roots.get(&folder_key).filter(|f| plain_file(f)) {
-        Some(existing) => existing.clone(),
-        None => {
-            let candidate = format!("{slug}.db");
-            let taken = roots.values().any(|v| v == &candidate) || dir.join(&candidate).exists();
-            if !taken {
-                candidate
-            } else {
-                let digest = footnote_core::hash(folder_key.as_bytes());
-                format!("{slug}-{}.db", &digest[..6])
+    let filename = update_roots(&dir, |roots| {
+        let chosen = match roots.get(&folder_key).filter(|f| plain_file(f)) {
+            Some(existing) => existing.clone(),
+            None => {
+                let candidate = format!("{slug}.db");
+                let taken =
+                    roots.values().any(|v| v == &candidate) || dir.join(&candidate).exists();
+                if !taken {
+                    candidate
+                } else {
+                    let digest = footnote_core::hash(folder_key.as_bytes());
+                    format!("{slug}-{}.db", &digest[..6])
+                }
             }
-        }
-    };
+        };
+        roots.insert(folder_key.clone(), chosen.clone());
+        chosen
+    })?;
     let db = dir.join(&filename);
     footnote_core::no_links(&db)?;
     let mut job = footnote_core::jobs::Job::start(state, "library.index", &slug, "files")?;
@@ -826,6 +826,11 @@ pub fn corpora_index_with(
         Err(e) => {
             if !existing_db {
                 let _ = std::fs::remove_file(&target);
+                let _ = update_roots(&dir, |roots| {
+                    if roots.get(&folder_key) == Some(&filename) && !db.exists() {
+                        roots.remove(&folder_key);
+                    }
+                });
             }
             return Err(e);
         }
@@ -834,10 +839,6 @@ pub fn corpora_index_with(
         // The keyword index was built beside the `.part` name and moves with it, or the corpus reads as unindexed (#425, #286).
         crate::lexical::swap_in(&target, &db)?;
     }
-
-    update_roots(&dir, |roots| {
-        roots.insert(folder_key, filename);
-    })?;
 
     register(state, &db)?;
     let embedding = if no_embed {
@@ -2346,5 +2347,53 @@ mod tests {
         assert_eq!(res["products"].as_array().unwrap().len(), 3);
         drop(stream);
         server.join().unwrap();
+    }
+
+    #[cfg(feature = "library")]
+    #[test]
+    fn concurrent_corpora_index_on_same_folder_name_does_not_collide() {
+        let t = tempfile::tempdir().unwrap();
+        let state = t.path().join("state");
+        let corpora = t.path().join("corpora");
+        std::fs::create_dir_all(&state).unwrap();
+        std::fs::create_dir_all(&corpora).unwrap();
+        std::fs::write(
+            state.join("config.toml"),
+            format!(
+                "[library]\ncorpora_dir = {:?}\n",
+                corpora.to_string_lossy().as_ref()
+            ),
+        )
+        .unwrap();
+
+        let dir_a = t.path().join("a").join("docs");
+        let dir_b = t.path().join("b").join("docs");
+        std::fs::create_dir_all(&dir_a).unwrap();
+        std::fs::create_dir_all(&dir_b).unwrap();
+        std::fs::write(dir_a.join("a.md"), "# Alpha\nalpha content\n").unwrap();
+        std::fs::write(dir_b.join("b.md"), "# Beta\nbeta content\n").unwrap();
+
+        let barrier = std::sync::Arc::new(std::sync::Barrier::new(2));
+        let run_one = |dir: std::path::PathBuf| {
+            let s = state.clone();
+            let b = barrier.clone();
+            std::thread::spawn(move || {
+                b.wait();
+                super::corpora_index_with(&s, &dir, &[], 100, 64, false, true)
+            })
+        };
+        let h1 = run_one(dir_a);
+        let h2 = run_one(dir_b);
+        let r1 = h1.join().unwrap().unwrap();
+        let r2 = h2.join().unwrap().unwrap();
+        assert_ne!(
+            r1["db"], r2["db"],
+            "two distinct */docs folders must not collide on the same db path"
+        );
+        let actual_corpora = std::path::PathBuf::from(r1["corpora_dir"].as_str().unwrap());
+        let roots: std::collections::BTreeMap<String, String> =
+            serde_json::from_slice(&std::fs::read(actual_corpora.join(".roots.json")).unwrap())
+                .unwrap();
+        assert_eq!(roots.len(), 2, "both roots must be recorded: {roots:?}");
     }
 }

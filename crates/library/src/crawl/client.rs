@@ -156,8 +156,17 @@ impl Client {
         let pinned = pinned_host_for(&scope).map(|h| vec![h]);
         let agent = self.agent(allow_loopback);
         let mut queue: VecDeque<Url> = VecDeque::new();
+        let max_candidates = cap.saturating_mul(4);
         if let Some((objects, base)) = inventory(agent, &scope, allow_loopback, pinned.as_deref()) {
-            queue.extend(crate::miss::resolve(&objects, query, &base, cap * 4));
+            queue.extend(
+                crate::miss::resolve(&objects, query, &base, usize::MAX)
+                    .into_iter()
+                    .filter(|u| {
+                        let u = normalize(u.clone());
+                        in_scope(&u, &scope, &None) && !known.contains(&page_key(&u))
+                    })
+                    .take(max_candidates),
+            );
         }
         self.fetch_new_with_fallback(
             FetchPlan {
@@ -172,9 +181,14 @@ impl Client {
                 crate::miss::rank_urls(
                     &sitemap(agent, &scope, allow_loopback, pinned.as_deref(), 1, None),
                     query,
-                    cap * 4,
+                    usize::MAX,
                 )
                 .into_iter()
+                .filter(|u| {
+                    let u = normalize(u.clone());
+                    in_scope(&u, &scope, &None) && !known.contains(&page_key(&u))
+                })
+                .take(max_candidates)
                 .collect()
             },
         )

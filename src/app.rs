@@ -1218,6 +1218,7 @@ fn crawl_command(
     );
     // Each host's last concurrency level, so a site that slowed us down starts low next time.
     let hosts_file = state.join("crawl-hosts.json");
+    footnote_core::no_links(&hosts_file)?;
     let mut hosts: serde_json::Map<String, Value> = std::fs::read_to_string(&hosts_file)
         .ok()
         .and_then(|s| serde_json::from_str(&s).ok())
@@ -1245,7 +1246,7 @@ fn crawl_command(
         && !host.is_empty()
     {
         hosts.insert(host, json!(level));
-        std::fs::write(&hosts_file, serde_json::to_string_pretty(&hosts)?)?;
+        crate::atomic::write_bytes_atomic(&hosts_file, &serde_json::to_vec_pretty(&hosts)?)?;
     }
     done
 }

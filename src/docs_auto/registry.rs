@@ -199,18 +199,25 @@ pub(super) fn npm_packument_url(base_url: &Url, lib: &Lib) -> std::result::Resul
     build_registry_url(base_url, &[&lib.name])
 }
 
-pub(super) fn npm_packument_homepage(json: &Value, exact_ver: Option<&str>) -> Option<String> {
+pub(super) fn npm_packument_homepage(
+    json: &Value,
+    exact_ver: Option<&str>,
+    allow_loopback: bool,
+) -> Option<String> {
     if let Some(v) = exact_ver
-        && let Some(u) = valid_http_url(json["versions"][v]["homepage"].as_str())
+        && let Some(u) = valid_docs_url(json["versions"][v]["homepage"].as_str(), allow_loopback)
     {
         return Some(u);
     }
     if let Some(latest) = json["dist-tags"]["latest"].as_str()
-        && let Some(u) = valid_http_url(json["versions"][latest]["homepage"].as_str())
+        && let Some(u) = valid_docs_url(
+            json["versions"][latest]["homepage"].as_str(),
+            allow_loopback,
+        )
     {
         return Some(u);
     }
-    valid_http_url(json["homepage"].as_str())
+    valid_docs_url(json["homepage"].as_str(), allow_loopback)
 }
 
 pub(super) fn go_docs_url(base_url: &Url, lib: &Lib) -> std::result::Result<Url, String> {
@@ -235,7 +242,19 @@ pub(super) fn valid_http_url(raw: Option<&str>) -> Option<String> {
         return None;
     }
     let u = Url::parse(s).ok()?;
-    matches!(u.scheme(), "http" | "https").then(|| s.to_string())
+    (u.scheme() == "https").then(|| s.to_string())
+}
+
+pub(super) fn valid_docs_url(raw: Option<&str>, allow_loopback: bool) -> Option<String> {
+    if let Some(https) = valid_http_url(raw) {
+        return Some(https);
+    }
+    if !allow_loopback {
+        return None;
+    }
+    let s = raw?.trim();
+    let u = Url::parse(s).ok()?;
+    (u.scheme() == "http" && footnote_library::http::is_loopback_url(&u)).then(|| s.to_string())
 }
 
 pub(super) fn validate_resolved_docs_url(
@@ -277,16 +296,16 @@ pub(super) fn resolve_crates_io(
     let (versioned_url, unversioned_url) = crates_io_urls(base_url, lib)?;
     if let Some(url) = versioned_url
         && let Some(json) = get_json(agent, &url, base_url, allow_loopback)?
-        && let Some(u) = valid_http_url(json["version"]["documentation"].as_str())
-            .or_else(|| valid_http_url(json["version"]["homepage"].as_str()))
+        && let Some(u) = valid_docs_url(json["version"]["documentation"].as_str(), allow_loopback)
+            .or_else(|| valid_docs_url(json["version"]["homepage"].as_str(), allow_loopback))
     {
         return Ok(u);
     }
     let Some(json) = get_json(agent, &unversioned_url, base_url, allow_loopback)? else {
         return Err(format!("crate `{}` not found on crates.io", lib.name));
     };
-    valid_http_url(json["crate"]["documentation"].as_str())
-        .or_else(|| valid_http_url(json["crate"]["homepage"].as_str()))
+    valid_docs_url(json["crate"]["documentation"].as_str(), allow_loopback)
+        .or_else(|| valid_docs_url(json["crate"]["homepage"].as_str(), allow_loopback))
         .ok_or_else(|| "no documentation URL in crates.io metadata".to_string())
 }
 
@@ -314,14 +333,14 @@ pub(super) fn resolve_pypi(
             if let Some(u) = urls
                 .iter()
                 .find(|(k, _)| k.to_ascii_lowercase() == wanted)
-                .and_then(|(_, v)| valid_http_url(v.as_str()))
+                .and_then(|(_, v)| valid_docs_url(v.as_str(), allow_loopback))
             {
                 return Ok(u);
             }
         }
     }
-    valid_http_url(info["docs_url"].as_str())
-        .or_else(|| valid_http_url(info["home_page"].as_str()))
+    valid_docs_url(info["docs_url"].as_str(), allow_loopback)
+        .or_else(|| valid_docs_url(info["home_page"].as_str(), allow_loopback))
         .ok_or_else(|| "no documentation URL in PyPI metadata".to_string())
 }
 
@@ -341,20 +360,20 @@ pub(super) fn resolve_npm(
         let Some(json) = get_json(agent, &packument_url, base_url, allow_loopback)? else {
             return Err(format!("package `{}` not found on npm", lib.name));
         };
-        return npm_packument_homepage(&json, exact_ver)
+        return npm_packument_homepage(&json, exact_ver, allow_loopback)
             .ok_or_else(|| "no homepage URL in npm metadata".to_string());
     }
     if let Some(v) = exact_ver {
         let ver_url = build_registry_url(base_url, &[&lib.name, v])?;
         if let Some(json) = get_json(agent, &ver_url, base_url, allow_loopback)?
-            && let Some(u) = valid_http_url(json["homepage"].as_str())
+            && let Some(u) = valid_docs_url(json["homepage"].as_str(), allow_loopback)
         {
             return Ok(u);
         }
     }
     let latest_url = build_registry_url(base_url, &[&lib.name, "latest"])?;
     if let Some(json) = get_json(agent, &latest_url, base_url, allow_loopback)?
-        && let Some(u) = valid_http_url(json["homepage"].as_str())
+        && let Some(u) = valid_docs_url(json["homepage"].as_str(), allow_loopback)
     {
         return Ok(u);
     }
@@ -362,7 +381,7 @@ pub(super) fn resolve_npm(
     let Some(json) = get_json(agent, &packument_url, base_url, allow_loopback)? else {
         return Err(format!("package `{}` not found on npm", lib.name));
     };
-    npm_packument_homepage(&json, exact_ver)
+    npm_packument_homepage(&json, exact_ver, allow_loopback)
         .ok_or_else(|| "no homepage URL in npm metadata".to_string())
 }
 
@@ -389,5 +408,14 @@ mod tests {
             Some(("FOOTNOTE_GO_DOCS_URL", "https://pkg.go.dev"))
         );
         assert_eq!(registry_config("other"), None);
+    }
+
+    #[test]
+    fn valid_http_url_rejects_plaintext_http() {
+        assert_eq!(super::valid_http_url(Some("http://example.com/docs")), None);
+        assert_eq!(
+            super::valid_http_url(Some("https://example.com/docs")),
+            Some("https://example.com/docs".to_string())
+        );
     }
 }

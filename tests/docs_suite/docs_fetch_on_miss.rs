@@ -246,3 +246,130 @@ fn a_crawl_is_seeded_from_objects_inv() {
     );
     assert_eq!(r["index"]["indexed"], 2, "{r}");
 }
+
+#[test]
+fn fetch_on_miss_truncates_after_filtering_known_and_out_of_scope() {
+    use footnote_library::crawl::Client;
+    use std::collections::HashSet;
+
+    let site: Site = Arc::default();
+    let put = |p: &str, b: Vec<u8>| {
+        site.lock().unwrap().insert(p.into(), b);
+    };
+    put("/docs/", page("Home", &FILLER.repeat(30), &[]));
+    // 12 matching pages (cap * 4 for cap = 3) are already known; the 13th is unknown and in scope.
+    let mut inv_lines = String::new();
+    for i in 0..12 {
+        inv_lines.push_str(&format!(
+            "pkg.widget_{i} py:function 1 known_{i}.html#w -\n"
+        ));
+    }
+    inv_lines.push_str("pkg.widget_12 py:function 1 target.html#w -\n");
+    put("/docs/objects.inv", inventory_fixture(&inv_lines));
+    put(
+        "/docs/target.html",
+        page(
+            "Target Widget",
+            &format!("Documentation for widget_12. {}", FILLER.repeat(5)),
+            &[],
+        ),
+    );
+    let (port, _) = serve(site);
+    let scope = format!("http://127.0.0.1:{port}/docs/");
+    let known: HashSet<String> = (0..12)
+        .map(|i| format!("http://127.0.0.1:{port}/docs/known_{i}"))
+        .collect();
+    let found = Client::default().fetch_on_miss(&scope, "widget", &known, 3);
+    assert_eq!(
+        found.len(),
+        1,
+        "expected post-filter candidate to be fetched"
+    );
+    assert!(
+        found[0].url.path().ends_with("/docs/target.html"),
+        "unexpected fetched url: {}",
+        found[0].url
+    );
+}
+
+#[test]
+fn llms_txt_relative_links_resolve_against_post_redirect_url() {
+    let t = tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR")).unwrap();
+    let state = t.path().join("state");
+
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let guide_body = page(
+        "Guide",
+        &format!("Post-redirect llms.txt guide content. {}", FILLER.repeat(5)),
+        &[],
+    );
+    let home_body = page("Home", &FILLER.repeat(30), &[]);
+
+    thread::spawn(move || {
+        for mut c in listener.incoming().flatten() {
+            let guide_body = guide_body.clone();
+            let home_body = home_body.clone();
+            thread::spawn(move || {
+                let mut buf = [0u8; 4096];
+                let n = c.read(&mut buf).unwrap_or(0);
+                let req = String::from_utf8_lossy(&buf[..n]).to_string();
+                let path = req.split_whitespace().nth(1).unwrap_or("/").to_string();
+                let (head, body) = match path.as_str() {
+                    "/llms.txt" => (
+                        "HTTP/1.1 302 Found\r\nLocation: /v2/llms.txt\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                            .to_string(),
+                        vec![],
+                    ),
+                    "/v2/llms.txt" => {
+                        let txt = b"# Docs\n<a href=\"guide.md\">Guide</a>\n".to_vec();
+                        (
+                            format!(
+                                "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                                txt.len()
+                            ),
+                            txt,
+                        )
+                    }
+                    "/v2/guide.md" => (
+                        format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                            guide_body.len()
+                        ),
+                        guide_body,
+                    ),
+                    "/" => (
+                        format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                            home_body.len()
+                        ),
+                        home_body,
+                    ),
+                    _ => (
+                        "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                            .to_string(),
+                        vec![],
+                    ),
+                };
+                let _ = c.write_all(head.as_bytes());
+                let _ = c.write_all(&body);
+            });
+        }
+    });
+
+    let r = footnote(
+        &state,
+        &[
+            "docs",
+            "add",
+            &format!("http://127.0.0.1:{port}/"),
+            "--no-embed",
+            "--site",
+            "llms-redirect",
+        ],
+    );
+    assert_eq!(
+        r["index"]["indexed"], 2,
+        "redirected /v2/llms.txt must resolve relative guide.md to /v2/guide.md: {r}"
+    );
+}

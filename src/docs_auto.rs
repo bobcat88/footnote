@@ -70,6 +70,31 @@ fn save_store(state: &Path, store: &Store) -> Result<()> {
     crate::atomic::write_bytes_atomic(&store_path(state), &serde_json::to_vec_pretty(store)?)
 }
 
+fn with_store_locked<T>(
+    state: &Path,
+    f: impl FnOnce(&mut Store) -> Result<(bool, T)>,
+) -> Result<T> {
+    let path = store_path(state);
+    let lock_path = path.with_extension("json.lock");
+    footnote_core::no_links(&path)?;
+    footnote_core::no_links(&lock_path)?;
+    if let Some(dir) = path.parent() {
+        footnote_core::state::ensure_private_dir(dir)?;
+    }
+    let lock = std::fs::OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .write(true)
+        .open(&lock_path)?;
+    lock.lock()?;
+    let mut store = load_store_strict(state)?;
+    let (changed, out) = f(&mut store)?;
+    if changed {
+        save_store(state, &store)?;
+    }
+    Ok(out)
+}
+
 fn project_name(root: &Path) -> String {
     root.file_name()
         .and_then(|n| n.to_str())
@@ -149,10 +174,18 @@ fn resolve_project_root(state: &Path, project: &str) -> Result<PathBuf> {
 }
 
 /// Resolve documentation hosts for uncached libraries and combine them with registry hosts.
+#[expect(
+    clippy::type_complexity,
+    reason = "internal helper returning hosts, per-lib doc hosts, and pre-resolved URLs"
+)]
 fn resolve_hosts_for_libs(
     state: &Path,
     libs: &[Lib],
-) -> Result<(Vec<String>, Vec<Option<String>>)> {
+) -> Result<(
+    Vec<String>,
+    Vec<Option<String>>,
+    BTreeMap<usize, std::result::Result<String, String>>,
+)> {
     let mut hosts = BTreeSet::new();
     let mut uncached_indices = Vec::new();
     let mut uncached_libs = Vec::new();
@@ -170,19 +203,21 @@ fn resolve_hosts_for_libs(
         }
     }
     let mut doc_hosts = vec![None; libs.len()];
+    let mut pre_resolved = BTreeMap::new();
     if !uncached_libs.is_empty() {
         let agent = registry::http_agent(false);
         let outcomes = registry::resolve_all(&agent, uncached_libs);
         for (idx, outcome) in uncached_indices.into_iter().zip(outcomes) {
-            if let Ok(url) = outcome
-                && let Some(h) = registry::host_of(&url)
+            if let Ok(url) = &outcome
+                && let Some(h) = registry::host_of(url)
             {
                 hosts.insert(h.clone());
                 doc_hosts[idx] = Some(h);
             }
+            pre_resolved.insert(idx, outcome);
         }
     }
-    Ok((hosts.into_iter().collect(), doc_hosts))
+    Ok((hosts.into_iter().collect(), doc_hosts, pre_resolved))
 }
 
 /// Offline: compute the registry/docs hosts that would be contacted for `libs`.
@@ -294,45 +329,51 @@ pub(crate) fn on_code_index(state: &Path, root: &Path) -> Result<Value> {
     let hosts = hosts_for_libs(&libs);
     let lib_values: Vec<Value> = libs.iter().map(lib_json).collect();
 
-    let mut store = load_store_strict(state)?;
-    fold_project_key(&mut store, &key);
-    let existing_consent = store.projects.get(&key).and_then(|p| p.consent);
+    let existing_consent = with_store_locked(state, |store| {
+        fold_project_key(store, &key);
+        let consent = store.projects.get(&key).and_then(|p| p.consent);
+        match consent {
+            None => {
+                store.projects.insert(
+                    key.clone(),
+                    ProjectState {
+                        root: key.clone(),
+                        name: project_name(&root),
+                        consent: None,
+                        libraries: lib_values.clone(),
+                        hosts: hosts.clone(),
+                        updated_unix: footnote_core::now_secs(),
+                        last_run: None,
+                    },
+                );
+                Ok((true, None))
+            }
+            Some(false) => {
+                if let Some(entry) = store.projects.get_mut(&key) {
+                    entry.libraries = lib_values.clone();
+                    entry.hosts = hosts.clone();
+                    entry.updated_unix = footnote_core::now_secs();
+                    Ok((true, Some(false)))
+                } else {
+                    Ok((false, Some(false)))
+                }
+            }
+            Some(true) => Ok((false, Some(true))),
+        }
+    })?;
 
     match existing_consent {
-        None => {
-            store.projects.insert(
-                key.clone(),
-                ProjectState {
-                    root: key.clone(),
-                    name: project_name(&root),
-                    consent: None,
-                    libraries: lib_values.clone(),
-                    hosts: hosts.clone(),
-                    updated_unix: footnote_core::now_secs(),
-                    last_run: None,
-                },
-            );
-            save_store(state, &store)?;
-            Ok(json!({
-                "status": "ask",
-                "project": key,
-                "name": project_name(&root),
-                "count": libs.len(),
-                "prompt": prompt_for_library_count(libs.len()),
-                "libraries": lib_values,
-                "hosts": hosts,
-                "next": format!("footnote docs auto --yes {}", key),
-            }))
-        }
-        Some(false) => {
-            if let Some(entry) = store.projects.get_mut(&key) {
-                entry.libraries = lib_values;
-                entry.hosts = hosts;
-                entry.updated_unix = footnote_core::now_secs();
-                save_store(state, &store)?;
-            }
-            Ok(json!({"status": "declined", "project": key}))
-        }
+        None => Ok(json!({
+            "status": "ask",
+            "project": key,
+            "name": project_name(&root),
+            "count": libs.len(),
+            "prompt": prompt_for_library_count(libs.len()),
+            "libraries": lib_values,
+            "hosts": hosts,
+            "next": format!("footnote docs auto --yes {}", key),
+        })),
+        Some(false) => Ok(json!({"status": "declined", "project": key})),
         Some(true) => sync_approved(
             state,
             &root,
@@ -386,21 +427,23 @@ pub fn run(state: &Path, project: Option<&str>, yes: bool, no: bool, a: &Add) ->
     if no {
         let hosts = hosts_for_libs(&libs);
         let lib_values: Vec<Value> = libs.iter().map(lib_json).collect();
-        let mut store = load_store_strict(state)?;
-        fold_project_key(&mut store, &key);
-        store.projects.insert(
-            key.clone(),
-            ProjectState {
-                root: key.clone(),
-                name: project_name(&root),
-                consent: Some(false),
-                libraries: lib_values.clone(),
-                hosts: hosts.clone(),
-                updated_unix: footnote_core::now_secs(),
-                last_run: store.projects.get(&key).and_then(|p| p.last_run.clone()),
-            },
-        );
-        save_store(state, &store)?;
+        with_store_locked(state, |store| {
+            fold_project_key(store, &key);
+            let last_run = store.projects.get(&key).and_then(|p| p.last_run.clone());
+            store.projects.insert(
+                key.clone(),
+                ProjectState {
+                    root: key.clone(),
+                    name: project_name(&root),
+                    consent: Some(false),
+                    libraries: lib_values.clone(),
+                    hosts: hosts.clone(),
+                    updated_unix: footnote_core::now_secs(),
+                    last_run,
+                },
+            );
+            Ok((true, ()))
+        })?;
         return Ok(json!({
             "status": "declined",
             "enabled": enabled,
@@ -442,10 +485,14 @@ pub fn run(state: &Path, project: Option<&str>, yes: bool, no: bool, a: &Add) ->
     });
     let consent = existing.and_then(|p| p.consent);
 
-    let (hosts, doc_hosts) = if crawler_enabled && (yes || consent != Some(false)) {
+    let (hosts, doc_hosts, pre_resolved) = if crawler_enabled && (yes || consent != Some(false)) {
         resolve_hosts_for_libs(state, &libs)?
     } else {
-        (hosts_for_libs(&libs), vec![None; libs.len()])
+        (
+            hosts_for_libs(&libs),
+            vec![None; libs.len()],
+            BTreeMap::new(),
+        )
     };
     let lib_values: Vec<Value> = libs
         .iter()
@@ -454,22 +501,24 @@ pub fn run(state: &Path, project: Option<&str>, yes: bool, no: bool, a: &Add) ->
         .collect();
 
     if yes {
-        let mut store = load_store_strict(state)?;
-        fold_project_key(&mut store, &key);
-        store.projects.insert(
-            key.clone(),
-            ProjectState {
-                root: key.clone(),
-                name: project_name(&root),
-                consent: Some(true),
-                libraries: lib_values,
-                hosts,
-                updated_unix: footnote_core::now_secs(),
-                last_run: store.projects.get(&key).and_then(|p| p.last_run.clone()),
-            },
-        );
-        save_store(state, &store)?;
-        return sync_approved(state, &root, &libs, a);
+        with_store_locked(state, |store| {
+            fold_project_key(store, &key);
+            let last_run = store.projects.get(&key).and_then(|p| p.last_run.clone());
+            store.projects.insert(
+                key.clone(),
+                ProjectState {
+                    root: key.clone(),
+                    name: project_name(&root),
+                    consent: Some(true),
+                    libraries: lib_values,
+                    hosts,
+                    updated_unix: footnote_core::now_secs(),
+                    last_run,
+                },
+            );
+            Ok((true, ()))
+        })?;
+        return sync_approved_with(state, &root, &libs, a, Some(&pre_resolved));
     }
 
     // Status / preview for one project: resolves uncached hosts unless crawler is disabled or declined.
@@ -488,14 +537,28 @@ pub fn run(state: &Path, project: Option<&str>, yes: bool, no: bool, a: &Add) ->
 }
 
 fn sync_approved(state: &Path, root: &Path, libs: &[Lib], a: &Add) -> Result<Value> {
+    sync_approved_with(state, root, libs, a, None)
+}
+
+fn sync_approved_with(
+    state: &Path,
+    root: &Path,
+    libs: &[Lib],
+    a: &Add,
+    pre_resolved: Option<&BTreeMap<usize, std::result::Result<String, String>>>,
+) -> Result<Value> {
     let key = key_for(root);
-    let mut store = load_store_strict(state)?;
-    fold_project_key(&mut store, &key);
-    let preserved_hosts: Vec<String> = store
-        .projects
-        .get(&key)
-        .map(|p| p.hosts.clone())
-        .unwrap_or_default();
+    let preserved_hosts: Vec<String> = with_store_locked(state, |store| {
+        fold_project_key(store, &key);
+        Ok((
+            false,
+            store
+                .projects
+                .get(&key)
+                .map(|p| p.hosts.clone())
+                .unwrap_or_default(),
+        ))
+    })?;
     let approved_hosts: BTreeSet<String> = preserved_hosts
         .iter()
         .map(|h| h.trim_end_matches('.').to_ascii_lowercase())
@@ -543,10 +606,30 @@ fn sync_approved(state: &Path, root: &Path, libs: &[Lib], a: &Add) -> Result<Val
 
     let mut resolved: Vec<(String, String, String, String)> = Vec::new();
     if !resolvable.is_empty() {
-        let agent = registry::http_agent(false);
-        let outcomes =
-            registry::resolve_all(&agent, resolvable.iter().map(|(_, l, _, _)| *l).collect());
-        for ((idx, l, site, version), outcome) in resolvable.into_iter().zip(outcomes) {
+        let mut need_resolve = Vec::new();
+        for (pos, (_, l, _, _)) in resolvable.iter().enumerate() {
+            let idx = resolvable[pos].0;
+            if !pre_resolved.is_some_and(|m| m.contains_key(&idx)) {
+                need_resolve.push((pos, *l));
+            }
+        }
+        let mut fetched: BTreeMap<usize, std::result::Result<String, String>> = BTreeMap::new();
+        if !need_resolve.is_empty() {
+            let agent = registry::http_agent(false);
+            let outcomes =
+                registry::resolve_all(&agent, need_resolve.iter().map(|(_, l)| *l).collect());
+            for ((pos, _), outcome) in need_resolve.into_iter().zip(outcomes) {
+                fetched.insert(pos, outcome);
+            }
+        }
+        for (pos, (idx, l, site, version)) in resolvable.into_iter().enumerate() {
+            let outcome = if let Some(o) = pre_resolved.and_then(|m| m.get(&idx)) {
+                o.clone()
+            } else {
+                fetched
+                    .remove(&pos)
+                    .unwrap_or_else(|| Err("resolution missing".to_string()))
+            };
             match outcome {
                 Ok(url) => {
                     let host = registry::host_of(&url);
@@ -617,21 +700,34 @@ fn sync_approved(state: &Path, root: &Path, libs: &[Lib], a: &Add) -> Result<Val
         "embedding": ingest_report["embedding"],
     });
 
-    let mut store = load_store_strict(state)?;
-    fold_project_key(&mut store, &key);
-    store.projects.insert(
-        key.clone(),
-        ProjectState {
-            root: key.clone(),
-            name: project_name(root),
-            consent: Some(true),
-            libraries: lib_values,
-            hosts: preserved_hosts,
-            updated_unix: footnote_core::now_secs(),
-            last_run: Some(last_run.clone()),
-        },
-    );
-    save_store(state, &store)?;
+    with_store_locked(state, |store| {
+        fold_project_key(store, &key);
+        let current_consent = store.projects.get(&key).and_then(|p| p.consent);
+        let entry = store
+            .projects
+            .entry(key.clone())
+            .or_insert_with(|| ProjectState {
+                root: key.clone(),
+                name: project_name(root),
+                consent: Some(true),
+                libraries: Vec::new(),
+                hosts: preserved_hosts.clone(),
+                updated_unix: 0,
+                last_run: None,
+            });
+        // Never overwrite a concurrent `docs auto --no` opt-out (`Some(false)`) back to `Some(true)`.
+        if current_consent != Some(false) {
+            entry.consent = Some(true);
+        }
+        entry.name = project_name(root);
+        entry.libraries = lib_values;
+        if entry.hosts.is_empty() {
+            entry.hosts = preserved_hosts;
+        }
+        entry.updated_unix = footnote_core::now_secs();
+        entry.last_run = Some(last_run.clone());
+        Ok((true, ()))
+    })?;
 
     Ok(json!({
         "status": status,
@@ -1254,6 +1350,7 @@ mod tests {
         );
         let (reg_port, _reg_logged) = mock_registry(vec![("/demo-pkg", packument)], None);
         let reg_url = format!("http://127.0.0.1:{reg_port}");
+        // SAFETY: serialized by NPM_ENV_LOCK across all tests in this module.
         unsafe { std::env::set_var("FOOTNOTE_NPM_URL", &reg_url) };
         let _env = ClearEnvOnDrop("FOOTNOTE_NPM_URL");
 
@@ -1323,6 +1420,7 @@ mod tests {
         }"#;
         let (reg_port, reg_logged) = mock_registry(vec![("/demo-pkg", packument)], None);
         let reg_url = format!("http://127.0.0.1:{reg_port}");
+        // SAFETY: serialized by NPM_ENV_LOCK across all tests in this module.
         unsafe { std::env::set_var("FOOTNOTE_NPM_URL", &reg_url) };
         let _env = ClearEnvOnDrop("FOOTNOTE_NPM_URL");
 
@@ -1381,6 +1479,7 @@ mod tests {
         }"#;
         let (reg_port, reg_logged) = mock_registry(vec![("/demo-pkg", packument)], None);
         let reg_url = format!("http://127.0.0.1:{reg_port}");
+        // SAFETY: serialized by NPM_ENV_LOCK across all tests in this module.
         unsafe { std::env::set_var("FOOTNOTE_NPM_URL", &reg_url) };
         let _env = ClearEnvOnDrop("FOOTNOTE_NPM_URL");
 
@@ -1417,6 +1516,139 @@ mod tests {
                 .contains("not in approved"),
             "expected clear unapproved-host reason, got: {:?}",
             skipped[0]
+        );
+    }
+
+    #[test]
+    fn run_yes_resolves_uncached_library_once() {
+        let _guard = NPM_ENV_LOCK.lock().unwrap();
+        let t = tempfile::tempdir().unwrap();
+        let state = t.path().join("state");
+        let proj = t.path().join("proj");
+        setup_npm_project(&proj, "demo-pkg");
+
+        let (doc_port, _doc_logged) = mock_registry(
+            vec![(
+                "/docs",
+                "<html><body><h1>Demo Docs</h1><p>Hello world documentation for demo package.</p></body></html>",
+            )],
+            None,
+        );
+        let packument: &'static str = Box::leak(
+            format!(
+                r#"{{"dist-tags":{{"latest":"1.0.0"}},"versions":{{"1.0.0":{{"homepage":"http://127.0.0.1:{doc_port}/docs"}}}}}}"#
+            )
+            .into_boxed_str(),
+        );
+        let (reg_port, reg_logged) = mock_registry(vec![("/demo-pkg", packument)], None);
+        let reg_url = format!("http://127.0.0.1:{reg_port}");
+        // SAFETY: serialized by NPM_ENV_LOCK across all tests in this module.
+        unsafe { std::env::set_var("FOOTNOTE_NPM_URL", &reg_url) };
+        let _env = ClearEnvOnDrop("FOOTNOTE_NPM_URL");
+
+        let out = run(
+            &state,
+            Some(&proj.to_string_lossy()),
+            true,
+            false,
+            &default_add(),
+        )
+        .unwrap();
+        assert_eq!(out["status"], "queued", "{out:?}");
+        let packument_hits = reg_logged
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|p| p.as_str() == "/demo-pkg")
+            .count();
+        assert_eq!(
+            packument_hits, 1,
+            "uncached library must be resolved once during `docs auto --yes`, got {packument_hits} packument requests"
+        );
+    }
+
+    #[test]
+    fn sync_approved_does_not_overwrite_concurrent_no_consent() {
+        let _guard = NPM_ENV_LOCK.lock().unwrap();
+        let t = tempfile::tempdir().unwrap();
+        let state = t.path().join("state");
+        let proj = t.path().join("proj");
+        setup_npm_project(&proj, "demo-pkg");
+
+        // Slow docs server so `docs auto --no` runs while `sync_approved` is crawling.
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let doc_port = listener.local_addr().unwrap().port();
+        let (tx_started, rx_started) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            use std::io::{Read, Write};
+            let mut signalled = false;
+            for mut stream in listener.incoming().flatten() {
+                let mut buf = [0u8; 2048];
+                let _ = stream.read(&mut buf);
+                if !signalled {
+                    signalled = true;
+                    let _ = tx_started.send(());
+                    std::thread::sleep(std::time::Duration::from_millis(250));
+                }
+                let body =
+                    "<html><body><h1>Demo</h1><p>Content for slow crawl test.</p></body></html>";
+                let reply = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    body.len(),
+                    body
+                );
+                let _ = stream.write_all(reply.as_bytes());
+            }
+        });
+
+        let packument: &'static str = Box::leak(
+            format!(
+                r#"{{"dist-tags":{{"latest":"1.0.0"}},"versions":{{"1.0.0":{{"homepage":"http://127.0.0.1:{doc_port}/docs"}}}}}}"#
+            )
+            .into_boxed_str(),
+        );
+        let (reg_port, _) = mock_registry(vec![("/demo-pkg", packument)], None);
+        let reg_url = format!("http://127.0.0.1:{reg_port}");
+        // SAFETY: serialized by NPM_ENV_LOCK across all tests in this module.
+        unsafe { std::env::set_var("FOOTNOTE_NPM_URL", &reg_url) };
+        let _env = ClearEnvOnDrop("FOOTNOTE_NPM_URL");
+
+        let root = crate::app::canonical(&proj).unwrap();
+        let key = key_for(&root);
+        let mut store = Store::default();
+        store.projects.insert(
+            key.clone(),
+            ProjectState {
+                root: key.clone(),
+                name: "proj".into(),
+                consent: Some(true),
+                libraries: Vec::new(),
+                hosts: vec![
+                    format!("127.0.0.1:{reg_port}"),
+                    format!("127.0.0.1:{doc_port}"),
+                ],
+                updated_unix: 0,
+                last_run: None,
+            },
+        );
+        save_store(&state, &store).unwrap();
+
+        let state_bg = state.clone();
+        let proj_str = proj.to_string_lossy().into_owned();
+        let no_handle = std::thread::spawn(move || {
+            rx_started.recv().unwrap();
+            run(&state_bg, Some(&proj_str), false, true, &default_add()).unwrap()
+        });
+
+        let libs = stack::detected_libs(&root).unwrap();
+        let _ = sync_approved(&state, &root, &libs, &default_add()).unwrap();
+        no_handle.join().unwrap();
+
+        let final_store = load_store_strict(&state).unwrap();
+        assert_eq!(
+            final_store.projects.get(&key).and_then(|p| p.consent),
+            Some(false),
+            "concurrent `docs auto --no` consent=false must not be overwritten by sync_approved"
         );
     }
 }

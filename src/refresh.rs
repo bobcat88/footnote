@@ -166,6 +166,7 @@ impl Sidecar {
 
     /// Write newly found pages beside the entry's others; returns how many.
     pub fn add(&mut self, dir: &Path, found: Vec<crawl::Found>) -> Result<usize> {
+        footnote_core::no_links(dir)?;
         let mut n = self
             .pages
             .keys()
@@ -175,7 +176,7 @@ impl Sidecar {
         let added = found.len();
         for f in found {
             n += 1;
-            std::fs::write(dir.join(format!("{n}.md")), &f.text)?;
+            crate::atomic::write_bytes_atomic(&dir.join(format!("{n}.md")), f.text.as_bytes())?;
             self.pages.insert(
                 format!("{n}.md"),
                 PageRec {
@@ -326,8 +327,12 @@ fn one(
     db: &Path,
     max_pages: Option<usize>,
 ) -> Result<Value> {
+    let _entry_lock = docs::lock_entry(db)?;
     let dir = db.with_extension("pages");
-    let Ok(bytes) = std::fs::read(dir.join("refresh.json")) else {
+    footnote_core::no_links(&dir)?;
+    let sidecar_path = dir.join("refresh.json");
+    footnote_core::no_links(&sidecar_path)?;
+    let Ok(bytes) = std::fs::read(&sidecar_path) else {
         return Ok(json!({
             "skipped": "no page data (added before refresh existed, from a folder, or installed from a bundle); run `docs add` for it again"
         }));
@@ -355,7 +360,7 @@ fn one(
                     entry.validators = v;
                 }
                 if judge.is_material(&old, &text) {
-                    std::fs::write(dir.join(&file), text)?;
+                    crate::atomic::write_bytes_atomic(&dir.join(&file), text.as_bytes())?;
                     changed += 1;
                 } else {
                     cosmetic += 1;
@@ -387,7 +392,7 @@ fn one(
     }
     side.refreshed_unix = footnote_core::now_secs();
     side.remember_empty(empty, side.refreshed_unix);
-    std::fs::write(dir.join("refresh.json"), serde_json::to_vec_pretty(&side)?)?;
+    crate::atomic::write_bytes_atomic(&sidecar_path, &serde_json::to_vec_pretty(&side)?)?;
     Ok(json!({
         "summary": format!("{same} unchanged, {changed} changed, {added} added, {removed} removed"),
         "unchanged": same, "changed": changed, "added": added, "removed": removed,

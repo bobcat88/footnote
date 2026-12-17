@@ -314,13 +314,16 @@ pub(crate) fn with_queue<T>(
     f: impl FnOnce(&mut Vec<(usize, PathBuf)>) -> T,
 ) -> Result<T> {
     use std::io::{Read, Seek, Write};
-    std::fs::create_dir_all(root(state))?;
+    let dir = root(state);
+    let queue_path = dir.join("embed-queue");
+    footnote_core::no_links(&queue_path)?;
+    footnote_core::state::ensure_private_dir(&dir)?;
     let mut file = std::fs::OpenOptions::new()
         .read(true)
         .write(true)
         .create(true)
         .truncate(false)
-        .open(root(state).join("embed-queue"))?;
+        .open(&queue_path)?;
     file.lock()?; // released when `file` drops
     let mut text = String::new();
     file.read_to_string(&mut text)?;
@@ -566,6 +569,7 @@ pub fn cancel_job(state: &Path, id: &str) -> Result<Value> {
         let db = PathBuf::from(j["label"].as_str().unwrap_or_default());
         crate::state::ensure_private_dir(&state.join("jobs"))?;
         let cancel = jobs::cancel_path(state, job_id).context("invalid job id")?;
+        footnote_core::no_links(&cancel)?;
         std::fs::write(cancel, b"1")?;
         with_queue(state, |q| q.retain(|e| e.1 != db))?;
         return Ok(json!({"cancelled": true, "id": job_id, "db": db, "was": "running"}));
@@ -611,7 +615,15 @@ pub fn embed(state: &Path, dbs: &[PathBuf], models: &[PathBuf]) -> Result<Value>
     }
     // This process embeds documents in bulk: a build with a GPU backend may use it (#657); the CPU path is the fallback.
     footnote_search::device::allow_gpu_for_bulk();
-    let lock = std::fs::File::create(root(state).join("embed.lock"))?;
+    let dir = root(state);
+    let lock_path = dir.join("embed.lock");
+    footnote_core::no_links(&lock_path)?;
+    footnote_core::state::ensure_private_dir(&dir)?;
+    let lock = std::fs::OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .write(true)
+        .open(&lock_path)?;
     let mut done = Vec::new();
     let mut current_effort = None;
     loop {
