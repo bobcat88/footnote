@@ -29,6 +29,7 @@ export default function Memory({ refresh }) {
   const [round, setRound] = useState(0);
   const [state, setState] = useState({ loading: true });
   const [busyId, setBusyId] = useState(null);
+  const [actionError, setActionError] = useState(null);
   const [open, setOpen] = useState(() => new Set());
 
   const loadList = useCallback(() => {
@@ -57,12 +58,13 @@ export default function Memory({ refresh }) {
 
   const forget = async (id, cmd = "forget") => {
     setBusyId(id);
+    setActionError(null);
     try {
       await footnote(cmd, String(id));
       setRound((r) => r + 1);
       refresh?.(["status", "activity"]);
     } catch (e) {
-      setState((s) => ({ ...s, error: String(e) }));
+      setActionError({ id, cmd, message: String(e) });
     } finally {
       setBusyId(null);
     }
@@ -111,6 +113,15 @@ export default function Memory({ refresh }) {
       </div>
 
       <MemoryHealth onRan={() => { setRound((r) => r + 1); refresh?.(["status", "activity"]); }} />
+
+      {actionError && (
+        <div className="empty warn" role="alert">
+          <span>{actionError.message}</span>{" "}
+          <button type="button" className="btn" disabled={busyId !== null}
+            onClick={() => forget(actionError.id, actionError.cmd)}>Retry</button>{" "}
+          <button type="button" className="btn" onClick={() => setActionError(null)}>Dismiss</button>
+        </div>
+      )}
 
       {pending.length > 0 && (
         <section className="group sub" aria-labelledby="review-title" style={{ marginTop: 0 }}>

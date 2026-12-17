@@ -36,7 +36,11 @@ export function Tip({ tip, children, side = "top", className = "" }) {
     wantOpen.current = false;
     try { ref.current?.hidePopover(); } catch { /* ignore: already closed */ }
   };
-  const child = mounted && isValidElement(children) ? cloneElement(children, { "aria-describedby": id }) : children;
+  const existingDesc = isValidElement(children) ? children.props?.["aria-describedby"] : undefined;
+  const describedBy = existingDesc
+    ? (existingDesc.split(/\s+/).includes(id) ? existingDesc : `${existingDesc} ${id}`)
+    : id;
+  const child = mounted && isValidElement(children) ? cloneElement(children, { "aria-describedby": describedBy }) : children;
   return (
     <span className={`tip-host ${className}`} style={mounted ? { "--anchor": anchor } : undefined} onPointerEnter={show} onPointerLeave={hide}
       onFocus={show} onBlur={hide} onKeyDown={(e) => e.key === "Escape" && hide()}>
@@ -74,7 +78,11 @@ export function Select({ value, options, onChange, label, icon: Icon, className 
     const at = list.indexOf(document.activeElement);
     if (e.key === "ArrowDown" || e.key === "ArrowUp") {
       e.preventDefault();
-      list[(at + (e.key === "ArrowDown" ? 1 : list.length - 1)) % list.length]?.focus();
+      if (!list.length) return;
+      const nextIdx = at === -1
+        ? (e.key === "ArrowDown" ? 0 : list.length - 1)
+        : (at + (e.key === "ArrowDown" ? 1 : list.length - 1)) % list.length;
+      list[nextIdx]?.focus();
     } else if (e.key === "Home" || e.key === "End") {
       e.preventDefault();
       list[e.key === "Home" ? 0 : list.length - 1]?.focus();
@@ -255,9 +263,9 @@ export { clip };
 
 /** Reads one engine command: `{ loading }`, then `{ data }` or `{ error }`. Falsy `args` reads nothing and gives `{}`;
  * a new `round` reads again. */
-export function useRead(args, round = 0) {
+export function useRead(args, round = 0, exec = footnote) {
   const [state, setState] = useState(() => (args ? { loading: true } : {}));
-  const key = args?.join(" ");
+  const key = args ? args.join("\u0000") : "";
   useEffect(() => {
     if (!args) {
       setState((prev) => (Object.keys(prev).length === 0 ? prev : {}));
@@ -265,13 +273,15 @@ export function useRead(args, round = 0) {
     }
     let live = true;
     setState({ loading: true });
-    footnote(...args).then(
-      (data) => live && setState({ data }),
-      (error) => live && setState({ error: String(error) }),
-    );
+    Promise.resolve()
+      .then(() => exec(...args))
+      .then(
+        (data) => live && setState({ data }),
+        (error) => live && setState({ error: String(error) }),
+      );
     return () => { live = false; };
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [key, round]);
+  }, [key, round, exec]);
   return state;
 }
 
@@ -435,9 +445,13 @@ export function useSpotlight() {
   }, []);
 }
 
+let toastSeq = 0;
+
 /** A short note at the bottom of the window, from anywhere: `toast("Copied")`. `<Toasts />` shows the latest. */
 export function toast(text, tone = "ok", { sticky = false, action = null } = {}) {
-  dispatchEvent(new CustomEvent("footnote-toast", { detail: { text, tone, sticky, action, at: Date.now() } }));
+  const id = ++toastSeq;
+  const keepOpen = Boolean(sticky || action);
+  dispatchEvent(new CustomEvent("footnote-toast", { detail: { id, text, tone, sticky: keepOpen, action, at: Date.now() } }));
 }
 
 export function Toasts() {
@@ -447,7 +461,7 @@ export function Toasts() {
     const on = (e) => {
       setNote(e.detail);
       clearTimeout(timer);
-      if (!e.detail.sticky) timer = setTimeout(() => setNote(null), 4200);
+      if (!e.detail.sticky && !e.detail.action) timer = setTimeout(() => setNote(null), 4200);
     };
     addEventListener("footnote-toast", on);
     return () => {
@@ -458,13 +472,13 @@ export function Toasts() {
   return (
     <div className="toasts" role="status" aria-live="polite">
       {note && (
-        <div key={note.at} className={`toast lglass sq${note.tone === "warn" ? " warn" : ""}`}>
+        <div key={note.id ?? note.at} className={`toast lglass sq${note.tone === "warn" ? " warn" : ""}`}>
           {note.tone === "warn" ? <CircleAlert size={15} strokeWidth={1.9} /> : <Check size={15} strokeWidth={2} />}
           <span>{note.text}</span>
           {note.action && (
             <button type="button" className="btn" onClick={() => { setNote(null); note.action.run(); }}>{note.action.label}</button>
           )}
-          {note.sticky && (
+          {(note.sticky || note.action) && (
             <button type="button" className="mw-btn" onClick={() => setNote(null)} aria-label="Dismiss"><X size={13} strokeWidth={2} /></button>
           )}
         </div>
@@ -479,7 +493,7 @@ export const PALETTES = [
   { id: "graphite", name: "Graphite", sw: ["#0b0b0e", "#4ea1ff"] },
   { id: "midnight", name: "Midnight", sw: ["#0f0d1a", "#a78bfa"] },
   { id: "ember", name: "Ember", sw: ["#140d0a", "#ff9f5a"] },
-  { id: "daylight", name: "Daylight", sw: ["#eef1f4", "#0a6cdf"] },
+  { id: "daylight", name: "Daylight", sw: ["#eceff3", "#0a66d6"] },
 ];
 
 const KEY = "footnote.palette";

@@ -24,6 +24,7 @@ import {
   layoutConstellation,
   prefersReducedMotion,
 } from "./codeMap/coolView.js";
+import { openOrCopySource } from "./code/openSource.js";
 import { footnote, num } from "./data.js";
 import {
   IO_CATEGORIES,
@@ -362,6 +363,13 @@ export default function CodeMap({
     });
   };
 
+  const trailRef = useRef(trail);
+  const selRef = useRef(sel);
+  const onSnapshotRef = useRef(onSnapshot);
+  trailRef.current = trail;
+  selRef.current = sel;
+  onSnapshotRef.current = onSnapshot;
+
   const apply = useCallback(() => {
     const { x, y, k } = view.current;
     const tr = `translate(${x},${y}) scale(${k})`;
@@ -371,6 +379,7 @@ export default function CodeMap({
       stage.current.style.backgroundSize = `${24 * k}px ${24 * k}px`;
       stage.current.style.backgroundPosition = `${x}px ${y}px`;
     }
+    onSnapshotRef.current?.({ trail: trailRef.current, selectedNodeId: selRef.current, mapView: { ...view.current } });
   }, []);
   const constellation = useMemo(
     () => (coolView && level.L ? layoutConstellation(level.L, { reducedMotion }) : null),
@@ -425,7 +434,7 @@ export default function CodeMap({
   }, [restore, apply]);
 
   useEffect(() => {
-    onSnapshot?.({ trail, selectedNodeId: sel, mapView: view.current });
+    onSnapshot?.({ trail, selectedNodeId: sel, mapView: { ...view.current } });
   }, [trail, sel, onSnapshot]);
 
   // Lay out and draw whenever level data or language swimlane grouping changes.
@@ -571,25 +580,15 @@ export default function CodeMap({
       }),
     [ioState.data, ioCat, ioDir, debouncedQuery, activeScopeId, engine],
   );
-  const handleOpenInEditor = async (relPath, line = 1) => {
-    const refText = line && line > 0 ? `${relPath}:${line}` : relPath;
-    try {
-      const res = openSource
-        ? await openSource({ root, path: relPath, line })
-        : typeof window !== "undefined" && "__TAURI_INTERNALS__" in window
-          ? await (await import("@tauri-apps/api/core")).invoke("open_source_location", { root, path: relPath, line })
-          : { opened: false, fallback_copy: true, reference: refText, message: "No editor configured; copied reference instead." };
-      if (res?.opened) {
-        setSourceNotice(`Opened ${res.reference || refText}`);
-      } else {
-        const copyText = res?.reference || refText;
-        navigator?.clipboard?.writeText?.(copyText).catch(() => {});
-        setSourceNotice(`${res?.message || "Could not open file"} — copied ${copyText}`);
-      }
-    } catch (err) {
-      navigator?.clipboard?.writeText?.(refText).catch(() => {});
-      setSourceNotice(`${String(err)} — copied ${refText}`);
-    }
+  const handleOpenInEditor = (relPath, line = 1) => {
+    setIoNotice("");
+    return openOrCopySource({
+      root,
+      path: relPath,
+      line,
+      ...(openSource ? { openSource } : {}),
+      onNotice: setSourceNotice,
+    });
   };
 
   const focusCitation = (ev) => {
@@ -597,6 +596,7 @@ export default function CodeMap({
     const evPath = typeof ev === "string" ? ev.replace(/:\d+$/, "") : ev.path;
     const evLine = typeof ev === "string" ? Number(ev.match(/:(\d+)$/)?.[1] ?? 1) : (ev.line ?? 1);
     const targetId = nodeIdForEvidence(evPath, L?.nodes, engine);
+    setSourceNotice("");
     setFocusedCite({ path: evPath, line: evLine, cite });
     if (targetId) {
       setSel(targetId);

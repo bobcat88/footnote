@@ -12,7 +12,7 @@
   --spring:linear(0,.25 7%,.72 16%,1.07 26%,1.11 33%,1.03 48%,.99 64%,1);
   color-scheme:dark;
 }
-@view-transition{navigation:auto}
+@media (prefers-reduced-motion:no-preference){@view-transition{navigation:auto}}
 *{box-sizing:border-box;margin:0}
 html{scroll-padding-top:96px}
 html,body{overflow-x:clip}

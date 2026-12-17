@@ -155,6 +155,7 @@ export default function Library({ status: parentStatus, refresh }) {
   const [round, setRound] = useState(0);
   const [state, setState] = useState({ loading: true });
   const [busyPath, setBusyPath] = useState(null);
+  const [removeError, setRemoveError] = useState(null);
   const [busyDoc, setBusyDoc] = useState(null);
   const [buildingIdx, setBuildingIdx] = useState(() => new Set());
   const [pruning, setPruning] = useState(false);
@@ -369,12 +370,13 @@ export default function Library({ status: parentStatus, refresh }) {
 
   const remove = async (path) => {
     setBusyPath(path);
+    setRemoveError(null);
     try {
       await footnote("corpora", "remove", path);
       setRound((r) => r + 1);
       refresh?.(["status"]);
     } catch (e) {
-      setState((s) => ({ ...s, error: String(e) }));
+      setRemoveError({ path, message: String(e) });
     } finally {
       setBusyPath(null);
     }
@@ -643,6 +645,14 @@ export default function Library({ status: parentStatus, refresh }) {
             )}
             {indexError && <p className="copy warn small" role="alert">{indexError}</p>}
             {pruneError && <p className="copy warn small" role="alert">{pruneError}</p>}
+            {removeError && (
+              <div className="copy warn small" role="alert">
+                <span>{removeError.message}</span>{" "}
+                <button type="button" className="btn" disabled={busyPath !== null}
+                  onClick={() => remove(removeError.path)}>Retry</button>{" "}
+                <button type="button" className="btn" onClick={() => setRemoveError(null)}>Dismiss</button>
+              </div>
+            )}
             {own.length === 0 ? (
               <p className="empty">
                 No local corpora yet. Use <strong>Index folder</strong> for Markdown, text, PDF or Office docs offline, or <strong>Import .db / bundle</strong> for a Footnote-indexed file (arbitrary third-party SQLite databases cannot be read).
@@ -686,6 +696,10 @@ function GpuEmbedding({ status, options, jobs, onChanged }) {
   const externalRunning = Boolean(view.activeJob);
   const downloading = pendingToggle === true || externalRunning;
   const liveProgress = progress ?? (view.activeJob ? { done: view.activeJob.done, total: view.activeJob.total } : null);
+
+  useEffect(() => {
+    if (!downloading && progress !== null) setProgress(null);
+  }, [downloading, progress]);
 
   useEffect(() => {
     if (!downloading) return;

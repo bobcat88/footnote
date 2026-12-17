@@ -98,7 +98,6 @@ for (const p of pages) { mains[p.slug] = body(p.slug); writeFileSync(join(out, p
 writeFileSync(join(out, "404.html"), text("404.html").replace("{{defs}}", part("defs")).replace("{{nav}}", nav("")).replace("{{footer}}", part("footer")));
 
 // ---- Markdown twins and llms files, from the same bodies
-const absolute = h => (h.startsWith("/") ? SITE_URL + h : h);
 const mdHref = h => { // internal page links point at the Markdown twins
   const m = /^(\/[^#?]*)(#.*)?$/.exec(h); if (!m) return h;
   const p = pages.find(x => x.path === m[1]); return p ? `${SITE_URL}/${p.slug}.md${m[2] || ""}` : SITE_URL + h;
@@ -163,7 +162,7 @@ for (const f of htmls) {
   assert((h.match(/<h1[\s>]/g) || []).length === 1, f + ": needs exactly one h1");
 }
 for (const f of readdirSync(out).filter(f => f.endsWith(".md") || f === "llms.txt" || f === "llms-full.txt")) for (const m of readFileSync(join(out, f), "utf8").matchAll(/\]\(([^)\s]+)\)/g)) {
-  const u = m[1]; if (u.startsWith(SITE_URL)) { const [p, hash] = u.slice(SITE_URL.length).split("#"); assert(existsSync(join(out, p)), f + ": broken link " + u); if (hash && p.endsWith(".md")) assert(ids(join(out, p.replace(/\.md$/, ".html").replace(/^\/index/, "/index"))).has(hash), f + ": missing anchor " + u); } else if (/^https?:/.test(u)) { assert(u === GH || u.startsWith(GH + "/"), f + ": third-party URL " + u); external.add(u); }
+  const u = m[1]; if (u.startsWith(SITE_URL)) { const [p, hash] = u.slice(SITE_URL.length).split("#"); assert(existsSync(join(out, p)), f + ": broken link " + u); if (hash && p.endsWith(".md")) assert(ids(join(out, p.replace(/\.md$/, ".html"))).has(hash), f + ": missing anchor " + u); } else if (/^https?:/.test(u)) { assert(u === GH || u.startsWith(GH + "/"), f + ": third-party URL " + u); external.add(u); }
 }
 assert(!/https?:\/\//.test(css), "css has an absolute URL");
 for (const n of hashed.values()) assert(statSync(join(out, "assets", n)).size > 0);

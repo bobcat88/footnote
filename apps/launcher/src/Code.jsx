@@ -1,68 +1,13 @@
 import { Suspense, lazy, useCallback, useEffect, useRef, useState } from "react";
 import { compactNum, DEFAULT_DIFF_IMPACT_DEPTH, footnote, num, readDeadCode, readDiffImpact } from "./data.js";
 import { Failed, Select, Tabs, Tip, toast, useRead } from "./ui.jsx";
+import { defaultOpenSource, openOrCopySource } from "./code/openSource.js";
 import { dismissCppProject, formatCppOfferMessage, loadDismissedCppProjects, shouldOfferCppModule } from "./code/cppModuleOffer.js";
 import { Boxes, ChevronLeft, ChevronRight, ExternalLink, FileCode2, FolderGit2, GitFork, Waypoints } from "lucide-react";
 
+export { defaultOpenSource, openOrCopySource };
+
 const CodeMap = lazy(() => import("./CodeMap.jsx"));
-
-export async function defaultOpenSource({ root, path, line }) {
-  const reference = line && line > 0 ? `${path}:${line}` : path;
-  if (typeof window !== "undefined" && "__TAURI_INTERNALS__" in window) {
-    const { invoke } = await import("@tauri-apps/api/core");
-    return invoke("open_source_location", { root, path, line: line ?? null });
-  }
-  return {
-    status: "no_editor",
-    opened: false,
-    fallback_copy: true,
-    reference,
-    message: "No editor configured; copied reference instead.",
-  };
-}
-
-export async function openOrCopySource({ root, path, line, openSource = defaultOpenSource, onNotice }) {
-  const fallbackRef = line && line > 0 ? `${path}:${line}` : path;
-  try {
-    const res = await openSource({ root, path, line: line ?? null });
-    if (res?.opened) {
-      onNotice?.(`Opened ${res.reference || fallbackRef}`);
-      return res;
-    }
-    const refText = res?.reference || fallbackRef;
-    navigator?.clipboard?.writeText?.(refText).catch(() => {});
-    onNotice?.(`${res?.message || "Could not open file"} — copied ${refText}`);
-    return res ?? { opened: false, fallback_copy: true, reference: refText };
-  } catch (err) {
-    navigator?.clipboard?.writeText?.(fallbackRef).catch(() => {});
-    onNotice?.(`${String(err)} — copied ${fallbackRef}`);
-    return { opened: false, fallback_copy: true, reference: fallbackRef, message: String(err) };
-  }
-}
-
-function useExecRead(args, exec = footnote) {
-  const [state, setState] = useState(() => (args ? { loading: true } : {}));
-  const key = args ? args.join("\u0000") : "";
-  useEffect(() => {
-    if (!args) {
-      setState((prev) => (Object.keys(prev).length === 0 ? prev : {}));
-      return;
-    }
-    let live = true;
-    setState({ loading: true });
-    Promise.resolve()
-      .then(() => exec(...args))
-      .then(
-        (data) => live && setState({ data }),
-        (error) => live && setState({ error: String(error) }),
-      );
-    return () => {
-      live = false;
-    };
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [key, exec]);
-  return state;
-}
 
 const sameSymbolTarget = (a, b) =>
   Boolean(a && b) &&
@@ -86,7 +31,7 @@ export default function Code({ projects, status = null, view, go, exec = footnot
   const [cppInstallError, setCppInstallError] = useState(null);
   const bodyRef = useRef(null);
   const mapSnapshotRef = useRef({ trail: ["engine"], selectedNodeId: null, mapView: null });
-  const [restoreSeq, setRestoreSeq] = useState(0);
+  const restoreSeqRef = useRef(0);
   const [mapRestore, setMapRestore] = useState(null);
   const [nav, setNav] = useState(() => ({
     entries: [
@@ -145,43 +90,38 @@ export default function Code({ projects, status = null, view, go, exec = footnot
 
   const navigateHistory = useCallback(
     (delta) => {
+      const targetIdx = nav.index + delta;
+      if (targetIdx < 0 || targetIdx >= nav.entries.length) return;
       const snap = mapSnapshotRef.current;
       const scrollTop = bodyRef.current?.scrollTop ?? 0;
-      setNav((prev) => {
-        const targetIdx = prev.index + delta;
-        if (targetIdx < 0 || targetIdx >= prev.entries.length) return prev;
-        const cur = prev.entries[prev.index];
-        const updatedCur = {
-          ...cur,
-          root: project?.path ?? cur.root,
-          view: activeView,
-          trail: snap.trail ?? cur.trail,
-          selectedNodeId: snap.selectedNodeId ?? null,
-          mapView: snap.mapView ?? cur.mapView,
-          scrollTop,
-        };
-        const entries = prev.entries.map((e, idx) => (idx === prev.index ? updatedCur : e));
-        const target = entries[targetIdx];
-        if (target.root && target.root !== project?.path) setRoot(target.root);
-        setActiveView(target.view || "map");
-        go?.(target.view || "map");
-        setRestoreSeq((s) => {
-          const nextSeq = s + 1;
-          setMapRestore({
-            seq: nextSeq,
-            trail: target.trail ?? ["engine"],
-            selectedNodeId: target.selectedNodeId ?? null,
-            mapView: target.mapView ?? null,
-          });
-          return nextSeq;
-        });
-        requestAnimationFrame(() => {
-          if (bodyRef.current) bodyRef.current.scrollTop = target.scrollTop ?? 0;
-        });
-        return { entries, index: targetIdx };
+      const cur = nav.entries[nav.index];
+      const updatedCur = {
+        ...cur,
+        root: project?.path ?? cur.root,
+        view: activeView,
+        trail: snap.trail ?? cur.trail,
+        selectedNodeId: snap.selectedNodeId ?? null,
+        mapView: snap.mapView ?? cur.mapView,
+        scrollTop,
+      };
+      const entries = nav.entries.map((e, idx) => (idx === nav.index ? updatedCur : e));
+      const target = entries[targetIdx];
+      setNav({ entries, index: targetIdx });
+      if (target.root && target.root !== project?.path) setRoot(target.root);
+      setActiveView(target.view || "map");
+      go?.(target.view || "map");
+      const nextSeq = ++restoreSeqRef.current;
+      setMapRestore({
+        seq: nextSeq,
+        trail: target.trail ?? ["engine"],
+        selectedNodeId: target.selectedNodeId ?? null,
+        mapView: target.mapView ?? null,
+      });
+      requestAnimationFrame(() => {
+        if (bodyRef.current) bodyRef.current.scrollTop = target.scrollTop ?? 0;
       });
     },
-    [project?.path, activeView, go],
+    [nav, project?.path, activeView, go],
   );
 
   const goBack = useCallback(() => navigateHistory(-1), [navigateHistory]);
@@ -396,7 +336,6 @@ export default function Code({ projects, status = null, view, go, exec = footnot
                 mapView: snap.mapView,
               });
             }}
-            onOpenSymbol={inspectSymbol}
             onIoChange={(open) => {
               if (!open && effectiveView === "io") handleTabChange("map");
             }}
@@ -566,13 +505,12 @@ function Symbol({
   const [name, setName] = useState(target?.symbol ?? "");
   const [asked, setAsked] = useState(target?.symbol ?? null);
   const [sourceNotice, setSourceNotice] = useState("");
-  const { data, error, loading } = useExecRead(asked && ["code", asked, "--root", root], exec);
+  const { data, error, loading } = useRead(asked && ["code", asked, "--root", root], 0, exec);
 
   useEffect(() => {
-    if (target?.symbol) {
-      setName(target.symbol);
-      setAsked(target.symbol);
-    }
+    setName(target?.symbol ?? "");
+    setAsked(target?.symbol ?? null);
+    setSourceNotice("");
   }, [target?.symbol, target?.file, target?.line]);
 
   const found = data?.symbols ?? [];
@@ -751,7 +689,7 @@ const SIDES = [["both", "Both sides"], ["up", "Affected if it changes"], ["down"
 /** The blast radius upstream (#360): callers by level from `code-impact`, the farthest on the left, the symbol on the right.
  *  The index records levels, not which caller calls which, so one arrow joins each pair of columns. */
 function Radius({ s, root, projectName, definitionCount = 1, exec = footnote }) {
-  const { data, error, loading } = useExecRead(["code-impact", s.name, "--root", root], exec);
+  const { data, error, loading } = useRead(["code-impact", s.name, "--root", root], 0, exec);
   if (error) return <Failed error={error} />;
   if (loading || !data) return <span className="skel" />;
   const levels = [...new Set(data.callers.map((c) => c.level))].sort((a, b) => b - a);
