@@ -17,6 +17,8 @@ import {
   X,
 } from "lucide-react";
 import "./codemap.css";
+import ELK from "elkjs/lib/elk-api.js";
+import ElkWorker from "elkjs/lib/elk-worker.min.js?worker";
 import {
   constellationNeighbors,
   layoutConstellation,
@@ -52,7 +54,6 @@ import {
 
 const NS = "http://www.w3.org/2000/svg";
 const WIDTH = { block: 248, file: 236, outside: 224, actor: 204 };
-let layoutEngine;
 const esc = (s) => String(s ?? "").replace(/[&<>"]/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;" })[c]);
 const KIND = { block: "Block", file: "File", outside: "Calls out", actor: "Calls in" };
 const statsText = (s) => (!s ? "" : s.lines ? `${num(s.lines)} lines` : `${num(s.files)} files · ${num(s.symbols)} symbols`);
@@ -96,7 +97,7 @@ function textWidth(t) {
   return Math.ceil(canvas.measureText(t).width);
 }
 
-async function layout(L, engine, measure, langLayout = "split") {
+async function layout(L, engine, measure, layoutEngine, langLayout = "split") {
   const maxLines = Math.max(1, ...L.nodes.map((n) => n.stats?.lines ?? 0));
   measure.innerHTML = L.nodes.map((n) => `<div style="width:${WIDTH[n.kind]}px">${cardHTML(n, maxLines)}</div>`).join("");
   const size = {};
@@ -175,8 +176,7 @@ async function layout(L, engine, measure, langLayout = "split") {
       labels: lblText ? [{ text: lblText, width: textWidth(lblText) + 14, height: 19 }] : [] });
     place[i] = c;
   });
-  layoutEngine ??= import("elkjs/lib/elk.bundled.js").then(({ default: ELK }) => new ELK());
-  const out = await (await layoutEngine).layout(root);
+  const out = await layoutEngine.layout(root);
   const at = { root: { x: 0, y: 0 } }, groups = [], boxes = {}, edgeOut = {};
   const collect = (node, ox, oy) => {
     for (const e of node.edges ?? []) edgeOut[e.id] = e;
@@ -270,6 +270,7 @@ const IO_ICONS = {
   tables: Database,
   routes: Route,
 };
+const createElk = () => new ELK({ workerFactory: () => new ElkWorker() });
 
 export default function CodeMap({
   root,
@@ -277,6 +278,7 @@ export default function CodeMap({
   ioRequested = false,
   onIoChange,
   exec = footnote,
+  createLayoutEngine = createElk,
   openSource,
   restore,
   onSnapshot,
@@ -302,7 +304,6 @@ export default function CodeMap({
     setLangLayout(next);
   }, []);
   const [coolView, setCoolView] = useState(false);
-  const [hoveredId, setHoveredId] = useState(null);
   const [reducedMotion, setReducedMotion] = useState(() => prefersReducedMotion());
   const [ioOpen, setIoOpen] = useState(Boolean(ioRequested));
   const [ioState, setIoState] = useState({ status: "idle" });
@@ -310,6 +311,11 @@ export default function CodeMap({
   const [ioCat, setIoCat] = useState("all");
   const [ioDir, setIoDir] = useState("all");
   const [ioQuery, setIoQuery] = useState("");
+  const [debouncedQuery, setDebouncedQuery] = useState("");
+  useEffect(() => {
+    const timer = setTimeout(() => setDebouncedQuery(ioQuery), 150);
+    return () => clearTimeout(timer);
+  }, [ioQuery]);
   const [ioScoped, setIoScoped] = useState(true);
   const [ioNotice, setIoNotice] = useState("");
   const prevRequested = useRef(Boolean(ioRequested));
@@ -430,8 +436,13 @@ export default function CodeMap({
       return;
     }
     let live = true;
+    if (coolView) {
+      setLevel({ L: raw.L, G: null, data: raw.data });
+      return () => { live = false; };
+    }
+    const layoutEngine = createLayoutEngine();
     setLevel((l) => ({ ...l, loading: true }));
-    layout(raw.L, engine, measure.current, langLayout)
+    layout(raw.L, engine, measure.current, layoutEngine, langLayout)
       .then((G) => {
         if (!live) return;
         drawn.current = render(vp.current, raw.L, G, engine, project);
@@ -439,8 +450,8 @@ export default function CodeMap({
         if (engine) setBlocks(raw.L.nodes.filter((n) => n.kind === "block").length);
       })
       .catch((err) => live && setLevel({ error: String(err) }));
-    return () => { live = false; };
-  }, [raw, langLayout, project, engine]);
+    return () => { live = false; layoutEngine.terminateWorker(); };
+  }, [raw, langLayout, project, engine, coolView, createLayoutEngine]);
 
   useEffect(() => {
     if (!level.G) return;
@@ -473,13 +484,7 @@ export default function CodeMap({
   const edges = useMemo(() => level.L?.edges ?? [], [level.L]);
   const up = useMemo(() => (sel ? closure(edges, sel, "up", hops) : new Set()), [edges, sel, hops]);
   const down = useMemo(() => (sel ? closure(edges, sel, "down", hops) : new Set()), [edges, sel, hops]);
-  const activeFocusId = hoveredId ?? sel;
-  const constellationFocus = useMemo(
-    () => (coolView && level.L ? constellationNeighbors(edges, activeFocusId) : null),
-    [coolView, level.L, edges, activeFocusId],
-  );
   useEffect(() => {
-    setHoveredId(null);
     if (!coolView || constellation) {
       const raf = requestAnimationFrame(() => fit());
       return () => cancelAnimationFrame(raf);
@@ -506,7 +511,7 @@ export default function CodeMap({
         x.path.classList.add(hot);
         x.label?.classList.add("hot");
         x.path.setAttribute("marker-end", `url(#cm-${hot})`);
-        el("path", { d: x.d, class: "flow" }, D.flow);
+
       } else x.path.setAttribute("marker-end", `url(#cm-${x.kind})`);
     }
   }, [level.G, sel, up, down, engine, hops]);
@@ -560,11 +565,11 @@ export default function CodeMap({
       filterIoMap(ioState.data, {
         category: ioCat,
         direction: ioDir,
-        query: ioQuery,
+        query: debouncedQuery,
         scopeId: activeScopeId,
         engine,
       }),
-    [ioState.data, ioCat, ioDir, ioQuery, activeScopeId, engine],
+    [ioState.data, ioCat, ioDir, debouncedQuery, activeScopeId, engine],
   );
   const handleOpenInEditor = async (relPath, line = 1) => {
     const refText = line && line > 0 ? `${relPath}:${line}` : relPath;
@@ -751,7 +756,7 @@ export default function CodeMap({
             ev.preventDefault();
             if (sel === n.id && n.drill && ev.key === "Enter") go(n.drill); else setSel(n.id);
           }}>
-          <svg xmlns={NS} style={coolView ? { display: "none" } : undefined}>
+          {!coolView && <svg xmlns={NS}>
             <defs>
               {["base", "boundary", "outside", "bridge", "up", "down"].map((id) => (
                 <marker key={id} id={`cm-${id}`} viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" markerUnits="userSpaceOnUse" orient="auto-start-reverse">
@@ -760,86 +765,8 @@ export default function CodeMap({
               ))}
             </defs>
             <g ref={vp} className={level.loading && !reduced ? "swap" : ""} />
-          </svg>
-          {coolView && constellation && (
-            <svg
-              xmlns={NS}
-              className={`cmap-constellation${reducedMotion ? " is-static" : ""}`}
-              data-reduced-motion={reducedMotion ? "true" : "false"}
-              aria-label="Whole-graph constellation view"
-            >
-              <g ref={coolVp}>
-                <g className="cm-c-edges">
-                  {constellation.edges.map((edge) => {
-                    const hot = constellationFocus?.incidentEdgeIndices.has(edge.idx);
-                    const dim = Boolean(activeFocusId && !hot);
-                    const cls = `cm-c-edge ${edge.kind}${hot ? " is-hot" : ""}${dim ? " is-dim" : ""}`;
-                    return (
-                      <path
-                        key={`ce-${edge.idx}`}
-                        d={edge.d}
-                        className={cls}
-                        strokeWidth={edge.strokeWidth}
-                      />
-                    );
-                  })}
-                </g>
-                <g className="cm-c-nodes">
-                  {constellation.nodes.map((n) => {
-                    const isSel = n.id === sel;
-                    const isHover = n.id === hoveredId;
-                    const isNeighbor = Boolean(constellationFocus?.neighbors.has(n.id));
-                    const isDim = Boolean(activeFocusId && n.id !== activeFocusId && !isNeighbor);
-                    const cls = `cm-c-node k-${n.node.kind}${isSel ? " is-sel" : ""}${isHover ? " is-hover" : ""}${isNeighbor ? " is-neighbor" : ""}${isDim ? " is-dim" : ""}`;
-                    const orbStyle = {
-                      "--node-acc": n.accent,
-                      "--drift-x": n.drift.ax,
-                      "--drift-y": n.drift.ay,
-                      "--drift-dur": `${n.drift.duration}s`,
-                      "--drift-delay": `-${n.drift.phase}s`,
-                    };
-                    return (
-                      <g
-                        key={n.id}
-                        className={cls}
-                        data-id={n.id}
-                        transform={`translate(${n.x},${n.y})`}
-                        tabIndex={0}
-                        role="button"
-                        aria-pressed={isSel}
-                        aria-label={`${n.node.title}${n.node.kind ? `, ${KIND[n.node.kind]}` : ""}`}
-                        onMouseEnter={() => setHoveredId(n.id)}
-                        onMouseLeave={() => setHoveredId((prev) => (prev === n.id ? null : prev))}
-                        onClick={(ev) => {
-                          ev.stopPropagation();
-                          setSel(n.id);
-                        }}
-                        onDoubleClick={(ev) => {
-                          ev.stopPropagation();
-                          if (n.node.drill) go(n.node.drill);
-                        }}
-                        onKeyDown={(ev) => {
-                          if (ev.key !== "Enter" && ev.key !== " ") return;
-                          ev.preventDefault();
-                          ev.stopPropagation();
-                          if (sel === n.id && n.node.drill && ev.key === "Enter") go(n.node.drill);
-                          else setSel(n.id);
-                        }}
-                      >
-                        <g className="cm-c-orb" style={orbStyle}>
-                          <circle className="cm-c-halo" r={n.r + 7} />
-                          <circle className="cm-c-core" r={n.r} />
-                          <text className="cm-c-label" y={n.r + 14} textAnchor="middle">
-                            {clipLabel(n.node.title, 22)}
-                          </text>
-                        </g>
-                      </g>
-                    );
-                  })}
-                </g>
-              </g>
-            </svg>
-          )}
+          </svg>}
+          {coolView && constellation && <Constellation constellation={constellation} edges={edges} sel={sel} setSel={setSel} go={go} coolVp={coolVp} reducedMotion={reducedMotion} />}
           <div className="overlay caption">
             <b>{engine ? project : at.slice(6)}</b>
             <span>
@@ -1010,6 +937,91 @@ export default function CodeMap({
         {sourceNotice || ioNotice || (node ? `${node.title} selected. ${up.size} affected if it changes, relies on ${down.size}.` : "")}
       </div>
     </div>
+  );
+}
+
+function Constellation({ constellation, edges, sel, setSel, go, coolVp, reducedMotion }) {
+  const [hoveredId, setHoveredId] = useState(null);
+  const activeFocusId = hoveredId ?? sel;
+  const constellationFocus = useMemo(() => constellationNeighbors(edges, activeFocusId), [edges, activeFocusId]);
+  return (
+            <svg
+              xmlns={NS}
+              className={`cmap-constellation${reducedMotion ? " is-static" : ""}`}
+              data-reduced-motion={reducedMotion ? "true" : "false"}
+              aria-label="Whole-graph constellation view"
+            >
+              <g ref={coolVp}>
+                <g className="cm-c-edges">
+                  {constellation.edges.map((edge) => {
+                    const hot = constellationFocus?.incidentEdgeIndices.has(edge.idx);
+                    const dim = Boolean(activeFocusId && !hot);
+                    const cls = `cm-c-edge ${edge.kind}${hot ? " is-hot" : ""}${dim ? " is-dim" : ""}`;
+                    return (
+                      <path
+                        key={`ce-${edge.idx}`}
+                        d={edge.d}
+                        className={cls}
+                        strokeWidth={edge.strokeWidth}
+                      />
+                    );
+                  })}
+                </g>
+                <g className="cm-c-nodes">
+                  {constellation.nodes.map((n) => {
+                    const isSel = n.id === sel;
+                    const isHover = n.id === hoveredId;
+                    const isNeighbor = Boolean(constellationFocus?.neighbors.has(n.id));
+                    const isDim = Boolean(activeFocusId && n.id !== activeFocusId && !isNeighbor);
+                    const cls = `cm-c-node k-${n.node.kind}${isSel ? " is-sel" : ""}${isHover ? " is-hover" : ""}${isNeighbor ? " is-neighbor" : ""}${isDim ? " is-dim" : ""}`;
+                    const orbStyle = {
+                      "--node-acc": n.accent,
+                      "--drift-x": n.drift.ax,
+                      "--drift-y": n.drift.ay,
+                      "--drift-dur": `${n.drift.duration}s`,
+                      "--drift-delay": `-${n.drift.phase}s`,
+                    };
+                    return (
+                      <g
+                        key={n.id}
+                        className={cls}
+                        data-id={n.id}
+                        transform={`translate(${n.x},${n.y})`}
+                        tabIndex={0}
+                        role="button"
+                        aria-pressed={isSel}
+                        aria-label={`${n.node.title}${n.node.kind ? `, ${KIND[n.node.kind]}` : ""}`}
+                        onMouseEnter={() => setHoveredId(n.id)}
+                        onMouseLeave={() => setHoveredId((prev) => (prev === n.id ? null : prev))}
+                        onClick={(ev) => {
+                          ev.stopPropagation();
+                          setSel(n.id);
+                        }}
+                        onDoubleClick={(ev) => {
+                          ev.stopPropagation();
+                          if (n.node.drill) go(n.node.drill);
+                        }}
+                        onKeyDown={(ev) => {
+                          if (ev.key !== "Enter" && ev.key !== " ") return;
+                          ev.preventDefault();
+                          ev.stopPropagation();
+                          if (sel === n.id && n.node.drill && ev.key === "Enter") go(n.node.drill);
+                          else setSel(n.id);
+                        }}
+                      >
+                        <g className="cm-c-orb" style={orbStyle}>
+                          <circle className="cm-c-halo" r={n.r + 7} />
+                          <circle className="cm-c-core" r={n.r} />
+                          <text className="cm-c-label" y={n.r + 14} textAnchor="middle">
+                            {clipLabel(n.node.title, 22)}
+                          </text>
+                        </g>
+                      </g>
+                    );
+                  })}
+                </g>
+              </g>
+            </svg>
   );
 }
 

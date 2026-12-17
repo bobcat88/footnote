@@ -324,6 +324,7 @@ export default function Palette() {
 
   const activeItem = active >= 0 ? items[active] : null;
   const hasListbox = mode === "search" && items.length > 0;
+  const itemIndices = new Map(items.map((item, index) => [item, index]));
   const counts = findView?.counts ?? { all: 0, memory: 0, library: 0, code: 0 };
 
   return (
@@ -451,7 +452,7 @@ export default function Palette() {
                           <span className="mono">{sec.items.length}</span>
                         </div>
                         {sec.items.map((item) => {
-                          const idx = items.indexOf(item);
+                          const idx = itemIndices.get(item);
                           const isSelected = idx === active;
                           return (
                             <div

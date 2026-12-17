@@ -80,7 +80,7 @@
 .cmap .dim { opacity: .14; }
 .cmap .quiet .edge { opacity: .38; }
 .cmap .flow { fill: none; stroke: var(--text); stroke-width: 2; stroke-dasharray: 1 12; stroke-linecap: round; opacity: .85;
-  animation: cm-flow 1.2s linear infinite; pointer-events: none; }
+  pointer-events: none; }
 @keyframes cm-flow { to { stroke-dashoffset: -13; } }
 .cmap .mk-base { fill: var(--cm-edge); } .cmap .mk-boundary { fill: var(--cm-accent); } .cmap .mk-outside { fill: var(--dim); }
 .cmap .mk-bridge { fill: var(--cm-bridge); } .cmap .mk-up { fill: var(--warn); } .cmap .mk-down { fill: var(--acc); }
@@ -312,16 +312,13 @@
 .cmap-constellation .cm-c-edge.is-hot {
   stroke: var(--acc);
   stroke-opacity: 0.95;
-  filter: drop-shadow(0 0 6px color-mix(in srgb, var(--acc) 55%, transparent));
 }
 .cmap-constellation .cm-c-edge.bridge.is-hot { stroke: var(--cm-bridge); }
 .cmap-constellation .cm-c-edge.is-dim { opacity: 0.1; }
 
 .cmap-constellation .cm-c-node { cursor: pointer; outline: none; transition: opacity var(--fast) var(--ease); }
 .cmap-constellation .cm-c-node.is-dim { opacity: 0.22; }
-.cmap-constellation .cm-c-orb {
-  animation: cm-constellation-drift var(--drift-dur, 8s) ease-in-out var(--drift-delay, 0s) infinite alternate;
-}
+
 .cmap-constellation.is-static .cm-c-orb { animation: none; }
 @keyframes cm-constellation-drift {
   0% { transform: translate(0, 0); }

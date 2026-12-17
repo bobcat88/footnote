@@ -401,39 +401,19 @@ export function useSpotlight() {
   useEffect(() => {
     if (!matchMedia("(pointer: fine)").matches) return;
     const still = matchMedia("(prefers-reduced-motion: reduce)");
-    const lit = new Set();
+    let active = null;
     let frame = 0;
     let x = -9999;
     let y = -9999;
     const paint = () => {
       frame = 0;
-      if (still.matches) return;
-      if (x === -9999 && y === -9999) {
-        for (const el of lit) {
-          if (el.isConnected) el.style.setProperty("--x", "-9999px");
-        }
-        lit.clear();
-        return;
-      }
-      const nodes = document.querySelectorAll(".lit");
-      const rects = Array.from(nodes, (el) => el.getBoundingClientRect());
-      const nextLit = new Set();
-      for (let i = 0; i < nodes.length; i += 1) {
-        const el = nodes[i];
-        const r = rects[i];
-        if (x > r.left - 240 && x < r.right + 240 && y > r.top - 240 && y < r.bottom + 240) {
-          el.style.setProperty("--x", `${x - r.left}px`);
-          el.style.setProperty("--y", `${y - r.top}px`);
-          nextLit.add(el);
-        }
-      }
-      for (const el of lit) {
-        if (!nextLit.has(el) && el.isConnected) {
-          el.style.setProperty("--x", "-9999px");
-        }
-      }
-      lit.clear();
-      for (const el of nextLit) lit.add(el);
+      const target = still.matches ? null : document.elementFromPoint(x, y)?.closest(".lit");
+      if (active && active !== target && active.isConnected) active.style.setProperty("--x", "-9999px");
+      active = target;
+      if (!active) return;
+      const r = active.getBoundingClientRect();
+      active.style.setProperty("--x", `${x - r.left}px`);
+      active.style.setProperty("--y", `${y - r.top}px`);
     };
     const move = (e) => {
       x = e.clientX;
@@ -450,7 +430,7 @@ export function useSpotlight() {
       removeEventListener("pointermove", move);
       document.documentElement.removeEventListener("pointerleave", leave);
       cancelAnimationFrame(frame);
-      lit.clear();
+      if (active?.isConnected) active.style.setProperty("--x", "-9999px");
     };
   }, []);
 }

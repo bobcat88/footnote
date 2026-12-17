@@ -146,7 +146,6 @@ export default function Enterprise() {
   const [index, setIndex] = useState(0);
   const [pinned, setPinned] = useState(false);
   const [hovering, setHovering] = useState(false);
-  const [cycleKey, setCycleKey] = useState(0);
   const [reducedMotion, setReducedMotion] = useState(() =>
     typeof matchMedia !== "undefined" && matchMedia("(prefers-reduced-motion: reduce)").matches,
   );
@@ -166,7 +165,6 @@ export default function Enterprise() {
     const onVisibility = () => {
       const isHidden = Boolean(document.hidden);
       setHidden(isHidden);
-      if (!isHidden) setCycleKey((k) => k + 1);
     };
     document.addEventListener("visibilitychange", onVisibility);
     return () => document.removeEventListener("visibilitychange", onVisibility);
@@ -174,21 +172,27 @@ export default function Enterprise() {
 
   const current = ENTERPRISE_PRODUCTS[index];
   const cycling = !reducedMotion && !pinned && !hidden;
+  useEffect(() => {
+    if (!cycling || hovering) return;
+    const timer = setInterval(() => {
+      if (!tabRefs.current.some((tab) => tab === document.activeElement)) {
+        setIndex((n) => (n + 1) % ENTERPRISE_PRODUCTS.length);
+      }
+    }, 4000);
+    return () => clearInterval(timer);
+  }, [cycling, hovering]);
 
   const select = (i) => {
     if (i === index && pinned && !reducedMotion) {
       setPinned(false);
-      setCycleKey((k) => k + 1);
       return;
     }
     setIndex(i);
     setPinned(true);
-    setCycleKey((k) => k + 1);
   };
 
   const toggleTour = () => {
     setPinned((p) => !p);
-    setCycleKey((k) => k + 1);
   };
 
   const onTabKey = (e, i) => {
@@ -203,7 +207,6 @@ export default function Enterprise() {
           : (i + (e.key === "ArrowRight" ? 1 : len - 1)) % len;
     setIndex(next);
     setPinned(true);
-    setCycleKey((k) => k + 1);
     requestAnimationFrame(() => tabRefs.current[next]?.focus());
   };
 
@@ -240,8 +243,7 @@ export default function Enterprise() {
                     <span className="ent-tile-ic" aria-hidden="true">
                       <p.Mark />
                     </span>
-                    {isActive && (
-                      <svg key={`${p.id}-${cycleKey}`} className="ent-contour" viewBox="0 0 80 80" aria-hidden="true">
+                      <svg hidden={!isActive} className="ent-contour" viewBox="0 0 80 80" aria-hidden="true">
                         <path
                           className="ent-contour-track"
                           d="M 40,2 H 51 C 75.5,2 78,4.5 78,29 V 51 C 78,75.5 75.5,78 51,78 H 29 C 4.5,78 2,75.5 2,51 V 29 C 2,4.5 4.5,2 29,2 Z"
@@ -251,15 +253,8 @@ export default function Enterprise() {
                           className="ent-contour-bar"
                           d="M 40,2 H 51 C 75.5,2 78,4.5 78,29 V 51 C 78,75.5 75.5,78 51,78 H 29 C 4.5,78 2,75.5 2,51 V 29 C 2,4.5 4.5,2 29,2 Z"
                           pathLength="100"
-                          onAnimationEnd={() => {
-                            if (cycling) {
-                              setIndex((n) => (n + 1) % ENTERPRISE_PRODUCTS.length);
-                              setCycleKey((k) => k + 1);
-                            }
-                          }}
                         />
                       </svg>
-                    )}
                   </button>
                   <span className="ent-tile-name" aria-hidden="true">
                     {p.name}

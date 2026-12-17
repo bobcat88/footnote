@@ -294,10 +294,15 @@ export default function Library({ status: parentStatus, refresh }) {
   );
   useEffect(() => {
     if (!embedding) return;
-    return pollVisible(() => {
+    let live = true;
+    const stop = pollVisible(async () => {
       invalidateCache(["corpora", "docs"]);
-      setRound((r) => r + 1);
+      const [data, docs, jobsRes] = await Promise.all([
+        footnote("corpora"), footnote("docs", "list"), footnote("jobs").catch(() => ({ jobs: [] })),
+      ]);
+      if (live) setState((s) => ({ ...s, data, docs: docs.docs ?? [], jobs: jobsRes.jobs ?? [] }));
     }, 5000);
+    return () => { live = false; stop(); };
   }, [embedding]);
 
   useEffect(() => {

@@ -169,7 +169,7 @@ export function Row({ m, open, flip, review, actions, date = m.observed_at, scop
         <span className="memo-actions" onClick={(e) => e.stopPropagation()}>{actions}</span>
       </div>
       <div className="memo-body" id={body} role="region" aria-label={`Memory #${m.id}`} inert={!open}>
-        <div>
+        {open && <div>
           <p className="memo-text">{m.text}</p>
           <div className="memo-meta">
             <span>{m.kind}</span>
@@ -177,7 +177,7 @@ export function Row({ m, open, flip, review, actions, date = m.observed_at, scop
             {m.origin && <span>from {m.origin}</span>}
             {m.tags?.map((t) => <span key={t} className="mono">#{t}</span>)}
           </div>
-        </div>
+        </div>}
       </div>
     </li>
   );

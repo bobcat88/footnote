@@ -63,7 +63,7 @@ const ProjectsScreen = lazy(() => import("./Screens.jsx").then((m) => ({ default
 const Models = lazy(() => import("./Screens.jsx").then((m) => ({ default: m.Models })));
 const Plugins = lazy(() => import("./Plugins.jsx"));
 const ActivityScreen = lazy(() => import("./Screens.jsx").then((m) => ({ default: m.Activity })));
-const ProjectCard = lazy(() => import("./Screens.jsx").then((m) => ({ default: m.ProjectCard })));
+const ProjectCard = lazy(() => import("./ProjectCard.jsx"));
 
 const ALL_SCOPES = ["status", "projects", "activity"];
 const SIDEBAR_KEY = "footnote.sidebar.collapsed";
@@ -134,7 +134,7 @@ export default function App() {
     const r = await load(reads, { force });
     if (r.error) {
       setState((s) => ({ ...s, loading: false, error: r.error }));
-      setInboxTick((t) => t + 1);
+      if (list.some((scope) => scope !== "status")) setInboxTick((t) => t + 1);
       return;
     }
     setState((s) => {
@@ -144,7 +144,7 @@ export default function App() {
       });
       return { loading: false, data: nextData };
     });
-    setInboxTick((t) => t + 1);
+    if (list.some((scope) => scope !== "status")) setInboxTick((t) => t + 1);
   }, []);
   useEffect(() => {
     refresh(ALL_SCOPES, { force: false });
@@ -481,9 +481,9 @@ function Updater({ version }) {
   }, []);
   useEffect(() => {
     if (!auto) return undefined;
-    const first = setTimeout(check, 4000);
-    const every = setInterval(check, SIX_HOURS);
-    return () => { clearTimeout(first); clearInterval(every); };
+    let stop = () => {};
+    const first = setTimeout(() => { stop = pollVisible(check, SIX_HOURS, { immediate: true, nativeVisible: true }); }, 4000);
+    return () => { clearTimeout(first); stop(); };
   }, [auto, check]);
   useEffect(() => {
     if (u.state !== "downloading") return;
@@ -496,6 +496,7 @@ function Updater({ version }) {
           if (job?.total) setU((x) => (x.state === "downloading" ? { ...x, pct: Math.min(99, Math.round((100 * job.done) / job.total)) } : x));
         }, () => {}),
       400,
+      { nativeVisible: true },
     );
     return () => {
       active = false;

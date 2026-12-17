@@ -107,6 +107,7 @@ export function classifyCommand(rawArgs) {
       : { kind: "mutation", domains: ["memory-health", "memory", "status", "activity", "projects"] };
   }
   if (cmd === "memory-list" || cmd === "memory-review") return { kind: "read", domain: "memory" };
+  if (cmd === "config" && sub === "get") return { kind: "read", domain: "options" };
   if (cmd === "config" && sub === "set") return { kind: "mutation", domains: ["options", "status", "docs"] };
   if (cmd === "forget" || cmd === "memory-restore" || cmd === "remember") {
     return { kind: "mutation", domains: ["memory", "status", "activity", "projects"] };
@@ -478,10 +479,16 @@ export function readDeadCode(root, { exec = footnote } = {}) {
 }
 
 /** Run an async poller on `ms` cadence while visible, pausing on `document.hidden` with an in-flight guard. */
+export async function windowIsVisible() {
+  if (!inApp) return true;
+  const { getCurrentWindow } = await import("@tauri-apps/api/window");
+  return getCurrentWindow().isVisible();
+}
+
 export function pollVisible(
   fn,
   ms,
-  { immediate = false, tickOnResume = true, doc = typeof document !== "undefined" ? document : null, now = () => Date.now() } = {},
+  { immediate = false, tickOnResume = true, nativeVisible = false, isWindowVisible = windowIsVisible, doc = typeof document !== "undefined" ? document : null, now = () => Date.now() } = {},
 ) {
   let stopped = false;
   let inFlight = false;
@@ -494,9 +501,14 @@ export function pollVisible(
       timer = null;
     }
   };
-  const tick = () => {
+  const tick = async () => {
     if (stopped || inFlight || isHidden()) return;
     inFlight = true;
+    if (nativeVisible) {
+      try {
+        if (!(await isWindowVisible()) || stopped || isHidden()) { inFlight = false; return; }
+      } catch { inFlight = false; return; }
+    }
     lastTick = now();
     let res;
     try {
@@ -533,10 +545,13 @@ export function pollVisible(
     start();
   }
   doc?.addEventListener?.("visibilitychange", onVis);
+  const onFocus = () => { if (nativeVisible && now() - lastTick >= ms) tick(); };
+  if (nativeVisible) globalThis.addEventListener?.("focus", onFocus);
   return () => {
     stopped = true;
     clear();
     doc?.removeEventListener?.("visibilitychange", onVis);
+    if (nativeVisible) globalThis.removeEventListener?.("focus", onFocus);
   };
 }
 
