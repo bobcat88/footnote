@@ -83,6 +83,20 @@ describe("Plugins screen (#388)", () => {
     await waitFor(() => expect(calls()).toContain("plugins install gpu-vulkan --yes"));
   });
 
+  it("restores focus to the triggering button when closing consent and remove panels", async () => {
+    const user = userEvent.setup();
+    engine("empty");
+    render(<Plugins />);
+    const li = await card("Vulkan GPU acceleration");
+    const installBtn = within(li).getByRole("button", { name: /Install Vulkan GPU acceleration, 44 MB/ });
+    installBtn.focus();
+    await user.click(installBtn);
+    const panel = await within(li).findByRole("group", { name: "Download Vulkan GPU acceleration?" });
+    await user.click(within(panel).getByRole("button", { name: "Not now" }));
+    expect(within(li).queryByRole("group")).toBeNull();
+    expect(document.activeElement).toBe(installBtn);
+  });
+
   it("installs from a local file offline, with --yes --from and no download", async () => {
     const user = userEvent.setup();
     engine("empty");

@@ -1,6 +1,6 @@
-import { act, cleanup, fireEvent, render, screen } from "@testing-library/react";
+import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { PALETTES, Select, Tip, Toasts, toast } from "./ui.jsx";
+import { PALETTES, Scroll, Select, Tip, Toasts, toast } from "./ui.jsx";
 
 describe("ui controls (#707)", () => {
   afterEach(() => {
@@ -58,5 +58,54 @@ describe("ui controls (#707)", () => {
   it("PALETTES Daylight swatch matches styles.css tokens", () => {
     const daylight = PALETTES.find((p) => p.id === "daylight");
     expect(daylight?.sw).toEqual(["#eceff3", "#0a66d6"]);
+  });
+
+  it("Tip does not nest <ul> inside a <span> tooltip", () => {
+    render(
+      <Tip tip={<ul><li>One</li><li>Two</li></ul>}>
+        <button type="button">Details</button>
+      </Tip>,
+    );
+    const btn = screen.getByRole("button", { name: "Details" });
+    fireEvent.focus(btn.parentElement);
+    const tooltip = screen.getByRole("tooltip", { hidden: true });
+    expect(tooltip.tagName).toBe("DIV");
+    expect(tooltip.closest("span.tip")).toBeNull();
+  });
+
+  it("Scroll.seek uses instant behavior when prefers-reduced-motion is reduce", async () => {
+    const origMatchMedia = window.matchMedia;
+    window.matchMedia = vi.fn().mockImplementation((query) => ({
+      matches: query === "(prefers-reduced-motion: reduce)",
+      media: query,
+      addEventListener: vi.fn(),
+      removeEventListener: vi.fn(),
+    }));
+    const scrollToMock = vi.fn();
+    try {
+      const { container } = render(
+        <Scroll label="Test scroll">
+          <div style={{ height: 500 }}>Content</div>
+        </Scroll>,
+      );
+      const scrollEl = container.querySelector(".scroll");
+      Object.defineProperty(scrollEl, "scrollHeight", { value: 500, configurable: true });
+      Object.defineProperty(scrollEl, "clientHeight", { value: 100, configurable: true });
+      scrollEl.scrollTo = scrollToMock;
+      await act(async () => {
+        fireEvent.scroll(scrollEl);
+      });
+      const rail = await waitFor(() => {
+        const el = container.querySelector(".rail");
+        expect(el).toBeTruthy();
+        return el;
+      });
+      rail.getBoundingClientRect = () => ({ top: 0, height: 100, left: 0, right: 10, bottom: 100, width: 10 });
+      fireEvent.pointerDown(rail, { clientY: 50, pointerId: 1 });
+      expect(scrollToMock).toHaveBeenCalled();
+      expect(scrollToMock.mock.calls[0][0].behavior).toBe("instant");
+    } finally {
+      window.matchMedia = origMatchMedia;
+    }
   });
 });

@@ -687,10 +687,10 @@ export default function CodeMap({
         <div className="levels" role="group" aria-label="Level">
           <button type="button" className={engine ? "on" : ""} aria-pressed={engine} onClick={() => !engine && setTrail(["engine"])}
             aria-label={`Blocks${blocks != null ? `, ${blocks}` : ""}`}>
-            <Boxes size={13} strokeWidth={1.9} />{blocks != null && num(blocks)}
+            <Boxes size={13} strokeWidth={1.9} aria-hidden="true" />{blocks != null && num(blocks)}
           </button>
           <span className={engine ? "" : "on"} aria-label={engine ? "Files: open a block" : `Files, ${L?.nodes.length ?? 0}`}>
-            <FileCode2 size={13} strokeWidth={1.9} />{!engine && L && num(L.nodes.length)}
+            <FileCode2 size={13} strokeWidth={1.9} aria-hidden="true" />{!engine && L && num(L.nodes.length)}
           </span>
         </div>
         {engine && (L?.languages?.length ?? 0) > 1 && (
@@ -1047,6 +1047,9 @@ function IoSplitPane({
   onClose,
 }) {
   const tablistRef = useRef(null);
+  const ioBaseId = useId();
+  const ioTabPanelId = `${ioBaseId}-panel`;
+  const ioTabId = (cat) => `${ioBaseId}-tab-${cat}`;
   const onCategoryKeyDown = (e) => {
     const next = nextCategoryId(category, e.key);
     if (!next) return;
@@ -1175,8 +1178,10 @@ function IoSplitPane({
             <button
               type="button"
               role="tab"
+              id={ioTabId("all")}
               data-cat="all"
               aria-selected={category === "all"}
+              aria-controls={ioTabPanelId}
               tabIndex={category === "all" ? 0 : -1}
               className={`io-cat${category === "all" ? " on" : ""}`}
               onClick={() => setCategory("all")}
@@ -1192,8 +1197,10 @@ function IoSplitPane({
                   key={c.id}
                   type="button"
                   role="tab"
+                  id={ioTabId(c.id)}
                   data-cat={c.id}
                   aria-selected={selected}
+                  aria-controls={ioTabPanelId}
                   tabIndex={selected ? 0 : -1}
                   className={`io-cat${selected ? " on" : ""}`}
                   onClick={() => setCategory(c.id)}
@@ -1225,9 +1232,14 @@ function IoSplitPane({
             )}
           </div>
 
-          {filtered.visibleTotal === 0 ? (
-            <div className="io-empty">
-              {filtered.unscopedTotal === 0 ? (
+          <div
+            id={ioTabPanelId}
+            role="tabpanel"
+            aria-labelledby={ioTabId(category)}
+            className={filtered.visibleTotal === 0 ? "io-empty" : "io-sections"}
+          >
+            {filtered.visibleTotal === 0 ? (
+              filtered.unscopedTotal === 0 ? (
                 <p className="hint">No static files, config, env vars, tables, or routes were detected in this repository.</p>
               ) : activeScopeNode && ioScoped ? (
                 <>
@@ -1253,11 +1265,9 @@ function IoSplitPane({
                     </button>
                   )}
                 </>
-              )}
-            </div>
-          ) : (
-            <div className="io-sections" role="tabpanel" aria-label={category === "all" ? "All I/O categories" : category}>
-              {filtered.sections.map((sec) => {
+              )
+            ) : (
+              filtered.sections.map((sec) => {
                 if (category === "all" && sec.items.length === 0) return null;
                 const Icon = IO_ICONS[sec.id];
                 return (
@@ -1299,9 +1309,9 @@ function IoSplitPane({
                     </ul>
                   </section>
                 );
-              })}
-            </div>
-          )}
+              })
+            )}
+          </div>
         </>
       )}
     </div>

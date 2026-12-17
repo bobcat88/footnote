@@ -80,7 +80,8 @@ export default function Mini({ run = footnote, poll = pollVisible } = {}) {
     const k = ((i % n) + n) % n;
     setAt(k);
     try { localStorage.setItem(KEY, String(k)); } catch { /* ignore: slide persistence is a convenience */ }
-    track.current?.scrollTo({ left: k * track.current.clientWidth, behavior: smooth ? "smooth" : "instant" });
+    const reduceMotion = typeof matchMedia === "function" && matchMedia("(prefers-reduced-motion: reduce)").matches;
+    track.current?.scrollTo({ left: k * track.current.clientWidth, behavior: smooth && !reduceMotion ? "smooth" : "instant" });
   }, [n]);
   useEffect(() => { to(at, false); }, []); // eslint-disable-line react-hooks/exhaustive-deps
   const onScroll = (e) => {

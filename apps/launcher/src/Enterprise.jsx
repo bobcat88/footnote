@@ -285,7 +285,7 @@ export default function Enterprise() {
             </div>
           </div>
 
-          <div key={current.id} className="ent-copy">
+          <div className="ent-copy">
             <h2 className="ent-title">{current.name}</h2>
             <p className="ent-tagline">{current.tagline}</p>
             <p className="ent-summary">{current.summary}</p>
