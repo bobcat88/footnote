@@ -191,8 +191,29 @@ pub(super) fn write_built(dir: &Path, seq: i64, id: Option<i64>) -> Result<()> {
     write_meta_payload(dir, &payload)
 }
 
+/// A Windows reader can pin a segment after earlier files have been removed. Keep the
+/// marker until every other entry is gone so another reader can still recognize a stale index.
+pub(super) fn remove_index(dir: &Path) -> std::io::Result<()> {
+    for entry in fs::read_dir(dir)? {
+        let entry = entry?;
+        if entry.file_name() == META {
+            continue;
+        }
+        if entry.file_type()?.is_dir() {
+            fs::remove_dir_all(entry.path())?;
+        } else {
+            fs::remove_file(entry.path())?;
+        }
+    }
+    match fs::remove_file(dir.join(META)) {
+        Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(e),
+        _ => {}
+    }
+    fs::remove_dir(dir)
+}
+
 /// Atomically overwrite `dir/footnote.json` with a stale marker so concurrent readers evict
-/// open readers and fall back to FTS5 if `remove_dir_all` hits a Windows sharing violation.
+/// open readers and fall back to FTS5 if cleanup hits a Windows sharing violation.
 pub(super) fn mark_stale(dir: &Path) -> Result<()> {
     match fs::symlink_metadata(dir) {
         Ok(m) if m.is_dir() => {}

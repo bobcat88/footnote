@@ -311,7 +311,8 @@ impl Dense {
         lex: &FxHashMap<(u8, i64), f64>,
         z_weights: &[f64],
     ) -> Result<Dense> {
-        Self::shortlist_weighted_filtered(c, recipes, qvecs, lex, z_weights, &|_, _| true)
+        let scan = super::search::scans_every_vector(c, recipes.iter().map(|r| r.1.as_str()))?;
+        Self::shortlist_weighted_filtered(c, recipes, qvecs, lex, z_weights, &|_, _| true, !scan)
     }
 
     pub(super) fn shortlist_weighted_filtered(
@@ -321,19 +322,14 @@ impl Dense {
         lex: &FxHashMap<(u8, i64), f64>,
         z_weights: &[f64],
         keep: &impl Fn(&str, i64) -> bool,
+        include_rabitq: bool,
     ) -> Result<Dense> {
         const SHORTLIST_BATCH: usize = 250;
         let mut keys: Vec<(u8, i64)> = lex.keys().cloned().collect();
-        if !recipes.is_empty() {
-            let above_scan_limit = match super::cache::warm_rabitq_count(c, &recipes[0].1)? {
-                Some(n) => n > super::SCAN_LIMIT,
-                None => super::search::exceeds_scan_limit(c, &recipes[0].1, super::SCAN_LIMIT)?,
-            };
-            if above_scan_limit {
-                for ((_, identity, _), qv) in recipes.iter().zip(qvecs) {
-                    let rabitq = super::cache::rabitq_index(c, identity)?;
-                    keys.extend(rabitq.top_m(qv, super::SHORTLIST, keep)?);
-                }
+        if include_rabitq {
+            for ((_, identity, _), qv) in recipes.iter().zip(qvecs) {
+                let rabitq = super::cache::rabitq_index(c, identity)?;
+                keys.extend(rabitq.top_m(qv, super::SHORTLIST, keep)?);
             }
         }
         keys.sort();

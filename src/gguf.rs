@@ -171,8 +171,12 @@ fn string(r: &mut impl Read, len: u64) -> Result<String> {
     ensure!(b.len() as u64 == len, "the header ends early");
     Ok(String::from_utf8_lossy(&b).into_owned())
 }
-fn skip(r: &mut impl Seek, n: u64) -> Result<()> {
-    r.seek_relative(i64::try_from(n).context("implausible length")?)?;
+fn skip(r: &mut (impl Read + Seek), n: u64) -> Result<()> {
+    // Seeking past EOF succeeds. Read the last skipped byte even if this is the final header value.
+    if n != 0 {
+        r.seek_relative(i64::try_from(n).context("implausible length")? - 1)?;
+        bytes::<1>(r)?;
+    }
     Ok(())
 }
 
@@ -268,6 +272,29 @@ mod tests {
 
     fn header(keys: &[(&str, Meta)]) -> super::Header {
         read_from(&mut Cursor::new(synthetic(keys))).unwrap()
+    }
+
+    #[test]
+    fn refuses_truncated_final_skipped_values() {
+        let mut tokens = synthetic(&[]);
+        tokens.pop();
+        assert!(read_from(&mut Cursor::new(tokens)).is_err());
+
+        let long = "x".repeat(super::MAX_KEPT_STRING as usize + 1);
+        let mut bytes = synthetic(&[("long", Meta::Str(long))]);
+        assert!(read_from(&mut Cursor::new(&bytes)).is_ok());
+        bytes.pop();
+        assert!(read_from(&mut Cursor::new(bytes)).is_err());
+
+        let mut array = synthetic(&[]);
+        array[16..24].copy_from_slice(&2u64.to_le_bytes());
+        array.extend(1u64.to_le_bytes());
+        array.push(b'a');
+        array.extend(9u32.to_le_bytes());
+        array.extend(4u32.to_le_bytes());
+        array.extend(1u64.to_le_bytes());
+        array.extend([0; 3]);
+        assert!(read_from(&mut Cursor::new(array)).is_err());
     }
 
     #[test]

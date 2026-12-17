@@ -105,6 +105,8 @@ pub struct CacheStats {
 pub struct LookupResult {
     pub hits: HashMap<String, Vec<u8>>,
     pub corrupt: usize,
+    /// A failed SQLite lookup invalidates the batch. Callers can re-encode and report the failure.
+    pub error: Option<anyhow::Error>,
 }
 
 /// Bounded global SQLite-backed embedding cache.
@@ -308,6 +310,18 @@ fn open_inner(path: &Path, config: CacheConfig) -> Result<EmbedCache> {
             Ok(())
         })?;
     }
+    // A valid page-one version says nothing about the schema or the other B-trees.
+    // Step each access path without scanning every vector or taking a migration write lock.
+    for probe in [
+        "SELECT key,value FROM cache_meta WHERE key='seq'",
+        "SELECT model_sha256,content_key,recipe,dim,vector,checksum,bytes,last_used FROM embed_cache NOT INDEXED LIMIT 1",
+        "SELECT content_key FROM embed_cache WHERE model_sha256='' AND content_key=''",
+        "SELECT last_used FROM embed_cache INDEXED BY idx_embed_cache_lru LIMIT 1",
+    ] {
+        conn.prepare(probe)?
+            .exists([])
+            .context("verify embedding cache")?;
+    }
     Ok(EmbedCache {
         path: path.to_path_buf(),
         conn,
@@ -384,13 +398,27 @@ impl EmbedCache {
         expected_dim: usize,
         content_keys: &[&str],
     ) -> LookupResult {
+        self.try_get_batch(model_sha256, recipe, expected_dim, content_keys)
+            .unwrap_or_else(|error| LookupResult {
+                error: Some(error),
+                ..LookupResult::default()
+            })
+    }
+
+    fn try_get_batch(
+        &self,
+        model_sha256: &str,
+        recipe: &str,
+        expected_dim: usize,
+        content_keys: &[&str],
+    ) -> Result<LookupResult> {
         let mut out = LookupResult::default();
         if content_keys.is_empty()
             || expected_dim == 0
             || self.config.max_entries == 0
             || self.config.max_bytes == 0
         {
-            return out;
+            return Ok(out);
         }
 
         // Preserve caller order while deduplicating keys for SQLite lookup.
@@ -408,18 +436,12 @@ impl EmbedCache {
         for chunk in unique.chunks(LOOKUP_CHUNK) {
             // One constant statement (cached by SQLite handle) instead of a `format!`ed
             // `IN (?2,..?N)` list recompiled per chunk; keys travel as one JSON array.
-            let Ok(keys_json) = serde_json::to_string(chunk) else {
-                return out;
-            };
-            let Ok(mut stmt) = self.conn.prepare_cached(
+            let keys_json = serde_json::to_string(chunk)?;
+            let mut stmt = self.conn.prepare_cached(
                 "SELECT content_key, recipe, dim, vector, checksum FROM embed_cache WHERE model_sha256=?1 AND content_key IN (SELECT value FROM json_each(?2))",
-            ) else {
-                return out;
-            };
-            let Ok(mut rows) = stmt.query(params![model_sha256, keys_json]) else {
-                return out;
-            };
-            while let Ok(Some(row)) = rows.next() {
+            )?;
+            let mut rows = stmt.query(params![model_sha256, keys_json])?;
+            while let Some(row) = rows.next()? {
                 let (Ok(key), Ok(row_recipe), Ok(row_dim), Ok(blob), Ok(stored_checksum)) = (
                     row.get_ref(0)
                         .and_then(|value| value.as_str().map_err(Into::into)),
@@ -457,7 +479,7 @@ impl EmbedCache {
                     unique.iter().enumerate().map(|(i, &k)| (k, i)).collect();
                 touched.sort_by_key(|k| order.get(k.as_str()).copied().unwrap_or(usize::MAX));
             }
-            let _ = write_tx(&self.conn, |tx| {
+            let maintenance = write_tx(&self.conn, |tx| {
                 let (mut seq, mut count, mut total_bytes) = read_meta(tx)?;
                 if !corrupt_keys.is_empty() {
                     let mut find_bytes = tx.prepare_cached(
@@ -489,9 +511,15 @@ impl EmbedCache {
                 write_meta(tx, seq, count, total_bytes)?;
                 Ok(())
             });
+            // Contention during best-effort LRU maintenance need not discard good hits.
+            if let Err(err) = maintenance
+                && is_corruption_error(&err)
+            {
+                return Err(err);
+            }
         }
 
-        out
+        Ok(out)
     }
 
     /// Atomically insert or refresh validated int8 vector blobs and enforce entry + byte caps
@@ -777,6 +805,72 @@ mod tests {
         let blob = unit_blob(384, 3);
         assert_eq!(cache.put_batch("m", "r", 384, &[("k1", &blob)]).unwrap(), 1);
         assert_eq!(cache.get_batch("m", "r", 384, &["k1"]).hits["k1"], blob);
+    }
+
+    #[test]
+    fn batch_lookup_reports_sqlite_prepare_and_step_failures_as_misses() {
+        let dir = tempfile::tempdir().unwrap();
+        let cache =
+            EmbedCache::open(&dir.path().join(CACHE_FILENAME), CacheConfig::default()).unwrap();
+        cache.conn.execute_batch("DROP TABLE embed_cache").unwrap();
+        let lookup = cache.get_batch("m", "r", 8, &["k"]);
+        assert!(lookup.hits.is_empty() && lookup.error.is_some());
+
+        cache
+            .conn
+            .execute_batch(
+                "CREATE VIEW embed_cache AS
+            SELECT 'm' model_sha256, 'k' content_key, 'r' recipe, 8 dim,
+            abs(-9223372036854775808) vector, X'00' checksum",
+            )
+            .unwrap();
+        let lookup = cache.get_batch("m", "r", 8, &["k"]);
+        assert!(lookup.hits.is_empty());
+        assert!(lookup.error.unwrap().to_string().contains("overflow"));
+    }
+
+    #[test]
+    fn current_version_alone_does_not_prove_the_cache_schema_exists() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(CACHE_FILENAME);
+        let c = Connection::open(&path).unwrap();
+        c.pragma_update(None, "user_version", CACHE_SCHEMA_VERSION)
+            .unwrap();
+        drop(c);
+        assert!(EmbedCache::open(&path, CacheConfig::default()).is_err());
+    }
+
+    #[test]
+    fn current_version_with_corrupt_table_root_recovers_on_open() {
+        use std::io::{Seek, SeekFrom, Write};
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(CACHE_FILENAME);
+        let cache = EmbedCache::open(&path, CacheConfig::default()).unwrap();
+        let root: u32 = cache
+            .conn
+            .query_row(
+                "SELECT rootpage FROM sqlite_master WHERE name='embed_cache'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        let page: u32 = cache
+            .conn
+            .pragma_query_value(None, "page_size", |r| r.get(0))
+            .unwrap();
+        drop(cache);
+        let mut f = std::fs::OpenOptions::new().write(true).open(&path).unwrap();
+        f.seek(SeekFrom::Start(u64::from(root - 1) * u64::from(page)))
+            .unwrap();
+        f.write_all(&[0xff]).unwrap();
+        drop(f);
+        let cache = EmbedCache::open(&path, CacheConfig::default()).unwrap();
+        assert_eq!(
+            cache
+                .put_batch("m", "r", 8, &[("k", &unit_blob(8, 1))])
+                .unwrap(),
+            1
+        );
     }
 
     #[test]
