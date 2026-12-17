@@ -23,8 +23,6 @@ use std::sync::Mutex;
 pub const RUNTIME_PLUGIN_ID: &str = "gguf-runtime";
 /// The runtime ABI this engine loads.
 pub const RUNTIME_ABI_VERSION: u32 = abi::ABI_VERSION;
-/// Largest install receipt read before a load.
-const MAX_RECEIPT_BYTES: u64 = 64 * 1024;
 
 /// Where a model runs. `Cpu` keeps every weight and every operation on the CPU (the runtime also empties the device list when
 /// the Vulkan module is registered, #629).
@@ -290,32 +288,6 @@ pub struct VerifiedRuntime {
     pub version: String,
 }
 
-fn is_sha256(s: &str) -> bool {
-    s.len() == 64 && s.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
-}
-
-/// Read the receipt: a plain file, not reached through a link, at most 64 KiB of JSON.
-fn read_receipt(state: &Path) -> Result<serde_json::Value> {
-    use std::io::Read as _;
-    let path = runtime_receipt_path(state);
-    footnote_core::no_links(&path)?;
-    let meta = std::fs::symlink_metadata(&path).map_err(|_| {
-        anyhow!("the GGUF runtime is not installed (no install receipt); `footnote plugins install {RUNTIME_PLUGIN_ID} --yes` installs it")
-    })?;
-    ensure!(meta.is_file(), "{} is not a regular file", path.display());
-    let mut bytes = Vec::new();
-    std::fs::File::open(&path)?
-        .take(MAX_RECEIPT_BYTES + 1)
-        .read_to_end(&mut bytes)?;
-    ensure!(
-        bytes.len() as u64 <= MAX_RECEIPT_BYTES,
-        "{} is larger than {MAX_RECEIPT_BYTES} bytes",
-        path.display()
-    );
-    serde_json::from_slice(&bytes)
-        .with_context(|| format!("install receipt {} is not valid", path.display()))
-}
-
 /// Check the receipt against this engine and every file against the receipt, without loading or writing anything: the company
 /// policy, plugin id, ABI, engine version, platform; exactly the runtime library, its three llama.cpp libraries and one CPU module
 /// this processor runs; each file's SHA-256; and no other library in the folder (ggml would load it as a backend).
@@ -323,54 +295,38 @@ pub fn verify_runtime(state: &Path) -> Result<VerifiedRuntime> {
     verify_runtime_for(state, env!("CARGO_PKG_VERSION"), host_has)
 }
 
+fn check_runtime_policy_at(policy_file: Option<PathBuf>) -> Result<()> {
+    footnote_core::plugin_verify::check_plugin_policy_at(policy_file, RUNTIME_PLUGIN_ID)
+        .map_err(|e| anyhow!("plugin {RUNTIME_PLUGIN_ID} is refused: {e}"))
+}
+
 pub(crate) fn verify_runtime_for(
     state: &Path,
     engine: &str,
     has: impl Fn(Feat) -> bool,
 ) -> Result<VerifiedRuntime> {
-    use footnote_core::config::{PluginPolicyAction, plugin_policy};
     let id = RUNTIME_PLUGIN_ID;
-    match plugin_policy(id) {
-        Err(e) => bail!("plugin {id} is refused: the company policy is unreadable ({e:#})"),
-        Ok(Some(rule)) if rule.action == PluginPolicyAction::Forbid => bail!(
-            "plugin {id} is forbidden by your company policy: {}",
-            rule.reason.as_deref().unwrap_or("no reason given")
-        ),
-        Ok(_) => {}
-    }
-    let r = read_receipt(state)?;
-    let text = |key: &str| {
-        r[key]
-            .as_str()
-            .with_context(|| format!("the install receipt of {id} has no {key}"))
-    };
-    ensure!(
-        text("id")? == id,
-        "the install receipt of {id} names another plugin ({})",
-        text("id")?
-    );
-    let abi = r["abi_version"]
-        .as_u64()
-        .with_context(|| format!("the install receipt of {id} has no abi_version"))?;
-    ensure!(
-        abi == u64::from(RUNTIME_ABI_VERSION),
-        "plugin {id} ABI version mismatch: installed ABI {abi} but this engine needs ABI {RUNTIME_ABI_VERSION}; run `footnote plugins upgrade --yes`"
-    );
-    let version = text("version")?;
-    ensure!(
-        version == engine,
-        "plugin {id} engine version mismatch: installed for {version} but this engine is {engine}; run `footnote plugins upgrade --yes`"
-    );
-    let platform = text("platform")?;
-    ensure!(
-        platform == crate::device::current_platform(),
-        "plugin {id} platform mismatch: installed for {platform} but this engine is {}",
-        crate::device::current_platform()
-    );
+    check_runtime_policy_at(footnote_core::config::policy_path())?;
+    let receipt = footnote_core::plugin_verify::read_receipt(state, id).with_context(|| {
+        format!(
+            "the GGUF runtime is not installed or its receipt is invalid; `footnote plugins install {id} --yes` installs it"
+        )
+    })?;
+    footnote_core::plugin_verify::validate_receipt_fields(
+        &receipt,
+        id,
+        RUNTIME_ABI_VERSION,
+        engine,
+        crate::device::current_platform(),
+    )
+    .with_context(|| {
+        format!("plugin {id} failed receipt verification; run `footnote plugins upgrade --yes`")
+    })?;
+    let r = &receipt.raw;
 
     // Every file the receipt records: the runtime library (`sha256`) and the companions (`files`).
     let library = runtime_library_file();
-    let mut recorded: Vec<(String, String)> = vec![(library.clone(), text("sha256")?.to_string())];
+    let mut recorded: Vec<(String, String)> = vec![(library.clone(), receipt.sha256.clone())];
     for f in r["files"].as_array().into_iter().flatten() {
         let name = f["name"]
             .as_str()
@@ -430,7 +386,7 @@ pub(crate) fn verify_runtime_for(
     for (name, sha) in &recorded {
         let sha = sha.to_ascii_lowercase();
         ensure!(
-            is_sha256(&sha),
+            footnote_core::plugin_verify::is_valid_sha256(&sha),
             "the install receipt of {id} has an unreadable SHA-256 for {name}"
         );
         let path = dir.join(name);
@@ -440,9 +396,9 @@ pub(crate) fn verify_runtime_for(
             "plugin {id} is missing its file {}",
             path.display()
         );
-        crate::encoder::verify_file_hash(&path, &sha, name).map_err(|_| {
+        footnote_core::plugin_verify::verify_file_sha256(&path, &sha).map_err(|e| {
             anyhow!(
-                "plugin {id} SHA-256 mismatch: {} is not the file that was installed; reinstall it",
+                "plugin {id} verification failed for {}: {e:#}; reinstall it",
                 path.display()
             )
         })?;
@@ -453,7 +409,7 @@ pub(crate) fn verify_runtime_for(
         dir,
         load_order,
         cpu_module: cpu_name.to_string(),
-        version: version.to_string(),
+        version: receipt.version,
     })
 }
 
@@ -473,6 +429,8 @@ struct Runtime {
 static RUNTIME: Mutex<Option<&'static Runtime>> = Mutex::new(None);
 
 fn runtime() -> Result<&'static Runtime> {
+    // Re-check policy on every call, including post-load, so a newly added forbid rule applies immediately (#685).
+    check_runtime_policy_at(footnote_core::config::policy_path())?;
     let mut slot = RUNTIME.lock().unwrap_or_else(|e| e.into_inner());
     if let Some(rt) = *slot {
         return Ok(rt);
@@ -484,18 +442,50 @@ fn runtime() -> Result<&'static Runtime> {
     Ok(rt)
 }
 
+/// Parse the runtime's `engine_version()` C string, rejecting a null pointer (#685).
+///
+/// # Safety
+/// `raw` is either null or a valid NUL-terminated C string.
+unsafe fn parse_engine_version(raw: *const c_char) -> Result<String> {
+    ensure!(
+        !raw.is_null(),
+        "the GGUF runtime returned a null engine version"
+    );
+    // SAFETY: `raw` was checked non-null and the caller guarantees NUL-termination.
+    Ok(unsafe { CStr::from_ptr(raw) }
+        .to_string_lossy()
+        .into_owned())
+}
+
+/// RAII guard that unloads opened library handles in reverse order if `open()` fails (#685).
+struct LoadedLibs(Vec<sys::Lib>);
+
+impl LoadedLibs {
+    fn commit(mut self) {
+        self.0.clear();
+    }
+}
+
+impl Drop for LoadedLibs {
+    fn drop(&mut self) {
+        for lib in self.0.drain(..).rev() {
+            sys::unload(lib);
+        }
+    }
+}
+
 /// Load the verified libraries, check the runtime's ABI and engine version, then initialize it with its own folder for the CPU
 /// module and, in a bulk process that may use the GPU, the verified Vulkan module.
 fn open(v: &VerifiedRuntime) -> Result<Runtime> {
-    let mut library = None;
+    let mut loaded = LoadedLibs(Vec::with_capacity(v.load_order.len()));
     for path in &v.load_order {
-        library = Some(sys::load(path).with_context(|| {
-            format!("the GGUF runtime library {} did not load", path.display())
-        })?);
+        let handle = sys::load(path)
+            .with_context(|| format!("the GGUF runtime library {} did not load", path.display()))?;
+        loaded.0.push(handle);
     }
-    let lib = library.context("the GGUF runtime has no library")?;
-    // SAFETY: each symbol is looked up by its NUL-terminated name in abi.rs and has the signature abi.rs gives it; the library
-    // stays loaded for the life of the process.
+    let lib = *loaded.0.last().context("the GGUF runtime has no library")?;
+    // SAFETY: each symbol is looked up by its NUL-terminated name in abi.rs and has the signature abi.rs gives it; on success,
+    // `loaded.commit()` keeps the libraries loaded for the life of the process.
     let rt = unsafe {
         let abi_version = std::mem::transmute::<*const c_void, abi::AbiVersionFn>(sys::symbol(
             lib,
@@ -509,9 +499,7 @@ fn open(v: &VerifiedRuntime) -> Result<Runtime> {
         let engine_version = std::mem::transmute::<*const c_void, abi::EngineVersionFn>(
             sys::symbol(lib, abi::SYM_ENGINE_VERSION)?,
         );
-        let built_for = CStr::from_ptr(engine_version())
-            .to_string_lossy()
-            .into_owned();
+        let built_for = parse_engine_version(engine_version())?;
         ensure!(
             built_for == env!("CARGO_PKG_VERSION"),
             "the GGUF runtime was built for engine {built_for}, not {}; run `footnote plugins upgrade --yes`",
@@ -563,6 +551,7 @@ fn open(v: &VerifiedRuntime) -> Result<Runtime> {
         rt.check(code, err)?;
         rt
     };
+    loaded.commit();
     Ok(rt)
 }
 
@@ -666,6 +655,16 @@ mod sys {
             ),
         }
     }
+
+    pub fn unload(lib: Lib) {
+        use windows_sys::Win32::Foundation::FreeLibrary;
+        if !lib.is_null() {
+            // SAFETY: `lib` is a live module handle returned by `LoadLibraryExW`.
+            unsafe {
+                FreeLibrary(lib);
+            }
+        }
+    }
 }
 
 #[cfg(unix)]
@@ -711,6 +710,15 @@ mod sys {
             );
         }
         Ok(f.cast_const())
+    }
+
+    pub fn unload(lib: Lib) {
+        if !lib.is_null() {
+            // SAFETY: `lib` is a live handle returned by `dlopen`.
+            unsafe {
+                libc::dlclose(lib);
+            }
+        }
     }
 }
 
@@ -1114,5 +1122,51 @@ mod tests {
         let err = verify_runtime_for(t.path(), "1.2.3", |f| f == Feat::Sse42).unwrap_err();
         assert!(format!("{err:#}").contains("does not run"), "{err:#}");
         assert!(verify_runtime_for(t.path(), "1.2.3", |_| true).is_ok());
+    }
+
+    #[test]
+    fn post_load_policy_check_and_null_engine_version_fail_closed() {
+        let t = tempfile::tempdir().unwrap();
+        let policy = t.path().join("policy.json");
+        std::fs::write(
+            &policy,
+            r#"{"plugins": {"gguf-runtime": {"action": "forbid", "reason": "no gguf"}}}"#,
+        )
+        .unwrap();
+        let err = check_runtime_policy_at(Some(policy.clone()))
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("no gguf"), "{err}");
+
+        // Unreadable policy also fails closed.
+        std::fs::write(&policy, b"{broken").unwrap();
+        assert!(check_runtime_policy_at(Some(policy)).is_err());
+
+        // Null engine_version() pointer must return an error rather than UB.
+        // SAFETY: `parse_engine_version` explicitly accepts null pointers.
+        let err = unsafe { parse_engine_version(std::ptr::null()) }
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("null"), "{err}");
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn open_unloads_handles_on_missing_symbol_failure() {
+        let kernel32 = PathBuf::from(r"C:\Windows\System32\kernel32.dll");
+        if !kernel32.is_file() {
+            return;
+        }
+        let v = VerifiedRuntime {
+            dir: PathBuf::from(r"C:\Windows\System32"),
+            load_order: vec![kernel32],
+            cpu_module: String::new(),
+            version: env!("CARGO_PKG_VERSION").to_string(),
+        };
+        let err = open(&v)
+            .err()
+            .expect("kernel32 lacks ABI symbol")
+            .to_string();
+        assert!(err.contains("footnote_gguf_abi_version"), "{err}");
     }
 }

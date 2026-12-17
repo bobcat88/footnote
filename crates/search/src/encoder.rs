@@ -16,7 +16,7 @@ use ort::value::Tensor;
 use std::{
     borrow::Cow,
     path::{Path, PathBuf},
-    sync::OnceLock,
+    sync::Mutex,
 };
 use tokenizers::{PaddingParams, Tokenizer, TruncationParams};
 
@@ -33,8 +33,6 @@ pub const ORT_ASSET: &str = "libonnxruntime.dylib";
 #[cfg(all(unix, not(target_os = "macos")))]
 pub const ORT_ASSET: &str = "libonnxruntime.so";
 
-#[cfg(any(feature = "ort-dynamic", test))]
-const MAX_ORT_RECEIPT_BYTES: u64 = 16 * 1024;
 const MAX_TEXT_BYTES: usize = 64_000;
 const MAX_TEXTS: usize = 10_000;
 /// Texts per inference call. The int8 model quantizes activations per batch, so this is part of the recipe: changing it changes vectors.
@@ -335,114 +333,60 @@ impl LlamaSlots {
 }
 
 /// Verify `<state>/plugins/onnxruntime/<asset>` against company policy, its `installed.json` receipt,
-/// symlink safety (`no_links`), and its recorded SHA-256 without writing (#649).
+/// symlink safety (`no_links`), and its recorded SHA-256 without writing (#649, #685).
 #[cfg(any(feature = "ort-dynamic", test))]
 fn verify_ort_plugin_at(state: &Path, lib_path: &Path, policy_file: Option<PathBuf>) -> Result<()> {
-    use std::io::Read as _;
+    footnote_core::plugin_verify::verify_single_file_plugin_at(
+        state,
+        ORT_PLUGIN_ID,
+        ORT_ABI_VERSION,
+        env!("CARGO_PKG_VERSION"),
+        lib_path,
+        policy_file,
+    )
+    .map(|_| ())
+    .map_err(|e| anyhow!("{e}"))
+}
 
-    footnote_core::no_links(lib_path).context("ONNX Runtime plugin path failed symlink check")?;
-    let meta = std::fs::symlink_metadata(lib_path)
-        .with_context(|| format!("ONNX Runtime plugin is missing at {}", lib_path.display()))?;
-    if !meta.is_file() {
-        bail!("{} is not a regular file", lib_path.display());
-    }
-
-    if let Some(rule) = footnote_core::config::plugin_policy_at(policy_file, ORT_PLUGIN_ID)
-        .context("company policy is unreadable")?
-        && rule.action == footnote_core::config::PluginPolicyAction::Forbid
-    {
-        bail!(
-            "plugin {ORT_PLUGIN_ID} is forbidden by your company policy: {}",
-            rule.reason.as_deref().unwrap_or("no reason given")
-        );
-    }
-
-    let receipt_path = state
-        .join("plugins")
-        .join(ORT_PLUGIN_ID)
-        .join("installed.json");
-    footnote_core::no_links(&receipt_path).context("install receipt failed symlink check")?;
-    let receipt_meta = std::fs::symlink_metadata(&receipt_path)
-        .with_context(|| format!("no install receipt at {}", receipt_path.display()))?;
-    if !receipt_meta.is_file() {
-        bail!("{} is not a regular file", receipt_path.display());
-    }
-
-    let mut bytes = Vec::new();
-    std::fs::File::open(&receipt_path)
-        .and_then(|f| {
-            f.take(MAX_ORT_RECEIPT_BYTES.saturating_add(1))
-                .read_to_end(&mut bytes)
-        })
-        .with_context(|| format!("read {}", receipt_path.display()))?;
-    if bytes.len() as u64 > MAX_ORT_RECEIPT_BYTES {
-        bail!(
-            "{} is larger than {MAX_ORT_RECEIPT_BYTES} bytes",
-            receipt_path.display()
-        );
-    }
-
-    let v: serde_json::Value = serde_json::from_slice(&bytes)
-        .with_context(|| format!("invalid install receipt at {}", receipt_path.display()))?;
-    let text = |key: &str| {
-        v.get(key)
-            .and_then(serde_json::Value::as_str)
-            .map(str::to_string)
-            .with_context(|| format!("install receipt {} has no {key}", receipt_path.display()))
-    };
-    let id = text("id")?;
-    let version = text("version")?;
-    let abi_version = v
-        .get("abi_version")
-        .and_then(serde_json::Value::as_u64)
-        .with_context(|| {
-            format!(
-                "install receipt {} has no abi_version",
-                receipt_path.display()
-            )
-        })?;
-    let platform = text("platform")?;
-    let expected_sha256 = text("sha256")?.to_ascii_lowercase();
-
-    if id != ORT_PLUGIN_ID {
-        bail!("the install receipt names another plugin ({id})");
-    }
-    if abi_version != u64::from(ORT_ABI_VERSION) {
-        bail!(
-            "ABI version mismatch: installed ABI {abi_version} but this engine needs ABI {ORT_ABI_VERSION}"
-        );
-    }
-    let engine = env!("CARGO_PKG_VERSION");
-    if version != engine {
-        bail!("engine version mismatch: installed for {version} but this engine is {engine}");
-    }
-    let host_platform = crate::device::current_platform();
-    if platform != host_platform {
-        bail!("platform mismatch: installed for {platform} but this engine is {host_platform}");
-    }
-
-    let file =
-        std::fs::File::open(lib_path).with_context(|| format!("open {}", lib_path.display()))?;
-    let actual_sha256 =
-        footnote_core::hash_reader(file).with_context(|| format!("hash {}", lib_path.display()))?;
-    if actual_sha256 != expected_sha256 {
-        bail!(
-            "SHA-256 mismatch: {} hashes to {actual_sha256} but receipt records {expected_sha256}",
-            lib_path.display()
-        );
-    }
-    Ok(())
+/// Check company policy for `onnxruntime` (used both pre-load and post-load in `ort_env`, #685).
+#[cfg(any(feature = "ort-dynamic", test))]
+fn check_ort_policy_at(policy_file: Option<PathBuf>) -> Result<()> {
+    footnote_core::plugin_verify::check_plugin_policy_at(policy_file, ORT_PLUGIN_ID)
+        .map_err(|e| anyhow!("{e}"))
 }
 
 /// Resolve the ONNX Runtime dynamic library path for `ort-dynamic` builds:
-/// `ORT_DYLIB_PATH` override (checked with `no_links`) or verified `<state>/plugins/onnxruntime/<asset>` (#649).
+/// `ORT_DYLIB_PATH` override (restricted to debug/test builds, still checking policy and `no_links`)
+/// or verified `<state>/plugins/onnxruntime/<asset>` (#649, #685).
 #[cfg(any(feature = "ort-dynamic", test))]
 fn resolve_ort_dylib_at(
     state: &Path,
     policy_file: Option<PathBuf>,
     env_override: Option<&std::ffi::OsStr>,
 ) -> Result<PathBuf> {
+    resolve_ort_dylib_with_override_policy(
+        state,
+        policy_file,
+        env_override,
+        cfg!(any(debug_assertions, test)),
+    )
+}
+
+#[cfg(any(feature = "ort-dynamic", test))]
+fn resolve_ort_dylib_with_override_policy(
+    state: &Path,
+    policy_file: Option<PathBuf>,
+    env_override: Option<&std::ffi::OsStr>,
+    allow_env_override: bool,
+) -> Result<PathBuf> {
+    check_ort_policy_at(policy_file.clone())?;
+
     if let Some(raw) = env_override.filter(|s| !s.is_empty()) {
+        if !allow_env_override {
+            bail!(
+                "ORT_DYLIB_PATH override is only permitted in debug/test builds; install the signed `{ORT_PLUGIN_ID}` plugin instead"
+            );
+        }
         let path = PathBuf::from(raw);
         footnote_core::no_links(&path).context("ORT_DYLIB_PATH failed symlink check")?;
         let meta = std::fs::symlink_metadata(&path)
@@ -456,43 +400,60 @@ fn resolve_ort_dylib_at(
     let lib_path = state.join("plugins").join(ORT_PLUGIN_ID).join(ORT_ASSET);
     verify_ort_plugin_at(state, &lib_path, policy_file).with_context(|| {
         format!(
-            "ONNX Runtime plugin is not installed or failed verification; run `footnote plugins install {ORT_PLUGIN_ID} --yes` or set ORT_DYLIB_PATH"
+            "ONNX Runtime plugin is not installed or failed verification; run `footnote plugins install {ORT_PLUGIN_ID} --yes`"
         )
     })?;
     Ok(lib_path)
 }
 
 /// Process-wide ONNX Runtime environment, shared by every model.
+///
+/// Only successful initialization is cached: transient errors (missing plugin, unreadable policy,
+/// load failures) are never permanently latched, and `plugin_policy` is re-checked on every call
+/// in `ort-dynamic` builds (#685).
 pub fn ort_env() -> Result<&'static ort::environment::Environment> {
+    #[cfg(feature = "ort-dynamic")]
+    check_ort_policy_at(footnote_core::config::policy_path())?;
+
     // ONNX Runtime allows one environment per process, shared by every model.
-    static ENV: OnceLock<Result<ort::environment::Environment, String>> = OnceLock::new();
-    ENV.get_or_init(|| {
-        #[cfg(feature = "ort-dynamic")]
-        {
-            let state = footnote_core::state::state_dir().map_err(|e| format!("{e:#}"))?;
-            let env_override = std::env::var_os("ORT_DYLIB_PATH");
-            let dylib = resolve_ort_dylib_at(
-                &state,
-                footnote_core::config::policy_path(),
-                env_override.as_deref(),
-            )
-            .map_err(|e| format!("{e:#}"))?;
-            ort::init_from(&dylib)
-                .map_err(|e| e.to_string())?
-                .with_telemetry(false)
-                .build()
-                .map_err(|e| e.to_string())
-        }
-        #[cfg(not(feature = "ort-dynamic"))]
-        {
-            ort::init()
-                .with_telemetry(false)
-                .build()
-                .map_err(|e| e.to_string())
-        }
-    })
-    .as_ref()
-    .map_err(err)
+    static ENV: Mutex<Option<&'static ort::environment::Environment>> = Mutex::new(None);
+    let mut slot = ENV.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(env) = *slot {
+        return Ok(env);
+    }
+
+    let created = init_ort_env()?;
+    let env: &'static ort::environment::Environment = Box::leak(Box::new(created));
+    *slot = Some(env);
+    Ok(env)
+}
+
+fn init_ort_env() -> Result<ort::environment::Environment> {
+    #[cfg(feature = "ort-dynamic")]
+    {
+        let state = footnote_core::state::state_dir()?;
+        let env_override = std::env::var_os("ORT_DYLIB_PATH");
+        let dylib = resolve_ort_dylib_at(
+            &state,
+            footnote_core::config::policy_path(),
+            env_override.as_deref(),
+        )?;
+        let abs = std::path::absolute(&dylib)
+            .with_context(|| format!("resolve absolute path for {}", dylib.display()))?;
+        #[cfg(windows)]
+        let _preloaded = footnote_core::plugin_verify::preload_library_restricted(&abs)?;
+        #[cfg(not(windows))]
+        footnote_core::plugin_verify::restrict_dll_search().context("restrict DLL search order")?;
+        ort::init_from(&abs)
+            .map_err(err)?
+            .with_telemetry(false)
+            .build()
+            .map_err(err)
+    }
+    #[cfg(not(feature = "ort-dynamic"))]
+    {
+        ort::init().with_telemetry(false).build().map_err(err)
+    }
 }
 
 /// An ONNX session over `model.onnx`, loaded from the very bytes that were hashed (no window to swap the file).
@@ -1120,5 +1081,54 @@ mod tests {
                 "expected symlink error, got: {err}"
             );
         }
+    }
+
+    #[test]
+    fn ort_dylib_override_is_blocked_in_release_and_under_forbid_policy() {
+        let tmp = tempfile::tempdir().unwrap();
+        let state = tmp.path().join("state");
+        let missing_policy = Some(tmp.path().join("no-policy.json"));
+        let override_file = tmp.path().join("custom_ort.dll");
+        std::fs::write(&override_file, b"custom").unwrap();
+
+        // Release mode (`allow_env_override = false`) must reject ORT_DYLIB_PATH.
+        let err = resolve_ort_dylib_with_override_policy(
+            &state,
+            missing_policy.clone(),
+            Some(override_file.as_os_str()),
+            false,
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(
+            err.contains("debug/test"),
+            "expected debug/test restriction error, got: {err}"
+        );
+
+        // Even in debug/test mode, company policy `Forbid` must block ORT_DYLIB_PATH
+        // and post-load `check_ort_policy_at` must fail closed.
+        let policy_path = tmp.path().join("policy.json");
+        std::fs::write(
+            &policy_path,
+            r#"{"plugins": {"onnxruntime": {"action": "forbid", "reason": "no ort"}}}"#,
+        )
+        .unwrap();
+        let err = resolve_ort_dylib_with_override_policy(
+            &state,
+            Some(policy_path.clone()),
+            Some(override_file.as_os_str()),
+            true,
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(
+            err.contains("no ort"),
+            "expected policy refusal, got: {err}"
+        );
+
+        let post_load_err = check_ort_policy_at(Some(policy_path))
+            .unwrap_err()
+            .to_string();
+        assert!(post_load_err.contains("no ort"), "{post_load_err}");
     }
 }

@@ -406,6 +406,7 @@ pub(crate) fn agent() -> ureq::Agent {
 }
 
 /// Stream `url` into `to`, failing if the response exceeds `max_bytes` and reporting progress against the announced size.
+/// Enforces `no_links`, creates `to` privately (`create_private_file_new`), and syncs before returning (#685).
 pub(crate) fn download(
     url: &str,
     to: &Path,
@@ -413,6 +414,7 @@ pub(crate) fn download(
     job: &mut footnote_core::jobs::Job,
 ) -> Result<()> {
     use std::io::Write;
+    footnote_core::no_links(to)?;
     let response = agent()
         .get(url)
         .call()
@@ -430,7 +432,7 @@ pub(crate) fn download(
     }
     let mut body = response.into_body();
     let mut reader = body.as_reader();
-    let mut out = fs::File::create(to)?;
+    let mut out = footnote_core::state::create_private_file_new(to)?;
     let (mut buf, mut done) = (vec![0u8; 1 << 16], 0u64);
     loop {
         let n = reader
@@ -448,6 +450,7 @@ pub(crate) fn download(
         out.write_all(&buf[..n])?;
         job.progress(done, total);
     }
+    out.sync_all()?;
     job.progress(done, total.or(Some(done)));
     Ok(())
 }
@@ -518,7 +521,9 @@ pub(crate) fn fetch_verified<T>(
     mismatch: impl Fn(&str) -> String,
     check: impl Fn(&Path, &str) -> Result<T>,
 ) -> Result<Fetched<T>> {
-    if d.dest.is_file() {
+    footnote_core::no_links(d.dest)?;
+    footnote_core::no_links(d.part)?;
+    if fs::symlink_metadata(d.dest).is_ok_and(|m| m.is_file()) {
         let got = sha256_file(d.dest)?;
         if d.expected.is_none_or(|e| got == e)
             && let Ok(checked) = check(d.dest, &got)
@@ -716,7 +721,10 @@ pub fn install(state: &Path, names: &[String], yes: bool) -> Result<Value> {
             let digest = fetch(state, r.name, &path, &url, max_bytes, pinned)?;
             files.push((local, digest, fs::metadata(&path)?.len(), url));
         }
-        fs::write(dir.join("manifest.json"), manifest_text(r, &files)?)?;
+        footnote_core::state::write_atomic_private(
+            &dir.join("manifest.json"),
+            manifest_text(r, &files)?.as_bytes(),
+        )?;
         done.push(json!({"name": r.name, "path": dir, "license": (!r.license.is_empty()).then_some(r.license)}));
     }
     Ok(json!({"installed": done}))
@@ -724,14 +732,15 @@ pub fn install(state: &Path, names: &[String], yes: bool) -> Result<Value> {
 
 /// Hundreds of MB that must never reach a repository, even if the state folder ends up inside a synced git folder.
 fn ignore_models(state: &Path) -> Result<()> {
-    let ignore = models_dir(state).join(".gitignore");
-    if !ignore.exists() {
-        fs::create_dir_all(models_dir(state))?;
-        fs::write(
+    let models = models_dir(state);
+    footnote_core::no_links(&models)?;
+    let ignore = models.join(".gitignore");
+    footnote_core::no_links(&ignore)?;
+    if fs::symlink_metadata(&ignore).is_err() {
+        fs::create_dir_all(&models)?;
+        footnote_core::state::write_atomic_private(
             &ignore,
-            "# Downloaded models: never commit them.
-*
-",
+            b"# Downloaded models: never commit them.\n*\n",
         )?;
     }
     Ok(())
@@ -746,36 +755,43 @@ fn fetch(
     max_bytes: u64,
     pinned: Option<&str>,
 ) -> Result<String> {
+    footnote_core::no_links(path)?;
     let file = path
         .file_name()
         .map(|f| f.to_string_lossy().into_owned())
         .unwrap_or_default();
-    if !path.exists() {
-        fs::create_dir_all(path.parent().context("model file path")?)?;
-        let mut partial = path.as_os_str().to_owned();
-        partial.push(".partial");
-        let partial = PathBuf::from(partial);
-        let fetched = fetch_verified(
-            &VerifiedDownload {
-                state,
-                job_kind: "models.install",
-                label: &format!("{name} {file}"),
-                url,
-                dest: path,
-                part: &partial,
-                max_bytes,
-                expected: pinned,
-                remove_stale: false,
-            },
-            |digest| {
-                format!(
-                    "{name}/{file}: sha256 {digest} does not match the pinned {}; file removed",
-                    pinned.unwrap_or_default()
-                )
-            },
-            |_, _| Ok(()),
-        )?;
-        return Ok(fetched.sha256);
+    match fs::symlink_metadata(path) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            fs::create_dir_all(path.parent().context("model file path")?)?;
+            let mut partial = path.as_os_str().to_owned();
+            partial.push(".partial");
+            let partial = PathBuf::from(partial);
+            let fetched = fetch_verified(
+                &VerifiedDownload {
+                    state,
+                    job_kind: "models.install",
+                    label: &format!("{name} {file}"),
+                    url,
+                    dest: path,
+                    part: &partial,
+                    max_bytes,
+                    expected: pinned,
+                    remove_stale: false,
+                },
+                |digest| {
+                    format!(
+                        "{name}/{file}: sha256 {digest} does not match the pinned {}; file removed",
+                        pinned.unwrap_or_default()
+                    )
+                },
+                |_, _| Ok(()),
+            )?;
+            return Ok(fetched.sha256);
+        }
+        Err(e) => return Err(e).with_context(|| format!("inspect {}", path.display())),
+        Ok(meta) => {
+            ensure!(meta.is_file(), "{} is not a regular file", path.display());
+        }
     }
     let digest = sha256_file(path)?;
     if let Some(pinned) = pinned
@@ -821,10 +837,11 @@ pub fn use_models(state: &Path, names: &[String]) -> Result<Value> {
     )
 }
 
-/// An imported model's folder name: lowercase ASCII, digits, `-`, `_` and `.`, never a path.
+/// An imported model's folder name: lowercase ASCII, digits, `-`, `_` and `.`, never a path or `..`.
 fn valid_name(name: &str) -> bool {
     (1..=64).contains(&name.len())
         && !name.starts_with('.')
+        && !name.contains("..")
         && name
             .chars()
             .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || matches!(c, '-' | '_' | '.'))
@@ -926,6 +943,8 @@ fn load_check(_: &Path) -> Result<Option<usize>> {
 }
 
 /// `import` after the build check; `load` is llama.cpp's check (tests pass one that accepts a synthetic header).
+/// Copies `file` into a private partial file first, then validates and hashes that exact private copy
+/// to eliminate TOCTOU races between validation and copy (#685).
 fn import_checked(
     state: &Path,
     file: &Path,
@@ -937,15 +956,13 @@ fn import_checked(
         "{} is not a .gguf file",
         file.display()
     );
+    footnote_core::no_links(file)?;
     ensure!(
-        fs::metadata(file)
+        fs::symlink_metadata(file)
             .with_context(|| format!("cannot read {}", file.display()))?
             .is_file(),
         "not a file"
     );
-    let info = crate::gguf::read(file)?
-        .embedding()
-        .with_context(|| format!("{} cannot be used for search", file.display()))?;
     let name = import_name(file);
     ensure!(
         valid_name(&name),
@@ -957,28 +974,43 @@ fn import_checked(
         "`{name}` is a catalogue model; install it with `footnote models install {name}`"
     );
     let dir = models_dir(state).join(&name);
-    ensure!(!dir.exists(), "a model named `{name}` is already installed");
-    let dimension = load(file)?.unwrap_or(info.dimension);
+    footnote_core::no_links(&dir)?;
+    ensure!(
+        fs::symlink_metadata(&dir).is_err(),
+        "a model named `{name}` is already installed"
+    );
     let stem = file
         .file_stem()
         .map(|s| s.to_string_lossy().into_owned())
         .unwrap_or_default();
-    let fam = family(&[&stem, &info.name]);
     ignore_models(state)?;
     fs::create_dir_all(&dir)?;
-    let copied = (|| -> Result<(String, u64)> {
+    let imported = (|| -> Result<_> {
         let partial = dir.join("model.gguf.partial");
-        let bytes = fs::copy(file, &partial)?;
+        let mut src =
+            fs::File::open(file).with_context(|| format!("cannot read {}", file.display()))?;
+        let mut dst = footnote_core::state::create_private_file_new(&partial)?;
+        let bytes = std::io::copy(&mut src, &mut dst)
+            .with_context(|| format!("copy {} into the models folder", file.display()))?;
+        dst.sync_all()?;
+        drop(dst);
+
+        let info = crate::gguf::read(&partial)?
+            .embedding()
+            .with_context(|| format!("{} cannot be used for search", file.display()))?;
+        let dimension = load(&partial)?.unwrap_or(info.dimension);
+        let sha = sha256_file(&partial)?;
         fs::rename(&partial, dir.join("model.gguf"))?;
-        Ok((sha256_file(&dir.join("model.gguf"))?, bytes))
+        Ok((info, dimension, sha, bytes))
     })();
-    let (sha, bytes) = match copied {
+    let (info, dimension, sha, bytes) = match imported {
         Ok(v) => v,
         Err(e) => {
             let _ = fs::remove_dir_all(&dir); // no half-imported model left behind
-            return Err(e.context(format!("copy {} into the models folder", file.display())));
+            return Err(e);
         }
     };
+    let fam = family(&[&stem, &info.name]);
     let manifest = json!({
         "repository": "imported", "revision": "", "license": info.license, "source": file, "name": info.name,
         "architecture": info.architecture, "family": fam.map_or("", |f| f.name),
@@ -987,10 +1019,14 @@ fn import_checked(
         "passage_prefix": fam.map_or("", |f| f.passage_prefix),
         "max_length": info.context.clamp(8, 512), "dimension": dimension, "quantization": "",
     });
-    fs::write(
-        dir.join("manifest.json"),
-        serde_json::to_string_pretty(&manifest)? + "\n",
-    )?;
+    let manifest_bytes = serde_json::to_string_pretty(&manifest)? + "\n";
+    if let Err(e) = footnote_core::state::write_atomic_private(
+        &dir.join("manifest.json"),
+        manifest_bytes.as_bytes(),
+    ) {
+        let _ = fs::remove_dir_all(&dir);
+        return Err(e);
+    }
     let prefixes = match fam {
         Some(f) => format!(
             "It uses the {} family's query and passage prefixes.",
@@ -1880,5 +1916,56 @@ mod tests {
         super::download(&url, &partial, 1024, &mut job).unwrap();
         assert_eq!(std::fs::read(&partial).unwrap(), expected);
         let _ = srv.join();
+    }
+
+    #[test]
+    fn valid_name_blocks_dot_dot_sequences() {
+        assert!(super::valid_name("my-model_1.0"));
+        assert!(!super::valid_name(".."));
+        assert!(!super::valid_name("a..b"));
+        assert!(!super::valid_name("foo.."));
+        assert!(!super::valid_name("..foo"));
+    }
+
+    #[test]
+    fn import_checked_validates_private_copy_and_rejects_symlinks() {
+        let t = tempfile::tempdir().unwrap();
+        let state = t.path().join("state");
+        let src = t.path().join("custom-embed.gguf");
+        std::fs::write(&src, embedding_gguf("qwen3", "Custom", None)).unwrap();
+
+        let seen = std::cell::RefCell::new(None::<std::path::PathBuf>);
+        let out = super::import_checked(&state, &src, &|p| {
+            *seen.borrow_mut() = Some(p.to_path_buf());
+            Ok(Some(384))
+        })
+        .unwrap();
+        assert_eq!(out["imported"], true);
+
+        // TOCTOU fix: `load` must validate the copied private `.partial` file inside `models_dir(state)`,
+        // never the caller-controlled `src` path.
+        let validated_path = seen.into_inner().expect("load callback should run");
+        assert_ne!(validated_path, src);
+        assert!(
+            validated_path.starts_with(super::models_dir(&state)),
+            "expected validated path inside models dir, got {}",
+            validated_path.display()
+        );
+        assert!(
+            super::models_dir(&state)
+                .join("custom-embed")
+                .join("manifest.json")
+                .is_file()
+        );
+
+        // Symlinked source file must be rejected by `no_links`.
+        let sym = t.path().join("linked-embed.gguf");
+        #[cfg(windows)]
+        let linked = std::os::windows::fs::symlink_file(&src, &sym).is_ok();
+        #[cfg(unix)]
+        let linked = std::os::unix::fs::symlink(&src, &sym).is_ok();
+        if linked {
+            assert!(super::import_checked(&state, &sym, &|_| Ok(Some(384))).is_err());
+        }
     }
 }

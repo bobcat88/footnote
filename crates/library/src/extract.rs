@@ -517,6 +517,10 @@ fn extract_pdf_isolated(exe: &Path, bytes: &[u8]) -> Result<crate::pdf::PdfOutco
             cmd.env(key, value);
         }
     }
+    #[cfg(debug_assertions)]
+    if let Some(value) = std::env::var_os("FOOTNOTE_POLICY_FILE") {
+        cmd.env("FOOTNOTE_POLICY_FILE", value);
+    }
     let envelope = run_pdf_child(
         cmd,
         &dir.path().join("output.json"),

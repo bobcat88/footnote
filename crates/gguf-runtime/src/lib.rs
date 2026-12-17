@@ -399,7 +399,7 @@ impl Gguf {
             .with_n_threads_batch(sizes.threads)
             .with_embeddings(true)
             .with_pooling_type(pooling);
-        let dimension = usize::try_from(model.n_embd_out()).context("embedding width")?;
+        let dimension = validate_embedding_dimension(model.n_embd_out())?;
         let ctx = model
             .new_context(b, params)
             .map_err(|e| anyhow!("llama.cpp context: {e}"))?;
@@ -436,7 +436,8 @@ impl Gguf {
                 cut = true;
             }
         }
-        let tokens = vocab.tokenize(&text, true, true);
+        // Do not parse special tokens (`parse_special = false`) in untrusted document/query text (#685).
+        let tokens = vocab.tokenize(&text, true, false);
         if tokens.is_empty() || tokens.len() > CTX as usize {
             bail!("embedding input bound exceeded");
         }
@@ -499,6 +500,19 @@ impl Gguf {
         }
         Ok(())
     }
+}
+
+/// Validate that the GGUF model reports a positive embedding dimension (#685).
+fn validate_embedding_dimension(raw: i32) -> Result<usize> {
+    let dim = usize::try_from(raw).context("embedding width")?;
+    anyhow::ensure!(dim > 0, "invalid embedding width: 0");
+    Ok(dim)
+}
+
+/// Compute `n * dim` with overflow checking for the C ABI embedding output buffer (#685).
+fn checked_output_len(n: usize, dim: usize) -> Result<usize> {
+    anyhow::ensure!(dim > 0, "invalid embedding width: 0");
+    n.checked_mul(dim).context("embedding output size overflow")
 }
 
 // --- The C ABI (abi.rs) ---------------------------------------------------------------------------------------------------
@@ -564,8 +578,10 @@ pub extern "C" fn footnote_gguf_engine_version() -> *const c_char {
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn footnote_gguf_string_free(s: *mut c_char) {
     if !s.is_null() {
-        // SAFETY: the caller's contract: `s` came from `CString::into_raw`.
-        drop(unsafe { CString::from_raw(s) });
+        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            // SAFETY: the caller's contract: `s` came from `CString::into_raw`.
+            drop(unsafe { CString::from_raw(s) });
+        }));
     }
 }
 
@@ -698,16 +714,21 @@ pub unsafe extern "C" fn footnote_gguf_embed(
         }
         let done = g.embed_many(&owned)?;
         let dim = g.dimension;
+        let total = checked_output_len(n, dim)?;
         // SAFETY: the ABI's contract: room for `n * dimension` values and `n` flags.
         let (out, flags) = unsafe {
             (
-                std::slice::from_raw_parts_mut(vectors, n * dim),
+                std::slice::from_raw_parts_mut(vectors, total),
                 std::slice::from_raw_parts_mut(cut, n),
             )
         };
-        for (i, (v, was_cut)) in done.iter().enumerate() {
-            out[i * dim..(i + 1) * dim].copy_from_slice(v);
-            flags[i] = u8::from(*was_cut);
+        for ((dst, flag), (v, was_cut)) in out
+            .chunks_exact_mut(dim)
+            .zip(flags.iter_mut())
+            .zip(done.iter())
+        {
+            dst.copy_from_slice(v);
+            *flag = u8::from(*was_cut);
         }
         Ok(())
     })
@@ -718,8 +739,10 @@ pub unsafe extern "C" fn footnote_gguf_embed(
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn footnote_gguf_free(model: *mut c_void) {
     if !model.is_null() {
-        // SAFETY: the handle came from `footnote_gguf_load` and is released once.
-        drop(unsafe { Box::from_raw(model.cast::<Gguf>()) });
+        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            // SAFETY: the handle came from `footnote_gguf_load` and is released once.
+            drop(unsafe { Box::from_raw(model.cast::<Gguf>()) });
+        }));
     }
 }
 
@@ -861,5 +884,22 @@ mod tests {
             plan_groups(&[600, 1200, 300], 4, 1024),
             vec![0..1, 1..2, 2..3]
         );
+    }
+
+    #[test]
+    fn dimension_and_output_len_bounds_and_null_free_are_safe() {
+        assert!(validate_embedding_dimension(0).is_err());
+        assert!(validate_embedding_dimension(-8).is_err());
+        assert_eq!(validate_embedding_dimension(384).unwrap(), 384);
+
+        assert!(checked_output_len(usize::MAX, 384).is_err());
+        assert!(checked_output_len(4, 0).is_err());
+        assert_eq!(checked_output_len(4, 384).unwrap(), 1536);
+
+        // SAFETY: null pointers are explicitly documented no-ops.
+        unsafe {
+            footnote_gguf_string_free(std::ptr::null_mut());
+            footnote_gguf_free(std::ptr::null_mut());
+        }
     }
 }

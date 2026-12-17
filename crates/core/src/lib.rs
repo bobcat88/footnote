@@ -14,6 +14,7 @@ pub mod config;
 pub mod jobs;
 pub mod metrics;
 pub mod path_map;
+pub mod plugin_verify;
 pub mod routing;
 pub mod state;
 
@@ -337,6 +338,7 @@ pub fn helper_env(cmd: &mut std::process::Command) {
     cmd.env_clear();
     for key in [
         "PATH",
+        "SYSTEMDRIVE",
         "SYSTEMROOT",
         "WINDIR",
         "TMPDIR",
@@ -998,6 +1000,10 @@ mod helper_env_tests {
             "helper inherited the agent/cargo environment"
         );
         assert!(text.contains("path"), "helper lost PATH");
+        #[cfg(windows)]
+        if std::env::var_os("SYSTEMDRIVE").is_some() {
+            assert!(text.contains("systemdrive="), "helper lost SYSTEMDRIVE");
+        }
     }
 
     #[test]

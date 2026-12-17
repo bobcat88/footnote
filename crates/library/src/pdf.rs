@@ -29,7 +29,6 @@ pub const PDF_EXTRACTOR: &str = "native-pdfium-v1";
 pub const PDFIUM_PLUGIN_ID: &str = "pdfium";
 /// Plugin ABI version expected by this engine's `pdfium-render` loader.
 pub const PDFIUM_ABI_VERSION: u32 = 1;
-const MAX_PLUGIN_RECEIPT_BYTES: u64 = 64 * 1024;
 pub const MAX_PAGES: usize = extract::MAX_PAGES;
 pub const MAX_CHARS: usize = extract::MAX_CHARS;
 const MAX_UTF8_BYTES: usize = extract::MAX_UTF8_BYTES;
@@ -60,8 +59,12 @@ pub fn is_available() -> bool {
 }
 
 /// Process-wide PDFium singleton. `pdfium-render` stores its C bindings in a process-wide
-/// `OnceCell`, so dynamic binding happens once per process.
+/// `OnceCell`, so dynamic binding happens once per process. Policy is re-checked on every call
+/// so a `Forbid` rule added after load applies immediately (#685).
 fn pdfium() -> Option<&'static Pdfium> {
+    if footnote_core::plugin_verify::check_plugin_policy(PDFIUM_PLUGIN_ID).is_err() {
+        return None;
+    }
     static PDFIUM: OnceLock<Option<Pdfium>> = OnceLock::new();
     PDFIUM.get_or_init(load_pdfium).as_ref()
 }
@@ -69,49 +72,133 @@ fn pdfium() -> Option<&'static Pdfium> {
 fn load_pdfium() -> Option<Pdfium> {
     let lib_name = Pdfium::pdfium_platform_library_name();
     let lib_name_str = lib_name.as_os_str();
-
-    // 1. Explicit override via FOOTNOTE_PDFIUM_PATH.
-    // An empty value explicitly disables the native loader (used by fallback tests).
-    if let Some(raw) = std::env::var_os("FOOTNOTE_PDFIUM_PATH") {
-        if raw.is_empty() {
-            return None;
-        }
-        let target = resolve_override_path(Path::new(&raw), lib_name_str);
-        return try_bind_path(&target);
-    }
-
-    // 2..4. Ordered local discovery: <state>/plugins/pdfium/ -> <state>/modules/pdfium/ -> .venv/.../pypdfium2_raw/.
+    let policy_file = footnote_core::config::policy_path();
     let state = footnote_core::state::state_dir().ok();
     let exe = std::env::current_exe().ok();
     let python = std::env::var_os("FOOTNOTE_PYTHON").map(PathBuf::from);
-    let candidates = discovery_candidates(
+    let env_override = std::env::var_os("FOOTNOTE_PDFIUM_PATH");
+
+    load_pdfium_with(
+        policy_file,
+        env_override.as_deref(),
         state.as_deref(),
         exe.as_deref(),
         python.as_deref(),
         lib_name_str,
-    );
-    let plugin_candidate = state
-        .as_deref()
-        .map(|s| s.join("plugins").join(PDFIUM_PLUGIN_ID).join(lib_name_str));
+        cfg!(any(debug_assertions, test)),
+        try_bind_path,
+        || try_system_pdfium(|| Pdfium::bind_to_system_library().ok().map(Pdfium::new)),
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn load_pdfium_with<T>(
+    policy_file: Option<PathBuf>,
+    env_override: Option<&OsStr>,
+    state: Option<&Path>,
+    exe: Option<&Path>,
+    python: Option<&Path>,
+    lib_name: &OsStr,
+    allow_unverified_override: bool,
+    mut bind_path: impl FnMut(&Path) -> Option<T>,
+    bind_system: impl FnOnce() -> Option<T>,
+) -> Option<T> {
+    // Company policy is checked first: a `Forbid` or unreadable policy fails closed and NEVER
+    // falls through to `FOOTNOTE_PDFIUM_PATH`, `.venv`, or system `pdfium` (#685).
+    if let Err(why) =
+        footnote_core::plugin_verify::check_plugin_policy_at(policy_file.clone(), PDFIUM_PLUGIN_ID)
+    {
+        eprintln!("footnote: not loading pdfium: {why}");
+        return None;
+    }
+
+    // 1. Explicit override via FOOTNOTE_PDFIUM_PATH.
+    // An empty value explicitly disables the native loader (used by fallback tests).
+    if let Some(raw) = env_override {
+        return match resolve_pdfium_override_at(
+            state,
+            raw,
+            lib_name,
+            policy_file,
+            allow_unverified_override,
+        ) {
+            Ok(Some(target)) => bind_path(&target),
+            Ok(None) => None,
+            Err(why) => {
+                eprintln!("footnote: refusing FOOTNOTE_PDFIUM_PATH: {why}");
+                None
+            }
+        };
+    }
+
+    // 2..4. Ordered local discovery: <state>/plugins/pdfium/ -> <state>/modules/pdfium/ -> .venv/.../pypdfium2_raw/.
+    let candidates = discovery_candidates(state, exe, python, lib_name);
+    let plugin_candidate = state.map(|s| s.join("plugins").join(PDFIUM_PLUGIN_ID).join(lib_name));
     for path in candidates {
         if plugin_candidate.as_deref() == Some(path.as_path())
-            && let Some(state_dir) = state.as_deref()
-            && let Err(why) = verify_plugin_pdfium(state_dir, &path)
+            && let Some(state_dir) = state
+            && let Err(err) = footnote_core::plugin_verify::verify_single_file_plugin_at(
+                state_dir,
+                PDFIUM_PLUGIN_ID,
+                PDFIUM_ABI_VERSION,
+                env!("CARGO_PKG_VERSION"),
+                &path,
+                policy_file.clone(),
+            )
         {
+            if err.is_policy_refusal() {
+                eprintln!(
+                    "footnote: not loading pdfium plugin at {}: {err}",
+                    path.display()
+                );
+                return None;
+            }
             if std::fs::symlink_metadata(&path).is_ok() {
                 eprintln!(
-                    "footnote: not loading pdfium plugin at {}: {why}",
+                    "footnote: not loading pdfium plugin at {}: {err}",
                     path.display()
                 );
             }
             continue;
         }
-        if let Some(instance) = try_bind_path(&path) {
+        if let Some(instance) = bind_path(&path) {
             return Some(instance);
         }
     }
 
-    try_system_pdfium(|| Pdfium::bind_to_system_library().ok().map(Pdfium::new))
+    bind_system()
+}
+
+/// Resolve and validate `FOOTNOTE_PDFIUM_PATH`: empty disables; non-empty enforces company policy,
+/// `no_links`, regular-file metadata, and in release builds full receipt + SHA-256 verification (#685).
+fn resolve_pdfium_override_at(
+    state: Option<&Path>,
+    raw: &OsStr,
+    lib_name: &OsStr,
+    policy_file: Option<PathBuf>,
+    allow_unverified_override: bool,
+) -> std::result::Result<Option<PathBuf>, String> {
+    if raw.is_empty() {
+        return Ok(None);
+    }
+    footnote_core::plugin_verify::check_plugin_policy_at(policy_file.clone(), PDFIUM_PLUGIN_ID)
+        .map_err(|e| e.to_string())?;
+    let raw_path = Path::new(raw);
+    footnote_core::no_links(raw_path).map_err(|e| format!("{e:#}"))?;
+    let target = resolve_override_path(raw_path, lib_name);
+    footnote_core::no_links(&target).map_err(|e| format!("{e:#}"))?;
+    let meta = std::fs::symlink_metadata(&target)
+        .map_err(|_| format!("{} is missing", target.display()))?;
+    if !meta.is_file() {
+        return Err(format!("{} is not a regular file", target.display()));
+    }
+    if !allow_unverified_override {
+        let state_dir = state.ok_or_else(|| {
+            "cannot verify FOOTNOTE_PDFIUM_PATH without a Footnote state directory".to_string()
+        })?;
+        verify_plugin_pdfium_at(state_dir, &target, policy_file)?;
+    }
+    Ok(Some(target))
 }
 
 fn try_system_pdfium(bind: impl FnOnce() -> Option<Pdfium>) -> Option<Pdfium> {
@@ -137,11 +224,8 @@ fn resolve_override_path(raw: &Path, lib_name: &OsStr) -> PathBuf {
 }
 
 fn is_safe_library_path(path: &Path) -> bool {
-    footnote_core::no_links(path).is_ok() && path.is_file()
-}
-
-fn verify_plugin_pdfium(state: &Path, lib_path: &Path) -> std::result::Result<(), String> {
-    verify_plugin_pdfium_at(state, lib_path, footnote_core::config::policy_path())
+    footnote_core::no_links(path).is_ok()
+        && std::fs::symlink_metadata(path).is_ok_and(|m| m.is_file())
 }
 
 /// Verify `<state>/plugins/pdfium/<lib>` against company policy, its `installed.json` receipt
@@ -151,107 +235,16 @@ fn verify_plugin_pdfium_at(
     lib_path: &Path,
     policy_file: Option<PathBuf>,
 ) -> std::result::Result<(), String> {
-    use std::io::Read as _;
-
-    footnote_core::no_links(lib_path).map_err(|e| format!("{e:#}"))?;
-    let meta = std::fs::symlink_metadata(lib_path)
-        .map_err(|_| format!("{} is missing", lib_path.display()))?;
-    if !meta.is_file() {
-        return Err(format!("{} is not a regular file", lib_path.display()));
-    }
-
-    match footnote_core::config::plugin_policy_at(policy_file, PDFIUM_PLUGIN_ID) {
-        Err(e) => return Err(format!("the company policy is unreadable ({e:#})")),
-        Ok(Some(rule)) if rule.action == footnote_core::config::PluginPolicyAction::Forbid => {
-            return Err(format!(
-                "plugin {PDFIUM_PLUGIN_ID} is forbidden by your company policy: {}",
-                rule.reason.as_deref().unwrap_or("no reason given")
-            ));
-        }
-        Ok(_) => {}
-    }
-
-    let receipt_path = state
-        .join("plugins")
-        .join(PDFIUM_PLUGIN_ID)
-        .join("installed.json");
-    footnote_core::no_links(&receipt_path).map_err(|e| format!("{e:#}"))?;
-    let receipt_meta = std::fs::symlink_metadata(&receipt_path)
-        .map_err(|_| format!("no install receipt at {}", receipt_path.display()))?;
-    if !receipt_meta.is_file() {
-        return Err(format!("{} is not a regular file", receipt_path.display()));
-    }
-    let mut bytes = Vec::new();
-    std::fs::File::open(&receipt_path)
-        .and_then(|f| {
-            f.take(MAX_PLUGIN_RECEIPT_BYTES.saturating_add(1))
-                .read_to_end(&mut bytes)
-        })
-        .map_err(|e| format!("could not read {}: {e}", receipt_path.display()))?;
-    if bytes.len() as u64 > MAX_PLUGIN_RECEIPT_BYTES {
-        return Err(format!(
-            "{} is larger than {MAX_PLUGIN_RECEIPT_BYTES} bytes",
-            receipt_path.display()
-        ));
-    }
-    let v: serde_json::Value = serde_json::from_slice(&bytes).map_err(|e| {
-        format!(
-            "install receipt {} is not valid ({e})",
-            receipt_path.display()
-        )
-    })?;
-    let text = |key: &str| {
-        v.get(key)
-            .and_then(serde_json::Value::as_str)
-            .map(str::to_string)
-            .ok_or_else(|| format!("install receipt {} has no {key}", receipt_path.display()))
-    };
-    let id = text("id")?;
-    let version = text("version")?;
-    let abi_version = v
-        .get("abi_version")
-        .and_then(serde_json::Value::as_u64)
-        .ok_or_else(|| {
-            format!(
-                "install receipt {} has no abi_version",
-                receipt_path.display()
-            )
-        })?;
-    let platform = text("platform")?;
-    let expected_sha256 = text("sha256")?.to_ascii_lowercase();
-
-    if id != PDFIUM_PLUGIN_ID {
-        return Err(format!("the install receipt names another plugin ({id})"));
-    }
-    if abi_version != u64::from(PDFIUM_ABI_VERSION) {
-        return Err(format!(
-            "ABI version mismatch: installed ABI {abi_version} but this engine needs ABI {PDFIUM_ABI_VERSION}"
-        ));
-    }
-    let engine = env!("CARGO_PKG_VERSION");
-    if version != engine {
-        return Err(format!(
-            "engine version mismatch: installed for {version} but this engine is {engine}"
-        ));
-    }
-    let host_platform = footnote_search::device::current_platform();
-    if platform != host_platform {
-        return Err(format!(
-            "platform mismatch: installed for {platform} but this engine is {host_platform}"
-        ));
-    }
-
-    let file = std::fs::File::open(lib_path)
-        .map_err(|e| format!("could not open {}: {e}", lib_path.display()))?;
-    let actual_sha256 = footnote_core::hash_reader(file)
-        .map_err(|e| format!("could not hash {}: {e}", lib_path.display()))?;
-    if actual_sha256 != expected_sha256 {
-        return Err(format!(
-            "SHA-256 mismatch: {} hashes to {actual_sha256} but receipt records {expected_sha256}",
-            lib_path.display()
-        ));
-    }
-    Ok(())
+    footnote_core::plugin_verify::verify_single_file_plugin_at(
+        state,
+        PDFIUM_PLUGIN_ID,
+        PDFIUM_ABI_VERSION,
+        env!("CARGO_PKG_VERSION"),
+        lib_path,
+        policy_file,
+    )
+    .map(|_| ())
+    .map_err(|e| e.to_string())
 }
 
 fn try_bind_path(path: &Path) -> Option<Pdfium> {
@@ -259,6 +252,10 @@ fn try_bind_path(path: &Path) -> Option<Pdfium> {
         return None;
     }
     let absolute = std::path::absolute(path).ok()?;
+    #[cfg(windows)]
+    let _preloaded = footnote_core::plugin_verify::preload_library_restricted(&absolute).ok()?;
+    #[cfg(not(windows))]
+    footnote_core::plugin_verify::restrict_dll_search().ok()?;
     Pdfium::bind_to_library(absolute).ok().map(Pdfium::new)
 }
 
@@ -1317,6 +1314,131 @@ mod tests {
         if try_create_file_link(&outside, &linked_lib) {
             assert!(verify_plugin_pdfium_at(&state, &linked_lib, missing_policy).is_err());
         }
+    }
+
+    #[test]
+    fn forbid_policy_fails_closed_without_falling_through_to_venv_or_system() {
+        let (_dir, base) = clean_tempdir();
+        let state = base.join("state");
+        let lib_name = Pdfium::pdfium_platform_library_name();
+        let plugin_dir = state.join("plugins").join(PDFIUM_PLUGIN_ID);
+        let module_dir = state.join("modules").join("pdfium");
+        fs::create_dir_all(&plugin_dir).unwrap();
+        fs::create_dir_all(&module_dir).unwrap();
+        fs::write(plugin_dir.join(&lib_name), b"plugin").unwrap();
+        fs::write(module_dir.join(&lib_name), b"module").unwrap();
+
+        let policy_path = base.join("policy.json");
+        fs::write(
+            &policy_path,
+            r#"{"plugins": {"pdfium": {"action": "forbid", "reason": "pdfium banned"}}}"#,
+        )
+        .unwrap();
+
+        let mut bind_called = false;
+        let mut system_called = false;
+        let res = load_pdfium_with(
+            Some(policy_path.clone()),
+            None,
+            Some(&state),
+            None,
+            None,
+            lib_name.as_os_str(),
+            true,
+            |_| {
+                bind_called = true;
+                Some(())
+            },
+            || {
+                system_called = true;
+                Some(())
+            },
+        );
+        assert!(res.is_none());
+        assert!(
+            !bind_called,
+            "must not fall through to modules/venv on Forbid"
+        );
+        assert!(
+            !system_called,
+            "must not fall through to system pdfium on Forbid"
+        );
+
+        // FOOTNOTE_PDFIUM_PATH must also fail closed under Forbid policy.
+        let custom = base.join(&lib_name);
+        fs::write(&custom, b"custom").unwrap();
+        let err = resolve_pdfium_override_at(
+            Some(&state),
+            custom.as_os_str(),
+            lib_name.as_os_str(),
+            Some(policy_path),
+            true,
+        )
+        .unwrap_err();
+        assert!(err.contains("pdfium banned"), "{err}");
+    }
+
+    #[test]
+    fn pdfium_override_requires_receipt_in_release_mode_and_enforces_no_links() {
+        let (_dir, base) = clean_tempdir();
+        let state = base.join("state");
+        let lib_name = Pdfium::pdfium_platform_library_name();
+        let plugin_dir = state.join("plugins").join(PDFIUM_PLUGIN_ID);
+        fs::create_dir_all(&plugin_dir).unwrap();
+        let lib_path = plugin_dir.join(&lib_name);
+        let payload = b"verified-pdfium";
+        fs::write(&lib_path, payload).unwrap();
+        let missing_policy = Some(base.join("missing-policy.json"));
+
+        // Release mode (`allow_unverified_override = false`) rejects unverified override.
+        assert!(
+            resolve_pdfium_override_at(
+                Some(&state),
+                lib_path.as_os_str(),
+                lib_name.as_os_str(),
+                missing_policy.clone(),
+                false,
+            )
+            .is_err()
+        );
+
+        // With a valid receipt matching SHA-256, release mode accepts it.
+        let receipt = serde_json::json!({
+            "id": PDFIUM_PLUGIN_ID,
+            "version": env!("CARGO_PKG_VERSION"),
+            "abi_version": PDFIUM_ABI_VERSION,
+            "platform": footnote_core::plugin_verify::current_platform(),
+            "sha256": footnote_core::hash(payload),
+        });
+        fs::write(
+            plugin_dir.join("installed.json"),
+            serde_json::to_vec(&receipt).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(
+            resolve_pdfium_override_at(
+                Some(&state),
+                lib_path.as_os_str(),
+                lib_name.as_os_str(),
+                missing_policy.clone(),
+                false,
+            )
+            .unwrap(),
+            Some(lib_path.clone())
+        );
+
+        // Empty override disables native PDFium.
+        assert_eq!(
+            resolve_pdfium_override_at(
+                Some(&state),
+                OsStr::new(""),
+                lib_name.as_os_str(),
+                missing_policy,
+                false,
+            )
+            .unwrap(),
+            None
+        );
     }
 
     #[test]
