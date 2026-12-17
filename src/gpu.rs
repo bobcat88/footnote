@@ -22,6 +22,19 @@ fn check_policy() -> Result<()> {
     Ok(())
 }
 
+/// Returns `true` if `library.embed_gpu` should be written to user settings, `false` if company policy already
+/// locks it to `false`, or an error if policy is unreadable or locks it to `true`.
+fn check_disable_policy() -> Result<bool> {
+    if let Some(forced) = footnote_core::config::policy()?.get("library.embed_gpu") {
+        if forced["value"].as_bool() == Some(false) {
+            return Ok(false);
+        }
+        let reason = forced["reason"].as_str().unwrap_or("no reason given");
+        bail!("library.embed_gpu is set by your company policy: {reason}");
+    }
+    Ok(true)
+}
+
 fn check_enable_plugin_policy(policy_file: Option<std::path::PathBuf>) -> Result<()> {
     footnote_core::plugin_verify::check_plugin_policy_at(
         policy_file,
@@ -161,10 +174,12 @@ pub fn enable_from_file(state: &Path, from: &Path, sig: Option<&Path>) -> Result
 /// Disable GPU bulk embedding: persist `library.embed_gpu = false` and remove `<state>/gpu/ggml-vulkan.dll`, its recorded
 /// hash and its plugin receipt when no live worker holds it.
 pub fn disable(state: &Path) -> Result<Value> {
-    check_policy()?;
+    let write_setting = check_disable_policy()?;
     let spec = crate::plugins::gpu_spec(env!("CARGO_PKG_VERSION"));
     let _lock = crate::plugins::change_lock(state, &spec)?;
-    footnote_core::config::set_value(state, "library", "embed_gpu", json!(false))?;
+    if write_setting {
+        footnote_core::config::set_value(state, "library", "embed_gpu", json!(false))?;
+    }
     let active_worker = workers_running(state);
     let removed = crate::plugins::remove_files(state, &spec, active_worker);
     Ok(json!({
@@ -291,7 +306,7 @@ pub fn restart_workers(state: &Path) -> Result<Value> {
     }
     let blocked = initially_blocked || workers_running(state);
     let mut removed_pending = false;
-    if !blocked && footnote_search::device::gpu_disabled_in(state) {
+    if !blocked && footnote_search::device::gpu_persistently_disabled_in(state) {
         let to = footnote_search::device::gpu_module_path(state);
         if to.is_file() && std::fs::remove_file(&to).is_ok() {
             crate::plugins::remove_hash(&to);
@@ -1223,5 +1238,137 @@ mod tests {
         }));
         assert_eq!(seen.as_deref(), Some("ping.exe"));
         assert!(child.try_wait().unwrap().is_some(), "child must be gone");
+    }
+
+    #[test]
+    fn disable_and_remove_succeed_under_embed_gpu_false_policy() {
+        const CHILD: &str = "FOOTNOTE_GPU_TEST_DISABLE_POLICY_CHILD";
+        if std::env::var_os(CHILD).is_some() {
+            let t = tempfile::tempdir().unwrap();
+            let state = t.path().join("state");
+            let policy = t.path().join("policy.json");
+            let mod_path = footnote_search::device::gpu_module_path(&state);
+            std::fs::create_dir_all(mod_path.parent().unwrap()).unwrap();
+            std::fs::write(&mod_path, b"fake-vulkan").unwrap();
+            let sum = sha256_hex(b"fake-vulkan");
+            std::fs::write(
+                footnote_search::device::gpu_module_hash_path(&mod_path),
+                format!("{sum}\n"),
+            )
+            .unwrap();
+            let receipt_path = footnote_search::device::gpu_plugin_receipt_path(&state);
+            std::fs::create_dir_all(receipt_path.parent().unwrap()).unwrap();
+            std::fs::write(
+                &receipt_path,
+                json!({
+                    "id": crate::plugins::GPU_VULKAN,
+                    "name": "Vulkan GPU acceleration",
+                    "platform": crate::plugins::current_platform(),
+                    "version": env!("CARGO_PKG_VERSION"),
+                    "abi_version": crate::plugins::ABI_VERSION,
+                    "sha256": sum,
+                    "size_bytes": 11,
+                    "source": "test",
+                    "path": mod_path,
+                    "installed_at": 1,
+                    "verified_at": 1,
+                    "signature_key_id": null
+                })
+                .to_string(),
+            )
+            .unwrap();
+
+            // Policy locks embed_gpu = false: disable and plugins remove must still succeed.
+            std::fs::write(
+                &policy,
+                r#"{"options": {"library.embed_gpu": {"value": false, "reason": "managed"}}}"#,
+            )
+            .unwrap();
+            // SAFETY: child process runs this single test with no concurrent env readers.
+            unsafe { std::env::set_var("FOOTNOTE_POLICY_FILE", &policy) };
+            let out = disable(&state).unwrap_or_else(|e| {
+                panic!("disable must succeed when policy sets embed_gpu=false: {e:#}")
+            });
+            assert_eq!(out["enabled"], json!(false));
+            assert_eq!(out["removed"], json!(true));
+            assert!(!mod_path.exists());
+            assert!(!receipt_path.exists());
+
+            // Re-create module + receipt and test `plugins::remove(..., GPU_VULKAN)` too.
+            std::fs::create_dir_all(mod_path.parent().unwrap()).unwrap();
+            std::fs::write(&mod_path, b"fake-vulkan").unwrap();
+            std::fs::create_dir_all(receipt_path.parent().unwrap()).unwrap();
+            std::fs::write(&receipt_path, "{}").unwrap();
+            let rem = crate::plugins::remove(&state, crate::plugins::GPU_VULKAN)
+                .expect("plugins remove must succeed when policy sets embed_gpu=false");
+            assert_eq!(rem["removed"], json!(true));
+            assert!(!mod_path.exists());
+
+            // Policy locking embed_gpu = true must still refuse disable.
+            std::fs::write(
+                &policy,
+                r#"{"options": {"library.embed_gpu": {"value": true, "reason": "required"}}}"#,
+            )
+            .unwrap();
+            assert!(disable(&state).is_err());
+            return;
+        }
+        let out = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "gpu::tests::disable_and_remove_succeed_under_embed_gpu_false_policy",
+                "--nocapture",
+            ])
+            .env(CHILD, "1")
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "stdout: {}\nstderr: {}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+
+    #[test]
+    fn restart_workers_preserves_gpu_addon_under_transient_cpu_env() {
+        const CHILD: &str = "FOOTNOTE_GPU_TEST_TRANSIENT_CPU_CHILD";
+        if std::env::var_os(CHILD).is_some() {
+            let t = tempfile::tempdir().unwrap();
+            let state = t.path().join("state");
+            std::fs::create_dir_all(&state).unwrap();
+            footnote_core::config::set_value(&state, "library", "embed_gpu", json!(true)).unwrap();
+            let mod_path = footnote_search::device::gpu_module_path(&state);
+            std::fs::create_dir_all(mod_path.parent().unwrap()).unwrap();
+            std::fs::write(&mod_path, b"fake-vulkan").unwrap();
+            let receipt_path = footnote_search::device::gpu_plugin_receipt_path(&state);
+            std::fs::create_dir_all(receipt_path.parent().unwrap()).unwrap();
+            std::fs::write(&receipt_path, "{}").unwrap();
+
+            let out = restart_workers(&state).unwrap();
+            assert_eq!(out["removed_pending_addon"], json!(false), "{out}");
+            assert!(
+                mod_path.is_file(),
+                "ggml-vulkan must not be deleted under transient FOOTNOTE_EMBED_DEVICE=cpu"
+            );
+            assert!(receipt_path.is_file());
+            return;
+        }
+        let out = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "gpu::tests::restart_workers_preserves_gpu_addon_under_transient_cpu_env",
+                "--nocapture",
+            ])
+            .env(CHILD, "1")
+            .env("FOOTNOTE_EMBED_DEVICE", "cpu")
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "stdout: {}\nstderr: {}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
     }
 }
