@@ -95,6 +95,8 @@ struct CodeSymbolSlice {
     references: i64,
     callers: Vec<String>,
     callees: Vec<String>,
+    total_callers: usize,
+    total_callees: usize,
     #[cfg(feature = "code")]
     in_target_file: bool,
     #[cfg(feature = "code")]
@@ -719,6 +721,16 @@ fn collect_code_slice(
             if !seen_defs.insert(def_key) {
                 continue;
             }
+            let raw_callers_len = s["callers"].as_array().map_or(0, Vec::len);
+            let total_callers = s["total_callers"]
+                .as_u64()
+                .and_then(|n| usize::try_from(n).ok())
+                .unwrap_or(raw_callers_len);
+            let raw_callees_len = s["callees"].as_array().map_or(0, Vec::len);
+            let total_callees = s["total_callees"]
+                .as_u64()
+                .and_then(|n| usize::try_from(n).ok())
+                .unwrap_or(raw_callees_len);
             let callers = format_edges(s["callers"].as_array(), true);
             let callees = format_edges(s["callees"].as_array(), false);
             let in_target_file = target_paths.contains(&path);
@@ -732,6 +744,8 @@ fn collect_code_slice(
                 references: s["references"].as_i64().unwrap_or(0),
                 callers,
                 callees,
+                total_callers,
+                total_callees,
                 in_target_file,
                 named_in_task,
             });
@@ -759,7 +773,9 @@ fn collect_code_slice(
 
 #[cfg(feature = "code")]
 fn format_edges(edges: Option<&Vec<Value>>, with_line: bool) -> Vec<String> {
-    let mut formatted: Vec<(String, String)> = Vec::new();
+    // Preserve incoming cross-file-first edge order from `lookup_in` while deduplicating labels.
+    let mut seen: BTreeSet<String> = BTreeSet::new();
+    let mut formatted: Vec<String> = Vec::new();
     for e in edges.into_iter().flatten() {
         let name = e["name"].as_str().unwrap_or_default();
         let path = e["path"].as_str().unwrap_or_default().replace('\\', "/");
@@ -779,11 +795,14 @@ fn format_edges(edges: Option<&Vec<Value>>, with_line: bool) -> Vec<String> {
         } else {
             format!("{name}@{path}")
         };
-        formatted.push((path, label));
+        if seen.insert(label.clone()) {
+            formatted.push(label);
+            if formatted.len() >= 4 {
+                break;
+            }
+        }
     }
-    formatted.sort();
-    formatted.dedup_by(|a, b| a.1 == b.1);
-    formatted.into_iter().take(4).map(|(_, l)| l).collect()
+    formatted
 }
 
 #[cfg(not(feature = "code"))]
@@ -1146,6 +1165,18 @@ fn memory_to_json(item: &MemoryItem) -> Value {
     })
 }
 
+fn format_edge_group(list: &[String], total: usize, label: &str) -> Option<String> {
+    if list.is_empty() {
+        return None;
+    }
+    let shown: Vec<&str> = list.iter().take(3).map(String::as_str).collect();
+    let mut part = format!(" | {label}: {}", shown.join(", "));
+    if total > shown.len() {
+        part.push_str(&format!(" (+{} more)", total - shown.len()));
+    }
+    Some(part)
+}
+
 fn format_code_line(sym: &CodeSymbolSlice, max_sig_bytes: usize) -> String {
     let mut line = format!(
         "- `{}` ({}) {}:{}-{}",
@@ -1155,20 +1186,18 @@ fn format_code_line(sym: &CodeSymbolSlice, max_sig_bytes: usize) -> String {
         let sig = truncate_utf8_bytes(&sym.signature, max_sig_bytes);
         line.push_str(&format!(" | {sig}"));
     }
-    if !sym.callers.is_empty() {
-        let callers: Vec<&str> = sym.callers.iter().take(3).map(String::as_str).collect();
-        line.push_str(&format!(" | callers: {}", callers.join(", ")));
+    if let Some(part) = format_edge_group(&sym.callers, sym.total_callers, "callers") {
+        line.push_str(&part);
     }
-    if !sym.callees.is_empty() {
-        let callees: Vec<&str> = sym.callees.iter().take(3).map(String::as_str).collect();
-        line.push_str(&format!(" | callees: {}", callees.join(", ")));
+    if let Some(part) = format_edge_group(&sym.callees, sym.total_callees, "callees") {
+        line.push_str(&part);
     }
     line.push('\n');
     line
 }
 
 fn code_to_json(sym: &CodeSymbolSlice) -> Value {
-    json!({
+    let mut obj = json!({
         "name": sym.name,
         "kind": sym.kind,
         "path": sym.path,
@@ -1177,7 +1206,16 @@ fn code_to_json(sym: &CodeSymbolSlice) -> Value {
         "references": sym.references,
         "callers": sym.callers,
         "callees": sym.callees,
-    })
+    });
+    if sym.total_callers > sym.callers.len() {
+        obj["more_callers"] = json!(true);
+        obj["total_callers"] = json!(sym.total_callers);
+    }
+    if sym.total_callees > sym.callees.len() {
+        obj["more_callees"] = json!(true);
+        obj["total_callees"] = json!(sym.total_callees);
+    }
+    obj
 }
 
 fn format_file_line(f: &FileSummary) -> String {

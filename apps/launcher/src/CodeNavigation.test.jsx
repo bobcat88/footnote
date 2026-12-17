@@ -228,4 +228,79 @@ describe("Code symbol identity, navigation history, and source opening (#659)", 
       expect(screen.getByRole("status").textContent).toContain("copied crates/alpha/src/store.rs:14");
     });
   });
+
+  it("shows total edge counts when callers or callees are truncated", async () => {
+    const user = userEvent.setup();
+    const truncatedExec = async (...args) => {
+      if (args[0] === "code" && args[1] === "truncated_fn") {
+        return {
+          root: "D:/work/atlas-api",
+          origin: "compiler",
+          stale: [],
+          symbols: [
+            {
+              name: "truncated_fn",
+              kind: "function",
+              path: "crates/alpha/src/lib.rs",
+              lines: [10, 40],
+              signature: "pub fn truncated_fn()",
+              callers: [{ name: "c1", kind: "function", path: "crates/beta/src/a.rs", lines: [12] }],
+              callees: [{ name: "d1", kind: "function", path: "crates/beta/src/b.rs", lines: [30] }],
+              more_callers: true,
+              total_callers: 14,
+              more_callees: true,
+              total_callees: 9,
+            },
+          ],
+        };
+      }
+      if (args[0] === "code-map") {
+        return { root: "D:/work/atlas-api", blocks: [], links: [], outside: [], bridges: [] };
+      }
+      return {};
+    };
+
+    const { rerender } = render(<Code projects={PROJECTS} view="symbol" go={() => {}} exec={truncatedExec} />);
+    await user.type(screen.getByLabelText("Symbol name"), "truncated_fn");
+    await user.click(screen.getByRole("button", { name: "Find" }));
+    await waitFor(() => {
+      expect(screen.getByRole("heading", { name: "Called by · 1 of 14" })).toBeTruthy();
+      expect(screen.getByRole("heading", { name: "Calls · 1 of 9 in project" })).toBeTruthy();
+    });
+
+    const untruncatedExec = async (...args) => {
+      if (args[0] === "code" && args[1] === "plain_fn") {
+        return {
+          root: "D:/work/atlas-api",
+          origin: "compiler",
+          stale: [],
+          symbols: [
+            {
+              name: "plain_fn",
+              kind: "function",
+              path: "crates/alpha/src/lib.rs",
+              lines: [1, 8],
+              signature: "pub fn plain_fn()",
+              callers: [{ name: "c1", kind: "function", path: "crates/beta/src/a.rs", lines: [12] }],
+              callees: [{ name: "d1", kind: "function", path: "crates/beta/src/b.rs", lines: [30] }],
+            },
+          ],
+        };
+      }
+      if (args[0] === "code-map") {
+        return { root: "D:/work/atlas-api", blocks: [], links: [], outside: [], bridges: [] };
+      }
+      return {};
+    };
+
+    rerender(<Code projects={PROJECTS} view="symbol" go={() => {}} exec={untruncatedExec} />);
+    const input = screen.getByLabelText("Symbol name");
+    await user.clear(input);
+    await user.type(input, "plain_fn");
+    await user.click(screen.getByRole("button", { name: "Find" }));
+    await waitFor(() => {
+      expect(screen.getByRole("heading", { name: "Called by · 1" })).toBeTruthy();
+      expect(screen.getByRole("heading", { name: "Calls · 1 in project" })).toBeTruthy();
+    });
+  });
 });

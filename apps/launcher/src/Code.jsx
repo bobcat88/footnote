@@ -620,7 +620,11 @@ function Symbol({
               <p className="warn">Changed since indexing: {data.stale.join(", ")}. Run <code>footnote code-index</code>.</p>
             )}
             <Places
-              label={`Called by · ${s.callers.length}`}
+              label={
+                s.more_callers && s.total_callers > s.callers.length
+                  ? `Called by · ${s.callers.length} of ${s.total_callers}`
+                  : `Called by · ${s.callers.length}`
+              }
               items={s.callers}
               onSelect={(c) =>
                 onSelectTarget?.({
@@ -633,7 +637,11 @@ function Symbol({
               }
             />
             <Places
-              label={`Calls · ${s.callees.length} in project`}
+              label={
+                s.more_callees && s.total_callees > s.callees.length
+                  ? `Calls · ${s.callees.length} of ${s.total_callees} in project`
+                  : `Calls · ${s.callees.length} in project`
+              }
               items={s.callees}
               onSelect={(c) =>
                 onSelectTarget?.({

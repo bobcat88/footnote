@@ -1725,6 +1725,51 @@ pub(super) fn joined_code(
 }
 
 #[cfg(feature = "code")]
+fn preserve_popped_edge_counts(
+    val: &mut Value,
+    popped_totals: std::collections::BTreeMap<(usize, &'static str), usize>,
+    budget: usize,
+) {
+    let serialized_len = |v: &Value| serde_json::to_string(v).map(|s| s.len()).unwrap_or(0);
+    for ((idx, edge_key), pre_total) in popped_totals {
+        let (more_key, total_key) = if edge_key == "callers" {
+            ("more_callers", "total_callers")
+        } else {
+            ("more_callees", "total_callees")
+        };
+        let Some(sym_count) = val["symbols"].as_array().map(Vec::len) else {
+            break;
+        };
+        if idx >= sym_count {
+            continue;
+        }
+        let shown = val["symbols"][idx]
+            .get(edge_key)
+            .and_then(Value::as_array)
+            .map_or(0, Vec::len);
+        if pre_total <= shown {
+            continue;
+        }
+        val["symbols"][idx][more_key] = json!(true);
+        val["symbols"][idx][total_key] = json!(pre_total);
+        while serialized_len(val) > budget {
+            let popped_more = val["symbols"][idx]
+                .get_mut(edge_key)
+                .and_then(Value::as_array_mut)
+                .and_then(Vec::pop)
+                .is_some();
+            if !popped_more {
+                if let Some(obj) = val["symbols"][idx].as_object_mut() {
+                    obj.remove(more_key);
+                    obj.remove(total_key);
+                }
+                break;
+            }
+        }
+    }
+}
+
+#[cfg(feature = "code")]
 fn trim_read_value_to_budget(val: &mut Value, budget: usize) -> bool {
     let serialized_len = |v: &Value| serde_json::to_string(v).map(|s| s.len()).unwrap_or(0);
     if serialized_len(val) <= budget {
@@ -1846,17 +1891,33 @@ fn trim_read_value_to_budget(val: &mut Value, budget: usize) -> bool {
             }
         }
 
+        let mut popped_totals: std::collections::BTreeMap<(usize, &'static str), usize> =
+            std::collections::BTreeMap::new();
         while serialized_len(val) > budget {
             let sym_count = val["symbols"].as_array().map_or(0, Vec::len);
             let mut popped_edge = false;
             for idx in (0..sym_count).rev() {
                 for edge_key in ["guessed_callers", "callees", "callers"] {
-                    let popped = val["symbols"][idx]
-                        .get_mut(edge_key)
-                        .and_then(Value::as_array_mut)
-                        .and_then(Vec::pop)
-                        .is_some();
-                    if popped {
+                    let sym = &mut val["symbols"][idx];
+                    let total_key = match edge_key {
+                        "callers" => Some("total_callers"),
+                        "callees" => Some("total_callees"),
+                        _ => None,
+                    };
+                    let existing_total = total_key
+                        .and_then(|tk| sym.get(tk))
+                        .and_then(Value::as_u64)
+                        .and_then(|n| usize::try_from(n).ok());
+                    let Some(arr) = sym.get_mut(edge_key).and_then(Value::as_array_mut) else {
+                        continue;
+                    };
+                    let pre_len = arr.len();
+                    if arr.pop().is_some() {
+                        if total_key.is_some() {
+                            popped_totals
+                                .entry((idx, edge_key))
+                                .or_insert_with(|| existing_total.unwrap_or(pre_len));
+                        }
                         val["truncated"] = json!(true);
                         trimmed = true;
                         popped_edge = true;
@@ -1871,6 +1932,7 @@ fn trim_read_value_to_budget(val: &mut Value, budget: usize) -> bool {
                 break;
             }
         }
+        preserve_popped_edge_counts(val, popped_totals, budget);
     }
 
     let mut dropped = usize::try_from(val.get("omitted").and_then(Value::as_u64).unwrap_or(0))
@@ -2557,6 +2619,65 @@ other
         assert!(trim_read_value_to_budget(&mut impact_val, 260));
         assert!(serde_json::to_string(&impact_val).unwrap().len() <= 260);
         assert!(impact_val["omitted"].as_u64().unwrap() > 3);
+    }
+
+    #[cfg(feature = "code")]
+    #[test]
+    fn trim_read_value_to_budget_preserves_popped_edge_truncation_counts_under_budget() {
+        let callers: Vec<Value> = (0..8)
+            .map(|i| json!({"name": format!("caller_{i}"), "path": format!("src/c{i}.rs"), "lines": [10 + i]}))
+            .collect();
+        let callees: Vec<Value> = (0..5)
+            .map(|i| json!({"name": format!("callee_{i}"), "path": format!("src/d{i}.rs"), "lines": [20 + i]}))
+            .collect();
+        let mut val = json!({
+            "root": "repo",
+            "symbols": [{
+                "name": "hub",
+                "path": "src/hub.rs",
+                "lines": [1, 30],
+                "callers": callers,
+                "callees": callees,
+            }],
+            "stale": []
+        });
+        let full_len = serde_json::to_string(&val).unwrap().len();
+        let tight = full_len.saturating_sub(140);
+        assert!(trim_read_value_to_budget(&mut val, tight));
+        let after_len = serde_json::to_string(&val).unwrap().len();
+        assert!(after_len <= tight, "after_len={after_len} tight={tight}");
+        let sym = &val["symbols"][0];
+        assert!(sym["callees"].as_array().unwrap().len() < 5, "{sym}");
+        assert_eq!(sym["more_callees"], true, "{sym}");
+        assert_eq!(sym["total_callees"], 5, "{sym}");
+
+        // Tighter still pops callers too while preserving existing upstream total_callers when set.
+        let callers2: Vec<Value> = (0..6)
+            .map(|i| json!({"name": format!("caller_{i}"), "path": format!("src/c{i}.rs"), "lines": [10 + i]}))
+            .collect();
+        let mut pre_truncated = json!({
+            "root": "repo",
+            "symbols": [{
+                "name": "hub",
+                "path": "src/hub.rs",
+                "lines": [1, 30],
+                "callers": callers2,
+                "callees": [],
+                "more_callers": true,
+                "total_callers": 14,
+            }],
+            "stale": []
+        });
+        assert!(trim_read_value_to_budget(&mut pre_truncated, 300));
+        assert!(serde_json::to_string(&pre_truncated).unwrap().len() <= 300);
+        assert_eq!(
+            pre_truncated["symbols"][0]["more_callers"], true,
+            "{pre_truncated}"
+        );
+        assert_eq!(
+            pre_truncated["symbols"][0]["total_callers"], 14,
+            "{pre_truncated}"
+        );
     }
 
     #[cfg(feature = "code")]
