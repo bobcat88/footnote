@@ -216,17 +216,18 @@ pub(crate) fn lookup_conn(
             }));
             continue;
         }
-        let (callers, callees) = lookup_shape::symbol_edges(c, def.id, limit)?;
+        let edges = lookup_shape::symbol_edges(c, &def, limit)?;
         paths.push(def.path.clone());
         paths.extend(
-            callers
+            edges
+                .callers
                 .iter()
                 .filter_map(|v| v["path"].as_str().map(str::to_string)),
         );
         found.push(if mode == LookupMode::Targeted {
-            lookup_shape::targeted_hit(&def, &callers, &callees)
+            lookup_shape::targeted_hit(&def, &edges)
         } else {
-            lookup_shape::full_hit(c, &def, callers, callees, limit)?
+            lookup_shape::full_hit(c, &def, edges, limit)?
         });
     }
     let mut stale = Vec::new();

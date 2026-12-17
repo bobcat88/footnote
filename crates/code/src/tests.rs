@@ -2317,3 +2317,93 @@ fn precise_at_isolates_clean_rust_crate_artifacts() {
     assert!(!repo.join("target").exists());
     assert!(!repo.join("Cargo.lock").exists());
 }
+
+#[test]
+fn lookup_reports_truncation_hints_and_prioritizes_cross_file_callers() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join("truncation.db");
+    let c = Connection::open(&db).unwrap();
+    c.execute_batch(SCHEMA).unwrap();
+    c.execute_batch(
+        "INSERT INTO meta(key, value) VALUES ('root', 'repo'), ('origin', 'compiler');
+         INSERT INTO files(id, path, sha256) VALUES
+            (1, 'src/a_def.rs', 'h1'),
+            (2, 'src/m_cross.rs', 'h2'),
+            (3, 'src/z_cross.rs', 'h3');
+         INSERT INTO symbols(id, scip, name, kind, signature, file_id, line, end_line) VALUES
+            (1, 'rust-analyzer cargo demo 0.1.0 a/target().', 'target', 'function', 'fn target()', 1, 1, 4),
+            (2, 'rust-analyzer cargo demo 0.1.0 a/local_one().', 'local_one', 'function', 'fn local_one()', 1, 10, 14),
+            (3, 'rust-analyzer cargo demo 0.1.0 a/local_two().', 'local_two', 'function', 'fn local_two()', 1, 20, 24),
+            (4, 'rust-analyzer cargo demo 0.1.0 m/ext_one().', 'ext_one', 'function', 'fn ext_one()', 2, 5, 9),
+            (5, 'rust-analyzer cargo demo 0.1.0 z/ext_two().', 'ext_two', 'function', 'fn ext_two()', 3, 5, 9),
+            (6, 'rust-analyzer cargo demo 0.1.0 a/dep_one().', 'dep_one', 'function', 'fn dep_one()', 1, 30, 32),
+            (7, 'rust-analyzer cargo demo 0.1.0 a/dep_two().', 'dep_two', 'function', 'fn dep_two()', 1, 40, 42),
+            (8, 'rust-analyzer cargo demo 0.1.0 a/dep_three().', 'dep_three', 'function', 'fn dep_three()', 1, 50, 52);
+         INSERT INTO refs(symbol_id, file_id, line, caller_id, origin) VALUES
+            (1, 1, 11, 2, 'compiler'),
+            (1, 1, 21, 3, 'compiler'),
+            (1, 2, 6, 4, 'compiler'),
+            (1, 3, 6, 5, 'compiler'),
+            (6, 1, 2, 1, 'compiler'),
+            (7, 1, 2, 1, 'compiler'),
+            (8, 1, 3, 1, 'compiler');",
+    )
+    .unwrap();
+    drop(c);
+
+    // Full lookup with generous limit omits truncation keys and orders cross-file callers first.
+    let untruncated = lookup_symbols(&db, "target", 10, LookupMode::Full).unwrap();
+    let sym_full = &untruncated["symbols"][0];
+    assert!(sym_full.get("more_callers").is_none(), "{untruncated}");
+    assert!(sym_full.get("total_callers").is_none(), "{untruncated}");
+    assert!(sym_full.get("more_callees").is_none(), "{untruncated}");
+    assert!(sym_full.get("total_callees").is_none(), "{untruncated}");
+    let full_paths: Vec<&str> = sym_full["callers"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|e| e["path"].as_str())
+        .collect();
+    assert_eq!(
+        full_paths,
+        vec![
+            "src/m_cross.rs",
+            "src/z_cross.rs",
+            "src/a_def.rs",
+            "src/a_def.rs"
+        ],
+        "{untruncated}"
+    );
+
+    // Truncated full lookup emits more_* + exact total_* counts and prioritizes cross-file callers.
+    let truncated = lookup_symbols(&db, "target", 2, LookupMode::Full).unwrap();
+    let sym_trunc = &truncated["symbols"][0];
+    assert_eq!(sym_trunc["more_callers"], true, "{truncated}");
+    assert_eq!(sym_trunc["total_callers"], 4, "{truncated}");
+    assert_eq!(sym_trunc["more_callees"], true, "{truncated}");
+    assert_eq!(sym_trunc["total_callees"], 3, "{truncated}");
+    let trunc_paths: Vec<&str> = sym_trunc["callers"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|e| e["path"].as_str())
+        .collect();
+    assert_eq!(
+        trunc_paths,
+        vec!["src/m_cross.rs", "src/z_cross.rs"],
+        "{truncated}"
+    );
+
+    // Targeted lookup preserves more_* and total_* even when limit <= 2.
+    let targeted = lookup_symbols(&db, "target", 2, LookupMode::Targeted).unwrap();
+    let sym_tgt = &targeted["symbols"][0];
+    assert_eq!(
+        sym_tgt["callers"].as_array().unwrap().len(),
+        2,
+        "{targeted}"
+    );
+    assert_eq!(sym_tgt["more_callers"], true, "{targeted}");
+    assert_eq!(sym_tgt["total_callers"], 4, "{targeted}");
+    assert_eq!(sym_tgt["more_callees"], true, "{targeted}");
+    assert_eq!(sym_tgt["total_callees"], 3, "{targeted}");
+}

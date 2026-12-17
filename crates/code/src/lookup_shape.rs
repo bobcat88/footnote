@@ -43,85 +43,160 @@ pub(crate) fn ref_count(c: &Connection, id: i64) -> Result<i64> {
     Ok(q.query_row([id], |r| r.get(0))?)
 }
 
-/// Callers and callees of symbol `id`, at most `limit` of each.
-pub(crate) fn symbol_edges(
-    c: &Connection,
-    id: i64,
-    limit: usize,
-) -> Result<(Vec<Value>, Vec<Value>)> {
+/// Bounded callers and callees for one definition alongside their exact untruncated totals.
+pub(crate) struct SymbolEdges {
+    pub callers: Vec<Value>,
+    pub callees: Vec<Value>,
+    pub total_callers: usize,
+    pub total_callees: usize,
+}
+
+/// Callers and callees of `def`, at most `limit` of each, ordering cross-file callers before same-file callers.
+pub(crate) fn symbol_edges(c: &Connection, def: &Def, limit: usize) -> Result<SymbolEdges> {
+    let probe_limit = i64::try_from(limit.saturating_add(1)).unwrap_or(i64::MAX);
     // Callers: items whose body holds a reference to this one; the lines are the call sites, in the order the links were
     // written (`rowid`: what a scan of the table gave, and what a covering `refs_symbol` would otherwise reorder by line).
-    let callers = edges(
+    // Cross-file callers sort ahead of same-file callers (`f.path = ?3` is 0 vs 1) so heavy files do not crowd out external impact.
+    let mut callers = edges(
         c,
         "SELECT s.name, s.kind, f.path, group_concat(r.line ORDER BY r.rowid) FROM refs r JOIN symbols s ON s.id = r.caller_id
          JOIN files f ON f.id = r.file_id WHERE r.symbol_id = ?1 AND r.caller_id != ?1
-         GROUP BY r.caller_id, r.file_id ORDER BY f.path LIMIT ?2",
-        id,
-        limit,
+         GROUP BY r.caller_id, r.file_id ORDER BY (f.path = ?3), f.path LIMIT ?2",
+        params![def.id, probe_limit, def.path.as_str()],
     )?;
+    let total_callers = if callers.len() > limit {
+        callers.truncate(limit);
+        count_edges(
+            c,
+            "SELECT count(*) FROM (SELECT 1 FROM refs r JOIN symbols s ON s.id = r.caller_id
+             JOIN files f ON f.id = r.file_id WHERE r.symbol_id = ?1 AND r.caller_id != ?1
+             GROUP BY r.caller_id, r.file_id)",
+            def.id,
+        )?
+    } else {
+        callers.len()
+    };
+
     // Callees: what its body references, defined in this project; the lines are where it refers to them.
-    let callees = edges(
+    let mut callees = edges(
         c,
         "SELECT s.name, s.kind, f.path, group_concat(r.line) FROM refs r JOIN symbols s ON s.id = r.symbol_id
          JOIN files f ON f.id = s.file_id WHERE r.caller_id = ?1 AND r.symbol_id != ?1 AND s.kind != 'module'
          GROUP BY r.symbol_id ORDER BY s.name LIMIT ?2",
-        id,
-        limit,
+        params![def.id, probe_limit],
     )?;
-    Ok((callers, callees))
+    let total_callees = if callees.len() > limit {
+        callees.truncate(limit);
+        count_edges(
+            c,
+            "SELECT count(*) FROM (SELECT 1 FROM refs r JOIN symbols s ON s.id = r.symbol_id
+             JOIN files f ON f.id = s.file_id WHERE r.caller_id = ?1 AND r.symbol_id != ?1 AND s.kind != 'module'
+             GROUP BY r.symbol_id)",
+            def.id,
+        )?
+    } else {
+        callees.len()
+    };
+
+    Ok(SymbolEdges {
+        callers,
+        callees,
+        total_callers,
+        total_callees,
+    })
 }
 
 /// Edge rows `(name, kind, path, "1,2,3")` as JSON objects with a `lines` array.
-fn edges(c: &Connection, sql: &str, id: i64, limit: usize) -> Result<Vec<Value>> {
+fn edges(c: &Connection, sql: &str, args: impl rusqlite::Params) -> Result<Vec<Value>> {
     let mut q = c.prepare_cached(sql)?;
-    let rows = q.query_map(params![id, limit as i64], |r| {
+    let rows = q.query_map(args, |r| {
         Ok(json!({"name": r.get::<_, String>(0)?, "kind": r.get::<_, String>(1)?, "path": r.get::<_, String>(2)?,
             "lines": r.get::<_, String>(3)?.split(',').filter_map(|l| l.parse::<i64>().ok()).collect::<Vec<_>>()}))
     })?;
     Ok(rows.collect::<rusqlite::Result<_>>()?)
 }
 
-/// The targeted hit: qualified name and at most two edges each way, other-file edges first, with `more_*` flags when
-/// some were left out.
-pub(crate) fn targeted_hit(def: &Def, callers: &[Value], callees: &[Value]) -> Value {
+/// Exact count of distinct grouped edge rows when `symbol_edges` truncated past `limit`.
+fn count_edges(c: &Connection, sql: &str, id: i64) -> Result<usize> {
+    let mut q = c.prepare_cached(sql)?;
+    let count: i64 = q.query_row([id], |r| r.get(0))?;
+    Ok(usize::try_from(count).unwrap_or(0))
+}
+
+fn set_truncation(hit: &mut Value, more_key: &str, total_key: &str, shown: usize, total: usize) {
+    if total > shown {
+        hit[more_key] = true.into();
+        hit[total_key] = json!(total);
+    }
+}
+
+/// The targeted hit: qualified name and at most two edges each way, other-file edges first, with `more_*` and `total_*`
+/// fields when truncated.
+pub(crate) fn targeted_hit(def: &Def, edges: &SymbolEdges) -> Value {
     let qualified = def.scip.splitn(5, ' ').nth(4).unwrap_or(&def.scip);
-    let preview_edges = |edges: &[Value], line_key: &str| {
-        edges
-            .iter()
+    let preview_edges = |list: &[Value], line_key: &str| {
+        list.iter()
             .filter(|edge| edge["path"] != def.path)
-            .chain(edges.iter().filter(|edge| edge["path"] == def.path))
+            .chain(list.iter().filter(|edge| edge["path"] == def.path))
             .take(2)
             .map(|edge| json!({"name": edge["name"], "path": edge["path"], (line_key): edge["lines"][0]}))
             .collect::<Vec<_>>()
     };
+    let callers_preview = preview_edges(&edges.callers, "line");
+    let callees_preview = preview_edges(&edges.callees, "call_site_line");
+    let shown_callers = callers_preview.len();
+    let shown_callees = callees_preview.len();
     let mut hit = json!({
         "name": def.name, "qualified": qualified, "signature": def.signature,
         "path": def.path, "lines": [def.line, def.end],
-        "callers": preview_edges(callers, "line"),
-        "callees": preview_edges(callees, "call_site_line"),
+        "callers": callers_preview,
+        "callees": callees_preview,
     });
-    if callers.len() > 2 {
-        hit["more_callers"] = true.into();
-    }
-    if callees.len() > 2 {
-        hit["more_callees"] = true.into();
-    }
+    set_truncation(
+        &mut hit,
+        "more_callers",
+        "total_callers",
+        shown_callers,
+        edges.total_callers,
+    );
+    set_truncation(
+        &mut hit,
+        "more_callees",
+        "total_callees",
+        shown_callees,
+        edges.total_callees,
+    );
     hit
 }
 
-/// The full hit: kind, reference count, every edge, and guessed callers when the graph has any.
+/// The full hit: kind, reference count, every edge, truncation hints when capped, and guessed callers when present.
 pub(crate) fn full_hit(
     c: &Connection,
     def: &Def,
-    callers: Vec<Value>,
-    callees: Vec<Value>,
+    edges: SymbolEdges,
     limit: usize,
 ) -> Result<Value> {
     let references = ref_count(c, def.id)?;
     // Lower-tier guesses (graphs built with FOOTNOTE_CODE_GUESSES=1 only): listed apart, each with its rule.
     let guessed = crate::edges_rule(c, def.id, limit);
+    let shown_callers = edges.callers.len();
+    let shown_callees = edges.callees.len();
     let mut hit = json!({"name": def.name, "kind": def.kind, "signature": def.signature, "path": def.path,
-        "lines": [def.line, def.end], "references": references, "callers": callers, "callees": callees});
+        "lines": [def.line, def.end], "references": references, "callers": edges.callers, "callees": edges.callees});
+    set_truncation(
+        &mut hit,
+        "more_callers",
+        "total_callers",
+        shown_callers,
+        edges.total_callers,
+    );
+    set_truncation(
+        &mut hit,
+        "more_callees",
+        "total_callees",
+        shown_callees,
+        edges.total_callees,
+    );
     if !guessed.is_empty() {
         hit["guessed_callers"] = json!(guessed);
     }
