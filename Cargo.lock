@@ -1049,6 +1049,7 @@ version = "0.28.0"
 dependencies = [
  "anyhow",
  "calamine",
+ "cfb",
  "dom_query",
  "encoding_rs",
  "flate2",
