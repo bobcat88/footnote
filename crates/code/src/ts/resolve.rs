@@ -238,6 +238,16 @@ pub(super) struct RustResolver<'a> {
     methods: FxHashMap<(usize, &'a str), Vec<usize>>,
     /// The traits a type implements and the supertraits of a trait, as type definitions: where a default method is found.
     traits: FxHashMap<usize, Vec<usize>>,
+    /// `(crate_dir, alias) -> target_crate_name` from `pub extern crate target as alias;`.
+    extern_crates: FxHashMap<(&'a str, String), String>,
+    /// `(file, alias) -> (orig_name, module)` from `use module::orig_name as alias;`.
+    use_aliases: FxHashMap<(usize, String), (String, String)>,
+    /// `(file, inline_mod_name) -> item names` from `mod name { ... }`.
+    inline_mods: FxHashMap<(usize, String), FxHashSet<String>>,
+    /// Enum tuple variants keyed by variant name (kept out of `Tables::by_name`).
+    variants_by_name: FxHashMap<&'a str, Vec<usize>>,
+    /// `"Enum::Variant" -> (file, field_ty)` for 1-field tuple variants.
+    variant_field_types: FxHashMap<String, Vec<(usize, String)>>,
 }
 
 impl<'a> RustResolver<'a> {
@@ -246,9 +256,49 @@ impl<'a> RustResolver<'a> {
             t,
             methods: FxHashMap::default(),
             traits: FxHashMap::default(),
+            extern_crates: FxHashMap::default(),
+            use_aliases: FxHashMap::default(),
+            inline_mods: FxHashMap::default(),
+            variants_by_name: FxHashMap::default(),
+            variant_field_types: FxHashMap::default(),
         };
+        for (i, d) in t.defs.iter().enumerate() {
+            if t.files[d.file].1 == Lang::Rust && d.variant {
+                r.variants_by_name
+                    .entry(d.name.as_str())
+                    .or_default()
+                    .push(i);
+            }
+        }
+        let mut real_links = Vec::new();
+        for (file, a, b) in links {
+            if let Some(alias) = a.strip_prefix("\0extern\0") {
+                if let Some(dir) = t.rust_dir[*file] {
+                    r.extern_crates.insert((dir, alias.to_string()), b.clone());
+                }
+            } else if let Some(alias) = a.strip_prefix("\0alias\0") {
+                if let Some((mod_path, orig)) = b.rsplit_once("::") {
+                    r.use_aliases.insert(
+                        (*file, alias.to_string()),
+                        (orig.to_string(), mod_path.to_string()),
+                    );
+                }
+            } else if let Some(mod_name) = a.strip_prefix("\0mod\0") {
+                r.inline_mods
+                    .entry((*file, mod_name.to_string()))
+                    .or_default()
+                    .insert(b.clone());
+            } else if let Some(vkey) = a.strip_prefix("\0vty\0") {
+                r.variant_field_types
+                    .entry(vkey.to_string())
+                    .or_default()
+                    .push((*file, b.clone()));
+            } else {
+                real_links.push((*file, a.clone(), b.clone()));
+            }
+        }
         r.methods = r.method_table();
-        r.traits = r.trait_table(links);
+        r.traits = r.trait_table(&real_links);
         r
     }
 
@@ -286,10 +336,28 @@ impl<'a> RustResolver<'a> {
     }
 
     /// The module a `src/` file is: `src/a/mod.rs` and `src/a.rs` are `a`, `lib.rs` and `main.rs` the crate root.
+    /// Also handles non-`src/` crate roots like `crates/core/main.rs` (`crates/core/flags/lowargs.rs` -> `flags::lowargs`).
     fn module_of(&self, f: usize) -> Option<SmallVec<[&'a str; 6]>> {
         let t = self.t;
-        let rel = t.files[f].0.strip_prefix(t.rust_dir[f]?)?;
-        let rel = rel.strip_prefix("src/")?.strip_suffix(".rs")?;
+        let dir = t.rust_dir[f]?;
+        let rel = t.files[f].0.strip_prefix(dir)?;
+        let rel = if let Some(s) = rel.strip_prefix("src/") {
+            s
+        } else if let Some((sub, rest)) = rel.split_once('/')
+            && (sub == "crates"
+                && rest.split_once('/').is_some_and(|(c, _)| {
+                    let p = format!("{dir}crates/{c}/");
+                    t.files.iter().any(|(fp, _, _)| {
+                        fp == &format!("{p}main.rs") || fp == &format!("{p}lib.rs")
+                    })
+                }))
+        {
+            let (_, after_sub) = rest.split_once('/')?;
+            after_sub
+        } else {
+            rel
+        };
+        let rel = rel.strip_suffix(".rs")?;
         let rel = rel.strip_suffix("/mod").unwrap_or(rel);
         Some(if matches!(rel, "lib" | "main") {
             SmallVec::new()
@@ -307,7 +375,7 @@ impl<'a> RustResolver<'a> {
         let t = self.t;
         let mut segs = module.split("::");
         let head = segs.next()?;
-        let (dir, mut at) = match head {
+        let (mut dir, mut at) = match head {
             "crate" => (t.rust_dir[file]?, SmallVec::new()),
             "self" => (t.rust_dir[file]?, self.module_of(file)?),
             "super" => {
@@ -317,7 +385,18 @@ impl<'a> RustResolver<'a> {
             }
             h => (t.crates.get(h)?.as_str(), SmallVec::new()),
         };
+        let mut first_after_crate = !matches!(head, "crate" | "self" | "super");
         for s in segs {
+            if first_after_crate
+                && let Some(target_crate) = self.extern_crates.get(&(dir, s.to_string()))
+                && let Some(target_dir) = t.crates.get(target_crate.as_str())
+            {
+                dir = target_dir.as_str();
+                at.clear();
+                first_after_crate = false;
+                continue;
+            }
+            first_after_crate = false;
             if s == "super" {
                 at.pop();
             } else {
@@ -356,7 +435,37 @@ impl<'a> RustResolver<'a> {
     /// word (`io::Error::new` is `Error`), so path calls pass `local_ok = false` and keep the project-wide rule.
     pub(super) fn rtype(&self, ty: &str, file: usize, local_ok: bool) -> Option<usize> {
         let t = self.t;
+        let head_part = ty
+            .trim()
+            .trim_start_matches('&')
+            .trim_start()
+            .split('<')
+            .next()
+            .unwrap_or("");
+        if let Some((mod_path, type_name)) = head_part.rsplit_once("::") {
+            let mod_path = mod_path
+                .trim_start_matches("mut ")
+                .trim_start_matches("dyn ")
+                .trim_start_matches("impl ")
+                .trim();
+            let type_name = type_name.trim();
+            let first_seg = mod_path.split("::").next().unwrap_or("");
+            if matches!(first_seg, "crate" | "self" | "super") || t.crates.contains_key(first_seg) {
+                return self.import_type(type_name, file, mod_path);
+            }
+            if let Some(imp_mod) = t.imports[file].get(first_seg) {
+                let rest = mod_path.strip_prefix(first_seg).unwrap_or("");
+                let full_mod = format!("{imp_mod}::{first_seg}{rest}");
+                return self.import_type(type_name, file, &full_mod);
+            }
+            return None;
+        }
         let name = t.type_name(ty, file)?;
+        if let Some((orig, module)) = self.use_aliases.get(&(file, name.clone())) {
+            return (!t.conflicting[file].contains(&name))
+                .then(|| self.import_type(orig, file, module))
+                .flatten();
+        }
         if let Some(m) = t.imports[file].get(&name) {
             return (!t.conflicting[file].contains(&name))
                 .then(|| self.import_type(&name, file, m))
@@ -411,15 +520,121 @@ impl<'a> RustResolver<'a> {
         .flatten()
     }
 
-    /// `Type::f()` on a call's qualifier, which is only the path's last word.
+    /// `Type::f()` on a call's qualifier. Pass `local_ok = true` when the qualifier has no `::` prefix (e.g. `Parser::new()`).
     pub(super) fn path_method(
         &self,
         q: &str,
         name: &str,
         file: usize,
         args: Option<usize>,
+        local_ok: bool,
     ) -> Option<usize> {
-        self.method(self.rtype(q, file, false)?, name, args)
+        self.method(self.rtype(q, file, local_ok)?, name, args)
+    }
+
+    /// Function or type inside an inline `mod mod_name { ... }` in `file`.
+    pub(super) fn inline_mod_def(&self, file: usize, mod_name: &str, name: &str) -> Option<usize> {
+        if !self
+            .inline_mods
+            .get(&(file, mod_name.to_string()))?
+            .contains(name)
+        {
+            return None;
+        }
+        let found: SmallIdx = self
+            .t
+            .by_name
+            .get(name)?
+            .iter()
+            .copied()
+            .filter(|&d| self.t.defs[d].file == file)
+            .collect();
+        match found[..] {
+            [one] => Some(one),
+            _ => None,
+        }
+    }
+
+    /// Function or type inside `super::name` (parent module of `file` in the same crate).
+    pub(super) fn super_mod_def(&self, file: usize, name: &str) -> Option<usize> {
+        let dir = self.t.rust_dir[file]?;
+        let mut target_mod = self.module_of(file)?;
+        target_mod.pop()?;
+        let found: SmallIdx = self
+            .t
+            .by_name
+            .get(name)?
+            .iter()
+            .copied()
+            .filter(|&d| {
+                self.t.rust_dir[self.t.defs[d].file] == Some(dir)
+                    && self.t.defs[d].owner.is_none()
+                    && self
+                        .module_of(self.t.defs[d].file)
+                        .is_some_and(|m| m == target_mod)
+            })
+            .collect();
+        match found[..] {
+            [one] => Some(one),
+            _ => None,
+        }
+    }
+
+    /// Field type of a 1-field tuple enum variant (`"ContextMode::Limited"` -> `(&ContextLimited, file)`).
+    pub(super) fn variant_field_type(&self, key: &str, file: usize) -> Option<(String, usize)> {
+        let cands = self.variant_field_types.get(key)?;
+        if let [one] = &cands[..] {
+            return Some((one.1.clone(), one.0));
+        }
+        let (enum_name, _) = key.split_once("::")?;
+        let enum_def = self.rtype(enum_name, file, true)?;
+        let enum_file = self.t.defs[enum_def].file;
+        cands
+            .iter()
+            .find(|(f, _)| *f == enum_file)
+            .map(|(f, ty)| (ty.clone(), *f))
+    }
+
+    /// Unqualified enum tuple variant in a `tuple_struct_pattern` (`InvalidInt(ref err)`).
+    pub(super) fn bare_variant(&self, name: &str, file: usize) -> Option<usize> {
+        let cands = self.variants_by_name.get(name)?;
+        let same: SmallIdx = cands
+            .iter()
+            .copied()
+            .filter(|&d| self.t.defs[d].file == file)
+            .collect();
+        if let [one] = same[..] {
+            return Some(one);
+        }
+        if let Some(mod_path) = self.t.imports[file].get(name)
+            && let Some((crate_or_mod, enum_name)) = mod_path.rsplit_once("::")
+            && let Some(enum_id) = self
+                .rtype(enum_name, file, true)
+                .or_else(|| self.import_type(enum_name, file, crate_or_mod))
+            && let Some(enum_def) = self.t.defs.get(enum_id)
+        {
+            let matched: SmallIdx = cands
+                .iter()
+                .copied()
+                .filter(|&d| self.t.defs[d].owner.as_deref() == Some(enum_def.name.as_str()))
+                .collect();
+            if let [one] = matched[..] {
+                return Some(one);
+            }
+        }
+        if matches!(name, "Some" | "Ok" | "Err") {
+            return None;
+        }
+        let dir = self.t.rust_dir[file]?;
+        let in_crate: SmallIdx = cands
+            .iter()
+            .copied()
+            .filter(|&d| self.t.rust_dir[self.t.defs[d].file] == Some(dir))
+            .collect();
+        match in_crate[..] {
+            [one] => Some(one),
+            _ => None,
+        }
     }
 }
 
@@ -1201,6 +1416,15 @@ impl<'a> Resolver<'a> {
 
     /// The type a receiver (`b` followed through `steps`) has in `file`, with the file its name is read in.
     pub(super) fn type_of(&self, b: &Base, steps: &[Step], file: usize) -> Option<(String, usize)> {
+        let (base_storage, resolved_file) = match b {
+            Base::Static(tag, key) if tag == "__vty__" => {
+                let (ty, vfile) = self.rust.variant_field_type(key, file)?;
+                (Some(Base::Type(ty)), vfile)
+            }
+            _ => (None, file),
+        };
+        let b = base_storage.as_ref().unwrap_or(b);
+        let file = resolved_file;
         let t = self.t;
         let local = |m: &str, f: usize| t.local(m, f);
         let type_name = |ty: &str, f: usize| t.type_name(ty, f);

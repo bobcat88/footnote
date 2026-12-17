@@ -4377,3 +4377,198 @@ fn ts_casts_instanceof_super_fluent_and_callable_fields() {
         "{rules:?}"
     );
 }
+
+// ============================================================================
+// Rust #383 indexer tests (grouped at end of file)
+// ============================================================================
+
+#[test]
+fn rust_383_trait_signatures_and_self_calls_resolve_without_wrong_impl() {
+    let (_, rules) = c_project(&[
+        ("Cargo.toml", "[package]\nname = \"demo\"\n"),
+        (
+            "src/lib.rs",
+            "pub trait Captures {
+    fn get(&self, i: usize) -> Option<usize>;
+    fn as_match(&self) -> usize {
+        self.get(0).unwrap()
+    }
+}
+pub struct NoCaptures;
+impl Captures for NoCaptures {
+    fn get(&self, _i: usize) -> Option<usize> { None }
+}
+pub trait Flag {
+    fn is_switch(&self) -> bool;
+}
+pub fn check(flag: &dyn Flag) -> bool {
+    flag.is_switch()
+}
+",
+        ),
+    ]);
+    assert!(
+        rules
+            .iter()
+            .any(|r| r == "src/lib.rs\t4\tget\tsrc/lib.rs\treceiver_type"),
+        "{rules:?}"
+    );
+    assert!(
+        rules
+            .iter()
+            .any(|r| r == "src/lib.rs\t15\tis_switch\tsrc/lib.rs\treceiver_type"),
+        "{rules:?}"
+    );
+}
+
+#[test]
+fn rust_383_extern_crate_facade_and_use_alias_resolve() {
+    let t = tempfile::tempdir().unwrap();
+    let files = [
+        (
+            "Cargo.toml",
+            "[workspace]\nmembers = [\"crates/grep\", \"crates/searcher\", \"crates/app\"]\n",
+        ),
+        ("crates/grep/Cargo.toml", "[package]\nname = \"grep\"\n"),
+        (
+            "crates/grep/src/lib.rs",
+            "pub extern crate grep_searcher as searcher;\n",
+        ),
+        (
+            "crates/searcher/Cargo.toml",
+            "[package]\nname = \"grep-searcher\"\n",
+        ),
+        ("crates/searcher/src/lib.rs", "pub mod searcher;\n"),
+        (
+            "crates/searcher/src/searcher/mod.rs",
+            "pub enum Encoding { Utf16 }\nimpl Encoding { pub fn new(_s: &str) -> Option<Self> { None } }\n",
+        ),
+        ("crates/app/Cargo.toml", "[package]\nname = \"app\"\n"),
+        (
+            "crates/app/src/low.rs",
+            "pub struct ContextSeparator;\nimpl ContextSeparator { pub fn into_bytes(self) -> Vec<u8> { vec![] } }\n",
+        ),
+        (
+            "crates/app/src/lib.rs",
+            "mod low;\nstruct Encoding;\nfn run() {\n    use crate::low::ContextSeparator as Separator;\n    let _e = grep::searcher::Encoding::new(\"utf-16\").unwrap();\n    let _f = |ctxsep: Separator| ctxsep.into_bytes();\n}\n",
+        ),
+    ];
+    for (p, s) in files {
+        let at = t.path().join(p);
+        std::fs::create_dir_all(at.parent().unwrap()).unwrap();
+        std::fs::write(at, s).unwrap();
+    }
+    let (_, _, mut rules) = parse(t.path(), "demo").unwrap();
+    rules.sort();
+    assert!(
+        rules.iter().any(|r| r
+            == "crates/app/src/lib.rs\t5\tnew\tcrates/searcher/src/searcher/mod.rs\ttype_path"),
+        "{rules:?}"
+    );
+    assert!(
+        rules
+            .iter()
+            .any(|r| r
+                == "crates/app/src/lib.rs\t6\tinto_bytes\tcrates/app/src/low.rs\treceiver_type"),
+        "{rules:?}"
+    );
+}
+
+#[test]
+fn rust_383_inline_mod_tuple_patterns_and_associated_type_abstention() {
+    let (_, rules) = c_project(&[
+        ("Cargo.toml", "[package]\nname = \"demo\"\n"),
+        (
+            "src/lib.rs",
+            "pub enum MyErr {
+    Stderr(Vec<u8>),
+    Ok(u8),
+}
+mod convert {
+    pub fn usize(s: &str) -> usize { s.len() }
+}
+pub struct Foo;
+impl std::str::FromStr for Foo {
+    type Err = MyErr;
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        let _n = convert::usize(s);
+        Err(MyErr::Stderr(vec![]))
+    }
+}
+pub fn inspect(e: MyErr, opt: Option<Foo>) -> usize {
+    match e {
+        MyErr::Stderr(ref b) => b.len(),
+        MyErr::Ok(_) => 0,
+    }
+}
+",
+        ),
+    ]);
+    assert!(
+        rules
+            .iter()
+            .any(|r| r == "src/lib.rs\t12\tusize\tsrc/lib.rs\tmodule_path"),
+        "{rules:?}"
+    );
+    assert!(
+        rules
+            .iter()
+            .any(|r| r == "src/lib.rs\t18\tStderr\tsrc/lib.rs\ttype_path"),
+        "{rules:?}"
+    );
+    assert!(
+        !rules.iter().any(|r| r.contains("\tErr\t")),
+        "associated type Err must not link as a call: {rules:?}"
+    );
+}
+
+#[test]
+fn rust_383_macro_chained_methods_and_control_flow_bindings() {
+    let (_, rules) = c_project(&[
+        ("Cargo.toml", "[package]\nname = \"demo\"\n"),
+        (
+            "src/lib.rs",
+            "pub struct Cmd;
+impl Cmd {
+    pub fn arg(&mut self, _a: &str) -> &mut Self { self }
+    pub fn stdout(&mut self) -> Vec<u8> { vec![] }
+}
+pub fn make_cmd() -> Option<Cmd> { Some(Cmd) }
+pub fn run(items: Vec<Cmd>) {
+    let mut cmd: Cmd = Cmd;
+    assert_eq!(cmd.arg(\"a\").stdout().len(), 0);
+    if let Some(mut c) = make_cmd() {
+        c.stdout();
+    }
+    for mut item in items {
+        item.stdout();
+    }
+}
+",
+        ),
+    ]);
+    assert!(
+        rules
+            .iter()
+            .any(|r| r == "src/lib.rs\t9\targ\tsrc/lib.rs\treceiver_type"),
+        "{rules:?}"
+    );
+    assert!(
+        rules
+            .iter()
+            .any(|r| r == "src/lib.rs\t9\tstdout\tsrc/lib.rs\treceiver_type"),
+        "{rules:?}"
+    );
+    assert!(
+        rules
+            .iter()
+            .any(|r| r == "src/lib.rs\t11\tstdout\tsrc/lib.rs\treturn_type"),
+        "{rules:?}"
+    );
+    assert!(
+        rules
+            .iter()
+            .any(|r| r == "src/lib.rs\t14\tstdout\tsrc/lib.rs\treceiver_type"),
+        "{rules:?}"
+    );
+}
