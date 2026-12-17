@@ -5,6 +5,12 @@ Notable changes to Footnote, newest first. Versions follow semantic versioning, 
 Conventional Commits with git-cliff (`cliff.toml`) and are edited for readers; earlier entries were written by hand. A version's
 section is also its GitHub release notes.
 
+## 0.28.7 - 2026-12-17
+
+### Bug Fixes
+
+- **Schema v5 read-only compatibility**: allows read-only opens (`store::open`, `store::open_probe`, `store::open_encrypted_existing`, and `store::copy_encrypted`) on existing schema v5 databases (`MIN_READ_SCHEMA = 5..=SCHEMA`), preventing `schema migration required; run a write command` errors in `footnote status`, CLI read commands, and Launcher polls immediately after upgrading from `v0.28.5` or earlier while preserving the read-only non-mutation guarantee and reporting the actual `user_version` in `store::stats` (writable opens still migrate `v5 -> v6` atomically).
+
 ## 0.28.6 - 2026-12-17
 
 ### Performance & Maintenance
