@@ -33,7 +33,7 @@ use code::{code_tool, joined_code};
 /// Protocol version used when the client does not request one.
 const PROTOCOL_VERSION: &str = "2024-11-05";
 /// Largest single request line accepted (bytes); larger lines are refused.
-const MAX_LINE: usize = 1_000_000;
+pub(crate) const MAX_LINE: usize = 1_000_000;
 /// Requests being handled right now, so a daemon whose binary was replaced exits between requests, not during one.
 pub static IN_FLIGHT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 /// When the last request finished (Unix seconds), so the daemon can drop its models after `idle_seconds` without use.
@@ -597,18 +597,15 @@ fn ct_eq(a: &[u8], b: &[u8]) -> bool {
     diff == 0
 }
 
-/// Drop the rest of an oversized line, bounded so a stuck writer cannot spin.
+/// Drop the rest of an oversized line using `reader`'s internal buffer, returning an error if
+/// more than 16 MiB pass without a newline so the session closes instead of continuing mid-frame.
 fn discard_line(reader: &mut impl BufRead) -> Result<()> {
-    let mut total = 0usize;
-    loop {
-        let mut sink = Vec::new();
-        let n = (&mut *reader)
-            .take(64 * 1024)
-            .read_until(b'\n', &mut sink)?;
-        total += n;
-        if n == 0 || sink.ends_with(b"\n") || total > 16 * 1024 * 1024 {
-            return Ok(());
-        }
+    const MAX_DISCARD_BYTES: u64 = 16 * 1024 * 1024;
+    match footnote_core::state::discard_until_newline_bounded(reader, MAX_DISCARD_BYTES)? {
+        Some(_) => Ok(()),
+        None => bail!(
+            "oversized request line exceeded {MAX_DISCARD_BYTES} bytes without newline; closing session"
+        ),
     }
 }
 
@@ -1209,10 +1206,37 @@ fn skill_edit(args: &Value, session_meta: &SessionMeta) -> Result<Value> {
     Ok(result)
 }
 
-/// Refuses an argument the listed schema does not name, at the top level and inside array items that have their own
-/// properties (`footnote_remember`'s memories). This replaces `additionalProperties: false` in the listed schemas (#532), so
-/// a misspelt option fails instead of being ignored. Unlisted tools (backward-compatible aliases, the hook's recall) keep
-/// only their own checks.
+/// Allowed top-level argument keys for unlisted/internal MCP RPCs and backward-compatible aliases.
+/// `footnote_route_outcome` enforces its own key allowlist inside `route_outcome_tool` so it can
+/// emit its specific error for rejected estimated-cost fields.
+fn unlisted_known_args(name: &str) -> Option<&'static [&'static str]> {
+    match name {
+        "footnote_find" => Some(&["limit", "query"]),
+        "footnote_memory_recall" => Some(&[
+            "anchors",
+            "infer_tags",
+            "limit",
+            "model",
+            "per_session",
+            "project",
+            "query",
+            "tags",
+        ]),
+        "footnote_skills_suggest" => Some(&["model", "project", "query", "seen"]),
+        "footnote_code_sync_queue" => Some(&["root"]),
+        "footnote_edit_impact" => Some(&["anchor", "dependents_limit", "root", "sites"]),
+        "footnote_get_record" => Some(&["id"]),
+        "footnote_stats" | "footnote_health" => Some(&[]),
+        "footnote_export" => Some(&["format"]),
+        "footnote_propose" => Some(&["payload"]),
+        _ => None,
+    }
+}
+
+/// Refuses an argument the listed schema (or unlisted RPC allowlist) does not name, at the top level
+/// and inside array items that have their own properties (`footnote_remember`'s memories). This
+/// replaces `additionalProperties: false` in the listed schemas (#532), so a misspelt option fails
+/// instead of being ignored.
 fn known_args(name: &str, args: &Value) -> Result<()> {
     let tool = cached_tool_definitions().iter().find(|t| t["name"] == name);
     #[cfg(all(feature = "memory", feature = "library"))]
@@ -1221,6 +1245,21 @@ fn known_args(name: &str, args: &Value) -> Result<()> {
         (skill_edit["name"] == name).then_some(skill_edit)
     });
     let Some(tool) = tool else {
+        if let Some(allowed) = unlisted_known_args(name)
+            && let Some(given) = args.as_object()
+        {
+            for key in given.keys() {
+                if !allowed.contains(&key.as_str()) {
+                    if allowed.is_empty() {
+                        bail!("unknown argument `{key}`; `{name}` takes no arguments");
+                    }
+                    bail!(
+                        "unknown argument `{key}`; `{name}` takes {}",
+                        allowed.join(", ")
+                    );
+                }
+            }
+        }
         return Ok(());
     };
     fn check(schema: &Value, value: &Value, at: &str) -> Result<()> {
@@ -1264,7 +1303,7 @@ fn dispatch(
     }
     // Lightweight read-only context packet helper (#83, #668).
     if name == "footnote_pack" {
-        return pack_tool(db, args, session_project);
+        return pack_tool(db, args, session_meta);
     }
     // Resident daemon fast-path for `footnote find` (#209); each product enforces its own switch inside `find_local`.
     if name == "footnote_find" {
@@ -1497,7 +1536,7 @@ fn get_tool(db: &Path, args: &Value, session_meta: &SessionMeta) -> Result<Value
 
 /// Read-only context packet helper (`footnote_pack`, #83): bounded `1-2 KB` deterministic
 /// packet combining anchored memories, locked decisions, target code graph slice, and files.
-fn pack_tool(db: &Path, args: &Value, session_project: Option<&str>) -> Result<Value> {
+fn pack_tool(db: &Path, args: &Value, session_meta: &SessionMeta) -> Result<Value> {
     let allow_fs = |root: &Path| -> bool {
         #[cfg(feature = "code")]
         {
@@ -1511,7 +1550,13 @@ fn pack_tool(db: &Path, args: &Value, session_project: Option<&str>) -> Result<V
             false
         }
     };
-    let opts = crate::pack::parse_mcp_options(db, args, session_project, allow_fs)?;
+    let opts = crate::pack::parse_mcp_options(
+        db,
+        args,
+        session_meta.project.as_deref(),
+        session_meta.root.as_deref(),
+        allow_fs,
+    )?;
     let out = crate::pack::build(&opts)?;
     if opts.format == crate::pack::OutputFormat::Markdown {
         return Ok(Value::String(
@@ -1524,7 +1569,8 @@ fn pack_tool(db: &Path, args: &Value, session_project: Option<&str>) -> Result<V
 /// Resident daemon search handler for `footnote find` (#209): keeps warm models and caches loaded across queries.
 fn find_tool(args: &Value) -> Result<Value> {
     let query = match args.get("query") {
-        Some(Value::String(s)) => s.as_str(),
+        Some(Value::String(s)) if s.len() <= MAX_QUERY => s.as_str(),
+        Some(Value::String(_)) => bail!("`query` must be at most {MAX_QUERY} bytes"),
         Some(_) => bail!("`query` must be a string"),
         None => bail!("`query` is required"),
     };
@@ -1627,9 +1673,14 @@ fn known_project(state: &std::path::Path, root: &std::path::Path) -> bool {
 
 #[cfg(feature = "code")]
 fn verified_rpc_root(args: &Value) -> Result<(std::path::PathBuf, std::path::PathBuf)> {
-    let raw = args["root"].as_str().context("`root` must be a string")?;
-    let root = std::path::PathBuf::from(footnote_core::path_map::map_host_path(raw));
-    footnote_core::no_links(&root)?;
+    let raw = args["root"]
+        .as_str()
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && s.len() <= 512)
+        .context("`root` must be a bounded string")?;
+    let raw_root = std::path::PathBuf::from(footnote_core::path_map::map_host_path(raw));
+    footnote_core::no_links(&raw_root)?;
+    let root = app::canonical(&raw_root)?;
     let state = crate::state::state_dir()?;
     if !known_project(&state, &root) {
         bail!(
@@ -1678,7 +1729,10 @@ fn edit_impact_rpc(args: &Value) -> Result<Value> {
 
     let mut owned: Vec<(String, String, Vec<footnote_code::LineRange>)> = Vec::new();
     for item in raw_sites {
-        let Some(path) = item["path"].as_str().filter(|s| !s.trim().is_empty()) else {
+        let Some(path) = item["path"]
+            .as_str()
+            .filter(|s| !s.trim().is_empty() && s.len() <= 300)
+        else {
             continue;
         };
         let norm = footnote_code::normalize_rel_path(path)
@@ -2810,6 +2864,7 @@ fn memory_recall(db: &Path, args: &Value) -> Result<Value> {
 
 #[cfg(all(feature = "memory", feature = "library"))]
 fn skills_suggest(db: &Path, args: &Value) -> Result<Value> {
+    const MAX_SEEN: usize = 64;
     let query = args["query"]
         .as_str()
         .context("`query` is required")?
@@ -2817,13 +2872,24 @@ fn skills_suggest(db: &Path, args: &Value) -> Result<Value> {
     if query.is_empty() {
         return Ok(json!({"skills": []}));
     }
+    ensure!(
+        query.len() <= MAX_QUERY,
+        "`query` must be at most {MAX_QUERY} bytes"
+    );
     let project = optional_text(args, "project", MAX_FILTER)?.unwrap_or_default();
-    let seen: Vec<String> = args["seen"]
-        .as_array()
-        .into_iter()
-        .flatten()
-        .filter_map(|v| v.as_str().map(str::to_string))
-        .collect();
+    let seen: Vec<String> = match args.get("seen") {
+        None | Some(Value::Null) => Vec::new(),
+        Some(Value::Array(arr)) if arr.len() <= MAX_SEEN => arr
+            .iter()
+            .map(|v| {
+                v.as_str()
+                    .filter(|s| s.len() <= MAX_FILTER)
+                    .map(str::to_string)
+                    .context("`seen` entries must be bounded strings")
+            })
+            .collect::<Result<Vec<_>>>()?,
+        _ => bail!("`seen` must be an array of at most {MAX_SEEN} bounded strings"),
+    };
     let models: Vec<PathBuf> = if args["model"].is_null() {
         configured_memory_models()?
     } else {
@@ -3459,6 +3525,10 @@ fn route_outcome_tool(shared: &Shared, args: &Value) -> Result<Value> {
             .map(str::trim)
             .filter(|s| !s.is_empty())
             .ok_or_else(|| anyhow::anyhow!("{key} must be a non-empty string"))?;
+        ensure!(
+            s.chars().count() <= MAX_FILTER,
+            "{key} must be at most {MAX_FILTER} characters"
+        );
         Ok(Some(s.to_string()))
     };
     let opt_u32 = |key: &str, default: u32| -> Result<u32> {
@@ -5650,5 +5720,110 @@ mod tests {
         };
         assert_eq!(call_with_meta(with_root), "current");
         assert_eq!(call_with_meta(SessionMeta::default()), "not_computed");
+    }
+
+    #[test]
+    fn discard_line_discards_until_newline_and_errors_on_overflow_without_newline() {
+        let mut ok_reader = BufReader::new(std::io::Cursor::new(
+            [vec![b'x'; 256 * 1024], b"\nnext\n".to_vec()].concat(),
+        ));
+        discard_line(&mut ok_reader).unwrap();
+        let mut next = String::new();
+        ok_reader.read_line(&mut next).unwrap();
+        assert_eq!(next, "next\n");
+
+        // >16 MiB without a newline must return Err instead of Ok(()) mid-frame.
+        let overflow = vec![b'a'; 16 * 1024 * 1024 + 64];
+        let mut bad_reader = BufReader::new(std::io::Cursor::new(overflow));
+        let err = discard_line(&mut bad_reader).unwrap_err();
+        assert!(
+            err.to_string().contains("without newline"),
+            "unexpected error: {err:#}"
+        );
+    }
+
+    #[test]
+    fn unlisted_mcp_rpcs_enforce_known_args_and_length_bounds() {
+        for (tool, bad_args) in [
+            (
+                "footnote_skills_suggest",
+                json!({"query": "ok", "bogus": 1}),
+            ),
+            ("footnote_memory_recall", json!({"query": "ok", "bogus": 1})),
+            ("footnote_find", json!({"query": "ok", "bogus": 1})),
+            ("footnote_code_sync_queue", json!({"root": ".", "bogus": 1})),
+            (
+                "footnote_edit_impact",
+                json!({"root": ".", "anchor": "a.rs", "sites": [], "bogus": 1}),
+            ),
+            ("footnote_get_record", json!({"id": 1, "bogus": 1})),
+            ("footnote_stats", json!({"bogus": 1})),
+            ("footnote_health", json!({"bogus": 1})),
+            ("footnote_export", json!({"format": "json", "bogus": 1})),
+        ] {
+            let err = known_args(tool, &bad_args).unwrap_err();
+            assert!(
+                err.to_string().contains("unknown argument `bogus`"),
+                "{tool}: {err:#}"
+            );
+        }
+
+        // `find_tool` caps `query` to MAX_QUERY bytes.
+        let err = find_tool(&json!({"query": "x".repeat(MAX_QUERY + 1)})).unwrap_err();
+        assert!(err.to_string().contains("query"), "{err:#}");
+
+        // `skills_suggest` caps `query`, `seen` length, and `seen` entry length.
+        #[cfg(all(feature = "memory", feature = "library"))]
+        {
+            let dir = tempfile::tempdir().unwrap();
+            let db = dir.path().join("mem.db");
+            let err =
+                skills_suggest(&db, &json!({"query": "q".repeat(MAX_QUERY + 1)})).unwrap_err();
+            assert!(err.to_string().contains("query"), "{err:#}");
+
+            let too_many: Vec<String> = (0..65).map(|i| format!("s{i}")).collect();
+            let err = skills_suggest(&db, &json!({"query": "rust", "seen": too_many})).unwrap_err();
+            assert!(err.to_string().contains("seen"), "{err:#}");
+
+            let err = skills_suggest(
+                &db,
+                &json!({"query": "rust", "seen": ["s".repeat(MAX_FILTER + 1)]}),
+            )
+            .unwrap_err();
+            assert!(err.to_string().contains("seen"), "{err:#}");
+        }
+
+        // `route_outcome_tool` caps optional string fields to MAX_FILTER chars.
+        let dir = tempfile::tempdir().unwrap();
+        let shared = Shared::new(&dir.path().join("m.db"), None, None);
+        for field in ["model_used", "task_class", "escalated_to", "quota_unit"] {
+            let err = route_outcome_tool(
+                &shared,
+                &json!({
+                    "decision_id": "d-1",
+                    field: "v".repeat(MAX_FILTER + 1),
+                }),
+            )
+            .unwrap_err();
+            assert!(
+                err.to_string().contains(&format!("at most {MAX_FILTER}")),
+                "{field}: {err:#}"
+            );
+        }
+    }
+
+    #[test]
+    fn pack_tool_rejects_omitted_root_without_session_root() {
+        let dir = tempfile::tempdir().unwrap();
+        let err = pack_tool(
+            &dir.path().join("m.db"),
+            &json!({"task": "summarize"}),
+            &SessionMeta::default(),
+        )
+        .unwrap_err();
+        assert!(
+            err.to_string().contains("bound project root"),
+            "unexpected error: {err:#}"
+        );
     }
 }

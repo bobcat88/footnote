@@ -857,7 +857,19 @@ enum Event {
 
 fn next_line(reader: &mut impl BufRead) -> std::io::Result<Option<Vec<u8>>> {
     let mut line = Vec::new();
-    Ok((reader.read_until(b'\n', &mut line)? != 0).then_some(line))
+    let n = reader
+        .take((crate::mcp::MAX_LINE + 1) as u64)
+        .read_until(b'\n', &mut line)?;
+    if n == 0 {
+        return Ok(None);
+    }
+    if line.len() > crate::mcp::MAX_LINE {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            format!("relay line exceeds {} bytes", crate::mcp::MAX_LINE),
+        ));
+    }
+    Ok(Some(line))
 }
 
 /// Adapt the same stdin queue to session_loop when reconnects run out.
@@ -1644,5 +1656,25 @@ mod tests {
             !is_running(state, &db),
             "stale lock file after daemon exit must report not running"
         );
+    }
+
+    #[test]
+    fn next_line_caps_line_length_at_max_line() {
+        let mut exact = vec![b'a'; crate::mcp::MAX_LINE - 1];
+        exact.push(b'\n');
+        let mut reader = BufReader::new(std::io::Cursor::new(exact.clone()));
+        let got = next_line(&mut reader).unwrap().unwrap();
+        assert_eq!(got.len(), crate::mcp::MAX_LINE);
+
+        let mut too_long = vec![b'b'; crate::mcp::MAX_LINE];
+        too_long.push(b'\n');
+        let mut reader = BufReader::new(std::io::Cursor::new(too_long));
+        let err = next_line(&mut reader).unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::InvalidData);
+
+        let unterminated = vec![b'c'; crate::mcp::MAX_LINE + 1024];
+        let mut reader = BufReader::new(std::io::Cursor::new(unterminated));
+        let err = next_line(&mut reader).unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::InvalidData);
     }
 }
