@@ -17,6 +17,7 @@ MAX_PIXELS = 20_000_000
 OCR_MIN_TEXT_CHARS = 80
 OCR_IMAGE_AREA_RATIO = 0.25
 MAX_FORM_DEPTH = 16
+MAX_FORM_VISITS = 10_000
 SAFE_IMAGE_FORMATS = ('PNG', 'JPEG', 'WEBP', 'BMP', 'GIF', 'TIFF')
 _OCR_ENGINE = None
 
@@ -36,9 +37,13 @@ def _inspect_page_objects(pdfium_c, page, page_area):
     right = ctypes.c_float()
     top = ctypes.c_float()
     matrix = pdfium_c.FS_MATRIX()
+    visits = 0
 
     def visit(obj_handle, area_scale, depth):
-        nonlocal has_images, max_ratio, has_non_text
+        nonlocal has_images, max_ratio, has_non_text, visits
+        if visits >= MAX_FORM_VISITS:
+            return
+        visits += 1
         obj_type = pdfium_c.FPDFPageObj_GetType(obj_handle)
         if obj_type == pdfium_c.FPDF_PAGEOBJ_IMAGE:
             has_images = True
@@ -103,6 +108,8 @@ def page_needs_ocr(text, has_images, max_image_area_ratio, has_non_text_objects)
 
 def extract(path):
     global _OCR_ENGINE
+    if path.is_symlink():
+        raise ValueError('refusing symlink input')
     import pypdfium2 as pdfium
     import pypdfium2.raw as pdfium_c
     from PIL import Image
@@ -138,6 +145,9 @@ def extract(path):
                     try:
                         # PDFium emits CRLF; normalise so chunk offsets and
                         # character budgets match the rest of the pipeline.
+                        remaining = MAX_CHARS - total_chars
+                        if remaining <= 0 or textpage.count_chars() > remaining:
+                            raise ValueError('extracted text limit exceeded')
                         text = textpage.get_text_range().replace('\r\n', '\n').replace('\r', '\n')
                     finally:
                         textpage.close()
@@ -168,7 +178,10 @@ def extract(path):
         with Image.open(path, formats=SAFE_IMAGE_FORMATS) as im:
             if im.width * im.height > MAX_PIXELS:
                 raise ValueError('image pixel limit exceeded')
-            pages = [{'page': 1, 'text': ocr(im)}]
+            text = ocr(im)
+            if len(text) > MAX_CHARS:
+                raise ValueError('extracted text limit exceeded')
+            pages = [{'page': 1, 'text': text}]
     versions = {n: importlib.metadata.version(n) for n in ['pypdfium2', 'rapidocr-onnxruntime', 'onnxruntime']}
     return {'status': 'indexed' if any(p['text'].strip() for p in pages) else 'empty',
             'extractor': 'pdfium+rapidocr-v1:' + json.dumps(versions, sort_keys=True) + ';ocr_used=' + str(ocr_used) + ';empty_pages=' + json.dumps([p['page'] for p in pages if not p['text'].strip()]),

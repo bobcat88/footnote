@@ -14,6 +14,7 @@ or the line above.
 from __future__ import annotations
 
 import ast
+import re
 import sys
 from pathlib import Path
 
@@ -67,8 +68,8 @@ def _call_name(node: ast.Call) -> tuple[str, str]:
 
 
 def _suppressed(lines: list[str], line: int, rule: str) -> bool:
-    marker = f"lint-ignore: {rule}"
-    return any(marker in lines[i] for i in (line - 1, line - 2) if 0 <= i < len(lines))
+    pattern = re.compile(rf"#.*\blint-ignore:\s*{re.escape(rule)}\s*-\s*\S")
+    return any(pattern.search(lines[i]) for i in (line - 1, line - 2) if 0 <= i < len(lines))
 
 
 def _handler_is_blind(handler: ast.ExceptHandler) -> bool:
@@ -110,7 +111,7 @@ def scan_source(path: str, source: str) -> list[Finding]:
         elif isinstance(node, ast.Call):
             prefix, name = _call_name(node)
             for kw in node.keywords:
-                if kw.arg == "shell" and isinstance(kw.value, ast.Constant) and kw.value.value is True:
+                if kw.arg == "shell" and isinstance(kw.value, ast.Constant) and bool(kw.value.value):
                     add("py-shell-true", node.lineno, "`shell=True` runs a string through the shell")
             if prefix == "os" and name in ("system", "popen"):
                 add("py-shell-true", node.lineno, f"`os.{name}` runs a string through the shell")

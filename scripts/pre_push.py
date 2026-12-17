@@ -14,7 +14,14 @@ STAMP = "footnote-gate-passed"
 
 
 def git(*args):
-    return subprocess.run(["git", *args], capture_output=True, text=True, check=True).stdout.strip()
+    return subprocess.run(
+        ["git", *args], capture_output=True, text=True, encoding="utf-8", check=True
+    ).stdout.strip()
+
+
+def check_commits(commit_sha: str) -> int:
+    script = os.path.join(os.path.dirname(os.path.abspath(__file__)), "check-commits.py")
+    return subprocess.run([sys.executable, script, "origin/main", commit_sha]).returncode
 
 
 def is_docs_only(paths):
@@ -60,14 +67,17 @@ def main():
         if len(parts) != 4 or parts[1] == ZERO:
             continue
         sha = parts[1]
-        base = git("merge-base", "origin/main", sha)
-        changed = [p for p in git("diff", "--name-only", base, sha).splitlines() if p]
-        behind = subprocess.run(["git", "merge-base", "--is-ancestor", "origin/main", sha]).returncode != 0
-        code, msg = decide(sha, changed=changed, behind_main=behind, tree=git("rev-parse", f"{sha}^{{tree}}"),
+        commit = git("rev-parse", f"{sha}^{{commit}}")
+        base = git("merge-base", "origin/main", commit)
+        changed = [p for p in git("diff", "--name-only", "-z", base, commit).split("\0") if p]
+        behind = subprocess.run(["git", "merge-base", "--is-ancestor", "origin/main", commit]).returncode != 0
+        code, msg = decide(commit, changed=changed, behind_main=behind, tree=git("rev-parse", f"{commit}^{{tree}}"),
                            passed=passed, head=head, dirty=dirty, skip_requested=skip)
         if msg:
             print(f"pre-push: {msg}", file=sys.stderr)
         if code == 1:
+            return 1
+        if code == 0 and check_commits(commit) != 0:
             return 1
         worst = max(worst, code)
     return worst

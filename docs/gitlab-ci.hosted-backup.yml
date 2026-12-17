@@ -54,6 +54,8 @@ variables:
   ALPINE_IMAGE: alpine:3.24.4@sha256:f59abe656b692d901e184be3445e084786602108599d2a51d229c0f5a48c71bf
   DOCKER_IMAGE: docker:29.10.0-cli@sha256:34507eb5069d8be82c95dd3b6987d4250fd5fee49b82e2509b7d7a7030740d6d
   DIND_IMAGE: docker:29.10.0-dind@sha256:4bbc7223f81db790097c6dea42fb93e05b8fead4f0431fbe6ccaba6e8473201c
+  WINDOWS_SERVER_IMAGE: mcr.microsoft.com/windows/server:ltsc2022@sha256:93adeed1829da253ce765d5588938ee522039fdba965194c0c2105fce14976a8
+  VC_REDIST_SHA256: cc0ff0eb1dc3f5188ae6300faef32bf5beeba4bdd6e8e445a9184072096b713b
   # Tools, pinned by version and SHA-256 (rustup verifies the toolchain it installs against Rust's signed channel manifest).
   RUST_VERSION: "1.100.0"
   RUSTUP_INIT_LINUX_URL: https://static.rust-lang.org/rustup/archive/1.29.3/x86_64-unknown-linux-gnu/rustup-init
@@ -96,7 +98,7 @@ default:
 
 .release-only:
   rules:
-    - if: $CI_COMMIT_TAG
+    - if: $CI_COMMIT_TAG =~ /^v[0-9]+\.[0-9]+\.[0-9]+$/ && $CI_COMMIT_REF_PROTECTED == "true"
 
 # Rust and dist in a Linux container. ubuntu:24.04 for the shipped Linux binary (glibc 2.39 floor, GCC 13 for ONNX Runtime).
 .linux-rust:
@@ -124,7 +126,7 @@ default:
 .windows:
   tags: [$WINDOWS_RUNNER]
   variables:
-    CARGO_TARGET_DIR: 'C:\t'
+    CARGO_TARGET_DIR: 'C:\t-$CI_JOB_ID'
   before_script:
     - |
       $ErrorActionPreference = 'Stop'
@@ -273,7 +275,7 @@ installer:windows:
       artifacts: false
   timeout: 3h
   rules:
-    - if: $CI_COMMIT_TAG
+    - if: $CI_COMMIT_TAG =~ /^v[0-9]+\.[0-9]+\.[0-9]+$/ && $CI_COMMIT_REF_PROTECTED == "true"
     - if: $CI_PIPELINE_SOURCE == "merge_request_event"
       changes:
         - installer/**/*
@@ -306,8 +308,9 @@ installer:windows:
     - |
       # Vulkan SDK (builds the Vulkan module)
       Save-Pinned $env:VULKAN_SDK_URL $env:VULKAN_SDK_SHA256 "$env:TEMP\vulkansdk.exe"
-      $root = 'C:\VulkanSDK'
-      Start-Process "$env:TEMP\vulkansdk.exe" -ArgumentList '--root', $root, '--accept-licenses', '--default-answer', '--confirm-command', 'install' -Wait
+      $root = "C:\VulkanSDK-$env:CI_JOB_ID"
+      $p = Start-Process "$env:TEMP\vulkansdk.exe" -ArgumentList '--root', $root, '--accept-licenses', '--default-answer', '--confirm-command', 'install' -Wait -PassThru
+      if ($p.ExitCode) { throw "Vulkan SDK install: exit $($p.ExitCode)" }
       $env:VULKAN_SDK = $root
       $env:PATH = "$root\Bin;$env:PATH"
       if (-not (Test-Path "$root\Bin\glslc.exe")) { throw 'Vulkan SDK: no glslc.exe' }
@@ -365,7 +368,9 @@ installer:windows:
         throw 'the engine build changed ggml-vulkan.dll'
       }
       # The engine must not load llama.cpp at start (#458): no llama, ggml or ggml-base import.
-      $imports = & "$env:ProgramFiles\LLVM\bin\llvm-objdump.exe" -p $engine | Select-String 'DLL Name:'
+      $importsRaw = & "$env:ProgramFiles\LLVM\bin\llvm-objdump.exe" -p $engine
+      if ($LASTEXITCODE) { throw "llvm-objdump failed (exit $LASTEXITCODE)" }
+      $imports = $importsRaw | Select-String 'DLL Name:'
       $imports | ForEach-Object { $_.Line.Trim() }
       if ($imports -match '(?i)llama|ggml') { throw 'footnote.exe imports a llama.cpp library at start' }
       # The engine must carry the pin: its offer (no --yes, so nothing is fetched) says so, and names its own version.
@@ -375,11 +380,13 @@ installer:windows:
       $offer = & $engine plugins install gpu-vulkan 2>&1 | Out-String
       $code = $LASTEXITCODE
       $ggufOffer = & $engine plugins install gguf-runtime 2>&1 | Out-String
+      $ggufCode = $LASTEXITCODE
       $ErrorActionPreference = 'Stop'
       Remove-Item Env:\FOOTNOTE_STATE_DIR
       Write-Host $offer
       Write-Host $ggufOffer
       if ($code) { exit $code }
+      if ($ggufCode) { exit $ggufCode }
       if ($offer -notmatch 'SHA-256 pinned in this engine') { throw 'the engine was built without the GPU module''s pinned SHA-256' }
       if ($offer -notmatch '"version":\s*"([^"]+)"') { throw 'the engine''s plugin offer names no version' }
       $engineVersion = $Matches[1]
@@ -392,6 +399,7 @@ installer:windows:
       # Visual C++ runtime for app-local deployment, from the Build Tools' redistributable folder (vswhere needs -products *
       # to see Build Tools). Fallback, with a warning: the same DLLs from System32, where the runner's VC++ runtime put them.
       $vs = & "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe" -latest -products * -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath
+      if ($LASTEXITCODE) { throw "vswhere failed (exit $LASTEXITCODE)" }
       $redist = Get-ChildItem "$vs\VC\Redist\MSVC" -Directory -ErrorAction SilentlyContinue | Where-Object Name -match '^\d' | Sort-Object { [version]$_.Name } | Select-Object -Last 1
       $crt = $null; $omp = $null
       if ($redist) {
@@ -419,9 +427,11 @@ installer:windows:
       $status = & probe\footnote.exe status 2>&1 | Out-String
       $code = $LASTEXITCODE
       $plugins = & probe\footnote.exe plugins list 2>&1 | Out-String
+      $pluginsCode = $LASTEXITCODE
       $ErrorActionPreference = 'Stop'
       Remove-Item Env:\FOOTNOTE_STATE_DIR
       if ($code) { Write-Host $status; throw "footnote status without the GGUF runtime failed with exit code $code" }
+      if ($pluginsCode) { Write-Host $plugins; throw "footnote plugins list failed with exit code $pluginsCode" }
       if (($plugins | ConvertFrom-Json).plugins | Where-Object { $_.id -eq 'gguf-runtime' -and $_.installed }) { throw 'a clean install has the GGUF runtime' }
       Write-Host 'footnote status runs without llama.cpp; the GGUF runtime is offered, not installed'
     - |
@@ -499,11 +509,13 @@ installer:windows:
       Push-Location apps/launcher
       npm ci --ignore-scripts
       if ($LASTEXITCODE) { exit $LASTEXITCODE }
-      $env:CARGO_TARGET_DIR = 'C:\tl'
+      $baseTargetDir = $env:CARGO_TARGET_DIR
+      $launcherTargetDir = "C:\tl-$env:CI_JOB_ID"
+      $env:CARGO_TARGET_DIR = $launcherTargetDir
       npx tauri build --no-bundle
       if ($LASTEXITCODE) { exit $LASTEXITCODE }
-      $env:CARGO_TARGET_DIR = 'C:\t'
-      $launcher = @('C:\tl\release\footnote-launcher.exe', 'src-tauri\target\release\footnote-launcher.exe') | Where-Object { Test-Path $_ } | Select-Object -First 1
+      $env:CARGO_TARGET_DIR = $baseTargetDir
+      $launcher = @("$launcherTargetDir\release\footnote-launcher.exe", 'src-tauri\target\release\footnote-launcher.exe') | Where-Object { Test-Path $_ } | Select-Object -First 1
       if (-not $launcher) { throw 'no footnote-launcher.exe' }
       $launcher = (Resolve-Path $launcher).Path
       Pop-Location
@@ -511,7 +523,8 @@ installer:windows:
       # Inno Setup, then the installer
       Save-Pinned $env:INNO_URL $env:INNO_SHA256 "$env:TEMP\innosetup.exe"
       $inno = "$env:TEMP\inno"
-      Start-Process "$env:TEMP\innosetup.exe" -ArgumentList '/VERYSILENT', '/SUPPRESSMSGBOXES', '/NORESTART', '/SP-', '/CURRENTUSER', "/DIR=$inno" -Wait
+      $p = Start-Process "$env:TEMP\innosetup.exe" -ArgumentList '/VERYSILENT', '/SUPPRESSMSGBOXES', '/NORESTART', '/SP-', '/CURRENTUSER', "/DIR=`"$inno`"" -Wait -PassThru
+      if ($p.ExitCode) { throw "Inno Setup install: exit $($p.ExitCode)" }
       Push-Location installer
       & "$inno\ISCC.exe" /Q "/DAppVersion=$version" "/DEngine=$engine" "/DLauncher=$launcher" "/DRuntimeDir=$runtime" "/DOutDir=$PWD\out" footnote.iss
       if ($LASTEXITCODE) { exit $LASTEXITCODE }
@@ -530,8 +543,9 @@ installer:windows:
       if (-not (Get-ItemProperty $wv -Name pv -ErrorAction SilentlyContinue)) {
         Invoke-WebRequest -UseBasicParsing -Uri 'https://go.microsoft.com/fwlink/p/?LinkId=2124703' -OutFile "$env:TEMP\MicrosoftEdgeWebview2Setup.exe"
         $sig = Get-AuthenticodeSignature "$env:TEMP\MicrosoftEdgeWebview2Setup.exe"
-        if ($sig.Status -ne 'Valid' -or $sig.SignerCertificate.Subject -notmatch 'O=Microsoft Corporation') { throw "WebView2 bootstrapper signature: $($sig.Status)" }
+        if ($sig.Status -ne 'Valid' -or $sig.SignerCertificate.Subject -notmatch '(?:^|,\s*)O=Microsoft Corporation(?:,|$)') { throw "WebView2 bootstrapper signature: $($sig.Status)" }
         $p = Start-Process "$env:TEMP\MicrosoftEdgeWebview2Setup.exe" -ArgumentList '/silent', '/install' -Wait -PassThru
+        if ($p.ExitCode -notin 0, 3010) { throw "WebView2 runtime install: exit $($p.ExitCode)" }
         Write-Host "WebView2 runtime: exit $($p.ExitCode)"
       }
     - .\installer\smoke-test.ps1 -Setup $setup.FullName
@@ -905,7 +919,14 @@ install-smoke:windows:
       $p = Start-Process $exe -ArgumentList '--version' -Wait -PassThru -NoNewWindow
       Write-Host "without the Visual C++ runtime: exit $($p.ExitCode)"
       Invoke-WebRequest https://aka.ms/vs/17/release/vc_redist.x64.exe -OutFile C:\vc_redist.x64.exe -UseBasicParsing
+      $vcHash = (Get-FileHash C:\vc_redist.x64.exe -Algorithm SHA256).Hash.ToLower()
+      if ($vcHash -ne $env:VC_REDIST_SHA256) { throw "vc_redist.x64.exe SHA-256 mismatch: $vcHash" }
+      $sig = Get-AuthenticodeSignature C:\vc_redist.x64.exe
+      if ($sig.Status -ne 'Valid' -or $sig.SignerCertificate.Subject -notmatch '(?:^|,\s*)O=Microsoft Corporation(?:,|$)') {
+        throw "vc_redist.x64.exe signature: $($sig.Status)"
+      }
       $r = Start-Process C:\vc_redist.x64.exe -ArgumentList '/install', '/quiet', '/norestart' -Wait -PassThru
+      if ($r.ExitCode -notin 0, 3010) { throw "vc_redist: exit $($r.ExitCode)" }
       Write-Host "vc_redist: exit $($r.ExitCode)"
       foreach ($d in 'vcruntime140', 'vcruntime140_1', 'msvcp140', 'msvcp140_1', 'vcomp140', 'd3d12', 'dxgi', 'directml') {
         Write-Host "$d.dll in System32: $(Test-Path "$env:SystemRoot\System32\$d.dll")"
@@ -918,7 +939,7 @@ install-smoke:windows:
       exit $LASTEXITCODE
       '@
       Set-Content "$work\smoke.ps1" $script
-      docker run --rm -v "${work}:C:\w" mcr.microsoft.com/windows/server:ltsc2022 powershell -NoProfile -ExecutionPolicy Bypass -File C:\w\smoke.ps1
+      docker run --rm -e "VC_REDIST_SHA256=$env:VC_REDIST_SHA256" -v "${work}:C:\w" $env:WINDOWS_SERVER_IMAGE powershell -NoProfile -ExecutionPolicy Bypass -File C:\w\smoke.ps1
       if ($LASTEXITCODE) { exit $LASTEXITCODE }
 
 # --- Docker image (#392): build, smoke suite, and on a release tag push to registry.gitlab.com/johanproust/footnote ----------
@@ -941,7 +962,7 @@ docker:image:
     DOCKER_TLS_VERIFY: "1"
     DOCKER_CERT_PATH: /certs/client
   rules:
-    - if: $CI_COMMIT_TAG
+    - if: $CI_COMMIT_TAG =~ /^v[0-9]+\.[0-9]+\.[0-9]+$/ && $CI_COMMIT_REF_PROTECTED == "true"
     - if: $CI_PIPELINE_SOURCE == "merge_request_event"
       changes:
         - Dockerfile

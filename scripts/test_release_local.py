@@ -294,6 +294,37 @@ class TestReleaseLocal(unittest.TestCase):
             self.assertIn("pdfium.dll.sig", names)
             self.assertIn("sha256.sum", names)
 
+    def test_package_and_sign_generates_plugins_manifest(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            out_dir = Path(tmp) / "out"
+            out_dir.mkdir()
+            key_file = Path(tmp) / "key.hex"
+            key_file.write_text("00" * 32, encoding="ascii")
+            for name in ("ggml-vulkan.dll", "footnote_gguf.dll", "llama.dll", "ggml.dll", "ggml-base.dll", "ggml-cpu-x64.dll"):
+                (out_dir / name).write_bytes(name.encode("ascii"))
+
+            seen_cmds: list[list[str]] = []
+
+            def fake_runner(cmd, **kwargs):
+                seen_cmds.append(list(cmd))
+                if "plugins_manifest.py" in str(cmd[1]):
+                    out_idx = cmd.index("--out") + 1
+                    Path(cmd[out_idx]).write_text('{"format":1,"version":"0.22.0","plugins":[]}\n', encoding="utf-8")
+                elif "--verify" not in cmd:
+                    for idx, arg in enumerate(cmd):
+                        if arg == "--file" and idx + 1 < len(cmd):
+                            p = Path(cmd[idx + 1])
+                            p.with_name(p.name + ".sig").write_text("sig", encoding="ascii")
+                return subprocess.CompletedProcess(args=cmd, returncode=0, stdout="", stderr="")
+
+            assets = release_local.package_and_sign(
+                ROOT, "0.22.0", out_dir, key_file, dry_run=False, runner=fake_runner
+            )
+            names = {p.name for p in assets}
+            self.assertIn("plugins-manifest.json", names)
+            self.assertIn("plugins-manifest.json.sig", names)
+            self.assertTrue(any("plugins_manifest.py" in str(c[1]) for c in seen_cmds))
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -24,9 +24,31 @@ def git(cwd: Path | str, *args: str) -> tuple[int, str]:
     return p.returncode, (p.stdout if p.returncode == 0 else p.stderr or p.stdout).strip()
 
 
-def mr_merged(gl: GitLab, project: str, branch: str) -> bool:
+def merged_mr_shas(gl: GitLab, project: str, branch: str) -> list[str] | None:
+    """Return head SHAs of merged MRs for ``branch``, or None if no merged MR exists."""
     mrs = gl.paginate(f"/projects/{project_ref(project)}/merge_requests", {"source_branch": branch, "state": "merged"})
-    return any(mr.get("source_branch") == branch for mr in mrs)
+    matched = [mr for mr in mrs if mr.get("source_branch") == branch]
+    if not matched:
+        return None
+    return [sha for mr in matched for sha in (mr.get("sha"), mr.get("merge_commit_sha"), mr.get("squash_commit_sha")) if sha]
+
+
+def mr_merged(gl: GitLab, project: str, branch: str) -> bool:
+    return merged_mr_shas(gl, project, branch) is not None
+
+
+def is_commit_merged(cwd: Path, commit_sha: str, mr_shas: list[str]) -> bool:
+    """True when ``commit_sha`` is an ancestor of main/origin/main or a merged MR's SHA."""
+    if not commit_sha:
+        return False
+    for target in ("origin/main", "main"):
+        if git(cwd, "rev-parse", "--verify", "--quiet", target)[0] == 0:
+            if git(cwd, "merge-base", "--is-ancestor", commit_sha, target)[0] == 0:
+                return True
+    for sha in mr_shas:
+        if commit_sha == sha or git(cwd, "merge-base", "--is-ancestor", commit_sha, sha)[0] == 0:
+            return True
+    return False
 
 
 def find_worktree(cwd: Path, branch: str) -> str | None:
@@ -40,12 +62,25 @@ def find_worktree(cwd: Path, branch: str) -> str | None:
     return None
 
 
-def plan(branch: str, merged: bool, worktree: str | None, dirty: bool, remote_exists: bool, local_exists: bool) -> tuple[list[str], str | None]:
+def plan(
+    branch: str,
+    merged: bool,
+    worktree: str | None,
+    dirty: bool,
+    remote_exists: bool,
+    local_exists: bool,
+    local_merged: bool = True,
+    remote_merged: bool = True,
+) -> tuple[list[str], str | None]:
     """Return (steps, refusal). A refusal means no step may run."""
     if branch in ("main", "master"):
         return [], f"refusing to clean up {branch}"
     if not merged:
         return [], f"no merged MR found for {branch}"
+    if local_exists and not local_merged:
+        return [], f"local branch {branch} has unmerged commits (reused branch name?)"
+    if remote_exists and not remote_merged:
+        return [], f"remote branch origin/{branch} has unmerged commits"
     if worktree and dirty:
         return [], f"worktree {worktree} has uncommitted changes"
     steps = []
@@ -68,11 +103,26 @@ def main() -> int:
 
     worktree = a.worktree or find_worktree(ROOT, a.branch)
     dirty = bool(worktree and Path(worktree).exists() and git(worktree, "status", "--porcelain")[1])
-    local_exists = git(ROOT, "rev-parse", "--verify", "--quiet", f"refs/heads/{a.branch}")[0] == 0
-    remote_exists = bool(git(ROOT, "ls-remote", "--heads", "origin", a.branch)[1])
-    merged = mr_merged(GitLab(), detect_project(None), a.branch)
+    local_rc, local_sha = git(ROOT, "rev-parse", "--verify", "--quiet", f"refs/heads/{a.branch}")
+    local_exists = local_rc == 0
+    _, remote_out = git(ROOT, "ls-remote", "--heads", "origin", "--", a.branch)
+    remote_exists = bool(remote_out)
+    remote_sha = remote_out.split()[0] if remote_out else ""
+    mr_shas = merged_mr_shas(GitLab(), detect_project(None), a.branch)
+    merged = mr_shas is not None
+    local_merged = (not local_exists) or (merged and is_commit_merged(ROOT, local_sha, mr_shas or []))
+    remote_merged = (not remote_exists) or (merged and is_commit_merged(ROOT, remote_sha, mr_shas or []))
 
-    steps, refusal = plan(a.branch, merged, worktree, dirty, remote_exists, local_exists)
+    steps, refusal = plan(
+        a.branch,
+        merged,
+        worktree,
+        dirty,
+        remote_exists,
+        local_exists,
+        local_merged=local_merged,
+        remote_merged=remote_merged,
+    )
     if refusal:
         print(f"refused: {refusal}", file=sys.stderr)
         return 1
@@ -82,11 +132,11 @@ def main() -> int:
 
     cmds = []
     if worktree:
-        cmds.append(("worktree", ["worktree", "remove", "--force", worktree]))  # clean checked above; --force drops ignored build output
+        cmds.append(("worktree", ["worktree", "remove", "--force", "--", worktree]))  # clean checked above; --force drops ignored build output
     if local_exists:
-        cmds.append(("local branch", ["branch", "-D", a.branch]))
+        cmds.append(("local branch", ["branch", "-D", "--", a.branch]))
     if remote_exists:
-        cmds.append(("remote branch", ["push", "origin", "--delete", a.branch]))
+        cmds.append(("remote branch", ["push", "origin", "--delete", "--", a.branch]))
     cmds += [("prune", ["fetch", "--prune", "origin"]), ("worktree prune", ["worktree", "prune"])]
     for label, args in cmds:
         code, out = git(ROOT, *args)

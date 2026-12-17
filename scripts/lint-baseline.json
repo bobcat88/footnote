@@ -44,9 +44,7 @@
     "tools/embed.py": 2,
     "tools/extract.py": 1
   },
-  "py-network-timeout": {
-    "tools/provision_embeddings.py": 1
-  },
+  "py-network-timeout": {},
   "py-shell-true": {},
   "raw-color": {
     "apps/launcher/src/Library.jsx": 1,

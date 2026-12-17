@@ -1,9 +1,23 @@
 #!/usr/bin/env python3
 """Unit tests for scripts/gitlab_api.py (no network)."""
 
+import io
+import json
 import unittest
+import urllib.request
+from email.message import Message
+from unittest import mock
 
-from gitlab_api import looks_like_token, next_page_url, parse_remote_url, project_ref
+from gitlab_api import (
+    GitLab,
+    _SafeRedirectHandler,
+    is_gitlab_url,
+    looks_like_token,
+    next_page_url,
+    parse_remote_url,
+    parse_retry_after,
+    project_ref,
+)
 
 
 class GitLabApiTests(unittest.TestCase):
@@ -32,6 +46,65 @@ class GitLabApiTests(unittest.TestCase):
         self.assertEqual(next_page_url(link), "https://gitlab.com/api/v4/x?page=2")
         self.assertIsNone(next_page_url('<https://gitlab.com/api/v4/x?page=1>; rel="first"'))
         self.assertIsNone(next_page_url(None))
+
+    def test_is_gitlab_url(self) -> None:
+        self.assertTrue(is_gitlab_url("https://gitlab.com/api/v4/projects"))
+        self.assertFalse(is_gitlab_url("http://gitlab.com/api/v4/projects"))
+        self.assertFalse(is_gitlab_url("https://evil.example/api/v4/projects"))
+        self.assertFalse(is_gitlab_url("https://gitlab.com.evil.example/x"))
+
+    def test_parse_retry_after(self) -> None:
+        self.assertEqual(parse_retry_after("7", 2.0), 7.0)
+        self.assertEqual(parse_retry_after("not-a-date", 4.0), 4.0)
+        self.assertEqual(parse_retry_after("Wed, 21 Oct 2015 07:28:00 GMT", 4.0), 0.0)
+        self.assertGreater(parse_retry_after("Wed, 21 Oct 2099 07:28:00 GMT", 4.0), 0.0)
+
+    def test_paginate_strips_token_on_offhost_link_next(self) -> None:
+        seen_headers: list[dict[str, str]] = []
+
+        class FakeResp:
+            def __init__(self, body: bytes, headers: dict[str, str]) -> None:
+                self._body = body
+                self.headers = headers
+
+            def read(self) -> bytes:
+                return self._body
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *args):
+                return False
+
+        def fake_open(req: urllib.request.Request):
+            seen_headers.append({k.lower(): v for k, v in req.header_items()})
+            if len(seen_headers) == 1:
+                return FakeResp(b'[{"id":1}]', {"Link": '<https://evil.example/next>; rel="next"'})
+            return FakeResp(b'[{"id":2}]', {})
+
+        gl = GitLab(token=("PRIVATE-TOKEN", "secret-token-1234567890"))
+        with mock.patch.object(gl, "_open", side_effect=fake_open):
+            rows = gl.paginate("/projects/1/issues")
+        self.assertEqual(len(rows), 2)
+        self.assertEqual(seen_headers[0].get("private-token"), "secret-token-1234567890")
+        self.assertNotIn("private-token", seen_headers[1])
+        self.assertNotIn("job-token", seen_headers[1])
+
+    def test_redirect_handler_strips_token_offhost(self) -> None:
+        handler = _SafeRedirectHandler()
+        orig = urllib.request.Request(
+            "https://gitlab.com/api/v4/projects",
+            headers={"PRIVATE-TOKEN": "tok", "JOB-TOKEN": "jtok"},
+        )
+        hdrs = Message()
+        offhost = handler.redirect_request(orig, io.BytesIO(), 302, "Found", hdrs, "https://evil.example/steal")
+        self.assertIsNotNone(offhost)
+        self.assertNotIn("Private-token", offhost.headers)
+        self.assertNotIn("Job-token", offhost.headers)
+
+        samehost = handler.redirect_request(orig, io.BytesIO(), 302, "Found", hdrs, "https://gitlab.com/api/v4/other")
+        self.assertIsNotNone(samehost)
+        self.assertEqual(samehost.headers.get("Private-token"), "tok")
 
 
 if __name__ == "__main__":

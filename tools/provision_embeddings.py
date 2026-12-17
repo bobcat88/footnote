@@ -10,6 +10,7 @@ and the embedding helper check before every use.
 import hashlib
 import json
 import re
+import shutil
 import sys
 from pathlib import Path
 import urllib.request
@@ -68,7 +69,8 @@ def provision(name):
         pinned = r["sha256"].get(local)
         if not path.exists():
             partial = path.with_suffix(".partial")
-            urllib.request.urlretrieve(url, partial)
+            with urllib.request.urlopen(url, timeout=120) as resp, open(partial, "wb") as out:
+                shutil.copyfileobj(resp, out)
             digest = _sha256(partial)
             if pinned and digest != pinned:  # verify before the file can reach the live path
                 partial.unlink()

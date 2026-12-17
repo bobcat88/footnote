@@ -55,9 +55,18 @@ def entry(spec: str, version: str) -> dict:
 
 def manifest(version: str, specs: list[str]) -> dict:
     version = version.strip().removeprefix("v")
-    if not re.fullmatch(r"[0-9A-Za-z.+-]{1,64}", version):
+    if not re.fullmatch(r"[0-9A-Za-z.+-]{1,64}", version) or ".." in version:
         raise ValueError(f"unexpected version {version!r}")
-    return {"format": 1, "version": version, "plugins": [entry(s, version) for s in specs]}
+    if not specs:
+        raise ValueError("at least one --plugin is required")
+    entries = [entry(s, version) for s in specs]
+    seen: set[tuple[str, str, str]] = set()
+    for item in entries:
+        key = (item["id"], item["platform"], item["asset"])
+        if key in seen:
+            raise ValueError(f"duplicate plugin asset {item['id']}:{item['platform']}:{item['asset']}")
+        seen.add(key)
+    return {"format": 1, "version": version, "plugins": entries}
 
 
 def main(argv: list[str]) -> int:
@@ -71,6 +80,7 @@ def main(argv: list[str]) -> int:
     except ValueError as e:
         print(f"plugins_manifest: {e}", file=sys.stderr)
         return 1
+    args.out.parent.mkdir(parents=True, exist_ok=True)
     args.out.write_text(json.dumps(data, indent=2) + "\n", encoding="utf-8", newline="\n")
     return 0
 

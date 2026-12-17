@@ -34,7 +34,11 @@ class Embedder:
             raise ValueError("unsupported embedding recipe")
         for name in ["model.onnx", "tokenizer.json"]:
             path = model / name
-            if path.is_symlink() or hashlib.sha256(path.read_bytes()).hexdigest() != m["files"][name]["sha256"]:
+            if path.is_symlink():
+                raise ValueError("model artifact hash mismatch: " + name)
+            with path.open("rb") as f:
+                digest = hashlib.file_digest(f, "sha256").hexdigest()
+            if digest != m["files"][name]["sha256"]:
                 raise ValueError("model artifact hash mismatch: " + name)
         self.m = m
         self.model_sha256 = hashlib.sha256(manifest_bytes).hexdigest()
@@ -59,7 +63,11 @@ class Embedder:
         return ort.InferenceSession(str(model / "model.onnx"), sess_options=options, providers=["CPUExecutionProvider"])
 
     def encode(self, request):
+        if not isinstance(request, dict):
+            raise ValueError("request must be a JSON object")
         texts, kind = request["texts"], request["kind"]
+        if not isinstance(texts, list):
+            raise ValueError("texts must be a list")
         if kind not in ("query", "passage"):
             raise ValueError("kind must be query or passage")
         if not 1 <= len(texts) <= 10000 or any(not isinstance(t, str) or too_long(t) for t in texts):
@@ -90,11 +98,21 @@ class Embedder:
 def serve(model_path):
     embedder = Embedder(model_path)
     print(json.dumps({"ready": True, "model_sha256": embedder.model_sha256}), flush=True)
-    for line in sys.stdin:
+    while True:
+        line = sys.stdin.readline(64_000_001)
+        if not line:
+            break
         try:
             if len(line) > 64_000_000:
+                while not line.endswith("\n"):
+                    chunk = sys.stdin.readline(65536)
+                    if not chunk:
+                        break
+                    line = chunk
                 raise ValueError("request exceeds 64 MB")
             request = json.loads(line)
+            if not isinstance(request, dict) or not isinstance(request.get("texts"), list):
+                raise ValueError("request must contain a texts list")
             if len(request["texts"]) > MAX_BATCH:
                 raise ValueError(f"at most {MAX_BATCH} texts per request in serve mode")
             answer = embedder.encode(request)
