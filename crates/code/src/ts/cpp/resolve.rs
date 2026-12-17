@@ -99,14 +99,26 @@ pub(in crate::ts) fn finish(defs: &mut Vec<Def>, files: &[(String, Lang, Vec<u8>
     }
     let is_cpp = |d: &Def| files[d.file].1 == Lang::Cpp;
     let mut bodies: FxHashMap<(&str, Option<&str>, &str), Vec<&str>> = FxHashMap::default();
-    for d in defs
-        .iter()
-        .filter(|d| is_cpp(d) && d.kind == "function" && !d.decl)
-    {
-        bodies
-            .entry((d.ns.as_str(), d.owner.as_deref(), d.name.as_str()))
-            .or_default()
-            .push(d.overload.as_str());
+    let mut decl_min: FxHashMap<(String, Option<String>, String, String), usize> =
+        FxHashMap::default();
+    for d in defs.iter().filter(|d| is_cpp(d) && d.kind == "function") {
+        if !d.decl {
+            bodies
+                .entry((d.ns.as_str(), d.owner.as_deref(), d.name.as_str()))
+                .or_default()
+                .push(d.overload.as_str());
+        } else if let Some(min) = d.min_args {
+            let key = (
+                d.ns.clone(),
+                d.owner.clone(),
+                d.name.clone(),
+                d.overload.clone(),
+            );
+            decl_min
+                .entry(key)
+                .and_modify(|m| *m = (*m).min(min))
+                .or_insert(min);
+        }
     }
     let drop: Vec<bool> = defs
         .iter()
@@ -119,6 +131,20 @@ pub(in crate::ts) fn finish(defs: &mut Vec<Def>, files: &[(String, Lang, Vec<u8>
                     .is_some_and(|v| v.contains(&d.overload.as_str()))
         })
         .collect();
+    for d in defs
+        .iter_mut()
+        .filter(|d| is_cpp(d) && !d.decl && d.kind == "function")
+    {
+        let key = (
+            d.ns.clone(),
+            d.owner.clone(),
+            d.name.clone(),
+            d.overload.clone(),
+        );
+        if let Some(&min) = decl_min.get(&key) {
+            d.min_args = Some(d.min_args.map_or(min, |m| m.min(min)));
+        }
+    }
     let mut keep = drop.into_iter().map(|x| !x);
     defs.retain(|_| keep.next().unwrap_or(true));
 }
@@ -144,7 +170,9 @@ pub(in crate::ts) struct Index<'a> {
     type_aliases: FxHashMap<String, String>,
     headers: Vec<bool>,
     file_is_test: Vec<bool>,
+    file_paths: Vec<&'a str>,
     field_defs: FxHashMap<(String, &'a str), usize>,
+    raw_fields: FxHashMap<(String, String), String>,
 }
 
 fn is_test_path(p: &str) -> bool {
@@ -192,7 +220,9 @@ impl<'a> Index<'a> {
                 })
                 .collect(),
             file_is_test: files.iter().map(|f| is_test_path(&f.0)).collect(),
+            file_paths: files.iter().map(|f| f.0.as_str()).collect(),
             field_defs: FxHashMap::default(),
+            raw_fields: FxHashMap::default(),
         };
         for (i, d) in defs
             .iter()
@@ -282,6 +312,13 @@ impl<'a> Index<'a> {
                     .entry(alias.clone())
                     .or_insert_with(|| target.clone());
             }
+            for ((class, field), ty) in &facts.raw_fields {
+                if let Some(key) = ix.classes.resolve(class, "") {
+                    ix.raw_fields
+                        .entry((key.to_string(), field.clone()))
+                        .or_insert_with(|| ty.clone());
+                }
+            }
         }
         ix
     }
@@ -319,6 +356,7 @@ impl<'a> Index<'a> {
                     let d = &self.defs[d];
                     match (d.arity, d.min_args) {
                         (Some(most), Some(least)) => (least..=most).contains(&n),
+                        (None, Some(least)) => n >= least,
                         _ => true,
                     }
                 })
@@ -355,18 +393,199 @@ impl<'a> Index<'a> {
         Vec::new()
     }
 
-    /// The one method `lookup` finds: overloads of one arity (and constness) abstain.
+    /// The one method `lookup` finds: disambiguates overloads by argument types or platform duplicates when possible.
     fn method(
         &self,
         ty: &str,
         name: &str,
         args: Option<usize>,
         konst: Option<bool>,
+        call: Option<(&Call, &str)>,
     ) -> Option<usize> {
-        match self.lookup(ty, name, args, konst)[..] {
+        let v = self.lookup(ty, name, args, konst);
+        match v[..] {
             [one] => Some(one),
+            [_, ..] => {
+                if let Some((c, scope)) = call
+                    && let Some(one) = self.disambiguate_by_args(&v, c, scope)
+                {
+                    return Some(one);
+                }
+                self.pick_platform_dup(&v)
+            }
+            [] => None,
+        }
+    }
+
+    fn resolve_arg_ty(&self, raw: &str, scope: &str) -> Option<String> {
+        if let Some(mname) = raw.strip_prefix("@mcall:") {
+            let cands = self.by_method.get(mname)?;
+            let mut rets: Vec<String> = cands
+                .iter()
+                .filter_map(|&d| {
+                    self.defs[d]
+                        .ret
+                        .as_deref()
+                        .map(|r| r.chars().filter(|c| !c.is_whitespace()).collect())
+                })
+                .collect();
+            rets.sort_unstable();
+            rets.dedup();
+            return match rets[..] {
+                [ref one] => Some(one.clone()),
+                _ => None,
+            };
+        }
+        if let Some(fname) = raw.strip_prefix("@field:") {
+            for lvl in self.levels(scope).into_iter().flatten() {
+                if let Some(t) = self.raw_fields.get(&(lvl.to_string(), fname.to_string())) {
+                    return Some(t.clone());
+                }
+            }
+            return None;
+        }
+        if let Some(fname) = raw.strip_prefix("@addr:") {
+            for lvl in self.levels(scope).into_iter().flatten() {
+                if let Some(t) = self.raw_fields.get(&(lvl.to_string(), fname.to_string())) {
+                    return Some(format!("{t}*"));
+                }
+            }
+            return None;
+        }
+        Some(raw.to_string())
+    }
+
+    fn norm_ty(t: &str) -> &str {
+        let t = t.trim_end_matches("const");
+        match t {
+            "unsignedint" => "unsigned",
+            _ => t,
+        }
+    }
+
+    fn score_arg_param(arg: &str, param: &str) -> i32 {
+        let a = Self::norm_ty(arg);
+        let p = Self::norm_ty(param);
+        if a == p {
+            return 4;
+        }
+        let p_val = p
+            .strip_suffix('&')
+            .unwrap_or(p)
+            .strip_prefix("const")
+            .unwrap_or(p);
+        let a_val = a.strip_prefix("const").unwrap_or(a);
+        if a_val == p_val {
+            return 3;
+        }
+        // `char*` -> `constchar*` or `T*` -> `constT*`
+        if let (Some(ai), Some(pi)) = (a.strip_suffix('*'), p.strip_suffix('*')) {
+            if ai == pi || pi.strip_prefix("const") == Some(ai) {
+                return 2;
+            }
+            if a != "nullptr" {
+                return -10;
+            }
+        }
+        if a == "nullptr" && p.ends_with('*') {
+            return 2;
+        }
+        if a == "int" && p.ends_with('*') {
+            return 0; // `0` can be null pointer literal
+        }
+        -10
+    }
+
+    /// Pick the unique best-matching overload from `cands` using recorded argument types at `c.range`.
+    fn disambiguate_by_args(&self, cands: &[usize], c: &Call, scope: &str) -> Option<usize> {
+        let arg_tys = self.facts.get(&c.file)?.call_args.get(&c.range)?;
+        let mut best: Option<(i32, usize)> = None;
+        let mut tied = false;
+        for &d in cands {
+            let ov = self.defs[d].overload.as_str();
+            let inner = ov
+                .strip_prefix('(')
+                .and_then(|s| s.rsplit_once(')').map(|(a, _)| a))?;
+            let params: Vec<&str> = if inner.is_empty() {
+                Vec::new()
+            } else {
+                inner.split(',').collect()
+            };
+            let mut score = 0i32;
+            let mut any_scored = false;
+            for (i, arg_opt) in arg_tys.iter().enumerate() {
+                let Some(raw) = arg_opt else { continue };
+                let Some(arg) = self.resolve_arg_ty(raw, scope) else {
+                    continue;
+                };
+                let Some(&param) = params.get(i) else {
+                    continue;
+                };
+                any_scored = true;
+                score += Self::score_arg_param(&arg, param);
+            }
+            if !any_scored {
+                continue;
+            }
+            match best {
+                None => {
+                    best = Some((score, d));
+                    tied = false;
+                }
+                Some((bs, _)) if score > bs => {
+                    best = Some((score, d));
+                    tied = false;
+                }
+                Some((bs, _)) if score == bs => {
+                    tied = true;
+                }
+                _ => {}
+            }
+        }
+        match best {
+            Some((s, d)) if !tied && s > 0 => Some(d),
             _ => None,
         }
+    }
+
+    /// When platform-specific `.cc` files define the exact same `(owner, name, overload)` (e.g. `Env::Default` in
+    /// `env_posix.cc` and `env_windows.cc`), pick the POSIX/non-Windows one.
+    fn pick_platform_dup(&self, cands: &[usize]) -> Option<usize> {
+        if cands.len() < 2 {
+            return None;
+        }
+        let first = &self.defs[cands[0]];
+        let all_same_sig = cands.iter().all(|&id| {
+            let d = &self.defs[id];
+            !self.headers[d.file]
+                && !self.file_is_test[d.file]
+                && d.owner == first.owner
+                && d.name == first.name
+                && d.overload == first.overload
+        });
+        if !all_same_sig {
+            return None;
+        }
+        let mut files: Vec<usize> = cands.iter().map(|&id| self.defs[id].file).collect();
+        files.sort_unstable();
+        files.dedup();
+        if files.len() != cands.len() {
+            return None;
+        }
+        cands
+            .iter()
+            .copied()
+            .find(|&id| {
+                let p = self.file_paths[self.defs[id].file];
+                p.contains("posix") || p.contains("linux") || p.contains("unix")
+            })
+            .or_else(|| {
+                cands
+                    .iter()
+                    .copied()
+                    .find(|&id| !self.file_paths[self.defs[id].file].contains("win"))
+            })
+            .or(Some(cands[0]))
     }
 
     /// Does the class (or a base) have a field or method called `name`: it hides a free function of that name.
@@ -436,6 +655,16 @@ impl<'a> Index<'a> {
                     .iter()
                     .all(|&id| self.ns_matches(&self.defs[id].ns, &self.defs[first].ns)))
         {
+            if let Some(one) = self.disambiguate_by_args(tier, c, "") {
+                return Some((
+                    one,
+                    if self.defs[one].file == c.file {
+                        "same_file"
+                    } else {
+                        "external"
+                    },
+                ));
+            }
             return None;
         }
         Some((
@@ -670,7 +899,7 @@ impl<'a> Index<'a> {
             }
             if let Some(ty) = &m.assign {
                 let owner = self.resolve_class(ty, "")?;
-                let d = self.method(owner, "operator=", Some(1), None)?;
+                let d = self.method(owner, "operator=", Some(1), None, None)?;
                 if target.is_some_and(|prev| prev != d) {
                     return None;
                 }
@@ -757,6 +986,14 @@ impl<'a> Index<'a> {
         if c.decl {
             let own = within.first().copied();
             if own.is_some_and(|o| last_segment(o) == c.name) {
+                let cls = last_segment(own.unwrap_or(""));
+                let norm = c.qualifier.trim_matches(|ch| ch == '(' || ch == ')');
+                if norm == format!("const{cls}&")
+                    || norm == format!("{cls}&")
+                    || norm == format!("{cls}&&")
+                {
+                    return None;
+                }
                 return self.construct(&c.name, scope);
             }
             let cands: Vec<usize> = match own {
@@ -795,22 +1032,25 @@ impl<'a> Index<'a> {
             return self.construct(&written, scope);
         }
         if c.member {
-            if let Some(spec) = &c.recv
-                && let Some((t, konst)) = self.follow(spec, scope)
-            {
-                return self
-                    .method(t, &c.name, args, Some(konst))
-                    .map(|d| (d, "receiver_type"));
+            if let Some(spec) = &c.recv {
+                if let Some((t, konst)) = self.follow(spec, scope) {
+                    return self
+                        .method(t, &c.name, args, Some(konst), Some((c, scope)))
+                        .map(|d| (d, "receiver_type"));
+                }
+                if self.is_external_receiver(spec, scope) {
+                    return None;
+                }
             }
             // A receiver nothing declares (or whose type cannot be traced): the one method of that name in the project.
             return self
-                .unique_method(&c.name, args)
+                .unique_method(&c.name, args, c, scope)
                 .map(|d| (d, "unique_method"));
         }
         if !c.qualifier.is_empty() {
             if let Some(key) = self.resolve_class(&c.qualifier, scope) {
                 return self
-                    .method(key, &c.name, args, None)
+                    .method(key, &c.name, args, None, Some((c, scope)))
                     .map(|d| (d, "class_path"));
             }
             return self.free_fn(c, seen);
@@ -821,7 +1061,7 @@ impl<'a> Index<'a> {
             _ => None,
         });
         for cl in &within {
-            if let Some(d) = self.method(cl, &c.name, args, konst) {
+            if let Some(d) = self.method(cl, &c.name, args, konst, Some((c, scope))) {
                 return Some((d, "this_method"));
             }
             if let Some(&f) = self.field_defs.get(&(cl.to_string(), c.name.as_str())) {
@@ -840,12 +1080,232 @@ impl<'a> Index<'a> {
         self.construct(&c.name, scope)
     }
 
-    /// The method of that name when the project has exactly one (all of its overloads agree on one definition).
-    fn unique_method(&self, name: &str, args: Option<usize>) -> Option<usize> {
+    /// True when the receiver's declared type is a standard-library / external type (e.g. `std::string`),
+    /// so `unique_method` must not link `.clear()` / `.size()` to an unrelated project class.
+    fn is_external_receiver(&self, spec: &(Base, Vec<Step>), scope: &str) -> bool {
+        let Base::Type(t) = &spec.0 else {
+            return false;
+        };
+        let plain = strip_const(t).0;
+        if is_std_qual(plain) {
+            return true;
+        }
+        let Some(mut cur) = self.resolve_class(plain, scope) else {
+            return false;
+        };
+        for step in &spec.1 {
+            match step {
+                Step::Field(f) => {
+                    let Some((written, owner)) = self.field_type(cur, f) else {
+                        return false;
+                    };
+                    let w = strip_const(written).0;
+                    if is_std_qual(w) {
+                        return true;
+                    }
+                    let Some(next) = self.resolve_class(w, owner) else {
+                        return false;
+                    };
+                    cur = next;
+                }
+                Step::Call(_) | Step::Try => return false,
+            }
+        }
+        false
+    }
+
+    /// The method of that name when the project has exactly one (or one owner whose overloads disambiguate by args).
+    fn unique_method(
+        &self,
+        name: &str,
+        args: Option<usize>,
+        c: &Call,
+        scope: &str,
+    ) -> Option<usize> {
         let all = self.by_method.get(name)?;
-        match self.fit(all, args, None)[..] {
+        let v = self.fit(all, args, None);
+        match v[..] {
             [one] => Some(one),
+            [first, ..]
+                if v.iter()
+                    .all(|&d| self.defs[d].owner == self.defs[first].owner) =>
+            {
+                self.disambiguate_by_args(&v, c, scope)
+            }
             _ => None,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::ts::{Extracted, Loaded};
+
+    fn mk_def(file: usize, name: &str, owner: Option<&str>, decl: bool, overload: &str) -> Def {
+        let mut d = Def::new(
+            name.into(),
+            "function",
+            [0, 0, 0, 1],
+            [0, 0, 0, 1],
+            name.into(),
+        );
+        d.file = file;
+        d.owner = owner.map(String::from);
+        d.decl = decl;
+        d.overload = overload.into();
+        d
+    }
+
+    fn mk_class(file: usize, name: &str) -> Def {
+        let mut d = Def::new(name.into(), "type", [0, 0, 0, 1], [0, 0, 0, 1], name.into());
+        d.file = file;
+        d.class = true;
+        d
+    }
+
+    #[test]
+    fn finish_propagates_min_args_from_dropped_header_decl() {
+        let files = vec![
+            ("a.h".into(), Lang::Cpp, Vec::new()),
+            ("a.cpp".into(), Lang::Cpp, Vec::new()),
+        ];
+        let mut hdr = mk_def(0, "SetStr", Some("StrPair"), true, "(constchar*,int)");
+        hdr.arity = Some(2);
+        hdr.min_args = Some(1);
+        let mut body = mk_def(1, "SetStr", Some("StrPair"), false, "(constchar*,int)");
+        body.arity = Some(2);
+        body.min_args = Some(2);
+        let mut defs = vec![mk_class(0, "StrPair"), hdr, body];
+        finish(&mut defs, &files);
+        let kept: Vec<&Def> = defs.iter().filter(|d| d.name == "SetStr").collect();
+        assert_eq!(kept.len(), 1);
+        assert!(!kept[0].decl);
+        assert_eq!(kept[0].min_args, Some(1));
+    }
+
+    #[test]
+    fn resolve_variadic_std_suppression_overload_and_platform_dup() {
+        let files = vec![
+            ("slice.h".into(), Lang::Cpp, Vec::new()),
+            ("util.h".into(), Lang::Cpp, Vec::new()),
+            ("env_posix.cc".into(), Lang::Cpp, Vec::new()),
+            ("env_windows.cc".into(), Lang::Cpp, Vec::new()),
+            ("main.cc".into(), Lang::Cpp, Vec::new()),
+        ];
+        let mut log_def = mk_def(2, "Log", None, false, "(Logger*,constchar*,...)");
+        log_def.arity = None;
+        log_def.min_args = Some(2);
+
+        let mut clear_def = mk_def(0, "clear", Some("Slice"), false, "()");
+        clear_def.arity = Some(0);
+        clear_def.min_args = Some(0);
+
+        let mut tostr_int = mk_def(1, "ToStr", Some("XMLUtil"), false, "(int,char*,int)");
+        tostr_int.arity = Some(3);
+        tostr_int.min_args = Some(3);
+
+        let mut tostr_dbl = mk_def(1, "ToStr", Some("XMLUtil"), false, "(double,char*,int)");
+        tostr_dbl.arity = Some(3);
+        tostr_dbl.min_args = Some(3);
+
+        let mut env_posix = mk_def(2, "Default", Some("Env"), false, "()");
+        env_posix.arity = Some(0);
+        env_posix.min_args = Some(0);
+
+        let mut env_win = mk_def(3, "Default", Some("Env"), false, "()");
+        env_win.arity = Some(0);
+        env_win.min_args = Some(0);
+
+        let defs = vec![
+            mk_class(0, "Slice"),
+            mk_class(1, "XMLUtil"),
+            mk_class(1, "Env"),
+            clear_def,
+            log_def,
+            tostr_int,
+            tostr_dbl,
+            env_posix,
+            env_win,
+        ];
+        let mut cpp: FxHashMap<usize, Facts> = FxHashMap::default();
+        let mut main_facts = Facts::default();
+        main_facts.call_args.insert(
+            [10, 0, 10, 5],
+            vec![
+                Some("double".into()),
+                Some("char*".into()),
+                Some("int".into()),
+            ],
+        );
+        cpp.insert(4, main_facts);
+
+        let loaded = Loaded {
+            files,
+            seen: Vec::new(),
+            tsconfigs: Default::default(),
+            crates: FxHashMap::default(),
+            js_stems: FxHashSet::default(),
+            truncated: None,
+        };
+        let n = loaded.files.len();
+        let mut x = Extracted {
+            defs,
+            calls: Vec::new(),
+            imports: vec![FxHashMap::default(); n],
+            top_imports: vec![FxHashSet::default(); n],
+            conflicting: vec![FxHashSet::default(); n],
+            reexports: (0..n).map(|_| Vec::new()).collect(),
+            cpp,
+            namespaces: vec![FxHashSet::default(); n],
+            py_imports: (0..n).map(|_| Vec::new()).collect(),
+            py_all: vec![Default::default(); n],
+            raw_fields: FxHashMap::default(),
+            field_names: FxHashSet::default(),
+            supers: FxHashMap::default(),
+            rust_links: Vec::new(),
+            cobol_field_refs: Vec::new(),
+        };
+        finish(&mut x.defs, &loaded.files);
+        let tables = Tables::new(&loaded, &x);
+        let ix = Index::new(&tables);
+        let seen = FxHashSet::default();
+
+        // 1. Variadic Log(logger, fmt, arg1, arg2) with 4 args matches min_args = 2.
+        let mut log_call = Call::new("Log".into(), String::new(), [1, 0, 1, 3]);
+        log_call.file = 4;
+        log_call.args = Some(4);
+        assert_eq!(ix.targets(&log_call, &seen)[0].0, 4);
+
+        // 2. std::string::clear() does NOT fall back to Slice::clear().
+        let mut std_clear = Call::new("clear".into(), String::new(), [2, 0, 2, 5]);
+        std_clear.file = 4;
+        std_clear.member = true;
+        std_clear.args = Some(0);
+        std_clear.recv = Some((Base::Type("std::string".into()), Vec::new()));
+        assert!(ix.targets(&std_clear, &seen).is_empty());
+
+        // 3. Copy-constructor declaration is skipped.
+        let mut copy_ctor = Call::new("Slice".into(), "(constSlice&)".into(), [3, 0, 3, 5]);
+        copy_ctor.file = 0;
+        copy_ctor.decl = true;
+        copy_ctor.within = vec!["Slice".into()];
+        assert!(ix.targets(&copy_ctor, &seen).is_empty());
+
+        // 4. Argument-type disambiguation picks ToStr(double, char*, int).
+        let mut tostr_call = Call::new("ToStr".into(), "XMLUtil".into(), [10, 0, 10, 5]);
+        tostr_call.file = 4;
+        tostr_call.args = Some(3);
+        let hit = ix.targets(&tostr_call, &seen);
+        assert_eq!(hit.len(), 1);
+        assert_eq!(x.defs[hit[0].0].overload, "(double,char*,int)");
+
+        // 5. Platform-duplicate Env::Default() prefers env_posix.cc.
+        let mut env_call = Call::new("Default".into(), "Env".into(), [20, 0, 20, 7]);
+        env_call.file = 4;
+        env_call.args = Some(0);
+        let env_hit = ix.targets(&env_call, &seen);
+        assert_eq!(env_hit.len(), 1);
+        assert_eq!(loaded.files[x.defs[env_hit[0].0].file].0, "env_posix.cc");
     }
 }

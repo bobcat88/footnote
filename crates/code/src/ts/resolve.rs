@@ -864,6 +864,55 @@ impl<'a> JsResolver<'a> {
         found.dedup();
         found
     }
+
+    /// The one class or interface a TypeScript/JavaScript type name denotes in `file`: through its import (followed
+    /// across barrels), else the only type of that name in `file`, else the only one in the project.
+    pub(super) fn cls(&self, ty: &str, file: usize) -> Option<usize> {
+        let t = self.t;
+        if !matches!(t.files[file].1, Lang::Ts | Lang::Tsx | Lang::Js) {
+            return None;
+        }
+        let name = t.type_name(ty, file)?;
+        if let Some(module) = t.imports[file].get(&name) {
+            if !t.local(module, file) {
+                return None;
+            }
+            let exported = self.exported(file, module, &name, true);
+            let found: SmallIdx = exported
+                .iter()
+                .copied()
+                .filter(|&d| t.defs[d].kind == "type")
+                .collect();
+            if let [d] = found[..] {
+                return Some(d);
+            }
+            if let [d] = exported[..]
+                && t.defs[d].kind == "value"
+                && let Some(ret) = t.defs[d].ret.as_deref()
+            {
+                return self.cls(ret, t.defs[d].file);
+            }
+            return None;
+        }
+        let types = t.by_name.get(name.as_str())?;
+        if let [d] = types
+            .iter()
+            .copied()
+            .filter(|&d| t.defs[d].kind == "type" && t.defs[d].file == file)
+            .collect::<SmallIdx>()[..]
+        {
+            return Some(d);
+        }
+        match types
+            .iter()
+            .copied()
+            .filter(|&d| t.defs[d].kind == "type")
+            .collect::<SmallIdx>()[..]
+        {
+            [d] => Some(d),
+            _ => None,
+        }
+    }
 }
 
 /// Every resolver over one set of tables, and the lookups that need more than one language: which type or class a name
@@ -935,6 +984,9 @@ impl<'a> Resolver<'a> {
                 .py_class_of(ty, file)
                 .map(|d| self.t.defs[d].name.clone());
         }
+        if matches!(self.t.files[file].1, Lang::Ts | Lang::Tsx | Lang::Js) {
+            return self.js.cls(ty, file).map(|d| self.t.defs[d].name.clone());
+        }
         self.plain_owner(ty, file)
     }
 
@@ -943,6 +995,9 @@ impl<'a> Resolver<'a> {
     fn class_home(&self, ty: &str, file: usize) -> Option<(usize, String)> {
         let t = self.t;
         if let Some(d) = self.py_class_of(ty, file) {
+            return Some((t.defs[d].file, t.defs[d].name.clone()));
+        }
+        if let Some(d) = self.js.cls(ty, file) {
             return Some((t.defs[d].file, t.defs[d].name.clone()));
         }
         let rust = t.files[file].1 == Lang::Rust;
@@ -1037,6 +1092,9 @@ impl<'a> Resolver<'a> {
         if t.files[file].1 == Lang::Python {
             return self.py_method(self.py_class_of(ty, file)?, name, args);
         }
+        if matches!(t.files[file].1, Lang::Ts | Lang::Tsx | Lang::Js) {
+            return self.js_method(self.js.cls(ty, file)?, name, args);
+        }
         let seed = self.owner(ty, file)?;
         super::bfs_bounded(
             seed,
@@ -1070,6 +1128,70 @@ impl<'a> Resolver<'a> {
                 {
                     if let Some(owner) = at.and_then(|f| self.owner(s, f)) {
                         next.push(owner);
+                    }
+                }
+            },
+        )
+        .flatten()
+    }
+
+    /// The method `name` of a TypeScript/JavaScript class or interface definition, or else of the nearest ancestors that
+    /// define it: one of them, or none.
+    pub(super) fn js_method(&self, cls: usize, name: &str, args: Option<usize>) -> Option<usize> {
+        self.js_method_filtered(cls, name, args, false)
+    }
+
+    pub(super) fn js_method_filtered(
+        &self,
+        cls: usize,
+        name: &str,
+        args: Option<usize>,
+        static_only: bool,
+    ) -> Option<usize> {
+        let t = self.t;
+        super::bfs_bounded(
+            cls,
+            |level| {
+                let found: Vec<usize> = level
+                    .iter()
+                    .filter_map(|&c| {
+                        let def = &t.defs[c];
+                        t.methods.get(&(def.name.as_str(), name)).map(|v| {
+                            v.iter().copied().filter(move |&d| {
+                                t.defs[d].file == def.file
+                                    && (!static_only
+                                        || t.defs[d]
+                                            .signature
+                                            .split_whitespace()
+                                            .any(|w| w == "static"))
+                            })
+                        })
+                    })
+                    .flatten()
+                    .collect();
+                if !found.is_empty() {
+                    return std::ops::ControlFlow::Break(t.pick(&narrow(t.defs, &found, args)));
+                }
+                if level.iter().any(|&c| {
+                    t.field_names.contains(&(
+                        t.defs[c].file,
+                        t.defs[c].name.clone(),
+                        name.to_string(),
+                    ))
+                }) {
+                    return std::ops::ControlFlow::Break(None);
+                }
+                std::ops::ControlFlow::Continue(())
+            },
+            |&c, next| {
+                for s in t
+                    .supers
+                    .get(&(t.defs[c].file, t.defs[c].name.clone()))
+                    .into_iter()
+                    .flatten()
+                {
+                    if let Some(b) = self.js.cls(s, t.defs[c].file) {
+                        next.push(b);
                     }
                 }
             },

@@ -682,6 +682,7 @@ pub(super) fn bindings(l: Lang, text: &str) -> Vec<(String, String)> {
                 .split(',')
                 .filter_map(|p| {
                     let p = p.trim();
+                    let p = p.strip_prefix("type ").map(str::trim).unwrap_or(p);
                     let bound = p
                         .rsplit(" as ")
                         .next()?

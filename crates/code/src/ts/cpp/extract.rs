@@ -23,6 +23,8 @@ struct Func {
     /// Every name the function declares (parameters, locals), with its type spec when one name has one declaration and
     /// the type can be traced; `None` when unknown or declared twice differently.
     locals: FxHashMap<String, Option<Spec>>,
+    /// Compact type strings of parameters and locals for overload disambiguation.
+    raw_locals: FxHashMap<String, String>,
 }
 
 /// Wrappers that a pointer to a project class goes through: `p->f()` on a `unique_ptr<T>` is a call on a `T`.
@@ -180,17 +182,22 @@ fn head<'t>(fd: Node<'t>, src: &[u8]) -> Option<(Node<'t>, String, Option<String
     }
 }
 
-/// (the most, the fewest) arguments a parameter list takes; `None` when it is variadic or cannot be read.
+/// (the most, the fewest) arguments a parameter list takes; `None` for `most` when variadic.
 fn arity(fd: Node, src: &[u8]) -> (Option<usize>, Option<usize>) {
     let Some(params) = fd.child_by_field_name("parameters") else {
         return (None, None);
     };
     let mut c = params.walk();
+    let variadic = params
+        .children(&mut c)
+        .any(|k| k.kind() == "..." || k.kind() == "variadic_parameter_declaration");
+    let mut c = params.walk();
     let kids: Vec<Node> = params
         .named_children(&mut c)
-        .filter(|k| k.kind() != "comment")
+        .filter(|k| k.kind() != "comment" && k.kind() != "variadic_parameter_declaration")
         .collect();
-    if let [one] = kids[..]
+    if !variadic
+        && let [one] = kids[..]
         && text(one, src).trim() == "void"
     {
         return (Some(0), Some(0));
@@ -207,7 +214,61 @@ fn arity(fd: Node, src: &[u8]) -> (Option<usize>, Option<usize>) {
         .iter()
         .filter(|k| k.kind() == "parameter_declaration")
         .count();
-    (Some(kids.len()), Some(min))
+    if variadic {
+        (None, Some(min))
+    } else {
+        (Some(kids.len()), Some(min))
+    }
+}
+
+/// Compact type string of a parameter or variable declaration (`const char* x` -> `"constchar*"`).
+fn compact_param_type(p: Node, src: &[u8]) -> String {
+    let mut end = p.end_byte();
+    if let Some(d) = p.child_by_field_name("default_value") {
+        end = d.start_byte();
+    }
+    let name = p.child_by_field_name("declarator").and_then(declared);
+    let mut t = String::new();
+    let mut at = p.start_byte();
+    if let Some(nm) = name.filter(|n| n.start_byte() >= at && n.end_byte() <= end) {
+        t.push_str(&String::from_utf8_lossy(&src[at..nm.start_byte()]));
+        at = nm.end_byte();
+    }
+    t.push_str(&String::from_utf8_lossy(&src[at..end.max(at)]));
+    t.chars()
+        .filter(|c| !c.is_whitespace() && *c != '=')
+        .collect()
+}
+
+/// Compact type string of a declaration/field/parameter from its `type` node and declarator wrappers.
+fn compact_decl_type(holder: Node, decl: Option<Node>, src: &[u8]) -> Option<String> {
+    let ty = holder.child_by_field_name("type")?;
+    let mut out = String::new();
+    if has_word(holder, src, &["type_qualifier"], "const") {
+        out.push_str("const");
+    }
+    for ch in text(ty, src).chars().filter(|c| !c.is_whitespace()) {
+        out.push(ch);
+    }
+    let mut cur = decl;
+    while let Some(d) = cur {
+        match d.kind() {
+            "pointer_declarator" | "array_declarator" => out.push('*'),
+            "reference_declarator" => {
+                if text(d, src).trim_start().starts_with("&&") {
+                    out.push_str("&&");
+                } else {
+                    out.push('&');
+                }
+            }
+            "identifier" | "field_identifier" => break,
+            _ => {}
+        }
+        cur = d
+            .child_by_field_name("declarator")
+            .or_else(|| d.named_child(0));
+    }
+    (!out.is_empty()).then_some(out)
 }
 
 /// What tells one overload from another: the parameter types as written (names and defaults left out, spaces too), then
@@ -221,22 +282,7 @@ fn overload_of(fd: Node, src: &[u8]) -> String {
             .named_children(&mut c)
             .filter(|p| p.kind() != "comment")
         {
-            let mut end = p.end_byte();
-            if let Some(d) = p.child_by_field_name("default_value") {
-                end = d.start_byte();
-            }
-            let name = p.child_by_field_name("declarator").and_then(declared);
-            let mut t = String::new();
-            let mut at = p.start_byte();
-            if let Some(nm) = name.filter(|n| n.start_byte() >= at && n.end_byte() <= end) {
-                t.push_str(&String::from_utf8_lossy(&src[at..nm.start_byte()]));
-                at = nm.end_byte();
-            }
-            t.push_str(&String::from_utf8_lossy(&src[at..end.max(at)]));
-            let t: String = t
-                .chars()
-                .filter(|c| !c.is_whitespace() && *c != '=')
-                .collect();
+            let t = compact_param_type(p, src);
             if t == "void" {
                 continue;
             }
@@ -351,7 +397,10 @@ fn spec_of(e: Node, src: &[u8], cx: &Ctx, depth: u8) -> Option<Spec> {
             }
             Some((Base::Type(owner?), vec![Step::Field(name.into())]))
         }
-        "parenthesized_expression" | "pointer_expression" => again(e.named_child(0)?),
+        "parenthesized_expression" | "pointer_expression" | "subscript_expression" => again(
+            e.child_by_field_name("argument")
+                .or_else(|| e.named_child(0))?,
+        ),
         "unary_expression" => None,
         "field_expression" => {
             let (b, mut s) = again(e.child_by_field_name("argument")?)?;
@@ -438,15 +487,21 @@ fn locals(
     src: &[u8],
     owner: &Option<String>,
     konst: bool,
-) -> FxHashMap<String, Option<Spec>> {
+) -> (FxHashMap<String, Option<Spec>>, FxHashMap<String, String>) {
     let mut out: FxHashMap<String, Option<Spec>> = FxHashMap::default();
-    let mut put = |name: &str, spec: Option<Spec>| match out.get(name) {
-        Some(old) if *old != spec => {
-            out.insert(name.into(), None);
+    let mut raw: FxHashMap<String, String> = FxHashMap::default();
+    let mut put = |name: &str, spec: Option<Spec>, raw_ty: Option<String>| {
+        match out.get(name) {
+            Some(old) if *old != spec => {
+                out.insert(name.into(), None);
+            }
+            Some(_) => {}
+            None => {
+                out.insert(name.into(), spec);
+            }
         }
-        Some(_) => {}
-        None => {
-            out.insert(name.into(), spec);
+        if let Some(rt) = raw_ty {
+            raw.entry(name.into()).or_insert(rt);
         }
     };
     // The specs of `auto x = other.f()` read the locals declared before, so they are built as the walk goes.
@@ -454,6 +509,7 @@ fn locals(
         owner: owner.clone(),
         konst,
         locals: FxHashMap::default(),
+        raw_locals: FxHashMap::default(),
     };
     let mut stack = vec![func];
     while let Some(n) = stack.pop() {
@@ -461,8 +517,9 @@ fn locals(
             "parameter_declaration" | "optional_parameter_declaration" => {
                 if let Some(name) = n.child_by_field_name("declarator").and_then(declared) {
                     let spec = qual_type(n, src).map(|t| (Base::Type(t), vec![]));
+                    let raw_ty = Some(compact_param_type(n, src)).filter(|s| !s.is_empty());
                     seen.locals.insert(text(name, src).into(), spec.clone());
-                    put(text(name, src), spec);
+                    put(text(name, src), spec, raw_ty);
                 }
             }
             "declaration" | "for_range_loop" | "condition_declaration" => {
@@ -486,6 +543,7 @@ fn locals(
                                     owner: owner.clone(),
                                     konst,
                                     locals: seen.locals.clone(),
+                                    raw_locals: FxHashMap::default(),
                                 })),
                                 anon: false,
                                 ns: Vec::new(),
@@ -493,8 +551,9 @@ fn locals(
                             init.and_then(|i| spec_of(i, src, &cx, 0))
                         }
                     };
+                    let raw_ty = compact_decl_type(n, Some(d), src);
                     seen.locals.insert(text(name, src).into(), spec.clone());
-                    put(text(name, src), spec);
+                    put(text(name, src), spec, raw_ty);
                 }
             }
             _ => {}
@@ -503,7 +562,7 @@ fn locals(
         let kids: Vec<Node> = n.named_children(&mut c).collect();
         stack.extend(kids.into_iter().rev());
     }
-    out
+    (out, raw)
 }
 
 fn call_at(name: Node, src: &[u8], qualifier: String, member: bool) -> Call {
@@ -540,6 +599,8 @@ pub(in crate::ts) struct Facts {
     pub(super) using_ns: Vec<(String, String)>,
     pub(super) using_sym: Vec<(String, String, String)>,
     pub(super) aliases: Vec<(String, String)>,
+    pub(super) raw_fields: FxHashMap<(String, String), String>,
+    pub(super) call_args: FxHashMap<[i32; 4], Vec<Option<String>>>,
 }
 
 /// The preprocessor leaves replacement lists opaque. Keep calls to other macros (including
@@ -704,6 +765,9 @@ pub(in crate::ts) fn extract(
                                     out.defs.push(def);
                                     let key = (key.clone(), text(id, src).to_string());
                                     field_names.insert(key.clone());
+                                    if let Some(rt) = compact_decl_type(f, Some(d), src) {
+                                        facts.raw_fields.insert(key.clone(), rt);
+                                    }
                                     if let Some(t) = &ty {
                                         fields
                                             .entry(key)
@@ -819,6 +883,19 @@ pub(in crate::ts) fn extract(
                     .and_then(function_declarator)
                     && let Some((name, name_text, scope)) = head(fd, src)
                 {
+                    let deleted = {
+                        let mut dc = n.walk();
+                        n.children(&mut dc)
+                            .any(|k| k.kind() == "delete_method_clause")
+                            || text(n, src)
+                                .trim_end()
+                                .trim_end_matches(';')
+                                .trim_end()
+                                .ends_with("= delete")
+                    };
+                    if deleted {
+                        continue;
+                    }
                     let owner = scope.or_else(|| cx.classes.last().cloned());
                     let (most, least) = arity(fd, src);
                     let mut d = mk_def(name, name_text.clone(), n, src, "function", owner.clone());
@@ -840,8 +917,20 @@ pub(in crate::ts) fn extract(
                         _ => cx.classes.clone(),
                     };
                     let konst = has_word(fd, src, &["type_qualifier"], "const");
+                    let (func_locals, raw_locals) = locals(n, src, &owner, konst);
+                    if name_text.starts_with('~')
+                        && let Some(own) = &owner
+                    {
+                        let mut dcall = call_at(name, src, String::new(), false);
+                        dcall.name = super::last_segment(own).to_string();
+                        dcall.is_new = true;
+                        dcall.within = cx.classes.iter().rev().cloned().collect();
+                        dcall.ns = cx.ns.join("::");
+                        out.calls.push(dcall);
+                    }
                     let func = Func {
-                        locals: locals(n, src, &owner, konst),
+                        locals: func_locals,
+                        raw_locals,
                         owner,
                         konst,
                     };
@@ -883,6 +972,19 @@ pub(in crate::ts) fn extract(
                     {
                         continue;
                     }
+                    let deleted = {
+                        let mut dc = n.walk();
+                        n.children(&mut dc)
+                            .any(|k| k.kind() == "delete_method_clause")
+                            || text(n, src)
+                                .trim_end()
+                                .trim_end_matches(';')
+                                .trim_end()
+                                .ends_with("= delete")
+                    };
+                    if deleted {
+                        continue;
+                    }
                     let owner = scope.or_else(|| cx.classes.last().cloned());
                     let (most, least) = arity(fd, src);
                     let mut def = mk_def(name, name_text, n, src, "function", owner.clone());
@@ -904,6 +1006,17 @@ pub(in crate::ts) fn extract(
                     call.within = owner.into_iter().collect();
                     call.decl = true;
                     call.ns = cx.ns.join("::");
+                    if let Some(args_node) = n.child_by_field_name("arguments") {
+                        let mut ac = args_node.walk();
+                        let arg_types: Vec<Option<String>> = args_node
+                            .named_children(&mut ac)
+                            .filter(|a| a.kind() != "comment")
+                            .map(|a| arg_type(a, src, &cx, &facts.raw_fields, 0))
+                            .collect();
+                        if arg_types.iter().any(Option::is_some) {
+                            facts.call_args.insert(call.range, arg_types);
+                        }
+                    }
                     out.calls.push(call);
                 }
             }
@@ -942,6 +1055,17 @@ pub(in crate::ts) fn extract(
                     {
                         facts.dependent.insert(call.range);
                     }
+                    if let Some(args_node) = n.child_by_field_name("arguments") {
+                        let mut ac = args_node.walk();
+                        let arg_types: Vec<Option<String>> = args_node
+                            .named_children(&mut ac)
+                            .filter(|a| a.kind() != "comment")
+                            .map(|a| arg_type(a, src, &cx, &facts.raw_fields, 0))
+                            .collect();
+                        if arg_types.iter().any(Option::is_some) {
+                            facts.call_args.insert(call.range, arg_types);
+                        }
+                    }
                     out.calls.push(call);
                 }
             }
@@ -955,6 +1079,17 @@ pub(in crate::ts) fn extract(
                         .child_by_field_name("arguments")
                         .map(|a| a.named_child_count());
                     call.ns = cx.ns.join("::");
+                    if let Some(args_node) = n.child_by_field_name("arguments") {
+                        let mut ac = args_node.walk();
+                        let arg_types: Vec<Option<String>> = args_node
+                            .named_children(&mut ac)
+                            .filter(|a| a.kind() != "comment")
+                            .map(|a| arg_type(a, src, &cx, &facts.raw_fields, 0))
+                            .collect();
+                        if arg_types.iter().any(Option::is_some) {
+                            facts.call_args.insert(call.range, arg_types);
+                        }
+                    }
                     out.calls.push(call);
                 }
             }
@@ -971,6 +1106,17 @@ pub(in crate::ts) fn extract(
                     call.is_new = true;
                     call.args = Some(val.named_child_count());
                     call.ns = cx.ns.join("::");
+                    if let Some(args_node) = n.child_by_field_name("arguments") {
+                        let mut ac = args_node.walk();
+                        let arg_types: Vec<Option<String>> = args_node
+                            .named_children(&mut ac)
+                            .filter(|a| a.kind() != "comment")
+                            .map(|a| arg_type(a, src, &cx, &facts.raw_fields, 0))
+                            .collect();
+                        if arg_types.iter().any(Option::is_some) {
+                            facts.call_args.insert(call.range, arg_types);
+                        }
+                    }
                     out.calls.push(call);
                 }
             }
@@ -985,6 +1131,17 @@ pub(in crate::ts) fn extract(
                     call.is_new = true;
                     call.args = Some(val.named_child_count());
                     call.ns = cx.ns.join("::");
+                    if let Some(args_node) = n.child_by_field_name("arguments") {
+                        let mut ac = args_node.walk();
+                        let arg_types: Vec<Option<String>> = args_node
+                            .named_children(&mut ac)
+                            .filter(|a| a.kind() != "comment")
+                            .map(|a| arg_type(a, src, &cx, &facts.raw_fields, 0))
+                            .collect();
+                        if arg_types.iter().any(Option::is_some) {
+                            facts.call_args.insert(call.range, arg_types);
+                        }
+                    }
                     out.calls.push(call);
                 }
             }
@@ -1001,6 +1158,17 @@ pub(in crate::ts) fn extract(
                     call.module_alias = Some("init".into());
                     call.args = Some(args.named_child_count());
                     call.ns = cx.ns.join("::");
+                    if let Some(args_node) = n.child_by_field_name("arguments") {
+                        let mut ac = args_node.walk();
+                        let arg_types: Vec<Option<String>> = args_node
+                            .named_children(&mut ac)
+                            .filter(|a| a.kind() != "comment")
+                            .map(|a| arg_type(a, src, &cx, &facts.raw_fields, 0))
+                            .collect();
+                        if arg_types.iter().any(Option::is_some) {
+                            facts.call_args.insert(call.range, arg_types);
+                        }
+                    }
                     out.calls.push(call);
                 }
             }
@@ -1009,6 +1177,151 @@ pub(in crate::ts) fn extract(
         let mut c = n.walk();
         let kids: Vec<Node> = n.named_children(&mut c).collect();
         stack.extend(kids.into_iter().rev().map(|k| (k, next.clone())));
+    }
+}
+
+/// Compact type string for an argument expression, used to disambiguate overloaded calls.
+fn arg_type(
+    arg: Node,
+    src: &[u8],
+    cx: &Ctx,
+    raw_fields: &FxHashMap<(String, String), String>,
+    depth: u8,
+) -> Option<String> {
+    if depth > 8 {
+        return None;
+    }
+    let owner_last = || {
+        cx.func
+            .as_ref()
+            .and_then(|f| f.owner.as_deref())
+            .map(super::last_segment)
+    };
+    match arg.kind() {
+        "string_literal" | "concatenated_string" => Some("constchar*".into()),
+        "char_literal" => Some("char".into()),
+        "true" | "false" => Some("bool".into()),
+        "null" => Some("nullptr".into()),
+        "number_literal" => {
+            let s = text(arg, src);
+            if !s.starts_with("0x")
+                && !s.starts_with("0X")
+                && (s.contains('.') || s.contains('e') || s.contains('E'))
+            {
+                Some(if s.ends_with('f') || s.ends_with('F') {
+                    "float".into()
+                } else {
+                    "double".into()
+                })
+            } else if s.ends_with("ull")
+                || s.ends_with("ULL")
+                || s.ends_with("llu")
+                || s.ends_with("LLU")
+            {
+                Some("uint64_t".into())
+            } else if s.ends_with("ll") || s.ends_with("LL") {
+                Some("int64_t".into())
+            } else if s.ends_with('u') || s.ends_with('U') || s.ends_with("ul") || s.ends_with("UL")
+            {
+                Some("unsigned".into())
+            } else {
+                Some("int".into())
+            }
+        }
+        "this" => owner_last().map(|o| format!("{o}*")),
+        "parenthesized_expression" => arg_type(arg.named_child(0)?, src, cx, raw_fields, depth + 1),
+        "pointer_expression" => {
+            let op = arg
+                .child_by_field_name("operator")
+                .map(|o| text(o, src))
+                .unwrap_or("");
+            let inner = arg
+                .child_by_field_name("argument")
+                .or_else(|| arg.named_child(0))?;
+            if op == "*" {
+                if inner.kind() == "this" {
+                    return owner_last().map(String::from);
+                }
+                let t = arg_type(inner, src, cx, raw_fields, depth + 1)?;
+                t.strip_suffix('*').map(String::from)
+            } else if op == "&" {
+                if inner.kind() == "identifier" {
+                    let name = text(inner, src);
+                    if let Some(t) = cx.func.as_ref().and_then(|f| f.raw_locals.get(name)) {
+                        return Some(format!("{t}*"));
+                    }
+                    if cx.func.as_ref().and_then(|f| f.owner.as_ref()).is_some() {
+                        return Some(format!("@addr:{name}"));
+                    }
+                    return None;
+                }
+                let t = arg_type(inner, src, cx, raw_fields, depth + 1)?;
+                Some(format!("{t}*"))
+            } else {
+                None
+            }
+        }
+        "identifier" => {
+            let name = text(arg, src);
+            if let Some(t) = cx.func.as_ref().and_then(|f| f.raw_locals.get(name)) {
+                return Some(t.clone());
+            }
+            if let Some(o) = cx.func.as_ref().and_then(|f| f.owner.as_deref()) {
+                if let Some(t) = raw_fields.get(&(o.to_string(), name.to_string())) {
+                    return Some(t.clone());
+                }
+                return Some(format!("@field:{name}"));
+            }
+            None
+        }
+        "cast_expression" => compact_decl_type(arg.child_by_field_name("type")?, None, src),
+        "call_expression" => {
+            let f = arg.child_by_field_name("function")?;
+            match f.kind() {
+                "template_function" => {
+                    let name = text(last_name(f)?, src);
+                    if matches!(
+                        name,
+                        "static_cast" | "const_cast" | "reinterpret_cast" | "dynamic_cast"
+                    ) {
+                        let td = f
+                            .child_by_field_name("arguments")?
+                            .named_child(0)
+                            .filter(|a| a.kind() == "type_descriptor")?;
+                        return compact_decl_type(td, td.child_by_field_name("declarator"), src);
+                    }
+                    None
+                }
+                "primitive_type" | "sized_type_specifier" => Some(
+                    text(f, src)
+                        .chars()
+                        .filter(|c| !c.is_whitespace())
+                        .collect(),
+                ),
+                "identifier" | "type_identifier" => {
+                    let t = text(f, src);
+                    matches!(
+                        t,
+                        "int8_t"
+                            | "uint8_t"
+                            | "int16_t"
+                            | "uint16_t"
+                            | "int32_t"
+                            | "uint32_t"
+                            | "int64_t"
+                            | "uint64_t"
+                            | "size_t"
+                    )
+                    .then(|| t.to_string())
+                }
+                "field_expression" => {
+                    let m = last_name(f.child_by_field_name("field")?)?;
+                    Some(format!("@mcall:{}", text(m, src)))
+                }
+                _ => None,
+            }
+        }
+        _ => None,
     }
 }
 
