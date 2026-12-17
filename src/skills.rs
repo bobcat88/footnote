@@ -983,4 +983,66 @@ mod tests {
         assert_eq!(after["themes"].as_array().unwrap().len(), 3);
         assert_eq!(after["detected"][0]["indexed"], true);
     }
+
+    #[test]
+    fn mute_unread_hysteresis_unmute_and_read_reset() {
+        let t = tempfile::tempdir().unwrap();
+        let state = t.path();
+        let log = crate::skill_outcomes::log_path(state);
+        fs::create_dir_all(log.parent().unwrap()).unwrap();
+        let skill = vec!["css-transitions".to_string()];
+
+        // Unreadable / non-checked events never trigger a mute even past MUTE_AFTER.
+        let non_checked: String = (1..=12)
+            .map(|i| {
+                format!(
+                    "{}\n",
+                    json!({"skill": "css-transitions", "event": "suggested", "t": i})
+                )
+            })
+            .collect();
+        fs::write(&log, &non_checked).unwrap();
+        assert!(mute_unread(state, &skill).unwrap().is_empty());
+        assert!(mutes(state)["muted"].get("css-transitions").is_none());
+
+        // 9 checked unread suggestions do not mute yet; the 10th does.
+        let mut rows = String::new();
+        for i in 1..MUTE_AFTER {
+            rows.push_str(&format!(
+                "{}\n",
+                json!({"skill": "css-transitions", "event": "checked", "t": i})
+            ));
+        }
+        fs::write(&log, &rows).unwrap();
+        assert!(mute_unread(state, &skill).unwrap().is_empty());
+
+        rows.push_str(&format!(
+            "{}\n",
+            json!({"skill": "css-transitions", "event": "checked", "t": MUTE_AFTER})
+        ));
+        fs::write(&log, &rows).unwrap();
+        assert_eq!(mute_unread(state, &skill).unwrap(), skill);
+        assert!(mutes(state)["muted"].get("css-transitions").is_some());
+
+        // Unmute clears the mute and records a high-water timestamp; old unread rows no longer re-mute.
+        unmute(state, "css-transitions").unwrap();
+        assert!(mutes(state)["muted"].get("css-transitions").is_none());
+        let since = mutes(state)["unmuted"]["css-transitions"].as_u64().unwrap();
+        assert!(mute_unread(state, &skill).unwrap().is_empty());
+
+        // A single read after unmute keeps the skill unmuted even after 12 more unread checks.
+        rows.push_str(&format!(
+            "{}\n",
+            json!({"skill": "css-transitions", "event": "read", "t": since + 1})
+        ));
+        for i in 2..=13 {
+            rows.push_str(&format!(
+                "{}\n",
+                json!({"skill": "css-transitions", "event": "checked", "t": since + i})
+            ));
+        }
+        fs::write(&log, &rows).unwrap();
+        assert!(mute_unread(state, &skill).unwrap().is_empty());
+        assert!(mutes(state)["muted"].get("css-transitions").is_none());
+    }
 }

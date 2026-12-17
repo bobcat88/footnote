@@ -1320,4 +1320,76 @@ mod tests {
         assert_eq!(node.version.as_deref(), Some("20.11.0"));
         assert!(node.exact);
     }
+
+    #[test]
+    fn imports_detect_packages_across_languages_and_write_skips_cargo_and_existing() {
+        use std::fs;
+        let dir = tempfile::tempdir().unwrap();
+        let p = dir.path().join("script");
+        fs::create_dir_all(&p).unwrap();
+        fs::write(
+            p.join("main.py"),
+            "import os, yaml\nimport requests\nfrom helpers import go\nfrom . import sibling\n",
+        )
+        .unwrap();
+        fs::write(p.join("helpers.py"), "def go():\n    pass\n").unwrap();
+        fs::write(
+            p.join("web.js"),
+            "import express from 'express'\nconst _ = require('lodash')\nimport fs from 'node:fs'\nimport p from 'path'\nimport x from './local.js'\nimport s from '@scope/pkg/sub'\n",
+        )
+        .unwrap();
+        fs::write(
+            p.join("main.go"),
+            "package main\nimport (\n\t\"fmt\"\n\t\"github.com/gin-gonic/gin\"\n)\n",
+        )
+        .unwrap();
+        fs::write(
+            p.join("lib.rs"),
+            "use std::io;\nuse serde::Deserialize;\nuse crate::x;\n",
+        )
+        .unwrap();
+        let libs = detect(&p, &[]).unwrap();
+        let mut got: Vec<String> = libs
+            .values()
+            .map(|l| {
+                assert_eq!((l.source.as_str(), l.version.as_deref()), ("import", None));
+                format!("{}:{}", l.eco, l.name)
+            })
+            .collect();
+        got.sort();
+        assert_eq!(
+            got,
+            [
+                "cargo:serde",
+                "go:github.com/gin-gonic/gin",
+                "npm:@scope/pkg",
+                "npm:express",
+                "npm:lodash",
+                "pypi:pyyaml",
+                "pypi:requests"
+            ]
+        );
+
+        // Cargo.toml is skipped with a note; an existing requirements.txt is preserved untouched.
+        let app = dir.path().join("app");
+        fs::create_dir_all(&app).unwrap();
+        fs::write(app.join("main.rs"), "use serde::Serialize;\nfn main() {}\n").unwrap();
+        fs::write(app.join("requirements.txt"), "# nothing yet\n").unwrap();
+        fs::write(app.join("a.py"), "import flask\n").unwrap();
+        let out = write(&app, true).unwrap();
+        let status = |f: &str| {
+            out["files"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|x| x["file"] == f)
+                .map(|x| x["status"].clone())
+        };
+        assert_eq!(status("Cargo.toml"), Some("skipped".into()));
+        assert_eq!(status("requirements.txt"), Some("exists".into()));
+        assert_eq!(
+            fs::read_to_string(app.join("requirements.txt")).unwrap(),
+            "# nothing yet\n"
+        );
+    }
 }

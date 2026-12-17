@@ -24,37 +24,6 @@ fn run_footnote(state: &Path, args: &[&str]) -> (bool, Value) {
     (out.status.success(), v)
 }
 
-fn mcp_call(state: &Path, args: Value) -> Value {
-    let req = json!({
-        "jsonrpc": "2.0",
-        "id": 1,
-        "method": "tools/call",
-        "params": {
-            "name": "footnote_code",
-            "arguments": args,
-        }
-    });
-    let out = Command::new(assert_cmd::cargo::cargo_bin!("footnote"))
-        .env("FOOTNOTE_STATE_DIR", state)
-        .env("FOOTNOTE_POLICY_FILE", state.join("no-policy.json"))
-        .args([
-            "--db",
-            state.join("kb.db").to_str().unwrap(),
-            "serve",
-            "--mcp",
-        ])
-        .write_stdin(format!("{req}\n"))
-        .timeout(Duration::from_secs(120))
-        .output()
-        .unwrap();
-    assert!(
-        out.status.success(),
-        "mcp stderr: {}",
-        String::from_utf8_lossy(&out.stderr)
-    );
-    serde_json::from_slice(&out.stdout).unwrap()
-}
-
 #[test]
 fn cli_and_mcp_code_dead_reports_jcl_callers_and_dead_paragraphs() {
     let dir = tempfile::tempdir().unwrap();
@@ -116,18 +85,29 @@ fn cli_and_mcp_code_dead_reports_jcl_callers_and_dead_paragraphs() {
     assert_eq!(orphan["status_label"], "unreferenced in these sources");
     assert_eq!(orphan["callers_count"], 0);
 
-    let reply = mcp_call(&state, json!({"op": "dead", "root": root}));
+    let stranger = dir.path().join("stranger");
+    fs::create_dir_all(&stranger).unwrap();
+    let kb = state.join("kb.db");
+    let replies = crate::common::mcp_batch(
+        &state,
+        Some(&kb),
+        None,
+        &[
+            (1, "footnote_code", json!({"op": "dead", "root": root})),
+            (
+                2,
+                "footnote_code",
+                json!({"op": "dead", "root": stranger.to_str().unwrap()}),
+            ),
+        ],
+    );
+    let reply = &replies[0];
     assert_eq!(reply["result"]["isError"], false, "{reply}");
     let via_mcp: Value =
         serde_json::from_str(reply["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
     assert_eq!(via_mcp, via_cli);
 
-    let stranger = dir.path().join("stranger");
-    fs::create_dir_all(&stranger).unwrap();
-    let refused = mcp_call(
-        &state,
-        json!({"op": "dead", "root": stranger.to_str().unwrap()}),
-    );
+    let refused = &replies[1];
     assert_eq!(refused["result"]["isError"], true, "{refused}");
     assert!(refused.to_string().contains("not a project Footnote knows"));
 }

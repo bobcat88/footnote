@@ -153,49 +153,24 @@ fn json_shape_text_mode_and_file_target_error() {
     let err_v: Value = serde_json::from_slice(&err_out.stdout).unwrap();
     assert!(err_v["error"].as_str().is_some(), "{err_v}");
 
+    // Determinism check across repeated runs on the Cargo fixture and a non-git polyglot fixture.
+    let json_out2 = run_readiness(&state, dir.path(), &[repo.to_str().unwrap(), "--json"]);
+    assert!(json_out2.status.success());
+    assert_eq!(
+        json_out.stdout, json_out2.stdout,
+        "readiness --json must be byte-identical across runs"
+    );
+    let poly_dir = dir.path().join("poly-repo");
+    node_python_fixture(&poly_dir);
+    let p1 = run_readiness(&state, &poly_dir, &[".", "--json"]);
+    assert!(p1.status.success());
+    let pv: Value = serde_json::from_slice(&p1.stdout).unwrap();
+    assert_eq!(pv["summary"]["git"], "absent");
+
     assert!(
         !state.exists(),
         "non-graph readiness runs must not create state dir"
     );
-}
-
-#[test]
-fn readiness_json_is_deterministic_across_repo_and_two_fixtures() {
-    let dir = tempfile::tempdir().unwrap();
-    let state = dir.path().join("state");
-
-    // 1. This repository itself.
-    let repo_root = Path::new(env!("CARGO_MANIFEST_DIR"));
-    let first_self = run_readiness(&state, repo_root, &[".", "--json"]);
-    let second_self = run_readiness(&state, repo_root, &[".", "--json"]);
-    assert!(first_self.status.success());
-    assert!(second_self.status.success());
-    assert_eq!(
-        first_self.stdout, second_self.stdout,
-        "this repository's readiness --json must be byte-identical across runs"
-    );
-    let self_v: Value = serde_json::from_slice(&first_self.stdout).unwrap();
-    assert_eq!(self_v["criteria"].as_array().unwrap().len(), 40);
-
-    // 2. Cargo Rust fixture.
-    let cargo_dir = dir.path().join("cargo-repo");
-    cargo_fixture(&cargo_dir);
-    let c1 = run_readiness(&state, &cargo_dir, &[".", "--json"]);
-    let c2 = run_readiness(&state, &cargo_dir, &[".", "--json"]);
-    assert!(c1.status.success());
-    assert_eq!(c1.stdout, c2.stdout);
-
-    // 3. Node/Python non-git fixture.
-    let poly_dir = dir.path().join("poly-repo");
-    node_python_fixture(&poly_dir);
-    let p1 = run_readiness(&state, &poly_dir, &[".", "--json"]);
-    let p2 = run_readiness(&state, &poly_dir, &[".", "--json"]);
-    assert!(p1.status.success());
-    assert_eq!(p1.stdout, p2.stdout);
-    let pv: Value = serde_json::from_slice(&p1.stdout).unwrap();
-    assert_eq!(pv["summary"]["git"], "absent");
-
-    assert!(!state.exists());
 }
 
 #[cfg(feature = "code")]

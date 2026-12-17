@@ -1596,6 +1596,34 @@ fn agy_reread_deduplicates_slices_and_invalidates_on_change() {
         agy_reread_check_and_record_in(&ev5, tool_input_object(&ev5).unwrap(), &state_dir)
             .is_none()
     );
+
+    // 6. Missing `stepIdx` falls back to monotonic counter and still deduplicates repeats.
+    let no_step_ev = json!({
+        "hookEventName": "PreToolUse",
+        "conversationId": "conv-no-step-unit",
+        "toolCall": {
+            "name": "read_file",
+            "args": {"Path": file.to_string_lossy().to_string()}
+        }
+    });
+    assert!(
+        agy_reread_check_and_record_in(
+            &no_step_ev,
+            tool_input_object(&no_step_ev).unwrap(),
+            &state_dir,
+        )
+        .is_none()
+    );
+    let deny_no_step = agy_reread_check_and_record_in(
+        &no_step_ev,
+        tool_input_object(&no_step_ev).unwrap(),
+        &state_dir,
+    )
+    .expect("repeat read without stepIdx must be denied");
+    assert!(
+        deny_no_step.contains("unchanged since step 1"),
+        "{deny_no_step}"
+    );
 }
 
 #[test]

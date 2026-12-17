@@ -104,18 +104,8 @@ fn hook_lean_rewrites_supported_bash_and_passes_through_pipes() {
             "{tool}: {v}"
         );
     }
-}
-
-#[test]
-fn hook_lean_rewrites_antigravity_tool_calls() {
-    let state = TempDir::new().unwrap();
-    let bin_dir = assert_cmd::cargo::cargo_bin!("footnote")
-        .parent()
-        .unwrap()
-        .to_path_buf();
-
-    // 1. Antigravity PreToolUse sends `toolCall: { name: "run_command", args: { CommandLine } }`
-    //    and expects `{ "decision": "allow", "overwrite": { "CommandLine": ... } }`.
+    // Antigravity PreToolUse sends `toolCall: { name: "run_command", args: { CommandLine } }`
+    // and expects `{ "decision": "allow", "overwrite": { "CommandLine": ... } }`.
     let agy_payload = json!({
         "conversationId": "conv-123",
         "hookEventName": "PreToolUse",
@@ -171,7 +161,7 @@ fn hook_lean_rewrites_antigravity_tool_calls() {
 
     // Antigravity passthrough (nothing filtered) must emit explicit `{"decision": "allow"}`
     // because Antigravity treats a missing `decision` field as a denial.
-    let agy_chain = json!({
+    let agy_pass_ev = json!({
         "conversationId": "conv-123",
         "hookEventName": "PreToolUse",
         "toolCall": {
@@ -184,7 +174,7 @@ fn hook_lean_rewrites_antigravity_tool_calls() {
         .env("FOOTNOTE_STATE_DIR", state.path())
         .env("PATH", &bin_dir)
         .args(["hook", "lean"])
-        .write_stdin(agy_chain.to_string())
+        .write_stdin(agy_pass_ev.to_string())
         .output()
         .unwrap();
     assert!(agy_pass.status.success(), "{agy_pass:?}");
@@ -323,16 +313,24 @@ fn gain_reports_shell_savings_miss_rate_and_attrib() {
 }
 
 #[test]
-fn remove_rtk_removes_only_the_obsolete_codex_rule() {
+fn install_lean_remove_rtk_and_uninstall_lean_preserves_memory_hooks() {
     let home = TempDir::new().unwrap();
     let state = TempDir::new().unwrap();
-    let rules = home.path().join(".codex/rules/default.rules");
-    fs::create_dir_all(rules.parent().unwrap()).unwrap();
-    let before = concat!(
+    fs::create_dir_all(home.path().join(".claude")).unwrap();
+    fs::create_dir_all(home.path().join(".codex/rules")).unwrap();
+    fs::create_dir_all(home.path().join(".gemini/config")).unwrap();
+    let t3_cfg = home
+        .path()
+        .join(".t3/userdata/providers/antigravity/abc123/config");
+    fs::create_dir_all(&t3_cfg).unwrap();
+
+    // Seed legacy Codex RTK prefix rule alongside user rules to verify selective removal + backup.
+    let codex_rules = home.path().join(".codex/rules/default.rules");
+    let rules_before = concat!(
         "# Keep this comment\r\n",
         "prefix_rule(pattern=[\"cargo\", \"test\"], decision=\"allow\")\r\n",
     );
-    let legacy = concat!(
+    let rules_legacy = concat!(
         "# RTK is mandatory for these local repositories. It is installed under\r\n",
         "# C:\\example\\rtk and already present in Codex's\r\n",
         "# inherited PATH, but the elevated Windows sandbox cannot execute it directly.\r\n",
@@ -345,57 +343,12 @@ fn remove_rtk_removes_only_the_obsolete_codex_rule() {
         "    ],\r\n",
         ")\r\n",
     );
-    let after =
+    let rules_after =
         "# A rule the user added\r\nprefix_rule(pattern=[\"rtk\", \"git\"], decision=\"prompt\")";
-    let original = format!("{before}{legacy}{after}");
-    let expected = format!("{before}{after}");
-    fs::write(&rules, &original).unwrap();
+    let rules_original = format!("{rules_before}{rules_legacy}{rules_after}");
+    let rules_expected = format!("{rules_before}{rules_after}");
+    fs::write(&codex_rules, &rules_original).unwrap();
 
-    let invoke = |args: &[&str]| {
-        let output = cargo_bin_cmd!("footnote")
-            .env("USERPROFILE", home.path())
-            .env("HOME", home.path())
-            .env("FOOTNOTE_STATE_DIR", state.path())
-            .args(args)
-            .output()
-            .unwrap();
-        assert!(output.status.success(), "{output:?}");
-        serde_json::from_slice::<Value>(&output.stdout).unwrap()
-    };
-    let dry = invoke(&["install", "--remove-rtk", "--dry-run"]);
-    assert!(
-        dry["rtk_removed"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .any(|entry| { entry["what"] == "rtk prefix rule" && entry["status"] == "removed" })
-    );
-    assert_eq!(fs::read_to_string(&rules).unwrap(), original);
-    assert!(!rules.with_extension("rules.footnote-backup").exists());
-
-    invoke(&["install", "--remove-rtk"]);
-    assert_eq!(fs::read_to_string(&rules).unwrap(), expected);
-    assert_eq!(
-        fs::read_to_string(rules.with_extension("rules.footnote-backup")).unwrap(),
-        original
-    );
-
-    invoke(&["install", "--remove-rtk"]);
-    invoke(&["uninstall", "--lean"]);
-    assert_eq!(fs::read_to_string(&rules).unwrap(), expected);
-}
-
-#[test]
-fn install_lean_remove_rtk_and_uninstall_lean_preserves_memory_hooks() {
-    let home = TempDir::new().unwrap();
-    let state = TempDir::new().unwrap();
-    fs::create_dir_all(home.path().join(".claude")).unwrap();
-    fs::create_dir_all(home.path().join(".codex")).unwrap();
-    fs::create_dir_all(home.path().join(".gemini/config")).unwrap();
-    let t3_cfg = home
-        .path()
-        .join(".t3/userdata/providers/antigravity/abc123/config");
-    fs::create_dir_all(&t3_cfg).unwrap();
     let gemini_settings = home.path().join(".gemini/settings.json");
     let old_settings = json!({
         "hooks": {
@@ -436,6 +389,16 @@ fn install_lean_remove_rtk_and_uninstall_lean_preserves_memory_hooks() {
         .output()
         .unwrap();
     assert!(dry.status.success(), "{dry:?}");
+    let dry_v: Value = serde_json::from_slice(&dry.stdout).unwrap();
+    assert!(
+        dry_v["rtk_removed"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|entry| entry["what"] == "rtk prefix rule" && entry["status"] == "removed")
+    );
+    assert_eq!(fs::read_to_string(&codex_rules).unwrap(), rules_original);
+    assert!(!codex_rules.with_extension("rules.footnote-backup").exists());
     let after_dry = fs::read_to_string(&claude_settings).unwrap();
     assert!(
         after_dry.contains("rtk hook claude"),
@@ -443,7 +406,7 @@ fn install_lean_remove_rtk_and_uninstall_lean_preserves_memory_hooks() {
     );
     assert!(!after_dry.contains("hook lean"), "dry-run modified file");
 
-    // 2. Real install --lean --remove-rtk installs Lean hook and removes RTK hook.
+    // 2. Real install --lean --remove-rtk installs Lean hook and removes RTK hook + legacy Codex rule.
     let ins = cargo_bin_cmd!("footnote")
         .env("USERPROFILE", home.path())
         .env("HOME", home.path())
@@ -452,6 +415,11 @@ fn install_lean_remove_rtk_and_uninstall_lean_preserves_memory_hooks() {
         .output()
         .unwrap();
     assert!(ins.status.success(), "{ins:?}");
+    assert_eq!(fs::read_to_string(&codex_rules).unwrap(), rules_expected);
+    assert_eq!(
+        fs::read_to_string(codex_rules.with_extension("rules.footnote-backup")).unwrap(),
+        rules_original
+    );
     let after_ins = fs::read_to_string(&claude_settings).unwrap();
     assert!(
         !after_ins.contains("rtk hook claude"),
@@ -495,7 +463,7 @@ fn install_lean_remove_rtk_and_uninstall_lean_preserves_memory_hooks() {
         .env("USERPROFILE", home.path())
         .env("HOME", home.path())
         .env("FOOTNOTE_STATE_DIR", state.path())
-        .args(["install", "--lean"])
+        .args(["install", "--lean", "--remove-rtk"])
         .output()
         .unwrap();
     assert!(ins2.status.success());
@@ -509,7 +477,7 @@ fn install_lean_remove_rtk_and_uninstall_lean_preserves_memory_hooks() {
         "{v2}"
     );
 
-    // 4. uninstall --lean removes only Lean hooks, keeping Memory hooks intact.
+    // 4. uninstall --lean removes only Lean hooks, keeping Memory hooks and user Codex rules intact.
     let un = cargo_bin_cmd!("footnote")
         .env("USERPROFILE", home.path())
         .env("HOME", home.path())
@@ -518,6 +486,7 @@ fn install_lean_remove_rtk_and_uninstall_lean_preserves_memory_hooks() {
         .output()
         .unwrap();
     assert!(un.status.success(), "{un:?}");
+    assert_eq!(fs::read_to_string(&codex_rules).unwrap(), rules_expected);
     let mut expected = old_settings;
     expected["hooks"]["BeforeTool"][0]["hooks"]
         .as_array_mut()
@@ -555,7 +524,7 @@ fn gain_missed_ranks_uncovered_prefixes_without_leaking_arguments_or_payloads() 
     let today = time::OffsetDateTime::now_utc().date().to_string();
     let ts = format!("{today}T08:00:00Z");
 
-    // Claude transcript: a covered command and three uncovered calls with private arguments.
+    // Claude transcript: covered + uncovered Bash and PowerShell calls with private arguments.
     let claude_lines = [
         json!({
             "type": "assistant",
@@ -564,7 +533,9 @@ fn gain_missed_ranks_uncovered_prefixes_without_leaking_arguments_or_payloads() 
                 {"type": "tool_use", "id": "t1", "name": "Bash", "input": {"command": "cargo test --workspace"}},
                 {"type": "tool_use", "id": "t2", "name": "Bash", "input": {"command": "cd /private/secret-repo && gh api repos/org/priv/issues?secret=LEAK_ARG_1 | sort"}},
                 {"type": "tool_use", "id": "t3", "name": "Bash", "input": {"command": "curl -H 'X-Token: LEAK_HEADER' https://internal.example/v1"}},
-                {"type": "tool_use", "id": "t4", "name": "Bash", "input": {"command": "git diff | sort && cat /private/secret-repo"}}
+                {"type": "tool_use", "id": "t4", "name": "Bash", "input": {"command": "git diff | sort && cat /private/secret-repo"}},
+                {"type": "tool_use", "id": "p1", "name": "PowerShell", "input": {"command": "git status"}},
+                {"type": "tool_use", "id": "p2", "name": "PowerShell", "input": {"command": "git diff | Sort-Object"}}
             ]}
         }),
         json!({
@@ -574,7 +545,9 @@ fn gain_missed_ranks_uncovered_prefixes_without_leaking_arguments_or_payloads() 
                 {"type": "tool_result", "tool_use_id": "t1", "content": "x".repeat(9000)},
                 {"type": "tool_result", "tool_use_id": "t2", "content": format!("SECRET_PAYLOAD_BODY_{}", "a".repeat(6000))},
                 {"type": "tool_result", "tool_use_id": "t3", "content": format!("RAW_HTTP_BODY_{}", "b".repeat(1500))},
-                {"type": "tool_result", "tool_use_id": "t4", "content": "fallback output"}
+                {"type": "tool_result", "tool_use_id": "t4", "content": "fallback output"},
+                {"type": "tool_result", "tool_use_id": "p1", "content": "On branch main\n"},
+                {"type": "tool_result", "tool_use_id": "p2", "content": "diff output"}
             ]}
         }),
     ];
@@ -676,10 +649,11 @@ fn gain_missed_ranks_uncovered_prefixes_without_leaking_arguments_or_payloads() 
     let raw_out = String::from_utf8(out.stdout).unwrap();
     let v: Value = serde_json::from_str(&raw_out).unwrap();
     let m = &v["missed"];
-    assert_eq!(m["total_shell_calls"], 8, "{v}");
-    assert_eq!(m["covered_calls"], 3, "{v}");
-    assert_eq!(m["uncovered_calls"], 5, "{v}");
-    assert_eq!(m["by_agent"]["claude-code"]["uncovered_calls"], 3, "{v}");
+    assert_eq!(m["total_shell_calls"], 10, "{v}");
+    assert_eq!(m["covered_calls"], 4, "{v}");
+    assert_eq!(m["uncovered_calls"], 6, "{v}");
+    assert_eq!(m["by_agent"]["claude-code"]["covered_calls"], 2, "{v}");
+    assert_eq!(m["by_agent"]["claude-code"]["uncovered_calls"], 4, "{v}");
     assert_eq!(m["by_agent"]["codex"]["covered_calls"], 1, "{v}");
     assert_eq!(m["by_agent"]["antigravity"]["covered_calls"], 1, "{v}");
 
@@ -690,6 +664,7 @@ fn gain_missed_ranks_uncovered_prefixes_without_leaking_arguments_or_payloads() 
     assert_eq!(top[2]["prefix"], "kubectl get");
     assert_eq!(top[3]["prefix"], "curl");
     assert_eq!(top[4]["prefix"], "git diff");
+    assert_eq!(top[4]["calls"], 2);
 
     // Privacy invariant: zero arguments, paths, headers, or raw payloads may appear in the report.
     for forbidden in [
@@ -709,58 +684,4 @@ fn gain_missed_ranks_uncovered_prefixes_without_leaking_arguments_or_payloads() 
             "forbidden token `{forbidden}` leaked into gain --missed output:\n{raw_out}"
         );
     }
-}
-
-#[test]
-fn gain_missed_counts_claude_powershell_tool_calls_like_bash() {
-    let home = TempDir::new().unwrap();
-    let state = TempDir::new().unwrap();
-    let claude_proj = home.path().join(".claude/projects/demo");
-    fs::create_dir_all(&claude_proj).unwrap();
-    let ts = format!("{}T08:00:00Z", time::OffsetDateTime::now_utc().date());
-
-    let lines = [
-        json!({
-            "type": "assistant",
-            "timestamp": ts,
-            "message": {"content": [
-                {"type": "tool_use", "id": "p1", "name": "PowerShell", "input": {"command": "git status"}},
-                {"type": "tool_use", "id": "p2", "name": "PowerShell", "input": {"command": "git diff | Sort-Object"}}
-            ]}
-        }),
-        json!({
-            "type": "user",
-            "timestamp": ts,
-            "message": {"content": [
-                {"type": "tool_result", "tool_use_id": "p1", "content": "On branch main\n"},
-                {"type": "tool_result", "tool_use_id": "p2", "content": "diff output"}
-            ]}
-        }),
-    ];
-    fs::write(
-        claude_proj.join("session.jsonl"),
-        lines
-            .iter()
-            .map(|v| v.to_string() + "\n")
-            .collect::<String>(),
-    )
-    .unwrap();
-
-    let out = cargo_bin_cmd!("footnote")
-        .env("USERPROFILE", home.path())
-        .env("HOME", home.path())
-        .env("CLAUDE_CONFIG_DIR", home.path().join(".claude"))
-        .env("CODEX_HOME", home.path().join(".codex"))
-        .env("GEMINI_HOME", home.path().join(".gemini"))
-        .env("FOOTNOTE_STATE_DIR", state.path())
-        .args(["gain", "--missed", "--days", "7"])
-        .output()
-        .unwrap();
-    assert!(out.status.success(), "{out:?}");
-    let v: Value = serde_json::from_slice(&out.stdout).unwrap();
-    let m = &v["missed"];
-    assert_eq!(m["total_shell_calls"], 2, "{v}");
-    assert_eq!(m["covered_calls"], 1, "{v}");
-    assert_eq!(m["uncovered_calls"], 1, "{v}");
-    assert_eq!(m["top_uncovered"][0]["prefix"], "git diff", "{v}");
 }

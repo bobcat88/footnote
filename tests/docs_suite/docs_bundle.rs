@@ -1,11 +1,45 @@
 //! `footnote docs bundle|install`: signed prebuilt indexes (#309). No network: bundles are files.
 use assert_cmd::Command;
 use serde_json::Value;
-use std::{fs, path::Path};
+use std::{fs, path::Path, sync::OnceLock};
 
 struct Env {
     _t: tempfile::TempDir,
     root: std::path::PathBuf,
+}
+
+struct SharedBundle {
+    bytes: Vec<u8>,
+    public_key: String,
+    secret_key_hex: String,
+    other_public_key: String,
+}
+
+fn shared_bundle() -> &'static SharedBundle {
+    static BUNDLE: OnceLock<SharedBundle> = OnceLock::new();
+    BUNDLE.get_or_init(|| {
+        let (env, src, public_key) = setup(true);
+        let b = build(&env, &src);
+        let bytes = fs::read(&b).unwrap();
+        let secret_key_hex = fs::read_to_string(env.root.join("key.hex")).unwrap();
+        let other_public_key = ok(
+            &src,
+            &[
+                "docs",
+                "keygen",
+                env.root.join("other.hex").to_str().unwrap(),
+            ],
+        )["public_key"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        SharedBundle {
+            bytes,
+            public_key,
+            secret_key_hex,
+            other_public_key,
+        }
+    })
 }
 
 fn footnote(state: &Path, args: &[&str]) -> std::process::Output {
@@ -97,10 +131,13 @@ fn dest(env: &Env) -> std::path::PathBuf {
 }
 
 #[test]
-fn good_bundle_installs_and_lists() {
-    let (env, src, public) = setup(true);
-    let b = build(&env, &src);
-    let d = dest(&env);
+fn good_bundle_installs_lists_and_is_searchable() {
+    let sb = shared_bundle();
+    let t = tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR")).unwrap();
+    let b = t.path().join("acme.fnbundle");
+    fs::write(&b, &sb.bytes).unwrap();
+    let d = t.path().join("dst-state");
+    let started = std::time::Instant::now();
     let r = ok(
         &d,
         &[
@@ -108,14 +145,17 @@ fn good_bundle_installs_and_lists() {
             "install",
             b.to_str().unwrap(),
             "--trust-key",
-            &public,
+            &sb.public_key,
         ],
     );
+    assert!(started.elapsed().as_secs() < 5, "{:?}", started.elapsed());
     assert_eq!(r["installed"], "acme", "{r}");
     let l = ok(&d, &["docs", "list"]);
     assert_eq!(l["docs"][0]["site"], "acme", "{l}");
     assert_eq!(l["docs"][0]["pages"], 1, "{l}");
     assert_eq!(ok(&d, &["corpora"])["corpora"].as_array().unwrap().len(), 1);
+    let hit = ok(&d, &["find", "connections pool"]).to_string();
+    assert!(hit.contains("reused from the pool"), "{hit}");
     // Installing again does not overwrite.
     assert!(
         err(
@@ -125,7 +165,7 @@ fn good_bundle_installs_and_lists() {
                 "install",
                 b.to_str().unwrap(),
                 "--trust-key",
-                &public
+                &sb.public_key
             ]
         )
         .contains("already installed")
@@ -134,12 +174,12 @@ fn good_bundle_installs_and_lists() {
 
 #[test]
 fn tampered_database_manifest_and_wrong_key_are_rejected() {
-    let (env, src, public) = setup(true);
-    let b = build(&env, &src);
-    let d = dest(&env);
-    let good = fs::read(&b).unwrap();
+    let sb = shared_bundle();
+    let dir = tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR")).unwrap();
+    let d = dir.path().join("dst-state");
+    let good = sb.bytes.clone();
     let t = |bytes: Vec<u8>, key: &str| {
-        let p = env.root.join("t.fnbundle");
+        let p = dir.path().join("t.fnbundle");
         fs::write(&p, bytes).unwrap();
         err(
             &d,
@@ -149,39 +189,29 @@ fn tampered_database_manifest_and_wrong_key_are_rejected() {
     // Last byte of the database.
     let mut db = good.clone();
     *db.last_mut().unwrap() ^= 1;
-    assert!(t(db, &public).contains("hash does not match"));
+    assert!(t(db, &sb.public_key).contains("hash does not match"));
     // A byte inside the manifest (the sha256 text), signature no longer fits.
     let mut mf = good.clone();
     mf[20] ^= 1;
-    assert!(t(mf, &public).contains("signature"));
+    assert!(t(mf, &sb.public_key).contains("signature"));
     // Signed by a key nobody trusts.
-    let other = ok(
-        &src,
-        &[
-            "docs",
-            "keygen",
-            env.root.join("other.hex").to_str().unwrap(),
-        ],
-    )["public_key"]
-        .as_str()
-        .unwrap()
-        .to_string();
-    assert!(t(good, &other).contains("signature"));
+    assert!(t(good, &sb.other_public_key).contains("signature"));
     assert!(!d.join("docs/acme/1.0.db").exists());
 }
 
 #[test]
 fn manifest_names_cannot_leave_the_cache() {
-    let (env, src, public) = setup(true);
-    let b = build(&env, &src);
+    let sb = shared_bundle();
+    let dir = tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR")).unwrap();
     // Re-sign a manifest whose library climbs out, with a key the destination trusts: still refused.
-    let bytes = fs::read(&b).unwrap();
+    let bytes = &sb.bytes;
     let len = u32::from_be_bytes(bytes[10..14].try_into().unwrap()) as usize;
     let m = String::from_utf8(bytes[14..14 + len].to_vec())
         .unwrap()
         .replace("\"acme\"", "\"../../evil\"");
-    let key = env.root.join("key.hex");
-    let forged = env.root.join("forged.fnbundle");
+    let key = dir.path().join("key.hex");
+    fs::write(&key, &sb.secret_key_hex).unwrap();
+    let forged = dir.path().join("forged.fnbundle");
     // Build the forged file through the same signer: write a bundle by hand using `docs bundle`'s layout.
     let sig = sign(&key, m.as_bytes());
     let mut out = bytes[..10].to_vec();
@@ -190,7 +220,7 @@ fn manifest_names_cannot_leave_the_cache() {
     out.extend(sig);
     out.extend(&bytes[14 + len + 64..]);
     fs::write(&forged, out).unwrap();
-    let d = dest(&env);
+    let d = dir.path().join("dst-state");
     assert!(
         err(
             &d,
@@ -199,13 +229,13 @@ fn manifest_names_cannot_leave_the_cache() {
                 "install",
                 forged.to_str().unwrap(),
                 "--trust-key",
-                &public
+                &sb.public_key
             ]
         )
         .contains("plain cache name")
     );
     assert!(
-        !env.root.join("evil").exists()
+        !dir.path().join("evil").exists()
             && !d.join("docs").join("..").join("..").join("evil").exists()
     );
 }
@@ -258,29 +288,6 @@ fn non_redistributable_or_unrecorded_licence_is_refused_at_build() {
         ],
     );
     assert!(msg.contains("no licence recorded"), "{msg}");
-}
-
-#[test]
-fn installed_bundle_is_searchable_and_installs_in_seconds() {
-    let (env, src, public) = setup(true);
-    let b = build(&env, &src);
-    let d = dest(&env);
-    let t = std::time::Instant::now();
-    ok(
-        &d,
-        &[
-            "docs",
-            "install",
-            b.to_str().unwrap(),
-            "--trust-key",
-            &public,
-        ],
-    );
-    let took = t.elapsed();
-    println!("bundle install took {took:?}");
-    assert!(took.as_secs() < 5, "{took:?}");
-    let hit = ok(&d, &["find", "connections pool"]).to_string();
-    assert!(hit.contains("reused from the pool"), "{hit}");
 }
 
 #[test]

@@ -1655,3 +1655,114 @@ fn pre_tool_use_jit_doc_hints_emit_once_per_session_and_respect_budget() {
         st.docs_shown
     );
 }
+
+/// #45: `rules/lean/LEAN-B.md` must declare the ordered code ladder, never-cut invariants,
+/// diff-sized edits / no tool recaps, all four prose levels, explicit durable-prose exclusions,
+/// and strong-to-cheap mechanical routing.
+#[test]
+fn lean_b_markdown_enforces_all_issue_45_rule_invariants() {
+    let doc = include_str!("../../../rules/lean/LEAN-B.md").replace("\r\n", "\n");
+    let lower = doc.to_ascii_lowercase();
+
+    assert!(
+        lower.contains("not on by default"),
+        "LEAN-B.md must state opt-in status:\n{doc}"
+    );
+
+    let ladder_start = doc.find("## 1. Code ladder").expect("section 1 missing");
+    let never_cut_start = doc.find("## 2. Never cut").expect("section 2 missing");
+    let ladder = doc[ladder_start..never_cut_start].to_ascii_lowercase();
+
+    let reuse = ladder.find("2. reuse").expect("reuse rung missing");
+    let platform = ladder
+        .find("3. use the language or platform standard library")
+        .expect("platform rung missing");
+    let one_line = ladder.find("5. one line").expect("one-line rung missing");
+    let minimum = ladder
+        .find("6. otherwise the minimum code")
+        .expect("minimum-code rung missing");
+    let shortcut = ladder
+        .find("shortcut: <the limit>, <when to upgrade>")
+        .expect("shortcut comment rule missing");
+    assert!(
+        reuse < platform && platform < one_line && one_line < minimum && minimum < shortcut,
+        "code ladder rungs must stay ordered: reuse={reuse}, platform={platform}, one_line={one_line}, minimum={minimum}, shortcut={shortcut}"
+    );
+
+    for required in [
+        "new public behavior",
+        "narrow or single-function fix adds no test files unless the user asks",
+        "before full-suite discovery",
+    ] {
+        assert!(
+            ladder.contains(required),
+            "code ladder missing `{required}`:\n{ladder}"
+        );
+    }
+
+    let edits_start = doc
+        .find("## 3. Edits, not rewrites")
+        .expect("section 3 missing");
+    let never_cut = doc[never_cut_start..edits_start].to_ascii_lowercase();
+    for required in [
+        "input validation",
+        "error handling",
+        "security",
+        "accessibility",
+    ] {
+        assert!(
+            never_cut.contains(required),
+            "Never cut section missing `{required}`:\n{never_cut}"
+        );
+    }
+
+    let prose_start = doc.find("## 4. Prose levels").expect("section 4 missing");
+    let edits = doc[edits_start..prose_start].to_ascii_lowercase();
+    for required in [
+        "edit the lines that change",
+        "do not reprint a file the user can open",
+        "no recap of tool output",
+        "no restating the question",
+    ] {
+        assert!(
+            edits.contains(required),
+            "Edits section missing `{required}`:\n{edits}"
+        );
+    }
+
+    let routing_start = doc.find("## 5. Routing").expect("section 5 missing");
+    let prose = doc[prose_start..routing_start].to_ascii_lowercase();
+    for level in ["| off |", "| lite |", "| full |", "| ultra |"] {
+        assert!(
+            prose.contains(level),
+            "Prose levels table missing `{level}`:\n{prose}"
+        );
+    }
+    for exclusion in [
+        "documentation",
+        "commit messages",
+        "pr and issue bodies",
+        "changelog entries",
+        "release notes",
+        "user-facing text",
+        "safety warnings",
+    ] {
+        assert!(
+            prose.contains(exclusion),
+            "Prose exclusions missing `{exclusion}`:\n{prose}"
+        );
+    }
+
+    let routing = doc[routing_start..].to_ascii_lowercase();
+    for required in [
+        "strong model",
+        "mechanical",
+        "cheap model",
+        "do not route design, debugging or review",
+    ] {
+        assert!(
+            routing.contains(required),
+            "Routing section missing `{required}`:\n{routing}"
+        );
+    }
+}

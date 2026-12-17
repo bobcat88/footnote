@@ -1814,4 +1814,73 @@ mod tests {
             "allow_fs_read must be evaluated unconditionally even when root is omitted/null"
         );
     }
+
+    #[cfg(feature = "memory")]
+    #[test]
+    fn build_enforces_utf8_byte_budget_sweep_and_markdown_parity() {
+        let dir = tempfile::tempdir().unwrap();
+        let repo = dir.path().join("budget-repo");
+        std::fs::create_dir_all(repo.join("src")).unwrap();
+        std::fs::write(repo.join("src/core.rs"), "pub fn run_budget_test() {}\n").unwrap();
+        let mem_db = dir.path().join("memory.db");
+        {
+            let mut c = crate::app::open(&mem_db, true).unwrap();
+            let mut batch = Vec::new();
+            for i in 0..18 {
+                batch.push(json!({
+                    "text": format!(
+                        "Décision verrouillée #{i} — règle d'architecture importante sur src/core.rs avec détail étendu pour dépasser largement le budget strict ({}).",
+                        "x".repeat(120)
+                    ),
+                    "kind": if i % 2 == 0 { "fix" } else { "fact" },
+                    "scope": "budget-repo",
+                    "observed_at": format!("2026-11-{:02}", 1 + (i % 25)),
+                    "tags": if i < 6 { json!(["locked"]) } else { json!([]) },
+                    "code": ["src/core.rs"]
+                }));
+            }
+            crate::memory::remember(&mut c, &Value::Array(batch), &[], "cli").unwrap();
+        }
+        for budget in [256usize, 512, 1024, 1800, 2048] {
+            let json_res = build(&PackOptions {
+                task: "Audit run_budget_test in src/core.rs for UTF-8 truncation".into(),
+                root: repo.clone(),
+                files: vec!["src/core.rs".into()],
+                project: Some("budget-repo".into()),
+                budget,
+                db: Some(mem_db.clone()),
+                format: OutputFormat::Json,
+                allow_fs_read: true,
+            })
+            .unwrap();
+            let packet = json_res["packet"].as_str().unwrap();
+            assert!(
+                packet.len() <= budget,
+                "JSON packet exceeded budget {budget}: got {} bytes\n{packet}",
+                packet.len()
+            );
+            assert_eq!(
+                json_res["packet_bytes"].as_u64().unwrap() as usize,
+                packet.len()
+            );
+            if budget <= 1800 {
+                assert_eq!(
+                    json_res["truncated"], true,
+                    "expected truncation at budget={budget}"
+                );
+            }
+            let md_res = build(&PackOptions {
+                task: "Audit run_budget_test in src/core.rs for UTF-8 truncation".into(),
+                root: repo.clone(),
+                files: vec!["src/core.rs".into()],
+                project: Some("budget-repo".into()),
+                budget,
+                db: Some(mem_db.clone()),
+                format: OutputFormat::Markdown,
+                allow_fs_read: true,
+            })
+            .unwrap();
+            assert_eq!(md_res["packet"].as_str().unwrap(), packet);
+        }
+    }
 }

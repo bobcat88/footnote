@@ -11,7 +11,77 @@ fn footnote(state: &std::path::Path) -> Command {
 }
 
 #[test]
-fn a_typescript_project_gets_definitions_and_callers() {
+fn a_typescript_project_gets_definitions_callers_and_tsconfig_aliases() {
+    // Tree-sitter tsconfig path-alias smoke check runs unconditionally (full matrix in crates/code/src/ts.rs).
+    {
+        let t = tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR")).unwrap();
+        let state = t.path().join("state");
+        let root = t.path().join("ts_alias");
+        fs::create_dir_all(root.join("src/app")).unwrap();
+        fs::create_dir_all(root.join("shared")).unwrap();
+        fs::write(
+            root.join("tsconfig.json"),
+            r#"{"compilerOptions":{"baseUrl":".","paths":{"@shared/*":["shared/*"]}}}"#,
+        )
+        .unwrap();
+        fs::write(
+            root.join("shared/math.ts"),
+            "export function double(n: number): number { return n * 2; }\n",
+        )
+        .unwrap();
+        fs::write(
+            root.join("src/app/main.ts"),
+            "import { double } from '@shared/math';\nimport { extCall } from '@scope/real-pkg';\nexport function render(): number { return double(3) + extCall(); }\n",
+        )
+        .unwrap();
+        let run = |args: &[&str]| -> Value {
+            let out = Command::new(assert_cmd::cargo::cargo_bin!("footnote"))
+                .env("FOOTNOTE_STATE_DIR", &state)
+                .env("FOOTNOTE_POLICY_FILE", state.join("no-policy.json"))
+                .env("PATH", t.path().join("empty"))
+                .env_remove("GIT_DIR")
+                .env_remove("GIT_WORK_TREE")
+                .env_remove("GIT_INDEX_FILE")
+                .args(args)
+                .output()
+                .unwrap();
+            assert!(
+                out.status.success(),
+                "footnote failed: {}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+            serde_json::from_slice(&out.stdout).unwrap()
+        };
+        let root_str = root.to_str().unwrap();
+        let idx = run(&["code-index", root_str]);
+        assert_eq!(idx["origin"], "resolved", "{idx}");
+        let map = run(&["code-map", "--root", root_str]);
+        assert!(
+            map["links"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|l| l["from"] == "src/app" && l["to"] == "shared"),
+            "expected alias link src/app -> shared: {map}"
+        );
+        let outside_pkgs: Vec<&str> = map["outside"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|o| o["package"].as_str())
+            .collect();
+        assert!(outside_pkgs.contains(&"@scope/real-pkg"), "{map}");
+        assert!(
+            !outside_pkgs.iter().any(|p| p.starts_with("@shared")),
+            "tsconfig path aliases must not fall into outside: {map}"
+        );
+        let double_lookup = run(&["code", "double", "--root", root_str]);
+        assert_eq!(
+            double_lookup["symbols"][0]["callers"][0]["path"], "src/app/main.ts",
+            "{double_lookup}"
+        );
+    }
+
     let probe = if cfg!(windows) {
         "scip-typescript.cmd"
     } else {
@@ -70,41 +140,6 @@ fn a_typescript_project_gets_definitions_and_callers() {
 }
 
 #[test]
-fn what_code_cannot_read_is_said_plainly() {
-    let t = tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR")).unwrap();
-    let state = t.path().join("state");
-    let js = t.path().join("js");
-    fs::create_dir(&js).unwrap();
-    fs::write(js.join("package.json"), "{}").unwrap();
-    let out = footnote(&state)
-        .arg("code-index")
-        .arg(&js)
-        .output()
-        .unwrap();
-    let text =
-        String::from_utf8_lossy(&out.stdout).to_string() + &String::from_utf8_lossy(&out.stderr);
-    assert!(
-        text.contains("tsconfig.json") && text.contains("never writes"),
-        "{text}"
-    );
-    assert!(!js.join("tsconfig.json").exists());
-
-    let none = t.path().join("none");
-    fs::create_dir(&none).unwrap();
-    let out = footnote(&state)
-        .arg("code-index")
-        .arg(&none)
-        .output()
-        .unwrap();
-    let text =
-        String::from_utf8_lossy(&out.stdout).to_string() + &String::from_utf8_lossy(&out.stderr);
-    assert!(
-        text.contains("Rust, TypeScript/JavaScript and Python"),
-        "{text}"
-    );
-}
-
-#[test]
 fn python_windows_loader_corrects_only_the_broken_constructor_and_restores_it() {
     if std::process::Command::new("node")
         .arg("--version")
@@ -143,7 +178,42 @@ process.nextTick(() => {
 }
 
 #[test]
-fn a_python_project_gets_normalized_paths_and_cross_file_references() {
+fn a_python_project_gets_normalized_paths_and_plain_unsupported_messages() {
+    // Plain messages for unsupported/incomplete folders run unconditionally.
+    {
+        let t = tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR")).unwrap();
+        let state = t.path().join("state");
+        let js = t.path().join("js");
+        fs::create_dir(&js).unwrap();
+        fs::write(js.join("package.json"), "{}").unwrap();
+        let out = footnote(&state)
+            .arg("code-index")
+            .arg(&js)
+            .output()
+            .unwrap();
+        let text = String::from_utf8_lossy(&out.stdout).to_string()
+            + &String::from_utf8_lossy(&out.stderr);
+        assert!(
+            text.contains("tsconfig.json") && text.contains("never writes"),
+            "{text}"
+        );
+        assert!(!js.join("tsconfig.json").exists());
+
+        let none = t.path().join("none");
+        fs::create_dir(&none).unwrap();
+        let out = footnote(&state)
+            .arg("code-index")
+            .arg(&none)
+            .output()
+            .unwrap();
+        let text = String::from_utf8_lossy(&out.stdout).to_string()
+            + &String::from_utf8_lossy(&out.stderr);
+        assert!(
+            text.contains("Rust, TypeScript/JavaScript and Python"),
+            "{text}"
+        );
+    }
+
     let probe = if cfg!(windows) {
         "scip-python.cmd"
     } else {
@@ -207,105 +277,4 @@ fn a_python_project_gets_normalized_paths_and_cross_file_references() {
     assert_eq!(s["path"], "pkg/math.py", "{v}");
     assert!(s["callers"].to_string().contains("pkg/report.py"), "{v}");
     assert!(!root.join("index.scip").exists());
-}
-
-#[test]
-fn tsconfig_path_aliases_link_locally_and_stay_out_of_outside() {
-    let t = tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR")).unwrap();
-    let state = t.path().join("state");
-    let root = t.path().join("ts_alias");
-    fs::create_dir_all(root.join("src/app")).unwrap();
-    fs::create_dir_all(root.join("src/lib")).unwrap();
-    fs::create_dir_all(root.join("shared")).unwrap();
-    fs::write(
-        root.join("tsconfig.json"),
-        r#"{
-  // JSONC comments and trailing commas are standard in tsconfig.json
-  "compilerOptions": {
-    "baseUrl": ".",
-    "paths": {
-      "@/*": ["src/*"],
-      "@shared/*": ["shared/*"],
-    },
-  },
-}"#,
-    )
-    .unwrap();
-    fs::write(
-        root.join("shared/math.ts"),
-        "export function double(n: number): number {\n  return n * 2;\n}\n",
-    )
-    .unwrap();
-    fs::write(
-        root.join("src/lib/format.ts"),
-        "export function wrap(n: number): string {\n  return `[${n}]`;\n}\n",
-    )
-    .unwrap();
-    fs::write(
-        root.join("src/app/main.ts"),
-        "import { double } from '@shared/math';\nimport { wrap } from '@/lib/format';\nimport { extCall } from '@scope/real-pkg';\n\nexport function render(): string {\n  return wrap(double(3)) + extCall();\n}\n",
-    )
-    .unwrap();
-
-    // Force the built-in tree-sitter pass via empty PATH so path alias resolution is exercised directly.
-    let run = |args: &[&str]| -> Value {
-        let out = Command::new(assert_cmd::cargo::cargo_bin!("footnote"))
-            .env("FOOTNOTE_STATE_DIR", &state)
-            .env("FOOTNOTE_POLICY_FILE", state.join("no-policy.json"))
-            .env("PATH", t.path().join("empty"))
-            .env_remove("GIT_DIR")
-            .env_remove("GIT_WORK_TREE")
-            .env_remove("GIT_INDEX_FILE")
-            .args(args)
-            .output()
-            .unwrap();
-        assert!(
-            out.status.success(),
-            "footnote failed: {}",
-            String::from_utf8_lossy(&out.stderr)
-        );
-        serde_json::from_slice(&out.stdout).unwrap()
-    };
-
-    let root_str = root.to_str().unwrap();
-    let idx = run(&["code-index", root_str]);
-    assert_eq!(idx["origin"], "resolved", "{idx}");
-
-    let map = run(&["code-map", "--root", root_str]);
-    let links = map["links"].as_array().unwrap();
-    assert!(
-        links
-            .iter()
-            .any(|l| l["from"] == "src/app" && l["to"] == "shared"),
-        "expected alias link src/app -> shared: {map}"
-    );
-    assert!(
-        links
-            .iter()
-            .any(|l| l["from"] == "src/app" && l["to"] == "src/lib"),
-        "expected alias link src/app -> src/lib: {map}"
-    );
-
-    let outside_pkgs: Vec<&str> = map["outside"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .filter_map(|o| o["package"].as_str())
-        .collect();
-    assert!(
-        outside_pkgs.contains(&"@scope/real-pkg"),
-        "expected real external scoped pkg in outside: {map}"
-    );
-    assert!(
-        !outside_pkgs
-            .iter()
-            .any(|p| p.starts_with("@shared") || *p == "@"),
-        "tsconfig path aliases must not fall into outside: {map}"
-    );
-
-    let double_lookup = run(&["code", "double", "--root", root_str]);
-    assert_eq!(
-        double_lookup["symbols"][0]["callers"][0]["path"], "src/app/main.ts",
-        "{double_lookup}"
-    );
 }

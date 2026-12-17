@@ -24,36 +24,6 @@ fn run_footnote(state: &Path, args: &[&str]) -> (bool, Value) {
     (out.status.success(), v)
 }
 
-fn mcp_call(state: &Path, args: Value) -> Value {
-    let req = json!({
-        "jsonrpc": "2.0",
-        "id": 1,
-        "method": "tools/call",
-        "params": {
-            "name": "footnote_code",
-            "arguments": args,
-        }
-    });
-    let out = Command::new(assert_cmd::cargo::cargo_bin!("footnote"))
-        .env("FOOTNOTE_STATE_DIR", state)
-        .env("FOOTNOTE_POLICY_FILE", state.join("no-policy.json"))
-        .args([
-            "--db",
-            state.join("kb.db").to_str().unwrap(),
-            "serve",
-            "--mcp",
-        ])
-        .write_stdin(format!("{req}\n"))
-        .output()
-        .unwrap();
-    assert!(
-        out.status.success(),
-        "mcp stderr: {}",
-        String::from_utf8_lossy(&out.stderr)
-    );
-    serde_json::from_slice(&out.stdout).unwrap()
-}
-
 fn build_sample_repo(repo: &Path) {
     fs::create_dir_all(repo.join("src")).unwrap();
     fs::create_dir_all(repo.join("db")).unwrap();
@@ -161,19 +131,36 @@ fn cli_and_mcp_io_map_extracts_all_categories_and_scopes_by_target() {
         .collect();
     assert_eq!(sym_routes, vec!["GET /health"], "{sym_io}");
 
-    // MCP footnote_code(op="io") returns the same structured map for indexed projects.
-    let reply = mcp_call(&state, json!({"op": "io", "root": root}));
+    // Batch all 3 MCP `footnote_code(op="io")` calls over one server stream.
+    let stranger = dir.path().join("stranger");
+    fs::create_dir_all(&stranger).unwrap();
+    let kb = state.join("kb.db");
+    let replies = crate::common::mcp_batch(
+        &state,
+        Some(&kb),
+        None,
+        &[
+            (1, "footnote_code", json!({"op": "io", "root": root})),
+            (
+                2,
+                "footnote_code",
+                json!({"op": "io", "root": root, "target": "src/api.rs", "limit": 1}),
+            ),
+            (
+                3,
+                "footnote_code",
+                json!({"op": "io", "root": stranger.to_str().unwrap()}),
+            ),
+        ],
+    );
+    let reply = &replies[0];
     assert_eq!(reply["result"]["isError"], false, "{reply}");
     let mcp_payload: Value =
         serde_json::from_str(reply["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
     assert_eq!(mcp_payload["counts"], via_cli["counts"]);
     assert_eq!(mcp_payload["routes"], via_cli["routes"]);
 
-    // MCP target + limit work cleanly.
-    let scoped_reply = mcp_call(
-        &state,
-        json!({"op": "io", "root": root, "target": "src/api.rs", "limit": 1}),
-    );
+    let scoped_reply = &replies[1];
     assert_eq!(scoped_reply["result"]["isError"], false, "{scoped_reply}");
     let scoped: Value = serde_json::from_str(
         scoped_reply["result"]["content"][0]["text"]
@@ -184,13 +171,7 @@ fn cli_and_mcp_io_map_extracts_all_categories_and_scopes_by_target() {
     assert!(scoped["files"].as_array().unwrap().len() <= 1);
     assert_eq!(scoped["truncated"], true);
 
-    // MCP refuses unknown/unindexed folders.
-    let stranger = dir.path().join("stranger");
-    fs::create_dir_all(&stranger).unwrap();
-    let refused = mcp_call(
-        &state,
-        json!({"op": "io", "root": stranger.to_str().unwrap()}),
-    );
+    let refused = &replies[2];
     assert_eq!(refused["result"]["isError"], true, "{refused}");
     assert!(refused.to_string().contains("not a project Footnote knows"));
 }

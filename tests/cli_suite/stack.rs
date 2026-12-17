@@ -23,12 +23,40 @@ fn lib<'a>(v: &'a Value, name: &str) -> &'a Value {
         .unwrap_or_else(|| panic!("{name} in {v}"))
 }
 
-/// Manifests win, a lockfile pins the version, the result is recorded, and a re-run reports only the difference.
+/// Manifests win, lockfiles pin versions, reruns diff only changes, and an empty folder asks one question
+/// and persists `--library` answers with source `user`.
 #[test]
-fn manifests_are_recorded_and_a_rerun_reports_only_the_difference() {
+fn manifests_diff_and_empty_folder_answer() {
     let dir = tempfile::tempdir().unwrap();
-    let (state, p) = (dir.path().join("state"), dir.path().join("app"));
+    let (state, empty, p) = (
+        dir.path().join("state"),
+        dir.path().join("empty"),
+        dir.path().join("app"),
+    );
+    fs::create_dir_all(&empty).unwrap();
     fs::create_dir_all(&p).unwrap();
+
+    // 1. Empty folder asks one short question without creating memory.db; `--library` records source `user`.
+    let empty_root = empty.to_str().unwrap();
+    let ask = footnote(&state, &["stack", empty_root]);
+    assert_eq!(ask["status"], "needs_answer", "{ask}");
+    assert!(
+        ask["question"].as_str().unwrap().len() < 200
+            && ask["libraries"].as_array().unwrap().is_empty()
+    );
+    assert!(!state.join("memory.db").exists());
+    let told = footnote(
+        &state,
+        &["stack", empty_root, "--library", "pypi:flask@3.0.0"],
+    );
+    let flask = lib(&told, "flask");
+    assert_eq!(
+        (&flask["source"], &flask["version"], &flask["exact"]),
+        (&"user".into(), &"3.0.0".into(), &true.into())
+    );
+    assert_eq!(told["recorded"], true);
+
+    // 2. Multi-ecosystem manifests win over bare imports, lockfiles pin versions, reruns emit diffs.
     fs::write(
         p.join("Cargo.toml"),
         "[package]\nname = \"app\"\n[dependencies]\nserde = \"1\"\nanyhow = \"1\"\n",
@@ -112,94 +140,10 @@ fn manifests_are_recorded_and_a_rerun_reports_only_the_difference() {
     assert_eq!(footnote(&state, &["stack", root])["status"], "unchanged");
 }
 
-/// No manifest: the imports name the packages; the standard library and the project's own modules do not count.
+/// Imports only (flask + requests): `stack` suggests requirements.txt; `write` previews without `--yes`,
+/// writes with `--yes`, maps import names to packages, skips Cargo.toml, and never overwrites existing files.
 #[test]
-fn imports_name_the_packages_when_there_is_no_manifest() {
-    let dir = tempfile::tempdir().unwrap();
-    let (state, p) = (dir.path().join("state"), dir.path().join("script"));
-    fs::create_dir_all(&p).unwrap();
-    fs::write(
-        p.join("main.py"),
-        "import os, yaml\nimport requests\nfrom helpers import go\nfrom . import sibling\n",
-    )
-    .unwrap();
-    fs::write(p.join("helpers.py"), "def go():\n    pass\n").unwrap();
-    fs::write(
-        p.join("web.js"),
-        "import express from 'express'\nconst _ = require('lodash')\nimport fs from 'node:fs'\nimport p from 'path'\nimport x from './local.js'\nimport s from '@scope/pkg/sub'\n",
-    )
-    .unwrap();
-    fs::write(
-        p.join("main.go"),
-        "package main\nimport (\n\t\"fmt\"\n\t\"github.com/gin-gonic/gin\"\n)\n",
-    )
-    .unwrap();
-    fs::write(
-        p.join("lib.rs"),
-        "use std::io;\nuse serde::Deserialize;\nuse crate::x;\n",
-    )
-    .unwrap();
-    let out = footnote(&state, &["stack", p.to_str().unwrap()]);
-    let mut got: Vec<String> = out["libraries"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .map(|l| {
-            assert_eq!(
-                (&l["source"], &l["version"]),
-                (&"import".into(), &Value::Null)
-            );
-            format!(
-                "{}:{}",
-                l["ecosystem"].as_str().unwrap(),
-                l["name"].as_str().unwrap()
-            )
-        })
-        .collect();
-    got.sort();
-    assert_eq!(
-        got,
-        [
-            "cargo:serde",
-            "go:github.com/gin-gonic/gin",
-            "npm:@scope/pkg",
-            "npm:express",
-            "npm:lodash",
-            "pypi:pyyaml",
-            "pypi:requests"
-        ],
-        "{out}"
-    );
-}
-
-/// Nothing to read: one short question, nothing recorded; the answer comes back as `--library` with source `user`.
-#[test]
-fn an_empty_folder_gets_one_question_and_an_answer_is_kept() {
-    let dir = tempfile::tempdir().unwrap();
-    let (state, p) = (dir.path().join("state"), dir.path().join("empty"));
-    fs::create_dir_all(&p).unwrap();
-    let root = p.to_str().unwrap();
-    let out = footnote(&state, &["stack", root]);
-    assert_eq!(out["status"], "needs_answer", "{out}");
-    assert!(
-        out["question"].as_str().unwrap().len() < 200
-            && out["libraries"].as_array().unwrap().is_empty()
-    );
-    assert!(!state.join("memory.db").exists());
-
-    let told = footnote(&state, &["stack", root, "--library", "pypi:flask@3.0.0"]);
-    let flask = lib(&told, "flask");
-    assert_eq!(
-        (&flask["source"], &flask["version"], &flask["exact"]),
-        (&"user".into(), &"3.0.0".into(), &true.into())
-    );
-    assert_eq!(told["recorded"], true);
-}
-
-/// Imports only (flask + requests): the stack suggests requirements.txt; `write` shows it without `--yes`, writes with it,
-/// maps import names to packages, and never overwrites an existing file.
-#[test]
-fn write_needs_yes_shows_content_and_never_overwrites() {
+fn write_preview_applies_with_yes_and_preserves_existing() {
     let dir = tempfile::tempdir().unwrap();
     let (state, p) = (dir.path().join("state"), dir.path().join("app"));
     fs::create_dir_all(&p).unwrap();
@@ -237,30 +181,13 @@ fn write_needs_yes_shows_content_and_never_overwrites() {
         content
     );
 
-    // A manifest now exists, so nothing more is suggested; an existing file is never touched.
-    fs::remove_file(p.join("requirements.txt")).unwrap();
+    // An existing file is never overwritten, and Cargo.toml is skipped with a note.
     fs::write(p.join("requirements.txt"), "# mine\n").unwrap();
+    fs::write(p.join("main.rs"), "use serde::Serialize;\nfn main() {}\n").unwrap();
     let again = footnote(&state, &["stack", "write", root, "--yes"]);
     assert_eq!(again["written"], false);
-    assert_eq!(
-        fs::read_to_string(p.join("requirements.txt")).unwrap(),
-        "# mine\n"
-    );
-}
-
-/// An existing pyproject.toml without dependencies does not block requirements.txt, but an existing requirements.txt
-/// that lists nothing keeps its file; Cargo.toml is explained, not written.
-#[test]
-fn cargo_is_skipped_with_a_note_and_an_empty_manifest_is_untouched() {
-    let dir = tempfile::tempdir().unwrap();
-    let (state, p) = (dir.path().join("state"), dir.path().join("app"));
-    fs::create_dir_all(&p).unwrap();
-    fs::write(p.join("main.rs"), "use serde::Serialize;\nfn main() {}\n").unwrap();
-    fs::write(p.join("requirements.txt"), "# nothing yet\n").unwrap();
-    fs::write(p.join("a.py"), "import flask\n").unwrap();
-    let out = footnote(&state, &["stack", "write", p.to_str().unwrap(), "--yes"]);
     let status = |f: &str| {
-        out["files"]
+        again["files"]
             .as_array()
             .unwrap()
             .iter()
@@ -271,6 +198,6 @@ fn cargo_is_skipped_with_a_note_and_an_empty_manifest_is_untouched() {
     assert_eq!(status("requirements.txt"), Some("exists".into()));
     assert_eq!(
         fs::read_to_string(p.join("requirements.txt")).unwrap(),
-        "# nothing yet\n"
+        "# mine\n"
     );
 }

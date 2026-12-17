@@ -596,48 +596,69 @@ fn global_embed_cache_reuses_unchanged_chunks_across_doc_versions_with_identical
     //      activation quantization per batch (20-chunk cold batches vs 6-chunk warm delta), so we assert exact
     //      top-1 document match and tight bounded cosine/fusion parity; exact partial reuse on batch-independent
     //      encoders is covered in `semantic::embed_cache_tests`.
-    for (query, expected_file) in [
+    //    Keep 2 CLI `search --mode hybrid` smoke checks on the first query (cold vs warm), and run the rest
+    //    in-process via `footnote_search::semantic::search` so ONNX loads once instead of 9 cold CLI spawns.
+    let models = [model_dir.clone()];
+    let search_in_process = |db_path: &str, query: &str| -> Value {
+        let c = footnote_search::store::open(std::path::Path::new(db_path), false).unwrap();
+        footnote_search::semantic::search(
+            &c,
+            query,
+            10,
+            &footnote_search::records::Filters::default(),
+            &models,
+        )
+        .unwrap()
+    };
+
+    for (idx, (query, expected_file)) in [
         ("SQLite WAL write-ahead logging checkpoint", "p00.md"),
         ("OAuth2 PKCE code verifier", "p10.md"),
         ("cursor-based streaming pagination", "p14.md"),
-    ] {
-        let cold_hit = run(
-            &cold_state,
-            &[
-                "--db",
-                &v2_cold_db,
-                "search",
-                query,
-                "--mode",
-                "hybrid",
-                "--model",
-                model,
-                "--limit",
-                "10",
-            ],
-        );
-        let warm_hit = run(
-            &warm_state,
-            &[
-                "--db",
-                &v2_warm_db,
-                "search",
-                query,
-                "--mode",
-                "hybrid",
-                "--model",
-                model,
-                "--limit",
-                "10",
-            ],
-        );
-        let wt_hit = run(
-            &warm_state,
-            &[
-                "--db", &v2_wt_db, "search", query, "--mode", "hybrid", "--model", model,
-                "--limit", "10",
-            ],
-        );
+    ]
+    .iter()
+    .enumerate()
+    {
+        let (cold_hit, warm_hit) = if idx == 0 {
+            (
+                run(
+                    &cold_state,
+                    &[
+                        "--db",
+                        &v2_cold_db,
+                        "search",
+                        query,
+                        "--mode",
+                        "hybrid",
+                        "--model",
+                        model,
+                        "--limit",
+                        "10",
+                    ],
+                ),
+                run(
+                    &warm_state,
+                    &[
+                        "--db",
+                        &v2_warm_db,
+                        "search",
+                        query,
+                        "--mode",
+                        "hybrid",
+                        "--model",
+                        model,
+                        "--limit",
+                        "10",
+                    ],
+                ),
+            )
+        } else {
+            (
+                search_in_process(&v2_cold_db, query),
+                search_in_process(&v2_warm_db, query),
+            )
+        };
+        let wt_hit = search_in_process(&v2_wt_db, query);
         assert_eq!(cold_hit["mode"], "hybrid_cc");
         assert_eq!(warm_hit["mode"], "hybrid_cc");
         assert_eq!(wt_hit["mode"], "hybrid_cc");

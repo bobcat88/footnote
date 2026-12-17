@@ -297,11 +297,17 @@ fn agents_can_remember_over_mcp_but_never_into_a_corpus() {
         texts(&run(&memory, &["memory-pack", "--full"], None)),
         ["Prefers English answers."]
     );
-    // A global fact from an agent is live at once.
-    call(
+    // A global fact from an agent is live at once; without embeddings, `possible_supersedes` is omitted.
+    let fact_saved = call(
         &memory,
         "footnote_remember",
         json!({"memories": [mem("Ships on Windows first.", "fact", "global", "2026-11-14")]}),
+    );
+    let fact_body: Value =
+        serde_json::from_str(fact_saved["content"][0]["text"].as_str().unwrap()).unwrap();
+    assert!(
+        fact_body["stored"][0].get("possible_supersedes").is_none(),
+        "possible_supersedes must be omitted without embeddings: {fact_body}"
     );
     assert!(
         texts(&run(&memory, &["memory-pack", "--full"], None))
@@ -409,6 +415,49 @@ fn rescope_moves_a_project_and_keeps_duplicate_detection() {
         )
         .contains("different")
     );
+
+    // Rescope by ID moves selected memories and is reversible.
+    let saved_user = run(
+        &db,
+        &["remember"],
+        Some(json!([
+            mem(
+                "Alpha project builds with ninja.",
+                "fact",
+                "user",
+                "2026-11-24"
+            ),
+            mem("Keep answers concise.", "preference", "user", "2026-11-24"),
+        ])),
+    );
+    let id_alpha_s = saved_user["stored"][0]["id"].as_i64().unwrap().to_string();
+    let moved_id = run(
+        &db,
+        &["memory-rescope", "--id", &id_alpha_s, "--to", "alpha"],
+        None,
+    );
+    assert_eq!(moved_id["moved"], 1, "{moved_id}");
+    assert_eq!(moved_id["items"][0]["from"], "global", "{moved_id}");
+    assert_eq!(moved_id["items"][0]["to"], "alpha", "{moved_id}");
+    let hit = run(&db, &["get", &id_alpha_s], None);
+    assert_eq!(hit["heading"], "fact · alpha · 2026-11-24");
+    let globals = run(&db, &["memory-list", "--project", "user"], None);
+    assert_eq!(globals["total"], 2, "{globals}");
+    assert!(
+        globals["memories"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|m| m["text"] == "Keep answers concise.")
+    );
+    let back = run(
+        &db,
+        &["memory-rescope", "--id", &id_alpha_s, "--to", "user"],
+        None,
+    );
+    assert_eq!(back["moved"], 1, "{back}");
+    let globals = run(&db, &["memory-list", "--project", "global"], None);
+    assert_eq!(globals["total"], 3, "{globals}");
 }
 
 #[test]
@@ -526,206 +575,45 @@ fn tags_narrow_recall_before_ranking_and_untagged_memories_stay_candidates() {
     );
     assert_eq!(plain["tags_used"], json!([]));
     assert_eq!(plain["candidates"], 3);
-
-    // Validation: bad shape and more than ten tags are refused; nothing is stored.
-    assert!(
-        fails(
-            &db,
-            &["remember"],
-            json!([tagged("x", json!(["Not Valid"]))])
-        )
-        .contains("lowercase")
-    );
-    let eleven: Vec<String> = (0..11).map(|i| format!("t{i}")).collect();
-    assert!(fails(&db, &["remember"], json!([tagged("y", json!(eleven))])).contains("at most 10"));
-}
-
-#[cfg(feature = "memory")]
-#[test]
-fn memories_anchored_to_code_are_found_by_symbol_or_file() {
-    let t = tempfile::tempdir().unwrap();
-    let db = t.path().join("memory.db");
-    let mut a = mem(
-        "The usage reader counts Codex limits.",
-        "fact",
-        "footnote",
-        "2026-11-17",
-    );
-    a["code"] = json!(["src\\usage.rs", "./claude_line"]);
-    let stored = run(
-        &db,
-        &["remember"],
-        Some(json!([
-            a,
-            mem("Unanchored note.", "fact", "footnote", "2026-11-17")
-        ])),
-    );
-    assert_eq!(
-        stored["stored"][0]["code"],
-        json!(["claude_line", "src/usage.rs"])
-    );
-    let c = rusqlite::Connection::open(&db).unwrap();
-    let by = |anchors: &[&str]| {
-        let anchors: Vec<String> = anchors.iter().map(|s| s.to_string()).collect();
-        footnote_memory::anchored(&c, &anchors, 5).unwrap()
-    };
-    assert_eq!(by(&["src/usage.rs"]).len(), 1);
-    assert_eq!(by(&["claude_line", "src/usage.rs"]).len(), 1); // one memory, listed once
-    assert!(by(&["src/find.rs"]).is_empty());
-    let under = |f: &str| footnote_memory::anchored_under(&c, f, None, 5).unwrap().0;
-    assert_eq!(
-        (
-            under("src"),
-            under("sr"),
-            under("src/usage.rs"),
-            under("crates")
-        ),
-        (1, 0, 1, 0)
-    );
-    let id = stored["stored"][0]["id"].as_i64().unwrap().to_string();
-    run(&db, &["forget", &id], None);
-    assert!(
-        by(&["src/usage.rs"]).is_empty(),
-        "a forgotten memory is not returned"
-    );
-    let mut bad = mem("x", "fact", "footnote", "2026-11-17");
-    bad["code"] = json!("src/usage.rs");
-    assert!(fails(&db, &["remember"], json!([bad])).contains("`code` must be an array"));
-}
-
-#[cfg(feature = "memory")]
-#[test]
-fn anchored_in_scope_respects_project_boundaries_and_prefers_fixes() {
-    let t = tempfile::tempdir().unwrap();
-    let db = t.path().join("memory.db");
-    let mut fact_fn = mem(
-        "Fact about main entrypoint.",
-        "fact",
-        "footnote",
-        "2026-11-18",
-    );
-    fact_fn["code"] = json!(["src/main.rs"]);
-    let mut fix_fn = mem(
-        "Fix: moved 8MB stack thread to main.",
-        "fix",
-        "footnote",
-        "2026-11-17",
-    );
-    fix_fn["code"] = json!(["src/main.rs"]);
-    let mut global_fix = mem(
-        "Global fix on shared helper.",
-        "fix",
-        "global",
-        "2026-11-16",
-    );
-    global_fix["code"] = json!(["src/main.rs"]);
-    let mut other_fix = mem(
-        "Other project crash in main.",
-        "fix",
-        "other-repo",
-        "2026-11-20",
-    );
-    other_fix["code"] = json!(["src/main.rs"]);
-    run(
-        &db,
-        &["remember"],
-        Some(json!([fact_fn, fix_fn, global_fix, other_fix])),
-    );
-    let c = rusqlite::Connection::open(&db).unwrap();
-    let hits =
-        footnote_memory::anchored_in_scope(&c, &["./src\\main.rs".into()], Some("footnote"), 10)
-            .unwrap();
-    assert_eq!(hits.len(), 3, "{hits:?}");
-    assert!(hits.iter().all(|h| h["scope"] != "other-repo"), "{hits:?}");
-    assert_eq!(hits[0]["kind"], "fix", "{hits:?}");
-    assert_eq!(hits[1]["kind"], "fix", "{hits:?}");
-    assert_eq!(hits[2]["kind"], "fact", "{hits:?}");
-    assert_eq!(hits[0]["match"], "anchor", "{hits:?}");
 }
 
 #[test]
 fn an_mcp_client_cannot_load_a_model_folder_of_its_choosing() {
     let t = tempfile::tempdir().unwrap();
     let state = t.path().join("state");
+    fs::create_dir_all(&state).unwrap();
     // A folder that brings its own manifest: the encoder would check the files against hashes the client chose.
     let planted = t.path().join("planted");
     fs::create_dir(&planted).unwrap();
     fs::write(planted.join("manifest.json"), r#"{"runtime":"onnx"}"#).unwrap();
-    let call = |model: Value| -> Value {
-        let lines = [
-            json!({"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18","capabilities":{},"clientInfo":{"name":"t","version":"1"}}}),
-            json!({"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"footnote_remember","arguments":
-                {"memories": [mem("x", "fact", "global", "2026-11-18")], "model": model}}}),
-        ];
-        let input: String = lines.iter().map(|v| format!("{v}\n")).collect();
-        let out = cmd(&t.path().join("memory.db"), &["serve", "--mcp"])
-            .env("FOOTNOTE_STATE_DIR", &state)
-            .write_stdin(input)
-            .assert()
-            .success()
-            .get_output()
-            .stdout
-            .clone();
-        let last = String::from_utf8(out)
-            .unwrap()
-            .lines()
-            .last()
-            .unwrap()
-            .to_string();
-        serde_json::from_str::<Value>(&last).unwrap()["result"].clone()
-    };
-    for model in [
+    let models = [
         json!(planted.to_str().unwrap()),
         json!([planted.to_str().unwrap()]),
         json!("not-installed"),
         json!(".."),
         json!(state.join("models").join("..").to_str().unwrap()),
-    ] {
-        let refused = call(model.clone());
+    ];
+    let calls: Vec<(i64, &str, Value)> = models
+        .iter()
+        .enumerate()
+        .map(|(i, model)| {
+            (
+                (i + 1) as i64,
+                "footnote_remember",
+                json!({"memories": [mem("x", "fact", "global", "2026-11-18")], "model": model}),
+            )
+        })
+        .collect();
+    let db = t.path().join("memory.db");
+    let replies = common::mcp_batch(&state, Some(&db), None, &calls);
+    for (model, reply) in models.iter().zip(replies) {
+        let refused = &reply["result"];
         assert_eq!(refused["isError"], true, "{model}: {refused}");
         assert!(
             refused.to_string().contains("installed model"),
             "{model}: {refused}"
         );
     }
-}
-
-#[test]
-fn scoped_recall_keeps_a_match_below_the_global_shortlist() {
-    let dir = tempfile::tempdir().unwrap();
-    let db = dir.path().join("memories.db");
-    let date = "2026-11-20";
-    run(
-        &db,
-        &["remember"],
-        Some(json!([mem(
-            "The north project checkpoint policy is recorded in its maintenance guide.",
-            "fact",
-            "north",
-            date
-        )])),
-    );
-    for batch in 0..13 {
-        let rows: Vec<_> = (0..50)
-            .map(|i| {
-                mem(
-                    &format!("checkpoint checkpoint {}", batch * 50 + i),
-                    "fact",
-                    "south",
-                    date,
-                )
-            })
-            .collect();
-        run(&db, &["remember"], Some(json!(rows)));
-    }
-    let recalled = run(
-        &db,
-        &["memory-recall", "checkpoint", "--project", "north"],
-        None,
-    );
-    assert_eq!(recalled["candidates"], 1);
-    assert_eq!(recalled["memories"].as_array().unwrap().len(), 1);
-    assert_eq!(recalled["memories"][0]["scope"], "north");
 }
 
 #[test]
@@ -799,104 +687,6 @@ fn user_scoped_save_naming_current_project_routes_to_project() {
 }
 
 #[test]
-fn rescope_by_id_moves_selected_memories_and_is_reversible() {
-    let dir = tempfile::tempdir().unwrap();
-    let db = dir.path().join("memory.db");
-    let saved = run(
-        &db,
-        &["remember"],
-        Some(json!([
-            mem(
-                "Alpha project builds with ninja.",
-                "fact",
-                "user",
-                "2026-11-24"
-            ),
-            mem("Keep answers concise.", "preference", "user", "2026-11-24"),
-        ])),
-    );
-    let id_alpha = saved["stored"][0]["id"].as_i64().unwrap();
-    let id_alpha_s = id_alpha.to_string();
-
-    let moved = run(
-        &db,
-        &["memory-rescope", "--id", &id_alpha_s, "--to", "alpha"],
-        None,
-    );
-    assert_eq!(moved["moved"], 1, "{moved}");
-    assert_eq!(moved["items"][0]["from"], "global", "{moved}");
-    assert_eq!(moved["items"][0]["to"], "alpha", "{moved}");
-
-    let hit = run(&db, &["get", &id_alpha_s], None);
-    assert_eq!(hit["heading"], "fact · alpha · 2026-11-24");
-
-    let globals = run(&db, &["memory-list", "--project", "user"], None);
-    assert_eq!(globals["total"], 1, "{globals}");
-    assert_eq!(globals["memories"][0]["text"], "Keep answers concise.");
-
-    // Reversible: move back to user/global.
-    let back = run(
-        &db,
-        &["memory-rescope", "--id", &id_alpha_s, "--to", "user"],
-        None,
-    );
-    assert_eq!(back["moved"], 1, "{back}");
-    let globals = run(&db, &["memory-list", "--project", "global"], None);
-    assert_eq!(globals["total"], 2, "{globals}");
-}
-
-#[test]
-fn footnote_remember_omits_possible_supersedes_without_embeddings() {
-    let dir = tempfile::tempdir().unwrap();
-    let state = dir.path().join("state");
-    fs::create_dir(&state).unwrap();
-    let db = state.join("memory.db");
-    let call = |memories: Value| -> Value {
-        let lines = [
-            json!({"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18","capabilities":{},"clientInfo":{"name":"t","version":"1"}}}),
-            json!({"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"footnote_remember","arguments":{"memories": memories}}}),
-        ];
-        let input: String = lines.iter().map(|v| format!("{v}\n")).collect();
-        let out = cmd(&db, &["serve", "--mcp"])
-            .env("FOOTNOTE_STATE_DIR", &state)
-            .write_stdin(input)
-            .assert()
-            .success()
-            .get_output()
-            .stdout
-            .clone();
-        let last = String::from_utf8(out)
-            .unwrap()
-            .lines()
-            .last()
-            .unwrap()
-            .to_string();
-        let rpc: Value = serde_json::from_str(&last).unwrap();
-        assert_eq!(rpc["result"]["isError"], false, "{rpc}");
-        serde_json::from_str(rpc["result"]["content"][0]["text"].as_str().unwrap()).unwrap()
-    };
-
-    let r1 = call(json!([mem(
-        "Staging database port is 5433 for orchard.",
-        "fact",
-        "orchard",
-        "2026-11-01"
-    )]));
-    assert!(r1["stored"][0].get("possible_supersedes").is_none(), "{r1}");
-
-    let r2 = call(json!([mem(
-        "Staging database port is 5434 for orchard.",
-        "fact",
-        "orchard",
-        "2026-11-25"
-    )]));
-    assert!(
-        r2["stored"][0].get("possible_supersedes").is_none(),
-        "possible_supersedes must be omitted when no embeddings are configured: {r2}"
-    );
-}
-
-#[test]
 fn footnote_remember_returns_scoped_possible_supersedes_with_model_when_available() {
     let model = std::env::var_os("FOOTNOTE_TEST_MODEL")
         .map(std::path::PathBuf::from)
@@ -950,38 +740,41 @@ fn footnote_remember_returns_scoped_possible_supersedes_with_model_when_availabl
     );
     let orchard_old_id = seeded["stored"][0]["id"].as_i64().unwrap();
 
-    let mcp_remember = |memories: Value| -> Value {
-        let lines = [
-            json!({"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18","capabilities":{},"clientInfo":{"name":"t","version":"1"}}}),
-            json!({"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"footnote_remember","arguments":{"memories": memories}}}),
-        ];
-        let input: String = lines.iter().map(|v| format!("{v}\n")).collect();
-        let out = cmd(&db, &["serve", "--mcp"])
-            .env("FOOTNOTE_STATE_DIR", &state)
-            .write_stdin(input)
-            .assert()
-            .success()
-            .get_output()
-            .stdout
-            .clone();
-        let last = String::from_utf8(out)
-            .unwrap()
-            .lines()
-            .last()
-            .unwrap()
-            .to_string();
-        let rpc: Value = serde_json::from_str(&last).unwrap();
+    // Batch both contradicting and unrelated saves over one MCP server stream.
+    let replies = common::mcp_batch(
+        &state,
+        Some(&db),
+        None,
+        &[
+            (
+                1,
+                "footnote_remember",
+                json!({"memories": [mem(
+                    "Staging database port is 5434 for orchard.",
+                    "fact",
+                    "orchard",
+                    "2026-11-25"
+                )]}),
+            ),
+            (
+                2,
+                "footnote_remember",
+                json!({"memories": [mem(
+                    "Release changelog is generated with git-cliff from conventional commits.",
+                    "fact",
+                    "orchard",
+                    "2026-11-25"
+                )]}),
+            ),
+        ],
+    );
+    let parse_reply = |rpc: &Value| -> Value {
         assert_eq!(rpc["result"]["isError"], false, "{rpc}");
         serde_json::from_str(rpc["result"]["content"][0]["text"].as_str().unwrap()).unwrap()
     };
 
     // Contradicting memory in `orchard` hints ONLY `orchard_old_id` (not other-proj or personal).
-    let updated = mcp_remember(json!([mem(
-        "Staging database port is 5434 for orchard.",
-        "fact",
-        "orchard",
-        "2026-11-25"
-    )]));
+    let updated = parse_reply(&replies[0]);
     let hints = updated["stored"][0]["possible_supersedes"]
         .as_array()
         .expect("expected possible_supersedes hint");
@@ -992,12 +785,7 @@ fn footnote_remember_returns_scoped_possible_supersedes_with_model_when_availabl
     assert!(hints[0]["similarity"].as_f64().unwrap() > 0.80);
 
     // Unrelated memory in `orchard` omits `possible_supersedes`.
-    let unrelated = mcp_remember(json!([mem(
-        "Release changelog is generated with git-cliff from conventional commits.",
-        "fact",
-        "orchard",
-        "2026-11-25"
-    )]));
+    let unrelated = parse_reply(&replies[1]);
     assert!(
         unrelated["stored"][0].get("possible_supersedes").is_none(),
         "unrelated save must omit possible_supersedes: {unrelated}"

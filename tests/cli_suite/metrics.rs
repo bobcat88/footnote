@@ -32,11 +32,14 @@ fn metrics_on(state: &Path) {
 }
 
 #[test]
-fn steps_failures_and_summary_are_recorded() {
+fn metrics_records_cli_mcp_and_repeated_failures() {
     let t = tempfile::tempdir().unwrap();
     let (state, db) = (t.path().join("state"), t.path().join("memory.db"));
     metrics_on(&state);
-    let mem = json!([{"text": "Footnote metrics test memory.", "kind": "fact", "scope": "global", "observed_at": "2026-11-14"}]);
+    let status = || json_out(&mut footnote(&state, &db, &["status"], None));
+
+    // 1. CLI steps + single failure (does not show up in status.failing yet).
+    let mem = json!([{"text": "Footnote metrics spans test memory.", "kind": "fact", "scope": "global", "observed_at": "2026-11-14"}]);
     footnote(&state, &db, &["remember"], Some(mem))
         .assert()
         .success();
@@ -45,7 +48,9 @@ fn steps_failures_and_summary_are_recorded() {
         .success();
     footnote(&state, &db, &["forget", "999"], None)
         .assert()
-        .failure(); // no such memory: a failed step
+        .failure();
+    assert_eq!(status()["failing"]["steps"], json!([]));
+
     let lines = std::fs::read_to_string(state.join("metrics.jsonl")).unwrap();
     assert!(lines.contains(r#""start":"cli.remember""#), "{lines}");
     assert!(lines.contains(r#""span":"cli.memory-recall""#), "{lines}");
@@ -62,26 +67,33 @@ fn steps_failures_and_summary_are_recorded() {
         .expect("forget recorded");
     assert_eq!(forget["failed"], 1);
     assert!(steps.iter().all(|s| s["p95_ms"].as_f64().unwrap() >= 0.0));
-}
 
-/// Every MCP request writes a span with its outcome: the transport's `serve.<method>` and the tool's `mcp.<tool>`.
-#[test]
-fn every_mcp_request_and_tool_records_its_outcome() {
-    let t = tempfile::tempdir().unwrap();
-    let (state, db) = (t.path().join("state"), t.path().join("memory.db"));
-    metrics_on(&state);
-    let mem = json!([{"text": "Spans for every tool call.", "kind": "fact", "scope": "global", "observed_at": "2026-11-23"}]);
-    footnote(&state, &db, &["remember"], Some(mem))
-        .assert()
-        .success();
-    let lines = [
+    // 2. Repeated failures (3 total) surface in `footnote status`.
+    for _ in 0..2 {
+        footnote(&state, &db, &["forget", "999"], None)
+            .assert()
+            .failure();
+    }
+    let failing = &status()["failing"];
+    assert_eq!(failing["steps"][0]["step"], "cli.forget", "{failing}");
+    assert_eq!(failing["steps"][0]["failed"], 3);
+    assert!(
+        failing["summary"]
+            .as_str()
+            .unwrap()
+            .starts_with("cli.forget failed 3 of 3 times"),
+        "{failing}"
+    );
+
+    // 3. Every MCP request writes a span with its outcome (`serve.<method>` and `mcp.<tool>`).
+    let mcp_lines = [
         json!({"jsonrpc":"2.0","id":1,"method":"initialize","params":{}}),
         json!({"jsonrpc":"2.0","method":"notifications/initialized"}),
         json!({"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"footnote_recall","arguments":{"query":"spans"}}}),
         json!({"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"footnote_get","arguments":{"id":987654}}}),
         json!({"jsonrpc":"2.0","id":4,"method":"no/such"}),
     ];
-    let input: String = lines.iter().map(|v| format!("{v}\n")).collect();
+    let input: String = mcp_lines.iter().map(|v| format!("{v}\n")).collect();
     footnote(&state, &db, &["serve", "--mcp", "--no-audit"], None)
         .write_stdin(input)
         .assert()
@@ -104,34 +116,6 @@ fn every_mcp_request_and_tool_records_its_outcome() {
     assert_eq!(outcome("mcp.footnote_get"), [false], "{rows:?}");
     assert_eq!(outcome("serve.tools/call"), [true, false]);
     assert_eq!(outcome("serve.no/such"), [false]);
-}
-
-/// A step that keeps failing shows up in `footnote status` (#517); a single failure does not.
-#[test]
-fn status_reports_steps_that_fail_again_and_again() {
-    let t = tempfile::tempdir().unwrap();
-    let (state, db) = (t.path().join("state"), t.path().join("memory.db"));
-    metrics_on(&state);
-    let status = || json_out(&mut footnote(&state, &db, &["status"], None));
-    footnote(&state, &db, &["forget", "999"], None)
-        .assert()
-        .failure();
-    assert_eq!(status()["failing"]["steps"], json!([]));
-    for _ in 0..2 {
-        footnote(&state, &db, &["forget", "999"], None)
-            .assert()
-            .failure();
-    }
-    let failing = &status()["failing"];
-    assert_eq!(failing["steps"][0]["step"], "cli.forget", "{failing}");
-    assert_eq!(failing["steps"][0]["failed"], 3);
-    assert!(
-        failing["summary"]
-            .as_str()
-            .unwrap()
-            .starts_with("cli.forget failed 3 of 3 times"),
-        "{failing}"
-    );
 }
 
 #[cfg(not(feature = "metrics"))]

@@ -131,9 +131,13 @@ fn a_missing_indexer_is_reported_with_its_install_command_and_nothing_is_install
     );
 }
 
+/// Malformed index, oversized index (>512 MiB sparse), valid deep compiler graph, and plain fallback
+/// exercised sequentially on one fixture (flag conflicts live in `src/cli.rs`).
 #[test]
-fn a_malformed_index_is_reported_not_fatal() {
+fn deep_index_malformed_oversized_and_valid_lifecycle() {
     let t = fixture();
+
+    // 1. Malformed SCIP index is reported without failing, keeping tree-sitter fallback.
     let bad = t.dir.path().join("bad.scip");
     fs::write(&bad, [0x12, 0x05, 1]).unwrap();
     let v = t.index(&t.bin, Some(&bad), &["--deep"]);
@@ -141,12 +145,8 @@ fn a_malformed_index_is_reported_not_fatal() {
     assert_eq!(v["deep"]["compiler_graph"], false, "{v}");
     assert_eq!(v["indexer"], "tree-sitter", "{v}");
     assert!(v["upgrade"].as_str().unwrap().contains("truncated"), "{v}");
-}
 
-#[test]
-fn an_index_over_the_size_limit_is_refused() {
-    // The limit is 512 MiB, too big to write here: a sparse file of that size plus a byte is enough, the file is never read.
-    let t = fixture();
+    // 2. An index over the 512 MiB size limit (sparse file, never read) is refused.
     let big = t.dir.path().join("big.scip");
     fs::File::create(&big)
         .unwrap()
@@ -155,11 +155,8 @@ fn an_index_over_the_size_limit_is_refused() {
     let v = t.index(&t.bin, Some(&big), &["--deep"]);
     assert_eq!(v["indexer"], "tree-sitter", "{v}");
     assert!(v["upgrade"].as_str().unwrap().contains("limit"), "{v}");
-}
 
-#[test]
-fn a_valid_deep_index_is_the_compiler_graph_and_without_deep_nothing_changes() {
-    let t = fixture();
+    // 3. A valid SCIP index becomes the compiler graph; without `--deep`, nothing changes.
     let good = t.dir.path().join("good.scip");
     fs::write(&good, index()).unwrap();
     let v = t.index(&t.bin, Some(&good), &["--deep"]);
@@ -176,24 +173,8 @@ fn a_valid_deep_index_is_the_compiler_graph_and_without_deep_nothing_changes() {
     );
     assert_eq!(found["origin"], "compiler", "{found}");
     assert_eq!(found["symbols"][0]["callers"][0]["name"], "g", "{found}");
-    // Default run, no indexer on PATH: the answer has no `deep` key and the same tier as before this flag existed.
+
     let plain = t.index(&t.dir.path().join("empty"), None, &[]);
     assert!(plain.get("deep").is_none(), "{plain}");
     assert_eq!(plain["origin"], "resolved", "{plain}");
-}
-
-#[test]
-fn yes_and_no_install_need_deep_and_exclude_each_other() {
-    let t = fixture();
-    let p = t.project.to_str().unwrap();
-    for args in [
-        vec!["code-index", p, "--yes"],
-        vec!["code-index", p, "--deep", "--yes", "--no-install"],
-    ] {
-        let out = Command::new(assert_cmd::cargo::cargo_bin!("footnote"))
-            .args(&args)
-            .output()
-            .unwrap();
-        assert!(!out.status.success(), "{args:?}");
-    }
 }

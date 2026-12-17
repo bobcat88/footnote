@@ -201,110 +201,17 @@ fn legacy_macs_need_allow_legacy_and_are_reported_as_partial() {
     assert_eq!(report["legacy_partial"], 0);
 }
 
+/// Tamper detection, wrong MAC key, sequence gaps, tail truncation vs pinned head, corrupt log refusal,
+/// and `--mac-key` without `--audit` rejection — all verified on one shared fixture DB.
 #[test]
-fn a_modified_entry_breaks_the_chain() {
+fn audit_tamper_wrong_key_gap_truncation_and_fail_closed_checks() {
     let t = tmp();
     let db = fixture(&t);
-    let audit = t.path().join("audit.jsonl");
-    serve_audited(&db, &audit, None, &two_calls());
-    let original = fs::read_to_string(&audit).unwrap();
-    fs::write(&audit, original.replace("\"ok\":true", "\"ok\":false")).unwrap();
-
-    let out = verify(&audit, None, None);
-    assert!(!out.status.success());
-    let stdout = String::from_utf8(out.stdout).unwrap();
-    assert!(stdout.contains("hash mismatch"), "{stdout}");
-}
-
-#[test]
-fn a_wrong_mac_key_is_rejected() {
-    let t = tmp();
-    let db = fixture(&t);
-    let audit = t.path().join("audit.jsonl");
     let key = key_file(&t, "key.txt", KEY_HEX);
     let wrong = key_file(&t, "wrong.txt", WRONG_KEY_HEX);
-    serve_audited(&db, &audit, Some(&key), &two_calls());
 
-    let out = verify(&audit, Some(&wrong), None);
-    assert!(!out.status.success());
-    let stdout = String::from_utf8(out.stdout).unwrap();
-    assert!(stdout.contains("MAC mismatch"), "{stdout}");
-}
-
-#[test]
-fn dropping_an_entry_is_detected_as_a_sequence_gap() {
-    let t = tmp();
-    let db = fixture(&t);
-    let audit = t.path().join("audit.jsonl");
-    serve_audited(&db, &audit, None, &two_calls());
-    let lines = fs::read_to_string(&audit).unwrap();
-    let second = lines.lines().nth(1).unwrap();
-    fs::write(&audit, format!("{second}\n")).unwrap();
-
-    let out = verify(&audit, None, None);
-    assert!(!out.status.success());
-    let stdout = String::from_utf8(out.stdout).unwrap();
-    assert!(stdout.contains("sequence gap"), "{stdout}");
-}
-
-/// Documents the known limit of a bare hash chain: truncating the tail still
-/// verifies, so the head must be pinned out of band.
-#[test]
-fn tail_truncation_only_shows_up_against_a_pinned_head() {
-    let t = tmp();
-    let db = fixture(&t);
-    let audit = t.path().join("audit.jsonl");
-    serve_audited(&db, &audit, None, &two_calls());
-    let report = verify_ok(&audit, None);
-    let pinned = report["last_hash"].as_str().unwrap().to_string();
-
-    let content = fs::read_to_string(&audit).unwrap();
-    let first = content.lines().next().unwrap();
-    fs::write(&audit, format!("{first}\n")).unwrap();
-
-    // Without a pinned head the shortened log looks valid.
-    let unpinned = verify(&audit, None, None);
-    assert!(unpinned.status.success());
-    assert_eq!(
-        serde_json::from_slice::<Value>(&unpinned.stdout).unwrap()["entries"],
-        1
-    );
-
-    // With the pinned head it fails closed.
-    let pinned_out = verify(&audit, None, Some(&pinned));
-    assert!(!pinned_out.status.success());
-    let stdout = String::from_utf8(pinned_out.stdout).unwrap();
-    assert!(stdout.contains("audit head mismatch"), "{stdout}");
-}
-
-#[test]
-fn a_corrupt_log_refuses_to_serve() {
-    let t = tmp();
-    let db = fixture(&t);
-    let audit = t.path().join("audit.jsonl");
-    serve_audited(&db, &audit, None, &two_calls());
-    let content = fs::read_to_string(&audit).unwrap();
-    fs::write(&audit, content.replace("\"ok\":true", "\"ok\":false")).unwrap();
-
-    let out = bin()
-        .arg("--db")
-        .arg(&db)
-        .args(["serve", "--mcp", "--audit"])
-        .arg(&audit)
-        .write_stdin("")
-        .output()
-        .unwrap();
-    assert!(!out.status.success());
-    let stderr = String::from_utf8_lossy(&out.stderr).to_string();
-    assert!(stderr.contains("refusing to serve"), "{stderr}");
-}
-
-#[test]
-fn a_mac_key_without_an_audit_log_is_rejected() {
-    let t = tmp();
-    let db = fixture(&t);
-    let key = key_file(&t, "key.txt", KEY_HEX);
-    let out = bin()
+    // 1. --mac-key without --audit is rejected.
+    let no_audit = bin()
         .arg("--db")
         .arg(&db)
         .args(["serve", "--mcp", "--mac-key"])
@@ -312,9 +219,70 @@ fn a_mac_key_without_an_audit_log_is_rejected() {
         .write_stdin("")
         .output()
         .unwrap();
-    assert!(!out.status.success());
-    let stderr = String::from_utf8_lossy(&out.stderr).to_string();
+    assert!(!no_audit.status.success());
+    let stderr = String::from_utf8_lossy(&no_audit.stderr);
     assert!(stderr.contains("--mac-key requires --audit"), "{stderr}");
+
+    // 2. Unkeyed audited log: verify baseline head, then test tamper, corrupt serve, gap, and tail truncation.
+    let audit = t.path().join("audit.jsonl");
+    serve_audited(&db, &audit, None, &two_calls());
+    let original = fs::read_to_string(&audit).unwrap();
+    let pinned = verify_ok(&audit, None)["last_hash"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    // Modified entry breaks the hash chain AND causes serve to refuse starting.
+    let tampered = t.path().join("tampered.jsonl");
+    fs::write(&tampered, original.replace("\"ok\":true", "\"ok\":false")).unwrap();
+    let out = verify(&tampered, None, None);
+    assert!(!out.status.success());
+    let stdout = String::from_utf8(out.stdout).unwrap();
+    assert!(stdout.contains("hash mismatch"), "{stdout}");
+
+    let refuse = bin()
+        .arg("--db")
+        .arg(&db)
+        .args(["serve", "--mcp", "--audit"])
+        .arg(&tampered)
+        .write_stdin("")
+        .output()
+        .unwrap();
+    assert!(!refuse.status.success());
+    let stderr = String::from_utf8_lossy(&refuse.stderr);
+    assert!(stderr.contains("refusing to serve"), "{stderr}");
+
+    // Dropping the first entry is detected as a sequence gap.
+    let gapped = t.path().join("gap.jsonl");
+    let second = original.lines().nth(1).unwrap();
+    fs::write(&gapped, format!("{second}\n")).unwrap();
+    let gap_out = verify(&gapped, None, None);
+    assert!(!gap_out.status.success());
+    let stdout = String::from_utf8(gap_out.stdout).unwrap();
+    assert!(stdout.contains("sequence gap"), "{stdout}");
+
+    // Tail truncation looks valid unpinned, fails closed against a pinned head.
+    let truncated = t.path().join("trunc.jsonl");
+    let first = original.lines().next().unwrap();
+    fs::write(&truncated, format!("{first}\n")).unwrap();
+    let unpinned = verify(&truncated, None, None);
+    assert!(unpinned.status.success());
+    assert_eq!(
+        serde_json::from_slice::<Value>(&unpinned.stdout).unwrap()["entries"],
+        1
+    );
+    let pinned_out = verify(&truncated, None, Some(&pinned));
+    assert!(!pinned_out.status.success());
+    let stdout = String::from_utf8(pinned_out.stdout).unwrap();
+    assert!(stdout.contains("audit head mismatch"), "{stdout}");
+
+    // 3. Keyed audited log: wrong MAC key is rejected.
+    let keyed = t.path().join("keyed.jsonl");
+    serve_audited(&db, &keyed, Some(&key), &two_calls());
+    let wrong_out = verify(&keyed, Some(&wrong), None);
+    assert!(!wrong_out.status.success());
+    let stdout = String::from_utf8(wrong_out.stdout).unwrap();
+    assert!(stdout.contains("MAC mismatch"), "{stdout}");
 }
 
 #[test]

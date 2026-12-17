@@ -673,3 +673,57 @@ pub(super) fn fold_large_yaml(
     }
     Some(out.join("\n"))
 }
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn structured_configs_fold_repetitive_blocks_and_guard_secrets() {
+        let mut k8s = String::new();
+        for i in 0..18 {
+            let img = if i == 11 {
+                "ghcr.io/org/svc:BROKEN_DIGEST_999"
+            } else {
+                "ghcr.io/org/svc:v1.2.3"
+            };
+            let reps = if i == 11 { 0 } else { 3 };
+            k8s.push_str(&format!(
+                "---\napiVersion: apps/v1\nkind: Deployment\nmetadata:\n  name: svc-{i}\n# comment line\nspec:\n  replicas: {reps}\n  template:\n    spec:\n      containers:\n      - name: app\n        image: {img}\n"
+            ));
+        }
+        let k8s_txt = filter_structured_config(&k8s).expect("compacts k8s yaml");
+        assert!(k8s_txt.len() < k8s.len(), "{k8s_txt}");
+        assert!(k8s_txt.contains("BROKEN_DIGEST_999"), "{k8s_txt}");
+        assert!(
+            k8s_txt.contains("svc-0") && k8s_txt.contains("svc-17"),
+            "{k8s_txt}"
+        );
+
+        let ini = (0..45)
+            .map(|i| {
+                let q = if i == 14 {
+                    "deadletter_error_queue"
+                } else {
+                    "default"
+                };
+                format!("# worker {i}\n[worker_{i}]\nthreads = 4\ntimeout_ms = 2500\nqueue = {q}\n")
+            })
+            .collect::<Vec<_>>()
+            .join("\n");
+        let ini_txt = filter_structured_config(&ini).expect("compacts ini");
+        assert!(ini_txt.len() < ini.len(), "{ini_txt}");
+        assert!(ini_txt.contains("deadletter_error_queue"), "{ini_txt}");
+        assert!(
+            ini_txt.contains("[worker_0]") && ini_txt.contains("[worker_44]"),
+            "{ini_txt}"
+        );
+
+        let sec_ini = ini.replace(
+            "default",
+            "Authorization: Bearer sk-ant-secret1234567890abcdef",
+        );
+        assert!(filter_structured_config(&sec_ini).is_none());
+    }
+}

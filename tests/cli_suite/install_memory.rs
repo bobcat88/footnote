@@ -605,17 +605,10 @@ fn t3_code_antigravity_provider_dir_is_installed_reported_and_uninstalled() {
         .success();
     assert_eq!(read(&t3_cfg.join("mcp_config.json")), existing_mcp);
     assert_eq!(read(&t3_cfg.join("hooks.json")), json!({}));
-}
 
-#[test]
-fn bare_install_wires_both_memory_and_lean_by_default() {
-    let t = tempfile::tempdir().unwrap();
-    let (home, state) = (t.path().join("home"), t.path().join("state"));
-    let t3_cfg = home.join(".t3/userdata/providers/antigravity/abc123/config");
-    fs::create_dir_all(&t3_cfg).unwrap();
+    // Bare `footnote install` wires both Memory and Lean by default.
     fs::create_dir_all(home.join(".claude")).unwrap();
-
-    let out = Command::new(assert_cmd::cargo::cargo_bin!("footnote"))
+    let bare_out = Command::new(assert_cmd::cargo::cargo_bin!("footnote"))
         .arg("install")
         .env("USERPROFILE", &home)
         .env("HOME", &home)
@@ -625,10 +618,9 @@ fn bare_install_wires_both_memory_and_lean_by_default() {
         .get_output()
         .stdout
         .clone();
-    let v: Value = serde_json::from_slice(&out).unwrap();
+    let v: Value = serde_json::from_slice(&bare_out).unwrap();
     assert!(v.get("memory_db").is_some(), "{v}");
     assert!(v.get("lean").is_some(), "{v}");
-
     let t3_hooks = read(&t3_cfg.join("hooks.json"));
     assert!(t3_hooks.get("footnote-memory").is_some(), "{t3_hooks}");
     assert!(t3_hooks.get("footnote-lean").is_some(), "{t3_hooks}");

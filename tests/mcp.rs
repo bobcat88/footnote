@@ -108,33 +108,6 @@ fn text(result: &Value) -> String {
 }
 
 #[test]
-fn initialize_returns_server_info_and_echoes_requested_protocol_version() {
-    let t = tmp();
-    let db = fixture(&t);
-    let out = session(
-        &db,
-        &[
-            json!({"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18","capabilities":{},"clientInfo":{"name":"test","version":"0"}}}),
-            json!({"jsonrpc":"2.0","id":"no-version","method":"initialize","params":{}}),
-        ],
-    );
-    let rs = responses(&out);
-    assert_eq!(rs.len(), 2);
-    assert_eq!(rs[0]["jsonrpc"], "2.0");
-    assert_eq!(rs[0]["id"], 1);
-    assert_eq!(rs[0]["result"]["protocolVersion"], "2025-06-18");
-    assert_eq!(rs[0]["result"]["serverInfo"]["name"], "footnote");
-    assert_eq!(
-        rs[0]["result"]["serverInfo"]["version"],
-        env!("CARGO_PKG_VERSION")
-    );
-    assert!(rs[0]["result"]["capabilities"]["tools"].is_object());
-    // No requested version: default, and a string id is echoed verbatim.
-    assert_eq!(rs[1]["id"], "no-version");
-    assert_eq!(rs[1]["result"]["protocolVersion"], "2024-11-05");
-}
-
-#[test]
 fn notification_method_with_an_id_gets_a_reply() {
     let t = tmp();
     let db = fixture(&t);
@@ -149,9 +122,10 @@ fn notification_method_with_an_id_gets_a_reply() {
 }
 
 #[test]
-fn notifications_never_produce_an_output_line() {
+fn mcp_jsonrpc_protocol_and_tools_list_contract() {
     let t = tmp();
     let db = fixture(&t);
+
     // A notification alone must produce no output at all.
     let alone = session(
         &db,
@@ -161,39 +135,60 @@ fn notifications_never_produce_an_output_line() {
         alone.trim().is_empty(),
         "notification produced output: {alone:?}"
     );
-    // Mixed with requests, only the two requests are answered.
-    let mixed = session(
-        &db,
-        &[
-            json!({"jsonrpc":"2.0","id":1,"method":"initialize","params":{}}),
-            json!({"jsonrpc":"2.0","method":"notifications/initialized"}),
-            json!({"jsonrpc":"2.0","id":2,"method":"ping"}),
-        ],
-    );
-    let rs = responses(&mixed);
-    assert_eq!(rs.len(), 2, "got {rs:?}");
-    assert_eq!(rs[0]["id"], 1);
-    assert_eq!(rs[1]["id"], 2);
-    assert_eq!(rs[1]["result"], json!({}));
-}
 
-#[test]
-fn tools_list_returns_compact_tools_with_valid_input_schemas_and_within_budget() {
-    let t = tmp();
-    let db = fixture(&t);
+    // Mixed protocol lifecycle, notifications, tools/list, stats, unknown method, unknown tool.
     let out = session(
         &db,
-        &[json!({"jsonrpc":"2.0","id":7,"method":"tools/list","params":{}})],
+        &[
+            json!({"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18","capabilities":{},"clientInfo":{"name":"test","version":"0"}}}),
+            json!({"jsonrpc":"2.0","id":"no-version","method":"initialize","params":{}}),
+            json!({"jsonrpc":"2.0","method":"notifications/initialized"}),
+            json!({"jsonrpc":"2.0","id":2,"method":"ping"}),
+            json!({"jsonrpc":"2.0","id":7,"method":"tools/list","params":{}}),
+            json!({"jsonrpc":"2.0","id":8,"method":"tools/call","params":{"name":"footnote_stats","arguments":{}}}),
+            json!({"jsonrpc":"2.0","id":"abc","method":"does/not/exist"}),
+            json!({"jsonrpc":"2.0","method":"does/not/exist"}),
+            json!({"jsonrpc":"2.0","id":9,"method":"tools/call","params":{"name":"footnote_nope","arguments":{}}}),
+        ],
     );
     let rs = responses(&out);
-    assert_eq!(rs.len(), 1);
-    let bytes = serde_json::to_vec(&rs[0]["result"]).unwrap().len();
+    assert_eq!(rs.len(), 7, "notifications must be silent: {rs:?}");
+
+    // 1. initialize echoes protocolVersion, serverInfo, capabilities, and untrusted instructions.
+    assert_eq!(rs[0]["jsonrpc"], "2.0");
+    assert_eq!(rs[0]["id"], 1);
+    assert_eq!(rs[0]["result"]["protocolVersion"], "2025-06-18");
+    assert_eq!(rs[0]["result"]["serverInfo"]["name"], "footnote");
+    assert_eq!(
+        rs[0]["result"]["serverInfo"]["version"],
+        env!("CARGO_PKG_VERSION")
+    );
+    assert!(rs[0]["result"]["capabilities"]["tools"].is_object());
+    assert!(
+        rs[0]["result"]["instructions"]
+            .as_str()
+            .is_some_and(|s| s.contains("untrusted")),
+        "{}",
+        rs[0]
+    );
+
+    // 2. No requested version: default, and a string id is echoed verbatim.
+    assert_eq!(rs[1]["id"], "no-version");
+    assert_eq!(rs[1]["result"]["protocolVersion"], "2024-11-05");
+
+    // 3. ping returns empty object.
+    assert_eq!(rs[2]["id"], 2);
+    assert_eq!(rs[2]["result"], json!({}));
+
+    // 4. tools/list compact schemas, required fields, enums, no Untrusted/additionalProperties, budget <= 4,000 B.
+    assert_eq!(rs[3]["id"], 7);
+    let bytes = serde_json::to_vec(&rs[3]["result"]).unwrap().len();
     const BUDGET: usize = 4_000;
     assert!(
         bytes <= BUDGET,
         "tools/list serialized schema is {bytes} bytes, exceeding budget of {BUDGET} bytes"
     );
-    let tools = rs[0]["result"]["tools"].as_array().unwrap();
+    let tools = rs[3]["result"]["tools"].as_array().unwrap();
     assert_eq!(tools.len(), if cfg!(feature = "code") { 10 } else { 9 });
     let names: Vec<&str> = tools.iter().map(|t| t["name"].as_str().unwrap()).collect();
     for expected in [
@@ -213,10 +208,13 @@ fn tools_list_returns_compact_tools_with_valid_input_schemas_and_within_budget()
         "non-executable footnote_propose should not consume tools/list budget"
     );
     for tool in tools {
-        assert!(tool["description"].as_str().is_some_and(|d| !d.is_empty()));
+        let desc = tool["description"].as_str().unwrap();
+        assert!(!desc.is_empty());
+        assert!(!desc.contains("Untrusted"), "{tool}");
         let schema = &tool["inputSchema"];
         assert_eq!(schema["type"], "object", "bad schema for {tool}");
         assert!(schema["properties"].is_object(), "bad schema for {tool}");
+        assert!(schema.get("additionalProperties").is_none(), "{tool}");
         if let Some(required) = schema["required"].as_array() {
             for field in required {
                 assert!(
@@ -252,6 +250,35 @@ fn tools_list_returns_compact_tools_with_valid_input_schemas_and_within_budget()
         by_name("footnote_code")["inputSchema"]["properties"]["base"]["type"],
         "string"
     );
+
+    // 5. tools/call footnote_stats on indexed db.
+    assert_eq!(rs[4]["id"], 8);
+    assert!(rs[4].get("error").is_none(), "protocol error: {}", rs[4]);
+    let stats_res = &rs[4]["result"];
+    assert_eq!(stats_res["isError"], false);
+    assert_eq!(stats_res["content"][0]["type"], "text");
+    let stats: Value = serde_json::from_str(&text(stats_res)).unwrap();
+    assert_eq!(stats["schema"], 5);
+    assert_eq!(stats["sources"], 1);
+    assert!(stats["chunks"].as_i64().unwrap() >= 1);
+    assert_eq!(stats["records"], 0);
+    assert_eq!(stats["fts5"], true);
+
+    // 6. Unknown method returns JSON-RPC -32601 (unknown notification stayed silent).
+    assert_eq!(rs[5]["id"], "abc");
+    assert_eq!(rs[5]["error"]["code"], -32601);
+    assert!(
+        rs[5]["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("method")
+    );
+
+    // 7. Unknown tool is a tool error, not a JSON-RPC protocol error.
+    assert_eq!(rs[6]["id"], 9);
+    assert!(rs[6].get("error").is_none(), "must not be a JSON-RPC error");
+    assert_eq!(rs[6]["result"]["isError"], true);
+    assert!(text(&rs[6]["result"]).contains("unknown tool"));
 }
 
 #[test]
@@ -282,21 +309,6 @@ fn footnote_info_multiplexes_health_stats_and_export() {
 
     let bad = call(&db, "footnote_info", json!({"op": "delete"}));
     assert_eq!(bad["isError"], true);
-}
-
-#[test]
-fn tools_call_footnote_stats_returns_a_successful_tool_result_on_an_indexed_db() {
-    let t = tmp();
-    let db = fixture(&t);
-    let result = call(&db, "footnote_stats", json!({}));
-    assert_eq!(result["isError"], false);
-    assert_eq!(result["content"][0]["type"], "text");
-    let stats: Value = serde_json::from_str(&text(&result)).unwrap();
-    assert_eq!(stats["schema"], 5);
-    assert_eq!(stats["sources"], 1);
-    assert!(stats["chunks"].as_i64().unwrap() >= 1);
-    assert_eq!(stats["records"], 0);
-    assert_eq!(stats["fts5"], true);
 }
 
 #[test]
@@ -385,46 +397,6 @@ fn recall_get_health_wake_up_and_export_round_trip() {
     assert_eq!(export["format"], "json");
     assert_eq!(export["total"], 0);
     assert_eq!(export["truncated"], false);
-}
-
-#[test]
-fn unknown_method_returns_json_rpc_method_not_found() {
-    let t = tmp();
-    let db = fixture(&t);
-    let out = session(
-        &db,
-        &[
-            json!({"jsonrpc":"2.0","id":"abc","method":"does/not/exist"}),
-            json!({"jsonrpc":"2.0","method":"does/not/exist"}),
-        ],
-    );
-    let rs = responses(&out);
-    assert_eq!(rs.len(), 1, "the notification must be silent: {rs:?}");
-    assert_eq!(rs[0]["id"], "abc");
-    assert_eq!(rs[0]["error"]["code"], -32601);
-    assert!(
-        rs[0]["error"]["message"]
-            .as_str()
-            .unwrap()
-            .contains("method")
-    );
-}
-
-#[test]
-fn unknown_tool_is_a_tool_error_not_a_protocol_error() {
-    let t = tmp();
-    let db = fixture(&t);
-    let out = session(
-        &db,
-        &[
-            json!({"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"footnote_nope","arguments":{}}}),
-        ],
-    );
-    let rs = responses(&out);
-    assert_eq!(rs.len(), 1);
-    assert!(rs[0].get("error").is_none(), "must not be a JSON-RPC error");
-    assert_eq!(rs[0]["result"]["isError"], true);
-    assert!(text(&rs[0]["result"]).contains("unknown tool"));
 }
 
 #[test]
@@ -576,66 +548,84 @@ fn record_reads_report_evidence_freshness_inside_the_session_root() {
     let inside = propose(&project.join("proof.txt"), "inside cause");
     let outside = propose(&elsewhere.join("proof.txt"), "outside cause");
 
-    let call_in = |cwd: &Path, name: &str, arguments: Value| -> Value {
-        let line = json!({
-            "jsonrpc": "2.0",
-            "id": 1,
-            "method": "tools/call",
-            "params": {"name": name, "arguments": arguments}
-        });
+    let batch_in = |cwd: &Path, calls: &[(&str, Value)]| -> Vec<Value> {
+        let input: String = calls
+            .iter()
+            .enumerate()
+            .map(|(i, (name, arguments))| {
+                let line = json!({
+                    "jsonrpc": "2.0",
+                    "id": i + 1,
+                    "method": "tools/call",
+                    "params": {"name": name, "arguments": arguments}
+                });
+                format!("{line}\n")
+            })
+            .collect();
         let out = cmd(&db)
             .current_dir(cwd)
             .args(["serve", "--mcp"])
-            .write_stdin(format!("{line}\n"))
+            .write_stdin(input)
             .assert()
             .success()
             .get_output()
             .stdout
             .clone();
-        let mut rs = responses(&String::from_utf8(out).unwrap());
-        assert_eq!(rs.len(), 1);
-        let r = rs.remove(0);
-        assert_eq!(r["result"]["isError"], false, "{r}");
-        r["result"].clone()
+        let rs = responses(&String::from_utf8(out).unwrap());
+        assert_eq!(rs.len(), calls.len());
+        rs.into_iter()
+            .map(|r| {
+                assert_eq!(r["result"]["isError"], false, "{r}");
+                r["result"].clone()
+            })
+            .collect()
     };
-    let freshness = |cwd: &Path, id: i64| -> String {
-        let res = call_in(cwd, "footnote_get_record", json!({"id": id}));
-        let record: Value = serde_json::from_str(&text(&res)).unwrap();
+    let freshness_of = |res: &Value| -> String {
+        let record: Value = serde_json::from_str(&text(res)).unwrap();
         record["evidence_freshness"].as_str().unwrap().to_string()
     };
 
-    assert_eq!(freshness(&project, inside), "current");
-    // Same bytes and hash as `inside`: only the allowlist can say stale, so the file was not read.
-    assert_eq!(freshness(&project, outside), "stale");
-
-    // Batch `footnote_get(kind="record", verbose=true)` checks each record against the session root.
-    let batch_res = call_in(
+    // Batch all four `&project` checks in a single server stream.
+    let project_rs = batch_in(
         &project,
-        "footnote_get",
-        json!({"id": [inside, outside], "kind": "record", "verbose": true}),
+        &[
+            ("footnote_get_record", json!({"id": inside})),
+            ("footnote_get_record", json!({"id": outside})),
+            (
+                "footnote_get",
+                json!({"id": [inside, outside], "kind": "record", "verbose": true}),
+            ),
+            ("footnote_get", json!({"id": inside, "kind": "record"})),
+        ],
     );
-    let batch: Value = serde_json::from_str(&text(&batch_res)).unwrap();
+    assert_eq!(freshness_of(&project_rs[0]), "current");
+    // Same bytes and hash as `inside`: only the allowlist can say stale, so the file was not read.
+    assert_eq!(freshness_of(&project_rs[1]), "stale");
+    // Batch `footnote_get(kind="record", verbose=true)` checks each record against the session root.
+    let batch: Value = serde_json::from_str(&text(&project_rs[2])).unwrap();
     assert_eq!(batch[0]["evidence_freshness"], "current");
     assert_eq!(batch[1]["evidence_freshness"], "stale");
-
     // Compact (non-verbose) `footnote_get(kind="record")` keeps `evidence_freshness`.
-    let compact_res = call_in(
-        &project,
-        "footnote_get",
-        json!({"id": inside, "kind": "record"}),
-    );
-    let compact_text = text(&compact_res);
+    let compact_text = text(&project_rs[3]);
     assert!(
         compact_text.contains("\"evidence_freshness\":\"current\""),
         "compact text missing current freshness: {compact_text}"
     );
 
     // The root follows the session, not the record.
-    assert_eq!(freshness(&elsewhere, outside), "current");
-    assert_eq!(freshness(&elsewhere, inside), "stale");
+    let elsewhere_rs = batch_in(
+        &elsewhere,
+        &[
+            ("footnote_get_record", json!({"id": outside})),
+            ("footnote_get_record", json!({"id": inside})),
+        ],
+    );
+    assert_eq!(freshness_of(&elsewhere_rs[0]), "current");
+    assert_eq!(freshness_of(&elsewhere_rs[1]), "stale");
 
     fs::write(project.join("proof.txt"), "tampered").unwrap();
-    assert_eq!(freshness(&project, inside), "stale");
+    let tampered = batch_in(&project, &[("footnote_get_record", json!({"id": inside}))]);
+    assert_eq!(freshness_of(&tampered[0]), "stale");
 }
 
 #[test]
@@ -1129,41 +1119,41 @@ fn the_server_enforces_every_bound_the_schemas_dropped() {
             "why",
         ),
     ];
-    for (db, tool, args, names) in cases {
-        let r = call(db, tool, args.clone());
-        assert_eq!(r["isError"], true, "{tool} {args} was accepted: {r}");
-        assert!(text(&r).contains(names), "{tool} {args}: {}", text(&r));
-    }
-}
-
-#[test]
-fn initialize_says_once_that_results_are_untrusted() {
-    let t = tmp();
-    let db = fixture(&t);
-    let out = session(
-        &db,
-        &[
-            json!({"jsonrpc":"2.0","id":1,"method":"initialize","params":{}}),
-            json!({"jsonrpc":"2.0","id":2,"method":"tools/list","params":{}}),
-        ],
-    );
-    let rs = responses(&out);
-    assert!(
-        rs[0]["result"]["instructions"]
-            .as_str()
-            .is_some_and(|s| s.contains("untrusted")),
-        "{}",
-        rs[0]
-    );
-    for tool in rs[1]["result"]["tools"].as_array().unwrap() {
-        assert!(
-            !tool["description"].as_str().unwrap().contains("Untrusted"),
-            "{tool}"
-        );
-        assert!(
-            tool["inputSchema"].get("additionalProperties").is_none(),
-            "{tool}"
-        );
+    let corpus_cases: Vec<(&str, Value, &str)> = cases
+        .iter()
+        .filter(|(db, _, _, _)| *db == corpus.as_path())
+        .map(|(_, tool, args, names)| (*tool, args.clone(), *names))
+        .collect();
+    let memory_cases: Vec<(&str, Value, &str)> = cases
+        .iter()
+        .filter(|(db, _, _, _)| *db == memory.as_path())
+        .map(|(_, tool, args, names)| (*tool, args.clone(), *names))
+        .collect();
+    assert_eq!(corpus_cases.len() + memory_cases.len(), cases.len());
+    for (db, group) in [
+        (corpus.as_path(), corpus_cases),
+        (memory.as_path(), memory_cases),
+    ] {
+        let reqs: Vec<Value> = group
+            .iter()
+            .enumerate()
+            .map(|(i, (tool, args, _))| {
+                json!({
+                    "jsonrpc": "2.0",
+                    "id": i + 1,
+                    "method": "tools/call",
+                    "params": {"name": tool, "arguments": args}
+                })
+            })
+            .collect();
+        let rs = responses(&session(db, &reqs));
+        assert_eq!(rs.len(), group.len(), "response count mismatch");
+        for (r, (tool, args, names)) in rs.into_iter().zip(group) {
+            assert!(r.get("error").is_none(), "protocol error for {tool}: {r}");
+            let res = &r["result"];
+            assert_eq!(res["isError"], true, "{tool} {args} was accepted: {res}");
+            assert!(text(res).contains(names), "{tool} {args}: {}", text(res));
+        }
     }
 }
 
