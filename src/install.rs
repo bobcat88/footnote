@@ -2438,12 +2438,63 @@ fn uninstall_memory_in(home: &Path, dry_run: bool) -> Result<Value> {
     }))
 }
 
+#[cfg(feature = "memory")]
+fn mtime_nanos(meta: &std::fs::Metadata) -> u128 {
+    meta.modified()
+        .ok()
+        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+        .map_or(0, |d| d.as_nanos())
+}
+
+#[cfg(feature = "memory")]
+fn cached_config_check(path: &Path, kind: u8, check: impl FnOnce(&str) -> bool) -> bool {
+    use std::collections::HashMap;
+    use std::sync::{Mutex, OnceLock};
+
+    type ConfigCheckCache = HashMap<(PathBuf, u8), (u64, u128, bool)>;
+    static CACHE: OnceLock<Mutex<ConfigCheckCache>> = OnceLock::new();
+
+    let Ok(meta) = std::fs::metadata(path) else {
+        return false;
+    };
+    let len = meta.len();
+    let mtime_ns = mtime_nanos(&meta);
+    let key = (path.to_path_buf(), kind);
+    if mtime_ns != 0
+        && let Ok(guard) = CACHE.get_or_init(|| Mutex::new(HashMap::new())).lock()
+        && let Some(&(c_len, c_mtime, cached)) = guard.get(&key)
+        && c_len == len
+        && c_mtime == mtime_ns
+    {
+        return cached;
+    }
+    let Ok(text) = std::fs::read_to_string(path) else {
+        return false;
+    };
+    let result = check(&text);
+    if mtime_ns != 0
+        && let Ok(mut guard) = CACHE.get_or_init(|| Mutex::new(HashMap::new())).lock()
+    {
+        if guard.len() > 256 {
+            guard.clear();
+        }
+        guard.insert(key, (len, mtime_ns, result));
+    }
+    result
+}
+
 /// #573: Codex runs a hook only once the user has trusted it, and skips an untrusted one without a word. Footnote's hook
 /// leaves `<state>/memory-hook/<session>.json` in every session it runs in, and a Codex session file is named
 /// `rollout-<time>-<session>.jsonl`, so the newest Codex session of the last two weeks without that file means the hooks
 /// did not run. A session younger than a minute is skipped: its hook may still be starting.
 #[cfg(feature = "memory")]
 fn codex_hooks_untrusted(sessions: &Path, state: &Path) -> bool {
+    use std::collections::HashMap;
+    use std::sync::{Mutex, OnceLock};
+
+    type CodexDayCache = HashMap<PathBuf, (u128, Option<PathBuf>)>;
+    static DAY_CACHE: OnceLock<Mutex<CodexDayCache>> = OnceLock::new();
+
     let newest = |dir: &Path| -> Option<PathBuf> {
         std::fs::read_dir(dir)
             .ok()?
@@ -2458,16 +2509,50 @@ fn codex_hooks_untrusted(sessions: &Path, state: &Path) -> bool {
     else {
         return false;
     };
-    let Some((path, age)) = std::fs::read_dir(&day)
-        .into_iter()
-        .flatten()
-        .flatten()
-        .filter_map(|e| {
-            let age = e.metadata().ok()?.modified().ok()?.elapsed().ok()?;
-            Some((e.path(), age))
-        })
-        .filter(|(p, _)| p.extension().is_some_and(|x| x == "jsonl"))
-        .min_by_key(|(_, age)| *age)
+    let day_mtime_ns = std::fs::metadata(&day)
+        .map(|m| mtime_nanos(&m))
+        .unwrap_or(0);
+    let cached_path = if day_mtime_ns != 0
+        && let Ok(guard) = DAY_CACHE.get_or_init(|| Mutex::new(HashMap::new())).lock()
+        && let Some((c_mtime, path)) = guard.get(&day)
+        && *c_mtime == day_mtime_ns
+    {
+        Some(path.clone())
+    } else {
+        None
+    };
+    let newest_path = match cached_path {
+        Some(p) => p,
+        None => {
+            let p = std::fs::read_dir(&day)
+                .into_iter()
+                .flatten()
+                .flatten()
+                .filter_map(|e| {
+                    let modified = e.metadata().ok()?.modified().ok()?;
+                    Some((e.path(), modified))
+                })
+                .filter(|(p, _)| p.extension().is_some_and(|x| x == "jsonl"))
+                .max_by_key(|(_, modified)| *modified)
+                .map(|(p, _)| p);
+            if day_mtime_ns != 0
+                && let Ok(mut guard) = DAY_CACHE.get_or_init(|| Mutex::new(HashMap::new())).lock()
+            {
+                if guard.len() > 64 {
+                    guard.clear();
+                }
+                guard.insert(day, (day_mtime_ns, p.clone()));
+            }
+            p
+        }
+    };
+    let Some(path) = newest_path else {
+        return false;
+    };
+    let Some(age) = std::fs::metadata(&path)
+        .ok()
+        .and_then(|m| m.modified().ok())
+        .and_then(|t| t.elapsed().ok())
     else {
         return false;
     };
@@ -2498,34 +2583,45 @@ pub fn memory_registrations() -> Result<Value> {
 
 #[cfg(feature = "memory")]
 fn memory_registrations_in(home: &Path, state: Option<&Path>) -> Result<Value> {
-    let json_file = |p: &Path| -> Value {
-        std::fs::read_to_string(p)
-            .ok()
-            .and_then(|t| serde_json::from_str(&t).ok())
-            .unwrap_or(Value::Null)
+    let has_server = |p: &Path| {
+        cached_config_check(p, 0, |text| {
+            text.contains(MEMORY_SERVER)
+                && serde_json::from_str::<Value>(text)
+                    .ok()
+                    .is_some_and(|v| v["mcpServers"].get(MEMORY_SERVER).is_some())
+        })
     };
-    let has_server = |p: &Path| json_file(p)["mcpServers"].get(MEMORY_SERVER).is_some();
     let has_hooks = |p: &Path| {
-        json_file(p)["hooks"].as_object().is_some_and(|events| {
-            events
-                .values()
-                .filter_map(Value::as_array)
-                .flatten()
-                .any(|g| {
-                    g["hooks"].as_array().is_some_and(|h| {
-                        h.iter()
-                            .any(|h| h["command"].as_str().is_some_and(is_memory_hook))
+        cached_config_check(p, 1, |text| {
+            (text.contains(" hook") || text.contains("memory_hook.py"))
+                && serde_json::from_str::<Value>(text).ok().is_some_and(|v| {
+                    v["hooks"].as_object().is_some_and(|events| {
+                        events
+                            .values()
+                            .filter_map(Value::as_array)
+                            .flatten()
+                            .any(|g| {
+                                g["hooks"].as_array().is_some_and(|h| {
+                                    h.iter()
+                                        .any(|h| h["command"].as_str().is_some_and(is_memory_hook))
+                                })
+                            })
                     })
                 })
         })
     };
     let has_agy_hooks = |p: &Path| {
-        json_file(p).get(MEMORY_SERVER).is_some_and(|spec| {
-            spec.get("enabled").and_then(Value::as_bool) != Some(false)
-                && ["SessionStart", "PreInvocation", "Stop"].iter().any(|ev| {
-                    spec[ev].as_array().is_some_and(|list| {
-                        list.iter()
-                            .any(|h| h["command"].as_str().is_some_and(is_memory_hook))
+        cached_config_check(p, 2, |text| {
+            text.contains(MEMORY_SERVER)
+                && serde_json::from_str::<Value>(text).ok().is_some_and(|v| {
+                    v.get(MEMORY_SERVER).is_some_and(|spec| {
+                        spec.get("enabled").and_then(Value::as_bool) != Some(false)
+                            && ["SessionStart", "PreInvocation", "Stop"].iter().any(|ev| {
+                                spec[ev].as_array().is_some_and(|list| {
+                                    list.iter()
+                                        .any(|h| h["command"].as_str().is_some_and(is_memory_hook))
+                                })
+                            })
                     })
                 })
         })
@@ -2542,10 +2638,12 @@ fn memory_registrations_in(home: &Path, state: Option<&Path>) -> Result<Value> {
         let (mcp_file, mcp) = (&agent.mcp.0, agent.mcp.1.as_path());
         let mcp_server = match mcp_file {
             McpFile::Json | McpFile::AntigravityJson => has_server(mcp),
-            McpFile::Toml => std::fs::read_to_string(mcp)
-                .is_ok_and(|t| t.contains(&format!("[mcp_servers.{MEMORY_SERVER}]"))),
-            McpFile::DeepSeekPatch => std::fs::read_to_string(mcp)
-                .is_ok_and(|t| t.contains(&format!("id: {MEMORY_SERVER}-mcp"))),
+            McpFile::Toml => cached_config_check(mcp, 3, |t| {
+                t.contains(&format!("[mcp_servers.{MEMORY_SERVER}]"))
+            }),
+            McpFile::DeepSeekPatch => {
+                cached_config_check(mcp, 4, |t| t.contains(&format!("id: {MEMORY_SERVER}-mcp")))
+            }
         };
         let (hook_file, hooks_path) = (&agent.hooks.0, agent.hooks.1.as_path());
         let hooks = match hook_file {

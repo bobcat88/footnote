@@ -77,12 +77,17 @@ fn plan(cores: &[(u8, usize)], effort: Effort) -> Option<(usize, usize)> {
             let all = cores.iter().fold(0, |m, c| m | c.1);
             all & !cores[spared_idx].1
         }
-        Effort::Medium | Effort::Low => cores
-            .iter()
-            .enumerate()
-            .filter(|(i, _)| *i != spared_idx)
-            .take(threads)
-            .fold(0, |m, (_, c)| m | c.1),
+        Effort::Medium | Effort::Low => {
+            let mut ranked: Vec<(u8, usize)> = cores
+                .iter()
+                .enumerate()
+                .filter(|(i, _)| *i != spared_idx)
+                .map(|(_, c)| *c)
+                .collect();
+            // Prefer P-cores (higher efficiency class) before E-cores on hybrid Intel CPUs.
+            ranked.sort_by_key(|c| std::cmp::Reverse(c.0));
+            ranked.into_iter().take(threads).fold(0, |m, c| m | c.1)
+        }
     };
     Some((mask, threads))
 }
@@ -107,20 +112,29 @@ fn cores() -> Option<Vec<(u8, usize)>> {
     unsafe {
         GetLogicalProcessorInformationEx(RelationProcessorCore, std::ptr::null_mut(), &mut len)
     };
+    if len == 0 {
+        return None;
+    }
     let mut buf = vec![0u64; (len as usize).div_ceil(8)]; // u64: the records need 8-byte alignment
     // SAFETY: `buf` holds at least `len` bytes, the size the first call asked for.
     let ok = unsafe {
         GetLogicalProcessorInformationEx(RelationProcessorCore, buf.as_mut_ptr().cast(), &mut len)
     };
-    if ok == 0 {
+    if ok == 0 || len == 0 {
         return None;
     }
     let (mut out, mut at) = (Vec::new(), 0usize);
-    while at < len as usize {
-        // SAFETY: Windows wrote `len` bytes of back-to-back records, each `Size` bytes long, starting at an aligned buffer.
+    let min_size = std::mem::size_of::<SYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX>();
+    while (len as usize).saturating_sub(at) >= min_size {
+        // SAFETY: Windows wrote `len` bytes of back-to-back records, each `Size` bytes long, starting at an aligned buffer,
+        // and at least `min_size` bytes remain.
         let info = unsafe {
             &*(buf.as_ptr().cast::<u8>().add(at) as *const SYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX)
         };
+        let rec_size = info.Size as usize;
+        if rec_size < min_size || rec_size > (len as usize) - at {
+            return None;
+        }
         // SAFETY: RelationProcessorCore records carry the Processor variant.
         let core = unsafe { &info.Anonymous.Processor };
         let group = core.GroupMask[0];
@@ -128,9 +142,9 @@ fn cores() -> Option<Vec<(u8, usize)>> {
             return None; // shortcut: more than 64 logical processors span groups; one affinity mask cannot cover them
         }
         out.push((core.EfficiencyClass, group.Mask));
-        at += info.Size as usize;
+        at += rec_size;
     }
-    Some(out)
+    (!out.is_empty()).then_some(out)
 }
 
 #[cfg(windows)]
@@ -234,6 +248,9 @@ mod tests {
             (1, 0b11 << 6),
         ];
         assert_eq!(keep_mask(&hybrid), Some((0b1100_1111, 5)));
+        // Low/Medium on hybrid Intel listed E-cores first must prefer the remaining P-core over E-cores.
+        assert_eq!(plan(&hybrid, Effort::Low), Some((0b11 << 6, 1)));
+        assert_eq!(plan(&hybrid, Effort::Medium), Some(((0b11 << 6) | 0b11, 3)));
         assert_eq!(keep_mask(&[(0, 1)]), None, "one core: nothing to spare");
         assert_eq!(keep_mask(&[]), None);
     }

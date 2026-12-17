@@ -2547,13 +2547,38 @@ fn hook_fast_path<S: AsRef<std::ffi::OsStr>>(args: &[S]) -> Option<Option<HookSt
     }
 }
 
-pub fn run() {
+enum FastPath {
+    Version,
+    Hook(Option<HookStep>),
+}
+
+fn cli_fast_path<S: AsRef<std::ffi::OsStr>>(args: &[S]) -> Option<FastPath> {
+    match args {
+        [flag] if flag.as_ref() == "--version" || flag.as_ref() == "-V" => Some(FastPath::Version),
+        [first, rest @ ..] if first.as_ref() == "hook" => hook_fast_path(rest).map(FastPath::Hook),
+        _ => None,
+    }
+}
+
+/// Fast-path `footnote --version`/`-V` and `footnote hook [lean|embed]` before spawning an 8 MiB worker thread
+/// on non-MSVC targets or building the full ~60-subcommand clap parser. Returns `true` if handled.
+pub(crate) fn try_fast_path() -> bool {
     let args: Vec<_> = std::env::args_os().skip(1).collect();
-    if let Some((first, rest)) = args.split_first()
-        && first == "hook"
-        && let Some(step) = hook_fast_path(rest)
-    {
-        run_hook(step.as_ref());
+    match cli_fast_path(&args) {
+        Some(FastPath::Version) => {
+            println!("{} {}", env!("CARGO_PKG_NAME"), env!("CARGO_PKG_VERSION"));
+            true
+        }
+        Some(FastPath::Hook(step)) => {
+            run_hook(step.as_ref());
+            true
+        }
+        None => false,
+    }
+}
+
+pub fn run() {
+    if try_fast_path() {
         return;
     }
     let cli = match Cli::try_parse() {
@@ -2586,15 +2611,28 @@ pub fn run() {
     }
     #[cfg(feature = "library")]
     {
-        // Library PDFs always parse in a fresh child of this binary, never in this process (#495).
-        if let Ok(exe) = std::env::current_exe() {
-            footnote_library::extract::register_self_pdf_extractor(exe);
-        }
         if let Action::PdfExtract { path } = &cli.command {
             use std::io::Write;
             let bytes = footnote_library::extract::pdf_child_envelope(path);
-            let _ = std::io::stdout().write_all(&bytes);
+            if let Err(e) = std::io::stdout().write_all(&bytes) {
+                eprintln!("footnote: write pdf-extract output: {e}");
+                std::process::exit(1);
+            }
             return;
+        }
+        // Library PDFs always parse in a fresh child of this binary, never in this process (#495).
+        // Defer `current_exe()` off non-library code paths (e.g. `status`, `memory-*`, `run`).
+        if matches!(
+            cli.command,
+            Action::Index { .. }
+                | Action::Docs { .. }
+                | Action::Corpora { .. }
+                | Action::Crawl { .. }
+                | Action::Serve { .. }
+                | Action::Mcp
+        ) && let Ok(exe) = std::env::current_exe()
+        {
+            footnote_library::extract::register_self_pdf_extractor(exe);
         }
     }
     // `footnote run` emits the filtered/raw command output directly and preserves the exact child exit code.
@@ -2718,6 +2756,32 @@ mod hook_fast_path_tests {
             &["--lean"],
         ] {
             assert!(hook_fast_path(args).is_none(), "{args:?}");
+        }
+    }
+
+    #[test]
+    fn cli_fast_path_handles_version_and_hooks_only() {
+        assert!(matches!(
+            cli_fast_path(&["--version"]),
+            Some(FastPath::Version)
+        ));
+        assert!(matches!(cli_fast_path(&["-V"]), Some(FastPath::Version)));
+        assert!(matches!(
+            cli_fast_path(&["hook"]),
+            Some(FastPath::Hook(None))
+        ));
+        assert!(matches!(
+            cli_fast_path(&["hook", "lean"]),
+            Some(FastPath::Hook(Some(HookStep::Lean)))
+        ));
+        for args in [
+            &["--version", "extra"][..],
+            &["-V", "--help"],
+            &["status", "--version"],
+            &["status", "--memory"],
+            &["--help"],
+        ] {
+            assert!(cli_fast_path(args).is_none(), "{args:?}");
         }
     }
 }
