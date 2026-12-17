@@ -71,27 +71,37 @@ pub(crate) fn expired_sessions(
         "NULL"
     };
     let scope_norm = scope.map(normalize_scope);
+    let scope_clause = if scope_norm.is_some() {
+        format!("AND {MEMORY_SCOPE}=?1")
+    } else {
+        String::new()
+    };
     let mut stmt = c.prepare(&format!(
         "SELECT s.id, ch.id, {MEMORY_SCOPE}, m.observed_at, {saved}, {handoff}
          FROM memories m JOIN sources s ON s.id=m.source_id JOIN chunks ch ON ch.source_id=s.id
          WHERE s.status='indexed' AND {PUBLIC_MEMORY} AND {MEMORY_SCOPE}<>'global' AND m.kind='session'
-           AND (?1 IS NULL OR {MEMORY_SCOPE}=?1)
+           {scope_clause}
          ORDER BY ch.id"
     ))?;
-    let rows = stmt
-        .query_map([scope_norm.as_deref()], |r| {
-            Ok((
-                Expired {
-                    source_id: r.get(0)?,
-                    chunk_id: r.get(1)?,
-                    scope: r.get(2)?,
-                    observed_at: r.get(3)?,
-                    handoff: r.get(5)?,
-                },
-                r.get::<_, Option<i64>>(4)?,
-            ))
-        })?
-        .collect::<rusqlite::Result<Vec<_>>>()?;
+    let map_row = |r: &rusqlite::Row<'_>| {
+        Ok((
+            Expired {
+                source_id: r.get(0)?,
+                chunk_id: r.get(1)?,
+                scope: r.get(2)?,
+                observed_at: r.get(3)?,
+                handoff: r.get(5)?,
+            },
+            r.get::<_, Option<i64>>(4)?,
+        ))
+    };
+    let rows = if let Some(ref s) = scope_norm {
+        stmt.query_map([s.as_str()], map_row)?
+            .collect::<rusqlite::Result<Vec<_>>>()?
+    } else {
+        stmt.query_map([], map_row)?
+            .collect::<rusqlite::Result<Vec<_>>>()?
+    };
     Ok(rows
         .into_iter()
         .filter(|(e, saved_at)| {

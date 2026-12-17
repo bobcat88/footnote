@@ -60,8 +60,6 @@
   "undocumented-unsafe": {
     "crates/core/src/audit.rs": 1,
     "crates/core/src/lib.rs": 2,
-    "crates/memory/src/test_alloc.rs": 4,
-    "crates/memory/src/windows_keystore.rs": 7,
     "crates/search/src/semantic/quant.rs": 12,
     "crates/sqlcipher-rust/src/lib.rs": 97,
     "src/docs_auto.rs": 2,

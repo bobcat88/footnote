@@ -5,9 +5,10 @@ use super::{
     MEMORY_SCOPE, MemoryTtl, PUBLIC_MEMORY, PathBuf, RECALL_SNIPPET_LIMIT, Result,
     SUPERSESSION_COSINE_THRESHOLD, Value, anchor_list, attach_possible_supersedes, bail, date,
     end_of_day, expired_sessions, extract_text_anchors, field, has_files, has_handoff_context,
-    has_tags, json, lexical, live_memory_source, memory_source, mentions_project, normalize_scope,
-    now_secs, params, parse_days, project_scope, reindex, retire, retire_status, semantic,
-    sensitive_content_reason, source_status, tag_list, undo_merges,
+    has_tags, json, lexical, live_memory_source, memory_source, mentions_project,
+    metadata::has_table, normalize_scope, now_secs, params, parse_days, project_scope, reindex,
+    retire, retire_status, semantic, sensitive_content_reason, source_status, tag_list,
+    undo_merges,
 };
 use crate::store_ops::{
     MemoryRecord, RecurrenceState, agent_memory_source, ensure_write_tables, write_memory_tx,
@@ -268,6 +269,38 @@ fn is_near_duplicate(candidate: &mut DedupProbe<'_>, existing: &mut DedupCandida
     false
 }
 
+/// Build an FTS5 `MATCH` expression that every near-duplicate of `probe` must satisfy (#692).
+/// When `content.len() >= 3`, at most one content word can differ, so any two distinct content
+/// words guarantee at least one hit; otherwise `tok_a == tok_b`, so any token suffices.
+fn dedup_fts_query(probe: &DedupProbe<'_>) -> Option<String> {
+    let words: &[&str] = if probe.content.len() >= 3 {
+        &probe.content
+    } else {
+        return probe
+            .tokens
+            .iter()
+            .max_by_key(|w| w.len())
+            .map(|w| format!("\"{w}\""));
+    };
+    let mut best1: Option<&str> = None;
+    let mut best2: Option<&str> = None;
+    for &w in words {
+        if best1.is_none_or(|b| w.len() > b.len()) {
+            if best1 != Some(w) {
+                best2 = best1;
+            }
+            best1 = Some(w);
+        } else if Some(w) != best1 && best2.is_none_or(|b| w.len() > b.len()) {
+            best2 = Some(w);
+        }
+    }
+    match (best1, best2) {
+        (Some(a), Some(b)) => Some(format!("\"{a}\" OR \"{b}\"")),
+        (Some(a), None) => Some(format!("\"{a}\"")),
+        _ => None,
+    }
+}
+
 fn near_duplicate_existing(
     tx: &Connection,
     scope: &str,
@@ -278,12 +311,46 @@ fn near_duplicate_existing(
     if scope == "personal" {
         return Ok(None);
     }
+    let tokens = norm_tokens(text);
+    if tokens.is_empty() {
+        return Ok(None);
+    }
+    let mut probe = DedupProbe::new(text, &tokens);
     let key = (scope.to_owned(), kind.to_owned());
     if !cache.contains_key(&key) {
+        if has_table(tx, "search_fts")? {
+            let Some(fts_query) = dedup_fts_query(&probe) else {
+                return Ok(None);
+            };
+            let sql = format!(
+                "SELECT s.id, c.id, c.text
+                 FROM memories m
+                 CROSS JOIN sources s ON s.id=m.source_id
+                 CROSS JOIN chunks c ON c.source_id=s.id
+                 WHERE s.status='indexed' AND {PUBLIC_MEMORY} AND {MEMORY_SCOPE}=?1 AND m.kind=?2
+                   AND c.id IN (SELECT rowid FROM search_fts WHERE search_fts MATCH ?3)
+                 ORDER BY c.id DESC"
+            );
+            let mut stmt = tx.prepare_cached(&sql)?;
+            let mut rows = stmt.query(params![scope, kind, fts_query])?;
+            while let Some(r) = rows.next()? {
+                let mut candidate = DedupCandidate {
+                    source_id: r.get(0)?,
+                    chunk_id: r.get(1)?,
+                    text: r.get(2)?,
+                    tokens: None,
+                    anchors: None,
+                };
+                if is_near_duplicate(&mut probe, &mut candidate) {
+                    return Ok(Some(candidate.chunk_id));
+                }
+            }
+            return Ok(None);
+        }
         let sql = format!(
             "SELECT s.id, c.id, c.text FROM memories m JOIN sources s ON s.id=m.source_id JOIN chunks c ON c.source_id=s.id
              WHERE s.status='indexed' AND {PUBLIC_MEMORY} AND {MEMORY_SCOPE}=?1 AND m.kind=?2
-             ORDER BY c.id DESC"
+             ORDER BY c.id ASC"
         );
         let mut stmt = tx.prepare_cached(&sql)?;
         let candidates = stmt
@@ -299,9 +366,7 @@ fn near_duplicate_existing(
             .collect::<rusqlite::Result<Vec<_>>>()?;
         cache.insert(key.clone(), candidates);
     }
-    let tokens = norm_tokens(text);
-    let mut probe = DedupProbe::new(text, &tokens);
-    for existing in cache.get_mut(&key).into_iter().flatten() {
+    for existing in cache.get_mut(&key).into_iter().flatten().rev() {
         if is_near_duplicate(&mut probe, existing) {
             return Ok(Some(existing.chunk_id));
         }
@@ -742,16 +807,13 @@ impl<'a> SaveBatch<'a> {
             self.active_sources.insert(id, chunk);
             let key = (scope.clone(), kind.to_string());
             if let Some(candidates) = self.dedup_candidates.get_mut(&key) {
-                candidates.insert(
-                    0,
-                    DedupCandidate {
-                        source_id: id,
-                        chunk_id: chunk,
-                        text: text.to_owned(),
-                        tokens: None,
-                        anchors: None,
-                    },
-                );
+                candidates.push(DedupCandidate {
+                    source_id: id,
+                    chunk_id: chunk,
+                    text: text.to_owned(),
+                    tokens: None,
+                    anchors: None,
+                });
             }
             self.active_saved.push((row_idx, chunk, scope));
         }

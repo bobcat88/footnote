@@ -10,7 +10,7 @@ use serde_json::{Value, json};
 use std::collections::HashMap;
 
 use crate::dates::now_secs;
-use crate::metadata::has_table;
+use crate::metadata::{has_table, hydrate_chunked};
 use crate::normalize_scope;
 
 const RECURRENCES: &str = "
@@ -174,7 +174,7 @@ pub fn guardrail_state_for_session(
 }
 
 /// Guardrail states for several memories in one session: the same answer as calling
-/// [`guardrail_state_for_session`] on each, with the table check done once for the batch.
+/// [`guardrail_state_for_session`] on each, with the table check and query batched (#692).
 pub fn guardrail_states_for_session(
     c: &Connection,
     chunk_ids: &[i64],
@@ -186,10 +186,34 @@ pub fn guardrail_states_for_session(
     }
     let tables = GuardTables::read(c)?;
     let session_id = session_id.trim();
+    let (count, seen, guarded, at_guard) = tables.sql_exprs("?1");
+    let sql = |ph: &str| {
+        format!(
+            "SELECT c.id, m.kind, s.status, {count}, {seen}, {guarded}, {at_guard}
+             FROM chunks c
+             JOIN memories m ON m.source_id=c.source_id
+             JOIN sources s ON s.id=c.source_id
+             WHERE c.id IN ({ph})"
+        )
+    };
+    let lead: [&dyn rusqlite::ToSql; 1] = [&session_id];
+    let lead_slice: &[&dyn rusqlite::ToSql] = if tables.recurrences { &lead } else { &[] };
+    hydrate_chunked(c, lead_slice, chunk_ids, sql, |r| {
+        let id: i64 = r.get(0)?;
+        let kind: String = r.get(1)?;
+        let status: String = r.get(2)?;
+        let count: i64 = r.get(3)?;
+        let seen: i64 = r.get(4)?;
+        let guarded: i64 = r.get(5)?;
+        let at_guard: i64 = r.get(6)?;
+        out.insert(
+            id,
+            compute_guardrail_state(&kind, &status, count, seen, guarded, at_guard, session_id),
+        );
+        Ok(())
+    })?;
     for &id in chunk_ids {
-        if let std::collections::hash_map::Entry::Vacant(slot) = out.entry(id) {
-            slot.insert(guardrail_state(c, tables, id, session_id)?);
-        }
+        out.entry(id).or_insert(GuardrailState::None);
     }
     Ok(out)
 }
@@ -223,6 +247,68 @@ impl GuardTables {
         }
         Ok(t)
     }
+
+    fn sql_exprs(self, seen_param: &str) -> (&'static str, String, &'static str, &'static str) {
+        let count = if self.recurrences {
+            "(SELECT count(*) FROM memory_recurrences r WHERE r.source_id=s.id)"
+        } else {
+            "0"
+        };
+        let seen = if self.recurrences {
+            format!(
+                "EXISTS(SELECT 1 FROM memory_recurrences r WHERE r.source_id=s.id AND r.session_id={seen_param})"
+            )
+        } else {
+            "0".to_string()
+        };
+        let guarded = if self.tags {
+            "EXISTS(SELECT 1 FROM memory_tags g WHERE g.source_id=s.id AND g.tag='guarded')"
+        } else {
+            "0"
+        };
+        let at_guard = if self.guarded_at {
+            "COALESCE((SELECT a.sessions_at_guard FROM memory_guarded_at a WHERE a.source_id=s.id), 0)"
+        } else {
+            "0"
+        };
+        (count, seen, guarded, at_guard)
+    }
+}
+
+fn compute_guardrail_state(
+    kind: &str,
+    status: &str,
+    count: i64,
+    seen: i64,
+    guarded: i64,
+    at_guard: i64,
+    session_id: &str,
+) -> GuardrailState {
+    if status != "indexed" || kind != "fix" {
+        return GuardrailState::None;
+    }
+    let current_count = count.max(0) as usize;
+    let projected = if session_id.is_empty() {
+        current_count
+    } else {
+        current_count + usize::from(seen == 0)
+    };
+    if guarded == 0 {
+        return if projected >= 2 {
+            GuardrailState::Suggest {
+                sessions: projected,
+            }
+        } else {
+            GuardrailState::None
+        };
+    }
+    if projected > at_guard.max(0) as usize {
+        GuardrailState::Broken {
+            sessions: projected,
+        }
+    } else {
+        GuardrailState::None
+    }
 }
 
 /// One cached query per memory: liveness, session count, whether `session_id` is already counted, the
@@ -233,27 +319,7 @@ fn guardrail_state(
     chunk_id: i64,
     session_id: &str,
 ) -> Result<GuardrailState> {
-    let count = if t.recurrences {
-        "(SELECT count(*) FROM memory_recurrences r WHERE r.source_id=s.id)"
-    } else {
-        "0"
-    };
-    // `?2` exists in the statement only when the table does; without it nothing was seen.
-    let seen = if t.recurrences {
-        "EXISTS(SELECT 1 FROM memory_recurrences r WHERE r.source_id=s.id AND r.session_id=?2)"
-    } else {
-        "0"
-    };
-    let guarded = if t.tags {
-        "EXISTS(SELECT 1 FROM memory_tags g WHERE g.source_id=s.id AND g.tag='guarded')"
-    } else {
-        "0"
-    };
-    let at_guard = if t.guarded_at {
-        "COALESCE((SELECT a.sessions_at_guard FROM memory_guarded_at a WHERE a.source_id=s.id), 0)"
-    } else {
-        "0"
-    };
+    let (count, seen, guarded, at_guard) = t.sql_exprs("?2");
     let sql = format!(
         "SELECT m.kind, s.status, {count}, {seen}, {guarded}, {at_guard}
          FROM chunks c
@@ -281,31 +347,9 @@ fn guardrail_state(
     let Some((kind, status, count, seen, guarded, at_guard)) = row else {
         return Ok(GuardrailState::None);
     };
-    if status != "indexed" || kind != "fix" {
-        return Ok(GuardrailState::None);
-    }
-    let current_count = count.max(0) as usize;
-    let projected = if session_id.is_empty() {
-        current_count
-    } else {
-        current_count + usize::from(seen == 0)
-    };
-    if guarded == 0 {
-        return Ok(if projected >= 2 {
-            GuardrailState::Suggest {
-                sessions: projected,
-            }
-        } else {
-            GuardrailState::None
-        });
-    }
-    Ok(if projected > at_guard.max(0) as usize {
-        GuardrailState::Broken {
-            sessions: projected,
-        }
-    } else {
-        GuardrailState::None
-    })
+    Ok(compute_guardrail_state(
+        &kind, &status, count, seen, guarded, at_guard, session_id,
+    ))
 }
 
 /// Read-only JSON report listing live public `kind = 'fix'` memories with >= 1 recurrence.
@@ -325,6 +369,13 @@ pub fn recurrences(c: &Connection, project: Option<&str>, limit: usize) -> Resul
     } else {
         "0"
     };
+    let scope_norm = project.map(normalize_scope);
+    let scope_clause = if scope_norm.is_some() {
+        format!("AND ({MEMORY_SCOPE}='global' OR {MEMORY_SCOPE}=?1)")
+    } else {
+        String::new()
+    };
+    let limit_param = if scope_norm.is_some() { "?2" } else { "?1" };
     let sql = format!(
         "SELECT c.id, {MEMORY_SCOPE} AS scope, m.observed_at, c.text,
                 COUNT(DISTINCT r.session_id) AS sessions,
@@ -337,45 +388,50 @@ pub fn recurrences(c: &Connection, project: Option<&str>, limit: usize) -> Resul
          JOIN memories m ON m.source_id=s.id
          JOIN chunks c ON c.source_id=s.id
          WHERE s.status='indexed' AND {PUBLIC_MEMORY} AND m.kind='fix'
-           AND (?1 IS NULL OR {MEMORY_SCOPE}='global' OR {MEMORY_SCOPE}=?1)
+           {scope_clause}
          GROUP BY s.id
          HAVING sessions >= 1
          ORDER BY sessions DESC, last_seen_at DESC, c.id DESC
-         LIMIT ?2"
+         LIMIT {limit_param}"
     );
     let mut stmt = c.prepare(&sql)?;
-    let rows = stmt
-        .query_map(params![project.map(normalize_scope), limit as i64], |r| {
-            let id: i64 = r.get(0)?;
-            let scope: String = r.get(1)?;
-            let observed_at: String = r.get(2)?;
-            let text: String = r.get(3)?;
-            let sessions: i64 = r.get(4)?;
-            let signals_raw: Option<String> = r.get(5)?;
-            let guarded: bool = r.get::<_, i64>(6)? != 0;
-            let sessions_at_guard: i64 = r.get(7)?;
-            let last_seen_at: i64 = r.get(8)?;
-            let mut signals: Vec<String> = signals_raw
-                .unwrap_or_default()
-                .split(',')
-                .filter(|s| !s.is_empty())
-                .map(str::to_string)
-                .collect();
-            signals.sort();
-            let guard_broken = guarded && sessions > sessions_at_guard;
-            Ok(json!({
-                "id": id,
-                "scope": scope,
-                "observed_at": observed_at,
-                "text": text,
-                "sessions": sessions,
-                "signals": signals,
-                "guarded": guarded,
-                "guard_broken": guard_broken,
-                "last_seen_at": last_seen_at,
-            }))
-        })?
-        .collect::<rusqlite::Result<Vec<_>>>()?;
+    let map_row = |r: &rusqlite::Row<'_>| {
+        let id: i64 = r.get(0)?;
+        let scope: String = r.get(1)?;
+        let observed_at: String = r.get(2)?;
+        let text: String = r.get(3)?;
+        let sessions: i64 = r.get(4)?;
+        let signals_raw: Option<String> = r.get(5)?;
+        let guarded: bool = r.get::<_, i64>(6)? != 0;
+        let sessions_at_guard: i64 = r.get(7)?;
+        let last_seen_at: i64 = r.get(8)?;
+        let mut signals: Vec<String> = signals_raw
+            .unwrap_or_default()
+            .split(',')
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+            .collect();
+        signals.sort();
+        let guard_broken = guarded && sessions > sessions_at_guard;
+        Ok(json!({
+            "id": id,
+            "scope": scope,
+            "observed_at": observed_at,
+            "text": text,
+            "sessions": sessions,
+            "signals": signals,
+            "guarded": guarded,
+            "guard_broken": guard_broken,
+            "last_seen_at": last_seen_at,
+        }))
+    };
+    let rows = if let Some(ref s) = scope_norm {
+        stmt.query_map(params![s, limit as i64], map_row)?
+            .collect::<rusqlite::Result<Vec<_>>>()?
+    } else {
+        stmt.query_map(params![limit as i64], map_row)?
+            .collect::<rusqlite::Result<Vec<_>>>()?
+    };
     let total = rows.len();
     Ok(json!({
         "recurrences": rows,

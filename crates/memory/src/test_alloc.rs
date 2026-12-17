@@ -20,20 +20,28 @@ fn bump() {
 unsafe impl GlobalAlloc for CountingAlloc {
     unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
         bump();
+        // SAFETY: `layout` satisfies `GlobalAlloc::alloc` preconditions from the caller;
+        // `bump()` only increments a thread-local `Cell` and never allocates.
         unsafe { System.alloc(layout) }
     }
 
     unsafe fn alloc_zeroed(&self, layout: Layout) -> *mut u8 {
         bump();
+        // SAFETY: `layout` satisfies `GlobalAlloc::alloc_zeroed` preconditions from the caller;
+        // `bump()` only increments a thread-local `Cell` and never allocates.
         unsafe { System.alloc_zeroed(layout) }
     }
 
     unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
+        // SAFETY: `ptr` and `layout` satisfy `GlobalAlloc::dealloc` preconditions because
+        // `alloc`/`alloc_zeroed`/`realloc` delegated directly to `System`.
         unsafe { System.dealloc(ptr, layout) }
     }
 
     unsafe fn realloc(&self, ptr: *mut u8, layout: Layout, new_size: usize) -> *mut u8 {
         bump();
+        // SAFETY: `ptr`, `layout`, and `new_size` satisfy `GlobalAlloc::realloc` preconditions
+        // from the caller; `bump()` only increments a thread-local `Cell`.
         unsafe { System.realloc(ptr, layout, new_size) }
     }
 }

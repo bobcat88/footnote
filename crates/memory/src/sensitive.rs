@@ -128,17 +128,22 @@ fn secret_prefix_scan(text: &str) -> bool {
         })
 }
 
-fn contains_private_key_or_token(text: &str) -> bool {
+fn contains_private_key_or_token_with_lower(text: &str, lower: &str) -> bool {
     if text.contains("-----BEGIN ") && text.contains("PRIVATE KEY-----") {
         return true;
     }
     if secret_prefix_scan(text) {
         return true;
     }
-    contains_authorization_secret(&text.to_ascii_lowercase())
+    contains_authorization_secret(lower)
         || contains_url_credentials(text)
-        || contains_key_value_secret(text)
+        || contains_key_value_secret(text, lower)
         || contains_vendor_token(text)
+}
+
+#[cfg(test)]
+fn contains_private_key_or_token(text: &str) -> bool {
+    contains_private_key_or_token_with_lower(text, &text.to_ascii_lowercase())
 }
 
 /// `Authorization: Bearer|Basic <token>` with a token of 8+ credential bytes. `lower` is lowercased.
@@ -251,8 +256,7 @@ const SECRET_NAME_STEMS: [&str; 10] = [
 
 /// `<name>[quote] (:|=|:=|=>) [quote]<value>` where the name holds a credential stem, with any
 /// env-style prefix or suffix, and the value is 8+ printable non-space bytes (#474).
-fn contains_key_value_secret(text: &str) -> bool {
-    let lower = text.to_ascii_lowercase();
+fn contains_key_value_secret(text: &str, lower: &str) -> bool {
     let lb = lower.as_bytes();
     let name_byte = |c: u8| c.is_ascii_alphanumeric() || c == b'_' || c == b'-';
     for stem in SECRET_NAME_STEMS {
@@ -338,9 +342,8 @@ fn iban_mod97_valid(iban: &str) -> bool {
     rem == 1
 }
 
-fn contains_iban(text: &str) -> bool {
-    let lower = text.to_ascii_lowercase();
-    let has_iban_label = has_ascii_word(&lower, "iban");
+fn contains_iban(text: &str, lower: &str) -> bool {
+    let has_iban_label = has_ascii_word(lower, "iban");
     let b = text.as_bytes();
     let mut i = 0;
     while i + 15 <= b.len() {
@@ -411,15 +414,14 @@ fn contains_iban(text: &str) -> bool {
     false
 }
 
-fn contains_bank_account_or_statement(text: &str) -> bool {
-    let lower = text.to_ascii_lowercase();
+fn contains_bank_account_or_statement(text: &str, lower: &str) -> bool {
     for phrase in [
         "bank statement",
         "account statement",
         "relevé bancaire",
         "releve bancaire",
     ] {
-        if has_ascii_word(&lower, phrase) {
+        if has_ascii_word(lower, phrase) {
             return true;
         }
     }
@@ -439,7 +441,7 @@ fn contains_bank_account_or_statement(text: &str) -> bool {
             "compte courant",
             "livret a",
         ] {
-            if has_ascii_word(&lower, phrase) {
+            if has_ascii_word(lower, phrase) {
                 return true;
             }
         }
@@ -452,7 +454,7 @@ fn contains_bank_account_or_statement(text: &str) -> bool {
         }
     }
     for label in ["account", "acct", "routing", "bsb", "bic", "swift"] {
-        for (_, end) in keyword_spans(&lower, label, false) {
+        for (_, end) in keyword_spans(lower, label, false) {
             let mut rest = lower[end..].trim_start();
             for suffix in ["number", "no.", "no", "#", "id"] {
                 if let Some(after) = rest.strip_prefix(suffix) {
@@ -512,8 +514,7 @@ fn has_card_iin(digits: &[u8]) -> bool {
     }
 }
 
-fn contains_payment_card(text: &str) -> bool {
-    let lower = text.to_ascii_lowercase();
+fn contains_payment_card(text: &str, lower: &str) -> bool {
     let has_card_ctx = [
         "credit card",
         "debit card",
@@ -525,10 +526,10 @@ fn contains_payment_card(text: &str) -> bool {
         "cvc",
     ]
     .iter()
-    .any(|w| has_ascii_word(&lower, w));
+    .any(|w| has_ascii_word(lower, w));
     if has_card_ctx {
         for cv in ["cvv", "cvc"] {
-            for (_, end) in keyword_spans(&lower, cv, false) {
+            for (_, end) in keyword_spans(lower, cv, false) {
                 let after = &lower[end..];
                 if after.starts_with(|c: char| c == ':' || c == '=' || c.is_whitespace()) {
                     let val = after
@@ -577,9 +578,8 @@ fn contains_payment_card(text: &str) -> bool {
     false
 }
 
-fn contains_ssn_or_tax_id(text: &str) -> bool {
-    let lower = text.to_ascii_lowercase();
-    let has_ssn_ctx = has_ascii_word(&lower, "ssn") || has_ascii_word(&lower, "social security");
+fn contains_ssn_or_tax_id(text: &str, lower: &str) -> bool {
+    let has_ssn_ctx = has_ascii_word(lower, "ssn") || has_ascii_word(lower, "social security");
     let b = text.as_bytes();
     let bad_adj = |c: u8| c.is_ascii_alphanumeric() || matches!(c, b'-' | b'.' | b'/' | b'_');
     for i in 0..b.len().saturating_sub(10) {
@@ -617,7 +617,7 @@ fn contains_ssn_or_tax_id(text: &str) -> bool {
         "siret",
         "siren",
     ] {
-        for (_, end) in keyword_spans(&lower, marker, true) {
+        for (_, end) in keyword_spans(lower, marker, true) {
             let tail: String = lower[end..].chars().take(28).collect();
             let digits = tail.bytes().filter(|c| c.is_ascii_digit()).count();
             if digits >= 5 {
@@ -630,15 +630,16 @@ fn contains_ssn_or_tax_id(text: &str) -> bool {
 
 /// Deterministic local sensitive-content detector for non-`personal` MCP writes (#221).
 pub(crate) fn sensitive_content_reason(text: &str) -> Option<&'static str> {
-    if contains_private_key_or_token(text) {
+    let lower = text.to_ascii_lowercase();
+    if contains_private_key_or_token_with_lower(text, &lower) {
         Some("credential")
-    } else if contains_iban(text) {
+    } else if contains_iban(text, &lower) {
         Some("iban")
-    } else if contains_payment_card(text) {
+    } else if contains_payment_card(text, &lower) {
         Some("payment_card")
-    } else if contains_ssn_or_tax_id(text) {
+    } else if contains_ssn_or_tax_id(text, &lower) {
         Some("ssn_or_tax_id")
-    } else if contains_bank_account_or_statement(text) {
+    } else if contains_bank_account_or_statement(text, &lower) {
         Some("bank_account")
     } else {
         None
@@ -1028,10 +1029,13 @@ mod keyword_boundaries {
     use super::*;
 
     /// A detector and a sample text with the keyword written as `{}`.
-    type Case = (fn(&str) -> bool, &'static str);
+    type Case = (fn(&str, &str) -> bool, &'static str);
 
     const SAMPLES: [Case; 5] = [
-        (contains_private_key_or_token, "{}: Bearer abcdefgh12345678"),
+        (
+            contains_private_key_or_token_with_lower,
+            "{}: Bearer abcdefgh12345678",
+        ),
         (contains_iban, "{}GB82WEST12345698765432"),
         (contains_payment_card, "visa card {}: 123"),
         (contains_ssn_or_tax_id, "{}ssn 123456789"),
@@ -1052,18 +1056,19 @@ mod keyword_boundaries {
         for (i, (detect, template)) in SAMPLES.iter().enumerate() {
             let [plain, separated, embedded] = KEYWORDS[i];
             let sample = |kw: &str| template.replace("{}", kw);
+            let run = |s: &str| detect(s, &s.to_ascii_lowercase());
             assert!(
-                detect(&sample(plain)),
+                run(&sample(plain)),
                 "plain form must be flagged: {}",
                 sample(plain)
             );
             assert!(
-                detect(&sample(separated)),
+                run(&sample(separated)),
                 "separator before the keyword must still be flagged: {}",
                 sample(separated)
             );
             assert!(
-                !detect(&sample(embedded)),
+                !run(&sample(embedded)),
                 "keyword glued to a letter must not be flagged: {}",
                 sample(embedded)
             );

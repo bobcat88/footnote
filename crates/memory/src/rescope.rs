@@ -175,19 +175,34 @@ pub fn list(
     } else {
         PUBLIC_MEMORY.to_string()
     };
-    let filter = rows_where(&format!(
-        "s.status='indexed' AND {visible} AND (?1 IS NULL OR {MEMORY_SCOPE}=?1) AND (?2 IS NULL OR m.kind=?2)"
-    ));
+    let mut clauses = format!("s.status='indexed' AND {visible}");
+    let mut count_params: Vec<&dyn rusqlite::ToSql> = Vec::new();
+    if let Some(ref s) = scope {
+        count_params.push(s);
+        clauses.push_str(&format!(" AND {MEMORY_SCOPE}=?{}", count_params.len()));
+    }
+    if let Some(ref k) = kind {
+        count_params.push(k);
+        clauses.push_str(&format!(" AND m.kind=?{}", count_params.len()));
+    }
+    let filter = rows_where(&clauses);
     let total: i64 = c.query_row(
         &format!("SELECT count(*) FROM ({filter})"),
-        params![&scope, kind],
+        rusqlite::params_from_iter(count_params.iter().copied()),
         |r| r.get(0),
     )?;
+    let limit_i64 = limit as i64;
+    let offset_i64 = offset as i64;
+    let limit_idx = count_params.len() + 1;
+    let offset_idx = count_params.len() + 2;
+    let mut list_params = count_params;
+    list_params.push(&limit_i64);
+    list_params.push(&offset_i64);
     let mut s = c.prepare(&format!(
-        "{filter} ORDER BY m.observed_at DESC, c.id DESC LIMIT ?3 OFFSET ?4"
+        "{filter} ORDER BY m.observed_at DESC, c.id DESC LIMIT ?{limit_idx} OFFSET ?{offset_idx}"
     ))?;
     let mut memories: Vec<Value> = s
-        .query_map(params![&scope, kind, limit as i64, offset as i64], row)?
+        .query_map(rusqlite::params_from_iter(list_params), row)?
         .collect::<rusqlite::Result<_>>()?;
     let list_ids: Vec<i64> = memories.iter().filter_map(|m| m["id"].as_i64()).collect();
     let hydrated = Hydrated::load(c, &list_ids)?;
