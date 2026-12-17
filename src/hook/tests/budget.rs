@@ -1226,6 +1226,15 @@ fn session_start_surfaces_cold_workspace_orientation_only_when_lean_rules_enable
     assert!(!ctx.contains("tree: "), "{ctx}");
     assert!(ctx.contains("git: feature/cold"), "{ctx}");
     assert!(ctx.contains("scripts: test"), "{ctx}");
+
+    fs::write(
+        repo.join(".git/HEAD"),
+        "ref: refs/heads/feature/unsafe;marker\n",
+    )
+    .unwrap();
+    let orientation = super::workspace::probe_cold_workspace_orientation(&repo).unwrap();
+    assert!(!orientation.contains("git:"), "{orientation}");
+    assert!(!orientation.contains("marker"), "{orientation}");
 }
 
 #[cfg(feature = "code")]
@@ -1267,13 +1276,14 @@ fn layout_depth2_lists_children_skips_hidden_ignores_and_respects_budget() {
 
     // #613: `top:` never repeats a directory that `tree:` already lists.
     let top = top_level_entries(&repo, &tree).unwrap_or_default();
-    assert_eq!(top, "empty_dir/, secrets/", "{top}");
+    assert_eq!(top, "empty_dir/", "{top}");
     let full_top = top_level_entries(&repo, "").unwrap();
     assert!(
         full_top.contains("src/") && full_top.contains("tests/"),
         "{full_top}"
     );
     assert!(full_top.len() > top.len());
+    assert!(!full_top.contains("secrets"), "{full_top}");
 
     // End-to-end SessionStart keeps both top: and tree: strictly <= MAX_WORKSPACE_CAPABILITY_BYTES.
     let state = t.path().join("state");

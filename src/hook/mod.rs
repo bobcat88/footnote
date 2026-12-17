@@ -71,6 +71,14 @@ const SAVE: &str = r#"Footnote memory: before you stop, save what is worth remem
 Then tell the user in one short line what you saved (count and ids), or that nothing was worth keeping. Then stop."#;
 /// At this many memories waiting for review (#207), the session start reminds the user, so the queue is never missed.
 const REVIEW_AT: i64 = 5;
+
+/// Keep repository labels to one token and outside the prompt's markup and delimiters.
+fn is_prompt_name(name: &str, extra: &[u8]) -> bool {
+    !name.is_empty()
+        && name
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"._-+".contains(&b) || extra.contains(&b))
+}
 /// Asked once per session when the agent read a suggested skill and one of its steps or scripts failed (#446).
 /// `{target}` names the failing step/script (#470) so the fix stays scoped cleanly.
 const SKILL_EDIT: &str = r#"Footnote: you read the skill "{name}" ({path}) and {failure} failed. Decide whether the skill itself was wrong or missed a step, not your own code or input. If it was, fix it with footnote_skill_edit (MCP server footnote-memory): change only {target}, and add nothing unrelated to this failure; name "{name}", scope "{project}" if the fix only holds for this project or "global", the full new text of each file you change, and one paragraph on what failed and why. Script changes, and rewrites of more than that step, wait for the user's review. If the skill was right, change nothing. Tell the user in one short line what you did. Then stop."#;
@@ -1454,8 +1462,9 @@ fn handle_prompt_submit(cx: EventCtx<'_>) -> Result<Option<Value>> {
         && s.diff_slice_lines > 0
         && !st.diff_slice_shown
         && !trimmed_prompt.starts_with('/')
-        && matches!(repo, Repo::Read(_))
-        && let Some(lines) = git::uncommitted_diff_lines(&e.cwd)
+        && let Repo::Read(facts) = repo
+        && !facts.has_repo_filter
+        && let Some(lines) = git::uncommitted_diff_lines(&e.cwd, facts.head_oid.as_deref())
         && lines >= s.diff_slice_lines
     {
         alloc.push_block(

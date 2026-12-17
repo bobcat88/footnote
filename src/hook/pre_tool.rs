@@ -254,11 +254,15 @@ pub(super) fn hook_tool_name(event: &Value) -> &str {
 }
 
 pub(super) fn hook_tool_input(event: &Value) -> Option<&serde_json::Map<String, Value>> {
+    hook_tool_input_value(event).as_object()
+}
+
+pub(super) fn hook_tool_input_value(event: &Value) -> &Value {
     event
         .get("tool_input")
         .or_else(|| event.get("toolInput"))
         .or_else(|| event.get("toolCall").and_then(|tc| tc.get("args")))
-        .and_then(Value::as_object)
+        .unwrap_or(&Value::Null)
 }
 
 pub(super) fn is_edit_tool(tool: &str) -> bool {
@@ -270,7 +274,10 @@ pub(super) fn is_shell_tool(tool: &str) -> bool {
         tool.to_ascii_lowercase().as_str(),
         "bash"
             | "powershell"
+            | "exec"
+            | "exec_command"
             | "shell"
+            | "shell_command"
             | "run_command"
             | "run_shell_command"
             | "command"

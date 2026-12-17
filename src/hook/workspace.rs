@@ -205,8 +205,7 @@ fn collect_orientation_parts(main_root: &Path) -> Vec<String> {
         parts.push(format!("layout: {layout}"));
     }
     if let super::git::Repo::Read(facts) = super::git::read_repo(&main_root.to_string_lossy())
-        && let Some(branch) = facts.head.display_name()
-        && !branch.is_empty()
+        && let Some(branch) = facts.head.prompt_branch()
     {
         parts.push(format!("git: {branch}"));
     }
@@ -359,7 +358,12 @@ pub(super) fn manifest_scripts(root: &Path) -> Option<String> {
         && let Ok(val) = serde_json::from_str::<serde_json::Value>(&text)
         && let Some(obj) = val["scripts"].as_object()
     {
-        let mut names: Vec<&str> = obj.keys().map(String::as_str).take(6).collect();
+        let mut names: Vec<&str> = obj
+            .keys()
+            .map(String::as_str)
+            .filter(|name| super::is_prompt_name(name, b":"))
+            .take(6)
+            .collect();
         names.sort_unstable();
         if !names.is_empty() {
             return Some(names.join(", "));
@@ -379,7 +383,7 @@ pub(super) fn manifest_scripts(root: &Path) -> Option<String> {
             }
             if let Some((t, _)) = l.split_once(':') {
                 let t = t.trim();
-                if !t.is_empty() && !t.contains(' ') && !targets.contains(&t) {
+                if super::is_prompt_name(t, b"") && !targets.contains(&t) {
                     targets.push(t);
                     if targets.len() >= 6 {
                         break;
@@ -396,20 +400,24 @@ pub(super) fn manifest_scripts(root: &Path) -> Option<String> {
 
 #[cfg(feature = "code")]
 pub(super) fn top_level_entries(root: &Path, tree: &str) -> Option<String> {
+    footnote_core::no_links(root).ok()?;
     let entries = std::fs::read_dir(root).ok()?;
+    let ig = load_root_footnote_ignore(root);
     let mut names: Vec<String> = entries
         .flatten()
         .filter_map(|e| {
             let name = e.file_name().to_str()?.to_string();
-            if name.starts_with('.')
-                || matches!(
-                    name.as_str(),
-                    "target" | "node_modules" | "__pycache__" | "dist" | "build"
-                )
+            if is_layout_skipped_name(&name) || !super::is_prompt_name(&name, b"") {
+                return None;
+            }
+            let ft = e.file_type().ok()?;
+            let is_dir = ft.is_dir();
+            if !(is_dir || ft.is_file())
+                || ig.matched_path_or_any_parents(&name, is_dir).is_ignore()
+                || footnote_core::no_links(&e.path()).is_err()
             {
                 return None;
             }
-            let is_dir = e.file_type().ok().is_some_and(|ft| ft.is_dir());
             let covered = is_dir
                 && (tree.starts_with(&format!("{name}/("))
                     || tree.contains(&format!(", {name}/(")));
@@ -445,16 +453,6 @@ fn is_layout_skipped_name(name: &str) -> bool {
 }
 
 #[cfg(feature = "code")]
-fn sanitize_layout_name(raw: &str) -> Option<String> {
-    let cleaned: String = raw
-        .chars()
-        .filter(|c| !c.is_control() && !matches!(c, ';' | '(' | ')' | ','))
-        .collect();
-    let trimmed = cleaned.trim();
-    (!trimmed.is_empty()).then(|| trimmed.to_string())
-}
-
-#[cfg(feature = "code")]
 fn load_root_footnote_ignore(root: &Path) -> ignore::gitignore::Gitignore {
     let mut builder = ignore::gitignore::GitignoreBuilder::new(root);
     let _ = builder.case_insensitive(cfg!(any(windows, target_os = "macos")));
@@ -469,10 +467,11 @@ fn load_root_footnote_ignore(root: &Path) -> ignore::gitignore::Gitignore {
 
 #[cfg(feature = "code")]
 pub(super) fn layout_depth2_entries(root: &Path) -> Option<String> {
+    footnote_core::no_links(root).ok()?;
     let entries = std::fs::read_dir(root).ok()?;
     let ig = load_root_footnote_ignore(root);
 
-    let mut top_dirs: Vec<(String, String, std::path::PathBuf)> = entries
+    let mut top_dirs: Vec<_> = entries
         .flatten()
         .filter_map(|e| {
             let ft = e.file_type().ok()?;
@@ -480,7 +479,7 @@ pub(super) fn layout_depth2_entries(root: &Path) -> Option<String> {
                 return None;
             }
             let raw_name = e.file_name().to_str()?.to_string();
-            if is_layout_skipped_name(&raw_name) {
+            if is_layout_skipped_name(&raw_name) || !super::is_prompt_name(&raw_name, b"") {
                 return None;
             }
             let path = e.path();
@@ -490,8 +489,7 @@ pub(super) fn layout_depth2_entries(root: &Path) -> Option<String> {
             if ig.matched_path_or_any_parents(&raw_name, true).is_ignore() {
                 return None;
             }
-            let clean = sanitize_layout_name(&raw_name)?;
-            Some((raw_name, clean, path))
+            Some((raw_name, path))
         })
         .collect();
 
@@ -499,7 +497,7 @@ pub(super) fn layout_depth2_entries(root: &Path) -> Option<String> {
 
     let mut segments: Vec<String> = Vec::new();
     let mut used_bytes = 0usize;
-    for (raw_dir, clean_dir, dir_path) in top_dirs {
+    for (raw_dir, dir_path) in top_dirs {
         if segments.len() >= 6 {
             break;
         }
@@ -514,7 +512,7 @@ pub(super) fn layout_depth2_entries(root: &Path) -> Option<String> {
                     return None;
                 }
                 let raw_child = e.file_name().to_str()?.to_string();
-                if is_layout_skipped_name(&raw_child) {
+                if is_layout_skipped_name(&raw_child) || !super::is_prompt_name(&raw_child, b"") {
                     return None;
                 }
                 let is_dir = ft.is_dir();
@@ -522,8 +520,11 @@ pub(super) fn layout_depth2_entries(root: &Path) -> Option<String> {
                 if ig.matched_path_or_any_parents(&rel, is_dir).is_ignore() {
                     return None;
                 }
-                let clean = sanitize_layout_name(&raw_child)?;
-                Some(if is_dir { format!("{clean}/") } else { clean })
+                Some(if is_dir {
+                    format!("{raw_child}/")
+                } else {
+                    raw_child
+                })
             })
             .collect();
 
@@ -542,7 +543,7 @@ pub(super) fn layout_depth2_entries(root: &Path) -> Option<String> {
         if total > 5 {
             inner.push_str(&format!(",+{}", total - 5));
         }
-        let seg = format!("{clean_dir}/({inner})");
+        let seg = format!("{raw_dir}/({inner})");
         let sep = if segments.is_empty() { 0 } else { 2 };
         if used_bytes + sep + seg.len() > MAX_LAYOUT_TREE_BYTES {
             continue;

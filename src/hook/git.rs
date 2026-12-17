@@ -215,23 +215,67 @@ pub(super) fn count_numstat_lines(numstat: &str) -> u64 {
 }
 
 /// Total uncommitted added + deleted lines in `cwd`, excluding lockfiles and generated files (#330).
-pub(super) fn uncommitted_diff_lines(cwd: &str) -> Option<u64> {
+pub(super) fn uncommitted_diff_lines(cwd: &str, head: Option<&str>) -> Option<u64> {
     let timeout = quick_git_timeout(500);
-    let (code, out) = git_run(cwd, &["diff", "--numstat", "HEAD"], timeout)?;
-    if code == Some(0) {
-        return Some(count_numstat_lines(&out));
+    diff_lines_with(head, |args| git_run(cwd, args, timeout))
+}
+
+fn diff_lines_with(
+    head: Option<&str>,
+    mut run: impl FnMut(&[&str]) -> Option<(Option<i32>, String)>,
+) -> Option<u64> {
+    let mut args = vec![
+        "diff",
+        "--numstat",
+        "--no-ext-diff",
+        "--no-textconv",
+        "--ignore-submodules=all",
+    ];
+    let mut count = |args: &[&str]| {
+        let (code, out) = run(args)?;
+        (code == Some(0)).then(|| count_numstat_lines(&out))
+    };
+    if let Some(head) = head {
+        args.extend([head, "--"]);
+        return count(&args);
     }
-    let cached = git_run(cwd, &["diff", "--cached", "--numstat"], timeout)
-        .filter(|(c, _)| *c == Some(0))
-        .map(|(_, o)| count_numstat_lines(&o));
-    let unstaged = git_run(cwd, &["diff", "--numstat"], timeout)
-        .filter(|(c, _)| *c == Some(0))
-        .map(|(_, o)| count_numstat_lines(&o));
+
+    // An unborn branch has no HEAD to diff against. Count the index and worktree separately.
+    let unstaged = count(&args);
+    args.push("--cached");
+    let cached = count(&args);
     match (cached, unstaged) {
         (Some(a), Some(b)) => Some(a.saturating_add(b)),
         (Some(a), None) => Some(a),
         (None, Some(b)) => Some(b),
         (None, None) => None,
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn diff_line_queries_disable_external_drivers_and_skip_unborn_head() {
+    let head = "1111111111111111111111111111111111111111";
+    for (head, expected_calls, expected_lines) in [(Some(head), 1, 2), (None, 2, 5)] {
+        let mut calls = 0;
+        let lines = diff_lines_with(head, |args| {
+            calls += 1;
+            assert!(args.contains(&"--no-ext-diff"));
+            assert!(args.contains(&"--no-textconv"));
+            assert!(args.contains(&"--ignore-submodules=all"));
+            assert_eq!(
+                args.get(5).copied(),
+                head.or_else(|| (calls == 2).then_some("--cached"))
+            );
+            let numstat = if calls == 1 {
+                "2\t0\ta.txt"
+            } else {
+                "1\t2\ta.txt"
+            };
+            Some((Some(0), numstat.to_owned()))
+        });
+        assert_eq!(calls, expected_calls);
+        assert_eq!(lines, Some(expected_lines));
     }
 }
 
@@ -252,10 +296,10 @@ impl HeadState {
         }
     }
 
-    pub(super) fn display_name(&self) -> Option<&str> {
+    pub(super) fn prompt_branch(&self) -> Option<&str> {
         match self {
-            Self::Branch(b) => Some(b.as_str()),
-            Self::Ref(_) | Self::Detached(_) => None,
+            Self::Branch(b) if super::is_prompt_name(b, b"/") => Some(b),
+            _ => None,
         }
     }
 }
@@ -313,7 +357,9 @@ pub(super) fn is_safe_ref_name(r: &str) -> bool {
         && !r.contains("..")
         && !r.contains('\\')
         && !r.ends_with('/')
-        && !r.chars().any(char::is_control)
+        && !r
+            .chars()
+            .any(|c| c.is_control() || matches!(c, ' ' | '~' | '^' | ':' | '?' | '*' | '['))
 }
 
 pub(super) fn parse_head(git_dir: &Path) -> Option<HeadState> {

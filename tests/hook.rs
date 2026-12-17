@@ -4500,6 +4500,18 @@ fn diff_slice_cue_thresholds_lockfiles_budget_and_reset() {
         !ctx5.contains("uncommitted diff is"),
         "0 should disable cue: {ctx5}"
     );
+
+    // Repository-local clean drivers suppress the working-tree query even when the diff is large.
+    git(&["config", "filter.fixture.clean", "false"]);
+    write_cfg(1, 0);
+    let (filtered_ctx, _) = ctx_of(&hook(
+        &state,
+        json!({ "hook_event_name": "UserPromptSubmit", "session_id": "local-filter", "cwd": repo, "prompt": "review this checkout" }),
+    ));
+    assert!(
+        !filtered_ctx.contains("uncommitted diff is"),
+        "{filtered_ctx}"
+    );
 }
 
 /// Hook spans go through `footnote_core::metrics` (#470): `FOOTNOTE_METRICS=1` and the `memory.metrics` setting both turn
