@@ -78,7 +78,7 @@ struct Acc {
 /// Per-pair statistics built from samples.
 #[derive(Clone, Debug, Default)]
 pub struct Estimator {
-    pairs: BTreeMap<(String, String), PairStats>,
+    pairs: BTreeMap<String, BTreeMap<String, PairStats>>,
 }
 
 /// Task classes compare case-insensitively and trimmed; blank means no class.
@@ -87,48 +87,132 @@ pub(crate) fn norm_class(class: &str) -> Option<String> {
     (!c.is_empty()).then_some(c)
 }
 
+fn norm_class_cow(class: &str) -> Option<std::borrow::Cow<'_, str>> {
+    let c = class.trim();
+    if c.is_empty() {
+        return None;
+    }
+    if c.is_ascii() && !c.bytes().any(|b| b.is_ascii_uppercase()) {
+        Some(std::borrow::Cow::Borrowed(c))
+    } else {
+        Some(std::borrow::Cow::Owned(c.to_lowercase()))
+    }
+}
+
 impl Estimator {
-    /// Fold samples into per-pair statistics. Malformed samples (no class, no model, unusable cost) are skipped.
+    /// Fold borrowed samples into per-pair statistics. Malformed samples (no class, no model, unusable cost) are skipped.
     #[must_use]
     pub fn from_samples<'a>(samples: impl IntoIterator<Item = &'a Sample>) -> Self {
-        let mut acc: BTreeMap<(String, String), Acc> = BTreeMap::new();
+        Self::fold_samples(samples.into_iter().map(|s| {
+            (
+                s.task_class.as_str(),
+                s.model.as_str(),
+                s.cost_usd,
+                s.retries,
+                s.escalations,
+                s.resolved,
+            )
+        }))
+    }
+
+    /// Fold owned samples into per-pair statistics without requiring a slice of borrowed samples.
+    #[must_use]
+    pub fn from_samples_owned(samples: impl IntoIterator<Item = Sample>) -> Self {
+        let mut acc: BTreeMap<String, BTreeMap<String, Acc>> = BTreeMap::new();
         for s in samples {
-            let model = s.model.trim();
-            let (Some(class), false) = (norm_class(&s.task_class), model.is_empty()) else {
-                continue;
-            };
-            let Some(cost) = s.cost_usd.filter(|c| c.is_finite() && *c >= 0.0) else {
-                continue;
-            };
-            let a = acc.entry((class, model.to_string())).or_default();
-            a.samples += 1;
-            a.cost += cost;
-            a.retries += u64::from(s.retries);
-            a.resolved += usize::from(s.resolved && s.escalations == 0);
+            Self::push_acc(
+                &mut acc,
+                &s.task_class,
+                &s.model,
+                s.cost_usd,
+                s.retries,
+                s.escalations,
+                s.resolved,
+            );
         }
+        Self::finish_acc(acc)
+    }
+
+    fn fold_samples<'a>(
+        samples: impl IntoIterator<Item = (&'a str, &'a str, Option<f64>, u32, u32, bool)>,
+    ) -> Self {
+        let mut acc: BTreeMap<String, BTreeMap<String, Acc>> = BTreeMap::new();
+        for (task_class, model, cost_usd, retries, escalations, resolved) in samples {
+            Self::push_acc(
+                &mut acc,
+                task_class,
+                model,
+                cost_usd,
+                retries,
+                escalations,
+                resolved,
+            );
+        }
+        Self::finish_acc(acc)
+    }
+
+    fn push_acc(
+        acc: &mut BTreeMap<String, BTreeMap<String, Acc>>,
+        task_class: &str,
+        model: &str,
+        cost_usd: Option<f64>,
+        retries: u32,
+        escalations: u32,
+        resolved: bool,
+    ) {
+        let model = model.trim();
+        let (Some(class), false) = (norm_class_cow(task_class), model.is_empty()) else {
+            return;
+        };
+        let Some(cost) = cost_usd.filter(|c| c.is_finite() && *c >= 0.0) else {
+            return;
+        };
+        let by_model = if let Some(m) = acc.get_mut(class.as_ref()) {
+            m
+        } else {
+            acc.entry(class.into_owned()).or_default()
+        };
+        let a = if let Some(a) = by_model.get_mut(model) {
+            a
+        } else {
+            by_model.entry(model.to_string()).or_default()
+        };
+        a.samples += 1;
+        a.cost += cost;
+        a.retries += u64::from(retries);
+        a.resolved += usize::from(resolved && escalations == 0);
+    }
+
+    fn finish_acc(acc: BTreeMap<String, BTreeMap<String, Acc>>) -> Self {
         let pairs = acc
             .into_iter()
-            .filter_map(|(key, a)| {
-                let n = a.samples as f64;
-                let (mean_cost, mean_retries) = (a.cost / n, a.retries as f64 / n);
-                if !(mean_cost.is_finite() && n > 0.0) {
-                    return None;
-                }
-                let p = a.resolved as f64 / n;
-                let per_resolved = (a.resolved > 0)
-                    .then(|| mean_cost / p)
-                    .filter(|c| c.is_finite());
-                Some((
-                    key,
-                    PairStats {
-                        samples: a.samples,
-                        resolved: a.resolved,
-                        mean_cost_usd: mean_cost,
-                        mean_retries,
-                        p_resolved: p,
-                        cost_per_resolved_usd: per_resolved,
-                    },
-                ))
+            .filter_map(|(class, models)| {
+                let inner: BTreeMap<String, PairStats> = models
+                    .into_iter()
+                    .filter_map(|(model, a)| {
+                        let n = a.samples as f64;
+                        let (mean_cost, mean_retries) = (a.cost / n, a.retries as f64 / n);
+                        if !(mean_cost.is_finite() && n > 0.0) {
+                            return None;
+                        }
+                        let p = a.resolved as f64 / n;
+                        let per_resolved = (a.resolved > 0)
+                            .then(|| mean_cost / p)
+                            .filter(|c| c.is_finite());
+                        Some((
+                            model,
+                            PairStats {
+                                samples: a.samples,
+                                resolved: a.resolved,
+                                mean_cost_usd: mean_cost,
+                                mean_retries,
+                                p_resolved: p,
+                                cost_per_resolved_usd: per_resolved,
+                            },
+                        ))
+                    })
+                    .collect();
+                (!inner.is_empty()).then_some((class, inner))
             })
             .collect();
         Self { pairs }
@@ -137,8 +221,12 @@ impl Estimator {
     /// Statistics of one pair, whatever the sample size.
     #[must_use]
     pub fn stats(&self, task_class: &str, model: &str) -> Option<&PairStats> {
-        let key = (norm_class(task_class)?, model.trim().to_string());
-        self.pairs.get(&key)
+        let model = model.trim();
+        if model.is_empty() {
+            return None;
+        }
+        let class = norm_class_cow(task_class)?;
+        self.pairs.get(class.as_ref())?.get(model)
     }
 }
 

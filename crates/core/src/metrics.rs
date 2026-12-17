@@ -367,7 +367,7 @@ fn summarize(path: &Path, top: usize, now: u64) -> Value {
     use std::collections::{BTreeMap, HashMap};
     use std::io::{BufRead, BufReader};
     let mut spans: BTreeMap<String, (Vec<f64>, usize)> = BTreeMap::new();
-    let mut open: HashMap<(u64, String), Vec<u64>> = HashMap::new();
+    let mut open: HashMap<u64, HashMap<String, Vec<u64>>> = HashMap::new();
     let mut recent = Failing::new(now, FAILING_WINDOW_MS);
     if let Ok(file) = File::open(path) {
         // One pass: the step table reads every line, the failure report only the last TAIL_BYTES (lines that start after it).
@@ -412,9 +412,12 @@ fn summarize(path: &Path, top: usize, now: u64) -> Value {
             }
             let pid = row.pid.u.unwrap_or(0);
             if let Some(name) = row.start.s.as_deref() {
-                open.entry((pid, name.to_string()))
-                    .or_default()
-                    .push(row.t.u.unwrap_or(0));
+                let by_name = open.entry(pid).or_default();
+                if let Some(ts) = by_name.get_mut(name) {
+                    ts.push(row.t.u.unwrap_or(0));
+                } else {
+                    by_name.insert(name.to_string(), vec![row.t.u.unwrap_or(0)]);
+                }
             } else if let Some(name) = row.span.s.as_deref() {
                 let e = match spans.get_mut(name) {
                     Some(e) => e,
@@ -422,9 +425,7 @@ fn summarize(path: &Path, top: usize, now: u64) -> Value {
                 };
                 e.0.push(row.ms.f.unwrap_or(0.0));
                 e.1 += usize::from(!row.ok.b.unwrap_or(true));
-                if !open.is_empty()
-                    && let Some(starts) = open.get_mut(&(pid, name.to_string()))
-                {
+                if let Some(starts) = open.get_mut(&pid).and_then(|m| m.get_mut(name)) {
                     starts.pop();
                 }
             }
@@ -452,9 +453,11 @@ fn summarize(path: &Path, top: usize, now: u64) -> Value {
     rows.truncate(top);
     let mut unfinished: Vec<Value> = open
         .into_iter()
-        .flat_map(|((pid, name), ts)| {
-            ts.into_iter()
-                .map(move |t| json!({"step": name, "pid": pid, "started": t}))
+        .flat_map(|(pid, by_name)| {
+            by_name.into_iter().flat_map(move |(name, ts)| {
+                ts.into_iter()
+                    .map(move |t| json!({"step": name, "pid": pid, "started": t}))
+            })
         })
         .collect();
     unfinished.sort_by_key(|v| std::cmp::Reverse(v["started"].as_u64().unwrap_or(0)));
@@ -484,14 +487,17 @@ fn state_metrics(path: &Path) -> String {
     if f.read_to_end(&mut bytes).is_err() {
         return String::new();
     }
-    let mut text = String::from_utf8_lossy(&bytes).into_owned();
     if from > 0 {
-        // The first line was cut in the middle.
-        text = text
-            .split_once('\n')
-            .map_or_else(String::new, |(_, rest)| rest.to_string());
+        // The first line was cut in the middle: slice bytes before UTF-8 conversion to avoid copying twice.
+        let Some(pos) = bytes.iter().position(|&b| b == b'\n') else {
+            return String::new();
+        };
+        return String::from_utf8_lossy(&bytes[pos + 1..]).into_owned();
     }
-    text
+    match String::from_utf8(bytes) {
+        Ok(s) => s,
+        Err(e) => String::from_utf8_lossy(e.as_bytes()).into_owned(),
+    }
 }
 
 /// Per-step run and failure counts since a cutoff, filled one line at a time.

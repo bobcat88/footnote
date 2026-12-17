@@ -25,7 +25,7 @@
 //! it is released, so no Footnote process has either file open during the rename. On Windows a program outside
 //! Footnote can still block the rename; the append then goes ahead and the next append tries again. Links are
 //! refused for all three paths, and every reader skips a line longer than 4 MiB.
-use crate::config::product_settings;
+use crate::config::{FileStamp, file_stamp, product_settings_arc};
 use anyhow::{Context, Result, bail, ensure};
 pub use footnote_fellowship::routing_classify::{
     self, DetailedClassification, TaskShape, classify_text, classify_with_shape,
@@ -46,10 +46,11 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::{
     borrow::Cow,
-    collections::HashMap,
+    collections::{HashMap, HashSet},
     fs::{File, OpenOptions},
     io::{BufRead, BufReader, Read, Seek, SeekFrom},
     path::{Path, PathBuf},
+    sync::{Mutex, OnceLock},
 };
 
 #[derive(Deserialize)]
@@ -107,7 +108,8 @@ fn ladder_from_settings(settings: &Value, provider: &str) -> Vec<String> {
 /// The ordered ladder (cheapest to strongest) configured for a provider; empty when none is set.
 #[must_use]
 pub fn ladder(state: &Path, provider: &str) -> Vec<String> {
-    let settings = product_settings(state, "routing").unwrap_or(Value::Null);
+    let settings =
+        product_settings_arc(state, "routing").unwrap_or_else(|_| std::sync::Arc::new(Value::Null));
     ladder_from_settings(&settings, provider)
 }
 
@@ -130,7 +132,7 @@ pub fn estimator_shadow_enabled(
         }
     }
     state
-        .and_then(|s| product_settings(s, "routing").ok())
+        .and_then(|s| product_settings_arc(s, "routing").ok())
         .and_then(|v| v["estimator_shadow"].as_bool())
         .unwrap_or(false)
 }
@@ -143,7 +145,8 @@ pub fn detect_with(
     client_name: Option<&str>,
     env: impl Fn(&str) -> Option<String>,
 ) -> Option<Route> {
-    let settings = product_settings(state, "routing").unwrap_or(Value::Null);
+    let settings =
+        product_settings_arc(state, "routing").unwrap_or_else(|_| std::sync::Arc::new(Value::Null));
     let detected = Ladders::shared().detect(
         client_name,
         || provider_for_env(env),
@@ -213,7 +216,8 @@ pub fn detect(state: &Path, client_name: Option<&str>) -> Option<Route> {
 /// Whether `routing.json` marks `provider` (or all routing) as `advisory_only: true`.
 #[must_use]
 pub fn advisory_only(state: &Path, provider: &str) -> bool {
-    let settings = product_settings(state, "routing").unwrap_or(Value::Null);
+    let settings =
+        product_settings_arc(state, "routing").unwrap_or_else(|_| std::sync::Arc::new(Value::Null));
     if settings["advisory_only"].as_bool() == Some(true) {
         return true;
     }
@@ -745,11 +749,131 @@ pub fn estimator_samples(
         .collect()
 }
 
+#[derive(Deserialize)]
+struct OutcomeSampleRow<'a> {
+    #[serde(borrow)]
+    kind: Cow<'a, str>,
+    #[serde(borrow)]
+    decision_id: Cow<'a, str>,
+    #[serde(borrow)]
+    model_used: Option<Cow<'a, str>>,
+    #[serde(borrow)]
+    task_class: Option<Cow<'a, str>>,
+    retries: u32,
+    escalations: u32,
+    billed: BilledCost,
+    resolved: bool,
+}
+
+type EstimatorCacheMap = HashMap<PathBuf, ((FileStamp, FileStamp), Estimator)>;
+const MAX_ESTIMATOR_CACHE: usize = 32;
+
+fn estimator_cache() -> &'static Mutex<EstimatorCacheMap> {
+    static CACHE: OnceLock<Mutex<EstimatorCacheMap>> = OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn estimator_stamp(path: &Path) -> Result<Option<(FileStamp, FileStamp)>> {
+    let live = file_stamp(path)?;
+    let backup = file_stamp(&backup_path(path))?;
+    let cacheable = live.is_cacheable() && backup.is_cacheable();
+    Ok(cacheable.then_some((live, backup)))
+}
+
 /// [`Estimator`] over the routing log at `path` and its backup. An absent log gives an empty estimator, which keeps
 /// every pick on Layer 1.
 pub fn read_estimator(path: &Path) -> Result<Estimator> {
-    let linked = read_linked_outcomes(path)?;
-    Ok(Estimator::from_samples(&estimator_samples(&linked)))
+    let stamp = estimator_stamp(path)?;
+    if let Some(ref st) = stamp
+        && let Ok(guard) = estimator_cache().lock()
+        && let Some((cached_stamp, est)) = guard.get(path)
+        && cached_stamp == st
+    {
+        return Ok(est.clone());
+    }
+    let est = if !any_generation_exists(path)? {
+        Estimator::default()
+    } else {
+        let _lock = lock_log(path, LockMode::Shared)?;
+        let mut decisions: HashSet<String> = HashSet::new();
+        let mut outcomes: Vec<(String, routing_estimator::Sample)> = Vec::new();
+        for generation in [backup_path(path), path.to_path_buf()] {
+            if let Some(file) = open_generation(&generation)? {
+                stream_estimator_generation(file, &mut decisions, &mut outcomes)?;
+            }
+        }
+        Estimator::from_samples_owned(
+            outcomes
+                .into_iter()
+                .filter(|(id, _)| decisions.contains(id))
+                .map(|(_, sample)| sample),
+        )
+    };
+    if let Some(st) = stamp
+        && let Ok(mut guard) = estimator_cache().lock()
+    {
+        if guard.len() >= MAX_ESTIMATOR_CACHE && !guard.contains_key(path) {
+            guard.clear();
+        }
+        guard.insert(path.to_path_buf(), (st, est.clone()));
+    }
+    Ok(est)
+}
+
+fn stream_estimator_generation(
+    file: File,
+    decisions: &mut HashSet<String>,
+    outcomes: &mut Vec<(String, routing_estimator::Sample)>,
+) -> Result<()> {
+    let mut reader = BufReader::new(file);
+    let mut buf = Vec::new();
+    loop {
+        buf.clear();
+        let n = (&mut reader)
+            .take((MAX_LINE_BYTES + 1) as u64)
+            .read_until(b'\n', &mut buf)?;
+        if n == 0 {
+            break;
+        }
+        if buf.len() > MAX_LINE_BYTES {
+            if !buf.ends_with(b"\n") {
+                crate::state::discard_until_newline(&mut reader)?;
+            }
+            continue;
+        }
+        let Ok(line) = std::str::from_utf8(&buf) else {
+            continue;
+        };
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        if trimmed.contains("\"decision\"")
+            && let Ok(head) = serde_json::from_str::<DecisionLookup<'_>>(trimmed)
+            && head.kind == "decision"
+        {
+            decisions.insert(head.decision_id.into_owned());
+            continue;
+        }
+        if trimmed.contains("\"outcome\"")
+            && let Ok(row) = serde_json::from_str::<OutcomeSampleRow<'_>>(trimmed)
+            && row.kind == "outcome"
+            && let (Some(task_class), Some(model_used)) = (row.task_class, row.model_used)
+        {
+            outcomes.push((
+                row.decision_id.into_owned(),
+                routing_estimator::Sample {
+                    task_class: task_class.into_owned(),
+                    model: model_used.into_owned(),
+                    cost_usd: row.billed.billed_cost_usd,
+                    retries: row.retries,
+                    escalations: row.escalations,
+                    resolved: row.resolved,
+                },
+            ));
+        }
+    }
+    Ok(())
 }
 
 fn read_generation(

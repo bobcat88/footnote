@@ -150,15 +150,15 @@ pub fn resolve_on_path_with_shallow(
     let names = [program];
 
     for dir in std::env::split_paths(path).filter(|dir| dir.is_absolute()) {
+        if is_excluded_dir(&dir) {
+            continue;
+        }
         for name in &names {
             let Ok(program) = dir.join(name).canonicalize() else {
                 continue;
             };
             // Check source ancestors too: a directory under cwd can link out of it.
-            if is_excluded_program(&program)
-                || is_excluded_dir(&dir)
-                || !is_executable_file(&program)
-            {
+            if is_excluded_program(&program) || !is_executable_file(&program) {
                 continue;
             }
             return Some(program);

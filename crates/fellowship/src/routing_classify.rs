@@ -163,13 +163,26 @@ pub fn classify_text(task: &str) -> DetailedClassification {
 #[must_use]
 pub fn classify_with_shape(task: &str, shape: &TaskShape) -> DetailedClassification {
     let trimmed = task.trim();
-    let lower = trimmed.to_lowercase();
-    let words: Vec<&str> = lower
-        .split(|c: char| !(c.is_alphanumeric() || c == '-'))
-        .filter(|w| !w.is_empty())
-        .collect();
+    let lower: std::borrow::Cow<'_, str> = if trimmed.is_empty() {
+        std::borrow::Cow::Borrowed("")
+    } else if trimmed.is_ascii() && !trimmed.bytes().any(|b| b.is_ascii_uppercase()) {
+        std::borrow::Cow::Borrowed(trimmed)
+    } else {
+        std::borrow::Cow::Owned(trimmed.to_lowercase())
+    };
+    let words: Vec<&str> = if lower.is_empty() {
+        Vec::new()
+    } else {
+        lower
+            .split(|c: char| !(c.is_alphanumeric() || c == '-'))
+            .filter(|w| !w.is_empty())
+            .collect()
+    };
 
     let hit = |cues: &[&'static str]| -> Option<&'static str> {
+        if lower.is_empty() {
+            return None;
+        }
         cues.iter().copied().find(|c| {
             if c.contains(' ') {
                 lower.contains(c)
@@ -199,56 +212,64 @@ pub fn classify_with_shape(task: &str, shape: &TaskShape) -> DetailedClassificat
 
     if let Some(radius) = shape.blast_radius {
         if radius >= BLAST_RADIUS_REASONING {
-            let msg = format!("high blast radius ({radius} >= {BLAST_RADIUS_REASONING})");
             signals.push(format!("blast_radius_reasoning:{radius}"));
-            reasoning_reason.get_or_insert(msg);
+            reasoning_reason.get_or_insert_with(|| {
+                format!("high blast radius ({radius} >= {BLAST_RADIUS_REASONING})")
+            });
         } else if radius >= BLAST_RADIUS_EXECUTOR {
-            let msg = format!("moderate blast radius ({radius} >= {BLAST_RADIUS_EXECUTOR})");
             signals.push(format!("blast_radius_executor:{radius}"));
-            executor_floor_reason.get_or_insert(msg);
+            executor_floor_reason.get_or_insert_with(|| {
+                format!("moderate blast radius ({radius} >= {BLAST_RADIUS_EXECUTOR})")
+            });
         }
     }
 
     if shape.context_tokens >= CONTEXT_TOKENS_REASONING {
-        let msg = format!(
-            "large context ({} >= {CONTEXT_TOKENS_REASONING} tokens)",
-            shape.context_tokens
-        );
         signals.push(format!("context_tokens_reasoning:{}", shape.context_tokens));
-        reasoning_reason.get_or_insert(msg);
+        reasoning_reason.get_or_insert_with(|| {
+            format!(
+                "large context ({} >= {CONTEXT_TOKENS_REASONING} tokens)",
+                shape.context_tokens
+            )
+        });
     } else if shape.context_tokens >= CONTEXT_TOKENS_EXECUTOR {
-        let msg = format!(
-            "moderate context ({} >= {CONTEXT_TOKENS_EXECUTOR} tokens)",
-            shape.context_tokens
-        );
         signals.push(format!("context_tokens_executor:{}", shape.context_tokens));
-        executor_floor_reason.get_or_insert(msg);
+        executor_floor_reason.get_or_insert_with(|| {
+            format!(
+                "moderate context ({} >= {CONTEXT_TOKENS_EXECUTOR} tokens)",
+                shape.context_tokens
+            )
+        });
     }
 
     if shape.named_paths >= NAMED_PATHS_REASONING {
-        let msg = format!(
-            "many named paths ({} >= {NAMED_PATHS_REASONING})",
-            shape.named_paths
-        );
         signals.push(format!("named_paths_reasoning:{}", shape.named_paths));
-        reasoning_reason.get_or_insert(msg);
+        reasoning_reason.get_or_insert_with(|| {
+            format!(
+                "many named paths ({} >= {NAMED_PATHS_REASONING})",
+                shape.named_paths
+            )
+        });
     } else if shape.named_paths >= NAMED_PATHS_EXECUTOR {
-        let msg = format!(
-            "multiple named paths ({} >= {NAMED_PATHS_EXECUTOR})",
-            shape.named_paths
-        );
         signals.push(format!("named_paths_executor:{}", shape.named_paths));
-        executor_floor_reason.get_or_insert(msg);
+        executor_floor_reason.get_or_insert_with(|| {
+            format!(
+                "multiple named paths ({} >= {NAMED_PATHS_EXECUTOR})",
+                shape.named_paths
+            )
+        });
     }
 
     if effective_tools >= TOOLS_REASONING {
-        let msg = format!("broad tool mix ({effective_tools} >= {TOOLS_REASONING})");
         signals.push(format!("tools_reasoning:{effective_tools}"));
-        reasoning_reason.get_or_insert(msg);
+        reasoning_reason.get_or_insert_with(|| {
+            format!("broad tool mix ({effective_tools} >= {TOOLS_REASONING})")
+        });
     } else if effective_tools >= TOOLS_EXECUTOR {
-        let msg = format!("multi-tool task ({effective_tools} >= {TOOLS_EXECUTOR})");
         signals.push(format!("tools_executor:{effective_tools}"));
-        executor_floor_reason.get_or_insert(msg);
+        executor_floor_reason.get_or_insert_with(|| {
+            format!("multi-tool task ({effective_tools} >= {TOOLS_EXECUTOR})")
+        });
     }
 
     if shape.plan_present {
@@ -315,7 +336,9 @@ pub fn classify_with_shape(task: &str, shape: &TaskShape) -> DetailedClassificat
         };
     }
 
-    if let Some(c) = hit(MECHANICAL).filter(|_| task.len() < SHORT_TASK_CHARS) {
+    if task.len() < SHORT_TASK_CHARS
+        && let Some(c) = hit(MECHANICAL)
+    {
         signals.push(format!("mechanical_cue:{c}"));
         return DetailedClassification {
             tier: Tier::Mechanical,

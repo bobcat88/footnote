@@ -79,9 +79,13 @@ const UNTRUSTED: &str =
 enum AuditSlot {
     Disabled,
     Open(crate::audit::Audit),
+    #[cfg(test)]
     Lazy {
         path: PathBuf,
         mac_key: Option<PathBuf>,
+    },
+    LazyManaged {
+        path: PathBuf,
     },
 }
 
@@ -102,6 +106,7 @@ impl Shared {
         }
     }
 
+    #[cfg(test)]
     pub fn new_lazy_audit(
         db: &Path,
         audit_path: Option<PathBuf>,
@@ -122,6 +127,16 @@ impl Shared {
         }
     }
 
+    pub fn new_lazy_managed_audit(db: &Path, audit_path: PathBuf) -> Self {
+        let audit_dir = audit_path.parent().map(Path::to_path_buf);
+        Self {
+            db: db.to_path_buf(),
+            audit: std::sync::Mutex::new(AuditSlot::LazyManaged { path: audit_path }),
+            audit_dir,
+            token: None,
+        }
+    }
+
     pub(crate) fn routing_log_path(&self) -> Result<PathBuf> {
         if let Some(dir) = &self.audit_dir {
             return Ok(crate::state::routing_log_path_in(dir));
@@ -130,16 +145,31 @@ impl Shared {
     }
 
     fn resolve_audit_slot(slot: &mut AuditSlot) -> Result<Option<&mut crate::audit::Audit>> {
-        if let AuditSlot::Lazy { path, mac_key } = slot {
-            match open_audit(Some(path), mac_key.as_deref())? {
-                Some(audit) => *slot = AuditSlot::Open(audit),
-                None => *slot = AuditSlot::Disabled,
+        match slot {
+            #[cfg(test)]
+            AuditSlot::Lazy { path, mac_key } => {
+                match open_audit(Some(path), mac_key.as_deref())? {
+                    Some(audit) => *slot = AuditSlot::Open(audit),
+                    None => *slot = AuditSlot::Disabled,
+                }
             }
+            AuditSlot::LazyManaged { path } => {
+                let key = crate::state::load_or_create_key()?;
+                match open_audit(Some(path), Some(&key))? {
+                    Some(audit) => *slot = AuditSlot::Open(audit),
+                    None => *slot = AuditSlot::Disabled,
+                }
+            }
+            AuditSlot::Open(_) | AuditSlot::Disabled => {}
         }
         Ok(match slot {
             AuditSlot::Open(audit) => Some(audit),
             AuditSlot::Disabled => None,
+            #[cfg(test)]
             AuditSlot::Lazy { .. } => unreachable!("lazy audit slot resolved above"),
+            AuditSlot::LazyManaged { .. } => {
+                unreachable!("lazy audit slot resolved above")
+            }
         })
     }
 
@@ -1055,27 +1085,36 @@ fn tools_list(db: &Path, state: Option<&Path>) -> Value {
     let lib_on = switched_on_in(state, "library");
     let code_on = switched_on_in(state, "code");
     let routing_on = switched_on_in(state, "routing");
-    let db_is_corpus = db_has_files(db);
+    // Only open/inspect `db` when `memory.enabled` and `library.enabled` actually differ.
+    let db_is_corpus = if mem_on == lib_on {
+        false
+    } else {
+        db_has_files(db)
+    };
     #[cfg(not(feature = "memory"))]
     let _ = db_is_corpus;
 
-    let mut tools = cached_tool_definitions().to_vec();
+    let keep = |t: &Value| match product_of_known(db_is_corpus, t["name"].as_str().unwrap_or("")) {
+        "memory" => mem_on,
+        "library" => lib_on,
+        "code" => code_on,
+        "routing" => routing_on,
+        _ => true,
+    };
+    #[cfg_attr(not(all(feature = "memory", feature = "library")), allow(unused_mut))]
+    let mut tools: Vec<Value> = cached_tool_definitions()
+        .iter()
+        .filter(|t| keep(t))
+        .cloned()
+        .collect();
     #[cfg(all(feature = "memory", feature = "library"))]
-    if mem_settings
-        .as_ref()
-        .is_some_and(|v| v["skill_rewrite"] == true)
+    if mem_on
+        && mem_settings
+            .as_ref()
+            .is_some_and(|v| v["skill_rewrite"] == true)
     {
         tools.push(cached_skill_edit_definition().clone());
     }
-    tools.retain(
-        |t| match product_of_known(db_is_corpus, t["name"].as_str().unwrap_or("")) {
-            "memory" => mem_on,
-            "library" => lib_on,
-            "code" => code_on,
-            "routing" => routing_on,
-            _ => true,
-        },
-    );
     json!({"tools": tools})
 }
 
@@ -1309,17 +1348,28 @@ fn dispatch(
     if name == "footnote_find" {
         return find_tool(args);
     }
-    let product = product_of(db, name);
-    ensure!(
-        switched_on(product),
-        "Footnote {} is switched off; `footnote config set {product}.enabled true` turns it back on",
-        match product {
-            "code" => "Code",
-            "library" => "Library",
-            "routing" => "Routing",
-            _ => "Memory",
+    let blocked_product = match product_of_named(name) {
+        Some(product) => (!switched_on(product)).then_some(product),
+        None => {
+            if switched_on("memory") && switched_on("library") {
+                None
+            } else {
+                let product = product_of(db, name);
+                (!switched_on(product)).then_some(product)
+            }
         }
-    );
+    };
+    if let Some(product) = blocked_product {
+        bail!(
+            "Footnote {} is switched off; `footnote config set {product}.enabled true` turns it back on",
+            match product {
+                "code" => "Code",
+                "library" => "Library",
+                "routing" => "Routing",
+                _ => "Memory",
+            }
+        );
+    }
     match name {
         "footnote_route" => route_tool(shared, args, session_meta),
         "footnote_route_outcome" => route_outcome_tool(shared, args),
@@ -2592,7 +2642,7 @@ fn joined_find(db: &Path, args: &Value, session_meta: &SessionMeta) -> Result<Jo
             .map(str::to_string)
     });
 
-    let mut base = crate::find::find_local(query, limit)?;
+    let mut base = crate::find::find_local_library(query, limit)?;
     let state = crate::state::state_dir()?;
 
     #[cfg(feature = "memory")]
