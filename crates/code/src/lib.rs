@@ -196,7 +196,7 @@ CREATE INDEX IF NOT EXISTS symbols_file_line ON symbols(file_id, line);
 CREATE TABLE refs(symbol_id INTEGER NOT NULL REFERENCES symbols(id), file_id INTEGER NOT NULL REFERENCES files(id),
   line INTEGER NOT NULL, caller_id INTEGER REFERENCES symbols(id), origin TEXT NOT NULL);
 CREATE INDEX refs_symbol ON refs(symbol_id, caller_id, file_id, line, origin);
-CREATE INDEX refs_caller ON refs(caller_id);
+CREATE INDEX refs_caller ON refs(caller_id, symbol_id, line);
 CREATE TABLE guesses(symbol_id INTEGER NOT NULL REFERENCES symbols(id), file_id INTEGER NOT NULL REFERENCES files(id),
   line INTEGER NOT NULL, caller_id INTEGER REFERENCES symbols(id), rule TEXT NOT NULL);
 CREATE INDEX guesses_symbol ON guesses(symbol_id);
@@ -711,53 +711,58 @@ pub fn index_fast(root: &Path, db: &Path) -> Result<(Value, bool)> {
     }
     let started = Instant::now();
     let _lock = sync::lock(db)?;
+    // A warm graph is patched, not rebuilt (#245): check the existing DB before walking the whole repo with
+    // `Snapshot::take`. A compiler graph is patched while its indexer is still there, a parser graph always (its files
+    // with a stored fact are not read again). `NEEDS_FULL` falls through to the full build below.
+    if db.is_file()
+        && let Some(warm_paths) = sync::warm_paths(db)
+        && let Some(warm) = sync::warm_summary_paths(db, &warm_paths)
+        && warm.tracked
+    {
+        let probe = precise_probe(root, &warm_paths);
+        if (warm.origin == "resolved" || (warm.origin == "compiler" && probe.is_ok()))
+            && let Ok(sync_res) = sync::sync_patch_locked(root, db)
+            && sync_res["sync"] != sync::NEEDS_FULL
+            && let Some(after_paths) = sync::warm_paths(db)
+            && let Some(after) = sync::warm_summary_paths(db, &after_paths)
+            && after.origin == warm.origin
+        {
+            let compiler = after.origin == "compiler";
+            let need_precise = if compiler {
+                after.reparsed > 0 || sync_res["changed"].as_u64().unwrap_or(0) > 0
+            } else {
+                probe.is_ok()
+            };
+            let mut out = json!({
+                "root": root,
+                "db": db,
+                "indexer": if compiler { "compiler (synced)" } else { "tree-sitter (synced)" },
+                "origin": after.origin,
+                "also_parsed": 0,
+                "files": after.files,
+                "symbols": after.symbols,
+                "references": after.references,
+                "precise_upgrade": if need_precise { "background" } else { "up_to_date" },
+                "total_ms": started.elapsed().as_millis(),
+            });
+            if !compiler && let Err(hint) = &probe {
+                // As the full build answers: no compiler indexer, so the answer says what would make the graph precise.
+                if let Some(o) = out.as_object_mut() {
+                    o.remove("precise_upgrade");
+                }
+                out["upgrade"] = json!(hint);
+            }
+            // From the graph, not the sync: "nothing changed" and "stamps refreshed" read no file, yet the cut still holds.
+            if let Some(why) = &after.truncated {
+                out["truncated"] = json!(sync::truncated_note(why));
+            } else if !sync_res["truncated"].is_null() {
+                out["truncated"] = sync_res["truncated"].clone();
+            }
+            return Ok((out, need_precise));
+        }
+    }
     let snap = sync::Snapshot::take(root);
     let probe = precise_probe(root, &snap.all);
-    // A warm graph is patched, not rebuilt (#245): a compiler graph while its indexer is still there, a parser graph always
-    // (its files with a stored fact are not read again). `NEEDS_FULL` (facts of another release, too many files to read
-    // inline, too many changes to patch a compiler graph) falls through to the full build below.
-    if db.is_file()
-        && let Some(warm) = sync::warm_summary(db, &snap)
-        && warm.tracked
-        && (warm.origin == "resolved" || (warm.origin == "compiler" && probe.is_ok()))
-        && let Ok(sync_res) = sync::sync_patch_locked(root, db)
-        && sync_res["sync"] != sync::NEEDS_FULL
-        && let Some(after) = sync::warm_summary(db, &snap)
-        && after.origin == warm.origin
-    {
-        let compiler = after.origin == "compiler";
-        let need_precise = if compiler {
-            after.reparsed > 0 || sync_res["changed"].as_u64().unwrap_or(0) > 0
-        } else {
-            probe.is_ok()
-        };
-        let mut out = json!({
-            "root": root,
-            "db": db,
-            "indexer": if compiler { "compiler (synced)" } else { "tree-sitter (synced)" },
-            "origin": after.origin,
-            "also_parsed": 0,
-            "files": after.files,
-            "symbols": after.symbols,
-            "references": after.references,
-            "precise_upgrade": if need_precise { "background" } else { "up_to_date" },
-            "total_ms": started.elapsed().as_millis(),
-        });
-        if !compiler && let Err(hint) = &probe {
-            // As the full build answers: no compiler indexer, so the answer says what would make the graph precise.
-            if let Some(o) = out.as_object_mut() {
-                o.remove("precise_upgrade");
-            }
-            out["upgrade"] = json!(hint);
-        }
-        // From the graph, not the sync: "nothing changed" and "stamps refreshed" read no file, yet the cut still holds.
-        if let Some(why) = &after.truncated {
-            out["truncated"] = json!(sync::truncated_note(why));
-        } else if !sync_res["truncated"].is_null() {
-            out["truncated"] = sync_res["truncated"].clone();
-        }
-        return Ok((out, need_precise));
-    }
     let mut out = build_locked_with_snap(root, db, Build::Parser, Some(snap))?;
     match probe {
         Ok(()) => {
@@ -782,10 +787,12 @@ pub fn upgrade_precise(root: &Path, db: &Path) -> Result<Value> {
     }
     let started = Instant::now();
     let before_sha = sync::read_doc_shas(db);
-    let snap_before = sync::Snapshot::take(root);
+    let snap_before_all = sync::warm_paths(db)
+        .filter(|paths| !paths.is_empty())
+        .unwrap_or_else(|| sync::Snapshot::take(root).all);
     let scip_file = std::path::absolute(unique_temp_path(db, "scip")?)?;
     let _scip_guard = TempFileGuard::new(scip_file.clone());
-    let (name, scip_docs, report) = match precise(root, &snap_before.all, &scip_file) {
+    let (name, scip_docs, report) = match precise(root, &snap_before_all, &scip_file) {
         Ok(res) => res,
         Err(e) => {
             return Ok(json!({"precise_upgrade": "skipped", "reason": format!("{e:#}")}));
@@ -1040,8 +1047,6 @@ fn build_locked_with_snap(
                 parsed = Some(p);
             }
         }
-    } else {
-        digests = sync::digests(&docs);
     }
     let no_reparsed = HashSet::new();
     write_and_replace_locked(BuildWrite {
@@ -1849,8 +1854,10 @@ fn outline_inner(db: &Path, path: &str) -> Result<Value> {
 /// The graph at `db`, opened read-only once for several [`outline_in`] and [`lookup_in`] calls (what `footnote pack` makes
 /// for each target file and symbol).
 pub fn open_reader(db: &Path) -> Result<Connection> {
-    Connection::open_with_flags(db, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)
-        .with_context(|| missing_graph_message(db))
+    let c = Connection::open_with_flags(db, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)
+        .with_context(|| missing_graph_message(db))?;
+    let _ = c.execute_batch("PRAGMA temp_store = MEMORY; PRAGMA cache_size = -16000;");
+    Ok(c)
 }
 
 /// The error for a query on a graph that does not exist yet, shared by every read-only open.
@@ -2148,7 +2155,7 @@ type ImpactRow = (
 
 /// What the impact walk has seen so far, and what it keeps of each caller row.
 struct ImpactWalk<'c> {
-    mod_q: rusqlite::Statement<'c>,
+    mod_q: rusqlite::CachedStatement<'c>,
     rust_test_mod_spans: HashMap<i64, Vec<(i64, i64)>>,
     seen_syms: HashSet<i64>,
     caller_idx: HashMap<i64, usize>,
@@ -2326,8 +2333,8 @@ fn impact_level_sql(test: &str, own: &str, lead: &str, symbol_col: &str) -> Stri
 /// of a symbol whose limited read was cut short.
 #[derive(Default)]
 struct ProbeQueries<'c> {
-    limited: Option<rusqlite::Statement<'c>>,
-    all: Option<rusqlite::Statement<'c>>,
+    limited: Option<rusqlite::CachedStatement<'c>>,
+    all: Option<rusqlite::CachedStatement<'c>>,
 }
 
 impl ImpactWalk<'_> {
@@ -2359,7 +2366,7 @@ impl ImpactWalk<'_> {
                 .saturating_add(1);
             let q = match &mut qs.limited {
                 Some(q) => q,
-                None => qs.limited.insert(c.prepare(&format!(
+                None => qs.limited.insert(c.prepare_cached(&format!(
                     "{} LIMIT ?2",
                     impact_level_sql("r.symbol_id = ?1", "?1", "", "")
                 ))?),
@@ -2378,7 +2385,7 @@ impl ImpactWalk<'_> {
             if sym_rows == row_limit && self.callers.len() < max_walk {
                 let q = match &mut qs.all {
                     Some(q) => q,
-                    None => qs.all.insert(c.prepare(&impact_level_sql(
+                    None => qs.all.insert(c.prepare_cached(&impact_level_sql(
                         "r.symbol_id = ?1",
                         "?1",
                         "",
@@ -2415,7 +2422,7 @@ fn walk_impact_callers_counted(
 ) -> Result<(Vec<ImpactCaller>, (usize, usize), usize)> {
     let mut qs = ProbeQueries::default();
     let mut walk = ImpactWalk {
-        mod_q: c.prepare(
+        mod_q: c.prepare_cached(
             "SELECT name, line, end_line FROM symbols WHERE file_id = ?1 AND kind = 'module'",
         )?,
         rust_test_mod_spans: HashMap::new(),
@@ -3294,7 +3301,7 @@ fn block(path: &str, depth: usize) -> String {
 
 /// What a block says it is, as its author wrote it: the `description` of the manifest in its folder (or, for a `src` or
 /// `lib` folder, its parent's). `Cargo.toml` and `package.json` only; no model writes these.
-fn block_description(root: &Path, block: &str) -> Option<(String, String)> {
+fn block_description(guard: &read::GuardCtx<'_>, block: &str) -> Option<(String, String)> {
     // Repo-relative paths (`""` is the root) through the guarded read: block `.` is the root, never its parent, even
     // when the root folder itself is called `src`.
     let dir = if block == "." { "" } else { block };
@@ -3311,7 +3318,7 @@ fn block_description(root: &Path, block: &str) -> Option<(String, String)> {
                 format!("{d}/{name}")
             }
         };
-        if let Ok(f) = safe_read_source(root, &at("Cargo.toml")) {
+        if let Ok(f) = guard.read(&at("Cargo.toml")) {
             // The `[package]` table's `description = "..."`, read by line: enough for the one string we show.
             let pkg = f
                 .text
@@ -3331,7 +3338,7 @@ fn block_description(root: &Path, block: &str) -> Option<(String, String)> {
                 }
             }
         }
-        if let Ok(f) = safe_read_source(root, &at("package.json"))
+        if let Ok(f) = guard.read(&at("package.json"))
             && let Some(v) = serde_json::from_str::<Value>(&f.text)
                 .ok()
                 .and_then(|j| j["description"].as_str().map(str::to_string))
@@ -3346,8 +3353,8 @@ fn block_description(root: &Path, block: &str) -> Option<(String, String)> {
 /// A file's own one-line description: the first sentence of its leading module doc (`//!` in Rust, a module docstring in
 /// Python, a leading `/** */` in JavaScript and TypeScript), and its line count. A file the guarded read refuses or cannot
 /// find has neither: no description, `0` lines.
-fn file_doc(root: &Path, rel: &str) -> (Option<String>, usize) {
-    let Ok(f) = safe_read_source(root, rel) else {
+fn file_doc(guard: &read::GuardCtx<'_>, rel: &str) -> (Option<String>, usize) {
+    let Ok(f) = guard.read(rel) else {
         return (None, 0);
     };
     let lines = f.total_lines();
@@ -3515,6 +3522,7 @@ fn map_inner(db: &Path, depth: usize, inside: Option<&str>) -> Result<Value> {
     let mut outside: Vec<_> = outside.into_iter().collect();
     outside.sort_by(|a, b| b.1.0.cmp(&a.1.0).then(a.0.cmp(&b.0)));
     let bridges = bridges::detect(Path::new(&root), &file_to_block);
+    let guard = read::GuardCtx::new(Path::new(&root));
     Ok(json!({
         "root": root, "origin": origin(&c)?, "depth": depth, "block": inside.as_deref().map(|b| b.trim_end_matches('/')),
         // An entry block is one no other block references: where a run, a request or a test starts.
@@ -3535,10 +3543,10 @@ fn map_inner(db: &Path, depth: usize, inside: Option<&str>) -> Result<Value> {
                 "languages": langs.iter().map(|(l, lf, ls)| json!({"name": l, "files": lf, "symbols": ls})).collect::<Vec<_>>(),
             });
             if inside.is_some() {
-                let (doc, lines) = file_doc(Path::new(&root), b);
+                let (doc, lines) = file_doc(&guard, b);
                 v["lines"] = json!(lines);
                 v["description"] = json!(doc);
-            } else if let Some((d, from)) = block_description(Path::new(&root), b) {
+            } else if let Some((d, from)) = block_description(&guard, b) {
                 v["description"] = json!(d);
                 v["described_in"] = json!(from);
             }

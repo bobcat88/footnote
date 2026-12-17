@@ -9,10 +9,7 @@
 //! - Bounded file count, per-file byte cap, per-category item cap, and per-item evidence cap.
 //! - Deterministic, sorted, deduplicated output across repeated runs.
 
-use crate::read::{
-    GuardReason, guard_canonical_not_excluded, guard_not_excluded, is_ident, normalize_rel_path,
-    parse_line_range, safe_read_source,
-};
+use crate::read::{is_ident, normalize_rel_path, parse_line_range};
 use crate::ts;
 use aho_corasick::AhoCorasick;
 use anyhow::{Result, bail};
@@ -293,12 +290,13 @@ pub fn io_map(db: Option<&Path>, root: &Path, opts: IoMapOptions) -> Result<Valu
     let mut guard_notes: BTreeMap<String, usize> = BTreeMap::new();
     let mut collector = Collector::default();
 
+    let guard = crate::read::GuardCtx::new(root);
     for rel in selected_files.into_iter().take(MAX_IO_FILES) {
         let line_ranges = ranges_for_file(&scope, &rel);
         // Record repository config files by path before reading (never leak secret values from .env).
         if is_config_file(&rel) && line_ranges.is_none() {
             // Still verify path containment / non-symlink before citing the file.
-            match safe_read_source(root, &rel) {
+            match guard.read(&rel) {
                 Ok(guarded) => {
                     files_scanned += 1;
                     collector.add(
@@ -327,8 +325,8 @@ pub fn io_map(db: Option<&Path>, root: &Path, opts: IoMapOptions) -> Result<Valu
 
         // Never read real `.env` files with live secrets; still cite presence as an input config file if regular.
         if is_live_dotenv_file(&rel) {
-            match check_non_symlink_regular(root, &rel) {
-                Ok(()) => {
+            match guard.check_regular(&rel) {
+                Ok(_) => {
                     collector.add(
                         IoCategory::Config,
                         &rel,
@@ -350,7 +348,7 @@ pub fn io_map(db: Option<&Path>, root: &Path, opts: IoMapOptions) -> Result<Valu
             continue;
         }
 
-        match safe_read_source(root, &rel) {
+        match guard.read(&rel) {
             Ok(guarded) => {
                 if guarded.bytes > MAX_ANALYZED_FILE_BYTES {
                     files_skipped += 1;
@@ -414,35 +412,6 @@ pub fn io_map(db: Option<&Path>, root: &Path, opts: IoMapOptions) -> Result<Valu
         });
     }
     Ok(out)
-}
-
-fn check_non_symlink_regular(root: &Path, rel: &str) -> std::result::Result<(), GuardReason> {
-    let norm = normalize_rel_path(rel)?;
-    // A `.footnoteignore`d file is not cited, even by name (same guards as `safe_read_source`).
-    guard_not_excluded(root, &norm)?;
-    let canon_root = std::fs::canonicalize(root).map_err(|_| GuardReason::IoError)?;
-    let mut cur = root.to_path_buf();
-    for seg in norm.split('/') {
-        cur.push(seg);
-        let meta = match std::fs::symlink_metadata(&cur) {
-            Ok(m) => m,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Err(GuardReason::Missing),
-            Err(_) => return Err(GuardReason::IoError),
-        };
-        if footnote_core::is_link(&cur) || meta.file_type().is_symlink() {
-            return Err(GuardReason::Symlink);
-        }
-    }
-    let meta = std::fs::symlink_metadata(&cur).map_err(|_| GuardReason::IoError)?;
-    if !meta.is_file() {
-        return Err(GuardReason::NotRegularFile);
-    }
-    let canon = std::fs::canonicalize(&cur).map_err(|_| GuardReason::IoError)?;
-    if !canon.starts_with(&canon_root) {
-        return Err(GuardReason::PathEscape);
-    }
-    guard_canonical_not_excluded(root, &canon_root, &canon)?;
-    Ok(())
 }
 
 fn looks_like_unsafe_path(raw: &str) -> bool {
@@ -623,30 +592,71 @@ thread_local! {
     static CANDIDATE_LISTINGS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
-fn collect_candidate_files(conn: Option<&Connection>, root: &Path) -> Vec<String> {
+fn collect_candidate_files(
+    conn: Option<&Connection>,
+    root: &Path,
+    prefix: Option<&str>,
+) -> Vec<String> {
     #[cfg(test)]
     CANDIDATE_LISTINGS.with(|c| c.set(c.get() + 1));
     let mut set: BTreeSet<String> = BTreeSet::new();
-    if let Some(c) = conn
-        && let Ok(mut stmt) = c.prepare("SELECT path FROM files ORDER BY path")
-        && let Ok(rows) = stmt.query_map([], |r| r.get::<_, String>(0))
-    {
-        for p in rows.flatten() {
+    if let Some(prefix) = prefix {
+        let pre_lo = format!("{prefix}/");
+        let pre_hi = format!("{prefix}0");
+        if let Some(c) = conn
+            && let Ok(mut stmt) = c.prepare(
+                "SELECT path FROM files WHERE path = ?1 OR (path >= ?2 AND path < ?3) ORDER BY path",
+            )
+            && let Ok(rows) = stmt.query_map(rusqlite::params![prefix, &pre_lo, &pre_hi], |r| {
+                r.get::<_, String>(0)
+            })
+        {
+            for p in rows.flatten() {
+                if let Ok(norm) = normalize_rel_path(&p) {
+                    set.insert(norm);
+                }
+            }
+        }
+        let sub = root.join(prefix);
+        if sub.is_dir() {
+            for p in ts::candidates(&sub) {
+                let joined = format!("{prefix}/{p}");
+                if let Ok(norm) = normalize_rel_path(&joined) {
+                    set.insert(norm);
+                }
+            }
+            for top in [".env", ".env.example", ".env.sample", ".env.template"] {
+                if sub.join(top).exists() {
+                    set.insert(format!("{prefix}/{top}"));
+                }
+            }
+        } else if sub.is_file()
+            && let Ok(norm) = normalize_rel_path(prefix)
+        {
+            set.insert(norm);
+        }
+    } else {
+        if let Some(c) = conn
+            && let Ok(mut stmt) = c.prepare("SELECT path FROM files ORDER BY path")
+            && let Ok(rows) = stmt.query_map([], |r| r.get::<_, String>(0))
+        {
+            for p in rows.flatten() {
+                if let Ok(norm) = normalize_rel_path(&p) {
+                    set.insert(norm);
+                }
+            }
+        }
+        // Always merge static repo candidates (captures SQL, config files, and unindexed repos).
+        for p in ts::candidates(root) {
             if let Ok(norm) = normalize_rel_path(&p) {
                 set.insert(norm);
             }
         }
-    }
-    // Always merge static repo candidates (captures SQL, config files, and unindexed repos).
-    for p in ts::candidates(root) {
-        if let Ok(norm) = normalize_rel_path(&p) {
-            set.insert(norm);
-        }
-    }
-    // Check top-level dotfiles like `.env.example` / `.env` which `ts::candidates` may include or omit.
-    for top in [".env", ".env.example", ".env.sample", ".env.template"] {
-        if root.join(top).exists() {
-            set.insert(top.to_string());
+        // Check top-level dotfiles like `.env.example` / `.env` which `ts::candidates` may include or omit.
+        for top in [".env", ".env.example", ".env.sample", ".env.template"] {
+            if root.join(top).exists() {
+                set.insert(top.to_string());
+            }
         }
     }
     // Prioritize non-test source/config files before tests/fixtures when bounding at MAX_IO_FILES.
@@ -686,15 +696,9 @@ pub(crate) fn is_test_or_fixture_path(path: &str) -> bool {
 /// or symbol target already names its paths, and `safe_read_source` guards each one later.
 fn select_files(conn: Option<&Connection>, root: &Path, scope: &TargetScope) -> Vec<String> {
     match scope {
-        TargetScope::All => collect_candidate_files(conn, root),
+        TargetScope::All => collect_candidate_files(conn, root, None),
         TargetScope::File { path, .. } => vec![path.clone()],
-        TargetScope::Prefix(prefix) => {
-            let pre = format!("{prefix}/");
-            collect_candidate_files(conn, root)
-                .into_iter()
-                .filter(|p| p == prefix || p.starts_with(&pre))
-                .collect()
-        }
+        TargetScope::Prefix(prefix) => collect_candidate_files(conn, root, Some(prefix)),
         TargetScope::SymbolSpans { spans, .. } => spans.keys().cloned().collect(),
     }
 }
@@ -970,7 +974,7 @@ fn analyze_source_file(
         }
 
         if is_sql_file {
-            extract_sql_tables(trimmed, true, path, line_no, collector);
+            extract_sql_tables(trimmed, true, &[], path, line_no, collector);
             continue;
         }
 
@@ -981,10 +985,11 @@ fn analyze_source_file(
             go: is_go,
             java: is_java,
         };
+        let literals = all_string_literals(trimmed);
         extract_env_vars(trimmed, lang, path, line_no, collector);
         extract_file_io(trimmed, lang, path, line_no, collector);
-        extract_config_refs(trimmed, path, line_no, collector);
-        extract_sql_tables(trimmed, false, path, line_no, collector);
+        extract_config_refs(trimmed, &literals, path, line_no, collector);
+        extract_sql_tables(trimmed, false, &literals, path, line_no, collector);
         extract_routes(trimmed, lang, path, line_no, collector);
     }
 }
@@ -2190,7 +2195,13 @@ const CONFIG_READ_CALLS: [&str; 11] = [
 ];
 const CONFIG_WRITE_CALLS: [&str; 4] = ["config.set(", "settings.set(", "set_config(", "viper.Set("];
 
-fn extract_config_refs(line: &str, path: &str, line_no: usize, collector: &mut Collector) {
+fn extract_config_refs(
+    line: &str,
+    literals: &[&str],
+    path: &str,
+    line_no: usize,
+    collector: &mut Collector,
+) {
     // One pass over the line rules out the 15 call prefixes below, which almost no line contains.
     static CONFIG_CALLS: OnceLock<AhoCorasick> = OnceLock::new();
     #[expect(
@@ -2218,7 +2229,7 @@ fn extract_config_refs(line: &str, path: &str, line_no: usize, collector: &mut C
         }
     }
     // Explicit config filenames referenced in code literals.
-    for lit in all_string_literals(line) {
+    for &lit in literals {
         if looks_like_file_literal(lit) && is_config_file(lit) {
             let dir = if line.contains("write") || line.contains("create") || line.contains("save")
             {
@@ -2509,6 +2520,7 @@ fn scan_sql_fragment(fragment: &str, path: &str, line_no: usize, collector: &mut
 fn extract_sql_tables(
     line: &str,
     is_sql_file: bool,
+    literals: &[&str],
     path: &str,
     line_no: usize,
     collector: &mut Collector,
@@ -2517,9 +2529,8 @@ fn extract_sql_tables(
         scan_sql_fragment(line, path, line_no, collector);
         return;
     }
-    let literals = all_string_literals(line);
     if !literals.is_empty() {
-        for lit in literals {
+        for &lit in literals {
             if looks_like_sql_context(lit) {
                 scan_sql_fragment(lit, path, line_no, collector);
             }

@@ -10,6 +10,7 @@ use crate::scip::{
     TEST, Unresolved, WRITE_ACCESS,
 };
 use rustc_hash::FxHashSet;
+use std::borrow::Cow;
 
 /// What the link stage made: one document per file, how many calls resolved, and each link with the rule that made it.
 pub(super) struct Linked {
@@ -26,8 +27,9 @@ pub(super) fn link_calls(
     calls: &[Call],
     cobol_field_refs: &[cobol::FieldRef],
     guesses: bool,
+    record_rules: bool,
 ) -> Linked {
-    let mut linker = Linker::new(project, res, calls, guesses);
+    let mut linker = Linker::new(project, res, calls, guesses, record_rules);
     for c in calls {
         linker.link(c);
     }
@@ -60,7 +62,7 @@ impl Target {
 struct Scope<'c> {
     c: &'c Call,
     /// Definitions of that name; `new X(..)` reaches a class `X` and nothing else.
-    cands: SmallIdx,
+    cands: Cow<'c, [usize]>,
     /// Those in the call's own file that a call of this shape can reach.
     same: SmallIdx,
     bare: bool,
@@ -70,15 +72,16 @@ struct Scope<'c> {
 }
 
 impl<'c> Scope<'c> {
-    fn new(t: &Tables<'c>, c: &'c Call) -> Self {
-        let cands: SmallIdx = t
+    fn new(t: &'c Tables<'c>, c: &'c Call) -> Self {
+        let raw = t
             .by_name
             .get(c.name.as_str())
-            .map_or(&[][..], |v| v.as_slice())
-            .iter()
-            .copied()
-            .filter(|&d| !c.is_new || t.defs[d].class)
-            .collect();
+            .map_or(&[][..], Vec::as_slice);
+        let cands: Cow<'c, [usize]> = if c.is_new {
+            Cow::Owned(raw.iter().copied().filter(|&d| t.defs[d].class).collect())
+        } else {
+            Cow::Borrowed(raw)
+        };
         let same: SmallIdx = cands
             .iter()
             .copied()
@@ -112,12 +115,12 @@ struct Linker<'a> {
     project: &'a str,
     res: &'a Resolver<'a>,
     guesses: bool,
+    record_rules: bool,
     docs: Vec<Document>,
     resolved: usize,
     rules: Vec<String>,
-    // For `binds_locally`: each file decoded once, its line offsets and its own definitions.
-    texts: Vec<String>,
-    starts: Vec<Vec<usize>>,
+    // For `binds_locally`: lazily decoded per file (borrowing UTF-8 bytes from `t.files`) with its line offsets.
+    local_cache: Vec<Option<(Cow<'a, str>, Vec<usize>)>>,
     mine: Vec<Vec<usize>>,
     /// C: the files each file includes, directly and through its headers.
     c_seen: Vec<FxHashSet<usize>>,
@@ -132,21 +135,14 @@ struct Linker<'a> {
 }
 
 impl<'a> Linker<'a> {
-    fn new(project: &'a str, res: &'a Resolver<'a>, calls: &[Call], guesses: bool) -> Self {
+    fn new(
+        project: &'a str,
+        res: &'a Resolver<'a>,
+        calls: &[Call],
+        guesses: bool,
+        record_rules: bool,
+    ) -> Self {
         let t = res.t;
-        let texts: Vec<String> = t
-            .files
-            .iter()
-            .map(|f| String::from_utf8_lossy(&f.2).into_owned())
-            .collect();
-        let starts: Vec<Vec<usize>> = texts
-            .iter()
-            .map(|text| {
-                std::iter::once(0)
-                    .chain(text.match_indices('\n').map(|(i, _)| i + 1))
-                    .collect()
-            })
-            .collect();
         let mut mine: Vec<Vec<usize>> = vec![Vec::new(); t.files.len()];
         for (i, d) in t.defs.iter().enumerate() {
             mine[d.file].push(i);
@@ -155,11 +151,11 @@ impl<'a> Linker<'a> {
             project,
             res,
             guesses,
+            record_rules,
             docs: Self::definition_docs(project, t),
             resolved: 0,
             rules: Vec::new(),
-            texts,
-            starts,
+            local_cache: vec![None; t.files.len()],
             mine,
             c_seen: c::visible(t.files, t.imports),
             cpp_ix: (!t.cpp.is_empty()).then(|| cpp::Index::new(t)),
@@ -234,31 +230,35 @@ impl<'a> Linker<'a> {
 
     fn link(&mut self, c: &Call) {
         let t = self.res.t;
-        let scope = Scope::new(t, c);
         // A name the calling item binds itself (a closure in a `let`, a parameter) is not a project function.
         // (C and C++ read their locals from the tree, when the call is extracted.)
         let lang = t.files[c.file].1;
-        if scope.bare
+        let bare = c.qualifier.is_empty() && !c.member;
+        if bare
+            && !self.mine[c.file].is_empty()
             && lang != Lang::C
             && lang != Lang::Cpp
             && lang != Lang::Cobol
             && lang != Lang::Jcl
             && lang != Lang::Hlasm
-            && binds_locally(
-                &self.texts[c.file],
-                &self.starts[c.file],
-                t.defs,
-                &self.mine[c.file],
-                c,
-            )
         {
-            return;
+            let (text, starts) = self.local_cache[c.file].get_or_insert_with(|| {
+                let text = String::from_utf8_lossy(&t.files[c.file].2);
+                let starts = std::iter::once(0)
+                    .chain(text.match_indices('\n').map(|(i, _)| i + 1))
+                    .collect();
+                (text, starts)
+            });
+            if binds_locally(text, starts, t.defs, &self.mine[c.file], c) {
+                return;
+            }
         }
         if lang == Lang::Cpp {
             let Some(ix) = &self.cpp_ix else { return };
             let seen = &self.c_seen[c.file];
             let targets = ix.targets(c, seen);
             if targets.is_empty() && !c.is_new {
+                let scope = Scope::new(t, c);
                 self.report_unresolved(&scope);
             }
             for (d, rule) in targets {
@@ -266,6 +266,7 @@ impl<'a> Linker<'a> {
             }
             return;
         }
+        let scope = Scope::new(t, c);
         match self.target(&scope) {
             Target::Def(d, rule) => self.link_to(c, d, rule),
             Target::Outside(pkg) => self.docs[c.file].occurrences.push(Occurrence {
@@ -394,11 +395,13 @@ impl<'a> Linker<'a> {
                     .copied()
                     .filter(|&x| t.files[t.defs[x].file].0.starts_with(home.as_str()))
                     .collect();
-                if module.contains("::") && t.in_module(&inside, module).len() == 1 {
-                    t.in_module(&inside, module)
-                } else {
-                    inside
+                if module.contains("::") {
+                    let in_mod = t.in_module(&inside, module);
+                    if in_mod.len() == 1 {
+                        return in_mod;
+                    }
                 }
+                inside
             }
             // A relative or tsconfig/jsconfig-aliased JavaScript/TypeScript import names one file: `./websocket` or
             // `@/lib/ws`, as a file or a folder's index; `adapter/bun/` must not reach `helper/websocket/` (hono, 18 Nov 2026).
@@ -508,6 +511,9 @@ impl<'a> Linker<'a> {
 
     /// FOOTNOTE_CODE_RULES: the call's file, line and name, the target's file and the rule.
     fn log_rule(&mut self, c: &Call, target: usize, rule: &str) {
+        if !self.record_rules {
+            return;
+        }
         let t = self.res.t;
         self.rules.push(format!(
             "{}\t{}\t{}\t{}\t{rule}",
@@ -536,32 +542,62 @@ impl<'a> Linker<'a> {
         }
         // Five candidates at most, the nearest first (#406): this file, the imported module, this crate, then the longest
         // shared folder.
-        let mut near: SmallIdx = s.cands.clone();
-        near.sort_by_cached_key(|&d| {
-            let at = &t.files[t.defs[d].file].0;
+        type NearKey = (bool, bool, bool, std::cmp::Reverse<usize>, usize);
+        let mut top: [(NearKey, usize); 5] =
+            [((true, true, true, std::cmp::Reverse(0), usize::MAX), 0); 5];
+        let mut len = 0usize;
+        let call_path = &t.files[c.file].0;
+        let call_rust_dir = t.rust_dir[c.file];
+        let via_crate_dir = s
+            .via
+            .filter(|_| s.rust)
+            .and_then(|m| t.crates.get(first(m)).map(String::as_str));
+        let via_last = s.via.map(super::resolve::module_last);
+        for (ord, &d) in s.cands.iter().enumerate() {
+            let def_file = t.defs[d].file;
+            let at = &t.files[def_file].0;
             let shared = at
                 .split('/')
-                .zip(t.files[c.file].0.split('/'))
+                .zip(call_path.split('/'))
                 .take_while(|(x, y)| x == y)
                 .count();
-            let imported = s.via.is_some_and(|m| match t.crates.get(first(m)) {
-                Some(dir) if s.rust => at.starts_with(dir.as_str()),
-                _ => !t.in_module(&[d], m).is_empty(),
-            });
-            (
-                t.defs[d].file != c.file,
+            let imported = if let Some(dir) = via_crate_dir {
+                at.starts_with(dir)
+            } else if let Some(last) = via_last {
+                super::resolve::path_in_module(at, last)
+            } else {
+                false
+            };
+            let key = (
+                def_file != c.file,
                 !imported,
-                t.rust_dir[t.defs[d].file] != t.rust_dir[c.file],
+                t.rust_dir[def_file] != call_rust_dir,
                 std::cmp::Reverse(shared),
-            )
-        });
+                ord,
+            );
+            if len < 5 {
+                let mut i = len;
+                while i > 0 && key < top[i - 1].0 {
+                    top[i] = top[i - 1];
+                    i -= 1;
+                }
+                top[i] = (key, d);
+                len += 1;
+            } else if key < top[4].0 {
+                let mut i = 4;
+                while i > 0 && key < top[i - 1].0 {
+                    top[i] = top[i - 1];
+                    i -= 1;
+                }
+                top[i] = (key, d);
+            }
+        }
         self.docs[c.file].unresolved.push(Unresolved {
             line: c.range[0] + 1,
             name: c.name.clone(),
-            candidates: near
+            candidates: top[..len]
                 .iter()
-                .take(5)
-                .map(|&d| format!("{}:{}", t.files[t.defs[d].file].0, t.defs[d].range[0] + 1))
+                .map(|&(_, d)| format!("{}:{}", t.files[t.defs[d].file].0, t.defs[d].range[0] + 1))
                 .collect(),
         });
     }

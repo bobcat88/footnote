@@ -340,13 +340,18 @@ impl<'a> GuardCtx<'a> {
         Self::read_checked(self.check(rel_path)?)
     }
 
-    /// The path guards of [`Self::read`] (exclusion, links, file type, size cap, root escape) without opening the file.
-    pub(crate) fn check(&self, rel_path: &str) -> std::result::Result<CheckedPath, GuardReason> {
+    /// The path guards of [`Self::read`] (exclusion, links, file type, root escape) without opening the file or
+    /// enforcing the source-file byte cap (used for `.env` presence checks).
+    pub(crate) fn check_regular(
+        &self,
+        rel_path: &str,
+    ) -> std::result::Result<CheckedPath, GuardReason> {
         let root = self.root;
         let norm = normalize_rel_path(rel_path)?;
         self.not_excluded(&norm)?;
         let canon_root = self.canon_root.as_deref().ok_or(GuardReason::IoError)?;
         let mut current = root.to_path_buf();
+        let mut last_meta = None;
         for seg in norm.split('/') {
             current.push(seg);
             let meta = match fs::symlink_metadata(&current) {
@@ -359,20 +364,11 @@ impl<'a> GuardCtx<'a> {
             if footnote_core::is_link(&current) || meta.file_type().is_symlink() {
                 return Err(GuardReason::Symlink);
             }
+            last_meta = Some(meta);
         }
-        let meta = match fs::symlink_metadata(&current) {
-            Ok(m) => m,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Err(GuardReason::Missing),
-            Err(_) => return Err(GuardReason::IoError),
-        };
-        if footnote_core::is_link(&current) || meta.file_type().is_symlink() {
-            return Err(GuardReason::Symlink);
-        }
+        let meta = last_meta.ok_or(GuardReason::Missing)?;
         if !meta.is_file() {
             return Err(GuardReason::NotRegularFile);
-        }
-        if meta.len() > MAX_SOURCE_FILE_BYTES {
-            return Err(GuardReason::FileTooLarge);
         }
         let canon_file = fs::canonicalize(&current).map_err(|_| GuardReason::IoError)?;
         if !canon_file.starts_with(canon_root) {
@@ -384,6 +380,15 @@ impl<'a> GuardCtx<'a> {
             path: current,
             meta,
         })
+    }
+
+    /// The path guards of [`Self::read`] (exclusion, links, file type, size cap, root escape) without opening the file.
+    pub(crate) fn check(&self, rel_path: &str) -> std::result::Result<CheckedPath, GuardReason> {
+        let checked = self.check_regular(rel_path)?;
+        if checked.meta.len() > MAX_SOURCE_FILE_BYTES {
+            return Err(GuardReason::FileTooLarge);
+        }
+        Ok(checked)
     }
 
     /// Read a file whose path passed [`Self::check`]: the content guards (size, binary, UTF-8) and its hash.
@@ -1258,33 +1263,61 @@ pub(crate) fn stale_paths<'p>(
     file_cache: &BTreeMap<String, std::result::Result<GuardedFile, GuardReason>>,
     guard: &GuardCtx,
 ) -> Result<Vec<String>> {
+    let path_list: Vec<&String> = paths.into_iter().collect();
+    if path_list.is_empty() {
+        return Ok(Vec::new());
+    }
     let racy_from = crate::sync::stamps_racy_from(c);
-    let mut indexed_of = c.prepare_cached(if racy_from.is_some() {
-        "SELECT f.sha256, s.size, s.mtime, s.sha256 FROM files f LEFT JOIN stamps s ON s.path = f.path
-         WHERE f.path = ?1"
-    } else {
-        "SELECT sha256, NULL, NULL, NULL FROM files WHERE path = ?1"
-    })?;
-    let mut stale = Vec::new();
-    for p in paths {
-        let row = indexed_of
-            .query_row([p], |r| {
+    type RowInfo = (String, Option<i64>, Option<i64>, Option<String>);
+    let mut rows: std::collections::HashMap<String, RowInfo> =
+        std::collections::HashMap::with_capacity(path_list.len());
+    const CHUNK: usize = 500;
+    for chunk in path_list.chunks(CHUNK) {
+        let placeholders = vec!["?"; chunk.len()].join(", ");
+        let sql = if racy_from.is_some() {
+            format!(
+                "SELECT f.path, f.sha256, s.size, s.mtime, s.sha256
+                 FROM files f LEFT JOIN stamps s ON s.path = f.path
+                 WHERE f.path IN ({placeholders})"
+            )
+        } else {
+            format!(
+                "SELECT path, sha256, NULL, NULL, NULL
+                 FROM files
+                 WHERE path IN ({placeholders})"
+            )
+        };
+        let mut stmt = c.prepare(&sql)?;
+        let mapped = stmt.query_map(
+            rusqlite::params_from_iter(chunk.iter().map(|p| p.as_str())),
+            |r| {
                 Ok((
                     r.get::<_, String>(0)?,
-                    r.get::<_, Option<i64>>(1)?,
-                    r.get::<_, Option<i64>>(2)?,
-                    r.get::<_, Option<String>>(3)?,
+                    (
+                        r.get::<_, String>(1)?,
+                        r.get::<_, Option<i64>>(2)?,
+                        r.get::<_, Option<i64>>(3)?,
+                        r.get::<_, Option<String>>(4)?,
+                    ),
                 ))
-            })
-            .optional()?;
-        let indexed = row.as_ref().map(|r| r.0.as_str());
+            },
+        )?;
+        for item in mapped {
+            let (path, info) = item?;
+            rows.insert(path, info);
+        }
+    }
+    let mut stale = Vec::new();
+    for p in path_list {
+        let row = rows.get(p.as_str());
+        let indexed = row.map(|r| r.0.as_str());
         let current = if let Some(cached) = file_cache.get(p) {
             cached.as_ref().ok().map(|f| f.sha256.as_str()) == indexed
         } else {
             match guard.check(p) {
                 Err(_) => indexed.is_none(),
                 Ok(checked) => {
-                    let vouched = match (&row, racy_from) {
+                    let vouched = match (row, racy_from) {
                         (Some((sha, Some(size), Some(mtime), Some(stamp_sha))), Some(from)) => {
                             stamp_sha == sha
                                 && crate::sync::stamp_holds(
@@ -1534,8 +1567,8 @@ fn graph_read_file(
         if opts.read_unindexed_files {
             match safe_read_source(root, &norm) {
                 Ok(file) => {
-                    if is_markdown_path(&norm) && file.total_lines() > opts.outline_threshold_lines
-                    {
+                    let total_lines = file.total_lines();
+                    if is_markdown_path(&norm) && total_lines > opts.outline_threshold_lines {
                         let line_refs: Vec<&str> = file.text.lines().collect();
                         let headings = parse_markdown_headings(&line_refs);
                         if !headings.is_empty() {
@@ -1553,14 +1586,13 @@ fn graph_read_file(
                                 "mode": "outline_first",
                                 "indexed": false,
                                 "path": norm,
-                                "total_lines": file.total_lines(),
+                                "total_lines": total_lines,
                                 "file_bytes": file.bytes,
                                 "total_symbols": total_symbols,
                                 "truncated": total_symbols > symbols_returned,
                                 "outline": compact_outline,
                                 "hint": format!(
-                                    "Large markdown file ({} lines) outlined first; call target=\"{norm}:start-end\" for a slice or Read(offset, limit).",
-                                    file.total_lines()
+                                    "Large markdown file ({total_lines} lines) outlined first; call target=\"{norm}:start-end\" for a slice or Read(offset, limit).",
                                 ),
                             });
                             let returned_bytes = serialized_len(&payload);
@@ -1583,7 +1615,7 @@ fn graph_read_file(
                     let sliced = slice_guarded_text(
                         &file.text,
                         1,
-                        file.total_lines().max(1),
+                        total_lines.max(1),
                         slice_lines,
                         opts.max_body_bytes,
                     );
@@ -1592,7 +1624,7 @@ fn graph_read_file(
                         "indexed": false,
                         "path": norm,
                         "lines": [sliced.start_line, sliced.end_line],
-                        "total_lines": file.total_lines(),
+                        "total_lines": total_lines,
                         "file_bytes": file.bytes,
                         "body": sliced.text,
                     });
@@ -1675,20 +1707,20 @@ fn graph_read_file(
     let symbols_returned = compact_outline.len();
     let truncated_symbols = total_symbols > symbols_returned;
 
-    if file.total_lines() > opts.outline_threshold_lines && !compact_outline.is_empty() {
+    let total_lines = file.total_lines();
+    if total_lines > opts.outline_threshold_lines && !compact_outline.is_empty() {
         let payload = json!({
             "mode": "outline_first",
             "indexed": true,
             "path": norm,
-            "total_lines": file.total_lines(),
+            "total_lines": total_lines,
             "file_bytes": file.bytes,
             "stale": indexed_sha != file.sha256,
             "total_symbols": total_symbols,
             "truncated": truncated_symbols,
             "outline": compact_outline,
             "hint": format!(
-                "Large file ({} lines) outlined first; call footnote_code(op=\"read\", target=\"<symbol>\") for body+callers+callees, target=\"{norm}:start-end\" for a slice, or Read(offset, limit).",
-                file.total_lines()
+                "Large file ({total_lines} lines) outlined first; call footnote_code(op=\"read\", target=\"<symbol>\") for body+callers+callees, target=\"{norm}:start-end\" for a slice, or Read(offset, limit).",
             ),
         });
         let returned_bytes = serialized_len(&payload);
@@ -1712,7 +1744,7 @@ fn graph_read_file(
     let sliced = slice_guarded_text(
         &file.text,
         1,
-        file.total_lines().max(1),
+        total_lines.max(1),
         slice_lines,
         opts.max_body_bytes,
     );
@@ -1721,7 +1753,7 @@ fn graph_read_file(
         "indexed": true,
         "path": norm,
         "lines": [sliced.start_line, sliced.end_line],
-        "total_lines": file.total_lines(),
+        "total_lines": total_lines,
         "file_bytes": file.bytes,
         "stale": indexed_sha != file.sha256,
         "body": sliced.text,
@@ -1775,7 +1807,8 @@ fn graph_read_file_slice(
     let Some((file_id, indexed_sha)) = file_row else {
         match safe_read_source(root, &norm) {
             Ok(file) => {
-                let clamped_end = end.min(file.total_lines().max(start));
+                let total_lines = file.total_lines();
+                let clamped_end = end.min(total_lines.max(start));
                 let sliced = slice_guarded_text(
                     &file.text,
                     start,
@@ -1788,7 +1821,7 @@ fn graph_read_file_slice(
                     "indexed": false,
                     "path": norm,
                     "lines": [sliced.start_line, sliced.end_line],
-                    "total_lines": file.total_lines(),
+                    "total_lines": total_lines,
                     "file_bytes": file.bytes,
                     "enclosing_symbols": [],
                     "body": sliced.text,
@@ -1845,7 +1878,8 @@ fn graph_read_file_slice(
 
     let file =
         safe_read_source(root, &norm).map_err(|r| anyhow::anyhow!("{norm}: {}", r.message()))?;
-    let clamped_end = end.min(file.total_lines().max(start));
+    let total_lines = file.total_lines();
+    let clamped_end = end.min(total_lines.max(start));
     let sliced = slice_guarded_text(
         &file.text,
         start,
@@ -1877,7 +1911,7 @@ fn graph_read_file_slice(
         "indexed": true,
         "path": norm,
         "lines": [sliced.start_line, sliced.end_line],
-        "total_lines": file.total_lines(),
+        "total_lines": total_lines,
         "file_bytes": file.bytes,
         "stale": indexed_sha != file.sha256,
         "enclosing_symbols": enclosing,
@@ -1906,8 +1940,26 @@ fn graph_read_file_slice(
     ))
 }
 
+struct CountingWriter(usize);
+
+impl std::io::Write for CountingWriter {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        self.0 += buf.len();
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
 fn serialized_len(value: &Value) -> usize {
-    serde_json::to_vec(value).map_or(0, |b| b.len())
+    let mut counter = CountingWriter(0);
+    if serde_json::to_writer(&mut counter, value).is_ok() {
+        counter.0
+    } else {
+        0
+    }
 }
 
 // ---------------------------------------------------------------------------

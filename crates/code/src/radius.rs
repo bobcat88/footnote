@@ -475,12 +475,15 @@ pub fn symbol_impacts(db: &Path, root: Option<&Path>, name: &str) -> Result<Vec<
             })
         })?
         .collect::<rusqlite::Result<_>>()?;
+    let guard = root.map(crate::read::GuardCtx::new);
     let mut sources: HashMap<String, Option<String>> = HashMap::new();
     let mut out = Vec::with_capacity(defs.len());
     for def in &defs {
-        let source = sources
-            .entry(def.path.clone())
-            .or_insert_with(|| root.and_then(|r| read_source(r, &def.path)));
+        let source = sources.entry(def.path.clone()).or_insert_with(|| {
+            guard
+                .as_ref()
+                .and_then(|g| g.read(&def.path).ok().map(|f| f.text))
+        });
         out.push(summarize(&c, def, source.as_deref())?.0);
     }
     out.sort_by(by_radius);
