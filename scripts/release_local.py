@@ -143,6 +143,18 @@ def clean_stale_artifacts(out_dir: Path) -> list[Path]:
     return removed
 
 
+def _gguf_target_dir(root: Path, env: Mapping[str, str] | None = None) -> Path:
+    """Return a short Cargo target dir on Windows to avoid CMake MAX_PATH failures in gguf-runtime."""
+    source_env = os.environ if env is None else env
+    explicit = source_env.get("CARGO_TARGET_DIR")
+    if explicit:
+        return Path(explicit)
+    default_target = root / "crates" / "gguf-runtime" / "target"
+    if os.name == "nt" and len(str(default_target)) > 24 and root.anchor:
+        return Path(root.anchor) / ".fn-gguf"
+    return default_target
+
+
 def collect_local_plugin_dlls(
     out_dir: Path,
     *,
@@ -165,6 +177,7 @@ def collect_local_plugin_dlls(
 
     gguf_candidates: list[Path] = []
     if default_target:
+        gguf_candidates.append(_gguf_target_dir(ROOT) / "release" / "footnote_gguf.dll")
         gguf_candidates.append(ROOT / "crates" / "gguf-runtime" / "target" / "release" / "footnote_gguf.dll")
     gguf_candidates.extend(
         [
@@ -364,6 +377,7 @@ def build_artifacts(
     gguf_manifest = root / "crates" / "gguf-runtime" / "Cargo.toml"
     if gguf_manifest.is_file():
         has_vulkan = bool(os.environ.get("VULKAN_SDK") or which_fn("glslc"))
+        gguf_target = _gguf_target_dir(root)
         gguf_base_cmd = [
             "cargo",
             "build",
@@ -373,11 +387,12 @@ def build_artifacts(
             str(gguf_manifest),
         ]
         gguf_cmd = list(gguf_base_cmd)
-        gguf_env: dict[str, str] | None = None
+        gguf_env: dict[str, str] = {"CARGO_TARGET_DIR": str(gguf_target)}
         if has_vulkan:
             gguf_cmd.extend(["--features", "vulkan"])
             if os.name == "nt":
-                gguf_env = {"CMAKE_BUILD_PARALLEL_LEVEL": "1"}
+                gguf_cmd.extend(["-j", "1"])
+                gguf_env["CMAKE_BUILD_PARALLEL_LEVEL"] = "1"
         try:
             try:
                 _run(gguf_cmd, cwd=root, env=gguf_env, runner=runner)
@@ -385,13 +400,23 @@ def build_artifacts(
                 if not has_vulkan:
                     raise
                 print(
-                    f"warning: vulkan gguf-runtime build failed ({err}); retrying CPU-only",
+                    f"warning: vulkan gguf-runtime build failed ({err}; CARGO_TARGET_DIR={gguf_target}); "
+                    "retrying CPU-only (set CARGO_TARGET_DIR to a short path if CMake hit MAX_PATH)",
                     file=sys.stderr,
                 )
                 _run(gguf_base_cmd, cwd=root, env=gguf_env, runner=runner)
-            gguf_src = root / "crates" / "gguf-runtime" / "target" / "release" / "footnote_gguf.dll"
-            if not gguf_src.is_file():
-                gguf_src = release_dir / "footnote_gguf.dll"
+            gguf_src = next(
+                (
+                    p
+                    for p in (
+                        gguf_target / "release" / "footnote_gguf.dll",
+                        root / "crates" / "gguf-runtime" / "target" / "release" / "footnote_gguf.dll",
+                        release_dir / "footnote_gguf.dll",
+                    )
+                    if p.is_file()
+                ),
+                gguf_target / "release" / "footnote_gguf.dll",
+            )
             if gguf_src.is_file():
                 gguf_dst = out_dir / "footnote-gguf-runtime-x86_64-pc-windows-msvc.dll"
                 shutil.copy2(gguf_src, gguf_dst)
@@ -399,10 +424,15 @@ def build_artifacts(
                 gguf_direct = _copy_if_exists(gguf_src, out_dir)
                 if gguf_direct:
                     built.append(gguf_direct)
-            build_roots = [
-                root / "crates" / "gguf-runtime" / "target" / "release" / "build",
-                release_dir / "build",
-            ]
+            build_roots = list(
+                dict.fromkeys(
+                    [
+                        gguf_target / "release" / "build",
+                        root / "crates" / "gguf-runtime" / "target" / "release" / "build",
+                        release_dir / "build",
+                    ]
+                )
+            )
             backends_dir: Path | None = None
             for build_root in build_roots:
                 if not build_root.is_dir():

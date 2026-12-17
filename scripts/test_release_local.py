@@ -350,6 +350,113 @@ class TestReleaseLocal(unittest.TestCase):
             ):
                 self.assertTrue(any(p.startswith(prefix) for p in plugin_args), f"missing {prefix} in {plugin_args}")
 
+    def test_gguf_target_dir_uses_short_windows_path_and_respects_override(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            long_root = Path(tmp) / "deep" / "workspace" / "footnote"
+            with mock.patch.object(release_local.os, "name", "nt"):
+                self.assertEqual(
+                    release_local._gguf_target_dir(long_root, env={}),
+                    Path(long_root.anchor) / ".fn-gguf",
+                )
+                self.assertEqual(
+                    release_local._gguf_target_dir(long_root, env={"CARGO_TARGET_DIR": ""}),
+                    Path(long_root.anchor) / ".fn-gguf",
+                )
+                custom = str(Path(tmp) / "custom-gguf")
+                self.assertEqual(
+                    release_local._gguf_target_dir(long_root, env={"CARGO_TARGET_DIR": custom}),
+                    Path(custom),
+                )
+            with mock.patch.object(release_local.os, "name", "posix"):
+                self.assertEqual(
+                    release_local._gguf_target_dir(long_root, env={}),
+                    long_root / "crates" / "gguf-runtime" / "target",
+                )
+
+    def test_build_artifacts_passes_short_gguf_target_dir_and_discovers_vulkan_dll(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp) / "repo"
+            out_dir = Path(tmp) / "out"
+            short_target = Path(tmp) / "fn-gguf"
+            (root / "crates" / "gguf-runtime").mkdir(parents=True)
+            (root / "crates" / "gguf-runtime" / "Cargo.toml").write_text("[package]\nname='gguf-runtime'\n", encoding="utf-8")
+
+            recorded: list[tuple[list[str], dict[str, str] | None]] = []
+
+            def fake_runner(cmd, **kwargs):
+                recorded.append((list(cmd), kwargs.get("env")))
+                if "crates" in " ".join(cmd) and "gguf-runtime" in " ".join(cmd):
+                    (short_target / "release").mkdir(parents=True, exist_ok=True)
+                    (short_target / "release" / "footnote_gguf.dll").write_bytes(b"gguf-vk")
+                    vk_dir = short_target / "release" / "build" / "llama-cpp-sys-2" / "out" / "bin"
+                    vk_dir.mkdir(parents=True, exist_ok=True)
+                    (vk_dir / "ggml-vulkan.dll").write_bytes(b"vulkan-dll")
+                elif cmd[:3] == ["cargo", "build", "--locked"]:
+                    exe = root / "target" / "release" / "footnote.exe"
+                    exe.parent.mkdir(parents=True, exist_ok=True)
+                    exe.write_bytes(b"exe")
+                return subprocess.CompletedProcess(args=cmd, returncode=0, stdout="", stderr="")
+
+            with mock.patch.dict("os.environ", {"VULKAN_SDK": "C:\\VulkanSDK\\1.3"}, clear=False):
+                with mock.patch.object(release_local.os, "name", "nt"):
+                    with mock.patch.object(release_local, "_gguf_target_dir", return_value=short_target):
+                        with mock.patch.object(release_local, "find_inno_setup", return_value=None):
+                            built = release_local.build_artifacts(
+                                root,
+                                "0.28.7",
+                                out_dir,
+                                dry_run=False,
+                                runner=fake_runner,
+                                which_fn=lambda _: None,
+                            )
+
+            gguf_calls = [c for c in recorded if "gguf-runtime" in " ".join(c[0])]
+            self.assertEqual(len(gguf_calls), 1)
+            gguf_cmd, gguf_env = gguf_calls[0]
+            self.assertIn("--features", gguf_cmd)
+            self.assertIn("vulkan", gguf_cmd)
+            self.assertIn("-j", gguf_cmd)
+            self.assertEqual(gguf_cmd[gguf_cmd.index("-j") + 1], "1")
+            self.assertIsNotNone(gguf_env)
+            self.assertEqual(gguf_env["CARGO_TARGET_DIR"], str(short_target))
+            self.assertEqual(gguf_env["CMAKE_BUILD_PARALLEL_LEVEL"], "1")
+
+            built_names = {p.name for p in built}
+            self.assertIn("ggml-vulkan.dll", built_names)
+            self.assertIn("footnote_gguf.dll", built_names)
+            self.assertIn("footnote-gguf-runtime-x86_64-pc-windows-msvc.dll", built_names)
+
+            engine_calls = [c for c in recorded if c[0][:3] == ["cargo", "build", "--locked"]]
+            self.assertEqual(len(engine_calls), 1)
+            self.assertIn("--features", engine_calls[0][0])
+            self.assertIn("gpu-module", engine_calls[0][0])
+
+    def test_collect_local_plugin_dlls_prefers_gguf_target_dir(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp) / "repo"
+            lad = Path(tmp) / "localappdata"
+            out_dir = Path(tmp) / "out"
+            short_target = Path(tmp) / "fn-gguf"
+
+            (short_target / "release").mkdir(parents=True)
+            (short_target / "release" / "footnote_gguf.dll").write_bytes(b"short-gguf")
+            default_gguf = root / "crates" / "gguf-runtime" / "target" / "release" / "footnote_gguf.dll"
+            default_gguf.parent.mkdir(parents=True)
+            default_gguf.write_bytes(b"default-gguf")
+
+            with mock.patch.object(release_local, "ROOT", root):
+                with mock.patch.object(release_local, "_gguf_target_dir", return_value=short_target):
+                    copied = release_local.collect_local_plugin_dlls(
+                        out_dir, local_app_data=lad, dry_run=False
+                    )
+
+            names = [p.name for p in copied]
+            self.assertIn("footnote-gguf-runtime-x86_64-pc-windows-msvc.dll", names)
+            self.assertEqual(
+                (out_dir / "footnote-gguf-runtime-x86_64-pc-windows-msvc.dll").read_bytes(),
+                b"short-gguf",
+            )
+
 
 if __name__ == "__main__":
     unittest.main()
