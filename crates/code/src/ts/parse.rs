@@ -693,7 +693,14 @@ pub(super) fn extract(
             def.arity = java_arity(node, *l);
             def.is_test = *l == Lang::Rust && kind == "function" && rust_is_test_def(node, src);
             def.ctor = cap == "definition.constructor";
-            def.class = cap == "definition.class";
+            def.class = if *l == Lang::Rust {
+                node.kind() == "struct_item"
+                    && node
+                        .child_by_field_name("body")
+                        .is_some_and(|b| b.kind() == "ordered_field_declaration_list")
+            } else {
+                cap == "definition.class"
+            };
             def.qualified_owner = qualified_owner;
             out.defs.push(def);
         } else if cap == "reference.class" {
@@ -743,7 +750,7 @@ pub(super) fn extract(
                 None
             };
             let qualifier_is_empty = qualifier.is_empty();
-            let mut call = Call::new(text.into(), qualifier, range(&n));
+            let mut call = Call::new(text.into(), qualifier.clone(), range(&n));
             call.member = member;
             call.recv = recv;
             call.args = (*l == Lang::Java)
@@ -754,13 +761,25 @@ pub(super) fn extract(
                 .flatten();
             if *l == Lang::Java && !member && qualifier_is_empty {
                 call.within = enclosing_classes(node, src);
+            } else if *l == Lang::Rust {
+                if ["self", "Self"].contains(&qualifier.as_str())
+                    && let Some(o) = impl_owner(&node, src)
+                {
+                    call.within = vec![o];
+                }
+                if !member
+                    && let Some(path_node) = f.and_then(|x| x.child_by_field_name("path"))
+                    && let Ok(p) = path_node.utf8_text(src)
+                    && p.contains("::")
+                {
+                    call.module_alias = Some(p.to_string());
+                }
             }
-            call.module_alias = (*l == Lang::Python && member)
-                .then(|| {
-                    f.and_then(|f| f.child_by_field_name("object"))
-                        .and_then(|o| py_module_name(o, src))
-                })
-                .flatten();
+            if *l == Lang::Python && member {
+                call.module_alias = f
+                    .and_then(|f| f.child_by_field_name("object"))
+                    .and_then(|o| py_module_name(o, src));
+            }
             out.calls.push(call);
         } else if *l == Lang::Rust {
             // A macro's arguments are an unparsed token tree: `f(..)` and `a::f(..)` inside them are calls (#197).
@@ -782,6 +801,7 @@ pub(super) fn extract(
     if *l == Lang::Rust {
         out.rust_links
             .extend(rust_trait_links(tree.root_node(), src));
+        rust_extra_extract(tree.root_node(), src, &mut out);
     }
     if *l == Lang::C {
         c::extract(tree.root_node(), src, &mut out);
@@ -863,12 +883,18 @@ pub(super) fn extract(
                         out.namespaces.insert(bound.clone());
                     }
                     // One name imported from two modules (in different scopes of a file) has no single identity.
-                    // An alias (`use a::Other as Builder`) hides the real name, so `Builder` is not a lookup key.
-                    if *l == Lang::Rust
-                        && (out.imports.get(&bound).is_some_and(|m| *m != module)
-                            || text.contains(&format!(" as {bound}")))
-                    {
-                        out.conflicting.insert(bound.clone());
+                    // An alias (`use a::Other as Builder`) records the original name in `rust_links` for Rust.
+                    if *l == Lang::Rust {
+                        if let Some(orig) = rust_use_orig_name(text, &bound) {
+                            let key = format!("\0alias\0{bound}");
+                            let val = format!("{module}::{orig}");
+                            if out.rust_links.iter().any(|(k, v)| k == &key && v != &val) {
+                                out.conflicting.insert(bound.clone());
+                            }
+                            out.rust_links.push((key, val));
+                        } else if out.imports.get(&bound).is_some_and(|m| *m != module) {
+                            out.conflicting.insert(bound.clone());
+                        }
                     }
                     out.imports.insert(bound, module);
                 }
@@ -1203,6 +1229,294 @@ pub(super) fn rust_trait_links(root: Node, src: &[u8]) -> Vec<(String, String)> 
         stack.extend(n.named_children(&mut c));
     }
     out
+}
+
+/// Given a `use` text and an alias `bound`, return the original item name if `...Orig as bound` appears.
+fn rust_use_orig_name<'a>(text: &'a str, bound: &str) -> Option<&'a str> {
+    let needle = format!(" as {bound}");
+    let idx = text.find(&needle)?;
+    let before = text[..idx].trim_end();
+    let orig = before
+        .rsplit(|c: char| !c.is_alphanumeric() && c != '_')
+        .next()
+        .filter(|s| !s.is_empty())?;
+    (orig != bound).then_some(orig)
+}
+
+/// Extract Rust-specific facts not covered by the generic `tags.scm` query:
+/// - `function_signature_item` inside `trait_item` (so trait methods without default bodies are callable symbols)
+/// - `tuple_struct_pattern` (`Enum::Variant(x)` and `Variant(x)`)
+/// - `macro_invocation` with `scoped_identifier` (`anyhow::bail!(...)`) and typed `recv.method()` inside macros
+/// - `extern crate ... as ...` and inline `mod name { ... }` items in `rust_links`.
+pub(super) fn rust_extra_extract(root: Node, src: &[u8], out: &mut FileFacts) {
+    let mut stack = vec![root];
+    while let Some(n) = stack.pop() {
+        match n.kind() {
+            "macro_definition" => continue,
+            "trait_item" => {
+                let body = n.child_by_field_name("body").or_else(|| {
+                    let mut c = n.walk();
+                    n.named_children(&mut c)
+                        .find(|k| k.kind() == "declaration_list")
+                });
+                if let (Some(trait_name), Some(body)) = (owner_name(&n, src), body) {
+                    let mut c = body.walk();
+                    for item in body.named_children(&mut c) {
+                        if item.kind() != "function_signature_item" {
+                            continue;
+                        }
+                        let Some(name_node) = item.child_by_field_name("name") else {
+                            continue;
+                        };
+                        let Ok(name_text) = name_node.utf8_text(src) else {
+                            continue;
+                        };
+                        let sig = item
+                            .utf8_text(src)
+                            .unwrap_or("")
+                            .lines()
+                            .next()
+                            .unwrap_or("")
+                            .trim();
+                        let ret = item
+                            .child_by_field_name("return_type")
+                            .and_then(|r| r.utf8_text(src).ok())
+                            .map(|r| r.trim_start_matches("->").trim())
+                            .map(|r| swap_self(r, &trait_name));
+                        let mut def = Def::new(
+                            name_text.into(),
+                            "function",
+                            range(&name_node),
+                            range(&item),
+                            truncate_sig(sig),
+                        );
+                        def.owner = Some(trait_name.clone());
+                        def.ret = ret;
+                        out.defs.push(def);
+                    }
+                }
+            }
+            "tuple_struct_pattern" => {
+                if let Some(ty_node) = n.child_by_field_name("type").or_else(|| n.named_child(0)) {
+                    match ty_node.kind() {
+                        "scoped_identifier" | "scoped_type_identifier" => {
+                            if let (Some(path_node), Some(name_node)) = (
+                                ty_node.child_by_field_name("path"),
+                                ty_node.child_by_field_name("name"),
+                            ) && let (Ok(path_txt), Ok(name_txt)) =
+                                (path_node.utf8_text(src), name_node.utf8_text(src))
+                            {
+                                let qual = path_txt
+                                    .rsplit("::")
+                                    .next()
+                                    .unwrap_or(path_txt)
+                                    .trim()
+                                    .to_string();
+                                let mut call = Call::new(name_txt.into(), qual, range(&name_node));
+                                call.within = vec!["__pattern__".into()];
+                                if path_txt.contains("::") {
+                                    call.module_alias = Some(path_txt.to_string());
+                                }
+                                out.calls.push(call);
+                            }
+                        }
+                        "identifier" | "type_identifier" => {
+                            if let Ok(name_txt) = ty_node.utf8_text(src) {
+                                let mut call =
+                                    Call::new(name_txt.into(), String::new(), range(&ty_node));
+                                call.within = vec!["__pattern__".into()];
+                                out.calls.push(call);
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            "macro_invocation" => {
+                if n.child_by_field_name("macro")
+                    .is_some_and(|m| m.kind() == "scoped_identifier")
+                {
+                    for (name, qualifier) in macro_calls(n, src) {
+                        let mut call = Call::new(
+                            name.utf8_text(src).unwrap_or_default().into(),
+                            qualifier,
+                            range(&name),
+                        );
+                        call.in_macro = true;
+                        out.calls.push(call);
+                    }
+                }
+                rust_macro_member_calls(n, src, out);
+            }
+            "extern_crate_declaration" => {
+                let mut c = n.walk();
+                let idents: Vec<&str> = n
+                    .named_children(&mut c)
+                    .filter(|k| k.kind() == "identifier")
+                    .filter_map(|k| k.utf8_text(src).ok())
+                    .collect();
+                if let Some(&target) = idents.first() {
+                    let alias = idents.get(1).copied().unwrap_or(target);
+                    out.rust_links
+                        .push((format!("\0extern\0{alias}"), target.to_string()));
+                }
+            }
+            "mod_item" => {
+                if let (Some(mod_node), Some(body)) =
+                    (n.child_by_field_name("name"), n.child_by_field_name("body"))
+                    && let Ok(mod_name) = mod_node.utf8_text(src)
+                {
+                    let mut c = body.walk();
+                    for item in body.named_children(&mut c) {
+                        if matches!(
+                            item.kind(),
+                            "function_item"
+                                | "struct_item"
+                                | "enum_item"
+                                | "trait_item"
+                                | "type_item"
+                        ) && let Some(iname) = item
+                            .child_by_field_name("name")
+                            .and_then(|x| x.utf8_text(src).ok())
+                        {
+                            out.rust_links
+                                .push((format!("\0mod\0{mod_name}"), iname.to_string()));
+                        }
+                    }
+                }
+            }
+            "enum_item" => {
+                if let (Some(ename), Some(body)) = (
+                    n.child_by_field_name("name")
+                        .and_then(|x| x.utf8_text(src).ok()),
+                    n.child_by_field_name("body"),
+                ) {
+                    let mut c = body.walk();
+                    for var in body.named_children(&mut c) {
+                        if var.kind() == "enum_variant"
+                            && let (Some(vname), Some(fields)) = (
+                                var.child_by_field_name("name")
+                                    .and_then(|x| x.utf8_text(src).ok()),
+                                var.child_by_field_name("body")
+                                    .filter(|b| b.kind() == "ordered_field_declaration_list"),
+                            )
+                        {
+                            let mut fc = fields.walk();
+                            let tys: Vec<&str> = fields
+                                .named_children(&mut fc)
+                                .filter_map(|k| k.utf8_text(src).ok())
+                                .collect();
+                            if let [fty] = tys[..] {
+                                out.rust_links.push((
+                                    format!("\0vty\0{ename}::{vname}"),
+                                    fty.trim().to_string(),
+                                ));
+                            }
+                        }
+                    }
+                }
+            }
+            _ => {}
+        }
+        let mut c = n.walk();
+        stack.extend(n.named_children(&mut c));
+    }
+}
+
+/// Extract typed `recv.method(...)` and chained `recv.a(...).b(...)` calls inside a Rust macro invocation's token trees.
+fn rust_macro_member_calls(mac: Node, src: &[u8], out: &mut FileFacts) {
+    let mut c = mac.walk();
+    let mut stack: Vec<Node> = mac
+        .children(&mut c)
+        .filter(|k| k.kind() == "token_tree")
+        .collect();
+    while let Some(tree) = stack.pop() {
+        let mut c = tree.walk();
+        let kids: Vec<Node> = tree.children(&mut c).collect();
+        for (i, k) in kids.iter().enumerate() {
+            if k.kind() == "token_tree" {
+                stack.push(*k);
+                continue;
+            }
+            let next_is_args = kids.get(i + 1).is_some_and(|n| {
+                n.kind() == "token_tree" && n.utf8_text(src).is_ok_and(|t| t.starts_with('('))
+            });
+            if k.kind() != "identifier" || !next_is_args || i < 2 {
+                continue;
+            }
+            if kids[i - 1].utf8_text(src).ok() != Some(".") {
+                continue;
+            }
+            let Some((recv_node, chain_steps)) = rust_macro_chain_root(&kids, i - 2, src) else {
+                continue;
+            };
+            let Ok(recv_text) = recv_node.utf8_text(src) else {
+                continue;
+            };
+            let base = if recv_text == "self" {
+                Some((Base::Type("Self".into()), vec![]))
+            } else if recv_node.kind() == "identifier" {
+                declared(recv_node, src, 0)
+            } else {
+                None
+            };
+            let Some((b, mut s)) = base.and_then(|(b, s)| {
+                let o = impl_owner(&mac, src);
+                Some((swap_self_base(b, o.as_deref())?, s))
+            }) else {
+                continue;
+            };
+            s.extend(chain_steps);
+            let Ok(mname) = k.utf8_text(src) else {
+                continue;
+            };
+            let qual = if s.is_empty() {
+                recv_text.into()
+            } else {
+                String::new()
+            };
+            let mut call = Call::new(mname.into(), qual, range(k));
+            call.member = true;
+            call.in_macro = true;
+            call.recv = Some((b, s));
+            out.calls.push(call);
+        }
+    }
+}
+
+/// Walk backwards across `.method(...)` / `.field` steps in a macro `token_tree` to find the root identifier and steps.
+fn rust_macro_chain_root<'a>(
+    kids: &[Node<'a>],
+    mut idx: usize,
+    src: &[u8],
+) -> Option<(Node<'a>, Vec<Step>)> {
+    let mut rev_steps = Vec::new();
+    loop {
+        let cur = kids.get(idx)?;
+        if cur.kind() == "token_tree" && cur.utf8_text(src).is_ok_and(|t| t.starts_with('(')) {
+            if idx < 2 || kids[idx - 1].kind() != "identifier" {
+                return None;
+            }
+            let mname = kids[idx - 1].utf8_text(src).ok()?.to_string();
+            if kids[idx - 2].utf8_text(src).ok() != Some(".") {
+                return None;
+            }
+            rev_steps.push(Step::Call(mname));
+            idx = idx.checked_sub(3)?;
+        } else if (cur.kind() == "identifier" || cur.kind() == "self")
+            && idx >= 2
+            && kids[idx - 1].utf8_text(src).ok() == Some(".")
+        {
+            let fname = cur.utf8_text(src).ok()?.to_string();
+            rev_steps.push(Step::Field(fname));
+            idx = idx.checked_sub(2)?;
+        } else if cur.kind() == "identifier" || cur.kind() == "self" {
+            rev_steps.reverse();
+            return Some((*cur, rev_steps));
+        } else {
+            return None;
+        }
+    }
 }
 
 /// The `macro_rules!` definitions of a Rust file as (name, `Some(is_test)` when the macro turns its closure into a function):
@@ -1659,10 +1973,20 @@ pub(super) fn resolve_type(
         t = match s {
             Step::Try => unwrap_ty(&t)?,
             Step::Call(m) if m == "unwrap" || m == "expect" => unwrap_ty(&t)?,
+            Step::Call(m) if m == "__iter__" => iter_elem_ty(&t)?,
             Step::Call(m) => {
-                let d = &env.defs[(env.method)(&t, m, context, None)?];
-                context = d.file;
-                d.ret.clone()?
+                if let Some(d_id) = (env.method)(&t, m, context, None) {
+                    let d = &env.defs[d_id];
+                    context = d.file;
+                    d.ret.clone()?
+                } else if matches!(
+                    m.as_str(),
+                    "as_ref" | "as_deref" | "as_mut" | "clone" | "to_owned"
+                ) {
+                    t.clone()
+                } else {
+                    return None;
+                }
             }
             Step::Field(f) => {
                 let seed = (env.class_home)(&t, context)?;
@@ -1755,10 +2079,34 @@ pub(super) fn unwrap_ty(t: &str) -> Option<String> {
         .flatten()
 }
 
+/// Element type of an iterated Rust container (`Vec<T>`, `&[T]`, `Option<T>`, `Result<T, E>`, `SmallVec<[T; N]>`, `HashSet<T>`, `BTreeSet<T>`).
+pub(super) fn iter_elem_ty(t: &str) -> Option<String> {
+    let mut s = t.trim().trim_start_matches('&').trim_start();
+    if s.starts_with('\'') {
+        s = s.split_once(' ').map_or("", |x| x.1).trim_start();
+    }
+    s = s.trim_start_matches("mut ").trim_start();
+    if let Some(inner) = s.strip_prefix('[').and_then(|x| x.strip_suffix(']')) {
+        return Some(inner.split(';').next()?.trim().to_string());
+    }
+    let name = s.split('<').next()?.rsplit("::").next()?.trim();
+    if matches!(
+        name,
+        "Vec" | "Option" | "Result" | "HashSet" | "BTreeSet" | "VecDeque" | "Box" | "SmallVec"
+    ) {
+        let arg = generic_arg(s)?;
+        if let Some(inner) = arg.strip_prefix('[').and_then(|x| x.strip_suffix(']')) {
+            return Some(inner.split(';').next()?.trim().to_string());
+        }
+        return Some(arg.to_string());
+    }
+    None
+}
+
 /// Trace a Rust expression to where its type is written: `self`, a typed `let` or parameter, `Type { .. }`, `Type::f()`,
 /// followed by fields, method calls and `?`. Anything else (a closure argument, a pattern, a macro) gives up.
 pub(super) fn receiver(e: Node, src: &[u8], depth: u8) -> Option<(Base, Vec<Step>)> {
-    if depth > 12 {
+    if depth > 48 {
         return None;
     }
     let text = |n: Node| n.utf8_text(src).ok().map(str::to_string);
@@ -1788,6 +2136,7 @@ pub(super) fn receiver(e: Node, src: &[u8], depth: u8) -> Option<(Base, Vec<Step
                     ),
                     vec![],
                 )),
+                "identifier" => Some((Base::Call(text(f)?), vec![])),
                 _ => None,
             }
         }
@@ -1817,7 +2166,7 @@ pub(super) fn declared(e: Node, src: &[u8], depth: u8) -> Option<(Base, Vec<Step
                     .collect();
                 for l in lets.iter().rev() {
                     let pat = l.child_by_field_name("pattern")?.utf8_text(src).ok()?;
-                    if pat.trim_start_matches("mut ").trim() == name {
+                    if strip_pat_binding(pat) == name {
                         if let Some(t) = l.child_by_field_name("type") {
                             return Some((Base::Type(t.utf8_text(src).ok()?.into()), vec![]));
                         }
@@ -1837,18 +2186,11 @@ pub(super) fn declared(e: Node, src: &[u8], depth: u8) -> Option<(Base, Vec<Step
                     .find(|k| {
                         k.child_by_field_name("pattern")
                             .and_then(|x| x.utf8_text(src).ok())
-                            .is_some_and(|x| x.trim_start_matches("mut ").trim() == name)
+                            .is_some_and(|x| strip_pat_binding(x) == name)
                     })?;
-                return Some((
-                    Base::Type(
-                        found
-                            .child_by_field_name("type")?
-                            .utf8_text(src)
-                            .ok()?
-                            .into(),
-                    ),
-                    vec![],
-                ));
+                let raw_ty = found.child_by_field_name("type")?.utf8_text(src).ok()?;
+                let ty = rust_generic_bound(p, raw_ty, src).unwrap_or_else(|| raw_ty.into());
+                return Some((Base::Type(ty), vec![]));
             }
             "closure_expression" | "for_expression" | "if_expression" | "while_expression"
             | "match_arm" => {
@@ -1858,8 +2200,69 @@ pub(super) fn declared(e: Node, src: &[u8], depth: u8) -> Option<(Base, Vec<Step
                 {
                     return Some((Base::Type(ty), vec![]));
                 }
-                let head = String::from_utf8_lossy(&src[p.start_byte()..child.start_byte()]);
-                if has_word(&head, name) {
+                if p.kind() == "for_expression"
+                    && p.child_by_field_name("pattern")
+                        .and_then(|x| x.utf8_text(src).ok())
+                        .is_some_and(|x| strip_pat_binding(x) == name)
+                    && let Some(val) = p.child_by_field_name("value")
+                {
+                    let (b, mut s) = receiver(val, src, depth + 1)?;
+                    s.push(Step::Call("__iter__".into()));
+                    return Some((b, s));
+                }
+                if matches!(p.kind(), "if_expression" | "while_expression")
+                    && let Some(cond) = p.child_by_field_name("condition")
+                    && cond.kind() == "let_condition"
+                    && let (Some(pat), Some(val)) = (
+                        cond.child_by_field_name("pattern"),
+                        cond.child_by_field_name("value"),
+                    )
+                {
+                    if rust_pattern_binds_unwrap(pat, name, src) {
+                        let (b, mut s) = receiver(val, src, depth + 1)?;
+                        s.push(Step::Try);
+                        return Some((b, s));
+                    }
+                    if let Some(vkey) = rust_pattern_binds_tuple_var(pat, name, src) {
+                        return Some((Base::Static("__vty__".into(), vkey), vec![]));
+                    }
+                }
+                if p.kind() == "match_arm"
+                    && let Some(pat) = p.child_by_field_name("pattern")
+                {
+                    if rust_pattern_binds_unwrap(pat, name, src)
+                        && let Some(val) = p
+                            .parent()
+                            .and_then(|m| m.parent())
+                            .filter(|m| m.kind() == "match_expression")
+                            .and_then(|m| m.child_by_field_name("value"))
+                    {
+                        let (b, mut s) = receiver(val, src, depth + 1)?;
+                        s.push(Step::Try);
+                        return Some((b, s));
+                    }
+                    if let Some(vkey) = rust_pattern_binds_tuple_var(pat, name, src) {
+                        return Some((Base::Static("__vty__".into(), vkey), vec![]));
+                    }
+                }
+                let is_bound = match p.kind() {
+                    "closure_expression" => p
+                        .child_by_field_name("parameters")
+                        .and_then(|x| x.utf8_text(src).ok())
+                        .is_some_and(|t| has_word(t, name)),
+                    "for_expression" | "match_arm" => p
+                        .child_by_field_name("pattern")
+                        .and_then(|x| x.utf8_text(src).ok())
+                        .is_some_and(|t| has_word(t, name)),
+                    "if_expression" | "while_expression" => p
+                        .child_by_field_name("condition")
+                        .filter(|c| c.kind() == "let_condition")
+                        .and_then(|c| c.child_by_field_name("pattern"))
+                        .and_then(|x| x.utf8_text(src).ok())
+                        .is_some_and(|t| has_word(t, name)),
+                    _ => false,
+                };
+                if is_bound {
                     return None;
                 }
             }
@@ -1889,6 +2292,125 @@ pub(super) fn closure_param_type(closure: Node, name: &str, src: &[u8]) -> Optio
             .ok()?
             .into(),
     )
+}
+
+fn strip_pat_binding(pat: &str) -> &str {
+    let mut s = pat.trim();
+    loop {
+        if let Some(rest) = s.strip_prefix("ref ").or_else(|| s.strip_prefix("mut ")) {
+            s = rest.trim_start();
+        } else {
+            return s;
+        }
+    }
+}
+
+/// Whether `pat` is `Some(name)` or `Ok(name)` (with optional `ref`/`mut` and `Option::`/`Result::` prefix).
+fn rust_pattern_binds_unwrap(pat: Node, name: &str, src: &[u8]) -> bool {
+    let mut stack = vec![pat];
+    while let Some(n) = stack.pop() {
+        if n.kind() == "tuple_struct_pattern"
+            && let Some(ty) = n.child_by_field_name("type").or_else(|| n.named_child(0))
+            && let Ok(ty_txt) = ty.utf8_text(src)
+            && matches!(ty_txt.rsplit("::").next(), Some("Some" | "Ok"))
+        {
+            let mut c = n.walk();
+            for kid in n.named_children(&mut c).skip(1) {
+                if kid
+                    .utf8_text(src)
+                    .ok()
+                    .is_some_and(|t| strip_pat_binding(t) == name)
+                {
+                    return true;
+                }
+            }
+        }
+        let mut c = n.walk();
+        stack.extend(n.named_children(&mut c));
+    }
+    false
+}
+
+/// If `pat` is `Enum::Variant(name)` (not `Some`/`Ok`), return `"Enum::Variant"`.
+fn rust_pattern_binds_tuple_var(pat: Node, name: &str, src: &[u8]) -> Option<String> {
+    let mut stack = vec![pat];
+    while let Some(n) = stack.pop() {
+        if n.kind() == "tuple_struct_pattern"
+            && let Some(ty) = n.child_by_field_name("type").or_else(|| n.named_child(0))
+            && let Ok(ty_txt) = ty.utf8_text(src)
+            && let Some((enum_part, var_part)) = ty_txt.rsplit_once("::")
+            && !matches!(var_part, "Some" | "Ok" | "Err")
+        {
+            let mut c = n.walk();
+            for kid in n.named_children(&mut c).skip(1) {
+                if kid
+                    .utf8_text(src)
+                    .ok()
+                    .is_some_and(|t| strip_pat_binding(t) == name)
+                {
+                    let enum_name = enum_part.rsplit("::").next().unwrap_or(enum_part).trim();
+                    return Some(format!("{enum_name}::{var_part}"));
+                }
+            }
+        }
+        let mut c = n.walk();
+        stack.extend(n.named_children(&mut c));
+    }
+    None
+}
+
+/// Resolve a generic type parameter `T` (or `&T` / `&mut T`) to its trait bound on `func` or enclosing `impl_item`.
+fn rust_generic_bound(func: Node, raw_ty: &str, src: &[u8]) -> Option<String> {
+    let param_name = head(raw_ty);
+    if param_name.is_empty() {
+        return None;
+    }
+    let mut scopes = vec![func];
+    if let Some(imp) = func
+        .parent()
+        .and_then(|p| p.parent())
+        .filter(|p| p.kind() == "impl_item")
+    {
+        scopes.push(imp);
+    }
+    for scope in scopes {
+        if let Some(tp) = scope.child_by_field_name("type_parameters") {
+            let mut c = tp.walk();
+            for child in tp.named_children(&mut c) {
+                if child.kind() == "constrained_type_parameter"
+                    && child
+                        .child_by_field_name("left")
+                        .and_then(|x| x.utf8_text(src).ok())
+                        == Some(param_name.as_str())
+                    && let Some(bounds) = child.child_by_field_name("bounds")
+                    && let Some(first_bound) = bounds.named_child(0)
+                    && let Ok(b) = first_bound.utf8_text(src)
+                {
+                    return Some(b.trim().to_string());
+                }
+            }
+        }
+        let mut c = scope.walk();
+        for child in scope.named_children(&mut c) {
+            if child.kind() == "where_clause" {
+                let mut wc = child.walk();
+                for pred in child.named_children(&mut wc) {
+                    if pred.kind() == "where_predicate"
+                        && pred
+                            .child_by_field_name("left")
+                            .and_then(|x| x.utf8_text(src).ok())
+                            == Some(param_name.as_str())
+                        && let Some(bounds) = pred.child_by_field_name("bounds")
+                        && let Some(first_bound) = bounds.named_child(0)
+                        && let Ok(b) = first_bound.utf8_text(src)
+                    {
+                        return Some(b.trim().to_string());
+                    }
+                }
+            }
+        }
+    }
+    None
 }
 
 /// A TypeScript or Python type's own class: `Store | null`, `Optional[Store]`, `"Store"` -> `Store`. Arrays, unions of

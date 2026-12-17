@@ -77,8 +77,16 @@ impl<'c> Scope<'c> {
             .by_name
             .get(c.name.as_str())
             .map_or(&[][..], Vec::as_slice);
+        let is_rust = t.files[c.file].1 == Lang::Rust;
         let cands: Cow<'c, [usize]> = if c.is_new {
             Cow::Owned(raw.iter().copied().filter(|&d| t.defs[d].class).collect())
+        } else if is_rust {
+            Cow::Owned(
+                raw.iter()
+                    .copied()
+                    .filter(|&d| (!matches!(t.defs[d].kind, "type" | "module")) || t.defs[d].class)
+                    .collect(),
+            )
         } else {
             Cow::Borrowed(raw)
         };
@@ -307,8 +315,40 @@ impl<'a> Linker<'a> {
             Lang::Hlasm => return Target::found(hlasm::target(c, &self.hlasm_ix, &self.cobol_ix)),
             _ => {}
         }
+        if s.rust && c.within.first().is_some_and(|w| w == "__pattern__") {
+            if c.qualifier.is_empty() {
+                return Target::found(
+                    self.res
+                        .rust
+                        .bare_variant(&c.name, c.file)
+                        .map(|d| (d, "same_file")),
+                );
+            }
+            let q = c.module_alias.as_deref().unwrap_or(&c.qualifier);
+            return Target::found(
+                self.res
+                    .rust
+                    .path_method(q, &c.name, c.file, c.args, c.module_alias.is_none())
+                    .or_else(|| {
+                        self.res
+                            .rust
+                            .path_method(&c.qualifier, &c.name, c.file, c.args, true)
+                    })
+                    .map(|d| (d, "type_path")),
+            );
+        }
         if let Some((d, rule)) = self.typed(s) {
             return Target::Def(d, rule);
+        }
+        if s.rust
+            && c.qualifier == "Self"
+            && let Some(owner) = c.within.first()
+            && let Some(d) = self
+                .res
+                .rust
+                .path_method(owner, &c.name, c.file, c.args, true)
+        {
+            return Target::Def(d, "type_path");
         }
         // `Builder::new()` on a Rust type that the file imports (#406). A name defined here or once in the project is
         // `type_path` below; an import would otherwise reach any `new` of its crate.
@@ -318,7 +358,7 @@ impl<'a> Linker<'a> {
             && let Some(d) = self
                 .res
                 .rust
-                .path_method(&c.qualifier, &c.name, c.file, c.args)
+                .path_method(&c.qualifier, &c.name, c.file, c.args, false)
         {
             return Target::Def(d, "type_path");
         }
@@ -326,7 +366,11 @@ impl<'a> Linker<'a> {
             // A name imported at the top of the file wins over a same-file definition of it (hono's
             // `Deno.upgradeWebSocket = ...` in a test). Only the top: `use super::f` inside `mod tests` must not hide `f`.
             && ((s.bare && !t.top_imports[c.file].contains(&c.name))
-                || ["self", "this", "Self"].contains(&c.qualifier.as_str()))
+                || (["self", "this", "Self"].contains(&c.qualifier.as_str())
+                    && (!s.rust
+                        || c.within
+                            .first()
+                            .is_some_and(|o| t.defs[s.same[0]].owner.as_deref() == Some(o.as_str())))))
         {
             return Target::Def(s.same[0], "same_file");
         }
@@ -469,9 +513,18 @@ impl<'a> Linker<'a> {
         let by_type = if s.rust {
             // Rust: only a method of that very type. The file rule linked `ByteBuf::default()` (derived) to a neighbour's
             // `impl Default for Phase` (brotli, 18 Nov 2026).
-            self.res
-                .rust
-                .path_method(&c.qualifier, &c.name, c.file, c.args)
+            c.module_alias
+                .as_deref()
+                .and_then(|q| self.res.rust.path_method(q, &c.name, c.file, c.args, false))
+                .or_else(|| {
+                    self.res.rust.path_method(
+                        &c.qualifier,
+                        &c.name,
+                        c.file,
+                        c.args,
+                        c.module_alias.is_none(),
+                    )
+                })
         } else {
             self.owned_by(s, &c.qualifier)
         };
@@ -480,6 +533,17 @@ impl<'a> Linker<'a> {
         }
         if s.rust && self.res.rust.rtype(&c.qualifier, c.file, false).is_some() {
             return Target::None; // a project type without that method: derived, a trait default, or a trait from a dependency
+        }
+        if s.rust
+            && c.qualifier == "super"
+            && let Some(one) = self.res.rust.super_mod_def(c.file, &c.name)
+        {
+            return Target::Def(one, "module_path");
+        }
+        if s.rust
+            && let Some(one) = self.res.rust.inline_mod_def(c.file, &c.qualifier, &c.name)
+        {
+            return Target::Def(one, "module_path");
         }
         if c.qualifier.is_empty() {
             // A bare name defined in another file, not imported: measured 0 right in 12 (17 Nov 2026), so never linked.
