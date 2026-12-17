@@ -1014,39 +1014,23 @@ fn install_release_cached(
     let to = spec.binary_path(state);
     let dir = to.parent().context("plugin directory")?;
     crate::state::ensure_private_dir(dir)?;
-    let mut placed = Vec::with_capacity(checked.len());
-    for c in &checked {
-        let name = c.links.name;
-        let dest = spec.file_path(state, name);
-        let part = dir.join(format!("{name}.part"));
-        // The signed manifest's size is exact; without it, GitLab's size with some room, or a fixed ceiling.
-        let max_bytes = match &c.entry {
-            Some(entry) => entry.size,
-            None => c.links.size.map_or(512 * 1024 * 1024, |s| {
-                s.saturating_add(s / 10 + 1024 * 1024)
-            }),
-        };
-        let expected = c.expected.as_str();
-        // Already in place (a repeated enable, an upgrade to identical bytes): kept only if it still passes every check below.
-        // A new download is checked for size, SHA-256, pin and signature on `.part`, before it replaces anything.
-        let fetched = crate::models::fetch_verified(
-            &crate::models::VerifiedDownload {
-                state,
-                job_kind: spec.job_kind,
-                label: name,
-                url: &c.links.file,
-                dest: &dest,
-                part: &part,
-                max_bytes,
-                expected: Some(expected),
-                remove_stale: false,
-            },
-            |got| {
-                format!(
-                    "the SHA-256 of {name} ({got}) does not match the release checksum ({expected}); nothing was kept"
-                )
-            },
-            |file, got| {
+    // Verify and stage every file before swapping any file into the active plugin directory.
+    let mut prepared = Vec::with_capacity(checked.len());
+    let stage_res = (|| -> Result<()> {
+        for c in &checked {
+            let name = c.links.name;
+            let dest = spec.file_path(state, name);
+            let staged = dir.join(format!("{name}.staged"));
+            let part = dir.join(format!("{name}.part"));
+            let _ = std::fs::remove_file(&staged);
+            let max_bytes = match &c.entry {
+                Some(entry) => entry.size,
+                None => c.links.size.map_or(512 * 1024 * 1024, |s| {
+                    s.saturating_add(s / 10 + 1024 * 1024)
+                }),
+            };
+            let expected = c.expected.as_str();
+            let verify_file = |file: &Path, got: &str| {
                 if let Some(entry) = &c.entry {
                     let size = std::fs::metadata(file)?.len();
                     ensure!(
@@ -1062,8 +1046,69 @@ fn install_release_cached(
                     .with_context(|| {
                         format!("the signature of {name} is not valid; nothing was kept")
                     })
-            },
-        )?;
+            };
+            // Reuse an already-placed file only if it still passes every check; otherwise stage into `.staged`.
+            footnote_core::no_links(&dest)?;
+            if std::fs::symlink_metadata(&dest).is_ok_and(|m| m.is_file()) {
+                let got = crate::models::sha256_file(&dest)?;
+                if got == expected
+                    && let Ok(checked_sig) = verify_file(&dest, &got)
+                {
+                    prepared.push((
+                        name,
+                        dest,
+                        None,
+                        crate::models::Fetched {
+                            sha256: got,
+                            checked: checked_sig,
+                            cached: true,
+                        },
+                    ));
+                    continue;
+                }
+            }
+            let fetched = crate::models::fetch_verified(
+                &crate::models::VerifiedDownload {
+                    state,
+                    job_kind: spec.job_kind,
+                    label: name,
+                    url: &c.links.file,
+                    dest: &staged,
+                    part: &part,
+                    max_bytes,
+                    expected: Some(expected),
+                    remove_stale: false,
+                },
+                |got| {
+                    format!(
+                        "the SHA-256 of {name} ({got}) does not match the release checksum ({expected}); nothing was kept"
+                    )
+                },
+                verify_file,
+            )?;
+            prepared.push((name, dest, Some(staged), fetched));
+        }
+        Ok(())
+    })();
+    if let Err(err) = stage_res {
+        for (_, _, staged, _) in &prepared {
+            if let Some(staged_path) = staged {
+                let _ = std::fs::remove_file(staged_path);
+            }
+        }
+        return Err(err);
+    }
+
+    let mut placed = Vec::with_capacity(prepared.len());
+    for (name, dest, staged, fetched) in prepared {
+        if let Some(staged_path) = staged {
+            std::fs::rename(&staged_path, &dest).with_context(|| {
+                format!(
+                    "could not place {} (stop any process using it and try again)",
+                    dest.display()
+                )
+            })?;
+        }
         record_hash(&dest, &fetched.sha256)?;
         placed.push((name, dest, fetched));
     }
@@ -1095,6 +1140,13 @@ fn receipt_file(name: &str, path: &Path, sha256: String) -> Result<ReceiptFile> 
     })
 }
 
+fn is_shared_lib_name(name: &str) -> bool {
+    let lower = name.to_ascii_lowercase();
+    lower.ends_with(std::env::consts::DLL_SUFFIX)
+        || lower.ends_with(".so")
+        || lower.contains(".so.")
+}
+
 /// Remove shared libraries a plugin's folder holds besides its own files (a CPU module chosen for another processor, #458): the
 /// GGUF runtime refuses a folder with a library its receipt does not list. Only for plugins with their own folder.
 fn remove_strays(state: &Path, spec: &PluginSpec) {
@@ -1105,7 +1157,7 @@ fn remove_strays(state: &Path, spec: &PluginSpec) {
     let dir = plugin_dir(state, spec.id);
     for entry in std::fs::read_dir(&dir).into_iter().flatten().flatten() {
         let name = entry.file_name().to_string_lossy().into_owned();
-        if name.ends_with(std::env::consts::DLL_SUFFIX) && !files.contains(&name.as_str()) {
+        if is_shared_lib_name(&name) && !files.contains(&name.as_str()) {
             let path = dir.join(&name);
             if std::fs::remove_file(&path).is_ok() {
                 remove_hash(&path);
@@ -1226,11 +1278,13 @@ pub(crate) fn install_file(
     let to = spec.binary_path(state);
     let dir = to.parent().context("plugin directory")?;
     crate::state::ensure_private_dir(dir)?;
-    for f in &local {
-        let dest = spec.file_path(state, f.name);
-        let part = dir.join(format!("{}.part", f.name));
-        let _ = std::fs::remove_file(&part);
-        let res = (|| -> Result<()> {
+    // Stage and verify every `.part` copy before renaming any file into the active directory.
+    let mut staged = Vec::with_capacity(local.len());
+    let stage_res = (|| -> Result<()> {
+        for f in &local {
+            let dest = spec.file_path(state, f.name);
+            let part = dir.join(format!("{}.part", f.name));
+            let _ = std::fs::remove_file(&part);
             copy_private(&f.from, &part)?;
             // The copy is what gets placed: check it is still the file whose hash and signature were checked.
             ensure!(
@@ -1238,18 +1292,24 @@ pub(crate) fn install_file(
                 "{} changed while it was being installed; nothing was kept",
                 f.from.display()
             );
-            std::fs::rename(&part, &dest).with_context(|| {
-                format!(
-                    "could not place {} (stop any process using it and try again)",
-                    dest.display()
-                )
-            })?;
-            record_hash(&dest, &f.sha256)
-        })();
-        if res.is_err() {
-            let _ = std::fs::remove_file(&part);
+            staged.push((f, part, dest));
         }
-        res?;
+        Ok(())
+    })();
+    if let Err(err) = stage_res {
+        for f in &local {
+            let _ = std::fs::remove_file(dir.join(format!("{}.part", f.name)));
+        }
+        return Err(err);
+    }
+    for (f, part, dest) in staged {
+        std::fs::rename(&part, &dest).with_context(|| {
+            format!(
+                "could not place {} (stop any process using it and try again)",
+                dest.display()
+            )
+        })?;
+        record_hash(&dest, &f.sha256)?;
     }
     let mut local = local.into_iter();
     let main = local.next().context("a plugin has at least one file")?;
@@ -3423,6 +3483,142 @@ mod tests {
             hits.iter().filter(|h| *h == "/manifest.sig").count(),
             1,
             "expected 1 /manifest.sig fetch: {hits:?}"
+        );
+    }
+
+    #[test]
+    fn remove_strays_cleans_up_so_versioned_and_uppercase_dll() {
+        let f = Fixture::new();
+        let state = f.dir.path().join("state");
+        let spec = PluginSpec {
+            companions: &["companion.dll"],
+            ..test_spec("1.0.0")
+        };
+        let dir = plugin_dir(&state, spec.id);
+        std::fs::create_dir_all(&dir).unwrap();
+        for valid in [spec.asset_name, "companion.dll"] {
+            std::fs::write(dir.join(valid), b"keep").unwrap();
+        }
+        let strays = [
+            "ggml-cpu-evil.DLL",
+            "libggml-cpu-evil.so",
+            "libggml-cpu-evil.so.0",
+        ];
+        for stray in strays {
+            let p = dir.join(stray);
+            std::fs::write(&p, b"stray").unwrap();
+            std::fs::write(
+                footnote_search::device::gpu_module_hash_path(&p),
+                "deadbeef\n",
+            )
+            .unwrap();
+        }
+        remove_strays(&state, &spec);
+        assert!(dir.join(spec.asset_name).is_file());
+        assert!(dir.join("companion.dll").is_file());
+        for stray in strays {
+            let p = dir.join(stray);
+            assert!(!p.exists(), "{stray} should be removed by remove_strays");
+            assert!(
+                !footnote_search::device::gpu_module_hash_path(&p).exists(),
+                "{stray}.sha256 should be removed"
+            );
+        }
+    }
+
+    #[test]
+    fn multi_file_install_verifies_all_files_before_swapping_active_dir() {
+        let f = Fixture::new();
+        let state = f.dir.path().join("state");
+        let spec = PluginSpec {
+            companions: &["companion.bin"],
+            ..test_spec("1.0.0")
+        };
+
+        // Install v1 cleanly via offline install_file.
+        let v1_dir = f.dir.path().join("v1");
+        std::fs::create_dir_all(&v1_dir).unwrap();
+        let v1_main = v1_dir.join(spec.asset_name);
+        let v1_comp = v1_dir.join("companion.bin");
+        std::fs::write(&v1_main, b"v1-main").unwrap();
+        std::fs::write(&v1_comp, b"v1-comp").unwrap();
+        std::fs::write(
+            sibling_sig(&v1_main),
+            sign_detached(
+                &f.pkcs8,
+                spec.asset_name,
+                "1.0.0",
+                &footnote_core::hash(b"v1-main"),
+            )
+            .unwrap(),
+        )
+        .unwrap();
+        std::fs::write(
+            sibling_sig(&v1_comp),
+            sign_detached(
+                &f.pkcs8,
+                "companion.bin",
+                "1.0.0",
+                &footnote_core::hash(b"v1-comp"),
+            )
+            .unwrap(),
+        )
+        .unwrap();
+        install_file(&state, &spec, &v1_main, None, &f.ctx()).unwrap();
+
+        // Now test release install where main succeeds & verifies, but companion fails SHA-256 on download.
+        let v2_spec = PluginSpec {
+            companions: &["companion.bin"],
+            ..test_spec("2.0.0")
+        };
+        let v2_main_bytes = b"v2-main".to_vec();
+        let v2_comp_claimed = b"v2-comp-expected".to_vec();
+        let v2_comp_actual = b"v2-comp-tampered".to_vec();
+        let main_sum = footnote_core::hash(&v2_main_bytes);
+        let comp_sum = footnote_core::hash(&v2_comp_claimed);
+        let main_sig = sign_detached(&f.pkcs8, v2_spec.asset_name, "2.0.0", &main_sum).unwrap();
+        let comp_sig = sign_detached(&f.pkcs8, "companion.bin", "2.0.0", &comp_sum).unwrap();
+        let server = Server::start(move |base: &str| {
+            let rel = json!({"tag_name": "v2.0.0", "assets": {"links": [
+                {"name": "test-plugin.bin", "direct_asset_url": format!("{base}/main")},
+                {"name": "test-plugin.bin.sha256", "direct_asset_url": format!("{base}/main.sha")},
+                {"name": "test-plugin.bin.sig", "direct_asset_url": format!("{base}/main.sig")},
+                {"name": "companion.bin", "direct_asset_url": format!("{base}/comp")},
+                {"name": "companion.bin.sha256", "direct_asset_url": format!("{base}/comp.sha")},
+                {"name": "companion.bin.sig", "direct_asset_url": format!("{base}/comp.sig")},
+            ]}});
+            vec![
+                ("/release".to_string(), rel.to_string().into_bytes()),
+                ("/main".to_string(), v2_main_bytes.clone()),
+                (
+                    "/main.sha".to_string(),
+                    format!("{main_sum}  test-plugin.bin\n").into_bytes(),
+                ),
+                ("/main.sig".to_string(), main_sig.clone().into_bytes()),
+                ("/comp".to_string(), v2_comp_actual.clone()),
+                (
+                    "/comp.sha".to_string(),
+                    format!("{comp_sum}  companion.bin\n").into_bytes(),
+                ),
+                ("/comp.sig".to_string(), comp_sig.clone().into_bytes()),
+            ]
+        });
+        let err = install_release(
+            &state,
+            &v2_spec,
+            &format!("{}/release", server.base),
+            &f.ctx(),
+        )
+        .unwrap_err();
+        assert!(format!("{err:#}").contains("SHA-256"), "{err:#}");
+        // Active directory MUST still hold intact v1 main file (not overwritten by v2 main).
+        assert_eq!(
+            std::fs::read(v2_spec.file_path(&state, v2_spec.asset_name)).unwrap(),
+            b"v1-main"
+        );
+        assert_eq!(
+            std::fs::read(v2_spec.file_path(&state, "companion.bin")).unwrap(),
+            b"v1-comp"
         );
     }
 }

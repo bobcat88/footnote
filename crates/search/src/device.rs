@@ -319,10 +319,33 @@ pub fn gpu_backend_in(state: &Path) -> Option<PathBuf> {
     ok.then_some(path)
 }
 
-/// Whether this engine can reach a Vulkan backend at all: it may load the GPU module (`--features gpu-module`), the Vulkan module
-/// is installed, and so is the GGUF runtime that loads it (#458).
+/// Whether this engine can reach a GPU backend at all: on macOS Metal is built into the GGUF runtime; on Windows and Linux
+/// it may load the GPU module (`--features gpu-module`), the Vulkan module is installed, and so is the GGUF runtime (#458).
 pub fn gpu_installed() -> bool {
-    cfg!(feature = "gpu-module") && gpu_backend().is_some() && crate::gguf_runtime_ready()
+    gpu_installed_with(
+        cfg!(target_os = "macos"),
+        cfg!(feature = "gpu-module"),
+        || gpu_backend().is_some(),
+        crate::gguf_runtime_ready,
+    )
+}
+
+fn gpu_installed_with(
+    is_macos: bool,
+    has_gpu_module_feature: bool,
+    has_vulkan_backend: impl FnOnce() -> bool,
+    runtime_ready: impl FnOnce() -> bool,
+) -> bool {
+    if is_macos {
+        return runtime_ready();
+    }
+    has_gpu_module_feature && has_vulkan_backend() && runtime_ready()
+}
+
+/// Whether GPU embedding is persistently disabled by company policy or `library.embed_gpu = false` in `state`
+/// (ignoring the transient `FOOTNOTE_EMBED_DEVICE` environment variable).
+pub fn gpu_persistently_disabled_in(state: &Path) -> bool {
+    policy_gpu_disabled_reason().is_some() || gpu_disabled_in_settings(state)
 }
 
 static BULK: AtomicBool = AtomicBool::new(false);
@@ -439,15 +462,30 @@ fn off_reason_in(installed: bool, state: Option<&Path>) -> Option<String> {
 }
 
 /// The device document embedding would use now, for `footnote status` and `footnote models`: `("gpu", name)` or
-/// `("cpu", reason)`. Probes the machine, so with the Vulkan module installed it creates a Vulkan instance here.
+/// `("cpu", reason)`. Probes the machine without mutating the process-wide bulk GPU flag.
 pub fn describe() -> (&'static str, String) {
-    if let Some(why) = off_reason() {
+    describe_with(off_reason(), || {
+        #[cfg(feature = "llama")]
+        {
+            crate::llama::probe_gpu_candidates().map_err(|e| format!("{e:#}"))
+        }
+        #[cfg(not(feature = "llama"))]
+        {
+            Ok(Vec::new())
+        }
+    })
+}
+
+fn describe_with(
+    off: Option<String>,
+    probe: impl FnOnce() -> Result<Vec<Candidate>, String>,
+) -> (&'static str, String) {
+    if let Some(why) = off {
         return ("cpu", why);
     }
     #[cfg(feature = "llama")]
     {
-        allow_gpu_for_bulk();
-        match crate::llama::gpu_candidates() {
+        match probe() {
             Ok(found) => match pick(&found) {
                 Ok(d) => return ("gpu", format!("{} ({})", d.name, d.backend)),
                 Err(why) => return ("cpu", why),
@@ -455,6 +493,8 @@ pub fn describe() -> (&'static str, String) {
             Err(e) => return ("cpu", format!("the GPU backend did not start: {e}")),
         }
     }
+    #[cfg(not(feature = "llama"))]
+    let _ = probe;
     #[allow(unreachable_code)]
     ("cpu", String::new())
 }
@@ -928,5 +968,113 @@ mod tests {
         );
         let reason = off_reason_in(true, Some(&state)).expect("expected a reason");
         assert!(reason.contains("policy"), "unexpected reason: {reason}");
+    }
+
+    #[test]
+    fn describe_does_not_mutate_bulk_flag() {
+        const CHILD: &str = "FOOTNOTE_DEVICE_TEST_DESCRIBE_CHILD";
+        if std::env::var_os(CHILD).is_some() {
+            let t = tempfile::tempdir().unwrap();
+            let state = t.path().canonicalize().unwrap().join("state");
+            std::fs::create_dir_all(&state).unwrap();
+            install_module(&state, b"fake-vulkan");
+            // Also install a fake GGUF runtime receipt so `gpu_installed()` is true and `describe()` probes.
+            #[cfg(feature = "llama")]
+            {
+                let dir = crate::llama::runtime_dir(&state);
+                std::fs::create_dir_all(&dir).unwrap();
+                let mut files = Vec::new();
+                let mut names = crate::llama::runtime_dependency_files();
+                if let Some(variant) = crate::llama::host_cpu_variant() {
+                    names.push(crate::llama::cpu_module_file(variant));
+                }
+                for name in &names {
+                    let bytes = format!("{name} bytes");
+                    std::fs::write(dir.join(name), &bytes).unwrap();
+                    files.push(serde_json::json!({
+                        "name": name,
+                        "sha256": footnote_core::hash(bytes.as_bytes()),
+                        "size_bytes": bytes.len(),
+                    }));
+                }
+                let library = crate::llama::runtime_library_file();
+                std::fs::write(dir.join(&library), b"runtime library").unwrap();
+                let receipt = serde_json::json!({
+                    "id": crate::llama::RUNTIME_PLUGIN_ID,
+                    "name": "GGUF runtime (llama.cpp)",
+                    "platform": current_platform(),
+                    "version": env!("CARGO_PKG_VERSION"),
+                    "abi_version": crate::llama::RUNTIME_ABI_VERSION,
+                    "sha256": footnote_core::hash(b"runtime library"),
+                    "size_bytes": 15,
+                    "source": "test",
+                    "path": dir.join(&library),
+                    "installed_at": 0,
+                    "verified_at": 0,
+                    "signature_key_id": null,
+                    "manifest_verified": false,
+                    "files": files,
+                });
+                std::fs::write(
+                    crate::llama::runtime_receipt_path(&state),
+                    receipt.to_string(),
+                )
+                .unwrap();
+            }
+            // SAFETY: child process runs this single test with no concurrent env readers.
+            unsafe { std::env::set_var("FOOTNOTE_STATE_DIR", &state) };
+            assert!(!BULK.load(Ordering::Relaxed));
+            let _ = describe_with(None, || {
+                Ok(vec![Candidate {
+                    index: 0,
+                    name: "Mock GPU".into(),
+                    backend: if cfg!(target_os = "macos") {
+                        "Metal".into()
+                    } else {
+                        "Vulkan".into()
+                    },
+                    discrete: true,
+                    memory_free: 2 * MIN_FREE_BYTES,
+                }])
+            });
+            assert!(
+                !BULK.load(Ordering::Relaxed),
+                "device::describe_with() must not mutate global BULK"
+            );
+            if cfg!(any(target_os = "macos", feature = "gpu-module")) {
+                assert!(off_reason().is_none(), "{:?}", off_reason());
+                let _ = describe();
+                assert!(
+                    !BULK.load(Ordering::Relaxed),
+                    "device::describe() must not mutate global BULK"
+                );
+            }
+            return;
+        }
+        let out = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "device::tests::describe_does_not_mutate_bulk_flag",
+                "--nocapture",
+            ])
+            .env(CHILD, "1")
+            .env_remove("FOOTNOTE_EMBED_DEVICE")
+            .env_remove("FOOTNOTE_POLICY_FILE")
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "stdout: {}\nstderr: {}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+
+    #[test]
+    fn macos_metal_is_not_blocked_by_missing_vulkan_module() {
+        assert!(gpu_installed_with(true, false, || false, || true));
+        assert!(!gpu_installed_with(true, false, || false, || false));
+        assert!(!gpu_installed_with(false, true, || false, || true));
+        assert!(gpu_installed_with(false, true, || true, || true));
     }
 }

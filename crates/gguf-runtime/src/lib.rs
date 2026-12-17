@@ -18,6 +18,7 @@ use llama_cpp_2::llama_batch::LlamaBatch;
 use llama_cpp_2::model::LlamaModel;
 use llama_cpp_2::model::params::LlamaModelParams;
 use std::ffi::{CStr, CString, c_char, c_int, c_void};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::{mem::ManuallyDrop, num::NonZeroU32, path::Path, ptr::NonNull, sync::OnceLock};
 
 const CTX: u32 = 1024;
@@ -128,14 +129,27 @@ fn vulkan_registered() -> bool {
     !unsafe { llama_cpp_sys_2::ggml_backend_reg_by_name(c"Vulkan".as_ptr()) }.is_null()
 }
 
-/// Where a model runs. On the CPU every weight and every operation stays there: with Vulkan registered, `n_gpu_layers(0)` alone
-/// still lets the scheduler send big matrix products to the GPU (#629 measured 55 chunks/s from a "CPU" arm), so the device list
-/// is emptied too.
-fn model_params(gpu_index: Option<usize>) -> Result<LlamaModelParams> {
+/// Whether ggml's Metal backend is registered in this process.
+fn metal_registered() -> bool {
+    // SAFETY: a NUL-terminated name; ggml returns null when no backend has it.
+    !unsafe { llama_cpp_sys_2::ggml_backend_reg_by_name(c"Metal".as_ptr()) }.is_null()
+}
+
+fn gpu_backend_registered() -> bool {
+    vulkan_registered() || metal_registered()
+}
+
+fn should_empty_devices_for_cpu(gpu_index: Option<usize>, gpu_registered: bool) -> bool {
+    gpu_index.is_none() && gpu_registered
+}
+
+fn model_params_for(gpu_index: Option<usize>, gpu_registered: bool) -> Result<LlamaModelParams> {
     let params = LlamaModelParams::default();
     match gpu_index {
-        // Without the Vulkan module there is no other device: the parameters stay what they always were.
-        None if !vulkan_registered() => Ok(params.with_n_gpu_layers(0)),
+        // Without a GPU backend there is no other device: the parameters stay what they always were.
+        None if !should_empty_devices_for_cpu(gpu_index, gpu_registered) => {
+            Ok(params.with_n_gpu_layers(0))
+        }
         None => params
             .with_n_gpu_layers(0)
             .with_devices(&[])
@@ -145,6 +159,13 @@ fn model_params(gpu_index: Option<usize>) -> Result<LlamaModelParams> {
             .with_devices(&[index])
             .map_err(|e| anyhow!("llama.cpp devices: {e}")),
     }
+}
+
+/// Where a model runs. On the CPU every weight and every operation stays there: with Vulkan or Metal registered,
+/// `n_gpu_layers(0)` alone still lets the scheduler send big matrix products to the GPU (#629 measured 55 chunks/s from a
+/// "CPU" arm), so the device list is emptied too.
+fn model_params(gpu_index: Option<usize>) -> Result<LlamaModelParams> {
+    model_params_for(gpu_index, gpu_backend_registered())
 }
 
 /// The devices llama.cpp found, as JSON for the engine's `device::pick`.
@@ -168,6 +189,24 @@ fn devices_json() -> Result<String> {
 
 /// The backend `footnote_gguf_init` made.
 static BACKEND: OnceLock<Result<LlamaBackend, String>> = OnceLock::new();
+static VULKAN_TRIED: AtomicBool = AtomicBool::new(false);
+
+fn try_register_vulkan_with(
+    tried: &AtomicBool,
+    vulkan: Option<&Path>,
+    is_registered: impl FnOnce() -> bool,
+    load: impl FnOnce(&Path) -> bool,
+) {
+    let Some(vk) = vulkan else {
+        return;
+    };
+    if !tried.swap(true, Ordering::AcqRel) && !is_registered() && !load(vk) {
+        eprintln!(
+            "footnote: the GPU backend at {} did not start (no Vulkan driver, or the module does not load); embedding on the CPU",
+            vk.display()
+        );
+    }
+}
 
 fn backend() -> Result<&'static LlamaBackend> {
     BACKEND
@@ -177,24 +216,27 @@ fn backend() -> Result<&'static LlamaBackend> {
         .map_err(|e| anyhow!("llama.cpp backend: {e}"))
 }
 
-/// Register the modules and make the backend, once. A second call returns the first call's result.
+/// Register the modules and make the backend, once. A subsequent call with a Vulkan path still registers Vulkan if the first
+/// call initialized CPU-only.
 fn init(backend_dir: &Path, vulkan: Option<&Path>, verbose: bool) -> Result<()> {
-    BACKEND
-        .get_or_init(|| {
-            // Loading a module and the Vulkan backend's device list both log, before `void_logs` below can silence them.
-            if !verbose {
-                llama_cpp_2::send_logs_to_tracing(
-                    llama_cpp_2::LogOptions::default().with_logs_enabled(false),
-                );
-            }
-            load_modules(backend_dir, vulkan).map_err(|e| format!("{e:#}"))?;
-            let mut b = LlamaBackend::init().map_err(|e| e.to_string())?;
-            if !verbose {
-                b.void_logs(); // llama.cpp would otherwise print to stderr on every call
-            }
-            Ok(b)
-        })
-        .as_ref()
+    let res = BACKEND.get_or_init(|| {
+        // Loading a module and the Vulkan backend's device list both log, before `void_logs` below can silence them.
+        if !verbose {
+            llama_cpp_2::send_logs_to_tracing(
+                llama_cpp_2::LogOptions::default().with_logs_enabled(false),
+            );
+        }
+        load_modules(backend_dir, vulkan).map_err(|e| format!("{e:#}"))?;
+        let mut b = LlamaBackend::init().map_err(|e| e.to_string())?;
+        if !verbose {
+            b.void_logs(); // llama.cpp would otherwise print to stderr on every call
+        }
+        Ok(b)
+    });
+    if res.is_ok() {
+        try_register_vulkan_with(&VULKAN_TRIED, vulkan, vulkan_registered, load_vulkan_module);
+    }
+    res.as_ref()
         .map(|_| ())
         .map_err(|e| anyhow!("llama.cpp backend: {e}"))
 }
@@ -204,15 +246,7 @@ fn init(backend_dir: &Path, vulkan: Option<&Path>, verbose: bool) -> Result<()> 
 /// `vulkan-1.dll`, a mismatched build) leaves the CPU, as a GPU without room does.
 fn load_modules(backend_dir: &Path, vulkan: Option<&Path>) -> Result<()> {
     load_cpu_modules(backend_dir)?;
-    let Some(vk) = vulkan else {
-        return Ok(());
-    };
-    if !vulkan_registered() && !load_vulkan_module(vk) {
-        eprintln!(
-            "footnote: the GPU backend at {} did not start (no Vulkan driver, or the module does not load); embedding on the CPU",
-            vk.display()
-        );
-    }
+    try_register_vulkan_with(&VULKAN_TRIED, vulkan, vulkan_registered, load_vulkan_module);
     Ok(())
 }
 
@@ -333,12 +367,8 @@ fn load_vulkan_module(path: &Path) -> bool {
 /// Read a GGUF's metadata (loads the weights, on the CPU) as JSON. Refuses a file without an embedding pooling type: a chat model
 /// or a reranker would otherwise import fine and fail at the first recall.
 fn inspect(path: &Path) -> Result<String> {
-    let model = LlamaModel::load_from_file(
-        backend()?,
-        path,
-        &LlamaModelParams::default().with_n_gpu_layers(0),
-    )
-    .map_err(|e| anyhow!("not a GGUF model llama.cpp can load: {e}"))?;
+    let model = LlamaModel::load_from_file(backend()?, path, &model_params(None)?)
+        .map_err(|e| anyhow!("not a GGUF model llama.cpp can load: {e}"))?;
     let meta = |key: &str| model.meta_val_str(key).ok();
     let arch = meta("general.architecture").context("GGUF without general.architecture")?;
     let pooling = match meta(&format!("{arch}.pooling_type")).as_deref() {
@@ -901,5 +931,44 @@ mod tests {
             footnote_gguf_string_free(std::ptr::null_mut());
             footnote_gguf_free(std::ptr::null_mut());
         }
+    }
+
+    #[test]
+    fn cpu_fallback_empties_devices_when_metal_or_vulkan_registered() {
+        assert!(!should_empty_devices_for_cpu(None, false));
+        assert!(should_empty_devices_for_cpu(None, true));
+        assert!(!should_empty_devices_for_cpu(Some(0), true));
+        assert!(model_params_for(None, true).is_ok());
+        assert!(model_params_for(None, false).is_ok());
+    }
+
+    #[test]
+    fn vulkan_registration_remains_available_after_cpu_only_init() {
+        let tried = AtomicBool::new(false);
+        let mut loaded = Vec::new();
+        // First call: CPU-only (`vulkan = None`). Must not lock out a later Vulkan call.
+        try_register_vulkan_with(
+            &tried,
+            None,
+            || false,
+            |_| {
+                panic!("should not load when vulkan is None");
+            },
+        );
+        assert!(!tried.load(Ordering::Acquire));
+
+        // Second call: bulk GPU allowed (`vulkan = Some(...)`). Must attempt load once.
+        let vk = Path::new("ggml-vulkan.dll");
+        try_register_vulkan_with(
+            &tried,
+            Some(vk),
+            || false,
+            |p| {
+                loaded.push(p.to_path_buf());
+                true
+            },
+        );
+        assert_eq!(loaded, vec![vk.to_path_buf()]);
+        assert!(tried.load(Ordering::Acquire));
     }
 }

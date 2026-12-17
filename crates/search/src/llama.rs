@@ -243,18 +243,19 @@ pub fn host_cpu_variant() -> Option<&'static str> {
     select_variant(&cpu_variants(), host_has)
 }
 
-/// A shared library's file name on this platform (`ggml.dll`, `libggml.so`).
-fn lib_file(stem: &str) -> String {
-    format!(
-        "{}{stem}{}",
-        std::env::consts::DLL_PREFIX,
-        std::env::consts::DLL_SUFFIX
-    )
+/// The file name of CPU module `variant` (`ggml-cpu-haswell.dll` on Windows, `libggml-cpu-haswell.so` on Linux/macOS).
+fn cpu_module_file_for(variant: &str, is_windows: bool) -> String {
+    if is_windows {
+        format!("ggml-cpu-{variant}.dll")
+    } else {
+        // ggml builds backend modules as CMake MODULEs, which are `.so` on both Linux and macOS.
+        format!("libggml-cpu-{variant}.so")
+    }
 }
 
-/// The file name of CPU module `variant` (`ggml-cpu-haswell.dll`).
+/// The file name of CPU module `variant` (`ggml-cpu-haswell.dll`, `libggml-cpu-haswell.so`).
 pub fn cpu_module_file(variant: &str) -> String {
-    lib_file(&format!("ggml-cpu-{variant}"))
+    cpu_module_file_for(variant, cfg!(windows))
 }
 
 /// The runtime library (`footnote_gguf.dll`), the file the receipt's `sha256` and `path` describe.
@@ -295,6 +296,10 @@ pub fn verify_runtime(state: &Path) -> Result<VerifiedRuntime> {
     verify_runtime_for(state, env!("CARGO_PKG_VERSION"), host_has)
 }
 
+fn is_stray_lib_name(name: &str, dll_suffix: &str, is_unix: bool) -> bool {
+    let lower = name.to_ascii_lowercase();
+    lower.ends_with(dll_suffix) || (is_unix && (lower.ends_with(".so") || lower.contains(".so.")))
+}
 fn check_runtime_policy_at(policy_file: Option<PathBuf>) -> Result<()> {
     footnote_core::plugin_verify::check_plugin_policy_at(policy_file, RUNTIME_PLUGIN_ID)
         .map_err(|e| anyhow!("plugin {RUNTIME_PLUGIN_ID} is refused: {e}"))
@@ -374,8 +379,7 @@ pub(crate) fn verify_runtime_for(
     // A library the receipt does not list would be loaded by ggml's module scan: refuse the folder.
     for entry in std::fs::read_dir(&dir).with_context(|| format!("read {}", dir.display()))? {
         let name = entry?.file_name().to_string_lossy().into_owned();
-        let lower = name.to_ascii_lowercase();
-        if lower.ends_with(std::env::consts::DLL_SUFFIX) || (cfg!(unix) && lower.contains(".so.")) {
+        if is_stray_lib_name(&name, std::env::consts::DLL_SUFFIX, cfg!(unix)) {
             ensure!(
                 recorded.iter().any(|(n, _)| *n == name),
                 "plugin {id} folder {} holds {name}, which its receipt does not list; not loading it",
@@ -417,27 +421,56 @@ pub(crate) fn verify_runtime_for(
 
 /// The runtime's functions, resolved once. The libraries stay loaded for the life of the process.
 struct Runtime {
+    dir: PathBuf,
+    init: abi::InitFn,
     string_free: abi::StringFreeFn,
     devices: abi::DevicesFn,
     inspect: abi::InspectFn,
     load: abi::LoadFn,
     embed: abi::EmbedFn,
     free: abi::FreeFn,
+    vulkan_tried: std::sync::atomic::AtomicBool,
 }
 
 /// The loaded runtime. Only success is kept: a process that started before the runtime was installed finds it at the next use.
 static RUNTIME: Mutex<Option<&'static Runtime>> = Mutex::new(None);
 
 fn runtime() -> Result<&'static Runtime> {
+    runtime_with(crate::device::gpu_allowed())
+}
+
+fn ensure_vulkan_initialized(
+    rt: &Runtime,
+    allow_vulkan: bool,
+    find_gpu: impl FnOnce() -> Option<PathBuf>,
+) -> Result<()> {
+    use std::sync::atomic::Ordering;
+    if allow_vulkan
+        && !rt.vulkan_tried.load(Ordering::Acquire)
+        && let Some(vk) = find_gpu()
+    {
+        let dir = c_path(&rt.dir)?;
+        let vk_c = c_path(&vk)?;
+        let mut err = std::ptr::null_mut();
+        // SAFETY: valid NUL-terminated paths and err out-pointer per the ABI.
+        let code = unsafe { (rt.init)(dir.as_ptr(), vk_c.as_ptr(), 0, &mut err) };
+        rt.check(code, err)?;
+        rt.vulkan_tried.store(true, Ordering::Release);
+    }
+    Ok(())
+}
+
+fn runtime_with(allow_vulkan: bool) -> Result<&'static Runtime> {
     // Re-check policy on every call, including post-load, so a newly added forbid rule applies immediately (#685).
     check_runtime_policy_at(footnote_core::config::policy_path())?;
     let mut slot = RUNTIME.lock().unwrap_or_else(|e| e.into_inner());
     if let Some(rt) = *slot {
+        ensure_vulkan_initialized(rt, allow_vulkan, crate::device::gpu_backend)?;
         return Ok(rt);
     }
     let state = footnote_core::state::state_dir()?;
     let verified = verify_runtime(&state).context("the GGUF runtime cannot be used")?;
-    let rt: &'static Runtime = Box::leak(Box::new(open(&verified)?));
+    let rt: &'static Runtime = Box::leak(Box::new(open(&verified, allow_vulkan)?));
     *slot = Some(rt);
     Ok(rt)
 }
@@ -475,8 +508,8 @@ impl Drop for LoadedLibs {
 }
 
 /// Load the verified libraries, check the runtime's ABI and engine version, then initialize it with its own folder for the CPU
-/// module and, in a bulk process that may use the GPU, the verified Vulkan module.
-fn open(v: &VerifiedRuntime) -> Result<Runtime> {
+/// module and, when `allow_vulkan` is true, the verified Vulkan module.
+fn open(v: &VerifiedRuntime, allow_vulkan: bool) -> Result<Runtime> {
     let mut loaded = LoadedLibs(Vec::with_capacity(v.load_order.len()));
     for path in &v.load_order {
         let handle = sys::load(path)
@@ -507,7 +540,16 @@ fn open(v: &VerifiedRuntime) -> Result<Runtime> {
         );
         let init =
             std::mem::transmute::<*const c_void, abi::InitFn>(sys::symbol(lib, abi::SYM_INIT)?);
+        let vulkan = if allow_vulkan {
+            crate::device::gpu_backend()
+                .map(|p| c_path(&p))
+                .transpose()?
+        } else {
+            None
+        };
         let rt = Runtime {
+            dir: v.dir.clone(),
+            init,
             string_free: std::mem::transmute::<*const c_void, abi::StringFreeFn>(sys::symbol(
                 lib,
                 abi::SYM_STRING_FREE,
@@ -532,15 +574,9 @@ fn open(v: &VerifiedRuntime) -> Result<Runtime> {
                 lib,
                 abi::SYM_FREE,
             )?),
+            vulkan_tried: std::sync::atomic::AtomicBool::new(vulkan.is_some()),
         };
         let dir = c_path(&v.dir)?;
-        let vulkan = if crate::device::gpu_allowed() {
-            crate::device::gpu_backend()
-                .map(|p| c_path(&p))
-                .transpose()?
-        } else {
-            None
-        };
         let mut err = std::ptr::null_mut();
         let code = init(
             dir.as_ptr(),
@@ -727,7 +763,16 @@ mod sys {
 /// The devices llama.cpp found, as plain data for `device::pick`. Creates the Vulkan instance on first use in a process that
 /// allowed it (`device::allow_gpu_for_bulk`); otherwise the list holds the CPU only.
 pub fn gpu_candidates() -> Result<Vec<crate::device::Candidate>> {
-    let rt = runtime()?;
+    gpu_candidates_with(crate::device::gpu_allowed())
+}
+
+/// Probe GPU candidates without mutating the process-wide `BULK` flag (used by `device::describe`).
+pub(crate) fn probe_gpu_candidates() -> Result<Vec<crate::device::Candidate>> {
+    gpu_candidates_with(true)
+}
+
+fn gpu_candidates_with(allow_vulkan: bool) -> Result<Vec<crate::device::Candidate>> {
+    let rt = runtime_with(allow_vulkan)?;
     // SAFETY: valid out-pointers per the ABI.
     let rows = rt.json(|out, err| unsafe { (rt.devices)(out, err) })?;
     rows.as_array()
@@ -1163,10 +1208,103 @@ mod tests {
             cpu_module: String::new(),
             version: env!("CARGO_PKG_VERSION").to_string(),
         };
-        let err = open(&v)
+        let err = open(&v, false)
             .err()
             .expect("kernel32 lacks ABI symbol")
             .to_string();
         assert!(err.contains("footnote_gguf_abi_version"), "{err}");
+    }
+
+    #[test]
+    fn cpu_module_file_uses_so_on_unix_and_dll_on_windows() {
+        assert_eq!(cpu_module_file_for("haswell", true), "ggml-cpu-haswell.dll");
+        assert_eq!(
+            cpu_module_file_for("haswell", false),
+            "libggml-cpu-haswell.so"
+        );
+    }
+
+    #[test]
+    fn verify_runtime_for_rejects_stray_so_on_macos_and_uppercase_dll() {
+        assert!(is_stray_lib_name("libggml-cpu-evil.so", ".dylib", true));
+        assert!(is_stray_lib_name("libggml-cpu-evil.so.0", ".dylib", true));
+        assert!(is_stray_lib_name("libggml-cpu-evil.dylib", ".dylib", true));
+        assert!(is_stray_lib_name("ggml-cpu-evil.DLL", ".dll", false));
+        assert!(!is_stray_lib_name("installed.json", ".dylib", true));
+    }
+
+    #[test]
+    fn runtime_initializes_vulkan_when_allowed_after_cpu_init() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        static SAW_VULKAN: AtomicBool = AtomicBool::new(false);
+
+        unsafe extern "C" fn mock_init(
+            _dir: *const c_char,
+            vulkan: *const c_char,
+            _verbose: std::ffi::c_int,
+            _err: *mut *mut c_char,
+        ) -> std::ffi::c_int {
+            if !vulkan.is_null() {
+                SAW_VULKAN.store(true, Ordering::Release);
+            }
+            abi::OK
+        }
+        unsafe extern "C" fn mock_string_free(_s: *mut c_char) {}
+        unsafe extern "C" fn mock_devices(
+            _out: *mut *mut c_char,
+            _err: *mut *mut c_char,
+        ) -> std::ffi::c_int {
+            abi::OK
+        }
+        unsafe extern "C" fn mock_inspect(
+            _path: *const c_char,
+            _out: *mut *mut c_char,
+            _err: *mut *mut c_char,
+        ) -> std::ffi::c_int {
+            abi::OK
+        }
+        unsafe extern "C" fn mock_load(
+            _path: *const c_char,
+            _pooling: *const c_char,
+            _max_len: usize,
+            _threads: usize,
+            _seqs: usize,
+            _gpu_index: i64,
+            _model: *mut *mut c_void,
+            _dimension: *mut usize,
+            _err: *mut *mut c_char,
+        ) -> std::ffi::c_int {
+            abi::OK
+        }
+        unsafe extern "C" fn mock_embed(
+            _model: *mut c_void,
+            _texts: *const *const u8,
+            _lens: *const usize,
+            _n: usize,
+            _vectors: *mut f64,
+            _cut: *mut u8,
+            _err: *mut *mut c_char,
+        ) -> std::ffi::c_int {
+            abi::OK
+        }
+        unsafe extern "C" fn mock_free(_model: *mut c_void) {}
+
+        let rt = Runtime {
+            dir: PathBuf::from("runtime"),
+            init: mock_init,
+            string_free: mock_string_free,
+            devices: mock_devices,
+            inspect: mock_inspect,
+            load: mock_load,
+            embed: mock_embed,
+            free: mock_free,
+            vulkan_tried: AtomicBool::new(false),
+        };
+        ensure_vulkan_initialized(&rt, false, || Some(PathBuf::from("ggml-vulkan.dll"))).unwrap();
+        assert!(!SAW_VULKAN.load(Ordering::Acquire));
+
+        ensure_vulkan_initialized(&rt, true, || Some(PathBuf::from("ggml-vulkan.dll"))).unwrap();
+        assert!(SAW_VULKAN.load(Ordering::Acquire));
+        assert!(rt.vulkan_tried.load(Ordering::Acquire));
     }
 }
