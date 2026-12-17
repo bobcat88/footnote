@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import { Bot, Brain, ChevronLeft, ChevronRight, Coins, GitCommitHorizontal, Library as LibraryIcon, Maximize2, X } from "lucide-react";
 import { AGENTS, footnote, inApp, num, pollVisible, reportReady, switchTo } from "./data.js";
-import { tokens, usd } from "./format.js";
+import { sumTokens, tokens, usd } from "./format.js";
 
 export { switchTo };
 
@@ -9,7 +9,6 @@ export { switchTo };
 // slider of single-KPI cards (Memory, today's usage, work to commit, agents, Library and Code), docked to the taskbar
 // work area as a non-movable info bubble with open-full and close controls. Anything to act on opens the full window.
 
-const sumTokens = (t) => (t ? (t.input ?? 0) + (t.output ?? 0) + (t.cache_read ?? 0) + (t.cache_write_5m ?? 0) + (t.cache_write_1h ?? 0) : 0);
 const KEY = "footnote.mini.slide";
 const readSlide = () => {
   try { return Number(localStorage.getItem(KEY)) || 0; } catch { return 0; }

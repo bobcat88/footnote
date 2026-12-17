@@ -159,6 +159,12 @@ export function Models({ refresh, memories }) {
   const [busy, setBusy] = useState(null); // { name, progress: {done, total}, error, cancelled }
   const [switching, setSwitching] = useState(null);
   const [switchNote, setSwitchNote] = useState(null);
+
+  useEffect(() => {
+    if (!busy?.name || !data?.models) return;
+    const target = data.models.find((m) => m.name === busy.name);
+    if (target?.installed) setBusy(null);
+  }, [busy?.name, data?.models]);
   // While a download runs, read its progress from the engine's job list (the install itself answers only at the end).
   useEffect(() => {
     if (!busy?.name || busy.error || busy.cancelled) return;

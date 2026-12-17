@@ -1,6 +1,6 @@
-import { useEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { ExternalLink, Info, Lock, RefreshCw } from "lucide-react";
-import { footnote, mb, num, openSupport, shortDate } from "./data.js";
+import { AGENTS, footnote, mb, num, openSupport, shortDate } from "./data.js";
 import {
   LEAN_EXCLUSION_NOTE,
   LEAN_TIERS,
@@ -10,18 +10,17 @@ import {
   nextLeanTier,
 } from "./lean.js";
 import { Switch, Tabs, Tip, toast } from "./ui.jsx";
-import { tokens, usd } from "./format.js";
+import { sumTokens, tokens, usd } from "./format.js";
 
 
-const AGENT_META = {
-  "claude-code": { label: "Claude Code", color: "var(--c1)" },
-  antigravity: { label: "Antigravity", color: "var(--c2)" },
-  codex: { label: "Codex", color: "var(--c3)" },
-  "deepseek-harness": { label: "DeepSeek Harness", color: "var(--c4)" },
+const AGENT_COLORS = {
+  "claude-code": "var(--c1)",
+  antigravity: "var(--c2)",
+  codex: "var(--c3)",
+  "deepseek-harness": "var(--c4)",
 };
 const resetsIn = (m) => (m >= 1440 ? `${Math.round(m / 1440)} d` : m >= 60 ? `${Math.floor(m / 60)} h ${m % 60} min` : `${m} min`);
-const agentInfo = (id) => AGENT_META[id] ?? { label: id, color: "var(--mute)" };
-const totalTokens = (t) => (t.input ?? 0) + (t.output ?? 0) + (t.cache_read ?? 0) + (t.cache_write_5m ?? 0) + (t.cache_write_1h ?? 0);
+const agentInfo = (id) => ({ label: AGENTS[id] ?? id, color: AGENT_COLORS[id] ?? "var(--mute)" });
 
 function smoothPath(pts) {
   if (pts.length === 0) return "";
@@ -57,7 +56,7 @@ function DailyChart({ byDay, byDayAgent, agents, metric }) {
     if (dates.length === 0) {
       return { dates, series: [], maxV: 1e-6, xs: [], paths: [], labelIdx: [] };
     }
-    const val = (row) => (metric === "cost" ? row.api_price_usd ?? 0 : totalTokens(row));
+    const val = (row) => (metric === "cost" ? row.api_price_usd ?? 0 : sumTokens(row));
 
     // Build one series per agent (falling back to overall total if by_day_agent isn't present).
     let series;
@@ -411,38 +410,44 @@ export default function Usage() {
   const [breakdown, setBreakdown] = useState("model"); // "model" | "day"
   const [state, setState] = useState({ loading: true });
   const [syncing, setSyncing] = useState(false);
+  const reqSeqRef = useRef(0);
 
-  const loadUsage = (sync = false) => {
-    let live = true;
+  const loadUsage = useCallback((sync = false) => {
+    const seq = ++reqSeqRef.current;
     if (sync) setSyncing(true);
-    else setState((s) => ({ ...s, loading: true, error: null }));
+    else {
+      setSyncing(false);
+      setState((s) => ({ ...s, loading: true, error: null }));
+    }
     const args = sync ? ["usage", "--days", String(days), "--sync-prices"] : ["usage", "--days", String(days)];
     footnote(...args).then(
       (data) => {
-        if (!live) return;
+        if (reqSeqRef.current !== seq) return;
         setSyncing(false);
         setState({ loading: false, data });
       },
       (error) => {
-        if (!live) return;
+        if (reqSeqRef.current !== seq) return;
         setSyncing(false);
         setState((s) => ({ ...s, loading: false, error: String(error) }));
       },
     );
-    return () => { live = false; };
-  };
+    return () => {
+      if (reqSeqRef.current === seq) reqSeqRef.current++;
+    };
+  }, [days]);
 
-  useEffect(() => loadUsage(false), [days]);
+  useEffect(() => loadUsage(false), [loadUsage]);
 
   const data = state.data;
   const t = data?.totals;
-  const allTok = t ? totalTokens(t) : 0;
+  const allTok = t ? sumTokens(t) : 0;
   const agents = useMemo(
-    () => (data?.by_agent ?? []).slice().sort((a, b) => (metric === "cost" ? b.api_price_usd - a.api_price_usd : totalTokens(b) - totalTokens(a))),
+    () => (data?.by_agent ?? []).slice().sort((a, b) => (metric === "cost" ? b.api_price_usd - a.api_price_usd : sumTokens(b) - sumTokens(a))),
     [data?.by_agent, metric],
   );
   const models = useMemo(
-    () => (data?.by_model ?? []).slice().sort((a, b) => (metric === "cost" ? b.api_price_usd - a.api_price_usd : totalTokens(b) - totalTokens(a))),
+    () => (data?.by_model ?? []).slice().sort((a, b) => (metric === "cost" ? b.api_price_usd - a.api_price_usd : sumTokens(b) - sumTokens(a))),
     [data?.by_model, metric],
   );
   const byDay = useMemo(() => data?.by_day ?? [], [data?.by_day]);
@@ -507,14 +512,14 @@ export default function Usage() {
               <ul className="usage-agents">
                 {agents.map((a) => {
                   const info = agentInfo(a.agent);
-                  const share = allTok > 0 ? (100 * totalTokens(a)) / allTok : 0;
+                  const share = allTok > 0 ? (100 * sumTokens(a)) / allTok : 0;
                   return (
                     <li key={a.agent}>
                       <div className="ua-top">
                         <span className="ua-dot" style={{ background: info.color }} />
                         <b>{info.label}</b>
                         <span className="dimmed small">{num(a.requests)} req</span>
-                        <span className="mono ua-val">{metric === "cost" ? usd.format(a.api_price_usd) : tokens(totalTokens(a))}</span>
+                        <span className="mono ua-val">{metric === "cost" ? usd.format(a.api_price_usd) : tokens(sumTokens(a))}</span>
                       </div>
                       <div className="dimmed small ua-sub">
                         {share.toFixed(1)}% of tokens · {usd.format(a.api_price_usd)}
@@ -617,9 +622,9 @@ export default function Usage() {
                 </thead>
                 <tbody>
                   {models.map((m, idx) => {
-                    const mt = totalTokens(m);
+                    const mt = sumTokens(m);
                     const pct = allTok > 0 ? (100 * mt) / allTok : 0;
-                    const maxRow = models[0] ? (metric === "cost" ? Math.max(0.01, models[0].api_price_usd) : Math.max(1, totalTokens(models[0]))) : 1;
+                    const maxRow = models[0] ? (metric === "cost" ? Math.max(0.01, models[0].api_price_usd) : Math.max(1, sumTokens(models[0]))) : 1;
                     const barPct = (100 * (metric === "cost" ? m.api_price_usd : mt)) / maxRow;
                     return (
                       <tr key={m.model}>

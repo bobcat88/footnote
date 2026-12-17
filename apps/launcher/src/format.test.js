@@ -1,7 +1,7 @@
 // npm test
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { clip, compactNum, nameOf, tokens, usd } from "./format.js";
+import { clip, compactNum, formatBytes, nameOf, sumTokens, tokens, usd } from "./format.js";
 
 test("compactNum keeps non-numbers as dash and small counts exact", () => {
   assert.equal(compactNum(undefined), "–");
@@ -59,4 +59,17 @@ test("nameOf takes the first sentence or line and tolerates null", () => {
   assert.equal(nameOf("Line one\nLine two"), "Line one");
   assert.equal(nameOf("word ".repeat(40)).length <= 141, true);
   assert.ok(nameOf("word ".repeat(40)).endsWith("…"));
+});
+
+test("formatBytes formats SI byte sizes and returns dash for invalid values", () => {
+  assert.equal(formatBytes(44_000_000), "44 MB");
+  assert.equal(formatBytes(950_000), "950 KB");
+  assert.equal(formatBytes(1_500_000_000), "1.5 GB");
+  assert.equal(formatBytes(12), "12 B");
+  assert.equal(formatBytes(null), "–");
+});
+
+test("sumTokens totals all token buckets and handles nullish rows", () => {
+  assert.equal(sumTokens(null), 0);
+  assert.equal(sumTokens({ input: 10, output: 5, cache_read: 20, cache_write_5m: 3, cache_write_1h: 2 }), 40);
 });

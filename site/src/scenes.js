@@ -35,11 +35,12 @@ export function initScene(c, motion) {
     S.draw(x, v, st, motion.matches ? S.still : t);
     schedule();
   }
+  function stop() { if (raf) { cancelAnimationFrame(raf); raf = 0; } }
   function schedule() { if (!raf && onScreen && !document.hidden && !motion.matches) raf = requestAnimationFrame(frame); }
 
-  new IntersectionObserver(([e]) => { onScreen = e.isIntersecting; if (onScreen) schedule(); else { cancelAnimationFrame(raf); raf = 0; } }).observe(c);
-  document.addEventListener("visibilitychange", schedule);
-  motion.addEventListener("change", () => (motion.matches ? frame(0) : schedule()));
+  new IntersectionObserver(([e]) => { onScreen = e.isIntersecting; if (onScreen) schedule(); else stop(); }).observe(c);
+  document.addEventListener("visibilitychange", () => (document.hidden ? stop() : schedule()));
+  motion.addEventListener("change", () => { if (motion.matches) { stop(); frame(0); } else schedule(); });
   addEventListener("resize", layout);
   layout(); schedule();
   document.fonts.load(`500 12px ${MONO}`).then(() => motion.matches && frame(0), () => {});

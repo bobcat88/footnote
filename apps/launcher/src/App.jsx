@@ -98,6 +98,8 @@ export default function App() {
   const [inboxTick, setInboxTick] = useState(0);
   const [inboxSummary, setInboxSummary] = useState(null);
   const [state, setState] = useState({ loading: true });
+  const refreshSeqRef = useRef(0);
+  const slotSeqRef = useRef([0, 0, 0]);
   const [maximized, setMaximized] = useState(false);
   const [collapsed, setCollapsed] = useState(() => readFlag(SIDEBAR_KEY));
 
@@ -129,22 +131,38 @@ export default function App() {
     const list = Array.isArray(scopes) && scopes.length ? scopes : ALL_SCOPES;
     const indices = list.map((s) => ALL_SCOPES.indexOf(s)).filter((i) => i >= 0);
     const targetIndices = indices.length ? indices : [0, 1, 2];
+    const isFullRefresh = targetIndices.length === ALL_SCOPES.length;
     const reads = targetIndices.map((i) => [ALL_SCOPES[i]]);
+    const seq = ++refreshSeqRef.current;
+    for (const slotIdx of targetIndices) slotSeqRef.current[slotIdx] = seq;
     setState((s) => ({ ...s, loading: true }));
     const r = await load(reads, { force });
+    const isLatest = seq === refreshSeqRef.current;
     if (r.error) {
-      setState((s) => ({ ...s, loading: false, error: r.error }));
-      if (list.some((scope) => scope !== "status")) setInboxTick((t) => t + 1);
+      if (isLatest) {
+        setState((s) => ({ ...s, loading: false, error: r.error }));
+        if (list.some((scope) => scope !== "status")) setInboxTick((t) => t + 1);
+      }
       return;
     }
     setState((s) => {
       const nextData = Array.isArray(s.data) ? [...s.data] : [undefined, undefined, undefined];
+      let applied = false;
       targetIndices.forEach((slotIdx, k) => {
-        nextData[slotIdx] = r.data[k];
+        if (slotSeqRef.current[slotIdx] === seq) {
+          nextData[slotIdx] = r.data[k];
+          applied = true;
+        }
       });
-      return { loading: false, data: nextData };
+      if (!applied && !isLatest) return s;
+      const nextError = isFullRefresh ? undefined : s.error;
+      return {
+        loading: isLatest ? false : s.loading,
+        data: nextData,
+        ...(nextError ? { error: nextError } : {}),
+      };
     });
-    if (list.some((scope) => scope !== "status")) setInboxTick((t) => t + 1);
+    if (isLatest && list.some((scope) => scope !== "status")) setInboxTick((t) => t + 1);
   }, []);
   useEffect(() => {
     refresh(ALL_SCOPES, { force: false });
@@ -1010,9 +1028,9 @@ function Problem({ error, retry }) {
         )}
         <div className="actions">
           {missing && (
-            <button className="btn primary" onClick={() => openSupport("install")}>Get Footnote</button>
+            <button type="button" className="btn primary" onClick={() => openSupport("install")}>Get Footnote</button>
           )}
-          <button className="btn" onClick={retry}>Try again</button>
+          <button type="button" className="btn" onClick={retry}>Try again</button>
         </div>
       </div>
     </div>

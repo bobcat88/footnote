@@ -1,6 +1,8 @@
 // Pure helpers for the Plugins screen (#388): status, policy, sizes, times, consent and upgrade summaries.
 // DOM-free so `node --test` checks every rule; the fields are those of `footnote plugins list|install|upgrade`.
-import { num } from "./format.js";
+import { formatBytes, num } from "./format.js";
+
+export { formatBytes };
 
 /** Badge label and tone for each plugin status. Tone picks the badge colour: ok, warn, bad, info or idle. */
 export const STATUS = {
@@ -39,15 +41,6 @@ export function policyLabel(policy) {
 /** Whether Install may run: not installed, and no company policy forbids it or fails to read. */
 export function canInstall(p) {
   return Boolean(p) && !p.installed && pluginStatus(p) !== "blocked";
-}
-
-/** `44000000` as `44 MB`, `950000` as `950 KB`; unknown as an en dash. */
-export function formatBytes(bytes) {
-  if (typeof bytes !== "number" || !Number.isFinite(bytes) || bytes < 0) return "–";
-  if (bytes >= 1e9) return `${(bytes / 1e9).toFixed(1).replace(/\.0$/, "")} GB`;
-  if (bytes >= 1e6) return `${num(Math.round(bytes / 1e6))} MB`;
-  if (bytes >= 1e3) return `${num(Math.round(bytes / 1e3))} KB`;
-  return `${num(bytes)} B`;
 }
 
 const MONTHS = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];

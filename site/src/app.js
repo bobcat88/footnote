@@ -4,8 +4,12 @@ const canvas = document.getElementById("stream");
 // The decorative canvas starts once the page has loaded and the browser is idle, so text, fonts and layout get the main thread first.
 if (canvas) {
   // Home: the stream into the "1". Product pages (data-scene): their own scene around the lens.
-  const start = () => (canvas.dataset.scene ? import("./scenes.js").then(m => m.initScene(canvas, motion)) : import("./stream.js").then(m => m.initStream(canvas, motion))).then(() => canvas.classList.add("on"));
-  const idle = () => (window.requestIdleCallback || setTimeout)(start, { timeout: 1500 });
+  const start = () =>
+    (canvas.dataset.scene
+      ? import("./scenes.js").then(m => m.initScene(canvas, motion))
+      : import("./stream.js").then(m => m.initStream(canvas, motion))
+    ).then(() => canvas.classList.add("on")).catch(() => {});
+  const idle = () => ("requestIdleCallback" in window ? requestIdleCallback(start, { timeout: 1500 }) : setTimeout(start, 200));
   document.readyState === "complete" ? idle() : addEventListener("load", idle, { once: true });
 }
 
@@ -69,13 +73,27 @@ document.querySelectorAll(".tabs-wrap").forEach(wrap => {
 });
 
 const live = document.getElementById("live");
-document.querySelectorAll(".copy").forEach(b => b.addEventListener("click", () => {
-  const code = b.previousElementSibling;
-  const done = msg => {
-    b.textContent = msg === "Copied" ? "Copied" : "Select and copy";
-    if (live) live.textContent = msg;
-    setTimeout(() => { b.textContent = "Copy"; if (live) live.textContent = ""; }, 1600);
-  };
-  navigator.clipboard.writeText(code.textContent).then(() => done("Copied"))
-    .catch(() => { const r = document.createRange(); r.selectNodeContents(code); const s = getSelection(); s.removeAllRanges(); s.addRange(r); done("Copy failed, text selected"); });
-}));
+document.querySelectorAll(".copy").forEach(b => {
+  let timer;
+  b.addEventListener("click", () => {
+    const code = b.previousElementSibling;
+    const done = msg => {
+      b.textContent = msg === "Copied" ? "Copied" : "Select and copy";
+      if (live) live.textContent = msg;
+      clearTimeout(timer);
+      timer = setTimeout(() => { b.textContent = "Copy"; if (live) live.textContent = ""; }, 1600);
+    };
+    const fallback = () => {
+      try {
+        const r = document.createRange(); r.selectNodeContents(code);
+        const s = getSelection(); s.removeAllRanges(); s.addRange(r);
+      } catch {}
+      done("Copy failed, text selected");
+    };
+    if (navigator.clipboard?.writeText) {
+      navigator.clipboard.writeText(code.textContent).then(() => done("Copied"), fallback);
+    } else {
+      fallback();
+    }
+  });
+});

@@ -1,20 +1,13 @@
 import { useEffect, useId, useLayoutEffect, useRef, useState } from "react";
 import { AlertTriangle, CheckCircle2, GitFork, X } from "lucide-react";
 import { footnote } from "./data.js";
-import { num } from "./format.js";
+import { formatBytes as formatBaseBytes, num } from "./format.js";
 import { PathPill, toast } from "./ui.jsx";
+
+export const formatBytes = (bytes) => formatBaseBytes(bytes, { binary: true });
 
 export const LARGE_REPO_FILES = 5_000;
 export const LARGE_REPO_BYTES = 50 * 1024 * 1024;
-
-/** Format byte volume concisely for repository size previews. */
-export function formatBytes(bytes) {
-  if (typeof bytes !== "number" || !Number.isFinite(bytes) || bytes < 0) return "–";
-  if (bytes < 1024) return `${num(bytes)} B`;
-  if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1).replace(/\.0$/, "")} KB`;
-  if (bytes < 1024 * 1024 * 1024) return `${(bytes / (1024 * 1024)).toFixed(1).replace(/\.0$/, "")} MB`;
-  return `${(bytes / (1024 * 1024 * 1024)).toFixed(2).replace(/\.00$/, "")} GB`;
-}
 
 /** Whether a preview requires explicit extra confirmation before indexing. */
 export function isLargePreview(preview) {

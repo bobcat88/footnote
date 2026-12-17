@@ -58,6 +58,29 @@ export default function Plugins() {
   const externalJob = plugins.some((p) => pluginJob(jobs, p) && !cancelled.has(p.id));
   const polling = Boolean(download) || externalJob;
 
+  useEffect(() => {
+    if (!plugins.length) return;
+    setPanel((cur) => {
+      if (!cur) return cur;
+      const p = plugins.find((x) => x.id === cur.id);
+      if (!p) return null;
+      if (cur.type === "consent" && p.installed) return null;
+      if (cur.type === "remove" && !p.installed) return null;
+      return cur;
+    });
+    setCancelled((prev) => {
+      if (prev.size === 0) return prev;
+      let changed = false;
+      const next = new Set();
+      for (const id of prev) {
+        const p = plugins.find((x) => x.id === id);
+        if (p && pluginJob(jobs, p)) next.add(id);
+        else changed = true;
+      }
+      return changed ? next : prev;
+    });
+  }, [plugins, jobs]);
+
   // A download answers only when it ends: its bytes come from the engine's job list meanwhile.
   useEffect(() => {
     if (!polling) return;

@@ -30,3 +30,22 @@ export function compactNum(n, threshold = 10_000) {
   if (abs >= 999_950) return fmt(abs / 1e6, "M");
   return fmt(abs / 1e3, "K");
 }
+
+/** Format byte sizes (`44000000` as `44 MB` in SI, or `1.8 MB` with `{ binary: true }`). */
+export function formatBytes(bytes, { binary = false } = {}) {
+  if (typeof bytes !== "number" || !Number.isFinite(bytes) || bytes < 0) return "–";
+  if (binary) {
+    if (bytes < 1024) return `${num(bytes)} B`;
+    if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1).replace(/\.0$/, "")} KB`;
+    if (bytes < 1024 * 1024 * 1024) return `${(bytes / (1024 * 1024)).toFixed(1).replace(/\.0$/, "")} MB`;
+    return `${(bytes / (1024 * 1024 * 1024)).toFixed(2).replace(/\.00$/, "")} GB`;
+  }
+  if (bytes >= 1e9) return `${(bytes / 1e9).toFixed(1).replace(/\.0$/, "")} GB`;
+  if (bytes >= 1e6) return `${num(Math.round(bytes / 1e6))} MB`;
+  if (bytes >= 1e3) return `${num(Math.round(bytes / 1e3))} KB`;
+  return `${num(bytes)} B`;
+}
+
+/** Sum all token buckets (input, output, cache read/write) for a usage row. */
+export const sumTokens = (t) =>
+  t ? (t.input ?? 0) + (t.output ?? 0) + (t.cache_read ?? 0) + (t.cache_write_5m ?? 0) + (t.cache_write_1h ?? 0) : 0;
