@@ -151,6 +151,36 @@ fn format_error_note(errors: usize) -> String {
     }
 }
 
+#[cfg(feature = "code")]
+fn resolve_code_db_ancestors(start_dir: &Path) -> Option<(PathBuf, PathBuf)> {
+    for anc in start_dir.ancestors() {
+        if let Ok(db) = crate::app::resolve_code_db(anc)
+            && db.is_file()
+        {
+            return Some((anc.to_path_buf(), db));
+        }
+    }
+    None
+}
+
+#[cfg(feature = "code")]
+fn db_rel_path(db_root: &Path, abs_search: &Path, is_file: bool, hit_file: &str) -> String {
+    if is_file {
+        abs_search
+            .strip_prefix(db_root)
+            .map(|p| p.to_string_lossy().replace('\\', "/"))
+            .unwrap_or_else(|_| hit_file.to_string())
+    } else {
+        match abs_search.strip_prefix(db_root) {
+            Ok(prefix) if !prefix.as_os_str().is_empty() => {
+                let p = prefix.to_string_lossy().replace('\\', "/");
+                format!("{p}/{hit_file}")
+            }
+            _ => hit_file.to_string(),
+        }
+    }
+}
+
 pub fn run(opts: &Options<'_>) -> Result<Value> {
     if opts.pattern.is_empty() {
         bail!("pattern must not be empty");
@@ -164,19 +194,13 @@ pub fn run(opts: &Options<'_>) -> Result<Value> {
         .build(opts.pattern)
         .with_context(|| format!("invalid search pattern: {:?}", opts.pattern))?;
 
-    #[cfg(feature = "code")]
-    let root = if opts.path.is_file() {
-        opts.path.parent().unwrap_or_else(|| Path::new("."))
-    } else {
-        opts.path
-    };
-
     let mut hits: Vec<MatchHit> = Vec::new();
     let absolute = std::path::absolute(opts.path)?;
     footnote_core::no_links(&absolute)
         .map_err(|e| anyhow::anyhow!("refusing to search {}: {e}", opts.path.display()))?;
+    let is_file = opts.path.is_file();
     let mut errors = 0usize;
-    if opts.path.is_file() {
+    if is_file {
         if !FootnoteIgnore::default().ignores(&absolute, false) {
             let rel = opts
                 .path
@@ -315,18 +339,25 @@ pub fn run(opts: &Options<'_>) -> Result<Value> {
     #[cfg(feature = "code")]
     let annotated = {
         let mut count = 0usize;
-        if let Ok(db) = crate::app::code_db(root)
-            && db.is_file()
-        {
-            let matched_files: Vec<String> = hits
+        let search_dir = if is_file {
+            absolute.parent().unwrap_or(absolute.as_path())
+        } else {
+            absolute.as_path()
+        };
+        if let Some((db_root, db)) = resolve_code_db_ancestors(search_dir) {
+            let db_keys: Vec<String> = hits
                 .iter()
-                .map(|h| h.file.clone())
+                .map(|h| db_rel_path(&db_root, &absolute, is_file, &h.file))
+                .collect();
+            let matched_files: Vec<String> = db_keys
+                .iter()
+                .cloned()
                 .collect::<BTreeSet<_>>()
                 .into_iter()
                 .collect();
             let spans = footnote_code::enclosing_symbols(&db, &matched_files);
-            for h in &mut hits {
-                if let Some(file_spans) = spans.get(&h.file)
+            for (h, key) in hits.iter_mut().zip(db_keys) {
+                if let Some(file_spans) = spans.get(&key)
                     && let Some(sym) = format_symbol(file_spans, h.line)
                 {
                     h.symbol = Some(sym);
@@ -410,4 +441,64 @@ pub fn run(opts: &Options<'_>) -> Result<Value> {
         }
     }
     Ok(Value::Null)
+}
+
+#[cfg(all(test, feature = "code"))]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn single_file_and_subdir_grep_walk_ancestors_for_code_db() {
+        let dir = tempfile::tempdir().unwrap();
+        let repo = dir.path().join("repo");
+        let sub = repo.join("src").join("nested");
+        std::fs::create_dir_all(&sub).unwrap();
+        let file = sub.join("alpha.rs");
+        std::fs::write(
+            &file,
+            "pub fn greet_target() -> &'static str {\n    \"needle_token\"\n}\n",
+        )
+        .unwrap();
+
+        let db = crate::app::code_db(&repo).unwrap();
+        if let Some(parent) = db.parent() {
+            std::fs::create_dir_all(parent).unwrap();
+        }
+        footnote_code::index_fast(&repo, &db).unwrap();
+
+        // Single-file grep must walk ancestors to find repo's code.db and map the path to `src/nested/alpha.rs`.
+        let file_out = run(&Options {
+            pattern: "needle_token",
+            path: &file,
+            glob: None,
+            ignore_case: false,
+            fixed_strings: true,
+            limit: 50,
+            json: true,
+        })
+        .unwrap();
+        assert_eq!(file_out["annotated_symbols"], json!(1), "{file_out}");
+        let sym = file_out["matches"][0]["symbol"].as_str().unwrap_or("");
+        assert!(sym.contains("greet_target"), "expected greet_target: {sym}");
+
+        // Subdirectory grep must also walk ancestors to find repo's code.db and annotate matches.
+        let sub_out = run(&Options {
+            pattern: "needle_token",
+            path: &sub,
+            glob: None,
+            ignore_case: false,
+            fixed_strings: true,
+            limit: 50,
+            json: true,
+        })
+        .unwrap();
+        assert_eq!(sub_out["annotated_symbols"], json!(1), "{sub_out}");
+        let sub_sym = sub_out["matches"][0]["symbol"].as_str().unwrap_or("");
+        assert!(
+            sub_sym.contains("greet_target"),
+            "expected greet_target: {sub_sym}"
+        );
+
+        let _ = std::fs::remove_file(&db);
+    }
 }

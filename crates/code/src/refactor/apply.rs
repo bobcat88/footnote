@@ -498,13 +498,45 @@ fn restore_file(
     deleted: bool,
 ) -> Result<()> {
     validate_apply_path(root, canon_root, path, !deleted)?;
-    let mut file = OpenOptions::new()
-        .write(true)
-        .create_new(deleted)
-        .truncate(!deleted)
-        .open(path)?;
-    file.write_all(bytes)?;
-    file.flush()?;
+    let parent = path.parent().context("restore path has no parent")?;
+    footnote_core::no_links(parent)
+        .map_err(|e| anyhow::anyhow!("refusing to restore under `{}`: {e}", parent.display()))?;
+    let mut tmp = tempfile::Builder::new()
+        .prefix(".footnote-rollback-")
+        .suffix(".tmp")
+        .tempfile_in(parent)
+        .with_context(|| {
+            format!(
+                "failed to create rollback temp file for `{}`",
+                path.display()
+            )
+        })?;
+    if !deleted && let Ok(meta) = fs::symlink_metadata(path) {
+        ensure!(
+            !meta.file_type().is_symlink() && !footnote_core::is_link(path),
+            "refusing to restore over symlink `{}`",
+            path.display()
+        );
+        let _ = tmp.as_file().set_permissions(meta.permissions());
+    }
+    tmp.write_all(bytes)
+        .and_then(|()| tmp.flush())
+        .and_then(|()| tmp.as_file().sync_all())
+        .with_context(|| {
+            format!(
+                "failed to write rollback temp file for `{}`",
+                path.display()
+            )
+        })?;
+    validate_apply_path(root, canon_root, path, !deleted)?;
+    if deleted {
+        tmp.persist_noclobber(path)
+            .map_err(|e| e.error)
+            .with_context(|| format!("failed to restore deleted file `{}`", path.display()))?;
+    } else {
+        persist_temp_file(tmp, path)
+            .with_context(|| format!("failed to restore edited file `{}`", path.display()))?;
+    }
     Ok(())
 }
 
@@ -770,5 +802,37 @@ mod tests {
 
         let on_disk = fs::read_to_string(t.path().join("src/lib.rs")).unwrap();
         assert_eq!(on_disk, original);
+    }
+
+    #[test]
+    fn restore_file_replaces_atomically_and_refuses_clobber_on_deleted_restore() {
+        let t = tempfile::tempdir().unwrap();
+        let (_, canon_root) = check_root(t.path()).unwrap();
+        let edited = t.path().join("src/edited.rs");
+        write_file(t.path(), "src/edited.rs", "modified\n");
+
+        // Atomic replacement of an existing edited file leaves no stray temp files.
+        restore_file(t.path(), &canon_root, &edited, b"original\n", false).unwrap();
+        assert_eq!(fs::read_to_string(&edited).unwrap(), "original\n");
+        let leftovers: Vec<_> = fs::read_dir(t.path().join("src"))
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .filter(|e| {
+                e.file_name()
+                    .to_string_lossy()
+                    .starts_with(".footnote-rollback-")
+            })
+            .collect();
+        assert!(
+            leftovers.is_empty(),
+            "leftover rollback temps: {leftovers:?}"
+        );
+
+        // Restoring a deleted file succeeds when absent and refuses to clobber if already present.
+        let deleted = t.path().join("src/deleted.rs");
+        restore_file(t.path(), &canon_root, &deleted, b"restored\n", true).unwrap();
+        assert_eq!(fs::read_to_string(&deleted).unwrap(), "restored\n");
+        assert!(restore_file(t.path(), &canon_root, &deleted, b"overwrite\n", true).is_err());
+        assert_eq!(fs::read_to_string(&deleted).unwrap(), "restored\n");
     }
 }

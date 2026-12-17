@@ -14,7 +14,7 @@
 //! `EXEC PGM=` steps) are reported as `"unreferenced in these sources"`, never as dead
 //! (external JCL, CICS transaction tables, or outside callers may invoke them).
 
-use crate::read::safe_read_source;
+use crate::read::{GuardCtx, GuardReason, MAX_SOURCE_FILE_BYTES, safe_read_source};
 use crate::ts::cobol::{
     ExecBlock, ExecKind, Kind, PROGRAM_SIG, Tok, exec_blocks, label_kind, perform_clause,
     statement_word, tokens,
@@ -23,6 +23,7 @@ use anyhow::{Context, Result};
 use rusqlite::params;
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet, VecDeque};
+use std::io::Read as _;
 use std::path::Path;
 
 /// Human-readable status string for programs with no callers in the indexed workspace.
@@ -164,20 +165,7 @@ pub fn cobol_dead_candidates(db: &Path, root: &Path) -> Result<CobolDeadReport> 
         let analyses = if let Some(cached) = by_file.get(&rel_path) {
             cached.clone()
         } else {
-            let text = match safe_read_source(root, &rel_path) {
-                Ok(g) => g.text,
-                Err(crate::read::GuardReason::InvalidUtf8) => {
-                    // COBOL legacy sources may contain non-UTF-8 comments; safe_read_source already
-                    // verified path containment, non-symlink, regular file, and size cap.
-                    let abs = root.join(&rel_path);
-                    let bytes = std::fs::read(&abs)
-                        .with_context(|| format!("failed to read COBOL file {rel_path}"))?;
-                    String::from_utf8_lossy(&bytes).into_owned()
-                }
-                Err(reason) => {
-                    anyhow::bail!("refused to read {rel_path}: {}", reason.code());
-                }
-            };
+            let text = read_cobol_source_lossy(root, &rel_path)?;
             let parsed = analyze_cobol_source(&text, &rel_path);
             by_file.insert(rel_path.clone(), parsed.clone());
             parsed
@@ -828,6 +816,38 @@ fn analyze_segment(
     }
 }
 
+/// Read a COBOL source file under `root`, allowing lossy UTF-8 decoding for legacy non-UTF-8
+/// comments while still enforcing path containment, `no_links`, and `MAX_SOURCE_FILE_BYTES`.
+fn read_cobol_source_lossy(root: &Path, rel_path: &str) -> Result<String> {
+    match safe_read_source(root, rel_path) {
+        Ok(g) => Ok(g.text),
+        Err(GuardReason::InvalidUtf8) => {
+            let checked = GuardCtx::new(root).check(rel_path).map_err(|reason| {
+                anyhow::anyhow!("refused to read {rel_path}: {}", reason.code())
+            })?;
+            let abs = root.join(rel_path);
+            footnote_core::no_links(&abs)
+                .map_err(|e| anyhow::anyhow!("refused to read {rel_path}: {e}"))?;
+            let mut buf = Vec::with_capacity((checked.meta.len() as usize).min(64 * 1024));
+            std::fs::File::open(&abs)
+                .with_context(|| format!("failed to read COBOL file {rel_path}"))?
+                .take(MAX_SOURCE_FILE_BYTES + 1)
+                .read_to_end(&mut buf)
+                .with_context(|| format!("failed to read COBOL file {rel_path}"))?;
+            if buf.len() as u64 > MAX_SOURCE_FILE_BYTES {
+                anyhow::bail!(
+                    "refused to read {rel_path}: {}",
+                    GuardReason::FileTooLarge.code()
+                );
+            }
+            Ok(String::from_utf8_lossy(&buf).into_owned())
+        }
+        Err(reason) => {
+            anyhow::bail!("refused to read {rel_path}: {}", reason.code());
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1112,5 +1132,32 @@ mod tests {
         assert_eq!(orphan.status, ProgramStatus::UnreferencedInTheseSources);
         assert_eq!(orphan.status_label, "unreferenced in these sources");
         assert_eq!(orphan.callers_count, 0);
+    }
+
+    #[test]
+    fn lossy_cobol_read_accepts_non_utf8_within_limit_and_refuses_oversized() {
+        let dir = tempfile::tempdir().unwrap();
+        let repo = dir.path().join("repo");
+        std::fs::create_dir_all(&repo).unwrap();
+
+        // Valid legacy COBOL with Latin-1 comment byte (0xE9).
+        let mut latin1 = b"       IDENTIFICATION DIVISION.\n      * Comment caf".to_vec();
+        latin1.push(0xE9);
+        latin1.extend_from_slice(b"\n       PROGRAM-ID. LEGACY.\n");
+        std::fs::write(repo.join("legacy.cbl"), &latin1).unwrap();
+
+        let text = read_cobol_source_lossy(&repo, "legacy.cbl").unwrap();
+        assert!(text.contains("PROGRAM-ID. LEGACY."));
+
+        // Oversized non-UTF-8 file must be refused with file_too_large.
+        let mut huge = vec![b'A'; (MAX_SOURCE_FILE_BYTES as usize) + 16];
+        huge[0] = 0xFF;
+        std::fs::write(repo.join("huge.cbl"), &huge).unwrap();
+
+        let err = read_cobol_source_lossy(&repo, "huge.cbl").unwrap_err();
+        assert!(
+            err.to_string().contains("file_too_large"),
+            "unexpected error: {err:#}"
+        );
     }
 }

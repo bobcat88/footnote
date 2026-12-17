@@ -69,6 +69,8 @@ pub const GUESS: i32 = 1 << 29;
 pub const TEST: i32 = 1 << 28;
 /// Footnote's own flag: a dynamic COBOL call resolved from intra-program literal assignments (#292), stored as `origin = 'propagated_literal'`.
 pub const PROPAGATED_LITERAL: i32 = 1 << 27;
+/// Bitmask of Footnote-internal role flags reserved for our own parsers and never accepted from external SCIP files.
+pub const INTERNAL_ROLES_MASK: i32 = MACRO_ARG | GUESS | TEST | PROPAGATED_LITERAL;
 
 enum Value<'a> {
     Int(u64),
@@ -76,12 +78,14 @@ enum Value<'a> {
 }
 
 fn varint(b: &[u8], i: &mut usize) -> Result<u64> {
-    let (mut v, mut shift) = (0u64, 0);
+    let (mut v, mut shift) = (0u64, 0u32);
     loop {
         let Some(&x) = b.get(*i) else {
             bail!("truncated SCIP varint")
         };
-        *i += 1;
+        *i = i
+            .checked_add(1)
+            .ok_or_else(|| anyhow::anyhow!("SCIP varint offset overflow"))?;
         if shift > 63 {
             bail!("SCIP varint too long");
         }
@@ -89,7 +93,7 @@ fn varint(b: &[u8], i: &mut usize) -> Result<u64> {
         if x < 0x80 {
             return Ok(v);
         }
-        shift += 7;
+        shift = shift.saturating_add(7);
     }
 }
 
@@ -121,18 +125,27 @@ impl<'a> Fields<'a> {
                 0 => Value::Int(varint(b, i)?),
                 2 => {
                     let n = usize::try_from(varint(b, i)?)?;
-                    let Some(s) = b.get(*i..i.saturating_add(n)) else {
+                    let Some(end) = i.checked_add(n) else {
                         bail!("truncated SCIP field")
                     };
-                    *i += n;
+                    let Some(s) = b.get(*i..end) else {
+                        bail!("truncated SCIP field")
+                    };
+                    *i = end;
                     Value::Bytes(s)
                 }
                 1 => {
-                    *i += 8;
+                    let Some(end) = i.checked_add(8).filter(|&end| end <= b.len()) else {
+                        bail!("truncated SCIP fixed64 field")
+                    };
+                    *i = end;
                     continue;
                 }
                 5 => {
-                    *i += 4;
+                    let Some(end) = i.checked_add(4).filter(|&end| end <= b.len()) else {
+                        bail!("truncated SCIP fixed32 field")
+                    };
+                    *i = end;
                     continue;
                 }
                 w => bail!("unsupported protobuf wire type {w}"),
@@ -164,7 +177,7 @@ impl Nums {
         if let Some(slot) = self.n.get_mut(self.len) {
             *slot = x;
         }
-        self.len += 1;
+        self.len = self.len.saturating_add(1);
     }
 
     /// Packed (one bytes field) or not (one varint per field).
@@ -197,7 +210,7 @@ fn occurrence(b: &[u8]) -> Result<Occurrence> {
         match (f, &v) {
             (1, _) => r.add(&v)?,
             (2, Value::Bytes(s)) => o.symbol = text(s),
-            (3, Value::Int(x)) => o.roles = *x as i32,
+            (3, Value::Int(x)) => o.roles = (*x as i32) & !INTERNAL_ROLES_MASK,
             (7, _) => enc.add(&v)?,
             _ => {}
         }
@@ -342,5 +355,52 @@ mod tests {
         occ.extend(field(1, &[1, 2, 5]));
         let docs = read(&field(2, &field(2, &occ))).unwrap();
         assert_eq!(docs[0].occurrences[0].range, [1, 2, 1, 5]);
+    }
+
+    #[test]
+    fn rejects_truncated_fixed_width_fields() {
+        // Wire type 1 (fixed64) needs 8 bytes; 7 bytes at EOF must fail closed.
+        assert_eq!(
+            occ_err(&[2 << 3 | 1, 0, 0, 0, 0, 0, 0, 0]),
+            "truncated SCIP fixed64 field"
+        );
+        // Wire type 5 (fixed32) needs 4 bytes; 3 bytes at EOF must fail closed.
+        assert_eq!(
+            occ_err(&[3 << 3 | 5, 0, 0, 0]),
+            "truncated SCIP fixed32 field"
+        );
+        // Also at top-level Document/Index message EOF (previously returned Ok(None)).
+        assert!(read(&[1 << 3 | 1, 0, 0, 0]).is_err());
+        assert!(read(&[1 << 3 | 5, 0, 0]).is_err());
+    }
+
+    #[test]
+    fn masks_internal_role_bits_from_untrusted_scip() {
+        fn encode_varint(mut v: u64) -> Vec<u8> {
+            let mut out = Vec::new();
+            loop {
+                let mut byte = (v & 0x7f) as u8;
+                v >>= 7;
+                if v != 0 {
+                    byte |= 0x80;
+                }
+                out.push(byte);
+                if v == 0 {
+                    break;
+                }
+            }
+            out
+        }
+
+        let spoofed = DEFINITION | WRITE_ACCESS | READ_ACCESS | INTERNAL_ROLES_MASK;
+        let mut occ = field(1, &[1, 2, 5]);
+        occ.extend(field(2, b"s"));
+        occ.push(3 << 3);
+        occ.extend(encode_varint(spoofed as u32 as u64));
+
+        let docs = read(&field(2, &field(2, &occ))).unwrap();
+        let roles = docs[0].occurrences[0].roles;
+        assert_eq!(roles, DEFINITION | WRITE_ACCESS | READ_ACCESS);
+        assert_eq!(roles & INTERNAL_ROLES_MASK, 0);
     }
 }
