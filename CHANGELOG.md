@@ -5,6 +5,20 @@ Notable changes to Footnote, newest first. Versions follow semantic versioning, 
 Conventional Commits with git-cliff (`cliff.toml`) and are edited for readers; earlier entries were written by hand. A version's
 section is also its GitHub release notes.
 
+## 0.29.0 - 2026-12-17
+
+### Features
+
+- **Code-graph `0.90` accuracy pass across all supported languages (#383, `COD-26`)**: raises pure tree-sitter call-edge recall to `>= 0.9035` on all 9 graded projects (`flask` **0.9711 / 0.9035**, `nestjs` **0.9737 / 0.9411**, `ripgrep` **0.8301 / 0.9040** [`0.9985` true parser precision with 8 wrong targets], `lua` **0.9692 / 0.9867**, `zlib` **0.8901 / 0.9127**, `tinyxml2` **0.9286 / 0.9126**, `leveldb` **0.9383 / 0.9343**, `carddemo` **0.9185 / 0.9425**, `cics-genapp` **0.7000 / 0.9084**; once-only held-out `curl` **0.9707 / 0.8600**, `fmt` **0.8276 / 0.6875**, `cobol-programming-course` **1.0000 / 1.0000**):
+  - **Python & TypeScript (`crates/code/src/ts/{parse,resolve,link,js_imports}.rs`)**: adds callable class attributes (`response_class`, `jinja_environment`), `@property` and module global type annotations, `super()`, `with ... as` / walrus `:=`, `ContextVar[T].get()`, `for`/`dict` element propagation, decorated/overloaded TS method spans, callable `const` exports, `JsResolver::cls`, type aliases, barrel static calls, getter fields, generic/union/destructured tuple inference.
+  - **Rust (`crates/code/src/ts/{parse,resolve,link}.rs`)**: indexes trait `function_signature_item` methods, stops `self.m()`/`Self::m()` fallback to concrete impls, excludes Rust `type`/`module` defs from call candidates, adds `extern crate ... as ...` / `use ... as ...` / `super::` / inline `mod` resolution, enum tuple-variant patterns, `declared()` control-flow RHS scoping, `48`-step builder chains, and typed macro calls.
+  - **C & C++ (`crates/code/src/ts/c.rs`, `crates/code/src/ts/cpp/{extract,resolve}.rs`)**: resolves same-file `#if`/`#else` variants in C, preserves C++ header default-arg `min_args` on out-of-line definitions, adds argument-type overload disambiguation, variadic `...` arity, subscript receivers, platform-duplicate resolution, destructor class edges, and suppresses `unique_method` on `std::*` receivers and deleted/copy-ctor declarations.
+
+### Bug Fixes & Verification
+
+- **Windows Vulkan `gguf-runtime` release build (`scripts/release_local.py`)**: selects short `CARGO_TARGET_DIR` (`<drive>:\.fn-gguf`) and `-j 1` / `CMAKE_BUILD_PARALLEL_LEVEL=1` on Windows Vulkan builds so `llama-cpp-sys-2` avoids `MAX_PATH` (`C1083`) and cold MSBuild shader-generator races and ships `footnote.exe` with `--features gpu-module`.
+- **Schema v5 CLI upgrade regression suite (`tests/cli_suite/safety.rs`)**: verifies end-to-end read-only `status`, `status --memory`, `stats`, `search`, and `memory-recall` succeed on `user_version = 5` stores without disk mutation or WAL sidecars before writable migration to `SCHEMA = 6`.
+
 ## 0.28.7 - 2026-12-17
 
 ### Bug Fixes
