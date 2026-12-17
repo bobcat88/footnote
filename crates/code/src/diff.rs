@@ -1,0 +1,658 @@
+use super::{
+    GuardReason, ImpactCaller, annotated, block, open_reader, origin, read, stakes,
+    walk_impact_callers,
+};
+use anyhow::{Context, Result, bail};
+use rusqlite::OptionalExtension;
+use serde_json::{Value, json};
+use std::collections::{HashMap, HashSet};
+use std::path::Path;
+
+/// Change kind of a file parsed from unified diff output (#85).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DiffStatus {
+    Modified,
+    Added,
+    Deleted,
+}
+
+impl DiffStatus {
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::Modified => "modified",
+            Self::Added => "added",
+            Self::Deleted => "deleted",
+        }
+    }
+}
+
+/// One unified diff hunk header (`@@ -old_start,old_count +new_start,new_count @@`) (#85).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DiffHunk {
+    pub old_start: i64,
+    pub old_count: i64,
+    pub new_start: i64,
+    pub new_count: i64,
+}
+
+/// One changed file and its unified diff hunks (#85).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DiffFile {
+    pub path: String,
+    pub status: DiffStatus,
+    pub hunks: Vec<DiffHunk>,
+    pub(crate) hunk_lines: Vec<String>,
+}
+
+pub(crate) const MAX_HUNK_LINES_PER_FILE: usize = 512;
+pub(crate) const MAX_HUNK_LINE_BYTES: usize = 512;
+
+pub(crate) fn unquote_git_path(raw: &str) -> String {
+    let trimmed = raw.trim();
+    let Some(inner) = trimmed.strip_prefix('"').and_then(|s| s.strip_suffix('"')) else {
+        return trimmed.to_string();
+    };
+    let mut out = String::with_capacity(inner.len());
+    let mut chars = inner.chars();
+    while let Some(c) = chars.next() {
+        if c == '\\' {
+            match chars.next() {
+                Some('\\') => out.push('\\'),
+                Some('"') => out.push('"'),
+                Some('t') => out.push('\t'),
+                Some('n') => out.push('\n'),
+                Some('r') => out.push('\r'),
+                Some(other) => {
+                    out.push('\\');
+                    out.push(other);
+                }
+                None => out.push('\\'),
+            }
+        } else {
+            out.push(c);
+        }
+    }
+    out
+}
+
+pub(crate) fn parse_diff_header_path(raw: &str, prefix: &str) -> Option<String> {
+    let raw = raw.trim_end_matches('\r');
+    // Unquoted GNU/git diffs may carry a trailing tab timestamp; quoted paths keep spaces/tabs inside quotes.
+    let raw = if raw.starts_with('"') {
+        raw
+    } else {
+        raw.split('\t').next().unwrap_or(raw)
+    };
+    if raw == "/dev/null" {
+        return None;
+    }
+    let unquoted = unquote_git_path(raw);
+    let stripped = unquoted.strip_prefix(prefix).unwrap_or(&unquoted);
+    let norm = stripped.replace('\\', "/");
+    let norm = norm.trim_start_matches("./");
+    (!norm.is_empty()).then(|| norm.to_string())
+}
+
+pub(crate) fn parse_hunk_range(spec: &str) -> Option<(i64, i64)> {
+    if let Some((start, count)) = spec.split_once(',') {
+        Some((start.parse().ok()?, count.parse().ok()?))
+    } else {
+        Some((spec.parse().ok()?, 1))
+    }
+}
+
+pub(crate) fn parse_hunk_header(line: &str) -> Option<DiffHunk> {
+    let rest = line.strip_prefix("@@ -")?;
+    let end = rest.find(" @@")?;
+    let body = &rest[..end];
+    let (old_part, new_part) = body.split_once(' ')?;
+    let new_part = new_part.strip_prefix('+')?;
+    let (old_start, old_count) = parse_hunk_range(old_part)?;
+    let (new_start, new_count) = parse_hunk_range(new_part)?;
+    Some(DiffHunk {
+        old_start,
+        old_count,
+        new_start,
+        new_count,
+    })
+}
+
+/// Parse `git diff --unified=0` output into deterministically sorted file entries and hunk ranges (#85).
+#[must_use]
+pub fn parse_unified_diff(diff: &str) -> Vec<DiffFile> {
+    let mut by_path: std::collections::BTreeMap<String, DiffFile> =
+        std::collections::BTreeMap::new();
+    let mut old_path: Option<String> = None;
+    let mut new_path: Option<String> = None;
+    let mut saw_headers = false;
+    let mut hunks: Vec<DiffHunk> = Vec::new();
+    let mut hunk_lines: Vec<String> = Vec::new();
+
+    let flush = |by_path: &mut std::collections::BTreeMap<String, DiffFile>,
+                 old_path: &mut Option<String>,
+                 new_path: &mut Option<String>,
+                 saw_headers: &mut bool,
+                 hunks: &mut Vec<DiffHunk>,
+                 hunk_lines: &mut Vec<String>| {
+        if *saw_headers {
+            let resolved = match (old_path.take(), new_path.take()) {
+                (None, Some(new)) => Some((new, DiffStatus::Added)),
+                (Some(old), None) => Some((old, DiffStatus::Deleted)),
+                (Some(_), Some(new)) => Some((new, DiffStatus::Modified)),
+                (None, None) => None,
+            };
+            if let Some((path, status)) = resolved {
+                let entry = by_path.entry(path.clone()).or_insert_with(|| DiffFile {
+                    path,
+                    status,
+                    hunks: Vec::new(),
+                    hunk_lines: Vec::new(),
+                });
+                entry.status = status;
+                entry.hunks.append(hunks);
+                let remaining = MAX_HUNK_LINES_PER_FILE.saturating_sub(entry.hunk_lines.len());
+                entry
+                    .hunk_lines
+                    .extend(hunk_lines.drain(..).take(remaining));
+            }
+        }
+        *old_path = None;
+        *new_path = None;
+        *saw_headers = false;
+        hunks.clear();
+        hunk_lines.clear();
+    };
+
+    // Lines the current hunk header still owes: they are body, whatever their first characters are (#503).
+    let (mut old_left, mut new_left) = (0_i64, 0_i64);
+
+    for line in diff.lines() {
+        if old_left > 0 || new_left > 0 {
+            let body = if let Some(b) = line.strip_prefix('-').filter(|_| old_left > 0) {
+                old_left -= 1;
+                Some(b)
+            } else if let Some(b) = line.strip_prefix('+').filter(|_| new_left > 0) {
+                new_left -= 1;
+                Some(b)
+            } else if line.starts_with(' ') || line.is_empty() {
+                old_left = (old_left - 1).max(0);
+                new_left = (new_left - 1).max(0);
+                Some("")
+            } else if line.starts_with('\\') {
+                // "\ No newline at end of file" belongs to the hunk but is not a line.
+                continue;
+            } else {
+                // Counts disagree with the diff: stop trusting them and parse the line as a header.
+                old_left = 0;
+                new_left = 0;
+                None
+            };
+            if let Some(body) = body {
+                if hunk_lines.len() < MAX_HUNK_LINES_PER_FILE {
+                    let trimmed = body.trim();
+                    if !trimmed.is_empty() {
+                        let end =
+                            trimmed.floor_char_boundary(MAX_HUNK_LINE_BYTES.min(trimmed.len()));
+                        hunk_lines.push(trimmed[..end].to_string());
+                    }
+                }
+                continue;
+            }
+        }
+        if line.starts_with("diff --git ") {
+            flush(
+                &mut by_path,
+                &mut old_path,
+                &mut new_path,
+                &mut saw_headers,
+                &mut hunks,
+                &mut hunk_lines,
+            );
+            continue;
+        }
+        if let Some(rest) = line.strip_prefix("--- ") {
+            // A non-git unified diff can start directly at `--- ` without a `diff --git ` banner.
+            if saw_headers && (new_path.is_some() || !hunks.is_empty()) {
+                flush(
+                    &mut by_path,
+                    &mut old_path,
+                    &mut new_path,
+                    &mut saw_headers,
+                    &mut hunks,
+                    &mut hunk_lines,
+                );
+            }
+            old_path = parse_diff_header_path(rest, "a/");
+            saw_headers = true;
+            continue;
+        }
+        if let Some(rest) = line.strip_prefix("+++ ") {
+            new_path = parse_diff_header_path(rest, "b/");
+            saw_headers = true;
+            continue;
+        }
+        if saw_headers && let Some(h) = parse_hunk_header(line) {
+            old_left = h.old_count.max(0);
+            new_left = h.new_count.max(0);
+            hunks.push(h);
+        }
+    }
+    flush(
+        &mut by_path,
+        &mut old_path,
+        &mut new_path,
+        &mut saw_headers,
+        &mut hunks,
+        &mut hunk_lines,
+    );
+    by_path.into_values().collect()
+}
+
+pub(crate) fn hunk_matches_symbol(start: i64, count: i64, line: i64, end_line: i64) -> bool {
+    if count > 0 {
+        let end = start + count - 1;
+        line <= end && start <= end_line
+    } else {
+        start > 0 && line <= start && start < end_line
+    }
+}
+
+pub(crate) fn hunk_contained_in_symbol(start: i64, count: i64, line: i64, end_line: i64) -> bool {
+    if count > 0 {
+        let end = start + count - 1;
+        line <= start && end <= end_line
+    } else {
+        start > 0 && line <= start && start < end_line
+    }
+}
+
+/// Indexes into `spans` (`(line, end_line)` of a file's definitions) of the definitions a hunk touches: each one it
+/// overlaps, except a definition holding a tighter one that contains the whole hunk (#85, #417).
+pub(crate) fn hunk_symbol_indexes(spans: &[(i64, i64)], start: i64, count: i64) -> Vec<usize> {
+    let overlapping: Vec<usize> = (0..spans.len())
+        .filter(|&i| hunk_matches_symbol(start, count, spans[i].0, spans[i].1))
+        .collect();
+    overlapping
+        .iter()
+        .copied()
+        .filter(|&i| {
+            let (line, end) = spans[i];
+            !overlapping.iter().any(|&j| {
+                let (inner_line, inner_end) = spans[j];
+                line <= inner_line
+                    && inner_end <= end
+                    && (inner_end - inner_line) < (end - line)
+                    && hunk_contained_in_symbol(start, count, inner_line, inner_end)
+            })
+        })
+        .collect()
+}
+
+pub(crate) fn hunk_display_range(h: DiffHunk, status: DiffStatus) -> [i64; 2] {
+    if status == DiffStatus::Deleted || (h.new_count == 0 && h.old_count > 0) {
+        let end = if h.old_count > 0 {
+            h.old_start + h.old_count - 1
+        } else {
+            h.old_start
+        };
+        [h.old_start, end]
+    } else {
+        let end = if h.new_count > 0 {
+            h.new_start + h.new_count - 1
+        } else {
+            h.new_start
+        };
+        [h.new_start, end]
+    }
+}
+
+/// `filter.<driver>.clean|smudge|process=` overrides for every driver the repository or user config
+/// defines (#506). `git diff` against the working tree runs `clean` on each changed file, and the command
+/// is chosen by the scanned repository's `.git/config`. An empty command makes git skip the filter.
+/// shortcut: a failed config listing yields no overrides; the diff then runs as before, which only
+/// matters for a repository that already defines a filter.
+pub(crate) fn filter_driver_overrides(root: &Path) -> Vec<String> {
+    let Ok(out) = footnote_core::git_command(root)
+        .and_then(|mut cmd| cmd.args(["config", "--list", "--name-only", "-z"]).output())
+    else {
+        return Vec::new();
+    };
+    let mut seen = std::collections::BTreeSet::new();
+    String::from_utf8_lossy(&out.stdout)
+        .split(' ')
+        .filter_map(|name| {
+            let (driver, var) = name.strip_prefix("filter.")?.rsplit_once('.')?;
+            (!driver.is_empty() && matches!(var, "clean" | "smudge" | "process"))
+                .then(|| format!("filter.{driver}.{var}="))
+        })
+        .filter(|ov| seen.insert(ov.clone()))
+        .collect()
+}
+
+/// Run read-only `git diff --unified=0` inside `root` against `HEAD` (working tree) or `base`,
+/// returning `(unified_diff, untracked_files)` (#85).
+pub(crate) fn git_diff(root: &Path, base: Option<&str>) -> Result<(String, Vec<String>)> {
+    if !root.is_dir() {
+        bail!("{}: project folder does not exist", root.display());
+    }
+    let inside = footnote_core::git_command(root)
+        .context("failed to locate git; ensure git is installed and on PATH")?
+        .args(["rev-parse", "--is-inside-work-tree"])
+        .output()
+        .context("failed to run git; ensure git is installed and on PATH")?;
+    if !inside.status.success() || String::from_utf8_lossy(&inside.stdout).trim() != "true" {
+        bail!(
+            "{}: not a git repository; run inside a git checkout or pass a symbol name instead of --diff",
+            root.display()
+        );
+    }
+    let base = base.map(str::trim).filter(|s| !s.is_empty());
+    if let Some(b) = base
+        && (b.starts_with('-') || b.chars().any(char::is_control))
+    {
+        bail!("invalid git diff base ref {b:?}");
+    }
+    let mut cmd = footnote_core::git_command(root)?;
+    for ov in filter_driver_overrides(root) {
+        cmd.args(["-c", &ov]);
+    }
+    cmd.args([
+        "-c",
+        "core.quotepath=false",
+        "-c",
+        "diff.mnemonicPrefix=false",
+        "-c",
+        "diff.noprefix=false",
+        "diff",
+        "--unified=0",
+        "--no-color",
+        "--no-ext-diff",
+        "--no-textconv",
+        "--relative",
+    ]);
+    if let Some(b) = base {
+        cmd.args([b, "--"]);
+    } else {
+        let has_head = footnote_core::git_command(root)
+            .and_then(|mut cmd| {
+                cmd.args(["rev-parse", "--verify", "--quiet", "HEAD"])
+                    .output()
+            })
+            .is_ok_and(|o| o.status.success());
+        if has_head {
+            cmd.args(["HEAD", "--"]);
+        } else {
+            cmd.args(["--cached", "--"]);
+        }
+    }
+    let out = cmd.output().context("failed to run git diff")?;
+    if !out.status.success() {
+        let err = String::from_utf8_lossy(&out.stderr).trim().to_string();
+        let target = base.unwrap_or("HEAD");
+        bail!("git diff failed for {target:?}: {err}");
+    }
+    let mut untracked = Vec::new();
+    if base.is_none()
+        && let Ok(u) = footnote_core::git_command(root).and_then(|mut cmd| {
+            cmd.args([
+                "-c",
+                "core.quotepath=false",
+                "ls-files",
+                "--others",
+                "--exclude-standard",
+            ])
+            .output()
+        })
+        && u.status.success()
+    {
+        for line in String::from_utf8_lossy(&u.stdout).lines() {
+            let p = unquote_git_path(line).replace('\\', "/");
+            let p = p.trim_start_matches("./");
+            if !p.is_empty() {
+                untracked.push(p.to_string());
+            }
+        }
+        untracked.sort();
+        untracked.dedup();
+    }
+    Ok((String::from_utf8_lossy(&out.stdout).into_owned(), untracked))
+}
+
+/// Map parsed diff hunks to enclosing symbols in `db` and compute external callers outside the diff set (#85).
+pub fn impact_from_diff(
+    db: &Path,
+    root: Option<&Path>,
+    diff_files: &[DiffFile],
+    base: Option<&str>,
+    untracked_files: &[String],
+    depth: usize,
+    limit: usize,
+) -> Result<Value> {
+    let c = open_reader(db)?;
+    let mut file_stmt = c.prepare("SELECT id, sha256 FROM files WHERE path = ?1")?;
+    let mut sym_stmt = c.prepare(
+        "SELECT id, name, kind, line, end_line
+         FROM symbols
+         WHERE file_id = ?1 AND kind != 'module'
+         ORDER BY line, end_line, name, id",
+    )?;
+
+    #[derive(Clone)]
+    struct IndexedSym {
+        id: i64,
+        name: String,
+        kind: String,
+        path: String,
+        line: i64,
+        end_line: i64,
+    }
+
+    let mut changed_files_json = Vec::new();
+    let mut changed_syms: Vec<IndexedSym> = Vec::new();
+    let mut changed_sym_seen: HashSet<i64> = HashSet::new();
+    let mut stale: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
+
+    let guard = root.map(read::GuardCtx::new);
+    for df in diff_files {
+        let path = df.path.replace('\\', "/");
+        let hunks_json: Vec<[i64; 2]> = df
+            .hunks
+            .iter()
+            .map(|h| hunk_display_range(*h, df.status))
+            .collect();
+        let file_row: Option<(i64, String)> = file_stmt
+            .query_row([&path], |r| Ok((r.get(0)?, r.get(1)?)))
+            .optional()?;
+        let mut file_matched: Vec<IndexedSym> = Vec::new();
+        if let Some((file_id, indexed_sha)) = file_row {
+            let disk = guard
+                .as_ref()
+                .filter(|_| indexed_sha.len() == 64)
+                .map(|g| g.read(&path));
+            let changed = matches!(&disk, Some(Ok(now)) if now.sha256 != indexed_sha);
+            // A deleted file is its diff status's to report. One the guarded read refuses (a link, over the size cap, not
+            // text, outside the root) cannot be vouched for: stale, though nothing says its lines moved.
+            let unverified = matches!(disk, Some(Err(reason)) if reason != GuardReason::Missing);
+            if changed
+                || unverified
+                || (df.status == DiffStatus::Deleted && indexed_sha.len() == 64)
+            {
+                stale.insert(path.clone());
+            }
+            // When the graph was indexed before uncommitted working-tree edits, its line numbers match the old side of the diff.
+            let use_old_ranges =
+                df.status == DiffStatus::Deleted || (df.status == DiffStatus::Modified && changed);
+            let syms: Vec<IndexedSym> = sym_stmt
+                .query_map([file_id], |r| {
+                    Ok(IndexedSym {
+                        id: r.get(0)?,
+                        name: r.get(1)?,
+                        kind: r.get(2)?,
+                        path: path.clone(),
+                        line: r.get(3)?,
+                        end_line: r.get(4)?,
+                    })
+                })?
+                .collect::<rusqlite::Result<_>>()?;
+            let spans: Vec<(i64, i64)> = syms.iter().map(|s| (s.line, s.end_line)).collect();
+            let mut matched_ids: HashSet<i64> = HashSet::new();
+            for h in &df.hunks {
+                let (start, count) = if use_old_ranges {
+                    (h.old_start, h.old_count)
+                } else {
+                    (h.new_start, h.new_count)
+                };
+                for i in hunk_symbol_indexes(&spans, start, count) {
+                    if matched_ids.insert(syms[i].id) {
+                        file_matched.push(syms[i].clone());
+                    }
+                }
+            }
+            file_matched.sort_by(|a, b| {
+                a.line
+                    .cmp(&b.line)
+                    .then(a.end_line.cmp(&b.end_line))
+                    .then(a.name.cmp(&b.name))
+                    .then(a.id.cmp(&b.id))
+            });
+            for sym in &file_matched {
+                if changed_sym_seen.insert(sym.id) {
+                    changed_syms.push(sym.clone());
+                }
+            }
+        }
+        changed_files_json.push(json!({
+            "path": path,
+            "status": df.status.as_str(),
+            "hunks": hunks_json,
+            "symbols": file_matched.iter().map(|s| json!({
+                "name": s.name,
+                "kind": s.kind,
+                "lines": [s.line, s.end_line],
+            })).collect::<Vec<_>>(),
+        }));
+    }
+
+    changed_syms.sort_by(|a, b| {
+        a.path
+            .cmp(&b.path)
+            .then(a.line.cmp(&b.line))
+            .then(a.end_line.cmp(&b.end_line))
+            .then(a.name.cmp(&b.name))
+            .then(a.id.cmp(&b.id))
+    });
+
+    // Seed BFS with every symbol in the diff so diff-internal callers are excluded from external blast radius.
+    let seeds: Vec<i64> = changed_syms.iter().map(|s| s.id).collect();
+    let (callers, graded) = walk_impact_callers(&c, &seeds, depth, limit)?;
+
+    let files: std::collections::BTreeSet<&str> = callers.iter().map(|c| c.path.as_str()).collect();
+    let blocks: std::collections::BTreeSet<String> = files.iter().map(|f| block(f, 2)).collect();
+    let ext_callers: Vec<Value> = callers
+        .iter()
+        .filter(|c| !c.is_test)
+        .take(limit)
+        .map(ImpactCaller::to_json)
+        .collect();
+    let ext_tests: Vec<Value> = callers
+        .iter()
+        .filter(|c| c.is_test)
+        .take(limit)
+        .map(ImpactCaller::to_json)
+        .collect();
+    let caller_count = callers.iter().filter(|c| !c.is_test).count();
+    let test_count = callers.iter().filter(|c| c.is_test).count();
+
+    let sym_pkg_by_id: HashMap<i64, String> = changed_syms
+        .iter()
+        .map(|s| (s.id, stakes::package_root(&s.path)))
+        .collect();
+    let mut cross_crate_ids: HashSet<i64> = HashSet::new();
+    for caller in callers.iter().filter(|c| !c.is_test) {
+        let caller_pkg = stakes::package_root(&caller.path);
+        for &seed_id in &caller.seed_ids {
+            if let Some(sym_pkg) = sym_pkg_by_id.get(&seed_id)
+                && caller_pkg != *sym_pkg
+            {
+                cross_crate_ids.insert(seed_id);
+            }
+        }
+    }
+    let changed_symbol_infos: Vec<stakes::ChangedSymbolInfo<'_>> = changed_syms
+        .iter()
+        .map(|s| stakes::ChangedSymbolInfo {
+            name: &s.name,
+            path: &s.path,
+        })
+        .collect();
+    let cross_crate_symbols: Vec<stakes::ChangedSymbolInfo<'_>> = changed_syms
+        .iter()
+        .filter(|s| cross_crate_ids.contains(&s.id))
+        .map(|s| stakes::ChangedSymbolInfo {
+            name: &s.name,
+            path: &s.path,
+        })
+        .collect();
+    let high_stakes_all = stakes::classify_high_stakes(&stakes::StakesInput {
+        root,
+        diff_files,
+        untracked_files,
+        changed_symbols: &changed_symbol_infos,
+        cross_crate_symbols: &cross_crate_symbols,
+    });
+    let high_stakes_cap = limit.min(stakes::MAX_HIGH_STAKES_ENTRIES);
+    let high_stakes_bounded: Vec<Value> = high_stakes_all
+        .iter()
+        .take(high_stakes_cap)
+        .map(stakes::HighStakesEntry::to_bounded_json)
+        .collect();
+
+    Ok(json!({
+        "mode": "diff",
+        "base": base,
+        "depth": depth.max(1),
+        "origin": origin(&c)?,
+        "changed_files": changed_files_json,
+        "changed_symbols": changed_syms.iter().map(|s| json!({
+            "name": s.name,
+            "kind": s.kind,
+            "path": s.path,
+            "lines": [s.line, s.end_line],
+        })).collect::<Vec<_>>(),
+        "callers": ext_callers,
+        "tests": ext_tests,
+        "files": files,
+        "blocks": blocks,
+        "untracked_files": untracked_files,
+        "stale": stale,
+        "needs_plan_review": !high_stakes_all.is_empty(),
+        "high_stakes": high_stakes_bounded,
+        "counts": {
+            "changed_files": diff_files.len(),
+            "changed_symbols": changed_syms.len(),
+            "callers": caller_count,
+            "tests": test_count,
+            "files": files.len(),
+            "compiler_links": graded.0,
+            "resolved_links": graded.1,
+            "high_stakes": high_stakes_all.len(),
+        },
+    }))
+}
+
+/// Blast-radius of pending git edits (`base = None` for working tree against HEAD, or a git ref/range) (#85).
+pub fn impact_diff(
+    db: &Path,
+    root: &Path,
+    base: Option<&str>,
+    depth: usize,
+    limit: usize,
+) -> Result<Value> {
+    let base = base.map(str::trim).filter(|s| !s.is_empty());
+    let (diff_text, untracked) = git_diff(root, base)?;
+    let diff_files = parse_unified_diff(&diff_text);
+    annotated(
+        db,
+        impact_from_diff(db, Some(root), &diff_files, base, &untracked, depth, limit),
+    )
+}

@@ -1,0 +1,2640 @@
+use super::{
+    Base, Call, Def, Document, FactsCache, FieldSpec, FileFacts, JS_CONSTRUCTOR, JS_REEXPORTS,
+    Lang, MAX_FILE, PyAll, PyImport, RUST_FIELDS, RUST_PATH_CALLS, ReExport, Seen, SmallVec, Step,
+    TsConfigMap, bfs_bounded, bindings, c, cobol, cpp, cpp_plugin, grammar, hlasm, jcl, lang_of,
+    link, load_tsconfigs, macro_calls, mtime_ns, py_module_name, python_all, python_imports,
+    qualifier, range, reexport_of, resolve, safe_read_repo_bytes, safe_read_repo_file,
+    strip_js_ext, truncate_sig,
+};
+use rustc_hash::{FxHashMap, FxHashSet};
+use std::path::Path;
+use streaming_iterator::StreamingIterator;
+use tree_sitter::{Language, Node, Parser, Query, QueryCursor, Tree};
+
+/// Stable text of the project's closure macros: Rust facts extracted under another set are read again.
+pub(super) fn macro_fingerprint(macros: &FxHashMap<String, bool>) -> String {
+    let mut v: Vec<String> = macros.iter().map(|(n, t)| format!("{n}={t}")).collect();
+    v.sort();
+    v.join(",")
+}
+
+/// What the load stage read: the files under the caps with their stamps, and the project-wide facts found beside them.
+pub(super) struct Loaded {
+    pub(super) files: Vec<(String, Lang, Vec<u8>)>,
+    pub(super) seen: Vec<Seen>,
+    pub(super) tsconfigs: TsConfigMap,
+    /// Rust workspace crates by the name code uses (`footnote_core`) -> their folder (`crates/core/`).
+    pub(super) crates: FxHashMap<String, String>,
+    /// JavaScript and TypeScript files by their path without extension.
+    pub(super) js_stems: FxHashSet<String>,
+    pub(super) truncated: Option<&'static str>,
+}
+
+/// What the extract stage read from the files, merged in file order: definitions and calls with file indexes, and the
+/// per-file tables (imports, re-exports, fields, supertypes) indexed by file.
+pub(super) struct Extracted {
+    pub(super) cpp: FxHashMap<usize, cpp::Facts>,
+    pub(super) defs: Vec<Def>,
+    pub(super) calls: Vec<Call>,
+    pub(super) imports: Vec<FxHashMap<String, String>>, // file -> bound name -> module
+    pub(super) top_imports: Vec<FxHashSet<String>>,
+    pub(super) conflicting: Vec<FxHashSet<String>>,
+    /// file -> its `export ... from` statements, and the names bound by `import * as ns` (a namespace, not a class).
+    pub(super) reexports: Vec<Vec<ReExport>>,
+    pub(super) namespaces: Vec<FxHashSet<String>>,
+    /// Python, per file: the names its imports bind (with the name each takes from its module) and its `__all__` (#411).
+    pub(super) py_imports: Vec<Vec<PyImport>>,
+    pub(super) py_all: Vec<PyAll>,
+    /// Per-class fields, (file, class, field) -> declarations/assignments: one step of a receiver chain (`self.store.save()`).
+    pub(super) raw_fields: FieldMap,
+    /// Every field name declared or assigned on (file, class), including untyped ones, so it hides an inherited method.
+    pub(super) field_names: FxHashSet<(usize, String, String)>,
+    /// Inheritance: (file, class) -> the types a class or interface extends or implements.
+    pub(super) supers: FxHashMap<(usize, String), Vec<String>>,
+    /// Rust trait relations as written: (file, an `impl`'s type or a trait, the trait it implements or the supertrait) (#406).
+    pub(super) rust_links: Vec<(usize, String, String)>,
+    pub(super) cobol_field_refs: Vec<cobol::FieldRef>,
+}
+
+/// A finished parser build, before `index_with` hands it on: `rules` is every link with the rule that made it.
+pub(super) struct Built {
+    pub(super) docs: Vec<Document>,
+    pub(super) resolved: usize,
+    pub(super) rules: Vec<String>,
+    pub(super) seen: Vec<Seen>,
+    pub(super) truncated: Option<&'static str>,
+}
+
+/// The build, in stages: `load` the files, `extract` each file's facts (cached or parsed), index them into tables and
+/// resolvers (`resolve.rs`), and link every call over them (`link.rs`).
+pub(super) fn parse(
+    root: &Path,
+    project: &str,
+    all: Vec<String>,
+    cache: &mut dyn FactsCache,
+    max_files: usize,
+    max_bytes: u64,
+    record_rules: bool,
+) -> anyhow::Result<Built> {
+    let guesses = std::env::var_os("FOOTNOTE_CODE_GUESSES").is_some_and(|v| v == "1");
+    let loaded = load(root, all, max_files, max_bytes);
+    let facts = extract_all(&loaded.files, &loaded.seen, cache);
+    let tables = resolve::Tables::new(&loaded, &facts);
+    let resolver = resolve::Resolver::new(&tables, &facts.rust_links);
+    let linked = link::link_calls(
+        project,
+        &resolver,
+        &facts.calls,
+        &facts.cobol_field_refs,
+        guesses,
+        record_rules,
+    );
+    Ok(Built {
+        docs: linked.docs,
+        resolved: linked.resolved,
+        rules: linked.rules,
+        seen: loaded.seen,
+        truncated: loaded.truncated,
+    })
+}
+
+/// Read the source files among `all`, in order, until a cap ends the walk, and the project-wide facts beside them.
+pub(super) fn load(root: &Path, all: Vec<String>, max_files: usize, max_bytes: u64) -> Loaded {
+    let mut files: Vec<(String, Lang, Vec<u8>)> = Vec::new();
+    let mut seen: Vec<Seen> = Vec::new();
+    let tsconfigs = load_tsconfigs(root, &all);
+    let canon_root = std::fs::canonicalize(root).ok();
+    let mut clean_dirs = FxHashSet::default();
+    let mut bad_dirs = FxHashSet::default();
+    let crates = workspace_crates(
+        root,
+        canon_root.as_deref(),
+        &all,
+        &mut clean_dirs,
+        &mut bad_dirs,
+    );
+    let mut js_stems: FxHashSet<String> = FxHashSet::default();
+    let cpp_dirs = c::cpp_dirs(all.iter());
+    let cpp_enabled = !cpp_dirs.is_empty() && cpp_plugin::language().is_some();
+    let mut truncated = None;
+    let mut held: u64 = 0;
+    let c_dirs: FxHashSet<String> = all
+        .iter()
+        .filter(|p| p.ends_with(".c"))
+        .map(|p| p.rsplit_once('/').map_or("", |d| d.0).to_string())
+        .collect();
+    // A project with more C++ sources than C ones: its headers in a folder with no source of either are C++.
+    let cpp_majority = cpp_enabled
+        && all
+            .iter()
+            .filter(|p| {
+                p.rsplit_once('.').is_some_and(|e| {
+                    cpp_plugin::is_cpp_extension(e.1) && !e.1.starts_with(['h', 'H'])
+                })
+            })
+            .count()
+            > all.iter().filter(|p| p.ends_with(".c")).count();
+    for rel in all {
+        let Some(l) = lang_of(&rel) else { continue };
+        // A `.h` file beside C++ sources is C++, as are isolated headers in a mostly C++ project.
+        let l = if l == Lang::C && rel.ends_with(".h") && {
+            let dir = rel.rsplit_once('/').map_or("", |d| d.0);
+            cpp_dirs.contains(dir) || (cpp_majority && !c_dirs.contains(dir))
+        } {
+            Lang::Cpp
+        } else {
+            l
+        };
+        if l == Lang::Cpp && !cpp_enabled {
+            continue;
+        }
+        if files.len() >= max_files {
+            truncated = Some("file count cap");
+            break;
+        }
+        if let Some((b, meta)) = safe_read_repo_file(
+            root,
+            canon_root.as_deref(),
+            &rel,
+            MAX_FILE,
+            &mut clean_dirs,
+            &mut bad_dirs,
+        ) {
+            // `.asm`/`.s` files are HLASM only when they contain mainframe HLASM markers (never x86/ARM).
+            if l == Lang::Hlasm && hlasm::needs_marker_sniff(&rel) && !hlasm::looks_like_hlasm(&b) {
+                continue;
+            }
+            // Deterministic: the first file that would pass the budget ends the walk, so a later small file is not
+            // taken in its place and the same repository always yields the same set.
+            let len = b.len() as u64;
+            if held.saturating_add(len) > max_bytes {
+                truncated = Some("source byte budget");
+                break;
+            }
+            held += len;
+            if matches!(l, Lang::Ts | Lang::Tsx | Lang::Js) {
+                js_stems.insert(strip_js_ext(&rel).to_string());
+            }
+            seen.push(Seen {
+                path: rel.clone(),
+                size: meta.len(),
+                mtime: mtime_ns(&meta),
+                sha: footnote_core::hash(&b),
+            });
+            files.push((rel, l, b));
+        }
+    }
+    Loaded {
+        files,
+        seen,
+        tsconfigs,
+        crates,
+        js_stems,
+        truncated,
+    }
+}
+
+/// The Rust workspace crates among `all`, by the name code uses (`footnote_core`) -> their folder (`crates/core/`).
+pub(super) fn workspace_crates(
+    root: &Path,
+    canon_root: Option<&Path>,
+    all: &[String],
+    clean_dirs: &mut FxHashSet<String>,
+    bad_dirs: &mut FxHashSet<String>,
+) -> FxHashMap<String, String> {
+    all.iter()
+        .filter(|p| p.ends_with("Cargo.toml"))
+        .filter_map(|p| {
+            let bytes = safe_read_repo_bytes(root, canon_root, p, MAX_FILE, clean_dirs, bad_dirs)?;
+            let text = String::from_utf8(bytes).ok()?;
+            let name = text.split("[package]").nth(1)?.lines().find_map(|l| {
+                let (k, v) = l.split_once('=')?;
+                (k.trim() == "name").then(|| v.trim().trim_matches('"').replace('-', "_"))
+            })?;
+            Some((name, p.trim_end_matches("Cargo.toml").to_string()))
+        })
+        .collect()
+}
+
+/// The facts of every file: read from the cache where the file's content and the project's closure macros are unchanged,
+/// parsed otherwise.
+pub(super) fn extract_all(
+    files: &[(String, Lang, Vec<u8>)],
+    seen: &[Seen],
+    cache: &mut dyn FactsCache,
+) -> Extracted {
+    let rust_fields = Query::new(&tree_sitter_rust::LANGUAGE.into(), RUST_FIELDS).ok();
+    // Rust macros defined in the project that turn `m!(name, |..| body)` into a function (#413), name -> is a test wrapper.
+    let shas: Vec<&str> = seen.iter().map(|f| f.sha.as_str()).collect();
+    let closure_macros = project_closure_macros(files, &shas, &mut Parser::new(), cache);
+    let macro_fp = macro_fingerprint(&closure_macros);
+    let fps: Vec<&str> = files
+        .iter()
+        .map(|f| {
+            if f.1 == Lang::Rust {
+                macro_fp.as_str()
+            } else if f.1 == Lang::Cpp {
+                // The same .h can be parsed as C in another project or after a source is removed.
+                "cpp-v1"
+            } else {
+                ""
+            }
+        })
+        .collect();
+    // The cache is read here, one thread, and written in file order below; only the files it lacks are parsed, in parallel.
+    let mut cached: Vec<Option<FileFacts>> = files
+        .iter()
+        .enumerate()
+        .map(|(i, f)| cache.facts(&f.0, shas[i], fps[i]))
+        .collect();
+    let missing: Vec<usize> = (0..files.len()).filter(|&i| cached[i].is_none()).collect();
+    let extracted = extract_files(
+        files,
+        &missing,
+        rust_fields.as_ref(),
+        &closure_macros,
+        parse_threads(),
+    );
+    for (&i, f) in missing.iter().zip(extracted) {
+        cache.put_facts(&files[i].0, shas[i], fps[i], &f);
+        cached[i] = Some(f);
+    }
+    let mut extracted = Extracted::merge(cached);
+    if files.iter().any(|f| f.1 == Lang::Cpp) {
+        cpp::finish(&mut extracted.defs, files);
+    }
+    extracted
+}
+
+impl Extracted {
+    /// The files' facts in file order, so ids and links do not depend on how many threads parsed.
+    fn merge(cached: Vec<Option<FileFacts>>) -> Self {
+        let n = cached.len();
+        let mut x = Self {
+            cpp: FxHashMap::default(),
+            defs: Vec::new(),
+            calls: Vec::new(),
+            imports: vec![FxHashMap::default(); n],
+            top_imports: vec![FxHashSet::default(); n],
+            conflicting: vec![FxHashSet::default(); n],
+            reexports: (0..n).map(|_| Vec::new()).collect(),
+            namespaces: vec![FxHashSet::default(); n],
+            py_imports: (0..n).map(|_| Vec::new()).collect(),
+            py_all: vec![PyAll::Absent; n],
+            raw_fields: FxHashMap::default(),
+            field_names: FxHashSet::default(),
+            supers: FxHashMap::default(),
+            rust_links: Vec::new(),
+            cobol_field_refs: Vec::new(),
+        };
+        let mut c_fp_types: FxHashSet<String> = FxHashSet::default();
+        let mut c_members: Vec<(usize, c::Member)> = Vec::new();
+        for (i, facts) in cached.into_iter().enumerate() {
+            let Some(facts) = facts else { continue };
+            if let Some(cpp) = facts.cpp {
+                x.cpp.insert(i, *cpp);
+            }
+            for mut d in facts.defs {
+                d.file = i;
+                x.defs.push(d);
+            }
+            for mut c in facts.calls {
+                c.file = i;
+                x.calls.push(c);
+            }
+            x.imports[i] = facts.imports;
+            x.top_imports[i] = facts.top_imports;
+            x.conflicting[i] = facts.conflicting;
+            x.reexports[i] = facts.reexports;
+            x.namespaces[i] = facts.namespaces;
+            x.py_imports[i] = facts.py_imports;
+            x.py_all[i] = facts.py_all;
+            for (class, field, specs) in facts.raw_fields {
+                x.raw_fields.insert((i, class, field), specs);
+            }
+            for (class, field) in facts.field_names {
+                x.field_names.insert((i, class, field));
+            }
+            for (class, list) in facts.supers {
+                x.supers.insert((i, class), list);
+            }
+            x.rust_links
+                .extend(facts.rust_links.into_iter().map(|(a, b)| (i, a, b)));
+            c_fp_types.extend(facts.fp_types);
+            c_members.extend(facts.members.into_iter().map(|m| (i, m)));
+            for mut r in facts.cobol_field_refs {
+                r.file = i;
+                x.cobol_field_refs.push(r);
+            }
+        }
+        // C members typed by a function pointer typedef (`lua_Alloc frealloc;`) are definitions: what `g->frealloc(..)` calls.
+        for (i, m) in c_members {
+            if c_fp_types.contains(&m.ty) {
+                let mut d = m.def;
+                d.file = i;
+                x.defs.push(d);
+            }
+        }
+        x
+    }
+}
+
+/// Compiled tree-sitter queries per language: tags, imports and (JavaScript and TypeScript) re-exports. A language whose
+/// queries do not compile has no entry, and its files read as empty.
+pub(super) type Compiled = FxHashMap<Lang, (Language, Query, Query, Option<Query>)>;
+
+/// The queries of one language (see `Compiled`).
+pub(super) fn compile(l: Lang) -> Option<(Language, Query, Query, Option<Query>)> {
+    let (lang, tags, imp) = grammar(l)?;
+    // The grammar's tags query plus calls it leaves out: Rust path calls (`a::f()`), measured as the biggest gap.
+    // TypeScript's own query holds only TS-only items; functions, classes and calls come from the JavaScript one (#216).
+    let tags = match l {
+        Lang::Rust => format!("{tags}\n{RUST_PATH_CALLS}"),
+        Lang::Ts | Lang::Tsx => {
+            format!(
+                "{}\n{tags}\n{JS_CONSTRUCTOR}",
+                tree_sitter_javascript::TAGS_QUERY
+            )
+        }
+        Lang::Js => format!("{tags}\n{JS_CONSTRUCTOR}"),
+        _ => tags.to_string(),
+    };
+    let (Ok(t), Ok(q)) = (Query::new(&lang, &tags), Query::new(&lang, imp)) else {
+        return None;
+    };
+    let re = matches!(l, Lang::Ts | Lang::Tsx | Lang::Js)
+        .then(|| Query::new(&lang, JS_REEXPORTS).ok())
+        .flatten();
+    Some((lang, t, q, re))
+}
+
+/// One parsing thread's reusable state: a parser (its grammar is set again only when the language changes) and a query
+/// cursor, both kept across files instead of built for each one.
+pub(super) struct Worker {
+    parser: Parser,
+    cursor: QueryCursor,
+    loaded: Option<Lang>,
+}
+
+impl Worker {
+    pub(super) fn new() -> Self {
+        Worker {
+            parser: Parser::new(),
+            cursor: QueryCursor::new(),
+            loaded: None,
+        }
+    }
+
+    /// Make the parser read `l`; false when its grammar is refused.
+    fn load(&mut self, l: Lang, lang: &Language) -> bool {
+        if self.loaded == Some(l) {
+            return true;
+        }
+        self.loaded = None;
+        if self.parser.set_language(lang).is_err() {
+            return false;
+        }
+        self.loaded = Some(l);
+        true
+    }
+}
+
+/// Threads that parse files at once: the cores the machine has, or `FOOTNOTE_CODE_THREADS` (at least 1; a measurement hook).
+pub(super) fn parse_threads() -> usize {
+    std::env::var("FOOTNOTE_CODE_THREADS")
+        .ok()
+        .and_then(|v| v.trim().parse::<usize>().ok())
+        .filter(|&n| n >= 1)
+        .unwrap_or_else(|| std::thread::available_parallelism().map_or(1, |n| n.get()))
+}
+
+/// Stack of a parsing thread: as the main thread's (build.rs), since the tree walks recurse.
+pub(super) const PARSE_STACK: usize = 8 << 20;
+
+/// The facts of `files[i]` for each `i` in `work`, in that order, whatever the thread count: threads take files from one
+/// shared counter (largest first, so none ends the run alone with a big file) and each result goes back to its place.
+/// Only the tree being read is held per thread, and a result is the file's facts, which the build keeps anyway.
+pub(super) fn extract_files(
+    files: &[(String, Lang, Vec<u8>)],
+    work: &[usize],
+    rust_fields: Option<&Query>,
+    closure_macros: &FxHashMap<String, bool>,
+    threads: usize,
+) -> Vec<FileFacts> {
+    let mut compiled: Compiled = FxHashMap::default();
+    for &i in work {
+        let l = files[i].1;
+        if let std::collections::hash_map::Entry::Vacant(e) = compiled.entry(l)
+            && let Some(c) = compile(l)
+        {
+            e.insert(c);
+        }
+    }
+    let mut order: Vec<usize> = (0..work.len()).collect();
+    order.sort_by_key(|&k| std::cmp::Reverse(files[work[k]].2.len()));
+    let next = std::sync::atomic::AtomicUsize::new(0);
+    let run = || {
+        let mut w = Worker::new();
+        let mut done: Vec<(usize, FileFacts)> = Vec::new();
+        loop {
+            let at = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            let Some(&k) = order.get(at) else { break };
+            let (path, l, src) = &files[work[k]];
+            let facts = if *l == Lang::Cobol {
+                // A line scanner, no grammar.
+                let mut f = FileFacts::default();
+                cobol::extract(src, path, &mut f);
+                f
+            } else if *l == Lang::Jcl {
+                // A line scanner, no grammar.
+                let mut f = FileFacts::default();
+                jcl::extract(src, path, &mut f);
+                f
+            } else if *l == Lang::Hlasm {
+                // A line scanner, no grammar.
+                let mut f = FileFacts::default();
+                hlasm::extract(src, path, &mut f);
+                f
+            } else {
+                extract(l, src, &mut w, &compiled, rust_fields, closure_macros)
+            };
+            done.push((k, facts));
+        }
+        done
+    };
+    // Small jobs stay on this thread: a hook's sync of a few files is not worth a spawn.
+    let threads = if work.len() < 4 {
+        1
+    } else {
+        threads.min(work.len())
+    };
+    let mut slots: Vec<Option<FileFacts>> = work.iter().map(|_| None).collect();
+    let mut batches: Vec<Vec<(usize, FileFacts)>> = Vec::new();
+    std::thread::scope(|s| {
+        let handles: Vec<_> = (1..threads)
+            .filter_map(|_| {
+                std::thread::Builder::new()
+                    .stack_size(PARSE_STACK)
+                    .spawn_scoped(s, run)
+                    .ok()
+            })
+            .collect();
+        // This thread works too, and takes what a refused spawn leaves.
+        batches.push(run());
+        for h in handles {
+            match h.join() {
+                Ok(b) => batches.push(b),
+                Err(p) => std::panic::resume_unwind(p),
+            }
+        }
+    });
+    for (k, f) in batches.into_iter().flatten() {
+        slots[k] = Some(f);
+    }
+    slots.into_iter().map(Option::unwrap_or_default).collect()
+}
+
+/// What the parser reads from one file alone, before any link across files is made. It depends only on the file's bytes
+/// (and, for Rust, on the project's closure-taking macros), so `sync` keeps it per file and content hash (#416).
+pub(super) fn extract(
+    l: &Lang,
+    src: &[u8],
+    w: &mut Worker,
+    compiled: &Compiled,
+    rust_fields: Option<&Query>,
+    closure_macros: &FxHashMap<String, bool>,
+) -> FileFacts {
+    let mut out = FileFacts::default();
+    // Per-class fields, (class, field) -> declarations/assignments: one step of a receiver chain (`self.store.save()`).
+    let mut raw_fields: FxHashMap<(String, String), Vec<FieldSpec>> = FxHashMap::default();
+    // Every field name declared or assigned on a class, including untyped ones, so it hides an inherited method.
+    let mut field_names: FxHashSet<(String, String)> = FxHashSet::default();
+    // Inheritance: class -> the types a class or interface extends or implements.
+    let mut supers: FxHashMap<String, Vec<String>> = FxHashMap::default();
+    let Some((lang, tags, imp, reexp)) = compiled.get(l) else {
+        return out;
+    };
+    if !w.load(*l, lang) {
+        return out;
+    }
+    // C++: an export macro between `class` and its name hides the class from the grammar.
+    let masked = (*l == Lang::Cpp).then(|| cpp::mask(src));
+    let src = masked.as_deref().unwrap_or(src);
+    let Some(tree) = w.parser.parse(src, None) else {
+        return out;
+    };
+    // A closure-taking test macro's invocations, parsed as the Rust they stand for (#413).
+    let mut tree = tree;
+    let mut macro_fns: Vec<MacroFn> = Vec::new();
+    let rewritten: Vec<u8>;
+    let src = match rust_macro_closures(&mut w.parser, *l, &tree, src, closure_macros) {
+        Some((t, buf, f)) => {
+            (tree, rewritten, macro_fns) = (t, buf, f);
+            rewritten.as_slice()
+        }
+        None => src,
+    };
+    // `m!(name, |..| body)` defines the function `name`, where a compiler's index defines it too.
+    for m in &macro_fns {
+        let mut def = Def::new(
+            m.name.clone(),
+            "function",
+            m.name_range,
+            m.span,
+            format!("fn {}()", m.name),
+        );
+        def.is_test = m.is_test;
+        out.defs.push(def);
+    }
+    if *l == Lang::Rust {
+        for (variant, owner) in rust_tuple_variants(tree.root_node(), src) {
+            let Some(name) = variant.child_by_field_name("name") else {
+                continue;
+            };
+            let mut def = Def::new(
+                name.utf8_text(src).unwrap_or_default().into(),
+                "type",
+                range(&name),
+                range(&variant),
+                truncate_sig(variant.utf8_text(src).unwrap_or("").trim()),
+            );
+            def.owner = Some(owner);
+            def.variant = true;
+            out.defs.push(def);
+        }
+    }
+    let names = tags.capture_names();
+    let mut seen = FxHashSet::default();
+    let mut it = w.cursor.matches(tags, tree.root_node(), src);
+    while let Some(m) = it.next() {
+        let mut name = None;
+        let mut role = None;
+        for c in m.captures() {
+            let cap = names[c.index as usize];
+            if cap == "name" {
+                name = Some(c.node);
+            } else if cap.starts_with("definition.")
+                || cap.starts_with("reference.call")
+                // Java tags its `new` too, and keeps ignoring it.
+                || (cap == "reference.class" && matches!(l, Lang::Ts | Lang::Tsx | Lang::Js))
+            {
+                role = Some((cap, c.node));
+            }
+        }
+        let (Some(n), Some((cap, node))) = (name, role) else {
+            continue;
+        };
+        let Ok(text) = n.utf8_text(src) else { continue };
+        if cap.starts_with("definition.") {
+            if !seen.insert(node.id()) {
+                continue; // Rust methods match both `definition.method` and `definition.function`
+            }
+            let kind = match cap {
+                "definition.function" | "definition.method" | "definition.constructor" => {
+                    "function"
+                }
+                // `mod store;`: a module is a path step, never the owner of `Type::f()`.
+                "definition.module" => "module",
+                _ => "type",
+            };
+            let signature = node
+                .utf8_text(src)
+                .unwrap_or("")
+                .lines()
+                .next()
+                .unwrap_or("")
+                .trim();
+            let mut qualified_owner = false;
+            let (owner, ret) = if kind == "function" && *l != Lang::Go {
+                // The `impl`, trait or class whose body holds this function (a Python decorator wraps it once).
+                let owner = node
+                    .parent()
+                    .and_then(|p| match p.kind() {
+                        "decorated_definition" => p.parent(),
+                        _ => Some(p),
+                    })
+                    .filter(|p| {
+                        matches!(
+                            p.kind(),
+                            "declaration_list"
+                                | "block"
+                                | "class_body"
+                                | "interface_body"
+                                | "object_type"
+                        )
+                    })
+                    .and_then(|p| p.parent())
+                    .inspect(|p| qualified_owner = *l == Lang::Rust && impl_names_a_path(p, src))
+                    .and_then(|p| owner_name(&p, src))
+                    // `{ getPath: () => .. }` and `Deno.upgradeWebSocket = () => ..` bind no name: a member of no
+                    // known type, so a bare call never reaches them (hono, 18 Nov 2026).
+                    .or_else(|| {
+                        let member = node.kind() == "pair"
+                            || node
+                                .child_by_field_name("left")
+                                .is_some_and(|x| x.kind() == "member_expression");
+                        member.then(String::new)
+                    });
+                let ret = node
+                    .child_by_field_name(if *l == Lang::Java {
+                        "type"
+                    } else {
+                        "return_type"
+                    })
+                    .and_then(|r| r.utf8_text(src).ok())
+                    .map(|r| r.trim_start_matches(':').trim())
+                    .map(|r| owner.as_deref().map_or(r.to_string(), |o| swap_self(r, o)));
+                (owner, ret)
+            } else {
+                (None, None)
+            };
+            let mut def = Def::new(
+                text.into(),
+                kind,
+                range(&n),
+                // A decorated Python definition holds its decorators, as a compiler's index does: `@app.route("/")` is
+                // a call the decorated function makes, not one of the code around it (#411).
+                range(
+                    &node
+                        .parent()
+                        .filter(|p| *l == Lang::Python && p.kind() == "decorated_definition")
+                        .unwrap_or(node),
+                ),
+                truncate_sig(signature),
+            );
+            def.owner = owner;
+            def.ret = ret;
+            def.arity = java_arity(node, *l);
+            def.is_test = *l == Lang::Rust && kind == "function" && rust_is_test_def(node, src);
+            def.ctor = cap == "definition.constructor";
+            def.class = cap == "definition.class";
+            def.qualified_owner = qualified_owner;
+            out.defs.push(def);
+        } else if cap == "reference.class" {
+            // `new X(..)` is a call to the class `X` (#405). The TypeScript and JavaScript queries both tag it; only a plain
+            // name counts (`new ns.X()` has a qualifier to resolve), and it is read once.
+            if n.kind() == "identifier" && seen.insert(n.id()) {
+                let mut call = Call::new(text.into(), String::new(), range(&n));
+                call.is_new = true;
+                out.calls.push(call);
+            }
+        } else if macro_fns.iter().any(|m| m.macro_at == n.start_byte()) {
+            // The macro's own name, now a call of the closure's function: not a call of a function `m`.
+        } else if node.kind() != "macro_invocation" {
+            // The JavaScript query tags `obj.f(x)` on its arguments; the call is their parent.
+            let node = if matches!(node.kind(), "arguments" | "argument_list") {
+                node.parent().unwrap_or(node)
+            } else {
+                node
+            };
+            // A Rust macro (`env!`, `write!`) is not a call to a function of that name.
+            let (qualifier, member) = qualifier(&node, &n, src);
+            let f = node.child_by_field_name("function");
+            let recv = if member || (*l == Lang::Java && qualifier.is_empty()) {
+                match l {
+                    Lang::Rust => f
+                        .and_then(|f| f.child_by_field_name("value"))
+                        .and_then(|v| receiver(v, src, 0)),
+                    Lang::Python | Lang::Ts | Lang::Tsx | Lang::Js => f
+                        .and_then(|f| f.child_by_field_name("object"))
+                        .and_then(|v| receiver_dyn(v, src, 0)),
+                    Lang::Java => node
+                        .child_by_field_name("object")
+                        .and_then(|v| receiver_java(v, src, 0))
+                        // A bare call is a call on `this`.
+                        .or_else(|| {
+                            (!member && !in_anonymous(node))
+                                .then(|| (Base::Type("Self".into()), vec![]))
+                        }),
+                    _ => None,
+                }
+                .and_then(|(b, s)| {
+                    // `Self` and `self` mean the impl the call sits in.
+                    let o = impl_owner(&node, src);
+                    Some((swap_self_base(b, o.as_deref())?, s))
+                })
+            } else {
+                None
+            };
+            let qualifier_is_empty = qualifier.is_empty();
+            let mut call = Call::new(text.into(), qualifier, range(&n));
+            call.member = member;
+            call.recv = recv;
+            call.args = (*l == Lang::Java)
+                .then(|| {
+                    node.child_by_field_name("arguments")
+                        .map(|a| a.named_child_count())
+                })
+                .flatten();
+            if *l == Lang::Java && !member && qualifier_is_empty {
+                call.within = enclosing_classes(node, src);
+            }
+            call.module_alias = (*l == Lang::Python && member)
+                .then(|| {
+                    f.and_then(|f| f.child_by_field_name("object"))
+                        .and_then(|o| py_module_name(o, src))
+                })
+                .flatten();
+            out.calls.push(call);
+        } else if *l == Lang::Rust {
+            // A macro's arguments are an unparsed token tree: `f(..)` and `a::f(..)` inside them are calls (#197).
+            for (name, qualifier) in macro_calls(node, src) {
+                let mut call = Call::new(
+                    name.utf8_text(src).unwrap_or_default().into(),
+                    qualifier,
+                    range(&name),
+                );
+                call.in_macro = true;
+                out.calls.push(call);
+            }
+        }
+    }
+    if *l == Lang::Rust {
+        out.rust_links
+            .extend(rust_trait_links(tree.root_node(), src));
+    }
+    if *l == Lang::C {
+        c::extract(tree.root_node(), src, &mut out);
+    }
+    if *l == Lang::Cpp {
+        cpp::extract(
+            tree.root_node(),
+            src,
+            &mut out,
+            &mut raw_fields,
+            &mut field_names,
+            &mut supers,
+        );
+    }
+    if let (Lang::Rust, Some(q)) = (l, rust_fields) {
+        let mut it = w.cursor.matches(q, tree.root_node(), src);
+        while let Some(m) = it.next() {
+            let t: Vec<&str> = m
+                .captures()
+                .iter()
+                .map(|c| c.node.utf8_text(src).unwrap_or(""))
+                .collect();
+            if let [s, f, ty] = t[..] {
+                let key = (s.to_string(), f.to_string());
+                field_names.insert(key.clone());
+                raw_fields
+                    .entry(key)
+                    .or_default()
+                    .push(FieldSpec::Explicit(swap_self(ty, s)));
+            }
+        }
+    }
+    if matches!(
+        l,
+        Lang::Python | Lang::Ts | Lang::Tsx | Lang::Js | Lang::Java
+    ) {
+        let found = if *l == Lang::Java {
+            java_fields(tree.root_node(), src)
+        } else {
+            class_fields(tree.root_node(), src)
+        };
+        let sup = if *l == Lang::Java {
+            java_supers(tree.root_node(), src)
+        } else {
+            class_supers(tree.root_node(), src)
+        };
+        for (class, s) in sup {
+            supers.entry(class).or_default().push(s);
+        }
+        for (s, f, spec) in found {
+            let key = (s, f);
+            field_names.insert(key.clone());
+            if let Some(spec) = spec {
+                raw_fields.entry(key).or_default().push(spec);
+            }
+        }
+    }
+    if *l == Lang::Python {
+        out.py_all = python_all(tree.root_node(), src);
+    }
+    let mut it = w.cursor.matches(imp, tree.root_node(), src);
+    while let Some(m) = it.next() {
+        for c in m.captures() {
+            // At the top of the file: the import (or Rust's `use` around its argument) sits right under the root.
+            let mut p = c.node.parent();
+            while let Some(x) = p.filter(|x| x.kind() == "use_declaration") {
+                p = x.parent();
+            }
+            let top = p.is_some_and(|x| x.parent().is_none());
+            if *l == Lang::Python {
+                out.py_imports.extend(python_imports(c.node, src));
+            }
+            if let Ok(text) = c.node.utf8_text(src) {
+                for (bound, module) in bindings(*l, text) {
+                    if top {
+                        out.top_imports.insert(bound.clone());
+                    }
+                    if text.contains(&format!("* as {bound}")) {
+                        out.namespaces.insert(bound.clone());
+                    }
+                    // One name imported from two modules (in different scopes of a file) has no single identity.
+                    // An alias (`use a::Other as Builder`) hides the real name, so `Builder` is not a lookup key.
+                    if *l == Lang::Rust
+                        && (out.imports.get(&bound).is_some_and(|m| *m != module)
+                            || text.contains(&format!(" as {bound}")))
+                    {
+                        out.conflicting.insert(bound.clone());
+                    }
+                    out.imports.insert(bound, module);
+                }
+            }
+        }
+    }
+    if let Some(q) = reexp {
+        let mut it = w.cursor.matches(q, tree.root_node(), src);
+        while let Some(m) = it.next() {
+            for c in m.captures() {
+                out.reexports.extend(reexport_of(c.node, src));
+            }
+        }
+    }
+    out.raw_fields = raw_fields
+        .into_iter()
+        .map(|((class, field), specs)| (class, field, specs))
+        .collect();
+    out.field_names = field_names.into_iter().collect();
+    out.supers = supers.into_iter().collect();
+    out
+}
+
+pub(super) type SmallIdx = SmallVec<[usize; 8]>;
+
+/// Java overloads: of several definitions of one name, those taking as many parameters as the call has arguments. Abstains
+/// (keeps them all) when the count is unknown or one of them is varargs, and leaves a single definition alone.
+pub(super) fn narrow(defs: &[Def], v: &[usize], args: Option<usize>) -> SmallIdx {
+    match args {
+        Some(n) if v.len() > 1 && v.iter().all(|&d| defs[d].arity.is_some()) => v
+            .iter()
+            .copied()
+            .filter(|&d| defs[d].arity == Some(n))
+            .collect(),
+        _ => SmallIdx::from_slice(v),
+    }
+}
+
+/// A Java method's parameter count (`None` when it is varargs or not Java).
+pub(super) fn java_arity(node: Node, l: Lang) -> Option<usize> {
+    if l != Lang::Java {
+        return None;
+    }
+    let params = node.child_by_field_name("parameters")?;
+    let mut c = params.walk();
+    let kinds: SmallVec<[&str; 8]> = params.named_children(&mut c).map(|p| p.kind()).collect();
+    (!kinds.contains(&"spread_parameter"))
+        .then(|| kinds.iter().filter(|k| **k == "formal_parameter").count())
+}
+
+pub(super) fn is_rust_test_mod_name(name: &str) -> bool {
+    matches!(name, "test" | "tests") || name.ends_with("_test") || name.ends_with("_tests")
+}
+
+/// Nesting limit for `all(...)` in a `#[cfg]`: deeper input is treated as not requiring `test` (fail closed).
+pub(super) const MAX_CFG_DEPTH: usize = 32;
+
+pub(super) fn cfg_expr_requires_test(expr: &str) -> bool {
+    cfg_requires_test_at(expr, 0)
+}
+
+pub(super) fn cfg_requires_test_at(expr: &str, level: usize) -> bool {
+    if level > MAX_CFG_DEPTH {
+        return false;
+    }
+    let s = expr.trim();
+    if s == "test" {
+        return true;
+    }
+    let Some(rest) = s.strip_prefix("all") else {
+        return false;
+    };
+    let rest = rest.trim_start();
+    let Some(inner) = rest.strip_prefix('(').and_then(|x| x.strip_suffix(')')) else {
+        return false;
+    };
+    let mut args = Vec::new();
+    let mut depth = 0usize;
+    let mut in_str = false;
+    let mut escaped = false;
+    let mut start = 0usize;
+    for (idx, ch) in inner.char_indices() {
+        if in_str {
+            if escaped {
+                escaped = false;
+            } else if ch == '\\' {
+                escaped = true;
+            } else if ch == '"' {
+                in_str = false;
+            }
+            continue;
+        }
+        match ch {
+            '"' => in_str = true,
+            '(' | '[' | '{' => depth += 1,
+            ')' | ']' | '}' => {
+                let Some(d) = depth.checked_sub(1) else {
+                    return false;
+                };
+                depth = d;
+            }
+            ',' if depth == 0 => {
+                args.push(&inner[start..idx]);
+                start = idx + 1;
+            }
+            _ => {}
+        }
+    }
+    if in_str || depth != 0 {
+        return false;
+    }
+    args.push(&inner[start..]);
+    args.into_iter().any(|a| cfg_requires_test_at(a, level + 1))
+}
+
+pub(super) fn rust_attr_is_cfg_test(attr: Node, src: &[u8]) -> bool {
+    if attr.kind() != "attribute" {
+        return false;
+    }
+    let Some(path_node) = attr.named_child(0) else {
+        return false;
+    };
+    if !matches!(path_node.kind(), "identifier" | "scoped_identifier") {
+        return false;
+    }
+    let Ok(path_text) = path_node.utf8_text(src) else {
+        return false;
+    };
+    let path_text = path_text.trim();
+    if path_text != "cfg" && !path_text.ends_with("::cfg") {
+        return false;
+    }
+    let Some(args) = attr
+        .child_by_field_name("arguments")
+        .and_then(|n| n.utf8_text(src).ok())
+    else {
+        return false;
+    };
+    let Some(inner) = args
+        .trim()
+        .strip_prefix('(')
+        .and_then(|s| s.strip_suffix(')'))
+    else {
+        return false;
+    };
+    cfg_expr_requires_test(inner)
+}
+
+pub(super) fn rust_attr_is_test_fn(attr: Node, src: &[u8]) -> bool {
+    if rust_attr_is_cfg_test(attr, src) {
+        return true;
+    }
+    if attr.kind() != "attribute" || attr.child_by_field_name("value").is_some() {
+        return false;
+    }
+    let Some(path_node) = attr.named_child(0) else {
+        return false;
+    };
+    if !matches!(path_node.kind(), "identifier" | "scoped_identifier") {
+        return false;
+    }
+    let Ok(path_text) = path_node.utf8_text(src) else {
+        return false;
+    };
+    let last = path_text.split("::").last().map(str::trim).unwrap_or("");
+    matches!(last, "test" | "rstest" | "test_case" | "wasm_bindgen_test")
+}
+
+pub(super) fn rust_preceding_attr_matches(
+    node: Node,
+    src: &[u8],
+    pred: impl Fn(Node, &[u8]) -> bool,
+) -> bool {
+    let mut sib = node.prev_sibling();
+    while let Some(cur) = sib {
+        match cur.kind() {
+            "attribute_item" => {
+                if cur.named_child(0).is_some_and(|attr| pred(attr, src)) {
+                    return true;
+                }
+            }
+            "line_comment" | "block_comment" => {}
+            _ => break,
+        }
+        sib = cur.prev_sibling();
+    }
+    false
+}
+
+pub(super) fn rust_has_inner_cfg_test(container: Node, src: &[u8]) -> bool {
+    let mut c = container.walk();
+    container.named_children(&mut c).any(|k| {
+        k.kind() == "inner_attribute_item"
+            && k.named_child(0)
+                .is_some_and(|attr| rust_attr_is_cfg_test(attr, src))
+    })
+}
+
+pub(super) fn rust_is_test_def(node: Node, src: &[u8]) -> bool {
+    if rust_preceding_attr_matches(node, src, rust_attr_is_test_fn) {
+        return true;
+    }
+    let mut p = node.parent();
+    while let Some(x) = p {
+        match x.kind() {
+            "mod_item"
+                if x.child_by_field_name("name")
+                    .and_then(|n| n.utf8_text(src).ok())
+                    .is_some_and(is_rust_test_mod_name)
+                    || rust_preceding_attr_matches(x, src, rust_attr_is_cfg_test) =>
+            {
+                return true;
+            }
+            "impl_item" if rust_preceding_attr_matches(x, src, rust_attr_is_cfg_test) => {
+                return true;
+            }
+            "declaration_list" | "source_file" if rust_has_inner_cfg_test(x, src) => {
+                return true;
+            }
+            _ => {}
+        }
+        p = x.parent();
+    }
+    false
+}
+
+/// Whether the innermost item around a call declares the called name before the call: `let f =`, `const f`, `var f`,
+/// `f := `, `f = `, a parameter `f:` or a closure argument `|f|`. Text patterns, not scopes: a miss only loses a link.
+/// `text` is the file decoded once, `starts` its line offsets and `mine` its definitions: per call, a scan of every
+/// definition in the project and a fresh decode of the file made large repositories quadratic (#246).
+pub(super) fn binds_locally(
+    text: &str,
+    starts: &[usize],
+    defs: &[Def],
+    mine: &[usize],
+    c: &Call,
+) -> bool {
+    let Some(item) = mine
+        .iter()
+        .map(|&d| &defs[d])
+        .filter(|d| d.span[0] <= c.range[0] && c.range[0] <= d.span[2])
+        .min_by_key(|d| d.span[2] - d.span[0])
+    else {
+        return false;
+    };
+    let at = |line: i32| starts.get(line as usize).copied().unwrap_or(text.len());
+    let before = &text[at(item.span[0])..at(c.range[0] + 1)];
+    let n = c.name.as_str();
+    if n.is_empty() {
+        return false;
+    }
+    let mut start = 0;
+    while let Some(rel) = before[start..].find(n) {
+        let pos = start + rel;
+        let pre = &before[..pos];
+        let suf = &before[pos + n.len()..];
+        let matched = suf.starts_with(" := ")
+            || (pre.ends_with("let ") && (suf.starts_with(' ') || suf.starts_with('=')))
+            || (pre.ends_with("let mut ") && suf.starts_with(' '))
+            || (pre.ends_with("const ") && (suf.starts_with(' ') || suf.starts_with('=')))
+            || (pre.ends_with("var ") && (suf.starts_with(' ') || suf.starts_with('=')))
+            || (pre.ends_with(' ') && suf.starts_with(" = "))
+            || (pre.ends_with('(')
+                && (suf.starts_with(':') || suf.starts_with(',') || suf.starts_with(')')))
+            || (pre.ends_with(", ") && suf.starts_with(':'))
+            || (pre.ends_with('|') && (suf.starts_with('|') || suf.starts_with(',')));
+        if matched {
+            return true;
+        }
+        let step = before[pos..].chars().next().map_or(1, char::len_utf8);
+        start = pos + step;
+    }
+    false
+}
+
+/// The type an `impl` block is for (`impl<T> Trait for Store<T>` -> `Store`), or a trait's name.
+pub(super) fn owner_name(item: &Node, src: &[u8]) -> Option<String> {
+    let field = match item.kind() {
+        "impl_item" => "type",
+        "trait_item"
+        | "class_definition"
+        | "class_declaration"
+        | "abstract_class_declaration"
+        | "class"
+        | "record_declaration"
+        | "enum_declaration"
+        | "interface_declaration" => "name",
+        _ => return None,
+    };
+    Some(head(item.child_by_field_name(field)?.utf8_text(src).ok()?))
+}
+
+/// The trait relations a Rust file states: `impl Trait for Type` as (`Type`, `Trait`) and `trait A: B + C` as (`A`, `B`),
+/// (`A`, `C`), as written. A type behind `Box`, `Arc` or `Rc` is not the type that implements (`impl Tr for Box<Foo>`).
+pub(super) fn rust_trait_links(root: Node, src: &[u8]) -> Vec<(String, String)> {
+    let text = |n: Node| n.utf8_text(src).ok().map(|t| t.trim().to_string());
+    let mut out = Vec::new();
+    let mut stack = vec![root];
+    while let Some(n) = stack.pop() {
+        match n.kind() {
+            "impl_item" => {
+                if let (Some(t), Some(tr)) = (
+                    n.child_by_field_name("type").and_then(text),
+                    n.child_by_field_name("trait").and_then(text),
+                ) && !["Box<", "Arc<", "Rc<"]
+                    .iter()
+                    .any(|w| t.trim_start_matches(['&', ' ']).starts_with(w))
+                {
+                    out.push((t, tr));
+                }
+            }
+            "trait_item" => {
+                if let (Some(name), Some(bounds)) = (
+                    n.child_by_field_name("name").and_then(text),
+                    n.child_by_field_name("bounds"),
+                ) {
+                    let mut c = bounds.walk();
+                    out.extend(bounds.named_children(&mut c).filter_map(|b| {
+                        matches!(
+                            b.kind(),
+                            "type_identifier" | "generic_type" | "scoped_type_identifier"
+                        )
+                        .then(|| text(b))
+                        .flatten()
+                        .map(|b| (name.clone(), b))
+                    }));
+                }
+            }
+            _ => {}
+        }
+        let mut c = n.walk();
+        stack.extend(n.named_children(&mut c));
+    }
+    out
+}
+
+/// The `macro_rules!` definitions of a Rust file as (name, `Some(is_test)` when the macro turns its closure into a function):
+/// `($name:ident, $f:expr) => { #[test] fn $name() { .. $f(..) .. } }`, a test wrapper such as ripgrep's `rgtest!`. Every
+/// rule of the macro must have that shape; any other macro is `None` (#413).
+pub(super) fn rust_closure_macros(root: Node, src: &[u8]) -> Vec<(String, Option<bool>)> {
+    let mut out = Vec::new();
+    let mut stack = vec![root];
+    while let Some(n) = stack.pop() {
+        if n.kind() == "macro_definition" {
+            if let Some(name) = n
+                .child_by_field_name("name")
+                .and_then(|x| x.utf8_text(src).ok())
+            {
+                let mut c = n.walk();
+                let rules: Vec<Option<bool>> = n
+                    .children(&mut c)
+                    .filter(|r| r.kind() == "macro_rule")
+                    .map(|r| closure_rule(r, src))
+                    .collect();
+                let shape = match rules[..] {
+                    [Some(t), ..] if rules.iter().all(|r| *r == Some(t)) => Some(t),
+                    _ => None,
+                };
+                out.push((name.to_string(), shape));
+            }
+            continue;
+        }
+        let mut c = n.walk();
+        stack.extend(n.children(&mut c));
+    }
+    out
+}
+
+/// One rule of a macro: `Some(is_test)` for `($name:ident, $f:expr) => { .. fn $name .. $f .. }`, where `is_test` says the
+/// output carries `#[test]`. The matcher is an `ident`, a comma, then an `expr` or `tt`.
+pub(super) fn closure_rule(rule: Node, src: &[u8]) -> Option<bool> {
+    let text = |n: Node| n.utf8_text(src).unwrap_or("");
+    let (left, right) = (
+        rule.child_by_field_name("left")?,
+        rule.child_by_field_name("right")?,
+    );
+    let mut c = left.walk();
+    let parts: Vec<Node> = left
+        .children(&mut c)
+        .filter(|k| !matches!(k.kind(), "(" | ")" | "[" | "]" | "{" | "}"))
+        .collect();
+    let [a, comma, b] = parts[..] else {
+        return None;
+    };
+    let binding = |k: Node, kinds: &[&str]| -> Option<String> {
+        let ty = k.child_by_field_name("type").map(text)?;
+        (k.kind() == "token_binding_pattern" && kinds.contains(&ty))
+            .then(|| k.child_by_field_name("name").map(|n| text(n).to_string()))
+            .flatten()
+    };
+    let (name, fun) = (binding(a, &["ident"])?, binding(b, &["expr", "tt"])?);
+    if comma.kind() != "," || name == fun {
+        return None;
+    }
+    // The output's tokens in order: `fn $name` defines the function, `$f` is used, `#[test]` marks it a test.
+    let mut out = Vec::new();
+    let mut stack = vec![right];
+    while let Some(n) = stack.pop() {
+        if n.child_count() == 0 {
+            out.push(text(n).to_string());
+        }
+        let mut c = n.walk();
+        let kids: Vec<Node> = n.children(&mut c).collect();
+        stack.extend(kids.into_iter().rev());
+    }
+    let defines = out.windows(2).any(|w| w[0] == "fn" && w[1] == name);
+    let uses = out.contains(&fun);
+    (defines && uses).then(|| out.concat().contains("#[test]"))
+}
+
+/// The tuple variants of the enums in a Rust file, each with its enum's name: `Io(io::Error)` in `enum Error`. A unit or
+/// struct-like variant is not called like a function, so it is left out (#413).
+pub(super) fn rust_tuple_variants<'a>(root: Node<'a>, src: &[u8]) -> Vec<(Node<'a>, String)> {
+    let mut out = Vec::new();
+    let mut stack = vec![root];
+    while let Some(n) = stack.pop() {
+        if n.kind() == "enum_item" {
+            let owner = n
+                .child_by_field_name("name")
+                .and_then(|x| x.utf8_text(src).ok());
+            if let (Some(owner), Some(body)) = (owner, n.child_by_field_name("body")) {
+                let mut c = body.walk();
+                out.extend(
+                    body.named_children(&mut c)
+                        .filter(|v| {
+                            v.kind() == "enum_variant"
+                                && v.child_by_field_name("body")
+                                    .is_some_and(|b| b.kind() == "ordered_field_declaration_list")
+                        })
+                        .map(|v| (v, owner.to_string())),
+                );
+            }
+        }
+        let mut c = n.walk();
+        stack.extend(n.children(&mut c));
+    }
+    out
+}
+
+/// A call `m!(name, |..| body)` of a project macro that turns its closure into the function `name` (#413).
+pub(super) struct MacroFn {
+    name: String,
+    /// The first argument, where the generated function is defined.
+    name_range: [i32; 4],
+    /// The whole invocation: the generated function's body.
+    span: [i32; 4],
+    /// Where the macro's own name starts: the call the rewritten source holds there is not a call of a function `m`.
+    macro_at: usize,
+    is_test: bool,
+}
+
+/// Whether the arguments of a macro invocation are `(name, |..| body)`: an identifier, a comma, a closure, nothing else.
+pub(super) fn closure_args(args: Node, src: &[u8]) -> bool {
+    let mut c = args.walk();
+    let kids: Vec<Node> = args.children(&mut c).collect();
+    let text = |n: &Node| n.utf8_text(src).unwrap_or("").to_string();
+    let [open, name, comma, rest @ .., close] = &kids[..] else {
+        return false;
+    };
+    let rest: Vec<String> = rest.iter().take(2).map(text).collect();
+    text(open) == "("
+        && text(close) == ")"
+        && name.kind() == "identifier"
+        && text(comma) == ","
+        && match &rest[..] {
+            [p, ..] if p == "|" || p == "||" => true,
+            [m, p] => m == "move" && (p == "|" || p == "||"),
+            _ => false,
+        }
+}
+
+/// The closure-taking test macros invoked in a Rust file (see `rust_closure_macros`), parsed as Rust. The grammar leaves a
+/// macro's arguments as a token tree, so the calls in `rgtest!(name, |dir: Dir| { dir.create(); })` had no caller and
+/// `dir` no type. The source is copied with the `!` of each such invocation blanked (same length, so every position holds)
+/// and parsed again: `rgtest (name, |dir: Dir| { .. })` is a call whose closure is code. Each one must come back as exactly
+/// `(identifier, closure)` without a syntax error, or its rewrite is undone; a rewrite that adds a syntax error to the
+/// file, or does not settle after one retry, leaves the first parse alone.
+pub(super) fn rust_macro_closures(
+    parser: &mut Parser,
+    l: Lang,
+    tree: &Tree,
+    src: &[u8],
+    macros: &FxHashMap<String, bool>,
+) -> Option<(Tree, Vec<u8>, Vec<MacroFn>)> {
+    if l != Lang::Rust || macros.is_empty() {
+        return None;
+    }
+    // Per candidate: the `!` byte, the macro name's start byte and the invocation's end byte.
+    let mut keep: Vec<(usize, usize, usize)> = Vec::new();
+    let mut stack = vec![tree.root_node()];
+    while let Some(n) = stack.pop() {
+        if n.kind() == "macro_invocation" {
+            let mut c = n.walk();
+            let kids: Vec<Node> = n.children(&mut c).collect();
+            if let (Some(name), Some(bang), Some(args)) = (
+                n.child_by_field_name("macro")
+                    .filter(|m| m.kind() == "identifier"),
+                kids.iter().find(|k| k.kind() == "!"),
+                kids.iter().find(|k| k.kind() == "token_tree"),
+            ) && name.utf8_text(src).is_ok_and(|t| macros.contains_key(t))
+                && closure_args(*args, src)
+            {
+                keep.push((bang.start_byte(), name.start_byte(), args.end_byte()));
+            }
+            continue;
+        }
+        let mut c = n.walk();
+        stack.extend(n.children(&mut c));
+    }
+    for _ in 0..2 {
+        if keep.is_empty() {
+            return None;
+        }
+        let mut buf = src.to_vec();
+        for (bang, ..) in &keep {
+            buf[*bang] = b' ';
+        }
+        let new = parser.parse(&buf, None)?;
+        // A rewrite that breaks a file that parsed cleanly is not worth it.
+        if new.root_node().has_error() && !tree.root_node().has_error() {
+            return None;
+        }
+        let found: Vec<Option<MacroFn>> = keep
+            .iter()
+            .map(|&(_, at, end)| macro_fn(&new, &buf, at, end, macros))
+            .collect();
+        if found.iter().all(Option::is_some) {
+            return Some((new, buf, found.into_iter().flatten().collect()));
+        }
+        keep = keep
+            .into_iter()
+            .zip(&found)
+            .filter(|(_, f)| f.is_some())
+            .map(|(c, _)| c)
+            .collect();
+    }
+    None
+}
+
+/// The closure-taking test macros the project's Rust files define, by name. A name defined twice, once in another shape,
+/// is not one (#413).
+pub(super) fn project_closure_macros(
+    files: &[(String, Lang, Vec<u8>)],
+    shas: &[&str],
+    parser: &mut Parser,
+    cache: &mut dyn FactsCache,
+) -> FxHashMap<String, bool> {
+    let mut found: FxHashMap<String, Option<bool>> = FxHashMap::default();
+    if parser
+        .set_language(&tree_sitter_rust::LANGUAGE.into())
+        .is_err()
+    {
+        return FxHashMap::default();
+    }
+    for (i, (path, _, src)) in files.iter().enumerate().filter(|f| f.1.1 == Lang::Rust) {
+        if !src.windows(12).any(|w| w == b"macro_rules!") {
+            continue;
+        }
+        let macros = match cache.macros(path, shas[i]) {
+            Some(m) => m,
+            None => {
+                let Some(tree) = parser.parse(src, None) else {
+                    continue;
+                };
+                let m = rust_closure_macros(tree.root_node(), src);
+                cache.put_macros(path, shas[i], &m);
+                m
+            }
+        };
+        for (name, shape) in macros {
+            let prior = found.insert(name.clone(), shape);
+            if prior.is_some_and(|p| p != shape) {
+                found.insert(name, None);
+            }
+        }
+    }
+    found
+        .into_iter()
+        .filter_map(|(n, t)| Some((n, t?)))
+        .collect()
+}
+
+/// The rewritten call that starts at byte `at` and ends at `end`, when it is `m(name, |..| body)` with no syntax error.
+pub(super) fn macro_fn(
+    t: &Tree,
+    buf: &[u8],
+    at: usize,
+    end: usize,
+    macros: &FxHashMap<String, bool>,
+) -> Option<MacroFn> {
+    let call = t
+        .root_node()
+        .descendant_for_byte_range(at, at)?
+        .parent()
+        .filter(|p| p.kind() == "call_expression" && p.start_byte() == at && p.end_byte() == end)?;
+    let f = call.child_by_field_name("function")?;
+    let args = call.child_by_field_name("arguments")?;
+    let mut c = args.walk();
+    let kids: Vec<Node> = args.named_children(&mut c).collect();
+    let [name, closure] = kids[..] else {
+        return None;
+    };
+    if call.has_error()
+        || f.kind() != "identifier"
+        || name.kind() != "identifier"
+        || closure.kind() != "closure_expression"
+    {
+        return None;
+    }
+    Some(MacroFn {
+        name: name.utf8_text(buf).ok()?.to_string(),
+        name_range: range(&name),
+        span: range(&call),
+        macro_at: at,
+        is_test: *macros.get(f.utf8_text(buf).ok()?)?,
+    })
+}
+
+/// An `impl` whose type is written as a path (`impl From<A> for io::Error`): the name left by `owner_name` is only its last
+/// word. Generic arguments do not count (`impl Wrapper<a::B>`).
+pub(super) fn impl_names_a_path(item: &Node, src: &[u8]) -> bool {
+    item.kind() == "impl_item"
+        && item
+            .child_by_field_name("type")
+            .and_then(|t| t.utf8_text(src).ok())
+            .is_some_and(|t| t.split('<').next().unwrap_or("").contains("::"))
+}
+
+pub(super) fn impl_owner(n: &Node, src: &[u8]) -> Option<String> {
+    let mut p = n.parent();
+    while let Some(x) = p {
+        if let Some(o) = owner_name(&x, src) {
+            return Some(o);
+        }
+        p = x.parent();
+    }
+    None
+}
+
+pub(super) fn is_ident(c: char) -> bool {
+    c.is_alphanumeric() || c == '_'
+}
+
+/// Byte offsets where `w` occurs as a whole word in `t`.
+pub(super) fn word_at(t: &str, w: &str) -> Vec<usize> {
+    t.match_indices(w)
+        .filter(|(i, _)| {
+            !t[..*i].chars().next_back().is_some_and(is_ident)
+                && !t[i + w.len()..].chars().next().is_some_and(is_ident)
+        })
+        .map(|(i, _)| i)
+        .collect()
+}
+
+pub(super) fn has_word(t: &str, w: &str) -> bool {
+    !word_at(t, w).is_empty()
+}
+
+pub(super) fn swap_self(t: &str, owner: &str) -> String {
+    let mut out = t.to_string();
+    for i in word_at(t, "Self").into_iter().rev() {
+        out.replace_range(i..i + 4, owner);
+    }
+    out
+}
+
+pub(super) fn swap_self_base(b: Base, owner: Option<&str>) -> Option<Base> {
+    let fix = |t: String| match owner {
+        Some(o) => Some(swap_self(&t, o)),
+        None => (!has_word(&t, "Self")).then_some(t),
+    };
+    Some(match b {
+        Base::Type(t) => Base::Type(fix(t)?),
+        Base::Static(t, f) => Base::Static(fix(t)?, f),
+        b @ Base::Call(_) => b,
+    })
+}
+
+pub(super) type ClassHomeFn<'a> = dyn Fn(&str, usize) -> Option<(usize, String)> + 'a;
+pub(super) type MethodFn<'a> = dyn Fn(&str, &str, usize, Option<usize>) -> Option<usize> + 'a;
+pub(super) type FieldMap = FxHashMap<(usize, String, String), Vec<FieldSpec>>;
+
+pub(super) struct TypeEnv<'a> {
+    pub(super) defs: &'a [Def],
+    pub(super) imports: &'a [FxHashMap<String, String>],
+    pub(super) local: &'a dyn Fn(&str, usize) -> bool,
+    pub(super) by_name: &'a FxHashMap<&'a str, Vec<usize>>,
+    pub(super) raw_fields: &'a FieldMap,
+    pub(super) supers: &'a FxHashMap<(usize, String), Vec<String>>,
+    pub(super) type_name: &'a dyn Fn(&str, usize) -> Option<String>,
+    pub(super) owner: &'a dyn Fn(&str, usize) -> Option<String>,
+    pub(super) class_home: &'a ClassHomeFn<'a>,
+    pub(super) method: &'a MethodFn<'a>,
+}
+
+pub(super) fn resolve_field(
+    env: &TypeEnv<'_>,
+    file: usize,
+    cls: &str,
+    field: &str,
+    depth: u8,
+) -> Option<(String, usize)> {
+    let specs = env
+        .raw_fields
+        .get(&(file, cls.to_string(), field.to_string()))?;
+    let explicit: Vec<&String> = specs
+        .iter()
+        .filter_map(|s| match s {
+            FieldSpec::Explicit(t) => Some(t),
+            _ => None,
+        })
+        .collect();
+    if !explicit.is_empty() {
+        let mut keys: Vec<(String, &str)> = Vec::new();
+        for t in explicit {
+            let n = (env.type_name)(t, file)?;
+            if !keys.iter().any(|(k, _)| k == &n) {
+                keys.push((n, t.as_str()));
+            }
+        }
+        return match keys[..] {
+            [(_, raw)] => Some((raw.to_string(), file)),
+            _ => None,
+        };
+    }
+    let mut has_init = false;
+    let mut chosen: Option<(String, String, usize)> = None;
+    for s in specs {
+        let (is_init, rhs) = match s {
+            FieldSpec::Init(r) => (true, r),
+            FieldSpec::Reassign(r) => (false, r),
+            FieldSpec::Explicit(_) => unreachable!(),
+        };
+        if is_init {
+            has_init = true;
+        }
+        let (b, steps) = rhs.as_ref()?;
+        let (ty, ctx) = resolve_type(env, b, steps, file, depth + 1)?;
+        let n = (env.type_name)(&ty, ctx)?;
+        match &chosen {
+            None => chosen = Some((n, ty, ctx)),
+            Some((prev_n, _, _)) if prev_n == &n => {}
+            Some(_) => return None,
+        }
+    }
+    has_init
+        .then(|| chosen.map(|(_, ty, ctx)| (ty, ctx)))
+        .flatten()
+}
+
+pub(super) fn resolve_type(
+    env: &TypeEnv<'_>,
+    b: &Base,
+    steps: &[Step],
+    file: usize,
+    depth: u8,
+) -> Option<(String, usize)> {
+    if depth > 8 {
+        return None;
+    }
+    let (mut t, mut context) = match b {
+        Base::Type(t) => (t.clone(), file),
+        Base::Static(ty, f) => {
+            let d = &env.defs[(env.method)(ty, f, file, None)?];
+            (d.ret.clone()?, d.file)
+        }
+        Base::Call(f) if (env.owner)(f, file).is_some() => (f.clone(), file),
+        Base::Call(f) => {
+            // A function imported from outside the project is not the project's function of that name.
+            if env.imports[file]
+                .get(f)
+                .is_some_and(|m| !(env.local)(m, file))
+            {
+                return None;
+            }
+            // One definition: overloads may differ in what they return.
+            let [one] = env.by_name.get(f.as_str())?[..] else {
+                return None;
+            };
+            let d = &env.defs[one];
+            if d.kind != "function" || d.owner.is_some() {
+                return None;
+            }
+            (d.ret.clone()?, d.file)
+        }
+    };
+    for s in steps {
+        t = match s {
+            Step::Try => unwrap_ty(&t)?,
+            Step::Call(m) if m == "unwrap" || m == "expect" => unwrap_ty(&t)?,
+            Step::Call(m) => {
+                let d = &env.defs[(env.method)(&t, m, context, None)?];
+                context = d.file;
+                d.ret.clone()?
+            }
+            Step::Field(f) => {
+                let seed = (env.class_home)(&t, context)?;
+                let hit = bfs_bounded(
+                    seed,
+                    |level| {
+                        let hits: Vec<(String, usize)> = level
+                            .iter()
+                            .filter_map(|(f_id, c_name)| {
+                                resolve_field(env, *f_id, c_name, f, depth)
+                            })
+                            .collect();
+                        if hits.len() == 1 {
+                            std::ops::ControlFlow::Break(hits.into_iter().next())
+                        } else if !hits.is_empty() {
+                            std::ops::ControlFlow::Break(None)
+                        } else {
+                            std::ops::ControlFlow::Continue(())
+                        }
+                    },
+                    |(f_id, c_name), next| {
+                        if let Some(sups) = env.supers.get(&(*f_id, c_name.clone())) {
+                            for sup in sups {
+                                if let Some(k) = (env.class_home)(sup, *f_id) {
+                                    next.push(k);
+                                }
+                            }
+                        }
+                    },
+                )
+                .flatten();
+                let (one, field_ctx) = hit?;
+                context = field_ctx;
+                one
+            }
+        };
+    }
+    Some((t, context))
+}
+
+/// The type's own name: `&'a mut crate::x::Store<T>` -> `Store`; `Box`, `Arc` and `Rc` are looked through.
+pub(super) fn head(t: &str) -> String {
+    let mut t = t.trim();
+    loop {
+        let mut s = t.trim_start_matches('&').trim_start();
+        if s.starts_with('\'') {
+            s = s.split_once(' ').map_or("", |x| x.1);
+        }
+        for p in ["mut ", "dyn ", "impl "] {
+            s = s.trim_start_matches(p).trim_start();
+        }
+        let name = s
+            .split('<')
+            .next()
+            .unwrap_or("")
+            .rsplit("::")
+            .next()
+            .unwrap_or("")
+            .trim();
+        match (["Box", "Arc", "Rc"].contains(&name), generic_arg(s)) {
+            (true, Some(inner)) => t = inner,
+            _ => return name.to_string(),
+        }
+    }
+}
+
+/// The first type argument: `Result<Store, E>` -> `Store`.
+pub(super) fn generic_arg(t: &str) -> Option<&str> {
+    let inner = t.get(t.find('<')? + 1..t.rfind('>')?)?;
+    let mut depth = 0;
+    for (i, ch) in inner.char_indices() {
+        match ch {
+            '<' | '(' | '[' => depth += 1,
+            '>' | ')' | ']' => depth -= 1,
+            ',' if depth == 0 => return Some(inner[..i].trim()),
+            _ => {}
+        }
+    }
+    Some(inner.trim())
+}
+
+/// What `?`, `unwrap()` or `expect()` leaves of a `Result` or an `Option`.
+pub(super) fn unwrap_ty(t: &str) -> Option<String> {
+    let s = t.trim().trim_start_matches('&').trim_start();
+    let name = s.split('<').next()?.rsplit("::").next()?.trim();
+    // `Promise`: what TypeScript's `await` leaves.
+    ["Result", "Option", "Promise"]
+        .contains(&name)
+        .then(|| generic_arg(s).map(str::to_string))
+        .flatten()
+}
+
+/// Trace a Rust expression to where its type is written: `self`, a typed `let` or parameter, `Type { .. }`, `Type::f()`,
+/// followed by fields, method calls and `?`. Anything else (a closure argument, a pattern, a macro) gives up.
+pub(super) fn receiver(e: Node, src: &[u8], depth: u8) -> Option<(Base, Vec<Step>)> {
+    if depth > 12 {
+        return None;
+    }
+    let text = |n: Node| n.utf8_text(src).ok().map(str::to_string);
+    let then = |inner: Node, step: Step| {
+        let (b, mut s) = receiver(inner, src, depth + 1)?;
+        s.push(step);
+        Some((b, s))
+    };
+    match e.kind() {
+        "self" => Some((Base::Type("Self".into()), vec![])),
+        "identifier" => declared(e, src, depth),
+        "field_expression" => then(
+            e.child_by_field_name("value")?,
+            Step::Field(text(e.child_by_field_name("field")?)?),
+        ),
+        "call_expression" => {
+            let f = e.child_by_field_name("function")?;
+            match f.kind() {
+                "field_expression" => then(
+                    f.child_by_field_name("value")?,
+                    Step::Call(text(f.child_by_field_name("field")?)?),
+                ),
+                "scoped_identifier" => Some((
+                    Base::Static(
+                        text(f.child_by_field_name("path")?)?,
+                        text(f.child_by_field_name("name")?)?,
+                    ),
+                    vec![],
+                )),
+                _ => None,
+            }
+        }
+        "try_expression" => then(e.named_child(0)?, Step::Try),
+        "reference_expression" => receiver(e.child_by_field_name("value")?, src, depth + 1),
+        "parenthesized_expression" | "await_expression" => {
+            receiver(e.named_child(0)?, src, depth + 1)
+        }
+        "struct_expression" => Some((Base::Type(text(e.child_by_field_name("name")?)?), vec![])),
+        _ => None,
+    }
+}
+
+/// Where a Rust variable is declared before `e`: the nearest `let` in an enclosing block (so shadowing holds) or a
+/// parameter of the enclosing function. A closure argument, a loop, `if let` or match pattern with that name gives up.
+pub(super) fn declared(e: Node, src: &[u8], depth: u8) -> Option<(Base, Vec<Step>)> {
+    let name = e.utf8_text(src).ok()?;
+    let mut child = e;
+    while let Some(p) = child.parent() {
+        match p.kind() {
+            "block" => {
+                let mut c = p.walk();
+                let lets: Vec<Node> = p
+                    .named_children(&mut c)
+                    .take_while(|k| k.end_byte() <= child.start_byte())
+                    .filter(|k| k.kind() == "let_declaration")
+                    .collect();
+                for l in lets.iter().rev() {
+                    let pat = l.child_by_field_name("pattern")?.utf8_text(src).ok()?;
+                    if pat.trim_start_matches("mut ").trim() == name {
+                        if let Some(t) = l.child_by_field_name("type") {
+                            return Some((Base::Type(t.utf8_text(src).ok()?.into()), vec![]));
+                        }
+                        return receiver(l.child_by_field_name("value")?, src, depth + 1);
+                    }
+                    if has_word(pat, name) {
+                        return None; // bound inside a tuple or struct pattern
+                    }
+                }
+            }
+            "function_item" => {
+                let params = p.child_by_field_name("parameters")?;
+                let mut c = params.walk();
+                let found = params
+                    .named_children(&mut c)
+                    .filter(|k| k.kind() == "parameter")
+                    .find(|k| {
+                        k.child_by_field_name("pattern")
+                            .and_then(|x| x.utf8_text(src).ok())
+                            .is_some_and(|x| x.trim_start_matches("mut ").trim() == name)
+                    })?;
+                return Some((
+                    Base::Type(
+                        found
+                            .child_by_field_name("type")?
+                            .utf8_text(src)
+                            .ok()?
+                            .into(),
+                    ),
+                    vec![],
+                ));
+            }
+            "closure_expression" | "for_expression" | "if_expression" | "while_expression"
+            | "match_arm" => {
+                // `|dir: Dir| dir.create()`: a closure parameter with a written type is that type (#413).
+                if p.kind() == "closure_expression"
+                    && let Some(ty) = closure_param_type(p, name, src)
+                {
+                    return Some((Base::Type(ty), vec![]));
+                }
+                let head = String::from_utf8_lossy(&src[p.start_byte()..child.start_byte()]);
+                if has_word(&head, name) {
+                    return None;
+                }
+            }
+            _ => {}
+        }
+        child = p;
+    }
+    None
+}
+
+/// The written type of the closure parameter `name` (`|dir: Dir, mut cmd: TestCommand|`); none for an untyped or destructured one.
+pub(super) fn closure_param_type(closure: Node, name: &str, src: &[u8]) -> Option<String> {
+    let params = closure.child_by_field_name("parameters")?;
+    let mut c = params.walk();
+    let found = params
+        .named_children(&mut c)
+        .filter(|k| k.kind() == "parameter")
+        .find(|k| {
+            k.child_by_field_name("pattern")
+                .and_then(|x| x.utf8_text(src).ok())
+                .is_some_and(|x| x.trim_start_matches("mut ").trim() == name)
+        })?;
+    Some(
+        found
+            .child_by_field_name("type")?
+            .utf8_text(src)
+            .ok()?
+            .into(),
+    )
+}
+
+/// A TypeScript or Python type's own class: `Store | null`, `Optional[Store]`, `"Store"` -> `Store`. Arrays, unions of
+/// classes and qualified names (`models.Store`) give up; `list[Store]` comes out as `list`, which no project class owns.
+pub(super) fn head_dyn(t: &str) -> Option<String> {
+    let t = t
+        .trim()
+        .trim_start_matches(':')
+        .trim()
+        .trim_matches(['"', '\'']);
+    let t = t
+        .strip_prefix("Optional[")
+        .and_then(|x| x.strip_suffix(']'))
+        .unwrap_or(t);
+    let parts: Vec<&str> = t
+        .split('|')
+        .map(str::trim)
+        .filter(|p| !["None", "null", "undefined"].contains(p))
+        .collect();
+    let [one] = parts[..] else { return None };
+    let name = one.split(['<', '[']).next()?.trim();
+    (!one.contains("[]") && !name.is_empty() && name.chars().all(is_ident))
+        .then(|| name.to_string())
+}
+
+pub(super) fn is_null_literal(v: Node) -> bool {
+    matches!(v.kind(), "none" | "null" | "undefined" | "null_literal")
+}
+
+/// TypeScript and Python field specs as (class, field, Option<FieldSpec>): explicit annotations (`attr: T`,
+/// `constructor(private readonly r: R)`, `self.x: T`), constructor / class-level initializers, and non-constructor
+/// reassignments (so conflicting reassignments are skipped, while still recording the field name).
+pub(super) fn class_fields(root: Node, src: &[u8]) -> Vec<(String, String, Option<FieldSpec>)> {
+    let text = |n: Node| n.utf8_text(src).unwrap_or("").to_string();
+    let clean_ty = |t: String| t.trim_start_matches(':').trim().to_string();
+    let mut out = Vec::new();
+    // Stack carries (node, enclosing class name, whether inside constructor/init directly, function nesting depth).
+    let mut stack: Vec<(Node, Option<std::rc::Rc<str>>, bool, usize)> =
+        vec![(root, None, false, 0)];
+    while let Some((n, outer, in_ctor, fn_depth)) = stack.pop() {
+        let (cls, next_ctor, next_depth) = match n.kind() {
+            "class_definition"
+            | "class_declaration"
+            | "abstract_class_declaration"
+            | "interface_declaration" => (
+                owner_name(&n, src)
+                    .filter(|s| !s.is_empty())
+                    .map(std::rc::Rc::<str>::from),
+                false,
+                0,
+            ),
+            // Anonymous `class { ... }` expression or non-arrow JS/TS function gets its own `this`.
+            "class" => (
+                owner_name(&n, src)
+                    .filter(|s| !s.is_empty())
+                    .map(std::rc::Rc::<str>::from),
+                false,
+                0,
+            ),
+            "function_declaration" | "function_expression" | "function" => (None, false, 0),
+            "function_definition" => {
+                let name = n
+                    .child_by_field_name("name")
+                    .and_then(|k| k.utf8_text(src).ok())
+                    .unwrap_or("");
+                let ctor = outer.is_some() && fn_depth == 0 && name == "__init__";
+                (outer, ctor, fn_depth + 1)
+            }
+            "method_definition" => {
+                let name = n
+                    .child_by_field_name("name")
+                    .and_then(|k| k.utf8_text(src).ok())
+                    .unwrap_or("");
+                let ctor = outer.is_some() && fn_depth == 0 && name == "constructor";
+                (outer, ctor, fn_depth + 1)
+            }
+            _ => (outer, in_ctor, fn_depth),
+        };
+        if let Some(cls_name) = cls.as_deref() {
+            let assign_spec = |rhs: Node| -> Option<FieldSpec> {
+                if is_null_literal(rhs) {
+                    return None;
+                }
+                let resolved = receiver_dyn(rhs, src, 0)
+                    .and_then(|(b, s)| Some((swap_self_base(b, Some(cls_name))?, s)));
+                Some(if in_ctor {
+                    FieldSpec::Init(resolved)
+                } else {
+                    FieldSpec::Reassign(resolved)
+                })
+            };
+            match n.kind() {
+                "assignment" | "assignment_expression" => {
+                    if let Some(l) = n.child_by_field_name("left") {
+                        let class_body_field = l.kind() == "identifier"
+                            && n.parent()
+                                .and_then(|p| p.parent())
+                                .and_then(|b| b.parent())
+                                .is_some_and(|c| c.kind() == "class_definition");
+                        let self_attr = matches!(l.kind(), "attribute" | "member_expression")
+                            && l.child_by_field_name("object")
+                                .is_some_and(|o| matches!(text(o).as_str(), "self" | "this"));
+                        let field_node = if self_attr {
+                            l.child_by_field_name("attribute")
+                                .or_else(|| l.child_by_field_name("property"))
+                        } else if class_body_field {
+                            Some(l)
+                        } else {
+                            None
+                        };
+                        if let Some(f) = field_node {
+                            let spec = if let Some(t) = n.child_by_field_name("type") {
+                                Some(FieldSpec::Explicit(clean_ty(text(t))))
+                            } else if let Some(rhs) = n.child_by_field_name("right") {
+                                if class_body_field {
+                                    (!is_null_literal(rhs)).then(|| {
+                                        FieldSpec::Init(receiver_dyn(rhs, src, 0).and_then(
+                                            |(b, s)| Some((swap_self_base(b, Some(cls_name))?, s)),
+                                        ))
+                                    })
+                                } else {
+                                    assign_spec(rhs)
+                                }
+                            } else {
+                                None
+                            };
+                            out.push((cls_name.to_string(), text(f), spec));
+                        }
+                    }
+                }
+                "public_field_definition" => {
+                    if let Some(f) = n.child_by_field_name("name") {
+                        let spec = if let Some(t) = n.child_by_field_name("type") {
+                            Some(FieldSpec::Explicit(clean_ty(text(t))))
+                        } else if let Some(val) = n.child_by_field_name("value") {
+                            (!is_null_literal(val)).then(|| {
+                                FieldSpec::Init(receiver_dyn(val, src, 0).and_then(|(b, s)| {
+                                    Some((swap_self_base(b, Some(cls_name))?, s))
+                                }))
+                            })
+                        } else {
+                            None
+                        };
+                        out.push((cls_name.to_string(), text(f), spec));
+                    }
+                }
+                "property_signature"
+                    if n.parent().is_some_and(|p| p.kind() == "interface_body") =>
+                {
+                    if let (Some(f), Some(t)) =
+                        (n.child_by_field_name("name"), n.child_by_field_name("type"))
+                    {
+                        out.push((
+                            cls_name.to_string(),
+                            text(f),
+                            Some(FieldSpec::Explicit(clean_ty(text(t)))),
+                        ));
+                    }
+                }
+                // `constructor(private store: Store)`
+                "required_parameter" | "optional_parameter" if in_ctor => {
+                    let mut c = n.walk();
+                    let property = n
+                        .children(&mut c)
+                        .any(|k| k.kind() == "accessibility_modifier" || k.kind() == "readonly");
+                    if property
+                        && let (Some(pat), Some(ty)) = (
+                            n.child_by_field_name("pattern"),
+                            n.child_by_field_name("type"),
+                        )
+                    {
+                        out.push((
+                            cls_name.to_string(),
+                            text(pat),
+                            Some(FieldSpec::Explicit(clean_ty(text(ty)))),
+                        ));
+                    }
+                }
+                _ => {}
+            }
+        }
+        let mut c = n.walk();
+        for k in n.children(&mut c) {
+            stack.push((k, cls.clone(), next_ctor, next_depth));
+        }
+    }
+    out
+}
+
+/// Trace a TypeScript, JavaScript or Python receiver to a written type: `this`/`self`, an annotated or constructed local,
+/// an annotated parameter, `new T()` or `T()`, followed by fields, method calls and `await`. Anything else gives up.
+pub(super) fn receiver_dyn(e: Node, src: &[u8], depth: u8) -> Option<(Base, Vec<Step>)> {
+    if depth > 12 {
+        return None;
+    }
+    let text = |n: Node| n.utf8_text(src).ok().map(str::to_string);
+    let then = |inner: Node, step: Step| {
+        let (b, mut s) = receiver_dyn(inner, src, depth + 1)?;
+        s.push(step);
+        Some((b, s))
+    };
+    let member = |m: Node| {
+        let name = m
+            .child_by_field_name("property")
+            .or_else(|| m.child_by_field_name("attribute"))?;
+        text(name)
+    };
+    match e.kind() {
+        "this" => Some((Base::Type("Self".into()), vec![])),
+        "identifier" if text(e)? == "self" => Some((Base::Type("Self".into()), vec![])),
+        "identifier" => declared_dyn(e, src, depth),
+        "member_expression" | "attribute" => {
+            then(e.child_by_field_name("object")?, Step::Field(member(e)?))
+        }
+        "call_expression" | "call" => {
+            let f = e.child_by_field_name("function")?;
+            match f.kind() {
+                "member_expression" | "attribute" => {
+                    let obj = f.child_by_field_name("object")?;
+                    then(obj, Step::Call(member(f)?)).or_else(|| {
+                        // Python `pkg.Store(..)`: a class (or function) reached through an imported module (#411).
+                        let module = (f.kind() == "attribute")
+                            .then(|| py_module_name(obj, src))
+                            .flatten()?;
+                        Some((Base::Call(format!("{module}.{}", member(f)?)), vec![]))
+                    })
+                }
+                // `Store(...)` is a constructor when `Store` is a project class, else `make(...)` returns its declared type.
+                "identifier" => Some((Base::Call(text(f)?), vec![])),
+                _ => None,
+            }
+        }
+        "new_expression" => {
+            let c = e
+                .child_by_field_name("constructor")
+                .filter(|c| c.kind() == "identifier")?;
+            Some((Base::Type(text(c)?), vec![]))
+        }
+        "await_expression" => then(e.named_child(0)?, Step::Try),
+        "await" | "parenthesized_expression" | "non_null_expression" => {
+            receiver_dyn(e.named_child(0)?, src, depth + 1)
+        }
+        _ => None,
+    }
+}
+
+/// Where a TypeScript or Python variable gets its type before `e`: the nearest declaration or assignment in an enclosing
+/// block, or an annotated parameter. A rebinding in between, a loop, `with`, `except` or comprehension variable gives up.
+pub(super) fn declared_dyn(e: Node, src: &[u8], depth: u8) -> Option<(Base, Vec<Step>)> {
+    let name = e.utf8_text(src).ok()?;
+    let text = |n: Node| n.utf8_text(src).unwrap_or("");
+    let mut child = e;
+    while let Some(p) = child.parent() {
+        match p.kind() {
+            "block" | "module" | "statement_block" | "program" => {
+                let mut c = p.walk();
+                let before: Vec<Node> = p
+                    .named_children(&mut c)
+                    .take_while(|k| k.end_byte() <= child.start_byte())
+                    .collect();
+                for s in before.iter().rev() {
+                    if let Some((ty, value)) = binding(*s, name, src) {
+                        return match ty {
+                            Some(t) => Some((Base::Type(t), vec![])),
+                            None => receiver_dyn(value?, src, depth + 1),
+                        };
+                    }
+                    if rebinds(text(*s), name) {
+                        return None;
+                    }
+                }
+            }
+            "function_definition"
+            | "function_declaration"
+            | "function_expression"
+            | "function"
+            | "method_definition"
+            | "arrow_function"
+            | "lambda" => {
+                let params = p
+                    .child_by_field_name("parameters")
+                    .or_else(|| p.child_by_field_name("parameter"));
+                if params.is_some_and(|x| has_word(text(x), name)) {
+                    return param_type(params?, name, src).map(|t| (Base::Type(t), vec![]));
+                }
+                // Python: a name assigned anywhere in a function is that function's own, never an outer one.
+                if p.kind() == "function_definition" && rebinds(text(p), name) {
+                    return None;
+                }
+            }
+            // Python comprehensions bind their variable after the expression that uses it.
+            "list_comprehension"
+            | "set_comprehension"
+            | "dictionary_comprehension"
+            | "generator_expression" => {
+                let mut c = p.walk();
+                if p.named_children(&mut c)
+                    .any(|k| k.kind() == "for_in_clause" && has_word(text(k), name))
+                {
+                    return None;
+                }
+            }
+            "for_statement" | "for_in_statement" | "with_statement" | "except_clause"
+            | "catch_clause"
+                if has_word(
+                    &String::from_utf8_lossy(&src[p.start_byte()..child.start_byte()]),
+                    name,
+                ) =>
+            {
+                return None;
+            }
+            _ => {}
+        }
+        child = p;
+    }
+    None
+}
+
+/// Trace a Java receiver to a written type: `this`, a local, parameter or field, `new T()` or a cast, followed by fields and
+/// method calls. A `var` follows its value; anything else (a lambda parameter, a pattern, an anonymous class) gives up.
+pub(super) fn receiver_java(e: Node, src: &[u8], depth: u8) -> Option<(Base, Vec<Step>)> {
+    if depth > 12 {
+        return None;
+    }
+    let text = |n: Node| n.utf8_text(src).ok().map(str::to_string);
+    let then = |inner: Node, step: Step| {
+        let (b, mut s) = receiver_java(inner, src, depth + 1)?;
+        s.push(step);
+        Some((b, s))
+    };
+    let me = || (!in_anonymous(e)).then(|| Base::Type("Self".into()));
+    match e.kind() {
+        "this" => Some((me()?, vec![])),
+        "identifier" => declared_java(e, src, depth),
+        "field_access" => then(
+            e.child_by_field_name("object")?,
+            Step::Field(text(e.child_by_field_name("field")?)?),
+        ),
+        "method_invocation" => {
+            let name = text(e.child_by_field_name("name")?)?;
+            match e.child_by_field_name("object") {
+                Some(o) => then(o, Step::Call(name)),
+                None => Some((me()?, vec![Step::Call(name)])),
+            }
+        }
+        "object_creation_expression" if e.child_by_field_name("body").is_none() => {
+            let t = text(e.child_by_field_name("type")?)?;
+            Some((Base::Type(head_dyn(&t)?), vec![]))
+        }
+        "cast_expression" => Some((Base::Type(text(e.child_by_field_name("type")?)?), vec![])),
+        "parenthesized_expression" => receiver_java(e.named_child(0)?, src, depth + 1),
+        _ => None,
+    }
+}
+
+/// The named Java types around a node, innermost first.
+pub(super) fn enclosing_classes(n: Node, src: &[u8]) -> Vec<String> {
+    std::iter::successors(n.parent(), |p| p.parent())
+        .filter(|p| {
+            matches!(
+                p.kind(),
+                "class_declaration"
+                    | "interface_declaration"
+                    | "record_declaration"
+                    | "enum_declaration"
+            )
+        })
+        .filter_map(|p| owner_name(&p, src))
+        .collect()
+}
+
+/// Whether `n` sits in an anonymous class body, where `this` and bare names are no longer the enclosing named class's.
+pub(super) fn in_anonymous(n: Node) -> bool {
+    let mut p = n.parent();
+    while let Some(x) = p {
+        if x.kind() == "class_body"
+            && x.parent()
+                .is_some_and(|c| matches!(c.kind(), "object_creation_expression" | "enum_constant"))
+        {
+            return true;
+        }
+        if matches!(
+            x.kind(),
+            "class_declaration" | "record_declaration" | "enum_declaration"
+        ) {
+            return false;
+        }
+        p = x.parent();
+    }
+    false
+}
+
+/// Where a Java name gets its type before `e`: a local declared in an enclosing block, a for-each variable, a parameter, or
+/// a field of the enclosing class. Anything that may rebind it in between gives up.
+pub(super) fn declared_java(e: Node, src: &[u8], depth: u8) -> Option<(Base, Vec<Step>)> {
+    let name = e.utf8_text(src).ok()?;
+    let text = |n: Node| n.utf8_text(src).unwrap_or("");
+    let typed = |t: Node, value: Option<Node>| {
+        let ty = text(t).trim();
+        if ty == "var" {
+            receiver_java(value?, src, depth + 1)
+        } else {
+            Some((Base::Type(ty.to_string()), vec![]))
+        }
+    };
+    let mut anon = false;
+    let mut child = e;
+    while let Some(p) = child.parent() {
+        match p.kind() {
+            "block" | "constructor_body" | "switch_block_statement_group" => {
+                let mut c = p.walk();
+                let before: Vec<Node> = p
+                    .named_children(&mut c)
+                    .take_while(|k| k.end_byte() <= child.start_byte())
+                    .collect();
+                for s in before.iter().rev() {
+                    if s.kind() == "local_variable_declaration" {
+                        let mut c = s.walk();
+                        let d = s.named_children(&mut c).find(|d| {
+                            d.kind() == "variable_declarator"
+                                && d.child_by_field_name("name").map(text) == Some(name)
+                        });
+                        if let Some(d) = d {
+                            return typed(
+                                s.child_by_field_name("type")?,
+                                d.child_by_field_name("value"),
+                            );
+                        }
+                    }
+                    let t = text(*s);
+                    if (t.contains("instanceof") && has_word(t, name)) || assigns(t, name) {
+                        return None;
+                    }
+                }
+            }
+            "method_declaration" | "constructor_declaration" => {
+                if let Some(params) = p.child_by_field_name("parameters") {
+                    let mut c = params.walk();
+                    let found = params.named_children(&mut c).find(|k| {
+                        matches!(k.kind(), "formal_parameter" | "spread_parameter")
+                            && k.child_by_field_name("name").map(text) == Some(name)
+                    });
+                    if let Some(k) = found {
+                        return typed(k.child_by_field_name("type")?, None)
+                            .filter(|_| k.kind() == "formal_parameter");
+                    }
+                }
+            }
+            "lambda_expression"
+                if p.child_by_field_name("parameters")
+                    .is_some_and(|k| has_word(text(k), name)) =>
+            {
+                return None;
+            }
+            "enhanced_for_statement" if p.child_by_field_name("name").map(text) == Some(name) => {
+                let in_body = p
+                    .child_by_field_name("body")
+                    .is_some_and(|b| b.id() == child.id());
+                return in_body
+                    .then(|| typed(p.child_by_field_name("type")?, None))
+                    .flatten();
+            }
+            "for_statement" | "catch_clause" | "try_with_resources_statement"
+                if has_word(
+                    &String::from_utf8_lossy(&src[p.start_byte()..child.start_byte()]),
+                    name,
+                ) =>
+            {
+                return None;
+            }
+            "class_body"
+                if p.parent().is_some_and(|c| {
+                    matches!(c.kind(), "object_creation_expression" | "enum_constant")
+                }) =>
+            {
+                anon = true;
+            }
+            "class_declaration"
+            | "record_declaration"
+            | "enum_declaration"
+            | "interface_declaration" => {
+                return (!anon).then(|| {
+                    (
+                        Base::Type("Self".into()),
+                        vec![Step::Field(name.to_string())],
+                    )
+                });
+            }
+            _ => {}
+        }
+        child = p;
+    }
+    None
+}
+
+/// Python, TypeScript and JavaScript inheritance as (class, super): `class A(B)`, `extends B`, `implements C`.
+pub(super) fn class_supers(root: Node, src: &[u8]) -> Vec<(String, String)> {
+    let mut out = Vec::new();
+    let mut stack = vec![root];
+    while let Some(n) = stack.pop() {
+        if let Some(class) = owner_name(&n, src).filter(|_| n.kind() != "impl_item") {
+            let mut c = n.walk();
+            // Python names its bases by field (an argument list); the others by node kind.
+            let kids = n
+                .children(&mut c)
+                .filter(|k| matches!(k.kind(), "class_heritage" | "extends_type_clause"));
+            for k in n
+                .child_by_field_name("superclasses")
+                .into_iter()
+                .chain(kids)
+            {
+                let mut ids = vec![k];
+                while let Some(x) = ids.pop() {
+                    match x.kind() {
+                        "identifier"
+                        | "type_identifier"
+                        | "attribute"
+                        | "member_expression"
+                        | "nested_type_identifier" => {
+                            if let Ok(t) = x.utf8_text(src) {
+                                out.push((class.clone(), t.to_string()));
+                            }
+                        }
+                        "type_arguments" | "arguments" | "keyword_argument" => {}
+                        // `Generic[T]`: the base, not its parameters.
+                        "subscript" => ids.extend(x.child_by_field_name("value")),
+                        _ => {
+                            let mut c = x.walk();
+                            ids.extend(x.named_children(&mut c));
+                        }
+                    }
+                }
+            }
+        }
+        let mut c = n.walk();
+        stack.extend(n.named_children(&mut c));
+    }
+    out
+}
+
+/// Java inheritance as (class, super): what each class or interface extends or implements, generics dropped.
+pub(super) fn java_supers(root: Node, src: &[u8]) -> Vec<(String, String)> {
+    let mut out = Vec::new();
+    let mut stack = vec![root];
+    while let Some(n) = stack.pop() {
+        let decl = matches!(
+            n.kind(),
+            "class_declaration"
+                | "interface_declaration"
+                | "record_declaration"
+                | "enum_declaration"
+        );
+        {
+            if let Some(class) = decl.then(|| owner_name(&n, src)).flatten() {
+                let mut c = n.walk();
+                for k in n.children(&mut c).filter(|k| {
+                    matches!(
+                        k.kind(),
+                        "superclass" | "super_interfaces" | "extends_interfaces"
+                    )
+                }) {
+                    let mut ids = vec![k];
+                    while let Some(x) = ids.pop() {
+                        match x.kind() {
+                            "type_identifier" | "scoped_type_identifier" => {
+                                if let Ok(t) = x.utf8_text(src) {
+                                    out.push((class.clone(), t.to_string()));
+                                }
+                            }
+                            "type_arguments" => {}
+                            _ => {
+                                let mut c = x.walk();
+                                ids.extend(x.named_children(&mut c));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        let mut c = n.walk();
+        stack.extend(n.named_children(&mut c));
+    }
+    out
+}
+
+/// Whether `t` assigns `name` (`name = v`, `name += v`; not `name == v`).
+pub(super) fn assigns(t: &str, name: &str) -> bool {
+    word_at(t, name).into_iter().any(|i| {
+        let after = t[i + name.len()..].trim_start();
+        (after.starts_with('=') && !after.starts_with("=="))
+            || after
+                .strip_prefix(['+', '-', '*', '/', '|', '&', '%', '^'])
+                .is_some_and(|r| r.starts_with('='))
+    })
+}
+
+/// Java field specs as (class, field, Option<FieldSpec>): `Repo repo;` in a class body, a record's components, and
+/// `this.repo = new Repo()` in constructors / reassignments in methods.
+pub(super) fn java_fields(root: Node, src: &[u8]) -> Vec<(String, String, Option<FieldSpec>)> {
+    let text = |n: Node| n.utf8_text(src).unwrap_or("").to_string();
+    let mut out = Vec::new();
+    let mut stack: Vec<(Node, Option<std::rc::Rc<str>>, bool)> = vec![(root, None, false)];
+    while let Some((n, outer, in_ctor)) = stack.pop() {
+        let (cls, next_ctor) = match n.kind() {
+            "class_declaration"
+            | "record_declaration"
+            | "enum_declaration"
+            | "interface_declaration" => (
+                owner_name(&n, src)
+                    .filter(|s| !s.is_empty())
+                    .map(std::rc::Rc::<str>::from),
+                false,
+            ),
+            "class_body"
+                if n.parent().is_some_and(|c| {
+                    matches!(c.kind(), "object_creation_expression" | "enum_constant")
+                }) =>
+            {
+                (None, false)
+            }
+            "constructor_declaration" => {
+                let ctor = outer.is_some();
+                (outer, ctor)
+            }
+            "method_declaration" => (outer, false),
+            _ => (outer, in_ctor),
+        };
+        if matches!(n.kind(), "class_declaration" | "record_declaration")
+            && let Some(cls_name) = cls.as_deref()
+        {
+            if let Some(body) = n.child_by_field_name("body") {
+                let mut c = body.walk();
+                for f in body
+                    .named_children(&mut c)
+                    .filter(|f| f.kind() == "field_declaration")
+                {
+                    let Some(ty) = f.child_by_field_name("type") else {
+                        continue;
+                    };
+                    let mut k = f.walk();
+                    for d in f
+                        .named_children(&mut k)
+                        .filter(|d| d.kind() == "variable_declarator")
+                    {
+                        if let Some(name) = d.child_by_field_name("name") {
+                            out.push((
+                                cls_name.to_string(),
+                                text(name),
+                                Some(FieldSpec::Explicit(text(ty))),
+                            ));
+                        }
+                    }
+                }
+            }
+            if let Some(params) = n.child_by_field_name("parameters") {
+                let mut c = params.walk();
+                for p in params
+                    .named_children(&mut c)
+                    .filter(|p| p.kind() == "formal_parameter")
+                {
+                    if let (Some(name), Some(ty)) =
+                        (p.child_by_field_name("name"), p.child_by_field_name("type"))
+                    {
+                        out.push((
+                            cls_name.to_string(),
+                            text(name),
+                            Some(FieldSpec::Explicit(text(ty))),
+                        ));
+                    }
+                }
+            }
+        } else if n.kind() == "assignment_expression"
+            && let Some(cls_name) = cls.as_deref()
+            && let (Some(left), Some(right)) = (
+                n.child_by_field_name("left"),
+                n.child_by_field_name("right"),
+            )
+            && left.kind() == "field_access"
+            && left
+                .child_by_field_name("object")
+                .is_some_and(|o| o.kind() == "this")
+            && let Some(field) = left.child_by_field_name("field")
+        {
+            let spec = (!is_null_literal(right)).then(|| {
+                let resolved = receiver_java(right, src, 0)
+                    .and_then(|(b, s)| Some((swap_self_base(b, Some(cls_name))?, s)));
+                if next_ctor {
+                    FieldSpec::Init(resolved)
+                } else {
+                    FieldSpec::Reassign(resolved)
+                }
+            });
+            out.push((cls_name.to_string(), text(field), spec));
+        }
+        let mut c = n.walk();
+        for k in n.children(&mut c) {
+            stack.push((k, cls.clone(), next_ctor));
+        }
+    }
+    out
+}
+
+/// A statement that declares `name` directly: `x = v`, `x: T = v` (Python), `const x: T = v` (TypeScript). Gives the
+/// written type, or the value to trace.
+pub(super) fn binding<'a>(
+    s: Node<'a>,
+    name: &str,
+    src: &[u8],
+) -> Option<(Option<String>, Option<Node<'a>>)> {
+    let decl = |d: Node<'a>, value: &str| {
+        let ty = d
+            .child_by_field_name("type")
+            .and_then(|t| t.utf8_text(src).ok())
+            .map(|t| t.trim_start_matches(':').trim().to_string());
+        (ty, d.child_by_field_name(value))
+    };
+    match s.kind() {
+        "expression_statement" => {
+            let a = s.named_child(0).filter(|a| a.kind() == "assignment")?;
+            let left = a.child_by_field_name("left")?;
+            (left.kind() == "identifier" && left.utf8_text(src).ok()? == name)
+                .then(|| decl(a, "right"))
+        }
+        "lexical_declaration" | "variable_declaration" => {
+            let mut c = s.walk();
+            let d = s.named_children(&mut c).find(|d| {
+                d.kind() == "variable_declarator"
+                    && d.child_by_field_name("name")
+                        .and_then(|n| n.utf8_text(src).ok())
+                        == Some(name)
+            })?;
+            Some(decl(d, "value"))
+        }
+        _ => None,
+    }
+}
+
+/// The annotation of parameter `name`, if it has one.
+pub(super) fn param_type(params: Node, name: &str, src: &[u8]) -> Option<String> {
+    let text = |n: Option<Node>| n.and_then(|n| n.utf8_text(src).ok());
+    let mut c = params.walk();
+    let p = params.named_children(&mut c).find(|p| {
+        let n = p
+            .child_by_field_name("name")
+            .or_else(|| p.child_by_field_name("pattern"))
+            .or_else(|| {
+                (p.kind() == "typed_parameter")
+                    .then(|| p.named_child(0))
+                    .flatten()
+            })
+            .or(Some(*p));
+        text(n) == Some(name)
+    })?;
+    Some(
+        text(p.child_by_field_name("type"))?
+            .trim_start_matches(':')
+            .trim()
+            .to_string(),
+    )
+}
+
+/// Whether `t` may assign `name`: `name =` (not `==`), `name +=`, `name:`, `for name`, `as name`, `let/const/var name`.
+pub(super) fn rebinds(t: &str, name: &str) -> bool {
+    word_at(t, name).into_iter().any(|i| {
+        let after = t[i + name.len()..].trim_start();
+        let before = t[..i].trim_end();
+        (after.starts_with('=') && !after.starts_with("=="))
+            || after.starts_with(':')
+            || after
+                .strip_prefix(['+', '-', '*', '/', '|', '&', '%'])
+                .is_some_and(|r| r.starts_with('='))
+            || after.starts_with(',')
+            || [
+                "for", "as", "let", "const", "var", "def", "class", "import", ",",
+            ]
+            .iter()
+            .any(|w| before.ends_with(w))
+    })
+}

@@ -13,8 +13,16 @@ use serde::{Deserialize, Serialize};
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::path::Path;
 
-const HEADER_EXTS: &[&str] = &["h", "hpp", "hh", "hxx"];
-const TU_EXTS: &[&str] = &["c", "cpp", "cc", "cxx"];
+pub(crate) const HEADER_EXTS: &[&str] = &["h", "hpp", "hh", "hxx"];
+pub(crate) const TU_EXTS: &[&str] = &["c", "cpp", "cc", "cxx"];
+
+/// Returns `true` when `ext` (without leading dot) is a recognized C/C++ header or translation-unit extension.
+pub(crate) fn is_c_cpp_ext(ext: &str) -> bool {
+    HEADER_EXTS
+        .iter()
+        .chain(TU_EXTS.iter())
+        .any(|candidate| ext.eq_ignore_ascii_case(candidate))
+}
 
 /// Direction of a call crossing the migration boundary.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -57,7 +65,7 @@ pub struct ModuleBoundaryReport {
     pub boundary_calls: Vec<BoundaryCall>,
 }
 
-fn normalize_rel_path(raw: &str) -> String {
+pub(crate) fn normalize_rel_path(raw: &str) -> String {
     let slash = raw.replace('\\', "/");
     let mut parts: Vec<&str> = Vec::new();
     for seg in slash.split('/') {

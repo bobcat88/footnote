@@ -1,0 +1,1242 @@
+use super::graph::{MAX_AST_DEPTH, ast_depth_exceeds};
+use super::transfer::{
+    TransferOutputs, TransferSpec, check_import_cycle_after_rewrite, rewrite_workspace_imports,
+};
+#[allow(unused_imports)]
+use super::*;
+use std::process::Command;
+
+pub(super) fn write_file(root: &Path, rel: &str, text: &str) {
+    let p = root.join(rel);
+    if let Some(parent) = p.parent() {
+        fs::create_dir_all(parent).unwrap();
+    }
+    fs::write(p, text).unwrap();
+}
+
+pub(super) fn fixture_plan(root: &Path, files: Vec<FilePlan>) -> RefactorPlan {
+    RefactorPlan {
+        version: REFACTOR_PLAN_VERSION,
+        kind: RefactorKind::Move,
+        root: root.display().to_string(),
+        target: "old.rs".into(),
+        to: "src/new.rs".into(),
+        safe: true,
+        conflicts: vec![],
+        files,
+        summary: "refactor apply fixture".into(),
+    }
+}
+
+pub(super) fn fixture_file(root: &Path, path: &str, action: FileAction) -> FilePlan {
+    let original = "fn original() {}\r\n";
+    let (sha256, content) = if action == FileAction::Create {
+        (String::new(), Some(original.into()))
+    } else {
+        write_file(root, path, original);
+        (read_live_file(root, path).unwrap().guarded.sha256, None)
+    };
+    let edits = if action == FileAction::Edit {
+        vec![TextEdit {
+            start_byte: 3,
+            end_byte: 11,
+            line: 1,
+            old_text: "original".into(),
+            new_text: "changed".into(),
+        }]
+    } else {
+        vec![]
+    };
+    FilePlan {
+        path: path.into(),
+        sha256,
+        action,
+        edits,
+        content,
+    }
+}
+
+#[test]
+fn apply_refuses_git_metadata_and_footnoteignore_paths_for_every_action() {
+    for path in [
+        ".git/hooks/pre-commit",
+        ".git/config",
+        ".GIT/config",
+        "sub/.git/config",
+        ".env",
+        "secrets/key.rs",
+    ] {
+        for action in [FileAction::Create, FileAction::Edit, FileAction::Delete] {
+            let temp = tempfile::tempdir().unwrap();
+            let root = temp.path();
+            write_file(root, ".footnoteignore", ".env\nsecrets/\n");
+            let original = "fn original() {}\r\n";
+            let before = (action != FileAction::Create).then(|| {
+                write_file(root, path, original);
+                original.as_bytes().to_vec()
+            });
+            // Hash by hand: `read_live_file` itself now refuses these paths.
+            let plan = fixture_plan(
+                root,
+                vec![FilePlan {
+                    path: path.into(),
+                    sha256: footnote_core::hash(original.as_bytes()),
+                    action,
+                    edits: if action == FileAction::Edit {
+                        vec![TextEdit {
+                            start_byte: 3,
+                            end_byte: 11,
+                            line: 1,
+                            old_text: "original".into(),
+                            new_text: "changed".into(),
+                        }]
+                    } else {
+                        vec![]
+                    },
+                    content: (action == FileAction::Create).then(|| original.into()),
+                }],
+            );
+
+            let err = apply_plan(root, None, &plan).unwrap_err().to_string();
+            assert!(
+                err.contains("path_excluded") || err.contains("excluded"),
+                "{action:?} {path}: {err}"
+            );
+            match before {
+                Some(bytes) => assert_eq!(fs::read(root.join(path)).unwrap(), bytes),
+                None => assert!(!root.join(path).exists(), "{path} was created"),
+            }
+        }
+    }
+}
+
+#[test]
+fn apply_refuses_oversized_create_content() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path();
+    let mut file = fixture_file(root, "src/big.rs", FileAction::Create);
+    file.content = Some("a".repeat(crate::read::MAX_SOURCE_FILE_BYTES as usize + 1));
+    let plan = fixture_plan(root, vec![file]);
+    let err = apply_plan(root, None, &plan).unwrap_err().to_string();
+    assert!(err.contains("exceeds"), "{err}");
+    assert!(!root.join("src/big.rs").exists());
+}
+
+#[test]
+fn rename_rejects_invalid_identifiers_and_keywords() {
+    let t = tempfile::tempdir().unwrap();
+    write_file(t.path(), "src/lib.rs", "pub fn helper() -> u32 { 1 }\n");
+    let db = t.path().join("code.db");
+    crate::index(t.path(), &db).unwrap();
+
+    for bad in ["", "123abc", "foo-bar", "foo::bar", "fn", "match", "_"] {
+        let plan = plan_refactor(Some(&db), t.path(), RefactorKind::Rename, "helper", bad).unwrap();
+        assert!(!plan.safe, "expected `{bad}` to be rejected: {:?}", plan);
+        assert!(
+            plan.conflicts
+                .iter()
+                .any(|c| c.kind == "invalid_identifier"),
+            "expected invalid_identifier conflict for `{bad}`: {:?}",
+            plan.conflicts
+        );
+        assert!(plan.files.is_empty());
+    }
+}
+
+#[test]
+fn rename_reports_deeply_nested_source_as_conflict() {
+    let t = tempfile::tempdir().unwrap();
+    write_file(
+        t.path(),
+        "src/lib.js",
+        "export function helper() { return 1; }\n",
+    );
+    let nested = |depth: usize| {
+        format!(
+            "import {{ helper }} from \"./lib.js\";\nexport const x = {}helper(){};\n",
+            "(".repeat(depth),
+            ")".repeat(depth)
+        )
+    };
+    // Index a shallow copy (the indexer is not under test), then swap in the hostile file.
+    write_file(t.path(), "src/evil.js", &nested(1));
+    let db = t.path().join("code.db");
+    crate::index(t.path(), &db).unwrap();
+
+    // Just under the cap: the recursive walkers must finish on a default 2 MiB test thread.
+    write_file(t.path(), "src/evil.js", &nested(MAX_AST_DEPTH - 8));
+    let plan = plan_refactor(Some(&db), t.path(), RefactorKind::Rename, "helper", "calc").unwrap();
+    assert!(
+        plan.conflicts
+            .iter()
+            .all(|c| c.kind != "parse_depth_exceeded"),
+        "{:?}",
+        plan.conflicts
+    );
+    assert!(plan.files.iter().any(|f| f.path == "src/evil.js"));
+
+    // Far over the cap: a blocked plan, not a stack overflow.
+    write_file(t.path(), "src/evil.js", &nested(200_000));
+    let plan = plan_refactor(Some(&db), t.path(), RefactorKind::Rename, "helper", "calc").unwrap();
+    assert!(!plan.safe);
+    assert!(plan.files.is_empty());
+    assert!(
+        plan.conflicts
+            .iter()
+            .any(|c| c.kind == "parse_depth_exceeded" && c.path.as_deref() == Some("src/evil.js")),
+        "{:?}",
+        plan.conflicts
+    );
+}
+
+#[test]
+fn ast_depth_check_counts_levels_iteratively() {
+    let mut parser = Parser::new();
+    parser.set_language(&CodeLang::Js.ts_language()).unwrap();
+    // program > expression_statement > number
+    let tree = parser.parse("1;", None).unwrap();
+    assert!(!ast_depth_exceeds(tree.root_node(), 2));
+    assert!(ast_depth_exceeds(tree.root_node(), 1));
+}
+
+#[test]
+fn rename_catches_top_level_and_local_scope_collisions() {
+    let t = tempfile::tempdir().unwrap();
+    write_file(
+        t.path(),
+        "src/lib.rs",
+        "pub fn alpha() -> u32 { 1 }\npub fn beta() -> u32 { alpha() }\n",
+    );
+    let db = t.path().join("code.db");
+    crate::index(t.path(), &db).unwrap();
+
+    let top_coll =
+        plan_refactor(Some(&db), t.path(), RefactorKind::Rename, "alpha", "beta").unwrap();
+    assert!(!top_coll.safe);
+    assert!(
+        top_coll
+            .conflicts
+            .iter()
+            .any(|c| c.kind == "name_collision")
+    );
+
+    // Local shadow capture inside caller:
+    let t2 = tempfile::tempdir().unwrap();
+    write_file(
+        t2.path(),
+        "src/lib.rs",
+        "pub fn alpha() -> u32 { 1 }\npub fn run() -> u32 { let shadow = 2; alpha() + shadow }\n",
+    );
+    let db2 = t2.path().join("code.db");
+    crate::index(t2.path(), &db2).unwrap();
+    let shadow_coll = plan_refactor(
+        Some(&db2),
+        t2.path(),
+        RefactorKind::Rename,
+        "alpha",
+        "shadow",
+    )
+    .unwrap();
+    assert!(!shadow_coll.safe);
+    assert!(
+        shadow_coll
+            .conflicts
+            .iter()
+            .any(|c| c.kind == "name_collision")
+    );
+}
+
+#[test]
+fn rename_preserves_comments_strings_and_partial_identifiers() {
+    let t = tempfile::tempdir().unwrap();
+    let src = r#"// helper should stay in comments
+pub fn helper() -> u32 { 42 }
+pub fn helper_extended() -> u32 { helper() + 1 }
+pub fn label() -> &'static str { "helper" }
+"#;
+    write_file(t.path(), "src/lib.rs", src);
+    let db = t.path().join("code.db");
+    crate::index(t.path(), &db).unwrap();
+
+    let plan = plan_refactor(
+        Some(&db),
+        t.path(),
+        RefactorKind::Rename,
+        "helper",
+        "compute",
+    )
+    .unwrap();
+    assert!(plan.safe, "unexpected conflicts: {:?}", plan.conflicts);
+    let report = apply_plan(t.path(), Some(&db), &plan).unwrap();
+    assert!(report.reindexed);
+
+    let after = fs::read_to_string(t.path().join("src/lib.rs")).unwrap();
+    assert!(after.contains("// helper should stay in comments"));
+    assert!(after.contains("pub fn compute() -> u32 { 42 }"));
+    assert!(after.contains("pub fn helper_extended() -> u32 { compute() + 1 }"));
+    assert!(after.contains("\"helper\""));
+}
+
+#[test]
+fn apply_plan_leaves_graph_synced_after_move() {
+    let t = tempfile::tempdir().unwrap();
+    write_file(
+        t.path(),
+        "src/a.rs",
+        "pub fn alpha() -> u32 { 1 }
+",
+    );
+    write_file(
+        t.path(),
+        "src/b.rs",
+        "pub fn beta() -> u32 { 2 }
+",
+    );
+    let db = t.path().join("code.db");
+    crate::index(t.path(), &db).unwrap();
+
+    let plan = plan_refactor(
+        Some(&db),
+        t.path(),
+        RefactorKind::Move,
+        "src/a.rs",
+        "src/moved/a.rs",
+    )
+    .unwrap();
+    assert!(plan.safe, "conflicts: {:?}", plan.conflicts);
+    let report = apply_plan(t.path(), Some(&db), &plan).unwrap();
+    assert!(report.reindexed);
+    assert!(t.path().join("src/moved/a.rs").is_file());
+    assert!(!t.path().join("src/a.rs").exists());
+
+    // The sync inside apply_plan caught the created and deleted files: nothing is left to do.
+    let again = crate::sync::sync(t.path(), &db).unwrap();
+    // (`stamps refreshed`: only a file time moved within the same second; no content differs.)
+    let state = again["sync"].as_str().unwrap_or_default();
+    assert!(
+        state == "nothing changed" || state == "stamps refreshed",
+        "{again}"
+    );
+}
+
+#[test]
+fn move_rejects_path_escape_and_destination_collision() {
+    let t = tempfile::tempdir().unwrap();
+    write_file(t.path(), "src/a.rs", "pub fn f() {}\n");
+    write_file(t.path(), "src/b.rs", "pub fn g() {}\n");
+
+    for escape in [
+        "../outside.rs",
+        "/etc/passwd",
+        "C:\\Windows\\foo.rs",
+        "src/../../x.rs",
+    ] {
+        let plan = plan_refactor(None, t.path(), RefactorKind::Move, "src/a.rs", escape).unwrap();
+        assert!(!plan.safe, "expected escape rejected: {escape}");
+        assert!(
+            plan.conflicts.iter().any(|c| c.kind == "path_outside_root"),
+            "{:?}",
+            plan.conflicts
+        );
+    }
+
+    let exists = plan_refactor(None, t.path(), RefactorKind::Move, "src/a.rs", "src/b.rs").unwrap();
+    assert!(!exists.safe);
+    assert!(
+        exists
+            .conflicts
+            .iter()
+            .any(|c| c.kind == "destination_exists")
+    );
+}
+
+#[test]
+fn move_detects_pub_super_visibility_boundary_conflict() {
+    let t = tempfile::tempdir().unwrap();
+    write_file(
+        t.path(),
+        "Cargo.toml",
+        "[package]\nname = \"vis_demo\"\nversion = \"0.1.0\"\nedition = \"2024\"\n",
+    );
+    write_file(t.path(), "src/lib.rs", "pub mod sub;\npub mod other;\n");
+    write_file(
+        t.path(),
+        "src/sub/mod.rs",
+        "pub mod secret;\npub fn call_secret() { secret::hidden(); }\n",
+    );
+    write_file(t.path(), "src/sub/secret.rs", "pub(super) fn hidden() {}\n");
+    write_file(t.path(), "src/other/mod.rs", "");
+
+    let db = t.path().join("code.db");
+    crate::index(t.path(), &db).unwrap();
+
+    let plan = plan_refactor(
+        Some(&db),
+        t.path(),
+        RefactorKind::Move,
+        "src/sub/secret.rs",
+        "src/other/secret.rs",
+    )
+    .unwrap();
+    assert!(!plan.safe);
+    assert!(
+        plan.conflicts
+            .iter()
+            .any(|c| c.kind == "visibility_conflict"),
+        "expected visibility conflict: {:?}",
+        plan.conflicts
+    );
+}
+
+#[test]
+fn cycle_check_and_import_rewrite_share_one_read_and_parse_per_file() {
+    let t = tempfile::tempdir().unwrap();
+    let files: Vec<String> = ["src/a.rs", "src/b.rs", "src/c.rs", "tools/x.py", "web/y.ts"]
+        .iter()
+        .map(|f| f.to_string())
+        .collect();
+    for f in &files {
+        write_file(
+            t.path(),
+            f,
+            "// fixture
+",
+        );
+    }
+    let canon_root = fs::canonicalize(t.path()).unwrap();
+    let mut cache = PlanFileCache::default();
+    let mut conflicts = Vec::new();
+    let spec = TransferSpec {
+        from_norm: "src/a.rs",
+        to_norm: "src/d.rs",
+        old_mod: None,
+        new_mod: None,
+        crates: &[],
+        is_dissolve: false,
+    };
+    check_import_cycle_after_rewrite(t.path(), &mut cache, &files, &spec, &mut conflicts);
+    assert_eq!((cache.reads, cache.parses), (files.len(), files.len()));
+    let mut edits = BTreeMap::new();
+    let mut shas = HashMap::new();
+    rewrite_workspace_imports(
+        t.path(),
+        &mut cache,
+        &canon_root,
+        &files,
+        &spec,
+        &mut TransferOutputs {
+            edits_by_file: &mut edits,
+            shas: &mut shas,
+            conflicts: &mut conflicts,
+        },
+    )
+    .unwrap();
+    // The second pass hit the cache: no further read or parse, and one parser per language.
+    assert_eq!((cache.reads, cache.parses), (files.len(), files.len()));
+    assert_eq!(cache.parsers.len(), 3);
+    assert!(conflicts.is_empty());
+}
+
+#[test]
+fn move_and_dissolve_detect_import_cycles() {
+    let t = tempfile::tempdir().unwrap();
+    write_file(t.path(), "pkg/__init__.py", "");
+    write_file(
+        t.path(),
+        "pkg/a.py",
+        "from pkg.b import f\ndef g(): return f()\n",
+    );
+    write_file(
+        t.path(),
+        "pkg/b.py",
+        "from pkg.a import g\ndef f(): return 1\n",
+    );
+
+    let plan = plan_refactor(
+        None,
+        t.path(),
+        RefactorKind::Move,
+        "pkg/a.py",
+        "pkg/a_moved.py",
+    )
+    .unwrap();
+    assert!(!plan.safe);
+    assert!(
+        plan.conflicts.iter().any(|c| c.kind == "import_cycle"),
+        "expected import_cycle: {:?}",
+        plan.conflicts
+    );
+
+    // 3-node cycle formed on dissolve: c -> a -> b -> c when dissolving c into b.
+    let t2 = tempfile::tempdir().unwrap();
+    write_file(t2.path(), "pkg/__init__.py", "");
+    write_file(
+        t2.path(),
+        "pkg/a.py",
+        "from pkg.b import fb\ndef fa(): return fb()\n",
+    );
+    write_file(t2.path(), "pkg/b.py", "def fb(): return 1\n");
+    write_file(
+        t2.path(),
+        "pkg/c.py",
+        "from pkg.a import fa\ndef fc(): return fa()\n",
+    );
+    let dis = plan_refactor(
+        None,
+        t2.path(),
+        RefactorKind::Dissolve,
+        "pkg/c.py",
+        "pkg/b.py",
+    )
+    .unwrap();
+    assert!(!dis.safe);
+    assert!(
+        dis.conflicts.iter().any(|c| c.kind == "import_cycle"),
+        "expected import_cycle on dissolve: {:?}",
+        dis.conflicts
+    );
+}
+
+#[test]
+fn apply_rejects_stale_sha256_with_zero_disk_changes() {
+    let t = tempfile::tempdir().unwrap();
+    write_file(
+        t.path(),
+        "src/lib.rs",
+        "pub fn alpha() -> u32 { 1 }\npub fn use_it() -> u32 { alpha() }\n",
+    );
+    let db = t.path().join("code.db");
+    crate::index(t.path(), &db).unwrap();
+
+    let plan = plan_refactor(Some(&db), t.path(), RefactorKind::Rename, "alpha", "beta").unwrap();
+    assert!(plan.safe);
+
+    // Mutate file on disk after planning.
+    let modified_disk = "pub fn alpha() -> u32 { 99 }\npub fn use_it() -> u32 { alpha() }\n";
+    write_file(t.path(), "src/lib.rs", modified_disk);
+
+    let err = apply_plan(t.path(), Some(&db), &plan).unwrap_err();
+    assert!(
+        err.to_string().contains("SHA-256 mismatch"),
+        "unexpected error: {err:#}"
+    );
+    assert_eq!(
+        fs::read_to_string(t.path().join("src/lib.rs")).unwrap(),
+        modified_disk
+    );
+}
+
+#[test]
+fn round_trip_rust_rename_and_module_move_passes_cargo_check() {
+    let t = tempfile::tempdir().unwrap();
+    write_file(
+        t.path(),
+        "Cargo.toml",
+        "[package]\nname = \"refactor_demo\"\nversion = \"0.1.0\"\nedition = \"2024\"\n",
+    );
+    write_file(
+        t.path(),
+        "src/lib.rs",
+        "pub mod util;\nuse crate::util::helper;\npub fn run() -> u32 { helper() + crate::util::helper() }\n",
+    );
+    write_file(
+        t.path(),
+        "src/util.rs",
+        "// helper doc\npub fn helper() -> u32 { 42 }\n",
+    );
+    write_file(
+        t.path(),
+        "src/main.rs",
+        "fn main() { println!(\"{}\", refactor_demo::run()); }\n",
+    );
+
+    let db = t.path().join("code.db");
+    crate::index(t.path(), &db).unwrap();
+
+    // 1. Rename symbol `helper` -> `compute_answer`.
+    let rename_plan = plan_refactor(
+        Some(&db),
+        t.path(),
+        RefactorKind::Rename,
+        "helper",
+        "compute_answer",
+    )
+    .unwrap();
+    assert!(
+        rename_plan.safe,
+        "rename conflicts: {:?}",
+        rename_plan.conflicts
+    );
+    let r1 = apply_plan(t.path(), Some(&db), &rename_plan).unwrap();
+    assert!(r1.reindexed);
+
+    let check1 = Command::new("cargo")
+        .args(["check", "--offline"])
+        .current_dir(t.path())
+        .output()
+        .unwrap();
+    assert!(
+        check1.status.success(),
+        "cargo check after rename failed:\n{}",
+        String::from_utf8_lossy(&check1.stderr)
+    );
+
+    // 2. Move module `src/util.rs` -> `src/core/calc.rs`.
+    let move_plan = plan_refactor(
+        Some(&db),
+        t.path(),
+        RefactorKind::Move,
+        "src/util.rs",
+        "src/core/calc.rs",
+    )
+    .unwrap();
+    assert!(move_plan.safe, "move conflicts: {:?}", move_plan.conflicts);
+    let r2 = apply_plan(t.path(), Some(&db), &move_plan).unwrap();
+    assert!(r2.reindexed);
+    assert!(!t.path().join("src/util.rs").exists());
+    assert!(t.path().join("src/core/calc.rs").is_file());
+    assert!(t.path().join("src/core/mod.rs").is_file());
+
+    let check2 = Command::new("cargo")
+        .args(["check", "--offline"])
+        .current_dir(t.path())
+        .output()
+        .unwrap();
+    assert!(
+        check2.status.success(),
+        "cargo check after move failed:\n{}",
+        String::from_utf8_lossy(&check2.stderr)
+    );
+}
+
+#[test]
+fn dissolve_merges_rust_module_into_target_and_detects_collisions() {
+    let t = tempfile::tempdir().unwrap();
+    write_file(
+        t.path(),
+        "Cargo.toml",
+        "[package]\nname = \"dissolve_demo\"\nversion = \"0.1.0\"\nedition = \"2024\"\n",
+    );
+    write_file(
+        t.path(),
+        "src/lib.rs",
+        "pub mod extra;\nuse crate::extra::part;\npub fn base() -> u32 { part() + 1 }\n",
+    );
+    write_file(t.path(), "src/extra.rs", "pub fn part() -> u32 { 41 }\n");
+
+    let dis = plan_refactor(
+        None,
+        t.path(),
+        RefactorKind::Dissolve,
+        "src/extra.rs",
+        "src/lib.rs",
+    )
+    .unwrap();
+    assert!(
+        dis.safe,
+        "unexpected dissolve conflicts: {:?}",
+        dis.conflicts
+    );
+    let rep = apply_plan(t.path(), None, &dis).unwrap();
+    assert_eq!(rep.deleted, vec!["src/extra.rs"]);
+    assert!(!t.path().join("src/extra.rs").exists());
+
+    let chk = Command::new("cargo")
+        .args(["check", "--offline"])
+        .current_dir(t.path())
+        .output()
+        .unwrap();
+    assert!(
+        chk.status.success(),
+        "cargo check failed after dissolve:\n{}",
+        String::from_utf8_lossy(&chk.stderr)
+    );
+
+    // Collision check when both files define `dup`:
+    let t2 = tempfile::tempdir().unwrap();
+    write_file(t2.path(), "src/lib.rs", "pub mod a;\npub fn dup() {}\n");
+    write_file(t2.path(), "src/a.rs", "pub fn dup() {}\n");
+    let coll = plan_refactor(
+        None,
+        t2.path(),
+        RefactorKind::Dissolve,
+        "src/a.rs",
+        "src/lib.rs",
+    )
+    .unwrap();
+    assert!(!coll.safe);
+    assert!(coll.conflicts.iter().any(|c| c.kind == "name_collision"));
+}
+
+fn rust_move_fixture(lib: &str, sub_mod: &str) -> tempfile::TempDir {
+    let t = tempfile::tempdir().unwrap();
+    write_file(
+        t.path(),
+        "Cargo.toml",
+        "[package]\nname = \"move_attrs\"\nversion = \"0.1.0\"\nedition = \"2024\"\n",
+    );
+    write_file(t.path(), "src/lib.rs", lib);
+    write_file(t.path(), "src/fixtures.rs", "pub fn f() {}\n");
+    write_file(t.path(), "src/other.rs", "pub fn o() {}\n");
+    write_file(t.path(), "src/sub/mod.rs", sub_mod);
+    t
+}
+
+#[test]
+fn rust_move_takes_outer_attributes_along_and_leaves_neighbours() {
+    let t = rust_move_fixture(
+        "pub mod sub;\n/// fixtures\n#[cfg(test)]\nmod fixtures;\npub mod other;\n",
+        "pub mod x;\n",
+    );
+    write_file(t.path(), "src/sub/x.rs", "");
+    let plan = plan_refactor(
+        None,
+        t.path(),
+        RefactorKind::Move,
+        "src/fixtures.rs",
+        "src/sub/fixtures.rs",
+    )
+    .unwrap();
+    assert!(plan.safe, "{:?}", plan.conflicts);
+    apply_plan(t.path(), None, &plan).unwrap();
+    let lib = fs::read_to_string(t.path().join("src/lib.rs")).unwrap();
+    assert_eq!(lib, "pub mod sub;\npub mod other;\n");
+    let sub = fs::read_to_string(t.path().join("src/sub/mod.rs")).unwrap();
+    assert_eq!(
+        sub,
+        "pub mod x;\n/// fixtures\n#[cfg(test)]\nmod fixtures;\n"
+    );
+}
+
+#[test]
+fn rust_dissolve_removes_the_attributes_of_the_dissolved_mod() {
+    let t = tempfile::tempdir().unwrap();
+    write_file(
+        t.path(),
+        "Cargo.toml",
+        "[package]\nname = \"dissolve_attrs\"\nversion = \"0.1.0\"\nedition = \"2024\"\n",
+    );
+    write_file(
+        t.path(),
+        "src/lib.rs",
+        "/// extra\nmod extra;\npub mod other;\n",
+    );
+    write_file(t.path(), "src/extra.rs", "pub fn part() {}\n");
+    write_file(t.path(), "src/other.rs", "pub fn o() {}\n");
+    let plan = plan_refactor(
+        None,
+        t.path(),
+        RefactorKind::Dissolve,
+        "src/extra.rs",
+        "src/other.rs",
+    )
+    .unwrap();
+    assert!(plan.safe, "{:?}", plan.conflicts);
+    apply_plan(t.path(), None, &plan).unwrap();
+    let lib = fs::read_to_string(t.path().join("src/lib.rs")).unwrap();
+    assert_eq!(lib, "pub mod other;\n");
+}
+
+#[test]
+fn rust_dissolve_blocks_a_cfg_gated_mod() {
+    for attr in [
+        "#[cfg(test)]",
+        "#[cfg(feature = \"y\")]",
+        "#[allow(dead_code)]",
+    ] {
+        let t = tempfile::tempdir().unwrap();
+        write_file(
+            t.path(),
+            "Cargo.toml",
+            "[package]\nname = \"dissolve_cfg\"\nversion = \"0.1.0\"\nedition = \"2024\"\n",
+        );
+        let lib = format!("/// docs\n{attr}\nmod extra;\npub mod other;\n");
+        write_file(t.path(), "src/lib.rs", &lib);
+        write_file(t.path(), "src/extra.rs", "pub fn part() {}\n");
+        write_file(t.path(), "src/other.rs", "pub fn o() {}\n");
+        let plan = plan_refactor(
+            None,
+            t.path(),
+            RefactorKind::Dissolve,
+            "src/extra.rs",
+            "src/other.rs",
+        )
+        .unwrap();
+        assert!(!plan.safe, "{attr} must block the dissolve");
+        let c = plan
+            .conflicts
+            .iter()
+            .find(|c| c.kind == "mod_attribute")
+            .unwrap_or_else(|| panic!("{attr}: {:?}", plan.conflicts));
+        assert!(c.detail.contains(attr), "{}", c.detail);
+        assert_eq!(c.path.as_deref(), Some("src/lib.rs"));
+        assert!(plan.files.is_empty());
+    }
+}
+
+#[test]
+fn rust_move_blocks_a_path_attribute() {
+    let t = rust_move_fixture(
+        "pub mod sub;\n#[path = \"fixtures.rs\"]\nmod fixtures;\npub mod other;\n",
+        "pub mod x;\n",
+    );
+    let plan = plan_refactor(
+        None,
+        t.path(),
+        RefactorKind::Move,
+        "src/fixtures.rs",
+        "src/sub/fixtures.rs",
+    )
+    .unwrap();
+    assert!(!plan.safe);
+    assert!(plan.conflicts.iter().any(|c| c.kind == "path_attribute"));
+}
+
+#[test]
+fn rust_move_inserts_mod_after_inner_attributes_and_bom() {
+    for (head, bom) in [
+        ("//! docs\n#![forbid(unsafe_code)]\n", ""),
+        ("//! docs\n#![forbid(unsafe_code)]\n", "\u{feff}"),
+        ("", "\u{feff}"),
+    ] {
+        let t = rust_move_fixture(
+            "pub mod sub;\nmod fixtures;\n",
+            &format!("{bom}{head}pub fn g() {{}}\n"),
+        );
+        let plan = plan_refactor(
+            None,
+            t.path(),
+            RefactorKind::Move,
+            "src/fixtures.rs",
+            "src/sub/fixtures.rs",
+        )
+        .unwrap();
+        assert!(plan.safe, "{:?}", plan.conflicts);
+        apply_plan(t.path(), None, &plan).unwrap();
+        let sub = fs::read_to_string(t.path().join("src/sub/mod.rs")).unwrap();
+        assert_eq!(
+            sub,
+            format!("{bom}{head}mod fixtures;\npub fn g() {{}}\n"),
+            "head {head:?} bom {bom:?}"
+        );
+    }
+}
+
+#[test]
+fn typescript_rename_and_move_rewrites_imports_and_skips_strings() {
+    let t = tempfile::tempdir().unwrap();
+    write_file(
+        t.path(),
+        "src/helper.ts",
+        "// keep formatId in comment\nexport function formatId(id: string): string { return id; }\nexport const note = \"formatId\";\n",
+    );
+    write_file(
+        t.path(),
+        "src/app.ts",
+        "import { formatId } from './helper';\nexport function run(x: string): string { return formatId(x); }\n",
+    );
+
+    let db = t.path().join("code.db");
+    crate::index(t.path(), &db).unwrap();
+
+    let rename = plan_refactor(
+        Some(&db),
+        t.path(),
+        RefactorKind::Rename,
+        "formatId",
+        "normalizeId",
+    )
+    .unwrap();
+    assert!(rename.safe, "{:?}", rename.conflicts);
+    apply_plan(t.path(), Some(&db), &rename).unwrap();
+
+    let h = fs::read_to_string(t.path().join("src/helper.ts")).unwrap();
+    let a = fs::read_to_string(t.path().join("src/app.ts")).unwrap();
+    assert!(h.contains("// keep formatId in comment"));
+    assert!(h.contains("export function normalizeId("));
+    assert!(h.contains("\"formatId\""));
+    assert!(a.contains("import { normalizeId } from './helper';"));
+    assert!(a.contains("return normalizeId(x);"));
+
+    let mv = plan_refactor(
+        Some(&db),
+        t.path(),
+        RefactorKind::Move,
+        "src/helper.ts",
+        "src/shared/id.ts",
+    )
+    .unwrap();
+    assert!(mv.safe, "{:?}", mv.conflicts);
+    apply_plan(t.path(), Some(&db), &mv).unwrap();
+    assert!(!t.path().join("src/helper.ts").exists());
+    assert!(t.path().join("src/shared/id.ts").is_file());
+    let a2 = fs::read_to_string(t.path().join("src/app.ts")).unwrap();
+    assert!(
+        a2.contains("from './shared/id'"),
+        "expected rewritten relative import in app.ts:\n{a2}"
+    );
+}
+
+#[test]
+fn typescript_move_rewrites_reexports_in_importers_and_moved_file() {
+    let t = tempfile::tempdir().unwrap();
+    write_file(
+        t.path(),
+        "src/lib/util.ts",
+        "export * from './base';\nexport function util(): number { return 1; }\n",
+    );
+    write_file(t.path(), "src/lib/base.ts", "export const base = 1;\n");
+    write_file(
+        t.path(),
+        "src/index.ts",
+        "export * from './lib/util';\nexport { util as u } from \"./lib/util\";\nexport const note = \"./lib/util\";\n",
+    );
+
+    let db = t.path().join("code.db");
+    crate::index(t.path(), &db).unwrap();
+
+    let mv = plan_refactor(
+        Some(&db),
+        t.path(),
+        RefactorKind::Move,
+        "src/lib/util.ts",
+        "src/core/util.ts",
+    )
+    .unwrap();
+    assert!(mv.safe, "{:?}", mv.conflicts);
+    apply_plan(t.path(), Some(&db), &mv).unwrap();
+
+    let idx = fs::read_to_string(t.path().join("src/index.ts")).unwrap();
+    assert!(idx.contains("export * from './core/util';"), "{idx}");
+    assert!(
+        idx.contains("export { util as u } from \"./core/util\";"),
+        "{idx}"
+    );
+    assert!(idx.contains("export const note = \"./lib/util\";"), "{idx}");
+    let moved = fs::read_to_string(t.path().join("src/core/util.ts")).unwrap();
+    assert!(moved.contains("export * from '../lib/base';"), "{moved}");
+}
+
+#[test]
+fn typescript_dissolve_rewrites_and_drops_reexports() {
+    let t = tempfile::tempdir().unwrap();
+    write_file(
+        t.path(),
+        "src/a.ts",
+        "export * from './b';\nexport const a = 1;\n",
+    );
+    write_file(t.path(), "src/b.ts", "export const b = 2;\n");
+    write_file(t.path(), "src/index.ts", "export * from './a';\n");
+
+    let plan = plan_refactor(
+        None,
+        t.path(),
+        RefactorKind::Dissolve,
+        "src/a.ts",
+        "src/b.ts",
+    )
+    .unwrap();
+    assert!(plan.safe, "{:?}", plan.conflicts);
+    apply_plan(t.path(), None, &plan).unwrap();
+
+    let b = fs::read_to_string(t.path().join("src/b.ts")).unwrap();
+    assert!(!b.contains("from './b'"), "self re-export kept:\n{b}");
+    assert!(b.contains("export const a = 1;"), "{b}");
+    let idx = fs::read_to_string(t.path().join("src/index.ts")).unwrap();
+    assert!(idx.contains("export * from './b';"), "{idx}");
+}
+
+#[test]
+fn typescript_move_matches_js_extension_specifiers_and_keeps_them() {
+    let t = tempfile::tempdir().unwrap();
+    write_file(t.path(), "src/a.ts", "export const foo = 1;\n");
+    write_file(
+        t.path(),
+        "src/app.ts",
+        "import { foo } from \"./a.js\";\nimport { foo as f2 } from './a.ts';\nimport { foo as f3 } from './a';\nexport const all = [foo, f2, f3];\n",
+    );
+    write_file(
+        t.path(),
+        "src/index.ts",
+        "export * from \"./a\";\nexport * from './a.js';\nexport { foo } from \"./a\";\nexport { foo as g } from './a.js';\nexport * as ns from \"./a.js\";\nexport const note = \"./a.js\";\n",
+    );
+
+    let mv = plan_refactor(
+        None,
+        t.path(),
+        RefactorKind::Move,
+        "src/a.ts",
+        "src/lib/a.ts",
+    )
+    .unwrap();
+    assert!(mv.safe, "{:?}", mv.conflicts);
+    apply_plan(t.path(), None, &mv).unwrap();
+
+    let app = fs::read_to_string(t.path().join("src/app.ts")).unwrap();
+    assert!(app.contains("import { foo } from \"./lib/a.js\";"), "{app}");
+    assert!(
+        app.contains("import { foo as f2 } from './lib/a.ts';"),
+        "{app}"
+    );
+    assert!(
+        app.contains("import { foo as f3 } from './lib/a';"),
+        "{app}"
+    );
+    let idx = fs::read_to_string(t.path().join("src/index.ts")).unwrap();
+    assert!(idx.contains("export * from \"./lib/a\";"), "{idx}");
+    assert!(idx.contains("export * from './lib/a.js';"), "{idx}");
+    assert!(idx.contains("export { foo } from \"./lib/a\";"), "{idx}");
+    assert!(
+        idx.contains("export { foo as g } from './lib/a.js';"),
+        "{idx}"
+    );
+    assert!(idx.contains("export * as ns from \"./lib/a.js\";"), "{idx}");
+    assert!(idx.contains("export const note = \"./a.js\";"), "{idx}");
+}
+
+#[test]
+fn typescript_dissolve_rewrites_js_extension_importers() {
+    let t = tempfile::tempdir().unwrap();
+    write_file(t.path(), "src/a.ts", "export const a = 1;\n");
+    write_file(t.path(), "src/b.ts", "export const b = 2;\n");
+    write_file(
+        t.path(),
+        "src/index.ts",
+        "export * from \"./a.js\";\nexport { a } from './a';\n",
+    );
+
+    let plan = plan_refactor(
+        None,
+        t.path(),
+        RefactorKind::Dissolve,
+        "src/a.ts",
+        "src/b.ts",
+    )
+    .unwrap();
+    assert!(plan.safe, "{:?}", plan.conflicts);
+    apply_plan(t.path(), None, &plan).unwrap();
+
+    let idx = fs::read_to_string(t.path().join("src/index.ts")).unwrap();
+    assert!(idx.contains("export * from \"./b.js\";"), "{idx}");
+    assert!(idx.contains("export { a } from './b';"), "{idx}");
+}
+
+#[test]
+fn typescript_rename_updates_js_extension_import_of_symbol() {
+    let t = tempfile::tempdir().unwrap();
+    write_file(
+        t.path(),
+        "src/helper.ts",
+        "export function formatId(id: string): string { return id; }\n",
+    );
+    write_file(
+        t.path(),
+        "src/app.ts",
+        "import { formatId } from './helper.js';\nexport const run = (x: string): string => formatId(x);\n",
+    );
+    let db = t.path().join("code.db");
+    crate::index(t.path(), &db).unwrap();
+
+    let rename = plan_refactor(
+        Some(&db),
+        t.path(),
+        RefactorKind::Rename,
+        "formatId",
+        "normalizeId",
+    )
+    .unwrap();
+    assert!(rename.safe, "{:?}", rename.conflicts);
+    apply_plan(t.path(), Some(&db), &rename).unwrap();
+    let app = fs::read_to_string(t.path().join("src/app.ts")).unwrap();
+    assert!(
+        app.contains("import { normalizeId } from './helper.js';"),
+        "{app}"
+    );
+    assert!(app.contains("=> normalizeId(x)"), "{app}");
+}
+
+#[test]
+fn typescript_move_and_dissolve_report_dynamic_imports_of_the_file() {
+    for kind in [RefactorKind::Move, RefactorKind::Dissolve] {
+        let t = tempfile::tempdir().unwrap();
+        write_file(t.path(), "src/a.ts", "export const a = 1;\n");
+        write_file(t.path(), "src/b.ts", "export const b = 2;\n");
+        write_file(
+            t.path(),
+            "src/lazy.ts",
+            "export const load = () => import(\"./a\");\nexport const cjs = () => require('./a.js');\nexport const other = () => import('./b');\n",
+        );
+        write_file(
+            t.path(),
+            "src/fine.ts",
+            "export const ok = () => import(`./${name}`);\nexport const n = () => import('./c');\n",
+        );
+        let to = if kind == RefactorKind::Move {
+            "src/lib/a.ts"
+        } else {
+            "src/b.ts"
+        };
+        let plan = plan_refactor(None, t.path(), kind, "src/a.ts", to).unwrap();
+        assert!(!plan.safe, "{kind:?}: {:?}", plan.files);
+        let dynamic: Vec<&RefactorConflict> = plan
+            .conflicts
+            .iter()
+            .filter(|c| c.kind == "dynamic_import")
+            .collect();
+        assert_eq!(dynamic.len(), 2, "{kind:?}: {:?}", plan.conflicts);
+        assert!(
+            dynamic
+                .iter()
+                .all(|c| c.path.as_deref() == Some("src/lazy.ts"))
+        );
+        assert!(t.path().join("src/a.ts").is_file());
+    }
+}
+
+#[test]
+fn typescript_move_rewrites_literal_dynamic_imports_in_the_moved_file() {
+    let t = tempfile::tempdir().unwrap();
+    write_file(t.path(), "src/lib/x.ts", "export const x = 1;\n");
+    write_file(
+        t.path(),
+        "src/lib/a.ts",
+        "export const load = () => import(\"./x\");\nexport const cjs = () => require('./x.js');\nexport const note = \"./x\";\n",
+    );
+    let plan = plan_refactor(
+        None,
+        t.path(),
+        RefactorKind::Move,
+        "src/lib/a.ts",
+        "src/core/a.ts",
+    )
+    .unwrap();
+    assert!(plan.safe, "{:?}", plan.conflicts);
+    apply_plan(t.path(), None, &plan).unwrap();
+    let moved = fs::read_to_string(t.path().join("src/core/a.ts")).unwrap();
+    assert!(moved.contains("import(\"../lib/x\")"), "{moved}");
+    assert!(moved.contains("require('../lib/x.js')"), "{moved}");
+    assert!(moved.contains("note = \"./x\""), "{moved}");
+}
+
+#[test]
+fn typescript_move_reports_non_literal_dynamic_imports_in_the_moved_file() {
+    let t = tempfile::tempdir().unwrap();
+    write_file(
+        t.path(),
+        "src/lib/a.ts",
+        "export const a = (n: string) => import(`./${n}`);\nexport const b = (p: string) => require(p);\n",
+    );
+    let plan = plan_refactor(
+        None,
+        t.path(),
+        RefactorKind::Move,
+        "src/lib/a.ts",
+        "src/core/a.ts",
+    )
+    .unwrap();
+    assert!(!plan.safe);
+    let dynamic: Vec<&RefactorConflict> = plan
+        .conflicts
+        .iter()
+        .filter(|c| c.kind == "dynamic_import")
+        .collect();
+    assert_eq!(dynamic.len(), 2, "{:?}", plan.conflicts);
+    assert!(
+        dynamic
+            .iter()
+            .all(|c| c.path.as_deref() == Some("src/lib/a.ts"))
+    );
+    assert!(t.path().join("src/lib/a.ts").is_file());
+
+    // Staying in the same folder leaves the specifiers valid, so nothing is reported.
+    let same_dir = plan_refactor(
+        None,
+        t.path(),
+        RefactorKind::Move,
+        "src/lib/a.ts",
+        "src/lib/b.ts",
+    )
+    .unwrap();
+    assert!(same_dir.safe, "{:?}", same_dir.conflicts);
+}
+
+#[test]
+fn typescript_rename_updates_reexports_and_keeps_the_public_name() {
+    let t = tempfile::tempdir().unwrap();
+    write_file(
+        t.path(),
+        "src/a.ts",
+        "export function foo() { return 1; }\n",
+    );
+    write_file(
+        t.path(),
+        "src/barrel.ts",
+        "export { foo } from \"./a\";\nexport * from \"./a\";\n",
+    );
+    write_file(
+        t.path(),
+        "src/aliased.ts",
+        "export { foo as bar } from './a';\n",
+    );
+    let plan = plan_refactor(None, t.path(), RefactorKind::Rename, "foo", "renamed").unwrap();
+    assert!(plan.safe, "{:?}", plan.conflicts);
+    apply_plan(t.path(), None, &plan).unwrap();
+    let a = fs::read_to_string(t.path().join("src/a.ts")).unwrap();
+    assert!(a.contains("function renamed()"), "{a}");
+    let barrel = fs::read_to_string(t.path().join("src/barrel.ts")).unwrap();
+    assert_eq!(
+        barrel,
+        "export { renamed as foo } from \"./a\";\nexport * from \"./a\";\n"
+    );
+    let aliased = fs::read_to_string(t.path().join("src/aliased.ts")).unwrap();
+    assert_eq!(aliased, "export { renamed as bar } from './a';\n");
+}
+
+#[test]
+fn round_trip_json_preserves_plan() {
+    let t = tempfile::tempdir().unwrap();
+    write_file(t.path(), "src/lib.rs", "pub fn alpha() -> u32 { 1 }\n");
+    let plan = plan_refactor(None, t.path(), RefactorKind::Rename, "alpha", "omega").unwrap();
+    assert!(plan.safe);
+    let json_val = plan.to_json();
+    let parsed = RefactorPlan::from_json(&json_val).unwrap();
+    assert_eq!(plan, parsed);
+}
+
+#[test]
+fn apply_plan_reindex_failure_reports_reindexed_false() {
+    let t = tempfile::tempdir().unwrap();
+    write_file(t.path(), "src/lib.rs", "pub fn alpha() -> u32 { 1 }\n");
+    let bad_db = t.path().join("not-a-sqlite-db.db");
+    fs::write(&bad_db, b"corrupt database header").unwrap();
+    let mut perms = fs::metadata(&bad_db).unwrap().permissions();
+    perms.set_readonly(true);
+    fs::set_permissions(&bad_db, perms).unwrap();
+
+    let plan = plan_refactor(None, t.path(), RefactorKind::Rename, "alpha", "omega").unwrap();
+    assert!(plan.safe);
+
+    let report = apply_plan(t.path(), Some(&bad_db), &plan).unwrap();
+    assert!(report.ok);
+    assert!(!report.reindexed);
+    assert_eq!(report.applied_files, 1);
+
+    let on_disk = fs::read_to_string(t.path().join("src/lib.rs")).unwrap();
+    assert!(on_disk.contains("pub fn omega()"), "{on_disk}");
+}
+
+#[test]
+fn validate_non_overlapping_edits_rejects_inverted_span() {
+    let inverted = vec![TextEdit {
+        start_byte: 10,
+        end_byte: 4,
+        line: 1,
+        old_text: "foo".to_string(),
+        new_text: "bar".to_string(),
+    }];
+    let err = validate_non_overlapping_edits("src/lib.rs", &inverted).unwrap_err();
+    assert!(
+        err.to_string().contains("inverted edit span"),
+        "unexpected error: {err:#}"
+    );
+}

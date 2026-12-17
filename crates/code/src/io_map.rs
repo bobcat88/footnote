@@ -415,18 +415,7 @@ pub fn io_map(db: Option<&Path>, root: &Path, opts: IoMapOptions) -> Result<Valu
 }
 
 fn looks_like_unsafe_path(raw: &str) -> bool {
-    let t = raw.trim();
-    if t.is_empty() || t.contains('\0') || t.chars().any(char::is_control) {
-        return true;
-    }
-    if t.starts_with('/') || t.starts_with('\\') {
-        return true;
-    }
-    let b = t.as_bytes();
-    if b.len() >= 2 && b[0].is_ascii_alphabetic() && b[1] == b':' {
-        return true;
-    }
-    t.split(['/', '\\']).any(|seg| seg == "..")
+    crate::read::normalize_rel_path(raw).is_err()
 }
 
 fn resolve_target(

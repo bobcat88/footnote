@@ -3,6 +3,10 @@
 //! Reads `JOB`, `PROC`/`PEND` (inline and cataloged), `EXEC PGM=<prog>`, `EXEC [PROC=]<proc>`,
 //! and `DD` datasets (`DSN=`/`DSNAME=`), handling `//*` comments, JCL continuations, and `DD *` /
 //! `DD DATA` inline data blocks.
+use super::mainframe::{
+    make_line_call as make_call, make_line_def as make_def, operand_slice, split_operands,
+    strip_80col_seq, unquote_single as unquote_jcl,
+};
 use super::{Call, Def, FileFacts, cobol};
 use std::collections::HashMap;
 
@@ -40,41 +44,8 @@ struct Stmt {
     dsn_loc: Option<(i32, i32, i32)>,
 }
 
-/// Strip 80-column sequence numbers (cols 73-80) when present, returning `(content, col72_cont)`.
 fn strip_seq(line: &str) -> (&str, bool) {
-    let bytes = line.as_bytes();
-    if bytes.len() > 72
-        && bytes.len() <= 80
-        && bytes[72..]
-            .iter()
-            .all(|b| b.is_ascii_digit() || b.is_ascii_whitespace())
-    {
-        let cont = !bytes[71].is_ascii_whitespace();
-        (&line[..72], cont)
-    } else {
-        (line, false)
-    }
-}
-
-/// Return the operand slice up to the first unquoted whitespace (where JCL inline comments start).
-fn operand_slice(s: &str) -> &str {
-    let mut in_quotes = false;
-    let bytes = s.as_bytes();
-    let mut i = 0;
-    while i < bytes.len() {
-        let b = bytes[i];
-        if b == b'\'' {
-            if in_quotes && bytes.get(i + 1) == Some(&b'\'') {
-                i += 2;
-                continue;
-            }
-            in_quotes = !in_quotes;
-        } else if !in_quotes && b.is_ascii_whitespace() {
-            return &s[..i];
-        }
-        i += 1;
-    }
-    s
+    strip_80col_seq(line, false)
 }
 
 /// Whether an operand slice ends with an unquoted comma (continuation).
@@ -97,54 +68,6 @@ fn ends_with_comma(ops: &str) -> bool {
         i += 1;
     }
     !in_quotes
-}
-
-/// Split JCL operands at top-level commas (outside parentheses and single quotes).
-fn split_operands(ops: &str) -> Vec<&str> {
-    let mut out = Vec::new();
-    let mut depth = 0usize;
-    let mut in_quotes = false;
-    let mut start = 0usize;
-    let bytes = ops.as_bytes();
-    let mut i = 0;
-    while i < bytes.len() {
-        let b = bytes[i];
-        if b == b'\'' {
-            if in_quotes && bytes.get(i + 1) == Some(&b'\'') {
-                i += 2;
-                continue;
-            }
-            in_quotes = !in_quotes;
-        } else if !in_quotes {
-            match b {
-                b'(' => depth += 1,
-                b')' => depth = depth.saturating_sub(1),
-                b',' if depth == 0 => {
-                    let part = ops[start..i].trim();
-                    if !part.is_empty() {
-                        out.push(part);
-                    }
-                    start = i + 1;
-                }
-                _ => {}
-            }
-        }
-        i += 1;
-    }
-    let tail = ops[start..].trim();
-    if !tail.is_empty() {
-        out.push(tail);
-    }
-    out
-}
-
-fn unquote_jcl(s: &str) -> String {
-    let t = s.trim();
-    if t.len() >= 2 && t.starts_with('\'') && t.ends_with('\'') {
-        t[1..t.len() - 1].replace("''", "'")
-    } else {
-        t.to_string()
-    }
 }
 
 /// Collect logical JCL statements, resolving continuations and skipping `//*` comments and `DD *`/`DD DATA` blocks.
@@ -314,56 +237,6 @@ fn stem_ext(path: &str) -> (&str, String) {
     match name.rsplit_once('.') {
         Some((stem, ext)) if !stem.is_empty() => (stem, ext.to_ascii_lowercase()),
         _ => (name, String::new()),
-    }
-}
-
-fn make_def(
-    name: String,
-    kind: &'static str,
-    row: i32,
-    col: i32,
-    end: i32,
-    signature: String,
-    owner: Option<String>,
-) -> Def {
-    Def {
-        name,
-        kind,
-        file: 0,
-        range: [row, col, row, end],
-        span: [row, 0, row, 1000],
-        signature,
-        owner,
-        ret: None,
-        arity: None,
-        is_test: false,
-        ctor: false,
-        class: false,
-        qualified_owner: false,
-        variant: false,
-        link: super::Link::default(),
-        decl: false,
-        min_args: None,
-        overload: String::new(),
-        ns: String::new(),
-    }
-}
-
-fn make_call(name: String, qualifier: &'static str, range: [i32; 4]) -> Call {
-    Call {
-        name,
-        qualifier: qualifier.to_string(),
-        member: false,
-        recv: None,
-        args: None,
-        within: Vec::new(),
-        file: 0,
-        range,
-        in_macro: false,
-        is_new: false,
-        module_alias: None,
-        decl: false,
-        ns: String::new(),
     }
 }
 

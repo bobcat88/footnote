@@ -387,28 +387,28 @@ impl<'a> RustResolver<'a> {
     /// The method `name` of a Rust type definition: its own impls (they win), else the nearest traits that define it, as a
     /// default method: one definition or none.
     pub(super) fn method(&self, ty: usize, name: &str, args: Option<usize>) -> Option<usize> {
-        let mut level: SmallIdx = smallvec::smallvec![ty];
-        let mut seen: FxHashSet<usize> = level.iter().copied().collect();
-        for _ in 0..8 {
-            let found: SmallIdx = level
-                .iter()
-                .filter_map(|t| self.methods.get(&(*t, name)))
-                .flatten()
-                .copied()
-                .collect();
-            if !found.is_empty() {
-                return self.t.pick(&narrow(self.t.defs, &found, args));
-            }
-            level = level
-                .iter()
-                .flat_map(|t| self.traits.get(t).into_iter().flatten().copied())
-                .filter(|t| seen.insert(*t))
-                .collect();
-            if level.is_empty() {
-                return None;
-            }
-        }
-        None
+        super::bfs_bounded(
+            ty,
+            |level| {
+                let found: SmallIdx = level
+                    .iter()
+                    .filter_map(|t| self.methods.get(&(*t, name)))
+                    .flatten()
+                    .copied()
+                    .collect();
+                if !found.is_empty() {
+                    std::ops::ControlFlow::Break(self.t.pick(&narrow(self.t.defs, &found, args)))
+                } else {
+                    std::ops::ControlFlow::Continue(())
+                }
+            },
+            |t, next| {
+                if let Some(traits) = self.traits.get(t) {
+                    next.extend(traits.iter().copied());
+                }
+            },
+        )
+        .flatten()
     }
 
     /// `Type::f()` on a call's qualifier, which is only the path's last word.
@@ -980,46 +980,44 @@ impl<'a> Resolver<'a> {
     /// The method `name` of a Python class definition, or else of the nearest bases that define it: one of them, or none.
     fn py_method(&self, cls: usize, name: &str, args: Option<usize>) -> Option<usize> {
         let t = self.t;
-        let mut level = vec![cls];
-        let mut seen: FxHashSet<usize> = level.iter().copied().collect();
-        for _ in 0..8 {
-            let found: Vec<usize> = level
-                .iter()
-                .filter_map(|c| self.py.methods.get(&(*c, name)))
-                .flatten()
-                .copied()
-                .collect();
-            if !found.is_empty() {
-                return t.pick(&narrow(t.defs, &found, args));
-            }
-            // A field of that name hides the base's method: unknown, not the base's.
-            if level.iter().any(|&c| {
-                t.field_names
-                    .contains(&(t.defs[c].file, t.defs[c].name.clone(), name.to_string()))
-            }) {
-                return None;
-            }
-            let mut next = Vec::new();
-            for &c in &level {
+        super::bfs_bounded(
+            cls,
+            |level| {
+                let found: Vec<usize> = level
+                    .iter()
+                    .filter_map(|c| self.py.methods.get(&(*c, name)))
+                    .flatten()
+                    .copied()
+                    .collect();
+                if !found.is_empty() {
+                    return std::ops::ControlFlow::Break(t.pick(&narrow(t.defs, &found, args)));
+                }
+                // A field of that name hides the base's method: unknown, not the base's.
+                if level.iter().any(|&c| {
+                    t.field_names.contains(&(
+                        t.defs[c].file,
+                        t.defs[c].name.clone(),
+                        name.to_string(),
+                    ))
+                }) {
+                    return std::ops::ControlFlow::Break(None);
+                }
+                std::ops::ControlFlow::Continue(())
+            },
+            |&c, next| {
                 for s in t
                     .supers
                     .get(&(t.defs[c].file, t.defs[c].name.clone()))
                     .into_iter()
                     .flatten()
                 {
-                    if let Some(b) = self.py_class_of(s, t.defs[c].file)
-                        && seen.insert(b)
-                    {
+                    if let Some(b) = self.py_class_of(s, t.defs[c].file) {
                         next.push(b);
                     }
                 }
-            }
-            level = next;
-            if level.is_empty() {
-                return None;
-            }
-        }
-        None
+            },
+        )
+        .flatten()
     }
 
     /// The method of that type, or else of the nearest ancestors that define the name: one of them, or none.
@@ -1039,43 +1037,44 @@ impl<'a> Resolver<'a> {
         if t.files[file].1 == Lang::Python {
             return self.py_method(self.py_class_of(ty, file)?, name, args);
         }
-        let mut level = vec![self.owner(ty, file)?];
-        let mut seen: FxHashSet<String> = level.iter().cloned().collect();
-        for _ in 0..8 {
-            let defined: Vec<&Vec<usize>> = level
-                .iter()
-                .filter_map(|o| t.methods.get(&(o.as_str(), name)))
-                .collect();
-            if !defined.is_empty() {
-                let found: Vec<usize> = defined
+        let seed = self.owner(ty, file)?;
+        super::bfs_bounded(
+            seed,
+            |level| {
+                let defined: Vec<&Vec<usize>> = level
                     .iter()
-                    .flat_map(|v| narrow(t.defs, v, args))
+                    .filter_map(|o| t.methods.get(&(o.as_str(), name)))
                     .collect();
-                return t.pick(&found);
-            }
-            // A field of that name (`match = match` in a class) hides the base's method: unknown, not the base's.
-            if level.iter().any(|o| {
-                t.home(o)
-                    .is_some_and(|f| t.field_names.contains(&(f, o.clone(), name.to_string())))
-            }) {
-                return None;
-            }
-            level = level
-                .iter()
-                .flat_map(|o| {
-                    let at = t.home(o);
-                    at.and_then(|f| t.supers.get(&(f, o.clone())))
-                        .into_iter()
-                        .flatten()
-                        .filter_map(move |s| self.owner(s, at?))
-                })
-                .filter(|o| seen.insert(o.clone()))
-                .collect();
-            if level.is_empty() {
-                return None;
-            }
-        }
-        None
+                if !defined.is_empty() {
+                    let found: Vec<usize> = defined
+                        .iter()
+                        .flat_map(|v| narrow(t.defs, v, args))
+                        .collect();
+                    return std::ops::ControlFlow::Break(t.pick(&found));
+                }
+                // A field of that name (`match = match` in a class) hides the base's method: unknown, not the base's.
+                if level.iter().any(|o| {
+                    t.home(o)
+                        .is_some_and(|f| t.field_names.contains(&(f, o.clone(), name.to_string())))
+                }) {
+                    return std::ops::ControlFlow::Break(None);
+                }
+                std::ops::ControlFlow::Continue(())
+            },
+            |o, next| {
+                let at = t.home(o);
+                for s in at
+                    .and_then(|f| t.supers.get(&(f, o.clone())))
+                    .into_iter()
+                    .flatten()
+                {
+                    if let Some(owner) = at.and_then(|f| self.owner(s, f)) {
+                        next.push(owner);
+                    }
+                }
+            },
+        )
+        .flatten()
     }
 
     /// The type a receiver (`b` followed through `steps`) has in `file`, with the file its name is read in.

@@ -773,6 +773,57 @@ fn parse_markdown_headings(lines: &[&str]) -> Vec<(usize, usize, String, usize)>
     out
 }
 
+/// Format compact markdown heading outline lines (`start-end hN title`), returning `(lines, total_headings)`.
+fn compact_markdown_outline(text: &str, cap: usize) -> (Vec<String>, usize) {
+    let line_refs: Vec<&str> = text.lines().collect();
+    let headings = parse_markdown_headings(&line_refs);
+    let total = headings.len();
+    let lines = headings
+        .into_iter()
+        .take(cap)
+        .map(|(start, end, name, level)| format!("{start}-{end} h{level} {name}"))
+        .collect();
+    (lines, total)
+}
+
+/// Look up `(file_id, sha256)` for a normalized repository-relative path.
+fn lookup_file_row(c: &Connection, norm: &str) -> Result<Option<(i64, String)>> {
+    c.query_row(
+        "SELECT id, sha256 FROM files WHERE path = ?1",
+        [norm],
+        |r| Ok((r.get(0)?, r.get(1)?)),
+    )
+    .optional()
+    .map_err(Into::into)
+}
+
+/// Build a bounded file/slice payload from a [`GuardedFile`] and [`GuardedSlice`].
+fn build_slice_payload(
+    mode: &str,
+    indexed: bool,
+    norm: &str,
+    total_lines: usize,
+    file_bytes: usize,
+    sliced: &BoundedSlice,
+) -> Value {
+    let mut payload = json!({
+        "mode": mode,
+        "indexed": indexed,
+        "path": norm,
+        "lines": [sliced.start_line, sliced.end_line],
+        "total_lines": total_lines,
+        "file_bytes": file_bytes,
+        "body": sliced.text,
+    });
+    if let Some(cut) = sliced.cut_at_lines {
+        payload["body_cut_at"] = json!(cut);
+    }
+    if sliced.truncated_bytes {
+        payload["body_truncated_bytes"] = json!(true);
+    }
+    payload
+}
+
 /// Returns `(start_line, end_line, heading_name)` spans for a Markdown file, if readable and non-empty.
 pub fn markdown_outline_lines(
     root: &Path,
@@ -892,14 +943,9 @@ pub fn outline_batch_entries_in(
         } else if is_markdown_path(&norm)
             && let Ok(file) = guard.read(&norm)
         {
-            let line_refs: Vec<&str> = file.text.lines().collect();
-            let headings = parse_markdown_headings(&line_refs);
-            let total_symbols = headings.len();
-            let mut lines = Vec::new();
-            for (start, end, name, level) in headings.into_iter().take(cap_usize) {
-                let line = format!("{start}-{end} h{level} {name}");
+            let (lines, total_symbols) = compact_markdown_outline(&file.text, cap_usize);
+            for line in &lines {
                 returned_bytes += line.len() + 1;
-                lines.push(line);
             }
             baseline_bytes = baseline_bytes.saturating_add(file.bytes);
             if file.bytes > 0 {
@@ -957,13 +1003,7 @@ fn outline_bounded_inner_in(
     let norm = normalize_rel_path(path).map_err(|r| anyhow::anyhow!("{}", r.message()))?;
     let cap = limit.max(1);
 
-    let file_row: Option<(i64, String)> = c
-        .query_row(
-            "SELECT id, sha256 FROM files WHERE path = ?1",
-            [&norm],
-            |r| Ok((r.get(0)?, r.get(1)?)),
-        )
-        .optional()?;
+    let file_row = lookup_file_row(c, &norm)?;
 
     let Some((file_id, indexed_sha)) = file_row else {
         if is_markdown_path(&norm)
@@ -1555,13 +1595,7 @@ fn graph_read_file(
     opts: ReadOptions,
 ) -> Result<(Value, GraphReadStats)> {
     let norm = normalize_rel_path(path).map_err(|r| anyhow::anyhow!("{}", r.message()))?;
-    let file_row: Option<(i64, String)> = c
-        .query_row(
-            "SELECT id, sha256 FROM files WHERE path = ?1",
-            [&norm],
-            |r| Ok((r.get(0)?, r.get(1)?)),
-        )
-        .optional()?;
+    let file_row = lookup_file_row(c, &norm)?;
 
     let Some((file_id, indexed_sha)) = file_row else {
         if opts.read_unindexed_files {
@@ -1569,18 +1603,10 @@ fn graph_read_file(
                 Ok(file) => {
                     let total_lines = file.total_lines();
                     if is_markdown_path(&norm) && total_lines > opts.outline_threshold_lines {
-                        let line_refs: Vec<&str> = file.text.lines().collect();
-                        let headings = parse_markdown_headings(&line_refs);
-                        if !headings.is_empty() {
-                            let outline_cap = opts.limit.max(DEFAULT_OUTLINE_LIMIT);
-                            let total_symbols = headings.len();
-                            let compact_outline: Vec<String> = headings
-                                .into_iter()
-                                .take(outline_cap)
-                                .map(|(start, end, name, level)| {
-                                    format!("{start}-{end} h{level} {name}")
-                                })
-                                .collect();
+                        let outline_cap = opts.limit.max(DEFAULT_OUTLINE_LIMIT);
+                        let (compact_outline, total_symbols) =
+                            compact_markdown_outline(&file.text, outline_cap);
+                        if !compact_outline.is_empty() {
                             let symbols_returned = compact_outline.len();
                             let payload = json!({
                                 "mode": "outline_first",
@@ -1619,21 +1645,14 @@ fn graph_read_file(
                         slice_lines,
                         opts.max_body_bytes,
                     );
-                    let mut payload = json!({
-                        "mode": "file_slice",
-                        "indexed": false,
-                        "path": norm,
-                        "lines": [sliced.start_line, sliced.end_line],
-                        "total_lines": total_lines,
-                        "file_bytes": file.bytes,
-                        "body": sliced.text,
-                    });
-                    if let Some(cut) = sliced.cut_at_lines {
-                        payload["body_cut_at"] = json!(cut);
-                    }
-                    if sliced.truncated_bytes {
-                        payload["body_truncated_bytes"] = json!(true);
-                    }
+                    let payload = build_slice_payload(
+                        "file_slice",
+                        false,
+                        &norm,
+                        total_lines,
+                        file.bytes,
+                        &sliced,
+                    );
                     let returned_bytes = serialized_len(&payload);
                     return Ok((
                         payload,
@@ -1748,28 +1767,15 @@ fn graph_read_file(
         slice_lines,
         opts.max_body_bytes,
     );
-    let mut payload = json!({
-        "mode": "file_slice",
-        "indexed": true,
-        "path": norm,
-        "lines": [sliced.start_line, sliced.end_line],
-        "total_lines": total_lines,
-        "file_bytes": file.bytes,
-        "stale": indexed_sha != file.sha256,
-        "body": sliced.text,
-    });
+    let mut payload =
+        build_slice_payload("file_slice", true, &norm, total_lines, file.bytes, &sliced);
+    payload["stale"] = json!(indexed_sha != file.sha256);
     if !compact_outline.is_empty() {
         payload["outline"] = json!(compact_outline);
         if truncated_symbols {
             payload["total_symbols"] = json!(total_symbols);
             payload["truncated"] = json!(true);
         }
-    }
-    if let Some(cut) = sliced.cut_at_lines {
-        payload["body_cut_at"] = json!(cut);
-    }
-    if sliced.truncated_bytes {
-        payload["body_truncated_bytes"] = json!(true);
     }
     let returned_bytes = serialized_len(&payload);
     Ok((
@@ -1796,13 +1802,7 @@ fn graph_read_file_slice(
     opts: ReadOptions,
 ) -> Result<(Value, GraphReadStats)> {
     let norm = normalize_rel_path(path).map_err(|r| anyhow::anyhow!("{}", r.message()))?;
-    let file_row: Option<(i64, String)> = c
-        .query_row(
-            "SELECT id, sha256 FROM files WHERE path = ?1",
-            [&norm],
-            |r| Ok((r.get(0)?, r.get(1)?)),
-        )
-        .optional()?;
+    let file_row = lookup_file_row(c, &norm)?;
 
     let Some((file_id, indexed_sha)) = file_row else {
         match safe_read_source(root, &norm) {
@@ -1816,22 +1816,9 @@ fn graph_read_file_slice(
                     opts.max_body_lines,
                     opts.max_body_bytes,
                 );
-                let mut payload = json!({
-                    "mode": "slice",
-                    "indexed": false,
-                    "path": norm,
-                    "lines": [sliced.start_line, sliced.end_line],
-                    "total_lines": total_lines,
-                    "file_bytes": file.bytes,
-                    "enclosing_symbols": [],
-                    "body": sliced.text,
-                });
-                if let Some(cut) = sliced.cut_at_lines {
-                    payload["body_cut_at"] = json!(cut);
-                }
-                if sliced.truncated_bytes {
-                    payload["body_truncated_bytes"] = json!(true);
-                }
+                let mut payload =
+                    build_slice_payload("slice", false, &norm, total_lines, file.bytes, &sliced);
+                payload["enclosing_symbols"] = json!([]);
                 let returned_bytes = serialized_len(&payload);
                 return Ok((
                     payload,
@@ -1906,23 +1893,9 @@ fn graph_read_file_slice(
         })?
         .collect::<rusqlite::Result<_>>()?;
 
-    let mut payload = json!({
-        "mode": "slice",
-        "indexed": true,
-        "path": norm,
-        "lines": [sliced.start_line, sliced.end_line],
-        "total_lines": total_lines,
-        "file_bytes": file.bytes,
-        "stale": indexed_sha != file.sha256,
-        "enclosing_symbols": enclosing,
-        "body": sliced.text,
-    });
-    if let Some(cut) = sliced.cut_at_lines {
-        payload["body_cut_at"] = json!(cut);
-    }
-    if sliced.truncated_bytes {
-        payload["body_truncated_bytes"] = json!(true);
-    }
+    let mut payload = build_slice_payload("slice", true, &norm, total_lines, file.bytes, &sliced);
+    payload["stale"] = json!(indexed_sha != file.sha256);
+    payload["enclosing_symbols"] = json!(enclosing);
     let returned_bytes = serialized_len(&payload);
     let symbols_returned = payload["enclosing_symbols"].as_array().map_or(0, Vec::len);
     Ok((

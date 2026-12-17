@@ -117,37 +117,20 @@ fn new_def(
     owner: Option<String>,
     arity: Option<usize>,
 ) -> Def {
-    Def {
-        name: text(name, src).into(),
-        kind: "function",
-        file: 0,
-        range: range(&name),
-        span: {
+    let mut def = Def::new(
+        text(name, src).into(),
+        "function",
+        range(&name),
+        {
             let r = range(&span);
             end.map_or(r, |e| [r[0], r[1], e[0], e[1]])
         },
-        signature: text(span, src)
-            .lines()
-            .next()
-            .unwrap_or("")
-            .trim()
-            .chars()
-            .take(200)
-            .collect(),
-        owner,
-        ret: None,
-        arity,
-        is_test: false,
-        ctor: false,
-        class: false,
-        qualified_owner: false,
-        variant: false,
-        link,
-        decl: false,
-        min_args: None,
-        overload: String::new(),
-        ns: String::new(),
-    }
+        super::truncate_sig(text(span, src).lines().next().unwrap_or("").trim()),
+    );
+    def.owner = owner;
+    def.arity = arity;
+    def.link = link;
+    def
 }
 
 /// The name of the struct whose body holds `field` (`struct S {..}`, or `typedef struct {..} S;`); empty when it has none.
@@ -407,21 +390,11 @@ pub(super) fn extract(root: Node, src: &[u8], out: &mut FileFacts) {
                 let mut c = n.walk();
                 for d in n.children_by_field_name("declarator", &mut c) {
                     if let Some((name, _)) = function_name(d).filter(|_| prototype(d)) {
-                        out.calls.push(Call {
-                            name: text(name, src).into(),
-                            qualifier: String::new(),
-                            member: false,
-                            recv: None,
-                            args: None,
-                            within: Vec::new(),
-                            file: 0,
-                            range: range(&name),
-                            in_macro: false,
-                            is_new: false,
-                            module_alias: None,
-                            decl: false,
-                            ns: String::new(),
-                        });
+                        out.calls.push(Call::new(
+                            text(name, src).into(),
+                            String::new(),
+                            range(&name),
+                        ));
                     }
                 }
             }
@@ -485,29 +458,22 @@ pub(super) fn extract(root: Node, src: &[u8], out: &mut FileFacts) {
                         }
                     }
                     if !bound {
-                        out.calls.push(Call {
-                            name: text(name, src).into(),
-                            qualifier: if member {
+                        let mut call = Call::new(
+                            text(name, src).into(),
+                            if member {
                                 f.child_by_field_name("argument")
                                     .filter(|a| a.kind() == "identifier")
                                     .map_or(String::new(), |a| text(a, src).into())
                             } else {
                                 String::new()
                             },
-                            member,
-                            recv: None,
-                            args: n
-                                .child_by_field_name("arguments")
-                                .map(|a| a.named_child_count()),
-                            within: Vec::new(),
-                            file: 0,
-                            range: range(&name),
-                            in_macro: false,
-                            is_new: false,
-                            module_alias: None,
-                            decl: false,
-                            ns: String::new(),
-                        });
+                            range(&name),
+                        );
+                        call.member = member;
+                        call.args = n
+                            .child_by_field_name("arguments")
+                            .map(|a| a.named_child_count());
+                        out.calls.push(call);
                     }
                 }
             }

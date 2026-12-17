@@ -17,7 +17,7 @@
 //! (qualifier `COPY`, the library in `within`), and a file that is a copybook defines one `type` named by its file stem, so
 //! "who includes this copybook" is the callers of that definition and `file_dependents` lists the including files. A name with
 //! no file in the project, or with several and no way to tell, stays unresolved: never guessed.
-use super::{Call, Def, FileFacts, Link};
+use super::{Call, Def, FileFacts};
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
 
@@ -925,27 +925,15 @@ struct Pending {
 }
 
 fn new_def(name: &str, sig: String, tok: &Tok, owner: Option<String>) -> Def {
-    Def {
-        name: name.to_string(),
-        kind: "function",
-        file: 0,
-        range: [tok.row, tok.col, tok.row, tok.end],
-        span: [tok.row, tok.col, tok.row, 1000],
-        signature: sig,
-        owner,
-        ret: None,
-        arity: None,
-        is_test: false,
-        ctor: false,
-        class: false,
-        qualified_owner: false,
-        variant: false,
-        link: Link::default(),
-        decl: false,
-        min_args: None,
-        overload: String::new(),
-        ns: String::new(),
-    }
+    let mut def = Def::new(
+        name.to_string(),
+        "function",
+        [tok.row, tok.col, tok.row, tok.end],
+        [tok.row, tok.col, tok.row, 1000],
+        sig,
+    );
+    def.owner = owner;
+    def
 }
 
 /// A copybook of procedure division text (`CSUTLDPY.cpy`) has no `PROCEDURE DIVISION` line: it opens with a paragraph name.
@@ -1075,21 +1063,13 @@ pub(super) fn extract(src: &[u8], path: &str, out: &mut FileFacts) {
                                 j += 1;
                             }
                         }
-                        out.calls.push(Call {
-                            name: n.raw.trim().to_string(),
-                            qualifier: COPY.into(),
-                            member: false,
-                            recv: None,
-                            args: None,
-                            within,
-                            file: 0,
-                            range: [n.row, n.col, n.row, n.end],
-                            in_macro: false,
-                            is_new: false,
-                            module_alias: None,
-                            decl: false,
-                            ns: String::new(),
-                        });
+                        let mut call = Call::new(
+                            n.raw.trim().to_string(),
+                            COPY.into(),
+                            [n.row, n.col, n.row, n.end],
+                        );
+                        call.within = within;
+                        out.calls.push(call);
                         i = j;
                         continue;
                     }
@@ -1290,21 +1270,8 @@ pub(super) fn extract(src: &[u8], path: &str, out: &mut FileFacts) {
                 continue;
             }
         }
-        out.calls.push(Call {
-            name: c.name,
-            qualifier: c.qualifier,
-            member: false,
-            recv: None,
-            args: None,
-            within: Vec::new(),
-            file: 0,
-            range: [c.row, c.col, c.row, c.end],
-            in_macro: false,
-            is_new: false,
-            module_alias: None,
-            decl: false,
-            ns: String::new(),
-        });
+        out.calls
+            .push(Call::new(c.name, c.qualifier, [c.row, c.col, c.row, c.end]));
     }
     for st in &mut states {
         for _ in 0..3 {
@@ -1332,38 +1299,18 @@ pub(super) fn extract(src: &[u8], path: &str, out: &mut FileFacts) {
             let mut targets: Vec<String> = set.iter().cloned().collect();
             targets.sort();
             for tgt in targets {
-                out.calls.push(Call {
-                    name: tgt,
-                    qualifier: PROPAGATED_CALL.into(),
-                    member: false,
-                    recv: None,
-                    args: None,
-                    within: Vec::new(),
-                    file: 0,
-                    range: [dc.row, dc.col, dc.row, dc.end],
-                    in_macro: false,
-                    is_new: false,
-                    module_alias: None,
-                    decl: false,
-                    ns: String::new(),
-                });
+                out.calls.push(Call::new(
+                    tgt,
+                    PROPAGATED_CALL.into(),
+                    [dc.row, dc.col, dc.row, dc.end],
+                ));
             }
         } else {
-            out.calls.push(Call {
-                name: format!("dynamic:{}", dc.var),
-                qualifier: DYNAMIC_UNRESOLVED.into(),
-                member: false,
-                recv: None,
-                args: None,
-                within: Vec::new(),
-                file: 0,
-                range: [dc.row, dc.col, dc.row, dc.end],
-                in_macro: false,
-                is_new: false,
-                module_alias: None,
-                decl: false,
-                ns: String::new(),
-            });
+            out.calls.push(Call::new(
+                format!("dynamic:{}", dc.var),
+                DYNAMIC_UNRESOLVED.into(),
+                [dc.row, dc.col, dc.row, dc.end],
+            ));
         }
     }
 }
