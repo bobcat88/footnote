@@ -5301,3 +5301,107 @@ fn mem39_abstention_eval_on_agent_memories() {
         evaluate_mode("hybrid", &models);
     }
 }
+
+#[test]
+fn recall_respects_limit_above_twenty_without_per_session() {
+    let (_dir, mut c) = test_db();
+    let items: Vec<serde_json::Value> = (0..25)
+        .map(|i| {
+            serde_json::json!({
+                "text": format!("Quartz pipeline checkpoint number {i} for recall limit verification."),
+                "kind": "fact",
+                "scope": "alpha",
+                "observed_at": "2026-12-03"
+            })
+        })
+        .collect();
+    save_test(&mut c, serde_json::Value::Array(items));
+
+    let res = super::recall(&c, "quartz", Some("alpha"), 25, &[], &[]).unwrap();
+    let memories = res["memories"].as_array().unwrap();
+    assert_eq!(memories.len(), 25, "recall must honor limit > 20: {res}");
+}
+
+#[test]
+fn recall_limit_zero_short_circuits_without_search_or_activation() {
+    let (_dir, mut c) = test_db();
+    save_test(
+        &mut c,
+        serde_json::json!([
+            {"text": "Alpha quartz note one.", "kind": "fact", "scope": "alpha", "observed_at": "2026-12-03", "tags": ["shared"]},
+            {"text": "Alpha quartz note two.", "kind": "fact", "scope": "alpha", "observed_at": "2026-12-03", "tags": ["shared"]},
+        ]),
+    );
+    let cfg = super::ActivationConfig {
+        spread: super::Spread::ForwardPush(super::PprParams::DEFAULT),
+        ..Default::default()
+    };
+    // Whitespace-only query would error if search ran; ForwardPush would return Some(stats) if activation ran.
+    let (res, stats) = super::recall_traced(&c, "   ", Some("alpha"), 0, &[], &[], cfg).unwrap();
+    assert!(
+        res["memories"].as_array().unwrap().is_empty(),
+        "limit == 0 must return no memories: {res}"
+    );
+    assert_eq!(res["candidates"], 2);
+    assert!(
+        stats.is_none(),
+        "limit == 0 must not run spreading activation"
+    );
+}
+
+#[test]
+fn remember_utc_plus_post_midnight_handoff_retires_older_handoff_without_premature_expiry() {
+    let (_dir, mut c) = test_db();
+    let now = super::now_secs();
+    let today = super::current_utc_date();
+    let tomorrow = super::format_days(super::parse_days(&today).unwrap() + 1);
+
+    let earlier_handoff = save_test(
+        &mut c,
+        serde_json::json!([{
+            "text": "Earlier UTC-today handoff.",
+            "kind": "session",
+            "scope": "alpha",
+            "observed_at": today,
+            "tags": ["handoff"]
+        }]),
+    )[0];
+    // A fresh session note saved 1 hour ago must NOT be prematurely expired by a UTC+ tomorrow handoff.
+    let fresh_session = aged_session(&mut c, "alpha", "Fresh session note.", false, 1, now);
+
+    let utc_plus_handoff = save_test(
+        &mut c,
+        serde_json::json!([{
+            "text": "Post-midnight UTC+ handoff.",
+            "kind": "session",
+            "scope": "alpha",
+            "observed_at": tomorrow,
+            "tags": ["handoff"]
+        }]),
+    )[0];
+
+    assert_eq!(
+        status_by_chunk(&c, earlier_handoff),
+        "superseded",
+        "UTC+ post-midnight handoff must retire older handoff"
+    );
+    assert_eq!(status_by_chunk(&c, utc_plus_handoff), "indexed");
+    assert_eq!(
+        status_by_chunk(&c, fresh_session),
+        "indexed",
+        "UTC+ post-midnight observed_at must not advance expiry clock into the future"
+    );
+
+    // Genuinely future-dated handoffs still must not retire the live handoff.
+    save_test(
+        &mut c,
+        serde_json::json!([{
+            "text": "Far-future handoff.",
+            "kind": "session",
+            "scope": "alpha",
+            "observed_at": "2099-01-01",
+            "tags": ["handoff"]
+        }]),
+    );
+    assert_eq!(status_by_chunk(&c, utc_plus_handoff), "indexed");
+}

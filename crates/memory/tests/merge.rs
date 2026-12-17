@@ -469,3 +469,91 @@ fn merge_with_guarded_tag_syncs_guarded_marker() {
         GuardrailState::Broken { sessions: 1 }
     );
 }
+
+#[test]
+fn merge_reusing_existing_merged_id_preserves_prior_lineage_for_restore() {
+    let (_d, mut c) = db();
+    let ids = save(
+        &mut c,
+        json!([
+            item("Alpha pool detail.", "alpha", &["db"], &[]),
+            item("Beta pool detail.", "alpha", &["perf"], &[]),
+            item("Gamma pool detail.", "alpha", &["ops"], &[]),
+        ]),
+    );
+    let before = live(&c);
+    let (a, b, g) = (ids[0], ids[1], ids[2]);
+
+    // First merge creates M1 superseding A and B.
+    let m1 = merge(&mut c, &[a, b], "Merged AB.").unwrap()["merged"]
+        .as_i64()
+        .unwrap();
+    // Second merge folds C into M1 while reusing M1's exact text (and id).
+    let m2 = merge(&mut c, &[m1, g], "Merged AB.").unwrap()["merged"]
+        .as_i64()
+        .unwrap();
+    assert_eq!(m2, m1);
+
+    // Restoring A must undo M1 and bring back both B and C (no stranded ancestors).
+    let report = restore(&mut c, a).unwrap();
+    assert_eq!(report["undid_merge"], json!([m1]));
+    let also: Vec<i64> = report["also_restored"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|v| v.as_i64().unwrap())
+        .collect();
+    assert!(also.contains(&b), "B ({b}) must be restored: {also:?}");
+    assert!(also.contains(&g), "C ({g}) must be restored: {also:?}");
+    assert_eq!(live(&c), before);
+}
+
+#[test]
+fn merge_reusing_existing_merged_id_restores_ancestors_from_new_source_and_clears_undone_links() {
+    let (_d, mut c) = db();
+    let ids = save(
+        &mut c,
+        json!([
+            item("First fact.", "alpha", &[], &[]),
+            item("Second fact.", "alpha", &[], &[]),
+            item("Third fact.", "alpha", &[], &[]),
+            item("Fourth fact.", "alpha", &[], &[]),
+            item("Fifth fact.", "alpha", &[], &[]),
+        ]),
+    );
+    let (a, b, g, d, e) = (ids[0], ids[1], ids[2], ids[3], ids[4]);
+
+    let m1 = merge(&mut c, &[a, b], "Shared merged wording.").unwrap()["merged"]
+        .as_i64()
+        .unwrap();
+    let m2 = merge(&mut c, &[m1, g], "Shared merged wording.").unwrap()["merged"]
+        .as_i64()
+        .unwrap();
+    assert_eq!(m2, m1);
+
+    // Restoring the newly folded source C must also restore prior ancestors A and B.
+    restore(&mut c, g).unwrap();
+    let live_ids: Vec<i64> = live(&c).iter().map(|m| m.0).collect();
+    assert_eq!(live_ids, [a, b, g, d, e]);
+
+    // After undo, reusing the same text for a fresh merge [D, E] revives the same source_id and drops stale live links to A, B, C.
+    let m1_source: i64 = c
+        .query_row("SELECT source_id FROM chunks WHERE id=?1", [m1], |r| {
+            r.get(0)
+        })
+        .unwrap();
+    let m3 = merge(&mut c, &[d, e], "Shared merged wording.").unwrap()["merged"]
+        .as_i64()
+        .unwrap();
+    let m3_source: i64 = c
+        .query_row("SELECT source_id FROM chunks WHERE id=?1", [m3], |r| {
+            r.get(0)
+        })
+        .unwrap();
+    assert_eq!(m3_source, m1_source);
+    let report = restore(&mut c, d).unwrap();
+    assert_eq!(report["undid_merge"], json!([m3]));
+    assert_eq!(report["also_restored"], json!([e]));
+    let live_ids: Vec<i64> = live(&c).iter().map(|m| m.0).collect();
+    assert_eq!(live_ids, [a, b, g, d, e]);
+}

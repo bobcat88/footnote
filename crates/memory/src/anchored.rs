@@ -676,10 +676,10 @@ pub fn anchored_under(
     let from = "FROM memory_anchors a JOIN sources s ON s.id=a.source_id JOIN memories m ON m.source_id=s.id
          JOIN chunks ch ON ch.source_id=s.id";
     let (filter, mut args): (&str, Vec<rusqlite::types::Value>) = if under == "." {
-        // SQL cannot tell `Cargo.toml` from `Pool.new`; the sweep's classifier can, on the few distinct candidates.
+        // SQL cannot tell `Cargo.toml` or `Makefile` from `Pool.new`; the sweep's classifier can, on the few distinct candidates.
         let mut q = c.prepare_cached(&format!(
             "SELECT DISTINCT a.anchor {from} WHERE {scope}
-               AND a.anchor NOT LIKE '%/%' AND a.anchor NOT LIKE 'err:%' AND a.anchor LIKE '%.%'"
+               AND a.anchor NOT LIKE '%/%' AND a.anchor NOT LIKE 'err:%'"
         ))?;
         let files: Vec<String> = q
             .query_map(params![project], |r| r.get::<_, String>(0))?
@@ -783,6 +783,46 @@ mod tests {
         let (n_empty, rows_empty) = anchored_under(&c, "missing", None, 10)?;
         assert_eq!(n_empty, 0);
         assert!(rows_empty.is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn anchored_under_root_includes_extensionless_project_files() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let mut c = footnote_search::store::open(&dir.path().join("mem.db"), true)?;
+        let res = remember(
+            &mut c,
+            &json!([
+                {"kind": "fact", "scope": "proj", "observed_at": "2026-12-03", "text": "root `Cargo.toml`"},
+                {"kind": "fact", "scope": "proj", "observed_at": "2026-12-03", "text": "build targets in `Makefile`"},
+                {"kind": "fact", "scope": "proj", "observed_at": "2026-12-03", "text": "container recipe in `Dockerfile`"},
+                {"kind": "fact", "scope": "proj", "observed_at": "2026-12-03", "text": "symbol `Pool.new` only"},
+                {"kind": "fact", "scope": "proj", "observed_at": "2026-12-03", "text": "nested `src/main.rs`"},
+            ]),
+            &[],
+            "cli",
+        )?;
+        let sym_chunk_id = res["stored"][3]["id"].as_i64().unwrap();
+        c.execute(
+            "INSERT OR IGNORE INTO memory_anchors(source_id, anchor)
+             SELECT source_id, 'err:E0001' FROM chunks WHERE id=?1",
+            [sym_chunk_id],
+        )?;
+
+        let (n, rows) = anchored_under(&c, ".", Some("proj"), 10)?;
+        assert_eq!(n, 3);
+        let texts: Vec<&str> = rows
+            .iter()
+            .map(|r| r["text"].as_str().unwrap_or(""))
+            .collect();
+        assert!(texts.contains(&"root `Cargo.toml`"), "{texts:?}");
+        assert!(texts.contains(&"build targets in `Makefile`"), "{texts:?}");
+        assert!(
+            texts.contains(&"container recipe in `Dockerfile`"),
+            "{texts:?}"
+        );
+        assert!(!texts.contains(&"symbol `Pool.new` only"), "{texts:?}");
+        assert!(!texts.contains(&"nested `src/main.rs`"), "{texts:?}");
         Ok(())
     }
 }
