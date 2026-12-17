@@ -251,7 +251,7 @@ pub fn remove_orphan(part_db: &Path) -> Result<bool> {
 /// never served (#286). A new index that cannot take the leftover's place is dropped, or left for `sweep_orphans`; either
 /// only means the next search builds one.
 pub fn swap_in(from: &Path, to: &Path) -> Result<()> {
-    swap_in_with(from, to, |d| fs::remove_dir_all(d))
+    swap_in_with(from, to, filesystem::remove_index)
 }
 
 fn swap_in_with(
@@ -270,7 +270,8 @@ fn swap_in_with(
     for dir in [&src, &dst] {
         evict_cached(dir, &None);
     }
-    if fs::symlink_metadata(&dst).is_ok() {
+    // If the database rename fails after partial cleanup, the old index must also read as stale.
+    if fs::symlink_metadata(&dst).is_ok() && filesystem::mark_stale(&dst).is_ok() {
         let _ = remove(&dst);
     }
     fs::rename(from, to).with_context(|| format!("move {} to {}", from.display(), to.display()))?;
@@ -577,7 +578,7 @@ fn evict_all_cached(dir: &Path) {
 /// Drop any cached reader and mark/remove the derived `.tantivy` directory for `db_path` so the next
 /// search rebuilds it from SQLite (used when existing chunk headings are updated in place).
 pub fn invalidate(db_path: &Path) -> Result<()> {
-    invalidate_with(db_path, |d| fs::remove_dir_all(d))
+    invalidate_with(db_path, filesystem::remove_index)
 }
 
 fn invalidate_with(db_path: &Path, remove: impl Fn(&Path) -> std::io::Result<()>) -> Result<()> {
@@ -602,7 +603,7 @@ fn invalidate_with(db_path: &Path, remove: impl Fn(&Path) -> std::io::Result<()>
             if matches!(
                 e.kind(),
                 std::io::ErrorKind::NotFound | std::io::ErrorKind::PermissionDenied
-            ) =>
+            ) || (cfg!(windows) && matches!(e.raw_os_error(), Some(32 | 33))) =>
         {
             drop(lock);
             if e.kind() == std::io::ErrorKind::NotFound {
@@ -730,7 +731,7 @@ fn open_with_state(
                 }
                 anyhow::bail!("lexical index is locked");
             }
-            if let Err(err) = fs::remove_dir_all(&dir) {
+            if let Err(err) = filesystem::remove_index(&dir) {
                 // A process of the previous version may still hold it open (Windows): use FTS5 until the folder can go.
                 if matches!(state, MetaState::Stale) {
                     return Ok(None);
@@ -2383,6 +2384,37 @@ mod tests {
             .unwrap_err()
             .to_string();
         assert!(err.contains("corrupt derived lexical index"), "{err}");
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn locked_segment_preserves_stale_marker_across_cleanup_retries() {
+        use std::os::windows::fs::OpenOptionsExt;
+        let t = tempfile::tempdir().unwrap();
+        let db_path = t.path().join("k.db");
+        let c = crate::store::open(&db_path, true).unwrap();
+        c.execute_batch(
+            "INSERT INTO sources VALUES(1,'memory','memory:1','hash',1,'indexed','memory')",
+        )
+        .unwrap();
+        crate::store::add_chunk(&c, 1, "alpha", None, 1, "beta", "").unwrap();
+        sync(&c).unwrap();
+        let dir = t.path().join("k.db.tantivy");
+        let held = fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .share_mode(0)
+            .open(dir.join("zzz.segment"))
+            .unwrap();
+        invalidate(&db_path).unwrap();
+        for _ in 0..2 {
+            assert_eq!(index_state(&c).unwrap(), Some(IndexState::Stale));
+            let out = crate::store::search(&c, "beta", 1, &Default::default()).unwrap();
+            assert_eq!(out["mode"], "lexical_fts5");
+            assert_eq!(out["results"][0]["id"], 1);
+        }
+        drop(held);
+        assert_eq!(top_ids(&c, "beta", 1).unwrap(), Some(vec![1]));
     }
 
     #[test]

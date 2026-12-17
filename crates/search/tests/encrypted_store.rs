@@ -4,6 +4,32 @@ use footnote_search::store;
 use rusqlite::Connection;
 
 #[test]
+fn existing_encrypted_store_migrates_only_on_writable_open() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("old.db");
+    let key = [0x42; 32];
+    assert!(store::open_encrypted_existing(&path, true, &key).is_err());
+    assert!(!path.exists());
+    let c = store::open_encrypted(&path, true, &key).unwrap();
+    c.execute_batch("DROP TABLE memories; PRAGMA user_version=4;")
+        .unwrap();
+    drop(c);
+
+    assert!(store::open_encrypted_existing(&path, false, &key).is_err());
+    let c = store::open_encrypted_existing(&path, true, &key).unwrap();
+    assert_eq!(
+        c.pragma_query_value(None, "user_version", |r| r.get::<_, i64>(0))
+            .unwrap(),
+        store::SCHEMA
+    );
+    c.execute_batch("DROP INDEX memory_scope_norm").unwrap();
+    drop(c);
+    let c = store::open_encrypted_existing(&path, true, &key).unwrap();
+    c.prepare("SELECT scope FROM memories INDEXED BY memory_scope_norm")
+        .unwrap();
+}
+
+#[test]
 fn encrypted_database_reopens_only_with_the_right_key() {
     let temp = tempfile::tempdir().unwrap();
     let path = temp.path().join("memory.db");

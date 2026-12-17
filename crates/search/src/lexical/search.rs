@@ -183,6 +183,9 @@ pub(super) fn query_hits(
     only: Option<&HashSet<i64>>,
     except: Option<&HashSet<i64>>,
 ) -> Result<Vec<(i64, f32)>> {
+    if n == 0 {
+        return Ok(vec![]);
+    }
     let mut analyzer = analyzer();
     let mut terms = BTreeSet::new();
     let mut stream = analyzer.token_stream(query);
@@ -230,7 +233,7 @@ pub(super) fn query_hits(
 
     if only_filter.is_none() && except_filter.is_none() {
         // Stable tie-break: equal scores rank by chunk id, independent of segment layout.
-        let top = TopDocs::with_limit(n.max(1)).tweak_score(|segment: &SegmentReader| {
+        let top = TopDocs::with_limit(n).tweak_score(|segment: &SegmentReader| {
             let ids = segment
                 .fast_fields()
                 .u64("id")
@@ -250,7 +253,7 @@ pub(super) fn query_hits(
     }
 
     let collector = IdFilteredTopDocs {
-        limit: n.max(1),
+        limit: n,
         only: only_filter,
         except: except_filter,
     };
@@ -270,6 +273,24 @@ mod tests {
     use std::path::PathBuf;
     use std::time::{Duration, Instant};
     use tantivy::{Index, doc};
+
+    #[test]
+    fn zero_limit_returns_no_hits_with_or_without_filters() {
+        let open = build_test_open(8, 1);
+        let ids = HashSet::from([0, 4]);
+        for only in [None, Some(&ids)] {
+            assert!(
+                !query_hits(&open, "alpha", 1, only, None)
+                    .unwrap()
+                    .is_empty()
+            );
+            assert!(
+                query_hits(&open, "alpha", 0, only, None)
+                    .unwrap()
+                    .is_empty()
+            );
+        }
+    }
 
     fn build_test_open(num_docs: u64, segments: u64) -> Open {
         let (schema, id_field, body, url) = schema();

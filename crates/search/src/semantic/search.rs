@@ -135,9 +135,8 @@ fn search_resolved_with_max(
     let lex = lexical_shortlist(c, q, f, only, &private)?;
     // 2. query vectors, one per model (resident helpers; multiple cache misses encode in parallel)
     let qvecs = query_vectors(recipes, q)?;
-    // 3. dense scores from the stored int8 vectors. Up to SCAN_LIMIT entries every vector is scored (exact, finds paraphrases and
-    //    other-language matches that share no word with the query); beyond that only the lexical shortlist is re-scored.
-    let scan = scans_every_vector(c, &recipes[0].1)?;
+    // 3. Score every vector only when each model fits. Otherwise rescore lexical and RaBitQ candidates.
+    let scan = scans_every_vector(c, recipes.iter().map(|r| r.1.as_str()))?;
     let keep = |kind: &str, id: i64| match kind {
         "record" => eligible.as_ref().is_none_or(|ids| ids.contains(&id)),
         _ => !structured && only.is_none_or(|o| o.contains(&id)) && !private.contains(&id),
@@ -205,21 +204,32 @@ fn lexical_shortlist(
     Ok(lex)
 }
 
-/// Whether the first model holds at most `scan_limit()` vectors, so every vector is scored rather than the lexical shortlist.
-/// A warm resident matrix already knows its row count (#485); only a cold cache walks `OFFSET` index entries to find out.
-fn scans_every_vector(c: &Connection, identity: &str) -> Result<bool> {
-    scans_within(c, identity, scan_limit())
+/// Model sizes can diverge after a partial rebuild. Stop at the first one over the configured limit.
+pub(super) fn scans_every_vector<'a>(
+    c: &Connection,
+    identities: impl Iterator<Item = &'a str>,
+) -> Result<bool> {
+    let limit = scan_limit();
+    for identity in identities {
+        if !scans_within(c, identity, limit)? {
+            return Ok(false);
+        }
+    }
+    Ok(true)
 }
 
 fn scans_within(c: &Connection, identity: &str, limit: usize) -> Result<bool> {
     if let Some(count) = warm_vector_count(c, identity)? {
         return Ok(count <= limit);
     }
+    if let Some(count) = super::cache::warm_rabitq_count(c, identity)? {
+        return Ok(count <= limit);
+    }
     Ok(!exceeds_scan_limit(c, identity, limit)?)
 }
 
 /// Whether `identity` holds more than `limit` vectors, by stepping over `limit` index entries.
-pub(super) fn exceeds_scan_limit(c: &Connection, identity: &str, limit: usize) -> Result<bool> {
+fn exceeds_scan_limit(c: &Connection, identity: &str, limit: usize) -> Result<bool> {
     Ok(c.query_row(
         "SELECT EXISTS(SELECT 1 FROM embeddings WHERE model=?1 LIMIT 1 OFFSET ?2)",
         params![identity, limit as i64],
@@ -239,7 +249,7 @@ fn dense_scores(
 ) -> Result<(Dense, Option<Arc<Verified>>)> {
     if !scan {
         return Ok((
-            Dense::shortlist_weighted_filtered(c, recipes, qvecs, lex, z_weights, &keep)?,
+            Dense::shortlist_weighted_filtered(c, recipes, qvecs, lex, z_weights, &keep, true)?,
             None,
         ));
     }
@@ -487,12 +497,7 @@ pub fn similar_chunks(
     if model_identities.is_empty() || targets.is_empty() || candidates.is_empty() || limit == 0 {
         return Ok(HashMap::new());
     }
-    let stored: i64 = c.query_row(
-        "SELECT count(*) FROM embeddings WHERE model=?1",
-        [&model_identities[0]],
-        |r| r.get(0),
-    )?;
-    if stored == 0 || stored as usize > scan_limit() {
+    if !scans_every_vector(c, model_identities.iter().map(String::as_str))? {
         return Ok(HashMap::new());
     }
     let mats = model_identities
@@ -933,6 +938,66 @@ mod tests {
         )
         .unwrap();
         assert!(missing.is_empty());
+    }
+
+    #[test]
+    fn lowered_scan_limit_applies_to_shortlists_and_each_similarity_model() {
+        // Run in a child so the override cannot affect concurrent tests.
+        if std::env::var("FOOTNOTE_SCAN_LIMIT").as_deref() != Ok("1") {
+            let status = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", std::thread::current().name().unwrap()])
+                .env("FOOTNOTE_SCAN_LIMIT", "1")
+                .status()
+                .unwrap();
+            assert!(status.success());
+            return;
+        }
+        let t = tempfile::tempdir().unwrap();
+        let c = crate::semantic::resident_tests::cache_db(t.path());
+        c.execute_batch(
+            "INSERT INTO embeddings VALUES
+            ('small','chunk',1,'sig',X'0000803f01'),
+            ('large','chunk',1,'sig',X'0000803f01'),
+            ('large','chunk',2,'sig',X'0000803f01');",
+        )
+        .unwrap();
+        let recipes = ["small", "large"].map(|id| (PathBuf::new(), id.to_owned(), String::new()));
+        assert!(scans_every_vector(&c, ["small"].into_iter()).unwrap());
+        assert!(!scans_every_vector(&c, ["small", "large"].into_iter()).unwrap());
+        let dense =
+            Dense::shortlist(&c, &recipes, &[vec![1.0], vec![1.0]], &FxHashMap::default()).unwrap();
+        assert!(
+            dense.get(&(0, 1)).is_some(),
+            "RaBitQ must supply the non-lexical candidate"
+        );
+
+        let ids = HashSet::from([1]);
+        assert!(
+            similar_chunks(&c, &["small".into(), "large".into()], &[1], &ids, 0.0, 1)
+                .unwrap()
+                .is_empty()
+        );
+
+        // A full count evaluates the third row's overflowing expression. OFFSET 1 stops before it.
+        c.execute_batch(
+            "ALTER TABLE embeddings RENAME TO vectors;
+            CREATE VIEW embeddings AS SELECT * FROM vectors UNION ALL
+            SELECT 'large','chunk',3,'sig',X'00' WHERE abs(-9223372036854775808);",
+        )
+        .unwrap();
+        assert!(
+            c.query_row(
+                "SELECT count(*) FROM embeddings WHERE model='large'",
+                [],
+                |r| r.get::<_, i64>(0)
+            )
+            .is_err()
+        );
+        assert!(
+            similar_chunks(&c, &["large".into()], &[1], &ids, 0.0, 1)
+                .unwrap()
+                .is_empty()
+        );
     }
 
     #[test]

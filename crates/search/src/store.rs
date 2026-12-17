@@ -147,7 +147,7 @@ pub fn open_encrypted(path: &Path, write: bool, key: &[u8; 32]) -> Result<Connec
     finish_open(c, write)
 }
 
-/// Open an existing encrypted database without creation or schema migration.
+/// Open an existing encrypted database without creating it. Writable opens migrate the schema.
 #[cfg(feature = "encryption")]
 pub fn open_encrypted_existing(path: &Path, write: bool, key: &[u8; 32]) -> Result<Connection> {
     let flags = if write {
@@ -156,7 +156,7 @@ pub fn open_encrypted_existing(path: &Path, write: bool, key: &[u8; 32]) -> Resu
         OpenFlags::SQLITE_OPEN_READ_ONLY
     };
     let c = keyed_connection(path, flags, key)?;
-    finish_open(c, false)
+    finish_open(c, write)
 }
 
 #[cfg(feature = "encryption")]
@@ -1085,6 +1085,9 @@ fn search_with_max(
         return Ok(json!({"mode":"lexical_fts5","results":[],"records":records}));
     }
     let text_limit = limit - records.len();
+    if text_limit == 0 {
+        return Ok(json!({"mode":"lexical_fts5","results":[],"records":records,"trust":TRUST}));
+    }
     // The private ids are excluded below (Tantivy) and by `public_chunk_sql` (hydration, FTS5), so the include-list is used
     // as is, without a narrowed copy (#477).
     let (_, private) = public_chunk_filter(c, None)?;
@@ -1861,6 +1864,20 @@ mod fastpath_tests {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn records_filling_the_limit_do_not_open_the_chunk_index() {
+        let t = tempfile::tempdir().unwrap();
+        let c = open(&t.path().join("records.db"), true).unwrap();
+        c.execute_batch("INSERT INTO records VALUES(1,'f',json_object('root_cause','needle'),'s','validated',1,NULL);
+                         INSERT INTO records_fts(rowid,body) VALUES(1,'needle');").unwrap();
+        fs::write(t.path().join("records.db.tantivy"), b"broken index").unwrap();
+        let out = search(&c, "needle", 1, &Default::default()).unwrap();
+        assert_eq!(out["records"].as_array().unwrap().len(), 1);
+        assert_eq!(out["results"], json!([]));
+        assert_eq!(out["trust"], TRUST);
+        assert!(search(&c, "needle", 2, &Default::default()).is_err());
+    }
 
     fn sample_hits() -> Vec<Value> {
         let full = |path: &str, page: Value| json!({"id":1,"path":path,"sha256":"ab","revision":2,"status":"active","extractor":"md","heading":"H \"q\" \u{e9}","page":page,"line":3,"text":"body \n text \u{1f600}","freshness":"current","trust":"untrusted_source_data"});

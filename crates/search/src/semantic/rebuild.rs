@@ -773,6 +773,9 @@ impl ModelSyncPlan {
                 .map(|(_, sig, _, _)| sig.as_str())
                 .collect();
             let lookup = cache.get_batch(&self.identity, helper, self.dim, &lookup_keys);
+            if let Some(err) = lookup.error {
+                eprintln!("embedding cache lookup failed, re-encoding chunks: {err}");
+            }
             for (id, signature, text, cacheable) in unmatched {
                 if cacheable && let Some(vector) = lookup.hits.get(&signature) {
                     self.reused_copies.push((id, signature, vector.clone()));
@@ -830,10 +833,15 @@ fn plan_model(
         for row in s.query_map([&identity], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))? {
             let (kind, id, signature): (String, i64, String) = row?;
             let sig: Arc<str> = Arc::from(signature);
-            if kind == "chunk" {
-                sig_to_id.entry(Arc::clone(&sig)).or_insert(id);
-            }
-            have.insert((u8::from(kind == "record"), id), sig);
+            let kind = match kind.as_str() {
+                "chunk" => {
+                    sig_to_id.entry(Arc::clone(&sig)).or_insert(id);
+                    0
+                }
+                "record" => 1,
+                _ => bail!("unknown embedding kind; cannot safely rebuild this model"),
+            };
+            have.insert((kind, id), sig);
         }
     }
     let total = c.query_row::<i64, _, _>(
@@ -1255,6 +1263,28 @@ mod tests {
     use std::path::{Path, PathBuf};
     use std::sync::Arc;
     use std::sync::atomic::{AtomicUsize, Ordering};
+
+    #[test]
+    fn plan_refuses_unknown_kinds_instead_of_scheduling_chunk_deletion() {
+        let t = tempfile::tempdir().unwrap();
+        let model = make_synthetic_model(t.path(), "m", 8);
+        let c = seed_doc_chunks(&t.path().join("k.db"), &[]);
+        let (id, manifest) = identity(&model).unwrap();
+        c.execute(
+            "INSERT INTO embedding_models VALUES(?1,?2,'h',8)",
+            params![id, manifest],
+        )
+        .unwrap();
+        c.execute(
+            "INSERT INTO embeddings VALUES(?1,'future',42,'sig',X'00')",
+            [&id],
+        )
+        .unwrap();
+        let err = plan_model(&c, &model, "h", false, &HashSet::new(), None)
+            .err()
+            .expect("unknown kinds must not alias chunk 42");
+        assert!(err.to_string().contains("embedding kind"), "{err}");
+    }
 
     fn pause_before_the_first_batch(c: &mut Connection, model: &Path) -> Result<Value> {
         let calls = Arc::new(AtomicUsize::new(0));
