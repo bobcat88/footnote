@@ -875,19 +875,7 @@ fn tool_envelope(text: String, is_error: bool) -> Value {
 const MAX_HAS_FILES_CACHE: usize = 64;
 
 #[cfg(feature = "memory")]
-#[derive(Clone, Debug, PartialEq, Eq)]
-struct FileStamp {
-    exists: bool,
-    is_file: bool,
-    len: u64,
-    modified: Option<std::time::SystemTime>,
-    #[cfg(unix)]
-    ino: u64,
-    #[cfg(unix)]
-    ctime_ns: i128,
-    #[cfg(windows)]
-    creation_time: u64,
-}
+use footnote_core::config::FileStamp;
 
 #[cfg(feature = "memory")]
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -908,50 +896,13 @@ fn db_change_counter(db: &Path) -> Option<u32> {
 }
 
 #[cfg(feature = "memory")]
-fn stat_stamp(path: &Path) -> Option<FileStamp> {
-    match std::fs::symlink_metadata(path) {
-        Ok(meta) => {
-            #[cfg(unix)]
-            use std::os::unix::fs::MetadataExt;
-            #[cfg(windows)]
-            use std::os::windows::fs::MetadataExt;
-            Some(FileStamp {
-                exists: true,
-                is_file: meta.is_file(),
-                len: meta.len(),
-                modified: meta.modified().ok(),
-                #[cfg(unix)]
-                ino: meta.ino(),
-                #[cfg(unix)]
-                ctime_ns: i128::from(meta.ctime()) * 1_000_000_000 + i128::from(meta.ctime_nsec()),
-                #[cfg(windows)]
-                creation_time: meta.creation_time(),
-            })
-        }
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Some(FileStamp {
-            exists: false,
-            is_file: false,
-            len: 0,
-            modified: None,
-            #[cfg(unix)]
-            ino: 0,
-            #[cfg(unix)]
-            ctime_ns: 0,
-            #[cfg(windows)]
-            creation_time: 0,
-        }),
-        Err(_) => None,
-    }
-}
-
-#[cfg(feature = "memory")]
 fn db_stamp(db: &Path) -> Option<DbStamp> {
     let wal_path = PathBuf::from(format!("{}-wal", db.display()));
-    let db_meta = stat_stamp(db)?;
+    let db_meta = FileStamp::stat(db)?;
     let change_counter = db_meta.is_file.then(|| db_change_counter(db)).flatten();
     Some(DbStamp {
         db: db_meta,
-        wal: stat_stamp(&wal_path)?,
+        wal: FileStamp::stat(&wal_path)?,
         change_counter,
     })
 }

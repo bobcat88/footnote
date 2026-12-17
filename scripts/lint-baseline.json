@@ -7,7 +7,6 @@
     "apps/launcher/src/Screens.jsx": 1
   },
   "let-underscore-write": {
-    "crates/core/src/metrics.rs": 2,
     "crates/library/src/office.rs": 5,
     "crates/search/src/lexical/fs.rs": 1,
     "crates/search/src/lexical/mod.rs": 2,
@@ -56,10 +55,7 @@
     "apps/launcher/src/styles.css": 30
   },
   "undocumented-unsafe": {
-    "crates/core/src/audit.rs": 1,
-    "crates/core/src/lib.rs": 2,
     "crates/search/src/semantic/quant.rs": 12,
-    "crates/sqlcipher-rust/src/lib.rs": 97,
     "src/docs_auto.rs": 2,
     "src/gpu.rs": 4
   }

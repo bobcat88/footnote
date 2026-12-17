@@ -381,12 +381,15 @@ fn normalize_maps_windows_cwd_and_keeps_transcript_path_for_agent_detection() {
 
 #[test]
 fn metrics_are_runtime_opt_in_and_report_errors() {
+    use footnote_core::metrics::TimingMode;
     let t = tempfile::tempdir().unwrap();
-    footnote_core::metrics::timed_in(t.path(), false, "hook.test", true, || Ok(())).unwrap();
+    footnote_core::metrics::timed_in(t.path(), TimingMode::Disabled, "hook.test", || Ok(()))
+        .unwrap();
     assert!(!t.path().join("metrics.jsonl").exists());
-    let _: Result<()> = footnote_core::metrics::timed_in(t.path(), true, "hook.test", true, || {
-        anyhow::bail!("test")
-    });
+    let _: Result<()> =
+        footnote_core::metrics::timed_in(t.path(), TimingMode::WithStart, "hook.test", || {
+            anyhow::bail!("test")
+        });
     let rows: Vec<Value> = fs::read_to_string(t.path().join("metrics.jsonl"))
         .unwrap()
         .lines()

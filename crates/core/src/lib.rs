@@ -372,14 +372,20 @@ pub fn helper_env(cmd: &mut std::process::Command) {
 /// repository mounted into a container keeps the host's index, whose inode, device and ctime never match. A full
 /// check made `status` re-hash every file, and with a Windows checkout's CRLF it listed every file as changed.
 pub fn git_command(cwd: &Path) -> std::io::Result<std::process::Command> {
+    git_command_with(cwd, |k| std::env::var_os(k))
+}
+
+fn git_command_with(
+    cwd: &Path,
+    env: impl Fn(&str) -> Option<std::ffi::OsString>,
+) -> std::io::Result<std::process::Command> {
     #[cfg(windows)]
     let mut cmd = {
         let here = std::env::current_dir()?.canonicalize()?;
         let checkout = cwd.canonicalize()?;
-        let home =
-            std::env::var_os(if cfg!(windows) { "USERPROFILE" } else { "HOME" }).map(PathBuf::from);
+        let home = env("USERPROFILE").map(PathBuf::from);
         let shallow_roots: Vec<&Path> = home.iter().map(PathBuf::as_path).collect();
-        let git = std::env::var_os("PATH")
+        let git = env("PATH")
             .and_then(|path| {
                 resolve_on_path_with_shallow(
                     "git",
@@ -395,7 +401,10 @@ pub fn git_command(cwd: &Path) -> std::io::Result<std::process::Command> {
         std::process::Command::new(git)
     };
     #[cfg(not(windows))]
-    let mut cmd = std::process::Command::new("git");
+    let mut cmd = {
+        let _ = env;
+        std::process::Command::new("git")
+    };
     cmd.args([
         "--no-optional-locks",
         "-c",
@@ -408,6 +417,28 @@ pub fn git_command(cwd: &Path) -> std::io::Result<std::process::Command> {
     .current_dir(cwd)
     .stdin(std::process::Stdio::null());
     Ok(cmd)
+}
+
+#[must_use]
+pub(crate) fn with_suffix(path: &Path, suffix: &str) -> PathBuf {
+    let mut name = path.as_os_str().to_owned();
+    name.push(suffix);
+    PathBuf::from(name)
+}
+
+/// Borrow the UTF-16 code units of a non-null, NUL-terminated Win32 `PWSTR`.
+///
+/// # Safety
+/// `ptr` must be non-null and point to a NUL-terminated UTF-16 buffer that remains valid for `'a`.
+#[cfg(windows)]
+pub(crate) unsafe fn pwstr_as_u16_slice<'a>(ptr: *const u16) -> &'a [u16] {
+    let mut len = 0usize;
+    // SAFETY: caller guarantees `ptr` is non-null and NUL-terminated.
+    while unsafe { *ptr.add(len) } != 0 {
+        len += 1;
+    }
+    // SAFETY: `ptr` points to `len` initialized `u16` code units within the same allocation.
+    unsafe { std::slice::from_raw_parts(ptr, len) }
 }
 
 #[must_use]
@@ -903,8 +934,6 @@ mod kill_tests {
 #[cfg(test)]
 mod helper_env_tests {
     #[cfg(windows)]
-    static PATH_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
-    #[cfg(windows)]
     #[test]
     fn windows_tools_are_resolved_under_system32() {
         use std::path::PathBuf;
@@ -929,7 +958,6 @@ mod helper_env_tests {
     #[cfg(windows)]
     #[test]
     fn git_command_uses_an_absolute_executable() {
-        let _guard = PATH_LOCK.lock().unwrap();
         let checkout = tempfile::tempdir().unwrap();
         let cmd = crate::git_command(checkout.path()).unwrap();
         assert!(std::path::Path::new(cmd.get_program()).is_absolute());
@@ -938,7 +966,6 @@ mod helper_env_tests {
     #[cfg(windows)]
     #[test]
     fn git_command_skips_checkout_bin_on_path() {
-        let _guard = PATH_LOCK.lock().unwrap();
         let temp = tempfile::tempdir().unwrap();
         let checkout = temp.path().join("checkout");
         let checkout_bin = checkout.join("bin");
@@ -950,15 +977,11 @@ mod helper_env_tests {
             std::iter::once(checkout_bin.clone()).chain(std::env::split_paths(&old_path)),
         )
         .unwrap();
-        unsafe {
-            std::env::set_var("PATH", &new_path);
-        }
-        let cmd = crate::git_command(&checkout);
-        unsafe {
-            std::env::set_var("PATH", &old_path);
-        }
-
-        let cmd = cmd.unwrap();
+        let cmd = crate::git_command_with(&checkout, |k| match k {
+            "PATH" => Some(new_path.clone()),
+            _ => std::env::var_os(k),
+        })
+        .unwrap();
         let resolved = std::path::PathBuf::from(cmd.get_program())
             .canonicalize()
             .unwrap();

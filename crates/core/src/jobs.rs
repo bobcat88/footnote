@@ -22,6 +22,7 @@ static NEXT_JOB: AtomicU64 = AtomicU64::new(0);
 
 use crate::now_ms;
 
+#[must_use]
 pub struct Job {
     path: PathBuf,
     id: String,
@@ -88,6 +89,7 @@ impl Job {
         }
     }
 
+    #[must_use]
     pub fn id(&self) -> &str {
         &self.id
     }
@@ -163,10 +165,12 @@ fn valid_id(id: &str) -> bool {
 }
 
 /// Marker file written when a user cancels a running job (`footnote jobs cancel <id>`).
+#[must_use]
 pub fn cancel_path(state: &Path, id: &str) -> Option<PathBuf> {
     valid_id(id).then(|| state.join("jobs").join(format!("{id}.cancel")))
 }
 
+#[must_use]
 pub fn is_cancelled(state: &Path, id: &str) -> bool {
     cancel_path(state, id).is_some_and(|p| p.is_file())
 }
@@ -327,22 +331,26 @@ fn alive_identity(pid: u32, recorded_start: Option<u64>) -> bool {
 }
 
 /// Start identity for the current process, when the platform exposes one.
+#[must_use]
 pub fn current_process_start() -> Option<u64> {
     process_start(std::process::id())
 }
 
 /// Start identity for a live process (Windows creation time and Linux `/proc` start time).
 /// Returns `None` on platforms without a supported identity source.
+#[must_use]
 pub fn process_start_identity(pid: u32) -> Option<u64> {
     process_start(pid)
 }
 
 /// Whether `pid` still names a live process with the persisted start identity.
+#[must_use]
 pub fn process_identity_matches(pid: u32, start: u64) -> bool {
     alive_identity(pid, Some(start))
 }
 
 /// Whether `pid` currently names a live process, including for legacy records without an identity.
+#[must_use]
 pub fn process_is_alive(pid: u32) -> bool {
     alive_identity(pid, None)
 }

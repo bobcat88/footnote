@@ -71,6 +71,7 @@ impl Ladders {
         clippy::expect_used,
         reason = "built-in ladders.json is embedded at compile time and tested"
     )]
+    #[must_use]
     pub fn builtin() -> Self {
         Self::from_json(include_str!("ladders.json")).expect("built-in ladders.json is valid")
     }
@@ -90,6 +91,7 @@ impl Ladders {
     }
 
     /// The built-in ladders, parsed once.
+    #[must_use]
     pub fn shared() -> &'static Self {
         static BUILTIN: OnceLock<Ladders> = OnceLock::new();
         BUILTIN.get_or_init(Self::builtin)
@@ -101,11 +103,13 @@ impl Ladders {
     }
 
     /// The ladder of a provider, by exact name.
+    #[must_use]
     pub fn get(&self, provider: &str) -> Option<&Ladder> {
         self.0.get(provider)
     }
 
     /// Provider whose `clients` fragments appear (case-insensitively) in an MCP client name.
+    #[must_use]
     pub fn provider_for_client(&self, client: &str) -> Option<&str> {
         let client = client.to_lowercase();
         self.0
@@ -116,6 +120,7 @@ impl Ladders {
 
     /// Provider of a host: client name, then `env_provider` (what the process environment says), then the manual
     /// setting (`auto` or empty means none). A manual provider need not be in the table: its ladder is the user's.
+    #[must_use]
     pub fn detect(
         &self,
         client: Option<&str>,
@@ -149,6 +154,7 @@ pub enum Source {
 
 /// A detected provider and how it was found.
 #[derive(Clone, Debug, PartialEq, Eq)]
+#[must_use]
 pub struct Detected {
     pub provider: String,
     pub source: Source,
@@ -156,12 +162,14 @@ pub struct Detected {
 
 impl Ladder {
     /// Model ids, cheapest first.
+    #[must_use]
     pub fn rungs(&self) -> Vec<String> {
         self.models.iter().map(|m| m.id.clone()).collect()
     }
 }
 
 #[derive(Debug, PartialEq, Eq)]
+#[must_use]
 pub struct Classification {
     pub tier: Tier,
     /// A guardrail floor applied: security, review or destructive work is raised to `Reasoning` here, and [`pick`] also
@@ -217,6 +225,7 @@ pub struct PickRequest<'a> {
 
 /// The picker's answer. `model` is `None` when the host must keep its own choice.
 #[derive(Clone, Debug, PartialEq, Eq)]
+#[must_use]
 pub struct Pick {
     pub provider: String,
     pub model: Option<String>,
@@ -232,7 +241,6 @@ pub struct Pick {
 /// Security, destructive and review work never take rung 0, so their bar is at least rung 1 (with a one-rung ladder
 /// that rung is all there is, and the reason says so). A pinned model wins over the ladder. An advisory host is never
 /// steered, not even by a pin: `model` is `None`. An empty ladder gives `None` as well.
-#[must_use]
 pub fn pick(req: &PickRequest) -> Pick {
     let route = req.route;
     let done = |model: Option<String>, reason: String| Pick {
