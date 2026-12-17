@@ -195,6 +195,7 @@ pub(crate) fn add_keyword_with_pin(state: &Path, a: &Add, pin_host: bool) -> Res
     let site = safe("site", &site)?;
     let version = safe("version", a.version.unwrap_or("latest"))?;
     let db = cache_db_path(state, &site, &version);
+    let _entry_lock = super::store::lock_entry(&db)?;
     if db.is_file() && !a.force {
         find::register(state, &db)?;
         return Ok(json!({"site": site, "version": version, "db": db, "reused": true}));
@@ -243,10 +244,14 @@ struct HostConcurrency {
 impl HostConcurrency {
     fn load(state: &Path, url: &str) -> Self {
         let file = state.join("crawl-hosts.json");
-        let levels = std::fs::read_to_string(&file)
-            .ok()
-            .and_then(|s| serde_json::from_str(&s).ok())
-            .unwrap_or_default();
+        let levels = if footnote_core::no_links(&file).is_ok() {
+            std::fs::read_to_string(&file)
+                .ok()
+                .and_then(|s| serde_json::from_str(&s).ok())
+                .unwrap_or_default()
+        } else {
+            serde_json::Map::new()
+        };
         let host = url::Url::parse(url)
             .ok()
             .and_then(|parsed| parsed.host_str().map(str::to_string))
@@ -266,7 +271,10 @@ impl HostConcurrency {
     fn remember(mut self, level: Option<u64>) {
         if let (false, Some(n)) = (self.host.is_empty(), level) {
             self.levels.insert(self.host, json!(n));
-            let _ = std::fs::write(&self.file, Value::Object(self.levels).to_string());
+            let _ = crate::atomic::write_bytes_atomic(
+                &self.file,
+                Value::Object(self.levels).to_string().as_bytes(),
+            );
         }
     }
 }
@@ -367,8 +375,9 @@ struct Staging {
 
 impl Staging {
     fn prepare(db: &Path) -> Result<Self> {
+        footnote_core::no_links(db)?;
         if let Some(parent) = db.parent() {
-            std::fs::create_dir_all(parent)?;
+            footnote_core::state::ensure_private_dir(parent)?;
         }
         let s = Self {
             part: db.with_extension("db.part"),
@@ -376,6 +385,9 @@ impl Staging {
             pages_part: db.with_extension("pages.part"),
             pages_old: db.with_extension("pages.old"),
         };
+        for p in [&s.part, &s.pages, &s.pages_part, &s.pages_old] {
+            footnote_core::no_links(p)?;
+        }
         // Before anything is cleared: a run killed mid-swap left the only copy of the old pages at `pages.old` (#622).
         recover_interrupted_swap(&s.part, &s.pages, &s.pages_old);
         remove_sqlite_files(&s.part);
@@ -461,6 +473,7 @@ pub fn reindex(state: &Path, site: &str, version: Option<&str>) -> Result<Value>
     let mut errors = Vec::new();
     for (version, db) in dbs {
         let built = (|| {
+            let _entry_lock = super::store::lock_entry(&db)?;
             ensure!(
                 !crawling(state, &site_safe),
                 "{site_safe} is being crawled; build its search index when the crawl ends"
@@ -553,5 +566,42 @@ mod tests {
         assert_eq!(mode.to_lowercase(), "delete");
         assert!(!PathBuf::from(format!("{}-wal", db.display())).exists());
         assert!(!PathBuf::from(format!("{}-shm", db.display())).exists());
+    }
+
+    #[test]
+    fn concurrent_add_with_force_on_same_site_version_is_serialized() {
+        let t = tempfile::tempdir().unwrap();
+        let state = t.path().join("state");
+        let src = t.path().join("pages");
+        std::fs::create_dir_all(&src).unwrap();
+        std::fs::write(src.join("a.md"), "# Page\nHello world documentation.\n").unwrap();
+
+        let barrier = std::sync::Arc::new(std::sync::Barrier::new(2));
+        let run_one = || {
+            let st = state.clone();
+            let fr = src.clone();
+            let b = barrier.clone();
+            std::thread::spawn(move || {
+                b.wait();
+                add_keyword_with_pin(
+                    &st,
+                    &Add {
+                        url: None,
+                        from: Some(&fr),
+                        site: Some("demo"),
+                        version: Some("1.0"),
+                        max_pages: 10,
+                        models: &[],
+                        no_embed: true,
+                        force: true,
+                    },
+                    false,
+                )
+            })
+        };
+        let h1 = run_one();
+        let h2 = run_one();
+        h1.join().unwrap().unwrap();
+        h2.join().unwrap().unwrap();
     }
 }

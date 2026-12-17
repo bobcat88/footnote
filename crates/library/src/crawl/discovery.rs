@@ -330,7 +330,7 @@ pub(super) fn discover_seeds(
                 }),
             ));
         }
-        Some((links(&clean_txt, &llms), None))
+        Some((links(&clean_txt, &page.last), None))
     };
     let load_sitemap = |workers| sitemap(agent, start, allow_loopback, pinned_ref, workers, delay);
     let load_inventory = || {

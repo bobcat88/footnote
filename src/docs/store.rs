@@ -138,7 +138,24 @@ pub(crate) fn remove_db_files(db: &Path) {
     remove_sqlite_files(db);
     let _ = crate::lexical::remove_orphan(db);
     let _ = std::fs::remove_file(licence_sidecar(db));
+    let _ = std::fs::remove_file(db.with_extension("install.lock"));
     let _ = std::fs::remove_dir_all(db.with_extension("pages"));
+}
+
+/// Exclusive per-`(site, version)` lock guarding `add`, `refresh`, `remove`, `reindex`, and `miss::rescue`.
+pub(crate) fn lock_entry(db: &Path) -> Result<std::fs::File> {
+    let lock_path = db.with_extension("lock");
+    footnote_core::no_links(&lock_path)?;
+    if let Some(parent) = lock_path.parent() {
+        footnote_core::state::ensure_private_dir(parent)?;
+    }
+    let lock = std::fs::OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .write(true)
+        .open(&lock_path)?;
+    lock.lock()?;
+    Ok(lock)
 }
 
 /// Delete every version older than the newest of its site, and drop it from the corpora list.
@@ -148,7 +165,11 @@ pub fn prune(state: &Path) -> Result<Value> {
     let mut dropped = Vec::new();
     for (i, (site, version, db)) in all.iter().enumerate() {
         if all.get(i + 1).is_some_and(|n| &n.0 == site) {
-            remove_db_files(db);
+            {
+                let _lock = lock_entry(db)?;
+                remove_db_files(db);
+            }
+            let _ = std::fs::remove_file(db.with_extension("lock"));
             dropped.push(db.clone());
             removed.push(json!({"site": site, "version": version}));
         }
@@ -182,9 +203,32 @@ pub fn remove(state: &Path, site: &str, version: Option<&str>) -> Result<Value> 
     }
     let _ = with_queue(state, |q| q.retain(|e| !dropped.contains(&e.1)));
     for db in &dropped {
-        remove_db_files(db);
+        {
+            let _lock = lock_entry(db)?;
+            remove_db_files(db);
+        }
+        let _ = std::fs::remove_file(db.with_extension("lock"));
     }
     let _ = std::fs::remove_dir(root(state).join(&site_safe));
     find::unregister(state, &dropped)?;
     Ok(json!({"removed": removed, "count": removed.len()}))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn remove_db_files_cleans_install_lock() {
+        let t = tempfile::tempdir().unwrap();
+        let db = t.path().join("1.0.db");
+        std::fs::write(&db, b"db").unwrap();
+        let lock = db.with_extension("install.lock");
+        std::fs::write(&lock, b"").unwrap();
+        remove_db_files(&db);
+        assert!(
+            !lock.exists(),
+            ".install.lock must be removed by remove_db_files"
+        );
+    }
 }

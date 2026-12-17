@@ -28,21 +28,48 @@ pub fn weak(query: &str, hits: &[Value]) -> bool {
 /// not a crawled docs entry, when nothing was found, and on any error (a failed live fetch must never fail the search).
 pub fn rescue(db: &Path, query: &str, room: usize) -> Vec<String> {
     let dir = db.with_extension("pages");
-    let Ok(bytes) = std::fs::read(dir.join("refresh.json")) else {
+    let sidecar_path = dir.join("refresh.json");
+    if footnote_core::no_links(&dir).is_err() || footnote_core::no_links(&sidecar_path).is_err() {
+        return Vec::new();
+    }
+    let Ok(bytes) = std::fs::read(&sidecar_path) else {
+        return Vec::new();
+    };
+    let Ok(side) = serde_json::from_slice::<Sidecar>(&bytes) else {
+        return Vec::new();
+    };
+    let found = Client::default().fetch_on_miss(&side.scope, query, &side.known(), room);
+    if found.is_empty() {
+        return Vec::new();
+    }
+    let Ok(_entry_lock) = crate::docs::lock_entry(db) else {
+        return Vec::new();
+    };
+    if footnote_core::no_links(&dir).is_err() || footnote_core::no_links(&sidecar_path).is_err() {
+        return Vec::new();
+    }
+    let Ok(bytes) = std::fs::read(&sidecar_path) else {
         return Vec::new();
     };
     let Ok(mut side) = serde_json::from_slice::<Sidecar>(&bytes) else {
         return Vec::new();
     };
-    let found = Client::default().fetch_on_miss(&side.scope, query, &side.known(), room);
+    let known = side.known();
+    let found: Vec<_> = found
+        .into_iter()
+        .filter(|f| {
+            footnote_library::crawl::key_of(f.url.as_str()).is_none_or(|k| !known.contains(&k))
+        })
+        .collect();
+    if found.is_empty() {
+        return Vec::new();
+    }
     let urls: Vec<String> = found.iter().map(|f| f.url.to_string()).collect();
     let stored = side.add(&dir, found).is_ok()
         && refresh::reindex(db, &dir).is_ok()
-        && std::fs::write(
-            dir.join("refresh.json"),
-            serde_json::to_vec_pretty(&side).unwrap_or_default(),
-        )
-        .is_ok();
+        && serde_json::to_vec_pretty(&side)
+            .ok()
+            .is_some_and(|b| crate::atomic::write_bytes_atomic(&sidecar_path, &b).is_ok());
     if stored { urls } else { Vec::new() }
 }
 
@@ -91,5 +118,22 @@ mod tests {
         )
         .unwrap();
         assert!(names(&db, "tantivy reader reload policy"));
+    }
+
+    #[test]
+    fn empty_rescue_is_noop_without_rewriting_refresh_json_or_reindexing() {
+        let t = tempfile::tempdir().unwrap();
+        let db = t.path().join("demo.db");
+        let c = crate::app::open(&db, true).unwrap();
+        drop(c);
+        let pages = db.with_extension("pages");
+        std::fs::create_dir(&pages).unwrap();
+        let raw_sidecar = br#"{  "scope": "http://127.0.0.1:1/", "max_pages": 10, "pages": {} }"#;
+        let sidecar_path = pages.join("refresh.json");
+        std::fs::write(&sidecar_path, raw_sidecar).unwrap();
+
+        let urls = rescue(&db, "anything", 3);
+        assert!(urls.is_empty());
+        assert_eq!(std::fs::read(&sidecar_path).unwrap(), raw_sidecar);
     }
 }

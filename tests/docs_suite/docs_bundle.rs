@@ -247,9 +247,11 @@ fn sign(key: &Path, msg: &[u8]) -> Vec<u8> {
         .step_by(2)
         .map(|i| u8::from_str_radix(&raw[i..i + 2], 16).unwrap())
         .collect();
+    let mut payload = b"footnote-bundle-v1\0".to_vec();
+    payload.extend_from_slice(msg);
     ring::signature::Ed25519KeyPair::from_pkcs8(&der)
         .unwrap()
-        .sign(msg)
+        .sign(&payload)
         .as_ref()
         .to_vec()
 }

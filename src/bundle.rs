@@ -16,6 +16,7 @@ use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 
 const MAGIC: &[u8] = b"FNBUNDLE1\n";
+const SIG_DOMAIN: &[u8] = b"footnote-bundle-v1\0";
 const MAX_MANIFEST: usize = 64 * 1024;
 /// Largest bundle a URL install will download (shortcut: one fixed cap; raise it when a real bundle needs it).
 const MAX_DOWNLOAD: u64 = 1 << 30;
@@ -66,6 +67,13 @@ fn key_id(public: &[u8]) -> String {
     hex_lower(&footnote_core::Sha256::digest(public)[..8])
 }
 
+fn signing_payload(mj: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(SIG_DOMAIN.len() + mj.len());
+    out.extend_from_slice(SIG_DOMAIN);
+    out.extend_from_slice(mj);
+    out
+}
+
 /// Check the manifest signature against the pinned and user-trusted keys: the manifest's `key_id` picks the key, a revoked id is refused.
 fn verify(
     mj: &[u8],
@@ -94,7 +102,7 @@ fn verify(
             )
         })?;
     UnparsedPublicKey::new(&ED25519, key)
-        .verify(mj, sig)
+        .verify(&signing_payload(mj), sig)
         .map_err(|_| {
             anyhow::anyhow!("signature does not verify against a trusted key: bundle rejected")
         })
@@ -142,7 +150,10 @@ pub fn licence(
         redistributable,
         url: url.trim().into(),
     };
-    std::fs::write(docs::licence_sidecar(&db), serde_json::to_vec_pretty(&rec)?)?;
+    crate::atomic::write_bytes_atomic(
+        &docs::licence_sidecar(&db),
+        &serde_json::to_vec_pretty(&rec)?,
+    )?;
     Ok(json!({"library": library, "licence": rec.name, "redistributable": redistributable}))
 }
 
@@ -216,7 +227,7 @@ pub fn bundle(
         f.write_all(MAGIC)?;
         f.write_all(&(mj.len() as u32).to_be_bytes())?;
         f.write_all(&mj)?;
-        f.write_all(pair.sign(&mj).as_ref())?;
+        f.write_all(pair.sign(&signing_payload(&mj)).as_ref())?;
         std::io::copy(&mut std::fs::File::open(&snap)?, &mut f)?;
         Ok(())
     };
@@ -234,13 +245,17 @@ pub fn install(state: &Path, source: &str, trust: &[String]) -> Result<Value> {
         ensure!(!source.contains("://"), "only https URLs or local files");
         return install_file(state, Path::new(source), trust);
     }
+    footnote_core::no_links(state)?;
     crate::state::ensure_private_dir(state)?;
     let root = state.join("docs");
-    std::fs::create_dir_all(&root)?;
-    let tmp = root.join(format!(".bundle-{}.part", std::process::id()));
-    let r = fetch(source, &tmp).and_then(|_| install_file(state, &tmp, trust));
-    let _ = std::fs::remove_file(&tmp);
-    r
+    footnote_core::no_links(&root)?;
+    crate::state::ensure_private_dir(&root)?;
+    let tmp = tempfile::Builder::new()
+        .prefix(".bundle-")
+        .suffix(".part")
+        .tempfile_in(&root)?
+        .into_temp_path();
+    fetch(source, &tmp).and_then(|_| install_file(state, &tmp, trust))
 }
 
 /// Bounded global timeout for downloading a bundle (shortcut: fixed 5-minute ceiling for up to 1 GiB bundles).
@@ -293,6 +308,7 @@ fn fetch(url: &str, to: &Path) -> Result<()> {
 
 fn remove_db_files(db: &Path) {
     let _ = std::fs::remove_file(db);
+    let _ = std::fs::remove_file(db.with_extension("install.lock"));
     for suffix in ["-wal", "-shm"] {
         let mut s = db.as_os_str().to_os_string();
         s.push(suffix);
@@ -450,7 +466,7 @@ mod tests {
     }
     fn signed(p: &Ed25519KeyPair, id: &str) -> (Vec<u8>, Vec<u8>) {
         let m = serde_json::to_vec(&json!({"key_id": id})).unwrap();
-        let s = p.sign(&m).as_ref().to_vec();
+        let s = p.sign(&signing_payload(&m)).as_ref().to_vec();
         (m, s)
     }
 
@@ -679,7 +695,7 @@ mod tests {
             key_id: hex_lower(&Sha256::digest(kp.public_key().as_ref())[..8]),
         };
         let mj = serde_json::to_vec(&manifest).unwrap();
-        let sig = kp.sign(&mj);
+        let sig = kp.sign(&signing_payload(&mj));
 
         let bundle_path = t.path().join("demo.fnbundle");
         {
@@ -744,5 +760,17 @@ mod tests {
             .query_row("SELECT count(*) FROM embeddings", [], |r| r.get(0))
             .unwrap();
         assert_eq!(emb_count, 0);
+    }
+
+    #[test]
+    fn verify_rejects_undomain_separated_signature() {
+        let (a, ah) = pair();
+        let ida = key_id(a.public_key().as_ref());
+        let mj = serde_json::to_vec(&json!({"key_id": ida})).unwrap();
+        let raw_sig = a.sign(&mj).as_ref().to_vec();
+        let err = verify(&mj, &raw_sig, &[ah.as_str()], &[], &[])
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("does not verify"), "{err}");
     }
 }
