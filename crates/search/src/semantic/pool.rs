@@ -29,16 +29,55 @@ pub(super) fn check_identity(expected: &str, encoded: &Encoded) -> Result<()> {
 pub(super) type Shared = std::sync::Arc<Mutex<crate::encoder::Encoder>>;
 pub(super) static ENCODERS: OnceLock<Mutex<HashMap<PathBuf, (String, Shared)>>> = OnceLock::new();
 
-/// Return freed heap arenas to the OS on glibc Linux after dropping ONNX sessions and matrices (#397).
+/// Return freed heap arenas to the OS on glibc Linux and compact the process heap on Windows
+/// after dropping ONNX sessions and matrices (#397, #687).
 pub(crate) fn trim_allocator_heap() {
     #[cfg(all(target_os = "linux", target_env = "gnu"))]
     {
+        // SAFETY: `malloc_trim` is a standard glibc symbol with C ABI.
         unsafe extern "C" {
             fn malloc_trim(pad: usize) -> std::ffi::c_int;
         }
         // SAFETY: `malloc_trim(0)` is a thread-safe glibc call taking a scalar pad size and no pointers.
         let _ = unsafe { malloc_trim(0) };
     }
+    #[cfg(windows)]
+    {
+        // SAFETY: `GetProcessHeap` and `HeapCompact` are standard kernel32.dll symbols with stdcall ABI.
+        unsafe extern "system" {
+            fn GetProcessHeap() -> *mut std::ffi::c_void;
+            fn HeapCompact(h_heap: *mut std::ffi::c_void, dw_flags: u32) -> usize;
+        }
+        // SAFETY: `GetProcessHeap()` takes no arguments and returns the current process's default heap handle (or null on failure).
+        let heap = unsafe { GetProcessHeap() };
+        if !heap.is_null() {
+            // SAFETY: `heap` is the non-null default process heap handle returned by `GetProcessHeap()`, and `0` is the valid default flags value for `HeapCompact`.
+            let _ = unsafe { HeapCompact(heap, 0) };
+        }
+    }
+}
+
+/// Drop `bulk` ONNX sessions that have been idle for at least `max_idle` without blocking active encoders (#687).
+pub fn unload_idle_bulk(max_idle: std::time::Duration) -> usize {
+    let Some(pool) = ENCODERS.get() else {
+        return 0;
+    };
+    let encoders: Vec<Shared> = match pool.lock() {
+        Ok(guard) => guard.values().map(|(_, enc)| Arc::clone(enc)).collect(),
+        Err(_) => return 0,
+    };
+    let mut dropped = 0;
+    for enc in encoders {
+        if let Ok(mut guard) = enc.try_lock()
+            && guard.drop_idle_bulk(max_idle)
+        {
+            dropped += 1;
+        }
+    }
+    if dropped > 0 {
+        trim_allocator_heap();
+    }
+    dropped
 }
 
 /// Which ONNX sessions `(query, bulk)` are currently allocated for `model` in the resident pool, or `None` if `model` is not loaded.

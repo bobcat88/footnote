@@ -679,6 +679,12 @@ pub fn add_chunk(
 type FreshnessMemo = HashMap<String, (u64, u128, String, &'static str)>;
 static FRESHNESS_MEMO: std::sync::Mutex<Option<FreshnessMemo>> = std::sync::Mutex::new(None);
 const FRESHNESS_MEMO_MAX: usize = 4096;
+
+pub(crate) fn clear_freshness_memo() {
+    if let Ok(mut memo) = FRESHNESS_MEMO.lock() {
+        *memo = None;
+    }
+}
 const SETTLE: Duration = Duration::from_secs(3);
 /// Files actually read and hashed by `freshness` (the work the memo saves).
 #[cfg(test)]

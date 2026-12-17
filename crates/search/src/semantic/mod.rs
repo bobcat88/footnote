@@ -5,7 +5,7 @@
 //! shortlist), then fused with the BM25 scores: `0.55 * dense + 0.45 * lexical`, each z-scored over its own top-100. Query encoding goes
 //! through a resident helper process (one per model), so the model is loaded once and a query costs milliseconds.
 use self::cache::{MATRICES, RABITQ_INDICES, VERIFIED};
-use self::pool::{ENCODERS, QUERY_VECTOR_GATES, QUERY_VECTORS};
+use self::pool::{ENCODER_LOADS, ENCODERS, QUERY_VECTOR_GATES, QUERY_VECTORS};
 use self::quant::quantize;
 use self::rebuild::NEEDS_REBUILD_CLEAN;
 use crate::manifest::ModelManifest;
@@ -22,7 +22,7 @@ mod rabitq;
 mod rebuild;
 mod search;
 pub(crate) use self::pool::trim_allocator_heap;
-pub use self::pool::{embed, loaded_sessions};
+pub use self::pool::{embed, loaded_sessions, unload_idle_bulk};
 pub use self::rebuild::{
     needs_rebuild, rebuild, rebuild_in_state, rebuild_stopping, rebuild_while,
     rebuild_while_in_state, rebuild_with,
@@ -106,6 +106,10 @@ pub fn unload() -> usize {
     if let Some(mut gates) = QUERY_VECTOR_GATES.get().and_then(|g| g.lock().ok()) {
         gates.clear();
     }
+    if let Some(mut gates) = ENCODER_LOADS.get().and_then(|g| g.lock().ok()) {
+        gates.clear();
+    }
+    crate::store::clear_freshness_memo();
     crate::lexical::unload();
     let unloaded = ENCODERS
         .get()

@@ -47,6 +47,49 @@ impl Drop for SessionGuard {
 }
 
 pub(crate) const DEFAULT_IDLE_SECONDS: u64 = 1800;
+const BULK_IDLE_DURATION: Duration = Duration::from_secs(30);
+
+fn trim_idle_caches(idle: Option<Duration>, started_at: u64, unloaded: &mut Option<u64>) {
+    footnote_search::semantic::unload_idle_bulk(BULK_IDLE_DURATION);
+    let in_flight = crate::mcp::IN_FLIGHT.load(Ordering::SeqCst);
+    let last = crate::mcp::LAST_REQUEST
+        .load(Ordering::SeqCst)
+        .max(started_at);
+    if unload_due(idle, footnote_core::now_secs(), last, in_flight, unloaded) {
+        footnote_search::semantic::unload();
+        #[cfg(feature = "code")]
+        crate::code_pool::global_pool().clear();
+    }
+}
+
+struct InProcessIdleGuard {
+    stop: Option<SyncSender<()>>,
+    handle: Option<std::thread::JoinHandle<()>>,
+}
+
+impl Drop for InProcessIdleGuard {
+    fn drop(&mut self) {
+        self.stop.take();
+        if let Some(handle) = self.handle.take() {
+            let _ = handle.join();
+        }
+    }
+}
+
+fn spawn_in_process_idle_watcher() -> InProcessIdleGuard {
+    let (stop_tx, stop_rx) = sync_channel::<()>(0);
+    let handle = std::thread::spawn(move || {
+        let mut unloaded = None;
+        let started_at = footnote_core::now_secs();
+        while let Err(RecvTimeoutError::Timeout) = stop_rx.recv_timeout(Duration::from_secs(5)) {
+            trim_idle_caches(None, started_at, &mut unloaded);
+        }
+    });
+    InProcessIdleGuard {
+        stop: Some(stop_tx),
+        handle: Some(handle),
+    }
+}
 
 /// A new request completion rearms the watcher, even if a whole idle interval passed between ticks.
 fn unload_due(
@@ -385,21 +428,7 @@ pub fn run(shared: Shared, idle: Option<Duration>) -> Result<()> {
                 break;
             }
             // An open session keeps the process alive, but unused models and graphs can leave RAM.
-            let in_flight = crate::mcp::IN_FLIGHT.load(Ordering::SeqCst);
-            let last = crate::mcp::LAST_REQUEST
-                .load(Ordering::SeqCst)
-                .max(started_at);
-            if unload_due(
-                idle,
-                footnote_core::now_secs(),
-                last,
-                in_flight,
-                &mut unloaded,
-            ) {
-                footnote_search::semantic::unload();
-                #[cfg(feature = "code")]
-                crate::code_pool::global_pool().clear();
-            }
+            trim_idle_caches(idle, started_at, &mut unloaded);
         }
         if let Err(e) = remove_startup_record(&state) {
             eprintln!("footnote daemon: could not clear discovery files: {e:#}");
@@ -770,6 +799,7 @@ pub fn proxy(shared: &Shared) -> Result<()> {
                 "footnote: no shared daemon for this corpus; serving in-process (`memory.resident` \
                  is off, or the daemon did not start; see `footnote options`)"
             );
+            let _idle_unload = spawn_in_process_idle_watcher();
             let stdin = std::io::stdin();
             let mut reader = BufReader::new(stdin.lock());
             let stdout = std::io::stdout();
@@ -832,6 +862,7 @@ fn proxy_over_stream(stream: Stream, shared: &Shared) -> Result<()> {
                 eprintln!(
                     "footnote: the shared daemon closed; serving in-process for the rest of this session"
                 );
+                let _idle_unload = spawn_in_process_idle_watcher();
                 let mut rest = BufReader::new(AgentInput {
                     pending: Some(std::io::Cursor::new(lost)),
                     events,

@@ -599,6 +599,9 @@ pub(super) fn verify_model_files(model: &Path, manifest_json: &str) -> Result<()
     } else if runtime != "onnx" {
         bail!("unsupported embedding runtime: {runtime}");
     }
+    parsed
+        .dimension_in_range()
+        .context("manifest lists no valid dimension")?;
     for name in crate::encoder::files(runtime) {
         let path = model.join(name);
         let expected = parsed
@@ -967,19 +970,10 @@ fn finish_without_encoding(
     helper: &str,
     db_path: &str,
     keep_going: &mut dyn FnMut(usize, usize) -> bool,
-    encode_fn: EncodeFn<'_>,
 ) -> Result<()> {
     let identity = plan.identity.as_str();
-    if plan.cache_hits == 0 {
-        // Verify the model files against the manifest even when nothing needs embedding; when chunks are pending,
-        // batch 0 verifies the model on the passage path without opening an unused query session (#669).
-        let probe = encode_fn(model, &["verify".to_string()], "query")?;
-        check_identity(identity, &probe)?;
-    } else {
-        // Every needed vector came from the global content-addressed cache: verify model artifact hashes
-        // against the manifest without allocating an encoder session or running inference (#77).
-        verify_model_files(model, &plan.manifest)?;
-    }
+    // Verify model manifest compatibility and artifact hashes without allocating an ONNX/GGUF session (#77, #687).
+    verify_model_files(model, &plan.manifest)?;
     let header_written = plan.header_clean();
     let fp = rebuild_fingerprint(c, identity)?;
     let state_clean = is_embedding_state_clean(c, identity, helper, &fp);
@@ -1208,7 +1202,7 @@ pub(super) fn rebuild_batches_with_encoder(
             };
         plan.take_unmatched(unmatched, active_cache, &helper);
         if plan.pending.is_empty() {
-            finish_without_encoding(c, model, &plan, &helper, &db_path, keep_going, encode_fn)?;
+            finish_without_encoding(c, model, &plan, &helper, &db_path, keep_going)?;
             report.add(&plan, 0, 0, plan.removals.len());
             continue;
         }
@@ -1331,11 +1325,12 @@ mod tests {
         assert_eq!(model_rows(&c), 0, "no model header for unverified files");
     }
 
-    /// #669:
+    /// #669 / #687:
     /// 1. A cold bulk `rebuild` with pending chunks skips the `"verify"` `"query"` probe and allocates only the
     ///    `bulk` ONNX session `(false, true)`, never the `query` session (avoiding hashing/loading `model.onnx` twice
     ///    and avoiding a CPU GGUF load on GPU runs).
-    /// 2. When 0 chunks are pending (`pending.is_empty()`), `rebuild` still verifies the model via the `"query"` probe.
+    /// 2. When 0 chunks are pending (`pending.is_empty()`), `rebuild` verifies the model manifest and artifact hashes
+    ///    without allocating any ONNX session (`None`), and still rejects tampered model files.
     #[test]
     fn bulk_rebuild_allocates_only_passage_session_and_zero_work_still_verifies() {
         let _g = crate::CACHES.lock().unwrap_or_else(|e| e.into_inner());
@@ -1373,13 +1368,22 @@ mod tests {
             "cold rebuild must only allocate bulk session, not query"
         );
 
-        // 2. Cold zero-work rebuild (0 pending chunks) still verifies the model via the lightweight query session.
+        // 2. Cold zero-work rebuild (0 pending chunks) verifies manifest & hashes without allocating any ONNX session (#687).
         let pool = ENCODERS.get().unwrap();
         pool.lock().unwrap().remove(&model);
         let r2 = rebuild(&mut c, std::slice::from_ref(&model)).unwrap();
         assert_eq!(r2["embedded"], 0);
         assert_eq!(r2["models"][0]["reused"], 1);
-        assert_eq!(loaded_sessions(&model), Some((true, false)));
+        assert_eq!(
+            loaded_sessions(&model),
+            None,
+            "cold zero-work rebuild must not allocate any ONNX session"
+        );
+        // Tampered model.onnx must still fail verification even on zero-work rebuild.
+        let saved = std::fs::read(model.join("model.onnx")).unwrap();
+        std::fs::write(model.join("model.onnx"), b"tampered").unwrap();
+        assert!(rebuild(&mut c, std::slice::from_ref(&model)).is_err());
+        std::fs::write(model.join("model.onnx"), saved).unwrap();
         pool.lock().unwrap().remove(&model);
     }
 
