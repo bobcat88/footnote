@@ -81,6 +81,13 @@ fn targeted_lookup_preserves_candidates_and_points_to_full_context() {
         current["symbols"][0]["callers"].as_array().unwrap().len(),
         3
     );
+    assert!(current["symbols"][0].get("more_callers").is_none());
+    assert!(current["symbols"][0].get("total_callers").is_none());
+    let capped = lookup(&["--limit", "2"]);
+    assert_eq!(capped["symbols"][0]["callers"].as_array().unwrap().len(), 2);
+    assert_eq!(capped["symbols"][0]["more_callers"], true);
+    assert_eq!(capped["symbols"][0]["total_callers"], 3);
+    assert_eq!(base["total_callers"], 3);
     assert!(targeted["expand"].as_str().unwrap().contains("inclusive"));
     fs::write(repo.join("base.py"), format!("# changed\n{definition}")).unwrap();
     let stale = lookup(&["--targeted"]);
@@ -2592,4 +2599,52 @@ fn code_index_reuses_shared_facts_cache_across_checkouts() {
         query_b["symbols"][0]["callers"].as_array().unwrap().len(),
         "L2 cache hit must yield identical callers: {query_a} vs {query_b}"
     );
+}
+
+#[test]
+fn default_lookup_reports_truncation_and_puts_cross_file_callers_first() {
+    let dir = tempfile::tempdir().unwrap();
+    let state = dir.path().join("state");
+    let repo = dir.path().join("repo");
+    fs::create_dir(&repo).unwrap();
+    fs::write(
+        repo.join("a_def.py"),
+        "def helper(x):\n    return x + 1\n\ndef local_a(x):\n    return helper(x)\n\ndef local_b(x):\n    return helper(x)\n",
+    )
+    .unwrap();
+    fs::write(
+        repo.join("z_ext.py"),
+        "from a_def import helper\n\ndef ext(x):\n    return helper(x)\n",
+    )
+    .unwrap();
+    let root = repo.to_str().unwrap();
+    footnote(&state, &["code-index", root]);
+
+    let full = footnote_frozen(&state, &["code", "helper", "--root", root, "--limit", "10"]);
+    let full_sym = &full["symbols"][0];
+    assert!(full_sym.get("more_callers").is_none(), "{full}");
+    assert!(full_sym.get("total_callers").is_none(), "{full}");
+    let full_paths: Vec<&str> = full_sym["callers"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|c| c["path"].as_str())
+        .collect();
+    assert_eq!(
+        full_paths,
+        vec!["z_ext.py", "a_def.py", "a_def.py"],
+        "{full}"
+    );
+
+    let capped = footnote_frozen(&state, &["code", "helper", "--root", root, "--limit", "2"]);
+    let cap_sym = &capped["symbols"][0];
+    assert_eq!(cap_sym["more_callers"], true, "{capped}");
+    assert_eq!(cap_sym["total_callers"], 3, "{capped}");
+    let cap_paths: Vec<&str> = cap_sym["callers"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|c| c["path"].as_str())
+        .collect();
+    assert_eq!(cap_paths, vec!["z_ext.py", "a_def.py"], "{capped}");
 }

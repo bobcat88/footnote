@@ -1162,10 +1162,10 @@ pub fn lookup_with_stats_in(
     // First pass: gather graph edges and populate guarded file cache for definition files.
     let mut entries = Vec::with_capacity(matched_rows.len());
     for def in matched_rows {
-        let (callers, callees) = crate::lookup_shape::symbol_edges(c, def.id, limit)?;
+        let edges = crate::lookup_shape::symbol_edges(c, &def, limit)?;
         def_paths.insert(def.path.clone());
         all_paths.insert(def.path.clone());
-        for caller in &callers {
+        for caller in &edges.callers {
             if let Some(cp) = caller["path"].as_str() {
                 all_paths.insert(cp.to_string());
             }
@@ -1173,7 +1173,7 @@ pub fn lookup_with_stats_in(
         if opts.body != BodyMode::None && !file_cache.contains_key(&def.path) {
             file_cache.insert(def.path.clone(), guard.read(&def.path));
         }
-        entries.push((def, callers, callees));
+        entries.push((def, edges));
     }
 
     let stale = stale_paths(c, &all_paths, &file_cache, &guard)?;
@@ -1184,11 +1184,11 @@ pub fn lookup_with_stats_in(
     };
     let mut remaining_caller_bytes = opts.max_caller_snippet_bytes;
 
-    for (def, callers, callees) in entries {
+    for (def, edges) in entries {
         let mut hit = if targeted {
-            crate::lookup_shape::targeted_hit(&def, &callers, &callees)
+            crate::lookup_shape::targeted_hit(&def, &edges)
         } else {
-            crate::lookup_shape::full_hit(c, &def, callers, callees, limit)?
+            crate::lookup_shape::full_hit(c, &def, edges, limit)?
         };
         if opts.body != BodyMode::None && def.line > 0 && def.end >= def.line {
             let skip_stale_preview = targeted && stale_set.contains(def.path.as_str());
