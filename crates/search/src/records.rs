@@ -4,13 +4,21 @@
 use anyhow::{Context, Result, bail};
 use footnote_core::bounded_read;
 use footnote_core::hash;
-use rusqlite::{Connection, OptionalExtension, named_params, params};
+use rusqlite::{Connection, OptionalExtension, params};
 use serde_json::{Value, json};
 use std::path::{Path, PathBuf};
 
+pub const FTS_SQL: &str = "CREATE VIRTUAL TABLE records_fts USING fts5(payload,content='records',content_rowid='id',tokenize='unicode61 remove_diacritics 2');
+CREATE TRIGGER IF NOT EXISTS records_ai AFTER INSERT ON records BEGIN INSERT INTO records_fts(rowid,payload) VALUES(new.id,new.payload); END;
+CREATE TRIGGER IF NOT EXISTS records_ad AFTER DELETE ON records BEGIN INSERT INTO records_fts(records_fts,rowid,payload) VALUES('delete',old.id,old.payload); END;
+CREATE TRIGGER IF NOT EXISTS records_au AFTER UPDATE OF payload ON records BEGIN INSERT INTO records_fts(records_fts,rowid,payload) VALUES('delete',old.id,old.payload); INSERT INTO records_fts(rowid,payload) VALUES(new.id,new.payload); END;";
+
 pub const MIGRATION: &str = "CREATE TABLE records(id INTEGER PRIMARY KEY AUTOINCREMENT,fingerprint TEXT NOT NULL UNIQUE,payload TEXT NOT NULL,payload_sha256 TEXT NOT NULL,status TEXT NOT NULL CHECK(status IN ('proposal','validated','superseded')),revision INTEGER NOT NULL,validation TEXT);
 CREATE TABLE record_history(record_id INTEGER NOT NULL,revision INTEGER NOT NULL,snapshot TEXT NOT NULL,PRIMARY KEY(record_id,revision));
-CREATE VIRTUAL TABLE records_fts USING fts5(body,tokenize='unicode61 remove_diacritics 2');";
+CREATE VIRTUAL TABLE records_fts USING fts5(payload,content='records',content_rowid='id',tokenize='unicode61 remove_diacritics 2');
+CREATE TRIGGER IF NOT EXISTS records_ai AFTER INSERT ON records BEGIN INSERT INTO records_fts(rowid,payload) VALUES(new.id,new.payload); END;
+CREATE TRIGGER IF NOT EXISTS records_ad AFTER DELETE ON records BEGIN INSERT INTO records_fts(records_fts,rowid,payload) VALUES('delete',old.id,old.payload); END;
+CREATE TRIGGER IF NOT EXISTS records_au AFTER UPDATE OF payload ON records BEGIN INSERT INTO records_fts(records_fts,rowid,payload) VALUES('delete',old.id,old.payload); INSERT INTO records_fts(rowid,payload) VALUES(new.id,new.payload); END;";
 
 fn str_field<'a>(v: &'a Value, k: &str) -> Result<&'a str> {
     v[k].as_str()
@@ -209,10 +217,6 @@ pub fn propose(c: &mut Connection, file: &Path, allow: &[PathBuf]) -> Result<Val
     let sha = hash(encoded.as_bytes());
     tx.execute("INSERT INTO records(fingerprint,payload,payload_sha256,status,revision) VALUES(?1,?2,?3,'proposal',1)",params![fingerprint,encoded,sha])?;
     let id = tx.last_insert_rowid();
-    tx.execute(
-        "INSERT INTO records_fts(rowid,body) VALUES(?1,?2)",
-        params![id, encoded],
-    )?;
     let result = get(&tx, id, true, Some(allow))?;
     tx.execute(
         "INSERT INTO record_history VALUES(?1,1,?2)",
@@ -423,30 +427,43 @@ fn has_records(c: &Connection) -> Result<bool> {
     let mut s = c.prepare_cached("SELECT EXISTS(SELECT 1 FROM records LIMIT 1)")?;
     Ok(s.query_row([], |r| r.get::<_, bool>(0))?)
 }
-pub fn eligible(c: &Connection, f: &Filters) -> Result<Option<std::collections::HashSet<i64>>> {
+fn query_filtered_records<T>(
+    c: &Connection,
+    sql: &str,
+    f: &Filters,
+    extra: &[(&str, &dyn rusqlite::ToSql)],
+    map: impl FnMut(&rusqlite::Row<'_>) -> rusqlite::Result<T>,
+) -> Result<Vec<T>> {
     let version = version_filter(f)?;
+    let mut s = c.prepare_cached(sql)?;
+    let mut params_vec: Vec<(&str, &dyn rusqlite::ToSql)> = Vec::with_capacity(5 + extra.len());
+    let vk = version.map(|(k, _)| k);
+    let vv = version.map(|(_, v)| v);
+    params_vec.push((":technology", &f.technology));
+    params_vec.push((":project", &f.project));
+    params_vec.push((":status", &f.status));
+    params_vec.push((":version_key", &vk));
+    params_vec.push((":version_value", &vv));
+    params_vec.extend_from_slice(extra);
+    Ok(s.query_map(params_vec.as_slice(), map)?
+        .collect::<rusqlite::Result<_>>()?)
+}
+pub fn eligible(c: &Connection, f: &Filters) -> Result<Option<std::collections::HashSet<i64>>> {
+    let _ = version_filter(f)?;
     if !f.has_record_filters() {
         return Ok(None);
     }
     if !has_records(c)? {
         return Ok(Some(std::collections::HashSet::new()));
     }
-    let mut s = c.prepare_cached(&format!(
-        "SELECT r.id FROM records r WHERE {RECORD_FILTERS}"
-    ))?;
-    Ok(Some(
-        s.query_map(
-            named_params![
-                ":technology": f.technology,
-                ":project": f.project,
-                ":status": f.status,
-                ":version_key": version.map(|(k, _)| k),
-                ":version_value": version.map(|(_, v)| v)
-            ],
-            |r| r.get(0),
-        )?
-        .collect::<rusqlite::Result<_>>()?,
-    ))
+    let rows = query_filtered_records(
+        c,
+        &format!("SELECT r.id FROM records r WHERE {RECORD_FILTERS}"),
+        f,
+        &[],
+        |r| r.get(0),
+    )?;
+    Ok(Some(rows.into_iter().collect()))
 }
 /// Record ids and BM25 scores (higher is better) for the hybrid shortlist.
 pub fn lexical_hits(
@@ -458,24 +475,20 @@ pub fn lexical_hits(
     if limit == 0 {
         return Ok(vec![]);
     }
-    let version = version_filter(f)?;
+    let _ = version_filter(f)?;
     if !has_records(c)? {
         return Ok(vec![]);
     }
-    let mut s = c.prepare_cached(&format!("SELECT r.id,-bm25(records_fts) FROM records r JOIN records_fts f ON f.rowid=r.id WHERE records_fts MATCH :query AND {RECORD_FILTERS} ORDER BY bm25(records_fts),r.id LIMIT :limit"))?;
-    Ok(s.query_map(
-        named_params![
-            ":query": query,
-            ":technology": f.technology,
-            ":project": f.project,
-            ":status": f.status,
-            ":version_key": version.map(|(k, _)| k),
-            ":version_value": version.map(|(_, v)| v),
-            ":limit": limit as i64
-        ],
+    let limit_i64 = limit as i64;
+    query_filtered_records(
+        c,
+        &format!(
+            "SELECT r.id,-bm25(records_fts) FROM records r JOIN records_fts f ON f.rowid=r.id WHERE records_fts MATCH :query AND {RECORD_FILTERS} ORDER BY bm25(records_fts),r.id LIMIT :limit"
+        ),
+        f,
+        &[(":query", &query), (":limit", &limit_i64)],
         |r| Ok((r.get(0)?, r.get(1)?)),
-    )?
-    .collect::<rusqlite::Result<_>>()?)
+    )
 }
 pub fn search(c: &Connection, query: &str, limit: usize, f: &Filters) -> Result<Vec<Value>> {
     let hits = lexical_hits(c, query, limit, f)?;
@@ -532,12 +545,7 @@ mod tests {
         ] {
             c.execute(
                 "INSERT INTO records(fingerprint,payload,payload_sha256,status,revision) VALUES(?1,?2,'sha','validated',1)",
-                params![fingerprint, json!({"technology":technology,"project":"app","tested_versions":{"api":"2"},"root_cause":"root"}).to_string()],
-            )
-            .unwrap();
-            c.execute(
-                "INSERT INTO records_fts(rowid,body) VALUES(last_insert_rowid(),?1)",
-                [body],
+                params![fingerprint, json!({"technology":technology,"project":"app","tested_versions":{"api":"2"},"root_cause":body}).to_string()],
             )
             .unwrap();
         }
@@ -634,12 +642,7 @@ mod tests {
         let file = dir.path().join("proof.txt");
         std::fs::write(&file, "proof").unwrap();
         let id = record_with_evidence(&c, json!([{"path":file,"sha256":hash(b"proof")}]));
-        c.execute(
-            "INSERT INTO records_fts(rowid,body) VALUES(?1,'needle')",
-            [id],
-        )
-        .unwrap();
-        let hits = search(&c, "needle", 5, &Filters::default()).unwrap();
+        let hits = search(&c, "proof", 5, &Filters::default()).unwrap();
         assert_eq!(hits[0]["evidence_freshness"], "not_computed");
         assert_eq!(
             get(&c, id, true, None).unwrap()["evidence_freshness"],

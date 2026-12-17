@@ -315,3 +315,89 @@ fn embed_cache_batch_path_works_on_the_sqlcipher_build() {
         .unwrap();
     assert_eq!(n, 1200);
 }
+
+#[test]
+fn existing_encrypted_v5_store_migrates_to_v6_external_content_fts5() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("v5_enc.db");
+    let key = [0x42; 32];
+    {
+        let c = store::open_encrypted(&path, true, &key).unwrap();
+        c.execute_batch(
+            "DROP TRIGGER IF EXISTS chunks_ai;
+             DROP TRIGGER IF EXISTS chunks_ad;
+             DROP TRIGGER IF EXISTS chunks_au;
+             DROP TRIGGER IF EXISTS sources_status_au;
+             DROP TABLE search_fts;
+             DROP VIEW IF EXISTS search_fts_content;
+             ALTER TABLE chunks DROP COLUMN title;
+             CREATE VIRTUAL TABLE search_fts USING fts5(text,heading, tokenize='unicode61 remove_diacritics 2');
+             DROP TRIGGER IF EXISTS records_ai;
+             DROP TRIGGER IF EXISTS records_ad;
+             DROP TRIGGER IF EXISTS records_au;
+             DROP TABLE records_fts;
+             CREATE VIRTUAL TABLE records_fts USING fts5(body,tokenize='unicode61 remove_diacritics 2');
+             INSERT INTO sources(id,root,path,sha256,revision,status,extractor) VALUES(1,'','a.md','h1',1,'indexed','md');
+             INSERT INTO chunks(id,source_id,heading,page,line,text) VALUES(1,1,'H1',NULL,1,'encrypted legacy alpha');
+             INSERT INTO search_fts(rowid,text,heading) VALUES(1,'encrypted legacy alpha','H1');
+             INSERT INTO records(id,fingerprint,payload,payload_sha256,status,revision) VALUES(1,'fp1',json_object('root_cause','encrypted legacy gamma'),'sha1','validated',1);
+             INSERT INTO records_fts(rowid,body) VALUES(1,'encrypted legacy gamma');
+             PRAGMA user_version=5;",
+        )
+        .unwrap();
+    }
+
+    let c = store::open_encrypted_existing(&path, true, &key).unwrap();
+    assert_eq!(
+        c.pragma_query_value(None, "user_version", |r| r.get::<_, i64>(0))
+            .unwrap(),
+        store::SCHEMA
+    );
+    c.execute_batch(
+        "INSERT INTO search_fts(search_fts) VALUES('integrity-check');
+         INSERT INTO records_fts(records_fts) VALUES('integrity-check');",
+    )
+    .unwrap();
+    let chunk_hits: i64 = c
+        .query_row(
+            "SELECT count(*) FROM search_fts WHERE search_fts MATCH 'alpha'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(chunk_hits, 1);
+    let rec_hits: i64 = c
+        .query_row(
+            "SELECT count(*) FROM records_fts WHERE records_fts MATCH 'gamma'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(rec_hits, 1);
+
+    store::add_chunk(
+        &c,
+        1,
+        "SubSection",
+        None,
+        2,
+        "encrypted fresh beta",
+        "UniqueEncPageTitle",
+    )
+    .unwrap();
+    let title_hits: i64 = c
+        .query_row(
+            "SELECT count(*) FROM search_fts WHERE search_fts MATCH '\"UniqueEncPageTitle\"'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(title_hits, 1);
+    c.execute("DELETE FROM chunks WHERE id=1", []).unwrap();
+    c.execute("DELETE FROM records WHERE id=1", []).unwrap();
+    c.execute_batch(
+        "INSERT INTO search_fts(search_fts) VALUES('integrity-check');
+         INSERT INTO records_fts(records_fts) VALUES('integrity-check');",
+    )
+    .unwrap();
+}

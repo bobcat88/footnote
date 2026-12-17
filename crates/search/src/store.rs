@@ -11,7 +11,44 @@ use std::{
     time::Duration,
 };
 
-pub const SCHEMA: i64 = 5;
+pub const SCHEMA: i64 = 6;
+const SEARCH_FTS_SQL: &str = "CREATE VIEW IF NOT EXISTS search_fts_content AS
+SELECT c.id, c.text,
+       CASE WHEN c.title = '' THEN c.heading ELSE c.title || ' ' || c.heading END AS heading
+FROM chunks c
+JOIN sources s ON s.id = c.source_id
+WHERE s.status = 'indexed';
+CREATE VIRTUAL TABLE search_fts USING fts5(text,heading,content='search_fts_content',content_rowid='id',tokenize='unicode61 remove_diacritics 2');
+CREATE TRIGGER IF NOT EXISTS chunks_ai AFTER INSERT ON chunks
+WHEN (SELECT status FROM sources WHERE id = new.source_id) = 'indexed'
+BEGIN
+    INSERT INTO search_fts(rowid,text,heading)
+    VALUES(new.id,new.text,CASE WHEN new.title = '' THEN new.heading ELSE new.title || ' ' || new.heading END);
+END;
+CREATE TRIGGER IF NOT EXISTS chunks_ad AFTER DELETE ON chunks
+WHEN (SELECT status FROM sources WHERE id = old.source_id) = 'indexed'
+BEGIN
+    INSERT INTO search_fts(search_fts,rowid,text,heading)
+    VALUES('delete',old.id,old.text,CASE WHEN old.title = '' THEN old.heading ELSE old.title || ' ' || old.heading END);
+END;
+CREATE TRIGGER IF NOT EXISTS chunks_au AFTER UPDATE OF text,heading,title ON chunks
+WHEN (SELECT status FROM sources WHERE id = old.source_id) = 'indexed'
+BEGIN
+    INSERT INTO search_fts(search_fts,rowid,text,heading)
+    VALUES('delete',old.id,old.text,CASE WHEN old.title = '' THEN old.heading ELSE old.title || ' ' || old.heading END);
+    INSERT INTO search_fts(rowid,text,heading)
+    VALUES(new.id,new.text,CASE WHEN new.title = '' THEN new.heading ELSE new.title || ' ' || new.heading END);
+END;
+CREATE TRIGGER IF NOT EXISTS sources_status_au AFTER UPDATE OF status ON sources
+WHEN old.status <> new.status
+BEGIN
+    INSERT INTO search_fts(search_fts,rowid,text,heading)
+    SELECT 'delete',id,text,CASE WHEN title = '' THEN heading ELSE title || ' ' || heading END
+    FROM chunks WHERE source_id = old.id AND old.status = 'indexed';
+    INSERT INTO search_fts(rowid,text,heading)
+    SELECT id,text,CASE WHEN title = '' THEN heading ELSE title || ' ' || heading END
+    FROM chunks WHERE source_id = new.id AND new.status = 'indexed';
+END;";
 pub const MEMORY_MIGRATION: &str = "CREATE TABLE memories(source_id INTEGER PRIMARY KEY REFERENCES sources(id),kind TEXT NOT NULL CHECK(kind IN ('preference','fact','fix','session')),scope TEXT NOT NULL,observed_at TEXT NOT NULL,session TEXT,supersedes INTEGER REFERENCES sources(id));
 CREATE INDEX memory_scope ON memories(scope,kind);";
 /// Source paths of agent memories start with this marker (no file behind them).
@@ -540,8 +577,8 @@ fn finish_open(mut c: Connection, write: bool) -> Result<Connection> {
         }
         if version == 0 {
             tx.execute_batch("CREATE TABLE sources(id INTEGER PRIMARY KEY,root TEXT NOT NULL,path TEXT NOT NULL UNIQUE,sha256 TEXT NOT NULL,revision INTEGER NOT NULL,status TEXT NOT NULL,extractor TEXT NOT NULL);
-                CREATE TABLE chunks(id INTEGER PRIMARY KEY AUTOINCREMENT,source_id INTEGER NOT NULL REFERENCES sources(id),heading TEXT NOT NULL,page INTEGER,line INTEGER NOT NULL,text TEXT NOT NULL);
-                CREATE VIRTUAL TABLE search_fts USING fts5(text,heading, tokenize='unicode61 remove_diacritics 2');")?;
+                CREATE TABLE chunks(id INTEGER PRIMARY KEY AUTOINCREMENT,source_id INTEGER NOT NULL REFERENCES sources(id),heading TEXT NOT NULL,page INTEGER,line INTEGER NOT NULL,text TEXT NOT NULL,title TEXT NOT NULL DEFAULT '');")?;
+            tx.execute_batch(SEARCH_FTS_SQL)?;
         }
         if version < 2 {
             tx.execute_batch(crate::records::MIGRATION)?;
@@ -554,6 +591,31 @@ fn finish_open(mut c: Connection, write: bool) -> Result<Connection> {
         }
         if version < 5 {
             tx.execute_batch(MEMORY_MIGRATION)?;
+        }
+        if (1..6).contains(&version) {
+            tx.execute_batch(
+                "DROP TRIGGER IF EXISTS chunks_ai;
+                 DROP TRIGGER IF EXISTS chunks_ad;
+                 DROP TRIGGER IF EXISTS chunks_au;
+                 DROP TRIGGER IF EXISTS sources_status_au;
+                 DROP TABLE IF EXISTS search_fts;
+                 DROP VIEW IF EXISTS search_fts_content;",
+            )?;
+            let has_title: bool = tx.query_row(
+                "SELECT EXISTS(SELECT 1 FROM pragma_table_info('chunks') WHERE name='title')",
+                [],
+                |r| r.get(0),
+            )?;
+            if !has_title {
+                tx.execute_batch("ALTER TABLE chunks ADD COLUMN title TEXT NOT NULL DEFAULT '';")?;
+            }
+            tx.execute_batch(SEARCH_FTS_SQL)?;
+            tx.execute_batch("INSERT INTO search_fts(search_fts) VALUES('rebuild');")?;
+            if version >= 2 {
+                tx.execute_batch("DROP TABLE IF EXISTS records_fts;")?;
+                tx.execute_batch(crate::records::FTS_SQL)?;
+                tx.execute_batch("INSERT INTO records_fts(records_fts) VALUES('rebuild');")?;
+            }
         }
         if version < SCHEMA {
             tx.pragma_update(None, "user_version", SCHEMA)?;
@@ -671,15 +733,9 @@ pub fn add_chunk(
         return Ok(());
     }
     c.prepare_cached(
-        "INSERT INTO chunks(source_id,heading,page,line,text) VALUES(?1,?2,?3,?4,?5)",
+        "INSERT INTO chunks(source_id,heading,page,line,text,title) VALUES(?1,?2,?3,?4,?5,?6)",
     )?
-    .execute(params![id, heading, page, line, text])?;
-    c.prepare_cached("INSERT INTO search_fts(rowid,text,heading) VALUES(?1,?2,?3)")?
-        .execute(params![
-            c.last_insert_rowid(),
-            text,
-            format!("{title} {heading}")
-        ])?;
+    .execute(params![id, heading, page, line, text, title])?;
     Ok(())
 }
 /// Freshness answers kept for the whole process, so a file that has not changed is read and hashed once, not once per search.
@@ -1112,6 +1168,13 @@ pub fn search_with_cap(
     search_with_max(c, q, limit, crate::MAX_INTERNAL_LIMIT, filters)
 }
 
+pub(crate) fn check_query_limit(q: &str, limit: usize, max_limit: usize) -> Result<()> {
+    if q.len() > 512 || q.trim().is_empty() || !(1..=max_limit).contains(&limit) {
+        bail!("query must be 1..512 bytes and limit 1..{max_limit}");
+    }
+    Ok(())
+}
+
 fn search_with_max(
     c: &Connection,
     q: &str,
@@ -1119,9 +1182,7 @@ fn search_with_max(
     max_limit: usize,
     filters: &crate::records::Filters,
 ) -> Result<Value> {
-    if q.len() > 512 || q.trim().is_empty() || !(1..=max_limit).contains(&limit) {
-        bail!("query must be 1..512 bytes and limit 1..{max_limit}");
-    }
+    check_query_limit(q, limit, max_limit)?;
     // Any query word may match and BM25 ranks the chunks. Requiring every word returned nothing for natural-language questions
     // (bench v1: SciFact nDCG@10 0.017 with AND, 0.663 with OR).
     let expr = match_expr(q);
@@ -1922,8 +1983,7 @@ mod tests {
     fn records_filling_the_limit_do_not_open_the_chunk_index() {
         let t = tempfile::tempdir().unwrap();
         let c = open(&t.path().join("records.db"), true).unwrap();
-        c.execute_batch("INSERT INTO records VALUES(1,'f',json_object('root_cause','needle'),'s','validated',1,NULL);
-                         INSERT INTO records_fts(rowid,body) VALUES(1,'needle');").unwrap();
+        c.execute_batch("INSERT INTO records VALUES(1,'f',json_object('root_cause','needle'),'s','validated',1,NULL);").unwrap();
         fs::write(t.path().join("records.db.tantivy"), b"broken index").unwrap();
         let out = search(&c, "needle", 1, &Default::default()).unwrap();
         assert_eq!(out["records"].as_array().unwrap().len(), 1);
@@ -2100,5 +2160,225 @@ mod apple_sqlite_apfs_tests {
             .query_row("SELECT count(*) FROM sources", [], |r| r.get(0))
             .unwrap();
         assert_eq!(count, 1);
+    }
+
+    #[test]
+    fn v6_migration_converts_fts5_to_external_content_with_triggers_and_rebuild_parity() {
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join("v5.db");
+        {
+            let conn = Connection::open(&db_path).unwrap();
+            conn.execute_batch(
+                "CREATE TABLE sources(id INTEGER PRIMARY KEY,root TEXT NOT NULL,path TEXT NOT NULL UNIQUE,sha256 TEXT NOT NULL,revision INTEGER NOT NULL,status TEXT NOT NULL,extractor TEXT NOT NULL);
+                 CREATE TABLE chunks(id INTEGER PRIMARY KEY AUTOINCREMENT,source_id INTEGER NOT NULL REFERENCES sources(id),heading TEXT NOT NULL,page INTEGER,line INTEGER NOT NULL,text TEXT NOT NULL);
+                 CREATE VIRTUAL TABLE search_fts USING fts5(text,heading, tokenize='unicode61 remove_diacritics 2');
+                 CREATE TABLE records(id INTEGER PRIMARY KEY AUTOINCREMENT,fingerprint TEXT NOT NULL UNIQUE,payload TEXT NOT NULL,payload_sha256 TEXT NOT NULL,status TEXT NOT NULL CHECK(status IN ('proposal','validated','superseded')),revision INTEGER NOT NULL,validation TEXT);
+                 CREATE TABLE record_history(record_id INTEGER NOT NULL,revision INTEGER NOT NULL,snapshot TEXT NOT NULL,PRIMARY KEY(record_id,revision));
+                 CREATE VIRTUAL TABLE records_fts USING fts5(body,tokenize='unicode61 remove_diacritics 2');
+                 CREATE INDEX source_hash ON sources(sha256,status);
+                 CREATE INDEX source_status ON sources(status);
+                 CREATE INDEX chunk_source ON chunks(source_id);",
+            )
+            .unwrap();
+            conn.execute_batch(crate::semantic::MIGRATION).unwrap();
+            conn.execute_batch(MEMORY_MIGRATION).unwrap();
+            conn.execute_batch(
+                "INSERT INTO sources(id,root,path,sha256,revision,status,extractor) VALUES(1,'','a.md','h1',1,'indexed','md');
+                 INSERT INTO sources(id,root,path,sha256,revision,status,extractor) VALUES(2,'','deleted.md','h2',1,'deleted','md');
+                 INSERT INTO sources(id,root,path,sha256,revision,status,extractor) VALUES(3,'','pending.md','h3',1,'pending','md');
+                 INSERT INTO chunks(id,source_id,heading,page,line,text) VALUES(1,1,'H1',NULL,1,'legacy chunk alpha');
+                 INSERT INTO chunks(id,source_id,heading,page,line,text) VALUES(2,2,'H2',NULL,1,'legacy deleted hiddenword');
+                 INSERT INTO chunks(id,source_id,heading,page,line,text) VALUES(3,3,'H3',NULL,1,'legacy pending queuedword');
+                 INSERT INTO search_fts(rowid,text,heading) VALUES(1,'legacy chunk alpha','H1');
+                 INSERT INTO records(id,fingerprint,payload,payload_sha256,status,revision) VALUES(1,'fp1',json_object('root_cause','legacy record gamma'),'sha1','validated',1);
+                 INSERT INTO records_fts(rowid,body) VALUES(1,'legacy record gamma');
+                 PRAGMA user_version=5;",
+            )
+            .unwrap();
+        }
+
+        let conn = open(&db_path, true).unwrap();
+        let version: i64 = conn
+            .pragma_query_value(None, "user_version", |r| r.get(0))
+            .unwrap();
+        assert_eq!(version, SCHEMA);
+
+        let search_sql: String = conn
+            .query_row(
+                "SELECT sql FROM sqlite_master WHERE type='table' AND name='search_fts'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert!(
+            search_sql.contains("content='search_fts_content'"),
+            "{search_sql}"
+        );
+        let records_sql: String = conn
+            .query_row(
+                "SELECT sql FROM sqlite_master WHERE type='table' AND name='records_fts'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert!(records_sql.contains("content='records'"), "{records_sql}");
+
+        // Pre-existing rows rebuilt into external-content FTS5 (only indexed sources) and pass integrity-check.
+        conn.execute_batch(
+            "INSERT INTO search_fts(search_fts) VALUES('integrity-check');
+             INSERT INTO records_fts(records_fts) VALUES('integrity-check');",
+        )
+        .unwrap();
+        assert_eq!(
+            fts5_chunks(&conn, "alpha", 5, None, None, true)
+                .unwrap()
+                .len(),
+            1
+        );
+        assert!(
+            fts5_chunks(&conn, "hiddenword", 5, None, None, true)
+                .unwrap()
+                .is_empty()
+        );
+        assert!(
+            fts5_chunks(&conn, "queuedword", 5, None, None, true)
+                .unwrap()
+                .is_empty()
+        );
+        assert_eq!(
+            crate::records::lexical_hits(&conn, "gamma", 5, &Default::default())
+                .unwrap()
+                .len(),
+            1
+        );
+
+        // Title-prefixed heading search preserves `chunks.heading` while indexing `title`.
+        add_chunk(
+            &conn,
+            1,
+            "Section",
+            None,
+            2,
+            "fresh chunk beta",
+            "UniquePageTitle",
+        )
+        .unwrap();
+        let stored_heading: String = conn
+            .query_row("SELECT heading FROM chunks WHERE id=4", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(stored_heading, "Section");
+        assert_eq!(
+            fts5_chunks(&conn, "\"UniquePageTitle\"", 5, None, None, true)
+                .unwrap()
+                .len(),
+            1
+        );
+        conn.execute(
+            "UPDATE chunks SET text='updated chunk omega', heading='RescopedHeading' WHERE id=1",
+            [],
+        )
+        .unwrap();
+        assert!(
+            fts5_chunks(&conn, "alpha", 5, None, None, true)
+                .unwrap()
+                .is_empty()
+        );
+        assert_eq!(
+            fts5_chunks(&conn, "omega", 5, None, None, true)
+                .unwrap()
+                .len(),
+            1
+        );
+        assert_eq!(
+            fts5_chunks(&conn, "RescopedHeading", 5, None, None, true)
+                .unwrap()
+                .len(),
+            1
+        );
+
+        // Status transitions: retire, restore, and revive + chunk replacement keep FTS5 clean.
+        conn.execute("UPDATE sources SET status='deleted' WHERE id=1", [])
+            .unwrap();
+        assert!(
+            fts5_chunks(&conn, "omega", 5, None, None, true)
+                .unwrap()
+                .is_empty()
+        );
+        assert!(
+            fts5_chunks(&conn, "\"UniquePageTitle\"", 5, None, None, true)
+                .unwrap()
+                .is_empty()
+        );
+        conn.execute("UPDATE sources SET status='indexed' WHERE id=1", [])
+            .unwrap();
+        assert_eq!(
+            fts5_chunks(&conn, "omega", 5, None, None, true)
+                .unwrap()
+                .len(),
+            1
+        );
+        assert_eq!(
+            fts5_chunks(&conn, "\"UniquePageTitle\"", 5, None, None, true)
+                .unwrap()
+                .len(),
+            1
+        );
+        conn.execute("UPDATE sources SET status='deleted' WHERE id=1", [])
+            .unwrap();
+        conn.execute("UPDATE sources SET status='indexed' WHERE id=1", [])
+            .unwrap();
+        conn.execute("DELETE FROM chunks WHERE source_id=1 AND id=4", [])
+            .unwrap();
+        add_chunk(
+            &conn,
+            1,
+            "Revived",
+            None,
+            3,
+            "revived chunk zeta",
+            "ReviveTitle",
+        )
+        .unwrap();
+        assert_eq!(
+            fts5_chunks(&conn, "zeta", 5, None, None, true)
+                .unwrap()
+                .len(),
+            1
+        );
+        conn.execute("DELETE FROM chunks WHERE id=1", []).unwrap();
+        assert!(
+            fts5_chunks(&conn, "omega", 5, None, None, true)
+                .unwrap()
+                .is_empty()
+        );
+
+        conn.execute(
+            "UPDATE records SET payload=json_object('root_cause','updated record delta') WHERE id=1",
+            [],
+        )
+        .unwrap();
+        assert!(
+            crate::records::lexical_hits(&conn, "gamma", 5, &Default::default())
+                .unwrap()
+                .is_empty()
+        );
+        assert_eq!(
+            crate::records::lexical_hits(&conn, "delta", 5, &Default::default())
+                .unwrap()
+                .len(),
+            1
+        );
+        conn.execute("DELETE FROM records WHERE id=1", []).unwrap();
+        assert!(
+            crate::records::lexical_hits(&conn, "delta", 5, &Default::default())
+                .unwrap()
+                .is_empty()
+        );
+
+        conn.execute_batch(
+            "INSERT INTO search_fts(search_fts) VALUES('integrity-check');
+             INSERT INTO records_fts(records_fts) VALUES('integrity-check');",
+        )
+        .unwrap();
     }
 }

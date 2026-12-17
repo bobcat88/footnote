@@ -36,8 +36,8 @@ pub(super) struct RebuildFingerprint {
 pub(super) static NEEDS_REBUILD_CLEAN: ConnScopedCache<(), ()> =
     ConnScopedCache::new(MAX_CLEAN_ENTRIES, "needs_rebuild cache poisoned");
 
-pub(super) const EMBEDDING_STATE_SCHEMA: &str = "
-CREATE TABLE IF NOT EXISTS embedding_state(
+pub(super) const EMBEDDING_STATE_SCHEMA: &str = concat!(
+    "CREATE TABLE IF NOT EXISTS embedding_state(
     model TEXT PRIMARY KEY,
     helper_sha256 TEXT NOT NULL,
     live_chunks INTEGER NOT NULL,
@@ -89,29 +89,10 @@ AFTER DELETE ON embeddings
 BEGIN
     UPDATE embedding_state SET dirty=dirty+1 WHERE model=OLD.model;
 END;
-CREATE TABLE IF NOT EXISTS embedding_generation(
-    model TEXT PRIMARY KEY,
-    gen INTEGER NOT NULL DEFAULT 0
+",
+    super::embedding_generation_sql!(),
+    "\n"
 );
-CREATE TRIGGER IF NOT EXISTS embedding_generation_i
-AFTER INSERT ON embeddings
-BEGIN
-    INSERT INTO embedding_generation(model,gen) VALUES(NEW.model,1)
-    ON CONFLICT(model) DO UPDATE SET gen=gen+1;
-END;
-CREATE TRIGGER IF NOT EXISTS embedding_generation_u
-AFTER UPDATE OF signature,vector ON embeddings
-BEGIN
-    INSERT INTO embedding_generation(model,gen) VALUES(NEW.model,1)
-    ON CONFLICT(model) DO UPDATE SET gen=gen+1;
-END;
-CREATE TRIGGER IF NOT EXISTS embedding_generation_d
-AFTER DELETE ON embeddings
-BEGIN
-    INSERT INTO embedding_generation(model,gen) VALUES(OLD.model,1)
-    ON CONFLICT(model) DO UPDATE SET gen=gen+1;
-END;
-";
 
 #[derive(Clone, Copy)]
 pub(super) struct CorpusRebuildFingerprint {

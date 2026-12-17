@@ -84,10 +84,6 @@ pub(crate) fn write_memory_tx<T: AsRef<str>>(
     let id: i64 = tx.query_row("SELECT id FROM sources WHERE path=?1", [&path], |r| {
         r.get(0)
     })?;
-    tx.execute(
-        "DELETE FROM search_fts WHERE rowid IN (SELECT id FROM chunks WHERE source_id=?1)",
-        [id],
-    )?;
     tx.execute("DELETE FROM chunks WHERE source_id=?1", [id])?;
     tx.execute(
         "INSERT OR REPLACE INTO memories VALUES(?1,?2,?3,?4,?5,?6)",
@@ -213,10 +209,6 @@ pub fn agent_can_read(c: &Connection, chunk: i64, project: Option<&str>) -> Resu
 pub(crate) fn retire(c: &Connection, source: i64, status: &str) -> Result<()> {
     c.prepare_cached("UPDATE sources SET status=?2,revision=revision+1 WHERE id=?1")?
         .execute(params![source, status])?;
-    c.prepare_cached(
-        "DELETE FROM search_fts WHERE rowid IN (SELECT id FROM chunks WHERE source_id=?1)",
-    )?
-    .execute([source])?;
     Ok(())
 }
 
@@ -255,6 +247,5 @@ pub(crate) fn reindex(tx: &Connection, source: i64) -> Result<()> {
         "UPDATE sources SET status='indexed',revision=revision+1 WHERE id=?1",
         [source],
     )?;
-    tx.execute("INSERT INTO search_fts(rowid,text,heading) SELECT id,text,heading FROM chunks WHERE source_id=?1", [source])?;
     Ok(())
 }

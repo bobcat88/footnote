@@ -13,7 +13,6 @@ struct RescopeRow {
     scope: String,
     observed: String,
     text: String,
-    status: String,
 }
 
 fn move_memory_scope(tx: &rusqlite::Transaction<'_>, row: &RescopeRow, to: &str) -> Result<bool> {
@@ -32,12 +31,6 @@ fn move_memory_scope(tx: &rusqlite::Transaction<'_>, row: &RescopeRow, to: &str)
         .execute(params![row.source_id, to])?;
     tx.prepare_cached("UPDATE chunks SET heading=?2 WHERE id=?1")?
         .execute(params![row.chunk_id, heading])?;
-    if row.status == "indexed" {
-        tx.prepare_cached("DELETE FROM search_fts WHERE rowid=?1")?
-            .execute([row.chunk_id])?;
-        tx.prepare_cached("INSERT INTO search_fts(rowid,text,heading) VALUES(?1,?2,?3)")?
-            .execute(params![row.chunk_id, row.text, heading])?;
-    }
     Ok(true)
 }
 
@@ -62,7 +55,7 @@ pub fn rescope(c: &mut Connection, from: &str, to: &str) -> Result<Value> {
     let tx = c.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
     let rows: Vec<RescopeRow> = {
         let mut s = tx.prepare(&format!(
-            "SELECT s.id, c.id, m.kind, m.scope, m.observed_at, c.text, s.status
+            "SELECT s.id, c.id, m.kind, m.scope, m.observed_at, c.text
              FROM memories m JOIN sources s ON s.id=m.source_id JOIN chunks c ON c.source_id=s.id
              WHERE {}",
             ScopeFilter::ExactWithLegacyUser("?1").sql()
@@ -75,7 +68,6 @@ pub fn rescope(c: &mut Connection, from: &str, to: &str) -> Result<Value> {
                 scope: r.get(3)?,
                 observed: r.get(4)?,
                 text: r.get(5)?,
-                status: r.get(6)?,
             })
         })?
         .collect::<rusqlite::Result<_>>()?
@@ -113,7 +105,7 @@ pub fn rescope_ids(c: &mut Connection, ids: &[i64], to: &str) -> Result<Value> {
     let tx = c.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
     let (mut moved, mut unchanged, mut kept) = (Vec::new(), Vec::new(), Vec::new());
     let mut lookup = tx.prepare_cached(
-        "SELECT s.id, c.id, m.kind, m.scope, m.observed_at, c.text, s.status
+        "SELECT s.id, c.id, m.kind, m.scope, m.observed_at, c.text
          FROM chunks c JOIN sources s ON s.id=c.source_id JOIN memories m ON m.source_id=s.id
          WHERE c.id=?1",
     )?;
@@ -127,7 +119,6 @@ pub fn rescope_ids(c: &mut Connection, ids: &[i64], to: &str) -> Result<Value> {
                     scope: r.get(3)?,
                     observed: r.get(4)?,
                     text: r.get(5)?,
-                    status: r.get(6)?,
                 })
             })
             .optional()?
