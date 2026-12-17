@@ -241,11 +241,17 @@ pub fn merge(c: &mut Connection, ids: &[i64], text: &str) -> Result<Value> {
             id
         }
     };
-    tx.execute("DELETE FROM memory_merges WHERE merged_id=?1", [id])?;
+    // Keep prior superseded ancestors intact when reusing an existing merged memory id (#691);
+    // only drop stale links whose source is no longer superseded (e.g. after an undo).
+    tx.execute(
+        "DELETE FROM memory_merges WHERE merged_id=?1
+           AND source_id NOT IN (SELECT id FROM sources WHERE status='superseded')",
+        [id],
+    )?;
     for source in plan.sources.iter().filter(|s| **s != id) {
         retire(&tx, *source, "superseded")?;
         tx.execute(
-            "INSERT INTO memory_merges VALUES(?1,?2,date('now'))",
+            "INSERT OR REPLACE INTO memory_merges VALUES(?1,?2,date('now'))",
             params![id, source],
         )?;
     }

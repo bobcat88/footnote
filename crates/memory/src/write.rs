@@ -3,11 +3,11 @@
 use super::{
     ANCHORS, Connection, Context, HashMap, HashSet, KINDS, MAX_ANCHORS, MAX_BATCH, MAX_TEXT,
     MEMORY_SCOPE, MemoryTtl, PUBLIC_MEMORY, PathBuf, RECALL_SNIPPET_LIMIT, Result,
-    SUPERSESSION_COSINE_THRESHOLD, Value, anchor_list, attach_possible_supersedes, bail,
-    current_utc_date, date, end_of_day, expired_sessions, extract_text_anchors, field, has_files,
-    has_handoff_context, has_tags, json, lexical, live_memory_source, memory_source,
-    mentions_project, normalize_scope, now_secs, params, project_scope, reindex, retire,
-    retire_status, semantic, sensitive_content_reason, source_status, tag_list, undo_merges,
+    SUPERSESSION_COSINE_THRESHOLD, Value, anchor_list, attach_possible_supersedes, bail, date,
+    end_of_day, expired_sessions, extract_text_anchors, field, has_files, has_handoff_context,
+    has_tags, json, lexical, live_memory_source, memory_source, mentions_project, normalize_scope,
+    now_secs, params, parse_days, project_scope, reindex, retire, retire_status, semantic,
+    sensitive_content_reason, source_status, tag_list, undo_merges,
 };
 use crate::store_ops::{
     MemoryRecord, RecurrenceState, agent_memory_source, ensure_write_tables, write_memory_tx,
@@ -363,6 +363,18 @@ fn retire_older_handoffs_in_tx(
     Ok(retired)
 }
 
+/// Cutoff timestamp for retiring stale sessions when saving a session observed on `observed` at `now_secs` (#691).
+/// Returns `None` for dates more than one calendar day ahead of UTC (genuinely future-dated entries),
+/// while allowing UTC+ post-midnight local dates (+1 day) and clamping the expiry clock to `now_secs`.
+fn session_retirement_at(observed: &str, now_secs: i64) -> Option<i64> {
+    let observed_day = parse_days(observed)?;
+    let utc_today = now_secs.div_euclid(86_400);
+    if observed_day > utc_today + 1 {
+        return None;
+    }
+    Some(end_of_day(observed).map_or(now_secs, |eod| eod.min(now_secs)))
+}
+
 /// Retire handoffs and session notes past `ttl` at `now` in `tx` (#222, #312).
 fn retire_stale_sessions_in_tx(
     tx: &Connection,
@@ -693,9 +705,9 @@ impl<'a> SaveBatch<'a> {
         if !pending
             && scope != "personal"
             && kind == "session"
-            && observed <= current_utc_date().as_str()
+            && let Some(at) = session_retirement_at(observed, self.saved_now)
         {
-            self.retire_stale_sessions(tx, id, &scope, observed, tags.contains(&"handoff"))?;
+            self.retire_stale_sessions(tx, id, &scope, observed, at, tags.contains(&"handoff"))?;
         }
         let mut row = json!({"id": chunk, "kind": kind, "scope": scope, "tags": tags});
         if let Some(from) = routed_from {
@@ -746,22 +758,17 @@ impl<'a> SaveBatch<'a> {
         Ok(())
     }
 
-    /// After a live session memory `id` is saved: retire the older handoffs it replaces and the session notes stale at its
-    /// date, and drop them from this batch's hints and dedup candidates.
+    /// After a live session memory `id` is saved: retire the older handoffs it replaces and the session notes stale at `at`,
+    /// and drop them from this batch's hints and dedup candidates.
     fn retire_stale_sessions(
         &mut self,
         tx: &Connection,
         id: i64,
         scope: &str,
         observed: &str,
+        at: i64,
         is_handoff: bool,
     ) -> Result<()> {
-        // Relative to the memory's own date: a backdated save retires what was already stale on that day.
-        let at = if observed == current_utc_date().as_str() {
-            self.saved_now
-        } else {
-            end_of_day(observed).unwrap_or(self.saved_now)
-        };
         let mut retired_sources = if is_handoff {
             retire_older_handoffs_in_tx(tx, id, scope, observed, self.handoff_context)?
         } else {
