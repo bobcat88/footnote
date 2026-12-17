@@ -12,6 +12,11 @@ use std::{
 };
 
 pub const SCHEMA: i64 = 6;
+/// Oldest schema version readable without migration.
+/// Schema v6 changes only the internal storage of `search_fts`/`records_fts` (external-content FTS5 + triggers)
+/// and adds `chunks.title` for the FTS view; all read-only queries work identically on v5, while writable opens
+/// still migrate v5 -> v6 atomically.
+pub const MIN_READ_SCHEMA: i64 = 5;
 const SEARCH_FTS_SQL: &str = "CREATE VIEW IF NOT EXISTS search_fts_content AS
 SELECT c.id, c.text,
        CASE WHEN c.title = '' THEN c.heading ELSE c.title || ' ' || c.heading END AS heading
@@ -162,7 +167,7 @@ pub fn open_probe(path: &Path, timeout: Duration) -> Result<Connection> {
     c.busy_timeout(timeout)?;
     c.execute_batch("PRAGMA temp_store=MEMORY; PRAGMA mmap_size=0;")?;
     let version: i64 = c.pragma_query_value(None, "user_version", |r| r.get(0))?;
-    if version != SCHEMA {
+    if !(MIN_READ_SCHEMA..=SCHEMA).contains(&version) {
         bail!("unsupported or unmigrated schema");
     }
     Ok(c)
@@ -312,7 +317,7 @@ pub fn copy_encrypted(source: &Path, output: &Path, key: &[u8; 32]) -> Result<()
     c.execute_batch("BEGIN")?;
     let version: i64 =
         c.pragma_query_value(Some("footnote_source"), "user_version", |r| r.get(0))?;
-    if version != SCHEMA {
+    if !(MIN_READ_SCHEMA..=SCHEMA).contains(&version) {
         bail!("source schema is not supported for encrypted copy");
     }
     let app_id: i64 =
@@ -621,7 +626,7 @@ fn finish_open(mut c: Connection, write: bool) -> Result<Connection> {
             tx.pragma_update(None, "user_version", SCHEMA)?;
         }
         tx.commit()?;
-    } else if !write && version != SCHEMA {
+    } else if !write && !(MIN_READ_SCHEMA..=SCHEMA).contains(&version) {
         bail!("schema migration required; run a write command");
     }
     if write && writable {
@@ -1306,8 +1311,9 @@ fn database_stats(c: &Connection, include_personal: bool) -> Result<Value> {
         source_count += n;
     }
     let count = |sql: &str| c.query_row(sql, [], |r| r.get::<_, i64>(0));
+    let schema: i64 = c.pragma_query_value(None, "user_version", |r| r.get(0))?;
     Ok(json!({
-        "schema": SCHEMA,
+        "schema": schema,
         "sqlite_version": c.query_row("SELECT sqlite_version()", [], |r| r.get::<_, String>(0))?,
         "fts5": c.query_row("SELECT sqlite_compileoption_used('ENABLE_FTS5')", [], |r| r.get::<_, bool>(0))?,
         "sources": source_count,
@@ -2380,5 +2386,106 @@ mod apple_sqlite_apfs_tests {
              INSERT INTO records_fts(records_fts) VALUES('integrity-check');",
         )
         .unwrap();
+    }
+
+    #[test]
+    fn v5_schema_opens_read_only_for_search_stats_and_probe_without_migrating() {
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join("v5_read.db");
+        {
+            let conn = Connection::open(&db_path).unwrap();
+            conn.execute_batch(
+                "CREATE TABLE sources(id INTEGER PRIMARY KEY,root TEXT NOT NULL,path TEXT NOT NULL UNIQUE,sha256 TEXT NOT NULL,revision INTEGER NOT NULL,status TEXT NOT NULL,extractor TEXT NOT NULL);
+                 CREATE TABLE chunks(id INTEGER PRIMARY KEY AUTOINCREMENT,source_id INTEGER NOT NULL REFERENCES sources(id),heading TEXT NOT NULL,page INTEGER,line INTEGER NOT NULL,text TEXT NOT NULL);
+                 CREATE VIRTUAL TABLE search_fts USING fts5(text,heading, tokenize='unicode61 remove_diacritics 2');
+                 CREATE TABLE records(id INTEGER PRIMARY KEY AUTOINCREMENT,fingerprint TEXT NOT NULL UNIQUE,payload TEXT NOT NULL,payload_sha256 TEXT NOT NULL,status TEXT NOT NULL CHECK(status IN ('proposal','validated','superseded')),revision INTEGER NOT NULL,validation TEXT);
+                 CREATE TABLE record_history(record_id INTEGER NOT NULL,revision INTEGER NOT NULL,snapshot TEXT NOT NULL,PRIMARY KEY(record_id,revision));
+                 CREATE VIRTUAL TABLE records_fts USING fts5(body,tokenize='unicode61 remove_diacritics 2');
+                 CREATE INDEX source_hash ON sources(sha256,status);
+                 CREATE INDEX source_status ON sources(status);
+                 CREATE INDEX chunk_source ON chunks(source_id);",
+            )
+            .unwrap();
+            conn.execute_batch(crate::semantic::MIGRATION).unwrap();
+            conn.execute_batch(MEMORY_MIGRATION).unwrap();
+            conn.execute_batch(
+                "INSERT INTO sources(id,root,path,sha256,revision,status,extractor) VALUES(1,'','a.md','h1',1,'indexed','md');
+                 INSERT INTO sources(id,root,path,sha256,revision,status,extractor) VALUES(2,'','memory:1','h2',1,'indexed','memory');
+                 INSERT INTO chunks(id,source_id,heading,page,line,text) VALUES(1,1,'H1',NULL,1,'legacy chunk alpha');
+                 INSERT INTO chunks(id,source_id,heading,page,line,text) VALUES(2,2,'H2',NULL,1,'legacy memory note');
+                 INSERT INTO memories(source_id,kind,scope,observed_at) VALUES(2,'fact','global','2026-12-17');
+                 INSERT INTO search_fts(rowid,text,heading) VALUES(1,'legacy chunk alpha','H1');
+                 INSERT INTO search_fts(rowid,text,heading) VALUES(2,'legacy memory note','H2');
+                 INSERT INTO records(id,fingerprint,payload,payload_sha256,status,revision) VALUES(1,'fp1',json_object('root_cause','legacy record gamma'),'sha1','validated',1);
+                 INSERT INTO records_fts(rowid,body) VALUES(1,'legacy record gamma');
+                 PRAGMA user_version=5;",
+            )
+            .unwrap();
+        }
+        let before = std::fs::read(&db_path).unwrap();
+
+        let ro = open(&db_path, false).unwrap();
+        assert!(ro.is_readonly(rusqlite::MAIN_DB).unwrap());
+        let ro_version: i64 = ro
+            .pragma_query_value(None, "user_version", |r| r.get(0))
+            .unwrap();
+        assert_eq!(ro_version, 5);
+        assert_eq!(
+            fts5_chunks(&ro, "alpha", 5, None, None, true)
+                .unwrap()
+                .len(),
+            1
+        );
+        assert_eq!(
+            crate::records::lexical_hits(&ro, "gamma", 5, &Default::default())
+                .unwrap()
+                .len(),
+            1
+        );
+        let st = stats(&ro).unwrap();
+        assert_eq!(st["schema"], 5);
+        drop(ro);
+        assert_eq!(std::fs::read(&db_path).unwrap(), before);
+
+        let probe = open_probe(&db_path, Duration::from_millis(200)).unwrap();
+        assert!(probe.is_readonly(rusqlite::MAIN_DB).unwrap());
+        let probe_version: i64 = probe
+            .pragma_query_value(None, "user_version", |r| r.get(0))
+            .unwrap();
+        assert_eq!(probe_version, 5);
+        drop(probe);
+        assert_eq!(std::fs::read(&db_path).unwrap(), before);
+
+        let v4_path = dir.path().join("v4_read.db");
+        std::fs::copy(&db_path, &v4_path).unwrap();
+        {
+            let c = Connection::open(&v4_path).unwrap();
+            c.execute_batch("DROP TABLE memories; PRAGMA user_version=4;")
+                .unwrap();
+        }
+        let v4_err = open(&v4_path, false).unwrap_err().to_string();
+        assert!(v4_err.contains("schema migration required"), "{v4_err}");
+        assert!(open_probe(&v4_path, Duration::from_millis(200)).is_err());
+
+        let future_path = dir.path().join("future_read.db");
+        std::fs::copy(&db_path, &future_path).unwrap();
+        {
+            let c = Connection::open(&future_path).unwrap();
+            c.pragma_update(None, "user_version", 999).unwrap();
+        }
+        let future_err = open(&future_path, false).unwrap_err().to_string();
+        assert!(
+            future_err.contains("unsupported future schema"),
+            "{future_err}"
+        );
+        assert!(open_probe(&future_path, Duration::from_millis(200)).is_err());
+
+        let rw = open(&db_path, true).unwrap();
+        let rw_version: i64 = rw
+            .pragma_query_value(None, "user_version", |r| r.get(0))
+            .unwrap();
+        assert_eq!(rw_version, SCHEMA);
+        let st_rw = stats(&rw).unwrap();
+        assert_eq!(st_rw["schema"], SCHEMA);
     }
 }
