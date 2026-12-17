@@ -93,8 +93,7 @@ impl Client {
         ) else {
             return Recheck::Unreachable;
         };
-        if last.host_str().map(str::to_ascii_lowercase) != u.host_str().map(str::to_ascii_lowercase)
-        {
+        if pinned_host_for(&last).as_deref() != Some(pinned[0].as_str()) {
             return Recheck::Unreachable;
         }
         match r.status().as_u16() {
@@ -125,13 +124,14 @@ impl Client {
             return (Vec::new(), Vec::new());
         };
         let allow_loopback = is_loopback_host(&scope);
+        let pinned = pinned_host_for(&scope).map(|h| vec![h]);
         let queue = seeds
             .into_iter()
             .chain(sitemap(
                 self.agent(allow_loopback),
                 &scope,
                 allow_loopback,
-                None,
+                pinned.as_deref(),
                 1,
                 None,
             ))
@@ -153,9 +153,10 @@ impl Client {
             return Vec::new();
         };
         let allow_loopback = is_loopback_host(&scope);
+        let pinned = pinned_host_for(&scope).map(|h| vec![h]);
         let agent = self.agent(allow_loopback);
         let mut queue: VecDeque<Url> = VecDeque::new();
-        if let Some((objects, base)) = inventory(agent, &scope, allow_loopback, None) {
+        if let Some((objects, base)) = inventory(agent, &scope, allow_loopback, pinned.as_deref()) {
             queue.extend(crate::miss::resolve(&objects, query, &base, cap * 4));
         }
         self.fetch_new_with_fallback(
@@ -169,7 +170,7 @@ impl Client {
             },
             || {
                 crate::miss::rank_urls(
-                    &sitemap(agent, &scope, allow_loopback, None, 1, None),
+                    &sitemap(agent, &scope, allow_loopback, pinned.as_deref(), 1, None),
                     query,
                     cap * 4,
                 )
@@ -225,8 +226,9 @@ impl Client {
             return (Vec::new(), Vec::new());
         }
         let agent = self.agent(allow_loopback);
+        let pinned = pinned_host_for(scope).map(|h| vec![h]);
         // robots.txt unreadable (429, 5xx, timeout): RFC 9309 means disallow all, so fetch nothing.
-        let Ok(robots) = robots(agent, scope, allow_loopback, None) else {
+        let Ok(robots) = robots(agent, scope, allow_loopback, pinned.as_deref()) else {
             return (Vec::new(), Vec::new());
         };
         let delay = robots
@@ -234,7 +236,6 @@ impl Client {
             .and_then(|r| r.delay)
             .map(|d| Duration::from_secs_f32(d.clamp(0.0, 60.0)))
             .filter(|d| !d.is_zero());
-        let pinned = pinned_host_for(scope).map(|h| vec![h]);
         let max_requests = room.saturating_mul(REQUEST_MULTIPLIER);
         let mut seen: HashSet<String> = known.clone();
         let (mut out, mut empty) = (Vec::new(), Vec::new());

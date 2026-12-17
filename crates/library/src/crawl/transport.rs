@@ -11,6 +11,8 @@ pub(super) const AGENT: &str =
 pub(super) const MAX_BYTES: u64 = 8 * 1024 * 1024;
 /// Most nested sub-sitemaps fetched from a sitemap index.
 pub(super) const MAX_SUB_SITEMAPS: usize = 16;
+/// Most `<loc>` URLs collected across a sitemap and its nested sub-sitemaps.
+pub(super) const MAX_SITEMAP_URLS: usize = 50_000;
 
 pub struct Options<'a> {
     pub start: &'a str,

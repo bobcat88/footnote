@@ -1,8 +1,9 @@
 use super::html::{quarantine_reason, sanitize_raw_markdown};
 use super::transport::{
-    Fetch, MAX_BYTES, MAX_SUB_SITEMAPS, call_validated, fetch, get, page, retry_after,
+    Fetch, MAX_BYTES, MAX_SITEMAP_URLS, MAX_SUB_SITEMAPS, call_validated, fetch, get, page,
+    retry_after,
 };
-use super::urls::{links, normalize, scope_dir};
+use super::urls::{links, normalize, same_origin, scope_dir};
 use super::{
     Duration, HashMap, HashSet, OnceLock, Path, QuarantinedPage, Result, Url, Value, fs, json,
     thread,
@@ -37,22 +38,28 @@ pub(super) fn sitemap(
     }
     let mut entries = Vec::new();
     let mut sub_urls = Vec::new();
+    let mut direct_count = 0usize;
     for c in loc.captures_iter(&xml) {
         let Ok(u) = Url::parse(&c[1]) else { continue };
         if u.path().ends_with(".xml") {
-            if u.host_str() != root.host_str() || sub_urls.len() >= MAX_SUB_SITEMAPS {
+            if !same_origin(&u, root) || sub_urls.len() >= MAX_SUB_SITEMAPS {
                 continue;
             }
             let idx = sub_urls.len();
             sub_urls.push(u);
             entries.push(SitemapEntry::Sub(idx));
         } else {
+            if direct_count >= MAX_SITEMAP_URLS {
+                break;
+            }
+            direct_count += 1;
             entries.push(SitemapEntry::Direct(u));
         }
     }
     let mut sub_results: Vec<Vec<Url>> = vec![Vec::new(); sub_urls.len()];
-    if !sub_urls.is_empty() {
+    if !sub_urls.is_empty() && direct_count < MAX_SITEMAP_URLS {
         let next_idx = std::sync::atomic::AtomicUsize::new(0);
+        let total_locs = std::sync::atomic::AtomicUsize::new(direct_count);
         let workers = max_concurrency.min(sub_urls.len());
         let results = thread::scope(|scope| {
             let handles: Vec<_> = (0..workers)
@@ -60,15 +67,28 @@ pub(super) fn sitemap(
                     scope.spawn(|| {
                         let mut local = Vec::new();
                         loop {
+                            if total_locs.load(std::sync::atomic::Ordering::Relaxed)
+                                >= MAX_SITEMAP_URLS
+                            {
+                                break;
+                            }
                             let idx = next_idx.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                             let Some(u) = sub_urls.get(idx) else {
                                 break;
                             };
                             if let Some((inner, _, _)) = get_sitemap(u) {
-                                let urls = loc
-                                    .captures_iter(&inner)
-                                    .filter_map(|c| Url::parse(&c[1]).ok())
-                                    .collect();
+                                let mut urls = Vec::new();
+                                for c in loc.captures_iter(&inner) {
+                                    let Ok(parsed) = Url::parse(&c[1]) else {
+                                        continue;
+                                    };
+                                    if total_locs.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+                                        >= MAX_SITEMAP_URLS
+                                    {
+                                        break;
+                                    }
+                                    urls.push(parsed);
+                                }
                                 local.push((idx, urls));
                             }
                         }
@@ -86,9 +106,19 @@ pub(super) fn sitemap(
         }
     }
     for entry in entries {
+        if out.len() >= MAX_SITEMAP_URLS {
+            break;
+        }
         match entry {
             SitemapEntry::Direct(url) => out.push(url),
-            SitemapEntry::Sub(idx) => out.extend(std::mem::take(&mut sub_results[idx])),
+            SitemapEntry::Sub(idx) => {
+                let remaining = MAX_SITEMAP_URLS.saturating_sub(out.len());
+                out.extend(
+                    std::mem::take(&mut sub_results[idx])
+                        .into_iter()
+                        .take(remaining),
+                );
+            }
         }
     }
     out.into_iter().map(normalize).collect()

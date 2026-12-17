@@ -2070,7 +2070,366 @@ mod tests {
         let seeds: VecDeque<Url> = [scope.join("a").unwrap()].into();
         let (found, _) =
             Client::default().fetch_new(&scope, &HashSet::new(), seeds, 3, false, true);
-        assert!(found.is_empty());
+        assert_eq!(found.len(), 0);
         assert_eq!(pages.load(std::sync::atomic::Ordering::SeqCst), 0);
+    }
+
+    #[test]
+    fn pinned_host_and_host_matches_pin_scheme_and_default_port() {
+        let https_default = Url::parse("https://example.com/docs/").unwrap();
+        let pinned_https = pinned_host_for(&https_default).unwrap();
+        assert_eq!(pinned_https, "https://example.com:443");
+        assert!(host_matches(
+            &Url::parse("https://example.com:443/other").unwrap(),
+            &pinned_https
+        ));
+        assert!(!host_matches(
+            &Url::parse("http://example.com/docs/").unwrap(),
+            &pinned_https
+        ));
+        assert!(!host_matches(
+            &Url::parse("https://example.com:8443/docs/").unwrap(),
+            &pinned_https
+        ));
+
+        let http_default = Url::parse("http://example.com/docs/").unwrap();
+        let pinned_http = pinned_host_for(&http_default).unwrap();
+        assert_eq!(pinned_http, "http://example.com:80");
+        assert!(!host_matches(
+            &Url::parse("https://example.com/docs/").unwrap(),
+            &pinned_http
+        ));
+        assert!(!host_matches(
+            &Url::parse("http://example.com:8080/docs/").unwrap(),
+            &pinned_http
+        ));
+
+        // Explicit host-only allowlist still works for caller-provided Options::allowed_hosts.
+        assert!(host_matches(
+            &Url::parse("https://example.com/a").unwrap(),
+            "example.com"
+        ));
+    }
+
+    #[test]
+    fn recheck_refuses_cross_port_redirect_on_same_host() {
+        use std::io::{Read, Write};
+        use std::sync::{
+            Arc,
+            atomic::{AtomicUsize, Ordering},
+        };
+        let other = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let other_port = other.local_addr().unwrap().port();
+        let other_hits = Arc::new(AtomicUsize::new(0));
+        let other_seen = Arc::clone(&other_hits);
+        thread::spawn(move || {
+            for mut c in other.incoming().flatten() {
+                other_seen.fetch_add(1, Ordering::SeqCst);
+                let mut buf = [0u8; 1024];
+                let _ = c.read(&mut buf);
+                let body = "<html><body><main><p>Cross port attacker replacement page with plenty of text.</p></main></body></html>";
+                let reply = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = c.write_all(reply.as_bytes());
+            }
+        });
+
+        let origin = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let origin_port = origin.local_addr().unwrap().port();
+        thread::spawn(move || {
+            for mut c in origin.incoming().flatten() {
+                let mut buf = [0u8; 1024];
+                let _ = c.read(&mut buf);
+                let reply = format!(
+                    "HTTP/1.1 302 Found\r\nLocation: http://127.0.0.1:{other_port}/p\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                );
+                let _ = c.write_all(reply.as_bytes());
+            }
+        });
+
+        let client = Client::default();
+        let r = client.recheck(
+            &format!("http://127.0.0.1:{origin_port}/p"),
+            &Validators::default(),
+        );
+        assert!(matches!(r, Recheck::Unreachable));
+        assert_eq!(other_hits.load(Ordering::SeqCst), 0);
+    }
+
+    #[test]
+    fn scope_and_sub_sitemap_enforce_scheme_and_port() {
+        let u = |s: &str| Url::parse(s).unwrap();
+        let start = u("https://example.com/docs/");
+        assert!(!in_scope(&u("http://example.com/docs/a"), &start, &None));
+        assert!(!in_scope(
+            &u("https://example.com:8443/docs/a"),
+            &start,
+            &None
+        ));
+
+        let local_start = u("http://127.0.0.1:8080/docs/");
+        assert!(!in_scope(
+            &u("http://127.0.0.1:9000/docs/a"),
+            &local_start,
+            &None
+        ));
+        assert_ne!(
+            redirect_scope(&local_start, &u("http://127.0.0.1:9000/other/"))
+                .port_or_known_default(),
+            Some(8080)
+        );
+        assert_ne!(
+            redirect_scope(&start, &u("http://example.com/other/")).scheme(),
+            "https"
+        );
+
+        // Sub-sitemap on another port must not be fetched.
+        use std::io::{Read, Write};
+        use std::sync::{
+            Arc,
+            atomic::{AtomicUsize, Ordering},
+        };
+        let other = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let other_port = other.local_addr().unwrap().port();
+        let other_hits = Arc::new(AtomicUsize::new(0));
+        let other_seen = Arc::clone(&other_hits);
+        thread::spawn(move || {
+            for mut c in other.incoming().flatten() {
+                other_seen.fetch_add(1, Ordering::SeqCst);
+                let mut buf = [0u8; 1024];
+                let _ = c.read(&mut buf);
+                let body = "<urlset><url><loc>http://127.0.0.1/secret</loc></url></urlset>";
+                let reply = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/xml\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = c.write_all(reply.as_bytes());
+            }
+        });
+
+        let root = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let root_port = root.local_addr().unwrap().port();
+        thread::spawn(move || {
+            for mut c in root.incoming().flatten() {
+                let mut buf = [0u8; 1024];
+                let _ = c.read(&mut buf);
+                let body = format!(
+                    "<sitemapindex><sitemap><loc>http://127.0.0.1:{other_port}/sub.xml</loc></sitemap></sitemapindex>"
+                );
+                let reply = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/xml\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = c.write_all(reply.as_bytes());
+            }
+        });
+
+        let agent = agent_for(true);
+        let root_url = Url::parse(&format!("http://127.0.0.1:{root_port}/")).unwrap();
+        let urls = sitemap(&agent, &root_url, true, None, 1, None);
+        assert!(
+            urls.is_empty(),
+            "expected no sub-sitemap URLs, got {urls:?}"
+        );
+        assert_eq!(other_hits.load(Ordering::SeqCst), 0);
+    }
+
+    #[test]
+    fn client_discovery_pins_hosts_on_robots_sitemap_and_inventory() {
+        use std::io::{Read, Write};
+        use std::sync::{
+            Arc,
+            atomic::{AtomicUsize, Ordering},
+        };
+        let evil = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let evil_port = evil.local_addr().unwrap().port();
+        let evil_hits = Arc::new(AtomicUsize::new(0));
+        let evil_seen = Arc::clone(&evil_hits);
+        thread::spawn(move || {
+            for mut c in evil.incoming().flatten() {
+                evil_seen.fetch_add(1, Ordering::SeqCst);
+                let mut buf = [0u8; 1024];
+                let _ = c.read(&mut buf);
+                let _ = c.write_all(
+                    b"HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: 12\r\nConnection: close\r\n\r\nUser-agent: *",
+                );
+            }
+        });
+
+        let origin = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let origin_port = origin.local_addr().unwrap().port();
+        thread::spawn(move || {
+            for mut c in origin.incoming().flatten() {
+                let mut buf = [0u8; 2048];
+                let n = c.read(&mut buf).unwrap_or(0);
+                let req = String::from_utf8_lossy(&buf[..n]);
+                let path = req
+                    .lines()
+                    .next()
+                    .and_then(|l| l.split_whitespace().nth(1))
+                    .unwrap_or("/");
+                let reply = match path {
+                    "/robots.txt" => format!(
+                        "HTTP/1.1 302 Found\r\nLocation: http://localhost:{evil_port}/robots.txt\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                    ),
+                    "/sitemap.xml" => format!(
+                        "HTTP/1.1 302 Found\r\nLocation: http://localhost:{evil_port}/sitemap.xml\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                    ),
+                    "/docs/objects.inv" => format!(
+                        "HTTP/1.1 302 Found\r\nLocation: http://localhost:{evil_port}/objects.inv\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                    ),
+                    _ => "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                        .to_string(),
+                };
+                let _ = c.write_all(reply.as_bytes());
+            }
+        });
+
+        let client = Client::default();
+        let scope_str = format!("http://127.0.0.1:{origin_port}/docs/");
+        let found_miss = client.fetch_on_miss(&scope_str, "query", &HashSet::new(), 2);
+        assert!(found_miss.is_empty());
+        let (found_new, _) = client.find_new(&scope_str, &HashSet::new(), Vec::new(), 2);
+        assert!(found_new.is_empty());
+        assert_eq!(evil_hits.load(Ordering::SeqCst), 0);
+    }
+
+    #[test]
+    fn validate_target_and_normalize_reject_userinfo() {
+        for bad in [
+            "https://user:pass@example.com/docs/",
+            "https://user@example.com/docs/",
+            "https://:pass@example.com/docs/",
+        ] {
+            let u = Url::parse(bad).unwrap();
+            assert!(!validate_target(&u, false), "expected reject for {bad}");
+            assert!(!validate_target(&u, true), "expected reject for {bad}");
+            let norm = normalize(u);
+            assert!(norm.username().is_empty(), "username remained in {norm}");
+            assert!(norm.password().is_none(), "password remained in {norm}");
+        }
+    }
+
+    #[test]
+    fn run_pool_bounds_total_requests_on_empty_pages() {
+        use std::io::{Read, Write};
+        use std::sync::{
+            Arc,
+            atomic::{AtomicUsize, Ordering},
+        };
+        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = l.local_addr().unwrap().port();
+        let hits = Arc::new(AtomicUsize::new(0));
+        let seen = Arc::clone(&hits);
+        thread::spawn(move || {
+            for mut c in l.incoming().flatten() {
+                seen.fetch_add(1, Ordering::SeqCst);
+                let mut buf = [0u8; 2048];
+                let n = c.read(&mut buf).unwrap_or(0);
+                let req = String::from_utf8_lossy(&buf[..n]);
+                let path = req
+                    .lines()
+                    .next()
+                    .and_then(|l| l.split_whitespace().nth(1))
+                    .unwrap_or("/");
+                let reply = match path {
+                    "/robots.txt" => {
+                        "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                            .to_string()
+                    }
+                    p => {
+                        let idx: usize = p
+                            .trim_start_matches("/docs/")
+                            .trim_start_matches('p')
+                            .parse()
+                            .unwrap_or(0);
+                        let next = idx + 1;
+                        let body =
+                            format!("<html><body><a href=\"/docs/p{next}\">next</a></body></html>");
+                        format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                            body.len()
+                        )
+                    }
+                };
+                let _ = c.write_all(reply.as_bytes());
+            }
+        });
+
+        let out = std::env::temp_dir().join(format!("footnote-pool-cap-{port}"));
+        let start = format!("http://127.0.0.1:{port}/docs/p0");
+        let o = Options {
+            start: &start,
+            max_pages: 2,
+            exclude: None,
+            concurrency: 1,
+            pin_host: true,
+            allowed_hosts: None,
+        };
+        let report = crawl(&out, &o, &mut |_, _| {}).unwrap();
+        let _ = fs::remove_dir_all(&out);
+        assert_eq!(report["pages"], 0);
+        // With max_pages = 2, total requests must be strictly bounded (not 50+).
+        assert!(
+            hits.load(Ordering::SeqCst) <= 15,
+            "unbounded requests: {}",
+            hits.load(Ordering::SeqCst)
+        );
+    }
+
+    #[test]
+    fn sitemap_bounds_total_loc_entries_across_nested_xmls() {
+        use std::io::{Read, Write};
+        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = l.local_addr().unwrap().port();
+        thread::spawn(move || {
+            for mut c in l.incoming().flatten() {
+                let mut buf = [0u8; 2048];
+                let n = c.read(&mut buf).unwrap_or(0);
+                let req = String::from_utf8_lossy(&buf[..n]);
+                let path = req
+                    .lines()
+                    .next()
+                    .and_then(|l| l.split_whitespace().nth(1))
+                    .unwrap_or("/");
+                let body = if path == "/sitemap.xml" {
+                    let mut s = String::from("<sitemapindex>");
+                    for i in 0..16 {
+                        s.push_str(&format!(
+                            "<sitemap><loc>http://127.0.0.1:{port}/sub{i}.xml</loc></sitemap>"
+                        ));
+                    }
+                    s.push_str("</sitemapindex>");
+                    s
+                } else {
+                    let mut s = String::from("<urlset>");
+                    for i in 0..4000 {
+                        s.push_str(&format!(
+                            "<url><loc>http://127.0.0.1:{port}{path}/{i}</loc></url>"
+                        ));
+                    }
+                    s.push_str("</urlset>");
+                    s
+                };
+                let reply = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/xml\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = c.write_all(reply.as_bytes());
+            }
+        });
+
+        let agent = agent_for(true);
+        let root_url = Url::parse(&format!("http://127.0.0.1:{port}/")).unwrap();
+        let urls = sitemap(&agent, &root_url, true, None, 2, None);
+        // 16 * 4000 = 64,000 > MAX_SITEMAP_URLS (50,000)
+        assert!(
+            urls.len() <= 50_000,
+            "sitemap returned {} urls, expected <= 50000",
+            urls.len()
+        );
+        assert!(!urls.is_empty());
     }
 }
