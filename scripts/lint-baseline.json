@@ -13,7 +13,6 @@
     "crates/search/src/lexical/fs.rs": 1,
     "crates/search/src/lexical/mod.rs": 2,
     "src/app.rs": 1,
-    "src/daemon.rs": 1,
     "src/docs/ingest.rs": 1,
     "src/docs/store.rs": 2,
     "src/install.rs": 1,

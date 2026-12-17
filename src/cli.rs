@@ -346,7 +346,8 @@ pub(crate) enum Action {
         /// Daemon mode: do not record an audit log.
         #[arg(long)]
         no_audit: bool,
-        /// Daemon mode: exit after this many seconds with no session open (a daemon started on demand).
+        /// Daemon mode: unload idle models and code graphs after this many seconds (default 1800).
+        /// Setting this also exits the daemon after that long without open sessions.
         #[arg(long)]
         idle_seconds: Option<u64>,
     },

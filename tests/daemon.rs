@@ -273,6 +273,9 @@ fn the_hook_recalls_through_a_resident_daemon_that_leaves_when_idle() {
         daemon.kill().unwrap();
         panic!("daemon still running after its idle time");
     }
+    for name in ["daemon.pid", "daemon.identity", "daemon.endpoint"] {
+        assert!(!state.join(name).exists(), "left {name} after idle exit");
+    }
     let spans: Vec<Value> = std::fs::read_to_string(state.join("metrics.jsonl"))
         .unwrap()
         .lines()
@@ -298,6 +301,11 @@ fn a_daemon_leaves_once_its_binary_is_replaced() {
         .path()
         .join(format!("footnote{}", std::env::consts::EXE_SUFFIX));
     fs::copy(assert_cmd::cargo::cargo_bin!("footnote"), &exe).unwrap();
+    let state_dir = t.path().join("state");
+    fs::create_dir(&state_dir).unwrap();
+    let sentinel = t.path().join("original");
+    fs::write(&sentinel, "untouched").unwrap();
+    fs::hard_link(&sentinel, state_dir.join("daemon.endpoint")).unwrap();
     let mut daemon = Std::new(&exe)
         .env("FOOTNOTE_STATE_DIR", t.path().join("state"))
         .arg("--db")
@@ -309,9 +317,10 @@ fn a_daemon_leaves_once_its_binary_is_replaced() {
         .spawn()
         .unwrap();
     // Started once it has published its endpoint (a socket file on Unix); it must still be running then.
-    let state_dir = t.path().join("state");
     wait_until(std::time::Duration::from_secs(60), || {
-        daemon.try_wait().unwrap().is_some() || state_dir.join("daemon.endpoint").exists()
+        daemon.try_wait().unwrap().is_some()
+            || fs::read_to_string(state_dir.join("daemon.endpoint"))
+                .is_ok_and(|s| s.starts_with("footnote-"))
     });
     assert!(daemon.try_wait().unwrap().is_none(), "daemon did not start");
 
@@ -327,6 +336,178 @@ fn a_daemon_leaves_once_its_binary_is_replaced() {
         daemon.kill().unwrap();
         panic!("daemon still serving the old build after the update");
     }
+    assert_eq!(fs::read_to_string(sentinel).unwrap(), "untouched");
+    for name in ["daemon.pid", "daemon.identity", "daemon.endpoint"] {
+        assert!(!state_dir.join(name).exists(), "left {name} after update");
+    }
+}
+
+#[test]
+fn private_state_precedes_even_a_failed_token_load() {
+    let t = tmp();
+    let state = t.path().join("state");
+    fs::create_dir(&state).unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&state, fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    fs::write(state.join("daemon.token"), "bad").unwrap();
+    bin()
+        .env("FOOTNOTE_STATE_DIR", &state)
+        .arg("--db")
+        .arg(t.path().join("memory.db"))
+        .args(["serve", "--mcp", "--daemon", "--no-audit"])
+        .assert()
+        .failure();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        assert_eq!(
+            fs::metadata(&state).unwrap().permissions().mode() & 0o077,
+            0
+        );
+    }
+    #[cfg(windows)]
+    {
+        let acl = std::process::Command::new("icacls")
+            .arg(&state)
+            .output()
+            .unwrap();
+        assert!(acl.status.success());
+        assert!(!String::from_utf8_lossy(&acl.stdout).contains("(I)"));
+    }
+    assert!(!state.join("daemon.endpoint").exists());
+}
+
+/// Run a real proxy with stdin kept open across a transport failure.
+fn with_relay(check: impl FnOnce(&mut std::process::Child, &mut std::process::Child)) {
+    use std::process::{Child, Command, Stdio};
+    struct Stop(Child);
+    impl Drop for Stop {
+        fn drop(&mut self) {
+            let _ = self.0.kill();
+            let _ = self.0.wait();
+        }
+    }
+    let t = tmp();
+    let db = fixture(&t);
+    let state = t.path().join("state");
+    fs::create_dir(&state).unwrap();
+    fs::write(state.join("memory.json"), r#"{"resident":false}"#).unwrap();
+    let footnote = || {
+        let mut c = Command::new(assert_cmd::cargo::cargo_bin!("footnote"));
+        c.env("FOOTNOTE_STATE_DIR", &state).arg("--db").arg(&db);
+        c
+    };
+    let mut daemon = Stop(
+        footnote()
+            .args(["serve", "--mcp", "--daemon", "--no-audit"])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap(),
+    );
+    assert!(wait_until(std::time::Duration::from_secs(30), || state
+        .join("daemon.endpoint")
+        .exists()));
+    let mut proxy = Stop(
+        footnote()
+            .arg("mcp")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap(),
+    );
+    use std::io::{BufRead, Write};
+    writeln!(
+        proxy.0.stdin.as_mut().unwrap(),
+        "{}",
+        serde_json::json!({"id":1,"method":"ping"})
+    )
+    .unwrap();
+    let mut reply = String::new();
+    std::io::BufReader::new(proxy.0.stdout.as_mut().unwrap())
+        .read_line(&mut reply)
+        .unwrap();
+    assert_eq!(serde_json::from_str::<Value>(&reply).unwrap()["id"], 1);
+    check(&mut daemon.0, &mut proxy.0);
+}
+
+#[test]
+fn nested_id_does_not_delay_relay_eof() {
+    use std::io::Write;
+    with_relay(|_, proxy| {
+        writeln!(
+            proxy.stdin.take().unwrap(),
+            "{}",
+            serde_json::json!({"method":"notifications/progress","params":{"id":2}})
+        )
+        .unwrap();
+        assert!(wait_until(std::time::Duration::from_secs(2), || proxy
+            .try_wait()
+            .unwrap()
+            .is_some_and(|s| s.success())));
+    });
+}
+
+#[test]
+fn closed_stdout_stops_relay_with_stdin_open() {
+    use std::io::Write;
+    with_relay(|_, proxy| {
+        drop(proxy.stdout.take());
+        writeln!(
+            proxy.stdin.as_mut().unwrap(),
+            "{}",
+            serde_json::json!({"id":2,"method":"ping"})
+        )
+        .unwrap();
+        assert!(wait_until(std::time::Duration::from_secs(5), || proxy
+            .try_wait()
+            .unwrap()
+            .is_some_and(|s| s.success())));
+    });
+}
+
+#[test]
+fn daemon_eof_wakes_relay_with_stdin_open() {
+    use std::io::{BufRead, BufReader};
+    with_relay(|daemon, proxy| {
+        daemon.kill().unwrap();
+        daemon.wait().unwrap();
+        let err = proxy.stderr.take().unwrap();
+        let (send, recv) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            for line in BufReader::new(err).lines().map_while(Result::ok) {
+                if line.contains("serving in-process") {
+                    let _ = send.send(());
+                    break;
+                }
+            }
+        });
+        recv.recv_timeout(std::time::Duration::from_secs(5))
+            .unwrap();
+        // An unterminated final request consumes EOF while reading its line.
+        // The next read must still see EOF after falling back in-process.
+        use std::io::Write;
+        proxy
+            .stdin
+            .take()
+            .unwrap()
+            .write_all(br#"{"id":2,"method":"ping"}"#)
+            .unwrap();
+        assert!(wait_until(std::time::Duration::from_secs(5), || proxy
+            .try_wait()
+            .unwrap()
+            .is_some_and(|s| s.success())));
+        let mut reply = String::new();
+        BufReader::new(proxy.stdout.take().unwrap())
+            .read_line(&mut reply)
+            .unwrap();
+        assert_eq!(serde_json::from_str::<Value>(&reply).unwrap()["id"], 2);
+    });
 }
 
 /// An agent's relay outlives its daemon: once the daemon stops (an install replacing the binary, a crash), the
@@ -811,10 +992,9 @@ fn an_agent_started_without_a_daemon_starts_one_and_uses_it() {
     output.read_line(&mut line).unwrap();
     let v: Value = serde_json::from_str(&line).unwrap_or_else(|_| panic!("reply: {line:?}"));
     assert!(v["result"]["tools"].is_array(), "{v}");
-    assert!(
-        state.join("daemon.pid").exists(),
-        "no daemon was started for this corpus"
-    );
+    // Capture the PID while the open session keeps the daemon alive.
+    let pid =
+        fs::read_to_string(state.join("daemon.pid")).expect("no daemon started for this corpus");
     drop(input);
     let done = mcp.wait_with_output().unwrap();
     assert!(done.status.success(), "{done:?}");
@@ -823,7 +1003,6 @@ fn an_agent_started_without_a_daemon_starts_one_and_uses_it() {
         "the session was not served by the daemon: {done:?}"
     );
     // The daemon leaves after its idle time: nothing stays behind.
-    let pid = fs::read_to_string(state.join("daemon.pid")).unwrap();
     let alive = || {
         if cfg!(windows) {
             let o = Std::new("tasklist")

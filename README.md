@@ -217,7 +217,7 @@ Footnote assumes retrieved text is **untrusted data** that may contain prompt in
   4. Memory cleaning, every 7 days at a session start: Footnote asks your own agent's model, through that agent's CLI and sign-in, to tidy up to 400 project memories (each cut to 300 characters; never conversations, global or personal memories). It is the one scheduled call that carries your content. Turn it off with `footnote config set memory.clean_days 0`.
 
   The full list, with where each call goes, is on the wiki's [Privacy and data](docs/wiki/Privacy-and-data.md#network-calls-and-how-to-turn-them-off) page.
-- **Private local state:** User-only permissions/ACLs for state, HMAC daemon handshake, and a tamper-evident audit log (`footnote audit verify`). New keyed records authenticate the full entry. See [audit log compatibility and verification limits](SECURITY.md#audit-log).
+- **Private local state.** Footnote restricts the state folder to your account. The daemon checks the connecting process's Windows user SID or Unix effective UID and requires both sides to prove they hold the same token using HMAC. Verify the tamper-evident audit log with `footnote audit verify`. New keyed records authenticate the full entry. See [audit log compatibility and verification limits](SECURITY.md#audit-log).
 
 ---
 

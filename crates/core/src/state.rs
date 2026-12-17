@@ -258,18 +258,36 @@ fn to_wide_os(s: &std::ffi::OsStr) -> Result<Vec<u16>> {
 }
 
 #[cfg(windows)]
-fn current_user_sid_string() -> Result<String> {
+pub fn current_user_sid_string() -> Result<String> {
+    // SAFETY: this pseudo-handle is always valid for our own process.
+    process_user_sid(unsafe { windows_sys::Win32::System::Threading::GetCurrentProcess() })
+}
+
+/// Resolve the owner of the process identified by the OS on a local pipe.
+#[cfg(windows)]
+pub fn process_user_sid_string(pid: u32) -> Result<String> {
+    use windows_sys::Win32::System::Threading::{OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION};
+    // SAFETY: OpenProcess accepts any PID. Only a successful handle is owned.
+    let process = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid) };
+    if process.is_null() {
+        return Err(std::io::Error::last_os_error()).context("open pipe peer process");
+    }
+    let process = OwnedHandle(process);
+    process_user_sid(process.0)
+}
+
+#[cfg(windows)]
+fn process_user_sid(process: windows_sys::Win32::Foundation::HANDLE) -> Result<String> {
     use windows_sys::Win32::Foundation::{ERROR_INSUFFICIENT_BUFFER, GetLastError, HANDLE};
     use windows_sys::Win32::Security::Authorization::ConvertSidToStringSidW;
     use windows_sys::Win32::Security::{GetTokenInformation, TOKEN_QUERY, TOKEN_USER, TokenUser};
-    use windows_sys::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
+    use windows_sys::Win32::System::Threading::OpenProcessToken;
     use windows_sys::core::PWSTR;
 
     let mut token_raw: HANDLE = std::ptr::null_mut();
-    // SAFETY: `GetCurrentProcess` returns a pseudo-handle valid for the current process,
-    // and `token_raw` is a valid out-pointer.
-    if unsafe { OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &raw mut token_raw) } == 0 {
-        return Err(std::io::Error::last_os_error()).context("open current process token");
+    // SAFETY: the caller keeps the process handle live and token_raw is a valid out-pointer.
+    if unsafe { OpenProcessToken(process, TOKEN_QUERY, &raw mut token_raw) } == 0 {
+        return Err(std::io::Error::last_os_error()).context("open process token");
     }
     let token = OwnedHandle(token_raw);
 
@@ -774,6 +792,8 @@ pub fn load_or_create_key() -> Result<PathBuf> {
 /// read this same file, so the handshake needs no user action.
 pub fn load_or_create_token() -> Result<String> {
     let path = token_path()?;
+    ensure_parent(&path)?;
+    fix_private_dir(path.parent().context("missing daemon token directory")?)?;
     write_private_lazy(&path, || {
         Ok(std::borrow::Cow::Owned(random_hex(32)?.into_bytes()))
     })?;

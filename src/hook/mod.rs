@@ -234,7 +234,7 @@ impl Default for Settings {
             every_steps: 25,
             recall_limit: 4, // short lines (#242) leave room for one more
             resident: true,
-            idle_seconds: 1800,
+            idle_seconds: crate::daemon::DEFAULT_IDLE_SECONDS,
             infer_tags: false,
             follow_up_recall: false,
             skills: false,

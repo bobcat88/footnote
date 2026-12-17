@@ -38,6 +38,24 @@ const MAX_LINE: usize = 1_000_000;
 pub static IN_FLIGHT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 /// When the last request finished (Unix seconds), so the daemon can drop its models after `idle_seconds` without use.
 pub static LAST_REQUEST: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+struct RequestGuard;
+
+impl RequestGuard {
+    fn enter() -> Self {
+        IN_FLIGHT.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        Self
+    }
+}
+
+impl Drop for RequestGuard {
+    fn drop(&mut self) {
+        use std::sync::atomic::Ordering::SeqCst;
+        LAST_REQUEST.store(footnote_core::now_secs(), SeqCst);
+        IN_FLIGHT.fetch_sub(1, SeqCst);
+    }
+}
+
 /// Mirrors the CLI response cap in `app::run`.
 const MAX_RESPONSE: usize = 256_000;
 /// Mirrors the `app::search` query bound.
@@ -359,7 +377,7 @@ pub fn session_loop<R: BufRead, W: Write>(
                 continue;
             }
         };
-        IN_FLIGHT.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        let _request = RequestGuard::enter();
         // One span per request (#517): `daemon.<method>` on the shared daemon, `serve.<method>` in-process. A tool call also
         // writes `mcp.<tool>`; this one adds the transport and the JSON-RPC envelope around it.
         let span = crate::metrics::Span::begin(|| {
@@ -375,13 +393,9 @@ pub fn session_loop<R: BufRead, W: Write>(
         if let Some(span) = span {
             span.finish(response.as_ref().is_none_or(|r| span_ok(&request, r)));
         }
-        let sent = response.map_or(Ok(()), |r| emit(out, &r));
-        IN_FLIGHT.fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
-        LAST_REQUEST.store(
-            footnote_core::now_secs(),
-            std::sync::atomic::Ordering::SeqCst,
-        );
-        sent?;
+        if let Some(response) = response {
+            emit(out, &response)?;
+        }
     }
     Ok(())
 }
@@ -698,9 +712,6 @@ fn handle(
         ));
     };
     let params = object.get("params").cloned().unwrap_or(Value::Null);
-    if method.starts_with("notifications/") {
-        return None;
-    }
     Some(match method {
         "initialize" => {
             if let Some(name) = clean_meta_value(params["clientInfo"]["name"].as_str())
