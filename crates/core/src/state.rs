@@ -74,23 +74,38 @@ pub fn append_line_capped(path: &Path, line: &str, cap: u64) -> std::io::Result<
     append_line(path, line)
 }
 
-/// Discard bytes up to and including the next newline using only `reader`'s internal buffer.
-pub(crate) fn discard_until_newline<R: std::io::BufRead>(reader: &mut R) -> std::io::Result<u64> {
+/// Discard bytes up to and including the next newline using only `reader`'s internal buffer,
+/// returning `Ok(None)` if more than `max_bytes` are read without seeing `\n`.
+pub fn discard_until_newline_bounded<R: std::io::BufRead>(
+    reader: &mut R,
+    max_bytes: u64,
+) -> std::io::Result<Option<u64>> {
     let mut discarded = 0_u64;
     loop {
         let chunk = reader.fill_buf()?;
         if chunk.is_empty() {
-            return Ok(discarded);
+            return Ok(Some(discarded));
         }
         if let Some(pos) = chunk.iter().position(|&b| b == b'\n') {
             let step = pos + 1;
+            if discarded.saturating_add(step as u64) > max_bytes {
+                return Ok(None);
+            }
             reader.consume(step);
-            return Ok(discarded + step as u64);
+            return Ok(Some(discarded + step as u64));
         }
         let len = chunk.len();
+        if discarded.saturating_add(len as u64) > max_bytes {
+            return Ok(None);
+        }
         reader.consume(len);
         discarded += len as u64;
     }
+}
+
+/// Discard bytes up to and including the next newline using only `reader`'s internal buffer.
+pub(crate) fn discard_until_newline<R: std::io::BufRead>(reader: &mut R) -> std::io::Result<u64> {
+    discard_until_newline_bounded(reader, u64::MAX).map(|n| n.unwrap_or(u64::MAX))
 }
 
 pub fn audit_path() -> Result<PathBuf> {

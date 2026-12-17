@@ -1483,6 +1483,7 @@ pub fn parse_mcp_options(
     db: &Path,
     args: &Value,
     session_project: Option<&str>,
+    session_root: Option<&Path>,
     allow_fs_read: impl Fn(&Path) -> bool,
 ) -> Result<PackOptions> {
     if let Some(obj) = args.as_object() {
@@ -1508,7 +1509,9 @@ pub fn parse_mcp_options(
     );
 
     let root = match args.get("root") {
-        None | Some(Value::Null) => std::env::current_dir()?,
+        None | Some(Value::Null) => session_root.map(Path::to_path_buf).ok_or_else(|| {
+            anyhow::anyhow!("`root` is required when the MCP session has no bound project root")
+        })?,
         Some(Value::String(s)) if !s.trim().is_empty() && s.len() <= 512 => {
             PathBuf::from(footnote_core::path_map::map_host_path(s.trim()))
         }
@@ -1560,7 +1563,7 @@ pub fn parse_mcp_options(
         _ => bail!("`format` must be \"json\" or \"markdown\""),
     };
 
-    let fs_ok = args.get("root").is_none_or(Value::is_null) || allow_fs_read(&root);
+    let fs_ok = allow_fs_read(&root);
 
     Ok(PackOptions {
         task,
@@ -1684,8 +1687,8 @@ mod tests {
 
         assert_eq!(git_touched_files(repo.path()), vec!["untracked.txt"]);
         let args = json!({"task": "Inspect changes", "root": repo.path()});
-        let opts =
-            parse_mcp_options(&repo.path().join("unused.db"), &args, None, |_| false).unwrap();
+        let opts = parse_mcp_options(&repo.path().join("unused.db"), &args, None, None, |_| false)
+            .unwrap();
         assert_eq!(build(&opts).unwrap()["files"], json!([]));
 
         run(&["config", "--local", "filter.fixture.required", "true"]);
@@ -1772,5 +1775,43 @@ mod tests {
         assert!(!blocked.exists);
         assert_eq!(blocked.lines, None);
         assert_eq!(blocked.bytes, None);
+    }
+
+    #[test]
+    fn parse_mcp_options_requires_session_root_when_omitted_or_null_and_checks_allow_fs_read() {
+        let repo = tempfile::tempdir().unwrap();
+        let db = repo.path().join("unused.db");
+
+        // Omitted and null root must error when session_root is None (never fall back to daemon CWD).
+        for args in [
+            json!({"task": "Inspect changes"}),
+            json!({"task": "Inspect changes", "root": Value::Null}),
+        ] {
+            let err = parse_mcp_options(&db, &args, None, None, |_| true).unwrap_err();
+            assert!(
+                err.to_string().contains("bound project root"),
+                "unexpected error: {err:#}"
+            );
+        }
+
+        // When session_root is present, omitted/null root uses it AND evaluates allow_fs_read unconditionally.
+        let saw_root = std::cell::RefCell::new(None);
+        let opts = parse_mcp_options(
+            &db,
+            &json!({"task": "Inspect changes", "root": Value::Null}),
+            None,
+            Some(repo.path()),
+            |p| {
+                *saw_root.borrow_mut() = Some(p.to_path_buf());
+                false
+            },
+        )
+        .unwrap();
+        assert_eq!(opts.root, repo.path());
+        assert_eq!(saw_root.borrow().as_deref(), Some(repo.path()));
+        assert!(
+            !opts.allow_fs_read,
+            "allow_fs_read must be evaluated unconditionally even when root is omitted/null"
+        );
     }
 }

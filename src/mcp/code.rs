@@ -26,13 +26,25 @@ fn log_lean_code(stats: &footnote_code::GraphReadStats) {
     crate::usage::append_lean_log(&row);
 }
 
+/// Validate `args["root"]` (or current directory when omitted/null), rejecting symlinks and
+/// returning the canonicalized path so downstream `code_db` hashes match.
+#[cfg(feature = "code")]
+fn resolve_code_root(args: &Value) -> Result<PathBuf> {
+    let raw_root = match args.get("root") {
+        None | Some(Value::Null) => std::env::current_dir()?,
+        Some(Value::String(r)) if !r.trim().is_empty() && r.len() <= 512 => {
+            std::path::PathBuf::from(footnote_core::path_map::map_host_path(r.trim()))
+        }
+        _ => bail!("`root` must be a bounded string path"),
+    };
+    footnote_core::no_links(&raw_root)?;
+    app::canonical(&raw_root)
+}
+
 /// `footnote_code`: validates the arguments, then runs one graph op or a batch on a known project.
 #[cfg(feature = "code")]
 pub(super) fn code_tool(args: &Value) -> Result<Value> {
-    let root = match args["root"].as_str() {
-        Some(r) => std::path::PathBuf::from(footnote_core::path_map::map_host_path(r)),
-        None => std::env::current_dir()?,
-    };
+    let root = resolve_code_root(args)?;
     // Only projects Footnote knows (hook-recorded or code-indexed), never any folder on the machine (#211, #345).
     if !known_project(&crate::state::state_dir()?, &root) {
         bail!(
@@ -2637,5 +2649,47 @@ other
             Some(true)
         );
         assert!(optional_bool(&json!({"callers": "yes"}), "callers").is_err());
+    }
+
+    #[cfg(feature = "code")]
+    #[test]
+    fn code_tool_rejects_symlinked_root_and_canonicalizes_parent_segments() {
+        let t = tempfile::tempdir().unwrap();
+        let real = t.path().join("real_repo");
+        let sub = real.join("sub");
+        std::fs::create_dir_all(&sub).unwrap();
+
+        let linked = t.path().join("linked_repo");
+        let created = {
+            #[cfg(windows)]
+            {
+                std::process::Command::new("cmd")
+                    .args(["/C", "mklink", "/J"])
+                    .arg(&linked)
+                    .arg(&real)
+                    .output()
+                    .is_ok_and(|o| o.status.success())
+            }
+            #[cfg(unix)]
+            {
+                std::os::unix::fs::symlink(&real, &linked).is_ok()
+            }
+        };
+        assert!(created, "creating directory link failed");
+
+        let err = code_tool(&json!({"root": linked, "op": "map"})).unwrap_err();
+        assert!(
+            err.to_string().contains("symlinks/reparse points"),
+            "symlinked root must be rejected by no_links: {err:#}"
+        );
+
+        let non_canonical = sub.join("..");
+        let resolved = resolve_code_root(&json!({"root": non_canonical})).unwrap();
+        let expected = app::canonical(&real).unwrap();
+        assert_eq!(resolved, expected);
+        assert_eq!(
+            app::code_db_in(t.path(), &resolved).unwrap(),
+            app::code_db_in(t.path(), &expected).unwrap()
+        );
     }
 }
