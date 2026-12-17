@@ -4,6 +4,10 @@
 //! Reads `CSECT`, `RSECT`, `ENTRY`, `COPY`, `CALL`, and z/OS supervisor call macros (`LINK`,
 //! `XCTL`, `ATTACH`, `LOAD` with `EP=`), ignoring `*` column-1 comments and `.*` macro comments
 //! and handling column-72 continuation lines.
+use super::mainframe::{
+    make_line_call as make_call, make_line_def as make_def, operand_slice, split_operands,
+    strip_80col_seq, unquote_single as unquote_hlasm,
+};
 use super::{Call, Def, FileFacts, cobol};
 use std::collections::HashMap;
 
@@ -33,96 +37,8 @@ struct Stmt {
     ops_col: i32,
 }
 
-/// Strip 80-column sequence numbers (cols 73-80) and detect a column-72 continuation flag.
 fn strip_seq(line: &str) -> (&str, bool) {
-    let bytes = line.as_bytes();
-    if bytes.len() > 72
-        && bytes.len() <= 80
-        && line.is_char_boundary(71)
-        && bytes[72..]
-            .iter()
-            .all(|b| b.is_ascii_digit() || b.is_ascii_whitespace())
-    {
-        let cont = !bytes[71].is_ascii_whitespace();
-        (&line[..71], cont)
-    } else if bytes.len() == 72
-        && line.is_char_boundary(71)
-        && !bytes[71].is_ascii_whitespace()
-        && bytes[70].is_ascii_whitespace()
-    {
-        (&line[..71], true)
-    } else {
-        (line, false)
-    }
-}
-
-/// Return the operand slice up to the first unquoted whitespace (where inline remarks start).
-fn operand_slice(s: &str) -> &str {
-    let mut in_quotes = false;
-    let bytes = s.as_bytes();
-    let mut i = 0;
-    while i < bytes.len() {
-        let b = bytes[i];
-        if b == b'\'' {
-            if in_quotes && bytes.get(i + 1) == Some(&b'\'') {
-                i += 2;
-                continue;
-            }
-            in_quotes = !in_quotes;
-        } else if !in_quotes && b.is_ascii_whitespace() {
-            return &s[..i];
-        }
-        i += 1;
-    }
-    s
-}
-
-/// Split operands at top-level commas (outside parentheses and single quotes).
-fn split_operands(ops: &str) -> Vec<&str> {
-    let mut out = Vec::new();
-    let mut depth = 0usize;
-    let mut in_quotes = false;
-    let mut start = 0usize;
-    let bytes = ops.as_bytes();
-    let mut i = 0;
-    while i < bytes.len() {
-        let b = bytes[i];
-        if b == b'\'' {
-            if in_quotes && bytes.get(i + 1) == Some(&b'\'') {
-                i += 2;
-                continue;
-            }
-            in_quotes = !in_quotes;
-        } else if !in_quotes {
-            match b {
-                b'(' => depth += 1,
-                b')' => depth = depth.saturating_sub(1),
-                b',' if depth == 0 => {
-                    let part = ops[start..i].trim();
-                    if !part.is_empty() {
-                        out.push(part);
-                    }
-                    start = i + 1;
-                }
-                _ => {}
-            }
-        }
-        i += 1;
-    }
-    let tail = ops[start..].trim();
-    if !tail.is_empty() {
-        out.push(tail);
-    }
-    out
-}
-
-fn unquote_hlasm(s: &str) -> String {
-    let t = s.trim();
-    if t.len() >= 2 && t.starts_with('\'') && t.ends_with('\'') {
-        t[1..t.len() - 1].replace("''", "'")
-    } else {
-        t.to_string()
-    }
+    strip_80col_seq(line, true)
 }
 
 fn is_valid_symbol(s: &str) -> bool {
@@ -301,56 +217,6 @@ fn stem_of(path: &str) -> &str {
     match name.rsplit_once('.') {
         Some((stem, _)) if !stem.is_empty() => stem,
         _ => name,
-    }
-}
-
-fn make_def(
-    name: String,
-    kind: &'static str,
-    row: i32,
-    col: i32,
-    end: i32,
-    signature: String,
-    owner: Option<String>,
-) -> Def {
-    Def {
-        name,
-        kind,
-        file: 0,
-        range: [row, col, row, end],
-        span: [row, 0, row, 1000],
-        signature,
-        owner,
-        ret: None,
-        arity: None,
-        is_test: false,
-        ctor: false,
-        class: false,
-        qualified_owner: false,
-        variant: false,
-        link: super::Link::default(),
-        decl: false,
-        min_args: None,
-        overload: String::new(),
-        ns: String::new(),
-    }
-}
-
-fn make_call(name: String, qualifier: &'static str, range: [i32; 4]) -> Call {
-    Call {
-        name,
-        qualifier: qualifier.to_string(),
-        member: false,
-        recv: None,
-        args: None,
-        within: Vec::new(),
-        file: 0,
-        range,
-        in_macro: false,
-        is_new: false,
-        module_alias: None,
-        decl: false,
-        ns: String::new(),
     }
 }
 

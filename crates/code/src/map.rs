@@ -1,0 +1,367 @@
+use super::{annotated, bridges, open_reader, origin, read, ts};
+use anyhow::{Result, bail};
+use serde_json::{Value, json};
+use std::collections::HashMap;
+use std::path::Path;
+
+/// What an outside package is for, from a hand-written list across Rust, JavaScript and Python; `None` when not listed.
+/// `server` and `mcp` mean the project is called in (it serves HTTP or MCP); the other kinds are what it calls out to.
+/// Names compare as Python packaging does (case and `_` against `-` ignored): scip-python reports `SQLAlchemy`, `PyYAML`,
+/// and rust-analyzer gives one crate as both `hyper-util` and `hyper_util`. The list grows from indexed projects (#429).
+pub(crate) fn class(package: &str) -> Option<&'static str> {
+    let name = package.to_ascii_lowercase().replace('_', "-");
+    Some(match name.as_str() {
+        "rusqlite"
+        | "sqlx"
+        | "diesel"
+        | "postgres"
+        | "tokio-postgres"
+        | "redis"
+        | "mongodb"
+        | "sled"
+        | "rocksdb"
+        | "duckdb"
+        | "libsql"
+        | "tantivy"
+        | "qdrant-client"
+        | "lancedb"
+        | "sea-orm"
+        | "pg"
+        | "mysql2"
+        | "better-sqlite3"
+        | "sqlite3"
+        | "@prisma/client"
+        | "prisma"
+        | "mongoose"
+        | "ioredis"
+        | "typeorm"
+        | "drizzle-orm"
+        | "knex"
+        | "sqlalchemy"
+        | "psycopg"
+        | "psycopg2"
+        | "pymongo"
+        | "asyncpg"
+        | "chromadb"
+        | "pinecone"
+        | "@supabase/supabase-js"
+        | "firebase-admin"
+        // A facade crate's types live in its parts: sqlx's in sqlx-core and the driver crates.
+        | "sqlx-core"
+        | "sqlx-sqlite"
+        | "sqlx-postgres"
+        | "sqlx-mysql"
+        | "fjall"
+        | "@redis/client"
+        | "@clickhouse/client"
+        | "@prisma/adapter-pg"
+        | "@prisma/extension-read-replicas"
+        | "alembic" => "database",
+        "axum" | "actix-web" | "warp" | "rocket" | "poem" | "tonic" | "express" | "fastify"
+        | "koa" | "hono" | "@nestjs/core" | "next" | "fastapi" | "flask" | "django"
+        | "starlette" | "aiohttp" | "axum-core" | "tower-http" | "uvicorn" => "server",
+        "rmcp" | "mcp-sdk" | "@modelcontextprotocol/sdk" | "@modelcontextprotocol/server" | "mcp"
+        | "fastmcp" => "mcp",
+        "reqwest" | "ureq" | "hyper" | "url" | "http" | "isahc" | "surf" | "tungstenite"
+        | "tokio-tungstenite" | "iroh" | "axios" | "node-fetch" | "undici" | "got" | "ky"
+        | "requests" | "httpx" | "urllib3" | "websockets" | "stripe" | "@aws-sdk/client-s3"
+        | "boto3" | "googleapis" | "reqwest-middleware" | "hyper-util" | "hyper-tls"
+        | "@modelcontextprotocol/client" | "kafkajs" | "paho-mqtt" | "apprise" | "curl-cffi" => {
+            "network"
+        }
+        "async-openai" | "openai" | "anthropic" | "@anthropic-ai/sdk" | "ollama-rs" | "ollama"
+        | "rig-core" | "genai" | "ort" | "llama-cpp-2" | "candle-core" | "tokenizers"
+        | "mistralrs" | "langchain" | "@langchain/core" | "transformers" | "torch"
+        | "onnxruntime" | "onnxruntime-node" | "ai" => "model",
+        "windows-sys" | "windows" | "libc" | "nix" | "walkdir" | "notify" | "dirs" | "keyring"
+        | "fs-extra" | "chokidar" | "watchdog" | "psutil" | "zstd" | "notify-types"
+        | "notify-debouncer-full" | "fs-err" | "sysinfo" | "rustix" => "system",
+        // scip-python files the Python standard library under `python-stdlib`, scip-typescript the built-in types
+        // (`Array`, `Promise`) under `typescript`, and Node's modules come as `@types/node` or `node`.
+        "std" | "core" | "alloc" | "python-stdlib" | "typescript" | "@types/node" | "node" => {
+            "standard library"
+        }
+        _ => return None,
+    })
+}
+
+/// The block a file belongs to: the first `depth` folders of its path (`.` for files at the root).
+pub(crate) fn block(path: &str, depth: usize) -> String {
+    let parts: Vec<&str> = path.split(['/', '\\']).collect();
+    let dirs = &parts[..parts.len() - 1];
+    if dirs.is_empty() {
+        ".".into()
+    } else {
+        dirs[..depth.min(dirs.len())].join("/")
+    }
+}
+
+/// What a block says it is, as its author wrote it: the `description` of the manifest in its folder (or, for a `src` or
+/// `lib` folder, its parent's). `Cargo.toml` and `package.json` only; no model writes these.
+pub(crate) fn block_description(
+    guard: &read::GuardCtx<'_>,
+    block: &str,
+) -> Option<(String, String)> {
+    // Repo-relative paths (`""` is the root) through the guarded read: block `.` is the root, never its parent, even
+    // when the root folder itself is called `src`.
+    let dir = if block == "." { "" } else { block };
+    let up = match dir.rsplit_once('/') {
+        Some((parent, "src" | "lib")) => Some(parent),
+        None if matches!(dir, "src" | "lib") => Some(""),
+        _ => None,
+    };
+    for d in std::iter::once(dir).chain(up) {
+        let at = |name: &str| {
+            if d.is_empty() {
+                name.to_string()
+            } else {
+                format!("{d}/{name}")
+            }
+        };
+        if let Ok(f) = guard.read(&at("Cargo.toml")) {
+            // The `[package]` table's `description = "..."`, read by line: enough for the one string we show.
+            let pkg = f
+                .text
+                .split("\n[")
+                .find(|s| s.starts_with("package]") || s.trim_start().starts_with("[package]"));
+            if let Some(v) = pkg.and_then(|p| {
+                p.lines().find_map(|l| {
+                    l.trim()
+                        .strip_prefix("description")?
+                        .trim()
+                        .strip_prefix('=')
+                })
+            }) {
+                let v = v.trim().trim_matches('"').trim();
+                if !v.is_empty() {
+                    return Some((v.to_string(), f.rel_path));
+                }
+            }
+        }
+        if let Ok(f) = guard.read(&at("package.json"))
+            && let Some(v) = serde_json::from_str::<Value>(&f.text)
+                .ok()
+                .and_then(|j| j["description"].as_str().map(str::to_string))
+            && !v.trim().is_empty()
+        {
+            return Some((v.trim().to_string(), f.rel_path));
+        }
+    }
+    None
+}
+
+/// A file's own one-line description: the first sentence of its leading module doc (`//!` in Rust, a module docstring in
+/// Python, a leading `/** */` in JavaScript and TypeScript), and its line count. A file the guarded read refuses or cannot
+/// find has neither: no description, `0` lines.
+pub(crate) fn file_doc(guard: &read::GuardCtx<'_>, rel: &str) -> (Option<String>, usize) {
+    let Ok(f) = guard.read(rel) else {
+        return (None, 0);
+    };
+    let lines = f.total_lines();
+    let body = f.text.trim_start_matches('\u{feff}').trim_start();
+    let text: String = if body.starts_with("//!") {
+        body.lines()
+            .take_while(|l| l.trim_start().starts_with("//!"))
+            .map(|l| l.trim_start()[3..].trim())
+            .collect::<Vec<_>>()
+            .join(" ")
+    } else if let Some(rest) = body
+        .strip_prefix("\"\"\"")
+        .or_else(|| body.strip_prefix("'''"))
+    {
+        rest.split(['"', '\''])
+            .next()
+            .unwrap_or("")
+            .split_whitespace()
+            .collect::<Vec<_>>()
+            .join(" ")
+    } else if let Some(rest) = body.strip_prefix("/**") {
+        rest.split("*/")
+            .next()
+            .unwrap_or("")
+            .lines()
+            .map(|l| l.trim().trim_start_matches('*').trim())
+            .collect::<Vec<_>>()
+            .join(" ")
+    } else {
+        String::new()
+    };
+    let text = text.replace('`', "");
+    let first = text.split_inclusive(". ").next().unwrap_or("").trim();
+    let first = first.chars().take(200).collect::<String>();
+    ((!first.is_empty()).then_some(first), lines)
+}
+
+/// How many symbol names the map lists per link.
+pub(crate) const TOP_SYMBOLS: usize = 3;
+
+/// The architecture map (see `map_inner`), with the graph's `graph` block (#415).
+pub fn map(db: &Path, depth: usize, inside: Option<&str>) -> Result<Value> {
+    annotated(db, map_inner(db, depth, inside))
+}
+
+/// The architecture map: blocks (folders, `depth` deep) with their symbols, links between blocks counted in
+/// references with the symbol names they use most, and the outside packages each block uses. With `inside`, only the
+/// files under that folder count and each file is its own block (the module level of one block, #504).
+pub(crate) fn map_inner(db: &Path, depth: usize, inside: Option<&str>) -> Result<Value> {
+    let c = open_reader(db)?;
+    let has_outside: bool = c.query_row(
+        "SELECT count(*) > 0 FROM sqlite_master WHERE name = 'outside'",
+        [],
+        |r| r.get(0),
+    )?;
+    if !has_outside {
+        bail!(
+            "this code graph was built before the architecture map; run `footnote code-index` again"
+        );
+    }
+    let root: String = c.query_row("SELECT value FROM meta WHERE key='root'", [], |r| r.get(0))?;
+    let ig = ts::load_footnote_ignore(Path::new(&root));
+    let inside = inside.map(|b| format!("{}/", b.replace('\\', "/").trim_matches('/')));
+    let mut blocks: HashMap<i64, String> = HashMap::new();
+    let mut file_paths: HashMap<i64, String> = HashMap::new();
+    let mut file_to_block: HashMap<String, String> = HashMap::new();
+    let mut q = c.prepare("SELECT id, path FROM files")?;
+    for r in q.query_map([], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?)))? {
+        let (id, p) = r?;
+        let norm = p.replace('\\', "/");
+        if ts::is_ignored_rel(&ig, &norm) {
+            continue;
+        }
+        match &inside {
+            None => {
+                let blk = block(&norm, depth);
+                file_to_block.insert(norm.clone(), blk.clone());
+                file_paths.insert(id, norm);
+                blocks.insert(id, blk);
+            }
+            Some(pre) => {
+                if norm.starts_with(pre.as_str()) {
+                    file_to_block.insert(norm.clone(), norm.clone());
+                    file_paths.insert(id, norm.clone());
+                    blocks.insert(id, norm);
+                }
+            }
+        }
+    }
+    if let Some(pre) = &inside
+        && blocks.is_empty()
+    {
+        bail!("no indexed file under {pre}");
+    }
+    let rows = |sql: &str| -> Result<Vec<(i64, i64, i64)>> {
+        Ok(c.prepare(sql)?
+            .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?
+            .collect::<rusqlite::Result<_>>()?)
+    };
+    let mut sizes: HashMap<&str, (i64, i64)> = HashMap::new(); // block -> (files, symbols)
+    let mut block_langs: HashMap<&str, HashMap<&'static str, (i64, i64)>> = HashMap::new(); // block -> lang -> (files, symbols)
+    for (file_id, b) in &blocks {
+        sizes.entry(b).or_default().0 += 1;
+        if let Some(lang) = file_paths.get(file_id).and_then(|p| ts::lang_name(p)) {
+            block_langs.entry(b).or_default().entry(lang).or_default().0 += 1;
+        }
+    }
+    for (file, n, _) in
+        rows("SELECT file_id, count(*), 0 FROM symbols WHERE kind != 'module' GROUP BY file_id")?
+    {
+        if let Some(b) = blocks.get(&file) {
+            sizes.entry(b).or_default().1 += n;
+            if let Some(lang) = file_paths.get(&file).and_then(|p| ts::lang_name(p)) {
+                block_langs.entry(b).or_default().entry(lang).or_default().1 += n;
+            }
+        }
+    }
+    type Names = HashMap<String, i64>; // symbol name -> references
+    let mut links: HashMap<(&str, &str), (i64, Names)> = HashMap::new();
+    let mut q = c.prepare(
+        "SELECT r.file_id, s.file_id, s.name, count(*) FROM refs r JOIN symbols s ON s.id = r.symbol_id WHERE s.kind != 'module' GROUP BY 1, 2, 3",
+    )?;
+    let found = q.query_map([], |r| {
+        Ok((
+            r.get::<_, i64>(0)?,
+            r.get::<_, i64>(1)?,
+            r.get::<_, String>(2)?,
+            r.get::<_, i64>(3)?,
+        ))
+    })?;
+    for r in found {
+        let (from, to, name, n) = r?;
+        let (Some(a), Some(b)) = (blocks.get(&from), blocks.get(&to)) else {
+            continue;
+        };
+        let (a, b) = (a.as_str(), b.as_str());
+        if a != b {
+            let e = links.entry((a, b)).or_default();
+            e.0 += n;
+            *e.1.entry(name).or_default() += n;
+        }
+    }
+    let mut outside: HashMap<(String, String), (i64, std::collections::BTreeSet<&str>)> =
+        HashMap::new();
+    let mut q = c.prepare("SELECT file_id, package, version, refs FROM outside")?;
+    let found = q.query_map([], |r| {
+        Ok((
+            r.get::<_, i64>(0)?,
+            r.get::<_, String>(1)?,
+            r.get::<_, String>(2)?,
+            r.get::<_, i64>(3)?,
+        ))
+    })?;
+    for r in found {
+        let (file, pkg, ver, n) = r?;
+        let Some(b) = blocks.get(&file) else { continue };
+        let e = outside.entry((pkg, ver)).or_default();
+        e.0 += n;
+        e.1.insert(b);
+    }
+    let mut blocks: Vec<_> = sizes.into_iter().collect();
+    blocks.sort_by(|a, b| b.1.1.cmp(&a.1.1).then(a.0.cmp(b.0)));
+    let mut links: Vec<_> = links.into_iter().collect();
+    links.sort_by(|a, b| b.1.0.cmp(&a.1.0).then(a.0.cmp(&b.0)));
+    let mut outside: Vec<_> = outside.into_iter().collect();
+    outside.sort_by(|a, b| b.1.0.cmp(&a.1.0).then(a.0.cmp(&b.0)));
+    let bridges = bridges::detect(Path::new(&root), &file_to_block);
+    let guard = read::GuardCtx::new(Path::new(&root));
+    Ok(json!({
+        "root": root, "origin": origin(&c)?, "depth": depth, "block": inside.as_deref().map(|b| b.trim_end_matches('/')),
+        // An entry block is one no other block references: where a run, a request or a test starts.
+        // What each box says it is, from the project's own words: a manifest `description`, or a file's leading doc.
+        "blocks": blocks.iter().map(|(b, (f, s))| {
+            let mut langs: Vec<_> = block_langs
+                .get(*b)
+                .map(|m| m.iter().map(|(l, (lf, ls))| (*l, *lf, *ls)).collect::<Vec<_>>())
+                .unwrap_or_default();
+            langs.sort_by(|x, y| y.2.cmp(&x.2).then(y.1.cmp(&x.1)).then(x.0.cmp(y.0)));
+            let primary_lang = langs.first().map(|x| x.0);
+            let mut v = json!({
+                "name": b,
+                "files": f,
+                "symbols": s,
+                "entry": !links.iter().any(|((_, to), _)| to == b),
+                "language": primary_lang,
+                "languages": langs.iter().map(|(l, lf, ls)| json!({"name": l, "files": lf, "symbols": ls})).collect::<Vec<_>>(),
+            });
+            if inside.is_some() {
+                let (doc, lines) = file_doc(&guard, b);
+                v["lines"] = json!(lines);
+                v["description"] = json!(doc);
+            } else if let Some((d, from)) = block_description(&guard, b) {
+                v["description"] = json!(d);
+                v["described_in"] = json!(from);
+            }
+            v
+        }).collect::<Vec<_>>(),
+        // The names a link uses most, so a reader sees what crosses it; `other_symbols` counts the names left out.
+        "links": links.iter().map(|((a, b), (n, names))| {
+            let mut names: Vec<_> = names.iter().collect();
+            names.sort_by(|x, y| y.1.cmp(x.1).then(x.0.cmp(y.0)));
+            json!({"from": a, "to": b, "references": n,
+                "symbols": names.iter().take(TOP_SYMBOLS).map(|(s, n)| json!({"name": s, "references": n})).collect::<Vec<_>>(),
+                "other_symbols": names.len().saturating_sub(TOP_SYMBOLS)})
+        }).collect::<Vec<_>>(),
+        "bridges": bridges,
+        "outside": outside.iter().map(|((p, v), (n, used))| json!({"package": p, "version": v, "references": n,
+            "class": class(p), "used_by": used})).collect::<Vec<_>>(),
+    }))
+}

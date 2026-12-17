@@ -1,0 +1,786 @@
+use super::{block, lookup_shape, origin, read, sync};
+use anyhow::{Context, Result};
+use rusqlite::{Connection, params};
+use serde_json::{Value, json};
+use std::collections::{HashMap, HashSet};
+use std::path::Path;
+
+/// A symbol's 1-based inclusive line span inside a file, used to annotate search matches (#382).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SymbolSpan {
+    pub name: String,
+    pub kind: String,
+    pub line: i64,
+    pub end_line: i64,
+}
+
+/// Map normalized relative file paths to their non-module symbols (line-ordered) from an indexed code graph (#382).
+/// Returns an empty map if the code graph does not exist or cannot be queried.
+#[must_use]
+pub fn enclosing_symbols(
+    db: &Path,
+    paths: &[String],
+) -> std::collections::HashMap<String, Vec<SymbolSpan>> {
+    let mut out = std::collections::HashMap::new();
+    if paths.is_empty() || !db.is_file() {
+        return out;
+    }
+    let Ok(c) = Connection::open_with_flags(db, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY) else {
+        return out;
+    };
+    let want: std::collections::BTreeSet<String> =
+        paths.iter().map(|p| p.replace('\\', "/")).collect();
+    // One query for all the paths; `s.id` last keeps same-line definitions in the order the per-path index scan gave them.
+    let Ok(mut stmt) = c.prepare(
+        "SELECT f.path, s.name, s.kind, s.line, s.end_line
+         FROM files f
+         JOIN symbols s ON s.file_id = f.id
+         WHERE f.path IN (SELECT value FROM json_each(?1)) AND s.kind != 'module'
+         ORDER BY f.path, s.line, s.id",
+    ) else {
+        return out;
+    };
+    let Ok(list) = serde_json::to_string(&want) else {
+        return out;
+    };
+    let Ok(rows) = stmt.query_map([&list], |r| {
+        Ok((
+            r.get::<_, String>(0)?,
+            SymbolSpan {
+                name: r.get(1)?,
+                kind: r.get(2)?,
+                line: r.get(3)?,
+                end_line: r.get(4)?,
+            },
+        ))
+    }) else {
+        return out;
+    };
+    for (path, span) in rows.flatten() {
+        out.entry(path).or_default().push(span);
+    }
+    out
+}
+
+/// A file's definitions in line order (see `outline_inner`), with the graph's `graph` block (#415).
+pub fn outline(db: &Path, path: &str) -> Result<Value> {
+    annotated(db, outline_inner(db, path))
+}
+
+/// A file's definitions in line order, each with kind, signature and line range (#240): what an agent reads before
+/// opening a large file, so it can read one function instead of the whole file.
+pub(crate) fn outline_inner(db: &Path, path: &str) -> Result<Value> {
+    outline_in(&open_reader(db)?, path)
+}
+
+/// The graph at `db`, opened read-only once for several [`outline_in`] and [`lookup_in`] calls (what `footnote pack` makes
+/// for each target file and symbol).
+pub fn open_reader(db: &Path) -> Result<Connection> {
+    let c = Connection::open_with_flags(db, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)
+        .with_context(|| missing_graph_message(db))?;
+    let _ = c.execute_batch("PRAGMA temp_store = MEMORY; PRAGMA cache_size = -16000;");
+    Ok(c)
+}
+
+/// The error for a query on a graph that does not exist yet, shared by every read-only open.
+pub(crate) fn missing_graph_message(db: &Path) -> String {
+    format!(
+        "no code graph at {}; run `footnote code-index` first",
+        db.display()
+    )
+}
+
+/// [`outline`] on an open graph, without the `graph` block.
+pub fn outline_in(c: &Connection, path: &str) -> Result<Value> {
+    let path = path.replace('\\', "/");
+    let mut s = c.prepare(
+        "SELECT s.name, s.kind, s.signature, s.line, s.end_line FROM files f JOIN symbols s ON s.file_id = f.id
+         WHERE f.path = ?1 AND s.kind != 'module' ORDER BY s.line",
+    )?;
+    let symbols: Vec<Value> = s
+        .query_map([&path], |r| {
+            Ok(json!({"name": r.get::<_, String>(0)?, "kind": r.get::<_, String>(1)?,
+                "signature": r.get::<_, String>(2)?, "lines": [r.get::<_, i64>(3)?, r.get::<_, i64>(4)?]}))
+        })?
+        .collect::<rusqlite::Result<_>>()?;
+    Ok(json!({"path": path, "symbols": symbols}))
+}
+
+/// Distinct repo-relative file paths that reference any non-module symbol defined in `path` (#513).
+pub fn file_dependents(db: &Path, path: &str, limit: usize) -> Result<Vec<String>> {
+    if limit == 0 {
+        return Ok(vec![]);
+    }
+    file_dependents_in(&open_reader(db)?, path, limit)
+}
+
+/// [`file_dependents`] on an already-open read-only code-graph connection.
+pub fn file_dependents_in(c: &Connection, path: &str, limit: usize) -> Result<Vec<String>> {
+    if limit == 0 {
+        return Ok(vec![]);
+    }
+    let path = path.replace('\\', "/");
+    let mut s = c.prepare_cached(
+        "SELECT DISTINCT rf.path
+         FROM files f
+         JOIN symbols s ON s.file_id = f.id
+         JOIN refs r ON r.symbol_id = s.id
+         JOIN files rf ON rf.id = r.file_id
+         WHERE f.path = ?1 AND rf.path != f.path AND s.kind != 'module'
+         ORDER BY rf.path
+         LIMIT ?2",
+    )?;
+    let rows = s.query_map(rusqlite::params![path, limit as i64], |r| {
+        Ok(r.get::<_, String>(0)?.replace('\\', "/"))
+    })?;
+    Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum LookupMode {
+    Full,
+    Targeted,
+    Summary,
+}
+
+/// Definitions named `name`, each with signature, place, callers and callees. `stale` lists answer files changed since indexing.
+pub fn lookup(db: &Path, name: &str, limit: usize) -> Result<Value> {
+    annotated(db, lookup_symbols(db, name, limit, LookupMode::Full))
+}
+
+/// An answer with the graph's `graph` block: when it was built and what it does not show yet, even when no changed file is
+/// in the answer (#415).
+pub(crate) fn annotated(db: &Path, v: Result<Value>) -> Result<Value> {
+    let mut v = v?;
+    sync::annotate(db, &mut v);
+    Ok(v)
+}
+
+/// The same candidates as a normal lookup, with qualified names and bounded edge previews.
+pub fn lookup_targeted(db: &Path, name: &str, limit: usize) -> Result<Value> {
+    annotated(db, lookup_symbols(db, name, limit, LookupMode::Targeted))
+}
+
+/// Lightweight definition summary (`kind`, `name`, `path`, `lines`, `signature`, `references`) without
+/// querying `callers`, `callees`, `guesses`, or hashing source files on disk for `stale` (#209).
+pub fn lookup_summary(db: &Path, name: &str, limit: usize) -> Result<Value> {
+    lookup_symbols(db, name, limit, LookupMode::Summary)
+}
+
+pub(crate) fn lookup_symbols(
+    db: &Path,
+    name: &str,
+    limit: usize,
+    mode: LookupMode,
+) -> Result<Value> {
+    lookup_conn(
+        &open_reader(db)?,
+        name,
+        limit,
+        mode,
+        mode != LookupMode::Summary,
+    )
+}
+
+/// [`lookup`] on an open graph, without the `graph` block and without hashing answer files for `stale` (left empty): for
+/// callers that read only the `symbols`.
+pub fn lookup_in(c: &Connection, name: &str, limit: usize) -> Result<Value> {
+    lookup_conn(c, name, limit, LookupMode::Full, false)
+}
+
+pub(crate) fn lookup_conn(
+    c: &Connection,
+    name: &str,
+    limit: usize,
+    mode: LookupMode,
+    with_stale: bool,
+) -> Result<Value> {
+    let root: String = c.query_row("SELECT value FROM meta WHERE key='root'", [], |r| r.get(0))?;
+    let mut defs = c.prepare_cached(&format!(
+        "SELECT {} FROM symbols s JOIN files f ON f.id = s.file_id
+         WHERE s.name = ?1 AND s.kind != 'module' ORDER BY f.path, s.line LIMIT 10",
+        lookup_shape::DEF_COLUMNS
+    ))?;
+    let mut paths = Vec::new();
+    let mut found = Vec::new();
+    for def in defs.query_map([name], lookup_shape::Def::from_row)? {
+        let def = def?;
+        if mode == LookupMode::Summary {
+            found.push(json!({
+                "name": def.name,
+                "kind": def.kind,
+                "signature": def.signature,
+                "path": def.path,
+                "lines": [def.line, def.end],
+                "references": lookup_shape::ref_count(c, def.id)?,
+            }));
+            continue;
+        }
+        let (callers, callees) = lookup_shape::symbol_edges(c, def.id, limit)?;
+        paths.push(def.path.clone());
+        paths.extend(
+            callers
+                .iter()
+                .filter_map(|v| v["path"].as_str().map(str::to_string)),
+        );
+        found.push(if mode == LookupMode::Targeted {
+            lookup_shape::targeted_hit(&def, &callers, &callees)
+        } else {
+            lookup_shape::full_hit(c, &def, callers, callees, limit)?
+        });
+    }
+    let mut stale = Vec::new();
+    if with_stale {
+        paths.sort();
+        paths.dedup();
+        // The same check as `read::lookup_with_stats`, with nothing read yet.
+        let guard = read::GuardCtx::new(Path::new(&root));
+        stale = read::stale_paths(c, &paths, &std::collections::BTreeMap::new(), &guard)?;
+    }
+    Ok(json!({"root": root, "origin": origin(c)?, "symbols": found, "stale": stale}))
+}
+
+/// Guessed callers of one symbol (the `guesses` table; empty when the graph was built without guesses or before they existed).
+pub(crate) fn edges_rule(c: &Connection, id: i64, limit: usize) -> Vec<Value> {
+    let Ok(mut q) = c.prepare_cached(
+        "SELECT coalesce(s.name, ''), f.path, g.line, g.rule FROM guesses g JOIN files f ON f.id = g.file_id
+         LEFT JOIN symbols s ON s.id = g.caller_id WHERE g.symbol_id = ?1 ORDER BY f.path, g.line LIMIT ?2",
+    ) else {
+        return vec![];
+    };
+    q.query_map(params![id, limit as i64], |r| {
+        Ok(json!({"name": r.get::<_, String>(0)?, "path": r.get::<_, String>(1)?, "line": r.get::<_, i64>(2)?,
+            "rule": r.get::<_, String>(3)?}))
+    })
+    .map(|rows| rows.flatten().collect())
+    .unwrap_or_default()
+}
+
+/// Calls the parser could not resolve (see `unresolved_inner`), with the graph's `graph` block (#415).
+pub fn unresolved(db: &Path, target: &str, limit: usize) -> Result<Value> {
+    annotated(db, unresolved_inner(db, target, limit))
+}
+
+/// Calls the parser could not resolve, for a file (its path) or a symbol (the item holding the calls): the call site and the
+/// project definitions with the same name, none when the callee lives outside the project. Where an agent falls back to grep.
+pub(crate) fn unresolved_inner(db: &Path, target: &str, limit: usize) -> Result<Value> {
+    let c = open_reader(db)?;
+    let path = target.replace('\\', "/");
+    let mut q = c
+        .prepare(
+            "SELECT path, line, name, caller, candidates FROM (
+                SELECT u.rowid AS rid, f.path AS path, u.line AS line, u.name AS name, coalesce(s.name, '') AS caller, u.candidates AS candidates
+                FROM files f
+                JOIN unresolved u ON u.file_id = f.id
+                LEFT JOIN symbols s ON s.id = u.caller_id
+                WHERE f.path = ?1
+                UNION
+                SELECT u.rowid AS rid, f.path AS path, u.line AS line, u.name AS name, s.name AS caller, u.candidates AS candidates
+                FROM symbols s
+                JOIN unresolved u ON u.caller_id = s.id
+                JOIN files f ON f.id = u.file_id
+                WHERE s.name = ?2
+             ) ORDER BY path, line LIMIT ?3",
+        )
+        .context("this graph has no unresolved-call report; run `footnote code-index` again")?;
+    let total: i64 = c.query_row(
+        "SELECT count(*) FROM (
+            SELECT u.rowid FROM files f JOIN unresolved u ON u.file_id = f.id WHERE f.path = ?1
+            UNION
+            SELECT u.rowid FROM symbols s JOIN unresolved u ON u.caller_id = s.id WHERE s.name = ?2
+         )",
+        params![path, target],
+        |r| r.get(0),
+    )?;
+    let calls: Vec<Value> = q
+        .query_map(params![path, target, limit as i64], |r| {
+            let cands: String = r.get(4)?;
+            Ok(json!({"path": r.get::<_, String>(0)?, "line": r.get::<_, i64>(1)?, "name": r.get::<_, String>(2)?,
+                "in": r.get::<_, String>(3)?,
+                "candidates": cands.split(',').filter(|x| !x.is_empty()).collect::<Vec<_>>()}))
+        })?
+        .collect::<rusqlite::Result<_>>()?;
+    Ok(
+        json!({"target": target, "origin": origin(&c)?, "total": total, "unresolved": calls,
+        "note": "calls the graph could not link; `candidates` are project definitions with that name (grep them), none means the callee is outside the project"}),
+    )
+}
+
+pub(crate) fn is_test_mod_segment(seg: &str) -> bool {
+    matches!(seg, "test" | "tests") || seg.ends_with("_test") || seg.ends_with("_tests")
+}
+
+pub(crate) fn scip_has_test_module(scip: &str) -> bool {
+    if scip.starts_with("treesitter ") {
+        return false;
+    }
+    let Some(desc) = scip.splitn(5, ' ').nth(4) else {
+        return false;
+    };
+    let desc = desc.split(" @").next().unwrap_or(desc);
+    // Strip signature/method parens first so Java parameter types like `(Lcom/example/test/Config;)` do not match.
+    let head = desc.split('(').next().unwrap_or(desc);
+    let Some((prefix, _)) = head.rsplit_once('/') else {
+        return false;
+    };
+    prefix
+        .split('/')
+        .map(|s| s.trim_matches('`'))
+        .any(is_test_mod_segment)
+}
+
+pub(crate) fn is_test_caller(file: &str, name: &str, kind: &str, scip: Option<&str>) -> bool {
+    kind == "test"
+        || file
+            .split('/')
+            .any(|p| p == "tests" || p == "test" || p == "__tests__")
+        || file.contains(".test.")
+        || file.contains("_test.")
+        || file.contains("_tests.")
+        || name.starts_with("test_")
+        || scip.is_some_and(scip_has_test_module)
+}
+
+pub(crate) struct ImpactCaller {
+    pub(crate) level: usize,
+    pub(crate) name: String,
+    pub(crate) kind: String,
+    pub(crate) path: String,
+    pub(crate) line: i64,
+    pub(crate) call_line: i64,
+    pub(crate) origin: String,
+    pub(crate) is_test: bool,
+    pub(crate) seed_ids: Vec<i64>,
+}
+
+impl ImpactCaller {
+    pub(crate) fn to_json(&self) -> Value {
+        json!({
+            "level": self.level,
+            "name": self.name,
+            "kind": self.kind,
+            "path": self.path,
+            "line": self.line,
+            "call_line": self.call_line,
+            "origin": self.origin,
+        })
+    }
+}
+
+/// One caller row of the impact walk: caller id, name, kind, file path, line, first call line, origin, file id, scip.
+pub(crate) type ImpactRow = (
+    Option<i64>,
+    Option<String>,
+    Option<String>,
+    String,
+    Option<i64>,
+    i64,
+    String,
+    i64,
+    Option<String>,
+);
+
+/// What the impact walk has seen so far, and what it keeps of each caller row.
+pub(crate) struct ImpactWalk<'c> {
+    pub(crate) mod_q: rusqlite::CachedStatement<'c>,
+    pub(crate) rust_test_mod_spans: HashMap<i64, Vec<(i64, i64)>>,
+    pub(crate) seen_syms: HashSet<i64>,
+    pub(crate) caller_idx: HashMap<i64, usize>,
+    pub(crate) file_ref_idx: HashMap<(i64, String), usize>,
+    pub(crate) callers: Vec<ImpactCaller>,
+    pub(crate) graded: (usize, usize),
+}
+
+impl ImpactWalk<'_> {
+    /// Take one caller row found at `level`: a caller not seen before joins `callers` (and `next`, the next level's
+    /// frontier); file-scoped references are kept once per file and origin.
+    fn take(
+        &mut self,
+        level: usize,
+        root_seed: i64,
+        row: ImpactRow,
+        next: &mut Vec<(i64, i64)>,
+    ) -> Result<()> {
+        let (caller_id, cs_name, cs_kind, path, cs_line, call_line, edge_origin, file_id, cs_scip) =
+            row;
+        let file = path.replace('\\', "/");
+        let mut sym_key: Option<i64> = None;
+        let mut file_key: Option<(i64, String)> = None;
+        let (cname, ckind, line, is_test) =
+            if let (Some(cid), Some(cname), Some(ckind)) = (caller_id, cs_name, cs_kind) {
+                if !self.seen_syms.insert(cid) {
+                    if let Some(&idx) = self.caller_idx.get(&cid)
+                        && !self.callers[idx].seed_ids.contains(&root_seed)
+                    {
+                        self.callers[idx].seed_ids.push(root_seed);
+                    }
+                    return Ok(());
+                }
+                let line = cs_line.unwrap_or(call_line);
+                let mut test = is_test_caller(&file, &cname, &ckind, cs_scip.as_deref());
+                if !test && file.ends_with(".rs") {
+                    let spans = match self.rust_test_mod_spans.entry(file_id) {
+                        std::collections::hash_map::Entry::Occupied(e) => e.into_mut(),
+                        std::collections::hash_map::Entry::Vacant(e) => {
+                            let loaded = self
+                                .mod_q
+                                .query_map([file_id], |r| {
+                                    Ok((
+                                        r.get::<_, String>(0)?,
+                                        r.get::<_, Option<i64>>(1)?,
+                                        r.get::<_, Option<i64>>(2)?,
+                                    ))
+                                })?
+                                .filter_map(|row| match row {
+                                    Ok((name, Some(start), Some(end)))
+                                        if is_test_mod_segment(&name) && start <= end =>
+                                    {
+                                        Some((start, end))
+                                    }
+                                    _ => None,
+                                })
+                                .collect::<Vec<_>>();
+                            e.insert(loaded)
+                        }
+                    };
+                    test = spans
+                        .iter()
+                        .any(|&(start, end)| start <= line && line <= end);
+                }
+                next.push((cid, root_seed));
+                sym_key = Some(cid);
+                (cname, ckind, line, test)
+            } else {
+                let key = (file_id, edge_origin.clone());
+                if let Some(&idx) = self.file_ref_idx.get(&key) {
+                    if !self.callers[idx].seed_ids.contains(&root_seed) {
+                        self.callers[idx].seed_ids.push(root_seed);
+                    }
+                    return Ok(());
+                }
+                let test = is_test_caller(&file, "<top-level>", "file", None);
+                file_key = Some(key);
+                (
+                    "<top-level>".to_string(),
+                    "file".to_string(),
+                    call_line,
+                    test,
+                )
+            };
+        if edge_origin == "compiler" {
+            self.graded.0 += 1;
+        } else {
+            self.graded.1 += 1;
+        }
+        let idx = self.callers.len();
+        self.callers.push(ImpactCaller {
+            level,
+            name: cname,
+            kind: ckind,
+            path: file,
+            line,
+            call_line,
+            origin: edge_origin,
+            is_test,
+            seed_ids: vec![root_seed],
+        });
+        if let Some(cid) = sym_key {
+            self.caller_idx.insert(cid, idx);
+        }
+        if let Some(key) = file_key {
+            self.file_ref_idx.insert(key, idx);
+        }
+        Ok(())
+    }
+}
+
+/// The caller columns of a row of the impact queries, from column `at`.
+pub(crate) fn impact_row(r: &rusqlite::Row, at: usize) -> rusqlite::Result<ImpactRow> {
+    Ok((
+        r.get(at)?,
+        r.get(at + 1)?,
+        r.get(at + 2)?,
+        r.get(at + 3)?,
+        r.get(at + 4)?,
+        r.get(at + 5)?,
+        r.get(at + 6)?,
+        r.get(at + 7)?,
+        r.get(at + 8)?,
+    ))
+}
+
+/// From this many symbols in a level's frontier, the impact walk asks for the whole level in one query. Below it, one probe
+/// per symbol is as fast (measured: a three-symbol level was slower batched) and reads each row as it comes.
+pub(crate) const BATCH_FRONTIER: usize = 8;
+
+/// Walk `refs` outward from `seeds` up to `depth` hops, including file-scoped (`caller_id IS NULL`) references.
+///
+/// A narrow frontier is probed symbol by symbol; a wide one (a hub's callers, a few levels out) goes through one
+/// `IN (...)` query per level instead of one per symbol. `symbol_id` leads that query's grouping and order, so each
+/// symbol's rows come in exactly the order its own query gave them, and they are taken in frontier order: the walk finds,
+/// grades and orders the same callers either way.
+pub(crate) fn walk_impact_callers(
+    c: &Connection,
+    seeds: &[i64],
+    depth: usize,
+    limit: usize,
+) -> Result<(Vec<ImpactCaller>, (usize, usize))> {
+    walk_impact_callers_from(c, seeds, depth, limit, BATCH_FRONTIER)
+}
+
+/// [`walk_impact_callers`] with the frontier size from which a level is asked for in one query (tests pit both ways).
+pub(crate) fn walk_impact_callers_from(
+    c: &Connection,
+    seeds: &[i64],
+    depth: usize,
+    limit: usize,
+    batch_from: usize,
+) -> Result<(Vec<ImpactCaller>, (usize, usize))> {
+    walk_impact_callers_counted(c, seeds, depth, limit, batch_from)
+        .map(|(callers, graded, _)| (callers, graded))
+}
+
+/// The caller query of one level: `test` picks the frontier, `own` names the callee column, `lead` and `symbol_col`
+/// put `symbol_id` first in a batched query.
+pub(crate) fn impact_level_sql(test: &str, own: &str, lead: &str, symbol_col: &str) -> String {
+    format!(
+        "SELECT {symbol_col}r.caller_id, cs.name, cs.kind, cf.path, cs.line, min(r.line), r.origin,
+                COALESCE(cs.file_id, r.file_id), cs.scip
+         FROM refs r
+         LEFT JOIN symbols cs ON cs.id = r.caller_id
+         JOIN files cf ON cf.id = COALESCE(cs.file_id, r.file_id)
+         WHERE {test} AND (r.caller_id IS NULL OR r.caller_id != {own})
+         GROUP BY {lead}r.caller_id, COALESCE(cs.file_id, r.file_id), r.origin
+         ORDER BY {lead}cf.path, COALESCE(cs.line, min(r.line)), COALESCE(cs.name, '<top-level>'), r.origin,
+                  COALESCE(r.caller_id, -1)"
+    )
+}
+
+/// The per-symbol statements of the walk, prepared on first use: `limited` stops after `?2` rows, `all` reads the rest
+/// of a symbol whose limited read was cut short.
+#[derive(Default)]
+pub(crate) struct ProbeQueries<'c> {
+    pub(crate) limited: Option<rusqlite::CachedStatement<'c>>,
+    pub(crate) all: Option<rusqlite::CachedStatement<'c>>,
+}
+
+impl ImpactWalk<'_> {
+    /// Rows a read may have to skip before it adds `remaining` callers: every row past the already-seen callers and
+    /// file references adds one, so a read that returns fewer rows than this plus one was not cut short.
+    fn row_budget(&self, remaining: usize) -> usize {
+        remaining
+            .saturating_add(self.seen_syms.len())
+            .saturating_add(self.file_ref_idx.len())
+    }
+
+    /// Probe `symbols` one by one in frontier order, reading only as many rows as can still matter, and stop as soon as
+    /// the walk holds `max_walk` callers. Returns the rows read.
+    fn probe<'c>(
+        &mut self,
+        c: &'c Connection,
+        qs: &mut ProbeQueries<'c>,
+        (level, max_walk): (usize, usize),
+        symbols: &[(i64, i64)],
+        next: &mut Vec<(i64, i64)>,
+    ) -> Result<usize> {
+        let mut rows_read = 0;
+        for &(id, root_seed) in symbols {
+            if self.callers.len() >= max_walk {
+                break;
+            }
+            let row_limit = self
+                .row_budget(max_walk - self.callers.len())
+                .saturating_add(1);
+            let q = match &mut qs.limited {
+                Some(q) => q,
+                None => qs.limited.insert(c.prepare_cached(&format!(
+                    "{} LIMIT ?2",
+                    impact_level_sql("r.symbol_id = ?1", "?1", "", "")
+                ))?),
+            };
+            let mut sym_rows = 0;
+            for row in q.query_map(params![id, row_limit as i64], |r| impact_row(r, 0))? {
+                sym_rows += 1;
+                rows_read += 1;
+                self.take(level, root_seed, row?, next)?;
+                if self.callers.len() >= max_walk {
+                    break;
+                }
+            }
+            // The limit cut this symbol's rows short before the walk was full (already-seen callers, both origins of
+            // one caller): read the rest, so no caller is lost.
+            if sym_rows == row_limit && self.callers.len() < max_walk {
+                let q = match &mut qs.all {
+                    Some(q) => q,
+                    None => qs.all.insert(c.prepare_cached(&impact_level_sql(
+                        "r.symbol_id = ?1",
+                        "?1",
+                        "",
+                        "",
+                    ))?),
+                };
+                for row in q.query_map([id], |r| impact_row(r, 0))?.skip(sym_rows) {
+                    rows_read += 1;
+                    self.take(level, root_seed, row?, next)?;
+                    if self.callers.len() >= max_walk {
+                        break;
+                    }
+                }
+            }
+        }
+        Ok(rows_read)
+    }
+}
+
+/// The largest frontier chunk the walk asks for in one `IN (...)` query.
+pub(crate) const BATCH_CHUNK_MAX: usize = 64;
+
+/// [`walk_impact_callers_from`], also counting the caller rows read from SQLite (tests check the walk stays bounded).
+///
+/// The walk stops at `4 * limit` callers, mid-level if need be. A wide level is asked for in chunks of frontier symbols
+/// (8, doubling up to [`BATCH_CHUNK_MAX`]) with a row limit, since SQLite sorts a whole `IN (...)` query before its
+/// `LIMIT` applies; a chunk whose limit was reached is probed symbol by symbol instead, which stops at the cap exactly.
+pub(crate) fn walk_impact_callers_counted(
+    c: &Connection,
+    seeds: &[i64],
+    depth: usize,
+    limit: usize,
+    batch_from: usize,
+) -> Result<(Vec<ImpactCaller>, (usize, usize), usize)> {
+    let mut qs = ProbeQueries::default();
+    let mut walk = ImpactWalk {
+        mod_q: c.prepare_cached(
+            "SELECT name, line, end_line FROM symbols WHERE file_id = ?1 AND kind = 'module'",
+        )?,
+        rust_test_mod_spans: HashMap::new(),
+        seen_syms: HashSet::new(),
+        caller_idx: HashMap::new(),
+        file_ref_idx: HashMap::new(),
+        callers: Vec::new(),
+        graded: (0, 0),
+    };
+    let mut frontier: Vec<(i64, i64)> = Vec::new();
+    for &id in seeds {
+        if walk.seen_syms.insert(id) {
+            frontier.push((id, id));
+        }
+    }
+    let max_walk = limit.max(1) * 4;
+    let mut rows_read = 0;
+    for level in 1..=depth.max(1) {
+        let mut next = Vec::new();
+        if frontier.len() < batch_from {
+            rows_read += walk.probe(c, &mut qs, (level, max_walk), &frontier, &mut next)?;
+        } else {
+            let mut chunk_size = batch_from.max(BATCH_FRONTIER);
+            let mut offset = 0;
+            'chunks: while offset < frontier.len() {
+                if walk.callers.len() >= max_walk {
+                    break;
+                }
+                let chunk = &frontier[offset..(offset + chunk_size).min(frontier.len())];
+                offset += chunk.len();
+                if chunk.len() < batch_from {
+                    rows_read += walk.probe(c, &mut qs, (level, max_walk), chunk, &mut next)?;
+                    continue;
+                }
+                let wide_limit = walk
+                    .row_budget(max_walk - walk.callers.len())
+                    .max(max_walk)
+                    .saturating_add(1);
+                // The ids are our own integers, so they go into the statement text (a bound `json_each` list was no
+                // faster).
+                let list = chunk
+                    .iter()
+                    .map(|(id, _)| id.to_string())
+                    .collect::<Vec<_>>()
+                    .join(",");
+                let mut q = c.prepare(&format!(
+                    "{} LIMIT ?1",
+                    impact_level_sql(
+                        &format!("r.symbol_id IN ({list})"),
+                        "r.symbol_id",
+                        "r.symbol_id, ",
+                        "r.symbol_id, ",
+                    )
+                ))?;
+                let mut by_symbol: HashMap<i64, Vec<ImpactRow>> =
+                    HashMap::with_capacity(chunk.len());
+                let mut chunk_rows = 0;
+                for row in q.query_map(params![wide_limit as i64], |r| {
+                    Ok((r.get::<_, i64>(0)?, impact_row(r, 1)?))
+                })? {
+                    let (symbol, row) = row?;
+                    chunk_rows += 1;
+                    by_symbol.entry(symbol).or_default().push(row);
+                }
+                rows_read += chunk_rows;
+                if chunk_rows < wide_limit {
+                    for &(id, root_seed) in chunk {
+                        for row in by_symbol.remove(&id).unwrap_or_default() {
+                            walk.take(level, root_seed, row, &mut next)?;
+                            if walk.callers.len() >= max_walk {
+                                break 'chunks;
+                            }
+                        }
+                    }
+                    chunk_size = (chunk_size * 2).min(BATCH_CHUNK_MAX);
+                } else {
+                    // Cut short: nothing was taken from it yet, so probe the chunk in frontier order instead.
+                    rows_read += walk.probe(c, &mut qs, (level, max_walk), chunk, &mut next)?;
+                }
+            }
+        }
+        if next.is_empty() || walk.callers.len() >= max_walk {
+            break;
+        }
+        frontier = next;
+    }
+    let (mut callers, graded) = (walk.callers, walk.graded);
+    callers.sort_by(|a, b| {
+        a.level
+            .cmp(&b.level)
+            .then(a.path.cmp(&b.path))
+            .then(a.line.cmp(&b.line))
+            .then(a.name.cmp(&b.name))
+            .then(a.call_line.cmp(&b.call_line))
+            .then(a.origin.cmp(&b.origin))
+    });
+    Ok((callers, graded, rows_read))
+}
+
+/// The callers of `name` up to `depth` levels (see `impact_inner`), with the graph's `graph` block (#415).
+pub fn impact(db: &Path, name: &str, depth: usize, limit: usize) -> Result<Value> {
+    annotated(db, impact_inner(db, name, depth, limit))
+}
+
+/// The impact radius of changing `name`: everything that calls it, then what calls those, up to `depth` levels, with the
+/// call's line and how the link was made (`compiler` or `resolved`). Tests on the way (a caller in a test file, named
+/// `test_*`, or marked as a test definition) are listed apart, and the affected files and blocks are counted, so an agent
+/// sees what to re-check first.
+pub(crate) fn impact_inner(db: &Path, name: &str, depth: usize, limit: usize) -> Result<Value> {
+    let c = open_reader(db)?;
+    let start: Vec<(i64, String, String)> = c
+        .prepare(
+            "SELECT s.id, s.kind, f.path FROM symbols s JOIN files f ON f.id = s.file_id
+             WHERE s.name = ?1 AND s.kind != 'module' ORDER BY f.path, s.line LIMIT 10",
+        )?
+        .query_map([name], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?
+        .collect::<rusqlite::Result<_>>()?;
+    let seeds: Vec<i64> = start.iter().map(|s| s.0).collect();
+    let (callers, graded) = walk_impact_callers(&c, &seeds, depth, limit)?;
+    let files: std::collections::BTreeSet<&str> = callers.iter().map(|c| c.path.as_str()).collect();
+    let blocks: std::collections::BTreeSet<String> = files.iter().map(|f| block(f, 2)).collect();
+    Ok(json!({
+        "symbol": name,
+        "found": start.iter().map(|s| json!({"kind": s.1, "path": s.2.replace('\\', "/")})).collect::<Vec<_>>(),
+        "depth": depth.max(1),
+        "callers": callers.iter().filter(|c| !c.is_test).take(limit).map(ImpactCaller::to_json).collect::<Vec<_>>(),
+        "tests": callers.iter().filter(|c| c.is_test).take(limit).map(ImpactCaller::to_json).collect::<Vec<_>>(),
+        "counts": {"callers": callers.iter().filter(|c| !c.is_test).count(), "tests": callers.iter().filter(|c| c.is_test).count(),
+                   "files": files.len(), "compiler_links": graded.0, "resolved_links": graded.1},
+        "files": files,
+        "blocks": blocks,
+        "origin": origin(&c)?,
+    }))
+}

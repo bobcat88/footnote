@@ -10,7 +10,7 @@ Accepted 16 December 2026. Issue `#651` (follow-up to [ADR 0017](0017-light-firs
 
 [ADR 0017](0017-light-first-install-and-side-downloads.md) recorded `11.35 MiB` pre-link `.rlib` size for `tree-sitter` plus its 7 built-in C grammars in [`crates/code/Cargo.toml`](../../crates/code/Cargo.toml), and flagged a post-`#386` follow-up (`#651`) to measure the actual stripped release binary contribution of each grammar and evaluate whether `tree-sitter-typescript` or other grammars should follow `lang-cpp` ([`crates/lang-cpp/Cargo.toml`](../../crates/lang-cpp/Cargo.toml), [`crates/code/src/ts/cpp_plugin.rs`](../../crates/code/src/ts/cpp_plugin.rs)) into signed `#388` side-download plugins.
 
-All 7 built-in grammars are used directly by [`crates/code/src/ts.rs`](../../crates/code/src/ts.rs) for indexing, and 6 of the 7 (`rust`, `typescript`/`tsx`, `javascript`, `python`, `java`, `go`) are also used by the AST refactor planner in [`crates/code/src/refactor/mod.rs`](../../crates/code/src/refactor/mod.rs).
+All 7 built-in grammars are used directly by [`crates/code/src/ts/mod.rs`](../../crates/code/src/ts/mod.rs) for indexing, and 6 of the 7 (`rust`, `typescript`/`tsx`, `javascript`, `python`, `java`, `go`) are also used by the AST refactor planner in [`crates/code/src/refactor/mod.rs`](../../crates/code/src/refactor/mod.rs).
 
 ---
 

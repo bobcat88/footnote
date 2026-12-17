@@ -1,0 +1,817 @@
+use super::{Deserialize, Lang, PyImport, ReExport, Serialize, c, has_word, rebinds};
+use rustc_hash::{FxHashMap, FxHashSet};
+use std::path::Path;
+use tree_sitter::Node;
+
+/// The project path a relative import points at, without extension: `relative("src/a/b.ts", "../c.js")` is `src/c`.
+pub(super) fn relative(from: &str, module: &str) -> Option<String> {
+    let joined = normalize_repo_path(dir_of(from), module)?;
+    Some(strip_js_ext(&joined).to_string())
+}
+
+/// The JS/TS extensions, in the order an extensionless import is tried (TypeScript first, as the compiler does).
+pub(crate) const JS_EXTENSIONS: &[&str] = &["ts", "tsx", "js", "jsx", "mts", "cts", "mjs", "cjs"];
+
+/// A relative JS/TS import resolved to a repo file.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct JsImportTarget {
+    /// The repo file the specifier names.
+    pub file: String,
+    /// True when the specifier itself ends in a JS/TS extension (`./a.js`, `./a.ts`), false for `./a` or `./a/`.
+    pub wrote_ext: bool,
+}
+
+/// Resolve the relative specifier `spec` of `importer` to the first repo file `is_file` accepts, trying the specifier as
+/// written, then (when it wrote an extension) the same stem with any JS/TS extension (`./a.js` names `a.ts`, as in Node16
+/// TypeScript), else `<spec>.<ext>` and `<spec>/index.<ext>`. Bare specifiers (packages, aliases) are not resolved.
+pub(crate) fn resolve_relative_js_import(
+    importer: &str,
+    spec: &str,
+    is_file: impl Fn(&str) -> bool,
+) -> Option<JsImportTarget> {
+    if !spec.starts_with('.') {
+        return None;
+    }
+    let base = normalize_repo_path(dir_of(importer), spec)?;
+    let stem = strip_js_ext(&base);
+    let wrote_ext = stem.len() != base.len();
+    let hit = |file: String| Some(JsImportTarget { file, wrote_ext });
+    if !base.is_empty() && is_file(&base) {
+        return hit(base);
+    }
+    for ext in JS_EXTENSIONS {
+        if !stem.is_empty() {
+            let direct = format!("{stem}.{ext}");
+            if is_file(&direct) {
+                return hit(direct);
+            }
+        }
+        if !wrote_ext {
+            let index = if base.is_empty() {
+                format!("index.{ext}")
+            } else {
+                format!("{base}/index.{ext}")
+            };
+            if is_file(&index) {
+                return hit(index);
+            }
+        }
+    }
+    None
+}
+pub(super) const MAX_TSCONFIG_BYTES: usize = 256 * 1024;
+pub(super) const MAX_TSCONFIG_EXTENDS_DEPTH: usize = 8;
+
+/// `path` without its JS/TS extension (one of `JS_EXTENSIONS`), else `path` unchanged: `src/a.d.ts` is `src/a.d`.
+#[must_use]
+pub(crate) fn strip_js_ext(path: &str) -> &str {
+    match path.rsplit_once('.') {
+        Some((stem, ext)) if JS_EXTENSIONS.contains(&ext) => stem,
+        _ => path,
+    }
+}
+
+pub(crate) fn dir_of(rel: &str) -> &str {
+    rel.rsplit_once('/').map_or("", |(d, _)| d)
+}
+
+/// `rel` joined onto `base_dir` with `.`/`..` folded, as a repo-relative path; `None` for an absolute or drive-letter path or
+/// one that climbs out of the repo.
+pub(crate) fn normalize_repo_path(base_dir: &str, rel: &str) -> Option<String> {
+    let rel = rel.trim().replace('\\', "/");
+    if rel.starts_with('/') {
+        return None;
+    }
+    let b = rel.as_bytes();
+    if b.len() >= 2 && b[0].is_ascii_alphabetic() && b[1] == b':' {
+        return None;
+    }
+    let mut parts: Vec<&str> = if base_dir.is_empty() {
+        Vec::new()
+    } else {
+        base_dir.split('/').filter(|s| !s.is_empty()).collect()
+    };
+    for seg in rel.split('/') {
+        match seg {
+            "" | "." => {}
+            ".." => {
+                parts.pop()?;
+            }
+            s => parts.push(s),
+        }
+    }
+    Some(parts.join("/"))
+}
+
+/// Strip `//` line comments, `/* */` block comments, and trailing commas outside JSON strings.
+pub(super) fn strip_jsonc(input: &str) -> String {
+    let input = input.trim_start_matches('\u{feff}');
+    let mut no_comments = String::with_capacity(input.len());
+    let mut chars = input.chars().peekable();
+    let mut in_string = false;
+    let mut escaped = false;
+    while let Some(ch) = chars.next() {
+        if in_string {
+            no_comments.push(ch);
+            if escaped {
+                escaped = false;
+            } else if ch == '\\' {
+                escaped = true;
+            } else if ch == '"' {
+                in_string = false;
+            }
+            continue;
+        }
+        if ch == '"' {
+            in_string = true;
+            no_comments.push(ch);
+        } else if ch == '/' {
+            match chars.peek().copied() {
+                Some('/') => {
+                    chars.next();
+                    for c in chars.by_ref() {
+                        if c == '\n' {
+                            no_comments.push('\n');
+                            break;
+                        }
+                    }
+                }
+                Some('*') => {
+                    chars.next();
+                    while let Some(c) = chars.next() {
+                        if c == '*' && chars.peek() == Some(&'/') {
+                            chars.next();
+                            break;
+                        }
+                    }
+                }
+                _ => no_comments.push(ch),
+            }
+        } else {
+            no_comments.push(ch);
+        }
+    }
+
+    let mut out = String::with_capacity(no_comments.len());
+    in_string = false;
+    escaped = false;
+    for (idx, ch) in no_comments.char_indices() {
+        if in_string {
+            out.push(ch);
+            if escaped {
+                escaped = false;
+            } else if ch == '\\' {
+                escaped = true;
+            } else if ch == '"' {
+                in_string = false;
+            }
+            continue;
+        }
+        if ch == '"' {
+            in_string = true;
+            out.push(ch);
+        } else if ch == ',' {
+            let next_non_ws = no_comments[idx + ch.len_utf8()..]
+                .chars()
+                .find(|c| !c.is_whitespace());
+            if !matches!(next_non_ws, Some('}' | ']')) {
+                out.push(ch);
+            }
+        } else {
+            out.push(ch);
+        }
+    }
+    out
+}
+
+#[derive(Clone, Debug, Default)]
+pub(super) struct PathRule {
+    prefix: String,
+    suffix: String,
+    wildcard: bool,
+    paths_base: String,
+    targets: Vec<String>,
+}
+
+#[derive(Clone, Debug, Default)]
+pub(super) struct TsConfig {
+    base_url: Option<String>,
+    paths: Vec<PathRule>,
+}
+
+#[derive(Default)]
+pub(super) struct TsConfigMap {
+    by_dir: FxHashMap<String, TsConfig>,
+}
+
+pub(super) fn load_tsconfigs(root: &Path, all: &[String]) -> TsConfigMap {
+    let mut files_by_dir: FxHashMap<String, &str> = FxHashMap::default();
+    for rel in all {
+        let name = rel.rsplit('/').next().unwrap_or(rel);
+        if name == "tsconfig.json" {
+            files_by_dir.insert(dir_of(rel).to_string(), rel.as_str());
+        } else if name == "jsconfig.json" {
+            files_by_dir
+                .entry(dir_of(rel).to_string())
+                .or_insert(rel.as_str());
+        }
+    }
+    let mut by_dir = FxHashMap::default();
+    for (dir, rel) in files_by_dir {
+        let mut visited = FxHashSet::default();
+        if let Some(cfg) = parse_tsconfig_file(root, rel, 0, &mut visited)
+            && (cfg.base_url.is_some() || !cfg.paths.is_empty())
+        {
+            by_dir.insert(dir, cfg);
+        }
+    }
+    TsConfigMap { by_dir }
+}
+
+pub(super) fn resolve_extends_path(root: &Path, from_dir: &str, ext: &str) -> Option<String> {
+    if !ext.starts_with('.') {
+        return None;
+    }
+    let norm = normalize_repo_path(from_dir, ext)?;
+    [norm.clone(), format!("{norm}.json")]
+        .into_iter()
+        .find(|cand| crate::read::safe_read_source(root, cand).is_ok())
+}
+
+pub(super) fn parse_tsconfig_file(
+    root: &Path,
+    rel: &str,
+    depth: usize,
+    visited: &mut FxHashSet<String>,
+) -> Option<TsConfig> {
+    if depth >= MAX_TSCONFIG_EXTENDS_DEPTH || !visited.insert(rel.to_string()) {
+        return None;
+    }
+    let guarded = crate::read::safe_read_source(root, rel).ok()?;
+    if guarded.bytes > MAX_TSCONFIG_BYTES {
+        return None;
+    }
+    let cleaned = strip_jsonc(&guarded.text);
+    let val: serde_json::Value = serde_json::from_str(&cleaned).ok()?;
+    let obj = val.as_object()?;
+    let cfg_dir = dir_of(rel);
+
+    let mut cfg = TsConfig::default();
+    if let Some(ext) = obj.get("extends") {
+        let parents: Vec<&str> = match ext {
+            serde_json::Value::String(s) => vec![s.as_str()],
+            serde_json::Value::Array(arr) => arr.iter().filter_map(|v| v.as_str()).collect(),
+            _ => Vec::new(),
+        };
+        for p in parents {
+            if let Some(parent_rel) = resolve_extends_path(root, cfg_dir, p)
+                && let Some(parent_cfg) = parse_tsconfig_file(root, &parent_rel, depth + 1, visited)
+            {
+                if parent_cfg.base_url.is_some() {
+                    cfg.base_url = parent_cfg.base_url;
+                }
+                if !parent_cfg.paths.is_empty() {
+                    cfg.paths = parent_cfg.paths;
+                }
+            }
+        }
+    }
+
+    if let Some(opts) = obj.get("compilerOptions").and_then(|v| v.as_object()) {
+        let mut local_base = None;
+        if let Some(b) = opts.get("baseUrl").and_then(|v| v.as_str())
+            && let Some(norm) = normalize_repo_path(cfg_dir, b)
+        {
+            local_base = Some(norm.clone());
+            cfg.base_url = Some(norm);
+        }
+        if let Some(paths_obj) = opts.get("paths").and_then(|v| v.as_object()) {
+            let paths_base = local_base.unwrap_or_else(|| cfg_dir.to_string());
+            let mut rules = Vec::new();
+            for (pattern, targets_val) in paths_obj {
+                let Some(arr) = targets_val.as_array() else {
+                    continue;
+                };
+                let targets: Vec<String> = arr
+                    .iter()
+                    .filter_map(|v| v.as_str())
+                    .map(|s| s.trim().replace('\\', "/"))
+                    .filter(|s| !s.is_empty())
+                    .collect();
+                if targets.is_empty() {
+                    continue;
+                }
+                let pat = pattern.trim().replace('\\', "/");
+                if let Some((pre, suf)) = pat.split_once('*') {
+                    // Only single-wildcard TS patterns are valid in tsconfig.json.
+                    if suf.contains('*') {
+                        continue;
+                    }
+                    rules.push(PathRule {
+                        prefix: pre.to_string(),
+                        suffix: suf.to_string(),
+                        wildcard: true,
+                        paths_base: paths_base.clone(),
+                        targets,
+                    });
+                } else {
+                    rules.push(PathRule {
+                        prefix: pat,
+                        suffix: String::new(),
+                        wildcard: false,
+                        paths_base: paths_base.clone(),
+                        targets,
+                    });
+                }
+            }
+            rules.sort_by(|a, b| {
+                a.wildcard
+                    .cmp(&b.wildcard)
+                    .then(b.prefix.len().cmp(&a.prefix.len()))
+                    .then(b.suffix.len().cmp(&a.suffix.len()))
+                    .then(a.prefix.cmp(&b.prefix))
+                    .then(a.suffix.cmp(&b.suffix))
+            });
+            cfg.paths = rules;
+        }
+    }
+    Some(cfg)
+}
+
+pub(super) fn match_js_stem(cand: String, js_stems: &FxHashSet<String>) -> Option<String> {
+    let stripped = strip_js_ext(&cand).to_string();
+    if js_stems.contains(&stripped) {
+        return Some(stripped);
+    }
+    let idx = if stripped.is_empty() {
+        "index".to_string()
+    } else {
+        format!("{stripped}/index")
+    };
+    js_stems.contains(&idx).then_some(idx)
+}
+
+pub(super) fn resolve_js_alias(
+    configs: &TsConfigMap,
+    from_file: &str,
+    module: &str,
+    js_stems: &FxHashSet<String>,
+) -> Option<String> {
+    if module.is_empty() || module.starts_with('.') || configs.by_dir.is_empty() {
+        return None;
+    }
+    let module = module.trim().replace('\\', "/");
+    let start_dir = dir_of(from_file);
+    let mut cur: Option<&str> = Some(start_dir);
+    let cfg = loop {
+        let d = cur?;
+        if let Some(c) = configs.by_dir.get(d) {
+            break c;
+        }
+        cur = if d.is_empty() { None } else { Some(dir_of(d)) };
+    };
+
+    for rule in &cfg.paths {
+        let matched = if !rule.wildcard {
+            if module == rule.prefix || strip_js_ext(&module) == rule.prefix {
+                ""
+            } else {
+                continue;
+            }
+        } else if module.len() >= rule.prefix.len() + rule.suffix.len()
+            && module.starts_with(&rule.prefix)
+            && module.ends_with(&rule.suffix)
+        {
+            &module[rule.prefix.len()..module.len() - rule.suffix.len()]
+        } else {
+            continue;
+        };
+        for target in &rule.targets {
+            let expanded = if rule.wildcard {
+                if let Some((t_pre, t_suf)) = target.split_once('*') {
+                    format!("{t_pre}{matched}{t_suf}")
+                } else {
+                    target.clone()
+                }
+            } else {
+                target.clone()
+            };
+            if let Some(norm) = normalize_repo_path(&rule.paths_base, &expanded)
+                && let Some(hit) = match_js_stem(norm, js_stems)
+            {
+                return Some(hit);
+            }
+        }
+    }
+
+    if let Some(base) = &cfg.base_url
+        && let Some(norm) = normalize_repo_path(base, &module)
+        && let Some(hit) = match_js_stem(norm, js_stems)
+    {
+        return Some(hit);
+    }
+    None
+}
+
+pub(super) fn first(m: &str) -> &str {
+    m.split(['/', '.', ':'])
+        .find(|s| !s.is_empty())
+        .unwrap_or("")
+}
+
+/// The qualifier of a call (the object in `obj.f()`, the path in `a::f()`, as its last plain name) and whether the call is on
+/// a value (`.`) rather than through a path.
+pub(super) fn qualifier(call: &Node, name: &Node, src: &[u8]) -> (String, bool) {
+    // Java keeps the receiver of `obj.method()` in the `object` field.
+    if let Some(o) = call.child_by_field_name("object") {
+        return (o.utf8_text(src).map_or(String::new(), last_word), true);
+    }
+    let Some(f) = call
+        .child_by_field_name("function")
+        .or_else(|| call.named_child(0))
+    else {
+        return (String::new(), false);
+    };
+    let text = f.utf8_text(src).unwrap_or("");
+    let name = name.utf8_text(src).unwrap_or("");
+    let Some(rest) = text.strip_suffix(name).filter(|r| !r.is_empty()) else {
+        return (String::new(), false);
+    };
+    let member = rest.ends_with('.') || rest.ends_with("?.") || rest.ends_with("->");
+    // A computed receiver (`new Hono().get()`, `f()?.g()`, `a[0].f()`) has no name to resolve through.
+    if member && rest.contains([')', ']']) {
+        return (String::new(), true);
+    }
+    (
+        last_word(rest.trim_end_matches(['.', ':', '?', '!', '-', '>'])),
+        member,
+    )
+}
+pub(super) fn last_word(s: &str) -> String {
+    s.rsplit(['.', ':', '(', ')', ' '])
+        .find(|w| !w.is_empty())
+        .unwrap_or("")
+        .to_string()
+}
+
+/// The `export ... from 'module'` statement `n` is, if it hands names on: `{ a, b as c }` by name, `*` as a star. `export * as
+/// ns from` binds a namespace, which no call here resolves through, so it is left out.
+pub(super) fn reexport_of(n: Node, src: &[u8]) -> Option<ReExport> {
+    let unquote = |x: Node| {
+        x.utf8_text(src)
+            .ok()
+            .map(|t| t.trim_matches(['"', '\'']).to_string())
+    };
+    let module = unquote(n.child_by_field_name("source")?)?;
+    let mut cur = n.walk();
+    let children: Vec<Node> = n.children(&mut cur).collect();
+    if children.iter().any(|c| c.kind() == "namespace_export") {
+        return None;
+    }
+    let Some(clause) = children.iter().find(|c| c.kind() == "export_clause") else {
+        return Some(ReExport {
+            module,
+            names: None,
+        });
+    };
+    let mut cur = clause.walk();
+    let names = clause
+        .named_children(&mut cur)
+        .filter(|s| s.kind() == "export_specifier")
+        .filter_map(|s| {
+            let original = unquote(s.child_by_field_name("name")?)?;
+            let exported = s
+                .child_by_field_name("alias")
+                .and_then(unquote)
+                .unwrap_or_else(|| original.clone());
+            Some((exported, original))
+        })
+        .collect();
+    Some(ReExport {
+        module,
+        names: Some(names),
+    })
+}
+
+/// The names a Python `import a.b`, `import a as p`, `from m import x as y` or `from m import *` statement binds (#411).
+pub(super) fn python_imports(n: Node, src: &[u8]) -> Vec<PyImport> {
+    let text = |x: Node| {
+        x.utf8_text(src)
+            .unwrap_or("")
+            .split_whitespace()
+            .collect::<String>()
+    };
+    let mut module_level = true;
+    let mut p = n.parent();
+    while let Some(x) = p {
+        if matches!(
+            x.kind(),
+            "function_definition" | "class_definition" | "lambda"
+        ) {
+            module_level = false;
+            break;
+        }
+        p = x.parent();
+    }
+    let item = |x: Node| -> Option<(String, String)> {
+        // (name in the module, name bound here)
+        match x.kind() {
+            "dotted_name" => Some((text(x), text(x))),
+            "aliased_import" => Some((
+                text(x.child_by_field_name("name")?),
+                text(x.child_by_field_name("alias")?),
+            )),
+            _ => None,
+        }
+    };
+    let mut out = Vec::new();
+    let mut cur = n.walk();
+    match n.kind() {
+        "import_statement" => {
+            for x in n.children_by_field_name("name", &mut cur) {
+                let Some((module, bound)) = item(x) else {
+                    continue;
+                };
+                // `import a.b` binds `a`; `import a.b as p` binds `p` to `a.b`.
+                let (bound, module) = if x.kind() == "dotted_name" {
+                    let head = module.split('.').next().unwrap_or("").to_string();
+                    (head.clone(), head)
+                } else {
+                    (bound, module)
+                };
+                out.push(PyImport {
+                    bound,
+                    module,
+                    name: None,
+                    star: false,
+                    module_level,
+                });
+            }
+        }
+        "import_from_statement" => {
+            let Some(module) = n.child_by_field_name("module_name").map(text) else {
+                return out;
+            };
+            let mut c = n.walk();
+            if n.children(&mut c).any(|k| k.kind() == "wildcard_import") {
+                out.push(PyImport {
+                    bound: String::new(),
+                    module: module.clone(),
+                    name: None,
+                    star: true,
+                    module_level,
+                });
+            }
+            for x in n.children_by_field_name("name", &mut cur) {
+                if let Some((name, bound)) = item(x) {
+                    out.push(PyImport {
+                        bound,
+                        module: module.clone(),
+                        name: Some(name),
+                        star: false,
+                        module_level,
+                    });
+                }
+            }
+        }
+        _ => {}
+    }
+    out
+}
+
+/// A Python file's `__all__`: absent, a list of names we can read, or built some other way (then nothing is known).
+#[derive(Clone, Default, Serialize, Deserialize)]
+pub(super) enum PyAll {
+    #[default]
+    Absent,
+    Unknown,
+    Names(FxHashSet<String>),
+}
+
+pub(super) fn python_all(root: Node, src: &[u8]) -> PyAll {
+    let text = |x: Node| x.utf8_text(src).unwrap_or("");
+    let mut out = PyAll::Absent;
+    let mut cur = root.walk();
+    for s in root.named_children(&mut cur) {
+        if s.kind() != "expression_statement" {
+            continue;
+        }
+        let Some(a) = s.named_child(0) else { continue };
+        match a.kind() {
+            "assignment" | "augmented_assignment" => {
+                if a.child_by_field_name("left").map(text) != Some("__all__") {
+                    continue;
+                }
+                let names: Option<Vec<String>> = a
+                    .child_by_field_name("right")
+                    .filter(|r| matches!(r.kind(), "list" | "tuple"))
+                    .and_then(|r| {
+                        let mut c = r.walk();
+                        r.named_children(&mut c)
+                            .map(|e| {
+                                (e.kind() == "string")
+                                    .then(|| text(e).trim_matches(['"', '\'']).to_string())
+                            })
+                            .collect()
+                    });
+                out = match (names, out) {
+                    (Some(n), PyAll::Absent) => PyAll::Names(n.into_iter().collect()),
+                    (Some(n), PyAll::Names(mut set)) if a.kind() == "augmented_assignment" => {
+                        set.extend(n);
+                        PyAll::Names(set)
+                    }
+                    (Some(n), _) if a.kind() == "assignment" => {
+                        PyAll::Names(n.into_iter().collect())
+                    }
+                    _ => PyAll::Unknown,
+                };
+            }
+            // `__all__.extend(..)`, `__all__ += other.__all__` are built at run time.
+            "call" if text(a).starts_with("__all__.") => out = PyAll::Unknown,
+            _ => {}
+        }
+    }
+    out
+}
+
+/// The plain name a Python call goes through (`flask` in `flask.Flask()`), unless the function around the call binds that
+/// name itself (a parameter, an assignment, a loop variable), in which case it is a value and not an imported module.
+pub(super) fn py_module_name(obj: Node, src: &[u8]) -> Option<String> {
+    if obj.kind() != "identifier" {
+        return None;
+    }
+    let name = obj.utf8_text(src).ok()?;
+    if matches!(name, "self" | "cls") {
+        return None;
+    }
+    let mut p = obj.parent();
+    while let Some(x) = p {
+        if matches!(x.kind(), "function_definition" | "lambda") {
+            let text = x.utf8_text(src).ok()?;
+            if rebinds(text, name)
+                || x.child_by_field_name("parameters")
+                    .is_some_and(|ps| ps.utf8_text(src).is_ok_and(|t| has_word(t, name)))
+            {
+                return None;
+            }
+        }
+        p = x.parent();
+    }
+    Some(name.to_string())
+}
+
+/// Names an import statement binds, each with the module it comes from.
+pub(super) fn bindings(l: Lang, text: &str) -> Vec<(String, String)> {
+    let text = text.trim().trim_end_matches(';');
+    match l {
+        Lang::Rust => rust_use(text),
+        Lang::Ts | Lang::Tsx | Lang::Js => {
+            let Some(q) = text.find(['"', '\'']) else {
+                return vec![];
+            };
+            let module = text[q + 1..].trim_end_matches(['"', '\'']).to_string();
+            let clause = text[..q]
+                .trim()
+                .trim_start_matches("import")
+                .trim_start_matches("type")
+                .trim()
+                .trim_end_matches("from")
+                .trim();
+            clause
+                .replace(['{', '}'], ",")
+                .split(',')
+                .filter_map(|p| {
+                    let p = p.trim();
+                    let bound = p
+                        .rsplit(" as ")
+                        .next()?
+                        .trim()
+                        .trim_start_matches("* ")
+                        .trim();
+                    (!bound.is_empty() && bound != "*").then(|| (bound.to_string(), module.clone()))
+                })
+                .collect()
+        }
+        Lang::Python => {
+            if let Some(rest) = text.strip_prefix("from ") {
+                let Some((module, names)) = rest.split_once(" import ") else {
+                    return vec![];
+                };
+                names
+                    .trim_matches(['(', ')', ' '])
+                    .split(',')
+                    .filter_map(|n| {
+                        let n = n.trim();
+                        let bound = n.rsplit(" as ").next()?.trim();
+                        (!bound.is_empty() && bound != "*")
+                            .then(|| (bound.to_string(), module.trim().to_string()))
+                    })
+                    .collect()
+            } else {
+                text.trim_start_matches("import ")
+                    .split(',')
+                    .filter_map(|n| {
+                        let n = n.trim();
+                        let (module, bound) =
+                            n.split_once(" as ").map_or((n, first(n)), |(m, b)| (m, b));
+                        (!module.is_empty())
+                            .then(|| (bound.trim().to_string(), module.trim().to_string()))
+                    })
+                    .collect()
+            }
+        }
+        Lang::Java => {
+            let path = text
+                .trim_start_matches("import")
+                .trim()
+                .trim_start_matches("static ")
+                .trim();
+            let bound = path.rsplit('.').next().unwrap_or(path);
+            if bound == "*" {
+                vec![]
+            } else {
+                vec![(bound.to_string(), path.to_string())]
+            }
+        }
+        Lang::Go => {
+            let Some(q) = text.find('"') else {
+                return vec![];
+            };
+            let module = text[q + 1..].trim_end_matches('"').to_string();
+            let alias = text[..q].trim();
+            let bound = if alias.is_empty() {
+                module.rsplit('/').next().unwrap_or(&module).to_string()
+            } else {
+                alias.to_string()
+            };
+            vec![(bound, module)]
+        }
+        Lang::Cobol | Lang::Jcl | Lang::Hlasm => vec![],
+        // `#include "a/b.h"`: bound by its path as written, so a lookup by function name never meets it.
+        Lang::C | Lang::Cpp => {
+            let path = c::include_path(text);
+            if path.is_empty() {
+                vec![]
+            } else {
+                vec![(path.to_string(), path.to_string())]
+            }
+        }
+    }
+}
+
+/// `a::b::{c, d as e, f::g}` -> (c, a::b), (e, a::b), (g, a::b::f); `a::b` -> (b, a).
+pub(super) fn rust_use(text: &str) -> Vec<(String, String)> {
+    let text: String = text.split_whitespace().collect::<Vec<_>>().join(" ");
+    if let Some((base, rest)) = text.split_once("::{") {
+        return rest
+            .trim_end_matches('}')
+            .split(',')
+            .flat_map(|item| {
+                let item = item.trim();
+                if item.is_empty() || item == "self" || item.contains('{') {
+                    return vec![];
+                }
+                rust_use(&format!("{base}::{item}"))
+            })
+            .collect();
+    }
+    let (path, alias) = text
+        .split_once(" as ")
+        .map_or((text.as_str(), None), |(p, a)| (p, Some(a.trim())));
+    let Some((module, name)) = path.rsplit_once("::") else {
+        return vec![];
+    };
+    if name == "*" {
+        return vec![];
+    }
+    vec![(alias.unwrap_or(name).to_string(), module.to_string())]
+}
+
+/// The outside package a module belongs to, as its manager names it.
+pub(super) fn package_of(l: Lang, module: &str) -> String {
+    match l {
+        Lang::Ts | Lang::Tsx | Lang::Js if module.starts_with('@') => {
+            module.splitn(3, '/').take(2).collect::<Vec<_>>().join("/")
+        }
+        Lang::Go if module.contains('.') => {
+            module.splitn(4, '/').take(3).collect::<Vec<_>>().join("/")
+        }
+        Lang::Java => module.splitn(3, '.').take(2).collect::<Vec<_>>().join("."),
+        _ => first(module).replace('-', "_"),
+    }
+    .replace(' ', "_")
+}
+
+pub(super) const RUST_STD: &[&str] = &[
+    "crate",
+    "self",
+    "super",
+    "std",
+    "core",
+    "alloc",
+    "proc_macro",
+    "test",
+];
+
+pub(super) const PY_STDLIB: &str = "abc argparse array ast asyncio atexit base64 binascii bisect builtins bz2 calendar cmath cmd code codecs collections colorsys concurrent configparser contextlib contextvars copy csv ctypes curses dataclasses datetime dbm decimal difflib dis doctest email encodings enum errno faulthandler fcntl filecmp fileinput fnmatch fractions ftplib functools gc getopt getpass gettext glob graphlib grp gzip hashlib heapq hmac html http imaplib importlib inspect io ipaddress itertools json keyword linecache locale logging lzma mailbox marshal math mimetypes mmap msvcrt multiprocessing netrc numbers operator optparse os pathlib pdb pickle pkgutil platform plistlib poplib posixpath pprint profile pstats pty pwd queue random re readline reprlib resource runpy sched secrets select selectors shelve shlex shutil signal site smtplib socket socketserver sqlite3 ssl stat statistics string struct subprocess sys sysconfig syslog tarfile tempfile termios textwrap threading time timeit tkinter token tokenize tomllib trace traceback tracemalloc tty turtle types typing unicodedata unittest urllib uuid venv warnings wave weakref webbrowser winreg wsgiref xml xmlrpc zipapp zipfile zipimport zlib zoneinfo __future__";
+pub(super) const NODE_BUILTINS: &str = "assert async_hooks buffer child_process cluster console constants crypto dgram diagnostics_channel dns domain events fs http http2 https inspector module net os path perf_hooks process punycode querystring readline repl stream string_decoder sys timers tls trace_events tty url util v8 vm wasi worker_threads zlib";

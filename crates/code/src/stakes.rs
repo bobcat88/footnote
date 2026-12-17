@@ -298,8 +298,7 @@ fn load_config(root: Option<&Path>) -> HighStakesConfig {
 }
 
 fn normalize_path(path: &str) -> String {
-    let replaced = path.replace('\\', "/");
-    replaced.trim_start_matches("./").to_string()
+    crate::c_boundary::normalize_rel_path(path)
 }
 
 /// Package or crate boundary used by `cross_crate_public_api`.

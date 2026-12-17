@@ -15,14 +15,13 @@
 //! count from `refs` in `code.db`, and a `safest_first` ordering is provided to
 //! help pick low-unsafe, high-impact functions for incremental migration.
 
+use crate::c_boundary::is_c_cpp_ext;
 use crate::read::safe_read_source;
 use anyhow::{Context, Result, bail};
 use rusqlite::params;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::path::Path;
-
-const C_CPP_EXTENSIONS: &[&str] = &["c", "h", "cpp", "cc", "cxx", "hpp", "hh", "hxx"];
 
 const MANUAL_ALLOC_FNS: &[&str] = &["malloc", "calloc", "realloc", "free", "alloca"];
 const UNBOUNDED_STR_MEM_FNS: &[&str] = &[
@@ -146,9 +145,7 @@ fn is_c_cpp_path(path: &str) -> bool {
     let Some(ext) = path.rsplit('.').next() else {
         return false;
     };
-    C_CPP_EXTENSIONS
-        .iter()
-        .any(|candidate| ext.eq_ignore_ascii_case(candidate))
+    is_c_cpp_ext(ext)
 }
 
 fn slice_lines(text: &str, start_line: usize, end_line: usize) -> String {
