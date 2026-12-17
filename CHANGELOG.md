@@ -5,6 +5,24 @@ Notable changes to Footnote, newest first. Versions follow semantic versioning, 
 Conventional Commits with git-cliff (`cliff.toml`) and are edited for readers; earlier entries were written by hand. A version's
 section is also its GitHub release notes.
 
+## 0.28.5 - 2026-12-17
+
+### Accessibility, Security & Reliability
+
+- **Launcher WCAG 2.2 AA & NVDA accessibility (#706)**: adds modal focus trapping, roving `tabIndex` keyboard navigation, screen-reader labels, ARIA landmarks/roles, and accessible contrast/focus styling across Launcher views (`Palette`, `CodeMap`, `Mini`, `Enterprise`, `Memory`, `Plugins`, `Usage`).
+- **Core ACLs, symlink checks & audit hardening (#679)**: switches private directories/files to handle-based ACLs and permissions, resolves drive/root prefixes safely in `no_links_with_leaf_meta`, adds Windows sharing/lock retries, and hardens locked `append_line_capped` and `Audit` append/recovery.
+- **GPU detection latch & atomic plugin swap (#686)**: fixes GGUF/Metal/Vulkan device detection (stopping `device::describe()` from mutating global bulk GPU state), restores CPU fallback cleanly when Vulkan/Metal register, and makes plugin swaps atomic.
+- **Docs, bundle & registry locking (#698)**: adds per-entry locking, `no_links` checks, `ensure_private_dir`, and `write_bytes_atomic` across docs ingestion, embed queue, bundle export/import, `docs_auto`, registry fetches, and refresh flows.
+- **Self-updater, PATH/TOML & state RMW hardening (#708)**: enforces `no_links`, pre-probe `from == exe` checks, staged placement, rollback error propagation, safe Windows `PATH` entry merging, and `fetch_text_with_limit` (`HTTPS only`) delegation in `models::get_text`.
+- **Arch-aware `lang-cpp` packaging & CI (#701)**: removes hardcoded x86_64 assumptions in `LANG_CPP_ASSET`, wires `lang-cpp` build/sign/manifest publishing and `deps:report` into CI, and refreshes `THIRD-PARTY-NOTICES.md`.
+
+### Performance & Maintenance
+
+- **Idle encoder RAM trim & cold ONNX probe elimination (#687)**: adds Windows `HeapCompact(GetProcessHeap(), 0)` in `trim_allocator_heap()`, drops idle bulk ONNX sessions after 30s and drops cached `LlamaSlots` CPU copies on GPU load, clears `FRESHNESS_MEMO`/`ENCODER_LOADS` on `semantic::unload()`, verifies manifest/SHA-256 hashes in `finish_without_encoding` without loading an ONNX session, and wires idle trimming into fallback in-process daemon MCP loops.
+- **Memory SQLite caches, scans & `unsafe` docs (#692)**: replaces length-dependent `IN (?,...)` formatting with `json_each` cached statements, pre-filters `near_duplicate_existing` via FTS5, bounds `startup_pack_for_worktree` queries with `LIMIT` + cursor pagination, batches `guardrail_state` queries, adds `memory_session` index, deduplicates ASCII lowercasing in `sensitive.rs`, and documents all 11 `unsafe` blocks (`crates/memory/` lint baseline -> `0`).
+- **Core pools, MCP overhead & streaming routing estimator (#682)**: stops unconditional `global_pool()` eviction per `code_db_fresh` call, reuses pooled graph handles in `joined_code`, adds library-only `find_local_library`, loads `audit.key` lazily when proxying, caches `plugin_policy_at`, Windows SIDs, and `tools_list` base schemas, streams routing logs via `#[serde(borrow)]` into stamp-cached `Estimator`, and removes inner-loop allocations in `metrics` and `routing_classify`.
+- **Code-graph modularization & zero lint baseline (#703)**: splits monolithic `crates/code/src/{ts.rs,lib.rs,refactor/mod.rs,ts/cpp.rs}` into focused submodules, extracts shared mainframe, BFS, path-guard, and `read` helpers, eliminates all 18 `too_many_arguments` items in `refactor`, and zeroes `crates/code/` in `scripts/lint-baseline.json`.
+
 ## 0.28.4 - 2026-12-17
 
 ### Plugins & Reliability
