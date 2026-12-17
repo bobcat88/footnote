@@ -121,3 +121,157 @@ fn safety_bounds_allowlist_exclusions_literal_fts_and_future_schema() {
     cmd(&db, &["stats"]).assert().failure();
     assert_eq!(before, fs::read(&db).unwrap());
 }
+
+fn create_v5_db(path: &Path, seed_sql: &str) {
+    let conn = rusqlite::Connection::open(path).unwrap();
+    conn.execute_batch(
+        "CREATE TABLE sources(id INTEGER PRIMARY KEY,root TEXT NOT NULL,path TEXT NOT NULL UNIQUE,sha256 TEXT NOT NULL,revision INTEGER NOT NULL,status TEXT NOT NULL,extractor TEXT NOT NULL);
+         CREATE TABLE chunks(id INTEGER PRIMARY KEY AUTOINCREMENT,source_id INTEGER NOT NULL REFERENCES sources(id),heading TEXT NOT NULL,page INTEGER,line INTEGER NOT NULL,text TEXT NOT NULL);
+         CREATE VIRTUAL TABLE search_fts USING fts5(text,heading, tokenize='unicode61 remove_diacritics 2');
+         CREATE TABLE records(id INTEGER PRIMARY KEY AUTOINCREMENT,fingerprint TEXT NOT NULL UNIQUE,payload TEXT NOT NULL,payload_sha256 TEXT NOT NULL,status TEXT NOT NULL CHECK(status IN ('proposal','validated','superseded')),revision INTEGER NOT NULL,validation TEXT);
+         CREATE TABLE record_history(record_id INTEGER NOT NULL,revision INTEGER NOT NULL,snapshot TEXT NOT NULL,PRIMARY KEY(record_id,revision));
+         CREATE VIRTUAL TABLE records_fts USING fts5(body,tokenize='unicode61 remove_diacritics 2');
+         CREATE INDEX source_hash ON sources(sha256,status);
+         CREATE INDEX source_status ON sources(status);
+         CREATE INDEX chunk_source ON chunks(source_id);",
+    )
+    .unwrap();
+    conn.execute_batch(footnote_search::semantic::MIGRATION)
+        .unwrap();
+    conn.execute_batch(footnote_search::store::MEMORY_MIGRATION)
+        .unwrap();
+    conn.execute_batch(seed_sql).unwrap();
+    conn.pragma_update(None, "user_version", 5).unwrap();
+}
+
+fn path_without_indexers() -> std::ffi::OsString {
+    let path = std::env::var_os("PATH").unwrap_or_default();
+    let has_indexer = |dir: &Path| {
+        fs::read_dir(dir).into_iter().flatten().flatten().any(|e| {
+            let name = e.file_name().to_string_lossy().to_ascii_lowercase();
+            ["rust-analyzer", "scip-typescript", "scip-python"]
+                .iter()
+                .any(|t| {
+                    name.strip_prefix(t)
+                        .is_some_and(|rest| rest.is_empty() || rest.starts_with('.'))
+                })
+        })
+    };
+    std::env::join_paths(std::env::split_paths(&path).filter(|d| !has_indexer(d))).unwrap()
+}
+
+fn run_in_state(state: &Path, args: &[&str], stdin: Option<&str>) -> Value {
+    let mut c = Command::new(assert_cmd::cargo::cargo_bin!("footnote"));
+    c.env("FOOTNOTE_STATE_DIR", state)
+        .env("FOOTNOTE_POLICY_FILE", state.join("no-policy.json"))
+        .env("PATH", path_without_indexers())
+        .args(args);
+    if let Some(input) = stdin {
+        c.write_stdin(input);
+    }
+    let out = c.assert().success().get_output().stdout.clone();
+    serde_json::from_slice(&out).unwrap()
+}
+
+fn assert_no_sqlite_sidecars(db: &Path) {
+    for suffix in ["-wal", "-shm"] {
+        let sidecar = Path::new(&format!("{}{suffix}", db.display())).to_path_buf();
+        assert!(
+            !sidecar.exists(),
+            "unexpected sidecar: {}",
+            sidecar.display()
+        );
+    }
+}
+
+#[test]
+fn v5_databases_work_with_read_only_cli_commands_without_migrating() {
+    let t = tmp();
+    let corpus_db = t.path().join("corpus_v5.db");
+    create_v5_db(
+        &corpus_db,
+        "INSERT INTO sources(id,root,path,sha256,revision,status,extractor) VALUES(1,'','a.md','h1',1,'indexed','md');
+         INSERT INTO chunks(id,source_id,heading,page,line,text) VALUES(1,1,'H1',NULL,1,'legacy corpus alpha');
+         INSERT INTO search_fts(rowid,text,heading) VALUES(1,'legacy corpus alpha','H1');
+         INSERT INTO records(id,fingerprint,payload,payload_sha256,status,revision) VALUES(1,'fp1',json_object('root_cause','legacy record gamma'),'sha1','validated',1);
+         INSERT INTO records_fts(rowid,body) VALUES(1,'legacy record gamma');",
+    );
+
+    let state_dir = t.path().join("state");
+    fs::create_dir(&state_dir).unwrap();
+    let memory_db = state_dir.join("memory.db");
+    create_v5_db(
+        &memory_db,
+        "INSERT INTO sources(id,root,path,sha256,revision,status,extractor) VALUES(1,'','memory:1','h2',1,'indexed','memory');
+         INSERT INTO chunks(id,source_id,heading,page,line,text) VALUES(1,1,'',NULL,1,'legacy memory bravo');
+         INSERT INTO search_fts(rowid,text,heading) VALUES(1,'legacy memory bravo','');
+         INSERT INTO memories(source_id,kind,scope,observed_at) VALUES(1,'fact','global','2026-12-17');",
+    );
+
+    let corpus_before = fs::read(&corpus_db).unwrap();
+    let memory_before = fs::read(&memory_db).unwrap();
+    let corpus_arg = corpus_db.to_str().unwrap();
+    let memory_arg = memory_db.to_str().unwrap();
+
+    let st = run_in_state(&state_dir, &["status"], None);
+    #[cfg(feature = "memory")]
+    {
+        assert_eq!(st["products"]["memory"]["memories"], 1, "{st}");
+        let st_mem = run_in_state(&state_dir, &["status", "--memory"], None);
+        assert_eq!(st_mem["products"]["memory"]["memories"], 1, "{st_mem}");
+    }
+    #[cfg(not(feature = "memory"))]
+    let _ = st;
+
+    let corpus_stats = run_in_state(&state_dir, &["--db", corpus_arg, "stats"], None);
+    assert_eq!(corpus_stats["schema"], 5, "{corpus_stats}");
+    assert_eq!(corpus_stats["sources"], 1, "{corpus_stats}");
+    assert_eq!(corpus_stats["chunks"], 1, "{corpus_stats}");
+
+    let search_out = run_in_state(&state_dir, &["--db", corpus_arg, "search", "alpha"], None);
+    let hits = search_out["results"].as_array().unwrap();
+    assert_eq!(hits.len(), 1, "{search_out}");
+    assert!(
+        hits[0].to_string().contains("legacy corpus alpha"),
+        "{search_out}"
+    );
+
+    #[cfg(feature = "memory")]
+    {
+        let recall_out = run_in_state(
+            &state_dir,
+            &["--db", memory_arg, "memory-recall", "bravo"],
+            None,
+        );
+        let memories = recall_out["memories"].as_array().unwrap();
+        assert_eq!(memories.len(), 1, "{recall_out}");
+        assert!(
+            memories[0].to_string().contains("legacy memory bravo"),
+            "{recall_out}"
+        );
+    }
+
+    assert_no_sqlite_sidecars(&corpus_db);
+    assert_no_sqlite_sidecars(&memory_db);
+    assert_eq!(corpus_before, fs::read(&corpus_db).unwrap());
+    assert_eq!(memory_before, fs::read(&memory_db).unwrap());
+
+    #[cfg(feature = "memory")]
+    {
+        run_in_state(
+            &state_dir,
+            &["--db", memory_arg, "remember"],
+            Some(
+                r#"[{"text":"new memory delta","kind":"fact","scope":"global","observed_at":"2026-12-17"}]"#,
+            ),
+        );
+        let migrated_stats = run_in_state(&state_dir, &["--db", memory_arg, "stats"], None);
+        assert_eq!(
+            migrated_stats["schema"],
+            footnote_search::store::SCHEMA,
+            "{migrated_stats}"
+        );
+    }
+    #[cfg(not(feature = "memory"))]
+    let _ = memory_arg;
+}
