@@ -37,6 +37,13 @@ class ThirdPartySpdxTests(unittest.TestCase):
         ):
             self.assertFalse(third_party.allowed(expr), f"expected False for {expr!r}")
 
+    def test_lang_cpp_is_included_in_third_party_and_check_sh(self) -> None:
+        root = Path(__file__).resolve().parent.parent
+        tp_text = (root / "scripts" / "third_party.py").read_text(encoding="utf-8")
+        check_text = (root / "scripts" / "check.sh").read_text(encoding="utf-8")
+        self.assertIn("crates/lang-cpp/Cargo.toml", tp_text)
+        self.assertIn("cargo fmt --manifest-path crates/lang-cpp/Cargo.toml --check", check_text)
+
 
 if __name__ == "__main__":
     unittest.main()

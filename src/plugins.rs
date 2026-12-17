@@ -86,13 +86,27 @@ const PDFIUM_ASSET: &str = "libpdfium.so";
 
 #[cfg(feature = "code")]
 const LANG_CPP_ASSET: &str = footnote_code::LANG_CPP_ASSET;
-#[cfg(all(not(feature = "code"), windows))]
+#[cfg(all(not(feature = "code"), windows, target_arch = "aarch64"))]
+const LANG_CPP_ASSET: &str = "footnote-lang-cpp-aarch64-pc-windows-msvc.dll";
+#[cfg(all(not(feature = "code"), windows, not(target_arch = "aarch64")))]
 const LANG_CPP_ASSET: &str = "footnote-lang-cpp-x86_64-pc-windows-msvc.dll";
 #[cfg(all(not(feature = "code"), target_os = "macos", target_arch = "aarch64"))]
 const LANG_CPP_ASSET: &str = "footnote-lang-cpp-aarch64-apple-darwin.dylib";
 #[cfg(all(not(feature = "code"), target_os = "macos", target_arch = "x86_64"))]
 const LANG_CPP_ASSET: &str = "footnote-lang-cpp-x86_64-apple-darwin.dylib";
-#[cfg(all(not(feature = "code"), unix, not(target_os = "macos")))]
+#[cfg(all(
+    not(feature = "code"),
+    unix,
+    not(target_os = "macos"),
+    target_arch = "aarch64"
+))]
+const LANG_CPP_ASSET: &str = "footnote-lang-cpp-aarch64-unknown-linux-gnu.so";
+#[cfg(all(
+    not(feature = "code"),
+    unix,
+    not(target_os = "macos"),
+    not(target_arch = "aarch64")
+))]
 const LANG_CPP_ASSET: &str = "footnote-lang-cpp-x86_64-unknown-linux-gnu.so";
 
 /// Estimated download size of the PDFium shared library (ADR 0017: 7.47 MiB on Windows).
@@ -3176,12 +3190,20 @@ mod tests {
     fn the_lang_cpp_entry_describes_the_plugin_and_installs_verifies_and_removes() {
         let spec = lang_cpp_spec(env!("CARGO_PKG_VERSION"));
         assert_eq!(spec.id, LANG_CPP);
+        assert_eq!(spec.asset_name, LANG_CPP_ASSET);
+        #[cfg(feature = "code")]
+        assert_eq!(spec.asset_name, footnote_code::LANG_CPP_ASSET);
         assert_eq!(spec.install_kind, InstallKind::PluginDir);
         assert_eq!(spec.abi_version, LANG_CPP_ABI_VERSION);
         assert_eq!(spec.job_kind, "lang-cpp.download");
         assert!(spec.companions.is_empty());
         assert!(spec.validate().is_ok());
-        #[cfg(windows)]
+        #[cfg(all(windows, target_arch = "aarch64"))]
+        assert_eq!(
+            spec.asset_name,
+            "footnote-lang-cpp-aarch64-pc-windows-msvc.dll"
+        );
+        #[cfg(all(windows, not(target_arch = "aarch64")))]
         assert_eq!(
             spec.asset_name,
             "footnote-lang-cpp-x86_64-pc-windows-msvc.dll"
@@ -3196,7 +3218,12 @@ mod tests {
             spec.asset_name,
             "footnote-lang-cpp-x86_64-apple-darwin.dylib"
         );
-        #[cfg(all(unix, not(target_os = "macos")))]
+        #[cfg(all(unix, not(target_os = "macos"), target_arch = "aarch64"))]
+        assert_eq!(
+            spec.asset_name,
+            "footnote-lang-cpp-aarch64-unknown-linux-gnu.so"
+        );
+        #[cfg(all(unix, not(target_os = "macos"), not(target_arch = "aarch64")))]
         assert_eq!(
             spec.asset_name,
             "footnote-lang-cpp-x86_64-unknown-linux-gnu.so"
