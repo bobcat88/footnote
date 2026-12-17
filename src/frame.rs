@@ -40,12 +40,14 @@ fn parse(set: &[String]) -> Result<Vec<(&'static str, String)>> {
 }
 
 fn text_of(root: &Path, names: &[&str]) -> Option<String> {
-    let e = std::fs::read_dir(root).ok()?.flatten().find(|e| {
+    let mut entries: Vec<_> = std::fs::read_dir(root).ok()?.flatten().collect();
+    entries.sort_by_key(|e| e.file_name());
+    let e = entries.into_iter().find(|e| {
         let n = e.file_name().to_string_lossy().to_lowercase();
         e.path().is_file()
             && names
                 .iter()
-                .any(|w| n == *w || n.starts_with(&format!("{w}.")))
+                .any(|w| n == *w || n.strip_prefix(w).is_some_and(|rest| rest.starts_with('.')))
     })?;
     std::fs::read_to_string(e.path()).ok()
 }
@@ -142,12 +144,12 @@ fn stored_in(
     scope: &str,
 ) -> Result<BTreeMap<&'static str, (Vec<i64>, String)>> {
     let mut out = BTreeMap::new();
+    let mut q = c.prepare(
+        "SELECT ch.id, ch.text FROM memories m JOIN sources s ON s.id=m.source_id JOIN chunks ch ON ch.source_id=s.id \
+         WHERE m.scope=?1 AND s.status='indexed' AND substr(ch.text,1,length(?2))=?2 ORDER BY ch.id",
+    )?;
     for (key, _) in QUESTIONS {
         let h = head(root, key);
-        let mut q = c.prepare(
-            "SELECT ch.id, ch.text FROM memories m JOIN sources s ON s.id=m.source_id JOIN chunks ch ON ch.source_id=s.id \
-             WHERE m.scope=?1 AND s.status='indexed' AND substr(ch.text,1,length(?2))=?2 ORDER BY ch.id",
-        )?;
         let rows = q.query_map(rusqlite::params![scope, h], |r| {
             Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?))
         })?;
@@ -201,6 +203,10 @@ fn apply_answers(
 
 /// `footnote frame`. `set`: answers to store (the CLI); the MCP tool passes none and only reads.
 pub fn run(root: &Path, set: &[String], _record: bool) -> Result<Value> {
+    run_inner(root, set)
+}
+
+fn run_inner(root: &Path, set: &[String]) -> Result<Value> {
     let root = std::path::absolute(root)?;
     if !root.is_dir() {
         bail!("{} is not a folder", root.display());

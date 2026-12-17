@@ -16,7 +16,7 @@ use ignore::{
 };
 use serde_json::{Value, json};
 use std::{
-    collections::{BTreeMap, BTreeSet, HashMap},
+    collections::HashMap,
     path::{Path, PathBuf},
     sync::{
         Mutex,
@@ -109,34 +109,42 @@ fn format_symbol(spans: &[footnote_code::SymbolSpan], line: u64) -> Option<Strin
 }
 
 fn format_grouped(hits: &[MatchHit], include_all: bool, limit: usize) -> (String, usize, bool) {
-    let mut by_file: BTreeMap<&str, Vec<&MatchHit>> = BTreeMap::new();
     let cap = if include_all {
         hits.len()
     } else {
         limit.min(hits.len())
     };
-    for h in &hits[..cap] {
-        by_file.entry(&h.file).or_default().push(h);
-    }
     let mut out = String::new();
     let mut shown = 0usize;
     let mut truncated = cap < hits.len();
-    for (file, list) in by_file {
-        let header = format!("{file} ({})\n", list.len());
-        if !include_all && out.len() + header.len() > MAX_INLINE_BYTES && shown > 0 {
+    for group in hits[..cap].chunk_by(|a, b| a.file == b.file) {
+        let file = &group[0].file;
+        let prev = out.len();
+        out.push_str(file);
+        out.push_str(" (");
+        out.push_str(&group.len().to_string());
+        out.push_str(")\n");
+        if !include_all && out.len() > MAX_INLINE_BYTES && shown > 0 {
+            out.truncate(prev);
             truncated = true;
             break;
         }
-        out.push_str(&header);
-        for h in list {
-            let line = match &h.symbol {
-                Some(sym) => format!("  L{} [{}] {}\n", h.line, sym, h.text),
-                None => format!("  L{} {}\n", h.line, h.text),
-            };
-            if !include_all && out.len() + line.len() > MAX_INLINE_BYTES && shown > 0 {
+        for h in group {
+            let line_start = out.len();
+            out.push_str("  L");
+            out.push_str(&h.line.to_string());
+            if let Some(sym) = &h.symbol {
+                out.push_str(" [");
+                out.push_str(sym);
+                out.push(']');
+            }
+            out.push(' ');
+            out.push_str(&h.text);
+            out.push('\n');
+            if !include_all && out.len() > MAX_INLINE_BYTES && shown > 0 {
+                out.truncate(line_start);
                 return (out, shown, true);
             }
-            out.push_str(&line);
             shown += 1;
         }
     }
@@ -286,19 +294,23 @@ pub fn run(opts: &Options<'_>) -> Result<Value> {
                             return WalkState::Skip;
                         }
                         if e.file_type().is_some_and(|ft| ft.is_file()) {
-                            let rel = e
-                                .path()
-                                .strip_prefix(absolute)
-                                .unwrap_or(e.path())
-                                .to_string_lossy()
-                                .replace('\\', "/");
+                            let mut rel: Option<String> = None;
                             if searcher
                                 .search_path(
                                     matcher,
                                     e.path(),
                                     Lossy(|line_num, line| {
+                                        let file = rel
+                                            .get_or_insert_with(|| {
+                                                e.path()
+                                                    .strip_prefix(absolute)
+                                                    .unwrap_or(e.path())
+                                                    .to_string_lossy()
+                                                    .replace('\\', "/")
+                                            })
+                                            .clone();
                                         batch.local.push(MatchHit {
-                                            file: rel.clone(),
+                                            file,
                                             line: line_num,
                                             text: trim_line(line),
                                             symbol: None,
@@ -329,11 +341,7 @@ pub fn run(opts: &Options<'_>) -> Result<Value> {
     }
 
     hits.sort_by(|a, b| a.file.cmp(&b.file).then_with(|| a.line.cmp(&b.line)));
-    let total_files: usize = hits
-        .iter()
-        .map(|h| h.file.as_str())
-        .collect::<BTreeSet<_>>()
-        .len();
+    let total_files = hits.chunk_by(|a, b| a.file == b.file).count();
 
     // Annotate matches with enclosing symbol + line range when a Footnote Code graph exists (#382).
     #[cfg(feature = "code")]
@@ -344,24 +352,25 @@ pub fn run(opts: &Options<'_>) -> Result<Value> {
         } else {
             absolute.as_path()
         };
-        if let Some((db_root, db)) = resolve_code_db_ancestors(search_dir) {
-            let db_keys: Vec<String> = hits
-                .iter()
-                .map(|h| db_rel_path(&db_root, &absolute, is_file, &h.file))
-                .collect();
-            let matched_files: Vec<String> = db_keys
-                .iter()
-                .cloned()
-                .collect::<BTreeSet<_>>()
-                .into_iter()
+        if !hits.is_empty()
+            && let Some((db_root, db)) = resolve_code_db_ancestors(search_dir)
+        {
+            let matched_files: Vec<String> = hits
+                .chunk_by(|a, b| a.file == b.file)
+                .map(|group| db_rel_path(&db_root, &absolute, is_file, &group[0].file))
                 .collect();
             let spans = footnote_code::enclosing_symbols(&db, &matched_files);
-            for (h, key) in hits.iter_mut().zip(db_keys) {
-                if let Some(file_spans) = spans.get(&key)
-                    && let Some(sym) = format_symbol(file_spans, h.line)
-                {
-                    h.symbol = Some(sym);
-                    count += 1;
+            for (group, key) in hits
+                .chunk_by_mut(|a, b| a.file == b.file)
+                .zip(matched_files)
+            {
+                if let Some(file_spans) = spans.get(&key) {
+                    for h in group {
+                        if let Some(sym) = format_symbol(file_spans, h.line) {
+                            h.symbol = Some(sym);
+                            count += 1;
+                        }
+                    }
                 }
             }
         }

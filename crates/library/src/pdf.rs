@@ -373,30 +373,12 @@ fn page_needs_ocr(
     max_image_area_ratio: f64,
     has_non_text_objects: bool,
 ) -> bool {
-    ocr_decision(
-        text.trim().chars().count(),
+    PageObjectStats {
         has_images,
         max_image_area_ratio,
         has_non_text_objects,
-    )
-}
-
-/// The `page_needs_ocr` rule on an already-counted text length.
-///
-/// Monotone in the object facts: once it returns `true`, finding more objects
-/// cannot turn it back to `false`. The object scan relies on that to stop early.
-#[must_use]
-fn ocr_decision(
-    trimmed_chars: usize,
-    has_images: bool,
-    max_image_area_ratio: f64,
-    has_non_text_objects: bool,
-) -> bool {
-    if trimmed_chars == 0 {
-        return has_images || has_non_text_objects;
     }
-    has_images
-        && (trimmed_chars < OCR_MIN_TEXT_CHARS || max_image_area_ratio >= OCR_IMAGE_AREA_RATIO)
+    .needs_ocr(text.trim().chars().count())
 }
 
 #[derive(Default)]
@@ -408,13 +390,17 @@ struct PageObjectStats {
 
 impl PageObjectStats {
     /// True once the page is certain to need OCR whatever objects remain.
+    ///
+    /// Monotone in the object facts: once it returns `true`, finding more objects
+    /// cannot turn it back to `false`. The object scan relies on that to stop early.
+    #[must_use]
     fn needs_ocr(&self, trimmed_chars: usize) -> bool {
-        ocr_decision(
-            trimmed_chars,
-            self.has_images,
-            self.max_image_area_ratio,
-            self.has_non_text_objects,
-        )
+        if trimmed_chars == 0 {
+            return self.has_images || self.has_non_text_objects;
+        }
+        self.has_images
+            && (trimmed_chars < OCR_MIN_TEXT_CHARS
+                || self.max_image_area_ratio >= OCR_IMAGE_AREA_RATIO)
     }
 }
 
@@ -825,7 +811,14 @@ mod tests {
         for chars in [0, 1, OCR_MIN_TEXT_CHARS - 1, OCR_MIN_TEXT_CHARS, 500] {
             let verdicts: Vec<bool> = steps
                 .iter()
-                .map(|&(img, ratio, non)| ocr_decision(chars, img, ratio, non))
+                .map(|&(img, ratio, non)| {
+                    PageObjectStats {
+                        has_images: img,
+                        max_image_area_ratio: ratio,
+                        has_non_text_objects: non,
+                    }
+                    .needs_ocr(chars)
+                })
                 .collect();
             assert!(
                 verdicts.windows(2).all(|w| !w[0] || w[1]),
@@ -836,7 +829,12 @@ mod tests {
             for &(img, ratio, non) in &steps {
                 assert_eq!(
                     page_needs_ocr(&text, img, ratio, non),
-                    ocr_decision(chars, img, ratio, non)
+                    PageObjectStats {
+                        has_images: img,
+                        max_image_area_ratio: ratio,
+                        has_non_text_objects: non,
+                    }
+                    .needs_ocr(chars)
                 );
             }
         }

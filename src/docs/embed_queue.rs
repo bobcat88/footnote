@@ -207,7 +207,7 @@ pub(crate) fn status_with_conn(
             let total = if want_total { count("SELECT count(*) FROM chunks") } else { 0 };
             (chunks, embedded, total)
         });
-    let state = if embedded >= chunks {
+    let state = if chunks > 0 && embedded >= chunks {
         ("ready", None)
     } else if embedded > 0 {
         // A killed worker's batches are committed: show the real n/m, the next run resumes there.
@@ -308,6 +308,15 @@ pub(crate) fn embed_todo(
     )
 }
 
+fn parse_queue(text: &str) -> Vec<(usize, PathBuf)> {
+    text.lines()
+        .filter_map(|l| {
+            let (rank, db) = l.split_once('\t')?;
+            Some((rank.parse().ok()?, PathBuf::from(db)))
+        })
+        .collect()
+}
+
 /// The machine-wide embedding queue (#628): one `<import rank>TAB<db>` line per library waiting for vectors.
 pub(crate) fn with_queue<T>(
     state: &Path,
@@ -327,13 +336,7 @@ pub(crate) fn with_queue<T>(
     file.lock()?; // released when `file` drops
     let mut text = String::new();
     file.read_to_string(&mut text)?;
-    let mut q: Vec<(usize, PathBuf)> = text
-        .lines()
-        .filter_map(|l| {
-            let (rank, db) = l.split_once('\t')?;
-            Some((rank.parse().ok()?, PathBuf::from(db)))
-        })
-        .collect();
+    let mut q = parse_queue(&text);
     let before = q.clone();
     let out = f(&mut q);
     if q != before {
@@ -359,7 +362,20 @@ pub(crate) fn enqueue(state: &Path, dbs: impl IntoIterator<Item = (usize, PathBu
 }
 
 pub(crate) fn read_queue(state: &Path) -> Vec<(usize, PathBuf)> {
-    with_queue(state, |q| q.clone()).unwrap_or_default()
+    use std::io::Read;
+    let queue_path = root(state).join("embed-queue");
+    if footnote_core::no_links(&queue_path).is_err() {
+        return Vec::new();
+    }
+    let Ok(mut file) = std::fs::File::open(&queue_path) else {
+        return Vec::new();
+    };
+    let _ = file.lock_shared();
+    let mut text = String::new();
+    if file.read_to_string(&mut text).is_err() {
+        return Vec::new();
+    }
+    parse_queue(&text)
 }
 
 /// The next library to embed: most-imported first, then the fewest chunks.

@@ -270,7 +270,7 @@ impl Client {
             let key = page_key(&u);
             if !in_scope(&u, scope, &None)
                 || !seen.insert(key.clone())
-                || robots.as_ref().is_some_and(|r| !r.allowed(u.as_str()))
+                || robots.as_ref().is_some_and(|r| !r.allowed_url(&u))
             {
                 continue;
             }

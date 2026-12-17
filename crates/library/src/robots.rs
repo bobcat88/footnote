@@ -103,10 +103,22 @@ impl Robot {
         if self.rules.is_empty() {
             return true;
         }
-        let path = target_path(url);
+        self.allowed_normalized(&target_path(url))
+    }
+
+    /// Return whether crawling a pre-parsed `Url` is allowed without re-parsing it.
+    #[must_use]
+    pub fn allowed_url(&self, url: &Url) -> bool {
+        if self.rules.is_empty() {
+            return true;
+        }
+        self.allowed_normalized(&target_path_url(url))
+    }
+
+    fn allowed_normalized(&self, path: &str) -> bool {
         let mut best: Option<(usize, bool)> = None;
         for rule in &self.rules {
-            if matches(&rule.pattern, &path) {
+            if matches(&rule.pattern, path) {
                 let cand = (rule.pattern.len(), rule.allow);
                 if best.is_none_or(|b| cand > b) {
                     best = Some(cand);
@@ -242,25 +254,30 @@ const fn hex_digit(b: u8) -> Option<u8> {
     }
 }
 
+fn target_path_url(parsed: &Url) -> String {
+    let p = if parsed.path().is_empty() {
+        "/"
+    } else {
+        parsed.path()
+    };
+    if let Some(q) = parsed.query() {
+        normalize_path(&format!("{p}?{q}"))
+    } else {
+        normalize_path(p)
+    }
+}
+
 /// Extract normalized path and optional `?query` from a URL (or relative path).
 fn target_path(url: &str) -> String {
-    let raw = if let Ok(parsed) = Url::parse(url) {
-        let p = if parsed.path().is_empty() {
-            "/"
-        } else {
-            parsed.path()
-        };
-        if let Some(q) = parsed.query() {
-            format!("{p}?{q}")
-        } else {
-            p.to_string()
-        }
-    } else if url.starts_with('/') {
-        url.split('#').next().unwrap_or("/").to_string()
+    if let Ok(parsed) = Url::parse(url) {
+        return target_path_url(&parsed);
+    }
+    let raw = if url.starts_with('/') {
+        url.split('#').next().unwrap_or("/")
     } else {
-        "/".to_string()
+        "/"
     };
-    normalize_path(&raw)
+    normalize_path(raw)
 }
 
 /// Linear-time two-pointer wildcard matcher per RFC 9309 §2.2.3 (no regex or backtracking blowup).

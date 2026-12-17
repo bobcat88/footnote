@@ -1,5 +1,9 @@
 use super::urls::links;
 use super::{Cow, OnceLock, Url};
+use html5ever::tendril::TendrilSink;
+use markup5ever::interface::tree_builder::{ElementFlags, NodeOrText, QuirksMode, TreeSink};
+use markup5ever::{Attribute, QualName};
+use std::cell::{Ref, RefCell};
 
 pub(super) const TEMPLATE_CLOSE: &[u8] = b"</template>";
 
@@ -218,71 +222,443 @@ pub(super) fn is_hidden_inline_style(style: &str) -> bool {
     false
 }
 
+enum HtmlNodeData {
+    Document,
+    Element {
+        name: QualName,
+        attrs: Vec<Attribute>,
+        template_contents: Option<usize>,
+    },
+    Text(String),
+    Other,
+}
+
+struct HtmlNode {
+    parent: Option<usize>,
+    children: Vec<usize>,
+    data: HtmlNodeData,
+}
+
+struct HtmlSink {
+    nodes: RefCell<Vec<HtmlNode>>,
+}
+
+impl Default for HtmlSink {
+    fn default() -> Self {
+        Self {
+            nodes: RefCell::new(vec![HtmlNode {
+                parent: None,
+                children: Vec::new(),
+                data: HtmlNodeData::Document,
+            }]),
+        }
+    }
+}
+
+impl HtmlSink {
+    fn alloc(&self, data: HtmlNodeData) -> usize {
+        let mut nodes = self.nodes.borrow_mut();
+        let id = nodes.len();
+        nodes.push(HtmlNode {
+            parent: None,
+            children: Vec::new(),
+            data,
+        });
+        id
+    }
+
+    fn detach_from_parent(nodes: &mut [HtmlNode], id: usize) {
+        if let Some(old_parent) = nodes[id].parent.take() {
+            nodes[old_parent].children.retain(|&c| c != id);
+        }
+    }
+}
+
+impl TreeSink for HtmlSink {
+    type Handle = usize;
+    type Output = Vec<HtmlNode>;
+    type ElemName<'a> = Ref<'a, QualName>;
+
+    fn finish(self) -> Self::Output {
+        self.nodes.into_inner()
+    }
+
+    fn parse_error(&self, _msg: Cow<'static, str>) {}
+
+    fn get_document(&self) -> Self::Handle {
+        0
+    }
+
+    fn elem_name<'a>(&'a self, target: &'a Self::Handle) -> Self::ElemName<'a> {
+        Ref::map(self.nodes.borrow(), |nodes| match &nodes[*target].data {
+            HtmlNodeData::Element { name, .. } => name,
+            _ => unreachable!("elem_name called on non-element node"),
+        })
+    }
+
+    fn create_element(
+        &self,
+        name: QualName,
+        attrs: Vec<Attribute>,
+        flags: ElementFlags,
+    ) -> Self::Handle {
+        let template_contents = flags.template.then(|| self.alloc(HtmlNodeData::Document));
+        self.alloc(HtmlNodeData::Element {
+            name,
+            attrs,
+            template_contents,
+        })
+    }
+
+    fn create_comment(&self, _text: html5ever::tendril::StrTendril) -> Self::Handle {
+        self.alloc(HtmlNodeData::Other)
+    }
+
+    fn create_pi(
+        &self,
+        _target: html5ever::tendril::StrTendril,
+        _data: html5ever::tendril::StrTendril,
+    ) -> Self::Handle {
+        self.alloc(HtmlNodeData::Other)
+    }
+
+    fn append(&self, parent: &Self::Handle, child: NodeOrText<Self::Handle>) {
+        let mut nodes = self.nodes.borrow_mut();
+        match child {
+            NodeOrText::AppendText(text) => {
+                if let Some(&last) = nodes[*parent].children.last()
+                    && let HtmlNodeData::Text(existing) = &mut nodes[last].data
+                {
+                    existing.push_str(&text);
+                    return;
+                }
+                let id = nodes.len();
+                nodes.push(HtmlNode {
+                    parent: Some(*parent),
+                    children: Vec::new(),
+                    data: HtmlNodeData::Text(text.to_string()),
+                });
+                nodes[*parent].children.push(id);
+            }
+            NodeOrText::AppendNode(id) => {
+                Self::detach_from_parent(&mut nodes, id);
+                nodes[id].parent = Some(*parent);
+                nodes[*parent].children.push(id);
+            }
+        }
+    }
+
+    fn append_based_on_parent_node(
+        &self,
+        element: &Self::Handle,
+        prev_element: &Self::Handle,
+        child: NodeOrText<Self::Handle>,
+    ) {
+        let has_parent = self.nodes.borrow()[*element].parent.is_some();
+        if has_parent {
+            self.append(element, child);
+        } else {
+            self.append(prev_element, child);
+        }
+    }
+
+    fn append_doctype_to_document(
+        &self,
+        _name: html5ever::tendril::StrTendril,
+        _public_id: html5ever::tendril::StrTendril,
+        _system_id: html5ever::tendril::StrTendril,
+    ) {
+    }
+
+    fn get_template_contents(&self, target: &Self::Handle) -> Self::Handle {
+        match &self.nodes.borrow()[*target].data {
+            HtmlNodeData::Element {
+                template_contents: Some(id),
+                ..
+            } => *id,
+            _ => unreachable!("get_template_contents called on non-template node"),
+        }
+    }
+
+    fn same_node(&self, x: &Self::Handle, y: &Self::Handle) -> bool {
+        x == y
+    }
+
+    fn set_quirks_mode(&self, _mode: QuirksMode) {}
+
+    fn append_before_sibling(&self, sibling: &Self::Handle, new_node: NodeOrText<Self::Handle>) {
+        let mut nodes = self.nodes.borrow_mut();
+        let Some(parent) = nodes[*sibling].parent else {
+            return;
+        };
+        match new_node {
+            NodeOrText::AppendText(text) => {
+                let Some(idx) = nodes[parent].children.iter().position(|&c| c == *sibling) else {
+                    return;
+                };
+                if idx > 0 {
+                    let prev = nodes[parent].children[idx - 1];
+                    if let HtmlNodeData::Text(existing) = &mut nodes[prev].data {
+                        existing.push_str(&text);
+                        return;
+                    }
+                }
+                let id = nodes.len();
+                nodes.push(HtmlNode {
+                    parent: Some(parent),
+                    children: Vec::new(),
+                    data: HtmlNodeData::Text(text.to_string()),
+                });
+                nodes[parent].children.insert(idx, id);
+            }
+            NodeOrText::AppendNode(id) => {
+                Self::detach_from_parent(&mut nodes, id);
+                let Some(idx) = nodes[parent].children.iter().position(|&c| c == *sibling) else {
+                    return;
+                };
+                nodes[id].parent = Some(parent);
+                nodes[parent].children.insert(idx, id);
+            }
+        }
+    }
+
+    fn add_attrs_if_missing(&self, target: &Self::Handle, attrs: Vec<Attribute>) {
+        let mut nodes = self.nodes.borrow_mut();
+        if let HtmlNodeData::Element {
+            attrs: existing, ..
+        } = &mut nodes[*target].data
+        {
+            for attr in attrs {
+                if !existing.iter().any(|a| a.name == attr.name) {
+                    existing.push(attr);
+                }
+            }
+        }
+    }
+
+    fn remove_from_parent(&self, target: &Self::Handle) {
+        let mut nodes = self.nodes.borrow_mut();
+        Self::detach_from_parent(&mut nodes, *target);
+    }
+
+    fn reparent_children(&self, node: &Self::Handle, new_parent: &Self::Handle) {
+        let mut nodes = self.nodes.borrow_mut();
+        let children = std::mem::take(&mut nodes[*node].children);
+        for &child in &children {
+            nodes[child].parent = Some(*new_parent);
+        }
+        nodes[*new_parent].children.extend(children);
+    }
+}
+
+fn is_hidden_element(name: &QualName, attrs: &[Attribute]) -> bool {
+    if str::eq_ignore_ascii_case(&name.local, "template") {
+        return true;
+    }
+    attrs.iter().any(|attr| {
+        let key: &str = &attr.name.local;
+        if key.eq_ignore_ascii_case("hidden") {
+            true
+        } else if key.eq_ignore_ascii_case("aria-hidden") {
+            attr.value.trim().eq_ignore_ascii_case("true")
+        } else if key.eq_ignore_ascii_case("style") {
+            is_hidden_inline_style(&attr.value)
+        } else {
+            false
+        }
+    })
+}
+
+fn is_main_landmark(name: &QualName, attrs: &[Attribute]) -> bool {
+    str::eq_ignore_ascii_case(&name.local, "main")
+        || attrs.iter().any(|attr| {
+            str::eq_ignore_ascii_case(&attr.name.local, "role")
+                && attr.value.trim().eq_ignore_ascii_case("main")
+        })
+}
+
+fn collect_node_text(nodes: &[HtmlNode], id: usize, buf: &mut String) {
+    match &nodes[id].data {
+        HtmlNodeData::Text(text) => buf.push_str(text),
+        HtmlNodeData::Element {
+            template_contents, ..
+        } => {
+            if let Some(tc) = template_contents {
+                collect_node_text(nodes, *tc, buf);
+            }
+            for &child in &nodes[id].children {
+                collect_node_text(nodes, child, buf);
+            }
+        }
+        HtmlNodeData::Document => {
+            for &child in &nodes[id].children {
+                collect_node_text(nodes, child, buf);
+            }
+        }
+        HtmlNodeData::Other => {}
+    }
+}
+
+fn walk_hidden_and_main(
+    nodes: &[HtmlNode],
+    id: usize,
+    in_hidden: bool,
+    hidden: &mut Vec<String>,
+    first_main: &mut Option<usize>,
+    text_buf: &mut String,
+) {
+    match &nodes[id].data {
+        HtmlNodeData::Document => {
+            for &child in &nodes[id].children {
+                walk_hidden_and_main(nodes, child, in_hidden, hidden, first_main, text_buf);
+            }
+        }
+        HtmlNodeData::Element {
+            name,
+            attrs,
+            template_contents,
+        } => {
+            let hidden_here = is_hidden_element(name, attrs);
+            if hidden_here {
+                text_buf.clear();
+                collect_node_text(nodes, id, text_buf);
+                let trimmed = text_buf.trim();
+                if !trimmed.is_empty() {
+                    hidden.push(trimmed.to_string());
+                }
+            } else if !in_hidden && first_main.is_none() && is_main_landmark(name, attrs) {
+                *first_main = Some(id);
+            }
+            let child_hidden = in_hidden || hidden_here;
+            if let Some(tc) = template_contents {
+                walk_hidden_and_main(nodes, *tc, child_hidden, hidden, first_main, text_buf);
+            }
+            for &child in &nodes[id].children {
+                walk_hidden_and_main(nodes, child, child_hidden, hidden, first_main, text_buf);
+            }
+        }
+        HtmlNodeData::Text(_) | HtmlNodeData::Other => {}
+    }
+}
+
+fn is_void_html_element(name: &str) -> bool {
+    matches!(
+        name,
+        "area"
+            | "base"
+            | "br"
+            | "col"
+            | "embed"
+            | "hr"
+            | "img"
+            | "input"
+            | "link"
+            | "meta"
+            | "source"
+            | "track"
+            | "wbr"
+    )
+}
+
+fn is_raw_text_element(name: &str) -> bool {
+    matches!(name, "script" | "style" | "textarea" | "title")
+}
+
+fn push_escaped_text(out: &mut String, s: &str) {
+    for ch in s.chars() {
+        match ch {
+            '&' => out.push_str("&amp;"),
+            '<' => out.push_str("&lt;"),
+            '>' => out.push_str("&gt;"),
+            _ => out.push(ch),
+        }
+    }
+}
+
+fn push_escaped_attr(out: &mut String, s: &str) {
+    for ch in s.chars() {
+        match ch {
+            '&' => out.push_str("&amp;"),
+            '"' => out.push_str("&quot;"),
+            _ => out.push(ch),
+        }
+    }
+}
+
+fn serialize_clean_html(nodes: &[HtmlNode], id: usize, raw_text: bool, out: &mut String) {
+    match &nodes[id].data {
+        HtmlNodeData::Document => {
+            for &child in &nodes[id].children {
+                serialize_clean_html(nodes, child, false, out);
+            }
+        }
+        HtmlNodeData::Element { name, attrs, .. } => {
+            if is_hidden_element(name, attrs) {
+                return;
+            }
+            let tag: &str = &name.local;
+            out.push('<');
+            out.push_str(tag);
+            for attr in attrs {
+                out.push(' ');
+                out.push_str(&attr.name.local);
+                out.push_str("=\"");
+                push_escaped_attr(out, &attr.value);
+                out.push('"');
+            }
+            out.push('>');
+            if !is_void_html_element(tag) {
+                let child_raw = is_raw_text_element(tag);
+                for &child in &nodes[id].children {
+                    serialize_clean_html(nodes, child, child_raw, out);
+                }
+                out.push_str("</");
+                out.push_str(tag);
+                out.push('>');
+            }
+        }
+        HtmlNodeData::Text(text) => {
+            if raw_text {
+                out.push_str(text);
+            } else {
+                push_escaped_text(out, text);
+            }
+        }
+        HtmlNodeData::Other => {}
+    }
+}
+
 /// Remove HTML comments, `<template>`, `[hidden]`, `[aria-hidden="true"]`, and CSS-hidden elements, and
 /// isolate the page's main landmark (`main, [role=main]`) in one DOM parse, returning
 /// `(selected_clean_html, extracted_hidden_segments)`.
 pub(super) fn strip_hidden_html(html: &str) -> (String, Vec<String>) {
     let (pre_cleaned, mut hidden) = strip_html_comments_and_templates(html);
-    let doc = dom_query::Document::from(pre_cleaned.as_str());
-    let selected = doc.select("[hidden], template, [aria-hidden], [style], main, [role=main]");
-    let nodes = selected.nodes();
-    let mut remove_hidden = |node: &dom_query::NodeRef<'_>| {
-        let text = node.text();
-        let text = text.trim();
-        if !text.is_empty() {
-            hidden.push(text.to_string());
-        }
-        node.remove_from_parent();
-    };
-    let attached = |node: &dom_query::NodeRef<'_>| {
-        node.ancestors_it(None)
-            .any(|ancestor| ancestor.is_document())
-    };
-    for node in nodes
-        .iter()
-        .filter(|node| node.attr("hidden").is_some() || node.has_name("template"))
-    {
-        remove_hidden(node);
-    }
-    // Snapshot each group before detaching its nodes so nested matches still contribute their own text.
-    let aria_hidden: Vec<_> = nodes
-        .iter()
-        .filter(|node| {
-            node.attr("aria-hidden")
-                .is_some_and(|value| value.trim().eq_ignore_ascii_case("true"))
-                && attached(node)
-        })
-        .collect();
-    for node in aria_hidden {
-        remove_hidden(node);
-    }
-    let style_hidden: Vec<_> = nodes
-        .iter()
-        .filter(|node| {
-            node.attr("style")
-                .is_some_and(|style| is_hidden_inline_style(&style))
-                && attached(node)
-        })
-        .collect();
-    for node in style_hidden {
-        remove_hidden(node);
-    }
-    let land = dom_query::Matcher::new("main, [role=main]")
-        .ok()
-        .and_then(|landmark| {
-            nodes
-                .iter()
-                .find(|node| node.is_match(&landmark) && attached(node))
-        });
-    let source = if let Some(land) = land {
-        let h = land.html().to_string();
-        if h.len() > 100 {
-            h
+    let nodes = html5ever::parse_document(HtmlSink::default(), Default::default())
+        .one(pre_cleaned.as_str());
+    let mut first_main = None;
+    let mut text_buf = String::new();
+    walk_hidden_and_main(
+        &nodes,
+        0,
+        false,
+        &mut hidden,
+        &mut first_main,
+        &mut text_buf,
+    );
+    let source = if let Some(main_id) = first_main {
+        let mut main_html = String::new();
+        serialize_clean_html(&nodes, main_id, false, &mut main_html);
+        if main_html.len() > 100 {
+            main_html
         } else {
-            doc.html().to_string()
+            let mut doc_html = String::with_capacity(pre_cleaned.len());
+            serialize_clean_html(&nodes, 0, false, &mut doc_html);
+            doc_html
         }
     } else {
-        doc.html().to_string()
+        let mut doc_html = String::with_capacity(pre_cleaned.len());
+        serialize_clean_html(&nodes, 0, false, &mut doc_html);
+        doc_html
     };
     (source, hidden)
 }
@@ -446,6 +822,13 @@ pub(super) fn quarantine_reason(visible: &str, hidden: &[String]) -> Option<&'st
     None
 }
 
+fn sanitize_cow_to_owned(s: Cow<'_, str>) -> String {
+    match sanitize_text_cow(&s) {
+        Cow::Borrowed(_) => s.into_owned(),
+        Cow::Owned(clean) => clean,
+    }
+}
+
 /// Main content as Markdown: isolate the page's main landmark (`main`, `role=main`) when present so site-wide
 /// navigation, sidebars, and `<div class="footer">` copyright blocks never displace or pollute short pages, strip
 /// hidden markup/CSS/invisible Unicode, then convert with `html-to-markdown-rs` (preserving `# H1` titles, Sphinx
@@ -481,9 +864,13 @@ pub(super) fn markdown_with_hidden(html: &str, _url: &Url) -> (String, Vec<Strin
         .ok()
         .and_then(|r| r.content)
         .unwrap_or_default();
-    let (md, mut md_hidden) = strip_markdown_comments(&md);
+    let (stripped, mut md_hidden) = strip_markdown_comments(&md);
     hidden.append(&mut md_hidden);
-    let clean_md = sanitize_text_cow(&md).into_owned();
+    let owned = match stripped {
+        Cow::Borrowed(_) => md,
+        Cow::Owned(s) => s,
+    };
+    let clean_md = sanitize_cow_to_owned(Cow::Owned(owned));
     (clean_md, hidden)
 }
 
@@ -496,7 +883,7 @@ pub(super) fn sanitize_raw_markdown(body: &str) -> (String, Vec<String>) {
     let mut hidden = extract_unicode_tags(body);
     let (stripped, mut md_hidden) = strip_markdown_comments(body);
     hidden.append(&mut md_hidden);
-    (sanitize_text_cow(&stripped).into_owned(), hidden)
+    (sanitize_cow_to_owned(stripped), hidden)
 }
 pub(super) fn extract_page_text(
     body: &str,

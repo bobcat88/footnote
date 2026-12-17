@@ -541,7 +541,8 @@ fn collect_work_items(
         }
         let ext = ext_str.to_ascii_lowercase();
         // Taken before the read: if the file changes after this, the next run sees a newer stamp and hashes it again.
-        let meta = match fs::symlink_metadata(e.path()) {
+        // WalkDir already uses symlink_metadata when follow_links(false) is set.
+        let meta = match e.metadata() {
             Ok(m) => m,
             Err(err) => {
                 problems
@@ -554,19 +555,19 @@ fn collect_work_items(
             continue;
         }
         let path = e.path().to_string_lossy().to_string();
-        seen.insert(path.clone());
-        if seen.len() > config.max_files {
-            bail!(
-                "index file limit exceeded ({}); raise it with --max-files",
-                config.max_files
-            );
-        }
         let now = stamp(&meta);
         let old = known.remove(&path);
         if let Some(k) = &old
             && is_current_extractor(&ext, &k.extractor)
             && stat_trusted(config.scan, now, k.recorded, k.id, config.next_run)
         {
+            seen.insert(path);
+            if seen.len() > config.max_files {
+                bail!(
+                    "index file limit exceeded ({}); raise it with --max-files",
+                    config.max_files
+                );
+            }
             total_bytes += meta.len();
             limit_bytes += meta.len();
             progress(seen.len() as u64, total_bytes);
@@ -578,6 +579,13 @@ fn collect_work_items(
             }
             unchanged += 1;
             continue;
+        }
+        seen.insert(path.clone());
+        if seen.len() > config.max_files {
+            bail!(
+                "index file limit exceeded ({}); raise it with --max-files",
+                config.max_files
+            );
         }
         limit_bytes += meta.len();
         if limit_bytes > config.max_bytes {
@@ -772,6 +780,7 @@ struct Applier<'a> {
     hash_matched: usize,
     failed: usize,
     failures: Vec<Value>,
+    tables_ensured: bool,
 }
 
 impl<'a> Applier<'a> {
@@ -786,6 +795,7 @@ impl<'a> Applier<'a> {
             hash_matched: 0,
             failed: 0,
             failures: Vec::new(),
+            tables_ensured: false,
         }
     }
 
@@ -847,7 +857,10 @@ impl<'a> Applier<'a> {
         let tx = self
             .c
             .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
-        tx.execute_batch(STAT_TABLES)?;
+        if !self.tables_ensured {
+            tx.execute_batch(STAT_TABLES)?;
+            self.tables_ensured = true;
+        }
         if last.is_some() {
             let _run: i64 = tx.query_row(
                 "INSERT INTO index_runs(root,runs) VALUES(?1,1) ON CONFLICT(root) DO UPDATE SET runs=runs+1 RETURNING runs",

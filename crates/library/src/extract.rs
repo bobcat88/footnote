@@ -287,9 +287,13 @@ impl Extraction {
     }
 
     pub(crate) fn validate_pages(pages: &[Page], error: &str) -> Result<()> {
-        if pages.len() > MAX_PAGES
-            || pages.iter().map(|p| p.text.chars().count()).sum::<usize>() > MAX_CHARS
-            || pages.iter().map(|p| p.text.len()).sum::<usize>() > MAX_UTF8_BYTES
+        if pages.len() > MAX_PAGES {
+            bail!("{error}");
+        }
+        let total_bytes: usize = pages.iter().map(|p| p.text.len()).sum();
+        if total_bytes > MAX_UTF8_BYTES
+            || (total_bytes > MAX_CHARS
+                && pages.iter().map(|p| p.text.chars().count()).sum::<usize>() > MAX_CHARS)
         {
             bail!("{error}");
         }

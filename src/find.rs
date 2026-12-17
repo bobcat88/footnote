@@ -529,16 +529,8 @@ fn validate_corpus_file(state: &Path, db: &Path) -> Result<()> {
         !has_memory || files > 0,
         "that is an agent memory database, not a corpus"
     );
-    drop(raw);
-
-    let c = crate::app::open(db, false)?;
-    let indexed: i64 = c.query_row(
-        "SELECT count(*) FROM sources WHERE path NOT LIKE 'memory:%'",
-        [],
-        |r| r.get(0),
-    )?;
     ensure!(
-        indexed > 0,
+        files > 0,
         "{} holds no indexed files; index a folder into it first",
         db.display()
     );
@@ -601,7 +593,7 @@ pub fn resolve_corpora_dir_readonly(state: &Path) -> Result<CorporaDir> {
     let policy_reason = locked
         .and_then(|f| f["reason"].as_str())
         .map(ToString::to_string);
-    let settings = footnote_core::config::product_settings(state, "library")?;
+    let settings = footnote_core::config::product_settings_arc(state, "library")?;
     let raw = match settings.get("corpora_dir") {
         None | Some(Value::Null) => "",
         Some(Value::String(s)) => s.trim(),
@@ -1050,7 +1042,7 @@ pub fn corpora_command(action: Option<(&str, &Path)>) -> Result<Value> {
 }
 
 fn on(state: &Path, product: &str) -> bool {
-    footnote_core::config::product_settings(state, product)
+    footnote_core::config::product_settings_arc(state, product)
         .map_or(true, |v| v["enabled"].as_bool().unwrap_or(true))
 }
 
@@ -1433,7 +1425,27 @@ fn not_built(product: &str) -> Value {
 #[cfg(any(feature = "memory", feature = "library"))]
 struct SearchModels {
     configured: Vec<crate::semantic::ResolvedModel>,
-    installed: Vec<crate::semantic::ResolvedModel>,
+    installed_dirs: Vec<PathBuf>,
+    installed: std::sync::OnceLock<Vec<crate::semantic::ResolvedModel>>,
+}
+
+#[cfg(any(feature = "memory", feature = "library"))]
+impl SearchModels {
+    fn installed(&self) -> &[crate::semantic::ResolvedModel] {
+        self.installed.get_or_init(|| {
+            self.installed_dirs
+                .iter()
+                .filter_map(|p| {
+                    // Reuse already-resolved configured model when paths match to avoid re-reading manifest.json.
+                    if let Some(existing) = self.configured.iter().find(|(cp, _, _)| cp == p) {
+                        Some(existing.clone())
+                    } else {
+                        crate::semantic::resolve(p).ok()
+                    }
+                })
+                .collect()
+        })
+    }
 }
 
 /// Fast-path check: does this database have at least one stored embedding vector?
@@ -1462,10 +1474,11 @@ fn models_for(
     if !preferred.is_empty() || is_memory {
         return preferred;
     }
-    crate::semantic::embedded_among(c, &models.installed)
+    crate::semantic::embedded_among(c, models.installed())
 }
 
-/// Resolve both Memory's configured models and all installed models once per `find` request (#217, #384).
+/// Resolve Memory's configured models and list installed model directories once per `find` request (#217, #384),
+/// deferring manifest hashing of non-configured installed models until a corpus actually falls back to them.
 #[cfg(any(feature = "memory", feature = "library"))]
 fn resolve_search_models(state: &Path) -> SearchModels {
     let configured: Vec<crate::semantic::ResolvedModel> = crate::models::in_use(state)
@@ -1475,28 +1488,18 @@ fn resolve_search_models(state: &Path) -> SearchModels {
         .filter(|p| p.join("manifest.json").is_file())
         .filter_map(|p| crate::semantic::resolve(&p).ok())
         .collect();
-    let mut dirs: Vec<PathBuf> = std::fs::read_dir(crate::models::models_dir(state))
+    let mut installed_dirs: Vec<PathBuf> = std::fs::read_dir(crate::models::models_dir(state))
         .ok()
         .into_iter()
         .flatten()
         .filter_map(|e| e.ok().map(|e| e.path()))
         .filter(|p| p.join("manifest.json").is_file())
         .collect();
-    dirs.sort();
-    let installed: Vec<crate::semantic::ResolvedModel> = dirs
-        .into_iter()
-        .filter_map(|p| {
-            // Reuse already-resolved configured model when paths match to avoid re-reading manifest.json.
-            if let Some(existing) = configured.iter().find(|(cp, _, _)| cp == &p) {
-                Some(existing.clone())
-            } else {
-                crate::semantic::resolve(&p).ok()
-            }
-        })
-        .collect();
+    installed_dirs.sort();
     SearchModels {
         configured,
-        installed,
+        installed_dirs,
+        installed: std::sync::OnceLock::new(),
     }
 }
 
@@ -1598,7 +1601,7 @@ struct Ranked {
 /// has none (a corpus searched by words only) every hit is placed by reciprocal rank in its own corpus instead, since the two
 /// scales differ. A tie goes to the earlier corpus and rank.
 #[cfg(feature = "library")]
-fn best(mut hits: Vec<Ranked>, limit: usize) -> Vec<Value> {
+fn best_ranked(mut hits: Vec<Ranked>, limit: usize) -> Vec<Ranked> {
     let by_score = hits.iter().all(|h| h.score.is_some());
     let key = |h: &Ranked| {
         if by_score {
@@ -1613,7 +1616,16 @@ fn best(mut hits: Vec<Ranked>, limit: usize) -> Vec<Value> {
             .then(a.corpus.cmp(&b.corpus))
             .then(a.pos.cmp(&b.pos))
     });
-    hits.into_iter().take(limit).map(|h| h.hit).collect()
+    hits.truncate(limit);
+    hits
+}
+
+#[cfg(all(test, feature = "library"))]
+fn best(hits: Vec<Ranked>, limit: usize) -> Vec<Value> {
+    best_ranked(hits, limit)
+        .into_iter()
+        .map(|h| h.hit)
+        .collect()
 }
 
 #[cfg(feature = "library")]
@@ -1723,17 +1735,12 @@ fn library(
                     if !hits.is_empty() {
                         hit_dbs.push(db);
                     }
-                    ranked.extend(hits.into_iter().enumerate().map(|(pos, h)| Ranked {
-                    score: h["fusion_score"].as_f64(),
-                    pos,
-                    corpus,
-                    hit: json!({
-                        "id": h["id"], "title": text(if h["heading"].is_string() { &h["heading"] } else { &h["path"] }, 200),
-                        "detail": format!("{}:{}", text(&h["path"], 400), h["line"].as_i64().unwrap_or(0)),
-                        "snippet": text(if h["text"].is_string() { &h["text"] } else { &h["snippet"] }, 300),
-                        "source": db,
-                    }),
-                }));
+                    ranked.extend(hits.into_iter().enumerate().map(|(pos, hit)| Ranked {
+                        score: hit["fusion_score"].as_f64(),
+                        pos,
+                        corpus,
+                        hit,
+                    }));
                 }
                 Err(e) => problems.push(json!({"source": db, "error": format!("{e:#}")})),
             }
@@ -1741,7 +1748,20 @@ fn library(
         let t_rec = timing.start();
         record_searched(state, &hit_dbs);
         FindTiming::add(&timing.record_searched_us, t_rec);
-        let results = best(ranked, limit);
+        let results: Vec<Value> = best_ranked(ranked, limit)
+            .into_iter()
+            .map(|r| {
+                let db = list[r.corpus].as_path();
+                let h = r.hit;
+                json!({
+                    "id": h["id"],
+                    "title": text(if h["heading"].is_string() { &h["heading"] } else { &h["path"] }, 200),
+                    "detail": format!("{}:{}", text(&h["path"], 400), h["line"].as_i64().unwrap_or(0)),
+                    "snippet": text(if h["text"].is_string() { &h["text"] } else { &h["snippet"] }, 300),
+                    "source": db,
+                })
+            })
+            .collect();
         let state = if !results.is_empty() {
             "ok"
         } else if problems.len() == list.len() {
@@ -2271,7 +2291,8 @@ mod tests {
         std::fs::remove_dir_all(&model).unwrap();
         let models = super::SearchModels {
             configured: configured.clone(),
-            installed: configured,
+            installed_dirs: Vec::new(),
+            installed: std::sync::OnceLock::from(configured),
         };
         let chosen = super::models_for(&c, &models, false);
         assert_eq!(chosen.len(), 1);
