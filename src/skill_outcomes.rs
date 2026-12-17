@@ -128,7 +128,11 @@ fn runs_script(cmd: &str, slashed: &str, k: &Key) -> Option<String> {
     let start = [&k.scripts, &k.folder_scripts]
         .iter()
         .find_map(|k| cmd.find(k.as_str()).map(|i| i + k.len()))?;
-    let source = if slashed.len() == cmd.len() {
+    let source = if slashed
+        .get(..start)
+        .is_some_and(|prefix| prefix.to_lowercase() == cmd[..start])
+        && slashed.get(start..).is_some()
+    {
         slashed
     } else {
         cmd
@@ -486,14 +490,32 @@ pub fn scan(chunk: &[u8], watches: &[Watch]) -> Vec<(usize, Seen)> {
     st.out
 }
 
-/// Appends one event row, dropping the older half of the log past `MAX_LOG`. Best effort.
-pub fn append(state: &Path, project: &str, w: &Watch, event: &str, ok: Option<bool>) {
+fn append_inner(
+    state: &Path,
+    project: &str,
+    w: &Watch,
+    event: &str,
+    ok: Option<bool>,
+) -> Result<()> {
     let path = log_path(state);
-    if fs::metadata(&path).is_ok_and(|m| m.len() > MAX_LOG)
-        && let Ok(text) = fs::read_to_string(&path)
-    {
+    let lock_path = path.with_extension("lock");
+    footnote_core::no_links(&path)?;
+    footnote_core::no_links(&lock_path)?;
+    if let Some(dir) = path.parent() {
+        footnote_core::state::ensure_private_dir(dir)?;
+    }
+    let lock = fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(&lock_path)?;
+    lock.lock()?;
+    if fs::metadata(&path).is_ok_and(|m| m.len() > MAX_LOG) {
+        let text = fs::read_to_string(&path)?;
         let lines: Vec<&str> = text.lines().collect();
-        let _ = fs::write(&path, lines[lines.len() / 2..].join("\n") + "\n");
+        let trimmed = lines[lines.len() / 2..].join("\n") + "\n";
+        crate::atomic::write_bytes_atomic(&path, trimmed.as_bytes())?;
     }
     let t = footnote_core::now_ms();
     let mut row =
@@ -505,7 +527,13 @@ pub fn append(state: &Path, project: &str, w: &Watch, event: &str, ok: Option<bo
         row["scope"] = json!(scope);
         row["rev"] = json!(rev);
     }
-    let _ = footnote_core::state::append_line(&path, &row.to_string());
+    footnote_core::state::append_line(&path, &row.to_string())?;
+    Ok(())
+}
+
+/// Appends one event row, dropping the older half of the log past `MAX_LOG`. Best effort.
+pub fn append(state: &Path, project: &str, w: &Watch, event: &str, ok: Option<bool>) {
+    let _ = append_inner(state, project, w, event, ok);
 }
 
 /// `footnote skills stats`: per skill, how often it was suggested, read, and how its scripts ran.
@@ -876,5 +904,76 @@ mod tests {
         ]
         .concat();
         assert_eq!(scan(chunk.as_bytes(), &w), vec![(0, Seen::Read)]);
+    }
+
+    #[test]
+    fn runs_script_handles_unicode_lowercase_byte_offset_shift() {
+        let w = [watch("/s/alpha")];
+        let ks: Vec<Key> = w.iter().map(keys).collect();
+        // U+212A (3 bytes -> "k", 1 byte) before `scripts/` + two U+0130 (2 bytes -> 3 bytes each) after
+        // keeps `slashed.len() == cmd.len()` while shifting byte offsets before `scripts/`.
+        let shifted = "\u{212a}/alpha/scripts/Run.sh \u{0130}\u{0130}";
+        let cmd = shifted.to_lowercase();
+        assert_eq!(shifted.len(), cmd.len());
+        assert_eq!(
+            runs_script(&cmd, shifted, &ks[0]).as_deref(),
+            Some("run.sh")
+        );
+
+        // A length-changing char only AFTER `scripts/` still preserves the script's original case.
+        let after_only = "alpha/scripts/Run.sh \u{0130}";
+        let cmd_after = after_only.to_lowercase();
+        assert_ne!(after_only.len(), cmd_after.len());
+        assert_eq!(
+            runs_script(&cmd_after, after_only, &ks[0]).as_deref(),
+            Some("Run.sh")
+        );
+    }
+
+    #[test]
+    fn concurrent_append_survives_single_atomic_trim() {
+        const FILLER: usize = 600;
+        const WRITERS: usize = 6;
+        const PER_WRITER: usize = 25;
+        let t = tempfile::tempdir().unwrap();
+        let state = t.path();
+        let path = log_path(state);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        let filler: String = (0..FILLER)
+            .map(|i| {
+                format!(
+                    "{{\"t\":{i},\"project\":\"p\",\"skill\":\"filler\",\"theme\":\"t\",\"event\":\"suggested\",\"pad\":\"{}\"}}\n",
+                    "x".repeat(1000)
+                )
+            })
+            .collect();
+        fs::write(&path, filler).unwrap();
+
+        let w = watch("/s/alpha");
+        let barrier = std::sync::Barrier::new(WRITERS);
+        std::thread::scope(|scope| {
+            for _ in 0..WRITERS {
+                let (barrier, w) = (&barrier, &w);
+                scope.spawn(move || {
+                    barrier.wait();
+                    for _ in 0..PER_WRITER {
+                        append(state, "p", w, "read", None);
+                    }
+                });
+            }
+        });
+
+        let text = fs::read_to_string(&path).unwrap();
+        let rows: Vec<Value> = text
+            .lines()
+            .map(|l| serde_json::from_str(l).unwrap())
+            .collect();
+        let appended = rows
+            .iter()
+            .filter(|r| r["skill"] == "debug-and-test")
+            .count();
+        let filler_left = rows.iter().filter(|r| r["skill"] == "filler").count();
+        assert_eq!(appended, WRITERS * PER_WRITER, "an appended row was lost");
+        assert_eq!(filler_left, FILLER / 2, "log trimmed more than once");
     }
 }

@@ -1176,3 +1176,97 @@ fn concurrent_activity_appends_survive_one_trim_at_the_cap() {
         "the file was trimmed more than once"
     );
 }
+
+#[test]
+fn embed_in_background_spawn_failure_is_logged_and_non_fatal() {
+    let t = tempfile::tempdir().unwrap();
+    let state = t.path();
+    let db_path = state.join("memory.db");
+    {
+        let mut c = crate::app::open(&db_path, true).unwrap();
+        let _ = crate::memory::remember(
+            &mut c,
+            &json!([{"text": "embed test memory", "kind": "fact", "scope": "p", "observed_at": "2026-12-17"}]),
+            &[],
+            "test",
+        )
+        .unwrap();
+    }
+    let settings = Settings {
+        models: vec!["missing-model".into()],
+        ..Settings::default()
+    };
+    let err = daemon::embed_in_background_with_exe(&settings, &db_path, || {
+        Ok(state.join("nonexistent-footnote-binary"))
+    })
+    .context("embed spawn")
+    .unwrap_err();
+    log_hook_error(state, &err);
+    let log = fs::read_to_string(state.join("memory-hook/hook.log")).unwrap();
+    assert!(log.contains("embed spawn"), "{log}");
+}
+
+#[test]
+fn edit_anchor_applies_path_map_and_path_within_root_handles_case() {
+    let anchor = pre_tool::edit_anchor_with(
+        r"C:\Users\dev\repos\my-app\src\lib.rs",
+        "/workspaces/my-app",
+        |raw| footnote_core::path_map::map_with_spec(raw, r"C:\Users\dev\repos=/workspaces"),
+    );
+    assert_eq!(anchor.as_deref(), Some("src/lib.rs"));
+
+    #[cfg(feature = "code")]
+    {
+        let t = tempfile::tempdir().unwrap();
+        let repo = t.path().join("MyRepo");
+        fs::create_dir_all(repo.join("src")).unwrap();
+        let file = repo.join("src/lib.rs");
+        fs::write(&file, "pub fn hi() {}\n").unwrap();
+        assert!(post_tool::path_within_root(&file, &repo));
+        assert!(!post_tool::path_within_root(
+            &t.path().join("MyRepoOther/src/lib.rs"),
+            &repo
+        ));
+        #[cfg(windows)]
+        {
+            let lower_file = PathBuf::from(file.to_string_lossy().to_ascii_lowercase());
+            let upper_root = PathBuf::from(repo.to_string_lossy().to_ascii_uppercase());
+            assert!(post_tool::path_within_root(&lower_file, &upper_root));
+        }
+    }
+}
+
+#[cfg(feature = "code")]
+#[test]
+fn pre_tool_canonicalizes_cwd_for_code_db_lookup() {
+    let t = tempfile::tempdir().unwrap();
+    let root = strip_verbatim(fs::canonicalize(t.path()).unwrap());
+    let (state, repo, _) = impact_fixture(&root);
+
+    // Non-canonical cwd containing `src/..` should still resolve `code_db` and emit impact.
+    let non_canon_cwd = repo.join("src").join("..");
+    let settings = Settings {
+        resident: false,
+        ..Settings::default()
+    };
+    let ev = json!({
+        "hook_event_name": "PreToolUse",
+        "session_id": "s-canon",
+        "cwd": non_canon_cwd.to_string_lossy(),
+        "tool_name": "Edit",
+        "tool_input": {
+            "file_path": "src/lib.rs",
+            "old_string": "    let x = 1;",
+            "new_string": "    let x = 2;"
+        }
+    });
+    let out = handle(&state, &settings, &ev).unwrap();
+    let ctx = out
+        .as_ref()
+        .and_then(|v| v["hookSpecificOutput"]["additionalContext"].as_str())
+        .unwrap_or("");
+    assert!(
+        ctx.contains("helper"),
+        "expected code graph impact from canonicalized cwd, got: {out:?}"
+    );
+}

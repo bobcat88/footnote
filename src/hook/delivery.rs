@@ -247,26 +247,26 @@ impl SharedDeliverySync {
             let disk = path.exists().then(|| load_session_unlocked(path));
             if self.reset {
                 st.reset_epoch = disk.as_ref().map_or(1, |d| d.reset_epoch.saturating_add(1));
+                if let Some(d) = &disk {
+                    st.turns = st.turns.max(d.turns);
+                    st.steps = st.steps.max(d.steps);
+                }
                 st.delivery = None;
                 st.turn_key = None;
                 st.turn_emitted_bytes = 0;
                 st.turn_epoch = 0;
             } else if let Some(disk) = disk {
                 if st.reset_epoch < disk.reset_epoch {
-                    st.shown = disk.shown;
-                    st.docs_shown = disk.docs_shown;
-                    st.reset_epoch = disk.reset_epoch;
-                    st.turn_key = disk.turn_key;
-                    st.turn_emitted_bytes = disk.turn_emitted_bytes;
-                    st.turn_epoch = disk.turn_epoch;
+                    adopt_post_reset_session_fields(st, &disk);
                 } else {
                     merge_session_shown_lists(st, &disk.shown, &disk.docs_shown);
                     st.reset_epoch = st.reset_epoch.max(disk.reset_epoch);
                     if disk.turn_epoch > st.turn_epoch || disk.turns > st.turns {
-                        st.turn_key = disk.turn_key;
+                        st.turn_key = disk.turn_key.clone();
                         st.turn_emitted_bytes = disk.turn_emitted_bytes;
                         st.turn_epoch = disk.turn_epoch;
                     }
+                    merge_concurrent_session_fields(st, &disk);
                 }
                 st.delivery = if self.clear_delivery {
                     None
@@ -291,6 +291,10 @@ impl SharedDeliverySync {
                     )
                 });
                 let next_epoch = prev_epoch.saturating_add(1);
+                if let Some(d) = &disk {
+                    st.turns = st.turns.max(d.turns);
+                    st.steps = st.steps.max(d.steps);
+                }
                 st.reset_epoch = next_epoch;
                 st.turn_key = None;
                 st.turn_emitted_bytes = 0;
@@ -309,11 +313,7 @@ impl SharedDeliverySync {
                 let observed_session_epoch = st.reset_epoch.max(*observed_epoch);
                 if disk.is_some() && observed_session_epoch < current_epoch {
                     if let Some(disk_st) = disk {
-                        st.shown = disk_st.shown;
-                        st.docs_shown = disk_st.docs_shown;
-                        st.turn_key = disk_st.turn_key;
-                        st.turn_emitted_bytes = disk_st.turn_emitted_bytes;
-                        st.turn_epoch = disk_st.turn_epoch;
+                        adopt_post_reset_session_fields(st, &disk_st);
                     }
                     st.reset_epoch = current_epoch;
                     st.delivery = disk_delivery;
@@ -335,10 +335,11 @@ impl SharedDeliverySync {
                     if let Some(disk_st) = disk {
                         merge_session_shown_lists(st, &disk_st.shown, &disk_st.docs_shown);
                         if disk_st.turn_epoch > st.turn_epoch || disk_st.turns > st.turns {
-                            st.turn_key = disk_st.turn_key;
+                            st.turn_key = disk_st.turn_key.clone();
                             st.turn_emitted_bytes = disk_st.turn_emitted_bytes;
                             st.turn_epoch = disk_st.turn_epoch;
                         }
+                        merge_concurrent_session_fields(st, &disk_st);
                     }
                     if let Some(ref delivery) = merged_delivery {
                         merge_delivery_into_session(st, delivery);
@@ -368,26 +369,26 @@ impl SharedDeliverySync {
         let disk = path.exists().then(|| load_session_unlocked(path));
         if self.reset {
             st.reset_epoch = disk.as_ref().map_or(1, |d| d.reset_epoch.saturating_add(1));
+            if let Some(d) = &disk {
+                st.turns = st.turns.max(d.turns);
+                st.steps = st.steps.max(d.steps);
+            }
             st.turn_key = None;
             st.turn_emitted_bytes = 0;
             st.turn_epoch = 0;
         } else if let Some(disk) = disk {
             if st.reset_epoch < disk.reset_epoch {
-                st.shown = disk.shown;
-                st.docs_shown = disk.docs_shown;
+                adopt_post_reset_session_fields(st, &disk);
                 st.delivery = disk.delivery;
-                st.reset_epoch = disk.reset_epoch;
-                st.turn_key = disk.turn_key;
-                st.turn_emitted_bytes = disk.turn_emitted_bytes;
-                st.turn_epoch = disk.turn_epoch;
             } else {
                 merge_session_shown_lists(st, &disk.shown, &disk.docs_shown);
                 st.reset_epoch = st.reset_epoch.max(disk.reset_epoch);
                 if disk.turn_epoch > st.turn_epoch || disk.turns > st.turns {
-                    st.turn_key = disk.turn_key;
+                    st.turn_key = disk.turn_key.clone();
                     st.turn_emitted_bytes = disk.turn_emitted_bytes;
                     st.turn_epoch = disk.turn_epoch;
                 }
+                merge_concurrent_session_fields(st, &disk);
             }
         }
         write_session_unlocked(dir, path, st)
@@ -512,23 +513,8 @@ impl SharedDeliverySync {
 
             if let Some(ref disk_st) = disk {
                 merge_session_shown_lists(st, &disk_st.shown, &disk_st.docs_shown);
-                for skill in &disk_st.skills_shown {
-                    if !st.skills_shown.contains(skill) {
-                        st.skills_shown.push(skill.clone());
-                    }
-                }
-                merge_impact_shown(&mut st.impact_shown, &disk_st.impact_shown);
-                for &id in &disk_st.guardrail_shown {
-                    if !st.guardrail_shown.contains(&id) {
-                        st.guardrail_shown.push(id);
-                    }
-                }
-                st.turns = st.turns.max(disk_st.turns);
-                st.steps = st.steps.max(disk_st.steps);
+                merge_concurrent_session_fields(st, disk_st);
                 st.reset_epoch = st.reset_epoch.max(current_reset_epoch);
-                if st.branch_hash.is_none() {
-                    st.branch_hash = disk_st.branch_hash.clone();
-                }
             } else {
                 st.reset_epoch = st.reset_epoch.max(current_reset_epoch);
             }
@@ -747,6 +733,46 @@ pub(super) fn write_session_unlocked(dir: &Path, path: &Path, st: &Session) -> R
     crate::session_context::persist_temp(temp, path)
 }
 
+fn merge_concurrent_session_fields(st: &mut Session, disk: &Session) {
+    for skill in &disk.skills_shown {
+        if !st.skills_shown.contains(skill) {
+            st.skills_shown.push(skill.clone());
+        }
+    }
+    merge_impact_shown(&mut st.impact_shown, &disk.impact_shown);
+    for &id in &disk.guardrail_shown {
+        if !st.guardrail_shown.contains(&id) {
+            st.guardrail_shown.push(id);
+        }
+    }
+    st.turns = st.turns.max(disk.turns);
+    st.steps = st.steps.max(disk.steps);
+    if st.branch_hash.is_none() {
+        st.branch_hash = disk.branch_hash.clone();
+    }
+}
+
+fn adopt_post_reset_session_fields(st: &mut Session, disk: &Session) {
+    st.shown = disk.shown.clone();
+    st.docs_shown = disk.docs_shown.clone();
+    st.skills_shown = disk.skills_shown.clone();
+    st.impact_shown = disk.impact_shown.clone();
+    st.guardrail_shown = disk.guardrail_shown.clone();
+    st.handoff_asked = disk.handoff_asked;
+    st.diff_slice_shown = disk.diff_slice_shown;
+    st.idle_handoff_due = disk.idle_handoff_due;
+    st.turn_prompt_hash = disk.turn_prompt_hash.clone();
+    st.turns = st.turns.max(disk.turns);
+    st.steps = st.steps.max(disk.steps);
+    st.turn_key = disk.turn_key.clone();
+    st.turn_emitted_bytes = disk.turn_emitted_bytes;
+    st.turn_epoch = disk.turn_epoch;
+    st.reset_epoch = disk.reset_epoch;
+    if st.branch_hash.is_none() {
+        st.branch_hash = disk.branch_hash.clone();
+    }
+}
+
 pub(super) fn save_session_preserving_delivery(
     dir: &Path,
     path: &Path,
@@ -755,13 +781,18 @@ pub(super) fn save_session_preserving_delivery(
     let _lock = crate::session_context::lock_file_exclusive(&session_lock_path(path))?;
     if path.exists() {
         let disk = load_session_unlocked(path);
-        st.delivery = disk.delivery;
-        st.shown = disk.shown;
-        st.docs_shown = disk.docs_shown;
-        st.reset_epoch = disk.reset_epoch;
-        st.turn_key = disk.turn_key;
-        st.turn_emitted_bytes = disk.turn_emitted_bytes;
-        st.turn_epoch = disk.turn_epoch;
+        st.delivery = disk.delivery.clone();
+        if st.reset_epoch < disk.reset_epoch {
+            adopt_post_reset_session_fields(st, &disk);
+        } else {
+            st.shown = disk.shown.clone();
+            st.docs_shown = disk.docs_shown.clone();
+            st.reset_epoch = disk.reset_epoch;
+            st.turn_key = disk.turn_key.clone();
+            st.turn_emitted_bytes = disk.turn_emitted_bytes;
+            st.turn_epoch = disk.turn_epoch;
+            merge_concurrent_session_fields(st, &disk);
+        }
     }
     write_session_unlocked(dir, path, st)
 }
@@ -777,29 +808,29 @@ pub(super) fn save_session_ending_turn(
     let _lock = crate::session_context::lock_file_exclusive(&session_lock_path(path))?;
     if path.exists() {
         let disk = load_session_unlocked(path);
-        st.delivery = disk.delivery;
-        st.shown = disk.shown;
-        st.docs_shown = disk.docs_shown;
-        st.reset_epoch = disk.reset_epoch;
-        if observed_reset_epoch < disk.reset_epoch
-            || observed_turns < disk.turns
-            || observed_turn_epoch < disk.turn_epoch
-        {
-            st.turns = st.turns.max(disk.turns);
-            st.steps = st.steps.max(disk.steps);
-            st.turn_prompt_hash = disk.turn_prompt_hash;
-            st.turn_key = disk.turn_key;
-            st.turn_emitted_bytes = disk.turn_emitted_bytes;
-            st.turn_epoch = disk.turn_epoch;
+        st.delivery = disk.delivery.clone();
+        if observed_reset_epoch < disk.reset_epoch {
+            adopt_post_reset_session_fields(st, &disk);
         } else {
-            let had_turn = disk.turn_emitted_bytes > 0 || disk.turn_key.is_some();
-            st.turn_key = None;
-            st.turn_emitted_bytes = 0;
-            st.turn_epoch = if had_turn {
-                disk.turn_epoch.saturating_add(1)
+            st.shown = disk.shown.clone();
+            st.docs_shown = disk.docs_shown.clone();
+            st.reset_epoch = disk.reset_epoch;
+            if observed_turns < disk.turns || observed_turn_epoch < disk.turn_epoch {
+                st.turn_prompt_hash = disk.turn_prompt_hash.clone();
+                st.turn_key = disk.turn_key.clone();
+                st.turn_emitted_bytes = disk.turn_emitted_bytes;
+                st.turn_epoch = disk.turn_epoch;
             } else {
-                disk.turn_epoch
-            };
+                let had_turn = disk.turn_emitted_bytes > 0 || disk.turn_key.is_some();
+                st.turn_key = None;
+                st.turn_emitted_bytes = 0;
+                st.turn_epoch = if had_turn {
+                    disk.turn_epoch.saturating_add(1)
+                } else {
+                    disk.turn_epoch
+                };
+            }
+            merge_concurrent_session_fields(st, &disk);
         }
     } else {
         st.turn_key = None;

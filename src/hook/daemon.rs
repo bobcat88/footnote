@@ -101,6 +101,14 @@ pub(crate) fn spawn_background(command: &mut Command) -> Result<()> {
 }
 
 pub(super) fn embed_in_background(s: &Settings, db: &Path) -> Result<()> {
+    embed_in_background_with_exe(s, db, || std::env::current_exe().map_err(Into::into))
+}
+
+pub(super) fn embed_in_background_with_exe(
+    s: &Settings,
+    db: &Path,
+    exe: impl FnOnce() -> Result<std::path::PathBuf>,
+) -> Result<()> {
     if s.models.is_empty() || !db.exists() {
         return Ok(());
     }
@@ -109,7 +117,7 @@ pub(super) fn embed_in_background(s: &Settings, db: &Path) -> Result<()> {
     {
         return Ok(());
     }
-    spawn_background(Command::new(std::env::current_exe()?).args(["hook", "embed"]))?;
+    spawn_background(Command::new(exe()?).args(["hook", "embed"]))?;
     Ok(())
 }
 

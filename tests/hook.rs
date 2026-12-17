@@ -4550,3 +4550,158 @@ fn hook_spans_use_the_shared_metrics_switch() {
     fs::write(state.join("memory.json"), r#"{"metrics":true}"#).unwrap();
     assert!(!hook_spans(state, None).is_empty());
 }
+
+#[test]
+fn antigravity_pre_tool_use_fails_open_on_hook_off_settings_error_and_oversized_payload() {
+    let t = tempfile::tempdir().unwrap();
+    let state = t.path();
+    let agy_pre = json!({
+        "hookEventName": "PreToolUse",
+        "conversationId": "agy-fail-open",
+        "cwd": env!("CARGO_MANIFEST_DIR"),
+        "toolCall": {
+            "name": "write_file",
+            "args": {"Path": "a.txt", "Content": "hello"}
+        }
+    });
+
+    // 1. FOOTNOTE_HOOK_OFF must still emit {"decision":"allow"} for Antigravity PreToolUse.
+    let out_off = String::from_utf8(
+        command(state)
+            .env("FOOTNOTE_HOOK_OFF", "1")
+            .arg("hook")
+            .write_stdin(agy_pre.to_string())
+            .assert()
+            .success()
+            .get_output()
+            .stdout
+            .clone(),
+    )
+    .unwrap();
+    assert_eq!(
+        serde_json::from_str::<Value>(out_off.trim()).unwrap()["decision"],
+        "allow",
+        "FOOTNOTE_HOOK_OFF must fail-open on Antigravity PreToolUse: {out_off:?}"
+    );
+
+    // Non-Antigravity PreToolUse with FOOTNOTE_HOOK_OFF stays silent.
+    let claude_pre = json!({
+        "hook_event_name": "PreToolUse",
+        "session_id": "s-off",
+        "cwd": env!("CARGO_MANIFEST_DIR"),
+        "tool_name": "Write",
+        "tool_input": {"file_path": "a.txt"}
+    });
+    let claude_off = String::from_utf8(
+        command(state)
+            .env("FOOTNOTE_HOOK_OFF", "1")
+            .arg("hook")
+            .write_stdin(claude_pre.to_string())
+            .assert()
+            .success()
+            .get_output()
+            .stdout
+            .clone(),
+    )
+    .unwrap();
+    assert!(claude_off.trim().is_empty(), "{claude_off:?}");
+
+    // 2. Settings::load error (corrupt memory.json) must fail-open for Antigravity PreToolUse.
+    fs::write(state.join("memory.json"), "{not-valid-json").unwrap();
+    let out_bad_settings = String::from_utf8(
+        command(state)
+            .arg("hook")
+            .write_stdin(agy_pre.to_string())
+            .assert()
+            .success()
+            .get_output()
+            .stdout
+            .clone(),
+    )
+    .unwrap();
+    assert_eq!(
+        serde_json::from_str::<Value>(out_bad_settings.trim()).unwrap()["decision"],
+        "allow",
+        "Settings::load error must fail-open on Antigravity PreToolUse: {out_bad_settings:?}"
+    );
+    fs::write(state.join("memory.json"), "{}").unwrap();
+
+    // 3. > 2 MiB write_file payload must fail-open for both `footnote hook` and `footnote hook lean`.
+    let big_payload = format!(
+        r#"{{"hookEventName":"PreToolUse","conversationId":"agy-big","toolCall":{{"name":"write_file","args":{{"Path":"big.bin","Content":"{}"}}}}}}"#,
+        "A".repeat(2 * 1024 * 1024 + 1024)
+    );
+    let out_big_hook = String::from_utf8(
+        command(state)
+            .arg("hook")
+            .write_stdin(big_payload.clone())
+            .assert()
+            .success()
+            .get_output()
+            .stdout
+            .clone(),
+    )
+    .unwrap();
+    assert_eq!(
+        serde_json::from_str::<Value>(out_big_hook.trim()).unwrap()["decision"],
+        "allow",
+        "oversized payload in `footnote hook` must fail-open: {out_big_hook:?}"
+    );
+    let out_big_lean = String::from_utf8(
+        command(state)
+            .args(["hook", "lean"])
+            .write_stdin(big_payload)
+            .assert()
+            .success()
+            .get_output()
+            .stdout
+            .clone(),
+    )
+    .unwrap();
+    assert_eq!(
+        serde_json::from_str::<Value>(out_big_lean.trim()).unwrap()["decision"],
+        "allow",
+        "oversized payload in `footnote hook lean` must fail-open: {out_big_lean:?}"
+    );
+}
+
+#[test]
+fn antigravity_memory_disabled_keeps_lean_separate_and_respects_lean_enabled() {
+    let t = tempfile::tempdir().unwrap();
+    let state = t.path();
+    let agy_cmd = json!({
+        "hookEventName": "PreToolUse",
+        "conversationId": "agy-lean-sep",
+        "cwd": env!("CARGO_MANIFEST_DIR"),
+        "toolCall": {
+            "name": "run_command",
+            "args": {"CommandLine": "cargo test"}
+        }
+    });
+
+    // memory.enabled = false, usage.lean_enabled = true (default): Lean still rewrites run_command.
+    fs::write(state.join("memory.json"), r#"{"enabled":false}"#).unwrap();
+    let out_mem_off: Value = serde_json::from_str(hook(state, agy_cmd.clone()).trim()).unwrap();
+    assert_eq!(out_mem_off["decision"], "allow", "{out_mem_off}");
+    assert!(
+        out_mem_off["overwrite"]["CommandLine"]
+            .as_str()
+            .is_some_and(|c| c.contains("footnote run -- cargo test")),
+        "memory.enabled=false must keep Lean active on Antigravity: {out_mem_off}"
+    );
+
+    // memory.enabled = true, usage.lean_enabled = false: Lean does NOT rewrite run_command.
+    fs::write(state.join("memory.json"), r#"{"enabled":true}"#).unwrap();
+    fs::write(state.join("usage.json"), r#"{"lean_enabled":false}"#).unwrap();
+    let out_lean_off: Value = serde_json::from_str(hook(state, agy_cmd.clone()).trim()).unwrap();
+    assert_eq!(out_lean_off["decision"], "allow", "{out_lean_off}");
+    assert!(
+        out_lean_off.get("overwrite").is_none(),
+        "usage.lean_enabled=false must suppress Lean rewrite in PreToolUse: {out_lean_off}"
+    );
+
+    // Both disabled: emits plain allow without overwrite.
+    fs::write(state.join("memory.json"), r#"{"enabled":false}"#).unwrap();
+    let out_both_off: Value = serde_json::from_str(hook(state, agy_cmd).trim()).unwrap();
+    assert_eq!(out_both_off, json!({"decision": "allow"}));
+}

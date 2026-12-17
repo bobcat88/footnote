@@ -20,7 +20,6 @@ use super::{
 };
 use anyhow::Result;
 use serde_json::{Value, json};
-#[cfg(feature = "library")]
 use std::fs;
 use std::path::Path;
 
@@ -359,10 +358,19 @@ pub(super) fn extract_edit_path(
 
 /// A tool's file path as a repo-relative anchor (`src/hook.rs`), from an absolute or relative path.
 pub(super) fn edit_anchor(raw: &str, cwd: &str) -> Option<String> {
+    edit_anchor_with(raw, cwd, footnote_core::path_map::map_host_path)
+}
+
+pub(super) fn edit_anchor_with(
+    raw: &str,
+    cwd: &str,
+    map: impl Fn(&str) -> String,
+) -> Option<String> {
+    let mapped = map(raw.trim());
     let cwd_norm = cwd.trim().replace('\\', "/");
     let cwd_norm = cwd_norm.trim_end_matches('/');
-    clean_path_candidate(raw, cwd_norm).or_else(|| {
-        let norm = raw.replace('\\', "/");
+    clean_path_candidate(&mapped, cwd_norm).or_else(|| {
+        let norm = mapped.replace('\\', "/");
         let rel = strip_cwd_prefix(&norm, cwd_norm);
         footnote_memory::anchor(&rel).filter(|a| !a.ends_with('/'))
     })
@@ -835,18 +843,32 @@ pub(super) fn extract_create_issue_query(input: &serde_json::Map<String, Value>)
     Some(combined)
 }
 
+fn canonical_cwd(cwd: &str) -> std::path::PathBuf {
+    let p = Path::new(cwd);
+    let Ok(canon) = fs::canonicalize(p) else {
+        return p.to_path_buf();
+    };
+    #[cfg(windows)]
+    if let Some(s) = canon.to_str().and_then(|s| s.strip_prefix(r"\\?\")) {
+        return std::path::PathBuf::from(s);
+    }
+    canon
+}
+
 pub(super) fn handle_pre_tool_use(
     state: &Path,
     s: &Settings,
     e: &Event,
     event: &Value,
 ) -> Result<Option<Value>> {
-    let lean_out = crate::run::pre_tool_use_hook(event);
+    let lean_out = crate::run::pre_tool_use_hook_in(state, event);
     let tool = hook_tool_name(event);
     let Some(input) = hook_tool_input(event) else {
         return Ok(lean_out);
     };
-    let project = project_of(&e.cwd);
+    let cwd_path = canonical_cwd(&e.cwd);
+    let cwd_str = cwd_path.to_str().unwrap_or(&e.cwd);
+    let project = project_of(cwd_str);
     if project.is_empty() || project == "personal" {
         return Ok(lean_out);
     }
@@ -856,9 +878,9 @@ pub(super) fn handle_pre_tool_use(
     let db = s.db(state);
 
     if is_edit_tool(tool) {
-        let plans = planned_edits(input, &e.cwd);
+        let plans = planned_edits(input, cwd_str);
         let Some(anchor) =
-            extract_edit_path(input, &e.cwd).or_else(|| plans.first().map(|p| p.anchor.clone()))
+            extract_edit_path(input, cwd_str).or_else(|| plans.first().map(|p| p.anchor.clone()))
         else {
             return Ok(lean_out);
         };
@@ -899,17 +921,22 @@ pub(super) fn handle_pre_tool_use(
         #[cfg(feature = "code")]
         let graph_anchor = code_graph_anchor(&anchor);
         #[cfg(feature = "code")]
-        let code_db = graph_anchor
-            .as_ref()
-            .and_then(|_| crate::app::resolve_code_db_in(state, Path::new(&e.cwd)).ok())
-            .filter(|p| p.is_file());
+        let code_db = graph_anchor.as_ref().and_then(|_| {
+            crate::app::resolve_code_db_in(state, &cwd_path)
+                .ok()
+                .filter(|p| p.is_file())
+                .or_else(|| {
+                    crate::app::resolve_code_db_in(state, Path::new(&e.cwd))
+                        .ok()
+                        .filter(|p| p.is_file())
+                })
+        });
         #[cfg(feature = "code")]
         let (impact_lines, impact_mapped, dependents, direct_callers, cached_anchor_text) =
             if let (Some(db_path), Some(rel_anchor)) = (code_db.as_ref(), graph_anchor.as_ref()) {
-                let (owned, cached_text) =
-                    collect_edit_sites(Path::new(&e.cwd), rel_anchor, &plans);
+                let (owned, cached_text) = collect_edit_sites(&cwd_path, rel_anchor, &plans);
                 let via_daemon = if s.resident {
-                    daemon_edit_impact(state, &db, &e.cwd, rel_anchor, &owned, &st.impact_shown)
+                    daemon_edit_impact(state, &db, cwd_str, rel_anchor, &owned, &st.impact_shown)
                 } else {
                     None
                 };
