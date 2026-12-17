@@ -55,6 +55,17 @@ pub(crate) struct CodeGraphPool {
     reaper_started: AtomicBool,
 }
 
+fn try_start_thread(flag: &AtomicBool, spawn: impl FnOnce() -> std::io::Result<()>) -> bool {
+    if flag.swap(true, Ordering::AcqRel) {
+        return true;
+    }
+    if spawn().is_err() {
+        flag.store(false, Ordering::Release);
+        return false;
+    }
+    true
+}
+
 impl CodeGraphPool {
     fn new(idle_evict: Duration) -> Self {
         Self {
@@ -65,20 +76,20 @@ impl CodeGraphPool {
     }
 
     fn ensure_reaper(&self, tick: Duration) {
-        if self.reaper_started.swap(true, Ordering::AcqRel) {
-            return;
-        }
         let inner = Arc::clone(&self.inner);
         let idle = self.idle_evict;
-        let _ = std::thread::Builder::new()
-            .name("footnote-code-pool-reaper".into())
-            .spawn(move || {
-                loop {
-                    std::thread::sleep(tick);
-                    let mut guard = inner.lock().unwrap_or_else(|e| e.into_inner());
-                    guard.retain(|_, entry| entry.last_used.elapsed() < idle);
-                }
-            });
+        let _ = try_start_thread(&self.reaper_started, || {
+            std::thread::Builder::new()
+                .name("footnote-code-pool-reaper".into())
+                .spawn(move || {
+                    loop {
+                        std::thread::sleep(tick);
+                        let mut guard = inner.lock().unwrap_or_else(|e| e.into_inner());
+                        guard.retain(|_, entry| entry.last_used.elapsed() < idle);
+                    }
+                })
+                .map(|_| ())
+        });
     }
 
     /// Checkout a cached read-only connection (or open a fresh one) and run `f(&conn)`.
@@ -190,46 +201,46 @@ impl SyncQueue {
     }
 
     fn ensure_worker(&self) {
-        if self.worker_started.swap(true, Ordering::AcqRel) {
-            return;
-        }
         let state = Arc::clone(&self.state);
         let runner = Arc::clone(&self.runner);
-        let _ = std::thread::Builder::new()
-            .name("footnote-code-sync-worker".into())
-            .spawn(move || {
-                let (lock, cvar) = &*state;
-                loop {
-                    let due_roots: Vec<PathBuf> = {
-                        let mut guard = lock.lock().unwrap_or_else(|e| e.into_inner());
-                        loop {
-                            let Some(&next_at) = guard.values().min() else {
-                                guard = cvar.wait(guard).unwrap_or_else(|e| e.into_inner());
-                                continue;
-                            };
-                            let now = Instant::now();
-                            if next_at <= now {
-                                let ready: Vec<PathBuf> = guard
-                                    .iter()
-                                    .filter(|&(_, &at)| at <= now)
-                                    .map(|(p, _)| p.clone())
-                                    .collect();
-                                for p in &ready {
-                                    guard.remove(p);
+        let _ = try_start_thread(&self.worker_started, || {
+            std::thread::Builder::new()
+                .name("footnote-code-sync-worker".into())
+                .spawn(move || {
+                    let (lock, cvar) = &*state;
+                    loop {
+                        let due_roots: Vec<PathBuf> = {
+                            let mut guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+                            loop {
+                                let Some(&next_at) = guard.values().min() else {
+                                    guard = cvar.wait(guard).unwrap_or_else(|e| e.into_inner());
+                                    continue;
+                                };
+                                let now = Instant::now();
+                                if next_at <= now {
+                                    let ready: Vec<PathBuf> = guard
+                                        .iter()
+                                        .filter(|&(_, &at)| at <= now)
+                                        .map(|(p, _)| p.clone())
+                                        .collect();
+                                    for p in &ready {
+                                        guard.remove(p);
+                                    }
+                                    break ready;
                                 }
-                                break ready;
+                                let (next_guard, _) = cvar
+                                    .wait_timeout(guard, next_at.saturating_duration_since(now))
+                                    .unwrap_or_else(|e| e.into_inner());
+                                guard = next_guard;
                             }
-                            let (next_guard, _) = cvar
-                                .wait_timeout(guard, next_at.saturating_duration_since(now))
-                                .unwrap_or_else(|e| e.into_inner());
-                            guard = next_guard;
+                        };
+                        for root in due_roots {
+                            runner(root);
                         }
-                    };
-                    for root in due_roots {
-                        runner(root);
                     }
-                }
-            });
+                })
+                .map(|_| ())
+        });
     }
 
     fn push(&self, root: PathBuf) -> bool {
@@ -416,5 +427,32 @@ mod tests {
             1,
             "rapid burst for the same repo should coalesce into one sync"
         );
+    }
+
+    #[test]
+    fn try_start_thread_rolls_back_flag_on_spawn_error() {
+        let flag = AtomicBool::new(false);
+        assert!(!try_start_thread(&flag, || Err(std::io::Error::other(
+            "simulated spawn failure"
+        ))));
+        assert!(
+            !flag.load(Ordering::Acquire),
+            "flag must roll back to false when spawn fails"
+        );
+
+        let mut spawns = 0usize;
+        assert!(try_start_thread(&flag, || {
+            spawns += 1;
+            Ok(())
+        }));
+        assert!(flag.load(Ordering::Acquire));
+        assert_eq!(spawns, 1);
+
+        // Once latched, subsequent calls do not re-invoke spawn.
+        assert!(try_start_thread(&flag, || {
+            spawns += 1;
+            Ok(())
+        }));
+        assert_eq!(spawns, 1);
     }
 }

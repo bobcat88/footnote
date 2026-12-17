@@ -419,6 +419,12 @@ fn validate_non_overlapping_edits(path: &str, edits: &[TextEdit]) -> Result<()> 
     let mut prev_end = 0usize;
     for (idx, edit) in edits.iter().enumerate() {
         ensure!(
+            edit.start_byte <= edit.end_byte,
+            "inverted edit span ({}..{}) in `{path}` at index {idx}",
+            edit.start_byte,
+            edit.end_byte
+        );
+        ensure!(
             edit.start_byte >= prev_end,
             "overlapping or unsorted edits in `{path}` at index {idx}"
         );
@@ -7136,5 +7142,21 @@ pub fn label() -> &'static str { "helper" }
 
         let on_disk = fs::read_to_string(t.path().join("src/lib.rs")).unwrap();
         assert!(on_disk.contains("pub fn omega()"), "{on_disk}");
+    }
+
+    #[test]
+    fn validate_non_overlapping_edits_rejects_inverted_span() {
+        let inverted = vec![TextEdit {
+            start_byte: 10,
+            end_byte: 4,
+            line: 1,
+            old_text: "foo".to_string(),
+            new_text: "bar".to_string(),
+        }];
+        let err = validate_non_overlapping_edits("src/lib.rs", &inverted).unwrap_err();
+        assert!(
+            err.to_string().contains("inverted edit span"),
+            "unexpected error: {err:#}"
+        );
     }
 }

@@ -625,19 +625,28 @@ pub(crate) fn classify_high_stakes(input: &StakesInput<'_>) -> Vec<HighStakesEnt
             .collect();
 
         if !path_pats.is_empty() {
-            for (path, _, _) in &diff_paths {
+            for (path, suppressed, _) in &diff_paths {
+                if *suppressed {
+                    continue;
+                }
                 if path_pats.iter().any(|pat| glob_match_path(pat, path)) {
                     record_hit(&mut acc, category, reason, Some(path), None);
                 }
             }
-            for (path, _) in &untracked_paths {
+            for (path, suppressed) in &untracked_paths {
+                if *suppressed {
+                    continue;
+                }
                 if path_pats.iter().any(|pat| glob_match_path(pat, path)) {
                     record_hit(&mut acc, category, reason, Some(path), None);
                 }
             }
         }
         if !sym_pats.is_empty() {
-            for (sym_name, sym_path, _) in &changed_syms {
+            for (sym_name, sym_path, suppressed) in &changed_syms {
+                if *suppressed {
+                    continue;
+                }
                 if sym_pats.iter().any(|pat| glob_match_flat(pat, sym_name)) {
                     record_hit(&mut acc, category, reason, Some(sym_path), Some(sym_name));
                 }
@@ -1241,5 +1250,69 @@ mod tests {
             10,
             "{secret_only}"
         );
+    }
+
+    #[test]
+    fn custom_add_rules_honor_suppressed_paths_and_remove_exclusions() {
+        let dir = tempfile::tempdir().unwrap();
+        let repo = dir.path();
+        std::fs::write(
+            repo.join(".footnote-impact.json"),
+            serde_json::to_string(&json!({
+                "high_stakes": {
+                    "add": [{
+                        "category": "billing",
+                        "reason": "Billing logic",
+                        "paths": ["**/billing/**"],
+                        "symbols": ["charge_*"]
+                    }],
+                    "remove": {
+                        "paths": ["src/billing/excluded.rs"],
+                        "symbols": ["charge_ignored"]
+                    }
+                }
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+
+        let files = vec![
+            diff_file("tests/billing/payment_test.rs", &["+fn charge_test() {}"]),
+            diff_file("src/billing/excluded.rs", &["+fn charge_live() {}"]),
+            diff_file("src/billing/live.rs", &["+fn charge_ok() {}"]),
+        ];
+        let untracked = vec![
+            "tests/billing/new_test.rs".to_string(),
+            "src/billing/excluded.rs".to_string(),
+        ];
+        let syms = vec![
+            ChangedSymbolInfo {
+                name: "charge_test",
+                path: "tests/billing/payment_test.rs",
+            },
+            ChangedSymbolInfo {
+                name: "charge_ignored",
+                path: "src/billing/live.rs",
+            },
+            ChangedSymbolInfo {
+                name: "charge_ok",
+                path: "src/billing/live.rs",
+            },
+        ];
+
+        let entries = classify_high_stakes(&StakesInput {
+            root: Some(repo),
+            diff_files: &files,
+            untracked_files: &untracked,
+            changed_symbols: &syms,
+            cross_crate_symbols: &[],
+        });
+
+        let billing = entries
+            .iter()
+            .find(|e| e.category == "billing")
+            .expect("non-suppressed billing path and symbol should still match");
+        assert_eq!(billing.paths, vec!["src/billing/live.rs"]);
+        assert_eq!(billing.symbols, vec!["charge_ok"]);
     }
 }

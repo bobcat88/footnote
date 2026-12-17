@@ -31,7 +31,6 @@
     "apps/launcher/src/Skills.test.jsx": 1
   },
   "parser-arithmetic": {
-    "crates/code/src/scip.rs": 6,
     "crates/library/src/office.rs": 55,
     "crates/library/src/pdf.rs": 12
   },

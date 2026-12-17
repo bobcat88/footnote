@@ -65,19 +65,14 @@ const C_TYPE_KEYWORDS: &[&str] = &[
     "uint64_t",
 ];
 
-const NON_CAST_PREFIX_KWS: &[&str] = &[
-    "if",
-    "while",
-    "for",
-    "switch",
-    "sizeof",
-    "alignof",
-    "_Alignof",
-    "typeof",
-    "__typeof",
-    "__typeof__",
-    "__attribute__",
-    "defined",
+const CAST_PREFIX_KWS: &[&str] = &[
+    "return",
+    "case",
+    "else",
+    "do",
+    "throw",
+    "co_return",
+    "delete",
 ];
 
 /// Counts of unsafe C/C++ patterns within a single function body.
@@ -320,10 +315,9 @@ fn is_expr_start(tok: Option<&Tok>) -> bool {
 fn is_cast_paren(toks: &[Tok], open_idx: usize) -> Option<usize> {
     let prev = open_idx.checked_sub(1).and_then(|i| toks.get(i));
     if let Some(Tok::Ident(word)) = prev
-        && (NON_CAST_PREFIX_KWS.contains(&word.as_str()) || word != "return")
-        && word != "case"
+        && !CAST_PREFIX_KWS.contains(&word.as_str())
     {
-        // Preceded by a function name (`foo(...)`) or control keyword (`if (...)`).
+        // Preceded by a function name (`foo(...)`) or non-cast keyword (`if (...)`, `sizeof(...)`).
         return None;
     }
 
@@ -819,5 +813,27 @@ int caller_two(void *p, const char *s) {
         assert_eq!(report.total_functions, 1);
         assert_eq!(report.hotspots[0].name, "cast_it");
         assert_eq!(report.hotspots[0].counts.casts, 3); // reinterpret_cast, const_cast, (void)
+    }
+
+    #[test]
+    fn cast_prefix_keyword_check_handles_cast_and_non_cast_prefixes() {
+        let src = r#"
+int *f(void *p, int x) {
+    if (x)
+        return (int *)p;
+    else (void)x;
+    switch (x) {
+    case (int)1:
+        break;
+    }
+    int n = sizeof(int);
+    foo(int);
+    return (int *)0;
+}
+"#;
+        let c = analyze_c_function_body(src);
+        // Counts: `return (int *)p`, `else (void)x`, `case (int)1`, `return (int *)0` = 4 casts.
+        // Does NOT count `if (x)`, `sizeof(int)`, or `foo(int)`.
+        assert_eq!(c.casts, 4, "{c:?}");
     }
 }
