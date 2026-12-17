@@ -470,6 +470,43 @@ fn codex_block(name: &str, exe: &Path, db: &Path) -> Result<String> {
     ))
 }
 
+fn strip_toml_comment(line: &str) -> &str {
+    let mut in_single = false;
+    let mut in_double = false;
+    let mut escaped = false;
+    for (i, ch) in line.char_indices() {
+        if escaped {
+            escaped = false;
+            continue;
+        }
+        if in_double && ch == '\\' {
+            escaped = true;
+        } else if ch == '"' && !in_single {
+            in_double = !in_double;
+        } else if ch == '\'' && !in_double {
+            in_single = !in_single;
+        } else if ch == '#' && !in_single && !in_double {
+            return &line[..i];
+        }
+    }
+    line
+}
+
+fn toml_table_header(line: &str) -> Option<&str> {
+    let t = strip_toml_comment(line).trim();
+    if t.starts_with("[[") {
+        return None;
+    }
+    t.strip_prefix('[')?.strip_suffix(']').map(str::trim)
+}
+
+fn has_toml_table(text: &str, name: &str) -> bool {
+    let exact = format!("mcp_servers.{name}");
+    let prefix = format!("mcp_servers.{name}.");
+    text.lines()
+        .any(|line| toml_table_header(line).is_some_and(|h| h == exact || h.starts_with(&prefix)))
+}
+
 fn codex_server(path: &Path, name: &str, db: &Path, dry_run: bool) -> Result<&'static str> {
     let exe = std::env::current_exe().context("locate this executable")?;
     let header = format!("[mcp_servers.{name}]");
@@ -480,10 +517,10 @@ fn codex_server(path: &Path, name: &str, db: &Path, dry_run: bool) -> Result<&'s
     let stamp = file_stamp(path);
     let existing =
         std::fs::read_to_string(path).with_context(|| format!("read {}", path.display()))?;
-    if !existing.contains(&header) {
-        return append_once(path, &header, &block, dry_run);
+    if !has_toml_table(&existing, name) {
+        return append_once_unchecked(path, &block, dry_run);
     }
-    if existing.contains(block.trim()) {
+    if existing.replace("\r\n", "\n").contains(block.trim()) {
         return Ok("already registered");
     }
     if let Some(stripped) = without_toml_table(&existing, name) {
@@ -505,6 +542,28 @@ fn codex_server(path: &Path, name: &str, db: &Path, dry_run: bool) -> Result<&'s
     Ok("already registered")
 }
 
+fn append_once_unchecked(path: &Path, block: &str, dry_run: bool) -> Result<&'static str> {
+    let stamp = file_stamp(path);
+    let existing = if path.exists() {
+        std::fs::read_to_string(path).with_context(|| format!("read {}", path.display()))?
+    } else {
+        String::new()
+    };
+    if !dry_run {
+        if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
+            std::fs::create_dir_all(parent)?;
+        }
+        backup(path)?;
+        let mut text = existing;
+        if !text.is_empty() && !text.ends_with('\n') {
+            text.push('\n');
+        }
+        text.push_str(block);
+        replace_atomically(path, &stamp, text)?;
+    }
+    Ok("registered")
+}
+
 /// Append `block` to a text file unless `marker` is already in it (creating the file and its folder if needed).
 fn append_once(path: &Path, marker: &str, block: &str, dry_run: bool) -> Result<&'static str> {
     let stamp = file_stamp(path);
@@ -517,7 +576,7 @@ fn append_once(path: &Path, marker: &str, block: &str, dry_run: bool) -> Result<
         return Ok("already registered");
     }
     if !dry_run {
-        if let Some(parent) = path.parent() {
+        if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
             std::fs::create_dir_all(parent)?;
         }
         backup(path)?;
@@ -564,12 +623,24 @@ fn register_daemon(db: &Path, dry_run: bool) -> Value {
             .output();
         match created {
             Ok(out) if out.status.success() => {
-                let _ = std::process::Command::new(&schtasks)
+                let status = match std::process::Command::new(&schtasks)
                     .args(["/run", "/tn", &task])
-                    .output();
+                    .output()
+                {
+                    Ok(run_out) if run_out.status.success() => {
+                        "registered at logon and started now".to_string()
+                    }
+                    Ok(run_out) => {
+                        format!(
+                            "registered at logon, but start failed (exit {})",
+                            run_out.status
+                        )
+                    }
+                    Err(e) => format!("registered at logon, but start failed ({e})"),
+                };
                 json!({
                     "task": task,
-                    "status": "registered at logon and started now",
+                    "status": status,
                     "command": command,
                 })
             }
@@ -753,16 +824,21 @@ fn is_memory_hook(command: &str) -> bool {
             .rsplit(['/', '\\'])
             .next()
     }
+    fn is_exe(exe: &str, stem: &str) -> bool {
+        exe_name(exe).is_some_and(|n| {
+            n.eq_ignore_ascii_case(stem) || n.eq_ignore_ascii_case(&format!("{stem}.exe"))
+        })
+    }
     command.trim().strip_suffix(" hook").is_some_and(|exe| {
         // The Docker daemon's hook (scripts/docker-agents.*): `<docker> exec -i <container> footnote hook`. Counted as
         // ours so install replaces it instead of adding a second memory hook, and uninstall removes it.
         if let Some((docker, rest)) = exe.split_once(" exec -i ") {
             let mut it = rest.split_whitespace();
             if it.next().is_some() && it.next() == Some("footnote") && it.next().is_none() {
-                return matches!(exe_name(docker), Some("docker" | "docker.exe"));
+                return is_exe(docker, "docker");
             }
         }
-        matches!(exe_name(exe), Some("footnote" | "footnote.exe"))
+        is_exe(exe, "footnote")
     })
 }
 
@@ -849,6 +925,9 @@ fn agy_memory_covers_lean_tools(root: &serde_json::Map<String, Value>) -> bool {
     let mut covers_run = false;
     let mut covers_edit = false;
     for group in pre {
+        if group.get("enabled").and_then(Value::as_bool) == Some(false) {
+            continue;
+        }
         if let Some(m) = group["matcher"].as_str() {
             for pat in m.split('|') {
                 if pat == "run_command" {
@@ -1367,6 +1446,32 @@ pub fn lean(dry_run: bool, remove_rtk: bool) -> Result<Value> {
     }))
 }
 
+fn norm_win_dir(s: &str) -> &str {
+    let t = s.trim();
+    if t.len() > 3 {
+        t.trim_end_matches(['\\', '/'])
+    } else {
+        t
+    }
+}
+
+fn merge_windows_path_entries(existing: &str, dir: &str) -> Option<String> {
+    let target = norm_win_dir(dir);
+    let already = existing
+        .split(';')
+        .filter(|p| !p.trim().is_empty())
+        .any(|p| norm_win_dir(p).eq_ignore_ascii_case(target));
+    if already {
+        return None;
+    }
+    let base = existing.trim_end_matches(';');
+    if base.is_empty() {
+        Some(dir.to_string())
+    } else {
+        Some(format!("{base};{dir}"))
+    }
+}
+
 /// `footnote install --add-to-path`: add the folder containing this binary to the user's `PATH`
 /// (Windows User `PATH` registry entry, or POSIX `~/.profile` / `~/.bashrc` / `~/.zshrc`), idempotently.
 pub fn add_to_path(dry_run: bool) -> Result<Value> {
@@ -1385,42 +1490,36 @@ pub fn add_to_path(dry_run: bool) -> Result<Value> {
             .args([
                 "-NoProfile",
                 "-Command",
-                "[Environment]::GetEnvironmentVariable('Path', 'User')",
+                "$k = [Microsoft.Win32.Registry]::CurrentUser.OpenSubKey('Environment'); if ($k) { $k.GetValue('Path', '', 'DoNotExpandEnvironmentNames') }",
             ])
             .output()
             .context("read Windows User PATH")?;
         if !current.status.success() {
             bail!("failed to read Windows User PATH (exit {})", current.status);
         }
-        let cur_str = String::from_utf8_lossy(&current.stdout).trim().to_string();
-        let already = cur_str
-            .split(';')
-            .any(|p| p.trim().eq_ignore_ascii_case(dir_str.trim()));
-        if already {
+        let cur_str = String::from_utf8_lossy(&current.stdout)
+            .trim_end_matches(['\r', '\n'])
+            .to_string();
+        let Some(next) = merge_windows_path_entries(&cur_str, &dir_str) else {
             return Ok(json!({
                 "dry_run": dry_run,
                 "directory": portable(dir),
                 "target": "Windows User PATH",
                 "status": "already present",
             }));
-        }
+        };
         if !dry_run {
-            let next = if cur_str.is_empty() {
-                dir_str.clone()
-            } else {
-                format!("{cur_str};{dir_str}")
-            };
-            let status = std::process::Command::new(&powershell)
+            let out = std::process::Command::new(&powershell)
                 .args([
                     "-NoProfile",
                     "-Command",
-                    "[Environment]::SetEnvironmentVariable('Path', $env:FOOTNOTE_NEXT_PATH, 'User')",
+                    "$k = [Microsoft.Win32.Registry]::CurrentUser.OpenSubKey('Environment', $true); if (-not $k) { $k = [Microsoft.Win32.Registry]::CurrentUser.CreateSubKey('Environment') }; $k.SetValue('Path', $env:FOOTNOTE_NEXT_PATH, [Microsoft.Win32.RegistryValueKind]::ExpandString)",
                 ])
                 .env("FOOTNOTE_NEXT_PATH", &next)
-                .status()
+                .output()
                 .context("update Windows User PATH")?;
-            if !status.success() {
-                bail!("failed to update Windows User PATH (exit {status})");
+            if !out.status.success() {
+                bail!("failed to update Windows User PATH (exit {})", out.status);
             }
         }
         Ok(json!({
@@ -1437,7 +1536,8 @@ pub fn add_to_path(dry_run: bool) -> Result<Value> {
         let home = home()?;
         let dir_posix = checked(dir)?;
         posix_path_entry(&dir_posix)?;
-        let (marker, export_line) = posix_path_line(&dir_posix);
+        let (_word, export_line) = posix_path_line(&dir_posix);
+        let marker = export_line.trim_end_matches(" # footnote\n");
         let mut candidates = vec![home.join(".profile")];
         for rc in [".bashrc", ".zshrc"] {
             let p = home.join(rc);
@@ -1447,7 +1547,7 @@ pub fn add_to_path(dry_run: bool) -> Result<Value> {
         }
         let mut targets = Vec::new();
         for rc in candidates {
-            let st = append_once(&rc, &marker, &export_line, dry_run)?;
+            let st = append_once(&rc, marker, &export_line, dry_run)?;
             let label = match (dry_run, st) {
                 (true, "registered") => "would add",
                 (false, "registered") => "added",
@@ -1546,6 +1646,21 @@ pub fn uninstall_lean(dry_run: bool) -> Result<Value> {
 }
 
 #[cfg(feature = "memory")]
+fn find_dsh_block(text: &str, marker: &str, tail: &str) -> Option<(usize, usize)> {
+    let m = marker.trim_end_matches(['\r', '\n']);
+    let t = tail.trim_end_matches(['\r', '\n']);
+    let start = text.find(m)?;
+    let rel_end = text[start..].find(t)?;
+    let mut end = start + rel_end + t.len();
+    if text[end..].starts_with("\r\n") {
+        end += 2;
+    } else if text[end..].starts_with('\n') {
+        end += 1;
+    }
+    Some((start, end))
+}
+
+#[cfg(feature = "memory")]
 fn upsert_dsh_block(
     path: &Path,
     marker: &str,
@@ -1554,16 +1669,13 @@ fn upsert_dsh_block(
     dry_run: bool,
 ) -> Result<&'static str> {
     if !path.exists() {
-        return append_once(path, marker, block, dry_run);
+        return append_once(path, marker.trim_end_matches(['\r', '\n']), block, dry_run);
     }
     let stamp = file_stamp(path);
     let existing =
         std::fs::read_to_string(path).with_context(|| format!("read {}", path.display()))?;
-    if let Some(start) = existing.find(marker)
-        && let Some(rel_end) = existing[start..].find(tail)
-    {
-        let end = start + rel_end + tail.len();
-        if &existing[start..end] == block {
+    if let Some((start, end)) = find_dsh_block(&existing, marker, tail) {
+        if existing[start..end].replace("\r\n", "\n") == block.replace("\r\n", "\n") {
             return Ok("already registered");
         }
         if !dry_run {
@@ -1573,7 +1685,15 @@ fn upsert_dsh_block(
         }
         return Ok("registered");
     }
-    append_once(path, marker, block, dry_run)
+    let m = marker.trim_end_matches(['\r', '\n']);
+    if existing.contains(m) {
+        bail!(
+            "{} has an incomplete Footnote block (missing `{}`); remove or repair it and re-run install",
+            path.display(),
+            tail.trim()
+        );
+    }
+    append_once_unchecked(path, block, dry_run)
 }
 
 #[cfg(feature = "memory")]
@@ -1981,6 +2101,7 @@ fn memory_in(home: &Path, state: &Path, dry_run: bool, selected: Option<&str>) -
         }
     }
     let settings = state.join("memory.json");
+    footnote_core::no_links(&settings)?;
     let defaults = json!({"footnote": portable(&exe), "db": portable(&db)});
     let status = merge_json(&settings, dry_run, |root| {
         let mut changed = false;
@@ -2005,6 +2126,7 @@ fn memory_in(home: &Path, state: &Path, dry_run: bool, selected: Option<&str>) -
         dry_run,
     };
     let agents = memory_agents(home);
+    let mut errors: Vec<Value> = Vec::new();
     for agent in &agents {
         let name = agent.name.as_str();
         let (run, default_label, with_mcp) = match hooks_sharer(&agents, agent) {
@@ -2025,10 +2147,12 @@ fn memory_in(home: &Path, state: &Path, dry_run: bool, selected: Option<&str>) -
         };
         if run {
             let label = selected.unwrap_or(&default_label);
-            install_memory_agent(&ctx, agent, label, with_mcp, &mut add)?;
+            if let Err(e) = install_memory_agent(&ctx, agent, label, with_mcp, &mut add) {
+                errors.push(json!({"agent": label, "error": format!("{e:#}")}));
+            }
         }
     }
-    Ok(json!({
+    let mut out = json!({
         "dry_run": dry_run,
         "memory_db": portable(&db),
         "hook": command,
@@ -2037,7 +2161,11 @@ fn memory_in(home: &Path, state: &Path, dry_run: bool, selected: Option<&str>) -
         "note": if selected.is_some() { "restart the selected agent to load the hooks" } else {
             "restart each agent to load the hooks; Grok asks once to trust a folder before it runs hooks. The agent writes memories through MCP; hooks and embeddings run in Rust without Python."
         },
-    }))
+    });
+    if !errors.is_empty() {
+        out["errors"] = json!(errors);
+    }
+    Ok(out)
 }
 
 /// Edit a text file through `change` (None: nothing of ours in it); backup, atomic replace, and an empty result deletes the file.
@@ -2067,15 +2195,16 @@ fn edit_text(
 
 /// Drop a TOML table and its sub-tables (`[mcp_servers.<name>]`, `[mcp_servers.<name>.env]`).
 fn without_toml_table(text: &str, name: &str) -> Option<String> {
-    let table = format!("[mcp_servers.{name}]");
-    let sub = format!("[mcp_servers.{name}.");
+    let table = format!("mcp_servers.{name}");
+    let sub = format!("mcp_servers.{name}.");
     let mut out = String::new();
     let (mut skipping, mut found) = (false, false);
     for line in text.split_inclusive('\n') {
-        let t = line.trim();
-        if t.starts_with('[') {
-            skipping = t == table || t.starts_with(&sub);
+        if let Some(h) = toml_table_header(line) {
+            skipping = h == table || h.starts_with(&sub);
             found |= skipping;
+        } else if line.trim_start().starts_with("[[") {
+            skipping = false;
         }
         if !skipping {
             out.push_str(line);
@@ -2085,20 +2214,22 @@ fn without_toml_table(text: &str, name: &str) -> Option<String> {
 }
 
 fn without_legacy_rtk_rule(text: &str) -> Option<String> {
-    // Match the former mandatory RTK rule by its pattern, decision and justification.
-    // Only take the preceding comment when it is the one shipped with that rule.
-    let rule = regex::Regex::new(concat!(
-        r"(?m)^(?:# RTK is mandatory for [^\r\n]+\. It is installed under\r?\n",
-        r"# [^\r\n]+ and already present in Codex's\r?\n",
-        r"# inherited PATH, but the elevated Windows sandbox cannot execute it directly\.\r?\n)?",
-        r"prefix_rule\([ \t]*\r?\n",
-        r#"[ \t]+pattern[ \t]*=[ \t]*\["rtk"\],[ \t]*\r?\n"#,
-        r#"[ \t]+decision[ \t]*=[ \t]*"allow",[ \t]*\r?\n"#,
-        r#"[ \t]+justification[ \t]*=[ \t]*"RTK is the required command wrapper for local development tasks",[ \t]*\r?\n"#,
-        r"(?:[ \t]+[^\r\n]*\r?\n)*\)[ \t]*(?:\r?\n|\z)",
-    ))
-    .ok()?;
-    let matched = rule.find(text)?;
+    static LEGACY_RTK_RULE: std::sync::LazyLock<Option<regex::Regex>> = std::sync::LazyLock::new(
+        || {
+            regex::Regex::new(concat!(
+                r"(?m)^(?:# RTK is mandatory for [^\r\n]+\. It is installed under\r?\n",
+                r"# [^\r\n]+ and already present in Codex's\r?\n",
+                r"# inherited PATH, but the elevated Windows sandbox cannot execute it directly\.\r?\n)?",
+                r"prefix_rule\([ \t]*\r?\n",
+                r#"[ \t]+pattern[ \t]*=[ \t]*\["rtk"\],[ \t]*\r?\n"#,
+                r#"[ \t]+decision[ \t]*=[ \t]*"allow",[ \t]*\r?\n"#,
+                r#"[ \t]+justification[ \t]*=[ \t]*"RTK is the required command wrapper for local development tasks",[ \t]*\r?\n"#,
+                r"(?:[ \t]+[^\r\n]*\r?\n)*\)[ \t]*(?:\r?\n|\z)",
+            ))
+            .ok()
+        },
+    );
+    let matched = LEGACY_RTK_RULE.as_ref()?.find(text)?;
     Some(format!(
         "{}{}",
         &text[..matched.start()],
@@ -2193,8 +2324,7 @@ fn uninstall_memory_agent(
     if matches!(mcp_file, McpFile::DeepSeekPatch) {
         // The patch holds the one block install appended.
         let status = edit_text(mcp, dry_run, |text| {
-            let start = text.find(DSH_MARKER)?;
-            let end = start + text[start..].find(DSH_TAIL)? + DSH_TAIL.len();
+            let (start, end) = find_dsh_block(text, DSH_MARKER, DSH_TAIL)?;
             Some(format!("{}{}", &text[..start], &text[end..]))
         });
         add(label, "hooks bridge + mcp server", mcp, status)?;
@@ -4082,5 +4212,91 @@ trust = true
                 .any(|e| e["what"] == "rtk prefix rule" && e["status"] == "not present")
         );
         assert_eq!(fs::read_to_string(&rules).unwrap(), expected);
+    }
+
+    #[test]
+    fn codex_server_ignores_commented_table() {
+        let dir = tempfile::tempdir().unwrap();
+        let toml = dir.path().join("config.toml");
+        let db = dir.path().join("memory.db");
+        std::fs::write(&toml, "# [mcp_servers.footnote-memory]\r\n").unwrap();
+        let status = super::codex_server(&toml, super::MEMORY_SERVER, &db, false).unwrap();
+        assert_eq!(status, "registered");
+        let written = std::fs::read_to_string(&toml).unwrap();
+        assert!(written.contains("\n[mcp_servers.footnote-memory]\n"));
+    }
+
+    #[test]
+    fn append_once_handles_bare_filename() {
+        let dir = tempfile::tempdir().unwrap();
+        let orig = std::env::current_dir().unwrap();
+        struct Restore(std::path::PathBuf);
+        impl Drop for Restore {
+            fn drop(&mut self) {
+                let _ = std::env::set_current_dir(&self.0);
+            }
+        }
+        let _restore = Restore(orig);
+        std::env::set_current_dir(dir.path()).unwrap();
+        let status =
+            super::append_once(Path::new("bare.txt"), "MARKER", "MARKER\n", false).unwrap();
+        assert_eq!(status, "registered");
+        assert!(dir.path().join("bare.txt").is_file());
+    }
+
+    #[cfg(feature = "memory")]
+    #[test]
+    fn is_memory_hook_matches_case_insensitive_exe() {
+        assert!(super::is_memory_hook(r#""C:\Bin\Footnote.EXE" hook"#));
+        assert!(super::is_memory_hook("DOCKER.EXE exec -i c footnote hook"));
+    }
+
+    #[test]
+    fn agy_memory_covers_lean_tools_ignores_disabled_group() {
+        let root: serde_json::Map<String, serde_json::Value> =
+            serde_json::from_value(serde_json::json!({
+                "footnote-memory": {
+                    "PreToolUse": [
+                        { "matcher": "run_command|edit_file", "enabled": false, "hooks": [] }
+                    ]
+                }
+            }))
+            .unwrap();
+        assert!(!super::agy_memory_covers_lean_tools(&root));
+    }
+
+    #[cfg(feature = "memory")]
+    #[test]
+    fn upsert_dsh_block_handles_crlf() {
+        let dir = tempfile::tempdir().unwrap();
+        let patch = dir.path().join("cordis.patch.yml");
+        let old = "# Footnote agent memory (footnote install --memory)\r\n- insert:\r\n    - id: old\r\n      failOnStartupError: false\r\n";
+        std::fs::write(&patch, old).unwrap();
+        let new_block = "# Footnote agent memory (footnote install --memory)\n- insert:\n    - id: new\n      failOnStartupError: false\n";
+        let status =
+            super::upsert_dsh_block(&patch, super::DSH_MARKER, super::DSH_TAIL, new_block, false)
+                .unwrap();
+        assert_eq!(status, "registered");
+        let content = std::fs::read_to_string(&patch).unwrap();
+        assert!(
+            !content.contains("id: old"),
+            "old CRLF block must be replaced: {content}"
+        );
+        assert!(content.contains("id: new"));
+    }
+
+    #[test]
+    fn merge_windows_path_entries_normalizes_trailing_slash_and_avoids_double_semicolon() {
+        assert_eq!(
+            super::merge_windows_path_entries(
+                r"%USERPROFILE%\.local\bin\;",
+                r"C:\Users\x\.local\bin\"
+            ),
+            Some(r"%USERPROFILE%\.local\bin\;C:\Users\x\.local\bin\".to_string())
+        );
+        assert_eq!(
+            super::merge_windows_path_entries(r"C:\Bin\", r"c:\bin"),
+            None
+        );
     }
 }

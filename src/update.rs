@@ -74,9 +74,29 @@ fn prune(exe: &Path) -> Result<()> {
     Ok(())
 }
 
-/// Replace the running binary with `from`, after checking that `from` is a Footnote binary that runs.
-pub fn update(from: &Path) -> Result<Value> {
-    let exe = std::env::current_exe()?;
+fn rename_with_retry(from: &Path, to: &Path) -> std::io::Result<()> {
+    let mut attempts = 0u8;
+    loop {
+        match std::fs::rename(from, to) {
+            Ok(()) => return Ok(()),
+            Err(e)
+                if cfg!(windows)
+                    && e.kind() == std::io::ErrorKind::PermissionDenied
+                    && attempts < 5 =>
+            {
+                attempts += 1;
+                std::thread::sleep(std::time::Duration::from_millis(50));
+            }
+            Err(e) => return Err(e),
+        }
+    }
+}
+
+fn same_path(a: &Path, b: &Path) -> bool {
+    a == b || matches!((a.canonicalize(), b.canonicalize()), (Ok(ca), Ok(cb)) if ca == cb)
+}
+
+fn probe_footnote_version(from: &Path) -> Result<String> {
     let out = std::process::Command::new(from)
         .arg("--version")
         .output()
@@ -85,16 +105,68 @@ pub fn update(from: &Path) -> Result<Value> {
     if !out.status.success() || !version.starts_with("footnote ") {
         bail!("{} is not a Footnote binary that runs", from.display());
     }
+    Ok(version)
+}
+
+fn copy_staged(from: &Path, exe: &Path) -> Result<PathBuf> {
+    footnote_core::no_links(from)?;
+    let staged = aside(exe, "staged")?;
+    footnote_core::no_links(&staged)?;
+    let mut src = std::fs::File::open(from).with_context(|| format!("open {}", from.display()))?;
+    let mut dst = footnote_core::state::create_private_file_new(&staged)?;
+    std::io::copy(&mut src, &mut dst).context("stage the new binary")?;
+    dst.sync_all()?;
+    drop(dst);
+    let perms = std::fs::metadata(from)?.permissions();
+    std::fs::set_permissions(&staged, perms)?;
+    Ok(staged)
+}
+
+/// Replace the running binary with `from`, after checking that `from` is a Footnote binary that runs.
+pub fn update(from: &Path) -> Result<Value> {
+    let exe = std::env::current_exe()?;
+    update_exe(from, &exe, probe_footnote_version)
+}
+
+fn update_exe(
+    from: &Path,
+    exe: &Path,
+    probe: impl FnOnce(&Path) -> Result<String>,
+) -> Result<Value> {
+    footnote_core::no_links(from)?;
+    footnote_core::no_links(exe)?;
+    ensure!(
+        !same_path(from, exe),
+        "refusing to update {} from itself",
+        exe.display()
+    );
+    let version = probe(from)?;
     let warning = lacks_llama(from).then_some(
         "the new binary cannot load GGUF models (built without `--features llama`), and Memory is configured with a GGUF model: recall will rank by keyword only and new memories get no vectors. Install a release build, or build with `--features llama` (CONTRIBUTING.md), then `footnote plugins install gguf-runtime --yes`"
     );
-    let keep = aside(&exe, "replaced")?;
-    std::fs::rename(&exe, &keep).context("set the current binary aside")?;
-    if let Err(e) = std::fs::copy(from, &exe) {
-        let _ = std::fs::rename(&keep, &exe); // put the old one back
-        return Err(e).context("copy the new binary into place");
+    let staged = copy_staged(from, exe)?;
+    let keep = match aside(exe, "replaced") {
+        Ok(k) => k,
+        Err(e) => {
+            let _ = std::fs::remove_file(&staged);
+            return Err(e);
+        }
+    };
+    if let Err(e) = rename_with_retry(exe, &keep) {
+        let _ = std::fs::remove_file(&staged);
+        return Err(e).context("set the current binary aside");
     }
-    prune(&exe)?;
+    if let Err(e) = rename_with_retry(&staged, exe) {
+        let _ = std::fs::remove_file(&staged);
+        if let Err(rb) = rename_with_retry(&keep, exe) {
+            bail!(
+                "move the new binary into place ({e:#}); rollback also failed ({rb:#}) — previous binary is at {}",
+                keep.display()
+            );
+        }
+        return Err(e).context("move the new binary into place");
+    }
+    prune(exe)?;
     let plugins_refresh = crate::state::state_dir().map_or(Value::Null, |state| {
         crate::plugins::refresh_note(&state, version.trim_start_matches("footnote "))
     });
@@ -361,6 +433,7 @@ pub(crate) fn download_with(
     .context("the installer's signature is not valid; nothing was downloaded")?;
     let dir = state.join("updates");
     crate::state::ensure_private_dir(&dir)?;
+    footnote_core::no_links(&dir)?;
     let to = dir.join(&name);
     let part = dir.join(format!("{name}.part"));
     let max_bytes = asset["size"]
@@ -391,17 +464,18 @@ pub(crate) fn download_with(
         },
     )?;
     let (got, verified) = (fetched.sha256, fetched.checked);
+    footnote_core::no_links(&to)?;
+    // Older downloads are not needed once a newer one is verified (even on cache hit).
+    for old in std::fs::read_dir(&dir)?.flatten() {
+        if old.path() != to {
+            let _ = std::fs::remove_file(old.path());
+        }
+    }
     if fetched.cached {
         return Ok(json!({
             "installer": to, "version": version, "sha256": got, "cached": true,
             "signature_key_id": verified.key_id,
         }));
-    }
-    // Older downloads are not needed once a newer one is verified.
-    for old in std::fs::read_dir(&dir)?.flatten() {
-        if old.path() != to {
-            let _ = std::fs::remove_file(old.path());
-        }
     }
     Ok(json!({
         "installer": to, "version": version, "sha256": got,
@@ -412,14 +486,25 @@ pub(crate) fn download_with(
 /// Put the newest replaced binary back in place; the current one is set aside as a replaced copy too.
 pub fn rollback() -> Result<Value> {
     let exe = std::env::current_exe()?;
-    let previous = replaced(&exe)?
+    rollback_exe(&exe)
+}
+
+fn rollback_exe(exe: &Path) -> Result<Value> {
+    footnote_core::no_links(exe)?;
+    let previous = replaced(exe)?
         .into_iter()
         .next()
         .context("no previous binary to roll back to (none was kept by `footnote update`)")?;
-    let current = aside(&exe, "rolled-back")?;
-    std::fs::rename(&exe, &current).context("set the current binary aside")?;
-    if let Err(e) = std::fs::rename(&previous, &exe) {
-        let _ = std::fs::rename(&current, &exe);
+    footnote_core::no_links(&previous)?;
+    let current = aside(exe, "rolled-back")?;
+    rename_with_retry(exe, &current).context("set the current binary aside")?;
+    if let Err(e) = rename_with_retry(&previous, exe) {
+        if let Err(rb) = rename_with_retry(&current, exe) {
+            bail!(
+                "move the previous binary into place ({e:#}); rollback also failed ({rb:#}) — previous binary is at {}",
+                current.display()
+            );
+        }
         return Err(e).context("move the previous binary into place");
     }
     Ok(json!({"restored": exe, "from": previous, "set_aside": current}))
@@ -734,5 +819,48 @@ mod tests {
             );
         }
         assert!(updates_is_clean(t.path()));
+    }
+
+    #[test]
+    fn cache_hit_prunes_stale_files_in_updates_dir() {
+        let (pkcs8, public) = keypair();
+        let t = tempfile::tempdir().unwrap();
+        let dir = t.path().join("updates");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join(NAME), GENUINE).unwrap();
+        let stale = dir.join("old-installer.exe");
+        std::fs::write(&stale, b"stale").unwrap();
+        let server = release(GENUINE, Some(signed(&pkcs8, GENUINE, NAME, "9.9.9")), None);
+        let out = run(&server, t.path(), &public, &[]).unwrap();
+        assert_eq!(out["cached"], true);
+        assert!(
+            !stale.exists(),
+            "stale file in updates dir must be pruned even on cache hit"
+        );
+    }
+
+    #[test]
+    fn update_exe_rejects_self_before_probing_and_rolls_back() {
+        let t = tempfile::tempdir().unwrap();
+        let exe = t.path().join("footnote.exe");
+        std::fs::write(&exe, b"old-binary").unwrap();
+        let probed = std::cell::Cell::new(false);
+        let err = super::update_exe(&exe, &exe, |_| {
+            probed.set(true);
+            Ok("footnote 9.9.9".to_string())
+        })
+        .unwrap_err();
+        assert!(format!("{err:#}").contains("itself"), "{err:#}");
+        assert!(!probed.get(), "probe must not run when from == exe");
+
+        let new_bin = t.path().join("new.exe");
+        std::fs::write(&new_bin, b"new-binary").unwrap();
+        let out = super::update_exe(&new_bin, &exe, |_| Ok("footnote 9.9.9".to_string())).unwrap();
+        assert_eq!(out["version"], "footnote 9.9.9");
+        assert_eq!(std::fs::read(&exe).unwrap(), b"new-binary");
+
+        let rb = super::rollback_exe(&exe).unwrap();
+        assert_eq!(std::fs::read(&exe).unwrap(), b"old-binary");
+        assert!(std::path::Path::new(rb["set_aside"].as_str().unwrap()).is_file());
     }
 }

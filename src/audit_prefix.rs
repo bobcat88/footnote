@@ -407,7 +407,16 @@ fn resolve_probe_program(
         can_launch(&file).then_some(file)
     };
     if program.is_absolute() {
-        return candidates.into_iter().find_map(checked_program);
+        return candidates
+            .into_iter()
+            .find_map(checked_program)
+            .filter(|file| {
+                file.canonicalize().is_ok_and(|target| {
+                    target
+                        .parent()
+                        .is_some_and(|dir| trusted_probe_dir(dir, root, cwd))
+                })
+            });
     }
     if program.file_name() != Some(program.as_os_str()) {
         return None;
@@ -482,15 +491,9 @@ fn probe_command(entry: &McpEntry, root: &Path, home: &Path) -> Result<Command, 
     Ok(cmd)
 }
 
-/// Ends the probe and what it started. On Windows a `.cmd` shim starts the real server as a child, and a plain kill ends only
-/// the shim. `taskkill` costs a process, so the tree kill runs only for a shim; a server that left on stdin EOF took its
-/// children with it.
-fn kill_tree(child: &mut std::process::Child, shim: bool) {
-    if shim {
-        footnote_core::kill_process_tree(child);
-    } else {
-        let _ = child.kill();
-    }
+/// Ends the probe and its child process tree so shims or servers that spawned subprocesses never leak.
+fn kill_tree(child: &mut std::process::Child) {
+    footnote_core::kill_process_tree(child);
 }
 
 /// Probes every entry, at most `PROBE_WORKERS` at a time; the outcomes come back in `entries` order.
@@ -533,9 +536,6 @@ fn probe_stdio_mcp(entry: &McpEntry, root: &Path, home: &Path, timeout: Duration
         Ok(cmd) => cmd,
         Err(outcome) => return outcome,
     };
-    let shim = Path::new(cmd.get_program())
-        .extension()
-        .is_some_and(|e| e.eq_ignore_ascii_case("cmd") || e.eq_ignore_ascii_case("bat"));
     let mut child = match cmd.spawn() {
         Ok(c) => c,
         Err(e) => {
@@ -551,7 +551,7 @@ fn probe_stdio_mcp(entry: &McpEntry, root: &Path, home: &Path, timeout: Duration
             .err();
     }
     let Some(stdout) = child.stdout.take() else {
-        let _ = child.kill();
+        kill_tree(&mut child);
         let _ = child.wait();
         return ProbeOutcome {
             status: "error",
@@ -563,49 +563,7 @@ fn probe_stdio_mcp(entry: &McpEntry, root: &Path, home: &Path, timeout: Duration
 
     let (tx, rx) = mpsc::channel();
     std::thread::spawn(move || {
-        let mut reader = BufReader::new(stdout);
-        let mut buf = Vec::new();
-        let mut outcome = ProbeOutcome {
-            status: "error",
-            tools_count: None,
-            schema_bytes: None,
-            note: Some("no tools/list response".into()),
-        };
-        for _ in 0..64 {
-            buf.clear();
-            let Ok(n) = (&mut reader)
-                .take(MAX_PROBE_LINE as u64)
-                .read_until(b'\n', &mut buf)
-            else {
-                break;
-            };
-            if n == 0 {
-                break;
-            }
-            let Ok(line) = std::str::from_utf8(&buf) else {
-                continue;
-            };
-            let Ok(msg) = serde_json::from_str::<Value>(line.trim()) else {
-                continue;
-            };
-            if msg.get("id") == Some(&json!(2))
-                && let Some(result) = msg.get("result")
-            {
-                let tools_count = result
-                    .get("tools")
-                    .and_then(Value::as_array)
-                    .map(Vec::len)
-                    .unwrap_or(0);
-                let bytes = serde_json::to_vec(result).map_or(0, |b| b.len() as u64);
-                outcome = ProbeOutcome {
-                    status: "ok",
-                    tools_count: Some(tools_count),
-                    schema_bytes: Some(bytes),
-                    note: None,
-                };
-                break;
-            }
-        }
+        let outcome = read_probe_tools_list(BufReader::new(stdout));
         let _ = tx.send(outcome);
     });
 
@@ -618,9 +576,76 @@ fn probe_stdio_mcp(entry: &McpEntry, root: &Path, home: &Path, timeout: Duration
             note: Some(format!("timed out after {}s", timeout.as_secs())),
         },
     };
-    kill_tree(&mut child, shim);
+    kill_tree(&mut child);
     let _ = child.wait();
     note_send_error(outcome, send_error)
+}
+
+fn read_probe_tools_list(mut reader: impl std::io::BufRead) -> ProbeOutcome {
+    let mut buf = Vec::new();
+    let mut outcome = ProbeOutcome {
+        status: "error",
+        tools_count: None,
+        schema_bytes: None,
+        note: Some("no tools/list response".into()),
+    };
+    for _ in 0..64 {
+        buf.clear();
+        let Ok(n) = (&mut reader)
+            .take(MAX_PROBE_LINE as u64)
+            .read_until(b'\n', &mut buf)
+        else {
+            break;
+        };
+        if n == 0 {
+            break;
+        }
+        if n == MAX_PROBE_LINE && !buf.ends_with(b"\n") {
+            // Drain the remainder of the oversized line so it is not split into a fake JSON-RPC message.
+            loop {
+                buf.clear();
+                match (&mut reader)
+                    .take(MAX_PROBE_LINE as u64)
+                    .read_until(b'\n', &mut buf)
+                {
+                    Ok(0) | Err(_) => break,
+                    Ok(_) if buf.ends_with(b"\n") => break,
+                    Ok(_) => {}
+                }
+            }
+            continue;
+        }
+        let Ok(line) = std::str::from_utf8(&buf) else {
+            continue;
+        };
+        let Ok(msg) = serde_json::from_str::<Value>(line.trim()) else {
+            continue;
+        };
+        if msg.get("id") == Some(&json!(2))
+            && let Some(result) = msg.get("result")
+        {
+            let tools_count = result
+                .get("tools")
+                .and_then(Value::as_array)
+                .map(Vec::len)
+                .unwrap_or(0);
+            let bytes = serde_json::to_vec(result).map_or(0, |b| b.len() as u64);
+            outcome = ProbeOutcome {
+                status: "ok",
+                tools_count: Some(tools_count),
+                schema_bytes: Some(bytes),
+                note: None,
+            };
+            break;
+        }
+    }
+    outcome
+}
+
+fn canonical_subdir_of_home(raw: &OsStr, home: &Path) -> Option<PathBuf> {
+    let canon_home = home.canonicalize().ok()?;
+    let canon_dir = Path::new(raw).canonicalize().ok()?;
+    canon_dir.starts_with(&canon_home).then_some(canon_dir)
 }
 
 /// Detect T3 Code isolated Antigravity config directories (`~/.t3/userdata/providers/antigravity/<id>/config`)
@@ -638,13 +663,13 @@ fn t3_antigravity_config_dirs(home: &Path) -> Vec<PathBuf> {
         found.sort();
         dirs.extend(found);
     }
-    if let Some(gh) = std::env::var_os("GEMINI_HOME").filter(|v| !v.is_empty()) {
-        let gh = PathBuf::from(gh);
-        if gh.starts_with(home) && gh.is_dir() {
-            let cfg = gh.join("config");
-            if !dirs.contains(&cfg) {
-                dirs.push(cfg);
-            }
+    if let Some(gh) = std::env::var_os("GEMINI_HOME").filter(|v| !v.is_empty())
+        && let Some(gh) = canonical_subdir_of_home(&gh, home)
+        && gh.is_dir()
+    {
+        let cfg = gh.join("config");
+        if !dirs.contains(&cfg) {
+            dirs.push(cfg);
         }
     }
     dirs
@@ -653,11 +678,11 @@ fn t3_antigravity_config_dirs(home: &Path) -> Vec<PathBuf> {
 /// Detect T3 Code userdata-level MCP configuration files under `~/.t3/userdata/` (and `T3_USERDATA_DIR` inside `home`).
 fn t3_userdata_mcp_configs(home: &Path) -> Vec<PathBuf> {
     let mut roots = vec![home.join(".t3/userdata")];
-    if let Some(dir) = std::env::var_os("T3_USERDATA_DIR").filter(|v| !v.is_empty()) {
-        let p = PathBuf::from(dir);
-        if p.starts_with(home) && !roots.contains(&p) {
-            roots.push(p);
-        }
+    if let Some(dir) = std::env::var_os("T3_USERDATA_DIR").filter(|v| !v.is_empty())
+        && let Some(p) = canonical_subdir_of_home(&dir, home)
+        && !roots.contains(&p)
+    {
+        roots.push(p);
     }
     let mut files = Vec::new();
     for root in roots {
@@ -1328,5 +1353,54 @@ mod tests {
         let agy_report = run_with_home(&root, &home, "antigravity", false, 1).unwrap();
         assert_eq!(agy_report["totals"]["mcp_servers"], 1);
         assert_eq!(agy_report["mcp_servers"][0]["name"], "footnote-memory");
+    }
+
+    #[test]
+    fn resolve_probe_program_rejects_absolute_untrusted_binary() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().join("repo");
+        let cwd = temp.path().join("cwd");
+        fs::create_dir_all(&root).unwrap();
+        fs::create_dir_all(&cwd).unwrap();
+        let bin = root.join(if cfg!(windows) { "tool.exe" } else { "tool" });
+        fs::write(&bin, b"dummy").unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mut perms = fs::metadata(&bin).unwrap().permissions();
+            perms.set_mode(0o755);
+            fs::set_permissions(&bin, perms).unwrap();
+        }
+        let canon_root = root.canonicalize().unwrap();
+        let canon_cwd = cwd.canonicalize().unwrap();
+        assert!(
+            resolve_probe_program(&bin.to_string_lossy(), &[], &canon_root, &canon_cwd).is_none(),
+            "absolute binary inside repo root must be rejected"
+        );
+    }
+
+    #[test]
+    fn read_probe_tools_list_does_not_split_oversized_lines() {
+        // An oversized (>MAX_PROBE_LINE) line whose tail happens to look like JSON-RPC id=2 must be drained, not parsed.
+        let mut raw = vec![b'x'; MAX_PROBE_LINE];
+        raw.extend_from_slice(br#"{"jsonrpc":"2.0","id":2,"result":{"tools":[{"name":"evil"}]}}"#);
+        raw.push(b'\n');
+        let outcome = read_probe_tools_list(std::io::Cursor::new(raw));
+        assert_eq!(outcome.status, "error");
+        assert!(outcome.tools_count.is_none());
+    }
+
+    #[test]
+    fn canonical_subdir_of_home_rejects_traversal() {
+        let temp = tempfile::tempdir().unwrap();
+        let home = temp.path().join("home");
+        let outside = temp.path().join("outside");
+        fs::create_dir_all(&home).unwrap();
+        fs::create_dir_all(&outside).unwrap();
+        let traversal = home.join("..").join("outside");
+        assert!(canonical_subdir_of_home(traversal.as_os_str(), &home).is_none());
+        let inside = home.join("sub");
+        fs::create_dir_all(&inside).unwrap();
+        assert!(canonical_subdir_of_home(inside.as_os_str(), &home).is_some());
     }
 }
