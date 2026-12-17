@@ -5,6 +5,25 @@ Notable changes to Footnote, newest first. Versions follow semantic versioning, 
 Conventional Commits with git-cliff (`cliff.toml`) and are edited for readers; earlier entries were written by hand. A version's
 section is also its GitHub release notes.
 
+## 0.28.2 - 2026-12-17
+
+### Security & Reliability
+
+- **Plugin receipt, SHA-256 & restricted DLL verification (#685)**: extracts shared policy/receipt/SHA-256 verification and restricted Windows DLL loading into `footnote_core::plugin_verify` across PDFium, ONNX Runtime, GGUF runtime, Vulkan GPU, and `lang-cpp`, adds `write_atomic_private` in `crates/core/src/state.rs`, forwards `SYSTEMDRIVE` in `helper_env` so isolated Windows `footnote pdf-extract` children resolve `FOLDERID_ProgramData` company policy cleanly, and forwards `FOOTNOTE_POLICY_FILE` in debug/test builds.
+- **MCP pack root fallback, code symlinks & RPC framing bounds (#681)**: requires active `session_meta.root` instead of daemon CWD fallback in `footnote_pack`, validates `code_tool` canonical roots against symlinks, and enforces bounded RPC framing.
+- **Memory merge lineage, recall limits & TZ fixes (#691)**: preserves valid superseded `memory_merges` links on ID reuse, bounds `memory.recall_limit` cleanly across `0` and `> 20`, handles extensionless `anchored_under(".")`, and retires TZ edge cases.
+- **Hooks Antigravity fail-open, delivery epochs & Windows paths (#694)**: fails open (`{"decision":"allow"}`) on Antigravity `PreToolUse` errors/oversized payloads, tracks delivery epochs, hardens Windows path matching, and writes `skill_outcomes` atomically (`let-underscore-write 43 → 42`).
+- **Docs crawler scheme/port pinning & SSRF bounds (#697)**: enforces `scheme://host:port` pinning and rejects userinfo (`user:pass@host`) in `crates/library/src/http.rs`, routes non-bypassed `registry.rs` fetches through `get_validated_https`, and tightens crawler URL/transport SSRF bounds.
+- **Launcher async UI races & site fixes (#707)**: eliminates async race conditions and destructive error surfaces across Launcher screens, extracts `code/openSource.js` with tests, and fixes `site/` Safari/motion glitches.
+- **CI pinning, `deny.toml` & release/Python tooling hardening (#710)**: adds `deny.toml`, tightens CI image/tool pinning and `.gitlab-ci.yml` backup parity, hardens `release_local.py` / `gitlab_api.py` / `pre_push.py` / `third_party.py` / `tools/` (fixing `pypdfium2` `get_text_range()` char-limit guarding), and clears `py-network-timeout` to `0/0`.
+
+### Performance & Maintenance
+
+- **Code linker RAM halving & SCIP perf (#702)**: replaces eager string cloning in `crates/code/src/ts/link.rs` with lazy `Cow` borrowing, gates `log_rule` behind `FOOTNOTE_CODE_RULES`, and speeds up SCIP compose/reconcile/read paths.
+- **Hook latency, single-pass `.zstd` & `src/usage/` modularization (#695)**: splits `PreToolUse` handling to skip redundant git/path scans on non-edit calls, coalesces daemon probes, exits `Stop` early, streams `.zstd` transcripts in a single pass, and splits `src/usage.rs` into focused submodules.
+- **Workspace E2E consolidation (#711)**: consolidates CLI, library, and code integration tests and demotes duplicate E2E cases across the workspace to cut default test-suite subprocess overhead while keeping full coverage (`2,161/2,161` default nextest tests passing, `0` skipped).
+- **Dependency updates (#712)**: upgrades workspace and launcher dependencies (`aes 0.9`, `cbc 0.2`, `cipher 0.5`, `sha2 0.11`, `getrandom 0.4`, `html-to-markdown-rs 4.1`, `tree-sitter 0.27.3`, `lucide-react 1.93.0`, `rolldown 1.5.1`), removes unused direct dependencies, adapts `crates/sqlcipher-rust`, refreshes `THIRD-PARTY-NOTICES.md`, keeps `0` `aws-lc` matches, and reports `0` npm audit vulnerabilities.
+
 ## 0.28.1 - 2026-12-17
 
 ### Security & Reliability
