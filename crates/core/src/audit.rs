@@ -24,6 +24,7 @@ const MAX_LINE_BYTES: usize = 4 * 1024 * 1024;
 pub use crate::now_ms;
 
 /// A per-server-run label, not a secret: it groups entries from one session.
+#[must_use]
 pub fn session_id() -> String {
     let seed = format!("{}|{}", std::process::id(), now_ms());
     hash(seed.as_bytes())[..16].to_string()
@@ -89,6 +90,7 @@ pub fn load_key(path: &Path) -> Result<Vec<u8>> {
 }
 
 /// HMAC-SHA256 (RFC 2104) over `ring`, which hashes keys longer than the 64-byte block first.
+#[must_use]
 pub fn hmac_sha256(key: &[u8], data: &[u8]) -> String {
     let key = ring::hmac::Key::new(ring::hmac::HMAC_SHA256, key);
     crate::hex_lower(ring::hmac::sign(&key, data).as_ref())
@@ -194,6 +196,7 @@ pub struct Appended {
 }
 
 impl Appended {
+    #[must_use]
     pub fn to_meta(&self, session: &str) -> Value {
         json!({
             "session": session,
@@ -241,6 +244,7 @@ fn file_id(file: &File) -> Option<FileId> {
     // SAFETY: `BY_HANDLE_FILE_INFORMATION` is a plain Win32 struct of integers/timestamps
     // and `GetFileInformationByHandle` initializes it when it returns non-zero.
     let mut info: BY_HANDLE_FILE_INFORMATION = unsafe { std::mem::zeroed() };
+    // SAFETY: `file` is an open `File` handle and `info` is a valid, aligned out-pointer.
     let ok = unsafe { GetFileInformationByHandle(file.as_raw_handle(), &mut info) };
     (ok != 0).then_some((
         info.dwVolumeSerialNumber,
@@ -708,6 +712,7 @@ pub fn verify(path: &Path, key: Option<&[u8]>) -> Result<(u64, String)> {
 
 /// What a successful [`verify_detailed`] checked.
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[must_use]
 pub struct VerifyReport {
     pub entries: usize,
     pub last_hash: String,

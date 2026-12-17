@@ -396,38 +396,24 @@ fn reindex_after_apply(root: &Path, db: Option<&Path>) -> bool {
 }
 
 fn persist_temp_file(tmp: tempfile::NamedTempFile, target: &Path) -> Result<()> {
-    #[cfg(windows)]
-    {
-        let mut temp_path = tmp.into_temp_path();
-        let mut attempt = 0_u8;
-        loop {
-            match temp_path.persist(target) {
-                Ok(()) => return Ok(()),
-                Err(e)
-                    if e.error.kind() == std::io::ErrorKind::PermissionDenied && attempt < 50 =>
-                {
-                    attempt += 1;
-                    temp_path = e.path;
-                    if attempt <= 5 {
-                        std::thread::yield_now();
-                    } else {
-                        std::thread::sleep(std::time::Duration::from_millis(1));
-                    }
-                }
+    let mut temp_path = Some(tmp.into_temp_path());
+    footnote_core::state::retry_windows_sharing(
+        std::time::Duration::from_millis(50),
+        || {
+            let Some(tp) = temp_path.take() else {
+                return Err(std::io::Error::other("missing temp path"));
+            };
+            match tp.persist(target) {
+                Ok(()) => Ok(()),
                 Err(e) => {
-                    return Err(e.error).with_context(|| format!("persist {}", target.display()));
+                    temp_path = Some(e.path);
+                    Err(e.error)
                 }
             }
-        }
-    }
-    #[cfg(not(windows))]
-    {
-        tmp.into_temp_path()
-            .persist(target)
-            .map_err(|e| e.error)
-            .with_context(|| format!("persist {}", target.display()))?;
-        Ok(())
-    }
+        },
+        footnote_core::state::is_windows_sharing_or_lock_error,
+    )
+    .with_context(|| format!("persist {}", target.display()))
 }
 
 #[derive(Default)]

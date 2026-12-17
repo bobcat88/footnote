@@ -141,6 +141,7 @@ fn write(mut v: Value) {
     if let Some(Ok(mut f)) = sink.as_ref().map(|m| m.lock()) {
         // One write per line (see state::append_line); observability never breaks the operation it observes.
         if let Some(line) = stamped_line(&mut v) {
+            // lint-ignore: let-underscore-write - best-effort metrics write; observability must not fail the observed operation
             let _ = f.write_all(&line);
         }
     }
@@ -160,25 +161,33 @@ fn elapsed_ms(at: Instant) -> f64 {
     (at.elapsed().as_secs_f64() * 1e6).round() / 1e3
 }
 
-/// One timed step written to `<dir>/metrics.jsonl` when `on`, outside the process-wide sink and switch, for callers (and
-/// tests) that name their own folder. Same lines as [`timed!`]: an optional start line, then the span with `"ok"`.
+/// How [`timed_in`] records a timed step.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TimingMode {
+    Disabled,
+    SpanOnly,
+    WithStart,
+}
+
+/// One timed step written to `<dir>/metrics.jsonl` when enabled, outside the process-wide sink and switch, for callers
+/// (and tests) that name their own folder. Same lines as [`timed!`]: an optional start line, then the span with `"ok"`.
 pub fn timed_in<T>(
     dir: &Path,
-    on: bool,
+    mode: TimingMode,
     name: &str,
-    emit_start: bool,
     body: impl FnOnce() -> anyhow::Result<T>,
 ) -> anyhow::Result<T> {
-    if !on {
+    if mode == TimingMode::Disabled {
         return body();
     }
     let mut sink = open_metrics_sink(dir);
     let mut put = |mut v: Value| {
         if let (Some(f), Some(line)) = (sink.as_mut(), stamped_line(&mut v)) {
+            // lint-ignore: let-underscore-write - best-effort metrics write; observability must not fail the observed operation
             let _ = f.write_all(&line);
         }
     };
-    if emit_start {
+    if mode == TimingMode::WithStart {
         put(json!({"start": name}));
     }
     let at = Instant::now();
@@ -192,6 +201,7 @@ pub fn start(name: impl Into<String>) {
 }
 
 /// One timed step. Dropped without [`Span::finish`] (a panic unwinding through it), it records `"ok":false`.
+#[must_use]
 pub struct Span {
     name: String,
     at: Instant,
@@ -199,6 +209,7 @@ pub struct Span {
 }
 impl Span {
     /// A span when metrics are on; the name closure only runs then.
+    #[must_use]
     pub fn begin<S: Into<String>>(name: impl FnOnce() -> S) -> Option<Self> {
         enabled().then(|| Self::new(name()))
     }
@@ -365,7 +376,7 @@ pub fn summary(top: usize) -> anyhow::Result<Value> {
 
 fn summarize(path: &Path, top: usize, now: u64) -> Value {
     use std::collections::{BTreeMap, HashMap};
-    use std::io::{BufRead, BufReader};
+    use std::io::BufReader;
     let mut spans: BTreeMap<String, (Vec<f64>, usize)> = BTreeMap::new();
     let mut open: HashMap<u64, HashMap<String, Vec<u64>>> = HashMap::new();
     let mut recent = Failing::new(now, FAILING_WINDOW_MS);
@@ -378,27 +389,11 @@ fn summarize(path: &Path, top: usize, now: u64) -> Value {
         const MAX_LINE_BYTES: usize = 4 * 1024 * 1024;
         let mut reader = BufReader::with_capacity(1 << 16, file);
         let (mut line, mut offset, mut valid) = (Vec::new(), 0u64, true);
-        loop {
-            line.clear();
-            let Ok(n) = (&mut reader)
-                .take((MAX_LINE_BYTES + 1) as u64)
-                .read_until(b'\n', &mut line)
-            else {
-                break;
-            };
-            if n == 0 {
-                break;
-            }
-            let start = offset;
-            offset += n as u64;
-            if line.len() > MAX_LINE_BYTES {
-                if !line.ends_with(b"\n")
-                    && let Ok(skipped) = crate::state::discard_until_newline(&mut reader)
-                {
-                    offset += skipped;
-                }
-                continue;
-            }
+        while let Ok(Some(consumed)) =
+            crate::state::read_bounded_line(&mut reader, &mut line, MAX_LINE_BYTES)
+        {
+            let start = offset + consumed - line.len() as u64;
+            offset += consumed;
             let text = String::from_utf8_lossy(&line);
             // A file that is not valid UTF-8 has never produced a step table.
             valid &= matches!(text, std::borrow::Cow::Borrowed(_));

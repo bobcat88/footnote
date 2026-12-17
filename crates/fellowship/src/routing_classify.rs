@@ -37,6 +37,7 @@ pub struct TaskShape {
 /// Classification output with the chosen [`Tier`], guardrail floor flag, summary reason, and
 /// deterministic signal list explaining why that tier was chosen.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[must_use]
 pub struct DetailedClassification {
     pub tier: Tier,
     /// A guardrail floor applied: security, safety, encryption, review, or destructive work is
@@ -154,13 +155,11 @@ pub const TOOLS_REASONING: usize = 5;
 pub const TOOLS_EXECUTOR: usize = 2;
 
 /// Classify a task from text alone using default (empty) structural shape.
-#[must_use]
 pub fn classify_text(task: &str) -> DetailedClassification {
     classify_with_shape(task, &TaskShape::default())
 }
 
 /// Classify a task deterministically from its text and structural shape. Pure, zero-network, zero-LLM.
-#[must_use]
 pub fn classify_with_shape(task: &str, shape: &TaskShape) -> DetailedClassification {
     let trimmed = task.trim();
     let lower: std::borrow::Cow<'_, str> = if trimmed.is_empty() {

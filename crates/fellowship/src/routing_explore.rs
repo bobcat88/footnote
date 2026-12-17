@@ -143,6 +143,7 @@ impl ExploreState {
 
 /// Routing decision with bounded-exploration metadata.
 #[derive(Clone, Debug, PartialEq, Eq)]
+#[must_use]
 pub struct ExploreDecision {
     pub decision: Decision,
     /// `true` when a cheaper under-sampled challenger was selected instead of the incumbent.
@@ -192,7 +193,6 @@ fn savings_ok(
 /// exploration is explicitly enabled, budgeted, and safe for `ctx`.
 ///
 /// Pure and deterministic (no RNG, no network, no I/O).
-#[must_use]
 pub fn pick_with_exploration(
     req: &PickRequest,
     task_class: Option<&str>,

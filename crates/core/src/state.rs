@@ -79,9 +79,7 @@ pub fn append_line_capped(path: &Path, line: &str, cap: u64) -> std::io::Result<
     {
         ensure_private_dir(parent).map_err(std::io::Error::other)?;
     }
-    let mut lock_os = path.as_os_str().to_owned();
-    lock_os.push(".lock");
-    let lock_path = PathBuf::from(lock_os);
+    let lock_path = crate::with_suffix(path, ".lock");
     crate::no_links(&lock_path).map_err(std::io::Error::other)?;
     let lock_file = std::fs::OpenOptions::new()
         .read(true)
@@ -106,9 +104,7 @@ pub fn append_line_capped(path: &Path, line: &str, cap: u64) -> std::io::Result<
         Err(e) => return Err(e),
     };
     if should_rotate {
-        let mut old = path.as_os_str().to_owned();
-        old.push(".old");
-        let old = PathBuf::from(old);
+        let old = crate::with_suffix(path, ".old");
         crate::no_links(&old).map_err(std::io::Error::other)?;
         rename_retrying(path, &old, std::time::Duration::from_millis(250))?;
     }
@@ -148,6 +144,34 @@ pub fn discard_until_newline_bounded<R: std::io::BufRead>(
 /// Discard bytes up to and including the next newline using only `reader`'s internal buffer.
 pub(crate) fn discard_until_newline<R: std::io::BufRead>(reader: &mut R) -> std::io::Result<u64> {
     discard_until_newline_bounded(reader, u64::MAX).map(|n| n.unwrap_or(u64::MAX))
+}
+
+/// Read the next `\n`-terminated line from `reader` into `buf` (clearing `buf` first), skipping
+/// any line longer than `max_bytes` without unbounded allocation.
+///
+/// Returns `Ok(Some(bytes_consumed))` for each retained line (including bytes from any skipped
+/// overlong lines before it), or `Ok(None)` at EOF.
+pub(crate) fn read_bounded_line<R: std::io::BufRead>(
+    reader: &mut R,
+    buf: &mut Vec<u8>,
+    max_bytes: usize,
+) -> std::io::Result<Option<u64>> {
+    use std::io::{BufRead as _, Read as _};
+    let mut consumed = 0_u64;
+    loop {
+        buf.clear();
+        let n = reader.take((max_bytes + 1) as u64).read_until(b'\n', buf)?;
+        if n == 0 {
+            return Ok(None);
+        }
+        consumed += n as u64;
+        if buf.len() <= max_bytes {
+            return Ok(Some(consumed));
+        }
+        if !buf.ends_with(b"\n") {
+            consumed += discard_until_newline(reader)?;
+        }
+    }
 }
 
 pub fn audit_path() -> Result<PathBuf> {
@@ -487,13 +511,9 @@ fn process_user_sid(process: windows_sys::Win32::Foundation::HANDLE) -> Result<S
     if sid_ok == 0 || sid_ptr.is_null() {
         return Err(std::io::Error::last_os_error()).context("format current user SID");
     }
-    let mut len = 0usize;
-    // SAFETY: `ConvertSidToStringSidW` succeeded and promises a NUL-terminated UTF-16 string.
-    while unsafe { *sid_ptr.add(len) } != 0 {
-        len += 1;
-    }
-    // SAFETY: `sid_ptr` holds `len` initialized `u16` units inside `_sid_guard`.
-    let slice = unsafe { std::slice::from_raw_parts(sid_ptr, len) };
+    // SAFETY: `ConvertSidToStringSidW` succeeded and promises a NUL-terminated UTF-16 string
+    // valid until `_sid_guard` drops.
+    let slice = unsafe { crate::pwstr_as_u16_slice(sid_ptr) };
     String::from_utf16(slice).context("decode current user SID as UTF-16")
 }
 
@@ -797,11 +817,9 @@ pub(crate) fn dir_needs_acl_restriction(dir: &Path) -> Result<bool> {
             return Err(std::io::Error::last_os_error())
                 .with_context(|| format!("format ACL entry {idx} SID on {}", dir.display()));
         }
-        // SAFETY: `ConvertSidToStringSidW` succeeded and promises a NUL-terminated UTF-16 string.
-        let sid_len = unsafe { (0..).take_while(|&i| *sid_wstr.add(i) != 0).count() };
-        // SAFETY: `sid_wstr` is valid for `sid_len` u16 elements.
-        let sid_str =
-            String::from_utf16_lossy(unsafe { std::slice::from_raw_parts(sid_wstr, sid_len) });
+        // SAFETY: `ConvertSidToStringSidW` succeeded and promises a NUL-terminated UTF-16 string
+        // valid until `_sid_guard` drops.
+        let sid_str = String::from_utf16_lossy(unsafe { crate::pwstr_as_u16_slice(sid_wstr) });
         if sid_str != owner_sid && sid_str != "S-1-5-18" {
             return Ok(true);
         }
@@ -896,25 +914,34 @@ pub(crate) fn write_unique_temp(
     )
 }
 
-#[cfg(windows)]
-pub(crate) fn is_windows_sharing_or_lock_error(err: &std::io::Error) -> bool {
-    err.kind() == std::io::ErrorKind::PermissionDenied
-        || matches!(err.raw_os_error(), Some(32 | 33))
+/// Whether `err` is a Windows sharing violation / lock conflict / transient permission error.
+#[must_use]
+pub fn is_windows_sharing_or_lock_error(err: &std::io::Error) -> bool {
+    #[cfg(windows)]
+    {
+        err.kind() == std::io::ErrorKind::PermissionDenied
+            || matches!(err.raw_os_error(), Some(32 | 33))
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = err;
+        false
+    }
 }
 
-/// Rename a state temp file into place, retrying Windows sharing violations for a bounded time.
-pub(crate) fn rename_retrying(
-    from: &Path,
-    to: &Path,
+/// Run `op`, retrying transient Windows sharing/lock violations with exponential backoff up to `budget`.
+pub fn retry_windows_sharing<T, E>(
     budget: std::time::Duration,
-) -> std::io::Result<()> {
+    mut op: impl FnMut() -> std::result::Result<T, E>,
+    is_sharing: impl Fn(&E) -> bool,
+) -> std::result::Result<T, E> {
     #[cfg(windows)]
     {
         let mut delay = std::time::Duration::from_millis(5);
         let mut waited = std::time::Duration::ZERO;
         loop {
-            match std::fs::rename(from, to) {
-                Err(e) if is_windows_sharing_or_lock_error(&e) && waited < budget => {
+            match op() {
+                Err(e) if is_sharing(&e) && waited < budget => {
                     let pause = delay.min(budget - waited);
                     std::thread::sleep(pause);
                     waited += pause;
@@ -927,8 +954,18 @@ pub(crate) fn rename_retrying(
     #[cfg(not(windows))]
     {
         let _ = budget;
-        std::fs::rename(from, to)
+        let _ = is_sharing;
+        op()
     }
+}
+
+/// Rename a state temp file into place, retrying Windows sharing violations for a bounded time.
+pub fn rename_retrying(from: &Path, to: &Path, budget: std::time::Duration) -> std::io::Result<()> {
+    retry_windows_sharing(
+        budget,
+        || std::fs::rename(from, to),
+        is_windows_sharing_or_lock_error,
+    )
 }
 
 /// Atomically write `bytes` to `path` via a unique private sibling temp file (`create_new`,

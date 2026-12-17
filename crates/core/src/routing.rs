@@ -48,7 +48,7 @@ use std::{
     borrow::Cow,
     collections::{HashMap, HashSet},
     fs::{File, OpenOptions},
-    io::{BufRead, BufReader, Read, Seek, SeekFrom},
+    io::{BufReader, Read, Seek, SeekFrom},
     path::{Path, PathBuf},
     sync::{Mutex, OnceLock},
 };
@@ -261,20 +261,14 @@ pub fn new_decision_id() -> Result<String> {
 pub const MAX_LOG_BYTES: u64 = 16 * 1024 * 1024;
 const ROTATE_RETRY: std::time::Duration = std::time::Duration::from_millis(50);
 
-fn with_suffix(path: &Path, suffix: &str) -> PathBuf {
-    let mut name = path.as_os_str().to_owned();
-    name.push(suffix);
-    PathBuf::from(name)
-}
-
 /// The single rotated generation kept beside the log: `routing.jsonl.1`.
 fn backup_path(path: &Path) -> PathBuf {
-    with_suffix(path, ".1")
+    crate::with_suffix(path, ".1")
 }
 
 /// The lock file for the log and its backup: `routing.jsonl.lock`. It is never renamed or removed.
 fn lock_path(path: &Path) -> PathBuf {
-    with_suffix(path, ".lock")
+    crate::with_suffix(path, ".lock")
 }
 
 /// The held log lock. Unlocks explicitly on drop, as `GraphLock` does in `footnote-code`.
@@ -827,20 +821,7 @@ fn stream_estimator_generation(
 ) -> Result<()> {
     let mut reader = BufReader::new(file);
     let mut buf = Vec::new();
-    loop {
-        buf.clear();
-        let n = (&mut reader)
-            .take((MAX_LINE_BYTES + 1) as u64)
-            .read_until(b'\n', &mut buf)?;
-        if n == 0 {
-            break;
-        }
-        if buf.len() > MAX_LINE_BYTES {
-            if !buf.ends_with(b"\n") {
-                crate::state::discard_until_newline(&mut reader)?;
-            }
-            continue;
-        }
+    while crate::state::read_bounded_line(&mut reader, &mut buf, MAX_LINE_BYTES)?.is_some() {
         let Ok(line) = std::str::from_utf8(&buf) else {
             continue;
         };
@@ -883,20 +864,7 @@ fn read_generation(
 ) -> Result<()> {
     let mut reader = BufReader::new(file);
     let mut buf = Vec::new();
-    loop {
-        buf.clear();
-        let n = (&mut reader)
-            .take((MAX_LINE_BYTES + 1) as u64)
-            .read_until(b'\n', &mut buf)?;
-        if n == 0 {
-            break;
-        }
-        if buf.len() > MAX_LINE_BYTES {
-            if !buf.ends_with(b"\n") {
-                crate::state::discard_until_newline(&mut reader)?;
-            }
-            continue;
-        }
+    while crate::state::read_bounded_line(&mut reader, &mut buf, MAX_LINE_BYTES)?.is_some() {
         let Ok(line) = std::str::from_utf8(&buf) else {
             continue;
         };

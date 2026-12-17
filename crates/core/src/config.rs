@@ -410,13 +410,9 @@ fn windows_program_data() -> Option<PathBuf> {
                 )
             };
             let path = if hr >= 0 && !raw.is_null() {
-                let mut len = 0usize;
-                // SAFETY: `SHGetKnownFolderPath` succeeded and promises a NUL-terminated UTF-16 string.
-                while unsafe { *raw.add(len) } != 0 {
-                    len += 1;
-                }
-                // SAFETY: `raw` points to `len` initialized `u16` units within the allocated buffer.
-                let slice = unsafe { std::slice::from_raw_parts(raw, len) };
+                // SAFETY: `SHGetKnownFolderPath` succeeded and promises a NUL-terminated UTF-16
+                // string freed below via `CoTaskMemFree`.
+                let slice = unsafe { crate::pwstr_as_u16_slice(raw) };
                 let os = OsString::from_wide(slice);
                 (!os.is_empty()).then(|| PathBuf::from(os))
             } else {
@@ -455,10 +451,11 @@ pub fn policy_path() -> Option<PathBuf> {
 const MAX_CONFIG_CACHE: usize = 64;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub(crate) struct FileStamp {
-    exists: bool,
+pub struct FileStamp {
+    pub exists: bool,
+    pub is_file: bool,
     len: u64,
-    modified: Option<std::time::SystemTime>,
+    pub modified: Option<std::time::SystemTime>,
     #[cfg(unix)]
     ino: u64,
     #[cfg(unix)]
@@ -468,8 +465,54 @@ pub(crate) struct FileStamp {
 }
 
 impl FileStamp {
-    pub(crate) fn is_cacheable(&self) -> bool {
+    #[must_use]
+    pub fn is_cacheable(&self) -> bool {
         !self.exists || self.modified.is_some()
+    }
+
+    #[must_use]
+    pub fn from_metadata(meta: &std::fs::Metadata) -> Self {
+        #[cfg(unix)]
+        use std::os::unix::fs::MetadataExt;
+        #[cfg(windows)]
+        use std::os::windows::fs::MetadataExt;
+        Self {
+            exists: true,
+            is_file: meta.is_file(),
+            len: meta.len(),
+            modified: meta.modified().ok(),
+            #[cfg(unix)]
+            ino: meta.ino(),
+            #[cfg(unix)]
+            ctime_ns: i128::from(meta.ctime()) * 1_000_000_000 + i128::from(meta.ctime_nsec()),
+            #[cfg(windows)]
+            creation_time: meta.creation_time(),
+        }
+    }
+
+    #[must_use]
+    pub fn missing() -> Self {
+        Self {
+            exists: false,
+            is_file: false,
+            len: 0,
+            modified: None,
+            #[cfg(unix)]
+            ino: 0,
+            #[cfg(unix)]
+            ctime_ns: 0,
+            #[cfg(windows)]
+            creation_time: 0,
+        }
+    }
+
+    #[must_use]
+    pub fn stat(path: &Path) -> Option<Self> {
+        match std::fs::symlink_metadata(path) {
+            Ok(meta) => Some(Self::from_metadata(&meta)),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Some(Self::missing()),
+            Err(_) => None,
+        }
     }
 }
 
@@ -479,33 +522,9 @@ pub(crate) fn file_stamp(path: &Path) -> Result<FileStamp> {
             if crate::is_link_meta(&meta) {
                 bail!("symlinks/reparse points are not allowed");
             }
-            #[cfg(unix)]
-            use std::os::unix::fs::MetadataExt;
-            #[cfg(windows)]
-            use std::os::windows::fs::MetadataExt;
-            Ok(FileStamp {
-                exists: true,
-                len: meta.len(),
-                modified: meta.modified().ok(),
-                #[cfg(unix)]
-                ino: meta.ino(),
-                #[cfg(unix)]
-                ctime_ns: i128::from(meta.ctime()) * 1_000_000_000 + i128::from(meta.ctime_nsec()),
-                #[cfg(windows)]
-                creation_time: meta.creation_time(),
-            })
+            Ok(FileStamp::from_metadata(&meta))
         }
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(FileStamp {
-            exists: false,
-            len: 0,
-            modified: None,
-            #[cfg(unix)]
-            ino: 0,
-            #[cfg(unix)]
-            ctime_ns: 0,
-            #[cfg(windows)]
-            creation_time: 0,
-        }),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(FileStamp::missing()),
         Err(e) => Err(e.into()),
     }
 }

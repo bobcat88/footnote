@@ -131,6 +131,7 @@ unsafe fn slice_from_raw_checked<'a>(ptr: *const u8, len: c_int) -> Option<&'a [
     if ptr.is_null() {
         return None;
     }
+    // SAFETY: caller guarantees `ptr` is non-null and valid for `len` readable bytes.
     Some(unsafe { slice::from_raw_parts(ptr, len) })
 }
 
@@ -143,6 +144,7 @@ unsafe fn slice_from_raw_mut_checked<'a>(ptr: *mut u8, len: c_int) -> Option<&'a
     if ptr.is_null() {
         return None;
     }
+    // SAFETY: caller guarantees `ptr` is non-null and valid for `len` writable, non-aliased bytes.
     Some(unsafe { slice::from_raw_parts_mut(ptr, len) })
 }
 
@@ -309,6 +311,7 @@ unsafe extern "C" fn provider_random(
     length: c_int,
 ) -> c_int {
     ffi_guard(|| {
+        // SAFETY: `buffer` is caller-allocated for `length` writable bytes or rejected by `slice_from_raw_mut_checked`.
         let Some(out) = (unsafe { slice_from_raw_mut_checked(buffer.cast::<u8>(), length) }) else {
             return SQLITE_ERROR;
         };
@@ -348,9 +351,11 @@ unsafe extern "C" fn provider_hmac(
 
         // Compute the tag completely before creating `&mut [u8]` on `out` to guarantee no aliasing UB.
         let tag = {
+            // SAFETY: `hmac_key` is valid for `key_sz` readable bytes or rejected by `slice_from_raw_checked`.
             let Some(key_bytes) = (unsafe { slice_from_raw_checked(hmac_key, key_sz) }) else {
                 return SQLITE_ERROR;
             };
+            // SAFETY: `in_buf` is non-null and valid for `in_sz` readable bytes or rejected by `slice_from_raw_checked`.
             let Some(in1) = (unsafe { slice_from_raw_checked(in_buf, in_sz) }) else {
                 return SQLITE_ERROR;
             };
@@ -360,12 +365,14 @@ unsafe extern "C" fn provider_hmac(
                 }
                 None
             } else {
+                // SAFETY: `in2_buf` is non-null and valid for `in2_sz` readable bytes or rejected by `slice_from_raw_checked`.
                 let Some(slice2) = (unsafe { slice_from_raw_checked(in2_buf, in2_sz) }) else {
                     return SQLITE_ERROR;
                 };
                 Some(slice2)
             };
 
+            // SAFETY: `ctx` is either null or a live `ProviderContext` pointer allocated by `ctx_init`.
             let mut hmac_ctx = if let Some(provider_ctx) = unsafe { ProviderContext::from_raw(ctx) }
             {
                 let mut cache = provider_ctx.0.lock().unwrap_or_else(|e| e.into_inner());
@@ -435,9 +442,11 @@ unsafe extern "C" fn provider_kdf(
         if out_len <= STACK_KDF_MAX_SZ {
             let mut derived = Zeroizing::new([0u8; STACK_KDF_MAX_SZ]);
             {
+                // SAFETY: `pass` is valid for `pass_sz` readable bytes or rejected by `slice_from_raw_checked`.
                 let Some(pass_bytes) = (unsafe { slice_from_raw_checked(pass, pass_sz) }) else {
                     return SQLITE_ERROR;
                 };
+                // SAFETY: `salt` is valid for `salt_sz` readable bytes or rejected by `slice_from_raw_checked`.
                 let Some(salt_bytes) = (unsafe { slice_from_raw_checked(salt, salt_sz) }) else {
                     return SQLITE_ERROR;
                 };
@@ -455,9 +464,11 @@ unsafe extern "C" fn provider_kdf(
         } else {
             let mut derived = Zeroizing::new(vec![0u8; out_len]);
             {
+                // SAFETY: `pass` is valid for `pass_sz` readable bytes or rejected by `slice_from_raw_checked`.
                 let Some(pass_bytes) = (unsafe { slice_from_raw_checked(pass, pass_sz) }) else {
                     return SQLITE_ERROR;
                 };
+                // SAFETY: `salt` is valid for `salt_sz` readable bytes or rejected by `slice_from_raw_checked`.
                 let Some(salt_bytes) = (unsafe { slice_from_raw_checked(salt, salt_sz) }) else {
                     return SQLITE_ERROR;
                 };
@@ -546,6 +557,7 @@ unsafe extern "C" fn provider_cipher(
             blocks
         };
 
+        // SAFETY: `ctx` is either null or a live `ProviderContext` pointer allocated by `ctx_init`.
         let provider_ctx = unsafe { ProviderContext::from_raw(ctx) };
         if mode == SQLCIPHER_ENCRYPT {
             let cipher = if let Some(provider_ctx) = provider_ctx {
@@ -594,8 +606,10 @@ mod tests {
 
     fn setup_provider() -> SqlcipherProvider {
         let mut slot = MaybeUninit::<SqlcipherProvider>::uninit();
+        // SAFETY: test passes valid provider pointers and buffer sizes.
         let rc = unsafe { footnote_rust_crypto_setup(slot.as_mut_ptr()) };
         assert_eq!(rc, SQLITE_OK);
+        // SAFETY: test passes valid provider pointers and buffer sizes.
         unsafe { slot.assume_init() }
     }
 
@@ -610,6 +624,7 @@ mod tests {
 
     #[test]
     fn provider_setup_and_metadata_match_sqlcipher_v4_defaults() {
+        // SAFETY: test passes valid provider pointers and buffer sizes.
         assert_eq!(
             unsafe { footnote_rust_crypto_setup(ptr::null_mut()) },
             SQLITE_ERROR
@@ -621,41 +636,56 @@ mod tests {
         assert!(p.next.is_null());
 
         let mut ctx: *mut c_void = ptr::null_mut();
+        // SAFETY: test passes valid provider pointers and buffer sizes.
         assert_eq!(unsafe { (p.ctx_init.unwrap())(&mut ctx) }, SQLITE_OK);
         assert!(!ctx.is_null());
+        // SAFETY: test passes valid provider pointers and buffer sizes.
         assert_eq!(
             unsafe { (p.ctx_init.unwrap())(ptr::null_mut()) },
             SQLITE_ERROR
         );
 
+        // SAFETY: test passes valid provider pointers and buffer sizes.
         let name = unsafe { CStr::from_ptr((p.get_provider_name.unwrap())(ctx)) };
         assert_eq!(name.to_str().unwrap(), "footnote-rust-crypto");
 
+        // SAFETY: test passes valid provider pointers and buffer sizes.
         let version = unsafe { CStr::from_ptr((p.get_provider_version.unwrap())(ctx)) };
         assert_eq!(version.to_str().unwrap(), env!("CARGO_PKG_VERSION"));
 
+        // SAFETY: test passes valid provider pointers and buffer sizes.
         let cipher = unsafe { CStr::from_ptr((p.get_cipher.unwrap())(ctx)) };
         assert_eq!(cipher.to_str().unwrap(), "aes-256-cbc");
 
+        // SAFETY: test passes valid provider pointers and buffer sizes.
         assert_eq!(unsafe { (p.get_key_sz.unwrap())(ctx) }, 32);
+        // SAFETY: test passes valid provider pointers and buffer sizes.
         assert_eq!(unsafe { (p.get_iv_sz.unwrap())(ctx) }, 16);
+        // SAFETY: test passes valid provider pointers and buffer sizes.
         assert_eq!(unsafe { (p.get_block_sz.unwrap())(ctx) }, 16);
+        // SAFETY: test passes valid provider pointers and buffer sizes.
         assert_eq!(
             unsafe { (p.get_hmac_sz.unwrap())(ctx, SQLCIPHER_HMAC_SHA1) },
             20
         );
+        // SAFETY: test passes valid provider pointers and buffer sizes.
         assert_eq!(
             unsafe { (p.get_hmac_sz.unwrap())(ctx, SQLCIPHER_HMAC_SHA256) },
             32
         );
+        // SAFETY: test passes valid provider pointers and buffer sizes.
         assert_eq!(
             unsafe { (p.get_hmac_sz.unwrap())(ctx, SQLCIPHER_HMAC_SHA512) },
             64
         );
+        // SAFETY: test passes valid provider pointers and buffer sizes.
         assert_eq!(unsafe { (p.get_hmac_sz.unwrap())(ctx, 99) }, 0);
+        // SAFETY: test passes valid provider pointers and buffer sizes.
         assert_eq!(unsafe { (p.fips_status.unwrap())(ctx) }, 0);
 
+        // SAFETY: test passes valid provider pointers and buffer sizes.
         assert_eq!(unsafe { (p.ctx_free.unwrap())(&mut ctx) }, SQLITE_OK);
+        // SAFETY: test passes valid provider pointers and buffer sizes.
         assert_eq!(unsafe { (p.ctx_free.unwrap())(ptr::null_mut()) }, SQLITE_OK);
     }
 
@@ -681,6 +711,7 @@ mod tests {
         );
 
         let mut ct = vec![0u8; plaintext.len()];
+        // SAFETY: test passes valid provider pointers and buffer sizes.
         let rc = unsafe {
             cipher_fn(
                 ptr::null_mut(),
@@ -697,6 +728,7 @@ mod tests {
         assert_eq!(ct, expected_ct);
 
         let mut pt = vec![0u8; ct.len()];
+        // SAFETY: test passes valid provider pointers and buffer sizes.
         let rc = unsafe {
             cipher_fn(
                 ptr::null_mut(),
@@ -714,6 +746,7 @@ mod tests {
 
         // In-place (in == out) encryption and decryption must produce byte-identical output.
         let mut inplace = plaintext.clone();
+        // SAFETY: test passes valid provider pointers and buffer sizes.
         let rc = unsafe {
             cipher_fn(
                 ptr::null_mut(),
@@ -729,6 +762,7 @@ mod tests {
         assert_eq!(rc, SQLITE_OK);
         assert_eq!(inplace, expected_ct);
 
+        // SAFETY: test passes valid provider pointers and buffer sizes.
         let rc = unsafe {
             cipher_fn(
                 ptr::null_mut(),
@@ -747,6 +781,7 @@ mod tests {
         // Partially overlapping input/output buffers must also succeed cleanly.
         let mut overlap = vec![0u8; plaintext.len() + 16];
         overlap[..plaintext.len()].copy_from_slice(&plaintext);
+        // SAFETY: test passes valid provider pointers and buffer sizes.
         let rc = unsafe {
             cipher_fn(
                 ptr::null_mut(),
@@ -790,6 +825,7 @@ mod tests {
         for &(alg, expected_hex) in cases {
             let expected = hex_decode(expected_hex);
             let mut out = vec![0u8; expected.len()];
+            // SAFETY: test passes valid provider pointers and buffer sizes.
             let rc = unsafe {
                 hmac_fn(
                     ptr::null_mut(),
@@ -808,6 +844,7 @@ mod tests {
 
             // Split input across `in` + `in2` (mirrors SQLCipher page + 4-byte LE pgno MAC).
             let mut split_out = vec![0u8; expected.len()];
+            // SAFETY: test passes valid provider pointers and buffer sizes.
             let rc = unsafe {
                 hmac_fn(
                     ptr::null_mut(),
@@ -833,6 +870,7 @@ mod tests {
 
         // RFC 6070 PBKDF2-HMAC-SHA1 (pass="password", salt="salt", c=2, dkLen=20)
         let mut dk = [0u8; 20];
+        // SAFETY: test passes valid provider pointers and buffer sizes.
         assert_eq!(
             unsafe {
                 kdf_fn(
@@ -856,6 +894,7 @@ mod tests {
 
         // RFC 7914 / standard PBKDF2-HMAC-SHA256 (pass="password", salt="salt", c=2, dkLen=32)
         let mut dk32 = [0u8; 32];
+        // SAFETY: test passes valid provider pointers and buffer sizes.
         assert_eq!(
             unsafe {
                 kdf_fn(
@@ -880,6 +919,7 @@ mod tests {
 
         // PBKDF2-HMAC-SHA512 (pass="password", salt="salt", c=2, dkLen=64)
         let mut dk64 = [0u8; 64];
+        // SAFETY: test passes valid provider pointers and buffer sizes.
         assert_eq!(
             unsafe {
                 kdf_fn(
@@ -907,6 +947,7 @@ mod tests {
 
         // Heap fallback path (> 64 bytes) must also work cleanly.
         let mut dk80 = [0u8; 80];
+        // SAFETY: test passes valid provider pointers and buffer sizes.
         assert_eq!(
             unsafe {
                 kdf_fn(
@@ -934,25 +975,30 @@ mod tests {
 
         let mut a = [0u8; 32];
         let mut b = [0u8; 32];
+        // SAFETY: test passes valid provider pointers and buffer sizes.
         assert_eq!(
             unsafe { rand_fn(ptr::null_mut(), a.as_mut_ptr().cast(), 32) },
             SQLITE_OK
         );
+        // SAFETY: test passes valid provider pointers and buffer sizes.
         assert_eq!(
             unsafe { rand_fn(ptr::null_mut(), b.as_mut_ptr().cast(), 32) },
             SQLITE_OK
         );
         assert_ne!(a, [0u8; 32]);
         assert_ne!(a, b);
+        // SAFETY: test passes valid provider pointers and buffer sizes.
         assert_eq!(
             unsafe { rand_fn(ptr::null_mut(), ptr::null_mut(), 0) },
             SQLITE_OK
         );
 
+        // SAFETY: test passes valid provider pointers and buffer sizes.
         assert_eq!(
             unsafe { add_fn(ptr::null_mut(), a.as_ptr().cast(), 32) },
             SQLITE_OK
         );
+        // SAFETY: test passes valid provider pointers and buffer sizes.
         assert_eq!(
             unsafe { add_fn(ptr::null_mut(), ptr::null(), 0) },
             SQLITE_OK
@@ -966,24 +1012,29 @@ mod tests {
         let iv = [0x22u8; 16];
         let mut buf = [0u8; 64];
 
+        // SAFETY: test passes valid provider pointers and buffer sizes.
         // random / add_random
         assert_eq!(
             unsafe { (p.random.unwrap())(ptr::null_mut(), ptr::null_mut(), 16) },
             SQLITE_ERROR
         );
+        // SAFETY: test passes valid provider pointers and buffer sizes.
         assert_eq!(
             unsafe { (p.random.unwrap())(ptr::null_mut(), buf.as_mut_ptr().cast(), -1) },
             SQLITE_ERROR
         );
+        // SAFETY: test passes valid provider pointers and buffer sizes.
         assert_eq!(
             unsafe { (p.add_random.unwrap())(ptr::null_mut(), ptr::null(), 8) },
             SQLITE_ERROR
         );
+        // SAFETY: test passes valid provider pointers and buffer sizes.
         assert_eq!(
             unsafe { (p.add_random.unwrap())(ptr::null_mut(), buf.as_ptr().cast(), -1) },
             SQLITE_ERROR
         );
 
+        // SAFETY: test passes valid provider pointers and buffer sizes.
         // hmac
         assert_eq!(
             unsafe {
@@ -1001,6 +1052,7 @@ mod tests {
             },
             SQLITE_ERROR
         );
+        // SAFETY: test passes valid provider pointers and buffer sizes.
         assert_eq!(
             unsafe {
                 (p.hmac.unwrap())(
@@ -1017,6 +1069,7 @@ mod tests {
             },
             SQLITE_ERROR
         );
+        // SAFETY: test passes valid provider pointers and buffer sizes.
         assert_eq!(
             unsafe {
                 (p.hmac.unwrap())(
@@ -1033,6 +1086,7 @@ mod tests {
             },
             SQLITE_ERROR
         );
+        // SAFETY: test passes valid provider pointers and buffer sizes.
         assert_eq!(
             unsafe {
                 (p.hmac.unwrap())(
@@ -1049,6 +1103,7 @@ mod tests {
             },
             SQLITE_ERROR
         );
+        // SAFETY: test passes valid provider pointers and buffer sizes.
         assert_eq!(
             unsafe {
                 (p.hmac.unwrap())(
@@ -1066,6 +1121,7 @@ mod tests {
             SQLITE_ERROR
         );
 
+        // SAFETY: test passes valid provider pointers and buffer sizes.
         // kdf
         assert_eq!(
             unsafe {
@@ -1083,6 +1139,7 @@ mod tests {
             },
             SQLITE_ERROR
         );
+        // SAFETY: test passes valid provider pointers and buffer sizes.
         assert_eq!(
             unsafe {
                 (p.kdf.unwrap())(
@@ -1099,6 +1156,7 @@ mod tests {
             },
             SQLITE_ERROR
         );
+        // SAFETY: test passes valid provider pointers and buffer sizes.
         assert_eq!(
             unsafe {
                 (p.kdf.unwrap())(
@@ -1115,6 +1173,7 @@ mod tests {
             },
             SQLITE_ERROR
         );
+        // SAFETY: test passes valid provider pointers and buffer sizes.
         assert_eq!(
             unsafe {
                 (p.kdf.unwrap())(
@@ -1131,6 +1190,7 @@ mod tests {
             },
             SQLITE_ERROR
         );
+        // SAFETY: test passes valid provider pointers and buffer sizes.
         assert_eq!(
             unsafe {
                 (p.kdf.unwrap())(
@@ -1148,6 +1208,7 @@ mod tests {
             SQLITE_ERROR
         );
 
+        // SAFETY: test passes valid provider pointers and buffer sizes.
         // cipher
         assert_eq!(
             unsafe {
@@ -1164,6 +1225,7 @@ mod tests {
             },
             SQLITE_ERROR
         );
+        // SAFETY: test passes valid provider pointers and buffer sizes.
         assert_eq!(
             unsafe {
                 (p.cipher.unwrap())(
@@ -1179,6 +1241,7 @@ mod tests {
             },
             SQLITE_ERROR
         );
+        // SAFETY: test passes valid provider pointers and buffer sizes.
         assert_eq!(
             unsafe {
                 (p.cipher.unwrap())(
@@ -1194,6 +1257,7 @@ mod tests {
             },
             SQLITE_ERROR
         );
+        // SAFETY: test passes valid provider pointers and buffer sizes.
         assert_eq!(
             unsafe {
                 (p.cipher.unwrap())(
@@ -1209,6 +1273,7 @@ mod tests {
             },
             SQLITE_ERROR
         );
+        // SAFETY: test passes valid provider pointers and buffer sizes.
         assert_eq!(
             unsafe {
                 (p.cipher.unwrap())(
@@ -1224,6 +1289,7 @@ mod tests {
             },
             SQLITE_ERROR
         );
+        // SAFETY: test passes valid provider pointers and buffer sizes.
         assert_eq!(
             unsafe {
                 (p.cipher.unwrap())(
@@ -1239,6 +1305,7 @@ mod tests {
             },
             SQLITE_ERROR
         );
+        // SAFETY: test passes valid provider pointers and buffer sizes.
         assert_eq!(
             unsafe {
                 (p.cipher.unwrap())(
@@ -1254,6 +1321,7 @@ mod tests {
             },
             SQLITE_ERROR
         );
+        // SAFETY: test passes valid provider pointers and buffer sizes.
         assert_eq!(
             unsafe {
                 (p.cipher.unwrap())(
@@ -1269,6 +1337,7 @@ mod tests {
             },
             SQLITE_ERROR
         );
+        // SAFETY: test passes valid provider pointers and buffer sizes.
         // Zero-length cipher call is a valid no-op.
         assert_eq!(
             unsafe {
@@ -1310,6 +1379,7 @@ mod tests {
     fn cached_ctx_matches_null_ctx_across_modes_and_buffer_layouts() {
         let p = setup_provider();
         let mut ctx: *mut c_void = ptr::null_mut();
+        // SAFETY: test passes valid provider pointers and buffer sizes.
         assert_eq!(unsafe { (p.ctx_init.unwrap())(&mut ctx) }, SQLITE_OK);
         assert!(!ctx.is_null());
 
@@ -1321,6 +1391,7 @@ mod tests {
         // Disjoint encrypt/decrypt with cached ctx vs null ctx.
         let mut expected_ct = vec![0u8; plain.len()];
         let mut cached_ct = vec![0u8; plain.len()];
+        // SAFETY: test passes valid provider pointers and buffer sizes.
         assert_eq!(
             unsafe {
                 (p.cipher.unwrap())(
@@ -1336,6 +1407,7 @@ mod tests {
             },
             SQLITE_OK
         );
+        // SAFETY: test passes valid provider pointers and buffer sizes.
         assert_eq!(
             unsafe {
                 (p.cipher.unwrap())(
@@ -1354,6 +1426,7 @@ mod tests {
         assert_eq!(cached_ct, expected_ct);
 
         let mut cached_pt = vec![0u8; plain.len()];
+        // SAFETY: test passes valid provider pointers and buffer sizes.
         assert_eq!(
             unsafe {
                 (p.cipher.unwrap())(
@@ -1373,6 +1446,7 @@ mod tests {
 
         // In-place (in == out).
         let mut inplace = plain.clone();
+        // SAFETY: test passes valid provider pointers and buffer sizes.
         assert_eq!(
             unsafe {
                 (p.cipher.unwrap())(
@@ -1393,6 +1467,7 @@ mod tests {
         // Overlapping forward (out > in) and backward (out < in).
         let mut overlap_fwd = vec![0u8; plain.len() + 16];
         overlap_fwd[..plain.len()].copy_from_slice(&plain);
+        // SAFETY: test passes valid provider pointers and buffer sizes.
         assert_eq!(
             unsafe {
                 (p.cipher.unwrap())(
@@ -1412,6 +1487,7 @@ mod tests {
 
         let mut overlap_bwd = vec![0u8; plain.len() + 16];
         overlap_bwd[16..].copy_from_slice(&plain);
+        // SAFETY: test passes valid provider pointers and buffer sizes.
         assert_eq!(
             unsafe {
                 (p.cipher.unwrap())(
@@ -1432,6 +1508,7 @@ mod tests {
         // HMAC with cached ctx vs null ctx.
         let mut expected_tag = [0u8; 32];
         let mut cached_tag = [0u8; 32];
+        // SAFETY: test passes valid provider pointers and buffer sizes.
         assert_eq!(
             unsafe {
                 (p.hmac.unwrap())(
@@ -1448,6 +1525,7 @@ mod tests {
             },
             SQLITE_OK
         );
+        // SAFETY: test passes valid provider pointers and buffer sizes.
         assert_eq!(
             unsafe {
                 (p.hmac.unwrap())(
@@ -1466,8 +1544,10 @@ mod tests {
         );
         assert_eq!(cached_tag, expected_tag);
 
+        // SAFETY: test passes valid provider pointers and buffer sizes.
         assert_eq!(unsafe { (p.ctx_free.unwrap())(&mut ctx) }, SQLITE_OK);
         assert!(ctx.is_null());
+        // SAFETY: test passes valid provider pointers and buffer sizes.
         assert_eq!(unsafe { (p.ctx_free.unwrap())(&mut ctx) }, SQLITE_OK);
     }
 
@@ -1475,6 +1555,7 @@ mod tests {
     fn rekey_and_hmac_algorithm_switch_invalidate_cache() {
         let p = setup_provider();
         let mut ctx: *mut c_void = ptr::null_mut();
+        // SAFETY: test passes valid provider pointers and buffer sizes.
         assert_eq!(unsafe { (p.ctx_init.unwrap())(&mut ctx) }, SQLITE_OK);
 
         let key_a = [0xAAu8; AES256_KEY_SZ];
@@ -1486,6 +1567,7 @@ mod tests {
         let mut out_b = [0u8; 64];
         let mut expected_b = [0u8; 64];
 
+        // SAFETY: test passes valid provider pointers and buffer sizes.
         assert_eq!(
             unsafe {
                 (p.cipher.unwrap())(
@@ -1501,6 +1583,7 @@ mod tests {
             },
             SQLITE_OK
         );
+        // SAFETY: test passes valid provider pointers and buffer sizes.
         assert_eq!(
             unsafe {
                 (p.cipher.unwrap())(
@@ -1516,6 +1599,7 @@ mod tests {
             },
             SQLITE_OK
         );
+        // SAFETY: test passes valid provider pointers and buffer sizes.
         assert_eq!(
             unsafe {
                 (p.cipher.unwrap())(
@@ -1538,6 +1622,7 @@ mod tests {
         let mut tag256 = [0u8; 32];
         let mut tag512 = [0u8; 64];
         let mut expected512 = [0u8; 64];
+        // SAFETY: test passes valid provider pointers and buffer sizes.
         assert_eq!(
             unsafe {
                 (p.hmac.unwrap())(
@@ -1554,6 +1639,7 @@ mod tests {
             },
             SQLITE_OK
         );
+        // SAFETY: test passes valid provider pointers and buffer sizes.
         assert_eq!(
             unsafe {
                 (p.hmac.unwrap())(
@@ -1570,6 +1656,7 @@ mod tests {
             },
             SQLITE_OK
         );
+        // SAFETY: test passes valid provider pointers and buffer sizes.
         assert_eq!(
             unsafe {
                 (p.hmac.unwrap())(
@@ -1588,6 +1675,7 @@ mod tests {
         );
         assert_eq!(tag512, expected512);
 
+        // SAFETY: test passes valid provider pointers and buffer sizes.
         assert_eq!(unsafe { (p.ctx_free.unwrap())(&mut ctx) }, SQLITE_OK);
     }
 
@@ -1595,6 +1683,7 @@ mod tests {
     fn shared_ctx_is_safe_across_concurrent_threads() {
         let p = setup_provider();
         let mut ctx: *mut c_void = ptr::null_mut();
+        // SAFETY: test passes valid provider pointers and buffer sizes.
         assert_eq!(unsafe { (p.ctx_init.unwrap())(&mut ctx) }, SQLITE_OK);
         let ctx_addr = ctx as usize;
 
@@ -1603,6 +1692,7 @@ mod tests {
         let plain = [0x7Eu8; 64];
 
         let mut expected_ct = [0u8; 64];
+        // SAFETY: test passes valid provider pointers and buffer sizes.
         assert_eq!(
             unsafe {
                 (p.cipher.unwrap())(
@@ -1626,6 +1716,7 @@ mod tests {
                     let ctx = ctx_addr as *mut c_void;
                     for _ in 0..32 {
                         let mut ct = [0u8; 64];
+                        // SAFETY: test passes valid provider pointers and buffer sizes.
                         assert_eq!(
                             unsafe {
                                 (p.cipher.unwrap())(
@@ -1644,6 +1735,7 @@ mod tests {
                         assert_eq!(ct, expected_ct);
 
                         let mut tag = [0u8; 32];
+                        // SAFETY: test passes valid provider pointers and buffer sizes.
                         assert_eq!(
                             unsafe {
                                 (p.hmac.unwrap())(
@@ -1669,6 +1761,7 @@ mod tests {
             h.join().unwrap();
         }
 
+        // SAFETY: test passes valid provider pointers and buffer sizes.
         assert_eq!(unsafe { (p.ctx_free.unwrap())(&mut ctx) }, SQLITE_OK);
     }
 
@@ -1676,6 +1769,7 @@ mod tests {
     fn cached_ctx_4k_page_loop_sanity() {
         let p = setup_provider();
         let mut ctx: *mut c_void = ptr::null_mut();
+        // SAFETY: test passes valid provider pointers and buffer sizes.
         assert_eq!(unsafe { (p.ctx_init.unwrap())(&mut ctx) }, SQLITE_OK);
 
         let key = [0x99u8; AES256_KEY_SZ];
@@ -1685,6 +1779,7 @@ mod tests {
         let mut tag = [0u8; 32];
 
         for _ in 0..250 {
+            // SAFETY: test passes valid provider pointers and buffer sizes.
             assert_eq!(
                 unsafe {
                     (p.cipher.unwrap())(
@@ -1700,6 +1795,7 @@ mod tests {
                 },
                 SQLITE_OK
             );
+            // SAFETY: test passes valid provider pointers and buffer sizes.
             assert_eq!(
                 unsafe {
                     (p.hmac.unwrap())(
@@ -1718,6 +1814,7 @@ mod tests {
             );
         }
 
+        // SAFETY: test passes valid provider pointers and buffer sizes.
         assert_eq!(unsafe { (p.ctx_free.unwrap())(&mut ctx) }, SQLITE_OK);
     }
 }

@@ -77,6 +77,7 @@ struct Acc {
 
 /// Per-pair statistics built from samples.
 #[derive(Clone, Debug, Default)]
+#[must_use]
 pub struct Estimator {
     pairs: BTreeMap<String, BTreeMap<String, PairStats>>,
 }
@@ -101,7 +102,6 @@ fn norm_class_cow(class: &str) -> Option<std::borrow::Cow<'_, str>> {
 
 impl Estimator {
     /// Fold borrowed samples into per-pair statistics. Malformed samples (no class, no model, unusable cost) are skipped.
-    #[must_use]
     pub fn from_samples<'a>(samples: impl IntoIterator<Item = &'a Sample>) -> Self {
         Self::fold_samples(samples.into_iter().map(|s| {
             (
@@ -116,7 +116,6 @@ impl Estimator {
     }
 
     /// Fold owned samples into per-pair statistics without requiring a slice of borrowed samples.
-    #[must_use]
     pub fn from_samples_owned(samples: impl IntoIterator<Item = Sample>) -> Self {
         let mut acc: BTreeMap<String, BTreeMap<String, Acc>> = BTreeMap::new();
         for s in samples {
@@ -241,6 +240,7 @@ pub enum Basis {
 
 /// A pick and the layer behind it.
 #[derive(Clone, Debug, PartialEq, Eq)]
+#[must_use]
 pub struct Decision {
     pub pick: Pick,
     pub basis: Basis,
@@ -251,7 +251,6 @@ fn challenger_ok(s: &PairStats) -> bool {
 }
 
 /// [`pick`], then the switch-over rule from the module docs. Never lowers a floor; falls back to Layer 1 per pair.
-#[must_use]
 pub fn pick_with_estimator(
     req: &PickRequest,
     task_class: Option<&str>,
