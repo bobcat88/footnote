@@ -150,8 +150,10 @@ pub fn vulkan_loader_present() -> bool {
 #[cfg(windows)]
 fn ram_bytes() -> Option<u64> {
     use windows_sys::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
+    // SAFETY: `MEMORYSTATUSEX` is a plain Win32 C struct of integer fields where all-zero is a valid initial state.
     let mut m: MEMORYSTATUSEX = unsafe { std::mem::zeroed() };
     m.dwLength = std::mem::size_of::<MEMORYSTATUSEX>() as u32;
+    // SAFETY: `m` is a valid `MEMORYSTATUSEX` with `dwLength` set to its exact byte size.
     (unsafe { GlobalMemoryStatusEx(&mut m) } != 0).then_some(m.ullTotalPhys)
 }
 
@@ -197,21 +199,44 @@ fn ram_bytes() -> Option<u64> {
 #[cfg(windows)]
 fn reg_sz(key: &[u16], value_name: &str) -> Option<String> {
     use windows_sys::Win32::System::Registry::{HKEY_LOCAL_MACHINE, RRF_RT_REG_SZ, RegGetValueW};
-    let wide = |s: &str| s.encode_utf16().chain(Some(0)).collect::<Vec<u16>>();
-    let mut buf = [0u16; 256];
-    let mut size = std::mem::size_of_val(&buf) as u32;
-    let ok = unsafe {
+    let name: Vec<u16> = value_name.encode_utf16().chain(Some(0)).collect();
+    let mut size = 0u32;
+    // SAFETY: `key` and `name` are NUL-terminated UTF-16 strings; passing a null buffer queries the required byte size.
+    let query_ok = unsafe {
         RegGetValueW(
             HKEY_LOCAL_MACHINE,
             key.as_ptr(),
-            wide(value_name).as_ptr(),
+            name.as_ptr(),
             RRF_RT_REG_SZ,
             std::ptr::null_mut(),
-            buf.as_mut_ptr().cast(),
+            std::ptr::null_mut(),
             &mut size,
         )
     } == 0;
-    ok.then(|| String::from_utf16_lossy(&buf[..(size as usize / 2).saturating_sub(1)]))
+    if !query_ok || size < 2 {
+        return None;
+    }
+    let mut buf = vec![0u16; (size as usize).div_ceil(2)];
+    let mut bytes = (buf.len() * 2) as u32;
+    // SAFETY: `key` and `name` are NUL-terminated UTF-16 strings, and `buf` is a writable buffer of `bytes` bytes.
+    let read_ok = unsafe {
+        RegGetValueW(
+            HKEY_LOCAL_MACHINE,
+            key.as_ptr(),
+            name.as_ptr(),
+            RRF_RT_REG_SZ,
+            std::ptr::null_mut(),
+            buf.as_mut_ptr().cast(),
+            &mut bytes,
+        )
+    } == 0;
+    if !read_ok {
+        return None;
+    }
+    let wchars = (bytes as usize / 2).min(buf.len());
+    let slice = &buf[..wchars];
+    let end = slice.iter().rposition(|&c| c != 0).map_or(0, |i| i + 1);
+    Some(String::from_utf16_lossy(&slice[..end]))
 }
 
 #[cfg(windows)]
@@ -243,6 +268,7 @@ fn gpus() -> Vec<Value> {
         ] {
             let mut bytes = [0u8; 8];
             let mut size = 8u32;
+            // SAFETY: `key` and `wide(value)` are NUL-terminated UTF-16 strings, and `bytes` is an 8-byte writable buffer.
             let ok = unsafe {
                 RegGetValueW(
                     HKEY_LOCAL_MACHINE,

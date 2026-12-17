@@ -8,13 +8,15 @@ use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fs::File;
 use std::hash::{Hash, Hasher};
-use std::io::{BufRead, BufReader};
+use std::io::{BufRead, BufReader, Read};
 use std::path::{Path, PathBuf};
 
 use crate::usage::{FileState, Parse, lean_ledger, sessions, sources};
 
 const MAX_DIAGNOSE_LINE: usize = 4 * 1024 * 1024;
 const HOT_REREAD_TOP_N: usize = 10;
+const ZSTD_SESSION_WINDOW_LOG: u32 = 27;
+const MAX_ZSTD_SESSION_BYTES: u64 = 1 << ZSTD_SESSION_WINDOW_LOG;
 
 /// Aggregate counters collected across all scanned sessions.
 #[derive(Default)]
@@ -44,7 +46,7 @@ struct SessionTracker {
     prev_cache_read: u64,
     prev_model: Option<String>,
     prev_tools_hash: Option<u64>,
-    prev_system_len: Option<usize>,
+    prev_system_hash: Option<u64>,
     file_reads: HashMap<String, u64>,
 }
 
@@ -201,25 +203,44 @@ fn analyze_session_file(path: &Path, parse: Parse, first: &str, agg: &mut Diagno
     let Ok(f) = File::open(path) else {
         return;
     };
-    let mut reader = BufReader::new(f);
+    if path.extension().is_some_and(|x| x == "zstd") {
+        let Ok(mut decoder) = zstd::stream::read::Decoder::new(BufReader::new(f)) else {
+            return;
+        };
+        if decoder.window_log_max(ZSTD_SESSION_WINDOW_LOG).is_err() {
+            return;
+        }
+        let mut reader = BufReader::new((&mut decoder).take(MAX_ZSTD_SESSION_BYTES));
+        analyze_session_reader(&mut reader, parse, first, agg);
+    } else {
+        let mut reader = BufReader::new(f);
+        analyze_session_reader(&mut reader, parse, first, agg);
+    }
+}
+
+fn analyze_session_reader(
+    reader: &mut impl BufRead,
+    parse: Parse,
+    first: &str,
+    agg: &mut DiagnoseAgg,
+) {
     let mut st = FileState::default();
     let mut tracker = SessionTracker::default();
     let mut line_buf = Vec::with_capacity(4096);
     let mut session_counted = false;
 
-    loop {
-        line_buf.clear();
-        let Ok(n) = reader.read_until(b'\n', &mut line_buf) else {
-            break;
-        };
-        if n == 0 {
-            break;
-        }
-        if line_buf.len() > MAX_DIAGNOSE_LINE {
-            continue;
-        }
+    while read_capped_line(reader, &mut line_buf, MAX_DIAGNOSE_LINE).unwrap_or(false) {
         let trimmed = trim_line_end(&line_buf);
         if trimmed.is_empty() {
+            continue;
+        }
+
+        let parsed = parse(trimmed, &mut st);
+        if let Some((ref date, _, _)) = parsed {
+            if !date.is_empty() && date.as_str() < first {
+                continue;
+            }
+        } else if line_date_before(trimmed, first) {
             continue;
         }
 
@@ -227,12 +248,9 @@ fn analyze_session_file(path: &Path, parse: Parse, first: &str, agg: &mut Diagno
             inspect_line_signals(&v, &mut tracker, agg);
         }
 
-        let Some((date, model, tokens)) = parse(trimmed, &mut st) else {
+        let Some((_, model, tokens)) = parsed else {
             continue;
         };
-        if !date.is_empty() && date.as_str() < first {
-            continue;
-        }
         if !session_counted {
             agg.sessions_scanned += 1;
             session_counted = true;
@@ -260,8 +278,12 @@ fn analyze_session_file(path: &Path, parse: Parse, first: &str, agg: &mut Diagno
         }
         tracker.prev_model = Some(model);
 
-        let is_cold_write =
-            cache_write > 0 && (tokens.cache_read == 0 || tokens.cache_read * 10 < cache_write);
+        let is_cold_write = cache_write > 0
+            && (tokens.cache_read == 0
+                || tokens
+                    .cache_read
+                    .checked_mul(10)
+                    .is_some_and(|scaled| scaled < cache_write));
         if is_cold_write {
             tracker.consecutive_cold_writes += 1;
             if tracker.consecutive_cold_writes >= 2 {
@@ -272,8 +294,15 @@ fn analyze_session_file(path: &Path, parse: Parse, first: &str, agg: &mut Diagno
         }
 
         let is_mid_invalidation = tracker.prev_cache_read > 1000
-            && tokens.cache_read * 2 < tracker.prev_cache_read
-            && (cache_write > 0 || tokens.input * 2 > tracker.prev_cache_read);
+            && tokens
+                .cache_read
+                .checked_mul(2)
+                .is_some_and(|scaled| scaled < tracker.prev_cache_read)
+            && (cache_write > 0
+                || tokens
+                    .input
+                    .checked_mul(2)
+                    .is_none_or(|scaled| scaled > tracker.prev_cache_read));
         if is_mid_invalidation {
             agg.mid_session_invalidations += 1;
             agg.compaction_rebuild_tokens += cache_write + tokens.input;
@@ -289,6 +318,56 @@ fn analyze_session_file(path: &Path, parse: Parse, first: &str, agg: &mut Diagno
             *agg.reread_files.entry(file_path).or_insert(0) += extra;
         }
     }
+}
+
+/// Read one `\n`-terminated line up to `max_len` bytes, discarding oversized lines while streaming
+/// so `buf` never grows past `max_len`.
+fn read_capped_line(
+    reader: &mut impl BufRead,
+    buf: &mut Vec<u8>,
+    max_len: usize,
+) -> std::io::Result<bool> {
+    buf.clear();
+    let mut oversized = false;
+    loop {
+        let available = reader.fill_buf()?;
+        if available.is_empty() {
+            return Ok(!buf.is_empty());
+        }
+        if let Some(pos) = available.iter().position(|&b| b == b'\n') {
+            if !oversized && buf.len() + pos <= max_len {
+                buf.extend_from_slice(&available[..pos]);
+            } else {
+                oversized = true;
+                buf.clear();
+            }
+            reader.consume(pos + 1);
+            if !oversized {
+                return Ok(true);
+            }
+            oversized = false;
+            continue;
+        }
+        let len = available.len();
+        if !oversized && buf.len() + len <= max_len {
+            buf.extend_from_slice(available);
+        } else {
+            oversized = true;
+            buf.clear();
+        }
+        reader.consume(len);
+    }
+}
+
+fn line_date_before(line: &[u8], first: &str) -> bool {
+    const NEEDLE: &[u8] = b"\"timestamp\":\"";
+    let Some(pos) = line.windows(NEEDLE.len()).position(|w| w == NEEDLE) else {
+        return false;
+    };
+    let rest = &line[pos + NEEDLE.len()..];
+    rest.get(..10)
+        .and_then(|d| std::str::from_utf8(d).ok())
+        .is_some_and(|d| d.len() == 10 && d.as_bytes()[4] == b'-' && d < first)
 }
 
 fn trim_line_end(bytes: &[u8]) -> &[u8] {
@@ -322,16 +401,52 @@ fn inspect_line_signals(v: &Value, tracker: &mut SessionTracker, agg: &mut Diagn
     }
 
     if let Some(sys) = v.get("system") {
-        let len = sys.to_string().len();
-        if let Some(prev) = tracker.prev_system_len
-            && prev != len
+        let mut hasher = std::collections::hash_map::DefaultHasher::new();
+        hash_json_value(sys, &mut hasher);
+        let hash = hasher.finish();
+        if let Some(prev) = tracker.prev_system_hash
+            && prev != hash
         {
             agg.prompt_drift_events += 1;
         }
-        tracker.prev_system_len = Some(len);
+        tracker.prev_system_hash = Some(hash);
     }
 
     collect_read_paths(v, &mut tracker.file_reads);
+}
+
+fn hash_json_value(v: &Value, hasher: &mut std::collections::hash_map::DefaultHasher) {
+    std::mem::discriminant(v).hash(hasher);
+    match v {
+        Value::Null => {}
+        Value::Bool(b) => b.hash(hasher),
+        Value::Number(n) => {
+            if let Some(u) = n.as_u64() {
+                0u8.hash(hasher);
+                u.hash(hasher);
+            } else if let Some(i) = n.as_i64() {
+                1u8.hash(hasher);
+                i.hash(hasher);
+            } else if let Some(f) = n.as_f64() {
+                2u8.hash(hasher);
+                f.to_bits().hash(hasher);
+            }
+        }
+        Value::String(s) => s.hash(hasher),
+        Value::Array(arr) => {
+            arr.len().hash(hasher);
+            for item in arr {
+                hash_json_value(item, hasher);
+            }
+        }
+        Value::Object(map) => {
+            map.len().hash(hasher);
+            for (k, val) in map {
+                k.hash(hasher);
+                hash_json_value(val, hasher);
+            }
+        }
+    }
 }
 
 fn hash_tool_names(tools: &[Value]) -> u64 {
@@ -610,5 +725,92 @@ mod tests {
                 > 0
         );
         assert!(!out["recommendations"].as_array().unwrap().is_empty());
+    }
+
+    #[test]
+    fn diagnose_supports_zstd_date_filter_and_same_length_system_drift() {
+        let temp = tempfile::tempdir().unwrap();
+        let state = temp.path().join("state");
+        let root = temp.path().join("project");
+        let home = temp.path().join("home");
+        let claude_proj = home.join(".claude/projects/demo");
+        fs::create_dir_all(&state).unwrap();
+        fs::create_dir_all(&root).unwrap();
+        fs::create_dir_all(&claude_proj).unwrap();
+
+        let today = time::OffsetDateTime::now_utc().date().to_string();
+        let ts = format!("{today}T10:00:00Z");
+        let old_ts = "2020-01-01T10:00:00Z";
+        let lines = vec![
+            // Out-of-window line with tool/system signals must be ignored by date filter.
+            json!({
+                "type": "assistant",
+                "timestamp": old_ts,
+                "requestId": "old",
+                "tools": [{"name": "Read"}],
+                "system": "old-system-prompt",
+                "message": {
+                    "id": "m0",
+                    "model": "claude-sonnet-4-6",
+                    "usage": {"input_tokens": 50, "cache_creation_input_tokens": 0, "cache_read_input_tokens": 100}
+                }
+            }),
+            json!({
+                "type": "assistant",
+                "timestamp": ts,
+                "requestId": "r1",
+                "tools": [{"name": "Read"}],
+                "system": "Now: 10:00:00",
+                "message": {
+                    "id": "m1",
+                    "model": "claude-sonnet-4-6",
+                    "usage": {"input_tokens": 10, "cache_creation_input_tokens": 0, "cache_read_input_tokens": 1000}
+                }
+            }),
+            // Same-length timestamp change in system prompt must count as prompt drift.
+            json!({
+                "type": "assistant",
+                "timestamp": ts,
+                "requestId": "r2",
+                "tools": [{"name": "Read"}],
+                "system": "Now: 10:00:01",
+                "message": {
+                    "id": "m2",
+                    "model": "claude-sonnet-4-6",
+                    "usage": {"input_tokens": 10, "cache_creation_input_tokens": 0, "cache_read_input_tokens": 1000}
+                }
+            }),
+        ];
+        let body: String = lines.into_iter().map(|l| format!("{l}\n")).collect();
+        let compressed = zstd::encode_all(body.as_bytes(), 0).unwrap();
+        fs::write(claude_proj.join("session.jsonl.zstd"), compressed).unwrap();
+
+        let source_list = vec![(
+            "claude-code",
+            home.join(".claude/projects"),
+            crate::usage::claude_line as Parse,
+        )];
+        let out = diagnose_with_paths(&state, &source_list, &root, Some(&home), 7).unwrap();
+        assert_eq!(out["sessions_scanned"], 1);
+        assert_eq!(out["turns_analyzed"], 2);
+        assert_eq!(out["prefix_instability"]["prompt_drift_events"], 1);
+        assert_eq!(out["prefix_instability"]["tool_schema_churn_events"], 0);
+    }
+
+    #[test]
+    fn read_capped_line_skips_oversized_lines_without_buffering() {
+        let mut data = Vec::new();
+        data.extend_from_slice(b"first\n");
+        data.extend(std::iter::repeat_n(b'x', 128));
+        data.push(b'\n');
+        data.extend_from_slice(b"last\n");
+
+        let mut reader = BufReader::new(data.as_slice());
+        let mut buf = Vec::new();
+        assert!(read_capped_line(&mut reader, &mut buf, 16).unwrap());
+        assert_eq!(buf, b"first");
+        assert!(read_capped_line(&mut reader, &mut buf, 16).unwrap());
+        assert_eq!(buf, b"last");
+        assert!(!read_capped_line(&mut reader, &mut buf, 16).unwrap());
     }
 }

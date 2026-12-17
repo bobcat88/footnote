@@ -157,6 +157,9 @@ fn main() {
 /// process with its code.
 #[cfg(not(all(windows, target_env = "msvc")))]
 fn main() {
+    if app::try_fast_path() {
+        return;
+    }
     tune_daemon_allocator_if_needed();
     let worker = match std::thread::Builder::new()
         .stack_size(8 << 20)

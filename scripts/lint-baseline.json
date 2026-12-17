@@ -11,7 +11,6 @@
     "crates/library/src/office.rs": 5,
     "crates/search/src/lexical/fs.rs": 1,
     "crates/search/src/lexical/mod.rs": 2,
-    "src/app.rs": 1,
     "src/docs/store.rs": 2,
     "src/install.rs": 1,
     "src/readiness/render.rs": 14,
@@ -62,7 +61,6 @@
     "crates/search/src/semantic/quant.rs": 12,
     "crates/sqlcipher-rust/src/lib.rs": 97,
     "src/docs_auto.rs": 2,
-    "src/gpu.rs": 4,
-    "src/hardware.rs": 4
+    "src/gpu.rs": 4
   }
 }

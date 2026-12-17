@@ -599,7 +599,10 @@ pub(crate) fn memory_db(state: &Path) -> Result<std::path::PathBuf> {
 #[cfg(feature = "memory")]
 fn memory(state: &Path) -> Result<Value> {
     let settings = footnote_core::config::product_settings(state, "memory")?;
-    let db = memory_db(state)?;
+    let db = settings["db"]
+        .as_str()
+        .map(std::path::PathBuf::from)
+        .unwrap_or_else(|| state.join("memory.db"));
     let mut out = json!({
         "built": true,
         "enabled": settings["enabled"].as_bool().unwrap_or(true),
@@ -639,16 +642,32 @@ fn memory(state: &Path) -> Result<Value> {
 /// Prompts that received memories this week, from the hook's activity log.
 #[cfg(feature = "memory")]
 fn recalls_last_week(state: &Path) -> Value {
-    let Ok(text) = std::fs::read_to_string(state.join("memory-hook/activity.jsonl")) else {
+    use std::io::BufRead;
+    #[derive(serde::Deserialize)]
+    struct ActivityRecallRow<'a> {
+        #[serde(borrow)]
+        event: Option<std::borrow::Cow<'a, str>>,
+        t: Option<u64>,
+    }
+
+    let Ok(file) = std::fs::File::open(state.join("memory-hook/activity.jsonl")) else {
         return json!(0);
     };
+    let mut reader = std::io::BufReader::new(file);
+    let mut line = String::new();
     let now_ms = footnote_core::now_ms();
     let since = now_ms.saturating_sub(7 * 24 * 3600 * 1000);
-    let n = text
-        .lines()
-        .filter_map(|l| serde_json::from_str::<Value>(l).ok())
-        .filter(|v| v["event"] == "recall" && v["t"].as_u64().is_some_and(|t| t >= since))
-        .count();
+    let mut n = 0usize;
+    while reader.read_line(&mut line).unwrap_or(0) > 0 {
+        if line.contains("\"recall\"")
+            && let Ok(row) = serde_json::from_str::<ActivityRecallRow<'_>>(&line)
+            && row.event.as_deref() == Some("recall")
+            && row.t.is_some_and(|t| t >= since)
+        {
+            n += 1;
+        }
+        line.clear();
+    }
     json!(n)
 }
 
