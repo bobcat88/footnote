@@ -4,7 +4,7 @@
 use super::{
     Base, Call, Def, Extracted, FieldMap, Lang, Loaded, MAX_REEXPORT_HOPS, PY_STDLIB, PyAll,
     PyImport, ReExport, SmallIdx, Step, TsConfigMap, TypeEnv, dir_of, first, head, head_dyn,
-    is_ident, narrow, relative, resolve_js_alias, resolve_type, strip_js_ext,
+    is_ident, narrow, relative, resolve_js_alias, resolve_type, strip_js_ext, unwrap_ty,
 };
 use rustc_hash::{FxHashMap, FxHashSet};
 use smallvec::SmallVec;
@@ -758,6 +758,14 @@ impl<'a> PyResolver<'a> {
     /// passes what the module's `__all__` lists, or its public names when it has none), at most `MAX_REEXPORT_HOPS` hops
     /// away. The caller links only a single definition, so two re-exports of different ones, a cycle or a dead end abstain.
     pub(super) fn defs_named(&self, start: &[usize], name: &str) -> SmallIdx {
+        self.defs_named_inner(start, name, false)
+    }
+
+    pub(super) fn defs_named_with_values(&self, start: &[usize], name: &str) -> SmallIdx {
+        self.defs_named_inner(start, name, true)
+    }
+
+    fn defs_named_inner(&self, start: &[usize], name: &str, include_values: bool) -> SmallIdx {
         let t = self.t;
         let mut found: SmallIdx = SmallIdx::new();
         let mut seen: FxHashSet<(usize, String)> = FxHashSet::default();
@@ -780,8 +788,8 @@ impl<'a> PyResolver<'a> {
                     .filter(|&d| {
                         t.defs[d].file == f
                             && t.defs[d].owner.is_none()
-                            && t.defs[d].span[1] == 0
-                            && matches!(t.defs[d].kind, "function" | "type")
+                            && (matches!(t.defs[d].kind, "function" | "type")
+                                || (include_values && t.defs[d].kind == "value"))
                     }),
             );
             if found.len() > before || hops >= MAX_REEXPORT_HOPS {
@@ -819,6 +827,24 @@ impl<'a> PyResolver<'a> {
     /// The module files a name in `file` stands for: `import a [as p]`, or `from a import b` where `b` is a submodule and not
     /// something `a` defines. One binding only: a name bound twice has no single identity.
     pub(super) fn qualifier_modules(&self, file: usize, q: &str) -> SmallIdx {
+        if let Some((head, tail)) = q.split_once('.') {
+            let mut bound: SmallVec<[(&str, Option<&str>); 4]> = self.t.py_imports[file]
+                .iter()
+                .filter(|r| r.bound == head && !r.star)
+                .map(|r| (r.module.as_str(), r.name.as_deref()))
+                .collect();
+            bound.sort_unstable();
+            bound.dedup();
+            let [(module, name)] = bound[..] else {
+                return SmallIdx::new();
+            };
+            let base = match name {
+                None => module.to_string(),
+                Some(n) if module.ends_with('.') => format!("{module}{n}"),
+                Some(n) => format!("{module}.{n}"),
+            };
+            return self.module_files(file, &format!("{base}.{tail}"));
+        }
         let mut bound: SmallVec<[(&str, Option<&str>); 4]> = self.t.py_imports[file]
             .iter()
             .filter(|r| r.bound == q && !r.star)
@@ -861,8 +887,8 @@ impl<'a> PyResolver<'a> {
                 _ => None,
             }
         };
-        if let Some((q, n)) = ty.split_once('.') {
-            return (plain(q) && plain(n))
+        if let Some((q, n)) = ty.rsplit_once('.') {
+            return (q.split('.').all(plain) && plain(n))
                 .then(|| one(self.defs_named(&self.qualifier_modules(file, q), n)))
                 .flatten();
         }
@@ -872,16 +898,24 @@ impl<'a> PyResolver<'a> {
             .filter(|r| r.bound == name)
             .collect();
         let Some(first) = binds.first() else {
-            return match t
+            let in_file: Vec<usize> = t
                 .by_name
                 .get(name.as_str())?
                 .iter()
                 .copied()
-                .filter(|&d| t.defs[d].file == file && t.defs[d].class && t.defs[d].span[1] == 0)
-                .collect::<Vec<_>>()[..]
-            {
+                .filter(|&d| t.defs[d].file == file && t.defs[d].class)
+                .collect();
+            let top: Vec<usize> = in_file
+                .iter()
+                .copied()
+                .filter(|&d| t.defs[d].span[1] == 0)
+                .collect();
+            return match top[..] {
                 [d] => Some(d),
-                _ => None,
+                _ => match in_file[..] {
+                    [d] => Some(d),
+                    _ => None,
+                },
             };
         };
         let original = first.name.as_ref()?;
@@ -1197,7 +1231,15 @@ impl<'a> Resolver<'a> {
         if self.t.files[file].1 == Lang::Python {
             return self
                 .py_class_of(ty, file)
-                .map(|d| self.t.defs[d].name.clone());
+                .map(|d| self.t.defs[d].name.clone())
+                .or_else(|| {
+                    self.t
+                        .by_name
+                        .get(ty)?
+                        .iter()
+                        .any(|&d| self.t.defs[d].file == file && self.t.defs[d].class)
+                        .then(|| ty.to_string())
+                });
         }
         if matches!(self.t.files[file].1, Lang::Ts | Lang::Tsx | Lang::Js) {
             return self.js.cls(ty, file).map(|d| self.t.defs[d].name.clone());
@@ -1248,7 +1290,7 @@ impl<'a> Resolver<'a> {
     }
 
     /// The method `name` of a Python class definition, or else of the nearest bases that define it: one of them, or none.
-    fn py_method(&self, cls: usize, name: &str, args: Option<usize>) -> Option<usize> {
+    pub(super) fn py_method(&self, cls: usize, name: &str, args: Option<usize>) -> Option<usize> {
         let t = self.t;
         super::bfs_bounded(
             cls,
@@ -1305,9 +1347,58 @@ impl<'a> Resolver<'a> {
                 .method(self.rust.rtype(ty, file, true)?, name, args);
         }
         if t.files[file].1 == Lang::Python {
-            return self.py_method(self.py_class_of(ty, file)?, name, args);
+            if let Some(cls) = self.py_class_of(ty, file) {
+                return self.py_method(cls, name, args);
+            }
+            if let Some(cands) = t.by_name.get(ty) {
+                let hits: SmallIdx = cands
+                    .iter()
+                    .copied()
+                    .filter(|&d| t.defs[d].file == file && t.defs[d].class)
+                    .filter_map(|cls| self.py_method(cls, name, args))
+                    .collect();
+                return t.pick(&hits);
+            }
+            return None;
         }
         if matches!(t.files[file].1, Lang::Ts | Lang::Tsx | Lang::Js) {
+            if ty.contains('|') {
+                let hits: Vec<usize> = ty
+                    .split('|')
+                    .map(str::trim)
+                    .filter(|p| {
+                        !p.is_empty()
+                            && !matches!(
+                                *p,
+                                "null" | "undefined" | "void" | "never" | "any" | "unknown"
+                            )
+                    })
+                    .filter_map(|p| {
+                        self.js
+                            .cls(p, file)
+                            .and_then(|c| self.js_method(c, name, args))
+                    })
+                    .collect();
+                if let Some(one) = t.pick(&hits) {
+                    return Some(one);
+                }
+                // If an abstract class and its interface both define `name`, prefer the concrete/abstract class.
+                let classes: Vec<usize> = hits
+                    .iter()
+                    .copied()
+                    .filter(|&m| {
+                        t.defs[m]
+                            .owner
+                            .as_deref()
+                            .and_then(|o| self.js.cls(o, t.defs[m].file))
+                            .is_some_and(|c| !t.defs[c].signature.starts_with("interface "))
+                    })
+                    .collect();
+                if let Some(one) = t.pick(&classes) {
+                    return Some(one);
+                }
+                return None;
+            }
             return self.js_method(self.js.cls(ty, file)?, name, args);
         }
         let seed = self.owner(ty, file)?;
@@ -1444,6 +1535,66 @@ impl<'a> Resolver<'a> {
             class_home: &class_home,
             method: &method,
         };
-        resolve_type(&env, b, steps, file, 0)
+        if let Some(hit) = resolve_type(&env, b, steps, file, 0) {
+            return Some(hit);
+        }
+        if t.files[file].1 == Lang::Python
+            && let Base::Type(name) = b
+        {
+            if let [Step::Field(f), rest @ ..] = steps {
+                let mods = self.py.qualifier_modules(file, name);
+                if !mods.is_empty() {
+                    let targets = self.py.defs_named_with_values(&mods, f);
+                    if let [d] = targets[..]
+                        && t.defs[d].kind == "value"
+                        && let Some(ret) = t.defs[d].ret.as_deref()
+                    {
+                        return resolve_type(
+                            &env,
+                            &Base::Type(ret.to_string()),
+                            rest,
+                            t.defs[d].file,
+                            0,
+                        );
+                    }
+                }
+            }
+            if let Some(module) = t.imports[file].get(name.as_str())
+                && t.local(module, file)
+            {
+                let targets = self
+                    .py
+                    .defs_named_with_values(&self.py.module_files(file, module), name);
+                if let [d] = targets[..]
+                    && t.defs[d].kind == "value"
+                    && let Some(ret) = t.defs[d].ret.as_deref()
+                {
+                    return resolve_type(
+                        &env,
+                        &Base::Type(ret.to_string()),
+                        steps,
+                        t.defs[d].file,
+                        0,
+                    );
+                }
+            }
+        }
+        if t.files[file].1 == Lang::Python
+            && let Base::Call(call_name) = b
+            && let Some((q, "get")) = call_name.rsplit_once('.')
+            && let Some(module) = t.imports[file].get(q)
+            && t.local(module, file)
+        {
+            let targets = self
+                .py
+                .defs_named_with_values(&self.py.module_files(file, module), q);
+            if let [d] = targets[..]
+                && t.defs[d].kind == "value"
+                && let Some(ret) = t.defs[d].ret.as_deref().and_then(unwrap_ty)
+            {
+                return resolve_type(&env, &Base::Type(ret), steps, t.defs[d].file, 0);
+            }
+        }
+        None
     }
 }
