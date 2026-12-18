@@ -111,6 +111,28 @@ pub(super) fn page_key(u: &Url) -> String {
     s.strip_suffix("/index").unwrap_or(s).to_string()
 }
 
+/// Markdown links `](target)` in `text`, resolved against `base` (`http`/`https` only).
+pub fn markdown_links(base: &Url, text: &str) -> Vec<Url> {
+    let mut out = Vec::new();
+    let mut rest = text;
+    while let Some(open) = rest.find("](") {
+        let after = &rest[open + 2..];
+        let Some(close) = after.find(')') else {
+            break;
+        };
+        let raw = after[..close].split_whitespace().next().unwrap_or("");
+        if !raw.is_empty()
+            && !raw.starts_with('#')
+            && let Ok(u) = base.join(raw)
+            && matches!(u.scheme(), "http" | "https")
+        {
+            out.push(u);
+        }
+        rest = &after[close + 1..];
+    }
+    out
+}
+
 /// Links of an HTML page or of an llms.txt (Markdown links), resolved against `base`.
 #[expect(clippy::expect_used, reason = "static regex literal is infallible")]
 pub(super) fn links(text: &str, base: &Url) -> Vec<Url> {

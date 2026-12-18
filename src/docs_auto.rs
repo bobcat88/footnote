@@ -1285,16 +1285,26 @@ mod tests {
 
     static NPM_ENV_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
-    struct ClearEnvOnDrop(&'static str);
+    struct ClearEnvOnDrop {
+        key: &'static str,
+        _guard: std::sync::MutexGuard<'static, ()>,
+    }
     impl Drop for ClearEnvOnDrop {
         fn drop(&mut self) {
-            unsafe { std::env::remove_var(self.0) };
+            // SAFETY: `_guard` holds `NPM_ENV_LOCK`, serializing env mutation across tests in this module.
+            unsafe { std::env::remove_var(self.key) };
         }
+    }
+
+    fn set_env_locked(key: &'static str, val: &str) -> ClearEnvOnDrop {
+        let guard = NPM_ENV_LOCK.lock().unwrap();
+        // SAFETY: `guard` holds `NPM_ENV_LOCK`, serializing env mutation across tests in this module.
+        unsafe { std::env::set_var(key, val) };
+        ClearEnvOnDrop { key, _guard: guard }
     }
 
     #[test]
     fn preview_lists_resolved_docs_host_for_uncached_library() {
-        let _guard = NPM_ENV_LOCK.lock().unwrap();
         let t = tempfile::tempdir().unwrap();
         let state = t.path().join("state");
         let proj = t.path().join("proj");
@@ -1306,8 +1316,7 @@ mod tests {
         }"#;
         let (port, _logged) = mock_registry(vec![("/demo-pkg", packument)], None);
         let reg_url = format!("http://127.0.0.1:{port}");
-        unsafe { std::env::set_var("FOOTNOTE_NPM_URL", &reg_url) };
-        let _env = ClearEnvOnDrop("FOOTNOTE_NPM_URL");
+        let _env = set_env_locked("FOOTNOTE_NPM_URL", &reg_url);
 
         let out = run(
             &state,
@@ -1330,7 +1339,6 @@ mod tests {
 
     #[test]
     fn sync_approved_skips_unapproved_host_and_crawls_after_approval() {
-        let _guard = NPM_ENV_LOCK.lock().unwrap();
         let t = tempfile::tempdir().unwrap();
         let state = t.path().join("state");
         let proj = t.path().join("proj");
@@ -1352,9 +1360,7 @@ mod tests {
         );
         let (reg_port, _reg_logged) = mock_registry(vec![("/demo-pkg", packument)], None);
         let reg_url = format!("http://127.0.0.1:{reg_port}");
-        // SAFETY: serialized by NPM_ENV_LOCK across all tests in this module.
-        unsafe { std::env::set_var("FOOTNOTE_NPM_URL", &reg_url) };
-        let _env = ClearEnvOnDrop("FOOTNOTE_NPM_URL");
+        let _env = set_env_locked("FOOTNOTE_NPM_URL", &reg_url);
 
         // Pre-approve only the registry host (with port), NOT localhost (docs host).
         let root = crate::app::canonical(&proj).unwrap();
@@ -1410,7 +1416,6 @@ mod tests {
 
     #[test]
     fn preview_stays_offline_when_crawler_disabled_or_declined() {
-        let _guard = NPM_ENV_LOCK.lock().unwrap();
         let t = tempfile::tempdir().unwrap();
         let state = t.path().join("state");
         let proj = t.path().join("proj");
@@ -1422,9 +1427,7 @@ mod tests {
         }"#;
         let (reg_port, reg_logged) = mock_registry(vec![("/demo-pkg", packument)], None);
         let reg_url = format!("http://127.0.0.1:{reg_port}");
-        // SAFETY: serialized by NPM_ENV_LOCK across all tests in this module.
-        unsafe { std::env::set_var("FOOTNOTE_NPM_URL", &reg_url) };
-        let _env = ClearEnvOnDrop("FOOTNOTE_NPM_URL");
+        let _env = set_env_locked("FOOTNOTE_NPM_URL", &reg_url);
 
         footnote_core::config::set(&state, "library.crawler_enabled", "false").unwrap();
         let disabled_out = run(
@@ -1469,7 +1472,6 @@ mod tests {
 
     #[test]
     fn sync_approved_skips_unapproved_registry_host_without_network() {
-        let _guard = NPM_ENV_LOCK.lock().unwrap();
         let t = tempfile::tempdir().unwrap();
         let state = t.path().join("state");
         let proj = t.path().join("proj");
@@ -1481,9 +1483,7 @@ mod tests {
         }"#;
         let (reg_port, reg_logged) = mock_registry(vec![("/demo-pkg", packument)], None);
         let reg_url = format!("http://127.0.0.1:{reg_port}");
-        // SAFETY: serialized by NPM_ENV_LOCK across all tests in this module.
-        unsafe { std::env::set_var("FOOTNOTE_NPM_URL", &reg_url) };
-        let _env = ClearEnvOnDrop("FOOTNOTE_NPM_URL");
+        let _env = set_env_locked("FOOTNOTE_NPM_URL", &reg_url);
 
         let root = crate::app::canonical(&proj).unwrap();
         let key = key_for(&root);
@@ -1523,7 +1523,6 @@ mod tests {
 
     #[test]
     fn run_yes_resolves_uncached_library_once() {
-        let _guard = NPM_ENV_LOCK.lock().unwrap();
         let t = tempfile::tempdir().unwrap();
         let state = t.path().join("state");
         let proj = t.path().join("proj");
@@ -1544,9 +1543,7 @@ mod tests {
         );
         let (reg_port, reg_logged) = mock_registry(vec![("/demo-pkg", packument)], None);
         let reg_url = format!("http://127.0.0.1:{reg_port}");
-        // SAFETY: serialized by NPM_ENV_LOCK across all tests in this module.
-        unsafe { std::env::set_var("FOOTNOTE_NPM_URL", &reg_url) };
-        let _env = ClearEnvOnDrop("FOOTNOTE_NPM_URL");
+        let _env = set_env_locked("FOOTNOTE_NPM_URL", &reg_url);
 
         let out = run(
             &state,
@@ -1571,7 +1568,6 @@ mod tests {
 
     #[test]
     fn sync_approved_does_not_overwrite_concurrent_no_consent() {
-        let _guard = NPM_ENV_LOCK.lock().unwrap();
         let t = tempfile::tempdir().unwrap();
         let state = t.path().join("state");
         let proj = t.path().join("proj");
@@ -1611,9 +1607,7 @@ mod tests {
         );
         let (reg_port, _) = mock_registry(vec![("/demo-pkg", packument)], None);
         let reg_url = format!("http://127.0.0.1:{reg_port}");
-        // SAFETY: serialized by NPM_ENV_LOCK across all tests in this module.
-        unsafe { std::env::set_var("FOOTNOTE_NPM_URL", &reg_url) };
-        let _env = ClearEnvOnDrop("FOOTNOTE_NPM_URL");
+        let _env = set_env_locked("FOOTNOTE_NPM_URL", &reg_url);
 
         let root = crate::app::canonical(&proj).unwrap();
         let key = key_for(&root);
