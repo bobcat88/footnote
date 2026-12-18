@@ -925,16 +925,72 @@ pub fn outline_batch_entries_in(
     let cap_usize = limit.max(1);
     let guard = LazyCell::new(|| GuardCtx::new(root));
     let cap = i64::try_from(cap_usize).unwrap_or(i64::MAX);
-    let mut stmt_file = c.prepare_cached("SELECT id FROM files WHERE path = ?1")?;
-    let mut stmt_count = c.prepare_cached(
-        "SELECT count(*) FROM symbols \
-         WHERE file_id = ?1 AND kind != 'module' AND kind != 'other' AND trim(name) != ''",
-    )?;
-    let mut stmt_syms = c.prepare_cached(
-        "SELECT name, kind, line, end_line FROM symbols \
-         WHERE file_id = ?1 AND kind != 'module' AND kind != 'other' AND trim(name) != '' \
-         ORDER BY line LIMIT ?2",
-    )?;
+    let normed: Vec<String> = paths
+        .iter()
+        .map(|raw| normalize_rel_path(raw).map_err(|r| anyhow::anyhow!("{}", r.message())))
+        .collect::<Result<_>>()?;
+
+    let mut file_ids: std::collections::HashMap<String, i64> =
+        std::collections::HashMap::with_capacity(normed.len());
+    {
+        let mut stmt_files = c.prepare_cached(
+            "SELECT path, id FROM files WHERE path IN (SELECT value FROM json_each(?1))",
+        )?;
+        for chunk in normed.chunks(500) {
+            let json = serde_json::to_string(chunk)?;
+            let mut rows = stmt_files.query([json])?;
+            while let Some(r) = rows.next()? {
+                file_ids.insert(r.get(0)?, r.get(1)?);
+            }
+        }
+    }
+
+    let mut unique_ids: Vec<i64> = file_ids.values().copied().collect();
+    unique_ids.sort_unstable();
+    unique_ids.dedup();
+
+    let mut counts: std::collections::HashMap<i64, usize> =
+        std::collections::HashMap::with_capacity(unique_ids.len());
+    let mut syms_by_file: std::collections::HashMap<i64, Vec<String>> =
+        std::collections::HashMap::with_capacity(unique_ids.len());
+    if !unique_ids.is_empty() {
+        let mut stmt_counts = c.prepare_cached(
+            "SELECT file_id, count(*) FROM symbols \
+             WHERE file_id IN (SELECT value FROM json_each(?1)) \
+               AND kind != 'module' AND kind != 'other' AND trim(name) != '' \
+             GROUP BY file_id",
+        )?;
+        let mut stmt_syms = c.prepare_cached(
+            "SELECT file_id, name, kind, line, end_line FROM ( \
+               SELECT file_id, name, kind, line, end_line, \
+                      row_number() OVER (PARTITION BY file_id ORDER BY line) AS rn \
+               FROM symbols \
+               WHERE file_id IN (SELECT value FROM json_each(?1)) \
+                 AND kind != 'module' AND kind != 'other' AND trim(name) != '' \
+             ) WHERE rn <= ?2 ORDER BY file_id, line",
+        )?;
+        for chunk in unique_ids.chunks(500) {
+            let json = serde_json::to_string(chunk)?;
+            let mut rows = stmt_counts.query([&json])?;
+            while let Some(r) = rows.next()? {
+                let fid: i64 = r.get(0)?;
+                let cnt: i64 = r.get(1)?;
+                counts.insert(fid, usize::try_from(cnt).unwrap_or(0));
+            }
+            let mut rows = stmt_syms.query(params![&json, cap])?;
+            while let Some(r) = rows.next()? {
+                let fid: i64 = r.get(0)?;
+                let name: String = r.get(1)?;
+                let kind: String = r.get(2)?;
+                let start: i64 = r.get(3)?;
+                let end: i64 = r.get(4)?;
+                syms_by_file
+                    .entry(fid)
+                    .or_default()
+                    .push(format!("{start}-{end} {kind} {}", name.trim()));
+            }
+        }
+    }
 
     let mut entries = Vec::with_capacity(paths.len());
     let mut baseline_bytes = 0usize;
@@ -943,25 +999,14 @@ pub fn outline_batch_entries_in(
     let mut files_touched = 0usize;
     let mut any_fallback = false;
 
-    for raw_target in paths {
-        let norm =
-            normalize_rel_path(raw_target).map_err(|r| anyhow::anyhow!("{}", r.message()))?;
-        let file_id: Option<i64> = stmt_file.query_row([&norm], |r| r.get(0)).optional()?;
-        if let Some(file_id) = file_id {
-            let total_raw: i64 = stmt_count.query_row([file_id], |r| r.get(0))?;
-            let total_symbols = usize::try_from(total_raw).unwrap_or(0);
-            let mut lines = Vec::new();
-            let mut rows = stmt_syms.query(params![file_id, cap])?;
-            while let Some(r) = rows.next()? {
-                let name: String = r.get(0)?;
-                let kind: String = r.get(1)?;
-                let start: i64 = r.get(2)?;
-                let end: i64 = r.get(3)?;
-                let line = format!("{start}-{end} {kind} {}", name.trim());
+    for (raw_target, norm) in paths.iter().zip(normed.iter()) {
+        if let Some(&file_id) = file_ids.get(norm) {
+            let total_symbols = counts.get(&file_id).copied().unwrap_or(0);
+            let lines = syms_by_file.get(&file_id).cloned().unwrap_or_default();
+            for line in &lines {
                 returned_bytes += line.len() + 1;
-                lines.push(line);
             }
-            let file_bytes = std::fs::symlink_metadata(root.join(&norm))
+            let file_bytes = std::fs::symlink_metadata(root.join(norm))
                 .ok()
                 .filter(std::fs::Metadata::is_file)
                 .map_or(0usize, |m| usize::try_from(m.len()).unwrap_or(usize::MAX));
@@ -975,8 +1020,8 @@ pub fn outline_batch_entries_in(
                 lines,
                 total_symbols,
             });
-        } else if is_markdown_path(&norm)
-            && let Ok(file) = guard.read(&norm)
+        } else if is_markdown_path(norm)
+            && let Ok(file) = guard.read(norm)
         {
             let (lines, total_symbols) = compact_markdown_outline(&file.text, cap_usize);
             for line in &lines {

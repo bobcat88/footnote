@@ -273,20 +273,25 @@ pub(crate) fn merge_macro_calls(docs: &mut [scip::Document], parsed: &[scip::Doc
         let Some(&i) = at.get(&norm(&p.path)) else {
             continue;
         };
-        for o in p
+        let mut macro_occs = p
             .occurrences
             .iter()
             .filter(|o| o.roles & scip::MACRO_ARG != 0)
-        {
+            .peekable();
+        if macro_occs.peek().is_none() {
+            continue;
+        }
+        let doc = &mut docs[i];
+        let mut existing: HashSet<(i32, String)> = doc
+            .occurrences
+            .iter()
+            .map(|x| (x.range[0], x.symbol.clone()))
+            .collect();
+        for o in macro_occs {
             let Some(target) = treesitter_target(&o.symbol).and_then(|k| defs.get(&k)) else {
                 continue;
             };
-            let doc = &mut docs[i];
-            if doc
-                .occurrences
-                .iter()
-                .any(|x| x.range[0] == o.range[0] && &x.symbol == target)
-            {
+            if !existing.insert((o.range[0], target.clone())) {
                 continue; // the compiler has this one already
             }
             doc.occurrences.push(scip::Occurrence {
@@ -383,7 +388,15 @@ pub(crate) fn member_name<'a>(m: &'a str, file: &HashSet<&str>) -> &'a str {
         if n as usize > file.len() {
             continue; // the scan below needs `n` distinct members, more than `file` holds
         }
-        if (0..n).all(|j| file.contains(format!("{name}{j}:").as_str())) {
+        let mut buf = String::with_capacity(name.len() + k + 1);
+        buf.push_str(name);
+        let base_len = buf.len();
+        let all_present = (0..n).all(|j| {
+            use std::fmt::Write;
+            buf.truncate(base_len);
+            write!(buf, "{j}:").is_ok() && file.contains(buf.as_str())
+        });
+        if all_present {
             return name;
         }
     }
