@@ -547,6 +547,87 @@ impl GlobalCache {
         read_blob(&self.c, "SELECT body FROM macros WHERE sha = ?1", &[sha])
     }
 
+    #[allow(dead_code)] // batched L2 lookup helper for callers that know multiple keys up front
+    fn facts_batch<'a>(
+        &self,
+        keys: &[(&'a str, &'a str, &'a str)],
+    ) -> HashMap<(&'a str, &'a str, &'a str), Vec<u8>> {
+        let mut out = HashMap::new();
+        if keys.is_empty() {
+            return out;
+        }
+        let mut lookup: HashMap<String, Vec<(&'a str, &'a str, &'a str)>> = HashMap::new();
+        for &(lang, sha, fp) in keys {
+            lookup
+                .entry(sha.to_string())
+                .or_default()
+                .push((lang, sha, fp));
+        }
+        let shas: Vec<&str> = lookup.keys().map(String::as_str).collect();
+        for chunk in shas.chunks(500) {
+            let Ok(json) = serde_json::to_string(chunk) else {
+                continue;
+            };
+            let Ok(mut stmt) = self.c.prepare(
+                "SELECT lang, sha, fp, body FROM facts WHERE sha IN (SELECT value FROM json_each(?1))",
+            ) else {
+                continue;
+            };
+            let Ok(rows) = stmt.query_map([json], |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, String>(2)?,
+                    r.get::<_, Vec<u8>>(3)?,
+                ))
+            }) else {
+                continue;
+            };
+            for row in rows.flatten() {
+                let (lang, sha, fp, body) = row;
+                if let Some(cands) = lookup.get(&sha) {
+                    for &k in cands {
+                        if k.0 == lang && k.2 == fp {
+                            out.insert(k, body.clone());
+                        }
+                    }
+                }
+            }
+        }
+        out
+    }
+
+    #[allow(dead_code)] // batched L2 lookup helper for callers that know multiple keys up front
+    fn macros_batch<'a>(&self, shas: &[&'a str]) -> HashMap<&'a str, Vec<u8>> {
+        let mut out = HashMap::new();
+        if shas.is_empty() {
+            return out;
+        }
+        let lookup: HashSet<&'a str> = shas.iter().copied().collect();
+        for chunk in shas.chunks(500) {
+            let Ok(json) = serde_json::to_string(chunk) else {
+                continue;
+            };
+            let Ok(mut stmt) = self.c.prepare(
+                "SELECT sha, body FROM macros WHERE sha IN (SELECT value FROM json_each(?1))",
+            ) else {
+                continue;
+            };
+            let Ok(rows) = stmt.query_map([json], |r| {
+                Ok((r.get::<_, String>(0)?, r.get::<_, Vec<u8>>(1)?))
+            }) else {
+                continue;
+            };
+            for row in rows.flatten() {
+                let (sha, body) = row;
+                if let Some(&k) = lookup.get(sha.as_str()) {
+                    out.insert(k, body);
+                }
+            }
+        }
+        out
+    }
+
     fn prune_table(
         tx: &rusqlite::Transaction<'_>,
         table: &str,
@@ -2467,20 +2548,80 @@ fn refresh_stamps(root: &Path, db: &Path) -> Result<bool> {
         "INSERT OR REPLACE INTO meta VALUES('stamped_at', ?1)",
         [footnote_core::now_ns().to_string()],
     )?;
-    for (p, size, mtime, sha) in stamps {
-        let Ok(m) = std::fs::metadata(root.join(&p)) else {
-            return Ok(false);
-        };
-        let now = (i64::try_from(m.len()).unwrap_or(i64::MAX), ts::mtime_ns(&m));
-        if now != (size, mtime) {
-            if hash_file(root, &p).as_deref() != Some(sha.as_str()) {
-                return Ok(false);
+    type StampUpdate<'a> = (&'a str, i64, i64);
+    let stamp_updates: Option<Vec<StampUpdate<'_>>> = if stamps.len() >= 16 {
+        let workers = std::thread::available_parallelism()
+            .map(|n| n.get())
+            .unwrap_or(1)
+            .min(8);
+        let chunk_size = stamps.len().div_ceil(workers);
+        let parts: Vec<Option<Vec<StampUpdate<'_>>>> = std::thread::scope(|s| {
+            let handles: Vec<_> = stamps
+                .chunks(chunk_size)
+                .map(|chunk| {
+                    s.spawn(move || {
+                        let mut updates = Vec::new();
+                        for (p, size, mtime, sha) in chunk {
+                            let Ok(m) = std::fs::metadata(root.join(p)) else {
+                                return None;
+                            };
+                            let now =
+                                (i64::try_from(m.len()).unwrap_or(i64::MAX), ts::mtime_ns(&m));
+                            if now != (*size, *mtime) {
+                                if hash_file(root, p).as_deref() != Some(sha.as_str()) {
+                                    return None;
+                                }
+                                updates.push((p.as_str(), now.0, now.1));
+                            }
+                        }
+                        Some(updates)
+                    })
+                })
+                .collect();
+            handles
+                .into_iter()
+                .map(|h| h.join().ok().flatten())
+                .collect()
+        });
+        let mut all = Vec::new();
+        let mut ok = true;
+        for part in parts {
+            match part {
+                Some(u) => all.extend(u),
+                None => {
+                    ok = false;
+                    break;
+                }
             }
-            tx.execute(
-                "UPDATE stamps SET size = ?2, mtime = ?3 WHERE path = ?1",
-                params![p, now.0, now.1],
-            )?;
         }
+        ok.then_some(all)
+    } else {
+        let mut updates = Vec::new();
+        let mut ok = true;
+        for (p, size, mtime, sha) in &stamps {
+            let Ok(m) = std::fs::metadata(root.join(p)) else {
+                ok = false;
+                break;
+            };
+            let now = (i64::try_from(m.len()).unwrap_or(i64::MAX), ts::mtime_ns(&m));
+            if now != (*size, *mtime) {
+                if hash_file(root, p).as_deref() != Some(sha.as_str()) {
+                    ok = false;
+                    break;
+                }
+                updates.push((p.as_str(), now.0, now.1));
+            }
+        }
+        ok.then_some(updates)
+    };
+    let Some(stamp_updates) = stamp_updates else {
+        return Ok(false);
+    };
+    for (p, size, mtime) in stamp_updates {
+        tx.execute(
+            "UPDATE stamps SET size = ?2, mtime = ?3 WHERE path = ?1",
+            params![p, size, mtime],
+        )?;
     }
     let stamped: HashSet<&str> = files.iter().map(String::as_str).collect();
     let known_dirs: HashSet<&str> = dirs.iter().map(|(d, _)| d.as_str()).collect();

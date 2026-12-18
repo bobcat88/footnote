@@ -153,6 +153,13 @@ pub(crate) fn tokens(text: &str) -> (Vec<Tok>, i32) {
     tokens_inner(text, None)
 }
 
+/// Single-pass extraction of both COBOL tokens and `EXEC CICS`/`EXEC SQL` blocks.
+pub(crate) fn tokens_and_exec_blocks(text: &str) -> (Vec<Tok>, i32, Vec<ExecBlock>) {
+    let mut blocks = Vec::new();
+    let (toks, lines) = tokens_inner(text, Some(&mut blocks));
+    (toks, lines, blocks)
+}
+
 fn tokens_inner(text: &str, mut blocks: Option<&mut Vec<ExecBlock>>) -> (Vec<Tok>, i32) {
     let lines: Vec<Vec<char>> = text.lines().map(expand).collect();
     let mut free = starts_free(&lines);

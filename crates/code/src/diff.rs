@@ -453,6 +453,14 @@ pub fn impact_from_diff(
     let mut stale: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
 
     let guard = root.map(read::GuardCtx::new);
+    let racy_from = guard
+        .as_ref()
+        .and_then(|_| crate::sync::stamps_racy_from(&c));
+    let mut stamp_stmt = if racy_from.is_some() {
+        Some(c.prepare("SELECT size, mtime, sha256 FROM stamps WHERE path = ?1")?)
+    } else {
+        None
+    };
     for df in diff_files {
         let path = df.path.replace('\\', "/");
         let hunks_json: Vec<[i64; 2]> = df
@@ -465,10 +473,35 @@ pub fn impact_from_diff(
             .optional()?;
         let mut file_matched: Vec<IndexedSym> = Vec::new();
         if let Some((file_id, indexed_sha)) = file_row {
-            let disk = guard
-                .as_ref()
-                .filter(|_| indexed_sha.len() == 64)
-                .map(|g| g.read(&path));
+            let stamp_fresh = if let (Some(r), Some(racy), Some(stmt)) =
+                (root, racy_from, stamp_stmt.as_mut())
+                && indexed_sha.len() == 64
+                && let Ok(Some((size, mtime, sha))) = stmt
+                    .query_row([&path], |r| {
+                        Ok((
+                            r.get::<_, i64>(0)?,
+                            r.get::<_, i64>(1)?,
+                            r.get::<_, String>(2)?,
+                        ))
+                    })
+                    .optional()
+                && sha == indexed_sha
+                && let Ok(m) = std::fs::metadata(r.join(&path))
+            {
+                let cur_size = i64::try_from(m.len()).unwrap_or(i64::MAX);
+                let cur_mtime = crate::ts::mtime_ns(&m);
+                cur_size == size && cur_mtime == mtime && cur_mtime < racy
+            } else {
+                false
+            };
+            let disk = if stamp_fresh {
+                None
+            } else {
+                guard
+                    .as_ref()
+                    .filter(|_| indexed_sha.len() == 64)
+                    .map(|g| g.read(&path))
+            };
             let changed = matches!(&disk, Some(Ok(now)) if now.sha256 != indexed_sha);
             // A deleted file is its diff status's to report. One the guarded read refuses (a link, over the size cap, not
             // text, outside the root) cannot be vouched for: stale, though nothing says its lines moved.
