@@ -41,6 +41,31 @@ const BUSY_RETRY: Duration = Duration::from_millis(150);
 const BACKOFF: Duration = Duration::from_secs(30);
 /// Replies are JSON of at most a few hundred KB; this only stops a runaway peer.
 const MAX_REPLY: u64 = 16 << 20;
+/// The endpoint and token files hold one short line each.
+const MAX_STATE_FILE: u64 = 4096;
+
+/// Read a small state file: never through a symlink or junction, never a non-file, at most `max` bytes.
+fn read_small(path: &Path, max: u64) -> Option<String> {
+    crate::ensure_no_symlinks(path).ok()?;
+    let file = std::fs::File::open(path).ok()?;
+    let meta = file.metadata().ok()?;
+    if !meta.is_file() || meta.len() > max {
+        return None;
+    }
+    let mut text = String::new();
+    file.take(max + 1).read_to_string(&mut text).ok()?;
+    (text.len() as u64 <= max).then_some(text)
+}
+
+/// The endpoint name becomes a pipe or socket file name: `footnote-` plus letters, digits and `-`/`_` only (no path
+/// separator, no `..`), so it cannot point anywhere else.
+fn valid_endpoint(s: &str) -> bool {
+    s.len() <= 128
+        && s.starts_with("footnote-")
+        && !s.contains("..")
+        && s.bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+}
 
 /// Milliseconds since the first call, so a backoff deadline fits in an atomic.
 static EPOCH: std::sync::OnceLock<Instant> = std::sync::OnceLock::new();
@@ -90,10 +115,10 @@ fn read_in(state: &Path, args: &[String]) -> Option<Reply> {
         return None;
     }
     // No file, no daemon (or an old one): the common case when it is not running, and it costs one failed open.
-    let endpoint = std::fs::read_to_string(state.join("daemon.endpoint")).ok()?;
-    let token = std::fs::read_to_string(state.join("daemon.token")).ok()?;
+    let endpoint = read_small(&state.join("daemon.endpoint"), MAX_STATE_FILE)?;
+    let token = read_small(&state.join("daemon.token"), MAX_STATE_FILE)?;
     let (endpoint, token) = (endpoint.trim().to_string(), token.trim().to_string());
-    if !endpoint.starts_with("footnote-") || token.len() < 32 {
+    if !valid_endpoint(&endpoint) || token.len() < 32 {
         return None;
     }
     let (state, args) = (state.to_path_buf(), args.to_vec());
@@ -247,12 +272,17 @@ type Pipe = std::os::unix::net::UnixStream;
 #[cfg(windows)]
 fn connect(_state: &Path, endpoint: &str) -> std::io::Result<(BufReader<Pipe>, Pipe)> {
     const ERROR_PIPE_BUSY: i32 = 231;
+    use std::os::windows::fs::OpenOptionsExt;
+    // The daemon may only identify this process, never impersonate it (a squatting pipe server learns nothing to act with).
+    const SECURITY_SQOS_PRESENT: u32 = 0x0010_0000;
+    const SECURITY_IDENTIFICATION: u32 = 0x0001_0000;
     let path = format!(r"\\.\pipe\{endpoint}");
     let deadline = Instant::now() + BUSY_RETRY;
     let pipe = loop {
         match std::fs::OpenOptions::new()
             .read(true)
             .write(true)
+            .security_qos_flags(SECURITY_SQOS_PRESENT | SECURITY_IDENTIFICATION)
             .open(&path)
         {
             Err(e) if e.raw_os_error() == Some(ERROR_PIPE_BUSY) && Instant::now() < deadline => {
@@ -385,6 +415,37 @@ mod tests {
         assert!(skip.swap(0, Ordering::Relaxed) >= backoff, "unusable");
         assert_eq!(settle(Err(mpsc::RecvTimeoutError::Timeout), &skip), None);
         assert!(skip.load(Ordering::Relaxed) >= backoff, "too slow");
+    }
+
+    #[test]
+    fn endpoint_names_are_plain_footnote_names() {
+        assert!(valid_endpoint("footnote-0123456789abcdef"));
+        for bad in [
+            "",
+            "other-1",
+            "footnote-a/b",
+            "footnote-a\\b",
+            "footnote-..",
+            "footnote-a..b",
+            "footnote-a b",
+            "footnote-a:b",
+        ] {
+            assert!(!valid_endpoint(bad), "{bad:?}");
+        }
+    }
+
+    #[test]
+    fn state_files_are_bounded_and_plain() {
+        let dir = std::env::temp_dir().join(format!("fn-launcher-small-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let f = dir.join("x");
+        std::fs::write(&f, "ok\n").unwrap();
+        assert_eq!(read_small(&f, 16).as_deref(), Some("ok\n"));
+        std::fs::write(&f, "x".repeat(17)).unwrap();
+        assert_eq!(read_small(&f, 16), None, "too big");
+        assert_eq!(read_small(&dir, 16), None, "a folder is not a file");
+        assert_eq!(read_small(&dir.join("missing"), 16), None);
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]

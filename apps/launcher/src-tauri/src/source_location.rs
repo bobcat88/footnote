@@ -10,7 +10,10 @@
 
 use serde_json::{Value, json};
 use std::path::{Component, Path, PathBuf};
-use std::process::Command;
+use std::process::{Command, Stdio};
+
+#[cfg(windows)]
+const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
 /// Parsed editor command ready to spawn with separate argv tokens.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -84,8 +87,12 @@ pub fn resolve_source_path(root: &Path, rel_path: &str) -> Result<Option<PathBuf
     if rel_path.is_empty() {
         return Err("source path is empty".to_string());
     }
-    if rel_path.bytes().any(|b| b == 0 || b < 0x20) {
+    if rel_path.chars().any(char::is_control) {
         return Err("source path contains control characters".to_string());
+    }
+    // On Windows `name:stream` addresses an NTFS alternate data stream, not a file name.
+    if cfg!(windows) && rel_path.contains(':') {
+        return Err("refusing ':' in a Windows source path".to_string());
     }
     let trimmed = rel_path.trim_start();
     if trimmed.starts_with('-') {
@@ -249,6 +256,42 @@ pub fn parse_editor_tokens(raw: &str) -> Result<Vec<String>, String> {
     Ok(tokens)
 }
 
+/// The path as an editor wants it: the verbatim `\\?\` prefix `canonicalize` adds on Windows is dropped (`\\?\UNC\h\s`
+/// becomes `\\h\s`), since many editors cannot open it.
+pub fn editor_path(file: &Path) -> String {
+    let s = file.to_string_lossy();
+    if let Some(rest) = s.strip_prefix(r"\\?\UNC\") {
+        format!(r"\\{rest}")
+    } else if let Some(rest) = s.strip_prefix(r"\\?\") {
+        rest.to_string()
+    } else {
+        s.into_owned()
+    }
+}
+
+/// Replace `{file}` and `{line}` in one left-to-right pass, so a placeholder that appears inside the substituted file
+/// name is never expanded again.
+fn expand_template(token: &str, file: &str, line: &str) -> String {
+    let mut out = String::with_capacity(token.len() + file.len());
+    let mut rest = token;
+    while let Some(i) = rest.find('{') {
+        out.push_str(&rest[..i]);
+        let tail = &rest[i..];
+        if let Some(t) = tail.strip_prefix("{file}") {
+            out.push_str(file);
+            rest = t;
+        } else if let Some(t) = tail.strip_prefix("{line}") {
+            out.push_str(line);
+            rest = t;
+        } else {
+            out.push('{');
+            rest = &tail[1..];
+        }
+    }
+    out.push_str(rest);
+    out
+}
+
 /// Build an `EditorCommand` with separate argv tokens for opening `file` at `line`.
 pub fn build_editor_command(
     editor_raw: &str,
@@ -257,7 +300,7 @@ pub fn build_editor_command(
 ) -> Result<EditorCommand, String> {
     let mut tokens = parse_editor_tokens(editor_raw)?;
     let program = tokens.remove(0);
-    let file_str = file.to_string_lossy().into_owned();
+    let file_str = editor_path(file);
     let line_num = line.filter(|&l| l > 0);
     let line_str = line_num.unwrap_or(1).to_string();
 
@@ -268,7 +311,7 @@ pub fn build_editor_command(
     if has_placeholders {
         let args = tokens
             .into_iter()
-            .map(|t| t.replace("{file}", &file_str).replace("{line}", &line_str))
+            .map(|t| expand_template(&t, &file_str, &line_str))
             .collect();
         return Ok(EditorCommand { program, args });
     }
@@ -398,8 +441,22 @@ pub fn open_source_location(
     let editor = configured_editor();
     open_source_location_with(root, rel_path, line, editor.as_deref(), |cmd| {
         let mut proc_cmd = Command::new(&cmd.program);
-        proc_cmd.args(&cmd.args);
-        proc_cmd.spawn().map(|_| ())
+        proc_cmd
+            .args(&cmd.args)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null());
+        #[cfg(windows)]
+        {
+            use std::os::windows::process::CommandExt;
+            proc_cmd.creation_flags(CREATE_NO_WINDOW);
+        }
+        let mut child = proc_cmd.spawn()?;
+        // Reap the editor when it exits so it never lingers as a zombie; nothing waits on it here.
+        std::thread::spawn(move || {
+            let _ = child.wait();
+        });
+        Ok(())
     })
 }
 
@@ -486,7 +543,7 @@ mod tests {
             vec![
                 "--reuse-window".to_string(),
                 "--goto".to_string(),
-                format!("{}:12", canon_a.display())
+                format!("{}:12", editor_path(&canon_a))
             ]
         );
         assert_eq!(
@@ -494,7 +551,7 @@ mod tests {
             vec![
                 "--reuse-window".to_string(),
                 "--goto".to_string(),
-                format!("{}:44", canon_b.display())
+                format!("{}:44", editor_path(&canon_b))
             ]
         );
         Ok(())
@@ -525,7 +582,7 @@ mod tests {
         assert_eq!(cmd.program, "C:/Program Files/Editor/zed.exe");
         assert_eq!(
             cmd.args,
-            vec!["--wait".to_string(), format!("{}:7", canon.display())]
+            vec!["--wait".to_string(), format!("{}:7", editor_path(&canon))]
         );
         Ok(())
     }
@@ -574,6 +631,35 @@ mod tests {
         assert!(!outcome.opened);
         assert!(outcome.fallback_copy);
         assert_eq!(outcome.reference, "src/lib.rs:5");
+        Ok(())
+    }
+
+    #[test]
+    fn editor_path_drops_the_verbatim_prefix() {
+        assert_eq!(editor_path(Path::new(r"\\?\C:\p\a.rs")), r"C:\p\a.rs");
+        assert_eq!(editor_path(Path::new(r"\\?\UNC\h\s\a.rs")), r"\\h\s\a.rs");
+        assert_eq!(editor_path(Path::new("/p/a.rs")), "/p/a.rs");
+    }
+
+    #[test]
+    fn placeholders_expand_in_one_pass() -> Result<(), String> {
+        // A file name that itself spells `{line}` must stay literal.
+        let cmd = build_editor_command("ed {file} {line}", Path::new("/p/{line}.rs"), Some(3))?;
+        assert_eq!(cmd.args, vec!["/p/{line}.rs".to_string(), "3".to_string()]);
+        assert_eq!(expand_template("a{x}{file", "F", "1"), "a{x}{file");
+        Ok(())
+    }
+
+    #[test]
+    fn refuses_del_c1_controls_and_windows_streams() -> Result<(), String> {
+        let tmp = TempDir::new("ctl")?;
+        tmp.write_file("src/lib.rs", "x\n")?;
+        for bad in ["src/li\u{7f}b.rs", "src/li\u{85}b.rs", "src/li\u{9f}b.rs"] {
+            assert!(resolve_source_path(&tmp.path, bad).is_err(), "{bad:?}");
+        }
+        if cfg!(windows) {
+            assert!(resolve_source_path(&tmp.path, "src/lib.rs:stream").is_err());
+        }
         Ok(())
     }
 

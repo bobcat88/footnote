@@ -15,6 +15,7 @@ const root = dirname(fileURLToPath(import.meta.url)), src = join(root, "src"), o
 const PREVIEW = !!process.env.PREVIEW;
 // No custom domain yet (#335): the workers.dev alpha is the canonical address until one exists.
 const SITE_URL = (process.env.SITE_URL || "https://footnote-alpha.johanproust.workers.dev").replace(/\/$/, "");
+if (!/^https?:\/\/[A-Za-z0-9.-]+(:\d+)?(\/[A-Za-z0-9._~\/-]*)?$/.test(SITE_URL)) throw new Error("SITE_URL must be a plain http(s) address: " + SITE_URL);
 rmSync(out, { recursive: true, force: true });
 cpSync(src, out, { recursive: true });
 mkdirSync(join(out, "assets"));
@@ -46,6 +47,8 @@ function jsonld(p) {
   return { "@context": "https://schema.org", "@graph": [{ ...app, isPartOf: { "@type": "SoftwareApplication", name: "Footnote One", url: "%SITE_URL%/" } },
     { "@type": "BreadcrumbList", itemListElement: [{ "@type": "ListItem", position: 1, name: "Footnote One", item: "%SITE_URL%/" }, { "@type": "ListItem", position: 2, name: p.name, item: url }] }] };
 }
+// JSON inside a <script> block: `<` (and `>`, `&`, U+2028/9) are escaped so no string can close the block or open a comment.
+const jsonLdText = o => JSON.stringify(o).replace(/[<>&\u2028\u2029]/g, c => "\\u" + c.charCodeAt(0).toString(16).padStart(4, "0"));
 const page = (p, main) => `<!doctype html>
 <html lang="en">
 <head>
@@ -81,7 +84,7 @@ const page = (p, main) => `<!doctype html>
 <link rel="preload" href="/fonts/hanken-grotesk.woff2" as="font" type="font/woff2" crossorigin>
 <link rel="stylesheet" href="/styles.css">
 <script type="module" src="/app.js"></script>
-<script type="application/ld+json">${JSON.stringify(jsonld(p))}</script>
+<script type="application/ld+json">${jsonLdText(jsonld(p))}</script>
 </head>
 <body>
 ${part("defs")}
@@ -160,6 +163,9 @@ for (const f of htmls) {
   assert(!/\son[a-z]+\s*=/i.test(h.replace(/<script[\s\S]*?<\/script>/g, "")), f + ": inline event handler");
   for (const m of h.matchAll(/(?:href|src)="([^"#][^"]*|#[^"]+)"/g)) { const u = m[1]; if (u.startsWith("#")) assert(ids(join(out, f)).has(u.slice(1)), f + ": missing anchor " + u); else if (/^(?:\/|https?:|mailto:)/.test(u)) { if (u.startsWith("/") && /\.(?:md|txt)$/.test(u) && existsSync(join(out, u))) continue; if (u.startsWith("/") && !u.startsWith("//") && /\.\w+$/.test(u) && !/\.html$/.test(u)) assert(existsSync(join(out, u)), f + ": missing " + u); else checkLink(f, u); } }
   assert((h.match(/<h1[\s>]/g) || []).length === 1, f + ": needs exactly one h1");
+  const ld = [...h.matchAll(/<script type="application\/ld\+json">([\s\S]*?)<\/script>/g)];
+  assert(ld.length <= 1 && (h.match(/application\/ld\+json/g) || []).length === ld.length, f + ": malformed or repeated JSON-LD block");
+  for (const m of ld) { assert(!/[<>]/.test(m[1]), f + ": unescaped '<' or '>' in JSON-LD"); JSON.parse(m[1]); }
 }
 for (const f of readdirSync(out).filter(f => f.endsWith(".md") || f === "llms.txt" || f === "llms-full.txt")) for (const m of readFileSync(join(out, f), "utf8").matchAll(/\]\(([^)\s]+)\)/g)) {
   const u = m[1]; if (u.startsWith(SITE_URL)) { const [p, hash] = u.slice(SITE_URL.length).split("#"); assert(existsSync(join(out, p)), f + ": broken link " + u); if (hash && p.endsWith(".md")) assert(ids(join(out, p.replace(/\.md$/, ".html"))).has(hash), f + ": missing anchor " + u); } else if (/^https?:/.test(u)) { assert(u === GH || u.startsWith(GH + "/"), f + ": third-party URL " + u); external.add(u); }

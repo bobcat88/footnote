@@ -171,6 +171,25 @@ fn daemon_result(reply: daemon::Reply) -> Result<Value, String> {
     }
 }
 
+/// Windows that may call a privileged command. Capabilities scope the plugin APIs per window; custom commands are
+/// open to every window, so each handler checks the caller's label itself.
+const MAIN_ONLY: &[&str] = &["main"];
+const MAIN_OR_PALETTE: &[&str] = &["main", "palette"];
+const PALETTE_ONLY: &[&str] = &["palette"];
+const ALL_WINDOWS: &[&str] = &["main", "mini", "palette"];
+
+fn window_allowed(label: &str, allowed: &[&str]) -> bool {
+    allowed.contains(&label)
+}
+
+fn require_window(window: &tauri::WebviewWindow, allowed: &[&str]) -> Result<(), String> {
+    if window_allowed(window.label(), allowed) {
+        Ok(())
+    } else {
+        Err(format!("not allowed from the {} window", window.label()))
+    }
+}
+
 /// Run one allowed engine command and return its JSON. Errors are the engine's own message, or `ENGINE_MISSING`.
 #[tauri::command(async)]
 fn footnote(args: Vec<String>) -> Result<Value, String> {
@@ -393,7 +412,8 @@ const CODEX_START: &str = r#"start "Codex" codex"#;
 /// Open Codex in its own terminal window (#573): at start it lists the hooks that need review, so the user can trust
 /// Footnote's. Fixed program and folder; the page passes nothing.
 #[tauri::command]
-fn open_codex() -> Result<(), String> {
+fn open_codex(window: tauri::WebviewWindow) -> Result<(), String> {
+    require_window(&window, MAIN_ONLY)?;
     let home = std::env::var_os("USERPROFILE")
         .or_else(|| std::env::var_os("HOME"))
         .ok_or("no home folder")?;
@@ -420,7 +440,8 @@ fn open_codex() -> Result<(), String> {
 
 /// The support links: only these fixed addresses can be opened (decided 17 Nov; the install page added for #472).
 #[tauri::command]
-fn open_support(to: String) -> Result<(), String> {
+fn open_support(window: tauri::WebviewWindow, to: String) -> Result<(), String> {
+    require_window(&window, MAIN_ONLY)?;
     let url = match to.as_str() {
         "issues" => "https://gitlab.com/johanproust/footnote/-/issues/new",
         "install" => "https://gitlab.com/johanproust/footnote/-/releases/permalink/latest",
@@ -453,7 +474,8 @@ fn receipt_url(path: &str) -> Option<String> {
 
 /// Open the measurement behind an option's cost (#472), on the project's site.
 #[tauri::command]
-fn open_receipt(path: String) -> Result<(), String> {
+fn open_receipt(window: tauri::WebviewWindow, path: String) -> Result<(), String> {
+    require_window(&window, MAIN_ONLY)?;
     let url = receipt_url(&path).ok_or("not a measurement report")?;
     open_outside(url.as_ref())
 }
@@ -461,7 +483,12 @@ fn open_receipt(path: String) -> Result<(), String> {
 /// Open the folder holding an agent's pending skill change, so the user can read its files before approving (#472). The
 /// window names the skill only: the folder comes from the engine's `skills diff`, never from the page.
 #[tauri::command(async)]
-fn open_skill_folder(name: String, project: Option<String>) -> Result<(), String> {
+fn open_skill_folder(
+    window: tauri::WebviewWindow,
+    name: String,
+    project: Option<String>,
+) -> Result<(), String> {
+    require_window(&window, MAIN_ONLY)?;
     let mut args = vec!["skills".to_string(), "diff".into(), name];
     if let Some(p) = project {
         args.extend(["--project".into(), p]);
@@ -488,7 +515,8 @@ fn is_known_project_path(projects: &Value, candidate: &Path) -> bool {
 /// Open a project's folder in the file manager (the Projects screen, 22 Nov 2026). Only a folder the engine's own project
 /// list names opens, so the page cannot open an arbitrary path.
 #[tauri::command(async)]
-fn open_project_folder(path: String) -> Result<(), String> {
+fn open_project_folder(window: tauri::WebviewWindow, path: String) -> Result<(), String> {
+    require_window(&window, MAIN_ONLY)?;
     // Names and folders only: the full list reads git in every project, which the click does not need.
     let projects = footnote(vec!["projects".into(), "--quick".into()])?;
     if !is_known_project_path(&projects, Path::new(&path)) {
@@ -501,7 +529,13 @@ fn open_project_folder(path: String) -> Result<(), String> {
 /// Validates the path stays inside a known Footnote project root and returns a structured
 /// fallback indicator when the file is missing or no editor is configured.
 #[tauri::command(async)]
-fn open_source_location(root: String, path: String, line: Option<u32>) -> Result<Value, String> {
+fn open_source_location(
+    window: tauri::WebviewWindow,
+    root: String,
+    path: String,
+    line: Option<u32>,
+) -> Result<Value, String> {
+    require_window(&window, MAIN_ONLY)?;
     let projects = footnote(vec!["projects".into(), "--quick".into()])?;
     let known = projects["projects"].as_array().is_some_and(|list| {
         list.iter().any(|p| {
@@ -538,8 +572,11 @@ fn installer_in_updates(installer: &Path, state: &Path) -> bool {
 /// agent still runs), and starts Footnote again when the installer is done. The path comes from the engine, never from
 /// the page.
 #[tauri::command(async)]
-fn install_update(app: tauri::AppHandle) -> Result<Value, String> {
-    let _guard = UPDATE_LOCK
+fn install_update(window: tauri::WebviewWindow, app: tauri::AppHandle) -> Result<Value, String> {
+    require_window(&window, MAIN_ONLY)?;
+    // The guard is leaked on success: the lock stays latched across the installer run and the quit, so a second
+    // click cannot start another installer before the process exits. A failure drops it and lets the user retry.
+    let guard = UPDATE_LOCK
         .try_lock()
         .map_err(|_| "an update is already in progress")?;
     if !cfg!(windows) {
@@ -570,6 +607,7 @@ fn install_update(app: tauri::AppHandle) -> Result<Value, String> {
         return Err(format!("not a Footnote installer: {}", installer.display()));
     }
     run_installer(&installer)?;
+    std::mem::forget(guard);
     // Leave a moment for the reply to reach the page, then free the launcher's files for the installer.
     std::thread::spawn(move || {
         std::thread::sleep(std::time::Duration::from_millis(600));
@@ -720,9 +758,10 @@ fn restart_args(args: &[std::ffi::OsString]) -> Vec<std::ffi::OsString> {
 /// Cleanly stop any running Footnote daemon/embedding worker, finish any pending GPU add-on removal, and restart the
 /// launcher (#677). Called silently when nothing is running, or after user confirmation when a worker is active.
 #[tauri::command(async)]
-fn restart_app(app: tauri::AppHandle) -> Result<Value, String> {
+fn restart_app(window: tauri::WebviewWindow, app: tauri::AppHandle) -> Result<Value, String> {
+    require_window(&window, MAIN_ONLY)?;
     let got = footnote(vec!["gpu".into(), "restart".into()])?;
-    cancel_install();
+    stop_install();
     {
         let _guard = HOTKEY_OPERATION_LOCK
             .lock()
@@ -766,6 +805,16 @@ fn allowed_browse_file(
 /// nothing is read inside them; hidden and system entries are left out.
 #[tauri::command(async)]
 fn browse_folders(
+    window: tauri::WebviewWindow,
+    path: Option<String>,
+    gguf: Option<bool>,
+    extensions: Option<Vec<String>>,
+) -> Result<Value, String> {
+    require_window(&window, MAIN_ONLY)?;
+    browse_folders_at(path, gguf, extensions)
+}
+
+fn browse_folders_at(
     path: Option<String>,
     gguf: Option<bool>,
     extensions: Option<Vec<String>>,
@@ -786,10 +835,22 @@ fn browse_folders(
             serde_json::json!({"path": null, "parent": null, "drives": drives, "home": home, "folders": []}),
         );
     };
-    if path.replace('/', "\\").starts_with("\\\\") {
-        return Err("network and device paths are not supported".into());
+    if crate::allowlist::is_windows_special_path(&path) {
+        return Err("network, device and drive-relative paths are not supported".into());
     }
     let dir = PathBuf::from(&path);
+    ensure_no_symlinks(&dir)?;
+    let canonical = dir
+        .canonicalize()
+        .map_err(|e| format!("{}: {e}", dir.display()))?;
+    let canon = canonical.to_string_lossy();
+    if canon.starts_with(r"\\?\UNC\")
+        || canon.starts_with(r"\\.\")
+        || canon.starts_with(r"\??\UNC\")
+    {
+        return Err("network and device paths are not supported".into());
+    }
+    let has_git = |p: &Path| std::fs::symlink_metadata(p.join(".git")).is_ok();
     let mut entries: Vec<_> = std::fs::read_dir(&dir)
         .map_err(|e| format!("{}: {e}", dir.display()))?
         .flatten()
@@ -827,7 +888,7 @@ fn browse_folders(
             serde_json::json!({
                 "name": e.file_name().to_string_lossy(),
                 "path": p.to_string_lossy().replace('\\', "/"),
-                "git": p.join(".git").exists(),
+                "git": has_git(&p),
             })
         })
         .collect();
@@ -835,7 +896,7 @@ fn browse_folders(
     Ok(serde_json::json!({
         "path": dir.to_string_lossy().replace('\\', "/"),
         "parent": dir.parent().map(|p| p.to_string_lossy().replace('\\', "/")),
-        "git": dir.join(".git").exists(),
+        "git": has_git(&dir),
         "drives": drives,
         "folders": folders,
         "files": files,
@@ -858,7 +919,12 @@ fn hidden(_: &std::fs::DirEntry) -> bool {
 
 /// Stop the model, GPU add-on or plugin download in progress, if any. Returns whether one was running.
 #[tauri::command]
-fn cancel_install() -> bool {
+fn cancel_install(window: tauri::WebviewWindow) -> bool {
+    window_allowed(window.label(), MAIN_ONLY) && stop_install()
+}
+
+/// Stop the download in `INSTALL`, if any. Returns whether one was running.
+fn stop_install() -> bool {
     let mut slot = INSTALL.lock().unwrap_or_else(|p| p.into_inner());
     if let Some(mut c) = slot.take() {
         let _ = c.kill();
@@ -1041,7 +1107,9 @@ fn launcher_policy_path() -> Option<PathBuf> {
 }
 
 fn ensure_no_symlinks(path: &Path) -> Result<(), String> {
-    for ancestor in path.ancestors() {
+    // A relative path is resolved against the working directory first, so its ancestors are the real ones.
+    let abs = std::path::absolute(path).map_err(|e| format!("{}: {e}", path.display()))?;
+    for ancestor in abs.ancestors() {
         if ancestor.as_os_str().is_empty() {
             break;
         }
@@ -1074,14 +1142,21 @@ fn read_limited<R: std::io::Read>(reader: R, max: usize) -> std::io::Result<Vec<
 
 fn read_json_object_bounded(path: &Path) -> Result<Option<serde_json::Map<String, Value>>, String> {
     ensure_no_symlinks(path)?;
-    if !path.exists() {
-        return Ok(None);
-    }
-    let meta = std::fs::symlink_metadata(path).map_err(|e| format!("{}: {e}", path.display()))?;
+    // Open once and judge the open handle, so the file cannot change between an `exists()` and the read (TOCTOU).
+    let file = match std::fs::File::open(path) {
+        Ok(f) => f,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(format!("{}: {e}", path.display())),
+    };
+    let meta = file
+        .metadata()
+        .map_err(|e| format!("{}: {e}", path.display()))?;
     if !meta.file_type().is_file() {
         return Err(format!("{} must be a regular file", path.display()));
     }
-    let file = std::fs::File::open(path).map_err(|e| format!("{}: {e}", path.display()))?;
+    if meta.len() > MAX_SETTINGS_BYTES as u64 {
+        return Err(format!("{} exceeds size limit", path.display()));
+    }
     let bytes =
         read_limited(file, MAX_SETTINGS_BYTES).map_err(|e| format!("{}: {e}", path.display()))?;
     if bytes.len() > MAX_SETTINGS_BYTES {
@@ -1181,11 +1256,13 @@ fn remember_memory_with(
 /// without spawning `footnote status`, then pipes the validated JSON payload directly to `footnote --db <db> remember`.
 #[tauri::command(async)]
 fn remember_memory(
+    window: tauri::WebviewWindow,
     text: String,
     scope: Option<String>,
     kind: Option<String>,
     tags: Option<Vec<String>>,
 ) -> Result<Value, String> {
+    require_window(&window, MAIN_OR_PALETTE)?;
     let scope = scope.unwrap_or_else(|| "global".into());
     let kind = kind.unwrap_or_else(|| "fact".into());
     let tags = tags.unwrap_or_default();
@@ -1503,16 +1580,22 @@ fn build_hotkey_status(
 }
 
 #[tauri::command(async)]
-fn get_quick_palette_hotkey() -> Value {
+fn get_quick_palette_hotkey(window: tauri::WebviewWindow) -> Result<Value, String> {
+    require_window(&window, MAIN_ONLY)?;
     let config = read_hotkey_config();
     if matches!(config, Ok((false, _, _))) || is_hotkey_registered() {
         set_hotkey_error(None);
     }
-    build_hotkey_status(config, last_hotkey_error())
+    Ok(build_hotkey_status(config, last_hotkey_error()))
 }
 
 #[tauri::command(async)]
-fn set_quick_palette_hotkey(app: tauri::AppHandle, enabled: bool) -> Result<Value, String> {
+fn set_quick_palette_hotkey(
+    window: tauri::WebviewWindow,
+    app: tauri::AppHandle,
+    enabled: bool,
+) -> Result<Value, String> {
+    require_window(&window, MAIN_ONLY)?;
     let _guard = HOTKEY_OPERATION_LOCK
         .lock()
         .unwrap_or_else(|p| p.into_inner());
@@ -1685,7 +1768,7 @@ fn should_snap_mini_moved(
 }
 
 fn request_quit(app: &tauri::AppHandle) {
-    cancel_install();
+    stop_install();
     {
         let _guard = HOTKEY_OPERATION_LOCK
             .lock()
@@ -1871,7 +1954,10 @@ fn destroy_window(app: &tauri::AppHandle, label: &str) {
 }
 
 #[tauri::command]
-fn set_last_route(route: String) {
+fn set_last_route(window: tauri::WebviewWindow, route: String) {
+    if !window_allowed(window.label(), MAIN_ONLY) {
+        return;
+    }
     let clean = sanitize_route(Some(&route));
     *LAST_ROUTE.lock().unwrap_or_else(|p| p.into_inner()) = Some(clean);
 }
@@ -2119,25 +2205,37 @@ fn toggle_mini(app: &tauri::AppHandle, anchor: Option<(i32, i32)>) {
 }
 
 #[tauri::command(async)]
-fn show_mini(app: tauri::AppHandle) {
+fn show_mini(window: tauri::WebviewWindow, app: tauri::AppHandle) {
+    if !window_allowed(window.label(), MAIN_ONLY) {
+        return;
+    }
     let app_copy = app.clone();
     let _ = app.run_on_main_thread(move || show_mini_at(&app_copy, None));
 }
 
 #[tauri::command(async)]
-fn show_main(app: tauri::AppHandle, route: Option<String>) {
+fn show_main(window: tauri::WebviewWindow, app: tauri::AppHandle, route: Option<String>) {
+    if !window_allowed(window.label(), ALL_WINDOWS) {
+        return;
+    }
     let app_copy = app.clone();
     let _ = app.run_on_main_thread(move || show_main_at(&app_copy, route.as_deref()));
 }
 
 #[tauri::command(async)]
-fn show_palette(app: tauri::AppHandle) {
+fn show_palette(window: tauri::WebviewWindow, app: tauri::AppHandle) {
+    if !window_allowed(window.label(), MAIN_ONLY) {
+        return;
+    }
     let app_copy = app.clone();
     let _ = app.run_on_main_thread(move || show_palette_at(&app_copy));
 }
 
 #[tauri::command(async)]
-fn close_palette(app: tauri::AppHandle) {
+fn close_palette(window: tauri::WebviewWindow, app: tauri::AppHandle) {
+    if !window_allowed(window.label(), PALETTE_ONLY) {
+        return;
+    }
     let app_copy = app.clone();
     let _ = app.run_on_main_thread(move || destroy_window(&app_copy, "palette"));
 }
@@ -3349,7 +3447,8 @@ mod tests {
         let exe = std::env::current_exe().unwrap();
         let name = exe.file_name().unwrap().to_str().unwrap();
         let exe_dir = exe.parent().unwrap();
-        let paths = std::env::join_paths([Path::new(""), Path::new("."), exe_dir]).unwrap();
+        let paths =
+            std::env::join_paths([Path::new(""), std::path::Path::new("."), exe_dir]).unwrap();
         assert_eq!(windows_engine_on_path(name, &paths, exe_dir), None);
 
         let cwd = TempTestDir::new("engine-search-cwd");
@@ -3432,15 +3531,18 @@ mod tests {
             r"\\.\device",
             r"\\?\C:\",
             "//server/share",
+            r"\??\C:\",
+            "C:foo",
+            "C:",
         ] {
-            assert!(super::browse_folders(Some(path.into()), None, None).is_err());
+            assert!(super::browse_folders_at(Some(path.into()), None, None).is_err());
         }
         let root = TempTestDir::new("browse-sort");
         for i in (0..2001).rev() {
             std::fs::create_dir(root.0.join(format!("folder-{i:04}"))).unwrap();
         }
         let result =
-            super::browse_folders(Some(root.0.to_string_lossy().into()), None, None).unwrap();
+            super::browse_folders_at(Some(root.0.to_string_lossy().into()), None, None).unwrap();
         let folders = result["folders"].as_array().unwrap();
         assert_eq!(folders.len(), 2000);
         assert_eq!(folders[0]["name"], "folder-0000");
@@ -3460,6 +3562,63 @@ mod tests {
         assert!(!check(&["code", &name, "--root", "C:/project"]));
         assert!(!check(&["code-impact", &name, "--root", "C:/project"]));
         assert!(check(&["projects", "add", &"a".repeat(300)]));
+        for bad in [
+            r"\\server\share",
+            "//server/share",
+            r"\\.\C:",
+            r"\??\C:\x",
+            "C:foo",
+        ] {
+            assert!(!check(&["projects", "add", bad]), "{bad}");
+            assert!(!check(&["code-map", "--root", bad]), "{bad}");
+        }
+        assert!(check(&["projects", "add", "C:/work"]) && check(&["projects", "add", r"C:\work"]));
+        assert!(check(&["code-map", "--root", "/home/me/p"]));
+    }
+
+    #[test]
+    fn memory_list_limit_and_code_map_block_are_bounded() {
+        let check = |s: &str| ok(s);
+        assert!(check("memory-list --limit 50 --offset 0"));
+        assert!(check("memory-list --limit 200 --offset 400"));
+        assert!(!check("memory-list --limit 0 --offset 0"));
+        assert!(!check("memory-list --limit 201 --offset 0"));
+        assert!(!check("memory-list --limit 4294967295 --offset 0"));
+        assert!(!check("memory-list --project p --limit 99999 --offset 0"));
+        assert!(check("code-map --root D:/p --block src/a"));
+        assert!(!check("code-map --root D:/p --block ../x"));
+        assert!(!check("code-map --root D:/p --block a/../x"));
+        assert!(!check(r"code-map --root D:/p --block a\..\x"));
+    }
+
+    #[test]
+    fn privileged_commands_check_the_caller_label() {
+        assert!(super::window_allowed("main", super::MAIN_ONLY));
+        assert!(
+            !super::window_allowed("mini", super::MAIN_ONLY)
+                && !super::window_allowed("palette", super::MAIN_ONLY)
+        );
+        assert!(
+            super::window_allowed("palette", super::MAIN_OR_PALETTE)
+                && !super::window_allowed("mini", super::MAIN_OR_PALETTE)
+        );
+        assert!(
+            super::window_allowed("palette", super::PALETTE_ONLY)
+                && !super::window_allowed("main", super::PALETTE_ONLY)
+        );
+        assert!(!super::window_allowed("other", super::ALL_WINDOWS));
+    }
+
+    #[test]
+    fn relative_paths_are_checked_against_the_working_directory() {
+        // `.` has no ancestors of its own; its real ones must still be inspected, and a plain tree passes.
+        assert!(super::ensure_no_symlinks(std::path::Path::new(".")).is_ok());
+        let root = TempTestDir::new("bounded-json");
+        assert_eq!(
+            super::read_json_object_bounded(&root.0.join("missing.json")).unwrap(),
+            None
+        );
+        assert!(super::read_json_object_bounded(&root.0).is_err());
     }
 
     #[test]

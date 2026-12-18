@@ -1,0 +1,13 @@
+{
+  "$schema": "../gen/schemas/desktop-schema.json",
+  "identifier": "mini",
+  "description": "The docked info bubble: it may ask whether it is visible and close itself, nothing else.",
+  "windows": [
+    "mini"
+  ],
+  "permissions": [
+    "core:window:allow-is-visible",
+    "core:window:allow-close"
+  ]
+}
+

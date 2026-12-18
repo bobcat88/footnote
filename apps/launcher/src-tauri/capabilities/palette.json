@@ -1,0 +1,10 @@
+{
+  "$schema": "../gen/schemas/desktop-schema.json",
+  "identifier": "palette",
+  "description": "The Quick Palette: no window or event permissions; it uses the app commands only (`footnote`, `remember_memory`, `show_main`, `close_palette`, `report_ready`), each checked by caller label.",
+  "windows": [
+    "palette"
+  ],
+  "permissions": []
+}
+

@@ -55,8 +55,10 @@ import {
 
 const NS = "http://www.w3.org/2000/svg";
 const WIDTH = { block: 248, file: 236, outside: 224, actor: 204 };
-const esc = (s) => String(s ?? "").replace(/[&<>"]/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;" })[c]);
+const esc = (s) => String(s ?? "").replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" })[c]);
 const KIND = { block: "Block", file: "File", outside: "Calls out", actor: "Calls in" };
+// Strict allowlist: a kind outside KIND (including `__proto__` or markup) never reaches a class name or a lookup.
+const kindOf = (n) => (typeof n?.kind === "string" && Object.hasOwn(KIND, n.kind) ? n.kind : "file");
 const statsText = (s) => (!s ? "" : s.lines ? `${num(s.lines)} lines` : `${num(s.files)} files · ${num(s.symbols)} symbols`);
 const el = (tag, attrs, parent) => {
   const e = document.createElementNS(NS, tag);
@@ -66,7 +68,9 @@ const el = (tag, attrs, parent) => {
 };
 
 function cardHTML(n, maxLines) {
-  const mem = n.memoryCount ? `<span class="mem" title="${n.memoryCount} memories anchored here">${n.memoryCount}</span>`
+  const kind = kindOf(n);
+  const memCount = Number(n.memoryCount) || 0;
+  const mem = memCount ? `<span class="mem" title="${memCount} memories anchored here">${memCount}</span>`
     : n.drill ? `<span class="c-open">open ↗</span>` : "";
   const langs = n.languages?.length ? n.languages : (n.language ? [{ name: n.language }] : []);
   const langShown = langs.slice(0, 2);
@@ -74,14 +78,14 @@ function cardHTML(n, maxLines) {
   const langHTML = langShown.length
     ? `<div class="c-langs">${langShown.map((l) => `<span class="c-lang" data-lang="${esc(l.name)}"><i aria-hidden="true"></i>${esc(langLabel(l.name))}</span>`).join("")}${langExtra > 0 ? `<span class="c-lang more">+${langExtra}</span>` : ""}</div>`
     : "";
-  return `<div xmlns="http://www.w3.org/1999/xhtml" class="card k-${n.kind}" data-id="${esc(n.id)}" tabindex="0" role="button"
+  return `<div xmlns="http://www.w3.org/1999/xhtml" class="card k-${kind}" data-id="${esc(n.id)}" tabindex="0" role="button"
       aria-pressed="false" aria-label="${esc(n.title)}${n.drill ? ", can open" : ""}">
-    <div class="c-top"><span class="eyebrow">${KIND[n.kind]}</span>${mem}</div>
+    <div class="c-top"><span class="eyebrow">${KIND[kind]}</span>${mem}</div>
     <div class="c-title">${esc(n.title)}</div>
     ${n.path && n.path !== n.title ? `<div class="c-path">${esc(n.path)}</div>` : ""}
-    ${n.packages ? `<ul class="c-pk">${n.packages.map((p) => `<li><span>${esc(p.name)}</span><span>${num(p.refs)}</span></li>`).join("")}</ul>`
-      : n.desc ? `<p class="c-desc">${esc(n.desc)}</p>` : n.kind === "file" ? `<p class="c-desc none">No module doc yet</p>` : ""}
-    ${n.stats ? `<div class="c-meta">${statsText(n.stats)}</div>` : ""}
+    ${n.packages ? `<ul class="c-pk">${n.packages.map((p) => `<li><span>${esc(p.name)}</span><span>${esc(num(p.refs))}</span></li>`).join("")}</ul>`
+      : n.desc ? `<p class="c-desc">${esc(n.desc)}</p>` : kind === "file" ? `<p class="c-desc none">No module doc yet</p>` : ""}
+    ${n.stats ? `<div class="c-meta">${esc(statsText(n.stats))}</div>` : ""}
     ${n.stats?.lines ? `<div class="c-bar"><i style="width:${Math.max(4, Math.round((100 * n.stats.lines) / maxLines))}%"></i></div>` : ""}
     ${langHTML}
     ${n.badges?.length ? `<div class="c-badges">${n.badges.map((b) => `<span>${esc(b)}</span>`).join("")}</div>` : ""}
@@ -100,10 +104,10 @@ function textWidth(t) {
 
 async function layout(L, engine, measure, layoutEngine, langLayout = "split") {
   const maxLines = Math.max(1, ...L.nodes.map((n) => n.stats?.lines ?? 0));
-  measure.innerHTML = L.nodes.map((n) => `<div style="width:${WIDTH[n.kind]}px">${cardHTML(n, maxLines)}</div>`).join("");
+  measure.innerHTML = L.nodes.map((n) => `<div style="width:${WIDTH[kindOf(n)]}px">${cardHTML(n, maxLines)}</div>`).join("");
   const size = {};
   [...measure.children].forEach((e, i) => {
-    size[L.nodes[i].id] = { w: WIDTH[L.nodes[i].kind], h: Math.ceil(e.firstElementChild.getBoundingClientRect().height) };
+    size[L.nodes[i].id] = { w: WIDTH[kindOf(L.nodes[i])], h: Math.ceil(e.firstElementChild.getBoundingClientRect().height) };
   });
   measure.innerHTML = "";
   const root = { id: "root", children: [], edges: [], layoutOptions: {

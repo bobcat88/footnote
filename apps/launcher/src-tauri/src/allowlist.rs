@@ -7,13 +7,35 @@ pub(crate) fn plain(s: &str) -> bool {
     !s.is_empty() && s.len() <= 200 && !s.starts_with('-') && !s.chars().any(char::is_control)
 }
 
-/// A local file or folder path as an argument: bounded, no option prefix, no control characters, never a URL scheme.
+/// A local file or folder path as an argument: bounded, no option prefix, no control characters, never a URL scheme,
+/// and never a Windows UNC, device or drive-relative path.
 pub(crate) fn local_path(s: &str) -> bool {
     !s.is_empty()
         && s.len() <= 1024
         && !s.starts_with('-')
         && !s.chars().any(char::is_control)
         && !s.contains("://")
+        && !is_windows_special_path(s)
+}
+
+/// True for paths that leave the plain local filesystem on Windows: UNC and device prefixes in either slash direction
+/// (`\\host\share`, `//host`, `\\?\`, `\\.\`, `\??\`) and drive-relative paths such as `C:foo`, which resolve against a
+/// per-drive working directory.
+pub(crate) fn is_windows_special_path(s: &str) -> bool {
+    let n = s.replace('/', "\\");
+    if n.starts_with("\\\\") || n.starts_with("\\??\\") {
+        return true;
+    }
+    let b = s.as_bytes();
+    b.len() >= 2
+        && b[0].is_ascii_alphabetic()
+        && b[1] == b':'
+        && !matches!(b.get(2), Some(b'/' | b'\\'))
+}
+
+/// A `memory-list` page: 1..=200 rows and a bounded offset.
+fn memory_page(limit: &str, offset: &str) -> bool {
+    limit.parse::<u16>().is_ok_and(|l| (1..=200).contains(&l)) && offset.parse::<u32>().is_ok()
 }
 
 /// A code anchor argument (`--from` / `--to`): bounded (1..=300), no option prefix, no control characters.
@@ -95,15 +117,11 @@ pub(crate) fn allowed(args: &[String]) -> bool {
         ["models", "use", m1, m2] => model_name(m1) && model_name(m2),
         ["models", "use", m1, m2, m3] => model_name(m1) && model_name(m2) && model_name(m3),
         // Browse memories and forget one by numeric id from the Memory screen.
-        ["memory-list", "--limit", l, "--offset", o] => {
-            l.parse::<usize>().is_ok() && o.parse::<usize>().is_ok()
-        }
+        ["memory-list", "--limit", l, "--offset", o] => memory_page(l, o),
         ["memory-list", "--project", p, "--limit", l, "--offset", o] => {
-            plain(p) && l.parse::<usize>().is_ok() && o.parse::<usize>().is_ok()
+            plain(p) && memory_page(l, o)
         }
-        ["memory-list", "--kind", k, "--limit", l, "--offset", o] => {
-            plain(k) && l.parse::<usize>().is_ok() && o.parse::<usize>().is_ok()
-        }
+        ["memory-list", "--kind", k, "--limit", l, "--offset", o] => plain(k) && memory_page(l, o),
         [
             "memory-list",
             "--project",
@@ -114,7 +132,7 @@ pub(crate) fn allowed(args: &[String]) -> bool {
             l,
             "--offset",
             o,
-        ] => plain(p) && plain(k) && l.parse::<usize>().is_ok() && o.parse::<usize>().is_ok(),
+        ] => plain(p) && plain(k) && memory_page(l, o),
         // Forget rejects a pending global preference (#207); memory-restore approves it.
         ["forget" | "memory-restore", id] => id.parse::<i64>().is_ok(),
         // Remove a corpus registration from Library (never deletes the database file on disk).
@@ -192,6 +210,7 @@ pub(crate) fn allowed(args: &[String]) -> bool {
         ["code-map", "--root", root, "--block", b] => {
             local_path(root)
                 && plain(b)
+                && !b.split(['/', '\\']).any(|seg| seg == "..")
                 && b.chars()
                     .all(|c| c.is_alphanumeric() || "/\\._- ".contains(c))
         }
