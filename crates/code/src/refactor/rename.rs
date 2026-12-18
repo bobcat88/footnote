@@ -3,10 +3,10 @@ use super::{
     Node, REFACTOR_PLAN_VERSION, RefactorConflict, RefactorKind, RefactorPlan, Result, RustCrate,
     RustModPath, TextEdit, Tree, blocked_plan, discover_rust_crates, extend_rust_path_segs,
     flatten_rust_path_nodes, js_import_sources, node_text, normalize_rel_path, parse_symbol_query,
-    parse_tree, python_module_name, read_live_file, resolve_python_from,
-    resolve_relative_js_import, resolve_rust_segs, rust_crate_for_file, rust_module_path,
-    sort_dedup_conflicts, strip_quotes, validate_identifier, validate_non_overlapping_edits,
-    validate_repo_path, walk_ast,
+    parse_tree, python_module_name, read_live_file, resolve_python_from_in_files,
+    resolve_relative_js_import, resolve_rust_segs, resolved_matches_mod, rust_crate_for_file,
+    rust_module_path, sort_dedup_conflicts, strip_quotes, validate_identifier,
+    validate_non_overlapping_edits, validate_repo_path, walk_ast,
 };
 use std::path::Path;
 
@@ -20,6 +20,7 @@ pub(super) struct ResolvedRenameTarget {
     pub(super) def_live: LiveFile,
     pub(super) def_tree: Tree,
     pub(super) def_info: DefAstInfo,
+    pub(super) overload_lines: BTreeSet<usize>,
 }
 
 pub(super) fn plan_rename(
@@ -142,22 +143,27 @@ pub(super) fn resolve_rename_target(
         ));
         return Ok(None);
     }
-    if matching.len() > 1 {
-        let locs: Vec<String> = matching
-            .iter()
-            .map(|d| format!("{}:{}", d.path, d.line))
-            .collect();
-        conflicts.push(RefactorConflict::new(
-            "ambiguous_symbol",
-            format!(
-                "multiple definitions match `{trimmed_target}` ({}); qualify with `file::{sym_name}` or `Owner::{sym_name}`",
-                locs.join(", ")
-            ),
-        ));
-        return Ok(None);
-    }
 
-    let def = matching[0].clone();
+    let (def, overload_lines) = if matching.len() > 1 {
+        if let Some(ov) = resolve_overload_group(root, canon_root, &matching)? {
+            ov
+        } else {
+            let locs: Vec<String> = matching
+                .iter()
+                .map(|d| format!("{}:{}", d.path, d.line))
+                .collect();
+            conflicts.push(RefactorConflict::new(
+                "ambiguous_symbol",
+                format!(
+                    "multiple definitions match `{trimmed_target}` ({}); qualify with `file::{sym_name}` or `Owner::{sym_name}`",
+                    locs.join(", ")
+                ),
+            ));
+            return Ok(None);
+        }
+    } else {
+        (matching[0].clone(), BTreeSet::new())
+    };
     let Some(def_lang) = CodeLang::from_path(&def.path) else {
         conflicts.push(RefactorConflict::at(
             "unsupported_language",
@@ -209,7 +215,99 @@ pub(super) fn resolve_rename_target(
         def_live,
         def_tree,
         def_info,
+        overload_lines,
     }))
+}
+
+pub(super) fn resolve_overload_group(
+    root: &Path,
+    canon_root: &Path,
+    matching: &[DefEntry],
+) -> Result<Option<(DefEntry, BTreeSet<usize>)>> {
+    let first_path = &matching[0].path;
+    if !matching.iter().all(|d| d.path == *first_path) {
+        return Ok(None);
+    }
+    let Some(lang) = CodeLang::from_path(first_path) else {
+        return Ok(None);
+    };
+    if !matches!(lang, CodeLang::Ts | CodeLang::Tsx | CodeLang::Python) {
+        return Ok(None);
+    }
+    if validate_repo_path(root, canon_root, first_path, true).is_err() {
+        return Ok(None);
+    }
+    let Ok(live) = read_live_file(root, first_path) else {
+        return Ok(None);
+    };
+    let tree = parse_tree(lang, &live.guarded.rel_path, &live.guarded.text)?;
+    let bytes = live.bytes();
+
+    let mut impl_def: Option<DefEntry> = None;
+    let mut overload_count = 0usize;
+    let mut lines = BTreeSet::new();
+    let mut owners: HashSet<Option<String>> = HashSet::new();
+
+    for d in matching {
+        let Some(id_node) =
+            find_def_ident_node(tree.root_node(), bytes, &d.name, d.line, d.end_line)
+        else {
+            return Ok(None);
+        };
+        let Some(decl) = id_node.parent() else {
+            return Ok(None);
+        };
+        match lang {
+            CodeLang::Ts | CodeLang::Tsx => {
+                owners.insert(ancestor_class_name(decl, bytes));
+                if matches!(
+                    decl.kind(),
+                    "function_signature" | "method_signature" | "abstract_method_signature"
+                ) {
+                    overload_count += 1;
+                    lines.insert(d.line);
+                } else if matches!(decl.kind(), "function_declaration" | "method_definition") {
+                    impl_def = Some(d.clone());
+                    lines.insert(d.line);
+                } else {
+                    return Ok(None);
+                }
+            }
+            CodeLang::Python => {
+                owners.insert(ancestor_python_class(decl, bytes));
+                if decl.kind() != "function_definition" {
+                    return Ok(None);
+                }
+                let is_overload = decl.parent().is_some_and(|p| {
+                    p.kind() == "decorated_definition"
+                        && p.children(&mut p.walk()).any(|c| {
+                            c.kind() == "decorator"
+                                && node_text(c, bytes)
+                                    .trim_start_matches('@')
+                                    .split('(')
+                                    .next()
+                                    .is_some_and(|name| {
+                                        name.trim() == "overload"
+                                            || name.trim().ends_with(".overload")
+                                    })
+                        })
+                });
+                if is_overload {
+                    overload_count += 1;
+                } else {
+                    impl_def = Some(d.clone());
+                }
+                lines.insert(d.line);
+            }
+            _ => return Ok(None),
+        }
+    }
+
+    if owners.len() > 1 || overload_count == 0 {
+        return Ok(None);
+    }
+    let chosen = impl_def.unwrap_or_else(|| matching[matching.len() - 1].clone());
+    Ok(Some((chosen, lines)))
 }
 
 pub(super) fn collect_rename_file_plans(
@@ -299,6 +397,7 @@ pub(super) fn collect_rename_file_plans(
                 crates: &crates,
                 new_name: trimmed_to,
                 db_lines,
+                overload_lines: &resolved.overload_lines,
             },
             tree,
             conflicts,
@@ -495,7 +594,13 @@ pub(super) fn inspect_definition_ast(
                     info.owner = Some(cls);
                 }
             }
-            CodeLang::Go | CodeLang::Java => {}
+            CodeLang::Go => {
+                info.is_pub = def.name.starts_with(|c: char| c.is_ascii_uppercase());
+                if decl.kind() == "method_declaration" {
+                    info.is_member = true;
+                }
+            }
+            CodeLang::Java => {}
         }
     }
     info
@@ -688,6 +793,7 @@ pub(super) struct RenameFileCtx<'a> {
     pub(super) crates: &'a [RustCrate],
     pub(super) new_name: &'a str,
     pub(super) db_lines: Option<&'a BTreeSet<usize>>,
+    pub(super) overload_lines: &'a BTreeSet<usize>,
 }
 
 pub(super) struct RenameWalkCtx<'a> {
@@ -896,7 +1002,12 @@ pub(super) fn analyze_file_import_of_def(
                 }
                 "import_from_statement" => {
                     if let Some(mod_node) = node.child_by_field_name("module_name")
-                        && resolve_python_from(importer_dir, node_text(mod_node, bytes)).as_deref()
+                        && resolve_python_from_in_files(
+                            importer_dir,
+                            node_text(mod_node, bytes),
+                            |c| c == def_path,
+                        )
+                        .as_deref()
                             == Some(def_path)
                     {
                         inspect_python_from_names(node, bytes, def_name, &mut binding);
@@ -906,9 +1017,57 @@ pub(super) fn analyze_file_import_of_def(
                 _ => true,
             });
         }
-        CodeLang::Go | CodeLang::Java => {}
+        CodeLang::Go => {
+            let imp_dir = importer_path.rsplit_once('/').map_or("", |(d, _)| d);
+            let def_dir = def_path.rsplit_once('/').map_or("", |(d, _)| d);
+            if imp_dir == def_dir {
+                // Sibling `.go` files in the same directory share package scope unless `_test` external package.
+                let pkg_name = go_package_name(root, bytes);
+                if !pkg_name.as_deref().is_some_and(|p| p.ends_with("_test")) {
+                    binding.unaliased_import = true;
+                }
+            } else if !def_dir.is_empty() {
+                let def_pkg = def_dir.rsplit('/').next().unwrap_or(def_dir);
+                walk_ast(root, |node| {
+                    if node.kind() == "import_spec" {
+                        if let Some(pnode) = node.child_by_field_name("path") {
+                            let raw = strip_quotes(node_text(pnode, bytes));
+                            if raw == def_dir || raw.ends_with(&format!("/{def_dir}")) {
+                                let alias = node
+                                    .child_by_field_name("name")
+                                    .map(|n| node_text(n, bytes).to_string())
+                                    .unwrap_or_else(|| def_pkg.to_string());
+                                if alias == "." {
+                                    binding.glob_import = true;
+                                } else if alias != "_" {
+                                    binding.module_aliases.insert(alias);
+                                }
+                            }
+                        }
+                        return false;
+                    }
+                    true
+                });
+            }
+        }
+        CodeLang::Java => {}
     }
     binding
+}
+
+pub(super) fn go_package_name(root: Node<'_>, bytes: &[u8]) -> Option<String> {
+    let mut cur = root.walk();
+    for ch in root.children(&mut cur) {
+        if ch.kind() == "package_clause" {
+            let mut pc = ch.walk();
+            for sub in ch.children(&mut pc) {
+                if sub.kind() == "package_identifier" {
+                    return Some(node_text(sub, bytes).to_string());
+                }
+            }
+        }
+    }
+    None
 }
 
 pub(super) fn collect_rust_use_def_refs(
@@ -955,9 +1114,10 @@ pub(super) fn collect_rust_use_def_refs(
                     extend_rust_path_segs(ch, bytes, &mut segs);
                 }
             }
-            if resolve_rust_segs(&segs, ctx.file_mod, ctx.importer_crate).as_deref()
-                == Some(def_mod.segments.as_slice())
-            {
+            if resolved_matches_mod(
+                resolve_rust_segs(&segs, ctx.file_mod, ctx.importer_crate).as_ref(),
+                def_mod,
+            ) {
                 binding.glob_import = true;
             }
         }
@@ -995,7 +1155,7 @@ pub(super) fn check_rust_use_leaf(
         return;
     }
     let resolved = resolve_rust_segs(segs, ctx.file_mod, ctx.importer_crate);
-    if resolved.as_deref() == Some(def_mod.segments.as_slice()) {
+    if resolved_matches_mod(resolved.as_ref(), def_mod) {
         // Imports the module itself (`use crate::foo;` or `use crate::foo::self;` or `as f`).
         let bound = alias.map(str::to_string).or_else(|| {
             let last = segs.last()?.as_str();
@@ -1012,9 +1172,10 @@ pub(super) fn check_rust_use_leaf(
     }
     if segs.len() >= 2 && segs.last().is_some_and(|s| s == ctx.def_name) {
         let mod_part = &segs[..segs.len() - 1];
-        if resolve_rust_segs(mod_part, ctx.file_mod, ctx.importer_crate).as_deref()
-            == Some(def_mod.segments.as_slice())
-            && let Some(id) = rightmost_ident_node(leaf_node, ctx.bytes, ctx.def_name)
+        if resolved_matches_mod(
+            resolve_rust_segs(mod_part, ctx.file_mod, ctx.importer_crate).as_ref(),
+            def_mod,
+        ) && let Some(id) = rightmost_ident_node(leaf_node, ctx.bytes, ctx.def_name)
         {
             binding.import_ident_spans.push((
                 id.start_byte(),
@@ -1377,6 +1538,22 @@ pub(super) fn collect_decl_in_item(
             }
         }
         CodeLang::Go | CodeLang::Java => {
+            if lang == CodeLang::Go
+                && matches!(
+                    node.kind(),
+                    "type_declaration" | "const_declaration" | "var_declaration"
+                )
+            {
+                let mut cur = node.walk();
+                for ch in node.children(&mut cur) {
+                    if let Some(name) = ch.child_by_field_name("name") {
+                        top_level
+                            .entry(node_text(name, bytes).to_string())
+                            .or_insert(name.start_position().row + 1);
+                    }
+                }
+                return;
+            }
             if let Some(name) = node.child_by_field_name("name") {
                 top_level
                     .entry(node_text(name, bytes).to_string())
@@ -1482,19 +1659,28 @@ pub(super) fn walk_rename_ast(
         "block"
             | "function_item"
             | "closure_expression"
+            | "match_arm"
             | "function_declaration"
             | "function_expression"
             | "arrow_function"
             | "method_definition"
             | "statement_block"
+            | "catch_clause"
             | "function_definition"
+            | "list_comprehension"
+            | "dictionary_comprehension"
+            | "set_comprehension"
+            | "generator_expression"
+            | "method_declaration"
+            | "func_literal"
     );
     if creates_scope {
         let mut scope = HashSet::new();
         collect_scope_bindings(lang, node, bytes, &mut scope);
         // For the target function definition itself, its own parameter/name isn't shadowing an outer ref,
         // EXCEPT inside its own body if a local binding shadows `def.name`!
-        if !(ctx.is_def_file && node.start_position().row + 1 == def.line) {
+        let node_line = node.start_position().row + 1;
+        if !(ctx.is_def_file && (node_line == def.line || f.overload_lines.contains(&node_line))) {
             // Keep collected local bindings.
         } else {
             scope.remove(&def.name);
@@ -1577,11 +1763,21 @@ pub(super) fn handle_rust_scoped_path(
     let last_name = segs[segs.len() - 1].as_str();
     let line = last_node.start_position().row + 1;
 
+    // Descend into any non-leaf segment (e.g. `generic_type` `Vec::<Helper>` or `Helper::<u32>`)
+    // so turbofish and generic type arguments are visited.
+    for &n in &nodes {
+        if n.child_count() > 0 {
+            walk_rename_ast(ctx, n, state, conflicts);
+        }
+    }
+
     if last_name == def.name && segs.len() >= 2 {
         let prefix = &segs[..segs.len() - 1];
         let matched_module = f.def_mod.is_some_and(|dm| {
-            resolve_rust_segs(prefix, ctx.file_mod, crate_ref).as_deref()
-                == Some(dm.segments.as_slice())
+            resolved_matches_mod(
+                resolve_rust_segs(prefix, ctx.file_mod, crate_ref).as_ref(),
+                dm,
+            )
         });
         let matched_module_alias =
             prefix.len() == 1 && ctx.imp_binding.module_aliases.contains(&prefix[0]);
@@ -1612,6 +1808,64 @@ pub(super) fn handle_rust_scoped_path(
             }
         }
     }
+
+    // Also check qualifier segments (`Helper::new()`, `crate::Helper::CONST`, `MyEnum::Variant`, `submod::f()`).
+    for i in 0..nodes.len().saturating_sub(1) {
+        let seg_node = nodes[i];
+        if segs[i] != def.name || !is_ident_node(seg_node.kind()) {
+            continue;
+        }
+        let seg_line = seg_node.start_position().row + 1;
+        let matched = if i == 0 {
+            should_rename_ident(ctx, seg_node, &state.shadow_stack)
+                || ctx.imp_binding.module_aliases.contains(&segs[0])
+                || (def.kind == "module"
+                    && f.def_mod.is_some_and(|dm| {
+                        resolved_matches_mod(
+                            resolve_rust_segs(&segs[..=0], ctx.file_mod, crate_ref).as_ref(),
+                            dm,
+                        )
+                    }))
+        } else {
+            let prefix = &segs[..i];
+            let matched_module = f.def_mod.is_some_and(|dm| {
+                resolved_matches_mod(
+                    resolve_rust_segs(prefix, ctx.file_mod, crate_ref).as_ref(),
+                    dm,
+                )
+            });
+            let matched_mod_self = def.kind == "module"
+                && f.def_mod.is_some_and(|dm| {
+                    resolved_matches_mod(
+                        resolve_rust_segs(&segs[..=i], ctx.file_mod, crate_ref).as_ref(),
+                        dm,
+                    )
+                });
+            let matched_module_alias =
+                prefix.len() == 1 && ctx.imp_binding.module_aliases.contains(&prefix[0]);
+            let matched_db = f.db_lines.is_some_and(|ls| ls.contains(&seg_line));
+            matched_module || matched_mod_self || matched_module_alias || matched_db
+        };
+        if matched {
+            if is_name_shadowed(&state.shadow_stack, new_name) {
+                conflicts.push(RefactorConflict::at(
+                    "name_collision",
+                    path,
+                    Some(seg_line),
+                    format!(
+                        "renaming `{}` to `{new_name}` conflicts with local `{new_name}`",
+                        def.name
+                    ),
+                ));
+            }
+            let span = (seg_node.start_byte(), seg_node.end_byte());
+            if state.visited.insert(span) {
+                state
+                    .out_edits
+                    .push((span.0, span.1, seg_line, new_name.to_string()));
+            }
+        }
+    }
 }
 
 pub(super) fn should_rename_ident(
@@ -1631,8 +1885,11 @@ pub(super) fn should_rename_ident(
     let line = node.start_position().row + 1;
     let kind = node.kind();
 
-    // Always match the exact definition identifier at def.line.
-    if is_def_file && line == def.line && is_decl_identifier(node) {
+    // Always match the exact definition identifier at def.line (or any overload line).
+    if is_def_file
+        && (line == def.line || f.overload_lines.contains(&line))
+        && is_decl_identifier(node)
+    {
         return true;
     }
 
@@ -1705,16 +1962,18 @@ pub(super) fn should_rename_ident(
     }
 
     // Non-member module/top-level symbol:
-    // Check `module_alias.symbol` in Python/JS/TS (`mod.helper()`).
+    // Check `module_alias.symbol` in Python/JS/TS/Go (`mod.helper()`).
     if matches!(
         lang,
-        CodeLang::Python | CodeLang::Ts | CodeLang::Tsx | CodeLang::Js
+        CodeLang::Python | CodeLang::Ts | CodeLang::Tsx | CodeLang::Js | CodeLang::Go
     ) && let Some(p) = node.parent()
         && ((p.kind() == "member_expression" && p.child_by_field_name("property") == Some(node))
-            || (p.kind() == "attribute" && p.child_by_field_name("attribute") == Some(node)))
+            || (p.kind() == "attribute" && p.child_by_field_name("attribute") == Some(node))
+            || (p.kind() == "selector_expression" && p.child_by_field_name("field") == Some(node)))
     {
         return p
             .child_by_field_name("object")
+            .or_else(|| p.child_by_field_name("operand"))
             .is_some_and(|o| imp_binding.module_aliases.contains(node_text(o, bytes)));
     }
 
@@ -1757,11 +2016,89 @@ pub(super) fn collect_scope_bindings(
     bytes: &[u8],
     out: &mut HashSet<String>,
 ) {
-    // Collect parameters of this function/closure first.
-    if let Some(params) = scope_node.child_by_field_name("parameters") {
+    // Collect parameters of this function/closure/catch_clause first.
+    if let Some(params) = scope_node
+        .child_by_field_name("parameters")
+        .or_else(|| scope_node.child_by_field_name("parameter"))
+    {
         collect_pattern_idents(params, bytes, out);
     }
-    // Walk immediate body statements without crossing into nested functions.
+    if scope_node.kind() == "match_arm" {
+        if let Some(pat) = scope_node.child_by_field_name("pattern") {
+            collect_pattern_idents(pat, bytes, out);
+        }
+        return;
+    }
+    if matches!(
+        scope_node.kind(),
+        "list_comprehension"
+            | "dictionary_comprehension"
+            | "set_comprehension"
+            | "generator_expression"
+    ) {
+        let mut cur = scope_node.walk();
+        for ch in scope_node.children(&mut cur) {
+            if ch.kind() == "for_in_clause"
+                && let Some(left) = ch.child_by_field_name("left")
+            {
+                collect_pattern_idents(left, bytes, out);
+            }
+        }
+        return;
+    }
+    if lang == CodeLang::Rust
+        && scope_node.kind() == "block"
+        && let Some(parent) = scope_node.parent()
+    {
+        if parent.kind() == "for_expression"
+            && parent.child_by_field_name("body") == Some(scope_node)
+            && let Some(pat) = parent.child_by_field_name("pattern")
+        {
+            collect_pattern_idents(pat, bytes, out);
+        } else if matches!(parent.kind(), "if_expression" | "while_expression")
+            && parent
+                .child_by_field_name("consequence")
+                .or_else(|| parent.child_by_field_name("body"))
+                == Some(scope_node)
+            && let Some(cond) = parent.child_by_field_name("condition")
+        {
+            walk_ast(cond, |cn| {
+                if cn.kind() == "let_condition"
+                    && let Some(pat) = cn.child_by_field_name("pattern")
+                {
+                    collect_pattern_idents(pat, bytes, out);
+                }
+                true
+            });
+        }
+    }
+    if matches!(lang, CodeLang::Ts | CodeLang::Tsx | CodeLang::Js)
+        && scope_node.kind() == "statement_block"
+        && let Some(parent) = scope_node.parent()
+        && matches!(parent.kind(), "for_in_statement" | "for_statement")
+        && parent.child_by_field_name("body") == Some(scope_node)
+    {
+        if let Some(left) = parent.child_by_field_name("left") {
+            collect_pattern_idents(left, bytes, out);
+        }
+        if let Some(init) = parent.child_by_field_name("initializer")
+            && init.kind() == "lexical_declaration"
+        {
+            collect_pattern_idents(init, bytes, out);
+        }
+    }
+
+    let is_js_fn_scope = matches!(lang, CodeLang::Ts | CodeLang::Tsx | CodeLang::Js)
+        && matches!(
+            scope_node.kind(),
+            "function_declaration"
+                | "function_expression"
+                | "arrow_function"
+                | "method_definition"
+                | "generator_function_declaration"
+        );
+
+    // Walk immediate body statements without crossing into nested functions or inner blocks.
     let body = scope_node.child_by_field_name("body").unwrap_or(scope_node);
     walk_ast(body, |n| {
         let k = n.kind();
@@ -1773,12 +2110,32 @@ pub(super) fn collect_scope_bindings(
                     | "function_declaration"
                     | "arrow_function"
                     | "function_expression"
+                    | "method_definition"
                     | "function_definition"
+                    | "method_declaration"
+                    | "func_literal"
             )
         {
             if let Some(fn_name) = n.child_by_field_name("name") {
                 out.insert(node_text(fn_name, bytes).to_string());
             }
+            return false;
+        }
+        if n != body
+            && matches!(
+                k,
+                "block"
+                    | "match_arm"
+                    | "list_comprehension"
+                    | "dictionary_comprehension"
+                    | "set_comprehension"
+                    | "generator_expression"
+                    | "catch_clause"
+            )
+        {
+            return false;
+        }
+        if n != body && k == "statement_block" && !is_js_fn_scope {
             return false;
         }
         match lang {
@@ -1787,17 +2144,20 @@ pub(super) fn collect_scope_bindings(
                     && let Some(pat) = n.child_by_field_name("pattern")
                 {
                     collect_pattern_idents(pat, bytes, out);
-                } else if k == "for_expression"
-                    && let Some(pat) = n.child_by_field_name("pattern")
-                {
-                    collect_pattern_idents(pat, bytes, out);
                 }
             }
             CodeLang::Ts | CodeLang::Tsx | CodeLang::Js => {
-                if matches!(k, "variable_declarator" | "for_in_statement")
-                    && let Some(pat) = n
-                        .child_by_field_name("name")
-                        .or_else(|| n.child_by_field_name("left"))
+                if k == "lexical_declaration" && is_js_fn_scope && n.parent() != Some(body) {
+                    return false;
+                }
+                if k == "variable_declarator"
+                    && let Some(pat) = n.child_by_field_name("name")
+                {
+                    collect_pattern_idents(pat, bytes, out);
+                } else if k == "for_in_statement"
+                    && let Some(kind_tok) = n.child_by_field_name("kind")
+                    && node_text(kind_tok, bytes) == "var"
+                    && let Some(pat) = n.child_by_field_name("left")
                 {
                     collect_pattern_idents(pat, bytes, out);
                 }
@@ -1813,7 +2173,18 @@ pub(super) fn collect_scope_bindings(
                     collect_pattern_idents(left, bytes, out);
                 }
             }
-            CodeLang::Go | CodeLang::Java => {}
+            CodeLang::Go => {
+                if k == "short_var_declaration"
+                    && let Some(left) = n.child_by_field_name("left")
+                {
+                    collect_pattern_idents(left, bytes, out);
+                } else if k == "var_spec"
+                    && let Some(name) = n.child_by_field_name("name")
+                {
+                    collect_pattern_idents(name, bytes, out);
+                }
+            }
+            CodeLang::Java => {}
         }
         true
     });
@@ -1821,7 +2192,10 @@ pub(super) fn collect_scope_bindings(
 
 pub(super) fn collect_pattern_idents(node: Node<'_>, bytes: &[u8], out: &mut HashSet<String>) {
     let k = node.kind();
-    if k == "identifier" {
+    if matches!(
+        k,
+        "identifier" | "shorthand_property_identifier_pattern" | "shorthand_field_identifier"
+    ) {
         out.insert(node_text(node, bytes).to_string());
         return;
     }

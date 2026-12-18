@@ -446,12 +446,12 @@ use graph::{
 };
 use rename::{
     ImportBinding, ImportMatchCtx, collect_file_declarations, collect_rust_use_def_refs,
-    is_decl_identifier, is_top_decl_kind, plan_rename,
+    is_top_decl_kind, plan_rename,
 };
 use transfer::{
     RustCrate, RustModPath, discover_rust_crates, extend_rust_path_segs, flatten_rust_path_nodes,
-    js_import_sources, plan_dissolve, plan_move, python_module_name, resolve_python_from,
-    resolve_rust_segs, rust_crate_for_file, rust_module_path, strip_quotes,
+    js_import_sources, plan_dissolve, plan_move, python_module_name, resolve_python_from_in_files,
+    resolve_rust_segs, resolved_matches_mod, rust_crate_for_file, rust_module_path, strip_quotes,
 };
 
 /// Compute a 100% read-only workspace refactor plan (`rename`, `move`, or `dissolve`).
