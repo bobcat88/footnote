@@ -188,7 +188,7 @@ fn lock_file(path: &Path) -> Result<std::fs::File> {
 }
 
 /// Read-modify-write `.roots.json` (folder to database file name) under its own lock, so two `corpora index` runs never
-/// drop each other's entry (#623). The map is re-read under the lock; a missing or broken file reads as empty.
+/// drop each other's entry (#623). The map is re-read under the lock; a missing file reads as empty, a broken one is an error.
 #[cfg(feature = "library")]
 fn update_roots<T>(
     dir: &Path,
@@ -197,10 +197,13 @@ fn update_roots<T>(
     let path = dir.join(".roots.json");
     footnote_core::no_links(&path)?;
     let _lock = lock_file(&dir.join(".roots.json.lock"))?;
-    let mut roots: std::collections::BTreeMap<String, String> = std::fs::read(&path)
-        .ok()
-        .and_then(|b| serde_json::from_slice(&b).ok())
-        .unwrap_or_default();
+    // A missing file is an empty map; an unreadable or unparsable one is an error and is left as it is.
+    let mut roots: std::collections::BTreeMap<String, String> = match std::fs::read(&path) {
+        Ok(b) => serde_json::from_slice(&b)
+            .with_context(|| format!("{} is not valid JSON; fix or remove it", path.display()))?,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Default::default(),
+        Err(e) => return Err(e.into()),
+    };
     let out = f(&mut roots);
     crate::atomic::write_bytes_atomic(&path, &serde_json::to_vec_pretty(&roots)?)?;
     Ok(out)
@@ -760,6 +763,8 @@ pub fn corpora_index_with(
     })?;
     let db = dir.join(&filename);
     footnote_core::no_links(&db)?;
+    // Same lock as `docs` entries (`lock_entry`): an index never runs beside an embed or a remove of this database.
+    let db_lock = lock_file(&db.with_extension("lock"))?;
     let mut job = footnote_core::jobs::Job::start(state, "library.index", &slug, "files")?;
     let existing_db = db.is_file();
     let target = if existing_db {
@@ -834,6 +839,7 @@ pub fn corpora_index_with(
     }
 
     register(state, &db)?;
+    drop(db_lock); // the embed worker takes the same lock
     let embedding = if no_embed {
         json!("skipped")
     } else {
@@ -1857,6 +1863,18 @@ fn code(_: &Path, _: &str, _: usize, _: &FindTiming) -> Value {
 
 #[cfg(test)]
 mod tests {
+    #[cfg(feature = "library")]
+    #[test]
+    fn update_roots_refuses_a_broken_map_and_leaves_it_alone() {
+        let t = tempfile::tempdir().unwrap();
+        let path = t.path().join(".roots.json");
+        std::fs::write(&path, b"{not json").unwrap();
+        assert!(super::update_roots(t.path(), |r| r.insert("a".into(), "a.db".into())).is_err());
+        assert_eq!(std::fs::read(&path).unwrap(), b"{not json");
+        std::fs::remove_file(&path).unwrap();
+        assert!(super::update_roots(t.path(), |r| r.insert("a".into(), "a.db".into())).is_ok());
+    }
+
     /// #601: transient DBs are skipped for persistent state, but registered when `state_dir` is also transient/isolated.
     #[test]
     fn transient_db_is_skipped_only_for_non_transient_state() {

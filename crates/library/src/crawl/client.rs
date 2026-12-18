@@ -1,4 +1,4 @@
-use super::discovery::{inventory, robots, sitemap};
+use super::discovery::{Guard, inventory, robots, sitemap};
 use super::html::extract_page_text;
 use super::transport::{
     Fetch, FetchedPage, agent_for, call_validated, fetch, is_loopback_host, page, pinned_host_for,
@@ -123,8 +123,25 @@ impl Client {
         let Ok(scope) = Url::parse(scope) else {
             return (Vec::new(), Vec::new());
         };
+        // Nothing to add: the sitemap is not fetched for a request that cannot use it.
+        if room == 0 {
+            return (Vec::new(), Vec::new());
+        }
         let allow_loopback = is_loopback_host(&scope);
         let pinned = pinned_host_for(&scope).map(|h| vec![h]);
+        // robots.txt unreadable: RFC 9309 means disallow all, so not even the sitemap is fetched.
+        let Ok(rules) = robots(
+            self.agent(allow_loopback),
+            &scope,
+            allow_loopback,
+            pinned.as_deref(),
+        ) else {
+            return (Vec::new(), Vec::new());
+        };
+        let delay = rules
+            .as_ref()
+            .and_then(|r| r.delay)
+            .map(Duration::from_secs_f32);
         let queue = seeds
             .into_iter()
             .chain(sitemap(
@@ -133,7 +150,11 @@ impl Client {
                 allow_loopback,
                 pinned.as_deref(),
                 1,
-                None,
+                delay,
+                Guard {
+                    robots: rules.as_ref(),
+                    scope: Some(&scope),
+                },
             ))
             .collect();
         self.fetch_new(&scope, known, queue, room, true, allow_loopback)
@@ -155,9 +176,25 @@ impl Client {
         let allow_loopback = is_loopback_host(&scope);
         let pinned = pinned_host_for(&scope).map(|h| vec![h]);
         let agent = self.agent(allow_loopback);
+        if cap == 0 {
+            return Vec::new();
+        }
+        let Ok(rules) = robots(agent, &scope, allow_loopback, pinned.as_deref()) else {
+            return Vec::new();
+        };
+        let delay = rules
+            .as_ref()
+            .and_then(|r| r.delay)
+            .map(Duration::from_secs_f32);
+        let guard = Guard {
+            robots: rules.as_ref(),
+            scope: Some(&scope),
+        };
         let mut queue: VecDeque<Url> = VecDeque::new();
         let max_candidates = cap.saturating_mul(4);
-        if let Some((objects, base)) = inventory(agent, &scope, allow_loopback, pinned.as_deref()) {
+        if let Some((objects, base)) =
+            inventory(agent, &scope, allow_loopback, pinned.as_deref(), guard)
+        {
             queue.extend(
                 crate::miss::resolve(&objects, query, &base, usize::MAX)
                     .into_iter()
@@ -179,7 +216,15 @@ impl Client {
             },
             || {
                 crate::miss::rank_urls(
-                    &sitemap(agent, &scope, allow_loopback, pinned.as_deref(), 1, None),
+                    &sitemap(
+                        agent,
+                        &scope,
+                        allow_loopback,
+                        pinned.as_deref(),
+                        1,
+                        delay,
+                        guard,
+                    ),
                     query,
                     usize::MAX,
                 )

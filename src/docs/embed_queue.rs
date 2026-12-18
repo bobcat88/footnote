@@ -642,6 +642,7 @@ pub fn embed(state: &Path, dbs: &[PathBuf], models: &[PathBuf]) -> Result<Value>
         .open(&lock_path)?;
     let mut done = Vec::new();
     let mut current_effort = None;
+    let mut retries: std::collections::HashMap<PathBuf, u8> = std::collections::HashMap::new();
     loop {
         match lock.try_lock() {
             Ok(()) => {}
@@ -660,14 +661,27 @@ pub fn embed(state: &Path, dbs: &[PathBuf], models: &[PathBuf]) -> Result<Value>
                 paused = true;
                 break;
             }
+            // Serialised with `add`, `refresh`, `remove` and `corpora index` on this database.
+            let entry_lock = super::store::lock_entry(&db)?;
             let out = embed_one(state, &db, models, &mut current_effort);
             let stopped_for_pause = out["paused"] == true;
+            // A concurrent write may have added chunks after the embed pass read them: keep the library queued.
+            let left_unembedded =
+                out["ok"] == true && !stopped_for_pause && queue_counts(&db).1 > 0;
+            drop(entry_lock);
+            let tries = retries.entry(db.clone()).or_insert(0);
+            let retry_later = left_unembedded && *tries < 2;
+            if retry_later {
+                *tries += 1;
+            }
             done.push(out);
             if stopped_for_pause {
                 paused = true;
                 break;
             }
-            with_queue(state, |q| q.retain(|e| e.1 != db))?;
+            if !retry_later {
+                with_queue(state, |q| q.retain(|e| e.1 != db))?;
+            }
         }
         lock.unlock()?;
         if paused || is_paused(state) {

@@ -224,6 +224,7 @@ fn prepare(out: &Path, o: &Options) -> Result<Prepared> {
             concurrency: level,
             max_pages: o.max_pages,
         },
+        robots.as_ref(),
     );
     Ok(Prepared {
         start,

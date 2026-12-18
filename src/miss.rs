@@ -76,10 +76,16 @@ pub fn rescue(db: &Path, query: &str, room: usize) -> Vec<String> {
 /// Whether the query names this docs entry: a word of it (3 letters or more) is part of the database's file name or of the
 /// address of the site it was crawled from. A live fetch for a library of many corpora goes only to these (#670).
 pub fn names(db: &Path, query: &str) -> bool {
+    // The entry is `<site>/<version>.db`: the site is the folder, the stem is only a version such as `latest`.
     let mut haystack = db
-        .file_stem()
+        .parent()
+        .and_then(Path::file_name)
         .map(|s| s.to_string_lossy().to_lowercase())
         .unwrap_or_default();
+    if let Some(stem) = db.file_stem() {
+        haystack.push(' ');
+        haystack.push_str(&stem.to_string_lossy().to_lowercase());
+    }
     if let Ok(bytes) = std::fs::read(db.with_extension("pages").join("refresh.json"))
         && let Ok(side) = serde_json::from_slice::<Sidecar>(&bytes)
     {
@@ -95,6 +101,17 @@ pub fn names(db: &Path, query: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_site_folder_names_the_entry_not_its_version_file() {
+        let t = tempfile::tempdir().unwrap();
+        let db = t.path().join("pytest").join("latest.db");
+        assert!(names(&db, "how does pytest fixture scope work"));
+        assert!(!names(
+            &t.path().join("django").join("stable.db"),
+            "latest release notes"
+        ));
+    }
 
     #[test]
     fn a_query_names_the_docs_entry_it_mentions() {

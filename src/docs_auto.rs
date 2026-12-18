@@ -555,6 +555,8 @@ fn sync_approved_with(
             store
                 .projects
                 .get(&key)
+                // Hosts count as approved only while the project's consent is a recorded yes.
+                .filter(|p| p.consent == Some(true))
                 .map(|p| p.hosts.clone())
                 .unwrap_or_default(),
         ))

@@ -116,12 +116,13 @@ pub(super) fn page_key(u: &Url) -> String {
 pub(super) fn links(text: &str, base: &Url) -> Vec<Url> {
     static HREF: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
     let re = HREF.get_or_init(|| {
-        regex::Regex::new(r#"(?:href=["']([^"'#][^"']*)["']|\]\((https?://[^)\s]+|/[^)\s]*)\))"#)
+        regex::Regex::new(r#"(?:href=["']([^"'#][^"']*)["']|\]\(([^)\s#][^)\s]*)\))"#)
             .expect("valid pattern")
     });
     re.captures_iter(text)
         .filter_map(|c| c.get(1).or_else(|| c.get(2)))
         .filter_map(|m| base.join(m.as_str()).ok())
+        .filter(|u| matches!(u.scheme(), "http" | "https"))
         .map(normalize)
         .collect()
 }

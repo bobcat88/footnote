@@ -257,6 +257,7 @@ impl WarmWorker {
         };
         self.docs_processed += 1;
         let result: Extraction = serde_json::from_str(&line).context(TransientExtraction)?;
+        reject_missing_import(&line)?;
         finalize_extraction(result)
     }
 }
@@ -396,8 +397,22 @@ fn extract_one_shot(python: &Path, dir: &Path, source: &Path) -> Result<Extracti
     if !status.success() || fs::metadata(&output)?.len() > MAX_OUTPUT_BYTES as u64 {
         bail!("extractor failed or exceeded output limit");
     }
-    let result: Extraction = serde_json::from_slice(&fs::read(output)?)?;
+    let raw = fs::read(output)?;
+    let result: Extraction = serde_json::from_slice(&raw)?;
+    reject_missing_import(&String::from_utf8_lossy(&raw))?;
     finalize_extraction(result)
+}
+
+/// A helper that failed on a missing Python module judged the environment, not the document.
+fn reject_missing_import(raw: &str) -> Result<()> {
+    let missing = serde_json::from_str::<serde_json::Value>(raw)
+        .ok()
+        .and_then(|v| v.get("error")?.as_str().map(str::to_owned))
+        .is_some_and(|e| e == "ImportError" || e == "ModuleNotFoundError");
+    if missing {
+        return Err(anyhow::anyhow!("extractor dependency missing").context(TransientExtraction));
+    }
+    Ok(())
 }
 
 fn try_extract_warm(python: &Path, source: &Path, timeout: Duration) -> Option<Result<Extraction>> {
@@ -484,7 +499,7 @@ fn run_pdf_child(
 ) -> Result<PdfEnvelope> {
     cmd.stdin(Stdio::null())
         .stderr(Stdio::null())
-        .stdout(fs::File::create(output)?);
+        .stdout(fs::File::create(output).context(TransientExtraction)?);
     let mut child = cmd
         .spawn()
         .context("spawning PDF extractor")
@@ -504,10 +519,10 @@ fn run_pdf_child(
 }
 
 fn extract_pdf_isolated(exe: &Path, bytes: &[u8]) -> Result<crate::pdf::PdfOutcome> {
-    let scratch = footnote_core::scratch_dir()?;
-    let dir = tempfile::tempdir_in(scratch)?;
+    let scratch = footnote_core::scratch_dir().context(TransientExtraction)?;
+    let dir = tempfile::tempdir_in(scratch).context(TransientExtraction)?;
     let source = dir.path().join("snapshot.pdf");
-    fs::write(&source, bytes)?;
+    fs::write(&source, bytes).context(TransientExtraction)?;
     let mut cmd = Command::new(exe);
     cmd.arg("pdf-extract").arg(&source);
     // Untrusted bytes: no agent credentials, only the variables PDFium discovery reads.
@@ -584,6 +599,18 @@ fn extract_with_python(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_missing_python_module_is_transient_but_a_bad_document_is_not() {
+        for error in ["ImportError", "ModuleNotFoundError"] {
+            let raw =
+                format!(r#"{{"status":"failed","error":"{error}","extractor":"x","pages":[]}}"#);
+            let err = reject_missing_import(&raw).unwrap_err();
+            assert!(is_transient(&err), "{error}");
+        }
+        let raw = r#"{"status":"failed","error":"ValueError","extractor":"x","pages":[]}"#;
+        assert!(reject_missing_import(raw).is_ok());
+    }
 
     #[test]
     fn warm_ocr_scope_toggles_thread_local_and_cleans_up() {
