@@ -880,10 +880,12 @@ pub fn write(root: &Path, yes: bool) -> Result<Value> {
             (Some(c), _) if !yes => ("preview", Some(c)),
             (Some(c), _) => {
                 use std::io::Write;
+                let target = root.join(file);
+                footnote_core::no_links(&target)?;
                 let mut f = std::fs::OpenOptions::new()
                     .write(true)
                     .create_new(true)
-                    .open(root.join(file))?;
+                    .open(&target)?;
                 f.write_all(c.as_bytes())?;
                 ("written", Some(c))
             }

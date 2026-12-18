@@ -2,6 +2,7 @@
 //! skills, and registered MCP servers. The static scan reads local files. Optional probes start
 //! user-configured stdio servers. Reports omit file contents, arguments, and environment values.
 
+use crate::home::canonical_subdir_of_home;
 use anyhow::{Context, Result};
 use footnote_core::{portable, tokens_est};
 use serde_json::{Value, json};
@@ -421,6 +422,16 @@ fn resolve_probe_program(
     if program.file_name() != Some(program.as_os_str()) {
         return None;
     }
+    // A bare name (no extension on Windows) goes through the shared resolver: absolute PATH dirs only, validated PATHEXT.
+    if !cfg!(windows) || program.extension().is_none() {
+        let joined = std::env::join_paths(path).ok()?;
+        return footnote_core::resolve_on_path(
+            command,
+            &joined,
+            std::env::var_os("PATHEXT").as_deref(),
+            &[root], // `path` already dropped the cwd itself (`trusted_probe_dir`)
+        );
+    }
     candidates
         .iter()
         .flat_map(|name| path.iter().map(move |dir| dir.join(name)))
@@ -640,12 +651,6 @@ fn read_probe_tools_list(mut reader: impl std::io::BufRead) -> ProbeOutcome {
         }
     }
     outcome
-}
-
-fn canonical_subdir_of_home(raw: &OsStr, home: &Path) -> Option<PathBuf> {
-    let canon_home = home.canonicalize().ok()?;
-    let canon_dir = Path::new(raw).canonicalize().ok()?;
-    canon_dir.starts_with(&canon_home).then_some(canon_dir)
 }
 
 /// Detect T3 Code isolated Antigravity config directories (`~/.t3/userdata/providers/antigravity/<id>/config`)
