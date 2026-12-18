@@ -18,10 +18,12 @@ use crate::extract::{self, Extraction, Page};
 use anyhow::{Context, Result, bail};
 use pdfium_render::prelude::*;
 use std::{
+    collections::HashSet,
     ffi::OsStr,
     fs,
     path::{Path, PathBuf},
-    sync::OnceLock,
+    sync::{Mutex, OnceLock},
+    time::SystemTime,
 };
 
 pub const PDF_EXTRACTOR: &str = "native-pdfium-v1";
@@ -138,14 +140,7 @@ fn load_pdfium_with<T>(
     for path in candidates {
         if plugin_candidate.as_deref() == Some(path.as_path())
             && let Some(state_dir) = state
-            && let Err(err) = footnote_core::plugin_verify::verify_single_file_plugin_at(
-                state_dir,
-                PDFIUM_PLUGIN_ID,
-                PDFIUM_ABI_VERSION,
-                env!("CARGO_PKG_VERSION"),
-                &path,
-                policy_file.clone(),
-            )
+            && let Err(err) = verify_plugin_pdfium_cached_at(state_dir, &path, policy_file.clone())
         {
             if err.is_policy_refusal() {
                 eprintln!(
@@ -229,13 +224,86 @@ fn is_safe_library_path(path: &Path) -> bool {
         && std::fs::symlink_metadata(path).is_ok_and(|m| m.is_file())
 }
 
+#[derive(Hash, PartialEq, Eq)]
+struct PdfiumVerifyKey {
+    state: PathBuf,
+    lib_path: PathBuf,
+    lib_len: u64,
+    lib_mtime: SystemTime,
+    receipt_bytes: Vec<u8>,
+}
+
+fn pdfium_verify_cache() -> &'static Mutex<HashSet<PdfiumVerifyKey>> {
+    static CACHE: OnceLock<Mutex<HashSet<PdfiumVerifyKey>>> = OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(HashSet::new()))
+}
+
+#[cfg(test)]
+fn pdfium_verify_cache_misses_counter() -> &'static std::sync::atomic::AtomicUsize {
+    static MISSES: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+    &MISSES
+}
+
+#[cfg(test)]
+fn pdfium_verify_cache_misses() -> usize {
+    pdfium_verify_cache_misses_counter().load(std::sync::atomic::Ordering::Relaxed)
+}
+
 /// Verify `<state>/plugins/pdfium/<lib>` against company policy, its `installed.json` receipt
 /// (id, ABI, engine version, platform), symlink safety, and its recorded SHA-256 without writing.
-fn verify_plugin_pdfium_at(
+/// Policy and symlink checks run on every call; the expensive library SHA-256 is cached once per
+/// process keyed on library size/mtime and the exact receipt bytes.
+fn verify_plugin_pdfium_cached_at(
     state: &Path,
     lib_path: &Path,
     policy_file: Option<PathBuf>,
-) -> std::result::Result<(), String> {
+) -> std::result::Result<(), footnote_core::plugin_verify::VerifyPluginError> {
+    use footnote_core::plugin_verify::{VerifyPluginError, check_plugin_policy_at};
+    check_plugin_policy_at(policy_file.clone(), PDFIUM_PLUGIN_ID)
+        .map_err(VerifyPluginError::Policy)?;
+    footnote_core::no_links(lib_path)
+        .with_context(|| format!("plugin {PDFIUM_PLUGIN_ID} path failed symlink check"))
+        .map_err(VerifyPluginError::Other)?;
+    let meta = std::fs::symlink_metadata(lib_path)
+        .with_context(|| format!("{} is missing", lib_path.display()))
+        .map_err(VerifyPluginError::Other)?;
+    if !meta.is_file() {
+        return Err(VerifyPluginError::Other(anyhow::anyhow!(
+            "{} is not a regular file",
+            lib_path.display()
+        )));
+    }
+    let receipt_path = state
+        .join("plugins")
+        .join(PDFIUM_PLUGIN_ID)
+        .join("installed.json");
+    const MAX_RECEIPT_BYTES: u64 = 65_536;
+    let receipt_bytes = footnote_core::no_links(&receipt_path)
+        .ok()
+        .and_then(|()| std::fs::symlink_metadata(&receipt_path).ok())
+        .filter(|m| m.is_file() && m.len() <= MAX_RECEIPT_BYTES)
+        .and_then(|_| std::fs::read(&receipt_path).ok());
+    let cache_key = meta
+        .modified()
+        .ok()
+        .zip(receipt_bytes)
+        .map(|(lib_mtime, receipt_bytes)| PdfiumVerifyKey {
+            state: state.to_path_buf(),
+            lib_path: lib_path.to_path_buf(),
+            lib_len: meta.len(),
+            lib_mtime,
+            receipt_bytes,
+        });
+    if let Some(key) = &cache_key
+        && pdfium_verify_cache()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .contains(key)
+    {
+        return Ok(());
+    }
+    #[cfg(test)]
+    pdfium_verify_cache_misses_counter().fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     footnote_core::plugin_verify::verify_single_file_plugin_at(
         state,
         PDFIUM_PLUGIN_ID,
@@ -243,9 +311,27 @@ fn verify_plugin_pdfium_at(
         env!("CARGO_PKG_VERSION"),
         lib_path,
         policy_file,
-    )
-    .map(|_| ())
-    .map_err(|e| e.to_string())
+    )?;
+    if let Some(key) = cache_key {
+        let mut cache = pdfium_verify_cache()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if cache.len() >= 16 {
+            cache.clear();
+        }
+        cache.insert(key);
+    }
+    Ok(())
+}
+
+/// Verify `<state>/plugins/pdfium/<lib>` against company policy, its `installed.json` receipt
+/// (id, ABI, engine version, platform), symlink safety, and its recorded SHA-256 without writing.
+fn verify_plugin_pdfium_at(
+    state: &Path,
+    lib_path: &Path,
+    policy_file: Option<PathBuf>,
+) -> std::result::Result<(), String> {
+    verify_plugin_pdfium_cached_at(state, lib_path, policy_file).map_err(|e| e.to_string())
 }
 
 fn try_bind_path(path: &Path) -> Option<Pdfium> {
@@ -1335,6 +1421,53 @@ mod tests {
         if try_create_file_link(&outside, &linked_lib) {
             assert!(verify_plugin_pdfium_at(&state, &linked_lib, missing_policy).is_err());
         }
+    }
+
+    #[test]
+    fn verify_plugin_pdfium_cached_hits_once_and_rechecks_receipt_and_policy() {
+        let dir = tempfile::tempdir().unwrap();
+        let base = std::fs::canonicalize(dir.path()).unwrap();
+        let state = base.join("state");
+        let plugin_dir = state.join("plugins").join(PDFIUM_PLUGIN_ID);
+        fs::create_dir_all(&plugin_dir).unwrap();
+        let lib_path = plugin_dir.join("fake_pdfium.bin");
+        let payload = b"cached-pdfium-test-bytes";
+        fs::write(&lib_path, payload).unwrap();
+        let sha256 = footnote_core::hash(payload);
+        let receipt_path = plugin_dir.join("installed.json");
+        let write_receipt = |hash: &str| {
+            let receipt = serde_json::json!({
+                "id": PDFIUM_PLUGIN_ID,
+                "version": env!("CARGO_PKG_VERSION"),
+                "abi_version": PDFIUM_ABI_VERSION,
+                "platform": footnote_search::device::current_platform(),
+                "sha256": hash,
+                "installed_at": "2026-11-01T00:00:00Z",
+            });
+            fs::write(&receipt_path, serde_json::to_vec(&receipt).unwrap()).unwrap();
+        };
+        let missing_policy = Some(base.join("missing-policy.json"));
+        write_receipt(&sha256);
+
+        let misses_before = pdfium_verify_cache_misses();
+        assert!(verify_plugin_pdfium_cached_at(&state, &lib_path, missing_policy.clone()).is_ok());
+        assert_eq!(pdfium_verify_cache_misses(), misses_before + 1);
+        // Second call with identical file + receipt must hit the cache.
+        assert!(verify_plugin_pdfium_cached_at(&state, &lib_path, missing_policy.clone()).is_ok());
+        assert_eq!(pdfium_verify_cache_misses(), misses_before + 1);
+        // Overwriting receipt with wrong hash (same length) must miss and fail.
+        write_receipt(&"0".repeat(64));
+        assert!(verify_plugin_pdfium_cached_at(&state, &lib_path, missing_policy.clone()).is_err());
+        assert_eq!(pdfium_verify_cache_misses(), misses_before + 2);
+        // Adding a forbid policy must fail closed even when receipt & hash match again.
+        write_receipt(&sha256);
+        let policy_path = base.join("policy.json");
+        fs::write(
+            &policy_path,
+            r#"{"plugins": {"pdfium": {"action": "forbid", "reason": "blocked"}}}"#,
+        )
+        .unwrap();
+        assert!(verify_plugin_pdfium_cached_at(&state, &lib_path, Some(policy_path)).is_err());
     }
 
     #[test]

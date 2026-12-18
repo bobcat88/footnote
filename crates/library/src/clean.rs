@@ -11,6 +11,10 @@ const MAX_LINK_NESTING: usize = 32;
 pub fn search_markdown(md: &str) -> String {
     let mut out = String::with_capacity(md.len());
     let mut fence = false;
+    let mut close_bracket = Vec::new();
+    let mut bracket_stack = Vec::new();
+    let mut close_paren = Vec::new();
+    let mut paren_stacks = [Vec::new(), Vec::new()];
     for line in md.lines() {
         let t = line.trim_start();
         if t.starts_with("```") || t.starts_with("~~~") {
@@ -26,8 +30,9 @@ pub fn search_markdown(md: &str) -> String {
             }
         } else {
             let bytes = line.as_bytes();
-            let mut close_bracket = vec![usize::MAX; bytes.len()];
-            let mut bracket_stack = Vec::new();
+            close_bracket.clear();
+            close_bracket.resize(bytes.len(), usize::MAX);
+            bracket_stack.clear();
             for (idx, &b) in bytes.iter().enumerate() {
                 match b {
                     b'[' => bracket_stack.push(idx),
@@ -40,9 +45,11 @@ pub fn search_markdown(md: &str) -> String {
                 }
             }
 
-            let mut close_paren = vec![usize::MAX; bytes.len()];
+            close_paren.clear();
+            close_paren.resize(bytes.len(), usize::MAX);
             let mut quote_parity = false;
-            let mut paren_stacks = [Vec::new(), Vec::new()];
+            paren_stacks[0].clear();
+            paren_stacks[1].clear();
             for (idx, &b) in bytes.iter().enumerate() {
                 match b {
                     b'"' => quote_parity = !quote_parity,
