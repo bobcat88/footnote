@@ -237,19 +237,42 @@ pub(super) fn file_mtime(meta: &std::fs::Metadata) -> Option<(i64, u32)> {
 pub(super) const ZSTD_SESSION_WINDOW_LOG: u32 = 27;
 pub(super) const MAX_ZSTD_SESSION_BYTES: u64 = 1 << ZSTD_SESSION_WINDOW_LOG;
 
-pub(super) fn stream_zstd_lines(
-    input: impl Read,
-    limit: u64,
+/// Longest line handed to a parser. Longer lines are skipped, so a file with no newline never grows the buffer.
+pub(super) const MAX_LINE_BYTES: usize = 16 << 20;
+/// Most new bytes one read of an uncompressed file loads; the rest waits for the next run.
+pub(super) const MAX_DELTA_BYTES: u64 = 256 << 20;
+
+/// Hands each line (without its line ending) to `each`, never holding more than `MAX_LINE_BYTES + 1` of one line.
+pub(super) fn each_bounded_line(
+    mut reader: impl BufRead,
     mut each: impl FnMut(&[u8]),
 ) -> Result<()> {
-    let mut decoder = zstd::stream::read::Decoder::new(input)?;
-    decoder.window_log_max(ZSTD_SESSION_WINDOW_LOG)?;
-    let mut reader = std::io::BufReader::new((&mut decoder).take(limit));
     let mut line = Vec::new();
     loop {
         line.clear();
-        if reader.read_until(b'\n', &mut line)? == 0 {
-            break;
+        let n = (&mut reader)
+            .take(MAX_LINE_BYTES as u64 + 1)
+            .read_until(b'\n', &mut line)?;
+        if n == 0 {
+            return Ok(());
+        }
+        if line.last() != Some(&b'\n') && line.len() > MAX_LINE_BYTES {
+            // Too long: drop the rest of it up to the next newline.
+            loop {
+                let buf = reader.fill_buf()?;
+                if buf.is_empty() {
+                    break;
+                }
+                let (used, done) = match buf.iter().position(|&b| b == b'\n') {
+                    Some(i) => (i + 1, true),
+                    None => (buf.len(), false),
+                };
+                reader.consume(used);
+                if done {
+                    break;
+                }
+            }
+            continue;
         }
         if line.last() == Some(&b'\n') {
             line.pop();
@@ -259,6 +282,17 @@ pub(super) fn stream_zstd_lines(
         }
         each(&line);
     }
+}
+
+pub(super) fn stream_zstd_lines(
+    input: impl Read,
+    limit: u64,
+    each: impl FnMut(&[u8]),
+) -> Result<()> {
+    let mut decoder = zstd::stream::read::Decoder::new(input)?;
+    decoder.window_log_max(ZSTD_SESSION_WINDOW_LOG)?;
+    let mut reader = std::io::BufReader::new((&mut decoder).take(limit));
+    each_bounded_line(&mut reader, each)?;
     anyhow::ensure!(
         decoder.read(&mut [0])? == 0,
         "Zstandard session exceeds the {limit}-byte decoded size limit"
@@ -382,11 +416,18 @@ pub(super) fn read_delta<S: DeltaState>(
     }
     st.begin(path);
     f.seek(SeekFrom::Start(offset))?;
-    let mut buf = Vec::with_capacity((len - offset) as usize);
-    (&mut f).take(len - offset).read_to_end(&mut buf)?;
-    let whole = buf.iter().rposition(|&b| b == b'\n').map_or(0, |i| i + 1); // a line still being written waits
-    for line in buf[..whole].split(|&b| b == b'\n') {
-        each(line, st);
+    let want = (len - offset).min(MAX_DELTA_BYTES);
+    let mut buf = Vec::with_capacity(want as usize);
+    (&mut f).take(want).read_to_end(&mut buf)?;
+    let mut whole = buf.iter().rposition(|&b| b == b'\n').map_or(0, |i| i + 1); // a line still being written waits
+    if whole == 0 && want == MAX_DELTA_BYTES {
+        whole = buf.len(); // one line longer than the cap: skip it, or the read would never advance
+        buf.clear();
+    }
+    for line in buf[..whole.min(buf.len())].split(|&b| b == b'\n') {
+        if line.len() <= MAX_LINE_BYTES {
+            each(line, st);
+        }
     }
     let offset = offset + whole as u64;
     *st.mark().offset = offset;

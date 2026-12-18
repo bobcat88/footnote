@@ -35,7 +35,8 @@ pub(super) fn litellm_cache_path() -> Result<PathBuf> {
 
 pub(super) fn load_litellm_cache_with_hash_in(state: &Path) -> Option<(LiteLlmCache, String)> {
     let path = litellm_cache_path_in(state);
-    let bytes = std::fs::read(path).ok()?;
+    footnote_core::no_links(&path).ok()?;
+    let bytes = footnote_core::bounded_read(&path).ok()?;
     let cache: LiteLlmCache = serde_json::from_slice(&bytes).ok()?;
     let hash = footnote_core::hash(&bytes)[..12].to_string();
     Some((cache, hash))

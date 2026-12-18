@@ -36,6 +36,8 @@ struct DiagnoseAgg {
     session_prefix_samples: Vec<u64>,
     reread_files: BTreeMap<String, u64>,
     total_reread_events: u64,
+    /// Zstandard sessions that decode past the size limit: only their first bytes were analyzed.
+    oversized_sessions: u64,
 }
 
 /// Per-session state tracked while streaming transcript lines.
@@ -163,6 +165,7 @@ pub(crate) fn diagnose_with_paths(
         "days": days,
         "from": first,
         "sessions_scanned": agg.sessions_scanned,
+        "oversized_sessions": agg.oversized_sessions,
         "turns_analyzed": agg.turns_analyzed,
         "cache_health": {
             "cache_hit_ratio": cache_hit_ratio,
@@ -201,6 +204,9 @@ pub(crate) fn diagnose_with_paths(
 }
 
 fn analyze_session_file(path: &Path, parse: Parse, first: &str, agg: &mut DiagnoseAgg) {
+    if footnote_core::no_links(path).is_err() {
+        return;
+    }
     let Ok(f) = File::open(path) else {
         return;
     };
@@ -211,8 +217,14 @@ fn analyze_session_file(path: &Path, parse: Parse, first: &str, agg: &mut Diagno
         if decoder.window_log_max(ZSTD_SESSION_WINDOW_LOG).is_err() {
             return;
         }
-        let mut reader = BufReader::new((&mut decoder).take(MAX_ZSTD_SESSION_BYTES));
-        analyze_session_reader(&mut reader, parse, first, agg);
+        {
+            let mut reader = BufReader::new((&mut decoder).take(MAX_ZSTD_SESSION_BYTES));
+            analyze_session_reader(&mut reader, parse, first, agg);
+        }
+        // A byte past the limit means the session was cut short.
+        if !matches!(decoder.read(&mut [0]), Ok(0)) {
+            agg.oversized_sessions += 1;
+        }
     } else {
         let mut reader = BufReader::new(f);
         analyze_session_reader(&mut reader, parse, first, agg);

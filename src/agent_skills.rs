@@ -94,15 +94,20 @@ fn mark_session_untrusted_at(
         return Ok(());
     };
     let dir = root(state);
-    fs::create_dir_all(&dir)?;
+    footnote_core::state::ensure_private_dir(&dir)?;
+    let lock_path = dir.join(TAINT_LOCK);
+    footnote_core::no_links(&lock_path)?;
     let lock = fs::OpenOptions::new()
         .read(true)
         .write(true)
         .create(true)
         .truncate(false)
-        .open(dir.join(TAINT_LOCK))?;
+        .open(&lock_path)?;
     lock.lock()?;
+    // A link swapped in during the wait must not redirect the writes below.
+    footnote_core::no_links(&lock_path)?;
     let path = dir.join(TAINT_FILE);
+    footnote_core::no_links(&path)?;
     let mut sessions: Map<String, Value> = read_json(&path)
         .and_then(|v| v.get("sessions").and_then(Value::as_object).cloned())
         .unwrap_or_default();
@@ -150,7 +155,9 @@ fn mark_session_untrusted_at(
         }
     }
     let bytes = serde_json::to_vec_pretty(&json!({"sessions": sessions}))?;
-    crate::atomic::write_bytes_atomic(&path, &bytes)
+    crate::atomic::write_bytes_atomic(&path, &bytes)?;
+    lock.unlock()?;
+    Ok(())
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -235,12 +242,14 @@ fn check(name: &str, scope: &str) -> Result<String> {
 }
 
 fn sha256(path: &Path) -> Option<String> {
-    let bytes = fs::read(path).ok()?;
+    footnote_core::no_links(path).ok()?;
+    let bytes = footnote_core::bounded_read(path).ok()?;
     Some(footnote_core::hash(&bytes))
 }
 
 fn read_json(path: &Path) -> Option<Value> {
-    serde_json::from_slice(&fs::read(path).ok()?).ok()
+    footnote_core::no_links(path).ok()?;
+    serde_json::from_slice(&footnote_core::bounded_read(path).ok()?).ok()
 }
 
 /// Writes JSON through a temp file and a rename, so a concurrent reader sees the old or the new file, never a torn one.
@@ -260,14 +269,17 @@ struct SkillLock {
 
 fn lock_skill(state: &Path, scope: &str, stem: &str) -> Result<SkillLock> {
     let dir = history(state, scope, stem);
-    fs::create_dir_all(&dir)?;
+    footnote_core::state::ensure_private_dir(&dir)?;
+    let lock_path = dir.join(SKILL_LOCK);
+    footnote_core::no_links(&lock_path)?;
     let file = fs::OpenOptions::new()
         .read(true)
         .write(true)
         .create(true)
         .truncate(false)
-        .open(dir.join(SKILL_LOCK))?;
+        .open(&lock_path)?;
     file.lock()?;
+    footnote_core::no_links(&lock_path)?;
     Ok(SkillLock { _file: file })
 }
 
@@ -1315,6 +1327,7 @@ pub fn drop_version(state: &Path, name: &str, scope: &str) -> Result<Value> {
     let mut meta = read_json(&meta_file)
         .with_context(|| format!("no agent version of `{name}` for scope {scope}"))?;
     let target = live(state, scope, &stem);
+    footnote_core::no_links(&target)?;
     if target.exists() {
         fs::remove_dir_all(&target)?;
     }
@@ -1578,8 +1591,27 @@ pub fn serving(state: &Path, name: &str, project: &str) -> Option<(PathBuf, Stri
     })
 }
 
-/// Rebuilds the `agent` theme from the live agent skills; with none, the theme is off.
+/// Rebuilds the `agent` theme from the live agent skills; with none, the theme is off. One rebuild at a time, across
+/// processes too: two interleaved rebuilds would delete each other's index.
 fn reindex(state: &Path) -> Result<()> {
+    let dir = root(state);
+    footnote_core::state::ensure_private_dir(&dir)?;
+    let lock_path = dir.join(".reindex.lock");
+    footnote_core::no_links(&lock_path)?;
+    let lock = fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(&lock_path)?;
+    lock.lock()?;
+    footnote_core::no_links(&lock_path)?;
+    let built = reindex_locked(state);
+    lock.unlock()?;
+    built
+}
+
+fn reindex_locked(state: &Path) -> Result<()> {
     crate::skills::clear_index(state, THEME)?;
     let mut found = Map::new();
     for m in all(state).into_iter().filter(|m| m["dropped"] == false) {

@@ -21,7 +21,7 @@ pub fn session(path: &Path) -> Result<Value> {
 }
 
 pub(super) fn session_in(state: Option<&Path>, path: &Path) -> Result<Value> {
-    use std::io::{BufRead, Read};
+    use std::io::Read;
 
     if let Some(st) = state {
         let litellm = load_litellm_cache_with_hash_in(st).map(|(c, _)| c);
@@ -77,26 +77,14 @@ pub(super) fn session_in(state: Option<&Path>, path: &Path) -> Result<Value> {
         }
     };
 
+    footnote_core::no_links(path)?;
     let f = std::fs::File::open(path)?;
     let len = f.metadata()?.len();
     if path.extension().is_some_and(|x| x == "zstd") {
         delta::stream_zstd_lines(f.take(len), delta::MAX_ZSTD_SESSION_BYTES, &mut feed_line)?;
     } else {
-        let mut reader = std::io::BufReader::new(f.take(len));
-        let mut line = Vec::new();
-        loop {
-            line.clear();
-            if reader.read_until(b'\n', &mut line)? == 0 {
-                break;
-            }
-            if line.last() == Some(&b'\n') {
-                line.pop();
-            }
-            if line.last() == Some(&b'\r') {
-                line.pop();
-            }
-            feed_line(&line);
-        }
+        let reader = std::io::BufReader::new(f.take(len));
+        delta::each_bounded_line(reader, &mut feed_line)?;
     }
 
     let (idx, first_prompt) = winner

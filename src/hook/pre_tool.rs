@@ -261,6 +261,9 @@ pub(super) fn is_shell_tool(tool: &str) -> bool {
         tool.to_ascii_lowercase().as_str(),
         "bash"
             | "powershell"
+            | "pwsh"
+            | "cmd"
+            | "run_terminal"
             | "exec"
             | "exec_command"
             | "shell"

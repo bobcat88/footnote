@@ -492,6 +492,76 @@ pub(super) fn after_shell_options<'a>(bin: &str, mut args: &'a [String]) -> Opti
 }
 
 #[cfg(feature = "library")]
+#[derive(PartialEq)]
+enum PsFlag {
+    Command,
+    /// `-File` and `-EncodedCommand` run code the parser cannot read.
+    Opaque,
+    Valued,
+    Other,
+}
+
+/// PowerShell accepts `-` or `/`, any case, and any unambiguous prefix of a parameter name.
+#[cfg(feature = "library")]
+fn powershell_flag(arg: &str) -> PsFlag {
+    let name = arg[1..]
+        .split([':', '='])
+        .next()
+        .unwrap_or_default()
+        .to_ascii_lowercase();
+    let is = |full: &str, min: usize| name.len() >= min && full.starts_with(name.as_str());
+    if name.is_empty() {
+        PsFlag::Other
+    } else if is("command", 1) {
+        PsFlag::Command
+    } else if is("file", 1) || is("encodedcommand", 1) || name == "ec" {
+        PsFlag::Opaque
+    } else if is("executionpolicy", 2)
+        || name == "ep"
+        || is("inputformat", 2)
+        || is("outputformat", 1)
+        || is("windowstyle", 1)
+        || is("workingdirectory", 2)
+        || name == "wd"
+        || is("configurationname", 3)
+        || name == "config"
+    {
+        PsFlag::Valued
+    } else {
+        PsFlag::Other
+    }
+}
+
+/// `env -S 'curl url'` re-splits one argument into a command line.
+#[cfg(feature = "library")]
+fn env_split_string(args: &[String]) -> Option<Vec<String>> {
+    let mut i = 0;
+    while let Some(arg) = args.get(i) {
+        let (value, used) = if arg == "-S" || arg == "--split-string" {
+            (args.get(i + 1)?.as_str(), 2)
+        } else if let Some(v) = arg.strip_prefix("--split-string=") {
+            (v, 1)
+        } else if let Some(v) = arg.strip_prefix("-S").filter(|_| !arg.starts_with("--")) {
+            (v, 1)
+        } else if matches!(arg.as_str(), "-u" | "--unset" | "-C" | "--chdir") {
+            i += 2;
+            continue;
+        } else if arg.starts_with('-') && arg != "-" && arg != "--" {
+            i += 1;
+            continue;
+        } else {
+            return None;
+        };
+        let mut words = split_shell_commands(value, ShellSyntax::Posix)
+            .into_iter()
+            .next()?;
+        words.extend(args.get(i + used..)?.iter().cloned());
+        return Some(words);
+    }
+    None
+}
+
+#[cfg(feature = "library")]
 pub(super) fn shell_command_script(syntax: ShellSyntax, mut args: &[String]) -> Option<&[String]> {
     while let Some((arg, rest)) = args.split_first() {
         match syntax {
@@ -510,19 +580,22 @@ pub(super) fn shell_command_script(syntax: ShellSyntax, mut args: &[String]) -> 
                     return None;
                 }
             }
-            ShellSyntax::PowerShell => match arg.to_ascii_lowercase().as_str() {
-                "-c" | "-command" => return Some(rest),
-                "-f" | "-file" | "-e" | "-ec" | "-encodedcommand" => return None,
-                "-executionpolicy" | "-inputformat" | "-outputformat" | "-windowstyle"
-                | "-workingdirectory" | "-configurationname" => {
-                    args = rest.get(1..)?;
-                    continue;
+            ShellSyntax::PowerShell => {
+                if !arg.starts_with(['-', '/']) {
+                    return None;
                 }
-                _ if !arg.starts_with('-') => return None,
-                _ => {}
-            },
+                match powershell_flag(arg) {
+                    PsFlag::Command => return Some(rest),
+                    PsFlag::Opaque => return None,
+                    PsFlag::Valued => {
+                        args = rest.get(1..)?;
+                        continue;
+                    }
+                    PsFlag::Other => {}
+                }
+            }
             ShellSyntax::Cmd => match arg.to_ascii_lowercase().as_str() {
-                "/c" | "/k" => return Some(rest),
+                "/c" | "/k" | "/r" => return Some(rest),
                 _ if !arg.starts_with('/') => return None,
                 _ => {}
             },
@@ -596,6 +669,15 @@ pub(super) fn shell_network_source(mut args: &[String], depth: u8) -> Option<Str
         match name {
             "env" | "sudo" | "command" | "nohup" | "time" | "timeout" | "xargs" | "exec"
             | "nice" | "wsl" => {
+                if name == "env"
+                    && let Some(words) = env_split_string(rest)
+                {
+                    return if depth >= 4 {
+                        Some("shell:env".into())
+                    } else {
+                        shell_network_source(&words, depth + 1)
+                    };
+                }
                 args = after_shell_options(name, rest)?;
                 if name == "timeout" {
                     args = args.get(1..)?;
@@ -614,7 +696,11 @@ pub(super) fn shell_network_source(mut args: &[String], depth: u8) -> Option<Str
             if depth >= 4 {
                 return None;
             }
-            let script = shell_command_script(syntax, rest)?;
+            let Some(script) = shell_command_script(syntax, rest) else {
+                // An encoded or file script is unreadable here, so it counts as untrusted.
+                return (syntax == ShellSyntax::PowerShell && powershell_opaque(rest))
+                    .then(|| format!("shell:{bin}"));
+            };
             // PowerShell treats all remaining arguments as the -Command script.
             if syntax == ShellSyntax::PowerShell && script.len() > 1 {
                 return shell_network_downloader(&script.join(" "), syntax, depth + 1);
@@ -657,6 +743,23 @@ pub(super) fn shell_network_source(mut args: &[String], depth: u8) -> Option<Str
         return external.then(|| format!("shell:{bin}"));
     }
     None
+}
+
+/// True when the first PowerShell parameter that picks a script source is opaque.
+#[cfg(feature = "library")]
+fn powershell_opaque(mut args: &[String]) -> bool {
+    while let Some((arg, rest)) = args.split_first() {
+        if !arg.starts_with(['-', '/']) {
+            return false;
+        }
+        match powershell_flag(arg) {
+            PsFlag::Opaque => return true,
+            PsFlag::Command => return false,
+            PsFlag::Valued => args = rest.get(1..).unwrap_or_default(),
+            PsFlag::Other => args = rest,
+        }
+    }
+    false
 }
 
 #[cfg(feature = "library")]
@@ -750,6 +853,21 @@ fn opaque_exec_source(tool: &str) -> Option<String> {
     // Codex exec can dispatch tools through JavaScript. A shell parser cannot establish its provenance.
     tool.eq_ignore_ascii_case("exec")
         .then(|| "shell:exec".into())
+}
+
+/// One Antigravity tool call: string commands may be JSON-quoted, and `command` may be an argv array.
+#[cfg(feature = "library")]
+fn untrusted_planner_call(name: &str, args: &Value) -> Option<String> {
+    let classify = |key: &str| match &args[key] {
+        Value::Array(_) if is_shell_tool(name) => untrusted_command_value(&args[key]),
+        v => untrusted_tool_source(name, unwrap_transcript_arg(v).as_deref()),
+    };
+    ["CommandLine", "command", "cmd", "script", "input"]
+        .into_iter()
+        .filter(|key| !args[*key].is_null())
+        .find_map(classify)
+        .or_else(|| untrusted_tool_source(name, None))
+        .or_else(|| opaque_exec_source(name))
 }
 
 #[cfg(feature = "library")]
@@ -848,11 +966,7 @@ pub(super) fn scan_untrusted_transcript_in(
             if let Some(calls) = v["tool_calls"].as_array() {
                 for tc in calls {
                     let name = tc["name"].as_str().unwrap_or_default();
-                    let cmd = tc["args"]["CommandLine"]
-                        .as_str()
-                        .and_then(|_| unwrap_transcript_arg(&tc["args"]["CommandLine"]))
-                        .or_else(|| unwrap_transcript_arg(&tc["args"]["command"]));
-                    if let Some(src) = untrusted_tool_source(name, cmd.as_deref()) {
+                    if let Some(src) = untrusted_planner_call(name, &tc["args"]) {
                         first_source = Some(src);
                         break;
                     }
@@ -877,4 +991,25 @@ pub(super) fn scan_untrusted_transcript_in(
         let _ = crate::agent_skills::mark_session_untrusted(state, &e.session, project, &src);
     }
     st.taint_scan_from = from + end as u64;
+}
+
+#[cfg(all(test, feature = "library"))]
+mod bypass_tests {
+    use super::*;
+
+    fn src(args: &[&str]) -> Option<String> {
+        let args: Vec<String> = args.iter().map(|s| s.to_string()).collect();
+        shell_network_source(&args, 0)
+    }
+
+    #[test]
+    fn powershell_abbreviations_encoded_commands_and_env_split_string_taint() {
+        assert!(src(&["pwsh", "-co", "iwr http://x"]).is_some());
+        assert!(src(&["pwsh", "/Command", "iwr http://x"]).is_some());
+        assert!(src(&["pwsh", "-ec", "AAAA"]).is_some());
+        assert!(src(&["pwsh", "-File", "a.ps1"]).is_some());
+        assert!(src(&["env", "-S", "curl http://x"]).is_some());
+        assert!(src(&["pwsh", "-c", "echo hi"]).is_none());
+        assert!(src(&["env", "-S", "echo hi"]).is_none());
+    }
 }
