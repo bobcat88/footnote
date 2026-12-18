@@ -168,6 +168,7 @@ fn prepare(out: &Path, o: &Options) -> Result<Prepared> {
     {
         bail!("refusing to crawl host outside allowlist: {start}");
     }
+    footnote_core::no_links(out)?;
     fs::create_dir_all(out)?;
     let agent = agent_for(allow_loopback);
     let mut landing = None; // the page the start URL redirected to: it may sit outside a folder that has no page of its own
@@ -387,7 +388,9 @@ impl<'a> CrawlState<'a> {
         self.pages += 1;
         self.bytes += item.text.len() as u64;
         let file = format!("{}.md", self.pages);
-        fs::write(out.join(&file), &item.text)?;
+        let page_path = out.join(&file);
+        footnote_core::no_links(&page_path)?;
+        fs::write(&page_path, &item.text)?;
         self.meta.insert(
             file.clone(),
             json!({
@@ -831,5 +834,42 @@ mod tests {
             err.contains("private") || err.contains("unresolvable"),
             "unexpected error: {err}"
         );
+    }
+
+    #[test]
+    fn prepare_rejects_symlink_output_dir() {
+        let tmp = tempfile::tempdir().unwrap();
+        let real = tmp.path().join("real");
+        std::fs::create_dir_all(&real).unwrap();
+        let link = tmp.path().join("link");
+        #[cfg(windows)]
+        let linked = std::process::Command::new("cmd")
+            .args(["/C", "mklink", "/J"])
+            .arg(&link)
+            .arg(&real)
+            .output()
+            .is_ok_and(|o| o.status.success());
+        #[cfg(unix)]
+        let linked = std::os::unix::fs::symlink(&real, &link).is_ok();
+        assert!(linked, "must create symlink/junction for test");
+
+        let opts = Options {
+            start: "https://example.com/docs/",
+            max_pages: 1,
+            exclude: None,
+            concurrency: 1,
+            pin_host: false,
+            allowed_hosts: None,
+        };
+        let out_under_link = link.join("crawl-out");
+        let err = prepare(&out_under_link, &opts)
+            .err()
+            .expect("prepare must reject symlink/junction output dir");
+        assert!(
+            err.to_string().contains("link") || err.to_string().contains("junction"),
+            "unexpected error: {err}"
+        );
+        #[cfg(windows)]
+        let _ = std::fs::remove_dir(&link);
     }
 }

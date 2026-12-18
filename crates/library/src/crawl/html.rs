@@ -5,8 +5,10 @@ use markup5ever::interface::tree_builder::{ElementFlags, NodeOrText, QuirksMode,
 use markup5ever::{Attribute, QualName};
 use std::cell::{Ref, RefCell};
 
+#[cfg(test)]
 pub(super) const TEMPLATE_CLOSE: &[u8] = b"</template>";
 
+#[cfg(test)]
 pub(super) fn opens_template(tag: &[u8]) -> bool {
     tag.get(1..9)
         .is_some_and(|name| name.eq_ignore_ascii_case(b"template"))
@@ -15,6 +17,7 @@ pub(super) fn opens_template(tag: &[u8]) -> bool {
             .is_none_or(|b| b.is_ascii_whitespace() || matches!(b, b'>' | b'/'))
 }
 
+#[cfg(test)]
 pub(super) fn template_end(html: &str, mut cursor: usize) -> Option<usize> {
     let mut depth = 1;
     while let Some(offset) = html[cursor..].find('<') {
@@ -41,6 +44,7 @@ pub(super) fn template_end(html: &str, mut cursor: usize) -> Option<usize> {
 
 /// Strip HTML comments (`<!-- ... -->`) and `<template ...>...</template>` blocks before DOM parsing so neither
 /// leaks into extracted Markdown, returning their inner content for quarantine inspection.
+#[cfg(test)]
 pub(super) fn strip_html_comments_and_templates(html: &str) -> (String, Vec<String>) {
     let mut out = String::with_capacity(html.len());
     let mut hidden = Vec::new();
@@ -230,6 +234,7 @@ enum HtmlNodeData {
         template_contents: Option<usize>,
     },
     Text(String),
+    Comment(String),
     Other,
 }
 
@@ -310,8 +315,8 @@ impl TreeSink for HtmlSink {
         })
     }
 
-    fn create_comment(&self, _text: html5ever::tendril::StrTendril) -> Self::Handle {
-        self.alloc(HtmlNodeData::Other)
+    fn create_comment(&self, text: html5ever::tendril::StrTendril) -> Self::Handle {
+        self.alloc(HtmlNodeData::Comment(text.to_string()))
     }
 
     fn create_pi(
@@ -478,24 +483,27 @@ fn is_main_landmark(name: &QualName, attrs: &[Attribute]) -> bool {
 }
 
 fn collect_node_text(nodes: &[HtmlNode], id: usize, buf: &mut String) {
-    match &nodes[id].data {
-        HtmlNodeData::Text(text) => buf.push_str(text),
-        HtmlNodeData::Element {
-            template_contents, ..
-        } => {
-            if let Some(tc) = template_contents {
-                collect_node_text(nodes, *tc, buf);
+    let mut stack = vec![id];
+    while let Some(cur) = stack.pop() {
+        match &nodes[cur].data {
+            HtmlNodeData::Text(text) => buf.push_str(text),
+            HtmlNodeData::Element {
+                template_contents, ..
+            } => {
+                for &child in nodes[cur].children.iter().rev() {
+                    stack.push(child);
+                }
+                if let Some(tc) = template_contents {
+                    stack.push(*tc);
+                }
             }
-            for &child in &nodes[id].children {
-                collect_node_text(nodes, child, buf);
+            HtmlNodeData::Document => {
+                for &child in nodes[cur].children.iter().rev() {
+                    stack.push(child);
+                }
             }
+            HtmlNodeData::Comment(_) | HtmlNodeData::Other => {}
         }
-        HtmlNodeData::Document => {
-            for &child in &nodes[id].children {
-                collect_node_text(nodes, child, buf);
-            }
-        }
-        HtmlNodeData::Other => {}
     }
 }
 
@@ -507,37 +515,54 @@ fn walk_hidden_and_main(
     first_main: &mut Option<usize>,
     text_buf: &mut String,
 ) {
-    match &nodes[id].data {
-        HtmlNodeData::Document => {
-            for &child in &nodes[id].children {
-                walk_hidden_and_main(nodes, child, in_hidden, hidden, first_main, text_buf);
+    let mut stack = vec![(id, in_hidden)];
+    while let Some((cur, cur_hidden)) = stack.pop() {
+        match &nodes[cur].data {
+            HtmlNodeData::Document => {
+                for &child in nodes[cur].children.iter().rev() {
+                    stack.push((child, cur_hidden));
+                }
             }
-        }
-        HtmlNodeData::Element {
-            name,
-            attrs,
-            template_contents,
-        } => {
-            let hidden_here = is_hidden_element(name, attrs);
-            if hidden_here {
-                text_buf.clear();
-                collect_node_text(nodes, id, text_buf);
-                let trimmed = text_buf.trim();
+            HtmlNodeData::Comment(text) => {
+                let trimmed = text.trim();
                 if !trimmed.is_empty() {
                     hidden.push(trimmed.to_string());
                 }
-            } else if !in_hidden && first_main.is_none() && is_main_landmark(name, attrs) {
-                *first_main = Some(id);
             }
-            let child_hidden = in_hidden || hidden_here;
-            if let Some(tc) = template_contents {
-                walk_hidden_and_main(nodes, *tc, child_hidden, hidden, first_main, text_buf);
+            HtmlNodeData::Element {
+                name,
+                attrs,
+                template_contents,
+            } => {
+                let hidden_here = is_hidden_element(name, attrs);
+                if hidden_here {
+                    text_buf.clear();
+                    collect_node_text(nodes, cur, text_buf);
+                    let trimmed = text_buf.trim();
+                    if !trimmed.is_empty() {
+                        hidden.push(trimmed.to_string());
+                    }
+                } else if !cur_hidden && first_main.is_none() && is_main_landmark(name, attrs) {
+                    *first_main = Some(cur);
+                }
+                let child_hidden = cur_hidden || hidden_here;
+                for &child in nodes[cur].children.iter().rev() {
+                    stack.push((child, child_hidden));
+                }
+                if let Some(tc) = template_contents {
+                    if !hidden_here {
+                        text_buf.clear();
+                        collect_node_text(nodes, *tc, text_buf);
+                        let trimmed = text_buf.trim();
+                        if !trimmed.is_empty() {
+                            hidden.push(trimmed.to_string());
+                        }
+                    }
+                    stack.push((*tc, true));
+                }
             }
-            for &child in &nodes[id].children {
-                walk_hidden_and_main(nodes, child, child_hidden, hidden, first_main, text_buf);
-            }
+            HtmlNodeData::Text(_) | HtmlNodeData::Other => {}
         }
-        HtmlNodeData::Text(_) | HtmlNodeData::Other => {}
     }
 }
 
@@ -558,10 +583,6 @@ fn is_void_html_element(name: &str) -> bool {
             | "track"
             | "wbr"
     )
-}
-
-fn is_raw_text_element(name: &str) -> bool {
-    matches!(name, "script" | "style" | "textarea" | "title")
 }
 
 fn push_escaped_text(out: &mut String, s: &str) {
@@ -585,46 +606,60 @@ fn push_escaped_attr(out: &mut String, s: &str) {
     }
 }
 
-fn serialize_clean_html(nodes: &[HtmlNode], id: usize, raw_text: bool, out: &mut String) {
-    match &nodes[id].data {
-        HtmlNodeData::Document => {
-            for &child in &nodes[id].children {
-                serialize_clean_html(nodes, child, false, out);
-            }
-        }
-        HtmlNodeData::Element { name, attrs, .. } => {
-            if is_hidden_element(name, attrs) {
-                return;
-            }
-            let tag: &str = &name.local;
-            out.push('<');
-            out.push_str(tag);
-            for attr in attrs {
-                out.push(' ');
-                out.push_str(&attr.name.local);
-                out.push_str("=\"");
-                push_escaped_attr(out, &attr.value);
-                out.push('"');
-            }
-            out.push('>');
-            if !is_void_html_element(tag) {
-                let child_raw = is_raw_text_element(tag);
-                for &child in &nodes[id].children {
-                    serialize_clean_html(nodes, child, child_raw, out);
-                }
+enum SerializeOp<'a> {
+    Enter(usize),
+    Close(&'a str),
+}
+
+fn should_skip_serialized_element(name: &QualName, attrs: &[Attribute]) -> bool {
+    is_hidden_element(name, attrs)
+        || matches!(
+            name.local.as_ref(),
+            "script" | "style" | "noscript" | "svg" | "template"
+        )
+}
+
+fn serialize_clean_html(nodes: &[HtmlNode], id: usize, out: &mut String) {
+    let mut stack = vec![SerializeOp::Enter(id)];
+    while let Some(op) = stack.pop() {
+        match op {
+            SerializeOp::Close(tag) => {
                 out.push_str("</");
                 out.push_str(tag);
                 out.push('>');
             }
+            SerializeOp::Enter(cur) => match &nodes[cur].data {
+                HtmlNodeData::Document => {
+                    for &child in nodes[cur].children.iter().rev() {
+                        stack.push(SerializeOp::Enter(child));
+                    }
+                }
+                HtmlNodeData::Element { name, attrs, .. } => {
+                    if should_skip_serialized_element(name, attrs) {
+                        continue;
+                    }
+                    let tag: &str = &name.local;
+                    out.push('<');
+                    out.push_str(tag);
+                    for attr in attrs {
+                        out.push(' ');
+                        out.push_str(&attr.name.local);
+                        out.push_str("=\"");
+                        push_escaped_attr(out, &attr.value);
+                        out.push('"');
+                    }
+                    out.push('>');
+                    if !is_void_html_element(tag) {
+                        stack.push(SerializeOp::Close(tag));
+                        for &child in nodes[cur].children.iter().rev() {
+                            stack.push(SerializeOp::Enter(child));
+                        }
+                    }
+                }
+                HtmlNodeData::Text(text) => push_escaped_text(out, text),
+                HtmlNodeData::Comment(_) | HtmlNodeData::Other => {}
+            },
         }
-        HtmlNodeData::Text(text) => {
-            if raw_text {
-                out.push_str(text);
-            } else {
-                push_escaped_text(out, text);
-            }
-        }
-        HtmlNodeData::Other => {}
     }
 }
 
@@ -632,9 +667,8 @@ fn serialize_clean_html(nodes: &[HtmlNode], id: usize, raw_text: bool, out: &mut
 /// isolate the page's main landmark (`main, [role=main]`) in one DOM parse, returning
 /// `(selected_clean_html, extracted_hidden_segments)`.
 pub(super) fn strip_hidden_html(html: &str) -> (String, Vec<String>) {
-    let (pre_cleaned, mut hidden) = strip_html_comments_and_templates(html);
-    let nodes = html5ever::parse_document(HtmlSink::default(), Default::default())
-        .one(pre_cleaned.as_str());
+    let nodes = html5ever::parse_document(HtmlSink::default(), Default::default()).one(html);
+    let mut hidden = Vec::new();
     let mut first_main = None;
     let mut text_buf = String::new();
     walk_hidden_and_main(
@@ -647,20 +681,56 @@ pub(super) fn strip_hidden_html(html: &str) -> (String, Vec<String>) {
     );
     let source = if let Some(main_id) = first_main {
         let mut main_html = String::new();
-        serialize_clean_html(&nodes, main_id, false, &mut main_html);
+        serialize_clean_html(&nodes, main_id, &mut main_html);
         if main_html.len() > 100 {
             main_html
         } else {
-            let mut doc_html = String::with_capacity(pre_cleaned.len());
-            serialize_clean_html(&nodes, 0, false, &mut doc_html);
+            let mut doc_html = String::with_capacity(html.len());
+            serialize_clean_html(&nodes, 0, &mut doc_html);
             doc_html
         }
     } else {
-        let mut doc_html = String::with_capacity(pre_cleaned.len());
-        serialize_clean_html(&nodes, 0, false, &mut doc_html);
+        let mut doc_html = String::with_capacity(html.len());
+        serialize_clean_html(&nodes, 0, &mut doc_html);
         doc_html
     };
     (source, hidden)
+}
+
+fn parse_fence_open(line: &str) -> Option<(u8, usize)> {
+    let spaces = line.bytes().take_while(|&b| b == b' ').count();
+    if spaces > 3 {
+        return None;
+    }
+    let rest = &line[spaces..];
+    let ch = *rest.as_bytes().first()?;
+    if !matches!(ch, b'`' | b'~') {
+        return None;
+    }
+    let len = rest.bytes().take_while(|&b| b == ch).count();
+    if len < 3 {
+        return None;
+    }
+    if ch == b'`' && rest[len..].contains('`') {
+        return None;
+    }
+    Some((ch, len))
+}
+
+fn is_fence_close(line: &str, fence_char: u8, fence_len: usize) -> bool {
+    let spaces = line.bytes().take_while(|&b| b == b' ').count();
+    if spaces > 3 {
+        return false;
+    }
+    let rest = &line[spaces..];
+    let len = rest.bytes().take_while(|&b| b == fence_char).count();
+    if len < fence_len {
+        return false;
+    }
+    rest[len..]
+        .trim_end_matches(['\r', '\n'])
+        .bytes()
+        .all(|b| b == b' ' || b == b'\t')
 }
 
 /// Strip HTML comments outside fenced code blocks in raw Markdown or `llms.txt`.
@@ -670,20 +740,24 @@ pub(super) fn strip_markdown_comments(md: &str) -> (Cow<'_, str>, Vec<String>) {
     }
     let mut out = String::with_capacity(md.len());
     let mut hidden = Vec::new();
-    let mut fence = false;
+    let mut fence: Option<(u8, usize)> = None;
     let mut in_comment = false;
     let mut comment_buf = String::new();
     for line in md.split_inclusive('\n') {
-        let trimmed = line.trim_start();
-        if !in_comment && (trimmed.starts_with("```") || trimmed.starts_with("~~~")) {
-            fence = !fence;
-            out.push_str(line);
-            continue;
+        if !in_comment {
+            if let Some((fc, fl)) = fence {
+                if is_fence_close(line, fc, fl) {
+                    fence = None;
+                }
+                out.push_str(line);
+                continue;
+            } else if let Some((fc, fl)) = parse_fence_open(line) {
+                fence = Some((fc, fl));
+                out.push_str(line);
+                continue;
+            }
         }
-        if fence {
-            out.push_str(line);
-            continue;
-        }
+
         let mut rest = line;
         while !rest.is_empty() {
             if in_comment {
@@ -899,4 +973,137 @@ pub(super) fn extract_page_text(
     };
     let quarantine = quarantine_reason(&text, &hidden);
     (text, found, quarantine)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn rcdata_textarea_and_title_escape_decoded_entities() {
+        let html = concat!(
+            "<head><title>&lt;/title&gt;&lt;div style=\"display:none\"&gt;hidden-title&lt;/div&gt;</title></head>",
+            "<body><p>Visible documentation content.</p>",
+            "<textarea>&lt;/textarea&gt;&lt;h1&gt;Injected Heading&lt;/h1&gt;</textarea>",
+            "</body>"
+        );
+        let (source, _) = strip_hidden_html(html);
+        assert!(
+            source.contains("&lt;/textarea&gt;&lt;h1&gt;"),
+            "textarea RCDATA text must stay escaped: {source}"
+        );
+        assert!(
+            source.contains("&lt;/title&gt;&lt;div"),
+            "title RCDATA text must stay escaped: {source}"
+        );
+        assert!(
+            !source.contains("</textarea><h1"),
+            "textarea RCDATA breakout in source: {source}"
+        );
+        assert!(
+            !source.contains("</title><div"),
+            "title RCDATA breakout in source: {source}"
+        );
+        let url = Url::parse("https://example.com/docs").unwrap();
+        let (md, _) = markdown_with_hidden(html, &url);
+        assert!(
+            !md.contains("# Injected Heading"),
+            "textarea RCDATA broke out into heading: {md}"
+        );
+        assert!(
+            !md.contains("hidden-title"),
+            "hidden-title leaked into md: {md}"
+        );
+    }
+
+    #[test]
+    fn script_style_noscript_svg_are_skipped_in_clean_html() {
+        let html = "<p>Main</p><script>alert(1)</script><style>body{}</style><noscript>nojs</noscript><svg><text>svg</text></svg>";
+        let (source, _) = strip_hidden_html(html);
+        for tag in ["<script", "<style", "<noscript", "<svg"] {
+            assert!(!source.contains(tag), "{tag} leaked into source: {source}");
+        }
+    }
+
+    #[test]
+    fn deeply_nested_dom_does_not_overflow_stack() {
+        let depth = 50_000;
+        let html = format!(
+            "{}deep{}<div hidden>{}secret{}</div>",
+            "<div>".repeat(depth),
+            "</div>".repeat(depth),
+            "<span>".repeat(depth),
+            "</span>".repeat(depth),
+        );
+        let handle = std::thread::Builder::new()
+            .stack_size(2 * 1024 * 1024)
+            .spawn(move || strip_hidden_html(&html))
+            .unwrap();
+        let (source, hidden) = handle.join().expect("50k deep DOM must not overflow stack");
+        assert!(source.contains("deep"));
+        assert!(hidden.iter().any(|h| h.contains("secret")));
+    }
+
+    #[test]
+    fn strip_markdown_comments_enforces_commonmark_fences() {
+        let inline_bt = "```foo`\n<!-- leaked-1 -->\n";
+        let (out1, hid1) = strip_markdown_comments(inline_bt);
+        assert!(
+            !out1.contains("leaked-1"),
+            "inline backtick bypassed: {out1}"
+        );
+        assert_eq!(hid1, vec!["leaked-1"]);
+
+        let mismatched = "~~~~\n```\n<!-- ok-inside-tilde -->\n~~~~\n<!-- leaked-2 -->\n";
+        let (out2, hid2) = strip_markdown_comments(mismatched);
+        assert!(out2.contains("ok-inside-tilde"), "{out2}");
+        assert!(
+            !out2.contains("leaked-2"),
+            "mismatched fence bypassed: {out2}"
+        );
+        assert_eq!(hid2, vec!["leaked-2"]);
+
+        let shorter = "````\n```\n<!-- ok-inside-4 -->\n````\n<!-- leaked-3 -->\n";
+        let (out3, hid3) = strip_markdown_comments(shorter);
+        assert!(out3.contains("ok-inside-4"), "{out3}");
+        assert!(!out3.contains("leaked-3"), "shorter fence bypassed: {out3}");
+        assert_eq!(hid3, vec!["leaked-3"]);
+
+        let trailing = "```\ncode\n``` not-closing\n<!-- ok-inside -->\n```\n<!-- leaked-4 -->\n";
+        let (out4, hid4) = strip_markdown_comments(trailing);
+        assert!(out4.contains("ok-inside"), "{out4}");
+        assert!(
+            !out4.contains("leaked-4"),
+            "trailing text fence bypassed: {out4}"
+        );
+        assert_eq!(hid4, vec!["leaked-4"]);
+    }
+
+    #[test]
+    fn html_sink_handles_comments_and_templates_natively() {
+        let html = concat!(
+            "<script>var x = \"<!-- not-a-comment -->\";</script>",
+            "<div data-x=\"<!-- attr -->\">ok</div>",
+            "<!-- real-comment -->",
+            "<template><p>tpl-hidden</p><!-- tpl-comment --></template>"
+        );
+        let (source, hidden) = strip_hidden_html(html);
+        assert!(source.contains("ok"), "{source}");
+        assert!(!source.contains("real-comment"), "{source}");
+        assert!(!source.contains("tpl-hidden"), "{source}");
+        assert!(!source.contains("tpl-comment"), "{source}");
+        assert!(!source.contains("<template"), "{source}");
+        assert!(!source.contains("<script"), "{source}");
+        assert!(hidden.iter().any(|h| h == "real-comment"), "{hidden:?}");
+        assert!(
+            hidden.iter().any(|h| h.contains("tpl-hidden")),
+            "{hidden:?}"
+        );
+        assert!(hidden.iter().any(|h| h == "tpl-comment"), "{hidden:?}");
+        assert!(
+            !hidden.iter().any(|h| h.contains("not-a-comment")),
+            "{hidden:?}"
+        );
+        assert!(!hidden.iter().any(|h| h.contains("attr")), "{hidden:?}");
+    }
 }

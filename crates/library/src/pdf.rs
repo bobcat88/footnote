@@ -35,6 +35,7 @@ const MAX_UTF8_BYTES: usize = extract::MAX_UTF8_BYTES;
 pub const OCR_MIN_TEXT_CHARS: usize = 80;
 pub const OCR_IMAGE_AREA_RATIO: f64 = 0.25;
 const MAX_FORM_DEPTH: usize = 16;
+const MAX_PAGE_OBJECT_VISITS: usize = 10_000;
 
 /// Outcome of attempting in-process PDFium extraction.
 #[derive(Debug)]
@@ -415,11 +416,28 @@ fn inspect_page_objects(
     trimmed_chars: usize,
 ) -> Result<PageObjectStats> {
     let mut stats = PageObjectStats::default();
+    let mut remaining_visits = MAX_PAGE_OBJECT_VISITS;
     let objects = page.objects();
     visit_objects(objects.as_range().map(|idx| objects.get(idx)), |obj| {
-        visit_object(obj, 1.0, page_area, 0, trimmed_chars, &mut stats)
+        visit_object(
+            obj,
+            1.0,
+            page_area,
+            0,
+            trimmed_chars,
+            &mut remaining_visits,
+            &mut stats,
+        )
     })?;
     Ok(stats)
+}
+
+fn consume_page_object_visit(remaining_visits: &mut usize) -> bool {
+    let Some(next) = remaining_visits.checked_sub(1) else {
+        return false;
+    };
+    *remaining_visits = next;
+    true
 }
 
 fn visit_objects<T>(
@@ -441,8 +459,12 @@ fn visit_object(
     page_area: f64,
     depth: usize,
     trimmed_chars: usize,
+    remaining_visits: &mut usize,
     stats: &mut PageObjectStats,
 ) -> Result<bool> {
+    if !consume_page_object_visit(remaining_visits) {
+        return Ok(false);
+    }
     match obj {
         PdfPageObject::Image(img) => {
             stats.has_images = true;
@@ -485,6 +507,7 @@ fn visit_object(
                     page_area,
                     depth + 1,
                     trimmed_chars,
+                    remaining_visits,
                     stats,
                 )
             })
@@ -1634,6 +1657,82 @@ mod tests {
             try_extract_pdf(&watermark_scan_pdf).unwrap(),
             PdfOutcome::NeedsOcr
         ));
+    }
+
+    #[test]
+    fn form_xobject_dag_aborts_within_visit_budget() {
+        if !is_available() {
+            return;
+        }
+        // Build a 15-level Form XObject DAG where each level invokes 4 copies of the next level
+        // (4^15 = 1.07B paths through ~18 objects).
+        let mut objects: Vec<Vec<u8>> = vec![
+            b"<< /Type /Catalog /Pages 2 0 R >>".to_vec(), // 1
+            b"<< /Type /Pages /Kids [3 0 R] /Count 1 >>".to_vec(), // 2
+            // Page (3) references Font (4), Contents (5), and top Form XObject /F0 (6).
+            b"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Resources << /Font << /F1 4 0 R >> /XObject << /F0 6 0 R >> >> /Contents 5 0 R >>".to_vec(),
+            b"<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>".to_vec(), // 4
+        ];
+        let page_stream = b"/F0 Do\n";
+        let mut obj5 = format!("<< /Length {} >>\nstream\n", page_stream.len()).into_bytes();
+        obj5.extend_from_slice(page_stream);
+        obj5.extend_from_slice(b"endstream");
+        objects.push(obj5); // 5
+
+        let levels = 15usize;
+        for level in 0..levels {
+            let next_obj_num = 6 + level + 1;
+            let body = if level + 1 < levels {
+                b"/Sub Do /Sub Do /Sub Do /Sub Do\n".to_vec()
+            } else {
+                b"BT /F1 12 Tf 72 720 Td (Leaf DAG text) Tj ET\n".to_vec()
+            };
+            let resources = if level + 1 < levels {
+                format!("<< /XObject << /Sub {next_obj_num} 0 R >> >>")
+            } else {
+                "<< /Font << /F1 4 0 R >> >>".to_string()
+            };
+            let mut form = format!(
+                "<< /Type /XObject /Subtype /Form /FormType 1 /BBox [0 0 100 100] /Resources {resources} /Length {} >>\nstream\n",
+                body.len()
+            )
+            .into_bytes();
+            form.extend_from_slice(&body);
+            form.extend_from_slice(b"endstream");
+            objects.push(form);
+        }
+
+        let pdf = build_pdf(&objects);
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let res = try_extract_pdf(&pdf).map(|_| ());
+            let _ = tx.send(res);
+        });
+        let outcome = rx
+            .recv_timeout(std::time::Duration::from_secs(3))
+            .expect("Form XObject DAG must abort within visit budget without hanging");
+        assert!(outcome.is_ok(), "unexpected error: {outcome:?}");
+    }
+
+    #[test]
+    fn visit_budget_caps_exponential_dag_traversal() {
+        fn walk_dag(depth: usize, remaining: &mut usize, visited: &mut usize) {
+            if !consume_page_object_visit(remaining) {
+                return;
+            }
+            *visited += 1;
+            if depth >= MAX_FORM_DEPTH {
+                return;
+            }
+            for _ in 0..4 {
+                walk_dag(depth + 1, remaining, visited);
+            }
+        }
+        let mut remaining = MAX_PAGE_OBJECT_VISITS;
+        let mut visited = 0usize;
+        walk_dag(0, &mut remaining, &mut visited);
+        assert_eq!(visited, MAX_PAGE_OBJECT_VISITS);
+        assert_eq!(remaining, 0);
     }
 
     #[test]
