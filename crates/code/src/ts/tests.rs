@@ -4717,3 +4717,98 @@ fn ts_383_generic_calls_union_tuple_and_overload_spans() {
         "{rules:?}"
     );
 }
+
+fn pairs(v: Vec<(String, String)>) -> Vec<(String, String)> {
+    let mut v = v;
+    v.sort();
+    v
+}
+
+fn p(a: &str, b: &str) -> (String, String) {
+    (a.to_string(), b.to_string())
+}
+
+#[test]
+fn rust_use_reads_nested_and_top_level_lists_758() {
+    assert_eq!(
+        pairs(rust_use("a::{b::{C, D}, E as F, g::{self, H}}")),
+        vec![p("C", "a::b"), p("D", "a::b"), p("F", "a"), p("H", "a::g")]
+    );
+    assert_eq!(
+        pairs(rust_use("{a::B, c::D}")),
+        vec![p("B", "a"), p("D", "c")]
+    );
+}
+
+#[test]
+fn rust_use_alias_is_matched_whole_758() {
+    let text = "a::{B as Bar2, C as Bar}";
+    assert_eq!(rust_use_orig_name(text, "Bar"), Some("C"));
+    assert_eq!(rust_use_orig_name(text, "Bar2"), Some("B"));
+}
+
+#[test]
+fn js_import_bindings_keep_type_prefixed_names_and_string_names_758() {
+    assert_eq!(
+        bindings(Lang::Ts, "import typeFoo from \"x\""),
+        vec![p("typeFoo", "x")]
+    );
+    assert_eq!(
+        bindings(Lang::Ts, "import type { A } from \"x\""),
+        vec![p("A", "x")]
+    );
+    assert_eq!(
+        bindings(Lang::Ts, "import { \"foo\" as bar } from \"./m\""),
+        vec![p("bar", "./m")]
+    );
+}
+
+#[test]
+fn go_import_bindings_handle_raw_dot_and_version_suffix_758() {
+    assert_eq!(
+        bindings(Lang::Go, "`github.com/acme/kit`"),
+        vec![p("kit", "github.com/acme/kit")]
+    );
+    assert!(bindings(Lang::Go, ". \"github.com/acme/kit\"").is_empty());
+    assert_eq!(
+        bindings(Lang::Go, "\"github.com/acme/kit/v2\""),
+        vec![p("kit", "github.com/acme/kit/v2")]
+    );
+}
+
+#[test]
+fn c_include_bindings_normalise_the_path_758() {
+    assert_eq!(bindings(Lang::C, "\"./h.h\""), vec![p("h.h", "h.h")]);
+    assert_eq!(
+        bindings(Lang::C, "\"sub\\h.h\""),
+        vec![p("sub/h.h", "sub/h.h")]
+    );
+}
+
+#[test]
+fn python_bindings_drop_comments_in_multiline_imports_758() {
+    assert_eq!(
+        pairs(bindings(
+            Lang::Python,
+            "from m import (\n    a,  # first\n    b,\n)"
+        )),
+        vec![p("a", "m"), p("b", "m")]
+    );
+}
+
+#[test]
+fn cpp_mask_ignores_comments_strings_enumerators_and_variables_758() {
+    let masked = |s: &str| String::from_utf8(cpp::mask(s.as_bytes()).into_owned()).unwrap();
+    // Inside a comment or a string nothing is blanked.
+    let s = "// GUARDED_BY(mu)\nconst char* t = \"LIB_BEGIN_EXPORT\";\n/*\nLIB_BEGIN_EXPORT\n*/\n";
+    assert_eq!(masked(s), s);
+    // An enumerator on a line of its own stays.
+    let e = "enum E {\n  RED_COLOR,\n  BLUE_COLOR\n};\n";
+    assert_eq!(masked(e), e);
+    // A variable of a macro-named struct type keeps its type.
+    let v = "void f() { struct MY_TYPE var{1}; }\n";
+    assert_eq!(masked(v), v);
+    // The export macro of a class is still blanked.
+    assert!(masked("class EXPORT_API Name {};").contains("Name"));
+    assert!(!masked("class EXPORT_API Name {};").contains("EXPORT_API"));
+}

@@ -48,7 +48,7 @@ fn lang_of(path: &str) -> Option<Lang> {
         "java" => Lang::Java,
         "go" => Lang::Go,
         // A `.h` file is C unless a C++ source sits in its folder (checked where the project's files are listed).
-        "c" | "h" => Lang::C,
+        "c" | "h" | "H" => Lang::C,
         // Copybooks too: a procedure division copybook holds paragraphs. COBOL files are often upper case (`PROG.CBL`).
         "cbl" | "cob" | "cobol" | "cpy" | "copy" | "CBL" | "COB" | "COBOL" | "CPY" | "COPY" => {
             Lang::Cobol
