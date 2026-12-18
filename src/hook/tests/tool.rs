@@ -731,6 +731,14 @@ fn pure_rust_repo_reader_detects_branches_linked_worktrees_packed_refs_and_base(
         format!("gitdir: {}\n", wt_git.to_string_lossy().replace('\\', "/")),
     )
     .unwrap();
+    fs::write(
+        wt_git.join("gitdir"),
+        format!(
+            "{}\n",
+            wt_dir.join(".git").to_string_lossy().replace('\\', "/")
+        ),
+    )
+    .unwrap();
 
     let Repo::Read(main_facts) = read_repo(&main_repo.to_string_lossy()) else {
         panic!("expected Repo::Read for main checkout");
