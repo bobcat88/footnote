@@ -352,7 +352,7 @@ impl Dense {
         let mut cos: Vec<Vec<f32>> = vec![vec![f32::NAN; keys.len()]; recipes.len()];
         let mut ok = vec![true; keys.len()];
         let chunk_end = keys.partition_point(|&(k, _)| k == 0);
-        let mut full_stmt: Option<rusqlite::CachedStatement<'_>> = None;
+        let mut stmt = prepare_shortlist(c)?;
         let dot_fn = dot_kernel();
         let vnni_query_dot = dot_query_vnni_kernel();
         for (mi, ((_, identity, _), qv)) in recipes.iter().zip(qvecs).enumerate() {
@@ -386,32 +386,11 @@ impl Dense {
                         cos[mi][i] = (dot as f32) * (scale * q_scale);
                         Ok(())
                     };
-                    let mut query_batch = |stmt: &mut rusqlite::CachedStatement<'_>| -> Result<()> {
-                        let mut params_vec: Vec<&dyn rusqlite::ToSql> =
-                            Vec::with_capacity(2 + batch.len());
-                        params_vec.push(identity);
-                        params_vec.push(&kind_name);
-                        for &idx in batch {
-                            params_vec.push(&keys[idx].1);
-                        }
-                        let mut rows = stmt.query(rusqlite::params_from_iter(params_vec))?;
-                        while let Some(r) = rows.next()? {
-                            process_row(
-                                r.get(0)?,
-                                r.get_ref(1)?.as_str()?,
-                                r.get_ref(2)?.as_blob()?,
-                            )?;
-                        }
-                        Ok(())
-                    };
-                    if batch.len() == SHORTLIST_BATCH {
-                        let stmt = match full_stmt.as_mut() {
-                            Some(s) => s,
-                            None => full_stmt.insert(prepare_shortlist(c, SHORTLIST_BATCH)?),
-                        };
-                        query_batch(stmt)?;
-                    } else {
-                        query_batch(&mut prepare_shortlist(c, batch.len())?)?;
+                    let batch_ids: Vec<i64> = batch.iter().map(|&idx| keys[idx].1).collect();
+                    let ids_json = serde_json::to_string(&batch_ids)?;
+                    let mut rows = stmt.query(rusqlite::params![identity, kind_name, ids_json])?;
+                    while let Some(r) = rows.next()? {
+                        process_row(r.get(0)?, r.get_ref(1)?.as_str()?, r.get_ref(2)?.as_blob()?)?;
                     }
                     for (pos, &idx) in batch.iter().enumerate() {
                         if !matched[pos] {

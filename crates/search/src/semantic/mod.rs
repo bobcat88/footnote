@@ -50,10 +50,10 @@ const DIM: usize = 384;
 const SHORTLIST: usize = 1000;
 const POOL: usize = 100;
 const SCAN_LIMIT: usize = 50_000;
-/// Row count at or above which `Dense::scan` fans out dot products across worker threads (#743).
-/// Kept strictly above `SCAN_LIMIT` (50,000) so small/default corpora pay zero thread-spawn overhead,
-/// while larger scans (100k–250k+ rows) clear the `>= 1.5x` speedup gate on both 384d and 768d.
-const PARALLEL_SCAN_THRESHOLD: usize = 65_536;
+/// Row count at or above which `Dense::scan` and RaBitQ build/search fan out across worker threads.
+/// Tuned below `SCAN_LIMIT` (50,000) so large `Dense::scan` calls and RaBitQ `from_db`/`top_m`
+/// parallelize while small/default corpora pay zero thread-spawn overhead.
+const PARALLEL_SCAN_THRESHOLD: usize = 16_384;
 const PARALLEL_SCAN_MAX_THREADS: usize = 16;
 /// Entries up to which every stored vector is scored. `FOOTNOTE_SCAN_LIMIT` lowers it (tests, very small machines).
 fn scan_limit() -> usize {

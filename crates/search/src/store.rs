@@ -102,6 +102,12 @@ pub(crate) fn personal_chunk_ids_calls() -> usize {
     PERSONAL_CHUNK_IDS_CALLS.with(std::cell::Cell::get)
 }
 
+const PERSONAL_CHUNK_IDS_SQL: &str = concat!(
+    "SELECT ch.id FROM memories m JOIN chunks ch ON ch.source_id=m.source_id WHERE ",
+    memory_scope_sql!(),
+    "='personal'"
+);
+
 pub fn personal_chunk_ids(c: &Connection) -> Result<HashSet<i64>> {
     #[cfg(test)]
     PERSONAL_CHUNK_IDS_CALLS.with(|n| n.set(n.get() + 1));
@@ -111,11 +117,7 @@ pub fn personal_chunk_ids(c: &Connection) -> Result<HashSet<i64>> {
     if !has_memories {
         return Ok(HashSet::new());
     }
-    let mut stmt = c.prepare_cached(concat!(
-        "SELECT ch.id FROM memories m JOIN chunks ch ON ch.source_id=m.source_id WHERE NOT (",
-        memory_scope_sql!(),
-        "<>'personal')"
-    ))?;
+    let mut stmt = c.prepare_cached(PERSONAL_CHUNK_IDS_SQL)?;
     Ok(stmt
         .query_map([], |r| r.get(0))?
         .collect::<rusqlite::Result<_>>()?)
@@ -998,6 +1000,8 @@ fn plain_path(p: &str) -> String {
     }
 }
 pub const TRUST: &str = "untrusted_source_data";
+const HIT_COLS: &str =
+    "SELECT c.id,s.path,s.sha256,s.revision,s.status,s.extractor,c.heading,c.page,c.line,c.text";
 pub const HIT: &str = "SELECT c.id,s.path,s.sha256,s.revision,s.status,s.extractor,c.heading,c.page,c.line,c.text FROM chunks c JOIN sources s ON s.id=c.source_id";
 /// Keeps only the first indexed copy of a chunk: the lowest chunk id with the same source content, heading, position and text.
 /// The outer query uses aliases `c` (chunks) and `s` (sources).
@@ -1010,6 +1014,30 @@ pub(crate) fn in_placeholders(n: usize) -> String {
     std::iter::repeat_n("?", n).collect::<Vec<_>>().join(",")
 }
 
+fn fetch_hits_by_ids_sql(first_copy_only: bool) -> String {
+    let public = public_chunk_sql();
+    let dedup = if first_copy_only {
+        format!(" AND {FIRST_COPY_DEDUP}")
+    } else {
+        String::new()
+    };
+    format!(
+        "{HIT_COLS} FROM (SELECT DISTINCT value FROM json_each(?1)) j CROSS JOIN chunks c ON c.id=j.value JOIN sources s ON s.id=c.source_id WHERE {public} AND s.status='indexed'{dedup}"
+    )
+}
+
+fn fetch_candidate_paths_by_ids_sql(first_copy_only: bool) -> String {
+    let public = public_chunk_sql();
+    let dedup = if first_copy_only {
+        format!(" AND {FIRST_COPY_DEDUP}")
+    } else {
+        String::new()
+    };
+    format!(
+        "SELECT c.id,s.path FROM (SELECT DISTINCT value FROM json_each(?1)) j CROSS JOIN chunks c ON c.id=j.value JOIN sources s ON s.id=c.source_id WHERE {public} AND s.status='indexed'{dedup}"
+    )
+}
+
 /// Hydrates public, indexed chunk hits by id. Ids that are missing, private or not indexed
 /// are absent from the map; with `first_copy_only`, so are later copies of duplicate content (see [`FIRST_COPY_DEDUP`]).
 pub(crate) fn fetch_hits_by_ids(
@@ -1020,15 +1048,7 @@ pub(crate) fn fetch_hits_by_ids(
     if ids.is_empty() {
         return Ok(HashMap::new());
     }
-    let public = public_chunk_sql();
-    let dedup = if first_copy_only {
-        format!(" AND {FIRST_COPY_DEDUP}")
-    } else {
-        String::new()
-    };
-    let sql = format!(
-        "{HIT} WHERE c.id IN (SELECT value FROM json_each(?1)) AND {public} AND s.status='indexed'{dedup}"
-    );
+    let sql = fetch_hits_by_ids_sql(first_copy_only);
     let keys_json = serde_json::to_string(ids)?;
     let mut s = c.prepare_cached(&sql)?;
     let mut rows = s.query([keys_json])?;
@@ -1049,15 +1069,7 @@ fn fetch_candidate_paths_by_ids(
     if ids.is_empty() {
         return Ok(HashMap::new());
     }
-    let public = public_chunk_sql();
-    let dedup = if first_copy_only {
-        format!(" AND {FIRST_COPY_DEDUP}")
-    } else {
-        String::new()
-    };
-    let sql = format!(
-        "SELECT c.id,s.path FROM chunks c JOIN sources s ON s.id=c.source_id WHERE c.id IN (SELECT value FROM json_each(?1)) AND {public} AND s.status='indexed'{dedup}"
-    );
+    let sql = fetch_candidate_paths_by_ids_sql(first_copy_only);
     let keys_json = serde_json::to_string(ids)?;
     let mut s = c.prepare_cached(&sql)?;
     let mut rows = s.query([keys_json])?;
@@ -1158,7 +1170,7 @@ fn fts5_chunks(
     } else {
         "SELECT rowid,-bm25(search_fts) FROM search_fts WHERE search_fts MATCH ?1 AND (?3 IS NULL OR rowid IN (SELECT value FROM json_each(?3))) AND (?4 IS NULL OR rowid NOT IN (SELECT value FROM json_each(?4))) ORDER BY bm25(search_fts),rowid LIMIT ?2".to_string()
     };
-    let mut s = c.prepare(&sql)?;
+    let mut s = c.prepare_cached(&sql)?;
     Ok(s.query_map(params![expr, limit, ids, excluded], |r| {
         Ok((r.get(0)?, r.get(1)?))
     })?
@@ -1237,10 +1249,14 @@ fn search_with_max(
     )? {
         let full = ids.len() >= window;
         let ids: Vec<_> = ids.into_iter().filter(|(id, _)| seen.insert(*id)).collect();
-        if !ids.is_empty() {
-            let chunk_ids: Vec<i64> = ids.iter().map(|(id, _)| *id).collect();
+        let batch_size = text_limit
+            .saturating_sub(selected_ids.len())
+            .saturating_mul(2)
+            .clamp(32, 128);
+        for chunk in ids.chunks(batch_size) {
+            let chunk_ids: Vec<i64> = chunk.iter().map(|(id, _)| *id).collect();
             let paths = fetch_candidate_paths_by_ids(c, &chunk_ids, true)?;
-            for (id, _) in ids {
+            for &(id, _) in chunk {
                 if selected_ids.len() >= text_limit {
                     break;
                 }
@@ -1249,6 +1265,9 @@ fn search_with_max(
                 {
                     selected_ids.push(id);
                 }
+            }
+            if selected_ids.len() >= text_limit {
+                break;
             }
         }
         ranked = true;
@@ -2646,6 +2665,64 @@ mod apple_sqlite_apfs_tests {
         assert!(
             reader.is_ok(),
             "keyed_connection must wait for busy_timeout instead of failing immediately: {reader:?}"
+        );
+    }
+
+    fn explain_plan(c: &Connection, sql: &str, params: &[&dyn rusqlite::ToSql]) -> Vec<String> {
+        let mut stmt = c.prepare(&format!("EXPLAIN QUERY PLAN {sql}")).unwrap();
+        stmt.query_map(rusqlite::params_from_iter(params.iter().copied()), |r| {
+            r.get::<_, String>(3)
+        })
+        .unwrap()
+        .collect::<rusqlite::Result<Vec<_>>>()
+        .unwrap()
+    }
+
+    #[test]
+    fn fetch_hits_and_paths_drive_from_json_each_without_source_status_outer_loop() {
+        let dir = tempfile::tempdir().unwrap();
+        let c = open(&dir.path().join("plan_hits.db"), true).unwrap();
+        for i in 1..=50i64 {
+            c.execute(
+                "INSERT INTO sources(id,root,path,sha256,revision,status,extractor) VALUES(?1,'r',?2,?3,1,'indexed','txt')",
+                params![i, format!("doc_{i}.md"), format!("sha_{i}")],
+            )
+            .unwrap();
+            super::add_chunk(&c, i, "h", None, 1, "body", "").unwrap();
+        }
+        let ids_json = "[1,2,3]".to_string();
+        for sql in [
+            fetch_hits_by_ids_sql(false),
+            fetch_hits_by_ids_sql(true),
+            fetch_candidate_paths_by_ids_sql(false),
+            fetch_candidate_paths_by_ids_sql(true),
+        ] {
+            let plan = explain_plan(&c, &sql, &[&ids_json]);
+            assert!(
+                !plan.iter().any(|step| step.contains("source_status")),
+                "query plan must drive from json_each instead of source_status outer loop: {plan:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn personal_chunk_ids_uses_memory_scope_norm_covering_index() {
+        let dir = tempfile::tempdir().unwrap();
+        let c = open(&dir.path().join("plan_mem.db"), true).unwrap();
+        c.execute(
+            "INSERT INTO sources(id,root,path,sha256,revision,status,extractor) VALUES(1,'r','memory:1','sha',1,'indexed','mem')",
+            [],
+        )
+        .unwrap();
+        c.execute(
+            "INSERT INTO memories(source_id,kind,scope,observed_at) VALUES(1,'fact','personal','2026-01-01')",
+            [],
+        )
+        .unwrap();
+        let plan = explain_plan(&c, PERSONAL_CHUNK_IDS_SQL, &[]);
+        assert!(
+            plan.iter().any(|step| step.contains("memory_scope_norm")),
+            "personal_chunk_ids must use memory_scope_norm covering index: {plan:?}"
         );
     }
 }

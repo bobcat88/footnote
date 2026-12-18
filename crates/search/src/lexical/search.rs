@@ -97,6 +97,10 @@ impl IdFilter {
 
 type HitKey = (Score, std::cmp::Reverse<u64>);
 
+fn segment_top_n_limit(limit: usize, segment_num_docs: u32) -> usize {
+    limit.min(segment_num_docs as usize)
+}
+
 struct IdFilteredTopDocs {
     limit: usize,
     only: Option<Arc<IdFilter>>,
@@ -130,7 +134,10 @@ impl Collector for IdFilteredTopDocs {
             ids,
             only: self.only.clone(),
             except: self.except.clone(),
-            computer: TopNComputer::new_with_comparator(self.limit, NaturalComparator),
+            computer: TopNComputer::new_with_comparator(
+                segment_top_n_limit(self.limit, segment.num_docs()),
+                NaturalComparator,
+            ),
         })
     }
 
@@ -512,5 +519,11 @@ mod tests {
         let neg: HashSet<i64> = [-1, -2].into_iter().collect();
         assert!(query_hits(&open, "alpha", 10, Some(&empty), None).is_err());
         assert!(query_hits(&open, "alpha", 10, Some(&neg), None).is_err());
+    }
+
+    #[test]
+    fn segment_top_n_limit_clamps_to_segment_num_docs() {
+        assert_eq!(segment_top_n_limit(1000, 5), 5);
+        assert_eq!(segment_top_n_limit(5, 1000), 5);
     }
 }
