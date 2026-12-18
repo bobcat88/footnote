@@ -219,11 +219,9 @@ pub(super) fn load_tsconfigs(root: &Path, all: &[String]) -> TsConfigMap {
     let mut by_dir = FxHashMap::default();
     for (dir, rel) in files_by_dir {
         let mut visited = FxHashSet::default();
-        if let Some(cfg) = parse_tsconfig_file(root, rel, 0, &mut visited)
-            && (cfg.base_url.is_some() || !cfg.paths.is_empty())
-        {
-            by_dir.insert(dir, cfg);
-        }
+        // A config with no `baseUrl` or `paths` still ends the search: files under it do not use a parent's aliases.
+        let cfg = parse_tsconfig_file(root, rel, 0, &mut visited).unwrap_or_default();
+        by_dir.insert(dir, cfg);
     }
     TsConfigMap { by_dir }
 }
@@ -535,6 +533,16 @@ pub(super) fn python_imports(n: Node, src: &[u8]) -> Vec<PyImport> {
                 // `import a.b` binds `a`; `import a.b as p` binds `p` to `a.b`.
                 let (bound, module) = if x.kind() == "dotted_name" {
                     let head = module.split('.').next().unwrap_or("").to_string();
+                    // The dotted path itself is tracked too: `urllib.request.urlopen()` goes through `urllib.request`.
+                    if head != module {
+                        out.push(PyImport {
+                            bound: module.clone(),
+                            module: module.clone(),
+                            name: None,
+                            star: false,
+                            module_level,
+                        });
+                    }
                     (head.clone(), head)
                 } else {
                     (bound, module)
@@ -679,17 +687,26 @@ pub(super) fn bindings(l: Lang, text: &str) -> Vec<(String, String)> {
     match l {
         Lang::Rust => rust_use(text),
         Lang::Ts | Lang::Tsx | Lang::Js => {
-            let Some(q) = text.find(['"', '\'']) else {
+            // The module is the last string: an import name can be a string too (`import { "a-b" as c } from "m"`).
+            let q = match text.chars().last().filter(|c| matches!(c, '"' | '\'')) {
+                Some(end) => text[..text.len() - 1].rfind(end),
+                None => text.find(['"', '\'']),
+            };
+            let Some(q) = q else {
                 return vec![];
             };
             let module = text[q + 1..].trim_end_matches(['"', '\'']).to_string();
-            let clause = text[..q]
-                .trim()
-                .trim_start_matches("import")
-                .trim_start_matches("type")
-                .trim()
-                .trim_end_matches("from")
-                .trim();
+            let clause = text[..q].trim().trim_start_matches("import").trim_start();
+            // `import type X` / `import type {..}` drops `type`; `import typeFoo` binds `typeFoo`.
+            let clause = match clause.strip_prefix("type") {
+                Some(rest)
+                    if rest.starts_with(|c: char| c.is_whitespace() || c == '{' || c == '*') =>
+                {
+                    rest
+                }
+                _ => clause,
+            };
+            let clause = clause.trim().trim_end_matches("from").trim();
             clause
                 .replace(['{', '}'], ",")
                 .split(',')
@@ -707,6 +724,13 @@ pub(super) fn bindings(l: Lang, text: &str) -> Vec<(String, String)> {
                 .collect()
         }
         Lang::Python => {
+            // `# comments` inside a parenthesized, multi-line import are not names.
+            let text: String = text
+                .lines()
+                .map(|l| l.split_once('#').map_or(l, |(code, _)| code))
+                .collect::<Vec<_>>()
+                .join(" ");
+            let text = text.trim();
             if let Some(rest) = text.strip_prefix("from ") {
                 let Some((module, names)) = rest.split_once(" import ") else {
                     return vec![];
@@ -748,13 +772,29 @@ pub(super) fn bindings(l: Lang, text: &str) -> Vec<(String, String)> {
             }
         }
         Lang::Go => {
-            let Some(q) = text.find('"') else {
+            // An interpreted string (`"a/b"`) or a raw one (`` `a/b` ``), after an optional alias (`name`, `.` or `_`).
+            let Some(q) = text.find(['"', '`']) else {
                 return vec![];
             };
-            let module = text[q + 1..].trim_end_matches('"').to_string();
+            let quote = text[q..].chars().next().unwrap_or('"');
+            let module = text[q + 1..].trim_end_matches(quote).to_string();
             let alias = text[..q].trim();
+            // A dot import puts the package's names in scope unqualified and a blank one binds nothing.
+            if alias == "." || alias == "_" {
+                return vec![];
+            }
             let bound = if alias.is_empty() {
-                module.rsplit('/').next().unwrap_or(&module).to_string()
+                // `gopkg/v2` is package `gopkg`: a major-version suffix is not the package name.
+                let mut segs = module.rsplit('/');
+                let last = segs.next().unwrap_or(&module);
+                let is_version = last.len() > 1
+                    && last.starts_with('v')
+                    && last[1..].chars().all(|c| c.is_ascii_digit());
+                if is_version {
+                    segs.next().unwrap_or(last).to_string()
+                } else {
+                    last.to_string()
+                }
             } else {
                 alias.to_string()
             };
@@ -763,11 +803,13 @@ pub(super) fn bindings(l: Lang, text: &str) -> Vec<(String, String)> {
         Lang::Cobol | Lang::Jcl | Lang::Hlasm => vec![],
         // `#include "a/b.h"`: bound by its path as written, so a lookup by function name never meets it.
         Lang::C | Lang::Cpp => {
-            let path = c::include_path(text);
+            // `"./h.h"` and `"sub\h.h"` name the same files as `"h.h"` and `"sub/h.h"`.
+            let path = c::include_path(text).replace('\\', "/");
+            let path = path.trim_start_matches("./").to_string();
             if path.is_empty() {
                 vec![]
             } else {
-                vec![(path.to_string(), path.to_string())]
+                vec![(path.clone(), path)]
             }
         }
     }
@@ -776,29 +818,73 @@ pub(super) fn bindings(l: Lang, text: &str) -> Vec<(String, String)> {
 /// `a::b::{c, d as e, f::g}` -> (c, a::b), (e, a::b), (g, a::b::f); `a::b` -> (b, a).
 pub(super) fn rust_use(text: &str) -> Vec<(String, String)> {
     let text: String = text.split_whitespace().collect::<Vec<_>>().join(" ");
-    if let Some((base, rest)) = text.split_once("::{") {
-        return rest
-            .trim_end_matches('}')
-            .split(',')
-            .flat_map(|item| {
-                let item = item.trim();
-                if item.is_empty() || item == "self" || item.contains('{') {
-                    return vec![];
-                }
-                rust_use(&format!("{base}::{item}"))
-            })
-            .collect();
+    let mut out = Vec::new();
+    rust_use_into(&text, "", &mut out);
+    out
+}
+
+/// Split `s` on commas that sit outside any `{}` nesting.
+fn split_top_commas(s: &str) -> Vec<&str> {
+    let (mut depth, mut start, mut parts) = (0usize, 0, Vec::new());
+    for (i, ch) in s.char_indices() {
+        match ch {
+            '{' => depth += 1,
+            '}' => depth = depth.saturating_sub(1),
+            ',' if depth == 0 => {
+                parts.push(&s[start..i]);
+                start = i + 1;
+            }
+            _ => {}
+        }
     }
+    parts.push(&s[start..]);
+    parts
+}
+
+fn rust_use_into(text: &str, base: &str, out: &mut Vec<(String, String)>) {
+    let text = text.trim();
+    if text.is_empty() {
+        return;
+    }
+    let join = |p: &str| {
+        if base.is_empty() {
+            p.to_string()
+        } else {
+            format!("{base}::{p}")
+        }
+    };
+    // `{a::B, c::D}` with no path before the brace.
+    if let Some(inner) = text.strip_prefix('{') {
+        let inner = inner.strip_suffix('}').unwrap_or(inner);
+        for item in split_top_commas(inner) {
+            rust_use_into(item, base, out);
+        }
+        return;
+    }
+    if let Some((head, rest)) = text.split_once("::{") {
+        let inner = rest.strip_suffix('}').unwrap_or(rest);
+        let new_base = join(head.trim());
+        for item in split_top_commas(inner) {
+            let item = item.trim();
+            if item == "self" {
+                continue;
+            }
+            rust_use_into(item, &new_base, out);
+        }
+        return;
+    }
+    let text = join(text);
+    let text = text.as_str();
     let (path, alias) = text
         .split_once(" as ")
-        .map_or((text.as_str(), None), |(p, a)| (p, Some(a.trim())));
+        .map_or((text, None), |(p, a)| (p, Some(a.trim())));
     let Some((module, name)) = path.rsplit_once("::") else {
-        return vec![];
+        return;
     };
     if name == "*" {
-        return vec![];
+        return;
     }
-    vec![(alias.unwrap_or(name).to_string(), module.to_string())]
+    out.push((alias.unwrap_or(name).to_string(), module.to_string()));
 }
 
 /// The outside package a module belongs to, as its manager names it.

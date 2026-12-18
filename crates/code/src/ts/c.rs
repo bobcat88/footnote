@@ -148,8 +148,14 @@ fn struct_owner(field: Node, src: &[u8]) -> String {
                 return text(n, src).into();
             }
             if let Some(t) = x.parent().filter(|t| t.kind() == "type_definition")
-                && let Some(n) = t.child_by_field_name("declarator")
+                && let Some(mut n) = t.child_by_field_name("declarator")
             {
+                // `typedef struct {..} *S;` names `S`, not `*S`.
+                while matches!(n.kind(), "pointer_declarator" | "array_declarator")
+                    && let Some(inner) = n.child_by_field_name("declarator")
+                {
+                    n = inner;
+                }
                 return text(n, src).into();
             }
             return String::new();
@@ -309,7 +315,15 @@ fn closing_brace(src: &[u8], open: usize) -> Option<usize> {
                 i += 1;
             }
             b'/' if src.get(i + 1) == Some(&b'/') => {
+                // A backslash before the line break (`\`, `\r\n`) continues the comment onto the next line.
                 while i < src.len() && src[i] != b'\n' {
+                    if src[i] == b'\\' {
+                        if src.get(i + 1) == Some(&b'\n') {
+                            i += 1;
+                        } else if src.get(i + 1) == Some(&b'\r') && src.get(i + 2) == Some(&b'\n') {
+                            i += 2;
+                        }
+                    }
                     i += 1;
                 }
             }

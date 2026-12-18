@@ -15,7 +15,52 @@ use tree_sitter::{Language, Node, Parser, Query, QueryCursor, Tree};
 pub(super) fn macro_fingerprint(macros: &FxHashMap<String, bool>) -> String {
     let mut v: Vec<String> = macros.iter().map(|(n, t)| format!("{n}={t}")).collect();
     v.sort();
-    v.join(",")
+    format!("v2;{}", v.join(","))
+}
+
+/// Mark the functions of out-of-line `#[cfg(test)] mod name;` files (`name.rs`, `name/mod.rs` and below) as tests.
+fn mark_test_mod_files(x: &mut Extracted, files: &[(String, Lang, Vec<u8>)]) {
+    let mut roots: FxHashSet<String> = FxHashSet::default();
+    for (file, a, _) in &x.rust_links {
+        let Some(name) = a.strip_prefix("\0testmod\0") else {
+            continue;
+        };
+        let path = &files[*file].0;
+        let (dir, stem) = path
+            .rsplit_once('/')
+            .map_or(("", path.as_str()), |(d, f)| (d, f));
+        let base = if matches!(stem, "mod.rs" | "lib.rs" | "main.rs") {
+            dir.to_string()
+        } else {
+            let own = stem.strip_suffix(".rs").unwrap_or(stem);
+            if dir.is_empty() {
+                own.to_string()
+            } else {
+                format!("{dir}/{own}")
+            }
+        };
+        let base = if base.is_empty() {
+            name.to_string()
+        } else {
+            format!("{base}/{name}")
+        };
+        roots.insert(format!("{base}.rs"));
+        roots.insert(format!("{base}/"));
+    }
+    if roots.is_empty() {
+        return;
+    }
+    for d in &mut x.defs {
+        if d.kind == "function" && files[d.file].1 == Lang::Rust {
+            let p = &files[d.file].0;
+            if roots
+                .iter()
+                .any(|r| p == r || (r.ends_with('/') && p.starts_with(r.as_str())))
+            {
+                d.is_test = true;
+            }
+        }
+    }
 }
 
 /// What the load stage read: the files under the caps with their stamps, and the project-wide facts found beside them.
@@ -136,10 +181,15 @@ pub(super) fn load(root: &Path, all: Vec<String>, max_files: usize, max_bytes: u
             > all.iter().filter(|p| p.ends_with(".c")).count();
     for rel in all {
         let Some(l) = lang_of(&rel) else { continue };
-        // A `.h` file beside C++ sources is C++, as are isolated headers in a mostly C++ project.
-        let l = if l == Lang::C && rel.ends_with(".h") && {
+        // A `.h` file beside C++ sources is C++, as are isolated headers in a mostly C++ project. In a folder that also
+        // holds `.c` sources it is shared with C and stays C.
+        let l = if l == Lang::C && (rel.ends_with(".h") || rel.ends_with(".H")) && {
             let dir = rel.rsplit_once('/').map_or("", |d| d.0);
-            cpp_dirs.contains(dir) || (cpp_majority && !c_dirs.contains(dir))
+            if c_dirs.contains(dir) {
+                false
+            } else {
+                cpp_dirs.contains(dir) || cpp_majority
+            }
         } {
             Lang::Cpp
         } else {
@@ -207,7 +257,10 @@ pub(super) fn workspace_crates(
         .filter_map(|p| {
             let bytes = safe_read_repo_bytes(root, canon_root, p, MAX_FILE, clean_dirs, bad_dirs)?;
             let text = String::from_utf8(bytes).ok()?;
-            let name = text.split("[package]").nth(1)?.lines().find_map(|l| {
+            let pkg = text.split("[package]").nth(1)?;
+            // Only the `[package]` table: stop at the next `[section]` header.
+            let pkg = pkg.find("\n[").map_or(pkg, |end| &pkg[..end]);
+            let name = pkg.lines().find_map(|l| {
                 let (k, v) = l.split_once('=')?;
                 (k.trim() == "name").then(|| v.trim().trim_matches('"').replace('-', "_"))
             })?;
@@ -260,6 +313,7 @@ pub(super) fn extract_all(
         cached[i] = Some(f);
     }
     let mut extracted = Extracted::merge(cached);
+    mark_test_mod_files(&mut extracted, files);
     if files.iter().any(|f| f.1 == Lang::Cpp) {
         cpp::finish(&mut extracted.defs, files);
     }
@@ -576,10 +630,6 @@ pub(super) fn extract(
         def.is_test = m.is_test;
         out.defs.push(def);
     }
-    if matches!(l, Lang::Ts | Lang::Tsx | Lang::Js) {
-        ts_const_defs(tree.root_node(), src, &mut out.defs);
-        ts_callable_fields(tree.root_node(), src, &mut out.defs);
-    }
     if *l == Lang::Rust {
         for (variant, owner) in rust_tuple_variants(tree.root_node(), src) {
             let Some(name) = variant.child_by_field_name("name") else {
@@ -632,6 +682,7 @@ pub(super) fn extract(
                 }
                 // `mod store;`: a module is a path step, never the owner of `Type::f()`.
                 "definition.module" => "module",
+                "definition.constant" => "value",
                 _ => "type",
             };
             let signature = node
@@ -927,14 +978,18 @@ pub(super) fn extract(
                     // One name imported from two modules (in different scopes of a file) has no single identity.
                     // An alias (`use a::Other as Builder`) records the original name in `rust_links` for Rust.
                     if *l == Lang::Rust {
+                        let key = format!("\0alias\0{bound}");
+                        let has_alias = out.rust_links.iter().any(|(k, _)| *k == key);
+                        let other_module = out.imports.get(&bound).is_some_and(|m| *m != module);
                         if let Some(orig) = rust_use_orig_name(text, &bound) {
-                            let key = format!("\0alias\0{bound}");
                             let val = format!("{module}::{orig}");
-                            if out.rust_links.iter().any(|(k, v)| k == &key && v != &val) {
+                            if out.rust_links.iter().any(|(k, v)| *k == key && *v != val)
+                                || (!has_alias && other_module)
+                            {
                                 out.conflicting.insert(bound.clone());
                             }
                             out.rust_links.push((key, val));
-                        } else if out.imports.get(&bound).is_some_and(|m| *m != module) {
+                        } else if other_module || has_alias {
                             out.conflicting.insert(bound.clone());
                         }
                     }
@@ -1153,6 +1208,9 @@ pub(super) fn rust_is_test_def(node: Node, src: &[u8]) -> bool {
             "impl_item" if rust_preceding_attr_matches(x, src, rust_attr_is_cfg_test) => {
                 return true;
             }
+            "function_item" if rust_preceding_attr_matches(x, src, rust_attr_is_test_fn) => {
+                return true;
+            }
             "declaration_list" | "source_file" if rust_has_inner_cfg_test(x, src) => {
                 return true;
             }
@@ -1183,7 +1241,13 @@ pub(super) fn binds_locally(
         return false;
     };
     let at = |line: i32| starts.get(line as usize).copied().unwrap_or(text.len());
-    let before = &text[at(item.span[0])..at(c.range[0] + 1)];
+    // Up to the call itself: a binding later on its line, or after it, does not bind the call.
+    let mut end = (at(c.range[0]) + c.range[1].max(0) as usize).min(text.len());
+    while !text.is_char_boundary(end) {
+        end -= 1;
+    }
+    let from = at(item.span[0]).min(end);
+    let before = &text[from..end];
     let n = c.name.as_str();
     if n.is_empty() {
         return false;
@@ -1201,7 +1265,11 @@ pub(super) fn binds_locally(
             || (pre.ends_with(' ') && suf.starts_with(" = "))
             || (pre.ends_with('(')
                 && (suf.starts_with(':') || suf.starts_with(',') || suf.starts_with(')')))
-            || (pre.ends_with(", ") && suf.starts_with(':'))
+            || (pre.ends_with(", ")
+                && (suf.starts_with(':') || suf.starts_with(')') || suf.starts_with(',')))
+            || (suf.starts_with(" =>")
+                && (pre.ends_with('(') || pre.ends_with(", ") || pre.ends_with("async ")))
+            || (suf.starts_with(" =>") && pre.ends_with(' ') && pre.trim_end().ends_with("async"))
             || (pre.ends_with('|') && (suf.starts_with('|') || suf.starts_with(',')));
         if matched {
             return true;
@@ -1274,9 +1342,12 @@ pub(super) fn rust_trait_links(root: Node, src: &[u8]) -> Vec<(String, String)> 
 }
 
 /// Given a `use` text and an alias `bound`, return the original item name if `...Orig as bound` appears.
-fn rust_use_orig_name<'a>(text: &'a str, bound: &str) -> Option<&'a str> {
+pub(super) fn rust_use_orig_name<'a>(text: &'a str, bound: &str) -> Option<&'a str> {
     let needle = format!(" as {bound}");
-    let idx = text.find(&needle)?;
+    let idx = text.match_indices(&needle).find_map(|(i, _)| {
+        let after = text[i + needle.len()..].chars().next();
+        (!after.is_some_and(|c| c.is_alphanumeric() || c == '_')).then_some(i)
+    })?;
     let before = text[..idx].trim_end();
     let orig = before
         .rsplit(|c: char| !c.is_alphanumeric() && c != '_')
@@ -1404,6 +1475,16 @@ pub(super) fn rust_extra_extract(root: Node, src: &[u8], out: &mut FileFacts) {
                 }
             }
             "mod_item" => {
+                // Out-of-line `#[cfg(test)] mod tests;`: the file that holds it is test code.
+                if n.child_by_field_name("body").is_none()
+                    && rust_preceding_attr_matches(n, src, rust_attr_is_cfg_test)
+                    && let Some(name) = n
+                        .child_by_field_name("name")
+                        .and_then(|x| x.utf8_text(src).ok())
+                {
+                    out.rust_links
+                        .push((format!("\0testmod\0{name}"), String::new()));
+                }
                 if let (Some(mod_node), Some(body)) =
                     (n.child_by_field_name("name"), n.child_by_field_name("body"))
                     && let Ok(mod_name) = mod_node.utf8_text(src)
@@ -4110,6 +4191,18 @@ pub(super) fn py_callable_fields(root: Node, src: &[u8], defs: &mut Vec<Def>) {
                             .child_by_field_name("left")
                             .filter(|l| l.kind() == "identifier")
                         && let Ok(name) = left.utf8_text(src)
+                        // Only a name bound to another name (`response_class = Response`) can be called through
+                        // the class; `x = 1`, `names = []` or `n = f()` are data, and ALL_CAPS ones are constants.
+                        && assign.child_by_field_name("right").is_some_and(|r| {
+                            matches!(r.kind(), "identifier" | "attribute")
+                                && r.utf8_text(src).is_ok_and(|t| {
+                                    let last = t.rsplit('.').next().unwrap_or(t);
+                                    !(last.len() > 1
+                                        && last
+                                            .chars()
+                                            .all(|c| c.is_ascii_uppercase() || c.is_ascii_digit() || c == '_'))
+                                })
+                        })
                         && !existing.contains(&(name.to_string(), range(&left)))
                     {
                         let sig = truncate_sig(
@@ -4183,10 +4276,11 @@ pub(super) fn py_value_defs(root: Node, src: &[u8], defs: &mut Vec<Def>) {
                 }
             });
         if let Some(ret) = ret {
-            if let Some(d) = defs
-                .iter_mut()
-                .find(|d| d.name == name && d.range == r && d.kind == "type")
-            {
+            if let Some(d) = defs.iter_mut().find(|d| {
+                d.name == name
+                    && d.range == r
+                    && (d.kind == "type" || (d.kind == "value" && d.ret.is_none()))
+            }) {
                 d.kind = "value";
                 d.ret = Some(ret);
                 continue;
@@ -4237,6 +4331,10 @@ pub(super) fn ts_generic_calls(root: Node, src: &[u8], calls: &mut Vec<Call>) {
                     let recv = if member {
                         f.child_by_field_name("object")
                             .and_then(|o| receiver_dyn(o, src, 0))
+                            .and_then(|(b, s)| {
+                                let o = impl_owner(&node, src);
+                                Some((swap_self_base(b, o.as_deref())?, s))
+                            })
                     } else {
                         None
                     };

@@ -213,7 +213,7 @@ impl<'a> Index<'a> {
                 .map(|f| {
                     f.0.rsplit_once('.').is_some_and(|(_, ext)| {
                         matches!(
-                            ext,
+                            ext.to_ascii_lowercase().as_str(),
                             "h" | "hpp" | "hh" | "hxx" | "h++" | "ipp" | "inl" | "tpp"
                         )
                     })
@@ -940,7 +940,7 @@ impl<'a> Index<'a> {
         let first = &self.defs[id];
         let mut sigs = FxHashSet::default();
         let mut out = Vec::new();
-        for &idx in &self.free[c.name.as_str()] {
+        for &idx in self.free.get(c.name.as_str()).into_iter().flatten() {
             let d = &self.defs[idx];
             if (if d.file == c.file {
                 d.range >= c.range

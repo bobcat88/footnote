@@ -927,8 +927,15 @@ pub(super) fn import_counts_with_stats(
             let mut it = cur.matches(&q, tree.root_node(), src.as_slice());
             while let Some(m) = it.next() {
                 for c in m.captures() {
-                    if let Ok(text) = c.node.utf8_text(src) {
-                        modules.extend(bindings(l, text).into_iter().map(|(_, m)| m));
+                    match l {
+                        // The AST extractors skip comments, strip `r#` and read `use {a::B, c::D}` and nested lists.
+                        Lang::Rust => collect_rust_use_roots(c.node, src, &mut modules),
+                        Lang::Python => collect_python_import_modules(c.node, src, &mut modules),
+                        _ => {
+                            if let Ok(text) = c.node.utf8_text(src) {
+                                modules.extend(bindings(l, text).into_iter().map(|(_, m)| m));
+                            }
+                        }
                     }
                 }
             }
@@ -959,7 +966,12 @@ pub(super) fn import_counts_with_stats(
                     || stems.contains(&head.replace('-', "_"))
                     || match l {
                         Lang::Rust => own.contains(&head.replace('-', "_")),
-                        Lang::Go => own.iter().any(|o| m.starts_with(o.as_str())),
+                        // `app` owns `app` and `app/x`, not `app-plugin`.
+                        Lang::Go => own.iter().any(|o| {
+                            m == *o
+                                || m.strip_prefix(o.as_str())
+                                    .is_some_and(|r| r.starts_with('/'))
+                        }),
                         _ => false,
                     };
                 if !local_project {

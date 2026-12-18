@@ -1128,7 +1128,8 @@ pub(in crate::ts) fn extract(
                     call.is_new = true;
                     call.args = Some(val.named_child_count());
                     call.ns = cx.ns.join("::");
-                    if let Some(args_node) = n.child_by_field_name("arguments") {
+                    {
+                        let args_node = val;
                         let mut ac = args_node.walk();
                         let arg_types: Vec<Option<String>> = args_node
                             .named_children(&mut ac)
@@ -1153,7 +1154,8 @@ pub(in crate::ts) fn extract(
                     call.is_new = true;
                     call.args = Some(val.named_child_count());
                     call.ns = cx.ns.join("::");
-                    if let Some(args_node) = n.child_by_field_name("arguments") {
+                    {
+                        let args_node = val;
                         let mut ac = args_node.walk();
                         let arg_types: Vec<Option<String>> = args_node
                             .named_children(&mut ac)
@@ -1180,7 +1182,8 @@ pub(in crate::ts) fn extract(
                     call.module_alias = Some("init".into());
                     call.args = Some(args.named_child_count());
                     call.ns = cx.ns.join("::");
-                    if let Some(args_node) = n.child_by_field_name("arguments") {
+                    {
+                        let args_node = args;
                         let mut ac = args_node.walk();
                         let arg_types: Vec<Option<String>> = args_node
                             .named_children(&mut ac)

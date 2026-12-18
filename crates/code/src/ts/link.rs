@@ -523,7 +523,7 @@ impl<'a> Linker<'a> {
                     .cands
                     .iter()
                     .copied()
-                    .filter(|&x| t.files[t.defs[x].file].0.starts_with(home.as_str()))
+                    .filter(|&x| t.rust_dir[t.defs[x].file] == Some(home.as_str()))
                     .collect();
                 if module.contains("::") {
                     let in_mod = t.in_module(&inside, module);
@@ -607,7 +607,7 @@ impl<'a> Linker<'a> {
                 .cands
                 .iter()
                 .copied()
-                .filter(|&x| t.files[t.defs[x].file].0.starts_with(d.as_str()))
+                .filter(|&x| t.rust_dir[t.defs[x].file] == Some(d.as_str()))
                 .collect(),
             None => t.in_module(&s.cands, &c.qualifier),
         };
@@ -736,7 +736,7 @@ impl<'a> Linker<'a> {
                 .take_while(|(x, y)| x == y)
                 .count();
             let imported = if let Some(dir) = via_crate_dir {
-                at.starts_with(dir)
+                t.rust_dir[def_file] == Some(dir)
             } else if let Some(last) = via_last {
                 super::resolve::path_in_module(at, last)
             } else {

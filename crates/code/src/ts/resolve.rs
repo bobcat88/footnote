@@ -217,10 +217,27 @@ fn path_stems(files: &[(String, Lang, Vec<u8>)]) -> FxHashSet<String> {
 /// Java packages the project holds, as every tail of a source folder: `org/acme/store` for `src/main/java/org/acme/store`.
 /// Its folders are named `java` and `main` too, so a stem match would call `java.util.Set` local.
 fn java_package_dirs(files: &[(String, Lang, Vec<u8>)]) -> FxHashSet<String> {
+    /// The package folder under a standard source root (`src/main/java/org/acme` is `org/acme`); the folders of the root
+    /// itself (`java`, `main`) are never packages, so `java.util.Set` stays the JDK's.
+    fn under_source_root(d: &str) -> &str {
+        for root in ["src/main/java", "src/test/java", "src/java", "src"] {
+            let at = if let Some(rest) = d.strip_prefix(root) {
+                Some(rest)
+            } else {
+                d.find(&format!("/{root}"))
+                    .map(|i| &d[i + 1 + root.len()..])
+            };
+            if let Some(rest) = at.filter(|r| r.is_empty() || r.starts_with('/')) {
+                return rest.trim_start_matches('/');
+            }
+        }
+        d
+    }
     files
         .iter()
         .filter(|f| f.1 == Lang::Java)
-        .filter_map(|f| f.0.rsplit_once('/').map(|d| d.0))
+        .filter_map(|f| f.0.rsplit_once('/').map(|d| under_source_root(d.0)))
+        .filter(|d| !d.is_empty())
         .flat_map(|d| {
             d.char_indices()
                 .filter(|&(_, c)| c == '/')
@@ -293,6 +310,8 @@ impl<'a> RustResolver<'a> {
                     .entry(vkey.to_string())
                     .or_default()
                     .push((*file, b.clone()));
+            } else if a.starts_with("\0testmod\0") {
+                // Handled when the files are merged: it marks test files.
             } else {
                 real_links.push((*file, a.clone(), b.clone()));
             }
@@ -558,6 +577,21 @@ impl<'a> RustResolver<'a> {
     /// Function or type inside `super::name` (parent module of `file` in the same crate).
     pub(super) fn super_mod_def(&self, file: usize, name: &str) -> Option<usize> {
         let dir = self.t.rust_dir[file]?;
+        // Inside an inline `mod tests { .. }`, `super` is the file's own module: its one definition of that name.
+        if self.inline_mods.keys().any(|(f, _)| *f == file) {
+            let same: SmallIdx = self
+                .t
+                .by_name
+                .get(name)
+                .into_iter()
+                .flatten()
+                .copied()
+                .filter(|&d| self.t.defs[d].file == file && self.t.defs[d].owner.is_none())
+                .collect();
+            if let [one] = same[..] {
+                return Some(one);
+            }
+        }
         let mut target_mod = self.module_of(file)?;
         target_mod.pop()?;
         let found: SmallIdx = self
@@ -1050,7 +1084,12 @@ impl<'a> JsResolver<'a> {
         let Some(base) = base else {
             return Vec::new();
         };
-        let index = format!("{base}/index");
+        // The project root (`base == ""`) is only its `index`, never `/index`.
+        let index = if base.is_empty() {
+            "index".to_string()
+        } else {
+            format!("{base}/index")
+        };
         [base.as_str(), index.as_str()]
             .iter()
             .flat_map(|s| self.stem_files.get(s).into_iter().flatten().copied())
