@@ -20,7 +20,11 @@ fn file_name(project: &str) -> String {
         })
         .collect();
     if safe.trim_matches(['.', '-']).is_empty() {
-        "unnamed".into()
+        let h = footnote_core::hash(project.as_bytes());
+        format!("unnamed-{}", &h[..8])
+    } else if safe != project {
+        let h = footnote_core::hash(project.as_bytes());
+        format!("{safe}-{}", &h[..8])
     } else {
         safe
     }
@@ -35,14 +39,14 @@ fn today() -> String {
 /// overwrites an existing main checkout path, so worktree sessions do not hide the main repository's code graph.
 /// `agent` is the agent whose session it is (`claude`, `codex`, ... or empty when unknown): the commit button runs that one.
 pub fn seen(state: &Path, project: &str, root: &str, agent: &str) -> Result<()> {
-    if ignored(state).contains(project) {
-        return Ok(()); // the user asked Footnote to leave this project alone
-    }
     let dir = state.join("projects");
     footnote_core::state::ensure_private_dir(&dir)?;
     let _lock = crate::session_context::lock_file_exclusive(
         &dir.join(format!("{}.lock", file_name(project))),
     )?;
+    if ignored(state).contains(project) {
+        return Ok(()); // the user asked Footnote to leave this project alone
+    }
     let path = dir.join(format!("{}.json", file_name(project)));
     let prev = fs::read(&path)
         .ok()
@@ -131,14 +135,15 @@ pub fn list(state: &Path, quick: bool) -> Result<Value> {
             }
         }
     });
+    #[cfg_attr(not(feature = "code"), allow(unused_variables))]
     for ((p, root), git) in projects.iter_mut().zip(&roots).zip(gits) {
         let name = p["name"].as_str().unwrap_or_default().to_string();
-        p["exists"] = json!(Path::new(root).is_dir());
+        p["exists"] = json!(git.is_some());
         p["memories"] = json!(memories.get(&name).copied().unwrap_or(0));
         #[cfg(feature = "code")]
         {
             p["code_graph"] =
-                json!(crate::app::code_db(Path::new(root)).is_ok_and(|db| db.exists()));
+                json!(crate::app::resolve_code_db(Path::new(root)).is_ok_and(|db| db.exists()));
         }
         if let Some(git) = git {
             p["git"] = git;
@@ -411,6 +416,25 @@ fn push_current_branch(root: &str) -> (bool, String) {
     }
 }
 
+struct ChildGuard(Option<std::process::Child>);
+
+impl ChildGuard {
+    fn as_mut(&mut self) -> Option<&mut std::process::Child> {
+        self.0.as_mut()
+    }
+    fn disarm(mut self) {
+        self.0 = None;
+    }
+}
+
+impl Drop for ChildGuard {
+    fn drop(&mut self) {
+        if let Some(mut child) = self.0.take() {
+            footnote_core::kill_process_tree(&mut child);
+        }
+    }
+}
+
 fn run_push(root: &str, args: &[String]) -> Result<()> {
     use anyhow::Context;
     use std::process::Stdio;
@@ -421,21 +445,30 @@ fn run_push(root: &str, args: &[String]) -> Result<()> {
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::piped());
-    let mut child = cmd.spawn()?;
-    let mut stderr = child.stderr.take().context("no stderr")?;
+    let mut child = ChildGuard(Some(cmd.spawn()?));
+    let mut stderr = child
+        .as_mut()
+        .context("child already taken")?
+        .stderr
+        .take()
+        .context("no stderr")?;
     let reader = std::thread::spawn(move || {
         let mut s = String::new();
         let _ = std::io::Read::read_to_string(&mut stderr, &mut s);
         s
     });
-    let Some(status) = child.wait_timeout(COMMIT_TIMEOUT)? else {
-        footnote_core::kill_process_tree(&mut child);
-        let _ = child.wait();
+    let Some(status) = child
+        .as_mut()
+        .context("child already taken")?
+        .wait_timeout(COMMIT_TIMEOUT)?
+    else {
+        drop(child);
         anyhow::bail!(
             "`git push` was stopped after {} minutes",
             COMMIT_TIMEOUT.as_secs() / 60
         );
     };
+    child.disarm();
     let err = reader.join().unwrap_or_default();
     anyhow::ensure!(
         status.success(),
@@ -522,26 +555,37 @@ fn run_agent_command(
     cmd.stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::null());
-    let mut child = cmd.spawn()?;
+    let mut child = ChildGuard(Some(cmd.spawn()?));
     child
+        .as_mut()
+        .context("child already taken")?
         .stdin
         .take()
         .context("no stdin")?
         .write_all(prompt.as_bytes())?;
-    let mut stdout = child.stdout.take().context("no stdout")?;
+    let mut stdout = child
+        .as_mut()
+        .context("child already taken")?
+        .stdout
+        .take()
+        .context("no stdout")?;
     let reader = std::thread::spawn(move || {
         let mut s = String::new();
         let _ = std::io::Read::read_to_string(&mut stdout, &mut s);
         s
     });
-    let Some(status) = child.wait_timeout(COMMIT_TIMEOUT)? else {
-        footnote_core::kill_process_tree(&mut child);
-        let _ = child.wait();
+    let Some(status) = child
+        .as_mut()
+        .context("child already taken")?
+        .wait_timeout(COMMIT_TIMEOUT)?
+    else {
+        drop(child);
         anyhow::bail!(
             "`{agent}` was stopped after {} minutes",
             COMMIT_TIMEOUT.as_secs() / 60
         );
     };
+    child.disarm();
     let out = reader.join().unwrap_or_default();
     anyhow::ensure!(status.success(), "`{agent}` failed ({status})");
     if agent == "claude" {
@@ -740,6 +784,15 @@ fn agent_name(agent: &str) -> &str {
 /// agent.
 pub fn take(state: &Path, project: &str, session: &str, via: &str) -> Option<String> {
     let path = ask_path(state, project);
+    if !path.exists() {
+        return None;
+    }
+    let dir = state.join("projects");
+    footnote_core::state::ensure_private_dir(&dir).ok()?;
+    let _lock = crate::session_context::lock_file_exclusive(
+        &dir.join(format!("{}.lock", file_name(project))),
+    )
+    .ok()?;
     if !path.exists() {
         return None;
     }
@@ -1150,11 +1203,13 @@ mod tests {
     #[test]
     fn project_names_become_safe_file_names() {
         assert_eq!(super::file_name("footnote"), "footnote");
-        assert_eq!(
-            super::file_name("dossier financier/../x"),
-            "dossier-financier-..-x"
-        );
-        assert_eq!(super::file_name(".."), "unnamed");
+        let a = super::file_name("dossier financier/../x");
+        assert!(a.starts_with("dossier-financier-..-x-"), "{a}");
+        let u = super::file_name("..");
+        assert!(u.starts_with("unnamed-"), "{u}");
+        assert_ne!(super::file_name("org/app"), super::file_name("org-app"));
+        assert_ne!(super::file_name("org/app"), super::file_name("org app"));
+        assert_ne!(super::file_name("org-app"), super::file_name("org app"));
     }
 
     #[cfg(unix)]

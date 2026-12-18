@@ -1477,6 +1477,7 @@ pub fn lean(dry_run: bool, remove_rtk: bool) -> Result<Value> {
     }))
 }
 
+#[cfg(all(windows, test))]
 fn norm_win_dir(s: &str) -> &str {
     let t = s.trim();
     if t.len() > 3 {
@@ -1486,6 +1487,7 @@ fn norm_win_dir(s: &str) -> &str {
     }
 }
 
+#[cfg(all(windows, test))]
 fn merge_windows_path_entries(existing: &str, dir: &str) -> Option<String> {
     let target = norm_win_dir(dir);
     let already = existing
@@ -1517,41 +1519,48 @@ pub fn add_to_path(dry_run: bool) -> Result<Value> {
         windows_path_entry(&dir_str)?;
         let powershell =
             footnote_core::windows_system_executable("WindowsPowerShell/v1.0/powershell.exe")?;
-        let current = std::process::Command::new(&powershell)
-            .args([
-                "-NoProfile",
-                "-Command",
-                "$k = [Microsoft.Win32.Registry]::CurrentUser.OpenSubKey('Environment'); if ($k) { $k.GetValue('Path', '', 'DoNotExpandEnvironmentNames') }",
-            ])
+        let script = r#"
+$ErrorActionPreference = 'Stop'
+$dir = $env:FOOTNOTE_ADD_DIR
+$dry = $env:FOOTNOTE_DRY_RUN -eq '1'
+$k = [Microsoft.Win32.Registry]::CurrentUser.OpenSubKey('Environment', -not $dry)
+$cur = if ($k) { [string]$k.GetValue('Path', '', 'DoNotExpandEnvironmentNames') } else { '' }
+$norm = { param($p) $p.Trim().Trim('"').TrimEnd('\').ToLowerInvariant() }
+$target = & $norm $dir
+$parts = @($cur -split ';' | Where-Object { $_.Trim() -ne '' })
+if ($parts | Where-Object { (& $norm $_) -eq $target }) {
+    Write-Output 'ALREADY'
+    exit 0
+}
+if ($dry) {
+    Write-Output 'WOULD_ADD'
+    exit 0
+}
+if (-not $k) { $k = [Microsoft.Win32.Registry]::CurrentUser.CreateSubKey('Environment') }
+$next = ($parts + @($dir)) -join ';'
+$k.SetValue('Path', $next, [Microsoft.Win32.RegistryValueKind]::ExpandString)
+Add-Type -Namespace FnEnv -Name Native -MemberDefinition '[DllImport("user32.dll", SetLastError=true, CharSet=CharSet.Auto)] public static extern IntPtr SendMessageTimeout(IntPtr hWnd, uint Msg, UIntPtr wParam, string lParam, uint fuFlags, uint uTimeout, out UIntPtr lpdwResult);'
+$r = [UIntPtr]::Zero
+[void][FnEnv.Native]::SendMessageTimeout([IntPtr]0xffff, 0x001A, [UIntPtr]::Zero, 'Environment', 2, 5000, [ref]$r)
+Write-Output 'ADDED'
+"#;
+        let out = std::process::Command::new(&powershell)
+            .args(["-NoProfile", "-Command", script])
+            .env("FOOTNOTE_ADD_DIR", &dir_str)
+            .env("FOOTNOTE_DRY_RUN", if dry_run { "1" } else { "0" })
             .output()
-            .context("read Windows User PATH")?;
-        if !current.status.success() {
-            bail!("failed to read Windows User PATH (exit {})", current.status);
+            .context("update Windows User PATH")?;
+        if !out.status.success() {
+            bail!("failed to update Windows User PATH (exit {})", out.status);
         }
-        let cur_str = String::from_utf8_lossy(&current.stdout)
-            .trim_end_matches(['\r', '\n'])
-            .to_string();
-        let Some(next) = merge_windows_path_entries(&cur_str, &dir_str) else {
+        let status_word = String::from_utf8_lossy(&out.stdout).trim().to_string();
+        if status_word == "ALREADY" {
             return Ok(json!({
                 "dry_run": dry_run,
                 "directory": portable(dir),
                 "target": "Windows User PATH",
                 "status": "already present",
             }));
-        };
-        if !dry_run {
-            let out = std::process::Command::new(&powershell)
-                .args([
-                    "-NoProfile",
-                    "-Command",
-                    "$k = [Microsoft.Win32.Registry]::CurrentUser.OpenSubKey('Environment', $true); if (-not $k) { $k = [Microsoft.Win32.Registry]::CurrentUser.CreateSubKey('Environment') }; $k.SetValue('Path', $env:FOOTNOTE_NEXT_PATH, [Microsoft.Win32.RegistryValueKind]::ExpandString)",
-                ])
-                .env("FOOTNOTE_NEXT_PATH", &next)
-                .output()
-                .context("update Windows User PATH")?;
-            if !out.status.success() {
-                bail!("failed to update Windows User PATH (exit {})", out.status);
-            }
         }
         Ok(json!({
             "dry_run": dry_run,
@@ -2370,9 +2379,16 @@ fn uninstall_memory_agent(
                     .collect();
                 (kept.len() != text.len()).then_some(kept)
             }),
-            RememberFile::AntigravitySkill => edit_text(path, dry_run, |text| {
-                text.contains(REMEMBER_PREFIX).then(String::new)
-            }),
+            RememberFile::AntigravitySkill => match std::fs::read_to_string(path) {
+                Ok(text) if text.contains(REMEMBER_PREFIX) => {
+                    if !dry_run {
+                        let _ = std::fs::remove_file(path);
+                    }
+                    Ok(if dry_run { "would remove" } else { "removed" })
+                }
+                Ok(_) => Ok("not found"),
+                Err(_) => Ok("not present"),
+            },
         };
         add(label, "/remember", path, status)?;
     }
