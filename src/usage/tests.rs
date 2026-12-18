@@ -315,6 +315,9 @@ fn prices_pick_the_longest_prefix_and_the_long_context_tier() {
         ("gemini-pro-orchestrator-neon", "gemini-4-neon"),
         ("gemini-flash-worker-agy", "gemini-4-hydrogen"),
         ("gemini-pro-orchestrator", "gemini-4-argon"),
+        ("gemini-helium", "gemini-4-hydrogen"),
+        ("gemini-helium-medium", "gemini-4-hydrogen"),
+        ("gemini-4-helium", "gemini-4-hydrogen"),
     ] {
         let got = request(alias, sample);
         let want = request(base, sample);
