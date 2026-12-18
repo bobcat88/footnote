@@ -44,6 +44,10 @@ pub(crate) struct FootnoteIgnore {
 }
 
 impl FootnoteIgnore {
+    pub(crate) fn with_root(_root: PathBuf) -> Self {
+        Self::default()
+    }
+
     // Apply these exclusions separately so an explicit path or --glob cannot override them.
     pub(crate) fn ignores(&mut self, path: &Path, is_dir: bool) -> bool {
         for parent in path.ancestors().skip(1) {
@@ -297,7 +301,7 @@ pub fn run(opts: &Options<'_>) -> Result<Value> {
                 .binary_detection(BinaryDetection::quit(b'\x00'))
                 .line_number(true)
                 .build();
-            let mut ignored = FootnoteIgnore::default();
+            let mut ignored = FootnoteIgnore::with_root(absolute.to_path_buf());
             Box::new(move |entry| {
                 match entry {
                     Ok(e) => {
@@ -400,24 +404,32 @@ pub fn run(opts: &Options<'_>) -> Result<Value> {
     let mut secret_redacted = false;
 
     if truncated {
-        let (full_text, _, _) = format_grouped(&hits, true, hits.len());
-        if crate::run::contains_secrets(&full_text) {
+        if hits.iter().any(|h| crate::run::contains_secrets(&h.text)) {
             secret_redacted = true;
             inline_text.push_str(&format!(
                 "... truncated ({shown}/{} matches across {total_files} files; handle omitted: secret-like token detected)\n",
                 hits.len()
             ));
-        } else if let Ok(id) = crate::run::store_raw_output(&full_text) {
-            inline_text.push_str(&format!(
-                "... truncated ({shown}/{} matches across {total_files} files; full output saved to `{id}` — run `footnote output {id} --grep <pat>`)\n",
-                hits.len()
-            ));
-            handle = Some(id);
         } else {
-            inline_text.push_str(&format!(
-                "... truncated ({shown}/{} matches across {total_files} files)\n",
-                hits.len()
-            ));
+            let (full_text, _, _) = format_grouped(&hits, true, hits.len());
+            if crate::run::contains_secrets(&full_text) {
+                secret_redacted = true;
+                inline_text.push_str(&format!(
+                    "... truncated ({shown}/{} matches across {total_files} files; handle omitted: secret-like token detected)\n",
+                    hits.len()
+                ));
+            } else if let Ok(id) = crate::run::store_raw_output(&full_text) {
+                inline_text.push_str(&format!(
+                    "... truncated ({shown}/{} matches across {total_files} files; full output saved to `{id}` — run `footnote output {id} --grep <pat>`)\n",
+                    hits.len()
+                ));
+                handle = Some(id);
+            } else {
+                inline_text.push_str(&format!(
+                    "... truncated ({shown}/{} matches across {total_files} files)\n",
+                    hits.len()
+                ));
+            }
         }
     }
 

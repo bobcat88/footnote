@@ -1,5 +1,22 @@
 //! The code-graph tools of the MCP server: `footnote_code` and the code side of `footnote_find`.
 
+struct CountingWriter(usize);
+
+impl std::io::Write for CountingWriter {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        self.0 += buf.len();
+        Ok(buf.len())
+    }
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+fn serialized_len(v: &Value) -> usize {
+    let mut w = CountingWriter(0);
+    serde_json::to_writer(&mut w, v).map(|()| w.0).unwrap_or(0)
+}
+
 use super::{
     Connection, Context, MAX_FILTER, MAX_RESPONSE, Path, PathBuf, Result, Value, app, bail,
     block_of_path, ensure, enum_arg, json, known_project, optional_text, truncate_chars,
@@ -649,10 +666,7 @@ fn pack_read_batch(
         .as_ref()
         .and_then(|g| serde_json::to_string(g).ok())
         .map_or(0, |s| s.len() + 9);
-    let lens: Vec<usize> = items
-        .iter()
-        .map(|(_, v)| serde_json::to_string(v).map(|s| s.len()).unwrap_or(0))
-        .collect();
+    let lens: Vec<usize> = items.iter().map(|(_, v)| serialized_len(v)).collect();
     let items_overhead = 56
         + items
             .iter()
@@ -712,12 +726,12 @@ fn try_push_batch_value(
             *truncated = true;
         }
         let entry = json!({ "target": item, "result": val });
-        *running_results_bytes += serde_json::to_string(&entry).map(|s| s.len()).unwrap_or(0);
+        *running_results_bytes += serialized_len(&entry);
         results.push(entry);
         return true;
     }
     let entry = json!({ "target": item, "result": val });
-    let entry_len = serde_json::to_string(&entry).map(|s| s.len()).unwrap_or(0);
+    let entry_len = serialized_len(&entry);
     if base_envelope + *running_results_bytes + 1 + entry_len > max_bytes {
         *truncated = true;
         return false;
@@ -741,7 +755,6 @@ fn finalize_value_batch(op: &str, results: Vec<Value>, truncated: bool, max_byte
 
 #[cfg(feature = "code")]
 fn clamp_batch_payload(payload: &mut Value, single_field: &str, max_bytes: usize) {
-    let serialized_len = |v: &Value| serde_json::to_string(v).map(|s| s.len()).unwrap_or(0);
     while serialized_len(payload) > max_bytes {
         payload["truncated"] = json!(true);
         if serialized_len(payload) <= max_bytes {
@@ -1265,9 +1278,8 @@ fn code_search_with(
     }
 
     if needs_walk {
-        let fn_ignore =
-            std::sync::Arc::new(std::sync::Mutex::new(crate::grep::FootnoteIgnore::default()));
-        let walk_ignore = std::sync::Arc::clone(&fn_ignore);
+        let walk_ignore =
+            std::sync::Mutex::new(crate::grep::FootnoteIgnore::with_root(canon_root.clone()));
         let walker = ignore::WalkBuilder::new(&canon_root)
             .follow_links(false)
             .hidden(false)
@@ -1803,7 +1815,6 @@ fn preserve_popped_edge_counts(
     popped_totals: std::collections::BTreeMap<(usize, &'static str), usize>,
     budget: usize,
 ) {
-    let serialized_len = |v: &Value| serde_json::to_string(v).map(|s| s.len()).unwrap_or(0);
     for ((idx, edge_key), pre_total) in popped_totals {
         let (more_key, total_key) = if edge_key == "callers" {
             ("more_callers", "total_callers")
@@ -1844,7 +1855,6 @@ fn preserve_popped_edge_counts(
 
 #[cfg(feature = "code")]
 fn trim_read_value_to_budget(val: &mut Value, budget: usize) -> bool {
-    let serialized_len = |v: &Value| serde_json::to_string(v).map(|s| s.len()).unwrap_or(0);
     if serialized_len(val) <= budget {
         return false;
     }

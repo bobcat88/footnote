@@ -16,9 +16,7 @@
 //! help pick low-unsafe, high-impact functions for incremental migration.
 
 use crate::c_boundary::is_c_cpp_ext;
-use crate::read::safe_read_source;
 use anyhow::{Context, Result, bail};
-use rusqlite::params;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::path::Path;
@@ -146,21 +144,6 @@ fn is_c_cpp_path(path: &str) -> bool {
         return false;
     };
     is_c_cpp_ext(ext)
-}
-
-fn slice_lines(text: &str, start_line: usize, end_line: usize) -> String {
-    if start_line == 0 || end_line < start_line {
-        return String::new();
-    }
-    let count = end_line - start_line + 1;
-    let mut out = String::new();
-    for (idx, line) in text.lines().skip(start_line - 1).take(count).enumerate() {
-        if idx > 0 {
-            out.push('\n');
-        }
-        out.push_str(line);
-    }
-    out
 }
 
 /// Tokenize C/C++ source while stripping line comments, block comments, string
@@ -555,43 +538,71 @@ pub fn c_unsafe_hotspots(root: &Path, db_path: &Path) -> Result<UnsafeHotspotRep
         })?
         .collect::<rusqlite::Result<_>>()?;
 
-    let mut caller_stmt = conn.prepare(
-        "SELECT COUNT(DISTINCT r.caller_id)
-         FROM refs r
-         WHERE r.symbol_id = ?1
-           AND r.caller_id IS NOT NULL
-           AND r.caller_id != ?1",
-    )?;
+    let c_rows: Vec<(i64, String, i64, String, usize, usize, String)> = rows
+        .into_iter()
+        .filter(|(_, _, _, rel_path, _, _, _)| is_c_cpp_path(rel_path))
+        .collect();
 
-    let mut file_cache: HashMap<String, String> = HashMap::new();
+    let mut caller_counts: HashMap<i64, usize> = HashMap::with_capacity(c_rows.len());
+    if !c_rows.is_empty() {
+        let mut sym_ids: Vec<i64> = c_rows.iter().map(|r| r.0).collect();
+        sym_ids.sort_unstable();
+        sym_ids.dedup();
+        let mut caller_stmt = conn.prepare(
+            "SELECT r.symbol_id, COUNT(DISTINCT r.caller_id)
+             FROM refs r
+             WHERE r.symbol_id IN (SELECT value FROM json_each(?1))
+               AND r.caller_id IS NOT NULL
+               AND r.caller_id != r.symbol_id
+             GROUP BY r.symbol_id",
+        )?;
+        for chunk in sym_ids.chunks(500) {
+            let json = serde_json::to_string(chunk)?;
+            let mut qrows = caller_stmt.query([json])?;
+            while let Some(r) = qrows.next()? {
+                let id: i64 = r.get(0)?;
+                let cnt: i64 = r.get(1)?;
+                caller_counts.insert(id, cnt.max(0) as usize);
+            }
+        }
+    }
+
+    let guard = crate::read::GuardCtx::new(root);
+    let mut file_cache: HashMap<String, (String, Vec<usize>)> = HashMap::new();
     let mut hotspots = Vec::new();
 
-    for (sym_id, name, _file_id, rel_path, line, raw_end_line, signature) in rows {
-        if !is_c_cpp_path(&rel_path) {
-            continue;
-        }
+    for (sym_id, name, _file_id, rel_path, line, raw_end_line, signature) in c_rows {
         let end_line = raw_end_line.max(line);
-
-        let caller_count: usize = caller_stmt
-            .query_row(params![sym_id], |r| r.get::<_, i64>(0))?
-            .max(0) as usize;
+        let caller_count = caller_counts.get(&sym_id).copied().unwrap_or(0);
 
         if !file_cache.contains_key(&rel_path) {
-            let text = match safe_read_source(root, &rel_path) {
+            let text = match guard.read(&rel_path) {
                 Ok(g) => g.text,
                 Err(reason) => {
                     bail!("refused to read {rel_path}: {}", reason.code());
                 }
             };
-            file_cache.insert(rel_path.clone(), text);
+            let mut starts = vec![0usize];
+            for (i, b) in text.bytes().enumerate() {
+                if b == b'\n' {
+                    starts.push(i + 1);
+                }
+            }
+            file_cache.insert(rel_path.clone(), (text, starts));
         }
 
-        let file_text = file_cache
-            .get(&rel_path)
-            .map(String::as_str)
-            .unwrap_or_default();
-        let body = slice_lines(file_text, line, end_line);
-        let counts = analyze_c_function_body(&body);
+        let Some((file_text, starts)) = file_cache.get(&rel_path) else {
+            continue;
+        };
+        let s_idx = line.saturating_sub(1);
+        let body = if s_idx >= starts.len() {
+            ""
+        } else {
+            let from = starts[s_idx];
+            let to = starts.get(end_line).copied().unwrap_or(file_text.len());
+            &file_text[from..to.max(from)]
+        };
+        let counts = analyze_c_function_body(body);
 
         hotspots.push(UnsafeHotspot {
             name,

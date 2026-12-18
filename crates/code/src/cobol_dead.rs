@@ -142,25 +142,37 @@ pub fn cobol_dead_candidates(db: &Path, root: &Path) -> Result<CobolDeadReport> 
         })?
         .collect::<rusqlite::Result<_>>()?;
 
-    let mut caller_stmt = conn.prepare(
-        "SELECT COUNT(DISTINCT COALESCE(r.caller_id, -r.file_id))
-         FROM refs r
-         LEFT JOIN symbols cs ON cs.id = r.caller_id
-         WHERE r.symbol_id = ?1
-           AND (
-               r.file_id != ?2
-               OR (cs.id IS NOT NULL AND (cs.line < ?3 OR cs.line > ?4))
-           )",
-    )?;
+    let mut caller_counts: HashMap<i64, usize> = HashMap::with_capacity(rows.len());
+    if !rows.is_empty() {
+        let mut sym_ids: Vec<i64> = rows.iter().map(|r| r.0).collect();
+        sym_ids.sort_unstable();
+        sym_ids.dedup();
+        let mut caller_stmt = conn.prepare(
+            "SELECT r.symbol_id, COUNT(DISTINCT COALESCE(r.caller_id, -r.file_id))
+             FROM refs r
+             JOIN symbols s ON s.id = r.symbol_id
+             LEFT JOIN symbols cs ON cs.id = r.caller_id
+             WHERE r.symbol_id IN (SELECT value FROM json_each(?1))
+               AND (
+                   r.file_id != s.file_id
+                   OR (cs.id IS NOT NULL AND (cs.line < COALESCE(s.line, 1) OR cs.line > COALESCE(s.end_line, 1)))
+               )
+             GROUP BY r.symbol_id",
+        )?;
+        for chunk in sym_ids.chunks(500) {
+            let json = serde_json::to_string(chunk)?;
+            let mut qrows = caller_stmt.query([json])?;
+            while let Some(r) = qrows.next()? {
+                let id: i64 = r.get(0)?;
+                let cnt: i64 = r.get(1)?;
+                caller_counts.insert(id, cnt.max(0) as usize);
+            }
+        }
+    }
 
     let mut by_file: HashMap<String, Vec<ProgramDeadReport>> = HashMap::new();
-    for (sym_id, prog_name, file_id, rel_path, prog_line, prog_end_line) in rows {
-        let callers_count: usize = caller_stmt
-            .query_row(
-                params![sym_id, file_id, prog_line as i64, prog_end_line as i64],
-                |r| r.get::<_, i64>(0),
-            )?
-            .max(0) as usize;
+    for (sym_id, prog_name, _file_id, rel_path, prog_line, _prog_end_line) in rows {
+        let callers_count = caller_counts.get(&sym_id).copied().unwrap_or(0);
 
         let analyses = if let Some(cached) = by_file.get(&rel_path) {
             cached.clone()
