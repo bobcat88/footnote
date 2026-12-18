@@ -475,12 +475,24 @@ pub(super) fn load_graph(db: Option<&Path>, root: &Path) -> Result<GraphData> {
 
     // Fallback: 100% read-only in-memory tree-sitter graph build when DB is absent.
     // Enforce MAX_AST_DEPTH before invoking ts::index on untrusted workspace files.
+    let guard = crate::read::GuardCtx::new(root);
+    let mut parsers: HashMap<CodeLang, Parser> = HashMap::new();
     for rel in &workspace_files {
         let Some(lang) = CodeLang::from_path(rel) else {
             continue;
         };
-        if let Ok(live) = read_live_file(root, rel) {
-            let _ = parse_tree(lang, rel, &live.guarded.text)?;
+        if let Ok(live) = read_live_file_with_guard(&guard, rel) {
+            let parser = match parsers.entry(lang) {
+                std::collections::hash_map::Entry::Occupied(e) => e.into_mut(),
+                std::collections::hash_map::Entry::Vacant(v) => {
+                    let mut parser = Parser::new();
+                    parser
+                        .set_language(&lang.ts_language())
+                        .with_context(|| "failed to configure tree-sitter language")?;
+                    v.insert(parser)
+                }
+            };
+            let _ = parse_tree_with(parser, rel, &live.guarded.text)?;
         }
     }
     let project = root.file_name().map_or_else(
@@ -608,6 +620,39 @@ pub(super) fn validate_repo_path(
     })?;
     guard_not_excluded(root, &norm)
         .map_err(|r| RefactorConflict::at(r.code(), norm.clone(), None, r.message()))?;
+    let canon_deepest = validate_repo_path_components(root, canon_root, &norm, must_exist)?;
+    guard_canonical_not_excluded(root, canon_root, &canon_deepest)
+        .map_err(|r| RefactorConflict::at(r.code(), norm.clone(), None, r.message()))?;
+    Ok(norm)
+}
+
+pub(super) fn validate_repo_path_with_guard(
+    guard: &crate::read::GuardCtx<'_>,
+    root: &Path,
+    canon_root: &Path,
+    raw: &str,
+    must_exist: bool,
+) -> std::result::Result<String, RefactorConflict> {
+    let norm = normalize_rel_path(raw).map_err(|r| {
+        RefactorConflict::new(r.code(), format!("path {raw:?} rejected: {}", r.message()))
+    })?;
+    guard
+        .not_excluded(&norm)
+        .map_err(|r| RefactorConflict::at(r.code(), norm.clone(), None, r.message()))?;
+    let canon_deepest = validate_repo_path_components(root, canon_root, &norm, must_exist)?;
+    // Canonical spelling of the existing part: a case-variant of an excluded path must not slip through.
+    guard
+        .canonical_not_excluded(canon_root, &canon_deepest)
+        .map_err(|r| RefactorConflict::at(r.code(), norm.clone(), None, r.message()))?;
+    Ok(norm)
+}
+
+fn validate_repo_path_components(
+    root: &Path,
+    canon_root: &Path,
+    norm: &str,
+    must_exist: bool,
+) -> std::result::Result<PathBuf, RefactorConflict> {
     let segs: Vec<&str> = norm.split('/').collect();
     let mut cur = root.to_path_buf();
     let mut deepest_existing = root.to_path_buf();
@@ -619,7 +664,7 @@ pub(super) fn validate_repo_path(
                 if footnote_core::is_link(&cur) || meta.file_type().is_symlink() {
                     return Err(RefactorConflict::at(
                         "symlink_refused",
-                        norm.clone(),
+                        norm,
                         None,
                         format!(
                             "symlinks and reparse points are refused at `{}`",
@@ -630,7 +675,7 @@ pub(super) fn validate_repo_path(
                 if !is_leaf && !meta.is_dir() {
                     return Err(RefactorConflict::at(
                         "path_conflict",
-                        norm.clone(),
+                        norm,
                         None,
                         format!("parent segment `{seg}` in `{norm}` is not a directory"),
                     ));
@@ -638,7 +683,7 @@ pub(super) fn validate_repo_path(
                 if is_leaf && !must_exist {
                     return Err(RefactorConflict::at(
                         "destination_exists",
-                        norm.clone(),
+                        norm,
                         None,
                         format!("destination `{norm}` already exists"),
                     ));
@@ -649,7 +694,7 @@ pub(super) fn validate_repo_path(
                 if must_exist {
                     return Err(RefactorConflict::at(
                         "source_missing",
-                        norm.clone(),
+                        norm,
                         None,
                         format!("source file `{norm}` does not exist"),
                     ));
@@ -667,12 +712,7 @@ pub(super) fn validate_repo_path(
         }
     }
     let canon_deepest = fs::canonicalize(&deepest_existing).map_err(|e| {
-        RefactorConflict::at(
-            "io_error",
-            norm.clone(),
-            None,
-            format!("canonicalize failed: {e}"),
-        )
+        RefactorConflict::at("io_error", norm, None, format!("canonicalize failed: {e}"))
     })?;
     if !canon_deepest.starts_with(canon_root) {
         return Err(RefactorConflict::at(
@@ -682,10 +722,7 @@ pub(super) fn validate_repo_path(
             "path escapes repository root",
         ));
     }
-    // Canonical spelling of the existing part: a case-variant of an excluded path must not slip through.
-    guard_canonical_not_excluded(root, canon_root, &canon_deepest)
-        .map_err(|r| RefactorConflict::at(r.code(), norm.clone(), None, r.message()))?;
-    Ok(norm)
+    Ok(canon_deepest)
 }
 
 /// Read an existing repo-relative file strictly preserving raw bytes + SHA-256 + UTF-8 text.
@@ -705,6 +742,16 @@ pub(super) fn read_live_file(
     rel: &str,
 ) -> std::result::Result<LiveFile, RefactorConflict> {
     let guarded = safe_read_source(root, rel).map_err(|r| {
+        RefactorConflict::at(r.code(), rel, None, format!("`{rel}`: {}", r.message()))
+    })?;
+    Ok(LiveFile { guarded })
+}
+
+pub(super) fn read_live_file_with_guard(
+    guard: &crate::read::GuardCtx<'_>,
+    rel: &str,
+) -> std::result::Result<LiveFile, RefactorConflict> {
+    let guarded = guard.read(rel).map_err(|r| {
         RefactorConflict::at(r.code(), rel, None, format!("`{rel}`: {}", r.message()))
     })?;
     Ok(LiveFile { guarded })
@@ -732,10 +779,15 @@ pub(super) struct PlanFileCache {
 }
 
 impl PlanFileCache {
-    pub(super) fn get(&mut self, root: &Path, rel: &str, lang: CodeLang) -> Option<&CachedFile> {
+    pub(super) fn get_with_guard(
+        &mut self,
+        guard: &crate::read::GuardCtx<'_>,
+        rel: &str,
+        lang: CodeLang,
+    ) -> Option<&CachedFile> {
         if !self.files.contains_key(rel) {
             self.reads += 1;
-            let entry = read_live_file(root, rel).ok().map(|live| {
+            let entry = read_live_file_with_guard(guard, rel).ok().map(|live| {
                 self.parses += 1;
                 let tree = self.parse(lang, &live);
                 CachedFile { live, tree }
@@ -745,27 +797,30 @@ impl PlanFileCache {
         self.files.get(rel).and_then(Option::as_ref)
     }
 
+    pub(super) fn parse_text(&mut self, lang: CodeLang, rel: &str, text: &str) -> Result<Tree> {
+        let parser = match self.parsers.entry(lang) {
+            std::collections::hash_map::Entry::Occupied(e) => e.into_mut(),
+            std::collections::hash_map::Entry::Vacant(v) => {
+                let mut parser = Parser::new();
+                parser
+                    .set_language(&lang.ts_language())
+                    .context("failed to configure tree-sitter language")?;
+                v.insert(parser)
+            }
+        };
+        parse_tree_with(parser, rel, text)
+    }
+
     fn parse(
         &mut self,
         lang: CodeLang,
         live: &LiveFile,
     ) -> std::result::Result<Tree, ParseFailure> {
-        let parser = match self.parsers.entry(lang) {
-            std::collections::hash_map::Entry::Occupied(e) => e.into_mut(),
-            std::collections::hash_map::Entry::Vacant(v) => {
-                let mut parser = Parser::new();
-                parser.set_language(&lang.ts_language()).map_err(|e| {
-                    ParseFailure::Other(format!("failed to configure tree-sitter language: {e}"))
-                })?;
-                v.insert(parser)
-            }
-        };
-        parse_tree_with(parser, &live.guarded.rel_path, &live.guarded.text).map_err(|e| {
-            match e.downcast_ref::<ParseDepthExceeded>() {
+        self.parse_text(lang, &live.guarded.rel_path, &live.guarded.text)
+            .map_err(|e| match e.downcast_ref::<ParseDepthExceeded>() {
                 Some(d) => ParseFailure::Depth(d.path.clone()),
                 None => ParseFailure::Other(format!("{e:#}")),
-            }
-        })
+            })
     }
 }
 
@@ -795,4 +850,53 @@ pub(super) fn blocked_plan(
 pub(super) fn sort_dedup_conflicts(conflicts: &mut Vec<RefactorConflict>) {
     conflicts.sort();
     conflicts.dedup();
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn plan_file_cache_get_with_guard_and_parse_text_reuse_parser() {
+        let dir = tempfile::tempdir().unwrap();
+        let a = dir.path().join("a.rs");
+        let b = dir.path().join("b.rs");
+        fs::write(&a, "pub fn a() -> i32 { 1 }\n").unwrap();
+        fs::write(&b, "pub fn b() -> i32 { 2 }\n").unwrap();
+        let (_, canon) = check_root(dir.path()).unwrap();
+        let guard = crate::read::GuardCtx::new(dir.path());
+        assert_eq!(
+            validate_repo_path_with_guard(&guard, dir.path(), &canon, "a.rs", true).unwrap(),
+            "a.rs"
+        );
+        let mut cache = PlanFileCache::default();
+        assert!(
+            cache
+                .get_with_guard(&guard, "a.rs", CodeLang::Rust)
+                .is_some()
+        );
+        assert!(
+            cache
+                .get_with_guard(&guard, "a.rs", CodeLang::Rust)
+                .is_some()
+        );
+        assert!(
+            cache
+                .get_with_guard(&guard, "b.rs", CodeLang::Rust)
+                .is_some()
+        );
+        assert_eq!(cache.reads, 2);
+        assert_eq!(cache.parses, 2);
+        assert_eq!(cache.parsers.len(), 1);
+        let live_a = read_live_file_with_guard(&guard, "a.rs").unwrap();
+        let tree = cache
+            .parse_text(
+                CodeLang::Rust,
+                &live_a.guarded.rel_path,
+                &live_a.guarded.text,
+            )
+            .unwrap();
+        assert_eq!(tree.root_node().kind(), "source_file");
+        assert_eq!(cache.parsers.len(), 1);
+    }
 }

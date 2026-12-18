@@ -226,7 +226,7 @@ pub(crate) struct FileBridgeIo {
 /// Extract static route and SQL table I/O references from a single file for bridge matching.
 pub(crate) fn extract_file_bridge_io(text: &str, path: &str) -> FileBridgeIo {
     let mut collector = Collector::default();
-    analyze_source_file(text, path, None, &mut collector);
+    analyze_source_file_mode(text, path, None, &mut collector, true);
     let convert = |map: BTreeMap<String, IoAccumulator>| -> Vec<FileIoRef> {
         map.into_iter()
             .flat_map(|(name, acc)| {
@@ -877,13 +877,25 @@ fn analyze_source_file(
     ranges: Option<&[(usize, usize)]>,
     collector: &mut Collector,
 ) {
+    analyze_source_file_mode(text, path, ranges, collector, false);
+}
+
+fn analyze_source_file_mode(
+    text: &str,
+    path: &str,
+    ranges: Option<&[(usize, usize)]>,
+    collector: &mut Collector,
+    routes_and_tables_only: bool,
+) {
     let ext = file_ext(path).to_ascii_lowercase();
     if is_cobol_ext(&ext) {
         scan_cobol_exec_io(text, path, ranges, collector);
         return;
     }
     if is_jcl_ext(&ext) {
-        scan_jcl_dd_io(text, path, ranges, collector);
+        if !routes_and_tables_only {
+            scan_jcl_dd_io(text, path, ranges, collector);
+        }
         return;
     }
     let is_sql_file = ext == "sql";
@@ -976,9 +988,11 @@ fn analyze_source_file(
             java: is_java,
         };
         let literals = all_string_literals_in(trimmed, is_rust);
-        extract_env_vars(trimmed, lang, path, line_no, collector);
-        extract_file_io(trimmed, lang, path, line_no, collector);
-        extract_config_refs(trimmed, &literals, path, line_no, collector);
+        if !routes_and_tables_only {
+            extract_env_vars(trimmed, lang, path, line_no, collector);
+            extract_file_io(trimmed, lang, path, line_no, collector);
+            extract_config_refs(trimmed, &literals, path, line_no, collector);
+        }
         extract_sql_tables(trimmed, false, &literals, path, line_no, collector);
         extract_routes(trimmed, lang, path, line_no, collector);
     }
@@ -2475,220 +2489,215 @@ fn scan_sql_fragment(fragment: &str, path: &str, line_no: usize, collector: &mut
             tokens.push(rest);
         }
     }
-    let up = |idx: usize| -> String {
+    let tok_eq = |idx: usize, kw: &str| -> bool {
+        tokens.get(idx).is_some_and(|s| s.eq_ignore_ascii_case(kw))
+    };
+    let tok_is_any = |idx: usize, kws: &[&str]| -> bool {
         tokens
             .get(idx)
-            .map(|s| s.to_ascii_uppercase())
-            .unwrap_or_default()
+            .is_some_and(|s| kws.iter().any(|kw| s.eq_ignore_ascii_case(kw)))
     };
     let mut i = 0;
     while i < tokens.len() {
-        let cur = up(i);
-        match cur.as_str() {
-            "CREATE" => {
-                let mut j = i + 1;
-                if matches!(up(j).as_str(), "TEMP" | "TEMPORARY" | "VIRTUAL") {
-                    j += 1;
-                }
-                let kind = up(j);
-                if kind == "TABLE" || kind == "VIEW" {
-                    let mut k = j + 1;
-                    if up(k) == "IF" && up(k + 1) == "NOT" && up(k + 2) == "EXISTS" {
-                        k += 3;
-                    }
-                    if let Some(tok) = tokens.get(k)
-                        && let Some(ident) = clean_sql_ident(tok)
-                    {
-                        let detail = if kind == "VIEW" { "view" } else { "table" };
-                        collector.add(
-                            IoCategory::Tables,
-                            &ident,
-                            Direction::Output,
-                            detail,
-                            path,
-                            line_no,
-                        );
-                    }
-                    i = k + 1;
-                    continue;
-                }
+        let Some(cur) = tokens.get(i) else {
+            break;
+        };
+        if cur.eq_ignore_ascii_case("CREATE") {
+            let mut j = i + 1;
+            if tok_is_any(j, &["TEMP", "TEMPORARY", "VIRTUAL"]) {
+                j += 1;
             }
-            "ALTER" => {
-                if up(i + 1) == "TABLE"
-                    && let Some(tok) = tokens.get(i + 2)
+            let is_view = tok_eq(j, "VIEW");
+            if is_view || tok_eq(j, "TABLE") {
+                let mut k = j + 1;
+                if tok_eq(k, "IF") && tok_eq(k + 1, "NOT") && tok_eq(k + 2, "EXISTS") {
+                    k += 3;
+                }
+                if let Some(tok) = tokens.get(k)
                     && let Some(ident) = clean_sql_ident(tok)
                 {
+                    let detail = if is_view { "view" } else { "table" };
                     collector.add(
                         IoCategory::Tables,
                         &ident,
                         Direction::Output,
-                        "table",
+                        detail,
                         path,
                         line_no,
                     );
-                    i += 3;
-                    continue;
                 }
+                i = k + 1;
+                continue;
             }
-            "DROP" => {
-                let kind = up(i + 1);
-                if kind == "TABLE" || kind == "VIEW" {
-                    let mut k = i + 2;
-                    if up(k) == "IF" && up(k + 1) == "EXISTS" {
-                        k += 2;
-                    }
-                    if let Some(tok) = tokens.get(k)
-                        && let Some(ident) = clean_sql_ident(tok)
-                    {
-                        let detail = if kind == "VIEW" { "view" } else { "table" };
-                        collector.add(
-                            IoCategory::Tables,
-                            &ident,
-                            Direction::Output,
-                            detail,
-                            path,
-                            line_no,
-                        );
-                    }
-                    i = k + 1;
-                    continue;
-                }
+        } else if cur.eq_ignore_ascii_case("ALTER") {
+            if tok_eq(i + 1, "TABLE")
+                && let Some(tok) = tokens.get(i + 2)
+                && let Some(ident) = clean_sql_ident(tok)
+            {
+                collector.add(
+                    IoCategory::Tables,
+                    &ident,
+                    Direction::Output,
+                    "table",
+                    path,
+                    line_no,
+                );
+                i += 3;
+                continue;
             }
-            "INSERT" | "REPLACE" => {
-                let mut k = i + 1;
-                if up(k) == "OR" && k + 2 < tokens.len() {
-                    k += 2;
-                }
-                if up(k) == "INTO"
-                    && let Some(tok) = tokens.get(k + 1)
-                    && let Some(ident) = clean_sql_ident(tok)
-                {
-                    collector.add(
-                        IoCategory::Tables,
-                        &ident,
-                        Direction::Output,
-                        "table",
-                        path,
-                        line_no,
-                    );
-                    i = k + 2;
-                    continue;
-                }
-            }
-            "UPDATE" => {
-                if (i > 0 && up(i - 1) == "ON") || up(i + 1) == "OF" {
-                    i += 1;
-                    continue;
-                }
-                let mut k = i + 1;
-                if up(k) == "OR" && k + 2 < tokens.len() {
+        } else if cur.eq_ignore_ascii_case("DROP") {
+            let is_view = tok_eq(i + 1, "VIEW");
+            if is_view || tok_eq(i + 1, "TABLE") {
+                let mut k = i + 2;
+                if tok_eq(k, "IF") && tok_eq(k + 1, "EXISTS") {
                     k += 2;
                 }
                 if let Some(tok) = tokens.get(k)
                     && let Some(ident) = clean_sql_ident(tok)
                 {
+                    let detail = if is_view { "view" } else { "table" };
                     collector.add(
                         IoCategory::Tables,
                         &ident,
                         Direction::Output,
-                        "table",
+                        detail,
                         path,
                         line_no,
                     );
-                    i = k + 1;
-                    continue;
                 }
-            }
-            "DELETE" => {
-                if up(i + 1) == "FROM"
-                    && let Some(tok) = tokens.get(i + 2)
-                    && let Some(ident) = clean_sql_ident(tok)
-                {
-                    collector.add(
-                        IoCategory::Tables,
-                        &ident,
-                        Direction::Output,
-                        "table",
-                        path,
-                        line_no,
-                    );
-                    i += 3;
-                    continue;
-                }
-            }
-            "FROM" => {
-                let mut k = i + 1;
-                while let Some(tok) = tokens.get(k) {
-                    let Some(ident) = clean_sql_ident(tok) else {
-                        break;
-                    };
-                    collector.add(
-                        IoCategory::Tables,
-                        &ident,
-                        Direction::Input,
-                        "table",
-                        path,
-                        line_no,
-                    );
-                    if tokens.get(k + 1).copied() == Some(",") {
-                        k += 2;
-                        continue;
-                    }
-                    // Skip optional alias (`FROM users u, orders o` or `FROM users AS u, orders o`).
-                    if up(k + 1) == "AS" && tokens.get(k + 3).copied() == Some(",") {
-                        k += 4;
-                        continue;
-                    }
-                    if tokens.get(k + 2).copied() == Some(",")
-                        && !matches!(
-                            up(k + 1).as_str(),
-                            "WHERE"
-                                | "JOIN"
-                                | "INNER"
-                                | "LEFT"
-                                | "RIGHT"
-                                | "OUTER"
-                                | "CROSS"
-                                | "NATURAL"
-                                | "GROUP"
-                                | "ORDER"
-                                | "HAVING"
-                                | "LIMIT"
-                                | "OFFSET"
-                                | "UNION"
-                                | "EXCEPT"
-                                | "INTERSECT"
-                                | "ON"
-                                | "SET"
-                                | "VALUES"
-                        )
-                    {
-                        k += 3;
-                        continue;
-                    }
-                    k += 1;
-                    break;
-                }
-                i = k;
+                i = k + 1;
                 continue;
             }
-            "JOIN" => {
-                if let Some(tok) = tokens.get(i + 1)
-                    && let Some(ident) = clean_sql_ident(tok)
-                {
-                    collector.add(
-                        IoCategory::Tables,
-                        &ident,
-                        Direction::Input,
-                        "table",
-                        path,
-                        line_no,
-                    );
-                    i += 2;
+        } else if cur.eq_ignore_ascii_case("INSERT") || cur.eq_ignore_ascii_case("REPLACE") {
+            let mut k = i + 1;
+            if tok_eq(k, "OR") && k + 2 < tokens.len() {
+                k += 2;
+            }
+            if tok_eq(k, "INTO")
+                && let Some(tok) = tokens.get(k + 1)
+                && let Some(ident) = clean_sql_ident(tok)
+            {
+                collector.add(
+                    IoCategory::Tables,
+                    &ident,
+                    Direction::Output,
+                    "table",
+                    path,
+                    line_no,
+                );
+                i = k + 2;
+                continue;
+            }
+        } else if cur.eq_ignore_ascii_case("UPDATE") {
+            if (i > 0 && tok_eq(i - 1, "ON")) || tok_eq(i + 1, "OF") {
+                i += 1;
+                continue;
+            }
+            let mut k = i + 1;
+            if tok_eq(k, "OR") && k + 2 < tokens.len() {
+                k += 2;
+            }
+            if let Some(tok) = tokens.get(k)
+                && let Some(ident) = clean_sql_ident(tok)
+            {
+                collector.add(
+                    IoCategory::Tables,
+                    &ident,
+                    Direction::Output,
+                    "table",
+                    path,
+                    line_no,
+                );
+                i = k + 1;
+                continue;
+            }
+        } else if cur.eq_ignore_ascii_case("DELETE") {
+            if tok_eq(i + 1, "FROM")
+                && let Some(tok) = tokens.get(i + 2)
+                && let Some(ident) = clean_sql_ident(tok)
+            {
+                collector.add(
+                    IoCategory::Tables,
+                    &ident,
+                    Direction::Output,
+                    "table",
+                    path,
+                    line_no,
+                );
+                i += 3;
+                continue;
+            }
+        } else if cur.eq_ignore_ascii_case("FROM") {
+            let mut k = i + 1;
+            while let Some(tok) = tokens.get(k) {
+                let Some(ident) = clean_sql_ident(tok) else {
+                    break;
+                };
+                collector.add(
+                    IoCategory::Tables,
+                    &ident,
+                    Direction::Input,
+                    "table",
+                    path,
+                    line_no,
+                );
+                if tokens.get(k + 1).copied() == Some(",") {
+                    k += 2;
                     continue;
                 }
+                // Skip optional alias (`FROM users u, orders o` or `FROM users AS u, orders o`).
+                if tok_eq(k + 1, "AS") && tokens.get(k + 3).copied() == Some(",") {
+                    k += 4;
+                    continue;
+                }
+                if tokens.get(k + 2).copied() == Some(",")
+                    && !tok_is_any(
+                        k + 1,
+                        &[
+                            "WHERE",
+                            "JOIN",
+                            "INNER",
+                            "LEFT",
+                            "RIGHT",
+                            "OUTER",
+                            "CROSS",
+                            "NATURAL",
+                            "GROUP",
+                            "ORDER",
+                            "HAVING",
+                            "LIMIT",
+                            "OFFSET",
+                            "UNION",
+                            "EXCEPT",
+                            "INTERSECT",
+                            "ON",
+                            "SET",
+                            "VALUES",
+                        ],
+                    )
+                {
+                    k += 3;
+                    continue;
+                }
+                k += 1;
+                break;
             }
-            _ => {}
+            i = k;
+            continue;
+        } else if cur.eq_ignore_ascii_case("JOIN")
+            && let Some(tok) = tokens.get(i + 1)
+            && let Some(ident) = clean_sql_ident(tok)
+        {
+            collector.add(
+                IoCategory::Tables,
+                &ident,
+                Direction::Input,
+                "table",
+                path,
+                line_no,
+            );
+            i += 2;
+            continue;
         }
         i += 1;
     }
@@ -3735,5 +3744,71 @@ SELECT * FROM users, items WHERE users.id = items.user_id;
             "expected items read: {:?}",
             col.tables
         );
+    }
+
+    #[test]
+    fn bridge_mode_skips_env_files_config_and_jcl() {
+        let py = r#"
+k = os.environ["API_KEY"]
+f = open("data.csv", "r")
+cfg = load_config("app.toml")
+@app.get("/users")
+def users():
+    return db.execute("SELECT * FROM users")
+"#;
+        let mut full = Collector::default();
+        analyze_source_file(py, "app.py", None, &mut full);
+        assert!(!full.env_vars.is_empty());
+        assert!(!full.files.is_empty());
+
+        let mut bridge = Collector::default();
+        analyze_source_file_mode(py, "app.py", None, &mut bridge, true);
+        assert!(bridge.env_vars.is_empty());
+        assert!(bridge.files.is_empty());
+        assert!(bridge.config.is_empty());
+        assert_eq!(
+            bridge.routes.keys().collect::<Vec<_>>(),
+            full.routes.keys().collect::<Vec<_>>()
+        );
+        assert_eq!(
+            bridge.tables.keys().collect::<Vec<_>>(),
+            full.tables.keys().collect::<Vec<_>>()
+        );
+
+        let jcl = "//STEP1 EXEC PGM=IEFBR14\n//INFILE DD DSN=PROD.INPUT.DATA,DISP=SHR\n";
+        let jcl_bridge = extract_file_bridge_io(jcl, "job.jcl");
+        assert!(jcl_bridge.routes.is_empty());
+        assert!(jcl_bridge.tables.is_empty());
+    }
+
+    #[test]
+    fn sql_scan_handles_mixed_case_keywords_and_aliases() {
+        let sql = "\
+CrEaTe TeMpOrArY TaBlE iF nOt ExIsTs tmp_events (id INT);
+AlTeR tAbLe accounts ADD COLUMN active INT;
+dRoP vIeW iF eXiStS old_summary;
+iNsErT oR iGnOrE iNtO audit_log VALUES (1);
+uPdAtE users SET active = 1;
+dElEtE fRoM stale_sessions;
+sElEcT * fRoM users aS u, orders o jOiN items ON items.id = o.item_id;
+";
+        let mut col = Collector::default();
+        analyze_source_file(sql, "mixed.sql", None, &mut col);
+        for (tbl, dir) in [
+            ("tmp_events", Direction::Output),
+            ("accounts", Direction::Output),
+            ("old_summary", Direction::Output),
+            ("audit_log", Direction::Output),
+            ("users", Direction::Both),
+            ("stale_sessions", Direction::Output),
+            ("orders", Direction::Input),
+            ("items", Direction::Input),
+        ] {
+            let acc = col
+                .tables
+                .get(tbl)
+                .unwrap_or_else(|| panic!("missing table {tbl} in {:?}", col.tables));
+            assert_eq!(acc.direction, dir, "unexpected direction for {tbl}");
+        }
     }
 }
