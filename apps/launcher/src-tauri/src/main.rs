@@ -126,11 +126,14 @@ fn engine() -> Option<PathBuf> {
         return Some(ENGINE_PATH.get_or_init(|| path).clone());
     }
     #[cfg(windows)]
-    return windows_engine_on_path(
-        exe,
-        &std::env::var_os("PATH")?,
-        &std::env::current_dir().ok()?,
-    );
+    {
+        let path = windows_engine_on_path(
+            exe,
+            &std::env::var_os("PATH")?,
+            &std::env::current_dir().ok()?,
+        )?;
+        Some(ENGINE_PATH.get_or_init(|| path).clone())
+    }
     #[cfg(not(windows))]
     None
 }
@@ -191,8 +194,7 @@ fn require_window(window: &tauri::WebviewWindow, allowed: &[&str]) -> Result<(),
 }
 
 /// Run one allowed engine command and return its JSON. Errors are the engine's own message, or `ENGINE_MISSING`.
-#[tauri::command(async)]
-fn footnote(args: Vec<String>) -> Result<Value, String> {
+fn run_footnote(args: Vec<String>) -> Result<Value, String> {
     if !allowed(&args) {
         return Err(format!(
             "not allowed from the window: footnote {}",
@@ -217,6 +219,13 @@ fn footnote(args: Vec<String>) -> Result<Value, String> {
         cmd.output().map_err(map_spawn_error)?
     };
     decode_engine_output(&out)
+}
+
+#[tauri::command]
+async fn footnote(args: Vec<String>) -> Result<Value, String> {
+    tauri::async_runtime::spawn_blocking(move || run_footnote(args))
+        .await
+        .map_err(|e| e.to_string())?
 }
 
 /// Downloads `cancel_install` can stop: model installs, the GPU add-on and consented plugin installs and upgrades.
@@ -346,6 +355,19 @@ enum WindowsSystemTool {
 #[cfg(windows)]
 impl WindowsSystemTool {
     fn resolve(self) -> Result<PathBuf, String> {
+        static EXPLORER: OnceLock<PathBuf> = OnceLock::new();
+        static CMD: OnceLock<PathBuf> = OnceLock::new();
+        static POWERSHELL: OnceLock<PathBuf> = OnceLock::new();
+
+        let slot = match self {
+            Self::Explorer => &EXPLORER,
+            Self::Cmd => &CMD,
+            Self::PowerShell => &POWERSHELL,
+        };
+        if let Some(cached) = slot.get() {
+            return Ok(cached.clone());
+        }
+
         use std::ffi::OsString;
         use std::os::windows::ffi::OsStringExt;
 
@@ -375,7 +397,7 @@ impl WindowsSystemTool {
                 path.display()
             ));
         }
-        Ok(path)
+        Ok(slot.get_or_init(|| path).clone())
     }
 }
 
@@ -412,35 +434,39 @@ const CODEX_START: &str = r#"start "Codex" codex"#;
 /// Open Codex in its own terminal window (#573): at start it lists the hooks that need review, so the user can trust
 /// Footnote's. Fixed program and folder; the page passes nothing.
 #[tauri::command]
-fn open_codex(window: tauri::WebviewWindow) -> Result<(), String> {
+async fn open_codex(window: tauri::WebviewWindow) -> Result<(), String> {
     require_window(&window, MAIN_ONLY)?;
-    let home = std::env::var_os("USERPROFILE")
-        .or_else(|| std::env::var_os("HOME"))
-        .ok_or("no home folder")?;
-    #[cfg(windows)]
-    let mut cmd = {
-        // `start` gives Codex a new console window, in front. The title must be quoted verbatim: `Command::args` leaves
-        // `Codex` bare, `start` then runs it as the program and `codex` becomes the first prompt (#631).
-        use std::os::windows::process::CommandExt;
-        let mut c = Command::new(WindowsSystemTool::Cmd.resolve()?);
-        c.arg("/c").raw_arg(CODEX_START);
-        c
-    };
-    #[cfg(not(windows))]
-    let mut cmd = {
-        let mut c = std::process::Command::new("x-terminal-emulator");
-        c.args(["-e", "codex"]);
-        c
-    };
-    cmd.current_dir(home)
-        .spawn()
-        .map(drop)
-        .map_err(|e| format!("could not start Codex: {e}"))
+    tauri::async_runtime::spawn_blocking(|| {
+        let home = std::env::var_os("USERPROFILE")
+            .or_else(|| std::env::var_os("HOME"))
+            .ok_or("no home folder")?;
+        #[cfg(windows)]
+        let mut cmd = {
+            // `start` gives Codex a new console window, in front. The title must be quoted verbatim: `Command::args` leaves
+            // `Codex` bare, `start` then runs it as the program and `codex` becomes the first prompt (#631).
+            use std::os::windows::process::CommandExt;
+            let mut c = Command::new(WindowsSystemTool::Cmd.resolve()?);
+            c.arg("/c").raw_arg(CODEX_START);
+            c
+        };
+        #[cfg(not(windows))]
+        let mut cmd = {
+            let mut c = std::process::Command::new("x-terminal-emulator");
+            c.args(["-e", "codex"]);
+            c
+        };
+        cmd.current_dir(home)
+            .spawn()
+            .map(drop)
+            .map_err(|e| format!("could not start Codex: {e}"))
+    })
+    .await
+    .map_err(|e| e.to_string())?
 }
 
 /// The support links: only these fixed addresses can be opened (decided 17 Nov; the install page added for #472).
 #[tauri::command]
-fn open_support(window: tauri::WebviewWindow, to: String) -> Result<(), String> {
+async fn open_support(window: tauri::WebviewWindow, to: String) -> Result<(), String> {
     require_window(&window, MAIN_ONLY)?;
     let url = match to.as_str() {
         "issues" => "https://gitlab.com/johanproust/footnote/-/issues/new",
@@ -453,7 +479,9 @@ fn open_support(window: tauri::WebviewWindow, to: String) -> Result<(), String> 
         "license:cc-by-nc-4.0" => "https://creativecommons.org/licenses/by-nc/4.0/",
         _ => return Err("unknown support address".into()),
     };
-    open_outside(url.as_ref())
+    tauri::async_runtime::spawn_blocking(move || open_outside(url.as_ref()))
+        .await
+        .map_err(|e| e.to_string())?
 }
 
 /// A measurement report the catalogue cites (`BENCHMARKS.md` or `BENCHMARKS.md#<anchor>`), as its page on the
@@ -474,32 +502,38 @@ fn receipt_url(path: &str) -> Option<String> {
 
 /// Open the measurement behind an option's cost (#472), on the project's site.
 #[tauri::command]
-fn open_receipt(window: tauri::WebviewWindow, path: String) -> Result<(), String> {
+async fn open_receipt(window: tauri::WebviewWindow, path: String) -> Result<(), String> {
     require_window(&window, MAIN_ONLY)?;
     let url = receipt_url(&path).ok_or("not a measurement report")?;
-    open_outside(url.as_ref())
+    tauri::async_runtime::spawn_blocking(move || open_outside(url.as_ref()))
+        .await
+        .map_err(|e| e.to_string())?
 }
 
 /// Open the folder holding an agent's pending skill change, so the user can read its files before approving (#472). The
 /// window names the skill only: the folder comes from the engine's `skills diff`, never from the page.
-#[tauri::command(async)]
-fn open_skill_folder(
+#[tauri::command]
+async fn open_skill_folder(
     window: tauri::WebviewWindow,
     name: String,
     project: Option<String>,
 ) -> Result<(), String> {
     require_window(&window, MAIN_ONLY)?;
-    let mut args = vec!["skills".to_string(), "diff".into(), name];
-    if let Some(p) = project {
-        args.extend(["--project".into(), p]);
-    }
-    let diff = footnote(args)?;
-    let folder = PathBuf::from(
-        diff["folder"]
-            .as_str()
-            .ok_or("the engine named no folder")?,
-    );
-    open_folder(&folder)
+    tauri::async_runtime::spawn_blocking(move || {
+        let mut args = vec!["skills".to_string(), "diff".into(), name];
+        if let Some(p) = project {
+            args.extend(["--project".into(), p]);
+        }
+        let diff = run_footnote(args)?;
+        let folder = PathBuf::from(
+            diff["folder"]
+                .as_str()
+                .ok_or("the engine named no folder")?,
+        );
+        open_folder(&folder)
+    })
+    .await
+    .map_err(|e| e.to_string())?
 }
 
 fn is_known_project_path(projects: &Value, candidate: &Path) -> bool {
@@ -514,40 +548,48 @@ fn is_known_project_path(projects: &Value, candidate: &Path) -> bool {
 
 /// Open a project's folder in the file manager (the Projects screen, 22 Nov 2026). Only a folder the engine's own project
 /// list names opens, so the page cannot open an arbitrary path.
-#[tauri::command(async)]
-fn open_project_folder(window: tauri::WebviewWindow, path: String) -> Result<(), String> {
+#[tauri::command]
+async fn open_project_folder(window: tauri::WebviewWindow, path: String) -> Result<(), String> {
     require_window(&window, MAIN_ONLY)?;
-    // Names and folders only: the full list reads git in every project, which the click does not need.
-    let projects = footnote(vec!["projects".into(), "--quick".into()])?;
-    if !is_known_project_path(&projects, Path::new(&path)) {
-        return Err("not a Footnote project".into());
-    }
-    open_folder(std::path::Path::new(&path))
+    tauri::async_runtime::spawn_blocking(move || {
+        // Names and folders only: the full list reads git in every project, which the click does not need.
+        let projects = run_footnote(vec!["projects".into(), "--quick".into()])?;
+        if !is_known_project_path(&projects, Path::new(&path)) {
+            return Err("not a Footnote project".into());
+        }
+        open_folder(std::path::Path::new(&path))
+    })
+    .await
+    .map_err(|e| e.to_string())?
 }
 
 /// Open a project source file at a specific line in the user's configured editor (#659).
 /// Validates the path stays inside a known Footnote project root and returns a structured
 /// fallback indicator when the file is missing or no editor is configured.
-#[tauri::command(async)]
-fn open_source_location(
+#[tauri::command]
+async fn open_source_location(
     window: tauri::WebviewWindow,
     root: String,
     path: String,
     line: Option<u32>,
 ) -> Result<Value, String> {
     require_window(&window, MAIN_ONLY)?;
-    let projects = footnote(vec!["projects".into(), "--quick".into()])?;
-    let known = projects["projects"].as_array().is_some_and(|list| {
-        list.iter().any(|p| {
-            p["path"]
-                .as_str()
-                .is_some_and(|known_path| paths_match(Path::new(known_path), Path::new(&root)))
-        })
-    });
-    if !known {
-        return Err("not a Footnote project".into());
-    }
-    source_location::open_source_location(Path::new(&root), &path, line).map(|o| o.to_json())
+    tauri::async_runtime::spawn_blocking(move || {
+        let projects = run_footnote(vec!["projects".into(), "--quick".into()])?;
+        let known = projects["projects"].as_array().is_some_and(|list| {
+            list.iter().any(|p| {
+                p["path"]
+                    .as_str()
+                    .is_some_and(|known_path| paths_match(Path::new(known_path), Path::new(&root)))
+            })
+        });
+        if !known {
+            return Err("not a Footnote project".into());
+        }
+        source_location::open_source_location(Path::new(&root), &path, line).map(|o| o.to_json())
+    })
+    .await
+    .map_err(|e| e.to_string())?
 }
 
 fn paths_match(a: &Path, b: &Path) -> bool {
@@ -571,49 +613,56 @@ fn installer_in_updates(installer: &Path, state: &Path) -> bool {
 /// closes Footnote so its files can be replaced (the installer also stops the launcher and sets aside a `footnote.exe` an
 /// agent still runs), and starts Footnote again when the installer is done. The path comes from the engine, never from
 /// the page.
-#[tauri::command(async)]
-fn install_update(window: tauri::WebviewWindow, app: tauri::AppHandle) -> Result<Value, String> {
+#[tauri::command]
+async fn install_update(
+    window: tauri::WebviewWindow,
+    app: tauri::AppHandle,
+) -> Result<Value, String> {
     require_window(&window, MAIN_ONLY)?;
-    // The guard is leaked on success: the lock stays latched across the installer run and the quit, so a second
-    // click cannot start another installer before the process exits. A failure drops it and lets the user retry.
-    let guard = UPDATE_LOCK
-        .try_lock()
-        .map_err(|_| "an update is already in progress")?;
-    if !cfg!(windows) {
-        return Err(
-            "in-app updates install the Windows installer; elsewhere run footnote-installer.sh"
-                .into(),
+    tauri::async_runtime::spawn_blocking(move || {
+        // The guard is leaked on success: the lock stays latched across the installer run and the quit, so a second
+        // click cannot start another installer before the process exits. A failure drops it and lets the user retry.
+        let guard = UPDATE_LOCK
+            .try_lock()
+            .map_err(|_| "an update is already in progress")?;
+        if !cfg!(windows) {
+            return Err(
+                "in-app updates install the Windows installer; elsewhere run footnote-installer.sh"
+                    .into(),
+            );
+        }
+        let got = run_footnote(vec!["update".into(), "--download".into()])?;
+        if got["up_to_date"] == true {
+            return Ok(got);
+        }
+        let installer = PathBuf::from(
+            got["installer"]
+                .as_str()
+                .ok_or("the engine named no installer")?,
         );
-    }
-    let got = footnote(vec!["update".into(), "--download".into()])?;
-    if got["up_to_date"] == true {
-        return Ok(got);
-    }
-    let installer = PathBuf::from(
-        got["installer"]
-            .as_str()
-            .ok_or("the engine named no installer")?,
-    );
-    let name = installer
-        .file_name()
-        .map(|n| n.to_string_lossy().into_owned())
-        .unwrap_or_default();
-    let in_updates = installer_in_updates(&installer, &launcher_state_dir()?);
-    if !(installer.is_file()
-        && in_updates
-        && name.starts_with("Footnote-Setup-")
-        && name.ends_with("-x64.exe"))
-    {
-        return Err(format!("not a Footnote installer: {}", installer.display()));
-    }
-    run_installer(&installer)?;
-    std::mem::forget(guard);
-    // Leave a moment for the reply to reach the page, then free the launcher's files for the installer.
-    std::thread::spawn(move || {
-        std::thread::sleep(std::time::Duration::from_millis(600));
-        request_quit(&app);
-    });
-    Ok(got)
+        let name = installer
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_default();
+        let in_updates = installer_in_updates(&installer, &launcher_state_dir()?);
+        if !(installer.is_file()
+            && in_updates
+            && name.starts_with("Footnote-Setup-")
+            && name.ends_with("-x64.exe"))
+        {
+            return Err(format!("not a Footnote installer: {}", installer.display()));
+        }
+        run_installer(&installer)?;
+        std::mem::forget(guard);
+        // Leave a moment for the reply to reach the page, then free the launcher's files for the installer.
+        std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_millis(600));
+            request_quit(&app);
+        });
+        Ok(got)
+    })
+    .await
+    .map_err(|e| e.to_string())?
 }
 
 #[cfg(any(windows, test))]
@@ -757,24 +806,28 @@ fn restart_args(args: &[std::ffi::OsString]) -> Vec<std::ffi::OsString> {
 
 /// Cleanly stop any running Footnote daemon/embedding worker, finish any pending GPU add-on removal, and restart the
 /// launcher (#677). Called silently when nothing is running, or after user confirmation when a worker is active.
-#[tauri::command(async)]
-fn restart_app(window: tauri::WebviewWindow, app: tauri::AppHandle) -> Result<Value, String> {
+#[tauri::command]
+async fn restart_app(window: tauri::WebviewWindow, app: tauri::AppHandle) -> Result<Value, String> {
     require_window(&window, MAIN_ONLY)?;
-    let got = footnote(vec!["gpu".into(), "restart".into()])?;
-    stop_install();
-    {
-        let _guard = HOTKEY_OPERATION_LOCK
-            .lock()
-            .unwrap_or_else(|p| p.into_inner());
-        disable_global_hotkey();
-    }
-    RESTART_REQUESTED.store(true, Ordering::Release);
-    QUIT_REQUESTED.store(true, Ordering::Release);
-    std::thread::spawn(move || {
-        std::thread::sleep(Duration::from_millis(50));
-        app.exit(0);
-    });
-    Ok(got)
+    tauri::async_runtime::spawn_blocking(move || {
+        let got = run_footnote(vec!["gpu".into(), "restart".into()])?;
+        stop_install();
+        {
+            let _guard = HOTKEY_OPERATION_LOCK
+                .lock()
+                .unwrap_or_else(|p| p.into_inner());
+            disable_global_hotkey();
+        }
+        RESTART_REQUESTED.store(true, Ordering::Release);
+        QUIT_REQUESTED.store(true, Ordering::Release);
+        std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(50));
+            app.exit(0);
+        });
+        Ok(got)
+    })
+    .await
+    .map_err(|e| e.to_string())?
 }
 
 /// File extensions the in-app picker may surface (#556, #135).
@@ -803,15 +856,37 @@ fn allowed_browse_file(
 /// One level of the app's folder browser (22 Nov 2026): the drives, or a folder's subfolders by name with whether each is
 /// a git repository, plus matching `.gguf`, `.db` or `.fnbundle` files when requested (#556, #135). Names and sizes only,
 /// nothing is read inside them; hidden and system entries are left out.
-#[tauri::command(async)]
-fn browse_folders(
+#[tauri::command]
+async fn browse_folders(
     window: tauri::WebviewWindow,
     path: Option<String>,
     gguf: Option<bool>,
     extensions: Option<Vec<String>>,
 ) -> Result<Value, String> {
     require_window(&window, MAIN_ONLY)?;
-    browse_folders_at(path, gguf, extensions)
+    tauri::async_runtime::spawn_blocking(move || browse_folders_at(path, gguf, extensions))
+        .await
+        .map_err(|e| e.to_string())?
+}
+
+fn logical_drives() -> Vec<String> {
+    #[cfg(windows)]
+    {
+        #[link(name = "kernel32")]
+        unsafe extern "system" {
+            fn GetLogicalDrives() -> u32;
+        }
+        // SAFETY: GetLogicalDrives takes no pointers and returns a 26-bit mask of present drives.
+        let mask = unsafe { GetLogicalDrives() };
+        (0..26u8)
+            .filter(|i| mask & (1u32 << i) != 0)
+            .map(|i| format!("{}:/", (b'A' + i) as char))
+            .collect()
+    }
+    #[cfg(not(windows))]
+    {
+        vec!["/".into()]
+    }
 }
 
 fn browse_folders_at(
@@ -819,14 +894,7 @@ fn browse_folders_at(
     gguf: Option<bool>,
     extensions: Option<Vec<String>>,
 ) -> Result<Value, String> {
-    let drives: Vec<String> = if cfg!(windows) {
-        (b'A'..=b'Z')
-            .map(|c| format!("{}:/", c as char))
-            .filter(|d| std::path::Path::new(d).is_dir())
-            .collect()
-    } else {
-        vec!["/".into()]
-    };
+    let drives = logical_drives();
     let Some(path) = path.filter(|p| !p.trim().is_empty()) else {
         let home = std::env::var("USERPROFILE")
             .or_else(|_| std::env::var("HOME"))
@@ -864,35 +932,30 @@ fn browse_folders_at(
         .collect();
     entries.sort_by_cached_key(|e| e.file_name().to_string_lossy().to_lowercase());
     let show_files = gguf == Some(true) || extensions.as_ref().is_some_and(|e| !e.is_empty());
-    let mut files: Vec<Value> = entries
-        .iter()
-        .filter(|_| show_files)
-        .filter(|e| e.file_type().is_ok_and(|t| t.is_file()))
-        .filter(|e| allowed_browse_file(&e.path(), gguf, extensions.as_deref()))
-        .take(2000)
-        .map(|e| {
-            serde_json::json!({
-                "name": e.file_name().to_string_lossy(),
-                "path": e.path().to_string_lossy().replace('\\', "/"),
-                "bytes": e.metadata().map_or(0, |m| m.len()),
-            })
-        })
-        .collect();
-    files.sort_by_cached_key(|f| f["name"].as_str().unwrap_or_default().to_lowercase());
-    let mut folders: Vec<Value> = entries
-        .iter()
-        .filter(|e| e.file_type().is_ok_and(|t| t.is_dir()))
-        .take(2000)
-        .map(|e| {
+    let mut files = Vec::new();
+    let mut folders = Vec::new();
+    for e in &entries {
+        let Ok(ft) = e.file_type() else { continue };
+        if ft.is_dir() {
+            if folders.len() < 2000 {
+                let p = e.path();
+                folders.push(serde_json::json!({
+                    "name": e.file_name().to_string_lossy(),
+                    "path": p.to_string_lossy().replace('\\', "/"),
+                    "git": has_git(&p),
+                }));
+            }
+        } else if show_files && ft.is_file() && files.len() < 2000 {
             let p = e.path();
-            serde_json::json!({
-                "name": e.file_name().to_string_lossy(),
-                "path": p.to_string_lossy().replace('\\', "/"),
-                "git": has_git(&p),
-            })
-        })
-        .collect();
-    folders.sort_by_cached_key(|f| f["name"].as_str().unwrap_or_default().to_lowercase());
+            if allowed_browse_file(&p, gguf, extensions.as_deref()) {
+                files.push(serde_json::json!({
+                    "name": e.file_name().to_string_lossy(),
+                    "path": p.to_string_lossy().replace('\\', "/"),
+                    "bytes": e.metadata().map_or(0, |m| m.len()),
+                }));
+            }
+        }
+    }
     Ok(serde_json::json!({
         "path": dir.to_string_lossy().replace('\\', "/"),
         "parent": dir.parent().map(|p| p.to_string_lossy().replace('\\', "/")),
@@ -919,8 +982,13 @@ fn hidden(_: &std::fs::DirEntry) -> bool {
 
 /// Stop the model, GPU add-on or plugin download in progress, if any. Returns whether one was running.
 #[tauri::command]
-fn cancel_install(window: tauri::WebviewWindow) -> bool {
-    window_allowed(window.label(), MAIN_ONLY) && stop_install()
+async fn cancel_install(window: tauri::WebviewWindow) -> bool {
+    if !window_allowed(window.label(), MAIN_ONLY) {
+        return false;
+    }
+    tauri::async_runtime::spawn_blocking(stop_install)
+        .await
+        .unwrap_or(false)
 }
 
 /// Stop the download in `INSTALL`, if any. Returns whether one was running.
@@ -1254,8 +1322,8 @@ fn remember_memory_with(
 
 /// Save one memory captured from the Quick Palette (#87, #220). Resolves `memory.enabled` and the database path locally
 /// without spawning `footnote status`, then pipes the validated JSON payload directly to `footnote --db <db> remember`.
-#[tauri::command(async)]
-fn remember_memory(
+#[tauri::command]
+async fn remember_memory(
     window: tauri::WebviewWindow,
     text: String,
     scope: Option<String>,
@@ -1263,20 +1331,24 @@ fn remember_memory(
     tags: Option<Vec<String>>,
 ) -> Result<Value, String> {
     require_window(&window, MAIN_OR_PALETTE)?;
-    let scope = scope.unwrap_or_else(|| "global".into());
-    let kind = kind.unwrap_or_else(|| "fact".into());
-    let tags = tags.unwrap_or_default();
-    let (payload, project_arg) =
-        build_remember_payload(&text, &scope, &kind, &tags, &today_utc_date())?;
-    let state = launcher_state_dir()?;
-    let policy_path = launcher_policy_path();
-    remember_memory_with(
-        &payload,
-        project_arg.as_deref(),
-        engine().as_deref(),
-        &state,
-        policy_path.as_deref(),
-    )
+    tauri::async_runtime::spawn_blocking(move || {
+        let scope = scope.unwrap_or_else(|| "global".into());
+        let kind = kind.unwrap_or_else(|| "fact".into());
+        let tags = tags.unwrap_or_default();
+        let (payload, project_arg) =
+            build_remember_payload(&text, &scope, &kind, &tags, &today_utc_date())?;
+        let state = launcher_state_dir()?;
+        let policy_path = launcher_policy_path();
+        remember_memory_with(
+            &payload,
+            project_arg.as_deref(),
+            engine().as_deref(),
+            &state,
+            policy_path.as_deref(),
+        )
+    })
+    .await
+    .map_err(|e| e.to_string())?
 }
 
 /// Format a Win32 `RegisterHotKey` error code into an actionable user message.
@@ -1502,7 +1574,7 @@ fn parse_hotkey_config(v: &Value) -> (bool, bool, Option<String>) {
 const QUICK_PALETTE_HOTKEY_KEY: &str = "launcher.quick_palette_hotkey";
 
 fn read_hotkey_config() -> Result<(bool, bool, Option<String>), String> {
-    footnote(vec![
+    run_footnote(vec![
         "config".into(),
         "get".into(),
         QUICK_PALETTE_HOTKEY_KEY.into(),
@@ -1511,7 +1583,7 @@ fn read_hotkey_config() -> Result<(bool, bool, Option<String>), String> {
 }
 
 fn set_hotkey_config(enabled: bool) -> Result<Value, String> {
-    footnote(vec![
+    run_footnote(vec![
         "config".into(),
         "set".into(),
         QUICK_PALETTE_HOTKEY_KEY.into(),
@@ -1579,44 +1651,54 @@ fn build_hotkey_status(
     }
 }
 
-#[tauri::command(async)]
-fn get_quick_palette_hotkey(window: tauri::WebviewWindow) -> Result<Value, String> {
+#[tauri::command]
+async fn get_quick_palette_hotkey(window: tauri::WebviewWindow) -> Result<Value, String> {
     require_window(&window, MAIN_ONLY)?;
-    let config = read_hotkey_config();
-    if matches!(config, Ok((false, _, _))) || is_hotkey_registered() {
-        set_hotkey_error(None);
-    }
-    Ok(build_hotkey_status(config, last_hotkey_error()))
+    tauri::async_runtime::spawn_blocking(|| {
+        let config = read_hotkey_config();
+        if matches!(config, Ok((false, _, _))) || is_hotkey_registered() {
+            set_hotkey_error(None);
+        }
+        Ok(build_hotkey_status(config, last_hotkey_error()))
+    })
+    .await
+    .map_err(|e| e.to_string())?
 }
 
-#[tauri::command(async)]
-fn set_quick_palette_hotkey(
+#[tauri::command]
+async fn set_quick_palette_hotkey(
     window: tauri::WebviewWindow,
     app: tauri::AppHandle,
     enabled: bool,
 ) -> Result<Value, String> {
     require_window(&window, MAIN_ONLY)?;
-    let _guard = HOTKEY_OPERATION_LOCK
-        .lock()
-        .unwrap_or_else(|p| p.into_inner());
-    if enabled {
-        set_hotkey_config(true)?;
-        if let Err(err) = enable_global_hotkey(&app) {
-            set_hotkey_error(Some(err.clone()));
-            if let Err(rb_err) = set_hotkey_config(false) {
-                eprintln!("footnote-launcher: failed to rollback quick_palette_hotkey: {rb_err}");
-                return Err(format!("{err} (failed to reset setting: {rb_err})"));
+    tauri::async_runtime::spawn_blocking(move || {
+        let _guard = HOTKEY_OPERATION_LOCK
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        if enabled {
+            set_hotkey_config(true)?;
+            if let Err(err) = enable_global_hotkey(&app) {
+                set_hotkey_error(Some(err.clone()));
+                if let Err(rb_err) = set_hotkey_config(false) {
+                    eprintln!(
+                        "footnote-launcher: failed to rollback quick_palette_hotkey: {rb_err}"
+                    );
+                    return Err(format!("{err} (failed to reset setting: {rb_err})"));
+                }
+                return Err(err);
             }
-            return Err(err);
+            set_hotkey_error(None);
+            Ok(hotkey_status_json(true, false, None, None, false))
+        } else {
+            set_hotkey_config(false)?;
+            disable_global_hotkey();
+            set_hotkey_error(None);
+            Ok(hotkey_status_json(false, false, None, None, false))
         }
-        set_hotkey_error(None);
-        Ok(hotkey_status_json(true, false, None, None, false))
-    } else {
-        set_hotkey_config(false)?;
-        disable_global_hotkey();
-        set_hotkey_error(None);
-        Ok(hotkey_status_json(false, false, None, None, false))
-    }
+    })
+    .await
+    .map_err(|e| e.to_string())?
 }
 
 /// Docked physical position for the non-movable mini info bubble and the last tray anchor point.

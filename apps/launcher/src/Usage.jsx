@@ -118,6 +118,41 @@ function DailyChart({ byDay, byDayAgent, agents, metric }) {
     } else if (e.key === "Escape") setHover(null);
   };
   const title = metric === "cost" ? "Daily API list cost" : "Daily processed tokens";
+  const staticGeometry = useMemo(() => (
+    <>
+      <defs>
+        {series.map((s) => (
+          <linearGradient key={s.id} id={`ug-${s.id}`} x1="0" y1="0" x2="0" y2="1">
+            <stop offset="0%" style={{ stopColor: s.color, stopOpacity: 0.22 }} />
+            <stop offset="100%" style={{ stopColor: s.color, stopOpacity: 0.01 }} />
+          </linearGradient>
+        ))}
+      </defs>
+      {ticks.map((f) => {
+        const yy = padT + ch * (1 - f);
+        return (
+          <g key={f}>
+            <line x1={padL} y1={yy} x2={W - padR} y2={yy} className="chart-grid" />
+            <text x={padL - 8} y={yy + 3} textAnchor="end" className="chart-axis">{fmtTick(maxV * f)}</text>
+          </g>
+        );
+      })}
+      {paths.map((p) => (
+        <g key={p.id}>
+          {p.pts.length > 1 && <path d={p.area} fill={`url(#ug-${p.id})`} />}
+          <path d={p.line} fill="none" style={{ stroke: p.color }} strokeWidth="1.8" />
+          {p.pts.length <= 14 && p.pts.map(([px, py], i) => (
+            <circle key={dates[i]} cx={px} cy={py} r={2.5} style={{ fill: p.color }} opacity={0.85} />
+          ))}
+        </g>
+      ))}
+      {labelIdx.map((i) => (
+        <text key={dates[i]} x={xs[i]} y={H - 6} textAnchor={i === 0 ? "start" : i === dates.length - 1 ? "end" : "middle"} className="chart-axis">
+          {shortDate(dates[i]).toUpperCase()}
+        </text>
+      ))}
+    </>
+  ), [series, paths, dates, maxV, xs, labelIdx, ch, fmtTick]);
 
   return (
     <div className="usage-chart">
@@ -125,38 +160,16 @@ function DailyChart({ byDay, byDayAgent, agents, metric }) {
       <div className="usage-chart-plot">
       <svg viewBox={`0 0 ${W} ${H}`} width="100%" role="img" aria-label={`${title}. Hover or use arrow keys to read each day.`} tabIndex={0}
         onMouseMove={pick} onMouseLeave={() => { cancelAnimationFrame(frame.current); setHover(null); }} onKeyDown={onKey} onBlur={() => { cancelAnimationFrame(frame.current); setHover(null); }}>
-        <defs>
-          {series.map((s) => (
-            <linearGradient key={s.id} id={`ug-${s.id}`} x1="0" y1="0" x2="0" y2="1">
-              <stop offset="0%" style={{ stopColor: s.color, stopOpacity: 0.22 }} />
-              <stop offset="100%" style={{ stopColor: s.color, stopOpacity: 0.01 }} />
-            </linearGradient>
-          ))}
-        </defs>
-        {ticks.map((f) => {
-          const yy = padT + ch * (1 - f);
-          return (
-            <g key={f}>
-              <line x1={padL} y1={yy} x2={W - padR} y2={yy} className="chart-grid" />
-              <text x={padL - 8} y={yy + 3} textAnchor="end" className="chart-axis">{fmtTick(maxV * f)}</text>
-            </g>
-          );
-        })}
-        {paths.map((p) => (
-          <g key={p.id}>
-            {p.pts.length > 1 && <path d={p.area} fill={`url(#ug-${p.id})`} />}
-            <path d={p.line} fill="none" style={{ stroke: p.color }} strokeWidth="1.8" />
-            {p.pts.map(([px, py], i) => (
-              <circle key={dates[i]} cx={px} cy={py} r={i === hi ? 4 : 2.5} style={{ fill: p.color }} opacity={i === hi ? 1 : p.pts.length <= 14 ? 0.85 : 0} />
-            ))}
+        {staticGeometry}
+        {hi != null && (
+          <g className="chart-hover-layer">
+            <line x1={xs[hi]} x2={xs[hi]} y1={padT} y2={padT + ch} className="chart-cursor" />
+            {paths.map((p) => {
+              const pt = p.pts[hi];
+              return pt ? <circle key={p.id} cx={pt[0]} cy={pt[1]} r={4} style={{ fill: p.color }} opacity={1} /> : null;
+            })}
           </g>
-        ))}
-        {hi != null && <line x1={xs[hi]} x2={xs[hi]} y1={padT} y2={padT + ch} className="chart-cursor" />}
-        {labelIdx.map((i) => (
-          <text key={dates[i]} x={xs[i]} y={H - 6} textAnchor={i === 0 ? "start" : i === dates.length - 1 ? "end" : "middle"} className="chart-axis">
-            {shortDate(dates[i]).toUpperCase()}
-          </text>
-        ))}
+        )}
       </svg>
       {hi != null && (
         <div className={`chart-tip${xs[hi] > W * 0.6 ? " left" : ""}`} style={{ left: `${(100 * xs[hi]) / W}%` }} aria-live="polite">

@@ -44,7 +44,7 @@ section,main{scroll-margin-top:96px}
 
 /* glass */
 .glass{position:relative;background:rgba(234,240,235,.055);border:1px solid rgba(234,240,235,.2);
-  -webkit-backdrop-filter:blur(10px) saturate(1.6);backdrop-filter:url(#refract) blur(5px) saturate(1.6);
+  -webkit-backdrop-filter:blur(10px) saturate(1.6);backdrop-filter:blur(10px) saturate(1.6);
   box-shadow:inset 0 1.5px 0 rgba(255,255,255,.35),inset 0 -14px 28px rgba(0,0,0,.3),inset 0 0 0 1px rgba(95,211,195,.1),0 24px 70px rgba(0,0,0,.5)}
 .lens{width:1.05em;height:1.05em;flex:none;border-radius:50%;display:grid;place-items:center;
   background:rgba(234,240,235,.06);border:1px solid rgba(234,240,235,.25);box-shadow:inset 0 1px 0 rgba(255,255,255,.4),inset 0 -4px 8px rgba(0,0,0,.35)}
@@ -277,7 +277,8 @@ td.warn .tmeter i{background:var(--warn)}
 .orbit{position:relative;aspect-ratio:1;max-width:100%}
 .orbit svg.ring{position:absolute;inset:0;width:100%;height:100%}
 .orbit .ring circle{fill:none;stroke:var(--line)}
-.orbit .ring .run{stroke:var(--glow);stroke-dasharray:3 9;animation:spin 40s linear infinite;transform-origin:50% 50%}
+.orbit .ring .run{stroke:var(--glow);stroke-dasharray:3 9;animation:spin 40s linear infinite;animation-play-state:paused;transform-origin:50% 50%}
+.orbit.in .ring .run,.reveal.in .orbit .ring .run{animation-play-state:running}
 .orbit .core{position:absolute;left:50%;top:50%;transform:translate(-50%,-50%);font-size:64px}
 .pill{position:absolute;transform:translate(-50%,-50%);display:inline-flex;align-items:center;gap:8px;padding:6px 13px 6px 6px;border-radius:999px;background:var(--surface);border:1px solid var(--line);font:500 13px var(--mono);white-space:nowrap}
 .pill .lens{font-size:26px}

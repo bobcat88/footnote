@@ -82,6 +82,7 @@ const page = (p, main) => `<!doctype html>
 <link rel="alternate" type="text/markdown" href="%SITE_URL%${p.path === "/" ? "/index" : p.path}.md">
 <link rel="preload" href="/fonts/plus-jakarta-sans.woff2" as="font" type="font/woff2" crossorigin>
 <link rel="preload" href="/fonts/hanken-grotesk.woff2" as="font" type="font/woff2" crossorigin>
+<link rel="preload" href="/fonts/jetbrains-mono.woff2" as="font" type="font/woff2" crossorigin>
 <link rel="stylesheet" href="/styles.css">
 <script type="module" src="/app.js"></script>
 <script type="application/ld+json">${jsonLdText(jsonld(p))}</script>

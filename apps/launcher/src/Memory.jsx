@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState } from "react";
+import { memo, useCallback, useEffect, useMemo, useState } from "react";
 import { ChevronLeft, ChevronRight, ChevronRight as Chev, FolderTree, Heart, Layers, Lightbulb, MessagesSquare, Search, Wrench } from "lucide-react";
 import { footnote, num } from "./data.js";
 import { Select, Tip, Trash, Verdict, clip } from "./ui.jsx";
@@ -57,7 +57,7 @@ export default function Memory({ refresh }) {
     return () => { live = false; };
   }, [round]);
 
-  const forget = async (id, cmd = "forget") => {
+  const forget = useCallback(async (id, cmd = "forget") => {
     setBusyId(id);
     setActionError(null);
     try {
@@ -69,26 +69,29 @@ export default function Memory({ refresh }) {
     } finally {
       setBusyId(null);
     }
-  };
-  const flip = (id) => setOpen((o) => {
+  }, [refresh]);
+  const flip = useCallback((id) => setOpen((o) => {
     const n = new Set(o);
     if (n.has(id)) n.delete(id); else n.add(id);
     return n;
-  });
+  }), []);
 
   const data = state.data;
   const q = filter.trim().toLowerCase();
-  const memories = (data?.memories ?? []).filter(
+  const memories = useMemo(() => (data?.memories ?? []).filter(
     (m) => !q || m.text.toLowerCase().includes(q) || (m.scope ?? "").toLowerCase().includes(q) || (m.tags ?? []).some((t) => t.toLowerCase().includes(q)),
-  );
+  ), [data?.memories, q]);
   const total = data?.total ?? 0;
   useEffect(() => {
     if (!data) return;
     const maxOffset = total > 0 ? Math.floor((total - 1) / PAGE) * PAGE : 0;
     if (offset > maxOffset) setOffset(maxOffset);
   }, [data, total, offset]);
-  const scopes = [{ value: "", label: "All scopes", hint: num(total) }, ...(data?.scopes ?? []).map((s) => ({ value: s.scope, label: s.scope, hint: num(s.memories) }))];
-  const kinds = KINDS.map((k) => ({ value: k, label: k || "All kinds" }));
+  const scopes = useMemo(
+    () => [{ value: "", label: "All scopes", hint: num(total) }, ...(data?.scopes ?? []).map((s) => ({ value: s.scope, label: s.scope, hint: num(s.memories) }))],
+    [data?.scopes, total],
+  );
+  const kinds = useMemo(() => KINDS.map((k) => ({ value: k, label: k || "All kinds" })), []);
 
   return (
     <div className="body">
@@ -169,7 +172,7 @@ export default function Memory({ refresh }) {
  * `date` and `scope` default to the memory's own fields; the inbox passes its fallbacks. `idPrefix` keeps
  * the body id unique when the same memory can show in two lists.
  */
-export function Row({ m, open, flip, review, actions, date = m.observed_at, scope = m.scope, idPrefix = "memo" }) {
+export const Row = memo(function Row({ m, open, flip, review, actions, date = m.observed_at, scope = m.scope, idPrefix = "memo" }) {
   const body = `${idPrefix}-${m.id}`;
   return (
     <li className={`memo surface sq lit${review ? " review" : ""}`} data-open={open}>
@@ -198,4 +201,4 @@ export function Row({ m, open, flip, review, actions, date = m.observed_at, scop
       </div>
     </li>
   );
-}
+});

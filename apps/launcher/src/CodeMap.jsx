@@ -291,7 +291,13 @@ export default function CodeMap({
 }) {
   const stage = useRef(null), vp = useRef(null), coolVp = useRef(null), measure = useRef(null);
   const drawn = useRef(null);
+  const elkRef = useRef(null);
+  const layoutCacheRef = useRef(new WeakMap());
   const view = useRef({ x: 0, y: 0, k: 1 });
+  useEffect(() => () => {
+    elkRef.current?.terminateWorker?.();
+    elkRef.current = null;
+  }, []);
   const pendingRestoreRef = useRef(null);
   const lastRestoreSeq = useRef(0);
   const ioPanelId = useId();
@@ -453,17 +459,32 @@ export default function CodeMap({
       setLevel({ L: raw.L, G: null, data: raw.data });
       return () => { live = false; };
     }
-    const layoutEngine = createLayoutEngine();
+    const byMode = layoutCacheRef.current.get(raw.L);
+    const cachedG = byMode?.get(langLayout);
+    if (cachedG) {
+      drawn.current = render(vp.current, raw.L, cachedG, engine, project);
+      setLevel({ L: raw.L, G: cachedG, data: raw.data });
+      if (engine) setBlocks(raw.L.nodes.filter((n) => n.kind === "block").length);
+      return () => { live = false; };
+    }
+    if (!elkRef.current) elkRef.current = createLayoutEngine();
+    const layoutEngine = elkRef.current;
     setLevel((l) => ({ ...l, loading: true }));
     layout(raw.L, engine, measure.current, layoutEngine, langLayout)
       .then((G) => {
         if (!live) return;
+        let modeMap = layoutCacheRef.current.get(raw.L);
+        if (!modeMap) {
+          modeMap = new Map();
+          layoutCacheRef.current.set(raw.L, modeMap);
+        }
+        modeMap.set(langLayout, G);
         drawn.current = render(vp.current, raw.L, G, engine, project);
         setLevel({ L: raw.L, G, data: raw.data });
         if (engine) setBlocks(raw.L.nodes.filter((n) => n.kind === "block").length);
       })
       .catch((err) => live && setLevel({ error: String(err) }));
-    return () => { live = false; layoutEngine.terminateWorker(); };
+    return () => { live = false; };
   }, [raw, langLayout, project, engine, coolView, createLayoutEngine]);
 
   useEffect(() => {

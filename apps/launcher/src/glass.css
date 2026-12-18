@@ -13,7 +13,7 @@
    use the same look without full-card backdrop blurs so scrolling and large cards stay power-efficient. */
 .lglass, .surface { background: var(--obj-bg); border: 1px solid var(--obj-border);
   box-shadow: var(--obj-shadow); }
-.lglass:not(.hero) { backdrop-filter: blur(12px) saturate(1.25); }
+.lglass:not(.hero) { backdrop-filter: none; }
 .side, .top { background: transparent; backdrop-filter: none; }
 @media (prefers-reduced-transparency: reduce) {
   .lglass, .surface, .card, .feed, .menu, .tip, .lic-pop, .ent-showcase, .rail-kpi, .chart-tip, .usage-hero, .totals-strip, .lean-card {
