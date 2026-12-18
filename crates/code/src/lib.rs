@@ -49,9 +49,10 @@ pub use refactor::{
     RefactorPlan, TextEdit, apply_plan, plan_refactor,
 };
 pub use sync::{Freshness, Reconciled, annotate, check, reconcile, sync, try_sync, updating};
+#[doc(hidden)]
+pub use ts::cpp_plugin::load_cpp_language_from;
 pub use ts::cpp_plugin::{
-    LANG_CPP_ABI_VERSION, LANG_CPP_ASSET, LANG_CPP_PLUGIN_ID, detect_cpp_sources,
-    load_cpp_language_from, plugin_path_in,
+    LANG_CPP_ABI_VERSION, LANG_CPP_ASSET, LANG_CPP_PLUGIN_ID, detect_cpp_sources, plugin_path_in,
 };
 pub use ts::{import_counts, imports, imports_in_source, pypi_name};
 

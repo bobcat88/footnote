@@ -42,49 +42,55 @@ fn text<'a>(n: Node, src: &'a [u8]) -> &'a str {
 /// The identifier a declarator names and the `function_declarator` around it, looking through pointers, parentheses (a
 /// definition written `int (name)(int x)` keeps a macro from expanding the name) and attributes. A function that returns a
 /// function pointer has two `function_declarator`s: the inner one holds the name.
-fn function_name(d: Node) -> Option<(Node, Node)> {
-    match d.kind() {
-        "function_declarator" => {
-            let inner = d.child_by_field_name("declarator")?;
-            // `LUA_API int (lua_gettop) (lua_State *L)`: the grammar reads `int` as the name and `(lua_gettop)` as its
-            // parameters; the name is the lone type-only parameter.
-            if inner.kind() == "function_declarator"
-                && let Some(params) = inner.child_by_field_name("parameters")
-                && params.named_child_count() == 1
-                && let Some(p) = params
-                    .named_child(0)
-                    .filter(|p| p.kind() == "parameter_declaration")
-                && p.child_by_field_name("declarator").is_none()
-                && let Some(ty) = p
-                    .child_by_field_name("type")
-                    .filter(|t| t.kind() == "type_identifier")
-            {
-                return Some((ty, d));
+fn function_name(mut d: Node) -> Option<(Node, Node)> {
+    for _ in 0..=super::parse::MAX_AST_DEPTH {
+        match d.kind() {
+            "function_declarator" => {
+                let inner = d.child_by_field_name("declarator")?;
+                // `LUA_API int (lua_gettop) (lua_State *L)`: the grammar reads `int` as the name and `(lua_gettop)` as its
+                // parameters; the name is the lone type-only parameter.
+                if inner.kind() == "function_declarator"
+                    && let Some(params) = inner.child_by_field_name("parameters")
+                    && params.named_child_count() == 1
+                    && let Some(p) = params
+                        .named_child(0)
+                        .filter(|p| p.kind() == "parameter_declaration")
+                    && p.child_by_field_name("declarator").is_none()
+                    && let Some(ty) = p
+                        .child_by_field_name("type")
+                        .filter(|t| t.kind() == "type_identifier")
+                {
+                    return Some((ty, d));
+                }
+                if let Some(n) = plain_name(inner) {
+                    return Some((n, d));
+                }
+                d = inner;
             }
-            plain_name(inner)
-                .map(|n| (n, d))
-                .or_else(|| function_name(inner))
+            "pointer_declarator"
+            | "parenthesized_declarator"
+            | "attributed_declarator"
+            | "array_declarator" => {
+                d = d
+                    .child_by_field_name("declarator")
+                    .or_else(|| d.named_child(0))?;
+            }
+            _ => return None,
         }
-        "pointer_declarator"
-        | "parenthesized_declarator"
-        | "attributed_declarator"
-        | "array_declarator" => {
-            let inner = d
-                .child_by_field_name("declarator")
-                .or_else(|| d.named_child(0))?;
-            function_name(inner)
-        }
-        _ => None,
     }
+    None
 }
 
 /// `name` or `(name)`.
-fn plain_name(d: Node) -> Option<Node> {
-    match d.kind() {
-        "identifier" => Some(d),
-        "parenthesized_declarator" => d.named_child(0).and_then(plain_name),
-        _ => None,
+fn plain_name(mut d: Node) -> Option<Node> {
+    for _ in 0..=super::parse::MAX_AST_DEPTH {
+        match d.kind() {
+            "identifier" => return Some(d),
+            "parenthesized_declarator" => d = d.named_child(0)?,
+            _ => return None,
+        }
     }
+    None
 }
 
 /// Parameters a definition takes (`None` when it is variadic or the list could not be read).
@@ -163,63 +169,74 @@ pub(super) struct Member {
 
 /// A member `int (*name)(..)`, or a typedef `typedef int (*name)(..)` (`leaf` is the kind of the name): the name, when the
 /// declarator is a pointer to a function.
-fn function_pointer_member<'t>(d: Node<'t>, leaf: &str) -> Option<Node<'t>> {
-    match d.kind() {
-        "pointer_declarator" | "array_declarator" | "attributed_declarator" => {
-            function_pointer_member(d.child_by_field_name("declarator")?, leaf)
-        }
-        "function_declarator" => {
-            let p = d.child_by_field_name("declarator")?;
-            if p.kind() != "parenthesized_declarator" {
+fn function_pointer_member<'t>(mut d: Node<'t>, leaf: &str) -> Option<Node<'t>> {
+    for _ in 0..=super::parse::MAX_AST_DEPTH {
+        match d.kind() {
+            "pointer_declarator" | "array_declarator" | "attributed_declarator" => {
+                d = d.child_by_field_name("declarator")?;
+            }
+            "function_declarator" => {
+                let p = d.child_by_field_name("declarator")?;
+                if p.kind() != "parenthesized_declarator" {
+                    return None;
+                }
+                let mut cur = p.named_child(0)?;
+                let mut stars = 0;
+                for _ in 0..=super::parse::MAX_AST_DEPTH {
+                    if !matches!(
+                        cur.kind(),
+                        "pointer_declarator" | "parenthesized_declarator"
+                    ) {
+                        return (stars > 0 && cur.kind() == leaf).then_some(cur);
+                    }
+                    stars += usize::from(cur.kind() == "pointer_declarator");
+                    cur = cur
+                        .child_by_field_name("declarator")
+                        .or_else(|| cur.named_child(0))?;
+                }
                 return None;
             }
-            let mut cur = p.named_child(0)?;
-            let mut stars = 0;
-            while matches!(
-                cur.kind(),
-                "pointer_declarator" | "parenthesized_declarator"
-            ) {
-                stars += usize::from(cur.kind() == "pointer_declarator");
-                cur = cur
-                    .child_by_field_name("declarator")
-                    .or_else(|| cur.named_child(0))?;
-            }
-            (stars > 0 && cur.kind() == leaf).then_some(cur)
+            _ => return None,
         }
-        _ => None,
     }
+    None
 }
 
 /// The names a function declares for itself: parameters and locals (a function pointer among them). A call to one of these
 /// names is a call through that variable, not to a project function.
 fn locals(func: Node, src: &[u8]) -> FxHashSet<String> {
-    fn declared(d: Node, src: &[u8], out: &mut FxHashSet<String>) {
-        match d.kind() {
-            "identifier" => {
-                out.insert(text(d, src).into());
-            }
-            "init_declarator"
-            | "pointer_declarator"
-            | "array_declarator"
-            | "parenthesized_declarator"
-            | "attributed_declarator" => {
-                if let Some(i) = d
-                    .child_by_field_name("declarator")
-                    .or_else(|| d.named_child(0))
-                {
-                    declared(i, src, out);
+    fn declared(mut d: Node, src: &[u8], out: &mut FxHashSet<String>) {
+        for _ in 0..=super::parse::MAX_AST_DEPTH {
+            match d.kind() {
+                "identifier" => {
+                    out.insert(text(d, src).into());
+                    return;
                 }
-            }
-            // `int (*fp)(int)` declares `fp`; `int f(int)` is a prototype of a function, not a variable.
-            "function_declarator" => {
-                if let Some(i) = d
-                    .child_by_field_name("declarator")
-                    .filter(|i| i.kind() != "identifier")
-                {
-                    declared(i, src, out);
+                "init_declarator"
+                | "pointer_declarator"
+                | "array_declarator"
+                | "parenthesized_declarator"
+                | "attributed_declarator" => {
+                    let Some(i) = d
+                        .child_by_field_name("declarator")
+                        .or_else(|| d.named_child(0))
+                    else {
+                        return;
+                    };
+                    d = i;
                 }
+                // `int (*fp)(int)` declares `fp`; `int f(int)` is a prototype of a function, not a variable.
+                "function_declarator" => {
+                    let Some(i) = d
+                        .child_by_field_name("declarator")
+                        .filter(|i| i.kind() != "identifier")
+                    else {
+                        return;
+                    };
+                    d = i;
+                }
+                _ => return,
             }
-            _ => {}
         }
     }
     let mut out = FxHashSet::default();
@@ -252,16 +269,24 @@ fn callee(call: Node) -> Option<(Node, Node)> {
 }
 
 /// A declarator that declares a function (`f(int)`, `*f(int)`), not a function pointer variable (`(*f)(int)`).
-fn prototype(d: Node) -> bool {
-    match d.kind() {
-        "pointer_declarator" | "attributed_declarator" => {
-            d.child_by_field_name("declarator").is_some_and(prototype)
+fn prototype(mut d: Node) -> bool {
+    for _ in 0..=super::parse::MAX_AST_DEPTH {
+        match d.kind() {
+            "pointer_declarator" | "attributed_declarator" => {
+                let Some(next) = d.child_by_field_name("declarator") else {
+                    return false;
+                };
+                d = next;
+            }
+            "function_declarator" => {
+                return d
+                    .child_by_field_name("declarator")
+                    .is_some_and(|i| plain_name(i).is_some());
+            }
+            _ => return false,
         }
-        "function_declarator" => d
-            .child_by_field_name("declarator")
-            .is_some_and(|i| plain_name(i).is_some()),
-        _ => false,
     }
+    false
 }
 
 /// The byte of the `}` that closes the `{` at `open`, skipping comments, strings and character literals.
@@ -710,5 +735,23 @@ mod tests {
         call.file = 0;
         call.args = Some(1);
         assert_eq!(target(&call, &[0, 1], &defs, &files, &seen), None);
+    }
+
+    #[test]
+    fn deep_c_pointer_declarator_does_not_overflow() {
+        let mut parser = tree_sitter::Parser::new();
+        parser
+            .set_language(&tree_sitter_c::LANGUAGE.into())
+            .unwrap();
+        let stars = "*".repeat(2500);
+        let src = format!("int {stars}fn_ptr(void) {{ int {stars}local_v = 0; return local_v; }}");
+        let tree = parser.parse(src.as_bytes(), None).unwrap();
+        let root = tree.root_node();
+        let func = root.named_child(0).unwrap();
+        let decl = func.child_by_field_name("declarator").unwrap();
+        let _ = function_name(decl);
+        let _ = prototype(decl);
+        let _ = function_pointer_member(decl, "identifier");
+        let _ = locals(func, src.as_bytes());
     }
 }

@@ -1135,8 +1135,9 @@ fn a_facts_reset_goes_to_the_background() {
     assert_parity(&p, "facts reset, background sync");
 }
 
-/// #420 item 2: outside git, a new file left out only by a `.ignore` file, or by an ignore file above the project, is not
-/// "added" (the build's walker never lists it); a real new file still is.
+/// #420 item 2 / #757: outside git, a new file left out by an in-project `.ignore` file is not "added"
+/// (the build's walker never lists it), while an ignore file above the project root is never read (#757)
+/// so both `above.py` and `real.py` are added with full incremental-vs-rebuild parity.
 #[test]
 fn ignore_files_count_outside_git() {
     let p = project(PY.files);
@@ -1158,7 +1159,11 @@ fn ignore_files_count_outside_git() {
     );
     footnote_code::sync::forget_check(&p.db);
     let f = footnote_code::check(&p.db).unwrap();
-    assert_eq!(f.added, vec!["real.py".to_string()], "{f:?}");
+    assert_eq!(
+        f.added,
+        vec!["above.py".to_string(), "real.py".to_string()],
+        "{f:?}"
+    );
     let s = footnote_code::sync(&p.root, &p.db).unwrap();
     assert_eq!(s["sync"], "incremental", "{s}");
     assert_parity(&p, "ignore files outside git");
