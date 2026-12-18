@@ -24,10 +24,12 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 static INSTALL: Mutex<Option<Child>> = Mutex::new(None);
 /// Set before an explicit quit/restart so `RunEvent::ExitRequested` lets the process exit with zero windows open.
 static QUIT_REQUESTED: AtomicBool = AtomicBool::new(false);
+/// Set by `restart_app` so `main` spawns a fresh instance (without `--tray`) after the event loop exits.
+static RESTART_REQUESTED: AtomicBool = AtomicBool::new(false);
 /// Last active screen/view in the main window so reopening from the tray restores it.
 static LAST_ROUTE: Mutex<Option<String>> = Mutex::new(None);
-/// Timestamp of the most recent `show_main` window-creation request for reopen-to-first-paint instrumentation.
-static REOPEN_START: Mutex<Option<Instant>> = Mutex::new(None);
+/// Per-window timestamp of the most recent window-creation request for reopen-to-first-paint instrumentation.
+static REOPEN_START: Mutex<Option<HashMap<String, Instant>>> = Mutex::new(None);
 static LAST_REOPEN_MS: Mutex<Option<u64>> = Mutex::new(None);
 /// Timestamp when the Quick Palette window was shown, to avoid spurious focus-loss during WebView2 startup.
 static PALETTE_SHOWN_AT: Mutex<Option<Instant>> = Mutex::new(None);
@@ -248,7 +250,10 @@ fn install(mut cmd: Command) -> std::io::Result<std::process::Output> {
             }
             Some(Ok(None)) => {}
             Some(Err(e)) => {
-                *slot = None;
+                if let Some(mut c) = slot.take() {
+                    let _ = c.kill();
+                    let _ = c.wait();
+                }
                 return Err(e);
             }
             None => return Err(std::io::Error::other("cancelled")),
@@ -470,17 +475,23 @@ fn open_skill_folder(name: String, project: Option<String>) -> Result<(), String
     open_folder(&folder)
 }
 
+fn is_known_project_path(projects: &Value, candidate: &Path) -> bool {
+    projects["projects"].as_array().is_some_and(|list| {
+        list.iter().any(|p| {
+            p["path"]
+                .as_str()
+                .is_some_and(|known_path| paths_match(Path::new(known_path), candidate))
+        })
+    })
+}
+
 /// Open a project's folder in the file manager (the Projects screen, 22 Nov 2026). Only a folder the engine's own project
 /// list names opens, so the page cannot open an arbitrary path.
 #[tauri::command(async)]
 fn open_project_folder(path: String) -> Result<(), String> {
     // Names and folders only: the full list reads git in every project, which the click does not need.
     let projects = footnote(vec!["projects".into(), "--quick".into()])?;
-    let known = projects["projects"].as_array().is_some_and(|list| {
-        list.iter()
-            .any(|p| p["path"].as_str() == Some(path.as_str()))
-    });
-    if !known {
+    if !is_known_project_path(&projects, Path::new(&path)) {
         return Err("not a Footnote project".into());
     }
     open_folder(std::path::Path::new(&path))
@@ -698,13 +709,32 @@ fn run_installer(_: &std::path::Path) -> Result<(), String> {
     Err("in-app updates install the Windows installer; elsewhere run footnote-installer.sh".into())
 }
 
+fn restart_args(args: &[std::ffi::OsString]) -> Vec<std::ffi::OsString> {
+    args.iter()
+        .skip(1)
+        .filter(|a| *a != "--tray")
+        .cloned()
+        .collect()
+}
+
 /// Cleanly stop any running Footnote daemon/embedding worker, finish any pending GPU add-on removal, and restart the
 /// launcher (#677). Called silently when nothing is running, or after user confirmation when a worker is active.
 #[tauri::command(async)]
 fn restart_app(app: tauri::AppHandle) -> Result<Value, String> {
     let got = footnote(vec!["gpu".into(), "restart".into()])?;
+    cancel_install();
+    {
+        let _guard = HOTKEY_OPERATION_LOCK
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        disable_global_hotkey();
+    }
+    RESTART_REQUESTED.store(true, Ordering::Release);
     QUIT_REQUESTED.store(true, Ordering::Release);
-    app.request_restart();
+    std::thread::spawn(move || {
+        std::thread::sleep(Duration::from_millis(50));
+        app.exit(0);
+    });
     Ok(got)
 }
 
@@ -829,12 +859,14 @@ fn hidden(_: &std::fs::DirEntry) -> bool {
 /// Stop the model, GPU add-on or plugin download in progress, if any. Returns whether one was running.
 #[tauri::command]
 fn cancel_install() -> bool {
-    let child = INSTALL.lock().unwrap_or_else(|p| p.into_inner()).take();
-    child.is_some_and(|mut c| {
+    let mut slot = INSTALL.lock().unwrap_or_else(|p| p.into_inner());
+    if let Some(mut c) = slot.take() {
         let _ = c.kill();
         let _ = c.wait();
         true
-    })
+    } else {
+        false
+    }
 }
 
 /// Format a UNIX timestamp (seconds) as a UTC `YYYY-MM-DD` date without external crates.
@@ -1283,7 +1315,7 @@ fn enable_global_hotkey(app: &tauri::AppHandle) -> Result<(), String> {
                     }
                 };
                 UnregisterHotKey(0, HOTKEY_ID);
-                if result == -1 {
+                if result <= 0 {
                     let mut state = HOTKEY_STATE.lock().unwrap_or_else(|p| p.into_inner());
                     if state.as_ref().is_some_and(|h| h.thread_id == tid) {
                         state.take();
@@ -1336,7 +1368,6 @@ fn disable_global_hotkey() {
                 "footnote-launcher: failed to stop hotkey listener: {}",
                 std::io::Error::last_os_error()
             );
-            return;
         }
         if let Some(join) = handle.join.take() {
             let _ = join.join();
@@ -1454,7 +1485,12 @@ fn build_hotkey_status(
 ) -> Value {
     match config {
         Ok((enabled, locked, reason)) => {
-            hotkey_status_json(enabled, locked, reason, last_error, false)
+            let err = if !enabled || is_hotkey_registered() {
+                None
+            } else {
+                last_error
+            };
+            hotkey_status_json(enabled, locked, reason, err, false)
         }
         Err(err) => hotkey_status_json(
             false,
@@ -1468,7 +1504,11 @@ fn build_hotkey_status(
 
 #[tauri::command(async)]
 fn get_quick_palette_hotkey() -> Value {
-    build_hotkey_status(read_hotkey_config(), last_hotkey_error())
+    let config = read_hotkey_config();
+    if matches!(config, Ok((false, _, _))) || is_hotkey_registered() {
+        set_hotkey_error(None);
+    }
+    build_hotkey_status(config, last_hotkey_error())
 }
 
 #[tauri::command(async)]
@@ -1489,15 +1529,16 @@ fn set_quick_palette_hotkey(app: tauri::AppHandle, enabled: bool) -> Result<Valu
         set_hotkey_error(None);
         Ok(hotkey_status_json(true, false, None, None, false))
     } else {
+        set_hotkey_config(false)?;
         disable_global_hotkey();
         set_hotkey_error(None);
-        set_hotkey_config(false)?;
         Ok(hotkey_status_json(false, false, None, None, false))
     }
 }
 
 /// Docked physical position for the non-movable mini info bubble and the last tray anchor point.
 static MINI_DOCK: Mutex<Option<tauri::PhysicalPosition<i32>>> = Mutex::new(None);
+static MINI_LAST_SNAP: Mutex<Option<tauri::PhysicalPosition<i32>>> = Mutex::new(None);
 static TRAY_ANCHOR: Mutex<Option<(i32, i32)>> = Mutex::new(None);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1621,12 +1662,36 @@ fn dock_mini(window: &tauri::WebviewWindow, anchor: Option<(i32, i32)>) {
         .unwrap_or_else(|| (248.0 * scale.max(1.0)).round() as i32);
     let (x, y) = dock_position(mon_rect, work_rect, win_w, win_h, effective_anchor, scale);
     let pos = tauri::PhysicalPosition::new(x, y);
+    *MINI_LAST_SNAP.lock().unwrap_or_else(|p| p.into_inner()) = None;
     *MINI_DOCK.lock().unwrap_or_else(|p| p.into_inner()) = Some(pos);
     let _ = window.set_position(tauri::Position::Physical(pos));
 }
 
+fn should_snap_mini_moved(
+    target: Option<tauri::PhysicalPosition<i32>>,
+    pos: tauri::PhysicalPosition<i32>,
+    last_snap: &mut Option<tauri::PhysicalPosition<i32>>,
+) -> Option<tauri::PhysicalPosition<i32>> {
+    let target = target?;
+    if pos == target {
+        *last_snap = None;
+        return None;
+    }
+    if *last_snap == Some(pos) {
+        return None;
+    }
+    *last_snap = Some(pos);
+    Some(target)
+}
+
 fn request_quit(app: &tauri::AppHandle) {
-    disable_global_hotkey();
+    cancel_install();
+    {
+        let _guard = HOTKEY_OPERATION_LOCK
+            .lock()
+            .unwrap_or_else(|p| p.into_inner());
+        disable_global_hotkey();
+    }
     QUIT_REQUESTED.store(true, Ordering::Release);
     app.exit(0);
 }
@@ -1793,6 +1858,13 @@ fn clear_pending_reveal(label: &str) {
 
 fn destroy_window(app: &tauri::AppHandle, label: &str) {
     clear_pending_reveal(label);
+    if let Some(map) = REOPEN_START
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .as_mut()
+    {
+        map.remove(label);
+    }
     if let Some(w) = app.get_webview_window(label) {
         let _ = w.destroy();
     }
@@ -1804,11 +1876,27 @@ fn set_last_route(route: String) {
     *LAST_ROUTE.lock().unwrap_or_else(|p| p.into_inner()) = Some(clean);
 }
 
-fn record_reopen_ready() -> Option<u64> {
-    let start = REOPEN_START
-        .lock()
-        .unwrap_or_else(|p| p.into_inner())
-        .take()?;
+fn record_reopen_start_in(map: &mut HashMap<String, Instant>, label: &str, now: Instant) {
+    map.insert(label.to_string(), now);
+}
+
+fn take_reopen_start_in(map: &mut HashMap<String, Instant>, label: &str) -> Option<Instant> {
+    map.remove(label)
+}
+
+fn record_reopen_start(label: &str) {
+    let mut guard = REOPEN_START.lock().unwrap_or_else(|p| p.into_inner());
+    let map = guard.get_or_insert_with(HashMap::new);
+    record_reopen_start_in(map, label, Instant::now());
+}
+
+fn record_reopen_ready(label: &str) -> Option<u64> {
+    let start = {
+        let mut guard = REOPEN_START.lock().unwrap_or_else(|p| p.into_inner());
+        guard
+            .as_mut()
+            .and_then(|map| take_reopen_start_in(map, label))
+    }?;
     let ms = u64::try_from(start.elapsed().as_millis()).unwrap_or(u64::MAX);
     *LAST_REOPEN_MS.lock().unwrap_or_else(|p| p.into_inner()) = Some(ms);
     if let Some(path) = std::env::var_os("FOOTNOTE_BENCH_LOG") {
@@ -1872,8 +1960,9 @@ fn schedule_reveal_fallback(app: &tauri::AppHandle, label: &str, size_before: Op
 
 #[tauri::command]
 fn report_ready(window: tauri::WebviewWindow) -> Option<u64> {
-    reveal_pending_window(window.app_handle(), window.label(), None);
-    record_reopen_ready()
+    let label = window.label().to_string();
+    reveal_pending_window(window.app_handle(), &label, None);
+    record_reopen_ready(&label)
 }
 
 fn show_main_at(app: &tauri::AppHandle, route: Option<&str>) {
@@ -1884,6 +1973,7 @@ fn show_main_at(app: &tauri::AppHandle, route: Option<&str>) {
         resolved
     };
     if let Some(w) = app.get_webview_window("main") {
+        clear_pending_reveal("main");
         let _ = w.unminimize();
         let _ = w.show();
         let _ = w.set_focus();
@@ -1894,7 +1984,7 @@ fn show_main_at(app: &tauri::AppHandle, route: Option<&str>) {
         destroy_window(app, "palette");
         return;
     }
-    *REOPEN_START.lock().unwrap_or_else(|p| p.into_inner()) = Some(Instant::now());
+    record_reopen_start("main");
     if WebviewWindowBuilder::new(app, "main", WebviewUrl::App("index.html".into()))
         .initialization_script(main_route_init_script(&target_route))
         .title("Footnote")
@@ -1913,10 +2003,15 @@ fn show_main_at(app: &tauri::AppHandle, route: Option<&str>) {
 
 fn show_mini_at(app: &tauri::AppHandle, anchor: Option<(i32, i32)>) {
     if let Some(w) = app.get_webview_window("mini") {
+        clear_pending_reveal("mini");
         let _ = w.unminimize();
         dock_mini(&w, anchor);
         let size_before = mini_outer_size(&w);
         let _ = w.show();
+        #[cfg(windows)]
+        if let (Ok(size), Ok(scale)) = (w.outer_size(), w.scale_factor()) {
+            round_mini(&w.as_ref().window(), size, scale);
+        }
         if should_redock_after_show(size_before, mini_outer_size(&w)) {
             dock_mini(&w, None);
         }
@@ -1979,7 +2074,7 @@ fn show_palette_at(app: &tauri::AppHandle) {
     // Stamp before building so an init-time blur event never dismisses the Quick Palette, and show synchronously to
     // preserve Windows foreground activation granted to WM_HOTKEY / tray menu clicks (#250).
     *PALETTE_SHOWN_AT.lock().unwrap_or_else(|p| p.into_inner()) = Some(Instant::now());
-    *REOPEN_START.lock().unwrap_or_else(|p| p.into_inner()) = Some(Instant::now());
+    record_reopen_start("palette");
     if let Ok(w) = WebviewWindowBuilder::new(app, "palette", WebviewUrl::App("index.html".into()))
         .initialization_script("window.location.hash = \"#/palette\";")
         .title("Footnote Quick Palette")
@@ -2009,11 +2104,15 @@ fn toggle_palette(app: &tauri::AppHandle) {
     show_palette_at(app);
 }
 
+fn should_toggle_mini_close(is_visible: bool, has_pending_reveal: bool) -> bool {
+    is_visible || has_pending_reveal
+}
+
 fn toggle_mini(app: &tauri::AppHandle, anchor: Option<(i32, i32)>) {
     if let Some(w) = app.get_webview_window("mini")
-        && w.is_visible().unwrap_or(false)
+        && should_toggle_mini_close(w.is_visible().unwrap_or(false), has_pending_reveal("mini"))
     {
-        let _ = w.destroy();
+        destroy_window(app, "mini");
         return;
     }
     show_mini_at(app, anchor);
@@ -2021,12 +2120,14 @@ fn toggle_mini(app: &tauri::AppHandle, anchor: Option<(i32, i32)>) {
 
 #[tauri::command(async)]
 fn show_mini(app: tauri::AppHandle) {
-    show_mini_at(&app, None);
+    let app_copy = app.clone();
+    let _ = app.run_on_main_thread(move || show_mini_at(&app_copy, None));
 }
 
 #[tauri::command(async)]
 fn show_main(app: tauri::AppHandle, route: Option<String>) {
-    show_main_at(&app, route.as_deref());
+    let app_copy = app.clone();
+    let _ = app.run_on_main_thread(move || show_main_at(&app_copy, route.as_deref()));
 }
 
 #[tauri::command(async)]
@@ -2037,7 +2138,8 @@ fn show_palette(app: tauri::AppHandle) {
 
 #[tauri::command(async)]
 fn close_palette(app: tauri::AppHandle) {
-    destroy_window(&app, "palette");
+    let app_copy = app.clone();
+    let _ = app.run_on_main_thread(move || destroy_window(&app_copy, "palette"));
 }
 
 /// Show one of the two windows and destroy the other: one Footnote WebView2 window at a time, zero while in tray.
@@ -2097,7 +2199,7 @@ fn tray_only(args: &[String]) -> bool {
 }
 
 fn main() {
-    tauri::Builder::default()
+    let exit_code = tauri::Builder::default()
         // One Footnote at a time: launching it again (the shortcut, or startup while it runs) opens the running one's window
         // instead of a second tray icon.
         .plugin(tauri_plugin_single_instance::init(|app, args, _cwd| {
@@ -2209,10 +2311,10 @@ fn main() {
             tauri::WindowEvent::Moved(pos) if window.label() == "mini" => {
                 if window.is_visible().unwrap_or(false) {
                     let target = *MINI_DOCK.lock().unwrap_or_else(|p| p.into_inner());
-                    if let Some(target) = target
-                        && *pos != target
-                    {
-                        let _ = window.set_position(tauri::Position::Physical(target));
+                    let mut last_snap = MINI_LAST_SNAP.lock().unwrap_or_else(|p| p.into_inner());
+                    if let Some(snap_to) = should_snap_mini_moved(target, *pos, &mut last_snap) {
+                        drop(last_snap);
+                        let _ = window.set_position(tauri::Position::Physical(snap_to));
                     }
                 }
             }
@@ -2261,13 +2363,20 @@ fn main() {
             eprintln!("could not build the Footnote window: {e}");
             std::process::exit(1);
         })
-        .run(|_app, event| {
+        .run_return(|_app, event| {
             if let tauri::RunEvent::ExitRequested { api, .. } = event
                 && should_prevent_exit(QUIT_REQUESTED.load(Ordering::Acquire))
             {
                 api.prevent_exit();
             }
         });
+    if RESTART_REQUESTED.load(Ordering::Acquire)
+        && let Ok(exe) = std::env::current_exe()
+    {
+        let args = restart_args(&std::env::args_os().collect::<Vec<_>>());
+        let _ = Command::new(exe).args(args).spawn();
+    }
+    std::process::exit(exit_code);
 }
 
 #[cfg(test)]
@@ -3558,5 +3667,85 @@ mod tests {
             "{} must be an existing directory",
             dir.display()
         );
+    }
+
+    #[test]
+    fn build_hotkey_status_clears_stale_error_when_disabled() {
+        let status = super::build_hotkey_status(
+            Ok((false, false, None)),
+            Some("stale registration error".into()),
+        );
+        assert!(
+            status["error"].is_null(),
+            "disabled hotkey must not surface stale error: {status}"
+        );
+    }
+
+    #[test]
+    fn restart_args_strips_argv0_and_tray_flag() {
+        let raw: Vec<std::ffi::OsString> = vec![
+            "footnote-launcher.exe".into(),
+            "--tray".into(),
+            "--verbose".into(),
+        ];
+        assert_eq!(
+            super::restart_args(&raw),
+            vec![std::ffi::OsString::from("--verbose")]
+        );
+    }
+
+    #[test]
+    fn is_known_project_path_uses_canonical_matching() {
+        let dir = TempTestDir::new("proj-match");
+        let sub = dir.0.join("repo");
+        std::fs::create_dir_all(&sub).unwrap();
+        let projects = serde_json::json!({
+            "projects": [{ "path": sub.to_string_lossy().replace('\\', "/") }]
+        });
+        assert!(super::is_known_project_path(&projects, &sub));
+        assert!(super::is_known_project_path(&projects, &sub.join(".")));
+        assert!(!super::is_known_project_path(&projects, &dir.0));
+    }
+
+    #[test]
+    fn reopen_start_is_keyed_per_window() {
+        let mut map = std::collections::HashMap::new();
+        let t1 = Instant::now();
+        let t2 = t1 + Duration::from_millis(25);
+        super::record_reopen_start_in(&mut map, "main", t1);
+        super::record_reopen_start_in(&mut map, "palette", t2);
+        assert_eq!(super::take_reopen_start_in(&mut map, "palette"), Some(t2));
+        assert_eq!(super::take_reopen_start_in(&mut map, "main"), Some(t1));
+        assert_eq!(super::take_reopen_start_in(&mut map, "main"), None);
+    }
+
+    #[test]
+    fn should_snap_mini_moved_breaks_os_clamp_loop() {
+        let target = tauri::PhysicalPosition::new(100, 200);
+        let clamped = tauri::PhysicalPosition::new(98, 200);
+        let mut last_snap = None;
+        // First move away from target snaps back.
+        assert_eq!(
+            super::should_snap_mini_moved(Some(target), clamped, &mut last_snap),
+            Some(target)
+        );
+        // If OS clamps back to the same position, stop snapping to break the loop.
+        assert_eq!(
+            super::should_snap_mini_moved(Some(target), clamped, &mut last_snap),
+            None
+        );
+        // Reaching target clears last_snap.
+        assert_eq!(
+            super::should_snap_mini_moved(Some(target), target, &mut last_snap),
+            None
+        );
+        assert_eq!(last_snap, None);
+    }
+
+    #[test]
+    fn toggle_mini_closes_when_visible_or_pending_reveal() {
+        assert!(!super::should_toggle_mini_close(false, false));
+        assert!(super::should_toggle_mini_close(true, false));
+        assert!(super::should_toggle_mini_close(false, true));
     }
 }

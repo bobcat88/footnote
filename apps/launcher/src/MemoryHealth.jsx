@@ -17,13 +17,16 @@ function Lifetime({ field, option, onSaved }) {
   const [draft, setDraft] = useState(String(saved));
   const [error, setError] = useState(null);
   const [busy, setBusy] = useState(false);
+  const busyRef = useRef(false);
   useEffect(() => setDraft(String(saved)), [saved]);
 
   const commit = async () => {
+    if (busyRef.current) return;
     if (draft.trim() === String(saved)) return setError(null);
     const parsed = parseTtl(draft, range, field.unit);
     if (!parsed.ok) return setError(parsed.error);
     setError(null);
+    busyRef.current = true;
     setBusy(true);
     try {
       await footnote("config", "set", field.key, String(parsed.value));
@@ -32,6 +35,7 @@ function Lifetime({ field, option, onSaved }) {
       setError(clip(String(e), 120));
       setDraft(String(saved));
     } finally {
+      busyRef.current = false;
       setBusy(false);
     }
   };

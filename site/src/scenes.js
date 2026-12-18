@@ -17,13 +17,18 @@ export function initScene(c, motion) {
   const x = c.getContext("2d"), lens = document.querySelector(c.dataset.lens), S = SCENES[c.dataset.scene];
   if (!lens || !S) return;
   const v = {};                                     // view: W, H, cx, cy, R, narrow
-  let k, st, raf = 0, onScreen = true;
+  let k, st, raf = 0, resizeRaf = 0, onScreen = true;
 
   function layout() {
     k = Math.min(devicePixelRatio || 1, 2);
-    v.W = c.clientWidth; v.H = c.clientHeight; c.width = v.W * k; c.height = v.H * k;
+    v.W = c.clientWidth; v.H = c.clientHeight;
     const r = lens.getBoundingClientRect(), b = c.getBoundingClientRect();
     v.cx = r.left - b.left + r.width / 2; v.cy = r.top - b.top + r.height / 2; v.R = r.width / 2;
+    if (v.W <= 0 || v.H <= 0 || v.R <= 0) {
+      c.width = 0; c.height = 0; st = null; stop();
+      return;
+    }
+    c.width = v.W * k; c.height = v.H * k;
     v.narrow = innerWidth < 760;                  // labels go under the lens instead of beside it
     st = S.init(v, seeded(11));
     if (motion.matches) frame(0);
@@ -31,17 +36,21 @@ export function initScene(c, motion) {
 
   function frame(t) {
     raf = 0;
+    if (!st || v.W <= 0 || v.H <= 0 || v.R <= 0) return;
     x.setTransform(k, 0, 0, k, 0, 0); x.clearRect(0, 0, v.W, v.H);
     S.draw(x, v, st, motion.matches ? S.still : t);
     schedule();
   }
   function stop() { if (raf) { cancelAnimationFrame(raf); raf = 0; } }
-  function schedule() { if (!raf && onScreen && !document.hidden && !motion.matches) raf = requestAnimationFrame(frame); }
+  function schedule() { if (!raf && st && onScreen && !document.hidden && !motion.matches && v.W > 0 && v.H > 0 && v.R > 0) raf = requestAnimationFrame(frame); }
 
   new IntersectionObserver(([e]) => { onScreen = e.isIntersecting; if (onScreen) schedule(); else stop(); }).observe(c);
   document.addEventListener("visibilitychange", () => (document.hidden ? stop() : schedule()));
   motion.addEventListener("change", () => { if (motion.matches) { stop(); frame(0); } else schedule(); });
-  addEventListener("resize", layout);
+  addEventListener("resize", () => {
+    if (resizeRaf) return;
+    resizeRaf = requestAnimationFrame(() => { resizeRaf = 0; layout(); schedule(); });
+  });
   layout(); schedule();
   document.fonts.load(`500 12px ${MONO}`).then(() => motion.matches && frame(0), () => {});
 }
@@ -126,6 +135,7 @@ const SCENES = {
     still: 8700,
     init(v, rnd) {
       const nodes = [], R = v.R;
+      if (R <= 0) return { nodes, edges: [], turns: [] };
       for (let tries = 0; nodes.length < 22 && tries < 4000; tries++) {
         const a = rnd() * Math.PI * 2, r = Math.sqrt(rnd()) * R * .74, bx = Math.cos(a) * r, by = Math.sin(a) * r;
         if (nodes.every(n => Math.hypot(n.bx - bx, n.by - by) > R * .22)) nodes.push({ bx, by, ph: rnd() * 6.3 });
@@ -137,6 +147,7 @@ const SCENES = {
     },
     draw(x, v, s, T) {
       const { cx, cy, R } = v, { nodes, edges, turns } = s;
+      if (!nodes.length || R <= 0) return;
       const pos = n => [cx + n.bx + Math.sin(T * .0005 + n.ph) * 3, cy + n.by + Math.cos(T * .0004 + n.ph) * 3];
       // the conversation: turns of a chat drifting toward the lens
       const end = cx - R * 1.15;

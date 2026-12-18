@@ -3,7 +3,8 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import Palette from "./Palette.jsx";
 import CodeMap from "./CodeMap.jsx";
 import Enterprise from "./Enterprise.jsx";
-import { KindIcon } from "./Memory.jsx";
+import Library from "./Library.jsx";
+import Memory, { KindIcon } from "./Memory.jsx";
 
 describe("WCAG 2.2 AA & NVDA accessibility (#706)", () => {
   afterEach(() => {
@@ -170,11 +171,48 @@ describe("WCAG 2.2 AA & NVDA accessibility (#706)", () => {
     });
   });
 
-  describe("Memory KindIcon", () => {
-    it("is keyboard-focusable with accessible img semantics", () => {
+  describe("Memory KindIcon & Row", () => {
+    it("is not an extra tab stop on KindIcon", () => {
       render(<KindIcon kind="fix" />);
       const img = screen.getByRole("img", { name: "fix" });
-      expect(img.getAttribute("tabindex")).toBe("0");
+      expect(img.getAttribute("tabindex")).toBeNull();
+    });
+
+    it("does not attach a click handler to the non-semantic .memo-head div", async () => {
+      const { container } = render(
+        <Memory refresh={() => {}} />,
+      );
+      expect(container.querySelector(".memo-head[onclick]")).toBeNull();
+    });
+  });
+
+  describe("Palette AltGr", () => {
+    it("ignores Ctrl+Alt+2 (AltGr) instead of switching mode", () => {
+      render(<Palette />);
+      const searchTab = screen.getByRole("tab", { name: "Search" });
+      expect(searchTab.getAttribute("aria-selected")).toBe("true");
+      fireEvent.keyDown(window, { key: "2", ctrlKey: true, altKey: true });
+      expect(searchTab.getAttribute("aria-selected")).toBe("true");
+    });
+  });
+
+  describe("Library effort radiogroup", () => {
+    it("keeps the first effort radio tabbable when library.embed_effort is unset", async () => {
+      const prevHash = window.location.hash;
+      window.location.hash = "#/library?mock=1&state=empty";
+      try {
+        render(
+          <Library
+            status={{ products: { library: { enabled: true, built: true } } }}
+            refresh={() => {}}
+          />,
+        );
+        const group = await screen.findByRole("radiogroup", { name: "CPU effort" });
+        const radios = within(group).getAllByRole("radio");
+        expect(radios.some((r) => r.getAttribute("tabindex") === "0")).toBe(true);
+      } finally {
+        window.location.hash = prevHash;
+      }
     });
   });
 });

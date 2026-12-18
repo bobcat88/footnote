@@ -18,13 +18,20 @@ export function Tip({ tip, children, side = "top", className = "" }) {
   const ref = useRef(null);
   const wantOpen = useRef(false);
   const [mounted, setMounted] = useState(false);
+  const isDisabled = isValidElement(children) && Boolean(children.props?.disabled);
   useLayoutEffect(() => {
+    if (isDisabled) {
+      wantOpen.current = false;
+      try { ref.current?.hidePopover(); } catch { /* ignore: already closed */ }
+      return;
+    }
     if (mounted && wantOpen.current && tip) {
       try { ref.current?.showPopover(); } catch { /* ignore: already open or detached */ }
     }
-  }, [mounted, tip]);
+  }, [mounted, tip, isDisabled]);
   if (!tip) return children;
   const show = () => {
+    if (isDisabled) return;
     wantOpen.current = true;
     if (!mounted) {
       setMounted(true);

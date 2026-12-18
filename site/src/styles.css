@@ -321,7 +321,7 @@ td.warn .tmeter i{background:var(--warn)}
 .bar{display:grid;grid-template-columns:126px minmax(0,1fr) 74px;gap:12px;align-items:center;font:13px var(--mono);font-variant-numeric:tabular-nums}
 .bar span:first-child{overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 .bar i{display:block;height:30px;min-width:6px;border-radius:9px;background:rgba(11,26,18,.22);transform-origin:left}
-.proof.in .bar i,.bars.in .bar i{animation:grow .38s var(--ease) both}
+.proof.in .bars.in .bar i{animation:grow .38s var(--ease) both}
 .bar.us i{background:var(--mint-ink)}
 .bar.alt-ok i{background:#18574c}
 .bar.us{font-weight:600}

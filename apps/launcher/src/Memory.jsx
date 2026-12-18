@@ -15,7 +15,7 @@ export function KindIcon({ kind, small }) {
   const label = kind || "memory";
   return (
     <Tip tip={kind}>
-      <span className={`kind-ic ${kind}`} role="img" aria-label={label} tabIndex={0} style={small ? { width: 20, height: 20 } : undefined}>
+      <span className={`kind-ic ${kind}`} role="img" aria-label={label} style={small ? { width: 20, height: 20 } : undefined}>
         <Icon size={small ? 11 : 13} strokeWidth={2} aria-hidden="true" />
       </span>
     </Tip>
@@ -82,6 +82,11 @@ export default function Memory({ refresh }) {
     (m) => !q || m.text.toLowerCase().includes(q) || (m.scope ?? "").toLowerCase().includes(q) || (m.tags ?? []).some((t) => t.toLowerCase().includes(q)),
   );
   const total = data?.total ?? 0;
+  useEffect(() => {
+    if (!data) return;
+    const maxOffset = total > 0 ? Math.floor((total - 1) / PAGE) * PAGE : 0;
+    if (offset > maxOffset) setOffset(maxOffset);
+  }, [data, total, offset]);
   const scopes = [{ value: "", label: "All scopes", hint: num(total) }, ...(data?.scopes ?? []).map((s) => ({ value: s.scope, label: s.scope, hint: num(s.memories) }))];
   const kinds = KINDS.map((k) => ({ value: k, label: k || "All kinds" }));
 
@@ -96,7 +101,7 @@ export default function Memory({ refresh }) {
         <Select value={project} options={scopes} onChange={(v) => { setProject(v); setOffset(0); }} label="Scope" icon={FolderTree} />
         <Select value={kind} options={kinds} onChange={(v) => { setKind(v); setOffset(0); }} label="Kind" icon={Layers} />
         <span className="count">{data ? `${num(memories.length)} of ${num(total)}` : ""}</span>
-        {total > PAGE && (
+        {(total > PAGE || offset > 0) && (
           <span className="pager">
             <Tip tip="Previous page">
               <button type="button" className="ic-btn" disabled={offset === 0} onClick={() => setOffset(Math.max(0, offset - PAGE))} aria-label="Previous page">
@@ -168,17 +173,17 @@ export function Row({ m, open, flip, review, actions, date = m.observed_at, scop
   const body = `${idPrefix}-${m.id}`;
   return (
     <li className={`memo surface sq lit${review ? " review" : ""}`} data-open={open}>
-      <div className="memo-head" onClick={flip}>
+      <div className="memo-head">
         <Chev size={14} strokeWidth={2} className="memo-chev" aria-hidden="true" />
         <span className="memo-id">#{m.id}</span>
         <KindIcon kind={m.kind} />
         <button type="button" className="memo-name" aria-expanded={open} aria-controls={body}
-          onClick={(e) => { e.stopPropagation(); flip(); }}>
+          onClick={flip}>
           {nameOf(m.text)}
         </button>
         <Tip tip={scope.length > 22 ? scope : null}><span className="chip memo-scope">{clip(scope, 22)}</span></Tip>
         <span className="memo-date">{date}</span>
-        <span className="memo-actions" onClick={(e) => e.stopPropagation()}>{actions}</span>
+        <span className="memo-actions">{actions}</span>
       </div>
       <div className="memo-body" id={body} role="region" aria-label={`Memory #${m.id}`} inert={!open}>
         {open && <div>

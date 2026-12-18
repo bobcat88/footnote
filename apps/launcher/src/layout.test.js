@@ -328,3 +328,21 @@ test("skills and agent-skills blocks hide into hidden when product blocks exist"
   assert.deepEqual(L.nodes.map((n) => n.id), ["src", "crates/core"]);
   assert.deepEqual(L.hidden, ["skills/review-code", "skills/launch-website", "agent-skills/custom"]);
 });
+
+test("filesLevel drops dangling map.links outside fileIds", () => {
+  const L = filesLevel(
+    {
+      blocks: [
+        { name: "src/a.js", lines: 10 },
+        { name: "src/b.js", lines: 20 },
+      ],
+      links: [
+        { from: "src/a.js", to: "src/b.js", references: 2 },
+        { from: "src/a.js", to: "src/missing.js", references: 1 },
+        { from: "src/ghost.js", to: "src/b.js", references: 1 },
+      ],
+    },
+    "src",
+  );
+  assert.deepEqual(L.edges.map((e) => [e.from, e.to]), [["src/a.js", "src/b.js"]]);
+});

@@ -330,7 +330,7 @@ export default function Palette({ run = footnote } = {}) {
       }
       return;
     }
-    if ((e.ctrlKey || e.altKey) && (e.key === "1" || e.key === "2")) {
+    if ((e.ctrlKey || e.altKey) && !(e.ctrlKey && e.altKey) && (e.key === "1" || e.key === "2")) {
       e.preventDefault();
       switchMode(e.key === "1" ? "search" : "capture");
       return;

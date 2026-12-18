@@ -85,7 +85,9 @@ export default function Mini({ run = footnote, poll = pollVisible } = {}) {
   }, [n]);
   useEffect(() => { to(at, false); }, []); // eslint-disable-line react-hooks/exhaustive-deps
   const onScroll = (e) => {
-    const k = Math.round(e.currentTarget.scrollLeft / e.currentTarget.clientWidth);
+    const w = e.currentTarget.clientWidth;
+    if (!w) return;
+    const k = Math.round(e.currentTarget.scrollLeft / w);
     if (k !== at) {
       setAt(k);
       try { localStorage.setItem(KEY, String(k)); } catch { /* ignore: slide persistence is a convenience */ }
@@ -130,8 +132,8 @@ export default function Mini({ run = footnote, poll = pollVisible } = {}) {
       </header>
       <div className="mw-track" ref={track} onScroll={onScroll} role="region" aria-roledescription="carousel" aria-label="Quick look">
         {slides.map((s, i) => (
-          <section key={s.id} className={`mw-card${s.tone ? ` ${s.tone}` : ""}`} aria-roledescription="slide"
-            aria-label={`${i + 1} of ${n}: ${s.label}`} aria-hidden={i !== at}>
+          <section key={s.id} id={`mw-panel-${s.id}`} className={`mw-card${s.tone ? ` ${s.tone}` : ""}`}
+            role="tabpanel" aria-labelledby={`mw-tab-${s.id}`} aria-hidden={i !== at}>
             <span className="mw-kicker"><span className="mw-ic"><s.Icon size={13} strokeWidth={2} /></span>{s.label}</span>
             <b className="mw-big">{s.big}</b>
             <span className="mw-sub">{s.sub}</span>
@@ -146,7 +148,17 @@ export default function Mini({ run = footnote, poll = pollVisible } = {}) {
         <button type="button" className="mw-btn" onClick={() => to(at - 1)} aria-label="Previous"><ChevronLeft size={14} strokeWidth={2} /></button>
         <span className="mw-dots" role="tablist" aria-label="Cards">
           {slides.map((s, i) => (
-            <button key={s.id} type="button" role="tab" aria-selected={i === at} aria-label={s.label} onClick={() => to(i)} />
+            <button
+              key={s.id}
+              id={`mw-tab-${s.id}`}
+              type="button"
+              role="tab"
+              aria-selected={i === at}
+              aria-controls={`mw-panel-${s.id}`}
+              tabIndex={i === at ? 0 : -1}
+              aria-label={s.label}
+              onClick={() => to(i)}
+            />
           ))}
         </span>
         <button type="button" className="mw-btn" onClick={() => to(at + 1)} aria-label="Next"><ChevronRight size={14} strokeWidth={2} /></button>
