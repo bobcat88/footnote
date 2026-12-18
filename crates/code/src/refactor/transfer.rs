@@ -3,9 +3,9 @@ use super::{
     ImportBinding, ImportMatchCtx, LiveFile, Node, ParseDepthExceeded, ParseFailure, PlanFileCache,
     REFACTOR_PLAN_VERSION, RefactorConflict, RefactorKind, RefactorPlan, Result, TextEdit, Tree,
     bail, blocked_plan, collect_file_declarations, collect_rust_use_def_refs, dir_of,
-    is_decl_identifier, is_top_decl_kind, node_text, normalize_repo_path, parse_tree,
-    read_live_file, resolve_relative_js_import, safe_read_source, strip_js_ext,
-    validate_non_overlapping_edits, validate_repo_path, walk_ast,
+    is_top_decl_kind, node_text, normalize_repo_path, parse_tree, read_live_file,
+    resolve_relative_js_import, safe_read_source, strip_js_ext, validate_non_overlapping_edits,
+    validate_repo_path, walk_ast,
 };
 use std::path::Path;
 
@@ -199,32 +199,38 @@ pub(super) fn flatten_rust_path_nodes<'a>(node: Node<'a>, out: &mut Vec<Node<'a>
 }
 
 /// Resolve raw Rust path segments (`["crate", "foo", "bar"]` or `["super", "foo"]` or `["foo", "bar"]`)
-/// to absolute crate module segments (`["foo", "bar"]`).
+/// to `(crate_src_dir, absolute_module_segments)`.
 pub(super) fn resolve_rust_segs(
     segs: &[String],
     file_mod: Option<&RustModPath>,
     importer_crate: Option<&RustCrate>,
-) -> Option<Vec<String>> {
+) -> Option<(String, Vec<String>)> {
     if segs.is_empty() {
         return None;
     }
     let first = segs[0].as_str();
     if first == "crate" {
-        return Some(segs[1..].to_vec());
+        let src_dir = file_mod
+            .map(|fm| fm.crate_src_dir.clone())
+            .or_else(|| importer_crate.map(|c| c.src_dir.clone()))?;
+        return Some((src_dir, segs[1..].to_vec()));
     }
     if importer_crate
         .and_then(|c| c.pkg_ident.as_deref())
         .is_some_and(|p| p == first)
     {
-        return Some(segs[1..].to_vec());
+        let src_dir = importer_crate?.src_dir.clone();
+        return Some((src_dir, segs[1..].to_vec()));
     }
     if first == "self" {
-        let mut base = file_mod?.segments.clone();
+        let fm = file_mod?;
+        let mut base = fm.segments.clone();
         base.extend(segs[1..].iter().cloned());
-        return Some(base);
+        return Some((fm.crate_src_dir.clone(), base));
     }
     if first == "super" {
-        let mut base = file_mod?.segments.clone();
+        let fm = file_mod?;
+        let mut base = fm.segments.clone();
         let mut idx = 0;
         while idx < segs.len() && segs[idx] == "super" {
             if base.is_empty() {
@@ -234,20 +240,36 @@ pub(super) fn resolve_rust_segs(
             idx += 1;
         }
         base.extend(segs[idx..].iter().cloned());
-        return Some(base);
+        return Some((fm.crate_src_dir.clone(), base));
     }
     // Unqualified child path from crate root (`use foo::bar;` inside src/lib.rs or src/main.rs).
     if let Some(fm) = file_mod {
         let mut base = fm.segments.clone();
         base.extend(segs.iter().cloned());
-        return Some(base);
+        return Some((fm.crate_src_dir.clone(), base));
     }
     None
 }
 
-// Helper to compare Option<Vec<String>> directly with Option<&[String]> cleanly:
-pub(super) fn opt_vec_eq_slice(a: Option<Vec<String>>, b: Option<&[String]>) -> bool {
-    a.as_deref() == b
+pub(super) fn resolved_matches_mod(
+    resolved: Option<&(String, Vec<String>)>,
+    target: &RustModPath,
+) -> bool {
+    resolved.is_some_and(|(src, segs)| {
+        src == &target.crate_src_dir && segs.as_slice() == target.segments.as_slice()
+    })
+}
+
+pub(super) fn resolved_in_or_under_mod(
+    resolved: Option<&(String, Vec<String>)>,
+    target: &RustModPath,
+) -> bool {
+    resolved.is_some_and(|(src, segs)| {
+        src == &target.crate_src_dir
+            && (segs.as_slice() == target.segments.as_slice()
+                || (segs.len() > target.segments.len()
+                    && segs[..segs.len() - 1] == target.segments[..]))
+    })
 }
 
 // ---------------------------------------------------------------------------
@@ -923,6 +945,12 @@ pub(super) fn append_dissolved_body_edit(
         "\n"
     };
     let dissolved_body = prepare_dissolved_body(ctx);
+    let normalized_body = dissolved_body.replace("\r\n", "\n");
+    let dissolved_body = if eol == "\r\n" {
+        normalized_body.replace('\n', "\r\n")
+    } else {
+        normalized_body
+    };
     let prefix = if to_live.guarded.text.ends_with('\n') {
         eol.to_string()
     } else {
@@ -940,31 +968,73 @@ pub(super) fn append_dissolved_body_edit(
 }
 
 pub(super) fn has_non_import_def(lang: CodeLang, root: Node<'_>, bytes: &[u8], name: &str) -> bool {
-    let mut stack = vec![root];
-    while let Some(node) = stack.pop() {
-        if is_decl_identifier(node) && node_text(node, bytes) == name {
+    let mut cur = root.walk();
+    for ch in root.children(&mut cur) {
+        if node_is_top_non_import_def(lang, ch, bytes, name) {
             return true;
-        }
-        if lang == CodeLang::Python
-            && node.kind() == "assignment"
-            && let Some(left) = node.child_by_field_name("left")
-            && node_text(left, bytes) == name
-        {
-            return true;
-        }
-        if matches!(lang, CodeLang::Ts | CodeLang::Tsx | CodeLang::Js)
-            && node.kind() == "variable_declarator"
-            && let Some(n) = node.child_by_field_name("name")
-            && node_text(n, bytes) == name
-        {
-            return true;
-        }
-        let mut cur = node.walk();
-        for ch in node.children(&mut cur) {
-            stack.push(ch);
         }
     }
     false
+}
+
+pub(super) fn node_is_top_non_import_def(
+    lang: CodeLang,
+    node: Node<'_>,
+    bytes: &[u8],
+    name: &str,
+) -> bool {
+    if matches!(lang, CodeLang::Ts | CodeLang::Tsx | CodeLang::Js)
+        && node.kind() == "export_statement"
+    {
+        let mut cur = node.walk();
+        return node
+            .children(&mut cur)
+            .any(|ch| node_is_top_non_import_def(lang, ch, bytes, name));
+    }
+    if matches!(lang, CodeLang::Ts | CodeLang::Tsx | CodeLang::Js)
+        && matches!(node.kind(), "lexical_declaration" | "variable_declaration")
+    {
+        let mut cur = node.walk();
+        return node.children(&mut cur).any(|ch| {
+            ch.kind() == "variable_declarator"
+                && ch
+                    .child_by_field_name("name")
+                    .is_some_and(|n| node_text(n, bytes) == name)
+        });
+    }
+    if lang == CodeLang::Python && node.kind() == "expression_statement" {
+        let mut cur = node.walk();
+        return node.children(&mut cur).any(|ch| {
+            ch.kind() == "assignment"
+                && ch
+                    .child_by_field_name("left")
+                    .is_some_and(|left| node_text(left, bytes) == name)
+        });
+    }
+    if lang == CodeLang::Python
+        && node.kind() == "assignment"
+        && node
+            .child_by_field_name("left")
+            .is_some_and(|left| node_text(left, bytes) == name)
+    {
+        return true;
+    }
+    if lang == CodeLang::Go
+        && matches!(
+            node.kind(),
+            "type_declaration" | "const_declaration" | "var_declaration"
+        )
+    {
+        let mut cur = node.walk();
+        return node.children(&mut cur).any(|ch| {
+            ch.child_by_field_name("name")
+                .is_some_and(|n| node_text(n, bytes) == name)
+        });
+    }
+    is_top_decl_kind(node.kind())
+        && node
+            .child_by_field_name("name")
+            .is_some_and(|n| node_text(n, bytes) == name)
 }
 
 pub(super) fn has_rust_child_modules(rel: &str, files: &[String]) -> bool {
@@ -1205,8 +1275,10 @@ pub(super) fn rust_file_mentions_item_from_mod(
                 .collect();
             if segs.len() >= 2
                 && segs.last().is_some_and(|s| s == item)
-                && resolve_rust_segs(&segs[..segs.len() - 1], file_mod, importer_crate).as_deref()
-                    == Some(target_mod.segments.as_slice())
+                && resolved_matches_mod(
+                    resolve_rust_segs(&segs[..segs.len() - 1], file_mod, importer_crate).as_ref(),
+                    target_mod,
+                )
             {
                 return true;
             }
@@ -1231,11 +1303,18 @@ pub(super) fn check_import_cycle_after_rewrite(
     let from_norm = spec.from_norm;
     let to_norm = spec.to_norm;
     let is_dissolve = spec.is_dissolve;
-    let mod_to_file: HashMap<Vec<String>, String> = files
+    let mod_to_file: HashMap<(String, Vec<String>), String> = files
         .iter()
-        .filter_map(|f| rust_module_path(crates, f).map(|m| (m.segments, f.clone())))
+        .filter_map(|f| {
+            rust_module_path(crates, f).map(|m| ((m.crate_src_dir, m.segments), f.clone()))
+        })
         .collect();
     let js_set: HashSet<&str> = files.iter().map(String::as_str).collect();
+    let py_set: HashSet<&str> = files
+        .iter()
+        .filter(|f| f.ends_with(".py"))
+        .map(String::as_str)
+        .collect();
     let py_to_file: HashMap<String, String> = files
         .iter()
         .filter(|f| f.ends_with(".py"))
@@ -1293,14 +1372,17 @@ pub(super) fn check_import_cycle_after_rewrite(
                         && let Some(arg) = node.child_by_field_name("argument")
                     {
                         for segs in extract_rust_use_targets(arg, live.bytes(), &[]) {
-                            let resolved = resolve_rust_segs(&segs, file_mod.as_ref(), imp_crate);
-                            if let Some(abs) = resolved {
+                            if let Some((crate_src, abs)) =
+                                resolve_rust_segs(&segs, file_mod.as_ref(), imp_crate)
+                            {
                                 // Check full path or parent module if path points to item inside module.
-                                let target_file = mod_to_file.get(&abs).or_else(|| {
-                                    (abs.len() >= 2)
-                                        .then(|| &abs[..abs.len() - 1])
-                                        .and_then(|p| mod_to_file.get(p))
-                                });
+                                let target_file = mod_to_file
+                                    .get(&(crate_src.clone(), abs.clone()))
+                                    .or_else(|| {
+                                        (abs.len() >= 2)
+                                            .then(|| (crate_src, abs[..abs.len() - 1].to_vec()))
+                                            .and_then(|k| mod_to_file.get(&k))
+                                    });
                                 if let Some(tf) = target_file {
                                     let dst = remap(tf.clone());
                                     if !(is_dissolve && dst == src) && dst != src {
@@ -1338,12 +1420,45 @@ pub(super) fn check_import_cycle_after_rewrite(
                         && let Some(mnode) = node.child_by_field_name("module_name")
                     {
                         let mtxt = node_text(mnode, live.bytes());
-                        let tf = resolve_python_from(dir, mtxt)
+                        let tf = resolve_python_from_in_files(dir, mtxt, |c| py_set.contains(c))
                             .or_else(|| py_to_file.get(mtxt).cloned());
                         if let Some(tf) = tf {
                             let dst = remap(tf);
                             if !(is_dissolve && dst == src) && dst != src {
                                 edges.entry(src.clone()).or_default().insert(dst);
+                            }
+                        }
+                        // Also resolve `from . import mod` / `from pkg import submod` to submodule files.
+                        let mut cur = node.walk();
+                        for ch in node.children(&mut cur) {
+                            if ch == mnode {
+                                continue;
+                            }
+                            let imp_name = if ch.kind() == "dotted_name" {
+                                Some(node_text(ch, live.bytes()))
+                            } else if ch.kind() == "aliased_import" {
+                                ch.child_by_field_name("name")
+                                    .map(|n| node_text(n, live.bytes()))
+                            } else {
+                                None
+                            };
+                            if let Some(name) = imp_name {
+                                let sub_spec = if mtxt.ends_with('.') {
+                                    format!("{mtxt}{name}")
+                                } else {
+                                    format!("{mtxt}.{name}")
+                                };
+                                let sub_tf = resolve_python_from_in_files(dir, &sub_spec, |c| {
+                                    py_set.contains(c)
+                                })
+                                .filter(|cand| py_set.contains(cand.as_str()))
+                                .or_else(|| py_to_file.get(&sub_spec).cloned());
+                                if let Some(tf) = sub_tf {
+                                    let dst = remap(tf);
+                                    if !(is_dissolve && dst == src) && dst != src {
+                                        edges.entry(src.clone()).or_default().insert(dst);
+                                    }
+                                }
                             }
                         }
                     }
@@ -1537,9 +1652,22 @@ pub(super) fn plan_rust_mod_updates_on_move(
                 continue;
             };
             let ptree = parse_tree(CodeLang::Rust, &plive.guarded.rel_path, &plive.guarded.text)?;
-            if let Some(((sb, eb, line), vis)) =
-                find_rust_mod_name_span(ptree.root_node(), plive.bytes(), old_name)
+            if let Some(RustModDecl { span, vis, attrs }) =
+                find_rust_mod_decl(ptree.root_node(), plive.bytes(), old_name)
+                && let Some(((sb, eb, line), _)) =
+                    find_rust_mod_name_span(ptree.root_node(), plive.bytes(), old_name)
             {
+                if attrs.iter().any(|a| a.starts_with("#[path")) {
+                    conflicts.push(RefactorConflict::at(
+                        "path_attribute",
+                        pf.as_str(),
+                        Some(span.2),
+                        format!("`mod {old_name};` has a `#[path]` attribute; move it by hand"),
+                    ));
+                }
+                if captured_attrs.is_empty() {
+                    captured_attrs = attrs;
+                }
                 if !vis.is_empty() {
                     captured_vis = vis;
                 }
@@ -1553,10 +1681,11 @@ pub(super) fn plan_rust_mod_updates_on_move(
                 });
             }
         }
+        let eol = "\n";
         let mod_decl = if captured_vis.is_empty() {
-            format!("pub mod {new_name};\n")
+            format_moved_mod_decl("pub", &captured_attrs, new_name, eol)
         } else {
-            format!("{captured_vis} mod {new_name};\n")
+            format_moved_mod_decl(&captured_vis, &captured_attrs, new_name, eol)
         };
         created_files.insert(new_mod_rs, mod_decl);
         return Ok(());
@@ -1609,7 +1738,14 @@ pub(super) fn plan_rust_mod_updates_on_move(
             return Ok(());
         };
         let ntree = parse_tree(CodeLang::Rust, &nlive.guarded.rel_path, &nlive.guarded.text)?;
-        if find_rust_mod_decl(ntree.root_node(), nlive.bytes(), new_name).is_none() {
+        if let Some(inline_line) = has_inline_rust_mod(ntree.root_node(), nlive.bytes(), new_name) {
+            conflicts.push(RefactorConflict::at(
+                "name_collision",
+                npf,
+                Some(inline_line),
+                format!("`{npf}` already defines an inline `mod {new_name} {{ ... }}` at line {inline_line}"),
+            ));
+        } else if find_rust_mod_decl(ntree.root_node(), nlive.bytes(), new_name).is_none() {
             let eol = if nlive.guarded.text.contains("\r\n") {
                 "\r\n"
             } else {
@@ -1643,6 +1779,21 @@ pub(super) fn plan_rust_mod_updates_on_move(
         ));
     }
     Ok(())
+}
+
+pub(super) fn has_inline_rust_mod(root: Node<'_>, bytes: &[u8], name: &str) -> Option<usize> {
+    let mut cur = root.walk();
+    for ch in root.children(&mut cur) {
+        if ch.kind() == "mod_item"
+            && ch.child_by_field_name("body").is_some()
+            && ch
+                .child_by_field_name("name")
+                .is_some_and(|n| node_text(n, bytes) == name)
+        {
+            return Some(ch.start_position().row + 1);
+        }
+    }
+    None
 }
 
 pub(super) fn find_rust_mod_name_span(
@@ -1934,6 +2085,111 @@ pub(super) fn rewrite_moved_file_contents(
     Ok(apply_text_edits(text, edits))
 }
 
+pub(super) fn filter_rust_use_node(
+    node: Node<'_>,
+    prefix: &[String],
+    bytes: &[u8],
+    should_remove: &impl Fn(&[String]) -> bool,
+) -> (Option<String>, bool) {
+    match node.kind() {
+        "scoped_use_list" => {
+            let Some(p) = node.child_by_field_name("path") else {
+                return (Some(node_text(node, bytes).to_string()), false);
+            };
+            let mut segs = prefix.to_vec();
+            extend_rust_path_segs(p, bytes, &mut segs);
+            if should_remove(&segs) {
+                return (None, true);
+            }
+            let Some(list) = node.child_by_field_name("list") else {
+                return (Some(node_text(node, bytes).to_string()), false);
+            };
+            let mut kept = Vec::new();
+            let mut any_removed = false;
+            let mut cur = list.walk();
+            for ch in list.children(&mut cur) {
+                if !matches!(ch.kind(), "{" | "}" | ",") {
+                    let (k, rem) = filter_rust_use_node(ch, &segs, bytes, should_remove);
+                    any_removed |= rem;
+                    if let Some(s) = k {
+                        kept.push(s);
+                    }
+                }
+            }
+            if !any_removed {
+                return (Some(node_text(node, bytes).to_string()), false);
+            }
+            if kept.is_empty() {
+                (None, true)
+            } else {
+                (
+                    Some(format!("{}::{{{}}}", node_text(p, bytes), kept.join(", "))),
+                    true,
+                )
+            }
+        }
+        "use_list" => {
+            let mut kept = Vec::new();
+            let mut any_removed = false;
+            let mut cur = node.walk();
+            for ch in node.children(&mut cur) {
+                if !matches!(ch.kind(), "{" | "}" | ",") {
+                    let (k, rem) = filter_rust_use_node(ch, prefix, bytes, should_remove);
+                    any_removed |= rem;
+                    if let Some(s) = k {
+                        kept.push(s);
+                    }
+                }
+            }
+            if !any_removed {
+                return (Some(node_text(node, bytes).to_string()), false);
+            }
+            if kept.is_empty() {
+                (None, true)
+            } else {
+                (Some(format!("{{{}}}", kept.join(", "))), true)
+            }
+        }
+        "use_as_clause" => {
+            if let Some(p) = node.child_by_field_name("path") {
+                let mut segs = prefix.to_vec();
+                extend_rust_path_segs(p, bytes, &mut segs);
+                if should_remove(&segs) {
+                    return (None, true);
+                }
+            }
+            (Some(node_text(node, bytes).to_string()), false)
+        }
+        "use_wildcard" => {
+            let mut segs = prefix.to_vec();
+            let mut cur = node.walk();
+            for ch in node.children(&mut cur) {
+                if matches!(
+                    ch.kind(),
+                    "scoped_identifier" | "identifier" | "crate" | "super" | "self"
+                ) {
+                    extend_rust_path_segs(ch, bytes, &mut segs);
+                }
+            }
+            if should_remove(&segs) {
+                (None, true)
+            } else {
+                (Some(node_text(node, bytes).to_string()), false)
+            }
+        }
+        "scoped_identifier" | "identifier" | "self" => {
+            let mut segs = prefix.to_vec();
+            extend_rust_path_segs(node, bytes, &mut segs);
+            if should_remove(&segs) {
+                (None, true)
+            } else {
+                (Some(node_text(node, bytes).to_string()), false)
+            }
+        }
+        _ => (Some(node_text(node, bytes).to_string()), false),
+    }
+}
+
 pub(super) fn prepare_dissolved_body(ctx: &DissolveBodyCtx<'_>) -> String {
     let lang = ctx.lang;
     let from_tree = ctx.from_tree;
@@ -1943,9 +2199,10 @@ pub(super) fn prepare_dissolved_body(ctx: &DissolveBodyCtx<'_>) -> String {
     let old_mod = ctx.old_mod;
     let new_mod = ctx.new_mod;
     let crates = ctx.crates;
-    let mut skip_spans: Vec<(usize, usize)> = Vec::new();
+    let mut replacements: Vec<(usize, usize, String)> = Vec::new();
     let to_mod_dot = python_module_name(to_norm);
     let from_dir = from_norm.rsplit_once('/').map_or("", |(d, _)| d);
+    let to_dir = to_norm.rsplit_once('/').map_or("", |(d, _)| d);
     let crate_ref = rust_crate_for_file(crates, from_norm);
 
     if matches!(lang, CodeLang::Ts | CodeLang::Tsx | CodeLang::Js) {
@@ -1954,11 +2211,8 @@ pub(super) fn prepare_dissolved_body(ctx: &DissolveBodyCtx<'_>) -> String {
             if resolve_relative_js_import(from_norm, spec, |c| c == to_norm).is_some()
                 && let Some(stmt) = src.parent()
             {
-                skip_spans.push(expand_to_full_line(
-                    from_live.bytes(),
-                    stmt.start_byte(),
-                    stmt.end_byte(),
-                ));
+                let sp = expand_to_full_line(from_live.bytes(), stmt.start_byte(), stmt.end_byte());
+                replacements.push((sp.0, sp.1, String::new()));
             }
         }
     }
@@ -1971,19 +2225,25 @@ pub(super) fn prepare_dissolved_body(ctx: &DissolveBodyCtx<'_>) -> String {
                     && let Some(arg) = ch.child_by_field_name("argument")
                     && let Some(nm) = new_mod
                 {
-                    let targets = extract_rust_use_targets(arg, from_live.bytes(), &[]);
-                    if !targets.is_empty()
-                        && targets.iter().all(|segs| {
-                            let res = resolve_rust_segs(segs, old_mod, crate_ref);
-                            opt_vec_eq_slice(res.clone(), Some(nm.segments.as_slice()))
-                                || (res.as_ref().is_some_and(|v| {
-                                    v.len() >= 2 && v[..v.len() - 1] == nm.segments
-                                }))
-                        })
-                    {
-                        let sp =
-                            expand_to_full_line(from_live.bytes(), ch.start_byte(), ch.end_byte());
-                        skip_spans.push(sp);
+                    let should_rm = |segs: &[String]| {
+                        let res = resolve_rust_segs(segs, old_mod, crate_ref);
+                        resolved_matches_mod(res.as_ref(), nm)
+                            || (!nm.segments.is_empty()
+                                && resolved_in_or_under_mod(res.as_ref(), nm))
+                    };
+                    let (kept, any_removed) =
+                        filter_rust_use_node(arg, &[], from_live.bytes(), &should_rm);
+                    if any_removed {
+                        if let Some(kept_expr) = kept {
+                            replacements.push((arg.start_byte(), arg.end_byte(), kept_expr));
+                        } else {
+                            let sp = expand_to_full_line(
+                                from_live.bytes(),
+                                ch.start_byte(),
+                                ch.end_byte(),
+                            );
+                            replacements.push((sp.0, sp.1, String::new()));
+                        }
                     }
                 }
             }
@@ -1997,19 +2257,74 @@ pub(super) fn prepare_dissolved_body(ctx: &DissolveBodyCtx<'_>) -> String {
                         || node_text(mnode, from_live.bytes()) == to_mod_dot)
                 {
                     let sp = expand_to_full_line(from_live.bytes(), ch.start_byte(), ch.end_byte());
-                    skip_spans.push(sp);
+                    replacements.push((sp.0, sp.1, String::new()));
                 }
             }
             CodeLang::Go | CodeLang::Java => {}
         }
     }
 
-    let replacements: Vec<(usize, usize, String)> = skip_spans
-        .into_iter()
-        .map(|(s, e)| (s, e, String::new()))
-        .collect();
     let cleaned = apply_raw_replacements(&from_live.guarded.text, replacements);
-    cleaned.trim_start_matches(['\r', '\n']).to_string()
+    let trimmed = cleaned
+        .trim_start_matches('\u{feff}')
+        .trim_start_matches(['\r', '\n'])
+        .to_string();
+    match lang {
+        CodeLang::Rust => rewrite_moved_file_contents(
+            Some(lang),
+            &trimmed,
+            from_norm,
+            to_norm,
+            old_mod,
+            new_mod,
+            &mut Vec::new(),
+        )
+        .unwrap_or(trimmed),
+        CodeLang::Ts | CodeLang::Tsx | CodeLang::Js if from_dir != to_dir => {
+            rewrite_moved_file_contents(
+                Some(lang),
+                &trimmed,
+                from_norm,
+                to_norm,
+                None,
+                None,
+                &mut Vec::new(),
+            )
+            .unwrap_or(trimmed)
+        }
+        CodeLang::Python if from_dir != to_dir => {
+            rewrite_dissolved_python_relative_imports(&trimmed, from_dir, to_dir)
+        }
+        _ => trimmed,
+    }
+}
+
+pub(super) fn rewrite_dissolved_python_relative_imports(
+    text: &str,
+    from_dir: &str,
+    to_dir: &str,
+) -> String {
+    let Ok(tree) = parse_tree(CodeLang::Python, "dissolve.py", text) else {
+        return text.to_string();
+    };
+    let bytes = text.as_bytes();
+    let mut edits = Vec::new();
+    walk_ast(tree.root_node(), |node| {
+        if node.kind() == "import_from_statement" {
+            if let Some(mnode) = node.child_by_field_name("module_name") {
+                let mtxt = node_text(mnode, bytes);
+                if mtxt.starts_with('.')
+                    && let Some(target_py) = resolve_python_from(from_dir, mtxt)
+                {
+                    let new_spec = make_python_relative_import(to_dir, &target_py);
+                    edits.push(node_text_edit(mnode, bytes, new_spec));
+                }
+            }
+            return false;
+        }
+        true
+    });
+    apply_text_edits(text, edits)
 }
 
 pub(super) fn remove_self_dissolved_rust_refs(
@@ -2029,27 +2344,27 @@ pub(super) fn remove_self_dissolved_rust_refs(
             }
             "use_declaration" => {
                 if let Some(arg) = node.child_by_field_name("argument") {
-                    let targets = extract_rust_use_targets(arg, bytes, &[]);
-                    if !targets.is_empty()
-                        && targets.iter().all(|segs| {
-                            let res = resolve_rust_segs(segs, to_mod, crate_ref);
-                            opt_vec_eq_slice(res.clone(), Some(old_mod.segments.as_slice()))
-                                || res.as_ref().is_some_and(|v| {
-                                    v.len() >= 2 && v[..v.len() - 1] == old_mod.segments
-                                })
-                        })
-                    {
-                        let (sb, eb) =
-                            expand_to_full_line(bytes, node.start_byte(), node.end_byte());
-                        out.push(TextEdit {
-                            start_byte: sb,
-                            end_byte: eb,
-                            line: node.start_position().row + 1,
-                            old_text: std::str::from_utf8(&bytes[sb..eb])
-                                .unwrap_or("")
-                                .to_string(),
-                            new_text: String::new(),
-                        });
+                    let should_rm = |segs: &[String]| {
+                        let res = resolve_rust_segs(segs, to_mod, crate_ref);
+                        resolved_in_or_under_mod(res.as_ref(), old_mod)
+                    };
+                    let (kept, any_removed) = filter_rust_use_node(arg, &[], bytes, &should_rm);
+                    if any_removed {
+                        if let Some(kept_expr) = kept {
+                            out.push(node_text_edit(arg, bytes, kept_expr));
+                        } else {
+                            let (sb, eb) =
+                                expand_to_full_line(bytes, node.start_byte(), node.end_byte());
+                            out.push(TextEdit {
+                                start_byte: sb,
+                                end_byte: eb,
+                                line: node.start_position().row + 1,
+                                old_text: std::str::from_utf8(&bytes[sb..eb])
+                                    .unwrap_or("")
+                                    .to_string(),
+                                new_text: String::new(),
+                            });
+                        }
                         continue;
                     }
                 }
@@ -2068,9 +2383,9 @@ pub(super) fn remove_self_dissolved_rust_refs(
                 if segs.len() > old_mod.segments.len() {
                     // Check if prefix resolves to `old_mod` -> strip qualifier down to trailing item!
                     for split in 1..segs.len() {
-                        if opt_vec_eq_slice(
-                            resolve_rust_segs(&segs[..split], to_mod, crate_ref),
-                            Some(old_mod.segments.as_slice()),
+                        if resolved_matches_mod(
+                            resolve_rust_segs(&segs[..split], to_mod, crate_ref).as_ref(),
+                            old_mod,
                         ) {
                             let tail_start = nodes[split].start_byte();
                             let sb = node.start_byte();
@@ -2224,7 +2539,16 @@ pub(super) fn rewrite_rust_imports(
         if node.kind() == "use_declaration"
             && let Some(arg) = node.child_by_field_name("argument")
         {
-            rewrite_rust_use_mod_prefix(arg, &[], &rw_ctx, &mut module_aliases, &mut file_edits);
+            if !try_split_grouped_rust_use(node, arg, &rw_ctx, &mut module_aliases, &mut file_edits)
+            {
+                rewrite_rust_use_mod_prefix(
+                    arg,
+                    &[],
+                    &rw_ctx,
+                    &mut module_aliases,
+                    &mut file_edits,
+                );
+            }
             return false;
         }
         if matches!(node.kind(), "scoped_identifier" | "scoped_type_identifier")
@@ -2336,20 +2660,18 @@ pub(super) fn rewrite_python_imports(
 ) -> Vec<TextEdit> {
     let mut file_edits = Vec::new();
     let imp_dir = importer_path.rsplit_once('/').map_or("", |(d, _)| d);
+    let mut unaliased_dotted = false;
     let mut stack = vec![root];
     while let Some(node) = stack.pop() {
         match node.kind() {
             "import_statement" => {
                 let mut cur = node.walk();
                 for ch in node.children(&mut cur) {
-                    let name_node = if ch.kind() == "dotted_name" {
-                        Some(ch)
-                    } else if ch.kind() == "aliased_import" {
-                        ch.child_by_field_name("name")
-                    } else {
-                        None
-                    };
-                    if let Some(nn) = name_node
+                    if ch.kind() == "dotted_name" && node_text(ch, bytes) == from_dot {
+                        unaliased_dotted = true;
+                        file_edits.push(node_text_edit(ch, bytes, to_dot.to_string()));
+                    } else if ch.kind() == "aliased_import"
+                        && let Some(nn) = ch.child_by_field_name("name")
                         && node_text(nn, bytes) == from_dot
                     {
                         file_edits.push(node_text_edit(nn, bytes, to_dot.to_string()));
@@ -2359,9 +2681,8 @@ pub(super) fn rewrite_python_imports(
             "import_from_statement" => {
                 if let Some(mnode) = node.child_by_field_name("module_name") {
                     let mtxt = node_text(mnode, bytes);
-                    if mtxt == from_dot
-                        || resolve_python_from(imp_dir, mtxt).as_deref() == Some(from_norm)
-                    {
+                    let resolved = resolve_python_from_in_files(imp_dir, mtxt, |c| c == from_norm);
+                    if mtxt == from_dot || resolved.as_deref() == Some(from_norm) {
                         let new_mod_txt = if mtxt.starts_with('.') {
                             make_python_relative_import(imp_dir, to_norm)
                         } else {
@@ -2379,7 +2700,241 @@ pub(super) fn rewrite_python_imports(
             }
         }
     }
+    if unaliased_dotted && from_dot != to_dot {
+        walk_ast(root, |node| {
+            if matches!(node.kind(), "import_statement" | "import_from_statement") {
+                return false;
+            }
+            if node.kind() == "attribute" && node_text(node, bytes) == from_dot {
+                file_edits.push(node_text_edit(node, bytes, to_dot.to_string()));
+                return false;
+            }
+            true
+        });
+    }
     file_edits
+}
+
+pub(super) fn try_split_grouped_rust_use(
+    use_node: Node<'_>,
+    arg: Node<'_>,
+    ctx: &RustModRewriteCtx<'_>,
+    module_aliases: &mut HashSet<String>,
+    out: &mut Vec<TextEdit>,
+) -> bool {
+    if !matches!(arg.kind(), "scoped_use_list" | "use_list") {
+        return false;
+    }
+    let bytes = ctx.bytes;
+    let (kept, extracted) = split_rust_use_node(arg, &[], ctx, module_aliases);
+    if extracted.is_empty() {
+        return false;
+    }
+    let vis_prefix = use_node
+        .children(&mut use_node.walk())
+        .find(|c| c.kind() == "visibility_modifier")
+        .map(|v| format!("{} ", node_text(v, bytes)))
+        .unwrap_or_default();
+    let line_start = bytes[..use_node.start_byte()]
+        .iter()
+        .rposition(|&b| b == b'\n')
+        .map_or(0, |p| p + 1);
+    let indent = std::str::from_utf8(&bytes[line_start..use_node.start_byte()])
+        .unwrap_or("")
+        .chars()
+        .take_while(|c| *c == ' ' || *c == '\t')
+        .collect::<String>();
+    let eol = if bytes.windows(2).any(|w| w == b"\r\n") {
+        "\r\n"
+    } else {
+        "\n"
+    };
+    let mut lines = Vec::new();
+    if let Some(k) = kept {
+        lines.push(format!("{vis_prefix}use {k};"));
+    }
+    for ext in extracted {
+        if lines.is_empty() {
+            lines.push(format!("{vis_prefix}use {ext};"));
+        } else {
+            lines.push(format!("{indent}{vis_prefix}use {ext};"));
+        }
+    }
+    out.push(node_text_edit(use_node, bytes, lines.join(eol)));
+    true
+}
+
+pub(super) fn split_rust_use_node(
+    node: Node<'_>,
+    prefix: &[String],
+    ctx: &RustModRewriteCtx<'_>,
+    module_aliases: &mut HashSet<String>,
+) -> (Option<String>, Vec<String>) {
+    let bytes = ctx.bytes;
+    let new_mod_path = || {
+        format_rust_mod_replacement(
+            &[String::from("crate")],
+            &[],
+            ctx.new_mod,
+            ctx.file_mod,
+            ctx.crate_ref,
+        )
+    };
+    match node.kind() {
+        "scoped_use_list" => {
+            let Some(p) = node.child_by_field_name("path") else {
+                return (Some(node_text(node, bytes).to_string()), vec![]);
+            };
+            let mut segs = prefix.to_vec();
+            extend_rust_path_segs(p, bytes, &mut segs);
+            if resolved_matches_mod(
+                resolve_rust_segs(&segs, ctx.file_mod, ctx.crate_ref).as_ref(),
+                ctx.old_mod,
+            ) {
+                if prefix.is_empty() {
+                    return (Some(node_text(node, bytes).to_string()), vec![]);
+                }
+                let list_txt = node
+                    .child_by_field_name("list")
+                    .map(|l| node_text(l, bytes))
+                    .unwrap_or("{}");
+                return (None, vec![format!("{}::{list_txt}", new_mod_path())]);
+            }
+            let Some(list) = node.child_by_field_name("list") else {
+                return (Some(node_text(node, bytes).to_string()), vec![]);
+            };
+            let mut kept_items = Vec::new();
+            let mut extracted = Vec::new();
+            let mut cur = list.walk();
+            for ch in list.children(&mut cur) {
+                if !matches!(ch.kind(), "{" | "}" | ",") {
+                    let (k, ext) = split_rust_use_node(ch, &segs, ctx, module_aliases);
+                    if let Some(s) = k {
+                        kept_items.push(s);
+                    }
+                    extracted.extend(ext);
+                }
+            }
+            if extracted.is_empty() {
+                return (Some(node_text(node, bytes).to_string()), vec![]);
+            }
+            let kept = if kept_items.is_empty() {
+                None
+            } else {
+                Some(format!(
+                    "{}::{{{}}}",
+                    node_text(p, bytes),
+                    kept_items.join(", ")
+                ))
+            };
+            (kept, extracted)
+        }
+        "use_list" => {
+            let mut kept_items = Vec::new();
+            let mut extracted = Vec::new();
+            let mut cur = node.walk();
+            for ch in node.children(&mut cur) {
+                if !matches!(ch.kind(), "{" | "}" | ",") {
+                    let (k, ext) = split_rust_use_node(ch, prefix, ctx, module_aliases);
+                    if let Some(s) = k {
+                        kept_items.push(s);
+                    }
+                    extracted.extend(ext);
+                }
+            }
+            if extracted.is_empty() {
+                return (Some(node_text(node, bytes).to_string()), vec![]);
+            }
+            let kept = if kept_items.is_empty() {
+                None
+            } else {
+                Some(format!("{{{}}}", kept_items.join(", ")))
+            };
+            (kept, extracted)
+        }
+        "use_as_clause" => {
+            if let Some(p) = node.child_by_field_name("path") {
+                let mut segs = prefix.to_vec();
+                extend_rust_path_segs(p, bytes, &mut segs);
+                for split in 1..=segs.len() {
+                    if resolved_matches_mod(
+                        resolve_rust_segs(&segs[..split], ctx.file_mod, ctx.crate_ref).as_ref(),
+                        ctx.old_mod,
+                    ) && !prefix.is_empty()
+                    {
+                        let alias = node
+                            .child_by_field_name("alias")
+                            .map(|a| node_text(a, bytes))
+                            .unwrap_or("");
+                        let base = new_mod_path();
+                        let path_str = if split < segs.len() {
+                            format!("{base}::{}", segs[split..].join("::"))
+                        } else {
+                            base
+                        };
+                        return (None, vec![format!("{path_str} as {alias}")]);
+                    }
+                }
+            }
+            (Some(node_text(node, bytes).to_string()), vec![])
+        }
+        "use_wildcard" => {
+            if !prefix.is_empty() {
+                let mut segs = prefix.to_vec();
+                let mut cur = node.walk();
+                for ch in node.children(&mut cur) {
+                    if matches!(
+                        ch.kind(),
+                        "scoped_identifier" | "identifier" | "crate" | "super" | "self"
+                    ) {
+                        extend_rust_path_segs(ch, bytes, &mut segs);
+                    }
+                }
+                for split in 1..=segs.len() {
+                    if resolved_matches_mod(
+                        resolve_rust_segs(&segs[..split], ctx.file_mod, ctx.crate_ref).as_ref(),
+                        ctx.old_mod,
+                    ) {
+                        let base = new_mod_path();
+                        let path_str = if split < segs.len() {
+                            format!("{base}::{}::*", segs[split..].join("::"))
+                        } else {
+                            format!("{base}::*")
+                        };
+                        return (None, vec![path_str]);
+                    }
+                }
+            }
+            (Some(node_text(node, bytes).to_string()), vec![])
+        }
+        "scoped_identifier" | "identifier" => {
+            let mut segs = prefix.to_vec();
+            extend_rust_path_segs(node, bytes, &mut segs);
+            if !prefix.is_empty() {
+                for split in 1..=segs.len() {
+                    if resolved_matches_mod(
+                        resolve_rust_segs(&segs[..split], ctx.file_mod, ctx.crate_ref).as_ref(),
+                        ctx.old_mod,
+                    ) {
+                        if split == segs.len()
+                            && let Some(last) = segs.last()
+                        {
+                            module_aliases.insert(last.clone());
+                        }
+                        let base = new_mod_path();
+                        let path_str = if split < segs.len() {
+                            format!("{base}::{}", segs[split..].join("::"))
+                        } else {
+                            base
+                        };
+                        return (None, vec![path_str]);
+                    }
+                }
+            }
+            (Some(node_text(node, bytes).to_string()), vec![])
+        }
+        _ => (Some(node_text(node, bytes).to_string()), vec![]),
+    }
 }
 
 pub(super) fn rewrite_rust_use_mod_prefix(
@@ -2443,9 +2998,9 @@ pub(super) fn rewrite_rust_use_mod_prefix(
             flatten_rust_path_nodes(node, &mut nodes);
             let mut full_segs = prefix.to_vec();
             extend_rust_path_segs(node, bytes, &mut full_segs);
-            if opt_vec_eq_slice(
-                resolve_rust_segs(&full_segs, ctx.file_mod, ctx.crate_ref),
-                Some(ctx.old_mod.segments.as_slice()),
+            if resolved_matches_mod(
+                resolve_rust_segs(&full_segs, ctx.file_mod, ctx.crate_ref).as_ref(),
+                ctx.old_mod,
             ) && let Some(last) = full_segs.last()
             {
                 module_aliases.insert(last.clone());
@@ -2487,9 +3042,9 @@ pub(super) fn try_rewrite_rust_nodes_prefix(
     for split in 1..=local_segs.len() {
         let mut combined = outer_prefix.to_vec();
         combined.extend(local_segs[..split].iter().cloned());
-        if opt_vec_eq_slice(
-            resolve_rust_segs(&combined, file_mod, crate_ref),
-            Some(old_mod.segments.as_slice()),
+        if resolved_matches_mod(
+            resolve_rust_segs(&combined, file_mod, crate_ref).as_ref(),
+            old_mod,
         ) {
             // Determine replacement path matching the style of the original prefix (`crate::...`, `<pkg>::...`, or bare child inside parent).
             let sb = nodes[0].start_byte();
@@ -2528,7 +3083,8 @@ pub(super) fn format_rust_mod_replacement(
 ) -> String {
     if !outer_prefix.is_empty()
         && let Some(fm) = file_mod
-        && resolve_rust_segs(outer_prefix, Some(fm), crate_ref).as_deref() == Some(&[][..])
+        && resolve_rust_segs(outer_prefix, Some(fm), crate_ref)
+            .is_some_and(|(src, segs)| src == fm.crate_src_dir && segs.is_empty())
     {
         return new_mod.segments.join("::");
     }
@@ -2672,27 +3228,42 @@ pub(super) fn python_module_name(path: &str) -> String {
 }
 
 pub(super) fn resolve_python_from(dir: &str, spec: &str) -> Option<String> {
-    if !spec.starts_with('.') {
-        let base = spec.replace('.', "/");
-        return Some(format!("{base}.py"));
-    }
-    let dots = spec.bytes().take_while(|&b| b == b'.').count();
-    let mut parts: Vec<&str> = if dir.is_empty() {
-        vec![]
+    resolve_python_from_in_files(dir, spec, |_| false)
+}
+
+pub(super) fn resolve_python_from_in_files(
+    dir: &str,
+    spec: &str,
+    mut exists: impl FnMut(&str) -> bool,
+) -> Option<String> {
+    let base = if !spec.starts_with('.') {
+        spec.replace('.', "/")
     } else {
-        dir.split('/').collect()
+        let dots = spec.bytes().take_while(|&b| b == b'.').count();
+        let mut parts: Vec<&str> = if dir.is_empty() {
+            vec![]
+        } else {
+            dir.split('/').collect()
+        };
+        for _ in 1..dots {
+            parts.pop()?;
+        }
+        let rest = &spec[dots..];
+        if !rest.is_empty() {
+            parts.extend(rest.split('.'));
+        }
+        if parts.is_empty() {
+            return None;
+        }
+        parts.join("/")
     };
-    for _ in 1..dots {
-        parts.pop()?;
+    let cand_py = format!("{base}.py");
+    let cand_init = format!("{base}/__init__.py");
+    if exists(&cand_init) && !exists(&cand_py) {
+        Some(cand_init)
+    } else {
+        Some(cand_py)
     }
-    let rest = &spec[dots..];
-    if !rest.is_empty() {
-        parts.extend(rest.split('.'));
-    }
-    if parts.is_empty() {
-        return None;
-    }
-    Some(format!("{}.py", parts.join("/")))
 }
 
 pub(super) fn make_python_relative_import(from_dir: &str, target_py: &str) -> String {
@@ -2702,7 +3273,15 @@ pub(super) fn make_python_relative_import(from_dir: &str, target_py: &str) -> St
         from_dir.split('/').collect()
     };
     let stripped = target_py.strip_suffix(".py").unwrap_or(target_py);
-    let to_parts: Vec<&str> = stripped.split('/').collect();
+    let stripped = stripped
+        .strip_suffix("/__init__")
+        .or_else(|| (stripped == "__init__").then_some(""))
+        .unwrap_or(stripped);
+    let to_parts: Vec<&str> = if stripped.is_empty() {
+        vec![]
+    } else {
+        stripped.split('/').collect()
+    };
     let mut common = 0;
     while common < from_parts.len()
         && common < to_parts.len()

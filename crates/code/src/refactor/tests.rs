@@ -1240,3 +1240,463 @@ fn validate_non_overlapping_edits_rejects_inverted_span() {
         "unexpected error: {err:#}"
     );
 }
+
+#[test]
+fn issue_754_rust_rename_updates_qualified_paths_and_turbofish_generics() {
+    let t = tempfile::tempdir().unwrap();
+    write_file(
+        t.path(),
+        "Cargo.toml",
+        "[package]\nname = \"demo\"\nversion = \"0.1.0\"\n",
+    );
+    write_file(
+        t.path(),
+        "src/helper.rs",
+        "pub struct Helper;\nimpl Helper {\n    pub const CONST: usize = 1;\n    pub fn new() -> Self { Self }\n}\npub enum MyEnum { Variant }\n",
+    );
+    write_file(
+        t.path(),
+        "src/lib.rs",
+        "pub mod helper;\nuse crate::helper::{Helper, MyEnum};\npub fn use_all() -> usize {\n    let _a = Helper::new();\n    let _b = crate::helper::Helper::CONST;\n    let _v: Vec<Helper> = Vec::<Helper>::new();\n    let _e = MyEnum::Variant;\n    Helper::CONST\n}\n",
+    );
+
+    let plan = plan_refactor(None, t.path(), RefactorKind::Rename, "Helper", "Gadget").unwrap();
+    assert!(plan.safe, "{:?}", plan.conflicts);
+    apply_plan(t.path(), None, &plan).unwrap();
+
+    let lib = fs::read_to_string(t.path().join("src/lib.rs")).unwrap();
+    assert!(lib.contains("Gadget::new()"), "{lib}");
+    assert!(lib.contains("crate::helper::Gadget::CONST"), "{lib}");
+    assert!(lib.contains("Vec<Gadget> = Vec::<Gadget>::new()"), "{lib}");
+    assert!(lib.contains("Gadget::CONST"), "{lib}");
+
+    let enum_plan =
+        plan_refactor(None, t.path(), RefactorKind::Rename, "MyEnum", "Choice").unwrap();
+    assert!(enum_plan.safe, "{:?}", enum_plan.conflicts);
+    apply_plan(t.path(), None, &enum_plan).unwrap();
+    let lib2 = fs::read_to_string(t.path().join("src/lib.rs")).unwrap();
+    assert!(lib2.contains("Choice::Variant"), "{lib2}");
+}
+
+#[test]
+fn issue_754_rust_cross_crate_same_module_name_does_not_collide() {
+    let t = tempfile::tempdir().unwrap();
+    write_file(
+        t.path(),
+        "crates/a/Cargo.toml",
+        "[package]\nname = \"crate_a\"\nversion = \"0.1.0\"\n",
+    );
+    write_file(
+        t.path(),
+        "crates/a/src/lib.rs",
+        "pub mod util;\npub fn call_a() { crate::util::helper(); }\n",
+    );
+    write_file(t.path(), "crates/a/src/util.rs", "pub fn helper() {}\n");
+
+    write_file(
+        t.path(),
+        "crates/b/Cargo.toml",
+        "[package]\nname = \"crate_b\"\nversion = \"0.1.0\"\n",
+    );
+    write_file(
+        t.path(),
+        "crates/b/src/lib.rs",
+        "pub mod util;\npub fn call_b() { crate::util::helper(); }\n",
+    );
+    write_file(t.path(), "crates/b/src/util.rs", "pub fn helper() {}\n");
+
+    let plan = plan_refactor(
+        None,
+        t.path(),
+        RefactorKind::Rename,
+        "crates/a/src/util.rs::helper",
+        "assist",
+    )
+    .unwrap();
+    assert!(plan.safe, "{:?}", plan.conflicts);
+    assert!(
+        plan.files.iter().all(|f| f.path.starts_with("crates/a/")),
+        "rename leaked into crate_b: {:?}",
+        plan.files
+    );
+
+    let mv = plan_refactor(
+        None,
+        t.path(),
+        RefactorKind::Move,
+        "crates/a/src/util.rs",
+        "crates/a/src/helpers.rs",
+    )
+    .unwrap();
+    assert!(mv.safe, "{:?}", mv.conflicts);
+    assert!(
+        mv.files.iter().all(|f| f.path.starts_with("crates/a/")),
+        "move leaked into crate_b: {:?}",
+        mv.files
+    );
+}
+
+#[test]
+fn issue_754_inner_block_does_not_leak_shadow_and_handles_scope_constructs() {
+    let t = tempfile::tempdir().unwrap();
+    write_file(
+        t.path(),
+        "src/lib.rs",
+        "fn helper() {}\nfn f(opt: Option<i32>, items: Vec<i32>) {\n    {\n        let y = 1;\n        let _ = y;\n    }\n    helper();\n    match opt {\n        Some(z) => { let _ = z; }\n        None => helper(),\n    }\n    if let Some(w) = opt {\n        let _ = w;\n    }\n    helper();\n    for k in items {\n        let _ = k;\n    }\n    helper();\n}\n",
+    );
+    // `y` is in an inner block, so renaming `helper` to `y` must succeed without false collision.
+    let plan = plan_refactor(
+        None,
+        t.path(),
+        RefactorKind::Rename,
+        "src/lib.rs::helper",
+        "y",
+    )
+    .unwrap();
+    assert!(
+        plan.safe,
+        "false inner-block shadow collision: {:?}",
+        plan.conflicts
+    );
+
+    // JS: `let y` in inner block does not leak; `var v` hoists; `catch (c)` & `{ s }` shadow.
+    let tjs = tempfile::tempdir().unwrap();
+    write_file(
+        tjs.path(),
+        "src/a.js",
+        "export function helper() {}\nexport function run(obj) {\n  if (obj) { let y = 1; }\n  helper();\n  if (obj) { var hoisted = 1; }\n  try { helper(); } catch (caught) { helper(); }\n  const { sh } = obj;\n  helper();\n}\n",
+    );
+    let js_ok = plan_refactor(
+        None,
+        tjs.path(),
+        RefactorKind::Rename,
+        "src/a.js::helper",
+        "y",
+    )
+    .unwrap();
+    assert!(
+        js_ok.safe,
+        "JS inner block `let` leaked: {:?}",
+        js_ok.conflicts
+    );
+
+    let js_var = plan_refactor(
+        None,
+        tjs.path(),
+        RefactorKind::Rename,
+        "src/a.js::helper",
+        "hoisted",
+    )
+    .unwrap();
+    assert!(!js_var.safe, "JS `var` hoisting should collide");
+
+    let js_sh = plan_refactor(
+        None,
+        tjs.path(),
+        RefactorKind::Rename,
+        "src/a.js::helper",
+        "sh",
+    )
+    .unwrap();
+    assert!(
+        !js_sh.safe,
+        "JS shorthand destructuring `{{ sh }}` should collide"
+    );
+
+    // Python comprehension variable does not leak to outer scope.
+    let tpy = tempfile::tempdir().unwrap();
+    write_file(
+        tpy.path(),
+        "mod.py",
+        "def helper():\n    return 1\ndef run(items):\n    vals = [y for y in items]\n    return helper() + len(vals)\n",
+    );
+    let py_ok = plan_refactor(
+        None,
+        tpy.path(),
+        RefactorKind::Rename,
+        "mod.py::helper",
+        "y",
+    )
+    .unwrap();
+    assert!(
+        py_ok.safe,
+        "Python comprehension var leaked: {:?}",
+        py_ok.conflicts
+    );
+}
+
+#[test]
+fn issue_754_rust_move_splits_grouped_use_and_dissolve_preserves_bom_eol_and_relative_imports() {
+    // 1. Grouped `use crate::a::{foo, other};` split on move.
+    let t = tempfile::tempdir().unwrap();
+    write_file(
+        t.path(),
+        "Cargo.toml",
+        "[package]\nname = \"demo\"\nversion = \"0.1.0\"\n",
+    );
+    write_file(
+        t.path(),
+        "src/lib.rs",
+        "pub mod a;\npub mod b;\npub mod wild;\nuse crate::a::{foo, other};\npub fn run() { foo::ping(); other::pong(); }\n",
+    );
+    write_file(
+        t.path(),
+        "src/wild.rs",
+        "use crate::a::{foo::*, other};\npub fn call() { ping(); other::pong(); }\n",
+    );
+    write_file(t.path(), "src/a/mod.rs", "pub mod foo;\npub mod other;\n");
+    write_file(t.path(), "src/a/foo.rs", "pub fn ping() {}\n");
+    write_file(t.path(), "src/a/other.rs", "pub fn pong() {}\n");
+    write_file(t.path(), "src/b/mod.rs", "");
+
+    let mv = plan_refactor(
+        None,
+        t.path(),
+        RefactorKind::Move,
+        "src/a/foo.rs",
+        "src/b/foo.rs",
+    )
+    .unwrap();
+    assert!(mv.safe, "{:?}", mv.conflicts);
+    apply_plan(t.path(), None, &mv).unwrap();
+    let lib = fs::read_to_string(t.path().join("src/lib.rs")).unwrap();
+    assert!(
+        !lib.contains("crate::a::{crate::b::foo"),
+        "corrupted grouped use: {lib}"
+    );
+    assert!(lib.contains("crate::b::foo"), "{lib}");
+    assert!(lib.contains("other"), "{lib}");
+    let wild = fs::read_to_string(t.path().join("src/wild.rs")).unwrap();
+    assert!(
+        !wild.contains("crate::a::{crate::b::foo"),
+        "corrupted grouped wildcard use: {wild}"
+    );
+    assert!(wild.contains("use crate::b::foo::*;"), "{wild}");
+    assert!(wild.contains("other"), "{wild}");
+
+    // 2. Dissolve: BOM, CRLF/LF, super::, partial grouped use, and nested fn not colliding in has_non_import_def.
+    let td = tempfile::tempdir().unwrap();
+    write_file(
+        td.path(),
+        "Cargo.toml",
+        "[package]\nname = \"demo\"\nversion = \"0.1.0\"\n",
+    );
+    write_file(
+        td.path(),
+        "src/lib.rs",
+        "pub mod a;\r\npub mod other;\r\nuse crate::{a::from_fn, other::other_fn};\r\npub fn helper() {}\r\npub fn call() { from_fn(); other_fn(); }\r\n",
+    );
+    write_file(
+        td.path(),
+        "src/a.rs",
+        "\u{feff}use crate::lib_unused;\npub fn from_fn() {\n    fn helper() {}\n    super::helper();\n}\n",
+    );
+    write_file(td.path(), "src/other.rs", "pub fn other_fn() {}\n");
+
+    let dis = plan_refactor(
+        None,
+        td.path(),
+        RefactorKind::Dissolve,
+        "src/a.rs",
+        "src/lib.rs",
+    )
+    .unwrap();
+    assert!(dis.safe, "dissolve failed: {:?}", dis.conflicts);
+    apply_plan(td.path(), None, &dis).unwrap();
+    let lib_after = fs::read_to_string(td.path().join("src/lib.rs")).unwrap();
+    assert!(
+        !lib_after.contains('\u{feff}'),
+        "BOM injected mid-file: {lib_after:?}"
+    );
+    assert!(
+        !lib_after.contains("a::from_fn"),
+        "dangling partial grouped use: {lib_after}"
+    );
+    assert!(lib_after.contains("other::other_fn"), "{lib_after}");
+
+    // 3. `#[path]` and inline `mod` collision on move.
+    let tp = tempfile::tempdir().unwrap();
+    write_file(
+        tp.path(),
+        "Cargo.toml",
+        "[package]\nname = \"demo\"\nversion = \"0.1.0\"\n",
+    );
+    write_file(tp.path(), "src/lib.rs", "#[path = \"a.rs\"]\nmod a;\n");
+    write_file(tp.path(), "src/a.rs", "pub fn f() {}\n");
+    let path_conflict = plan_refactor(
+        None,
+        tp.path(),
+        RefactorKind::Move,
+        "src/a.rs",
+        "src/sub/b.rs",
+    )
+    .unwrap();
+    assert!(!path_conflict.safe, "expected path_attribute conflict");
+
+    let ti = tempfile::tempdir().unwrap();
+    write_file(
+        ti.path(),
+        "Cargo.toml",
+        "[package]\nname = \"demo\"\nversion = \"0.1.0\"\n",
+    );
+    write_file(ti.path(), "src/lib.rs", "pub mod a;\npub mod sub;\n");
+    write_file(ti.path(), "src/a.rs", "pub fn f() {}\n");
+    write_file(ti.path(), "src/sub/mod.rs", "pub mod b {}\n");
+    let inline_conflict = plan_refactor(
+        None,
+        ti.path(),
+        RefactorKind::Move,
+        "src/a.rs",
+        "src/sub/b.rs",
+    )
+    .unwrap();
+    assert!(
+        !inline_conflict.safe,
+        "expected inline mod collision conflict"
+    );
+}
+
+#[test]
+fn issue_754_python_go_ts_import_and_overload_regressions() {
+    // 1. Python `__init__.py` resolution & dotted `import pkg.helper_mod` body refs & cycle check.
+    let tpy = tempfile::tempdir().unwrap();
+    write_file(
+        tpy.path(),
+        "pkg/__init__.py",
+        "def init_fn():\n    return 1\n",
+    );
+    write_file(
+        tpy.path(),
+        "pkg/helper_mod.py",
+        "def run():\n    return 2\n",
+    );
+    write_file(
+        tpy.path(),
+        "app.py",
+        "from pkg import init_fn\nimport pkg.helper_mod\n\ndef main():\n    return init_fn() + pkg.helper_mod.run()\n",
+    );
+    let mv_py = plan_refactor(
+        None,
+        tpy.path(),
+        RefactorKind::Move,
+        "pkg/helper_mod.py",
+        "pkg/worker.py",
+    )
+    .unwrap();
+    assert!(mv_py.safe, "{:?}", mv_py.conflicts);
+    apply_plan(tpy.path(), None, &mv_py).unwrap();
+    let app_after = fs::read_to_string(tpy.path().join("app.py")).unwrap();
+    assert!(
+        app_after.contains("pkg.worker.run()"),
+        "missed dotted body ref: {app_after}"
+    );
+
+    let ren_init = plan_refactor(
+        None,
+        tpy.path(),
+        RefactorKind::Rename,
+        "pkg/__init__.py::init_fn",
+        "boot_fn",
+    )
+    .unwrap();
+    assert!(ren_init.safe, "{:?}", ren_init.conflicts);
+    apply_plan(tpy.path(), None, &ren_init).unwrap();
+    let app_after2 = fs::read_to_string(tpy.path().join("app.py")).unwrap();
+    assert!(
+        app_after2.contains("boot_fn()"),
+        "missed __init__.py import ref: {app_after2}"
+    );
+
+    // 2. Go sibling-file package refs.
+    let tgo = tempfile::tempdir().unwrap();
+    write_file(
+        tgo.path(),
+        "pkg/a.go",
+        "package pkg\n\nfunc Helper() int { return 1 }\n",
+    );
+    write_file(
+        tgo.path(),
+        "pkg/b.go",
+        "package pkg\n\nfunc Caller() int { return Helper() }\n",
+    );
+    let ren_go = plan_refactor(
+        None,
+        tgo.path(),
+        RefactorKind::Rename,
+        "pkg/a.go::Helper",
+        "Assist",
+    )
+    .unwrap();
+    assert!(ren_go.safe, "{:?}", ren_go.conflicts);
+    apply_plan(tgo.path(), None, &ren_go).unwrap();
+    let b_go = fs::read_to_string(tgo.path().join("pkg/b.go")).unwrap();
+    assert!(
+        b_go.contains("return Assist()"),
+        "missed Go sibling ref: {b_go}"
+    );
+
+    // 3. TS & Python `@overload` defs should not fail with `ambiguous_symbol`.
+    let tts = tempfile::tempdir().unwrap();
+    write_file(
+        tts.path(),
+        "src/over.ts",
+        "export function fmt(a: string): string;\nexport function fmt(a: number): string;\nexport function fmt(a: unknown): string { return String(a); }\nexport const x = fmt(1);\n",
+    );
+    let ren_ts = plan_refactor(None, tts.path(), RefactorKind::Rename, "fmt", "formatVal").unwrap();
+    assert!(ren_ts.safe, "TS overload failed: {:?}", ren_ts.conflicts);
+    apply_plan(tts.path(), None, &ren_ts).unwrap();
+    let over_ts = fs::read_to_string(tts.path().join("src/over.ts")).unwrap();
+    assert!(
+        !over_ts.contains("function fmt("),
+        "missed TS overload decl: {over_ts}"
+    );
+    assert!(over_ts.contains("formatVal(1)"), "{over_ts}");
+
+    // 4. Python `@overload` defs should not fail with `ambiguous_symbol`.
+    let tpy_over = tempfile::tempdir().unwrap();
+    write_file(
+        tpy_over.path(),
+        "over.py",
+        "from typing import overload\n\n@overload\ndef fmt(a: str) -> str: ...\n@overload\ndef fmt(a: int) -> str: ...\ndef fmt(a):\n    return str(a)\n\nx = fmt(1)\n",
+    );
+    let ren_py_over = plan_refactor(
+        None,
+        tpy_over.path(),
+        RefactorKind::Rename,
+        "fmt",
+        "format_val",
+    )
+    .unwrap();
+    assert!(
+        ren_py_over.safe,
+        "Python overload failed: {:?}",
+        ren_py_over.conflicts
+    );
+    apply_plan(tpy_over.path(), None, &ren_py_over).unwrap();
+    let over_py = fs::read_to_string(tpy_over.path().join("over.py")).unwrap();
+    assert!(
+        !over_py.contains("def fmt("),
+        "missed Python overload decl: {over_py}"
+    );
+    assert!(over_py.contains("format_val(1)"), "{over_py}");
+
+    // 5. Python `from . import mod` cycle detection.
+    let tcyc = tempfile::tempdir().unwrap();
+    write_file(tcyc.path(), "pkg/__init__.py", "");
+    write_file(tcyc.path(), "pkg/a.py", "from . import b\n");
+    write_file(tcyc.path(), "pkg/b.py", "import pkg.c\n");
+    write_file(tcyc.path(), "pkg/c.py", "x = 1\n");
+    let cyc = plan_refactor(
+        None,
+        tcyc.path(),
+        RefactorKind::Dissolve,
+        "pkg/c.py",
+        "pkg/a.py",
+    )
+    .unwrap();
+    assert!(
+        !cyc.safe && cyc.conflicts.iter().any(|c| c.kind == "import_cycle"),
+        "expected import_cycle via `from . import b`: {:?}",
+        cyc.conflicts
+    );
+}
