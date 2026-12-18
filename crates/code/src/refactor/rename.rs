@@ -1,12 +1,13 @@
+use super::graph::{PlanFileCache, read_live_file_with_guard, validate_repo_path_with_guard};
 use super::{
     BTreeSet, CodeLang, DefEntry, FileAction, FilePlan, GraphData, HashMap, HashSet, LiveFile,
     Node, REFACTOR_PLAN_VERSION, RefactorConflict, RefactorKind, RefactorPlan, Result, RustCrate,
     RustModPath, TextEdit, Tree, blocked_plan, discover_rust_crates, extend_rust_path_segs,
     flatten_rust_path_nodes, js_import_sources, node_text, normalize_rel_path, parse_symbol_query,
-    parse_tree, python_module_name, read_live_file, resolve_python_from_in_files,
-    resolve_relative_js_import, resolve_rust_segs, resolved_matches_mod, rust_crate_for_file,
-    rust_module_path, sort_dedup_conflicts, strip_quotes, validate_identifier,
-    validate_non_overlapping_edits, validate_repo_path, walk_ast,
+    python_module_name, resolve_python_from_in_files, resolve_relative_js_import,
+    resolve_rust_segs, resolved_matches_mod, rust_crate_for_file, rust_module_path,
+    sort_dedup_conflicts, strip_quotes, validate_identifier, validate_non_overlapping_edits,
+    walk_ast,
 };
 use std::path::Path;
 
@@ -33,10 +34,20 @@ pub(super) fn plan_rename(
 ) -> Result<RefactorPlan> {
     let trimmed_to = to.trim();
     let mut conflicts = Vec::new();
+    let guard = crate::read::GuardCtx::new(root);
+    let mut plan_cache = PlanFileCache::default();
 
     // Stage 1: Resolve target symbol and validate replacement identifier & live definition file.
-    let Some(resolved) =
-        resolve_rename_target(root, canon_root, graph, target, trimmed_to, &mut conflicts)?
+    let Some(resolved) = resolve_rename_target(
+        root,
+        canon_root,
+        &guard,
+        &mut plan_cache,
+        graph,
+        target,
+        trimmed_to,
+        &mut conflicts,
+    )?
     else {
         return Ok(blocked_plan(
             RefactorKind::Rename,
@@ -51,6 +62,8 @@ pub(super) fn plan_rename(
     let (mut file_plans, cross_file_ref_count) = collect_rename_file_plans(
         root,
         canon_root,
+        &guard,
+        &mut plan_cache,
         graph,
         &resolved,
         trimmed_to,
@@ -95,9 +108,12 @@ pub(super) fn plan_rename(
     })
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(super) fn resolve_rename_target(
     root: &Path,
     canon_root: &Path,
+    guard: &crate::read::GuardCtx<'_>,
+    plan_cache: &mut PlanFileCache,
     graph: &GraphData,
     target: &str,
     trimmed_to: &str,
@@ -145,7 +161,7 @@ pub(super) fn resolve_rename_target(
     }
 
     let (def, overload_lines) = if matching.len() > 1 {
-        if let Some(ov) = resolve_overload_group(root, canon_root, &matching)? {
+        if let Some(ov) = resolve_overload_group(root, canon_root, guard, plan_cache, &matching)? {
             ov
         } else {
             let locs: Vec<String> = matching
@@ -193,18 +209,19 @@ pub(super) fn resolve_rename_target(
         return Ok(None);
     }
 
-    if let Err(c) = validate_repo_path(root, canon_root, &def.path, true) {
+    if let Err(c) = validate_repo_path_with_guard(guard, root, canon_root, &def.path, true) {
         conflicts.push(c);
         return Ok(None);
     }
-    let def_live = match read_live_file(root, &def.path) {
+    let def_live = match read_live_file_with_guard(guard, &def.path) {
         Ok(lf) => lf,
         Err(c) => {
             conflicts.push(c);
             return Ok(None);
         }
     };
-    let def_tree = parse_tree(def_lang, &def_live.guarded.rel_path, &def_live.guarded.text)?;
+    let def_tree =
+        plan_cache.parse_text(def_lang, &def_live.guarded.rel_path, &def_live.guarded.text)?;
 
     // Inspect definition AST node to determine whether it is a member and its export/visibility state.
     let def_info = inspect_definition_ast(def_lang, def_tree.root_node(), def_live.bytes(), &def);
@@ -222,6 +239,8 @@ pub(super) fn resolve_rename_target(
 pub(super) fn resolve_overload_group(
     root: &Path,
     canon_root: &Path,
+    guard: &crate::read::GuardCtx<'_>,
+    plan_cache: &mut PlanFileCache,
     matching: &[DefEntry],
 ) -> Result<Option<(DefEntry, BTreeSet<usize>)>> {
     let first_path = &matching[0].path;
@@ -234,13 +253,13 @@ pub(super) fn resolve_overload_group(
     if !matches!(lang, CodeLang::Ts | CodeLang::Tsx | CodeLang::Python) {
         return Ok(None);
     }
-    if validate_repo_path(root, canon_root, first_path, true).is_err() {
+    if validate_repo_path_with_guard(guard, root, canon_root, first_path, true).is_err() {
         return Ok(None);
     }
-    let Ok(live) = read_live_file(root, first_path) else {
+    let Ok(live) = read_live_file_with_guard(guard, first_path) else {
         return Ok(None);
     };
-    let tree = parse_tree(lang, &live.guarded.rel_path, &live.guarded.text)?;
+    let tree = plan_cache.parse_text(lang, &live.guarded.rel_path, &live.guarded.text)?;
     let bytes = live.bytes();
 
     let mut impl_def: Option<DefEntry> = None;
@@ -310,9 +329,12 @@ pub(super) fn resolve_overload_group(
     Ok(Some((chosen, lines)))
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(super) fn collect_rename_file_plans(
     root: &Path,
     canon_root: &Path,
+    guard: &crate::read::GuardCtx<'_>,
+    plan_cache: &mut PlanFileCache,
     graph: &GraphData,
     resolved: &ResolvedRenameTarget,
     trimmed_to: &str,
@@ -367,20 +389,20 @@ pub(super) fn collect_rename_file_plans(
         let (live, tree) = if path == def.path {
             (&resolved.def_live, &resolved.def_tree)
         } else {
-            if let Err(c) = validate_repo_path(root, canon_root, &path, true) {
+            if let Err(c) = validate_repo_path_with_guard(guard, root, canon_root, &path, true) {
                 if ref_lines_by_file.contains_key(&path) {
                     conflicts.push(c);
                 }
                 continue;
             }
-            let Ok(lf) = read_live_file(root, &path) else {
+            let Ok(lf) = read_live_file_with_guard(guard, &path) else {
                 continue;
             };
             // Quick prefilter: if file has no occurrences of old symbol text, skip tree-sitter parse.
             if !lf.guarded.text.contains(&def.name) && !ref_lines_by_file.contains_key(&path) {
                 continue;
             }
-            let parsed = parse_tree(lang, &lf.guarded.rel_path, &lf.guarded.text)?;
+            let parsed = plan_cache.parse_text(lang, &lf.guarded.rel_path, &lf.guarded.text)?;
             let (lf_ref, tree_ref) = owned_live_tree.insert((lf, parsed));
             (&*lf_ref, &*tree_ref)
         };

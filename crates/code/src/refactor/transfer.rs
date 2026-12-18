@@ -1,11 +1,11 @@
+use super::graph::{read_live_file_with_guard, validate_repo_path_with_guard};
 use super::{
     BTreeMap, BTreeSet, CodeLang, Context, FileAction, FilePlan, GraphData, HashMap, HashSet,
     ImportBinding, ImportMatchCtx, LiveFile, Node, ParseDepthExceeded, ParseFailure, PlanFileCache,
     REFACTOR_PLAN_VERSION, RefactorConflict, RefactorKind, RefactorPlan, Result, TextEdit, Tree,
     bail, blocked_plan, collect_file_declarations, collect_rust_use_def_refs, dir_of,
-    is_top_decl_kind, node_text, normalize_repo_path, parse_tree, read_live_file,
-    resolve_relative_js_import, safe_read_source, strip_js_ext, validate_non_overlapping_edits,
-    validate_repo_path, walk_ast,
+    is_top_decl_kind, node_text, normalize_repo_path, parse_tree, resolve_relative_js_import,
+    strip_js_ext, validate_non_overlapping_edits, walk_ast,
 };
 use std::path::Path;
 
@@ -32,6 +32,13 @@ pub(super) struct RustModPath {
 }
 
 pub(super) fn discover_rust_crates(root: &Path, files: &[String]) -> Vec<RustCrate> {
+    discover_rust_crates_with_guard(&crate::read::GuardCtx::new(root), files)
+}
+
+pub(super) fn discover_rust_crates_with_guard(
+    guard: &crate::read::GuardCtx<'_>,
+    files: &[String],
+) -> Vec<RustCrate> {
     let mut src_dirs: BTreeSet<String> = BTreeSet::new();
     for f in files {
         if f.ends_with("/src/lib.rs")
@@ -55,7 +62,8 @@ pub(super) fn discover_rust_crates(root: &Path, files: &[String]) -> Vec<RustCra
         } else {
             format!("{root_dir}/Cargo.toml")
         };
-        let pkg_ident = safe_read_source(root, &manifest_rel)
+        let pkg_ident = guard
+            .read(&manifest_rel)
             .ok()
             .and_then(|g| parse_cargo_pkg_name(&g.text));
         crates.push(RustCrate {
@@ -283,7 +291,9 @@ pub(super) struct TransferContext {
     pub(super) plan_cache: PlanFileCache,
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(super) fn validate_transfer_paths(
+    guard: &crate::read::GuardCtx<'_>,
     root: &Path,
     canon_root: &Path,
     target: &str,
@@ -292,14 +302,14 @@ pub(super) fn validate_transfer_paths(
     same_path_detail: &str,
     conflicts: &mut Vec<RefactorConflict>,
 ) -> Option<(String, String, LiveFile)> {
-    let from_norm = match validate_repo_path(root, canon_root, target, true) {
+    let from_norm = match validate_repo_path_with_guard(guard, root, canon_root, target, true) {
         Ok(p) => p,
         Err(c) => {
             conflicts.push(c);
             String::new()
         }
     };
-    let to_norm = match validate_repo_path(root, canon_root, to, to_must_exist) {
+    let to_norm = match validate_repo_path_with_guard(guard, root, canon_root, to, to_must_exist) {
         Ok(p) => p,
         Err(mut c) => {
             if to_must_exist && c.kind == "source_missing" {
@@ -322,7 +332,7 @@ pub(super) fn validate_transfer_paths(
         return None;
     }
 
-    match read_live_file(root, &from_norm) {
+    match read_live_file_with_guard(guard, &from_norm) {
         Ok(from_live) => Some((from_norm, to_norm, from_live)),
         Err(c) => {
             conflicts.push(c);
@@ -394,9 +404,11 @@ pub(super) struct RustModRewriteCtx<'a> {
 }
 
 pub(super) fn validate_transfer_module_graph(
+    guard: &crate::read::GuardCtx<'_>,
     root: &Path,
     graph: &GraphData,
     input: &TransferValidateInput<'_>,
+    mut plan_cache: PlanFileCache,
     conflicts: &mut Vec<RefactorConflict>,
 ) -> Result<TransferContext> {
     let from_lang = input.from_lang;
@@ -419,18 +431,27 @@ pub(super) fn validate_transfer_module_graph(
         ));
     }
 
-    let crates = discover_rust_crates(root, &graph.files);
+    let crates = discover_rust_crates_with_guard(guard, &graph.files);
     let old_mod = rust_module_path(&crates, from_norm);
     let new_mod = rust_module_path(&crates, to_norm);
 
     if let (Some(om), Some(nm)) = (&old_mod, &new_mod) {
-        check_rust_cross_boundary_visibility(root, from_live, om, nm, &crates, graph, conflicts)?;
+        check_rust_cross_boundary_visibility(
+            guard,
+            &mut plan_cache,
+            root,
+            from_live,
+            om,
+            nm,
+            &crates,
+            graph,
+            conflicts,
+        )?;
     }
 
-    // One read and one parse per workspace file, shared by the cycle check and the import rewrite.
-    let mut plan_cache = PlanFileCache::default();
-    check_import_cycle_after_rewrite(
-        root,
+    // One read and one parse per workspace file, shared by visibility checks, cycle check, and import rewrite.
+    check_import_cycle_after_rewrite_with_guard(
+        guard,
         &mut plan_cache,
         &graph.files,
         &TransferSpec {
@@ -521,9 +542,11 @@ pub(super) fn plan_move(
     to: &str,
 ) -> Result<RefactorPlan> {
     let mut conflicts = Vec::new();
+    let guard = crate::read::GuardCtx::new(root);
 
     // Stage 1: Validate paths and read the source file.
     let Some((from_norm, to_norm, from_live)) = validate_transfer_paths(
+        &guard,
         root,
         canon_root,
         target,
@@ -556,6 +579,7 @@ pub(super) fn plan_move(
     }
 
     let mut ctx = validate_transfer_module_graph(
+        &guard,
         root,
         graph,
         &TransferValidateInput {
@@ -565,6 +589,7 @@ pub(super) fn plan_move(
             from_live: &from_live,
             is_dissolve: false,
         },
+        PlanFileCache::default(),
         &mut conflicts,
     )?;
     if !conflicts.is_empty() {
@@ -595,6 +620,8 @@ pub(super) fn plan_move(
 
     if let (Some(om), Some(nm)) = (&ctx.old_mod, &ctx.new_mod) {
         plan_rust_mod_updates_on_move(
+            &guard,
+            &mut ctx.plan_cache,
             root,
             &ctx.crates,
             &graph.files,
@@ -609,7 +636,8 @@ pub(super) fn plan_move(
         )?;
     }
 
-    rewrite_workspace_imports(
+    rewrite_workspace_imports_with_guard(
+        &guard,
         root,
         &mut ctx.plan_cache,
         canon_root,
@@ -666,9 +694,12 @@ pub(super) fn plan_dissolve(
     to: &str,
 ) -> Result<RefactorPlan> {
     let mut conflicts = Vec::new();
+    let guard = crate::read::GuardCtx::new(root);
+    let mut plan_cache = PlanFileCache::default();
 
     // Stage 1: Validate paths, read source/destination, and parse both ASTs.
     let Some((from_norm, to_norm, from_live)) = validate_transfer_paths(
+        &guard,
         root,
         canon_root,
         target,
@@ -686,7 +717,7 @@ pub(super) fn plan_dissolve(
         ));
     };
 
-    let to_live = match read_live_file(root, &to_norm) {
+    let to_live = match read_live_file_with_guard(&guard, &to_norm) {
         Ok(lf) => lf,
         Err(c) => {
             conflicts.push(c);
@@ -721,8 +752,9 @@ pub(super) fn plan_dissolve(
             ));
         }
     };
-    let from_tree = parse_tree(lang, &from_live.guarded.rel_path, &from_live.guarded.text)?;
-    let to_tree = parse_tree(lang, &to_live.guarded.rel_path, &to_live.guarded.text)?;
+    let from_tree =
+        plan_cache.parse_text(lang, &from_live.guarded.rel_path, &from_live.guarded.text)?;
+    let to_tree = plan_cache.parse_text(lang, &to_live.guarded.rel_path, &to_live.guarded.text)?;
 
     // Stage 2: Check symbol collisions, child modules, Rust visibility, and import cycles.
     check_dissolve_name_collisions(
@@ -738,6 +770,7 @@ pub(super) fn plan_dissolve(
         &mut conflicts,
     );
     let mut ctx = validate_transfer_module_graph(
+        &guard,
         root,
         graph,
         &TransferValidateInput {
@@ -747,6 +780,7 @@ pub(super) fn plan_dissolve(
             from_live: &from_live,
             is_dissolve: true,
         },
+        plan_cache,
         &mut conflicts,
     )?;
     if !conflicts.is_empty() {
@@ -766,6 +800,8 @@ pub(super) fn plan_dissolve(
 
     if let Some(om) = &ctx.old_mod {
         remove_dissolved_rust_mod_decls(
+            &guard,
+            &mut ctx.plan_cache,
             root,
             &ctx.crates,
             &graph.files,
@@ -804,7 +840,8 @@ pub(super) fn plan_dissolve(
         edits_by_file.entry(to_norm.clone()).or_default(),
     );
 
-    rewrite_workspace_imports(
+    rewrite_workspace_imports_with_guard(
+        &guard,
         root,
         &mut ctx.plan_cache,
         canon_root,
@@ -885,7 +922,10 @@ pub(super) fn check_dissolve_name_collisions(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(super) fn remove_dissolved_rust_mod_decls(
+    guard: &crate::read::GuardCtx<'_>,
+    plan_cache: &mut PlanFileCache,
     root: &Path,
     crates: &[RustCrate],
     files: &[String],
@@ -895,10 +935,11 @@ pub(super) fn remove_dissolved_rust_mod_decls(
     conflicts: &mut Vec<RefactorConflict>,
 ) -> Result<()> {
     for parent_file in find_rust_parent_files(root, crates, old_mod, files) {
-        let Ok(plive) = read_live_file(root, &parent_file) else {
+        let Ok(plive) = read_live_file_with_guard(guard, &parent_file) else {
             continue;
         };
-        let ptree = parse_tree(CodeLang::Rust, &plive.guarded.rel_path, &plive.guarded.text)?;
+        let ptree =
+            plan_cache.parse_text(CodeLang::Rust, &plive.guarded.rel_path, &plive.guarded.text)?;
         let old_name = old_mod.segments.last().map(String::as_str).unwrap_or("");
         if let Some(RustModDecl { span, attrs, .. }) =
             find_rust_mod_decl(ptree.root_node(), plive.bytes(), old_name)
@@ -1048,7 +1089,10 @@ pub(super) fn has_rust_child_modules(rel: &str, files: &[String]) -> bool {
     files.iter().any(|f| f != rel && f.starts_with(&dir_prefix))
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(super) fn check_rust_cross_boundary_visibility(
+    guard: &crate::read::GuardCtx<'_>,
+    plan_cache: &mut PlanFileCache,
     root: &Path,
     from_live: &LiveFile,
     old_mod: &RustModPath,
@@ -1073,7 +1117,7 @@ pub(super) fn check_rust_cross_boundary_visibility(
     }
 
     // 1. Check `pub(super)` or private items inside `from_live` referenced by other files.
-    let tree = parse_tree(
+    let tree = plan_cache.parse_text(
         CodeLang::Rust,
         &from_live.guarded.rel_path,
         &from_live.guarded.text,
@@ -1139,31 +1183,36 @@ pub(super) fn check_rust_cross_boundary_visibility(
             if other == from_rel || !other.ends_with(".rs") {
                 continue;
             }
-            let Ok(olive) = read_live_file(root, other) else {
+            let Some(cached) = plan_cache.get_with_guard(guard, other, CodeLang::Rust) else {
                 continue;
             };
+            let olive = &cached.live;
+            let otree = match &cached.tree {
+                Ok(t) => t,
+                Err(ParseFailure::Depth(path)) => {
+                    return Err(ParseDepthExceeded { path: path.clone() }.into());
+                }
+                Err(ParseFailure::Other(msg)) => bail!("{msg}"),
+            };
             for (item, line) in &pub_super_items {
-                if olive.guarded.text.contains(item) {
-                    // Verify AST actually references it via `use` or path.
-                    let otree =
-                        parse_tree(CodeLang::Rust, &olive.guarded.rel_path, &olive.guarded.text)?;
-                    if rust_file_mentions_item_from_mod(
+                if olive.guarded.text.contains(item)
+                    && rust_file_mentions_item_from_mod(
                         otree.root_node(),
                         olive.bytes(),
                         item,
                         old_mod,
                         rust_module_path(crates, other).as_ref(),
                         rust_crate_for_file(crates, other),
-                    ) {
-                        conflicts.push(RefactorConflict::at(
-                            "visibility_conflict",
-                            from_rel,
-                            Some(*line),
-                            format!(
-                                "`pub(super)` item `{item}` in `{from_rel}:{line}` is referenced in `{other}` across module boundary"
-                            ),
-                        ));
-                    }
+                    )
+                {
+                    conflicts.push(RefactorConflict::at(
+                        "visibility_conflict",
+                        from_rel,
+                        Some(*line),
+                        format!(
+                            "`pub(super)` item `{item}` in `{from_rel}:{line}` is referenced in `{other}` across module boundary"
+                        ),
+                    ));
                 }
             }
         }
@@ -1171,10 +1220,17 @@ pub(super) fn check_rust_cross_boundary_visibility(
 
     // 2. Check if `from_live` itself calls/imports `super::...` items that are `pub(super)` or private in old parent.
     for parent_file in find_rust_parent_files(root, crates, old_mod, &graph.files) {
-        let Ok(plive) = read_live_file(root, &parent_file) else {
+        let Some(cached) = plan_cache.get_with_guard(guard, &parent_file, CodeLang::Rust) else {
             continue;
         };
-        let ptree = parse_tree(CodeLang::Rust, &plive.guarded.rel_path, &plive.guarded.text)?;
+        let plive = &cached.live;
+        let ptree = match &cached.tree {
+            Ok(t) => t,
+            Err(ParseFailure::Depth(path)) => {
+                return Err(ParseDepthExceeded { path: path.clone() }.into());
+            }
+            Err(ParseFailure::Other(msg)) => bail!("{msg}"),
+        };
         let parent_private_or_super =
             collect_rust_non_public_items(ptree.root_node(), plive.bytes());
         let mut stack = vec![tree.root_node()];
@@ -1292,8 +1348,25 @@ pub(super) fn rust_file_mentions_item_from_mod(
 }
 
 /// Detect directed import cycles involving `to_norm` in the projected post-refactor import graph.
+#[cfg_attr(not(test), allow(dead_code))]
 pub(super) fn check_import_cycle_after_rewrite(
     root: &Path,
+    cache: &mut PlanFileCache,
+    files: &[String],
+    spec: &TransferSpec<'_>,
+    conflicts: &mut Vec<RefactorConflict>,
+) {
+    check_import_cycle_after_rewrite_with_guard(
+        &crate::read::GuardCtx::new(root),
+        cache,
+        files,
+        spec,
+        conflicts,
+    );
+}
+
+pub(super) fn check_import_cycle_after_rewrite_with_guard(
+    guard: &crate::read::GuardCtx<'_>,
     cache: &mut PlanFileCache,
     files: &[String],
     spec: &TransferSpec<'_>,
@@ -1334,7 +1407,7 @@ pub(super) fn check_import_cycle_after_rewrite(
         let Some(lang) = CodeLang::from_path(f) else {
             continue;
         };
-        let Some(cached) = cache.get(root, f, lang) else {
+        let Some(cached) = cache.get_with_guard(guard, f, lang) else {
             continue;
         };
         let live = &cached.live;
@@ -1589,7 +1662,10 @@ pub(super) fn extract_rust_use_targets(
     out
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(super) fn plan_rust_mod_updates_on_move(
+    guard: &crate::read::GuardCtx<'_>,
+    plan_cache: &mut PlanFileCache,
     root: &Path,
     crates: &[RustCrate],
     files: &[String],
@@ -1616,10 +1692,14 @@ pub(super) fn plan_rust_mod_updates_on_move(
     if old_mod.crate_src_dir == new_mod.crate_src_dir && old_parent_segs == new_parent_segs {
         // Same parent module: simply rename `mod old_name;` -> `mod new_name;` in parent file(s).
         for pf in old_parents {
-            let Ok(plive) = read_live_file(root, &pf) else {
+            let Ok(plive) = read_live_file_with_guard(guard, &pf) else {
                 continue;
             };
-            let ptree = parse_tree(CodeLang::Rust, &plive.guarded.rel_path, &plive.guarded.text)?;
+            let ptree = plan_cache.parse_text(
+                CodeLang::Rust,
+                &plive.guarded.rel_path,
+                &plive.guarded.text,
+            )?;
             if let Some(((sb, eb, line), _vis)) =
                 find_rust_mod_name_span(ptree.root_node(), plive.bytes(), old_name)
             {
@@ -1648,10 +1728,14 @@ pub(super) fn plan_rust_mod_updates_on_move(
         let sub_dir_mod = &new_mod.segments[0];
         let new_mod_rs = format!("{}/{sub_dir_mod}/mod.rs", new_mod.crate_src_dir);
         for pf in &old_parents {
-            let Ok(plive) = read_live_file(root, pf) else {
+            let Ok(plive) = read_live_file_with_guard(guard, pf) else {
                 continue;
             };
-            let ptree = parse_tree(CodeLang::Rust, &plive.guarded.rel_path, &plive.guarded.text)?;
+            let ptree = plan_cache.parse_text(
+                CodeLang::Rust,
+                &plive.guarded.rel_path,
+                &plive.guarded.text,
+            )?;
             if let Some(RustModDecl { span, vis, attrs }) =
                 find_rust_mod_decl(ptree.root_node(), plive.bytes(), old_name)
                 && let Some(((sb, eb, line), _)) =
@@ -1693,10 +1777,11 @@ pub(super) fn plan_rust_mod_updates_on_move(
 
     // Remove `mod old_name;` from old parent files.
     for pf in old_parents {
-        let Ok(plive) = read_live_file(root, &pf) else {
+        let Ok(plive) = read_live_file_with_guard(guard, &pf) else {
             continue;
         };
-        let ptree = parse_tree(CodeLang::Rust, &plive.guarded.rel_path, &plive.guarded.text)?;
+        let ptree =
+            plan_cache.parse_text(CodeLang::Rust, &plive.guarded.rel_path, &plive.guarded.text)?;
         if let Some(RustModDecl { span, vis, attrs }) =
             find_rust_mod_decl(ptree.root_node(), plive.bytes(), old_name)
         {
@@ -1728,7 +1813,7 @@ pub(super) fn plan_rust_mod_updates_on_move(
     }
 
     if let Some(npf) = new_parents.first() {
-        let Ok(nlive) = read_live_file(root, npf) else {
+        let Ok(nlive) = read_live_file_with_guard(guard, npf) else {
             conflicts.push(RefactorConflict::at(
                 "io_error",
                 npf,
@@ -1737,7 +1822,8 @@ pub(super) fn plan_rust_mod_updates_on_move(
             ));
             return Ok(());
         };
-        let ntree = parse_tree(CodeLang::Rust, &nlive.guarded.rel_path, &nlive.guarded.text)?;
+        let ntree =
+            plan_cache.parse_text(CodeLang::Rust, &nlive.guarded.rel_path, &nlive.guarded.text)?;
         if let Some(inline_line) = has_inline_rust_mod(ntree.root_node(), nlive.bytes(), new_name) {
             conflicts.push(RefactorConflict::at(
                 "name_collision",
@@ -2413,7 +2499,21 @@ pub(super) fn remove_self_dissolved_rust_refs(
     }
 }
 
+#[cfg_attr(not(test), allow(dead_code))]
 pub(super) fn rewrite_workspace_imports(
+    root: &Path,
+    cache: &mut PlanFileCache,
+    canon_root: &Path,
+    files: &[String],
+    spec: &TransferSpec<'_>,
+    out: &mut TransferOutputs<'_>,
+) -> Result<()> {
+    let guard = crate::read::GuardCtx::new(root);
+    rewrite_workspace_imports_with_guard(&guard, root, cache, canon_root, files, spec, out)
+}
+
+pub(super) fn rewrite_workspace_imports_with_guard(
+    guard: &crate::read::GuardCtx<'_>,
     root: &Path,
     cache: &mut PlanFileCache,
     canon_root: &Path,
@@ -2442,7 +2542,8 @@ pub(super) fn rewrite_workspace_imports(
         };
 
         // Stage 1: Validate and load cached live file + parsed AST.
-        let Some((live, tree)) = load_cached_file_for_rewrite(root, canon_root, cache, f, lang)?
+        let Some((live, tree)) =
+            load_cached_file_for_rewrite(guard, root, canon_root, cache, f, lang)?
         else {
             continue;
         };
@@ -2485,16 +2586,17 @@ pub(super) fn rewrite_workspace_imports(
 }
 
 pub(super) fn load_cached_file_for_rewrite<'a>(
+    guard: &crate::read::GuardCtx<'_>,
     root: &Path,
     canon_root: &Path,
     cache: &'a mut PlanFileCache,
     path: &str,
     lang: CodeLang,
 ) -> Result<Option<(&'a LiveFile, &'a Tree)>> {
-    if validate_repo_path(root, canon_root, path, true).is_err() {
+    if validate_repo_path_with_guard(guard, root, canon_root, path, true).is_err() {
         return Ok(None);
     }
-    let Some(cached) = cache.get(root, path, lang) else {
+    let Some(cached) = cache.get_with_guard(guard, path, lang) else {
         return Ok(None);
     };
     let tree = match &cached.tree {
