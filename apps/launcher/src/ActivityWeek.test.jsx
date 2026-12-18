@@ -1,11 +1,10 @@
 import { cleanup, fireEvent, render, screen } from "@testing-library/react";
-import { afterEach, describe, expect, it, vi } from "vitest";
+import { afterEach, describe, expect, it } from "vitest";
 import { buildActivityGrid, hh } from "./activityGrid.js";
 import { fixtures } from "./fixtures.js";
-
-vi.mock("./data.js", () => ({ num: (n) => String(n) }));
-
 import ActivityWeek from "./ActivityWeek.jsx";
+
+const fmtNum = (n) => String(n);
 
 const activity = fixtures.ok.activity;
 const grid = buildActivityGrid(activity);
@@ -19,7 +18,7 @@ describe("Overview activity grid (WCAG 2.5.8)", () => {
   afterEach(() => cleanup());
 
   it("is one focusable chart, not 168 tiny buttons", () => {
-    const { container } = render(<ActivityWeek activity={activity} />);
+    const { container } = render(<ActivityWeek activity={activity} formatNum={fmtNum} />);
     const circles = container.querySelectorAll("circle");
     expect(circles.length).toBeGreaterThanOrEqual(168);
     for (const c of circles) {
@@ -31,7 +30,7 @@ describe("Overview activity grid (WCAG 2.5.8)", () => {
   });
 
   it("focus lands on the busiest hour, arrows move it, Escape dismisses it", () => {
-    const { container } = render(<ActivityWeek activity={activity} />);
+    const { container } = render(<ActivityWeek activity={activity} formatNum={fmtNum} />);
     expect(grid.peak).toBeTruthy();
     const { day, hour } = grid.peak;
     const days = grid.rows.length;
@@ -64,7 +63,7 @@ describe("Overview activity grid (WCAG 2.5.8)", () => {
   });
 
   it("hovering anywhere in an hour's slot shows that hour", () => {
-    const { container } = render(<ActivityWeek activity={activity} />);
+    const { container } = render(<ActivityWeek activity={activity} formatNum={fmtNum} />);
     const hit = container.querySelector(`circle.h[data-d="2"][data-h="5"]`).closest("g");
     fireEvent.pointerEnter(hit.querySelector("rect.act-hit"));
     expect(tooltip().textContent).toContain(at(2, 5));

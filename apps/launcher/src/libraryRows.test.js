@@ -30,7 +30,8 @@ if (deps) {
       return { format: "module", source: out.code, shortCircuit: true };
     },
   });
-  rows = await import("./LibraryRows.jsx");
+  const [{ DocRow }, { FolderRow }] = await Promise.all([import("./DocRow.jsx"), import("./FolderRow.jsx")]);
+  rows = { DocRow, FolderRow };
 }
 const skip = deps ? false : "React not installed (npm ci in apps/launcher)";
 

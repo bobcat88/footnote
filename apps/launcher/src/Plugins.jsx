@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import { Lock, ShieldCheck } from "lucide-react";
 import { cancelInstall, footnote, pollVisible } from "./data.js";
-import { InstallPluginFile } from "./Folders.jsx";
+import { InstallPluginFile } from "./InstallPluginFile.jsx";
 import {
   STATUS,
   anyNeedsUpgrade,
@@ -25,7 +25,12 @@ import {
 
 const UPGRADE = "*upgrade";
 
-export default function Plugins() {
+export default function Plugins({
+  exec = footnote,
+  cancel = cancelInstall,
+  poll = pollVisible,
+  listFolders,
+} = {}) {
   const [round, setRound] = useState(0);
   const [state, setState] = useState({ loading: true });
   const [jobs, setJobs] = useState([]);
@@ -58,7 +63,7 @@ export default function Plugins() {
 
   useEffect(() => {
     let alive = true;
-    Promise.all([footnote("plugins", "list"), footnote("jobs").catch(() => ({ jobs: [] }))]).then(
+    Promise.all([exec("plugins", "list"), exec("jobs").catch(() => ({ jobs: [] }))]).then(
       ([list, j]) => {
         if (!alive) return;
         setState({ data: list });
@@ -100,7 +105,7 @@ export default function Plugins() {
   useEffect(() => {
     if (!polling) return;
     let alive = true;
-    const stop = pollVisible(() => footnote("jobs").then((j) => alive && setJobs(j?.jobs ?? []), () => {}), 500);
+    const stop = poll(() => exec("jobs").then((j) => alive && setJobs(j?.jobs ?? []), () => {}), 500);
     return () => {
       alive = false;
       stop();
@@ -124,7 +129,7 @@ export default function Plugins() {
     return run(p.id, "offer", async () => {
       setPanel(null);
       try {
-        const r = await footnote("plugins", "install", p.id);
+        const r = await exec("plugins", "install", p.id);
         const offer = consentSummary(r);
         if (offer) {
           setPanel({ id: p.id, type: "consent", data: offer });
@@ -149,7 +154,7 @@ export default function Plugins() {
     setCancelled((s) => { const n = new Set(s); n.delete(p.id); return n; });
     say(`Downloading ${p.name}.`);
     try {
-      const r = await footnote("plugins", "install", p.id, "--yes");
+      const r = await exec("plugins", "install", p.id, "--yes");
       if (preApproved || r?.pre_approved) {
         const reason = r?.plugin?.policy?.reason ?? p.policy?.reason;
         say(`${p.name} was installed and verified under your company's pre-approval${reason ? ` (${reason})` : ""}.`);
@@ -169,7 +174,7 @@ export default function Plugins() {
   const cancelDownload = (id) => {
     cancelledRef.current = true;
     setCancelled((s) => new Set(s).add(id));
-    cancelInstall().catch(() => {});
+    cancel().catch(() => {});
     say("Download cancelled. Nothing was kept.");
     setDownload(null);
   };
@@ -178,7 +183,7 @@ export default function Plugins() {
     run(p.id, "verify", async () => {
       setPanel(null);
       try {
-        const res = verifySummary(await footnote("plugins", "verify", p.id));
+        const res = verifySummary(await exec("plugins", "verify", p.id));
         setPanel({ id: p.id, type: "verify", data: res });
         say(res.text);
       } catch (e) {
@@ -191,7 +196,7 @@ export default function Plugins() {
   const verifyAll = () =>
     run(null, "verify-all", async () => {
       try {
-        const res = verifySummary(await footnote("plugins", "verify"));
+        const res = verifySummary(await exec("plugins", "verify"));
         setHeader(res);
         say(res.text);
       } catch (e) {
@@ -205,7 +210,7 @@ export default function Plugins() {
     run(p.id, "remove", async () => {
       setPanel(null);
       try {
-        const r = await footnote("plugins", "remove", p.id);
+        const r = await exec("plugins", "remove", p.id);
         if (restartNeeded(r)) {
           setRestart({ id: p.id, name: p.name });
           say(`${p.name} is still in use by a Footnote worker. Restart the workers to finish removing it.`);
@@ -222,7 +227,7 @@ export default function Plugins() {
   const restartWorkers = () =>
     run(restart?.id ?? null, "restart", async () => {
       try {
-        await footnote("gpu", "restart");
+        await exec("gpu", "restart");
         say(`Workers restarted; ${restart?.name ?? "the plugin"} is removed.`);
         setRestart(null);
       } catch (e) {
@@ -240,7 +245,7 @@ export default function Plugins() {
     captureFocus();
     return run(null, "upgrade-offer", async () => {
       try {
-        const res = upgradeSummary(await footnote("plugins", "upgrade"));
+        const res = upgradeSummary(await exec("plugins", "upgrade"));
         const failed = res.failed.map((f) => `${f.id}: ${f.error}`).join(" ");
         const upgradedText = res.upgraded.length > 0
           ? `Upgraded ${res.upgraded.map((u) => `${u.id} to ${u.to}`).join(", ")}; signatures and SHA-256 verified.`
@@ -273,7 +278,7 @@ export default function Plugins() {
     setDownload({ id: UPGRADE, ids });
     say("Downloading plugin upgrades.");
     try {
-      const res = upgradeSummary(await footnote("plugins", "upgrade", "--yes"));
+      const res = upgradeSummary(await exec("plugins", "upgrade", "--yes"));
       const failed = res.failed.map((f) => `${f.id}: ${f.error}`).join(" ");
       setHeader(failed ? { ok: false, text: failed } : { ok: true, text: `Upgraded ${res.upgraded.map((u) => `${u.id} to ${u.to}`).join(", ") || "nothing"}; signatures and SHA-256 verified.` });
       say(failed || "Plugins upgraded and verified.");
@@ -374,6 +379,8 @@ export default function Plugins() {
           const downloading = !cancelled.has(p.id) && (mine || Boolean(job));
           return (
             <PluginCard
+              exec={exec}
+              listFolders={listFolders}
               key={p.id}
               p={p}
               job={job}
@@ -402,7 +409,7 @@ export default function Plugins() {
   );
 }
 
-function PluginCard({ p, job, downloading, busy, locked, panel, closePanel, onInstall, onConfirm, onCancel, onVerify, onAskRemove, onRemove, onUpgrade, onFileInstalled }) {
+function PluginCard({ p, job, downloading, busy, locked, panel, closePanel, onInstall, onConfirm, onCancel, onVerify, onAskRemove, onRemove, onUpgrade, onFileInstalled, exec, listFolders }) {
   const status = pluginStatus(p);
   const { label, tone } = STATUS[status];
   const policy = policyLabel(p.policy);
@@ -513,7 +520,7 @@ function PluginCard({ p, job, downloading, busy, locked, panel, closePanel, onIn
               aria-label={`Install ${p.name}, ${formatBytes(p.estimated_bytes)}`}>
               {mineBusy === "offer" ? "Reading offer…" : "Install"}
             </button>
-            <InstallPluginFile id={p.id} name={p.name} disabled={!canInstall(p) || locked} done={onFileInstalled} />
+            <InstallPluginFile id={p.id} name={p.name} disabled={!canInstall(p) || locked} done={onFileInstalled} run={exec} listFolders={listFolders} />
           </>
         )}
       </footer>

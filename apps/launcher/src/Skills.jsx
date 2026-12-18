@@ -22,14 +22,14 @@ const OPTION = "memory.skill_rewrite";
 const SUGGEST_OPTION = "memory.skills";
 const NAME = "Agents may change skills";
 
-function useReads(round) {
+function useReads(round, run = footnote, runFresh = footnoteFresh) {
   const [state, setState] = useState({});
   useEffect(() => {
     let live = true;
     Promise.all([
-      footnote("options"),
-      (round ? footnoteFresh : footnote)("memory-review"),
-      footnote("skills", "list").catch(() => ({ themes: [], detected: [] })),
+      run("options"),
+      (round ? runFresh : run)("memory-review"),
+      run("skills", "list").catch(() => ({ themes: [], detected: [] })),
     ]).then(
       ([options, review, skillsList]) =>
         live &&
@@ -43,7 +43,7 @@ function useReads(round) {
       (error) => live && setState({ round, error: String(error) }),
     );
     return () => { live = false; };
-  }, [round]);
+  }, [round, run, runFresh]);
   return { ...state, loading: state.round !== round };
 }
 
@@ -108,10 +108,15 @@ const Loading = () => (
   </div>
 );
 
-export default function Skills({ onChange }) {
+export default function Skills({
+  onChange,
+  run = footnote,
+  runFresh = footnoteFresh,
+  formatNum = num,
+} = {}) {
   const [round, setRound] = useState(0);
-  const { option, skillsOpt, pending, skillsList, error, loading } = useReads(round);
-  const [diffCache, diffs] = useSkillDiffs();
+  const { option, skillsOpt, pending, skillsList, error, loading } = useReads(round, run, runFresh);
+  const [diffCache, diffs] = useSkillDiffs(run);
   const [bodyRef, split] = useSplitLayout();
   const prereq = skillsPrereqState({ rewriteOpt: option, skillsOpt, skillsList });
   const reread = () => {
@@ -123,11 +128,11 @@ export default function Skills({ onChange }) {
   if (loading && !option && !pending) return <Loading />;
   return (
     <div className={`body skills${split ? " is-wide" : ""}`} ref={bodyRef}>
-      {option ? <Rewrite option={option} done={reread} /> : (
+      {option ? <Rewrite option={option} done={reread} run={run} /> : (
         <p className="empty">This engine cannot let agents change skills. Update Footnote to get it.</p>
       )}
       {skillsOpt && (
-        <SuggestionsCard skillsOpt={skillsOpt} prereq={prereq} done={reread} />
+        <SuggestionsCard skillsOpt={skillsOpt} prereq={prereq} done={reread} run={run} formatNum={formatNum} />
       )}
       <section className="group" aria-labelledby="pending-title">
         <h2 id="pending-title" className="heading" tabIndex={-1}>
@@ -136,14 +141,14 @@ export default function Skills({ onChange }) {
             <span className="note">proposed while agents could change skills</span>
           )}
         </h2>
-        <Pending list={pending} option={option} done={reread} split={split} loading={loading} diffCache={diffCache} diffs={diffs} />
+        <Pending list={pending} option={option} done={reread} split={split} loading={loading} diffCache={diffCache} diffs={diffs} run={run} />
       </section>
     </div>
   );
 }
 
 /** Suggest indexed skills on prompts (`memory.skills`) and sync local agent skill folders (#126). */
-function SuggestionsCard({ skillsOpt, prereq, done }) {
+function SuggestionsCard({ skillsOpt, prereq, done, run = footnote, formatNum = num }) {
   const on = skillsOpt.value === true;
   const [busy, setBusy] = useState(false);
   const [syncing, setSyncing] = useState(false);
@@ -153,7 +158,7 @@ function SuggestionsCard({ skillsOpt, prereq, done }) {
     setBusy(true);
     setError(null);
     try {
-      await footnote("config", "set", SUGGEST_OPTION, String(next));
+      await run("config", "set", SUGGEST_OPTION, String(next));
       done();
     } catch (e) {
       setError(String(e));
@@ -166,11 +171,11 @@ function SuggestionsCard({ skillsOpt, prereq, done }) {
     setSyncing(true);
     setError(null);
     try {
-      const res = await footnote("skills", "sync");
+      const res = await run("skills", "sync");
       const count = Array.isArray(res?.themes)
         ? res.themes.reduce((acc, t) => acc + Number(t?.skills ?? 0), 0)
         : 0;
-      toast(count > 0 ? `Indexed ${num(count)} skills across ${num(res?.themes?.length ?? 0)} themes.` : "No local skill folders found to index.");
+      toast(count > 0 ? `Indexed ${formatNum(count)} skills across ${formatNum(res?.themes?.length ?? 0)} themes.` : "No local skill folders found to index.");
       done();
     } catch (e) {
       setError(String(e));
@@ -185,11 +190,11 @@ function SuggestionsCard({ skillsOpt, prereq, done }) {
     let changed = false;
     try {
       if (prereq.missingSuggestions && !prereq.skillsLocked) {
-        await footnote("config", "set", SUGGEST_OPTION, "true");
+        await run("config", "set", SUGGEST_OPTION, "true");
         changed = true;
       }
       if (prereq.missingThemes) {
-        await footnote("skills", "sync");
+        await run("skills", "sync");
         changed = true;
       }
       toast("Skill suggestions and local folders synced.");
@@ -205,7 +210,7 @@ function SuggestionsCard({ skillsOpt, prereq, done }) {
   const syncTip = syncing
     ? "Indexing local skill folders…"
     : detectedCount > 0
-      ? `Refresh ${num(detectedCount)} detected local skill folder${detectedCount === 1 ? "" : "s"}`
+      ? `Refresh ${formatNum(detectedCount)} detected local skill folder${detectedCount === 1 ? "" : "s"}`
       : "Scan and index local skill folders (~/.claude, ~/.codex, ~/.agents, Antigravity)";
 
   return (
@@ -235,7 +240,7 @@ function SuggestionsCard({ skillsOpt, prereq, done }) {
               <span className="stat-ic" aria-hidden="true">
                 <RefreshCw size={12} strokeWidth={2} className="skills-sync-ic" />
               </span>
-              <span>{prereq.themes.length > 0 ? `${num(prereq.totalIndexedSkills)} indexed` : "Sync folders"}</span>
+              <span>{prereq.themes.length > 0 ? `${formatNum(prereq.totalIndexedSkills)} indexed` : "Sync folders"}</span>
             </button>
           </Tip>
         </div>
@@ -262,13 +267,13 @@ function SuggestionsCard({ skillsOpt, prereq, done }) {
         {prereq.themes.length > 0 ? (
           prereq.themes.map((t) => (
             <span key={t.theme} className="theme-chip mono">
-              {t.theme} · {num(t.skills)}
+              {t.theme} · {formatNum(t.skills)}
             </span>
           ))
         ) : (
           <span className="dimmed small">
             No themes indexed yet
-            {prereq.unindexedDetectedCount > 0 ? ` (${num(prereq.unindexedDetectedCount)} skills found locally)` : "."}
+            {prereq.unindexedDetectedCount > 0 ? ` (${formatNum(prereq.unindexedDetectedCount)} skills found locally)` : "."}
           </span>
         )}
       </div>
@@ -282,7 +287,7 @@ function SuggestionsCard({ skillsOpt, prereq, done }) {
 }
 
 /** The switch. Turning it on asks once, with the cost; turning it off is immediate. A company policy can lock it. */
-function Rewrite({ option, done }) {
+function Rewrite({ option, done, run = footnote }) {
   const on = option.value === true;
   const [asking, setAsking] = useState(false);
   const [busy, setBusy] = useState(false);
@@ -296,7 +301,7 @@ function Rewrite({ option, done }) {
     setBusy(true);
     setError(null);
     try {
-      await footnote("config", "set", OPTION, String(value));
+      await run("config", "set", OPTION, String(value));
       setAsking(false);
       done();
     } catch (e) {
@@ -361,8 +366,8 @@ function nothing(option) {
 
 export const skillArgs = (verb, s) => ["skills", verb, s.name, ...(s.scope === "global" ? [] : ["--project", s.scope])];
 
-export function useSkillDiffs() {
-  const [cache] = useState(() => createSkillDiffCache((item) => footnote(...skillArgs("diff", item))));
+export function useSkillDiffs(run = footnote) {
+  const [cache] = useState(() => createSkillDiffCache((item) => run(...skillArgs("diff", item))));
   const diffs = useSyncExternalStore(cache.subscribe, cache.snapshot);
   return [cache, diffs];
 }
@@ -393,7 +398,7 @@ export function Provenance({ s, includeDate = false }) {
 }
 
 /** Agents' changes to skill scripts, held until the user serves or refuses each one. */
-function Pending({ list, option, done, split, loading, diffCache, diffs }) {
+function Pending({ list, option, done, split, loading, diffCache, diffs, run = footnote }) {
   const [busy, setBusy] = useState(null); // { key, verb } | null
   const inFlight = useRef(false);
   const [error, setError] = useState(null);
@@ -439,7 +444,7 @@ function Pending({ list, option, done, split, loading, diffCache, diffs }) {
     setError(null);
     diffCache.invalidate();
     try {
-      await footnote(...skillArgs(verb, s));
+      await run(...skillArgs(verb, s));
       requestAnimationFrame(() => {
         if (!document.activeElement || document.activeElement === document.body) {
           document.getElementById("pending-title")?.focus();
@@ -481,7 +486,7 @@ function Pending({ list, option, done, split, loading, diffCache, diffs }) {
     <>
       <p className="copy">
         Approving serves the change to every later session in its scope. Read what it changes first: Footnote never runs a
-        skill's scripts itself.
+        skill’s scripts itself.
       </p>
       {split ? (
         <div className="skills-split">

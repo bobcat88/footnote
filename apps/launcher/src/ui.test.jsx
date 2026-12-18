@@ -55,9 +55,8 @@ describe("ui controls (#707)", () => {
     expect(screen.getByText("Ignored repo")).toBeTruthy();
   });
 
-  it("PALETTES Daylight swatch matches styles.css tokens", () => {
-    const daylight = PALETTES.find((p) => p.id === "daylight");
-    expect(daylight?.sw).toEqual(["#eceff3", "#0a66d6"]);
+  it("PALETTES defines all five launcher palettes including Daylight", () => {
+    expect(PALETTES.map((p) => p.id)).toEqual(["afterglow", "graphite", "midnight", "ember", "daylight"]);
   });
 
   it("Tip does not nest <ul> inside a <span> tooltip", () => {
