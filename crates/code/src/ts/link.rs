@@ -311,7 +311,14 @@ impl<'a> Linker<'a> {
                 );
             }
 
-            Lang::Jcl => return Target::found(jcl::target(c, &self.jcl_ix, &self.cobol_ix)),
+            Lang::Jcl => {
+                return Target::found(jcl::target_with_hlasm(
+                    c,
+                    &self.jcl_ix,
+                    &self.cobol_ix,
+                    &self.hlasm_ix,
+                ));
+            }
             Lang::Hlasm => return Target::found(hlasm::target(c, &self.hlasm_ix, &self.cobol_ix)),
             _ => {}
         }

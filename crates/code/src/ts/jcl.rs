@@ -48,6 +48,50 @@ fn strip_seq(line: &str) -> (&str, bool) {
     strip_80col_seq(line, false)
 }
 
+/// Find the `(row, col, col)` of a top-level `DSN=` or `DSNAME=` operand value (ignoring
+/// substrings inside quoted operands such as `PARM='DSN=...'` or keys like `DUMMYDSN=`).
+fn find_dsn_value_col(ops: &str, col_start: i32, row: i32) -> Option<(i32, i32, i32)> {
+    let mut depth = 0usize;
+    let mut in_quotes = false;
+    let mut start = 0usize;
+    let bytes = ops.as_bytes();
+    let mut i = 0;
+    let check_part = |part_start: usize, part_end: usize| -> Option<(i32, i32, i32)> {
+        let part = &ops[part_start..part_end];
+        let (k, _) = part.split_once('=')?;
+        let key = k.trim();
+        if key.eq_ignore_ascii_case("DSN") || key.eq_ignore_ascii_case("DSNAME") {
+            let eq_off = part.find('=')?;
+            let col = col_start + (part_start + eq_off + 1) as i32;
+            return Some((row, col, col));
+        }
+        None
+    };
+    while i < bytes.len() {
+        let b = bytes[i];
+        if b == b'\'' {
+            if in_quotes && bytes.get(i + 1) == Some(&b'\'') {
+                i += 2;
+                continue;
+            }
+            in_quotes = !in_quotes;
+        } else if !in_quotes {
+            match b {
+                b'(' => depth += 1,
+                b')' => depth = depth.saturating_sub(1),
+                b',' if depth == 0 => {
+                    if let Some(loc) = check_part(start, i) {
+                        return Some(loc);
+                    }
+                    start = i + 1;
+                }
+                _ => {}
+            }
+        }
+        i += 1;
+    }
+    check_part(start, ops.len())
+}
 /// Whether an operand slice ends with an unquoted comma (continuation).
 fn ends_with_comma(ops: &str) -> bool {
     let trimmed = ops.trim_end();
@@ -123,17 +167,19 @@ fn parse_statements(text: &str) -> Vec<Stmt> {
             let col_start = 2 + (after.len() - trimmed.len()) as i32;
             let ops = operand_slice(trimmed);
             if let Some(ref mut s) = cur {
-                if let Some(pos) = ops.to_ascii_uppercase().find("DSN=") {
-                    let c = col_start + pos as i32 + 4;
-                    s.dsn_loc.get_or_insert((row, c, c));
-                } else if let Some(pos) = ops.to_ascii_uppercase().find("DSNAME=") {
-                    let c = col_start + pos as i32 + 7;
-                    s.dsn_loc.get_or_insert((row, c, c));
+                if let Some(loc) = find_dsn_value_col(ops, col_start, row) {
+                    s.dsn_loc.get_or_insert(loc);
                 }
                 s.operands.push_str(ops);
                 s.last_row = row;
             }
             continuing = col72_cont || ends_with_comma(ops);
+            if !continuing
+                && let Some(ref s) = cur
+                && s.op == "DD"
+            {
+                inline_data = check_inline_data(&s.operands);
+            }
             continue;
         }
 
@@ -170,15 +216,7 @@ fn parse_statements(text: &str) -> Vec<Stmt> {
         let ops_col = (content.len() - rest_after_op.len()) as i32;
         let ops = operand_slice(rest_after_op);
 
-        let dsn_loc = if let Some(pos) = ops.to_ascii_uppercase().find("DSN=") {
-            let c = ops_col + pos as i32 + 4;
-            Some((row, c, c))
-        } else if let Some(pos) = ops.to_ascii_uppercase().find("DSNAME=") {
-            let c = ops_col + pos as i32 + 7;
-            Some((row, c, c))
-        } else {
-            None
-        };
+        let dsn_loc = find_dsn_value_col(ops, ops_col, row);
 
         continuing = col72_cont || ends_with_comma(ops);
         cur = Some(Stmt {
@@ -260,10 +298,13 @@ pub(crate) fn jcl_dd_datasets(text: &str) -> Vec<DdDataset> {
                         }
                     }
                     "DISP" => {
-                        let inner = v.trim().trim_start_matches('(').trim_end_matches(')');
+                        let trimmed = v.trim();
+                        let inner = trimmed.trim_start_matches('(').trim_end_matches(')');
                         let first = inner.split(',').next().unwrap_or("").trim();
                         if !first.is_empty() {
                             disp = Some(first.to_ascii_uppercase());
+                        } else if trimmed.starts_with('(') && inner.contains(',') {
+                            disp = Some("NEW".to_string());
                         }
                     }
                     _ => {}
@@ -417,6 +458,23 @@ pub(super) fn extract(src: &[u8], path: &str, out: &mut FileFacts) {
                     [stmt.start_row, stmt.op_col, stmt.start_row, stmt.op_end],
                 ));
             }
+            "INCLUDE" => {
+                for part in split_operands(&stmt.operands) {
+                    if let Some((k, v)) = part.split_once('=')
+                        && k.trim().eq_ignore_ascii_case("MEMBER")
+                    {
+                        let member = unquote_jcl(v).to_ascii_uppercase();
+                        if !member.is_empty() {
+                            out.calls.push(make_call(
+                                member,
+                                JCL_PROC,
+                                [stmt.start_row, stmt.op_col, stmt.start_row, stmt.op_end],
+                            ));
+                        }
+                        break;
+                    }
+                }
+            }
             "DD" => {
                 if let Some(sidx) = current_step {
                     let s = out.defs[sidx].span;
@@ -551,6 +609,23 @@ pub(super) fn target(
     }
 }
 
+/// Resolve a JCL call against JCL procs/datasets, COBOL programs, and HLASM entry points.
+pub(super) fn target_with_hlasm(
+    c: &Call,
+    ix: &Index,
+    cobol_ix: &cobol::Index,
+    hlasm_ix: &super::hlasm::Index,
+) -> Option<(usize, &'static str)> {
+    if c.qualifier == JCL_PGM {
+        let name = c.name.to_ascii_uppercase();
+        if let Some(d) = cobol_ix.program(&name) {
+            return Some((d, "jcl_program"));
+        }
+        return hlasm_ix.entry(&name).map(|d| (d, "jcl_program"));
+    }
+    target(c, ix, cobol_ix)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -674,5 +749,56 @@ mod tests {
         assert_eq!(items[1].dsn, "MY.OUT.DS");
         assert_eq!(items[1].dd_name, "OUTDD");
         assert_eq!(items[1].disp.as_deref(), Some("NEW"));
+    }
+
+    #[test]
+    fn regression_759_multiline_dd_dlm_include_disp_dsn_key_and_hlasm_target() {
+        let jcl = "\
+//STEP1 EXEC PGM=MYASM,
+//           PARM='DSN=NOT.A.DATASET'
+//DUMMY DD DUMMYDSN=ALSO.NOT.A.DATASET,DSN=REAL.DS,
+//         DISP=(,CATLG)
+//INDATA DD DATA,
+//          DLM=@@
+//FAKE EXEC PGM=IGNORED
+@@
+//INC1 INCLUDE MEMBER=COMMONJ
+";
+        let f = scan(jcl, "app/jcl/TEST759.jcl");
+        let calls: Vec<(&str, &str)> = f
+            .calls
+            .iter()
+            .map(|c| (c.qualifier.as_str(), c.name.as_str()))
+            .collect();
+        assert_eq!(
+            calls,
+            [
+                ("JCL_PGM", "MYASM"),
+                ("JCL_DD", "REAL.DS"),
+                ("JCL_PROC", "COMMONJ"),
+            ]
+        );
+
+        let dds = jcl_dd_datasets(jcl);
+        assert_eq!(dds.len(), 1);
+        assert_eq!(dds[0].dsn, "REAL.DS");
+        assert_eq!(dds[0].disp.as_deref(), Some("NEW"));
+        assert_eq!(dds[0].line, 3);
+
+        // HLASM target resolution for EXEC PGM=
+        let hlasm_src = "MYASM    CSECT\n         BR    14\n";
+        let mut hf = FileFacts::default();
+        super::super::hlasm::extract(hlasm_src.as_bytes(), "asm/MYASM.hlasm", &mut hf);
+        let mut hdef = hf.defs.into_iter().next().unwrap();
+        hdef.file = 1;
+        let defs = vec![hdef];
+        let cobol_ix = cobol::index(&[], &[], |_| false, |_| "");
+        let jcl_ix = index(&defs, |_| false);
+        let hlasm_ix = super::super::hlasm::index(&defs, |file| file == 1);
+        let call = Call::new("MYASM".into(), JCL_PGM.into(), [0, 0, 0, 4]);
+        assert_eq!(
+            target_with_hlasm(&call, &jcl_ix, &cobol_ix, &hlasm_ix),
+            Some((0, "jcl_program"))
+        );
     }
 }

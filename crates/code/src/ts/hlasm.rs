@@ -5,8 +5,8 @@
 //! `XCTL`, `ATTACH`, `LOAD` with `EP=`), ignoring `*` column-1 comments and `.*` macro comments
 //! and handling column-72 continuation lines.
 use super::mainframe::{
-    make_line_call as make_call, make_line_def as make_def, operand_slice, split_operands,
-    strip_80col_seq, unquote_single as unquote_hlasm,
+    make_line_call as make_call, make_line_def as make_def, operand_slice,
+    operand_slice_with_quote, split_operands, strip_80col_seq, unquote_single as unquote_hlasm,
 };
 use super::{Call, Def, FileFacts, cobol};
 use std::collections::HashMap;
@@ -17,10 +17,13 @@ const HLASM_CALL: &str = "HLASM_CALL";
 const HLASM_LINK: &str = "HLASM_LINK";
 /// Call qualifier for `COPY MEMBER`.
 const HLASM_COPY: &str = "HLASM_COPY";
+/// Call qualifier for `USING SYMBOL,reg`.
+const HLASM_USING: &str = "HLASM_USING";
 
 /// Definition signature prefixes.
 const CSECT_SIG: &str = "CSECT ";
 const RSECT_SIG: &str = "RSECT ";
+const DSECT_SIG: &str = "DSECT ";
 const ENTRY_SIG: &str = "ENTRY ";
 const COPYBOOK_SIG: &str = "COPYBOOK ";
 
@@ -57,6 +60,7 @@ fn parse_statements(text: &str) -> Vec<Stmt> {
     let mut stmts: Vec<Stmt> = Vec::new();
     let mut cur: Option<Stmt> = None;
     let mut continuing = false;
+    let mut in_quotes = false;
 
     let flush = |cur: &mut Option<Stmt>, stmts: &mut Vec<Stmt>| {
         if let Some(s) = cur.take() {
@@ -76,11 +80,12 @@ fn parse_statements(text: &str) -> Vec<Stmt> {
         if trimmed_start.is_empty() {
             flush(&mut cur, &mut stmts);
             continuing = false;
+            in_quotes = false;
             continue;
         }
 
         if continuing && content.starts_with(|c: char| c.is_ascii_whitespace()) {
-            let ops = operand_slice(trimmed_start);
+            let ops = operand_slice_with_quote(trimmed_start, &mut in_quotes);
             if let Some(ref mut s) = cur {
                 s.operands.push_str(ops);
                 s.last_row = row;
@@ -91,6 +96,7 @@ fn parse_statements(text: &str) -> Vec<Stmt> {
 
         flush(&mut cur, &mut stmts);
         continuing = false;
+        in_quotes = false;
 
         let (label, label_col, label_end, rest_after_label) =
             if content.starts_with(|c: char| c.is_ascii_whitespace()) {
@@ -119,7 +125,7 @@ fn parse_statements(text: &str) -> Vec<Stmt> {
         let op_end = op_col + op_len as i32;
         let rest_after_op = after_label_ws[op_len..].trim_start();
         let ops_col = (content.len() - rest_after_op.len()) as i32;
-        let ops = operand_slice(rest_after_op);
+        let ops = operand_slice_with_quote(rest_after_op, &mut in_quotes);
 
         continuing = col72_cont;
         cur = Some(Stmt {
@@ -154,17 +160,29 @@ pub(super) fn needs_marker_sniff(path: &str) -> bool {
 /// Return true when `.asm`/`.s` bytes look like IBM mainframe HLASM rather than x86/ARM assembly.
 pub(super) fn looks_like_hlasm(src: &[u8]) -> bool {
     let text = String::from_utf8_lossy(src);
+    let mut in_block_comment = false;
     for raw_line in text.lines().take(2000) {
         let line = raw_line.strip_suffix('\r').unwrap_or(raw_line);
         let (content, _) = strip_seq(line);
         let trimmed = content.trim_start();
+        if in_block_comment {
+            if trimmed.contains("*/") {
+                in_block_comment = false;
+            }
+            continue;
+        }
+        if trimmed.starts_with("/*") {
+            if !trimmed.contains("*/") {
+                in_block_comment = true;
+            }
+            continue;
+        }
         if trimmed.is_empty()
             || content.starts_with('*')
             || trimmed.starts_with(".*")
             || trimmed.starts_with(';')
             || trimmed.starts_with('#')
             || trimmed.starts_with("//")
-            || trimmed.starts_with("/*")
         {
             continue;
         }
@@ -229,6 +247,9 @@ pub(super) fn extract(src: &[u8], path: &str, out: &mut FileFacts) {
 
     let mut has_csect_or_entry = false;
     let mut current_csect: Option<(String, usize)> = None;
+    let mut seen_csects: HashMap<String, usize> = HashMap::new();
+    let mut dsect_defs: Vec<Def> = Vec::new();
+    let mut macro_depth = 0usize;
 
     let close_csect = |defs: &mut Vec<Def>, cur: &mut Option<(String, usize)>, end_row: i32| {
         if let Some((_, idx)) = cur.take() {
@@ -238,31 +259,80 @@ pub(super) fn extract(src: &[u8], path: &str, out: &mut FileFacts) {
     };
 
     for stmt in &stmts {
+        if stmt.op == "MACRO" {
+            macro_depth += 1;
+            continue;
+        }
+        if stmt.op == "MEND" {
+            macro_depth = macro_depth.saturating_sub(1);
+            continue;
+        }
+        if macro_depth > 0 {
+            continue;
+        }
         match stmt.op.as_str() {
             "CSECT" | "RSECT" => {
                 close_csect(&mut out.defs, &mut current_csect, stmt.start_row - 1);
                 if !stmt.label.is_empty() && is_valid_symbol(&stmt.label) {
                     has_csect_or_entry = true;
                     let name = stmt.label.clone();
-                    let sig_prefix = if stmt.op == "RSECT" {
-                        RSECT_SIG
+                    if let Some(&idx) = seen_csects.get(&name) {
+                        current_csect = Some((name, idx));
                     } else {
-                        CSECT_SIG
-                    };
-                    out.defs.push(make_def(
-                        name.clone(),
-                        "function",
-                        stmt.start_row,
-                        stmt.label_col,
-                        stmt.label_end,
-                        format!("{sig_prefix}{name}"),
-                        None,
-                    ));
-                    current_csect = Some((name, out.defs.len() - 1));
+                        let sig_prefix = if stmt.op == "RSECT" {
+                            RSECT_SIG
+                        } else {
+                            CSECT_SIG
+                        };
+                        out.defs.push(make_def(
+                            name.clone(),
+                            "function",
+                            stmt.start_row,
+                            stmt.label_col,
+                            stmt.label_end,
+                            format!("{sig_prefix}{name}"),
+                            None,
+                        ));
+                        let idx = out.defs.len() - 1;
+                        seen_csects.insert(name.clone(), idx);
+                        current_csect = Some((name, idx));
+                    }
                 }
             }
             "DSECT" => {
                 close_csect(&mut out.defs, &mut current_csect, stmt.start_row - 1);
+                if !stmt.label.is_empty() && is_valid_symbol(&stmt.label) {
+                    let name = stmt.label.clone();
+                    dsect_defs.push(make_def(
+                        name.clone(),
+                        "type",
+                        stmt.start_row,
+                        stmt.label_col,
+                        stmt.label_end,
+                        format!("{DSECT_SIG}{name}"),
+                        None,
+                    ));
+                }
+            }
+            "USING" => {
+                if let Some(first) = split_operands(&stmt.operands).into_iter().next() {
+                    let base = first.trim().split(['+', '-']).next().unwrap_or("").trim();
+                    if base != "*" && !base.starts_with('(') {
+                        let sym = base.to_ascii_uppercase();
+                        if is_valid_symbol(&sym) {
+                            out.calls.push(make_call(
+                                sym,
+                                HLASM_USING,
+                                [
+                                    stmt.start_row,
+                                    stmt.ops_col,
+                                    stmt.start_row,
+                                    stmt.ops_col + base.len() as i32,
+                                ],
+                            ));
+                        }
+                    }
+                }
             }
             "ENTRY" => {
                 let owner = current_csect.as_ref().map(|(n, _)| n.clone());
@@ -348,7 +418,10 @@ pub(super) fn extract(src: &[u8], path: &str, out: &mut FileFacts) {
     }
 
     // Macro/copybook HLASM file without any CSECT/RSECT/ENTRY: expose its stem for `COPY`.
-    if !has_csect_or_entry && !stem.is_empty() {
+    // When a file has a CSECT/RSECT/ENTRY, also expose any `DSECT` definitions it declares.
+    if has_csect_or_entry {
+        out.defs.extend(dsect_defs);
+    } else if !stem.is_empty() {
         let up = stem.to_ascii_uppercase();
         let last_row = stmts.last().map_or(0, |s| s.last_row);
         let mut def = make_def(
@@ -369,6 +442,16 @@ pub(super) fn extract(src: &[u8], path: &str, out: &mut FileFacts) {
 pub(super) struct Index {
     entries: HashMap<String, Vec<usize>>,
     copybooks: HashMap<String, Vec<usize>>,
+}
+
+impl Index {
+    /// Look up a unique HLASM `CSECT`/`RSECT`/`ENTRY` definition by upper-case name.
+    pub(super) fn entry(&self, name: &str) -> Option<usize> {
+        match self.entries.get(&name.to_ascii_uppercase())?.as_slice() {
+            [one] => Some(*one),
+            _ => None,
+        }
+    }
 }
 
 pub(super) fn index(defs: &[Def], is_hlasm: impl Fn(usize) -> bool) -> Index {
@@ -493,6 +576,7 @@ mod tests {
                 ("ALTENT1", "function", "ENTRY ALTENT1"),
                 ("ALTENT2", "function", "ENTRY ALTENT2"),
                 ("ROASM", "function", "RSECT ROASM"),
+                ("WORKAREA", "type", "DSECT WORKAREA"),
             ]
         );
         let calls: Vec<(&str, &str)> = f
@@ -540,5 +624,59 @@ mod tests {
         assert_eq!(f.defs[0].name, "MYMAC");
         assert_eq!(f.defs[0].kind, "type");
         assert_eq!(f.defs[0].signature, "COPYBOOK MYMAC");
+    }
+
+    #[test]
+    fn regression_759_macro_dsect_resumed_csect_using_utf8_and_quotes() {
+        let src = concat!(
+            "         MACRO\n",
+            "         MYMAC\n",
+            "         CALL  INMACRO\n",
+            "         MEND\n",
+            "MAIN     CSECT\n",
+            "         USING MYBASE,12\n",
+            "         DC    C'HELLO                                                 X\n",
+            "               WORLD '  remark after quote\n",
+            "WORK     DSECT\n",
+            "FLD      DS    CL4\n",
+            "MAIN     CSECT\n",
+            "         CALL  AFTER\n",
+        );
+        let f = scan(src, "asm/MAIN.hlasm");
+        let defs: Vec<(&str, &str, &str)> = f
+            .defs
+            .iter()
+            .map(|d| (d.name.as_str(), d.kind, d.signature.as_str()))
+            .collect();
+        assert_eq!(
+            defs,
+            [
+                ("MAIN", "function", "CSECT MAIN"),
+                ("WORK", "type", "DSECT WORK"),
+            ]
+        );
+        let calls: Vec<(&str, &str)> = f
+            .calls
+            .iter()
+            .map(|c| (c.qualifier.as_str(), c.name.as_str()))
+            .collect();
+        assert_eq!(calls, [("HLASM_USING", "MYBASE"), ("HLASM_CALL", "AFTER")]);
+
+        // UTF-8 in cols 1-72 + alphanumeric ID in cols 73-80
+        let mut utf8_line = String::from("         DC    C'é");
+        while utf8_line.chars().count() < 71 {
+            utf8_line.push(' ');
+        }
+        utf8_line.push('X');
+        utf8_line.push_str("ID000010");
+        assert_eq!(utf8_line.chars().count(), 80);
+        let (stripped, cont) = strip_80col_seq(&utf8_line, true);
+        assert!(cont, "UTF-8 line should detect col-72 continuation");
+        assert_eq!(stripped.chars().count(), 71);
+
+        // Multi-line /* ... */ comment in .s file must not sniff as HLASM
+        let c_comment =
+            b"/*\n * CSECT mentioned in block comment\n */\n.global main\nmain:\n    ret\n";
+        assert!(!looks_like_hlasm(c_comment));
     }
 }

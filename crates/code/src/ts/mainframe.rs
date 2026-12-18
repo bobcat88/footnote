@@ -4,57 +4,77 @@ use super::{Call, Def};
 
 /// Strip 80-column sequence numbers (cols 73-80) when present, returning `(content, col72_cont)`.
 ///
-/// When `require_col71_space_for_72_len` is `true` (HLASM), a 72-byte line only triggers
-/// continuation if column 71 is whitespace and column 72 is non-whitespace, and the returned
-/// slice excludes column 72 (`&line[..71]`). Otherwise (JCL), `&line[..72]` is returned for
-/// >72..=80 byte lines with trailing sequence numbers.
+/// Counts Unicode characters (columns) rather than raw byte indices so multi-byte UTF-8 in
+/// columns 1-72 never misaligns column 72. When `require_col71_space_for_72_len` is `true`
+/// (HLASM), a 72-column line only triggers continuation if column 71 is whitespace and column 72
+/// is non-whitespace, and the returned slice excludes column 72. Otherwise (JCL), columns 1-72
+/// are returned for 73..=80-column lines with trailing sequence/ID fields.
 pub(super) fn strip_80col_seq(line: &str, require_col71_space_for_72_len: bool) -> (&str, bool) {
-    let bytes = line.as_bytes();
+    let mut char_count = 0usize;
+    let mut c70 = None;
+    let mut c71 = None;
+    let mut b71 = 0usize;
+    let mut b72 = 0usize;
+    for (byte_idx, ch) in line.char_indices() {
+        match char_count {
+            70 => c70 = Some(ch),
+            71 => {
+                c71 = Some(ch);
+                b71 = byte_idx;
+            }
+            72 => b72 = byte_idx,
+            _ => {}
+        }
+        char_count += 1;
+    }
     let keep = if require_col71_space_for_72_len {
-        71
+        b71
     } else {
-        72
+        b72
     };
-    if bytes.len() > 72
-        && bytes.len() <= 80
-        && line.is_char_boundary(keep)
-        && bytes[72..]
-            .iter()
-            .all(|b| b.is_ascii_digit() || b.is_ascii_whitespace())
+    if char_count > 72
+        && char_count <= 80
+        && line[b72..]
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c.is_ascii_whitespace())
     {
-        let cont = !bytes[71].is_ascii_whitespace();
+        let cont = c71.is_some_and(|c| !c.is_ascii_whitespace());
         (&line[..keep], cont)
     } else if require_col71_space_for_72_len
-        && bytes.len() == 72
-        && line.is_char_boundary(71)
-        && !bytes[71].is_ascii_whitespace()
-        && bytes[70].is_ascii_whitespace()
+        && char_count == 72
+        && c71.is_some_and(|c| !c.is_ascii_whitespace())
+        && c70.is_some_and(|c| c.is_ascii_whitespace())
     {
-        (&line[..71], true)
+        (&line[..b71], true)
     } else {
         (line, false)
     }
 }
 
-/// Return the operand slice up to the first unquoted whitespace (where inline comments/remarks start).
-pub(super) fn operand_slice(s: &str) -> &str {
-    let mut in_quotes = false;
+/// Return the operand slice up to the first unquoted whitespace, preserving `in_quotes` across continuations.
+pub(super) fn operand_slice_with_quote<'a>(s: &'a str, in_quotes: &mut bool) -> &'a str {
     let bytes = s.as_bytes();
     let mut i = 0;
     while i < bytes.len() {
         let b = bytes[i];
         if b == b'\'' {
-            if in_quotes && bytes.get(i + 1) == Some(&b'\'') {
+            if *in_quotes && bytes.get(i + 1) == Some(&b'\'') {
                 i += 2;
                 continue;
             }
-            in_quotes = !in_quotes;
-        } else if !in_quotes && b.is_ascii_whitespace() {
+            *in_quotes = !*in_quotes;
+        } else if !*in_quotes && b.is_ascii_whitespace() {
             return &s[..i];
         }
         i += 1;
     }
     s
+}
+
+/// Return the operand slice up to the first unquoted whitespace (where inline comments/remarks start).
+pub(super) fn operand_slice(s: &str) -> &str {
+    let mut in_quotes = false;
+    operand_slice_with_quote(s, &mut in_quotes)
 }
 
 /// Split operands at top-level commas (outside parentheses and single quotes).
