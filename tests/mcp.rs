@@ -3109,3 +3109,149 @@ fn footnote_code_orientation_mcp_roundtrip_unknown_and_absent() {
         replies[2]
     );
 }
+
+#[cfg(feature = "code")]
+#[test]
+fn mcp_code_symbol_truncation_and_batched_ops_parity() {
+    let t = tmp();
+    let state = t.path().join("state");
+    fs::create_dir_all(&state).unwrap();
+    let repo = t.path().join("repo");
+    fs::create_dir_all(repo.join("src")).unwrap();
+
+    // Build a hub function with >20 callees and >20 callers across files so default symbol output truncates both.
+    let mut callees_rs = String::new();
+    let mut callee_calls = String::new();
+    for i in 0..25 {
+        callees_rs.push_str(&format!("pub fn callee_{i}() -> i32 {{ {i} }}\n"));
+        callee_calls.push_str(&format!("    s += crate::callees::callee_{i}();\n"));
+    }
+    fs::write(repo.join("src/callees.rs"), callees_rs).unwrap();
+    fs::write(
+        repo.join("src/hub.rs"),
+        format!("pub fn hub() -> i32 {{\n    let mut s = 0;\n{callee_calls}    s\n}}\n"),
+    )
+    .unwrap();
+    let mut callers_rs = String::new();
+    for i in 0..25 {
+        callers_rs.push_str(&format!(
+            "pub fn caller_{i}() -> i32 {{ crate::hub::hub() }}\n"
+        ));
+    }
+    fs::write(repo.join("src/callers.rs"), callers_rs).unwrap();
+    fs::write(
+        repo.join("src/lib.rs"),
+        "pub mod callees;\npub mod hub;\npub mod callers;\n",
+    )
+    .unwrap();
+
+    let db = state.join("code.db");
+    cmd(&db)
+        .env("FOOTNOTE_STATE_DIR", &state)
+        .args(["code-index", repo.to_str().unwrap()])
+        .assert()
+        .success();
+
+    let calls = [
+        json!({"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {
+            "name": "footnote_code",
+            "arguments": {"op": "symbol", "target": ["hub"], "root": repo.to_str().unwrap(), "limit": 5}
+        }}),
+        json!({"jsonrpc": "2.0", "id": 2, "method": "tools/call", "params": {
+            "name": "footnote_code",
+            "arguments": {"op": "outline", "target": ["src/hub.rs", "src/lib.rs"], "root": repo.to_str().unwrap()}
+        }}),
+        json!({"jsonrpc": "2.0", "id": 3, "method": "tools/call", "params": {
+            "name": "footnote_code",
+            "arguments": {"op": "read", "target": ["src/hub.rs:1-5", "src/lib.rs:1-3"], "root": repo.to_str().unwrap()}
+        }}),
+        json!({"jsonrpc": "2.0", "id": 4, "method": "tools/call", "params": {
+            "name": "footnote_code",
+            "arguments": {"op": "search", "target": ["callee_1"], "root": repo.to_str().unwrap()}
+        }}),
+    ];
+    let stdin: String = calls.iter().map(|c| format!("{c}\n")).collect();
+    let out = cmd(&db)
+        .env("FOOTNOTE_STATE_DIR", &state)
+        .args(["serve", "--mcp"])
+        .write_stdin(stdin)
+        .assert()
+        .success()
+        .get_output()
+        .stdout
+        .clone();
+    let replies = responses(&String::from_utf8(out).unwrap());
+    assert_eq!(replies.len(), 4);
+
+    // 1. op=symbol reports positive truncation flags on both callers and callees.
+    assert_eq!(
+        replies[0]["result"]["isError"],
+        json!(false),
+        "{}",
+        replies[0]
+    );
+    let sym_val: Value = serde_json::from_str(&text(&replies[0]["result"])).unwrap();
+    let sym = sym_val["symbols"]
+        .get(0)
+        .or_else(|| sym_val["results"][0]["result"]["symbols"].get(0))
+        .unwrap_or(&Value::Null);
+    assert_eq!(sym["more_callers"], true, "{sym_val}");
+    assert_eq!(sym["more_callees"], true, "{sym_val}");
+    assert!(
+        sym["total_callees"].as_u64().unwrap_or(0)
+            > sym["callees"].as_array().unwrap().len() as u64,
+        "{sym_val}"
+    );
+
+    // 2-4. Batched outline, read, and search succeed cleanly.
+    for (idx, label) in [(1, "outline"), (2, "read"), (3, "search")] {
+        assert_eq!(
+            replies[idx]["result"]["isError"],
+            json!(false),
+            "{label}: {}",
+            replies[idx]
+        );
+    }
+}
+
+#[cfg(feature = "memory")]
+#[test]
+fn mcp_wake_up_reports_truncated_flag_when_max_chars_drops_items() {
+    let t = tmp();
+    let state = t.path().join("state");
+    fs::create_dir_all(&state).unwrap();
+    let saved = memory_session(
+        &state,
+        &[(
+            "footnote_remember",
+            json!({
+                "memories": [
+                    {"kind": "fact", "scope": "trunc-proj", "text": "a".repeat(200), "observed_at": "2026-12-17"},
+                    {"kind": "fact", "scope": "trunc-proj", "text": "b".repeat(200), "observed_at": "2026-12-17"},
+                ]
+            }),
+        )],
+    );
+    assert_eq!(saved[0]["isError"], json!(false), "{}", saved[0]);
+    let receipt: Value = serde_json::from_str(&text(&saved[0])).unwrap();
+    for item in receipt["stored"].as_array().unwrap() {
+        let id = item["id"].as_i64().unwrap().to_string();
+        cmd(&state.join("memory.db"))
+            .env("FOOTNOTE_STATE_DIR", &state)
+            .args(["memory-tag", &id, "--add", "project-context"])
+            .assert()
+            .success();
+    }
+
+    let r = memory_session(
+        &state,
+        &[(
+            "footnote_wake_up",
+            json!({"project": "trunc-proj", "limit": 1}),
+        )],
+    );
+    assert_eq!(r[0]["isError"], json!(false), "{}", r[0]);
+    let wake: Value = serde_json::from_str(&text(&r[0])).unwrap();
+    assert_eq!(wake["kind"], "memory_pack");
+    assert_eq!(wake["truncated"], true, "{wake}");
+}

@@ -273,3 +273,53 @@ fn readiness_reports_not_built_without_code_feature() {
     assert_eq!(crit["passed"], false);
     assert!(crit["fix"].as_str().is_some_and(|s| !s.is_empty()));
 }
+
+#[test]
+fn readiness_handles_git_worktree_outside_symlink_and_truncation() {
+    let dir = tempfile::tempdir().unwrap();
+    let state = dir.path().join("state");
+    let main_repo = dir.path().join("main-repo");
+    cargo_fixture(&main_repo);
+
+    // Create a linked git worktree (its `.git` is a file pointing back to main_repo).
+    let worktree = dir.path().join("wt-check");
+    let mut wt_cmd = StdCommand::new("git");
+    for key in SCRUB_GIT_ENV {
+        wt_cmd.env_remove(key);
+    }
+    let wt_status = wt_cmd
+        .current_dir(&main_repo)
+        .args(["worktree", "add", "-b", "wt-branch"])
+        .arg(&worktree)
+        .status()
+        .unwrap();
+    assert!(wt_status.success(), "git worktree add failed");
+    assert!(
+        worktree.join(".git").is_file(),
+        "worktree must use .git file"
+    );
+
+    // Place an outside-root target file and link it inside the worktree if symlinks are allowed.
+    let outside = dir.path().join("outside-secret.txt");
+    fs::write(&outside, "outside secret").unwrap();
+    let link_path = worktree.join("outside-link.txt");
+    #[cfg(unix)]
+    let _ = std::os::unix::fs::symlink(&outside, &link_path);
+    #[cfg(windows)]
+    let _ = std::os::windows::fs::symlink_file(&outside, &link_path);
+
+    let out = run_readiness(&state, dir.path(), &[worktree.to_str().unwrap(), "--json"]);
+    assert!(
+        out.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let v: Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert!(v["criteria"].is_array(), "{v}");
+    assert!(v["summary"].is_object(), "{v}");
+    // Evidence strings must never leak the outside symlink target content.
+    assert!(
+        !String::from_utf8_lossy(&out.stdout).contains("outside secret"),
+        "{v}"
+    );
+}

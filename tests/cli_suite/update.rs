@@ -66,3 +66,36 @@ fn update_keeps_the_previous_binary_and_rollback_restores_it() {
     let back = run(&["rollback"]);
     assert_eq!(sha(&installed), old_sha, "{back}");
 }
+
+#[test]
+fn update_refuses_self_overwrite_and_missing_or_directory_source() {
+    let t = tempfile::tempdir().unwrap();
+    let name = if cfg!(windows) {
+        "footnote.exe"
+    } else {
+        "footnote"
+    };
+    let installed = t.path().join("install").join(name);
+    fs::create_dir_all(installed.parent().unwrap()).unwrap();
+    fs::copy(assert_cmd::cargo::cargo_bin!("footnote"), &installed).unwrap();
+    let old_sha = sha(&installed);
+    let state = t.path().join("state");
+
+    for bad in [
+        installed.as_path(),
+        t.path().join("does-not-exist.exe").as_path(),
+        installed.parent().unwrap(),
+    ] {
+        let out = crate::common::std_cmd_for(&installed, &state)
+            .args(["update", "--from"])
+            .arg(bad)
+            .output()
+            .unwrap();
+        assert!(
+            !out.status.success(),
+            "expected refusal for {}",
+            bad.display()
+        );
+        assert_eq!(sha(&installed), old_sha, "binary must stay untouched");
+    }
+}

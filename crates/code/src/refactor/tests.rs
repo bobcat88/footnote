@@ -1700,3 +1700,97 @@ fn issue_754_python_go_ts_import_and_overload_regressions() {
         cyc.conflicts
     );
 }
+
+#[test]
+fn issue_383_deep_ast_and_cyclic_tsconfig_through_index_parser_and_cli() {
+    // 1. Deeply nested expressions across languages must not stack-overflow through index_parser.
+    let depth = MAX_AST_DEPTH + 40;
+    let cases = [
+        (
+            "deep.rs",
+            format!(
+                "pub fn f() -> i32 {{ {}1{} }}\n",
+                "(".repeat(depth),
+                ")".repeat(depth)
+            ),
+        ),
+        (
+            "deep.py",
+            format!(
+                "def f():\n    return {}1{}\n",
+                "(".repeat(depth),
+                ")".repeat(depth)
+            ),
+        ),
+        (
+            "deep.ts",
+            format!(
+                "export const x = {}1{};\n",
+                "(".repeat(depth),
+                ")".repeat(depth)
+            ),
+        ),
+        (
+            "deep.java",
+            format!(
+                "class A {{ int f() {{ return {}1{}; }} }}\n",
+                "(".repeat(depth),
+                ")".repeat(depth)
+            ),
+        ),
+        (
+            "deep.cpp",
+            format!(
+                "int f() {{ return {}1{}; }}\n",
+                "(".repeat(depth),
+                ")".repeat(depth)
+            ),
+        ),
+    ];
+    let t = tempfile::tempdir().unwrap();
+    for (name, body) in &cases {
+        write_file(t.path(), name, body);
+    }
+    let db = t.path().join("code.db");
+    // Must terminate cleanly without stack overflow across all 5 languages.
+    let _indexed = crate::index_parser(t.path(), &db).unwrap();
+
+    // 2. Cyclic tsconfig.json extends must terminate cleanly during refactor planning.
+    write_file(
+        t.path(),
+        "tsconfig.json",
+        r#"{"extends": "./tsconfig.b.json"}"#,
+    );
+    write_file(
+        t.path(),
+        "tsconfig.b.json",
+        r#"{"extends": "./tsconfig.json"}"#,
+    );
+    write_file(
+        t.path(),
+        "src/a.ts",
+        "export function helper() { return 1; }\n",
+    );
+    write_file(
+        t.path(),
+        "src/b.ts",
+        "import { helper } from './a';\nexport const v = helper();\n",
+    );
+    let _ = crate::index_parser(t.path(), &db).unwrap();
+    let plan = plan_refactor(
+        Some(&db),
+        t.path(),
+        RefactorKind::Rename,
+        "helper",
+        "renamed",
+    )
+    .unwrap();
+    assert!(
+        plan.conflicts
+            .iter()
+            .any(|c| c.kind == "parse_depth_exceeded")
+            || plan.safe,
+        "cyclic tsconfig must not crash or hang: {:?}",
+        plan.conflicts
+    );
+}

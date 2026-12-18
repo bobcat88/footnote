@@ -166,6 +166,7 @@ pub fn bundle(
     out: Option<&Path>,
 ) -> Result<Value> {
     let (site, version, db) = docs::find_entry(state, library, version)?;
+    let _lock = crate::docs::lock_entry(&db)?;
     let lic: Licence = std::fs::read(docs::licence_sidecar(&db))
         .ok()
         .and_then(|b| serde_json::from_slice(&b).ok())
@@ -813,6 +814,43 @@ mod tests {
         assert!(
             !db.with_extension("install.lock").exists(),
             "install_file must not create legacy .install.lock"
+        );
+    }
+
+    #[test]
+    fn bundle_uses_unified_docs_entry_lock() {
+        let tmp = tempfile::tempdir().unwrap();
+        let state = tmp.path().join("state");
+        let db = docs::cache_db_path(&state, "bundle-lock-lib", "1.0.0");
+        std::fs::create_dir_all(db.parent().unwrap()).unwrap();
+        {
+            let c = crate::app::open(&db, true).unwrap();
+            docs::checkpoint_to_single_file(&c).unwrap();
+        }
+        let lic = Licence {
+            name: "MIT".into(),
+            redistributable: true,
+            url: "https://example.com".into(),
+        };
+        std::fs::write(
+            docs::licence_sidecar(&db),
+            serde_json::to_vec(&lic).unwrap(),
+        )
+        .unwrap();
+        let key_path = tmp.path().join("key.hex");
+        let _ = keygen(&key_path).unwrap();
+        let out_path = tmp.path().join("out.fnbundle");
+        let _ = bundle(
+            &state,
+            "bundle-lock-lib",
+            Some("1.0.0"),
+            &key_path,
+            Some(&out_path),
+        )
+        .unwrap();
+        assert!(
+            db.with_extension("lock").exists(),
+            "bundle must acquire unified .lock via docs::lock_entry"
         );
     }
 }

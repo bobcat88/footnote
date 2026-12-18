@@ -349,3 +349,48 @@ fn assert_private(file: &std::path::Path) {
         assert!(!acl.contains("(I)"), "key file inherits access: {acl}");
     }
 }
+
+#[test]
+fn concurrent_docs_bundle_calls_serialize_on_entry_lock() {
+    let (env, src, _public) = setup(true);
+    let key = env.root.join("key.hex");
+    let outs: Vec<_> = (0..3)
+        .map(|i| env.root.join(format!("concurrent-{i}.fnbundle")))
+        .collect();
+    let results: Vec<_> = std::thread::scope(|s| {
+        let handles: Vec<_> = outs
+            .iter()
+            .map(|out| {
+                let src = &src;
+                let key = &key;
+                s.spawn(move || {
+                    ok(
+                        src,
+                        &[
+                            "docs",
+                            "bundle",
+                            "acme",
+                            "--version",
+                            "1.0",
+                            "--key",
+                            key.to_str().unwrap(),
+                            "--out",
+                            out.to_str().unwrap(),
+                        ],
+                    )
+                })
+            })
+            .collect();
+        handles.into_iter().map(|h| h.join().unwrap()).collect()
+    });
+    assert_eq!(results.len(), 3);
+    let first_sha = results[0]["sha256"].as_str().unwrap();
+    for (i, r) in results.iter().enumerate() {
+        assert_eq!(r["sha256"].as_str().unwrap(), first_sha, "{i}: {r}");
+        assert!(outs[i].is_file(), "missing bundle {i}");
+    }
+    assert!(
+        src.join("docs/acme/1.0.lock").exists(),
+        "docs bundle must acquire docs/acme/1.0.lock"
+    );
+}

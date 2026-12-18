@@ -2629,6 +2629,122 @@ mod apple_sqlite_apfs_tests {
     }
 
     #[test]
+    fn v5_to_v6_corpus_and_memory_upgrade_query_and_trigger_matrix() {
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join("corpus_v5_matrix.db");
+        {
+            let conn = Connection::open(&db_path).unwrap();
+            conn.execute_batch(
+                "CREATE TABLE sources(id INTEGER PRIMARY KEY,root TEXT NOT NULL,path TEXT NOT NULL UNIQUE,sha256 TEXT NOT NULL,revision INTEGER NOT NULL,status TEXT NOT NULL,extractor TEXT NOT NULL);
+                 CREATE TABLE chunks(id INTEGER PRIMARY KEY AUTOINCREMENT,source_id INTEGER NOT NULL REFERENCES sources(id),heading TEXT NOT NULL,page INTEGER,line INTEGER NOT NULL,text TEXT NOT NULL);
+                 CREATE VIRTUAL TABLE search_fts USING fts5(text,heading, tokenize='unicode61 remove_diacritics 2');
+                 CREATE TABLE records(id INTEGER PRIMARY KEY AUTOINCREMENT,fingerprint TEXT NOT NULL UNIQUE,payload TEXT NOT NULL,payload_sha256 TEXT NOT NULL,status TEXT NOT NULL CHECK(status IN ('proposal','validated','superseded')),revision INTEGER NOT NULL,validation TEXT);
+                 CREATE TABLE record_history(record_id INTEGER NOT NULL,revision INTEGER NOT NULL,snapshot TEXT NOT NULL,PRIMARY KEY(record_id,revision));
+                 CREATE VIRTUAL TABLE records_fts USING fts5(body,tokenize='unicode61 remove_diacritics 2');
+                 CREATE TABLE memories(source_id INTEGER PRIMARY KEY REFERENCES sources(id),kind TEXT NOT NULL,scope TEXT NOT NULL,observed_at TEXT NOT NULL);
+                 INSERT INTO sources(id,root,path,sha256,revision,status,extractor) VALUES(1,'','legacy.md','h1',1,'indexed','md');
+                 INSERT INTO chunks(id,source_id,heading,page,line,text) VALUES(1,1,'Legacy',NULL,1,'legacy corpus alpha');
+                 INSERT INTO search_fts(rowid,text,heading) VALUES(1,'legacy corpus alpha','Legacy');
+                 INSERT INTO records(id,fingerprint,payload,payload_sha256,status,revision) VALUES(1,'fp1',json_object('root_cause','legacy record gamma'),'sha1','validated',1);
+                 INSERT INTO records_fts(rowid,body) VALUES(1,'legacy record gamma');
+                 PRAGMA user_version = 5;",
+            )
+            .unwrap();
+        }
+        let conn = open(&db_path, true).unwrap();
+        let uv: i64 = conn
+            .pragma_query_value(None, "user_version", |r| r.get(0))
+            .unwrap();
+        assert_eq!(uv, SCHEMA);
+
+        // Pre-existing chunk and record remain queryable after upgrade.
+        let chunk_hits: i64 = conn
+            .query_row(
+                "SELECT count(*) FROM search_fts WHERE search_fts MATCH 'alpha'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(chunk_hits, 1);
+        let rec_hits: i64 = conn
+            .query_row(
+                "SELECT count(*) FROM records_fts WHERE records_fts MATCH 'gamma'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(rec_hits, 1);
+
+        // Insert triggers populate FTS5 for new rows.
+        conn.execute(
+            "INSERT INTO sources(id,root,path,sha256,revision,status,extractor) VALUES(2,'','new.md','h2',1,'indexed','md')",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO chunks(id,source_id,heading,page,line,text) VALUES(2,2,'New',NULL,1,'fresh corpus omega')",
+            [],
+        )
+        .unwrap();
+        let new_hits: i64 = conn
+            .query_row(
+                "SELECT count(*) FROM search_fts WHERE search_fts MATCH 'omega'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(new_hits, 1);
+
+        // Update & supersede trigger on records updates records_fts.
+        conn.execute(
+            "UPDATE records SET payload=json_object('root_cause','replaced record sigma'), status='superseded', revision=2 WHERE id=1",
+            [],
+        )
+        .unwrap();
+        let old_rec: i64 = conn
+            .query_row(
+                "SELECT count(*) FROM records_fts WHERE records_fts MATCH 'gamma'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        let new_rec: i64 = conn
+            .query_row(
+                "SELECT count(*) FROM records_fts WHERE records_fts MATCH 'sigma'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(old_rec, 0);
+        assert_eq!(new_rec, 1);
+
+        // Delete triggers remove from both FTS5 tables and keep integrity-check green.
+        conn.execute("DELETE FROM chunks WHERE id=2", []).unwrap();
+        let deleted_chunk: i64 = conn
+            .query_row(
+                "SELECT count(*) FROM search_fts WHERE search_fts MATCH 'omega'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(deleted_chunk, 0);
+        conn.execute("DELETE FROM records WHERE id=1", []).unwrap();
+        let deleted_rec: i64 = conn
+            .query_row(
+                "SELECT count(*) FROM records_fts WHERE records_fts MATCH 'sigma'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(deleted_rec, 0);
+        conn.execute_batch(
+            "INSERT INTO search_fts(search_fts) VALUES('integrity-check');
+             INSERT INTO records_fts(records_fts, rank) VALUES('integrity-check', 1);",
+        )
+        .unwrap();
+    }
+
+    #[test]
     fn lexical_chunks_whitespace_query_and_large_limit_succeed() {
         let conn = Connection::open_in_memory().unwrap();
         conn.execute_batch(
