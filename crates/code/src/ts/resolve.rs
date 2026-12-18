@@ -1117,6 +1117,19 @@ impl<'a> JsResolver<'a> {
     /// The one class or interface a TypeScript/JavaScript type name denotes in `file`: through its import (followed
     /// across barrels), else the only type of that name in `file`, else the only one in the project.
     pub(super) fn cls(&self, ty: &str, file: usize) -> Option<usize> {
+        let mut visited = FxHashSet::default();
+        self.cls_bounded(ty, file, &mut visited)
+    }
+
+    fn cls_bounded(
+        &self,
+        ty: &str,
+        file: usize,
+        visited: &mut FxHashSet<(String, usize)>,
+    ) -> Option<usize> {
+        if visited.len() >= 64 || !visited.insert((ty.to_string(), file)) {
+            return None;
+        }
         let t = self.t;
         if !matches!(t.files[file].1, Lang::Ts | Lang::Tsx | Lang::Js) {
             return None;
@@ -1139,7 +1152,7 @@ impl<'a> JsResolver<'a> {
                 && t.defs[d].kind == "value"
                 && let Some(ret) = t.defs[d].ret.as_deref()
             {
-                return self.cls(ret, t.defs[d].file);
+                return self.cls_bounded(ret, t.defs[d].file, visited);
             }
             return None;
         }
@@ -1596,5 +1609,56 @@ impl<'a> Resolver<'a> {
             }
         }
         None
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn js_resolver_cls_breaks_value_export_cycles() {
+        let mut a_def = Def::new(
+            "X".into(),
+            "value",
+            [0, 0, 0, 1],
+            [0, 0, 0, 1],
+            "export const X = new X();".into(),
+        );
+        a_def.ret = Some("X".into());
+        let mut imports = FxHashMap::default();
+        imports.insert("X".into(), "./a".into());
+
+        let loaded = Loaded {
+            files: vec![("src/a.ts".into(), Lang::Ts, Vec::new())],
+            crates: FxHashMap::default(),
+            tsconfigs: TsConfigMap::default(),
+            js_stems: FxHashSet::default(),
+            seen: Vec::new(),
+            truncated: None,
+        };
+        let extracted = Extracted {
+            cpp: FxHashMap::default(),
+            defs: vec![a_def],
+            calls: Vec::new(),
+            imports: vec![imports],
+            top_imports: vec![FxHashSet::default()],
+            conflicting: vec![FxHashSet::default()],
+            reexports: vec![vec![ReExport {
+                module: "./a".into(),
+                names: None,
+            }]],
+            namespaces: vec![FxHashSet::default()],
+            py_imports: vec![Vec::new()],
+            py_all: vec![PyAll::Absent],
+            raw_fields: FxHashMap::default(),
+            field_names: FxHashSet::default(),
+            supers: FxHashMap::default(),
+            rust_links: Vec::new(),
+            cobol_field_refs: Vec::new(),
+        };
+        let tables = Tables::new(&loaded, &extracted);
+        let resolver = JsResolver::new(&tables);
+        assert_eq!(resolver.cls("X", 0), None);
     }
 }

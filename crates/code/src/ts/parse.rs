@@ -494,6 +494,30 @@ pub(super) fn extract_files(
     slots.into_iter().map(Option::unwrap_or_default).collect()
 }
 
+/// Deepest AST accepted before recursive walks run.
+pub(super) const MAX_AST_DEPTH: usize = 512;
+
+/// Iterative (heap-free, stack-safe) check that no node sits more than `limit` levels below `root`.
+pub(super) fn ast_depth_exceeds(root: Node<'_>, limit: usize) -> bool {
+    let mut cursor = root.walk();
+    let mut depth = 0usize;
+    loop {
+        if cursor.goto_first_child() {
+            depth += 1;
+            if depth > limit {
+                return true;
+            }
+            continue;
+        }
+        while !cursor.goto_next_sibling() {
+            if !cursor.goto_parent() {
+                return false;
+            }
+            depth -= 1;
+        }
+    }
+}
+
 /// What the parser reads from one file alone, before any link across files is made. It depends only on the file's bytes
 /// (and, for Rust, on the project's closure-taking macros), so `sync` keeps it per file and content hash (#416).
 pub(super) fn extract(
@@ -523,12 +547,18 @@ pub(super) fn extract(
     let Some(tree) = w.parser.parse(src, None) else {
         return out;
     };
+    if ast_depth_exceeds(tree.root_node(), MAX_AST_DEPTH) {
+        return out;
+    }
     // A closure-taking test macro's invocations, parsed as the Rust they stand for (#413).
     let mut tree = tree;
     let mut macro_fns: Vec<MacroFn> = Vec::new();
     let rewritten: Vec<u8>;
     let src = match rust_macro_closures(&mut w.parser, *l, &tree, src, closure_macros) {
         Some((t, buf, f)) => {
+            if ast_depth_exceeds(t.root_node(), MAX_AST_DEPTH) {
+                return out;
+            }
             (tree, rewritten, macro_fns) = (t, buf, f);
             rewritten.as_slice()
         }
@@ -1759,6 +1789,9 @@ pub(super) fn project_closure_macros(
                 let Some(tree) = parser.parse(src, None) else {
                     continue;
                 };
+                if ast_depth_exceeds(tree.root_node(), MAX_AST_DEPTH) {
+                    continue;
+                }
                 let m = rust_closure_macros(tree.root_node(), src);
                 cache.put_macros(path, shas[i], &m);
                 m
@@ -3533,15 +3566,19 @@ pub(super) fn ts_decorated_span(node: &Node, name: &str, src: &[u8]) -> [i32; 4]
 /// Resolve a bare generic type parameter name (`T`) to its `extends` constraint or default type from enclosing
 /// function, method, class, or interface `type_parameters`.
 pub(super) fn ts_resolve_type_param(node: Node, ty: &str, src: &[u8]) -> Option<String> {
-    if let Some(inner) = ty
-        .trim()
+    let mut promise_depth = 0usize;
+    let mut cur_ty = ty.trim();
+    while let Some(inner) = cur_ty
         .strip_prefix("Promise<")
         .and_then(|s| s.strip_suffix('>'))
-        && let Some(resolved) = ts_resolve_type_param(node, inner, src)
     {
-        return Some(format!("Promise<{resolved}>"));
+        promise_depth += 1;
+        if promise_depth > MAX_AST_DEPTH {
+            return None;
+        }
+        cur_ty = inner.trim();
     }
-    let name = head_dyn(ty)?;
+    let name = head_dyn(cur_ty)?;
     let mut cur = Some(node);
     while let Some(n) = cur {
         if let Some(tp_list) = n.child_by_field_name("type_parameters") {
@@ -3564,7 +3601,11 @@ pub(super) fn ts_resolve_type_param(node: Node, ty: &str, src: &[u8]) -> Option<
                             .trim_start_matches('=')
                             .trim();
                         if !cleaned.is_empty() {
-                            return Some(cleaned.to_string());
+                            let mut out = cleaned.to_string();
+                            for _ in 0..promise_depth {
+                                out = format!("Promise<{out}>");
+                            }
+                            return Some(out);
                         }
                     }
                     return None;
@@ -3766,35 +3807,47 @@ pub(super) fn ts_super_name(node: Node, src: &[u8]) -> Option<String> {
 
 /// Whether a TS/JS statement directly declares or assigns `name` (not a nested callback like `beforeEach(() => ...)`).
 pub(super) fn is_ts_direct_rebind(s: Node, name: &str, src: &[u8]) -> bool {
-    match s.kind() {
-        "lexical_declaration" | "variable_declaration" => {
-            let mut c = s.walk();
-            s.named_children(&mut c).any(|d| {
-                d.kind() == "variable_declarator"
-                    && d.child_by_field_name("name")
-                        .is_some_and(|n| n.utf8_text(src).is_ok_and(|t| has_word(t, name)))
-            })
+    let mut stack = vec![(s, 0usize)];
+    while let Some((node, depth)) = stack.pop() {
+        match node.kind() {
+            "lexical_declaration" | "variable_declaration" => {
+                let mut c = node.walk();
+                if node.named_children(&mut c).any(|d| {
+                    d.kind() == "variable_declarator"
+                        && d.child_by_field_name("name")
+                            .is_some_and(|n| n.utf8_text(src).is_ok_and(|t| has_word(t, name)))
+                }) {
+                    return true;
+                }
+            }
+            "expression_statement" => {
+                if node
+                    .named_child(0)
+                    .filter(|a| {
+                        matches!(
+                            a.kind(),
+                            "assignment_expression" | "augmented_assignment_expression"
+                        )
+                    })
+                    .and_then(|a| a.child_by_field_name("left"))
+                    .is_some_and(|l| l.utf8_text(src).is_ok_and(|t| t.trim() == name))
+                {
+                    return true;
+                }
+            }
+            "if_statement" | "statement_block" | "else_clause" | "for_statement"
+            | "for_in_statement" | "while_statement" | "do_statement" | "try_statement"
+            | "catch_clause" | "finally_clause" | "switch_statement" | "switch_body"
+            | "switch_case" | "switch_default"
+                if depth < MAX_AST_DEPTH =>
+            {
+                let mut c = node.walk();
+                stack.extend(node.named_children(&mut c).map(|k| (k, depth + 1)));
+            }
+            _ => {}
         }
-        "expression_statement" => s
-            .named_child(0)
-            .filter(|a| {
-                matches!(
-                    a.kind(),
-                    "assignment_expression" | "augmented_assignment_expression"
-                )
-            })
-            .and_then(|a| a.child_by_field_name("left"))
-            .is_some_and(|l| l.utf8_text(src).is_ok_and(|t| t.trim() == name)),
-        "if_statement" | "statement_block" | "else_clause" | "for_statement"
-        | "for_in_statement" | "while_statement" | "do_statement" | "try_statement"
-        | "catch_clause" | "finally_clause" | "switch_statement" | "switch_body"
-        | "switch_case" | "switch_default" => {
-            let mut c = s.walk();
-            s.named_children(&mut c)
-                .any(|k| is_ts_direct_rebind(k, name, src))
-        }
-        _ => false,
     }
+    false
 }
 
 /// Extract TS/JS class fields and interface properties whose type is a `function_type`
@@ -3853,32 +3906,44 @@ pub(super) fn ts_callable_fields(root: Node, src: &[u8], defs: &mut Vec<Def>) {
 }
 
 /// `name instanceof Type` (possibly inside `&&` chain), returning `Type`.
-pub(super) fn ts_pos_instanceof(mut n: Node, name: &str, src: &[u8]) -> Option<String> {
-    while n.kind() == "parenthesized_expression" {
-        n = n.named_child(0)?;
-    }
-    if n.kind() == "binary_expression" {
-        let op = n
-            .child_by_field_name("operator")
-            .and_then(|o| o.utf8_text(src).ok())
-            .unwrap_or("");
-        if op == "instanceof" {
-            let left = n.child_by_field_name("left")?;
-            let right = n.child_by_field_name("right")?;
-            if left.kind() == "identifier"
-                && left.utf8_text(src).ok() == Some(name)
-                && right.kind() == "identifier"
-            {
-                return right.utf8_text(src).ok().map(str::to_string);
+pub(super) fn ts_pos_instanceof(n: Node, name: &str, src: &[u8]) -> Option<String> {
+    let mut stack = vec![(n, 0usize)];
+    while let Some((mut cur, depth)) = stack.pop() {
+        if depth > MAX_AST_DEPTH {
+            continue;
+        }
+        while cur.kind() == "parenthesized_expression" {
+            let Some(inner) = cur.named_child(0) else {
+                break;
+            };
+            cur = inner;
+        }
+        if cur.kind() == "binary_expression" {
+            let op = cur
+                .child_by_field_name("operator")
+                .and_then(|o| o.utf8_text(src).ok())
+                .unwrap_or("");
+            if op == "instanceof" {
+                let Some(left) = cur.child_by_field_name("left") else {
+                    continue;
+                };
+                let Some(right) = cur.child_by_field_name("right") else {
+                    continue;
+                };
+                if left.kind() == "identifier"
+                    && left.utf8_text(src).ok() == Some(name)
+                    && right.kind() == "identifier"
+                {
+                    return right.utf8_text(src).ok().map(str::to_string);
+                }
+            } else if op == "&&" && depth < MAX_AST_DEPTH {
+                if let Some(right) = cur.child_by_field_name("right") {
+                    stack.push((right, depth + 1));
+                }
+                if let Some(left) = cur.child_by_field_name("left") {
+                    stack.push((left, depth + 1));
+                }
             }
-        } else if op == "&&" {
-            return n
-                .child_by_field_name("left")
-                .and_then(|l| ts_pos_instanceof(l, name, src))
-                .or_else(|| {
-                    n.child_by_field_name("right")
-                        .and_then(|r| ts_pos_instanceof(r, name, src))
-                });
         }
     }
     None
@@ -3948,7 +4013,7 @@ fn py_elem_ty(ty: &str, is_index: bool) -> Option<String> {
     let open = s.find('[')?;
     let close = s.rfind(']')?;
     let head = s[..open].rsplit('.').next().unwrap_or("").trim();
-    let inner = &s[open + 1..close];
+    let inner = s.get(open + 1..close)?;
     if is_index && matches!(head, "dict" | "Dict" | "Mapping" | "MutableMapping") {
         let mut depth = 0usize;
         for (i, ch) in inner.char_indices() {
@@ -4254,4 +4319,55 @@ fn has_enclosing_ts_fn(mut node: Node) -> bool {
         node = p;
     }
     false
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn py_elem_ty_handles_malformed_brackets_without_panicking() {
+        assert_eq!(py_elem_ty("][", false), None);
+        assert_eq!(py_elem_ty("][", true), None);
+        assert_eq!(py_elem_ty("list][int", false), None);
+    }
+
+    #[test]
+    fn ts_resolve_type_param_caps_nested_promise_depth() {
+        let mut parser = Parser::new();
+        parser
+            .set_language(&tree_sitter_typescript::LANGUAGE_TYPESCRIPT.into())
+            .unwrap();
+        let src = b"function f<T extends string>(): T { return '' as T; }";
+        let tree = parser.parse(src, None).unwrap();
+        let fn_node = tree.root_node().named_child(0).unwrap();
+        let deep = format!("{}T{}", "Promise<".repeat(600), ">".repeat(600));
+        assert_eq!(ts_resolve_type_param(fn_node, &deep, src), None);
+    }
+
+    #[test]
+    fn extract_skips_ast_exceeding_max_depth() {
+        let mut src = String::new();
+        for _ in 0..600 {
+            src.push_str("if (x) { ");
+        }
+        src.push_str("const y = 1;");
+        for _ in 0..600 {
+            src.push_str(" }");
+        }
+        let mut compiled = Compiled::default();
+        if let Some(c) = compile(Lang::Ts) {
+            compiled.insert(Lang::Ts, c);
+        }
+        let mut worker = Worker::new();
+        let facts = extract(
+            &Lang::Ts,
+            src.as_bytes(),
+            &mut worker,
+            &compiled,
+            None,
+            &FxHashMap::default(),
+        );
+        assert!(facts.defs.is_empty());
+    }
 }

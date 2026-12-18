@@ -5,6 +5,7 @@
 //! keeping the loaded library handle alive for the lifetime of the process.
 
 use ignore::WalkBuilder;
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, OnceLock};
 use tree_sitter::Language;
@@ -87,12 +88,30 @@ pub fn verify_cpp_plugin_at(
     .map_err(|e| e.to_string())
 }
 
+/// Open `path` for reading with `FILE_SHARE_READ` on Windows so writers/deleters cannot swap the
+/// file between verification and `LoadLibraryExW`.
+fn open_read_shared(path: &Path) -> Result<std::fs::File, String> {
+    let mut opts = std::fs::OpenOptions::new();
+    opts.read(true);
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        // FILE_SHARE_READ (1): allow concurrent readers while denying write/delete sharing.
+        opts.share_mode(1);
+    }
+    opts.open(path)
+        .map_err(|e| format!("failed to open C++ grammar plugin {}: {e}", path.display()))
+}
+
 /// Only load from Footnote's state directory, never from the repository being indexed.
 /// A test run can point at the standalone crate's build without installing it.
 pub(crate) fn language() -> Option<Language> {
     static LOADED: OnceLock<Language> = OnceLock::new();
+    static INIT_LOCK: Mutex<()> = Mutex::new(());
     // Enforce company policy both before first load and on every subsequent call (#685).
     footnote_core::plugin_verify::check_plugin_policy(LANG_CPP_PLUGIN_ID).ok()?;
+
+    let _init_guard = INIT_LOCK.lock().ok()?;
 
     #[cfg(test)]
     if let Some(override_raw) = std::env::var_os("FOOTNOTE_LANG_CPP_PATH").filter(|v| !v.is_empty())
@@ -116,6 +135,11 @@ pub(crate) fn language() -> Option<Language> {
             && std::fs::symlink_metadata(&path).is_ok_and(|m| m.is_file());
         return valid_file.then(|| lang.clone());
     }
+    footnote_core::no_links(&path).ok()?;
+    if !std::fs::symlink_metadata(&path).ok()?.is_file() {
+        return None;
+    }
+    let _read_guard = open_read_shared(&path).ok()?;
     verify_cpp_plugin_at(&state, &path, footnote_core::config::policy_path()).ok()?;
     let lang = load_cpp_language_from(&path).ok()?;
     Some(LOADED.get_or_init(|| lang).clone())
@@ -178,6 +202,24 @@ pub fn load_cpp_language_from(path: &Path) -> Result<Language, String> {
         ));
     }
 
+    let canonical = std::fs::canonicalize(path).map_err(|e| {
+        format!(
+            "failed to canonicalize C++ grammar plugin {}: {e}",
+            path.display()
+        )
+    })?;
+
+    static LOADED_LIBS: OnceLock<Mutex<HashMap<PathBuf, (libloading::Library, Language)>>> =
+        OnceLock::new();
+    let registry = LOADED_LIBS.get_or_init(|| Mutex::new(HashMap::new()));
+    let mut guard = registry
+        .lock()
+        .map_err(|_| "C++ grammar plugin registry lock poisoned".to_string())?;
+    if let Some((_, cached)) = guard.get(&canonical) {
+        return Ok(cached.clone());
+    }
+
+    let _read_guard = open_read_shared(path)?;
     let lib = open_library_restricted(path)?;
 
     // SAFETY: `footnote_lang_cpp_abi` is an `extern "C" fn() -> u32` exported by `footnote-lang-cpp`.
@@ -200,6 +242,21 @@ pub fn load_cpp_language_from(path: &Path) -> Result<Language, String> {
         ));
     }
 
+    // Validate plugin ABI metadata when exported by the shared library.
+    // SAFETY: `footnote_lang_cpp_plugin_abi` is an `extern "C" fn() -> u32` when exported.
+    if let Ok(plugin_abi_sym) =
+        unsafe { lib.get::<unsafe extern "C" fn() -> u32>(b"footnote_lang_cpp_plugin_abi\0") }
+    {
+        // SAFETY: `footnote_lang_cpp_plugin_abi` was resolved with signature `extern "C" fn() -> u32`.
+        let plugin_abi = unsafe { plugin_abi_sym() };
+        if plugin_abi != LANG_CPP_ABI_VERSION {
+            return Err(format!(
+                "incompatible C++ plugin ABI version {plugin_abi} in {} (expected {LANG_CPP_ABI_VERSION})",
+                path.display()
+            ));
+        }
+    }
+
     // SAFETY: `footnote_tree_sitter_cpp` is an `extern "C" fn() -> *const ()` exported by `footnote-lang-cpp`.
     let lang_sym: libloading::Symbol<'_, unsafe extern "C" fn() -> *const ()> =
         unsafe { lib.get(b"footnote_tree_sitter_cpp\0") }.map_err(|e| {
@@ -218,17 +275,21 @@ pub fn load_cpp_language_from(path: &Path) -> Result<Language, String> {
     }
     let raw_fn = *lang_sym;
 
-    static LOADED_LIBS: OnceLock<Mutex<Vec<libloading::Library>>> = OnceLock::new();
-    let registry = LOADED_LIBS.get_or_init(|| Mutex::new(Vec::new()));
-    registry
-        .lock()
-        .map_err(|_| "C++ grammar plugin registry lock poisoned".to_string())?
-        .push(lib);
-
     // SAFETY: `raw_fn` is a valid `extern "C" fn() -> *const ()` from the loaded library,
     // which is kept alive for `'static` in `LOADED_LIBS`, and `ptr` was verified non-null.
     let lang_fn = unsafe { LanguageFn::from_raw(raw_fn) };
-    Ok(Language::new(lang_fn))
+    let lang = Language::new(lang_fn);
+    if !supported.contains(&lang.abi_version()) || !lang.is_parseable() {
+        return Err(format!(
+            "C++ grammar in {} failed tree-sitter Language validation (abi={}, parseable={})",
+            path.display(),
+            lang.abi_version(),
+            lang.is_parseable()
+        ));
+    }
+
+    guard.insert(canonical, (lib, lang.clone()));
+    Ok(lang)
 }
 
 /// Counts C++ source and header files under `root` (respecting `.gitignore`).
@@ -477,5 +538,16 @@ mod tests {
             lang_cpp_asset_for(std::env::consts::OS, std::env::consts::ARCH),
             Some(LANG_CPP_ASSET)
         );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn open_read_shared_allows_readers_and_blocks_writers_on_windows() {
+        let dir = tempdir().unwrap();
+        let file = dir.path().join("plugin.dll");
+        fs::write(&file, b"payload").unwrap();
+        let _guard = open_read_shared(&file).unwrap();
+        assert!(std::fs::File::open(&file).is_ok());
+        assert!(std::fs::OpenOptions::new().write(true).open(&file).is_err());
     }
 }

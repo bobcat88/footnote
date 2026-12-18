@@ -200,7 +200,13 @@ pub(super) fn gitignored_outside_git(
     let Some(folder) = file.parent() else {
         return false;
     };
-    let mut levels: Vec<&Path> = folder.ancestors().collect();
+    if !folder.starts_with(root) {
+        return false;
+    }
+    let mut levels: Vec<&Path> = folder
+        .ancestors()
+        .take_while(|p| p.starts_with(root))
+        .collect();
     levels.reverse();
     let (mut by_ignore, mut by_gitignore) = (None, None);
     for dir in levels {
@@ -213,7 +219,7 @@ pub(super) fn gitignored_outside_git(
         ] {
             let matcher = cache.entry((dir.to_path_buf(), name)).or_insert_with(|| {
                 let path = dir.join(name);
-                if !path.is_file() {
+                if footnote_core::is_link(&path) || !path.is_file() {
                     return None;
                 }
                 let mut b = ignore::gitignore::GitignoreBuilder::new(dir);
@@ -243,6 +249,7 @@ pub(crate) fn walk_candidates(root: &Path) -> Vec<String> {
     builder
         .hidden(false)
         .follow_links(false)
+        .parents(false)
         .git_ignore(true)
         .git_global(false)
         .git_exclude(true)
@@ -287,13 +294,9 @@ pub(crate) fn walk_candidates(root: &Path) -> Vec<String> {
             if let Ok(e) = entry
                 && e.file_type().is_some_and(|ft| ft.is_file())
                 && !footnote_core::is_link(e.path())
+                && let Ok(stripped) = e.path().strip_prefix(root)
             {
-                let rel = e
-                    .path()
-                    .strip_prefix(root)
-                    .unwrap_or(e.path())
-                    .to_string_lossy()
-                    .replace('\\', "/");
+                let rel = stripped.to_string_lossy().replace('\\', "/");
                 batch.local.push(rel);
                 if batch.local.len() >= 128
                     && let Ok(mut guard) = batch.out.lock()
@@ -348,6 +351,45 @@ mod tests {
                     .matched_path_or_any_parents("src/main.rs", false)
                     .is_ignore(),
                 "symlinked .footnoteignore must be ignored"
+            );
+        }
+    }
+
+    #[test]
+    fn gitignored_outside_git_and_walk_candidates_stay_within_root() {
+        let dir = tempfile::tempdir().unwrap();
+        let parent = dir.path();
+        std::fs::write(parent.join(".gitignore"), "*.rs\n").unwrap();
+        let repo = parent.join("repo");
+        std::fs::create_dir_all(&repo).unwrap();
+        std::fs::write(repo.join("main.rs"), "fn main() {}\n").unwrap();
+
+        let mut cache = FxHashMap::default();
+        assert!(
+            !gitignored_outside_git(&repo, "main.rs", &mut cache),
+            "above-root .gitignore must not apply inside repo"
+        );
+        let walked = walk_candidates(&repo);
+        assert!(
+            walked.iter().any(|p| p == "main.rs"),
+            "walk_candidates must not apply above-root .gitignore: {walked:?}"
+        );
+
+        let outside = parent.join("outside_ignore");
+        std::fs::write(&outside, "*.rs\n").unwrap();
+        let sym_repo = parent.join("sym_repo");
+        std::fs::create_dir_all(&sym_repo).unwrap();
+        std::fs::write(sym_repo.join("lib.rs"), "pub fn f() {}\n").unwrap();
+        let sym_gi = sym_repo.join(".gitignore");
+        #[cfg(windows)]
+        let linked = std::os::windows::fs::symlink_file(&outside, &sym_gi).is_ok();
+        #[cfg(unix)]
+        let linked = std::os::unix::fs::symlink(&outside, &sym_gi).is_ok();
+        if linked {
+            let mut sym_cache = FxHashMap::default();
+            assert!(
+                !gitignored_outside_git(&sym_repo, "lib.rs", &mut sym_cache),
+                "symlinked .gitignore must not be read"
             );
         }
     }

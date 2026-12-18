@@ -76,47 +76,54 @@ pub(super) fn strip_rust_raw(ident: &str) -> &str {
 
 /// Top-level crate roots of a Rust `use` AST node (natively skipping comments and stripping `r#`).
 pub(super) fn collect_rust_use_roots(node: Node<'_>, src: &[u8], out: &mut Vec<String>) {
-    match node.kind() {
-        "use_list" => {
-            let mut cur = node.walk();
-            for child in node.named_children(&mut cur) {
-                collect_rust_use_roots(child, src, out);
-            }
+    let mut stack = vec![(node, 0usize)];
+    while let Some((cur_node, depth)) = stack.pop() {
+        if depth > super::parse::MAX_AST_DEPTH {
+            continue;
         }
-        "scoped_use_list" => {
-            if let Some(path) = node.child_by_field_name("path") {
-                collect_rust_use_roots(path, src, out);
-            } else if let Some(list) = node.child_by_field_name("list") {
-                collect_rust_use_roots(list, src, out);
-            }
-        }
-        "scoped_identifier" => {
-            if let Some(target) = node
-                .child_by_field_name("path")
-                .or_else(|| node.child_by_field_name("name"))
-            {
-                collect_rust_use_roots(target, src, out);
-            }
-        }
-        "use_as_clause" => {
-            if let Some(path) = node.child_by_field_name("path") {
-                collect_rust_use_roots(path, src, out);
-            }
-        }
-        "use_wildcard" => {
-            if let Some(first) = node.named_child(0) {
-                collect_rust_use_roots(first, src, out);
-            }
-        }
-        "identifier" | "crate" | "self" | "super" => {
-            if let Ok(raw) = node.utf8_text(src) {
-                let clean = strip_rust_raw(raw.trim());
-                if !clean.is_empty() {
-                    out.push(clean.to_string());
+        match cur_node.kind() {
+            "use_list" => {
+                let mut cur = cur_node.walk();
+                let children: Vec<_> = cur_node.named_children(&mut cur).collect();
+                for child in children.into_iter().rev() {
+                    stack.push((child, depth + 1));
                 }
             }
+            "scoped_use_list" => {
+                if let Some(path) = cur_node.child_by_field_name("path") {
+                    stack.push((path, depth + 1));
+                } else if let Some(list) = cur_node.child_by_field_name("list") {
+                    stack.push((list, depth + 1));
+                }
+            }
+            "scoped_identifier" => {
+                if let Some(target) = cur_node
+                    .child_by_field_name("path")
+                    .or_else(|| cur_node.child_by_field_name("name"))
+                {
+                    stack.push((target, depth + 1));
+                }
+            }
+            "use_as_clause" => {
+                if let Some(path) = cur_node.child_by_field_name("path") {
+                    stack.push((path, depth + 1));
+                }
+            }
+            "use_wildcard" => {
+                if let Some(first) = cur_node.named_child(0) {
+                    stack.push((first, depth + 1));
+                }
+            }
+            "identifier" | "crate" | "self" | "super" => {
+                if let Ok(raw) = cur_node.utf8_text(src) {
+                    let clean = strip_rust_raw(raw.trim());
+                    if !clean.is_empty() {
+                        out.push(clean.to_string());
+                    }
+                }
+            }
+            _ => {}
         }
-        _ => {}
     }
 }
 
@@ -662,6 +669,9 @@ pub fn imports_in_source(lang: &str, text: &str) -> Vec<(&'static str, String)> 
     let Some(tree) = parser.parse(src, None) else {
         return Vec::new();
     };
+    if super::parse::ast_depth_exceeds(tree.root_node(), super::parse::MAX_AST_DEPTH) {
+        return Vec::new();
+    }
     let mut cur = QueryCursor::new();
     let mut modules: Vec<String> = Vec::new();
     let mut it = cur.matches(&qs.query, tree.root_node(), src);
@@ -910,6 +920,9 @@ pub(super) fn import_counts_with_stats(
             let Some(tree) = parser.parse(src, None) else {
                 continue;
             };
+            if super::parse::ast_depth_exceeds(tree.root_node(), super::parse::MAX_AST_DEPTH) {
+                continue;
+            }
             let mut modules: Vec<String> = Vec::new();
             let mut it = cur.matches(&q, tree.root_node(), src.as_slice());
             while let Some(m) = it.next() {
@@ -956,4 +969,24 @@ pub(super) fn import_counts_with_stats(
         }
     }
     (found.into_iter().collect(), stats)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn imports_in_source_deep_rust_use_does_not_overflow() {
+        let mut src = String::from("use ");
+        for _ in 0..600 {
+            src.push('{');
+        }
+        src.push_str("serde::Serialize");
+        for _ in 0..600 {
+            src.push('}');
+        }
+        src.push(';');
+        let got = imports_in_source("rust", &src);
+        assert!(got.is_empty());
+    }
 }

@@ -39,15 +39,19 @@ const SMART: &[&str] = &[
 ];
 
 /// The last name of a path or declarator: `a::B<T>::f` is `f`.
-fn last_name<'t>(n: Node<'t>) -> Option<Node<'t>> {
-    match n.kind() {
-        "identifier" | "field_identifier" | "type_identifier" | "namespace_identifier" => Some(n),
-        "qualified_identifier" => n.child_by_field_name("name").and_then(last_name),
-        "template_type" | "template_function" | "template_method" => {
-            n.child_by_field_name("name").and_then(last_name)
+fn last_name<'t>(mut n: Node<'t>) -> Option<Node<'t>> {
+    for _ in 0..=crate::ts::parse::MAX_AST_DEPTH {
+        match n.kind() {
+            "identifier" | "field_identifier" | "type_identifier" | "namespace_identifier" => {
+                return Some(n);
+            }
+            "qualified_identifier" | "template_type" | "template_function" | "template_method" => {
+                n = n.child_by_field_name("name")?;
+            }
+            _ => return None,
         }
-        _ => None,
     }
+    None
 }
 
 /// A smart pointer type's name, unwrapped to what it points to: `p->f()` on a `unique_ptr<T>` is a call on a `T`.
@@ -98,17 +102,24 @@ fn scope_name(s: Node, src: &[u8]) -> Option<String> {
 /// The class a type names, as written (`const a::Foo<T>*` is `a::Foo`); a smart pointer to one is the class it points to.
 /// `None` for a builtin, `auto`, a decltype or a dependent name.
 fn type_name(n: Node, src: &[u8]) -> Option<String> {
+    type_name_depth(n, src, 0)
+}
+
+fn type_name_depth(n: Node, src: &[u8], depth: usize) -> Option<String> {
+    if depth > crate::ts::parse::MAX_AST_DEPTH {
+        return None;
+    }
     if let Some(inner) = smart_inner(n, src) {
-        return type_name(inner, src);
+        return type_name_depth(inner, src, depth + 1);
     }
     match n.kind() {
         "type_identifier" => Some(text(n, src).into()),
         "qualified_identifier" => {
             let name = n.child_by_field_name("name")?;
             if let Some(inner) = smart_inner(name, src) {
-                return type_name(inner, src);
+                return type_name_depth(inner, src, depth + 1);
             }
-            let tail = type_name(name, src)?;
+            let tail = type_name_depth(name, src, depth + 1)?;
             Some(match n.child_by_field_name("scope") {
                 Some(s) => format!("{}::{tail}", scope_name(s, src)?),
                 None => tail,
@@ -116,46 +127,54 @@ fn type_name(n: Node, src: &[u8]) -> Option<String> {
         }
         "template_type" => {
             let name = n.child_by_field_name("name")?;
-            type_name(name, src)
+            type_name_depth(name, src, depth + 1)
         }
         "struct_specifier" | "class_specifier" | "union_specifier" | "enum_specifier" => {
-            type_name(n.child_by_field_name("name")?, src)
+            type_name_depth(n.child_by_field_name("name")?, src, depth + 1)
         }
-        "type_descriptor" => type_name(n.child_by_field_name("type")?, src),
+        "type_descriptor" => type_name_depth(n.child_by_field_name("type")?, src, depth + 1),
         _ => None,
     }
 }
 
 /// The name a declarator declares, through pointers, references, arrays and an initialiser.
-fn declared<'t>(d: Node<'t>) -> Option<Node<'t>> {
-    match d.kind() {
-        "identifier" | "field_identifier" => Some(d),
-        "init_declarator"
-        | "pointer_declarator"
-        | "reference_declarator"
-        | "array_declarator"
-        | "parenthesized_declarator"
-        | "attributed_declarator" => d
-            .child_by_field_name("declarator")
-            .or_else(|| d.named_child(0))
-            .and_then(declared),
-        _ => None,
+fn declared<'t>(mut d: Node<'t>) -> Option<Node<'t>> {
+    for _ in 0..=crate::ts::parse::MAX_AST_DEPTH {
+        match d.kind() {
+            "identifier" | "field_identifier" => return Some(d),
+            "init_declarator"
+            | "pointer_declarator"
+            | "reference_declarator"
+            | "array_declarator"
+            | "parenthesized_declarator"
+            | "attributed_declarator" => {
+                d = d
+                    .child_by_field_name("declarator")
+                    .or_else(|| d.named_child(0))?;
+            }
+            _ => return None,
+        }
     }
+    None
 }
 
 /// The function a declarator declares, through the pointer or reference of the return type.
-fn function_declarator(d: Node) -> Option<Node> {
-    match d.kind() {
-        "function_declarator" => Some(d),
-        "pointer_declarator"
-        | "reference_declarator"
-        | "parenthesized_declarator"
-        | "attributed_declarator" => d
-            .child_by_field_name("declarator")
-            .or_else(|| d.named_child(0))
-            .and_then(function_declarator),
-        _ => None,
+fn function_declarator(mut d: Node) -> Option<Node> {
+    for _ in 0..=crate::ts::parse::MAX_AST_DEPTH {
+        match d.kind() {
+            "function_declarator" => return Some(d),
+            "pointer_declarator"
+            | "reference_declarator"
+            | "parenthesized_declarator"
+            | "attributed_declarator" => {
+                d = d
+                    .child_by_field_name("declarator")
+                    .or_else(|| d.named_child(0))?;
+            }
+            _ => return None,
+        }
     }
+    None
 }
 
 /// The name of a function and the scope its qualifier names: `A::~A` is (`~A`, `A`), `ns::A::f` is (`f`, `ns::A`).
@@ -473,11 +492,14 @@ fn spec_of(e: Node, src: &[u8], cx: &Ctx, depth: u8) -> Option<Spec> {
 
 /// The name a declarator declares, through pointers, references, arrays, an initialiser, or a local
 /// declaration misparsed as a `function_declarator` (`T x((arg));`).
-fn declared_local<'t>(d: Node<'t>) -> Option<Node<'t>> {
-    if d.kind() == "function_declarator" {
-        return d.child_by_field_name("declarator").and_then(declared_local);
+fn declared_local<'t>(mut d: Node<'t>) -> Option<Node<'t>> {
+    for _ in 0..=crate::ts::parse::MAX_AST_DEPTH {
+        if d.kind() != "function_declarator" {
+            return declared(d);
+        }
+        d = d.child_by_field_name("declarator")?;
     }
-    declared(d)
+    None
 }
 
 /// Every name a function declares, in the order the code does: its parameters, then its locals, each with the type it can be
@@ -1419,4 +1441,33 @@ fn call_of(n: Node, src: &[u8], cx: &Ctx) -> Option<Call> {
         call.recv = Some((Base::Type(t), vec![]));
     }
     Some(call)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tree_sitter::Parser;
+
+    #[test]
+    fn deep_cpp_declarator_and_qualifier_do_not_overflow() {
+        // Test deep AST helper bounds without needing the dynamic C++ grammar loaded.
+        let mut parser = Parser::new();
+        parser
+            .set_language(&tree_sitter_c::LANGUAGE.into())
+            .unwrap();
+        let stars = "*".repeat(2500);
+        let src = format!("int {stars}x;");
+        let tree = parser.parse(src.as_bytes(), None).unwrap();
+        let decl = tree
+            .root_node()
+            .named_child(0)
+            .unwrap()
+            .child_by_field_name("declarator")
+            .unwrap();
+        let _ = declared(decl);
+        let _ = declared_local(decl);
+        let _ = function_declarator(decl);
+        let _ = last_name(decl);
+        let _ = type_name(decl, src.as_bytes());
+    }
 }
