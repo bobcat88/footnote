@@ -24,7 +24,13 @@ from agent_lint import Finding
 
 # Untrusted-input parsers: bytes from a file the user did not write.
 PARSER_MODULES: frozenset[str] = frozenset(
-    {"crates/code/src/scip.rs", "crates/library/src/pdf.rs", "crates/library/src/office.rs"}
+    {
+        "crates/code/src/scip.rs",
+        "crates/library/src/pdf.rs",
+        "crates/library/src/office/mod.rs",
+        "crates/library/src/office/ooxml.rs",
+        "crates/library/src/office/sheets.rs",
+    }
 )
 
 RULES = ["let-underscore-write", "undocumented-unsafe", "parser-indexing", "parser-arithmetic"]

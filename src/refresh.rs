@@ -262,22 +262,7 @@ fn markdown_links(base: &str, text: &str) -> Vec<url::Url> {
     let Ok(base_url) = url::Url::parse(base) else {
         return Vec::new();
     };
-    let mut out = Vec::new();
-    let mut rest = text;
-    while let Some(open) = rest.find("](") {
-        let after = &rest[open + 2..];
-        let Some(close) = after.find(')') else {
-            break;
-        };
-        let raw = after[..close].split_whitespace().next().unwrap_or("");
-        if let Ok(u) = base_url.join(raw)
-            && matches!(u.scheme(), "http" | "https")
-        {
-            out.push(u);
-        }
-        rest = &after[close + 1..];
-    }
-    out
+    crawl::markdown_links(&base_url, text)
 }
 
 /// Most conditional requests in flight while a refresh rechecks the known pages of one entry. Entries are refreshed one after

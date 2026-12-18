@@ -475,7 +475,7 @@ fn visit_object(
             let bounds = img.bounds().context("reading PDF image bounds")?;
             let w = f64::from(bounds.width().value).abs();
             let h = f64::from(bounds.height().value).abs();
-            let ratio = (w * h * area_scale) / page_area;
+            let ratio = (w * h * area_scale) / page_area; // lint-ignore: parser-arithmetic - IEEE-754 f64 checked with is_finite() below
             if !ratio.is_finite() {
                 bail!("invalid PDF image area");
             }
@@ -490,11 +490,11 @@ fn visit_object(
                 .matrix()
                 .ok()
                 .map(|m| {
-                    let det = (f64::from(m.a()) * f64::from(m.d())
-                        - f64::from(m.b()) * f64::from(m.c()))
+                    let det = (f64::from(m.a()) * f64::from(m.d()) // lint-ignore: parser-arithmetic - IEEE-754 f64 matrix determinant
+                        - f64::from(m.b()) * f64::from(m.c())) // lint-ignore: parser-arithmetic - IEEE-754 f64 matrix determinant
                     .abs();
                     if det > 0.0 {
-                        area_scale * det
+                        area_scale * det // lint-ignore: parser-arithmetic - IEEE-754 f64 scale checked downstream with is_finite()
                     } else {
                         area_scale
                     }
@@ -505,7 +505,7 @@ fn visit_object(
                     child,
                     child_scale,
                     page_area,
-                    depth + 1,
+                    depth.saturating_add(1),
                     trimmed_chars,
                     remaining_visits,
                     stats,
@@ -562,7 +562,7 @@ fn extract_page_text(page: &PdfPage<'_>, remaining_chars: usize) -> Result<Strin
 }
 
 fn checked_page_area(width: f32, height: f32) -> Result<f64> {
-    let area = (f64::from(width) * f64::from(height)).abs();
+    let area = (f64::from(width) * f64::from(height)).abs(); // lint-ignore: parser-arithmetic - IEEE-754 f64 checked with is_finite() below
     if !area.is_finite() || area == 0.0 {
         bail!("invalid PDF page area");
     }
@@ -626,8 +626,8 @@ fn extract_with_pdfium(pdfium: &Pdfium, bytes: &[u8]) -> Result<PdfOutcome> {
             return Ok(PdfOutcome::NeedsOcr);
         }
 
-        total_chars += text.chars().count();
-        total_bytes += text.len();
+        total_chars = total_chars.saturating_add(text.chars().count());
+        total_bytes = total_bytes.saturating_add(text.len());
         if total_chars > MAX_CHARS || total_bytes > MAX_UTF8_BYTES {
             bail!("extracted PDF text limit exceeded");
         }
