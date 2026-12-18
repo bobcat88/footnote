@@ -646,6 +646,8 @@ pub fn plugin_policy_at(path: Option<PathBuf>, id: &str) -> Result<Option<Plugin
         let Some(root) = v.as_object() else {
             bail!("company policy {}: expected a JSON object", path.display());
         };
+        // Same full validation as `policy_at_arc`: a malformed `options` section fails the policy closed here too.
+        policy_options(root, &path)?;
         plugin_rules(root, &path)
     })();
     let rules = match parsed {
@@ -706,6 +708,30 @@ fn plugin_rules(
     Ok(rules)
 }
 
+/// The forced `options` of a policy root, checked. A plugins-only (or empty) policy forces none.
+fn policy_options(root: &Map<String, Value>, path: &Path) -> Result<Map<String, Value>> {
+    if root.is_empty() || (root.len() == 1 && root.contains_key("plugins")) {
+        return Ok(Map::new());
+    }
+    let Some(opts) = root.get("options").and_then(Value::as_object) else {
+        bail!(
+            "company policy {}: expected an \"options\" JSON object",
+            path.display()
+        );
+    };
+    // Every entry must be {"value": <non-null>, ...}. A bare value or a missing value would read as unset
+    // downstream and silently unlock the option.
+    for (key, entry) in opts {
+        if entry.get("value").is_none_or(Value::is_null) {
+            bail!(
+                "company policy {}: option \"{key}\" must be an object with a non-null \"value\"",
+                path.display()
+            );
+        }
+    }
+    Ok(opts.clone())
+}
+
 fn policy_at_arc(path: Option<PathBuf>) -> Result<std::sync::Arc<Map<String, Value>>> {
     let path = path.context("cannot determine system company policy path")?;
     let stamp = file_stamp(&path)?;
@@ -733,27 +759,7 @@ fn policy_at_arc(path: Option<PathBuf>) -> Result<std::sync::Arc<Map<String, Val
             };
             // A malformed `plugins` section fails the whole policy closed, like a malformed option.
             plugin_rules(root, &path)?;
-            if root.is_empty() || (root.len() == 1 && root.contains_key("plugins")) {
-                Map::new()
-            } else {
-                let Some(opts) = root.get("options").and_then(Value::as_object) else {
-                    bail!(
-                        "company policy {}: expected an \"options\" JSON object",
-                        path.display()
-                    );
-                };
-                // Every entry must be {"value": <non-null>, ...}. A bare value or a missing value would read as unset
-                // downstream and silently unlock the option.
-                for (key, entry) in opts {
-                    if entry.get("value").is_none_or(Value::is_null) {
-                        bail!(
-                            "company policy {}: option \"{key}\" must be an object with a non-null \"value\"",
-                            path.display()
-                        );
-                    }
-                }
-                opts.clone()
-            }
+            policy_options(root, &path)?
         })
     })();
     // A failed read must not leave an older success behind: a later stamp match would serve it over the error.
@@ -1633,6 +1639,25 @@ mod tests {
             if bad != "{not json" {
                 assert!(super::policy_at(Some(path.clone())).is_err(), "{bad}");
             }
+        }
+    }
+
+    #[test]
+    fn plugin_policy_at_validates_options_like_policy_at() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("policy.json");
+        for bad in [
+            r#"{"options": [], "plugins": {"x": {"action": "allow"}}}"#,
+            r#"{"options": {"memory.metrics": false}, "plugins": {"x": {"action": "allow"}}}"#,
+            r#"{"options": {"memory.metrics": {"value": null}}, "plugins": {"x": {"action": "allow"}}}"#,
+            r#"{"unknown": 1, "plugins": {"x": {"action": "allow"}}}"#,
+        ] {
+            std::fs::write(&path, bad).unwrap();
+            assert!(super::policy_at(Some(path.clone())).is_err(), "{bad}");
+            assert!(
+                super::plugin_policy_at(Some(path.clone()), "x").is_err(),
+                "plugin_policy_at must fail closed like policy_at: {bad}"
+            );
         }
     }
 

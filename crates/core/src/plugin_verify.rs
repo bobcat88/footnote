@@ -36,10 +36,22 @@ pub const fn current_platform() -> &'static str {
     }
 }
 
-/// Path to a plugin's install receipt: `<state>/plugins/<plugin_id>/installed.json`.
+/// Path to a plugin's install receipt: `<state>/plugins/<plugin_id>/installed.json`. Does not check `plugin_id`: use it only
+/// with fixed ids, and [`checked_receipt_path`] for anything else.
 #[must_use]
 pub fn receipt_path(state: &Path, plugin_id: &str) -> PathBuf {
     state.join("plugins").join(plugin_id).join("installed.json")
+}
+
+/// [`receipt_path`] for a `plugin_id` that must be one plain path segment: no separators, `.`/`..`, drive prefix or NUL.
+pub fn checked_receipt_path(state: &Path, plugin_id: &str) -> Result<PathBuf> {
+    let plain = !plugin_id.is_empty()
+        && plugin_id != "."
+        && plugin_id != ".."
+        && !plugin_id.contains(['/', '\\', ':', '\0'])
+        && Path::new(plugin_id).components().count() == 1;
+    ensure!(plain, "invalid plugin id {plugin_id:?}");
+    Ok(receipt_path(state, plugin_id))
 }
 
 /// Returns `true` when `hex` is a valid 64-character ASCII hex SHA-256 digest.
@@ -109,18 +121,18 @@ pub struct PluginReceipt {
 
 /// Read `<state>/plugins/<plugin_id>/installed.json` safely (`no_links`, regular file, bounded size).
 pub fn read_receipt(state: &Path, plugin_id: &str) -> Result<PluginReceipt> {
-    let path = receipt_path(state, plugin_id);
+    let path = checked_receipt_path(state, plugin_id)?;
     crate::no_links(&path).context("install receipt failed symlink check")?;
-    let meta = std::fs::symlink_metadata(&path)
-        .with_context(|| format!("no install receipt at {}", path.display()))?;
+    let file = crate::state::open_regular_read(&path)
+        .with_context(|| format!("no usable install receipt at {}", path.display()))?;
+    let meta = file
+        .metadata()
+        .with_context(|| format!("could not inspect {}", path.display()))?;
     ensure!(meta.is_file(), "{} is not a regular file", path.display());
 
     let mut bytes = Vec::new();
-    std::fs::File::open(&path)
-        .and_then(|f| {
-            f.take(MAX_RECEIPT_BYTES.saturating_add(1))
-                .read_to_end(&mut bytes)
-        })
+    file.take(MAX_RECEIPT_BYTES.saturating_add(1))
+        .read_to_end(&mut bytes)
         .with_context(|| format!("could not read {}", path.display()))?;
     ensure!(
         bytes.len() as u64 <= MAX_RECEIPT_BYTES,
@@ -201,11 +213,8 @@ pub fn verify_file_sha256(path: &Path, expected_sha256: &str) -> Result<()> {
         path.display()
     );
     crate::no_links(path).with_context(|| format!("{} failed symlink check", path.display()))?;
-    let meta = std::fs::symlink_metadata(path)
-        .with_context(|| format!("{} is missing", path.display()))?;
-    ensure!(meta.is_file(), "{} is not a regular file", path.display());
-    let file =
-        std::fs::File::open(path).with_context(|| format!("could not open {}", path.display()))?;
+    let file = crate::state::open_regular_read(path)
+        .with_context(|| format!("could not open {}", path.display()))?;
     let actual =
         crate::hash_reader(file).with_context(|| format!("could not hash {}", path.display()))?;
     if actual != expected {
@@ -346,6 +355,7 @@ pub fn preload_library_restricted(path: &Path) -> Result<PreloadedLibrary> {
     use windows_sys::Win32::System::LibraryLoader::LoadLibraryExW;
 
     restrict_dll_search().context("restrict Windows DLL search directories")?;
+    crate::no_links(path).with_context(|| format!("{} failed symlink check", path.display()))?;
     ensure!(
         path.is_absolute(),
         "refused to load non-absolute library path: {}",
@@ -470,6 +480,83 @@ mod tests {
         assert!(
             verify_single_file_plugin_at(&state, "demo", 1, engine, &lib_path, missing_policy)
                 .is_err()
+        );
+    }
+
+    #[test]
+    fn read_receipt_rejects_plugin_ids_that_leave_the_plugins_folder() {
+        let tmp = tempdir().unwrap();
+        let state = tmp.path().join("state");
+        let outside = state.join("outside");
+        fs::create_dir_all(state.join("plugins")).unwrap();
+        fs::create_dir_all(&outside).unwrap();
+        let receipt = serde_json::json!({
+            "id": "../outside", "version": "1", "abi_version": 1,
+            "platform": current_platform(), "sha256": "0".repeat(64),
+        });
+        fs::write(
+            outside.join("installed.json"),
+            serde_json::to_vec(&receipt).unwrap(),
+        )
+        .unwrap();
+        for id in [
+            "../outside",
+            "..\\outside",
+            "..",
+            ".",
+            "",
+            "a/b",
+            "a\\b",
+            "C:evil",
+            "x\0y",
+        ] {
+            assert!(
+                read_receipt(&state, id).is_err(),
+                "plugin id {id:?} must be rejected"
+            );
+        }
+    }
+
+    #[test]
+    fn receipt_and_hash_reads_are_handle_checked() {
+        let tmp = tempdir().unwrap();
+        let state = tmp.path().join("state");
+        let dir = state.join("plugins").join("demo");
+        fs::create_dir_all(&dir).unwrap();
+        // A directory where the receipt should be is not a regular file.
+        fs::create_dir(dir.join("installed.json")).unwrap();
+        assert!(read_receipt(&state, "demo").is_err());
+        // The hash target must be a regular file as well.
+        let sub = dir.join("lib.bin");
+        fs::create_dir(&sub).unwrap();
+        assert!(verify_file_sha256(&sub, &"0".repeat(64)).is_err());
+        // A real file still verifies, through the opened handle.
+        let lib = dir.join("real.bin");
+        fs::write(&lib, b"bytes").unwrap();
+        verify_file_sha256(&lib, &crate::hash(b"bytes")).unwrap();
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn preload_library_restricted_refuses_links() {
+        let tmp = tempdir().unwrap();
+        let real = tmp.path().join("real");
+        fs::create_dir(&real).unwrap();
+        fs::write(real.join("lib.dll"), b"not a dll").unwrap();
+        let link = tmp.path().join("link");
+        let ok = std::process::Command::new("cmd")
+            .args(["/C", "mklink", "/J"])
+            .arg(&link)
+            .arg(&real)
+            .output()
+            .is_ok_and(|o| o.status.success());
+        assert!(ok, "could not create a junction");
+        let err = preload_library_restricted(&link.join("lib.dll"))
+            .err()
+            .expect("a library behind a junction must be refused");
+        assert!(
+            format!("{err:#}").contains("symlinks/reparse points"),
+            "{err:#}"
         );
     }
 }
