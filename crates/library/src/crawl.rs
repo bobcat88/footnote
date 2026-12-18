@@ -36,6 +36,33 @@ pub use transport::{Options, QuarantinedPage, Validators};
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn llms_txt_links_may_be_relative() {
+        let base = Url::parse("https://example.com/docs/llms.txt").unwrap();
+        let text = "- [Guide](guide.md)\n- [Up](../api/x.md)\n- [Abs](/root.md)\n- [Mail](mailto:a@b.c)\n- [Top](#top)\n";
+        let got: Vec<String> = urls::links(text, &base)
+            .iter()
+            .map(Url::to_string)
+            .collect();
+        assert_eq!(
+            got,
+            [
+                "https://example.com/docs/guide.md",
+                "https://example.com/api/x.md",
+                "https://example.com/root.md"
+            ]
+        );
+    }
+
+    #[test]
+    fn html_links_come_from_visible_anchors_with_entities_decoded() {
+        let base = Url::parse("https://example.com/docs/").unwrap();
+        let html = "<html><body><!-- <a href=\"/c\">c</a> --><a href=\"a&amp;b\">a</a><div hidden><a href=\"/h\">h</a></div><a href=\"#t\">t</a></body></html>";
+        let (_, found, _) = html::extract_page_text(html, &base, "text/html");
+        let got: Vec<String> = found.iter().map(Url::to_string).collect();
+        assert_eq!(got, ["https://example.com/docs/a&b"]);
+    }
     use super::{discovery::*, html::*, runner::*, transport::*, urls::*};
     use std::net::IpAddr;
 
@@ -2256,7 +2283,7 @@ mod tests {
 
         let agent = agent_for(true);
         let root_url = Url::parse(&format!("http://127.0.0.1:{root_port}/")).unwrap();
-        let urls = sitemap(&agent, &root_url, true, None, 1, None);
+        let urls = sitemap(&agent, &root_url, true, None, 1, None, Guard::default());
         assert!(
             urls.is_empty(),
             "expected no sub-sitemap URLs, got {urls:?}"
@@ -2451,7 +2478,7 @@ mod tests {
 
         let agent = agent_for(true);
         let root_url = Url::parse(&format!("http://127.0.0.1:{port}/")).unwrap();
-        let urls = sitemap(&agent, &root_url, true, None, 2, None);
+        let urls = sitemap(&agent, &root_url, true, None, 2, None, Guard::default());
         // 16 * 4000 = 64,000 > MAX_SITEMAP_URLS (50,000)
         assert!(
             urls.len() <= 50_000,

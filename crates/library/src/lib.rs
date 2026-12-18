@@ -904,6 +904,11 @@ impl<'a> Applier<'a> {
                         hash_matched += 1;
                     }
                     WorkKind::KeptAfterTransient => {
+                        // Drop the stamp (and its hashed_at) so the next scan re-hashes and retries.
+                        tx.execute(
+                            "DELETE FROM source_stats WHERE source_id=(SELECT id FROM sources WHERE path=?1)",
+                            [&item.path],
+                        )?;
                         failed += 1;
                         failures.push(
                             json!({"path": item.path, "status": "unsupported_or_failed", "reason": "extractor unavailable; previous index kept"}),

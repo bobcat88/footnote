@@ -77,7 +77,10 @@ fn heading_level_from_style(style: &str) -> Option<usize> {
 fn attr_value(e: &quick_xml::events::BytesStart<'_>, target: &str) -> Option<String> {
     for attr in e.attributes().flatten() {
         if attr.key.as_ref() == target || attr.key.local_name().as_ref() == target {
-            return Some(attr.value.as_ref().to_string());
+            return Some(
+                attr.normalized_value(quick_xml::XmlVersion::Implicit1_0)
+                    .map_or_else(|_| attr.value.as_ref().to_string(), |v| v.into_owned()),
+            );
         }
     }
     None
@@ -1276,10 +1279,10 @@ fn ensure_biff_bounds(stream: &[u8], budget: &mut WorkbookBudget) -> Result<()> 
                         cf = 0;
                     }
                     if 1 <= rl && 1 <= cl {
-                        if rl - 1 < rf || cl - 1 < cf {
-                            bail!("XLS sheet has invalid dimensions");
-                        }
-                        if sheet_area((rf, rl - 1), (cf, cl - 1)) > MAX_SHEET_CELLS {
+                        // calamine accepts reversed records; normalise instead of refusing them.
+                        let (r0, r1) = (rf.min(rl - 1), rf.max(rl - 1));
+                        let (c0, c1) = (cf.min(cl - 1), cf.max(cl - 1));
+                        if sheet_area((r0, r1), (c0, c1)) > MAX_SHEET_CELLS {
                             bail!("XLS sheet dimensions exceed {MAX_SHEET_CELLS} cells");
                         }
                     }
@@ -1539,6 +1542,15 @@ fn extract_spreadsheet(bytes: &[u8], ext: &str) -> Result<Vec<Page>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn attr_value_unescapes_xml_entities() {
+        let e = quick_xml::events::BytesStart::from_content(
+            r#"a name="Q&amp;A &quot;x&quot; &lt;1&gt;""#,
+            1,
+        );
+        assert_eq!(attr_value(&e, "name").as_deref(), Some(r#"Q&A "x" <1>"#));
+    }
     use std::io::Write;
     use zip::write::SimpleFileOptions;
 

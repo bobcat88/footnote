@@ -3,11 +3,30 @@ use super::transport::{
     Fetch, MAX_BYTES, MAX_SITEMAP_URLS, MAX_SUB_SITEMAPS, call_validated, fetch, get, page,
     retry_after,
 };
-use super::urls::{links, normalize, same_origin, scope_dir};
+use super::urls::{in_scope, links, normalize, same_origin, scope_dir};
 use super::{
     Duration, HashMap, HashSet, OnceLock, Path, QuarantinedPage, Result, Url, Value, fs, json,
     thread,
 };
+
+/// What a discovery fetch must respect: robots.txt for the sitemap files themselves, and the crawl scope, so URLs outside
+/// it never count against [`MAX_SITEMAP_URLS`].
+#[derive(Clone, Copy, Default)]
+pub(super) struct Guard<'a> {
+    pub(super) robots: Option<&'a crate::robots::Robot>,
+    pub(super) scope: Option<&'a Url>,
+}
+
+impl Guard<'_> {
+    fn allows_fetch(&self, url: &Url) -> bool {
+        self.robots.is_none_or(|r| r.allowed_url(url))
+    }
+
+    fn in_scope(&self, url: &Url) -> bool {
+        self.scope
+            .is_none_or(|s| in_scope(&normalize(url.clone()), s, &None))
+    }
+}
 
 /// Page URLs listed by the sitemap (`<loc>` entries; nested same-host sitemap indexes are followed once, capped).
 #[expect(clippy::expect_used, reason = "static regex literal is infallible")]
@@ -18,8 +37,12 @@ pub(super) fn sitemap(
     allowed_hosts: Option<&[String]>,
     max_concurrency: usize,
     delay: Option<Duration>,
+    guard: Guard<'_>,
 ) -> Vec<Url> {
     let get_sitemap = |url: &Url| {
+        if !guard.allows_fetch(url) {
+            return None;
+        }
         if let Some(delay) = delay {
             thread::sleep(delay);
         }
@@ -41,6 +64,9 @@ pub(super) fn sitemap(
     let mut direct_count = 0usize;
     for c in loc.captures_iter(&xml) {
         let Ok(u) = Url::parse(&c[1]) else { continue };
+        if !u.path().ends_with(".xml") && !guard.in_scope(&u) {
+            continue;
+        }
         if u.path().ends_with(".xml") {
             if !same_origin(&u, root) || sub_urls.len() >= MAX_SUB_SITEMAPS {
                 continue;
@@ -82,6 +108,9 @@ pub(super) fn sitemap(
                                     let Ok(parsed) = Url::parse(&c[1]) else {
                                         continue;
                                     };
+                                    if !guard.in_scope(&parsed) {
+                                        continue;
+                                    }
                                     if total_locs.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
                                         >= MAX_SITEMAP_URLS
                                     {
@@ -130,10 +159,14 @@ pub(super) fn inventory(
     scope: &Url,
     allow_loopback: bool,
     allowed_hosts: Option<&[String]>,
+    guard: Guard<'_>,
 ) -> Option<(Vec<crate::miss::Object>, Url)> {
     let mut base = normalize(scope.clone());
     base.set_path(&format!("{}/", scope_dir(scope)));
     let inv = base.join("objects.inv").ok()?;
+    if !guard.allows_fetch(&inv) {
+        return None;
+    }
     let (mut r, _) = call_validated(agent, &inv, allow_loopback, allowed_hosts, None, None).ok()?;
     if !r.status().is_success() {
         return None;
@@ -294,7 +327,12 @@ pub(super) fn discover_seeds(
     allow_loopback: bool,
     pinned_ref: Option<&[String]>,
     limits: SeedLimits,
+    robots: Option<&crate::robots::Robot>,
 ) -> SeedDiscovery {
+    let guard = Guard {
+        robots,
+        scope: Some(start),
+    };
     let SeedLimits {
         delay,
         concurrency,
@@ -332,12 +370,22 @@ pub(super) fn discover_seeds(
         }
         Some((links(&clean_txt, &page.last), None))
     };
-    let load_sitemap = |workers| sitemap(agent, start, allow_loopback, pinned_ref, workers, delay);
+    let load_sitemap = |workers| {
+        sitemap(
+            agent,
+            start,
+            allow_loopback,
+            pinned_ref,
+            workers,
+            delay,
+            guard,
+        )
+    };
     let load_inventory = || {
         if let Some(delay) = delay {
             thread::sleep(delay);
         }
-        inventory(agent, start, allow_loopback, pinned_ref)
+        inventory(agent, start, allow_loopback, pinned_ref, guard)
     };
     let load_llms_batch = || {
         llms_urls

@@ -389,7 +389,7 @@ impl Staging {
             footnote_core::no_links(p)?;
         }
         // Before anything is cleared: a run killed mid-swap left the only copy of the old pages at `pages.old` (#622).
-        recover_interrupted_swap(&s.part, &s.pages, &s.pages_old);
+        recover_interrupted_swap(&s.part, &s.pages, &s.pages_old)?;
         remove_sqlite_files(&s.part);
         // An index an earlier run left at the `.part` name describes another database (#422): removed under its lock.
         let _ = crate::lexical::remove_orphan(&s.part);
@@ -431,11 +431,15 @@ fn swap_in_build(db: &Path, s: &Staging, from: Option<&Path>) -> Result<Value> {
             Ok(report)
         }
         Err(e) => {
-            rollback_part_and_pages(&s.part, &s.pages, &s.pages_old, pages_swapped, had_pages);
+            let restored =
+                rollback_part_and_pages(&s.part, &s.pages, &s.pages_old, pages_swapped, had_pages);
             if crawled {
                 let _ = std::fs::remove_dir_all(&s.pages_part);
             }
-            Err(e)
+            Err(match restored {
+                Ok(()) => e,
+                Err(r) => e.context(format!("rollback failed: {r:#}")),
+            })
         }
     }
 }

@@ -107,13 +107,21 @@ pub(crate) fn checkpoint_to_single_file(c: &rusqlite::Connection) -> Result<()> 
 /// Undo a `--force` crawl that was killed between moving the old pages aside and swapping the new database in (#622).
 /// The live database still describes `pages_old`, which is then the only copy of its pages: put it back. Once the swap
 /// completed, `part` is gone and `pages_old` is leftover. The crawl creates `part` before it touches `pages`.
-pub(crate) fn recover_interrupted_swap(part: &Path, pages: &Path, pages_old: &Path) {
+pub(crate) fn recover_interrupted_swap(part: &Path, pages: &Path, pages_old: &Path) -> Result<()> {
     if !pages_old.exists() {
-        return;
+        return Ok(());
     }
     if part.exists() || !pages.exists() {
-        let _ = std::fs::remove_dir_all(pages);
-        let _ = std::fs::rename(pages_old, pages);
+        remove_dir_if_present(pages)?;
+        std::fs::rename(pages_old, pages)?;
+    }
+    Ok(())
+}
+
+fn remove_dir_if_present(dir: &Path) -> Result<()> {
+    match std::fs::remove_dir_all(dir) {
+        Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(e.into()),
+        _ => Ok(()),
     }
 }
 
@@ -123,15 +131,17 @@ pub(crate) fn rollback_part_and_pages(
     pages_old: &Path,
     clean_pages: bool,
     had_pages: bool,
-) {
-    remove_sqlite_files(part);
-    let _ = crate::lexical::remove_orphan(part);
+) -> Result<()> {
+    // The part file marks the swap as unfinished: it goes only once the old pages are back.
     if clean_pages {
-        let _ = std::fs::remove_dir_all(pages);
+        remove_dir_if_present(pages)?;
         if had_pages {
-            let _ = std::fs::rename(pages_old, pages);
+            std::fs::rename(pages_old, pages)?;
         }
     }
+    remove_sqlite_files(part);
+    let _ = crate::lexical::remove_orphan(part);
+    Ok(())
 }
 
 pub(crate) fn remove_db_files(db: &Path) {
@@ -169,7 +179,6 @@ pub fn prune(state: &Path) -> Result<Value> {
                 let _lock = lock_entry(db)?;
                 remove_db_files(db);
             }
-            let _ = std::fs::remove_file(db.with_extension("lock"));
             dropped.push(db.clone());
             removed.push(json!({"site": site, "version": version}));
         }
@@ -207,7 +216,6 @@ pub fn remove(state: &Path, site: &str, version: Option<&str>) -> Result<Value> 
             let _lock = lock_entry(db)?;
             remove_db_files(db);
         }
-        let _ = std::fs::remove_file(db.with_extension("lock"));
     }
     let _ = std::fs::remove_dir(root(state).join(&site_safe));
     find::unregister(state, &dropped)?;
@@ -217,6 +225,18 @@ pub fn remove(state: &Path, site: &str, version: Option<&str>) -> Result<Value> 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn rollback_keeps_the_part_marker_when_the_old_pages_cannot_be_restored() {
+        let t = tempfile::tempdir().unwrap();
+        let part = t.path().join("site.db.part");
+        let pages = t.path().join("site.pages");
+        let pages_old = t.path().join("site.pages.old"); // missing: the rename fails
+        std::fs::write(&part, b"part").unwrap();
+        std::fs::create_dir_all(&pages).unwrap();
+        assert!(rollback_part_and_pages(&part, &pages, &pages_old, true, true).is_err());
+        assert!(part.exists(), "the swap must stay marked unfinished");
+    }
 
     #[test]
     fn remove_db_files_cleans_install_lock() {

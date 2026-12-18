@@ -19,7 +19,7 @@ use footnote_library::crawl::{self, Client, Recheck, Validators};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, HashMap, HashSet};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 /// Decides whether a changed page is worth re-indexing and re-embedding.
@@ -174,9 +174,17 @@ impl Sidecar {
             .max()
             .unwrap_or(0);
         let added = found.len();
+        let mut written = Vec::new();
         for f in found {
             n += 1;
-            crate::atomic::write_bytes_atomic(&dir.join(format!("{n}.md")), f.text.as_bytes())?;
+            let path = dir.join(format!("{n}.md"));
+            if let Err(e) = crate::atomic::write_bytes_atomic(&path, f.text.as_bytes()) {
+                for p in written {
+                    let _ = std::fs::remove_file(p);
+                }
+                return Err(e);
+            }
+            written.push(path);
             self.pages.insert(
                 format!("{n}.md"),
                 PageRec {
@@ -321,6 +329,20 @@ fn recheck_all(client: &Client, pages: &[&PageRec]) -> Result<Vec<Recheck>> {
     Ok(done.into_iter().map(|(_, outcome)| outcome).collect())
 }
 
+/// Put page files back as they were (newest change undone first); `None` means the file did not exist.
+fn restore_pages(undo: &[(PathBuf, Option<Vec<u8>>)]) {
+    for (path, old) in undo.iter().rev() {
+        match old {
+            Some(bytes) => {
+                let _ = crate::atomic::write_bytes_atomic(path, bytes);
+            }
+            None => {
+                let _ = std::fs::remove_file(path);
+            }
+        }
+    }
+}
+
 fn one(
     client: &Client,
     judge: &dyn ChangeJudge,
@@ -343,6 +365,8 @@ fn one(
     }
     let (mut same, mut changed, mut cosmetic, mut removed, mut unreachable) = (0, 0, 0, 0, 0);
     let mut seeds = Vec::new();
+    // Page files as they were before this run touched them (`None`: the run created it), so a failure puts them back.
+    let mut undo: Vec<(PathBuf, Option<Vec<u8>>)> = Vec::new();
     let outcomes = recheck_all(client, &side.pages.values().collect::<Vec<_>>())?;
     let files: Vec<String> = side.pages.keys().cloned().collect();
     for (file, outcome) in files.into_iter().zip(outcomes) {
@@ -360,14 +384,21 @@ fn one(
                     entry.validators = v;
                 }
                 if judge.is_material(&old, &text) {
-                    crate::atomic::write_bytes_atomic(&dir.join(&file), text.as_bytes())?;
+                    let target = dir.join(&file);
+                    undo.push((target.clone(), std::fs::read(&target).ok()));
+                    if let Err(e) = crate::atomic::write_bytes_atomic(&target, text.as_bytes()) {
+                        restore_pages(&undo);
+                        return Err(e);
+                    }
                     changed += 1;
                 } else {
                     cosmetic += 1;
                 }
             }
             Recheck::Gone => {
-                let _ = std::fs::remove_file(dir.join(&file));
+                let target = dir.join(&file);
+                undo.push((target.clone(), std::fs::read(&target).ok()));
+                let _ = std::fs::remove_file(&target);
                 side.pages.remove(&file);
                 removed += 1;
             }
@@ -386,13 +417,28 @@ fn one(
     } else {
         (Vec::new(), Vec::new())
     };
-    let added = side.add(&dir, found)?;
-    if changed + removed + added > 0 {
-        reindex(db, &dir)?;
-    }
-    side.refreshed_unix = footnote_core::now_secs();
-    side.remember_empty(empty, side.refreshed_unix);
-    crate::atomic::write_bytes_atomic(&sidecar_path, &serde_json::to_vec_pretty(&side)?)?;
+    let before: HashSet<String> = side.pages.keys().cloned().collect();
+    let finish = (|| -> Result<usize> {
+        let added = side.add(&dir, found)?;
+        for name in side.pages.keys().filter(|k| !before.contains(*k)) {
+            undo.push((dir.join(name), None));
+        }
+        if changed + removed + added > 0 {
+            reindex(db, &dir)?;
+        }
+        side.refreshed_unix = footnote_core::now_secs();
+        side.remember_empty(empty, side.refreshed_unix);
+        crate::atomic::write_bytes_atomic(&sidecar_path, &serde_json::to_vec_pretty(&side)?)?;
+        Ok(added)
+    })();
+    let added = match finish {
+        Ok(added) => added,
+        Err(e) => {
+            // The sidecar was not written, so the pages must match it again.
+            restore_pages(&undo);
+            return Err(e);
+        }
+    };
     Ok(json!({
         "summary": format!("{same} unchanged, {changed} changed, {added} added, {removed} removed"),
         "unchanged": same, "changed": changed, "added": added, "removed": removed,

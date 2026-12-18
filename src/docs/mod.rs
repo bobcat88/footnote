@@ -633,7 +633,7 @@ mod tests {
         remove(state, "site", None).unwrap();
         assert!(!t2.exists(), "remove leaked tantivy dir");
         assert!(!l2.exists(), "remove leaked tantivy lock");
-        assert!(!site_dir.exists(), "empty site dir was not removed");
+        // The `<version>.lock` files stay (removing one races a holder of the lock), nothing else may.\r\n        let left: Vec<_> = std::fs::read_dir(&site_dir).map(|d| d.flatten().map(|e| e.file_name().to_string_lossy().into_owned()).collect()).unwrap_or_default();\r\n        assert!(left.iter().all(\|n\| n.ends_with(".lock")), "site dir kept {left:?}");
     }
 
     #[test]
@@ -679,20 +679,20 @@ mod tests {
         };
         // Killed before `swap_in`: the part file is still there, the old pages are the live ones.
         seed(true);
-        recover_interrupted_swap(&part, &pages, &pages_old);
+        recover_interrupted_swap(&part, &pages, &pages_old).unwrap();
         assert!(pages.join("old.html").exists() && !pages.join("new.html").exists());
         assert!(!pages_old.exists());
         // Killed between the two renames: no `pages` at all.
         std::fs::remove_dir_all(&pages).unwrap();
         std::fs::create_dir_all(&pages_old).unwrap();
         std::fs::write(pages_old.join("old.html"), b"old").unwrap();
-        recover_interrupted_swap(&part, &pages, &pages_old);
+        recover_interrupted_swap(&part, &pages, &pages_old).unwrap();
         assert!(pages.join("old.html").exists());
         // Swap finished (no part file): `pages.old` is leftover and the new pages stay.
         std::fs::remove_dir_all(&pages).unwrap();
         std::fs::remove_file(&part).unwrap();
         seed(false);
-        recover_interrupted_swap(&part, &pages, &pages_old);
+        recover_interrupted_swap(&part, &pages, &pages_old).unwrap();
         assert!(pages.join("new.html").exists() && pages_old.exists());
     }
 
@@ -712,7 +712,7 @@ mod tests {
         std::fs::create_dir_all(&pages_old).unwrap();
         std::fs::write(pages_old.join("old.html"), b"old").unwrap();
 
-        rollback_part_and_pages(&part, &pages, &pages_old, true, true);
+        rollback_part_and_pages(&part, &pages, &pages_old, true, true).unwrap();
 
         assert!(!part.exists());
         assert!(!PathBuf::from(format!("{}-wal", part.display())).exists());

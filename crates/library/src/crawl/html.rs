@@ -1,4 +1,4 @@
-use super::urls::links;
+use super::urls::normalize;
 use super::{Cow, OnceLock, Url};
 use html5ever::tendril::TendrilSink;
 use markup5ever::interface::tree_builder::{ElementFlags, NodeOrText, QuirksMode, TreeSink};
@@ -666,7 +666,41 @@ fn serialize_clean_html(nodes: &[HtmlNode], id: usize, out: &mut String) {
 /// Remove HTML comments, `<template>`, `[hidden]`, `[aria-hidden="true"]`, and CSS-hidden elements, and
 /// isolate the page's main landmark (`main, [role=main]`) in one DOM parse, returning
 /// `(selected_clean_html, extracted_hidden_segments)`.
+#[cfg(test)]
 pub(super) fn strip_hidden_html(html: &str) -> (String, Vec<String>) {
+    let (source, hidden, _) = strip_hidden_html_links(html);
+    (source, hidden)
+}
+
+/// `<a href>` values of the elements a reader sees: not in comments, templates, scripts or hidden markup. Collected from
+/// the parsed DOM, so entities in the attribute are already decoded.
+fn visible_hrefs(nodes: &[HtmlNode]) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut stack = vec![0usize];
+    while let Some(cur) = stack.pop() {
+        match &nodes[cur].data {
+            HtmlNodeData::Document => {}
+            HtmlNodeData::Element { name, attrs, .. } => {
+                if should_skip_serialized_element(name, attrs) {
+                    continue;
+                }
+                if &*name.local == "a"
+                    && let Some(href) = attrs.iter().find(|a| &*a.name.local == "href")
+                {
+                    out.push(href.value.to_string());
+                }
+            }
+            _ => continue,
+        }
+        for &child in nodes[cur].children.iter().rev() {
+            stack.push(child);
+        }
+    }
+    out
+}
+
+/// Like [`strip_hidden_html`], plus the visible `<a href>` values of the whole document (navigation included).
+pub(super) fn strip_hidden_html_links(html: &str) -> (String, Vec<String>, Vec<String>) {
     let nodes = html5ever::parse_document(HtmlSink::default(), Default::default()).one(html);
     let mut hidden = Vec::new();
     let mut first_main = None;
@@ -694,7 +728,8 @@ pub(super) fn strip_hidden_html(html: &str) -> (String, Vec<String>) {
         serialize_clean_html(&nodes, 0, &mut doc_html);
         doc_html
     };
-    (source, hidden)
+    let hrefs = visible_hrefs(&nodes);
+    (source, hidden, hrefs)
 }
 
 fn parse_fence_open(line: &str) -> Option<(u8, usize)> {
@@ -907,9 +942,15 @@ fn sanitize_cow_to_owned(s: Cow<'_, str>) -> String {
 /// navigation, sidebars, and `<div class="footer">` copyright blocks never displace or pollute short pages, strip
 /// hidden markup/CSS/invisible Unicode, then convert with `html-to-markdown-rs` (preserving `# H1` titles, Sphinx
 /// `<pre>` code fences, and compact GFM tables). Not `article`: on Tailwind's pages the first one is a demo card.
-pub(super) fn markdown_with_hidden(html: &str, _url: &Url) -> (String, Vec<String>) {
+#[cfg(test)]
+pub(super) fn markdown_with_hidden(html: &str, url: &Url) -> (String, Vec<String>) {
+    let (text, hidden, _) = markdown_hidden_links(html, url);
+    (text, hidden)
+}
+
+pub(super) fn markdown_hidden_links(html: &str, _url: &Url) -> (String, Vec<String>, Vec<String>) {
     let mut hidden = extract_unicode_tags(html);
-    let (source, mut html_hidden) = strip_hidden_html(html);
+    let (source, mut html_hidden, hrefs) = strip_hidden_html_links(html);
     hidden.append(&mut html_hidden);
     let opts = html_to_markdown_rs::options::ConversionOptions {
         heading_style: html_to_markdown_rs::options::HeadingStyle::Atx,
@@ -945,7 +986,7 @@ pub(super) fn markdown_with_hidden(html: &str, _url: &Url) -> (String, Vec<Strin
         Cow::Owned(s) => s,
     };
     let clean_md = sanitize_cow_to_owned(Cow::Owned(owned));
-    (clean_md, hidden)
+    (clean_md, hidden, hrefs)
 }
 
 #[cfg(test)]
@@ -965,8 +1006,14 @@ pub(super) fn extract_page_text(
     kind: &str,
 ) -> (String, Vec<Url>, Option<&'static str>) {
     let (text, hidden, found) = if kind.contains("html") {
-        let (text, hidden) = markdown_with_hidden(body, last);
-        (text, hidden, links(body, last))
+        let (text, hidden, hrefs) = markdown_hidden_links(body, last);
+        let found = hrefs
+            .iter()
+            .filter(|h| !h.starts_with('#'))
+            .filter_map(|h| last.join(h).ok())
+            .map(normalize)
+            .collect();
+        (text, hidden, found)
     } else {
         let (text, hidden) = sanitize_raw_markdown(body);
         (text, hidden, Vec::new())
