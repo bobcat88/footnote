@@ -575,6 +575,16 @@ pub(crate) fn parse_remember_item<'a>(
     date(observed)?;
     let session = field(m, "session", 200)?;
     let tags = tag_list(&m["tags"])?;
+    if origin == "mcp" {
+        for &t in &tags {
+            let allowed =
+                (t == "handoff" && kind == "session") || (t == "binding" && kind == "preference");
+            anyhow::ensure!(
+                !crate::metadata::is_meta_tag(t) || allowed,
+                "set the {t} tag with footnote memory-tag"
+            );
+        }
+    }
     let mut anchors = anchor_list(&m["code"])?;
     for auto in extract_text_anchors(text) {
         if anchors.len() >= MAX_ANCHORS {
@@ -1258,5 +1268,75 @@ mod near_duplicate_tests {
             "the prefilter must skip tokenizing unrelated memories: {new_allocs}"
         );
         assert!(cache.values().flatten().all(|e| e.tokens.is_none()));
+    }
+}
+
+#[cfg(test)]
+mod meta_tag_guard_tests {
+    use super::*;
+
+    fn test_db() -> (tempfile::TempDir, Connection) {
+        let dir = tempfile::tempdir().unwrap();
+        let c = footnote_search::store::open(&dir.path().join("memory.db"), true).unwrap();
+        (dir, c)
+    }
+
+    #[test]
+    fn mcp_remember_rejects_disallowed_meta_tags() {
+        let (_dir, mut c) = test_db();
+        for tag in ["locked", "project-context", "guarded", "binding", "handoff"] {
+            let item = json!([{
+                "kind": "fact",
+                "scope": "proj",
+                "text": format!("attempting meta tag {tag} on a fact"),
+                "observed_at": "2026-01-01",
+                "tags": [tag]
+            }]);
+            let res = remember_in_context(&mut c, &item, &[], "mcp", Some("proj"), None);
+            assert!(
+                res.is_err(),
+                "origin=mcp must reject META_TAG `{tag}` on kind=fact, got {res:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn mcp_remember_preserves_session_handoff_and_pending_preference_binding() {
+        let (_dir, mut c) = test_db();
+        let handoff = json!([{
+            "kind": "session",
+            "scope": "proj",
+            "text": "session handoff summary for next turn",
+            "observed_at": "2026-01-01",
+            "tags": ["handoff"]
+        }]);
+        let res = remember_in_context(&mut c, &handoff, &[], "mcp", Some("proj"), None).unwrap();
+        let handoff_id = res["stored"][0]["id"].as_i64().unwrap();
+        let handoff_status: String = c
+            .query_row(
+                "SELECT s.status FROM chunks ch JOIN sources s ON s.id = ch.source_id WHERE ch.id = ?1",
+                [handoff_id],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(handoff_status, "indexed");
+
+        let pref = json!([{
+            "kind": "preference",
+            "scope": "proj",
+            "text": "always run targeted tests before full gate",
+            "observed_at": "2026-01-01",
+            "tags": ["binding"]
+        }]);
+        let res = remember_in_context(&mut c, &pref, &[], "mcp", Some("proj"), None).unwrap();
+        let pref_id = res["stored"][0]["id"].as_i64().unwrap();
+        let pref_status: String = c
+            .query_row(
+                "SELECT s.status FROM chunks ch JOIN sources s ON s.id = ch.source_id WHERE ch.id = ?1",
+                [pref_id],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(pref_status, "pending");
     }
 }

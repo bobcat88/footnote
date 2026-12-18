@@ -241,7 +241,7 @@ fn contains_vendor_token(text: &str) -> bool {
 }
 
 /// Name stems that make an identifier a credential name (`MYSQL_PASSWORD`, `"client_secret"`).
-const SECRET_NAME_STEMS: [&str; 10] = [
+const SECRET_NAME_STEMS: [&str; 11] = [
     "secret",
     "token",
     "password",
@@ -252,16 +252,18 @@ const SECRET_NAME_STEMS: [&str; 10] = [
     "apikey",
     "private_key",
     "private-key",
+    "privatekey",
 ];
 
 /// `<name>[quote] (:|=|:=|=>) [quote]<value>` where the name holds a credential stem, with any
 /// env-style prefix or suffix, and the value is 8+ printable non-space bytes (#474).
-fn contains_key_value_secret(text: &str, lower: &str) -> bool {
-    let lb = lower.as_bytes();
+fn contains_key_value_secret(text: &str, _lower: &str) -> bool {
+    let ascii_lower = text.to_ascii_lowercase();
+    let lb = ascii_lower.as_bytes();
     let name_byte = |c: u8| c.is_ascii_alphanumeric() || c == b'_' || c == b'-';
     for stem in SECRET_NAME_STEMS {
         let mut from = 0;
-        while let Some(rel) = lower[from..].find(stem) {
+        while let Some(rel) = ascii_lower[from..].find(stem) {
             let at = from + rel;
             // Grow the match to the whole identifier around it.
             let mut start = at;
@@ -273,7 +275,7 @@ fn contains_key_value_secret(text: &str, lower: &str) -> bool {
                 end += 1;
             }
             from = end.max(at + 1);
-            if secret_value_follows(&text[end..], &lower[start..end]) {
+            if secret_value_follows(&text[end..], &ascii_lower[start..end]) {
                 return true;
             }
         }
@@ -630,7 +632,7 @@ fn contains_ssn_or_tax_id(text: &str, lower: &str) -> bool {
 
 /// Deterministic local sensitive-content detector for non-`personal` MCP writes (#221).
 pub(crate) fn sensitive_content_reason(text: &str) -> Option<&'static str> {
-    let lower = text.to_ascii_lowercase();
+    let lower = text.to_lowercase();
     if contains_private_key_or_token_with_lower(text, &lower) {
         Some("credential")
     } else if contains_iban(text, &lower) {
@@ -1083,5 +1085,25 @@ mod keyword_boundaries {
         assert_eq!(spans("_aa-", true), [(1, 3)]);
         assert!(spans("aab", true).is_empty());
         assert!(spans("baa", false).is_empty());
+    }
+
+    #[test]
+    fn detects_camelcase_private_key_and_uppercase_accented_french_markers() {
+        assert_eq!(
+            sensitive_content_reason("privateKey=supersecret123"),
+            Some("credential")
+        );
+        assert_eq!(
+            sensitive_content_reason("İ privateKey=supersecret123"),
+            Some("credential")
+        );
+        assert_eq!(
+            sensitive_content_reason("NUMÉRO FISCAL 1234567890123"),
+            Some("ssn_or_tax_id")
+        );
+        assert_eq!(
+            sensitive_content_reason("RELEVÉ BANCAIRE 2026"),
+            Some("bank_account")
+        );
     }
 }

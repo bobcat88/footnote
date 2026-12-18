@@ -1255,7 +1255,7 @@ fn three_memories() -> (&'static str, Value) {
     (
         "footnote_remember",
         json!({"memories": [
-            {"kind": "fact", "scope": "alpha-app", "text": "Connection pool size 64 increased tail latency", "observed_at": "2026-11-21", "tags": ["perf", "project-context"]},
+            {"kind": "fact", "scope": "alpha-app", "text": "Connection pool size 64 increased tail latency", "observed_at": "2026-11-21", "tags": ["perf"]},
             {"kind": "fact", "scope": "beta-app", "text": "Connection pool note for another project", "observed_at": "2026-11-21"},
             {"kind": "preference", "scope": "alpha-app", "text": "Always run integration checks before merging", "observed_at": "2026-11-21"}
         ]}),
@@ -1311,21 +1311,30 @@ fn memory_wake_up_returns_the_memory_pack() {
 
     let mut seed = three_memories();
     seed.1["memories"][2]["tags"] = json!(["binding"]);
+    let saved = memory_session(&state, &[seed]);
+    assert_eq!(saved[0]["isError"], json!(false), "{}", saved[0]);
+    let receipt: Value = serde_json::from_str(&text(&saved[0])).unwrap();
+    let fact_id = receipt["stored"][0]["id"].as_i64().unwrap().to_string();
+    let pending = receipt["stored"][2]["id"].as_i64().unwrap().to_string();
+    assert_eq!(receipt["stored"][2]["pending_review"], true);
+    cmd(&state.join("memory.db"))
+        .env("FOOTNOTE_STATE_DIR", &state)
+        .args(["memory-tag", &fact_id, "--add", "project-context"])
+        .assert()
+        .success();
+
     let r = memory_session(
         &state,
-        &[seed, ("footnote_wake_up", json!({"project": "alpha-app"}))],
+        &[("footnote_wake_up", json!({"project": "alpha-app"}))],
     );
-    assert_eq!(r[1]["isError"], json!(false), "{}", r[1]);
-    let wake: Value = serde_json::from_str(&text(&r[1])).unwrap();
+    assert_eq!(r[0]["isError"], json!(false), "{}", r[0]);
+    let wake: Value = serde_json::from_str(&text(&r[0])).unwrap();
     assert_eq!(wake["kind"], "memory_pack");
     assert_eq!(wake["retrieval"], "memory_pack");
     let mems = wake["memories"].as_array().unwrap();
     assert_eq!(mems.len(), 1, "exclude the unapproved binding rule: {wake}");
     assert_eq!(mems[0]["kind"], "fact");
 
-    let receipt: Value = serde_json::from_str(&text(&r[0])).unwrap();
-    let pending = receipt["stored"][2]["id"].as_i64().unwrap().to_string();
-    assert_eq!(receipt["stored"][2]["pending_review"], true);
     cmd(&state.join("memory.db"))
         .env("FOOTNOTE_STATE_DIR", &state)
         .args(["memory-restore", &pending])
