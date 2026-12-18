@@ -15,9 +15,11 @@ from __future__ import annotations
 import hashlib
 import json
 import os
+import queue
 import shutil
 import sqlite3
 import subprocess
+import threading
 import time
 from pathlib import Path
 
@@ -253,6 +255,19 @@ class ShippedEnsemble(CliEngine):
         self.close()
         return super().prepare(dataset, corpus)
 
+    def _readline(self, timeout: float = 120.0) -> str:
+        out: queue.Queue[str] = queue.Queue(maxsize=1)
+
+        def _reader() -> None:
+            out.put(self._proc.stdout.readline())
+
+        threading.Thread(target=_reader, daemon=True).start()
+        try:
+            return out.get(timeout=timeout)
+        except queue.Empty as exc:
+            self._proc.kill()
+            raise TimeoutError(f"mcp response timed out after {timeout}s") from exc
+
     def _rpc(self, method: str, params: dict | None = None, notify: bool = False):
         self._n += 1
         msg = {"jsonrpc": "2.0", "method": method, **({"params": params} if params is not None else {})}
@@ -263,7 +278,7 @@ class ShippedEnsemble(CliEngine):
         if notify:
             return None
         while True:
-            line = self._proc.stdout.readline()
+            line = self._readline()
             if not line:
                 raise RuntimeError("mcp session ended")
             reply = json.loads(line)

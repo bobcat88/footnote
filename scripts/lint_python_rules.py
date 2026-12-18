@@ -80,16 +80,21 @@ def _handler_is_blind(handler: ast.ExceptHandler) -> bool:
 
 
 def _reraises(handler: ast.ExceptHandler) -> bool:
-    return any(isinstance(n, ast.Raise) for stmt in handler.body for n in ast.walk(stmt))
+    return any(isinstance(stmt, ast.Raise) for stmt in handler.body)
 
 
 def _has_timeout(node: ast.Call, positional: int | None) -> bool:
     for kw in node.keywords:
-        if kw.arg is None or kw.arg == "timeout":  # **kwargs may carry it
+        if kw.arg is None:  # **kwargs may carry it
             return True
+        if kw.arg == "timeout":
+            return not (isinstance(kw.value, ast.Constant) and kw.value.value is None)
     if any(isinstance(a, ast.Starred) for a in node.args):
         return True
-    return positional is not None and len(node.args) > positional
+    if positional is not None and len(node.args) > positional:
+        arg = node.args[positional]
+        return not (isinstance(arg, ast.Constant) and arg.value is None)
+    return False
 
 
 def scan_source(path: str, source: str) -> list[Finding]:

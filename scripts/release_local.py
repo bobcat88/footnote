@@ -148,7 +148,8 @@ def _gguf_target_dir(root: Path, env: Mapping[str, str] | None = None) -> Path:
     source_env = os.environ if env is None else env
     explicit = source_env.get("CARGO_TARGET_DIR")
     if explicit:
-        return Path(explicit)
+        p = Path(explicit)
+        return p if p.is_absolute() else (root / p)
     default_target = root / "crates" / "gguf-runtime" / "target"
     if os.name == "nt" and len(str(default_target)) > 24 and root.anchor:
         return Path(root.anchor) / ".fn-gguf"
@@ -172,7 +173,12 @@ def collect_local_plugin_dlls(
         local_app_data = Path(env_lad) if env_lad else Path.home() / "AppData" / "Local"
     default_target = target_dir is None
     if target_dir is None:
-        target_dir = Path(os.environ.get("CARGO_TARGET_DIR") or (ROOT / "target"))
+        raw_target = os.environ.get("CARGO_TARGET_DIR")
+        if raw_target:
+            p = Path(raw_target)
+            target_dir = p if p.is_absolute() else (ROOT / p)
+        else:
+            target_dir = ROOT / "target"
     release_dir = target_dir / "release"
 
     gguf_candidates: list[Path] = []

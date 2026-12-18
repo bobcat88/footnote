@@ -171,7 +171,7 @@ def launcher_target_dir(
 ) -> Path:
     """Cargo target directory for apps/launcher: CARGO_TARGET_DIR when set, else src-tauri/target."""
     if env.get("CARGO_TARGET_DIR"):
-        return Path(env["CARGO_TARGET_DIR"])
+        return Path(env["CARGO_TARGET_DIR"]).resolve()
     return launcher_dir / "src-tauri" / "target"
 
 
@@ -222,7 +222,7 @@ def default_state_dir(platform: str = sys.platform, env: Mapping[str, str] | Non
 def runtime_target_dir(env: Mapping[str, str], manifest: Path = RUNTIME_MANIFEST) -> Path:
     """Cargo target directory for crates/gguf-runtime: CARGO_TARGET_DIR when set, else beside its own Cargo.toml."""
     if env.get("CARGO_TARGET_DIR"):
-        return Path(env["CARGO_TARGET_DIR"])
+        return Path(env["CARGO_TARGET_DIR"]).resolve()
     return manifest.parent / "target"
 
 

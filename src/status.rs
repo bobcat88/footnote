@@ -577,14 +577,15 @@ fn memory(state: &Path) -> Result<Value> {
         let c = crate::app::open(&db, false)?;
         let live = "FROM memories m JOIN sources s ON s.id=m.source_id WHERE s.status='indexed'";
         out["bytes"] = json!(std::fs::metadata(&db)?.len());
-        out["memories"] = json!(c.query_row(&format!("SELECT count(*) {live}"), [], |r| {
-            r.get::<_, i64>(0)
-        })?);
-        out["saved_last_7_days"] = json!(c.query_row(
-            &format!("SELECT count(*) {live} AND m.observed_at >= date('now','-7 days')"),
+        let (total, saved_7d): (i64, i64) = c.query_row(
+            &format!(
+                "SELECT count(*), count(CASE WHEN m.observed_at >= date('now','-7 days') THEN 1 END) {live}"
+            ),
             [],
-            |r| r.get::<_, i64>(0)
-        )?);
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )?;
+        out["memories"] = json!(total);
+        out["saved_last_7_days"] = json!(saved_7d);
     }
     out["recalls_last_7_days"] = recalls_last_week(state);
     out["clean"] = crate::clean::status(state);

@@ -349,6 +349,7 @@ fn gpus() -> Vec<Value> {
 
     #[link(name = "objc")]
     unsafe extern "C" {
+        fn objc_getClass(name: *const libc::c_char) -> *mut c_void;
         fn sel_registerName(str: *const libc::c_char) -> *mut c_void;
         fn objc_msgSend();
     }
@@ -367,16 +368,50 @@ fn gpus() -> Vec<Value> {
         f(devices, sel)
     };
 
-    // SAFETY: `sel_registerName` accepts NUL-terminated C strings and returns valid selector pointers.
-    let (sel_object_at, sel_name, sel_utf8, sel_working_set, sel_unified, sel_release) = unsafe {
-        (
-            sel_registerName(c"objectAtIndex:".as_ptr()),
-            sel_registerName(c"name".as_ptr()),
-            sel_registerName(c"UTF8String".as_ptr()),
-            sel_registerName(c"recommendedMaxWorkingSetSize".as_ptr()),
-            sel_registerName(c"hasUnifiedMemory".as_ptr()),
-            sel_registerName(c"release".as_ptr()),
-        )
+    let (
+        sel_object_at,
+        sel_name,
+        sel_utf8,
+        sel_working_set,
+        sel_unified,
+        sel_release,
+        sel_alloc,
+        sel_init,
+        sel_drain,
+    ) = {
+        // SAFETY: `sel_registerName` accepts NUL-terminated C strings and returns valid selector pointers.
+        unsafe {
+            (
+                sel_registerName(c"objectAtIndex:".as_ptr()),
+                sel_registerName(c"name".as_ptr()),
+                sel_registerName(c"UTF8String".as_ptr()),
+                sel_registerName(c"recommendedMaxWorkingSetSize".as_ptr()),
+                sel_registerName(c"hasUnifiedMemory".as_ptr()),
+                sel_registerName(c"release".as_ptr()),
+                sel_registerName(c"alloc".as_ptr()),
+                sel_registerName(c"init".as_ptr()),
+                sel_registerName(c"drain".as_ptr()),
+            )
+        }
+    };
+
+    let pool: *mut c_void = {
+        // SAFETY: `NSAutoreleasePool` is a standard Foundation class; `alloc`/`init` returns an autorelease pool or null.
+        unsafe {
+            let cls = objc_getClass(c"NSAutoreleasePool".as_ptr());
+            if cls.is_null() {
+                std::ptr::null_mut()
+            } else {
+                let f: unsafe extern "C" fn(*mut c_void, *mut c_void) -> *mut c_void =
+                    std::mem::transmute(objc_msgSend as *const ());
+                let raw = f(cls, sel_alloc);
+                if raw.is_null() {
+                    std::ptr::null_mut()
+                } else {
+                    f(raw, sel_init)
+                }
+            }
+        }
     };
 
     let mut out = Vec::with_capacity(count);
@@ -435,6 +470,15 @@ fn gpus() -> Vec<Value> {
             max_working_set_bytes,
             has_unified_memory,
         ));
+    }
+
+    if !pool.is_null() {
+        // SAFETY: `pool`, if non-null, was created via `[[NSAutoreleasePool alloc] init]` above and is drained once here.
+        unsafe {
+            let f: unsafe extern "C" fn(*mut c_void, *mut c_void) =
+                std::mem::transmute(objc_msgSend as *const ());
+            f(pool, sel_drain);
+        }
     }
 
     // SAFETY: `devices` was returned by `MTLCopyAllDevices` (+1 retain) and is released once here.

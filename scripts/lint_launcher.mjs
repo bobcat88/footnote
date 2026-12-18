@@ -641,8 +641,8 @@ if (isMain) {
   const args = process.argv.slice(2);
   const update = args.includes("--update-baseline");
   const dirArg = args.find((a) => !a.startsWith("--"));
-  const targetDir = dirArg ? path.resolve(dirArg) : path.resolve("apps/launcher/src");
   const repoRoot = path.resolve(HERE, "..");
+  const targetDir = dirArg ? path.resolve(dirArg) : path.resolve(repoRoot, "apps/launcher/src");
   const rel = (file) => path.relative(repoRoot, file).replaceAll("\\", "/");
   const { filesScanned, findings, structure } = lintDirectory(targetDir, repoRoot);
 

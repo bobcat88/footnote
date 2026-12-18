@@ -210,6 +210,72 @@ fn parse_toml_string(v: &str) -> Option<String> {
         .map(str::to_string)
 }
 
+fn strip_toml_comment(line: &str) -> &str {
+    let (mut in_double, mut in_single, mut escape) = (false, false, false);
+    for (i, ch) in line.char_indices() {
+        if escape {
+            escape = false;
+            continue;
+        }
+        if in_double {
+            if ch == '\\' {
+                escape = true;
+            } else if ch == '"' {
+                in_double = false;
+            }
+        } else if in_single {
+            if ch == '\'' {
+                in_single = false;
+            }
+        } else {
+            match ch {
+                '"' => in_double = true,
+                '\'' => in_single = true,
+                '#' => return line[..i].trim_end(),
+                _ => {}
+            }
+        }
+    }
+    line
+}
+
+fn split_toml_array_items(inner: &str) -> Vec<&str> {
+    let mut out = Vec::new();
+    let (mut start, mut in_double, mut in_single, mut escape) = (0, false, false, false);
+    for (i, ch) in inner.char_indices() {
+        if escape {
+            escape = false;
+            continue;
+        }
+        if in_double {
+            if ch == '\\' {
+                escape = true;
+            } else if ch == '"' {
+                in_double = false;
+            }
+        } else if in_single {
+            if ch == '\'' {
+                in_single = false;
+            }
+        } else {
+            match ch {
+                '"' => in_double = true,
+                '\'' => in_single = true,
+                ',' => {
+                    out.push(inner[start..i].trim());
+                    start = i + 1;
+                }
+                _ => {}
+            }
+        }
+    }
+    let tail = inner[start..].trim();
+    if !tail.is_empty() {
+        out.push(tail);
+    }
+    out
+}
+
 /// Minimal TOML reader for `[mcp_servers.<name>]` sections in `~/.codex/config.toml`.
 fn parse_toml_mcp_servers(path: &Path, agent: &'static str, out: &mut Vec<McpEntry>) {
     let Ok(meta) = fs::metadata(path) else {
@@ -231,8 +297,8 @@ fn parse_toml_mcp_servers(path: &Path, agent: &'static str, out: &mut Vec<McpEnt
             out.push(e);
         }
     };
-    for line in raw.lines().map(str::trim) {
-        if line.is_empty() || line.starts_with('#') {
+    for line in raw.lines().map(strip_toml_comment).map(str::trim) {
+        if line.is_empty() {
             continue;
         }
         if let Some(inner) = line.strip_prefix('[').and_then(|s| s.strip_suffix(']')) {
@@ -298,9 +364,9 @@ fn parse_toml_mcp_servers(path: &Path, agent: &'static str, out: &mut Vec<McpEnt
                         .filter_map(|x| x.as_str().map(str::to_string))
                         .collect();
                 } else if let Some(inner) = v.strip_prefix('[').and_then(|s| s.strip_suffix(']')) {
-                    entry.args = inner
-                        .split(',')
-                        .filter_map(|part| parse_toml_string(part.trim()))
+                    entry.args = split_toml_array_items(inner)
+                        .into_iter()
+                        .filter_map(parse_toml_string)
                         .collect();
                 }
             }
