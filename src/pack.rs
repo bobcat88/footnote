@@ -442,23 +442,49 @@ fn extract_task_symbols(task: &str) -> Vec<(Option<String>, String)> {
 }
 
 fn normalize_rel_file(abs_root: &Path, input: &Path) -> Option<String> {
-    let raw = if input.is_absolute() {
-        let rel = input.strip_prefix(abs_root).ok()?;
-        rel.to_string_lossy().replace('\\', "/")
+    let rel_path = if input.is_absolute() {
+        input.strip_prefix(abs_root).ok()?
     } else {
-        input.to_string_lossy().replace('\\', "/")
+        input
     };
+    if rel_path.components().any(|c| {
+        matches!(
+            c,
+            std::path::Component::Prefix(_)
+                | std::path::Component::RootDir
+                | std::path::Component::ParentDir
+        )
+    }) {
+        return None;
+    }
+    let raw = rel_path.to_string_lossy().replace('\\', "/");
     let norm = raw.trim().trim_start_matches("./").trim_end_matches('/');
     if norm.is_empty()
         || norm.starts_with('/')
         || norm.chars().any(char::is_control)
-        || norm
-            .split('/')
-            .any(|seg| seg.is_empty() || seg == "." || seg == "..")
+        || norm.split('/').any(|seg| {
+            seg.is_empty() || seg == "." || seg == ".." || seg.eq_ignore_ascii_case(".git")
+        })
     {
         return None;
     }
     Some(norm.to_string())
+}
+
+fn load_footnote_ignore(root: &Path) -> ignore::gitignore::Gitignore {
+    let mut builder = ignore::gitignore::GitignoreBuilder::new(root);
+    let path = root.join(".footnoteignore");
+    if path.is_file() && footnote_core::no_links(&path).is_ok() {
+        let _ = builder.add(&path);
+    }
+    builder
+        .build()
+        .unwrap_or_else(|_| ignore::gitignore::Gitignore::empty())
+}
+
+fn is_excluded_rel(ig: &ignore::gitignore::Gitignore, rel: &str) -> bool {
+    rel.split('/').any(|seg| seg.eq_ignore_ascii_case(".git"))
+        || ig.matched_path_or_any_parents(rel, false).is_ignore()
 }
 
 /// Status for a pack's exact checkout root, with the same Git context for both commands.
@@ -529,11 +555,17 @@ fn git_touched_files(abs_root: &Path) -> Vec<String> {
     files.into_iter().take(MAX_FILES).collect()
 }
 
-fn inspect_file(abs_root: &Path, rel: String, source: &'static str, allow_fs: bool) -> FileSummary {
+fn inspect_file_with_ignore(
+    abs_root: &Path,
+    rel: String,
+    source: &'static str,
+    allow_fs: bool,
+    ig: &ignore::gitignore::Gitignore,
+) -> FileSummary {
     let mut exists = false;
     let mut lines = None;
     let mut bytes = None;
-    if allow_fs {
+    if allow_fs && !is_excluded_rel(ig, &rel) {
         let full = abs_root.join(&rel);
         if footnote_core::no_links(&full).is_ok()
             && let Ok(meta) = std::fs::symlink_metadata(&full)
@@ -543,7 +575,8 @@ fn inspect_file(abs_root: &Path, rel: String, source: &'static str, allow_fs: bo
                 std::fs::canonicalize(abs_root),
                 std::fs::canonicalize(&full),
             )
-            && canon_full.starts_with(&canon_root)
+            && let Ok(canon_rel) = canon_full.strip_prefix(&canon_root)
+            && !is_excluded_rel(ig, &canon_rel.to_string_lossy().replace('\\', "/"))
         {
             exists = true;
             bytes = Some(meta.len());
@@ -565,18 +598,26 @@ fn inspect_file(abs_root: &Path, rel: String, source: &'static str, allow_fs: bo
     }
 }
 
+#[cfg(test)]
+fn inspect_file(abs_root: &Path, rel: String, source: &'static str, allow_fs: bool) -> FileSummary {
+    let ig = load_footnote_ignore(abs_root);
+    inspect_file_with_ignore(abs_root, rel, source, allow_fs, &ig)
+}
+
 fn collect_target_files(
     abs_root: &Path,
     explicit: &[PathBuf],
     task_anchors: &[String],
     allow_fs: bool,
 ) -> Vec<FileSummary> {
+    let ig = load_footnote_ignore(abs_root);
     let mut seen: BTreeSet<String> = BTreeSet::new();
     let mut out = Vec::new();
 
     let mut explicit_norm: Vec<String> = explicit
         .iter()
         .filter_map(|p| normalize_rel_file(abs_root, p))
+        .filter(|rel| !is_excluded_rel(&ig, rel))
         .collect();
     explicit_norm.sort();
     explicit_norm.dedup();
@@ -585,14 +626,17 @@ fn collect_target_files(
             break;
         }
         if seen.insert(rel.clone()) {
-            out.push(inspect_file(abs_root, rel, "explicit", allow_fs));
+            out.push(inspect_file_with_ignore(
+                abs_root, rel, "explicit", allow_fs, &ig,
+            ));
         }
     }
 
     let mut task_files: Vec<String> = task_anchors
         .iter()
         .filter(|a| looks_like_rel_file(a))
-        .cloned()
+        .filter_map(|a| normalize_rel_file(abs_root, Path::new(a)))
+        .filter(|rel| !is_excluded_rel(&ig, rel))
         .collect();
     task_files.sort();
     task_files.dedup();
@@ -601,7 +645,9 @@ fn collect_target_files(
             break;
         }
         if seen.insert(rel.clone()) {
-            out.push(inspect_file(abs_root, rel, "task", allow_fs));
+            out.push(inspect_file_with_ignore(
+                abs_root, rel, "task", allow_fs, &ig,
+            ));
         }
     }
 
@@ -610,8 +656,10 @@ fn collect_target_files(
             if out.len() >= MAX_FILES {
                 break;
             }
-            if seen.insert(rel.clone()) {
-                out.push(inspect_file(abs_root, rel, "git", allow_fs));
+            if !is_excluded_rel(&ig, &rel) && seen.insert(rel.clone()) {
+                out.push(inspect_file_with_ignore(
+                    abs_root, rel, "git", allow_fs, &ig,
+                ));
             }
         }
     }
@@ -1555,6 +1603,7 @@ pub fn parse_mcp_options(
         }
         _ => bail!("`root` must be a bounded string path"),
     };
+    footnote_core::no_links(&root)?;
 
     let files: Vec<PathBuf> = match args.get("files") {
         None | Some(Value::Null) => Vec::new(),
@@ -1920,5 +1969,78 @@ mod tests {
             .unwrap();
             assert_eq!(md_res["packet"].as_str().unwrap(), packet);
         }
+    }
+
+    #[test]
+    fn parse_mcp_options_rejects_symlinked_root() {
+        let t = tempfile::tempdir().unwrap();
+        let real_root = t.path().join("real");
+        std::fs::create_dir_all(&real_root).unwrap();
+        let link_root = t.path().join("link");
+        let linked = {
+            #[cfg(windows)]
+            {
+                std::process::Command::new("cmd")
+                    .args(["/C", "mklink", "/J"])
+                    .arg(&link_root)
+                    .arg(&real_root)
+                    .output()
+                    .is_ok_and(|o| o.status.success())
+            }
+            #[cfg(unix)]
+            {
+                std::os::unix::fs::symlink(&real_root, &link_root).is_ok()
+            }
+        };
+        assert!(linked, "creating root symlink/junction failed");
+
+        let db = t.path().join("unused.db");
+        let err = parse_mcp_options(
+            &db,
+            &json!({"task": "check", "root": link_root}),
+            None,
+            None,
+            |_| true,
+        )
+        .unwrap_err();
+        assert!(
+            err.to_string().contains("link") || err.to_string().contains("reparse"),
+            "unexpected error: {err:#}"
+        );
+    }
+
+    #[test]
+    fn normalize_and_inspect_file_exclude_git_prefix_and_footnoteignore() {
+        let t = tempfile::tempdir().unwrap();
+        let repo = t.path().join("repo");
+        std::fs::create_dir_all(repo.join(".git")).unwrap();
+        std::fs::create_dir_all(repo.join("secrets")).unwrap();
+        std::fs::create_dir_all(repo.join("src")).unwrap();
+        std::fs::write(
+            repo.join(".git/config"),
+            "[core]\n\trepositoryformatversion = 0\n",
+        )
+        .unwrap();
+        std::fs::write(repo.join(".footnoteignore"), ".env\nsecrets/\n").unwrap();
+        std::fs::write(repo.join(".env"), "API_KEY=supersecret\n").unwrap();
+        std::fs::write(repo.join("secrets/key.pem"), "PRIVATE KEY\n").unwrap();
+        std::fs::write(repo.join("src/ok.rs"), "pub fn ok() {}\n").unwrap();
+
+        assert_eq!(normalize_rel_file(&repo, Path::new(".git/config")), None);
+        assert_eq!(normalize_rel_file(&repo, Path::new("sub/.git/HEAD")), None);
+        #[cfg(windows)]
+        assert_eq!(normalize_rel_file(&repo, Path::new("C:foo.txt")), None);
+
+        for blocked in [".git/config", ".env", "secrets/key.pem"] {
+            let summary = inspect_file(&repo, blocked.into(), "explicit", true);
+            assert!(!summary.exists, "{blocked} must not report exists=true");
+            assert_eq!(summary.bytes, None, "{blocked} must not expose bytes");
+            assert_eq!(summary.lines, None, "{blocked} must not expose lines");
+        }
+
+        let ok = inspect_file(&repo, "src/ok.rs".into(), "explicit", true);
+        assert!(ok.exists);
+        assert!(ok.bytes.is_some());
+        assert_eq!(ok.lines, Some(1));
     }
 }

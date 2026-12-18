@@ -182,11 +182,15 @@ pub fn classify_with_shape(task: &str, shape: &TaskShape) -> DetailedClassificat
         if lower.is_empty() {
             return None;
         }
-        cues.iter().copied().find(|c| {
+        cues.iter().copied().find(|&c| {
             if c.contains(' ') {
                 lower.contains(c)
+            } else if c.contains('-') {
+                words.contains(&c)
             } else {
-                words.contains(c)
+                words
+                    .iter()
+                    .any(|w| *w == c || w.split('-').any(|part| part == c))
             }
         })
     };
@@ -296,12 +300,13 @@ pub fn classify_with_shape(task: &str, shape: &TaskShape) -> DetailedClassificat
     }
 
     // 3. Long-horizon text length or Reasoning keyword cues.
-    if task.len() > LONG_TASK_CHARS {
-        signals.push(format!("long_task_chars:{}", task.len()));
+    let char_count = trimmed.chars().count();
+    if char_count > LONG_TASK_CHARS {
+        signals.push(format!("long_task_chars:{char_count}"));
         return DetailedClassification {
             tier: Tier::Reasoning,
             floor: false,
-            reason: format!("long task ({} chars)", task.len()),
+            reason: format!("long task ({char_count} chars)"),
             signals,
         };
     }
@@ -335,7 +340,7 @@ pub fn classify_with_shape(task: &str, shape: &TaskShape) -> DetailedClassificat
         };
     }
 
-    if task.len() < SHORT_TASK_CHARS
+    if char_count < SHORT_TASK_CHARS
         && let Some(c) = hit(MECHANICAL)
     {
         signals.push(format!("mechanical_cue:{c}"));
@@ -524,5 +529,33 @@ mod tests {
             },
         );
         assert_eq!(broad_tools.tier, Reasoning);
+    }
+
+    #[test]
+    fn routing_classify_hyphenated_floor_tokens_and_char_count() {
+        for task in [
+            "Fix typo in code-review",
+            "Fix typo in security-policy",
+            "Update pre-auth-hook comment",
+            "git force-push branch",
+        ] {
+            let res = classify_text(task);
+            assert_eq!(res.tier, Reasoning, "task={task:?} res={res:?}");
+            assert!(res.floor, "expected floor for task={task:?} res={res:?}");
+        }
+
+        // Multibyte UTF-8: 170 chars (< SHORT_TASK_CHARS=300) but > 300 UTF-8 bytes.
+        let short_utf8 = format!("fix typo: {}", "é".repeat(160));
+        assert!(short_utf8.len() > SHORT_TASK_CHARS);
+        assert!(short_utf8.trim().chars().count() < SHORT_TASK_CHARS);
+        let short_res = classify_text(&short_utf8);
+        assert_eq!(short_res.tier, Mechanical, "short_res={short_res:?}");
+
+        // Multibyte UTF-8: 800 chars (<= LONG_TASK_CHARS=1500) but 1600 UTF-8 bytes (> 1500).
+        let medium_utf8 = "é".repeat(800);
+        assert!(medium_utf8.len() > LONG_TASK_CHARS);
+        assert!(medium_utf8.trim().chars().count() <= LONG_TASK_CHARS);
+        let medium_res = classify_text(&medium_utf8);
+        assert_eq!(medium_res.tier, Executor, "medium_res={medium_res:?}");
     }
 }

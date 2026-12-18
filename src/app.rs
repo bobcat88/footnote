@@ -2121,7 +2121,10 @@ pub(crate) fn worktree_main_root(root: &Path) -> Option<PathBuf> {
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
             Err(_) => return None,
         };
-        if footnote_core::is_link(&dot_git) || meta.is_dir() || !meta.is_file() || meta.len() > 4096
+        if footnote_core::no_links(&dot_git).is_err()
+            || meta.is_dir()
+            || !meta.is_file()
+            || meta.len() > 4096
         {
             return None;
         }
@@ -2138,16 +2141,16 @@ pub(crate) fn worktree_main_root(root: &Path) -> Option<PathBuf> {
         } else {
             dir.join(target)
         };
-        if footnote_core::is_link(&raw_git_dir) {
+        if footnote_core::no_links(&raw_git_dir).is_err() {
             return None;
         }
         let git_dir = std::path::absolute(&raw_git_dir).ok()?;
         let commondir_path = git_dir.join("commondir");
+        if footnote_core::no_links(&commondir_path).is_err() {
+            return None;
+        }
         let common_meta = std::fs::symlink_metadata(&commondir_path).ok()?;
-        if footnote_core::is_link(&commondir_path)
-            || !common_meta.is_file()
-            || common_meta.len() > 4096
-        {
+        if !common_meta.is_file() || common_meta.len() > 4096 {
             return None;
         }
         let common_text = std::fs::read_to_string(&commondir_path).ok()?;
@@ -2160,11 +2163,48 @@ pub(crate) fn worktree_main_root(root: &Path) -> Option<PathBuf> {
         } else {
             git_dir.join(common_rel)
         };
-        if footnote_core::is_link(&raw_common) {
+        if footnote_core::no_links(&raw_common).is_err() {
             return None;
         }
         let common_dir = std::path::absolute(&raw_common).ok()?;
-        if common_dir.file_name() != Some(std::ffi::OsStr::new(".git")) {
+        if common_dir.file_name() != Some(std::ffi::OsStr::new(".git")) || !common_dir.is_dir() {
+            return None;
+        }
+        // Verify `git_dir` sits strictly inside `<main_root>/.git/worktrees/`.
+        let worktrees_dir = common_dir.join("worktrees");
+        if footnote_core::no_links(&worktrees_dir).is_err() {
+            return None;
+        }
+        let canon_git_dir = std::fs::canonicalize(&git_dir).ok()?;
+        let canon_worktrees = std::fs::canonicalize(&worktrees_dir).ok()?;
+        if !canon_git_dir.starts_with(&canon_worktrees) || canon_git_dir == canon_worktrees {
+            return None;
+        }
+        // Verify `<git_dir>/gitdir` points back to `<dir>/.git`.
+        let back_gitdir_path = git_dir.join("gitdir");
+        if footnote_core::no_links(&back_gitdir_path).is_err() {
+            return None;
+        }
+        let back_meta = std::fs::symlink_metadata(&back_gitdir_path).ok()?;
+        if !back_meta.is_file() || back_meta.len() > 4096 {
+            return None;
+        }
+        let back_text = std::fs::read_to_string(&back_gitdir_path).ok()?;
+        let back_rel = back_text.trim();
+        if back_rel.is_empty() {
+            return None;
+        }
+        let raw_back = if Path::new(back_rel).is_absolute() {
+            PathBuf::from(back_rel)
+        } else {
+            git_dir.join(back_rel)
+        };
+        if footnote_core::no_links(&raw_back).is_err() {
+            return None;
+        }
+        let canon_back = std::fs::canonicalize(&raw_back).ok()?;
+        let canon_dot_git = std::fs::canonicalize(&dot_git).ok()?;
+        if canon_back != canon_dot_git {
             return None;
         }
         let main_root = common_dir.parent()?.to_path_buf();
@@ -2954,6 +2994,11 @@ mod window_read_tests {
         )
         .unwrap();
         std::fs::write(wt_git.join("commondir"), "../..\n").unwrap();
+        std::fs::write(
+            wt_git.join("gitdir"),
+            format!("{}\n", wt_root.join(".git").display()),
+        )
+        .unwrap();
 
         let main_db = super::code_db_in(&state, &main_repo).unwrap();
         std::fs::create_dir_all(main_db.parent().unwrap()).unwrap();
@@ -2982,6 +3027,11 @@ mod window_read_tests {
         )
         .unwrap();
         std::fs::write(wt_git.join("commondir"), "../..\n").unwrap();
+        std::fs::write(
+            wt_git.join("gitdir"),
+            format!("{}\n", wt_root.join(".git").display()),
+        )
+        .unwrap();
 
         let main_db = super::code_db_in(&state, &main_repo).unwrap();
         let wt_db = super::code_db_in(&state, &wt_root).unwrap();
@@ -3003,6 +3053,76 @@ mod window_read_tests {
         assert_eq!(super::worktree_main_root(&repo), None);
         let expected = super::code_db_in(&state, &repo).unwrap();
         assert_eq!(super::resolve_code_db_in(&state, &repo).unwrap(), expected);
+    }
+
+    #[cfg(feature = "code")]
+    #[test]
+    fn worktree_main_root_rejects_forged_commondir_and_missing_backpointer() {
+        let tmp = tempfile::tempdir().unwrap();
+        let main_repo = tmp.path().join("main-repo");
+        std::fs::create_dir_all(main_repo.join(".git").join("worktrees").join("wt1")).unwrap();
+
+        // 1. Forged `.git` pointing to a local `.gd` whose `commondir` points to `main_repo/.git`
+        // (not under `main_repo/.git/worktrees/`).
+        let forged_local = tmp.path().join("forged-local");
+        let forged_gd = forged_local.join(".gd");
+        std::fs::create_dir_all(&forged_gd).unwrap();
+        std::fs::write(forged_local.join(".git"), "gitdir: ./.gd\n").unwrap();
+        std::fs::write(
+            forged_gd.join("commondir"),
+            format!("{}\n", main_repo.join(".git").display()),
+        )
+        .unwrap();
+        std::fs::write(
+            forged_gd.join("gitdir"),
+            format!("{}\n", forged_local.join(".git").display()),
+        )
+        .unwrap();
+        assert_eq!(
+            super::worktree_main_root(&forged_local),
+            None,
+            "git_dir outside <main_root>/.git/worktrees/ must be rejected"
+        );
+
+        // 2. `.git` points into `<main_root>/.git/worktrees/wt1`, but `wt1/gitdir` back-pointer
+        // is missing or points elsewhere.
+        let wt_git = main_repo.join(".git").join("worktrees").join("wt1");
+        std::fs::write(wt_git.join("commondir"), "../..\n").unwrap();
+        let forged_no_back = tmp.path().join("forged-no-back");
+        std::fs::create_dir_all(&forged_no_back).unwrap();
+        std::fs::write(
+            forged_no_back.join(".git"),
+            format!("gitdir: {}\n", wt_git.display()),
+        )
+        .unwrap();
+        assert_eq!(
+            super::worktree_main_root(&forged_no_back),
+            None,
+            "missing <git_dir>/gitdir back-pointer must be rejected"
+        );
+
+        let other = tmp.path().join("other-wt");
+        std::fs::create_dir_all(&other).unwrap();
+        std::fs::write(
+            other.join(".git"),
+            format!("gitdir: {}\n", wt_git.display()),
+        )
+        .unwrap();
+        std::fs::write(
+            wt_git.join("gitdir"),
+            format!("{}\n", other.join(".git").display()),
+        )
+        .unwrap();
+        assert_eq!(
+            super::worktree_main_root(&forged_no_back),
+            None,
+            "mismatched <git_dir>/gitdir back-pointer must be rejected"
+        );
+        assert_eq!(
+            super::worktree_main_root(&other),
+            Some(main_repo.clone()),
+            "legitimate worktree with matching back-pointer must succeed"
+        );
     }
 }
 
