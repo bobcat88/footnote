@@ -775,6 +775,11 @@ pub(crate) fn dir_needs_acl_restriction(dir: &Path) -> Result<bool> {
         return Err(std::io::Error::last_os_error())
             .with_context(|| format!("inspect ACL size on {}", dir.display()));
     }
+    // An empty protected DACL grants nobody access: repair it rather than trust it.
+    if size_info.AceCount == 0 {
+        return Ok(true);
+    }
+    let is_dir = std::fs::symlink_metadata(dir).is_ok_and(|m| m.is_dir());
     let owner_sid = current_user_sid_string()?;
     for idx in 0..size_info.AceCount {
         let mut ace_ptr: *mut core::ffi::c_void = std::ptr::null_mut();
@@ -786,6 +791,13 @@ pub(crate) fn dir_needs_acl_restriction(dir: &Path) -> Result<bool> {
         // SAFETY: Every ACE in a Win32 ACL is DWORD-aligned and begins with `ACE_HEADER`.
         let header = unsafe { &*ace_ptr.cast::<ACE_HEADER>() };
         if u32::from(header.AceFlags) & INHERITED_ACE != 0 {
+            return Ok(true);
+        }
+        // Directory entries must pass on to children, as `private_security_descriptor(true)` writes them.
+        const OBJECT_INHERIT_ACE: u32 = 0x1;
+        const CONTAINER_INHERIT_ACE: u32 = 0x2;
+        let inherit = OBJECT_INHERIT_ACE | CONTAINER_INHERIT_ACE;
+        if is_dir && u32::from(header.AceFlags) & inherit != inherit {
             return Ok(true);
         }
         let sid_ptr: PSID = match u32::from(header.AceType) {
@@ -1011,7 +1023,8 @@ fn write_private_lazy<'a>(
             {
                 use std::os::unix::fs::PermissionsExt;
                 if meta.permissions().mode() & 0o077 != 0 {
-                    std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))?;
+                    // Handle-based (`O_NOFOLLOW` + `fchmod`), so a swap after the check cannot redirect the chmod.
+                    make_file_private(path)?;
                 }
             }
             return Ok(false);
@@ -1071,6 +1084,42 @@ fn load_or_create_key_at(path: &Path) -> Result<PathBuf> {
     Ok(path.to_path_buf())
 }
 
+/// Largest daemon token file read (a real token is 64 hex characters).
+const MAX_TOKEN_BYTES: u64 = 4096;
+
+/// Open `path` read-only without following a final link and require the opened handle to be a regular file. `O_NONBLOCK`
+/// keeps a FIFO from blocking the open; on Windows `FILE_FLAG_OPEN_REPARSE_POINT` opens a link itself, which is refused.
+pub(crate) fn open_regular_read(path: &Path) -> Result<std::fs::File> {
+    let mut opts = std::fs::OpenOptions::new();
+    opts.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        opts.custom_flags(windows_sys::Win32::Storage::FileSystem::FILE_FLAG_OPEN_REPARSE_POINT);
+    }
+    let file = opts
+        .open(path)
+        .with_context(|| format!("open {}", path.display()))?;
+    let meta = file
+        .metadata()
+        .with_context(|| format!("inspect {}", path.display()))?;
+    if crate::is_link_meta(&meta) {
+        bail!(
+            "symlinks/reparse points are not allowed: {}",
+            path.display()
+        );
+    }
+    if !meta.is_file() {
+        bail!("expected regular file: {}", path.display());
+    }
+    Ok(file)
+}
+
 /// The daemon token, generated on first use. Both the daemon and its local proxy
 /// read this same file, so the handshake needs no user action.
 pub fn load_or_create_token() -> Result<String> {
@@ -1080,8 +1129,24 @@ pub fn load_or_create_token() -> Result<String> {
     write_private_lazy(&path, || {
         Ok(std::borrow::Cow::Owned(random_hex(32)?.into_bytes()))
     })?;
-    let raw = std::fs::read_to_string(&path)
+    read_token_file(&path)
+}
+
+/// Read the daemon token: no links on the path, a regular file on the opened handle, at most [`MAX_TOKEN_BYTES`].
+fn read_token_file(path: &Path) -> Result<String> {
+    use std::io::Read as _;
+    crate::no_links(path)?;
+    let mut raw = String::new();
+    open_regular_read(path)?
+        .take(MAX_TOKEN_BYTES + 1)
+        .read_to_string(&mut raw)
         .with_context(|| format!("read daemon token {}", path.display()))?;
+    if raw.len() as u64 > MAX_TOKEN_BYTES {
+        bail!(
+            "daemon token {} is larger than {MAX_TOKEN_BYTES} bytes; delete it and restart the daemon to issue a new one",
+            path.display()
+        );
+    }
     let token = raw.trim().to_string();
     if token.len() < 32 {
         bail!(
@@ -1280,6 +1345,34 @@ mod tests {
         assert!(!write_private(&path, b"second").unwrap());
         assert_eq!(std::fs::read(&path).unwrap(), b"first");
         std::fs::remove_dir_all(&dir).ok();
+    }
+
+    fn icacls(path: &Path, args: &[&str]) {
+        let out = std::process::Command::new("icacls")
+            .arg(path)
+            .args(args)
+            .output();
+        assert!(
+            out.as_ref().is_ok_and(|o| o.status.success()),
+            "icacls {args:?}: {out:?}"
+        );
+    }
+
+    #[test]
+    fn dir_needs_acl_restriction_flags_non_inheriting_dir_aces() {
+        let t = tempfile::tempdir().unwrap();
+        let user = std::env::var("USERNAME").unwrap();
+
+        // Directory entries that do not pass on to children (no OI/CI) leave new files unprotected.
+        let flat = t.path().join("flat");
+        ensure_private_dir(&flat).unwrap();
+        icacls(&flat, &["/grant:r", &format!("{user}:F")]);
+        assert!(
+            dir_needs_acl_restriction(&flat).unwrap(),
+            "directory ACE without OBJECT_INHERIT|CONTAINER_INHERIT must need repair"
+        );
+        fix_private_dir(&flat).unwrap();
+        assert!(!dir_needs_acl_restriction(&flat).unwrap());
     }
 }
 
@@ -1496,6 +1589,57 @@ mod write_private_tests {
             .map(|e| e.file_name().to_string_lossy().into_owned())
             .collect();
         assert_eq!(leftovers, vec!["existing.secret".to_string()]);
+    }
+
+    #[test]
+    fn token_file_is_read_bounded_and_only_as_a_regular_file() {
+        let t = tempfile::tempdir().unwrap();
+        let ok = t.path().join("ok.token");
+        std::fs::write(&ok, "a".repeat(64)).unwrap();
+        assert_eq!(read_token_file(&ok).unwrap(), "a".repeat(64));
+
+        let big = t.path().join("big.token");
+        std::fs::write(&big, "a".repeat(MAX_TOKEN_BYTES as usize + 1)).unwrap();
+        let err = read_token_file(&big).unwrap_err();
+        assert!(format!("{err:#}").contains("larger than"), "{err:#}");
+
+        let dir = t.path().join("dir.token");
+        std::fs::create_dir(&dir).unwrap();
+        assert!(read_token_file(&dir).is_err());
+
+        let real = t.path().join("real");
+        std::fs::create_dir(&real).unwrap();
+        std::fs::write(real.join("x.token"), "a".repeat(64)).unwrap();
+        let link = t.path().join("link");
+        #[cfg(unix)]
+        let linked = std::os::unix::fs::symlink(&real, &link).is_ok();
+        #[cfg(windows)]
+        let linked = std::process::Command::new("cmd")
+            .args(["/C", "mklink", "/J"])
+            .arg(&link)
+            .arg(&real)
+            .output()
+            .is_ok_and(|o| o.status.success());
+        if linked {
+            let err = read_token_file(&link.join("x.token")).unwrap_err();
+            assert!(
+                format!("{err:#}").contains("symlinks/reparse points"),
+                "{err:#}"
+            );
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn write_private_lazy_tightens_an_existing_loose_file_by_handle() {
+        use std::os::unix::fs::PermissionsExt;
+        let t = tempfile::tempdir().unwrap();
+        let path = t.path().join("k");
+        std::fs::write(&path, b"x").unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644)).unwrap();
+        assert!(!write_private(&path, b"y").unwrap());
+        let mode = std::fs::metadata(&path).unwrap().permissions().mode();
+        assert_eq!(mode & 0o777, 0o600);
     }
 
     #[test]

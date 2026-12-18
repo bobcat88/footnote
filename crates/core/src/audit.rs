@@ -285,6 +285,9 @@ fn open_audit_file(path: &Path) -> Result<File> {
 
 #[cfg(any(unix, windows))]
 fn path_matches_open_file(path: &Path, known_id: Option<FileId>) -> Result<bool> {
+    // The leaf id survives a swapped ancestor (a rename plus a link keeps the same inode / file index), so the full
+    // `no_links` walk always runs, whatever the id comparison says.
+    crate::no_links(path)?;
     let meta = match std::fs::symlink_metadata(path) {
         Ok(m) => m,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(false),
@@ -302,15 +305,35 @@ fn path_matches_open_file(path: &Path, known_id: Option<FileId>) -> Result<bool>
     }
     #[cfg(windows)]
     {
-        Ok(match OpenOptions::new().read(true).open(path) {
-            Ok(probe) => known_id.is_some() && file_id(&probe) == known_id,
-            Err(_) => false,
-        })
+        use std::os::windows::fs::OpenOptionsExt;
+        // Open the leaf itself (`FILE_FLAG_OPEN_REPARSE_POINT`) so a link is seen as a link, not followed.
+        let probe = match OpenOptions::new()
+            .read(true)
+            .custom_flags(windows_sys::Win32::Storage::FileSystem::FILE_FLAG_OPEN_REPARSE_POINT)
+            .open(path)
+        {
+            Ok(probe) => probe,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(false),
+            Err(e) => {
+                return Err(e).with_context(|| format!("probe audit log {}", path.display()));
+            }
+        };
+        let probe_meta = probe
+            .metadata()
+            .with_context(|| format!("stat audit log {}", path.display()))?;
+        if crate::is_link_meta(&probe_meta) {
+            bail!(
+                "symlinks/reparse points are not allowed: {}",
+                path.display()
+            );
+        }
+        Ok(known_id.is_some() && file_id(&probe) == known_id)
     }
 }
 
 #[cfg(not(any(unix, windows)))]
 fn path_matches_open_file(path: &Path, _known_id: Option<()>) -> Result<bool> {
+    crate::no_links(path)?;
     let meta = match std::fs::symlink_metadata(path) {
         Ok(m) => m,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(false),
@@ -643,12 +666,14 @@ fn last_entry(file: &mut File, key: Option<&ring::hmac::Key>) -> Result<Option<A
     if len == 0 {
         return Ok(None);
     }
+    let cap = MAX_LINE_BYTES as u64 + 1;
     let mut window = 65_536_u64;
     let last_line = loop {
         let start = len.saturating_sub(window);
         file.seek(SeekFrom::Start(start))?;
         let mut buf = Vec::with_capacity(usize::try_from(len - start).unwrap_or(0));
-        file.read_to_end(&mut buf)?;
+        // Bounded to the window, so a log that grows meanwhile cannot push more than `cap` bytes into memory.
+        (&mut *file).take(len - start).read_to_end(&mut buf)?;
         let complete = if start > 0 {
             match buf.iter().position(|&b| b == b'\n') {
                 Some(pos) => &buf[pos + 1..],
@@ -667,7 +692,10 @@ fn last_entry(file: &mut File, key: Option<&ring::hmac::Key>) -> Result<Option<A
         if start == 0 {
             return Ok(None);
         }
-        window = window.saturating_mul(2);
+        if window >= cap {
+            bail!("last audit line exceeds {MAX_LINE_BYTES} bytes");
+        }
+        window = window.saturating_mul(2).min(cap);
     };
     let line = std::str::from_utf8(&last_line).context("last audit line: invalid UTF-8")?;
     let entry: Value = serde_json::from_str(line).context("last audit line: not JSON")?;
@@ -679,6 +707,9 @@ fn last_entry(file: &mut File, key: Option<&ring::hmac::Key>) -> Result<Option<A
         bail!("last audit line: no seq, hash, or prev");
     };
     let version = mac_version(&entry).context("last audit line")?;
+    if seq == 0 {
+        bail!("last audit line: seq must be at least 1");
+    }
     let declared_hash = declared_hash.to_string();
     let prev = prev.to_string();
     let mut body = entry;
@@ -1499,6 +1530,65 @@ mod tests {
         std::fs::write(&path, &bad).unwrap();
         assert!(Audit::open(&path, None).is_err());
         assert_eq!(std::fs::read(&path).unwrap(), bad);
+    }
+
+    #[test]
+    fn append_refuses_an_ancestor_swap_that_keeps_the_leaf_identity() {
+        let (_t, root) = clean_tempdir();
+        let swap_dir = root.join("swap");
+        std::fs::create_dir_all(&swap_dir).unwrap();
+        let mut audit = Audit::open(&swap_dir.join("audit.jsonl"), None).unwrap();
+        audit
+            .append("s1", "ok", &json!({}), true, &json!({}), 1)
+            .unwrap();
+        // The same file stays reachable under another directory (a rename keeps inode / file index), and the
+        // original directory becomes a link to it: the leaf identity matches, only an ancestor changed.
+        let moved = root.join("moved");
+        std::fs::create_dir_all(&moved).unwrap();
+        std::fs::hard_link(swap_dir.join("audit.jsonl"), moved.join("audit.jsonl")).unwrap();
+        std::fs::remove_dir_all(&swap_dir).unwrap();
+        assert!(link_dir(&moved, &swap_dir));
+        let err = audit
+            .append("s1", "after_swap", &json!({}), true, &json!({}), 1)
+            .err()
+            .expect("append must refuse a swapped ancestor even when the leaf id still matches");
+        assert!(
+            format!("{err:#}").contains("symlinks/reparse points"),
+            "{err:#}"
+        );
+        remove_dir_link(&swap_dir);
+        assert_eq!(
+            verify(&moved.join("audit.jsonl"), None).unwrap().0,
+            1,
+            "nothing may be appended through the link"
+        );
+    }
+
+    #[test]
+    fn last_entry_caps_its_window_and_rejects_seq_zero() {
+        let (_t, root) = clean_tempdir();
+        let big = root.join("big.jsonl");
+        let mut bytes = b"{\"seq\":1}\n".to_vec();
+        bytes.extend(std::iter::repeat_n(b'a', MAX_LINE_BYTES + 1024));
+        std::fs::write(&big, &bytes).unwrap();
+        let mut f = File::open(&big).unwrap();
+        let err = last_entry(&mut f, None).err().expect("oversized tail");
+        assert!(
+            format!("{err:#}").contains("exceeds"),
+            "an oversized tail must stop at the line cap: {err:#}"
+        );
+
+        let body = json!({
+            "seq": 0, "ts_ms": 1, "session": "s", "tool": "t", "args_sha256": "a",
+            "ok": true, "result_sha256": "r", "elapsed_ms": 1, "prev": GENESIS,
+        });
+        let mut entry = body.clone();
+        entry["hash"] = json!(entry_hash(GENESIS, &body).unwrap());
+        let zero = root.join("zero.jsonl");
+        std::fs::write(&zero, format!("{entry}\n")).unwrap();
+        let mut f = File::open(&zero).unwrap();
+        let err = last_entry(&mut f, None).err().expect("seq 0 tail");
+        assert!(format!("{err:#}").contains("seq"), "{err:#}");
     }
 
     #[test]

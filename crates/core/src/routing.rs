@@ -332,6 +332,8 @@ fn rename_blocked(err: &std::io::Error) -> bool {
 /// Move a full log to its backup, replacing the previous backup. Returns whether it rotated. `_held` is the
 /// exclusive lock. The caller must have no handle open on `path` or its backup.
 fn rotate_if_full(path: &Path, max_bytes: u64, _held: &LogLock) -> Result<bool> {
+    // The walk in `append_decision_capped` ran before the lock; re-check now that no one else can rotate or swap.
+    crate::no_links(path)?;
     let len = match std::fs::metadata(path) {
         Ok(meta) => meta.len(),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(false),
@@ -777,6 +779,13 @@ fn estimator_stamp(path: &Path) -> Result<Option<(FileStamp, FileStamp)>> {
 /// [`Estimator`] over the routing log at `path` and its backup. An absent log gives an empty estimator, which keeps
 /// every pick on Layer 1.
 pub fn read_estimator(path: &Path) -> Result<Estimator> {
+    // Nothing on disk: an empty estimator, never cached, so a log created right after this check is not read under a
+    // stale `(missing, missing)` stamp.
+    if !any_generation_exists(path)? {
+        return Ok(Estimator::default());
+    }
+    // Shared lock first, then the stamp: writers hold the exclusive lock, so the stamp and the read see the same files.
+    let _lock = lock_log(path, LockMode::Shared)?;
     let stamp = estimator_stamp(path)?;
     if let Some(ref st) = stamp
         && let Ok(guard) = estimator_cache().lock()
@@ -785,10 +794,7 @@ pub fn read_estimator(path: &Path) -> Result<Estimator> {
     {
         return Ok(est.clone());
     }
-    let est = if !any_generation_exists(path)? {
-        Estimator::default()
-    } else {
-        let _lock = lock_log(path, LockMode::Shared)?;
+    let est = {
         let mut decisions: HashSet<String> = HashSet::new();
         let mut outcomes: Vec<(String, routing_estimator::Sample)> = Vec::new();
         for generation in [backup_path(path), path.to_path_buf()] {
@@ -1900,6 +1906,45 @@ mod tests {
         assert!(
             speedup >= 5.0,
             "expected >= 5x speedup, got {speedup:.2}x (legacy={best_old:?}, new={best_new:?})"
+        );
+    }
+
+    #[test]
+    fn rotation_rechecks_links_under_the_lock() {
+        let dir = tempfile::tempdir().unwrap();
+        let target = dir.path().join("target.jsonl");
+        std::fs::write(&target, "x".repeat(64)).unwrap();
+        let log = dir.path().join("routing.jsonl");
+        #[cfg(unix)]
+        let linked = std::os::unix::fs::symlink(&target, &log).is_ok();
+        #[cfg(windows)]
+        let linked = std::os::windows::fs::symlink_file(&target, &log).is_ok();
+        if !linked {
+            return; // no symlink right (Windows without elevation or developer mode)
+        }
+        // The log became a link after the pre-lock walk: `metadata` would follow it and the rename would move the link.
+        let lock = lock_log(&log, LockMode::Exclusive).unwrap();
+        let err = rotate_if_full(&log, 1, &lock)
+            .expect_err("a link swapped in after the pre-lock walk must be refused");
+        assert!(
+            format!("{err:#}").contains("symlinks/reparse points"),
+            "{err:#}"
+        );
+        assert!(!backup_path(&log).exists(), "nothing may be renamed");
+    }
+
+    #[test]
+    fn read_estimator_does_not_cache_an_absent_log() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("routing.jsonl");
+        assert_eq!(read_estimator(&path).unwrap().stats("bugfix", "m"), None);
+        assert!(
+            !estimator_cache().lock().unwrap().contains_key(&path),
+            "an estimator read from a missing log must not be cached under (missing, missing)"
+        );
+        assert!(
+            !lock_path(&path).exists(),
+            "a lookup on a missing log leaves nothing behind"
         );
     }
 

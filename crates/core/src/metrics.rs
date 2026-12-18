@@ -380,14 +380,13 @@ fn summarize(path: &Path, top: usize, now: u64) -> Value {
     let mut spans: BTreeMap<String, (Vec<f64>, usize)> = BTreeMap::new();
     let mut open: HashMap<u64, HashMap<String, Vec<u64>>> = HashMap::new();
     let mut recent = Failing::new(now, FAILING_WINDOW_MS);
-    if let Ok(file) = File::open(path) {
+    if let Some(file) = open_metrics_file(path) {
         // One pass: the step table reads every line, the failure report only the last TAIL_BYTES (lines that start after it).
-        let tail_from = file
-            .metadata()
-            .map_or(0, |m| m.len())
-            .saturating_sub(TAIL_BYTES);
+        // The read stops at the length seen on the opened handle, so a file that keeps growing cannot be read unboundedly.
+        let len = file.metadata().map_or(0, |m| m.len());
+        let tail_from = len.saturating_sub(TAIL_BYTES);
         const MAX_LINE_BYTES: usize = 4 * 1024 * 1024;
-        let mut reader = BufReader::with_capacity(1 << 16, file);
+        let mut reader = BufReader::with_capacity(1 << 16, file.take(len));
         let (mut line, mut offset, mut valid) = (Vec::new(), 0u64, true);
         while let Ok(Some(consumed)) =
             crate::state::read_bounded_line(&mut reader, &mut line, MAX_LINE_BYTES)
@@ -468,9 +467,15 @@ pub const FAILING_MIN: usize = 3;
 /// Only the end of a long metrics file is read for the failure report.
 const TAIL_BYTES: u64 = 2 * 1024 * 1024;
 
+/// The metrics file for reading: no link on the path, a regular file on the opened handle (never a FIFO or device).
+fn open_metrics_file(path: &Path) -> Option<File> {
+    crate::no_links(path).ok()?;
+    crate::state::open_regular_read(path).ok()
+}
+
 /// The last [`TAIL_BYTES`] of the metrics file (whole lines only); empty when there is none.
 fn state_metrics(path: &Path) -> String {
-    let Ok(mut f) = File::open(path) else {
+    let Some(mut f) = open_metrics_file(path) else {
         return String::new();
     };
     let len = f.metadata().map_or(0, |m| m.len());
@@ -479,7 +484,7 @@ fn state_metrics(path: &Path) -> String {
         return String::new();
     }
     let mut bytes = Vec::new();
-    if f.read_to_end(&mut bytes).is_err() {
+    if (&mut f).take(TAIL_BYTES).read_to_end(&mut bytes).is_err() {
         return String::new();
     }
     if from > 0 {
@@ -780,6 +785,48 @@ mod tests {
         let s = summarize(&path, 10, 2000).to_string();
         assert!(s.contains("ok_step"), "expected ok_step in summary:\n{s}");
         assert!(!s.contains("too_big"), "expected too_big to be skipped");
+    }
+
+    #[test]
+    fn metrics_readers_refuse_links_and_non_regular_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let real = dir.path().join("real");
+        std::fs::create_dir_all(&real).unwrap();
+        let row = "{\"span\":\"ok_step\",\"ms\":12.5,\"ok\":true,\"t\":1000,\"pid\":1}\n";
+        std::fs::write(real.join("metrics.jsonl"), row).unwrap();
+        // Sanity: the same file read directly is seen.
+        assert!(
+            summarize(&real.join("metrics.jsonl"), 10, 2000)
+                .to_string()
+                .contains("ok_step")
+        );
+        assert!(!state_metrics(&real.join("metrics.jsonl")).is_empty());
+
+        let link = dir.path().join("link");
+        #[cfg(windows)]
+        let linked = std::process::Command::new("cmd")
+            .args(["/C", "mklink", "/J"])
+            .arg(&link)
+            .arg(&real)
+            .output()
+            .is_ok_and(|o| o.status.success());
+        #[cfg(unix)]
+        let linked = std::os::unix::fs::symlink(&real, &link).is_ok();
+        assert!(linked, "could not create a directory link");
+        let via_link = link.join("metrics.jsonl");
+        assert!(
+            !summarize(&via_link, 10, 2000)
+                .to_string()
+                .contains("ok_step"),
+            "summarize must not read through a link"
+        );
+        assert!(
+            state_metrics(&via_link).is_empty(),
+            "state_metrics must not read through a link"
+        );
+
+        // A directory in place of the file is not read either.
+        assert!(state_metrics(&real).is_empty());
     }
 
     #[test]
