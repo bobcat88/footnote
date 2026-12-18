@@ -4812,3 +4812,214 @@ fn cpp_mask_ignores_comments_strings_enumerators_and_variables_758() {
     assert!(masked("class EXPORT_API Name {};").contains("Name"));
     assert!(!masked("class EXPORT_API Name {};").contains("EXPORT_API"));
 }
+
+#[test]
+fn cpp_class_name_namespaces_nested_and_specializations_758() {
+    if cpp_plugin::language().is_none() {
+        return;
+    }
+    let rules = cpp_links(&[(
+        "a.cpp",
+        "namespace a { struct Foo { void run() {} }; }\n\
+             namespace b { struct Foo { void run() {} }; }\n\
+             void use_a(a::Foo& x) { x.run(); }\n\
+             void use_b(b::Foo& x) { x.run(); }\n\
+             struct Outer { struct Inner; };\n\
+             struct Outer::Inner { void go() {} };\n\
+             void use_inner(Outer::Inner& i) { i.go(); }\n\
+             template<typename T> struct Box { void put() {} };\n\
+             template<> struct Box<int> { void put() {} };\n",
+    )]);
+    // Both a::Foo::run and b::Foo::run are distinct classes and resolve cleanly.
+    assert!(
+        has(&rules, "a.cpp\t3\trun\ta.cpp\treceiver_type"),
+        "{rules:?}"
+    );
+    assert!(
+        has(&rules, "a.cpp\t4\trun\ta.cpp\treceiver_type"),
+        "{rules:?}"
+    );
+    assert!(
+        has(&rules, "a.cpp\t7\tgo\ta.cpp\treceiver_type"),
+        "{rules:?}"
+    );
+    let t = tempfile::tempdir().unwrap();
+    std::fs::write(
+        t.path().join("spec.cpp"),
+        "template<typename T> struct Box { void put() {} };\n\
+         template<> struct Box<int> { void put() {} };\n",
+    )
+    .unwrap();
+    let (docs, _, _) = parse(t.path(), "demo").unwrap();
+    let box_syms: Vec<&str> = docs[0]
+        .symbols
+        .iter()
+        .filter(|s| s.display_name.starts_with("Box"))
+        .map(|s| s.display_name.as_str())
+        .collect();
+    assert!(
+        box_syms.contains(&"Box") && box_syms.contains(&"Box<int>"),
+        "{box_syms:?}"
+    );
+}
+
+#[test]
+fn cpp_classes_resolve_global_and_unknown_ns_758() {
+    if cpp_plugin::language().is_none() {
+        return;
+    }
+    let rules = cpp_links(&[(
+        "a.cpp",
+        "class Node { public: void ping() {} };\n\
+         class List {\n public:\n  class Node { public: void ping() {} };\n\
+           void f(::Node* g, ext::Node* e) {\n    g->ping();\n    e->ping();\n  }\n};\n",
+    )]);
+    // `::Node` resolves to global `Node`, not `List::Node`.
+    let g_ping = rules
+        .iter()
+        .find(|r| r.starts_with("a.cpp\t6\tping\t"))
+        .expect("g->ping() should resolve");
+    assert!(g_ping.contains("\treceiver_type"), "{g_ping}");
+    // `ext::Node` is an unknown external namespace: must NOT fall back to project `Node`.
+    assert!(
+        !rules.iter().any(|r| r.starts_with("a.cpp\t7\tping\t")),
+        "{rules:?}"
+    );
+}
+
+#[test]
+fn cpp_smart_ptr_const_fnptr_and_template_overload_758() {
+    if cpp_plugin::language().is_none() {
+        return;
+    }
+    let rules = cpp_links(&[(
+        "a.cpp",
+        "#include <memory>\n\
+         class Svc {\n public:\n  void get() {}\n  void get() const {}\n  void (*cb)(int);\n};\n\
+         void run(std::unique_ptr<const Svc> p) {\n  p->get();\n}\n\
+         template<typename T> void over(int x);\n\
+         void over(int x) {}\n",
+    )]);
+    // `p->get()` on `std::unique_ptr<const Svc>` picks the `const` overload on line 5 (not ambiguous!).
+    assert!(
+        has(&rules, "a.cpp\t9\tget\ta.cpp\treceiver_type"),
+        "{rules:?}"
+    );
+    // `over(int)` body must NOT swallow `template<typename T> void over(int)` declaration.
+    let t = tempfile::tempdir().unwrap();
+    std::fs::write(
+        t.path().join("a.cpp"),
+        "class Svc { public: void (*cb)(int); };\n\
+         template<typename T> void over(int x);\n\
+         void over(int x) {}\n",
+    )
+    .unwrap();
+    let (docs, _, _) = parse(t.path(), "demo").unwrap();
+    let cb_field = docs[0]
+        .symbols
+        .iter()
+        .any(|s| s.display_name == "cb" && s.signature.contains("cb"));
+    assert!(cb_field, "{:?}", docs[0].symbols);
+    let over_count = docs[0]
+        .symbols
+        .iter()
+        .filter(|s| s.display_name == "over")
+        .count();
+    assert_eq!(over_count, 2, "{:?}", docs[0].symbols);
+}
+
+#[test]
+fn cpp_inline_ns_keyed_and_free_fn_isolated_758() {
+    if cpp_plugin::language().is_none() {
+        return;
+    }
+    let rules = cpp_links(&[(
+        "a.cpp",
+        "namespace a { inline namespace v2 { void foo() {} } }\n\
+         namespace b { namespace v2 { void bar() {} } }\n\
+         namespace c { void only_in_c() {} }\n\
+         void run() {\n  a::foo();\n  b::bar();\n  only_in_c();\n}\n",
+    )]);
+    // `a::v2` is inline, so `a::foo()` resolves.
+    assert!(has(&rules, "a.cpp\t5\tfoo\ta.cpp\tsame_file"), "{rules:?}");
+    // `b::v2` is NOT inline (only `a::v2` is!), so `b::bar()` must NOT resolve.
+    assert!(
+        !rules.iter().any(|r| r.starts_with("a.cpp\t6\tbar\t")),
+        "{rules:?}"
+    );
+    // Bare `only_in_c()` in global scope must NOT fall back into unrelated `namespace c`.
+    assert!(
+        !rules.iter().any(|r| r.starts_with("a.cpp\t7\tonly_in_c\t")),
+        "{rules:?}"
+    );
+}
+
+#[test]
+fn c_error_recovery_skips_locals_758() {
+    let rules = cpp_links(&[
+        ("lib.h", "void cb(void);\nvoid real_fn(void);\n"),
+        ("lib.c", "void cb(void) {}\nvoid real_fn(void) {}\n"),
+        (
+            "broken.c",
+            "#include \"lib.h\"\n\
+             #define M\n\
+             void f(void (*cb)(void)) {\n\
+             #if 0\n\
+             {\n\
+             #endif\n\
+               cb();\n\
+               real_fn();\n\
+             }\n",
+        ),
+    ]);
+    // Inside an ERROR-recovered function, parameter `cb` must NOT link to `lib.c`'s `cb`.
+    assert!(
+        !rules
+            .iter()
+            .any(|r| r.starts_with("broken.c\t") && r.contains("\tcb\t")),
+        "{rules:?}"
+    );
+    assert!(
+        has(&rules, "broken.c\t8\treal_fn\tlib.c\texternal"),
+        "{rules:?}"
+    );
+}
+
+#[test]
+fn java_import_static_and_util_dir_758() {
+    let t = tempfile::tempdir().unwrap();
+    std::fs::create_dir_all(t.path().join("src/main/java/com/acme")).unwrap();
+    std::fs::create_dir_all(t.path().join("src/main/java/com/acme/java/util")).unwrap();
+    let w = |p: &str, s: &str| std::fs::write(t.path().join(p), s).unwrap();
+    w(
+        "src/main/java/com/acme/Helper.java",
+        "package com.acme;\npublic class Helper {\n  public static void compute() {}\n}\n",
+    );
+    w(
+        "src/main/java/com/acme/java/util/Set.java",
+        "package com.acme.java.util;\npublic class Set {\n  public void add(Object o) {}\n}\n",
+    );
+    w(
+        "src/main/java/com/acme/App.java",
+        "package com.acme;\n\
+         import static com.acme.Helper.compute;\n\
+         import java.util.Set;\n\
+         public class App {\n\
+           private Set<String> s;\n\
+           void run() {\n\
+             compute();\n\
+             s.add(\"x\");\n\
+           }\n\
+         }\n",
+    );
+    let (_, _, rules) = parse(t.path(), "demo").unwrap();
+    // Static import `compute()` resolves to `Helper.java`, not a file named `compute.java`.
+    assert!(
+        rules
+            .iter()
+            .any(|r| r.contains("\tcompute\tsrc/main/java/com/acme/Helper.java\timport")),
+        "{rules:?}"
+    );
+    // `src/main/java/com/acme/java/util` must NOT make `java.util.Set` claim the local class.
+    assert!(!rules.iter().any(|r| r.contains("\tadd\t")), "{rules:?}");
+}

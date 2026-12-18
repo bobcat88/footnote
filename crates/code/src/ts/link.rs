@@ -555,6 +555,15 @@ impl<'a> Linker<'a> {
                 [one] => smallvec::smallvec![one],
                 _ => t.in_module(&s.cands, module),
             },
+            None if lang == Lang::Java
+                && c.qualifier.is_empty()
+                && module
+                    .rsplit_once('.')
+                    .is_some_and(|(_, stem)| stem == c.name) =>
+            {
+                let class_mod = module.rsplit_once('.').map_or(module, |(cls, _)| cls);
+                t.in_module(&s.cands, class_mod)
+            }
             None => t.in_module(&s.cands, module),
         }
     }

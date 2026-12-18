@@ -54,8 +54,9 @@ fn last_name<'t>(mut n: Node<'t>) -> Option<Node<'t>> {
     None
 }
 
-/// A smart pointer type's name, unwrapped to what it points to: `p->f()` on a `unique_ptr<T>` is a call on a `T`.
-fn smart_inner<'t>(n: Node<'t>, src: &[u8]) -> Option<Node<'t>> {
+/// A smart pointer type's name, unwrapped to what it points to and whether that inner type is `const`:
+/// `p->f()` on a `unique_ptr<const T>` is a call on a `const T`.
+fn smart_inner<'t>(n: Node<'t>, src: &[u8]) -> Option<(Node<'t>, bool)> {
     if n.kind() != "template_type" {
         return None;
     }
@@ -65,11 +66,30 @@ fn smart_inner<'t>(n: Node<'t>, src: &[u8]) -> Option<Node<'t>> {
         return None;
     }
     let first = n.child_by_field_name("arguments")?.named_child(0)?;
-    Some(if first.kind() == "type_descriptor" {
-        first.child_by_field_name("type")?
+    if first.kind() == "type_descriptor" {
+        let konst = has_word(first, src, &["type_qualifier"], "const");
+        Some((first.child_by_field_name("type")?, konst))
     } else {
-        first
-    })
+        Some((first, false))
+    }
+}
+
+fn is_const_smart(mut n: Node, src: &[u8]) -> bool {
+    for _ in 0..=crate::ts::parse::MAX_AST_DEPTH {
+        if let Some((inner, k)) = smart_inner(n, src) {
+            if k {
+                return true;
+            }
+            n = inner;
+        } else if n.kind() == "qualified_identifier"
+            && let Some(name) = n.child_by_field_name("name")
+        {
+            n = name;
+        } else {
+            return false;
+        }
+    }
+    false
 }
 
 /// The path a scope names (`a::b` of `a::b::f`): the names of its scopes, template arguments left out.
@@ -109,14 +129,14 @@ fn type_name_depth(n: Node, src: &[u8], depth: usize) -> Option<String> {
     if depth > crate::ts::parse::MAX_AST_DEPTH {
         return None;
     }
-    if let Some(inner) = smart_inner(n, src) {
+    if let Some((inner, _)) = smart_inner(n, src) {
         return type_name_depth(inner, src, depth + 1);
     }
     match n.kind() {
         "type_identifier" => Some(text(n, src).into()),
         "qualified_identifier" => {
             let name = n.child_by_field_name("name")?;
-            if let Some(inner) = smart_inner(name, src) {
+            if let Some((inner, _)) = smart_inner(name, src) {
                 return type_name_depth(inner, src, depth + 1);
             }
             let tail = type_name_depth(name, src, depth + 1)?;
@@ -151,6 +171,12 @@ fn declared<'t>(mut d: Node<'t>) -> Option<Node<'t>> {
                 d = d
                     .child_by_field_name("declarator")
                     .or_else(|| d.named_child(0))?;
+            }
+            // `void (*cb)(int)` declares `cb`; `void f(int)` is a method/prototype, not a field or local.
+            "function_declarator" => {
+                d = d
+                    .child_by_field_name("declarator")
+                    .filter(|i| !matches!(i.kind(), "identifier" | "field_identifier"))?;
             }
             _ => return None,
         }
@@ -292,8 +318,64 @@ fn compact_decl_type(holder: Node, decl: Option<Node>, src: &[u8]) -> Option<Str
 
 /// What tells one overload from another: the parameter types as written (names and defaults left out, spaces too), then
 /// `const` for a `const` method.
+fn template_prefix(fd: Node, src: &[u8]) -> Option<String> {
+    let mut decl = fd;
+    for _ in 0..=crate::ts::parse::MAX_AST_DEPTH {
+        let p = decl.parent()?;
+        if matches!(
+            p.kind(),
+            "function_definition" | "declaration" | "field_declaration"
+        ) {
+            decl = p;
+            break;
+        }
+        decl = p;
+    }
+    let tpl = decl
+        .parent()
+        .filter(|p| p.kind() == "template_declaration")?;
+    // For an out-of-line method of a class template (`template<class T> void C<T>::f()`),
+    // the lone outer `template_declaration` belongs to `C`, not to `f`.
+    let out_of_line_tpl = fd
+        .child_by_field_name("declarator")
+        .filter(|d| d.kind() == "qualified_identifier")
+        .and_then(|q| q.child_by_field_name("scope"))
+        .is_some_and(|s| s.kind() == "template_type");
+    if out_of_line_tpl
+        && !tpl
+            .parent()
+            .is_some_and(|p| p.kind() == "template_declaration")
+    {
+        return None;
+    }
+    let params = tpl.child_by_field_name("parameters")?;
+    let mut out = String::from("template<");
+    let mut c = params.walk();
+    let mut first = true;
+    for p in params
+        .named_children(&mut c)
+        .filter(|p| p.kind() != "comment")
+    {
+        if !first {
+            out.push(',');
+        }
+        first = false;
+        match p.kind() {
+            "type_parameter_declaration" => out.push_str("typename"),
+            "optional_type_parameter_declaration" => out.push_str("typename="),
+            "variadic_type_parameter_declaration" => out.push_str("typename..."),
+            "template_template_parameter_declaration" => out.push_str("template"),
+            "variadic_parameter_declaration" => out.push_str("..."),
+            _ => out.push_str(&compact_param_type(p, src)),
+        }
+    }
+    out.push('>');
+    Some(out)
+}
+
 fn overload_of(fd: Node, src: &[u8]) -> String {
-    let mut out = String::from("(");
+    let mut out = template_prefix(fd, src).unwrap_or_default();
+    out.push('(');
     if let Some(params) = fd.child_by_field_name("parameters") {
         let mut c = params.walk();
         let mut first = true;
@@ -360,13 +442,38 @@ fn has_word(n: Node, src: &[u8], kinds: &[&str], word: &str) -> bool {
         .any(|k| kinds.contains(&k.kind()) && text(k, src) == word)
 }
 
-/// The class a `class_specifier` defines: its name, `None` for an anonymous one or a forward declaration.
+/// The class a `class_specifier` defines: its name (preserving `Outer::Inner` and template
+/// specialization arguments like `Box<int>`), `None` for an anonymous one or a forward declaration.
 fn class_name(n: Node, src: &[u8]) -> Option<String> {
     n.child_by_field_name("body")?;
     let name = n.child_by_field_name("name")?;
     match name.kind() {
         "type_identifier" => Some(text(name, src).into()),
-        "template_type" => Some(text(name.child_by_field_name("name")?, src).into()),
+        "template_type" => {
+            let compact: String = text(name, src)
+                .chars()
+                .filter(|c| !c.is_whitespace())
+                .collect();
+            Some(compact)
+        }
+        "qualified_identifier" => {
+            let scope = scope_path(name, src).unwrap_or_default();
+            let tail = name.child_by_field_name("name")?;
+            let tail_name = match tail.kind() {
+                "template_type" => tail
+                    .utf8_text(src)
+                    .ok()?
+                    .chars()
+                    .filter(|c| !c.is_whitespace())
+                    .collect::<String>(),
+                _ => text(last_name(tail)?, src).to_string(),
+            };
+            Some(if scope.is_empty() {
+                tail_name
+            } else {
+                format!("{scope}::{tail_name}")
+            })
+        }
         _ => last_name(name).map(|x| text(x, src).into()),
     }
 }
@@ -379,11 +486,9 @@ fn declared_type(ty: Node, src: &[u8]) -> Option<String> {
 /// The type of a declaration, parameter, field or cast (`holder` has a `type` field), with `const ` before it when the
 /// declaration says so: which of two overloads, one `const`, a call on it reaches depends on that.
 fn qual_type(holder: Node, src: &[u8]) -> Option<String> {
-    let ty = declared_type(holder.child_by_field_name("type")?, src)?;
-    let mut c = holder.walk();
-    let konst = holder
-        .children(&mut c)
-        .any(|k| k.kind() == "type_qualifier" && text(k, src) == "const");
+    let ty_node = holder.child_by_field_name("type")?;
+    let ty = declared_type(ty_node, src)?;
+    let konst = has_word(holder, src, &["type_qualifier"], "const") || is_const_smart(ty_node, src);
     Some(if konst { format!("const {ty}") } else { ty })
 }
 
@@ -746,8 +851,11 @@ pub(in crate::ts) fn extract(
                         None => name.clone(),
                     };
                     if let Some(id) = id {
-                        let mut def =
-                            mk_def(id, name.clone(), n, src, "type", cx.classes.last().cloned());
+                        let (owner, short_name) = match key.rsplit_once("::") {
+                            Some((o, s)) => (Some(o.to_string()), s.to_string()),
+                            None => (None, key.clone()),
+                        };
+                        let mut def = mk_def(id, short_name, n, src, "type", owner);
                         def.ns = cx.ns.join("::");
                         out.defs.push(def);
                     }
@@ -816,12 +924,13 @@ pub(in crate::ts) fn extract(
                         || text(n, src).trim_start().starts_with("inline ");
                     let mut ns = cx.ns.clone();
                     for seg in text(name, src).split("::").filter(|s| !s.is_empty()) {
-                        if is_inline {
-                            facts.inline_ns.push(seg.to_string());
-                        }
                         ns.push(seg.to_string());
+                        let full = ns.join("::");
+                        if is_inline {
+                            facts.inline_ns.push(full.clone());
+                        }
                         out.namespaces.insert(seg.to_string());
-                        out.namespaces.insert(ns.join("::"));
+                        out.namespaces.insert(full);
                     }
                     next = Rc::new(Ctx {
                         classes: cx.classes.clone(),
