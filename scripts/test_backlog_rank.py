@@ -943,6 +943,56 @@ class MergedOutcomeTests(unittest.TestCase):
         self.assertEqual(params["updated_after"], "2026-10-02T00:00:00Z")
         self.assertEqual(limit, 50)
 
+    def test_bootstrap_labels_with_tiers_does_not_exit_early(self) -> None:
+        issue = make_issue(10, "Test issue", ["bug", "memory", "val:4", "spd:4", "conf:high"])
+        with tempfile.TemporaryDirectory() as tmp:
+            input_path = Path(tmp) / "issues.json"
+            input_path.write_text(json.dumps([issue]), encoding="utf-8")
+            with mock.patch("backlog_rank.bootstrap_labels") as mock_bootstrap:
+                code, out, _err = _run_cli(
+                    [
+                        "backlog_rank.py",
+                        "--project",
+                        "group/repo",
+                        "--bootstrap-labels",
+                        "--input",
+                        str(input_path),
+                        "--tiers",
+                        "--format",
+                        "json",
+                    ]
+                )
+        self.assertEqual(code, 0)
+        mock_bootstrap.assert_called_once_with("group/repo")
+        data = json.loads(out)
+        self.assertTrue(data)
+
+    def test_apply_json_with_tiers_does_not_exit_early(self) -> None:
+        issue = make_issue(10, "Test issue", ["bug", "memory", "val:4", "spd:4", "conf:high"])
+        with tempfile.TemporaryDirectory() as tmp:
+            apply_path = Path(tmp) / "triage.json"
+            apply_path.write_text("[]", encoding="utf-8")
+            with (
+                mock.patch("backlog_rank.fetch_open_issues", return_value=[issue]) as mock_fetch,
+                mock.patch("backlog_rank.apply_triage_json", return_value=(1, 0)) as mock_apply,
+            ):
+                code, out, _err = _run_cli(
+                    [
+                        "backlog_rank.py",
+                        "--project",
+                        "group/repo",
+                        "--apply-json",
+                        str(apply_path),
+                        "--tiers",
+                        "--format",
+                        "json",
+                    ]
+                )
+        self.assertEqual(code, 0)
+        self.assertIn("apply-json complete: 1 updated, 0 unchanged/skipped", out)
+        mock_apply.assert_called_once()
+        self.assertEqual(mock_fetch.call_count, 2)
+
 
 if __name__ == "__main__":
     unittest.main()
