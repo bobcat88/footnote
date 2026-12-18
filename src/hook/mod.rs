@@ -1472,6 +1472,7 @@ fn handle_prompt_submit(cx: EventCtx<'_>) -> Result<Option<Value>> {
         && s.diff_slice_lines > 0
         && !st.diff_slice_shown
         && !trimmed_prompt.starts_with('/')
+        && !is_micro_prompt(trimmed_prompt)
         && let Repo::Read(facts) = repo
         && !facts.has_repo_filter
         && let Some(lines) = git::uncommitted_diff_lines(&e.cwd, facts.head_oid.as_deref())

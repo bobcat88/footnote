@@ -463,9 +463,17 @@ fn trim_line_end(bytes: &[u8]) -> &[u8] {
 
 fn parse_json_if_relevant(line: &[u8]) -> Option<Value> {
     let has_tool = line
-        .windows(4)
-        .any(|w| w == b"tool" || w == b"read" || w == b"Read")
-        || line.windows(6).any(|w| w == b"system");
+        .windows(6)
+        .any(|w| w == b"\"read\"" || w == b"\"Read\"" || w == b"\"tool\"")
+        || line.windows(7).any(|w| w == b"\"tools\"")
+        || line.windows(8).any(|w| w == b"\"system\"")
+        || line.windows(10).any(|w| w == b"\"tool_use\"")
+        || line.windows(11).any(|w| {
+            w == b"\"read_file\""
+                || w == b"\"view_file\""
+                || w == b"\"open_file\""
+                || w == b"\"tool_call\""
+        });
     if !has_tool {
         return None;
     }

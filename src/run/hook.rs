@@ -694,16 +694,25 @@ pub(super) fn agy_reread_check_and_record_in(
             .as_nanos(),
     )
     .ok()?;
-    let bytes = fs::read(&file).ok()?;
-    if bytes[..bytes.len().min(8192)].contains(&0) {
-        return None;
-    }
-    let content_hash = footnote_core::hash(&bytes);
     let path_key = canonical_path_hash(&file)?;
     let cache_path = reread_cache_file(state, conv_id);
     let cache_dir = cache_path.parent()?;
     let _lock = lock_reread_cache(cache_dir, &cache_path)?;
     let mut cache = load_reread_cache(&cache_path);
+    let content_hash = match cache
+        .entries
+        .get(&path_key)
+        .filter(|prev| prev.size == size && prev.mtime_ns == mtime_ns)
+    {
+        Some(prev) => prev.content_hash.clone(),
+        None => {
+            let bytes = fs::read(&file).ok()?;
+            if bytes[..bytes.len().min(8192)].contains(&0) {
+                return None;
+            }
+            footnote_core::hash(&bytes)
+        }
+    };
     let current_step = event["stepIdx"]
         .as_u64()
         .unwrap_or_else(|| cache.last_step.saturating_add(1));
@@ -1048,6 +1057,8 @@ pub(super) fn outline_instead_in(
     if meta.len() > AGY_REREAD_MAX_BYTES || meta.len() < OUTLINE_LINES as u64 {
         return None;
     }
+    // Check whether the file belongs to an indexed root before reading the whole file.
+    let (db, repo_root, rel) = find_indexed_root_for_file_in(state, event, &file)?;
     let lines = fs::read(&file)
         .ok()?
         .iter()
@@ -1069,7 +1080,6 @@ pub(super) fn outline_instead_in(
     if !eligible {
         return None;
     }
-    let (db, repo_root, rel) = find_indexed_root_for_file_in(state, event, &file)?;
     let formatted = if let Ok(v) = footnote_code::outline(&db, &rel)
         && let Some(symbols) = v["symbols"].as_array().filter(|s| !s.is_empty())
     {
