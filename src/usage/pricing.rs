@@ -232,6 +232,8 @@ pub(super) const TABLE: &[Row] = &[
     // Google Gemini global standard list rates (https://ai.google.dev/gemini-api/docs/pricing, 21 Nov 2026; no cache-write fee).
     ("gemini-4-neon", p(3.00, 3.00, 3.00, 0.15, 15.0), None),
     ("gemini-4-hydrogen", p(1.50, 1.50, 1.50, 0.075, 7.50), None),
+    ("gemini-helium", p(1.50, 1.50, 1.50, 0.075, 7.50), None),
+    ("gemini-4-helium", p(1.50, 1.50, 1.50, 0.075, 7.50), None),
     ("gemini-4-argon", p(4.00, 4.00, 4.00, 0.20, 20.0), None),
     ("gemini-4-carbon", p(4.00, 4.00, 4.00, 0.20, 20.0), None),
     // Antigravity harness aliases for the Gemini 4 models above.

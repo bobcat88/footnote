@@ -208,7 +208,7 @@ class TierProposalTests(unittest.TestCase):
 
         self.assertEqual(by_num[202].tier, "executor")
         self.assertEqual(by_num[202].provider, "google")
-        self.assertEqual(by_num[202].model, "gemini-4-hydrogen (low)")
+        self.assertEqual(by_num[202].model, "gemini-helium (low)")
 
         self.assertEqual(by_num[203].tier, "reasoning")
         self.assertEqual(by_num[203].provider, "openai")

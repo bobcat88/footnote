@@ -105,8 +105,8 @@ DEFAULT_LADDERS: dict = {
 }
 ADVISORY_MODELS: dict[str, dict[str, str]] = {
     "google": {
-        "mechanical": "gemini-4-hydrogen (low)",
-        "executor": "gemini-4-hydrogen (low)",
+        "mechanical": "gemini-helium (low)",
+        "executor": "gemini-helium (low)",
         "reasoning": "gemini-4-neon (low)",
     },
     "openai": {
