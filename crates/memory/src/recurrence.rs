@@ -67,7 +67,9 @@ pub fn record_recurrence(
     let Some(source_id) = live_fix_source(c, chunk_id)? else {
         return Ok(0);
     };
-    c.execute_batch(RECURRENCES)?;
+    if !has_table(c, "memory_recurrences")? {
+        c.execute_batch(RECURRENCES)?;
+    }
     insert_recurrence(c, source_id, session_id, signal, now_secs())?;
     let count: i64 = c
         .prepare_cached("SELECT count(*) FROM memory_recurrences WHERE source_id=?1")?
@@ -98,35 +100,70 @@ pub struct RecurrenceHit<'a> {
     pub signal: &'a str,
 }
 
+fn live_fix_sources(c: &Connection, chunk_ids: &[i64]) -> Result<HashMap<i64, i64>> {
+    let mut out = HashMap::new();
+    super::hydrate_chunked(
+        c,
+        &[],
+        chunk_ids,
+        |ph| {
+            format!(
+                "SELECT c.id, s.id, m.kind, s.status
+                 FROM chunks c
+                 CROSS JOIN memories m ON m.source_id=c.source_id
+                 CROSS JOIN sources s ON s.id=c.source_id
+                 WHERE c.id IN ({ph})"
+            )
+        },
+        |r| {
+            let chunk_id: i64 = r.get(0)?;
+            let source_id: i64 = r.get(1)?;
+            let kind: String = r.get(2)?;
+            let status: String = r.get(3)?;
+            if status == "indexed" && kind == "fix" {
+                out.insert(chunk_id, source_id);
+            }
+            Ok(())
+        },
+    )?;
+    Ok(out)
+}
+
 /// Record many recurrences in one write transaction (one commit instead of one per hit, DDL at most once).
 /// Same rows as calling [`record_recurrence`] for each hit: hits with an empty session, or that are not a
 /// live fix, are skipped. A hit that fails does not discard the others: the rest are committed and the
 /// first error is returned, which is what a caller looping over `record_recurrence` and ignoring errors left.
 pub fn record_recurrences(c: &mut Connection, hits: &[RecurrenceHit<'_>]) -> Result<()> {
-    if hits.iter().all(|h| h.session_id.trim().is_empty()) {
+    let mut chunk_ids: Vec<i64> = hits
+        .iter()
+        .filter(|h| !h.session_id.trim().is_empty())
+        .map(|h| h.chunk_id)
+        .collect();
+    if chunk_ids.is_empty() {
         return Ok(());
     }
+    chunk_ids.sort_unstable();
+    chunk_ids.dedup();
     // Immediate: the lookups come first, so a deferred transaction could fail to upgrade to a writer.
     let tx = c.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+    let live_sources = live_fix_sources(&tx, &chunk_ids)?;
+    if live_sources.is_empty() {
+        return Ok(());
+    }
+    if !has_table(&tx, "memory_recurrences")? {
+        tx.execute_batch(RECURRENCES)?;
+    }
     let now = now_secs();
-    let mut ensured = false;
     let mut first_err = None;
     for h in hits {
         let session_id = h.session_id.trim();
         if session_id.is_empty() {
             continue;
         }
-        let step = (|| -> Result<()> {
-            let Some(source_id) = live_fix_source(&tx, h.chunk_id)? else {
-                return Ok(());
-            };
-            if !ensured {
-                tx.execute_batch(RECURRENCES)?;
-                ensured = true;
-            }
-            insert_recurrence(&tx, source_id, session_id, h.signal, now)
-        })();
-        if let Err(e) = step {
+        let Some(&source_id) = live_sources.get(&h.chunk_id) else {
+            continue;
+        };
+        if let Err(e) = insert_recurrence(&tx, source_id, session_id, h.signal, now) {
             first_err.get_or_insert(e);
         }
     }
@@ -139,26 +176,25 @@ pub(crate) fn sync_guarded_marker(
     source_id: i64,
     guarded_present: bool,
 ) -> Result<()> {
+    let tables = GuardTables::read(tx)?;
     if guarded_present {
-        tx.execute_batch(RECURRENCES)?;
-        let count: i64 = tx.query_row(
-            "SELECT count(*) FROM memory_recurrences WHERE source_id=?1",
-            [source_id],
-            |r| r.get(0),
-        )?;
-        tx.execute(
+        if !tables.recurrences || !tables.guarded_at {
+            tx.execute_batch(RECURRENCES)?;
+        }
+        let count: i64 = tx
+            .prepare_cached("SELECT count(*) FROM memory_recurrences WHERE source_id=?1")?
+            .query_row([source_id], |r| r.get(0))?;
+        tx.prepare_cached(
             "INSERT INTO memory_guarded_at(source_id, sessions_at_guard, guarded_at)
              VALUES(?1, ?2, ?3)
              ON CONFLICT(source_id) DO UPDATE SET
                sessions_at_guard=excluded.sessions_at_guard,
                guarded_at=excluded.guarded_at",
-            params![source_id, count, now_secs()],
-        )?;
-    } else if has_table(tx, "memory_guarded_at")? {
-        tx.execute(
-            "DELETE FROM memory_guarded_at WHERE source_id=?1",
-            [source_id],
-        )?;
+        )?
+        .execute(params![source_id, count, now_secs()])?;
+    } else if tables.guarded_at {
+        tx.prepare_cached("DELETE FROM memory_guarded_at WHERE source_id=?1")?
+            .execute([source_id])?;
     }
     Ok(())
 }
@@ -354,17 +390,16 @@ fn guardrail_state(
 
 /// Read-only JSON report listing live public `kind = 'fix'` memories with >= 1 recurrence.
 pub fn recurrences(c: &Connection, project: Option<&str>, limit: usize) -> Result<Value> {
-    if !has_table(c, "memory_recurrences")? {
+    let tables = GuardTables::read(c)?;
+    if !tables.recurrences {
         return Ok(json!({"recurrences": [], "total": 0}));
     }
-    let has_tags = has_table(c, "memory_tags")?;
-    let has_guarded_at = has_table(c, "memory_guarded_at")?;
-    let guarded_expr = if has_tags {
+    let guarded_expr = if tables.tags {
         "EXISTS(SELECT 1 FROM memory_tags t WHERE t.source_id=s.id AND t.tag='guarded')"
     } else {
         "0"
     };
-    let at_guard_expr = if has_guarded_at {
+    let at_guard_expr = if tables.guarded_at {
         "COALESCE((SELECT g.sessions_at_guard FROM memory_guarded_at g WHERE g.source_id=s.id), 0)"
     } else {
         "0"
@@ -394,7 +429,7 @@ pub fn recurrences(c: &Connection, project: Option<&str>, limit: usize) -> Resul
          ORDER BY sessions DESC, last_seen_at DESC, c.id DESC
          LIMIT {limit_param}"
     );
-    let mut stmt = c.prepare(&sql)?;
+    let mut stmt = c.prepare_cached(&sql)?;
     let map_row = |r: &rusqlite::Row<'_>| {
         let id: i64 = r.get(0)?;
         let scope: String = r.get(1)?;

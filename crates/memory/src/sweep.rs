@@ -821,6 +821,20 @@ struct AnchoredMemoryRow {
     anchors: Vec<String>,
 }
 
+fn load_anchored_memories_sql() -> String {
+    format!(
+        "SELECT ch.id, m.kind, {MEMORY_SCOPE}, m.observed_at, ch.text, a.anchor
+         FROM memories m
+         CROSS JOIN memory_anchors a ON a.source_id=m.source_id
+         CROSS JOIN sources s ON s.id=m.source_id
+         CROSS JOIN chunks ch ON ch.source_id=s.id
+         WHERE s.status='indexed'
+           AND {PUBLIC_MEMORY}
+           AND ({MEMORY_SCOPE}='global' OR {MEMORY_SCOPE} IN (SELECT value FROM json_each(?1)))
+         ORDER BY {MEMORY_SCOPE}, ch.id, a.anchor"
+    )
+}
+
 fn load_anchored_memories(c: &Connection, scopes: &[String]) -> Result<Vec<AnchoredMemoryRow>> {
     if !has_anchors(c)? || scopes.is_empty() {
         return Ok(vec![]);
@@ -833,17 +847,7 @@ fn load_anchored_memories(c: &Connection, scopes: &[String]) -> Result<Vec<Ancho
     if clean_scopes.is_empty() {
         return Ok(vec![]);
     }
-    let mut stmt = c.prepare(&format!(
-        "SELECT ch.id, m.kind, {MEMORY_SCOPE}, m.observed_at, ch.text, a.anchor
-         FROM memory_anchors a
-         JOIN sources s ON s.id=a.source_id
-         JOIN memories m ON m.source_id=s.id
-         JOIN chunks ch ON ch.source_id=s.id
-         WHERE s.status='indexed'
-           AND {PUBLIC_MEMORY}
-           AND ({MEMORY_SCOPE}='global' OR {MEMORY_SCOPE} IN (SELECT value FROM json_each(?1)))
-         ORDER BY {MEMORY_SCOPE}, ch.id, a.anchor"
-    ))?;
+    let mut stmt = c.prepare_cached(&load_anchored_memories_sql())?;
     let rows = stmt.query_map([serde_json::to_string(&clean_scopes)?], |r| {
         Ok((
             r.get::<_, i64>(0)?,
@@ -1290,3 +1294,41 @@ pub use mutate::{archive_memory, reanchor, supersede_memory, undo_reanchor};
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used)]
+mod plan_tests {
+    use super::*;
+
+    #[test]
+    fn load_anchored_memories_explain_pins_memories_outer() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut c = footnote_search::store::open(&dir.path().join("mem.db"), true).unwrap();
+        crate::write::remember(
+            &mut c,
+            &json!([{
+                "kind": "fix",
+                "scope": "alpha",
+                "text": "fix alpha",
+                "observed_at": "2026-12-01",
+                "code": ["src/main.rs"]
+            }]),
+            &[],
+            "cli",
+        )
+        .unwrap();
+        let sql = format!("EXPLAIN QUERY PLAN {}", load_anchored_memories_sql());
+        let mut stmt = c.prepare(&sql).unwrap();
+        let details: Vec<String> = stmt
+            .query_map(["[\"alpha\"]"], |r| r.get::<_, String>(3))
+            .unwrap()
+            .collect::<rusqlite::Result<_>>()
+            .unwrap();
+        assert!(
+            details
+                .first()
+                .is_some_and(|d| d.contains("memory_scope_norm")),
+            "load_anchored_memories should drive from memory_scope_norm, got: {details:?}"
+        );
+    }
+}

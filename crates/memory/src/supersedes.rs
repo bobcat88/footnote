@@ -38,6 +38,17 @@ fn round_similarity(cos: f64) -> f64 {
     (cos.clamp(-1.0, 1.0) * 1000.0).round() / 1000.0
 }
 
+fn same_scope_candidates_sql() -> String {
+    format!(
+        "SELECT c.id
+         FROM memories m
+         CROSS JOIN sources s ON s.id=m.source_id
+         CROSS JOIN chunks c ON c.source_id=s.id
+         WHERE {}",
+        live_where(ScopeFilter::ExactWithLegacyUser("?1"))
+    )
+}
+
 /// Active public memories in one exact scope (`global` matches only `global`/`user`;
 /// a project matches only that exact project; `personal` is always refused).
 fn same_scope_candidates(
@@ -49,15 +60,7 @@ fn same_scope_candidates(
     if scope.is_empty() || scope == "personal" {
         return Ok(HashSet::new());
     }
-    let sql = format!(
-        "SELECT c.id
-         FROM memories m
-         JOIN sources s ON s.id=m.source_id
-         JOIN chunks c ON c.source_id=s.id
-         WHERE {}",
-        live_where(ScopeFilter::ExactWithLegacyUser("?1"))
-    );
-    let mut stmt = c.prepare(&sql)?;
+    let mut stmt = c.prepare_cached(&same_scope_candidates_sql())?;
     let mut out = HashSet::new();
     let mut rows = stmt.query([scope.as_str()])?;
     while let Some(r) = rows.next()? {
@@ -70,6 +73,17 @@ fn same_scope_candidates(
     Ok(out)
 }
 
+fn candidate_details_sql(ph: &str) -> String {
+    format!(
+        "SELECT c.id,m.observed_at,c.text
+         FROM chunks c
+         CROSS JOIN sources s ON s.id=c.source_id
+         CROSS JOIN memories m ON m.source_id=s.id
+         WHERE c.id IN ({ph}) AND {}",
+        live_where(ScopeFilter::ExactWithLegacyUser("?1"))
+    )
+}
+
 fn candidate_details(
     c: &Connection,
     scope: &str,
@@ -77,24 +91,10 @@ fn candidate_details(
 ) -> Result<HashMap<i64, (String, String)>> {
     let mut out = HashMap::new();
     let ids: Vec<i64> = ids.iter().copied().collect();
-    hydrate_chunked(
-        c,
-        &[&scope],
-        &ids,
-        |ph| {
-            format!(
-                "SELECT c.id,m.observed_at,c.text FROM memories m
-             JOIN sources s ON s.id=m.source_id JOIN chunks c ON c.source_id=s.id
-             WHERE {}
-               AND c.id IN ({ph})",
-                live_where(ScopeFilter::ExactWithLegacyUser("?1"))
-            )
-        },
-        |r| {
-            out.insert(r.get::<_, i64>(0)?, (r.get(1)?, r.get(2)?));
-            Ok(())
-        },
-    )?;
+    hydrate_chunked(c, &[&scope], &ids, candidate_details_sql, |r| {
+        out.insert(r.get::<_, i64>(0)?, (r.get(1)?, r.get(2)?));
+        Ok(())
+    })?;
     Ok(out)
 }
 
@@ -218,4 +218,38 @@ pub(crate) fn has_ascii_word(text: &str, word: &str) -> bool {
         from = start + word.chars().next().map_or(1, char::len_utf8);
     }
     false
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used)]
+mod tests {
+    use super::*;
+
+    fn explain(c: &Connection, sql: &str, params: &[&dyn rusqlite::ToSql]) -> Vec<String> {
+        let mut stmt = c.prepare(&format!("EXPLAIN QUERY PLAN {sql}")).unwrap();
+        stmt.query_map(params, |r| r.get::<_, String>(3))
+            .unwrap()
+            .collect::<rusqlite::Result<_>>()
+            .unwrap()
+    }
+
+    #[test]
+    fn supersedes_queries_pin_outer_tables() {
+        let dir = tempfile::tempdir().unwrap();
+        let c = footnote_search::store::open(&dir.path().join("mem.db"), true).unwrap();
+        let d1 = explain(&c, &same_scope_candidates_sql(), &[&"proj"]);
+        assert!(
+            d1.iter().any(|d| d.contains("memory_scope_norm"))
+                && !d1.iter().any(|d| d.contains("source_status")),
+            "same_scope_candidates should drive from memory_scope_norm, got: {d1:?}"
+        );
+
+        let cand_sql = candidate_details_sql("SELECT value FROM json_each(?2)");
+        let d2 = explain(&c, &cand_sql, &[&"proj", &"[1,2]"]);
+        assert!(
+            d2.first()
+                .is_some_and(|d| d.contains("SEARCH c USING INTEGER PRIMARY KEY")),
+            "candidate_details should drive from chunks c PK, got: {d2:?}"
+        );
+    }
 }

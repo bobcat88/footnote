@@ -57,7 +57,7 @@ pub fn rescope(c: &mut Connection, from: &str, to: &str) -> Result<Value> {
     );
     let tx = c.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
     let rows: Vec<RescopeRow> = {
-        let mut s = tx.prepare(&format!(
+        let mut s = tx.prepare_cached(&format!(
             "SELECT s.id, c.id, m.kind, m.scope, m.observed_at, c.text
              FROM memories m JOIN sources s ON s.id=m.source_id JOIN chunks c ON c.source_id=s.id
              WHERE {}",
@@ -187,11 +187,12 @@ pub fn list(
         clauses.push_str(&format!(" AND m.kind=?{}", count_params.len()));
     }
     let filter = rows_where(&clauses);
-    let total: i64 = c.query_row(
-        &format!("SELECT count(*) FROM ({filter})"),
-        rusqlite::params_from_iter(count_params.iter().copied()),
-        |r| r.get(0),
-    )?;
+    let total: i64 = c
+        .prepare_cached(&format!("SELECT count(*) FROM ({filter})"))?
+        .query_row(
+            rusqlite::params_from_iter(count_params.iter().copied()),
+            |r| r.get(0),
+        )?;
     let limit_i64 = limit as i64;
     let offset_i64 = offset as i64;
     let limit_idx = count_params.len() + 1;
@@ -199,7 +200,7 @@ pub fn list(
     let mut list_params = count_params;
     list_params.push(&limit_i64);
     list_params.push(&offset_i64);
-    let mut s = c.prepare(&format!(
+    let mut s = c.prepare_cached(&format!(
         "{filter} ORDER BY m.observed_at DESC, c.id DESC LIMIT ?{limit_idx} OFFSET ?{offset_idx}"
     ))?;
     let mut memories: Vec<Value> = s
@@ -211,7 +212,7 @@ pub fn list(
         hydrated.attach(m);
     }
     let scopes: Vec<Value> = c
-        .prepare(&format!(
+        .prepare_cached(&format!(
             "SELECT {MEMORY_SCOPE}, count(*) FROM memories m JOIN sources s ON s.id=m.source_id
              WHERE s.status='indexed' AND {visible} GROUP BY {MEMORY_SCOPE} ORDER BY 2 DESC"
         ))?

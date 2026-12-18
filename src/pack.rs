@@ -1002,44 +1002,33 @@ fn collect_memories(
     }
 
     // 2. Project-scoped locked decisions, gotchas, binding rules, and task-relevant fixes.
-    let mut scopes_to_scan = vec!["global".to_string()];
-    if effective_scope != "global" {
-        scopes_to_scan.push(effective_scope.clone());
-    }
-    for sc in &scopes_to_scan {
-        // Guardrail: never pass "personal" to `footnote_memory::list`.
-        if sc == "personal" {
+    // Query scoped memories directly (no discarded `count(*)` / `GROUP BY` from `list`, and no
+    // 60/120 cap on `locked`/`binding` rules).
+    for row in fetch_scoped_pack_memories(&conn, &effective_scope) {
+        let Some(mut item) = build_item(&row, 4, "decision") else {
             continue;
-        }
-        let limit = if sc == "global" { 60 } else { 120 };
-        if let Ok(listed) = footnote_memory::list(&conn, Some(sc), None, limit, 0) {
-            for v in listed["memories"].as_array().into_iter().flatten() {
-                let Some(mut item) = build_item(v, 4, "decision") else {
-                    continue;
-                };
-                let is_locked = item.tags.iter().any(|t| t == "locked");
-                let is_binding = item.tags.iter().any(|t| t == "binding");
-                let is_explicit_decision = item
-                    .tags
-                    .iter()
-                    .any(|t| matches!(t.as_str(), "decision" | "gotcha"));
-                let is_fix = item.kind == "fix";
-                if is_locked || (item.is_project_scope && is_explicit_decision) {
-                    item.tier = 1;
-                    item.reason = if is_locked { "locked" } else { "decision" };
-                    insert_candidate(&mut by_id, item);
-                } else if is_binding {
-                    item.tier = 1;
-                    item.reason = "binding";
-                    insert_candidate(&mut by_id, item);
-                } else if (is_fix || is_explicit_decision)
-                    && (item.keyword_overlap > 0 || item.is_project_scope)
-                {
-                    item.tier = if item.keyword_overlap > 0 { 2 } else { 4 };
-                    item.reason = if is_fix { "fix" } else { "gotcha" };
-                    insert_candidate(&mut by_id, item);
-                }
-            }
+        };
+        let is_locked = item.tags.iter().any(|t| t == "locked");
+        let is_binding = item.tags.iter().any(|t| t == "binding");
+        let is_explicit_decision = item
+            .tags
+            .iter()
+            .any(|t| matches!(t.as_str(), "decision" | "gotcha"));
+        let is_fix = item.kind == "fix";
+        if is_locked || (item.is_project_scope && is_explicit_decision) {
+            item.tier = 1;
+            item.reason = if is_locked { "locked" } else { "decision" };
+            insert_candidate(&mut by_id, item);
+        } else if is_binding {
+            item.tier = 1;
+            item.reason = "binding";
+            insert_candidate(&mut by_id, item);
+        } else if (is_fix || is_explicit_decision)
+            && (item.keyword_overlap > 0 || item.is_project_scope)
+        {
+            item.tier = if item.keyword_overlap > 0 { 2 } else { 4 };
+            item.reason = if is_fix { "fix" } else { "gotcha" };
+            insert_candidate(&mut by_id, item);
         }
     }
 
@@ -1095,6 +1084,154 @@ fn collect_memories(
 }
 
 #[cfg(feature = "memory")]
+fn has_memory_tags_table(conn: &rusqlite::Connection) -> bool {
+    conn.prepare_cached(
+        "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='memory_tags')",
+    )
+    .and_then(|mut s| s.query_row([], |r| r.get::<_, bool>(0)))
+    .unwrap_or(false)
+}
+
+#[cfg(feature = "memory")]
+fn tags_for_source_ids(
+    conn: &rusqlite::Connection,
+    source_ids: &[i64],
+) -> BTreeMap<i64, Vec<String>> {
+    let mut by_source: BTreeMap<i64, Vec<String>> = BTreeMap::new();
+    if source_ids.is_empty() || !has_memory_tags_table(conn) {
+        return by_source;
+    }
+    let Ok(ids_json) = serde_json::to_string(source_ids) else {
+        return by_source;
+    };
+    let Ok(mut stmt) = conn.prepare_cached(
+        "SELECT t.source_id, t.tag
+         FROM memory_tags t
+         WHERE t.source_id IN (SELECT value FROM json_each(?1))
+         ORDER BY t.source_id, t.tag",
+    ) else {
+        return by_source;
+    };
+    let Ok(rows) = stmt.query_map([&ids_json], |r| {
+        Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?))
+    }) else {
+        return by_source;
+    };
+    for (source_id, tag) in rows.flatten() {
+        by_source.entry(source_id).or_default().push(tag);
+    }
+    by_source
+}
+
+#[cfg(feature = "memory")]
+fn hydrate_pack_rows(
+    conn: &rusqlite::Connection,
+    raw_rows: Vec<(i64, String, String, String, String, i64)>,
+) -> Vec<Value> {
+    if raw_rows.is_empty() {
+        return Vec::new();
+    }
+    let mut source_ids: Vec<i64> = raw_rows.iter().map(|r| r.5).collect();
+    source_ids.sort_unstable();
+    source_ids.dedup();
+    let tags_map = tags_for_source_ids(conn, &source_ids);
+    raw_rows
+        .into_iter()
+        .map(|(id, kind, scope, observed_at, text, source_id)| {
+            let tags = tags_map.get(&source_id).cloned().unwrap_or_default();
+            json!({
+                "id": id,
+                "kind": kind,
+                "scope": scope,
+                "observed_at": observed_at,
+                "text": text,
+                "tags": tags,
+            })
+        })
+        .collect()
+}
+
+#[cfg(feature = "memory")]
+fn fetch_scoped_pack_memories(conn: &rusqlite::Connection, effective_scope: &str) -> Vec<Value> {
+    let mut scopes = vec![("global", 60i64)];
+    if effective_scope != "global" && effective_scope != "personal" {
+        scopes.push((effective_scope, 120i64));
+    }
+    let has_tags = has_memory_tags_table(conn);
+    let mut seen_ids = BTreeSet::new();
+    let mut raw_rows: Vec<(i64, String, String, String, String, i64)> = Vec::new();
+
+    let scope_expr = footnote_search::store::MEMORY_SCOPE;
+    let public_mem = footnote_search::store::PUBLIC_MEMORY;
+
+    let recent_sql = format!(
+        "SELECT c.id, m.kind, {scope_expr}, m.observed_at, c.text, s.id
+         FROM memories m
+         CROSS JOIN sources s ON s.id = m.source_id
+         CROSS JOIN chunks c ON c.source_id = s.id
+         WHERE s.status = 'indexed'
+           AND {public_mem}
+           AND {scope_expr} = ?1
+         ORDER BY m.observed_at DESC, c.id DESC
+         LIMIT ?2"
+    );
+    if let Ok(mut stmt) = conn.prepare_cached(&recent_sql) {
+        for &(sc, lim) in &scopes {
+            if let Ok(rows) = stmt.query_map(rusqlite::params![sc, lim], |r| {
+                Ok((
+                    r.get::<_, i64>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, String>(2)?,
+                    r.get::<_, String>(3)?,
+                    r.get::<_, String>(4)?,
+                    r.get::<_, i64>(5)?,
+                ))
+            }) {
+                for row in rows.flatten() {
+                    if seen_ids.insert(row.0) {
+                        raw_rows.push(row);
+                    }
+                }
+            }
+        }
+    }
+
+    if has_tags {
+        let pinned_sql = format!(
+            "SELECT DISTINCT c.id, m.kind, {scope_expr}, m.observed_at, c.text, s.id
+             FROM memory_tags t
+             CROSS JOIN memories m ON m.source_id = t.source_id
+             CROSS JOIN sources s ON s.id = m.source_id
+             CROSS JOIN chunks c ON c.source_id = s.id
+             WHERE t.tag IN ('locked', 'binding')
+               AND s.status = 'indexed'
+               AND {public_mem}
+               AND ({scope_expr} = 'global' OR {scope_expr} = ?1)"
+        );
+        if let Ok(mut stmt) = conn.prepare_cached(&pinned_sql)
+            && let Ok(rows) = stmt.query_map([effective_scope], |r| {
+                Ok((
+                    r.get::<_, i64>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, String>(2)?,
+                    r.get::<_, String>(3)?,
+                    r.get::<_, String>(4)?,
+                    r.get::<_, i64>(5)?,
+                ))
+            })
+        {
+            for row in rows.flatten() {
+                if seen_ids.insert(row.0) {
+                    raw_rows.push(row);
+                }
+            }
+        }
+    }
+
+    hydrate_pack_rows(conn, raw_rows)
+}
+
+#[cfg(feature = "memory")]
 fn fetch_active_public_memories(conn: &rusqlite::Connection, ids: &[i64]) -> Vec<Value> {
     if ids.is_empty() {
         return Vec::new();
@@ -1102,25 +1239,18 @@ fn fetch_active_public_memories(conn: &rusqlite::Connection, ids: &[i64]) -> Vec
     let Ok(ids_json) = serde_json::to_string(ids) else {
         return Vec::new();
     };
-    let has_tags: bool = conn
-        .query_row(
-            "SELECT count(*) > 0 FROM sqlite_master WHERE name='memory_tags'",
-            [],
-            |r| r.get(0),
-        )
-        .unwrap_or(false);
     let sql = format!(
         "SELECT c.id, m.kind, m.scope, m.observed_at, c.text, s.id
          FROM chunks c
-         JOIN sources s ON s.id = c.source_id
-         JOIN memories m ON m.source_id = s.id
+         CROSS JOIN sources s ON s.id = c.source_id
+         CROSS JOIN memories m ON m.source_id = s.id
          WHERE c.id IN (SELECT value FROM json_each(?1))
            AND s.status = 'indexed'
            AND {}
          ORDER BY m.observed_at DESC, c.id DESC",
         footnote_search::store::PUBLIC_MEMORY
     );
-    let Ok(mut stmt) = conn.prepare(&sql) else {
+    let Ok(mut stmt) = conn.prepare_cached(&sql) else {
         return Vec::new();
     };
     let Ok(rows) = stmt.query_map([&ids_json], |r| {
@@ -1135,33 +1265,8 @@ fn fetch_active_public_memories(conn: &rusqlite::Connection, ids: &[i64]) -> Vec
     }) else {
         return Vec::new();
     };
-    let mut tag_stmt = if has_tags {
-        conn.prepare("SELECT tag FROM memory_tags WHERE source_id = ?1 ORDER BY tag")
-            .ok()
-    } else {
-        None
-    };
-    let mut out = Vec::new();
-    for row in rows.flatten() {
-        let (id, kind, scope, observed_at, text, source_id) = row;
-        let tags: Vec<String> = tag_stmt
-            .as_mut()
-            .and_then(|st| {
-                st.query_map([source_id], |r| r.get::<_, String>(0))
-                    .ok()
-                    .map(|iter| iter.flatten().collect())
-            })
-            .unwrap_or_default();
-        out.push(json!({
-            "id": id,
-            "kind": kind,
-            "scope": scope,
-            "observed_at": observed_at,
-            "text": text,
-            "tags": tags,
-        }));
-    }
-    out
+    let raw_rows: Vec<(i64, String, String, String, String, i64)> = rows.flatten().collect();
+    hydrate_pack_rows(conn, raw_rows)
 }
 
 #[cfg(not(feature = "memory"))]
@@ -2042,5 +2147,71 @@ mod tests {
         assert!(ok.exists);
         assert!(ok.bytes.is_some());
         assert_eq!(ok.lines, Some(1));
+    }
+
+    #[cfg(feature = "memory")]
+    #[test]
+    fn collect_memories_preserves_older_locked_and_binding_past_cap() {
+        let t = tempfile::tempdir().unwrap();
+        let db = t.path().join("mem.db");
+        let mut conn = crate::app::open(&db, true).unwrap();
+        let items = vec![
+            json!({
+                "kind": "preference",
+                "scope": "global",
+                "text": "oldest global locked rule",
+                "observed_at": "2025-01-01",
+            }),
+            json!({
+                "kind": "preference",
+                "scope": "myproj",
+                "text": "oldest project binding rule",
+                "observed_at": "2025-01-02",
+                "tags": ["binding"]
+            }),
+        ];
+        let stored =
+            footnote_memory::remember(&mut conn, &Value::Array(items), &[], "cli").unwrap();
+        let locked_id = stored["stored"][0]["id"].as_i64().unwrap();
+        footnote_memory::retag(&mut conn, locked_id, &["locked".to_string()], &[], false).unwrap();
+        let mut bulk = Vec::new();
+        for i in 0..70 {
+            bulk.push(json!({
+                "kind": "fact",
+                "scope": "global",
+                "text": format!("newer global fact #{i}"),
+                "observed_at": "2026-12-01",
+            }));
+        }
+        for i in 0..130 {
+            bulk.push(json!({
+                "kind": "fact",
+                "scope": "myproj",
+                "text": format!("newer project fact #{i}"),
+                "observed_at": "2026-12-01",
+            }));
+        }
+        for chunk in bulk.chunks(50) {
+            footnote_memory::remember(&mut conn, &Value::Array(chunk.to_vec()), &[], "cli")
+                .unwrap();
+        }
+        drop(conn);
+
+        let tokens = tokenize_words("unrelated task");
+        let (state, decisions, _memories) =
+            collect_memories(None, Some(&db), "myproj", "unrelated task", &[], &tokens);
+        assert_eq!(state, "ok");
+        assert!(
+            decisions
+                .iter()
+                .any(|d| d.text.contains("oldest global locked rule")),
+            "older global locked rule past 60 rows must be preserved"
+        );
+        assert!(
+            decisions
+                .iter()
+                .any(|d| d.text.contains("oldest project binding rule")),
+            "older project binding rule past 120 rows must be preserved"
+        );
     }
 }
