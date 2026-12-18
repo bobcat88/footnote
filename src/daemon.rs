@@ -20,7 +20,7 @@ use std::{
     path::Path,
     sync::{
         Arc,
-        atomic::{AtomicU64, AtomicUsize, Ordering},
+        atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
         mpsc::{Receiver, RecvTimeoutError, SyncSender, sync_channel},
     },
     time::{Duration, Instant},
@@ -29,12 +29,34 @@ use std::{
 struct SessionGuard;
 impl SessionGuard {
     fn acquire() -> Option<Self> {
-        if ACTIVE.fetch_add(1, Ordering::SeqCst) >= MAX_SESSIONS {
-            ACTIVE.fetch_sub(1, Ordering::SeqCst);
-            return None;
+        // Not `then_some`: it would build a `Self` eagerly and its `Drop` would release a slot never taken.
+        if acquire_slot(&ACTIVE, &STOPPING) {
+            Some(Self)
+        } else {
+            None
         }
-        Some(Self)
     }
+}
+
+/// Take a session slot unless the daemon is full or committed to exiting.
+fn acquire_slot(active: &AtomicUsize, stopping: &AtomicBool) -> bool {
+    // Count first, then look at `stopping`: paired (SeqCst) with `begin_exit`, either it sees this slot or this sees it.
+    if active.fetch_add(1, Ordering::SeqCst) >= MAX_SESSIONS || stopping.load(Ordering::SeqCst) {
+        active.fetch_sub(1, Ordering::SeqCst);
+        return false;
+    }
+    true
+}
+
+/// Commit to exiting: stop admitting sessions, then confirm nothing is open or running. If something is, resume
+/// admitting and report `false` (#719).
+fn begin_exit(stopping: &AtomicBool, active: &AtomicUsize, in_flight: &AtomicUsize) -> bool {
+    stopping.store(true, Ordering::SeqCst);
+    if active.load(Ordering::SeqCst) == 0 && in_flight.load(Ordering::SeqCst) == 0 {
+        return true;
+    }
+    stopping.store(false, Ordering::SeqCst);
+    false
 }
 
 impl Drop for SessionGuard {
@@ -147,8 +169,11 @@ fn records_lock(state: &Path) -> Result<std::fs::File> {
 
 fn remove_startup_record(state: &Path) -> Result<()> {
     let _lock = records_lock(state)?;
-    if std::fs::read_to_string(state.join("daemon.pid"))? != std::process::id().to_string() {
-        return Ok(());
+    match std::fs::read_to_string(state.join("daemon.pid")) {
+        Ok(pid) if pid == std::process::id().to_string() => {}
+        Ok(_) => return Ok(()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(e) => return Err(e.into()),
     }
     for name in [ENDPOINT_FILE, "daemon.identity", "daemon.pid"] {
         if let Err(e) = std::fs::remove_file(state.join(name))
@@ -160,8 +185,32 @@ fn remove_startup_record(state: &Path) -> Result<()> {
     Ok(())
 }
 
+/// Another live daemon (a different corpus) already published the shared discovery files (#719).
+fn other_daemon_is_published(state: &Path) -> bool {
+    let Some(pid) = std::fs::read_to_string(state.join("daemon.pid"))
+        .ok()
+        .and_then(|s| s.trim().parse::<u32>().ok())
+        .filter(|&pid| pid != std::process::id())
+    else {
+        return false;
+    };
+    let start = std::fs::read(state.join("daemon.identity"))
+        .ok()
+        .and_then(|b| serde_json::from_slice::<serde_json::Value>(&b).ok())
+        .filter(|v| v["pid"].as_u64() == Some(u64::from(pid)))
+        .and_then(|v| v["process_start"].as_u64());
+    match start {
+        Some(start) => footnote_core::jobs::process_identity_matches(pid, start),
+        None => footnote_core::jobs::process_is_alive(pid),
+    }
+}
+
 fn write_startup_record(state: &Path, endpoint: &str) -> Result<()> {
     let _lock = records_lock(state)?;
+    // The files name one daemon for the whole state folder: a later daemon for another corpus leaves a live one's alone.
+    if other_daemon_is_published(state) {
+        return Ok(());
+    }
     let pid = std::process::id();
     let identity = serde_json::json!({
         "pid": pid,
@@ -188,6 +237,8 @@ const START_POLL: Duration = Duration::from_millis(100);
 #[cfg(windows)]
 const CONNECT_BUSY_WAIT: Duration = Duration::from_millis(250);
 static ACTIVE: AtomicUsize = AtomicUsize::new(0);
+/// Set once the watcher has decided to exit: no new session is admitted.
+static STOPPING: AtomicBool = AtomicBool::new(false);
 /// When the last session ended, in seconds since `STARTED` (idle exit).
 static LAST_END: AtomicU64 = AtomicU64::new(0);
 static STARTED: std::sync::OnceLock<Instant> = std::sync::OnceLock::new();
@@ -409,7 +460,7 @@ pub fn run(shared: Shared, idle: Option<Duration>) -> Result<()> {
             );
             if let (Some(exe), Some(built)) = (&exe, built)
                 && replaced(exe, built)
-                && crate::mcp::IN_FLIGHT.load(Ordering::SeqCst) == 0
+                && begin_exit(&STOPPING, &ACTIVE, &crate::mcp::IN_FLIGHT)
             {
                 eprintln!(
                     "footnote daemon: the binary was replaced; exiting so the new build serves"
@@ -423,7 +474,7 @@ pub fn run(shared: Shared, idle: Option<Duration>) -> Result<()> {
                     LAST_END.load(Ordering::SeqCst),
                     limit,
                 )
-                && ACTIVE.load(Ordering::SeqCst) == 0
+                && begin_exit(&STOPPING, &ACTIVE, &crate::mcp::IN_FLIGHT)
             {
                 break;
             }
@@ -820,8 +871,8 @@ fn proxy_over_stream(stream: Stream, shared: &Shared) -> Result<()> {
     std::thread::spawn(move || {
         let mut reader = std::io::stdin().lock();
         loop {
-            let line = next_line(&mut reader);
-            let stop = !matches!(line, Ok(Some(_)));
+            let line = next_input(&mut reader);
+            let stop = !matches!(&line, Ok(Some(_))) && !is_oversize(&line);
             if agent.send(Event::Input(line)).is_err() || stop {
                 return;
             }
@@ -873,6 +924,10 @@ fn proxy_over_stream(stream: Stream, shared: &Shared) -> Result<()> {
     }
 }
 
+fn is_oversize(line: &std::io::Result<Option<Vec<u8>>>) -> bool {
+    matches!(line, Err(e) if e.kind() == std::io::ErrorKind::InvalidData)
+}
+
 enum Relay {
     /// The agent closed its input or output.
     Done,
@@ -900,7 +955,48 @@ fn next_line(reader: &mut impl BufRead) -> std::io::Result<Option<Vec<u8>>> {
             format!("relay line exceeds {} bytes", crate::mcp::MAX_LINE),
         ));
     }
+    // EOF ended the frame: terminate it, or the peer waits in `read_until` for a newline that never comes (#719).
+    if !line.ends_with(b"\n") {
+        line.push(b'\n');
+    }
     Ok(Some(line))
+}
+
+/// `next_line` for the agent's stdin: an oversize frame is skipped up to its newline, so the next frame is intact and
+/// the caller can answer with a parse error instead of ending the session (#719).
+fn next_input(reader: &mut impl BufRead) -> std::io::Result<Option<Vec<u8>>> {
+    let mut line = Vec::new();
+    let n = (&mut *reader)
+        .take((crate::mcp::MAX_LINE + 1) as u64)
+        .read_until(b'\n', &mut line)?;
+    if n == 0 {
+        return Ok(None);
+    }
+    if line.len() > crate::mcp::MAX_LINE {
+        if !line.ends_with(b"\n") {
+            footnote_core::state::discard_until_newline_bounded(reader, 64 * 1024 * 1024)?;
+        }
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            format!("stdin line exceeds {} bytes", crate::mcp::MAX_LINE),
+        ));
+    }
+    if !line.ends_with(b"\n") {
+        line.push(b'\n');
+    }
+    Ok(Some(line))
+}
+
+/// The JSON-RPC reply to a stdin frame over the size cap.
+fn oversize_reply() -> Vec<u8> {
+    let mut line = serde_json::to_vec(&serde_json::json!({
+        "jsonrpc": "2.0",
+        "id": null,
+        "error": {"code": -32700, "message": "parse error: request line exceeds 1 MB"},
+    }))
+    .unwrap_or_default();
+    line.push(b'\n');
+    line
 }
 
 /// Adapt the same stdin queue to session_loop when reconnects run out.
@@ -917,6 +1013,10 @@ impl Read for AgentInput {
                 return Ok(n);
             }
             match self.events.recv() {
+                // An oversize frame was skipped: a malformed line makes the session answer `-32700` for it.
+                Ok(Event::Input(line)) if is_oversize(&line) => {
+                    self.pending = Some(std::io::Cursor::new(b"{\n".to_vec()));
+                }
                 Ok(Event::Input(line)) => self.pending = line?.map(std::io::Cursor::new),
                 Ok(Event::Output(..)) => continue,
                 Err(_) => self.pending = None,
@@ -926,8 +1026,11 @@ impl Read for AgentInput {
     }
 }
 
+/// Whether this line is, or will be answered by, a JSON-RPC reply. The daemon answers a batch, a non-object or
+/// malformed JSON with one `-32600`/`-32700` error, so those count; only a notification (an object without `id`) does not.
 fn has_rpc_id(line: &[u8]) -> bool {
-    serde_json::from_slice::<serde_json::Value>(line).is_ok_and(|v| v.get("id").is_some())
+    serde_json::from_slice::<serde_json::Value>(line)
+        .map_or(true, |v| !v.is_object() || v.get("id").is_some())
 }
 
 fn relay(
@@ -988,6 +1091,16 @@ fn relay(
         };
         match event {
             Event::Input(line) => {
+                if is_oversize(&line) {
+                    let reply = oversize_reply();
+                    if let Err(e) = out.write_all(&reply).and_then(|()| out.flush()) {
+                        if e.kind() == std::io::ErrorKind::BrokenPipe {
+                            return Ok(Relay::Done);
+                        }
+                        return Err(e.into());
+                    }
+                    continue;
+                }
                 let Some(line) = line? else {
                     drain = Some(Instant::now() + Duration::from_secs(3));
                     continue;
@@ -1707,5 +1820,117 @@ mod tests {
         let mut reader = BufReader::new(std::io::Cursor::new(unterminated));
         let err = next_line(&mut reader).unwrap_err();
         assert_eq!(err.kind(), std::io::ErrorKind::InvalidData);
+    }
+
+    #[test]
+    fn next_line_terminates_an_unterminated_final_line() {
+        let mut reader = BufReader::new(std::io::Cursor::new(br#"{"id":1}"#.to_vec()));
+        assert_eq!(next_line(&mut reader).unwrap().unwrap(), b"{\"id\":1}\n");
+        assert!(next_line(&mut reader).unwrap().is_none());
+    }
+
+    #[test]
+    fn has_rpc_id_expects_replies_for_batches_and_malformed_json() {
+        assert!(has_rpc_id(br#"{"id":1,"method":"ping"}"#));
+        assert!(has_rpc_id(br#"{"id":null}"#));
+        assert!(has_rpc_id(br#"[{"id":1,"method":"ping"}]"#));
+        assert!(has_rpc_id(b"[]"));
+        assert!(has_rpc_id(b"{not json\n"));
+        assert!(has_rpc_id(b"5"));
+        assert!(!has_rpc_id(br#"{"method":"notifications/initialized"}"#));
+        assert!(!has_rpc_id(br#"{"method":"x","params":{"id":2}}"#));
+    }
+
+    #[test]
+    fn oversize_stdin_line_is_skipped_to_the_next_frame() {
+        let mut input = vec![b'a'; crate::mcp::MAX_LINE + 10];
+        input.extend_from_slice(b"\n{\"id\":2}\n");
+        let mut reader = BufReader::new(std::io::Cursor::new(input));
+        let err = next_input(&mut reader).unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::InvalidData);
+        assert_eq!(next_input(&mut reader).unwrap().unwrap(), b"{\"id\":2}\n");
+        let reply: serde_json::Value = serde_json::from_slice(&oversize_reply()).unwrap();
+        assert_eq!(reply["error"]["code"], -32700);
+        assert!(reply["id"].is_null());
+    }
+
+    fn spawn_sleeper() -> std::process::Child {
+        #[cfg(windows)]
+        let mut c = std::process::Command::new("ping");
+        #[cfg(windows)]
+        c.args(["-n", "60", "127.0.0.1"]);
+        #[cfg(not(windows))]
+        let mut c = std::process::Command::new("sleep");
+        #[cfg(not(windows))]
+        c.arg("60");
+        c.stdout(std::process::Stdio::null())
+            .spawn()
+            .expect("spawn sleeper")
+    }
+
+    #[test]
+    fn a_second_daemon_keeps_a_live_daemons_discovery_files() {
+        let t = tempfile::tempdir().unwrap();
+        let mut primary = spawn_sleeper();
+        let pid = primary.id();
+        let start = footnote_core::jobs::process_start_identity(pid);
+        std::fs::write(t.path().join("daemon.pid"), pid.to_string()).unwrap();
+        std::fs::write(
+            t.path().join("daemon.identity"),
+            serde_json::json!({"pid": pid, "process_start": start}).to_string(),
+        )
+        .unwrap();
+        std::fs::write(t.path().join(ENDPOINT_FILE), "footnote-primary").unwrap();
+        write_startup_record(t.path(), "footnote-secondary").unwrap();
+        let kept = |name: &str| std::fs::read_to_string(t.path().join(name)).unwrap();
+        assert_eq!(kept("daemon.pid"), pid.to_string());
+        assert_eq!(kept(ENDPOINT_FILE), "footnote-primary");
+        // Its own cleanup never touches the primary's files either.
+        remove_startup_record(t.path()).unwrap();
+        assert_eq!(kept("daemon.pid"), pid.to_string());
+        let _ = primary.kill();
+        let _ = primary.wait();
+        // Once the primary is gone, the next daemon publishes its own.
+        write_startup_record(t.path(), "footnote-secondary").unwrap();
+        assert_eq!(kept("daemon.pid"), std::process::id().to_string());
+        assert_eq!(kept(ENDPOINT_FILE), "footnote-secondary");
+    }
+
+    #[test]
+    fn removing_missing_startup_records_is_not_an_error() {
+        let t = tempfile::tempdir().unwrap();
+        remove_startup_record(t.path()).unwrap();
+    }
+
+    #[test]
+    fn exit_waits_for_sessions_and_closes_the_door_behind_it() {
+        use std::sync::atomic::AtomicBool;
+        let (stopping, active, in_flight) = (
+            AtomicBool::new(false),
+            AtomicUsize::new(0),
+            AtomicUsize::new(0),
+        );
+        assert!(acquire_slot(&active, &stopping));
+        assert!(
+            !begin_exit(&stopping, &active, &in_flight),
+            "a session is open"
+        );
+        assert!(
+            acquire_slot(&active, &stopping),
+            "still accepting after a refused exit"
+        );
+        active.store(0, Ordering::SeqCst);
+        in_flight.store(1, Ordering::SeqCst);
+        assert!(
+            !begin_exit(&stopping, &active, &in_flight),
+            "a request is running"
+        );
+        in_flight.store(0, Ordering::SeqCst);
+        assert!(begin_exit(&stopping, &active, &in_flight));
+        assert!(
+            !acquire_slot(&active, &stopping),
+            "no new session once exiting"
+        );
+        assert_eq!(active.load(Ordering::SeqCst), 0);
     }
 }

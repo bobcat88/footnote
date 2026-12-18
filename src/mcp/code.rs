@@ -45,6 +45,15 @@ fn resolve_code_root(args: &Value, session_root: Option<&Path>) -> Result<PathBu
 
 /// `footnote_code`: validates the arguments, then runs one graph op or a batch on a known project.
 #[cfg(feature = "code")]
+/// The code graph to read for `root`: its own, or the main repo's when `root` is a linked worktree (#719).
+fn read_db(root: &Path) -> Option<PathBuf> {
+    read_db_in(&crate::state::state_dir().ok()?, root)
+}
+
+fn read_db_in(state: &Path, root: &Path) -> Option<PathBuf> {
+    app::resolve_code_db_in(state, root).ok()
+}
+
 pub(super) fn code_tool(args: &Value, session_meta: &super::SessionMeta) -> Result<Value> {
     let root = resolve_code_root(args, session_meta.root.as_deref())?;
     // Only projects Footnote knows (hook-recorded or code-indexed), never any folder on the machine (#211, #345).
@@ -143,7 +152,7 @@ pub(super) fn code_tool(args: &Value, session_meta: &super::SessionMeta) -> Resu
         }
         // On-demand inputs and outputs map (files, config, env vars, tables, routes) (#16).
         "io" => {
-            let db = app::code_db(&root).ok();
+            let db = read_db(&root);
             footnote_code::io_map(
                 db.as_deref(),
                 &root,
@@ -221,7 +230,7 @@ pub(super) fn code_tool(args: &Value, session_meta: &super::SessionMeta) -> Resu
                 .context("op=refactor needs `to` (new symbol name or destination path)")?;
             let (refactor_kind, clean_target) =
                 parse_mcp_refactor_kind(kind_arg.as_deref(), raw_target)?;
-            let db = app::code_db(&root).ok().filter(|p| p.is_file());
+            let db = read_db(&root).filter(|p| p.is_file());
             let plan = footnote_code::plan_refactor(
                 db.as_deref(),
                 &root,
@@ -2901,6 +2910,33 @@ other
             app::code_db_in(t.path(), &resolved).unwrap(),
             app::code_db_in(t.path(), &expected).unwrap()
         );
+    }
+
+    #[cfg(feature = "code")]
+    #[test]
+    fn io_and_refactor_read_the_main_repos_db_from_a_linked_worktree() {
+        let t = tempfile::tempdir().unwrap();
+        let state = t.path().join("state");
+        let main_repo = t.path().join("main-repo");
+        let wt_git = main_repo.join(".git").join("worktrees").join("wt1");
+        let wt_root = t.path().join("wt1");
+        std::fs::create_dir_all(&wt_git).unwrap();
+        std::fs::create_dir_all(&wt_root).unwrap();
+        std::fs::write(
+            wt_root.join(".git"),
+            format!("gitdir: {}\n", wt_git.display()),
+        )
+        .unwrap();
+        std::fs::write(wt_git.join("commondir"), "../..\n").unwrap();
+        std::fs::write(
+            wt_git.join("gitdir"),
+            format!("{}\n", wt_root.join(".git").display()),
+        )
+        .unwrap();
+        let main_db = app::code_db_in(&state, &main_repo).unwrap();
+        std::fs::create_dir_all(main_db.parent().unwrap()).unwrap();
+        std::fs::write(&main_db, b"main-db").unwrap();
+        assert_eq!(read_db_in(&state, &wt_root), Some(main_db));
     }
 
     #[cfg(feature = "code")]

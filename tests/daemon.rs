@@ -499,6 +499,64 @@ fn daemon_eof_wakes_relay_with_stdin_open() {
     });
 }
 
+/// Feed `input` to a real proxy, close its stdin, and return every reply line it printed (#719).
+fn relay_replies(input: Vec<u8>) -> Vec<Value> {
+    use std::io::Read;
+    let mut replies = Vec::new();
+    with_relay(|_, proxy| {
+        let mut stdin = proxy.stdin.take().unwrap();
+        let writer = std::thread::spawn(move || {
+            use std::io::Write;
+            let _ = stdin.write_all(&input);
+        });
+        assert!(wait_until(std::time::Duration::from_secs(30), || proxy
+            .try_wait()
+            .unwrap()
+            .is_some()));
+        let mut out = String::new();
+        proxy
+            .stdout
+            .take()
+            .unwrap()
+            .read_to_string(&mut out)
+            .unwrap();
+        let _ = writer.join();
+        replies = out
+            .lines()
+            .map(|l| serde_json::from_str::<Value>(l).unwrap())
+            .collect();
+    });
+    replies
+}
+
+#[test]
+fn relay_answers_an_unterminated_final_request() {
+    let replies = relay_replies(br#"{"id":2,"method":"ping"}"#.to_vec());
+    assert_eq!(replies.len(), 1, "{replies:?}");
+    assert_eq!(replies[0]["id"], 2);
+}
+
+#[test]
+fn relay_waits_for_the_error_to_a_batch_or_malformed_json() {
+    let replies = relay_replies(b"[{\"id\":2,\"method\":\"ping\"}]\n".to_vec());
+    assert_eq!(replies.len(), 1, "{replies:?}");
+    assert_eq!(replies[0]["error"]["code"], -32600);
+    let replies = relay_replies(b"{not json\n".to_vec());
+    assert_eq!(replies.len(), 1, "{replies:?}");
+    assert_eq!(replies[0]["error"]["code"], -32700);
+}
+
+#[test]
+fn relay_rejects_an_oversize_frame_and_keeps_serving() {
+    let mut input = br#"{"id":3,"method":"ping","pad":""#.to_vec();
+    input.resize(1_100_000, b'x');
+    input.extend_from_slice(b"\"}\n{\"id\":4,\"method\":\"ping\"}\n");
+    let replies = relay_replies(input);
+    assert_eq!(replies.len(), 2, "{replies:?}");
+    assert_eq!(replies[0]["error"]["code"], -32700);
+    assert_eq!(replies[1]["id"], 4);
+}
+
 /// An agent's relay outlives its daemon: once the daemon stops (an install replacing the binary, a crash), the
 /// next call is answered in-process instead of the agent losing its memory tools until it reconnects.
 #[test]

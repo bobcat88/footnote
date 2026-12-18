@@ -599,10 +599,20 @@ pub(crate) fn client_handshake_with_meta<R: BufRead, W: Write>(
         auth["role"] = json!("window");
     }
     let mut envelope = json!({"footnote": {"auth": auth}});
-    if serde_json::to_vec(&envelope)?.len() + 1 > MAX_HANDSHAKE_LINE as usize
-        && let Some(obj) = envelope["footnote"]["auth"].as_object_mut()
-    {
-        obj.remove("root");
+    let too_big = |e: &Value| {
+        serde_json::to_vec(e).map_or(true, |b| b.len() + 1 > MAX_HANDSHAKE_LINE as usize)
+    };
+    // Drop what the daemon can do without, least useful first; the root (the evidence allowlist) goes last.
+    for key in ["context_binding", "model", "agent", "session", "root"] {
+        if !too_big(&envelope) {
+            break;
+        }
+        if let Some(obj) = envelope["footnote"]["auth"].as_object_mut() {
+            obj.remove(key);
+        }
+    }
+    if too_big(&envelope) {
+        bail!("handshake line exceeds {MAX_HANDSHAKE_LINE} bytes even without optional fields");
     }
     emit(out, &envelope)?;
     let ready = handshake_line(reader)?;
@@ -643,7 +653,21 @@ fn discard_line(reader: &mut impl BufRead) -> Result<()> {
 /// not one write per JSON token (#246), then flushed so the peer never waits on a partial line.
 fn emit(out: &mut impl Write, message: &Value) -> Result<()> {
     let mut line = serde_json::to_vec(message)?;
-    line.push(b'\n');
+    if line.len() < MAX_LINE {
+        line.push(b'\n');
+    } else {
+        // The daemon's relay refuses a longer line; answer the request instead of dropping the connection (#719).
+        let id = message.get("id").filter(|id| id.to_string().len() <= 1024);
+        let id = id.cloned().unwrap_or(Value::Null);
+        let text = "error: response exceeds the 1 MB wire limit; narrow the request";
+        let reply = if message.get("result").is_some() {
+            rpc_ok(id, tool_envelope(text.into(), true))
+        } else {
+            rpc_error(id, -32000, text)
+        };
+        line = serde_json::to_vec(&reply)?;
+        line.push(b'\n');
+    }
     out.write_all(&line)?;
     out.flush()?;
     Ok(())
@@ -837,22 +861,32 @@ fn run_tool(shared: &Shared, name: &str, args: &Value, session_meta: &SessionMet
     );
     log_lean(name);
     match result {
-        Ok(value) => {
-            let text = match value {
-                Value::String(s) => s, // compact results are already text
-                v => v.to_string(),
-            };
-            if text.len() > MAX_RESPONSE {
-                tool_envelope(
-                    "error: response exceeds the 256k byte limit; narrow the request".into(),
-                    true,
-                )
-            } else {
-                tool_envelope(text, false)
-            }
-        }
+        Ok(value) => tool_result(match value {
+            Value::String(s) => s, // compact results are already text
+            v => v.to_string(),
+        }),
         Err(e) => tool_envelope(format!("{e:#}"), true),
     }
+}
+
+/// Room kept under `MAX_LINE` for the JSON-RPC wrapper, the id and `_meta` around a tool result.
+const WIRE_RESERVE: usize = 16 * 1024;
+
+/// A tool's text as an envelope that stays within both `MAX_RESPONSE` and, once JSON-escaped, the daemon's line cap (#719).
+fn tool_result(text: String) -> Value {
+    let limit = "error: response exceeds the 256k byte limit; narrow the request";
+    if text.len() > MAX_RESPONSE {
+        return tool_envelope(limit.into(), true);
+    }
+    let envelope = tool_envelope(text, false);
+    // Escaping grows text up to 6x (control characters), so only a large one needs measuring.
+    let text_len = envelope["content"][0]["text"].as_str().map_or(0, str::len);
+    if text_len > (MAX_LINE - WIRE_RESERVE) / 6
+        && serde_json::to_vec(&envelope).map_or(true, |b| b.len() > MAX_LINE - WIRE_RESERVE)
+    {
+        return tool_envelope(limit.into(), true);
+    }
+    envelope
 }
 
 /// Measured saving of lean results (usage view): one line per tool call that returned search results, with the bytes before and
@@ -972,7 +1006,8 @@ fn product_of_named(name: &str) -> Option<&'static str> {
         | "footnote_tag"
         | "footnote_memory_recall"
         | "footnote_skill_edit"
-        | "footnote_skills_suggest" => Some("memory"),
+        | "footnote_skills_suggest"
+        | "footnote_pack" => Some("memory"),
         _ => None,
     }
 }
@@ -1291,8 +1326,8 @@ fn dispatch(
     if name == "footnote_recall" && args["all"] == true {
         return joined_recall_response(db, args, session_meta);
     }
-    // Lightweight read-only context packet helper (#83, #668).
-    if name == "footnote_pack" {
+    // Lightweight read-only context packet helper (#83, #668); gated with Memory like `tools/list` (#719).
+    if name == "footnote_pack" && switched_on("memory") {
         return pack_tool(db, args, session_meta);
     }
     // Resident daemon fast-path for `footnote find` (#209); each product enforces its own switch inside `find_local`.
@@ -5656,7 +5691,7 @@ mod tests {
             agent: Some("🔥".repeat(200)),
             model: Some("🔥".repeat(200)),
             session: Some("🔥".repeat(200)),
-            project: Some("🔥".repeat(200)),
+            project: Some("🔥".repeat(900)),
             ..Default::default()
         };
         let input = format!(
@@ -5990,5 +6025,89 @@ mod tests {
             .filter(|m| m["text"].as_str().unwrap().contains("s1"))
             .count();
         assert!(s1_count <= 1, "per_session=1 violated: {mems:?}");
+    }
+
+    // #719: the daemon's relay rejects a line over MAX_LINE, so every response must fit after JSON escaping.
+    #[test]
+    fn emit_never_writes_a_line_over_the_wire_cap() {
+        let huge = tool_envelope("\u{1}".repeat(MAX_RESPONSE), false);
+        let mut out = Vec::new();
+        emit(&mut out, &rpc_ok(json!(7), huge)).unwrap();
+        assert!(out.len() <= MAX_LINE, "{} bytes", out.len());
+        assert!(out.ends_with(b"\n"));
+        let sent: Value = serde_json::from_slice(&out).unwrap();
+        assert_eq!(sent["id"], 7);
+        assert_eq!(sent["result"]["isError"], true);
+    }
+
+    #[test]
+    fn tool_results_are_bounded_after_json_escaping() {
+        // 250 KB of control characters is under MAX_RESPONSE as text but ~1.5 MB once escaped.
+        let result = tool_result("\u{1}".repeat(MAX_RESPONSE - 6_000));
+        assert_eq!(result["isError"], true);
+        assert!(serde_json::to_vec(&result).unwrap().len() < MAX_LINE / 2);
+        let small = tool_result("fine".into());
+        assert_eq!(small["isError"], false);
+        assert_eq!(small["content"][0]["text"], "fine");
+    }
+
+    #[test]
+    fn handshake_trims_optional_fields_before_root_and_rechecks_the_line() {
+        let token = "t".repeat(64);
+        let (sn, cn) = ("1".repeat(64), "2".repeat(64));
+        let input = format!(
+            "{}\n{}\n",
+            json!({"footnote": {"hello": {"nonce": sn}}}),
+            json!({"footnote": {"ready": {"proof": proof(&token, "s", &sn, &cn)}}}),
+        );
+        let run = |meta: &SessionMeta| {
+            let mut reader = std::io::Cursor::new(input.clone().into_bytes());
+            let mut out = Vec::new();
+            let result = client_handshake_with_meta(&mut reader, &mut out, &token, &cn, meta);
+            (result, out)
+        };
+        let root = std::env::temp_dir();
+        let meta = SessionMeta {
+            root: Some(root.clone()),
+            model: Some("m".repeat(MAX_HANDSHAKE_LINE as usize)),
+            agent: Some("a".repeat(500)),
+            ..Default::default()
+        };
+        let (result, out) = run(&meta);
+        result.unwrap();
+        assert!(out.len() <= MAX_HANDSHAKE_LINE as usize);
+        let auth = serde_json::from_slice::<Value>(&out).unwrap()["footnote"]["auth"].clone();
+        assert_eq!(auth["root"], json!(root.to_str().unwrap()));
+        assert!(auth.get("model").is_none());
+
+        // Nothing optional left to drop: the line is refused rather than sent over the cap.
+        let meta = SessionMeta {
+            project: Some("p".repeat(MAX_HANDSHAKE_LINE as usize)),
+            ..Default::default()
+        };
+        let (result, out) = run(&meta);
+        assert!(result.is_err());
+        assert!(out.len() <= MAX_HANDSHAKE_LINE as usize);
+    }
+
+    #[cfg(feature = "memory")]
+    #[test]
+    fn footnote_pack_follows_the_memory_switch_in_list_and_dispatch() {
+        assert_eq!(product_of_named("footnote_pack"), Some("memory"));
+        let t = tempfile::tempdir().unwrap();
+        let state = t.path().join("state");
+        std::fs::create_dir_all(&state).unwrap();
+        let db = t.path().join("footnote.db");
+        drop(crate::app::open(&db, true).unwrap());
+        let listed = |state: &Path| {
+            tools_list(&db, Some(state))["tools"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|t| t["name"] == "footnote_pack")
+        };
+        assert!(listed(&state));
+        footnote_core::config::set_value(&state, "memory", "enabled", json!(false)).unwrap();
+        assert!(!listed(&state));
     }
 }
