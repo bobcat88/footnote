@@ -722,6 +722,14 @@ fn read_repo_normalizes_worktree_separators_and_refuses_links() {
     fs::create_dir_all(&wt_dir).unwrap();
     let gitdir_value = wt_git.to_string_lossy().replace('\\', "/");
     fs::write(wt_dir.join(".git"), format!("gitdir: {gitdir_value}\n")).unwrap();
+    fs::write(
+        wt_git.join("gitdir"),
+        format!(
+            "{}\n",
+            wt_dir.join(".git").to_string_lossy().replace('\\', "/")
+        ),
+    )
+    .unwrap();
 
     match read_repo(&wt_dir.to_string_lossy()) {
         Repo::Read(facts) => {

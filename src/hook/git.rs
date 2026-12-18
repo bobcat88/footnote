@@ -550,8 +550,8 @@ pub(super) fn read_repo(cwd: &str) -> Repo {
     let holds_objects = |dir: &Path| {
         let objects = dir.join("objects");
         let refs = dir.join("refs");
-        !footnote_core::is_link(&objects)
-            && !footnote_core::is_link(&refs)
+        footnote_core::no_links(&objects).is_ok()
+            && footnote_core::no_links(&refs).is_ok()
             && objects.is_dir()
             && refs.is_dir()
     };
@@ -575,7 +575,7 @@ pub(super) fn read_repo(cwd: &str) -> Repo {
             }
             Err(_) => return Repo::AskGit,
         };
-        if footnote_core::is_link(&dot_git) {
+        if footnote_core::no_links(&dot_git).is_err() {
             return Repo::AskGit;
         }
         let (worktree_root, git_dir, common_dir, main_root, head) = if entry.is_dir() {
@@ -593,23 +593,64 @@ pub(super) fn read_repo(cwd: &str) -> Repo {
             // `commondir` it is a submodule or a separate git directory, whose work tree only its config knows.
             let Some(git_dir) = small_text(&dot_git, 4096).and_then(|text| {
                 let target = text.trim().strip_prefix("gitdir:")?.trim();
+                if target.is_empty() {
+                    return None;
+                }
                 let joined = dir.join(normalize_git_rel(target));
-                if footnote_core::is_link(&joined) {
-                    return None;
-                }
+                footnote_core::no_links(&joined).ok()?;
                 fs::canonicalize(&joined).ok()
             }) else {
                 return Repo::AskGit;
             };
-            let Some(common) = small_text(&git_dir.join("commondir"), 4096).and_then(|text| {
-                let joined = git_dir.join(normalize_git_rel(text.trim()));
-                if footnote_core::is_link(&joined) {
+            let commondir_path = git_dir.join("commondir");
+            if footnote_core::no_links(&commondir_path).is_err() {
+                return Repo::AskGit;
+            }
+            let Some(common) = small_text(&commondir_path, 4096).and_then(|text| {
+                let rel = text.trim();
+                if rel.is_empty() {
                     return None;
                 }
-                fs::canonicalize(&joined).ok()
+                let joined = git_dir.join(normalize_git_rel(rel));
+                footnote_core::no_links(&joined).ok()?;
+                let common = fs::canonicalize(&joined).ok()?;
+                footnote_core::no_links(&common).ok()?;
+                Some(common)
             }) else {
                 return Repo::AskGit;
             };
+            // Verify `git_dir` sits strictly inside `<main_root>/.git/worktrees/`.
+            let worktrees_dir = common.join("worktrees");
+            if footnote_core::no_links(&worktrees_dir).is_err() {
+                return Repo::AskGit;
+            }
+            let Ok(canon_worktrees) = fs::canonicalize(&worktrees_dir) else {
+                return Repo::AskGit;
+            };
+            if !git_dir.starts_with(&canon_worktrees) || git_dir == canon_worktrees {
+                return Repo::AskGit;
+            }
+            // Verify `<git_dir>/gitdir` points back to `<dir>/.git`.
+            let back_gitdir_path = git_dir.join("gitdir");
+            if footnote_core::no_links(&back_gitdir_path).is_err() {
+                return Repo::AskGit;
+            }
+            let Some(back_matches) = small_text(&back_gitdir_path, 4096).and_then(|text| {
+                let back_rel = text.trim();
+                if back_rel.is_empty() {
+                    return None;
+                }
+                let raw_back = git_dir.join(normalize_git_rel(back_rel));
+                footnote_core::no_links(&raw_back).ok()?;
+                let canon_back = fs::canonicalize(&raw_back).ok()?;
+                let canon_dot_git = fs::canonicalize(&dot_git).ok()?;
+                Some(canon_back == canon_dot_git)
+            }) else {
+                return Repo::AskGit;
+            };
+            if !back_matches {
+                return Repo::AskGit;
+            }
             let Some(head) = parse_head(&git_dir) else {
                 return Repo::AskGit;
             };
@@ -1162,4 +1203,212 @@ fn ask_git_handoff_context_matches_read_repo_across_branch_and_detached_head() {
         ask_detached, read_detached,
         "detached HEAD handoff hash mismatch"
     );
+}
+
+#[cfg(test)]
+mod worktree_security_tests {
+    use super::*;
+
+    fn make_dir_link(target: &Path, link: &Path) {
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(target, link).unwrap();
+        }
+        #[cfg(windows)]
+        {
+            let status = std::process::Command::new("cmd")
+                .args(["/C", "mklink", "/J"])
+                .arg(link)
+                .arg(target)
+                .status()
+                .expect("run mklink /J");
+            assert!(status.success(), "mklink /J failed: {status}");
+        }
+    }
+
+    fn init_fake_main_repo(main_repo: &Path) {
+        let dot_git = main_repo.join(".git");
+        fs::create_dir_all(dot_git.join("objects")).unwrap();
+        fs::create_dir_all(dot_git.join("refs")).unwrap();
+        fs::create_dir_all(dot_git.join("worktrees")).unwrap();
+        fs::write(
+            dot_git.join("config"),
+            "[core]\n\trepositoryformatversion = 0\n",
+        )
+        .unwrap();
+    }
+
+    fn init_worktree_admin(wt_git: &Path, wt_root: &Path, commondir: &str) {
+        fs::create_dir_all(wt_git).unwrap();
+        fs::write(wt_git.join("HEAD"), "ref: refs/heads/main\n").unwrap();
+        fs::write(wt_git.join("commondir"), format!("{commondir}\n")).unwrap();
+        fs::write(
+            wt_git.join("gitdir"),
+            format!("{}\n", wt_root.join(".git").display()),
+        )
+        .unwrap();
+    }
+
+    #[test]
+    fn read_repo_rejects_forged_commondir_outside_worktrees_and_bad_backpointer() {
+        let tmp = tempfile::tempdir().unwrap();
+        let main_repo = tmp.path().join("main-repo");
+        init_fake_main_repo(&main_repo);
+
+        // 1. Legitimate linked worktree succeeds.
+        let wt1_root = tmp.path().join("wt1");
+        let wt1_git = main_repo.join(".git").join("worktrees").join("wt1");
+        fs::create_dir_all(&wt1_root).unwrap();
+        init_worktree_admin(&wt1_git, &wt1_root, "../..");
+        fs::write(
+            wt1_root.join(".git"),
+            format!("gitdir: {}\n", wt1_git.display()),
+        )
+        .unwrap();
+        assert!(
+            matches!(read_repo(&wt1_root.to_string_lossy()), Repo::Read(_)),
+            "legitimate linked worktree must be read"
+        );
+
+        // 2. Forged `.git` -> `./.gd` whose `commondir` points to `main-repo/.git` (outside `worktrees/`).
+        let forged_local = tmp.path().join("forged-local");
+        let forged_gd = forged_local.join(".gd");
+        fs::create_dir_all(&forged_local).unwrap();
+        init_worktree_admin(
+            &forged_gd,
+            &forged_local,
+            &main_repo.join(".git").to_string_lossy(),
+        );
+        fs::write(forged_local.join(".git"), "gitdir: ./.gd\n").unwrap();
+        assert!(
+            matches!(read_repo(&forged_local.to_string_lossy()), Repo::AskGit),
+            "git_dir outside <main_root>/.git/worktrees/ must return AskGit"
+        );
+
+        // 3. Missing `<git_dir>/gitdir` back-pointer.
+        let wt_no_back_root = tmp.path().join("wt-no-back");
+        let wt_no_back_git = main_repo.join(".git").join("worktrees").join("wt-no-back");
+        fs::create_dir_all(&wt_no_back_root).unwrap();
+        fs::create_dir_all(&wt_no_back_git).unwrap();
+        fs::write(wt_no_back_git.join("HEAD"), "ref: refs/heads/main\n").unwrap();
+        fs::write(wt_no_back_git.join("commondir"), "../..\n").unwrap();
+        fs::write(
+            wt_no_back_root.join(".git"),
+            format!("gitdir: {}\n", wt_no_back_git.display()),
+        )
+        .unwrap();
+        assert!(
+            matches!(read_repo(&wt_no_back_root.to_string_lossy()), Repo::AskGit),
+            "missing <git_dir>/gitdir back-pointer must return AskGit"
+        );
+
+        // 4. Mismatched `<git_dir>/gitdir` back-pointer pointing to another worktree.
+        fs::write(
+            wt_no_back_git.join("gitdir"),
+            format!("{}\n", wt1_root.join(".git").display()),
+        )
+        .unwrap();
+        assert!(
+            matches!(read_repo(&wt_no_back_root.to_string_lossy()), Repo::AskGit),
+            "mismatched <git_dir>/gitdir back-pointer must return AskGit"
+        );
+    }
+
+    #[test]
+    fn read_repo_rejects_symlinks_and_junctions_in_worktree_resolution() {
+        let tmp = tempfile::tempdir().unwrap();
+        let main_repo = tmp.path().join("main-repo");
+        init_fake_main_repo(&main_repo);
+
+        // 1. `.git` traversed through a junction/symlink in `gitdir:`.
+        let wt_junc_gitdir = tmp.path().join("wt-junc-gitdir");
+        let wt1_git = main_repo.join(".git").join("worktrees").join("wt1");
+        fs::create_dir_all(&wt_junc_gitdir).unwrap();
+        init_worktree_admin(&wt1_git, &wt_junc_gitdir, "../..");
+        let junc_parent = tmp.path().join("junc-parent");
+        make_dir_link(&main_repo.join(".git").join("worktrees"), &junc_parent);
+        fs::write(
+            wt_junc_gitdir.join(".git"),
+            format!("gitdir: {}\n", junc_parent.join("wt1").display()),
+        )
+        .unwrap();
+        assert!(
+            matches!(read_repo(&wt_junc_gitdir.to_string_lossy()), Repo::AskGit),
+            "git_dir traversing a symlink/junction must return AskGit"
+        );
+
+        // 2. `commondir` traversing a junction/symlink.
+        let wt_junc_common = tmp.path().join("wt-junc-common");
+        let wt2_git = main_repo.join(".git").join("worktrees").join("wt2");
+        fs::create_dir_all(&wt_junc_common).unwrap();
+        let junc_dot_git = tmp.path().join("junc-dot-git");
+        make_dir_link(&main_repo.join(".git"), &junc_dot_git);
+        init_worktree_admin(&wt2_git, &wt_junc_common, &junc_dot_git.to_string_lossy());
+        fs::write(
+            wt_junc_common.join(".git"),
+            format!("gitdir: {}\n", wt2_git.display()),
+        )
+        .unwrap();
+        assert!(
+            matches!(read_repo(&wt_junc_common.to_string_lossy()), Repo::AskGit),
+            "commondir traversing a symlink/junction must return AskGit"
+        );
+
+        // 3. `<git_dir>/gitdir` back-pointer traversing a junction/symlink.
+        let wt_junc_back = tmp.path().join("wt-junc-back");
+        let wt3_git = main_repo.join(".git").join("worktrees").join("wt3");
+        fs::create_dir_all(&wt_junc_back).unwrap();
+        let junc_wt_back = tmp.path().join("junc-wt-back");
+        make_dir_link(&wt_junc_back, &junc_wt_back);
+        fs::create_dir_all(&wt3_git).unwrap();
+        fs::write(wt3_git.join("HEAD"), "ref: refs/heads/main\n").unwrap();
+        fs::write(wt3_git.join("commondir"), "../..\n").unwrap();
+        fs::write(
+            wt3_git.join("gitdir"),
+            format!("{}\n", junc_wt_back.join(".git").display()),
+        )
+        .unwrap();
+        fs::write(
+            wt_junc_back.join(".git"),
+            format!("gitdir: {}\n", wt3_git.display()),
+        )
+        .unwrap();
+        assert!(
+            matches!(read_repo(&wt_junc_back.to_string_lossy()), Repo::AskGit),
+            "back-pointer traversing a symlink/junction must return AskGit"
+        );
+
+        // 4. `<main_root>/.git/worktrees` itself is a junction/symlink.
+        let main_junc_wt = tmp.path().join("main-junc-wt");
+        let main_junc_git = main_junc_wt.join(".git");
+        fs::create_dir_all(main_junc_git.join("objects")).unwrap();
+        fs::create_dir_all(main_junc_git.join("refs")).unwrap();
+        fs::write(
+            main_junc_git.join("config"),
+            "[core]\n\trepositoryformatversion = 0\n",
+        )
+        .unwrap();
+        let real_wt_store = tmp.path().join("real-wt-store");
+        fs::create_dir_all(real_wt_store.join("wt4")).unwrap();
+        make_dir_link(&real_wt_store, &main_junc_git.join("worktrees"));
+        let wt4_root = tmp.path().join("wt4");
+        fs::create_dir_all(&wt4_root).unwrap();
+        init_worktree_admin(
+            &main_junc_git.join("worktrees").join("wt4"),
+            &wt4_root,
+            "../..",
+        );
+        fs::write(
+            wt4_root.join(".git"),
+            format!(
+                "gitdir: {}\n",
+                main_junc_git.join("worktrees").join("wt4").display()
+            ),
+        )
+        .unwrap();
+        assert!(
+            matches!(read_repo(&wt4_root.to_string_lossy()), Repo::AskGit),
+            "symlink/junction worktrees dir must return AskGit"
+        );
+    }
 }

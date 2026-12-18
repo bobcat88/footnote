@@ -241,58 +241,107 @@ fn apply_ignore_rules(
     }
 }
 
+fn read_small_git_pointer(path: &Path) -> Option<String> {
+    footnote_core::no_links(path).ok()?;
+    let meta = fs::symlink_metadata(path).ok()?;
+    if !meta.is_file() || meta.len() > 4096 {
+        return None;
+    }
+    let f = File::open(path).ok()?;
+    let mut raw = Vec::new();
+    f.take(4097).read_to_end(&mut raw).ok()?;
+    if raw.len() > 4096 {
+        return None;
+    }
+    Some(String::from_utf8_lossy(&raw).into_owned())
+}
+
+fn resolve_git_ref_path(base: &Path, raw: &str) -> Option<PathBuf> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let joined = base.join(trimmed);
+    footnote_core::no_links(&joined).ok()?;
+    let canon = fs::canonicalize(&joined).ok()?;
+    footnote_core::no_links(&canon).ok()?;
+    Some(canon)
+}
+
 fn resolve_git_excludes(root: &Path) -> Vec<PathBuf> {
     let dot_git = root.join(".git");
-    if dot_git.is_dir() {
-        return vec![dot_git.join("info").join("exclude")];
-    }
-    if !dot_git.is_file() {
+    if footnote_core::no_links(&dot_git).is_err() {
         return Vec::new();
     }
-    let Ok(f) = File::open(&dot_git) else {
+    let Ok(meta) = fs::symlink_metadata(&dot_git) else {
         return Vec::new();
     };
-    let mut raw = Vec::new();
-    if f.take(4096).read_to_end(&mut raw).is_err() {
-        return Vec::new();
-    }
-    let text = String::from_utf8_lossy(&raw);
-    let Some(rel_gitdir) = text.trim().strip_prefix("gitdir:").map(str::trim) else {
-        return Vec::new();
-    };
-    if rel_gitdir.is_empty() {
-        return Vec::new();
-    }
-    let gitdir = {
-        let p = Path::new(rel_gitdir);
-        if p.is_absolute() {
-            p.to_path_buf()
+    if meta.is_dir() {
+        let exclude = dot_git.join("info").join("exclude");
+        return if footnote_core::no_links(&exclude).is_ok() {
+            vec![exclude]
         } else {
-            root.join(p)
-        }
+            Vec::new()
+        };
+    }
+    if !meta.is_file() {
+        return Vec::new();
+    }
+    let Some(text) = read_small_git_pointer(&dot_git) else {
+        return Vec::new();
     };
+    let Some(rel_gitdir) = text.trim().strip_prefix("gitdir:") else {
+        return Vec::new();
+    };
+    let Some(gitdir) = resolve_git_ref_path(root, rel_gitdir) else {
+        return Vec::new();
+    };
+    let Some(common_text) = read_small_git_pointer(&gitdir.join("commondir")) else {
+        return Vec::new();
+    };
+    let Some(common_dir) = resolve_git_ref_path(&gitdir, &common_text) else {
+        return Vec::new();
+    };
+    if common_dir.file_name() != Some(std::ffi::OsStr::new(".git")) || !common_dir.is_dir() {
+        return Vec::new();
+    }
+    // Verify `gitdir` sits strictly inside `<main_root>/.git/worktrees/`.
+    let worktrees_dir = common_dir.join("worktrees");
+    if footnote_core::no_links(&worktrees_dir).is_err() {
+        return Vec::new();
+    }
+    let (Ok(canon_gitdir), Ok(canon_worktrees)) =
+        (fs::canonicalize(&gitdir), fs::canonicalize(&worktrees_dir))
+    else {
+        return Vec::new();
+    };
+    if !canon_gitdir.starts_with(&canon_worktrees) || canon_gitdir == canon_worktrees {
+        return Vec::new();
+    }
+    // Verify `<gitdir>/gitdir` points back to `<root>/.git`.
+    let Some(back_text) = read_small_git_pointer(&gitdir.join("gitdir")) else {
+        return Vec::new();
+    };
+    let Some(back_path) = resolve_git_ref_path(&gitdir, &back_text) else {
+        return Vec::new();
+    };
+    let (Ok(canon_back), Ok(canon_dot_git)) =
+        (fs::canonicalize(&back_path), fs::canonicalize(&dot_git))
+    else {
+        return Vec::new();
+    };
+    if canon_back != canon_dot_git {
+        return Vec::new();
+    }
     let mut out = Vec::new();
-    let commondir_file = gitdir.join("commondir");
-    if commondir_file.is_file()
-        && let Ok(cf) = File::open(&commondir_file)
-    {
-        let mut craw = Vec::new();
-        if cf.take(4096).read_to_end(&mut craw).is_ok() {
-            let rel_common = String::from_utf8_lossy(&craw).trim().to_string();
-            if !rel_common.is_empty() {
-                let common = {
-                    let p = Path::new(&rel_common);
-                    if p.is_absolute() {
-                        p.to_path_buf()
-                    } else {
-                        gitdir.join(p)
-                    }
-                };
-                out.push(common.join("info").join("exclude"));
-            }
+    for exclude in [
+        common_dir.join("info").join("exclude"),
+        gitdir.join("info").join("exclude"),
+    ] {
+        if footnote_core::no_links(&exclude).is_ok() {
+            out.push(exclude);
         }
     }
-    out.push(gitdir.join("info").join("exclude"));
     out
 }
 
@@ -1043,5 +1092,125 @@ mod tests {
             "tool_input": {"file_path": other}
         });
         assert_eq!(cap_instead(&ev_huge_line), None);
+    }
+
+    fn make_dir_link(target: &Path, link: &Path) {
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(target, link).unwrap();
+        }
+        #[cfg(windows)]
+        {
+            let status = std::process::Command::new("cmd")
+                .args(["/C", "mklink", "/J"])
+                .arg(link)
+                .arg(target)
+                .status()
+                .expect("run mklink /J");
+            assert!(status.success(), "mklink /J failed: {status}");
+        }
+    }
+
+    #[test]
+    fn resolve_git_excludes_rejects_forged_worktree_and_symlinks() {
+        let tmp = tempfile::tempdir().unwrap();
+        let main_repo = tmp.path().join("main-repo");
+        fs::create_dir_all(main_repo.join(".git/info")).unwrap();
+        fs::create_dir_all(main_repo.join(".git/worktrees/wt1/info")).unwrap();
+        fs::write(main_repo.join(".git/info/exclude"), "common.log\n").unwrap();
+        fs::write(
+            main_repo.join(".git/worktrees/wt1/info/exclude"),
+            "wt.log\n",
+        )
+        .unwrap();
+
+        // 1. Legitimate linked worktree resolves both excludes.
+        let wt1_root = tmp.path().join("wt1");
+        let wt1_git = main_repo.join(".git/worktrees/wt1");
+        fs::create_dir_all(&wt1_root).unwrap();
+        fs::write(
+            wt1_root.join(".git"),
+            format!("gitdir: {}\n", wt1_git.display()),
+        )
+        .unwrap();
+        fs::write(wt1_git.join("commondir"), "../..\n").unwrap();
+        fs::write(
+            wt1_git.join("gitdir"),
+            format!("{}\n", wt1_root.join(".git").display()),
+        )
+        .unwrap();
+        assert_eq!(resolve_git_excludes(&wt1_root).len(), 2);
+
+        // 2. Forged `.git` -> `./.gd` outside `<main_root>/.git/worktrees/`.
+        let forged_local = tmp.path().join("forged-local");
+        let forged_gd = forged_local.join(".gd");
+        fs::create_dir_all(forged_gd.join("info")).unwrap();
+        fs::write(forged_local.join(".git"), "gitdir: ./.gd\n").unwrap();
+        fs::write(
+            forged_gd.join("commondir"),
+            format!("{}\n", main_repo.join(".git").display()),
+        )
+        .unwrap();
+        fs::write(
+            forged_gd.join("gitdir"),
+            format!("{}\n", forged_local.join(".git").display()),
+        )
+        .unwrap();
+        assert!(
+            resolve_git_excludes(&forged_local).is_empty(),
+            "git_dir outside <main_root>/.git/worktrees/ must be rejected"
+        );
+
+        // 3. Missing or mismatched `<git_dir>/gitdir` back-pointer.
+        let wt_bad_back = tmp.path().join("wt-bad-back");
+        let wt2_git = main_repo.join(".git/worktrees/wt2");
+        fs::create_dir_all(&wt_bad_back).unwrap();
+        fs::create_dir_all(&wt2_git).unwrap();
+        fs::write(
+            wt_bad_back.join(".git"),
+            format!("gitdir: {}\n", wt2_git.display()),
+        )
+        .unwrap();
+        fs::write(wt2_git.join("commondir"), "../..\n").unwrap();
+        assert!(
+            resolve_git_excludes(&wt_bad_back).is_empty(),
+            "missing back-pointer must be rejected"
+        );
+        fs::write(
+            wt2_git.join("gitdir"),
+            format!("{}\n", wt1_root.join(".git").display()),
+        )
+        .unwrap();
+        assert!(
+            resolve_git_excludes(&wt_bad_back).is_empty(),
+            "mismatched back-pointer must be rejected"
+        );
+
+        // 4. Symlink/junction traversal on `gitdir`, `commondir`, `info/exclude`.
+        let wt_junc = tmp.path().join("wt-junc");
+        fs::create_dir_all(&wt_junc).unwrap();
+        let junc_worktrees = tmp.path().join("junc-worktrees");
+        make_dir_link(&main_repo.join(".git").join("worktrees"), &junc_worktrees);
+        fs::write(
+            wt_junc.join(".git"),
+            format!("gitdir: {}\n", junc_worktrees.join("wt1").display()),
+        )
+        .unwrap();
+        assert!(
+            resolve_git_excludes(&wt_junc).is_empty(),
+            "gitdir traversing a symlink/junction must be rejected"
+        );
+
+        // Regular repo with symlinked/junctioned `.git/info` rejects `info/exclude`.
+        let reg_junc = tmp.path().join("reg-junc");
+        fs::create_dir_all(reg_junc.join(".git")).unwrap();
+        let real_info = tmp.path().join("real-info");
+        fs::create_dir_all(&real_info).unwrap();
+        fs::write(real_info.join("exclude"), "secret.log\n").unwrap();
+        make_dir_link(&real_info, &reg_junc.join(".git").join("info"));
+        assert!(
+            resolve_git_excludes(&reg_junc).is_empty(),
+            "symlinked/junctioned info/exclude must be rejected"
+        );
     }
 }
