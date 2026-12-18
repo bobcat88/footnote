@@ -426,9 +426,6 @@ fn resolve_target(
     let Some(raw) = raw_target.map(str::trim).filter(|s| !s.is_empty()) else {
         return Ok(TargetScope::All);
     };
-    if looks_like_unsafe_path(raw) {
-        bail!("target `{raw}` escapes repository root or uses disallowed path components");
-    }
 
     // 1. Explicit file:line or file:start-end slice.
     if let Some((lhs, rhs)) = raw.rsplit_once(':')
@@ -464,12 +461,15 @@ fn resolve_target(
         });
     }
 
+    let is_qualified_ident = raw.split("::").all(is_ident);
+    if !is_qualified_ident && looks_like_unsafe_path(raw) {
+        bail!("target `{raw}` escapes repository root or uses disallowed path components");
+    }
+
     // 3. Direct repo-relative path (file or directory on disk or in code graph).
     if let Ok(norm) = normalize_rel_path(raw) {
         let candidate = root.join(&norm);
-        if footnote_core::is_link(&candidate)
-            || std::fs::symlink_metadata(&candidate).is_ok_and(|m| m.file_type().is_symlink())
-        {
+        if footnote_core::no_links(&candidate).is_err() {
             bail!("target `{raw}` is a symlink or reparse point, which is not allowed");
         }
         if candidate.is_file() {
@@ -607,7 +607,7 @@ fn collect_candidate_files(
             }
         }
         let sub = root.join(prefix);
-        if sub.is_dir() {
+        if footnote_core::no_links(&sub).is_ok() && sub.is_dir() {
             for p in ts::candidates(&sub) {
                 let joined = format!("{prefix}/{p}");
                 if let Ok(norm) = normalize_rel_path(&joined) {
@@ -710,19 +710,19 @@ fn file_ext(path: &str) -> &str {
 }
 
 fn is_live_dotenv_file(path: &str) -> bool {
-    let name = path.rsplit('/').next().unwrap_or(path);
-    name == ".env"
-        || (name.starts_with(".env.")
+    let lower = path.rsplit('/').next().unwrap_or(path).to_ascii_lowercase();
+    lower == ".env"
+        || (lower.starts_with(".env.")
             && !matches!(
-                name,
+                lower.as_str(),
                 ".env.example" | ".env.sample" | ".env.template" | ".env.dist"
             ))
 }
 
 fn is_env_template_file(path: &str) -> bool {
-    let name = path.rsplit('/').next().unwrap_or(path);
+    let lower = path.rsplit('/').next().unwrap_or(path).to_ascii_lowercase();
     matches!(
-        name,
+        lower.as_str(),
         ".env.example" | ".env.sample" | ".env.template" | ".env.dist"
     )
 }
@@ -1787,12 +1787,13 @@ fn extract_env_vars(
             let mut rest = line;
             while let Some(pos) = rest.find(pat) {
                 let after = &rest[pos + pat.len()..];
-                if let Some(val) = first_string_literal(after)
+                let window = &after[..after.floor_char_boundary(after.len().min(256))];
+                if let Some(val) = first_string_literal(window)
                     && is_valid_env_name(val)
                 {
-                    let dir = if after
+                    let dir = if window
                         .find(']')
-                        .map(|i| after[i + 1..].trim_start())
+                        .map(|i| window[i + 1..].trim_start())
                         .is_some_and(|s| s.starts_with('=') && !s.starts_with("=="))
                     {
                         Direction::Output
@@ -2055,16 +2056,18 @@ fn extract_file_io(
                     || (!rest.as_bytes()[pos - 1].is_ascii_alphanumeric()
                         && rest.as_bytes()[pos - 1] != b'_');
                 let after = &rest[pos + 5..];
+                let window = &after[..after.floor_char_boundary(after.len().min(256))];
+                let call_args = window.find(')').map_or(window, |end| &window[..end]);
                 if prev_ok
-                    && let Some(lit) = first_string_literal(after)
+                    && let Some(lit) = first_string_literal(call_args)
                     && looks_like_file_literal(lit)
                 {
-                    let is_write = after.contains("\"w")
-                        || after.contains("'w")
-                        || after.contains("\"a")
-                        || after.contains("'a")
-                        || after.contains("\"x")
-                        || after.contains("'x");
+                    let is_write = call_args.contains("\"w")
+                        || call_args.contains("'w")
+                        || call_args.contains("\"a")
+                        || call_args.contains("'a")
+                        || call_args.contains("\"x")
+                        || call_args.contains("'x");
                     let (dir, det) = if is_write {
                         (Direction::Output, "write")
                     } else {
@@ -3427,5 +3430,52 @@ Create TABLE audit (id int)
         let rejs = find("AWS.M2.CARDDEMO.DALYREJS(+1)").unwrap_or_else(|| panic!("{res}"));
         assert_eq!(rejs["direction"], "output");
         assert_eq!(rejs["detail"], "jcl:dd:DALYREJS");
+    }
+
+    #[test]
+    fn is_live_dotenv_file_is_case_insensitive() {
+        assert!(is_live_dotenv_file(".ENV"));
+        assert!(is_live_dotenv_file(".ENV.toml"));
+        assert!(is_live_dotenv_file("cfg/.Env.local"));
+        assert!(!is_live_dotenv_file(".ENV.example"));
+        assert!(!is_config_file(".ENV.toml"));
+    }
+
+    #[test]
+    fn resolve_target_rejects_symlink_ancestor() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("repo");
+        let outside = dir.path().join("outside");
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::create_dir_all(&outside).unwrap();
+        std::fs::write(outside.join("secret.rs"), "pub fn s() {}\n").unwrap();
+        let link = root.join("sym_dir");
+        #[cfg(windows)]
+        let linked = std::os::windows::fs::symlink_dir(&outside, &link).is_ok();
+        #[cfg(unix)]
+        let linked = std::os::unix::fs::symlink(&outside, &link).is_ok();
+        if linked {
+            let res = resolve_target(None, &root, Some("sym_dir/secret.rs"));
+            assert!(res.is_err(), "symlink ancestor must be rejected: {res:?}");
+        }
+    }
+
+    #[test]
+    fn single_line_512k_python_is_linear() {
+        let mut line = String::with_capacity(524_288);
+        for _ in 0..2_000 {
+            line.push_str("open(\"a.txt\",\"r\");os.environ[\"FOO\"];");
+        }
+        while line.len() < 512_000 {
+            line.push_str("x=1;");
+        }
+        let mut col = Collector::default();
+        let start = std::time::Instant::now();
+        analyze_source_file(&line, "min.py", None, &mut col);
+        let elapsed = start.elapsed();
+        assert!(
+            elapsed < std::time::Duration::from_millis(500),
+            "512 KiB single-line Python took {elapsed:?}"
+        );
     }
 }

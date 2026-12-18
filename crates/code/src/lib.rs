@@ -145,6 +145,8 @@ pub(crate) fn validate_scip_doc(
     raw: &str,
 ) -> Option<(String, String)> {
     let norm = normalize_rel_path(raw).ok()?;
+    let guard = read::GuardCtx::new(root);
+    guard.not_excluded(&norm).ok()?;
     let mut cur = root.to_path_buf();
     let mut exists = true;
     let mut last_meta = None;
@@ -171,10 +173,12 @@ pub(crate) fn validate_scip_doc(
     if !meta.is_file() {
         return None;
     }
+    let canon_root = canon_root?;
     let canon_file = std::fs::canonicalize(&cur).ok()?;
-    if !canon_file.starts_with(canon_root?) {
+    if !canon_file.starts_with(canon_root) {
         return None;
     }
+    guard.canonical_not_excluded(canon_root, &canon_file).ok()?;
     // Bounded like every other hash of `files.sha256`: a path from the index may name a huge file (`""`: unknown).
     let sha = sync::hash_file(root, &norm).unwrap_or_default();
     Some((norm, sha))
@@ -519,3 +523,30 @@ pub use query::{
     SymbolSpan, enclosing_symbols, file_dependents, file_dependents_in, impact, lookup, lookup_in,
     lookup_summary, lookup_targeted, open_reader, outline, outline_in, unresolved,
 };
+
+#[cfg(test)]
+mod scip_guard_tests {
+    use super::*;
+
+    #[test]
+    fn validate_scip_doc_rejects_excluded_and_git_paths() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        std::fs::create_dir_all(root.join(".git")).unwrap();
+        std::fs::write(root.join(".git/config"), "[core]\n").unwrap();
+        std::fs::create_dir_all(root.join("secrets")).unwrap();
+        std::fs::write(root.join("secrets/key.rs"), "pub fn k() {}\n").unwrap();
+        std::fs::write(root.join(".env"), "SECRET=1\n").unwrap();
+        std::fs::write(root.join(".footnoteignore"), "secrets/\n.env\n").unwrap();
+
+        let canon = std::fs::canonicalize(root).ok();
+        assert!(validate_scip_doc(root, canon.as_deref(), ".git/config").is_none());
+        assert!(validate_scip_doc(root, canon.as_deref(), "GIT~1/config").is_none());
+        assert!(validate_scip_doc(root, canon.as_deref(), ".env").is_none());
+        assert!(validate_scip_doc(root, canon.as_deref(), "secrets/key.rs").is_none());
+        if cfg!(any(windows, target_os = "macos")) {
+            assert!(validate_scip_doc(root, canon.as_deref(), ".ENV").is_none());
+            assert!(validate_scip_doc(root, canon.as_deref(), "SECRETS/key.rs").is_none());
+        }
+    }
+}

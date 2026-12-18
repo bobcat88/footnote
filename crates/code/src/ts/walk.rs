@@ -12,8 +12,9 @@ pub(crate) fn load_footnote_ignore(root: &Path) -> ignore::gitignore::Gitignore 
     #[cfg(test)]
     IGNORE_LOADS.with(|c| c.set(c.get() + 1));
     let mut ig = ignore::gitignore::GitignoreBuilder::new(root);
+    let _ = ig.case_insensitive(cfg!(any(windows, target_os = "macos")));
     let ignore_path = root.join(IGNORE_FILE);
-    if ignore_path.is_file() {
+    if ignore_path.is_file() && !footnote_core::is_link(&ignore_path) {
         ig.add(ignore_path);
     }
     ig.build()
@@ -306,4 +307,48 @@ pub(crate) fn walk_candidates(root: &Path) -> Vec<String> {
     let mut out = found.into_inner().unwrap_or_default();
     out.sort();
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn load_footnote_ignore_case_insensitive_and_skips_symlink() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        std::fs::write(root.join(IGNORE_FILE), "secrets/\n.env\n").unwrap();
+        let ig = load_footnote_ignore(root);
+        if cfg!(any(windows, target_os = "macos")) {
+            assert!(
+                ig.matched_path_or_any_parents("SECRETS/key.rs", false)
+                    .is_ignore(),
+                "expected case-insensitive match for SECRETS/key.rs"
+            );
+            assert!(
+                ig.matched_path_or_any_parents(".ENV", false).is_ignore(),
+                "expected case-insensitive match for .ENV"
+            );
+        }
+
+        let sym_dir = tempfile::tempdir().unwrap();
+        let outside = sym_dir.path().join("outside_ignore");
+        std::fs::write(&outside, "src/\n").unwrap();
+        let link_root = sym_dir.path().join("repo");
+        std::fs::create_dir_all(&link_root).unwrap();
+        let ignore_link = link_root.join(IGNORE_FILE);
+        #[cfg(windows)]
+        let linked = std::os::windows::fs::symlink_file(&outside, &ignore_link).is_ok();
+        #[cfg(unix)]
+        let linked = std::os::unix::fs::symlink(&outside, &ignore_link).is_ok();
+        if linked {
+            let sym_ig = load_footnote_ignore(&link_root);
+            assert!(
+                !sym_ig
+                    .matched_path_or_any_parents("src/main.rs", false)
+                    .is_ignore(),
+                "symlinked .footnoteignore must be ignored"
+            );
+        }
+    }
 }

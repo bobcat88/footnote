@@ -321,7 +321,7 @@ fn apply_prepared_edit<'a>(
         .suffix(".tmp")
         .tempfile_in(parent)
         .with_context(|| format!("failed to create temp file for `{}`", pe.rel_path))?;
-    if let Ok(meta) = fs::metadata(&pe.abs_path) {
+    if let Ok(meta) = fs::symlink_metadata(&pe.abs_path) {
         let _ = tmp.as_file().set_permissions(meta.permissions());
     }
     tmp.write_all(&pe.new_bytes)
@@ -331,6 +331,7 @@ fn apply_prepared_edit<'a>(
     if let Some(hook) = fail_hook.as_mut() {
         hook(&format!("write:{}", pe.rel_path))?;
     }
+    validate_apply_path(root, canon_root, &pe.abs_path, true)?;
     persist_temp_file(tmp, &pe.abs_path)
         .with_context(|| format!("failed to replace edited file `{}`", pe.rel_path))?;
     rollback.edited_files.push(pe);
@@ -359,6 +360,7 @@ fn apply_prepared_create<'a>(
     rollback.created_files.push(&pc.abs_path);
     file.write_all(&pc.bytes)
         .and_then(|()| file.flush())
+        .and_then(|()| file.sync_all())
         .with_context(|| format!("failed writing created file `{}`", pc.rel_path))?;
     Ok(())
 }

@@ -463,12 +463,44 @@ pub fn plan_refactor(
     to: &str,
 ) -> Result<RefactorPlan> {
     let (root_str, canon_root) = check_root(root)?;
-    let graph = load_graph(db, root)?;
-    let plan = match kind {
-        RefactorKind::Rename => plan_rename(root, &root_str, &canon_root, &graph, target, to),
-        RefactorKind::Move => plan_move(root, &root_str, &canon_root, &graph, target, to),
-        RefactorKind::Dissolve => plan_dissolve(root, &root_str, &canon_root, &graph, target, to),
-    };
+    let mut pre_conflicts = Vec::new();
+    match kind {
+        RefactorKind::Move | RefactorKind::Dissolve => {
+            if let Err(c) = validate_repo_path(root, &canon_root, target, true) {
+                pre_conflicts.push(c);
+            }
+            if let Err(c) =
+                validate_repo_path(root, &canon_root, to, kind == RefactorKind::Dissolve)
+            {
+                pre_conflicts.push(c);
+            }
+        }
+        RefactorKind::Rename => {
+            if let crate::read::ReadTarget::Symbol {
+                file_filter: Some(filter),
+                ..
+            } = parse_symbol_query(target)
+                && let Err(c) = validate_repo_path(root, &canon_root, &filter, true)
+            {
+                pre_conflicts.push(c);
+            }
+        }
+    }
+    if !pre_conflicts.is_empty() {
+        sort_dedup_conflicts(&mut pre_conflicts);
+        return Ok(blocked_plan(kind, root_str, target, to, pre_conflicts));
+    }
+
+    let plan = (|| -> Result<RefactorPlan> {
+        let graph = load_graph(db, root)?;
+        match kind {
+            RefactorKind::Rename => plan_rename(root, &root_str, &canon_root, &graph, target, to),
+            RefactorKind::Move => plan_move(root, &root_str, &canon_root, &graph, target, to),
+            RefactorKind::Dissolve => {
+                plan_dissolve(root, &root_str, &canon_root, &graph, target, to)
+            }
+        }
+    })();
     plan.or_else(|e| match e.downcast_ref::<ParseDepthExceeded>() {
         Some(deep) => Ok(blocked_plan(
             kind,
@@ -496,5 +528,49 @@ pub(super) fn walk_ast<'a>(root: Node<'a>, mut visit: impl FnMut(Node<'a>) -> bo
         for ch in node.children(&mut cur) {
             stack.push(ch);
         }
+    }
+}
+
+#[cfg(test)]
+mod security_tests {
+    use super::*;
+
+    #[test]
+    fn plan_refactor_validates_inputs_before_ts_index_and_enforces_ast_depth() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        std::fs::create_dir_all(root.join("src")).unwrap();
+        let deep = format!(
+            "fn deep() {{ let x = {}1{}; }}",
+            "(".repeat(600),
+            ")".repeat(600)
+        );
+        std::fs::write(root.join("src/deep.rs"), deep).unwrap();
+        std::fs::write(root.join("src/lib.rs"), "pub fn foo() {}\n").unwrap();
+
+        // Invalid path must be rejected before ts::index runs on `src/deep.rs`.
+        let bad_move =
+            plan_refactor(None, root, RefactorKind::Move, "../outside.rs", "src/b.rs").unwrap();
+        assert!(!bad_move.safe, "expected blocked plan: {bad_move:?}");
+        assert!(
+            !bad_move.conflicts.is_empty()
+                && bad_move
+                    .conflicts
+                    .iter()
+                    .all(|c| c.kind != "parse_depth_exceeded"),
+            "expected path validation conflict before AST depth check: {:?}",
+            bad_move.conflicts
+        );
+
+        // Valid input on unindexed workspace with deep AST must return parse_depth_exceeded.
+        let deep_rename = plan_refactor(None, root, RefactorKind::Rename, "foo", "bar").unwrap();
+        assert!(
+            deep_rename
+                .conflicts
+                .iter()
+                .any(|c| c.kind == "parse_depth_exceeded"),
+            "expected parse_depth_exceeded: {:?}",
+            deep_rename.conflicts
+        );
     }
 }

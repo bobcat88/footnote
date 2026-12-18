@@ -89,6 +89,9 @@ fn varint(b: &[u8], i: &mut usize) -> Result<u64> {
         if shift > 63 {
             bail!("SCIP varint too long");
         }
+        if shift == 63 && x < 0x80 && x > 1 {
+            bail!("SCIP varint overflow");
+        }
         v |= u64::from(x & 0x7f) << shift;
         if x < 0x80 {
             return Ok(v);
@@ -183,11 +186,18 @@ impl Nums {
     /// Packed (one bytes field) or not (one varint per field).
     fn add(&mut self, v: &Value) -> Result<()> {
         match v {
-            Value::Int(x) => self.push(*x as i32),
+            Value::Int(x) => {
+                let n = i32::try_from(*x)
+                    .map_err(|_| anyhow::anyhow!("SCIP coordinate out of range"))?;
+                self.push(n);
+            }
             Value::Bytes(b) => {
                 let mut i = 0;
                 while i < b.len() {
-                    self.push(varint(b, &mut i)? as i32);
+                    let raw = varint(b, &mut i)?;
+                    let n = i32::try_from(raw)
+                        .map_err(|_| anyhow::anyhow!("SCIP coordinate out of range"))?;
+                    self.push(n);
                 }
             }
         }
@@ -244,6 +254,15 @@ fn symbol(b: &[u8]) -> Result<Symbol> {
 
 /// The documents of a SCIP `Index` (field 2); metadata and external symbols are not needed.
 pub fn read(index: &[u8]) -> Result<Vec<Document>> {
+    let max_alloc = index.len().saturating_mul(8).max(256 * 1024);
+    let mut used_alloc = 0usize;
+    let charge = |used: &mut usize, bytes: usize| -> Result<()> {
+        *used = used.saturating_add(bytes);
+        if *used > max_alloc {
+            bail!("SCIP index exceeds allocation budget");
+        }
+        Ok(())
+    };
     let mut docs = Vec::new();
     for f in fields(index) {
         let (f, v) = f?;
@@ -255,11 +274,32 @@ pub fn read(index: &[u8]) -> Result<Vec<Document>> {
             let (g, w) = g?;
             match (g, w) {
                 (1, Value::Bytes(p)) => doc.path = text(p).replace('\\', "/"),
-                (2, Value::Bytes(o)) => doc.occurrences.push(occurrence(o)?),
-                (3, Value::Bytes(s)) => doc.symbols.push(symbol(s)?),
+                (2, Value::Bytes(o)) => {
+                    let occ = occurrence(o)?;
+                    charge(
+                        &mut used_alloc,
+                        std::mem::size_of::<Occurrence>().saturating_add(occ.symbol.len()),
+                    )?;
+                    doc.occurrences.push(occ);
+                }
+                (3, Value::Bytes(s)) => {
+                    let sym = symbol(s)?;
+                    charge(
+                        &mut used_alloc,
+                        std::mem::size_of::<Symbol>()
+                            .saturating_add(sym.symbol.len())
+                            .saturating_add(sym.display_name.len())
+                            .saturating_add(sym.signature.len()),
+                    )?;
+                    doc.symbols.push(sym);
+                }
                 _ => {}
             }
         }
+        charge(
+            &mut used_alloc,
+            std::mem::size_of::<Document>().saturating_add(doc.path.len()),
+        )?;
         docs.push(doc);
     }
     Ok(docs)
@@ -402,5 +442,29 @@ mod tests {
         let roles = docs[0].occurrences[0].roles;
         assert_eq!(roles, DEFINITION | WRITE_ACCESS | READ_ACCESS);
         assert_eq!(roles & INTERNAL_ROLES_MASK, 0);
+    }
+
+    #[test]
+    fn varint_rejects_10th_byte_overflow() {
+        let mut buf = vec![0x80u8; 9];
+        buf.push(0x02);
+        let mut i = 0;
+        assert!(varint(&buf, &mut i).is_err());
+    }
+
+    #[test]
+    fn nums_rejects_negative_and_overflow_coordinates() {
+        let mut n = Nums::default();
+        assert!(n.add(&Value::Int(i32::MAX as u64 + 1)).is_err());
+        assert!(n.add(&Value::Int(u64::MAX)).is_err());
+    }
+
+    #[test]
+    fn read_rejects_empty_record_amplification() {
+        let mut payload = Vec::with_capacity(400_000);
+        for _ in 0..200_000 {
+            payload.extend_from_slice(&[2 << 3 | 2, 0]);
+        }
+        assert!(read(&payload).is_err());
     }
 }

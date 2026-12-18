@@ -2629,7 +2629,12 @@ fn carry(
         .occurrences
         .iter()
         .filter(|o| o.roles & scip::DEFINITION != 0)
-        .filter_map(|o| Some((o.range[0], new_line.get(o.symbol.as_str())? - o.range[0])))
+        .filter_map(|o| {
+            Some((
+                o.range[0],
+                new_line.get(o.symbol.as_str())?.saturating_sub(o.range[0]),
+            ))
+        })
         .collect();
     anchors.sort_unstable();
     let shift = |line: i32| -> i32 {
@@ -2637,7 +2642,7 @@ fn carry(
         let i = anchors.partition_point(|a| a.0 <= line);
         anchors.get(i.saturating_sub(1)).map_or(0, |a| a.1)
     };
-    let moved = |r: [i32; 4], d: i32| [r[0] + d, r[1], r[2] + d, r[3]];
+    let moved = |r: [i32; 4], d: i32| [r[0].saturating_add(d), r[1], r[2].saturating_add(d), r[3]];
     let lines: Vec<&str> = text.lines().collect();
     let names_word = |line: i32, name: &str| -> bool {
         let Some(l) = usize::try_from(line).ok().and_then(|i| lines.get(i)) else {
@@ -2661,7 +2666,7 @@ fn carry(
         };
         let d = shift(o.range[0]);
         // A module's definition can be the whole file (its own `read/`), with no name to look for.
-        if crate::kind(&o.symbol) != "module" && !names_word(o.range[0] + d, name) {
+        if crate::kind(&o.symbol) != "module" && !names_word(o.range[0].saturating_add(d), name) {
             lost.insert(o.symbol.clone());
             continue;
         }
@@ -3935,3 +3940,45 @@ mod tests {
 #[cfg(test)]
 #[path = "sync/phase_bench.rs"]
 mod phase_bench;
+
+#[cfg(test)]
+mod carry_overflow_tests {
+    use super::*;
+
+    #[test]
+    fn carry_saturates_extreme_i32_ranges() {
+        let known = scip::Document {
+            path: "a.rs".into(),
+            occurrences: vec![scip::Occurrence {
+                range: [i32::MIN, 0, i32::MIN, 1],
+                symbol: "demo 0.1.0 f().".into(),
+                roles: scip::DEFINITION,
+                enclosing: None,
+                ..Default::default()
+            }],
+            symbols: vec![scip::Symbol {
+                symbol: "demo 0.1.0 f().".into(),
+                display_name: "f".into(),
+                signature: "fn f()".into(),
+            }],
+            ..Default::default()
+        };
+        let parsed = scip::Document {
+            path: "a.rs".into(),
+            occurrences: vec![scip::Occurrence {
+                range: [i32::MAX, 0, i32::MAX, 1],
+                symbol: "local 0".into(),
+                roles: scip::DEFINITION,
+                enclosing: None,
+                ..Default::default()
+            }],
+            symbols: vec![],
+            ..Default::default()
+        };
+        let mut mapped = HashMap::new();
+        mapped.insert("local 0".into(), "demo 0.1.0 f().".into());
+        let mut keep = HashMap::new();
+        keep.insert("demo 0.1.0 f().".into(), "f".into());
+        let _ = carry(&known, &mapped, &keep, Some(&parsed), "fn f() {}");
+    }
+}

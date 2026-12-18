@@ -27,6 +27,17 @@ use std::{
 const MAX_INLINE_BYTES: usize = 10_000;
 const MAX_LINE_CHARS: usize = 200;
 
+fn is_git_segment(seg: &str) -> bool {
+    let name = seg.split(':').next().unwrap_or(seg);
+    let name = name.trim_end_matches(['.', ' ']).to_ascii_lowercase();
+    name == ".git" || name == "git~1"
+}
+
+fn has_git_segment(path: &Path) -> bool {
+    path.components()
+        .any(|c| is_git_segment(&c.as_os_str().to_string_lossy()))
+}
+
 #[derive(Default)]
 pub(crate) struct FootnoteIgnore {
     directories: HashMap<PathBuf, Option<Gitignore>>,
@@ -38,7 +49,7 @@ impl FootnoteIgnore {
         for parent in path.ancestors().skip(1) {
             if !self.directories.contains_key(parent) {
                 let file = parent.join(".footnoteignore");
-                let rules = file.is_file().then(|| {
+                let rules = (file.is_file() && !footnote_core::is_link(&file)).then(|| {
                     let mut builder = GitignoreBuilder::new(parent);
                     let _ = builder.case_insensitive(cfg!(any(windows, target_os = "macos")));
                     builder.add(file);
@@ -206,6 +217,9 @@ pub fn run(opts: &Options<'_>) -> Result<Value> {
     let absolute = std::path::absolute(opts.path)?;
     footnote_core::no_links(&absolute)
         .map_err(|e| anyhow::anyhow!("refusing to search {}: {e}", opts.path.display()))?;
+    if has_git_segment(&absolute) {
+        bail!("refusing to search git metadata: {}", opts.path.display());
+    }
     let is_file = opts.path.is_file();
     let mut errors = 0usize;
     if is_file {
@@ -288,6 +302,7 @@ pub fn run(opts: &Options<'_>) -> Result<Value> {
                 match entry {
                     Ok(e) => {
                         if footnote_core::is_link(e.path())
+                            || has_git_segment(e.path())
                             || e.file_type()
                                 .is_some_and(|ft| ignored.ignores(e.path(), ft.is_dir()))
                         {
@@ -509,5 +524,66 @@ mod tests {
         );
 
         let _ = std::fs::remove_file(&db);
+    }
+}
+
+#[cfg(test)]
+mod security_tests {
+    use super::*;
+
+    #[test]
+    fn grep_blocks_git_explicit_targets_and_symlink_ignore() {
+        let dir = tempfile::tempdir().unwrap();
+        let repo = dir.path().join("repo");
+        let git_dir = repo.join(".git");
+        std::fs::create_dir_all(&git_dir).unwrap();
+        let git_cfg = git_dir.join("config");
+        std::fs::write(&git_cfg, "[core]\n\tsecret_token = abc123\n").unwrap();
+
+        let file_res = run(&Options {
+            pattern: "secret_token",
+            path: &git_cfg,
+            glob: None,
+            ignore_case: false,
+            fixed_strings: true,
+            limit: 10,
+            json: true,
+        });
+        assert!(
+            file_res.is_err(),
+            "explicit .git/config target must be refused"
+        );
+
+        let dir_res = run(&Options {
+            pattern: "secret_token",
+            path: &git_dir,
+            glob: None,
+            ignore_case: false,
+            fixed_strings: true,
+            limit: 10,
+            json: true,
+        });
+        assert!(
+            dir_res.is_err(),
+            "explicit .git directory target must be refused"
+        );
+
+        let outside = dir.path().join("outside_ignore");
+        std::fs::write(&outside, "*.rs\n").unwrap();
+        let link_repo = dir.path().join("link_repo");
+        std::fs::create_dir_all(&link_repo).unwrap();
+        let ignore_link = link_repo.join(".footnoteignore");
+        #[cfg(windows)]
+        let linked = std::os::windows::fs::symlink_file(&outside, &ignore_link).is_ok();
+        #[cfg(unix)]
+        let linked = std::os::unix::fs::symlink(&outside, &ignore_link).is_ok();
+        if linked {
+            let target = link_repo.join("main.rs");
+            std::fs::write(&target, "fn main() {}\n").unwrap();
+            assert!(
+                !FootnoteIgnore::default().ignores(&target, false),
+                "symlinked .footnoteignore must not be loaded"
+            );
+        }
     }
 }
