@@ -1,11 +1,8 @@
-use crate::support;
-use assert_cmd::Command;
+use crate::{common, support};
 use serde_json::Value;
 use std::{fs, path::Path};
 fn run(db: &Path, args: &[&str]) -> Value {
-    let output = Command::new(assert_cmd::cargo::cargo_bin!("footnote"))
-        .arg("--db")
-        .arg(db)
+    let output = common::cli_cmd_for_db(db)
         .args(args)
         .assert()
         .success()
@@ -75,9 +72,7 @@ fn hybrid_and_fts_search_keep_personal_chunks_out_of_generic_results() {
         {"scope":"personal","kind":"fact","observed_at":"2026-11-23","text":"Synthetic fluorite private calibration details."},
         {"scope":"fixture","kind":"fact","observed_at":"2026-11-23","text":"Public fluorite calibration example."}
     ]);
-    Command::new(assert_cmd::cargo::cargo_bin!("footnote"))
-        .arg("--db")
-        .arg(&db)
+    common::cli_cmd_for_db(&db)
         .args(["remember", "--model", model])
         .write_stdin(input.to_string())
         .assert()

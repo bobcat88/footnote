@@ -1,4 +1,4 @@
-use crate::support;
+use crate::{common, support};
 use assert_cmd::Command;
 use serde_json::Value;
 use std::{
@@ -7,8 +7,8 @@ use std::{
     sync::OnceLock,
 };
 fn cmd(db: &Path, args: &[&str]) -> Command {
-    let mut c = Command::new(assert_cmd::cargo::cargo_bin!("footnote"));
-    c.arg("--db").arg(db).args(args);
+    let mut c = common::cli_cmd_for_db(db);
+    c.args(args);
     c
 }
 fn run(db: &Path, args: &[&str]) -> Value {

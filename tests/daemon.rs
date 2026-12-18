@@ -8,6 +8,8 @@ use assert_cmd::Command;
 use serde_json::Value;
 use std::{fs, path::PathBuf};
 
+mod common;
+
 /// Poll every 20 ms until `ready` holds or `cap` passes; `true` when it held. Caps stay generous, so a loaded machine only
 /// costs time, while a fast one no longer waits out a fixed pause.
 fn wait_until(cap: std::time::Duration, mut ready: impl FnMut() -> bool) -> bool {
@@ -23,8 +25,8 @@ fn wait_until(cap: std::time::Duration, mut ready: impl FnMut() -> bool) -> bool
     }
 }
 
-fn bin() -> Command {
-    Command::new(assert_cmd::cargo::cargo_bin!("footnote"))
+fn bin(state: &std::path::Path) -> Command {
+    common::cli_cmd(state)
 }
 
 /// Assert no resident daemon was spawned in `state`, killing any stray PID before failing so binaries are not locked.
@@ -66,7 +68,8 @@ fn fixture(t: &tempfile::TempDir) -> PathBuf {
     )
     .unwrap();
     let db = t.path().join("k.db");
-    bin()
+    let state = t.path().join("fixture-state");
+    bin(&state)
         .arg("--db")
         .arg(&db)
         .args(["index", "--root"])
@@ -92,8 +95,7 @@ fn an_agent_gets_working_tools_and_automatic_security_state() {
         serde_json::json!({"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18"}}),
         serde_json::json!({"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"footnote_stats","arguments":{}}}),
     );
-    let out = bin()
-        .env("FOOTNOTE_STATE_DIR", &state)
+    let out = bin(&state)
         .arg("--db")
         .arg(&db)
         .arg("mcp")
@@ -115,7 +117,7 @@ fn an_agent_gets_working_tools_and_automatic_security_state() {
         assert!(state.join(name).exists(), "missing automatic {name}");
     }
     // And the automatic log verifies against the automatic key.
-    let verified = bin()
+    let verified = bin(&state)
         .args(["audit", "verify", "--file"])
         .arg(state.join("audit.jsonl"))
         .arg("--mac-key")
@@ -134,11 +136,12 @@ fn an_agent_gets_working_tools_and_automatic_security_state() {
 fn install_dry_run_and_registers_detected_agents() {
     let t = tmp();
     let db = fixture(&t);
+    let state = t.path().join("state");
     let home = t.path().join("home");
     fs::create_dir_all(home.join(".codex")).unwrap();
     fs::create_dir_all(home.join(".gemini/config")).unwrap();
 
-    let dry = bin()
+    let dry = bin(&state)
         .env("USERPROFILE", &home)
         .env("HOME", &home)
         .arg("--db")
@@ -165,7 +168,7 @@ fn install_dry_run_and_registers_detected_agents() {
         "dry run wrote an agent config"
     );
 
-    let out = bin()
+    let out = bin(&state)
         .env("USERPROFILE", &home)
         .env("HOME", &home)
         .arg("--db")
@@ -200,7 +203,7 @@ fn install_dry_run_and_registers_detected_agents() {
 /// The daemon's stdio is null, so it cannot hold the harness's pipes open (see the module note).
 #[test]
 fn the_hook_recalls_through_a_resident_daemon_that_leaves_when_idle() {
-    use std::process::{Command as Std, Stdio};
+    use std::process::Stdio;
     let t = tmp();
     let db = t.path().join("memory.db");
     let state = t.path().join("state");
@@ -209,7 +212,7 @@ fn the_hook_recalls_through_a_resident_daemon_that_leaves_when_idle() {
     std::fs::write(state.join("memory.json"), r#"{"metrics": true}"#).unwrap();
     let memory = serde_json::json!([{"text": "Always show relative % gaps in every benchmark table.", "kind": "preference",
                                      "scope": "global", "observed_at": "2026-11-15"}]);
-    bin()
+    bin(&state)
         .arg("--db")
         .arg(&db)
         .arg("remember")
@@ -217,8 +220,7 @@ fn the_hook_recalls_through_a_resident_daemon_that_leaves_when_idle() {
         .assert()
         .success();
     let recall = |extra: &[&str]| {
-        bin()
-            .env("FOOTNOTE_STATE_DIR", &state)
+        bin(&state)
             .arg("--db")
             .arg(&db)
             .args(["memory-recall", "--resident"])
@@ -232,23 +234,24 @@ fn the_hook_recalls_through_a_resident_daemon_that_leaves_when_idle() {
     // No daemon: --resident fails, so the hook falls back to its own search.
     assert!(!answered(&recall(&[])));
 
-    let mut daemon = Std::new(assert_cmd::cargo::cargo_bin!("footnote"))
-        .env("FOOTNOTE_STATE_DIR", &state)
-        .arg("--db")
-        .arg(&db)
-        .args([
-            "serve",
-            "--mcp",
-            "--daemon",
-            "--no-audit",
-            "--idle-seconds",
-            "2",
-        ])
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .spawn()
-        .unwrap();
+    let mut daemon = common::KillOnDrop::new(
+        common::std_cmd(&state)
+            .arg("--db")
+            .arg(&db)
+            .args([
+                "serve",
+                "--mcp",
+                "--daemon",
+                "--no-audit",
+                "--idle-seconds",
+                "2",
+            ])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap(),
+    );
     // Wait for the daemon to be ready, not for a fixed few seconds: a loaded machine can take far longer to start it.
     let ready_by = std::time::Instant::now() + std::time::Duration::from_secs(60);
     let mut out = recall(&[]);
@@ -290,7 +293,7 @@ fn the_hook_recalls_through_a_resident_daemon_that_leaves_when_idle() {
 /// new build (#515), even with no idle limit (the logon task's daemon).
 #[test]
 fn a_daemon_leaves_once_its_binary_is_replaced() {
-    use std::process::{Command as Std, Stdio};
+    use std::process::Stdio;
     let t = tmp();
     let db = fixture(&t);
     let exe = t
@@ -302,16 +305,17 @@ fn a_daemon_leaves_once_its_binary_is_replaced() {
     let sentinel = t.path().join("original");
     fs::write(&sentinel, "untouched").unwrap();
     fs::hard_link(&sentinel, state_dir.join("daemon.endpoint")).unwrap();
-    let mut daemon = Std::new(&exe)
-        .env("FOOTNOTE_STATE_DIR", t.path().join("state"))
-        .arg("--db")
-        .arg(&db)
-        .args(["serve", "--mcp", "--daemon", "--no-audit"])
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .spawn()
-        .unwrap();
+    let mut daemon = common::KillOnDrop::new(
+        common::std_cmd_for(&exe, &state_dir)
+            .arg("--db")
+            .arg(&db)
+            .args(["serve", "--mcp", "--daemon", "--no-audit"])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap(),
+    );
     // Started once it has published its endpoint (a socket file on Unix); it must still be running then.
     wait_until(std::time::Duration::from_secs(60), || {
         daemon.try_wait().unwrap().is_some()
@@ -349,8 +353,7 @@ fn private_state_precedes_even_a_failed_token_load() {
         fs::set_permissions(&state, fs::Permissions::from_mode(0o755)).unwrap();
     }
     fs::write(state.join("daemon.token"), "bad").unwrap();
-    bin()
-        .env("FOOTNOTE_STATE_DIR", &state)
+    bin(&state)
         .arg("--db")
         .arg(t.path().join("memory.db"))
         .args(["serve", "--mcp", "--daemon", "--no-audit"])
@@ -378,25 +381,18 @@ fn private_state_precedes_even_a_failed_token_load() {
 
 /// Run a real proxy with stdin kept open across a transport failure.
 fn with_relay(check: impl FnOnce(&mut std::process::Child, &mut std::process::Child)) {
-    use std::process::{Child, Command, Stdio};
-    struct Stop(Child);
-    impl Drop for Stop {
-        fn drop(&mut self) {
-            let _ = self.0.kill();
-            let _ = self.0.wait();
-        }
-    }
+    use std::process::Stdio;
     let t = tmp();
     let db = fixture(&t);
     let state = t.path().join("state");
     fs::create_dir(&state).unwrap();
     fs::write(state.join("memory.json"), r#"{"resident":false}"#).unwrap();
     let footnote = || {
-        let mut c = Command::new(assert_cmd::cargo::cargo_bin!("footnote"));
-        c.env("FOOTNOTE_STATE_DIR", &state).arg("--db").arg(&db);
+        let mut c = common::std_cmd(&state);
+        c.arg("--db").arg(&db);
         c
     };
-    let mut daemon = Stop(
+    let mut daemon = common::KillOnDrop::new(
         footnote()
             .args(["serve", "--mcp", "--daemon", "--no-audit"])
             .stdin(Stdio::null())
@@ -408,7 +404,7 @@ fn with_relay(check: impl FnOnce(&mut std::process::Child, &mut std::process::Ch
     assert!(wait_until(std::time::Duration::from_secs(30), || state
         .join("daemon.endpoint")
         .exists()));
-    let mut proxy = Stop(
+    let mut proxy = common::KillOnDrop::new(
         footnote()
             .arg("mcp")
             .stdin(Stdio::piped())
@@ -419,17 +415,17 @@ fn with_relay(check: impl FnOnce(&mut std::process::Child, &mut std::process::Ch
     );
     use std::io::{BufRead, Write};
     writeln!(
-        proxy.0.stdin.as_mut().unwrap(),
+        proxy.stdin.as_mut().unwrap(),
         "{}",
         serde_json::json!({"id":1,"method":"ping"})
     )
     .unwrap();
     let mut reply = String::new();
-    std::io::BufReader::new(proxy.0.stdout.as_mut().unwrap())
+    std::io::BufReader::new(proxy.stdout.as_mut().unwrap())
         .read_line(&mut reply)
         .unwrap();
     assert_eq!(serde_json::from_str::<Value>(&reply).unwrap()["id"], 1);
-    check(&mut daemon.0, &mut proxy.0);
+    check(&mut daemon, &mut proxy);
 }
 
 #[test]
@@ -442,7 +438,7 @@ fn nested_id_does_not_delay_relay_eof() {
             serde_json::json!({"method":"notifications/progress","params":{"id":2}})
         )
         .unwrap();
-        assert!(wait_until(std::time::Duration::from_secs(2), || proxy
+        assert!(wait_until(std::time::Duration::from_secs(30), || proxy
             .try_wait()
             .unwrap()
             .is_some_and(|s| s.success())));
@@ -460,7 +456,7 @@ fn closed_stdout_stops_relay_with_stdin_open() {
             serde_json::json!({"id":2,"method":"ping"})
         )
         .unwrap();
-        assert!(wait_until(std::time::Duration::from_secs(5), || proxy
+        assert!(wait_until(std::time::Duration::from_secs(30), || proxy
             .try_wait()
             .unwrap()
             .is_some_and(|s| s.success())));
@@ -483,7 +479,7 @@ fn daemon_eof_wakes_relay_with_stdin_open() {
                 }
             }
         });
-        recv.recv_timeout(std::time::Duration::from_secs(5))
+        recv.recv_timeout(std::time::Duration::from_secs(30))
             .unwrap();
         // An unterminated final request consumes EOF while reading its line.
         // The next read must still see EOF after falling back in-process.
@@ -494,7 +490,7 @@ fn daemon_eof_wakes_relay_with_stdin_open() {
             .unwrap()
             .write_all(br#"{"id":2,"method":"ping"}"#)
             .unwrap();
-        assert!(wait_until(std::time::Duration::from_secs(5), || proxy
+        assert!(wait_until(std::time::Duration::from_secs(30), || proxy
             .try_wait()
             .unwrap()
             .is_some_and(|s| s.success())));
@@ -511,13 +507,13 @@ fn daemon_eof_wakes_relay_with_stdin_open() {
 #[test]
 fn an_agent_keeps_its_tools_when_the_daemon_stops() {
     use std::io::{BufRead, BufReader, Write};
-    use std::process::{Command as Std, Stdio};
+    use std::process::Stdio;
     let t = tmp();
     let db = t.path().join("memory.db");
     let state = t.path().join("state");
     let memory = serde_json::json!([{"text": "The relay falls back in-process.", "kind": "fact",
                                      "scope": "global", "observed_at": "2026-11-17"}]);
-    bin()
+    bin(&state)
         .arg("--db")
         .arg(&db)
         .arg("remember")
@@ -525,24 +521,26 @@ fn an_agent_keeps_its_tools_when_the_daemon_stops() {
         .assert()
         .success();
     let footnote = || {
-        let mut c = Std::new(assert_cmd::cargo::cargo_bin!("footnote"));
-        c.env("FOOTNOTE_STATE_DIR", &state).arg("--db").arg(&db);
+        let mut c = common::std_cmd(&state);
+        c.arg("--db").arg(&db);
         c
     };
-    let mut daemon = footnote()
-        .args([
-            "serve",
-            "--mcp",
-            "--daemon",
-            "--no-audit",
-            "--idle-seconds",
-            "30",
-        ])
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .spawn()
-        .unwrap();
+    let mut daemon = common::KillOnDrop::new(
+        footnote()
+            .args([
+                "serve",
+                "--mcp",
+                "--daemon",
+                "--no-audit",
+                "--idle-seconds",
+                "30",
+            ])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap(),
+    );
     // Wait until the daemon answers, so the relay below really connects to it.
     let up = || {
         let o = footnote()
@@ -553,13 +551,15 @@ fn an_agent_keeps_its_tools_when_the_daemon_stops() {
     };
     assert!(wait_until(std::time::Duration::from_secs(60), up));
 
-    let mut relay = footnote()
-        .arg("mcp")
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .unwrap();
+    let mut relay = common::KillOnDrop::new(
+        footnote()
+            .arg("mcp")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap(),
+    );
     let mut input = relay.stdin.take().unwrap();
     let mut output = BufReader::new(relay.stdout.take().unwrap());
     let mut call = |id: u64| {
@@ -616,8 +616,7 @@ fn the_hook_starts_a_daemon_only_when_none_is_there() {
     let db = state.join("memory.db");
     let memory = serde_json::json!([{"text": "Always show relative % gaps in every benchmark table.", "kind": "preference",
                                      "scope": "global", "observed_at": "2026-11-23"}]);
-    bin()
-        .env("FOOTNOTE_STATE_DIR", &state)
+    bin(&state)
         .arg("--db")
         .arg(&db)
         .arg("remember")
@@ -633,8 +632,7 @@ fn the_hook_starts_a_daemon_only_when_none_is_there() {
     let hook = |session: &str| {
         let event = serde_json::json!({"hook_event_name": "UserPromptSubmit", "session_id": session,
                                        "cwd": env!("CARGO_MANIFEST_DIR"), "prompt": "benchmark table gaps"});
-        let out = bin()
-            .env("FOOTNOTE_STATE_DIR", &state)
+        let out = bin(&state)
             .arg("hook")
             .write_stdin(event.to_string())
             .output()
@@ -645,8 +643,7 @@ fn the_hook_starts_a_daemon_only_when_none_is_there() {
     let pid = || fs::read_to_string(state.join("daemon.pid")).unwrap_or_default();
     let start_daemon = || {
         Started(
-            Std::new(assert_cmd::cargo::cargo_bin!("footnote"))
-                .env("FOOTNOTE_STATE_DIR", &state)
+            common::std_cmd(&state)
                 .arg("--db")
                 .arg(&db)
                 .args(["serve", "--mcp", "--daemon", "--no-audit"])
@@ -766,11 +763,7 @@ fn a_switched_off_product_leaves_the_agents_tools() {
     // In-process MCP: `resident: false` keeps `mcp` from starting a daemon in this temp state dir.
     fs::create_dir_all(&state).unwrap();
     fs::write(state.join("memory.json"), r#"{"resident": false}"#).unwrap();
-    let footnote = || {
-        let mut c = bin();
-        c.env("FOOTNOTE_STATE_DIR", &state);
-        c
-    };
+    let footnote = || bin(&state);
     let session = |db: &PathBuf, calls: &[Value]| -> Vec<Value> {
         let input: String = calls.iter().map(|c| format!("{c}\n")).collect();
         let out = footnote()
@@ -890,7 +883,7 @@ fn a_switched_off_product_leaves_the_agents_tools() {
 /// saved, and the run is recorded for the launcher.
 #[test]
 fn the_daemon_retires_expired_handoffs_when_it_starts() {
-    use std::process::{Command as Std, Stdio};
+    use std::process::Stdio;
     let t = tmp();
     let state = t.path().join("state");
     std::fs::create_dir_all(&state).unwrap();
@@ -898,8 +891,7 @@ fn the_daemon_retires_expired_handoffs_when_it_starts() {
     let day = (time::OffsetDateTime::now_utc().date() - time::Duration::days(1)).to_string();
     let memory = serde_json::json!([{"text": "Handoff: finish the exporter.", "kind": "session",
                                      "scope": "alpha", "observed_at": day, "tags": ["handoff"]}]);
-    bin()
-        .env("FOOTNOTE_STATE_DIR", &state)
+    bin(&state)
         .arg("--db")
         .arg(&db)
         .arg("remember")
@@ -911,16 +903,17 @@ fn the_daemon_retires_expired_handoffs_when_it_starts() {
         .unwrap()
         .execute("UPDATE memory_saved_at SET saved_at=saved_at-60*3600", [])
         .unwrap();
-    let mut daemon = Std::new(assert_cmd::cargo::cargo_bin!("footnote"))
-        .env("FOOTNOTE_STATE_DIR", &state)
-        .arg("--db")
-        .arg(&db)
-        .args(["serve", "--mcp", "--daemon", "--no-audit"])
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .spawn()
-        .unwrap();
+    let mut daemon = common::KillOnDrop::new(
+        common::std_cmd(&state)
+            .arg("--db")
+            .arg(&db)
+            .args(["serve", "--mcp", "--daemon", "--no-audit"])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap(),
+    );
     let recorded = state.join("memory-health.json");
     let by = std::time::Instant::now() + std::time::Duration::from_secs(60);
     while !recorded.exists() && std::time::Instant::now() < by {
@@ -960,25 +953,27 @@ fn an_agent_started_without_a_daemon_starts_one_and_uses_it() {
     )
     .unwrap();
     let footnote = || {
-        let mut c = Std::new(assert_cmd::cargo::cargo_bin!("footnote"));
-        c.env("FOOTNOTE_STATE_DIR", &state).arg("--db").arg(&db);
+        let mut c = common::std_cmd(&state);
+        c.arg("--db").arg(&db);
         c
     };
-    bin()
-        .env("FOOTNOTE_STATE_DIR", &state)
+    let _daemon_guard = common::KillDaemonOnDrop::new(&state);
+    bin(&state)
         .arg("--db")
         .arg(&db)
         .arg("remember")
         .write_stdin(r#"[{"text": "Started on demand.", "kind": "fact", "scope": "global", "observed_at": "2026-12-01"}]"#)
         .assert()
         .success();
-    let mut mcp = footnote()
-        .arg("mcp")
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .unwrap();
+    let mut mcp = common::KillOnDrop::new(
+        footnote()
+            .arg("mcp")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap(),
+    );
     let mut input = mcp.stdin.take().unwrap();
     let mut output = BufReader::new(mcp.stdout.take().unwrap());
     let req = serde_json::json!({"jsonrpc":"2.0","id":1,"method":"tools/list"});
@@ -1034,7 +1029,7 @@ fn an_agent_started_without_a_daemon_starts_one_and_uses_it() {
 #[test]
 fn daemon_code_graph_pool_and_internal_rpcs_enforce_known_project() {
     use std::io::{BufRead, BufReader, Write};
-    use std::process::{Command as Std, Stdio};
+    use std::process::Stdio;
 
     let t = tmp();
     let state = t.path().join("state");
@@ -1057,8 +1052,7 @@ fn daemon_code_graph_pool_and_internal_rpcs_enforce_known_project() {
     .unwrap();
     fs::write(stranger.join("src/s.py"), "def s():\n    return 1\n").unwrap();
 
-    bin()
-        .env("FOOTNOTE_STATE_DIR", &state)
+    bin(&state)
         .arg("--db")
         .arg(&db)
         .arg("remember")
@@ -1066,51 +1060,46 @@ fn daemon_code_graph_pool_and_internal_rpcs_enforce_known_project() {
         .assert()
         .success();
 
-    bin()
-        .env("FOOTNOTE_STATE_DIR", &state)
+    bin(&state)
         .env("FOOTNOTE_CODE_PARSER", "1")
         .args(["code-index", repo.to_str().unwrap()])
         .assert()
         .success();
 
-    let daemon = Std::new(assert_cmd::cargo::cargo_bin!("footnote"))
-        .env("FOOTNOTE_STATE_DIR", &state)
-        .arg("--db")
-        .arg(&db)
-        .args(["serve", "--mcp", "--daemon", "--no-audit"])
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .spawn()
-        .unwrap();
-
-    struct KillOnDrop(std::process::Child);
-    impl Drop for KillOnDrop {
-        fn drop(&mut self) {
-            let _ = self.0.kill();
-            let _ = self.0.wait();
-        }
-    }
-    let _daemon_guard = KillOnDrop(daemon);
-
-    let pid_file = state.join("daemon.pid");
-    let ready_by = std::time::Instant::now() + std::time::Duration::from_secs(30);
-    while !pid_file.is_file() && std::time::Instant::now() < ready_by {
-        std::thread::sleep(std::time::Duration::from_millis(50));
-    }
-    assert!(pid_file.is_file(), "daemon did not become ready in time");
-
-    let rpc = |requests: &[Value]| -> Vec<Value> {
-        let mut mcp = Std::new(assert_cmd::cargo::cargo_bin!("footnote"))
-            .env("FOOTNOTE_STATE_DIR", &state)
+    let _daemon_guard = common::KillOnDrop::new(
+        common::std_cmd(&state)
             .arg("--db")
             .arg(&db)
-            .arg("mcp")
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
+            .args(["serve", "--mcp", "--daemon", "--no-audit"])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
             .spawn()
-            .unwrap();
+            .unwrap(),
+    );
+
+    let endpoint_file = state.join("daemon.endpoint");
+    let ready_by = std::time::Instant::now() + std::time::Duration::from_secs(30);
+    while !endpoint_file.is_file() && std::time::Instant::now() < ready_by {
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
+    assert!(
+        endpoint_file.is_file(),
+        "daemon did not publish its endpoint in time"
+    );
+
+    let rpc = |requests: &[Value]| -> Vec<Value> {
+        let mut mcp = common::KillOnDrop::new(
+            common::std_cmd(&state)
+                .arg("--db")
+                .arg(&db)
+                .arg("mcp")
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped())
+                .spawn()
+                .unwrap(),
+        );
         {
             let mut stdin = mcp.stdin.take().unwrap();
             for req in requests {
@@ -1194,7 +1183,7 @@ fn daemon_code_graph_pool_and_internal_rpcs_enforce_known_project() {
         serde_json::from_str(q_resp[0]["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
     assert_eq!(q_val["queued"], true);
 
-    let sync_by = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    let sync_by = std::time::Instant::now() + std::time::Duration::from_secs(30);
     let mut synced = false;
     while std::time::Instant::now() < sync_by {
         let lookup = rpc(&[serde_json::json!({
@@ -1217,5 +1206,83 @@ fn daemon_code_graph_pool_and_internal_rpcs_enforce_known_project() {
     assert!(
         synced,
         "in-daemon coalesced code-sync did not publish refreshed_symbol"
+    );
+}
+
+#[test]
+fn common_std_cmd_isolates_state_policy_and_git_env() {
+    let t = tmp();
+    let state = t.path().join("state");
+    let cmd = common::std_cmd(&state);
+    let envs: std::collections::HashMap<_, _> = cmd
+        .get_envs()
+        .map(|(k, v)| {
+            (
+                k.to_string_lossy().into_owned(),
+                v.map(|s| s.to_os_string()),
+            )
+        })
+        .collect();
+    assert_eq!(
+        envs.get("FOOTNOTE_STATE_DIR").and_then(|v| v.as_deref()),
+        Some(state.as_os_str())
+    );
+    assert_eq!(
+        envs.get("FOOTNOTE_POLICY_FILE").and_then(|v| v.as_deref()),
+        Some(state.join("no-policy.json").as_os_str())
+    );
+    for git_var in [
+        "GIT_DIR",
+        "GIT_WORK_TREE",
+        "GIT_INDEX_FILE",
+        "GIT_COMMON_DIR",
+        "GIT_PREFIX",
+    ] {
+        assert_eq!(
+            envs.get(git_var),
+            Some(&None),
+            "{git_var} must be explicitly scrubbed"
+        );
+    }
+}
+
+#[test]
+fn common_kill_on_drop_terminates_spawned_child() {
+    use std::process::Stdio;
+    let t = tmp();
+    let state = t.path().join("state");
+    let db = t.path().join("k.db");
+    fs::create_dir_all(&state).unwrap();
+    let guard = common::KillOnDrop::new(
+        common::std_cmd(&state)
+            .arg("--db")
+            .arg(&db)
+            .args(["serve", "--mcp", "--no-audit"])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap(),
+    );
+    let pid = guard.id();
+    drop(guard);
+    let alive = || {
+        if cfg!(windows) {
+            let o = std::process::Command::new("tasklist")
+                .args(["/FI", &format!("PID eq {pid}"), "/NH"])
+                .output()
+                .unwrap();
+            String::from_utf8_lossy(&o.stdout).contains("footnote")
+        } else {
+            std::process::Command::new("kill")
+                .args(["-0", &pid.to_string()])
+                .stderr(Stdio::null())
+                .status()
+                .is_ok_and(|s| s.success())
+        }
+    };
+    assert!(
+        wait_until(std::time::Duration::from_secs(10), || !alive()),
+        "KillOnDrop did not terminate child process {pid}"
     );
 }

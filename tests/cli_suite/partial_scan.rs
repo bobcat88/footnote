@@ -1,4 +1,4 @@
-use assert_cmd::Command;
+use crate::common;
 use serde_json::Value;
 use std::fs;
 
@@ -19,9 +19,8 @@ fn stats_status_and_corpora_report_a_partial_scan_until_it_completes() {
     let r = root.to_str().unwrap();
 
     let footnote = || {
-        let mut c = Command::new(assert_cmd::cargo::cargo_bin!("footnote"));
-        c.env("FOOTNOTE_STATE_DIR", &state)
-            .env("FOOTNOTE_NO_LIVE_FETCH", "1");
+        let mut c = common::cli_cmd(&state);
+        c.env("FOOTNOTE_NO_LIVE_FETCH", "1");
         c
     };
     let run = |args: &[&str]| -> Value {

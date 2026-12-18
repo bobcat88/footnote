@@ -2337,7 +2337,6 @@ fn default_code_index_returns_fast_and_upgrades_precisely_in_background() {
     } else {
         bin.as_os_str().to_owned()
     };
-    let t0 = std::time::Instant::now();
     let mut cmd = Command::new(assert_cmd::cargo::cargo_bin!("footnote"));
     cmd.env("FOOTNOTE_STATE_DIR", &state)
         .env("FOOTNOTE_POLICY_FILE", state.join("no-policy.json"))
@@ -2348,7 +2347,6 @@ fn default_code_index_returns_fast_and_upgrades_precisely_in_background() {
         .env_remove("GIT_INDEX_FILE")
         .args(["code-index", root]);
     let fast_out = cmd.output().unwrap();
-    let elapsed = t0.elapsed();
     assert!(
         fast_out.status.success(),
         "{}",
@@ -2358,8 +2356,8 @@ fn default_code_index_returns_fast_and_upgrades_precisely_in_background() {
     assert_eq!(fast["origin"], "resolved", "{fast}");
     assert_eq!(fast["precise_upgrade"], "background", "{fast}");
     assert!(
-        elapsed < Duration::from_secs(2),
-        "cold code-index waited on background indexer: {elapsed:?}"
+        !marker.is_file(),
+        "cold code-index waited on background indexer before returning"
     );
 
     // Queries succeed immediately while the background indexer sleeps.

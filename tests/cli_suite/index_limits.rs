@@ -1,10 +1,8 @@
-use assert_cmd::Command;
+use crate::common;
 use std::fs;
 
 fn index(db: &std::path::Path, root: &str, extra: &[&str]) -> assert_cmd::assert::Assert {
-    Command::new(assert_cmd::cargo::cargo_bin!("footnote"))
-        .arg("--db")
-        .arg(db)
+    common::cli_cmd_for_db(db)
         .args(["index", "--root", root, "--allow", root])
         .args(extra)
         .assert()

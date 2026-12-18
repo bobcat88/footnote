@@ -1,10 +1,8 @@
+use crate::common;
+#[cfg(windows)]
 use assert_cmd::Command;
 use serde_json::Value;
 use std::fs;
-
-fn bin() -> std::path::PathBuf {
-    assert_cmd::cargo::cargo_bin!("footnote").to_path_buf()
-}
 
 #[test]
 fn grep_respects_footnoteignore_on_walks_direct_files_and_globs() {
@@ -28,9 +26,8 @@ fn grep_respects_footnoteignore_on_walks_direct_files_and_globs() {
     }
 
     let search = |path: &Path, glob: Option<&str>| {
-        let mut cmd = Command::new(bin());
-        cmd.env("FOOTNOTE_STATE_DIR", dir.path().join("state"))
-            .args(["grep", "synthetic_marker"])
+        let mut cmd = common::cli_cmd(&dir.path().join("state"));
+        cmd.args(["grep", "synthetic_marker"])
             .arg(path)
             .arg("--json");
         if let Some(glob) = glob {
@@ -72,8 +69,7 @@ fn grep_respects_footnoteignore_on_walks_direct_files_and_globs() {
         .assert()
         .success();
     for forbidden in [alias.join("file.txt"), alias.clone()] {
-        let out = Command::new(bin())
-            .env("FOOTNOTE_STATE_DIR", dir.path().join("state"))
+        let out = common::cli_cmd(&dir.path().join("state"))
             .args(["grep", "synthetic_marker"])
             .arg(&forbidden)
             .output()
@@ -112,16 +108,14 @@ fn grep_honors_gitignore_annotates_symbols_and_spills_overflow_to_handle() {
     fs::write(repo.join("src/blob.bin"), b"\x00magic_marker\x00").unwrap();
 
     // Index with Footnote Code so `footnote grep` annotates matches with enclosing symbols
-    Command::new(bin())
-        .env("FOOTNOTE_STATE_DIR", &state)
+    common::cli_cmd(&state)
         .args(["code-index"])
         .arg(&repo)
         .assert()
         .success();
 
     // 1. JSON mode with symbol annotations & .gitignore pruning
-    let out = Command::new(bin())
-        .env("FOOTNOTE_STATE_DIR", &state)
+    let out = common::cli_cmd(&state)
         .args(["grep", "magic_marker"])
         .arg(&repo)
         .arg("--json")
@@ -146,8 +140,7 @@ fn grep_honors_gitignore_annotates_symbols_and_spills_overflow_to_handle() {
     );
 
     // 2. Compact text mode with --limit 2 spills full output to `footnote output <id>`
-    let out2 = Command::new(bin())
-        .env("FOOTNOTE_STATE_DIR", &state)
+    let out2 = common::cli_cmd(&state)
         .args(["grep", "magic_marker"])
         .arg(&repo)
         .args(["--limit", "2"])
@@ -169,8 +162,7 @@ fn grep_honors_gitignore_annotates_symbols_and_spills_overflow_to_handle() {
         .split('`')
         .find(|s| s.starts_with("h-"))
         .expect("handle id in truncated notice");
-    let retrieved = Command::new(bin())
-        .env("FOOTNOTE_STATE_DIR", &state)
+    let retrieved = common::cli_cmd(&state)
         .args(["output", handle, "--grep", "other_fn"])
         .assert()
         .success()
@@ -186,8 +178,7 @@ fn grep_honors_gitignore_annotates_symbols_and_spills_overflow_to_handle() {
         "a=1\nb=2\ntoken=ghp_1234567890abcdefghijklmnopqrstuvwxyzABCD\n",
     )
     .unwrap();
-    let out3 = Command::new(bin())
-        .env("FOOTNOTE_STATE_DIR", &state)
+    let out3 = common::cli_cmd(&state)
         .args(["grep", "="])
         .arg(&repo)
         .args(["--limit", "1", "--json"])
@@ -215,8 +206,7 @@ fn grep_preserves_matches_in_and_after_invalid_utf8_lines() {
     fs::write(repo.join("blob.bin"), b"\x00needle hidden\x00").unwrap();
 
     for target in [&repo, &file] {
-        let json_out = Command::new(bin())
-            .env("FOOTNOTE_STATE_DIR", &state)
+        let json_out = common::cli_cmd(&state)
             .args(["grep", "needle"])
             .arg(target)
             .arg("--json")
@@ -241,8 +231,7 @@ fn grep_preserves_matches_in_and_after_invalid_utf8_lines() {
         assert_eq!(matches[2]["line"], 3);
         assert_eq!(matches[2]["text"], "needle three");
 
-        let text_out = Command::new(bin())
-            .env("FOOTNOTE_STATE_DIR", &state)
+        let text_out = common::cli_cmd(&state)
             .args(["grep", "needle"])
             .arg(target)
             .assert()
@@ -298,8 +287,7 @@ fn grep_counts_and_reports_unreadable_file_errors() {
         return;
     }
 
-    let json_dir = Command::new(bin())
-        .env("FOOTNOTE_STATE_DIR", &state)
+    let json_dir = common::cli_cmd(&state)
         .args(["grep", "needle"])
         .arg(&repo)
         .arg("--json")
@@ -313,8 +301,7 @@ fn grep_counts_and_reports_unreadable_file_errors() {
     assert_eq!(v["errors"], 1, "{v}");
 
     let txt_dir = String::from_utf8(
-        Command::new(bin())
-            .env("FOOTNOTE_STATE_DIR", &state)
+        common::cli_cmd(&state)
             .args(["grep", "needle"])
             .arg(&repo)
             .assert()
@@ -327,8 +314,7 @@ fn grep_counts_and_reports_unreadable_file_errors() {
     assert!(txt_dir.contains("good.txt (1)"), "{txt_dir}");
     assert!(txt_dir.contains("1 file could not be read"), "{txt_dir}");
 
-    let json_single = Command::new(bin())
-        .env("FOOTNOTE_STATE_DIR", &state)
+    let json_single = common::cli_cmd(&state)
         .args(["grep", "needle"])
         .arg(&locked)
         .arg("--json")
@@ -342,8 +328,7 @@ fn grep_counts_and_reports_unreadable_file_errors() {
     assert_eq!(vs["errors"], 1, "{vs}");
 
     let txt_single = String::from_utf8(
-        Command::new(bin())
-            .env("FOOTNOTE_STATE_DIR", &state)
+        common::cli_cmd(&state)
             .args(["grep", "needle"])
             .arg(&locked)
             .assert()

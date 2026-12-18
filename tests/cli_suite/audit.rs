@@ -1,5 +1,6 @@
 //! Audit-log integration tests: chain integrity, MAC binding, tamper detection
 //! and fail-closed behaviour. These drive the real binary.
+use crate::common;
 use assert_cmd::Command;
 use serde_json::{Value, json};
 use std::{
@@ -11,15 +12,16 @@ use std::{
 const KEY_HEX: &str = "a1b2c3d4a1b2c3d4a1b2c3d4a1b2c3d4a1b2c3d4a1b2c3d4a1b2c3d4a1b2c3d4";
 const WRONG_KEY_HEX: &str = "deadbeefdeadbeefdeadbeefdeadbeefdeadbeefdeadbeefdeadbeefdeadbeef";
 
-fn bin() -> Command {
-    let mut c = Command::new(assert_cmd::cargo::cargo_bin!("footnote"));
-    // An empty state folder: without it, `audit verify` with no --mac-key picks up this machine's managed key (once any
-    // daemon or MCP session has created one) and an unkeyed test log fails with "MAC mismatch".
-    c.env(
-        "FOOTNOTE_STATE_DIR",
-        std::env::temp_dir().join(format!("footnote-audit-test-{}", std::process::id())),
-    );
-    c
+fn bin(state: &Path) -> Command {
+    // An isolated per-test state folder: without it, `audit verify` with no --mac-key picks up this machine's managed key
+    // (once any daemon or MCP session has created one) and an unkeyed test log fails with "MAC mismatch".
+    common::cli_cmd(state)
+}
+
+fn state_dir_for(path: &Path) -> PathBuf {
+    path.parent()
+        .expect("test path has a parent TempDir")
+        .join("state")
 }
 
 fn tmp() -> tempfile::TempDir {
@@ -38,7 +40,7 @@ fn fixture(t: &tempfile::TempDir) -> PathBuf {
     )
     .unwrap();
     let db = t.path().join("k.db");
-    bin()
+    bin(&t.path().join("state"))
         .arg("--db")
         .arg(&db)
         .args(["index", "--root"])
@@ -63,7 +65,7 @@ fn serve_audited(db: &Path, audit: &Path, key: Option<&Path>, lines: &[Value]) -
         .map(|v| format!("{v}\n"))
         .collect::<Vec<_>>()
         .concat();
-    let mut cmd = bin();
+    let mut cmd = bin(&state_dir_for(audit));
     cmd.arg("--db")
         .arg(db)
         .args(["serve", "--mcp", "--audit"])
@@ -84,7 +86,7 @@ fn two_calls() -> Vec<Value> {
 }
 
 fn verify(audit: &Path, key: Option<&Path>, expect_last: Option<&str>) -> Output {
-    let mut cmd = bin();
+    let mut cmd = bin(&state_dir_for(audit));
     cmd.args(["audit", "verify", "--file"]).arg(audit);
     if let Some(k) = key {
         cmd.arg("--mac-key").arg(k);
@@ -143,6 +145,12 @@ fn every_tool_call_is_logged_chained_and_bound_to_its_response() {
     assert_eq!(report["mac"], "verified");
     assert_eq!(report["legacy_partial"], 0);
     assert_eq!(report["head"], "not_checked");
+    assert!(
+        !std::env::temp_dir()
+            .join(format!("footnote-audit-test-{}", std::process::id()))
+            .exists(),
+        "audit tests must use per-test TempDir state, never a PID-keyed temp folder"
+    );
 }
 
 fn sha256_hex(data: &[u8]) -> String {
@@ -183,7 +191,7 @@ fn legacy_macs_need_allow_legacy_and_are_reported_as_partial() {
         "{stdout}"
     );
 
-    let mut cmd = bin();
+    let mut cmd = bin(&t.path().join("state"));
     cmd.args(["audit", "verify", "--allow-legacy", "--file"])
         .arg(&audit)
         .arg("--mac-key")
@@ -211,7 +219,7 @@ fn audit_tamper_wrong_key_gap_truncation_and_fail_closed_checks() {
     let wrong = key_file(&t, "wrong.txt", WRONG_KEY_HEX);
 
     // 1. --mac-key without --audit is rejected.
-    let no_audit = bin()
+    let no_audit = bin(&t.path().join("state"))
         .arg("--db")
         .arg(&db)
         .args(["serve", "--mcp", "--mac-key"])
@@ -240,7 +248,7 @@ fn audit_tamper_wrong_key_gap_truncation_and_fail_closed_checks() {
     let stdout = String::from_utf8(out.stdout).unwrap();
     assert!(stdout.contains("hash mismatch"), "{stdout}");
 
-    let refuse = bin()
+    let refuse = bin(&t.path().join("state"))
         .arg("--db")
         .arg(&db)
         .args(["serve", "--mcp", "--audit"])
@@ -290,20 +298,20 @@ fn two_sessions_open_at_once_keep_one_chain() {
     // Found 2026-11-15: each server kept the head it read at start, so the second session to write forked the chain (two lines with
     // the same seq) and every later start refused to serve.
     use std::io::{BufRead, BufReader, Write};
-    use std::process::{Command as Std, Stdio};
+    use std::process::Stdio;
     let t = tmp();
     let db = fixture(&t);
     let audit = t.path().join("audit.jsonl");
+    let state = t.path().join("state");
     let start = || {
-        let mut c = Std::new(assert_cmd::cargo::cargo_bin!("footnote"));
-        c.env("FOOTNOTE_STATE_DIR", t.path().join("state"))
-            .arg("--db")
+        let mut c = common::std_cmd(&state);
+        c.arg("--db")
             .arg(&db)
             .args(["serve", "--mcp", "--audit"])
             .arg(&audit)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped());
-        let mut child = c.spawn().unwrap();
+        let mut child = common::KillOnDrop::new(c.spawn().unwrap());
         let out = BufReader::new(child.stdout.take().unwrap());
         (child, out)
     };
@@ -339,15 +347,14 @@ fn two_sessions_open_at_once_keep_one_chain() {
 #[test]
 fn a_server_starting_during_an_append_waits_instead_of_refusing() {
     use std::io::{BufRead, BufReader, Write};
-    use std::process::{Command as Std, Stdio};
+    use std::process::Stdio;
     let t = tmp();
     let db = fixture(&t);
     let audit = t.path().join("audit.jsonl");
     let state = t.path().join("state");
     let serve = || {
-        let mut c = Std::new(assert_cmd::cargo::cargo_bin!("footnote"));
-        c.env("FOOTNOTE_STATE_DIR", &state)
-            .arg("--db")
+        let mut c = common::std_cmd(&state);
+        c.arg("--db")
             .arg(&db)
             .args(["serve", "--mcp", "--audit"])
             .arg(&audit);
@@ -355,11 +362,13 @@ fn a_server_starting_during_an_append_waits_instead_of_refusing() {
     };
     // One call first, so the log exists and has a chain to verify.
     let msg = json!({"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"footnote_stats","arguments":{}}});
-    let first = serve()
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .spawn()
-        .unwrap();
+    let first = common::KillOnDrop::new(
+        serve()
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap(),
+    );
     let out = first.wait_with_output_after(&format!("{msg}\n"));
     assert!(out.contains("\"result\""), "{out}");
 
@@ -370,12 +379,14 @@ fn a_server_starting_during_an_append_waits_instead_of_refusing() {
         .open(&audit)
         .unwrap();
     held.lock().unwrap();
-    let mut child = serve()
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .unwrap();
+    let mut child = common::KillOnDrop::new(
+        serve()
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap(),
+    );
     std::thread::sleep(std::time::Duration::from_millis(300));
     held.unlock().unwrap();
     writeln!(child.stdin.as_mut().unwrap(), "{msg}").unwrap();
@@ -395,7 +406,7 @@ fn a_server_starting_during_an_append_waits_instead_of_refusing() {
 trait WaitAfter {
     fn wait_with_output_after(self, input: &str) -> String;
 }
-impl WaitAfter for std::process::Child {
+impl WaitAfter for common::KillOnDrop {
     fn wait_with_output_after(mut self, input: &str) -> String {
         use std::io::Write;
         self.stdin

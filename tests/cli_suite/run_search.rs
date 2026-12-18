@@ -1,5 +1,5 @@
 //! Integration tests for `footnote output <id> --search` (#644): error blocks, newest first, repeats counted once.
-use assert_cmd::cargo::cargo_bin_cmd;
+use crate::common;
 use serde_json::Value;
 use std::{fs, path::Path};
 use tempfile::TempDir;
@@ -10,8 +10,7 @@ const REPEATED_LOG: &str = include_str!("../fixtures/lean-search/repeated-panic.
 
 /// Run a fixture through `footnote run --stdin` so the handle is stored the way the hook stores it.
 fn store(state: &Path, family: &str, log: &str) -> String {
-    let out = cargo_bin_cmd!("footnote")
-        .env("FOOTNOTE_STATE_DIR", state)
+    let out = common::cli_cmd(state)
         .args(["run", "--stdin", "--family", family])
         .write_stdin(log.to_string())
         .output()
@@ -35,8 +34,7 @@ fn plant(state: &Path, id: &str, text: &str) {
 }
 
 fn output(state: &Path, args: &[&str]) -> std::process::Output {
-    cargo_bin_cmd!("footnote")
-        .env("FOOTNOTE_STATE_DIR", state)
+    common::cli_cmd(state)
         .arg("output")
         .args(args)
         .output()
@@ -208,8 +206,7 @@ fn search_enforces_secret_scan_store_cap_and_flag_conflicts() {
     // 1. Output with a credential is never stored, so there is nothing to search.
     let mut log = String::from(CARGO_LOG);
     log.push_str("error: auth failed with token ghp_1234567890abcdef1234567890abcdef\n");
-    let out = cargo_bin_cmd!("footnote")
-        .env("FOOTNOTE_STATE_DIR", state.path())
+    let out = common::cli_cmd(state.path())
         .args(["run", "--stdin", "--family", "cargo-test"])
         .write_stdin(log.clone())
         .output()

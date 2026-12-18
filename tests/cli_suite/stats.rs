@@ -1,4 +1,4 @@
-use assert_cmd::Command;
+use crate::common;
 use serde_json::Value;
 use std::fs;
 #[test]
@@ -13,9 +13,7 @@ fn stats_reports_live_sqlite_fts_and_failed_extraction_states() {
     fs::write(root.join("bad.txt"), vec![0xe9u8; 2_100_000]).unwrap();
     let db = t.path().join("k.db");
     let call = |args: &[&str]| -> Value {
-        let o = Command::new(assert_cmd::cargo::cargo_bin!("footnote"))
-            .arg("--db")
-            .arg(&db)
+        let o = common::cli_cmd_for_db(&db)
             .args(args)
             .assert()
             .success()

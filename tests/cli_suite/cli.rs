@@ -1,12 +1,9 @@
-use crate::support;
-use assert_cmd::Command;
+use crate::{common, support};
 use serde_json::Value;
 use std::fs;
 
 fn run(db: &std::path::Path, args: &[&str]) -> Value {
-    let out = Command::new(assert_cmd::cargo::cargo_bin!("footnote"))
-        .arg("--db")
-        .arg(db)
+    let out = common::cli_cmd_for_db(db)
         .args(args)
         .assert()
         .success()

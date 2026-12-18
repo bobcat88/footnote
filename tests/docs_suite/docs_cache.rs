@@ -1,5 +1,5 @@
 //! `footnote docs`: one database per site and version, shared, listed by `corpora`, pruned to the newest.
-use assert_cmd::Command;
+use crate::common;
 use serde_json::Value;
 use std::fs;
 
@@ -9,11 +9,7 @@ fn one_database_per_site_and_version_and_prune_keeps_the_newest() {
     let t = tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR")).unwrap();
     let state = t.path().join("state");
     let run = |args: &[&str]| -> Value {
-        let out = Command::new(assert_cmd::cargo::cargo_bin!("footnote"))
-            .env("FOOTNOTE_STATE_DIR", &state)
-            .args(args)
-            .output()
-            .unwrap();
+        let out = common::cli_cmd(&state).args(args).output().unwrap();
         assert!(out.status.success(), "{out:?}");
         serde_json::from_slice(&out.stdout).unwrap()
     };
@@ -82,8 +78,7 @@ fn one_database_per_site_and_version_and_prune_keeps_the_newest() {
     assert_eq!(sneaky["version"], "-v1", "{sneaky}");
     assert!(state.join("docs/-..-x/-v1.db").is_file());
     // A name with nothing usable left is refused.
-    let bad = Command::new(assert_cmd::cargo::cargo_bin!("footnote"))
-        .env("FOOTNOTE_STATE_DIR", &state)
+    let bad = common::cli_cmd(&state)
         .args([
             "docs",
             "add",
@@ -111,8 +106,7 @@ fn one_database_per_site_and_version_and_prune_keeps_the_newest() {
     assert!(!state.join("docs/acme-docs/10.0.db").exists());
     assert_eq!(run(&["corpora"])["corpora"].as_array().unwrap().len(), 1);
 
-    let missing_remove = Command::new(assert_cmd::cargo::cargo_bin!("footnote"))
-        .env("FOOTNOTE_STATE_DIR", &state)
+    let missing_remove = common::cli_cmd(&state)
         .args(["docs", "remove", "acme-docs"])
         .output()
         .unwrap();

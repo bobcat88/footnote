@@ -1,4 +1,4 @@
-use assert_cmd::Command;
+use crate::common;
 use serde_json::Value;
 use std::fs;
 #[test]
@@ -16,9 +16,7 @@ fn title_context_is_searchable_within_child_sections() {
     )
     .unwrap();
     let call = |args: &[&str]| -> Value {
-        let o = Command::new(assert_cmd::cargo::cargo_bin!("footnote"))
-            .arg("--db")
-            .arg(&db)
+        let o = common::cli_cmd_for_db(&db)
             .args(args)
             .assert()
             .success()

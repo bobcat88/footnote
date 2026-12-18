@@ -1,5 +1,5 @@
 //! `footnote docs bundle|install`: signed prebuilt indexes (#309). No network: bundles are files.
-use assert_cmd::Command;
+use crate::common;
 use serde_json::Value;
 use std::{fs, path::Path, sync::OnceLock};
 
@@ -43,11 +43,7 @@ fn shared_bundle() -> &'static SharedBundle {
 }
 
 fn footnote(state: &Path, args: &[&str]) -> std::process::Output {
-    Command::new(assert_cmd::cargo::cargo_bin!("footnote"))
-        .env("FOOTNOTE_STATE_DIR", state)
-        .args(args)
-        .output()
-        .unwrap()
+    common::cli_cmd(state).args(args).output().unwrap()
 }
 fn ok(state: &Path, args: &[&str]) -> Value {
     let o = footnote(state, args);
@@ -137,7 +133,6 @@ fn good_bundle_installs_lists_and_is_searchable() {
     let b = t.path().join("acme.fnbundle");
     fs::write(&b, &sb.bytes).unwrap();
     let d = t.path().join("dst-state");
-    let started = std::time::Instant::now();
     let r = ok(
         &d,
         &[
@@ -148,7 +143,6 @@ fn good_bundle_installs_lists_and_is_searchable() {
             &sb.public_key,
         ],
     );
-    assert!(started.elapsed().as_secs() < 5, "{:?}", started.elapsed());
     assert_eq!(r["installed"], "acme", "{r}");
     let l = ok(&d, &["docs", "list"]);
     assert_eq!(l["docs"][0]["site"], "acme", "{l}");

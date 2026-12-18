@@ -1,6 +1,6 @@
 //! Goal 11: `memory-review` lists memories worth a second look and changes nothing; `forget` retires one (kept as history) and
 //! `memory-restore` brings it back.
-use assert_cmd::Command;
+use crate::common;
 use serde_json::Value;
 
 #[test]
@@ -9,11 +9,7 @@ fn review_lists_candidates_and_every_choice_is_reversible() {
     let state = t.path().join("state");
     let db = state.join("memory.db");
     std::fs::create_dir_all(&state).unwrap();
-    let footnote = || {
-        let mut c = Command::new(assert_cmd::cargo::cargo_bin!("footnote"));
-        c.env("FOOTNOTE_STATE_DIR", &state);
-        c
-    };
+    let footnote = || common::cli_cmd(&state);
     let run = |args: &[&str]| -> Value {
         let out = footnote().args(args).output().unwrap();
         assert!(out.status.success(), "{out:?}");
@@ -98,11 +94,7 @@ fn review_never_lists_personal_memories() {
     let state = t.path().join("state");
     let db = state.join("memory.db");
     std::fs::create_dir_all(&state).unwrap();
-    let footnote = || {
-        let mut c = Command::new(assert_cmd::cargo::cargo_bin!("footnote"));
-        c.env("FOOTNOTE_STATE_DIR", &state);
-        c
-    };
+    let footnote = || common::cli_cmd(&state);
     // Two near-identical personal memories (duplicates), an old personal one (unused, never recalled)
     // and an old personal session (old_sessions), plus one public memory that must still be listed.
     let memories = serde_json::json!([

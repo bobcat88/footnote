@@ -1,6 +1,139 @@
 //! Helpers shared by integration tests (`mod common;`).
 
-use std::{path::Path, process::Command};
+use std::{
+    ops::{Deref, DerefMut},
+    path::{Path, PathBuf},
+    process::{Child, Command, Output},
+};
+
+const SCRUBBED_GIT_VARS: &[&str] = &[
+    "GIT_DIR",
+    "GIT_WORK_TREE",
+    "GIT_INDEX_FILE",
+    "GIT_COMMON_DIR",
+    "GIT_PREFIX",
+];
+
+/// Build an isolated `assert_cmd::Command` for the `footnote` binary.
+///
+/// Sets `FOOTNOTE_STATE_DIR` to `state`, points `FOOTNOTE_POLICY_FILE` at a
+/// non-existent sentinel inside `state` so host `/etc/footnote/policy.json` or
+/// `%ProgramData%/footnote/policy.json` cannot leak into tests, and scrubs
+/// `GIT_*` environment variables inherited from git hooks or worktree shells.
+#[allow(dead_code)]
+pub fn cli_cmd(state: &Path) -> assert_cmd::Command {
+    let mut cmd = assert_cmd::Command::new(assert_cmd::cargo::cargo_bin!("footnote"));
+    cmd.env("FOOTNOTE_STATE_DIR", state)
+        .env("FOOTNOTE_POLICY_FILE", state.join("no-policy.json"));
+    for var in SCRUBBED_GIT_VARS {
+        cmd.env_remove(var);
+    }
+    cmd
+}
+
+/// Build an isolated `assert_cmd::Command` with `--db <db>` and a sibling
+/// state directory (`<db-parent>/state`).
+#[allow(dead_code)]
+pub fn cli_cmd_for_db(db: &Path) -> assert_cmd::Command {
+    let state = db
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."))
+        .join("state");
+    let mut cmd = cli_cmd(&state);
+    cmd.arg("--db").arg(db);
+    cmd
+}
+
+/// Build an isolated `std::process::Command` for the `footnote` binary.
+#[allow(dead_code)]
+pub fn std_cmd(state: &Path) -> Command {
+    std_cmd_for(assert_cmd::cargo::cargo_bin!("footnote"), state)
+}
+
+/// Build an isolated `std::process::Command` for an arbitrary `footnote`
+/// binary path (for example, a copied executable in binary-replacement tests).
+#[allow(dead_code)]
+pub fn std_cmd_for(exe: &Path, state: &Path) -> Command {
+    let mut cmd = Command::new(exe);
+    cmd.env("FOOTNOTE_STATE_DIR", state)
+        .env("FOOTNOTE_POLICY_FILE", state.join("no-policy.json"));
+    for var in SCRUBBED_GIT_VARS {
+        cmd.env_remove(var);
+    }
+    cmd
+}
+
+/// RAII guard that kills and reaps a spawned child process on drop so panics
+/// never leave orphan `footnote` processes behind.
+#[allow(dead_code)]
+pub struct KillOnDrop(Option<Child>);
+
+#[allow(dead_code)]
+impl KillOnDrop {
+    pub fn new(child: Child) -> Self {
+        Self(Some(child))
+    }
+
+    /// Consume the guard and wait for the child's output normally.
+    pub fn wait_with_output(mut self) -> std::io::Result<Output> {
+        self.0
+            .take()
+            .expect("KillOnDrop child already taken")
+            .wait_with_output()
+    }
+}
+
+impl Deref for KillOnDrop {
+    type Target = Child;
+
+    fn deref(&self) -> &Self::Target {
+        self.0.as_ref().expect("KillOnDrop child already taken")
+    }
+}
+
+impl DerefMut for KillOnDrop {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        self.0.as_mut().expect("KillOnDrop child already taken")
+    }
+}
+
+impl Drop for KillOnDrop {
+    fn drop(&mut self) {
+        if let Some(mut child) = self.0.take() {
+            let _ = child.kill();
+            let _ = child.wait();
+        }
+    }
+}
+
+/// RAII guard that kills any detached daemon recorded in `<state>/daemon.pid`
+/// when dropped. Declare after `TempDir` so it runs before the directory is
+/// removed.
+#[allow(dead_code)]
+pub struct KillDaemonOnDrop(PathBuf);
+
+#[allow(dead_code)]
+impl KillDaemonOnDrop {
+    pub fn new(state: &Path) -> Self {
+        Self(state.join("daemon.pid"))
+    }
+}
+
+impl Drop for KillDaemonOnDrop {
+    fn drop(&mut self) {
+        if let Ok(pid) = std::fs::read_to_string(&self.0) {
+            let pid = pid.trim();
+            if !pid.is_empty() && pid.chars().all(|c| c.is_ascii_digit()) {
+                let _ = if cfg!(windows) {
+                    Command::new("taskkill").args(["/F", "/PID", pid]).status()
+                } else {
+                    Command::new("kill").arg(pid).status()
+                };
+            }
+        }
+    }
+}
 
 /// Make `dir` a git repository. A non-git folder under the system temp root is ephemeral scratch and resolves to the
 /// `global` scope (#176), so a test that needs a named project there gives it a real repo; its folder name is the scope.
@@ -44,12 +177,7 @@ pub fn mcp_batch(
         }));
     }
     let input: String = lines.iter().map(|v| format!("{v}\n")).collect();
-    let mut cmd = assert_cmd::Command::new(assert_cmd::cargo::cargo_bin!("footnote"));
-    cmd.env("FOOTNOTE_STATE_DIR", state)
-        .env("FOOTNOTE_POLICY_FILE", state.join("no-policy.json"))
-        .env_remove("GIT_DIR")
-        .env_remove("GIT_WORK_TREE")
-        .env_remove("GIT_INDEX_FILE");
+    let mut cmd = cli_cmd(state);
     if let Some(db) = db {
         cmd.arg("--db").arg(db);
     }

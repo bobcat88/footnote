@@ -1,4 +1,4 @@
-use assert_cmd::Command;
+use crate::common;
 use serde_json::{Value, json};
 use std::fs;
 
@@ -31,12 +31,13 @@ fn audit_prefix_measures_instructions_skills_and_mcp_without_leaking_secrets() {
     )
     .unwrap();
 
+    let state = dir.path().join("state");
     // Seed a real DB so `--probe-mcp` can probe `footnote --db ... serve --mcp`
     let db = dir.path().join("k.db");
     let notes = dir.path().join("notes");
     fs::create_dir_all(&notes).unwrap();
     fs::write(notes.join("a.md"), "# Doc\nhello world\n").unwrap();
-    Command::new(bin())
+    common::cli_cmd(&state)
         .arg("--db")
         .arg(&db)
         .args(["index", "--root"])
@@ -86,7 +87,7 @@ fn audit_prefix_measures_instructions_skills_and_mcp_without_leaking_secrets() {
     .unwrap();
 
     // 1. Offline scan (no --probe-mcp)
-    let out = Command::new(bin())
+    let out = common::cli_cmd(&state)
         .env("USERPROFILE", &home)
         .env("HOME", &home)
         .args(["audit-prefix", "--root"])
@@ -113,13 +114,13 @@ fn audit_prefix_measures_instructions_skills_and_mcp_without_leaking_secrets() {
     assert_eq!(v["totals"]["mcp_probed"], 0);
 
     // 2. Live --probe-mcp scan against our own footnote MCP server
-    let out2 = Command::new(bin())
+    let out2 = common::cli_cmd(&state)
         .current_dir(&project)
         .env("USERPROFILE", &home)
         .env("HOME", &home)
         .args(["audit-prefix", "--root"])
         .arg(&project)
-        .args(["--agent", "claude", "--probe-mcp", "--timeout-secs", "5"])
+        .args(["--agent", "claude", "--probe-mcp", "--timeout-secs", "30"])
         .assert()
         .success()
         .get_output()

@@ -1,18 +1,13 @@
 //! Keyword index first, embeddings in the background: search works before vectors exist, the state is visible, a dead worker
 //! leaves a usable corpus and re-running resumes. Local fixtures only (the model is the repo's tiny minilm).
-use crate::support;
-use assert_cmd::Command;
+use crate::{common, support};
 use serde_json::{Value, json};
 use std::{fs, path::Path, time::Duration};
 
 const MODEL: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/artifacts/models/minilm");
 
 fn run(state: &Path, args: &[&str]) -> Value {
-    let out = Command::new(assert_cmd::cargo::cargo_bin!("footnote"))
-        .env("FOOTNOTE_STATE_DIR", state)
-        .args(args)
-        .output()
-        .unwrap();
+    let out = common::cli_cmd(state).args(args).output().unwrap();
     assert!(out.status.success(), "{args:?}: {out:?}");
     serde_json::from_slice(&out.stdout).unwrap()
 }

@@ -220,6 +220,32 @@ fn install_runtime(built: &Path, state: &Path) {
     std::fs::write(llama::runtime_receipt_path(state), receipt.to_string()).unwrap();
 }
 
+struct EnvRestoreGuard {
+    key: &'static str,
+    prev: Option<std::ffi::OsString>,
+}
+
+impl EnvRestoreGuard {
+    fn set(key: &'static str, val: &std::path::Path) -> Self {
+        let prev = std::env::var_os(key);
+        // SAFETY: this integration test binary runs a single test; no other thread reads or mutates the environment concurrently.
+        unsafe { std::env::set_var(key, val) };
+        Self { key, prev }
+    }
+}
+
+impl Drop for EnvRestoreGuard {
+    fn drop(&mut self) {
+        // SAFETY: this integration test binary runs a single test; restoring the previous environment value on drop is sound.
+        unsafe {
+            match &self.prev {
+                Some(v) => std::env::set_var(self.key, v),
+                None => std::env::remove_var(self.key),
+            }
+        }
+    }
+}
+
 #[test]
 fn a_gguf_model_loads_and_embeds_through_the_installed_runtime() {
     let Some(built) = std::env::var_os("FOOTNOTE_GGUF_RUNTIME_DIR").map(PathBuf::from) else {
@@ -229,8 +255,7 @@ fn a_gguf_model_loads_and_embeds_through_the_installed_runtime() {
     let t = tempfile::tempdir().unwrap();
     let state = t.path().join("state");
     std::fs::create_dir_all(&state).unwrap();
-    // SAFETY: this test binary runs this one test; nothing else reads the environment concurrently.
-    unsafe { std::env::set_var("FOOTNOTE_STATE_DIR", &state) };
+    let _state_guard = EnvRestoreGuard::set("FOOTNOTE_STATE_DIR", &state);
     let model = t.path().join("tiny.gguf");
     std::fs::write(&model, tiny_bert()).unwrap();
 
