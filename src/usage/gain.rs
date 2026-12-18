@@ -414,15 +414,25 @@ pub(super) fn missed_with_sources(
                 new_bytes += bytes;
                 dirty |= changed || is_new;
                 for c in &st.calls {
-                    if c.day.is_empty() || c.day.as_str() >= first {
+                    if !c.day.is_empty() && c.day.as_str() >= first {
                         let is_covered = c.is_covered(agent, covered);
                         record_missed(c.prefix.clone(), is_covered, c.bytes, totals, &mut agg);
                     }
                 }
                 index.files.insert(key, st);
             }
-            // Unreadable now (locked, permissions): left out of the report and the cache.
-            Err(_) => dirty |= !is_new,
+            // Unreadable now (locked, permissions): preserve prior cached calls rather than dropping them.
+            Err(_) => {
+                if !is_new {
+                    for c in &st.calls {
+                        if !c.day.is_empty() && c.day.as_str() >= first {
+                            let is_covered = c.is_covered(agent, covered);
+                            record_missed(c.prefix.clone(), is_covered, c.bytes, totals, &mut agg);
+                        }
+                    }
+                    index.files.insert(key, st);
+                }
+            }
         }
     }
     if dirty {
@@ -566,6 +576,17 @@ pub(super) fn scan_missed_line(
         _ => false,
     };
     if !has_hint {
+        if (has(line, b"\"timestamp\"") || has(line, b"\"created_at\""))
+            && let Ok(v) = serde_json::from_slice::<Value>(line)
+            && let Some(ts) = v
+                .get("timestamp")
+                .or_else(|| v.get("created_at"))
+                .and_then(Value::as_str)
+            && let Some(day) = super::parsers::utc_date(ts)
+        {
+            st.date.clear();
+            st.date.push_str(&day);
+        }
         return;
     }
     if let Some(l) = missed_line_typed(agent, line) {
@@ -644,8 +665,8 @@ pub(super) fn missed_line_value<'v>(agent: &str, v: &'v Value) -> MissedLine<'v>
         .get("timestamp")
         .or_else(|| v.get("created_at"))
         .and_then(Value::as_str)
-        .and_then(|ts| ts.get(..10))
-        .map(std::borrow::Cow::Borrowed);
+        .and_then(super::parsers::utc_date)
+        .map(std::borrow::Cow::Owned);
     let mut events = Vec::new();
     match agent {
         "claude-code" => {
@@ -1020,11 +1041,13 @@ pub(super) fn missed_line_typed<'a>(agent: &str, line: &'a [u8]) -> Option<Misse
     let Some(l) = raw else {
         return Some(MissedLine::default());
     };
-    let date = match l.timestamp.0.or(l.created_at.0).and_then(Lax::str) {
-        Some(Cow::Borrowed(ts)) => ts.get(..10).map(Cow::Borrowed),
-        Some(Cow::Owned(ts)) => ts.get(..10).map(|d| Cow::Owned(d.to_owned())),
-        None => None,
-    };
+    let date = l
+        .timestamp
+        .0
+        .or(l.created_at.0)
+        .and_then(Lax::str)
+        .and_then(|ts| super::parsers::utc_date(ts.as_ref()))
+        .map(Cow::Owned);
     let mut events = Vec::new();
     match agent {
         "claude-code" => {
@@ -1367,4 +1390,60 @@ pub(super) fn lean_ledger_from_lines<'a>(
         "total_saved_bytes": total_saved,
         "total_saved_tokens_estimate": total_saved / 4,
     })
+}
+
+#[cfg(test)]
+mod w4b_gain_tests {
+    use super::*;
+
+    #[test]
+    fn gain_missed_tracks_non_tool_line_timestamps_and_skips_undated_calls() {
+        let mut st = MissedFileState::default();
+        // A non-tool user line carrying the session timestamp.
+        let user_line = json!({
+            "type": "user",
+            "timestamp": "2026-12-18T00:30:00+02:00",
+            "message": {"content": "run tests"}
+        })
+        .to_string();
+        scan_missed_line("claude-code", user_line.as_bytes(), &mut st, |_, _, _| {
+            false
+        });
+
+        // Tool call line without its own timestamp.
+        let call_line = json!({
+            "type": "assistant",
+            "message": {
+                "content": [{
+                    "type": "tool_use",
+                    "id": "call-1",
+                    "name": "Bash",
+                    "input": {"command": "git status"}
+                }]
+            }
+        })
+        .to_string();
+        scan_missed_line("claude-code", call_line.as_bytes(), &mut st, |_, _, _| {
+            false
+        });
+
+        let res_line = json!({
+            "type": "user",
+            "message": {
+                "content": [{
+                    "type": "tool_result",
+                    "tool_use_id": "call-1",
+                    "content": "clean"
+                }]
+            }
+        })
+        .to_string();
+        scan_missed_line("claude-code", res_line.as_bytes(), &mut st, |_, _, _| false);
+
+        assert_eq!(st.calls.len(), 1);
+        assert_eq!(
+            st.calls[0].day, "2026-12-17",
+            "non-tool line RFC 3339 timestamp should be tracked and converted to UTC date"
+        );
+    }
 }

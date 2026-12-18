@@ -7,7 +7,7 @@ use super::delta::{
 use super::gain::{hook_decisions, lean_ledger, missed_commands};
 use super::parsers::{Parse, antigravity_line, claude_line, codex_line, dsh_line};
 use super::pricing::{
-    LITELLM_ACTIVE, LITELLM_SITE, PRICES, Tokens, bundled_litellm, load_litellm_cache,
+    LITELLM_ACTIVE, LITELLM_SITE, PRICES, Tokens, bundled_litellm, load_litellm_cache_with_hash_in,
 };
 use anyhow::{Context, Result};
 use serde_json::{Value, json};
@@ -16,7 +16,19 @@ use std::path::{Path, PathBuf};
 /// Price one session file (#223), Claude Code, Codex, DeepSeek Harness, or Antigravity, found by which reader recognises it:
 /// tokens per category, list price, priced and unpriced requests, per model. The benchmark collector calls this instead of copying the price table.
 pub fn session(path: &Path) -> Result<Value> {
+    let state = crate::state::state_dir().ok();
+    session_in(state.as_deref(), path)
+}
+
+pub(super) fn session_in(state: Option<&Path>, path: &Path) -> Result<Value> {
     use std::io::{BufRead, Read};
+
+    if let Some(st) = state {
+        let litellm = load_litellm_cache_with_hash_in(st).map(|(c, _)| c);
+        if let Ok(mut g) = LITELLM_ACTIVE.write() {
+            *g = litellm;
+        }
+    }
 
     let candidates: [(&str, Parse); 4] = [
         ("claude-code", claude_line as Parse),
@@ -110,9 +122,7 @@ pub fn session(path: &Path) -> Result<Value> {
             v
         })
         .collect();
-    let rules = crate::state::state_dir()
-        .map(|s| load_activity_rules(&s))
-        .unwrap_or_default();
+    let rules = state.map(load_activity_rules).unwrap_or_default();
     let activity = rules.classify(&st.meta);
     let (fixed, floor) =
         fixed_overhead_from_first(first_prompt, totals.requests, totals.cache_read);
@@ -248,13 +258,16 @@ pub(super) fn usage_with_sources(
     days: u16,
 ) -> Result<(Value, bool)> {
     let started = std::time::Instant::now();
-    let litellm = load_litellm_cache();
-    let litellm_synced_at = litellm.as_ref().map(|c| c.synced_at.clone());
+    let litellm = load_litellm_cache_with_hash_in(state);
+    let litellm_synced_at = litellm.as_ref().map(|(c, _)| c.synced_at.clone());
+    let litellm_ver = litellm
+        .as_ref()
+        .map(|(c, h)| format!("{}:{h}", c.synced_at));
     if let Ok(mut g) = LITELLM_ACTIVE.write() {
-        *g = litellm;
+        *g = litellm.map(|(c, _)| c);
     }
     let bundled_synced_at = bundled_litellm().map(|c| c.synced_at.as_str());
-    let price_version = match (&litellm_synced_at, bundled_synced_at) {
+    let price_version = match (&litellm_ver, bundled_synced_at) {
         (Some(d), Some(b)) => format!("{PRICES}+litellm:{d}+bundled:{b}"),
         (Some(d), None) => format!("{PRICES}+litellm:{d}"),
         (None, Some(b)) => format!("{PRICES}+bundled:{b}"),
@@ -357,7 +370,8 @@ pub(super) fn usage_with_sources(
         },
         Failed {
             key: String,
-            had_entry: bool,
+            existing: Option<Entry>,
+            state: Option<Box<FileState>>,
         },
         Fatal(anyhow::Error),
     }
@@ -376,7 +390,17 @@ pub(super) fn usage_with_sources(
             } = item;
             let had_entry = existing.is_some() || legacy.is_some();
             let Ok(meta) = std::fs::metadata(&file) else {
-                return WorkerOutcome::Failed { key, had_entry };
+                let prior = existing.as_ref().and_then(|_| {
+                    read_shard(&shard_path(&files_dir, &key), &key, &price_version)
+                        .ok()
+                        .flatten()
+                        .map(|(s, _)| Box::new(s))
+                });
+                return WorkerOutcome::Failed {
+                    key,
+                    existing,
+                    state: prior,
+                };
             };
             if meta.modified().ok().is_some_and(|t| t < cutoff) {
                 return WorkerOutcome::Aged { key, had_entry };
@@ -409,7 +433,19 @@ pub(super) fn usage_with_sources(
             };
             let (bytes, changed) = match read_file_delta(&file, agent, parse, &mut st) {
                 Ok(r) => r,
-                Err(_) => return WorkerOutcome::Failed { key, had_entry },
+                Err(_) => {
+                    let prior = existing.as_ref().and_then(|_| {
+                        read_shard(&sp, &key, &price_version)
+                            .ok()
+                            .flatten()
+                            .map(|(s, _)| Box::new(s))
+                    });
+                    return WorkerOutcome::Failed {
+                        key,
+                        existing,
+                        state: prior,
+                    };
+                }
             };
             let mut shard_written = false;
             if prev_bytes.is_none() || changed {
@@ -464,12 +500,22 @@ pub(super) fn usage_with_sources(
                     manifest.entries.insert(key.clone(), entry);
                     loaded_states.insert(key, *st);
                 }
-                WorkerOutcome::Aged { key, had_entry }
-                | WorkerOutcome::Failed { key, had_entry } => {
+                WorkerOutcome::Aged { key, had_entry } => {
                     if had_entry {
                         dropped += 1;
                         entries_changed = true;
                         remove_keys.push(key);
+                    }
+                }
+                WorkerOutcome::Failed {
+                    key,
+                    existing,
+                    state: st,
+                } => {
+                    if let (Some(entry), Some(st)) = (existing, st) {
+                        files += 1;
+                        manifest.entries.insert(key.clone(), entry);
+                        loaded_states.insert(key, *st);
                     }
                 }
                 WorkerOutcome::Fatal(err) => return Err(err),
@@ -688,4 +734,107 @@ pub fn gain(days: u16, attrib: bool, missed: bool) -> Result<Value> {
         }
     }
     Ok(out)
+}
+
+#[cfg(test)]
+mod w4b_report_tests {
+    use super::*;
+
+    #[test]
+    fn usage_preserves_existing_shard_on_transient_failed_worker() {
+        let t = tempfile::tempdir().unwrap();
+        let state = t.path().join("state");
+        let sessions_dir = t.path().join("claude");
+        std::fs::create_dir_all(&state).unwrap();
+        std::fs::create_dir_all(&sessions_dir).unwrap();
+
+        let today = time::OffsetDateTime::now_utc().date().to_string();
+        let line = json!({
+            "type": "assistant",
+            "timestamp": format!("{today}T12:00:00Z"),
+            "message": {
+                "id": "m-fail-1",
+                "model": "claude-sonnet-4-5",
+                "usage": {"input_tokens": 120, "output_tokens": 30}
+            }
+        })
+        .to_string();
+        let zstd_path = sessions_dir.join("sess.jsonl.zstd");
+        let compressed = zstd::encode_all(format!("{line}\n").as_bytes(), 0).unwrap();
+        std::fs::write(&zstd_path, compressed).unwrap();
+
+        let source_list = [("claude-code", sessions_dir.clone(), claude_line as Parse)];
+        let (first_rep, _) = usage_with_sources(&state, &source_list, 7).unwrap();
+        assert_eq!(first_rep["totals"]["input"], 120);
+        assert_eq!(first_rep["totals"]["output"], 30);
+
+        // Corrupt the .zstd file so read_file_delta returns Err (simulating transient read error).
+        std::fs::write(&zstd_path, b"not-valid-zstd").unwrap();
+        let (second_rep, _) = usage_with_sources(&state, &source_list, 7).unwrap();
+        assert_eq!(
+            second_rep["totals"]["input"], 120,
+            "existing shard totals must be preserved on transient WorkerOutcome::Failed"
+        );
+        assert_eq!(second_rep["totals"]["output"], 30);
+    }
+
+    #[test]
+    fn session_in_and_usage_respect_caller_state_litellm_cache_and_content_hash() {
+        let t = tempfile::tempdir().unwrap();
+        let state = t.path().join("state");
+        let sessions_dir = t.path().join("claude");
+        std::fs::create_dir_all(state.join("usage")).unwrap();
+        std::fs::create_dir_all(&sessions_dir).unwrap();
+
+        let today = time::OffsetDateTime::now_utc().date().to_string();
+        let sess = sessions_dir.join("s.jsonl");
+        let line = json!({
+            "type": "assistant",
+            "timestamp": format!("{today}T12:00:00Z"),
+            "message": {
+                "id": "m-price-1",
+                "model": "custom-test-model-xyz",
+                "usage": {"input_tokens": 1_000_000, "output_tokens": 0}
+            }
+        })
+        .to_string();
+        std::fs::write(&sess, format!("{line}\n")).unwrap();
+
+        let cache1 = json!({
+            "synced_at": today,
+            "models": {
+                "custom-test-model-xyz": {"input": 10.0, "write_5m": 10.0, "write_1h": 10.0, "read": 1.0, "output": 20.0}
+            }
+        });
+        std::fs::write(
+            state.join("usage/litellm_prices.json"),
+            serde_json::to_vec(&cache1).unwrap(),
+        )
+        .unwrap();
+
+        let sess_out = session_in(Some(&state), &sess).unwrap();
+        assert!((sess_out["totals"]["api_price_usd"].as_f64().unwrap() - 10.0).abs() < 1e-6);
+
+        let source_list = [("claude-code", sessions_dir, claude_line as Parse)];
+        let (rep1, _) = usage_with_sources(&state, &source_list, 7).unwrap();
+        assert!((rep1["totals"]["api_price_usd"].as_f64().unwrap() - 10.0).abs() < 1e-6);
+
+        // Same-day price update must invalidate cached shard via content hash.
+        let cache2 = json!({
+            "synced_at": today,
+            "models": {
+                "custom-test-model-xyz": {"input": 25.0, "write_5m": 25.0, "write_1h": 25.0, "read": 2.5, "output": 50.0}
+            }
+        });
+        std::fs::write(
+            state.join("usage/litellm_prices.json"),
+            serde_json::to_vec(&cache2).unwrap(),
+        )
+        .unwrap();
+        let (rep2, _) = usage_with_sources(&state, &source_list, 7).unwrap();
+        assert!(
+            (rep2["totals"]["api_price_usd"].as_f64().unwrap() - 25.0).abs() < 1e-6,
+            "same-day litellm price update must recompute shard costs"
+        );
+    }
 }

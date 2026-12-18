@@ -11,9 +11,8 @@
     "src/docs/store.rs": 2,
     "src/install.rs": 1,
     "src/readiness/render.rs": 14,
-    "src/run/hook.rs": 2,
-    "src/run/repeat.rs": 1,
-    "src/run/runner.rs": 5,
+    "src/run/hook.rs": 1,
+    "src/run/runner.rs": 4,
     "src/session_context.rs": 1,
     "src/status.rs": 1
   },

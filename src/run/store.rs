@@ -139,7 +139,8 @@ pub(super) fn prune_handles(dir: &Path) {
     let mut entries: Vec<(SystemTime, PathBuf)> = Vec::new();
     for entry in rd.flatten() {
         let path = entry.path();
-        if path.extension().and_then(|e| e.to_str()) != Some("txt") {
+        let ext = path.extension().and_then(|e| e.to_str());
+        if ext != Some("txt") && ext != Some("tmp") {
             continue;
         }
         let mtime = entry
@@ -148,7 +149,7 @@ pub(super) fn prune_handles(dir: &Path) {
             .unwrap_or(UNIX_EPOCH);
         if mtime < cutoff {
             let _ = fs::remove_file(&path);
-        } else {
+        } else if ext == Some("txt") {
             entries.push((mtime, path));
         }
     }
@@ -399,9 +400,16 @@ pub(super) fn unified_diff(
 /// Read, diff, or search a stored full output handle (`footnote output <id>`).
 pub fn output_cli(q: &OutputQuery) -> Result<Value> {
     let dir = outputs_dir()?;
+    output_cli_in(&dir, q)
+}
+
+pub(super) fn output_cli_in(dir: &Path, q: &OutputQuery) -> Result<Value> {
+    use std::collections::VecDeque;
+    use std::io::{BufRead, BufReader};
+
     if let Some((first_spec, second_spec)) = &q.diff {
-        let id1 = resolve_handle_id(&dir, first_spec)?;
-        let id2 = resolve_handle_id(&dir, second_spec)?;
+        let id1 = resolve_handle_id(dir, first_spec)?;
+        let id2 = resolve_handle_id(dir, second_spec)?;
         let path1 = dir.join(format!("{id1}.txt"));
         let path2 = dir.join(format!("{id2}.txt"));
         if !path1.is_file() {
@@ -409,6 +417,12 @@ pub fn output_cli(q: &OutputQuery) -> Result<Value> {
         }
         if !path2.is_file() {
             bail!("output handle `{id2}` not found (expired, pruned, or not stored)");
+        }
+        if fs::metadata(&path1).is_ok_and(|m| m.len() > MAX_STORE_BYTES as u64) {
+            bail!("output handle `{id1}` is over the 8 MiB diff cap; use --grep or --tail instead");
+        }
+        if fs::metadata(&path2).is_ok_and(|m| m.len() > MAX_STORE_BYTES as u64) {
+            bail!("output handle `{id2}` is over the 8 MiB diff cap; use --grep or --tail instead");
         }
         let text1 =
             fs::read_to_string(&path1).with_context(|| format!("read {}", path1.display()))?;
@@ -427,7 +441,7 @@ pub fn output_cli(q: &OutputQuery) -> Result<Value> {
     }
 
     let raw_id = q.id.as_deref().context("missing output handle id")?;
-    let id = resolve_handle_id(&dir, raw_id)?;
+    let id = resolve_handle_id(dir, raw_id)?;
     let path = dir.join(format!("{id}.txt"));
     if !path.is_file() {
         bail!("output handle `{id}` not found (expired, pruned, or not stored)");
@@ -442,37 +456,79 @@ pub fn output_cli(q: &OutputQuery) -> Result<Value> {
         log_lean_retrieve(&id, out["content"].as_str().map_or(0, str::len));
         return Ok(out);
     }
-    let text = fs::read_to_string(&path).with_context(|| format!("read {}", path.display()))?;
-    let all_lines: Vec<&str> = text.lines().collect();
-    let total_lines = all_lines.len();
 
-    let mut selected: Vec<(usize, &str)> = all_lines
-        .iter()
-        .enumerate()
-        .map(|(i, l)| (i + 1, *l))
-        .collect();
-
-    if let Some(range) = &q.lines {
-        let (a, b) = parse_line_range(range)?;
-        selected.retain(|(ln, _)| *ln >= a && *ln <= b);
+    let line_range = q.lines.as_deref().map(parse_line_range).transpose()?;
+    if q.head.is_none()
+        && q.tail.is_none()
+        && line_range.is_none()
+        && q.grep.is_none()
+        && fs::metadata(&path).is_ok_and(|m| m.len() > MAX_STORE_BYTES as u64)
+    {
+        bail!(
+            "output handle `{id}` is over the 8 MiB store cap; use --grep with --tail, --head, or --lines"
+        );
     }
 
-    if let Some(pat) = &q.grep {
-        if let Ok(re) = Regex::new(pat) {
-            selected.retain(|(_, l)| re.is_match(l));
+    let grep_re = q.grep.as_deref().and_then(|pat| Regex::new(pat).ok());
+    let grep_needle = q
+        .grep
+        .as_deref()
+        .filter(|_| grep_re.is_none())
+        .map(str::to_ascii_lowercase);
+
+    let file = fs::File::open(&path).with_context(|| format!("open {}", path.display()))?;
+    let mut reader = BufReader::new(file);
+    let mut buf = String::new();
+    let mut total_lines = 0usize;
+    let mut selected_vec: Vec<(usize, String)> = Vec::new();
+    let mut selected_tail: VecDeque<(usize, String)> = VecDeque::new();
+
+    loop {
+        buf.clear();
+        let n = reader
+            .read_line(&mut buf)
+            .with_context(|| format!("read {}", path.display()))?;
+        if n == 0 {
+            break;
+        }
+        total_lines += 1;
+        if let Some((a, b)) = line_range
+            && (total_lines < a || total_lines > b)
+        {
+            continue;
+        }
+        let line = buf.trim_end_matches('\n').trim_end_matches('\r');
+        if let Some(re) = &grep_re {
+            if !re.is_match(line) {
+                continue;
+            }
+        } else if let Some(needle) = &grep_needle
+            && !line.to_ascii_lowercase().contains(needle)
+        {
+            continue;
+        }
+
+        if let Some(h) = q.head {
+            if selected_vec.len() < h {
+                selected_vec.push((total_lines, line.to_string()));
+            }
+        } else if let Some(t) = q.tail {
+            if t > 0 {
+                if selected_tail.len() == t {
+                    selected_tail.pop_front();
+                }
+                selected_tail.push_back((total_lines, line.to_string()));
+            }
         } else {
-            let needle = pat.to_ascii_lowercase();
-            selected.retain(|(_, l)| l.to_ascii_lowercase().contains(&needle));
+            selected_vec.push((total_lines, line.to_string()));
         }
     }
 
-    if let Some(n) = q.head {
-        selected.truncate(n);
-    } else if let Some(n) = q.tail
-        && selected.len() > n
-    {
-        selected = selected.split_off(selected.len() - n);
-    }
+    let selected: Vec<(usize, String)> = if q.head.is_none() && q.tail.is_some() {
+        selected_tail.into_iter().collect()
+    } else {
+        selected_vec
+    };
 
     let rendered = selected
         .iter()
@@ -533,4 +589,95 @@ pub(super) fn log_lean_retrieve(handle: &str, returned_bytes: usize) {
         "after": returned_bytes,
     });
     crate::usage::append_lean_log(&row);
+}
+
+#[cfg(test)]
+mod w4a_store_tests {
+    use super::*;
+
+    #[test]
+    fn prune_handles_removes_orphaned_tmp_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let stale_tmp = dir.path().join(".spool-99999-1.tmp");
+        let f = fs::File::create(&stale_tmp).unwrap();
+        f.set_modified(UNIX_EPOCH + Duration::from_secs(1000))
+            .unwrap();
+        drop(f);
+
+        let fresh_tmp = dir.path().join(".spool-99999-2.tmp");
+        fs::write(&fresh_tmp, b"active").unwrap();
+
+        prune_handles(dir.path());
+        assert!(
+            !stale_tmp.exists(),
+            "stale orphaned .tmp spool file should be pruned"
+        );
+        assert!(
+            fresh_tmp.exists(),
+            "fresh active .tmp spool file should be kept"
+        );
+    }
+
+    #[test]
+    fn output_cli_streams_over_cap_handle_with_grep_and_tail_and_bounds_diff() {
+        let dir = tempfile::tempdir().unwrap();
+        let big = dir.path().join("h-big000000001.txt");
+        {
+            use std::io::Write;
+            let mut f = std::io::BufWriter::new(fs::File::create(&big).unwrap());
+            let pad = "x".repeat(200);
+            for i in 1..=45_000 {
+                if i == 44_998 || i == 44_999 {
+                    writeln!(f, "needle line {i}: {pad}").unwrap();
+                } else {
+                    writeln!(f, "noise line {i}: {pad}").unwrap();
+                }
+            }
+            f.flush().unwrap();
+        }
+        assert!(fs::metadata(&big).unwrap().len() > MAX_STORE_BYTES as u64);
+
+        let streamed = output_cli_in(
+            dir.path(),
+            &OutputQuery {
+                id: Some("h-big000000001".to_string()),
+                grep: Some("needle".to_string()),
+                head: None,
+                tail: Some(1),
+                lines: None,
+                search: None,
+                regex: false,
+                skip: 0,
+                diff: None,
+            },
+        )
+        .unwrap();
+        assert_eq!(streamed["total_lines"], 45_000);
+        assert_eq!(streamed["returned_lines"], 1);
+        assert!(
+            streamed["content"]
+                .as_str()
+                .unwrap()
+                .contains("44999: needle line 44999")
+        );
+
+        let diff_err = output_cli_in(
+            dir.path(),
+            &OutputQuery {
+                id: None,
+                grep: None,
+                head: None,
+                tail: None,
+                lines: None,
+                search: None,
+                regex: false,
+                skip: 0,
+                diff: Some(("h-big000000001".to_string(), "h-big000000001".to_string())),
+            },
+        );
+        assert!(
+            diff_err.is_err(),
+            "--diff on >8 MiB handle must be rejected"
+        );
+    }
 }

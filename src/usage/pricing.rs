@@ -25,16 +25,20 @@ pub(super) struct LiteLlmCache {
     pub(super) models: HashMap<String, Price>,
 }
 
-pub(super) fn litellm_cache_path() -> Result<PathBuf> {
-    Ok(crate::state::state_dir()?
-        .join("usage")
-        .join("litellm_prices.json"))
+pub(super) fn litellm_cache_path_in(state: &Path) -> PathBuf {
+    state.join("usage").join("litellm_prices.json")
 }
 
-pub(super) fn load_litellm_cache() -> Option<LiteLlmCache> {
-    let path = litellm_cache_path().ok()?;
+pub(super) fn litellm_cache_path() -> Result<PathBuf> {
+    Ok(litellm_cache_path_in(&crate::state::state_dir()?))
+}
+
+pub(super) fn load_litellm_cache_with_hash_in(state: &Path) -> Option<(LiteLlmCache, String)> {
+    let path = litellm_cache_path_in(state);
     let bytes = std::fs::read(path).ok()?;
-    serde_json::from_slice(&bytes).ok()
+    let cache: LiteLlmCache = serde_json::from_slice(&bytes).ok()?;
+    let hash = footnote_core::hash(&bytes)[..12].to_string();
+    Some((cache, hash))
 }
 
 pub(super) fn write_litellm_cache(path: &Path, cache: &LiteLlmCache) -> Result<()> {

@@ -349,7 +349,7 @@ pub(crate) fn claude_line(line: &[u8], st: &mut FileState) -> Option<(String, St
     }
     let ts = reply.timestamp?;
     Some((
-        ts.get(..10)?.into(),
+        utc_date(&ts)?,
         reply.model.clone(),
         request(&reply.model, reply.tokens),
     ))
@@ -447,7 +447,7 @@ pub(crate) fn antigravity_line(
         ..Default::default()
     };
     Some((
-        v.get("created_at")?.as_str()?.get(..10)?.into(),
+        utc_date(v.get("created_at")?.as_str()?)?,
         model.into(),
         request(model, t),
     ))
@@ -596,7 +596,7 @@ pub(crate) fn codex_line(line: &[u8], st: &mut FileState) -> Option<(String, Str
         ..Default::default()
     };
     Some((
-        v.get("timestamp")?.as_str()?.get(..10)?.into(),
+        utc_date(v.get("timestamp")?.as_str()?)?,
         st.model.clone(),
         request(&st.model, t),
     ))
@@ -630,4 +630,63 @@ pub(super) fn codex_limits(line: &[u8], st: &mut FileState) -> Option<()> {
     Some(())
 }
 
+pub(crate) fn utc_date(ts: &str) -> Option<String> {
+    if let Ok(dt) = time::OffsetDateTime::parse(ts, &time::format_description::well_known::Rfc3339)
+    {
+        return Some(dt.to_offset(time::UtcOffset::UTC).date().to_string());
+    }
+    ts.get(..10)
+        .filter(|d| d.len() == 10 && d.as_bytes()[4] == b'-' && d.as_bytes()[7] == b'-')
+        .map(str::to_string)
+}
+
 pub(crate) type Parse = fn(&[u8], &mut FileState) -> Option<(String, String, Tokens)>;
+
+#[cfg(test)]
+mod w4b_parser_tests {
+    use super::*;
+
+    #[test]
+    fn parsers_convert_rfc3339_offsets_to_utc_date() {
+        let mut st = FileState::default();
+        let claude = serde_json::json!({
+            "type": "assistant",
+            "timestamp": "2026-12-18T00:30:00+02:00",
+            "message": {
+                "id": "m-off-1",
+                "model": "claude-sonnet-4-5",
+                "usage": {"input_tokens": 10, "output_tokens": 5}
+            }
+        })
+        .to_string();
+        let (date, _, _) = claude_line(claude.as_bytes(), &mut st).unwrap();
+        assert_eq!(date, "2026-12-17");
+
+        let mut agy_st = FileState::default();
+        let agy = serde_json::json!({
+            "type": "PLANNER_RESPONSE",
+            "created_at": "2026-12-18T00:30:00+02:00",
+            "model": "gemini-2.5-pro",
+            "input_tokens": 10,
+            "output_tokens": 5
+        })
+        .to_string();
+        let (agy_date, _, _) = antigravity_line(agy.as_bytes(), &mut agy_st).unwrap();
+        assert_eq!(agy_date, "2026-12-17");
+
+        let mut codex_st = FileState::default();
+        let codex = serde_json::json!({
+            "type": "token_usage_record",
+            "timestamp": "2026-12-18T00:30:00+02:00",
+            "payload": {
+                "usage": {
+                    "input_tokens": 10,
+                    "output_tokens": 5
+                }
+            }
+        })
+        .to_string();
+        let (codex_date, _, _) = codex_line(codex.as_bytes(), &mut codex_st).unwrap();
+        assert_eq!(codex_date, "2026-12-17");
+    }
+}

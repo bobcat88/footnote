@@ -58,17 +58,25 @@ struct LocalDay {
 
 pub fn activity(days: u16) -> Result<Value> {
     let state = crate::state::state_dir()?;
-    let settings = footnote_core::config::product_settings(&state, "memory")?;
+    let now_utc = time::OffsetDateTime::now_utc();
+    let offset = time::UtcOffset::current_local_offset().unwrap_or(time::UtcOffset::UTC);
+    activity_in(&state, days, now_utc, offset)
+}
+
+pub(super) fn activity_in(
+    state: &Path,
+    days: u16,
+    now_utc: time::OffsetDateTime,
+    _offset: time::UtcOffset,
+) -> Result<Value> {
+    let settings = footnote_core::config::product_settings(state, "memory")?;
     let db = settings["db"]
         .as_str()
         .map(std::path::PathBuf::from)
         .unwrap_or_else(|| state.join("memory.db"));
-    let now_utc = time::OffsetDateTime::now_utc();
     let today = now_utc.date();
     let first = today - time::Duration::days(i64::from(days) - 1);
-    let offset = time::UtcOffset::current_local_offset().unwrap_or(time::UtcOffset::UTC);
-    let local_today = now_utc.to_offset(offset).date();
-    let local_first = local_today - time::Duration::days(6);
+    let week_first = today - time::Duration::days(6);
 
     let mut by_day: BTreeMap<String, Value> = BTreeMap::new();
     for d in 0..days {
@@ -87,7 +95,7 @@ pub fn activity(days: u16) -> Result<Value> {
     }
     let mut week: BTreeMap<String, LocalDay> = BTreeMap::new();
     for d in 0..7 {
-        let date = (local_first + time::Duration::days(d)).to_string();
+        let date = (week_first + time::Duration::days(d)).to_string();
         week.insert(date, LocalDay::default());
     }
 
@@ -98,7 +106,7 @@ pub fn activity(days: u16) -> Result<Value> {
     };
     let public = footnote_search::store::PUBLIC_MEMORY;
     let private_ids = if let Some(c) = &conn {
-        let earliest = first.min(local_first).to_string();
+        let earliest = first.min(week_first).to_string();
         let mut s = c.prepare(&format!(
             "SELECT m.observed_at, count(*) FROM memories m JOIN sources s ON s.id=m.source_id WHERE s.status='indexed' AND {public} AND m.observed_at >= ?1 GROUP BY m.observed_at",
         ))?;
@@ -119,13 +127,8 @@ pub fn activity(days: u16) -> Result<Value> {
     };
 
     let utc_since = (first.midnight().assume_utc().unix_timestamp() * 1000).max(0) as u64;
-    let local_since = (local_first
-        .midnight()
-        .assume_offset(offset)
-        .unix_timestamp()
-        * 1000)
-        .max(0) as u64;
-    let since_ms = utc_since.min(local_since);
+    let week_since = (week_first.midnight().assume_utc().unix_timestamp() * 1000).max(0) as u64;
+    let since_ms = utc_since.min(week_since);
     let mut used: HashMap<i64, u64> = HashMap::new();
     let mut recent: Vec<Value> = Vec::new();
     let (mut total_hits, mut total_misses, mut total_skips) = (0u64, 0u64, 0u64);
@@ -140,11 +143,10 @@ pub fn activity(days: u16) -> Result<Value> {
         let Ok(dt) = time::OffsetDateTime::from_unix_timestamp((t / 1000) as i64) else {
             continue;
         };
-        if t >= local_since {
-            let local = dt.to_offset(offset);
-            let ldate = local.date().to_string();
-            let h = usize::from(local.hour());
-            if let Some(w) = week.get_mut(&ldate) {
+        let date = dt.date().to_string();
+        if t >= week_since {
+            let h = usize::from(dt.hour());
+            if let Some(w) = week.get_mut(&date) {
                 match v["event"].as_str() {
                     Some("save") => w.hours[h].0 += v["n"].as_u64().unwrap_or(1),
                     Some("recall") => {
@@ -159,7 +161,6 @@ pub fn activity(days: u16) -> Result<Value> {
         if t < utc_since {
             continue;
         }
-        let date = dt.date().to_string();
         let Some(day) = by_day.get_mut(&date) else {
             continue;
         };
@@ -321,4 +322,40 @@ pub fn activity(days: u16) -> Result<Value> {
         "activity_log": settings["activity"].as_bool().unwrap_or(true),
         "note": "dates in UTC; saves by the date the agent observed; prompt text is never recorded",
     }))
+}
+
+#[cfg(test)]
+mod w4b_activity_tests {
+    use super::*;
+
+    #[test]
+    fn activity_aligns_hours_and_by_day_in_utc_when_local_date_differs() {
+        let t = tempfile::tempdir().unwrap();
+        let state = t.path();
+        std::fs::create_dir_all(state.join("memory-hook")).unwrap();
+        // 2026-12-17T23:30:00Z is 2026-12-17 in UTC, but 2026-12-18 in UTC+2.
+        let now_utc = time::OffsetDateTime::parse(
+            "2026-12-17T23:30:00Z",
+            &time::format_description::well_known::Rfc3339,
+        )
+        .unwrap();
+        let offset = time::UtcOffset::from_hms(2, 0, 0).unwrap();
+        let t_ms = (now_utc.unix_timestamp() * 1000) as u64;
+        std::fs::write(
+            state.join("memory-hook/activity.jsonl"),
+            format!("{{\"t\":{t_ms},\"event\":\"save\",\"n\":3}}\n"),
+        )
+        .unwrap();
+
+        let out = activity_in(state, 7, now_utc, offset).unwrap();
+        let days = out["days"].as_array().unwrap();
+        let utc_today_row = days.iter().find(|d| d["date"] == "2026-12-17").unwrap();
+        assert!(
+            utc_today_row.get("hours").is_some(),
+            "UTC today row in `days` must have `hours` even when local date is ahead"
+        );
+        let hours = out["hours"].as_array().unwrap();
+        let utc_hour_row = hours.iter().find(|h| h["date"] == "2026-12-17").unwrap();
+        assert_eq!(utc_hour_row["hours"][23]["saved"], 3);
+    }
 }

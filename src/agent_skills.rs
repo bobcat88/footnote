@@ -276,7 +276,10 @@ fn inside(rel: &str) -> Result<PathBuf> {
     let p = Path::new(rel);
     ensure!(
         !rel.is_empty()
-            && p.components().all(|c| matches!(c, Component::Normal(_)))
+            && p.components().all(|c| match c {
+                Component::Normal(s) => !s.to_string_lossy().starts_with(['.', '_']),
+                _ => false,
+            })
             && !rel.contains(':'),
         "{rel}: a skill file is a relative path inside the skill's folder"
     );
@@ -494,8 +497,10 @@ fn md_links(text: &str) -> Vec<String> {
     let mut rest = text;
     while let Some(i) = rest.find("](") {
         rest = &rest[i + 2..];
-        let end = rest.find([')', ' ', '\t', '\n']).unwrap_or(rest.len());
-        let target = rest[..end].split('#').next().unwrap_or_default();
+        let end = rest
+            .find([')', ' ', '\t', '\r', '\n'])
+            .unwrap_or(rest.len());
+        let target = rest[..end].split(['#', '?']).next().unwrap_or_default();
         let scheme = target
             .split_once(':')
             .is_some_and(|(s, _)| !s.is_empty() && s.chars().all(|c| c.is_ascii_alphabetic()));
@@ -2952,6 +2957,27 @@ mod tests {
         assert!(
             !live(state, "global", &stem).exists(),
             "validation error must not create live folder"
+        );
+    }
+
+    #[test]
+    fn w4b_skills_file_stem_crlf_query_and_dot_underscore_parity() {
+        assert_ne!(
+            crate::skills::file_stem("my-skill"),
+            crate::skills::file_stem("my.skill"),
+            "file_stem must not collide between my-skill and my.skill"
+        );
+        assert_eq!(
+            md_links("See [a](docs/guide.md?v=1#top\r\n) and [b](ref.md\r)"),
+            vec!["docs/guide.md", "ref.md"]
+        );
+        assert!(
+            inside("_notes.md").is_err(),
+            "inside() must reject leading underscore to match copy_skill"
+        );
+        assert!(
+            inside(".hidden/a.md").is_err(),
+            "inside() must reject leading dot to match copy_skill"
         );
     }
 }

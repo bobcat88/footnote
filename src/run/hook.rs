@@ -17,17 +17,22 @@ pub fn pre_tool_use_hook_in(state: &Path, event: &Value) -> Option<Value> {
     if !lean_enabled_in(state) {
         return None;
     }
-    pre_tool_use_hook(event)
+    let (agent, tool) = hook_agent_tool(event);
+    match hook_decision_in(Some(state), event, agent, tool).0 {
+        HookDecision::Rewrite(output) => Some(output),
+        _ => None,
+    }
 }
 
 /// Handle a PreToolUse hook event from Claude Code, Codex or Antigravity:
 /// rewrite eligible shell commands to `footnote run -- <cmd>` using each CLI's native wire format.
 /// Returns `None` when the event is not a rewritable shell call (passthrough untouched).
 #[cfg(any(feature = "memory", test))]
+#[cfg_attr(not(test), allow(dead_code))]
 #[must_use]
 pub fn pre_tool_use_hook(event: &Value) -> Option<Value> {
     let (agent, tool) = hook_agent_tool(event);
-    match hook_decision(event, agent, tool).0 {
+    match hook_decision_in(None, event, agent, tool).0 {
         HookDecision::Rewrite(output) => Some(output),
         _ => None,
     }
@@ -58,7 +63,8 @@ pub(super) fn hook_agent_tool(event: &Value) -> (&'static str, &str) {
     (agent, tool)
 }
 
-pub(super) fn hook_decision(
+pub(super) fn hook_decision_in(
+    state: Option<&Path>,
     event: &Value,
     agent: &str,
     tool: &str,
@@ -74,7 +80,7 @@ pub(super) fn hook_decision(
     #[cfg(feature = "code")]
     if tool == "Read" && agent != "antigravity" {
         return (
-            outline_instead(event, agent)
+            outline_instead_in(state, event, agent)
                 .or_else(|| crate::read_cap::cap_instead(event))
                 .map_or(Pass("not-covered"), |reason| {
                     Rewrite(json!({"hookSpecificOutput": {
@@ -92,8 +98,8 @@ pub(super) fn hook_decision(
                 return (Pass("not-covered"), None);
             };
             #[cfg(feature = "code")]
-            if let Some(reason) =
-                outline_instead(event, agent).or_else(|| crate::read_cap::cap_instead(event))
+            if let Some(reason) = outline_instead_in(state, event, agent)
+                .or_else(|| crate::read_cap::cap_instead(event))
             {
                 return (
                     Rewrite(json!({
@@ -103,7 +109,11 @@ pub(super) fn hook_decision(
                     None,
                 );
             }
-            if let Some(reason) = agy_reread_check_and_record(event, input) {
+            let reread = match state {
+                Some(s) => agy_reread_check_and_record_in(event, input, s),
+                None => agy_reread_check_and_record(event, input),
+            };
+            if let Some(reason) = reread {
                 return (
                     Rewrite(json!({
                         "decision": "deny",
@@ -116,13 +126,13 @@ pub(super) fn hook_decision(
         }
         if is_agy_edit_tool(tool) {
             if let Some(input) = tool_input_object(event) {
-                agy_reread_invalidate(event, input);
+                agy_reread_invalidate_in(state, event, input);
             }
             return (Pass("not-covered"), None);
         }
         #[cfg(feature = "code")]
         if tool.eq_ignore_ascii_case("grep_search") {
-            if let Some(reason) = agy_grep_guidance(event) {
+            if let Some(reason) = agy_grep_guidance_in(state, event) {
                 return (
                     Rewrite(json!({
                         "decision": "allow",
@@ -150,7 +160,7 @@ pub(super) fn hook_decision(
         return (Pass("windows-agent"), None);
     }
     if agent == "antigravity" {
-        agy_reread_note_step(event);
+        agy_reread_note_step_in(state, event);
     }
     let Some(input) = tool_input_object(event) else {
         return (Error("missing-input"), None);
@@ -543,16 +553,22 @@ pub(super) fn prune_reread_cache_dir(dir: &Path) {
     let now = SystemTime::now();
     let ttl = Duration::from_secs(AGY_REREAD_TTL_SECS);
     let mut kept: Vec<(SystemTime, PathBuf)> = Vec::new();
+    let mut locks: Vec<(SystemTime, PathBuf)> = Vec::new();
     for entry in entries.flatten() {
         let p = entry.path();
-        if p.extension().and_then(|e| e.to_str()) != Some("json") {
-            continue;
-        }
+        let ext = p.extension().and_then(|e| e.to_str());
         let mtime = entry
             .metadata()
             .ok()
             .and_then(|m| m.modified().ok())
             .unwrap_or(UNIX_EPOCH);
+        if ext == Some("lock") {
+            locks.push((mtime, p));
+            continue;
+        }
+        if ext != Some("json") {
+            continue;
+        }
         if now.duration_since(mtime).unwrap_or_default() > ttl {
             let _ = fs::remove_file(&p);
         } else {
@@ -564,6 +580,20 @@ pub(super) fn prune_reread_cache_dir(dir: &Path) {
         let drop_n = kept.len().saturating_sub(AGY_REREAD_MAX_CONVS);
         for (_, p) in kept.into_iter().take(drop_n) {
             let _ = fs::remove_file(p);
+        }
+    }
+    for (mtime, lock_path) in locks {
+        let json_exists = lock_path.with_extension("json").exists();
+        if !json_exists
+            && now.duration_since(mtime).unwrap_or_default() > ttl
+            && let Ok(file) = fs::OpenOptions::new()
+                .read(true)
+                .write(true)
+                .open(&lock_path)
+            && file.try_lock().is_ok()
+        {
+            let _ = fs::remove_file(&lock_path);
+            drop(file);
         }
     }
 }
@@ -772,7 +802,11 @@ pub(super) fn agy_reread_check_and_record_in(
 }
 
 /// Immediately invalidate a file's cached read fingerprint when Antigravity edits or writes it (#569).
-pub(super) fn agy_reread_invalidate(event: &Value, input: &serde_json::Map<String, Value>) {
+pub(super) fn agy_reread_invalidate_in(
+    state: Option<&Path>,
+    event: &Value,
+    input: &serde_json::Map<String, Value>,
+) {
     let Some(conv_id) = conversation_key(event) else {
         return;
     };
@@ -786,10 +820,18 @@ pub(super) fn agy_reread_invalidate(event: &Value, input: &serde_json::Map<Strin
     let Some(path_key) = canonical_path_hash(&file) else {
         return;
     };
-    let Ok(state) = crate::state::state_dir() else {
-        return;
+    let owned_state;
+    let state = match state {
+        Some(s) => s,
+        None => {
+            let Ok(s) = crate::state::state_dir() else {
+                return;
+            };
+            owned_state = s;
+            &owned_state
+        }
     };
-    let cache_path = reread_cache_file(&state, conv_id);
+    let cache_path = reread_cache_file(state, conv_id);
     let Some(cache_dir) = cache_path.parent() else {
         return;
     };
@@ -810,17 +852,25 @@ pub(super) fn agy_reread_invalidate(event: &Value, input: &serde_json::Map<Strin
 }
 
 /// Advance the fallback step counter on intervening Antigravity tool calls when `stepIdx` is omitted.
-pub(super) fn agy_reread_note_step(event: &Value) {
+pub(super) fn agy_reread_note_step_in(state: Option<&Path>, event: &Value) {
     if event["stepIdx"].as_u64().is_some() {
         return;
     }
     let Some(conv_id) = conversation_key(event) else {
         return;
     };
-    let Ok(state) = crate::state::state_dir() else {
-        return;
+    let owned_state;
+    let state = match state {
+        Some(s) => s,
+        None => {
+            let Ok(s) = crate::state::state_dir() else {
+                return;
+            };
+            owned_state = s;
+            &owned_state
+        }
     };
-    let cache_path = reread_cache_file(&state, conv_id);
+    let cache_path = reread_cache_file(state, conv_id);
     let Some(cache_dir) = cache_path.parent() else {
         return;
     };
@@ -859,7 +909,16 @@ pub(super) fn candidate_workspace_roots(event: &Value) -> Vec<PathBuf> {
 }
 
 #[cfg(feature = "code")]
-pub(super) fn find_indexed_root_for_file(
+fn resolve_code_db_maybe_in(state: Option<&Path>, root: &Path) -> Result<PathBuf> {
+    match state {
+        Some(s) => crate::app::resolve_code_db_in(s, root),
+        None => crate::app::resolve_code_db(root),
+    }
+}
+
+#[cfg(feature = "code")]
+pub(super) fn find_indexed_root_for_file_in(
+    state: Option<&Path>,
     event: &Value,
     file: &Path,
 ) -> Option<(PathBuf, PathBuf, String)> {
@@ -867,7 +926,7 @@ pub(super) fn find_indexed_root_for_file(
     for root in candidate_workspace_roots(event) {
         if let Ok(canon_root) = fs::canonicalize(&root)
             && let Ok(rel) = canon_file.strip_prefix(&canon_root)
-            && let Ok(db) = crate::app::resolve_code_db(&root)
+            && let Ok(db) = resolve_code_db_maybe_in(state, &root)
             && db.exists()
         {
             return Some((db, canon_root, rel.to_string_lossy().replace('\\', "/")));
@@ -876,7 +935,7 @@ pub(super) fn find_indexed_root_for_file(
     let mut cur = canon_file.parent();
     for _ in 0..8 {
         let Some(dir) = cur else { break };
-        if let Ok(db) = crate::app::resolve_code_db(dir)
+        if let Ok(db) = resolve_code_db_maybe_in(state, dir)
             && db.exists()
             && let Ok(rel) = canon_file.strip_prefix(dir)
         {
@@ -892,10 +951,10 @@ pub(super) fn find_indexed_root_for_file(
 }
 
 #[cfg(feature = "code")]
-pub(super) fn agy_grep_guidance(event: &Value) -> Option<String> {
+pub(super) fn agy_grep_guidance_in(state: Option<&Path>, event: &Value) -> Option<String> {
     let has_index = candidate_workspace_roots(event)
         .into_iter()
-        .any(|root| crate::app::resolve_code_db(&root).is_ok_and(|db| db.exists()));
+        .any(|root| resolve_code_db_maybe_in(state, &root).is_ok_and(|db| db.exists()));
     has_index.then(|| {
         "Footnote Code index is available for this workspace; prefer `footnote_code` (op: \"symbol\" / \"read\") \
          or `footnote grep` for symbol-aware matches."
@@ -964,8 +1023,17 @@ pub(super) fn format_outline_symbols(symbols: &[Value]) -> Option<String> {
     Some(list.join("\n"))
 }
 
-#[cfg(feature = "code")]
+#[cfg(all(feature = "code", test))]
 pub(super) fn outline_instead(event: &Value, agent: &str) -> Option<String> {
+    outline_instead_in(None, event, agent)
+}
+
+#[cfg(feature = "code")]
+pub(super) fn outline_instead_in(
+    state: Option<&Path>,
+    event: &Value,
+    agent: &str,
+) -> Option<String> {
     let input = tool_input_object(event)?;
     if has_slice_args(input) {
         return None;
@@ -1001,7 +1069,7 @@ pub(super) fn outline_instead(event: &Value, agent: &str) -> Option<String> {
     if !eligible {
         return None;
     }
-    let (db, repo_root, rel) = find_indexed_root_for_file(event, &file)?;
+    let (db, repo_root, rel) = find_indexed_root_for_file_in(state, event, &file)?;
     let formatted = if let Ok(v) = footnote_code::outline(&db, &rel)
         && let Some(symbols) = v["symbols"].as_array().filter(|s| !s.is_empty())
     {
@@ -1094,7 +1162,7 @@ pub fn run_lean_hook() {
     };
     let (agent, tool) = hook_agent_tool(&event);
     let (decision, program) = if allowed("lean_enabled") {
-        hook_decision(&event, agent, tool)
+        hook_decision_in(state.as_deref(), &event, agent, tool)
     } else {
         (HookDecision::Pass("disabled"), None)
     };
@@ -1108,6 +1176,64 @@ pub fn run_lean_hook() {
     }
 }
 
+/// Advisory lock guard for `src/run` state and log files.
+/// Explicitly unlocks on `Drop` so Linux `flock` locks never leak across `fork()`.
+pub(super) struct RunFileLock {
+    file: fs::File,
+}
+
+impl Drop for RunFileLock {
+    fn drop(&mut self) {
+        let _ = self.file.unlock();
+    }
+}
+
+fn open_run_lock_file(lock_path: &Path) -> Option<RunFileLock> {
+    footnote_core::no_links(lock_path).ok()?;
+    let file = fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(lock_path)
+        .ok()?;
+    file.lock().ok()?;
+    Some(RunFileLock { file })
+}
+
+/// Acquire an exclusive blocking lock on `lock_path` (rejecting symlinks and refreshing mtime).
+#[cfg(unix)]
+pub(super) fn lock_run_file_exclusive(lock_path: &Path) -> Option<RunFileLock> {
+    use std::os::unix::fs::MetadataExt;
+    loop {
+        let guard = open_run_lock_file(lock_path)?;
+        footnote_core::no_links(lock_path).ok()?;
+        let Ok(path_meta) = fs::symlink_metadata(lock_path) else {
+            continue;
+        };
+        if !path_meta.is_file() {
+            return None;
+        }
+        let fd_meta = guard.file.metadata().ok()?;
+        if path_meta.dev() == fd_meta.dev() && path_meta.ino() == fd_meta.ino() {
+            let _ = guard.file.set_modified(std::time::SystemTime::now());
+            return Some(guard);
+        }
+    }
+}
+
+/// Acquire an exclusive blocking lock on `lock_path` (rejecting symlinks and refreshing mtime).
+#[cfg(not(unix))]
+pub(super) fn lock_run_file_exclusive(lock_path: &Path) -> Option<RunFileLock> {
+    let guard = open_run_lock_file(lock_path)?;
+    let path_meta = fs::symlink_metadata(lock_path).ok()?;
+    if !path_meta.is_file() {
+        return None;
+    }
+    let _ = guard.file.set_modified(std::time::SystemTime::now());
+    Some(guard)
+}
+
 pub(crate) const LEAN_HOOK_LOG: &str = "lean-hooks.jsonl";
 
 pub(super) fn log_hook_decision(
@@ -1119,6 +1245,9 @@ pub(super) fn log_hook_decision(
 ) {
     let dir = state.join("usage");
     let path = dir.join(LEAN_HOOK_LOG);
+    let _lock = crate::state::ensure_private_dir(&dir)
+        .ok()
+        .and_then(|()| lock_run_file_exclusive(&dir.join("lean-hooks.lock")));
     let open = || fs::OpenOptions::new().create(true).append(true).open(&path);
     let mut file = match open() {
         Ok(file) => file,
@@ -1135,7 +1264,18 @@ pub(super) fn log_hook_decision(
         .is_ok_and(|m| m.len() >= footnote_core::state::LOG_CAP)
     {
         drop(file);
-        let _ = fs::rename(&path, path.with_extension("jsonl.old"));
+        if fs::rename(&path, path.with_extension("jsonl.old")).is_err() {
+            // On Windows a held reader handle can block rename; truncate in place so the log stays capped.
+            if let Ok(trunc) = fs::OpenOptions::new()
+                .write(true)
+                .truncate(true)
+                .open(&path)
+            {
+                drop(trunc);
+            } else {
+                return;
+            }
+        }
         let Ok(next) = open() else { return };
         file = next;
     }
@@ -1164,4 +1304,86 @@ pub(super) fn log_hook_decision(
     // between the calls of `write_all`. Telemetry never fails a hook, so the result is dropped. A short write happens only
     // when the disk or quota is full, where the next write fails as well; the reader skips the partial line it leaves.
     let _ = file.write(line.as_bytes());
+}
+
+#[cfg(test)]
+mod w4a_hook_tests {
+    use super::*;
+
+    #[test]
+    fn log_hook_decision_caps_file_even_when_rename_is_blocked() {
+        let t = tempfile::tempdir().unwrap();
+        let state = t.path();
+        let usage_dir = state.join("usage");
+        fs::create_dir_all(&usage_dir).unwrap();
+        let log_path = usage_dir.join(LEAN_HOOK_LOG);
+        let initial = vec![b'x'; footnote_core::state::LOG_CAP as usize + 64];
+        fs::write(&log_path, &initial).unwrap();
+
+        // Create a directory at `.jsonl.old` so `fs::rename` fails cleanly across platforms.
+        fs::create_dir_all(log_path.with_extension("jsonl.old")).unwrap();
+        log_hook_decision(
+            state,
+            "claude-code",
+            "Bash",
+            Some("cargo"),
+            &HookDecision::Pass("not-covered"),
+        );
+
+        let len = fs::metadata(&log_path).unwrap().len();
+        assert!(
+            len < footnote_core::state::LOG_CAP,
+            "lean-hooks.jsonl should be capped below LOG_CAP even if rename fails, got {len}"
+        );
+    }
+
+    #[test]
+    fn prune_reread_cache_dir_removes_stale_lock_sidecars() {
+        let t = tempfile::tempdir().unwrap();
+        let dir = t.path();
+        let stale_lock = dir.join("deadbeef00000001.lock");
+        let f = fs::File::create(&stale_lock).unwrap();
+        f.set_modified(UNIX_EPOCH + Duration::from_secs(1000))
+            .unwrap();
+        drop(f);
+
+        let live_json = dir.join("livebeef00000002.json");
+        fs::write(&live_json, b"{}").unwrap();
+        let _live_guard = lock_reread_cache(dir, &live_json).unwrap();
+        let live_lock = live_json.with_extension("lock");
+
+        prune_reread_cache_dir(dir);
+        assert!(!stale_lock.exists(), "stale .lock sidecar should be pruned");
+        assert!(
+            live_lock.exists(),
+            "live held .lock sidecar must not be unlinked"
+        );
+    }
+
+    #[test]
+    fn pre_tool_use_hook_in_threads_state_into_agy_reread() {
+        let t = tempfile::tempdir().unwrap();
+        let state = t.path().join("state");
+        fs::create_dir_all(&state).unwrap();
+        let sample = t.path().join("sample.rs");
+        fs::write(&sample, "fn main() {}\n").unwrap();
+
+        let event = json!({
+            "hookEventName": "PreToolUse",
+            "conversationId": "conv-w4a-06",
+            "stepIdx": 1,
+            "toolCall": {
+                "name": "view_file",
+                "args": {
+                    "AbsolutePath": sample.to_string_lossy(),
+                }
+            }
+        });
+        assert!(pre_tool_use_hook_in(&state, &event).is_none());
+        let cache_dir = state.join("lean-read-cache");
+        assert!(
+            cache_dir.exists() && fs::read_dir(&cache_dir).unwrap().next().is_some(),
+            "pre_tool_use_hook_in must store agy reread cache inside the passed state dir"
+        );
+    }
 }

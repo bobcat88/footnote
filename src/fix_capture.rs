@@ -17,6 +17,8 @@ pub(crate) struct Capture {
     source: String,
     offset: u64,
     failed: Vec<FailedTest>,
+    #[serde(default)]
+    running: HashMap<String, Action>,
 }
 
 #[derive(Deserialize, Serialize)]
@@ -27,6 +29,7 @@ struct FailedTest {
     last_edit_at: i64,
 }
 
+#[derive(Deserialize, Serialize)]
 enum Action {
     Test(String, i64),
     Edit(String),
@@ -90,6 +93,7 @@ impl Capture {
         let bounded = len - self.offset > MAX_SCAN;
         let from = if bounded {
             self.failed.clear();
+            self.running.clear();
             len - MAX_SCAN
         } else {
             self.offset
@@ -114,6 +118,7 @@ impl Capture {
         let bounded = len - self.offset > MAX_SCAN;
         let from = if bounded {
             self.failed.clear();
+            self.running.clear();
             len - MAX_SCAN
         } else {
             self.offset
@@ -156,7 +161,7 @@ impl Capture {
         root: &Path,
         recoveries: &mut Vec<i64>,
     ) -> Scan {
-        let mut running = HashMap::new();
+        let mut running = std::mem::take(&mut self.running);
         let mut scan = Scan::default();
         let needles = [
             "\"CommandExecution\"",
@@ -181,6 +186,10 @@ impl Capture {
                 recoveries,
             );
         }
+        if running.len() > 256 {
+            running.clear();
+        }
+        self.running = running;
         scan
     }
 
@@ -277,7 +286,13 @@ impl Capture {
                             }
                         }
                         Action::Edit(path)
-                            if part["is_error"] != true && result["filePath"] == path =>
+                            if part["is_error"] != true
+                                && same_checkout_file(
+                                    result["filePath"].as_str(),
+                                    &path,
+                                    cwd,
+                                    root,
+                                ) =>
                         {
                             self.edit(&path, cwd, root, at, &mut scan.touched);
                         }
@@ -351,9 +366,9 @@ fn to_unix_ms(ts: i64) -> i64 {
 
 /// Scans `transcript` for test recoveries in `cwd`'s checkout and returns their Unix-millisecond timestamps.
 pub(crate) fn scan_recovery_timestamps(transcript: &Path, cwd: &Path) -> Vec<i64> {
-    use std::io::BufRead;
+    use std::io::{BufRead, Seek, SeekFrom};
     const MAX_RECOVERY_BYTES: u64 = 64 * 1024 * 1024;
-    let Ok(file) = fs::File::open(transcript) else {
+    let Ok(mut file) = fs::File::open(transcript) else {
         return Vec::new();
     };
     let Ok(cwd) = fs::canonicalize(cwd) else {
@@ -362,8 +377,30 @@ pub(crate) fn scan_recovery_timestamps(transcript: &Path, cwd: &Path) -> Vec<i64
     let Some(root) = checkout_of(&cwd) else {
         return Vec::new();
     };
-    let mut reader = std::io::BufReader::new(file.take(MAX_RECOVERY_BYTES));
     let mut line = Vec::new();
+    let mut reader: Box<dyn BufRead> = if transcript.extension().is_some_and(|e| e == "zstd") {
+        let Ok(mut decoder) = zstd::stream::read::Decoder::new(file) else {
+            return Vec::new();
+        };
+        let _ = decoder.window_log_max(27);
+        Box::new(std::io::BufReader::new(decoder.take(MAX_RECOVERY_BYTES)))
+    } else {
+        let len = file.metadata().map(|m| m.len()).unwrap_or(0);
+        if len > MAX_RECOVERY_BYTES {
+            if file
+                .seek(SeekFrom::Start(len - MAX_RECOVERY_BYTES))
+                .is_err()
+            {
+                return Vec::new();
+            }
+            let mut br = std::io::BufReader::new(file.take(MAX_RECOVERY_BYTES));
+            let _ = br.read_until(b'\n', &mut line);
+            line.clear();
+            Box::new(br)
+        } else {
+            Box::new(std::io::BufReader::new(file.take(MAX_RECOVERY_BYTES)))
+        }
+    };
     let mut capture = Capture::default();
     let mut running = HashMap::new();
     let mut dirs = HashMap::new();
@@ -396,6 +433,19 @@ pub(crate) fn scan_recovery_timestamps(transcript: &Path, cwd: &Path) -> Vec<i64
         );
     }
     recoveries
+}
+
+fn same_checkout_file(result_path: Option<&str>, call_path: &str, cwd: &Path, root: &Path) -> bool {
+    let Some(fp) = result_path else {
+        return false;
+    };
+    if fp == call_path {
+        return true;
+    }
+    matches!(
+        (checkout_file(fp, cwd, root), checkout_file(call_path, cwd, root)),
+        (Some(a), Some(b)) if a == b
+    )
 }
 
 /// The repo-relative path (forward slashes) of an existing file inside `root`, or `None` for anything else: outside the
@@ -701,5 +751,105 @@ mod tests {
             "content": [{"type": "text", "text": "Exit code 2\nusage error"}]
         });
         assert_eq!(claude_status(&block_2, &ok_result), None);
+    }
+
+    #[test]
+    fn w4b_fix_capture_relative_case_path_cross_scan_running_and_zstd_recovery() {
+        let t = tempfile::tempdir().unwrap();
+        let repo = t.path().join("repo");
+        std::fs::create_dir_all(repo.join(".git")).unwrap();
+        std::fs::create_dir_all(repo.join("src")).unwrap();
+        let lib = repo.join("src/lib.rs");
+        std::fs::write(&lib, "pub fn x() {}\n").unwrap();
+
+        let cwd_str = repo.to_string_lossy().to_string();
+        let at = 1_700_000_000_000i64;
+        // 1. Cross-scan running + relative/abs path normalization in toolUseResult
+        let mut cap = Capture::default();
+        let call_line = json!({
+            "type": "assistant",
+            "cwd": cwd_str,
+            "timestamp": "2026-12-18T10:00:00Z",
+            "message": {
+                "content": [{
+                    "type": "tool_use",
+                    "id": "edit-1",
+                    "name": "Edit",
+                    "input": {"file_path": "src/lib.rs"}
+                }]
+            }
+        })
+        .to_string();
+        let canon_repo = fs::canonicalize(&repo).unwrap();
+        let scan1 = cap.events(
+            format!("{call_line}\n").as_bytes(),
+            &canon_repo,
+            &canon_repo,
+        );
+        assert!(scan1.touched.is_empty());
+
+        let res_line = json!({
+            "type": "user",
+            "cwd": cwd_str,
+            "timestamp": "2026-12-18T10:00:02Z",
+            "toolUseResult": {"filePath": lib.to_string_lossy()},
+            "message": {
+                "content": [{
+                    "type": "tool_result",
+                    "tool_use_id": "edit-1",
+                    "is_error": false,
+                    "content": "ok"
+                }]
+            }
+        })
+        .to_string();
+        let scan2 = cap.events(format!("{res_line}\n").as_bytes(), &canon_repo, &canon_repo);
+        assert_eq!(
+            scan2.touched.len(),
+            1,
+            "cross-scan Edit tool_use + tool_result with abs/rel path must record touched file"
+        );
+
+        // 2. scan_recovery_timestamps on .zstd transcript
+        let zstd_path = t.path().join("sess.jsonl.zstd");
+        let rec_lines = format!(
+            "{}\n{}\n{}\n{}\n{}\n{}\n",
+            json!({
+                "type": "assistant", "cwd": cwd_str, "timestamp": "2026-12-18T10:00:00Z",
+                "message": {"content": [{"type": "tool_use", "id": "t1", "name": "Bash", "input": {"command": "cargo test"}}]}
+            }),
+            json!({
+                "type": "user", "cwd": cwd_str, "timestamp": "2026-12-18T10:00:01Z",
+                "toolUseResult": {"interrupted": false, "stdout": "FAILED"},
+                "message": {"content": [{"type": "tool_result", "tool_use_id": "t1", "is_error": true, "content": "Exit code 1"}]}
+            }),
+            json!({
+                "type": "assistant", "cwd": cwd_str, "timestamp": "2026-12-18T10:00:02Z",
+                "message": {"content": [{"type": "tool_use", "id": "e1", "name": "Edit", "input": {"file_path": "src/lib.rs"}}]}
+            }),
+            json!({
+                "type": "user", "cwd": cwd_str, "timestamp": "2026-12-18T10:00:03Z",
+                "toolUseResult": {"filePath": lib.to_string_lossy()},
+                "message": {"content": [{"type": "tool_result", "tool_use_id": "e1", "is_error": false, "content": "ok"}]}
+            }),
+            json!({
+                "type": "assistant", "cwd": cwd_str, "timestamp": "2026-12-18T10:00:05Z",
+                "message": {"content": [{"type": "tool_use", "id": "t2", "name": "Bash", "input": {"command": "cargo test"}}]}
+            }),
+            json!({
+                "type": "user", "cwd": cwd_str, "timestamp": "2026-12-18T10:00:06Z",
+                "toolUseResult": {"interrupted": false, "stdout": "ok"},
+                "message": {"content": [{"type": "tool_result", "tool_use_id": "t2", "is_error": false, "content": "ok"}]}
+            }),
+        );
+        let compressed = zstd::encode_all(rec_lines.as_bytes(), 0).unwrap();
+        std::fs::write(&zstd_path, compressed).unwrap();
+        let recs = scan_recovery_timestamps(&zstd_path, &repo);
+        assert_eq!(
+            recs.len(),
+            1,
+            "scan_recovery_timestamps must support .zstd transcripts"
+        );
+        let _ = at;
     }
 }

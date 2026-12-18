@@ -893,14 +893,56 @@ pub(super) fn handoff_context_of_repo(cwd: &str, repo: &Repo) -> Option<String> 
     match repo {
         Repo::Read(facts) => Some(facts.branch_context_hash()),
         Repo::AskGit => {
-            let head = git(cwd, &["rev-parse", "--abbrev-ref", "HEAD"]);
-            let git_dir = git(cwd, &["rev-parse", "--git-dir"]);
-            if head.is_empty() && git_dir.is_empty() {
-                None
-            } else {
-                let key = format!("{git_dir}\0{head}");
-                Some(footnote_core::hash(key.as_bytes())[..16].to_string())
+            let raw_git_dir = git(cwd, &["rev-parse", "--absolute-git-dir"]);
+            if raw_git_dir.is_empty() {
+                return None;
             }
+            let git_dir_path = fs::canonicalize(&raw_git_dir)
+                .map(strip_verbatim)
+                .unwrap_or_else(|_| PathBuf::from(&raw_git_dir));
+            let raw_common = git(cwd, &["rev-parse", "--git-common-dir"]);
+            let common_dir_path = if raw_common.is_empty() {
+                git_dir_path.clone()
+            } else {
+                let p = Path::new(&raw_common);
+                let joined = if p.is_absolute() {
+                    p.to_path_buf()
+                } else {
+                    Path::new(cwd).join(p)
+                };
+                fs::canonicalize(&joined)
+                    .map(strip_verbatim)
+                    .unwrap_or(joined)
+            };
+            let head_label = {
+                let sym = git(cwd, &["symbolic-ref", "-q", "HEAD"]);
+                if !sym.is_empty() {
+                    if let Some(b) = sym.strip_prefix("refs/heads/") {
+                        format!("branch:{b}")
+                    } else {
+                        format!("ref:{sym}")
+                    }
+                } else {
+                    let sha = git(cwd, &["rev-parse", "HEAD"]);
+                    if !sha.is_empty() {
+                        format!("detached:{}", sha.to_ascii_lowercase())
+                    } else {
+                        let abbrev = git(cwd, &["rev-parse", "--abbrev-ref", "HEAD"]);
+                        if abbrev.is_empty() {
+                            return None;
+                        }
+                        abbrev
+                    }
+                }
+            };
+            let base_ref = detect_base_ref(&common_dir_path, &git_dir_path).map(|(r, _)| r);
+            let key = format!(
+                "{}\0{}\0{}",
+                git_dir_path.to_string_lossy(),
+                head_label,
+                base_ref.as_deref().unwrap_or("")
+            );
+            Some(footnote_core::hash(key.as_bytes())[..16].to_string())
         }
         Repo::Absent => None,
     }
@@ -1083,4 +1125,41 @@ pub(super) fn git_status_with(cwd: &str, budget: Option<Duration>) -> Option<Str
     )
     .filter(|(code, _)| *code == Some(0))
     .map(|(_, out)| out)
+}
+
+#[cfg(test)]
+#[test]
+fn ask_git_handoff_context_matches_read_repo_across_branch_and_detached_head() {
+    let t = tempfile::tempdir().unwrap();
+    let repo = t.path().join("repo-w4a2");
+    fs::create_dir_all(&repo).unwrap();
+    let git_ok = |args: &[&str]| {
+        let out = std::process::Command::new("git")
+            .args(args)
+            .current_dir(&repo)
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "git {args:?} failed: {out:?}");
+    };
+    git_ok(&["init"]);
+    git_ok(&["config", "user.email", "t@example.com"]);
+    git_ok(&["config", "user.name", "T"]);
+    fs::write(repo.join("a.txt"), "hello\n").unwrap();
+    git_ok(&["add", "a.txt"]);
+    git_ok(&["commit", "-m", "init"]);
+
+    let cwd = repo.to_string_lossy().to_string();
+    let read_branch = handoff_context_of_repo(&cwd, &read_repo(&cwd));
+    let ask_branch = handoff_context_of_repo(&cwd, &Repo::AskGit);
+    assert!(read_branch.is_some());
+    assert_eq!(ask_branch, read_branch, "branch handoff hash mismatch");
+
+    git_ok(&["checkout", "--detach", "HEAD"]);
+    let read_detached = handoff_context_of_repo(&cwd, &read_repo(&cwd));
+    let ask_detached = handoff_context_of_repo(&cwd, &Repo::AskGit);
+    assert!(read_detached.is_some());
+    assert_eq!(
+        ask_detached, read_detached,
+        "detached HEAD handoff hash mismatch"
+    );
 }
