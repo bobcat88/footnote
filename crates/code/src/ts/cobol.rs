@@ -93,21 +93,31 @@ fn expand(line: &str) -> Vec<char> {
     out
 }
 
+/// Parse a `>>SOURCE FORMAT IS FREE|FIXED` directive anywhere from col 1 or after fixed cols 1-6.
+fn source_directive(l: &[char]) -> Option<bool> {
+    let parse_at = |slice: &[char]| -> Option<bool> {
+        let s: String = slice.iter().collect();
+        let d = s.trim_start().strip_prefix(">>")?.to_ascii_uppercase();
+        if d.contains("SOURCE") {
+            Some(d.contains("FREE"))
+        } else {
+            None
+        }
+    };
+    parse_at(l).or_else(|| if l.len() > 6 { parse_at(&l[6..]) } else { None })
+}
+
 /// Free format when a file says so (`>>SOURCE FORMAT IS FREE`), else when a tenth of its lines break the fixed layout (a
 /// seventh column that is not blank, `*`, `/`, `-`, `D` or `$`).
 fn starts_free(lines: &[Vec<char>]) -> bool {
     let mut seen = 0;
     let mut broken = 0;
     for l in lines.iter().take(2000) {
-        let t: String = l.iter().collect();
-        let t = t.trim();
-        if let Some(d) = t.strip_prefix(">>") {
-            let d = d.to_ascii_uppercase();
-            if d.contains("SOURCE") {
-                return d.contains("FREE");
-            }
+        if let Some(is_free) = source_directive(l) {
+            return is_free;
         }
-        if t.is_empty() {
+        let t: String = l.iter().collect();
+        if t.trim().is_empty() {
             continue;
         }
         seen += 1;
@@ -115,7 +125,7 @@ fn starts_free(lines: &[Vec<char>]) -> bool {
             broken += 1;
         }
     }
-    broken >= 2 && broken * 10 > seen
+    broken >= 3 && broken * 10 > seen
 }
 
 /// One `EXEC CICS ... END-EXEC` or `EXEC SQL ... END-EXEC` block extracted for I/O mapping.
@@ -164,20 +174,18 @@ fn tokens_inner(text: &str, mut blocks: Option<&mut Vec<ExecBlock>>) -> (Vec<Tok
     let lines: Vec<Vec<char>> = text.lines().map(expand).collect();
     let mut free = starts_free(&lines);
     let mut out: Vec<Tok> = Vec::new();
-    // A literal left open at a line's end, to be continued by a `-` line in fixed format.
+    // A literal or word left open at a line's end, to be continued by a `-` line in fixed format.
     let mut open: Option<(char, Tok)> = None;
+    let mut open_word: Option<Tok> = None;
     let mut exec = Exec::default();
     for (row, l) in lines.iter().enumerate() {
         let row = row as i32;
-        let line: String = l.iter().collect();
-        let trimmed = line.trim_start();
-        if let Some(d) = trimmed.strip_prefix(">>") {
-            let d = d.to_ascii_uppercase();
-            if d.contains("SOURCE") {
-                free = d.contains("FREE");
-            }
+        if let Some(is_free) = source_directive(l) {
+            free = is_free;
             continue;
         }
+        let line: String = l.iter().collect();
+        let trimmed = line.trim_start();
         let (start, cont) = if free {
             if trimmed.starts_with("*>") {
                 continue;
@@ -195,7 +203,7 @@ fn tokens_inner(text: &str, mut blocks: Option<&mut Vec<ExecBlock>>) -> (Vec<Tok
         };
         let end = if free { l.len() } else { l.len().min(72) };
         let mut i = start;
-        // A continuation line resumes the open literal after its own opening quote.
+        // A continuation line resumes the open literal after its own opening quote, or joins an open word.
         let mut lit: Option<(char, Tok)> = None;
         if cont {
             if let Some((q, t)) = open.take() {
@@ -208,9 +216,34 @@ fn tokens_inner(text: &str, mut blocks: Option<&mut Vec<ExecBlock>>) -> (Vec<Tok
                 } else {
                     push(&mut out, t, &mut exec, blocks.as_deref_mut());
                 }
+            } else if let Some(mut wt) = open_word.take() {
+                while i < end && l[i] == ' ' {
+                    i += 1;
+                }
+                if i < end && is_word_char(l[i]) {
+                    let s = i;
+                    while i < end && is_word_char(l[i]) {
+                        i += 1;
+                    }
+                    let tail: String = l[s..i].iter().collect();
+                    wt.raw.push_str(&tail);
+                    wt.up = wt.raw.to_uppercase();
+                    if !free && l[i..end].iter().all(|c| *c == ' ') {
+                        open_word = Some(wt);
+                    } else {
+                        push(&mut out, wt, &mut exec, blocks.as_deref_mut());
+                    }
+                } else {
+                    push(&mut out, wt, &mut exec, blocks.as_deref_mut());
+                }
             }
-        } else if let Some((_, t)) = open.take() {
-            push(&mut out, t, &mut exec, blocks.as_deref_mut());
+        } else {
+            if let Some((_, t)) = open.take() {
+                push(&mut out, t, &mut exec, blocks.as_deref_mut());
+            }
+            if let Some(wt) = open_word.take() {
+                push(&mut out, wt, &mut exec, blocks.as_deref_mut());
+            }
         }
         let mut first = !cont && lit.is_none();
         while i < end {
@@ -291,7 +324,15 @@ fn tokens_inner(text: &str, mut blocks: Option<&mut Vec<ExecBlock>>) -> (Vec<Tok
                 t.raw = l[s..i].iter().collect();
                 t.up = t.raw.to_uppercase();
                 t.end = i as i32;
-            } else if c == '.' && (i + 1 >= end || l[i + 1] == ' ') {
+                if !free && l[i..end].iter().all(|c| *c == ' ') {
+                    open_word = Some(t);
+                    break;
+                }
+            } else if c == '.'
+                && (i + 1 >= end
+                    || l[i + 1] == ' '
+                    || (l[i + 1] == '*' && i + 2 < end && l[i + 2] == '>'))
+            {
                 t.kind = Kind::Period;
                 t.raw = ".".into();
                 t.up = ".".into();
@@ -310,6 +351,10 @@ fn tokens_inner(text: &str, mut blocks: Option<&mut Vec<ExecBlock>>) -> (Vec<Tok
     if let Some((_, t)) = open.take() {
         out.push(t);
     }
+    if let Some(wt) = open_word.take() {
+        push(&mut out, wt, &mut exec, blocks);
+    }
+    abort_exec(&mut out, &mut exec);
     (out, lines.len() as i32)
 }
 
@@ -319,6 +364,29 @@ struct Exec {
     on: bool,
     start_row: i32,
     words: Vec<Tok>,
+    /// Tokens collected while `on` so an unclosed `EXEC` without `END-EXEC` can be replayed safely.
+    pending: Vec<Tok>,
+}
+
+fn clone_tok(t: &Tok) -> Tok {
+    Tok {
+        kind: t.kind,
+        raw: t.raw.clone(),
+        up: t.up.clone(),
+        row: t.row,
+        col: t.col,
+        end: t.end,
+        area_a: t.area_a,
+        free: t.free,
+    }
+}
+
+fn abort_exec(out: &mut Vec<Tok>, exec: &mut Exec) {
+    if exec.on {
+        exec.on = false;
+        exec.words.clear();
+        out.append(&mut exec.pending);
+    }
 }
 
 /// Emit calls or copybooks implied by one `EXEC ... END-EXEC` block and optionally record it for `io_map`.
@@ -361,6 +429,39 @@ fn finish_exec(
                 toks,
             });
         }
+    }
+    if let [sql, inc, lib, slash, mem] = words.as_slice()
+        && sql.kind == Kind::Word
+        && sql.up.starts_with("SQL")
+        && inc.is("INCLUDE")
+        && matches!(lib.kind, Kind::Word | Kind::Lit)
+        && slash.kind == Kind::Other
+        && slash.raw == "/"
+        && matches!(mem.kind, Kind::Word | Kind::Lit)
+    {
+        let combined = format!("{}/{}", lib.raw, mem.raw);
+        let up = combined.to_uppercase();
+        out.push(Tok {
+            kind: Kind::Word,
+            raw: COPY.into(),
+            up: COPY.into(),
+            row: lib.row,
+            col: lib.col,
+            end: lib.col,
+            area_a: false,
+            free: lib.free,
+        });
+        out.push(Tok {
+            kind: Kind::Word,
+            raw: combined,
+            up,
+            row: lib.row,
+            col: lib.col,
+            end: mem.end,
+            area_a: lib.area_a,
+            free: lib.free,
+        });
+        return;
     }
     if let [sql, inc, name] = words.as_slice()
         && sql.kind == Kind::Word
@@ -491,14 +592,29 @@ fn expr_text(toks: &[Tok]) -> String {
 
 /// Keep tokens outside `EXEC ... END-EXEC` blocks; inside them extract `EXEC SQL INCLUDE` copybooks and `EXEC CICS` program transfers.
 fn push(out: &mut Vec<Tok>, t: Tok, exec: &mut Exec, blocks: Option<&mut Vec<ExecBlock>>) {
-    let cap = if blocks.is_some() { 1024 } else { 128 };
+    let cap = 1024;
     if t.kind == Kind::Word {
         if exec.on {
             if t.up == "END-EXEC" {
                 exec.on = false;
+                exec.pending.clear();
                 let end_row = t.row;
                 finish_exec(out, exec, blocks, end_row);
-            } else if exec.words.len() < cap {
+                return;
+            }
+            if t.up == "EXEC" || exec.pending.len() >= cap {
+                abort_exec(out, exec);
+                if t.up == "EXEC" {
+                    exec.on = true;
+                    exec.start_row = t.row;
+                    exec.words.clear();
+                    return;
+                }
+                out.push(t);
+                return;
+            }
+            exec.pending.push(clone_tok(&t));
+            if exec.words.len() < cap {
                 exec.words.push(t);
             }
             return;
@@ -507,13 +623,21 @@ fn push(out: &mut Vec<Tok>, t: Tok, exec: &mut Exec, blocks: Option<&mut Vec<Exe
             exec.on = true;
             exec.start_row = t.row;
             exec.words.clear();
+            exec.pending.clear();
             return;
         }
     } else if exec.on {
+        if exec.pending.len() >= cap {
+            abort_exec(out, exec);
+            out.push(t);
+            return;
+        }
+        exec.pending.push(clone_tok(&t));
         let keep = if blocks.is_some() {
             matches!(t.kind, Kind::Lit | Kind::Other | Kind::Period)
         } else {
-            t.kind == Kind::Lit || (t.kind == Kind::Other && matches!(t.raw.as_str(), "(" | ")"))
+            t.kind == Kind::Lit
+                || (t.kind == Kind::Other && matches!(t.raw.as_str(), "(" | ")" | "/"))
         };
         if keep && exec.words.len() < cap {
             exec.words.push(t);
@@ -1009,9 +1133,19 @@ pub(super) fn extract(src: &[u8], path: &str, out: &mut FileFacts) {
                         .filter(|n| matches!(n.kind, Kind::Word | Kind::Lit))
                     {
                         let name = n.raw.trim().to_uppercase();
-                        // The enclosing program's open label ends where a nested program begins.
-                        let at = progs[top].label.take();
-                        close(&mut out.defs, at, t.row - 1);
+                        // Close any preceding program so sequential programs without `END PROGRAM` do not nest.
+                        if progs.len() > 1
+                            && let Some(prev) = progs.pop()
+                        {
+                            close(&mut out.defs, prev.label, t.row - 1);
+                            if let Some(d) = prev.def {
+                                let s = out.defs[d].span;
+                                out.defs[d].span = [s[0], s[1], (t.row - 1).max(s[0]), 1000];
+                            }
+                        } else {
+                            let at = progs[top].label.take();
+                            close(&mut out.defs, at, t.row - 1);
+                        }
                         out.defs
                             .push(new_def(&name, format!("{PROGRAM_SIG}{name}"), n, None));
                         let state_idx = states.len();
@@ -1249,7 +1383,7 @@ pub(super) fn extract(src: &[u8], path: &str, out: &mut FileFacts) {
         .defs
         .iter()
         .any(|d| d.signature.starts_with(PROGRAM_SIG));
-    if !stem.is_empty() && (matches!(ext.as_str(), "cpy" | "copy") || !has_program) {
+    if !stem.is_empty() && (matches!(ext.as_str(), "cpy" | "copy" | "cpb") || !has_program) {
         let at = Tok {
             kind: Kind::Word,
             raw: stem.to_string(),
@@ -1345,9 +1479,17 @@ fn parse_data_item(
         return 1;
     };
     let mut j = 1usize;
-    let name_tok = toks
-        .get(1)
-        .filter(|n| n.kind == Kind::Word && !n.is("FILLER") && !is_data_clause_keyword(&n.up));
+    let next_is_pic = toks.get(2).is_some_and(|x| x.is("PIC") || x.is("PICTURE"));
+    let name_tok = toks.get(1).filter(|n| {
+        n.kind == Kind::Word
+            && !n.is("FILLER")
+            && (!is_data_clause_keyword(&n.up)
+                || (next_is_pic
+                    && matches!(
+                        n.up.as_str(),
+                        "KEY" | "INDEX" | "SIGN" | "VALUE" | "DISPLAY"
+                    )))
+    });
     if name_tok.is_some() || toks.get(1).is_some_and(|n| n.is("FILLER")) {
         j = 2;
     }
@@ -1587,6 +1729,43 @@ fn collect_descendants(
     }
 }
 
+fn is_descendant_of(st: &ProgState, anc_idx: usize, target_idx: usize) -> bool {
+    let Some(anc) = st.data_items.get(anc_idx) else {
+        return false;
+    };
+    for &c in &anc.children {
+        if c == target_idx || is_descendant_of(st, c, target_idx) {
+            return true;
+        }
+    }
+    false
+}
+
+fn find_qualified_data_item(st: &ProgState, name: &str, qual: Option<&str>) -> Option<usize> {
+    let cands = st.data_by_name.get(name)?;
+    if let Some(q) = qual
+        && let Some(anc_cands) = st.data_by_name.get(q)
+    {
+        for &cand in cands {
+            if anc_cands.iter().any(|&anc| is_descendant_of(st, anc, cand)) {
+                return Some(cand);
+            }
+        }
+        return None;
+    }
+    cands.first().copied()
+}
+
+fn parse_first_qual(toks: &[Tok], start: usize) -> Option<String> {
+    if toks.get(start).is_some_and(|x| x.is("OF") || x.is("IN")) {
+        toks.get(start.saturating_add(1))
+            .filter(|x| x.kind == Kind::Word)
+            .map(|x| x.up.clone())
+    } else {
+        None
+    }
+}
+
 fn collect_move_refs(toks: &[Tok], st: &ProgState, prog: &str, refs: &mut Vec<FieldRef>) {
     let Some(first) = toks.get(1) else {
         return;
@@ -1595,6 +1774,7 @@ fn collect_move_refs(toks: &[Tok], st: &ProgState, prog: &str, refs: &mut Vec<Fi
         let Some(src_tok) = toks.get(2).filter(|t| t.kind == Kind::Word) else {
             return;
         };
+        let src_qual = parse_first_qual(toks, 3);
         let mut j = skip_qualification(toks, 3);
         if !toks.get(j).is_some_and(|x| x.is("TO")) {
             return;
@@ -1603,18 +1783,11 @@ fn collect_move_refs(toks: &[Tok], st: &ProgState, prog: &str, refs: &mut Vec<Fi
         let Some(dst_tok) = toks.get(j).filter(|t| t.kind == Kind::Word) else {
             return;
         };
-        let Some(src_idx) = st
-            .data_by_name
-            .get(&src_tok.up)
-            .and_then(|v| v.first().copied())
-        else {
+        let dst_qual = parse_first_qual(toks, j.saturating_add(1));
+        let Some(src_idx) = find_qualified_data_item(st, &src_tok.up, src_qual.as_deref()) else {
             return;
         };
-        let Some(dst_idx) = st
-            .data_by_name
-            .get(&dst_tok.up)
-            .and_then(|v| v.first().copied())
-        else {
+        let Some(dst_idx) = find_qualified_data_item(st, &dst_tok.up, dst_qual.as_deref()) else {
             return;
         };
         let mut src_desc = Vec::new();
@@ -1801,8 +1974,9 @@ fn collect_add_refs(toks: &[Tok], prog: &str, refs: &mut Vec<FieldRef>) {
                 continue;
             }
             if let Some((next_j, _, _)) = parse_field_ref(toks, j, prog, FieldRefKind::Read, refs) {
-                if !has_giving {
-                    let _ = parse_field_ref(toks, j, prog, FieldRefKind::Write, refs);
+                if !has_giving && let Some(mut w) = refs.last().cloned() {
+                    w.kind = FieldRefKind::Write;
+                    refs.push(w);
                 }
                 j = next_j;
             } else {
@@ -1910,8 +2084,8 @@ pub(super) struct Index {
     copybook_items: HashMap<(usize, String), Vec<usize>>,
     /// Data-item definition index -> ancestor group names in upper case.
     ancestors: HashMap<usize, Vec<String>>,
-    /// File -> upper-case copybook names `COPY`'d by this file.
-    copied_by: HashMap<usize, Vec<String>>,
+    /// File -> `(upper_stem, optional_library)` copybooks `COPY`'d by this file.
+    copied_by: HashMap<usize, Vec<(String, Option<String>)>>,
 }
 
 impl Index {
@@ -2015,7 +2189,11 @@ pub(super) fn index<'a>(
             let up = c.name.trim().to_uppercase();
             let base = up.rsplit(['/', '\\']).next().unwrap_or(&up);
             let stem = base.rsplit_once('.').map_or(base, |(s, _)| s).to_string();
-            ix.copied_by.entry(c.file).or_default().push(stem);
+            let lib = c
+                .within
+                .first()
+                .map(|l| l.rsplit(['/', '\\']).next().unwrap_or(l).to_uppercase());
+            ix.copied_by.entry(c.file).or_default().push((stem, lib));
         }
     }
     for (file, (def, _)) in stands {
@@ -2030,7 +2208,7 @@ pub(super) fn index<'a>(
                 def,
                 file,
                 dirs,
-                ext: matches!(ext.as_str(), "cpy" | "copy"),
+                ext: matches!(ext.as_str(), "cpy" | "copy" | "cpb"),
             });
     }
     ix
@@ -2059,14 +2237,7 @@ pub(super) fn target(c: &Call, ix: &Index) -> Option<(usize, &'static str)> {
         let mut found: Vec<&Copybook> = all.iter().filter(|x| x.file != c.file).collect();
         if let Some(lib) = c.within.first() {
             let lib = lib.rsplit(['/', '\\']).next().unwrap_or(lib);
-            let named: Vec<&Copybook> = found
-                .iter()
-                .copied()
-                .filter(|x| x.dirs.iter().any(|d| d == lib))
-                .collect();
-            if !named.is_empty() {
-                found = named;
-            }
+            found.retain(|x| x.dirs.iter().any(|d| d == lib));
         }
         if found.len() > 1 {
             let by_ext: Vec<&Copybook> = found.iter().copied().filter(|x| x.ext).collect();
@@ -2135,20 +2306,33 @@ pub(super) fn target_field(r: &FieldRef, ix: &Index) -> Option<usize> {
     {
         return Some(one);
     }
-    if let Some(copies) = ix.copied_by.get(&r.file) {
-        let mut cands = Vec::new();
-        for stem in copies {
-            if let Some(cbs) = ix.copybooks.get(stem) {
-                for cb in cbs {
-                    if let Some(items) = ix.copybook_items.get(&(cb.file, r.name.clone())) {
-                        cands.extend(items.iter().copied());
+    let mut queue = vec![r.file];
+    let mut visited = HashSet::new();
+    visited.insert(r.file);
+    let mut cands = Vec::new();
+    while let Some(cur_file) = queue.pop() {
+        if let Some(copies) = ix.copied_by.get(&cur_file) {
+            for (stem, lib) in copies {
+                if let Some(cbs) = ix.copybooks.get(stem) {
+                    for cb in cbs {
+                        if let Some(l) = lib
+                            && !cb.dirs.iter().any(|d| d == l)
+                        {
+                            continue;
+                        }
+                        if let Some(items) = ix.copybook_items.get(&(cb.file, r.name.clone())) {
+                            cands.extend(items.iter().copied());
+                        }
+                        if visited.insert(cb.file) {
+                            queue.push(cb.file);
+                        }
                     }
                 }
             }
         }
-        if let Some(one) = pick_field_candidate(&cands, r.within.as_deref(), ix) {
-            return Some(one);
-        }
+    }
+    if let Some(one) = pick_field_candidate(&cands, r.within.as_deref(), ix) {
+        return Some(one);
     }
     None
 }
@@ -2816,5 +3000,312 @@ HELPER.
                 ("CUST-NAME", Some("WS-OUT-REC"), FieldRefKind::Write, 16),
             ]
         );
+    }
+
+    #[test]
+    fn regression_759_cobol_continuation_source_period_exec_and_data() {
+        // 1. Fixed col-7 `-` continuation joins hyphenated COBOL word tokens.
+        let cont_word = "\
+000100 IDENTIFICATION DIVISION.
+000200 PROGRAM-ID. CONTWORD.
+000300 PROCEDURE DIVISION.
+000400 MAIN-PARA.
+000500     PERFORM LONG-PARAGRAPH-
+000600-            NAME.
+000700     GOBACK.*> inline comment right after period
+000800 LONG-PARAGRAPH-NAME.
+000900     EXIT.
+";
+        let f = scan(cont_word, "cbl");
+        assert_eq!(names(&f), ["CONTWORD", "MAIN-PARA", "LONG-PARAGRAPH-NAME"]);
+        assert_eq!(
+            f.calls.iter().map(|c| c.name.as_str()).collect::<Vec<_>>(),
+            ["LONG-PARAGRAPH-NAME"]
+        );
+
+        // 2. Fixed-col `000100 >>SOURCE FORMAT IS FREE`.
+        let fixed_source_free = "\
+000100 >>SOURCE FORMAT IS FREE
+identification division.
+program-id. srcfree.
+procedure division.
+main-para.
+    perform helper.
+    goback.*> trailing note
+helper.
+    exit.
+";
+        let f2 = scan(fixed_source_free, "cbl");
+        assert_eq!(names(&f2), ["SRCFREE", "main-para", "helper"]);
+        assert_eq!(
+            f2.calls.iter().map(|c| c.name.as_str()).collect::<Vec<_>>(),
+            ["helper"]
+        );
+
+        // 3. Small copybook with 2 non-fixed col-7 chars stays fixed-format.
+        let small_cpy = concat!(
+            "      * note 1\n",
+            "      * note 2\n",
+            "       01  WS-HDR.\n",
+            "           05 WS-A PIC X.\n",
+            "ABCDEFG\n",
+            "HIJKLMN\n",
+        );
+        let f3 = scan(small_cpy, "cpb");
+        assert!(
+            f3.defs
+                .iter()
+                .any(|d| d.name == "WS-HDR" && d.kind == "value"),
+            "expected WS-HDR data item in fixed-format .cpb copybook"
+        );
+
+        // 4. EXEC SQL INCLUDE LIB/MEM END-EXEC preserves `/`.
+        let sql_inc = "\
+       IDENTIFICATION DIVISION.
+       PROGRAM-ID. SQLINC.
+       DATA DIVISION.
+       WORKING-STORAGE SECTION.
+           EXEC SQL INCLUDE MYLIB/MYMEM END-EXEC.
+       PROCEDURE DIVISION.
+       MAIN-PARA.
+           GOBACK.
+";
+        let f4 = scan(sql_inc, "cbl");
+        assert_eq!(copy_names(&f4), ["MYLIB/MYMEM"]);
+
+        // 5. Unclosed EXEC does not swallow the rest of the file.
+        let unclosed_exec = "\
+       IDENTIFICATION DIVISION.
+       PROGRAM-ID. UNCLOSED.
+       PROCEDURE DIVISION.
+       MAIN-PARA.
+           EXEC CICS RETURN
+           PERFORM AFTER-EXEC.
+       AFTER-EXEC.
+           GOBACK.
+";
+        let f5 = scan(unclosed_exec, "cbl");
+        assert!(
+            names(&f5).contains(&"AFTER-EXEC".to_string()),
+            "unclosed EXEC must not swallow AFTER-EXEC"
+        );
+
+        // 6. Large EXEC CICS > 128 tokens still finds PROGRAM('TARGET').
+        let mut big_exec = String::from(
+            "\
+       IDENTIFICATION DIVISION.
+       PROGRAM-ID. BIGCICS.
+       PROCEDURE DIVISION.
+       MAIN-PARA.
+           EXEC CICS LINK\n",
+        );
+        for i in 0..140 {
+            big_exec.push_str(&format!("               COMMAREA(WS-F{i})\n"));
+        }
+        big_exec.push_str(concat!(
+            "               PROGRAM('BIGTGT')\n",
+            "           END-EXEC.\n",
+            "           GOBACK.\n",
+        ));
+        let f6 = scan(&big_exec, "cbl");
+        assert!(
+            f6.calls
+                .iter()
+                .any(|c| c.qualifier == CICS_CALL && c.name == "BIGTGT"),
+            "large EXEC CICS should extract PROGRAM('BIGTGT')"
+        );
+
+        // 7. Keyword-named data items before PIC are preserved.
+        let kw_data = "\
+       IDENTIFICATION DIVISION.
+       PROGRAM-ID. KWDATA.
+       DATA DIVISION.
+       WORKING-STORAGE SECTION.
+       01  KEY     PIC X(4).
+       01  INDEX   PIC 9(4).
+       01  SIGN    PIC X.
+       01  VALUE   PIC X(8).
+       01  DISPLAY PIC X(2).
+       PROCEDURE DIVISION.
+       MAIN-PARA.
+           GOBACK.
+";
+        let f7 = scan(kw_data, "cbl");
+        let items: Vec<&str> = f7
+            .defs
+            .iter()
+            .filter(|d| d.kind == "value")
+            .map(|d| d.name.as_str())
+            .collect();
+        assert_eq!(items, ["KEY", "INDEX", "SIGN", "VALUE", "DISPLAY"]);
+
+        // 8. ADD A TO B(IDX) without GIVING emits IDX Read once, B Read and Write once each.
+        let add_sub = "\
+       IDENTIFICATION DIVISION.
+       PROGRAM-ID. ADDSUB.
+       DATA DIVISION.
+       WORKING-STORAGE SECTION.
+       01  WS-A   PIC 9(4).
+       01  WS-IDX PIC 9(2).
+       01  WS-TBL.
+           05 WS-B PIC 9(4) OCCURS 5.
+       PROCEDURE DIVISION.
+       MAIN-PARA.
+           ADD WS-A TO WS-B(WS-IDX).
+           GOBACK.
+";
+        let f8 = scan(add_sub, "cbl");
+        let refs: Vec<(&str, FieldRefKind)> = f8
+            .cobol_field_refs
+            .iter()
+            .map(|r| (r.name.as_str(), r.kind))
+            .collect();
+        assert_eq!(
+            refs,
+            [
+                ("WS-A", FieldRefKind::Read),
+                ("WS-IDX", FieldRefKind::Read),
+                ("WS-B", FieldRefKind::Read),
+                ("WS-B", FieldRefKind::Write),
+            ]
+        );
+
+        // 9. MOVE CORR preserves OF/IN qualifiers.
+        let corr_qual = "\
+       IDENTIFICATION DIVISION.
+       PROGRAM-ID. CORRQUAL.
+       DATA DIVISION.
+       WORKING-STORAGE SECTION.
+       01  WS-IN.
+           05 HDR.
+              10 FLD PIC X(4).
+       01  WS-OUT.
+           05 HDR.
+              10 FLD PIC X(4).
+       PROCEDURE DIVISION.
+       MAIN-PARA.
+           MOVE CORR HDR OF WS-IN TO HDR OF WS-OUT.
+           GOBACK.
+";
+        let f9 = scan(corr_qual, "cbl");
+        assert!(
+            f9.cobol_field_refs
+                .iter()
+                .any(|r| r.name == "FLD" && r.kind == FieldRefKind::Read),
+            "MOVE CORR with OF qualifiers should expand FLD read"
+        );
+        assert!(
+            f9.cobol_field_refs
+                .iter()
+                .any(|r| r.name == "FLD" && r.kind == FieldRefKind::Write),
+            "MOVE CORR with OF qualifiers should expand FLD write"
+        );
+
+        // 10. Sequential programs without END PROGRAM do not nest.
+        let seq_progs = "\
+       IDENTIFICATION DIVISION.
+       PROGRAM-ID. FIRSTP.
+       PROCEDURE DIVISION.
+       P1.
+           EXIT.
+       IDENTIFICATION DIVISION.
+       PROGRAM-ID. SECONDP.
+       PROCEDURE DIVISION.
+       P2.
+           EXIT.
+";
+        let f10 = scan(seq_progs, "cbl");
+        let first_p = f10.defs.iter().find(|d| d.name == "FIRSTP").unwrap();
+        let second_p = f10.defs.iter().find(|d| d.name == "SECONDP").unwrap();
+        assert!(
+            first_p.span[2] < second_p.span[0],
+            "FIRSTP span {:?} must end before SECONDP starts at {}",
+            first_p.span,
+            second_p.span[0]
+        );
+    }
+
+    #[test]
+    fn regression_759_copy_missing_lib_fails_closed_and_transitive_target_field() {
+        // COPY X OF MISSING_LIB must not fall back to another library's X.
+        let defs = vec![
+            {
+                let mut d = Def::new(
+                    "CUSTREC".into(),
+                    "type",
+                    [0, 0, 0, 7],
+                    [0, 0, 5, 1000],
+                    format!("{COPYBOOK_SIG}CUSTREC"),
+                );
+                d.file = 1;
+                d
+            },
+            {
+                let mut d = Def::new(
+                    "CUST-ID".into(),
+                    "value",
+                    [0, 0, 0, 7],
+                    [0, 0, 0, 1000],
+                    "05 CUST-ID PIC 9(6)".into(),
+                );
+                d.file = 2;
+                d.owner = Some(String::new());
+                d
+            },
+            {
+                let mut d = Def::new(
+                    "BASE".into(),
+                    "type",
+                    [0, 0, 0, 4],
+                    [0, 0, 5, 1000],
+                    format!("{COPYBOOK_SIG}BASE"),
+                );
+                d.file = 2;
+                d
+            },
+            {
+                let mut d = Def::new(
+                    "MID".into(),
+                    "type",
+                    [0, 0, 0, 3],
+                    [0, 0, 5, 1000],
+                    format!("{COPYBOOK_SIG}MID"),
+                );
+                d.file = 3;
+                d
+            },
+        ];
+        let mut copy_missing = Call::new("CUSTREC".into(), COPY.into(), [0, 0, 0, 7]);
+        copy_missing.file = 0;
+        copy_missing.within = vec!["MISSING_LIB".into()];
+
+        let mut copy_mid = Call::new("MID".into(), COPY.into(), [0, 0, 0, 3]);
+        copy_mid.file = 0;
+        copy_mid.within = vec!["LIBA".into()];
+
+        let mut copy_base = Call::new("BASE".into(), COPY.into(), [0, 0, 0, 4]);
+        copy_base.file = 3;
+        copy_base.within = vec!["LIBA".into()];
+
+        let calls = vec![copy_missing, copy_mid, copy_base];
+        let paths = [
+            "app/MAIN.cbl",
+            "app/OTHER_LIB/CUSTREC.cpy",
+            "app/LIBA/BASE.cpy",
+            "app/LIBA/MID.cpy",
+        ];
+        let ix = index(&defs, &calls, |_| true, |f| paths[f]);
+
+        assert_eq!(target(&calls[0], &ix), None);
+
+        let fref = FieldRef {
+            name: "CUST-ID".into(),
+            prog: "MAIN".into(),
+            within: None,
+            file: 0,
+            range: [1, 0, 1, 7],
+            kind: FieldRefKind::Read,
+        };
+        assert_eq!(target_field(&fref, &ix), Some(1));
     }
 }
