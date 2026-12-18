@@ -215,7 +215,7 @@ function Browser({ title, opener, label, openerLabel, openerTip, openerVariant =
   const steps = isOpen && at?.path
     ? at.path.replace(/\/+$/, "").split("/").reduce((acc, part, i) => {
         const prev = acc[i - 1]?.path;
-        acc.push({ name: part, path: i === 0 ? `${part}/` : `${prev.replace(/\/$/, "")}/${part}` });
+        acc.push({ name: part || "/", path: i === 0 ? `${part}/` : `${prev.replace(/\/$/, "")}/${part}` });
         return acc;
       }, [])
     : [];

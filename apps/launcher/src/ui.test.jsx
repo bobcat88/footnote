@@ -108,4 +108,34 @@ describe("ui controls (#707)", () => {
       window.matchMedia = origMatchMedia;
     }
   });
+
+  it("Tip hides open popover when its trigger becomes disabled", () => {
+    const showPopover = vi.fn();
+    const hidePopover = vi.fn();
+    const origShow = HTMLElement.prototype.showPopover;
+    const origHide = HTMLElement.prototype.hidePopover;
+    HTMLElement.prototype.showPopover = showPopover;
+    HTMLElement.prototype.hidePopover = hidePopover;
+    try {
+      const { rerender } = render(
+        <Tip tip="Save changes">
+          <button type="button" disabled={false}>Save</button>
+        </Tip>,
+      );
+      const btn = screen.getByRole("button", { name: "Save" });
+      fireEvent.pointerEnter(btn.parentElement);
+      expect(showPopover).toHaveBeenCalled();
+      hidePopover.mockClear();
+
+      rerender(
+        <Tip tip="Save changes">
+          <button type="button" disabled>Save</button>
+        </Tip>,
+      );
+      expect(hidePopover).toHaveBeenCalled();
+    } finally {
+      HTMLElement.prototype.showPopover = origShow;
+      HTMLElement.prototype.hidePopover = origHide;
+    }
+  });
 });

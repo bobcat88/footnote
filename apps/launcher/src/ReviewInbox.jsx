@@ -167,16 +167,21 @@ export default function ReviewInbox({ initialTab = "all", status, projects, go, 
     if (!root) return;
     const key = `auto:${root}`;
     setBusyKey(key);
+    let changed = false;
     try {
       if (yes && !model.autoEnabled) {
         await footnote("config", "set", "library.auto_docs", "true");
+        changed = true;
       }
       await footnote("docs", "auto", yes ? "--yes" : "--no", root);
+      changed = true;
       toast(yes ? `Queued library docs for ${proj.name || "project"}` : `Skipped auto-docs for ${proj.name || "project"}`);
-      await refreshAll(["status"]);
     } catch (e) {
       toast(String(e), "warn");
     } finally {
+      if (changed) {
+        await refreshAll(["status"]).catch((e) => toast(String(e), "warn"));
+      }
       setBusyKey(null);
     }
   };

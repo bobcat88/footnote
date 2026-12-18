@@ -39,6 +39,8 @@ export default function IndexOffer({
   const titleId = useId();
   const previewGen = useRef(0);
   const cancelledRef = useRef(false);
+  const mountedRef = useRef(true);
+  useEffect(() => () => { mountedRef.current = false; }, []);
 
   const [selected, setSelected] = useState(() => new Set());
   const [previews, setPreviews] = useState({});
@@ -202,25 +204,34 @@ export default function IndexOffer({
         for (let j = i; j < selectedRepos.length; j++) {
           const rest = selectedRepos[j];
           cancelled.push(rest);
-          setResults((prev) => ({ ...prev, [rest.root]: { status: "cancelled" } }));
+          if (mountedRef.current) {
+            setResults((prev) => ({ ...prev, [rest.root]: { status: "cancelled" } }));
+          }
         }
         break;
       }
 
-      setResults((prev) => ({ ...prev, [repo.root]: { status: "indexing" } }));
+      if (mountedRef.current) {
+        setResults((prev) => ({ ...prev, [repo.root]: { status: "indexing" } }));
+      }
       try {
         await exec("code-index", repo.root);
         succeeded.push(repo);
-        setResults((prev) => ({ ...prev, [repo.root]: { status: "done" } }));
+        if (mountedRef.current) {
+          setResults((prev) => ({ ...prev, [repo.root]: { status: "done" } }));
+        }
       } catch (err) {
         const msg = String(err);
         failed.push({ repo, error: msg });
-        setResults((prev) => ({ ...prev, [repo.root]: { status: "error", error: msg } }));
+        if (mountedRef.current) {
+          setResults((prev) => ({ ...prev, [repo.root]: { status: "error", error: msg } }));
+        }
       }
     }
 
     onDone?.({ succeeded, failed, cancelled });
 
+    if (!mountedRef.current) return;
     if (failed.length === 0 && cancelled.length === 0) {
       onClose?.();
     } else {

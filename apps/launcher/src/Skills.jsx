@@ -182,18 +182,21 @@ function SuggestionsCard({ skillsOpt, prereq, done }) {
   const fixSetup = async () => {
     setSyncing(true);
     setError(null);
+    let changed = false;
     try {
       if (prereq.missingSuggestions && !prereq.skillsLocked) {
         await footnote("config", "set", SUGGEST_OPTION, "true");
+        changed = true;
       }
       if (prereq.missingThemes) {
         await footnote("skills", "sync");
+        changed = true;
       }
       toast("Skill suggestions and local folders synced.");
-      done();
     } catch (e) {
       setError(String(e));
     } finally {
+      if (changed) done();
       setSyncing(false);
     }
   };
@@ -485,6 +488,7 @@ function Pending({ list, option, done, split, loading, diffCache, diffs }) {
           {cards}
           {selectedItem && (
             <DetailPane
+              key={pendingKey(selectedItem)}
               s={selectedItem}
               diff={diffs.get(diffKey(selectedItem))}
               onRefresh={done}
@@ -512,7 +516,6 @@ function Change({ s, split, selected, open, diff, onRefresh, busy, onSelect, onT
     <li
       className={`change${selected ? " is-selected" : ""}${bs.isItemBusy ? " is-busy" : ""}`}
       aria-busy={bs.isItemBusy || undefined}
-      onClick={split ? (e) => { if (!e.target.closest("button")) onSelect(); } : undefined}
     >
       <div className="head">
         <span className="mono name">{s.name}</span>

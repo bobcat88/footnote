@@ -685,8 +685,18 @@ export default function CodeMap({
           ))}
         </nav>
         <div className="levels" role="group" aria-label="Level">
-          <button type="button" className={engine ? "on" : ""} aria-pressed={engine} onClick={() => !engine && setTrail(["engine"])}
-            aria-label={`Blocks${blocks != null ? `, ${blocks}` : ""}`}>
+          <button
+            type="button"
+            className={engine ? "on" : ""}
+            aria-pressed={engine}
+            onClick={() => {
+              if (!engine) {
+                setTrail(["engine"]);
+                onNavigate?.({ trail: ["engine"], selectedNodeId: null, mapView: view.current });
+              }
+            }}
+            aria-label={`Blocks${blocks != null ? `, ${blocks}` : ""}`}
+          >
             <Boxes size={13} strokeWidth={1.9} aria-hidden="true" />{blocks != null && num(blocks)}
           </button>
           <span className={engine ? "" : "on"} aria-label={engine ? "Files: open a block" : `Files, ${L?.nodes.length ?? 0}`}>

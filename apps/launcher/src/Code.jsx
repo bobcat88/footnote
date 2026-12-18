@@ -377,13 +377,13 @@ const spot = (e) => {
 
 function GraphCard({ p, i, open }) {
   const { data, error } = useRead(["code-map", "--root", p.path]);
-  const blocks = data?.blocks.filter((b) => b.symbols > 0) ?? [];
+  const blocks = (data?.blocks ?? []).filter((b) => b.symbols > 0);
   const sum = (k) => blocks.reduce((n, b) => n + (b[k] ?? 0), 0);
   const kpis = [
     [Boxes, "blocks", blocks.length],
     [FileCode2, "files", sum("files")],
     [GitFork, "symbols", sum("symbols")],
-    [Waypoints, "links", data?.links.length ?? 0],
+    [Waypoints, "links", data?.links?.length ?? 0],
   ];
   return (
     <button type="button" className="graph-card surface sq" style={{ "--i": i }} onClick={open} onPointerMove={spot}
@@ -403,8 +403,8 @@ function GraphCard({ p, i, open }) {
               const exact = data ? num(v) : null;
               const valEl = <b>{text}</b>;
               return (
-                <span key={label}>
-                  {exact && text !== exact ? <Tip tip={`${exact} ${label}`}>{valEl}</Tip> : valEl}
+                <span key={label} title={exact && text !== exact ? `${exact} ${label}` : undefined}>
+                  {valEl}
                   <small><Icon size={12} strokeWidth={1.9} aria-hidden="true" />{label}</small>
                 </span>
               );
@@ -434,8 +434,8 @@ function Layers({ root }) {
   const { data, error, loading } = useRead(["code-map", "--root", root]);
   if (error) return <Failed error={error} />;
   if (loading || !data) return <span className="skel" />;
-  const blocks = data.blocks.filter((b) => b.symbols > 0);
-  const links = data.links.filter((l) => blocks.some((b) => b.name === l.from) && blocks.some((b) => b.name === l.to));
+  const blocks = (data.blocks ?? []).filter((b) => b.symbols > 0);
+  const links = (data.links ?? []).filter((l) => blocks.some((b) => b.name === l.from) && blocks.some((b) => b.name === l.to));
   const calls = (b) => links.some((l) => l.from === b.name);
   const entry = blocks.filter((b) => b.entry);
   const base = blocks.filter((b) => !b.entry && !calls(b));
@@ -447,7 +447,7 @@ function Layers({ root }) {
     ["Base", "Shared by everything: calls no other block.", base],
   ].filter(([, , list]) => list.length);
   const down = (list) => links.filter((l) => list.some((b) => b.name === l.from)).sort((a, b) => b.references - a.references);
-  const kinds = KINDS.map(([k, label]) => [label, data.outside.filter((o) => o.class === k)]).filter(([, l]) => l.length);
+  const kinds = KINDS.map(([k, label]) => [label, (data.outside ?? []).filter((o) => o.class === k)]).filter(([, l]) => l.length);
   return (
     <div className="layers">
       {strata.map(([title, note, list]) => (

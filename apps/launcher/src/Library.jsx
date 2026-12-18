@@ -505,7 +505,8 @@ export default function Library({ status: parentStatus, refresh }) {
                   style={{ "--effort-anchor": anchor }}
                   onKeyDown={onEffortKey}
                 >
-                  {EFFORTS.map((e) => {
+                  {EFFORTS.map((e, i) => {
+                    const hasActive = EFFORTS.some((x) => x.id === state.effort);
                     const active = state.effort === e.id;
                     return (
                       <Tip key={e.id} tip={e.tip}>
@@ -514,7 +515,7 @@ export default function Library({ status: parentStatus, refresh }) {
                           role="radio"
                           data-effort={e.id}
                           aria-checked={active}
-                          tabIndex={active ? 0 : -1}
+                          tabIndex={active || (!hasActive && i === 0) ? 0 : -1}
                           disabled={state.effortLocked}
                           className="effort-stop"
                           onClick={() => chooseEffort(e.id)}

@@ -204,7 +204,7 @@ export function filesLevel(map, block) {
     .map(bridgeEdge);
   return {
     nodes,
-    edges: [...(map.links ?? []).filter((l) => l.from !== l.to).map(edge), ...bridges],
+    edges: [...(map.links ?? []).filter((l) => l.from !== l.to && fileIds.has(l.from) && fileIds.has(l.to)).map(edge), ...bridges],
     bridges,
     languages: [],
     hidden: [],

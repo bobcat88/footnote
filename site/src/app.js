@@ -24,14 +24,18 @@ if (!motion.matches && "IntersectionObserver" in window) {
     io.observe(n);
   }));
   const vo = new IntersectionObserver(es => es.forEach(e => {
-    if (e.isIntersecting) { e.target.classList.add("in"); vo.unobserve(e.target); }
+    if (e.isIntersecting) {
+      e.target.classList.add("in");
+      e.target.querySelectorAll(".bars").forEach(b => b.classList.add("in"));
+      vo.unobserve(e.target);
+    }
   }), { threshold: .18 });
   document.querySelectorAll(".chart,.timeline,.flow-grid,.bento,.proof").forEach(el => {
     el.classList.add("anim");
     vo.observe(el);
   });
 } else {
-  document.querySelectorAll(".chart,.timeline,.flow-grid,.bento,.proof").forEach(el => el.classList.add("in"));
+  document.querySelectorAll(".chart,.timeline,.flow-grid,.bento,.proof,.bars").forEach(el => el.classList.add("in"));
 }
 
 // Segmented tab switchers with keyboard navigation and elastic sliding indicator.

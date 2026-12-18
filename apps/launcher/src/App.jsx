@@ -97,7 +97,7 @@ export default function App() {
   const [[screen, view], setScreen] = useState(() => resolveLauncherRoute(location.hash, loadLastRoute()));
   const [inboxTick, setInboxTick] = useState(0);
   const [inboxSummary, setInboxSummary] = useState(null);
-  const [state, setState] = useState({ loading: true });
+  const [state, setState] = useState({ loading: true, scopeErrors: [undefined, undefined, undefined] });
   const refreshSeqRef = useRef(0);
   const slotSeqRef = useRef([0, 0, 0]);
   const [maximized, setMaximized] = useState(false);
@@ -131,38 +131,56 @@ export default function App() {
     const list = Array.isArray(scopes) && scopes.length ? scopes : ALL_SCOPES;
     const indices = list.map((s) => ALL_SCOPES.indexOf(s)).filter((i) => i >= 0);
     const targetIndices = indices.length ? indices : [0, 1, 2];
-    const isFullRefresh = targetIndices.length === ALL_SCOPES.length;
     const reads = targetIndices.map((i) => [ALL_SCOPES[i]]);
     const seq = ++refreshSeqRef.current;
     for (const slotIdx of targetIndices) slotSeqRef.current[slotIdx] = seq;
+    const hasInboxScope = list.some((scope) => scope !== "status");
     setState((s) => ({ ...s, loading: true }));
     const r = await load(reads, { force });
     const isLatest = seq === refreshSeqRef.current;
     if (r.error) {
-      if (isLatest) {
-        setState((s) => ({ ...s, loading: false, error: r.error }));
-        if (list.some((scope) => scope !== "status")) setInboxTick((t) => t + 1);
-      }
+      setState((s) => {
+        const nextErrors = Array.isArray(s.scopeErrors) ? [...s.scopeErrors] : [undefined, undefined, undefined];
+        let applied = false;
+        for (const slotIdx of targetIndices) {
+          if (slotSeqRef.current[slotIdx] === seq) {
+            nextErrors[slotIdx] = r.error;
+            applied = true;
+          }
+        }
+        if (!applied && !isLatest) return s;
+        const nextError = nextErrors.find(Boolean);
+        return {
+          ...s,
+          loading: isLatest ? false : s.loading,
+          scopeErrors: nextErrors,
+          ...(nextError ? { error: nextError } : {}),
+        };
+      });
+      if (hasInboxScope) setInboxTick((t) => t + 1);
       return;
     }
     setState((s) => {
       const nextData = Array.isArray(s.data) ? [...s.data] : [undefined, undefined, undefined];
+      const nextErrors = Array.isArray(s.scopeErrors) ? [...s.scopeErrors] : [undefined, undefined, undefined];
       let applied = false;
       targetIndices.forEach((slotIdx, k) => {
         if (slotSeqRef.current[slotIdx] === seq) {
           nextData[slotIdx] = r.data[k];
+          nextErrors[slotIdx] = undefined;
           applied = true;
         }
       });
       if (!applied && !isLatest) return s;
-      const nextError = isFullRefresh ? undefined : s.error;
+      const nextError = nextErrors.find(Boolean);
       return {
         loading: isLatest ? false : s.loading,
         data: nextData,
+        scopeErrors: nextErrors,
         ...(nextError ? { error: nextError } : {}),
       };
     });
-    if (isLatest && list.some((scope) => scope !== "status")) setInboxTick((t) => t + 1);
+    if (hasInboxScope) setInboxTick((t) => t + 1);
   }, []);
   useEffect(() => {
     refresh(ALL_SCOPES, { force: false });
@@ -202,9 +220,9 @@ export default function App() {
         return;
       }
       if (!(e.ctrlKey || e.metaKey) || e.altKey || e.shiftKey) return;
+      if (e.target?.closest?.("input, textarea, select, [contenteditable='true']")) return;
       const k = e.key.toLowerCase();
       if (k === "b") {
-        if (e.target?.closest?.("input, textarea, select, [contenteditable='true']")) return;
         e.preventDefault();
         toggleSidebar();
       } else {
@@ -310,7 +328,7 @@ export default function App() {
           ) : screen === "skills" ? (
             <Skills onChange={() => refresh(["status"])} />
           ) : screen === "code" ? (
-            <Code projects={projects} status={status} view={["symbol", "layers", "impact", "dead"].includes(view) ? view : "map"} go={(v) => go(`code/${v}`)} onRefresh={refresh} />
+            <Code projects={projects} status={status} view={["symbol", "layers", "impact", "dead", "io"].includes(view) ? view : "map"} go={(v) => go(`code/${v}`)} onRefresh={refresh} />
           ) : (
             <Overview status={status} projects={projects} activity={activity} refresh={refresh} go={go} />
           )}
