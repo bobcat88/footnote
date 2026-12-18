@@ -16,8 +16,8 @@
 
 use crate::read::{GuardCtx, GuardReason, MAX_SOURCE_FILE_BYTES, safe_read_source};
 use crate::ts::cobol::{
-    ExecBlock, ExecKind, Kind, PROGRAM_SIG, Tok, exec_blocks, label_kind, perform_clause,
-    statement_word, tokens,
+    ExecBlock, ExecKind, Kind, PROGRAM_SIG, Tok, label_kind, perform_clause, statement_word,
+    tokens_and_exec_blocks,
 };
 use anyhow::{Context, Result};
 use rusqlite::params;
@@ -246,8 +246,7 @@ pub fn cobol_dead_candidates(db: &Path, root: &Path) -> Result<CobolDeadReport> 
 /// because no workspace callers are known.
 #[must_use]
 pub fn analyze_cobol_source(text: &str, path: &str) -> Vec<ProgramDeadReport> {
-    let (toks, nlines) = tokens(text);
-    let execs = exec_blocks(text);
+    let (toks, nlines, execs) = tokens_and_exec_blocks(text);
     let last_line = nlines.max(1) as usize;
     let progs = extract_programs(&toks, last_line);
 

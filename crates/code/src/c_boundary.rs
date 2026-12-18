@@ -121,13 +121,19 @@ pub fn c_module_boundaries(
 }
 
 fn analyze_conn(conn: &Connection, migrated_files: &[String]) -> Result<ModuleBoundaryReport> {
+    let mut ext_clauses = Vec::with_capacity(HEADER_EXTS.len() + TU_EXTS.len());
+    for ext in HEADER_EXTS.iter().chain(TU_EXTS.iter()) {
+        ext_clauses.push(format!("lower(f.path) LIKE '%.{ext}'"));
+    }
+    let ext_filter = ext_clauses.join(" OR ");
+    let sym_sql = format!(
+        "SELECT s.id, s.name, f.path, COALESCE(s.line, 1)
+         FROM symbols s
+         JOIN files f ON f.id = s.file_id
+         WHERE s.kind IN ('function', 'method') AND ({ext_filter})"
+    );
     let mut sym_stmt = conn
-        .prepare(
-            "SELECT s.id, s.name, f.path, COALESCE(s.line, 1)
-             FROM symbols s
-             JOIN files f ON f.id = s.file_id
-             WHERE s.kind IN ('function', 'method')",
-        )
+        .prepare(&sym_sql)
         .context("failed to query function symbols")?;
 
     let mut symbols: HashMap<i64, SymbolDef> = HashMap::new();

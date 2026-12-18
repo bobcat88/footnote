@@ -329,6 +329,7 @@ pub(crate) fn map_inner(db: &Path, depth: usize, inside: Option<&str>) -> Result
     blocks.sort_by(|a, b| b.1.1.cmp(&a.1.1).then(a.0.cmp(b.0)));
     let mut links: Vec<_> = links.into_iter().collect();
     links.sort_by(|a, b| b.1.0.cmp(&a.1.0).then(a.0.cmp(&b.0)));
+    let linked_to: std::collections::HashSet<&str> = links.iter().map(|((_, to), _)| *to).collect();
     let mut outside: Vec<_> = outside.into_iter().collect();
     outside.sort_by(|a, b| b.1.0.cmp(&a.1.0).then(a.0.cmp(&b.0)));
     let bridges = bridges::detect(Path::new(&root), &file_to_block);
@@ -348,7 +349,7 @@ pub(crate) fn map_inner(db: &Path, depth: usize, inside: Option<&str>) -> Result
                 "name": b,
                 "files": f,
                 "symbols": s,
-                "entry": !links.iter().any(|((_, to), _)| to == b),
+                "entry": !linked_to.contains(b),
                 "language": primary_lang,
                 "languages": langs.iter().map(|(l, lf, ls)| json!({"name": l, "files": lf, "symbols": ls})).collect::<Vec<_>>(),
             });
