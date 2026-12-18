@@ -70,6 +70,16 @@ fn valid_endpoint(s: &str) -> bool {
 /// Milliseconds since the first call, so a backoff deadline fits in an atomic.
 static EPOCH: std::sync::OnceLock<Instant> = std::sync::OnceLock::new();
 static SKIP_UNTIL_MS: AtomicU64 = AtomicU64::new(0);
+/// Separate backoff for slow full `projects` scans so a slow git walk does not pause fast reads (#764).
+static PROJECTS_SKIP_UNTIL_MS: AtomicU64 = AtomicU64::new(0);
+
+fn skip_slot(args: &[String]) -> &'static AtomicU64 {
+    if args.len() == 1 && args[0] == "projects" {
+        &PROJECTS_SKIP_UNTIL_MS
+    } else {
+        &SKIP_UNTIL_MS
+    }
+}
 
 fn now_ms() -> u64 {
     EPOCH.get_or_init(Instant::now).elapsed().as_millis() as u64 + 1
@@ -111,7 +121,8 @@ fn read_in(state: &Path, args: &[String]) -> Option<Reply> {
     {
         return None;
     }
-    if now_ms() < SKIP_UNTIL_MS.load(Ordering::Relaxed) {
+    let skip_until = skip_slot(args);
+    if now_ms() < skip_until.load(Ordering::Relaxed) {
         return None;
     }
     // No file, no daemon (or an old one): the common case when it is not running, and it costs one failed open.
@@ -123,12 +134,12 @@ fn read_in(state: &Path, args: &[String]) -> Option<Reply> {
     }
     let (state, args) = (state.to_path_buf(), args.to_vec());
     let (tx, rx) = mpsc::channel();
-    // The pipe has no read timeout: a daemon that stops answering must not stall the window, so the exchange runs on its
-    // own thread and is abandoned (it ends when the daemon answers or the pipe closes) once it is too slow.
+    // The pipe has no read timeout on Windows: a daemon that stops answering must not stall the window, so the exchange
+    // runs on its own thread and is abandoned (it ends when the daemon answers or the pipe closes) once it is too slow.
     std::thread::spawn(move || {
         let _ = tx.send(exchange(&state, &endpoint, &token, &args));
     });
-    settle(rx.recv_timeout(EXCHANGE_TIMEOUT), &SKIP_UNTIL_MS)
+    settle(rx.recv_timeout(EXCHANGE_TIMEOUT), skip_until)
 }
 
 /// Turn the outcome of one exchange into the read's result, and start the backoff when the daemon was unusable.
@@ -300,6 +311,8 @@ fn connect(_state: &Path, endpoint: &str) -> std::io::Result<(BufReader<Pipe>, P
 #[cfg(unix)]
 fn connect(state: &Path, endpoint: &str) -> std::io::Result<(BufReader<Pipe>, Pipe)> {
     let socket = Pipe::connect(state.join(format!("{endpoint}.sock")))?;
+    socket.set_read_timeout(Some(EXCHANGE_TIMEOUT))?;
+    socket.set_write_timeout(Some(EXCHANGE_TIMEOUT))?;
     let writer = socket.try_clone()?;
     Ok((BufReader::new(socket), writer))
 }
