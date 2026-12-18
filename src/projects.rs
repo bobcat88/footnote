@@ -680,6 +680,12 @@ pub fn turn_with_model(
                 .filter(|m| !m.is_empty() && !m.eq_ignore_ascii_case("unknown"))
                 .map(str::to_string)
         });
+    if let Some(prev) = prev.as_ref()
+        && prev["agent"].as_str().unwrap_or("") == agent
+        && prev["model"].as_str() == model.as_deref()
+    {
+        return Ok(());
+    }
     let mut record = json!({"session": session, "agent": agent, "at": now()});
     if let Some(model) = model {
         record["model"] = json!(model);
