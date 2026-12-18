@@ -1,0 +1,226 @@
+//! Agent CLI selection and subprocess invocation for claude and codex.
+use anyhow::{Context, Result, bail};
+use serde_json::{Value, json};
+use std::io::Write;
+use std::path::Path;
+use std::process::{Command, Stdio};
+use wait_timeout::ChildExt;
+
+use super::TIMEOUT;
+
+pub(super) fn pick(agent: Option<&str>, model: Option<&str>) -> Result<(String, String)> {
+    let agent = match agent {
+        Some(a) => a.to_string(),
+        None => {
+            let registered = crate::install::memory_registrations()?;
+            let has = |name: &str| {
+                registered
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .any(|r| r["agent"] == name)
+            };
+            if has("claude-code") {
+                "claude".to_string()
+            } else if has("codex") {
+                "codex".to_string()
+            } else {
+                bail!(
+                    "no agent registered with Footnote Memory can run the cleaning (Claude Code or Codex)"
+                );
+            }
+        }
+    };
+    anyhow::ensure!(
+        matches!(agent.as_str(), "claude" | "codex"),
+        "unknown cleaning agent"
+    );
+    let model = match (agent.as_str(), model) {
+        (_, Some(m)) => m.to_string(),
+        ("claude", None) => "haiku".to_string(),
+        ("codex", None) => String::new(), // Codex's own default model
+        (other, _) => bail!("unknown agent `{other}`: use claude or codex"),
+    };
+    Ok((agent, model))
+}
+
+/// The tool-free Claude Code call every pass (retire and merge) uses: no tools, no MCP servers, nothing saved, in an empty
+/// folder, with Footnote's own hook off.
+pub(super) fn claude_command(program: &Path, model: &str, dir: &Path) -> Command {
+    let mut cmd = Command::new(program);
+    cmd.args([
+        "-p",
+        "--model",
+        model,
+        "--tools",
+        "",
+        "--strict-mcp-config",
+        "--no-session-persistence",
+        "--output-format",
+        "json",
+    ]);
+    cmd.current_dir(dir).env("FOOTNOTE_HOOK_OFF", "1");
+    cmd
+}
+
+pub(super) fn run_prompt_cmd(mut cmd: Command, label: &str, prompt: &str) -> Result<String> {
+    cmd.stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null());
+    let mut child = cmd
+        .spawn()
+        .with_context(|| format!("cannot start {label}"))?;
+    let write_res = match child.stdin.take() {
+        Some(mut stdin) => stdin.write_all(prompt.as_bytes()),
+        None => {
+            footnote_core::kill_process_tree(&mut child);
+            bail!("no stdin");
+        }
+    };
+    if let Err(e) = write_res {
+        footnote_core::kill_process_tree(&mut child);
+        return Err(e.into());
+    }
+    // Read stdout on a thread so a large answer cannot fill the pipe while we wait.
+    let mut stdout = match child.stdout.take() {
+        Some(s) => s,
+        None => {
+            footnote_core::kill_process_tree(&mut child);
+            bail!("no stdout");
+        }
+    };
+    let reader = std::thread::spawn(move || {
+        let mut s = String::new();
+        let _ = std::io::Read::read_to_string(&mut stdout, &mut s);
+        s
+    });
+    let Some(status) = child.wait_timeout(TIMEOUT)? else {
+        footnote_core::kill_process_tree(&mut child);
+        bail!("{label} timed out after {} minutes", TIMEOUT.as_secs() / 60);
+    };
+    let stdout = reader.join().unwrap_or_default();
+    if !status.success() {
+        bail!("{label} failed ({status})");
+    }
+    Ok(stdout)
+}
+
+/// One non-interactive call, with no tools, in an empty folder, with Footnote's own hook off. Returns the answer text and
+/// the token usage when the agent reports it.
+pub(super) fn ask_claude(
+    program: &Path,
+    state: &Path,
+    model: &str,
+    prompt: &str,
+) -> Result<(String, Value)> {
+    let dir = state.join("memory-clean");
+    crate::state::ensure_private_dir(&dir)?;
+    let stdout = run_prompt_cmd(claude_command(program, model, &dir), "Claude Code", prompt)?;
+    let v: Value = serde_json::from_str(stdout.trim()).context("`claude` did not answer JSON")?;
+    if v["is_error"] == true {
+        bail!("`claude` reported an error");
+    }
+    let input: u64 = [
+        "input_tokens",
+        "cache_creation_input_tokens",
+        "cache_read_input_tokens",
+    ]
+    .iter()
+    .filter_map(|k| v["usage"][*k].as_u64())
+    .sum();
+    Ok((
+        v["result"].as_str().unwrap_or_default().to_string(),
+        json!({"input_tokens": input,
+                "output_tokens": v["usage"]["output_tokens"], "cost_usd": v["total_cost_usd"]}),
+    ))
+}
+
+/// Tool-free read-only Codex CLI call in an isolated empty directory with Footnote hooks disabled (#222).
+pub(super) fn codex_command(program: &Path, model: &str, dir: &Path, out_path: &Path) -> Command {
+    let mut cmd = Command::new(program);
+    cmd.args(["-a", "never", "exec"]);
+    if !model.is_empty() {
+        cmd.args(["-m", model]);
+    }
+    cmd.args([
+        "--sandbox",
+        "read-only",
+        "--ephemeral",
+        "--skip-git-repo-check",
+        "--ignore-user-config",
+        "--ignore-rules",
+        "--disable",
+        "shell_tool",
+        "--disable",
+        "unified_exec",
+        "--disable",
+        "hooks",
+        "--disable",
+        "apps",
+        "--disable",
+        "plugins",
+        "--disable",
+        "memories",
+        "--disable",
+        "view_image",
+        "--disable",
+        "image_generation",
+        "--json",
+        "-o",
+    ]);
+    cmd.arg(out_path);
+    cmd.arg("-");
+    cmd.current_dir(dir).env("FOOTNOTE_HOOK_OFF", "1");
+    cmd
+}
+
+pub(super) fn parse_codex_jsonl(stdout: &str) -> (Option<String>, Value) {
+    let mut last_message = None;
+    let mut usage = Value::Null;
+    for line in stdout.lines().map(str::trim).filter(|l| !l.is_empty()) {
+        let Ok(v) = serde_json::from_str::<Value>(line) else {
+            continue;
+        };
+        if v["type"] == "item.completed"
+            && v["item"]["type"] == "agent_message"
+            && let Some(text) = v["item"]["text"].as_str()
+        {
+            last_message = Some(text.to_string());
+        } else if v["type"] == "turn.completed" && v["usage"].is_object() {
+            let input = v["usage"]["input_tokens"].as_u64().unwrap_or(0)
+                + v["usage"]["cached_input_tokens"].as_u64().unwrap_or(0);
+            usage = json!({
+                "input_tokens": input,
+                "output_tokens": v["usage"]["output_tokens"].as_u64().unwrap_or(0),
+            });
+        }
+    }
+    (last_message, usage)
+}
+
+pub(super) fn ask_codex(
+    program: &Path,
+    state: &Path,
+    model: &str,
+    prompt: &str,
+) -> Result<(String, Value)> {
+    let dir = state.join("memory-clean");
+    crate::state::ensure_private_dir(&dir)?;
+    let out = tempfile::Builder::new()
+        .prefix("codex-out-")
+        .suffix(".txt")
+        .tempfile_in(&dir)?
+        .into_temp_path();
+    let stdout = run_prompt_cmd(codex_command(program, model, &dir, &out), "Codex", prompt)?;
+    let file_text = std::fs::read_to_string(&out).unwrap_or_default();
+    let (jsonl_text, usage) = parse_codex_jsonl(&stdout);
+    let reply = if !file_text.trim().is_empty() {
+        file_text
+    } else if let Some(text) = jsonl_text {
+        text
+    } else {
+        stdout
+    };
+    anyhow::ensure!(!reply.trim().is_empty(), "`codex` returned an empty answer");
+    Ok((reply, usage))
+}

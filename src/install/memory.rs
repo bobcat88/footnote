@@ -1,0 +1,1034 @@
+//! Agent memory MCP server and hook installer, uninstaller, and registration status.
+#[cfg(feature = "memory")]
+use anyhow::{Context, Result, bail};
+#[cfg(feature = "memory")]
+use footnote_core::portable;
+use serde_json::{Value, json};
+#[cfg(feature = "memory")]
+use std::path::{Path, PathBuf};
+
+#[cfg(feature = "memory")]
+use super::io::{
+    add_hooks, add_server, append_once, append_once_unchecked, backup, codex_server, edit_text,
+    file_stamp, merge_json, replace_atomically,
+};
+#[cfg(feature = "memory")]
+use super::lean::{
+    LEAN_SERVER, add_agy_hooks, add_memory_tool_hooks, agy_lean_command, agy_lean_desired,
+};
+#[cfg(feature = "memory")]
+use super::quoting::{checked, quoted, shell_word, without_toml_table};
+#[cfg(feature = "memory")]
+use super::{SERVER, antigravity_config_dirs, claude_profiles, home};
+
+pub(super) fn agy_mcp_entry(entry: &Value) -> Value {
+    let mut out = entry.clone();
+    if let Some(obj) = out.as_object_mut() {
+        let mut tools = serde_json::Map::new();
+        tools.insert("footnote_recall".to_string(), json!({"eager": true}));
+        #[cfg(feature = "code")]
+        tools.insert("footnote_code".to_string(), json!({"eager": true}));
+        obj.insert("tools".to_string(), Value::Object(tools));
+    }
+    out
+}
+
+pub(super) const MEMORY_SERVER: &str = "footnote-memory";
+#[cfg(feature = "memory")]
+pub(super) fn is_memory_hook(command: &str) -> bool {
+    if command.contains("memory_hook.py") {
+        return true; // migrate the installed Python hook in place
+    }
+    fn exe_name(exe: &str) -> Option<&str> {
+        exe.trim()
+            .trim_matches(['\'', '"'])
+            .rsplit(['/', '\\'])
+            .next()
+    }
+    fn is_exe(exe: &str, stem: &str) -> bool {
+        exe_name(exe).is_some_and(|n| {
+            n.eq_ignore_ascii_case(stem) || n.eq_ignore_ascii_case(&format!("{stem}.exe"))
+        })
+    }
+    command.trim().strip_suffix(" hook").is_some_and(|exe| {
+        // The Docker daemon's hook (scripts/docker-agents.*): `<docker> exec -i <container> footnote hook`. Counted as
+        // ours so install replaces it instead of adding a second memory hook, and uninstall removes it.
+        if let Some((docker, rest)) = exe.split_once(" exec -i ") {
+            let mut it = rest.split_whitespace();
+            if it.next().is_some() && it.next() == Some("footnote") && it.next().is_none() {
+                return is_exe(docker, "docker");
+            }
+        }
+        is_exe(exe, "footnote")
+    })
+}
+
+#[cfg(feature = "memory")]
+pub(super) fn find_dsh_block(text: &str, marker: &str, tail: &str) -> Option<(usize, usize)> {
+    let m = marker.trim_end_matches(['\r', '\n']);
+    let t = tail.trim_end_matches(['\r', '\n']);
+    let start = text.find(m)?;
+    let rel_end = text[start..].find(t)?;
+    let mut end = start + rel_end + t.len();
+    if text[end..].starts_with("\r\n") {
+        end += 2;
+    } else if text[end..].starts_with('\n') {
+        end += 1;
+    }
+    Some((start, end))
+}
+
+#[cfg(feature = "memory")]
+pub(super) fn upsert_dsh_block(
+    path: &Path,
+    marker: &str,
+    tail: &str,
+    block: &str,
+    dry_run: bool,
+) -> Result<&'static str> {
+    if !path.exists() {
+        return append_once(path, marker.trim_end_matches(['\r', '\n']), block, dry_run);
+    }
+    let stamp = file_stamp(path);
+    let existing =
+        std::fs::read_to_string(path).with_context(|| format!("read {}", path.display()))?;
+    if let Some((start, end)) = find_dsh_block(&existing, marker, tail) {
+        if existing[start..end].replace("\r\n", "\n") == block.replace("\r\n", "\n") {
+            return Ok("already registered");
+        }
+        if !dry_run {
+            backup(path)?;
+            let updated = format!("{}{block}{}", &existing[..start], &existing[end..]);
+            replace_atomically(path, &stamp, updated)?;
+        }
+        return Ok("registered");
+    }
+    let m = marker.trim_end_matches(['\r', '\n']);
+    if existing.contains(m) {
+        bail!(
+            "{} has an incomplete Footnote block (missing `{}`); remove or repair it and re-run install",
+            path.display(),
+            tail.trim()
+        );
+    }
+    append_once_unchecked(path, block, dry_run)
+}
+
+#[cfg(feature = "memory")]
+pub(super) fn resolved_memory_db(state: &Path) -> Result<PathBuf> {
+    let db = crate::status::memory_db(state)?;
+    if db.as_os_str().is_empty() {
+        Ok(state.join("memory.db"))
+    } else {
+        Ok(db)
+    }
+}
+
+/// The DeepSeek Harness profile patch (`cordis.patch.yml`): the hooks bridge and the memory MCP client.
+#[cfg(feature = "memory")]
+pub(super) fn dsh_block(hooks: &Path, exe: &Path, db: &Path, home: &Path) -> Result<String> {
+    Ok(format!(
+        "# Footnote agent memory (footnote install --memory)\n- insert:\n    - id: {MEMORY_SERVER}-hooks\n      name: \"@deepseek-ai/dsh-hooks-claude-code\"\n      config:\n        configPath: {}\n    - id: {MEMORY_SERVER}-mcp\n      name: \"@deepseek-ai/dsh-mcp-client\"\n      config:\n        transport: stdio\n        serverName: {MEMORY_SERVER}\n        command: {}\n        args: [\"--db\", {}, \"mcp\"]\n        env: {{}}\n        cwd: {}\n        toolCallTimeoutMs: 60000\n        closeTimeoutMs: 5000\n        expandTemplates: false\n        failOnStartupError: false\n",
+        quoted(&checked(hooks)?),
+        quoted(&checked(exe)?),
+        quoted(&checked(db)?),
+        quoted(&checked(home)?)
+    ))
+}
+
+/// Claude-format tool hooks for Claude Code and DeepSeek Harness's bridge: edits, shell and issue creation before the
+/// call; edits, shell and Antigravity's `run_command` after it.
+#[cfg(feature = "memory")]
+pub(super) static CLAUDE_PRE_MATCHER: std::sync::LazyLock<String> =
+    std::sync::LazyLock::new(|| {
+        crate::run::join_tool_matcher(&[
+            crate::run::CLAUDE_EDIT_TOOLS,
+            crate::run::AGY_EDIT_TOOLS,
+            &["Bash", ".*create_issue$"],
+        ])
+    });
+#[cfg(feature = "memory")]
+pub(super) static CLAUDE_POST_MATCHER: std::sync::LazyLock<String> =
+    std::sync::LazyLock::new(|| {
+        crate::run::join_tool_matcher(&[
+            crate::run::CLAUDE_EDIT_TOOLS,
+            crate::run::AGY_EDIT_TOOLS,
+            &["Bash", "run_command"],
+        ])
+    });
+/// Codex's tool hooks, the same before and after the call.
+#[cfg(feature = "memory")]
+pub(super) static CODEX_MATCHER: std::sync::LazyLock<String> = std::sync::LazyLock::new(|| {
+    crate::run::join_tool_matcher(&[crate::run::CLAUDE_EDIT_TOOLS, &["Bash"]])
+});
+
+/// The same three events everywhere: pack at start, recall per prompt, and at Stop the request that makes the agent save
+/// its memories (Codex and DeepSeek's bridge have no compaction or end-of-session event, and none is needed).
+#[cfg(feature = "memory")]
+pub(super) const MEMORY_EVENTS: [(&str, u64); 3] =
+    [("SessionStart", 15), ("UserPromptSubmit", 10), ("Stop", 5)];
+
+/// The /remember text is the save request itself: the agent writes its memories with the footnote_remember tool.
+/// Uninstall finds it by [`REMEMBER_PREFIX`], its first words.
+#[cfg(feature = "memory")]
+pub(super) const REMEMBER: &str = "Footnote memory: save what is worth remembering from this conversation with the footnote_remember tool (MCP server footnote-memory). Each memory is one self-contained sentence with absolute dates. kind: preference (how the user likes to work), fact (a decision, convention or date), fix (a problem, its cause and the fix) or session (what was achieved, what is left). scope: this project's repository name in lower case by default (anything about this project, including project preferences; its name on its git remote, else its folder name); \"user\" only when it would still hold in an unrelated project; \"personal\" only for private-life data (owner-only, waits for review). observed_at: today's date. Skip what is already remembered or readable in the code. Then confirm in one short line.\n";
+#[cfg(feature = "memory")]
+pub(super) const REMEMBER_PREFIX: &str = "Footnote memory: save what is worth remembering";
+
+/// First and last line of the block `install --memory` puts in DeepSeek Harness's profile patch.
+#[cfg(feature = "memory")]
+pub(super) const DSH_MARKER: &str = "# Footnote agent memory (footnote install --memory)\n";
+#[cfg(feature = "memory")]
+pub(super) const DSH_TAIL: &str = "failOnStartupError: false\n";
+
+/// The tool hooks a Claude-format hooks file gets, and whether the agent has a `PostToolUseFailure` event.
+#[cfg(feature = "memory")]
+pub(super) struct ToolMatchers {
+    pre: &'static str,
+    post: &'static str,
+    failure_event: bool,
+}
+
+#[cfg(feature = "memory")]
+pub(super) fn claude_matchers() -> ToolMatchers {
+    ToolMatchers {
+        pre: CLAUDE_PRE_MATCHER.as_str(),
+        post: CLAUDE_POST_MATCHER.as_str(),
+        failure_event: true,
+    }
+}
+
+/// How an agent lists its MCP servers.
+#[cfg(feature = "memory")]
+pub(super) enum McpFile {
+    /// `mcpServers` in a JSON file.
+    Json,
+    /// `mcpServers` in Antigravity's `mcp_config.json`, with its eager tools.
+    AntigravityJson,
+    /// `[mcp_servers.<name>]` in a TOML file (Codex, Grok).
+    Toml,
+    /// The block in DeepSeek Harness's profile patch, which also points its hooks bridge at the hooks file.
+    DeepSeekPatch,
+}
+
+/// How an agent runs the memory hook.
+#[cfg(feature = "memory")]
+pub(super) enum HookFile {
+    /// Claude-format `hooks` in a settings file other tools share.
+    Claude(ToolMatchers),
+    /// Claude-format `hooks` in a file Footnote owns alone (DeepSeek Harness's bridge); uninstall deletes it.
+    Bridge(ToolMatchers),
+    /// Antigravity's `hooks.json`.
+    Antigravity,
+    /// Another agent's hooks file, which this agent also reads (Grok reads Claude Code's); that agent writes it.
+    Shared,
+}
+
+/// Where an agent finds the /remember text.
+#[cfg(feature = "memory")]
+pub(super) enum RememberFile {
+    /// A Markdown command or prompt file.
+    Command,
+    /// Antigravity's `skills/remember/SKILL.md`.
+    AntigravitySkill,
+}
+
+/// One agent's Memory layout. Install, uninstall and `footnote status` all read [`memory_agents`], so an agent's files
+/// are described in one place.
+#[cfg(feature = "memory")]
+pub(super) struct MemoryAgent {
+    name: String,
+    /// The agent is on this machine; `footnote status` lists only these.
+    detected: bool,
+    /// `install --memory` writes this agent's files (DeepSeek Harness waits for its profile patch).
+    installable: bool,
+    mcp: (McpFile, PathBuf),
+    hooks: (HookFile, PathBuf),
+    remember: Option<(RememberFile, PathBuf)>,
+    /// Codex sessions, read to tell when Codex skipped an untrusted hook (#573).
+    trust_sessions: Option<PathBuf>,
+}
+
+/// Every agent Memory knows, in install order. Profiles and Antigravity folders are expanded from what is on disk.
+#[cfg(feature = "memory")]
+pub(super) fn memory_agents(home: &Path) -> Vec<MemoryAgent> {
+    let claude_like = |name: String, dir: &Path, mcp: PathBuf, detected: bool| MemoryAgent {
+        name,
+        detected,
+        installable: detected,
+        mcp: (McpFile::Json, mcp),
+        hooks: (
+            HookFile::Claude(claude_matchers()),
+            dir.join("settings.json"),
+        ),
+        remember: Some((
+            RememberFile::Command,
+            dir.join("commands").join("remember.md"),
+        )),
+        trust_sessions: None,
+    };
+    let claude = home.join(".claude");
+    let mut agents = vec![claude_like(
+        "claude-code".into(),
+        &claude,
+        home.join(".claude.json"),
+        claude.exists(),
+    )];
+    for (name, dir) in claude_profiles(home) {
+        agents.push(claude_like(name, &dir, dir.join(".claude.json"), true));
+    }
+    // Grok lists only its own config.toml servers; same TOML keys as Codex. Its hooks come from ~/.claude/settings.json.
+    let grok = home.join(".grok");
+    agents.push(MemoryAgent {
+        name: "grok".into(),
+        detected: grok.exists(),
+        installable: grok.exists(),
+        mcp: (McpFile::Toml, grok.join("config.toml")),
+        hooks: (HookFile::Shared, claude.join("settings.json")),
+        remember: None,
+        trust_sessions: None,
+    });
+    let codex = home.join(".codex");
+    agents.push(MemoryAgent {
+        name: "codex".into(),
+        detected: codex.exists(),
+        installable: codex.exists(),
+        mcp: (McpFile::Toml, codex.join("config.toml")),
+        hooks: (
+            HookFile::Claude(ToolMatchers {
+                pre: CODEX_MATCHER.as_str(),
+                post: CODEX_MATCHER.as_str(),
+                failure_event: false,
+            }),
+            codex.join("hooks.json"),
+        ),
+        remember: Some((
+            RememberFile::Command,
+            codex.join("prompts").join("remember.md"),
+        )),
+        trust_sessions: Some(codex.join("sessions")),
+    });
+    // DeepSeek Harness: its Claude Code hooks bridge runs a dedicated hooks file (not all of Claude's hooks), and an
+    // mcp-client entry serves the memory database. The bridge package itself (@deepseek-ai/dsh-hooks-claude-code,
+    // pinned to the app's version) is installed with DeepSeek's plugin manager.
+    let patch = home.join(".dsh/profiles/desktop/cordis.patch.yml");
+    agents.push(MemoryAgent {
+        name: "deepseek-harness".into(),
+        detected: home.join(".dsh").exists(),
+        installable: patch.exists(),
+        mcp: (McpFile::DeepSeekPatch, patch),
+        hooks: (
+            HookFile::Bridge(claude_matchers()),
+            home.join(".dsh").join("footnote-memory-hooks.json"),
+        ),
+        remember: None,
+        trust_sessions: None,
+    });
+    let mut agy_dirs: Vec<(String, PathBuf, bool)> = antigravity_config_dirs(home)
+        .into_iter()
+        .map(|(name, cfg)| (name, cfg, true))
+        .collect();
+    if agy_dirs.is_empty() {
+        // Not detected, but listed so uninstall still cleans the standard folder.
+        agy_dirs.push(("antigravity".into(), home.join(".gemini/config"), false));
+    }
+    for (name, cfg, detected) in agy_dirs {
+        agents.push(MemoryAgent {
+            name,
+            detected,
+            installable: detected,
+            mcp: (McpFile::AntigravityJson, cfg.join("mcp_config.json")),
+            hooks: (HookFile::Antigravity, cfg.join("hooks.json")),
+            remember: Some((
+                RememberFile::AntigravitySkill,
+                cfg.join("skills/remember/SKILL.md"),
+            )),
+            trust_sessions: None,
+        });
+    }
+    agents
+}
+
+/// The agent that reads `agent`'s hooks file as its own (Grok for Claude Code). Both are installed through `agent`.
+#[cfg(feature = "memory")]
+pub(super) fn hooks_sharer<'a>(
+    agents: &'a [MemoryAgent],
+    agent: &MemoryAgent,
+) -> Option<&'a MemoryAgent> {
+    if matches!(agent.hooks.0, HookFile::Shared) {
+        return None;
+    }
+    agents
+        .iter()
+        .find(|other| matches!(other.hooks.0, HookFile::Shared) && other.hooks.1 == agent.hooks.1)
+}
+
+/// Two writes to one file report as one row: "registered" when either changed it.
+#[cfg(feature = "memory")]
+pub(super) fn either_registered(first: &'static str, second: &'static str) -> &'static str {
+    if first == "registered" || second == "registered" {
+        "registered"
+    } else {
+        first
+    }
+}
+
+/// The memory hook on the three events plus the tool hooks, in one Claude-format hooks file.
+#[cfg(feature = "memory")]
+pub(super) fn add_claude_memory_hooks(
+    path: &Path,
+    command: &str,
+    matchers: &ToolMatchers,
+    dry_run: bool,
+) -> Result<&'static str> {
+    let events = add_hooks(path, &MEMORY_EVENTS, command, dry_run)?;
+    let tools = add_memory_tool_hooks(
+        path,
+        command,
+        matchers.failure_event,
+        matchers.pre,
+        matchers.post,
+        dry_run,
+    )?;
+    Ok(either_registered(events, tools))
+}
+
+/// What `install --memory` writes into every agent's files.
+#[cfg(feature = "memory")]
+pub(super) struct MemoryInstall<'a> {
+    home: &'a Path,
+    exe: &'a Path,
+    db: &'a Path,
+    entry: &'a Value,
+    command: &'a str,
+    dry_run: bool,
+}
+
+#[cfg(feature = "memory")]
+pub(super) type ReportRow<'r> =
+    dyn FnMut(&str, &str, &Path, Result<&'static str>) -> Result<()> + 'r;
+
+/// Register Memory in one agent's files: MCP server, hooks, then /remember. `with_mcp` is false when only the agent
+/// sharing these hooks was selected.
+#[cfg(feature = "memory")]
+pub(super) fn install_memory_agent(
+    ctx: &MemoryInstall,
+    agent: &MemoryAgent,
+    label: &str,
+    with_mcp: bool,
+    add: &mut ReportRow,
+) -> Result<()> {
+    let dry_run = ctx.dry_run;
+    let (mcp_file, mcp) = (&agent.mcp.0, agent.mcp.1.as_path());
+    if with_mcp {
+        let mcp_status = match mcp_file {
+            McpFile::Json => Some(add_server(mcp, MEMORY_SERVER, ctx.entry, dry_run)),
+            McpFile::AntigravityJson => Some(add_server(
+                mcp,
+                MEMORY_SERVER,
+                &agy_mcp_entry(ctx.entry),
+                dry_run,
+            )),
+            McpFile::Toml => Some(codex_server(mcp, MEMORY_SERVER, ctx.db, dry_run)),
+            McpFile::DeepSeekPatch => None, // after the hooks file it points at
+        };
+        if let Some(status) = mcp_status {
+            add(label, "mcp server", mcp, status)?;
+        }
+    }
+    let (hook_file, hooks) = (&agent.hooks.0, agent.hooks.1.as_path());
+    match hook_file {
+        HookFile::Claude(m) | HookFile::Bridge(m) => add(
+            label,
+            "hooks",
+            hooks,
+            add_claude_memory_hooks(hooks, ctx.command, m, dry_run),
+        )?,
+        HookFile::Antigravity => add(
+            label,
+            "hooks",
+            hooks,
+            add_agy_hooks(hooks, ctx.command, dry_run),
+        )?,
+        HookFile::Shared => {}
+    }
+    if with_mcp && matches!(mcp_file, McpFile::DeepSeekPatch) {
+        let block = dsh_block(hooks, ctx.exe, ctx.db, ctx.home)?;
+        add(
+            label,
+            "hooks bridge + mcp server",
+            mcp,
+            upsert_dsh_block(mcp, DSH_MARKER, DSH_TAIL, &block, dry_run),
+        )?;
+    }
+    if let Some((file, path)) = &agent.remember {
+        let text = match file {
+            RememberFile::Command => REMEMBER.to_string(),
+            RememberFile::AntigravitySkill => format!(
+                "---\nname: remember\ndescription: >-\n  Save important preferences, project decisions, fixes and session summaries\n  from this conversation into Footnote Memory using footnote_remember.\n---\n\n{REMEMBER}"
+            ),
+        };
+        add(
+            label,
+            "/remember",
+            path,
+            append_once(path, "Footnote", &text, dry_run),
+        )?;
+    }
+    Ok(())
+}
+
+/// `install --memory`: one agent memory database for every detected agent, its MCP server, the memory hook and a
+/// /remember command. Claude Code's files also serve Grok, which reads ~/.claude.json and ~/.claude/settings.json.
+#[cfg(feature = "memory")]
+pub fn memory(dry_run: bool, selected: Option<&str>) -> Result<Value> {
+    let home = home()?;
+    let state = crate::state::state_dir()?;
+    memory_in(&home, &state, dry_run, selected)
+}
+
+#[cfg(feature = "memory")]
+pub(super) fn memory_in(
+    home: &Path,
+    state: &Path,
+    dry_run: bool,
+    selected: Option<&str>,
+) -> Result<Value> {
+    if let Some(name) = selected {
+        let agents = memory_registrations_in(home, Some(state))?;
+        let matches = agents
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter(|agent| agent["agent"] == name)
+            .count();
+        anyhow::ensure!(matches == 1, "unknown or ambiguous Memory agent: {name}");
+    }
+    let wants = |name: &str| selected.is_none_or(|target| target == name);
+    let db = resolved_memory_db(state)?;
+    let exe = std::env::current_exe().context("locate this executable")?;
+    for path in [&exe, &db] {
+        checked(path)?; // before any agent file is touched
+    }
+    checked(home)?;
+    let mut warnings = Vec::new();
+    let command = format!("{} hook", shell_word(&exe, &mut warnings)?);
+    let entry = json!({"command": portable(&exe), "args": ["--db", portable(&db), "mcp"]});
+    let mut report: Vec<Value> = Vec::new();
+    let mut add =
+        |agent: &str, what: &str, path: &Path, status: Result<&'static str>| -> Result<()> {
+            report.push(
+                json!({"agent": agent, "what": what, "path": portable(path), "status": status?}),
+            );
+            Ok(())
+        };
+
+    if !dry_run {
+        crate::state::ensure_private_dir(state)?;
+        if !db.exists() && crate::app::personal_dir(&db).is_none() {
+            drop(crate::app::open(&db, true)?); // empty memory database, so read tools work before the first memory
+        }
+    }
+    let settings = state.join("memory.json");
+    footnote_core::no_links(&settings)?;
+    let defaults = json!({"footnote": portable(&exe), "db": portable(&db)});
+    let status = merge_json(&settings, dry_run, |root| {
+        let mut changed = false;
+        for (k, v) in defaults.as_object().into_iter().flatten() {
+            if root.get(k).is_none_or(Value::is_null) {
+                root.insert(k.clone(), v.clone());
+                changed = true;
+            }
+        }
+        Ok(changed)
+    })?;
+    if selected.is_none() {
+        add("all", "settings", &settings, Ok(status))?;
+    }
+
+    let ctx = MemoryInstall {
+        home,
+        exe: &exe,
+        db: &db,
+        entry: &entry,
+        command: &command,
+        dry_run,
+    };
+    let agents = memory_agents(home);
+    let mut errors: Vec<Value> = Vec::new();
+    for agent in &agents {
+        let name = agent.name.as_str();
+        let (run, default_label, with_mcp) = match hooks_sharer(&agents, agent) {
+            Some(other) => (
+                (agent.detected && wants(name)) || (other.detected && wants(&other.name)),
+                match (agent.detected, other.detected) {
+                    (true, true) => format!("{name} + {}", other.name),
+                    (true, false) => name.to_string(),
+                    _ => format!("{} (through Claude Code files)", other.name),
+                },
+                selected != Some(other.name.as_str()),
+            ),
+            None => (
+                wants(name) && (agent.installable || selected == Some(name)),
+                name.to_string(),
+                true,
+            ),
+        };
+        if run {
+            let label = selected.unwrap_or(&default_label);
+            if let Err(e) = install_memory_agent(&ctx, agent, label, with_mcp, &mut add) {
+                errors.push(json!({"agent": label, "error": format!("{e:#}")}));
+            }
+        }
+    }
+    let mut out = json!({
+        "dry_run": dry_run,
+        "memory_db": portable(&db),
+        "hook": command,
+        "targets": report,
+        "warnings": warnings,
+        "note": if selected.is_some() { "restart the selected agent to load the hooks" } else {
+            "restart each agent to load the hooks; Grok asks once to trust a folder before it runs hooks. The agent writes memories through MCP; hooks and embeddings run in Rust without Python."
+        },
+    });
+    if !errors.is_empty() {
+        out["errors"] = json!(errors);
+    }
+    Ok(out)
+}
+
+#[cfg(feature = "memory")]
+pub(super) fn remove_memory_server(path: &Path, dry_run: bool) -> Result<&'static str> {
+    if !path.exists() {
+        return Ok("not present");
+    }
+    merge_json(path, dry_run, |root| {
+        Ok(root
+            .get_mut("mcpServers")
+            .and_then(Value::as_object_mut)
+            .is_some_and(|s| s.remove(MEMORY_SERVER).is_some()))
+    })
+}
+
+#[cfg(feature = "memory")]
+pub(super) fn remove_memory_hooks(path: &Path, dry_run: bool) -> Result<&'static str> {
+    if !path.exists() {
+        return Ok("not present");
+    }
+    merge_json(path, dry_run, |root| {
+        let mut changed = false;
+        if let Some(events) = root.get_mut("hooks").and_then(Value::as_object_mut) {
+            for list in events.values_mut().filter_map(Value::as_array_mut) {
+                for group in list.iter_mut() {
+                    if let Some(hooks) = group.get_mut("hooks").and_then(Value::as_array_mut) {
+                        let before = hooks.len();
+                        hooks.retain(|h| !h["command"].as_str().is_some_and(is_memory_hook));
+                        changed |= hooks.len() != before;
+                    }
+                }
+                list.retain(|g| g["hooks"].as_array().is_none_or(|h| !h.is_empty()));
+            }
+            events.retain(|_, list| list.as_array().is_none_or(|l| !l.is_empty()));
+        }
+        Ok(changed)
+    })
+}
+
+/// Remove what `install_memory_agent` wrote to one agent's files, in the same order.
+#[cfg(feature = "memory")]
+pub(super) fn uninstall_memory_agent(
+    agent: &MemoryAgent,
+    label: &str,
+    dry_run: bool,
+    add: &mut ReportRow,
+) -> Result<()> {
+    let (mcp_file, mcp) = (&agent.mcp.0, agent.mcp.1.as_path());
+    match mcp_file {
+        McpFile::Json | McpFile::AntigravityJson => {
+            add(label, "mcp server", mcp, remove_memory_server(mcp, dry_run))?
+        }
+        McpFile::Toml => {
+            let status = edit_text(mcp, dry_run, |t| without_toml_table(t, MEMORY_SERVER));
+            add(label, "mcp server", mcp, status)?;
+        }
+        McpFile::DeepSeekPatch => {}
+    }
+    let (hook_file, hooks) = (&agent.hooks.0, agent.hooks.1.as_path());
+    match hook_file {
+        HookFile::Claude(_) => add(label, "hooks", hooks, remove_memory_hooks(hooks, dry_run))?,
+        // The bridge's hooks file is ours alone.
+        HookFile::Bridge(_) => {
+            let status = edit_text(hooks, dry_run, |_| Some(String::new()));
+            add(label, "hooks", hooks, status)?;
+        }
+        HookFile::Antigravity => {
+            let status = if !hooks.exists() {
+                Ok("not present")
+            } else {
+                merge_json(hooks, dry_run, |root| {
+                    let mut changed = root.remove(MEMORY_SERVER).is_some();
+                    if changed && let Some(lean_cmd) = agy_lean_command(root) {
+                        let full = agy_lean_desired(&lean_cmd, false);
+                        if root.get(LEAN_SERVER) != Some(&full) {
+                            root.insert(LEAN_SERVER.to_string(), full);
+                            changed = true;
+                        }
+                    }
+                    Ok(changed)
+                })
+            };
+            add(label, "hooks", hooks, status)?;
+        }
+        HookFile::Shared => {}
+    }
+    if matches!(mcp_file, McpFile::DeepSeekPatch) {
+        // The patch holds the one block install appended.
+        let status = edit_text(mcp, dry_run, |text| {
+            let (start, end) = find_dsh_block(text, DSH_MARKER, DSH_TAIL)?;
+            Some(format!("{}{}", &text[..start], &text[end..]))
+        });
+        add(label, "hooks bridge + mcp server", mcp, status)?;
+    }
+    if let Some((file, path)) = &agent.remember {
+        let status = match file {
+            // The /remember command is one paragraph appended by install, starting with REMEMBER_PREFIX.
+            RememberFile::Command => edit_text(path, dry_run, |text| {
+                let kept: String = text
+                    .split_inclusive('\n')
+                    .filter(|l| !l.starts_with(REMEMBER_PREFIX))
+                    .collect();
+                (kept.len() != text.len()).then_some(kept)
+            }),
+            RememberFile::AntigravitySkill => match std::fs::read_to_string(path) {
+                Ok(text) if text.contains(REMEMBER_PREFIX) => {
+                    if !dry_run {
+                        let _ = std::fs::remove_file(path);
+                    }
+                    Ok(if dry_run { "would remove" } else { "removed" })
+                }
+                Ok(_) => Ok("not found"),
+                Err(_) => Ok("not present"),
+            },
+        };
+        add(label, "/remember", path, status)?;
+    }
+    Ok(())
+}
+
+/// `footnote uninstall --memory`: remove what `install --memory` added to every agent. Memories and settings stay.
+#[cfg(feature = "memory")]
+pub fn uninstall_memory(dry_run: bool) -> Result<Value> {
+    uninstall_memory_in(&home()?, dry_run)
+}
+
+#[cfg(feature = "memory")]
+pub(super) fn uninstall_memory_in(home: &Path, dry_run: bool) -> Result<Value> {
+    let mut report: Vec<Value> = Vec::new();
+    let mut add =
+        |agent: &str, what: &str, path: &Path, status: Result<&'static str>| -> Result<()> {
+            let status = match status? {
+                "registered" => "removed",
+                "already registered" => "not present",
+                s => s,
+            };
+            report.push(
+                json!({"agent": agent, "what": what, "path": portable(path), "status": status}),
+            );
+            Ok(())
+        };
+
+    let agents = memory_agents(home);
+    // Antigravity's rows come after the retired Gemini CLI's, as they always have.
+    let (antigravity, others): (Vec<&MemoryAgent>, Vec<&MemoryAgent>) = agents
+        .iter()
+        .partition(|agent| matches!(agent.hooks.0, HookFile::Antigravity));
+    for agent in others {
+        let label = match hooks_sharer(&agents, agent) {
+            Some(other) if agent.detected || other.detected => {
+                format!("{} + {}", agent.name, other.name)
+            }
+            Some(_) => continue,
+            None => agent.name.clone(),
+        };
+        uninstall_memory_agent(agent, &label, dry_run, &mut add)?;
+    }
+    // Uninstall compatibility for one release after retiring Gemini CLI (#563).
+    let gemini = home.join(".gemini/settings.json");
+    add(
+        "gemini-cli",
+        "mcp server",
+        &gemini,
+        remove_memory_server(&gemini, dry_run),
+    )?;
+    let corpus_status = if gemini.exists() {
+        merge_json(&gemini, dry_run, |root| {
+            let Some(servers) = root.get_mut("mcpServers").and_then(Value::as_object_mut) else {
+                return Ok(false);
+            };
+            let ours = servers.get(SERVER).is_some_and(|entry| {
+                let executable = entry["command"]
+                    .as_str()
+                    .and_then(|command| command.rsplit(['/', '\\']).next());
+                matches!(executable, Some("footnote" | "footnote.exe"))
+                    && entry["args"].as_array().is_some_and(|args| {
+                        args.len() == 3
+                            && args[0] == "--db"
+                            && args[1].is_string()
+                            && args[2] == "mcp"
+                    })
+            });
+            Ok(ours && servers.remove(SERVER).is_some())
+        })?
+    } else {
+        "not present"
+    };
+    add(
+        "gemini-cli",
+        "corpus mcp server",
+        &gemini,
+        Ok(corpus_status),
+    )?;
+    add(
+        "gemini-cli",
+        "hooks",
+        &gemini,
+        remove_memory_hooks(&gemini, dry_run),
+    )?;
+    for agent in antigravity {
+        uninstall_memory_agent(agent, &agent.name, dry_run, &mut add)?;
+    }
+    Ok(json!({
+        "dry_run": dry_run,
+        "targets": report,
+        "kept": "your memories (memory.db) and settings (memory.json) in the Footnote state folder",
+        "note": "restart each agent to unload the hooks; `footnote install --memory` puts everything back",
+    }))
+}
+
+#[cfg(feature = "memory")]
+pub(super) fn mtime_nanos(meta: &std::fs::Metadata) -> u128 {
+    meta.modified()
+        .ok()
+        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+        .map_or(0, |d| d.as_nanos())
+}
+
+#[cfg(feature = "memory")]
+pub(super) fn cached_config_check(path: &Path, kind: u8, check: impl FnOnce(&str) -> bool) -> bool {
+    use std::collections::HashMap;
+    use std::sync::{Mutex, OnceLock};
+
+    type ConfigCheckCache = HashMap<(PathBuf, u8), (u64, u128, bool)>;
+    static CACHE: OnceLock<Mutex<ConfigCheckCache>> = OnceLock::new();
+
+    let Ok(meta) = std::fs::metadata(path) else {
+        return false;
+    };
+    let len = meta.len();
+    let mtime_ns = mtime_nanos(&meta);
+    let key = (path.to_path_buf(), kind);
+    if mtime_ns != 0
+        && let Ok(guard) = CACHE.get_or_init(|| Mutex::new(HashMap::new())).lock()
+        && let Some(&(c_len, c_mtime, cached)) = guard.get(&key)
+        && c_len == len
+        && c_mtime == mtime_ns
+    {
+        return cached;
+    }
+    let Ok(text) = std::fs::read_to_string(path) else {
+        return false;
+    };
+    let result = check(&text);
+    if mtime_ns != 0
+        && let Ok(mut guard) = CACHE.get_or_init(|| Mutex::new(HashMap::new())).lock()
+    {
+        if guard.len() > 256 {
+            guard.clear();
+        }
+        guard.insert(key, (len, mtime_ns, result));
+    }
+    result
+}
+
+/// #573: Codex runs a hook only once the user has trusted it, and skips an untrusted one without a word. Footnote's hook
+/// leaves `<state>/memory-hook/<session>.json` in every session it runs in, and a Codex session file is named
+/// `rollout-<time>-<session>.jsonl`, so the newest Codex session of the last two weeks without that file means the hooks
+/// did not run. A session younger than a minute is skipped: its hook may still be starting.
+#[cfg(feature = "memory")]
+pub(super) fn codex_hooks_untrusted(sessions: &Path, state: &Path) -> bool {
+    use std::collections::HashMap;
+    use std::sync::{Mutex, OnceLock};
+
+    type CodexDayCache = HashMap<PathBuf, (u128, Option<PathBuf>)>;
+    static DAY_CACHE: OnceLock<Mutex<CodexDayCache>> = OnceLock::new();
+
+    let newest = |dir: &Path| -> Option<PathBuf> {
+        std::fs::read_dir(dir)
+            .ok()?
+            .flatten()
+            .map(|e| e.path())
+            .max_by_key(|p| p.file_name().map(|n| n.to_os_string()))
+    };
+    // sessions/<year>/<month>/<day>/rollout-...jsonl; each level's names sort by date.
+    let Some(day) = newest(sessions)
+        .and_then(|y| newest(&y))
+        .and_then(|m| newest(&m))
+    else {
+        return false;
+    };
+    let day_mtime_ns = std::fs::metadata(&day)
+        .map(|m| mtime_nanos(&m))
+        .unwrap_or(0);
+    let cached_path = if day_mtime_ns != 0
+        && let Ok(guard) = DAY_CACHE.get_or_init(|| Mutex::new(HashMap::new())).lock()
+        && let Some((c_mtime, path)) = guard.get(&day)
+        && *c_mtime == day_mtime_ns
+    {
+        Some(path.clone())
+    } else {
+        None
+    };
+    let newest_path = match cached_path {
+        Some(p) => p,
+        None => {
+            let p = std::fs::read_dir(&day)
+                .into_iter()
+                .flatten()
+                .flatten()
+                .filter_map(|e| {
+                    let modified = e.metadata().ok()?.modified().ok()?;
+                    Some((e.path(), modified))
+                })
+                .filter(|(p, _)| p.extension().is_some_and(|x| x == "jsonl"))
+                .max_by_key(|(_, modified)| *modified)
+                .map(|(p, _)| p);
+            if day_mtime_ns != 0
+                && let Ok(mut guard) = DAY_CACHE.get_or_init(|| Mutex::new(HashMap::new())).lock()
+            {
+                if guard.len() > 64 {
+                    guard.clear();
+                }
+                guard.insert(day, (day_mtime_ns, p.clone()));
+            }
+            p
+        }
+    };
+    let Some(path) = newest_path else {
+        return false;
+    };
+    let Some(age) = std::fs::metadata(&path)
+        .ok()
+        .and_then(|m| m.modified().ok())
+        .and_then(|t| t.elapsed().ok())
+    else {
+        return false;
+    };
+    if age < std::time::Duration::from_secs(60) || age > std::time::Duration::from_secs(14 * 86_400)
+    {
+        return false;
+    }
+    let stem = path
+        .file_stem()
+        .map(|s| s.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    let Some(session) = stem.get(stem.len().saturating_sub(36)..) else {
+        return false;
+    };
+    !state
+        .join("memory-hook")
+        .join(format!("{session}.json"))
+        .exists()
+}
+
+/// Where Footnote Memory is registered, read-only (`footnote status`).
+#[cfg(feature = "memory")]
+pub fn memory_registrations() -> Result<Value> {
+    let home = home()?;
+    let state = crate::state::state_dir().ok();
+    memory_registrations_in(&home, state.as_deref())
+}
+
+#[cfg(feature = "memory")]
+pub(super) fn memory_registrations_in(home: &Path, state: Option<&Path>) -> Result<Value> {
+    let has_server = |p: &Path| {
+        cached_config_check(p, 0, |text| {
+            text.contains(MEMORY_SERVER)
+                && serde_json::from_str::<Value>(text)
+                    .ok()
+                    .is_some_and(|v| v["mcpServers"].get(MEMORY_SERVER).is_some())
+        })
+    };
+    let has_hooks = |p: &Path| {
+        cached_config_check(p, 1, |text| {
+            (text.contains(" hook") || text.contains("memory_hook.py"))
+                && serde_json::from_str::<Value>(text).ok().is_some_and(|v| {
+                    v["hooks"].as_object().is_some_and(|events| {
+                        events
+                            .values()
+                            .filter_map(Value::as_array)
+                            .flatten()
+                            .any(|g| {
+                                g["hooks"].as_array().is_some_and(|h| {
+                                    h.iter()
+                                        .any(|h| h["command"].as_str().is_some_and(is_memory_hook))
+                                })
+                            })
+                    })
+                })
+        })
+    };
+    let has_agy_hooks = |p: &Path| {
+        cached_config_check(p, 2, |text| {
+            text.contains(MEMORY_SERVER)
+                && serde_json::from_str::<Value>(text).ok().is_some_and(|v| {
+                    v.get(MEMORY_SERVER).is_some_and(|spec| {
+                        spec.get("enabled").and_then(Value::as_bool) != Some(false)
+                            && ["SessionStart", "PreInvocation", "Stop"].iter().any(|ev| {
+                                spec[ev].as_array().is_some_and(|list| {
+                                    list.iter()
+                                        .any(|h| h["command"].as_str().is_some_and(is_memory_hook))
+                                })
+                            })
+                    })
+                })
+        })
+    };
+    let agents = memory_agents(home);
+    let mut rows: Vec<&MemoryAgent> = agents.iter().filter(|agent| agent.detected).collect();
+    // `footnote status` has always listed Codex before Grok, the reverse of install's order.
+    let position = |rows: &[&MemoryAgent], name: &str| rows.iter().position(|a| a.name == name);
+    if let (Some(grok), Some(codex)) = (position(&rows, "grok"), position(&rows, "codex")) {
+        rows.swap(grok, codex);
+    }
+    let mut out = Vec::new();
+    for agent in rows {
+        let (mcp_file, mcp) = (&agent.mcp.0, agent.mcp.1.as_path());
+        let mcp_server = match mcp_file {
+            McpFile::Json | McpFile::AntigravityJson => has_server(mcp),
+            McpFile::Toml => cached_config_check(mcp, 3, |t| {
+                t.contains(&format!("[mcp_servers.{MEMORY_SERVER}]"))
+            }),
+            McpFile::DeepSeekPatch => {
+                cached_config_check(mcp, 4, |t| t.contains(&format!("id: {MEMORY_SERVER}-mcp")))
+            }
+        };
+        let (hook_file, hooks_path) = (&agent.hooks.0, agent.hooks.1.as_path());
+        let hooks = match hook_file {
+            HookFile::Antigravity => has_agy_hooks(hooks_path),
+            _ => has_hooks(hooks_path),
+        };
+        let mut row = json!({"agent": agent.name, "mcp_server": mcp_server, "hooks": hooks});
+        if let Some(sessions) = &agent.trust_sessions {
+            // With Memory off the hook writes nothing, so its absence would prove nothing.
+            let untrusted = hooks
+                && state.is_some_and(|s| {
+                    footnote_core::config::product_settings(s, "memory")
+                        .is_ok_and(|m| m["enabled"].as_bool() != Some(false))
+                        && codex_hooks_untrusted(sessions, s)
+                });
+            row["hooks_untrusted"] = json!(untrusted);
+        }
+        out.push(row);
+    }
+    Ok(json!(out))
+}

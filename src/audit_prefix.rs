@@ -722,28 +722,10 @@ fn read_probe_tools_list(mut reader: impl std::io::BufRead) -> ProbeOutcome {
 /// Detect T3 Code isolated Antigravity config directories (`~/.t3/userdata/providers/antigravity/<id>/config`)
 /// and `$GEMINI_HOME/config` when `GEMINI_HOME` points inside `home`.
 fn t3_antigravity_config_dirs(home: &Path) -> Vec<PathBuf> {
-    let mut dirs = Vec::new();
-    let t3_root = home.join(".t3/userdata/providers/antigravity");
-    if let Ok(entries) = fs::read_dir(&t3_root) {
-        let mut found: Vec<PathBuf> = entries
-            .filter_map(std::result::Result::ok)
-            .map(|e| e.path())
-            .filter(|p| p.join("config").is_dir() || p.join("antigravity-acp").is_dir())
-            .map(|p| p.join("config"))
-            .collect();
-        found.sort();
-        dirs.extend(found);
-    }
-    if let Some(gh) = std::env::var_os("GEMINI_HOME").filter(|v| !v.is_empty())
-        && let Some(gh) = canonical_subdir_of_home(&gh, home)
-        && gh.is_dir()
-    {
-        let cfg = gh.join("config");
-        if !dirs.contains(&cfg) {
-            dirs.push(cfg);
-        }
-    }
-    dirs
+    crate::install::t3_antigravity_config_dirs(home)
+        .into_iter()
+        .map(|(_, cfg)| cfg)
+        .collect()
 }
 
 /// Detect T3 Code userdata-level MCP configuration files under `~/.t3/userdata/` (and `T3_USERDATA_DIR` inside `home`).

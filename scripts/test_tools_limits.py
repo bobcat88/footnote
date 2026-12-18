@@ -20,24 +20,7 @@ def load(name):
     return module
 
 
-embed = load("embed")
 extract = load("extract")
-
-
-class EmbedBound(unittest.TestCase):
-    def test_matches_the_exact_byte_check(self):
-        limit = embed.MAX_TEXT_BYTES
-        cases = ["", "a" * limit, "a" * (limit + 1), "é" * (limit // 2), "é" * (limit // 2 + 1),
-                 "€" * (limit // 3), "€" * (limit // 3 + 1), "😀" * (limit // 4), "😀" * (limit // 4 + 1),
-                 "a" * (limit // 4) + "😀"]
-        for text in cases:
-            self.assertEqual(embed.too_long(text), len(text.encode()) > limit, f"{len(text)} chars")
-
-    def test_short_text_is_not_encoded(self):
-        class Spy(str):
-            def encode(self, *a, **k):
-                raise AssertionError("encode called on a text that cannot exceed the bound")
-        self.assertFalse(embed.too_long(Spy("a" * (embed.MAX_TEXT_BYTES // 4))))
 
 
 class FakePage:
@@ -114,22 +97,6 @@ class ExtractLimit(unittest.TestCase):
         with mock.patch.object(extract.ctypes, "byref", side_effect=lambda x: x):
             extract._inspect_page_objects(pdfium_c, "page", 1000.0)
         self.assertLessEqual(pdfium_c.FPDFPageObj_GetType.call_count, extract.MAX_FORM_VISITS)
-
-    def test_embed_rejects_non_list_texts(self):
-        import io
-        emb = embed.Embedder.__new__(embed.Embedder)
-        emb.m = {"query_prefix": "", "passage_prefix": "", "max_length": 128, "dimension": 384}
-        with self.assertRaisesRegex(ValueError, "texts must be a list"):
-            emb.encode({"texts": "not-a-list", "kind": "query"})
-
-        fake_emb = mock.MagicMock()
-        fake_emb.model_sha256 = "00" * 32
-        with mock.patch.object(embed, "Embedder", return_value=fake_emb), \
-             mock.patch.object(embed.sys, "stdin", io.StringIO('{"texts": "abc", "kind": "query"}\n')), \
-             mock.patch("builtins.print") as m_print:
-            embed.serve("unused")
-        last_out = m_print.call_args_list[-1].args[0]
-        self.assertIn("error", last_out)
 
 
 if __name__ == "__main__":

@@ -62,8 +62,11 @@ const DEVICE_FILE: &str = "embed-device.txt";
 /// A bulk embedding run (the docs worker, `rebuild-embeddings`) leaves what embedded its documents, so `status` can say it without
 /// probing the machine (#657).
 pub fn note_embed_device(state: &Path) {
-    if let Some(used) = footnote_search::device::used() {
-        let _ = std::fs::write(state.join(DEVICE_FILE), used);
+    if let Some(used) = footnote_search::device::used()
+        && let Err(err) =
+            crate::atomic::write_bytes_atomic(&state.join(DEVICE_FILE), used.as_bytes())
+    {
+        eprintln!("warning: could not record embedding device: {err}");
     }
 }
 

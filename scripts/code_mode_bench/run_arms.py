@@ -232,7 +232,7 @@ def run_one(spec: dict, runner, opts: dict) -> dict:
                 stdout = runner(plan["argv"], str(plan["cwd"]), plan["timeout"], plan["stdin"])
         except subprocess.TimeoutExpired:
             stdout, record["error"] = "", f"timeout after {plan['timeout']}s"
-        except Exception as exc:  # runner failure: record and keep going
+        except (OSError, subprocess.SubprocessError, RuntimeError, ValueError, TypeError, KeyError) as exc:  # runner failure: record and keep going
             stdout, record["error"] = "", f"runner failed: {exc}"
         record["wall_s"] = round(time.monotonic() - started, 3)
     finally:
