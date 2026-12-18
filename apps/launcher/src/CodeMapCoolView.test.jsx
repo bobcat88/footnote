@@ -24,6 +24,7 @@ const SAMPLE_MAP = {
 describe("CodeMap Constellation whole-graph toggle (#15)", () => {
   afterEach(() => {
     cleanup();
+    worker.terminate.mockClear();
   });
 
   it("is off by default, toggles on to render constellation, highlights hover neighbors, and inspects clicked node", async () => {
@@ -90,5 +91,34 @@ describe("CodeMap Constellation whole-graph toggle (#15)", () => {
     } finally {
       window.matchMedia = origMatchMedia;
     }
+  });
+
+  it("reuses the ELK worker after a settled layout and terminates it on unmount", async () => {
+    const user = userEvent.setup();
+    const terminate = vi.fn();
+    const layoutFn = vi.fn(async () => ({ children: [], edges: [], width: 100, height: 100 }));
+    const makeEngine = vi.fn(() => ({ layout: layoutFn, terminateWorker: terminate }));
+    const exec = async (cmd) => (cmd === "code-map" ? SAMPLE_MAP : {});
+
+    const { container, unmount } = render(
+      <CodeMap root="D:/work/atlas" project="atlas" exec={exec} createLayoutEngine={makeEngine} />,
+    );
+
+    const toggle = await screen.findByRole("button", { name: /Constellation/i });
+    await waitFor(() => {
+      expect(container.querySelector(".stage > svg > g")?.children.length).toBeGreaterThan(0);
+    });
+
+    await user.click(toggle);
+    expect(toggle.getAttribute("aria-pressed")).toBe("true");
+    expect(terminate).not.toHaveBeenCalled();
+
+    await user.click(toggle);
+    expect(toggle.getAttribute("aria-pressed")).toBe("false");
+    expect(makeEngine).toHaveBeenCalledTimes(1);
+    expect(terminate).not.toHaveBeenCalled();
+
+    unmount();
+    expect(terminate).toHaveBeenCalledTimes(1);
   });
 });

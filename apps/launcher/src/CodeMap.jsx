@@ -469,9 +469,11 @@ export default function CodeMap({
     }
     if (!elkRef.current) elkRef.current = createLayoutEngine();
     const layoutEngine = elkRef.current;
+    let settled = false;
     setLevel((l) => ({ ...l, loading: true }));
     layout(raw.L, engine, measure.current, layoutEngine, langLayout)
       .then((G) => {
+        settled = true;
         if (!live) return;
         let modeMap = layoutCacheRef.current.get(raw.L);
         if (!modeMap) {
@@ -483,8 +485,17 @@ export default function CodeMap({
         setLevel({ L: raw.L, G, data: raw.data });
         if (engine) setBlocks(raw.L.nodes.filter((n) => n.kind === "block").length);
       })
-      .catch((err) => live && setLevel({ error: String(err) }));
-    return () => { live = false; };
+      .catch((err) => {
+        settled = true;
+        if (live) setLevel({ error: String(err) });
+      });
+    return () => {
+      live = false;
+      if (!settled && elkRef.current === layoutEngine) {
+        layoutEngine.terminateWorker?.();
+        elkRef.current = null;
+      }
+    };
   }, [raw, langLayout, project, engine, coolView, createLayoutEngine]);
 
   useEffect(() => {

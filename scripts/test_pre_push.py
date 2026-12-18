@@ -60,7 +60,7 @@ class Decide(unittest.TestCase):
                 return commit_sha
             if args == ("merge-base", "origin/main", commit_sha):
                 return "e" * 40
-            if args[:3] == ("diff", "--name-only", "-z"):
+            if args[:4] == ("diff", "--name-only", "--no-renames", "-z"):
                 return "src/main.rs"
             if args == ("rev-parse", f"{commit_sha}^{{tree}}"):
                 return "t1"
