@@ -336,6 +336,7 @@ pub fn upgrade_precise(root: &Path, db: &Path) -> Result<Value> {
         .collect();
     let mut fresh_scip = Vec::new();
     let mut stale_scip = HashSet::new();
+    let mut stale_scip_docs = Vec::new();
     for d in scip_docs.into_iter().filter(keep) {
         let Ok(norm) = normalize_rel_path(&d.path) else {
             continue;
@@ -349,6 +350,7 @@ pub fn upgrade_precise(root: &Path, db: &Path) -> Result<Value> {
             fresh_scip.push(d);
         } else {
             stale_scip.insert(norm);
+            stale_scip_docs.push(d);
         }
     }
     if fresh_scip.is_empty() {
@@ -358,7 +360,13 @@ pub fn upgrade_precise(root: &Path, db: &Path) -> Result<Value> {
         }));
     }
     let extra = std::mem::take(&mut parsed.docs);
-    let (split, digests) = merge_parser_overlay(&mut fresh_scip, extra, keep);
+    let (split, digests) = reconcile_precise_upgrade_docs(
+        &mut fresh_scip,
+        stale_scip_docs,
+        extra,
+        keep,
+        &mut stale_scip,
+    );
     let mut out = write_and_replace_locked(BuildWrite {
         root,
         db,
@@ -583,6 +591,73 @@ pub(crate) fn build_locked_with_snap(
     })
 }
 
+/// Translate parser symbol IDs for files that changed during `--precise-upgrade` and downgrade
+/// fresh compiler docs whose cross-file targets disappeared, preserving cross-file edges.
+pub(crate) fn reconcile_precise_upgrade_docs(
+    fresh_scip: &mut Vec<scip::Document>,
+    stale_scip_docs: Vec<scip::Document>,
+    extra: Vec<scip::Document>,
+    keep: impl Fn(&scip::Document) -> bool,
+    stale_scip: &mut HashSet<String>,
+) -> (usize, HashMap<String, String>) {
+    let mut translate_map: HashMap<String, String> = HashMap::new();
+    let mut gone: HashSet<String> = HashSet::new();
+    {
+        let extra_by_path: HashMap<String, &scip::Document> = extra
+            .iter()
+            .filter_map(|d| normalize_rel_path(&d.path).ok().map(|p| (p, d)))
+            .collect();
+        for k in &stale_scip_docs {
+            let Ok(norm) = normalize_rel_path(&k.path) else {
+                continue;
+            };
+            let mapped = extra_by_path
+                .get(&norm)
+                .map(|p| sync::map_defs(p, k, false))
+                .unwrap_or_default();
+            let still: HashSet<&String> = mapped.values().collect();
+            for (_, _, _, sym) in sync::def_names(k) {
+                if !still.contains(&sym) {
+                    gone.insert(sym);
+                }
+            }
+            translate_map.extend(mapped);
+        }
+        if !gone.is_empty() {
+            fresh_scip.retain(|d| {
+                let refers_gone = d
+                    .occurrences
+                    .iter()
+                    .any(|o| o.roles & scip::DEFINITION == 0 && gone.contains(&o.symbol));
+                if refers_gone && let Ok(norm) = normalize_rel_path(&d.path) {
+                    if let Some(p) = extra_by_path.get(&norm) {
+                        translate_map.extend(sync::map_defs(p, d, true));
+                    }
+                    stale_scip.insert(norm);
+                    return false;
+                }
+                true
+            });
+        }
+        for k in fresh_scip.iter() {
+            if let Ok(norm) = normalize_rel_path(&k.path)
+                && let Some(p) = extra_by_path.get(&norm)
+            {
+                translate_map.extend(sync::map_defs(p, k, true));
+            }
+        }
+    }
+    let (split, digests) = merge_parser_overlay(fresh_scip, extra, keep);
+    for d in &mut fresh_scip[split..] {
+        if let Ok(norm) = normalize_rel_path(&d.path)
+            && stale_scip.contains(&norm)
+        {
+            sync::translate_in_place(d, &translate_map);
+        }
+    }
+    (split, digests)
+}
+
 /// Fold parser documents (`merge_macro_calls`, `merge_test_roles`) onto SCIP-covered files and append uncovered files.
 pub(crate) fn merge_parser_overlay(
     docs: &mut Vec<scip::Document>,
@@ -645,39 +720,38 @@ pub(crate) fn write_and_replace_locked(b: BuildWrite<'_>) -> Result<Value> {
     let counts = write_known(&building, b.root, &b.docs, b.origin, &flags, &known)?;
     // Change tracking needs the parser's view of every file; a compiler graph whose parser pass failed stays untracked.
     if let Some(p) = &b.parsed {
-        let sha_of: HashMap<&str, &str> = p
-            .seen
-            .iter()
-            .map(|s| (s.path.as_str(), s.sha.as_str()))
-            .collect();
+        let canon_root = std::fs::canonicalize(b.root).ok();
+        let mut seen_paths: HashSet<String> = HashSet::new();
         let mut compiler_docs = Vec::new();
-        let rows: Vec<sync::DocRow> = b
-            .docs
-            .iter()
-            .zip(&flags)
-            .map(|(d, &compiler)| {
-                let path = normalize_rel_path(&d.path).unwrap_or_else(|_| d.path.clone());
-                let sha = sha_of.get(path.as_str()).map_or_else(
-                    || sync::hash_file(b.root, &path).unwrap_or_default(),
-                    |s| (*s).to_string(),
-                );
-                if compiler {
-                    compiler_docs.push((path.clone(), sha.clone(), d));
-                }
-                sync::DocRow {
-                    digest: b.digests.get(&path).cloned().unwrap_or_default(),
-                    kind: if compiler {
-                        sync::DocKind::Compiler
-                    } else if b.reparsed_paths.contains(&path) {
-                        sync::DocKind::Reparsed
-                    } else {
-                        sync::DocKind::Parser
-                    },
-                    path,
-                    sha,
-                }
-            })
-            .collect();
+        let mut rows: Vec<sync::DocRow> = Vec::new();
+        for (d, &compiler) in b.docs.iter().zip(&flags) {
+            let known_doc = normalize_rel_path(&d.path)
+                .ok()
+                .and_then(|rel| known.get(&rel).map(|sha| (rel, sha.clone())));
+            let Some((path, sha)) =
+                known_doc.or_else(|| validate_scip_doc(b.root, canon_root.as_deref(), &d.path))
+            else {
+                continue;
+            };
+            if !seen_paths.insert(path.clone()) {
+                continue;
+            }
+            if compiler {
+                compiler_docs.push((path.clone(), sha.clone(), d));
+            }
+            rows.push(sync::DocRow {
+                digest: b.digests.get(&path).cloned().unwrap_or_default(),
+                kind: if compiler {
+                    sync::DocKind::Compiler
+                } else if b.reparsed_paths.contains(&path) {
+                    sync::DocKind::Reparsed
+                } else {
+                    sync::DocKind::Parser
+                },
+                path,
+                sha,
+            });
+        }
         sync::record(
             &building,
             &sync::Record {
@@ -1296,4 +1370,203 @@ pub(crate) fn write_known(
     }
     tx.commit()?;
     Ok((valid_docs.len(), ids.len(), refs))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn write_and_replace_locked_filters_invalid_docs_from_sync_record() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(dir.path().join("src")).unwrap();
+        std::fs::write(dir.path().join("src/ok.rs"), "pub fn ok() {}\n").unwrap();
+        let db = dir.path().join(".footnote.db");
+        let _lock = sync::lock(&db).unwrap();
+        let snap = sync::Snapshot::take(dir.path());
+        let mut store = sync::Store::open(&db, false).unwrap();
+        let mut parsed = ts::index_with(dir.path(), "demo", snap.all.clone(), &mut store).unwrap();
+        let mut docs = std::mem::take(&mut parsed.docs);
+        docs.push(scip::Document {
+            path: "../escape.rs".into(),
+            ..Default::default()
+        });
+        let split = docs.len();
+        write_and_replace_locked(BuildWrite {
+            root: dir.path(),
+            db: &db,
+            started: Instant::now(),
+            snap: &snap,
+            store: &mut store,
+            name: "test".into(),
+            docs,
+            origin: "parser",
+            split,
+            upgrade: None,
+            report: Vec::new(),
+            parsed: Some(parsed),
+            digests: HashMap::new(),
+            parser_failed: None,
+            reparsed_paths: &HashSet::new(),
+        })
+        .unwrap();
+
+        let c = rusqlite::Connection::open(&db).unwrap();
+        let doc_paths: Vec<String> = c
+            .prepare("SELECT path FROM docs ORDER BY path")
+            .unwrap()
+            .query_map([], |r| r.get(0))
+            .unwrap()
+            .collect::<rusqlite::Result<_>>()
+            .unwrap();
+        assert_eq!(doc_paths, vec!["src/ok.rs"]);
+    }
+
+    #[test]
+    fn reconcile_precise_upgrade_preserves_cross_file_refs_and_downgrades_gone() {
+        let mut fresh_scip = vec![scip::Document {
+            path: "src/a.rs".into(),
+            symbols: vec![scip::Symbol {
+                symbol: "scip_a_fn".into(),
+                display_name: "a_fn".into(),
+                signature: "fn a_fn()".into(),
+            }],
+            occurrences: vec![
+                scip::Occurrence {
+                    range: [0, 0, 0, 4],
+                    symbol: "scip_a_fn".into(),
+                    roles: scip::DEFINITION,
+                    ..Default::default()
+                },
+                scip::Occurrence {
+                    range: [1, 0, 1, 4],
+                    symbol: "scip_b_gone".into(),
+                    roles: 0,
+                    ..Default::default()
+                },
+            ],
+            ..Default::default()
+        }];
+        let stale_scip_docs = vec![scip::Document {
+            path: "src/b.rs".into(),
+            symbols: vec![scip::Symbol {
+                symbol: "scip_b_gone".into(),
+                display_name: "old_b".into(),
+                signature: "fn old_b()".into(),
+            }],
+            occurrences: vec![scip::Occurrence {
+                range: [0, 0, 0, 4],
+                symbol: "scip_b_gone".into(),
+                roles: scip::DEFINITION,
+                ..Default::default()
+            }],
+            ..Default::default()
+        }];
+        let extra = vec![
+            scip::Document {
+                path: "src/a.rs".into(),
+                symbols: vec![scip::Symbol {
+                    symbol: "parser_a_fn".into(),
+                    display_name: "a_fn".into(),
+                    signature: "fn a_fn()".into(),
+                }],
+                occurrences: vec![scip::Occurrence {
+                    range: [0, 0, 0, 4],
+                    symbol: "parser_a_fn".into(),
+                    roles: scip::DEFINITION,
+                    ..Default::default()
+                }],
+                ..Default::default()
+            },
+            scip::Document {
+                path: "src/b.rs".into(),
+                symbols: vec![scip::Symbol {
+                    symbol: "parser_b_new".into(),
+                    display_name: "new_b".into(),
+                    signature: "fn new_b()".into(),
+                }],
+                occurrences: vec![
+                    scip::Occurrence {
+                        range: [0, 0, 0, 4],
+                        symbol: "parser_b_new".into(),
+                        roles: scip::DEFINITION,
+                        ..Default::default()
+                    },
+                    scip::Occurrence {
+                        range: [1, 0, 1, 4],
+                        symbol: "parser_a_fn".into(),
+                        roles: 0,
+                        ..Default::default()
+                    },
+                ],
+                ..Default::default()
+            },
+        ];
+        let mut stale_scip = HashSet::from(["src/b.rs".to_string()]);
+        let (split, _) = reconcile_precise_upgrade_docs(
+            &mut fresh_scip,
+            stale_scip_docs,
+            extra,
+            |_| true,
+            &mut stale_scip,
+        );
+        // `src/a.rs` referenced `scip_b_gone`, so it was downgraded to `stale_scip` (split == 0),
+        // while still translating its `parser_a_fn` definition back to `scip_a_fn`.
+        assert_eq!(split, 0);
+        assert!(stale_scip.contains("src/a.rs"));
+        assert_eq!(fresh_scip[0].occurrences[0].symbol, "scip_a_fn");
+
+        // When `src/a.rs` stays fresh (no gone ref), `src/b.rs` translates `parser_a_fn` -> `scip_a_fn`.
+        let mut fresh2 = vec![scip::Document {
+            path: "src/a.rs".into(),
+            symbols: vec![scip::Symbol {
+                symbol: "scip_a_fn".into(),
+                display_name: "a_fn".into(),
+                signature: "fn a_fn()".into(),
+            }],
+            occurrences: vec![scip::Occurrence {
+                range: [0, 0, 0, 4],
+                symbol: "scip_a_fn".into(),
+                roles: scip::DEFINITION,
+                ..Default::default()
+            }],
+            ..Default::default()
+        }];
+        let stale2 = vec![scip::Document {
+            path: "src/b.rs".into(),
+            ..Default::default()
+        }];
+        let extra2 = vec![
+            scip::Document {
+                path: "src/a.rs".into(),
+                symbols: vec![scip::Symbol {
+                    symbol: "parser_a_fn".into(),
+                    display_name: "a_fn".into(),
+                    signature: "fn a_fn()".into(),
+                }],
+                occurrences: vec![scip::Occurrence {
+                    range: [0, 0, 0, 4],
+                    symbol: "parser_a_fn".into(),
+                    roles: scip::DEFINITION,
+                    ..Default::default()
+                }],
+                ..Default::default()
+            },
+            scip::Document {
+                path: "src/b.rs".into(),
+                occurrences: vec![scip::Occurrence {
+                    range: [1, 0, 1, 4],
+                    symbol: "parser_a_fn".into(),
+                    roles: 0,
+                    ..Default::default()
+                }],
+                ..Default::default()
+            },
+        ];
+        let mut stale_set2 = HashSet::from(["src/b.rs".to_string()]);
+        let (split2, _) =
+            reconcile_precise_upgrade_docs(&mut fresh2, stale2, extra2, |_| true, &mut stale_set2);
+        assert_eq!(split2, 1);
+        assert_eq!(fresh2[1].occurrences[0].symbol, "scip_a_fn");
+    }
 }

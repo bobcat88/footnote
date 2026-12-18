@@ -214,9 +214,14 @@ pub(crate) fn is_input(rel: &str) -> bool {
     let name = rel.rsplit('/').next().unwrap_or(rel);
     name == "Cargo.toml"
         || name == ts::IGNORE_FILE
-        || rel == ".gitignore"
+        || name == ".gitignore"
         || ((name.starts_with("tsconfig") || name.starts_with("jsconfig"))
             && name.ends_with(".json"))
+}
+
+fn is_ignore_path(rel: &str) -> bool {
+    let name = rel.rsplit('/').next().unwrap_or(rel);
+    name == ts::IGNORE_FILE || name == ".gitignore"
 }
 
 /// A file the graph tracks: a source the parser reads, or an input.
@@ -345,6 +350,7 @@ fn snapshot_from_stamps(root: &Path, old: &Old, before: &Freshness) -> Option<Sn
         || !before.missing.is_empty()
         || before.touched != 0
         || before.truncated.is_some()
+        || before.edited.iter().any(|p| is_ignore_path(p))
     {
         return None;
     }
@@ -2295,6 +2301,7 @@ fn sync_locked(root: &Path, db: &Path, inline: bool, checked: Option<Checked>) -
         .iter()
         .map(|(p, _, s, _)| (p.as_str(), s.as_str()))
         .collect();
+    let snap_set: HashSet<&str> = snap.all.iter().map(String::as_str).collect();
     let changed: Vec<&str> = parsed
         .seen
         .iter()
@@ -2303,7 +2310,10 @@ fn sync_locked(root: &Path, db: &Path, inline: bool, checked: Option<Checked>) -
         .chain(
             old.docs
                 .iter()
-                .filter(|(p, ..)| !sha_of.contains_key(p.as_str()) && !root.join(p).is_file())
+                .filter(|(p, ..)| {
+                    !sha_of.contains_key(p.as_str())
+                        && (!root.join(p).is_file() || !snap_set.contains(p.as_str()))
+                })
                 .map(|(p, ..)| p.as_str()),
         )
         .collect();
@@ -2525,7 +2535,7 @@ fn refresh_stamps(root: &Path, db: &Path) -> Result<bool> {
 }
 
 /// A compiler definition's name as the graph stores it (display name, else the symbol's last name).
-fn def_names(d: &scip::Document) -> Vec<(String, &'static str, i32, String)> {
+pub(crate) fn def_names(d: &scip::Document) -> Vec<(String, &'static str, i32, String)> {
     let names: HashMap<&str, &str> = d
         .symbols
         .iter()
@@ -2559,7 +2569,7 @@ fn def_names(d: &scip::Document) -> Vec<(String, &'static str, i32, String)> {
 
 /// Parser definition -> compiler definition of the same file. `exact`: the file is unchanged, so a definition keeps its line
 /// (`(line, name, kind)`); otherwise the n-th definition of a name and kind maps to the n-th, when both sides have as many.
-fn map_defs(
+pub(crate) fn map_defs(
     parser: &scip::Document,
     compiler: &scip::Document,
     exact: bool,
@@ -2689,7 +2699,7 @@ fn carry(
     (occ, syms, lost.into_iter().collect())
 }
 
-fn translate_in_place(d: &mut scip::Document, t: &HashMap<String, String>) {
+pub(crate) fn translate_in_place(d: &mut scip::Document, t: &HashMap<String, String>) {
     if t.is_empty() {
         return;
     }
@@ -3252,7 +3262,7 @@ mod tests {
         assert!(is_input("crates/x/Cargo.toml"));
         assert!(is_input("tsconfig.base.json"));
         assert!(is_input(".footnoteignore"));
-        assert!(!is_input("src/.gitignore"));
+        assert!(is_input("src/.gitignore"));
         assert!(!is_input("package.json"));
     }
 
@@ -3980,5 +3990,44 @@ mod carry_overflow_tests {
         let mut keep = HashMap::new();
         keep.insert("demo 0.1.0 f().".into(), "f".into());
         let _ = carry(&known, &mapped, &keep, Some(&parsed), "fn f() {}");
+    }
+
+    #[test]
+    fn is_input_recognizes_nested_gitignore() {
+        assert!(is_input(".gitignore"));
+        assert!(is_input("sub/.gitignore"));
+        assert!(is_input("a/b/.footnoteignore"));
+    }
+
+    #[test]
+    fn sync_removes_newly_ignored_files_after_ignore_edit() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(dir.path().join("src")).unwrap();
+        std::fs::write(dir.path().join("src/a.rs"), "pub fn a() {}\n").unwrap();
+        std::fs::write(dir.path().join("src/b.rs"), "pub fn b() {}\n").unwrap();
+        std::fs::write(dir.path().join(".footnoteignore"), "").unwrap();
+        let db = dir.path().join(".footnote.db");
+        crate::index_fast(dir.path(), &db).unwrap();
+
+        std::fs::write(dir.path().join(".footnoteignore"), "src/b.rs\n").unwrap();
+        sync(dir.path(), &db).unwrap();
+
+        let c = rusqlite::Connection::open(&db).unwrap();
+        let files: Vec<String> = c
+            .prepare("SELECT path FROM files ORDER BY path")
+            .unwrap()
+            .query_map([], |r| r.get(0))
+            .unwrap()
+            .collect::<rusqlite::Result<_>>()
+            .unwrap();
+        assert_eq!(files, vec!["src/a.rs"]);
+        let docs: Vec<String> = c
+            .prepare("SELECT path FROM docs ORDER BY path")
+            .unwrap()
+            .query_map([], |r| r.get(0))
+            .unwrap()
+            .collect::<rusqlite::Result<_>>()
+            .unwrap();
+        assert_eq!(docs, vec!["src/a.rs"]);
     }
 }

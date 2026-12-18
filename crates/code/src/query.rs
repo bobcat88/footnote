@@ -130,9 +130,10 @@ pub fn file_dependents_in(c: &Connection, path: &str, limit: usize) -> Result<Ve
          ORDER BY rf.path
          LIMIT ?2",
     )?;
-    let rows = s.query_map(rusqlite::params![path, limit as i64], |r| {
-        Ok(r.get::<_, String>(0)?.replace('\\', "/"))
-    })?;
+    let rows = s.query_map(
+        rusqlite::params![path, i64::try_from(limit).unwrap_or(i64::MAX)],
+        |r| Ok(r.get::<_, String>(0)?.replace('\\', "/")),
+    )?;
     Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
 }
 
@@ -249,7 +250,7 @@ pub(crate) fn edges_rule(c: &Connection, id: i64, limit: usize) -> Vec<Value> {
     ) else {
         return vec![];
     };
-    q.query_map(params![id, limit as i64], |r| {
+    q.query_map(params![id, i64::try_from(limit).unwrap_or(i64::MAX)], |r| {
         Ok(json!({"name": r.get::<_, String>(0)?, "path": r.get::<_, String>(1)?, "line": r.get::<_, i64>(2)?,
             "rule": r.get::<_, String>(3)?}))
     })
@@ -294,7 +295,9 @@ pub(crate) fn unresolved_inner(db: &Path, target: &str, limit: usize) -> Result<
         |r| r.get(0),
     )?;
     let calls: Vec<Value> = q
-        .query_map(params![path, target, limit as i64], |r| {
+        .query_map(
+            params![path, target, i64::try_from(limit).unwrap_or(i64::MAX)],
+            |r| {
             let cands: String = r.get(4)?;
             Ok(json!({"path": r.get::<_, String>(0)?, "line": r.get::<_, i64>(1)?, "name": r.get::<_, String>(2)?,
                 "in": r.get::<_, String>(3)?,
@@ -414,6 +417,7 @@ impl ImpactWalk<'_> {
                         && !self.callers[idx].seed_ids.contains(&root_seed)
                     {
                         self.callers[idx].seed_ids.push(root_seed);
+                        next.push((cid, root_seed));
                     }
                     return Ok(());
                 }
@@ -600,7 +604,10 @@ impl ImpactWalk<'_> {
                 ))?),
             };
             let mut sym_rows = 0;
-            for row in q.query_map(params![id, row_limit as i64], |r| impact_row(r, 0))? {
+            for row in q.query_map(
+                params![id, i64::try_from(row_limit).unwrap_or(i64::MAX)],
+                |r| impact_row(r, 0),
+            )? {
                 sym_rows += 1;
                 rows_read += 1;
                 self.take(level, root_seed, row?, next)?;
@@ -666,7 +673,7 @@ pub(crate) fn walk_impact_callers_counted(
             frontier.push((id, id));
         }
     }
-    let max_walk = limit.max(1) * 4;
+    let max_walk = limit.max(1).saturating_mul(4);
     let mut rows_read = 0;
     for level in 1..=depth.max(1) {
         let mut next = Vec::new();
@@ -708,9 +715,10 @@ pub(crate) fn walk_impact_callers_counted(
                 let mut by_symbol: HashMap<i64, Vec<ImpactRow>> =
                     HashMap::with_capacity(chunk.len());
                 let mut chunk_rows = 0;
-                for row in q.query_map(params![wide_limit as i64], |r| {
-                    Ok((r.get::<_, i64>(0)?, impact_row(r, 1)?))
-                })? {
+                for row in q.query_map(
+                    params![i64::try_from(wide_limit).unwrap_or(i64::MAX)],
+                    |r| Ok((r.get::<_, i64>(0)?, impact_row(r, 1)?)),
+                )? {
                     let (symbol, row) = row?;
                     chunk_rows += 1;
                     by_symbol.entry(symbol).or_default().push(row);
@@ -784,4 +792,40 @@ pub(crate) fn impact_inner(db: &Path, name: &str, depth: usize, limit: usize) ->
         "blocks": blocks,
         "origin": origin(&c)?,
     }))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn impact_walk_propagates_seed_ids_across_diamond_call_graph() {
+        let c = rusqlite::Connection::open_in_memory().unwrap();
+        c.execute_batch(crate::SCHEMA).unwrap();
+        c.execute_batch(
+            "
+            INSERT INTO files(id, path, sha256) VALUES
+                (1, 'crates/a/src/lib.rs', 'h1'),
+                (2, 'crates/b/src/lib.rs', 'h2');
+            INSERT INTO symbols(id, scip, name, kind, signature, file_id, line, end_line) VALUES
+                (1, 's_a', 'seed_a', 'function', 'fn seed_a()', 1, 1, 3),
+                (2, 's_b', 'seed_b', 'function', 'fn seed_b()', 2, 1, 3),
+                (3, 's_mid', 'mid', 'function', 'fn mid()', 1, 5, 8),
+                (4, 's_top', 'top', 'function', 'fn top()', 2, 5, 8);
+            INSERT INTO refs(symbol_id, file_id, line, caller_id, origin) VALUES
+                (2, 1, 6, 3, 'compiler'),
+                (1, 1, 7, 3, 'compiler'),
+                (3, 2, 6, 4, 'compiler');
+            ",
+        )
+        .unwrap();
+
+        let (callers, _) = walk_impact_callers(&c, &[1, 2], 4, 20).unwrap();
+        let top = callers.iter().find(|c| c.name == "top").unwrap();
+        assert!(
+            top.seed_ids.contains(&1) && top.seed_ids.contains(&2),
+            "expected top.seed_ids to contain both 1 and 2, got {:?}",
+            top.seed_ids
+        );
+    }
 }

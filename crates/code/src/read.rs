@@ -518,11 +518,11 @@ pub fn slice_guarded_text(
         let needed = sep + line.len();
         if out.len() + needed > max_bytes {
             let avail = max_bytes.saturating_sub(out.len() + sep);
-            if avail > 0 {
+            let cut = line.floor_char_boundary(avail);
+            if cut > 0 {
                 if sep == 1 {
                     out.push('\n');
                 }
-                let cut = line.floor_char_boundary(avail);
                 out.push_str(&line[..cut]);
                 emitted += 1;
             }
@@ -1120,14 +1120,17 @@ fn outline_bounded_inner_in(
          LIMIT ?2",
     )?;
     let symbols: Vec<Value> = stmt
-        .query_map(params![file_id, cap as i64], |r| {
-            Ok(json!({
-                "name": r.get::<_, String>(0)?,
-                "kind": r.get::<_, String>(1)?,
-                "signature": r.get::<_, String>(2)?,
-                "lines": [r.get::<_, i64>(3)?, r.get::<_, i64>(4)?],
-            }))
-        })?
+        .query_map(
+            params![file_id, i64::try_from(cap).unwrap_or(i64::MAX)],
+            |r| {
+                Ok(json!({
+                    "name": r.get::<_, String>(0)?,
+                    "kind": r.get::<_, String>(1)?,
+                    "signature": r.get::<_, String>(2)?,
+                    "lines": [r.get::<_, i64>(3)?, r.get::<_, i64>(4)?],
+                }))
+            },
+        )?
         .collect::<rusqlite::Result<_>>()?;
 
     let mut payload = json!({
@@ -1750,13 +1753,16 @@ fn graph_read_file(
          LIMIT ?2",
     )?;
     let compact_outline: Vec<String> = stmt
-        .query_map(params![file_id, outline_cap as i64], |r| {
-            let name: String = r.get(0)?;
-            let kind: String = r.get(1)?;
-            let start: i64 = r.get(2)?;
-            let end: i64 = r.get(3)?;
-            Ok(format!("{start}-{end} {kind} {}", name.trim()))
-        })?
+        .query_map(
+            params![file_id, i64::try_from(outline_cap).unwrap_or(i64::MAX)],
+            |r| {
+                let name: String = r.get(0)?;
+                let kind: String = r.get(1)?;
+                let start: i64 = r.get(2)?;
+                let end: i64 = r.get(3)?;
+                Ok(format!("{start}-{end} {kind} {}", name.trim()))
+            },
+        )?
         .collect::<rusqlite::Result<_>>()?;
     let symbols_returned = compact_outline.len();
     let truncated_symbols = total_symbols > symbols_returned;
@@ -1918,14 +1924,21 @@ fn graph_read_file_slice(
          LIMIT 20",
     )?;
     let enclosing: Vec<Value> = stmt
-        .query_map(params![file_id, end as i64, start as i64], |r| {
-            Ok(json!({
-                "name": r.get::<_, String>(0)?,
-                "kind": r.get::<_, String>(1)?,
-                "signature": r.get::<_, String>(2)?,
-                "lines": [r.get::<_, i64>(3)?, r.get::<_, i64>(4)?],
-            }))
-        })?
+        .query_map(
+            params![
+                file_id,
+                i64::try_from(end).unwrap_or(i64::MAX),
+                i64::try_from(start).unwrap_or(i64::MAX)
+            ],
+            |r| {
+                Ok(json!({
+                    "name": r.get::<_, String>(0)?,
+                    "kind": r.get::<_, String>(1)?,
+                    "signature": r.get::<_, String>(2)?,
+                    "lines": [r.get::<_, i64>(3)?, r.get::<_, i64>(4)?],
+                }))
+            },
+        )?
         .collect::<rusqlite::Result<_>>()?;
 
     let mut payload = build_slice_payload("slice", true, &norm, total_lines, file.bytes, &sliced);
@@ -3088,5 +3101,14 @@ end
                 "expected PathEscape for {bad:?}"
             );
         }
+    }
+
+    #[test]
+    fn slice_guarded_text_zero_width_char_boundary_does_not_emit_stray_newline() {
+        let slice = slice_guarded_text("abc\n🦀def", 1, 2, 10, 6);
+        assert_eq!(slice.text, "abc");
+        assert_eq!(slice.start_line, 1);
+        assert_eq!(slice.end_line, 1);
+        assert!(slice.truncated_bytes);
     }
 }

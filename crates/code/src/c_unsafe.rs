@@ -220,6 +220,49 @@ fn tokenize_c(src: &str) -> Vec<Tok> {
             continue;
         }
 
+        // C++11 raw string literal: R"delim(...)delim" (or u8R"...", uR"...", UR"...", LR"...")
+        if matches!(ch, 'R' | 'u' | 'U' | 'L')
+            && let Some(rest) = src.get(idx..)
+        {
+            let prefix_len = if rest.starts_with("R\"") {
+                Some(2)
+            } else if rest.starts_with("u8R\"") {
+                Some(4)
+            } else if rest.starts_with("uR\"")
+                || rest.starts_with("UR\"")
+                || rest.starts_with("LR\"")
+            {
+                Some(3)
+            } else {
+                None
+            };
+            if let Some(plen) = prefix_len
+                && let Some(after_quote) = rest.get(plen..)
+                && let Some(paren_off) = after_quote.find('(')
+                && paren_off <= 16
+                && let Some(delim) = after_quote.get(..paren_off)
+                && !delim
+                    .bytes()
+                    .any(|b| b == b')' || b == b'\\' || b.is_ascii_whitespace())
+            {
+                let close_pat = format!("){delim}\"");
+                let body_start = idx + plen + paren_off + 1;
+                let end_pos = src
+                    .get(body_start..)
+                    .and_then(|body| body.find(&close_pat))
+                    .map_or(src.len(), |off| body_start + off + close_pat.len());
+                while let Some(&(next_idx, _)) = chars.peek() {
+                    if next_idx < end_pos {
+                        chars.next();
+                    } else {
+                        break;
+                    }
+                }
+                toks.push(Tok::StringOrChar);
+                continue;
+            }
+        }
+
         // Identifier or keyword.
         if ch.is_ascii_alphabetic() || ch == '_' {
             let mut end = idx + ch.len_utf8();
@@ -237,10 +280,14 @@ fn tokenize_c(src: &str) -> Vec<Tok> {
             continue;
         }
 
-        // Numeric literal.
+        // Numeric literal (including C++14 `'` digit separators).
         if ch.is_ascii_digit() {
             while let Some(&(_, next_ch)) = chars.peek() {
-                if next_ch.is_ascii_alphanumeric() || next_ch == '_' || next_ch == '.' {
+                if next_ch.is_ascii_alphanumeric()
+                    || next_ch == '_'
+                    || next_ch == '.'
+                    || next_ch == '\''
+                {
                     chars.next();
                 } else {
                     break;
@@ -378,6 +425,16 @@ fn is_cast_paren(toks: &[Tok], open_idx: usize, close_idx: Option<usize>) -> Opt
     });
     let single_ident = inner.len() == 1 && matches!(inner.first(), Some(Tok::Ident(_)));
 
+    let is_postfix_inc_dec =
+        matches!(after, Some(Tok::PlusPlusOrMinusMinus)) && !is_expr_start(toks.get(close_idx + 2));
+    if is_postfix_inc_dec {
+        return None;
+    }
+    // `(fn)(arg)` without a type keyword is a parenthesized function call, not a cast.
+    if !has_type_kw && single_ident && matches!(after, Some(Tok::LParen)) {
+        return None;
+    }
+
     if (has_type_kw || single_ident)
         && (is_expr_start(after)
             || (has_type_kw && matches!(after, Some(Tok::Star | Tok::Amp | Tok::Other('-' | '+')))))
@@ -479,7 +536,7 @@ pub fn c_unsafe_hotspots(root: &Path, db_path: &Path) -> Result<UnsafeHotspotRep
             "SELECT s.id, s.name, f.id, f.path, COALESCE(s.line, 1), COALESCE(s.end_line, 1), s.signature
              FROM symbols s
              JOIN files f ON f.id = s.file_id
-             WHERE s.kind = 'function'
+             WHERE s.kind IN ('function', 'method')
              ORDER BY f.path, s.line, s.name",
         )
         .context("failed to query functions from code graph")?;
@@ -848,5 +905,40 @@ int *f(void *p, int x) {
             elapsed < std::time::Duration::from_millis(500),
             "pathological parens took {elapsed:?}"
         );
+    }
+
+    #[test]
+    fn handles_cpp14_digit_separators_raw_strings_and_non_casts() {
+        let src = r#"
+            int x = 1'000'000;
+            const char *s = R"(hello "world" (int)p)";
+            (fn)(arg);
+            (x)++;
+            int y = (int)z;
+        "#;
+        let c = analyze_c_function_body(src);
+        assert_eq!(c.casts, 1, "only `(int)z` should count as a cast: {c:?}");
+    }
+
+    #[test]
+    fn includes_cpp_method_symbols_and_extra_extensions() {
+        let dir = tempfile::tempdir().unwrap();
+        let repo = dir.path();
+        std::fs::write(
+            repo.join("widget.c++"),
+            "struct W { void run(void *p) { int *q = (int *)p; } };\n",
+        )
+        .unwrap();
+        let db = repo.join(".footnote.db");
+        let conn = rusqlite::Connection::open(&db).unwrap();
+        conn.execute_batch(crate::SCHEMA).unwrap();
+        conn.execute_batch(
+            "INSERT INTO files(id, path, sha256) VALUES (1, 'widget.c++', 'h1');
+             INSERT INTO symbols(id, scip, name, kind, signature, file_id, line, end_line) VALUES
+                 (1, 's1', 'W::run', 'method', 'void W::run(void *p)', 1, 1, 1);",
+        )
+        .unwrap();
+        let report = c_unsafe_hotspots(repo, &db).unwrap();
+        assert_eq!(report.total_functions, 1);
     }
 }
