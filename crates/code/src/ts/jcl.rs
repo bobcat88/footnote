@@ -251,11 +251,14 @@ fn parse_statements(text: &str) -> Vec<Stmt> {
 
 fn check_inline_data(operands: &str) -> Option<(bool, String)> {
     let parts = split_operands(operands);
-    let first = parts.first()?.trim().to_ascii_uppercase();
-    if first != "*" && first != "DATA" {
+    let first = parts.first()?.trim();
+    let is_data = if first.eq_ignore_ascii_case("DATA") {
+        true
+    } else if first == "*" {
+        false
+    } else {
         return None;
-    }
-    let is_data = first == "DATA";
+    };
     let mut dlm = "/*".to_string();
     for p in parts.iter().skip(1) {
         if let Some((k, v)) = p.split_once('=')
@@ -289,25 +292,21 @@ pub(crate) fn jcl_dd_datasets(text: &str) -> Vec<DdDataset> {
         let mut disp: Option<String> = None;
         for part in split_operands(&stmt.operands) {
             if let Some((k, v)) = part.split_once('=') {
-                let key = k.trim().to_ascii_uppercase();
-                match key.as_str() {
-                    "DSN" | "DSNAME" => {
-                        let val = unquote_jcl(v).to_ascii_uppercase();
-                        if !val.is_empty() {
-                            dsn = Some(val);
-                        }
+                let key = k.trim();
+                if key.eq_ignore_ascii_case("DSN") || key.eq_ignore_ascii_case("DSNAME") {
+                    let val = unquote_jcl(v).to_ascii_uppercase();
+                    if !val.is_empty() {
+                        dsn = Some(val);
                     }
-                    "DISP" => {
-                        let trimmed = v.trim();
-                        let inner = trimmed.trim_start_matches('(').trim_end_matches(')');
-                        let first = inner.split(',').next().unwrap_or("").trim();
-                        if !first.is_empty() {
-                            disp = Some(first.to_ascii_uppercase());
-                        } else if trimmed.starts_with('(') && inner.contains(',') {
-                            disp = Some("NEW".to_string());
-                        }
+                } else if key.eq_ignore_ascii_case("DISP") {
+                    let trimmed = v.trim();
+                    let inner = trimmed.trim_start_matches('(').trim_end_matches(')');
+                    let first = inner.split(',').next().unwrap_or("").trim();
+                    if !first.is_empty() {
+                        disp = Some(first.to_ascii_uppercase());
+                    } else if trimmed.starts_with('(') && inner.contains(',') {
+                        disp = Some("NEW".to_string());
                     }
-                    _ => {}
                 }
             }
         }

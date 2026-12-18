@@ -303,7 +303,23 @@ pub fn detect_cpp_sources(root: &Path) -> usize {
     let mut count = 0usize;
     for entry in WalkBuilder::new(root)
         .hidden(true)
+        .follow_links(false)
         .git_ignore(true)
+        .git_global(false)
+        .require_git(false)
+        .filter_entry(|e| {
+            if e.depth() == 0 {
+                return true;
+            }
+            if footnote_core::is_link(e.path()) {
+                return false;
+            }
+            if e.file_type().is_some_and(|ft| ft.is_dir()) {
+                let name = e.file_name().to_string_lossy();
+                return !(name.starts_with('.') || crate::ts::SKIP.contains(&name.as_ref()));
+            }
+            true
+        })
         .build()
         .flatten()
     {
@@ -549,5 +565,18 @@ mod tests {
         let _guard = open_read_shared(&file).unwrap();
         assert!(std::fs::File::open(&file).is_ok());
         assert!(std::fs::OpenOptions::new().write(true).open(&file).is_err());
+    }
+
+    #[test]
+    fn detect_cpp_sources_prunes_skip_and_dot_dirs() {
+        let dir = tempdir().unwrap();
+        let root = dir.path();
+        fs::create_dir_all(root.join("src")).unwrap();
+        fs::create_dir_all(root.join("node_modules/pkg")).unwrap();
+        fs::create_dir_all(root.join(".hidden")).unwrap();
+        fs::write(root.join("src/main.cpp"), "int main() {}\n").unwrap();
+        fs::write(root.join("node_modules/pkg/ignored.cpp"), "int x;\n").unwrap();
+        fs::write(root.join(".hidden/secret.hpp"), "struct S {};\n").unwrap();
+        assert_eq!(detect_cpp_sources(root), 1);
     }
 }

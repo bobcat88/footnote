@@ -276,7 +276,7 @@ pub(super) fn extract_all(
     seen: &[Seen],
     cache: &mut dyn FactsCache,
 ) -> Extracted {
-    let rust_fields = Query::new(&tree_sitter_rust::LANGUAGE.into(), RUST_FIELDS).ok();
+    let rust_fields = rust_fields_query();
     // Rust macros defined in the project that turn `m!(name, |..| body)` into a function (#413), name -> is a test wrapper.
     let shas: Vec<&str> = seen.iter().map(|f| f.sha.as_str()).collect();
     let closure_macros = project_closure_macros(files, &shas, &mut Parser::new(), cache);
@@ -304,7 +304,7 @@ pub(super) fn extract_all(
     let extracted = extract_files(
         files,
         &missing,
-        rust_fields.as_ref(),
+        rust_fields,
         &closure_macros,
         parse_threads(),
     );
@@ -393,12 +393,57 @@ impl Extracted {
     }
 }
 
+/// Compiled tree-sitter queries for one language: tags, imports and (JavaScript and TypeScript) re-exports.
+pub(super) type LangQueries = (Language, Query, Query, Option<Query>);
+
 /// Compiled tree-sitter queries per language: tags, imports and (JavaScript and TypeScript) re-exports. A language whose
 /// queries do not compile has no entry, and its files read as empty.
-pub(super) type Compiled = FxHashMap<Lang, (Language, Query, Query, Option<Query>)>;
+#[cfg(test)]
+pub(super) type Compiled = FxHashMap<Lang, LangQueries>;
+
+/// Process-wide cached queries for `l`, compiled at most once.
+pub(super) fn compiled_lang(l: Lang) -> Option<&'static LangQueries> {
+    use std::sync::OnceLock;
+    macro_rules! slot {
+        ($l:expr) => {{
+            static CELL: OnceLock<Option<LangQueries>> = OnceLock::new();
+            CELL.get_or_init(|| compile($l)).as_ref()
+        }};
+    }
+    match l {
+        Lang::Rust => slot!(Lang::Rust),
+        Lang::Python => slot!(Lang::Python),
+        Lang::Ts => slot!(Lang::Ts),
+        Lang::Tsx => slot!(Lang::Tsx),
+        Lang::Js => slot!(Lang::Js),
+        Lang::Go => slot!(Lang::Go),
+        Lang::Java => slot!(Lang::Java),
+        Lang::C => slot!(Lang::C),
+        Lang::Cpp => {
+            // Re-check plugin policy, no_links, and installation on every call (#685);
+            // never negatively cache an absent or policy-disabled lang-cpp plugin.
+            let _ = super::cpp_plugin::language()?;
+            static CPP_CELL: OnceLock<LangQueries> = OnceLock::new();
+            if let Some(q) = CPP_CELL.get() {
+                return Some(q);
+            }
+            let q = compile(Lang::Cpp)?;
+            let _ = CPP_CELL.set(q);
+            CPP_CELL.get()
+        }
+        Lang::Cobol | Lang::Jcl | Lang::Hlasm => None,
+    }
+}
+
+/// Process-wide cached `RUST_FIELDS` query, compiled at most once.
+pub(super) fn rust_fields_query() -> Option<&'static Query> {
+    static CELL: std::sync::OnceLock<Option<Query>> = std::sync::OnceLock::new();
+    CELL.get_or_init(|| Query::new(&tree_sitter_rust::LANGUAGE.into(), RUST_FIELDS).ok())
+        .as_ref()
+}
 
 /// The queries of one language (see `Compiled`).
-pub(super) fn compile(l: Lang) -> Option<(Language, Query, Query, Option<Query>)> {
+pub(super) fn compile(l: Lang) -> Option<LangQueries> {
     let (lang, tags, imp) = grammar(l)?;
     // The grammar's tags query plus calls it leaves out: Rust path calls (`a::f()`), measured as the biggest gap.
     // TypeScript's own query holds only TS-only items; functions, classes and calls come from the JavaScript one (#216).
@@ -475,15 +520,6 @@ pub(super) fn extract_files(
     closure_macros: &FxHashMap<String, bool>,
     threads: usize,
 ) -> Vec<FileFacts> {
-    let mut compiled: Compiled = FxHashMap::default();
-    for &i in work {
-        let l = files[i].1;
-        if let std::collections::hash_map::Entry::Vacant(e) = compiled.entry(l)
-            && let Some(c) = compile(l)
-        {
-            e.insert(c);
-        }
-    }
     let mut order: Vec<usize> = (0..work.len()).collect();
     order.sort_by_key(|&k| std::cmp::Reverse(files[work[k]].2.len()));
     let next = std::sync::atomic::AtomicUsize::new(0);
@@ -510,7 +546,14 @@ pub(super) fn extract_files(
                 hlasm::extract(src, path, &mut f);
                 f
             } else {
-                extract(l, src, &mut w, &compiled, rust_fields, closure_macros)
+                extract_with_queries(
+                    l,
+                    src,
+                    &mut w,
+                    compiled_lang(*l),
+                    rust_fields,
+                    closure_macros,
+                )
             };
             done.push((k, facts));
         }
@@ -574,11 +617,23 @@ pub(super) fn ast_depth_exceeds(root: Node<'_>, limit: usize) -> bool {
 
 /// What the parser reads from one file alone, before any link across files is made. It depends only on the file's bytes
 /// (and, for Rust, on the project's closure-taking macros), so `sync` keeps it per file and content hash (#416).
+#[cfg(test)]
 pub(super) fn extract(
     l: &Lang,
     src: &[u8],
     w: &mut Worker,
     compiled: &Compiled,
+    rust_fields: Option<&Query>,
+    closure_macros: &FxHashMap<String, bool>,
+) -> FileFacts {
+    extract_with_queries(l, src, w, compiled.get(l), rust_fields, closure_macros)
+}
+
+fn extract_with_queries(
+    l: &Lang,
+    src: &[u8],
+    w: &mut Worker,
+    queries: Option<&LangQueries>,
     rust_fields: Option<&Query>,
     closure_macros: &FxHashMap<String, bool>,
 ) -> FileFacts {
@@ -589,7 +644,7 @@ pub(super) fn extract(
     let mut field_names: FxHashSet<(String, String)> = FxHashSet::default();
     // Inheritance: class -> the types a class or interface extends or implements.
     let mut supers: FxHashMap<String, Vec<String>> = FxHashMap::default();
-    let Some((lang, tags, imp, reexp)) = compiled.get(l) else {
+    let Some((lang, tags, imp, reexp)) = queries else {
         return out;
     };
     if !w.load(*l, lang) {
@@ -1964,7 +2019,10 @@ pub(super) fn word_at(t: &str, w: &str) -> Vec<usize> {
 }
 
 pub(super) fn has_word(t: &str, w: &str) -> bool {
-    !word_at(t, w).is_empty()
+    t.match_indices(w).any(|(i, _)| {
+        !t[..i].chars().next_back().is_some_and(is_ident)
+            && !t[i + w.len()..].chars().next().is_some_and(is_ident)
+    })
 }
 
 pub(super) fn swap_self(t: &str, owner: &str) -> String {
@@ -3936,13 +3994,15 @@ pub(super) fn is_ts_direct_rebind(s: Node, name: &str, src: &[u8]) -> bool {
 pub(super) fn ts_callable_fields(root: Node, src: &[u8], defs: &mut Vec<Def>) {
     let existing: FxHashSet<(String, [i32; 4])> =
         defs.iter().map(|d| (d.name.clone(), d.range)).collect();
-    let mut stack: Vec<(Node, Option<String>)> = vec![(root, None)];
+    let mut stack: Vec<(Node, Option<std::rc::Rc<str>>)> = vec![(root, None)];
     while let Some((n, outer)) = stack.pop() {
-        let cls = match n.kind() {
+        let cls: Option<std::rc::Rc<str>> = match n.kind() {
             "class_declaration"
             | "abstract_class_declaration"
             | "interface_declaration"
-            | "class" => owner_name(&n, src).filter(|s| !s.is_empty()),
+            | "class" => owner_name(&n, src)
+                .filter(|s| !s.is_empty())
+                .map(std::rc::Rc::from),
             _ => outer.clone(),
         };
         if let Some(cls_name) = cls.as_deref()
@@ -4175,8 +4235,8 @@ fn py_with_binding<'a>(stmt: Node<'a>, name: &str, src: &[u8]) -> Option<Node<'a
 pub(super) fn py_callable_fields(root: Node, src: &[u8], defs: &mut Vec<Def>) {
     let existing: FxHashSet<(String, [i32; 4])> =
         defs.iter().map(|d| (d.name.clone(), d.range)).collect();
-    let mut stack: Vec<(Node, Option<String>)> = vec![(root, None)];
-    while let Some((n, outer)) = stack.pop() {
+    let mut stack: Vec<Node> = vec![root];
+    while let Some(n) = stack.pop() {
         if n.kind() == "class_definition" {
             let cls_name = owner_name(&n, src).filter(|s| !s.is_empty());
             if let Some(cls) = cls_name.as_deref()
@@ -4227,13 +4287,13 @@ pub(super) fn py_callable_fields(root: Node, src: &[u8], defs: &mut Vec<Def>) {
             }
             let mut c = n.walk();
             for k in n.named_children(&mut c) {
-                stack.push((k, cls_name.clone()));
+                stack.push(k);
             }
             continue;
         }
         let mut c = n.walk();
         for k in n.named_children(&mut c) {
-            stack.push((k, outer.clone()));
+            stack.push(k);
         }
     }
 }
@@ -4467,5 +4527,16 @@ mod tests {
             &FxHashMap::default(),
         );
         assert!(facts.defs.is_empty());
+    }
+
+    #[test]
+    fn cached_queries_reuse_same_allocation() {
+        let a = compiled_lang(Lang::Rust).unwrap();
+        let b = compiled_lang(Lang::Rust).unwrap();
+        assert!(std::ptr::eq(a, b));
+        let ra = rust_fields_query().unwrap();
+        let rb = rust_fields_query().unwrap();
+        assert!(std::ptr::eq(ra, rb));
+        assert!(compiled_lang(Lang::Cobol).is_none());
     }
 }

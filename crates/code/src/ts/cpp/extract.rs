@@ -16,6 +16,7 @@ struct Ctx {
     ns: Vec<String>,
 }
 
+#[derive(Clone)]
 struct Func {
     owner: Option<String>,
     /// The method is `const`: `this` is a `const` object, and a bare call reaches the `const` overload.
@@ -632,12 +633,12 @@ fn locals(
         }
     };
     // The specs of `auto x = other.f()` read the locals declared before, so they are built as the walk goes.
-    let mut seen = Func {
+    let mut seen = Rc::new(Func {
         owner: owner.clone(),
         konst,
         locals: FxHashMap::default(),
         raw_locals: FxHashMap::default(),
-    };
+    });
     let mut stack = vec![func];
     while let Some(n) = stack.pop() {
         match n.kind() {
@@ -645,7 +646,9 @@ fn locals(
                 if let Some(name) = n.child_by_field_name("declarator").and_then(declared) {
                     let spec = qual_type(n, src).map(|t| (Base::Type(t), vec![]));
                     let raw_ty = Some(compact_param_type(n, src)).filter(|s| !s.is_empty());
-                    seen.locals.insert(text(name, src).into(), spec.clone());
+                    Rc::make_mut(&mut seen)
+                        .locals
+                        .insert(text(name, src).into(), spec.clone());
                     put(text(name, src), spec, raw_ty);
                 }
             }
@@ -666,12 +669,7 @@ fn locals(
                         None => {
                             let cx = Ctx {
                                 classes: Vec::new(),
-                                func: Some(Rc::new(Func {
-                                    owner: owner.clone(),
-                                    konst,
-                                    locals: seen.locals.clone(),
-                                    raw_locals: FxHashMap::default(),
-                                })),
+                                func: Some(Rc::clone(&seen)),
                                 anon: false,
                                 ns: Vec::new(),
                             };
@@ -679,7 +677,9 @@ fn locals(
                         }
                     };
                     let raw_ty = compact_decl_type(n, Some(d), src);
-                    seen.locals.insert(text(name, src).into(), spec.clone());
+                    Rc::make_mut(&mut seen)
+                        .locals
+                        .insert(text(name, src).into(), spec.clone());
                     put(text(name, src), spec, raw_ty);
                 }
             }
