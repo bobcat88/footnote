@@ -76,7 +76,8 @@ fn unquote(s: &str) -> String {
 
 /// A file name for a skill name (plugin names carry ':').
 pub(crate) fn file_stem(name: &str) -> String {
-    name.chars()
+    let clean: String = name
+        .chars()
         .map(|c| {
             if c.is_ascii_alphanumeric() || c == '-' || c == '_' {
                 c
@@ -84,7 +85,13 @@ pub(crate) fn file_stem(name: &str) -> String {
                 '-'
             }
         })
-        .collect()
+        .collect();
+    if clean == name {
+        clean
+    } else {
+        let digest = footnote_core::hash(name.as_bytes());
+        format!("{clean}-{}", &digest[..8])
+    }
 }
 
 fn collect_skill_entries(folders: &[PathBuf]) -> Result<(Map<String, Value>, usize)> {

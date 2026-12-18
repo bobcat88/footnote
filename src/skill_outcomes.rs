@@ -125,9 +125,21 @@ fn reads_skill(path: &str, k: &Key) -> bool {
 /// The script a (normalized) command runs from the skill, as the path after `scripts/`, in the command's own case when
 /// lowering kept the byte offsets (`slashed` is the command with `/` separators only).
 fn runs_script(cmd: &str, slashed: &str, k: &Key) -> Option<String> {
-    let start = [&k.scripts, &k.folder_scripts]
-        .iter()
-        .find_map(|k| cmd.find(k.as_str()).map(|i| i + k.len()))?;
+    let is_delim = |b: u8| {
+        matches!(
+            b,
+            b'/' | b'\\' | b' ' | b'\t' | b'"' | b'\'' | b'`' | b'=' | b';' | b'|' | b'&' | b'('
+        )
+    };
+    let start = cmd
+        .match_indices(k.scripts.as_str())
+        .map(|(i, _)| i + k.scripts.len())
+        .next()
+        .or_else(|| {
+            cmd.match_indices(k.folder_scripts.as_str())
+                .find(|&(i, _)| i == 0 || is_delim(cmd.as_bytes()[i - 1]))
+                .map(|(i, _)| i + k.folder_scripts.len())
+        })?;
     let source = if slashed
         .get(..start)
         .is_some_and(|prefix| prefix.to_lowercase() == cmd[..start])
@@ -171,7 +183,7 @@ fn touches(raw: &str, keys: &[Key]) -> Vec<Touch> {
 /// never reached an exit code, such as a declined command). Codex writes one `item_completed` event per command, holding
 /// the argv and the exit code together, so no call has to be paired with its result.
 fn codex_command(line: &[u8]) -> Option<(String, Option<bool>)> {
-    if !has(line, CODEX_COMMAND) {
+    if !has(line, b"\"CommandExecution\"") {
         return None;
     }
     let v: Value = serde_json::from_slice(line).ok()?;
@@ -198,20 +210,24 @@ fn codex_command(line: &[u8]) -> Option<(String, Option<bool>)> {
     Some((cmd, ok))
 }
 
+fn is_nonzero_exit(text: &str) -> bool {
+    let t = text.trim_start();
+    t.starts_with("Exit code ") && !t.starts_with("Exit code 0")
+}
+
 /// A tool result that failed: flagged as an error, or a shell result that starts with a non-zero exit code.
 fn failed(result: &Value) -> bool {
     if result["is_error"].as_bool() == Some(true) {
         return true;
     }
-    let text = match &result["content"] {
-        Value::String(s) => s.as_str(),
+    match &result["content"] {
+        Value::String(s) => is_nonzero_exit(s),
         Value::Array(parts) => parts
             .iter()
-            .find_map(|p| p["text"].as_str())
-            .unwrap_or_default(),
-        _ => "",
-    };
-    text.trim_start().starts_with("Exit code ") && !text.trim_start().starts_with("Exit code 0")
+            .filter_map(|p| p["text"].as_str())
+            .any(is_nonzero_exit),
+        _ => false,
+    }
 }
 
 /// Unwrap Antigravity's JSON-encoded string arg values (e.g. `"\"C:\\\\foo\\\\SKILL.md\""` -> `"C:\\foo\\SKILL.md"`).
@@ -408,8 +424,8 @@ fn agy_tool_call(
 /// An Antigravity transcript row: a `PLANNER_RESPONSE` queues one slot per tool call, and a `GENERIC` row is the
 /// result of the oldest queued call. Returns whether the line was one of the two.
 fn scan_agy_line(line: &[u8], watches: &[Watch], keys: &[Key], st: &mut ScanState) -> bool {
-    let planner = has(line, b"\"type\":\"PLANNER_RESPONSE\"");
-    let generic = has(line, b"\"type\":\"GENERIC\"");
+    let planner = has(line, b"\"PLANNER_RESPONSE\"");
+    let generic = has(line, b"\"GENERIC\"");
     if !planner && !generic {
         return false;
     }
@@ -425,10 +441,18 @@ fn scan_agy_line(line: &[u8], watches: &[Watch], keys: &[Key], st: &mut ScanStat
         }
         true
     } else if generic && v["type"] == "GENERIC" {
-        if let Some(Some((i, script))) = st.agy_pending.pop_front()
-            && let Some(ok) = v["content"].as_str().and_then(agy_run_status)
-        {
-            st.out.push((i, Seen::Run { ok, script }));
+        if let Some(Some((i, script))) = st.agy_pending.pop_front() {
+            let ok = match &v["content"] {
+                Value::String(s) => agy_run_status(s),
+                Value::Array(parts) => parts
+                    .iter()
+                    .filter_map(|p| p["text"].as_str().and_then(agy_run_status))
+                    .next(),
+                _ => None,
+            };
+            if let Some(ok) = ok {
+                st.out.push((i, Seen::Run { ok, script }));
+            }
         }
         true
     } else {
@@ -454,7 +478,10 @@ fn scan_claude_line(line: &[u8], watches: &[Watch], keys: &[Key], st: &mut ScanS
                 let input = &p["input"];
                 if p["name"] == "Read" {
                     st.read_path(input["file_path"].as_str().unwrap_or_default(), keys);
-                } else if let Some(cmd) = input["command"].as_str() {
+                } else if let Some(cmd) = input["command"]
+                    .as_str()
+                    .or_else(|| input["CommandLine"].as_str())
+                {
                     // Classified even without an id: a shell read needs none.
                     let run = st.command(cmd, watches, keys);
                     if let (Some(run), Some(id)) = (run, p["id"].as_str()) {
@@ -975,5 +1002,72 @@ mod tests {
         let filler_left = rows.iter().filter(|r| r["skill"] == "filler").count();
         assert_eq!(appended, WRITERS * PER_WRITER, "an appended row was lost");
         assert_eq!(filler_left, FILLER / 2, "log trimmed more than once");
+    }
+
+    #[test]
+    fn w4b_skill_outcomes_whitespace_command_line_blocks_array_and_delimited_folder() {
+        let t = tempfile::tempdir().unwrap();
+        let skill_dir = t.path().join("my-skill");
+        fs::create_dir_all(skill_dir.join("scripts")).unwrap();
+        let skill_dir_str = skill_dir.to_string_lossy().replace('\\', "/");
+        let w = watch(&skill_dir_str);
+        let watches = [w.clone()];
+        let keys_arr = [keys(&w)];
+        let mut st = ScanState::new(&watches);
+
+        // 1. Spaced JSON in Antigravity PLANNER_RESPONSE + array GENERIC content
+        let planner = json!({
+            "type": "PLANNER_RESPONSE",
+            "tool_calls": [{
+                "name": "run_command",
+                "args": {"CommandLine": format!("\"bash {skill_dir_str}/scripts/run.sh\"")}
+            }]
+        })
+        .to_string();
+        let planner_spaced = planner.replacen(":", ": ", 3);
+        assert!(scan_agy_line(
+            planner_spaced.as_bytes(),
+            &watches,
+            &keys_arr,
+            &mut st
+        ));
+        let generic = br#"{"type": "GENERIC", "content": [{"type": "text", "text": "Command exited with code 1"}]}"#;
+        assert!(scan_agy_line(generic, &watches, &keys_arr, &mut st));
+        assert!(
+            matches!(st.out.last(), Some((_, Seen::Run { ok: false, .. }))),
+            "array GENERIC content and spaced PLANNER_RESPONSE must be parsed"
+        );
+
+        // 2. Claude CommandLine + multi-block failed()
+        let call = json!({
+            "type": "assistant",
+            "message": {
+                "content": [{
+                    "type": "tool_use",
+                    "id": "c1",
+                    "name": "Bash",
+                    "input": {"CommandLine": format!("bash {skill_dir_str}/scripts/check.sh")}
+                }]
+            }
+        })
+        .to_string();
+        scan_claude_line(call.as_bytes(), &watches, &keys_arr, &mut st);
+        let res = br#"{"type":"user","message":{"content":[{"type":"tool_result","tool_use_id":"c1","content":[{"type":"text","text":"running..."},{"type":"text","text":"Exit code 1\nboom"}]}]}}"#;
+        scan_claude_line(res, &watches, &keys_arr, &mut st);
+        assert!(
+            matches!(st.out.last(), Some((_, Seen::Run { ok: false, .. }))),
+            "CommandLine and non-zero exit in block 1 must be detected"
+        );
+
+        // 3. folder_scripts must not match `other-my-skill/scripts/run.sh`
+        assert!(
+            runs_script(
+                "bash other-my-skill/scripts/run.sh",
+                "bash other-my-skill/scripts/run.sh",
+                &keys_arr[0]
+            )
+            .is_none(),
+            "folder_scripts must require a leading path/token delimiter"
+        );
     }
 }

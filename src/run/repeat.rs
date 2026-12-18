@@ -83,16 +83,23 @@ pub(super) fn save_repeat_state(path: &Path, mut map: BTreeMap<String, RepeatEnt
             map.remove(&old_k);
         }
     }
-    let tmp = path.with_extension("json.tmp");
-    if let Ok(bytes) = serde_json::to_vec(&map)
-        && fs::write(&tmp, bytes).is_ok()
-    {
-        let _ = fs::rename(&tmp, path);
+    if let Ok(bytes) = serde_json::to_vec(&map) {
+        let _ = crate::atomic::write_bytes_atomic(path, &bytes);
     }
+}
+
+fn lock_repeat_state(path: &Path) -> Option<super::hook::RunFileLock> {
+    if let Some(parent) = path.parent() {
+        crate::state::ensure_private_dir(parent).ok()?;
+    }
+    super::hook::lock_run_file_exclusive(&path.with_extension("lock"))
 }
 
 pub(super) fn clear_repeat_entry(cwd: &Path, cmd: &[String]) {
     let Ok(path) = repeat_state_path() else {
+        return;
+    };
+    let Some(_lock) = lock_repeat_state(&path) else {
         return;
     };
     if !path.is_file() {
@@ -111,6 +118,7 @@ pub(super) fn check_and_bump_repeat(
     exit_code: i32,
 ) -> Option<(String, u32)> {
     let path = repeat_state_path().ok()?;
+    let _lock = lock_repeat_state(&path)?;
     let mut map = load_repeat_state(&path);
     let key = repeat_key(cwd, cmd);
     let now = footnote_core::now_secs();
@@ -142,6 +150,9 @@ pub(super) fn record_repeat_entry(
     failed_tests: Vec<String>,
 ) {
     let Ok(path) = repeat_state_path() else {
+        return;
+    };
+    let Some(_lock) = lock_repeat_state(&path) else {
         return;
     };
     let mut map = load_repeat_state(&path);
@@ -349,4 +360,39 @@ pub(super) fn format_repeat_delta(
         prior_handle
     );
     Some(format!("{line1}\n{line2}\n{line3}\n"))
+}
+
+#[cfg(test)]
+mod w4a_repeat_tests {
+    use super::*;
+
+    #[test]
+    fn save_repeat_state_uses_unique_atomic_temp_under_lock() {
+        let t = tempfile::tempdir().unwrap();
+        let path = t.path().join("repeat.json");
+        std::thread::scope(|s| {
+            for idx in 0..8 {
+                let path = &path;
+                s.spawn(move || {
+                    let _lock = lock_repeat_state(path).unwrap();
+                    let mut map = load_repeat_state(path);
+                    map.insert(
+                        format!("k-{idx}"),
+                        RepeatEntry {
+                            sig: "sig".to_string(),
+                            handle: format!("h-{idx}"),
+                            exit_code: 1,
+                            raw_bytes: 100,
+                            count: 1,
+                            updated_at_secs: footnote_core::now_secs(),
+                            failed_tests: Vec::new(),
+                        },
+                    );
+                    save_repeat_state(path, map);
+                });
+            }
+        });
+        let final_map = load_repeat_state(&path);
+        assert_eq!(final_map.len(), 8);
+    }
 }

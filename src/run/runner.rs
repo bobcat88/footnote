@@ -664,9 +664,17 @@ pub(super) fn load_wac_blocks(path: &Path) -> BTreeMap<String, WacBlock> {
     blocks
 }
 
+fn lock_wac_blocks(path: &Path) -> Option<super::hook::RunFileLock> {
+    if let Some(parent) = path.parent() {
+        crate::state::ensure_private_dir(parent).ok()?;
+    }
+    super::hook::lock_run_file_exclusive(&path.with_extension("lock"))
+}
+
 /// The cargo command blocked in `cwd` within the last `WAC_CIRCUIT_SECS` seconds, if any.
 pub(super) fn wac_blocked_recently(cwd: &Path) -> Option<String> {
     let path = wac_blocks_path().ok()?;
+    let _lock = lock_wac_blocks(&path)?;
     load_wac_blocks(&path)
         .remove(&wac_key(cwd))
         .map(|b| b.command)
@@ -674,6 +682,9 @@ pub(super) fn wac_blocked_recently(cwd: &Path) -> Option<String> {
 
 pub(super) fn record_wac_block(cwd: &Path, cmd: &[String]) {
     let Ok(path) = wac_blocks_path() else {
+        return;
+    };
+    let Some(_lock) = lock_wac_blocks(&path) else {
         return;
     };
     let mut blocks = load_wac_blocks(&path);
@@ -684,11 +695,8 @@ pub(super) fn record_wac_block(cwd: &Path, cmd: &[String]) {
             at: footnote_core::now_secs(),
         },
     );
-    let tmp = path.with_extension("json.tmp");
-    if let Ok(bytes) = serde_json::to_vec(&blocks)
-        && fs::write(&tmp, bytes).is_ok()
-    {
-        let _ = fs::rename(&tmp, &path);
+    if let Ok(bytes) = serde_json::to_vec(&blocks) {
+        let _ = crate::atomic::write_bytes_atomic(&path, &bytes);
     }
 }
 

@@ -954,7 +954,7 @@ fn handle_event_with_env(
         "Stop" => handle_stop(cx)?,
         _ => None,
     };
-    let out = deliver_queued_request(state, e, &project, st.skill_edit_asked, out);
+    let out = deliver_queued_request(state, e, &project, st.skill_edit_asked, st.subagent, out);
     if !session_saved {
         if let Some(sync) = sync {
             sync.commit_and_save(&dir, &path, &mut st, &db)?;
@@ -983,8 +983,12 @@ fn deliver_queued_request(
     e: &Event,
     project: &str,
     skill_edit_asked: bool,
+    subagent: bool,
     mut out: Option<Value>,
 ) -> Option<Value> {
+    if subagent {
+        return out;
+    }
     let ends_turn = e.name == "Stop";
     let starts_turn = matches!(
         e.name.as_str(),
@@ -2279,4 +2283,74 @@ fn log_line(e: &anyhow::Error) -> String {
         "{} hook failed: {e}",
         time::OffsetDateTime::now_utc().unix_timestamp()
     )
+}
+
+#[cfg(test)]
+mod w4a_bug01_tests {
+    use super::*;
+    use std::process::Command;
+
+    #[test]
+    fn subagent_session_does_not_overwrite_last_session_or_steal_queued_ask() {
+        let t = tempfile::tempdir().unwrap();
+        let state = t.path().join("state");
+        let proj = t.path().join("proj-w4a1");
+        fs::create_dir_all(&state).unwrap();
+        fs::create_dir_all(&proj).unwrap();
+
+        let git_ok = |args: &[&str]| {
+            let out = Command::new("git")
+                .args(args)
+                .current_dir(&proj)
+                .output()
+                .unwrap();
+            assert!(out.status.success(), "git {args:?} failed: {out:?}");
+        };
+        git_ok(&["init"]);
+        git_ok(&["config", "user.email", "t@example.com"]);
+        git_ok(&["config", "user.name", "T"]);
+        fs::write(proj.join("a.txt"), "init\n").unwrap();
+        git_ok(&["add", "a.txt"]);
+        git_ok(&["commit", "-m", "init"]);
+        fs::write(proj.join("a.txt"), "dirty\n").unwrap();
+
+        let proj_str = proj.to_string_lossy().to_string();
+        let project = super::git::project_of(&proj_str);
+        assert_eq!(project, "proj-w4a1");
+
+        crate::projects::turn_with_model(&state, &project, "parent-sess", "claude", None).unwrap();
+        fs::create_dir_all(state.join("projects")).unwrap();
+        fs::write(
+            state.join("projects").join(format!("{project}.json")),
+            json!({"name": project, "path": proj_str}).to_string(),
+        )
+        .unwrap();
+        let queued = crate::projects::ask(&state, &project, false).unwrap();
+        assert_eq!(queued["queued"], true);
+        let ask_file = state.join("agent-asks").join(format!("{project}.json"));
+        assert!(ask_file.exists());
+
+        for event_name in ["SessionStart", "UserPromptSubmit", "Stop"] {
+            let ev = json!({
+                "hook_event_name": event_name,
+                "session_id": "subagent-sess",
+                "cwd": proj_str,
+                "subagent": true,
+            });
+            let out = run_event_input(&state, &ev.to_string()).unwrap();
+            assert!(
+                out.as_deref().is_none_or(|s| !s.contains("commit")),
+                "{event_name} subagent stole queued ask: {out:?}"
+            );
+            let last = crate::projects::last_session(&state, &project).unwrap();
+            assert_eq!(
+                last["session"], "parent-sess",
+                "{event_name} subagent overwrote last_session"
+            );
+            assert!(
+                ask_file.exists(),
+                "{event_name} subagent consumed queued ask file"
+            );
+        }
+    }
 }

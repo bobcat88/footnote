@@ -42,6 +42,7 @@ struct DiagnoseAgg {
 #[derive(Default)]
 struct SessionTracker {
     turns: u64,
+    started_before_window: bool,
     consecutive_cold_writes: u64,
     prev_cache_read: u64,
     prev_model: Option<String>,
@@ -104,7 +105,7 @@ pub(crate) fn diagnose_with_paths(
 
     let ledger = lean_ledger(state, &first);
     let saved_tokens = ledger["total_saved_tokens_estimate"].as_u64().unwrap_or(0);
-    let handle_misses = ledger["footnote"]["misses"].as_u64().unwrap_or(0);
+    let handle_misses = ledger["shell"]["handles_retrieved"].as_u64().unwrap_or(0);
 
     let prompt_total = agg.total_input + agg.total_cache_read + agg.total_cache_write;
     let cache_hit_ratio = if prompt_total > 0 {
@@ -238,9 +239,11 @@ fn analyze_session_reader(
         let parsed = parse(trimmed, &mut st);
         if let Some((ref date, _, _)) = parsed {
             if !date.is_empty() && date.as_str() < first {
+                tracker.started_before_window = true;
                 continue;
             }
         } else if line_date_before(trimmed, first) {
+            tracker.started_before_window = true;
             continue;
         }
 
@@ -264,7 +267,7 @@ fn analyze_session_reader(
         agg.total_cache_read += tokens.cache_read;
         agg.total_cache_write += cache_write;
 
-        if tracker.turns == 1 {
+        if tracker.turns == 1 && !tracker.started_before_window {
             let prefix_est = tokens.cache_read + cache_write + tokens.input;
             if prefix_est > 0 {
                 agg.session_prefix_samples.push(prefix_est);
@@ -360,14 +363,82 @@ fn read_capped_line(
 }
 
 fn line_date_before(line: &[u8], first: &str) -> bool {
-    const NEEDLE: &[u8] = b"\"timestamp\":\"";
-    let Some(pos) = line.windows(NEEDLE.len()).position(|w| w == NEEDLE) else {
-        return false;
-    };
-    let rest = &line[pos + NEEDLE.len()..];
-    rest.get(..10)
-        .and_then(|d| std::str::from_utf8(d).ok())
-        .is_some_and(|d| d.len() == 10 && d.as_bytes()[4] == b'-' && d < first)
+    for needle in [b"\"timestamp\"".as_slice(), b"\"created_at\"".as_slice()] {
+        if let Some(pos) = line.windows(needle.len()).position(|w| w == needle) {
+            let mut rest = &line[pos + needle.len()..];
+            while let Some((&b, r)) = rest.split_first() {
+                if matches!(b, b' ' | b'\t') {
+                    rest = r;
+                } else {
+                    break;
+                }
+            }
+            if let Some(after_colon) = rest.strip_prefix(b":") {
+                let mut r = after_colon;
+                while let Some((&b, next)) = r.split_first() {
+                    if matches!(b, b' ' | b'\t') {
+                        r = next;
+                    } else {
+                        break;
+                    }
+                }
+                if let Some(quoted) = r.strip_prefix(b"\"")
+                    && let Some(end) = quoted.iter().position(|&b| b == b'"')
+                    && let Ok(ts) = std::str::from_utf8(&quoted[..end])
+                {
+                    let date = time::OffsetDateTime::parse(
+                        ts,
+                        &time::format_description::well_known::Rfc3339,
+                    )
+                    .ok()
+                    .map(|dt| dt.to_offset(time::UtcOffset::UTC).date().to_string())
+                    .or_else(|| {
+                        ts.get(..10)
+                            .filter(|d| {
+                                d.len() == 10 && d.as_bytes()[4] == b'-' && d.as_bytes()[7] == b'-'
+                            })
+                            .map(str::to_string)
+                    });
+                    if let Some(date) = date {
+                        return date.as_str() < first;
+                    }
+                }
+            }
+        }
+    }
+    const TIME_NEEDLE: &[u8] = b"\"time\"";
+    if let Some(pos) = line
+        .windows(TIME_NEEDLE.len())
+        .position(|w| w == TIME_NEEDLE)
+    {
+        let mut rest = &line[pos + TIME_NEEDLE.len()..];
+        while let Some((&b, r)) = rest.split_first() {
+            if matches!(b, b' ' | b'\t') {
+                rest = r;
+            } else {
+                break;
+            }
+        }
+        if let Some(after_colon) = rest.strip_prefix(b":") {
+            let mut r = after_colon;
+            while let Some((&b, next)) = r.split_first() {
+                if matches!(b, b' ' | b'\t') {
+                    r = next;
+                } else {
+                    break;
+                }
+            }
+            let digits_end = r.iter().take_while(|b| b.is_ascii_digit()).count();
+            if digits_end > 0
+                && let Ok(ms_str) = std::str::from_utf8(&r[..digits_end])
+                && let Ok(ms) = ms_str.parse::<i64>()
+                && let Ok(dt) = time::OffsetDateTime::from_unix_timestamp(ms / 1000)
+            {
+                return dt.date().to_string().as_str() < first;
+            }
+        }
+    }
+    false
 }
 
 fn trim_line_end(bytes: &[u8]) -> &[u8] {
@@ -812,5 +883,74 @@ mod tests {
         assert!(read_capped_line(&mut reader, &mut buf, 16).unwrap());
         assert_eq!(buf, b"last");
         assert!(!read_capped_line(&mut reader, &mut buf, 16).unwrap());
+    }
+
+    #[test]
+    fn diagnose_reads_shell_handles_retrieved_and_handles_multiday_and_spaced_dates() {
+        let t = tempfile::tempdir().unwrap();
+        let state = t.path().join("state");
+        let home = t.path().join("home");
+        let root = t.path().join("repo");
+        fs::create_dir_all(state.join("usage")).unwrap();
+        fs::create_dir_all(&root).unwrap();
+        let claude_proj = home.join(".claude/projects/p");
+        fs::create_dir_all(&claude_proj).unwrap();
+
+        let today = time::OffsetDateTime::now_utc().date().to_string();
+        let old = (time::OffsetDateTime::now_utc().date() - time::Duration::days(30)).to_string();
+        // Seed lean.jsonl with a handle retrieval (`tool: "output"`).
+        let lean_row = json!({
+            "t": footnote_core::now_ms(),
+            "tool": "output",
+            "handle": "h-1234",
+            "miss": true,
+            "before": 0,
+            "after": 200
+        });
+        fs::write(state.join("usage/lean.jsonl"), format!("{lean_row}\n")).unwrap();
+
+        // Multi-day session: turn 1 was 30 days ago (outside 7d window), turn 2 is today with 99_999 cached tokens.
+        let lines = [
+            json!({
+                "type": "assistant",
+                "timestamp": format!("{old}T12:00:00Z"),
+                "message": {
+                    "id": "m1",
+                    "model": "claude-sonnet-4-5",
+                    "usage": {"input_tokens": 100, "cache_creation_input_tokens": 1000, "cache_read_input_tokens": 0}
+                }
+            }),
+            json!({
+                "type": "assistant",
+                "timestamp": format!("{today}T12:00:00Z"),
+                "message": {
+                    "id": "m2",
+                    "model": "claude-sonnet-4-5",
+                    "usage": {"input_tokens": 10, "cache_creation_input_tokens": 0, "cache_read_input_tokens": 99_999}
+                }
+            }),
+        ];
+        let body: String = lines.into_iter().map(|l| format!("{l}\n")).collect();
+        fs::write(claude_proj.join("session.jsonl"), body).unwrap();
+
+        let source_list = vec![(
+            "claude-code",
+            home.join(".claude/projects"),
+            crate::usage::claude_line as Parse,
+        )];
+        let out = diagnose_with_paths(&state, &source_list, &root, Some(&home), 7).unwrap();
+        assert_eq!(out["lean_telemetry"]["handle_misses"], 1);
+        assert_ne!(
+            out["compaction_rebuild"]["estimated_per_compaction_tokens"], 100_009,
+            "mid-session turn after pre-window turn must not be treated as Turn-1 prefix"
+        );
+        assert!(line_date_before(
+            format!(r#"{{"timestamp": "{old}T12:00:00Z"}}"#).as_bytes(),
+            &today
+        ));
+        assert!(line_date_before(
+            format!(r#"{{"created_at": "{old}T12:00:00Z"}}"#).as_bytes(),
+            &today
+        ));
     }
 }
