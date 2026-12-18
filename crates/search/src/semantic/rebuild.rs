@@ -664,12 +664,11 @@ pub(super) fn rebuild_batches(
 
 pub(super) type EncodeFn<'a> = &'a mut dyn FnMut(&Path, &[String], &str) -> Result<Encoded>;
 
-/// The shortlist vector lookup for `n` ids: parameters are `model`, `kind`, then the `n` ids.
-pub(super) fn prepare_shortlist(c: &Connection, n: usize) -> Result<rusqlite::CachedStatement<'_>> {
-    Ok(c.prepare_cached(&format!(
-        "SELECT id,signature,vector FROM embeddings WHERE model=?1 AND kind=?2 AND id IN ({})",
-        in_placeholders(n)
-    ))?)
+/// The shortlist vector lookup: parameters are `model`, `kind`, and a JSON array of ids.
+pub(super) fn prepare_shortlist(c: &Connection) -> Result<rusqlite::CachedStatement<'_>> {
+    Ok(c.prepare_cached(
+        "SELECT id,signature,vector FROM embeddings WHERE model=?1 AND kind=?2 AND id IN (SELECT value FROM json_each(?3))",
+    )?)
 }
 
 pub(super) fn fetch_chunk_vectors_by_ids(
@@ -2674,6 +2673,18 @@ mod tests {
         assert_eq!(
             m2_count, 2,
             "second model must see the chunk added concurrently during model 1"
+        );
+    }
+
+    #[test]
+    fn prepare_shortlist_uses_json_each_plan() {
+        let c = Connection::open_in_memory().unwrap();
+        c.execute_batch(crate::semantic::MIGRATION).unwrap();
+        let stmt = prepare_shortlist(&c).unwrap();
+        let sql = stmt.expanded_sql().unwrap_or_default();
+        assert!(
+            sql.contains("json_each"),
+            "prepare_shortlist must use json_each to avoid statement cache churn: {sql}"
         );
     }
 }

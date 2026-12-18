@@ -138,35 +138,44 @@ impl RabitqCode {
     pub(crate) fn from_rotated(o: &[f64]) -> Self {
         let words_len = o.len().div_ceil(64);
         let mut words = vec![0u64; words_len];
-        let o_bar_dot_o = encode_rotated_into(o, &mut words);
+        let (o_bar_dot_o, _) = encode_rotated_into(o, &mut words);
         Self { words, o_bar_dot_o }
     }
 }
 
-/// Encode a rotated vector `o` into `words_out` (zero-initialized by caller or overwritten) and return `<o_bar, o>`.
-fn encode_rotated_into(o: &[f64], words_out: &mut [u64]) -> f32 {
+/// Encode a rotated vector `o` into `words_out` (zero-initialized by caller or overwritten)
+/// and return `(<o_bar, o>, (2 * o_ones - padded_dim) / <o_bar, o>)`.
+fn encode_rotated_into(o: &[f64], words_out: &mut [u64]) -> (f32, f32) {
     words_out.fill(0);
     let norm_sq: f64 = o.iter().map(|&x| x * x).sum();
     if norm_sq <= 0.0 {
-        return 0.0;
+        return (0.0, 0.0);
     }
     let inv_norm = 1.0 / norm_sq.sqrt();
     let mut abs_sum = 0.0f64;
-    for (wi, (word, chunk)) in words_out.iter_mut().zip(o.chunks(64)).enumerate() {
-        let _ = wi;
+    let mut o_ones = 0i64;
+    for (word, chunk) in words_out.iter_mut().zip(o.chunks(64)) {
         let mut w = 0u64;
         for (bit, &val) in chunk.iter().enumerate() {
             let u = val * inv_norm;
             if u >= 0.0 {
                 w |= 1u64 << bit;
                 abs_sum += u;
+                o_ones += 1;
             } else {
                 abs_sum -= u;
             }
         }
         *word = w;
     }
-    (abs_sum / (o.len() as f64).sqrt()) as f32
+    let factor = (abs_sum / (o.len() as f64).sqrt()) as f32;
+    let base_over_factor = if factor > 0.0 {
+        let base_sum = 2 * o_ones - (o.len() as i64);
+        ((base_sum as f64) / (factor as f64)) as f32
+    } else {
+        0.0
+    };
+    (factor, base_over_factor)
 }
 
 /// Exact Cauchy-Schwarz lower and upper bounds on `<o, q'>` for a unit vector `o`
@@ -184,7 +193,6 @@ pub(crate) fn cauchy_schwarz_bounds(o_bar_dot_o: f32, o_bar_dot_q: f32, q_norm: 
 
 /// Pre-quantized query bit-planes for fast `u64::count_ones()` (POPCNT) scoring.
 struct QuantizedQuery {
-    padded_dim: usize,
     words_per_row: usize,
     inv_sqrt_n: f64,
     q_min: f64,
@@ -237,7 +245,6 @@ impl QuantizedQuery {
         }
 
         Some(Self {
-            padded_dim,
             words_per_row,
             inv_sqrt_n,
             q_min,
@@ -247,17 +254,13 @@ impl QuantizedQuery {
         })
     }
 
-    /// Estimate `<o, q'>` using the unbiased RaBitQ inner-product estimator `<o_bar, q'> / <o_bar, o>`.
+    /// Estimate `<o, q'>` using the unbiased RaBitQ inner-product estimator `<o_bar, q'> / <o_bar, o>`,
+    /// with `(2 * o_ones - padded_dim) / <o_bar, o>` precomputed at index build time.
     #[inline]
-    fn estimate_ip(&self, o_words: &[u64], o_bar_dot_o: f32) -> f32 {
+    fn estimate_ip(&self, o_words: &[u64], o_bar_dot_o: f32, base_over_o_bar_dot_o: f32) -> f32 {
         if o_bar_dot_o <= 0.0 {
             return f32::NEG_INFINITY;
         }
-        let mut o_ones = 0i64;
-        for &w in o_words {
-            o_ones += w.count_ones() as i64;
-        }
-        let base_sum = 2 * o_ones - (self.padded_dim as i64);
 
         let mut weighted_sum = 0i64;
         for (b, (&q_pop, q_plane)) in self
@@ -274,9 +277,9 @@ impl QuantizedQuery {
             weighted_sum += signed_sum << b;
         }
 
-        let o_bar_dot_q =
-            (self.q_min * (base_sum as f64) + self.delta * (weighted_sum as f64)) * self.inv_sqrt_n;
-        (o_bar_dot_q / (o_bar_dot_o as f64)) as f32
+        let base_term = self.q_min * (base_over_o_bar_dot_o as f64);
+        let weighted_term = (self.delta * (weighted_sum as f64)) / (o_bar_dot_o as f64);
+        ((base_term + weighted_term) * self.inv_sqrt_n) as f32
     }
 }
 
@@ -287,6 +290,7 @@ pub(crate) struct RabitqIndex {
     keys: Vec<(u8, i64)>,
     words: Vec<u64>,
     o_bar_dot_o: Vec<f32>,
+    base_over_o_bar_dot_o: Vec<f32>,
     rotator: RabitqRotator,
 }
 
@@ -302,6 +306,7 @@ impl RabitqIndex {
         let mut keys = Vec::with_capacity(rows.len());
         let mut words = vec![0u64; rows.len() * words_per_row];
         let mut o_bar_dot_o = Vec::with_capacity(rows.len());
+        let mut base_over_o_bar_dot_o = Vec::with_capacity(rows.len());
         let mut rot_buf = vec![0.0; rotator.padded_dim()];
 
         for (i, (key, vec)) in rows.iter().enumerate() {
@@ -313,9 +318,11 @@ impl RabitqIndex {
             }
             rotator.rotate_into(vec, &mut rot_buf);
             let start = i * words_per_row;
-            let factor = encode_rotated_into(&rot_buf, &mut words[start..start + words_per_row]);
+            let (factor, base_over_factor) =
+                encode_rotated_into(&rot_buf, &mut words[start..start + words_per_row]);
             keys.push(*key);
             o_bar_dot_o.push(factor);
+            base_over_o_bar_dot_o.push(base_over_factor);
         }
 
         Ok(Self {
@@ -324,6 +331,7 @@ impl RabitqIndex {
             keys,
             words,
             o_bar_dot_o,
+            base_over_o_bar_dot_o,
             rotator,
         })
     }
@@ -331,6 +339,20 @@ impl RabitqIndex {
     /// Stream stored int8 vectors for `identity` from SQLite directly into a compact `RabitqIndex`
     /// without allocating a full int8 `Matrix`.
     pub(crate) fn from_db(c: &Connection, identity: &str) -> Result<Self> {
+        Self::from_db_with_options(
+            c,
+            identity,
+            super::PARALLEL_SCAN_THRESHOLD,
+            super::PARALLEL_SCAN_MAX_THREADS,
+        )
+    }
+
+    fn from_db_with_options(
+        c: &Connection,
+        identity: &str,
+        parallel_threshold: usize,
+        max_threads: usize,
+    ) -> Result<Self> {
         let has_corpus_tables: bool = c
             .prepare_cached(
                 "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='chunks') AND EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='sources') AND EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='records')",
@@ -346,40 +368,141 @@ impl RabitqIndex {
         let mut keys = Vec::new();
         let mut words = Vec::new();
         let mut o_bar_dot_o = Vec::new();
+        let mut base_over_o_bar_dot_o = Vec::new();
         let mut rotator: Option<RabitqRotator> = None;
-        let mut f64_buf = Vec::new();
-        let mut rot_buf = Vec::new();
+        let mut raw_batch: Vec<(u8, i64, Vec<u8>)> = Vec::new();
 
+        let encode_batch = |batch: &[(u8, i64, Vec<u8>)],
+                            rot: &RabitqRotator,
+                            keys: &mut Vec<(u8, i64)>,
+                            words: &mut Vec<u64>,
+                            o_bar_dot_o: &mut Vec<f32>,
+                            base_over_o_bar_dot_o: &mut Vec<f32>|
+         -> Result<()> {
+            if batch.is_empty() {
+                return Ok(());
+            }
+            let wpr = rot.words_per_row();
+            let base_row = keys.len();
+            keys.reserve(batch.len());
+            for (kind, id, _) in batch {
+                keys.push((*kind, *id));
+            }
+            let words_start = words.len();
+            words.resize(words_start + batch.len() * wpr, 0);
+            o_bar_dot_o.resize(base_row + batch.len(), 0.0);
+            base_over_o_bar_dot_o.resize(base_row + batch.len(), 0.0);
+
+            let words_slice = &mut words[words_start..];
+            let factors_slice = &mut o_bar_dot_o[base_row..];
+            let bases_slice = &mut base_over_o_bar_dot_o[base_row..];
+
+            let threads = if batch.len() >= parallel_threshold && max_threads > 1 {
+                std::thread::available_parallelism()
+                    .map_or(1, |p| p.get())
+                    .min(max_threads)
+                    .min(batch.len())
+            } else {
+                1
+            };
+
+            let encode_slice = |b_slice: &[(u8, i64, Vec<u8>)],
+                                w_slice: &mut [u64],
+                                f_slice: &mut [f32],
+                                bof_slice: &mut [f32]|
+             -> Result<()> {
+                let mut f64_buf = vec![0.0; rot.dim()];
+                let mut rot_buf = vec![0.0; rot.padded_dim()];
+                for (i, (_, _, blob)) in b_slice.iter().enumerate() {
+                    let scale = check_blob(blob)? as f64;
+                    let raw = blob_i8(blob);
+                    if raw.len() != rot.dim() {
+                        bail!("corrupt derived vector; rebuild embeddings");
+                    }
+                    for (dst, &src) in f64_buf.iter_mut().zip(raw.iter()) {
+                        *dst = (src as f64) * scale;
+                    }
+                    rot.rotate_into(&f64_buf, &mut rot_buf);
+                    let (factor, base_over_factor) =
+                        encode_rotated_into(&rot_buf, &mut w_slice[i * wpr..(i + 1) * wpr]);
+                    f_slice[i] = factor;
+                    bof_slice[i] = base_over_factor;
+                }
+                Ok(())
+            };
+
+            if threads > 1 {
+                let chunk_size = batch.len().div_ceil(threads);
+                std::thread::scope(|s| -> Result<()> {
+                    let mut handles = Vec::with_capacity(threads);
+                    let mut b_rest = batch;
+                    let mut w_rest = words_slice;
+                    let mut f_rest = factors_slice;
+                    let mut bof_rest = bases_slice;
+                    while !b_rest.is_empty() {
+                        let take = chunk_size.min(b_rest.len());
+                        let (bc, br) = b_rest.split_at(take);
+                        let (wc, wr) = w_rest.split_at_mut(take * wpr);
+                        let (fc, fr) = f_rest.split_at_mut(take);
+                        let (bofc, bofr) = bof_rest.split_at_mut(take);
+                        b_rest = br;
+                        w_rest = wr;
+                        f_rest = fr;
+                        bof_rest = bofr;
+                        if b_rest.is_empty() {
+                            encode_slice(bc, wc, fc, bofc)?;
+                        } else {
+                            handles.push(s.spawn(move || encode_slice(bc, wc, fc, bofc)));
+                        }
+                    }
+                    for h in handles {
+                        h.join()
+                            .map_err(|_| anyhow::anyhow!("rabitq build worker panicked"))??;
+                    }
+                    Ok(())
+                })?;
+            } else {
+                encode_slice(batch, words_slice, factors_slice, bases_slice)?;
+            }
+            Ok(())
+        };
+
+        let flush_size = parallel_threshold.max(1);
         while let Some(r) = rows.next()? {
             let kind = r.get_ref(0)?.as_str()?;
             let id: i64 = r.get(1)?;
             let blob = r.get_ref(2)?.as_blob()?;
-            let scale = check_blob(blob)? as f64;
-            let raw = blob_i8(blob);
-            let rot = match rotator.as_ref() {
-                Some(existing) => {
-                    if raw.len() != existing.dim() {
-                        bail!("corrupt derived vector; rebuild embeddings");
-                    }
-                    existing
-                }
-                None => {
-                    let created = RabitqRotator::new(raw.len());
-                    f64_buf.resize(raw.len(), 0.0);
-                    rot_buf.resize(created.padded_dim(), 0.0);
-                    rotator.insert(created)
-                }
-            };
-            for (dst, &src) in f64_buf.iter_mut().zip(raw.iter()) {
-                *dst = (src as f64) * scale;
+            if rotator.is_none() {
+                let _ = check_blob(blob)?;
+                let raw = blob_i8(blob);
+                rotator = Some(RabitqRotator::new(raw.len()));
             }
-            rot.rotate_into(&f64_buf, &mut rot_buf);
-            let start = words.len();
-            words.resize(start + rot.words_per_row(), 0);
-            let factor =
-                encode_rotated_into(&rot_buf, &mut words[start..start + rot.words_per_row()]);
-            keys.push((u8::from(kind == "record"), id));
-            o_bar_dot_o.push(factor);
+            raw_batch.push((u8::from(kind == "record"), id, blob.to_vec()));
+            if raw_batch.len() >= flush_size {
+                if let Some(rot) = rotator.as_ref() {
+                    encode_batch(
+                        &raw_batch,
+                        rot,
+                        &mut keys,
+                        &mut words,
+                        &mut o_bar_dot_o,
+                        &mut base_over_o_bar_dot_o,
+                    )?;
+                }
+                raw_batch.clear();
+            }
+        }
+        if !raw_batch.is_empty()
+            && let Some(rot) = rotator.as_ref()
+        {
+            encode_batch(
+                &raw_batch,
+                rot,
+                &mut keys,
+                &mut words,
+                &mut o_bar_dot_o,
+                &mut base_over_o_bar_dot_o,
+            )?;
         }
 
         let rot = rotator.unwrap_or_else(|| RabitqRotator::new(1));
@@ -389,6 +512,7 @@ impl RabitqIndex {
             keys,
             words,
             o_bar_dot_o,
+            base_over_o_bar_dot_o,
             rotator: rot,
         })
     }
@@ -408,6 +532,7 @@ impl RabitqIndex {
     pub(crate) fn code_bytes(&self) -> usize {
         self.words.len() * std::mem::size_of::<u64>()
             + self.o_bar_dot_o.len() * std::mem::size_of::<f32>()
+            + self.base_over_o_bar_dot_o.len() * std::mem::size_of::<f32>()
     }
 
     /// Score all rows against `query` using POPCNT and return the top `m` `(u8, i64)` keys
@@ -417,6 +542,23 @@ impl RabitqIndex {
         query: &[f64],
         m: usize,
         keep: &impl Fn(&str, i64) -> bool,
+    ) -> Result<Vec<(u8, i64)>> {
+        self.top_m_with_options(
+            query,
+            m,
+            keep,
+            super::PARALLEL_SCAN_THRESHOLD,
+            super::PARALLEL_SCAN_MAX_THREADS,
+        )
+    }
+
+    fn top_m_with_options(
+        &self,
+        query: &[f64],
+        m: usize,
+        keep: &impl Fn(&str, i64) -> bool,
+        parallel_threshold: usize,
+        max_threads: usize,
     ) -> Result<Vec<(u8, i64)>> {
         if self.keys.is_empty() || m == 0 {
             return Ok(Vec::new());
@@ -459,27 +601,126 @@ impl RabitqIndex {
             }
         }
 
-        let mut heap = std::collections::BinaryHeap::with_capacity(m.min(self.keys.len()));
-        for (&(kind, id), (&factor, o_words)) in self.keys.iter().zip(
-            self.o_bar_dot_o
+        let threads = if self.keys.len() >= parallel_threshold && max_threads > 1 {
+            std::thread::available_parallelism()
+                .map_or(1, |p| p.get())
+                .min(max_threads)
+                .min(self.keys.len())
+        } else {
+            1
+        };
+
+        let heap = if threads > 1 {
+            let keep_mask: Vec<bool> = self
+                .keys
                 .iter()
-                .zip(self.words.chunks_exact(self.words_per_row)),
-        ) {
-            if !keep(if kind == 1 { "record" } else { "chunk" }, id) {
-                continue;
-            }
-            let entry = Entry {
-                key: (kind, id),
-                est: qq.estimate_ip(o_words, factor),
+                .map(|&(kind, id)| keep(if kind == 1 { "record" } else { "chunk" }, id))
+                .collect();
+            let score_masked = |keys: &[(u8, i64)],
+                                factors: &[f32],
+                                bases: &[f32],
+                                words: &[u64],
+                                mask: &[bool]|
+             -> std::collections::BinaryHeap<Entry> {
+                let mut heap = std::collections::BinaryHeap::with_capacity(m.min(keys.len()));
+                for (((&(kind, id), (&factor, &base_over_factor)), o_words), &ok) in keys
+                    .iter()
+                    .zip(factors.iter().zip(bases.iter()))
+                    .zip(words.chunks_exact(self.words_per_row))
+                    .zip(mask.iter())
+                {
+                    if !ok {
+                        continue;
+                    }
+                    let entry = Entry {
+                        key: (kind, id),
+                        est: qq.estimate_ip(o_words, factor, base_over_factor),
+                    };
+                    if heap.len() < m {
+                        heap.push(entry);
+                    } else if let Some(mut worst) = heap.peek_mut()
+                        && entry < *worst
+                    {
+                        *worst = entry;
+                    }
+                }
+                heap
             };
-            if heap.len() < m {
-                heap.push(entry);
-            } else if let Some(mut worst) = heap.peek_mut()
-                && entry < *worst
+            let chunk_size = self.keys.len().div_ceil(threads);
+            let wpr = self.words_per_row;
+            std::thread::scope(|s| -> Result<std::collections::BinaryHeap<Entry>> {
+                let mut handles = Vec::with_capacity(threads);
+                let mut k_rest = self.keys.as_slice();
+                let mut f_rest = self.o_bar_dot_o.as_slice();
+                let mut b_rest = self.base_over_o_bar_dot_o.as_slice();
+                let mut w_rest = self.words.as_slice();
+                let mut m_rest = keep_mask.as_slice();
+                let mut local_heap = None;
+                while !k_rest.is_empty() {
+                    let take = chunk_size.min(k_rest.len());
+                    let (kc, kr) = k_rest.split_at(take);
+                    let (fc, fr) = f_rest.split_at(take);
+                    let (bc, br) = b_rest.split_at(take);
+                    let (wc, wr) = w_rest.split_at(take * wpr);
+                    let (mc, mr) = m_rest.split_at(take);
+                    k_rest = kr;
+                    f_rest = fr;
+                    b_rest = br;
+                    w_rest = wr;
+                    m_rest = mr;
+                    if k_rest.is_empty() {
+                        local_heap = Some(score_masked(kc, fc, bc, wc, mc));
+                    } else {
+                        handles.push(s.spawn(move || score_masked(kc, fc, bc, wc, mc)));
+                    }
+                }
+                let mut merged =
+                    local_heap.unwrap_or_else(|| std::collections::BinaryHeap::with_capacity(m));
+                for h in handles {
+                    let part = h
+                        .join()
+                        .map_err(|_| anyhow::anyhow!("rabitq search worker panicked"))?;
+                    for entry in part {
+                        if merged.len() < m {
+                            merged.push(entry);
+                        } else if let Some(mut worst) = merged.peek_mut()
+                            && entry < *worst
+                        {
+                            *worst = entry;
+                        }
+                    }
+                }
+                Ok(merged)
+            })?
+        } else {
+            let mut heap = std::collections::BinaryHeap::with_capacity(m.min(self.keys.len()));
+            for ((&(kind, id), (&factor, &base_over_factor)), o_words) in self
+                .keys
+                .iter()
+                .zip(
+                    self.o_bar_dot_o
+                        .iter()
+                        .zip(self.base_over_o_bar_dot_o.iter()),
+                )
+                .zip(self.words.chunks_exact(self.words_per_row))
             {
-                *worst = entry;
+                if !keep(if kind == 1 { "record" } else { "chunk" }, id) {
+                    continue;
+                }
+                let entry = Entry {
+                    key: (kind, id),
+                    est: qq.estimate_ip(o_words, factor, base_over_factor),
+                };
+                if heap.len() < m {
+                    heap.push(entry);
+                } else if let Some(mut worst) = heap.peek_mut()
+                    && entry < *worst
+                {
+                    *worst = entry;
+                }
             }
-        }
+            heap
+        };
 
         Ok(heap.into_sorted_vec().into_iter().map(|e| e.key).collect())
     }
@@ -619,6 +860,7 @@ mod tests {
                 let est = qq.estimate_ip(
                     &idx.words[start..start + idx.words_per_row],
                     idx.o_bar_dot_o[i],
+                    idx.base_over_o_bar_dot_o[i],
                 ) as f64;
                 est_bias_sum += est - exact;
                 est_count += 1;
@@ -715,5 +957,83 @@ mod tests {
         // Pure-dense id 1 is NOT in lex and corpus is <= SCAN_LIMIT, so shortlist must not inject it.
         assert_eq!(short.top(5), vec![(0, 2)]);
         assert!(short.get(&(0, 1)).is_none());
+    }
+
+    #[test]
+    fn parallel_scan_threshold_not_above_scan_limit() {
+        const {
+            assert!(crate::semantic::PARALLEL_SCAN_THRESHOLD <= crate::semantic::SCAN_LIMIT);
+        }
+    }
+
+    #[test]
+    fn rabitq_precomputed_base_term_and_parallel_top_m_match_sequential() {
+        const D: usize = 384;
+        const N: usize = 256;
+        let rows: Vec<((u8, i64), Vec<f64>)> = (1..=N)
+            .map(|i| ((0u8, i as i64), unit_vec(i as u64, D)))
+            .collect();
+        let idx = RabitqIndex::build_from_vectors(D, &rows).unwrap();
+        let q = unit_vec(999, D);
+        let q_rot = idx.rotator.rotate(&q);
+        let qq = QuantizedQuery::from_rotated(&q_rot).unwrap();
+
+        for i in 0..N {
+            let o_words = &idx.words[i * idx.words_per_row..(i + 1) * idx.words_per_row];
+            let factor = idx.o_bar_dot_o[i];
+            let precomputed = qq.estimate_ip(o_words, factor, idx.base_over_o_bar_dot_o[i]);
+
+            let o_ones: i64 = o_words.iter().map(|w| w.count_ones() as i64).sum();
+            let base_sum = 2 * o_ones - (idx.rotator.padded_dim() as i64);
+            let mut weighted_sum = 0i64;
+            for (b, (&q_pop, q_plane)) in qq
+                .plane_popcnt
+                .iter()
+                .zip(qq.planes.chunks_exact(qq.words_per_row))
+                .enumerate()
+            {
+                let and_ones: i64 = o_words
+                    .iter()
+                    .zip(q_plane.iter())
+                    .map(|(&ow, &qw)| (ow & qw).count_ones() as i64)
+                    .sum();
+                weighted_sum += (2 * and_ones - q_pop) << b;
+            }
+            let direct = (((qq.q_min * (base_sum as f64) + qq.delta * (weighted_sum as f64))
+                * qq.inv_sqrt_n)
+                / (factor as f64)) as f32;
+            assert!(
+                (precomputed - direct).abs() < 1e-6,
+                "precomputed {precomputed} != direct {direct} at row {i}"
+            );
+        }
+
+        let seq = idx
+            .top_m_with_options(&q, 25, &|_, _| true, usize::MAX, 1)
+            .unwrap();
+        let par = idx.top_m_with_options(&q, 25, &|_, _| true, 16, 4).unwrap();
+        assert_eq!(seq, par);
+    }
+
+    #[test]
+    fn rabitq_from_db_parallel_matches_sequential() {
+        let c = Connection::open_in_memory().unwrap();
+        c.execute_batch(MIGRATION).unwrap();
+        c.execute("INSERT INTO embedding_models VALUES('m1','{}','h',384)", [])
+            .unwrap();
+        for id in 1..=100i64 {
+            let v = unit_vec(id as u64, 384);
+            c.execute(
+                "INSERT INTO embeddings VALUES('m1','chunk',?1,'sig',?2)",
+                params![id, quantize(&v)],
+            )
+            .unwrap();
+        }
+        let seq = RabitqIndex::from_db_with_options(&c, "m1", usize::MAX, 1).unwrap();
+        let par = RabitqIndex::from_db_with_options(&c, "m1", 16, 4).unwrap();
+        assert_eq!(seq.keys, par.keys);
+        assert_eq!(seq.words, par.words);
+        assert_eq!(seq.o_bar_dot_o, par.o_bar_dot_o);
+        assert_eq!(seq.base_over_o_bar_dot_o, par.base_over_o_bar_dot_o);
     }
 }

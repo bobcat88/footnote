@@ -153,6 +153,7 @@ pub struct Encoder {
     pub model_sha256: String,
     backend: Backend,
 }
+#[allow(clippy::large_enum_variant)]
 enum Backend {
     Onnx {
         tokenizer: Box<Tokenizer>,
@@ -326,11 +327,8 @@ impl LlamaSlots {
             self.cpu = Some(load_cpu(&self.file, m)?);
         }
         let g = self.cpu.as_mut().context("CPU model")?;
-        let mut encoded = Encoded::with_capacity(m.dimension, prefixed.len())?;
-        for t in prefixed.iter() {
-            let (v, cut) = g.embed(t)?;
-            encoded.push_row(&v, cut)?;
-        }
+        let rows = g.embed_many(&prefixed)?;
+        let encoded = Encoded::from_rows(m.dimension, prefixed.len(), &rows)?;
         if kind == "passage" {
             crate::device::record(format!("CPU ({})", self.why_cpu()));
         }
@@ -644,6 +642,28 @@ impl Encoder {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum OnnxSlotTarget {
+    Query,
+    Bulk,
+}
+
+fn select_onnx_slot(
+    kind: &str,
+    batch_len: usize,
+    has_query: bool,
+    has_bulk: bool,
+) -> OnnxSlotTarget {
+    let reuse_query_for_tiny_passage =
+        kind == "passage" && batch_len <= 2 && has_query && !has_bulk;
+    let reuse_bulk_for_query = kind != "passage" && !has_query && has_bulk;
+    if (kind == "passage" && !reuse_query_for_tiny_passage) || reuse_bulk_for_query {
+        OnnxSlotTarget::Bulk
+    } else {
+        OnnxSlotTarget::Query
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn encode_onnx(
     m: &ModelManifest,
@@ -656,9 +676,8 @@ fn encode_onnx(
     prefix: &str,
     kind: &str,
 ) -> Result<Encoded> {
-    let reuse_query_for_tiny_passage =
-        kind == "passage" && texts.len() <= 2 && query.is_some() && bulk.is_none();
-    let use_bulk = kind == "passage" && !reuse_query_for_tiny_passage;
+    let use_bulk = select_onnx_slot(kind, texts.len(), query.is_some(), bulk.is_some())
+        == OnnxSlotTarget::Bulk;
     let (slot, threads) = if use_bulk {
         (bulk, bulk_threads())
     } else {
@@ -1175,5 +1194,14 @@ mod tests {
             .unwrap_err()
             .to_string();
         assert!(post_load_err.contains("no ort"), "{post_load_err}");
+    }
+
+    #[test]
+    fn encode_onnx_reuses_loaded_bulk_session_for_query() {
+        assert_eq!(
+            select_onnx_slot("query", 1, false, true),
+            OnnxSlotTarget::Bulk,
+            "when bulk ONNX session is already loaded and query is None, queries must reuse bulk instead of allocating a duplicate session"
+        );
     }
 }

@@ -405,6 +405,9 @@ impl EmbedCache {
             })
     }
 
+    const TOUCH_LAST_USED_SQL: &str =
+        "UPDATE embed_cache SET last_used=?1 WHERE model_sha256=?2 AND content_key=?3";
+
     fn try_get_batch(
         &self,
         model_sha256: &str,
@@ -500,12 +503,11 @@ impl EmbedCache {
                     }
                 }
                 if !touched.is_empty() {
-                    let touched_json = serde_json::to_string(&touched)?;
-                    let mut touch = tx.prepare_cached(
-                        "UPDATE embed_cache SET last_used=?1+(SELECT j.key+1 FROM json_each(?3) AS j WHERE j.value=embed_cache.content_key) WHERE model_sha256=?2 AND content_key IN (SELECT value FROM json_each(?3))",
-                    )?;
-                    touch.execute(params![seq, model_sha256, touched_json])?;
-                    seq = seq.saturating_add(touched.len() as i64);
+                    let mut touch = tx.prepare_cached(Self::TOUCH_LAST_USED_SQL)?;
+                    for key in &touched {
+                        seq = seq.saturating_add(1);
+                        touch.execute(params![seq, model_sha256, key])?;
+                    }
                 }
                 write_meta(tx, seq, count, total_bytes)?;
                 Ok(())
@@ -1162,5 +1164,64 @@ mod tests {
             .pragma_query_value(None, "page_size", |r| r.get(0))
             .unwrap();
         assert_eq!(existing_page_size, 4096);
+    }
+
+    #[test]
+    fn try_get_batch_lru_update_uses_primary_key_lookup_and_preserves_order() {
+        let dir = tempfile::tempdir().unwrap();
+        let cache = EmbedCache::open(
+            &dir.path().join("lru_pk.db"),
+            CacheConfig {
+                max_entries: 5,
+                max_bytes: 1024 * 1024,
+            },
+        )
+        .unwrap();
+        let mut plan_stmt = cache
+            .conn
+            .prepare(&format!(
+                "EXPLAIN QUERY PLAN {}",
+                EmbedCache::TOUCH_LAST_USED_SQL
+            ))
+            .unwrap();
+        let plan: Vec<String> = plan_stmt
+            .query_map(params![1i64, "m", "k"], |r| r.get::<_, String>(3))
+            .unwrap()
+            .collect::<rusqlite::Result<_>>()
+            .unwrap();
+        assert!(
+            !plan
+                .iter()
+                .any(|s| s.contains("CORRELATED") || s.contains("json_each")),
+            "LRU touch SQL must use primary-key UPDATE loop without correlated json_each: {plan:?}"
+        );
+
+        let vec = unit_blob(12, 1);
+        let entries: Vec<(&str, &[u8])> = vec![
+            ("k1", &vec),
+            ("k2", &vec),
+            ("k3", &vec),
+            ("k4", &vec),
+            ("k5", &vec),
+        ];
+        cache.put_batch("m", "r", 12, &entries).unwrap();
+        assert!(cache.needs_recency_touch());
+
+        let hits = cache
+            .try_get_batch("m", "r", 12, &["k3", "k1", "k4"])
+            .unwrap();
+        assert_eq!(hits.hits.len(), 3);
+        let last_used = |k: &str| -> i64 {
+            cache
+                .conn
+                .query_row(
+                    "SELECT last_used FROM embed_cache WHERE model_sha256='m' AND content_key=?1",
+                    [k],
+                    |r| r.get(0),
+                )
+                .unwrap()
+        };
+        assert!(last_used("k3") < last_used("k1"));
+        assert!(last_used("k1") < last_used("k4"));
     }
 }
