@@ -581,6 +581,11 @@ pub fn policy_arc() -> Result<std::sync::Arc<Map<String, Value>>> {
     policy_at_arc(policy_path())
 }
 
+/// `policy_arc` against the policy file at `path`, for callers that carry their own policy file.
+pub fn policy_arc_at(path: Option<PathBuf>) -> Result<std::sync::Arc<Map<String, Value>>> {
+    policy_at_arc(path)
+}
+
 #[cfg(test)]
 fn policy_at(path: Option<PathBuf>) -> Result<Map<String, Value>> {
     policy_at_arc(path).map(|m| (*m).clone())

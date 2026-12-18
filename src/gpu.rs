@@ -70,7 +70,7 @@ fn ensure_ready(readiness: GpuReadiness) -> Result<()> {
 }
 
 /// Discrete GPU and Vulkan driver, as detected on this machine.
-fn detect_readiness() -> GpuReadiness {
+pub(crate) fn detect_readiness() -> GpuReadiness {
     let hw = crate::hardware::detect();
     GpuReadiness {
         discrete_gpu: hw["discrete_gpu"].is_string(),
@@ -121,7 +121,7 @@ pub fn enable_with(
     )
 }
 
-fn enable_with_ctx(
+pub(crate) fn enable_with_ctx(
     state: &Path,
     release_api_url: &str,
     version: &str,
@@ -155,16 +155,20 @@ fn enable_with_keys(
 }
 
 /// Enable GPU bulk embedding from a downloaded `ggml-vulkan.dll` on an offline machine: its signature (`sig`, or the `.sig`
-/// beside it) must verify; no network request is made.
-pub fn enable_from_file(state: &Path, from: &Path, sig: Option<&Path>) -> Result<Value> {
+/// beside it) must verify; no network request is made. `ctx` carries the caller's policy file and trusted keys.
+pub(crate) fn enable_from_file_ctx(
+    state: &Path,
+    from: &Path,
+    sig: Option<&Path>,
+    ctx: &crate::plugins::Ctx,
+) -> Result<Value> {
     check_policy()?;
-    let ctx = crate::plugins::Ctx::runtime();
     check_enable_plugin_policy(ctx.policy_file.clone())?;
     let readiness = detect_readiness();
     ensure_ready(readiness)?;
     let version = env!("CARGO_PKG_VERSION");
     let spec = crate::plugins::gpu_spec(version);
-    let done = crate::plugins::install_file(state, &spec, from, sig, &ctx)?;
+    let done = crate::plugins::install_file(state, &spec, from, sig, ctx)?;
     turn_on(state, &done, version)
 }
 
