@@ -248,8 +248,8 @@ pub fn remove_orphan(part_db: &Path) -> Result<bool> {
         fs::remove_dir_all(&dir)
             .with_context(|| format!("remove the orphan lexical index {}", dir.display()))?;
     }
-    drop(lock);
     let _ = fs::remove_file(&lock_path);
+    drop(lock);
     Ok(true)
 }
 
@@ -300,8 +300,8 @@ fn swap_in_with(
     } else if src.is_dir() {
         let _ = remove(&src);
     }
-    drop(src_lock);
     let _ = fs::remove_file(lock_path_of(&src));
+    drop(src_lock);
     Ok(())
 }
 
@@ -600,25 +600,17 @@ fn invalidate_with(db_path: &Path, remove: impl Fn(&Path) -> std::io::Result<()>
     if fs::symlink_metadata(&dir).is_err() {
         return Ok(());
     }
-    let lock = acquire_dir_lock(&dir, i64::MAX, None)?;
+    let _lock = acquire_dir_lock(&dir, i64::MAX, None)?;
     evict_all_cached(&dir);
     filesystem::mark_stale(&dir)?;
     match remove(&dir) {
-        Ok(()) => {
-            drop(lock);
-            let _ = fs::remove_file(&lock_path);
-            Ok(())
-        }
+        Ok(()) => Ok(()),
         Err(e)
             if matches!(
                 e.kind(),
                 std::io::ErrorKind::NotFound | std::io::ErrorKind::PermissionDenied
             ) || (cfg!(windows) && matches!(e.raw_os_error(), Some(32 | 33))) =>
         {
-            drop(lock);
-            if e.kind() == std::io::ErrorKind::NotFound {
-                let _ = fs::remove_file(&lock_path);
-            }
             Ok(())
         }
         Err(e) => Err(e).with_context(|| format!("remove lexical index {}", dir.display())),
@@ -691,6 +683,7 @@ fn build_fresh_in_staging(
     Ok(())
 }
 
+#[cfg(test)]
 /// Open the derived index, creating it or appending the chunks it has not seen yet.
 /// Caller holds `DirLock` when `cipher_salt.is_none()`.
 fn open_locked(c: &Connection, dir: PathBuf, cipher_salt: Option<String>) -> Result<Option<Open>> {
@@ -864,6 +857,17 @@ fn open_with_state(
             .try_into()?,
     };
     let meta_stamp = read_meta_stamp(&dir);
+    if !locked {
+        let still_ready = meta_stamp.is_some()
+            && matches!(
+                read_built_with(&dir, leaf_no_link, db_id),
+                Ok(MetaState::Ready(built)) if built >= seq
+            )
+            && read_meta_stamp(&dir) == meta_stamp;
+        if !still_ready {
+            anyhow::bail!("lexical metadata changed during unlocked open");
+        }
+    }
     Ok(Some(Open {
         dir,
         built_seq: seq.max(built_seq),
@@ -949,21 +953,58 @@ pub fn index_state(c: &Connection) -> Result<Option<IndexState>> {
 /// Build or extend the derived index now, so the first query does not pay for it (at one million chunks that is about 35 s).
 /// `Ok(None)`: this database has no derived index (in-memory).
 pub fn sync(c: &Connection) -> Result<Option<i64>> {
+    #[cfg(test)]
+    let _shared = shared_cache();
     let Some(dir) = dir_of(c) else {
         return Ok(None);
     };
     let cipher_salt = cipher_salt(c)?;
+    let cell = OPEN.get_or_init(|| Mutex::new(Vec::new()));
     if cipher_salt.is_some() {
-        return Ok(open_locked(c, dir, cipher_salt)?.map(|o| o.built_seq));
+        let _lock = lock::acquire_in_proc_lock(&dir)?;
+        let seq = sequence(c)?;
+        if let Some(cached) = take_current_cached(cell, &dir, &cipher_salt, seq, None)? {
+            return Ok(Some(cached.built_seq));
+        }
+        let Some(o) = open_with_state(c, dir, cipher_salt, seq, OpenMode::Locked)? else {
+            return Ok(None);
+        };
+        let built_seq = o.built_seq;
+        insert_cached(cell, std::sync::Arc::new(o))?;
+        return Ok(Some(built_seq));
     }
     footnote_core::no_links(&dir)?;
     let seq = sequence(c)?;
-    let _lock = acquire_dir_lock(&dir, seq, db_identity(c)?)?;
-    Ok(open_locked(c, dir, cipher_salt)?.map(|o| o.built_seq))
+    let db_id = db_identity(c)?;
+    let _lock = acquire_dir_lock(&dir, seq, db_id)?;
+    let seq = sequence(c)?;
+    Ok(open_with_state(c, dir, cipher_salt, seq, OpenMode::Locked)?.map(|o| o.built_seq))
 }
 /// Chunk ids and BM25 scores matching any of the query's words, best first. `Ok(None)`: no derived index here, use FTS5.
 pub fn top_hits(c: &Connection, query: &str, n: usize) -> Result<Option<Vec<(i64, f32)>>> {
     filtered_hits(c, query, n, None, None)
+}
+
+fn insert_cached(cell: &Mutex<Vec<std::sync::Arc<Open>>>, o: std::sync::Arc<Open>) -> Result<()> {
+    let evicted = {
+        let mut cache = cell
+            .lock()
+            .map_err(|_| anyhow::anyhow!("lexical cache poisoned"))?;
+        if let Some(i) = cache
+            .iter()
+            .position(|existing| existing.dir == o.dir && existing.cipher_salt == o.cipher_salt)
+        {
+            cache.remove(i);
+        }
+        cache.push(o);
+        if cache.len() > MAX_OPEN {
+            Some(cache.remove(0))
+        } else {
+            None
+        }
+    };
+    drop(evicted);
+    Ok(())
 }
 
 fn take_current_cached(
@@ -987,23 +1028,30 @@ fn take_current_cached(
     };
     // Validate on-disk identity and metadata without holding OPEN: searches for other corpora
     // must not wait on filesystem reads. The caller checked the index directory and its ancestors.
-    let current = cached.built_seq == seq
-        && (cached.cipher_salt.is_some()
-            || (cached.meta_stamp.is_some() && read_meta_stamp(dir) == cached.meta_stamp)
-            || matches!(
-                read_built_with(dir, leaf_no_link, db_id),
-                Ok(MetaState::Ready(built)) if built >= seq
-            ));
-    let mut cache = cell
-        .lock()
-        .map_err(|_| anyhow::anyhow!("lexical cache poisoned"))?;
-    if let Some(i) = cache
-        .iter()
-        .position(|o| std::sync::Arc::ptr_eq(o, &cached))
-    {
-        cache.remove(i);
-        if current {
-            cache.push(cached.clone());
+    let meta_current = if cached.cipher_salt.is_some() {
+        true
+    } else if let Some(stamp) = cached.meta_stamp {
+        read_meta_stamp(dir) == Some(stamp)
+    } else {
+        matches!(
+            read_built_with(dir, leaf_no_link, db_id),
+            Ok(MetaState::Ready(built)) if built >= seq
+        )
+    };
+    let current = cached.built_seq == seq && meta_current;
+    let keep_lagging = seq > cached.built_seq && meta_current;
+    if !keep_lagging {
+        let mut cache = cell
+            .lock()
+            .map_err(|_| anyhow::anyhow!("lexical cache poisoned"))?;
+        if let Some(i) = cache
+            .iter()
+            .position(|o| std::sync::Arc::ptr_eq(o, &cached))
+        {
+            cache.remove(i);
+            if current {
+                cache.push(cached.clone());
+            }
         }
     }
     Ok(current.then_some(cached))
@@ -1034,6 +1082,10 @@ pub(crate) fn filtered_hits(
     let o = match take_current_cached(cell, &dir, &cipher_salt, seq, db_id)? {
         Some(o) => o,
         None => {
+            enum ActiveLock {
+                Dir(#[allow(dead_code)] lock::DirLock),
+                InProc(#[allow(dead_code)] lock::InProcDirLock),
+            }
             let (_lock, seq, mode) = if is_ready_only() {
                 // Never build, extend or wait (#421): only an index that is current and free is opened.
                 if cipher_salt.is_some() {
@@ -1048,7 +1100,7 @@ pub(crate) fn filtered_hits(
                     return Ok(None);
                 }
                 (
-                    Some(lock),
+                    Some(ActiveLock::Dir(lock)),
                     sequence(c)?,
                     OpenMode::LockedWithState { db_id, state },
                 )
@@ -1058,10 +1110,15 @@ pub(crate) fn filtered_hits(
                     (None, seq, OpenMode::Unlocked { db_id, state })
                 } else {
                     let lock = acquire_dir_lock(&dir, seq, db_id)?;
-                    (Some(lock), sequence(c)?, OpenMode::Locked)
+                    (Some(ActiveLock::Dir(lock)), sequence(c)?, OpenMode::Locked)
                 }
             } else {
-                (None, seq, OpenMode::Locked)
+                let lock = lock::acquire_in_proc_lock(&dir)?;
+                (
+                    Some(ActiveLock::InProc(lock)),
+                    sequence(c)?,
+                    OpenMode::Locked,
+                )
             };
             match take_current_cached(cell, &dir, &cipher_salt, seq, db_id)? {
                 Some(o) => o,
@@ -1098,23 +1155,7 @@ pub(crate) fn filtered_hits(
                     if from_cache {
                         o
                     } else {
-                        let evicted = {
-                            let mut cache = cell
-                                .lock()
-                                .map_err(|_| anyhow::anyhow!("lexical cache poisoned"))?;
-                            if let Some(i) = cache.iter().position(|existing| {
-                                existing.dir == dir && existing.cipher_salt == cipher_salt
-                            }) {
-                                cache.remove(i);
-                            }
-                            cache.push(o.clone());
-                            if cache.len() > MAX_OPEN {
-                                Some(cache.remove(0))
-                            } else {
-                                None
-                            }
-                        };
-                        drop(evicted);
+                        insert_cached(cell, o.clone())?;
                         o
                     }
                 }
@@ -1422,11 +1463,13 @@ mod tests {
         release.0.send(()).unwrap();
         holder.join().unwrap();
         assert!(remove_orphan(&part).unwrap());
-        assert!(!dir.exists() && !lock.exists(), "index and lock file gone");
-        // A lock file left alone is cleared too.
+        assert!(!dir.exists(), "index gone");
+        assert!(!lock.exists(), "orphan lock gone");
+
+        // A standalone orphan lock file without an index folder is also cleaned.
         fs::write(&lock, b"").unwrap();
         assert!(remove_orphan(&part).unwrap());
-        assert!(!lock.exists());
+        assert!(!lock.exists(), "standalone orphan lock gone");
     }
     /// #422: a corpus built as `<db>.part` keeps its index after the rename, and an earlier version's index goes.
     #[test]
@@ -1446,7 +1489,10 @@ mod tests {
         swap_in(&part, &db_path).unwrap();
         assert!(!part.exists() && db_path.is_file());
         assert!(!t.path().join("k.db.part.tantivy").exists());
-        assert!(!t.path().join("k.db.part.tantivy.lock").exists());
+        assert!(
+            !lock_path_of(&t.path().join("k.db.part.tantivy")).exists(),
+            "staging .part lock must be removed by swap_in"
+        );
         assert!(!old.join("stale").exists(), "the earlier index is gone");
         let c = Connection::open(&db_path).unwrap();
         assert_eq!(
@@ -2498,6 +2544,10 @@ mod tests {
         })
         .unwrap();
         assert!(dir.is_dir(), "simulated open handle kept directory");
+        assert!(
+            lock_path_of(&dir).exists(),
+            "live DB lock must stay intact on invalidate"
+        );
         assert_eq!(index_state(&c).unwrap(), Some(IndexState::Stale));
         assert!(
             ready_only(|| top_ids(&c, "alpha-project", 5))
@@ -2512,5 +2562,138 @@ mod tests {
         assert!(top_ids(&c, "alpha-project", 5).unwrap().unwrap().is_empty());
         assert_eq!(top_ids(&c, "beta-repo", 5).unwrap().unwrap().len(), 1);
         assert_eq!(index_state(&c).unwrap(), Some(IndexState::Built));
+    }
+
+    #[cfg(feature = "encryption")]
+    #[test]
+    fn encrypted_lexical_sync_and_search_incrementally_without_duplication() {
+        let _g = crate::CACHES.lock().unwrap_or_else(|e| e.into_inner());
+        let t = tempfile::tempdir().unwrap();
+        let db_path = t.path().join("enc_lex.db");
+        let dir = PathBuf::from(format!("{}.tantivy", db_path.display()));
+        let key = [0x22u8; 32];
+        let c = crate::store::open_encrypted(&db_path, true, &key).unwrap();
+        c.execute(
+            "INSERT INTO sources(id,root,path,sha256,revision,status,extractor) VALUES(1,'r','a.md','h1',1,'indexed','md')",
+            [],
+        )
+        .unwrap();
+        crate::store::add_chunk(&c, 1, "H1", None, 1, "alpha encrypted chunk", "").unwrap();
+
+        let opened_before = OPENED.with(|n| n.get());
+        assert_eq!(top_ids(&c, "alpha", 5).unwrap(), Some(vec![1]));
+        assert_eq!(OPENED.with(|n| n.get()) - opened_before, 1);
+
+        // Add chunk 2, sync, add chunk 3, sync, then search.
+        crate::store::add_chunk(&c, 1, "H2", None, 2, "beta encrypted chunk", "").unwrap();
+        let s2 = sync(&c).unwrap();
+        assert_eq!(s2, Some(2));
+        crate::store::add_chunk(&c, 1, "H3", None, 3, "gamma encrypted chunk", "").unwrap();
+        let s3 = sync(&c).unwrap();
+        assert_eq!(s3, Some(3));
+
+        let salt = cipher_salt(&c).unwrap();
+        let cached = find_cached(&dir, &salt, None).expect("cached encrypted Open");
+        assert_eq!(cached.built_seq, 3, "sync must advance OPEN built_seq");
+        assert_eq!(
+            cached.reader.searcher().num_docs(),
+            3,
+            "incremental sync must not duplicate earlier chunks"
+        );
+        assert_eq!(top_ids(&c, "alpha", 5).unwrap(), Some(vec![1]));
+        assert_eq!(top_ids(&c, "gamma", 5).unwrap(), Some(vec![3]));
+    }
+
+    #[test]
+    fn unencrypted_search_reloads_cached_reader_on_growth() {
+        let _g = crate::CACHES.lock().unwrap_or_else(|e| e.into_inner());
+        let t = tempfile::tempdir().unwrap();
+        let c = db(t.path());
+        let dir = t.path().join("k.db.tantivy");
+        c.execute("INSERT INTO chunks(heading,text) VALUES('a','alpha')", [])
+            .unwrap();
+        assert_eq!(top_ids(&c, "alpha", 5).unwrap(), Some(vec![1]));
+        let db_id = db_identity(&c).unwrap();
+        let first_reader = find_cached(&dir, &None, db_id).unwrap().reader.clone();
+
+        c.execute("INSERT INTO chunks(heading,text) VALUES('b','beta')", [])
+            .unwrap();
+        assert_eq!(top_ids(&c, "beta", 5).unwrap(), Some(vec![2]));
+        let second_reader = find_cached(&dir, &None, db_id).unwrap().reader.clone();
+        assert_eq!(
+            first_reader.searcher().num_docs(),
+            2,
+            "existing cached IndexReader must be reloaded instead of evicted before open_with_state"
+        );
+        assert_eq!(second_reader.searcher().num_docs(), 2);
+    }
+
+    #[test]
+    fn take_current_cached_evicts_when_meta_stamp_changes() {
+        let _g = crate::CACHES.lock().unwrap_or_else(|e| e.into_inner());
+        let t = tempfile::tempdir().unwrap();
+        let db_path = t.path().join("k.db");
+        let dir = PathBuf::from(format!("{}.tantivy", db_path.display()));
+        let c = db(t.path());
+        c.execute("INSERT INTO chunks(heading,text) VALUES('a','alpha')", [])
+            .unwrap();
+        assert_eq!(top_ids(&c, "alpha", 5).unwrap(), Some(vec![1]));
+        let db_id = db_identity(&c).unwrap();
+        let cell = OPEN.get_or_init(|| Mutex::new(Vec::new()));
+        assert!(
+            take_current_cached(cell, &dir, &None, 1, db_id)
+                .unwrap()
+                .is_some()
+        );
+
+        // Simulate metadata rewrite at the same built_seq (e.g. rescope/rebuild) with a distinct mtime/size.
+        std::thread::sleep(std::time::Duration::from_millis(25));
+        let payload = serde_json::json!({
+            "built_seq": 1,
+            "db_id": db_id,
+            "analyzer": ANALYZER,
+            "schema": SCHEMA_VERSION,
+            "tantivy": "0.27",
+            "rescope": "changed"
+        })
+        .to_string();
+        fs::write(dir.join(META), &payload).unwrap();
+        assert!(
+            take_current_cached(cell, &dir, &None, 1, db_id)
+                .unwrap()
+                .is_none(),
+            "take_current_cached must evict when meta_stamp changed even if built_seq >= seq"
+        );
+    }
+
+    #[test]
+    fn unlocked_open_does_not_capture_stale_meta_stamp() {
+        let _g = crate::CACHES.lock().unwrap_or_else(|e| e.into_inner());
+        let t = tempfile::tempdir().unwrap();
+        let dir = t.path().join("k.db.tantivy");
+        let c = db(t.path());
+        c.execute("INSERT INTO chunks(heading,text) VALUES('a','alpha')", [])
+            .unwrap();
+        sync(&c).unwrap();
+        let db_id = db_identity(&c).unwrap();
+        let stale_state = read_built_with(&dir, leaf_no_link, db_id).unwrap();
+        assert!(matches!(stale_state, MetaState::Ready(1)));
+
+        // Simulate concurrent mark_stale before Unlocked open_with_state finishes.
+        filesystem::mark_stale(&dir).unwrap();
+        let res = open_with_state(
+            &c,
+            dir.clone(),
+            None,
+            1,
+            OpenMode::Unlocked {
+                db_id,
+                state: stale_state,
+            },
+        );
+        assert!(
+            !matches!(res, Ok(Some(_))),
+            "Unlocked open_with_state must not return Ok(Some) with stale meta_stamp"
+        );
     }
 }

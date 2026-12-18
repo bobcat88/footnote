@@ -60,6 +60,25 @@ pub(super) fn acquire_in_proc_lock(dir: &Path) -> Result<InProcDirLock> {
     Ok(InProcDirLock { gate })
 }
 
+fn lock_matches_path(file: &fs::File, lock_path: &Path) -> bool {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        let Ok(fd_meta) = file.metadata() else {
+            return false;
+        };
+        let Ok(path_meta) = fs::symlink_metadata(lock_path) else {
+            return false;
+        };
+        fd_meta.dev() == path_meta.dev() && fd_meta.ino() == path_meta.ino()
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = (file, lock_path);
+        true
+    }
+}
+
 /// `acquire_dir_lock` without waiting: `None` while another thread or process holds the directory (a build or extension).
 pub(super) fn try_acquire_dir_lock(dir: &Path) -> Result<Option<DirLock>> {
     let gate = gate_for(dir)?;
@@ -72,73 +91,99 @@ pub(super) fn try_acquire_dir_lock(dir: &Path) -> Result<Option<DirLock>> {
     }
     let in_proc = InProcDirLock { gate };
     let lock_path = lock_path_of(dir);
-    footnote_core::no_links(&lock_path)?;
-    let file = match fs::OpenOptions::new()
-        .read(true)
-        .write(true)
-        .create(true)
-        .truncate(false)
-        .open(&lock_path)
-    {
-        Ok(f) => f,
-        // A read-only state folder: nobody can be building here either.
-        Err(e)
-            if matches!(
-                e.kind(),
-                std::io::ErrorKind::PermissionDenied | std::io::ErrorKind::ReadOnlyFilesystem
-            ) =>
+    for _ in 0..8 {
+        footnote_core::no_links(&lock_path)?;
+        let file = match fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(&lock_path)
         {
-            return Ok(Some(DirLock {
-                _in_proc: in_proc,
-                _file: None,
-            }));
-        }
-        Err(e) => return Err(e).with_context(|| format!("open lock {}", lock_path.display())),
-    };
-    match file.try_lock() {
-        Ok(()) => Ok(Some(DirLock {
-            _in_proc: in_proc,
-            _file: Some(file),
-        })),
-        Err(fs::TryLockError::WouldBlock) => Ok(None),
-        Err(fs::TryLockError::Error(e)) => {
-            Err(e).with_context(|| format!("lock {}", lock_path.display()))
+            Ok(f) => f,
+            // A genuinely read-only filesystem: nobody can be building here either.
+            Err(e) if e.kind() == std::io::ErrorKind::ReadOnlyFilesystem => {
+                return Ok(Some(DirLock {
+                    _in_proc: in_proc,
+                    _file: None,
+                }));
+            }
+            // Windows STATUS_DELETE_PENDING or ACL denial must not be mistaken for lockless-ready.
+            Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied => {
+                return Ok(None);
+            }
+            Err(e) => return Err(e).with_context(|| format!("open lock {}", lock_path.display())),
+        };
+        match file.try_lock() {
+            Ok(()) => {
+                if lock_matches_path(&file, &lock_path) {
+                    return Ok(Some(DirLock {
+                        _in_proc: in_proc,
+                        _file: Some(file),
+                    }));
+                }
+            }
+            Err(fs::TryLockError::WouldBlock) => return Ok(None),
+            Err(fs::TryLockError::Error(e)) => {
+                return Err(e).with_context(|| format!("lock {}", lock_path.display()));
+            }
         }
     }
+    Ok(None)
 }
 
 pub(super) fn acquire_dir_lock(dir: &Path, seq: i64, id: Option<i64>) -> Result<DirLock> {
     let in_proc = acquire_in_proc_lock(dir)?;
     let lock_path = lock_path_of(dir);
-    super::leaf_no_link(&lock_path)?;
-    let file = match fs::OpenOptions::new()
-        .read(true)
-        .write(true)
-        .create(true)
-        .truncate(false)
-        .open(&lock_path)
-    {
-        Ok(f) => {
-            f.lock()
-                .with_context(|| format!("lock {}", lock_path.display()))?;
-            Some(f)
-        }
-        Err(e)
-            if matches!(
-                e.kind(),
-                std::io::ErrorKind::PermissionDenied | std::io::ErrorKind::ReadOnlyFilesystem
-            ) && matches!(super::read_built(dir, id), Ok(super::MetaState::Ready(b)) if seq <= b) =>
+    let mut delete_pending_retries: u8 = 0;
+    loop {
+        super::leaf_no_link(&lock_path)?;
+        match fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(&lock_path)
         {
-            None
+            Ok(f) => {
+                f.lock()
+                    .with_context(|| format!("lock {}", lock_path.display()))?;
+                if lock_matches_path(&f, &lock_path) {
+                    return Ok(DirLock {
+                        _in_proc: in_proc,
+                        _file: Some(f),
+                    });
+                }
+            }
+            Err(e) => {
+                if cfg!(windows)
+                    && e.kind() == std::io::ErrorKind::PermissionDenied
+                    && delete_pending_retries < 20
+                {
+                    let is_readonly_or_missing = match fs::symlink_metadata(&lock_path) {
+                        Ok(m) => m.permissions().readonly(),
+                        Err(me) => me.kind() == std::io::ErrorKind::NotFound,
+                    };
+                    if !is_readonly_or_missing {
+                        delete_pending_retries += 1;
+                        std::thread::sleep(std::time::Duration::from_millis(5));
+                        continue;
+                    }
+                }
+                if matches!(
+                    e.kind(),
+                    std::io::ErrorKind::PermissionDenied | std::io::ErrorKind::ReadOnlyFilesystem
+                ) && matches!(super::read_built(dir, id), Ok(super::MetaState::Ready(b)) if seq <= b)
+                {
+                    return Ok(DirLock {
+                        _in_proc: in_proc,
+                        _file: None,
+                    });
+                }
+                return Err(e).with_context(|| format!("open lock {}", lock_path.display()));
+            }
         }
-        Err(e) => {
-            return Err(e).with_context(|| format!("open lock {}", lock_path.display()));
-        }
-    };
-    Ok(DirLock {
-        _in_proc: in_proc,
-        _file: file,
-    })
+    }
 }
 
 pub(super) fn is_locked_in_process(dir: &Path) -> bool {
@@ -150,4 +195,52 @@ pub(super) fn is_locked_in_process(dir: &Path) -> bool {
                 .is_some_and(|gate| *gate.0.lock().unwrap_or_else(|e| e.into_inner()))
         })
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn try_acquire_dir_lock_returns_none_on_permission_denied() {
+        let t = tempfile::tempdir().unwrap();
+        let dir = t.path().join("k.db.tantivy");
+        let lock_path = lock_path_of(&dir);
+        fs::write(&lock_path, b"").unwrap();
+        let mut perms = fs::metadata(&lock_path).unwrap().permissions();
+        perms.set_readonly(true);
+        fs::set_permissions(&lock_path, perms).unwrap();
+
+        let res = try_acquire_dir_lock(&dir).unwrap();
+        // Restore writable so TempDir cleanup succeeds cleanly on Windows.
+        let mut perms = fs::metadata(&lock_path).unwrap().permissions();
+        #[allow(clippy::permissions_set_readonly_false)]
+        perms.set_readonly(false);
+        let _ = fs::set_permissions(&lock_path, perms);
+
+        assert!(
+            res.is_none(),
+            "PermissionDenied on lock open must not be treated as lockless-ready"
+        );
+    }
+
+    #[test]
+    fn unlink_while_holding_lock_removes_file_on_drop_and_reacquires_cleanly() {
+        let t = tempfile::tempdir().unwrap();
+        let dir = t.path().join("k.db.tantivy");
+        let lock_path = lock_path_of(&dir);
+
+        let lock = acquire_dir_lock(&dir, 0, None).unwrap();
+        assert!(lock_path.exists());
+        fs::remove_file(&lock_path).unwrap();
+        drop(lock);
+        assert!(
+            !lock_path.exists(),
+            "lock file unlinked while held must be absent after drop"
+        );
+
+        let reacquired = acquire_dir_lock(&dir, 0, None).unwrap();
+        assert!(lock_path.exists());
+        drop(reacquired);
+    }
 }

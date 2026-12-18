@@ -828,11 +828,6 @@ fn plan_model(
             have.insert((kind, id), sig);
         }
     }
-    let total = c.query_row::<i64, _, _>(
-        "SELECT (SELECT count(*) FROM chunks c JOIN sources s ON s.id=c.source_id WHERE s.status='indexed')+(SELECT count(*) FROM records)",
-        [],
-        |r| r.get(0),
-    )? as usize;
     let mut live: HashSet<(u8, i64)> = HashSet::new();
     let mut reused = 0usize;
     let mut sig_updates: Vec<(i64, String)> = Vec::new();
@@ -918,6 +913,7 @@ fn plan_model(
             }
         }
     }
+    let total = live.len();
     let removals: Vec<(String, i64)> = have
         .keys()
         .filter(|k| !live.contains(*k))
@@ -1144,19 +1140,35 @@ pub(super) fn rebuild_batches_with_encoder(
     let helper = helper_hash()?;
     let db_path = c.path().unwrap_or("").to_string();
     let db_encrypted = crate::store::is_encrypted_conn(c);
-    let personal_ids = personal_chunk_set(c)?;
+    let mut personal_ids = personal_chunk_set(c)?;
     let mut owned_cache: Option<Option<crate::embed_cache::EmbedCache>> = None;
     let mut batches = 0usize;
     let mut report = RebuildReport::default();
     // The chunk rows, texts and signatures do not depend on the model: read and hash them once for all of them.
-    let scanned: Option<Vec<ScannedChunk>> = if models.len() > 1 {
+    let (mut scanned, mut scanned_state): (
+        Option<Vec<ScannedChunk>>,
+        Option<super::cache::CorpusState>,
+    ) = if models.len() > 1 {
+        let state = super::cache::corpus_state(c)?;
         let mut all = Vec::new();
         scan_chunks(c, |ch| all.push(ch))?;
-        Some(all)
+        (Some(all), Some(state))
     } else {
-        None
+        (None, None)
     };
-    for model in models {
+    for (idx, model) in models.iter().enumerate() {
+        if idx > 0
+            && let Some(prev_state) = scanned_state
+        {
+            let current_state = super::cache::corpus_state(c)?;
+            if current_state != prev_state {
+                personal_ids = personal_chunk_set(c)?;
+                let mut all = Vec::new();
+                scan_chunks(c, |ch| all.push(ch))?;
+                scanned = Some(all);
+                scanned_state = Some(current_state);
+            }
+        }
         let (mut plan, unmatched) = plan_model(
             c,
             model,
@@ -2598,6 +2610,70 @@ mod tests {
         assert_eq!(
             rebuild_fingerprint(&reader, "model").unwrap().source_count,
             1
+        );
+    }
+
+    #[test]
+    fn multi_model_rebuild_refreshes_corpus_between_models() {
+        let _g = crate::CACHES.lock().unwrap_or_else(|e| e.into_inner());
+        let t = tempfile::tempdir().unwrap();
+        let m1 = make_synthetic_model(t.path(), "mm-refresh-a", 4);
+        let m2 = make_synthetic_model(t.path(), "mm-refresh-b", 4);
+        let models = [m1.clone(), m2.clone()];
+        let (id1, _) = identity(&m1).unwrap();
+        let (id2, _) = identity(&m2).unwrap();
+        let db_path = t.path().join("mm_refresh.db");
+        let mut c = seed_doc_chunks(&db_path, &[("One", "initial chunk")]);
+        let cache = EmbedCache::open(&t.path().join("mm.cache"), CacheConfig::default()).unwrap();
+
+        let writer = crate::store::open(&db_path, true).unwrap();
+        let mut inserted = false;
+        let mut inner = make_fake_encoder(Arc::new(AtomicUsize::new(0)));
+        let mut encoder = |model: &Path, texts: &[String], role: &str| {
+            let out = inner(model, texts, role)?;
+            if !inserted {
+                inserted = true;
+                writer
+                    .execute(
+                        "INSERT INTO sources(root,path,sha256,revision,status,extractor) VALUES('r','b.md','hb',1,'indexed','md')",
+                        [],
+                    )
+                    .unwrap();
+                let sid = writer.last_insert_rowid();
+                crate::store::add_chunk(&writer, sid, "Two", None, 1, "concurrent chunk", "")
+                    .unwrap();
+            }
+            Ok(out)
+        };
+
+        rebuild_batches_with_encoder(
+            &mut c,
+            &models,
+            CacheTarget::Explicit(&cache),
+            &mut |_, _| true,
+            usize::MAX,
+            &mut encoder,
+        )
+        .unwrap();
+
+        let m1_count: i64 = c
+            .query_row(
+                "SELECT count(*) FROM embeddings WHERE model=?1",
+                [&id1],
+                |r| r.get(0),
+            )
+            .unwrap();
+        let m2_count: i64 = c
+            .query_row(
+                "SELECT count(*) FROM embeddings WHERE model=?1",
+                [&id2],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(m1_count, 1);
+        assert_eq!(
+            m2_count, 2,
+            "second model must see the chunk added concurrently during model 1"
         );
     }
 }
