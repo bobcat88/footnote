@@ -251,7 +251,12 @@ pub fn normalize_rel_path(raw: &str) -> std::result::Result<String, GuardReason>
         match comp {
             Component::Normal(seg) => {
                 let s = seg.to_str().ok_or(GuardReason::PathEscape)?;
-                if s.is_empty() {
+                if s.is_empty()
+                    || s.contains(':')
+                    || s.ends_with('.')
+                    || s.ends_with(' ')
+                    || is_windows_reserved_device_name(s)
+                {
                     return Err(GuardReason::PathEscape);
                 }
                 parts.push(s);
@@ -266,6 +271,36 @@ pub fn normalize_rel_path(raw: &str) -> std::result::Result<String, GuardReason>
         return Err(GuardReason::PathEscape);
     }
     Ok(parts.join("/"))
+}
+
+/// Whether a path segment names a Windows reserved DOS device (case-insensitive, with or without extension).
+fn is_windows_reserved_device_name(seg: &str) -> bool {
+    let stem = seg.split('.').next().unwrap_or(seg).trim_end_matches(' ');
+    matches!(
+        stem.to_ascii_lowercase().as_str(),
+        "con"
+            | "prn"
+            | "aux"
+            | "nul"
+            | "com1"
+            | "com2"
+            | "com3"
+            | "com4"
+            | "com5"
+            | "com6"
+            | "com7"
+            | "com8"
+            | "com9"
+            | "lpt1"
+            | "lpt2"
+            | "lpt3"
+            | "lpt4"
+            | "lpt5"
+            | "lpt6"
+            | "lpt7"
+            | "lpt8"
+            | "lpt9"
+    )
 }
 
 /// Whether a path segment names git metadata, including Windows spellings that resolve to it
@@ -320,7 +355,7 @@ impl<'a> GuardCtx<'a> {
 
     /// Same check against the canonical (on-disk spelling) path, so `.ENV` cannot dodge a `.env` rule on a
     /// case-insensitive filesystem. Paths outside the canonical root are left to the caller.
-    fn canonical_not_excluded(
+    pub(crate) fn canonical_not_excluded(
         &self,
         canon_root: &Path,
         canon: &Path,
@@ -2379,10 +2414,13 @@ mod tests {
         ] {
             let err = safe_read_source(root, rel).unwrap_err();
             assert!(
-                matches!(err, GuardReason::Excluded | GuardReason::Missing),
+                matches!(
+                    err,
+                    GuardReason::Excluded | GuardReason::Missing | GuardReason::PathEscape
+                ),
                 "{rel}: {err:?}"
             );
-            if root.join(rel).exists() {
+            if rel != ".git./config" && root.join(rel).exists() {
                 assert_eq!(err, GuardReason::Excluded, "{rel}");
             }
         }
@@ -3027,5 +3065,28 @@ end
         let sym_tight = &v_tight["symbols"][0];
         assert_eq!(sym_tight["body_truncated_bytes"], true, "{sym_tight}");
         assert!(sym_tight["body"].as_str().unwrap().len() <= 128);
+    }
+
+    #[test]
+    fn normalize_rel_path_rejects_ads_trailing_dots_spaces_and_windows_devices() {
+        for bad in [
+            "foo:bar",
+            "src/a.rs:stream",
+            ".env.",
+            "sub/.env /a",
+            "dir./file.rs",
+            "dir /file.rs",
+            "CON",
+            "src/nul.rs",
+            "COM1.txt",
+            "CON .txt",
+            "lpt9",
+        ] {
+            assert_eq!(
+                normalize_rel_path(bad),
+                Err(GuardReason::PathEscape),
+                "expected PathEscape for {bad:?}"
+            );
+        }
     }
 }

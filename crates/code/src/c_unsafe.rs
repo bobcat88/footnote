@@ -309,7 +309,9 @@ fn is_expr_start(tok: Option<&Tok>) -> bool {
     )
 }
 
-fn is_cast_paren(toks: &[Tok], open_idx: usize) -> Option<usize> {
+const MAX_CAST_TOKENS: usize = 128;
+
+fn is_cast_paren(toks: &[Tok], open_idx: usize, close_idx: Option<usize>) -> Option<usize> {
     let prev = open_idx.checked_sub(1).and_then(|i| toks.get(i));
     if let Some(Tok::Ident(word)) = prev
         && !CAST_PREFIX_KWS.contains(&word.as_str())
@@ -318,23 +320,10 @@ fn is_cast_paren(toks: &[Tok], open_idx: usize) -> Option<usize> {
         return None;
     }
 
-    // Find matching closing paren for `open_idx`.
-    let mut depth = 0usize;
-    let mut close_idx = None;
-    for (i, tok) in toks.iter().enumerate().skip(open_idx) {
-        match tok {
-            Tok::LParen => depth += 1,
-            Tok::RParen => {
-                depth = depth.saturating_sub(1);
-                if depth == 0 {
-                    close_idx = Some(i);
-                    break;
-                }
-            }
-            _ => {}
-        }
-    }
     let close_idx = close_idx?;
+    if close_idx.saturating_sub(open_idx) > MAX_CAST_TOKENS {
+        return None;
+    }
     let inner = toks.get(open_idx + 1..close_idx)?;
     if inner.is_empty() {
         return None;
@@ -404,6 +393,19 @@ fn is_cast_paren(toks: &[Tok], open_idx: usize) -> Option<usize> {
 #[must_use]
 pub fn analyze_c_function_body(src: &str) -> UnsafeCounts {
     let toks = tokenize_c(src);
+    let mut match_close: Vec<Option<usize>> = vec![None; toks.len()];
+    let mut paren_stack: Vec<usize> = Vec::new();
+    for (idx, tok) in toks.iter().enumerate() {
+        match tok {
+            Tok::LParen => paren_stack.push(idx),
+            Tok::RParen => {
+                if let Some(open) = paren_stack.pop() {
+                    match_close[open] = Some(idx);
+                }
+            }
+            _ => {}
+        }
+    }
     let mut counts = UnsafeCounts::default();
 
     let mut i = 0usize;
@@ -446,7 +448,8 @@ pub fn analyze_c_function_body(src: &str) -> UnsafeCounts {
                 }
             }
             Tok::LParen => {
-                if let Some(close_idx) = is_cast_paren(&toks, i) {
+                let close = match_close.get(i).copied().flatten();
+                if let Some(close_idx) = is_cast_paren(&toks, i, close) {
                     counts.casts += 1;
                     i = close_idx + 1;
                     continue;
@@ -832,5 +835,18 @@ int *f(void *p, int x) {
         // Counts: `return (int *)p`, `else (void)x`, `case (int)1`, `return (int *)0` = 4 casts.
         // Does NOT count `if (x)`, `sizeof(int)`, or `foo(int)`.
         assert_eq!(c.casts, 4, "{c:?}");
+    }
+
+    #[test]
+    fn pathological_open_parens_is_linear() {
+        let src = "(".repeat(60_000);
+        let start = std::time::Instant::now();
+        let c = analyze_c_function_body(&src);
+        let elapsed = start.elapsed();
+        assert_eq!(c.casts, 0);
+        assert!(
+            elapsed < std::time::Duration::from_millis(500),
+            "pathological parens took {elapsed:?}"
+        );
     }
 }

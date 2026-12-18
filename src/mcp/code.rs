@@ -1138,6 +1138,9 @@ fn code_search(root: &Path, patterns: &[String], limit_per_pattern: usize) -> Re
 #[cfg(feature = "code")]
 type FilesRead = usize;
 
+#[cfg(feature = "code")]
+const MAX_SEARCH_FILE_BYTES: u64 = 1_048_576;
+
 /// One file's regex hits per pattern index, each capped at `max` (the most the merge can ever keep).
 #[cfg(feature = "code")]
 fn scan_file_hits(
@@ -1146,11 +1149,27 @@ fn scan_file_hits(
     max: usize,
     read: &std::sync::atomic::AtomicUsize,
 ) -> Vec<Vec<(usize, String)>> {
+    use std::io::Read as _;
     const SCAN_NONE: Vec<(usize, String)> = Vec::new();
     let mut hits = vec![SCAN_NONE; res.len()];
-    let Ok(bytes) = std::fs::read(path) else {
+    if footnote_core::is_link(path)
+        || !std::fs::symlink_metadata(path)
+            .is_ok_and(|m| !m.file_type().is_symlink() && m.is_file())
+    {
+        return hits;
+    }
+    let Ok(file) = std::fs::File::open(path) else {
         return hits;
     };
+    let mut bytes = Vec::new();
+    if file
+        .take(MAX_SEARCH_FILE_BYTES + 1)
+        .read_to_end(&mut bytes)
+        .is_err()
+        || bytes.len() as u64 > MAX_SEARCH_FILE_BYTES
+    {
+        return hits;
+    }
     read.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     if bytes[..bytes.len().min(8192)].contains(&0) {
         return hits;
@@ -2919,6 +2938,39 @@ other
             assert!(
                 res.is_err(),
                 "run_git_readonly must refuse `{bad}`, got: {res:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn scan_file_hits_respects_max_bytes_and_rejects_symlinks() {
+        let dir = tempfile::tempdir().unwrap();
+        let big = dir.path().join("big.txt");
+        let mut content = vec![b'a'; 1_048_577];
+        content[..6].copy_from_slice(b"needle");
+        std::fs::write(&big, &content).unwrap();
+
+        let re = regex::Regex::new("needle").unwrap();
+        let res = [Some(&re)];
+        let reads = std::sync::atomic::AtomicUsize::new(0);
+        let hits = scan_file_hits(&big, &res, 10, &reads);
+        assert!(
+            hits[0].is_empty(),
+            "scan_file_hits must skip files exceeding MAX_FILE_BYTES"
+        );
+
+        let target = dir.path().join("real.txt");
+        std::fs::write(&target, "needle\n").unwrap();
+        let sym = dir.path().join("sym.txt");
+        #[cfg(windows)]
+        let linked = std::os::windows::fs::symlink_file(&target, &sym).is_ok();
+        #[cfg(unix)]
+        let linked = std::os::unix::fs::symlink(&target, &sym).is_ok();
+        if linked {
+            let sym_hits = scan_file_hits(&sym, &res, 10, &reads);
+            assert!(
+                sym_hits[0].is_empty(),
+                "scan_file_hits must refuse symlinked files"
             );
         }
     }

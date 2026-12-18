@@ -474,6 +474,15 @@ pub(super) fn load_graph(db: Option<&Path>, root: &Path) -> Result<GraphData> {
     }
 
     // Fallback: 100% read-only in-memory tree-sitter graph build when DB is absent.
+    // Enforce MAX_AST_DEPTH before invoking ts::index on untrusted workspace files.
+    for rel in &workspace_files {
+        let Some(lang) = CodeLang::from_path(rel) else {
+            continue;
+        };
+        if let Ok(live) = read_live_file(root, rel) {
+            let _ = parse_tree(lang, rel, &live.guarded.text)?;
+        }
+    }
     let project = root.file_name().map_or_else(
         || "project".into(),
         |n| n.to_string_lossy().replace(' ', "_"),
