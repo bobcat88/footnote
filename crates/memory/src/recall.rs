@@ -3,9 +3,9 @@
 use rustc_hash::{FxHashMap, FxHashSet};
 
 use super::{
-    Connection, HashMap, HashSet, Hydrated, MEMORY_SCOPE, MemoryMeta, PathBuf, Result, ScopeFilter,
-    Value, anchors_for_ids, bail, hydrate_chunked, json, live_where, metadata_for_ids,
-    normalize_scope, parse_days, records, semantic, tag,
+    Connection, HashMap, HashSet, MemoryMeta, PathBuf, Result, ScopeFilter, Value, anchors_for_ids,
+    bail, hydrate_chunked, json, live_where, metadata_for_ids, normalize_scope, parse_days,
+    records, semantic, tag,
 };
 
 use smallvec::SmallVec;
@@ -142,31 +142,27 @@ impl SessionCap {
     }
 }
 
+fn sessions_for_ids_sql(ph: &str) -> String {
+    format!(
+        "SELECT c.id, m.session
+         FROM chunks c
+         CROSS JOIN sources s ON s.id=c.source_id
+         CROSS JOIN memories m ON m.source_id=s.id
+         WHERE c.id IN ({ph}) AND {}",
+        live_where(ScopeFilter::Any)
+    )
+}
+
 /// Batch-load `session` for live memory chunk ids.
 fn sessions_for_ids(c: &Connection, ids: &[i64]) -> Result<FxHashMap<i64, Option<String>>> {
     let mut out: FxHashMap<i64, Option<String>> = FxHashMap::default();
     if ids.is_empty() {
         return Ok(out);
     }
-    hydrate_chunked(
-        c,
-        &[],
-        ids,
-        |ph| {
-            format!(
-                "SELECT c.id, m.session
-             FROM memories m
-             JOIN sources s ON s.id=m.source_id
-             JOIN chunks c ON c.source_id=m.source_id
-             WHERE c.id IN ({ph}) AND {}",
-                live_where(ScopeFilter::Any)
-            )
-        },
-        |r| {
-            out.insert(r.get(0)?, r.get(1)?);
-            Ok(())
-        },
-    )?;
+    hydrate_chunked(c, &[], ids, sessions_for_ids_sql, |r| {
+        out.insert(r.get(0)?, r.get(1)?);
+        Ok(())
+    })?;
     Ok(out)
 }
 
@@ -295,30 +291,26 @@ struct ScoreCtx<'a> {
     cfg: &'a ActivationConfig,
 }
 
-/// The fields of one memory a hit is scored and shown with.
+/// The fields of one memory a hit is scored with.
 struct MemoryHitRef<'a> {
     id: i64,
     kind: &'a str,
-    scope: &'a str,
     observed_at: &'a str,
 }
 
-/// `base` plus the tag, recency and kind adjustments, and the hit's memory entry (without `score`).
-fn score_and_format_hit(
+/// `base` plus the tag, recency and kind adjustments.
+fn score_hit(
     ctx: &ScoreCtx<'_>,
-    hydrated: &Hydrated,
+    tags: &HashMap<i64, Vec<String>>,
     base: f64,
     hit: &MemoryHitRef<'_>,
-    text: Value,
-) -> (f64, Value) {
+) -> f64 {
     let empty = Vec::new();
-    let mem_tags = hydrated.tags.get(&hit.id).unwrap_or(&empty);
+    let mem_tags = tags.get(&hit.id).unwrap_or(&empty);
     let delta_tag = soft_tag_boost(mem_tags, ctx.q_tok, ctx.cfg.w_tag);
     let delta_time = temporal_decay(hit.kind, hit.observed_at, mem_tags, ctx.t_ref_days, ctx.cfg);
     let delta_prior = kind_and_locked_prior(hit.kind, mem_tags, ctx.has_diag, ctx.cfg);
-    let score = base + delta_tag + delta_time + delta_prior;
-    let entry = hydrated.entry(hit.id, hit.kind, hit.scope, hit.observed_at, text);
-    (score, entry)
+    base + delta_tag + delta_time + delta_prior
 }
 
 /// Memories relevant to a prompt: global ones plus the current project's (and, with `tags`, those sharing a tag or untagged),
@@ -379,17 +371,9 @@ pub(crate) struct SeedInfo {
     pub(crate) score: f64,
 }
 
-struct NeighborRow {
-    kind: String,
-    scope: String,
-    observed_at: String,
-    session: Option<String>,
-    text: String,
-}
-
-/// Batch-load text and display metadata only for non-direct 1-hop neighbors (#668).
-fn neighbors_for_ids(c: &Connection, ids: &[i64]) -> Result<FxHashMap<i64, NeighborRow>> {
-    let mut out: FxHashMap<i64, NeighborRow> = FxHashMap::default();
+/// Batch-load `c.text` only for winning 1-hop neighbors after ranking and truncation (#727).
+fn texts_for_ids(c: &Connection, ids: &[i64]) -> Result<FxHashMap<i64, String>> {
+    let mut out: FxHashMap<i64, String> = FxHashMap::default();
     if ids.is_empty() {
         return Ok(out);
     }
@@ -397,27 +381,9 @@ fn neighbors_for_ids(c: &Connection, ids: &[i64]) -> Result<FxHashMap<i64, Neigh
         c,
         &[],
         ids,
-        |ph| {
-            format!(
-                "SELECT c.id, m.kind, {MEMORY_SCOPE}, m.observed_at, m.session, c.text
-             FROM memories m
-             JOIN sources s ON s.id=m.source_id
-             JOIN chunks c ON c.source_id=s.id
-             WHERE c.id IN ({ph}) AND {}",
-                live_where(ScopeFilter::Any)
-            )
-        },
+        |ph| format!("SELECT c.id, c.text FROM chunks c WHERE c.id IN ({ph})"),
         |r| {
-            out.insert(
-                r.get(0)?,
-                NeighborRow {
-                    kind: r.get(1)?,
-                    scope: r.get(2)?,
-                    observed_at: r.get(3)?,
-                    session: r.get(4)?,
-                    text: r.get(5)?,
-                },
-            );
+            out.insert(r.get(0)?, r.get(1)?);
             Ok(())
         },
     )?;
@@ -483,11 +449,11 @@ struct Feature {
 
 impl Feature {
     const ANCHOR: Self = Self {
-        from: "memory_anchors a JOIN memories m ON m.source_id=a.source_id",
+        from: "memory_anchors a CROSS JOIN memories m ON m.source_id=a.source_id",
         column: "a.anchor",
     };
     const TAG: Self = Self {
-        from: "memory_tags t JOIN memories m ON m.source_id=t.source_id",
+        from: "memory_tags t CROSS JOIN memories m ON m.source_id=t.source_id",
         column: "t.tag",
     };
     const SESSION: Self = Self {
@@ -516,6 +482,19 @@ fn spread_sql_feature(
     Ok(())
 }
 
+fn feature_members_sql(feature: Feature, ph: &str) -> String {
+    let Feature { from, column } = feature;
+    format!(
+        "SELECT DISTINCT c.id, {column}
+         FROM {from}
+         CROSS JOIN sources s ON s.id=m.source_id
+         CROSS JOIN chunks c ON c.source_id=s.id
+         WHERE {column} IN ({ph}) AND {}
+         ORDER BY c.id",
+        live_where(ScopeFilter::GlobalOr("?1"))
+    )
+}
+
 /// The live global and project memories holding each of `values` of `feature`, in ascending chunk id.
 fn feature_members(
     c: &Connection,
@@ -523,19 +502,7 @@ fn feature_members(
     feature: Feature,
     values: &[String],
 ) -> Result<std::collections::BTreeMap<String, Vec<i64>>> {
-    let Feature { from, column } = feature;
-    let sql = |ph: &str| {
-        format!(
-            "SELECT DISTINCT c.id, {column}
-             FROM {from}
-             JOIN sources s ON s.id=m.source_id
-             JOIN chunks c ON c.source_id=s.id
-             WHERE {column} IN ({ph}) AND {}
-             ORDER BY c.id",
-            live_where(ScopeFilter::GlobalOr("?1"))
-        )
-    };
-    query_feature_ids(c, sql, values, project)
+    query_feature_ids(c, |ph| feature_members_sql(feature, ph), values, project)
 }
 
 pub(crate) fn associative_neighbors(
@@ -1076,7 +1043,7 @@ fn recall_traced_with_options(
         .collect();
     let hit_ids: Vec<i64> = raw_hits.iter().map(|(_, id, _)| *id).collect();
     let meta_map = metadata_for_ids(c, &hit_ids)?;
-    let hydrated = Hydrated::load(c, &hit_ids)?;
+    let hit_tags = crate::metadata::tags_for_ids(c, &hit_ids)?;
     let ctx = ScoreCtx {
         q_tok: &q_tok,
         t_ref_days,
@@ -1084,16 +1051,16 @@ fn recall_traced_with_options(
         cfg: &cfg,
     };
 
-    struct DirectHit {
+    struct DirectHit<'a> {
         id: i64,
         rank_idx: usize,
         init_score: f64,
         has_fusion: bool,
-        session: Option<String>,
-        entry: Value,
+        meta: &'a crate::metadata::MemoryMeta,
+        hit: &'a Value,
     }
 
-    let mut direct: Vec<DirectHit> = Vec::with_capacity(raw_hits.len());
+    let mut direct: Vec<DirectHit<'_>> = Vec::with_capacity(raw_hits.len());
     let mut direct_ids: FxHashSet<i64> =
         FxHashSet::with_capacity_and_hasher(raw_hits.len(), Default::default());
     for (rank_idx, id, hit) in raw_hits {
@@ -1108,28 +1075,18 @@ fn recall_traced_with_options(
         let fields = MemoryHitRef {
             id,
             kind: &meta.kind,
-            scope: &meta.scope,
             observed_at: &meta.observed_at,
         };
-        let (init_score, mut entry) =
-            score_and_format_hit(&ctx, &hydrated, base_score, &fields, hit["text"].clone());
+        let init_score = score_hit(&ctx, &hit_tags, base_score, &fields);
         let _ = meta.supersedes;
-        entry["score"] = if fusion_opt.is_some() {
-            json!(init_score)
-        } else {
-            Value::Null
-        };
-        if let Some(cos) = hit.get("dense_cosine") {
-            entry["dense_cosine"] = cos.clone();
-        }
         direct_ids.insert(id);
         direct.push(DirectHit {
             id,
             rank_idx,
             init_score,
             has_fusion: fusion_opt.is_some(),
-            session: meta.session.clone(),
-            entry,
+            meta,
+            hit,
         });
     }
 
@@ -1155,7 +1112,7 @@ fn recall_traced_with_options(
                     &only,
                     n_mem,
                     &seed_candidates,
-                    &hydrated.tags,
+                    &hit_tags,
                     &meta_map,
                 )?,
                 None,
@@ -1168,7 +1125,7 @@ fn recall_traced_with_options(
                     n_mem,
                     &seed_candidates,
                     params,
-                    &hydrated.tags,
+                    &hit_tags,
                     &meta_map,
                 )?;
                 (assoc, Some(stats))
@@ -1186,60 +1143,121 @@ fn recall_traced_with_options(
         .collect();
     new_ids.sort_unstable();
 
-    let mut scored: Vec<(f64, usize, Option<String>, Value)> =
-        Vec::with_capacity(direct.len() + new_ids.len());
-    for mut d in direct {
-        let assoc = assoc_map.get(&d.id).copied().unwrap_or(0.0);
-        let activation = d.init_score + assoc;
-        if d.has_fusion {
-            d.entry["score"] = json!(activation);
-        }
-        scored.push((activation, d.rank_idx, d.session, d.entry));
+    let (neighbor_meta, neighbor_tags) = if new_ids.is_empty() {
+        (HashMap::new(), HashMap::new())
+    } else {
+        (
+            metadata_for_ids(c, &new_ids)?,
+            crate::metadata::tags_for_ids(c, &new_ids)?,
+        )
+    };
+
+    enum CandidateKind<'a> {
+        Direct(&'a Value),
+        Neighbor,
     }
 
-    if !new_ids.is_empty() {
-        let neighbor_rows = neighbors_for_ids(c, &new_ids)?;
-        let new_hydrated = Hydrated::load(c, &new_ids)?;
-        for id in new_ids {
-            let Some(nr) = neighbor_rows.get(&id) else {
-                continue;
-            };
-            let assoc = assoc_map[&id];
-            let fields = MemoryHitRef {
-                id,
-                kind: &nr.kind,
-                scope: &nr.scope,
-                observed_at: &nr.observed_at,
-            };
-            let (activation, mut entry) =
-                score_and_format_hit(&ctx, &new_hydrated, assoc, &fields, json!(nr.text));
-            entry["score"] = if is_hybrid {
-                json!(activation)
-            } else {
-                Value::Null
-            };
-            scored.push((activation, usize::MAX, nr.session.clone(), entry));
-        }
+    struct ScoredCandidate<'a> {
+        activation: f64,
+        rank_idx: usize,
+        id: i64,
+        meta: &'a crate::metadata::MemoryMeta,
+        show_score: bool,
+        kind: CandidateKind<'a>,
+    }
+
+    let mut scored: Vec<ScoredCandidate<'_>> = Vec::with_capacity(direct.len() + new_ids.len());
+    for d in direct {
+        let assoc = assoc_map.get(&d.id).copied().unwrap_or(0.0);
+        let activation = d.init_score + assoc;
+        scored.push(ScoredCandidate {
+            activation,
+            rank_idx: d.rank_idx,
+            id: d.id,
+            meta: d.meta,
+            show_score: d.has_fusion,
+            kind: CandidateKind::Direct(d.hit),
+        });
+    }
+
+    for id in new_ids {
+        let Some(meta) = neighbor_meta.get(&id) else {
+            continue;
+        };
+        let assoc = assoc_map[&id];
+        let fields = MemoryHitRef {
+            id,
+            kind: &meta.kind,
+            observed_at: &meta.observed_at,
+        };
+        let activation = score_hit(&ctx, &neighbor_tags, assoc, &fields);
+        scored.push(ScoredCandidate {
+            activation,
+            rank_idx: usize::MAX,
+            id,
+            meta,
+            show_score: is_hybrid,
+            kind: CandidateKind::Neighbor,
+        });
     }
 
     scored.sort_by(|a, b| {
-        b.0.total_cmp(&a.0)
-            .then_with(|| a.1.cmp(&b.1))
-            .then_with(|| b.3["id"].as_i64().cmp(&a.3["id"].as_i64()))
+        b.activation
+            .total_cmp(&a.activation)
+            .then_with(|| a.rank_idx.cmp(&b.rank_idx))
+            .then_with(|| b.id.cmp(&a.id))
     });
     let min_score = options.min_score.map(f64::from);
     let mut gate = SessionCap::new(options.per_session);
-    let mut out: Vec<Value> = Vec::with_capacity(limit.min(scored.len()));
-    for (activation, _, session, entry) in scored {
-        if out.len() >= limit {
+    let mut winners: Vec<ScoredCandidate<'_>> = Vec::with_capacity(limit.min(scored.len()));
+    for cand in scored {
+        if winners.len() >= limit {
             break;
         }
-        if min_score.is_some_and(|min| activation < min) {
+        if min_score.is_some_and(|min| cand.activation < min) {
             break;
         }
-        if gate.allow(session.as_deref()) {
-            out.push(entry);
+        if gate.allow(cand.meta.session.as_deref()) {
+            winners.push(cand);
         }
+    }
+
+    let winner_ids: Vec<i64> = winners.iter().map(|w| w.id).collect();
+    let winning_neighbor_ids: Vec<i64> = winners
+        .iter()
+        .filter_map(|w| matches!(w.kind, CandidateKind::Neighbor).then_some(w.id))
+        .collect();
+    let origins = crate::metadata::origins_for_ids(c, &winner_ids)?;
+    let neighbor_texts = texts_for_ids(c, &winning_neighbor_ids)?;
+
+    let mut out: Vec<Value> = Vec::with_capacity(winners.len());
+    for w in winners {
+        let (tags, text, dense_cosine) = match w.kind {
+            CandidateKind::Direct(hit) => (
+                hit_tags.get(&w.id).cloned().unwrap_or_default(),
+                hit["text"].clone(),
+                hit.get("dense_cosine"),
+            ),
+            CandidateKind::Neighbor => (
+                neighbor_tags.get(&w.id).cloned().unwrap_or_default(),
+                json!(neighbor_texts.get(&w.id).map_or("", String::as_str)),
+                None,
+            ),
+        };
+        let mut entry = json!({
+            "id": w.id,
+            "kind": w.meta.kind,
+            "scope": w.meta.scope,
+            "observed_at": w.meta.observed_at,
+            "tags": tags,
+            "origin": origins.get(&w.id).cloned(),
+            "text": text,
+            "score": if w.show_score { json!(w.activation) } else { Value::Null },
+        });
+        if let Some(cos) = dense_cosine {
+            entry["dense_cosine"] = cos.clone();
+        }
+        out.push(entry);
     }
     // shortcut: default min_score is None; callers may opt into Some(t) for score-based abstention (MEM-39).
     Ok((
@@ -1347,5 +1365,120 @@ mod tests {
             res.is_err(),
             "recall must reject limit > MAX_INTERNAL_LIMIT instead of silently capping"
         );
+    }
+
+    fn explain(c: &Connection, sql: &str, params: &[&dyn rusqlite::ToSql]) -> Vec<String> {
+        let mut stmt = c.prepare(&format!("EXPLAIN QUERY PLAN {sql}")).unwrap();
+        stmt.query_map(params, |r| r.get::<_, String>(3))
+            .unwrap()
+            .collect::<rusqlite::Result<_>>()
+            .unwrap()
+    }
+
+    #[test]
+    fn recall_queries_pin_outer_tables_and_indexes() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut c = footnote_search::store::open(&dir.path().join("mem.db"), true).unwrap();
+        crate::write::remember(
+            &mut c,
+            &json!([{
+                "kind": "fix",
+                "scope": "alpha",
+                "text": "fix alpha crash",
+                "observed_at": "2026-12-01",
+                "tags": ["rust"],
+                "code": ["src/main.rs"]
+            }]),
+            &[],
+            "cli",
+        )
+        .unwrap();
+
+        let sess_sql = sessions_for_ids_sql("SELECT value FROM json_each(?1)");
+        let d_sess = explain(&c, &sess_sql, &[&"[1]"]);
+        assert!(
+            d_sess
+                .first()
+                .is_some_and(|d| d.contains("SEARCH c USING INTEGER PRIMARY KEY")),
+            "sessions_for_ids should drive from chunks c PK, got: {d_sess:?}"
+        );
+
+        for (name, feat) in [("tag", Feature::TAG), ("anchor", Feature::ANCHOR)] {
+            let feat_sql = feature_members_sql(feat, "SELECT value FROM json_each(?2)");
+            let d_feat = explain(&c, &feat_sql, &[&"alpha", &"[\"rust\"]"]);
+            assert!(
+                !d_feat.iter().any(|d| d.contains("source_status")),
+                "feature_members({name}) should be index-driven, not scan source_status: {d_feat:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn deferred_recall_hydration_preserves_fields_origins_neighbors_and_session_cap() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut c = footnote_search::store::open(&dir.path().join("mem.db"), true).unwrap();
+        crate::write::remember(
+            &mut c,
+            &json!([
+                {
+                    "kind": "fix",
+                    "scope": "alpha",
+                    "text": "fix parser panic on empty input",
+                    "observed_at": "2026-12-01",
+                    "session": "s1",
+                    "tags": ["rust"]
+                },
+                {
+                    "kind": "fact",
+                    "scope": "alpha",
+                    "text": "parser uses zero-copy slices",
+                    "observed_at": "2026-12-02",
+                    "session": "s1",
+                    "tags": ["slices"]
+                },
+                {
+                    "kind": "fact",
+                    "scope": "global",
+                    "text": "unrelated note sharing tag",
+                    "observed_at": "2026-12-03",
+                    "session": "s2",
+                    "tags": ["rust"]
+                },
+                {
+                    "kind": "fact",
+                    "scope": "global",
+                    "text": "background fact without rust tag",
+                    "observed_at": "2026-12-04",
+                    "session": "s3"
+                }
+            ]),
+            &[],
+            "mcp",
+        )
+        .unwrap();
+
+        let out = recall_with_options(
+            &c,
+            "parser panic",
+            Some("alpha"),
+            2,
+            &[],
+            &[],
+            RecallOptions {
+                per_session: Some(1),
+                ..RecallOptions::default()
+            },
+        )
+        .unwrap();
+        let mems = out["memories"].as_array().unwrap();
+        assert_eq!(mems.len(), 2);
+        assert_eq!(mems[0]["origin"], json!("mcp"));
+        assert_eq!(mems[0]["kind"], json!("fix"));
+        assert!(mems[0]["tags"].as_array().is_some());
+        assert!(mems[0]["text"].as_str().unwrap().contains("parser"));
+        assert!(mems[0].get("score").is_some());
+        // s1 capped to 1, so second result must be the s2 neighbor hydrated lazily.
+        assert_eq!(mems[1]["origin"], json!("mcp"));
+        assert_eq!(mems[1]["scope"], json!("global"));
     }
 }

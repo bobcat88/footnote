@@ -51,6 +51,9 @@ pub struct NewExperiment<'a> {
 
 /// Ensure the `experiments` table exists (idempotent; called on first write).
 pub fn ensure_experiments_table(c: &Connection) -> Result<()> {
+    if has_table(c, "experiments")? {
+        return Ok(());
+    }
     c.execute_batch(EXPERIMENTS_SCHEMA)
         .context("create experiments table")
 }
@@ -221,24 +224,24 @@ pub fn record_experiment(c: &Connection, exp: &NewExperiment<'_>) -> Result<Valu
     let created_at = now_secs();
 
     ensure_experiments_table(c)?;
-    c.execute(
+    c.prepare_cached(
         "INSERT INTO experiments
          (project, slot, branch, commit_sha, params_json, metrics_json, primary_metric, primary_value, status, why, created_at)
          VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
-        params![
-            project,
-            slot,
-            branch,
-            commit_sha,
-            params_json,
-            metrics_json,
-            primary_metric,
-            exp.primary_value,
-            status,
-            why,
-            created_at,
-        ],
-    )
+    )?
+    .execute(params![
+        project,
+        slot,
+        branch,
+        commit_sha,
+        params_json,
+        metrics_json,
+        primary_metric,
+        exp.primary_value,
+        status,
+        why,
+        created_at,
+    ])
     .context("insert experiment")?;
     let id = c.last_insert_rowid();
     Ok(json!({
@@ -288,7 +291,7 @@ fn query_experiments(
          ORDER BY created_at DESC, id DESC
          LIMIT ?"
     );
-    let mut stmt = c.prepare(&sql)?;
+    let mut stmt = c.prepare_cached(&sql)?;
     let mut bind: Vec<&dyn ToSql> = owned.iter().map(|s| s as &dyn ToSql).collect();
     bind.push(&limit);
     let rows = stmt
@@ -336,7 +339,7 @@ fn find_best_kept(
          ORDER BY created_at DESC, id DESC",
         clauses.join(" AND ")
     );
-    let mut stmt = c.prepare(&sql)?;
+    let mut stmt = c.prepare_cached(&sql)?;
     let bind: Vec<&dyn ToSql> = owned.iter().map(|s| s as &dyn ToSql).collect();
     let mut rows = stmt.query_map(bind.as_slice(), ExperimentRow::from_row)?;
 
@@ -403,7 +406,8 @@ fn find_by_id(
     for s in &owned {
         bind.push(s);
     }
-    c.query_row(&sql, bind.as_slice(), ExperimentRow::from_row)
+    c.prepare_cached(&sql)?
+        .query_row(bind.as_slice(), ExperimentRow::from_row)
         .optional()
         .map_err(Into::into)
 }

@@ -3,8 +3,8 @@
 use super::{
     AnchorKind, Connection, Context, HashMap, HashSet, Hydrated, MAX_ANCHORS, MEMORY_SCOPE, Result,
     ScopeFilter, Value, anchors_for_ids, bail, classify_anchor, extract_error_signatures,
-    fts_probe_tokens_for_tier1, has_anchors, has_table, json, live_where, normalize_scope, params,
-    sig_specificity,
+    fts_probe_tokens_for_tier1, has_anchors, has_table, hydrate_chunked, json, live_where,
+    normalize_scope, origins_for_ids, params, sig_specificity, tags_for_ids,
 };
 
 /// One anchor: a path or a symbol, at most 300 characters on one line; `\` becomes `/` and a leading `./` is dropped, so
@@ -358,7 +358,6 @@ struct Candidate {
     kind: String,
     scope: String,
     observed_at: String,
-    text: String,
     matched_sigs: Vec<String>,
     best_sig_weight: u32,
     sig_score: u32,
@@ -379,8 +378,8 @@ fn anchor_candidates(
     if !has_anchors(c)? {
         return Ok(candidates);
     }
-    let mut s = c.prepare(&format!(
-        "SELECT ch.id, m.kind, {MEMORY_SCOPE}, m.observed_at, ch.text, a.anchor
+    let mut s = c.prepare_cached(&format!(
+        "SELECT ch.id, m.kind, {MEMORY_SCOPE}, m.observed_at, a.anchor
          FROM memory_anchors a
          JOIN sources s ON s.id=a.source_id
          JOIN memories m ON m.source_id=s.id
@@ -399,18 +398,16 @@ fn anchor_candidates(
                 r.get::<_, String>(2)?,
                 r.get::<_, String>(3)?,
                 r.get::<_, String>(4)?,
-                r.get::<_, String>(5)?,
             ))
         },
     )?;
     for row in rows {
-        let (id, kind, sc, observed_at, text, matched_anchor) = row?;
+        let (id, kind, sc, observed_at, matched_anchor) = row?;
         let entry = candidates.entry(id).or_insert_with(|| Candidate {
             id,
             kind,
             scope: sc,
             observed_at,
-            text,
             matched_sigs: Vec::new(),
             best_sig_weight: 0,
             sig_score: 0,
@@ -460,19 +457,34 @@ fn anchor_candidates(
     Ok(candidates)
 }
 
+fn chunk_texts_for_ids(c: &Connection, ids: &[i64]) -> Result<HashMap<i64, String>> {
+    let mut out = HashMap::new();
+    hydrate_chunked(
+        c,
+        &[],
+        ids,
+        |ph| format!("SELECT c.id, c.text FROM chunks c WHERE c.id IN ({ph})"),
+        |r| {
+            out.insert(r.get(0)?, r.get(1)?);
+            Ok(())
+        },
+    )?;
+    Ok(out)
+}
+
 /// Hydrate the candidates, gate non-`fix` kinds, apply the Tier-2 conflict guard, and rank: `fix` first, then score,
-/// newest, highest id.
+/// newest, highest id. `ch.text` and `origins` are loaded only for the final `limit` winners.
 fn rank_anchor_candidates(
     c: &Connection,
     query: &SignatureQuery,
     candidates: HashMap<i64, Candidate>,
     limit: usize,
 ) -> Result<Vec<Value>> {
-    if candidates.is_empty() {
+    if candidates.is_empty() || limit == 0 {
         return Ok(vec![]);
     }
     let cand_ids: Vec<i64> = candidates.keys().copied().collect();
-    let hydrated = Hydrated::load(c, &cand_ids)?;
+    let tags = tags_for_ids(c, &cand_ids)?;
     let tier2_ids: Vec<i64> = candidates
         .values()
         .filter(|cand| !cand.has_tier1)
@@ -480,9 +492,19 @@ fn rank_anchor_candidates(
         .collect();
     let tier2_anchors = anchors_for_ids(c, &tier2_ids)?;
 
-    let mut ranked: Vec<(bool, u32, String, i64, Value)> = Vec::new();
+    struct RankedWinner {
+        is_non_fix: bool,
+        total_score: u32,
+        observed_at: String,
+        id: i64,
+        kind: String,
+        scope: String,
+        matched_sigs: Vec<String>,
+    }
+
+    let mut ranked: Vec<RankedWinner> = Vec::new();
     for cand in candidates.into_values() {
-        let mem_tags = hydrated.tags.get(&cand.id).map_or(&[][..], Vec::as_slice);
+        let mem_tags = tags.get(&cand.id).map_or(&[][..], Vec::as_slice);
         if cand.kind != "fix" {
             let tagged_decision_or_gotcha = mem_tags
                 .iter()
@@ -523,28 +545,47 @@ fn rank_anchor_candidates(
         matched_sigs.sort_unstable();
         let total_score = cand.sig_score.saturating_add(cand.corroboration);
         let is_non_fix = cand.kind != "fix";
-        let obs = cand.observed_at.clone();
-        let id = cand.id;
-        let mut row = hydrated.entry(
-            id,
-            &cand.kind,
-            &cand.scope,
-            &cand.observed_at,
-            json!(cand.text),
-        );
-        row["match"] = json!("error_signature");
-        row["matched_signatures"] = json!(matched_sigs);
-        ranked.push((is_non_fix, total_score, obs, id, row));
+        ranked.push(RankedWinner {
+            is_non_fix,
+            total_score,
+            observed_at: cand.observed_at,
+            id: cand.id,
+            kind: cand.kind,
+            scope: cand.scope,
+            matched_sigs,
+        });
     }
 
     ranked.sort_by(|a, b| {
-        a.0.cmp(&b.0)
-            .then_with(|| b.1.cmp(&a.1))
-            .then_with(|| b.2.cmp(&a.2))
-            .then_with(|| b.3.cmp(&a.3))
+        a.is_non_fix
+            .cmp(&b.is_non_fix)
+            .then_with(|| b.total_score.cmp(&a.total_score))
+            .then_with(|| b.observed_at.cmp(&a.observed_at))
+            .then_with(|| b.id.cmp(&a.id))
     });
     ranked.truncate(limit);
-    Ok(ranked.into_iter().map(|(_, _, _, _, v)| v).collect())
+    if ranked.is_empty() {
+        return Ok(vec![]);
+    }
+    let winner_ids: Vec<i64> = ranked.iter().map(|w| w.id).collect();
+    let origins = origins_for_ids(c, &winner_ids)?;
+    let texts = chunk_texts_for_ids(c, &winner_ids)?;
+    Ok(ranked
+        .into_iter()
+        .map(|w| {
+            json!({
+                "id": w.id,
+                "kind": w.kind,
+                "scope": w.scope,
+                "observed_at": w.observed_at,
+                "tags": tags.get(&w.id).cloned().unwrap_or_default(),
+                "origin": origins.get(&w.id).cloned(),
+                "text": texts.get(&w.id).map_or("", String::as_str),
+                "match": "error_signature",
+                "matched_signatures": w.matched_sigs,
+            })
+        })
+        .collect())
 }
 
 /// Legacy un-backfilled DB fallback: only if indexed anchors returned nothing AND query has
@@ -566,7 +607,7 @@ fn fts_fallback(
         .map(|t| format!("\"{t}\""))
         .collect::<Vec<_>>()
         .join(" OR ");
-    let mut stmt = c.prepare(&format!(
+    let mut stmt = c.prepare_cached(&format!(
         "SELECT ch.id, m.kind, {MEMORY_SCOPE}, m.observed_at, ch.text
          FROM search_fts
          JOIN chunks ch ON ch.id=search_fts.rowid

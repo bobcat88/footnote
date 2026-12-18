@@ -65,6 +65,21 @@ fn has_origins(c: &Connection) -> Result<bool> {
     has_table(c, "memory_origin")
 }
 
+fn has_tags_and_origins(c: &Connection) -> Result<(bool, bool)> {
+    let mut s = c.prepare_cached(
+        "SELECT name FROM sqlite_master WHERE type='table' AND name IN ('memory_tags','memory_origin')",
+    )?;
+    let (mut tags, mut origins) = (false, false);
+    for name in s.query_map([], |r| r.get::<_, String>(0))? {
+        match name?.as_str() {
+            "memory_tags" => tags = true,
+            "memory_origin" => origins = true,
+            _ => {}
+        }
+    }
+    Ok((tags, origins))
+}
+
 /// Who wrote each memory (#207): `mcp` (an agent through the MCP tools) or `cli` (a person at the command line). Kept in its
 /// own table, created on first write, so older databases need no migration and simply show no origin.
 pub(crate) const ORIGINS: &str = "CREATE TABLE IF NOT EXISTS memory_origin(source_id INTEGER PRIMARY KEY REFERENCES sources(id),origin TEXT NOT NULL)";
@@ -139,10 +154,14 @@ fn side_values_for_ids(
 
 /// Batch-load tags for `ids` using chunked `WHERE c.id IN (...)` queries (#668).
 pub(crate) fn tags_for_ids(c: &Connection, ids: &[i64]) -> Result<HashMap<i64, Vec<String>>> {
-    let mut out: HashMap<i64, Vec<String>> = HashMap::new();
     if ids.is_empty() || !has_tags(c)? {
-        return Ok(out);
+        return Ok(HashMap::new());
     }
+    tags_for_ids_unchecked(c, ids)
+}
+
+fn tags_for_ids_unchecked(c: &Connection, ids: &[i64]) -> Result<HashMap<i64, Vec<String>>> {
+    let mut out: HashMap<i64, Vec<String>> = HashMap::new();
     side_values_for_ids(
         c,
         ids,
@@ -177,10 +196,14 @@ pub(crate) fn anchors_for_ids(c: &Connection, ids: &[i64]) -> Result<HashMap<i64
 
 /// Batch-load origins for `ids` using chunked `WHERE c.id IN (...)` queries (#668).
 pub(crate) fn origins_for_ids(c: &Connection, ids: &[i64]) -> Result<HashMap<i64, String>> {
-    let mut out: HashMap<i64, String> = HashMap::new();
     if ids.is_empty() || !has_origins(c)? {
-        return Ok(out);
+        return Ok(HashMap::new());
     }
+    origins_for_ids_unchecked(c, ids)
+}
+
+fn origins_for_ids_unchecked(c: &Connection, ids: &[i64]) -> Result<HashMap<i64, String>> {
+    let mut out: HashMap<i64, String> = HashMap::new();
     side_values_for_ids(
         c,
         ids,
@@ -204,9 +227,24 @@ pub(crate) struct Hydrated {
 
 impl Hydrated {
     pub(crate) fn load(c: &Connection, ids: &[i64]) -> Result<Self> {
+        if ids.is_empty() {
+            return Ok(Self {
+                tags: HashMap::new(),
+                origins: HashMap::new(),
+            });
+        }
+        let (has_t, has_o) = has_tags_and_origins(c)?;
         Ok(Self {
-            tags: tags_for_ids(c, ids)?,
-            origins: origins_for_ids(c, ids)?,
+            tags: if has_t {
+                tags_for_ids_unchecked(c, ids)?
+            } else {
+                HashMap::new()
+            },
+            origins: if has_o {
+                origins_for_ids_unchecked(c, ids)?
+            } else {
+                HashMap::new()
+            },
         })
     }
 
@@ -251,40 +289,36 @@ pub(crate) struct MemoryMeta {
     pub(crate) supersedes: Option<i64>,
 }
 
+fn metadata_for_ids_sql(ph: &str) -> String {
+    format!(
+        "SELECT c.id, m.kind, {MEMORY_SCOPE}, m.observed_at, m.session, m.supersedes
+         FROM chunks c
+         CROSS JOIN sources s ON s.id=c.source_id
+         CROSS JOIN memories m ON m.source_id=s.id
+         WHERE c.id IN ({ph}) AND {}",
+        live_where(ScopeFilter::Any)
+    )
+}
+
 /// Batch-load active public memory metadata for `ids` using chunked `WHERE c.id IN (...)` queries (#668).
 pub(crate) fn metadata_for_ids(c: &Connection, ids: &[i64]) -> Result<HashMap<i64, MemoryMeta>> {
     let mut out: HashMap<i64, MemoryMeta> = HashMap::new();
     if ids.is_empty() {
         return Ok(out);
     }
-    hydrate_chunked(
-        c,
-        &[],
-        ids,
-        |ph| {
-            format!(
-                "SELECT c.id, m.kind, {MEMORY_SCOPE}, m.observed_at, m.session, m.supersedes
-             FROM memories m
-             JOIN sources s ON s.id=m.source_id
-             JOIN chunks c ON c.source_id=m.source_id
-             WHERE c.id IN ({ph}) AND {}",
-                live_where(ScopeFilter::Any)
-            )
-        },
-        |r| {
-            out.insert(
-                r.get(0)?,
-                MemoryMeta {
-                    kind: r.get(1)?,
-                    scope: r.get(2)?,
-                    observed_at: r.get(3)?,
-                    session: r.get(4)?,
-                    supersedes: r.get(5)?,
-                },
-            );
-            Ok(())
-        },
-    )?;
+    hydrate_chunked(c, &[], ids, metadata_for_ids_sql, |r| {
+        out.insert(
+            r.get(0)?,
+            MemoryMeta {
+                kind: r.get(1)?,
+                scope: r.get(2)?,
+                observed_at: r.get(3)?,
+                session: r.get(4)?,
+                supersedes: r.get(5)?,
+            },
+        );
+        Ok(())
+    })?;
     Ok(out)
 }
 
@@ -393,10 +427,12 @@ pub fn candidate_pool(
          FROM memories m {join} sources s ON s.id=m.source_id LEFT JOIN chunks c ON c.source_id=s.id WHERE {}",
         live_where(filter)
     ))?;
-    let mut rows = s.query(params![
-        scope.map(normalize_scope),
+    let tags_param = if tags.is_empty() {
+        String::new()
+    } else {
         serde_json::to_string(tags)?
-    ])?;
+    };
+    let mut rows = s.query(params![scope.map(normalize_scope), tags_param])?;
     let mut pool = CandidatePool {
         ids: Default::default(),
         newest: None,
@@ -522,6 +558,28 @@ mod tests {
                 .unwrap_err()
                 .to_string()
                 .contains("at most 10")
+        );
+    }
+
+    #[test]
+    fn metadata_for_ids_explain_pins_chunks_outer() {
+        let dir = tempfile::tempdir().unwrap();
+        let c = footnote_search::store::open(&dir.path().join("mem.db"), true).unwrap();
+        let sql = format!(
+            "EXPLAIN QUERY PLAN {}",
+            metadata_for_ids_sql("SELECT value FROM json_each(?1)")
+        );
+        let mut stmt = c.prepare(&sql).unwrap();
+        let details: Vec<String> = stmt
+            .query_map(["[1,2]"], |r| r.get::<_, String>(3))
+            .unwrap()
+            .collect::<rusqlite::Result<_>>()
+            .unwrap();
+        assert!(
+            details
+                .first()
+                .is_some_and(|d| d.contains("SEARCH c USING INTEGER PRIMARY KEY")),
+            "expected chunks c as outer PK search, got: {details:?}"
         );
     }
 }
