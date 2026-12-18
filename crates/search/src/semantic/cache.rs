@@ -350,7 +350,7 @@ pub(super) type MatrixKey = (String, i64, String);
 pub(super) static MATRICES: ConnScopedCache<EmbeddingFingerprint, Arc<Matrix>> =
     ConnScopedCache::new(MAX_MATRICES, "vector cache poisoned");
 pub(super) static RABITQ_INDICES: ConnScopedCache<
-    EmbeddingFingerprint,
+    (EmbeddingFingerprint, Option<CorpusState>),
     Arc<super::rabitq::RabitqIndex>,
 > = ConnScopedCache::new(MAX_MATRICES, "rabitq cache poisoned");
 
@@ -379,7 +379,15 @@ pub(super) fn warm_vector_count(c: &Connection, identity: &str) -> Result<Option
     })
 }
 
-/// Compact 1-bit RaBitQ index for `identity` (used only above `SCAN_LIMIT`), cached per connection state and fingerprint.
+fn has_corpus_tables(c: &Connection) -> bool {
+    c.prepare_cached(
+        "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='chunks') AND EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='sources') AND EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='records')",
+    )
+    .and_then(|mut s| s.query_row([], |r| r.get(0)))
+    .unwrap_or(false)
+}
+
+/// Compact 1-bit RaBitQ index for `identity` (used only above `SCAN_LIMIT`), cached per connection state, fingerprint, and corpus state.
 pub(super) fn rabitq_index(
     c: &Connection,
     identity: &str,
@@ -388,7 +396,15 @@ pub(super) fn rabitq_index(
         .get_or_build(
             c,
             matrix_key(c, identity)?,
-            || embedding_fingerprint(c, identity),
+            || {
+                let fp = embedding_fingerprint(c, identity)?;
+                let cs = if has_corpus_tables(c) {
+                    Some(corpus_state(c)?)
+                } else {
+                    None
+                };
+                Ok((fp, cs))
+            },
             |_| Ok(Arc::new(super::rabitq::RabitqIndex::from_db(c, identity)?)),
         )?
         .0)
@@ -396,7 +412,7 @@ pub(super) fn rabitq_index(
 
 /// How many vectors `identity` holds when the RaBitQ index is warm for this connection state; `None` otherwise.
 pub(super) fn warm_rabitq_count(c: &Connection, identity: &str) -> Result<Option<usize>> {
-    RABITQ_INDICES.peek_state(c, &matrix_key(c, identity)?, |fp| {
+    RABITQ_INDICES.peek_state(c, &matrix_key(c, identity)?, |(fp, _)| {
         usize::try_from(fp.total).unwrap_or(0)
     })
 }
@@ -457,7 +473,7 @@ pub(super) struct Verified {
 /// Everything `Verified` depends on besides the vectors: chunk count and last id, source count and revisions, record count and
 /// revisions, private memories. Every change to a chunk, a source, a record or a memory's scope moves one of them (sources and
 /// records bump `revision`, chunks are re-created with new ids), so the cached check is dropped exactly when it could be wrong.
-pub(super) type CorpusState = (i64, i64, i64, i64, i64, i64, i64, i64);
+pub(super) type CorpusState = (i64, i64, i64, i64, i64, i64, i64, i64, i64, i64);
 pub(super) fn corpus_state(c: &Connection) -> Result<CorpusState> {
     let base: (i64, i64, i64, i64, i64, i64, i64) = c.query_row(
         &format!(
@@ -477,6 +493,11 @@ pub(super) fn corpus_state(c: &Connection) -> Result<CorpusState> {
             ))
         },
     )?;
+    let (indexed_sources, indexed_source_sum): (i64, i64) = c.query_row(
+        "SELECT count(*),COALESCE(sum(id),0) FROM sources WHERE status='indexed'",
+        [],
+        |r| Ok((r.get(0)?, r.get(1)?)),
+    )?;
     let dirty: i64 = if has_embedding_state_table(c) {
         c.query_row(
             "SELECT COALESCE(max(dirty),0) FROM embedding_state",
@@ -487,7 +508,16 @@ pub(super) fn corpus_state(c: &Connection) -> Result<CorpusState> {
         0
     };
     Ok((
-        base.0, base.1, base.2, base.3, base.4, base.5, base.6, dirty,
+        base.0,
+        base.1,
+        base.2,
+        base.3,
+        base.4,
+        base.5,
+        base.6,
+        indexed_sources,
+        indexed_source_sum,
+        dirty,
     ))
 }
 pub(super) static VERIFIED: ConnScopedCache<(EmbeddingFingerprint, CorpusState), Arc<Verified>> =
@@ -1250,5 +1280,52 @@ mod tests {
         assert_eq!(fast.current, full.current);
         assert_eq!(fast.chunks, full.chunks);
         assert_eq!(fast.records, full.records);
+    }
+
+    #[test]
+    fn rabitq_index_invalidates_when_sources_status_toggles() {
+        use crate::embed_cache::{CACHE_FILENAME, CacheConfig, EmbedCache};
+        use std::sync::atomic::AtomicUsize;
+
+        let _g = crate::CACHES.lock().unwrap_or_else(|e| e.into_inner());
+        unload();
+        let t = tempfile::tempdir().unwrap();
+        let model = crate::semantic::embed_cache_tests::make_synthetic_model(
+            t.path(),
+            "rabitq-corpus-state",
+            4,
+        );
+        let (identity, _) = identity(&model).unwrap();
+        let cache =
+            EmbedCache::open(&t.path().join(CACHE_FILENAME), CacheConfig::default()).unwrap();
+        let calls = Arc::new(AtomicUsize::new(0));
+        let mut fake = crate::semantic::embed_cache_tests::make_fake_encoder(Arc::clone(&calls));
+
+        let db_path = t.path().join("rabitq_status.db");
+        let mut c1 = crate::semantic::embed_cache_tests::seed_doc_chunks(
+            &db_path,
+            &[("First", "first body text"), ("Second", "second body text")],
+        );
+        rebuild_batches_with_encoder(
+            &mut c1,
+            std::slice::from_ref(&model),
+            CacheTarget::Explicit(&cache),
+            &mut |_, _| true,
+            usize::MAX,
+            &mut fake,
+        )
+        .unwrap();
+
+        assert_eq!(rabitq_index(&c1, &identity).unwrap().len(), 2);
+
+        // Toggle source 1 to deleted on a second connection without changing embeddings.
+        let c2 = crate::store::open(&db_path, true).unwrap();
+        c2.execute("UPDATE sources SET status='deleted' WHERE id=1", [])
+            .unwrap();
+        assert_eq!(
+            rabitq_index(&c2, &identity).unwrap().len(),
+            1,
+            "RABITQ_INDICES must invalidate when sources.status changes"
+        );
     }
 }

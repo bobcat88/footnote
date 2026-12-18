@@ -479,7 +479,7 @@ pub fn lexical_hits(
     if !has_records(c)? {
         return Ok(vec![]);
     }
-    let limit_i64 = limit as i64;
+    let limit_i64 = i64::try_from(limit).unwrap_or(i64::MAX);
     query_filtered_records(
         c,
         &format!(
@@ -653,5 +653,13 @@ mod tests {
             get(&c, id, true, Some(&allow)).unwrap()["evidence_freshness"],
             "current"
         );
+    }
+
+    #[test]
+    fn lexical_hits_large_limit_succeeds() {
+        let c = Connection::open_in_memory().unwrap();
+        c.execute_batch(MIGRATION).unwrap();
+        let hits = lexical_hits(&c, "proof", usize::MAX, &Filters::default()).unwrap();
+        assert!(hits.is_empty());
     }
 }

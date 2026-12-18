@@ -36,13 +36,16 @@ BEGIN
     INSERT INTO search_fts(search_fts,rowid,text,heading)
     VALUES('delete',old.id,old.text,CASE WHEN old.title = '' THEN old.heading ELSE old.title || ' ' || old.heading END);
 END;
-CREATE TRIGGER IF NOT EXISTS chunks_au AFTER UPDATE OF text,heading,title ON chunks
+CREATE TRIGGER IF NOT EXISTS chunks_au AFTER UPDATE OF text,heading,title,source_id ON chunks
 WHEN (SELECT status FROM sources WHERE id = old.source_id) = 'indexed'
+  OR (SELECT status FROM sources WHERE id = new.source_id) = 'indexed'
 BEGIN
     INSERT INTO search_fts(search_fts,rowid,text,heading)
-    VALUES('delete',old.id,old.text,CASE WHEN old.title = '' THEN old.heading ELSE old.title || ' ' || old.heading END);
+    SELECT 'delete',old.id,old.text,CASE WHEN old.title = '' THEN old.heading ELSE old.title || ' ' || old.heading END
+    WHERE (SELECT status FROM sources WHERE id = old.source_id) = 'indexed';
     INSERT INTO search_fts(rowid,text,heading)
-    VALUES(new.id,new.text,CASE WHEN new.title = '' THEN new.heading ELSE new.title || ' ' || new.heading END);
+    SELECT new.id,new.text,CASE WHEN new.title = '' THEN new.heading ELSE new.title || ' ' || new.heading END
+    WHERE (SELECT status FROM sources WHERE id = new.source_id) = 'indexed';
 END;
 CREATE TRIGGER IF NOT EXISTS sources_status_au AFTER UPDATE OF status ON sources
 WHEN old.status <> new.status
@@ -204,6 +207,7 @@ pub fn open_encrypted_existing(path: &Path, write: bool, key: &[u8; 32]) -> Resu
 fn keyed_connection(path: &Path, flags: OpenFlags, key: &[u8; 32]) -> Result<Connection> {
     no_links(path)?;
     let c = Connection::open_with_flags(path, flags)?;
+    c.busy_timeout(BUSY)?;
     let cipher: String = c.pragma_query_value(None, "cipher_version", |r| r.get(0))?;
     if cipher.is_empty() {
         bail!("SQLCipher is unavailable");
@@ -617,7 +621,12 @@ fn finish_open(mut c: Connection, write: bool) -> Result<Connection> {
             tx.execute_batch(SEARCH_FTS_SQL)?;
             tx.execute_batch("INSERT INTO search_fts(search_fts) VALUES('rebuild');")?;
             if version >= 2 {
-                tx.execute_batch("DROP TABLE IF EXISTS records_fts;")?;
+                tx.execute_batch(
+                    "DROP TRIGGER IF EXISTS records_ai;
+                     DROP TRIGGER IF EXISTS records_ad;
+                     DROP TRIGGER IF EXISTS records_au;
+                     DROP TABLE IF EXISTS records_fts;",
+                )?;
                 tx.execute_batch(crate::records::FTS_SQL)?;
                 tx.execute_batch("INSERT INTO records_fts(records_fts) VALUES('rebuild');")?;
             }
@@ -1115,7 +1124,11 @@ pub(crate) fn filtered_lexical_chunks(
     if let Some(hits) = crate::lexical::filtered_hits(c, q, n, only, except)? {
         return Ok(hits.into_iter().map(|(id, s)| (id, s as f64)).collect());
     }
-    fts5_chunks(c, &match_expr(q), n, only, except, false)
+    let expr = match_expr(q);
+    if expr.is_empty() || n == 0 {
+        return Ok(Vec::new());
+    }
+    fts5_chunks(c, &expr, n, only, except, false)
 }
 /// The FTS5 fallback query: chunk ids with BM25 scores, best first, ties by id. With `visible_only` it also drops what a hit
 /// may not show (private memory, sources not indexed, later copies of duplicate content) before the limit, as hydration
@@ -1128,6 +1141,10 @@ fn fts5_chunks(
     except: Option<&std::collections::HashSet<i64>>,
     visible_only: bool,
 ) -> Result<Vec<(i64, f64)>> {
+    if expr.trim().is_empty() || n == 0 {
+        return Ok(Vec::new());
+    }
+    let limit = i64::try_from(n).unwrap_or(i64::MAX);
     let ids = only.map(serde_json::to_string).transpose()?;
     let excluded = except
         .filter(|ids| !ids.is_empty())
@@ -1142,7 +1159,7 @@ fn fts5_chunks(
         "SELECT rowid,-bm25(search_fts) FROM search_fts WHERE search_fts MATCH ?1 AND (?3 IS NULL OR rowid IN (SELECT value FROM json_each(?3))) AND (?4 IS NULL OR rowid NOT IN (SELECT value FROM json_each(?4))) ORDER BY bm25(search_fts),rowid LIMIT ?2".to_string()
     };
     let mut s = c.prepare(&sql)?;
-    Ok(s.query_map(params![expr, n as i64, ids, excluded], |r| {
+    Ok(s.query_map(params![expr, limit, ids, excluded], |r| {
         Ok((r.get(0)?, r.get(1)?))
     })?
     .collect::<rusqlite::Result<_>>()?)
@@ -1193,7 +1210,7 @@ fn search_with_max(
     let expr = match_expr(q);
     let records = crate::records::search(c, &expr, limit, filters)?;
     if filters.has_record_filters() {
-        return Ok(json!({"mode":"lexical_fts5","results":[],"records":records}));
+        return Ok(json!({"mode":"lexical_fts5","results":[],"records":records,"trust":TRUST}));
     }
     let text_limit = limit - records.len();
     if text_limit == 0 {
@@ -2231,8 +2248,8 @@ mod apple_sqlite_apfs_tests {
 
         // Pre-existing rows rebuilt into external-content FTS5 (only indexed sources) and pass integrity-check.
         conn.execute_batch(
-            "INSERT INTO search_fts(search_fts) VALUES('integrity-check');
-             INSERT INTO records_fts(records_fts) VALUES('integrity-check');",
+            "INSERT INTO search_fts(search_fts, rank) VALUES('integrity-check', 1);
+             INSERT INTO records_fts(records_fts, rank) VALUES('integrity-check', 1);",
         )
         .unwrap();
         assert_eq!(
@@ -2382,8 +2399,8 @@ mod apple_sqlite_apfs_tests {
         );
 
         conn.execute_batch(
-            "INSERT INTO search_fts(search_fts) VALUES('integrity-check');
-             INSERT INTO records_fts(records_fts) VALUES('integrity-check');",
+            "INSERT INTO search_fts(search_fts, rank) VALUES('integrity-check', 1);
+             INSERT INTO records_fts(records_fts, rank) VALUES('integrity-check', 1);",
         )
         .unwrap();
     }
@@ -2487,5 +2504,148 @@ mod apple_sqlite_apfs_tests {
         assert_eq!(rw_version, SCHEMA);
         let st_rw = stats(&rw).unwrap();
         assert_eq!(st_rw["schema"], SCHEMA);
+    }
+
+    #[test]
+    fn chunks_au_source_id_transition_updates_fts_and_passes_integrity_check() {
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join("chunks_au_source_id.db");
+        let conn = open(&db_path, true).unwrap();
+        conn.execute(
+            "INSERT INTO sources(id,root,path,sha256,revision,status,extractor) VALUES(1,'r','a.md','h1',1,'indexed','md'),(2,'r','b.md','h2',1,'deleted','md')",
+            [],
+        )
+        .unwrap();
+        add_chunk(&conn, 1, "H", None, 1, "alpha transition token", "Title").unwrap();
+        assert_eq!(
+            fts5_chunks(&conn, "alpha", 5, None, None, false)
+                .unwrap()
+                .len(),
+            1
+        );
+
+        // Move chunk from indexed source 1 to deleted source 2.
+        conn.execute("UPDATE chunks SET source_id=2 WHERE id=1", [])
+            .unwrap();
+        assert!(
+            fts5_chunks(&conn, "alpha", 5, None, None, false)
+                .unwrap()
+                .is_empty(),
+            "ghost rowid must be removed from search_fts when source_id moves to deleted source"
+        );
+        conn.execute_batch(
+            "INSERT INTO search_fts(search_fts, rank) VALUES('integrity-check', 1);",
+        )
+        .unwrap();
+
+        // Move chunk back from deleted source 2 to indexed source 1.
+        conn.execute("UPDATE chunks SET source_id=1 WHERE id=1", [])
+            .unwrap();
+        assert_eq!(
+            fts5_chunks(&conn, "alpha", 5, None, None, false)
+                .unwrap()
+                .len(),
+            1,
+            "chunk moved back to indexed source must be inserted into search_fts"
+        );
+        conn.execute_batch(
+            "INSERT INTO search_fts(search_fts, rank) VALUES('integrity-check', 1);",
+        )
+        .unwrap();
+    }
+
+    #[test]
+    fn v2_to_v6_migration_drops_old_records_triggers_before_recreating_fts() {
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join("v2_to_v6.db");
+        {
+            let conn = Connection::open(&db_path).unwrap();
+            conn.execute_batch(
+                "CREATE TABLE sources(id INTEGER PRIMARY KEY,root TEXT NOT NULL,path TEXT NOT NULL UNIQUE,sha256 TEXT NOT NULL,revision INTEGER NOT NULL,status TEXT NOT NULL,extractor TEXT NOT NULL);
+                 CREATE TABLE chunks(id INTEGER PRIMARY KEY AUTOINCREMENT,source_id INTEGER NOT NULL REFERENCES sources(id),heading TEXT NOT NULL,page INTEGER,line INTEGER NOT NULL,text TEXT NOT NULL);
+                 CREATE VIRTUAL TABLE search_fts USING fts5(text,heading);
+                 CREATE TABLE records(id INTEGER PRIMARY KEY AUTOINCREMENT,fingerprint TEXT NOT NULL UNIQUE,payload TEXT NOT NULL,payload_sha256 TEXT NOT NULL,status TEXT NOT NULL CHECK(status IN ('proposal','validated','superseded')),revision INTEGER NOT NULL,validation TEXT);
+                 CREATE TABLE record_history(record_id INTEGER NOT NULL,revision INTEGER NOT NULL,snapshot TEXT NOT NULL,PRIMARY KEY(record_id,revision));
+                 CREATE VIRTUAL TABLE records_fts USING fts5(payload);
+                 CREATE TRIGGER records_ai AFTER INSERT ON records BEGIN INSERT INTO records_fts(rowid,payload) VALUES(new.id,new.payload); END;
+                 CREATE TRIGGER records_ad AFTER DELETE ON records BEGIN DELETE FROM records_fts WHERE rowid=old.id; END;
+                 CREATE TRIGGER records_au AFTER UPDATE OF payload ON records BEGIN DELETE FROM records_fts WHERE rowid=old.id; INSERT INTO records_fts(rowid,payload) VALUES(new.id,new.payload); END;
+                 INSERT INTO records(fingerprint,payload,payload_sha256,status,revision) VALUES('fp1','{\"root_cause\":\"oldtrigger\"}','h1','proposal',1);
+                 PRAGMA user_version = 2;",
+            )
+            .unwrap();
+        }
+        let conn = open(&db_path, true).unwrap();
+        // Old v2 records_ad/au used `DELETE FROM records_fts` which fails on external-content FTS5!
+        conn.execute(
+            "UPDATE records SET payload='{\"root_cause\":\"newtrigger\"}' WHERE id=1",
+            [],
+        )
+        .unwrap();
+        conn.execute("DELETE FROM records WHERE id=1", []).unwrap();
+        conn.execute_batch(
+            "INSERT INTO records_fts(records_fts, rank) VALUES('integrity-check', 1);",
+        )
+        .unwrap();
+    }
+
+    #[test]
+    fn search_with_record_filters_includes_trust_field() {
+        let conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch(
+            "CREATE TABLE sources(id INTEGER PRIMARY KEY,root TEXT NOT NULL,path TEXT NOT NULL UNIQUE,sha256 TEXT NOT NULL,revision INTEGER NOT NULL,status TEXT NOT NULL,extractor TEXT NOT NULL);
+             CREATE TABLE chunks(id INTEGER PRIMARY KEY AUTOINCREMENT,source_id INTEGER NOT NULL REFERENCES sources(id),heading TEXT NOT NULL,page INTEGER,line INTEGER NOT NULL,text TEXT NOT NULL,title TEXT NOT NULL DEFAULT '');",
+        )
+        .unwrap();
+        conn.execute_batch(SEARCH_FTS_SQL).unwrap();
+        conn.execute_batch(crate::records::MIGRATION).unwrap();
+        conn.execute_batch(crate::semantic::MIGRATION).unwrap();
+        conn.execute_batch(MEMORY_MIGRATION).unwrap();
+        let filters = crate::records::Filters {
+            status: Some("proposal".into()),
+            ..Default::default()
+        };
+        let out = search(&conn, "anything", 5, &filters).unwrap();
+        assert_eq!(out["trust"], json!(TRUST));
+    }
+
+    #[test]
+    fn lexical_chunks_whitespace_query_and_large_limit_succeed() {
+        let conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch(
+            "CREATE TABLE sources(id INTEGER PRIMARY KEY,root TEXT NOT NULL,path TEXT NOT NULL UNIQUE,sha256 TEXT NOT NULL,revision INTEGER NOT NULL,status TEXT NOT NULL,extractor TEXT NOT NULL);
+             CREATE TABLE chunks(id INTEGER PRIMARY KEY AUTOINCREMENT,source_id INTEGER NOT NULL REFERENCES sources(id),heading TEXT NOT NULL,page INTEGER,line INTEGER NOT NULL,text TEXT NOT NULL,title TEXT NOT NULL DEFAULT '');",
+        )
+        .unwrap();
+        conn.execute_batch(SEARCH_FTS_SQL).unwrap();
+        assert!(lexical_chunks(&conn, "   ", 5).unwrap().is_empty());
+        assert!(
+            lexical_chunks(&conn, "alpha", usize::MAX)
+                .unwrap()
+                .is_empty()
+        );
+    }
+
+    #[cfg(feature = "encryption")]
+    #[test]
+    fn keyed_connection_waits_for_busy_timeout_under_lock() {
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join("enc_busy.db");
+        let key = [0x42u8; 32];
+        {
+            let _c = open_encrypted(&db_path, true, &key).unwrap();
+        }
+        let writer = open_encrypted_existing(&db_path, true, &key).unwrap();
+        writer.execute_batch("BEGIN IMMEDIATE;").unwrap();
+        let db_path_clone = db_path.clone();
+        let handle =
+            std::thread::spawn(move || open_encrypted_existing(&db_path_clone, false, &key));
+        std::thread::sleep(Duration::from_millis(120));
+        writer.execute_batch("COMMIT;").unwrap();
+        let reader = handle.join().unwrap();
+        assert!(
+            reader.is_ok(),
+            "keyed_connection must wait for busy_timeout instead of failing immediately: {reader:?}"
+        );
     }
 }
