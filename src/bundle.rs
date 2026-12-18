@@ -345,15 +345,7 @@ fn install_file(state: &Path, file: &Path, trust: &[String]) -> Result<Value> {
     }
     let db = docs::cache_db_path(state, &m.library, &m.version);
     let dir = db.parent().context("bundle cache path has no parent")?;
-    let lock_path = db.with_extension("install.lock");
-    footnote_core::no_links(&lock_path)?;
-    footnote_core::state::ensure_private_dir(dir)?;
-    let lock = std::fs::OpenOptions::new()
-        .create(true)
-        .truncate(false)
-        .write(true)
-        .open(lock_path)?;
-    lock.lock()?;
+    let _lock = crate::docs::lock_entry(&db)?;
     ensure!(
         !db.exists(),
         "{} {} is already installed",
@@ -772,5 +764,55 @@ mod tests {
             .unwrap_err()
             .to_string();
         assert!(err.contains("does not verify"), "{err}");
+    }
+
+    #[test]
+    fn install_file_uses_unified_docs_entry_lock() {
+        let tmp = tempfile::tempdir().unwrap();
+        let state = tmp.path().join("state");
+        std::fs::create_dir_all(&state).unwrap();
+        let src_db = tmp.path().join("src.db");
+        {
+            let c = crate::app::open(&src_db, true).unwrap();
+            docs::checkpoint_to_single_file(&c).unwrap();
+        }
+        let db_bytes = std::fs::read(&src_db).unwrap();
+        let db_sha256 = hex_lower(&Sha256::digest(&db_bytes));
+
+        let (kp, pk_hex) = pair();
+        let manifest = Manifest {
+            library: "unified-lock-lib".into(),
+            version: "1.0.0".into(),
+            pages: 0,
+            db_sha256,
+            embedding_model: String::new(),
+            licence: "MIT".into(),
+            redistributable: true,
+            site_url: "https://example.com".into(),
+            indexed_unix: 1,
+            key_id: hex_lower(&Sha256::digest(kp.public_key().as_ref())[..8]),
+        };
+        let mj = serde_json::to_vec(&manifest).unwrap();
+        let sig = kp.sign(&signing_payload(&mj));
+        let bundle_path = tmp.path().join("bundle.fnbundle");
+        {
+            use std::io::Write;
+            let mut f = std::fs::File::create(&bundle_path).unwrap();
+            f.write_all(MAGIC).unwrap();
+            f.write_all(&(mj.len() as u32).to_be_bytes()).unwrap();
+            f.write_all(&mj).unwrap();
+            f.write_all(sig.as_ref()).unwrap();
+            f.write_all(&db_bytes).unwrap();
+        }
+        let db = docs::cache_db_path(&state, &manifest.library, &manifest.version);
+        let _ = install_file(&state, &bundle_path, &[pk_hex]).unwrap();
+        assert!(
+            db.with_extension("lock").exists(),
+            "install_file must use unified .lock via docs::lock_entry"
+        );
+        assert!(
+            !db.with_extension("install.lock").exists(),
+            "install_file must not create legacy .install.lock"
+        );
     }
 }

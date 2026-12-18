@@ -177,6 +177,7 @@ fn same_path(a: &Path, b: &Path) -> bool {
 
 /// An exclusive lock on `path`, held until the returned file drops.
 fn lock_file(path: &Path) -> Result<std::fs::File> {
+    footnote_core::no_links(path)?;
     let lock = std::fs::OpenOptions::new()
         .create(true)
         .truncate(false)
@@ -2453,5 +2454,33 @@ mod tests {
             serde_json::from_slice(&std::fs::read(actual_corpora.join(".roots.json")).unwrap())
                 .unwrap();
         assert_eq!(roots.len(), 2, "both roots must be recorded: {roots:?}");
+    }
+
+    #[test]
+    fn lock_file_rejects_symlink_ancestor() {
+        let tmp = tempfile::tempdir().unwrap();
+        let real = tmp.path().join("real");
+        std::fs::create_dir_all(&real).unwrap();
+        let link = tmp.path().join("link");
+        #[cfg(windows)]
+        let linked = std::process::Command::new("cmd")
+            .args(["/C", "mklink", "/J"])
+            .arg(&link)
+            .arg(&real)
+            .output()
+            .is_ok_and(|o| o.status.success());
+        #[cfg(unix)]
+        let linked = std::os::unix::fs::symlink(&real, &link).is_ok();
+        assert!(linked, "must create symlink/junction for test");
+
+        let lock_path = link.join("test.lock");
+        let err =
+            super::lock_file(&lock_path).expect_err("lock_file must reject symlink/junction path");
+        assert!(
+            err.to_string().contains("link") || err.to_string().contains("junction"),
+            "unexpected error: {err}"
+        );
+        #[cfg(windows)]
+        let _ = std::fs::remove_dir(&link);
     }
 }
