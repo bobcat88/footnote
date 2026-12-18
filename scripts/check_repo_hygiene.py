@@ -46,7 +46,7 @@ ALLOWED_TOP_LEVEL_DIRS: frozenset[str] = frozenset(
 DEFAULT_BENCH_BUDGET = 15
 
 RAW_DATA_RE = re.compile(r"\.(?:jsonl|gz)$", re.IGNORECASE)
-DATED_EXPERIMENT_LOG_RE = re.compile(r".+-202[0-9]-\d{2}-\d{2}(?:-[A-Za-z0-9]+)?\.md$")
+DATED_EXPERIMENT_LOG_RE = re.compile(r".+-202[0-9]-\d{2}-\d{2}(?:-[A-Za-z0-9]+)?(?:_\(\d+\))?\.md$")
 ONE_OFF_SCRIPT_RE = re.compile(r".+_(?:trial|replay)\.py$")
 FENCE_RE = re.compile(r"^[ \t]*(`{3,}|~{3,})")
 INLINE_LINK_RE = re.compile(r"!?\[[^\[\]]*\]\(([^)\r\n]+)\)")

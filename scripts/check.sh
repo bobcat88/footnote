@@ -57,7 +57,7 @@ launcher_changed() {
 
 cargo fmt --all --check
 cargo fmt --manifest-path apps/launcher/src-tauri/Cargo.toml --check
-cargo_retry cargo clippy --manifest-path apps/launcher/src-tauri/Cargo.toml --all-targets -- -D warnings
+cargo_retry cargo clippy --locked --manifest-path apps/launcher/src-tauri/Cargo.toml --all-targets -- -D warnings
 # The optional GGUF runtime (#458) is outside the workspace: its formatting is checked here; building it needs CMake and a C++
 # toolchain, so its clippy and tests run where it is built (crates/gguf-runtime/Cargo.toml, CI release jobs).
 cargo fmt --manifest-path crates/gguf-runtime/Cargo.toml --check
@@ -241,7 +241,7 @@ else
 fi
 PYX="${PY:-$PY_SYS}"
 if [[ -n $PYX ]]; then
-  "$PYX" -c 'import ast; from pathlib import Path; files=list(Path("tools").glob("*.py"))+list(Path("scripts").glob("*.py"));[ast.parse(p.read_text(encoding="utf-8"),filename=str(p)) for p in files];print("Python AST checked:",len(files))'
+  "$PYX" -c 'import ast; from pathlib import Path; files=list(Path("tools").rglob("*.py"))+list(Path("scripts").rglob("*.py"));[ast.parse(p.read_text(encoding="utf-8"),filename=str(p)) for p in files];print("Python AST checked:",len(files))'
   "$PYX" scripts/check_repo_hygiene.py --strict
   "$PYX" scripts/check_wiki.py
   "$PYX" -m unittest discover -s scripts -p "test_*.py"

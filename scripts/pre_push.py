@@ -60,7 +60,7 @@ def main():
     head = git("rev-parse", "HEAD")
     dirty = bool(git("status", "--porcelain"))
     passed = passed_trees()
-    skip = bool(os.environ.get("FOOTNOTE_SKIP_CHECK"))
+    skip = os.environ.get("FOOTNOTE_SKIP_CHECK", "").strip().lower() not in ("", "0", "false", "no")
     worst = 0
     for line in sys.stdin:
         parts = line.split()
@@ -69,7 +69,7 @@ def main():
         sha = parts[1]
         commit = git("rev-parse", f"{sha}^{{commit}}")
         base = git("merge-base", "origin/main", commit)
-        changed = [p for p in git("diff", "--name-only", "-z", base, commit).split("\0") if p]
+        changed = [p for p in git("diff", "--name-only", "--no-renames", "-z", base, commit).split("\0") if p]
         behind = subprocess.run(["git", "merge-base", "--is-ancestor", "origin/main", commit]).returncode != 0
         code, msg = decide(commit, changed=changed, behind_main=behind, tree=git("rev-parse", f"{commit}^{{tree}}"),
                            passed=passed, head=head, dirty=dirty, skip_requested=skip)

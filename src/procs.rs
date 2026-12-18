@@ -234,9 +234,9 @@ unsafe fn command_line(process: windows_sys::Win32::Foundation::HANDLE) -> Optio
         };
         if status >= 0 {
             // UNICODE_STRING { u16 Length (bytes); u16 MaximumLength; PWSTR Buffer }, the characters right after it.
-            let bytes =
-                (u16::from_le_bytes([buf[0], buf[1]]) as usize).min(buf.len().saturating_sub(16));
             let offset = std::mem::size_of::<usize>() * 2; // the text follows the 16-byte header (8 on 32-bit)
+            let bytes = (u16::from_le_bytes([buf[0], buf[1]]) as usize)
+                .min(buf.len().saturating_sub(offset));
             let text: Vec<u16> = buf[offset..offset + bytes]
                 .as_chunks::<2>()
                 .0

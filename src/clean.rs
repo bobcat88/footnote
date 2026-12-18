@@ -313,7 +313,7 @@ fn find_code_db(state: &Path, root: &Path, explicit: Option<&Path>) -> Option<st
         return (footnote_core::no_links(p).is_ok() && p.is_file()).then(|| p.to_path_buf());
     }
     #[cfg(feature = "code")]
-    if let Ok(direct) = crate::app::code_db_in(state, root)
+    if let Ok(direct) = crate::app::resolve_code_db_in(state, root)
         && footnote_core::no_links(&direct).is_ok()
         && direct.is_file()
     {
@@ -786,7 +786,7 @@ fn apply_retirements(
     mut st: Value,
     next: Cursors,
 ) -> Result<Applied> {
-    let cap = live_len * CAP_PERCENT / 100;
+    let cap = (live_len * CAP_PERCENT / 100).max(1);
     let over_cap = picks.len() + merge_sources > cap;
     let retired = if run.dry_run { 0 } else { picks.len().min(cap) };
     if retired > 0 {
@@ -1258,8 +1258,9 @@ fn review_merges(state: &Path, settings: &Value, picks: &[String]) -> Result<Val
     report["failed"] = json!(failed);
     if !deferred_groups.is_empty() {
         report["would_merge"] = json!(describe_groups(&deferred_groups));
+    } else {
+        let _ = std::fs::remove_file(proposal_file(state));
     }
-    let _ = std::fs::remove_file(proposal_file(state));
     Ok(report)
 }
 
@@ -1462,21 +1463,32 @@ fn run_prompt_cmd(mut cmd: Command, label: &str, prompt: &str) -> Result<String>
     let mut child = cmd
         .spawn()
         .with_context(|| format!("cannot start {label}"))?;
-    child
-        .stdin
-        .take()
-        .context("no stdin")?
-        .write_all(prompt.as_bytes())?;
+    let write_res = match child.stdin.take() {
+        Some(mut stdin) => stdin.write_all(prompt.as_bytes()),
+        None => {
+            footnote_core::kill_process_tree(&mut child);
+            bail!("no stdin");
+        }
+    };
+    if let Err(e) = write_res {
+        footnote_core::kill_process_tree(&mut child);
+        return Err(e.into());
+    }
     // Read stdout on a thread so a large answer cannot fill the pipe while we wait.
-    let mut stdout = child.stdout.take().context("no stdout")?;
+    let mut stdout = match child.stdout.take() {
+        Some(s) => s,
+        None => {
+            footnote_core::kill_process_tree(&mut child);
+            bail!("no stdout");
+        }
+    };
     let reader = std::thread::spawn(move || {
         let mut s = String::new();
         let _ = std::io::Read::read_to_string(&mut stdout, &mut s);
         s
     });
     let Some(status) = child.wait_timeout(TIMEOUT)? else {
-        let _ = child.kill();
-        let _ = child.wait();
+        footnote_core::kill_process_tree(&mut child);
         bail!("{label} timed out after {} minutes", TIMEOUT.as_secs() / 60);
     };
     let stdout = reader.join().unwrap_or_default();

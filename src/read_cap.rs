@@ -194,8 +194,11 @@ fn same_path(a: &Path, b: &Path) -> bool {
     }
     #[cfg(windows)]
     {
-        a.to_string_lossy()
-            .eq_ignore_ascii_case(&b.to_string_lossy())
+        let sa = a.to_string_lossy();
+        let sb = b.to_string_lossy();
+        let sa = sa.strip_prefix(r"\\?\").unwrap_or(&sa);
+        let sb = sb.strip_prefix(r"\\?\").unwrap_or(&sb);
+        sa.eq_ignore_ascii_case(sb)
     }
     #[cfg(not(windows))]
     {

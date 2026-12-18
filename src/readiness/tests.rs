@@ -751,8 +751,8 @@ fn src_bin_visible_and_tests_present_filters_non_test_files() {
     write_file(dir.path(), "tests/.gitkeep", "");
 
     let ctx = Ctx::open(dir.path()).unwrap();
-    assert!(ctx.files.iter().any(|(p, _)| p == "src/bin/tool.rs"));
-    assert!(!ctx.files.iter().any(|(p, _)| p == "bin/generated.rs"));
+    assert!(ctx.files().iter().any(|(p, _)| p == "src/bin/tool.rs"));
+    assert!(!ctx.files().iter().any(|(p, _)| p == "bin/generated.rs"));
 
     let size_res = check_source_size_bounded(&ctx);
     assert!(
@@ -1009,7 +1009,7 @@ fn symlinks_outside_root_and_symlinked_gitdir_are_rejected() {
     assert!(!readme.passed, "symlinked README must not pass");
     let ctx = Ctx::open(repo.path()).unwrap();
     assert!(
-        !ctx.files.iter().any(|(p, _)| p.starts_with("linked_dir")),
+        !ctx.files().iter().any(|(p, _)| p.starts_with("linked_dir")),
         "symlinked dir must not appear in inventory"
     );
 
@@ -1063,7 +1063,7 @@ fn windows_junction_target_child_and_gitdir_are_rejected() {
 
     let ctx = Ctx::open(repo.path()).unwrap();
     assert!(
-        !ctx.files.iter().any(|(p, _)| p.starts_with("linked_dir")),
+        !ctx.files().iter().any(|(p, _)| p.starts_with("linked_dir")),
         "junctioned child dir must not appear in inventory"
     );
 

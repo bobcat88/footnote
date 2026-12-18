@@ -538,7 +538,7 @@ fn assess(path: &Path) -> Result<Report> {
     let total = u32::try_from(criteria.len()).unwrap_or(u32::MAX);
     let passed = u32::try_from(criteria.iter().filter(|c| c.passed).count()).unwrap_or(u32::MAX);
     let failed = total.saturating_sub(passed);
-    let files_scanned = u32::try_from(ctx.files.len()).unwrap_or(u32::MAX);
+    let files_scanned = u32::try_from(ctx.files().len()).unwrap_or(u32::MAX);
 
     let next = criteria
         .iter()
@@ -561,7 +561,7 @@ fn assess(path: &Path) -> Result<Report> {
             failed,
             total,
             files_scanned,
-            truncated: ctx.truncated || ctx.reads_truncated.get(),
+            truncated: ctx.truncated() || ctx.reads_truncated.get(),
             git,
             code_graph,
             next,

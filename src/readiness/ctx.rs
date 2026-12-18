@@ -77,8 +77,7 @@ const MANIFESTS: &[&str] = &[
 pub(super) struct Ctx {
     pub(super) target: PathBuf,
     pub(super) root: PathBuf,
-    pub(super) files: Vec<(String, u64)>,
-    pub(super) truncated: bool,
+    inventory: OnceCell<(Vec<(String, u64)>, bool)>,
     reads: Cell<usize>,
     pub(super) reads_truncated: Cell<bool>,
     cache: RefCell<BTreeMap<String, Option<Rc<str>>>>,
@@ -101,12 +100,10 @@ impl Ctx {
             bail!("not a directory: {}", target.display());
         }
         let root = std::fs::canonicalize(&abs)?;
-        let (files, truncated) = walk_inventory(&root);
         Ok(Self {
             target: target.to_path_buf(),
             root,
-            files,
-            truncated,
+            inventory: OnceCell::new(),
             reads: Cell::new(0),
             reads_truncated: Cell::new(false),
             cache: RefCell::new(BTreeMap::new()),
@@ -281,6 +278,18 @@ impl Ctx {
             }
         }
         None
+    }
+
+    pub(super) fn inventory(&self) -> &(Vec<(String, u64)>, bool) {
+        self.inventory.get_or_init(|| walk_inventory(&self.root))
+    }
+
+    pub(super) fn files(&self) -> &[(String, u64)] {
+        &self.inventory().0
+    }
+
+    pub(super) fn truncated(&self) -> bool {
+        self.inventory().1
     }
 
     pub(super) fn git(&self) -> &GitFacts {

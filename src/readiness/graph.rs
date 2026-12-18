@@ -92,6 +92,7 @@ pub(super) fn query_code_graph_at(ctx: &Ctx, db: &Path) -> (&'static str, Findin
 
     let mut hashes: BTreeMap<String, Option<String>> = BTreeMap::new();
     let mut first_stale: Option<String> = None;
+    let mut first_verified: Option<(String, String, i64)> = None;
     let mut hash_cap_hit = false;
 
     loop {
@@ -140,34 +141,19 @@ pub(super) fn query_code_graph_at(ctx: &Ctx, db: &Path) -> (&'static str, Findin
             continue;
         }
         let span = end_line - line + 1;
-        let ev = Some(format!("{path}:{line}"));
+        let ev = format!("{path}:{line}");
         if span > FUNCTION_LINES_LIMIT {
             return (
                 "used",
                 Finding::fail(
-                    ev,
+                    Some(ev),
                     format!("function `{name}` spans {span} lines (limit {FUNCTION_LINES_LIMIT})"),
                 ),
             );
         }
-        if let Some(stale_path) = first_stale {
-            return (
-                "used",
-                Finding::fail(
-                    None,
-                    format!("code graph is stale for `{stale_path}`; re-run footnote code-index"),
-                ),
-            );
+        if first_verified.is_none() {
+            first_verified = Some((ev, name, span));
         }
-        return (
-            "used",
-            Finding::pass(
-                ev,
-                format!(
-                    "longest verified function `{name}` spans {span} lines (limit {FUNCTION_LINES_LIMIT})"
-                ),
-            ),
-        );
     }
 
     if let Some(stale_path) = first_stale {
@@ -176,6 +162,17 @@ pub(super) fn query_code_graph_at(ctx: &Ctx, db: &Path) -> (&'static str, Findin
             Finding::fail(
                 None,
                 format!("code graph is stale for `{stale_path}`; re-run footnote code-index"),
+            ),
+        );
+    }
+    if let Some((ev, name, span)) = first_verified {
+        return (
+            "used",
+            Finding::pass(
+                Some(ev),
+                format!(
+                    "longest verified function `{name}` spans {span} lines (limit {FUNCTION_LINES_LIMIT})"
+                ),
             ),
         );
     }
@@ -198,7 +195,7 @@ pub(super) fn query_code_graph_at(ctx: &Ctx, db: &Path) -> (&'static str, Findin
 
 #[cfg(feature = "code")]
 pub(super) fn query_code_graph(ctx: &Ctx) -> (&'static str, Finding) {
-    let Ok(db) = crate::app::code_db(&ctx.target) else {
+    let Ok(db) = crate::app::resolve_code_db(&ctx.target) else {
         return (
             "absent",
             Finding::fail(None, "no code graph found for this repository"),

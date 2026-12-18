@@ -303,13 +303,13 @@ pub(super) fn is_test_path(rel: &str) -> bool {
 
 pub(super) fn check_tests_present(ctx: &Ctx) -> Finding {
     if let Some((rel, _)) = ctx
-        .files
+        .files()
         .iter()
         .find(|(rel, size)| *size > 0 && is_test_path(rel))
     {
         return Finding::pass(Some(cite(rel, 1)), format!("test file `{rel}` present"));
     }
-    if ctx.truncated
+    if ctx.truncated()
         && let Some(rel) = ctx.probe_root_test_file(is_test_path)
     {
         return Finding::pass(Some(cite(&rel, 1)), format!("test file `{rel}` present"));
@@ -776,7 +776,7 @@ pub(super) fn check_source_size_bounded(ctx: &Ctx) -> Finding {
     let mut over_count = 0usize;
     let mut largest: Option<(&str, u64)> = None;
 
-    for (rel, size) in &ctx.files {
+    for (rel, size) in ctx.files() {
         let Some(ext) = Path::new(rel).extension().and_then(|e| e.to_str()) else {
             continue;
         };
@@ -798,7 +798,7 @@ pub(super) fn check_source_size_bounded(ctx: &Ctx) -> Finding {
     let Some((best_rel, best_size)) = largest else {
         return Finding::fail(None, "no source files found");
     };
-    let suffix = if ctx.truncated {
+    let suffix = if ctx.truncated() {
         " (inventory truncated)"
     } else {
         ""
