@@ -213,7 +213,7 @@ pub(super) fn recall_local(
     let mut v = crate::memory::recall(&c, query, Some(project), limit, &[], &tags)?;
     if !anchors.is_empty() {
         let anchored = crate::memory::anchored_in_scope(&c, anchors, Some(project), limit)?;
-        crate::mcp::merge_anchored(&mut v, anchored);
+        crate::mcp::merge_anchored(&c, &mut v, anchored, &tags, None, limit)?;
     }
     Ok(v)
 }

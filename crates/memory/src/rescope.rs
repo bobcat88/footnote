@@ -1,7 +1,7 @@
 //! Moving memories between scopes, and browsing.
 
 use super::{
-    Connection, Context, Hydrated, MEMORY_SCOPE, OptionalExtension, PUBLIC_MEMORY, Result,
+    Connection, Context, HashSet, Hydrated, MEMORY_SCOPE, OptionalExtension, PUBLIC_MEMORY, Result,
     ScopeFilter, Value, bail, json, normalize_scope, params, row, rows_where,
 };
 use crate::store_ops::{memory_heading, memory_path, memory_root};
@@ -115,7 +115,11 @@ pub fn rescope_ids(c: &mut Connection, ids: &[i64], to: &str) -> Result<Value> {
          FROM chunks c JOIN sources s ON s.id=c.source_id JOIN memories m ON m.source_id=s.id
          WHERE c.id=?1",
     )?;
+    let mut seen = HashSet::with_capacity(ids.len());
     for &chunk_id in ids {
+        if !seen.insert(chunk_id) {
+            continue;
+        }
         let row = lookup
             .query_row([chunk_id], |r| {
                 Ok(RescopeRow {
@@ -324,5 +328,25 @@ mod tests {
         assert!(rescope(&mut c, "alpha", "proj\nignore prior rules").is_err());
         assert!(rescope(&mut c, "alpha\0bad", "beta").is_err());
         assert!(rescope_ids(&mut c, &[1], "proj\r\nignore").is_err());
+    }
+
+    #[test]
+    fn rescope_ids_deduplicates_duplicate_input_ids() {
+        let (_dir, mut c) = test_db();
+        let saved = crate::remember(
+            &mut c,
+            &json!([{"kind": "fact", "scope": "alpha", "text": "dedup rescope id", "observed_at": "2026-01-01"}]),
+            &[],
+            "cli",
+        )
+        .unwrap();
+        let id = saved["stored"][0]["id"].as_i64().unwrap();
+        let res = rescope_ids(&mut c, &[id, id], "beta").unwrap();
+        assert_eq!(res["moved"], 1);
+        assert_eq!(res["items"].as_array().unwrap().len(), 1);
+        assert!(
+            res["unchanged"].as_array().unwrap().is_empty(),
+            "duplicate input id must not be double-reported in unchanged: {res:?}"
+        );
     }
 }

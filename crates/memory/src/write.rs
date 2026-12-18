@@ -14,11 +14,35 @@ use crate::store_ops::{
     MemoryRecord, RecurrenceState, agent_memory_source, ensure_write_tables, write_memory_tx,
 };
 
+fn is_combining_diacritic(c: char) -> bool {
+    matches!(
+        c,
+        '\u{0300}'..='\u{036F}'
+            | '\u{1AB0}'..='\u{1AFF}'
+            | '\u{1DC0}'..='\u{1DFF}'
+            | '\u{20D0}'..='\u{20FF}'
+            | '\u{FE20}'..='\u{FE2F}'
+    )
+}
+
 fn norm_tokens(text: &str) -> Vec<String> {
-    text.split(|c: char| !c.is_alphanumeric())
-        .filter(|w| !w.is_empty())
-        .map(str::to_lowercase)
-        .collect()
+    let mut out = Vec::new();
+    let mut cur = String::new();
+    for c in text.chars() {
+        if c.is_alphanumeric() {
+            for lc in c.to_lowercase() {
+                cur.push(lc);
+            }
+        } else if is_combining_diacritic(c) {
+            continue;
+        } else if !cur.is_empty() {
+            out.push(std::mem::take(&mut cur));
+        }
+    }
+    if !cur.is_empty() {
+        out.push(cur);
+    }
+    out
 }
 
 fn is_stopword_for_dedup(w: &str) -> bool {
@@ -765,7 +789,8 @@ impl<'a> SaveBatch<'a> {
             retire(tx, old, "superseded")?;
             self.indexed_changed = true;
             remove_dedup_candidates(&mut self.dedup_candidates, &[old]);
-            if let Some(old_chunk) = superseded_chunk {
+            if let Some(old_chunk) = self.active_sources.remove(&old).or(superseded_chunk) {
+                self.active_saved.retain(|(_, cid, _)| *cid != old_chunk);
                 self.exclude_ids.insert(old_chunk);
             }
         }
@@ -1338,5 +1363,84 @@ mod meta_tag_guard_tests {
             )
             .unwrap();
         assert_eq!(pref_status, "pending");
+    }
+
+    #[test]
+    fn nfd_diacritics_match_dedup_fts_query() {
+        let (_dir, mut c) = test_db();
+        let first = json!([{
+            "kind": "fact",
+            "scope": "alpha",
+            "text": "Use Re\u{0301}sume\u{0301}Parser for UTF8 text data in core",
+            "observed_at": "2026-12-01",
+        }]);
+        let r1 = remember(&mut c, &first, &[], "cli").unwrap();
+        assert_eq!(r1["stored"].as_array().unwrap().len(), 1);
+
+        let second = json!([{
+            "kind": "fact",
+            "scope": "alpha",
+            "text": "Use Re\u{0301}sume\u{0301}Parser for UTF8 text data on core",
+            "observed_at": "2026-12-01",
+        }]);
+        let r2 = remember(&mut c, &second, &[], "mcp").unwrap();
+        assert_eq!(
+            r2["duplicates"].as_u64().unwrap(),
+            1,
+            "NFD near-duplicate should match FTS5 unicode61: {r2:?}"
+        );
+    }
+
+    #[test]
+    fn same_batch_supersession_removes_old_from_active_sources() {
+        let (_dir, mut c) = test_db();
+        let saved = remember(
+            &mut c,
+            &json!([{"kind": "fact", "scope": "alpha", "text": "old fact to supersede", "observed_at": "2026-12-01"}]),
+            &[],
+            "cli",
+        )
+        .unwrap();
+        let old_chunk = saved["stored"][0]["id"].as_i64().unwrap();
+        let old_src: i64 = c
+            .query_row(
+                "SELECT source_id FROM chunks WHERE id=?1",
+                [old_chunk],
+                |r| r.get(0),
+            )
+            .unwrap();
+
+        let tx = c.transaction().unwrap();
+        let mut state = SaveBatch::new(&tx, "cli", None);
+        state.active_sources.insert(old_src, old_chunk);
+        state.active_saved.push((0, old_chunk, "alpha".to_string()));
+        state
+            .save(
+                &tx,
+                RememberItem {
+                    text: "new fact superseding old",
+                    kind: "fact",
+                    scope: "alpha".to_string(),
+                    routed_from: None,
+                    observed: "2026-12-02",
+                    session: None,
+                    tags: vec![],
+                    anchors: vec![],
+                    supersedes: Some((old_src, old_chunk)),
+                    supersedes_guarded: false,
+                },
+            )
+            .unwrap();
+        assert!(
+            !state.active_sources.contains_key(&old_src),
+            "superseded source must be removed from active_sources"
+        );
+        assert!(
+            state
+                .active_saved
+                .iter()
+                .all(|(_, cid, _)| *cid != old_chunk),
+            "superseded chunk must be removed from active_saved"
+        );
     }
 }

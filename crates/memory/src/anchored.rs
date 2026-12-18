@@ -575,22 +575,20 @@ fn fts_fallback(
          WHERE search_fts MATCH ?1
            AND {}
            AND m.kind='fix'
-         ORDER BY m.observed_at DESC, ch.id DESC
-         LIMIT 20",
+         ORDER BY m.observed_at DESC, ch.id DESC",
         live_where(ScopeFilter::GlobalOrOptional("?2"))
     ))?;
-    let rows = match stmt.query_map(params![fts_query, scoped_project], |r| {
-        Ok((
-            r.get::<_, i64>(0)?,
-            r.get::<_, String>(1)?,
-            r.get::<_, String>(2)?,
-            r.get::<_, String>(3)?,
-            r.get::<_, String>(4)?,
-        ))
-    }) {
-        Ok(r) => r.collect::<rusqlite::Result<Vec<_>>>()?,
-        Err(_) => return Ok(vec![]),
-    };
+    let rows: Vec<(i64, String, String, String, String)> = stmt
+        .query_map(params![fts_query, scoped_project], |r| {
+            Ok((
+                r.get::<_, i64>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, String>(2)?,
+                r.get::<_, String>(3)?,
+                r.get::<_, String>(4)?,
+            ))
+        })?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
     struct FallbackHit {
         score: u32,
         observed_at: String,
@@ -671,11 +669,23 @@ pub fn anchored_under(
     if !has_anchors(c)? {
         return Ok((0, vec![]));
     }
+    let under_raw = under.trim().replace('\\', "/");
+    if under_raw.is_empty() {
+        return Ok((0, vec![]));
+    }
+    let under_trimmed = under_raw.trim_start_matches("./").trim_end_matches('/');
+    let under_norm = if under_raw == "./" || under_trimmed == "." {
+        "."
+    } else if under_trimmed.is_empty() {
+        return Ok((0, vec![]));
+    } else {
+        under_trimmed
+    };
     let project = project.map(normalize_scope);
     let scope = live_where(ScopeFilter::GlobalOrOptional("?1"));
     let from = "FROM memory_anchors a JOIN sources s ON s.id=a.source_id JOIN memories m ON m.source_id=s.id
          JOIN chunks ch ON ch.source_id=s.id";
-    let (filter, mut args): (&str, Vec<rusqlite::types::Value>) = if under == "." {
+    let (filter, mut args): (&str, Vec<rusqlite::types::Value>) = if under_norm == "." {
         // SQL cannot tell `Cargo.toml` or `Makefile` from `Pool.new`; the sweep's classifier can, on the few distinct candidates.
         let mut q = c.prepare_cached(&format!(
             "SELECT DISTINCT a.anchor {from} WHERE {scope}
@@ -696,9 +706,9 @@ pub fn anchored_under(
         (
             "(a.anchor = ?2 OR (a.anchor COLLATE NOCASE >= ?3 AND a.anchor COLLATE NOCASE < ?4))",
             vec![
-                under.to_string().into(),
-                format!("{under}/").into(),
-                format!("{under}0").into(),
+                under_norm.to_string().into(),
+                format!("{under_norm}/").into(),
+                format!("{under_norm}0").into(),
             ],
         )
     };
@@ -920,6 +930,72 @@ mod tests {
         assert_eq!(hits[1]["kind"], "fix", "{hits:?}");
         assert_eq!(hits[2]["kind"], "fact", "{hits:?}");
         assert_eq!(hits[0]["match"], "anchor", "{hits:?}");
+        Ok(())
+    }
+
+    #[test]
+    fn anchored_under_normalizes_trailing_slash_dot_slash_and_backslash() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let mut c = footnote_search::store::open(&dir.path().join("mem.db"), true)?;
+        remember(
+            &mut c,
+            &json!([
+                {"text": "Memory in src/main.rs.", "kind": "fact", "scope": "proj", "observed_at": "2026-12-01", "code": ["src/main.rs"]},
+                {"text": "Memory in root Cargo.toml.", "kind": "fact", "scope": "proj", "observed_at": "2026-12-01", "code": ["Cargo.toml"]},
+            ]),
+            &[],
+            "cli",
+        )?;
+        for q in ["src", "src/", "./src", "./src/", "src\\", ".\\src\\"] {
+            let (n, hits) = anchored_under(&c, q, Some("proj"), 10)?;
+            assert_eq!(n, 1, "query {q:?} should match src/main.rs");
+            assert_eq!(hits.len(), 1, "query {q:?}");
+        }
+        let (n_root, root_hits) = anchored_under(&c, "./", Some("proj"), 10)?;
+        assert_eq!(n_root, 1);
+        assert_eq!(root_hits.len(), 1);
+        Ok(())
+    }
+
+    #[test]
+    fn fts_fallback_does_not_drop_tier1_match_past_20_non_tier1_hits() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let mut c = footnote_search::store::open(&dir.path().join("mem.db"), true)?;
+        let mut items = vec![json!({
+            "text": "Fixed clippy::unwrap_used in parser",
+            "kind": "fix",
+            "scope": "proj",
+            "observed_at": "2026-11-01",
+        })];
+        for i in 0..25 {
+            items.push(json!({
+                "text": format!("Fix #{i}: avoid unwrap_used in handler"),
+                "kind": "fix",
+                "scope": "proj",
+                "observed_at": "2026-12-01",
+            }));
+        }
+        remember(&mut c, &Value::Array(items), &[], "cli")?;
+        // Force un-backfilled legacy path by clearing memory_anchors.
+        c.execute("DELETE FROM memory_anchors", [])?;
+        let hits = match_error_signatures(
+            &c,
+            &["err:lint:clippy::unwrap_used".to_string()],
+            &[],
+            Some("proj"),
+            5,
+        )?;
+        assert_eq!(
+            hits.len(),
+            1,
+            "expected older Tier-1 match to survive past 20 non-Tier-1 FTS hits: {hits:?}"
+        );
+        assert!(
+            hits[0]["text"]
+                .as_str()
+                .unwrap()
+                .contains("clippy::unwrap_used")
+        );
         Ok(())
     }
 }
