@@ -218,12 +218,6 @@ pub(crate) fn status_with_conn(
     (state, total)
 }
 
-/// Whether the cached corpus at `db` has every vector.
-#[cfg(feature = "code")]
-pub(crate) fn is_ready(state: &Path, db: &Path) -> bool {
-    status(db, &now(state)).0 == "ready"
-}
-
 pub(crate) fn chunk_count(db: &Path) -> i64 {
     crate::app::open(db, false)
         .ok()

@@ -285,9 +285,10 @@ pub(super) fn related_now(name: &str, files: &[String], limit: usize, with_libra
     let memory: Vec<Value> = Vec::new();
     #[cfg(feature = "library")]
     let library: Vec<Value> = if with_library && on(&state, "library") {
+        let mut probe = Presence::default();
         corpora(&state)
             .iter()
-            .filter(|db| db.exists())
+            .filter(|db| probe.of(db) == Some(true))
             .filter_map(|db| words(db).ok())
             .flatten()
             .take(limit)
@@ -389,20 +390,30 @@ pub(super) fn not_built(product: &str) -> Value {
 /// hashing model files on every corpus when a corpus has no vectors from the configured models.
 #[cfg(any(feature = "memory", feature = "library"))]
 pub(super) struct SearchModels {
-    pub(super) configured: Vec<crate::semantic::ResolvedModel>,
+    pub(super) configured_dirs: Vec<PathBuf>,
+    pub(super) configured: std::sync::OnceLock<Vec<crate::semantic::ResolvedModel>>,
     pub(super) installed_dirs: Vec<PathBuf>,
     pub(super) installed: std::sync::OnceLock<Vec<crate::semantic::ResolvedModel>>,
 }
 
 #[cfg(any(feature = "memory", feature = "library"))]
 impl SearchModels {
+    fn configured(&self) -> &[crate::semantic::ResolvedModel] {
+        self.configured.get_or_init(|| {
+            self.configured_dirs
+                .iter()
+                .filter_map(|p| crate::semantic::resolve(p).ok())
+                .collect()
+        })
+    }
+
     fn installed(&self) -> &[crate::semantic::ResolvedModel] {
         self.installed.get_or_init(|| {
             self.installed_dirs
                 .iter()
                 .filter_map(|p| {
                     // Reuse already-resolved configured model when paths match to avoid re-reading manifest.json.
-                    if let Some(existing) = self.configured.iter().find(|(cp, _, _)| cp == p) {
+                    if let Some(existing) = self.configured().iter().find(|(cp, _, _)| cp == p) {
                         Some(existing.clone())
                     } else {
                         crate::semantic::resolve(p).ok()
@@ -435,7 +446,7 @@ pub(super) fn models_for(
     if !has_any_embeddings(c) {
         return Vec::new();
     }
-    let preferred = crate::semantic::embedded_among(c, &models.configured);
+    let preferred = crate::semantic::embedded_among(c, models.configured());
     if !preferred.is_empty() || is_memory {
         return preferred;
     }
@@ -446,12 +457,11 @@ pub(super) fn models_for(
 /// deferring manifest hashing of non-configured installed models until a corpus actually falls back to them.
 #[cfg(any(feature = "memory", feature = "library"))]
 pub(super) fn resolve_search_models(state: &Path) -> SearchModels {
-    let configured: Vec<crate::semantic::ResolvedModel> = crate::models::in_use(state)
+    let configured_dirs: Vec<PathBuf> = crate::models::in_use(state)
         .unwrap_or_default()
         .into_iter()
         .map(PathBuf::from)
         .filter(|p| p.join("manifest.json").is_file())
-        .filter_map(|p| crate::semantic::resolve(&p).ok())
         .collect();
     let mut installed_dirs: Vec<PathBuf> = std::fs::read_dir(crate::models::models_dir(state))
         .ok()
@@ -462,7 +472,8 @@ pub(super) fn resolve_search_models(state: &Path) -> SearchModels {
         .collect();
     installed_dirs.sort();
     SearchModels {
-        configured,
+        configured_dirs,
+        configured: std::sync::OnceLock::new(),
         installed_dirs,
         installed: std::sync::OnceLock::new(),
     }
@@ -669,11 +680,11 @@ pub(super) fn library(
             .sum();
         // FOOTNOTE_NO_LIVE_FETCH=1 or `library.crawler_enabled = false` keeps search strictly offline.
         if std::env::var_os("FOOTNOTE_NO_LIVE_FETCH").is_none()
-            && crate::docs::crawler_enabled(state)
             && may_rescue(list.len(), hits, limit)
             && found
                 .iter()
                 .all(|(_, r)| r.as_ref().is_ok_and(|h| crate::miss::weak(query, h)))
+            && crate::docs::crawler_enabled(state)
         {
             let mut tried = 0;
             for (db, r) in &mut found {

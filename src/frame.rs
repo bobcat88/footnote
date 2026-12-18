@@ -109,6 +109,7 @@ fn cached(libs: &[String]) -> (usize, usize) {
                 .map(|e| &e.2)
                 .collect::<Vec<_>>()
         };
+        let cur = crate::docs::now_with_queue(&state, false);
         // One match per library, and one readiness check per docs db even when several libraries share it.
         let mut checked: std::collections::HashMap<&_, bool> = std::collections::HashMap::new();
         let (mut have, mut ready) = (0, 0);
@@ -121,7 +122,7 @@ fn cached(libs: &[String]) -> (usize, usize) {
             let any = dbs.into_iter().any(|db| {
                 *checked
                     .entry(db)
-                    .or_insert_with(|| crate::docs::is_ready(&state, db))
+                    .or_insert_with(|| crate::docs::status(db, &cur).0 == "ready")
             });
             ready += usize::from(any);
         }

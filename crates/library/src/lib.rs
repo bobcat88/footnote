@@ -449,9 +449,9 @@ fn load_known(
     };
     let has_stats = has_table(c, "source_stats")?;
     let known_sql = if has_stats {
-        "SELECT s.id,s.path,s.sha256,s.extractor,t.size,t.mtime_ns,t.aux_ns,t.hashed_at_ns FROM sources s LEFT JOIN source_stats t ON t.source_id=s.id WHERE s.status='indexed'"
+        "SELECT s.id,s.path,s.sha256,s.extractor,t.size,t.mtime_ns,t.aux_ns,t.hashed_at_ns FROM sources s LEFT JOIN source_stats t ON t.source_id=s.id WHERE s.status IN ('indexed','empty')"
     } else {
-        "SELECT id,path,sha256,extractor,NULL,NULL,NULL,NULL FROM sources WHERE status='indexed'"
+        "SELECT id,path,sha256,extractor,NULL,NULL,NULL,NULL FROM sources WHERE status IN ('indexed','empty')"
     };
     let mut known = std::collections::HashMap::new();
     let mut s = c.prepare(known_sql)?;
@@ -1072,8 +1072,8 @@ mod tests {
             &mut |_, _| {},
         )
         .unwrap();
-        assert_eq!(second["unchanged"], 14);
-        assert_eq!(second["hashed"], 1); // empty.txt has status='empty', so re-checked
+        assert_eq!(second["unchanged"], 15);
+        assert_eq!(second["hashed"], 1); // empty.txt has status='empty' and hits hash_matched
 
         #[cfg(windows)]
         let _ = fs::remove_dir(&link_dir);
