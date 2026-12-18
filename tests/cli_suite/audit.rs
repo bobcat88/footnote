@@ -115,6 +115,8 @@ fn audit_lines(audit: &Path) -> Vec<Value> {
 #[test]
 fn every_tool_call_is_logged_chained_and_bound_to_its_response() {
     let t = tmp();
+    let pid_dir = std::env::temp_dir().join(format!("footnote-audit-test-{}", std::process::id()));
+    let pid_dir_existed_before = pid_dir.exists();
     let db = fixture(&t);
     let audit = t.path().join("audit.jsonl");
     let key = key_file(&t, "key.txt", KEY_HEX);
@@ -145,12 +147,13 @@ fn every_tool_call_is_logged_chained_and_bound_to_its_response() {
     assert_eq!(report["mac"], "verified");
     assert_eq!(report["legacy_partial"], 0);
     assert_eq!(report["head"], "not_checked");
-    assert!(
-        !std::env::temp_dir()
-            .join(format!("footnote-audit-test-{}", std::process::id()))
-            .exists(),
-        "audit tests must use per-test TempDir state, never a PID-keyed temp folder"
-    );
+    assert_eq!(state_dir_for(&audit), t.path().join("state"));
+    if !pid_dir_existed_before {
+        assert!(
+            !pid_dir.exists(),
+            "audit tests must use per-test TempDir state, never a PID-keyed temp folder"
+        );
+    }
 }
 
 fn sha256_hex(data: &[u8]) -> String {
