@@ -3,7 +3,7 @@
 use super::{
     Connection, Context, MEMORY_SCOPE, PUBLIC_MEMORY, Result, ScopeFilter, Value,
     has_handoff_context, has_tags, json, live_where, normalize_scope, origins_for_ids, params,
-    retire, rows_where,
+    retire, rows_where, tags_for_ids,
 };
 
 pub(crate) fn row(r: &rusqlite::Row<'_>) -> rusqlite::Result<Value> {
@@ -108,8 +108,16 @@ pub fn consume_handoffs_for_worktree(
                 "SELECT s.id FROM memories m JOIN sources s ON s.id=m.source_id JOIN chunks c ON c.source_id=s.id
                   WHERE {} AND m.kind='session'
                     AND s.id IN (SELECT source_id FROM memory_tags WHERE tag='handoff')
-                    AND (NOT EXISTS(SELECT 1 FROM memory_handoff_context hc WHERE hc.source_id=s.id)
-                         OR EXISTS(SELECT 1 FROM memory_handoff_context hc WHERE hc.source_id=s.id AND hc.context=?3))
+                    AND (
+                        EXISTS(SELECT 1 FROM memory_handoff_context hc WHERE hc.source_id=s.id AND hc.context=?3)
+                        OR (
+                            NOT EXISTS(SELECT 1 FROM memory_handoff_context hc WHERE hc.source_id=s.id)
+                            AND NOT EXISTS(
+                                SELECT 1 FROM chunks ch JOIN memory_handoff_context chc ON chc.source_id=ch.source_id
+                                WHERE ch.id=?2
+                            )
+                        )
+                    )
                     AND (m.observed_at, c.id) <= (SELECT chosen.observed_at, ?2 FROM memories chosen
                                                  JOIN chunks ch ON ch.source_id=chosen.source_id WHERE ch.id=?2)",
                 live_where(ScopeFilter::Exact("?1"))
@@ -331,9 +339,11 @@ pub fn startup_pack_for_worktree(
     }
     let pack_ids: Vec<i64> = out.iter().filter_map(|v| v["id"].as_i64()).collect();
     let origins_map = origins_for_ids(c, &pack_ids)?;
+    let tags_map = tags_for_ids(c, &pack_ids)?;
     for v in &mut out {
         if let Some(id) = v["id"].as_i64() {
             v["origin"] = json!(origins_map.get(&id).cloned());
+            v["tags"] = json!(tags_map.get(&id).cloned().unwrap_or_default());
         }
     }
     Ok((
@@ -500,6 +510,91 @@ mod tests {
             PackMode::Compact,
         )?;
         assert_eq!(got_b_after, Some(wt_b_id));
+        Ok(())
+    }
+
+    #[test]
+    fn startup_pack_for_worktree_includes_tags() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let mut c = footnote_search::store::open(&dir.path().join("mem.db"), true)?;
+        let today = "2026-12-03";
+        remember(
+            &mut c,
+            &json!([
+                {"kind": "preference", "scope": "global", "text": "use strict mode", "observed_at": today, "tags": ["binding"]},
+                {"kind": "fact", "scope": "proj", "text": "db uses wal", "observed_at": today, "tags": ["locked", "db"]},
+            ]),
+            &[],
+            "cli",
+        )?;
+        let (pack, _) = startup_pack_for_worktree(
+            &c,
+            Some("proj"),
+            None,
+            4000,
+            10,
+            "2026-12-01",
+            today,
+            PackMode::Full,
+        )?;
+        let mems = pack["memories"].as_array().unwrap();
+        assert_eq!(mems.len(), 2);
+        assert!(mems.iter().any(|m| {
+            m["tags"]
+                .as_array()
+                .is_some_and(|t| t.iter().any(|x| x == "binding"))
+        }));
+        assert!(mems.iter().any(|m| {
+            m["tags"]
+                .as_array()
+                .is_some_and(|t| t.iter().any(|x| x == "locked"))
+        }));
+        Ok(())
+    }
+
+    #[test]
+    fn consume_handoffs_for_worktree_preserves_legacy_unscoped_handoff() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let mut c = footnote_search::store::open(&dir.path().join("mem.db"), true)?;
+        let today = "2026-12-03";
+        // Legacy unscoped handoff (no memory_handoff_context row).
+        let legacy = crate::write::remember_in_context(
+            &mut c,
+            &json!([{"kind": "session", "scope": "proj", "text": "legacy unscoped handoff", "observed_at": today, "tags": ["handoff"]}]),
+            &[],
+            "cli",
+            None,
+            None,
+        )?;
+        let legacy_id = legacy["stored"][0]["id"].as_i64().unwrap();
+        // Worktree A scoped handoff.
+        let wt_a = crate::write::remember_in_context(
+            &mut c,
+            &json!([{"kind": "session", "scope": "proj", "text": "worktree A handoff", "observed_at": today, "tags": ["handoff"]}]),
+            &[],
+            "cli",
+            None,
+            Some("wt-a"),
+        )?;
+        let wt_a_id = wt_a["stored"][0]["id"].as_i64().unwrap();
+        // Consume worktree A's handoff.
+        consume_handoffs_for_worktree(&mut c, "proj", Some("wt-a"), wt_a_id)?;
+        // Worktree B has no scoped handoff and relies on legacy fallback.
+        let (_, got_b) = startup_pack_for_worktree(
+            &c,
+            Some("proj"),
+            Some("wt-b"),
+            2000,
+            10,
+            "2026-12-01",
+            today,
+            PackMode::Compact,
+        )?;
+        assert_eq!(
+            got_b,
+            Some(legacy_id),
+            "consuming wt-a handoff must not retire legacy unscoped handoff"
+        );
         Ok(())
     }
 }

@@ -1349,7 +1349,7 @@ fn dispatch(
         // Backward-compatible aliases for `footnote_info(op=...)`.
         "footnote_stats" => stats_info(db),
         "footnote_health" => health(db),
-        "footnote_wake_up" => wake_up(db, args),
+        "footnote_wake_up" => wake_up(db, args, session_meta),
         // Hidden from tools/list (#352); still fails closed if called directly.
         "footnote_propose" => propose(args),
         "footnote_export" => export(db, args),
@@ -2799,18 +2799,15 @@ fn compact_unless_verbose(v: Value, args: &Value) -> Value {
 }
 
 #[cfg(feature = "memory")]
-pub(crate) fn merge_anchored(v: &mut Value, anchored: Vec<Value>) {
-    if !anchored.is_empty()
-        && let Some(list) = v["memories"].as_array_mut()
-    {
-        let mut merged = anchored;
-        for m in std::mem::take(list) {
-            if !merged.iter().any(|a| a["id"] == m["id"]) {
-                merged.push(m);
-            }
-        }
-        *list = merged;
-    }
+pub(crate) fn merge_anchored(
+    c: &rusqlite::Connection,
+    v: &mut Value,
+    anchored: Vec<Value>,
+    tags: &[String],
+    per_session: Option<usize>,
+    limit: usize,
+) -> Result<()> {
+    crate::memory::merge_anchored_memories(c, v, anchored, tags, per_session, limit)
 }
 
 #[cfg(feature = "memory")]
@@ -2861,7 +2858,7 @@ fn memory_recall(db: &Path, args: &Value) -> Result<Value> {
     )?;
     if !anchors.is_empty() {
         let anchored = crate::memory::anchored_in_scope(&c, &anchors, project.as_deref(), limit)?;
-        merge_anchored(&mut v, anchored);
+        merge_anchored(&c, &mut v, anchored, &tags, per_session, limit)?;
     }
     Ok(v)
 }
@@ -2997,8 +2994,9 @@ fn health(db: &Path) -> Result<Value> {
 }
 
 /// Compact context pack for an agent waking up on a project.
-fn wake_up(db: &Path, args: &Value) -> Result<Value> {
-    let project = optional_text(args, "project", MAX_FILTER)?;
+fn wake_up(db: &Path, args: &Value, session_meta: &SessionMeta) -> Result<Value> {
+    let project =
+        optional_text(args, "project", MAX_FILTER)?.or_else(|| session_meta.project.clone());
     if !db.exists() && is_configured_memory_db(db) {
         let limit = limit_arg(args, 8)?;
         return Ok(json!({
@@ -3018,13 +3016,37 @@ fn wake_up(db: &Path, args: &Value) -> Result<Value> {
     #[cfg(feature = "memory")]
     if is_memory_store(db, &c)? {
         let limit = limit_arg(args, 8)?;
-        let (mut pack, _) = app::startup_memory_pack(
-            &c,
-            project.as_deref(),
-            3000,
-            limit,
-            app::startup_pack_mode(),
-        )?;
+        let branch_or_worktree = session_meta
+            .root
+            .as_deref()
+            .and_then(|r| crate::hook::handoff_context_of(&r.to_string_lossy()));
+        let (mut pack, _) = if let Some(bw) = branch_or_worktree.as_deref() {
+            let ttl = crate::state::state_dir()
+                .map(|state| footnote_core::config::memory_ttl(&state))
+                .unwrap_or_default();
+            let now = time::OffsetDateTime::now_utc();
+            let today = now.date();
+            let hours = i64::try_from(ttl.handoff_hours).unwrap_or(i64::MAX / 3600);
+            let since = (now - time::Duration::hours(hours)).date();
+            crate::memory::startup_pack_for_worktree(
+                &c,
+                project.as_deref(),
+                Some(bw),
+                3000,
+                limit,
+                &since.to_string(),
+                &today.to_string(),
+                app::startup_pack_mode(),
+            )?
+        } else {
+            app::startup_memory_pack(
+                &c,
+                project.as_deref(),
+                3000,
+                limit,
+                app::startup_pack_mode(),
+            )?
+        };
         pack["limit"] = json!(limit);
         pack["retrieval"] = json!("memory_pack");
         return Ok(pack);
@@ -5868,5 +5890,105 @@ mod tests {
             "expected error referencing bound session root {}, got: {err:#}",
             canon_bound.display()
         );
+    }
+
+    #[cfg(feature = "memory")]
+    #[test]
+    fn wake_up_propagates_session_meta_root_and_project() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("mem.db");
+        let repo = dir.path().join("repo");
+        std::fs::create_dir_all(&repo).unwrap();
+        // Initialize a git repo so handoff_context_of(&repo) returns a branch/worktree context.
+        let status = std::process::Command::new("git")
+            .args(["init", "-b", "feat/wake-up-wt"])
+            .current_dir(&repo)
+            .status()
+            .unwrap();
+        assert!(status.success());
+        let wt_ctx = crate::hook::handoff_context_of(&repo.to_string_lossy()).unwrap();
+
+        let mut c = crate::app::open(&db, true).unwrap();
+        let today = time::OffsetDateTime::now_utc().date().to_string();
+        crate::memory::remember_in_context(
+            &mut c,
+            &json!([{
+                "kind": "session",
+                "scope": "proj-wake",
+                "text": "worktree scoped handoff for wake_up",
+                "observed_at": today,
+                "tags": ["handoff"],
+            }]),
+            &[],
+            "cli",
+            None,
+            Some(&wt_ctx),
+        )
+        .unwrap();
+        drop(c);
+
+        let shared = Shared::new(&db, None, None);
+        let session_meta = SessionMeta {
+            root: Some(repo),
+            project: Some("proj-wake".to_string()),
+            ..SessionMeta::default()
+        };
+        let pack = dispatch(&shared, "footnote_wake_up", &json!({}), &session_meta).unwrap();
+        assert_eq!(pack["project"], "proj-wake");
+        let mems = pack["memories"].as_array().unwrap();
+        assert_eq!(
+            mems.len(),
+            1,
+            "wake_up must propagate session_meta.root and session_meta.project: {pack:?}"
+        );
+    }
+
+    #[cfg(feature = "memory")]
+    #[test]
+    fn merge_anchored_enforces_tags_per_session_and_limit() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("mem.db");
+        let mut c = crate::app::open(&db, true).unwrap();
+        crate::memory::remember(
+            &mut c,
+            &json!([
+                {"kind": "fact", "scope": "alpha", "text": "anchored db s1 first", "observed_at": "2026-12-03", "session": "s1", "tags": ["db"], "code": ["src/main.rs"]},
+                {"kind": "fact", "scope": "alpha", "text": "anchored db s1 second", "observed_at": "2026-12-02", "session": "s1", "tags": ["db"], "code": ["src/main.rs"]},
+                {"kind": "fact", "scope": "alpha", "text": "anchored wrong tag", "observed_at": "2026-12-04", "session": "s2", "tags": ["ui"], "code": ["src/main.rs"]},
+                {"kind": "fact", "scope": "alpha", "text": "recall db s3 match", "observed_at": "2026-12-01", "session": "s3", "tags": ["db"]},
+            ]),
+            &[],
+            "cli",
+        )
+        .unwrap();
+        drop(c);
+
+        let res = memory_recall(
+            &db,
+            &json!({
+                "query": "recall db match",
+                "project": "alpha",
+                "anchors": ["src/main.rs"],
+                "tags": ["db"],
+                "per_session": 1,
+                "limit": 2,
+            }),
+        )
+        .unwrap();
+        let mems = res["memories"].as_array().unwrap();
+        assert!(
+            mems.len() <= 2,
+            "merged anchored + recall must be bounded by limit=2: {mems:?}"
+        );
+        assert!(
+            mems.iter()
+                .all(|m| !m["text"].as_str().unwrap().contains("wrong tag")),
+            "anchored hit with non-matching tag must be filtered: {mems:?}"
+        );
+        let s1_count = mems
+            .iter()
+            .filter(|m| m["text"].as_str().unwrap().contains("s1"))
+            .count();
+        assert!(s1_count <= 1, "per_session=1 violated: {mems:?}");
     }
 }

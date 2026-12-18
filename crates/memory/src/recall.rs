@@ -1009,6 +1009,12 @@ fn recall_traced_with_options(
     for t in tags {
         tag(t)?;
     }
+    if limit > footnote_search::MAX_INTERNAL_LIMIT {
+        bail!(
+            "limit must be at most {}",
+            footnote_search::MAX_INTERNAL_LIMIT
+        );
+    }
     let project = normalize_scope(project.unwrap_or(""));
     // One pass yields the include-list and the scope-wide date and count scoring needs (#477).
     let crate::metadata::CandidatePool {
@@ -1247,4 +1253,99 @@ fn recall_traced_with_options(
         }),
         push_stats,
     ))
+}
+
+/// Merge anchored hits ahead of recalled memories while enforcing `tags`, `per_session`, and `limit`.
+pub fn merge_anchored_memories(
+    c: &Connection,
+    v: &mut Value,
+    anchored: Vec<Value>,
+    tags: &[String],
+    per_session: Option<usize>,
+    limit: usize,
+) -> Result<()> {
+    if anchored.is_empty() {
+        return Ok(());
+    }
+    let Some(list) = v["memories"].as_array_mut() else {
+        return Ok(());
+    };
+    let mut candidates = Vec::with_capacity(anchored.len() + list.len());
+    for a in anchored {
+        if !tags.is_empty() {
+            let item_tags = a["tags"].as_array();
+            let has_non_meta = item_tags.is_some_and(|arr| {
+                arr.iter()
+                    .filter_map(Value::as_str)
+                    .any(|t| !crate::metadata::is_meta_tag(t))
+            });
+            let matches_tag = item_tags.is_some_and(|arr| {
+                arr.iter()
+                    .filter_map(Value::as_str)
+                    .any(|t| tags.iter().any(|want| want == t))
+            });
+            if has_non_meta && !matches_tag {
+                continue;
+            }
+        }
+        candidates.push(a);
+    }
+    for m in std::mem::take(list) {
+        if !candidates.iter().any(|a| a["id"] == m["id"]) {
+            candidates.push(m);
+        }
+    }
+    let session_map = if per_session.is_some() {
+        let ids: Vec<i64> = candidates.iter().filter_map(|m| m["id"].as_i64()).collect();
+        sessions_for_ids(c, &ids)?
+    } else {
+        FxHashMap::default()
+    };
+    let mut gate = SessionCap::new(per_session);
+    let mut out = Vec::with_capacity(limit.min(candidates.len()));
+    for m in candidates {
+        if out.len() >= limit {
+            break;
+        }
+        let session = m["id"]
+            .as_i64()
+            .and_then(|id| session_map.get(&id))
+            .and_then(|s| s.as_deref());
+        if gate.allow(session) {
+            out.push(m);
+        }
+    }
+    *list = out;
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn recall_rejects_limit_above_max_internal_limit() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut c = footnote_search::store::open(&dir.path().join("mem.db"), true).unwrap();
+        crate::write::remember(
+            &mut c,
+            &json!([{"kind": "fact", "scope": "alpha", "text": "alpha memory item", "observed_at": "2026-12-01"}]),
+            &[],
+            "cli",
+        )
+        .unwrap();
+        let res = recall_with_options(
+            &c,
+            "alpha memory",
+            Some("alpha"),
+            footnote_search::MAX_INTERNAL_LIMIT + 1,
+            &[],
+            &[],
+            RecallOptions::default(),
+        );
+        assert!(
+            res.is_err(),
+            "recall must reject limit > MAX_INTERNAL_LIMIT instead of silently capping"
+        );
+    }
 }

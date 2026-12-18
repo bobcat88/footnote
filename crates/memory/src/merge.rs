@@ -6,7 +6,8 @@ use super::{
     retire, source_status,
 };
 use crate::store_ops::{
-    MemoryRecord, RecurrenceState, ensure_write_tables, memory_path, write_memory_tx,
+    MemoryRecord, RecurrenceState, ensure_write_tables, memory_heading, memory_path,
+    write_memory_tx,
 };
 
 /// Lineage of merged memories (#694): one row per source a merged memory replaced. Created on first merge, like `memory_tags`.
@@ -20,15 +21,30 @@ fn merged_of(c: &Connection, source: i64) -> Result<Vec<i64>> {
     if !has_table(c, "memory_merges")? {
         return Ok(vec![]);
     }
-    let mut s = c.prepare("SELECT merged_id FROM memory_merges WHERE source_id=?1 ORDER BY 1")?;
+    let mut s = c.prepare(
+        "SELECT merged_id FROM memory_merges WHERE source_id=?1 AND merged_id!=?1 ORDER BY 1",
+    )?;
     Ok(s.query_map([source], |r| r.get(0))?
         .collect::<rusqlite::Result<_>>()?)
 }
 
 fn sources_of(c: &Connection, merged: i64) -> Result<Vec<i64>> {
-    let mut s = c.prepare("SELECT source_id FROM memory_merges WHERE merged_id=?1 ORDER BY 1")?;
+    let mut s = c.prepare(
+        "SELECT source_id FROM memory_merges WHERE merged_id=?1 AND source_id!=?1 ORDER BY 1",
+    )?;
     Ok(s.query_map([merged], |r| r.get(0))?
         .collect::<rusqlite::Result<_>>()?)
+}
+
+fn is_reused_in_place(c: &Connection, merged: i64) -> Result<bool> {
+    if !has_table(c, "memory_merges")? {
+        return Ok(false);
+    }
+    Ok(c.query_row(
+        "SELECT EXISTS(SELECT 1 FROM memory_merges WHERE merged_id=?1 AND source_id=?1)",
+        [merged],
+        |r| r.get(0),
+    )?)
 }
 
 /// Whether a merged memory that replaced `source` is live, directly or through later merges of it.
@@ -61,6 +77,13 @@ pub(crate) fn undo_merges(
             undone.extend(u);
             restored.extend(r);
         } else if status != "indexed" {
+            continue;
+        }
+        if is_reused_in_place(tx, m)? {
+            tx.execute(
+                "DELETE FROM memory_merges WHERE merged_id=?1 AND source_id=?2",
+                params![m, source],
+            )?;
             continue;
         }
         retire(tx, m, "deleted")?;
@@ -204,6 +227,8 @@ pub fn merge(c: &mut Connection, ids: &[i64], text: &str) -> Result<Value> {
             handoff_context: None,
         },
     )?;
+    let is_new_or_revived = written.is_some();
+    let mut had_prior_merges = false;
     let id = match written {
         Some(id) => id,
         None => {
@@ -222,6 +247,23 @@ pub fn merge(c: &mut Connection, ids: &[i64], text: &str) -> Result<Value> {
                         plan.scope
                     )
                 })?;
+            had_prior_merges = tx.query_row(
+                "SELECT EXISTS(SELECT 1 FROM memory_merges WHERE merged_id=?1)",
+                [id],
+                |r| r.get(0),
+            )?;
+            tx.execute("UPDATE sources SET revision=revision+1 WHERE id=?1", [id])?;
+            tx.execute(
+                "UPDATE memories SET observed_at=?2 WHERE source_id=?1",
+                params![id, plan.observed_at],
+            )?;
+            tx.execute(
+                "UPDATE chunks SET heading=?2 WHERE source_id=?1",
+                params![
+                    id,
+                    memory_heading(&plan.kind, &plan.scope, &plan.observed_at)
+                ],
+            )?;
             // The surviving source takes the union of every source's tags and code anchors.
             for tag in &plan.tags {
                 tx.execute(
@@ -241,13 +283,25 @@ pub fn merge(c: &mut Connection, ids: &[i64], text: &str) -> Result<Value> {
             id
         }
     };
-    // Keep prior superseded ancestors intact when reusing an existing merged memory id (#691);
-    // only drop stale links whose source is no longer superseded (e.g. after an undo).
-    tx.execute(
-        "DELETE FROM memory_merges WHERE merged_id=?1
-           AND source_id NOT IN (SELECT id FROM sources WHERE status='superseded')",
-        [id],
-    )?;
+    if is_new_or_revived {
+        // A newly created or revived source must not retain stale superseded ancestors from a prior life.
+        tx.execute("DELETE FROM memory_merges WHERE merged_id=?1", [id])?;
+    } else {
+        // Keep prior superseded ancestors intact when reusing an existing merged memory id (#691);
+        // only drop stale links whose source is no longer superseded (e.g. after an undo).
+        tx.execute(
+            "DELETE FROM memory_merges WHERE merged_id=?1
+               AND source_id!=?1
+               AND source_id NOT IN (SELECT id FROM sources WHERE status='superseded')",
+            [id],
+        )?;
+        if !had_prior_merges {
+            tx.execute(
+                "INSERT OR REPLACE INTO memory_merges VALUES(?1,?1,date('now'))",
+                [id],
+            )?;
+        }
+    }
     for source in plan.sources.iter().filter(|s| **s != id) {
         retire(&tx, *source, "superseded")?;
         tx.execute(
@@ -262,4 +316,120 @@ pub fn merge(c: &mut Connection, ids: &[i64], text: &str) -> Result<Value> {
         json!({"merged": chunk, "from": ids, "scope": plan.scope, "kind": plan.kind,
               "tags": plan.tags, "code": plan.anchors}),
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::write::{forget, remember, restore};
+
+    fn test_db() -> (tempfile::TempDir, Connection) {
+        let dir = tempfile::tempdir().unwrap();
+        let c = footnote_search::store::open(&dir.path().join("mem.db"), true).unwrap();
+        (dir, c)
+    }
+
+    #[test]
+    fn reviving_deleted_merged_source_clears_stale_ancestor_links() {
+        let (_dir, mut c) = test_db();
+        let saved = remember(
+            &mut c,
+            &json!([
+                {"kind": "fact", "scope": "alpha", "text": "old source X", "observed_at": "2026-11-01"},
+                {"kind": "fact", "scope": "alpha", "text": "old source Y", "observed_at": "2026-11-01"},
+                {"kind": "fact", "scope": "alpha", "text": "new source A", "observed_at": "2026-12-01"},
+                {"kind": "fact", "scope": "alpha", "text": "new source B", "observed_at": "2026-12-01"},
+            ]),
+            &[],
+            "cli",
+        )
+        .unwrap();
+        let ids: Vec<i64> = saved["stored"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|v| v["id"].as_i64().unwrap())
+            .collect();
+        let m1 = merge(&mut c, &[ids[0], ids[1]], "Combined fact text.").unwrap()["merged"]
+            .as_i64()
+            .unwrap();
+        forget(&mut c, m1).unwrap();
+
+        let m2 = merge(&mut c, &[ids[2], ids[3]], "Combined fact text.").unwrap()["merged"]
+            .as_i64()
+            .unwrap();
+        let merged_src: i64 = c
+            .query_row("SELECT source_id FROM chunks WHERE id=?1", [m2], |r| {
+                r.get(0)
+            })
+            .unwrap();
+        let linked = sources_of(&c, merged_src).unwrap();
+        assert_eq!(
+            linked.len(),
+            2,
+            "revived merged memory must not retain stale superseded ancestors: {linked:?}"
+        );
+    }
+
+    #[test]
+    fn reusing_live_source_updates_metadata_and_restore_preserves_it() {
+        let (_dir, mut c) = test_db();
+        let saved = remember(
+            &mut c,
+            &json!([
+                {"kind": "fact", "scope": "alpha", "text": "Canonical pool size is 64.", "observed_at": "2026-11-01"},
+                {"kind": "fact", "scope": "alpha", "text": "Pool size is sixty-four.", "observed_at": "2026-12-01"},
+            ]),
+            &[],
+            "cli",
+        )
+        .unwrap();
+        let id_a = saved["stored"][0]["id"].as_i64().unwrap();
+        let id_b = saved["stored"][1]["id"].as_i64().unwrap();
+        let src_a: i64 = c
+            .query_row("SELECT source_id FROM chunks WHERE id=?1", [id_a], |r| {
+                r.get(0)
+            })
+            .unwrap();
+        let rev_before: i64 = c
+            .query_row("SELECT revision FROM sources WHERE id=?1", [src_a], |r| {
+                r.get(0)
+            })
+            .unwrap();
+
+        let res = merge(&mut c, &[id_a, id_b], "Canonical pool size is 64.").unwrap();
+        assert_eq!(res["merged"].as_i64().unwrap(), id_a);
+
+        let (obs_after, heading_after, rev_after): (String, String, i64) = c
+            .query_row(
+                "SELECT m.observed_at, ch.heading, s.revision
+                 FROM memories m JOIN sources s ON s.id=m.source_id JOIN chunks ch ON ch.source_id=s.id
+                 WHERE s.id=?1",
+                [src_a],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )
+            .unwrap();
+        assert_eq!(obs_after, "2026-12-01");
+        assert!(heading_after.contains("2026-12-01"), "{heading_after}");
+        assert!(rev_after > rev_before, "revision should increment");
+
+        // Second in-place merge reusing standalone `id_a` must keep self-reuse marker `(src_a, src_a)`.
+        let third = remember(
+            &mut c,
+            &json!([
+                {"kind": "fact", "scope": "alpha", "text": "Pool size equals 64.", "observed_at": "2026-12-02"}
+            ]),
+            &[],
+            "cli",
+        )
+        .unwrap();
+        let id_c = third["stored"][0]["id"].as_i64().unwrap();
+        let res2 = merge(&mut c, &[id_a, id_c], "Canonical pool size is 64.").unwrap();
+        assert_eq!(res2["merged"].as_i64().unwrap(), id_a);
+
+        restore(&mut c, id_c).unwrap();
+        assert_eq!(source_status(&c, src_a).unwrap(), "indexed");
+        restore(&mut c, id_b).unwrap();
+        assert_eq!(source_status(&c, src_a).unwrap(), "indexed");
+    }
 }
