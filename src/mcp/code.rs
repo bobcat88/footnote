@@ -1901,6 +1901,8 @@ fn trim_read_value_to_budget(val: &mut Value, budget: usize) -> bool {
         }
     }
 
+    let mut popped_totals: std::collections::BTreeMap<(usize, &'static str), usize> =
+        std::collections::BTreeMap::new();
     if serialized_len(val) > budget
         && val
             .get("symbols")
@@ -1955,8 +1957,6 @@ fn trim_read_value_to_budget(val: &mut Value, budget: usize) -> bool {
             }
         }
 
-        let mut popped_totals: std::collections::BTreeMap<(usize, &'static str), usize> =
-            std::collections::BTreeMap::new();
         while serialized_len(val) > budget {
             let sym_count = val["symbols"].as_array().map_or(0, Vec::len);
             let mut popped_edge = false;
@@ -1996,7 +1996,6 @@ fn trim_read_value_to_budget(val: &mut Value, budget: usize) -> bool {
                 break;
             }
         }
-        preserve_popped_edge_counts(val, popped_totals, budget);
     }
 
     let mut dropped = usize::try_from(val.get("omitted").and_then(Value::as_u64).unwrap_or(0))
@@ -2021,6 +2020,9 @@ fn trim_read_value_to_budget(val: &mut Value, budget: usize) -> bool {
             val["truncated"] = json!(true);
             val["omitted"] = json!(dropped);
         }
+    }
+    if !popped_totals.is_empty() {
+        preserve_popped_edge_counts(val, popped_totals, budget);
     }
 
     if trimmed {
@@ -2973,5 +2975,40 @@ other
                 "scan_file_hits must refuse symlinked files"
             );
         }
+    }
+
+    #[cfg(feature = "code")]
+    #[test]
+    fn trim_read_value_to_budget_preserves_more_counts_after_outer_symbol_prune() {
+        let mut val = json!({
+            "symbols": [
+                {
+                    "name": "alpha",
+                    "callers": [{"name": "c1"}, {"name": "c2"}, {"name": "c3"}]
+                },
+                {
+                    "name": "beta",
+                    "signature": "x".repeat(200),
+                    "callers": [{"name": "b1"}]
+                }
+            ]
+        });
+        let sym0_only_len = serde_json::to_string(&json!({
+            "truncated": true,
+            "omitted": 1,
+            "symbols": [{
+                "name": "alpha",
+                "callers": [],
+                "more_callers": true,
+                "total_callers": 3
+            }]
+        }))
+        .unwrap()
+        .len();
+        assert!(trim_read_value_to_budget(&mut val, sym0_only_len + 8));
+        let syms = val["symbols"].as_array().unwrap();
+        assert_eq!(syms.len(), 1);
+        assert_eq!(syms[0]["more_callers"], json!(true));
+        assert_eq!(syms[0]["total_callers"], json!(3));
     }
 }

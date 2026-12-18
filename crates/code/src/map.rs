@@ -217,7 +217,16 @@ pub(crate) fn map_inner(db: &Path, depth: usize, inside: Option<&str>) -> Result
     }
     let root: String = c.query_row("SELECT value FROM meta WHERE key='root'", [], |r| r.get(0))?;
     let ig = ts::load_footnote_ignore(Path::new(&root));
-    let inside = inside.map(|b| format!("{}/", b.replace('\\', "/").trim_matches('/')));
+    let inside = inside.map(|b| {
+        let norm = b.replace('\\', "/");
+        let trimmed = norm.trim_matches('/');
+        let trimmed = trimmed.strip_prefix("./").unwrap_or(trimmed);
+        if trimmed.is_empty() || trimmed == "." {
+            String::new()
+        } else {
+            format!("{trimmed}/")
+        }
+    });
     let mut blocks: HashMap<i64, String> = HashMap::new();
     let mut file_paths: HashMap<i64, String> = HashMap::new();
     let mut file_to_block: HashMap<String, String> = HashMap::new();
@@ -247,7 +256,8 @@ pub(crate) fn map_inner(db: &Path, depth: usize, inside: Option<&str>) -> Result
     if let Some(pre) = &inside
         && blocks.is_empty()
     {
-        bail!("no indexed file under {pre}");
+        let label = if pre.is_empty() { "." } else { pre.as_str() };
+        bail!("no indexed file under {label}");
     }
     let rows = |sql: &str| -> Result<Vec<(i64, i64, i64)>> {
         Ok(c.prepare(sql)?
@@ -364,4 +374,33 @@ pub(crate) fn map_inner(db: &Path, depth: usize, inside: Option<&str>) -> Result
         "outside": outside.iter().map(|((p, v), (n, used))| json!({"package": p, "version": v, "references": n,
             "class": class(p), "used_by": used})).collect::<Vec<_>>(),
     }))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn map_inside_root_variants_include_root_files() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("main.rs"), "fn main() {}\n").unwrap();
+        std::fs::create_dir_all(dir.path().join("src")).unwrap();
+        std::fs::write(dir.path().join("src/lib.rs"), "pub fn helper() {}\n").unwrap();
+        let db = dir.path().join(".footnote.db");
+        crate::index_fast(dir.path(), &db).unwrap();
+
+        for root_arg in [".", "", "/"] {
+            let v = map(&db, 1, Some(root_arg)).unwrap();
+            let blocks: Vec<&str> = v["blocks"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .filter_map(|b| b["name"].as_str())
+                .collect();
+            assert!(
+                blocks.contains(&"main.rs"),
+                "expected main.rs for inside={root_arg:?}, got {blocks:?}"
+            );
+        }
+    }
 }

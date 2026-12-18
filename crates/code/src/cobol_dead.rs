@@ -667,16 +667,21 @@ fn analyze_segment(
     let mut cics_lines: Vec<usize> = cics_terminates_at_line.into_iter().collect();
     cics_lines.sort_unstable();
     let mut cics_cursor = 0usize;
+    let mut cond_lines: HashSet<usize> = HashSet::new();
 
     let mut i = 0usize;
     while i < toks.len() {
         let t = &toks[i];
         let t_line = (t.row + 1) as usize;
         while cics_cursor < cics_lines.len() && cics_lines[cics_cursor] < t_line {
-            if cond_depth == 0 {
+            if cond_depth == 0 && !cond_lines.contains(&cics_lines[cics_cursor]) {
                 falls_through = false;
             }
             cics_cursor += 1;
+        }
+
+        if cond_depth > 0 {
+            cond_lines.insert(t_line);
         }
 
         if t.kind == Kind::Period {
@@ -698,6 +703,7 @@ fn analyze_segment(
 
         if matches!(t.up.as_str(), "IF" | "EVALUATE" | "SEARCH") {
             cond_depth += 1;
+            cond_lines.insert(t_line);
             i += 1;
             continue;
         }
@@ -708,6 +714,7 @@ fn analyze_segment(
                 && next.is_some_and(|n| n.is("EXCEPTION") || n.is("OVERFLOW") || n.is("SIZE")))
         {
             cond_depth += 1;
+            cond_lines.insert(t_line);
             i += 2;
             continue;
         }
@@ -715,29 +722,31 @@ fn analyze_segment(
         if t.is("PERFORM") {
             if let Some(n) = next.filter(|n| n.kind == Kind::Word && !perform_clause(&n.up))
                 && !toks.get(i + 2).is_some_and(|x| x.is("TIMES"))
-                && let Some(start_idx) = resolve_unique(&n.up)
             {
-                if toks
-                    .get(i + 2)
-                    .is_some_and(|x| x.is("THRU") || x.is("THROUGH"))
-                    && let Some(end_tok) = toks.get(i + 3).filter(|x| x.kind == Kind::Word)
-                    && let Some(end_idx) = resolve_unique(&end_tok.up)
-                {
-                    let range_end = section_end(end_idx);
-                    if start_idx <= range_end {
-                        edges.push(FlowEdge::PerformRange(start_idx, range_end));
-                    } else {
-                        edges.push(FlowEdge::PerformRange(start_idx, section_end(start_idx)));
+                if let Some(start_idx) = resolve_unique(&n.up) {
+                    if toks
+                        .get(i + 2)
+                        .is_some_and(|x| x.is("THRU") || x.is("THROUGH"))
+                        && let Some(end_tok) = toks.get(i + 3).filter(|x| x.kind == Kind::Word)
+                        && let Some(end_idx) = resolve_unique(&end_tok.up)
+                    {
+                        let range_end = section_end(end_idx);
+                        if start_idx <= range_end {
+                            edges.push(FlowEdge::PerformRange(start_idx, range_end));
+                        } else {
+                            edges.push(FlowEdge::PerformRange(start_idx, section_end(start_idx)));
+                        }
+                        i += 4;
+                        continue;
                     }
-                    i += 4;
-                    continue;
+                    edges.push(FlowEdge::PerformRange(start_idx, section_end(start_idx)));
                 }
-                edges.push(FlowEdge::PerformRange(start_idx, section_end(start_idx)));
                 i += 2;
                 continue;
             }
             // Inline PERFORM (PERFORM UNTIL / VARYING / N TIMES / inline statements)
             cond_depth += 1;
+            cond_lines.insert(t_line);
             i += 1;
             continue;
         }
@@ -804,7 +813,7 @@ fn analyze_segment(
     }
 
     while cics_cursor < cics_lines.len() {
-        if cond_depth == 0 {
+        if cond_depth == 0 && !cond_lines.contains(&cics_lines[cics_cursor]) {
             falls_through = false;
         }
         cics_cursor += 1;
@@ -1158,6 +1167,57 @@ mod tests {
         assert!(
             err.to_string().contains("file_too_large"),
             "unexpected error: {err:#}"
+        );
+    }
+
+    #[test]
+    fn unresolved_perform_does_not_corrupt_cond_depth() {
+        let src = "\
+       IDENTIFICATION DIVISION.
+       PROGRAM-ID. TESTUNRES.
+       PROCEDURE DIVISION.
+       MAIN-PARA.
+           PERFORM EXTERNAL-COPYBOOK-PARA.
+           STOP RUN.
+       DEAD-PARA.
+           DISPLAY \"DEAD\".
+           STOP RUN.
+";
+        let reports = analyze_cobol_source(src, "testunres.cbl");
+        let dead: Vec<&str> = reports[0]
+            .dead_candidates
+            .iter()
+            .map(|d| d.name.as_str())
+            .collect();
+        assert!(
+            dead.contains(&"DEAD-PARA"),
+            "DEAD-PARA should be dead after STOP RUN, got {dead:?}"
+        );
+    }
+
+    #[test]
+    fn same_line_if_exec_cics_return_end_if_allows_fallthrough() {
+        let src = "\
+       IDENTIFICATION DIVISION.
+       PROGRAM-ID. TESTCICS.
+       PROCEDURE DIVISION.
+       MAIN-PARA.
+           IF ERR-FLAG EXEC CICS RETURN END-EXEC END-IF
+           PERFORM LIVE-PARA.
+           STOP RUN.
+       LIVE-PARA.
+           DISPLAY \"LIVE\".
+           STOP RUN.
+";
+        let reports = analyze_cobol_source(src, "testcics.cbl");
+        let dead: Vec<&str> = reports[0]
+            .dead_candidates
+            .iter()
+            .map(|d| d.name.as_str())
+            .collect();
+        assert!(
+            !dead.contains(&"LIVE-PARA"),
+            "LIVE-PARA should be reachable after conditional CICS RETURN, got {dead:?}"
         );
     }
 }

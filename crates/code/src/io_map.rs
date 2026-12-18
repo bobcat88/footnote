@@ -903,7 +903,8 @@ fn analyze_source_file(
 
     for (idx, raw_line) in text.lines().enumerate() {
         let line_no = idx + 1;
-        let line = strip_comments(raw_line, is_py, is_sql_file, &mut in_block_comment);
+        let line =
+            strip_comments_lang(raw_line, is_py, is_sql_file, is_rust, &mut in_block_comment);
         let trimmed = line.trim();
         if trimmed.is_empty() {
             continue;
@@ -974,7 +975,7 @@ fn analyze_source_file(
             go: is_go,
             java: is_java,
         };
-        let literals = all_string_literals(trimmed);
+        let literals = all_string_literals_in(trimmed, is_rust);
         extract_env_vars(trimmed, lang, path, line_no, collector);
         extract_file_io(trimmed, lang, path, line_no, collector);
         extract_config_refs(trimmed, &literals, path, line_no, collector);
@@ -1360,10 +1361,55 @@ fn scan_cobol_sql_io(
 /// Fast path: outside a block comment, a line with no comment opener (`#` for Python, `/*` plus `--`
 /// for SQL or `//` for the C family) comes back unchanged and borrowed, with no allocation. The opener
 /// check ignores quotes, so a quoted opener only sends the line down the exact scan below.
+fn rust_char_literal_end(s: &str, start: usize) -> Option<usize> {
+    let bytes = s.as_bytes();
+    if bytes.get(start) != Some(&b'\'') {
+        return None;
+    }
+    if bytes.get(start + 1) == Some(&b'\\') {
+        let mut i = start + 2;
+        let limit = (start + 16).min(bytes.len());
+        while i < limit {
+            if bytes[i] == b'\\' && i + 1 < bytes.len() {
+                i += 2;
+                continue;
+            }
+            if bytes[i] == b'\'' {
+                return Some(i + 1);
+            }
+            if bytes[i] == b'\n' {
+                return None;
+            }
+            i += 1;
+        }
+        return None;
+    }
+    let ch = s.get(start + 1..)?.chars().next()?;
+    if ch == '\'' || ch == '\\' || ch == '\n' {
+        return None;
+    }
+    let after = start + 1 + ch.len_utf8();
+    (bytes.get(after) == Some(&b'\'')).then_some(after + 1)
+}
+
+#[cfg_attr(
+    not(test),
+    expect(dead_code, reason = "used by strip_comments unit tests")
+)]
 fn strip_comments<'a>(
     line: &'a str,
     is_py: bool,
     is_sql: bool,
+    in_block: &mut bool,
+) -> Cow<'a, str> {
+    strip_comments_lang(line, is_py, is_sql, false, in_block)
+}
+
+fn strip_comments_lang<'a>(
+    line: &'a str,
+    is_py: bool,
+    is_sql: bool,
+    is_rust: bool,
     in_block: &mut bool,
 ) -> Cow<'a, str> {
     if !*in_block {
@@ -1377,10 +1423,26 @@ fn strip_comments<'a>(
             return Cow::Borrowed(line);
         }
     }
-    Cow::Owned(strip_comments_scan(line, is_py, is_sql, in_block))
+    Cow::Owned(strip_comments_scan_lang(
+        line, is_py, is_sql, is_rust, in_block,
+    ))
 }
 
+#[cfg_attr(
+    not(test),
+    expect(dead_code, reason = "used by strip_comments unit tests")
+)]
 fn strip_comments_scan(line: &str, is_py: bool, is_sql: bool, in_block: &mut bool) -> String {
+    strip_comments_scan_lang(line, is_py, is_sql, false, in_block)
+}
+
+fn strip_comments_scan_lang(
+    line: &str,
+    is_py: bool,
+    is_sql: bool,
+    is_rust: bool,
+    in_block: &mut bool,
+) -> String {
     if is_py {
         let mut out = String::with_capacity(line.len());
         let mut quote: Option<char> = None;
@@ -1450,7 +1512,10 @@ fn strip_comments_scan(line: &str, is_py: bool, is_sql: bool, in_block: &mut boo
             i += 2;
             continue;
         }
-        if bytes[i] == b'"' || bytes[i] == b'\'' || bytes[i] == b'`' {
+        if bytes[i] == b'"'
+            || bytes[i] == b'`'
+            || (bytes[i] == b'\'' && (!is_rust || rust_char_literal_end(line, i).is_some()))
+        {
             quote = Some(bytes[i]);
         }
         if let Some(ch) = line[i..].chars().next() {
@@ -1467,7 +1532,8 @@ fn count_braces(line: &str) -> i32 {
     let mut delta = 0i32;
     let mut quote: Option<char> = None;
     let mut escaped = false;
-    for ch in line.chars() {
+    let mut iter = line.char_indices().peekable();
+    while let Some((idx, ch)) = iter.next() {
         if let Some(q) = quote {
             if escaped {
                 escaped = false;
@@ -1478,7 +1544,18 @@ fn count_braces(line: &str) -> i32 {
             }
         } else {
             match ch {
-                '"' | '\'' => quote = Some(ch),
+                '"' => quote = Some('"'),
+                '\'' => {
+                    if let Some(end) = rust_char_literal_end(line, idx) {
+                        while let Some(&(next_idx, _)) = iter.peek() {
+                            if next_idx < end {
+                                iter.next();
+                            } else {
+                                break;
+                            }
+                        }
+                    }
+                }
                 '{' => delta += 1,
                 '}' => delta -= 1,
                 _ => {}
@@ -1575,12 +1652,20 @@ fn first_string_literal(s: &str) -> Option<&str> {
     None
 }
 
-fn all_string_literals(s: &str) -> Vec<&str> {
+fn all_string_literals_in(s: &str, is_rust: bool) -> Vec<&str> {
     let mut out = Vec::new();
     let bytes = s.as_bytes();
     let mut i = 0;
     while i < bytes.len() {
         let q = bytes[i];
+        if is_rust && q == b'\'' {
+            if let Some(end) = rust_char_literal_end(s, i) {
+                i = end;
+            } else {
+                i += 1;
+            }
+            continue;
+        }
         if q == b'"' || q == b'\'' || q == b'`' {
             let start = i + 1;
             i += 1;
@@ -1770,25 +1855,49 @@ fn extract_env_vars(
 
     if is_py {
         for pat in ["os.getenv(", "os.environ.get(", "environ.get("] {
-            for val in find_call_string_args(line, pat) {
-                if is_valid_env_name(val) {
-                    collector.add(
-                        IoCategory::EnvVars,
-                        val,
-                        Direction::Input,
-                        "env",
-                        path,
-                        line_no,
-                    );
+            let mut rest = line;
+            let mut offset = 0usize;
+            while let Some(pos) = rest.find(pat) {
+                let abs_pos = offset + pos;
+                let prev_ok = pat != "environ.get("
+                    || abs_pos == 0
+                    || (!line.as_bytes()[abs_pos - 1].is_ascii_alphanumeric()
+                        && line.as_bytes()[abs_pos - 1] != b'_'
+                        && line.as_bytes()[abs_pos - 1] != b'.');
+                let after = &rest[pos + pat.len()..];
+                if prev_ok {
+                    let window = &after[..after.floor_char_boundary(after.len().min(256))];
+                    if let Some(val) = first_string_literal(window)
+                        && is_valid_env_name(val)
+                    {
+                        collector.add(
+                            IoCategory::EnvVars,
+                            val,
+                            Direction::Input,
+                            "env",
+                            path,
+                            line_no,
+                        );
+                    }
                 }
+                offset += pos + pat.len();
+                rest = after;
             }
         }
         for pat in ["os.environ[", "environ["] {
             let mut rest = line;
+            let mut offset = 0usize;
             while let Some(pos) = rest.find(pat) {
+                let abs_pos = offset + pos;
+                let prev_ok = pat != "environ["
+                    || abs_pos == 0
+                    || (!line.as_bytes()[abs_pos - 1].is_ascii_alphanumeric()
+                        && line.as_bytes()[abs_pos - 1] != b'_'
+                        && line.as_bytes()[abs_pos - 1] != b'.');
                 let after = &rest[pos + pat.len()..];
                 let window = &after[..after.floor_char_boundary(after.len().min(256))];
-                if let Some(val) = first_string_literal(window)
+                if prev_ok
+                    && let Some(val) = first_string_literal(window)
                     && is_valid_env_name(val)
                 {
                     let dir = if window
@@ -1802,6 +1911,7 @@ fn extract_env_vars(
                     };
                     collector.add(IoCategory::EnvVars, val, dir, "env", path, line_no);
                 }
+                offset += pos + pat.len();
                 rest = after;
             }
         }
@@ -2062,12 +2172,17 @@ fn extract_file_io(
                     && let Some(lit) = first_string_literal(call_args)
                     && looks_like_file_literal(lit)
                 {
-                    let is_write = call_args.contains("\"w")
-                        || call_args.contains("'w")
-                        || call_args.contains("\"a")
-                        || call_args.contains("'a")
-                        || call_args.contains("\"x")
-                        || call_args.contains("'x");
+                    let is_write = all_string_literals_in(call_args, false)
+                        .into_iter()
+                        .skip(1)
+                        .any(|lit| {
+                            !lit.is_empty()
+                                && lit.len() <= 4
+                                && lit.bytes().all(|b| {
+                                    matches!(b, b'r' | b'w' | b'a' | b'x' | b'b' | b't' | b'+')
+                                })
+                                && lit.bytes().any(|b| matches!(b, b'w' | b'a' | b'x' | b'+'))
+                        });
                     let (dir, det) = if is_write {
                         (Direction::Output, "write")
                     } else {
@@ -2346,10 +2461,20 @@ fn clean_sql_ident(raw: &str) -> Option<String> {
 }
 
 fn scan_sql_fragment(fragment: &str, path: &str, line_no: usize, collector: &mut Collector) {
-    let tokens: Vec<&str> = fragment
-        .split(|c: char| c.is_whitespace() || matches!(c, '(' | ')' | ',' | ';'))
-        .filter(|t| !t.is_empty())
-        .collect();
+    let mut tokens: Vec<&str> = Vec::new();
+    for part in fragment.split(|c: char| c.is_whitespace() || matches!(c, '(' | ')' | ';')) {
+        let mut rest = part;
+        while let Some(comma) = rest.find(',') {
+            if comma > 0 {
+                tokens.push(&rest[..comma]);
+            }
+            tokens.push(",");
+            rest = &rest[comma + 1..];
+        }
+        if !rest.is_empty() {
+            tokens.push(rest);
+        }
+    }
     let up = |idx: usize| -> String {
         tokens
             .get(idx)
@@ -2451,6 +2576,10 @@ fn scan_sql_fragment(fragment: &str, path: &str, line_no: usize, collector: &mut
                 }
             }
             "UPDATE" => {
+                if (i > 0 && up(i - 1) == "ON") || up(i + 1) == "OF" {
+                    i += 1;
+                    continue;
+                }
                 let mut k = i + 1;
                 if up(k) == "OR" && k + 2 < tokens.len() {
                     k += 2;
@@ -2487,7 +2616,63 @@ fn scan_sql_fragment(fragment: &str, path: &str, line_no: usize, collector: &mut
                     continue;
                 }
             }
-            "FROM" | "JOIN" => {
+            "FROM" => {
+                let mut k = i + 1;
+                while let Some(tok) = tokens.get(k) {
+                    let Some(ident) = clean_sql_ident(tok) else {
+                        break;
+                    };
+                    collector.add(
+                        IoCategory::Tables,
+                        &ident,
+                        Direction::Input,
+                        "table",
+                        path,
+                        line_no,
+                    );
+                    if tokens.get(k + 1).copied() == Some(",") {
+                        k += 2;
+                        continue;
+                    }
+                    // Skip optional alias (`FROM users u, orders o` or `FROM users AS u, orders o`).
+                    if up(k + 1) == "AS" && tokens.get(k + 3).copied() == Some(",") {
+                        k += 4;
+                        continue;
+                    }
+                    if tokens.get(k + 2).copied() == Some(",")
+                        && !matches!(
+                            up(k + 1).as_str(),
+                            "WHERE"
+                                | "JOIN"
+                                | "INNER"
+                                | "LEFT"
+                                | "RIGHT"
+                                | "OUTER"
+                                | "CROSS"
+                                | "NATURAL"
+                                | "GROUP"
+                                | "ORDER"
+                                | "HAVING"
+                                | "LIMIT"
+                                | "OFFSET"
+                                | "UNION"
+                                | "EXCEPT"
+                                | "INTERSECT"
+                                | "ON"
+                                | "SET"
+                                | "VALUES"
+                        )
+                    {
+                        k += 3;
+                        continue;
+                    }
+                    k += 1;
+                    break;
+                }
+                i = k;
+                continue;
+            }
+            "JOIN" => {
                 if let Some(tok) = tokens.get(i + 1)
                     && let Some(ident) = clean_sql_ident(tok)
                 {
@@ -3476,6 +3661,79 @@ Create TABLE audit (id int)
         assert!(
             elapsed < std::time::Duration::from_millis(500),
             "512 KiB single-line Python took {elapsed:?}"
+        );
+    }
+
+    #[test]
+    fn rust_lifetimes_do_not_break_comments_strings_or_subcommands() {
+        let src = r#"
+#[derive(Subcommand)]
+enum Cmd<'a> {
+    Run(&'a str),
+}
+fn query<'a>(x: &'a str) { // 'a
+    db.execute("SELECT * FROM users");
+}
+"#;
+        let mut col = Collector::default();
+        analyze_source_file(src, "src/lib.rs", None, &mut col);
+        assert!(
+            col.tables.contains_key("users"),
+            "expected users table: {:?}",
+            col.tables.keys().collect::<Vec<_>>()
+        );
+        assert!(
+            col.routes.contains_key("cli:run"),
+            "expected cli:run: {:?}",
+            col.routes.keys().collect::<Vec<_>>()
+        );
+    }
+
+    #[test]
+    fn python_environ_no_double_count_and_open_encoding_not_write() {
+        let src = r#"
+k1 = os.environ.get("API_KEY")
+k2 = os.environ["SECRET_KEY"]
+f = open("a.csv", encoding="ascii")
+"#;
+        let mut col = Collector::default();
+        analyze_source_file(src, "app.py", None, &mut col);
+        let api_key = col.env_vars.get("API_KEY").unwrap();
+        assert_eq!(api_key.occurrences, 1, "os.environ.get double-counted");
+        let secret_key = col.env_vars.get("SECRET_KEY").unwrap();
+        assert_eq!(secret_key.occurrences, 1, "os.environ[] double-counted");
+        let file = col.files.get("a.csv").unwrap();
+        assert_eq!(file.direction, Direction::Input);
+    }
+
+    #[test]
+    fn sql_handles_on_update_cascade_and_comma_joins() {
+        let src = "
+CREATE TABLE orders (id INT, user_id INT, FOREIGN KEY (user_id) REFERENCES users(id) ON UPDATE CASCADE);
+SELECT * FROM users, items WHERE users.id = items.user_id;
+";
+        let mut col = Collector::default();
+        analyze_source_file(src, "q.sql", None, &mut col);
+        assert!(
+            col.tables
+                .get("CASCADE")
+                .is_none_or(|a| a.direction != Direction::Output),
+            "ON UPDATE CASCADE must not be a table write: {:?}",
+            col.tables
+        );
+        assert!(
+            col.tables
+                .get("users")
+                .is_some_and(|a| a.direction == Direction::Input),
+            "expected users read: {:?}",
+            col.tables
+        );
+        assert!(
+            col.tables
+                .get("items")
+                .is_some_and(|a| a.direction == Direction::Input),
+            "expected items read: {:?}",
+            col.tables
         );
     }
 }

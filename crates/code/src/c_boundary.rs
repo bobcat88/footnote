@@ -13,8 +13,8 @@ use serde::{Deserialize, Serialize};
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::path::Path;
 
-pub(crate) const HEADER_EXTS: &[&str] = &["h", "hpp", "hh", "hxx"];
-pub(crate) const TU_EXTS: &[&str] = &["c", "cpp", "cc", "cxx"];
+pub(crate) const HEADER_EXTS: &[&str] = &["h", "hpp", "hh", "hxx", "h++", "ipp", "inl", "tpp"];
+pub(crate) const TU_EXTS: &[&str] = &["c", "cpp", "cc", "cxx", "c++"];
 
 /// Returns `true` when `ext` (without leading dot) is a recognized C/C++ header or translation-unit extension.
 pub(crate) fn is_c_cpp_ext(ext: &str) -> bool {
@@ -228,7 +228,7 @@ fn collect_header_exports(
         let mut caller_tus: BTreeSet<String> = BTreeSet::new();
         let mut call_count = 0usize;
         for r in refs {
-            if is_tu(&r.ref_file) && r.ref_file != sym.def_path {
+            if r.caller_name.is_some() && is_tu(&r.ref_file) && r.ref_file != sym.def_path {
                 caller_tus.insert(r.ref_file.clone());
                 call_count += 1;
             }
@@ -284,8 +284,8 @@ fn collect_boundary_calls(
         let callee_migrated = migrated.contains(&sym.def_path);
 
         for r in refs {
-            // A file-scope prototype in a header is a declaration, not a call edge.
-            if is_header(&r.ref_file) && r.caller_name.is_none() {
+            // A file-scope prototype (in a header or TU) is a declaration, not a call edge.
+            if r.caller_name.is_none() {
                 continue;
             }
             let caller_migrated = migrated.contains(&r.ref_file);
@@ -549,6 +549,40 @@ int run_internal(int x) {
                     BoundaryDirection::UnmigratedToMigrated,
                 ),
             ]
+        );
+    }
+
+    #[test]
+    fn ignores_tu_forward_declarations_and_recognizes_extra_cpp_exts() {
+        for ext in ["c++", "h++", "ipp", "inl", "tpp"] {
+            assert!(is_c_cpp_ext(ext), "expected {ext} to be recognized");
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let repo = dir.path();
+        std::fs::write(repo.join("api.h"), "int api_add(int a, int b);\n").unwrap();
+        std::fs::write(
+            repo.join("api.c"),
+            "int api_add(int a, int b) { return a + b; }\n",
+        )
+        .unwrap();
+        std::fs::write(
+            repo.join("client.c"),
+            "int api_add(int a, int b);\nvoid unused(void) {}\n",
+        )
+        .unwrap();
+        let db = repo.join(".footnote.db");
+        crate::index_fast(repo, &db).unwrap();
+
+        let report = c_module_boundaries(&db, &["client.c".to_string()]).unwrap();
+        assert!(
+            report.header_exports.is_empty(),
+            "forward decl must not count as HeaderExport: {:?}",
+            report.header_exports
+        );
+        assert!(
+            report.boundary_calls.is_empty(),
+            "forward decl must not count as BoundaryCall: {:?}",
+            report.boundary_calls
         );
     }
 }

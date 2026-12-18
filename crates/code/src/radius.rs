@@ -702,7 +702,7 @@ pub fn replacement_ranges(
             old
         };
         let local = new.map(|n| changed_ranges(old, n));
-        let mut from = cursor;
+        let mut from = if all { 0 } else { cursor };
         let mut found_any = false;
         loop {
             let hit = current
@@ -1262,5 +1262,14 @@ mod tests {
         )
         .unwrap();
         assert_eq!(fresh.symbols.len(), 1);
+    }
+
+    #[test]
+    fn replacement_ranges_all_true_resets_cursor_across_chunks() {
+        let current = "foo\nbar\nfoo\n";
+        let ranges =
+            replacement_ranges(current, &[("bar", Some("baz")), ("foo", Some("qux"))], true);
+        let starts: Vec<i64> = ranges.iter().map(|r| r.start).collect();
+        assert_eq!(starts, vec![1, 2, 3]);
     }
 }
