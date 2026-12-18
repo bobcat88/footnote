@@ -50,26 +50,12 @@ fn wal_template() -> &'static WalTemplate {
     })
 }
 
-fn copy_dir_recursive(src: &Path, dst: &Path) {
-    fs::create_dir_all(dst).unwrap();
-    for entry in fs::read_dir(src).unwrap() {
-        let entry = entry.unwrap();
-        let ty = entry.file_type().unwrap();
-        let to = dst.join(entry.file_name());
-        if ty.is_dir() {
-            copy_dir_recursive(&entry.path(), &to);
-        } else {
-            fs::copy(entry.path(), &to).unwrap();
-        }
-    }
-}
-
 fn clone_wal_template(dest: &Path) -> PathBuf {
     let tpl = wal_template();
     let db = dest.join("k.db");
     fs::copy(&tpl.db, &db).unwrap();
     if tpl.tantivy.is_dir() {
-        copy_dir_recursive(&tpl.tantivy, &dest.join("k.db.tantivy"));
+        crate::common::copy_dir_recursive(&tpl.tantivy, &dest.join("k.db.tantivy"));
     }
     db
 }

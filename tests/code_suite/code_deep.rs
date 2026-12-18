@@ -4,45 +4,8 @@ use assert_cmd::Command;
 use serde_json::Value;
 use std::{fs, path::Path};
 
-fn varint(mut n: usize) -> Vec<u8> {
-    let mut v = vec![];
-    while n >= 0x80 {
-        v.push((n & 0x7f) as u8 | 0x80);
-        n >>= 7;
-    }
-    v.push(n as u8);
-    v
-}
-
-fn field(n: u8, bytes: &[u8]) -> Vec<u8> {
-    let mut v = vec![n << 3 | 2];
-    v.extend(varint(bytes.len()));
-    v.extend_from_slice(bytes);
-    v
-}
-
-/// A SCIP index of `src/a.ts`: `f` and `g` defined, `g` calls `f`.
 fn index() -> Vec<u8> {
-    let (f, g) = (
-        "scip-typescript npm demo 1.0.0 src/`a.ts`/f().",
-        "scip-typescript npm demo 1.0.0 src/`a.ts`/g().",
-    );
-    let occ = |range: &[u8], sym: &str, roles: u8, enc: Option<&[u8]>| {
-        let mut o = field(1, range);
-        o.extend(field(2, sym.as_bytes()));
-        if roles != 0 {
-            o.extend([3 << 3, roles]);
-        }
-        if let Some(e) = enc {
-            o.extend(field(7, e));
-        }
-        field(2, &o)
-    };
-    let mut doc = field(1, b"src/a.ts");
-    doc.extend(occ(&[0, 9, 10], f, 1, Some(&[0, 0, 0, 15])));
-    doc.extend(occ(&[1, 9, 10], g, 1, Some(&[1, 0, 1, 22])));
-    doc.extend(occ(&[1, 15, 16], f, 0, None));
-    field(2, &doc)
+    crate::common::scip_fixture::mock_ts_scip_index()
 }
 
 struct Fixture {

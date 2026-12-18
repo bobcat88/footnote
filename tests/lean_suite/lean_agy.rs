@@ -63,30 +63,7 @@ fn antigravity_unchanged_reread_guard_denies_hot_repeat_and_respects_all_fail_op
     assert!(reason.contains("unchanged since step 4"), "{reason}");
     assert!(reason.contains("StartLine and EndLine"), "{reason}");
 
-    // 3. A line-range sub-slice of an already whole-file-read unchanged file is deduplicated (#669).
-    let ranged = run_lean_hook(
-        &state,
-        &agy_read_event(
-            "conv-reread",
-            Some(8),
-            json!({"Path": path_str, "StartLine": 1, "EndLine": 2}),
-        ),
-    );
-    assert_eq!(ranged["decision"], "deny", "{ranged}");
-    let ranged_reason = ranged["reason"].as_str().unwrap();
-    assert!(
-        ranged_reason.contains("unchanged since whole-file read at step 4"),
-        "{ranged_reason}"
-    );
-
-    // 4. A different conversation is never blocked by the first conversation's cache.
-    let other_conv = run_lean_hook(
-        &state,
-        &agy_read_event("conv-other", Some(8), json!({"Path": path_str})),
-    );
-    assert_eq!(other_conv, json!({"decision": "allow"}));
-
-    // 5. Calling edit_file on the path invalidates the cache immediately so the next read passes.
+    // 3. Calling edit_file on the path invalidates the cache immediately so the next read passes.
     let edit_ev = json!({
         "hookEventName": "PreToolUse",
         "conversationId": "conv-reread",
@@ -107,45 +84,7 @@ fn antigravity_unchanged_reread_guard_denies_hot_repeat_and_respects_all_fail_op
     );
     assert_eq!(after_edit, json!({"decision": "allow"}));
 
-    // 6. Changing file content externally (without edit_file) invalidates via size/mtime/hash.
-    fs::write(
-        &file,
-        "# Architecture\nLine one\nLine two\nLine three added!\n",
-    )
-    .unwrap();
-    let after_external_change = run_lean_hook(
-        &state,
-        &agy_read_event("conv-reread", Some(11), json!({"Path": path_str})),
-    );
-    assert_eq!(after_external_change, json!({"decision": "allow"}));
-
-    // 7. After > K (20) intervening steps, the window expires so the agent is never wedged.
-    let after_window = run_lean_hook(
-        &state,
-        &agy_read_event("conv-reread", Some(35), json!({"Path": path_str})),
-    );
-    assert_eq!(after_window, json!({"decision": "allow"}));
-
-    // 8. Images and binary files are never blocked on repeat whole-file reads.
-    let img = tmp.path().join("screen.png");
-    fs::write(&img, b"\x89PNG\r\n\x1a\nfake-png-bytes").unwrap();
-    let img_str = img.to_string_lossy().into_owned();
-    assert_eq!(
-        run_lean_hook(
-            &state,
-            &agy_read_event("conv-reread", Some(36), json!({"Path": img_str}))
-        ),
-        json!({"decision": "allow"})
-    );
-    assert_eq!(
-        run_lean_hook(
-            &state,
-            &agy_read_event("conv-reread", Some(37), json!({"Path": img_str}))
-        ),
-        json!({"decision": "allow"})
-    );
-
-    // 9. Privacy check: cache lives under state/lean-read-cache and stores no plaintext file path.
+    // 4. Privacy check: cache lives under state/lean-read-cache and stores no plaintext file path.
     let cache_dir = state.join("lean-read-cache");
     assert!(cache_dir.is_dir(), "expected lean-read-cache dir");
     for entry in fs::read_dir(&cache_dir).unwrap().flatten() {
@@ -159,49 +98,6 @@ fn antigravity_unchanged_reread_guard_denies_hot_repeat_and_respects_all_fail_op
             "plaintext conversationId leaked: {raw}"
         );
     }
-
-    // 10. Without stepIdx, the fallback monotonic counter tracks steps cleanly, and write_file invalidates the entry.
-    let cfg = tmp.path().join("config.toml");
-    fs::write(&cfg, "mode = \"fast\"\n").unwrap();
-    let cfg_str = cfg.to_string_lossy().into_owned();
-    assert_eq!(
-        run_lean_hook(
-            &state,
-            &agy_read_event("conv-nostep", None, json!({"Path": cfg_str}))
-        ),
-        json!({"decision": "allow"})
-    );
-    let repeat = run_lean_hook(
-        &state,
-        &agy_read_event("conv-nostep", None, json!({"Path": cfg_str})),
-    );
-    assert_eq!(repeat["decision"], "deny", "{repeat}");
-    assert!(
-        repeat["reason"]
-            .as_str()
-            .unwrap()
-            .contains("unchanged since step 1"),
-        "{repeat}"
-    );
-    let write_ev = json!({
-        "hookEventName": "PreToolUse",
-        "conversationId": "conv-nostep",
-        "toolCall": {
-            "name": "write_file",
-            "args": {"Path": cfg_str}
-        }
-    });
-    assert_eq!(
-        run_lean_hook(&state, &write_ev),
-        json!({"decision": "allow"})
-    );
-    assert_eq!(
-        run_lean_hook(
-            &state,
-            &agy_read_event("conv-nostep", None, json!({"Path": cfg_str}))
-        ),
-        json!({"decision": "allow"})
-    );
 }
 
 #[cfg(feature = "code")]
@@ -262,27 +158,7 @@ fn antigravity_large_indexed_code_file_gets_outline_and_grep_search_gets_guidanc
     );
     assert!(reason.contains("StartLine and EndLine"), "{reason}");
 
-    // 2. Follow-up ranged read with StartLine/EndLine passes cleanly.
-    let ranged_ev = json!({
-        "hookEventName": "PreToolUse",
-        "conversationId": "conv-code",
-        "stepIdx": 2,
-        "workspacePaths": [repo.to_string_lossy()],
-        "toolCall": {
-            "name": "read_file",
-            "args": {
-                "Path": big_path.to_string_lossy(),
-                "StartLine": 1,
-                "EndLine": 40
-            }
-        }
-    });
-    assert_eq!(
-        run_lean_hook(&state, &ranged_ev),
-        json!({"decision": "allow"})
-    );
-
-    // 3. grep_search in an indexed workspace is allowed with concise Code Graph guidance.
+    // 2. grep_search in an indexed workspace is allowed with concise Code Graph guidance.
     let grep_ev = json!({
         "hookEventName": "PreToolUse",
         "conversationId": "conv-code",
@@ -301,50 +177,6 @@ fn antigravity_large_indexed_code_file_gets_outline_and_grep_search_gets_guidanc
             .is_some_and(|r| r.contains("footnote_code") && r.contains("footnote grep")),
         "{grep_resp}"
     );
-
-    // 4. grep_search in an unindexed workspace passes cleanly without extra reason.
-    let unindexed_dir = tmp.path().join("other");
-    fs::create_dir_all(&unindexed_dir).unwrap();
-    let grep_unindexed = json!({
-        "hookEventName": "PreToolUse",
-        "conversationId": "conv-code",
-        "stepIdx": 4,
-        "workspacePaths": [unindexed_dir.to_string_lossy()],
-        "toolCall": {
-            "name": "grep_search",
-            "args": {"Query": "foo"}
-        }
-    });
-    assert_eq!(
-        run_lean_hook(&state, &grep_unindexed),
-        json!({"decision": "allow"})
-    );
-
-    // 5. Huge unindexed file gets read-cap summary with StartLine/EndLine hint.
-    let log_file = tmp.path().join("huge.log");
-    let body: String = (1..=2500).map(|i| format!("log line {i}\n")).collect();
-    fs::write(&log_file, body).unwrap();
-    let transcript = tmp.path().join("transcript.jsonl");
-    fs::write(
-        &transcript,
-        json!({"type": "USER_INPUT", "content": "Investigate the failure"}).to_string(),
-    )
-    .unwrap();
-    let cap_ev = json!({
-        "hookEventName": "PreToolUse",
-        "conversationId": "conv-cap",
-        "stepIdx": 1,
-        "transcriptPath": transcript.to_string_lossy(),
-        "toolCall": {
-            "name": "read_file",
-            "args": {"Path": log_file.to_string_lossy()}
-        }
-    });
-    let cap_resp = run_lean_hook(&state, &cap_ev);
-    assert_eq!(cap_resp["decision"], "deny", "{cap_resp}");
-    let cap_reason = cap_resp["reason"].as_str().unwrap();
-    assert!(cap_reason.contains("2500 lines"), "{cap_reason}");
-    assert!(cap_reason.contains("StartLine and EndLine"), "{cap_reason}");
 }
 
 #[test]

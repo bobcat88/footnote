@@ -1392,4 +1392,62 @@ mod tests {
             "# nothing yet\n"
         );
     }
+
+    #[test]
+    fn stack_diff_suggestions_and_write_preview() {
+        use std::fs;
+        let dir = tempfile::tempdir().unwrap();
+        #[cfg(feature = "memory")]
+        {
+            let p = dir.path().join("app");
+            fs::create_dir_all(&p).unwrap();
+            fs::write(
+                p.join("Cargo.toml"),
+                "[package]\nname = \"app\"\n[dependencies]\nserde = \"1\"\nanyhow = \"1\"\n",
+            )
+            .unwrap();
+            let before = detect(&p, &[]).unwrap();
+            let same = diff(&before, &before);
+            assert!(
+                same.as_object()
+                    .unwrap()
+                    .values()
+                    .all(|v| v.as_array().unwrap().is_empty())
+            );
+
+            fs::write(
+                p.join("Cargo.toml"),
+                "[package]\nname = \"app\"\n[dependencies]\nserde = \"1\"\nurl = \"2\"\n",
+            )
+            .unwrap();
+            let after = detect(&p, &[]).unwrap();
+            let changes = diff(&before, &after);
+            assert_eq!(changes["added"][0]["name"], "url", "{changes}");
+            assert_eq!(changes["removed"][0]["name"], "anyhow", "{changes}");
+        }
+
+        let py = dir.path().join("py_app");
+        fs::create_dir_all(&py).unwrap();
+        fs::write(
+            py.join("app.py"),
+            "import flask\nimport requests\nimport yaml\nfrom PIL import Image\nimport cv2\nimport os\n",
+        )
+        .unwrap();
+        let py_libs = detect(&py, &[]).unwrap();
+        let sug = suggestions(&py, &py_libs);
+        assert_eq!(sug[0]["file"], "requirements.txt");
+        assert!(sug[0]["reason"].as_str().unwrap().contains("reproducible"));
+
+        let shown = write(&py, false).unwrap();
+        assert_eq!(shown["written"], false);
+        assert_eq!(shown["files"][0]["status"], "preview");
+        let content = shown["files"][0]["content"].as_str().unwrap();
+        for pkg in ["flask", "requests", "pyyaml", "pillow", "opencv-python"] {
+            assert!(content.lines().any(|l| l == pkg), "{pkg} in {content}");
+        }
+        assert!(
+            !py.join("requirements.txt").exists(),
+            "no write without --yes"
+        );
+    }
 }

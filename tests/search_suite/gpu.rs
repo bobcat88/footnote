@@ -1,6 +1,5 @@
 //! Integration tests for `footnote gpu` and `footnote status` / `footnote options` readiness (#677).
 use assert_cmd::Command;
-use ring::signature::{Ed25519KeyPair, KeyPair};
 use serde_json::{Value, json};
 use std::io::{Read, Write};
 use std::net::TcpListener;
@@ -12,28 +11,11 @@ fn sha256_hex(bytes: &[u8]) -> String {
 }
 
 fn generate_test_key() -> (Vec<u8>, String) {
-    let pkcs8 = Ed25519KeyPair::generate_pkcs8(&ring::rand::SystemRandom::new())
-        .unwrap()
-        .as_ref()
-        .to_vec();
-    let pub_hex = footnote_core::hex_lower(
-        Ed25519KeyPair::from_pkcs8(&pkcs8)
-            .unwrap()
-            .public_key()
-            .as_ref(),
-    );
-    (pkcs8, pub_hex)
+    crate::common::generate_ed25519_keypair()
 }
 
 fn sign_release_sig(pkcs8: &[u8], asset: &str, version: &str, sha256: &str) -> String {
-    let pair = Ed25519KeyPair::from_pkcs8_maybe_unchecked(pkcs8).unwrap();
-    let kid =
-        footnote_core::hex_lower(&footnote_core::Sha256::digest(pair.public_key().as_ref())[..8]);
-    let v = version.trim().strip_prefix('v').unwrap_or(version.trim());
-    let payload =
-        format!("footnote-sig-v1\nkey_id={kid}\nasset={asset}\nversion={v}\nsha256={sha256}\n");
-    let sig = pair.sign(payload.as_bytes());
-    format!("{payload}sig={}\n", footnote_core::hex_lower(sig.as_ref()))
+    crate::common::sign_release_sig(pkcs8, asset, version, sha256)
 }
 
 fn dll_name() -> String {

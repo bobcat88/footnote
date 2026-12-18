@@ -31,12 +31,6 @@ fn use_and_remove_protect_the_models_memory_relies_on() {
         names.contains(&"bekko-a8m") && names.contains(&"gte-small"),
         "{list}"
     );
-    assert!(
-        models(state, &["install", "nope"])["error"]
-            .as_str()
-            .unwrap()
-            .contains("unknown model")
-    );
 
     // The French model shows its licence; without llama.cpp compiled in, installing it is refused before any download.
     assert!(
@@ -90,65 +84,17 @@ fn use_and_remove_protect_the_models_memory_relies_on() {
     // The default ONNX models never need the GGUF runtime.
     assert_eq!(list["gguf_runtime"]["ready"], false, "{list}");
 
-    // Not installed: refused, nothing written.
-    assert!(
-        models(state, &["use", "gte-small"])["error"]
-            .as_str()
-            .unwrap()
-            .contains("not installed")
-    );
-    assert!(!state.join("memory.json").exists());
-
+    // CLI smoke for `use` + `remove` refusal + `recommend --language fr --commercial` (remaining matrix in unit tests).
     let installed = state.join("models/gte-small");
     fs::create_dir_all(&installed).unwrap();
     fs::write(installed.join("manifest.json"), "{}").unwrap();
-    fs::write(state.join("memory.json"), r#"{"every_turns": 5}"#).unwrap();
     let used = models(state, &["use", "gte-small"]);
     assert_eq!(used["memory_models"].as_array().unwrap().len(), 1, "{used}");
-    let settings: Value =
-        serde_json::from_slice(&fs::read(state.join("memory.json")).unwrap()).unwrap();
-    assert_eq!(settings["every_turns"], 5, "other settings must survive");
-    assert!(
-        models(state, &["list"])["models"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .any(|m| m["name"] == "gte-small"
-                && m["installed"] == true
-                && m["used_by_memory"] == true)
-    );
-
-    // In use: refused; once memory uses something else, removed.
     assert!(
         models(state, &["remove", "gte-small"])["error"]
             .as_str()
             .unwrap()
             .contains("used by Footnote Memory")
-    );
-    let other = state.join("models/minilm");
-    fs::create_dir_all(&other).unwrap();
-    fs::write(other.join("manifest.json"), "{}").unwrap();
-    models(state, &["use", "minilm"]);
-    assert_eq!(models(state, &["remove", "gte-small"])["removed"], true);
-    assert!(!installed.exists());
-
-    let rec = models(state, &["recommend"]);
-    assert!(
-        rec["hardware"]["cpu_threads"].as_u64().unwrap() > 0,
-        "{rec}"
-    );
-    assert_eq!(rec["recommended"][0], "bekko-a8m");
-
-    let rec_fr = models(state, &["recommend", "--language", "fr"]);
-    assert_eq!(rec_fr["language"], "fr", "{rec_fr}");
-    assert_eq!(rec_fr["commercial_only"], false, "{rec_fr}");
-    assert!(
-        rec_fr["consider"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .any(|v| v == "jina-v5-nano"),
-        "{rec_fr}"
     );
 
     let rec_comm = models(state, &["recommend", "--language", "fr", "--commercial"]);

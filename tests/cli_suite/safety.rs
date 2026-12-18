@@ -10,10 +10,7 @@ fn run(db: &Path, args: &[&str]) -> Value {
     serde_json::from_slice(&cmd(db, args).assert().success().get_output().stdout).unwrap()
 }
 fn tmp() -> tempfile::TempDir {
-    tempfile::tempdir_in(
-        std::env::var("TMPDIR").unwrap_or_else(|_| std::env::temp_dir().to_string_lossy().into()),
-    )
-    .unwrap()
+    crate::common::tmp()
 }
 #[test]
 fn incremental_index_handles_stale_move_delete_dedup_and_read_only_search() {
@@ -144,20 +141,8 @@ fn create_v5_db(path: &Path, seed_sql: &str) {
     conn.pragma_update(None, "user_version", 5).unwrap();
 }
 
-fn path_without_indexers() -> std::ffi::OsString {
-    let path = std::env::var_os("PATH").unwrap_or_default();
-    let has_indexer = |dir: &Path| {
-        fs::read_dir(dir).into_iter().flatten().flatten().any(|e| {
-            let name = e.file_name().to_string_lossy().to_ascii_lowercase();
-            ["rust-analyzer", "scip-typescript", "scip-python"]
-                .iter()
-                .any(|t| {
-                    name.strip_prefix(t)
-                        .is_some_and(|rest| rest.is_empty() || rest.starts_with('.'))
-                })
-        })
-    };
-    std::env::join_paths(std::env::split_paths(&path).filter(|d| !has_indexer(d))).unwrap()
+fn path_without_indexers() -> &'static std::ffi::OsString {
+    crate::common::path_without_indexers()
 }
 
 fn run_in_state(state: &Path, args: &[&str], stdin: Option<&str>) -> Value {

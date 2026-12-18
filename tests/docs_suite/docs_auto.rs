@@ -2,46 +2,18 @@
 
 use serde_json::{Value, json};
 use std::{
-    collections::HashMap,
     io::{Read, Write},
     net::TcpListener,
     path::Path,
-    sync::{Arc, Mutex},
+    sync::Arc,
     thread,
 };
 
-type Routes = Arc<Mutex<HashMap<String, (u16, &'static str, Vec<u8>)>>>;
-type Log = Arc<Mutex<Vec<String>>>;
+type Routes = crate::common::mock_http::Routes;
+type Log = crate::common::mock_http::Log;
 
 fn serve(routes: Routes) -> (u16, Log) {
-    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-    let port = listener.local_addr().unwrap().port();
-    let log: Log = Arc::default();
-    let seen = log.clone();
-    thread::spawn(move || {
-        for mut stream in listener.incoming().flatten() {
-            let (routes, seen) = (routes.clone(), seen.clone());
-            thread::spawn(move || {
-                let mut buf = [0u8; 4096];
-                let n = stream.read(&mut buf).unwrap_or(0);
-                let req = String::from_utf8_lossy(&buf[..n]);
-                let path = req.split_whitespace().nth(1).unwrap_or("/").to_string();
-                seen.lock().unwrap().push(path.clone());
-                let entry = routes.lock().unwrap().get(&path).cloned();
-                let (status, ctype, body) = match entry {
-                    Some((code, ct, b)) => (code, ct, b),
-                    None => (404, "text/plain", Vec::new()),
-                };
-                let head = format!(
-                    "HTTP/1.1 {status} OK\r\nContent-Type: {ctype}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
-                    body.len()
-                );
-                let _ = stream.write_all(head.as_bytes());
-                let _ = stream.write_all(&body);
-            });
-        }
-    });
-    (port, log)
+    crate::common::mock_http::serve_routes(routes)
 }
 
 fn html_page(title: &str, body: &str) -> Vec<u8> {

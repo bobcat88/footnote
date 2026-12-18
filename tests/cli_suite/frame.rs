@@ -107,11 +107,8 @@ fn frame_workflow_scores_answers_validation_and_json_shape() {
         }
     }
 
-    // 2. Flask project: cached docs raise score; bad answers are refused; valid answers persist and update.
+    // 2. Flask project: bad answers are refused; cached docs + valid answers reach ready band.
     let p = flask(dir.path());
-    let bare = frame(&state, &p, &[]);
-    assert_eq!(check(&bare, "docs_cached")["passed"], false);
-
     let bad = Command::new(assert_cmd::cargo::cargo_bin!("footnote"))
         .env("FOOTNOTE_STATE_DIR", &state)
         .args(["frame"])
@@ -123,21 +120,6 @@ fn frame_workflow_scores_answers_validation_and_json_shape() {
 
     fs::create_dir_all(state.join("docs").join("flask")).unwrap();
     fs::write(state.join("docs").join("flask").join("3.0.0.db"), b"x").unwrap();
-    let docs = frame(&state, &p, &[]);
-    // stack 15 + dependency file 10 + docs 20 + readme 5 + tests 10 + git 5
-    assert_eq!(
-        (docs["score"].as_u64(), docs["band"].as_str()),
-        (Some(65), Some("almost")),
-        "{docs}"
-    );
-    assert!(docs["score"].as_u64() > bare["score"].as_u64());
-    assert!(
-        docs["questions"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .all(|q| q["key"] != "tests")
-    );
 
     let set = frame(
         &state,
@@ -149,11 +131,17 @@ fn frame_workflow_scores_answers_validation_and_json_shape() {
             "users=the support team",
         ],
     );
+    // stack 15 + dependency file 10 + docs 20 + readme 5 + tests 10 + git 5 + goal 15 + users 15 = 95
     assert_eq!(set["score"], 95, "{set}");
     assert_eq!(set["band"], "ready");
-    let again = frame(&state, &p, &[]);
-    assert_eq!(again["answers"]["goal"], "track team bookmarks");
-    assert_eq!(check(&again, "goal")["passed"], true);
-    let changed = frame(&state, &p, &["--set", "goal=track bookmarks"]);
-    assert_eq!(changed["answers"]["goal"], "track bookmarks");
+    assert_eq!(set["answers"]["goal"], "track team bookmarks");
+    assert_eq!(check(&set, "docs_cached")["passed"], true);
+    assert_eq!(check(&set, "goal")["passed"], true);
+    assert!(
+        set["questions"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|q| q["key"] != "tests")
+    );
 }

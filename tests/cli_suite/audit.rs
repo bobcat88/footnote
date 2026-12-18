@@ -25,10 +25,7 @@ fn state_dir_for(path: &Path) -> PathBuf {
 }
 
 fn tmp() -> tempfile::TempDir {
-    tempfile::tempdir_in(
-        std::env::var("TMPDIR").unwrap_or_else(|_| std::env::temp_dir().to_string_lossy().into()),
-    )
-    .unwrap()
+    common::tmp()
 }
 
 fn fixture(t: &tempfile::TempDir) -> PathBuf {

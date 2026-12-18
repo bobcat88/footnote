@@ -332,17 +332,7 @@ fn shared_fixture() -> &'static SharedFixture {
 }
 
 fn copy_dir_recursive(src: &Path, dst: &Path) {
-    fs::create_dir_all(dst).unwrap();
-    for entry in fs::read_dir(src).unwrap() {
-        let entry = entry.unwrap();
-        let ty = entry.file_type().unwrap();
-        let to = dst.join(entry.file_name());
-        if ty.is_dir() {
-            copy_dir_recursive(&entry.path(), &to);
-        } else {
-            fs::copy(entry.path(), &to).unwrap();
-        }
-    }
+    crate::common::copy_dir_recursive(src, dst);
 }
 
 #[test]
@@ -741,13 +731,47 @@ fn mcp_read_attaches_bounded_related_memories_and_library_hits() {
         run_footnote(&state, &["corpora", "add", docs_db_str]);
     }
 
-    // 1. Symbol mode (`compute_fee`): bounded related memories + library hits, no personal leak, under 256k.
-    let sym_res = mcp_call_isolated(
+    // Batch independent read-only footnote_code calls into one MCP session.
+    let batch = crate::common::mcp_batch(
         &state,
-        &mem_db,
-        "footnote_code",
-        json!({"op": "read", "target": "compute_fee", "root": root_str}),
+        Some(&mem_db),
+        None,
+        &[
+            (
+                1,
+                "footnote_code",
+                json!({"op": "read", "target": "compute_fee", "root": root_str}),
+            ),
+            (
+                2,
+                "footnote_code",
+                json!({"op": "read", "target": "billing::validate", "root": root_str}),
+            ),
+            (
+                3,
+                "footnote_code",
+                json!({"op": "read", "target": "src/billing.rs", "root": root_str}),
+            ),
+            (
+                5,
+                "footnote_code",
+                json!({"op": "read", "target": "src/tiny.rs", "root": root_str}),
+            ),
+            (
+                6,
+                "footnote_code",
+                json!({"op": "read", "target": "definitely_missing_sym", "root": root_str}),
+            ),
+            (
+                7,
+                "footnote_code",
+                json!({"op": "read", "target": "src/billing.rs:1-2,4-5", "root": root_str}),
+            ),
+        ],
     );
+
+    // 1. Symbol mode (`compute_fee`): bounded related memories + library hits, no personal leak, under 256k.
+    let sym_res = batch[0]["result"].clone();
     let sym_raw = sym_res["content"][0]["text"].as_str().unwrap();
     assert!(
         sym_raw.len() <= 256_000,
@@ -784,12 +808,7 @@ fn mcp_read_attaches_bounded_related_memories_and_library_hits() {
     }
 
     // 2. Qualified symbol (`billing::validate`): resolves file `src/billing.rs` for anchored memories.
-    let qualified = mcp_json(&mcp_call_isolated(
-        &state,
-        &mem_db,
-        "footnote_code",
-        json!({"op": "read", "target": "billing::validate", "root": root_str}),
-    ));
+    let qualified = mcp_json(&batch[1]["result"]);
     assert_eq!(qualified["mode"], "symbol", "{qualified}");
     #[cfg(feature = "memory")]
     {
@@ -802,12 +821,7 @@ fn mcp_read_attaches_bounded_related_memories_and_library_hits() {
     }
 
     // 3. Large file (`outline_first`): attaches related memories on file path and doc hits on file stem.
-    let large = mcp_json(&mcp_call_isolated(
-        &state,
-        &mem_db,
-        "footnote_code",
-        json!({"op": "read", "target": "src/billing.rs", "root": root_str}),
-    ));
+    let large = mcp_json(&batch[2]["result"]);
     assert_eq!(large["mode"], "outline_first", "{large}");
     #[cfg(feature = "memory")]
     {
@@ -851,24 +865,14 @@ fn mcp_read_attaches_bounded_related_memories_and_library_hits() {
     }
 
     // 5. Small file (`src/tiny.rs`) and fallback (`definitely_missing_sym`) with no matches omit `related`.
-    let small = mcp_json(&mcp_call_isolated(
-        &state,
-        &mem_db,
-        "footnote_code",
-        json!({"op": "read", "target": "src/tiny.rs", "root": root_str}),
-    ));
+    let small = mcp_json(&batch[3]["result"]);
     assert_eq!(small["mode"], "file_slice", "{small}");
     assert!(
         small.get("related").is_none(),
         "empty related should be omitted: {small}"
     );
 
-    let missing = mcp_json(&mcp_call_isolated(
-        &state,
-        &mem_db,
-        "footnote_code",
-        json!({"op": "read", "target": "definitely_missing_sym", "root": root_str}),
-    ));
+    let missing = mcp_json(&batch[4]["result"]);
     assert_eq!(missing["mode"], "fallback", "{missing}");
     assert!(
         missing.get("related").is_none(),
@@ -876,12 +880,7 @@ fn mcp_read_attaches_bounded_related_memories_and_library_hits() {
     );
 
     // 6. Single-string multi-range `path:a-b,c-d` routes cleanly through batch slice mode.
-    let multi_slice = mcp_json(&mcp_call_isolated(
-        &state,
-        &mem_db,
-        "footnote_code",
-        json!({"op": "read", "target": "src/billing.rs:1-2,4-5", "root": root_str}),
-    ));
+    let multi_slice = mcp_json(&batch[5]["result"]);
     assert_eq!(multi_slice["batch"], true, "{multi_slice}");
     assert_eq!(
         multi_slice["results"].as_array().unwrap().len(),

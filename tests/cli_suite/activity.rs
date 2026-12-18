@@ -1,27 +1,12 @@
 use assert_cmd::Command;
 use serde_json::{Value, json};
-use std::{ffi::OsString, fs, path::Path, sync::OnceLock, time::Duration};
+use std::{ffi::OsString, fs, path::Path, time::Duration};
 
 /// PATH without the folders that hold Footnote Code's compiler indexers. `footnote status` runs each one it finds with
 /// `--version` (Node behind both scip ones) and a fresh state folder has no probe cache, so under a parallel cold build that
 /// alone outlasted the per-command limit (#320). This test is about memory activity, not about the machine's indexers.
 fn path_without_indexers() -> &'static OsString {
-    static PATH: OnceLock<OsString> = OnceLock::new();
-    PATH.get_or_init(|| {
-        let path = std::env::var_os("PATH").unwrap_or_default();
-        let has_indexer = |dir: &Path| {
-            fs::read_dir(dir).into_iter().flatten().flatten().any(|e| {
-                let name = e.file_name().to_string_lossy().to_ascii_lowercase();
-                ["rust-analyzer", "scip-typescript", "scip-python"]
-                    .iter()
-                    .any(|t| {
-                        name.strip_prefix(t)
-                            .is_some_and(|rest| rest.is_empty() || rest.starts_with('.'))
-                    })
-            })
-        };
-        std::env::join_paths(std::env::split_paths(&path).filter(|d| !has_indexer(d))).unwrap()
-    })
+    crate::common::path_without_indexers()
 }
 
 /// Run the engine on `state` and return its JSON output. A failed command fails here, naming itself with its exit status and

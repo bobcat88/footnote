@@ -2001,4 +2001,75 @@ mod tests {
         );
         let _ = srv.join();
     }
+
+    #[test]
+    fn models_validation_use_remove_and_recommend_permutations() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = dir.path();
+
+        assert!(
+            super::install(state, &["nope".into()], false)
+                .unwrap_err()
+                .to_string()
+                .contains("unknown model")
+        );
+        assert!(
+            super::use_models(state, &["gte-small".into()])
+                .unwrap_err()
+                .to_string()
+                .contains("not installed")
+        );
+        assert!(!state.join("memory.json").exists());
+
+        let installed = state.join("models/gte-small");
+        std::fs::create_dir_all(&installed).unwrap();
+        std::fs::write(installed.join("manifest.json"), "{}").unwrap();
+        std::fs::write(state.join("memory.json"), r#"{"every_turns": 5}"#).unwrap();
+        let used = super::use_models(state, &["gte-small".into()]).unwrap();
+        assert_eq!(used["memory_models"].as_array().unwrap().len(), 1, "{used}");
+        let settings: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(state.join("memory.json")).unwrap()).unwrap();
+        assert_eq!(settings["every_turns"], 5, "other settings must survive");
+        assert!(
+            super::list(state).unwrap()["models"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|m| m["name"] == "gte-small"
+                    && m["installed"] == true
+                    && m["used_by_memory"] == true)
+        );
+
+        assert!(
+            super::remove(state, "gte-small")
+                .unwrap_err()
+                .to_string()
+                .contains("used by Footnote Memory")
+        );
+        let other = state.join("models/minilm");
+        std::fs::create_dir_all(&other).unwrap();
+        std::fs::write(other.join("manifest.json"), "{}").unwrap();
+        super::use_models(state, &["minilm".into()]).unwrap();
+        assert_eq!(super::remove(state, "gte-small").unwrap()["removed"], true);
+        assert!(!installed.exists());
+
+        let rec = super::recommend(None, false, None).unwrap();
+        assert!(
+            rec["hardware"]["cpu_threads"].as_u64().unwrap() > 0,
+            "{rec}"
+        );
+        assert_eq!(rec["recommended"][0], "bekko-a8m");
+
+        let rec_fr = super::recommend(None, false, Some("fr")).unwrap();
+        assert_eq!(rec_fr["language"], "fr", "{rec_fr}");
+        assert_eq!(rec_fr["commercial_only"], false, "{rec_fr}");
+        assert!(
+            rec_fr["consider"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|v| v == "jina-v5-nano"),
+            "{rec_fr}"
+        );
+    }
 }

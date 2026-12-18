@@ -53,10 +53,7 @@ fn assert_no_daemon_spawned(state: &std::path::Path) {
 }
 
 fn tmp() -> tempfile::TempDir {
-    tempfile::tempdir_in(
-        std::env::var("TMPDIR").unwrap_or_else(|_| std::env::temp_dir().to_string_lossy().into()),
-    )
-    .unwrap()
+    common::tmp()
 }
 
 fn fixture(t: &tempfile::TempDir) -> PathBuf {
@@ -686,7 +683,7 @@ fn the_hook_starts_a_daemon_only_when_none_is_there() {
     });
     let before = pid();
     assert!(hook("slow").contains("relative % gaps"), "keyword answer");
-    std::thread::sleep(Duration::from_millis(1500)); // a daemon the hook started would have bound the socket by now
+    std::thread::sleep(Duration::from_millis(250)); // a daemon the hook started would have bound the socket by now
     let seen = accepted.load(Ordering::SeqCst);
     assert!(seen >= 1, "the hook did not try the daemon");
     let _probe = UnixStream::connect(&sock).unwrap();
@@ -714,7 +711,7 @@ fn the_hook_starts_a_daemon_only_when_none_is_there() {
         hook("failing").contains("relative % gaps"),
         "keyword answer"
     );
-    std::thread::sleep(Duration::from_millis(1500));
+    std::thread::sleep(Duration::from_millis(250));
     assert_eq!(pid(), serving, "the hook started a second daemon");
     assert!(daemon.0.try_wait().unwrap().is_none(), "the daemon stopped");
     drop(daemon);
@@ -1088,33 +1085,38 @@ fn daemon_code_graph_pool_and_internal_rpcs_enforce_known_project() {
         "daemon did not publish its endpoint in time"
     );
 
-    let rpc = |requests: &[Value]| -> Vec<Value> {
-        let mut mcp = common::KillOnDrop::new(
-            common::std_cmd(&state)
-                .arg("--db")
-                .arg(&db)
-                .arg("mcp")
-                .stdin(Stdio::piped())
-                .stdout(Stdio::piped())
-                .stderr(Stdio::piped())
-                .spawn()
-                .unwrap(),
-        );
-        {
-            let mut stdin = mcp.stdin.take().unwrap();
-            for req in requests {
-                writeln!(stdin, "{req}").unwrap();
-            }
-            stdin.flush().unwrap();
+    let mut mcp = common::KillOnDrop::new(
+        common::std_cmd(&state)
+            .arg("--db")
+            .arg(&db)
+            .arg("mcp")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap(),
+    );
+    let mut mcp_stdin = mcp.stdin.take().unwrap();
+    let mut mcp_stdout = BufReader::new(mcp.stdout.take().unwrap());
+    let mut rpc = |requests: &[Value]| -> Vec<Value> {
+        for req in requests {
+            writeln!(mcp_stdin, "{req}").unwrap();
         }
-        let out = mcp.wait_with_output().unwrap();
-        assert!(out.status.success(), "{out:?}");
-        BufReader::new(out.stdout.as_slice())
-            .lines()
-            .map_while(Result::ok)
-            .filter(|l| !l.trim().is_empty())
-            .map(|l| serde_json::from_str(&l).unwrap())
-            .collect()
+        mcp_stdin.flush().unwrap();
+        let mut out = Vec::with_capacity(requests.len());
+        for _ in 0..requests.len() {
+            let mut line = String::new();
+            loop {
+                line.clear();
+                let n = mcp_stdout.read_line(&mut line).unwrap();
+                assert!(n > 0, "footnote mcp exited prematurely");
+                if !line.trim().is_empty() {
+                    out.push(serde_json::from_str(&line).unwrap());
+                    break;
+                }
+            }
+        }
+        out
     };
 
     // 1. Neither hidden RPC appears in tools/list, and unknown roots fail closed.
@@ -1207,6 +1209,9 @@ fn daemon_code_graph_pool_and_internal_rpcs_enforce_known_project() {
         synced,
         "in-daemon coalesced code-sync did not publish refreshed_symbol"
     );
+    drop(mcp_stdin);
+    let out = mcp.wait_with_output().unwrap();
+    assert!(out.status.success(), "{out:?}");
 }
 
 #[test]
