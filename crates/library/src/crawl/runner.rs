@@ -665,7 +665,7 @@ pub fn crawl(out: &Path, o: &Options, progress: &mut dyn FnMut(u64, u64)) -> Res
                 MAX_CONCURRENCY.min(o.max_pages.max(1))
             },
         };
-        let allowed = |u: &Url| robots.as_ref().is_none_or(|r| r.allowed(u.as_str()));
+        let allowed = |u: &Url| robots.as_ref().is_none_or(|r| r.allowed_url(u));
         run_pool(pool, &allowed, &mut pacer, &mut state, out, progress)?;
     }
     let (urls, meta, quarantined) = (&state.urls, &state.meta, &state.quarantined);

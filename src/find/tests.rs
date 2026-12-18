@@ -444,7 +444,8 @@ fn models_for_picks_from_models_resolved_once_per_request() {
     .unwrap();
     std::fs::remove_dir_all(&model).unwrap();
     let models = super::SearchModels {
-        configured: configured.clone(),
+        configured_dirs: Vec::new(),
+        configured: std::sync::OnceLock::from(configured.clone()),
         installed_dirs: Vec::new(),
         installed: std::sync::OnceLock::from(configured),
     };

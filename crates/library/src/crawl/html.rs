@@ -714,7 +714,7 @@ pub(super) fn strip_hidden_html_links(html: &str) -> (String, Vec<String>, Vec<S
         &mut text_buf,
     );
     let source = if let Some(main_id) = first_main {
-        let mut main_html = String::new();
+        let mut main_html = String::with_capacity(html.len() / 2);
         serialize_clean_html(&nodes, main_id, &mut main_html);
         if main_html.len() > 100 {
             main_html
@@ -830,6 +830,9 @@ pub(super) fn strip_markdown_comments(md: &str) -> (Cow<'_, str>, Vec<String>) {
 
 /// Decode ASCII-mapped Unicode Tag sequences (`\u{E0020}..=\u{E007E}`) for quarantine inspection before stripping.
 pub(super) fn extract_unicode_tags(s: &str) -> Vec<String> {
+    if !s.as_bytes().contains(&0xF3) {
+        return Vec::new();
+    }
     let mut out = Vec::new();
     let mut cur = String::new();
     for c in s.chars() {
