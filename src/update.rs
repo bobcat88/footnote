@@ -25,12 +25,14 @@ fn aside(exe: &Path, tag: &str) -> Result<PathBuf> {
     let name = exe.file_name().context("binary name")?.to_string_lossy();
     let base = format!("{name}.{tag}-{}", stamp());
     let first = exe.with_file_name(&base);
-    if !first.exists() {
+    // symlink_metadata: a dangling link counts as taken, so a rename never lands through one.
+    let taken = |p: &Path| std::fs::symlink_metadata(p).is_ok();
+    if !taken(&first) {
         return Ok(first);
     }
     (1..1000)
         .map(|n| exe.with_file_name(format!("{base}-{n:03}")))
-        .find(|p| !p.exists())
+        .find(|p| !taken(p))
         .context("too many leftover copies of the binary beside it")
 }
 
@@ -117,8 +119,12 @@ fn copy_staged(from: &Path, exe: &Path) -> Result<PathBuf> {
     std::io::copy(&mut src, &mut dst).context("stage the new binary")?;
     dst.sync_all()?;
     drop(dst);
-    let perms = std::fs::metadata(from)?.permissions();
-    std::fs::set_permissions(&staged, perms)?;
+    // Owner-only and executable: the source's loose mode bits (group/world write) are never copied onto the new binary.
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&staged, std::fs::Permissions::from_mode(0o700))?;
+    }
     Ok(staged)
 }
 
@@ -140,11 +146,18 @@ fn update_exe(
         "refusing to update {} from itself",
         exe.display()
     );
-    let version = probe(from)?;
-    let warning = lacks_llama(from).then_some(
+    // Stage first, then probe the staged private copy: the probe runs exactly the bytes that will be installed.
+    let staged = copy_staged(from, exe)?;
+    let version = match probe(&staged) {
+        Ok(v) => v,
+        Err(e) => {
+            let _ = std::fs::remove_file(&staged);
+            return Err(e);
+        }
+    };
+    let warning = lacks_llama(&staged).then_some(
         "the new binary cannot load GGUF models (built without `--features llama`), and Memory is configured with a GGUF model: recall will rank by keyword only and new memories get no vectors. Install a release build, or build with `--features llama` (CONTRIBUTING.md), then `footnote plugins install gguf-runtime --yes`"
     );
-    let staged = copy_staged(from, exe)?;
     let keep = match aside(exe, "replaced") {
         Ok(k) => k,
         Err(e) => {
@@ -422,7 +435,7 @@ pub(crate) fn download_with(
     let expected = crate::models::parse_checksum(&fetch_small_text(sum_url, "footnote-update")?)?;
     let sig_text = fetch_small_text(sig_url, "footnote-update")?;
     // Refuse a release whose signature does not cover this checksum before downloading anything large.
-    verify_detached(
+    let early = verify_detached(
         &sig_text,
         &name,
         &version,
@@ -431,6 +444,17 @@ pub(crate) fn download_with(
         revoked_ids,
     )
     .context("the installer's signature is not valid; nothing was downloaded")?;
+    let floor_file = state.join("update-signature-floor");
+    if let Some(ts) = early.timestamp {
+        let floor = std::fs::read_to_string(&floor_file)
+            .ok()
+            .and_then(|s| s.trim().parse::<u64>().ok())
+            .unwrap_or(0);
+        ensure!(
+            ts >= floor,
+            "the release signature is older than one already accepted; refusing a rollback"
+        );
+    }
     let dir = state.join("updates");
     crate::state::ensure_private_dir(&dir)?;
     footnote_core::no_links(&dir)?;
@@ -464,6 +488,10 @@ pub(crate) fn download_with(
         },
     )?;
     let (got, verified) = (fetched.sha256, fetched.checked);
+    if let Some(ts) = verified.timestamp {
+        // Best effort: the floor only ever moves forward.
+        let _ = crate::atomic::write_bytes_atomic(&floor_file, ts.to_string().as_bytes());
+    }
     footnote_core::no_links(&to)?;
     // Older downloads are not needed once a newer one is verified (even on cache hit).
     for old in std::fs::read_dir(&dir)?.flatten() {

@@ -2,8 +2,9 @@
 //!
 //! On Windows `USERPROFILE` comes first, then `HOME`. Elsewhere only `HOME` counts: under WSL a forwarded
 //! `USERPROFILE` (e.g. `/mnt/c/Users/x`) would otherwise point Linux code at the Windows profile.
+use std::ffi::OsStr;
 use std::ffi::OsString;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 /// Pure choice between the two variables, so it can be tested without touching the process environment.
 pub fn pick_home(
@@ -24,6 +25,14 @@ pub fn home_dir() -> Option<PathBuf> {
         std::env::var_os("USERPROFILE"),
         cfg!(windows),
     )
+}
+
+/// Canonical form of `raw` when it resolves (symlinks and `..` followed) to a place inside `home`; `None` otherwise.
+/// Keeps GEMINI_HOME-style overrides from escaping the home directory.
+pub(crate) fn canonical_subdir_of_home(raw: &OsStr, home: &Path) -> Option<PathBuf> {
+    let canon_home = home.canonicalize().ok()?;
+    let canon_dir = Path::new(raw).canonicalize().ok()?;
+    canon_dir.starts_with(&canon_home).then_some(canon_dir)
 }
 
 #[cfg(test)]

@@ -52,6 +52,8 @@ variables:
   DEBIAN_IMAGE: debian:13.8@sha256:3cda3ca472ce45507a5109c6a3907093e24d9ae67d55954c9a07a45665dafba2
   RUST_IMAGE: rust:1.100.0-slim-trixie@sha256:24516ae4487ab804e3db145c93f7240e58e225587ab9b7c62ea31a218727bf67
   ALPINE_IMAGE: alpine:3.24.4@sha256:f59abe656b692d901e184be3445e084786602108599d2a51d229c0f5a48c71bf
+  # Pinned Ed25519 release public key: sign:release, the install smoke tests and the docker push all verify against it.
+  RELEASE_PUBLIC_KEY: 4a08bd33adfabb61a2965677d0bf6fdd1ad6419a1643683b79acd028800d4e41
   DOCKER_IMAGE: docker:29.10.0-cli@sha256:34507eb5069d8be82c95dd3b6987d4250fd5fee49b82e2509b7d7a7030740d6d
   DIND_IMAGE: docker:29.10.0-dind@sha256:4bbc7223f81db790097c6dea42fb93e05b8fead4f0431fbe6ccaba6e8473201c
   WINDOWS_SERVER_IMAGE: mcr.microsoft.com/windows/server:ltsc2022@sha256:93adeed1829da253ce765d5588938ee522039fdba965194c0c2105fce14976a8
@@ -658,10 +660,8 @@ sign:release:
   tags: [$LINUX_RUNNER]
   environment:
     name: release
-  needs: [installer:windows, gguf-runtime:linux, lang-cpp:linux]
+  needs: [build:global, installer:windows, gguf-runtime:linux, lang-cpp:linux]
   timeout: 10m
-  variables:
-    RELEASE_PUBLIC_KEY: 4a08bd33adfabb61a2965677d0bf6fdd1ad6419a1643683b79acd028800d4e41
   rules:
     - if: $CI_COMMIT_TAG =~ /^v[0-9]+\.[0-9]+\.[0-9]+$/ && $CI_COMMIT_REF_PROTECTED == "true"
   script:
@@ -679,6 +679,14 @@ sign:release:
       set -- --file "installer/out/$SETUP" --file gpu/ggml-vulkan.dll
       for f in gguf/*.dll gguf-linux/*.so; do set -- "$@" --file "$f"; done
       for f in lang-cpp/*.dll lang-cpp-linux/*.so; do set -- "$@" --file "$f"; done
+      # dist's archives and shell/PowerShell installers (#766): checksum each (dist's own .sha256 is kept) and sign it, so the
+      # install scripts users pipe into a shell can be verified against the pinned key.
+      for f in target/distrib/*; do
+        case "$(basename "$f")" in *.sha256|*.sig|sha256.sum|*dist-manifest.json) continue ;; esac
+        test -f "$f" || continue
+        test -f "$f.sha256" || (cd target/distrib && sha256sum "$(basename "$f")" > "$(basename "$f").sha256")
+        set -- "$@" --file "$f"
+      done
       python3 scripts/sign_release.py --key-env RELEASE_SIGNING_KEY --version "$VERSION" "$@"
       python3 scripts/sign_release.py --verify --pubkey "$RELEASE_PUBLIC_KEY" --version "$VERSION" "$@"
       # The plugin manifest (#388): sizes and SHA-256 of the plugin files this build produced, signed like them.
@@ -700,6 +708,8 @@ sign:release:
       - gguf-linux/*.sig
       - lang-cpp/*.sig
       - lang-cpp-linux/*.sig
+      - target/distrib/*.sig
+      - target/distrib/*.sha256
       - plugins-manifest.json
       - plugins-manifest.json.sig
 
@@ -752,6 +762,10 @@ publish:
       test -f "installer/out/$SETUP.sig" -a -f gpu/ggml-vulkan.dll.sig || { echo "sign:release left no $SETUP.sig or ggml-vulkan.dll.sig"; exit 1; }
       test -f plugins-manifest.json -a -f plugins-manifest.json.sig || { echo "sign:release left no signed plugins-manifest.json"; exit 1; }
       for f in gguf/*.dll gguf-linux/*.so lang-cpp/*.dll lang-cpp-linux/*.so; do
+        test -f "$f.sha256" -a -f "$f.sig" || { echo "no checksum or signature for $f"; exit 1; }
+      done
+      for f in target/distrib/*; do
+        case "$(basename "$f")" in *.sha256|*.sig|sha256.sum|*dist-manifest.json) continue ;; esac
         test -f "$f.sha256" -a -f "$f.sig" || { echo "no checksum or signature for $f"; exit 1; }
       done
 
@@ -902,16 +916,24 @@ github:release:
       optional: true
       artifacts: false
   timeout: 15m
-  variables:
-    GIT_STRATEGY: none
+  # Checked out only for scripts/sign_release.py; everything is downloaded anonymously, as a user would (no CI_JOB_TOKEN header).
   rules:
     - if: $CI_COMMIT_TAG
     - if: $CI_PIPELINE_SOURCE == "web"
     - if: $CI_PIPELINE_SOURCE == "schedule"
   script:
     - apt-get update -qq
-    - apt-get install -y -qq curl ca-certificates xz-utils libgomp1 libssl3t64 > /dev/null || apt-get install -y -qq curl ca-certificates xz-utils libgomp1 libssl3 > /dev/null
-    - curl --proto '=https' --tlsv1.2 -LsSf https://gitlab.com/johanproust/footnote/-/releases/permalink/latest/downloads/footnote-installer.sh | sh
+    - apt-get install -y -qq curl ca-certificates xz-utils libgomp1 python3 openssl libssl3t64 > /dev/null || apt-get install -y -qq curl ca-certificates xz-utils libgomp1 python3 openssl libssl3 > /dev/null
+    - |
+      set -eu
+      BASE=https://gitlab.com/johanproust/footnote/-/releases/permalink/latest/downloads
+      curl --proto '=https' --tlsv1.2 -fLsS -o /tmp/footnote-installer.sh "$BASE/footnote-installer.sh"
+      curl --proto '=https' --tlsv1.2 -fLsS -o /tmp/footnote-installer.sh.sha256 "$BASE/footnote-installer.sh.sha256"
+      curl --proto '=https' --tlsv1.2 -fLsS -o /tmp/footnote-installer.sh.sig "$BASE/footnote-installer.sh.sig"
+      TAG="$(curl --proto '=https' --tlsv1.2 -fsS https://gitlab.com/api/v4/projects/johanproust%2Ffootnote/releases/permalink/latest | python3 -c 'import json,sys; print(json.load(sys.stdin)["tag_name"])')"
+      (cd /tmp && sha256sum -c footnote-installer.sh.sha256)
+      python3 scripts/sign_release.py --verify --pubkey "$RELEASE_PUBLIC_KEY" --version "$TAG" --file /tmp/footnote-installer.sh
+      sh /tmp/footnote-installer.sh
     - ~/.cargo/bin/footnote --version
     - FOOTNOTE_STATE_DIR="$CI_PROJECT_DIR/smoke-state" ~/.cargo/bin/footnote status > /dev/null
 
@@ -983,7 +1005,8 @@ install-smoke:windows:
 # --- Docker image (#392): build, smoke suite, and on a release tag push to registry.gitlab.com/johanproust/footnote ----------
 
 docker:image:
-  stage: build
+  # In the publish stage so a tag's push waits for sign:release (its signatures verified against the pinned key).
+  stage: publish
   image: $DOCKER_IMAGE
   services:
     - name: $DIND_IMAGE
@@ -991,6 +1014,9 @@ docker:image:
   tags: [$LINUX_RUNNER]
   needs:
     - job: plan
+      optional: true
+      artifacts: false
+    - job: sign:release
       optional: true
       artifacts: false
   timeout: 1h30m
@@ -1032,6 +1058,8 @@ docker:image:
       if [ -n "${CI_COMMIT_TAG:-}" ]; then
         set -eu
         VERSION="${CI_COMMIT_TAG#v}"
+        # Verify before any push: the image must be the tagged version and run.
+        docker run --rm footnote:local --version | grep -F "footnote $VERSION"
         printf '%s' "$CI_REGISTRY_PASSWORD" | docker login --username "$CI_REGISTRY_USER" --password-stdin "$CI_REGISTRY"
         docker tag footnote:local "$CI_REGISTRY_IMAGE:$VERSION"
         docker tag footnote:local "$CI_REGISTRY_IMAGE:latest"
@@ -1093,7 +1121,7 @@ deps:report:
       : > cargo-advisories.txt
       for manifest in Cargo.toml apps/launcher/src-tauri/Cargo.toml crates/gguf-runtime/Cargo.toml crates/lang-cpp/Cargo.toml; do
         printf '=== %s ===\n' "$manifest" >> cargo-advisories.txt
-        if ! cargo deny --manifest-path "$manifest" check advisories >> cargo-advisories.txt 2>&1; then
+        if ! cargo deny --manifest-path "$manifest" check all >> cargo-advisories.txt 2>&1; then
           deny_rc=1
         fi
       done

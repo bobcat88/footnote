@@ -60,11 +60,18 @@ pub const REVOKED_RELEASE_KEY_IDS: &[&str] = &[];
 pub const MAX_TEXT_METADATA_BYTES: u64 = 4096;
 
 const FORMAT: &str = "footnote-sig-v1";
+/// Same as v1 plus a signed `timestamp=` (Unix seconds) line after `version=`, so a verifier can refuse a future-dated or
+/// older-than-seen signature (#766). v1 stays accepted so existing releases keep verifying.
+const FORMAT_V2: &str = "footnote-sig-v2";
+/// How far ahead of this machine's clock a signed timestamp may be.
+pub const MAX_TIMESTAMP_SKEW_SECS: u64 = 24 * 3600;
 
 /// What a signature check established.
 #[derive(Debug, Clone)]
 pub struct VerifiedSignature {
     pub key_id: String,
+    /// Signed Unix time of the release; None for a v1 signature.
+    pub timestamp: Option<u64>,
 }
 
 /// A key's id: the first 8 bytes of the SHA-256 of the raw public key, in lowercase hex (as in `bundle.rs`).
@@ -93,6 +100,7 @@ fn check_asset(asset: &str) -> Result<()> {
             && asset.len() <= 255
             && asset.bytes().all(|b| b.is_ascii_graphic())
             && !asset.contains(['/', '\\', '='])
+            && asset != "."
             && !asset.contains(".."),
         "unexpected release file name {asset:?}"
     );
@@ -116,6 +124,40 @@ fn normalize_version(version: &str) -> Result<&str> {
 /// The signed bytes: the first five lines, each ending in `\n`.
 fn payload(key_id: &str, asset: &str, version: &str, sha256: &str) -> String {
     format!("{FORMAT}\nkey_id={key_id}\nasset={asset}\nversion={version}\nsha256={sha256}\n")
+}
+
+fn payload_v2(key_id: &str, asset: &str, version: &str, timestamp: u64, sha256: &str) -> String {
+    format!(
+        "{FORMAT_V2}\nkey_id={key_id}\nasset={asset}\nversion={version}\ntimestamp={timestamp}\nsha256={sha256}\n"
+    )
+}
+
+/// Like `sign_detached` but writes the v2 envelope with a signed `timestamp`.
+#[cfg_attr(not(test), allow(dead_code))]
+pub fn sign_detached_v2(
+    pkcs8_der: &[u8],
+    asset: &str,
+    version: &str,
+    timestamp: u64,
+    sha256: &str,
+) -> Result<String> {
+    check_asset(asset)?;
+    let version = normalize_version(version)?;
+    ensure!(
+        is_lower_hex(sha256, 64),
+        "the SHA-256 must be 64 lowercase hex characters"
+    );
+    let pair = Ed25519KeyPair::from_pkcs8_maybe_unchecked(pkcs8_der)
+        .map_err(|e| anyhow::anyhow!("not an Ed25519 PKCS#8 private key: {e}"))?;
+    let signed = payload_v2(
+        &key_id(pair.public_key().as_ref()),
+        asset,
+        version,
+        timestamp,
+        sha256,
+    );
+    let sig = pair.sign(signed.as_bytes());
+    Ok(format!("{signed}sig={}\n", hex_lower(sig.as_ref())))
 }
 
 /// Sign `asset` at `version` whose SHA-256 is `sha256`. `pkcs8_der` may be PKCS#8 v1 (RFC 8410, 48 bytes, as OpenSSL
@@ -165,21 +207,37 @@ pub fn verify_detached(
         .strip_suffix('\n')
         .context("malformed release signature: the last line has no line ending")?;
     let lines: Vec<&str> = body.split('\n').collect();
+    let v2 = lines[0] == FORMAT_V2;
     ensure!(
-        lines.len() == 6,
-        "malformed release signature: expected 6 lines, found {}",
-        lines.len()
-    );
-    ensure!(
-        lines[0] == FORMAT,
+        v2 || lines[0] == FORMAT,
         "unsupported release signature format {:?}",
         lines[0]
+    );
+    let want = if v2 { 7 } else { 6 };
+    ensure!(
+        lines.len() == want,
+        "malformed release signature: expected {want} lines, found {}",
+        lines.len()
     );
     let kid = field(lines[1], "key_id")?;
     let asset = field(lines[2], "asset")?;
     let version = field(lines[3], "version")?;
-    let sha256 = field(lines[4], "sha256")?;
-    let sig = field(lines[5], "sig")?;
+    // v2 carries one more signed line (timestamp) before sha256.
+    let (timestamp, rest) = if v2 {
+        let raw = field(lines[4], "timestamp")?;
+        ensure!(
+            !raw.is_empty()
+                && raw.len() <= 12
+                && raw.bytes().all(|b| b.is_ascii_digit())
+                && (raw == "0" || !raw.starts_with('0')),
+            "malformed release signature: bad timestamp"
+        );
+        (Some(raw.parse::<u64>()?), 5)
+    } else {
+        (None, 4)
+    };
+    let sha256 = field(lines[rest], "sha256")?;
+    let sig = field(lines[rest + 1], "sig")?;
     ensure!(
         is_lower_hex(kid, 16),
         "malformed release signature: bad key_id"
@@ -221,14 +279,28 @@ pub fn verify_detached(
         .find(|k| key_id(k) == kid)
         .with_context(|| format!("release signing key {kid} is not a pinned key"))?;
     let sig = unhex(sig).context("malformed release signature: bad sig")?;
+    let signed = match timestamp {
+        Some(ts) => payload_v2(kid, asset, version, ts, sha256),
+        None => payload(kid, asset, version, sha256),
+    };
     if UnparsedPublicKey::new(&ED25519, &key)
-        .verify(payload(kid, asset, version, sha256).as_bytes(), &sig)
+        .verify(signed.as_bytes(), &sig)
         .is_err()
     {
         bail!("the release signature does not verify against pinned key {kid}");
     }
+    if let Some(ts) = timestamp {
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| d.as_secs());
+        ensure!(
+            ts <= now.saturating_add(MAX_TIMESTAMP_SKEW_SECS),
+            "the release signature is dated in the future"
+        );
+    }
     Ok(VerifiedSignature {
         key_id: kid.to_string(),
+        timestamp,
     })
 }
 
@@ -516,10 +588,45 @@ mod tests {
     }
 
     #[test]
+    fn v2_signatures_carry_a_signed_timestamp_and_refuse_the_future() {
+        let (pkcs8, public) = testkit::keypair();
+        let sha = "ab".repeat(32);
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_secs();
+        let check = |text: &str| verify_detached(text, "a.exe", "0.9.0", &sha, &[&public], &[]);
+        let ok = sign_detached_v2(&pkcs8, "a.exe", "0.9.0", now, &sha).unwrap();
+        assert_eq!(check(&ok).unwrap().timestamp, Some(now));
+        // The timestamp is signed: editing it breaks the signature.
+        let edited = ok.replace(
+            &format!("timestamp={now}"),
+            &format!("timestamp={}", now - 1),
+        );
+        assert!(
+            check(&edited)
+                .unwrap_err()
+                .to_string()
+                .contains("does not verify")
+        );
+        let future = sign_detached_v2(
+            &pkcs8,
+            "a.exe",
+            "0.9.0",
+            now + MAX_TIMESTAMP_SKEW_SECS + 3600,
+            &sha,
+        )
+        .unwrap();
+        assert!(check(&future).unwrap_err().to_string().contains("future"));
+        let padded = ok.replace(&format!("timestamp={now}"), &format!("timestamp=0{now}"));
+        assert!(check(&padded).is_err());
+    }
+
+    #[test]
     fn signing_refuses_unsafe_names_and_hashes() {
         let (pkcs8, _) = testkit::keypair();
         let sha = "ab".repeat(32);
-        for asset in ["../a.exe", "a/b", "a\\b", "a b", "a=b", "", "a\n"] {
+        for asset in ["../a.exe", "a/b", "a\\b", "a b", "a=b", "", "a\n", "."] {
             assert!(
                 sign_detached(&pkcs8, asset, "1.0.0", &sha).is_err(),
                 "{asset:?}"

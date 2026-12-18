@@ -168,62 +168,14 @@ struct ProbeCache {
 
 static MEMORY_PROBE_CACHE: OnceLock<Mutex<Option<ProbeCache>>> = OnceLock::new();
 
-#[cfg(windows)]
-fn candidates_in_dir(dir: &Path, bin: &str, pathext_env: Option<&OsStr>) -> Vec<PathBuf> {
-    if Path::new(bin).extension().is_some() {
-        return vec![dir.join(bin)];
-    }
-    let raw = pathext_env
-        .map(|s| s.to_string_lossy().into_owned())
-        .unwrap_or_default();
-    let exts: Vec<&str> = raw
-        .split(';')
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .collect();
-    let exts = if exts.is_empty() {
-        vec![".COM", ".EXE", ".BAT", ".CMD"]
-    } else {
-        exts
-    };
-    exts.into_iter()
-        .map(|ext| dir.join(format!("{bin}{ext}")))
-        .collect()
-}
-
-#[cfg(not(windows))]
-fn candidates_in_dir(dir: &Path, bin: &str, _pathext_env: Option<&OsStr>) -> Vec<PathBuf> {
-    vec![dir.join(bin)]
-}
-
-#[cfg(unix)]
-fn is_executable_file(path: &Path) -> bool {
-    use std::os::unix::fs::PermissionsExt;
-    std::fs::metadata(path)
-        .is_ok_and(|meta| meta.is_file() && (meta.permissions().mode() & 0o111 != 0))
-}
-
-#[cfg(not(unix))]
-fn is_executable_file(path: &Path) -> bool {
-    path.is_file()
-}
-
+/// First runnable `bin` on `path_env`: delegates to `footnote_core::resolve_on_path`, so relative `PATH` entries are
+/// ignored and only a validated `PATHEXT` (`.exe`/`.com`/`.bat`/`.cmd`) is probed on Windows (#766).
 pub(crate) fn resolve_on_path(
     bin: &str,
     path_env: &OsStr,
     pathext_env: Option<&OsStr>,
 ) -> Option<PathBuf> {
-    for dir in std::env::split_paths(path_env) {
-        if dir.as_os_str().is_empty() {
-            continue;
-        }
-        for candidate in candidates_in_dir(&dir, bin, pathext_env) {
-            if is_executable_file(&candidate) {
-                return Some(candidate);
-            }
-        }
-    }
-    None
+    footnote_core::resolve_on_path(bin, path_env, pathext_env, &[])
 }
 
 fn fingerprint(path: &Path) -> Option<ProbeFingerprint> {

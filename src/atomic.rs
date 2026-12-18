@@ -28,6 +28,7 @@ fn persist_bytes(path: &Path, bytes: &[u8]) -> Result<()> {
     let mut tmp = tempfile::NamedTempFile::new_in(dir)?;
     tmp.write_all(bytes)?;
     tmp.flush()?;
+    tmp.as_file().sync_all()?;
     persist_temp(tmp, path)
 }
 

@@ -28,7 +28,10 @@ def too_long(text):
 class Embedder:
     def __init__(self, model_path):
         model = Path(model_path)
-        manifest_bytes = (model / "manifest.json").read_bytes()
+        manifest_path = model / "manifest.json"
+        if model.is_symlink() or manifest_path.is_symlink():
+            raise ValueError("model folder or manifest is a symlink")
+        manifest_bytes = manifest_path.read_bytes()
         m = json.loads(manifest_bytes)
         if m["pooling"] != "attention-mask-mean-l2" or not 1 <= m["max_length"] <= 512 or m["dimension"] != 384:
             raise ValueError("unsupported embedding recipe")
@@ -127,6 +130,8 @@ if __name__ == "__main__":
             serve(sys.argv[2])
         else:
             request_path = Path(sys.argv[2])
+            if request_path.is_symlink():
+                raise ValueError("request file is a symlink")
             if request_path.stat().st_size > 64000000:
                 raise ValueError("request exceeds 64 MB")
             print(json.dumps(Embedder(sys.argv[1]).encode(json.loads(request_path.read_text(encoding="utf-8")))))

@@ -173,7 +173,33 @@ fn validate_git_entry(root: &Path) -> GitEntryState {
     if !dir_meta.is_dir() || footnote_core::is_link_meta(&dir_meta) {
         return GitEntryState::Invalid;
     }
+    if !commondir_is_safe(&resolved) {
+        return GitEntryState::Invalid;
+    }
     GitEntryState::Valid
+}
+
+/// A linked worktree's git dir may name its shared dir in `<gitdir>/commondir`: refuse UNC/device paths and links there too (#766).
+fn commondir_is_safe(gitdir: &Path) -> bool {
+    let file = gitdir.join("commondir");
+    let meta = match std::fs::symlink_metadata(&file) {
+        Ok(m) => m,
+        Err(e) => return e.kind() == std::io::ErrorKind::NotFound,
+    };
+    if !meta.is_file() || meta.len() > GITFILE_MAX_BYTES || footnote_core::is_link_meta(&meta) {
+        return false;
+    }
+    let Ok(text) = std::fs::read_to_string(&file) else {
+        return false;
+    };
+    let raw = text.lines().next().unwrap_or("").trim();
+    if raw.is_empty() || raw.contains('\0') || is_unc_or_device_path(raw) {
+        return false;
+    }
+    let target = gitdir.join(raw);
+    footnote_core::no_links(&target).is_ok()
+        && std::fs::symlink_metadata(&target)
+            .is_ok_and(|m| m.is_dir() && !footnote_core::is_link_meta(&m))
 }
 
 fn run_git(root: &Path, args: &[&str]) -> Option<(Option<i32>, String)> {

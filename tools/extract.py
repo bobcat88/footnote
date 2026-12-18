@@ -115,6 +115,9 @@ def extract(path):
     from PIL import Image
     import numpy as np
     Image.MAX_IMAGE_PIXELS = MAX_PIXELS
+    # A decompression-bomb warning (between 1x and 2x the limit) is an error too, never a silent decode.
+    import warnings
+    warnings.simplefilter('error', Image.DecompressionBombWarning)
     ocr_used = False
     def ocr(image):
         global _OCR_ENGINE
@@ -126,7 +129,15 @@ def extract(path):
             _OCR_ENGINE = RapidOCR(intra_op_num_threads=1, inter_op_num_threads=1)
         ocr_used = True
         result, _ = _OCR_ENGINE(np.asarray(image.convert('RGB')))
-        return '\n'.join(row[1] for row in result or [] if row[2] >= 0.5)
+        # Stream the rows against the character budget instead of joining an unbounded list first.
+        rows, size = [], 0
+        for row in result or []:
+            if row[2] >= 0.5:
+                size += len(row[1]) + 1
+                if size > MAX_CHARS:
+                    raise ValueError('extracted text limit exceeded')
+                rows.append(row[1])
+        return '\n'.join(rows)
     pages = []
     total_chars = 0
     if path.suffix.lower() == '.pdf':
@@ -148,7 +159,7 @@ def extract(path):
                         remaining = MAX_CHARS - total_chars
                         if remaining <= 0 or textpage.count_chars() > remaining:
                             raise ValueError('extracted text limit exceeded')
-                        text = textpage.get_text_range().replace('\r\n', '\n').replace('\r', '\n')
+                        text = textpage.get_text_range(0, remaining).replace('\r\n', '\n').replace('\r', '\n')
                     finally:
                         textpage.close()
                     width, height = page.get_size()
@@ -157,7 +168,11 @@ def extract(path):
                         pdfium_c, page, page_area
                     )
                     if page_needs_ocr(text, has_images, max_ratio, has_non_text):
-                        scale = min(2.0, (MAX_PIXELS / max(width * height, 1)) ** 0.5 * 0.9)
+                        # abs(): a negative or flipped page box must not turn the scale into a complex number.
+                        scale = min(2.0, (MAX_PIXELS / max(page_area, 1.0)) ** 0.5 * 0.9)
+                        # Check the size before PDFium allocates the bitmap, not after.
+                        if page_area * scale * scale > MAX_PIXELS:
+                            raise ValueError('image pixel limit exceeded')
                         bitmap = page.render(scale=scale)
                         try:
                             extra = ocr(bitmap.to_pil())
@@ -165,6 +180,8 @@ def extract(path):
                             bitmap.close()
                         # Keep layer text and OCR as separately marked evidence.
                         if extra.strip():
+                            if len(text) + len(extra) > remaining:
+                                raise ValueError('extracted text limit exceeded')
                             text += '\n[OCR transcription, may contain errors]\n' + extra
                     pages.append({'page': n + 1, 'text': text})
                     total_chars += len(text)

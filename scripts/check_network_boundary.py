@@ -22,8 +22,16 @@ NETWORK_CRATES: frozenset[str] = frozenset(
         "async-tungstenite", "websocket", "surf", "isahc", "curl", "curl-sys", "attohttpc",
         "minreq", "awc", "actix-web", "axum", "warp", "rocket", "tiny_http", "httparse",
         "native-tls", "openssl", "rustls", "http-client", "ehttp", "nyquest", "trillium",
+        # TLS glue, HTTP/3 and RPC stacks, and low-level HTTP parsers that only a network client needs (#766).
+        "hyper-rustls", "hyper-tls", "tokio-rustls", "tokio-native-tls", "ureq-proto", "openssl-sys",
+        "quinn", "h3", "tonic", "soketto", "reqwest-middleware", "http-types", "httpdate",
     }
 )
+
+# Crates whose build script may download prebuilt binaries: ort-sys fetches ONNX Runtime when its `download-binaries`
+# feature is on. footnote-search is the only crate that depends on ort; a download at build time is a network access too.
+BUILD_DOWNLOAD_FEATURES: dict[str, str] = {"ort": "download-binaries"}
+BUILD_DOWNLOAD_ALLOWED: frozenset[str] = frozenset({"footnote-search"})
 
 INSTRUCTION = (
     "Footnote is local-first: only footnote-library (documentation crawl) and the footnote binary "
@@ -43,6 +51,9 @@ def find_violations(metadata: dict) -> list[str]:
         manifest = package["manifest_path"].replace("\\", "/")
         manifest = manifest[len(root) + 1 :] if manifest.startswith(root + "/") else manifest
         for dep in package["dependencies"]:
+            feature = BUILD_DOWNLOAD_FEATURES.get(dep["name"])
+            if feature in (dep.get("features") or []) and package["name"] not in BUILD_DOWNLOAD_ALLOWED:
+                out.append(f"{manifest}:1: network-boundary: {package['name']} enables {dep['name']}/{feature} (build-time download)")
             if dep["name"] in NETWORK_CRATES:
                 kind = dep.get("kind") or "normal"
                 out.append(f"{manifest}:1: network-boundary: {package['name']} depends on {dep['name']} ({kind})")

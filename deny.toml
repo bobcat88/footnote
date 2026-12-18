@@ -25,8 +25,7 @@ allow = [
     "Apache-2.0 WITH LLVM-exception",
     "blessing",
     "WTFPL",
-    "EPL-2.0",
-]
+  ]
 
 [bans]
 multiple-versions = "allow"

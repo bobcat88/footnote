@@ -200,10 +200,20 @@ fn command(db: &Path) -> Result<Value> {
     }))
 }
 
+/// Configs that can hold tokens or launch commands: written owner-only when we create them (#766).
 fn is_private_config(path: &Path) -> bool {
-    path.file_name()
+    let name = path.file_name().and_then(|n| n.to_str());
+    let in_codex = path
+        .parent()
+        .and_then(|p| p.file_name())
         .and_then(|n| n.to_str())
-        .is_some_and(|n| n.eq_ignore_ascii_case(".claude.json"))
+        .is_some_and(|n| n.eq_ignore_ascii_case(".codex"));
+    name.is_some_and(|n| {
+        n.eq_ignore_ascii_case(".claude.json")
+            || n.eq_ignore_ascii_case(".mcp.json")
+            || n.eq_ignore_ascii_case("hooks.json")
+            || (in_codex && n.eq_ignore_ascii_case("config.toml"))
+    })
 }
 
 /// Resolve symlinks so an atomic replace writes beside the real file and leaves any symlink intact (#558).
@@ -279,7 +289,21 @@ fn backup(path: &Path) -> Result<()> {
     }
     let mut dst = match opts.open(&backup_path) {
         Ok(f) => f,
-        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => return Ok(()),
+        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+            // A crash can leave an empty, half-made backup that would block every later one. Keep a real backup, clear a stale one.
+            let stale = std::fs::symlink_metadata(&backup_path)
+                .is_ok_and(|m| m.file_type().is_file() && m.len() == 0)
+                && src.metadata().is_ok_and(|m| m.len() > 0);
+            if !stale {
+                return Ok(());
+            }
+            std::fs::remove_file(&backup_path)?;
+            match opts.open(&backup_path) {
+                Ok(f) => f,
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => return Ok(()),
+                Err(e) => return Err(e.into()),
+            }
+        }
         Err(e) => return Err(e.into()),
     };
     // Lock down Windows ACL while the file is still empty, before writing any bytes (#558).
@@ -429,6 +453,13 @@ fn replace_atomically(
 
     #[cfg(test)]
     replace_hook("temp-written", &target)?;
+    // Re-verify just before the swap: a writer or a swapped link since the first check must not be overwritten.
+    if &file_stamp(path) != read_stamp || resolve_write_target(path)? != target {
+        bail!(
+            "{} changed while it was being updated (the agent is probably running); close it and re-run install",
+            path.display()
+        );
+    }
     crate::atomic::persist_temp(tmp, &target).map_err(|e| {
         match e.downcast::<tempfile::PersistError>() {
             Ok(failed) => {
@@ -791,11 +822,11 @@ fn antigravity_config_dirs(home: &Path) -> Vec<(String, PathBuf)> {
             }
         }
     }
-    if let Some(gh) = std::env::var_os("GEMINI_HOME").filter(|v| !v.is_empty()) {
-        let gh = PathBuf::from(gh);
-        if gh.starts_with(home) && gh.is_dir() {
-            push_unique("antigravity (GEMINI_HOME)", gh.join("config"));
-        }
+    if let Some(gh) = std::env::var_os("GEMINI_HOME").filter(|v| !v.is_empty())
+        && let Some(gh) = crate::home::canonical_subdir_of_home(&gh, home)
+        && gh.is_dir()
+    {
+        push_unique("antigravity (GEMINI_HOME)", gh.join("config"));
     }
     out
 }
