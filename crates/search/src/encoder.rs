@@ -676,6 +676,9 @@ fn encode_onnx(
     prefix: &str,
     kind: &str,
 ) -> Result<Encoded> {
+    // A warm resident session is not a licence: a `forbid` rule added after it loaded stops it at once (#722).
+    #[cfg(feature = "ort-dynamic")]
+    check_ort_policy_at(footnote_core::config::policy_path())?;
     let use_bulk = select_onnx_slot(kind, texts.len(), query.is_some(), bulk.is_some())
         == OnnxSlotTarget::Bulk;
     let (slot, threads) = if use_bulk {

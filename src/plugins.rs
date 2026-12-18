@@ -428,12 +428,13 @@ fn policy_rule(
     spec: &PluginSpec,
     policy_file: Option<PathBuf>,
 ) -> Result<Option<PluginPolicyRule>> {
-    let rule = footnote_core::config::plugin_policy_at(policy_file, spec.id)?;
+    let rule = footnote_core::config::plugin_policy_at(policy_file.clone(), spec.id)?;
     if spec.id == GPU_VULKAN
         && rule
             .as_ref()
             .is_none_or(|r| r.action != PluginPolicyAction::Forbid)
-        && let Some(forced) = footnote_core::config::policy()?.get("library.embed_gpu")
+        && let Some(forced) =
+            footnote_core::config::policy_arc_at(policy_file)?.get("library.embed_gpu")
         && forced["value"] == json!(false)
     {
         return Ok(Some(PluginPolicyRule {
@@ -479,6 +480,7 @@ impl Drop for FileLock {
 
 /// Take the lock at `path` without waiting; `busy` is the error when someone else holds it.
 pub(crate) fn lock_file(path: &Path, busy: &'static str) -> Result<FileLock> {
+    footnote_core::no_links(path)?;
     if let Some(dir) = path.parent() {
         crate::state::ensure_private_dir(dir)?;
     }
@@ -980,6 +982,7 @@ fn install_release_cached(
     spec.validate()?;
     ensure_allowed(spec, policy_rule(spec, ctx.policy_file.clone())?.as_ref())?;
     let _lock = change_lock(state, spec)?;
+    ensure_idle_for_swap(state, spec)?;
     let files = release_files_cached(release_api_url, spec, cache)?;
     // Refuse a release whose signature does not cover a file's checksum before downloading anything.
     let mut checked = Vec::with_capacity(files.assets.len());
@@ -1091,24 +1094,20 @@ fn install_release_cached(
         Ok(())
     })();
     if let Err(err) = stage_res {
-        for (_, _, staged, _) in &prepared {
-            if let Some(staged_path) = staged {
-                let _ = std::fs::remove_file(staged_path);
-            }
+        // Every `.staged` copy goes, the one being fetched when the error came included.
+        for c in &checked {
+            let _ = std::fs::remove_file(dir.join(format!("{}.staged", c.links.name)));
         }
         return Err(err);
     }
 
+    let swaps: Vec<(PathBuf, PathBuf)> = prepared
+        .iter()
+        .filter_map(|(_, dest, staged, _)| staged.clone().map(|s| (s, dest.clone())))
+        .collect();
+    place_all(&swaps)?;
     let mut placed = Vec::with_capacity(prepared.len());
-    for (name, dest, staged, fetched) in prepared {
-        if let Some(staged_path) = staged {
-            std::fs::rename(&staged_path, &dest).with_context(|| {
-                format!(
-                    "could not place {} (stop any process using it and try again)",
-                    dest.display()
-                )
-            })?;
-        }
+    for (name, dest, _, fetched) in prepared {
         record_hash(&dest, &fetched.sha256)?;
         placed.push((name, dest, fetched));
     }
@@ -1130,6 +1129,80 @@ fn install_release_cached(
     remove_strays(state, spec);
     record_install(state, spec, &done)?;
     Ok(done)
+}
+
+/// Refuse to swap a multi-file plugin that is already placed while a Footnote daemon or worker may hold its files: half of
+/// them replaced under a running process is a broken install.
+fn ensure_idle_for_swap(state: &Path, spec: &PluginSpec) -> Result<()> {
+    let files = spec.files();
+    if files.len() > 1
+        && files.iter().any(|n| spec.file_path(state, n).exists())
+        && crate::gpu::workers_running(state)
+    {
+        bail!(
+            "a Footnote daemon or worker is running and may hold the files of {}; stop it and try again",
+            spec.id
+        );
+    }
+    Ok(())
+}
+
+/// Rename each staged file onto its destination, in order. The file each one replaces is kept aside until all are placed; when
+/// one fails, every file already placed goes back and every staged copy is removed, so the plugin is never half swapped.
+fn place_all(files: &[(PathBuf, PathBuf)]) -> Result<()> {
+    // (destination, where the file it replaced was moved)
+    let mut done: Vec<(&Path, Option<PathBuf>)> = Vec::with_capacity(files.len());
+    let placed = (|| -> Result<()> {
+        for (staged, dest) in files {
+            footnote_core::no_links(dest)?;
+            let mut backup = dest.as_os_str().to_owned();
+            backup.push(".bak");
+            let backup = PathBuf::from(backup);
+            let had = std::fs::symlink_metadata(dest).is_ok();
+            if had {
+                let _ = std::fs::remove_file(&backup);
+                std::fs::rename(dest, &backup).with_context(|| {
+                    format!(
+                        "could not replace {} (stop any process using it and try again)",
+                        dest.display()
+                    )
+                })?;
+            }
+            done.push((dest, had.then_some(backup)));
+            std::fs::rename(staged, dest).with_context(|| {
+                format!(
+                    "could not place {} (stop any process using it and try again)",
+                    dest.display()
+                )
+            })?;
+        }
+        Ok(())
+    })();
+    match placed {
+        Ok(()) => {
+            for (_, backup) in done {
+                if let Some(b) = backup {
+                    let _ = std::fs::remove_file(b);
+                }
+            }
+            Ok(())
+        }
+        Err(e) => {
+            for (dest, backup) in done.into_iter().rev() {
+                if let Some(b) = backup {
+                    let _ = std::fs::remove_file(dest);
+                    // lint-ignore: let-underscore-write - best-effort rollback on failed swap; original error is returned
+                    let _ = std::fs::rename(b, dest);
+                } else {
+                    let _ = std::fs::remove_file(dest);
+                }
+            }
+            for (staged, _) in files {
+                let _ = std::fs::remove_file(staged);
+            }
+            Err(e)
+        }
+    }
 }
 
 fn receipt_file(name: &str, path: &Path, sha256: String) -> Result<ReceiptFile> {
@@ -1268,6 +1341,7 @@ pub(crate) fn install_file(
     spec.validate()?;
     ensure_allowed(spec, policy_rule(spec, ctx.policy_file.clone())?.as_ref())?;
     let _lock = change_lock(state, spec)?;
+    ensure_idle_for_swap(state, spec)?;
     // Every file is checked before the first one is placed.
     let mut local = vec![check_local(spec, spec.asset_name, from, sig, ctx)?];
     let folder = from.parent().unwrap_or_else(|| Path::new("."));
@@ -1302,14 +1376,13 @@ pub(crate) fn install_file(
         }
         return Err(err);
     }
-    for (f, part, dest) in staged {
-        std::fs::rename(&part, &dest).with_context(|| {
-            format!(
-                "could not place {} (stop any process using it and try again)",
-                dest.display()
-            )
-        })?;
-        record_hash(&dest, &f.sha256)?;
+    let swaps: Vec<(PathBuf, PathBuf)> = staged
+        .iter()
+        .map(|(_, part, dest)| (part.clone(), dest.clone()))
+        .collect();
+    place_all(&swaps)?;
+    for (f, _, dest) in &staged {
+        record_hash(dest, &f.sha256)?;
     }
     let mut local = local.into_iter();
     let main = local.next().context("a plugin has at least one file")?;
@@ -1559,8 +1632,14 @@ fn install_spec(
     if spec.id == GPU_VULKAN {
         // The GPU add-on also checks the hardware and turns GPU embedding on.
         return match from {
-            Some(file) => crate::gpu::enable_from_file(state, file, sig),
-            None => crate::gpu::enable(state),
+            Some(file) => crate::gpu::enable_from_file_ctx(state, file, sig, ctx),
+            None => crate::gpu::enable_with_ctx(
+                state,
+                release_api_url,
+                &spec.version,
+                crate::gpu::detect_readiness(),
+                ctx,
+            ),
         };
     }
     let done = match from {
@@ -1661,6 +1740,8 @@ pub(crate) fn remove_files(state: &Path, spec: &PluginSpec, blocked: bool) -> bo
         let path = spec.file_path(state, name);
         if let Some(dir) = &dir {
             let _ = std::fs::remove_file(dir.join(format!("{name}.part")));
+            let _ = std::fs::remove_file(dir.join(format!("{name}.staged")));
+            let _ = std::fs::remove_file(dir.join(format!("{name}.bak")));
         }
         if !path.exists() || std::fs::remove_file(&path).is_ok() {
             remove_hash(&path);
@@ -1686,9 +1767,11 @@ fn remove_spec(state: &Path, spec: &PluginSpec) -> Result<Value> {
         return Ok(out);
     }
     let _lock = change_lock(state, spec)?;
-    let removed = remove_files(state, spec, false);
+    // A multi-file plugin is never half removed under a running process.
+    let blocked = spec.files().len() > 1 && crate::gpu::workers_running(state);
+    let removed = remove_files(state, spec, blocked);
     Ok(json!({
-        "id": spec.id, "removed": removed, "restart_required": !removed, "live_worker_blocks_removal": false,
+        "id": spec.id, "removed": removed, "restart_required": !removed, "live_worker_blocks_removal": blocked,
     }))
 }
 
@@ -1808,6 +1891,61 @@ mod tests {
     use super::*;
     use crate::signing::sign_detached;
     use crate::signing::testkit::{Server, id_of, keypair};
+
+    #[test]
+    fn place_all_rolls_back_earlier_files_when_a_later_one_fails() {
+        let tmp = tempfile::tempdir().unwrap();
+        let d = tmp.path();
+        std::fs::write(d.join("a.dll"), "old a").unwrap();
+        std::fs::write(d.join("b.dll"), "old b").unwrap();
+        std::fs::write(d.join("a.dll.staged"), "new a").unwrap();
+        std::fs::write(d.join("c.dll.staged"), "new c").unwrap();
+        // `b.dll.staged` is missing, so the second rename fails.
+        let swaps = vec![
+            (d.join("a.dll.staged"), d.join("a.dll")),
+            (d.join("b.dll.staged"), d.join("b.dll")),
+            (d.join("c.dll.staged"), d.join("c.dll")),
+        ];
+        assert!(place_all(&swaps).is_err());
+        assert_eq!(std::fs::read_to_string(d.join("a.dll")).unwrap(), "old a");
+        assert_eq!(std::fs::read_to_string(d.join("b.dll")).unwrap(), "old b");
+        assert!(!d.join("c.dll").exists());
+        for gone in ["a.dll.staged", "c.dll.staged", "a.dll.bak", "b.dll.bak"] {
+            assert!(!d.join(gone).exists(), "{gone} was left behind");
+        }
+    }
+
+    #[test]
+    fn place_all_replaces_every_file_and_drops_the_backups() {
+        let tmp = tempfile::tempdir().unwrap();
+        let d = tmp.path();
+        std::fs::write(d.join("a.dll"), "old").unwrap();
+        std::fs::write(d.join("a.dll.staged"), "new a").unwrap();
+        std::fs::write(d.join("b.dll.staged"), "new b").unwrap();
+        let swaps = vec![
+            (d.join("a.dll.staged"), d.join("a.dll")),
+            (d.join("b.dll.staged"), d.join("b.dll")),
+        ];
+        place_all(&swaps).unwrap();
+        assert_eq!(std::fs::read_to_string(d.join("a.dll")).unwrap(), "new a");
+        assert_eq!(std::fs::read_to_string(d.join("b.dll")).unwrap(), "new b");
+        assert!(!d.join("a.dll.bak").exists());
+    }
+
+    #[test]
+    fn policy_rule_reads_the_embed_gpu_lock_from_the_callers_policy_file() {
+        let tmp = tempfile::tempdir().unwrap();
+        let policy = tmp.path().join("policy.json");
+        std::fs::write(
+            &policy,
+            r#"{"options": {"library.embed_gpu": {"value": false, "reason": "managed"}}}"#,
+        )
+        .unwrap();
+        let spec = gpu_spec(env!("CARGO_PKG_VERSION"));
+        let rule = policy_rule(&spec, Some(policy)).unwrap().unwrap();
+        assert_eq!(rule.action, PluginPolicyAction::Forbid);
+        assert_eq!(rule.reason.as_deref(), Some("managed"));
+    }
 
     const ZEROS: &str = "0000000000000000000000000000000000000000000000000000000000000000";
 

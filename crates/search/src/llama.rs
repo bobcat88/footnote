@@ -894,6 +894,8 @@ impl Gguf {
         if n == 0 {
             return Ok(Vec::new());
         }
+        // A loaded CPU or GPU model is not a licence: a `forbid` rule added after load stops it at once (#722).
+        check_runtime_policy_at(footnote_core::config::policy_path())?;
         let ptrs: Vec<*const u8> = texts.iter().map(|t| t.as_ref().as_ptr()).collect();
         let lens: Vec<usize> = texts.iter().map(|t| t.as_ref().len()).collect();
         let dim = self.dimension;

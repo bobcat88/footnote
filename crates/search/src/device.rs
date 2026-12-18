@@ -142,13 +142,18 @@ fn gpu_disabled_in_settings(state: &Path) -> bool {
         .is_some_and(|s| s["embed_gpu"].as_bool() == Some(false))
 }
 
-/// Human-readable reason when GPU embedding is turned off by env var, company policy, or user setting.
-pub fn disabled_reason(state: &Path) -> Option<String> {
+/// The reason from the environment variable or company policy alone: no state folder is known.
+fn env_or_policy_reason() -> Option<String> {
     if disabled(std::env::var("FOOTNOTE_EMBED_DEVICE").ok().as_deref()) {
         return Some("FOOTNOTE_EMBED_DEVICE=cpu".into());
     }
-    if let Some(reason) = policy_gpu_disabled_reason() {
-        return Some(reason.into());
+    policy_gpu_disabled_reason().map(Into::into)
+}
+
+/// Human-readable reason when GPU embedding is turned off by env var, company policy, or user setting.
+pub fn disabled_reason(state: &Path) -> Option<String> {
+    if let Some(reason) = env_or_policy_reason() {
+        return Some(reason);
     }
     if gpu_disabled_in_settings(state) {
         return Some("library.embed_gpu is off".into());
@@ -171,7 +176,7 @@ pub fn gpu_module_path(state: &Path) -> PathBuf {
 
 /// ggml's Vulkan module, downloaded apart from the engine (#677): `<state dir>/gpu/ggml-vulkan.dll`, when it is there.
 pub fn gpu_backend() -> Option<PathBuf> {
-    gpu_backend_in(&footnote_core::state::state_dir().ok()?)
+    backend_in(&footnote_core::state::state_dir().ok()?, true)
 }
 
 /// Where `footnote gpu enable` records the module's verified SHA-256 (#482): the module's path with `.sha256` appended.
@@ -258,6 +263,11 @@ static VERIFIED: Mutex<Option<Verdict>> = Mutex::new(None);
 /// match that hash (#482). Anything else is not loaded: documents stay on the CPU and a message says why. Never writes.
 /// `library.embed_gpu = false` is the user's switch, checked by `gpu_allowed`, not here.
 pub fn gpu_backend_in(state: &Path) -> Option<PathBuf> {
+    backend_in(state, false)
+}
+
+/// `gpu_backend_in`; with `warn`, the caller that is about to load the module hears on stderr why it will not.
+fn backend_in(state: &Path, warn: bool) -> Option<PathBuf> {
     let path = std::path::absolute(gpu_module_path(state)).ok()?;
     footnote_core::no_links(&path).ok()?;
     let meta = std::fs::symlink_metadata(&path).ok()?;
@@ -266,17 +276,21 @@ pub fn gpu_backend_in(state: &Path) -> Option<PathBuf> {
     }
     // The policy is read on every call, before the cached hash check, so a rule added after install applies at once.
     if let Some(why) = plugin_policy_refusal() {
-        eprintln!(
-            "footnote: not loading the GPU backend at {}: {why}; embedding on the CPU",
-            path.display()
-        );
+        if warn {
+            eprintln!(
+                "footnote: not loading the GPU backend at {}: {why}; embedding on the CPU",
+                path.display()
+            );
+        }
         return None;
     }
     let Some(expected) = recorded_gpu_module_hash(&path) else {
-        eprintln!(
-            "footnote: the GPU backend at {} has no recorded SHA-256; not loading it, embedding on the CPU (run `footnote gpu enable` again)",
-            path.display()
-        );
+        if warn {
+            eprintln!(
+                "footnote: the GPU backend at {} has no recorded SHA-256; not loading it, embedding on the CPU (run `footnote gpu enable` again)",
+                path.display()
+            );
+        }
         return None;
     };
     let stamp = match read_gpu_receipt(state)
@@ -284,10 +298,12 @@ pub fn gpu_backend_in(state: &Path) -> Option<PathBuf> {
     {
         Ok(stamp) => stamp,
         Err(why) => {
-            eprintln!(
-                "footnote: not loading the GPU backend at {}: {why}; embedding on the CPU (run `footnote plugins upgrade --yes` or `footnote gpu enable` again)",
-                path.display()
-            );
+            if warn {
+                eprintln!(
+                    "footnote: not loading the GPU backend at {}: {why}; embedding on the CPU (run `footnote plugins upgrade --yes` or `footnote gpu enable` again)",
+                    path.display()
+                );
+            }
             return None;
         }
     };
@@ -305,10 +321,12 @@ pub fn gpu_backend_in(state: &Path) -> Option<PathBuf> {
             let ok = match crate::encoder::verify_file_hash(&path, &key.3, "ggml-vulkan module") {
                 Ok(()) => true,
                 Err(e) => {
-                    eprintln!(
-                        "footnote: the GPU backend at {} does not match its recorded SHA-256 ({e:#}); not loading it, embedding on the CPU (run `footnote gpu enable` again)",
-                        path.display()
-                    );
+                    if warn {
+                        eprintln!(
+                            "footnote: the GPU backend at {} does not match its recorded SHA-256 ({e:#}); not loading it, embedding on the CPU (run `footnote gpu enable` again)",
+                            path.display()
+                        );
+                    }
                     false
                 }
             };
@@ -330,7 +348,7 @@ pub fn gpu_installed() -> bool {
                 has_gpu_module_feature: cfg!(feature = "gpu-module"),
             }
         },
-        || gpu_backend().is_some(),
+        || footnote_core::state::state_dir().is_ok_and(|s| gpu_backend_in(&s).is_some()),
         crate::gguf_runtime_ready,
     )
 }
@@ -464,13 +482,11 @@ pub fn off_reason() -> Option<String> {
 }
 
 fn off_reason_in(installed: bool, state: Option<&Path>) -> Option<String> {
-    if !installed {
-        return Some(NOT_INSTALLED.into());
-    }
-    match state {
+    let off = match state {
         Some(state) => disabled_reason(state),
-        None => gpu_disabled_by_setting().then(|| "FOOTNOTE_EMBED_DEVICE=cpu".into()),
-    }
+        None => env_or_policy_reason(),
+    };
+    off.or_else(|| (!installed).then(|| NOT_INSTALLED.into()))
 }
 
 /// The device document embedding would use now, for `footnote status` and `footnote models`: `("gpu", name)` or
@@ -974,12 +990,24 @@ mod tests {
         .unwrap();
         let _guard = PolicyEnvGuard::set(&policy_path);
 
-        assert_eq!(
-            off_reason_in(false, Some(&state)).as_deref(),
-            Some(NOT_INSTALLED)
-        );
-        let reason = off_reason_in(true, Some(&state)).expect("expected a reason");
-        assert!(reason.contains("policy"), "unexpected reason: {reason}");
+        for installed in [false, true] {
+            for state in [Some(state.as_path()), None] {
+                let reason = off_reason_in(installed, state).expect("expected a reason");
+                assert!(reason.contains("policy"), "unexpected reason: {reason}");
+            }
+        }
+    }
+
+    #[test]
+    fn off_reason_without_a_state_folder_does_not_invent_the_environment_variable() {
+        let temp = tempfile::tempdir().unwrap();
+        let policy_path = temp.path().join("policy.json");
+        std::fs::write(&policy_path, "{}").unwrap();
+        let _guard = PolicyEnvGuard::set(&policy_path);
+        if std::env::var_os("FOOTNOTE_EMBED_DEVICE").is_none() {
+            assert_eq!(off_reason_in(true, None), None);
+            assert_eq!(off_reason_in(false, None).as_deref(), Some(NOT_INSTALLED));
+        }
     }
 
     #[test]
