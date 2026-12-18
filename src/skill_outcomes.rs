@@ -414,7 +414,7 @@ fn agy_tool_call(
             st.read_path(&agy_arg(args, ["Path", "AbsolutePath"]), keys);
             None
         }
-        "run_command" | "run_terminal" => {
+        "run_command" | "run_terminal" | "pwsh" | "cmd" => {
             st.command(&agy_arg(args, ["CommandLine", "command"]), watches, keys)
         }
         _ => None,
@@ -538,8 +538,11 @@ fn append_inner(
         .truncate(false)
         .open(&lock_path)?;
     lock.lock()?;
+    // A link swapped in during the wait must not redirect the writes below.
+    footnote_core::no_links(&path)?;
+    footnote_core::no_links(&lock_path)?;
     if fs::metadata(&path).is_ok_and(|m| m.len() > MAX_LOG) {
-        let text = fs::read_to_string(&path)?;
+        let text = String::from_utf8_lossy(&footnote_core::bounded_read(&path)?).into_owned();
         let lines: Vec<&str> = text.lines().collect();
         let trimmed = lines[lines.len() / 2..].join("\n") + "\n";
         crate::atomic::write_bytes_atomic(&path, trimmed.as_bytes())?;
@@ -555,6 +558,7 @@ fn append_inner(
         row["rev"] = json!(rev);
     }
     footnote_core::state::append_line(&path, &row.to_string())?;
+    lock.unlock()?;
     Ok(())
 }
 
@@ -565,7 +569,11 @@ pub fn append(state: &Path, project: &str, w: &Watch, event: &str, ok: Option<bo
 
 /// `footnote skills stats`: per skill, how often it was suggested, read, and how its scripts ran.
 pub fn stats(state: &Path) -> Result<Value> {
-    let text = fs::read_to_string(log_path(state)).unwrap_or_default();
+    let log = log_path(state);
+    let text = footnote_core::no_links(&log)
+        .and_then(|()| footnote_core::bounded_read(&log))
+        .map(|b| String::from_utf8_lossy(&b).into_owned())
+        .unwrap_or_default();
     let mut by: Map<String, Value> = Map::new();
     for v in text
         .lines()

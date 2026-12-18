@@ -132,7 +132,11 @@ pub(super) fn activity_in(
     let mut used: HashMap<i64, u64> = HashMap::new();
     let mut recent: Vec<Value> = Vec::new();
     let (mut total_hits, mut total_misses, mut total_skips) = (0u64, 0u64, 0u64);
-    let log = std::fs::read_to_string(state.join("memory-hook/activity.jsonl")).unwrap_or_default();
+    let log_path = state.join("memory-hook/activity.jsonl");
+    let log = footnote_core::no_links(&log_path)
+        .and_then(|()| footnote_core::bounded_read(&log_path))
+        .map(|b| String::from_utf8_lossy(&b).into_owned())
+        .unwrap_or_default();
     for mut v in log
         .lines()
         .filter_map(|l| serde_json::from_str::<Value>(l).ok())

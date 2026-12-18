@@ -34,7 +34,10 @@ pub(super) fn hook_decisions(state: &Path, first: &str) -> Value {
     let mut by_agent: BTreeMap<String, HookTotals> = BTreeMap::new();
     let mut by_reason = BTreeMap::new();
     for path in [path.with_extension("jsonl.old"), path] {
-        let Ok(log) = std::fs::read_to_string(path) else {
+        let Ok(log) = footnote_core::no_links(&path)
+            .and_then(|()| footnote_core::bounded_read(&path))
+            .map(|b| String::from_utf8_lossy(&b).into_owned())
+        else {
             continue;
         };
         for row in log.lines().filter_map(ledger_row::<HookRow>) {

@@ -164,21 +164,24 @@ pub(crate) fn write_theme(
     found: &Map<String, Value>,
 ) -> Result<PathBuf> {
     let root = dir(state);
+    footnote_core::no_links(&root)?;
+    footnote_core::no_links(docs)?;
     if docs.exists() {
         fs::remove_dir_all(docs)?;
     }
-    fs::create_dir_all(docs)?;
+    footnote_core::state::ensure_private_dir(docs)?;
     for (key, s) in found {
         let (name, desc) = (
             s["name"].as_str().unwrap_or_default(),
             s["description"].as_str().unwrap_or_default(),
         );
-        fs::write(
-            docs.join(format!("{key}.md")),
-            format!("# {name}\n\n{desc}\n"),
+        crate::atomic::write_bytes_atomic(
+            &docs.join(format!("{key}.md")),
+            format!("# {name}\n\n{desc}\n").as_bytes(),
         )?;
     }
     let db = root.join(format!("{theme}.db"));
+    footnote_core::no_links(&db)?;
     let mut c = crate::app::open(&db, true)?;
     footnote_library::index(
         &mut c,
@@ -200,15 +203,15 @@ pub(crate) fn write_theme(
             let _ = footnote_search::semantic::rebuild(&mut c, &valid);
         }
     }
-    fs::write(
-        root.join(format!("{theme}.json")),
-        serde_json::to_vec_pretty(found)?,
-    )?;
+    let map = root.join(format!("{theme}.json"));
+    footnote_core::no_links(&map)?;
+    crate::atomic::write_bytes_atomic(&map, &serde_json::to_vec_pretty(found)?)?;
     Ok(db)
 }
 
 /// Deletes a theme's index and source map, never its documents or skills: the theme is off.
 pub(crate) fn clear_index(state: &Path, theme: &str) -> Result<()> {
+    footnote_core::no_links(&dir(state))?;
     let Ok(entries) = fs::read_dir(dir(state)) else {
         return Ok(());
     };
@@ -216,6 +219,7 @@ pub(crate) fn clear_index(state: &Path, theme: &str) -> Result<()> {
         let n = e.file_name().to_string_lossy().into_owned();
         if n == format!("{theme}.json") || n.starts_with(&format!("{theme}.db")) {
             let p = e.path();
+            footnote_core::no_links(&p)?;
             // The keyword index keeps a folder next to the database.
             if p.is_dir() {
                 fs::remove_dir_all(&p)
@@ -374,6 +378,7 @@ pub fn sync(state: &Path) -> Result<Value> {
 pub fn remove(state: &Path, theme: &str) -> Result<Value> {
     check_theme(theme)?;
     let root = dir(state);
+    footnote_core::no_links(&root)?;
     let mut removed = false;
     let Ok(entries) = fs::read_dir(&root) else {
         return Ok(json!({"removed": false}));
@@ -384,6 +389,7 @@ pub fn remove(state: &Path, theme: &str) -> Result<Value> {
             n == theme || n == format!("{theme}.json") || n.starts_with(&format!("{theme}.db"));
         if ours {
             let p = e.path();
+            footnote_core::no_links(&p)?;
             if p.is_dir() {
                 fs::remove_dir_all(&p)
             } else {
@@ -602,9 +608,27 @@ fn mutes_path(state: &Path) -> PathBuf {
     dir(state).join("muted.json")
 }
 
+/// Holds the exclusive lock on `muted.json` until dropped, so two writers never lose each other's change.
+fn lock_mutes(state: &Path) -> Result<fs::File> {
+    let root = dir(state);
+    footnote_core::state::ensure_private_dir(&root)?;
+    let path = root.join("muted.lock");
+    footnote_core::no_links(&path)?;
+    let file = fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(path)?;
+    file.lock()?;
+    Ok(file)
+}
+
 /// `{"muted": {name: time}, "unmuted": {name: time}}`, times in milliseconds since the epoch.
 pub(crate) fn mutes(state: &Path) -> Value {
-    fs::read(mutes_path(state))
+    let path = mutes_path(state);
+    footnote_core::no_links(&path)
+        .and_then(|()| footnote_core::bounded_read(&path))
         .ok()
         .and_then(|b| serde_json::from_slice(&b).ok())
         .filter(Value::is_object)
@@ -617,6 +641,7 @@ use footnote_core::now_ms;
 /// "Checked" suggestions are those made in a session whose file the outcome scan reads, so agents whose files it cannot
 /// read never mute a skill. Free: it reads the outcome log only.
 pub(crate) fn mute_unread(state: &Path, names: &[String]) -> Result<Vec<String>> {
+    let _lock = lock_mutes(state)?;
     let mut m = mutes(state);
     let todo: Vec<&String> = names
         .iter()
@@ -625,7 +650,11 @@ pub(crate) fn mute_unread(state: &Path, names: &[String]) -> Result<Vec<String>>
     if todo.is_empty() {
         return Ok(vec![]);
     }
-    let log = fs::read_to_string(crate::skill_outcomes::log_path(state)).unwrap_or_default();
+    let log_file = crate::skill_outcomes::log_path(state);
+    let log = footnote_core::no_links(&log_file)
+        .and_then(|()| footnote_core::bounded_read(&log_file))
+        .map(|b| String::from_utf8_lossy(&b).into_owned())
+        .unwrap_or_default();
     let mut counts: std::collections::HashMap<&str, (u64, u64)> = Default::default();
     for v in log
         .lines()
@@ -658,14 +687,14 @@ pub(crate) fn mute_unread(state: &Path, names: &[String]) -> Result<Vec<String>>
         for n in &newly {
             m["muted"][n] = json!(now_ms());
         }
-        fs::create_dir_all(dir(state))?;
-        fs::write(mutes_path(state), serde_json::to_vec_pretty(&m)?)?;
+        crate::atomic::write_bytes_atomic(&mutes_path(state), &serde_json::to_vec_pretty(&m)?)?;
     }
     Ok(newly)
 }
 
 /// `footnote skills unmute <name>`: suggest the skill again; only unread suggestions after now count toward a new mute.
 pub fn unmute(state: &Path, name: &str) -> Result<Value> {
+    let _lock = lock_mutes(state)?;
     let mut m = mutes(state);
     let was = m["muted"]
         .as_object_mut()
@@ -673,7 +702,7 @@ pub fn unmute(state: &Path, name: &str) -> Result<Value> {
         .is_some();
     ensure!(was, "`{name}` is not muted");
     m["unmuted"][name] = json!(now_ms());
-    fs::write(mutes_path(state), serde_json::to_vec_pretty(&m)?)?;
+    crate::atomic::write_bytes_atomic(&mutes_path(state), &serde_json::to_vec_pretty(&m)?)?;
     Ok(json!({"name": name, "muted": false}))
 }
 
