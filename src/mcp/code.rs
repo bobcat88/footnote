@@ -26,12 +26,14 @@ fn log_lean_code(stats: &footnote_code::GraphReadStats) {
     crate::usage::append_lean_log(&row);
 }
 
-/// Validate `args["root"]` (or current directory when omitted/null), rejecting symlinks and
+/// Validate `args["root"]` (or `session_root` when omitted/null), rejecting symlinks and
 /// returning the canonicalized path so downstream `code_db` hashes match.
 #[cfg(feature = "code")]
-fn resolve_code_root(args: &Value) -> Result<PathBuf> {
+fn resolve_code_root(args: &Value, session_root: Option<&Path>) -> Result<PathBuf> {
     let raw_root = match args.get("root") {
-        None | Some(Value::Null) => std::env::current_dir()?,
+        None | Some(Value::Null) => session_root.map(Path::to_path_buf).ok_or_else(|| {
+            anyhow::anyhow!("`root` is required when the MCP session has no bound project root")
+        })?,
         Some(Value::String(r)) if !r.trim().is_empty() && r.len() <= 512 => {
             std::path::PathBuf::from(footnote_core::path_map::map_host_path(r.trim()))
         }
@@ -43,8 +45,8 @@ fn resolve_code_root(args: &Value) -> Result<PathBuf> {
 
 /// `footnote_code`: validates the arguments, then runs one graph op or a batch on a known project.
 #[cfg(feature = "code")]
-pub(super) fn code_tool(args: &Value) -> Result<Value> {
-    let root = resolve_code_root(args)?;
+pub(super) fn code_tool(args: &Value, session_meta: &super::SessionMeta) -> Result<Value> {
+    let root = resolve_code_root(args, session_meta.root.as_deref())?;
     // Only projects Footnote knows (hook-recorded or code-indexed), never any folder on the machine (#211, #345).
     if !known_project(&crate::state::state_dir()?, &root) {
         bail!(
@@ -987,6 +989,35 @@ fn validate_readonly_branch_or_tag(sub: &str, args: &[&str]) -> Result<()> {
 }
 
 #[cfg(feature = "code")]
+fn is_outside_git_path_arg(tok: &str) -> bool {
+    use std::path::Component;
+    tok.starts_with('/')
+        || tok.starts_with('\\')
+        || Path::new(tok).is_absolute()
+        || Path::new(tok).components().any(|c| {
+            matches!(
+                c,
+                Component::Prefix(_) | Component::RootDir | Component::ParentDir
+            )
+        })
+        || tok.split(['/', '\\']).any(|seg| seg == "..")
+}
+
+#[cfg(feature = "code")]
+fn validate_git_pathspec(canon_root: &Path, tok: &str) -> Result<()> {
+    if tok.is_empty()
+        || tok.chars().any(char::is_control)
+        || tok.starts_with(':')
+        || is_outside_git_path_arg(tok)
+    {
+        bail!("git: disallowed pathspec outside repository: {tok}");
+    }
+    let candidate = canon_root.join(tok);
+    footnote_core::no_links(&candidate)?;
+    Ok(())
+}
+
+#[cfg(feature = "code")]
 fn run_git_readonly(canon_root: &Path, raw_args: &str) -> Result<String> {
     const ALLOWED_SUBCOMMANDS: &[&str] = &[
         "status",
@@ -1008,6 +1039,8 @@ fn run_git_readonly(canon_root: &Path, raw_args: &str) -> Result<String> {
         "--exec-path",
         "--ext-diff",
         "--textconv",
+        "--no-index",
+        "--paginate",
         "--output",
         "--upload-pack",
         "--git-dir",
@@ -1046,7 +1079,16 @@ fn run_git_readonly(canon_root: &Path, raw_args: &str) -> Result<String> {
     if !ALLOWED_SUBCOMMANDS.contains(&sub) {
         bail!("git:{sub} is not an allowed read-only subcommand");
     }
+    let mut after_sep = false;
     for &tok in &tokens[1..] {
+        if tok == "--" {
+            after_sep = true;
+            continue;
+        }
+        if after_sep {
+            validate_git_pathspec(canon_root, tok)?;
+            continue;
+        }
         let flag = tok.split('=').next().unwrap_or(tok);
         let attached_short = !tok.starts_with("--")
             && tok.starts_with('-')
@@ -1054,6 +1096,9 @@ fn run_git_readonly(canon_root: &Path, raw_args: &str) -> Result<String> {
             && matches!(tok.as_bytes()[1], b'c' | b'C' | b'm' | b'F');
         if FORBIDDEN_FLAGS.contains(&flag) || attached_short {
             bail!("git: forbidden flag {flag}");
+        }
+        if sub == "diff" && !tok.starts_with('-') && is_outside_git_path_arg(tok) {
+            bail!("git:diff path argument outside repository: {tok}");
         }
     }
     if matches!(sub, "branch" | "tag") {
@@ -2817,19 +2862,64 @@ other
         };
         assert!(created, "creating directory link failed");
 
-        let err = code_tool(&json!({"root": linked, "op": "map"})).unwrap_err();
+        let err = code_tool(
+            &json!({"root": linked, "op": "map"}),
+            &super::super::SessionMeta::default(),
+        )
+        .unwrap_err();
         assert!(
             err.to_string().contains("symlinks/reparse points"),
             "symlinked root must be rejected by no_links: {err:#}"
         );
 
         let non_canonical = sub.join("..");
-        let resolved = resolve_code_root(&json!({"root": non_canonical})).unwrap();
+        let resolved = resolve_code_root(&json!({"root": non_canonical}), None).unwrap();
         let expected = app::canonical(&real).unwrap();
         assert_eq!(resolved, expected);
         assert_eq!(
             app::code_db_in(t.path(), &resolved).unwrap(),
             app::code_db_in(t.path(), &expected).unwrap()
         );
+    }
+
+    #[cfg(feature = "code")]
+    #[test]
+    fn run_git_readonly_blocks_no_index_paginate_and_outside_pathspecs() {
+        let t = tempfile::tempdir().unwrap();
+        let repo = t.path().join("repo");
+        let outside = t.path().join("outside.txt");
+        std::fs::create_dir_all(&repo).unwrap();
+        std::fs::write(&outside, "SECRET_OUTSIDE_CONTENT\n").unwrap();
+        let run = |args: &[&str]| {
+            let status = std::process::Command::new("git")
+                .args(["-c", "user.name=t", "-c", "user.email=t@example.invalid"])
+                .args(args)
+                .current_dir(&repo)
+                .status()
+                .unwrap();
+            assert!(status.success(), "git {args:?}");
+        };
+        run(&["init", "-q"]);
+        std::fs::write(repo.join("a.txt"), "hello\n").unwrap();
+        run(&["add", "a.txt"]);
+        run(&["commit", "-qm", "init"]);
+
+        let outside_str = outside.display().to_string();
+        let null_dev = if cfg!(windows) { "NUL" } else { "/dev/null" };
+        for bad in [
+            format!("diff --no-index -- {null_dev} {outside_str}"),
+            "diff --paginate".to_string(),
+            "diff -- ../outside.txt".to_string(),
+            "diff -- /etc/hosts".to_string(),
+            "diff -- :(top)../outside.txt".to_string(),
+            format!("diff {null_dev} ../outside.txt"),
+            format!("status -- {outside_str}"),
+        ] {
+            let res = run_git_readonly(&repo, &bad);
+            assert!(
+                res.is_err(),
+                "run_git_readonly must refuse `{bad}`, got: {res:?}"
+            );
+        }
     }
 }

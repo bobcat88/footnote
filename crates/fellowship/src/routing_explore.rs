@@ -178,10 +178,19 @@ fn savings_ok(
     if !min_savings_ratio.is_finite() || !(0.0..1.0).contains(&min_savings_ratio) {
         return false;
     }
-    if let (Some(c_cost), Some(i_cost)) = (challenger_cost, incumbent_cost)
-        && i_cost > 0.0
-    {
-        return c_cost <= i_cost * (1.0 - min_savings_ratio);
+    if let Some(i_cost) = incumbent_cost {
+        if !i_cost.is_finite() || i_cost < 0.0 {
+            return false;
+        }
+        if i_cost == 0.0 {
+            return matches!(challenger_cost, Some(c) if c.is_finite() && c == 0.0)
+                && min_savings_ratio == 0.0;
+        }
+        if let Some(c_cost) = challenger_cost {
+            return c_cost.is_finite()
+                && c_cost >= 0.0
+                && c_cost <= i_cost * (1.0 - min_savings_ratio);
+        }
     }
     // Untried challengers have no billed cost yet; use relative ladder rung distance as proxy.
     let rung_savings = (incumbent_idx - idx) as f64 / incumbent_idx as f64;
@@ -616,5 +625,49 @@ mod tests {
         assert!(!mech_res.explored);
         assert_eq!(mech_res.decision.pick.model.as_deref(), Some(LO));
         assert_eq!(state.explorations_spent, 0);
+    }
+
+    #[test]
+    fn routing_explore_zero_cost_incumbent_rejects_costlier_challenger() {
+        let cfg = enabled_config(3);
+        let r = route();
+        let flags = TaskFlags::default();
+        // `MID` is free (`0.0` billed cost) with full samples; `LO` is under-sampled and costlier (`0.05`).
+        let mut all_samples = samples("tests", MID, MIN_SAMPLES, MIN_SAMPLES, 0.0);
+        all_samples.extend(samples("tests", LO, 1, 1, 0.05));
+        let est = Estimator::from_samples(&all_samples);
+        let mut state = ExploreState::new();
+
+        let res = pick_with_exploration(
+            &req(&r, Tier::Executor, &flags),
+            Some("tests"),
+            &est,
+            &cfg,
+            &safe_ctx(),
+            &mut state,
+        );
+        assert!(
+            !res.explored,
+            "zero-cost incumbent must not explore a costlier challenger: {res:?}"
+        );
+        assert_eq!(res.decision.pick.model.as_deref(), Some(MID));
+        assert_eq!(state.explorations_spent, 0);
+
+        // Even an untried challenger cannot beat a $0.00 incumbent when min_savings_ratio > 0.
+        let free_only =
+            Estimator::from_samples(&samples("tests", MID, MIN_SAMPLES, MIN_SAMPLES, 0.0));
+        let untried_res = pick_with_exploration(
+            &req(&r, Tier::Executor, &flags),
+            Some("tests"),
+            &free_only,
+            &cfg,
+            &safe_ctx(),
+            &mut state,
+        );
+        assert!(
+            !untried_res.explored,
+            "zero-cost incumbent must not explore untried challenger when savings > 0: {untried_res:?}"
+        );
+        assert_eq!(untried_res.decision.pick.model.as_deref(), Some(MID));
     }
 }

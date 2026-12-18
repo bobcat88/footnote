@@ -1401,7 +1401,7 @@ fn dispatch(
             )
         }
         #[cfg(feature = "code")]
-        "footnote_code" => code_tool(args),
+        "footnote_code" => code_tool(args, session_meta),
         // Hidden internal RPCs for hook-to-daemon code-graph pooling and coalescing sync (#597); omitted from tools/list.
         #[cfg(feature = "code")]
         "footnote_code_sync_queue" => code_sync_queue_rpc(args),
@@ -1645,6 +1645,9 @@ fn recorded_project_roots(state: &std::path::Path) -> std::sync::Arc<Vec<PathBuf
 /// (`<state>/code/*.db`), or is a folder inside one (#211, #345).
 #[cfg(feature = "code")]
 fn known_project(state: &std::path::Path, root: &std::path::Path) -> bool {
+    if footnote_core::no_links(root).is_err() {
+        return false;
+    }
     let canon = |p: &std::path::Path| std::fs::canonicalize(p).ok();
     let Some(want) = canon(root) else {
         return false;
@@ -5825,6 +5828,45 @@ mod tests {
         assert!(
             err.to_string().contains("bound project root"),
             "unexpected error: {err:#}"
+        );
+    }
+
+    #[cfg(feature = "code")]
+    #[test]
+    fn code_tool_requires_session_root_and_rejects_daemon_cwd_fallback() {
+        let dir = tempfile::tempdir().unwrap();
+        let shared = Shared::new(&dir.path().join("m.db"), None, None);
+        let session = SessionMeta::default();
+        for args in [
+            json!({"op": "map"}),
+            json!({"op": "map", "root": Value::Null}),
+        ] {
+            let err = dispatch(&shared, "footnote_code", &args, &session).unwrap_err();
+            assert!(
+                err.to_string().contains("bound project root"),
+                "omitted/null root without session_meta.root must fail closed: {err:#}"
+            );
+        }
+
+        // When session_meta.root is bound, omitting root must resolve that root, not daemon CWD.
+        let bound_root = dir.path().join("bound-unknown-project");
+        std::fs::create_dir_all(&bound_root).unwrap();
+        let bound_session = SessionMeta {
+            root: Some(bound_root.clone()),
+            ..SessionMeta::default()
+        };
+        let err = dispatch(
+            &shared,
+            "footnote_code",
+            &json!({"op": "map"}),
+            &bound_session,
+        )
+        .unwrap_err();
+        let canon_bound = app::canonical(&bound_root).unwrap();
+        assert!(
+            err.to_string().contains(&canon_bound.display().to_string()),
+            "expected error referencing bound session root {}, got: {err:#}",
+            canon_bound.display()
         );
     }
 }
