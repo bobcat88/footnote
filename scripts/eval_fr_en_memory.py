@@ -22,10 +22,12 @@ import json
 import math
 import os
 import platform
+import queue
 import statistics
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 from pathlib import Path
 
@@ -399,10 +401,14 @@ def discover_default_models() -> list[Path]:
     local_app = os.environ.get("LOCALAPPDATA")
     if local_app:
         roots.append(Path(local_app) / "footnote" / "models")
+    xdg_state = os.environ.get("XDG_STATE_HOME")
+    if xdg_state:
+        roots.append(Path(xdg_state) / "footnote" / "models")
+    home = Path.home()
+    roots.append(home / ".local" / "state" / "footnote" / "models")
     xdg_data = os.environ.get("XDG_DATA_HOME")
     if xdg_data:
         roots.append(Path(xdg_data) / "footnote" / "models")
-    home = Path.home()
     roots.append(home / ".local" / "share" / "footnote" / "models")
 
     for base in roots:
@@ -461,6 +467,22 @@ class ResidentMemoryMcp:
                 self._proc.kill()
             self._proc = None
 
+    def _readline(self, timeout: float = 120.0) -> str:
+        assert self._proc is not None and self._proc.stdout is not None
+        out: queue.Queue[str] = queue.Queue(maxsize=1)
+
+        def _reader() -> None:
+            assert self._proc is not None and self._proc.stdout is not None
+            out.put(self._proc.stdout.readline())
+
+        t = threading.Thread(target=_reader, daemon=True)
+        t.start()
+        try:
+            return out.get(timeout=timeout)
+        except queue.Empty as exc:
+            self._proc.kill()
+            raise TimeoutError(f"mcp response timed out after {timeout}s") from exc
+
     def _rpc(self, method: str, params: dict | None = None, notify: bool = False) -> dict | None:
         assert self._proc is not None and self._proc.stdin is not None and self._proc.stdout is not None
         self._req_id += 1
@@ -474,7 +496,7 @@ class ResidentMemoryMcp:
         if notify:
             return None
         while True:
-            line = self._proc.stdout.readline()
+            line = self._readline()
             if not line:
                 stderr = self._proc.stderr.read() if self._proc.stderr else ""
                 raise RuntimeError(f"mcp process ended unexpectedly: {stderr[:500]}")

@@ -23,6 +23,7 @@ import ctypes
 import hashlib
 import json
 import os
+import queue
 import shutil
 import signal
 import statistics
@@ -158,7 +159,9 @@ def _default_engine():
 def _default_models():
     if os.name == "nt":
         return str(Path(os.environ.get("LOCALAPPDATA", "")) / "footnote/models")
-    return str(Path.home() / ".local/share/footnote/models")
+    state = os.environ.get("XDG_STATE_HOME")
+    base = Path(state) if state else Path.home() / ".local/state"
+    return str(base / "footnote/models")
 
 
 def mb(x):
@@ -274,6 +277,13 @@ class Bench:
                 p.wait(10)
             except Exception:
                 pass
+            err = getattr(p, "err", None)
+            if err is not None:
+                try:
+                    err.close()
+                except OSError:
+                    pass
+                p.err = None
         time.sleep(0.5)
         shutil.rmtree(self.root, ignore_errors=True)
 
@@ -287,12 +297,25 @@ class Bench:
         p.stdin.flush()
         return p
 
+    def _readline(self, p, timeout=120.0):
+        out = queue.Queue(maxsize=1)
+
+        def _reader():
+            out.put(p.stdout.readline())
+
+        threading.Thread(target=_reader, daemon=True).start()
+        try:
+            return out.get(timeout=timeout)
+        except queue.Empty as exc:
+            p.kill()
+            raise TimeoutError(f"MCP response timed out after {timeout}s") from exc
+
     def rpc(self, p, method, params):
         p.n += 1
         p.stdin.write(json.dumps({"jsonrpc": "2.0", "id": p.n, "method": method, "params": params}) + "\n")
         p.stdin.flush()
         while True:
-            line = p.stdout.readline()
+            line = self._readline(p)
             if not line:
                 sys.exit(f"MCP server ended: {Path(p.err.name).read_text()[-300:]}")
             msg = json.loads(line)
@@ -330,6 +353,13 @@ class Bench:
                     p.wait(15)
                 except subprocess.TimeoutExpired:
                     p.kill()
+            err = getattr(p, "err", None)
+            if err is not None:
+                try:
+                    err.close()
+                except OSError:
+                    pass
+                p.err = None
         time.sleep(0.3)
 
     # ---- states ----

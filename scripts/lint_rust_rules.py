@@ -59,8 +59,8 @@ _MASK_RE = re.compile(
     r"""
       (?P<line>//[^\n]*)
     | (?P<block>/\*.*?\*/)
-    | (?P<raw>(?<![A-Za-z0-9_])b?r(?P<hashes>\#*)".*?"(?P=hashes))
-    | (?P<str>b?"(?:[^"\\]|\\.)*")
+    | (?P<raw>(?<![A-Za-z0-9_])(?:b|c)?r(?P<hashes>\#*)".*?"(?P=hashes))
+    | (?P<str>(?<![A-Za-z0-9_])(?:b|c)?"(?:[^"\\]|\\.)*")
     | (?P<char>b?'(?:\\(?:x[0-9a-fA-F]{2}|u\{[0-9a-fA-F_]+\}|.)|[^'\\\n])')
     """,
     re.VERBOSE | re.DOTALL,

@@ -23,6 +23,42 @@ fn package_re() -> &'static Regex {
 }
 
 #[expect(clippy::expect_used, reason = "static regex literal is infallible")]
+fn path_re() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| Regex::new(r#"\bpath\s*="#).expect("valid path regex"))
+}
+
+/// Strip a trailing TOML `#` comment outside quotes.
+fn strip_toml_comment(line: &str) -> &str {
+    let (mut in_double, mut in_single, mut escape) = (false, false, false);
+    for (i, ch) in line.char_indices() {
+        if escape {
+            escape = false;
+            continue;
+        }
+        if in_double {
+            if ch == '\\' {
+                escape = true;
+            } else if ch == '"' {
+                in_double = false;
+            }
+        } else if in_single {
+            if ch == '\'' {
+                in_single = false;
+            }
+        } else {
+            match ch {
+                '"' => in_double = true,
+                '\'' => in_single = true,
+                '#' => return line[..i].trim_end(),
+                _ => {}
+            }
+        }
+    }
+    line
+}
+
+#[expect(clippy::expect_used, reason = "static regex literal is infallible")]
 fn string_re() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
     RE.get_or_init(|| Regex::new(r#""([^"]+)""#).expect("valid quoted-string regex"))
@@ -323,6 +359,7 @@ fn quoted(s: &str) -> Option<&str> {
 fn cargo_manifest(text: &str, lock: &HashMap<String, Vec<String>>, libs: &mut Libs) {
     let version_re = version_re();
     let package_re = package_re();
+    let path_re = path_re();
     let mut section = String::new();
     // Table form: name, version, package, is a path dependency.
     let mut table: Option<(String, Option<String>, Option<String>, bool)> = None;
@@ -340,8 +377,9 @@ fn cargo_manifest(text: &str, lock: &HashMap<String, Vec<String>>, libs: &mut Li
     };
     for line in text
         .lines()
+        .map(strip_toml_comment)
         .map(str::trim)
-        .filter(|l| !l.is_empty() && !l.starts_with('#'))
+        .filter(|l| !l.is_empty())
     {
         if let Some(h) = line.strip_prefix('[') {
             flush(&mut table, libs);
@@ -372,19 +410,38 @@ fn cargo_manifest(text: &str, lock: &HashMap<String, Vec<String>>, libs: &mut Li
             continue;
         };
         let raw_key = key.trim();
-        let name = if raw_key.starts_with('"') && raw_key.ends_with('"') && raw_key.len() >= 2 {
-            &raw_key[1..raw_key.len() - 1]
-        } else if let Some((inner, _)) = raw_key.strip_prefix('"').and_then(|s| s.split_once('"')) {
-            inner
-        } else {
-            raw_key.split('.').next().unwrap_or("")
-        };
+        let (name, subkey) =
+            if raw_key.starts_with('"') && raw_key.ends_with('"') && raw_key.len() >= 2 {
+                (&raw_key[1..raw_key.len() - 1], None)
+            } else if let Some((inner, rest)) =
+                raw_key.strip_prefix('"').and_then(|s| s.split_once('"'))
+            {
+                (inner, rest.trim_start().strip_prefix('.').map(|s| s.trim()))
+            } else if let Some((n, rest)) = raw_key.split_once('.') {
+                (n.trim(), Some(rest.trim()))
+            } else {
+                (raw_key, None)
+            };
         if name.is_empty() {
+            continue;
+        }
+        if let Some(sub) = subkey {
+            match sub {
+                "version" => {
+                    if let Some(spec) = quoted(v) {
+                        emit(name, Some(spec), libs);
+                    }
+                }
+                "workspace" => emit(name, None, libs),
+                "path" | "features" | "optional" | "default-features" | "package" | "git"
+                | "branch" | "tag" | "rev" | "registry" => {}
+                _ => {}
+            }
             continue;
         }
         if v.trim_start().starts_with('{') {
             let ver = version_re.captures(v).map(|c| c[1].to_string());
-            if v.contains("path") && ver.is_none() {
+            if path_re.is_match(v) && ver.is_none() {
                 continue;
             }
             let pkg = package_re.captures(v).map(|c| c[1].to_string());
@@ -444,8 +501,9 @@ fn pyproject(text: &str, lock: &HashMap<String, Vec<String>>, libs: &mut Libs) {
     let version_re = version_re();
     for line in text
         .lines()
+        .map(strip_toml_comment)
         .map(str::trim)
-        .filter(|l| !l.is_empty() && !l.starts_with('#'))
+        .filter(|l| !l.is_empty())
     {
         if in_array {
             for c in string_re.captures_iter(line.split(']').next().unwrap_or("")) {

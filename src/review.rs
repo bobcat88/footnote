@@ -202,27 +202,32 @@ fn review_in(state: &std::path::Path, limit: usize) -> Result<Value> {
         .collect();
 
     // Unused: given to no prompt in the hook's activity log. The log is capped, so its first date bounds what "unused" means.
-    let log = std::fs::read_to_string(state.join("memory-hook/activity.jsonl")).unwrap_or_default();
-    let (mut used, mut since) = (HashSet::new(), None::<String>);
-    for v in log
-        .lines()
-        .filter_map(|l| serde_json::from_str::<Value>(l).ok())
-    {
-        if since.is_none() {
-            since = v["t"]
-                .as_i64()
-                .and_then(|ms| time::OffsetDateTime::from_unix_timestamp(ms / 1000).ok())
-                .map(|t| t.date().to_string());
+    use std::io::BufRead;
+    let (mut used, mut since, mut has_log) = (HashSet::new(), None::<String>, false);
+    if let Ok(file) = std::fs::File::open(state.join("memory-hook/activity.jsonl")) {
+        let mut reader = std::io::BufReader::new(file);
+        let mut line = String::new();
+        while reader.read_line(&mut line).unwrap_or(0) > 0 {
+            has_log = true;
+            if let Ok(v) = serde_json::from_str::<Value>(&line) {
+                if since.is_none() {
+                    since = v["t"]
+                        .as_i64()
+                        .and_then(|ms| time::OffsetDateTime::from_unix_timestamp(ms / 1000).ok())
+                        .map(|t| t.date().to_string());
+                }
+                used.extend(
+                    v["ids"]
+                        .as_array()
+                        .into_iter()
+                        .flatten()
+                        .filter_map(Value::as_i64),
+                );
+            }
+            line.clear();
         }
-        used.extend(
-            v["ids"]
-                .as_array()
-                .into_iter()
-                .flatten()
-                .filter_map(Value::as_i64),
-        );
     }
-    let unused: Vec<Value> = if log.is_empty() {
+    let unused: Vec<Value> = if !has_log {
         vec![]
     } else {
         live.iter()
