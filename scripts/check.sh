@@ -244,6 +244,7 @@ if [[ -n $PYX ]]; then
   "$PYX" -c 'import ast; from pathlib import Path; files=list(Path("tools").rglob("*.py"))+list(Path("scripts").rglob("*.py"));[ast.parse(p.read_text(encoding="utf-8"),filename=str(p)) for p in files];print("Python AST checked:",len(files))'
   "$PYX" scripts/check_repo_hygiene.py --strict
   "$PYX" scripts/check_wiki.py
+  "$PYX" scripts/code_mode_bench/check.py --self-test
   "$PYX" -m unittest discover -s scripts -p "test_*.py"
 fi
 

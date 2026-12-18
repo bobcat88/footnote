@@ -1910,7 +1910,7 @@ def main() -> int:
     repo = args.project or ("offline" if (args.input or args.mrs_input) else detect_project(None))
     if args.bootstrap_labels:
         bootstrap_labels(repo)
-        if not (args.apply_json or args.untriaged or args.record_merged or args.top or args.all or args.pick or args.html):
+        if not (args.apply_json or args.untriaged or args.record_merged or args.top or args.all or args.pick or args.html or args.tiers):
             return 0
 
     if args.input:
@@ -1925,7 +1925,7 @@ def main() -> int:
             raise SystemExit("--apply-json cannot be used with offline --input")
         updated, skipped = apply_triage_json(repo, args.apply_json, raw_issues, dry_run=args.dry_run)
         print(f"apply-json complete: {updated} updated, {skipped} unchanged/skipped")
-        if not (args.untriaged or args.record_merged or args.top or args.all or args.pick or args.html):
+        if not (args.untriaged or args.record_merged or args.top or args.all or args.pick or args.html or args.tiers):
             return 0
         raw_issues = fetch_open_issues(repo)
 

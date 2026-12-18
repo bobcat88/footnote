@@ -781,7 +781,7 @@ publish:
       cp lang-cpp/*.dll lang-cpp/*.dll.sha256 lang-cpp/*.dll.sig lang-cpp-linux/*.so lang-cpp-linux/*.so.sha256 lang-cpp-linux/*.so.sig release/
       # sha256.sum covers the installer, the GPU module and the GGUF runtime too (installer/README.md tells users to check
       # against it).
-      (cd release && sha256sum "$SETUP" ggml-vulkan.dll $(cd ../gguf && ls *.dll) $(cd ../gguf-linux && ls *.so) $(cd ../lang-cpp && ls *.dll) $(cd ../lang-cpp-linux && ls *.so) | sed 's/  / */' >> sha256.sum)
+      (cd release && sha256sum "$SETUP" ggml-vulkan.dll $(find ../gguf -maxdepth 1 -name '*.dll' -exec basename {} \; | sort) $(find ../gguf-linux -maxdepth 1 -name '*.so' -exec basename {} \; | sort) $(find ../lang-cpp -maxdepth 1 -name '*.dll' -exec basename {} \; | sort) $(find ../lang-cpp-linux -maxdepth 1 -name '*.so' -exec basename {} \; | sort) | sed 's/  / */' >> sha256.sum)
       ls -l release
 
       # Release notes: dist's body (changelog, install lines, download table), then the installer first (#125).
@@ -803,22 +803,22 @@ publish:
       done
 
       RELEASES="${CI_API_V4_URL}/projects/${CI_PROJECT_ID}/releases"
-      status="$(curl -sS -o existing.json -w '%{http_code}' --header "JOB-TOKEN: ${CI_JOB_TOKEN}" "${RELEASES}/${CI_COMMIT_TAG}")"
+      status="$(curl -sS --retry 3 -o existing.json -w '%{http_code}' --header "JOB-TOKEN: ${CI_JOB_TOKEN}" "${RELEASES}/${CI_COMMIT_TAG}")"
       if [ "$status" = 404 ]; then
         jq -n --arg tag "$CI_COMMIT_TAG" --arg name "${TITLE:-$CI_COMMIT_TAG}" --rawfile notes notes.md --arg ref "$CI_COMMIT_SHA" \
           --slurpfile links links.jsonl '{tag_name: $tag, name: $name, description: $notes, ref: $ref, assets: {links: $links}}' > release.json
-        curl --fail-with-body -sS --header "JOB-TOKEN: ${CI_JOB_TOKEN}" --header 'Content-Type: application/json' \
+        curl --fail-with-body -sS --retry 3 --header "JOB-TOKEN: ${CI_JOB_TOKEN}" --header 'Content-Type: application/json' \
           --data @release.json "$RELEASES" > /dev/null
         echo "created release $CI_COMMIT_TAG with $(wc -l < links.jsonl) files"
       elif [ "$status" = 200 ]; then
         # A retried job: refresh the notes and add the links the release does not have yet.
         jq -n --arg name "${TITLE:-$CI_COMMIT_TAG}" --rawfile notes notes.md '{name: $name, description: $notes}' > release.json
-        curl --fail-with-body -sS -X PUT --header "JOB-TOKEN: ${CI_JOB_TOKEN}" --header 'Content-Type: application/json' \
+        curl --fail-with-body -sS --retry 3 -X PUT --header "JOB-TOKEN: ${CI_JOB_TOKEN}" --header 'Content-Type: application/json' \
           --data @release.json "${RELEASES}/${CI_COMMIT_TAG}" > /dev/null
         while read -r link; do
           name="$(printf '%s' "$link" | jq -r .name)"
           if jq -e --arg name "$name" '.assets.links | any(.name == $name)' existing.json > /dev/null; then continue; fi
-          curl --fail-with-body -sS --header "JOB-TOKEN: ${CI_JOB_TOKEN}" --header 'Content-Type: application/json' \
+          curl --fail-with-body -sS --retry 3 --header "JOB-TOKEN: ${CI_JOB_TOKEN}" --header 'Content-Type: application/json' \
             --data "$link" "${RELEASES}/${CI_COMMIT_TAG}/assets/links" > /dev/null
           echo "linked $name"
         done < links.jsonl
@@ -901,7 +901,7 @@ github:release:
       gh -X PATCH -H 'Content-Type: application/json' --data '{"draft": false, "prerelease": false, "make_latest": "true"}' "${API}/releases/${ID}" > /dev/null
       echo "published the GitHub release $CI_COMMIT_TAG"
       # What a v0.14.0 install will see.
-      latest="$(curl -sS --fail-with-body "${API}/releases/latest" | jq -r '.tag_name')"
+      latest="$(curl -sS --fail-with-body --retry 3 "${API}/releases/latest" | jq -r '.tag_name')"
       test "$latest" = "$CI_COMMIT_TAG" || { echo "GitHub's latest release is $latest, not $CI_COMMIT_TAG"; exit 1; }
       echo "GitHub's latest release is $CI_COMMIT_TAG"
 
@@ -1091,7 +1091,7 @@ launcher:linux-check:
     - apt-get update -qq && apt-get install -y -qq --no-install-recommends build-essential pkg-config libwebkit2gtk-4.1-dev libayatana-appindicator3-dev librsvg2-dev libxdo-dev > /dev/null
     - mkdir -p apps/launcher/dist
     - cargo fmt --manifest-path apps/launcher/src-tauri/Cargo.toml --check
-    - cargo clippy --manifest-path apps/launcher/src-tauri/Cargo.toml --all-targets -- -D warnings
+    - cargo clippy --locked --manifest-path apps/launcher/src-tauri/Cargo.toml --all-targets -- -D warnings
 
 # --- Weekly: what Dependabot did (ADR 0013) ---------------------------------------------------------------------------------
 
@@ -1108,7 +1108,7 @@ deps:report:
     - if: $CI_PIPELINE_SOURCE == "schedule"
   script:
     - apt-get update -qq && apt-get install -y -qq --no-install-recommends python3 git curl ca-certificates > /dev/null
-    - curl --proto '=https' --tlsv1.2 -sSfL -o /tmp/cargo-deny.tar.gz "$CARGO_DENY_LINUX_URL"
+    - curl --proto '=https' --tlsv1.2 -sSfL --retry 3 -o /tmp/cargo-deny.tar.gz "$CARGO_DENY_LINUX_URL"
     - echo "$CARGO_DENY_LINUX_SHA256  /tmp/cargo-deny.tar.gz" | sha256sum -c -
     - tar -xzf /tmp/cargo-deny.tar.gz -C /tmp && install -m 0755 /tmp/cargo-deny-0.22.3-x86_64-unknown-linux-musl/cargo-deny /usr/local/bin/cargo-deny
     - git config --global --add safe.directory "$CI_PROJECT_DIR"
