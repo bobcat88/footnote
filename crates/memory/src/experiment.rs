@@ -29,6 +29,7 @@ CREATE INDEX IF NOT EXISTS experiments_by_project_slot
 
 const MAX_SHORT_FIELD: usize = 200;
 const MAX_WHY_CHARS: usize = 4000;
+const MAX_JSON_BYTES: usize = 64 * 1024;
 const DEFAULT_LIST_LIMIT: usize = 20;
 const DEFAULT_COMPARE_LAST: usize = 5;
 const MAX_QUERY_LIMIT: usize = 500;
@@ -59,6 +60,9 @@ fn clean_required<'a>(val: &'a str, field: &str, max: usize) -> Result<&'a str> 
     if trimmed.is_empty() {
         bail!("`{field}` must not be empty");
     }
+    if trimmed.chars().any(char::is_control) {
+        bail!("`{field}` must not contain control characters");
+    }
     if trimmed.chars().count() > max {
         bail!("`{field}` exceeds {max} characters");
     }
@@ -72,6 +76,9 @@ fn clean_optional(val: Option<&str>, field: &str, max: usize) -> Result<Option<S
     let trimmed = raw.trim();
     if trimmed.is_empty() {
         return Ok(None);
+    }
+    if trimmed.chars().any(char::is_control) {
+        bail!("`{field}` must not contain control characters");
     }
     if trimmed.chars().count() > max {
         bail!("`{field}` exceeds {max} characters");
@@ -87,9 +94,23 @@ fn validate_json_field(val: Option<&str>, field: &str) -> Result<Option<String>>
     if trimmed.is_empty() {
         return Ok(None);
     }
+    if trimmed.len() > MAX_JSON_BYTES {
+        bail!("`{field}` exceeds {MAX_JSON_BYTES} bytes");
+    }
     serde_json::from_str::<Value>(trimmed)
         .with_context(|| format!("`{field}` must be valid JSON"))?;
     Ok(Some(trimmed.to_string()))
+}
+
+fn normalize_project_filter(project: Option<&str>) -> Result<Option<String>> {
+    let Some(p) = project
+        .map(super::normalize_scope)
+        .filter(|s| !s.is_empty())
+    else {
+        return Ok(None);
+    };
+    anyhow::ensure!(p != "personal", "experiments cannot use the personal scope");
+    Ok(Some(p))
 }
 
 fn validate_status(status: &str) -> Result<&'static str> {
@@ -106,11 +127,15 @@ fn lower_is_better(metric: Option<&str>) -> bool {
         return false;
     };
     let m = name.to_ascii_lowercase();
-    [
-        "latency", "loss", "error", "p50", "p95", "p99", "ms", "duration", "bytes", "cost", "time",
-    ]
-    .iter()
-    .any(|kw| m.contains(kw))
+    let has_ms_word = m
+        .split(|c: char| !c.is_ascii_alphanumeric())
+        .any(|w| w == "ms");
+    has_ms_word
+        || [
+            "latency", "loss", "error", "p50", "p95", "p99", "duration", "bytes", "cost", "time",
+        ]
+        .iter()
+        .any(|kw| m.contains(kw))
 }
 
 #[derive(Debug, Clone)]
@@ -175,7 +200,11 @@ impl ExperimentRow {
 
 /// Record one experiment entry in the SQLite `experiments` table.
 pub fn record_experiment(c: &Connection, exp: &NewExperiment<'_>) -> Result<Value> {
-    let project = clean_required(exp.project, "project", MAX_SHORT_FIELD)?;
+    let project = super::normalize_scope(clean_required(exp.project, "project", MAX_SHORT_FIELD)?);
+    anyhow::ensure!(
+        project != "personal",
+        "experiments cannot use the personal scope"
+    );
     let slot = clean_required(exp.slot, "slot", MAX_SHORT_FIELD)?;
     let branch = clean_optional(exp.branch, "branch", MAX_SHORT_FIELD)?;
     let commit_sha = clean_optional(exp.commit_sha, "commit", MAX_SHORT_FIELD)?;
@@ -238,9 +267,9 @@ fn query_experiments(
     let limit = limit.min(MAX_QUERY_LIMIT) as i64;
     let mut clauses: Vec<&str> = Vec::new();
     let mut owned: Vec<String> = Vec::new();
-    if let Some(p) = project.map(str::trim).filter(|s| !s.is_empty()) {
+    if let Some(p) = normalize_project_filter(project)? {
         clauses.push("project = ?");
-        owned.push(p.to_string());
+        owned.push(p);
     }
     if let Some(s) = slot.map(str::trim).filter(|s| !s.is_empty()) {
         clauses.push("slot = ?");
@@ -291,9 +320,9 @@ fn find_best_kept(
 ) -> Result<Option<ExperimentRow>> {
     let mut clauses = vec!["status = 'kept'"];
     let mut owned: Vec<String> = Vec::new();
-    if let Some(p) = project.map(str::trim).filter(|s| !s.is_empty()) {
+    if let Some(p) = normalize_project_filter(project)? {
         clauses.push("project = ?");
-        owned.push(p.to_string());
+        owned.push(p);
     }
     if let Some(s) = slot.map(str::trim).filter(|s| !s.is_empty()) {
         clauses.push("slot = ?");
@@ -304,49 +333,79 @@ fn find_best_kept(
                 primary_metric, primary_value, status, why, created_at
          FROM experiments
          WHERE {}
-         ORDER BY created_at DESC, id DESC
-         LIMIT 500",
+         ORDER BY created_at DESC, id DESC",
         clauses.join(" AND ")
     );
     let mut stmt = c.prepare(&sql)?;
     let bind: Vec<&dyn ToSql> = owned.iter().map(|s| s as &dyn ToSql).collect();
-    let kept: Vec<ExperimentRow> = stmt
-        .query_map(bind.as_slice(), ExperimentRow::from_row)?
-        .collect::<rusqlite::Result<Vec<_>>>()?;
-    if kept.is_empty() {
-        return Ok(None);
+    let mut rows = stmt.query_map(bind.as_slice(), ExperimentRow::from_row)?;
+
+    let mut fallback_latest: Option<ExperimentRow> = None;
+    let mut target_metric: Option<Option<String>> = None;
+    let mut lower = false;
+    let mut best: Option<ExperimentRow> = None;
+
+    while let Some(row) = rows.next().transpose()? {
+        if fallback_latest.is_none() && best.is_none() {
+            fallback_latest = Some(row.clone());
+        }
+        let Some(val) = row.primary_value else {
+            continue;
+        };
+        match &target_metric {
+            None => {
+                lower = lower_is_better(row.primary_metric.as_deref());
+                target_metric = Some(row.primary_metric.clone());
+                best = Some(row);
+            }
+            Some(metric) if row.primary_metric.as_deref() == metric.as_deref() => {
+                if let Some(cur) = &best {
+                    let cur_val = cur.primary_value.unwrap_or(0.0);
+                    let ord = if lower {
+                        val.total_cmp(&cur_val)
+                    } else {
+                        cur_val.total_cmp(&val)
+                    };
+                    if ord.then_with(|| cur.id.cmp(&row.id)).is_lt() {
+                        best = Some(row);
+                    }
+                }
+            }
+            Some(_) => {}
+        }
     }
-    let with_val: Vec<&ExperimentRow> = kept.iter().filter(|r| r.primary_value.is_some()).collect();
-    if with_val.is_empty() {
-        return Ok(Some(kept[0].clone()));
-    }
-    let lower = lower_is_better(with_val[0].primary_metric.as_deref());
-    let best = with_val
-        .into_iter()
-        .min_by(|a, b| {
-            let va = a.primary_value.unwrap_or(0.0);
-            let vb = b.primary_value.unwrap_or(0.0);
-            let ord = if lower {
-                va.total_cmp(&vb)
-            } else {
-                vb.total_cmp(&va)
-            };
-            ord.then_with(|| b.id.cmp(&a.id))
-        })
-        .cloned();
-    Ok(best)
+    Ok(best.or(fallback_latest))
 }
 
-fn find_by_id(c: &Connection, id: i64) -> Result<Option<ExperimentRow>> {
-    c.query_row(
+fn find_by_id(
+    c: &Connection,
+    id: i64,
+    project: Option<&str>,
+    slot: Option<&str>,
+) -> Result<Option<ExperimentRow>> {
+    let mut clauses = vec!["id = ?"];
+    let mut owned: Vec<String> = Vec::new();
+    if let Some(p) = normalize_project_filter(project)? {
+        clauses.push("project = ?");
+        owned.push(p);
+    }
+    if let Some(s) = slot.map(str::trim).filter(|s| !s.is_empty()) {
+        clauses.push("slot = ?");
+        owned.push(s.to_string());
+    }
+    let sql = format!(
         "SELECT id, project, slot, branch, commit_sha, params_json, metrics_json,
                 primary_metric, primary_value, status, why, created_at
-         FROM experiments WHERE id = ?1",
-        params![id],
-        ExperimentRow::from_row,
-    )
-    .optional()
-    .map_err(Into::into)
+         FROM experiments WHERE {}",
+        clauses.join(" AND ")
+    );
+    let mut bind: Vec<&dyn ToSql> = vec![&id];
+    for s in &owned {
+        bind.push(s);
+    }
+    c.query_row(&sql, bind.as_slice(), ExperimentRow::from_row)
+        .optional()
+        .map_err(Into::into)
 }
 
 /// Compare the `last_n` experiments against a `baseline` (`"best"` or a numeric experiment ID).
@@ -367,6 +426,7 @@ pub fn compare_experiments_in_slot(
     baseline: &str,
     last_n: usize,
 ) -> Result<Value> {
+    let project = normalize_project_filter(project)?;
     let last_n = if last_n == 0 {
         DEFAULT_COMPARE_LAST
     } else {
@@ -386,9 +446,9 @@ pub fn compare_experiments_in_slot(
 
     let baseline_spec = baseline.trim();
     let baseline_row = if baseline_spec.eq_ignore_ascii_case("best") || baseline_spec.is_empty() {
-        find_best_kept(c, project, slot)?
+        find_best_kept(c, project.as_deref(), slot)?
     } else if let Ok(id) = baseline_spec.parse::<i64>() {
-        let Some(row) = find_by_id(c, id)? else {
+        let Some(row) = find_by_id(c, id, project.as_deref(), slot)? else {
             bail!("baseline experiment id={id} not found");
         };
         Some(row)
@@ -396,7 +456,7 @@ pub fn compare_experiments_in_slot(
         bail!("`baseline` must be \"best\" or a numeric experiment id");
     };
 
-    let recent = query_experiments(c, project, slot, last_n)?;
+    let recent = query_experiments(c, project.as_deref(), slot, last_n)?;
     let direction = if lower_is_better(
         baseline_row
             .as_ref()
@@ -639,5 +699,277 @@ mod tests {
         let compared = compare_experiments(&conn, Some("p"), "best", 5).unwrap();
         assert!(compared["baseline"].is_null());
         assert_eq!(compared["entries"].as_array().unwrap().len(), 0);
+    }
+
+    #[test]
+    fn compare_numeric_baseline_is_scoped_to_project_and_slot() {
+        let conn = mem_db();
+        let secret = record_experiment(
+            &conn,
+            &NewExperiment {
+                project: "secret",
+                slot: "eval",
+                branch: None,
+                commit_sha: None,
+                params_json: None,
+                metrics_json: None,
+                primary_metric: Some("recall"),
+                primary_value: Some(0.9),
+                status: "kept",
+                why: "secret baseline",
+            },
+        )
+        .unwrap();
+        let public_recall = record_experiment(
+            &conn,
+            &NewExperiment {
+                project: "public",
+                slot: "recall",
+                branch: None,
+                commit_sha: None,
+                params_json: None,
+                metrics_json: None,
+                primary_metric: Some("recall"),
+                primary_value: Some(0.5),
+                status: "kept",
+                why: "public recall",
+            },
+        )
+        .unwrap();
+        let public_other = record_experiment(
+            &conn,
+            &NewExperiment {
+                project: "public",
+                slot: "other",
+                branch: None,
+                commit_sha: None,
+                params_json: None,
+                metrics_json: None,
+                primary_metric: Some("recall"),
+                primary_value: Some(0.6),
+                status: "kept",
+                why: "public other slot",
+            },
+        )
+        .unwrap();
+
+        let cross_proj = compare_experiments_in_slot(
+            &conn,
+            Some("public"),
+            Some("recall"),
+            &secret["id"].to_string(),
+            5,
+        );
+        assert!(
+            cross_proj.is_err(),
+            "cross-project baseline must be rejected"
+        );
+
+        let cross_slot = compare_experiments_in_slot(
+            &conn,
+            Some("public"),
+            Some("recall"),
+            &public_other["id"].to_string(),
+            5,
+        );
+        assert!(cross_slot.is_err(), "cross-slot baseline must be rejected");
+
+        let same = compare_experiments_in_slot(
+            &conn,
+            Some("public"),
+            Some("recall"),
+            &public_recall["id"].to_string(),
+            5,
+        )
+        .unwrap();
+        assert_eq!(same["baseline"]["id"], public_recall["id"]);
+    }
+
+    #[test]
+    fn find_best_kept_handles_over_500_rows_and_metric_scoping_and_ms_boundary() {
+        assert!(!lower_is_better(Some("items")));
+        assert!(!lower_is_better(Some("params")));
+        assert!(!lower_is_better(Some("checksums")));
+        assert!(!lower_is_better(Some("systems")));
+        assert!(lower_is_better(Some("latency_ms")));
+        assert!(lower_is_better(Some("ms")));
+
+        let conn = mem_db();
+        let first = record_experiment(
+            &conn,
+            &NewExperiment {
+                project: "p500",
+                slot: "s",
+                branch: None,
+                commit_sha: None,
+                params_json: None,
+                metrics_json: None,
+                primary_metric: Some("recall"),
+                primary_value: Some(0.99),
+                status: "kept",
+                why: "early best",
+            },
+        )
+        .unwrap();
+        for _ in 0..505 {
+            record_experiment(
+                &conn,
+                &NewExperiment {
+                    project: "p500",
+                    slot: "s",
+                    branch: None,
+                    commit_sha: None,
+                    params_json: None,
+                    metrics_json: None,
+                    primary_metric: Some("recall"),
+                    primary_value: Some(0.50),
+                    status: "kept",
+                    why: "later lower",
+                },
+            )
+            .unwrap();
+        }
+        let cmp = compare_experiments_in_slot(&conn, Some("p500"), Some("s"), "best", 5).unwrap();
+        assert_eq!(cmp["baseline"]["id"], first["id"]);
+
+        // Mixed metrics when slot is None: must not compare recall (0.10) as if it were latency_ms.
+        record_experiment(
+            &conn,
+            &NewExperiment {
+                project: "mixed",
+                slot: "recall",
+                branch: None,
+                commit_sha: None,
+                params_json: None,
+                metrics_json: None,
+                primary_metric: Some("recall"),
+                primary_value: Some(0.10),
+                status: "kept",
+                why: "old recall",
+            },
+        )
+        .unwrap();
+        let lat = record_experiment(
+            &conn,
+            &NewExperiment {
+                project: "mixed",
+                slot: "latency",
+                branch: None,
+                commit_sha: None,
+                params_json: None,
+                metrics_json: None,
+                primary_metric: Some("latency_ms"),
+                primary_value: Some(25.0),
+                status: "kept",
+                why: "new latency",
+            },
+        )
+        .unwrap();
+        let cmp_mixed = compare_experiments_in_slot(&conn, Some("mixed"), None, "best", 5).unwrap();
+        assert_eq!(cmp_mixed["baseline"]["id"], lat["id"]);
+    }
+
+    #[test]
+    fn normalizes_project_guards_personal_rejects_control_chars_and_bounds_json() {
+        let conn = mem_db();
+        let rec = record_experiment(
+            &conn,
+            &NewExperiment {
+                project: "  MyProj  ",
+                slot: "s",
+                branch: None,
+                commit_sha: None,
+                params_json: None,
+                metrics_json: None,
+                primary_metric: None,
+                primary_value: None,
+                status: "kept",
+                why: "ok",
+            },
+        )
+        .unwrap();
+        assert_eq!(rec["project"], "myproj");
+        let listed = list_experiments(&conn, Some("MYPROJ"), None, None).unwrap();
+        assert_eq!(listed["count"], 1);
+
+        for bad_proj in ["personal", " Personal "] {
+            assert!(
+                record_experiment(
+                    &conn,
+                    &NewExperiment {
+                        project: bad_proj,
+                        slot: "s",
+                        branch: None,
+                        commit_sha: None,
+                        params_json: None,
+                        metrics_json: None,
+                        primary_metric: None,
+                        primary_value: None,
+                        status: "kept",
+                        why: "ok",
+                    },
+                )
+                .is_err()
+            );
+            assert!(list_experiments(&conn, Some(bad_proj), None, None).is_err());
+            assert!(compare_experiments_in_slot(&conn, Some(bad_proj), None, "best", 5).is_err());
+        }
+
+        assert!(
+            record_experiment(
+                &conn,
+                &NewExperiment {
+                    project: "proj\nnext",
+                    slot: "s",
+                    branch: None,
+                    commit_sha: None,
+                    params_json: None,
+                    metrics_json: None,
+                    primary_metric: None,
+                    primary_value: None,
+                    status: "kept",
+                    why: "ok",
+                },
+            )
+            .is_err()
+        );
+        assert!(
+            record_experiment(
+                &conn,
+                &NewExperiment {
+                    project: "proj",
+                    slot: "s",
+                    branch: Some("main\0"),
+                    commit_sha: None,
+                    params_json: None,
+                    metrics_json: None,
+                    primary_metric: None,
+                    primary_value: None,
+                    status: "kept",
+                    why: "ok",
+                },
+            )
+            .is_err()
+        );
+
+        let huge_json = format!(r#"{{"k":"{}"}}"#, "a".repeat(70_000));
+        assert!(
+            record_experiment(
+                &conn,
+                &NewExperiment {
+                    project: "proj",
+                    slot: "s",
+                    branch: None,
+                    commit_sha: None,
+                    params_json: Some(&huge_json),
+                    metrics_json: None,
+                    primary_metric: None,
+                    primary_value: None,
+                    status: "kept",
+                    why: "ok",
+                },
+            )
+            .is_err()
+        );
     }
 }
