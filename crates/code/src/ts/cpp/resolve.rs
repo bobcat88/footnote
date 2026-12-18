@@ -15,9 +15,14 @@ impl Classes {
         let mut keys: FxHashMap<String, Vec<usize>> = FxHashMap::default();
         for (i, d) in defs.iter().enumerate() {
             if d.kind == "type" && files[d.file].1 == Lang::Cpp {
-                let k = match &d.owner {
+                let rel = match &d.owner {
                     Some(o) => format!("{o}::{}", d.name),
                     None => d.name.clone(),
+                };
+                let k = if d.ns.is_empty() {
+                    rel
+                } else {
+                    format!("{}::{rel}", d.ns)
                 };
                 keys.entry(k).or_default().push(i);
             }
@@ -36,9 +41,13 @@ impl Classes {
     /// call, innermost first, else a top-level one, else the longest tail of the path (a namespace we do not track) that is
     /// one, else the only class of that last name.
     fn resolve(&self, path: &str, scope: &str) -> Option<&str> {
+        let global = path.starts_with("::");
         let path = path.trim_start_matches("::");
         if path == "std" || path.starts_with("std::") {
             return None;
+        }
+        if global {
+            return self.keys.get_key_value(path).map(|(k, _)| k.as_str());
         }
         let mut s = scope;
         loop {
@@ -55,13 +64,10 @@ impl Classes {
             }
             s = s.rsplit_once("::").map_or("", |x| x.0);
         }
-        let segs: Vec<&str> = path.split("::").collect();
-        for k in 1..segs.len() {
-            if let Some((key, _)) = self.keys.get_key_value(&segs[k..].join("::")) {
-                return Some(key);
-            }
+        if path.contains("::") {
+            return None;
         }
-        match self.by_last.get(*segs.last()?)?[..] {
+        match self.by_last.get(path)?[..] {
             [ref one] => self.keys.get_key_value(one).map(|(k, _)| k.as_str()),
             _ => None,
         }
@@ -79,7 +85,7 @@ pub(in crate::ts) fn finish(defs: &mut Vec<Def>, files: &[(String, Lang, Vec<u8>
             (files[d.file].1 == Lang::Cpp && matches!(d.kind, "function" | "value")).then(|| {
                 d.owner
                     .as_deref()
-                    .and_then(|o| classes.resolve(o, ""))
+                    .and_then(|o| classes.resolve(o, &d.ns))
                     .map(String::from)
             })
         })
@@ -607,10 +613,18 @@ impl<'a> Index<'a> {
     }
 
     fn ns_strip_inline(&self, ns: &str) -> String {
-        ns.split("::")
-            .filter(|s| !s.is_empty() && !self.inline_ns.contains(s))
-            .collect::<Vec<_>>()
-            .join("::")
+        let mut cur = String::new();
+        let mut out = Vec::new();
+        for s in ns.split("::").filter(|s| !s.is_empty()) {
+            if !cur.is_empty() {
+                cur.push_str("::");
+            }
+            cur.push_str(s);
+            if !self.inline_ns.contains(cur.as_str()) {
+                out.push(s);
+            }
+        }
+        out.join("::")
     }
 
     fn ns_matches(&self, def_ns: &str, target_ns: &str) -> bool {
@@ -766,7 +780,7 @@ impl<'a> Index<'a> {
                 return self.pick_free(&pool, c, seen, false);
             }
         }
-        self.pick_free(all, c, seen, false)
+        None
     }
 
     /// Resolve a class name, following `using A = B;` / `typedef B A;` aliases up to 4 hops.
@@ -975,9 +989,9 @@ impl<'a> Index<'a> {
         let within: Vec<&str> = c
             .within
             .iter()
-            .filter_map(|w| self.classes.resolve(w, ""))
+            .filter_map(|w| self.classes.resolve(w, &c.ns))
             .collect();
-        let scope = within.first().copied().unwrap_or("");
+        let scope = within.first().copied().unwrap_or(c.ns.as_str());
         let written = if c.qualifier.is_empty() || c.qualifier == "::" || c.decl {
             c.name.clone()
         } else {

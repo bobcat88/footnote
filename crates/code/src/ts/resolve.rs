@@ -219,7 +219,7 @@ fn path_stems(files: &[(String, Lang, Vec<u8>)]) -> FxHashSet<String> {
 fn java_package_dirs(files: &[(String, Lang, Vec<u8>)]) -> FxHashSet<String> {
     /// The package folder under a standard source root (`src/main/java/org/acme` is `org/acme`); the folders of the root
     /// itself (`java`, `main`) are never packages, so `java.util.Set` stays the JDK's.
-    fn under_source_root(d: &str) -> &str {
+    fn under_source_root(d: &str) -> (&str, bool) {
         for root in ["src/main/java", "src/test/java", "src/java", "src"] {
             let at = if let Some(rest) = d.strip_prefix(root) {
                 Some(rest)
@@ -228,24 +228,30 @@ fn java_package_dirs(files: &[(String, Lang, Vec<u8>)]) -> FxHashSet<String> {
                     .map(|i| &d[i + 1 + root.len()..])
             };
             if let Some(rest) = at.filter(|r| r.is_empty() || r.starts_with('/')) {
-                return rest.trim_start_matches('/');
+                return (rest.trim_start_matches('/'), true);
             }
         }
-        d
+        (d, false)
     }
-    files
-        .iter()
-        .filter(|f| f.1 == Lang::Java)
-        .filter_map(|f| f.0.rsplit_once('/').map(|d| under_source_root(d.0)))
-        .filter(|d| !d.is_empty())
-        .flat_map(|d| {
-            d.char_indices()
-                .filter(|&(_, c)| c == '/')
-                .map(|(i, _)| &d[i + 1..])
-                .chain([d])
-        })
-        .map(str::to_string)
-        .collect()
+    let mut out = FxHashSet::default();
+    for f in files.iter().filter(|f| f.1 == Lang::Java) {
+        let Some((dir, _)) = f.0.rsplit_once('/') else {
+            continue;
+        };
+        let (pkg, rooted) = under_source_root(dir);
+        if pkg.is_empty() {
+            continue;
+        }
+        out.insert(pkg.to_string());
+        if !rooted {
+            for (i, c) in pkg.char_indices() {
+                if c == '/' {
+                    out.insert(pkg[i + 1..].to_string());
+                }
+            }
+        }
+    }
+    out
 }
 
 /// Rust: `use` paths followed to the type they name, and method lookup through impls and traits (#406).

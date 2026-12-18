@@ -211,6 +211,12 @@ fn function_pointer_member<'t>(mut d: Node<'t>, leaf: &str) -> Option<Node<'t>> 
 /// The names a function declares for itself: parameters and locals (a function pointer among them). A call to one of these
 /// names is a call through that variable, not to a project function.
 fn locals(func: Node, src: &[u8]) -> FxHashSet<String> {
+    let mut out = FxHashSet::default();
+    locals_in(func, src, &mut out);
+    out
+}
+
+fn locals_in(root: Node, src: &[u8], out: &mut FxHashSet<String>) {
     fn declared(mut d: Node, src: &[u8], out: &mut FxHashSet<String>) {
         for _ in 0..=super::parse::MAX_AST_DEPTH {
             match d.kind() {
@@ -245,19 +251,43 @@ fn locals(func: Node, src: &[u8]) -> FxHashSet<String> {
             }
         }
     }
-    let mut out = FxHashSet::default();
-    let mut stack = vec![func];
+    let mut stack = vec![root];
     while let Some(n) = stack.pop() {
         if matches!(n.kind(), "parameter_declaration" | "declaration") {
             let mut c = n.walk();
             for d in n.children_by_field_name("declarator", &mut c) {
-                declared(d, src, &mut out);
+                declared(d, src, out);
             }
         }
         let mut c = n.walk();
         stack.extend(n.named_children(&mut c));
     }
-    out
+}
+
+/// Locals declared in an `ERROR`-recovered function enclosing `call`.
+fn error_locals(call: Node, src: &[u8]) -> Option<(usize, FxHashSet<String>)> {
+    let mut err = call.parent();
+    while let Some(x) = err.filter(|x| x.kind() != "ERROR") {
+        err = x.parent();
+    }
+    let err = err?;
+    let mut c = err.walk();
+    let fd = err.named_children(&mut c).find(|k| {
+        k.kind() == "function_declarator"
+            && k.start_byte() <= call.start_byte()
+            && function_name(*k).is_some_and(|(name, _)| !KEYWORDS.contains(&text(name, src)))
+            && unindented(*k, src)
+    })?;
+    let mut out = FxHashSet::default();
+    locals_in(fd, src, &mut out);
+    let mut sib = fd.next_sibling();
+    while let Some(s) = sib {
+        if matches!(s.kind(), "declaration" | "compound_statement") {
+            locals_in(s, src, &mut out);
+        }
+        sib = s.next_sibling();
+    }
+    Some((fd.id(), out))
 }
 
 /// What `call` calls: `f(..)` is a bare name, `a->f(..)` and `a.f(..)` are members (a function pointer in a struct).
@@ -493,6 +523,11 @@ pub(super) fn extract(root: Node, src: &[u8], out: &mut FileFacts) {
                             bound = local_names
                                 .entry(func.id())
                                 .or_insert_with(|| locals(func, src))
+                                .contains(text(name, src));
+                        } else if let Some((id, names)) = error_locals(n, src) {
+                            bound = local_names
+                                .entry(id)
+                                .or_insert(names)
                                 .contains(text(name, src));
                         }
                     }
