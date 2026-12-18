@@ -852,4 +852,158 @@ mod tests {
         );
         let _ = at;
     }
+
+    #[test]
+    fn negative_fix_capture_matcher_cases_are_not_eligible() {
+        let t = tempfile::tempdir().unwrap();
+        let repo = t.path().join("checkout");
+        let other = t.path().join("other");
+        std::fs::create_dir_all(repo.join(".git")).unwrap();
+        std::fs::create_dir_all(repo.join("src")).unwrap();
+        std::fs::create_dir_all(other.join("src")).unwrap();
+        let file = repo.join("src/fix.rs");
+        let outside = other.join("src/outside.rs");
+        std::fs::write(&file, "fn fixed() {}").unwrap();
+        std::fs::write(&outside, "fn outside() {}").unwrap();
+        let cwd = repo.to_string_lossy().to_string();
+        let transcript = t.path().join("t.jsonl");
+
+        let item = |payload: Value| json!({"type": "event_msg", "payload": {"type": "item_completed", "item": payload}});
+        let codex_run = |dir: &Path, command: &str, exit: i64, status: &str| {
+            item(json!({
+                "type": "CommandExecution",
+                "command": ["pwsh.exe", "-NoProfile", "-Command", command],
+                "cwd": dir,
+                "status": status,
+                "exit_code": exit,
+                "aggregated_output": "PRIVATE_FIXTURE_OUTPUT",
+                "duration": {"secs": 0, "nanos": 10_000_000},
+            }))
+        };
+        let codex_patch = |path: &Path, status: &str| {
+            item(json!({
+                "type": "FileChange",
+                "status": status,
+                "changes": {(path.to_string_lossy()): {"type": "update", "unified_diff": "PRIVATE_FIXTURE_OUTPUT"}},
+            }))
+        };
+        let check = |name: &str, records: &[Value], expected: Option<Vec<&str>>| {
+            std::fs::write(&transcript, "").unwrap();
+            let mut capture = Capture::default();
+            capture.start(transcript.to_str().unwrap(), &cwd);
+            let body: String = records
+                .iter()
+                .enumerate()
+                .map(|(step, rec)| {
+                    let mut r = rec.clone();
+                    r["timestamp"] = json!(format!("2026-11-24T12:00:{step:02}Z"));
+                    format!("{r}\n")
+                })
+                .collect();
+            std::fs::write(&transcript, body).unwrap();
+            let scan = capture.scan(transcript.to_str().unwrap(), &cwd);
+            assert_eq!(
+                scan.offer.as_deref(),
+                expected
+                    .as_ref()
+                    .map(|v| v.iter().map(|s| (*s).to_string()).collect::<Vec<_>>())
+                    .as_deref(),
+                "{name}"
+            );
+        };
+
+        let failed = codex_run(&repo, "cargo test --locked", 101, "failed");
+        let fixed = codex_run(&repo, "cargo test --locked", 0, "completed");
+        let patched = codex_patch(&file, "completed");
+        let mut parallel = fixed.clone();
+        parallel["payload"]["item"]["duration"]["secs"] = json!(2);
+
+        check(
+            "codex-parallel",
+            &[failed.clone(), patched.clone(), parallel],
+            None,
+        );
+        check(
+            "codex-other-checkout",
+            &[
+                codex_run(&other, "cargo test --locked", 101, "failed"),
+                patched.clone(),
+                fixed.clone(),
+            ],
+            None,
+        );
+        check(
+            "codex-external-edit",
+            &[
+                failed.clone(),
+                codex_patch(&outside, "completed"),
+                fixed.clone(),
+            ],
+            None,
+        );
+        check("codex-unchanged", &[failed.clone(), fixed.clone()], None);
+        check(
+            "codex-wrong-test",
+            &[
+                failed.clone(),
+                patched.clone(),
+                codex_run(&repo, "cargo test other", 0, "completed"),
+            ],
+            None,
+        );
+        check(
+            "codex-broken-edit",
+            &[failed.clone(), codex_patch(&file, "failed"), fixed.clone()],
+            None,
+        );
+        check(
+            "codex-batch",
+            &[
+                codex_run(&repo, "cargo test; git status", 1, "failed"),
+                patched.clone(),
+                fixed.clone(),
+            ],
+            None,
+        );
+        check(
+            "codex-interrupted",
+            &[
+                codex_run(&repo, "cargo test --locked", 1, "cancelled"),
+                patched,
+                fixed,
+            ],
+            None,
+        );
+
+        let tool = |id: &str, name: &str, args: Value| json!({"type": "assistant", "cwd": repo, "message": {"content": [{"type": "tool_use", "id": id, "name": name, "input": args}]}});
+        let result = |id: &str, error: bool, content: &str, fields: Value| {
+            json!({
+                "type": "user",
+                "message": {"content": [{"type": "tool_result", "tool_use_id": id, "is_error": error, "content": content}]},
+                "toolUseResult": fields,
+            })
+        };
+        let claude = vec![
+            tool("red", "Bash", json!({"command": "pytest -q tests"})),
+            result(
+                "red",
+                true,
+                "Exit code 1\nPRIVATE_FIXTURE_OUTPUT",
+                Value::Null,
+            ),
+            tool("edit", "Edit", json!({"file_path": file})),
+            result(
+                "edit",
+                false,
+                "PRIVATE_FIXTURE_OUTPUT",
+                json!({"filePath": file}),
+            ),
+            tool(
+                "green",
+                "Bash",
+                json!({"command": "footnote run -- pytest -q tests"}),
+            ),
+        ];
+        check("claude-incomplete", &claude, None);
+    }
 }

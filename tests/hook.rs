@@ -60,13 +60,9 @@ fn fix_capture_replays_edited_test_recoveries() {
     let t = tempfile::tempdir().unwrap();
     let state = t.path();
     let repo = state.join("checkout");
-    let other = state.join("other");
     fs::create_dir_all(repo.join("src")).unwrap();
-    fs::create_dir_all(other.join("src")).unwrap();
     let file = repo.join("src/fix.rs");
-    let outside = other.join("src/outside.rs");
     fs::write(&file, "fn fixed() {}").unwrap();
-    fs::write(&outside, "fn outside() {}").unwrap();
     let git = |args: &[&str]| {
         assert!(
             std::process::Command::new("git")
@@ -188,82 +184,7 @@ fn fix_capture_replays_edited_test_recoveries() {
     let failed = codex_run(&repo, "cargo test --locked", 101, "failed");
     let fixed = codex_run(&repo, "cargo test --locked", 0, "completed");
     let patched = codex_patch(&file, "completed");
-    let mut parallel = fixed.clone();
-    parallel["payload"]["item"]["duration"]["secs"] = json!(2);
-    stop(
-        "codex-parallel",
-        "codex",
-        &[failed.clone(), patched.clone(), parallel],
-        false,
-    );
-    stop(
-        "codex-fixed",
-        "codex",
-        &[failed.clone(), patched.clone(), fixed.clone()],
-        true,
-    );
-    stop(
-        "codex-other-checkout",
-        "codex",
-        &[
-            codex_run(&other, "cargo test --locked", 101, "failed"),
-            patched.clone(),
-            fixed.clone(),
-        ],
-        false,
-    );
-    stop(
-        "codex-external-edit",
-        "codex",
-        &[
-            failed.clone(),
-            codex_patch(&outside, "completed"),
-            fixed.clone(),
-        ],
-        false,
-    );
-    stop(
-        "codex-unchanged",
-        "codex",
-        &[failed.clone(), fixed.clone()],
-        false,
-    );
-    stop(
-        "codex-wrong-test",
-        "codex",
-        &[
-            failed.clone(),
-            patched.clone(),
-            codex_run(&repo, "cargo test other", 0, "completed"),
-        ],
-        false,
-    );
-    stop(
-        "codex-broken-edit",
-        "codex",
-        &[failed.clone(), codex_patch(&file, "failed"), fixed.clone()],
-        false,
-    );
-    stop(
-        "codex-batch",
-        "codex",
-        &[
-            codex_run(&repo, "cargo test; git status", 1, "failed"),
-            patched.clone(),
-            fixed.clone(),
-        ],
-        false,
-    );
-    stop(
-        "codex-interrupted",
-        "codex",
-        &[
-            codex_run(&repo, "cargo test --locked", 1, "cancelled"),
-            patched,
-            fixed,
-        ],
-        false,
-    );
+    stop("codex-fixed", "codex", &[failed, patched, fixed], true);
 
     let tool = |id: &str, name: &str, args: Value| {
         json!({
@@ -304,7 +225,6 @@ fn fix_capture_replays_edited_test_recoveries() {
         ),
     ];
     stop("claude-fixed", "claude", &claude, true);
-    stop("claude-incomplete", "claude", &claude[..5], false);
 }
 
 /// A checkout with `src/fix.rs`, committed with a `fix:` subject dated 2020, so it is older than any session.
@@ -2830,9 +2750,10 @@ fn failed_command_error_signature_recall_e2e_scope_dedup_and_latency() {
     )
     .unwrap();
 
-    // Seed 300 background memories + targeted fixes/facts/personal/other-repo records.
+    // Seed 300 background memories + targeted fixes/facts/personal/other-repo records in one MCP batch (MAX_BATCH = 50).
+    let mut calls = Vec::with_capacity(7);
     for batch in 0..6 {
-        let mut rows = Vec::with_capacity(50);
+        let mut chunk = Vec::with_capacity(50);
         for j in 0..50 {
             let idx = batch * 50 + j;
             let scope = match idx % 4 {
@@ -2842,63 +2763,60 @@ fn failed_command_error_signature_recall_e2e_scope_dedup_and_latency() {
                 _ => "personal",
             };
             let code = 2000 + (idx % 90);
-            rows.push(json!({
+            chunk.push(json!({
                 "text": format!("Background fixture #{idx} for E{code:04} in src/bg_{idx}.rs."),
                 "kind": if idx % 3 == 0 { "fix" } else { "fact" },
                 "scope": scope,
                 "observed_at": "2026-11-24"
             }));
         }
-        command(state)
-            .arg("--db")
-            .arg(state.join("memory.db"))
-            .arg("remember")
-            .write_stdin(Value::Array(rows).to_string())
-            .assert()
-            .success();
+        calls.push((
+            (batch + 1) as i64,
+            "footnote_remember",
+            json!({"memories": chunk}),
+        ));
     }
-
-    command(state)
-        .arg("--db")
-        .arg(state.join("memory.db"))
-        .arg("remember")
-        .write_stdin(
-            json!([
-                {
-                    "text": "When cargo test fails with E0308 in src/hook.rs, coerce PathBuf to &Path before matching.",
-                    "kind": "fix",
-                    "scope": "sig-fixture",
-                    "observed_at": "2026-11-25"
-                },
-                {
-                    "text": "Personal E0308 note that must NEVER appear in hook output.",
-                    "kind": "fix",
-                    "scope": "personal",
-                    "observed_at": "2026-11-25"
-                },
-                {
-                    "text": "Other-project E0308 fix that must NEVER cross project scope.",
-                    "kind": "fix",
-                    "scope": "other-project",
-                    "observed_at": "2026-11-25"
-                },
-                {
-                    "text": "Plain untagged E0308 fact that is not a fix.",
-                    "kind": "fact",
-                    "scope": "sig-fixture",
-                    "observed_at": "2026-11-25"
-                },
-                {
-                    "text": "Fixed ModuleNotFoundError for pydantic_settings by running uv sync --dev.",
-                    "kind": "fix",
-                    "scope": "global",
-                    "observed_at": "2026-11-25"
-                }
-            ])
-            .to_string(),
-        )
-        .assert()
-        .success();
+    calls.push((
+        7,
+        "footnote_remember",
+        json!({"memories": [
+            {
+                "text": "When cargo test fails with E0308 in src/hook.rs, coerce PathBuf to &Path before matching.",
+                "kind": "fix",
+                "scope": "sig-fixture",
+                "observed_at": "2026-11-25"
+            },
+            {
+                "text": "Personal E0308 note that must NEVER appear in hook output.",
+                "kind": "fix",
+                "scope": "personal",
+                "observed_at": "2026-11-25"
+            },
+            {
+                "text": "Other-project E0308 fix that must NEVER cross project scope.",
+                "kind": "fix",
+                "scope": "other-project",
+                "observed_at": "2026-11-25"
+            },
+            {
+                "text": "Plain untagged E0308 fact that is not a fix.",
+                "kind": "fact",
+                "scope": "sig-fixture",
+                "observed_at": "2026-11-25"
+            },
+            {
+                "text": "Fixed ModuleNotFoundError for pydantic_settings by running uv sync --dev.",
+                "kind": "fix",
+                "scope": "global",
+                "observed_at": "2026-11-25"
+            }
+        ]}),
+    ));
+    let db_path = state.join("memory.db");
+    let resps = common::mcp_batch(state, Some(&db_path), None, &calls);
+    for r in resps {
+        assert_eq!(r["result"]["isError"], false, "{r}");
+    }
 
     // 1. Rust E0308 failed Bash command recalls the project fix only (zero personal/other/fact).
     let rust_fail = json!({

@@ -2,13 +2,10 @@
 use serde_json::Value;
 use std::{
     collections::HashMap,
-    io::{Read, Write},
-    net::TcpListener,
     sync::{
         Arc, Mutex,
         atomic::{AtomicUsize, Ordering},
     },
-    thread,
 };
 
 type Site = Arc<Mutex<HashMap<String, String>>>;
@@ -23,51 +20,36 @@ fn page(title: &str, body: &str, links: &[&str]) -> String {
 
 /// A local docs site with ETags. Returns its port, how many full (200) bodies it has served, and every path requested.
 fn serve(site: Site) -> (u16, Arc<AtomicUsize>, Arc<Mutex<Vec<String>>>) {
-    let l = TcpListener::bind("127.0.0.1:0").unwrap();
-    let port = l.local_addr().unwrap().port();
     let full = Arc::new(AtomicUsize::new(0));
     let served = full.clone();
-    let paths: Arc<Mutex<Vec<String>>> = Arc::default();
-    let asked = paths.clone();
-    thread::spawn(move || {
-        for mut c in l.incoming().flatten() {
-            let (site, served, asked) = (site.clone(), served.clone(), asked.clone());
-            thread::spawn(move || {
-                let mut buf = [0u8; 4096];
-                let n = c.read(&mut buf).unwrap_or(0);
-                let req = String::from_utf8_lossy(&buf[..n]).to_string();
-                let path = req.split_whitespace().nth(1).unwrap_or("/").to_string();
-                asked.lock().unwrap().push(path.clone());
-                let body = site.lock().unwrap().get(&path).cloned();
-                let reply = match body {
-                    None => {
-                        "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
-                            .into()
-                    }
-                    Some(b) => {
-                        let etag = format!(
-                            "\"{:x}\"",
-                            b.len() * 31 + b.bytes().map(u64::from).sum::<u64>() as usize
-                        );
-                        if req
-                            .to_lowercase()
-                            .contains(&format!("if-none-match: {etag}"))
-                        {
-                            format!(
-                                "HTTP/1.1 304 Not Modified\r\nETag: {etag}\r\nConnection: close\r\n\r\n"
-                            )
-                        } else {
-                            served.fetch_add(1, Ordering::SeqCst);
-                            format!(
-                                "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nETag: {etag}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{b}",
-                                b.len()
-                            )
-                        }
-                    }
-                };
-                let _ = c.write_all(reply.as_bytes());
-            });
-        }
+    let (port, paths) = crate::common::mock_http::serve_raw(move |path, req| {
+        let body = site.lock().unwrap().get(path).cloned();
+        let reply = match body {
+            None => {
+                "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".into()
+            }
+            Some(b) => {
+                let etag = format!(
+                    "\"{:x}\"",
+                    b.len() * 31 + b.bytes().map(u64::from).sum::<u64>() as usize
+                );
+                if req
+                    .to_lowercase()
+                    .contains(&format!("if-none-match: {etag}"))
+                {
+                    format!(
+                        "HTTP/1.1 304 Not Modified\r\nETag: {etag}\r\nConnection: close\r\n\r\n"
+                    )
+                } else {
+                    served.fetch_add(1, Ordering::SeqCst);
+                    format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nETag: {etag}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{b}",
+                        b.len()
+                    )
+                }
+            }
+        };
+        reply.into_bytes()
     });
     (port, full, paths)
 }

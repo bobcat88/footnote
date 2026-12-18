@@ -1,7 +1,6 @@
 //! `footnote plugins` (#388): listing, the consent offer, company policy, and an offline install, check and removal of the
 //! GPU add-on through the plugin manager.
 use assert_cmd::Command;
-use ring::signature::{Ed25519KeyPair, KeyPair};
 use serde_json::Value;
 use std::path::Path;
 use std::time::Duration;
@@ -43,18 +42,9 @@ fn run(state: &Path, policy: &Path, envs: &[(&str, &str)], args: &[&str]) -> (bo
 
 /// A throwaway release key: a `.sig` for `asset` at `version` over `sha256`, and the public key in hex.
 fn sign(asset: &str, version: &str, sha256: &str) -> (String, String) {
-    let pkcs8 = Ed25519KeyPair::generate_pkcs8(&ring::rand::SystemRandom::new()).unwrap();
-    let pair = Ed25519KeyPair::from_pkcs8(pkcs8.as_ref()).unwrap();
-    let public = pair.public_key().as_ref();
-    let kid = footnote_core::hex_lower(&footnote_core::Sha256::digest(public)[..8]);
-    let payload = format!(
-        "footnote-sig-v1\nkey_id={kid}\nasset={asset}\nversion={version}\nsha256={sha256}\n"
-    );
-    let sig = footnote_core::hex_lower(pair.sign(payload.as_bytes()).as_ref());
-    (
-        format!("{payload}sig={sig}\n"),
-        footnote_core::hex_lower(public),
-    )
+    let (pkcs8, public) = crate::common::generate_ed25519_keypair();
+    let sig = crate::common::sign_release_sig(&pkcs8, asset, version, sha256);
+    (sig, public)
 }
 
 #[test]

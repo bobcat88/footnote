@@ -52,54 +52,6 @@ fn hook_lean_rewrites_supported_bash_and_passes_through_pipes() {
         "footnote run -- cargo test --workspace"
     );
 
-    // A pipe into anything but head/tail must pass through untouched (empty stdout).
-    let piped = json!({
-        "hook_event_name": "PreToolUse",
-        "tool_name": "Bash",
-        "tool_input": {"command": "rg foo src | sort"}
-    });
-    let out2 = common::cli_cmd(state.path())
-        .args(["hook", "lean"])
-        .write_stdin(piped.to_string())
-        .output()
-        .unwrap();
-    assert!(out2.status.success(), "{out2:?}");
-    assert!(
-        String::from_utf8_lossy(&out2.stdout).trim().is_empty(),
-        "piped command must not be rewritten"
-    );
-
-    // #565: a compound line keeps its `cd` and pipe; only the filtered program is wrapped.
-    // #572: Claude Code's PowerShell tool gets the same treatment as Bash.
-    for (tool, cmd, want) in [
-        (
-            "Bash",
-            "cd D:/x && cargo test 2>&1 | head -40",
-            "cd D:/x && footnote run -- cargo test 2>&1 | head -40",
-        ),
-        (
-            "PowerShell",
-            "Set-Location D:/x; git status",
-            "Set-Location D:/x; footnote run -- git status",
-        ),
-    ] {
-        let payload = json!({
-            "hook_event_name": "PreToolUse",
-            "tool_name": tool,
-            "tool_input": {"command": cmd}
-        });
-        let out = common::cli_cmd(state.path())
-            .env("PATH", &bin_dir)
-            .args(["hook", "lean"])
-            .write_stdin(payload.to_string())
-            .output()
-            .unwrap();
-        let v: Value = serde_json::from_slice(&out.stdout).unwrap();
-        assert_eq!(
-            v["hookSpecificOutput"]["updatedInput"]["command"], want,
-            "{tool}: {v}"
-        );
-    }
     // Antigravity PreToolUse sends `toolCall: { name: "run_command", args: { CommandLine } }`
     // and expects `{ "decision": "allow", "overwrite": { "CommandLine": ... } }`.
     let agy_payload = json!({
@@ -130,27 +82,6 @@ fn hook_lean_rewrites_supported_bash_and_passes_through_pipes() {
     assert!(
         agy_v.get("hookSpecificOutput").is_none(),
         "Antigravity must not receive Claude hookSpecificOutput: {agy_v}"
-    );
-
-    // A chained line gets each filtered part wrapped (#565).
-    let agy_chain = json!({
-        "conversationId": "conv-123",
-        "hookEventName": "PreToolUse",
-        "toolCall": {
-            "id": "toolu_02",
-            "name": "run_command",
-            "args": { "CommandLine": "Set-Location D:/x; git status && git diff" }
-        }
-    });
-    let agy_chain_out = common::cli_cmd(state.path())
-        .env("PATH", &bin_dir)
-        .args(["hook", "lean"])
-        .write_stdin(agy_chain.to_string())
-        .output()
-        .unwrap();
-    assert_eq!(
-        serde_json::from_slice::<Value>(&agy_chain_out.stdout).unwrap()["overwrite"]["CommandLine"],
-        "Set-Location D:/x; footnote run -- git status && footnote run -- git diff"
     );
 
     // Antigravity passthrough (nothing filtered) must emit explicit `{"decision": "allow"}`

@@ -497,4 +497,46 @@ mod progress_tests {
         assert_eq!(after["goal"].0.len(), 1);
         assert_eq!(after["goal"].1, "Updated frame goal");
     }
+
+    #[cfg(feature = "memory")]
+    #[test]
+    fn frame_parse_rejects_unknown_key_and_apply_persists_updates() {
+        assert!(super::parse(&["colour=red".to_string()]).is_err());
+
+        let dir = tempfile::tempdir().unwrap();
+        let mem_db = dir.path().join("memory.db");
+        let proj = dir.path().join("app");
+        std::fs::create_dir_all(&proj).unwrap();
+        let root_s = proj.to_string_lossy().to_string();
+        let scope = crate::hook::project_of(&root_s);
+
+        let mut known = std::collections::BTreeMap::new();
+        super::apply_answers(
+            &mem_db,
+            &root_s,
+            &scope,
+            &[
+                ("goal", "track team bookmarks".to_string()),
+                ("users", "the support team".to_string()),
+            ],
+            &mut known,
+        )
+        .unwrap();
+        let c = crate::app::open(&mem_db, false).unwrap();
+        let persisted = super::stored_in(&c, &root_s, &scope).unwrap();
+        assert_eq!(persisted["goal"].1, "track team bookmarks");
+        assert_eq!(persisted["users"].1, "the support team");
+
+        let mut known2 = persisted;
+        super::apply_answers(
+            &mem_db,
+            &root_s,
+            &scope,
+            &[("goal", "track bookmarks".to_string())],
+            &mut known2,
+        )
+        .unwrap();
+        let updated = super::stored_in(&c, &root_s, &scope).unwrap();
+        assert_eq!(updated["goal"].1, "track bookmarks");
+    }
 }

@@ -114,15 +114,14 @@ fn the_window_reads_the_same_bytes_over_the_daemon_as_from_a_spawned_command() {
             .unwrap(),
     );
     let mut ready = false;
-    for _ in 0..100 {
-        if state.join("daemon.endpoint").exists() {
+    for _ in 0..400 {
+        if state.join("daemon.endpoint").exists() && state.join("daemon.token").exists() {
             ready = true;
             break;
         }
-        std::thread::sleep(std::time::Duration::from_millis(100));
+        std::thread::sleep(std::time::Duration::from_millis(25));
     }
     assert!(ready, "the daemon never named its endpoint");
-    std::thread::sleep(std::time::Duration::from_millis(300));
 
     let reads: &[&[&str]] = &[
         &["jobs"],

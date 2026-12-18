@@ -304,20 +304,28 @@ fn native_pdfium_indexes_digital_french_rotated_and_small_logo_without_python() 
     }
 
     // Verify search finds text from every fixture (including /Rotate 90 + Form XObject + French).
-    for needle in [
+    let needles = [
         "PDFcheckpoint",
         "façade",
         "Main page body text",
         "Form XObject stamped text",
         "decorative logo",
-    ] {
-        let res = run_footnote(
-            &db,
-            &state,
-            Some(pdfium_lib.as_os_str()),
-            missing_python.as_os_str(),
-            &["search", needle],
-        );
+    ];
+    let calls: Vec<(i64, &str, Value)> = needles
+        .iter()
+        .enumerate()
+        .map(|(i, needle)| {
+            (
+                (i + 1) as i64,
+                "footnote_find",
+                serde_json::json!({ "query": needle }),
+            )
+        })
+        .collect();
+    let responses = crate::common::mcp_batch(&state, Some(&db), None, &calls);
+    for (needle, resp) in needles.iter().zip(responses.iter()) {
+        let text = resp["result"]["content"][0]["text"].as_str().unwrap();
+        let res: Value = serde_json::from_str(text).unwrap();
         let hits = res["results"].as_array().unwrap();
         assert!(
             !hits.is_empty(),

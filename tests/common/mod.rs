@@ -214,3 +214,211 @@ pub fn mcp_batch(
     assert!(init.get("error").is_none(), "init error: {init}");
     responses
 }
+
+/// Create an isolated temporary directory, honouring `TMPDIR` when set.
+#[allow(dead_code)]
+pub fn tmp() -> tempfile::TempDir {
+    tempfile::tempdir_in(
+        std::env::var("TMPDIR").unwrap_or_else(|_| std::env::temp_dir().to_string_lossy().into()),
+    )
+    .unwrap()
+}
+
+/// `PATH` stripped of directories containing Footnote Code compiler indexers
+/// (`rust-analyzer`, `scip-typescript`, `scip-python`).
+#[allow(dead_code)]
+pub fn path_without_indexers() -> &'static std::ffi::OsString {
+    static PATH: std::sync::OnceLock<std::ffi::OsString> = std::sync::OnceLock::new();
+    PATH.get_or_init(|| {
+        let path = std::env::var_os("PATH").unwrap_or_default();
+        let has_indexer = |dir: &Path| {
+            std::fs::read_dir(dir)
+                .into_iter()
+                .flatten()
+                .flatten()
+                .any(|e| {
+                    let name = e.file_name().to_string_lossy().to_ascii_lowercase();
+                    ["rust-analyzer", "scip-typescript", "scip-python"]
+                        .iter()
+                        .any(|t| {
+                            name.strip_prefix(t)
+                                .is_some_and(|rest| rest.is_empty() || rest.starts_with('.'))
+                        })
+                })
+        };
+        std::env::join_paths(std::env::split_paths(&path).filter(|d| !has_indexer(d))).unwrap()
+    })
+}
+
+/// Recursively copy `src` into `dst`.
+#[allow(dead_code)]
+pub fn copy_dir_recursive(src: &Path, dst: &Path) {
+    std::fs::create_dir_all(dst).unwrap();
+    for entry in std::fs::read_dir(src).unwrap() {
+        let entry = entry.unwrap();
+        let ty = entry.file_type().unwrap();
+        let to = dst.join(entry.file_name());
+        if ty.is_dir() {
+            copy_dir_recursive(&entry.path(), &to);
+        } else {
+            std::fs::copy(entry.path(), &to).unwrap();
+        }
+    }
+}
+
+/// Minimal SCIP protobuf fixture encoders shared by code-graph integration tests.
+#[allow(dead_code)]
+pub mod scip_fixture {
+    pub fn varint(mut n: usize) -> Vec<u8> {
+        let mut v = vec![];
+        while n >= 0x80 {
+            v.push((n & 0x7f) as u8 | 0x80);
+            n >>= 7;
+        }
+        v.push(n as u8);
+        v
+    }
+
+    pub fn field(n: u8, bytes: &[u8]) -> Vec<u8> {
+        let mut v = vec![n << 3 | 2];
+        v.extend(varint(bytes.len()));
+        v.extend_from_slice(bytes);
+        v
+    }
+
+    /// A SCIP index of `src/a.ts`: `f` and `g` defined, `g` calls `f`.
+    pub fn mock_ts_scip_index() -> Vec<u8> {
+        let (f, g) = (
+            "scip-typescript npm demo 1.0.0 src/`a.ts`/f().",
+            "scip-typescript npm demo 1.0.0 src/`a.ts`/g().",
+        );
+        let occ = |range: &[u8], sym: &str, roles: u8, enc: Option<&[u8]>| {
+            let mut o = field(1, range);
+            o.extend(field(2, sym.as_bytes()));
+            if roles != 0 {
+                o.extend([3 << 3, roles]);
+            }
+            if let Some(e) = enc {
+                o.extend(field(7, e));
+            }
+            field(2, &o)
+        };
+        let mut doc = field(1, b"src/a.ts");
+        doc.extend(occ(&[0, 9, 10], f, 1, Some(&[0, 0, 0, 15])));
+        doc.extend(occ(&[1, 9, 10], g, 1, Some(&[1, 0, 1, 22])));
+        doc.extend(occ(&[1, 15, 16], f, 0, None));
+        field(2, &doc)
+    }
+
+    /// A SCIP index with a single definition occurrence in `path`.
+    pub fn mock_ts_single_def_scip(path: &[u8], sym: &str) -> Vec<u8> {
+        let mut occ = field(1, &[0, 16, 21]);
+        occ.extend(field(2, sym.as_bytes()));
+        occ.extend([3 << 3, 1]);
+        occ.extend(field(7, &[0, 0, 0, 26]));
+        let mut doc = field(1, path);
+        doc.extend(field(2, &occ));
+        field(2, &doc)
+    }
+}
+
+/// Loopback HTTP mock server helpers for docs integration tests.
+#[allow(dead_code)]
+pub mod mock_http {
+    use std::{
+        collections::HashMap,
+        io::{Read, Write},
+        net::TcpListener,
+        sync::{Arc, Mutex},
+        thread,
+    };
+
+    pub type Routes = Arc<Mutex<HashMap<String, (u16, &'static str, Vec<u8>)>>>;
+    pub type Log = Arc<Mutex<Vec<String>>>;
+
+    /// Spawn a loopback HTTP server handling each request with `handler(path, raw_request) -> raw_http_response`.
+    pub fn serve_raw<F>(handler: F) -> (u16, Log)
+    where
+        F: Fn(&str, &str) -> Vec<u8> + Send + Sync + 'static,
+    {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let log: Log = Arc::default();
+        let seen = log.clone();
+        let handler = Arc::new(handler);
+        thread::spawn(move || {
+            for mut stream in listener.incoming().flatten() {
+                let (seen, handler) = (seen.clone(), handler.clone());
+                thread::spawn(move || {
+                    let mut buf = [0u8; 4096];
+                    let n = stream.read(&mut buf).unwrap_or(0);
+                    let req = String::from_utf8_lossy(&buf[..n]).to_string();
+                    let path = req.split_whitespace().nth(1).unwrap_or("/").to_string();
+                    seen.lock().unwrap().push(path.clone());
+                    let reply = handler(&path, &req);
+                    let _ = stream.write_all(&reply);
+                });
+            }
+        });
+        (port, log)
+    }
+
+    /// Spawn a loopback HTTP server backed by a mutable `(status, content_type, body)` route map.
+    pub fn serve_routes(routes: Routes) -> (u16, Log) {
+        serve_raw(move |path, _req| {
+            let entry = routes.lock().unwrap().get(path).cloned();
+            let (status, ctype, body) = match entry {
+                Some((code, ct, b)) => (code, ct, b),
+                None => (404, "text/plain", Vec::new()),
+            };
+            let mut out = format!(
+                "HTTP/1.1 {status} OK\r\nContent-Type: {ctype}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                body.len()
+            )
+            .into_bytes();
+            out.extend_from_slice(&body);
+            out
+        })
+    }
+}
+
+/// Generate a throwaway Ed25519 keypair, returning `(pkcs8_der, public_key_hex)`.
+#[allow(dead_code)]
+pub fn generate_ed25519_keypair() -> (Vec<u8>, String) {
+    use ring::signature::{Ed25519KeyPair, KeyPair};
+    let pkcs8 = Ed25519KeyPair::generate_pkcs8(&ring::rand::SystemRandom::new())
+        .unwrap()
+        .as_ref()
+        .to_vec();
+    let pub_hex = footnote_core::hex_lower(
+        Ed25519KeyPair::from_pkcs8(&pkcs8)
+            .unwrap()
+            .public_key()
+            .as_ref(),
+    );
+    (pkcs8, pub_hex)
+}
+
+/// Sign a release `.sig` manifest for `asset` at `version` with `sha256` using `pkcs8` DER bytes.
+#[allow(dead_code)]
+pub fn sign_release_sig(pkcs8: &[u8], asset: &str, version: &str, sha256: &str) -> String {
+    use ring::signature::{Ed25519KeyPair, KeyPair};
+    let pair = Ed25519KeyPair::from_pkcs8_maybe_unchecked(pkcs8).unwrap();
+    let kid =
+        footnote_core::hex_lower(&footnote_core::Sha256::digest(pair.public_key().as_ref())[..8]);
+    let v = version.trim().strip_prefix('v').unwrap_or(version.trim());
+    let payload =
+        format!("footnote-sig-v1\nkey_id={kid}\nasset={asset}\nversion={v}\nsha256={sha256}\n");
+    let sig = pair.sign(payload.as_bytes());
+    format!("{payload}sig={}\n", footnote_core::hex_lower(sig.as_ref()))
+}
+
+/// Sign arbitrary bytes with an Ed25519 PKCS#8 DER key.
+#[allow(dead_code)]
+pub fn sign_ed25519_pkcs8(der: &[u8], payload: &[u8]) -> Vec<u8> {
+    ring::signature::Ed25519KeyPair::from_pkcs8(der)
+        .unwrap()
+        .sign(payload)
+        .as_ref()
+        .to_vec()
+}

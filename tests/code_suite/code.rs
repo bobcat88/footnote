@@ -2243,44 +2243,8 @@ fn code_refactor_cli_plans_validates_preconditions_rolls_back_and_applies_round_
     );
 }
 
-fn test_scip_varint(mut n: usize) -> Vec<u8> {
-    let mut v = vec![];
-    while n >= 0x80 {
-        v.push((n & 0x7f) as u8 | 0x80);
-        n >>= 7;
-    }
-    v.push(n as u8);
-    v
-}
-
-fn test_scip_field(n: u8, bytes: &[u8]) -> Vec<u8> {
-    let mut v = vec![n << 3 | 2];
-    v.extend(test_scip_varint(bytes.len()));
-    v.extend_from_slice(bytes);
-    v
-}
-
 fn mock_ts_scip_index() -> Vec<u8> {
-    let (f, g) = (
-        "scip-typescript npm demo 1.0.0 src/`a.ts`/f().",
-        "scip-typescript npm demo 1.0.0 src/`a.ts`/g().",
-    );
-    let occ = |range: &[u8], sym: &str, roles: u8, enc: Option<&[u8]>| {
-        let mut o = test_scip_field(1, range);
-        o.extend(test_scip_field(2, sym.as_bytes()));
-        if roles != 0 {
-            o.extend([3 << 3, roles]);
-        }
-        if let Some(e) = enc {
-            o.extend(test_scip_field(7, e));
-        }
-        test_scip_field(2, &o)
-    };
-    let mut doc = test_scip_field(1, b"src/a.ts");
-    doc.extend(occ(&[0, 9, 10], f, 1, Some(&[0, 0, 0, 15])));
-    doc.extend(occ(&[1, 9, 10], g, 1, Some(&[1, 0, 1, 22])));
-    doc.extend(occ(&[1, 15, 16], f, 0, None));
-    test_scip_field(2, &doc)
+    crate::common::scip_fixture::mock_ts_scip_index()
 }
 
 #[test]
@@ -2424,13 +2388,7 @@ fn default_code_index_returns_fast_and_upgrades_precisely_in_background() {
 }
 
 fn mock_ts_single_def_scip(path: &[u8], sym: &str) -> Vec<u8> {
-    let mut occ = test_scip_field(1, &[0, 16, 21]);
-    occ.extend(test_scip_field(2, sym.as_bytes()));
-    occ.extend([3 << 3, 1]);
-    occ.extend(test_scip_field(7, &[0, 0, 0, 26]));
-    let mut doc = test_scip_field(1, path);
-    doc.extend(test_scip_field(2, &occ));
-    test_scip_field(2, &doc)
+    crate::common::scip_fixture::mock_ts_single_def_scip(path, sym)
 }
 
 #[test]

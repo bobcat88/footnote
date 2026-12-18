@@ -1697,3 +1697,98 @@ fn pre_tool_use_hook_in_respects_usage_lean_enabled() {
         "usage.lean_enabled = false must suppress PreToolUse Lean rewrite"
     );
 }
+
+#[test]
+fn agy_reread_and_read_cap_cover_isolation_window_binary_write_and_unindexed() {
+    let tmp = tempfile::tempdir().unwrap();
+    let state = tmp.path().join("state");
+    fs::create_dir_all(&state).unwrap();
+
+    let file = tmp.path().join("arch.md");
+    fs::write(&file, "# Architecture\nLine one\nLine two\n").unwrap();
+    let path_str = file.to_string_lossy().into_owned();
+    let agy_read = |conv: &str, step: Option<u64>, path: &str| {
+        let mut ev = json!({
+            "hookEventName": "PreToolUse",
+            "conversationId": conv,
+            "toolCall": {"name": "read_file", "args": {"Path": path}}
+        });
+        if let Some(s) = step {
+            ev["stepIdx"] = json!(s);
+        }
+        pre_tool_use_hook_in(&state, &ev)
+    };
+
+    assert!(agy_read("conv-a", Some(4), &path_str).is_none());
+    let repeat = agy_read("conv-a", Some(7), &path_str).expect("repeat read must deny");
+    assert_eq!(repeat["decision"], "deny", "{repeat}");
+
+    // Different conversation is isolated.
+    assert!(agy_read("conv-other", Some(8), &path_str).is_none());
+
+    // After > K (20) intervening steps, the window expires.
+    assert!(agy_read("conv-a", Some(35), &path_str).is_none());
+
+    // Binary/image files are exempt from repeat read denial.
+    let img = tmp.path().join("screen.png");
+    fs::write(&img, b"\x89PNG\r\n\x1a\nfake-png-bytes").unwrap();
+    let img_str = img.to_string_lossy().into_owned();
+    assert!(agy_read("conv-a", Some(36), &img_str).is_none());
+    assert!(agy_read("conv-a", Some(37), &img_str).is_none());
+
+    // Missing stepIdx tracks monotonic counter, and write_file invalidates cached entry.
+    let cfg = tmp.path().join("config.toml");
+    fs::write(&cfg, "mode = \"fast\"\n").unwrap();
+    let cfg_str = cfg.to_string_lossy().into_owned();
+    assert!(agy_read("conv-nostep", None, &cfg_str).is_none());
+    let cfg_repeat =
+        agy_read("conv-nostep", None, &cfg_str).expect("repeat without stepIdx must deny");
+    assert_eq!(cfg_repeat["decision"], "deny", "{cfg_repeat}");
+    let write_ev = json!({
+        "hookEventName": "PreToolUse",
+        "conversationId": "conv-nostep",
+        "toolCall": {"name": "write_file", "args": {"Path": cfg_str}}
+    });
+    assert!(pre_tool_use_hook_in(&state, &write_ev).is_none());
+    assert!(agy_read("conv-nostep", None, &cfg_str).is_none());
+
+    #[cfg(feature = "code")]
+    {
+        let other_dir = tmp.path().join("other");
+        fs::create_dir_all(&other_dir).unwrap();
+        let grep_unindexed = json!({
+            "hookEventName": "PreToolUse",
+            "conversationId": "conv-code",
+            "stepIdx": 4,
+            "workspacePaths": [other_dir.to_string_lossy()],
+            "toolCall": {"name": "grep_search", "args": {"Query": "foo"}}
+        });
+        assert!(pre_tool_use_hook_in(&state, &grep_unindexed).is_none());
+
+        let log_file = tmp.path().join("huge.log");
+        let body: String = (1..=2500).map(|i| format!("log line {i}\n")).collect();
+        fs::write(&log_file, body).unwrap();
+        let transcript = tmp.path().join("transcript.jsonl");
+        fs::write(
+            &transcript,
+            format!(
+                "{}\n",
+                json!({"type": "USER_INPUT", "content": "Investigate the failure"})
+            ),
+        )
+        .unwrap();
+        let cap_ev = json!({
+            "hookEventName": "PreToolUse",
+            "conversationId": "conv-cap",
+            "stepIdx": 1,
+            "transcriptPath": transcript.to_string_lossy(),
+            "toolCall": {"name": "read_file", "args": {"Path": log_file.to_string_lossy()}}
+        });
+        let cap_resp =
+            pre_tool_use_hook_in(&state, &cap_ev).expect("huge unindexed file must deny");
+        assert_eq!(cap_resp["decision"], "deny", "{cap_resp}");
+        let cap_reason = cap_resp["reason"].as_str().unwrap();
+        assert!(cap_reason.contains("2500 lines"), "{cap_reason}");
+        assert!(cap_reason.contains("StartLine and EndLine"), "{cap_reason}");
+    }
+}

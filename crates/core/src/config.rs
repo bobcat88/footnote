@@ -1791,4 +1791,98 @@ mod tests {
         assert_eq!(forced_plain["locked"], true);
         assert!(forced_plain["reason"].is_null());
     }
+
+    #[test]
+    fn config_validation_lean_choices_corpora_and_policy_locks() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = dir.path().join("state");
+        std::fs::create_dir_all(&state).unwrap();
+
+        let all = get(&state, None).unwrap();
+        let find_opt = |k: &str| {
+            all["options"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|o| o["key"] == k)
+                .unwrap()
+                .clone()
+        };
+        let lean_rules = find_opt("memory.lean_rules");
+        assert_eq!(lean_rules["value"], false);
+        assert_eq!(lean_rules["default"], false);
+        let lean_prose = find_opt("memory.lean_prose");
+        assert_eq!(lean_prose["value"], "lite");
+        assert_eq!(
+            lean_prose["choices"],
+            serde_json::json!(["off", "lite", "full", "ultra"])
+        );
+
+        let traversal = format!("{}/../escape", dir.path().display());
+        for (k, v) in [
+            ("memory.recall_limit", "99"),
+            ("memory.enabled", "maybe"),
+            ("memory.nope", "1"),
+            ("memory.lean_prose", "verbose"),
+            ("library.corpora_dir", "relative/dir"),
+            ("library.corpora_dir", traversal.as_str()),
+        ] {
+            assert!(set(&state, k, v).is_err(), "{k}={v}");
+        }
+        assert!(!state.join("memory.json").exists());
+
+        assert_eq!(
+            set(&state, "memory.lean_rules", "true").unwrap()["value"],
+            true
+        );
+        for level in ["off", "lite", "full", "ultra"] {
+            assert_eq!(
+                set(&state, "memory.lean_prose", level).unwrap()["value"],
+                level
+            );
+        }
+        let custom = dir.path().join("custom-corpora");
+        let set_custom = set(&state, "library.corpora_dir", custom.to_str().unwrap()).unwrap();
+        assert_eq!(set_custom["value"], custom.to_str().unwrap());
+        assert_eq!(
+            get(&state, Some("library.corpora_dir")).unwrap()["value"],
+            custom.to_str().unwrap()
+        );
+        assert_eq!(set(&state, "library.corpora_dir", "").unwrap()["value"], "");
+
+        let policy_dir = dir.path().join("policy-corpora");
+        let mut policy = serde_json::Map::new();
+        policy.insert(
+            "memory.lean_prose".into(),
+            serde_json::json!({"value": "lite", "reason": "readable prose in team sessions"}),
+        );
+        policy.insert(
+            "library.corpora_dir".into(),
+            serde_json::json!({
+                "value": policy_dir.to_str().unwrap(),
+                "reason": "managed laptops store corpora in the company directory"
+            }),
+        );
+        let user = serde_json::Map::new();
+        let locked_prose =
+            super::effective(super::spec("memory.lean_prose").unwrap(), &policy, &user);
+        assert_eq!(locked_prose["value"], "lite");
+        assert_eq!(locked_prose["locked"], true);
+        assert!(
+            locked_prose["reason"]
+                .as_str()
+                .unwrap()
+                .contains("readable prose")
+        );
+        let locked_dir =
+            super::effective(super::spec("library.corpora_dir").unwrap(), &policy, &user);
+        assert_eq!(locked_dir["value"], policy_dir.to_str().unwrap());
+        assert_eq!(locked_dir["locked"], true);
+        assert!(
+            locked_dir["reason"]
+                .as_str()
+                .unwrap()
+                .contains("company directory")
+        );
+    }
 }

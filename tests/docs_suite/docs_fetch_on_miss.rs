@@ -12,7 +12,7 @@ use std::{
 };
 
 type Site = Arc<Mutex<HashMap<String, Vec<u8>>>>;
-type Log = Arc<Mutex<Vec<String>>>;
+type Log = crate::common::mock_http::Log;
 
 fn page(title: &str, body: &str, links: &[&str]) -> Vec<u8> {
     let a: String = links
@@ -24,45 +24,31 @@ fn page(title: &str, body: &str, links: &[&str]) -> Vec<u8> {
 
 /// Serves `site` and logs every requested path.
 fn serve(site: Site) -> (u16, Log) {
-    let l = TcpListener::bind("127.0.0.1:0").unwrap();
-    let port = l.local_addr().unwrap().port();
-    let log: Log = Arc::default();
-    let seen = log.clone();
-    thread::spawn(move || {
-        for mut c in l.incoming().flatten() {
-            let (site, seen) = (site.clone(), seen.clone());
-            thread::spawn(move || {
-                let mut buf = [0u8; 4096];
-                let n = c.read(&mut buf).unwrap_or(0);
-                let req = String::from_utf8_lossy(&buf[..n]).to_string();
-                let path = req.split_whitespace().nth(1).unwrap_or("/").to_string();
-                seen.lock().unwrap().push(path.clone());
-                let body = site.lock().unwrap().get(&path).cloned();
-                let (head, body) = match body {
-                    None => (
-                        "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
-                            .to_string(),
-                        vec![],
-                    ),
-                    Some(b) => (
-                        format!(
-                            "HTTP/1.1 200 OK\r\nContent-Type: {}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
-                            if path.ends_with(".inv") {
-                                "application/octet-stream"
-                            } else {
-                                "text/html"
-                            },
-                            b.len()
-                        ),
-                        b,
-                    ),
-                };
-                let _ = c.write_all(head.as_bytes());
-                let _ = c.write_all(&body);
-            });
-        }
-    });
-    (port, log)
+    crate::common::mock_http::serve_raw(move |path, _req| {
+        let body = site.lock().unwrap().get(path).cloned();
+        let (head, body) = match body {
+            None => (
+                "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                    .to_string(),
+                vec![],
+            ),
+            Some(b) => (
+                format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: {}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    if path.ends_with(".inv") {
+                        "application/octet-stream"
+                    } else {
+                        "text/html"
+                    },
+                    b.len()
+                ),
+                b,
+            ),
+        };
+        let mut out = head.into_bytes();
+        out.extend_from_slice(&body);
+        out
+    })
 }
 
 const FILLER: &str = "Connections are reused from the pool and returned when the request ends. ";
