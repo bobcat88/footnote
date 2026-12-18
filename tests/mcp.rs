@@ -8,9 +8,7 @@ use std::{
 mod common;
 
 fn cmd(db: &Path) -> Command {
-    let mut c = Command::new(assert_cmd::cargo::cargo_bin!("footnote"));
-    c.arg("--db").arg(db);
-    c
+    common::cli_cmd_for_db(db)
 }
 
 fn tmp() -> tempfile::TempDir {
@@ -1602,8 +1600,7 @@ fn mcp_memory_recalls_are_counted_in_the_activity_log() {
         !log.contains("Connection pool") && !log.contains("integration"),
         "ids only, never the query: {log}"
     );
-    let status_out = Command::new(assert_cmd::cargo::cargo_bin!("footnote"))
-        .env("FOOTNOTE_STATE_DIR", &state)
+    let status_out = common::cli_cmd(&state)
         .arg("status")
         .assert()
         .success()
@@ -1674,8 +1671,7 @@ fn path_map_translates_windows_host_paths_for_hook_and_mcp_code() {
         "cwd": r"C:\work\repos\demo",
         "transcript_path": host_transcript,
     });
-    Command::new(assert_cmd::cargo::cargo_bin!("footnote"))
-        .env("FOOTNOTE_STATE_DIR", &state)
+    common::cli_cmd(&state)
         .env("FOOTNOTE_PATH_MAP", &map_spec)
         .env("FOOTNOTE_NO_LIVE_FETCH", "1")
         .arg("hook")
@@ -1698,8 +1694,7 @@ fn path_map_translates_windows_host_paths_for_hook_and_mcp_code() {
         "cwd": r"C:\work\repos\demo",
         "transcript_path": host_transcript,
     });
-    let stop_out = Command::new(assert_cmd::cargo::cargo_bin!("footnote"))
-        .env("FOOTNOTE_STATE_DIR", &state)
+    let stop_out = common::cli_cmd(&state)
         .env("FOOTNOTE_PATH_MAP", &map_spec)
         .env("FOOTNOTE_NO_LIVE_FETCH", "1")
         .arg("hook")
@@ -1720,8 +1715,7 @@ fn path_map_translates_windows_host_paths_for_hook_and_mcp_code() {
     );
 
     // 2. Build the tree-sitter code graph inside the container path.
-    Command::new(assert_cmd::cargo::cargo_bin!("footnote"))
-        .env("FOOTNOTE_STATE_DIR", &state)
+    common::cli_cmd(&state)
         .args(["code-index"])
         .arg(&repo)
         .assert()
@@ -2004,8 +1998,7 @@ fn joined_recall_by_file_path_returns_memories_code_block_and_cross_links() {
     )
     .unwrap();
 
-    Command::new(assert_cmd::cargo::cargo_bin!("footnote"))
-        .env("FOOTNOTE_STATE_DIR", &state)
+    common::cli_cmd(&state)
         .env("FOOTNOTE_NO_LIVE_FETCH", "1")
         .args(["code-index"])
         .arg(&repo)
@@ -2156,8 +2149,7 @@ fn joined_recall_enforces_strict_scope_isolation_for_personal_and_other_projects
     )
     .unwrap();
 
-    Command::new(assert_cmd::cargo::cargo_bin!("footnote"))
-        .env("FOOTNOTE_STATE_DIR", &state)
+    common::cli_cmd(&state)
         .env("FOOTNOTE_NO_LIVE_FETCH", "1")
         .args(["code-index"])
         .arg(&repo)
@@ -2279,14 +2271,6 @@ fn joined_recall_enforces_strict_scope_isolation_for_personal_and_other_projects
 #[cfg(feature = "memory")]
 #[test]
 fn daemon_proxied_mcp_shares_shown_log_and_respects_tools_list_budget() {
-    struct KillOnDrop(std::process::Child);
-    impl Drop for KillOnDrop {
-        fn drop(&mut self) {
-            let _ = self.0.kill();
-            let _ = self.0.wait();
-        }
-    }
-
     let t = tmp();
     let root = t.path().canonicalize().unwrap();
     let state = root.join("state");
@@ -2328,8 +2312,7 @@ fn daemon_proxied_mcp_shares_shown_log_and_respects_tools_list_budget() {
     .unwrap();
 
     // 1. Hook SessionStart injects the project-context memory in full.
-    Command::new(assert_cmd::cargo::cargo_bin!("footnote"))
-        .env("FOOTNOTE_STATE_DIR", &state)
+    common::cli_cmd(&state)
         .env("FOOTNOTE_NO_LIVE_FETCH", "1")
         .env("FOOTNOTE_CONTEXT_SESSION_FILE", &binding_path)
         .arg("hook")
@@ -2341,10 +2324,8 @@ fn daemon_proxied_mcp_shares_shown_log_and_respects_tools_list_budget() {
         .success();
 
     // 2. Start a real shared daemon for this DB.
-    let bin = assert_cmd::cargo::cargo_bin!("footnote");
-    let _daemon = KillOnDrop(
-        std::process::Command::new(bin)
-            .env("FOOTNOTE_STATE_DIR", &state)
+    let _daemon = common::KillOnDrop::new(
+        common::std_cmd(&state)
             .env("FOOTNOTE_NO_LIVE_FETCH", "1")
             .arg("--db")
             .arg(&db)
@@ -2355,13 +2336,16 @@ fn daemon_proxied_mcp_shares_shown_log_and_respects_tools_list_budget() {
             .unwrap(),
     );
 
-    // Wait briefly for the daemon to write daemon.pid and bind its socket/pipe.
-    let pid_file = state.join("daemon.pid");
+    // Wait for the daemon to publish daemon.endpoint after binding its socket/pipe.
+    let endpoint_file = state.join("daemon.endpoint");
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
-    while !pid_file.exists() && std::time::Instant::now() < deadline {
+    while !endpoint_file.exists() && std::time::Instant::now() < deadline {
         std::thread::sleep(std::time::Duration::from_millis(25));
     }
-    assert!(pid_file.exists(), "daemon did not start in time");
+    assert!(
+        endpoint_file.exists(),
+        "daemon did not publish its endpoint in time"
+    );
 
     // 3. Talk through `footnote --db <DB> mcp` (the real daemon proxy!) with the session binding.
     let calls = [
@@ -2437,8 +2421,7 @@ fn joined_recall_shares_shown_log_across_corpus_db_and_filters_tags() {
     .unwrap();
 
     // Index code graph and a separate library corpus DB (not memory.db).
-    Command::new(assert_cmd::cargo::cargo_bin!("footnote"))
-        .env("FOOTNOTE_STATE_DIR", &state)
+    common::cli_cmd(&state)
         .env("FOOTNOTE_NO_LIVE_FETCH", "1")
         .args(["code-index"])
         .arg(&cwd)
@@ -2800,8 +2783,7 @@ fn footnote_code_refactor_over_mcp_is_read_only_and_detects_conflicts() {
     fs::write(repo.join("src/util.rs"), orig_util).unwrap();
     fs::write(repo.join("src/lib.rs"), orig_lib).unwrap();
 
-    Command::new(assert_cmd::cargo::cargo_bin!("footnote"))
-        .env("FOOTNOTE_STATE_DIR", &state)
+    common::cli_cmd(&state)
         .args(["code-index"])
         .arg(&repo)
         .assert()

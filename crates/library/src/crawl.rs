@@ -1701,11 +1701,17 @@ mod tests {
     #[test]
     fn crawl_reuses_start_response_and_deduplicates_llms_probe() {
         use std::io::{Read, Write};
-        use std::sync::Arc;
-        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+        use std::sync::{
+            Arc, Condvar, Mutex,
+            atomic::{AtomicBool, AtomicUsize, Ordering},
+        };
 
         let crawl_delay = Arc::new(AtomicBool::new(false));
         let crawl_delay_srv = Arc::clone(&crawl_delay);
+        let wait_for_pair = Arc::new(AtomicBool::new(true));
+        let wait_for_pair_srv = Arc::clone(&wait_for_pair);
+        let pair_gate = Arc::new((Mutex::new(0usize), Condvar::new()));
+        let pair_gate_srv = Arc::clone(&pair_gate);
         let root_hits = Arc::new(AtomicUsize::new(0));
         let llms_hits = Arc::new(AtomicUsize::new(0));
         let active = Arc::new(AtomicUsize::new(0));
@@ -1725,6 +1731,8 @@ mod tests {
                 let active = Arc::clone(&active_srv);
                 let max_active = Arc::clone(&max_active_srv);
                 let crawl_delay = Arc::clone(&crawl_delay_srv);
+                let wait_for_pair = Arc::clone(&wait_for_pair_srv);
+                let pair_gate = Arc::clone(&pair_gate_srv);
                 thread::spawn(move || {
                     let mut buf = [0u8; 2048];
                     let n = conn.read(&mut buf).unwrap_or(0);
@@ -1739,7 +1747,25 @@ mod tests {
                     if is_discovery {
                         let now = active.fetch_add(1, Ordering::SeqCst) + 1;
                         max_active.fetch_max(now, Ordering::SeqCst);
-                        thread::sleep(Duration::from_millis(60));
+                        if wait_for_pair.load(Ordering::SeqCst) {
+                            let (lock, cvar) = &*pair_gate;
+                            let mut arrived = lock.lock().unwrap();
+                            *arrived += 1;
+                            if *arrived >= 2 {
+                                cvar.notify_all();
+                                drop(arrived);
+                            } else {
+                                let (guard, _) = cvar
+                                    .wait_timeout_while(arrived, Duration::from_secs(2), |n| {
+                                        *n < 2 && wait_for_pair.load(Ordering::SeqCst)
+                                    })
+                                    .unwrap();
+                                drop(guard);
+                            }
+                            thread::sleep(Duration::from_millis(20));
+                        } else {
+                            thread::sleep(Duration::from_millis(60));
+                        }
                         active.fetch_sub(1, Ordering::SeqCst);
                     }
                     let reply = match path.as_str() {
@@ -1807,6 +1833,8 @@ mod tests {
         assert_eq!(root_hits.load(Ordering::SeqCst), 1);
         assert_eq!(llms_hits.load(Ordering::SeqCst), 1);
         assert_eq!(max_active.load(Ordering::SeqCst), 2);
+        wait_for_pair.store(false, Ordering::SeqCst);
+        pair_gate.1.notify_all();
         options.concurrency = 1;
         max_active.store(0, Ordering::SeqCst);
         let result = crawl(out.path(), &options, &mut |_, _| {}).unwrap();

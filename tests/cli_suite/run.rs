@@ -1,5 +1,5 @@
 //! Integration tests for `footnote run` and `footnote output` (#243).
-use assert_cmd::cargo::cargo_bin_cmd;
+use crate::common;
 use serde_json::Value;
 use std::fs;
 use tempfile::TempDir;
@@ -19,8 +19,7 @@ fn run_preserves_exit_code_and_shortens_with_reversible_handle() {
         "test unit::broken ... FAILED\n\nfailures:\n\n---- unit::broken stdout ----\nassertion `left == right` failed\n  left: 10\n right: 20\n\nfailures:\n    unit::broken\n\ntest result: FAILED. 35 passed; 1 failed; 0 ignored; 0 measured; 0 filtered out\n",
     );
 
-    let out = cargo_bin_cmd!("footnote")
-        .env("FOOTNOTE_STATE_DIR", state.path())
+    let out = common::cli_cmd(state.path())
         .args(["run", "--stdin", "--family", "cargo-test"])
         .write_stdin(noisy.clone())
         .output()
@@ -45,8 +44,7 @@ fn run_preserves_exit_code_and_shortens_with_reversible_handle() {
         .unwrap()
         .to_string();
 
-    let retrieved = cargo_bin_cmd!("footnote")
-        .env("FOOTNOTE_STATE_DIR", state.path())
+    let retrieved = common::cli_cmd(state.path())
         .args(["output", &handle, "--grep", "case_17"])
         .output()
         .unwrap();
@@ -72,8 +70,7 @@ fn run_preserves_exit_code_and_shortens_with_reversible_handle() {
     );
 
     // Path traversal handle IDs are rejected cleanly.
-    let bad = cargo_bin_cmd!("footnote")
-        .env("FOOTNOTE_STATE_DIR", state.path())
+    let bad = common::cli_cmd(state.path())
         .args(["output", "../memory.db"])
         .output()
         .unwrap();
@@ -91,8 +88,7 @@ fn output_containing_credentials_is_never_stored() {
     }
     secret_output.push_str("error: auth failed with token ghp_1234567890abcdef1234567890abcdef\n");
 
-    let out = cargo_bin_cmd!("footnote")
-        .env("FOOTNOTE_STATE_DIR", state.path())
+    let out = common::cli_cmd(state.path())
         .args(["run", "--stdin", "--family", "cargo-build"])
         .write_stdin(secret_output.clone())
         .output()
@@ -120,8 +116,7 @@ fn output_containing_credentials_is_never_stored() {
 fn run_never_emits_more_than_raw_and_propagates_nonzero_exit() {
     let state = TempDir::new().unwrap();
     let py = if cfg!(windows) { "python" } else { "python3" };
-    let out = cargo_bin_cmd!("footnote")
-        .env("FOOTNOTE_STATE_DIR", state.path())
+    let out = common::cli_cmd(state.path())
         .args([
             "run",
             "--",
@@ -148,8 +143,7 @@ fn failing_diagnostic_links_to_code_graph_symbol() {
     )
     .unwrap();
 
-    let idx = cargo_bin_cmd!("footnote")
-        .env("FOOTNOTE_STATE_DIR", state.path())
+    let idx = common::cli_cmd(state.path())
         .args(["code-index", proj.path().to_str().unwrap()])
         .output()
         .unwrap();
@@ -163,9 +157,8 @@ fn failing_diagnostic_links_to_code_graph_symbol() {
         "error[E0308]: mismatched types\n --> src/lib.rs:2:5\n  |\n2 |     a + b\n  |     ^^^^^\nerror: could not compile `demo`\n",
     );
 
-    let out = cargo_bin_cmd!("footnote")
+    let out = common::cli_cmd(state.path())
         .current_dir(proj.path())
-        .env("FOOTNOTE_STATE_DIR", state.path())
         .args(["run", "--stdin", "--family", "cargo-build"])
         .write_stdin(diag)
         .output()
@@ -197,8 +190,7 @@ fn uniform_json_array_compacts_over_40_percent_and_keeps_full_handle() {
     let raw = serde_json::to_string_pretty(&items).unwrap();
     assert!(raw.len() > 4000, "fixture should exceed 2KB");
 
-    let out = cargo_bin_cmd!("footnote")
-        .env("FOOTNOTE_STATE_DIR", state.path())
+    let out = common::cli_cmd(state.path())
         .args(["run", "--stdin"])
         .write_stdin(raw.clone())
         .output()
@@ -223,8 +215,7 @@ fn uniform_json_array_compacts_over_40_percent_and_keeps_full_handle() {
         .next()
         .unwrap()
         .to_string();
-    let retrieved = cargo_bin_cmd!("footnote")
-        .env("FOOTNOTE_STATE_DIR", state.path())
+    let retrieved = common::cli_cmd(state.path())
         .args(["output", &handle, "--grep", "Issue 12:"])
         .output()
         .unwrap();
@@ -238,8 +229,7 @@ fn uniform_json_array_compacts_over_40_percent_and_keeps_full_handle() {
         "token=ghp_1234567890abcdef1234567890abcdef",
     );
     let state2 = TempDir::new().unwrap();
-    let out_secret = cargo_bin_cmd!("footnote")
-        .env("FOOTNOTE_STATE_DIR", state2.path())
+    let out_secret = common::cli_cmd(state2.path())
         .args(["run", "--stdin"])
         .write_stdin(secret_raw.clone())
         .output()
@@ -291,9 +281,8 @@ sys.exit(101)
     .unwrap();
 
     let run_sim = |mode: &str, dur: &str| {
-        cargo_bin_cmd!("footnote")
+        common::cli_cmd(state.path())
             .current_dir(proj.path())
-            .env("FOOTNOTE_STATE_DIR", state.path())
             .env("SIM_MODE", mode)
             .env("SIM_DUR", dur)
             .args(["run", "--family", "cargo-test", "--", py])
@@ -351,9 +340,8 @@ sys.exit(101)
 fn oversized_stdin_spools_to_disk_with_bounded_summary_and_handle() {
     let dir = tempfile::tempdir().unwrap();
     let input = vec![b'x'; 8 * 1024 * 1024 + 1];
-    let mut cmd = assert_cmd::Command::new(assert_cmd::cargo::cargo_bin!("footnote"));
+    let mut cmd = common::cli_cmd(dir.path());
     let result = cmd
-        .env("FOOTNOTE_STATE_DIR", dir.path())
         .args(["run", "--stdin"])
         .write_stdin(input)
         .assert()
@@ -400,8 +388,7 @@ fn a_blocked_cargo_build_ends_the_run_and_the_chain_after_it() {
     fs::set_permissions(&cargo, fs::Permissions::from_mode(0o755)).unwrap();
     let path = format!("{}:/usr/bin:/bin", bin.display());
     let run = |sub: &str| {
-        cargo_bin_cmd!("footnote")
-            .env("FOOTNOTE_STATE_DIR", &state)
+        common::cli_cmd(&state)
             .env("PATH", &path)
             .current_dir(&project)
             .args(["run", "--", "cargo", sub])
@@ -436,8 +423,7 @@ fn a_blocked_cargo_build_ends_the_run_and_the_chain_after_it() {
     // Another folder is not affected.
     let other = dir.path().join("other");
     fs::create_dir(&other).unwrap();
-    cargo_bin_cmd!("footnote")
-        .env("FOOTNOTE_STATE_DIR", &state)
+    common::cli_cmd(&state)
         .env("PATH", &path)
         .current_dir(&other)
         .args(["run", "--", "cargo", "check"])

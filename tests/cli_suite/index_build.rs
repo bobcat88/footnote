@@ -1,5 +1,4 @@
 //! #425: `docs list` and `corpora` report each corpus's keyword index; `docs reindex` and `corpora reindex` build it now.
-use assert_cmd::Command;
 use serde_json::{Value, json};
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -14,9 +13,8 @@ fn listings_report_the_index_and_reindex_builds_it() {
     let t = tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR")).unwrap();
     let state = t.path().join("state");
     let footnote = || {
-        let mut c = Command::new(assert_cmd::cargo::cargo_bin!("footnote"));
-        c.env("FOOTNOTE_STATE_DIR", &state)
-            .env("FOOTNOTE_NO_LIVE_FETCH", "1");
+        let mut c = crate::common::cli_cmd(&state);
+        c.env("FOOTNOTE_NO_LIVE_FETCH", "1");
         c
     };
     let run = |args: &[&str]| -> Value {

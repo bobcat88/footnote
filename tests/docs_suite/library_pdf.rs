@@ -1,4 +1,3 @@
-use assert_cmd::Command;
 use serde_json::Value;
 use std::{
     ffi::OsStr,
@@ -231,9 +230,8 @@ fn run_footnote(
     python_env: &OsStr,
     args: &[&str],
 ) -> Value {
-    let mut cmd = Command::new(assert_cmd::cargo::cargo_bin!("footnote"));
-    cmd.env("FOOTNOTE_STATE_DIR", state)
-        .env("FOOTNOTE_PYTHON", python_env)
+    let mut cmd = crate::common::cli_cmd(state);
+    cmd.env("FOOTNOTE_PYTHON", python_env)
         .arg("--db")
         .arg(db)
         .args(args);

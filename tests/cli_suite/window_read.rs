@@ -2,17 +2,13 @@
 //! the allowlisted reads, and only on a connection that asked for the window role in its handshake.
 //!
 //! The daemon runs as a child with null stdio so it cannot hold the harness's pipes open (see `tests/daemon.rs`).
-use assert_cmd::Command;
+use crate::common;
 use interprocess::local_socket::{GenericFilePath, GenericNamespaced, Stream, prelude::*};
 use serde_json::{Value, json};
 use std::{
     io::{BufRead, BufReader, Write},
     process::Stdio,
 };
-
-fn bin() -> Command {
-    Command::new(assert_cmd::cargo::cargo_bin!("footnote"))
-}
 
 fn proof(token: &str, side: &str, server_nonce: &str, client_nonce: &str) -> String {
     let key = ring::hmac::Key::new(ring::hmac::HMAC_SHA256, token.as_bytes());
@@ -83,7 +79,7 @@ fn the_window_reads_the_same_bytes_over_the_daemon_as_from_a_spawned_command() {
     let state = t.path().join("state");
     let db = t.path().join("memory.db");
     std::fs::create_dir_all(&state).unwrap();
-    bin()
+    common::cli_cmd(&state)
         .arg("--db")
         .arg(&db)
         .arg("remember")
@@ -91,32 +87,32 @@ fn the_window_reads_the_same_bytes_over_the_daemon_as_from_a_spawned_command() {
         .assert()
         .success();
     let cli = |args: &[&str]| {
-        let out = bin()
-            .env("FOOTNOTE_STATE_DIR", &state)
+        let out = common::cli_cmd(&state)
             .env("FOOTNOTE_NO_LIVE_FETCH", "1")
             .args(args)
             .output()
             .unwrap();
         String::from_utf8(out.stdout).unwrap()
     };
-    let mut daemon = std::process::Command::new(assert_cmd::cargo::cargo_bin!("footnote"))
-        .env("FOOTNOTE_STATE_DIR", &state)
-        .env("FOOTNOTE_NO_LIVE_FETCH", "1")
-        .arg("--db")
-        .arg(&db)
-        .args([
-            "serve",
-            "--mcp",
-            "--daemon",
-            "--no-audit",
-            "--idle-seconds",
-            "60",
-        ])
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .spawn()
-        .unwrap();
+    let mut daemon = common::KillOnDrop::new(
+        common::std_cmd(&state)
+            .env("FOOTNOTE_NO_LIVE_FETCH", "1")
+            .arg("--db")
+            .arg(&db)
+            .args([
+                "serve",
+                "--mcp",
+                "--daemon",
+                "--no-audit",
+                "--idle-seconds",
+                "60",
+            ])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap(),
+    );
     let mut ready = false;
     for _ in 0..100 {
         if state.join("daemon.endpoint").exists() {

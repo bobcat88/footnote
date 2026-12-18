@@ -1,13 +1,13 @@
 //! Observability is opt-in at run time (#517): option `memory.metrics` (or a `--features metrics` build) records steps to
 //! `<state dir>/metrics.jsonl`; with the option off nothing is written.
+use crate::common;
 use assert_cmd::Command;
 use serde_json::{Value, json};
 use std::path::Path;
 
 fn footnote(state: &Path, db: &Path, args: &[&str], stdin: Option<Value>) -> Command {
-    let mut c = Command::new(assert_cmd::cargo::cargo_bin!("footnote"));
-    c.env("FOOTNOTE_STATE_DIR", state)
-        .env_remove("FOOTNOTE_METRICS")
+    let mut c = common::cli_cmd(state);
+    c.env_remove("FOOTNOTE_METRICS")
         .arg("--db")
         .arg(db)
         .args(args);

@@ -1,5 +1,5 @@
 //! Integration tests for #351 (Lean D2: PreToolUse hook, `footnote gain`, `install --lean --remove-rtk`, `uninstall --lean`).
-use assert_cmd::cargo::cargo_bin_cmd;
+use crate::common;
 use serde_json::{Value, json};
 use std::fs;
 use tempfile::TempDir;
@@ -15,8 +15,7 @@ fn hook_lean_rewrites_supported_bash_and_passes_through_pipes() {
             "timeout": 120000
         }
     });
-    let out = cargo_bin_cmd!("footnote")
-        .env("FOOTNOTE_STATE_DIR", state.path())
+    let out = common::cli_cmd(state.path())
         .env("PATH", "")
         .args(["hook", "lean"])
         .write_stdin(payload.to_string())
@@ -40,8 +39,7 @@ fn hook_lean_rewrites_supported_bash_and_passes_through_pipes() {
         .parent()
         .unwrap()
         .to_path_buf();
-    let out_on_path = cargo_bin_cmd!("footnote")
-        .env("FOOTNOTE_STATE_DIR", state.path())
+    let out_on_path = common::cli_cmd(state.path())
         .env("PATH", &bin_dir)
         .args(["hook", "lean"])
         .write_stdin(payload.to_string())
@@ -60,8 +58,7 @@ fn hook_lean_rewrites_supported_bash_and_passes_through_pipes() {
         "tool_name": "Bash",
         "tool_input": {"command": "rg foo src | sort"}
     });
-    let out2 = cargo_bin_cmd!("footnote")
-        .env("FOOTNOTE_STATE_DIR", state.path())
+    let out2 = common::cli_cmd(state.path())
         .args(["hook", "lean"])
         .write_stdin(piped.to_string())
         .output()
@@ -91,8 +88,7 @@ fn hook_lean_rewrites_supported_bash_and_passes_through_pipes() {
             "tool_name": tool,
             "tool_input": {"command": cmd}
         });
-        let out = cargo_bin_cmd!("footnote")
-            .env("FOOTNOTE_STATE_DIR", state.path())
+        let out = common::cli_cmd(state.path())
             .env("PATH", &bin_dir)
             .args(["hook", "lean"])
             .write_stdin(payload.to_string())
@@ -118,8 +114,7 @@ fn hook_lean_rewrites_supported_bash_and_passes_through_pipes() {
             }
         }
     });
-    let agy_out = cargo_bin_cmd!("footnote")
-        .env("FOOTNOTE_STATE_DIR", state.path())
+    let agy_out = common::cli_cmd(state.path())
         .env("PATH", &bin_dir)
         .args(["hook", "lean"])
         .write_stdin(agy_payload.to_string())
@@ -147,8 +142,7 @@ fn hook_lean_rewrites_supported_bash_and_passes_through_pipes() {
             "args": { "CommandLine": "Set-Location D:/x; git status && git diff" }
         }
     });
-    let agy_chain_out = cargo_bin_cmd!("footnote")
-        .env("FOOTNOTE_STATE_DIR", state.path())
+    let agy_chain_out = common::cli_cmd(state.path())
         .env("PATH", &bin_dir)
         .args(["hook", "lean"])
         .write_stdin(agy_chain.to_string())
@@ -170,8 +164,7 @@ fn hook_lean_rewrites_supported_bash_and_passes_through_pipes() {
             "args": { "CommandLine": "Write-Host hi; Get-ChildItem -Name" }
         }
     });
-    let agy_pass = cargo_bin_cmd!("footnote")
-        .env("FOOTNOTE_STATE_DIR", state.path())
+    let agy_pass = common::cli_cmd(state.path())
         .env("PATH", &bin_dir)
         .args(["hook", "lean"])
         .write_stdin(agy_pass_ev.to_string())
@@ -188,8 +181,7 @@ fn hook_lean_rewrites_supported_bash_and_passes_through_pipes() {
 fn hook_lean_logs_one_safe_decision_per_call_and_gain_counts_it() {
     let state = TempDir::new().unwrap();
     let run = |input: &str| {
-        cargo_bin_cmd!("footnote")
-            .env("FOOTNOTE_STATE_DIR", state.path())
+        common::cli_cmd(state.path())
             .args(["hook", "lean"])
             .write_stdin(input.to_owned())
             .assert()
@@ -240,11 +232,7 @@ fn hook_lean_logs_one_safe_decision_per_call_and_gain_counts_it() {
     assert!(log.with_extension("jsonl.old").exists());
     assert_eq!(fs::read_to_string(&log).unwrap().lines().count(), 1);
 
-    let gain = cargo_bin_cmd!("footnote")
-        .env("FOOTNOTE_STATE_DIR", state.path())
-        .arg("gain")
-        .output()
-        .unwrap();
+    let gain = common::cli_cmd(state.path()).arg("gain").output().unwrap();
     assert!(gain.status.success(), "{gain:?}");
     let output: Value = serde_json::from_slice(&gain.stdout).unwrap();
     let hooks = &output["hook_decisions"];
@@ -270,8 +258,7 @@ fn gain_reports_shell_savings_miss_rate_and_attrib() {
     }
     noisy.push_str("test result: ok. 25 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out\n");
 
-    let run_out = cargo_bin_cmd!("footnote")
-        .env("FOOTNOTE_STATE_DIR", state.path())
+    let run_out = common::cli_cmd(state.path())
         .args(["run", "--stdin", "--family", "cargo-test"])
         .write_stdin(noisy)
         .output()
@@ -287,17 +274,15 @@ fn gain_reports_shell_savings_miss_rate_and_attrib() {
         .unwrap()
         .to_string();
 
-    let ret = cargo_bin_cmd!("footnote")
-        .env("FOOTNOTE_STATE_DIR", state.path())
+    let ret = common::cli_cmd(state.path())
         .args(["output", &handle, "--head", "3"])
         .output()
         .unwrap();
     assert!(ret.status.success());
 
-    let gain = cargo_bin_cmd!("footnote")
+    let gain = common::cli_cmd(state.path())
         .env("USERPROFILE", state.path())
         .env("HOME", state.path())
-        .env("FOOTNOTE_STATE_DIR", state.path())
         .args(["gain", "--days", "7", "--attrib"])
         .output()
         .unwrap();
@@ -381,10 +366,9 @@ fn install_lean_remove_rtk_and_uninstall_lean_preserves_memory_hooks() {
     .unwrap();
 
     // 1. --dry-run must not mutate files.
-    let dry = cargo_bin_cmd!("footnote")
+    let dry = common::cli_cmd(state.path())
         .env("USERPROFILE", home.path())
         .env("HOME", home.path())
-        .env("FOOTNOTE_STATE_DIR", state.path())
         .args(["install", "--lean", "--remove-rtk", "--dry-run"])
         .output()
         .unwrap();
@@ -407,10 +391,9 @@ fn install_lean_remove_rtk_and_uninstall_lean_preserves_memory_hooks() {
     assert!(!after_dry.contains("hook lean"), "dry-run modified file");
 
     // 2. Real install --lean --remove-rtk installs Lean hook and removes RTK hook + legacy Codex rule.
-    let ins = cargo_bin_cmd!("footnote")
+    let ins = common::cli_cmd(state.path())
         .env("USERPROFILE", home.path())
         .env("HOME", home.path())
-        .env("FOOTNOTE_STATE_DIR", state.path())
         .args(["install", "--lean", "--remove-rtk"])
         .output()
         .unwrap();
@@ -459,10 +442,9 @@ fn install_lean_remove_rtk_and_uninstall_lean_preserves_memory_hooks() {
     assert_eq!(fs::read_to_string(&gemini_settings).unwrap(), original);
 
     // 3. Second install is idempotent ("already registered").
-    let ins2 = cargo_bin_cmd!("footnote")
+    let ins2 = common::cli_cmd(state.path())
         .env("USERPROFILE", home.path())
         .env("HOME", home.path())
-        .env("FOOTNOTE_STATE_DIR", state.path())
         .args(["install", "--lean", "--remove-rtk"])
         .output()
         .unwrap();
@@ -478,10 +460,9 @@ fn install_lean_remove_rtk_and_uninstall_lean_preserves_memory_hooks() {
     );
 
     // 4. uninstall --lean removes only Lean hooks, keeping Memory hooks and user Codex rules intact.
-    let un = cargo_bin_cmd!("footnote")
+    let un = common::cli_cmd(state.path())
         .env("USERPROFILE", home.path())
         .env("HOME", home.path())
-        .env("FOOTNOTE_STATE_DIR", state.path())
         .args(["uninstall", "--lean"])
         .output()
         .unwrap();
@@ -635,13 +616,12 @@ fn gain_missed_ranks_uncovered_prefixes_without_leaking_arguments_or_payloads() 
     // Duplicate `transcript_full.jsonl` must be ignored so calls are never double-counted.
     fs::write(agy_logs.join("transcript_full.jsonl"), &agy_body).unwrap();
 
-    let out = cargo_bin_cmd!("footnote")
+    let out = common::cli_cmd(state.path())
         .env("USERPROFILE", home.path())
         .env("HOME", home.path())
         .env("CLAUDE_CONFIG_DIR", home.path().join(".claude"))
         .env("CODEX_HOME", home.path().join(".codex"))
         .env("GEMINI_HOME", home.path().join(".gemini"))
-        .env("FOOTNOTE_STATE_DIR", state.path())
         .args(["gain", "--missed", "--days", "7"])
         .output()
         .unwrap();

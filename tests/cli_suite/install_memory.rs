@@ -1,13 +1,12 @@
-use assert_cmd::Command;
+use crate::common;
 use serde_json::{Value, json};
 use std::{fs, path::Path};
 
 fn install(home: &Path, state: &Path, python: &Path, dry_run: bool) -> Value {
-    let mut c = Command::new(assert_cmd::cargo::cargo_bin!("footnote"));
+    let mut c = common::cli_cmd(state);
     c.args(["install", "--memory"])
         .env("USERPROFILE", home)
         .env("HOME", home)
-        .env("FOOTNOTE_STATE_DIR", state)
         .env("FOOTNOTE_PYTHON", python);
     if dry_run {
         c.arg("--dry-run");
@@ -42,10 +41,8 @@ fn targeted_memory_install_preserves_other_agents_and_distinguishes_t3_profiles(
     let codex_hooks = home.join(".codex/hooks.json");
     fs::write(&codex_hooks, lean_hooks.to_string()).unwrap();
     let command = || {
-        let mut c = Command::new(assert_cmd::cargo::cargo_bin!("footnote"));
-        c.env("USERPROFILE", &home)
-            .env("HOME", &home)
-            .env("FOOTNOTE_STATE_DIR", &state);
+        let mut c = common::cli_cmd(&state);
+        c.env("USERPROFILE", &home).env("HOME", &home);
         c
     };
     command()
@@ -274,22 +271,20 @@ fn memory_uninstall_removes_only_what_install_added_and_keeps_memories() {
     install(&home, &state, &python, false);
 
     let uninstall = |dry_run: bool| -> Value {
-        let mut c = Command::new(assert_cmd::cargo::cargo_bin!("footnote"));
+        let mut c = common::cli_cmd(&state);
         c.args(["uninstall", "--memory"])
             .env("USERPROFILE", &home)
-            .env("HOME", &home)
-            .env("FOOTNOTE_STATE_DIR", &state);
+            .env("HOME", &home);
         if dry_run {
             c.arg("--dry-run");
         }
         serde_json::from_slice(&c.assert().success().get_output().stdout).unwrap()
     };
     let status = || -> Value {
-        let out = Command::new(assert_cmd::cargo::cargo_bin!("footnote"))
+        let out = common::cli_cmd(&state)
             .arg("status")
             .env("USERPROFILE", &home)
             .env("HOME", &home)
-            .env("FOOTNOTE_STATE_DIR", &state)
             .output()
             .unwrap();
         serde_json::from_slice(&out.stdout).unwrap()
@@ -452,11 +447,10 @@ fn antigravity_memory_install_status_and_uninstall_preserve_existing_config() {
     let skill = fs::read_to_string(home.join(".gemini/config/skills/remember/SKILL.md")).unwrap();
     assert!(skill.starts_with("---\nname: remember\n") && skill.contains("footnote_remember"));
 
-    let status_out = Command::new(assert_cmd::cargo::cargo_bin!("footnote"))
+    let status_out = common::cli_cmd(&state)
         .arg("status")
         .env("USERPROFILE", &home)
         .env("HOME", &home)
-        .env("FOOTNOTE_STATE_DIR", &state)
         .assert()
         .success()
         .get_output()
@@ -494,11 +488,10 @@ fn antigravity_memory_install_status_and_uninstall_preserve_existing_config() {
     );
 
     // Uninstall removes only Footnote's entries, preserving existing servers and hooks.
-    Command::new(assert_cmd::cargo::cargo_bin!("footnote"))
+    common::cli_cmd(&state)
         .args(["uninstall", "--memory"])
         .env("USERPROFILE", &home)
         .env("HOME", &home)
-        .env("FOOTNOTE_STATE_DIR", &state)
         .assert()
         .success();
     assert_eq!(
@@ -573,11 +566,10 @@ fn t3_code_antigravity_provider_dir_is_installed_reported_and_uninstalled() {
         );
     }
 
-    let status_out = Command::new(assert_cmd::cargo::cargo_bin!("footnote"))
+    let status_out = common::cli_cmd(&state)
         .arg("status")
         .env("USERPROFILE", &home)
         .env("HOME", &home)
-        .env("FOOTNOTE_STATE_DIR", &state)
         .assert()
         .success()
         .get_output()
@@ -596,11 +588,10 @@ fn t3_code_antigravity_provider_dir_is_installed_reported_and_uninstalled() {
     );
 
     // Uninstall removes only Footnote's entries, keeping cloudflare intact.
-    Command::new(assert_cmd::cargo::cargo_bin!("footnote"))
+    common::cli_cmd(&state)
         .args(["uninstall", "--memory"])
         .env("USERPROFILE", &home)
         .env("HOME", &home)
-        .env("FOOTNOTE_STATE_DIR", &state)
         .assert()
         .success();
     assert_eq!(read(&t3_cfg.join("mcp_config.json")), existing_mcp);
@@ -608,11 +599,10 @@ fn t3_code_antigravity_provider_dir_is_installed_reported_and_uninstalled() {
 
     // Bare `footnote install` wires both Memory and Lean by default.
     fs::create_dir_all(home.join(".claude")).unwrap();
-    let bare_out = Command::new(assert_cmd::cargo::cargo_bin!("footnote"))
+    let bare_out = common::cli_cmd(&state)
         .arg("install")
         .env("USERPROFILE", &home)
         .env("HOME", &home)
-        .env("FOOTNOTE_STATE_DIR", &state)
         .assert()
         .success()
         .get_output()
@@ -654,11 +644,10 @@ fn install_replaces_and_uninstall_removes_docker_daemon_memory_hooks() {
 
     // 1. Uninstall directly removes Docker hooks without a prior native install, leaving non-Docker hooks alone.
     fs::write(&path, &docker_settings).unwrap();
-    Command::new(assert_cmd::cargo::cargo_bin!("footnote"))
+    common::cli_cmd(&state)
         .args(["uninstall", "--memory"])
         .env("USERPROFILE", &home)
         .env("HOME", &home)
-        .env("FOOTNOTE_STATE_DIR", &state)
         .assert()
         .success();
     let settings = read(&path);
@@ -705,11 +694,10 @@ fn claude_code_profiles_beside_the_default_are_installed_and_uninstalled() {
     fs::write(home.join(".claude-2/.claude.json"), "{}").unwrap();
     fs::write(home.join(".claude-old/.claude.json"), "{}").unwrap();
     let run = |args: &[&str]| -> Value {
-        let out = Command::new(assert_cmd::cargo::cargo_bin!("footnote"))
+        let out = common::cli_cmd(&state)
             .args(args)
             .env("USERPROFILE", &home)
             .env("HOME", &home)
-            .env("FOOTNOTE_STATE_DIR", &state)
             .env_remove("CLAUDE_CONFIG_DIR")
             .assert()
             .success()

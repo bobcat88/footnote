@@ -1,13 +1,12 @@
-use assert_cmd::Command;
+use crate::common;
 use serde_json::{Value, json};
 use std::{fs, path::Path, time::Duration};
 
 fn footnote(state: &Path, policy: &Path, args: &[&str]) -> Value {
-    let out = Command::new(assert_cmd::cargo::cargo_bin!("footnote"))
-        .env("FOOTNOTE_STATE_DIR", state)
+    let out = common::cli_cmd(state)
         .env("FOOTNOTE_POLICY_FILE", policy)
         .args(args)
-        .timeout(Duration::from_secs(15))
+        .timeout(Duration::from_secs(60))
         .output()
         .unwrap();
     serde_json::from_slice(&out.stdout).unwrap()
@@ -85,14 +84,13 @@ fn config_options_validation_hook_silence_corpora_and_policy_locks() {
     let saved: Value =
         serde_json::from_slice(&fs::read(state.join("memory.json")).unwrap()).unwrap();
     assert_eq!(saved, json!({"every_turns": 4, "enabled": false}));
-    let out = Command::new(assert_cmd::cargo::cargo_bin!("footnote"))
-        .env("FOOTNOTE_STATE_DIR", &state)
+    let out = common::cli_cmd(&state)
         .env("FOOTNOTE_POLICY_FILE", &policy)
         .arg("hook")
         .write_stdin(
             json!({"hook_event_name": "SessionStart", "session_id": "s", "cwd": "."}).to_string(),
         )
-        .timeout(Duration::from_secs(15))
+        .timeout(Duration::from_secs(60))
         .output()
         .unwrap();
     assert!(out.status.success() && out.stdout.is_empty(), "{out:?}");

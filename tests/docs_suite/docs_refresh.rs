@@ -1,5 +1,4 @@
 //! `footnote docs refresh`: unchanged sites cost no re-indexing, and only changed, removed and new pages are touched.
-use assert_cmd::Command;
 use serde_json::Value;
 use std::{
     collections::HashMap,
@@ -78,11 +77,7 @@ fn refresh_touches_only_what_changed() {
     let t = tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR")).unwrap();
     let state = t.path().join("state");
     let run = |args: &[&str]| -> Value {
-        let out = Command::new(assert_cmd::cargo::cargo_bin!("footnote"))
-            .env("FOOTNOTE_STATE_DIR", &state)
-            .args(args)
-            .output()
-            .unwrap();
+        let out = crate::common::cli_cmd(&state).args(args).output().unwrap();
         assert!(out.status.success(), "{out:?}");
         serde_json::from_slice(&out.stdout).unwrap()
     };
@@ -186,11 +181,7 @@ fn a_page_found_empty_is_not_fetched_again_until_its_wait_is_over() {
     let t = tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR")).unwrap();
     let state = t.path().join("state");
     let run = |args: &[&str]| -> Value {
-        let out = Command::new(assert_cmd::cargo::cargo_bin!("footnote"))
-            .env("FOOTNOTE_STATE_DIR", &state)
-            .args(args)
-            .output()
-            .unwrap();
+        let out = crate::common::cli_cmd(&state).args(args).output().unwrap();
         assert!(out.status.success(), "{out:?}");
         serde_json::from_slice(&out.stdout).unwrap()
     };

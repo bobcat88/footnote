@@ -1,5 +1,4 @@
-use crate::support;
-use assert_cmd::Command;
+use crate::{common, support};
 use serde_json::Value;
 use std::{fs, path::Path};
 
@@ -7,8 +6,8 @@ const MINILM: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/artifacts/models/mini
 const E5: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/artifacts/models/e5-small");
 
 fn run(db: &Path, args: &[&str], scan_limit: Option<&str>) -> Value {
-    let mut c = Command::new(assert_cmd::cargo::cargo_bin!("footnote"));
-    c.arg("--db").arg(db).args(args);
+    let mut c = common::cli_cmd_for_db(db);
+    c.args(args);
     if let Some(n) = scan_limit {
         c.env("FOOTNOTE_SCAN_LIMIT", n);
     }

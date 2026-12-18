@@ -1,6 +1,5 @@
 //! End-to-end tests for automatic library docs discovery and polite queuing (#633) using loopback mock servers.
 
-use assert_cmd::Command;
 use serde_json::{Value, json};
 use std::{
     collections::HashMap,
@@ -50,8 +49,7 @@ fn html_page(title: &str, body: &str) -> Vec<u8> {
 }
 
 fn run_cli(state: &Path, envs: &[(&str, &str)], args: &[&str]) -> Value {
-    let mut cmd = Command::new(assert_cmd::cargo::cargo_bin!("footnote"));
-    cmd.env("FOOTNOTE_STATE_DIR", state);
+    let mut cmd = crate::common::cli_cmd(state);
     for (k, v) in envs {
         cmd.env(k, v);
     }

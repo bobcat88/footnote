@@ -1,5 +1,4 @@
 //! `footnote update` and `footnote rollback` (#126), run on a copy of the built binary in a temporary install folder.
-use assert_cmd::Command;
 use serde_json::Value;
 use std::{fs, path::Path};
 
@@ -26,9 +25,9 @@ fn update_keeps_the_previous_binary_and_rollback_restores_it() {
     bytes.push(0);
     fs::write(&newer, bytes).unwrap();
     let (old_sha, new_sha) = (sha(&installed), sha(&newer));
+    let state = t.path().join("state");
     let run = |args: &[&str]| -> Value {
-        let out = Command::new(&installed)
-            .env("FOOTNOTE_STATE_DIR", t.path().join("state"))
+        let out = crate::common::std_cmd_for(&installed, &state)
             .args(args)
             .output()
             .unwrap();
@@ -42,7 +41,7 @@ fn update_keeps_the_previous_binary_and_rollback_restores_it() {
 
     let not_footnote = t.path().join("notes.txt");
     fs::write(&not_footnote, "not a program").unwrap();
-    let refused = Command::new(&installed)
+    let refused = crate::common::std_cmd_for(&installed, &state)
         .args(["update", "--from"])
         .arg(&not_footnote)
         .output()

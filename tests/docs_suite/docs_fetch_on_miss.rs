@@ -1,7 +1,6 @@
 //! Fetch on miss and `objects.inv` (#301), against a local mock docs site (no real network): a weak `find` fetches the missing
 //! page once and then hits; a strong one fetches nothing; nothing outside the entry's scope is requested; at most three pages
 //! per query; and a crawl is seeded from the inventory.
-use assert_cmd::Command;
 use footnote_library::miss::inventory_fixture;
 use serde_json::Value;
 use std::{
@@ -69,11 +68,7 @@ fn serve(site: Site) -> (u16, Log) {
 const FILLER: &str = "Connections are reused from the pool and returned when the request ends. ";
 
 fn footnote(state: &std::path::Path, args: &[&str]) -> Value {
-    let out = Command::new(assert_cmd::cargo::cargo_bin!("footnote"))
-        .env("FOOTNOTE_STATE_DIR", state)
-        .args(args)
-        .output()
-        .unwrap();
+    let out = crate::common::cli_cmd(state).args(args).output().unwrap();
     assert!(out.status.success(), "{out:?}");
     serde_json::from_slice(&out.stdout).unwrap()
 }
@@ -197,8 +192,7 @@ fn a_weak_search_fetches_the_missing_page_once_and_a_strong_one_fetches_nothing(
 
     // FOOTNOTE_NO_LIVE_FETCH=1: three widget pages are still missing, yet nothing is requested.
     let before = count(&log, "/docs/w");
-    let out = Command::new(assert_cmd::cargo::cargo_bin!("footnote"))
-        .env("FOOTNOTE_STATE_DIR", &state)
+    let out = crate::common::cli_cmd(&state)
         .env("FOOTNOTE_NO_LIVE_FETCH", "1")
         .args(["find", "widget"])
         .output()
