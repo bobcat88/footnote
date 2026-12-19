@@ -216,28 +216,33 @@ pub(super) fn load_tsconfigs(root: &Path, all: &[String]) -> TsConfigMap {
                 .or_insert(rel.as_str());
         }
     }
+    let guard = crate::read::GuardCtx::new(root);
     let mut by_dir = FxHashMap::default();
     for (dir, rel) in files_by_dir {
         let mut visited = FxHashSet::default();
         // A config with no `baseUrl` or `paths` still ends the search: files under it do not use a parent's aliases.
-        let cfg = parse_tsconfig_file(root, rel, 0, &mut visited).unwrap_or_default();
+        let cfg = parse_tsconfig_file(&guard, rel, 0, &mut visited).unwrap_or_default();
         by_dir.insert(dir, cfg);
     }
     TsConfigMap { by_dir }
 }
 
-pub(super) fn resolve_extends_path(root: &Path, from_dir: &str, ext: &str) -> Option<String> {
+pub(super) fn resolve_extends_path(
+    guard: &crate::read::GuardCtx<'_>,
+    from_dir: &str,
+    ext: &str,
+) -> Option<String> {
     if !ext.starts_with('.') {
         return None;
     }
     let norm = normalize_repo_path(from_dir, ext)?;
     [norm.clone(), format!("{norm}.json")]
         .into_iter()
-        .find(|cand| crate::read::safe_read_source(root, cand).is_ok())
+        .find(|cand| guard.read(cand).is_ok())
 }
 
 pub(super) fn parse_tsconfig_file(
-    root: &Path,
+    guard: &crate::read::GuardCtx<'_>,
     rel: &str,
     depth: usize,
     visited: &mut FxHashSet<String>,
@@ -245,7 +250,7 @@ pub(super) fn parse_tsconfig_file(
     if depth >= MAX_TSCONFIG_EXTENDS_DEPTH || !visited.insert(rel.to_string()) {
         return None;
     }
-    let guarded = crate::read::safe_read_source(root, rel).ok()?;
+    let guarded = guard.read(rel).ok()?;
     if guarded.bytes > MAX_TSCONFIG_BYTES {
         return None;
     }
@@ -262,8 +267,9 @@ pub(super) fn parse_tsconfig_file(
             _ => Vec::new(),
         };
         for p in parents {
-            if let Some(parent_rel) = resolve_extends_path(root, cfg_dir, p)
-                && let Some(parent_cfg) = parse_tsconfig_file(root, &parent_rel, depth + 1, visited)
+            if let Some(parent_rel) = resolve_extends_path(guard, cfg_dir, p)
+                && let Some(parent_cfg) =
+                    parse_tsconfig_file(guard, &parent_rel, depth + 1, visited)
             {
                 if parent_cfg.base_url.is_some() {
                     cfg.base_url = parent_cfg.base_url;

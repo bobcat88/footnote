@@ -207,8 +207,7 @@ fn blank_annotations(src: &[u8], map: &Map, out: &mut Option<Vec<u8>>) {
 /// `class EXPORT_MACRO Name {` reads as a function named `Name`: blank the macro (same length, so every position holds).
 /// A macro here is an ALL-CAPS word of two or more characters between `class`, `struct` or `union` and the name that is
 /// followed by `{` or a base list.
-fn mask_classes<'a>(src: &'a [u8], map: &Map) -> std::borrow::Cow<'a, [u8]> {
-    let mut out: Option<Vec<u8>> = None;
+fn mask_classes(src: &[u8], map: &Map, out: &mut Option<Vec<u8>>) {
     scan_words(src, map, |start, end| {
         if !matches!(&src[start..end], b"class" | b"struct" | b"union") {
             return None;
@@ -254,7 +253,6 @@ fn mask_classes<'a>(src: &'a [u8], map: &Map) -> std::borrow::Cow<'a, [u8]> {
         }
         None
     });
-    out.map_or(std::borrow::Cow::Borrowed(src), std::borrow::Cow::Owned)
 }
 
 /// Blank standalone ALL-CAPS macro lines (`LIB_BEGIN_EXPORT`, `LIB_BEGIN_NAMESPACE`, etc.) so they do not turn the
@@ -337,8 +335,26 @@ pub(in crate::ts) fn mask(src: &[u8]) -> std::borrow::Cow<'_, [u8]> {
     blank_annotations(src, &map, &mut out);
     blank_macro_lines(src, &map, &mut out);
     blank_decl_macros(src, &map, &mut out);
-    match out {
-        Some(buf) => std::borrow::Cow::Owned(mask_classes(&buf, &map).into_owned()),
-        None => mask_classes(src, &map),
+    mask_classes(src, &map, &mut out);
+    out.map_or(std::borrow::Cow::Borrowed(src), std::borrow::Cow::Owned)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn mask_borrows_clean_source_and_blanks_export_macro() {
+        let clean = b"class Foo { public: int x; };\n";
+        assert!(matches!(mask(clean), std::borrow::Cow::Borrowed(_)));
+
+        let exported = b"class MY_API Foo { public: int x; };\n";
+        let masked = mask(exported);
+        assert!(matches!(masked, std::borrow::Cow::Owned(_)));
+        assert_eq!(masked.len(), exported.len());
+        assert_eq!(
+            std::str::from_utf8(&masked).unwrap(),
+            "class        Foo { public: int x; };\n"
+        );
     }
 }

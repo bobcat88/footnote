@@ -75,7 +75,7 @@ pub(super) fn safe_repo_file_meta(
         let Ok(meta) = std::fs::symlink_metadata(&cur) else {
             return None;
         };
-        if meta.file_type().is_symlink() || footnote_core::is_link(&cur) || !meta.is_dir() {
+        if footnote_core::is_link_meta(&meta) || !meta.is_dir() {
             bad_dirs.insert(prefix);
             return None;
         }
@@ -83,7 +83,7 @@ pub(super) fn safe_repo_file_meta(
     }
     cur.push(parts[parts.len() - 1]);
     let meta = std::fs::symlink_metadata(&cur).ok()?;
-    if meta.file_type().is_symlink() || footnote_core::is_link(&cur) || !meta.is_file() {
+    if footnote_core::is_link_meta(&meta) || !meta.is_file() {
         return None;
     }
     Some((norm, meta))
@@ -293,7 +293,6 @@ pub(crate) fn walk_candidates(root: &Path) -> Vec<String> {
         Box::new(move |entry| {
             if let Ok(e) = entry
                 && e.file_type().is_some_and(|ft| ft.is_file())
-                && !footnote_core::is_link(e.path())
                 && let Ok(stripped) = e.path().strip_prefix(root)
             {
                 let rel = stripped.to_string_lossy().replace('\\', "/");

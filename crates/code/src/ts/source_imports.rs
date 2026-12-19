@@ -661,87 +661,102 @@ pub fn imports_in_source(lang: &str, text: &str) -> Vec<(&'static str, String)> 
     let Some(qs) = source_import_queries(l) else {
         return Vec::new();
     };
-    let mut parser = Parser::new();
-    if parser.set_language(&qs.language).is_err() {
-        return Vec::new();
+    thread_local! {
+        static TL: std::cell::RefCell<(Parser, Option<Lang>, QueryCursor)> =
+            std::cell::RefCell::new((Parser::new(), None, QueryCursor::new()));
     }
     let src = slice.as_bytes();
-    let Some(tree) = parser.parse(src, None) else {
-        return Vec::new();
-    };
-    if super::parse::ast_depth_exceeds(tree.root_node(), super::parse::MAX_AST_DEPTH) {
-        return Vec::new();
-    }
-    let mut cur = QueryCursor::new();
     let mut modules: Vec<String> = Vec::new();
-    let mut it = cur.matches(&qs.query, tree.root_node(), src);
-    while let Some(m) = it.next() {
-        match l {
-            Lang::Rust if m.pattern_index == 0 => {
-                for c in m.captures() {
-                    collect_rust_use_roots(c.node, src, &mut modules);
-                }
+    let ok = TL.with(|cell| {
+        let Ok(mut state) = cell.try_borrow_mut() else {
+            return false;
+        };
+        let (parser, cur_lang, cur) = &mut *state;
+        if *cur_lang != Some(l) {
+            if parser.set_language(&qs.language).is_err() {
+                *cur_lang = None;
+                return false;
             }
-            Lang::Rust => {
-                for c in m.captures() {
-                    if let Ok(name) = c.node.utf8_text(src) {
-                        let clean = strip_rust_raw(name.trim());
-                        if !clean.is_empty() {
-                            modules.push(clean.to_string());
+            *cur_lang = Some(l);
+        }
+        let Some(tree) = parser.parse(src, None) else {
+            return false;
+        };
+        if super::parse::ast_depth_exceeds(tree.root_node(), super::parse::MAX_AST_DEPTH) {
+            return false;
+        }
+        let mut it = cur.matches(&qs.query, tree.root_node(), src);
+        while let Some(m) = it.next() {
+            match l {
+                Lang::Rust if m.pattern_index == 0 => {
+                    for c in m.captures() {
+                        collect_rust_use_roots(c.node, src, &mut modules);
+                    }
+                }
+                Lang::Rust => {
+                    for c in m.captures() {
+                        if let Ok(name) = c.node.utf8_text(src) {
+                            let clean = strip_rust_raw(name.trim());
+                            if !clean.is_empty() {
+                                modules.push(clean.to_string());
+                            }
+                        }
+                    }
+                }
+                Lang::Python => {
+                    for c in m.captures() {
+                        collect_python_import_modules(c.node, src, &mut modules);
+                    }
+                }
+                Lang::Go | Lang::Js | Lang::Ts | Lang::Tsx => {
+                    for c in m.captures() {
+                        if let Ok(raw) = c.node.utf8_text(src)
+                            && let Some(spec) = unquote_literal(raw)
+                        {
+                            modules.push(spec.to_string());
+                        }
+                    }
+                }
+                Lang::Java | Lang::C | Lang::Cpp | Lang::Cobol | Lang::Jcl | Lang::Hlasm => {}
+            }
+        }
+        if let Some(dyn_q) = qs.dynamic_query.as_ref()
+            && has_js_dynamic_import_hint(src)
+        {
+            let mut dyn_it = cur.matches(dyn_q, tree.root_node(), src);
+            let first_string_arg = |args: Node<'_>| -> Option<String> {
+                let mut arg_cur = args.walk();
+                let arg = args
+                    .named_children(&mut arg_cur)
+                    .find(|n| n.kind() != "comment")?;
+                if arg.kind() != "string" {
+                    return None;
+                }
+                let raw = arg.utf8_text(src).ok()?;
+                unquote_literal(raw).map(str::to_string)
+            };
+            while let Some(m) = dyn_it.next() {
+                if m.pattern_index == 0 {
+                    let caps = m.captures();
+                    if let [f, a] = caps
+                        && f.node.utf8_text(src).ok() == Some("require")
+                        && let Some(spec) = first_string_arg(a.node)
+                    {
+                        modules.push(spec);
+                    }
+                } else {
+                    for c in m.captures() {
+                        if let Some(spec) = first_string_arg(c.node) {
+                            modules.push(spec);
                         }
                     }
                 }
             }
-            Lang::Python => {
-                for c in m.captures() {
-                    collect_python_import_modules(c.node, src, &mut modules);
-                }
-            }
-            Lang::Go | Lang::Js | Lang::Ts | Lang::Tsx => {
-                for c in m.captures() {
-                    if let Ok(raw) = c.node.utf8_text(src)
-                        && let Some(spec) = unquote_literal(raw)
-                    {
-                        modules.push(spec.to_string());
-                    }
-                }
-            }
-            Lang::Java | Lang::C | Lang::Cpp | Lang::Cobol | Lang::Jcl | Lang::Hlasm => {}
         }
-    }
-    if let Some(dyn_q) = qs.dynamic_query.as_ref()
-        && has_js_dynamic_import_hint(src)
-    {
-        let mut dyn_cur = QueryCursor::new();
-        let mut dyn_it = dyn_cur.matches(dyn_q, tree.root_node(), src);
-        let first_string_arg = |args: Node<'_>| -> Option<String> {
-            let mut arg_cur = args.walk();
-            let arg = args
-                .named_children(&mut arg_cur)
-                .find(|n| n.kind() != "comment")?;
-            if arg.kind() != "string" {
-                return None;
-            }
-            let raw = arg.utf8_text(src).ok()?;
-            unquote_literal(raw).map(str::to_string)
-        };
-        while let Some(m) = dyn_it.next() {
-            if m.pattern_index == 0 {
-                let caps = m.captures();
-                if let [f, a] = caps
-                    && f.node.utf8_text(src).ok() == Some("require")
-                    && let Some(spec) = first_string_arg(a.node)
-                {
-                    modules.push(spec);
-                }
-            } else {
-                for c in m.captures() {
-                    if let Some(spec) = first_string_arg(c.node) {
-                        modules.push(spec);
-                    }
-                }
-            }
-        }
+        true
+    });
+    if !ok {
+        return Vec::new();
     }
 
     let mut out = std::collections::BTreeSet::new();

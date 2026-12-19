@@ -60,11 +60,12 @@ impl Target {
 
 /// One call and the project definitions its name could reach.
 struct Scope<'c> {
+    t: &'c Tables<'c>,
     c: &'c Call,
     /// Definitions of that name; `new X(..)` reaches a class `X` and nothing else.
-    cands: Cow<'c, [usize]>,
+    cands: std::cell::OnceCell<Cow<'c, [usize]>>,
     /// Those in the call's own file that a call of this shape can reach.
-    same: SmallIdx,
+    same: std::cell::OnceCell<SmallIdx>,
     bare: bool,
     /// The module the call's name or qualifier was imported from.
     via: Option<&'c str>,
@@ -73,34 +74,6 @@ struct Scope<'c> {
 
 impl<'c> Scope<'c> {
     fn new(t: &'c Tables<'c>, c: &'c Call) -> Self {
-        let raw = t
-            .by_name
-            .get(c.name.as_str())
-            .map_or(&[][..], Vec::as_slice);
-        let is_rust = t.files[c.file].1 == Lang::Rust;
-        let cands: Cow<'c, [usize]> = if c.is_new {
-            Cow::Owned(raw.iter().copied().filter(|&d| t.defs[d].class).collect())
-        } else if is_rust {
-            Cow::Owned(
-                raw.iter()
-                    .copied()
-                    .filter(|&d| (!matches!(t.defs[d].kind, "type" | "module")) || t.defs[d].class)
-                    .collect(),
-            )
-        } else {
-            Cow::Borrowed(raw)
-        };
-        let same: SmallIdx = cands
-            .iter()
-            .copied()
-            .filter(|&d| t.defs[d].file == c.file)
-            // A bare Rust call (`write_help(..)`) never reaches a method; clap's `Command::write_help` caught this.
-            .filter(|&d| {
-                !(c.qualifier.is_empty() && t.defs[d].owner.is_some())
-                    // A bare Java call is on `this` or on a class around it, never on another class of the file.
-                    || t.defs[d].owner.as_ref().is_some_and(|o| c.within.contains(o))
-            })
-            .collect();
         let via = if c.member && c.qualifier.is_empty() {
             None // called on a computed value (`new Hono().get()`): never through an import (hono, 18 Nov 2026)
         } else if c.qualifier.is_empty() {
@@ -109,13 +82,68 @@ impl<'c> Scope<'c> {
             t.imports[c.file].get(&c.qualifier)
         };
         Self {
+            t,
             c,
-            cands,
-            same: narrow(t.defs, &same, c.args),
+            cands: std::cell::OnceCell::new(),
+            same: std::cell::OnceCell::new(),
             bare: c.qualifier.is_empty() && !c.member,
             via: via.map(String::as_str),
             rust: t.files[c.file].1 == Lang::Rust,
         }
+    }
+
+    fn cands(&self) -> &[usize] {
+        self.cands
+            .get_or_init(|| {
+                let raw = self
+                    .t
+                    .by_name
+                    .get(self.c.name.as_str())
+                    .map_or(&[][..], Vec::as_slice);
+                if self.c.is_new {
+                    Cow::Owned(
+                        raw.iter()
+                            .copied()
+                            .filter(|&d| self.t.defs[d].class)
+                            .collect(),
+                    )
+                } else if self.rust {
+                    Cow::Owned(
+                        raw.iter()
+                            .copied()
+                            .filter(|&d| {
+                                (!matches!(self.t.defs[d].kind, "type" | "module"))
+                                    || self.t.defs[d].class
+                            })
+                            .collect(),
+                    )
+                } else {
+                    Cow::Borrowed(raw)
+                }
+            })
+            .as_ref()
+    }
+
+    fn same(&self) -> &[usize] {
+        self.same
+            .get_or_init(|| {
+                let c = self.c;
+                let t = self.t;
+                let same: SmallIdx = self
+                    .cands()
+                    .iter()
+                    .copied()
+                    .filter(|&d| t.defs[d].file == c.file)
+                    // A bare Rust call (`write_help(..)`) never reaches a method; clap's `Command::write_help` caught this.
+                    .filter(|&d| {
+                        !(c.qualifier.is_empty() && t.defs[d].owner.is_some())
+                            // A bare Java call is on `this` or on a class around it, never on another class of the file.
+                            || t.defs[d].owner.as_ref().is_some_and(|o| c.within.contains(o))
+                    })
+                    .collect();
+                narrow(t.defs, &same, c.args)
+            })
+            .as_slice()
     }
 }
 
@@ -285,7 +313,7 @@ impl<'a> Linker<'a> {
                 ..Default::default()
             }),
             // `new Map()`, `new Error()`, a class of a dependency: not a project class, so nothing to report.
-            Target::None if c.is_new && scope.cands.is_empty() => {}
+            Target::None if c.is_new && scope.cands().is_empty() => {}
             Target::None => self.report_unresolved(&scope),
         }
     }
@@ -298,7 +326,7 @@ impl<'a> Linker<'a> {
             Lang::C => {
                 return Target::found(c::target(
                     c,
-                    &s.cands,
+                    s.cands(),
                     t.defs,
                     t.files,
                     &self.c_seen[c.file],
@@ -369,7 +397,8 @@ impl<'a> Linker<'a> {
         {
             return Target::Def(d, "type_path");
         }
-        if !s.same.is_empty()
+        let same = s.same();
+        if !same.is_empty()
             // A name imported at the top of the file wins over a same-file definition of it (hono's
             // `Deno.upgradeWebSocket = ...` in a test). Only the top: `use super::f` inside `mod tests` must not hide `f`.
             && ((s.bare && !t.top_imports[c.file].contains(&c.name))
@@ -377,9 +406,9 @@ impl<'a> Linker<'a> {
                     && (!s.rust
                         || c.within
                             .first()
-                            .is_some_and(|o| t.defs[s.same[0]].owner.as_deref() == Some(o.as_str())))))
+                            .is_some_and(|o| t.defs[same[0]].owner.as_deref() == Some(o.as_str())))))
         {
-            let chosen = if t.files[c.file].1 == Lang::Python && s.bare && s.same.len() > 1 {
+            let chosen = if t.files[c.file].1 == Lang::Python && s.bare && same.len() > 1 {
                 let enc = |row: i32| {
                     t.defs
                         .iter()
@@ -394,17 +423,16 @@ impl<'a> Linker<'a> {
                         .map(|(i, _)| i)
                 };
                 let c_enc = enc(c.range[0]);
-                s.same
-                    .iter()
+                same.iter()
                     .copied()
                     .filter(|&d| t.defs[d].range[0] <= c.range[0])
                     .max_by_key(|&d| {
                         let same_enc = c_enc.is_some() && enc(t.defs[d].range[0]) == c_enc;
                         (same_enc, t.defs[d].range[0])
                     })
-                    .unwrap_or(s.same[0])
+                    .unwrap_or(same[0])
             } else {
-                s.same[0]
+                same[0]
             };
             return Target::Def(chosen, "same_file");
         }
@@ -527,7 +555,7 @@ impl<'a> Linker<'a> {
             // From a workspace crate: its definitions, narrowed by the module path inside it when one is given.
             Some(home) => {
                 let inside: SmallIdx = s
-                    .cands
+                    .cands()
                     .iter()
                     .copied()
                     .filter(|&x| t.rust_dir[t.defs[x].file] == Some(home.as_str()))
@@ -560,7 +588,7 @@ impl<'a> Linker<'a> {
             // A Python package: the definition its imports reach, or else the module's own by name.
             None if lang == Lang::Python => match self.res.py.call_defs(c)[..] {
                 [one] => smallvec::smallvec![one],
-                _ => t.in_module(&s.cands, module),
+                _ => t.in_module(s.cands(), module),
             },
             None if lang == Lang::Java
                 && c.qualifier.is_empty()
@@ -569,9 +597,9 @@ impl<'a> Linker<'a> {
                     .is_some_and(|(_, stem)| stem == c.name) =>
             {
                 let class_mod = module.rsplit_once('.').map_or(module, |(cls, _)| cls);
-                t.in_module(&s.cands, class_mod)
+                t.in_module(s.cands(), class_mod)
             }
-            None => t.in_module(&s.cands, module),
+            None => t.in_module(s.cands(), module),
         }
     }
 
@@ -620,12 +648,12 @@ impl<'a> Linker<'a> {
         // `footnote_core::hash()`, `store::open()`: the qualifier names a crate (its folder) or a module (its file).
         let found: SmallIdx = match t.crates.get(c.qualifier.as_str()) {
             Some(d) => s
-                .cands
+                .cands()
                 .iter()
                 .copied()
                 .filter(|&x| t.rust_dir[t.defs[x].file] == Some(d.as_str()))
                 .collect(),
-            None => t.in_module(&s.cands, &c.qualifier),
+            None => t.in_module(s.cands(), &c.qualifier),
         };
         match found.as_slice() {
             [one] => Target::Def(*one, "module_path"),
@@ -672,7 +700,7 @@ impl<'a> Linker<'a> {
             .map(|&d| t.defs[d].file)
             .collect();
         let in_homes: SmallIdx = s
-            .cands
+            .cands()
             .iter()
             .copied()
             .filter(|d| homes.contains(&t.defs[*d].file))
@@ -743,7 +771,7 @@ impl<'a> Linker<'a> {
             .filter(|_| s.rust)
             .and_then(|m| t.crates.get(first(m)).map(String::as_str));
         let via_last = s.via.map(super::resolve::module_last);
-        for (ord, &d) in s.cands.iter().enumerate() {
+        for (ord, &d) in s.cands().iter().enumerate() {
             let def_file = t.defs[d].file;
             let at = &t.files[def_file].0;
             let shared = at

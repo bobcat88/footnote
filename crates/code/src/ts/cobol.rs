@@ -77,55 +77,137 @@ fn is_word_char(c: char) -> bool {
     c.is_alphanumeric() || c == '-' || c == '_'
 }
 
-/// A line's chars with tabs spread to the next multiple of 8 columns.
-fn expand(line: &str) -> Vec<char> {
-    let mut out = Vec::with_capacity(line.len());
+/// A line with tabs spread to the next multiple of 8 columns; borrows directly when tab-free.
+fn expand_str(line: &str) -> std::borrow::Cow<'_, str> {
+    if !line.as_bytes().contains(&b'\t') {
+        return std::borrow::Cow::Borrowed(line);
+    }
+    let mut out = String::with_capacity(line.len() + 8);
+    let mut col = 0usize;
     for c in line.chars() {
         if c == '\t' {
             out.push(' ');
-            while out.len() % 8 != 0 {
+            col += 1;
+            while !col.is_multiple_of(8) {
                 out.push(' ');
+                col += 1;
             }
         } else {
             out.push(c);
+            col += 1;
         }
     }
-    out
+    std::borrow::Cow::Owned(out)
+}
+
+fn contains_ascii_ci(hay: &str, needle: &str) -> bool {
+    hay.len() >= needle.len()
+        && hay
+            .as_bytes()
+            .windows(needle.len())
+            .any(|w| w.eq_ignore_ascii_case(needle.as_bytes()))
 }
 
 /// Parse a `>>SOURCE FORMAT IS FREE|FIXED` directive anywhere from col 1 or after fixed cols 1-6.
-fn source_directive(l: &[char]) -> Option<bool> {
-    let parse_at = |slice: &[char]| -> Option<bool> {
-        let s: String = slice.iter().collect();
-        let d = s.trim_start().strip_prefix(">>")?.to_ascii_uppercase();
-        if d.contains("SOURCE") {
-            Some(d.contains("FREE"))
+fn source_directive_str(s: &str) -> Option<bool> {
+    let parse_at = |slice: &str| -> Option<bool> {
+        let d = slice.trim_start().strip_prefix(">>")?;
+        if contains_ascii_ci(d, "SOURCE") {
+            Some(contains_ascii_ci(d, "FREE"))
         } else {
             None
         }
     };
-    parse_at(l).or_else(|| if l.len() > 6 { parse_at(&l[6..]) } else { None })
+    parse_at(s).or_else(|| {
+        if s.is_ascii() {
+            (s.len() > 6).then(|| parse_at(&s[6..])).flatten()
+        } else {
+            s.char_indices()
+                .nth(6)
+                .and_then(|(idx, _)| parse_at(&s[idx..]))
+        }
+    })
 }
 
 /// Free format when a file says so (`>>SOURCE FORMAT IS FREE`), else when a tenth of its lines break the fixed layout (a
 /// seventh column that is not blank, `*`, `/`, `-`, `D` or `$`).
-fn starts_free(lines: &[Vec<char>]) -> bool {
+fn starts_free_str(text: &str) -> bool {
     let mut seen = 0;
     let mut broken = 0;
-    for l in lines.iter().take(2000) {
-        if let Some(is_free) = source_directive(l) {
+    for raw in text.lines().take(2000) {
+        let l = expand_str(raw);
+        if let Some(is_free) = source_directive_str(&l) {
             return is_free;
         }
-        let t: String = l.iter().collect();
-        if t.trim().is_empty() {
+        if l.trim().is_empty() {
             continue;
         }
         seen += 1;
-        if l.len() > 6 && !" */-dD$".contains(l[6]) {
+        let col6 = if l.is_ascii() {
+            l.as_bytes().get(6).map(|&b| b as char)
+        } else {
+            l.chars().nth(6)
+        };
+        if let Some(c) = col6
+            && !" */-dD$".contains(c)
+        {
             broken += 1;
         }
     }
     broken >= 3 && broken * 10 > seen
+}
+
+/// Zero-allocation line view for ASCII lines; falls back to `Vec<char>` only on non-ASCII lines.
+enum LineView<'a> {
+    Ascii(&'a [u8]),
+    Unicode(Vec<char>),
+}
+
+impl<'a> LineView<'a> {
+    fn from_str(s: &'a str) -> Self {
+        if s.is_ascii() {
+            Self::Ascii(s.as_bytes())
+        } else {
+            Self::Unicode(s.chars().collect())
+        }
+    }
+    #[inline]
+    fn len(&self) -> usize {
+        match self {
+            Self::Ascii(b) => b.len(),
+            Self::Unicode(c) => c.len(),
+        }
+    }
+    #[inline]
+    fn at(&self, i: usize) -> char {
+        match self {
+            Self::Ascii(b) => b[i] as char,
+            Self::Unicode(c) => c[i],
+        }
+    }
+    #[inline]
+    fn all_spaces(&self, start: usize, end: usize) -> bool {
+        match self {
+            Self::Ascii(b) => b[start..end].iter().all(|&x| x == b' '),
+            Self::Unicode(c) => c[start..end].iter().all(|&x| x == ' '),
+        }
+    }
+    #[inline]
+    fn push_slice(&self, start: usize, end: usize, dst: &mut String) {
+        match self {
+            Self::Ascii(b) => dst.push_str(std::str::from_utf8(&b[start..end]).unwrap_or("")),
+            Self::Unicode(c) => dst.extend(&c[start..end]),
+        }
+    }
+    #[inline]
+    fn slice_string(&self, start: usize, end: usize) -> String {
+        match self {
+            Self::Ascii(b) => std::str::from_utf8(&b[start..end])
+                .unwrap_or("")
+                .to_string(),
+            Self::Unicode(c) => c[start..end].iter().collect(),
+        }
+    }
 }
 
 /// One `EXEC CICS ... END-EXEC` or `EXEC SQL ... END-EXEC` block extracted for I/O mapping.
@@ -171,23 +253,24 @@ pub(crate) fn tokens_and_exec_blocks(text: &str) -> (Vec<Tok>, i32, Vec<ExecBloc
 }
 
 fn tokens_inner(text: &str, mut blocks: Option<&mut Vec<ExecBlock>>) -> (Vec<Tok>, i32) {
-    let lines: Vec<Vec<char>> = text.lines().map(expand).collect();
-    let mut free = starts_free(&lines);
+    let mut free = starts_free_str(text);
     let mut out: Vec<Tok> = Vec::new();
     // A literal or word left open at a line's end, to be continued by a `-` line in fixed format.
     let mut open: Option<(char, Tok)> = None;
     let mut open_word: Option<Tok> = None;
     let mut exec = Exec::default();
-    for (row, l) in lines.iter().enumerate() {
+    let mut line_count: i32 = 0;
+    for (row, raw_line) in text.lines().enumerate() {
+        line_count += 1;
         let row = row as i32;
-        if let Some(is_free) = source_directive(l) {
+        let expanded = expand_str(raw_line);
+        if let Some(is_free) = source_directive_str(&expanded) {
             free = is_free;
             continue;
         }
-        let line: String = l.iter().collect();
-        let trimmed = line.trim_start();
+        let l = LineView::from_str(&expanded);
         let (start, cont) = if free {
-            if trimmed.starts_with("*>") {
+            if expanded.trim_start().starts_with("*>") {
                 continue;
             }
             (0, false)
@@ -195,7 +278,7 @@ fn tokens_inner(text: &str, mut blocks: Option<&mut Vec<ExecBlock>>) -> (Vec<Tok
             if l.len() < 7 {
                 continue;
             }
-            match l[6] {
+            match l.at(6) {
                 '*' | '/' | 'D' | 'd' | '$' => continue,
                 '-' => (7, true),
                 _ => (7, false),
@@ -207,28 +290,27 @@ fn tokens_inner(text: &str, mut blocks: Option<&mut Vec<ExecBlock>>) -> (Vec<Tok
         let mut lit: Option<(char, Tok)> = None;
         if cont {
             if let Some((q, t)) = open.take() {
-                while i < end && l[i] == ' ' {
+                while i < end && l.at(i) == ' ' {
                     i += 1;
                 }
-                if i < end && l[i] == q {
+                if i < end && l.at(i) == q {
                     i += 1;
                     lit = Some((q, t));
                 } else {
                     push(&mut out, t, &mut exec, blocks.as_deref_mut());
                 }
             } else if let Some(mut wt) = open_word.take() {
-                while i < end && l[i] == ' ' {
+                while i < end && l.at(i) == ' ' {
                     i += 1;
                 }
-                if i < end && is_word_char(l[i]) {
+                if i < end && is_word_char(l.at(i)) {
                     let s = i;
-                    while i < end && is_word_char(l[i]) {
+                    while i < end && is_word_char(l.at(i)) {
                         i += 1;
                     }
-                    let tail: String = l[s..i].iter().collect();
-                    wt.raw.push_str(&tail);
+                    l.push_slice(s, i, &mut wt.raw);
                     wt.up = wt.raw.to_uppercase();
-                    if !free && l[i..end].iter().all(|c| *c == ' ') {
+                    if !free && l.all_spaces(i, end) {
                         open_word = Some(wt);
                     } else {
                         push(&mut out, wt, &mut exec, blocks.as_deref_mut());
@@ -255,8 +337,8 @@ fn tokens_inner(text: &str, mut blocks: Option<&mut Vec<ExecBlock>>) -> (Vec<Tok
                         open = Some((q, t));
                         break;
                     }
-                    if l[i] == q {
-                        if i + 1 < end && l[i + 1] == q {
+                    if l.at(i) == q {
+                        if i + 1 < end && l.at(i + 1) == q {
                             t.raw.push(q);
                             i += 2;
                             continue;
@@ -266,18 +348,18 @@ fn tokens_inner(text: &str, mut blocks: Option<&mut Vec<ExecBlock>>) -> (Vec<Tok
                         push(&mut out, t, &mut exec, blocks.as_deref_mut());
                         break;
                     }
-                    t.raw.push(l[i]);
+                    t.raw.push(l.at(i));
                     i += 1;
                 }
                 continue;
             }
-            let c = l[i];
+            let c = l.at(i);
             if c == ' ' {
                 i += 1;
                 continue;
             }
             // `*>` starts a comment that runs to the end of the line, in either format.
-            if c == '*' && i + 1 < end && l[i + 1] == '>' {
+            if c == '*' && i + 1 < end && l.at(i + 1) == '>' {
                 break;
             }
             // `--` starts an inline DB2 comment inside `EXEC SQL ... END-EXEC`.
@@ -285,7 +367,7 @@ fn tokens_inner(text: &str, mut blocks: Option<&mut Vec<ExecBlock>>) -> (Vec<Tok
                 && exec.words.first().is_some_and(|w| w.up.starts_with("SQL"))
                 && c == '-'
                 && i + 1 < end
-                && l[i + 1] == '-'
+                && l.at(i + 1) == '-'
             {
                 break;
             }
@@ -310,28 +392,28 @@ fn tokens_inner(text: &str, mut blocks: Option<&mut Vec<ExecBlock>>) -> (Vec<Tok
             if is_word_char(c) {
                 let s = i;
                 while i < end
-                    && (is_word_char(l[i])
+                    && (is_word_char(l.at(i))
                         // `1.5`: a point between digits is part of the number.
-                        || (l[i] == '.'
+                        || (l.at(i) == '.'
                             && i > s
-                            && l[i - 1].is_ascii_digit()
+                            && l.at(i - 1).is_ascii_digit()
                             && i + 1 < end
-                            && l[i + 1].is_ascii_digit()))
+                            && l.at(i + 1).is_ascii_digit()))
                 {
                     i += 1;
                 }
                 t.kind = Kind::Word;
-                t.raw = l[s..i].iter().collect();
+                t.raw = l.slice_string(s, i);
                 t.up = t.raw.to_uppercase();
                 t.end = i as i32;
-                if !free && l[i..end].iter().all(|c| *c == ' ') {
+                if !free && l.all_spaces(i, end) {
                     open_word = Some(t);
                     break;
                 }
             } else if c == '.'
                 && (i + 1 >= end
-                    || l[i + 1] == ' '
-                    || (l[i + 1] == '*' && i + 2 < end && l[i + 2] == '>'))
+                    || l.at(i + 1) == ' '
+                    || (l.at(i + 1) == '*' && i + 2 < end && l.at(i + 2) == '>'))
             {
                 t.kind = Kind::Period;
                 t.raw = ".".into();
@@ -355,7 +437,7 @@ fn tokens_inner(text: &str, mut blocks: Option<&mut Vec<ExecBlock>>) -> (Vec<Tok
         push(&mut out, wt, &mut exec, blocks);
     }
     abort_exec(&mut out, &mut exec);
-    (out, lines.len() as i32)
+    (out, line_count)
 }
 
 /// Where the token pass is relative to an `EXEC .. END-EXEC` block, and the tokens read inside it.
@@ -3307,5 +3389,40 @@ helper.
             kind: FieldRefKind::Read,
         };
         assert_eq!(target_field(&fref, &ix), Some(1));
+    }
+
+    #[test]
+    fn tokens_and_exec_blocks_matches_separate_calls_with_unicode_and_tabs() {
+        let src = concat!(
+            "       >>SOURCE FORMAT IS FREE\n",
+            "       IDENTIFICATION DIVISION.\n",
+            "       PROGRAM-ID.\tUNICODE-TEST.\n",
+            "       *> café comment with unicode\n",
+            "       EXEC SQL\n",
+            "           SELECT 'éàü' FROM CUST\n",
+            "       END-EXEC.\n",
+            "       EXEC CICS READ DATASET('MYFILE') END-EXEC.\n",
+            "       STOP RUN.\n",
+        );
+        let (toks_only, lines_only) = tokens(src);
+        let blocks_only = exec_blocks(src);
+        let (toks_both, lines_both, blocks_both) = tokens_and_exec_blocks(src);
+
+        assert_eq!(lines_both, lines_only);
+        assert_eq!(toks_both.len(), toks_only.len());
+        for (a, b) in toks_both.iter().zip(toks_only.iter()) {
+            assert!(a.kind == b.kind);
+            assert_eq!((&a.raw, &a.up, a.row, a.col), (&b.raw, &b.up, b.row, b.col));
+        }
+        assert_eq!(blocks_both.len(), blocks_only.len());
+        assert_eq!(blocks_both.len(), 2);
+        assert_eq!(blocks_both[0].start_line, 5);
+        assert_eq!(blocks_both[1].start_line, 8);
+        for (a, b) in blocks_both.iter().zip(blocks_only.iter()) {
+            assert!(a.kind == b.kind);
+            assert_eq!(a.start_line, b.start_line);
+            assert_eq!(a.end_line, b.end_line);
+            assert_eq!(a.toks.len(), b.toks.len());
+        }
     }
 }
