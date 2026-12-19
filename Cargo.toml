@@ -28,7 +28,7 @@ footnote-fellowship = { path = "crates/fellowship" }
 aes = { version = "0.9", features = ["zeroize"] }
 cbc = { version = "0.2", default-features = false, features = ["zeroize"] }
 anyhow = "1"
-clap = { version = "4", features = ["derive"] }
+clap = { version = "4", default-features = false, features = ["derive", "std", "help", "usage", "error-context"] }
 rusqlite = { version = "0.43", features = ["bundled", "backup"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
@@ -83,6 +83,8 @@ libloading = "0.9"
 tree-sitter-language = "0.1"
 # Small stack-allocated vectors (#678); already locked in Cargo.lock (1.16.6).
 smallvec = "1.16"
+zeroize = "1"
+rustc-hash = "2.1"
 
 [package]
 name = "footnote"
@@ -146,7 +148,7 @@ ignore.workspace = true
 grep-searcher.workspace = true
 grep-regex.workspace = true
 zstd.workspace = true
-zeroize = { version = "1", optional = true }
+zeroize = { workspace = true, optional = true }
 
 [target.'cfg(windows)'.dependencies]
 windows-sys.workspace = true
