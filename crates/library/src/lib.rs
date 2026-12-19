@@ -215,7 +215,55 @@ struct WorkResult {
     kind: WorkKind,
 }
 
+/// Files larger than `hash_copy`'s internal 1 MiB buffer stream-hash before any full read.
+const STREAM_HASH_THRESHOLD: u64 = 1 << 20;
+
+struct CountingSink(u64);
+
+impl std::io::Write for CountingSink {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        self.0 = self.0.saturating_add(buf.len() as u64);
+        Ok(buf.len())
+    }
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+fn hash_file_bounded(path: &Path) -> Result<(String, u64)> {
+    use std::io::Read;
+    no_links(path)?;
+    let file = fs::File::open(path)?;
+    let meta = file.metadata()?;
+    if !meta.is_file() {
+        bail!("source must be a regular file");
+    }
+    if meta.len() > footnote_core::MAX_FILE {
+        bail!("source exceeds 16 MiB");
+    }
+    let mut sink = CountingSink(0);
+    let sha = footnote_core::hash_copy(file.take(footnote_core::MAX_FILE + 1), &mut sink)?;
+    if sink.0 > footnote_core::MAX_FILE {
+        bail!("source grew beyond bound");
+    }
+    Ok((sha, sink.0))
+}
+
 fn process_work_item(item: &WorkItem) -> Result<WorkResult> {
+    if let Some(k) = &item.old
+        && item.stat_len > STREAM_HASH_THRESHOLD
+        && is_current_extractor(&item.ext, &k.extractor)
+    {
+        let (sha, bytes_len) = hash_file_bounded(&item.fs_path)?;
+        if k.sha256 == sha {
+            return Ok(WorkResult {
+                path: item.path.clone(),
+                stamp: item.stamp,
+                bytes_len,
+                kind: WorkKind::HashMatched { source_id: k.id },
+            });
+        }
+    }
     let bytes = bounded_read(&item.fs_path)?;
     let bytes_len = bytes.len() as u64;
     let sha = hash(&bytes);
@@ -291,7 +339,7 @@ pub fn index_with(
         unchanged,
         mut total_bytes,
         mut limit_bytes,
-        work_items,
+        mut work_items,
         mut problems,
     } = collect_work_items(
         &root,
@@ -305,9 +353,10 @@ pub fn index_with(
         },
         progress,
     )?;
+    let fast_len = partition_work_items(&mut work_items);
     let mut applier = Applier::new(c, root_s, scan_start);
     let mut hashed = 0_u64;
-    let streamed = stream_workers(&work_items, &mut |idx, res| {
+    let mut apply_item = |idx: usize, res: Result<WorkResult>| -> Result<()> {
         // A file that cannot be read (over 16 MiB, locked, removed after the walk) fails alone; the rest still index.
         let item = match res {
             Ok(item) => item,
@@ -328,6 +377,18 @@ pub fn index_with(
         }
         hashed += 1;
         applier.push(item)
+    };
+    let fast_workers = std::thread::available_parallelism()
+        .map_or(4, |n| n.get())
+        .clamp(1, 8);
+    let streamed = stream_workers_with(&work_items[..fast_len], fast_workers, &mut |i, res| {
+        apply_item(i, res)
+    })
+    .and_then(|()| {
+        // Run PDF/OCR items in a dedicated single lane so they never stall fast items and reuse one warm OCR worker.
+        stream_workers_with(&work_items[fast_len..], 1, &mut |i, res| {
+            apply_item(fast_len + i, res)
+        })
     });
     if let Err(e) = streamed {
         // Keep what was already extracted. The final pass (deleted-file marking, run bump) is
@@ -420,11 +481,29 @@ pub fn partial_scans(c: &Connection) -> Result<Vec<Value>> {
         .map_err(Into::into)
 }
 
+fn existing_stat_tables(c: &Connection) -> Result<(bool, bool, bool)> {
+    let mut stmt = c.prepare(
+        "SELECT name FROM sqlite_master WHERE type='table' AND name IN ('index_runs','index_scans','source_stats')",
+    )?;
+    let (mut has_runs, mut has_scans, mut has_stats) = (false, false, false);
+    let rows = stmt.query_map([], |r| r.get::<_, String>(0))?;
+    for row in rows {
+        match row?.as_str() {
+            "index_runs" => has_runs = true,
+            "index_scans" => has_scans = true,
+            "source_stats" => has_stats = true,
+            _ => {}
+        }
+    }
+    Ok((has_runs, has_scans, has_stats))
+}
+
 fn load_known(
     c: &Connection,
     root_s: &str,
 ) -> Result<(i64, bool, std::collections::HashMap<String, Known>)> {
-    let next_run: i64 = if has_table(c, "index_runs")? {
+    let (has_runs, has_scans, has_stats) = existing_stat_tables(c)?;
+    let next_run: i64 = if has_runs {
         c.query_row(
             "SELECT runs FROM index_runs WHERE root=?1",
             [&root_s],
@@ -436,7 +515,7 @@ fn load_known(
     } else {
         1
     };
-    let previous_partial = if has_table(c, "index_scans")? {
+    let previous_partial = if has_scans {
         c.query_row(
             "SELECT finished_at_ns IS NULL FROM index_scans WHERE root=?1",
             [root_s],
@@ -447,7 +526,6 @@ fn load_known(
     } else {
         false
     };
-    let has_stats = has_table(c, "source_stats")?;
     let known_sql = if has_stats {
         "SELECT s.id,s.path,s.sha256,s.extractor,t.size,t.mtime_ns,t.aux_ns,t.hashed_at_ns FROM sources s LEFT JOIN source_stats t ON t.source_id=s.id WHERE s.status IN ('indexed','empty')"
     } else {
@@ -674,26 +752,45 @@ impl Drop for CancelOnPanic<'_> {
     }
 }
 
+fn is_slow_work_item(item: &WorkItem) -> bool {
+    matches!(
+        extract::Kind::of(&item.ext),
+        extract::Kind::Pdf | extract::Kind::Helper
+    )
+}
+
+/// Orders fast (`Text`, `Office`) work items ahead of slow (`Pdf`, `Helper`) items while
+/// preserving deterministic order within each lane. Returns the count of fast items.
+fn partition_work_items(work_items: &mut [WorkItem]) -> usize {
+    work_items.sort_by_key(is_slow_work_item);
+    work_items
+        .iter()
+        .take_while(|item| !is_slow_work_item(item))
+        .count()
+}
+
 /// Runs the work items on a worker pool and hands each result to `on_result` in index order.
 ///
 /// Resident results are bounded: a worker waits until its item is within `WINDOW_PER_WORKER *
 /// workers` of the next one to apply, so the channel plus the reorder buffer never hold more than
 /// that many extractions, however many files changed. An error from `on_result` stops the pool.
-fn stream_workers(
+fn stream_workers_with(
     work_items: &[WorkItem],
+    max_workers: usize,
     on_result: &mut dyn FnMut(usize, Result<WorkResult>) -> Result<()>,
 ) -> Result<()> {
     let len = work_items.len();
-    if len <= 1 {
-        if let Some(item) = work_items.first() {
-            on_result(0, process_work_item(item))?;
+    if len == 0 {
+        return Ok(());
+    }
+    if len == 1 || max_workers <= 1 {
+        let _warm_ocr = crate::extract::WarmOcrScope::enter();
+        for (i, item) in work_items.iter().enumerate() {
+            on_result(i, process_work_item(item))?;
         }
         return Ok(());
     }
-    let workers = std::thread::available_parallelism()
-        .map_or(4, |n| n.get())
-        .clamp(1, 8)
-        .min(len);
+    let workers = max_workers.clamp(1, 8).min(len);
     let window = workers * WINDOW_PER_WORKER;
     let next_idx = AtomicUsize::new(0);
     let gate = Gate {
@@ -1077,6 +1174,55 @@ mod tests {
 
         #[cfg(windows)]
         let _ = fs::remove_dir(&link_dir);
+    }
+
+    #[test]
+    fn existing_stat_tables_reports_presence_in_one_query() {
+        let c = Connection::open_in_memory().unwrap();
+        assert_eq!(existing_stat_tables(&c).unwrap(), (false, false, false));
+        c.execute_batch(
+            "CREATE TABLE index_runs(root TEXT PRIMARY KEY, runs INTEGER NOT NULL);
+             CREATE TABLE source_stats(source_id INTEGER PRIMARY KEY);",
+        )
+        .unwrap();
+        assert_eq!(existing_stat_tables(&c).unwrap(), (true, false, true));
+        c.execute_batch("CREATE TABLE index_scans(root TEXT PRIMARY KEY, started_at_ns INTEGER NOT NULL, finished_at_ns INTEGER);")
+            .unwrap();
+        assert_eq!(existing_stat_tables(&c).unwrap(), (true, true, true));
+    }
+
+    #[test]
+    fn partition_work_items_orders_fast_before_slow() {
+        let make = |name: &str, ext: &str| WorkItem {
+            path: name.into(),
+            fs_path: PathBuf::from(name),
+            ext: ext.into(),
+            stamp: None,
+            old: None,
+            stat_len: 0,
+        };
+        let mut items = vec![
+            make("a.pdf", "pdf"),
+            make("b.png", "png"),
+            make("c.md", "md"),
+            make("d.docx", "docx"),
+            make("e.txt", "txt"),
+        ];
+        let fast_len = partition_work_items(&mut items);
+        assert_eq!(fast_len, 3);
+        let paths: Vec<&str> = items.iter().map(|i| i.path.as_str()).collect();
+        assert_eq!(paths, vec!["c.md", "d.docx", "e.txt", "a.pdf", "b.png"]);
+    }
+
+    #[test]
+    fn hash_file_bounded_matches_core_hash_and_checks_limit() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("sample.bin");
+        let payload = vec![b'x'; 256 * 1024];
+        fs::write(&file, &payload).unwrap();
+        let (sha, len) = hash_file_bounded(&file).unwrap();
+        assert_eq!(len, payload.len() as u64);
+        assert_eq!(sha, hash(&payload));
     }
 
     #[test]

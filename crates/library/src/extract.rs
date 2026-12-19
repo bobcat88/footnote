@@ -518,13 +518,13 @@ fn run_pdf_child(
     serde_json::from_slice(&fs::read(output)?).context("malformed PDF extractor output")
 }
 
-fn extract_pdf_isolated(exe: &Path, bytes: &[u8]) -> Result<crate::pdf::PdfOutcome> {
-    let scratch = footnote_core::scratch_dir().context(TransientExtraction)?;
-    let dir = tempfile::tempdir_in(scratch).context(TransientExtraction)?;
-    let source = dir.path().join("snapshot.pdf");
-    fs::write(&source, bytes).context(TransientExtraction)?;
+fn extract_pdf_isolated_at(
+    exe: &Path,
+    dir: &Path,
+    source: &Path,
+) -> Result<crate::pdf::PdfOutcome> {
     let mut cmd = Command::new(exe);
-    cmd.arg("pdf-extract").arg(&source);
+    cmd.arg("pdf-extract").arg(source);
     // Untrusted bytes: no agent credentials, only the variables PDFium discovery reads.
     footnote_core::helper_env(&mut cmd);
     for key in [
@@ -542,7 +542,7 @@ fn extract_pdf_isolated(exe: &Path, bytes: &[u8]) -> Result<crate::pdf::PdfOutco
     }
     let envelope = run_pdf_child(
         cmd,
-        &dir.path().join("output.json"),
+        &dir.join("output.json"),
         EXTRACT_TIMEOUT,
         MAX_OUTPUT_BYTES as u64,
     )?;
@@ -560,16 +560,35 @@ fn extract_pdf_isolated(exe: &Path, bytes: &[u8]) -> Result<crate::pdf::PdfOutco
     })
 }
 
+fn extract_pdf_with_fallback(
+    bytes: &[u8],
+    run_pdf: impl FnOnce(&Path, &Path) -> Result<crate::pdf::PdfOutcome>,
+    run_helper: impl FnOnce(&Path, &Path) -> Result<Extraction>,
+) -> Result<Extraction> {
+    let scratch = footnote_core::scratch_dir().context(TransientExtraction)?;
+    let dir = tempfile::tempdir_in(scratch).context(TransientExtraction)?;
+    let source = dir.path().join("snapshot.pdf");
+    fs::write(&source, bytes).context(TransientExtraction)?;
+    if let crate::pdf::PdfOutcome::Extracted(extraction) = run_pdf(dir.path(), &source)? {
+        return Ok(extraction);
+    }
+    run_helper(dir.path(), &source)
+}
+
 pub fn extract(bytes: &[u8], ext: &str) -> Result<Extraction> {
     match Kind::of(ext) {
         Kind::Text => return Ok(extract_text(bytes, ext)),
         Kind::Office => return crate::office::extract_office(bytes, ext),
         Kind::Pdf => {
-            if let Some(exe) = SELF_PDF_EXTRACTOR.get()
-                && let crate::pdf::PdfOutcome::Extracted(extraction) =
-                    extract_pdf_isolated(exe, bytes)?
-            {
-                return Ok(extraction);
+            if let Some(exe) = SELF_PDF_EXTRACTOR.get() {
+                return extract_pdf_with_fallback(
+                    bytes,
+                    |dir, source| extract_pdf_isolated_at(exe, dir, source),
+                    |dir, source| {
+                        let python = python_interpreter().context(TransientExtraction)?;
+                        extract_with_python(&python, dir, source, EXTRACT_TIMEOUT)
+                    },
+                );
             }
         }
         Kind::Helper => {}
@@ -886,5 +905,44 @@ def extract(path):
             python_path_for(&exe).unwrap(),
             root.join(".venv").join(interpreter)
         );
+    }
+
+    #[test]
+    fn pdf_fallback_reuses_single_snapshot_path() {
+        let calls = std::cell::Cell::new(0usize);
+        let pdf_path = std::cell::RefCell::new(Option::<PathBuf>::None);
+        let helper_path = std::cell::RefCell::new(Option::<PathBuf>::None);
+        let expected = Extraction::from_pages(
+            vec![Page {
+                page: 1,
+                text: "ocr text".into(),
+            }],
+            "helper",
+        )
+        .unwrap();
+        let result = extract_pdf_with_fallback(
+            b"%PDF-1.4\n",
+            |_dir, source| {
+                calls.set(calls.get() + 1);
+                *pdf_path.borrow_mut() = Some(source.to_path_buf());
+                Ok(crate::pdf::PdfOutcome::NeedsOcr)
+            },
+            |_dir, source| {
+                calls.set(calls.get() + 1);
+                *helper_path.borrow_mut() = Some(source.to_path_buf());
+                Ok(Extraction::from_pages(
+                    vec![Page {
+                        page: 1,
+                        text: "ocr text".into(),
+                    }],
+                    "helper",
+                )
+                .unwrap())
+            },
+        )
+        .unwrap();
+        assert_eq!(calls.get(), 2);
+        assert_eq!(pdf_path.borrow().as_ref(), helper_path.borrow().as_ref());
+        assert_eq!(result.pages[0].text, expected.pages[0].text);
     }
 }

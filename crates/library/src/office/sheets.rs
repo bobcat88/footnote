@@ -98,40 +98,6 @@ pub(super) fn charge_workbook_strings(total: &mut u64, bytes: u64, copies: u64) 
     Ok(())
 }
 
-/// Streams the populated cells of an xlsx sheet and fails once their bounding box
-/// is larger than `MAX_SHEET_CELLS`, before calamine allocates the dense range.
-pub(super) fn ensure_sheet_bounds(xlsx: &mut Xlsx<Cursor<&[u8]>>, name: &str) -> Result<u64> {
-    let mut reader = match xlsx.worksheet_cells_reader(name) {
-        Ok(reader) => reader,
-        // calamine returns an empty range for non-worksheet parts.
-        Err(XlsxError::NotAWorksheet(_)) => return Ok(0),
-        Err(e) => return Err(e).with_context(|| format!("reading sheet {name}")),
-    };
-    let (mut rows, mut cols) = ((u32::MAX, 0u32), (u32::MAX, 0u32));
-    let mut area = 0;
-    while let Some(cell) = reader
-        .next_cell()
-        .with_context(|| format!("reading sheet {name}"))?
-    {
-        if matches!(cell.get_value(), DataRef::Empty) {
-            continue;
-        }
-        rows = (
-            rows.0.min(cell.get_position().0),
-            rows.1.max(cell.get_position().0),
-        );
-        cols = (
-            cols.0.min(cell.get_position().1),
-            cols.1.max(cell.get_position().1),
-        );
-        area = sheet_area(rows, cols);
-        if area > MAX_SHEET_CELLS {
-            bail!("sheet {name} is too sparse or large (over {MAX_SHEET_CELLS} cells spanned)");
-        }
-    }
-    Ok(area)
-}
-
 pub(super) fn ods_exact_attr<'a>(
     e: &'a quick_xml::events::BytesStart<'a>,
     target: &str,
@@ -762,6 +728,7 @@ pub(super) fn stream_xlsx_sheet(
     let (mut rows, mut cols) = ((u32::MAX, 0u32), (u32::MAX, 0u32));
     let mut text = format!("# {name}\n");
     let mut area = 0;
+    let mut ordered = true;
     let mut last_position = None;
     let mut last_written = None;
     // The global left edge may move as new rows arrive. Record row starts before adding leading cells.
@@ -782,8 +749,14 @@ pub(super) fn stream_xlsx_sheet(
         if area > MAX_SHEET_CELLS {
             bail!("sheet {name} is too sparse or large (over {MAX_SHEET_CELLS} cells spanned)");
         }
+        if !ordered {
+            continue;
+        }
         if last_position.is_some_and(|position| (r, c) <= position) {
-            return Ok((None, area));
+            // Keep scanning to finish verifying the full-sheet bounding box so the fallback
+            // path does not reopen the sheet just to run a second bounds pass.
+            ordered = false;
+            continue;
         }
         last_position = Some((r, c));
         if is_cell_empty(val) {
@@ -814,6 +787,9 @@ pub(super) fn stream_xlsx_sheet(
         if total.saturating_add(text.len()) >= MAX_UTF8_BYTES {
             bail!("extracted text limit exceeded"); // reserve the last newline
         }
+    }
+    if !ordered {
+        return Ok((None, area));
     }
     if row_starts.is_empty() {
         return Ok((Some(String::new()), area));
@@ -857,13 +833,10 @@ pub(super) fn stream_xlsx_sheets(
     let mut total_cells = 0;
     for (idx, name) in names.iter().enumerate() {
         let (text, area) = stream_xlsx_sheet(xlsx, name, total)?;
+        charge_workbook_cells(&mut total_cells, area)?;
         let text = match text {
-            Some(text) => {
-                charge_workbook_cells(&mut total_cells, area)?;
-                text
-            }
+            Some(text) => text,
             None => {
-                charge_workbook_cells(&mut total_cells, ensure_sheet_bounds(xlsx, name)?)?;
                 let range = xlsx
                     .worksheet_range_ref(name)
                     .with_context(|| format!("reading sheet {name}"))?;
