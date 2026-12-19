@@ -433,8 +433,11 @@ fn validate_non_overlapping_edits(path: &str, edits: &[TextEdit]) -> Result<()> 
     Ok(())
 }
 
+mod cycle;
 mod graph;
+mod imports;
 mod rename;
+mod rust_mod;
 #[cfg(test)]
 mod tests;
 mod transfer;
@@ -444,15 +447,16 @@ use graph::{
     blocked_plan, check_root, load_graph, parse_tree, read_live_file, sort_dedup_conflicts,
     validate_identifier, validate_repo_path,
 };
+use imports::{js_import_sources, python_module_name, resolve_python_from_in_files, strip_quotes};
 use rename::{
     ImportBinding, ImportMatchCtx, collect_file_declarations, collect_rust_use_def_refs,
     is_top_decl_kind, plan_rename,
 };
-use transfer::{
+use rust_mod::{
     RustCrate, RustModPath, discover_rust_crates, extend_rust_path_segs, flatten_rust_path_nodes,
-    js_import_sources, plan_dissolve, plan_move, python_module_name, resolve_python_from_in_files,
-    resolve_rust_segs, resolved_matches_mod, rust_crate_for_file, rust_module_path, strip_quotes,
+    resolve_rust_segs, resolved_matches_mod, rust_crate_for_file, rust_module_path,
 };
+use transfer::{plan_dissolve, plan_move};
 
 /// Compute a 100% read-only workspace refactor plan (`rename`, `move`, or `dissolve`).
 pub fn plan_refactor(

@@ -18,10 +18,9 @@ pub(crate) const TU_EXTS: &[&str] = &["c", "cpp", "cc", "cxx", "c++"];
 
 /// Returns `true` when `ext` (without leading dot) is a recognized C/C++ header or translation-unit extension.
 pub(crate) fn is_c_cpp_ext(ext: &str) -> bool {
-    HEADER_EXTS
-        .iter()
-        .chain(TU_EXTS.iter())
-        .any(|candidate| ext.eq_ignore_ascii_case(candidate))
+    ext.eq_ignore_ascii_case("c")
+        || ext.eq_ignore_ascii_case("h")
+        || crate::ts::cpp_plugin::is_cpp_extension(ext)
 }
 
 /// Direction of a call crossing the migration boundary.
@@ -66,15 +65,14 @@ pub struct ModuleBoundaryReport {
 }
 
 pub(crate) fn normalize_rel_path(raw: &str) -> String {
-    let slash = raw.replace('\\', "/");
-    let mut parts: Vec<&str> = Vec::new();
-    for seg in slash.split('/') {
-        match seg {
-            "" | "." => {}
-            _ => parts.push(seg),
-        }
-    }
-    parts.join("/")
+    crate::read::normalize_rel_path(raw).unwrap_or_else(|_| {
+        let slash = raw.replace('\\', "/");
+        slash
+            .split('/')
+            .filter(|seg| !matches!(*seg, "" | "."))
+            .collect::<Vec<_>>()
+            .join("/")
+    })
 }
 
 fn ext_lower(path: &str) -> Option<String> {

@@ -561,29 +561,11 @@ pub(super) fn load_graph(db: Option<&Path>, root: &Path) -> Result<GraphData> {
 }
 
 pub(super) fn scip_kind(symbol: &str) -> &'static str {
-    if symbol.ends_with(").") {
-        "function"
-    } else if symbol.ends_with('#') {
-        "type"
-    } else if symbol.ends_with('/') {
-        "module"
-    } else if symbol.ends_with('.') {
-        "value"
-    } else {
-        "other"
-    }
+    crate::kind(symbol)
 }
 
 pub(super) fn scip_short_name(symbol: &str) -> String {
-    let mut s = symbol.trim_end_matches(['.', '#', '/', ':']);
-    if s.ends_with(')') {
-        s = s.rfind('(').map_or(s, |i| &s[..i]);
-    }
-    s.rsplit(['/', '#', '.', ' ', ':'])
-        .next()
-        .unwrap_or(s)
-        .trim_matches('`')
-        .to_string()
+    crate::short_name(symbol, &HashSet::new())
 }
 
 /// Verify repo root directory itself is a valid, non-symlink directory and return display root + canon root.

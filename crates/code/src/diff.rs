@@ -319,7 +319,7 @@ pub(crate) fn filter_driver_overrides(root: &Path) -> Vec<String> {
     };
     let mut seen = std::collections::BTreeSet::new();
     String::from_utf8_lossy(&out.stdout)
-        .split(' ')
+        .split('\0')
         .filter_map(|name| {
             let (driver, var) = name.strip_prefix("filter.")?.rsplit_once('.')?;
             (!driver.is_empty() && matches!(var, "clean" | "smudge" | "process"))
