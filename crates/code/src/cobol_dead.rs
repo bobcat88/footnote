@@ -171,6 +171,7 @@ pub fn cobol_dead_candidates(db: &Path, root: &Path) -> Result<CobolDeadReport> 
     }
 
     let mut by_file: HashMap<String, Vec<ProgramDeadReport>> = HashMap::new();
+    let mut outputs: HashMap<i64, ProgramDeadReport> = HashMap::new();
     for (sym_id, prog_name, _file_id, rel_path, prog_line, _prog_end_line) in rows {
         let callers_count = caller_counts.get(&sym_id).copied().unwrap_or(0);
 
@@ -206,22 +207,14 @@ pub fn cobol_dead_candidates(db: &Path, root: &Path) -> Result<CobolDeadReport> 
             rep.status = status;
             rep.status_label = status.as_str().to_string();
             rep.callers_count = callers_count;
-            by_file
-                .entry(format!("__out__{sym_id}"))
-                .or_insert(vec![rep]);
+            outputs.entry(sym_id).or_insert(rep);
         }
     }
 
-    let mut programs = Vec::new();
+    let mut programs: Vec<ProgramDeadReport> = outputs.into_values().collect();
     let mut unreferenced_programs = Vec::new();
     let mut total_labels = 0usize;
     let mut total_dead_candidates = 0usize;
-
-    for (key, mut list) in by_file {
-        if key.starts_with("__out__") {
-            programs.append(&mut list);
-        }
-    }
     programs.sort_by(|a, b| a.path.cmp(&b.path).then(a.line.cmp(&b.line)));
 
     for p in &programs {

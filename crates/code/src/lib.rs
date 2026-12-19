@@ -18,6 +18,7 @@ pub mod refactor;
 pub mod scip;
 pub(crate) mod stakes;
 pub mod sync;
+pub mod telemetry;
 pub(crate) mod ts;
 pub use c_boundary::{
     BoundaryCall, BoundaryDirection, HeaderExport, ModuleBoundaryReport, c_module_boundaries,

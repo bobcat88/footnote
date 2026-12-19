@@ -1,7 +1,7 @@
+use super::cycle::check_import_cycle_after_rewrite;
 use super::graph::{MAX_AST_DEPTH, ast_depth_exceeds};
-use super::transfer::{
-    TransferOutputs, TransferSpec, check_import_cycle_after_rewrite, rewrite_workspace_imports,
-};
+use super::imports::rewrite_workspace_imports;
+use super::transfer::{TransferOutputs, TransferSpec};
 #[allow(unused_imports)]
 use super::*;
 use std::process::Command;

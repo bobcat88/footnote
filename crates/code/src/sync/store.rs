@@ -1,0 +1,712 @@
+//! Sidecar SQLite facts store (`Store`) and shared cross-project cache (`GlobalCache`).
+
+use super::freshness::{count_bytes_read, count_deserialized, count_parsed, count_queried};
+use super::lock::{is_busy, read_blob, remove_sqlite_files};
+use super::{
+    COMPILER_VERSION, FACTS_VERSION, GLOBAL_CACHE_BUSY, GLOBAL_CACHE_MACROS_PRUNE_AT,
+    GLOBAL_CACHE_MAX_MACROS, GLOBAL_CACHE_MAX_ROWS, GLOBAL_CACHE_PRUNE_AT, GLOBAL_CACHE_WRITE_BUSY,
+    INLINE_BUSY, STORE_BUSY, facts_path, global_facts_path,
+};
+use crate::scip;
+use crate::ts::{self, FactsCache, FileFacts, Seen};
+use anyhow::Result;
+use rusqlite::{Connection, OpenFlags, OptionalExtension, params};
+use std::collections::{HashMap, HashSet};
+use std::path::{Path, PathBuf};
+use std::time::Duration;
+
+// ---------------------------------------------------------------------------------------------------------------------
+// The facts store.
+
+/// Best-effort content-addressed L2 cache (`shared.facts-cache`) shared across worktrees and clones.
+pub(super) struct GlobalCache {
+    pub(super) c: Connection,
+}
+
+impl GlobalCache {
+    fn open(db: &Path) -> Option<Self> {
+        let path = global_facts_path(db)?;
+        if footnote_core::no_links(&path).is_err() {
+            return None;
+        }
+        match Self::open_once(&path) {
+            Ok(g) => Some(g),
+            Err(e) if is_busy(&e) => None,
+            Err(_) => {
+                remove_sqlite_files(&path);
+                if footnote_core::no_links(&path).is_err() {
+                    return None;
+                }
+                Self::open_once(&path).ok()
+            }
+        }
+    }
+
+    fn open_once(path: &Path) -> Result<Self> {
+        let c = Connection::open(path)?;
+        c.busy_timeout(GLOBAL_CACHE_BUSY)?;
+        c.execute_batch(
+            "PRAGMA journal_mode = WAL; PRAGMA synchronous = NORMAL;
+             CREATE TABLE IF NOT EXISTS meta(key TEXT PRIMARY KEY, value TEXT NOT NULL);",
+        )?;
+        let facts_ok = c
+            .query_row("SELECT value FROM meta WHERE key = 'version'", [], |r| {
+                r.get::<_, String>(0)
+            })
+            .optional()?
+            .as_deref()
+            == Some(FACTS_VERSION);
+        if !facts_ok {
+            c.execute_batch("DROP TABLE IF EXISTS facts; DROP TABLE IF EXISTS macros;")?;
+        }
+        c.execute_batch(
+            "CREATE TABLE IF NOT EXISTS facts(
+               lang TEXT NOT NULL, sha TEXT NOT NULL, fp TEXT NOT NULL,
+               body BLOB NOT NULL, last_used INTEGER NOT NULL,
+               PRIMARY KEY(lang, sha, fp)
+             );
+             CREATE INDEX IF NOT EXISTS facts_last_used ON facts(last_used);
+             CREATE TABLE IF NOT EXISTS macros(
+               sha TEXT NOT NULL PRIMARY KEY, body BLOB NOT NULL, last_used INTEGER NOT NULL
+             );
+             CREATE INDEX IF NOT EXISTS macros_last_used ON macros(last_used);",
+        )?;
+        for probe in [
+            "SELECT lang, sha, fp, body, last_used FROM facts LIMIT 0",
+            "SELECT sha, body, last_used FROM macros LIMIT 0",
+        ] {
+            c.prepare(probe)?;
+        }
+        if !facts_ok {
+            c.execute(
+                "INSERT OR REPLACE INTO meta VALUES('version', ?1)",
+                [FACTS_VERSION],
+            )?;
+        }
+        Ok(Self { c })
+    }
+
+    fn facts(&self, lang: &str, sha: &str, fp: &str) -> Option<Vec<u8>> {
+        read_blob(
+            &self.c,
+            "SELECT body FROM facts WHERE lang = ?1 AND sha = ?2 AND fp = ?3",
+            &[lang, sha, fp],
+        )
+    }
+
+    fn macros(&self, sha: &str) -> Option<Vec<u8>> {
+        read_blob(&self.c, "SELECT body FROM macros WHERE sha = ?1", &[sha])
+    }
+
+    #[allow(dead_code)] // batched L2 lookup helper for callers that know multiple keys up front
+    fn facts_batch<'a>(
+        &self,
+        keys: &[(&'a str, &'a str, &'a str)],
+    ) -> HashMap<(&'a str, &'a str, &'a str), Vec<u8>> {
+        let mut out = HashMap::new();
+        if keys.is_empty() {
+            return out;
+        }
+        let mut lookup: HashMap<String, Vec<(&'a str, &'a str, &'a str)>> = HashMap::new();
+        for &(lang, sha, fp) in keys {
+            lookup
+                .entry(sha.to_string())
+                .or_default()
+                .push((lang, sha, fp));
+        }
+        let shas: Vec<&str> = lookup.keys().map(String::as_str).collect();
+        for chunk in shas.chunks(500) {
+            let Ok(json) = serde_json::to_string(chunk) else {
+                continue;
+            };
+            let Ok(mut stmt) = self.c.prepare(
+                "SELECT lang, sha, fp, body FROM facts WHERE sha IN (SELECT value FROM json_each(?1))",
+            ) else {
+                continue;
+            };
+            let Ok(rows) = stmt.query_map([json], |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, String>(2)?,
+                    r.get::<_, Vec<u8>>(3)?,
+                ))
+            }) else {
+                continue;
+            };
+            for row in rows.flatten() {
+                let (lang, sha, fp, body) = row;
+                if let Some(cands) = lookup.get(&sha) {
+                    for &k in cands {
+                        if k.0 == lang && k.2 == fp {
+                            out.insert(k, body.clone());
+                        }
+                    }
+                }
+            }
+        }
+        out
+    }
+
+    #[allow(dead_code)] // batched L2 lookup helper for callers that know multiple keys up front
+    fn macros_batch<'a>(&self, shas: &[&'a str]) -> HashMap<&'a str, Vec<u8>> {
+        let mut out = HashMap::new();
+        if shas.is_empty() {
+            return out;
+        }
+        let lookup: HashSet<&'a str> = shas.iter().copied().collect();
+        for chunk in shas.chunks(500) {
+            let Ok(json) = serde_json::to_string(chunk) else {
+                continue;
+            };
+            let Ok(mut stmt) = self.c.prepare(
+                "SELECT sha, body FROM macros WHERE sha IN (SELECT value FROM json_each(?1))",
+            ) else {
+                continue;
+            };
+            let Ok(rows) = stmt.query_map([json], |r| {
+                Ok((r.get::<_, String>(0)?, r.get::<_, Vec<u8>>(1)?))
+            }) else {
+                continue;
+            };
+            for row in rows.flatten() {
+                let (sha, body) = row;
+                if let Some(&k) = lookup.get(sha.as_str()) {
+                    out.insert(k, body);
+                }
+            }
+        }
+        out
+    }
+
+    pub(super) fn prune_table(
+        tx: &rusqlite::Transaction<'_>,
+        table: &str,
+        max_rows: usize,
+        prune_at: usize,
+    ) -> rusqlite::Result<()> {
+        let count: i64 =
+            tx.query_row(&format!("SELECT count(*) FROM {table}"), [], |r| r.get(0))?;
+        let excess = usize::try_from(count).unwrap_or(0);
+        if excess > prune_at {
+            let drop_n = i64::try_from(excess - max_rows).unwrap_or(i64::MAX);
+            tx.execute(
+                &format!(
+                    "DELETE FROM {table} WHERE rowid IN (SELECT rowid FROM {table} ORDER BY last_used ASC LIMIT ?1)"
+                ),
+                [drop_n],
+            )?;
+        }
+        Ok(())
+    }
+
+    fn commit(
+        &mut self,
+        facts: Vec<(&'static str, String, String, Vec<u8>)>,
+        macros: Vec<(String, Vec<u8>)>,
+        touched_facts: Vec<(&'static str, String, String)>,
+        touched_macros: Vec<String>,
+    ) -> Result<()> {
+        if facts.is_empty()
+            && macros.is_empty()
+            && touched_facts.is_empty()
+            && touched_macros.is_empty()
+        {
+            return Ok(());
+        }
+        self.c.busy_timeout(GLOBAL_CACHE_WRITE_BUSY)?;
+        let now = footnote_core::now_secs_i64();
+        let tx = self.c.transaction()?;
+        if !facts.is_empty() {
+            let mut add = tx.prepare(
+                "INSERT OR REPLACE INTO facts(lang, sha, fp, body, last_used) VALUES(?1, ?2, ?3, ?4, ?5)",
+            )?;
+            for (lang, sha, fp, body) in facts {
+                add.execute(params![lang, sha, fp, body, now])?;
+            }
+        }
+        if !macros.is_empty() {
+            let mut add = tx.prepare(
+                "INSERT OR REPLACE INTO macros(sha, body, last_used) VALUES(?1, ?2, ?3)",
+            )?;
+            for (sha, body) in macros {
+                add.execute(params![sha, body, now])?;
+            }
+        }
+        if !touched_facts.is_empty() {
+            let mut bump = tx.prepare(
+                "UPDATE facts SET last_used = ?1 WHERE lang = ?2 AND sha = ?3 AND fp = ?4",
+            )?;
+            for (lang, sha, fp) in touched_facts {
+                bump.execute(params![now, lang, sha, fp])?;
+            }
+        }
+        if !touched_macros.is_empty() {
+            let mut bump = tx.prepare("UPDATE macros SET last_used = ?1 WHERE sha = ?2")?;
+            for sha in touched_macros {
+                bump.execute(params![now, sha])?;
+            }
+        }
+        Self::prune_table(&tx, "facts", GLOBAL_CACHE_MAX_ROWS, GLOBAL_CACHE_PRUNE_AT)?;
+        Self::prune_table(
+            &tx,
+            "macros",
+            GLOBAL_CACHE_MAX_MACROS,
+            GLOBAL_CACHE_MACROS_PRUNE_AT,
+        )?;
+        tx.commit()?;
+        Ok(())
+    }
+}
+
+type MacroEntry = Vec<(String, Option<bool>)>;
+type FactEntry = ((String, String, String), FileFacts);
+
+/// Per-file parser facts and compiler documents, in `<graph>.facts`. A cache: a missing or bad row means "read the file".
+pub(crate) struct Store {
+    pub(super) c: Connection,
+    db: PathBuf,
+    /// A full build ignores what is stored (it reads every file) but still writes it.
+    fresh: bool,
+    pending_facts: Vec<(String, String, String, Vec<u8>)>,
+    pending_macros: Vec<(String, String, Vec<u8>)>,
+    pub(super) global: Option<GlobalCache>,
+    global_probed: bool,
+    known_facts: std::cell::OnceCell<HashSet<(String, String)>>,
+    preloaded_loaded: bool,
+    preloaded_facts: HashMap<(String, String, String), FileFacts>,
+    preloaded_macros: HashMap<(String, String), MacroEntry>,
+    pending_global_facts: Vec<(&'static str, String, String, Vec<u8>)>,
+    pending_global_macros: Vec<(String, Vec<u8>)>,
+    touched_global_facts: Vec<(&'static str, String, String)>,
+    touched_global_macros: Vec<String>,
+    global_hits: usize,
+}
+
+impl Store {
+    /// Open (or create) the facts store of `db`. It is a cache: one that cannot be opened or read as this build expects
+    /// (corrupt, foreign, an older shape) is deleted and made again, so it never stops a build.
+    pub fn open(db: &Path, fresh: bool) -> Result<Store> {
+        Self::open_with(db, fresh, STORE_BUSY)
+    }
+
+    /// `open`, waiting at most `busy` for another connection that holds the store.
+    pub fn open_with(db: &Path, fresh: bool, busy: Duration) -> Result<Store> {
+        match Self::open_once(db, fresh, busy) {
+            Ok(s) => Ok(s),
+            Err(e) if is_busy(&e) => Err(e),
+            Err(_) => {
+                remove_sqlite_files(&facts_path(db));
+                Self::open_once(db, fresh, busy)
+            }
+        }
+    }
+
+    fn open_once(db: &Path, fresh: bool, busy: Duration) -> Result<Store> {
+        let c = Connection::open(facts_path(db))?;
+        c.busy_timeout(busy)?;
+        c.execute_batch(
+            "PRAGMA journal_mode = WAL; PRAGMA synchronous = NORMAL;
+             CREATE TABLE IF NOT EXISTS meta(key TEXT PRIMARY KEY, value TEXT NOT NULL);",
+        )?;
+        let version = |key: &str| -> rusqlite::Result<Option<String>> {
+            c.query_row("SELECT value FROM meta WHERE key = ?1", [key], |r| r.get(0))
+                .optional()
+        };
+        let facts_ok = version("version")?.as_deref() == Some(FACTS_VERSION);
+        let compiler_ok = version("compiler_version")?.as_deref() == Some(COMPILER_VERSION);
+        if !facts_ok {
+            c.execute_batch("DROP TABLE IF EXISTS facts; DROP TABLE IF EXISTS macros;")?;
+        }
+        if !compiler_ok {
+            c.execute_batch("DROP TABLE IF EXISTS compiler;")?;
+        }
+        c.execute_batch(
+            "CREATE TABLE IF NOT EXISTS facts(path TEXT NOT NULL, sha TEXT NOT NULL, fp TEXT NOT NULL, body BLOB NOT NULL,
+               PRIMARY KEY(path, sha, fp));
+             CREATE TABLE IF NOT EXISTS macros(path TEXT NOT NULL, sha TEXT NOT NULL, body BLOB NOT NULL, PRIMARY KEY(path, sha));
+             CREATE TABLE IF NOT EXISTS compiler(path TEXT NOT NULL, sha TEXT NOT NULL, body BLOB NOT NULL,
+               PRIMARY KEY(path, sha));",
+        )?;
+        // Tables made by another shape fail here, and the store is made again.
+        for probe in [
+            "SELECT path, sha, fp, body FROM facts LIMIT 0",
+            "SELECT path, sha, body FROM macros LIMIT 0",
+            "SELECT path, sha, body FROM compiler LIMIT 0",
+        ] {
+            c.prepare(probe)?;
+        }
+        if !facts_ok {
+            c.execute(
+                "INSERT OR REPLACE INTO meta VALUES('version', ?1)",
+                [FACTS_VERSION],
+            )?;
+        }
+        if !compiler_ok {
+            c.execute(
+                "INSERT OR REPLACE INTO meta VALUES('compiler_version', ?1)",
+                [COMPILER_VERSION],
+            )?;
+        }
+        Ok(Store {
+            c,
+            db: db.to_path_buf(),
+            fresh,
+            pending_facts: Vec::new(),
+            pending_macros: Vec::new(),
+            global: None,
+            global_probed: false,
+            known_facts: std::cell::OnceCell::new(),
+            preloaded_loaded: false,
+            preloaded_facts: HashMap::new(),
+            preloaded_macros: HashMap::new(),
+            pending_global_facts: Vec::new(),
+            pending_global_macros: Vec::new(),
+            touched_global_facts: Vec::new(),
+            touched_global_macros: Vec::new(),
+            global_hits: 0,
+        })
+    }
+
+    fn global_cache(&mut self) -> Option<&mut GlobalCache> {
+        if !self.global_probed {
+            self.global_probed = true;
+            self.global = GlobalCache::open(&self.db);
+        }
+        self.global.as_mut()
+    }
+
+    fn ensure_preloaded(&mut self) {
+        if self.fresh || self.preloaded_loaded {
+            return;
+        }
+        self.preloaded_loaded = true;
+        let mut fact_rows: Vec<(String, String, String, Vec<u8>)> = Vec::new();
+        let mut total_bytes: u64 = 0;
+        count_queried(1);
+        if let Ok(mut q) = self.c.prepare("SELECT path, sha, fp, body FROM facts")
+            && let Ok(rows) = q.query_map([], |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, String>(2)?,
+                    r.get::<_, Vec<u8>>(3)?,
+                ))
+            })
+        {
+            for row in rows.flatten() {
+                total_bytes += row.3.len() as u64;
+                fact_rows.push(row);
+            }
+        }
+        count_queried(1);
+        if let Ok(mut q) = self.c.prepare("SELECT path, sha, body FROM macros")
+            && let Ok(rows) = q.query_map([], |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, Vec<u8>>(2)?,
+                ))
+            })
+        {
+            for (p, s, b) in rows.flatten() {
+                total_bytes += b.len() as u64;
+                if let Ok(m) = serde_json::from_slice(&b) {
+                    self.preloaded_macros.insert((p, s), m);
+                }
+            }
+        }
+        count_bytes_read(total_bytes);
+        if fact_rows.is_empty() {
+            return;
+        }
+        count_deserialized(fact_rows.len());
+        let workers = std::thread::available_parallelism().map_or(1, |n| n.get().clamp(1, 8));
+        if fact_rows.len() >= 64 && workers > 1 {
+            let total = fact_rows.len();
+            let chunk = total.div_ceil(workers);
+            let parts: Vec<Vec<FactEntry>> = std::thread::scope(|s| {
+                let handles: Vec<_> = fact_rows
+                    .chunks_mut(chunk)
+                    .map(|part| {
+                        s.spawn(move || {
+                            part.iter_mut()
+                                .filter_map(|(p, sha, fp, b)| {
+                                    let bytes = std::mem::take(b);
+                                    let decoded = serde_json::from_slice::<FileFacts>(&bytes).ok();
+                                    drop(bytes);
+                                    decoded.map(|f| {
+                                        (
+                                            (
+                                                std::mem::take(p),
+                                                std::mem::take(sha),
+                                                std::mem::take(fp),
+                                            ),
+                                            f,
+                                        )
+                                    })
+                                })
+                                .collect::<Vec<_>>()
+                        })
+                    })
+                    .collect();
+                handles
+                    .into_iter()
+                    .map(|h| h.join().unwrap_or_default())
+                    .collect()
+            });
+            drop(fact_rows);
+            self.preloaded_facts.reserve(total);
+            for part in parts {
+                self.preloaded_facts.extend(part);
+            }
+        } else {
+            self.preloaded_facts.reserve(fact_rows.len());
+            for (p, sha, fp, b) in fact_rows {
+                let decoded = serde_json::from_slice::<FileFacts>(&b).ok();
+                drop(b);
+                if let Some(f) = decoded {
+                    self.preloaded_facts.insert((p, sha, fp), f);
+                }
+            }
+        }
+    }
+
+    /// Parser `FileFacts` / macro entries satisfied from the cross-worktree L2 cache (`shared.facts-cache`).
+    pub fn global_hits(&self) -> usize {
+        self.global_hits
+    }
+
+    /// Whether the store of `db` holds parser facts of this release, read without changing it.
+    pub fn facts_current(db: &Path) -> bool {
+        let read = || -> rusqlite::Result<bool> {
+            let c = Connection::open_with_flags(facts_path(db), OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+            c.busy_timeout(INLINE_BUSY)?;
+            let v: Option<String> = c
+                .query_row("SELECT value FROM meta WHERE key = 'version'", [], |r| {
+                    r.get(0)
+                })
+                .optional()?;
+            Ok(v.as_deref() == Some(FACTS_VERSION))
+        };
+        read().unwrap_or(false)
+    }
+
+    /// Whether parser facts of `path` with content `sha` are stored (under any macro set).
+    pub fn has_facts(&self, path: &str, sha: &str) -> bool {
+        if self.fresh {
+            return false;
+        }
+        let set = self.known_facts.get_or_init(|| {
+            count_queried(1);
+            let mut out = HashSet::new();
+            if let Ok(mut q) = self.c.prepare("SELECT path, sha FROM facts")
+                && let Ok(rows) =
+                    q.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))
+            {
+                for (p, s) in rows.flatten() {
+                    out.insert((p, s));
+                }
+            }
+            out
+        });
+        set.contains(&(path.to_string(), sha.to_string()))
+    }
+
+    fn blob(&self, sql: &str, p: &[&str]) -> Option<Vec<u8>> {
+        read_blob(&self.c, sql, p)
+    }
+
+    /// The parser facts of `path` with content `sha`, under any macro set: its definitions before a change.
+    pub fn any_facts(&self, path: &str, sha: &str) -> Option<FileFacts> {
+        let b = self.blob(
+            "SELECT body FROM facts WHERE path = ?1 AND sha = ?2 LIMIT 1",
+            &[path, sha],
+        )?;
+        serde_json::from_slice(&b).ok()
+    }
+
+    /// A compiler document stored by the last precise build for `path` with content `sha`.
+    pub fn compiler(&self, path: &str, sha: &str) -> Option<scip::Document> {
+        let b = self.blob(
+            "SELECT body FROM compiler WHERE path = ?1 AND sha = ?2",
+            &[path, sha],
+        )?;
+        serde_json::from_slice(&b).ok()
+    }
+
+    /// Replace every stored compiler document with `docs` (path, content hash, document).
+    pub fn put_compiler(&mut self, docs: &[(String, String, &scip::Document)]) -> Result<()> {
+        let tx = self.c.transaction()?;
+        tx.execute("DELETE FROM compiler", [])?;
+        {
+            let mut add = tx.prepare("INSERT OR REPLACE INTO compiler VALUES(?1, ?2, ?3)")?;
+            for (path, sha, d) in docs {
+                add.execute(params![path, sha, serde_json::to_vec(d)?])?;
+            }
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// The compiler document the last precise build stored for `path`, whatever the file holds now, and its content hash.
+    pub fn compiler_base(&self, path: &str) -> Option<(String, scip::Document)> {
+        let (sha, b): (String, Vec<u8>) = self
+            .c
+            .query_row(
+                "SELECT sha, body FROM compiler WHERE path = ?1 LIMIT 1",
+                [path],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .optional()
+            .ok()
+            .flatten()?;
+        Some((sha, serde_json::from_slice(&b).ok()?))
+    }
+
+    /// Keep only the compiler documents of `keep` (path, content hash), and those of `paths` whatever their hash: files
+    /// re-parsed since the precise build, whose later syncs still carry over what the compiler defined in them.
+    pub fn retain_compiler(
+        &mut self,
+        keep: &HashSet<(String, String)>,
+        paths: &HashSet<String>,
+    ) -> Result<()> {
+        let rows: Vec<(String, String)> = {
+            let mut q = self.c.prepare("SELECT path, sha FROM compiler")?;
+            q.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?
+                .collect::<rusqlite::Result<_>>()?
+        };
+        let tx = self.c.transaction()?;
+        {
+            let mut del = tx.prepare("DELETE FROM compiler WHERE path = ?1 AND sha = ?2")?;
+            for (p, s) in rows {
+                if !paths.contains(&p) && !keep.contains(&(p.clone(), s.clone())) {
+                    del.execute(params![p, s])?;
+                }
+            }
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// Write what the build extracted, and drop facts of files and versions the build did not see.
+    pub fn commit(&mut self, seen: &[Seen]) -> Result<()> {
+        let current: HashMap<&str, &str> = seen
+            .iter()
+            .map(|s| (s.path.as_str(), s.sha.as_str()))
+            .collect();
+        let tx = self.c.transaction()?;
+        {
+            let mut add = tx.prepare("INSERT OR REPLACE INTO facts VALUES(?1, ?2, ?3, ?4)")?;
+            for (p, s, fp, b) in self.pending_facts.drain(..) {
+                add.execute(params![p, s, fp, b])?;
+            }
+            let mut add = tx.prepare("INSERT OR REPLACE INTO macros VALUES(?1, ?2, ?3)")?;
+            for (p, s, b) in self.pending_macros.drain(..) {
+                add.execute(params![p, s, b])?;
+            }
+        }
+        for table in ["facts", "macros"] {
+            let rows: Vec<(String, String)> = {
+                let mut q = tx.prepare(&format!("SELECT DISTINCT path, sha FROM {table}"))?;
+                q.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?
+                    .collect::<rusqlite::Result<_>>()?
+            };
+            let mut has_compiler =
+                tx.prepare("SELECT 1 FROM compiler WHERE path = ?1 AND sha = ?2")?;
+            let mut del =
+                tx.prepare(&format!("DELETE FROM {table} WHERE path = ?1 AND sha = ?2"))?;
+            for (p, s) in rows {
+                if current.get(p.as_str()) != Some(&s.as_str()) {
+                    // The version a stored compiler document was built from stays: a later sync compares with it.
+                    let base: bool = has_compiler
+                        .query_row(params![&p, &s], |_| Ok(()))
+                        .optional()?
+                        .is_some();
+                    if !base {
+                        del.execute(params![p, s])?;
+                    }
+                }
+            }
+        }
+        tx.commit()?;
+        let facts = std::mem::take(&mut self.pending_global_facts);
+        let macros = std::mem::take(&mut self.pending_global_macros);
+        let touched_facts = std::mem::take(&mut self.touched_global_facts);
+        let touched_macros = std::mem::take(&mut self.touched_global_macros);
+        if (!facts.is_empty()
+            || !macros.is_empty()
+            || !touched_facts.is_empty()
+            || !touched_macros.is_empty())
+            && let Some(g) = self.global_cache()
+        {
+            // L2 is purely an opportunistic cache; lock contention or quota errors never fail the build.
+            let _ = g.commit(facts, macros, touched_facts, touched_macros);
+        }
+        Ok(())
+    }
+}
+
+impl FactsCache for Store {
+    fn facts(&mut self, path: &str, sha: &str, fp: &str) -> Option<FileFacts> {
+        if !self.fresh {
+            self.ensure_preloaded();
+            if let Some(f) =
+                self.preloaded_facts
+                    .remove(&(path.to_string(), sha.to_string(), fp.to_string()))
+            {
+                return Some(f);
+            }
+        }
+        let lang = ts::lang_cache_key(path)?;
+        let b = self.global_cache()?.facts(lang, sha, fp)?;
+        count_deserialized(1);
+        let parsed: FileFacts = serde_json::from_slice(&b).ok()?;
+        // Promote into L1 on commit without rewriting the L2 blob.
+        self.pending_facts
+            .push((path.into(), sha.into(), fp.into(), b));
+        self.touched_global_facts
+            .push((lang, sha.into(), fp.into()));
+        self.global_hits += 1;
+        Some(parsed)
+    }
+    fn put_facts(&mut self, path: &str, sha: &str, fp: &str, facts: &FileFacts) {
+        count_parsed(1);
+        if let Ok(b) = serde_json::to_vec(facts) {
+            if global_facts_path(&self.db).is_some()
+                && let Some(lang) = ts::lang_cache_key(path)
+            {
+                self.pending_global_facts
+                    .push((lang, sha.into(), fp.into(), b.clone()));
+            }
+            self.pending_facts
+                .push((path.into(), sha.into(), fp.into(), b));
+        }
+    }
+    fn macros(&mut self, path: &str, sha: &str) -> Option<Vec<(String, Option<bool>)>> {
+        if !self.fresh {
+            self.ensure_preloaded();
+            if let Some(m) = self
+                .preloaded_macros
+                .remove(&(path.to_string(), sha.to_string()))
+            {
+                return Some(m);
+            }
+        }
+        let _ = ts::lang_cache_key(path)?;
+        let b = self.global_cache()?.macros(sha)?;
+        let parsed: Vec<(String, Option<bool>)> = serde_json::from_slice(&b).ok()?;
+        self.pending_macros.push((path.into(), sha.into(), b));
+        self.touched_global_macros.push(sha.into());
+        self.global_hits += 1;
+        Some(parsed)
+    }
+    fn put_macros(&mut self, path: &str, sha: &str, macros: &[(String, Option<bool>)]) {
+        if let Ok(b) = serde_json::to_vec(macros) {
+            if global_facts_path(&self.db).is_some() && ts::lang_cache_key(path).is_some() {
+                self.pending_global_macros.push((sha.into(), b.clone()));
+            }
+            self.pending_macros.push((path.into(), sha.into(), b));
+        }
+    }
+}

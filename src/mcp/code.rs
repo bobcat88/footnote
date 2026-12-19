@@ -1,21 +1,7 @@
 //! The code-graph tools of the MCP server: `footnote_code` and the code side of `footnote_find`.
 
-struct CountingWriter(usize);
-
-impl std::io::Write for CountingWriter {
-    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
-        self.0 += buf.len();
-        Ok(buf.len())
-    }
-    fn flush(&mut self) -> std::io::Result<()> {
-        Ok(())
-    }
-}
-
-fn serialized_len(v: &Value) -> usize {
-    let mut w = CountingWriter(0);
-    serde_json::to_writer(&mut w, v).map(|()| w.0).unwrap_or(0)
-}
+#[cfg(feature = "code")]
+use footnote_code::read::serialized_len;
 
 use super::{
     Connection, Context, MAX_FILTER, MAX_RESPONSE, Path, PathBuf, Result, Value, app, bail,
@@ -905,10 +891,7 @@ fn glob_to_regex(pat: &str) -> Result<regex::Regex> {
 
 #[cfg(feature = "code")]
 fn is_git_component(seg: &std::ffi::OsStr) -> bool {
-    let s = seg.to_string_lossy();
-    let name = s.split(':').next().unwrap_or(&s);
-    let name = name.trim_end_matches(['.', ' ']).to_ascii_lowercase();
-    name == ".git" || name == "git~1"
+    footnote_code::read::is_git_segment(&seg.to_string_lossy())
 }
 
 #[cfg(feature = "code")]
@@ -2281,7 +2264,7 @@ other
                 std::fs::write(sub.join(format!("f{i:02}.txt")), body).unwrap();
             }
         }
-        std::fs::write(dir.path().join("bin.dat"), b"hit_qq  ").unwrap();
+        std::fs::write(dir.path().join("bin.dat"), b"hit_qq\x00\x00").unwrap();
         let pats = [
             "hit_qq".to_string(),
             r"other\z".to_string(),

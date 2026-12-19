@@ -1,0 +1,978 @@
+use super::*;
+
+#[test]
+fn iso_utc_formats_known_instants() {
+    assert_eq!(iso_utc(0), "1970-01-01T00:00:00Z");
+    assert_eq!(iso_utc(951_782_400), "2000-02-29T00:00:00Z");
+    assert_eq!(iso_utc(1_795_860_245), "2026-11-28T10:04:05Z");
+}
+
+/// #286: files the parser never reads do not count as "without facts", so they cannot push every edit to the background.
+#[test]
+fn files_the_parser_never_reads_are_not_waited_for() {
+    let t = tempfile::tempdir().unwrap();
+    let big = vec![b'#'; usize::try_from(ts::MAX_FILE).unwrap() + 1];
+    let mut docs = Vec::new();
+    let mut add = |name: String, bytes: &[u8]| {
+        std::fs::write(t.path().join(&name), bytes).unwrap();
+        docs.push((name, DocKind::Compiler, "sha".to_string(), String::new()));
+    };
+    for i in 0..3 {
+        add(format!("big{i}.py"), &big);
+        add(format!("other{i}.kt"), b"fun a() {}");
+    }
+    add(
+        "small.py".into(),
+        b"x = 1
+",
+    );
+    assert_eq!(
+        unparsed(
+            t.path(),
+            &docs,
+            &HashMap::new(),
+            ts::MAX_FILES,
+            ts::MAX_TOTAL_BYTES,
+            |_, _| false
+        ),
+        1
+    );
+    assert_eq!(
+        unparsed(
+            t.path(),
+            &docs,
+            &HashMap::new(),
+            ts::MAX_FILES,
+            ts::MAX_TOTAL_BYTES,
+            |p, _| p == "small.py"
+        ),
+        0
+    );
+}
+
+/// #315: the parser reads only the first `MAX_FILES` files in path order; the ones past the cap never get facts.
+#[test]
+fn files_past_the_parser_cap_are_not_waited_for() {
+    let t = tempfile::tempdir().unwrap();
+    let mut docs = Vec::new();
+    for name in ["d.py", "a.py", "c.py", "b.py", "e.py"] {
+        std::fs::write(
+            t.path().join(name),
+            "x = 1
+",
+        )
+        .unwrap();
+        docs.push((
+            name.to_string(),
+            DocKind::Compiler,
+            "sha".to_string(),
+            String::new(),
+        ));
+    }
+    std::fs::write(t.path().join("a.kt"), "fun a() {}").unwrap();
+    docs.push((
+        "a.kt".into(),
+        DocKind::Compiler,
+        "sha".into(),
+        String::new(),
+    ));
+    // Cap 3 keeps a.py, b.py, c.py.
+    assert_eq!(
+        unparsed(
+            t.path(),
+            &docs,
+            &HashMap::new(),
+            3,
+            ts::MAX_TOTAL_BYTES,
+            |_, _| false
+        ),
+        3
+    );
+    assert_eq!(
+        unparsed(
+            t.path(),
+            &docs,
+            &HashMap::new(),
+            3,
+            ts::MAX_TOTAL_BYTES,
+            |p, _| p == "a.py"
+        ),
+        2
+    );
+    // d.py and e.py are past the cap: their missing facts do not count.
+    assert_eq!(
+        unparsed(
+            t.path(),
+            &docs,
+            &HashMap::new(),
+            3,
+            ts::MAX_TOTAL_BYTES,
+            |p, _| p < "d"
+        ),
+        0
+    );
+    assert_eq!(
+        unparsed(
+            t.path(),
+            &docs,
+            &HashMap::new(),
+            5,
+            ts::MAX_TOTAL_BYTES,
+            |p, _| p < "d"
+        ),
+        2
+    );
+}
+
+/// #585: files past the parser's byte budget cut never get facts, so they do not count as waiting.
+#[test]
+fn files_past_the_byte_budget_are_not_waited_for() {
+    let t = tempfile::tempdir().unwrap();
+    let mut docs = Vec::new();
+    for name in ["d.py", "a.py", "c.py", "b.py"] {
+        std::fs::write(t.path().join(name), "x = 1\n").unwrap();
+        docs.push((
+            name.to_string(),
+            DocKind::Compiler,
+            "sha".to_string(),
+            String::new(),
+        ));
+    }
+    let each = 6; // "x = 1\n"
+    // Room for two files: a.py and b.py are read, c.py and d.py are past the cut.
+    assert_eq!(
+        unparsed(t.path(), &docs, &HashMap::new(), 10, each * 2, |_, _| false),
+        2
+    );
+    assert_eq!(
+        unparsed(t.path(), &docs, &HashMap::new(), 10, each * 2, |p, _| p
+            < "c"),
+        0
+    );
+    // Room for every file: all four wait.
+    assert_eq!(
+        unparsed(t.path(), &docs, &HashMap::new(), 10, each * 4, |_, _| false),
+        4
+    );
+}
+
+/// #585 review: a size a check has just confirmed is used without a stat, so a large repository keeps its fast path,
+/// and a file the check found grown is read from disk.
+#[test]
+fn verified_sizes_stand_in_for_a_stat() {
+    let t = tempfile::tempdir().unwrap();
+    let mut docs = Vec::new();
+    for name in ["a.py", "b.py"] {
+        std::fs::write(t.path().join(name), "x = 1\n").unwrap();
+        docs.push((
+            name.to_string(),
+            DocKind::Compiler,
+            "sha".to_string(),
+            String::new(),
+        ));
+    }
+    // The stamped size of a.py fills the budget: b.py is past the cut without reading a.py's size from disk.
+    let verified = HashMap::from([("a.py".to_string(), 100)]);
+    assert_eq!(
+        unparsed(t.path(), &docs, &verified, 10, 100, |_, _| false),
+        1
+    );
+    // Not verified (the check found it moved): its size on disk leaves room for both.
+    assert_eq!(
+        unparsed(t.path(), &docs, &HashMap::new(), 10, 100, |_, _| false),
+        2
+    );
+}
+
+/// #585: the `graph` block of an answer (the MCP status) says when the parser stopped at a cap, with the build's wording.
+#[test]
+fn the_graph_block_shows_a_truncated_build() {
+    let mut f = Freshness {
+        tracked: true,
+        origin: "resolved".into(),
+        ..Freshness::default()
+    };
+    assert!(f.to_json().get("truncated").is_none());
+    f.truncated = Some("source byte budget".into());
+    assert_eq!(
+        f.to_json()["truncated"],
+        "the parser stopped at its source byte budget: later files in path order have no documents"
+    );
+}
+
+#[test]
+fn folders_include_every_parent() {
+    assert_eq!(
+        folders(["a/b/c.rs", "a/d.rs", "e.py"].into_iter()),
+        vec!["", "a", "a/b"]
+    );
+}
+
+#[test]
+fn inputs_are_manifests_configs_and_ignore_files() {
+    assert!(is_input("crates/x/Cargo.toml"));
+    assert!(is_input("tsconfig.base.json"));
+    assert!(is_input(".footnoteignore"));
+    assert!(is_input("src/.gitignore"));
+    assert!(!is_input("package.json"));
+}
+
+/// Review of #419, finding 2: a new release re-reads parser facts but keeps the precise pass's documents; a new shape of
+/// those documents drops them.
+#[test]
+fn a_new_facts_version_keeps_compiler_documents() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join("g.db");
+    let doc = scip::Document {
+        path: "src/a.rs".into(),
+        ..scip::Document::default()
+    };
+    {
+        let mut st = Store::open(&db, false).unwrap();
+        st.put_compiler(&[("src/a.rs".into(), "abc".into(), &doc)])
+            .unwrap();
+        st.c.execute("UPDATE meta SET value = 'older' WHERE key = 'version'", [])
+            .unwrap();
+    }
+    let st = Store::open(&db, false).unwrap();
+    assert!(
+        st.compiler("src/a.rs", "abc").is_some(),
+        "kept across a facts version"
+    );
+    st.c.execute(
+        "UPDATE meta SET value = 'older' WHERE key = 'compiler_version'",
+        [],
+    )
+    .unwrap();
+    drop(st);
+    let st = Store::open(&db, false).unwrap();
+    assert!(
+        st.compiler("src/a.rs", "abc").is_none(),
+        "dropped on a new shape"
+    );
+}
+
+#[test]
+fn lang_cache_key_separates_ts_tsx_and_skips_cobol() {
+    assert_eq!(ts::lang_cache_key("src/a.ts"), Some("ts"));
+    assert_eq!(ts::lang_cache_key("src/a.tsx"), Some("tsx"));
+    assert_eq!(ts::lang_cache_key("src/a.rs"), Some("rs"));
+    assert_eq!(ts::lang_cache_key("src/a.cbl"), None);
+    assert_eq!(ts::lang_cache_key("src/a.cob"), None);
+    assert_eq!(ts::lang_cache_key("README.md"), None);
+    assert!(global_facts_path(Path::new("rel.db")).is_none());
+}
+
+#[test]
+fn shared_facts_cache_reuses_across_dbs_and_promotes_to_l1() {
+    let dir = tempfile::tempdir().unwrap();
+    let root1 = dir.path().join("wt1");
+    let root2 = dir.path().join("wt2");
+    let macro_src =
+        "macro_rules! call_it {\n    ($f:ident, |$x:ident| $b:expr) => { $f(|$x| $b) };\n}\n";
+    let lib_src = "pub fn alpha() -> i32 { 1 }\n";
+    for root in [&root1, &root2] {
+        std::fs::create_dir_all(root.join("src")).unwrap();
+        std::fs::write(
+            root.join("Cargo.toml"),
+            "[package]\nname = \"demo\"\nversion = \"0.1.0\"\n",
+        )
+        .unwrap();
+        std::fs::write(root.join("src/macros.rs"), macro_src).unwrap();
+        std::fs::write(root.join("src/lib.rs"), lib_src).unwrap();
+    }
+    let files = vec!["src/macros.rs".to_string(), "src/lib.rs".to_string()];
+    let db1 = dir.path().join("wt1.db");
+    let db2 = dir.path().join("wt2.db");
+    let global = global_facts_path(&db1).unwrap();
+
+    let lib_sha = {
+        let mut s1 = Store::open(&db1, true).unwrap();
+        let p1 = ts::index_with(&root1, "demo", files.clone(), &mut s1).unwrap();
+        assert_eq!(s1.global_hits(), 0);
+        let lib_sha = p1
+            .seen
+            .iter()
+            .find(|s| s.path == "src/lib.rs")
+            .unwrap()
+            .sha
+            .clone();
+        s1.commit(&p1.seen).unwrap();
+        lib_sha
+    };
+    assert!(global.is_file(), "shared.facts-cache should be populated");
+
+    // Fresh build of a second graph (`db2`, as in a new worktree) hits L2 (macros + 2 files) and promotes into `wt2.facts`.
+    {
+        let mut s2 = Store::open(&db2, true).unwrap();
+        let p2 = ts::index_with(&root2, "demo", files.clone(), &mut s2).unwrap();
+        assert_eq!(s2.global_hits(), 3);
+        s2.commit(&p2.seen).unwrap();
+    }
+
+    // Remove L2 completely: `db2` now serves both macros and FileFacts purely from L1 (`wt2.facts`).
+    remove_sqlite_files(&global);
+    let mut s2_inc = Store::open(&db2, false).unwrap();
+    assert!(s2_inc.has_facts("src/lib.rs", &lib_sha));
+    assert_eq!(
+        s2_inc
+            .any_facts("src/lib.rs", &lib_sha)
+            .unwrap()
+            .def_names()
+            .collect::<Vec<_>>(),
+        vec!["alpha".to_string()]
+    );
+    let _ = ts::index_with(&root2, "demo", files, &mut s2_inc).unwrap();
+    assert_eq!(s2_inc.global_hits(), 0);
+}
+
+#[test]
+fn shared_facts_cache_resets_on_older_version_or_corruption_and_prunes_oldest() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().join("repo");
+    std::fs::create_dir_all(root.join("src")).unwrap();
+    std::fs::write(root.join("src/a.py"), "def a():\n    return 1\n").unwrap();
+    let files = vec!["src/a.py".to_string()];
+    let db1 = dir.path().join("g1.db");
+    let db2 = dir.path().join("g2.db");
+    let global = global_facts_path(&db1).unwrap();
+    {
+        let mut s1 = Store::open(&db1, true).unwrap();
+        let p1 = ts::index_with(&root, "demo", files.clone(), &mut s1).unwrap();
+        s1.commit(&p1.seen).unwrap();
+    }
+
+    // Older meta version drops stale L2 rows instead of reusing them.
+    {
+        let c = Connection::open(&global).unwrap();
+        c.execute("UPDATE meta SET value = 'older' WHERE key = 'version'", [])
+            .unwrap();
+    }
+    {
+        let mut s2 = Store::open(&db2, true).unwrap();
+        let p2 = ts::index_with(&root, "demo", files.clone(), &mut s2).unwrap();
+        assert_eq!(s2.global_hits(), 0);
+        s2.commit(&p2.seen).unwrap();
+    }
+
+    // Corrupt bytes in shared.facts-cache recover cleanly on open.
+    drop(std::fs::write(&global, b"not a sqlite db"));
+    let mut s3 = Store::open(&db2, true).unwrap();
+    let p3 = ts::index_with(&root, "demo", files, &mut s3).unwrap();
+    assert_eq!(s3.global_hits(), 0);
+    s3.commit(&p3.seen).unwrap();
+    assert!(s3.global.is_some());
+
+    // Pruning drops the oldest `last_used` rows down to `max_rows`.
+    let c = &mut s3.global.as_mut().unwrap().c;
+    {
+        let tx = c.transaction().unwrap();
+        tx.execute("DELETE FROM facts", []).unwrap();
+        for i in 0..5 {
+            tx.execute(
+                    "INSERT INTO facts(lang, sha, fp, body, last_used) VALUES('py', ?1, 'fp0', X'7B7D', ?2)",
+                    params![format!("s{i}"), i + 1],
+                )
+                .unwrap();
+        }
+        GlobalCache::prune_table(&tx, "facts", 3, 4).unwrap();
+        tx.commit().unwrap();
+    }
+    let shas: Vec<String> = {
+        let mut q = c
+            .prepare("SELECT sha FROM facts ORDER BY last_used ASC")
+            .unwrap();
+        q.query_map([], |r| r.get(0))
+            .unwrap()
+            .collect::<rusqlite::Result<_>>()
+            .unwrap()
+    };
+    assert_eq!(shas, vec!["s2", "s3", "s4"]);
+}
+
+#[test]
+fn cpp_grammar_change_invalidates_unchanged_sources() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().join("demo");
+    std::fs::create_dir_all(&root).unwrap();
+    std::fs::write(root.join("a.cpp"), "void hello() {}").unwrap();
+    let db = dir.path().join("g.db");
+    crate::index_parser(&root, &db).unwrap();
+    let c = Connection::open(&db).unwrap();
+    let enabled = ts::cpp_plugin::language().is_some();
+    c.execute(
+        "INSERT OR REPLACE INTO meta VALUES('lang_cpp', ?1)",
+        [(!enabled).to_string()],
+    )
+    .unwrap();
+    drop(c);
+    assert!(read_old(&db).unwrap().is_none());
+    let (summary, _) = crate::index_fast(&root, &db).unwrap();
+    assert_eq!(summary["files"], usize::from(enabled));
+    let c = Connection::open(&db).unwrap();
+    assert_eq!(meta(&c, "lang_cpp"), Some(enabled.to_string()));
+}
+
+/// #420 item 3: a sync opens the old graph once, however many files ask for their old symbols.
+#[test]
+fn the_old_graph_is_opened_once_per_sync() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().join("demo");
+    std::fs::create_dir_all(&root).unwrap();
+    std::fs::write(root.join("pyproject.toml"), "[project]\nname = \"demo\"\n").unwrap();
+    for f in ["a.py", "b.py", "c.py"] {
+        std::fs::write(
+            root.join(f),
+            format!("def f_{}():\n    return 1\n", &f[..1]),
+        )
+        .unwrap();
+    }
+    let db = dir.path().join("g.db");
+    crate::index_parser(&root, &db).unwrap();
+    let before = GRAPH_OPENS.with(std::cell::Cell::get);
+    let old = read_old(&db).unwrap().unwrap();
+    for f in ["a.py", "b.py", "c.py", "a.py"] {
+        assert!(!old.symbols_in(f).is_empty(), "{f}");
+    }
+    assert_eq!(GRAPH_OPENS.with(std::cell::Cell::get) - before, 1);
+    old.close();
+    assert!(
+        old.symbols_in("a.py").is_empty(),
+        "closed before the graph is replaced"
+    );
+}
+
+fn small_py_graph() -> (tempfile::TempDir, PathBuf, PathBuf) {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().join("demo");
+    std::fs::create_dir_all(&root).unwrap();
+    std::fs::write(root.join("pyproject.toml"), "[project]\nname = \"demo\"\n").unwrap();
+    std::fs::write(root.join("a.py"), "def alpha():\n    return 1\n").unwrap();
+    std::fs::write(
+        root.join("b.py"),
+        "from a import alpha\n\ndef beta():\n    return alpha()\n",
+    )
+    .unwrap();
+    let db = dir.path().join("g.db");
+    crate::index_parser(&root, &db).unwrap();
+    (dir, root, db)
+}
+
+fn phases_since(mark: usize) -> Vec<(&'static str, Duration)> {
+    PHASES.with(|p| p.borrow()[mark..].to_vec())
+}
+
+fn phase_mark() -> usize {
+    PHASES.with(|p| p.borrow().len())
+}
+
+/// #510: a dirty query checks the disk once across `reconcile` and `try_sync`.
+#[test]
+fn a_dirty_query_checks_the_disk_once() {
+    let (_dir, root, db) = small_py_graph();
+    std::fs::write(root.join("a.py"), "def alpha():\n    return 2\n").unwrap();
+    forget_check(&db);
+    let mark = phase_mark();
+    let r = reconcile(&root, &db, 32, Duration::from_secs(2)).unwrap();
+    assert!(matches!(r, Reconciled::Synced(_)), "{r:?}");
+    let ps = phases_since(mark);
+    let checks = ps.iter().filter(|(n, _)| *n == "check").count();
+    let facts = ps.iter().filter(|(n, _)| *n == "facts").count();
+    assert_eq!(checks, 1, "expected 1 check, got phases: {ps:?}");
+    assert_eq!(facts, 1, "expected 1 facts phase, got phases: {ps:?}");
+}
+
+/// #510: if another writer replaces the graph before `GraphLock` is acquired, the pre-lock check is discarded.
+#[test]
+fn a_graph_replaced_after_the_check_is_checked_again() {
+    let (_dir, root, db) = small_py_graph();
+    std::fs::write(root.join("a.py"), "def alpha():\n    return 2\n").unwrap();
+    forget_check(&db);
+    let pre = checked(&db).unwrap();
+    assert_eq!(pre.freshness.changed(), 1);
+    sync(&root, &db).unwrap();
+    let mark = phase_mark();
+    let v = try_sync_with_freshness(&root, &db, Some(pre))
+        .unwrap()
+        .unwrap();
+    assert_eq!(v["sync"], "nothing changed", "{v}");
+    let names: Vec<&str> = phases_since(mark).into_iter().map(|(n, _)| n).collect();
+    assert_eq!(names, vec!["check"]);
+}
+
+#[derive(Debug, PartialEq, Eq)]
+struct GraphSnapshot {
+    files: Vec<(String, String)>,
+    symbols: Vec<(String, String, i64)>,
+    docs: Vec<(String, String, String, String)>,
+}
+
+fn graph_snapshot(db: &Path) -> GraphSnapshot {
+    let c = Connection::open_with_flags(db, OpenFlags::SQLITE_OPEN_READ_ONLY).unwrap();
+    let files = {
+        let mut q = c
+            .prepare("SELECT path, sha256 FROM files ORDER BY path")
+            .unwrap();
+        q.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))
+            .unwrap()
+            .collect::<rusqlite::Result<Vec<_>>>()
+            .unwrap()
+    };
+    let symbols = {
+        let mut q = c
+                .prepare(
+                    "SELECT f.path, s.scip, s.line FROM symbols s JOIN files f ON f.id = s.file_id ORDER BY f.path, s.scip, s.line",
+                )
+                .unwrap();
+        q.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
+            .unwrap()
+            .collect::<rusqlite::Result<Vec<_>>>()
+            .unwrap()
+    };
+    let docs = {
+        let mut q = c
+            .prepare("SELECT path, kind, sha256, digest FROM docs ORDER BY path")
+            .unwrap();
+        q.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))
+            .unwrap()
+            .collect::<rusqlite::Result<Vec<_>>>()
+            .unwrap()
+    };
+    GraphSnapshot {
+        files,
+        symbols,
+        docs,
+    }
+}
+
+#[test]
+fn incremental_sync_matches_clean_rebuild_across_edits_renames_and_deletions() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().join("demo");
+    std::fs::create_dir_all(&root).unwrap();
+    std::fs::write(root.join("pyproject.toml"), "[project]\nname = \"demo\"\n").unwrap();
+    std::fs::write(root.join("a.py"), "def alpha():\n    return 1\n").unwrap();
+    std::fs::write(
+        root.join("b.py"),
+        "from a import alpha\n\ndef beta():\n    return alpha()\n",
+    )
+    .unwrap();
+    std::fs::write(root.join("c.py"), "def gamma():\n    return 3\n").unwrap();
+    let db_inc = dir.path().join("inc.db");
+    crate::index_parser(&root, &db_inc).unwrap();
+
+    // Edit a.py, rename b.py -> b_moved.py, delete c.py, add d.py.
+    std::fs::write(root.join("a.py"), "def alpha():\n    return 42\n").unwrap();
+    std::fs::rename(root.join("b.py"), root.join("b_moved.py")).unwrap();
+    std::fs::remove_file(root.join("c.py")).unwrap();
+    std::fs::write(
+        root.join("d.py"),
+        "from b_moved import beta\n\ndef delta():\n    return beta()\n",
+    )
+    .unwrap();
+
+    let v = sync(&root, &db_inc).unwrap();
+    assert_eq!(v["sync"], "incremental", "{v}");
+
+    let db_clean = dir.path().join("clean.db");
+    crate::index_parser(&root, &db_clean).unwrap();
+    assert_eq!(graph_snapshot(&db_inc), graph_snapshot(&db_clean));
+}
+
+#[test]
+fn incremental_sync_recovers_from_corrupt_facts_caches() {
+    let (_dir, root, db) = small_py_graph();
+    std::fs::write(facts_path(&db), b"corrupt sqlite bytes").unwrap();
+    if let Some(g) = global_facts_path(&db) {
+        std::fs::write(g, b"corrupt global bytes").unwrap();
+    }
+    std::fs::write(root.join("a.py"), "def alpha():\n    return 99\n").unwrap();
+    let v = sync(&root, &db).unwrap();
+    assert_eq!(v["sync"], "incremental", "{v}");
+    let db_clean = root.parent().unwrap().join("clean.db");
+    crate::index_parser(&root, &db_clean).unwrap();
+    assert_eq!(graph_snapshot(&db), graph_snapshot(&db_clean));
+}
+
+#[test]
+fn try_sync_respects_lock_contention_and_resumes_after_unlock() {
+    let (_dir, root, db) = small_py_graph();
+    std::fs::write(root.join("a.py"), "def alpha():\n    return 7\n").unwrap();
+    forget_check(&db);
+    let held = lock(&db).unwrap();
+    assert!(
+        try_sync(&root, &db).unwrap().is_none(),
+        "try_sync must skip while GraphLock is held"
+    );
+    drop(held);
+    let v = try_sync(&root, &db).unwrap().unwrap();
+    assert_eq!(v["sync"], "incremental", "{v}");
+}
+
+#[test]
+fn schema_version_invalidation_forces_full_then_rebuilds_cleanly() {
+    let (_dir, root, db) = small_py_graph();
+    {
+        let c = Connection::open(facts_path(&db)).unwrap();
+        c.execute(
+            "UPDATE meta SET value = 'stale-v0' WHERE key = 'version'",
+            [],
+        )
+        .unwrap();
+    }
+    std::fs::write(root.join("a.py"), "def alpha():\n    return 11\n").unwrap();
+    forget_check(&db);
+    assert!(!Store::facts_current(&db));
+    let inline = try_sync(&root, &db).unwrap().unwrap();
+    assert_eq!(inline["sync"], NEEDS_FULL, "{inline}");
+
+    let bg = sync(&root, &db).unwrap();
+    assert_eq!(bg["sync"], "incremental", "{bg}");
+    assert!(Store::facts_current(&db));
+    let db_clean = root.parent().unwrap().join("clean.db");
+    crate::index_parser(&root, &db_clean).unwrap();
+    assert_eq!(graph_snapshot(&db), graph_snapshot(&db_clean));
+}
+
+/// #510: an in-place restamp in the same filesystem clock tick still invalidates the carried check via `stamped_at`.
+#[test]
+fn a_graph_restamped_in_the_same_tick_is_checked_again() {
+    let (_dir, root, db) = small_py_graph();
+    std::fs::write(root.join("a.py"), "def alpha():\n    return 2\n").unwrap();
+    forget_check(&db);
+    let pre = checked(&db).unwrap();
+    let prev_mtime = pre.graph.mtime.unwrap();
+    let prev_stamped = pre.graph.stamped_at.as_deref().unwrap().to_string();
+    let next_stamped = prev_stamped
+        .parse::<i64>()
+        .unwrap()
+        .saturating_add(1)
+        .to_string();
+    {
+        let c = Connection::open(&db).unwrap();
+        c.execute(
+            "UPDATE meta SET value = ?1 WHERE key = 'stamped_at'",
+            [&next_stamped],
+        )
+        .unwrap();
+    }
+    std::fs::OpenOptions::new()
+        .write(true)
+        .open(&db)
+        .unwrap()
+        .set_modified(prev_mtime)
+        .unwrap();
+    assert_eq!(db_mtime(&db), pre.graph.mtime);
+    let mark = phase_mark();
+    let v = try_sync_with_freshness(&root, &db, Some(pre))
+        .unwrap()
+        .unwrap();
+    assert_eq!(v["sync"], "incremental", "{v}");
+    let checks = phases_since(mark)
+        .iter()
+        .filter(|(n, _)| *n == "check")
+        .count();
+    assert_eq!(checks, 1);
+}
+
+/// #510: a carried clean check is never trusted under the lock.
+#[test]
+fn a_carried_clean_check_is_never_trusted() {
+    let (_dir, root, db) = small_py_graph();
+    forget_check(&db);
+    let pre = checked(&db).unwrap();
+    assert!(pre.freshness.clean());
+    std::fs::write(root.join("a.py"), "def alpha():\n    return 3\n").unwrap();
+    let mark = phase_mark();
+    let v = try_sync_with_freshness(&root, &db, Some(pre))
+        .unwrap()
+        .unwrap();
+    assert_eq!(v["sync"], "incremental", "{v}");
+    let checks = phases_since(mark)
+        .iter()
+        .filter(|(n, _)| *n == "check")
+        .count();
+    assert_eq!(checks, 1);
+}
+
+#[test]
+#[ignore = "benchmark: set FOOTNOTE_RUN_BENCHES=1 to run"]
+fn bench_dirty_query_510() {
+    if std::env::var_os("FOOTNOTE_RUN_BENCHES").is_none_or(|v| v != "1") {
+        return;
+    }
+    if cfg!(debug_assertions) {
+        eprintln!("bench_dirty_query_510: skipped in debug build; run with --release");
+        return;
+    }
+    let n_files: usize = std::env::var("FOOTNOTE_SYNC_BENCH_FILES")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(2400)
+        .max(2);
+    let dir = match std::env::var_os("FOOTNOTE_BENCH_WORK_DIR") {
+        Some(base) => tempfile::tempdir_in(base).unwrap(),
+        None => tempfile::tempdir().unwrap(),
+    };
+    let root = dir.path().join("repo");
+    std::fs::create_dir_all(&root).unwrap();
+    std::fs::write(root.join("pyproject.toml"), "[project]\nname = \"bench\"\n").unwrap();
+    let per_dir = 50usize;
+    for i in 0..n_files {
+        let d = root.join(format!("m{}", i / per_dir));
+        if i % per_dir == 0 {
+            std::fs::create_dir_all(&d).unwrap();
+        }
+        let next = (i + 1) % n_files;
+        let body = format!(
+            "from m{}.f{next} import fn_{next}\n\ndef fn_{i}(x):\n    return fn_{next}(x + 1)\n",
+            next / per_dir
+        );
+        std::fs::write(d.join(format!("f{i}.py")), body).unwrap();
+    }
+    let git_ok = std::process::Command::new("git")
+        .args(["init", "-q"])
+        .current_dir(&root)
+        .output()
+        .is_ok_and(|o| o.status.success());
+    let listing = if git_ok {
+        let _ = std::process::Command::new("git")
+            .args(["add", "."])
+            .current_dir(&root)
+            .output();
+        "git"
+    } else {
+        "walker"
+    };
+    // Avoid racy timestamps on the 2,399 unchanged files so `check` does not re-hash the entire tree.
+    std::thread::sleep(Duration::from_nanos(
+        u64::try_from(RACY_NS).unwrap_or(3_000_000_000) + 100_000_000,
+    ));
+    let db = dir.path().join("graph.db");
+    crate::index_parser(&root, &db).unwrap();
+
+    #[derive(Default)]
+    struct Sample {
+        check: f64,
+        snapshot: f64,
+        facts: f64,
+        write: f64,
+        replace: f64,
+        other: f64,
+        total: f64,
+    }
+
+    let edit_target = root.join("m0/f0.py");
+    let mut iter_seq = 1usize;
+    let mut run_arm = |after: bool| -> Sample {
+        iter_seq += 1;
+        let body =
+            format!("from m0.f1 import fn_1\n\ndef fn_0(x):\n    return fn_1(x + {iter_seq})\n");
+        std::fs::write(&edit_target, body).unwrap();
+        forget_check(&db);
+        PHASES.with(|p| p.borrow_mut().clear());
+        let t0 = Instant::now();
+        if after {
+            let r = reconcile(&root, &db, 32, Duration::from_secs(2)).unwrap();
+            match r {
+                Reconciled::Synced(v) => {
+                    assert_eq!(v["sync"], "incremental", "{v}");
+                    assert_eq!(v["changed"], 1, "{v}");
+                }
+                other => panic!("expected Synced, got {other:?}"),
+            }
+        } else {
+            let c = checked(&db).unwrap();
+            assert_eq!(c.freshness.changed(), 1);
+            let v = try_sync_with_freshness(&root, &db, None).unwrap().unwrap();
+            assert_eq!(v["sync"], "incremental", "{v}");
+            assert_eq!(v["changed"], 1, "{v}");
+        }
+        let total = t0.elapsed().as_secs_f64() * 1000.0;
+        let ps = PHASES.with(|p| p.borrow().clone());
+        let checks = ps.iter().filter(|(n, _)| *n == "check").count();
+        assert_eq!(checks, if after { 1 } else { 2 }, "phases={ps:?}");
+        let sum = |name: &str| -> f64 {
+            ps.iter()
+                .filter(|(n, _)| *n == name)
+                .map(|(_, d)| d.as_secs_f64() * 1000.0)
+                .sum()
+        };
+        let check = sum("check");
+        let snapshot = sum("snapshot");
+        let facts = sum("facts");
+        let write = sum("write");
+        let replace = sum("replace");
+        let other = (total - (check + snapshot + facts + write + replace)).max(0.0);
+        Sample {
+            check,
+            snapshot,
+            facts,
+            write,
+            replace,
+            other,
+            total,
+        }
+    };
+
+    let warmups = 2usize;
+    let pairs = 15usize;
+    for w in 0..warmups {
+        if w % 2 == 0 {
+            let _ = run_arm(false);
+            let _ = run_arm(true);
+        } else {
+            let _ = run_arm(true);
+            let _ = run_arm(false);
+        }
+    }
+    let mut before_samples = Vec::with_capacity(pairs);
+    let mut after_samples = Vec::with_capacity(pairs);
+    let mut deltas = Vec::with_capacity(pairs);
+    for p in 0..pairs {
+        let (b, a) = if p % 2 == 0 {
+            let b = run_arm(false);
+            let a = run_arm(true);
+            (b, a)
+        } else {
+            let a = run_arm(true);
+            let b = run_arm(false);
+            (b, a)
+        };
+        deltas.push(a.total - b.total);
+        before_samples.push(b);
+        after_samples.push(a);
+    }
+
+    let stats = |mut v: Vec<f64>| -> (f64, f64, f64) {
+        v.sort_by(f64::total_cmp);
+        let mid = v.len() / 2;
+        let med = if v.len() % 2 == 1 {
+            v[mid]
+        } else {
+            (v[mid - 1] + v[mid]) / 2.0
+        };
+        (med, v[0], v[v.len() - 1])
+    };
+    let fmt_phase = |samples: &[Sample], f: fn(&Sample) -> f64| -> String {
+        let (med, lo, hi) = stats(samples.iter().map(f).collect());
+        format!("{med:.2} ({lo:.2}..{hi:.2})")
+    };
+    let (b_med, _, _) = stats(before_samples.iter().map(|s| s.total).collect());
+    let (a_med, _, _) = stats(after_samples.iter().map(|s| s.total).collect());
+    let (d_med, _, _) = stats(deltas);
+    let pct = if b_med > 0.0 {
+        d_med / b_med * 100.0
+    } else {
+        0.0
+    };
+    let cpus = std::thread::available_parallelism().map_or(1, usize::from);
+    eprintln!(
+        "bench_dirty_query_510 files={n_files} changed=1 pairs={pairs} listing={listing} fs={} cpus={cpus}",
+        dir.path().display()
+    );
+    eprintln!(
+        "phase_ms after:  check={} snapshot={} facts={} write={} replace={} other={} total={}",
+        fmt_phase(&after_samples, |s| s.check),
+        fmt_phase(&after_samples, |s| s.snapshot),
+        fmt_phase(&after_samples, |s| s.facts),
+        fmt_phase(&after_samples, |s| s.write),
+        fmt_phase(&after_samples, |s| s.replace),
+        fmt_phase(&after_samples, |s| s.other),
+        fmt_phase(&after_samples, |s| s.total),
+    );
+    eprintln!(
+        "phase_ms before: check={}(x2) snapshot={} facts={} write={} replace={} other={} total={}",
+        fmt_phase(&before_samples, |s| s.check),
+        fmt_phase(&before_samples, |s| s.snapshot),
+        fmt_phase(&before_samples, |s| s.facts),
+        fmt_phase(&before_samples, |s| s.write),
+        fmt_phase(&before_samples, |s| s.replace),
+        fmt_phase(&before_samples, |s| s.other),
+        fmt_phase(&before_samples, |s| s.total),
+    );
+    eprintln!(
+        "reconcile+try_sync ms: before={b_med:.2} after={a_med:.2} paired_delta_median={d_med:+.2} ({pct:+.1}%)"
+    );
+}
+
+#[cfg(test)]
+mod carry_overflow_tests {
+    use super::*;
+
+    #[test]
+    fn carry_saturates_extreme_i32_ranges() {
+        let known = scip::Document {
+            path: "a.rs".into(),
+            occurrences: vec![scip::Occurrence {
+                range: [i32::MIN, 0, i32::MIN, 1],
+                symbol: "demo 0.1.0 f().".into(),
+                roles: scip::DEFINITION,
+                enclosing: None,
+                ..Default::default()
+            }],
+            symbols: vec![scip::Symbol {
+                symbol: "demo 0.1.0 f().".into(),
+                display_name: "f".into(),
+                signature: "fn f()".into(),
+            }],
+            ..Default::default()
+        };
+        let parsed = scip::Document {
+            path: "a.rs".into(),
+            occurrences: vec![scip::Occurrence {
+                range: [i32::MAX, 0, i32::MAX, 1],
+                symbol: "local 0".into(),
+                roles: scip::DEFINITION,
+                enclosing: None,
+                ..Default::default()
+            }],
+            symbols: vec![],
+            ..Default::default()
+        };
+        let mut mapped = HashMap::new();
+        mapped.insert("local 0".into(), "demo 0.1.0 f().".into());
+        let mut keep = HashMap::new();
+        keep.insert("demo 0.1.0 f().".into(), "f".into());
+        let _ = carry(&known, &mapped, &keep, Some(&parsed), "fn f() {}");
+    }
+
+    #[test]
+    fn is_input_recognizes_nested_gitignore() {
+        assert!(is_input(".gitignore"));
+        assert!(is_input("sub/.gitignore"));
+        assert!(is_input("a/b/.footnoteignore"));
+    }
+
+    #[test]
+    fn sync_removes_newly_ignored_files_after_ignore_edit() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(dir.path().join("src")).unwrap();
+        std::fs::write(dir.path().join("src/a.rs"), "pub fn a() {}\n").unwrap();
+        std::fs::write(dir.path().join("src/b.rs"), "pub fn b() {}\n").unwrap();
+        std::fs::write(dir.path().join(".footnoteignore"), "").unwrap();
+        let db = dir.path().join(".footnote.db");
+        crate::index_fast(dir.path(), &db).unwrap();
+
+        std::fs::write(dir.path().join(".footnoteignore"), "src/b.rs\n").unwrap();
+        sync(dir.path(), &db).unwrap();
+
+        let c = rusqlite::Connection::open(&db).unwrap();
+        let files: Vec<String> = c
+            .prepare("SELECT path FROM files ORDER BY path")
+            .unwrap()
+            .query_map([], |r| r.get(0))
+            .unwrap()
+            .collect::<rusqlite::Result<_>>()
+            .unwrap();
+        assert_eq!(files, vec!["src/a.rs"]);
+        let docs: Vec<String> = c
+            .prepare("SELECT path FROM docs ORDER BY path")
+            .unwrap()
+            .query_map([], |r| r.get(0))
+            .unwrap()
+            .collect::<rusqlite::Result<_>>()
+            .unwrap();
+        assert_eq!(docs, vec!["src/a.rs"]);
+    }
+}
