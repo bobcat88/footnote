@@ -420,6 +420,7 @@ pub fn prompt_tags(c: &Connection, prompt: &str) -> Result<Vec<String>> {
 
 /// What one pass over the live memories of a scope yields: the chunk ids recall may rank (see [`candidates`]) plus the
 /// scope-wide facts recall scores with, so recall does not scan the same rows again (#477).
+#[derive(Clone)]
 pub struct CandidatePool {
     /// Chunk ids recall may rank.
     pub ids: std::collections::HashSet<i64>,
@@ -427,6 +428,204 @@ pub struct CandidatePool {
     pub newest: Option<String>,
     /// Number of live memories of the scope, whatever the tags.
     pub memories: i64,
+}
+
+const MAX_CANDIDATE_POOLS: usize = 64;
+const MAX_CONN_CHECKS: usize = 8;
+
+const CANDIDATE_GEN_BASE_TRIGGERS: [&str; 9] = [
+    "trg_cand_gen_mem_ins",
+    "trg_cand_gen_mem_upd",
+    "trg_cand_gen_mem_del",
+    "trg_cand_gen_src_ins",
+    "trg_cand_gen_src_upd",
+    "trg_cand_gen_src_del",
+    "trg_cand_gen_chk_ins",
+    "trg_cand_gen_chk_upd",
+    "trg_cand_gen_chk_del",
+];
+
+const CANDIDATE_GEN_TAG_TRIGGERS: [&str; 3] = [
+    "trg_cand_gen_tag_ins",
+    "trg_cand_gen_tag_upd",
+    "trg_cand_gen_tag_del",
+];
+
+const CANDIDATE_GEN_BASE: &str = "\
+CREATE TABLE IF NOT EXISTS memory_candidate_generation(id INTEGER PRIMARY KEY CHECK(id=1), gen INTEGER NOT NULL DEFAULT 0, instance_id INTEGER NOT NULL DEFAULT 0);
+INSERT OR IGNORE INTO memory_candidate_generation(id,gen,instance_id) VALUES(1,0,abs(random()));
+CREATE TRIGGER IF NOT EXISTS trg_cand_gen_mem_ins AFTER INSERT ON memories BEGIN
+    INSERT INTO memory_candidate_generation(id,gen,instance_id) VALUES(1,1,abs(random())) ON CONFLICT(id) DO UPDATE SET gen=gen+1;
+END;
+CREATE TRIGGER IF NOT EXISTS trg_cand_gen_mem_upd AFTER UPDATE OF scope,observed_at,kind,source_id ON memories BEGIN
+    INSERT INTO memory_candidate_generation(id,gen,instance_id) VALUES(1,1,abs(random())) ON CONFLICT(id) DO UPDATE SET gen=gen+1;
+END;
+CREATE TRIGGER IF NOT EXISTS trg_cand_gen_mem_del AFTER DELETE ON memories BEGIN
+    INSERT INTO memory_candidate_generation(id,gen,instance_id) VALUES(1,1,abs(random())) ON CONFLICT(id) DO UPDATE SET gen=gen+1;
+END;
+CREATE TRIGGER IF NOT EXISTS trg_cand_gen_src_ins AFTER INSERT ON sources BEGIN
+    INSERT INTO memory_candidate_generation(id,gen,instance_id) VALUES(1,1,abs(random())) ON CONFLICT(id) DO UPDATE SET gen=gen+1;
+END;
+CREATE TRIGGER IF NOT EXISTS trg_cand_gen_src_upd AFTER UPDATE OF status ON sources BEGIN
+    INSERT INTO memory_candidate_generation(id,gen,instance_id) VALUES(1,1,abs(random())) ON CONFLICT(id) DO UPDATE SET gen=gen+1;
+END;
+CREATE TRIGGER IF NOT EXISTS trg_cand_gen_src_del AFTER DELETE ON sources BEGIN
+    INSERT INTO memory_candidate_generation(id,gen,instance_id) VALUES(1,1,abs(random())) ON CONFLICT(id) DO UPDATE SET gen=gen+1;
+END;
+CREATE TRIGGER IF NOT EXISTS trg_cand_gen_chk_ins AFTER INSERT ON chunks BEGIN
+    INSERT INTO memory_candidate_generation(id,gen,instance_id) VALUES(1,1,abs(random())) ON CONFLICT(id) DO UPDATE SET gen=gen+1;
+END;
+CREATE TRIGGER IF NOT EXISTS trg_cand_gen_chk_upd AFTER UPDATE OF source_id ON chunks BEGIN
+    INSERT INTO memory_candidate_generation(id,gen,instance_id) VALUES(1,1,abs(random())) ON CONFLICT(id) DO UPDATE SET gen=gen+1;
+END;
+CREATE TRIGGER IF NOT EXISTS trg_cand_gen_chk_del AFTER DELETE ON chunks BEGIN
+    INSERT INTO memory_candidate_generation(id,gen,instance_id) VALUES(1,1,abs(random())) ON CONFLICT(id) DO UPDATE SET gen=gen+1;
+END;";
+
+const CANDIDATE_GEN_TAGS: &str = "\
+CREATE TRIGGER IF NOT EXISTS trg_cand_gen_tag_ins AFTER INSERT ON memory_tags BEGIN
+    INSERT INTO memory_candidate_generation(id,gen,instance_id) VALUES(1,1,abs(random())) ON CONFLICT(id) DO UPDATE SET gen=gen+1;
+END;
+CREATE TRIGGER IF NOT EXISTS trg_cand_gen_tag_upd AFTER UPDATE OF source_id,tag ON memory_tags BEGIN
+    INSERT INTO memory_candidate_generation(id,gen,instance_id) VALUES(1,1,abs(random())) ON CONFLICT(id) DO UPDATE SET gen=gen+1;
+END;
+CREATE TRIGGER IF NOT EXISTS trg_cand_gen_tag_del AFTER DELETE ON memory_tags BEGIN
+    INSERT INTO memory_candidate_generation(id,gen,instance_id) VALUES(1,1,abs(random())) ON CONFLICT(id) DO UPDATE SET gen=gen+1;
+END;";
+
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+struct CandidateCacheKey {
+    db_path: String,
+    app_id: i64,
+    scope: Option<String>,
+    tags: Vec<String>,
+}
+
+struct CandidateCacheEntry {
+    used: u64,
+    instance_id: i64,
+    generation: i64,
+    conn_checks: Vec<(u32, i64, i64, u64)>,
+    pool: std::sync::Arc<CandidatePool>,
+}
+
+#[derive(Default)]
+struct CandidateCache {
+    tick: u64,
+    entries: HashMap<CandidateCacheKey, CandidateCacheEntry>,
+}
+
+static CANDIDATE_CACHE: std::sync::OnceLock<std::sync::Mutex<CandidateCache>> =
+    std::sync::OnceLock::new();
+static NEXT_CONN_TOKEN: std::sync::atomic::AtomicU32 =
+    std::sync::atomic::AtomicU32::new(0x4000_0001);
+
+fn candidate_cache() -> &'static std::sync::Mutex<CandidateCache> {
+    CANDIDATE_CACHE.get_or_init(|| std::sync::Mutex::new(CandidateCache::default()))
+}
+
+fn next_conn_token() -> u32 {
+    use std::sync::atomic::Ordering;
+    loop {
+        let cur = NEXT_CONN_TOKEN.load(Ordering::Relaxed);
+        let next = if !(0x4000_0001..0x7fff_fffe).contains(&cur) {
+            0x4000_0001
+        } else {
+            cur + 1
+        };
+        if NEXT_CONN_TOKEN
+            .compare_exchange_weak(cur, next, Ordering::Relaxed, Ordering::Relaxed)
+            .is_ok()
+        {
+            return cur;
+        }
+    }
+}
+
+fn conn_state_key(c: &Connection) -> Result<(u32, i64, i64, u64)> {
+    let raw: i64 = c.query_row("PRAGMA analysis_limit", [], |r| r.get(0))?;
+    let token = if raw > 0 {
+        raw as u32
+    } else {
+        let t = next_conn_token();
+        c.pragma_update(None, "analysis_limit", i64::from(t))?;
+        t
+    };
+    let data_version: i64 = c.query_row("PRAGMA data_version", [], |r| r.get(0))?;
+    let schema_version: i64 = c.query_row("PRAGMA schema_version", [], |r| r.get(0))?;
+    Ok((token, data_version, schema_version, c.total_changes()))
+}
+
+fn candidate_gen_status(c: &Connection) -> Result<(bool, bool, bool)> {
+    let mut stmt = c.prepare_cached(
+        "SELECT type, name FROM sqlite_master \
+         WHERE (type='table' AND name IN ('memory_candidate_generation','memory_tags')) \
+            OR (type='trigger' AND name IN (\
+                'trg_cand_gen_mem_ins','trg_cand_gen_mem_upd','trg_cand_gen_mem_del',\
+                'trg_cand_gen_src_ins','trg_cand_gen_src_upd','trg_cand_gen_src_del',\
+                'trg_cand_gen_chk_ins','trg_cand_gen_chk_upd','trg_cand_gen_chk_del',\
+                'trg_cand_gen_tag_ins','trg_cand_gen_tag_upd','trg_cand_gen_tag_del'\
+            ))",
+    )?;
+    let mut has_gen_table = false;
+    let mut has_tags_table = false;
+    let mut base_count = 0usize;
+    let mut tag_count = 0usize;
+    for row in stmt.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))? {
+        let (typ, name) = row?;
+        match (typ.as_str(), name.as_str()) {
+            ("table", "memory_candidate_generation") => has_gen_table = true,
+            ("table", "memory_tags") => has_tags_table = true,
+            ("trigger", n) if CANDIDATE_GEN_BASE_TRIGGERS.contains(&n) => base_count += 1,
+            ("trigger", n) if CANDIDATE_GEN_TAG_TRIGGERS.contains(&n) => tag_count += 1,
+            _ => {}
+        }
+    }
+    let base_ready = has_gen_table && base_count == CANDIDATE_GEN_BASE_TRIGGERS.len();
+    let tags_ready = !has_tags_table || tag_count == CANDIDATE_GEN_TAG_TRIGGERS.len();
+    Ok((base_ready, has_tags_table, tags_ready))
+}
+
+fn has_candidate_generation_ready(c: &Connection) -> bool {
+    matches!(candidate_gen_status(c), Ok((true, _, true)))
+}
+
+/// Ensure the persisted candidate-generation table and triggers exist in `tx`.
+/// Performs a read-only `sqlite_master` check first so hot writes execute zero DDL when already installed.
+/// Never creates `memory_tags` when absent.
+pub(crate) fn ensure_candidate_generation(tx: &Connection) -> Result<()> {
+    let (base_ready, has_tags_table, tags_ready) = candidate_gen_status(tx)?;
+    if !base_ready {
+        tx.execute_batch(CANDIDATE_GEN_BASE)?;
+    }
+    if has_tags_table && !tags_ready {
+        tx.execute_batch(CANDIDATE_GEN_TAGS)?;
+    }
+    Ok(())
+}
+
+fn read_candidate_generation(c: &Connection) -> Result<Option<(i64, i64)>> {
+    use rusqlite::OptionalExtension;
+    let mut stmt =
+        c.prepare_cached("SELECT gen, instance_id FROM memory_candidate_generation WHERE id=1")?;
+    Ok(stmt
+        .query_row([], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)?)))
+        .optional()?)
+}
+
+fn normalize_tags_key(tags: &[String]) -> Vec<String> {
+    let mut norm = tags.to_vec();
+    norm.sort_unstable();
+    norm.dedup();
+    norm
+}
+
+/// Clear all in-process cached [`CandidatePool`] entries.
+pub fn clear_candidate_cache() {
+    let mut cache = candidate_cache()
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    cache.entries.clear();
 }
 
 /// Chunk ids recall may rank, chosen before ranking: live memories of `scope` (global ones plus that project; None: every
@@ -440,19 +639,35 @@ pub fn candidates(
     Ok(candidate_pool(c, scope, tags)?.ids)
 }
 
-/// [`candidates`] together with the newest date and the count of every live memory in scope, read in one pass.
-pub fn candidate_pool(
+/// Uncached [`candidate_pool`] scan over live memories matching `scope` and `tags`.
+pub fn candidate_pool_uncached(
     c: &Connection,
     scope: Option<&str>,
     tags: &[String],
 ) -> Result<CandidatePool> {
-    let by_tag = if !tags.is_empty() && has_tags(c)? {
+    let has_tag_filter = !tags.is_empty() && has_tags(c)?;
+    let use_explicit_placeholders = has_tag_filter && tags.len() <= MAX_TAGS;
+    let first_tag_param = if scope.is_some() { 2 } else { 1 };
+    let by_tag = if use_explicit_placeholders {
+        let mut placeholders = String::new();
+        for idx in 0..tags.len() {
+            if idx > 0 {
+                placeholders.push(',');
+            }
+            use std::fmt::Write;
+            write!(&mut placeholders, "?{}", idx + first_tag_param)?;
+        }
         format!(
             "(NOT EXISTS(SELECT 1 FROM memory_tags t WHERE t.source_id=m.source_id AND t.tag NOT IN ({META_TAGS_SQL}))
-               OR EXISTS(SELECT 1 FROM memory_tags t WHERE t.source_id=m.source_id AND t.tag IN (SELECT value FROM json_each(?2))))"
+               OR EXISTS(SELECT 1 FROM memory_tags t WHERE t.source_id=m.source_id AND t.tag IN ({placeholders})))"
+        )
+    } else if has_tag_filter {
+        format!(
+            "(NOT EXISTS(SELECT 1 FROM memory_tags t WHERE t.source_id=m.source_id AND t.tag NOT IN ({META_TAGS_SQL}))
+               OR EXISTS(SELECT 1 FROM memory_tags t WHERE t.source_id=m.source_id AND t.tag IN (SELECT value FROM json_each(?{first_tag_param}))))"
         )
     } else {
-        "?2 IS NOT NULL".to_string()
+        "1".to_string()
     };
     // Same rows as `GlobalOrOptional`, but SQLite only searches `memory_scope_norm` when no `?1 IS NULL` branch
     // sits beside the scope terms (#475). With `source_status` on `sources(status)`, `CROSS JOIN` keeps
@@ -463,39 +678,157 @@ pub fn candidate_pool(
     } else {
         (ScopeFilter::Any, "JOIN")
     };
-    // One row per chunk (a memory without chunks gives one row with a NULL id); `first` marks one row per memory so the
-    // memories are counted once, `keep` the rows the tag filter lets through.
     let mut s = c.prepare_cached(&format!(
-        "SELECT c.id, m.observed_at,
-                c.id IS NULL OR NOT EXISTS(SELECT 1 FROM chunks c2 WHERE c2.source_id=m.source_id AND c2.id<c.id),
-                {by_tag}
+        "SELECT m.source_id, c.id, m.observed_at, {by_tag}
          FROM memories m {join} sources s ON s.id=m.source_id LEFT JOIN chunks c ON c.source_id=s.id WHERE {}",
         live_where(filter)
     ))?;
-    let tags_param = if tags.is_empty() {
-        String::new()
+    let norm_scope = scope.map(normalize_scope);
+    let mut bind_values: Vec<&dyn ToSql> = Vec::with_capacity(1 + tags.len().max(1));
+    if scope.is_some() {
+        bind_values.push(&norm_scope);
+    }
+    let tags_json = if has_tag_filter && !use_explicit_placeholders {
+        Some(serde_json::to_string(tags)?)
     } else {
-        serde_json::to_string(tags)?
+        None
     };
-    let mut rows = s.query(params![scope.map(normalize_scope), tags_param])?;
+    if use_explicit_placeholders {
+        for t in tags {
+            bind_values.push(t);
+        }
+    } else if let Some(ref j) = tags_json {
+        bind_values.push(j);
+    }
+    let mut rows = s.query(rusqlite::params_from_iter(bind_values))?;
+    let mut seen_sources = rustc_hash::FxHashSet::default();
     let mut pool = CandidatePool {
         ids: Default::default(),
         newest: None,
         memories: 0,
     };
     while let Some(r) = rows.next()? {
-        let observed = r.get_ref(1)?.as_str()?;
+        let source_id: i64 = r.get(0)?;
+        let observed = r.get_ref(2)?.as_str()?;
         if pool.newest.as_deref().is_none_or(|n| observed > n) {
             pool.newest = Some(observed.to_string());
         }
-        if r.get::<_, bool>(2)? {
+        if seen_sources.insert(source_id) {
             pool.memories += 1;
         }
         if r.get::<_, bool>(3)?
-            && let Some(id) = r.get::<_, Option<i64>>(0)?
+            && let Some(id) = r.get::<_, Option<i64>>(1)?
         {
             pool.ids.insert(id);
         }
+    }
+    Ok(pool)
+}
+
+/// [`candidates`] together with the newest date and the count of every live memory in scope, read in one pass
+/// and reused across calls via a generation-keyed LRU cache (#738).
+pub fn candidate_pool(
+    c: &Connection,
+    scope: Option<&str>,
+    tags: &[String],
+) -> Result<CandidatePool> {
+    let db_path = c.path().unwrap_or_default();
+    if db_path.is_empty() || !c.is_autocommit() {
+        return candidate_pool_uncached(c, scope, tags);
+    }
+    let app_id: i64 = c.query_row("PRAGMA application_id", [], |r| r.get(0))?;
+    let norm_scope = scope.map(normalize_scope);
+    let norm_tags = normalize_tags_key(tags);
+    let key = CandidateCacheKey {
+        db_path: db_path.to_owned(),
+        app_id,
+        scope: norm_scope.clone(),
+        tags: norm_tags.clone(),
+    };
+    let conn_check = conn_state_key(c)?;
+
+    // Fast path: connection-local token/data_version/schema_version/total_changes already verified for this entry.
+    {
+        let mut cache = candidate_cache()
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        cache.tick = cache.tick.wrapping_add(1);
+        let tick = cache.tick;
+        if let Some(entry) = cache.entries.get_mut(&key)
+            && entry.conn_checks.contains(&conn_check)
+        {
+            entry.used = tick;
+            return Ok((*entry.pool).clone());
+        }
+    }
+
+    // Slow path: verify generation table/triggers are intact before consulting persisted generation.
+    if !has_candidate_generation_ready(c) {
+        return candidate_pool_uncached(c, scope, &norm_tags);
+    }
+
+    // Check persisted generation + instance_id across connections and OS processes.
+    let Some((generation, instance_id)) = read_candidate_generation(c)? else {
+        return candidate_pool_uncached(c, scope, &norm_tags);
+    };
+    {
+        let mut cache = candidate_cache()
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        cache.tick = cache.tick.wrapping_add(1);
+        let tick = cache.tick;
+        if let Some(entry) = cache.entries.get_mut(&key)
+            && entry.instance_id == instance_id
+            && entry.generation == generation
+        {
+            if entry.conn_checks.len() >= MAX_CONN_CHECKS {
+                entry.conn_checks.remove(0);
+            }
+            entry.conn_checks.push(conn_check);
+            entry.used = tick;
+            return Ok((*entry.pool).clone());
+        }
+    }
+
+    // Cache miss: compute pool and verify generation did not change mid-scan.
+    let pool = candidate_pool_uncached(c, norm_scope.as_deref(), &norm_tags)?;
+    let post_gen = read_candidate_generation(c)?;
+    if post_gen != Some((generation, instance_id)) {
+        return Ok(pool);
+    }
+    let post_check = conn_state_key(c)?;
+    let arc_pool = std::sync::Arc::new(pool.clone());
+    {
+        let mut cache = candidate_cache()
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        cache.entries.retain(|k, v| {
+            !(k.db_path == key.db_path
+                && k.app_id == key.app_id
+                && (v.instance_id != instance_id || v.generation != generation))
+        });
+        if cache.entries.len() >= MAX_CANDIDATE_POOLS
+            && !cache.entries.contains_key(&key)
+            && let Some(evict_key) = cache
+                .entries
+                .iter()
+                .min_by_key(|(_, v)| v.used)
+                .map(|(k, _)| k.clone())
+        {
+            cache.entries.remove(&evict_key);
+        }
+        cache.tick = cache.tick.wrapping_add(1);
+        let tick = cache.tick;
+        cache.entries.insert(
+            key,
+            CandidateCacheEntry {
+                used: tick,
+                instance_id,
+                generation,
+                conn_checks: vec![post_check],
+                pool: arc_pool,
+            },
+        );
     }
     Ok(pool)
 }
@@ -546,6 +879,7 @@ fn retag_inner(
         memory_source(&tx, id, false)?.0
     };
     tx.execute_batch(TAGS)?;
+    ensure_candidate_generation(&tx)?;
     for t in remove {
         tx.execute(
             "DELETE FROM memory_tags WHERE source_id=?1 AND tag=?2",

@@ -100,6 +100,7 @@ pub fn consume_handoffs_for_worktree(
 ) -> Result<usize> {
     let bw = branch_or_worktree.map(str::trim).filter(|s| !s.is_empty());
     let tx = c.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+    crate::metadata::ensure_candidate_generation(&tx)?;
     let project = normalize_scope(project);
     let ids: Vec<i64> = if has_handoff_context(&tx)? {
         if let Some(bw) = bw {

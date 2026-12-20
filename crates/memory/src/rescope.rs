@@ -56,6 +56,7 @@ pub fn rescope(c: &mut Connection, from: &str, to: &str) -> Result<Value> {
         "project renames cannot move memories across the personal scope boundary"
     );
     let tx = c.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+    crate::metadata::ensure_candidate_generation(&tx)?;
     let rows: Vec<RescopeRow> = {
         let mut s = tx.prepare_cached(&format!(
             "SELECT s.id, c.id, m.kind, m.scope, m.observed_at, c.text
@@ -109,6 +110,7 @@ pub fn rescope_ids(c: &mut Connection, ids: &[i64], to: &str) -> Result<Value> {
         "rescope cannot move memories across the personal scope boundary"
     );
     let tx = c.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+    crate::metadata::ensure_candidate_generation(&tx)?;
     let (mut moved, mut unchanged, mut kept) = (Vec::new(), Vec::new(), Vec::new());
     let mut lookup = tx.prepare_cached(
         "SELECT s.id, c.id, m.kind, m.scope, m.observed_at, c.text

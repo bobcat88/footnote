@@ -1093,6 +1093,7 @@ pub fn backfill_anchors(c: &mut Connection) -> Result<Value> {
 /// Remove a memory from recall; its row stays as history.
 pub fn forget(c: &mut Connection, id: i64) -> Result<Value> {
     let tx = c.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+    crate::metadata::ensure_candidate_generation(&tx)?;
     let (source, _) = memory_source(&tx, id, false)?;
     retire(&tx, source, "deleted")?;
     tx.commit()?;
@@ -1102,6 +1103,7 @@ pub fn forget(c: &mut Connection, id: i64) -> Result<Value> {
 /// `forget` for an agent session: only a live memory that is global or belongs to `project` (#534).
 pub fn forget_for_agent(c: &mut Connection, id: i64, project: Option<&str>) -> Result<Value> {
     let tx = c.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+    crate::metadata::ensure_candidate_generation(&tx)?;
     let source = agent_memory_source(&tx, id, project)?;
     retire(&tx, source, "deleted")?;
     tx.commit()?;
@@ -1113,6 +1115,7 @@ pub fn forget_for_agent(c: &mut Connection, id: i64, project: Option<&str>) -> R
 /// back and the merged memory is retired, so the live set is what it was before the merge.
 pub fn restore(c: &mut Connection, id: i64) -> Result<Value> {
     let tx = c.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+    crate::metadata::ensure_candidate_generation(&tx)?;
     let (source, _) = memory_source(&tx, id, false)?;
     let status = source_status(&tx, source)?;
     anyhow::ensure!(status != "indexed", "memory {id} is not retired");

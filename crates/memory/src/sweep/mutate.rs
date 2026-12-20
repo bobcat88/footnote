@@ -26,6 +26,7 @@ struct LiveMemoryTx<'c> {
 impl<'c> LiveMemoryTx<'c> {
     fn begin(c: &'c mut Connection, id: i64) -> Result<Self> {
         let tx = c.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        crate::metadata::ensure_candidate_generation(&tx)?;
         let (source, _) = live_memory_source(&tx, id, true)?;
         Ok(Self { tx, source })
     }
