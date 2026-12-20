@@ -135,17 +135,16 @@ pub(super) fn rebuild_fingerprint_with_corpus(
     identity: &str,
     corpus: CorpusRebuildFingerprint,
 ) -> Result<RebuildFingerprint> {
-    let (emb_chunks, max_emb_chunk_id, emb_records, max_emb_record_id): (i64, i64, i64, i64) = c
-        .query_row(
-            "SELECT \
-                count(CASE WHEN kind='chunk' THEN 1 END), \
-                COALESCE(max(CASE WHEN kind='chunk' THEN id END),0), \
-                count(CASE WHEN kind='record' THEN 1 END), \
-                COALESCE(max(CASE WHEN kind='record' THEN id END),0) \
-             FROM embeddings WHERE model=?1",
-            [identity],
-            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
-        )?;
+    let (emb_chunks, max_emb_chunk_id): (i64, i64) = c.query_row(
+        "SELECT count(*), COALESCE(max(id),0) FROM embeddings WHERE model=?1 AND kind='chunk'",
+        [identity],
+        |r| Ok((r.get(0)?, r.get(1)?)),
+    )?;
+    let (emb_records, max_emb_record_id): (i64, i64) = c.query_row(
+        "SELECT count(*), COALESCE(max(id),0) FROM embeddings WHERE model=?1 AND kind='record'",
+        [identity],
+        |r| Ok((r.get(0)?, r.get(1)?)),
+    )?;
     Ok(RebuildFingerprint {
         live_chunks: corpus.live_chunks,
         max_chunk_id: corpus.max_chunk_id,
@@ -413,6 +412,15 @@ pub fn needs_rebuild(c: &Connection, models: &[PathBuf]) -> Result<bool> {
             && let Ok(check) = conn_state_key(c)
             && NEEDS_REBUILD_CLEAN.knows(&key, &check)?
         {
+            continue;
+        }
+
+        // O(1) journal fast path when this model has a valid watermark cursor (#737).
+        if let Some(pending) = super::journal::has_pending_entries(c, &identity, &helper)? {
+            if pending {
+                return Ok(true);
+            }
+            record_needs_rebuild_clean(c, db_path, &identity);
             continue;
         }
 
@@ -697,28 +705,28 @@ pub(super) fn fetch_chunk_vectors_by_ids(
 }
 
 /// A chunk with no reusable vector: `(id, signature, text, cacheable)`, where `cacheable` says the global cache may serve or keep it.
-type UnmatchedChunk = (i64, String, String, bool);
+pub(super) type UnmatchedChunk = (i64, String, String, bool);
 
 /// What one model's rebuild has to do, decided before anything is written.
-struct ModelSyncPlan {
-    identity: String,
-    manifest: String,
-    dim: usize,
+pub(super) struct ModelSyncPlan {
+    pub(super) identity: String,
+    pub(super) manifest: String,
+    pub(super) dim: usize,
     /// New model or changed recipe: every vector stored under this identity is dropped first.
-    need_model_reset: bool,
+    pub(super) need_model_reset: bool,
     /// Vectors kept as they are whose signature moves to the current form.
-    sig_updates: Vec<(i64, String)>,
+    pub(super) sig_updates: Vec<(i64, String)>,
     /// Vectors copied from another chunk with the same text, or from the global cache.
-    reused_copies: Vec<(i64, String, Vec<u8>)>,
+    pub(super) reused_copies: Vec<(i64, String, Vec<u8>)>,
     /// Stored vectors whose chunk or record is gone.
-    removals: Vec<(String, i64)>,
+    pub(super) removals: Vec<(String, i64)>,
     /// Entries to encode: chunks first, then records.
-    pending: Vec<PendingEntry>,
+    pub(super) pending: Vec<PendingEntry>,
     /// Live chunks and records.
-    total: usize,
-    reused: usize,
-    cache_hits: usize,
-    cache_misses: usize,
+    pub(super) total: usize,
+    pub(super) reused: usize,
+    pub(super) cache_hits: usize,
+    pub(super) cache_misses: usize,
 }
 
 impl ModelSyncPlan {
@@ -747,6 +755,7 @@ impl ModelSyncPlan {
         unmatched: Vec<UnmatchedChunk>,
         cache: Option<&crate::embed_cache::EmbedCache>,
         helper: &str,
+        mut journal_meta: Option<&mut super::journal::JournalPlanMeta>,
     ) {
         let mut chunks: Vec<PendingEntry> = Vec::new();
         if let Some(cache) = cache {
@@ -761,6 +770,9 @@ impl ModelSyncPlan {
             }
             for (id, signature, text, cacheable) in unmatched {
                 if cacheable && let Some(vector) = lookup.hits.get(&signature) {
+                    if let Some(meta) = journal_meta.as_deref_mut() {
+                        meta.record_cache_hit(id);
+                    }
                     self.reused_copies.push((id, signature, vector.clone()));
                     self.reused += 1;
                     self.cache_hits += 1;
@@ -939,6 +951,7 @@ fn plan_model(
 
 /// Stage 2, when nothing needs encoding: check the model, then write the header, the removals and the clean state when any of
 /// them is due.
+#[allow(clippy::too_many_arguments)]
 fn finish_without_encoding(
     c: &Connection,
     model: &Path,
@@ -946,28 +959,76 @@ fn finish_without_encoding(
     helper: &str,
     db_path: &str,
     keep_going: &mut dyn FnMut(usize, usize) -> bool,
+    journal_meta: Option<&super::journal::JournalPlanMeta>,
+    full_scan_high_water: Option<i64>,
 ) -> Result<()> {
     let identity = plan.identity.as_str();
     // Verify model manifest compatibility and artifact hashes without allocating an ONNX/GGUF session (#77, #687).
     verify_model_files(model, &plan.manifest)?;
     let header_written = plan.header_clean();
-    let fp = rebuild_fingerprint(c, identity)?;
-    let state_clean = is_embedding_state_clean(c, identity, helper, &fp);
     let query_only: bool = c
         .pragma_query_value(None, "query_only", |r| r.get(0))
         .unwrap_or(false);
-    if !header_written || !plan.removals.is_empty() || (!state_clean && !query_only) {
+    let journal_clean = journal_meta
+        .is_some_and(|meta| !meta.had_entries && header_written && plan.removals.is_empty());
+    let state_clean = if journal_clean {
+        true
+    } else {
+        let fp = rebuild_fingerprint(c, identity)?;
+        is_embedding_state_clean(c, identity, helper, &fp)
+    };
+    let cursor_missing = !query_only
+        && full_scan_high_water.is_some()
+        && super::journal::schema_ready(c)
+        && super::journal::read_cursor(c, identity)?.is_none_or(|cur| cur.helper_sha256 != helper);
+    let journal_needs_commit = journal_meta.is_some_and(|meta| meta.had_entries);
+    let mut marked_clean = true;
+    if !header_written
+        || !plan.removals.is_empty()
+        || (!state_clean && !query_only)
+        || (journal_needs_commit && !query_only)
+        || cursor_missing
+    {
         write_tx(c, |tx| {
             if !header_written {
                 plan.write_header(tx, helper)?;
             }
             apply_removals(tx, identity, &plan.removals)?;
-            save_clean_embedding_state(tx, identity, helper)?;
+            if let Some(meta) = journal_meta {
+                let has_newer = super::journal::has_entries_after(tx, meta.max_read_seq)?;
+                super::journal::upsert_cursor(
+                    tx,
+                    identity,
+                    helper,
+                    meta.max_read_seq,
+                    meta.final_tracked_live,
+                )?;
+                super::journal::prune_journal(tx)?;
+                if !has_newer {
+                    save_clean_embedding_state(tx, identity, helper)?;
+                } else {
+                    marked_clean = false;
+                }
+            } else if let Some(hw) = full_scan_high_water {
+                super::journal::ensure_embedding_journal(tx)?;
+                let has_newer = super::journal::has_entries_after(tx, hw)?;
+                super::journal::upsert_cursor(tx, identity, helper, hw, plan.total as i64)?;
+                super::journal::prune_journal(tx)?;
+                if !has_newer {
+                    save_clean_embedding_state(tx, identity, helper)?;
+                } else {
+                    marked_clean = false;
+                }
+            } else {
+                save_clean_embedding_state(tx, identity, helper)?;
+            }
             Ok(())
         })?;
         invalidate_needs_rebuild_clean(db_path, identity);
     }
-    record_needs_rebuild_clean(c, db_path, identity);
+    if marked_clean {
+        record_needs_rebuild_clean(c, db_path, identity);
+    }
     if plan.cache_hits > 0 {
         let _ = keep_going(plan.total, plan.total);
     }
@@ -1000,11 +1061,16 @@ fn embed_pending(
     encode_fn: EncodeFn<'_>,
     batches: &mut usize,
     max_batches: usize,
+    journal_meta: Option<&super::journal::JournalPlanMeta>,
+    full_scan_high_water: Option<i64>,
 ) -> Result<Embedded> {
     let identity = plan.identity.as_str();
     let total = plan.total;
     let first = total.saturating_sub(plan.pending.len()); // entries already done, so a resumed run starts at its real n
     let mut header_written = plan.header_clean();
+    let mut journal_header_and_removals_done = false;
+    let mut full_scan_cursor_cleared = false;
+    let mut committed_live = journal_meta.map_or(0, |m| m.start_tracked_live);
     if !keep_going(first, total) {
         return Ok(Embedded::Paused {
             embedded: 0,
@@ -1013,9 +1079,13 @@ fn embed_pending(
         });
     }
     let (mut embedded, mut truncated) = (0usize, 0usize);
+    let mut marked_clean = true;
     for (n, batch) in plan.pending.chunks(BATCH).enumerate() {
         if *batches >= max_batches {
             mark_dirty_embedding_state(c, db_path, identity)?;
+            if journal_meta.is_none() {
+                let _ = write_tx(c, |tx| super::journal::delete_cursor(tx, identity));
+            }
             bail!("stopped after {batches} batches");
         }
         let texts: Vec<String> = batch.iter().map(|b| b.text.clone()).collect();
@@ -1029,9 +1099,23 @@ fn embed_pending(
             quantize_into(v, &mut quantized);
         }
         let blobs: Vec<&[u8]> = quantized.chunks_exact(4 + encoded.vectors.dim()).collect();
+        let next_idx = (n + 1) * BATCH;
+        let is_last_batch = next_idx >= plan.pending.len();
         write_tx(c, |tx| {
             if !header_written {
                 plan.write_header(tx, helper)?;
+            }
+            if let Some(meta) = journal_meta
+                && !journal_header_and_removals_done
+            {
+                apply_removals(tx, identity, &plan.removals)?;
+                committed_live += meta.header_live_delta;
+                committed_live -= plan.removals.len() as i64;
+                journal_header_and_removals_done = true;
+            }
+            if journal_meta.is_none() && !full_scan_cursor_cleared {
+                super::journal::delete_cursor(tx, identity)?;
+                full_scan_cursor_cleared = true;
             }
             let mut stmt =
                 tx.prepare_cached("INSERT OR REPLACE INTO embeddings VALUES(?1,?2,?3,?4,?5)")?;
@@ -1043,6 +1127,42 @@ fn embed_pending(
                     entry.signature,
                     blob
                 ])?;
+                if let Some(meta) = journal_meta
+                    && !meta.had_vector_for(entry)
+                {
+                    committed_live += 1;
+                }
+            }
+            if let Some(meta) = journal_meta {
+                if is_last_batch {
+                    debug_assert_eq!(
+                        committed_live, meta.final_tracked_live,
+                        "journal tracked_live drift"
+                    );
+                    let has_newer = super::journal::has_entries_after(tx, meta.max_read_seq)?;
+                    super::journal::upsert_cursor(
+                        tx,
+                        identity,
+                        helper,
+                        meta.max_read_seq,
+                        meta.final_tracked_live,
+                    )?;
+                    super::journal::prune_journal(tx)?;
+                    if !has_newer {
+                        save_clean_embedding_state(tx, identity, helper)?;
+                    } else {
+                        marked_clean = false;
+                    }
+                } else {
+                    let safe_last_seq = meta.seq_for(&plan.pending[next_idx]) - 1;
+                    super::journal::upsert_cursor(
+                        tx,
+                        identity,
+                        helper,
+                        safe_last_seq,
+                        committed_live,
+                    )?;
+                }
             }
             Ok(())
         })?;
@@ -1069,12 +1189,28 @@ fn embed_pending(
             });
         }
     }
-    write_tx(c, |tx| {
-        apply_removals(tx, identity, &plan.removals)?;
-        save_clean_embedding_state(tx, identity, helper)?;
-        Ok(())
-    })?;
-    record_needs_rebuild_clean(c, db_path, identity);
+    if journal_meta.is_none() {
+        write_tx(c, |tx| {
+            apply_removals(tx, identity, &plan.removals)?;
+            if let Some(hw) = full_scan_high_water {
+                super::journal::ensure_embedding_journal(tx)?;
+                let has_newer = super::journal::has_entries_after(tx, hw)?;
+                super::journal::upsert_cursor(tx, identity, helper, hw, plan.total as i64)?;
+                super::journal::prune_journal(tx)?;
+                if !has_newer {
+                    save_clean_embedding_state(tx, identity, helper)?;
+                } else {
+                    marked_clean = false;
+                }
+            } else {
+                save_clean_embedding_state(tx, identity, helper)?;
+            }
+            Ok(())
+        })?;
+    }
+    if marked_clean {
+        record_needs_rebuild_clean(c, db_path, identity);
+    }
     Ok(Embedded::Done {
         embedded,
         truncated,
@@ -1090,10 +1226,17 @@ fn pause_model(
     helper: &str,
     db_path: &str,
     header_written: bool,
+    journal_mode: bool,
 ) -> Result<()> {
     if !header_written {
         verify_model_files(model, &plan.manifest)?;
-        write_tx(c, |tx| plan.write_header(tx, helper))?;
+        write_tx(c, |tx| {
+            plan.write_header(tx, helper)?;
+            super::journal::delete_cursor(tx, &plan.identity)?;
+            Ok(())
+        })?;
+    } else if !journal_mode {
+        write_tx(c, |tx| super::journal::delete_cursor(tx, &plan.identity))?;
     }
     mark_dirty_embedding_state(c, db_path, &plan.identity)
 }
@@ -1139,43 +1282,56 @@ pub(super) fn rebuild_batches_with_encoder(
     let helper = helper_hash()?;
     let db_path = c.path().unwrap_or("").to_string();
     let db_encrypted = crate::store::is_encrypted_conn(c);
-    let mut personal_ids = personal_chunk_set(c)?;
+    let mut personal_ids: Option<HashSet<i64>> = None;
     let mut owned_cache: Option<Option<crate::embed_cache::EmbedCache>> = None;
     let mut batches = 0usize;
     let mut report = RebuildReport::default();
-    // The chunk rows, texts and signatures do not depend on the model: read and hash them once for all of them.
-    let (mut scanned, mut scanned_state): (
-        Option<Vec<ScannedChunk>>,
-        Option<super::cache::CorpusState>,
-    ) = if models.len() > 1 {
-        let state = super::cache::corpus_state(c)?;
-        let mut all = Vec::new();
-        scan_chunks(c, |ch| all.push(ch))?;
-        (Some(all), Some(state))
-    } else {
-        (None, None)
-    };
-    for (idx, model) in models.iter().enumerate() {
-        if idx > 0
-            && let Some(prev_state) = scanned_state
-        {
-            let current_state = super::cache::corpus_state(c)?;
-            if current_state != prev_state {
-                personal_ids = personal_chunk_set(c)?;
-                let mut all = Vec::new();
-                scan_chunks(c, |ch| all.push(ch))?;
-                scanned = Some(all);
-                scanned_state = Some(current_state);
-            }
-        }
-        let (mut plan, unmatched) = plan_model(
+    // Multi-model chunk scan is deferred lazily so incremental journal drains never full-scan (#737).
+    let mut scanned: Option<Vec<ScannedChunk>> = None;
+    let mut scanned_state: Option<super::cache::CorpusState> = None;
+    let query_only: bool = c
+        .pragma_query_value(None, "query_only", |r| r.get(0))
+        .unwrap_or(false);
+    for model in models.iter() {
+        let (model_id, manifest) = identity(model)?;
+        let journal_attempt = super::journal::try_plan_model_from_journal(
             c,
             model,
+            &model_id,
+            &manifest,
             &helper,
             db_encrypted,
-            &personal_ids,
-            scanned.as_deref(),
+            &mut personal_ids,
         )?;
+        let (mut plan, unmatched, mut journal_meta, full_scan_high_water) =
+            if let Some((plan, unmatched, meta)) = journal_attempt {
+                (plan, unmatched, Some(meta), None)
+            } else {
+                if !query_only {
+                    super::journal::ensure_embedding_journal(c)?;
+                }
+                let high_water = if super::journal::schema_ready(c) {
+                    Some(super::journal::max_journal_seq(c)?)
+                } else {
+                    None
+                };
+                let pids = match personal_ids.as_ref() {
+                    Some(pids) => pids,
+                    None => personal_ids.insert(personal_chunk_set(c)?),
+                };
+                if models.len() > 1 {
+                    let current_state = super::cache::corpus_state(c)?;
+                    if scanned_state != Some(current_state) {
+                        let mut all = Vec::new();
+                        scan_chunks(c, |ch| all.push(ch))?;
+                        scanned = Some(all);
+                        scanned_state = Some(current_state);
+                    }
+                }
+                let (plan, unmatched) =
+                    plan_model(c, model, &helper, db_encrypted, pids, scanned.as_deref())?;
+                (plan, unmatched, None, high_water)
+            };
         report.dimensions.push(plan.dim);
         let active_cache: Option<&crate::embed_cache::EmbedCache> =
             if unmatched.iter().any(|(_, _, _, ok)| *ok) {
@@ -1192,9 +1348,21 @@ pub(super) fn rebuild_batches_with_encoder(
             } else {
                 None
             };
-        plan.take_unmatched(unmatched, active_cache, &helper);
+        plan.take_unmatched(unmatched, active_cache, &helper, journal_meta.as_mut());
+        if let Some(meta) = journal_meta.as_ref() {
+            super::journal::sort_pending_by_seq(&mut plan, meta);
+        }
         if plan.pending.is_empty() {
-            finish_without_encoding(c, model, &plan, &helper, &db_path, keep_going)?;
+            finish_without_encoding(
+                c,
+                model,
+                &plan,
+                &helper,
+                &db_path,
+                keep_going,
+                journal_meta.as_ref(),
+                full_scan_high_water,
+            )?;
             report.add(&plan, 0, 0, plan.removals.len());
             continue;
         }
@@ -1209,6 +1377,8 @@ pub(super) fn rebuild_batches_with_encoder(
             encode_fn,
             &mut batches,
             max_batches,
+            journal_meta.as_ref(),
+            full_scan_high_water,
         )? {
             Embedded::Done {
                 embedded,
@@ -1219,7 +1389,15 @@ pub(super) fn rebuild_batches_with_encoder(
                 truncated,
                 header_written,
             } => {
-                pause_model(c, model, &plan, &helper, &db_path, header_written)?;
+                pause_model(
+                    c,
+                    model,
+                    &plan,
+                    &helper,
+                    &db_path,
+                    header_written,
+                    journal_meta.is_some(),
+                )?;
                 report.add(&plan, embedded, truncated, 0);
                 return Ok(report.finish(true));
             }
@@ -2556,7 +2734,7 @@ mod tests {
         separate_sorted.sort_by(|a, b| (&a.0, a.1).cmp(&(&b.0, b.1)));
         assert_eq!(both_sorted, separate_sorted);
 
-        // A second run over the finished database reuses every vector and still hashes each chunk once.
+        // A second run over the finished database reuses every vector and hashes zero chunks via the journal (#737).
         let mut c = seed_doc_chunks(&t.path().join("warm.db"), &chunks);
         let cache = EmbedCache::open(&t.path().join("warm.cache"), CacheConfig::default()).unwrap();
         rebuild_batches_with_encoder(
@@ -2579,7 +2757,11 @@ mod tests {
         )
         .unwrap();
         assert_eq!(r["embedded"], 0);
-        assert_eq!(signatures() - before, 40);
+        assert_eq!(
+            signatures() - before,
+            0,
+            "journal fast path hashes no chunks on a clean warm corpus"
+        );
     }
 
     #[test]

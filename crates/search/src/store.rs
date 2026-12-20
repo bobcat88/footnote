@@ -642,6 +642,7 @@ fn finish_open(mut c: Connection, write: bool) -> Result<Connection> {
     }
     if write && writable {
         ensure_memory_scope_index(&c)?;
+        crate::semantic::ensure_embedding_journal(&c)?;
     }
     c.busy_timeout(BUSY)?;
     Ok(c)
