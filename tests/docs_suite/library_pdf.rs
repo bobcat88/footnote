@@ -317,8 +317,8 @@ fn native_pdfium_indexes_digital_french_rotated_and_small_logo_without_python() 
         .map(|(i, needle)| {
             (
                 (i + 1) as i64,
-                "footnote_find",
-                serde_json::json!({ "query": needle }),
+                "footnote_recall",
+                serde_json::json!({ "query": needle, "verbose": true }),
             )
         })
         .collect();

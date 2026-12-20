@@ -157,9 +157,11 @@ def extract(path):
                         # PDFium emits CRLF; normalise so chunk offsets and
                         # character budgets match the rest of the pipeline.
                         remaining = MAX_CHARS - total_chars
-                        if remaining <= 0 or textpage.count_chars() > remaining:
+                        char_count = textpage.count_chars()
+                        if remaining <= 0 or char_count > remaining:
                             raise ValueError('extracted text limit exceeded')
-                        text = textpage.get_text_range(0, remaining).replace('\r\n', '\n').replace('\r', '\n')
+                        raw_text = textpage.get_text_range(0, char_count) if char_count > 0 else ''
+                        text = raw_text.replace('\r\n', '\n').replace('\r', '\n')
                     finally:
                         textpage.close()
                     width, height = page.get_size()
