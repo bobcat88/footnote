@@ -1,0 +1,425 @@
+#!/usr/bin/env python3
+"""Classify changed files against a base ref into Footnote check.sh gate tiers.
+
+Modes:
+  docs           Top-level *.md and docs/** only (rules/ and skills/ are compiled code).
+  release-prep   Version-only manifest/lockfile bumps plus CHANGELOG.md / wiki / top-level docs.
+  python-only    Python scripts, tools/, bench/, and docs (no Rust, Launcher, or gate config).
+  launcher-only  apps/launcher/, site/, scripts/lint_launcher*, and docs.
+  rust-scoped    Rust/crate/rules/skills changes with scoped alternate-feature clippy and optional aux/encryption.
+  full           Full workspace matrix (default fail-closed fallback).
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import re
+import subprocess
+import sys
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parent.parent
+
+RELEASE_PREP_MANIFESTS = frozenset(
+    {
+        "Cargo.toml",
+        "Cargo.lock",
+        "apps/launcher/package.json",
+        "apps/launcher/package-lock.json",
+        "apps/launcher/src-tauri/Cargo.toml",
+        "apps/launcher/src-tauri/Cargo.lock",
+        "apps/launcher/src-tauri/tauri.conf.json",
+    }
+)
+
+FOOTNOTE_CRATES = frozenset(
+    {
+        "footnote",
+        "footnote-code",
+        "footnote-core",
+        "footnote-fellowship",
+        "footnote-library",
+        "footnote-memory",
+        "footnote-search",
+        "footnote-sqlcipher-rust",
+        "footnote-launcher",
+    }
+)
+
+CRATE_DIR_TO_PACKAGE = {
+    "core": "footnote-core",
+    "search": "footnote-search",
+    "library": "footnote-library",
+    "memory": "footnote-memory",
+    "code": "footnote-code",
+    "fellowship": "footnote-fellowship",
+    "sqlcipher-rust": "footnote-sqlcipher-rust",
+}
+
+FORCE_FULL_EXACT = frozenset(
+    {
+        "scripts/check.sh",
+        "scripts/gate_scope.py",
+        "scripts/pre_push.py",
+        "scripts/lint-baseline.json",
+        ".gitlab-ci.yml",
+        "dist-workspace.toml",
+    }
+)
+
+FORCE_FULL_PREFIXES = (".githooks/", ".cargo/")
+
+DIFF_HEADER_PREFIXES = (
+    "diff ",
+    "index ",
+    "--- ",
+    "+++ ",
+    "@@ ",
+    "new file ",
+    "deleted file ",
+    "old mode ",
+    "new mode ",
+    "similarity ",
+    "rename ",
+    "\\ No newline",
+)
+
+TOML_VERSION_RE = re.compile(r'^version = "\d+\.\d+\.\d+"$')
+JSON_VERSION_RE = re.compile(r'^\s*"version":\s*"\d+\.\d+\.\d+",?\s*$')
+LOCK_NAME_RE = re.compile(r'^\s*name = "([^"]+)"\s*$')
+TOML_SECTION_RE = re.compile(r'^\s*\[([^\]]+)\]\s*$')
+
+
+def _norm(path: str) -> str:
+    p = path.replace("\\", "/")
+    while p.startswith("./"):
+        p = p[2:]
+    return p
+
+
+def is_docs_only(paths: list[str]) -> bool:
+    """Top-level Markdown and docs/ are never compiled; rules/ and skills/ are (include_str!)."""
+    normed = [_norm(p) for p in paths]
+    return bool(normed) and all(p.startswith("docs/") or ("/" not in p and p.endswith(".md")) for p in normed)
+
+
+def _is_release_prep_doc(path: str) -> bool:
+    return (
+        path == "CHANGELOG.md"
+        or path.startswith("docs/wiki/")
+        or (path.startswith("docs/") and "/" not in path[5:] and path.endswith(".md"))
+        or ("/" not in path and path.endswith(".md"))
+    )
+
+
+def is_release_prep_paths(paths: list[str]) -> bool:
+    """True when every path is a release version manifest/lockfile or release doc."""
+    normed = [_norm(p) for p in paths]
+    if not normed:
+        return False
+    has_manifest_or_changelog = any(p in RELEASE_PREP_MANIFESTS or p == "CHANGELOG.md" for p in normed)
+    return has_manifest_or_changelog and all(p in RELEASE_PREP_MANIFESTS or _is_release_prep_doc(p) for p in normed)
+
+
+def is_version_only_manifest_diff(path: str, diff_lines: list[str]) -> bool:
+    """Fail-closed check that every added/removed diff line is strictly a semver version bump."""
+    normed = _norm(path)
+    if normed not in RELEASE_PREP_MANIFESTS:
+        return False
+
+    is_json = normed.endswith(".json")
+    is_lock = normed.endswith("Cargo.lock")
+    is_cargo_toml = normed.endswith("Cargo.toml")
+    changed_count = 0
+    current_lock_pkg: str | None = None
+    current_section: str | None = None
+
+    for raw in diff_lines:
+        line = raw.rstrip("\r\n")
+        if any(line.startswith(prefix) for prefix in DIFF_HEADER_PREFIXES):
+            if line.startswith("@@ "):
+                current_lock_pkg = None
+                current_section = None
+            continue
+        if not line:
+            continue
+        prefix = line[0]
+        body = line[1:]
+
+        if prefix == " ":
+            if is_lock:
+                m_name = LOCK_NAME_RE.match(body)
+                if m_name:
+                    current_lock_pkg = m_name.group(1)
+            elif is_cargo_toml:
+                m_sec = TOML_SECTION_RE.match(body)
+                if m_sec:
+                    current_section = m_sec.group(1).strip()
+            continue
+
+        if prefix not in ("+", "-"):
+            return False
+
+        changed_count += 1
+        if is_json:
+            if not JSON_VERSION_RE.fullmatch(body):
+                return False
+        else:
+            if not TOML_VERSION_RE.fullmatch(body):
+                return False
+            if is_lock and current_lock_pkg is not None and current_lock_pkg not in FOOTNOTE_CRATES:
+                return False
+            if is_cargo_toml and current_section is not None and current_section not in ("workspace.package", "package"):
+                return False
+
+    return changed_count > 0
+
+
+def is_python_only(paths: list[str]) -> bool:
+    """True when every path is a Python script, tools/, bench/, code_mode_bench/, or docs."""
+    normed = [_norm(p) for p in paths]
+    if not normed or is_docs_only(normed):
+        return False
+    for p in normed:
+        if p in FORCE_FULL_EXACT or p.startswith(FORCE_FULL_PREFIXES):
+            return False
+        if (
+            (p.startswith("scripts/") and p.endswith(".py"))
+            or p.startswith("scripts/code_mode_bench/")
+            or p.startswith("tools/")
+            or p.startswith("bench/")
+            or is_docs_only([p])
+        ):
+            if p.endswith((".rs", ".toml", ".lock", ".js", ".mjs", ".jsx", ".ts", ".tsx", ".css", ".html")):
+                return False
+            continue
+        return False
+    return True
+
+
+def is_launcher_only(paths: list[str]) -> bool:
+    """True when every path is under apps/launcher/, site/, scripts/lint_launcher*, or docs."""
+    normed = [_norm(p) for p in paths]
+    if not normed:
+        return False
+    has_ui = False
+    for p in normed:
+        if p.startswith(("apps/launcher/", "site/", "scripts/lint_launcher")):
+            has_ui = True
+        elif is_docs_only([p]):
+            continue
+        else:
+            return False
+    return has_ui
+
+
+def _is_launcher_changed(paths: list[str]) -> bool:
+    return any(
+        p.startswith(("apps/launcher/", "site/", "scripts/lint_launcher")) or p == "scripts/lint-baseline.json"
+        for p in paths
+    )
+
+
+def needs_encryption(paths: list[str]) -> bool:
+    """True when encryption-gated crates, root code, or build manifests changed."""
+    normed = [_norm(p) for p in paths]
+    for p in normed:
+        if p in ("Cargo.toml", "Cargo.lock", "scripts/check.sh", "tests/sqlcipher_rust.rs", "tests/personal_cli.rs"):
+            return True
+        if p.startswith(("src/", "crates/core/", "crates/search/", "crates/memory/", "crates/sqlcipher-rust/", "rules/", "skills/")):
+            return True
+    return False
+
+
+def _is_rust_test_only_path(path: str) -> bool:
+    if path.startswith("tests/"):
+        return True
+    parts = path.split("/")
+    return len(parts) >= 4 and parts[0] == "crates" and parts[2] == "tests"
+
+
+def needs_release_check(paths: list[str]) -> bool:
+    """True unless every non-doc change is strictly under tests/ or crates/*/tests/."""
+    normed = [_norm(p) for p in paths]
+    non_doc = [p for p in normed if not is_docs_only([p])]
+    if not non_doc:
+        return False
+    return any(not _is_rust_test_only_path(p) for p in non_doc)
+
+
+def changed_rust_packages(paths: list[str]) -> list[str]:
+    """Map changed paths to workspace Cargo package names for T0 --fast dev checks."""
+    pkgs: set[str] = set()
+    for raw in paths:
+        p = _norm(raw)
+        if p.startswith("crates/"):
+            parts = p.split("/")
+            if len(parts) >= 2 and parts[1] in CRATE_DIR_TO_PACKAGE:
+                pkgs.add(CRATE_DIR_TO_PACKAGE[parts[1]])
+        elif p.startswith(("src/", "tests/", "rules/", "skills/")):
+            pkgs.add("footnote")
+    return sorted(pkgs)
+
+
+def classify(paths: list[str], manifest_diffs: dict[str, list[str]] | None = None) -> dict[str, object]:
+    """Classify changed paths into a gate plan dict."""
+    normed = sorted({_norm(p) for p in paths if _norm(p)})
+    if not normed:
+        return {
+            "mode": "full",
+            "run_rust": True,
+            "run_launcher": True,
+            "run_encryption": True,
+            "run_release_check": True,
+            "run_python": True,
+            "changed_packages": [],
+        }
+
+    if is_docs_only(normed):
+        return {
+            "mode": "docs",
+            "run_rust": False,
+            "run_launcher": False,
+            "run_encryption": False,
+            "run_release_check": False,
+            "run_python": False,
+            "changed_packages": [],
+        }
+
+    if is_release_prep_paths(normed):
+        manifests_touched = [p for p in normed if p in RELEASE_PREP_MANIFESTS]
+        if manifest_diffs is not None and all(
+            p in manifest_diffs and is_version_only_manifest_diff(p, manifest_diffs[p]) for p in manifests_touched
+        ):
+            return {
+                "mode": "release-prep",
+                "run_rust": False,
+                "run_launcher": False,
+                "run_encryption": False,
+                "run_release_check": False,
+                "run_python": False,
+                "changed_packages": [],
+            }
+
+    if any(p in FORCE_FULL_EXACT or p.startswith(FORCE_FULL_PREFIXES) or p in ("Cargo.toml", "Cargo.lock") for p in normed):
+        return {
+            "mode": "full",
+            "run_rust": True,
+            "run_launcher": True,
+            "run_encryption": True,
+            "run_release_check": True,
+            "run_python": True,
+            "changed_packages": changed_rust_packages(normed),
+        }
+
+    if is_python_only(normed):
+        return {
+            "mode": "python-only",
+            "run_rust": False,
+            "run_launcher": False,
+            "run_encryption": False,
+            "run_release_check": False,
+            "run_python": True,
+            "changed_packages": [],
+        }
+
+    if is_launcher_only(normed):
+        return {
+            "mode": "launcher-only",
+            "run_rust": False,
+            "run_launcher": True,
+            "run_encryption": False,
+            "run_release_check": False,
+            "run_python": False,
+            "changed_packages": [],
+        }
+
+    return {
+        "mode": "rust-scoped",
+        "run_rust": True,
+        "run_launcher": _is_launcher_changed(normed),
+        "run_encryption": needs_encryption(normed),
+        "run_release_check": needs_release_check(normed),
+        "run_python": True,
+        "changed_packages": changed_rust_packages(normed),
+    }
+
+
+def _git(cwd: Path, *args: str) -> subprocess.CompletedProcess[str]:
+    return subprocess.run(
+        ["git", *args],
+        cwd=cwd,
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+        timeout=30,
+        check=False,
+    )
+
+
+def detect_from_git(root: Path = ROOT, base: str = "origin/main") -> dict[str, object]:
+    """Compute changed files and manifest diffs against merge-base(base, HEAD)."""
+    mb = _git(root, "merge-base", base, "HEAD")
+    if mb.returncode != 0 or not mb.stdout.strip():
+        return classify([])
+    merge_base = mb.stdout.strip()
+
+    diff_names = _git(root, "diff", "--name-only", "--no-renames", "-z", merge_base)
+    untracked = _git(root, "ls-files", "--others", "--exclude-standard", "-z")
+    if diff_names.returncode != 0 or untracked.returncode != 0:
+        return classify([])
+
+    tracked_paths = [p for p in diff_names.stdout.split("\0") if p]
+    untracked_paths = [p for p in untracked.stdout.split("\0") if p]
+    paths = sorted({_norm(p) for p in tracked_paths + untracked_paths if _norm(p)})
+    if not paths:
+        return classify([])
+
+    untracked_set = {_norm(p) for p in untracked_paths}
+    manifest_diffs: dict[str, list[str]] = {}
+    for p in paths:
+        if p in RELEASE_PREP_MANIFESTS:
+            if p in untracked_set:
+                manifest_diffs[p] = []
+                continue
+            d = _git(root, "diff", "-U3", "--no-renames", merge_base, "--", p)
+            if d.returncode != 0:
+                return classify([])
+            manifest_diffs[p] = d.stdout.splitlines()
+
+    return classify(paths, manifest_diffs=manifest_diffs)
+
+
+def format_shell_env(plan: dict[str, object]) -> str:
+    """Emit shell-safe KEY=VALUE assignments for scripts/check.sh."""
+    pkgs = ",".join(str(p) for p in plan["changed_packages"])  # type: ignore[union-attr]
+    lines = [
+        f"MODE={plan['mode']}",
+        f"RUN_RUST={1 if plan['run_rust'] else 0}",
+        f"RUN_LAUNCHER={1 if plan['run_launcher'] else 0}",
+        f"RUN_ENCRYPTION={1 if plan['run_encryption'] else 0}",
+        f"RUN_RELEASE_CHECK={1 if plan['run_release_check'] else 0}",
+        f"RUN_PYTHON={1 if plan['run_python'] else 0}",
+        f"CHANGED_PACKAGES={pkgs}",
+    ]
+    return "\n".join(lines) + "\n"
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
+    parser.add_argument("--base", default="origin/main", help="Base ref for merge-base diff (default: origin/main)")
+    parser.add_argument("--json", action="store_true", help="Print JSON classification")
+    args = parser.parse_args(argv)
+
+    plan = detect_from_git(ROOT, base=args.base)
+    if args.json:
+        print(json.dumps(plan, indent=2))
+    else:
+        sys.stdout.write(format_shell_env(plan))
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

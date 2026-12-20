@@ -1,0 +1,174 @@
+"""Unit tests for scripts/gate_scope.py."""
+
+from __future__ import annotations
+
+import subprocess
+import sys
+import unittest
+from pathlib import Path
+from unittest import mock
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import gate_scope  # noqa: E402
+
+
+class TestGateScope(unittest.TestCase):
+    def test_docs_only_and_compiled_markdown_rejection(self) -> None:
+        self.assertEqual(gate_scope.classify(["README.md", "docs/VERSIONING.md"])["mode"], "docs")
+        self.assertNotEqual(gate_scope.classify(["rules/lean/LEAN-B.md"])["mode"], "docs")
+        self.assertNotEqual(gate_scope.classify(["skills/foo/SKILL.md"])["mode"], "docs")
+        self.assertEqual(gate_scope.classify(["rules/lean/LEAN-B.md"])["mode"], "rust-scoped")
+        self.assertIn("footnote", gate_scope.classify(["skills/foo/SKILL.md"])["changed_packages"])
+
+    def test_release_prep_positive_version_only_diffs(self) -> None:
+        paths = [
+            "CHANGELOG.md",
+            "Cargo.toml",
+            "Cargo.lock",
+            "apps/launcher/package.json",
+            "apps/launcher/package-lock.json",
+            "apps/launcher/src-tauri/Cargo.toml",
+            "apps/launcher/src-tauri/Cargo.lock",
+            "apps/launcher/src-tauri/tauri.conf.json",
+            "docs/wiki/Home.md",
+        ]
+        diffs = {
+            "Cargo.toml": [
+                "diff --git a/Cargo.toml b/Cargo.toml",
+                "@@ -10,3 +10,3 @@",
+                " [workspace.package]",
+                '-version = "0.30.0"',
+                '+version = "0.31.0"',
+            ],
+            "Cargo.lock": [
+                "@@ -100,4 +100,4 @@",
+                " [[package]]",
+                ' name = "footnote"',
+                '-version = "0.30.0"',
+                '+version = "0.31.0"',
+            ],
+            "apps/launcher/package.json": [
+                "@@ -1,4 +1,4 @@",
+                '-  "version": "0.30.0",',
+                '+  "version": "0.31.0",',
+            ],
+            "apps/launcher/package-lock.json": [
+                "@@ -1,4 +1,4 @@",
+                '-  "version": "0.30.0",',
+                '+  "version": "0.31.0",',
+            ],
+            "apps/launcher/src-tauri/Cargo.toml": [
+                "@@ -1,4 +1,4 @@",
+                " [package]",
+                '-version = "0.30.0"',
+                '+version = "0.31.0"',
+            ],
+            "apps/launcher/src-tauri/Cargo.lock": [
+                "@@ -50,4 +50,4 @@",
+                " [[package]]",
+                ' name = "footnote-launcher"',
+                '-version = "0.30.0"',
+                '+version = "0.31.0"',
+            ],
+            "apps/launcher/src-tauri/tauri.conf.json": [
+                "@@ -1,4 +1,4 @@",
+                '-  "version": "0.30.0",',
+                '+  "version": "0.31.0",',
+            ],
+        }
+        plan = gate_scope.classify(paths, manifest_diffs=diffs)
+        self.assertEqual(plan["mode"], "release-prep")
+        self.assertFalse(plan["run_rust"])
+        self.assertFalse(plan["run_launcher"])
+
+    def test_release_prep_rejects_dep_addition_and_missing_diff(self) -> None:
+        dep_diff = {
+            "Cargo.toml": [
+                "@@ -10,4 +10,5 @@",
+                " [workspace.package]",
+                '-version = "0.30.0"',
+                '+version = "0.31.0"',
+                '+foo = "1.0"',
+            ]
+        }
+        self.assertEqual(gate_scope.classify(["Cargo.toml", "CHANGELOG.md"], manifest_diffs=dep_diff)["mode"], "full")
+
+        dep_section_diff = {
+            "Cargo.toml": [
+                "@@ -40,4 +40,4 @@",
+                " [workspace.dependencies]",
+                '-version = "1.0.0"',
+                '+version = "1.0.1"',
+            ]
+        }
+        self.assertEqual(
+            gate_scope.classify(["Cargo.toml"], manifest_diffs=dep_section_diff)["mode"],
+            "full",
+        )
+
+        foreign_lock_diff = {
+            "Cargo.lock": [
+                "@@ -100,4 +100,4 @@",
+                " [[package]]",
+                ' name = "serde"',
+                '-version = "1.0.100"',
+                '+version = "1.0.101"',
+            ]
+        }
+        self.assertEqual(gate_scope.classify(["Cargo.lock"], manifest_diffs=foreign_lock_diff)["mode"], "full")
+
+        # Missing or empty manifest diff must fail closed to full.
+        self.assertEqual(gate_scope.classify(["Cargo.toml"], manifest_diffs=None)["mode"], "full")
+        self.assertEqual(gate_scope.classify(["Cargo.toml"], manifest_diffs={"Cargo.toml": []})["mode"], "full")
+
+    def test_python_only_and_exclusions(self) -> None:
+        plan = gate_scope.classify(["scripts/release_local.py", "scripts/test_release_local.py", "docs/VERSIONING.md"])
+        self.assertEqual(plan["mode"], "python-only")
+        self.assertTrue(plan["run_python"])
+        self.assertFalse(plan["run_rust"])
+        self.assertFalse(plan["run_launcher"])
+
+        # Gate/CI scripts escalate to full.
+        for path in ("scripts/check.sh", "scripts/gate_scope.py", "scripts/pre_push.py", ".gitlab-ci.yml", ".githooks/pre-push", "scripts/lint-baseline.json"):
+            self.assertEqual(gate_scope.classify([path])["mode"], "full", f"{path} must escalate to full")
+
+        # Launcher lint script routes to launcher-only, not python-only.
+        self.assertEqual(gate_scope.classify(["scripts/lint_launcher.mjs"])["mode"], "launcher-only")
+
+    def test_launcher_only(self) -> None:
+        plan = gate_scope.classify(["apps/launcher/src/App.jsx", "site/build.mjs", "README.md"])
+        self.assertEqual(plan["mode"], "launcher-only")
+        self.assertTrue(plan["run_launcher"])
+        self.assertFalse(plan["run_rust"])
+
+    def test_rust_scoped_encryption_and_release_check(self) -> None:
+        lib_plan = gate_scope.classify(["crates/library/src/pdf.rs"])
+        self.assertEqual(lib_plan["mode"], "rust-scoped")
+        self.assertTrue(lib_plan["run_rust"])
+        self.assertFalse(lib_plan["run_launcher"])
+        self.assertFalse(lib_plan["run_encryption"])
+        self.assertTrue(lib_plan["run_release_check"])
+        self.assertEqual(lib_plan["changed_packages"], ["footnote-library"])
+
+        mem_plan = gate_scope.classify(["crates/memory/src/lib.rs"])
+        self.assertTrue(mem_plan["run_encryption"])
+        self.assertEqual(mem_plan["changed_packages"], ["footnote-memory"])
+
+        test_only = gate_scope.classify(["tests/cli_suite/find.rs", "crates/code/tests/sync.rs"])
+        self.assertEqual(test_only["mode"], "rust-scoped")
+        self.assertFalse(test_only["run_release_check"])
+        self.assertEqual(test_only["changed_packages"], ["footnote", "footnote-code"])
+
+        mixed_ui = gate_scope.classify(["crates/code/src/lib.rs", "apps/launcher/src/Code.jsx"])
+        self.assertEqual(mixed_ui["mode"], "rust-scoped")
+        self.assertTrue(mixed_ui["run_launcher"])
+
+    def test_empty_and_missing_origin_main_fall_back_to_full(self) -> None:
+        self.assertEqual(gate_scope.classify([])["mode"], "full")
+        fail = subprocess.CompletedProcess(args=["git"], returncode=1, stdout="", stderr="no origin/main")
+        with mock.patch.object(gate_scope, "_git", return_value=fail):
+            self.assertEqual(gate_scope.detect_from_git(Path("."), base="origin/main")["mode"], "full")
+
+
+if __name__ == "__main__":
+    unittest.main()

@@ -32,7 +32,7 @@ one) and `## Workflow overrides` to this file, then create the folders listed in
 Add the project's own rules, gates and decisions here. They win over the block above.
 
 ## Gates
-- Full gate: `bash scripts/check.sh`, run from the worktree being merged (fmt, clippy on every feature set, workspace tests, launcher JS checks, site build, repo hygiene, commit messages). The pre-push hook runs it in the checkout being pushed, including a linked worktree.
+- Gate: `bash scripts/check.sh [--fast|--scoped|--full]`, run from the worktree being merged. Default (`auto`, via `scripts/gate_scope.py`) picks `docs`, `release-prep` (strict version-only manifest/lockfile diff), `python-only`, `launcher-only`, `rust-scoped` (workspace clippy + `-p footnote` alternate-feature clippy + impacted encryption/aux/release-check), or `full`. `--fast` runs T0 changed-package checks and never stamps `footnote-gate-passed`; `--full` runs the full 6-feature workspace matrix (required before wave land and releases). The pre-push hook runs `check.sh` in the checkout being pushed, including a linked worktree.
 - Docs-only push (top-level `*.md` and `docs/` only): the pre-push hook lets it through without a run. `FOOTNOTE_SKIP_CHECK=1` is refused for anything else; `git push --no-verify` is the explicit bypass.
 - The pre-push hook (`scripts/pre_push.py`) refuses a branch that does not contain `origin/main`, and skips the run for a tree that already passed `check.sh` in a clean worktree. Each test step stops after `FOOTNOTE_TEST_TIMEOUT` (default 40m) and reports every failing test binary.
 - CI: `.gitlab-ci.yml` (merge request checks; release pipeline on protected `v*` tags).
