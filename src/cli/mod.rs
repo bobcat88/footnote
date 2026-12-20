@@ -311,6 +311,7 @@ pub(crate) enum Action {
         project: Option<String>,
         #[arg(long, default_value_t = 3, value_parser = clap::value_parser!(u8).range(1..=20))]
         limit: u8,
+        /// Local embedding model directory; repeat for an ensemble. Without it, recall is lexical-only (even with --resident).
         #[arg(long)]
         model: Vec<PathBuf>,
         /// Ask the resident daemon (models already loaded) instead of searching here; fails when none runs.

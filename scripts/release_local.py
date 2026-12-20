@@ -37,6 +37,18 @@ GITLAB_UPLOAD_ATTEMPTS = 4
 GITHUB_UPLOAD_ATTEMPTS = 3
 GITHUB_UPLOAD_BATCH_SIZE = 8
 VERSION_RE = re.compile(r"^\d+\.\d+\.\d+$")
+_GGUF_VERSION_PROBE_CODE = (
+    "import ctypes, os, sys; "
+    "dll_path, dep_dir = sys.argv[1], sys.argv[2]; "
+    "add_dir = getattr(os, 'add_dll_directory', None); "
+    "handle = add_dir(dep_dir) if add_dir else None; "
+    "lib = ctypes.CDLL(dll_path); "
+    "fn = lib.footnote_gguf_engine_version; "
+    "fn.argtypes = []; "
+    "fn.restype = ctypes.c_char_p; "
+    "raw = fn(); "
+    "print(raw.decode('utf-8') if raw else '')"
+)
 
 
 class ReleaseError(Exception):
@@ -594,6 +606,71 @@ def _plugin_manifest_specs(out_dir: Path) -> list[str]:
     return specs
 
 
+def _gguf_runtime_dlls(out_dir: Path) -> list[Path]:
+    """Return packaged GGUF runtime DLLs present in `out_dir`, deduplicated."""
+    candidates = [out_dir / "footnote_gguf.dll", *sorted(out_dir.glob("footnote-gguf-runtime-*.dll"))]
+    seen: set[Path] = set()
+    dlls: list[Path] = []
+    for path in candidates:
+        if path.is_file() and path not in seen:
+            seen.add(path)
+            dlls.append(path)
+    return dlls
+
+
+def probe_gguf_engine_version(
+    dll_path: Path,
+    dep_dir: Path,
+    *,
+    runner: Callable[..., subprocess.CompletedProcess[str]] = subprocess.run,
+) -> str:
+    """Read `footnote_gguf_engine_version()` in a short-lived subprocess so Windows does not lock the DLL."""
+    proc = _run(
+        [sys.executable, "-c", _GGUF_VERSION_PROBE_CODE, str(dll_path.resolve()), str(dep_dir.resolve())],
+        cwd=dep_dir,
+        capture=True,
+        check=False,
+        runner=runner,
+    )
+    if proc.returncode != 0:
+        detail = (proc.stderr or proc.stdout or "").strip()
+        suffix = f": {detail}" if detail else ""
+        raise ReleaseError(
+            f"failed probing footnote_gguf_engine_version() in {dll_path.name} "
+            f"(exit {proc.returncode}){suffix}"
+        )
+    return proc.stdout.strip()
+
+
+def verify_gguf_runtime_versions(
+    out_dir: Path,
+    expected_version: str,
+    *,
+    runner: Callable[..., subprocess.CompletedProcess[str]] = subprocess.run,
+    probe_fn: Callable[[Path, Path], str] | None = None,
+) -> list[tuple[Path, str]]:
+    """Verify every packaged GGUF runtime DLL exports `expected_version` (and never `0.0.0`)."""
+    expected = normalize_version(expected_version)
+    dlls = _gguf_runtime_dlls(out_dir)
+    if not dlls:
+        return []
+    prober = probe_fn or (lambda dll, deps: probe_gguf_engine_version(dll, deps, runner=runner))
+    verified: list[tuple[Path, str]] = []
+    for dll in dlls:
+        actual = prober(dll, out_dir).strip()
+        if actual == "0.0.0":
+            raise ReleaseError(
+                f"GGUF runtime {dll.name} reports stale engine version 0.0.0 "
+                f"(expected {expected}); rebuild crates/gguf-runtime cleanly before releasing"
+            )
+        if actual != expected:
+            raise ReleaseError(
+                f"GGUF runtime {dll.name} engine version mismatch: got {actual!r}, expected {expected!r}"
+            )
+        verified.append((dll, actual))
+    return verified
+
+
 def package_and_sign(
     root: Path,
     version: str,
@@ -602,6 +679,7 @@ def package_and_sign(
     *,
     dry_run: bool,
     runner: Callable[..., subprocess.CompletedProcess[str]] = subprocess.run,
+    gguf_probe_fn: Callable[[Path, Path], str] | None = None,
 ) -> list[Path]:
     """Generate .sha256 checksums, sign artifacts, and verify with the pinned pubkey."""
     resolved_key = key_file.expanduser()
@@ -609,6 +687,7 @@ def package_and_sign(
 
     if dry_run:
         sample = out_dir / f"Footnote-Setup-{version}-x64.exe"
+        print(f"[dry-run] verify packaged GGUF runtime DLLs export engine version {version}")
         print(
             f"[dry-run] {sys.executable} {sign_script} "
             f"--key-file {resolved_key} --version {version} --file {sample}"
@@ -620,6 +699,7 @@ def package_and_sign(
         return []
 
     files = _collect_release_files(out_dir)
+    verify_gguf_runtime_versions(out_dir, version, runner=runner, probe_fn=gguf_probe_fn)
     all_assets: list[Path] = []
     sum_lines: list[str] = []
     for artifact in files:
