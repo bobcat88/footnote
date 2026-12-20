@@ -361,6 +361,8 @@ class TestReleaseLocal(unittest.TestCase):
 
             def fake_runner(cmd, **kwargs):
                 seen_cmds.append(list(cmd))
+                if len(cmd) >= 2 and cmd[1] == "-c":
+                    return subprocess.CompletedProcess(args=cmd, returncode=0, stdout="0.22.0\n", stderr="")
                 if len(cmd) > 1 and "plugins_manifest.py" in str(cmd[1]):
                     out_idx = cmd.index("--out") + 1
                     Path(cmd[out_idx]).write_text('{"format":1,"version":"0.22.0","plugins":[]}\n', encoding="utf-8")
@@ -377,6 +379,11 @@ class TestReleaseLocal(unittest.TestCase):
             names = {p.name for p in assets}
             self.assertIn("plugins-manifest.json", names)
             self.assertIn("plugins-manifest.json.sig", names)
+            probe_cmds = [c for c in seen_cmds if len(c) >= 4 and c[1] == "-c"]
+            self.assertTrue(
+                any(Path(c[3]).name == "footnote_gguf.dll" for c in probe_cmds),
+                f"expected footnote_gguf.dll probe in {probe_cmds}",
+            )
             manifest_cmds = [c for c in seen_cmds if len(c) > 1 and "plugins_manifest.py" in str(c[1])]
             self.assertEqual(len(manifest_cmds), 1)
             plugin_args = [manifest_cmds[0][i + 1] for i, a in enumerate(manifest_cmds[0]) if a == "--plugin"]
@@ -667,6 +674,88 @@ class TestReleaseLocal(unittest.TestCase):
         self.assertEqual(batch_sizes, [4, 4, 4, 2])
         self.assertEqual(sleeps, [2])
         self.assertEqual(len(attached), 10)
+
+    def test_verify_gguf_runtime_versions_accepts_matching_dlls(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            out_dir = Path(tmp) / "out"
+            out_dir.mkdir()
+            direct = out_dir / "footnote_gguf.dll"
+            named = out_dir / "footnote-gguf-runtime-x86_64-pc-windows-msvc.dll"
+            direct.write_bytes(b"direct")
+            named.write_bytes(b"named")
+            probed: list[str] = []
+
+            def fake_runner(cmd, **kwargs):
+                probed.append(Path(cmd[3]).name)
+                return subprocess.CompletedProcess(args=cmd, returncode=0, stdout="0.31.1\n", stderr="")
+
+            result = release_local.verify_gguf_runtime_versions(out_dir, "0.31.1", runner=fake_runner)
+
+        self.assertEqual(probed, [direct.name, named.name])
+        self.assertEqual([(p.name, v) for p, v in result], [(direct.name, "0.31.1"), (named.name, "0.31.1")])
+
+    def test_verify_gguf_runtime_versions_rejects_zero_version(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            out_dir = Path(tmp) / "out"
+            out_dir.mkdir()
+            (out_dir / "footnote_gguf.dll").write_bytes(b"stale")
+
+            def fake_runner(cmd, **kwargs):
+                return subprocess.CompletedProcess(args=cmd, returncode=0, stdout="0.0.0\n", stderr="")
+
+            with self.assertRaises(release_local.ReleaseError) as ctx:
+                release_local.verify_gguf_runtime_versions(out_dir, "0.31.1", runner=fake_runner)
+            self.assertIn("0.0.0", str(ctx.exception))
+
+    def test_verify_gguf_runtime_versions_rejects_mismatched_version(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            out_dir = Path(tmp) / "out"
+            out_dir.mkdir()
+            (out_dir / "footnote_gguf.dll").write_bytes(b"old")
+
+            def fake_runner(cmd, **kwargs):
+                return subprocess.CompletedProcess(args=cmd, returncode=0, stdout="0.31.0\n", stderr="")
+
+            with self.assertRaises(release_local.ReleaseError) as ctx:
+                release_local.verify_gguf_runtime_versions(out_dir, "0.31.1", runner=fake_runner)
+            self.assertIn("mismatch", str(ctx.exception))
+
+    def test_verify_gguf_runtime_versions_propagates_probe_failure(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            out_dir = Path(tmp) / "out"
+            out_dir.mkdir()
+            (out_dir / "footnote_gguf.dll").write_bytes(b"broken")
+
+            def fake_runner(cmd, **kwargs):
+                return subprocess.CompletedProcess(args=cmd, returncode=1, stdout="", stderr="DLL load failed")
+
+            with self.assertRaises(release_local.ReleaseError) as ctx:
+                release_local.verify_gguf_runtime_versions(out_dir, "0.31.1", runner=fake_runner)
+            self.assertIn("DLL load failed", str(ctx.exception))
+
+    def test_package_and_sign_aborts_before_signing_on_stale_gguf_version(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            out_dir = Path(tmp) / "out"
+            out_dir.mkdir()
+            key_file = Path(tmp) / "key.hex"
+            key_file.write_text("00" * 32, encoding="ascii")
+            (out_dir / "footnote_gguf.dll").write_bytes(b"stale")
+            seen_cmds: list[list[str]] = []
+
+            def fake_runner(cmd, **kwargs):
+                seen_cmds.append(list(cmd))
+                if len(cmd) >= 2 and cmd[1] == "-c":
+                    return subprocess.CompletedProcess(args=cmd, returncode=0, stdout="0.0.0\n", stderr="")
+                raise AssertionError(f"should not run after stale GGUF check: {cmd}")
+
+            with self.assertRaises(release_local.ReleaseError) as ctx:
+                release_local.package_and_sign(
+                    ROOT, "0.31.1", out_dir, key_file, dry_run=False, runner=fake_runner
+                )
+            self.assertIn("0.0.0", str(ctx.exception))
+            self.assertEqual(len(seen_cmds), 1)
+            created = sorted(p.name for p in out_dir.iterdir())
+            self.assertEqual(created, ["footnote_gguf.dll"])
 
 
 if __name__ == "__main__":
