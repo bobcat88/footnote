@@ -15,12 +15,14 @@ use serde_json::Value;
 use std::path::Path;
 mod cache;
 mod fuse;
+mod journal;
 mod lang;
 mod pool;
 pub(crate) mod quant;
 mod rabitq;
 mod rebuild;
 mod search;
+pub(crate) use self::journal::ensure_embedding_journal;
 pub(crate) use self::pool::trim_allocator_heap;
 pub use self::pool::{embed, loaded_sessions, unload_idle_bulk};
 pub use self::rebuild::{
