@@ -1,4 +1,4 @@
-<!-- Title: the squash commit subject, `type(scope): summary`, at most 72 characters.
+<!-- Title: the squash commit subject, `type(scope): summary`, at most 60 characters; check with `python scripts/check-commits.py --mr-title "<title>"`.
      Open the MR only after the local gate passes. Rules: agent-rules, workflow/writing-standards.md -->
 
 ## Why
