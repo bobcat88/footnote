@@ -690,3 +690,94 @@ fn docs_auto_rejects_crafted_manifest_entries_and_encodes_scoped_npm() {
         );
     }
 }
+
+#[test]
+fn docs_auto_foster_parents_malformed_table_and_hides_css_aria() {
+    let tmp = tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR")).unwrap();
+    let state = tmp.path().join("state");
+    let proj = tmp.path().join("html-proj");
+    std::fs::create_dir_all(proj.join("src")).unwrap();
+    std::fs::write(proj.join("src/main.rs"), "fn main() {}\n").unwrap();
+    std::fs::write(
+        proj.join("Cargo.toml"),
+        "[package]\nname = \"htmlproj\"\nversion = \"0.1.0\"\n[dependencies]\ntable_lib = \"1.0.0\"\n",
+    )
+    .unwrap();
+    std::fs::write(
+        proj.join("Cargo.lock"),
+        "[[package]]\nname = \"table_lib\"\nversion = \"1.0.0\"\n",
+    )
+    .unwrap();
+
+    let reg_routes: Routes = Arc::default();
+    let docs_routes: Routes = Arc::default();
+    let (reg_port, _) = serve(reg_routes.clone());
+    let (docs_port, _) = serve(docs_routes.clone());
+    let reg_base = format!("http://127.0.0.1:{reg_port}");
+    let docs_base = format!("http://127.0.0.1:{docs_port}");
+    let envs = [("FOOTNOTE_CRATES_IO_URL", reg_base.as_str())];
+
+    reg_routes.lock().unwrap().insert(
+        "/api/v1/crates/table_lib/1.0.0".into(),
+        (
+            200,
+            "application/json",
+            json!({"version": {"documentation": format!("{docs_base}/tbl/")}})
+                .to_string()
+                .into_bytes(),
+        ),
+    );
+    let filler = "Documented table API guide explaining rows and columns clearly. ".repeat(4);
+    docs_routes.lock().unwrap().insert(
+        "/tbl/".into(),
+        (
+            200,
+            "text/html",
+            format!(
+                "<html><body><main><h1>Table Lib</h1><p>{filler}</p>\
+                 <table><tr><td>cellvisword</td></tr>\
+                 <p>fostervisword</p>\
+                 <span style=\"display:none\">csshiddensecret</span>\
+                 <span aria-hidden=\"true\">ariahiddensecret</span>\
+                 <template><p>tplhiddensecret</p></template>\
+                 </table></main></body></html>"
+            )
+            .into_bytes(),
+        ),
+    );
+
+    let res = run_cli(
+        &state,
+        &envs,
+        &[
+            "docs",
+            "auto",
+            "--yes",
+            proj.to_str().unwrap(),
+            "--no-embed",
+        ],
+    );
+    assert_eq!(res["libraries"][0]["site"], "docsrs-table_lib", "{res}");
+
+    let found_vis = run_cli(&state, &envs, &["find", "fostervisword"]);
+    assert!(
+        found_vis.to_string().contains("fostervisword"),
+        "{found_vis}"
+    );
+    let found_cell = run_cli(&state, &envs, &["find", "cellvisword"]);
+    assert!(
+        found_cell.to_string().contains("cellvisword"),
+        "{found_cell}"
+    );
+    for secret in ["csshiddensecret", "ariahiddensecret", "tplhiddensecret"] {
+        let found_secret = run_cli(&state, &envs, &["find", secret]);
+        assert!(
+            found_secret["products"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .all(|p| p["results"].as_array().is_none_or(Vec::is_empty)),
+            "{secret} should not be indexed: {found_secret}"
+        );
+    }
+}

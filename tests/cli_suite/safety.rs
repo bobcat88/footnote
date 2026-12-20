@@ -260,3 +260,107 @@ fn v5_databases_work_with_read_only_cli_commands_without_migrating() {
     #[cfg(not(feature = "memory"))]
     let _ = memory_arg;
 }
+
+#[test]
+fn v5_to_v6_memory_and_corpus_cli_upgrade_query_supersede_delete_matrix() {
+    let t = tmp();
+    let state_dir = t.path().join("state");
+    fs::create_dir(&state_dir).unwrap();
+
+    // 1. Corpus v5 DB upgrades to v6 when opened rw (index) and retains searchable pre-existing rows.
+    let corpus_db = t.path().join("corpus_upgrade.db");
+    create_v5_db(
+        &corpus_db,
+        "INSERT INTO sources(id,root,path,sha256,revision,status,extractor) VALUES(1,'','old.md','h1',1,'indexed','md');
+         INSERT INTO chunks(id,source_id,heading,page,line,text) VALUES(1,1,'Old',NULL,1,'legacy corpus alpha');
+         INSERT INTO search_fts(rowid,text,heading) VALUES(1,'legacy corpus alpha','Old');
+         INSERT INTO records(id,fingerprint,payload,payload_sha256,status,revision) VALUES(1,'fp1',json_object('root_cause','legacy record gamma'),'sha1','validated',1);
+         INSERT INTO records_fts(rowid,body) VALUES(1,'legacy record gamma');",
+    );
+    let root = t.path().join("docs");
+    fs::create_dir(&root).unwrap();
+    fs::write(root.join("fresh.md"), "# Fresh\nfresh corpus omega\n").unwrap();
+    let root_s = root.to_str().unwrap();
+    let corpus_s = corpus_db.to_str().unwrap();
+    run_in_state(
+        &state_dir,
+        &[
+            "--db", corpus_s, "index", "--root", root_s, "--allow", root_s,
+        ],
+        None,
+    );
+    let st = run_in_state(&state_dir, &["--db", corpus_s, "stats"], None);
+    assert_eq!(st["schema"], footnote_search::store::SCHEMA, "{st}");
+    let old_search = run_in_state(&state_dir, &["--db", corpus_s, "search", "alpha"], None);
+    assert!(
+        old_search["results"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|r| r.to_string().contains("legacy corpus alpha")),
+        "{old_search}"
+    );
+    let new_search = run_in_state(&state_dir, &["--db", corpus_s, "search", "omega"], None);
+    assert!(
+        new_search["results"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|r| r.to_string().contains("fresh corpus omega")),
+        "{new_search}"
+    );
+
+    // 2. Memory v5 DB upgrades to v6, searches legacy + new rows, and exercises supersede + forget triggers.
+    #[cfg(feature = "memory")]
+    {
+        let memory_db = state_dir.join("memory.db");
+        create_v5_db(
+            &memory_db,
+            "INSERT INTO sources(id,root,path,sha256,revision,status,extractor) VALUES(1,'','memory:1','h2',1,'indexed','memory');
+             INSERT INTO chunks(id,source_id,heading,page,line,text) VALUES(1,1,'',NULL,1,'legacy memory bravo');
+             INSERT INTO search_fts(rowid,text,heading) VALUES(1,'legacy memory bravo','');
+             INSERT INTO memories(source_id,kind,scope,observed_at) VALUES(1,'fact','global','2026-12-17');",
+        );
+        let mem_s = memory_db.to_str().unwrap();
+        let added = run_in_state(
+            &state_dir,
+            &["--db", mem_s, "remember"],
+            Some(
+                r#"[{"text":"new memory delta","kind":"fact","scope":"global","observed_at":"2026-12-17"}]"#,
+            ),
+        );
+        let new_id = added["stored"][0]["id"].as_i64().unwrap().to_string();
+        let mem_stats = run_in_state(&state_dir, &["--db", mem_s, "stats"], None);
+        assert_eq!(
+            mem_stats["schema"],
+            footnote_search::store::SCHEMA,
+            "{mem_stats}"
+        );
+
+        let recall_old = run_in_state(&state_dir, &["--db", mem_s, "memory-recall", "bravo"], None);
+        assert_eq!(
+            recall_old["memories"].as_array().unwrap().len(),
+            1,
+            "{recall_old}"
+        );
+        let recall_new = run_in_state(&state_dir, &["--db", mem_s, "memory-recall", "delta"], None);
+        assert_eq!(
+            recall_new["memories"].as_array().unwrap().len(),
+            1,
+            "{recall_new}"
+        );
+
+        // Supersede by forgetting the new row and verify it no longer recalls.
+        run_in_state(&state_dir, &["--db", mem_s, "forget", &new_id], None);
+        let recall_gone =
+            run_in_state(&state_dir, &["--db", mem_s, "memory-recall", "delta"], None);
+        assert_eq!(
+            recall_gone["memories"].as_array().unwrap().len(),
+            0,
+            "{recall_gone}"
+        );
+        let conn = rusqlite::Connection::open(&memory_db).unwrap();
+        conn.execute_batch("INSERT INTO search_fts(search_fts) VALUES('integrity-check');")
+            .unwrap();
+    }
+}

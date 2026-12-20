@@ -1156,4 +1156,70 @@ mod tests {
         );
         assert!(!hidden.iter().any(|h| h.contains("attr")), "{hidden:?}");
     }
+
+    #[test]
+    fn html_sink_foster_parents_malformed_table_and_hides_css_aria_elements() {
+        // Malformed table triggers html5ever's append_before_sibling and reparent_children paths.
+        let html = concat!(
+            "<html><body><main>",
+            "<table><tr><td>cell-ok</td></tr>",
+            "<p>foster-visible</p>",
+            "<span style=\"display: none\">foster-css-hidden</span>",
+            "<span aria-hidden=\"true\">foster-aria-hidden</span>",
+            "<span style=\"visibility:hidden\">foster-vis-hidden</span>",
+            "<span style=\"opacity:0\">foster-opacity-hidden</span>",
+            "<span style=\"position:absolute;left:-9999px\">foster-offscreen</span>",
+            "<span style=\"font-size:0px\">foster-zero-font</span>",
+            "<span hidden>foster-attr-hidden</span>",
+            "<template><p>foster-tpl-hidden</p></template>",
+            "foster-raw-text",
+            "</table>",
+            "<p>after-table</p>",
+            "</main>",
+            "<aside>sidebar-outside-main</aside>",
+            "</body></html>",
+        );
+        let (source, hidden) = strip_hidden_html(html);
+        assert!(source.contains("cell-ok"), "{source}");
+        assert!(source.contains("foster-visible"), "{source}");
+        assert!(source.contains("foster-raw-text"), "{source}");
+        assert!(source.contains("after-table"), "{source}");
+        for secret in [
+            "foster-css-hidden",
+            "foster-aria-hidden",
+            "foster-vis-hidden",
+            "foster-opacity-hidden",
+            "foster-offscreen",
+            "foster-zero-font",
+            "foster-attr-hidden",
+            "foster-tpl-hidden",
+        ] {
+            assert!(!source.contains(secret), "{secret} leaked in {source}");
+            assert!(
+                hidden.iter().any(|h| h.contains(secret)),
+                "{secret} missing from hidden {hidden:?}"
+            );
+        }
+
+        // Document without <main> falls back to whole visible body text.
+        let no_main = "<html><body><div>fallback-visible</div><div aria-hidden=\"true\">fallback-hidden</div></body></html>";
+        let (fb_src, fb_hidden) = strip_hidden_html(no_main);
+        assert!(fb_src.contains("fallback-visible"), "{fb_src}");
+        assert!(!fb_src.contains("fallback-hidden"), "{fb_src}");
+        assert!(
+            fb_hidden.iter().any(|h| h.contains("fallback-hidden")),
+            "{fb_hidden:?}"
+        );
+
+        // Nested <b> crossing block boundary triggers adoption agency reparent_children.
+        let adoption = "<div><b><i>unclosed</b><span>adopted-visible</span><span style=\"display:none\">adopted-hidden</span></i></div>";
+        let (ad_src, ad_hidden) = strip_hidden_html(adoption);
+        assert!(ad_src.contains("unclosed"), "{ad_src}");
+        assert!(ad_src.contains("adopted-visible"), "{ad_src}");
+        assert!(!ad_src.contains("adopted-hidden"), "{ad_src}");
+        assert!(
+            ad_hidden.iter().any(|h| h.contains("adopted-hidden")),
+            "{ad_hidden:?}"
+        );
+    }
 }
