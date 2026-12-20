@@ -441,12 +441,17 @@ class TestReleaseLocal(unittest.TestCase):
                     exe = root / "target" / "release" / "footnote.exe"
                     exe.parent.mkdir(parents=True, exist_ok=True)
                     exe.write_bytes(b"exe")
+                elif len(cmd) >= 3 and cmd[1:3] == ["plugins", "install"]:
+                    return subprocess.CompletedProcess(
+                        args=cmd, returncode=0, stdout="SHA-256 pinned in this engine", stderr=""
+                    )
                 return subprocess.CompletedProcess(args=cmd, returncode=0, stdout="", stderr="")
 
-            with mock.patch.dict("os.environ", {"VULKAN_SDK": "C:\\VulkanSDK\\1.3"}, clear=False):
+            with mock.patch.dict("os.environ", {"VULKAN_SDK": "C:\\VulkanSDK\\1.3", "CARGO_TARGET_DIR": ""}, clear=False):
                 with mock.patch.object(release_local.os, "name", "nt"):
                     with mock.patch.object(release_local, "_gguf_target_dir", return_value=short_target):
-                        with mock.patch.object(release_local, "find_inno_setup", return_value=None):
+                        with mock.patch.dict("os.environ", {"CARGO_TARGET_DIR": ""}, clear=False), \
+                 mock.patch.object(release_local, "find_inno_setup", return_value=None):
                             built = release_local.build_artifacts(
                                 root,
                                 "0.28.7",
@@ -634,19 +639,24 @@ class TestReleaseLocal(unittest.TestCase):
         batch_sizes: list[int] = []
         sleeps: list[float] = []
         failed_once = False
+        is_draft = False
+        events: list[str] = []
 
         def fake_runner(cmd, **kwargs):
-            nonlocal failed_once
+            nonlocal failed_once, is_draft
             if cmd[:3] == ["gh", "release", "view"]:
-                if not attached:
+                if not events:
                     return subprocess.CompletedProcess(args=cmd, returncode=1, stdout="", stderr="not found")
                 return subprocess.CompletedProcess(
                     args=cmd,
                     returncode=0,
-                    stdout=json.dumps({"assets": [{"name": n} for n in sorted(attached)]}),
+                    stdout=json.dumps({"assets": [{"name": n} for n in sorted(attached)], "isDraft": is_draft}),
                     stderr="",
                 )
             if cmd[:3] == ["gh", "release", "create"]:
+                self.assertIn("--draft", cmd)
+                is_draft = True
+                events.append("create-draft")
                 return subprocess.CompletedProcess(args=cmd, returncode=0, stdout="", stderr="")
             if cmd[:3] == ["gh", "release", "upload"]:
                 files = [Path(p).name for p in cmd[cmd.index("--clobber") + 1 :]]
@@ -655,6 +665,13 @@ class TestReleaseLocal(unittest.TestCase):
                     failed_once = True
                     return subprocess.CompletedProcess(args=cmd, returncode=1, stdout="", stderr="502")
                 attached.update(files)
+                events.append(f"upload:{len(files)}")
+                return subprocess.CompletedProcess(args=cmd, returncode=0, stdout="", stderr="")
+            if cmd[:3] == ["gh", "release", "edit"]:
+                self.assertIn("--draft=false", cmd)
+                self.assertIn("--latest", cmd)
+                is_draft = False
+                events.append("publish")
                 return subprocess.CompletedProcess(args=cmd, returncode=0, stdout="", stderr="")
             raise AssertionError(f"unexpected cmd: {cmd}")
 
@@ -674,6 +691,199 @@ class TestReleaseLocal(unittest.TestCase):
         self.assertEqual(batch_sizes, [4, 4, 4, 2])
         self.assertEqual(sleeps, [2])
         self.assertEqual(len(attached), 10)
+        self.assertEqual(events[0], "create-draft")
+        self.assertEqual(events[-1], "publish")
+        self.assertFalse(is_draft)
+
+    def test_build_artifacts_uses_ninja_and_retries_on_windows_vulkan(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp) / "repo"
+            out_dir = Path(tmp) / "out"
+            short_target = Path(tmp) / "fn-gguf"
+            (root / "crates" / "gguf-runtime").mkdir(parents=True)
+            (root / "crates" / "gguf-runtime" / "Cargo.toml").write_text("[package]\nname='gguf-runtime'\n", encoding="utf-8")
+
+            gguf_attempts = 0
+            recorded: list[tuple[list[str], dict[str, str] | None]] = []
+
+            def fake_runner(cmd, **kwargs):
+                nonlocal gguf_attempts
+                recorded.append((list(cmd), kwargs.get("env")))
+                if "gguf-runtime" in " ".join(cmd):
+                    gguf_attempts += 1
+                    if gguf_attempts == 1:
+                        return subprocess.CompletedProcess(args=cmd, returncode=1, stdout="", stderr="transient")
+                    (short_target / "release").mkdir(parents=True, exist_ok=True)
+                    (short_target / "release" / "footnote_gguf.dll").write_bytes(b"gguf-vk")
+                    vk_dir = short_target / "release" / "build" / "llama-cpp-sys-2" / "out" / "bin"
+                    vk_dir.mkdir(parents=True, exist_ok=True)
+                    (vk_dir / "ggml-vulkan.dll").write_bytes(b"vk")
+                elif cmd[:3] == ["cargo", "build", "--locked"]:
+                    exe = root / "target" / "release" / "footnote.exe"
+                    exe.parent.mkdir(parents=True, exist_ok=True)
+                    exe.write_bytes(b"exe")
+                elif len(cmd) >= 3 and cmd[1:3] == ["plugins", "install"]:
+                    return subprocess.CompletedProcess(args=cmd, returncode=0, stdout="SHA-256 pinned in this engine", stderr="")
+                return subprocess.CompletedProcess(args=cmd, returncode=0, stdout="", stderr="")
+
+            with mock.patch.dict("os.environ", {"VULKAN_SDK": r"C:\VulkanSDK\1.4", "CARGO_TARGET_DIR": ""}, clear=False), \
+                 mock.patch.object(release_local.os, "name", "nt"), \
+                 mock.patch.object(release_local, "_gguf_target_dir", return_value=short_target), \
+                 mock.patch.object(release_local, "find_inno_setup", return_value=None):
+                release_local.build_artifacts(
+                    root,
+                    "0.32.0",
+                    out_dir,
+                    dry_run=False,
+                    runner=fake_runner,
+                    which_fn=lambda name: r"C:\bin\ninja.exe" if name in ("ninja", "ninja.exe") else None,
+                )
+
+            gguf_calls = [c for c in recorded if "gguf-runtime" in " ".join(c[0])]
+            self.assertEqual(len(gguf_calls), 2)
+            for cmd, env in gguf_calls:
+                self.assertNotIn("-j", cmd)
+                self.assertEqual(env["CMAKE_GENERATOR"], "Ninja")
+                self.assertNotIn("CMAKE_BUILD_PARALLEL_LEVEL", env)
+
+    def test_build_artifacts_fails_closed_without_allow_missing_plugins(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp) / "repo"
+            out_dir = Path(tmp) / "out"
+            (root / "crates" / "lang-cpp").mkdir(parents=True)
+            (root / "crates" / "lang-cpp" / "Cargo.toml").write_text("[package]\nname='lang-cpp'\n", encoding="utf-8")
+
+            def fake_runner(cmd, **kwargs):
+                if "lang-cpp" in " ".join(cmd):
+                    return subprocess.CompletedProcess(args=cmd, returncode=1, stdout="", stderr="boom")
+                exe = root / "target" / "release" / "footnote.exe"
+                exe.parent.mkdir(parents=True, exist_ok=True)
+                exe.write_bytes(b"exe")
+                return subprocess.CompletedProcess(args=cmd, returncode=0, stdout="", stderr="")
+
+            with mock.patch.dict("os.environ", {"CARGO_TARGET_DIR": ""}, clear=False), \
+                 mock.patch.object(release_local, "find_inno_setup", return_value=None):
+                with self.assertRaises(release_local.ReleaseError):
+                    release_local.build_artifacts(
+                        root, "0.32.0", out_dir, dry_run=False, allow_missing_plugins=False, runner=fake_runner, which_fn=lambda _: None
+                    )
+                built = release_local.build_artifacts(
+                    root, "0.32.0", out_dir, dry_run=False, allow_missing_plugins=True, runner=fake_runner, which_fn=lambda _: None
+                )
+            self.assertTrue(any(p.name.endswith(".zip") for p in built))
+
+    def test_launcher_needs_npm_ci(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            launcher = Path(tmp)
+            self.assertTrue(release_local._launcher_needs_npm_ci(launcher))
+            bin_path = launcher / "node_modules" / ".bin" / "tauri.cmd"
+            bin_path.parent.mkdir(parents=True)
+            bin_path.write_text("stub", encoding="ascii")
+            lock = launcher / "package-lock.json"
+            inst = launcher / "node_modules" / ".package-lock.json"
+            lock.write_text("{}", encoding="ascii")
+            inst.write_text("{}", encoding="ascii")
+            import os
+            os.utime(lock, (1000, 1000))
+            os.utime(inst, (2000, 2000))
+            self.assertFalse(release_local._launcher_needs_npm_ci(launcher))
+            os.utime(lock, (3000, 3000))
+            self.assertTrue(release_local._launcher_needs_npm_ci(launcher))
+
+    def test_verify_built_engine_objdump_and_gpu_pin(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            exe = Path(tmp) / "footnote.exe"
+            exe.write_bytes(b"mz")
+
+            def bad_objdump(cmd, **kwargs):
+                return subprocess.CompletedProcess(args=cmd, returncode=0, stdout="    DLL Name: ggml-base.dll\n", stderr="")
+
+            with self.assertRaises(release_local.ReleaseError):
+                release_local.verify_built_engine(
+                    exe, vulkan_enabled=False, which_fn=lambda n: "llvm-objdump" if n == "llvm-objdump" else None, runner=bad_objdump
+                )
+
+            def good_objdump_bad_pin(cmd, **kwargs):
+                if cmd[0] == "llvm-objdump":
+                    return subprocess.CompletedProcess(args=cmd, returncode=0, stdout="    DLL Name: KERNEL32.dll\n", stderr="")
+                return subprocess.CompletedProcess(args=cmd, returncode=0, stdout="no pin here\n", stderr="")
+
+            with self.assertRaises(release_local.ReleaseError):
+                release_local.verify_built_engine(
+                    exe, vulkan_enabled=True, which_fn=lambda n: "llvm-objdump" if n == "llvm-objdump" else None, runner=good_objdump_bad_pin
+                )
+
+            def good_all(cmd, **kwargs):
+                if cmd[0] == "llvm-objdump":
+                    return subprocess.CompletedProcess(args=cmd, returncode=0, stdout="    DLL Name: KERNEL32.dll\n", stderr="")
+                return subprocess.CompletedProcess(args=cmd, returncode=0, stdout="SHA-256 pinned in this engine\n", stderr="")
+
+            release_local.verify_built_engine(
+                exe, vulkan_enabled=True, which_fn=lambda n: "llvm-objdump" if n == "llvm-objdump" else None, runner=good_all
+            )
+
+    def test_publish_gitlab_parallel_uploads_and_retries(self) -> None:
+        import threading
+
+        tag = "v0.32.0"
+        lock = threading.Lock()
+        attached: set[str] = set()
+        retried: set[str] = set()
+
+        def fake_runner(cmd, **kwargs):
+            if cmd[:3] == ["glab", "release", "view"]:
+                return subprocess.CompletedProcess(args=cmd, returncode=0, stdout="{}", stderr="")
+            if cmd[:2] == ["glab", "api"]:
+                with lock:
+                    links = [
+                        {
+                            "name": name,
+                            "direct_asset_url": f"{release_local.GITLAB_PROJECT_URL}/-/releases/{tag}/downloads/{name}",
+                        }
+                        for name in sorted(attached)
+                    ]
+                return subprocess.CompletedProcess(args=cmd, returncode=0, stdout=json.dumps({"assets": {"links": links}}), stderr="")
+            if cmd[:3] == ["glab", "release", "upload"]:
+                name = Path(cmd[4]).name
+                with lock:
+                    if name == "a2.bin" and name not in retried:
+                        retried.add(name)
+                        return subprocess.CompletedProcess(args=cmd, returncode=1, stdout="", stderr="503")
+                    attached.add(name)
+                return subprocess.CompletedProcess(args=cmd, returncode=0, stdout="", stderr="")
+            raise AssertionError(f"unexpected cmd: {cmd}")
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            notes = root / "notes.md"
+            notes.write_text("notes\n", encoding="utf-8")
+            assets = []
+            for i in range(6):
+                p = root / f"a{i}.bin"
+                p.write_bytes(b"x")
+                assets.append(p)
+            release_local._publish_gitlab_release(
+                root, tag, assets, notes, runner=fake_runner, sleep_fn=lambda _: None, max_workers=4
+            )
+        self.assertEqual(len(attached), 6)
+        self.assertEqual(retried, {"a2.bin"})
+
+    def test_install_built_locally_reuses_install_local(self) -> None:
+        import install_local
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            engine = root / "footnote.exe"
+            launcher = root / "footnote-launcher.exe"
+            dest = root / "installed"
+            engine.write_bytes(b"e")
+            launcher.write_bytes(b"l")
+            with mock.patch.object(install_local, "verify_installed") as m_verify:
+                installed = release_local.install_built_locally(
+                    ROOT, engine, launcher, expect_gpu_module=True, install_dir=dest
+                )
+            self.assertEqual([p.name for p in installed], ["footnote.exe", "footnote-launcher.exe"])
+            m_verify.assert_called_once_with(dest / "footnote.exe", expect_gpu_module=True)
 
     def test_verify_gguf_runtime_versions_accepts_matching_dlls(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:

@@ -87,7 +87,14 @@ python scripts/release_local.py --version 0.18.0             # build, sign, veri
 python scripts/release_local.py --skip-build --skip-publish  # package and sign existing --out-dir artifacts only
 ```
 
-The script verifies `next-version.py --check`, `check_wiki.py --release`, a clean git tree (unless `--dry-run`), and the presence of `--key-file`, builds `footnote.exe` (and optional `crates/gguf-runtime` / `apps/launcher` installer when Inno Setup `ISCC.exe` is installed), signs and self-verifies artifacts via `scripts/sign_release.py`, publishes the wiki with `WIKI_REMOTE=https://gitlab.com/johanproust/footnote.wiki.git`, and creates both the GitLab release (`glab`) and GitHub mirror release (`gh`) with notes from `CHANGELOG.md`.
+The script verifies `next-version.py --check`, `check_wiki.py --release`, a clean git tree (unless `--dry-run`), and the presence of `--key-file`, builds `footnote.exe` and optional plugins (`crates/gguf-runtime` using `CMAKE_GENERATOR=Ninja` in parallel when `ninja` is installed, falling back to MSBuild `-j 1` otherwise; `crates/lang-cpp`; and `apps/launcher` installer when Inno Setup `ISCC.exe` is installed, skipping redundant `npm ci`). Plugin build failures fail closed unless `--allow-missing-plugins` is passed. Before publishing, it verifies the built engine (`llvm-objdump` no-`llama`/`ggml` import check plus pinned Vulkan SHA-256 check, and optional `--smoke-test` running `installer/smoke-test.ps1 -KeepInstalled`). It signs and self-verifies artifacts via `scripts/sign_release.py`, publishes the wiki with `WIKI_REMOTE=https://gitlab.com/johanproust/footnote.wiki.git`, uploads GitLab release assets in parallel (4 workers with retry and `direct_asset_url` checks), and publishes the GitHub mirror release atomically (draft -> upload batches -> verify -> `--draft=false --latest`). Pass `--install-local` to rotate and install the just-built binaries locally without rebuilding.
+
+For a checkpointed, resumable end-to-end release pipeline (`preflight` -> `bump_and_changelog` -> `release_mr` -> `tag` -> `build_sign_publish` -> `verify_live`), run:
+
+```bash
+python scripts/flow.py release --dry-run
+python scripts/flow.py release 0.32.0 --resume
+```
 
 ### Release signatures (#560)
 
