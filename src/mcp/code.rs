@@ -33,17 +33,7 @@ fn log_lean_code(stats: &footnote_code::GraphReadStats) {
 /// returning the canonicalized path so downstream `code_db` hashes match.
 #[cfg(feature = "code")]
 fn resolve_code_root(args: &Value, session_root: Option<&Path>) -> Result<PathBuf> {
-    let raw_root = match args.get("root") {
-        None | Some(Value::Null) => session_root.map(Path::to_path_buf).ok_or_else(|| {
-            anyhow::anyhow!("`root` is required when the MCP session has no bound project root")
-        })?,
-        Some(Value::String(r)) if !r.trim().is_empty() && r.len() <= 512 => {
-            std::path::PathBuf::from(footnote_core::path_map::map_host_path(r.trim()))
-        }
-        _ => bail!("`root` must be a bounded string path"),
-    };
-    footnote_core::no_links(&raw_root)?;
-    app::canonical(&raw_root)
+    super::resolve_mcp_root(args, session_root)
 }
 
 /// `footnote_code`: validates the arguments, then runs one graph op or a batch on a known project.
@@ -145,11 +135,11 @@ pub(super) fn code_tool(args: &Value, session_meta: &super::SessionMeta) -> Resu
         ),
         // Architecture map (blocks, inter-block links, outside packages) (#345); `target` keeps one block (#529).
         "map" => {
-            let mut map = footnote_code::map(
-                &app::code_db_fresh(&root)?,
-                number("depth", 5, 2)?,
-                target.as_deref(),
-            )?;
+            let db = app::code_db_fresh(&root)?;
+            let depth = number("depth", 5, 2)?;
+            let mut map = crate::code_pool::global_pool().with_conn(&db, |c| {
+                footnote_code::map_in(c, &db, depth, target.as_deref())
+            })?;
             crate::find::add_block_memories(&mut map, &root);
             Ok(map)
         }
@@ -207,7 +197,10 @@ pub(super) fn code_tool(args: &Value, session_meta: &super::SessionMeta) -> Resu
         }
         // Calls in a file or function the graph could not link, with candidates to grep.
         "unresolved" => {
-            footnote_code::unresolved(&app::code_db_fresh(&root)?, need("a file or function")?, 50)
+            let db = app::code_db_fresh(&root)?;
+            let target_u = need("a file or function")?;
+            crate::code_pool::global_pool()
+                .with_conn(&db, |c| footnote_code::unresolved_in(c, &db, target_u, 50))
         }
         // The callers up to `depth` levels, the tests reached and the anchored memories, before a change.
         // When `target` is omitted or `"diff"`, analyze the git diff against `base` (or working tree vs HEAD).
@@ -496,6 +489,15 @@ fn code_batch(
         caller_snippets: Some(callers_opt),
         ..footnote_code::ReadOptions::default()
     };
+    if op == "impact" {
+        let guard = footnote_code::GuardCtx::new(root);
+        let impact_depth = depth.unwrap_or(3);
+        return crate::code_pool::global_pool().with_conn(&db, |c| {
+            collect_value_batch(op, batch, BATCH_MAX_BYTES, |item| {
+                app::code_impact_in(c, &db, Some(&guard), item, impact_depth, limit)
+            })
+        });
+    }
     collect_value_batch(op, batch, BATCH_MAX_BYTES, |item| -> Result<Value> {
         match op {
             "symbol" => {
@@ -505,7 +507,6 @@ fn code_batch(
                 log_lean_code(&stats);
                 Ok(v)
             }
-            "impact" => app::code_impact(root, item, depth.unwrap_or(3), limit),
             _ => unreachable!(),
         }
     })
@@ -1652,6 +1653,9 @@ pub(super) fn joined_code(
     let mut blocks = Vec::new();
 
     for g in &graphs {
+        if results.len() >= limit {
+            break;
+        }
         #[cfg(feature = "memory")]
         let root = roots[g].clone();
         #[cfg(feature = "memory")]
@@ -1666,8 +1670,10 @@ pub(super) fn joined_code(
         #[cfg(not(feature = "memory"))]
         let effective_scope = project;
 
-        // Query file-presence, outline, and symbol lookup on a single pooled connection per graph.
-        let (has_file, outline_res, lookup_res) = crate::code_pool::global_pool()
+        // Query file-presence, outline, map, and symbol lookup on a single pooled connection per graph.
+        let block_name = block_of_path(&norm_path);
+        let need_map = !blocks.iter().any(|b: &Value| b["name"] == block_name);
+        let (has_file, outline_res, map_res, lookup_res) = crate::code_pool::global_pool()
             .with_conn(g, |c| {
                 let has_file = looks_like_file && graph_has_file_in(c, &norm_path);
                 let outline_res = has_file
@@ -1675,21 +1681,22 @@ pub(super) fn joined_code(
                     .transpose()
                     .ok()
                     .flatten();
+                let map_res = (has_file && need_map)
+                    .then(|| footnote_code::map_in(c, g, 2, None).ok())
+                    .flatten();
                 let lookup_res = if is_symbol_query {
                     let symbol = *segments.last().unwrap_or(&query);
                     footnote_code::lookup_in(c, symbol, limit).ok()
                 } else {
                     None
                 };
-                Ok((has_file, outline_res, lookup_res))
+                Ok((has_file, outline_res, map_res, lookup_res))
             })
-            .unwrap_or((false, None, None));
+            .unwrap_or((false, None, None, None));
 
         // 1. File path lookup: outline symbols + owning code-map block + scoped memory cross-links.
         if has_file {
-            let block_name = block_of_path(&norm_path);
-            if !blocks.iter().any(|b: &Value| b["name"] == block_name)
-                && let Ok(map) = footnote_code::map(g, 2, None)
+            if let Some(map) = map_res
                 && let Some(block_obj) = map["blocks"]
                     .as_array()
                     .and_then(|bs| bs.iter().find(|b| b["name"] == block_name))
@@ -1710,6 +1717,9 @@ pub(super) fn joined_code(
                     .flatten()
                     .take(limit)
                 {
+                    if results.len() >= limit {
+                        break;
+                    }
                     let sym_name = s["name"].as_str().unwrap_or_default();
                     let line = s["lines"][0].as_i64().unwrap_or(0);
                     let title = format!(
@@ -1738,6 +1748,9 @@ pub(super) fn joined_code(
         if let Some(v) = lookup_res {
             let qualifier = (segments.len() > 1).then(|| segments[..segments.len() - 1].join("::"));
             for s in v["symbols"].as_array().into_iter().flatten() {
+                if results.len() >= limit {
+                    break;
+                }
                 let path_str = s["path"].as_str().unwrap_or_default();
                 let sym_name = s["name"].as_str().unwrap_or_default();
                 let sig = s["signature"].as_str().unwrap_or_default();

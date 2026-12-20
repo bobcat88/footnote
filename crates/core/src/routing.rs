@@ -272,13 +272,7 @@ fn lock_path(path: &Path) -> PathBuf {
 }
 
 /// The held log lock. Unlocks explicitly on drop, as `GraphLock` does in `footnote-code`.
-struct LogLock(File);
-
-impl Drop for LogLock {
-    fn drop(&mut self) {
-        let _ = self.0.unlock();
-    }
-}
+type LogLock = crate::state::FileUnlockGuard<File>;
 
 #[derive(Clone, Copy)]
 enum LockMode {
@@ -299,7 +293,7 @@ fn lock_log(path: &Path, mode: LockMode) -> Result<LogLock> {
         LockMode::Shared => file.lock_shared()?,
         LockMode::Exclusive => file.lock()?,
     }
-    Ok(LogLock(file))
+    Ok(crate::state::FileUnlockGuard(file))
 }
 
 /// Refuse links on both generations, then report whether either exists. Runs before the lock file is created,

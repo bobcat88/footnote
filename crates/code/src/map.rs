@@ -1,5 +1,6 @@
 use super::{annotated, bridges, open_reader, origin, read, ts};
 use anyhow::{Result, bail};
+use rusqlite::Connection;
 use serde_json::{Value, json};
 use std::collections::HashMap;
 use std::path::Path;
@@ -195,16 +196,20 @@ pub(crate) fn file_doc(guard: &read::GuardCtx<'_>, rel: &str) -> (Option<String>
 /// How many symbol names the map lists per link.
 pub(crate) const TOP_SYMBOLS: usize = 3;
 
-/// The architecture map (see `map_inner`), with the graph's `graph` block (#415).
+/// The architecture map (see `map_conn`), with the graph's `graph` block (#415).
 pub fn map(db: &Path, depth: usize, inside: Option<&str>) -> Result<Value> {
-    annotated(db, map_inner(db, depth, inside))
+    map_in(&open_reader(db)?, db, depth, inside)
+}
+
+/// [`map`] on an already-open graph reader (for connection pooling).
+pub fn map_in(c: &Connection, db: &Path, depth: usize, inside: Option<&str>) -> Result<Value> {
+    annotated(db, map_conn(c, depth, inside))
 }
 
 /// The architecture map: blocks (folders, `depth` deep) with their symbols, links between blocks counted in
 /// references with the symbol names they use most, and the outside packages each block uses. With `inside`, only the
 /// files under that folder count and each file is its own block (the module level of one block, #504).
-pub(crate) fn map_inner(db: &Path, depth: usize, inside: Option<&str>) -> Result<Value> {
-    let c = open_reader(db)?;
+pub(crate) fn map_conn(c: &Connection, depth: usize, inside: Option<&str>) -> Result<Value> {
     let has_outside: bool = c.query_row(
         "SELECT count(*) > 0 FROM sqlite_master WHERE name = 'outside'",
         [],
@@ -335,7 +340,7 @@ pub(crate) fn map_inner(db: &Path, depth: usize, inside: Option<&str>) -> Result
     let bridges = bridges::detect(Path::new(&root), &file_to_block);
     let guard = read::GuardCtx::new(Path::new(&root));
     Ok(json!({
-        "root": root, "origin": origin(&c)?, "depth": depth, "block": inside.as_deref().map(|b| b.trim_end_matches('/')),
+        "root": root, "origin": origin(c)?, "depth": depth, "block": inside.as_deref().map(|b| b.trim_end_matches('/')),
         // An entry block is one no other block references: where a run, a request or a test starts.
         // What each box says it is, from the project's own words: a manifest `description`, or a file's leading doc.
         "blocks": blocks.iter().map(|(b, (f, s))| {

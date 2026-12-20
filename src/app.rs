@@ -1849,52 +1849,18 @@ pub(crate) enum CodeView {
 #[cfg(feature = "code")]
 pub(crate) fn code_lookup(root: &Path, name: &str, limit: usize, view: CodeView) -> Result<Value> {
     let db = code_db_fresh(root)?;
-    let mut v = if view == CodeView::Targeted {
-        footnote_code::lookup_targeted(&db, name, limit)?
-    } else {
-        footnote_code::lookup(&db, name, limit)?
+    let opts = footnote_code::ReadOptions {
+        limit,
+        body: match view {
+            CodeView::Full => footnote_code::BodyMode::None,
+            CodeView::Body => footnote_code::BodyMode::Full,
+            CodeView::Targeted => footnote_code::BodyMode::Preview,
+        },
+        ..footnote_code::ReadOptions::default()
     };
-    if view != CodeView::Full {
-        let stale = v["stale"].clone();
-        let max = if view == CodeView::Targeted { 6 } else { 150 };
-        let field = if view == CodeView::Targeted {
-            "preview"
-        } else {
-            "body"
-        };
-        if let Some(list) = v["symbols"].as_array_mut() {
-            for s in list {
-                let (Some(path), Some(a), Some(b)) = (
-                    s["path"].as_str(),
-                    s["lines"][0].as_u64(),
-                    s["lines"][1].as_u64(),
-                ) else {
-                    continue;
-                };
-                if a == 0
-                    || b < a
-                    || (view == CodeView::Targeted
-                        && stale
-                            .as_array()
-                            .is_some_and(|files| files.contains(&s["path"])))
-                {
-                    continue;
-                }
-                if let Ok(text) = std::fs::read_to_string(root.join(path)) {
-                    let mut lines = text.lines().skip(a as usize - 1).take((b - a + 1) as usize);
-                    let source = lines.by_ref().take(max).collect::<Vec<_>>().join("\n");
-                    s[field] = if view == CodeView::Targeted {
-                        json!(source.chars().take(480).collect::<String>())
-                    } else {
-                        json!(source)
-                    };
-                    if view == CodeView::Body && lines.next().is_some() {
-                        s["body_cut_at"] = json!(max);
-                    }
-                }
-            }
-        }
-    }
+    let (mut v, _stats) = crate::code_pool::global_pool().with_conn(&db, |c| {
+        footnote_code::lookup_with_stats_in(c, &db, root, name, opts)
+    })?;
     if view == CodeView::Targeted {
         v["expand"] = json!(
             "Read path:lines (1-based, inclusive). Repeat without targeted for full links and related context. Re-index stale files first."
@@ -1916,10 +1882,37 @@ pub(crate) fn code_lookup(root: &Path, name: &str, limit: usize, view: CodeView)
 /// The impact radius plus the memories anchored to the files it reaches ("last time this broke...").
 #[cfg(feature = "code")]
 pub(crate) fn code_impact(root: &Path, name: &str, depth: usize, limit: usize) -> Result<Value> {
-    let db = code_db_fresh(root)?;
-    let mut v = footnote_code::impact(&db, name, depth, limit)?;
+    code_impact_with_db(root, &code_db_fresh(root)?, name, depth, limit)
+}
+
+/// [`code_impact`] reusing an already freshly validated code graph path (for batch calls).
+#[cfg(feature = "code")]
+pub(crate) fn code_impact_with_db(
+    root: &Path,
+    db: &Path,
+    name: &str,
+    depth: usize,
+    limit: usize,
+) -> Result<Value> {
+    let guard = footnote_code::GuardCtx::new(root);
+    crate::code_pool::global_pool().with_conn(db, |c| {
+        code_impact_in(c, db, Some(&guard), name, depth, limit)
+    })
+}
+
+/// [`code_impact`] on an open pooled graph connection and shared [`footnote_code::GuardCtx`].
+#[cfg(feature = "code")]
+pub(crate) fn code_impact_in(
+    c: &rusqlite::Connection,
+    db: &Path,
+    guard: Option<&footnote_code::GuardCtx<'_>>,
+    name: &str,
+    depth: usize,
+    limit: usize,
+) -> Result<Value> {
+    let mut v = footnote_code::impact_in(c, db, name, depth, limit)?;
     // The same per-definition summary and radius the PreToolUse hook shows before an edit (#417).
-    v["radius"] = footnote_code::symbol_impacts(&db, Some(root), name)?
+    v["radius"] = footnote_code::symbol_impacts_in(c, guard, name)?
         .iter()
         .map(footnote_code::SymbolImpact::to_json)
         .collect();
@@ -2763,420 +2756,4 @@ mod crash_report_tests {
 }
 
 #[cfg(test)]
-mod hook_fast_path_tests {
-    use super::*;
-
-    #[test]
-    fn matches_exactly_the_hook_forms() {
-        let none: [&str; 0] = [];
-        assert!(matches!(hook_fast_path(&none), Some(None)));
-        assert!(matches!(
-            hook_fast_path(&["lean"]),
-            Some(Some(HookStep::Lean))
-        ));
-        #[cfg(feature = "memory")]
-        assert!(matches!(
-            hook_fast_path(&["embed"]),
-            Some(Some(HookStep::Embed))
-        ));
-    }
-
-    #[test]
-    fn leaves_everything_else_to_clap() {
-        for args in [
-            &["--help"][..],
-            &["-h"],
-            &["--version"],
-            &["-V"],
-            &["lean", "extra"],
-            &["lean", "--help"],
-            &["Lean"],
-            &["bogus"],
-            &[""],
-            &["--lean"],
-        ] {
-            assert!(hook_fast_path(args).is_none(), "{args:?}");
-        }
-    }
-
-    #[test]
-    fn cli_fast_path_handles_version_and_hooks_only() {
-        assert!(matches!(
-            cli_fast_path(&["--version"]),
-            Some(FastPath::Version)
-        ));
-        assert!(matches!(cli_fast_path(&["-V"]), Some(FastPath::Version)));
-        assert!(matches!(
-            cli_fast_path(&["hook"]),
-            Some(FastPath::Hook(None))
-        ));
-        assert!(matches!(
-            cli_fast_path(&["hook", "lean"]),
-            Some(FastPath::Hook(Some(HookStep::Lean)))
-        ));
-        for args in [
-            &["--version", "extra"][..],
-            &["-V", "--help"],
-            &["status", "--version"],
-            &["status", "--memory"],
-            &["--help"],
-        ] {
-            assert!(cli_fast_path(args).is_none(), "{args:?}");
-        }
-    }
-}
-
-#[cfg(test)]
-mod dispatch_tests {
-    use super::*;
-
-    /// Flags as letters: m memory, l lean, r remove-rtk, p add-to-path, d `--db` given.
-    fn plan(flags: &str) -> InstallPlan {
-        install_plan(InstallFlags {
-            memory: flags.contains('m'),
-            lean: flags.contains('l'),
-            remove_rtk: flags.contains('r'),
-            add_to_path: flags.contains('p'),
-            has_db: flags.contains('d'),
-        })
-    }
-
-    #[test]
-    fn install_without_flags_registers_memory_and_lean() {
-        assert_eq!(plan(""), InstallPlan::MemoryAndLean);
-        // `--add-to-path` with no target flag is only the PATH entry.
-        assert_eq!(plan("p"), InstallPlan::PathOnly);
-    }
-
-    #[test]
-    fn install_single_flags_pick_one_step() {
-        assert_eq!(plan("m"), InstallPlan::Memory);
-        assert_eq!(plan("l"), InstallPlan::Lean);
-        assert_eq!(plan("r"), InstallPlan::RemoveRtk);
-        assert_eq!(plan("d"), InstallPlan::Database);
-    }
-
-    #[test]
-    fn install_flag_pairs() {
-        assert_eq!(plan("ml"), InstallPlan::MemoryAndLean);
-        assert_eq!(plan("mlr"), InstallPlan::MemoryAndLean);
-        // `--remove-rtk` with `--memory` is the memory step; the rtk removal is not run.
-        assert_eq!(plan("mr"), InstallPlan::Memory);
-        // Lean wins over `--remove-rtk`, which it applies itself.
-        assert_eq!(plan("lr"), InstallPlan::Lean);
-    }
-
-    #[test]
-    fn install_db_picks_the_corpus_unless_a_flag_narrows_it() {
-        assert_eq!(plan("pd"), InstallPlan::Database);
-        assert_eq!(plan("md"), InstallPlan::Memory);
-        assert_eq!(plan("ld"), InstallPlan::Lean);
-        assert_eq!(plan("rd"), InstallPlan::RemoveRtk);
-        assert_eq!(plan("mld"), InstallPlan::MemoryAndLean);
-    }
-
-    #[test]
-    fn install_add_to_path_only_stands_alone_without_other_flags() {
-        for others in ["m", "l", "r", "d"] {
-            assert_ne!(plan(&format!("{others}p")), InstallPlan::PathOnly);
-        }
-    }
-
-    /// Parsing the full `Cli` needs the 8 MB stack the command thread gets (#265); a test thread has 2 MB.
-    fn needs(args: &[&str]) -> bool {
-        std::thread::scope(|scope| {
-            std::thread::Builder::new()
-                .stack_size(8 << 20)
-                .spawn_scoped(scope, || {
-                    let cli = Cli::try_parse_from(
-                        std::iter::once("footnote").chain(args.iter().copied()),
-                    )
-                    .expect("valid arguments");
-                    needs_db(&cli.command, cli.db.is_some())
-                })
-                .unwrap()
-                .join()
-                .unwrap()
-        })
-    }
-
-    #[test]
-    fn database_free_commands_skip_the_database() {
-        for args in [
-            &["status"][..],
-            &["status", "--memory"],
-            &["install"],
-            &["usage"],
-            &["config", "get"],
-            &["options"],
-            &["readiness"],
-        ] {
-            assert!(!needs(args), "{args:?}");
-        }
-    }
-
-    #[test]
-    fn database_commands_open_it() {
-        for args in [
-            &["--db", "x.db", "stats"][..],
-            &["--db", "x.db", "search", "q"],
-            &["--db", "x.db", "get", "1"],
-        ] {
-            assert!(needs(args), "{args:?}");
-        }
-    }
-
-    #[cfg(feature = "library")]
-    #[test]
-    fn index_opens_the_database_only_when_one_is_given() {
-        assert!(!needs(&["index", "docs"]));
-        assert!(needs(&["--db", "x.db", "index", "docs"]));
-    }
-}
-
-#[cfg(test)]
-mod window_read_tests {
-    use super::*;
-
-    fn parse_read_table(source: &str, const_name: &str) -> Vec<Vec<String>> {
-        let marker = format!("const {const_name}: &[&[&str]] = &[");
-        let start = source
-            .find(&marker)
-            .unwrap_or_else(|| panic!("missing {const_name}"));
-        let body = &source[start + marker.len()..];
-        let end = body.find("];").expect("unterminated read table");
-        body[..end]
-            .lines()
-            .filter_map(|line| {
-                let line = line.trim();
-                let inner = line.strip_prefix("&[")?.strip_suffix("],")?;
-                let items = inner
-                    .split(',')
-                    .map(|part| part.trim().trim_matches('"').to_string())
-                    .collect::<Vec<_>>();
-                Some(items)
-            })
-            .collect()
-    }
-
-    #[test]
-    fn window_reads_match_launcher_daemon_reads() {
-        let launcher_src = include_str!("../apps/launcher/src-tauri/src/daemon.rs");
-        let launcher_reads = parse_read_table(launcher_src, "READS");
-        let engine_reads: Vec<Vec<String>> = WINDOW_READS
-            .iter()
-            .map(|r| r.iter().map(|s| (*s).to_string()).collect())
-            .collect();
-        assert_eq!(engine_reads, launcher_reads);
-    }
-
-    #[test]
-    fn status_memory_is_a_window_read_and_full_status_is_not() {
-        let s = |a: &[&str]| a.iter().map(|x| (*x).to_string()).collect::<Vec<_>>();
-        assert!(is_window_read(&s(&["status", "--memory"])));
-        assert!(!is_window_read(&s(&["status"])));
-        assert!(!is_window_read(&s(&["status", "--other"])));
-    }
-
-    #[cfg(feature = "code")]
-    #[test]
-    fn linked_worktree_falls_back_to_main_root_code_db_when_absent() {
-        let tmp = tempfile::tempdir().unwrap();
-        let state = tmp.path().join("state");
-        let main_repo = tmp.path().join("main-repo");
-        let wt_git = main_repo.join(".git").join("worktrees").join("wt1");
-        let wt_root = tmp.path().join("wt1");
-        std::fs::create_dir_all(&wt_git).unwrap();
-        std::fs::create_dir_all(&wt_root).unwrap();
-        std::fs::write(
-            wt_root.join(".git"),
-            format!("gitdir: {}\n", wt_git.display()),
-        )
-        .unwrap();
-        std::fs::write(wt_git.join("commondir"), "../..\n").unwrap();
-        std::fs::write(
-            wt_git.join("gitdir"),
-            format!("{}\n", wt_root.join(".git").display()),
-        )
-        .unwrap();
-
-        let main_db = super::code_db_in(&state, &main_repo).unwrap();
-        std::fs::create_dir_all(main_db.parent().unwrap()).unwrap();
-        std::fs::write(&main_db, b"main-db").unwrap();
-
-        assert_eq!(super::worktree_main_root(&wt_root), Some(main_repo.clone()));
-        assert_eq!(
-            super::resolve_code_db_in(&state, &wt_root).unwrap(),
-            main_db
-        );
-    }
-
-    #[cfg(feature = "code")]
-    #[test]
-    fn linked_worktree_prefers_own_code_db_when_present() {
-        let tmp = tempfile::tempdir().unwrap();
-        let state = tmp.path().join("state");
-        let main_repo = tmp.path().join("main-repo");
-        let wt_git = main_repo.join(".git").join("worktrees").join("wt1");
-        let wt_root = tmp.path().join("wt1");
-        std::fs::create_dir_all(&wt_git).unwrap();
-        std::fs::create_dir_all(&wt_root).unwrap();
-        std::fs::write(
-            wt_root.join(".git"),
-            "gitdir: ../main-repo/.git/worktrees/wt1\n",
-        )
-        .unwrap();
-        std::fs::write(wt_git.join("commondir"), "../..\n").unwrap();
-        std::fs::write(
-            wt_git.join("gitdir"),
-            format!("{}\n", wt_root.join(".git").display()),
-        )
-        .unwrap();
-
-        let main_db = super::code_db_in(&state, &main_repo).unwrap();
-        let wt_db = super::code_db_in(&state, &wt_root).unwrap();
-        std::fs::create_dir_all(main_db.parent().unwrap()).unwrap();
-        std::fs::write(&main_db, b"main-db").unwrap();
-        std::fs::write(&wt_db, b"wt-db").unwrap();
-
-        assert_eq!(super::resolve_code_db_in(&state, &wt_root).unwrap(), wt_db);
-    }
-
-    #[cfg(feature = "code")]
-    #[test]
-    fn regular_repo_has_no_worktree_fallback() {
-        let tmp = tempfile::tempdir().unwrap();
-        let state = tmp.path().join("state");
-        let repo = tmp.path().join("regular-repo");
-        std::fs::create_dir_all(repo.join(".git")).unwrap();
-
-        assert_eq!(super::worktree_main_root(&repo), None);
-        let expected = super::code_db_in(&state, &repo).unwrap();
-        assert_eq!(super::resolve_code_db_in(&state, &repo).unwrap(), expected);
-    }
-
-    #[cfg(feature = "code")]
-    #[test]
-    fn worktree_main_root_rejects_forged_commondir_and_missing_backpointer() {
-        let tmp = tempfile::tempdir().unwrap();
-        let main_repo = tmp.path().join("main-repo");
-        std::fs::create_dir_all(main_repo.join(".git").join("worktrees").join("wt1")).unwrap();
-
-        // 1. Forged `.git` pointing to a local `.gd` whose `commondir` points to `main_repo/.git`
-        // (not under `main_repo/.git/worktrees/`).
-        let forged_local = tmp.path().join("forged-local");
-        let forged_gd = forged_local.join(".gd");
-        std::fs::create_dir_all(&forged_gd).unwrap();
-        std::fs::write(forged_local.join(".git"), "gitdir: ./.gd\n").unwrap();
-        std::fs::write(
-            forged_gd.join("commondir"),
-            format!("{}\n", main_repo.join(".git").display()),
-        )
-        .unwrap();
-        std::fs::write(
-            forged_gd.join("gitdir"),
-            format!("{}\n", forged_local.join(".git").display()),
-        )
-        .unwrap();
-        assert_eq!(
-            super::worktree_main_root(&forged_local),
-            None,
-            "git_dir outside <main_root>/.git/worktrees/ must be rejected"
-        );
-
-        // 2. `.git` points into `<main_root>/.git/worktrees/wt1`, but `wt1/gitdir` back-pointer
-        // is missing or points elsewhere.
-        let wt_git = main_repo.join(".git").join("worktrees").join("wt1");
-        std::fs::write(wt_git.join("commondir"), "../..\n").unwrap();
-        let forged_no_back = tmp.path().join("forged-no-back");
-        std::fs::create_dir_all(&forged_no_back).unwrap();
-        std::fs::write(
-            forged_no_back.join(".git"),
-            format!("gitdir: {}\n", wt_git.display()),
-        )
-        .unwrap();
-        assert_eq!(
-            super::worktree_main_root(&forged_no_back),
-            None,
-            "missing <git_dir>/gitdir back-pointer must be rejected"
-        );
-
-        let other = tmp.path().join("other-wt");
-        std::fs::create_dir_all(&other).unwrap();
-        std::fs::write(
-            other.join(".git"),
-            format!("gitdir: {}\n", wt_git.display()),
-        )
-        .unwrap();
-        std::fs::write(
-            wt_git.join("gitdir"),
-            format!("{}\n", other.join(".git").display()),
-        )
-        .unwrap();
-        assert_eq!(
-            super::worktree_main_root(&forged_no_back),
-            None,
-            "mismatched <git_dir>/gitdir back-pointer must be rejected"
-        );
-        assert_eq!(
-            super::worktree_main_root(&other),
-            Some(main_repo.clone()),
-            "legitimate worktree with matching back-pointer must succeed"
-        );
-    }
-}
-
-#[cfg(all(test, feature = "code"))]
-mod cpp_detect_tests {
-    use super::*;
-
-    #[test]
-    fn code_index_reports_skipped_cpp_files_and_hint_when_lang_cpp_is_absent() {
-        let tmp = tempfile::tempdir().unwrap();
-        let state = tmp.path().join("state");
-        let project = tmp.path().join("project");
-        std::fs::create_dir_all(&state).unwrap();
-        std::fs::create_dir_all(&project).unwrap();
-        std::fs::write(project.join("main.cpp"), "int main() { return 0; }\n").unwrap();
-        std::fs::write(project.join("util.hpp"), "struct Helper {};\n").unwrap();
-        std::fs::write(project.join("lib.rs"), "pub fn ok() {}\n").unwrap();
-
-        let out = code_index_command_in(&state, &project, false, false, true, false).unwrap();
-        assert_eq!(out["skipped_cpp_files"], 2);
-        assert_eq!(
-            out["cpp_module_hint"],
-            "footnote plugins install lang-cpp --yes"
-        );
-        assert!(!footnote_code::plugin_path_in(&state).exists());
-    }
-
-    #[test]
-    fn code_index_omits_cpp_hint_when_no_cpp_files_exist() {
-        let tmp = tempfile::tempdir().unwrap();
-        let state = tmp.path().join("state");
-        let project = tmp.path().join("project");
-        std::fs::create_dir_all(&state).unwrap();
-        std::fs::create_dir_all(&project).unwrap();
-        std::fs::write(project.join("lib.rs"), "pub fn ok() {}\n").unwrap();
-
-        let out = code_index_command_in(&state, &project, false, false, true, false).unwrap();
-        assert!(out.get("skipped_cpp_files").is_none(), "{out}");
-        assert!(out.get("cpp_module_hint").is_none(), "{out}");
-    }
-
-    #[test]
-    fn code_index_omits_cpp_hint_when_lang_cpp_is_installed() {
-        let tmp = tempfile::tempdir().unwrap();
-        let state = tmp.path().join("state");
-        let project = tmp.path().join("project");
-        std::fs::create_dir_all(&project).unwrap();
-        std::fs::write(project.join("main.cpp"), "int main() { return 0; }\n").unwrap();
-        let plugin = footnote_code::plugin_path_in(&state);
-        std::fs::create_dir_all(plugin.parent().unwrap()).unwrap();
-        std::fs::write(&plugin, b"fake-lang-cpp").unwrap();
-
-        let out = code_index_command_in(&state, &project, false, false, true, false).unwrap();
-        assert!(out.get("skipped_cpp_files").is_none(), "{out}");
-        assert!(out.get("cpp_module_hint").is_none(), "{out}");
-    }
-}
+mod tests;

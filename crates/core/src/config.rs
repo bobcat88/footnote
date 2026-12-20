@@ -428,14 +428,19 @@ fn windows_program_data() -> Option<PathBuf> {
 }
 
 fn default_policy_path() -> Option<PathBuf> {
-    #[cfg(windows)]
-    {
-        windows_program_data().map(|d| d.join("footnote/policy.json"))
-    }
-    #[cfg(not(windows))]
-    {
-        Some(PathBuf::from("/etc/footnote/policy.json"))
-    }
+    static DEFAULT_POLICY: OnceLock<Option<PathBuf>> = OnceLock::new();
+    DEFAULT_POLICY
+        .get_or_init(|| {
+            #[cfg(windows)]
+            {
+                windows_program_data().map(|d| d.join("footnote/policy.json"))
+            }
+            #[cfg(not(windows))]
+            {
+                Some(PathBuf::from("/etc/footnote/policy.json"))
+            }
+        })
+        .clone()
 }
 
 #[must_use]
@@ -529,20 +534,18 @@ pub(crate) fn file_stamp(path: &Path) -> Result<FileStamp> {
     }
 }
 
-type PolicyCacheMap = HashMap<PathBuf, (FileStamp, std::sync::Arc<Map<String, Value>>)>;
-static POLICY_CACHE: OnceLock<Mutex<PolicyCacheMap>> = OnceLock::new();
-type PluginPolicyCacheMap =
-    HashMap<PathBuf, (FileStamp, std::sync::Arc<HashMap<String, PluginPolicyRule>>)>;
-static PLUGIN_POLICY_CACHE: OnceLock<Mutex<PluginPolicyCacheMap>> = OnceLock::new();
+struct PolicyDoc {
+    options: std::sync::Arc<Map<String, Value>>,
+    plugins: std::sync::Arc<HashMap<String, PluginPolicyRule>>,
+}
+
+type PolicyDocCacheMap = HashMap<PathBuf, (FileStamp, std::sync::Arc<PolicyDoc>)>;
+static POLICY_DOC_CACHE: OnceLock<Mutex<PolicyDocCacheMap>> = OnceLock::new();
 type UserCacheMap = HashMap<PathBuf, (FileStamp, std::sync::Arc<Map<String, Value>>)>;
 static USER_CACHE: OnceLock<Mutex<UserCacheMap>> = OnceLock::new();
 
-fn policy_cache() -> &'static Mutex<PolicyCacheMap> {
-    POLICY_CACHE.get_or_init(|| Mutex::new(HashMap::new()))
-}
-
-fn plugin_policy_cache() -> &'static Mutex<PluginPolicyCacheMap> {
-    PLUGIN_POLICY_CACHE.get_or_init(|| Mutex::new(HashMap::new()))
+fn policy_doc_cache() -> &'static Mutex<PolicyDocCacheMap> {
+    POLICY_DOC_CACHE.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
 fn user_cache() -> &'static Mutex<UserCacheMap> {
@@ -550,24 +553,23 @@ fn user_cache() -> &'static Mutex<UserCacheMap> {
 }
 
 fn evict_policy_cache(path: &Path) {
-    let mut guard = match policy_cache().lock() {
-        Ok(g) => g,
-        Err(p) => p.into_inner(),
-    };
-    guard.remove(path);
-    let mut plugin_guard = match plugin_policy_cache().lock() {
-        Ok(g) => g,
-        Err(p) => p.into_inner(),
-    };
-    plugin_guard.remove(path);
+    if let Some(cache) = POLICY_DOC_CACHE.get() {
+        let mut guard = match cache.lock() {
+            Ok(g) => g,
+            Err(p) => p.into_inner(),
+        };
+        guard.remove(path);
+    }
 }
 
 fn invalidate_user_cache(path: &Path) {
-    let mut guard = match user_cache().lock() {
-        Ok(g) => g,
-        Err(p) => p.into_inner(),
-    };
-    guard.remove(path);
+    if let Some(cache) = USER_CACHE.get() {
+        let mut guard = match cache.lock() {
+            Ok(g) => g,
+            Err(p) => p.into_inner(),
+        };
+        guard.remove(path);
+    }
 }
 
 /// Options forced by the company: key -> {value, reason}. No file: nothing forced. An unreadable or unresolvable policy
@@ -627,23 +629,26 @@ pub fn plugin_policy(id: &str) -> Result<Option<PluginPolicyRule>> {
     plugin_policy_at(policy_path(), id)
 }
 
-/// `plugin_policy` against the policy file at `path`.
-pub fn plugin_policy_at(path: Option<PathBuf>, id: &str) -> Result<Option<PluginPolicyRule>> {
+fn read_policy_doc(path: Option<PathBuf>) -> Result<std::sync::Arc<PolicyDoc>> {
     let path = path.context("cannot determine system company policy path")?;
     let stamp = file_stamp(&path)?;
+    // A stamp hit returns what an earlier call read after a full `no_links` walk, so the walk runs on a miss only. The
+    // leaf was just checked by `file_stamp`; a parent swapped for a link would have to leave the same size, mtime and
+    // creation time, which means the same file content.
     if (!stamp.exists || stamp.modified.is_some())
-        && let Ok(guard) = plugin_policy_cache().lock()
-        && let Some((cached_stamp, cached_rules)) = guard.get(&path)
+        && let Some(cache) = POLICY_DOC_CACHE.get()
+        && let Ok(guard) = cache.lock()
+        && let Some((cached_stamp, cached_doc)) = guard.get(&path)
         && *cached_stamp == stamp
     {
-        return Ok(cached_rules
-            .get(id)
-            .or_else(|| cached_rules.get("*"))
-            .cloned());
+        return Ok(std::sync::Arc::clone(cached_doc));
     }
-    let parsed = (|| -> Result<HashMap<String, PluginPolicyRule>> {
+    let parsed = (|| -> Result<PolicyDoc> {
         if !stamp.exists {
-            return Ok(HashMap::new());
+            return Ok(PolicyDoc {
+                options: std::sync::Arc::new(Map::new()),
+                plugins: std::sync::Arc::new(HashMap::new()),
+            });
         }
         crate::no_links(&path)?;
         let v: Value = serde_json::from_slice(&crate::bounded_read_checked(&path)?)
@@ -651,28 +656,39 @@ pub fn plugin_policy_at(path: Option<PathBuf>, id: &str) -> Result<Option<Plugin
         let Some(root) = v.as_object() else {
             bail!("company policy {}: expected a JSON object", path.display());
         };
-        // Same full validation as `policy_at_arc`: a malformed `options` section fails the policy closed here too.
-        policy_options(root, &path)?;
-        plugin_rules(root, &path)
+        let plugins = std::sync::Arc::new(plugin_rules(root, &path)?);
+        let options = std::sync::Arc::new(policy_options(root, &path)?);
+        Ok(PolicyDoc { options, plugins })
     })();
-    let rules = match parsed {
-        Ok(r) => std::sync::Arc::new(r),
+    // A failed read must not leave an older success behind: a later stamp match would serve it over the error.
+    let doc = match parsed {
+        Ok(d) => std::sync::Arc::new(d),
         Err(e) => {
             evict_policy_cache(&path);
             return Err(e);
         }
     };
     if !stamp.exists || stamp.modified.is_some() {
-        let mut guard = match plugin_policy_cache().lock() {
+        let mut guard = match policy_doc_cache().lock() {
             Ok(g) => g,
             Err(p) => p.into_inner(),
         };
         if guard.len() >= MAX_CONFIG_CACHE && !guard.contains_key(&path) {
             guard.clear();
         }
-        guard.insert(path, (stamp, std::sync::Arc::clone(&rules)));
+        guard.insert(path, (stamp, std::sync::Arc::clone(&doc)));
     }
-    Ok(rules.get(id).or_else(|| rules.get("*")).cloned())
+    Ok(doc)
+}
+
+/// `plugin_policy` against the policy file at `path`.
+pub fn plugin_policy_at(path: Option<PathBuf>, id: &str) -> Result<Option<PluginPolicyRule>> {
+    let doc = read_policy_doc(path)?;
+    Ok(doc
+        .plugins
+        .get(id)
+        .or_else(|| doc.plugins.get("*"))
+        .cloned())
 }
 
 /// The `plugins` section of a policy, checked: every entry is `{"action": "forbid"|"allow"|"pre_approve", "reason"?: string}`.
@@ -738,54 +754,7 @@ fn policy_options(root: &Map<String, Value>, path: &Path) -> Result<Map<String, 
 }
 
 fn policy_at_arc(path: Option<PathBuf>) -> Result<std::sync::Arc<Map<String, Value>>> {
-    let path = path.context("cannot determine system company policy path")?;
-    let stamp = file_stamp(&path)?;
-    // A stamp hit returns what an earlier call read after a full `no_links` walk, so the walk runs on a miss only. The
-    // leaf was just checked by `file_stamp`; a parent swapped for a link would have to leave the same size, mtime and
-    // creation time, which means the same file content.
-    if (!stamp.exists || stamp.modified.is_some())
-        && let Ok(guard) = policy_cache().lock()
-        && let Some((cached_stamp, cached_map)) = guard.get(&path)
-        && *cached_stamp == stamp
-    {
-        return Ok(std::sync::Arc::clone(cached_map));
-    }
-    let parsed = (|| -> Result<Map<String, Value>> {
-        if stamp.exists {
-            crate::no_links(&path)?;
-        }
-        Ok(if !stamp.exists {
-            Map::new()
-        } else {
-            let v: Value = serde_json::from_slice(&crate::bounded_read_checked(&path)?)
-                .with_context(|| format!("company policy {}", path.display()))?;
-            let Some(root) = v.as_object() else {
-                bail!("company policy {}: expected a JSON object", path.display());
-            };
-            // A malformed `plugins` section fails the whole policy closed, like a malformed option.
-            plugin_rules(root, &path)?;
-            policy_options(root, &path)?
-        })
-    })();
-    // A failed read must not leave an older success behind: a later stamp match would serve it over the error.
-    let map = match parsed {
-        Ok(m) => std::sync::Arc::new(m),
-        Err(e) => {
-            evict_policy_cache(&path);
-            return Err(e);
-        }
-    };
-    if !stamp.exists || stamp.modified.is_some() {
-        let mut guard = match policy_cache().lock() {
-            Ok(g) => g,
-            Err(p) => p.into_inner(),
-        };
-        if guard.len() >= MAX_CONFIG_CACHE && !guard.contains_key(&path) {
-            guard.clear();
-        }
-        guard.insert(path, (stamp, std::sync::Arc::clone(&map)));
-    }
-    Ok(map)
+    read_policy_doc(path).map(|doc| std::sync::Arc::clone(&doc.options))
 }
 
 /// Merged settings for one product, keyed by the settings path and valid while both source `Arc`s are the cached ones.
@@ -794,14 +763,14 @@ type MergedEntry = (
     std::sync::Arc<Map<String, Value>>,
     std::sync::Arc<Value>,
 );
-static MERGED_CACHE: OnceLock<Mutex<HashMap<(PathBuf, String), MergedEntry>>> = OnceLock::new();
+static MERGED_CACHE: OnceLock<Mutex<HashMap<PathBuf, MergedEntry>>> = OnceLock::new();
 
 /// A product's settings as its code sees them: the user's file, then the policy on top. Hot callers use this form: a
 /// cache hit costs two stats and no map clone.
 pub fn product_settings_arc(state: &Path, product: &str) -> Result<std::sync::Arc<Value>> {
     let user = read_user_arc(state, product)?;
     let policy = policy_at_arc(policy_path())?;
-    let key = (settings_file(state, product), product.to_string());
+    let key = settings_file(state, product);
     let cache = MERGED_CACHE.get_or_init(|| Mutex::new(HashMap::new()));
     if let Ok(guard) = cache.lock()
         && let Some((u, p, merged)) = guard.get(&key)
@@ -904,7 +873,14 @@ fn read_user_arc(state: &Path, product: &str) -> Result<std::sync::Arc<Map<Strin
         crate::no_links(&path)
             .with_context(|| format!("check settings file {}", path.display()))?;
         #[cfg(windows)]
-        let bytes = retry_permission_denied(|| crate::bounded_read_checked(&path));
+        let bytes = crate::state::retry_windows_sharing(
+            std::time::Duration::from_millis(50),
+            || crate::bounded_read_checked(&path),
+            |e: &anyhow::Error| {
+                e.downcast_ref::<std::io::Error>()
+                    .is_some_and(crate::state::is_windows_sharing_or_lock_error)
+            },
+        );
         #[cfg(not(windows))]
         let bytes = crate::bounded_read_checked(&path);
         let bytes = bytes.with_context(|| format!("read settings file {}", path.display()))?;
@@ -931,22 +907,6 @@ fn read_user_arc(state: &Path, product: &str) -> Result<std::sync::Arc<Map<Strin
         guard.insert(path, (stamp, std::sync::Arc::clone(&map)));
     }
     Ok(map)
-}
-
-#[cfg(windows)]
-fn retry_permission_denied<T>(mut read: impl FnMut() -> Result<T>) -> Result<T> {
-    for delay_ms in [5u64, 10, 15, 20] {
-        match read() {
-            Err(e)
-                if e.downcast_ref::<std::io::Error>()
-                    .is_some_and(crate::state::is_windows_sharing_or_lock_error) =>
-            {
-                std::thread::sleep(std::time::Duration::from_millis(delay_ms));
-            }
-            result => return result,
-        }
-    }
-    read()
 }
 
 /// Validate a directory-path option (empty resets to the default location; non-empty must be an absolute directory
@@ -1300,21 +1260,27 @@ mod tests {
         );
     }
 
-    #[cfg(windows)]
+    #[cfg(all(test, windows))]
     #[test]
     fn retries_transient_permission_denied_settings_reads() {
         let mut attempts = 0;
-        let result = super::retry_permission_denied(|| {
-            attempts += 1;
-            if attempts == 1 {
-                Err(std::io::Error::from(std::io::ErrorKind::PermissionDenied).into())
-            } else {
-                Ok(7)
-            }
-        })
-        .unwrap();
+        let result: anyhow::Result<i32> = crate::state::retry_windows_sharing(
+            std::time::Duration::from_millis(50),
+            || {
+                attempts += 1;
+                if attempts == 1 {
+                    Err(std::io::Error::from(std::io::ErrorKind::PermissionDenied).into())
+                } else {
+                    Ok(7)
+                }
+            },
+            |e: &anyhow::Error| {
+                e.downcast_ref::<std::io::Error>()
+                    .is_some_and(crate::state::is_windows_sharing_or_lock_error)
+            },
+        );
 
-        assert_eq!(result, 7);
+        assert_eq!(result.unwrap(), 7);
         assert_eq!(attempts, 2);
     }
 

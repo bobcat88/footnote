@@ -109,27 +109,21 @@ fn canonical_hash(value: &Value) -> Result<String> {
     Ok(crate::hex_lower(&hasher.finalize()))
 }
 
-/// The chain link: SHA-256 of `"{prev}|{canonical(entry)}"`, streamed.
-fn entry_hash(prev: &str, entry: &Value) -> Result<String> {
+/// The chain link: SHA-256 of `"{prev}|{canonical(entry)}"`, serialized through reusable `buf`.
+fn entry_hash_with_buf(prev: &str, entry: &Value, buf: &mut Vec<u8>) -> Result<String> {
+    buf.clear();
+    serde_json::to_writer(&mut *buf, entry).context("serialize audit entry")?;
     let mut hasher = Sha256::new();
     hasher.update(prev);
     hasher.update(b"|");
-    serde_json::to_writer(&mut hasher, entry).context("serialize audit entry")?;
+    hasher.update(&buf);
     Ok(crate::hex_lower(&hasher.finalize()))
 }
 
-/// Streams serializer output into an HMAC.
-struct HmacWriter(ring::hmac::Context);
-
-impl Write for HmacWriter {
-    fn write(&mut self, data: &[u8]) -> std::io::Result<usize> {
-        self.0.update(data);
-        Ok(data.len())
-    }
-
-    fn flush(&mut self) -> std::io::Result<()> {
-        Ok(())
-    }
+/// The chain link: SHA-256 of `"{prev}|{canonical(entry)}"`, streamed.
+fn entry_hash(prev: &str, entry: &Value) -> Result<String> {
+    let mut buf = Vec::new();
+    entry_hash_with_buf(prev, entry, &mut buf)
 }
 
 fn hmac_key(key: &[u8]) -> ring::hmac::Key {
@@ -155,12 +149,24 @@ fn mac_version(entry: &Value) -> Result<MacVersion> {
 }
 
 /// The entry body includes `prev` and `mac_version` and excludes `mac` and `hash`.
-fn full_entry_mac(key: &ring::hmac::Key, body: &mut Value) -> Result<String> {
+fn full_entry_mac_with_buf(
+    key: &ring::hmac::Key,
+    body: &mut Value,
+    buf: &mut Vec<u8>,
+) -> Result<String> {
     body.sort_all_objects();
-    let mut mac = HmacWriter(ring::hmac::Context::with_key(key));
-    mac.0.update(b"footnote.audit.v2\0");
-    serde_json::to_writer(&mut mac, body).context("serialize audit entry for MAC")?;
-    Ok(crate::hex_lower(mac.0.sign().as_ref()))
+    buf.clear();
+    serde_json::to_writer(&mut *buf, body).context("serialize audit entry for MAC")?;
+    let mut ctx = ring::hmac::Context::with_key(key);
+    ctx.update(b"footnote.audit.v2\0");
+    ctx.update(buf);
+    Ok(crate::hex_lower(ctx.sign().as_ref()))
+}
+
+/// The entry body includes `prev` and `mac_version` and excludes `mac` and `hash`.
+fn full_entry_mac(key: &ring::hmac::Key, body: &mut Value) -> Result<String> {
+    let mut buf = Vec::new();
+    full_entry_mac_with_buf(key, body, &mut buf)
 }
 
 /// `body` excludes `hash`, and its version and chain fields have been checked.
@@ -364,42 +370,53 @@ impl Default for AuditHead {
     }
 }
 
-struct UnlockGuard<'a>(&'a mut File);
-
-impl Drop for UnlockGuard<'_> {
-    fn drop(&mut self) {
-        let _ = self.0.unlock();
-    }
-}
+use crate::state::FileUnlockGuard as UnlockGuard;
 
 impl Audit {
     /// Open (or create) the log, verifying any existing chain first. A broken
     /// chain refuses to serve: an unaccountable session must not start.
     pub fn open(path: &Path, key: Option<Vec<u8>>) -> Result<Self> {
         crate::no_links(path)?;
-        if path.exists() {
-            recover_torn_tail(path)?;
-        }
-        let (head, verified_len) = if path.exists() {
-            verify_with_len(path, key.as_deref()).with_context(|| {
-                format!(
-                    "audit log {} does not verify; refusing to serve",
-                    path.display()
-                )
-            })?
-        } else {
-            (AuditHead::default(), 0)
-        };
-        if head.mac_version == MacVersion::FullEntry && key.is_none() {
-            bail!("audit log {} requires a MAC key to append", path.display());
-        }
         if let Some(parent) = path.parent()
             && !parent.as_os_str().is_empty()
         {
             crate::state::ensure_private_dir(parent)
                 .with_context(|| format!("create audit directory {}", parent.display()))?;
         }
-        let file = open_audit_file(path)?;
+        let existing = match OpenOptions::new().read(true).write(true).open(path) {
+            Ok(file) => Some(file),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+            Err(e) => return Err(e).with_context(|| format!("open audit log {}", path.display())),
+        };
+        let (file, head, verified_len) = match existing {
+            Some(mut file) => {
+                // Single `no_links`, single open, and single exclusive lock covering both torn-tail
+                // recovery and full chain verification before caching the handle for appends.
+                file.lock()
+                    .with_context(|| format!("lock audit log {}", path.display()))?;
+                let (head, verified_len) = {
+                    let locked = UnlockGuard(&mut file);
+                    if let Some(offset) = torn_tail_offset(locked.0)? {
+                        drop_torn_tail(locked.0, offset, path)?;
+                    }
+                    ensure_trailing_newline(locked.0)?;
+                    locked.0.seek(SeekFrom::Start(0))?;
+                    let (head, len, _) = verify_inner_locked(locked.0, key.as_deref())
+                        .with_context(|| {
+                            format!(
+                                "audit log {} does not verify; refusing to serve",
+                                path.display()
+                            )
+                        })?;
+                    (head, len)
+                };
+                (file, head, verified_len)
+            }
+            None => (open_audit_file(path)?, AuditHead::default(), 0),
+        };
+        if head.mac_version == MacVersion::FullEntry && key.is_none() {
+            bail!("audit log {} requires a MAC key to append", path.display());
+        }
         let meta = file
             .metadata()
             .with_context(|| format!("stat audit log {}", path.display()))?;
@@ -511,21 +528,24 @@ impl Audit {
             "elapsed_ms": elapsed_ms,
             "prev": self.head.hash,
         });
+        let mut buf = Vec::with_capacity(256);
         let mac = match &self.key {
             Some(key) => {
                 entry["mac_version"] = json!(FULL_ENTRY_MAC_VERSION);
-                let mac = full_entry_mac(key, &mut entry)?;
+                let mac = full_entry_mac_with_buf(key, &mut entry, &mut buf)?;
                 entry["mac"] = json!(mac);
                 entry.sort_all_objects();
                 Some(mac)
             }
             None => None,
         };
-        // Hash covers the previous link plus the entry body (mac included).
-        let entry_hash = entry_hash(&self.head.hash, &entry)?;
+        // Hash covers the previous link plus the entry body (mac included), reusing `buf`.
+        let entry_hash = entry_hash_with_buf(&self.head.hash, &entry, &mut buf)?;
         entry["hash"] = json!(entry_hash);
-        let mut payload = serde_json::to_vec(&entry).context("serialize audit entry")?;
-        payload.push(b'\n');
+        buf.clear();
+        serde_json::to_writer(&mut buf, &entry).context("serialize audit entry")?;
+        buf.push(b'\n');
+        let payload = buf;
         self.known_len = None;
         // Not opened for append (Windows refuses `set_len` on such a handle), so land at the end explicitly.
         let cur_len = locked.0.seek(SeekFrom::End(0))?;
@@ -640,22 +660,32 @@ fn ensure_trailing_newline(file: &mut File) -> Result<()> {
     Ok(())
 }
 
-/// At `open`: drop an unterminated final line left by a killed process, before verifying.
-fn recover_torn_tail(path: &Path) -> Result<()> {
-    crate::no_links(path)?;
-    let mut file = OpenOptions::new()
-        .read(true)
-        .write(true)
-        .open(path)
-        .with_context(|| format!("open audit log {}", path.display()))?;
-    file.lock()
-        .with_context(|| format!("lock audit log {}", path.display()))?;
-    let locked = UnlockGuard(&mut file);
-    if let Some(offset) = torn_tail_offset(locked.0)? {
-        drop_torn_tail(locked.0, offset, path)?;
+/// Shared hash + MAC verification for a single parsed audit entry (`last_entry` and `verify_inner_locked`).
+fn verify_entry_body(
+    mut entry: Value,
+    prev: &str,
+    declared_hash: String,
+    version: MacVersion,
+    key: Option<&ring::hmac::Key>,
+    label: &str,
+) -> Result<String> {
+    let Some(obj) = entry.as_object_mut() else {
+        bail!("{label}: not a JSON object");
+    };
+    obj.remove("hash");
+    if version == MacVersion::FullEntry {
+        entry.sort_all_objects();
     }
-    ensure_trailing_newline(locked.0)?;
-    Ok(())
+    let expected = entry_hash(prev, &entry)?;
+    if expected != declared_hash {
+        bail!("{label}: hash mismatch (line was modified)");
+    }
+    if let Some(key) = key
+        && !verify_entry_mac(key, version, entry)
+    {
+        bail!("{label}: MAC mismatch (wrong key or tampered entry)");
+    }
+    Ok(declared_hash)
 }
 
 /// Head of the last line, or `None` for an empty log. Reads a 64 KiB byte window from the
@@ -712,25 +742,10 @@ fn last_entry(file: &mut File, key: Option<&ring::hmac::Key>) -> Result<Option<A
     }
     let declared_hash = declared_hash.to_string();
     let prev = prev.to_string();
-    let mut body = entry;
-    body.as_object_mut()
-        .context("last audit line: not a JSON object")?
-        .remove("hash");
-    if version == MacVersion::FullEntry {
-        body.sort_all_objects();
-    }
-    let expected = entry_hash(&prev, &body)?;
-    if expected != declared_hash {
-        bail!("last audit line: hash mismatch (line was modified)");
-    }
-    if let Some(key) = key
-        && !verify_entry_mac(key, version, body)
-    {
-        bail!("last audit line: MAC mismatch (wrong key or tampered entry)");
-    }
+    let hash = verify_entry_body(entry, &prev, declared_hash, version, key, "last audit line")?;
     Ok(Some(AuditHead {
         seq,
-        hash: declared_hash,
+        hash,
         mac_version: version,
     }))
 }
@@ -763,18 +778,19 @@ pub fn verify_detailed(path: &Path, key: Option<&[u8]>) -> Result<VerifyReport> 
     })
 }
 
-fn verify_with_len(path: &Path, key: Option<&[u8]>) -> Result<(AuditHead, u64)> {
-    let (head, len, _) = verify_inner(path, key)?;
-    Ok((head, len))
-}
-
 fn verify_inner(path: &Path, key: Option<&[u8]>) -> Result<(AuditHead, u64, usize)> {
     crate::no_links(path)?;
-    let file = File::open(path).with_context(|| format!("open audit log {}", path.display()))?;
+    let mut file =
+        File::open(path).with_context(|| format!("open audit log {}", path.display()))?;
     // Appends hold an exclusive lock; on Windows that lock is mandatory, so reading during another session's append failed and a
     // server starting at that moment refused to serve (#167). A shared lock waits for the append to finish, then reads whole lines.
     file.lock_shared()
         .with_context(|| format!("lock audit log {}", path.display()))?;
+    let _guard = UnlockGuard(&mut file);
+    verify_inner_locked(_guard.0, key)
+}
+
+fn verify_inner_locked(file: &mut File, key: Option<&[u8]>) -> Result<(AuditHead, u64, usize)> {
     let key = key.map(hmac_key);
     let mut head = AuditHead::default();
     let mut reader = BufReader::new(file);
@@ -817,30 +833,15 @@ fn verify_inner(path: &Path, key: Option<&[u8]>) -> Result<(AuditHead, u64, usiz
         if head.mac_version == MacVersion::FullEntry && version == MacVersion::Legacy {
             bail!("audit line {number}: legacy entry after versioned MAC");
         }
-        let mut body = entry;
-        let declared = body
-            .as_object_mut()
-            .and_then(|o| o.remove("hash"))
-            .and_then(|v| v.as_str().map(str::to_string))
-            .unwrap_or_default();
-        if version == MacVersion::FullEntry {
-            body.sort_all_objects();
-        }
-        let expected = entry_hash(&head.hash, &body)?;
-        if expected != declared {
-            bail!("audit line {number}: hash mismatch (line was modified)");
-        }
-        if let Some(key) = &key
-            && !verify_entry_mac(key, version, body)
-        {
-            bail!("audit line {number}: MAC mismatch (wrong key or tampered entry)");
-        }
+        let declared = entry["hash"].as_str().unwrap_or("").to_string();
+        let label = format!("audit line {number}");
+        let hash = verify_entry_body(entry, &head.hash, declared, version, key.as_ref(), &label)?;
         if key.is_some() && version == MacVersion::Legacy {
             legacy_partial += 1;
         }
         head = AuditHead {
             seq,
-            hash: declared,
+            hash,
             mac_version: version,
         };
     }
@@ -1962,5 +1963,56 @@ mod tests {
             .unwrap();
         let (count, _) = verify(&path, None).unwrap();
         assert_eq!(count, 3);
+    }
+}
+
+#[cfg(test)]
+mod single_pass_tests {
+    use super::*;
+
+    #[test]
+    fn audit_open_recovers_torn_tail_and_appends_with_reused_buffer() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("audit.jsonl");
+        let key = b"0123456789abcdef0123456789abcdef".to_vec();
+        let mut audit = Audit::open(&path, Some(key.clone())).unwrap();
+        let first = audit
+            .append(
+                "s1",
+                "footnote_recall",
+                &json!({"q": "a"}),
+                true,
+                &json!({"ok": 1}),
+                3,
+            )
+            .unwrap();
+        assert_eq!(first.seq, 1);
+        assert!(first.mac.is_some());
+        drop(audit);
+
+        // Append a torn partial line simulating a killed writer.
+        {
+            let mut f = OpenOptions::new().append(true).open(&path).unwrap();
+            f.write_all(b"{\"seq\":2,\"partial").unwrap();
+        }
+
+        // Single-pass open recovers the torn tail, verifies seq 1, and lets seq 2 append cleanly.
+        let mut reopened = Audit::open(&path, Some(key.clone())).unwrap();
+        let second = reopened
+            .append(
+                "s1",
+                "footnote_code",
+                &json!({"op": "map"}),
+                true,
+                &json!({"ok": 2}),
+                5,
+            )
+            .unwrap();
+        assert_eq!(second.seq, 2);
+        drop(reopened);
+
+        let report = verify_detailed(&path, Some(&key)).unwrap();
+        assert_eq!(report.entries, 2);
+        assert_eq!(report.legacy_partial, 0);
     }
 }

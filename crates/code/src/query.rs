@@ -258,15 +258,19 @@ pub(crate) fn edges_rule(c: &Connection, id: i64, limit: usize) -> Vec<Value> {
     .unwrap_or_default()
 }
 
-/// Calls the parser could not resolve (see `unresolved_inner`), with the graph's `graph` block (#415).
+/// Calls the parser could not resolve (see `unresolved_conn`), with the graph's `graph` block (#415).
 pub fn unresolved(db: &Path, target: &str, limit: usize) -> Result<Value> {
-    annotated(db, unresolved_inner(db, target, limit))
+    unresolved_in(&open_reader(db)?, db, target, limit)
+}
+
+/// [`unresolved`] on an already-open graph reader (for connection pooling).
+pub fn unresolved_in(c: &Connection, db: &Path, target: &str, limit: usize) -> Result<Value> {
+    annotated(db, unresolved_conn(c, target, limit))
 }
 
 /// Calls the parser could not resolve, for a file (its path) or a symbol (the item holding the calls): the call site and the
 /// project definitions with the same name, none when the callee lives outside the project. Where an agent falls back to grep.
-pub(crate) fn unresolved_inner(db: &Path, target: &str, limit: usize) -> Result<Value> {
-    let c = open_reader(db)?;
+pub(crate) fn unresolved_conn(c: &Connection, target: &str, limit: usize) -> Result<Value> {
     let path = target.replace('\\', "/");
     let mut q = c
         .prepare(
@@ -305,7 +309,7 @@ pub(crate) fn unresolved_inner(db: &Path, target: &str, limit: usize) -> Result<
         })?
         .collect::<rusqlite::Result<_>>()?;
     Ok(
-        json!({"target": target, "origin": origin(&c)?, "total": total, "unresolved": calls,
+        json!({"target": target, "origin": origin(c)?, "total": total, "unresolved": calls,
         "note": "calls the graph could not link; `candidates` are project definitions with that name (grep them), none means the callee is outside the project"}),
     )
 }
@@ -758,17 +762,27 @@ pub(crate) fn walk_impact_callers_counted(
     Ok((callers, graded, rows_read))
 }
 
-/// The callers of `name` up to `depth` levels (see `impact_inner`), with the graph's `graph` block (#415).
+/// The callers of `name` up to `depth` levels (see `impact_conn`), with the graph's `graph` block (#415).
 pub fn impact(db: &Path, name: &str, depth: usize, limit: usize) -> Result<Value> {
-    annotated(db, impact_inner(db, name, depth, limit))
+    impact_in(&open_reader(db)?, db, name, depth, limit)
+}
+
+/// [`impact`] on an already-open graph reader (for connection pooling).
+pub fn impact_in(
+    c: &Connection,
+    db: &Path,
+    name: &str,
+    depth: usize,
+    limit: usize,
+) -> Result<Value> {
+    annotated(db, impact_conn(c, name, depth, limit))
 }
 
 /// The impact radius of changing `name`: everything that calls it, then what calls those, up to `depth` levels, with the
 /// call's line and how the link was made (`compiler` or `resolved`). Tests on the way (a caller in a test file, named
 /// `test_*`, or marked as a test definition) are listed apart, and the affected files and blocks are counted, so an agent
 /// sees what to re-check first.
-pub(crate) fn impact_inner(db: &Path, name: &str, depth: usize, limit: usize) -> Result<Value> {
-    let c = open_reader(db)?;
+pub(crate) fn impact_conn(c: &Connection, name: &str, depth: usize, limit: usize) -> Result<Value> {
     let start: Vec<(i64, String, String)> = c
         .prepare(
             "SELECT s.id, s.kind, f.path FROM symbols s JOIN files f ON f.id = s.file_id
@@ -777,7 +791,7 @@ pub(crate) fn impact_inner(db: &Path, name: &str, depth: usize, limit: usize) ->
         .query_map([name], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?
         .collect::<rusqlite::Result<_>>()?;
     let seeds: Vec<i64> = start.iter().map(|s| s.0).collect();
-    let (callers, graded) = walk_impact_callers(&c, &seeds, depth, limit)?;
+    let (callers, graded) = walk_impact_callers(c, &seeds, depth, limit)?;
     let files: std::collections::BTreeSet<&str> = callers.iter().map(|c| c.path.as_str()).collect();
     let blocks: std::collections::BTreeSet<String> = files.iter().map(|f| block(f, 2)).collect();
     Ok(json!({
@@ -790,7 +804,7 @@ pub(crate) fn impact_inner(db: &Path, name: &str, depth: usize, limit: usize) ->
                    "files": files.len(), "compiler_links": graded.0, "resolved_links": graded.1},
         "files": files,
         "blocks": blocks,
-        "origin": origin(&c)?,
+        "origin": origin(c)?,
     }))
 }
 

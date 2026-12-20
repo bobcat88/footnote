@@ -126,15 +126,42 @@ pub fn resolve_on_path_with_shallow(
         })
     };
     let is_excluded_dir = |path_dir: &Path| {
-        excluded.iter().any(|dir| {
-            if is_shallow(dir) {
-                path_dir.canonicalize().is_ok_and(|p| p == *dir)
-            } else {
-                path_dir
-                    .ancestors()
-                    .any(|parent| parent.canonicalize().is_ok_and(|p| p.starts_with(dir)))
+        if excluded.is_empty() {
+            return false;
+        }
+        let canonical = path_dir.canonicalize().ok();
+        if let Some(ref c) = canonical
+            && excluded
+                .iter()
+                .any(|dir| is_shallow(dir) && c.as_path() == dir.as_path())
+        {
+            return true;
+        }
+        if !excluded.iter().any(|dir| !is_shallow(dir)) {
+            return false;
+        }
+        // Canonicalize each ancestor once across all non-shallow excluded dirs (reusing `path_dir`).
+        for (i, parent) in path_dir.ancestors().enumerate() {
+            let p = if i == 0 { canonical.as_deref() } else { None };
+            let owned;
+            let resolved = match p {
+                Some(c) => c,
+                None => match parent.canonicalize() {
+                    Ok(c) => {
+                        owned = c;
+                        owned.as_path()
+                    }
+                    Err(_) => continue,
+                },
+            };
+            if excluded
+                .iter()
+                .any(|dir| !is_shallow(dir) && resolved.starts_with(dir))
+            {
+                return true;
             }
-        })
+        }
+        false
     };
     #[cfg(windows)]
     let names: Vec<_> = _pathext

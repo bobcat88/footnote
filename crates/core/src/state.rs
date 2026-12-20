@@ -60,11 +60,12 @@ fn append_line_unchecked(path: &Path, line: &str) -> std::io::Result<()> {
 /// Size past which a capped log ([`append_line_capped`]) moves to `<name>.old` and starts over.
 pub const LOG_CAP: u64 = 512 * 1024;
 
-struct IoUnlockGuard(std::fs::File);
+/// Releases an advisory/mandatory file lock on drop.
+pub(crate) struct FileUnlockGuard<F: std::borrow::Borrow<std::fs::File>>(pub(crate) F);
 
-impl Drop for IoUnlockGuard {
+impl<F: std::borrow::Borrow<std::fs::File>> Drop for FileUnlockGuard<F> {
     fn drop(&mut self) {
-        let _ = self.0.unlock();
+        let _ = self.0.borrow().unlock();
     }
 }
 
@@ -88,7 +89,7 @@ pub fn append_line_capped(path: &Path, line: &str, cap: u64) -> std::io::Result<
         .truncate(false)
         .open(&lock_path)?;
     lock_file.lock()?;
-    let _guard = IoUnlockGuard(lock_file);
+    let _guard = FileUnlockGuard(lock_file);
 
     crate::no_links(path).map_err(std::io::Error::other)?;
     let should_rotate = match std::fs::symlink_metadata(path) {
@@ -672,8 +673,8 @@ fn create_private_dir_win(dir: &Path) -> Result<()> {
     use windows_sys::Win32::Security::SECURITY_ATTRIBUTES;
     use windows_sys::Win32::Storage::FileSystem::CreateDirectoryW;
 
-    reject_parent_dir(dir)?;
-    crate::no_links(dir)?;
+    // Caller contract: `ensure_private_dir` already validated `reject_parent_dir` and `no_links` on the
+    // full target path and verified every existing ancestor is not a link, avoiding O(depth^2) re-walks.
     let sd = private_security_descriptor(true)?;
     let wide_dir = to_wide_os(dir.as_os_str())?;
     let sa = SECURITY_ATTRIBUTES {

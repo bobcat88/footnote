@@ -14,10 +14,10 @@ pub use crate::telemetry::{
     compare_paired,
 };
 pub use guard::{
-    BoundedSlice, GuardReason, GuardedFile, ReadTarget, is_git_segment, normalize_rel_path,
-    safe_read_source, slice_guarded_text,
+    BoundedSlice, GuardCtx, GuardReason, GuardedFile, ReadTarget, is_git_segment,
+    normalize_rel_path, safe_read_source, slice_guarded_text,
 };
-pub(crate) use guard::{GuardCtx, guard_canonical_not_excluded, guard_not_excluded};
+pub(crate) use guard::{guard_canonical_not_excluded, guard_not_excluded};
 
 use anyhow::{Result, bail, ensure};
 use rusqlite::{Connection, OptionalExtension, params};
