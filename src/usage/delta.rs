@@ -414,7 +414,6 @@ pub(super) fn read_delta<S: DeltaState>(
         }
         return Ok((0, changed));
     }
-    st.begin(path);
     f.seek(SeekFrom::Start(offset))?;
     let want = (len - offset).min(MAX_DELTA_BYTES);
     let mut buf = Vec::with_capacity(want as usize);
@@ -424,6 +423,10 @@ pub(super) fn read_delta<S: DeltaState>(
         whole = buf.len(); // one line longer than the cap: skip it, or the read would never advance
         buf.clear();
     }
+    if whole == 0 && !changed {
+        return Ok((0, false));
+    }
+    st.begin(path);
     for line in buf[..whole.min(buf.len())].split(|&b| b == b'\n') {
         if line.len() <= MAX_LINE_BYTES {
             each(line, st);
@@ -458,4 +461,35 @@ pub(super) fn read_file_delta(
 #[cfg(test)]
 pub(super) fn read_file(path: &Path, agent: &str, parse: Parse, st: &mut FileState) -> Result<u64> {
     read_file_delta(path, agent, parse, st).map(|(bytes, _)| bytes)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn partial_trailing_line_skips_state_change_and_rehash() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("session.jsonl");
+        std::fs::write(&path, b"{\"ok\":1}\n").unwrap();
+        let mut st = FileState::default();
+        let (bytes, changed) = read_delta(&path, &mut st, |_, _| {}).unwrap();
+        assert_eq!(bytes, 9);
+        assert!(changed);
+        let prev_offset = st.offset;
+        let prev_head = st.head.clone();
+        let prev_mtime = (st.mtime_secs, st.mtime_ns);
+
+        // Append an incomplete trailing line without a newline.
+        std::fs::write(&path, b"{\"ok\":1}\n{\"partial\"").unwrap();
+        let (bytes2, changed2) = read_delta(&path, &mut st, |_, _| {}).unwrap();
+        assert_eq!(bytes2, 0);
+        assert!(
+            !changed2,
+            "partial trailing line must not report state changed"
+        );
+        assert_eq!(st.offset, prev_offset);
+        assert_eq!(st.head, prev_head);
+        assert_eq!((st.mtime_secs, st.mtime_ns), prev_mtime);
+    }
 }

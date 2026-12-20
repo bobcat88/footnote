@@ -14,7 +14,7 @@ use super::{
         safe_session_id, session_path,
     },
     git::project_of,
-    impact_memory::{DirectCallerRef, indirect_memories_for_edit},
+    impact_memory::{DirectCallerRef, indirect_memories_for_edit_with_conn},
     note_recall_outcome,
     post_tool::has_memory_tag,
 };
@@ -144,7 +144,7 @@ fn anchored_memories_for_edit(
     anchor: &str,
     project: &str,
     shown: &[i64],
-) -> Result<(usize, Vec<Value>)> {
+) -> Result<(rusqlite::Connection, usize, Vec<Value>)> {
     let conn = crate::app::open(db, false)?;
     let mut list = crate::memory::anchored_in_scope(
         &conn,
@@ -156,7 +156,7 @@ fn anchored_memories_for_edit(
     let raw_count = list.len();
     list.retain(|m| m["id"].as_i64().is_some_and(|id| !shown.contains(&id)));
     list.truncate(TOOL_MOMENT_LIMIT);
-    Ok((raw_count, list))
+    Ok((conn, raw_count, list))
 }
 
 #[cfg(feature = "library")]
@@ -1040,27 +1040,31 @@ fn handle_pre_tool_edit(
     #[cfg(not(feature = "library"))]
     let mut doc_hints: Vec<String> = vec![];
 
-    let (raw_count, mut memories) = match memory_job {
-        Some(job) => job
-            .join()
-            .map_err(|_| anyhow::anyhow!("anchored-memory read panicked"))??,
-        None => (0, vec![]),
+    let (mem_conn, raw_count, mut memories) = match memory_job {
+        Some(job) => {
+            let (conn, raw, list) = job
+                .join()
+                .map_err(|_| anyhow::anyhow!("anchored-memory read panicked"))??;
+            (Some(conn), raw, list)
+        }
+        None => (None, 0, vec![]),
     };
-    let mut indirect_memories =
-        if db.is_file() && (!direct_callers.is_empty() || !dependents.is_empty()) {
-            indirect_memories_for_edit(
-                &db,
-                &project,
-                &anchor,
-                &direct_callers,
-                &dependents,
-                &st.shown,
-                &memories,
-            )
-            .unwrap_or_default()
-        } else {
-            Vec::new()
-        };
+    let mut indirect_memories = if let Some(conn) = mem_conn.as_ref()
+        && (!direct_callers.is_empty() || !dependents.is_empty())
+    {
+        indirect_memories_for_edit_with_conn(
+            conn,
+            &project,
+            &anchor,
+            &direct_callers,
+            &dependents,
+            &st.shown,
+            &memories,
+        )
+        .unwrap_or_default()
+    } else {
+        Vec::new()
+    };
     if memories.is_empty()
         && indirect_memories.is_empty()
         && dependents_line.is_none()

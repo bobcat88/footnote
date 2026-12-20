@@ -711,18 +711,33 @@ fn compared(line: &str) -> String {
     }
 }
 
-/// Lines removed plus lines added between two texts, by longest common subsequence on `compared` lines. Past the diff table
-/// cap, every line counts as changed.
+/// Lines removed plus lines added between two texts, by longest common subsequence on `compared` lines.
+/// Identical leading and trailing lines are trimmed first so small edits in large skills stay inside the diff table cap.
 fn changed_lines(a: &str, b: &str) -> usize {
     let (a, b): (Vec<String>, Vec<String>) = (
         a.lines().map(compared).collect(),
         b.lines().map(compared).collect(),
     );
+    let prefix = a.iter().zip(&b).take_while(|(x, y)| x == y).count();
+    let (a, b) = (&a[prefix..], &b[prefix..]);
+    let suffix = a
+        .iter()
+        .rev()
+        .zip(b.iter().rev())
+        .take_while(|(x, y)| x == y)
+        .count();
+    let (a, b) = (&a[..a.len() - suffix], &b[..b.len() - suffix]);
+    if a.is_empty() {
+        return b.len();
+    }
+    if b.is_empty() {
+        return a.len();
+    }
     if a.len().saturating_mul(b.len()) > DIFF_CELLS {
         return a.len() + b.len();
     }
     let mut row = vec![0usize; b.len() + 1];
-    for x in &a {
+    for x in a {
         let mut diag = 0;
         for (j, y) in b.iter().enumerate() {
             let up = row[j + 1];
@@ -965,7 +980,9 @@ pub fn change_with_provenance(
     }
     write_json(&meta_file, &meta)?;
     prune_revisions(&history(state, scope, &stem), &meta);
-    reindex(state)?;
+    if goes_live {
+        reindex_skill(state, name, scope, true)?;
+    }
     let mut out = json!({
         "name": name, "scope": scope, "revision": n,
         "status": if goes_live { "live" } else { "pending" },
@@ -1035,7 +1052,7 @@ pub fn approve(state: &Path, name: &str, scope: &str) -> Result<Value> {
     meta["pending"] = Value::Null;
     meta["trial"] = trial(true, n, &live_now);
     write_json(&meta_file, &meta)?;
-    reindex(state)?;
+    reindex_skill(state, name, scope, true)?;
     Ok(json!({"name": name, "scope": scope, "revision": n, "status": "approved"}))
 }
 
@@ -1180,17 +1197,27 @@ pub fn diff(state: &Path, name: &str, scope: &str) -> Result<Value> {
 
 /// A line diff by longest common subsequence: `{op, text, old, new}` with op " ", "-" or "+" and each side's line number
 /// (null on the side without the line), runs of unchanged lines far from a
-/// change folded into one "…" line. `None` when the files are too large for the table.
+/// change folded into one "…" line. Identical leading and trailing lines are trimmed before building the table.
+/// `None` when the differing middle is too large for the table.
 fn line_diff(a: &str, b: &str) -> Option<Vec<Value>> {
     let (a, b): (Vec<&str>, Vec<&str>) = (a.lines().collect(), b.lines().collect());
-    if a.len().saturating_mul(b.len()) > DIFF_CELLS {
+    let prefix = a.iter().zip(&b).take_while(|(x, y)| x == y).count();
+    let suffix = a[prefix..]
+        .iter()
+        .rev()
+        .zip(b[prefix..].iter().rev())
+        .take_while(|(x, y)| x == y)
+        .count();
+    let ma = &a[prefix..a.len() - suffix];
+    let mb = &b[prefix..b.len() - suffix];
+    if ma.len().saturating_mul(mb.len()) > DIFF_CELLS {
         return None;
     }
-    let w = b.len() + 1;
-    let mut t = vec![0u32; (a.len() + 1) * w];
-    for i in (0..a.len()).rev() {
-        for j in (0..b.len()).rev() {
-            t[i * w + j] = if a[i] == b[j] {
+    let w = mb.len() + 1;
+    let mut t = vec![0u32; (ma.len() + 1) * w];
+    for i in (0..ma.len()).rev() {
+        for j in (0..mb.len()).rev() {
+            t[i * w + j] = if ma[i] == mb[j] {
                 t[(i + 1) * w + j + 1] + 1
             } else {
                 t[(i + 1) * w + j].max(t[i * w + j + 1])
@@ -1198,19 +1225,33 @@ fn line_diff(a: &str, b: &str) -> Option<Vec<Value>> {
         }
     }
     // (op, text, line in the old file, line in the new file), lines counted from 1.
-    let mut ops: Vec<(&str, &str, Option<usize>, Option<usize>)> = Vec::new();
+    let mut ops: Vec<(&str, &str, Option<usize>, Option<usize>)> =
+        Vec::with_capacity(prefix + ma.len() + mb.len() + suffix);
+    for (idx, line) in a.iter().take(prefix).enumerate() {
+        ops.push((" ", line, Some(idx + 1), Some(idx + 1)));
+    }
     let (mut i, mut j) = (0, 0);
-    while i < a.len() || j < b.len() {
-        if i < a.len() && j < b.len() && a[i] == b[j] {
-            ops.push((" ", a[i], Some(i + 1), Some(j + 1)));
+    while i < ma.len() || j < mb.len() {
+        if i < ma.len() && j < mb.len() && ma[i] == mb[j] {
+            ops.push((" ", ma[i], Some(prefix + i + 1), Some(prefix + j + 1)));
             (i, j) = (i + 1, j + 1);
-        } else if i < a.len() && (j == b.len() || t[(i + 1) * w + j] >= t[i * w + j + 1]) {
-            ops.push(("-", a[i], Some(i + 1), None));
+        } else if i < ma.len() && (j == mb.len() || t[(i + 1) * w + j] >= t[i * w + j + 1]) {
+            ops.push(("-", ma[i], Some(prefix + i + 1), None));
             i += 1;
         } else {
-            ops.push(("+", b[j], None, Some(j + 1)));
+            ops.push(("+", mb[j], None, Some(prefix + j + 1)));
             j += 1;
         }
+    }
+    let a_tail = a.len() - suffix;
+    let b_tail = b.len() - suffix;
+    for s in 0..suffix {
+        ops.push((
+            " ",
+            a[a_tail + s],
+            Some(a_tail + s + 1),
+            Some(b_tail + s + 1),
+        ));
     }
     let near = |k: usize| {
         ops[k.saturating_sub(DIFF_CONTEXT)..(k + DIFF_CONTEXT + 1).min(ops.len())]
@@ -1315,7 +1356,7 @@ fn restore_locked(
     meta["trial"] = Value::Null;
     write_json(&meta_file, &meta)?;
     prune_revisions(&history(state, scope, stem), &meta);
-    reindex(state)?;
+    reindex_skill(state, name, scope, true)?;
     Ok(json!({"name": name, "scope": scope, "revision": made, "restored": n}))
 }
 
@@ -1334,7 +1375,7 @@ pub fn drop_version(state: &Path, name: &str, scope: &str) -> Result<Value> {
     meta["dropped"] = json!(true);
     meta["trial"] = Value::Null;
     write_json(&meta_file, &meta)?;
-    reindex(state)?;
+    reindex_skill(state, name, scope, false)?;
     Ok(json!({"name": name, "scope": scope, "dropped": true}))
 }
 
@@ -1357,15 +1398,15 @@ struct Tally {
 }
 
 impl Tally {
-    fn of<'a>(rows: impl IntoIterator<Item = &'a Value>) -> Self {
+    fn of<'a>(rows: impl IntoIterator<Item = &'a crate::skill_outcomes::OutcomeRow>) -> Self {
         let mut t = Self::default();
         for r in rows {
-            match r["event"].as_str() {
-                Some("suggested") => t.suggested += 1,
-                Some("read") => t.read += 1,
-                Some("run") => {
+            match r.event.as_str() {
+                "suggested" => t.suggested += 1,
+                "read" => t.read += 1,
+                "run" => {
                     t.runs += 1;
-                    t.failures += u64::from(r["ok"] == false);
+                    t.failures += u64::from(r.ok == Some(false));
                 }
                 _ => {}
             }
@@ -1392,11 +1433,14 @@ impl Tally {
 }
 
 /// The rows of the last `uses` suggestions among `rows` (oldest first), with what followed each.
-fn last_uses(rows: Vec<&Value>, uses: u64) -> Vec<&Value> {
+fn last_uses(
+    rows: Vec<&crate::skill_outcomes::OutcomeRow>,
+    uses: u64,
+) -> Vec<&crate::skill_outcomes::OutcomeRow> {
     let starts: Vec<usize> = rows
         .iter()
         .enumerate()
-        .filter(|(_, r)| r["event"] == "suggested")
+        .filter(|(_, r)| r.event == "suggested")
         .map(|(i, _)| i)
         .collect();
     let from = starts
@@ -1410,6 +1454,7 @@ fn last_uses(rows: Vec<&Value>, uses: u64) -> Vec<&Value> {
 /// the revision it replaced (of the curated skill when that was the copy) and rolls back, as a new revision, when the
 /// agent's revision fails scripts more often or is read less than half as often. Returns what it decided. With so few
 /// uses this is a guardrail against clear regressions, not a statistical test.
+#[cfg(test)]
 pub fn end_trials(state: &Path, uses: u64) -> Result<Vec<Value>> {
     let on_trial: Vec<Value> = all(state)
         .into_iter()
@@ -1418,11 +1463,31 @@ pub fn end_trials(state: &Path, uses: u64) -> Result<Vec<Value>> {
     if on_trial.is_empty() {
         return Ok(vec![]);
     }
-    let log = fs::read_to_string(crate::skill_outcomes::log_path(state)).unwrap_or_default();
-    let rows: Vec<Value> = log
-        .lines()
-        .filter_map(|l| serde_json::from_str(l).ok())
+    let rows = crate::skill_outcomes::load_rows(state);
+    end_trials_inner(state, uses, on_trial, &rows)
+}
+
+pub(crate) fn end_trials_with_rows(
+    state: &Path,
+    uses: u64,
+    rows: &[crate::skill_outcomes::OutcomeRow],
+) -> Result<Vec<Value>> {
+    let on_trial: Vec<Value> = all(state)
+        .into_iter()
+        .filter(|m| m["trial"].is_object())
         .collect();
+    if on_trial.is_empty() {
+        return Ok(vec![]);
+    }
+    end_trials_inner(state, uses, on_trial, rows)
+}
+
+fn end_trials_inner(
+    state: &Path,
+    uses: u64,
+    on_trial: Vec<Value>,
+    rows: &[crate::skill_outcomes::OutcomeRow],
+) -> Result<Vec<Value>> {
     let mut decided = vec![];
     for m in on_trial {
         let (Some(name), Some(scope)) = (m["name"].as_str(), m["scope"].as_str()) else {
@@ -1435,11 +1500,13 @@ pub fn end_trials(state: &Path, uses: u64) -> Result<Vec<Value>> {
             continue;
         };
         let stem = crate::skills::file_stem(name);
-        let mine = |r: &&Value| r["skill"] == name && (scope == "global" || r["project"] == scope);
-        let new: Vec<&Value> = rows
+        let mine = |r: &&crate::skill_outcomes::OutcomeRow| {
+            r.skill == name && (scope == "global" || r.project == scope)
+        };
+        let new: Vec<&crate::skill_outcomes::OutcomeRow> = rows
             .iter()
             .filter(mine)
-            .filter(|r| r["rev"] == n && r["scope"] == scope)
+            .filter(|r| r.rev == Some(n) && r.scope.as_deref() == Some(scope))
             .collect();
         let tried = Tally::of(new.iter().copied());
         if tried.suggested < uses {
@@ -1457,14 +1524,14 @@ pub fn end_trials(state: &Path, uses: u64) -> Result<Vec<Value>> {
                 .map(|s| s.starts_with("copied from the curated skill"))
         })
         .unwrap_or(false);
-        let base_rows: Vec<&Value> = rows
+        let base_rows: Vec<&crate::skill_outcomes::OutcomeRow> = rows
             .iter()
             .filter(mine)
             .filter(|r| {
                 if copy {
-                    r["rev"].is_null()
+                    r.rev.is_none()
                 } else {
-                    r["rev"] == prev && r["scope"] == scope
+                    r.rev == Some(prev) && r.scope.as_deref() == Some(scope)
                 }
             })
             .collect();
@@ -1591,9 +1658,9 @@ pub fn serving(state: &Path, name: &str, project: &str) -> Option<(PathBuf, Stri
     })
 }
 
-/// Rebuilds the `agent` theme from the live agent skills; with none, the theme is off. One rebuild at a time, across
-/// processes too: two interleaved rebuilds would delete each other's index.
-fn reindex(state: &Path) -> Result<()> {
+/// Updates a single skill in the `agent` index incrementally when possible, falling back to a full rebuild
+/// when the index does not exist yet or the skill's front matter cannot be read.
+fn reindex_skill(state: &Path, name: &str, scope: &str, is_live: bool) -> Result<()> {
     let dir = root(state);
     footnote_core::state::ensure_private_dir(&dir)?;
     let lock_path = dir.join(".reindex.lock");
@@ -1606,7 +1673,32 @@ fn reindex(state: &Path) -> Result<()> {
         .open(&lock_path)?;
     lock.lock()?;
     footnote_core::no_links(&lock_path)?;
-    let built = reindex_locked(state);
+    let built = (|| -> Result<()> {
+        let stem = crate::skills::file_stem(name);
+        let key = format!("{}--{}", scope_dir(scope), stem);
+        let docs = dir.join(".docs");
+        let done = if is_live {
+            let md = live(state, scope, &stem).join("SKILL.md");
+            match fs::read_to_string(&md)
+                .ok()
+                .as_deref()
+                .and_then(crate::skills::front_matter)
+            {
+                Some((_, desc)) => {
+                    let entry =
+                        json!({"name": name, "path": md, "description": desc, "scope": scope});
+                    crate::skills::upsert_theme_doc(state, THEME, &docs, &key, &entry)?
+                }
+                None => crate::skills::remove_theme_doc(state, THEME, &docs, &key)?,
+            }
+        } else {
+            crate::skills::remove_theme_doc(state, THEME, &docs, &key)?
+        };
+        if !done {
+            reindex_locked(state)?;
+        }
+        Ok(())
+    })();
     lock.unlock()?;
     built
 }
@@ -2006,8 +2098,17 @@ mod tests {
         );
         assert_eq!(ops(&line_diff("", "x\ny\n").unwrap()), "++");
         assert_eq!(ops(&line_diff("same\n", "same\n").unwrap()), "…");
-        let huge = "x\n".repeat(2_001);
-        assert!(line_diff(&huge, &huge).is_none(), "over the table cap");
+        let huge_a = "x\n".repeat(2_001);
+        let huge_b = "y\n".repeat(2_001);
+        assert!(line_diff(&huge_a, &huge_b).is_none(), "over the table cap");
+        // Identical prefix/suffix around a tiny middle edit must stay under the LCS table cap.
+        let prefix: String = (0..2_200).map(|i| format!("p{i}\n")).collect();
+        let suffix: String = (0..2_200).map(|i| format!("s{i}\n")).collect();
+        let big_a = format!("{prefix}old\n{suffix}");
+        let big_b = format!("{prefix}new\n{suffix}");
+        assert_eq!(changed_lines(&big_a, &big_b), 2);
+        let big_d = line_diff(&big_a, &big_b).expect("trimmed middle fits DIFF_CELLS");
+        assert_eq!(ops(&big_d), "…   -+   …");
     }
 
     #[test]

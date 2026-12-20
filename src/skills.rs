@@ -209,6 +209,119 @@ pub(crate) fn write_theme(
     Ok(db)
 }
 
+/// Incrementally updates a single skill entry in an existing theme index (`<theme>.db` and `<theme>.json`).
+/// Returns `Ok(false)` when the theme index or source map does not exist yet so the caller can fall back to a full rebuild.
+pub(crate) fn upsert_theme_doc(
+    state: &Path,
+    theme: &str,
+    docs: &Path,
+    key: &str,
+    entry: &Value,
+) -> Result<bool> {
+    let root = dir(state);
+    let db = root.join(format!("{theme}.db"));
+    let map_path = root.join(format!("{theme}.json"));
+    if !db.is_file() || !map_path.is_file() || !docs.is_dir() {
+        return Ok(false);
+    }
+    footnote_core::no_links(&root)?;
+    footnote_core::no_links(docs)?;
+    footnote_core::no_links(&db)?;
+    footnote_core::no_links(&map_path)?;
+    let mut found: Map<String, Value> = footnote_core::bounded_read(&map_path)
+        .ok()
+        .and_then(|b| serde_json::from_slice(&b).ok())
+        .unwrap_or_default();
+    if !found.contains_key(key) && found.len() >= MAX_SKILLS {
+        anyhow::bail!("the agent layer holds at most {MAX_SKILLS} live skills: drop some first");
+    }
+    let (name, desc) = (
+        entry["name"].as_str().unwrap_or_default(),
+        entry["description"].as_str().unwrap_or_default(),
+    );
+    let doc_path = docs.join(format!("{key}.md"));
+    footnote_core::no_links(&doc_path)?;
+    crate::atomic::write_bytes_atomic(&doc_path, format!("# {name}\n\n{desc}\n").as_bytes())?;
+    let mut c = crate::app::open(&db, true)?;
+    footnote_library::index(
+        &mut c,
+        docs,
+        &[docs.to_path_buf()],
+        MAX_SKILLS,
+        16,
+        &mut |_, _| {},
+    )?;
+    crate::lexical::sync(&c)?;
+    if let Ok(models) = crate::models::in_use(state) {
+        let valid: Vec<PathBuf> = models
+            .into_iter()
+            .map(PathBuf::from)
+            .filter(|p| p.join("manifest.json").is_file())
+            .collect();
+        if !valid.is_empty() {
+            let _ = footnote_search::semantic::rebuild(&mut c, &valid);
+        }
+    }
+    found.insert(key.to_string(), entry.clone());
+    crate::atomic::write_bytes_atomic(&map_path, &serde_json::to_vec_pretty(&found)?)?;
+    Ok(true)
+}
+
+/// Incrementally removes a single skill entry from an existing theme index (`<theme>.db` and `<theme>.json`).
+/// Returns `Ok(false)` when the theme index or source map does not exist yet so the caller can fall back to a full rebuild.
+pub(crate) fn remove_theme_doc(state: &Path, theme: &str, docs: &Path, key: &str) -> Result<bool> {
+    let root = dir(state);
+    let db = root.join(format!("{theme}.db"));
+    let map_path = root.join(format!("{theme}.json"));
+    if !db.is_file() || !map_path.is_file() || !docs.is_dir() {
+        return Ok(false);
+    }
+    footnote_core::no_links(&root)?;
+    footnote_core::no_links(docs)?;
+    footnote_core::no_links(&db)?;
+    footnote_core::no_links(&map_path)?;
+    let mut found: Map<String, Value> = footnote_core::bounded_read(&map_path)
+        .ok()
+        .and_then(|b| serde_json::from_slice(&b).ok())
+        .unwrap_or_default();
+    found.remove(key);
+    if found.is_empty() {
+        clear_index(state, theme)?;
+        if docs.exists() {
+            footnote_core::no_links(docs)?;
+            fs::remove_dir_all(docs)?;
+        }
+        return Ok(true);
+    }
+    let doc_path = docs.join(format!("{key}.md"));
+    if doc_path.exists() {
+        footnote_core::no_links(&doc_path)?;
+        fs::remove_file(&doc_path)?;
+    }
+    let mut c = crate::app::open(&db, true)?;
+    footnote_library::index(
+        &mut c,
+        docs,
+        &[docs.to_path_buf()],
+        MAX_SKILLS,
+        16,
+        &mut |_, _| {},
+    )?;
+    crate::lexical::sync(&c)?;
+    if let Ok(models) = crate::models::in_use(state) {
+        let valid: Vec<PathBuf> = models
+            .into_iter()
+            .map(PathBuf::from)
+            .filter(|p| p.join("manifest.json").is_file())
+            .collect();
+        if !valid.is_empty() {
+            let _ = footnote_search::semantic::rebuild(&mut c, &valid);
+        }
+    }
+    crate::atomic::write_bytes_atomic(&map_path, &serde_json::to_vec_pretty(&found)?)?;
+    Ok(true)
+}
+
 /// Deletes a theme's index and source map, never its documents or skills: the theme is off.
 pub(crate) fn clear_index(state: &Path, theme: &str) -> Result<()> {
     footnote_core::no_links(&dir(state))?;
@@ -640,7 +753,17 @@ use footnote_core::now_ms;
 /// Mutes each of `names` that was checked `MUTE_AFTER` times, since it was last unmuted, without a single read (#448).
 /// "Checked" suggestions are those made in a session whose file the outcome scan reads, so agents whose files it cannot
 /// read never mute a skill. Free: it reads the outcome log only.
+#[cfg(test)]
 pub(crate) fn mute_unread(state: &Path, names: &[String]) -> Result<Vec<String>> {
+    let rows = crate::skill_outcomes::load_rows(state);
+    mute_unread_with_rows(state, names, &rows)
+}
+
+pub(crate) fn mute_unread_with_rows(
+    state: &Path,
+    names: &[String],
+    rows: &[crate::skill_outcomes::OutcomeRow],
+) -> Result<Vec<String>> {
     let _lock = lock_mutes(state)?;
     let mut m = mutes(state);
     let todo: Vec<&String> = names
@@ -650,31 +773,23 @@ pub(crate) fn mute_unread(state: &Path, names: &[String]) -> Result<Vec<String>>
     if todo.is_empty() {
         return Ok(vec![]);
     }
-    let log_file = crate::skill_outcomes::log_path(state);
-    let log = footnote_core::no_links(&log_file)
-        .and_then(|()| footnote_core::bounded_read(&log_file))
-        .map(|b| String::from_utf8_lossy(&b).into_owned())
-        .unwrap_or_default();
     let mut counts: std::collections::HashMap<&str, (u64, u64)> = Default::default();
-    for v in log
-        .lines()
-        .filter_map(|l| serde_json::from_str::<Value>(l).ok())
-    {
+    for v in rows {
         let Some(name) = todo
             .iter()
-            .find(|n| v["skill"] == n.as_str())
+            .find(|n| v.skill == n.as_str())
             .map(|n| n.as_str())
         else {
             continue;
         };
         let since = m["unmuted"][name].as_u64().unwrap_or(0);
-        if v["t"].as_u64().unwrap_or(0) <= since {
+        if v.t <= since {
             continue;
         }
         let c = counts.entry(name).or_default();
-        match v["event"].as_str() {
-            Some("checked") => c.0 += 1,
-            Some("read") => c.1 += 1,
+        match v.event.as_str() {
+            "checked" => c.0 += 1,
+            "read" => c.1 += 1,
             _ => {}
         }
     }
