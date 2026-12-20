@@ -29,7 +29,6 @@ TOOLS_LIST='{"jsonrpc":"2.0","id":2,"method":"tools/list","params":{}}'
 host_path() { if command -v cygpath >/dev/null 2>&1; then cygpath -w "$1"; else printf '%s' "$1"; fi; }
 if command -v cygpath >/dev/null 2>&1; then export MSYS_NO_PATHCONV=1 MSYS2_ARG_CONV_EXCL='*'; fi
 REPO_MOUNT="$(host_path "${REPO_ROOT}")"
-have_python() { python3 -c 'import json' >/dev/null 2>&1; }
 
 cleanup() {
   docker rm -f "${DAEMON_NAME}" >/dev/null 2>&1 || true
@@ -304,8 +303,7 @@ agent_reply="$(printf '%s\n%s\n' "${INIT}" "${TOOLS_LIST}" \
 }
 case "${registered_docker}" in *' '*) hook_command="\"${registered_docker}\" exec -i ${DAEMON_NAME} footnote hook" ;;
   *) hook_command="${registered_docker} exec -i ${DAEMON_NAME} footnote hook" ;; esac
-if have_python; then
-  python3 - "${agents_home}" "${registered_docker}" "${DAEMON_NAME}" "${hook_command}" "${jsonc_file}" <<'PY'
+python3 - "${agents_home}" "${registered_docker}" "${DAEMON_NAME}" "${hook_command}" "${jsonc_file}" <<'PY'
 import json, sys
 home, docker, container, hook, jsonc = sys.argv[1:]
 load = lambda p: json.load(open(f"{home}/{p}", encoding="utf-8"))
@@ -324,8 +322,7 @@ assert open(f"{home}/.gemini/settings.json", encoding="utf-8").read() == "{}\n"
 assert load(".claude/settings.json")["permissions"] == {"allow": ["Read(src/**)"]}
 assert open(jsonc, encoding="utf-8").read() == '// keep this comment\n{"mcpServers": {}}\n'
 PY
-  [ "$(agents | grep -c 'already registered')" -ge 8 ] || { echo "a second run changed the registration" >&2; exit 1; }
-fi
+[ "$(agents | grep -c 'already registered')" -ge 8 ] || { echo "a second run changed the registration" >&2; exit 1; }
 # The registered hook command, run through a shell as an agent runs it, answers a session start with the memory pack.
 hook_out="$(printf '{"hook_event_name":"SessionStart","session_id":"smoke-hook","cwd":"%s/footnote"}\n' "${WORKSPACES_DIR}" \
   | bash -c "${hook_command}")" || { echo "The registered hook command failed" >&2; exit 1; }
@@ -364,7 +361,7 @@ if agents --agents unknown-agent >/dev/null 2>&1; then echo "--agents accepted a
 agents --remove >/dev/null
 [ ! -f "${stub_bin}/claude-entry.txt" ] || { echo "--remove left the Claude Code Docker MCP entry" >&2; exit 1; }
 if grep -q 'footnote-memory' "${codex_toml}"; then echo "--remove left the Codex entry" >&2; exit 1; fi
-if have_python && grep -q 'footnote hook' "${agents_home}/.claude/settings.json" "${agents_home}/.codex/hooks.json" \
+if grep -q 'footnote hook' "${agents_home}/.claude/settings.json" "${agents_home}/.codex/hooks.json" \
   "${agents_home}/.gemini/settings.json" "${agents_home}/.gemini/config/hooks.json"; then
   echo "--remove left a Docker memory hook" >&2
   exit 1
@@ -383,14 +380,12 @@ cat >"${codex_toml}" <<'EOF'
 command = "/usr/local/bin/footnote"
 args = ["--db", "/state/memory.db", "mcp"]
 EOF
-if have_python; then
-  printf '%s\n' '{"hooks":{"SessionStart":[{"hooks":[{"type":"command","command":"/usr/local/bin/footnote hook","timeout":15}]}]}}' \
-    >"${agents_home}/.claude/settings.json"
-  printf '%s\n' '{"mcpServers":{"footnote-memory":{"command":"/usr/local/bin/footnote","args":["--db","/state/memory.db","mcp"]}}}' \
-    >"${agents_home}/.gemini/config/mcp_config.json"
-  printf '%s\n' '{"footnote-memory":{"SessionStart":[{"type":"command","command":"/usr/local/bin/footnote hook","timeout":15}]}}' \
-    >"${agents_home}/.gemini/config/hooks.json"
-fi
+printf '%s\n' '{"hooks":{"SessionStart":[{"hooks":[{"type":"command","command":"/usr/local/bin/footnote hook","timeout":15}]}]}}' \
+  >"${agents_home}/.claude/settings.json"
+printf '%s\n' '{"mcpServers":{"footnote-memory":{"command":"/usr/local/bin/footnote","args":["--db","/state/memory.db","mcp"]}}}' \
+  >"${agents_home}/.gemini/config/mcp_config.json"
+printf '%s\n' '{"footnote-memory":{"SessionStart":[{"type":"command","command":"/usr/local/bin/footnote hook","timeout":15}]}}' \
+  >"${agents_home}/.gemini/config/hooks.json"
 native_out="$(agents --remove)"
 echo "${native_out}" | grep -q "left alone (not a Docker entry)" || {
   echo "--remove did not report leaving native entries alone: ${native_out}" >&2
@@ -398,10 +393,8 @@ echo "${native_out}" | grep -q "left alone (not a Docker entry)" || {
 }
 [ -f "${stub_bin}/claude-entry.txt" ] || { echo "--remove deleted a native Claude Code MCP entry" >&2; exit 1; }
 grep -q '^\[mcp_servers.footnote-memory\]$' "${codex_toml}" || { echo "--remove deleted a native Codex MCP entry" >&2; exit 1; }
-if have_python; then
-  grep -q '/usr/local/bin/footnote hook' "${agents_home}/.claude/settings.json" || { echo "--remove deleted a native Claude hook" >&2; exit 1; }
-  grep -q '"/usr/local/bin/footnote"' "${agents_home}/.gemini/config/mcp_config.json" || { echo "--remove deleted a native Antigravity MCP entry" >&2; exit 1; }
-  grep -q '/usr/local/bin/footnote hook' "${agents_home}/.gemini/config/hooks.json" || { echo "--remove deleted a native Antigravity hook" >&2; exit 1; }
-fi
+grep -q '/usr/local/bin/footnote hook' "${agents_home}/.claude/settings.json" || { echo "--remove deleted a native Claude hook" >&2; exit 1; }
+grep -q '"/usr/local/bin/footnote"' "${agents_home}/.gemini/config/mcp_config.json" || { echo "--remove deleted a native Antigravity MCP entry" >&2; exit 1; }
+grep -q '/usr/local/bin/footnote hook' "${agents_home}/.gemini/config/hooks.json" || { echo "--remove deleted a native Antigravity hook" >&2; exit 1; }
 
 echo "[10/10] All Docker smoke checks passed."

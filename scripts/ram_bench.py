@@ -275,7 +275,7 @@ class Bench:
         for p in self.live:
             try:
                 p.wait(10)
-            except Exception:
+            except (OSError, subprocess.SubprocessError):
                 pass
             err = getattr(p, "err", None)
             if err is not None:
@@ -347,7 +347,7 @@ class Bench:
             if p.poll() is None:
                 try:
                     p.stdin and p.stdin.close()
-                except Exception:
+                except (OSError, ValueError):
                     pass
                 try:
                     p.wait(15)

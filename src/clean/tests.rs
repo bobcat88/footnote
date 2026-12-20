@@ -1,0 +1,1155 @@
+use super::*;
+use std::collections::{HashMap, HashSet};
+
+fn write_program_fixture(path: &Path) {
+    std::fs::write(path, []).unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o700)).unwrap();
+    }
+}
+
+#[test]
+fn agent_commands_use_absolute_path_outside_the_working_directory() {
+    let tmp = tempfile::tempdir().unwrap();
+    let cwd = tmp.path().join("cwd");
+    let nested = cwd.join("bin");
+    let trusted = tmp.path().join("trusted tools");
+    std::fs::create_dir_all(&nested).unwrap();
+    std::fs::create_dir(&trusted).unwrap();
+
+    let excluded = [
+        Path::new(""),
+        Path::new("."),
+        Path::new("bin"),
+        &cwd,
+        &nested,
+    ];
+    let rejected_path = std::env::join_paths(excluded).unwrap();
+    let path = std::env::join_paths(excluded.into_iter().chain([trusted.as_path()])).unwrap();
+    for agent in ["claude", "codex"] {
+        let name = format!("{agent}{}", std::env::consts::EXE_SUFFIX);
+        for dir in [&cwd, &nested, &trusted] {
+            write_program_fixture(&dir.join(&name));
+        }
+        assert!(resolve_agent_on_path(agent, &rejected_path, None, &[&cwd]).is_none());
+        let program = resolve_agent_on_path(agent, &path, None, &[&cwd]).unwrap();
+        let child_dir = tmp.path();
+        let cmd = if agent == "claude" {
+            claude_command(&program, "haiku", child_dir)
+        } else {
+            codex_command(&program, "", child_dir, &child_dir.join("reply.txt"))
+        };
+        let launched = Path::new(cmd.get_program());
+        assert!(launched.is_absolute());
+        assert_eq!(launched, trusted.join(name).canonicalize().unwrap());
+    }
+}
+
+#[cfg(windows)]
+#[test]
+fn agent_resolution_honors_windows_executable_and_shim_order() {
+    let cwd = tempfile::tempdir().unwrap();
+    let tools = tempfile::tempdir().unwrap();
+    let path = std::env::join_paths([tools.path()]).unwrap();
+    let exe = tools.path().join("codex.exe");
+    let shim = tools.path().join("codex.cmd");
+    let shadow = tools.path().join("codex.cmd.exe");
+    write_program_fixture(&exe);
+    write_program_fixture(&shim);
+    let resolve = |pathext| resolve_agent_on_path("codex", &path, pathext, &[cwd.path()]);
+    assert_eq!(resolve(None), Some(exe.canonicalize().unwrap()));
+    assert_eq!(
+        resolve(Some(std::ffi::OsStr::new(""))),
+        Some(exe.canonicalize().unwrap())
+    );
+    let shim_first = Some(std::ffi::OsStr::new(".CMD;.EXE"));
+    assert_eq!(resolve(shim_first), Some(shim.canonicalize().unwrap()));
+    write_program_fixture(&shadow);
+    assert_eq!(resolve(shim_first), Some(exe.canonicalize().unwrap()));
+}
+
+#[cfg(unix)]
+#[test]
+fn agent_resolution_rejects_a_non_executable_file() {
+    let root = tempfile::tempdir().unwrap();
+    let cwd = root.path().join("cwd");
+    std::fs::create_dir(&cwd).unwrap();
+    std::fs::write(root.path().join("claude"), []).unwrap();
+    assert!(resolve_agent_on_path("claude", root.path().as_os_str(), None, &[&cwd]).is_none());
+}
+
+#[test]
+fn agent_resolution_checks_both_link_source_and_target() {
+    let root = tempfile::tempdir().unwrap();
+    let cwd = root.path().join("cwd");
+    let tools = root.path().join("tools");
+    std::fs::create_dir(&cwd).unwrap();
+    std::fs::create_dir(&tools).unwrap();
+    let name = format!("codex{}", std::env::consts::EXE_SUFFIX);
+    write_program_fixture(&cwd.join(&name));
+    write_program_fixture(&tools.join(&name));
+
+    #[cfg(unix)]
+    use std::os::unix::fs::symlink as link_dir;
+    #[cfg(windows)]
+    use std::os::windows::fs::symlink_dir as link_dir;
+
+    let linked_out = cwd.join("linked-tools");
+    let linked_in = root.path().join("linked-cwd");
+    let link = link_dir(&tools, &linked_out);
+    #[cfg(windows)]
+    if link
+        .as_ref()
+        .is_err_and(|err| err.raw_os_error() == Some(1314))
+    {
+        eprintln!("Skipping link assertions because Windows denied symlink creation");
+        return;
+    }
+    link.unwrap();
+    link_dir(&cwd, &linked_in).unwrap();
+    for dir in [&linked_out, &linked_in] {
+        assert!(resolve_agent_on_path("codex", dir.as_os_str(), None, &[&cwd]).is_none());
+    }
+}
+
+#[test]
+fn retirement_reply_rejects_reversed_json_braces() {
+    assert!(parse_reply("} {", &HashSet::new()).is_err());
+}
+
+#[test]
+fn merge_reply_rejects_reversed_json_braces() {
+    assert!(parse_merge_reply("} {", &HashMap::new()).is_err());
+}
+
+const TTL: footnote_core::config::MemoryTtl = footnote_core::config::MemoryTtl {
+    handoff_hours: 48,
+    session_days: 14,
+};
+
+fn now_secs() -> i64 {
+    footnote_memory::now_secs()
+}
+
+fn mem(id: i64, kind: &str, scope: &str, date: &str, text: &str) -> Memory {
+    Memory {
+        id,
+        kind: kind.into(),
+        scope: scope.into(),
+        date: date.into(),
+        text: text.into(),
+        handoff: false,
+        saved_at: None,
+    }
+}
+
+fn handoff_mem(id: i64, scope: &str, date: &str, text: &str) -> Memory {
+    Memory {
+        id,
+        kind: "session".into(),
+        scope: scope.into(),
+        date: date.into(),
+        text: text.into(),
+        handoff: true,
+        saved_at: None,
+    }
+}
+
+#[test]
+fn the_model_can_only_retire_candidates_once_each() {
+    let allowed = HashSet::from([3, 5]);
+    let reply = r#"Sure. {"retire":[{"id":3,"reason":"merged"},{"id":99,"reason":"not a candidate"},{"id":3,"reason":"again"},{"id":5}]}"#;
+    assert_eq!(
+        parse_reply(reply, &allowed).unwrap(),
+        vec![(3, "merged".into()), (5, "stale".into())]
+    );
+    assert!(parse_reply("no json here", &allowed).is_err());
+}
+
+#[test]
+fn rules_retire_older_exact_duplicates_and_old_sessions_but_never_globals() {
+    let recent = today().to_string();
+    let live = [
+        mem(1, "fact", "app", &recent, "Pool size is 64."),
+        mem(2, "fact", "app", &recent, "pool size is 64"),
+        mem(3, "fact", "other", &recent, "Pool size is 64."),
+        mem(4, "session", "app", "2020-01-01", "Handoff: did things"),
+        mem(5, "session", "global", "2020-01-01", "Handoff: did things"),
+        mem(6, "fact", "global", &recent, "x"),
+        mem(7, "fact", "global", &recent, "X"),
+    ];
+    let ids: Vec<i64> = deterministic(&live, &TTL, now_secs())
+        .iter()
+        .map(|r| r.0)
+        .collect();
+    assert_eq!(ids, [1, 4]);
+}
+
+/// A temporary state folder with a memory database holding `items`; returns the folder, the database path and the ids saved.
+fn fixture(items: Value) -> (tempfile::TempDir, std::path::PathBuf, Vec<i64>) {
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join("memory.db");
+    let mut c = crate::app::open(&db, true).unwrap();
+    let report = crate::memory::remember(&mut c, &items, &[], "cli").unwrap();
+    let ids = report["stored"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|m| m["id"].as_i64().unwrap())
+        .collect();
+    (dir, db, ids)
+}
+
+fn item(text: &str, scope: &str, kind: &str, tags: &[&str], code: &[&str]) -> Value {
+    json!({"text": text, "kind": kind, "scope": scope, "observed_at": today().to_string(), "tags": tags, "code": code})
+}
+
+fn live_ids(db: &Path) -> Vec<i64> {
+    live(&crate::app::open(db, false).unwrap())
+        .unwrap()
+        .iter()
+        .map(|m| m.id)
+        .collect()
+}
+
+const MERGE_ONLY: Passes = Passes {
+    retire: false,
+    merge: true,
+};
+const BOTH: Passes = Passes {
+    retire: true,
+    merge: true,
+};
+
+/// 20 live memories (15% is 3): two near-duplicate pairs in `alpha` (ids 0 to 3 of the returned list), a pair in `beta`,
+/// a global and a personal memory with the same words, 12 unrelated fillers and one exact duplicate of a filler.
+fn merge_fixture() -> (tempfile::TempDir, std::path::PathBuf, Vec<i64>) {
+    let mut items = vec![
+        item(
+            "The database connection pool size is 64 connections.",
+            "alpha",
+            "fact",
+            &["db", "rust"],
+            &["src/pool.rs"],
+        ),
+        item(
+            "Database connection pool size: 64 connections, set in the pool config.",
+            "alpha",
+            "fact",
+            &["db", "perf"],
+            &["src/pool.rs", "Pool::new"],
+        ),
+        item(
+            "Release builds need the Vulkan loader next to the engine binary.",
+            "alpha",
+            "fact",
+            &["release"],
+            &[],
+        ),
+        item(
+            "Release builds need the Vulkan loader beside the engine binary file.",
+            "alpha",
+            "fact",
+            &[],
+            &["build.rs"],
+        ),
+        item(
+            "The database connection pool size is 64 connections.",
+            "beta",
+            "fact",
+            &[],
+            &[],
+        ),
+        item(
+            "Database connection pool size: 64 connections, set in the pool config.",
+            "beta",
+            "fact",
+            &[],
+            &[],
+        ),
+        item(
+            "Database connection pool size is 64 connections everywhere.",
+            "global",
+            "preference",
+            &[],
+            &[],
+        ),
+        item(
+            "Database connection pool size is 64 connections at home.",
+            "personal",
+            "fact",
+            &[],
+            &[],
+        ),
+    ];
+    for i in 0..12 {
+        items.push(item(
+            &format!("Unrelated note number {i} about topic{i} only."),
+            "alpha",
+            "fact",
+            &[],
+            &[],
+        ));
+    }
+    items.push(json!({
+        "text": "Expired alpha session summary from earlier migration.",
+        "kind": "session",
+        "scope": "alpha",
+        "observed_at": "2020-01-01",
+        "tags": [],
+        "code": []
+    }));
+    fixture(json!(items))
+}
+
+/// Scripted model: merges the pool-size pair and the Vulkan pair, whatever else it is shown; retires nothing.
+fn script(ids: &[i64], prompt: &str) -> (String, Value) {
+    let reply = if prompt.starts_with("You review") {
+        json!({"retire": []})
+    } else {
+        json!({"merge": [
+            {"ids": [ids[0], ids[1]], "text": "The database connection pool is 64 connections, set in the pool config.", "reason": "same fact"},
+            {"ids": [ids[2], ids[3]], "text": "Release builds need the Vulkan loader beside the engine binary.", "reason": "same fact"}
+        ]})
+    };
+    (reply.to_string(), json!({"input_tokens": 5}))
+}
+
+#[test]
+fn merge_replies_are_checked_in_code() {
+    let mems = [
+        mem(1, "fact", "alpha", "2026-11-01", "a"),
+        mem(2, "fact", "alpha", "2026-11-02", "b"),
+        mem(3, "fact", "beta", "2026-11-03", "c"),
+        mem(4, "session", "alpha", "2026-11-04", "d"),
+        mem(5, "fact", "alpha", "2026-11-05", "e"),
+        mem(6, "fact", "alpha", "2026-11-06", "f"),
+    ];
+    let sent: HashMap<i64, &Memory> = mems.iter().map(|m| (m.id, m)).collect();
+    let g = |ids: Value, text: &str| json!({"ids": ids, "text": text});
+    let check = |groups: Vec<Value>| {
+        parse_merge_reply(&json!({"merge": groups}).to_string(), &sent).unwrap()
+    };
+
+    let (kept, rejected) = check(vec![g(json!([1, 2]), "ok"), g(json!([5, 6]), " also ok ")]);
+    assert_eq!((kept.len(), rejected), (2, 0));
+    assert_eq!(kept[1].text, "also ok");
+    for (why, groups) in [
+        ("fewer than two", vec![g(json!([1]), "t")]),
+        ("not sent", vec![g(json!([1, 99]), "t")]),
+        ("twice in a group", vec![g(json!([1, 1]), "t")]),
+        ("two scopes", vec![g(json!([1, 3]), "t")]),
+        ("two kinds", vec![g(json!([1, 4]), "t")]),
+        ("not integers", vec![g(json!([1, "2"]), "t")]),
+        ("no ids", vec![json!({"text": "t"})]),
+        ("no text", vec![g(json!([1, 2]), "  ")]),
+        (
+            "too long",
+            vec![g(json!([1, 2]), &"x".repeat(MERGE_MAX_CHARS + 1))],
+        ),
+        ("control character", vec![g(json!([1, 2]), "a\u{7}b")]),
+    ] {
+        let (kept, rejected) = check(groups);
+        assert_eq!((kept.len(), rejected), (0, 1), "{why}");
+    }
+    // An id taken by a first group is refused in the next one.
+    let (kept, rejected) = check(vec![g(json!([1, 2]), "t"), g(json!([2, 5]), "t")]);
+    assert_eq!((kept.len(), rejected), (1, 1));
+    assert!(parse_merge_reply("no json", &sent).is_err());
+}
+
+#[test]
+fn clusters_hold_one_scope_and_kind_and_leave_out_globals_and_retired_memories() {
+    let recent = today().to_string();
+    let long = "Connection pool size is 64 connections. ".repeat(40);
+    let live = [
+        mem(
+            1,
+            "fact",
+            "app",
+            &recent,
+            "Connection pool size is 64 connections.",
+        ),
+        mem(
+            2,
+            "fact",
+            "app",
+            &recent,
+            "The connection pool size: 64 connections.",
+        ),
+        mem(
+            3,
+            "fact",
+            "other",
+            &recent,
+            "Connection pool size is 64 connections.",
+        ),
+        mem(
+            4,
+            "session",
+            "app",
+            &recent,
+            "Connection pool size is 64 connections.",
+        ),
+        mem(
+            5,
+            "fact",
+            "global",
+            &recent,
+            "Connection pool size is 64 connections.",
+        ),
+        mem(
+            6,
+            "fact",
+            "global",
+            &recent,
+            "The connection pool size: 64 connections.",
+        ),
+        mem(
+            7,
+            "fact",
+            "app",
+            &recent,
+            "Something about deploys on Fridays only.",
+        ),
+        mem(8, "fact", "app", &recent, &long),
+    ];
+    assert_eq!(clusters(&live, &HashSet::new()), vec![vec![1, 2]]);
+    assert!(clusters(&live, &HashSet::from([2])).is_empty());
+}
+
+#[test]
+fn a_merge_dry_run_lists_the_groups_changes_nothing_and_sends_no_global_or_personal_text() {
+    let (dir, db, ids) = merge_fixture();
+    let before = live_ids(&db);
+    let prompts = std::cell::RefCell::new(Vec::new());
+    let ask = |p: &str| {
+        prompts.borrow_mut().push(p.to_string());
+        Ok(script(&ids, p))
+    };
+    let report = clean_with(
+        &db,
+        dir.path(),
+        true,
+        "claude",
+        MERGE_ONLY,
+        None,
+        None,
+        None,
+        &ask,
+    )
+    .unwrap();
+    assert_eq!(live_ids(&db), before, "a dry run changes nothing");
+    assert_eq!(prompts.borrow().len(), 1);
+    let prompt = prompts.borrow()[0].clone();
+    assert!(prompt.contains("pool config"), "project memories are sent");
+    assert!(
+        !prompt.contains("everywhere"),
+        "a global memory is never sent"
+    );
+    assert!(
+        !prompt.contains("at home"),
+        "a personal memory is never sent"
+    );
+    let groups = report["merge"]["proposed"].as_array().unwrap();
+    assert_eq!(groups.len(), 2);
+    assert_eq!(groups[0]["group"], 1);
+    assert_eq!(groups[0]["scope"], "alpha");
+    assert_eq!(groups[0]["source_ids"], json!([ids[0], ids[1]]));
+    assert_eq!(groups[0]["tags"], json!(["db", "perf", "rust"]));
+    assert_eq!(groups[0]["code"], json!(["Pool::new", "src/pool.rs"]));
+    assert!(
+        groups[0]["replacement"]
+            .as_str()
+            .unwrap()
+            .contains("64 connections")
+    );
+    assert_eq!(groups[0]["sources"].as_array().unwrap().len(), 2);
+    assert_eq!(report["retired"], json!([]));
+    assert!(proposal_file(dir.path()).exists());
+}
+
+#[test]
+fn approving_applies_only_the_chosen_groups_and_restore_undoes_a_merge_whole() {
+    let (dir, db, ids) = merge_fixture();
+    let before = live_ids(&db);
+    let ask = |p: &str| Ok(script(&ids, p));
+    clean_with(
+        &db,
+        dir.path(),
+        true,
+        "claude",
+        MERGE_ONLY,
+        None,
+        None,
+        None,
+        &ask,
+    )
+    .unwrap();
+    // Out of range, or not a number: nothing happens.
+    assert!(review_merges(dir.path(), &json!({}), &["3".into()]).is_err());
+    assert!(review_merges(dir.path(), &json!({}), &["x".into()]).is_err());
+    assert_eq!(live_ids(&db), before);
+
+    let report = review_merges(dir.path(), &json!({}), &["2".into()]).unwrap();
+    assert_eq!(report["merged"].as_array().unwrap().len(), 1);
+    assert_eq!(report["over_cap"], false);
+    let now = live_ids(&db);
+    assert_eq!(now.len(), before.len() - 1, "two sources became one memory");
+    assert!(
+        now.contains(&ids[0]) && now.contains(&ids[1]),
+        "group 1 was skipped"
+    );
+    assert!(!now.contains(&ids[2]) && !now.contains(&ids[3]));
+    assert!(
+        !proposal_file(dir.path()).exists(),
+        "a proposal is used once"
+    );
+    assert!(review_merges(dir.path(), &json!({}), &["all".into()]).is_err());
+
+    // The merged memory keeps the union of tags and anchors.
+    let merged = report["merged"][0]["merged"].as_i64().unwrap();
+    {
+        let c = crate::app::open(&db, false).unwrap();
+        let col = |sql: &str| -> Vec<String> {
+            c.prepare(sql)
+                .unwrap()
+                .query_map([merged], |r| r.get(0))
+                .unwrap()
+                .map(Result::unwrap)
+                .collect()
+        };
+        assert_eq!(
+            col(
+                "SELECT tag FROM memory_tags t JOIN chunks c ON c.source_id=t.source_id WHERE c.id=?1 ORDER BY 1"
+            ),
+            ["release"]
+        );
+        assert_eq!(
+            col(
+                "SELECT anchor FROM memory_anchors t JOIN chunks c ON c.source_id=t.source_id WHERE c.id=?1 ORDER BY 1"
+            ),
+            ["build.rs"]
+        );
+    }
+    // `memory-restore` of any source undoes the merge.
+    let mut w = crate::app::open(&db, true).unwrap();
+    let undone = crate::memory::restore(&mut w, ids[3]).unwrap();
+    assert_eq!(undone["undid_merge"], json!([merged]));
+    assert_eq!(live_ids(&db), before);
+}
+
+#[test]
+fn retired_and_merged_memories_share_one_15_percent_cap() {
+    // 20 live memories: the cap is 3.
+    let (dir, db, ids) = merge_fixture();
+    let before = live_ids(&db);
+    assert_eq!(before.len(), 20);
+    assert_eq!(before.len() * CAP_PERCENT / 100, 3);
+    // Two groups are 4 sources, over the cap: nothing changes, and the groups are only listed.
+    let ask = |p: &str| Ok(script(&ids, p));
+    let report = clean_with(
+        &db,
+        dir.path(),
+        false,
+        "claude",
+        MERGE_ONLY,
+        None,
+        None,
+        None,
+        &ask,
+    )
+    .unwrap();
+    assert_eq!(report["over_cap"], true);
+    assert_eq!(report["merge"]["merged"], Value::Null);
+    assert_eq!(report["merge"]["proposed"].as_array().unwrap().len(), 2);
+    assert_eq!(live_ids(&db), before);
+    // One group (2) plus one exact duplicate (1) fits. The scheduled pass only retires the duplicate.
+    let one = |p: &str| {
+        if p.starts_with("You review") {
+            Ok((json!({"retire": []}).to_string(), Value::Null))
+        } else {
+            Ok((
+                json!({"merge": [{"ids": [ids[0], ids[1]], "text": "Pool of 64.", "reason": "r"}]})
+                    .to_string(),
+                Value::Null,
+            ))
+        }
+    };
+    let report = clean_with(
+        &db,
+        dir.path(),
+        false,
+        "claude",
+        BOTH,
+        None,
+        None,
+        None,
+        &one,
+    )
+    .unwrap();
+    assert_eq!(report["over_cap"], false);
+    assert_eq!(report["retired"].as_array().unwrap().len(), 1);
+    assert_eq!(report["merge"]["pending_approval"], 1);
+    assert_eq!(live_ids(&db).len(), before.len() - 1);
+    let saved = review_merges(dir.path(), &json!({}), &[]).unwrap();
+    assert_eq!(saved["cap"], 2);
+    assert_eq!(saved["proposed"].as_array().unwrap().len(), 1);
+    assert_eq!(live_ids(&db).len(), before.len() - 1);
+    let applied = review_merges(dir.path(), &json!({}), &["1".into()]).unwrap();
+    assert_eq!(applied["merged"].as_array().unwrap().len(), 1);
+    assert_eq!(live_ids(&db).len(), before.len() - 2);
+    // The same pair of passes with a second group is 5 sources (> cap 3):
+    // the deterministic rule retirement fits in cap (1), leaving remaining_cap=2 for merges so over_cap=true only defers the 4-source merge (#223).
+    let (dir, db, ids) = merge_fixture();
+    let both = |p: &str| Ok(script(&ids, p));
+    let report = clean_with(
+        &db,
+        dir.path(),
+        false,
+        "claude",
+        BOTH,
+        None,
+        None,
+        None,
+        &both,
+    )
+    .unwrap();
+    assert_eq!(report["over_cap"], true);
+    assert_eq!(report["retired"].as_array().unwrap().len(), 1);
+    assert_eq!(report["would_retire"], json!([]));
+    assert_eq!(live_ids(&db).len(), before.len() - 1);
+}
+
+#[test]
+fn the_merge_pass_never_touches_other_scopes_globals_or_personal_memories() {
+    let (dir, db, ids) = merge_fixture();
+    let (global, beta) = {
+        let c = crate::app::open(&db, false).unwrap();
+        let all = live(&c).unwrap();
+        (
+            all.iter().find(|m| m.scope == "global").unwrap().id,
+            all.iter().find(|m| m.scope == "beta").unwrap().id,
+        )
+    };
+    let personal: i64 = crate::app::open(&db, false)
+        .unwrap()
+        .query_row(
+            "SELECT ch.id FROM chunks ch JOIN memories m ON m.source_id=ch.source_id WHERE m.scope='personal'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    let before = live_ids(&db);
+    assert!(
+        !before.contains(&personal),
+        "a personal memory is not live to the cleaner"
+    );
+    // A hostile or confused answer: cross-scope, global, personal, unknown ids.
+    let ask = |_: &str| {
+        Ok((
+            json!({"merge": [
+                {"ids": [ids[0], beta], "text": "cross scope", "reason": "x"},
+                {"ids": [global, ids[1]], "text": "with a global", "reason": "x"},
+                {"ids": [personal, ids[1]], "text": "with a personal", "reason": "x"},
+                {"ids": [global, personal], "text": "both private", "reason": "x"},
+                {"ids": [ids[0], 99999], "text": "unknown", "reason": "x"}
+            ]})
+            .to_string(),
+            Value::Null,
+        ))
+    };
+    let report = clean_with(
+        &db,
+        dir.path(),
+        false,
+        "claude",
+        MERGE_ONLY,
+        None,
+        None,
+        None,
+        &ask,
+    )
+    .unwrap();
+    assert_eq!(report["merge"]["proposed"], json!([]));
+    assert_eq!(report["merge"]["skipped"][0]["groups"], 5);
+    assert_eq!(live_ids(&db), before);
+    // Even a saved proposal that names a global or personal memory is refused when approved.
+    std::fs::write(
+        proposal_file(dir.path()),
+        json!({"groups": [{"ids": [global, ids[1]], "text": "t"}, {"ids": [personal, ids[1]], "text": "t"}]}).to_string(),
+    )
+    .unwrap();
+    let report = review_merges(dir.path(), &json!({}), &["all".into()]).unwrap();
+    assert_eq!(report["merged"], json!([]));
+    assert_eq!(report["skipped"].as_array().unwrap().len(), 2);
+    assert_eq!(live_ids(&db), before);
+}
+
+#[test]
+fn the_agent_runs_without_tools_and_with_footnote_off() {
+    let program = std::env::current_exe().unwrap();
+    let cmd = claude_command(&program, "haiku", Path::new("."));
+    let args: Vec<String> = cmd.get_args().map(|a| a.to_string_lossy().into()).collect();
+    let at = args.iter().position(|a| a == "--tools").unwrap();
+    assert_eq!(args[at + 1], "", "an empty tool list");
+    for flag in ["--strict-mcp-config", "--no-session-persistence", "-p"] {
+        assert!(args.iter().any(|a| a == flag), "{flag}");
+    }
+    assert!(
+        cmd.get_envs()
+            .any(|(k, v)| k == "FOOTNOTE_HOOK_OFF" && v == Some("1".as_ref()))
+    );
+}
+
+#[test]
+fn codex_runs_retire_and_merge_in_tool_free_read_only_mode() {
+    let dir = tempfile::tempdir().unwrap();
+    let out = dir.path().join("out.txt");
+    let program = std::env::current_exe().unwrap();
+    let cmd = codex_command(&program, "gpt-5", dir.path(), &out);
+    let args: Vec<String> = cmd
+        .get_args()
+        .map(|a| a.to_string_lossy().into_owned())
+        .collect();
+    assert!(args.windows(2).any(|w| w == ["-a", "never"]), "{args:?}");
+    assert!(
+        args.windows(2).any(|w| w == ["--sandbox", "read-only"]),
+        "{args:?}"
+    );
+    assert!(args.contains(&"--ephemeral".into()), "{args:?}");
+    assert!(args.contains(&"--ignore-user-config".into()), "{args:?}");
+    assert!(args.contains(&"--ignore-rules".into()), "{args:?}");
+    assert!(
+        args.windows(2).any(|w| w == ["--disable", "shell_tool"]),
+        "{args:?}"
+    );
+    assert!(
+        args.windows(2).any(|w| w == ["--disable", "memories"]),
+        "{args:?}"
+    );
+    assert_eq!(args.last().map(String::as_str), Some("-"));
+
+    let (dir, db, ids) = merge_fixture();
+    let before = live_ids(&db);
+    let ask = |p: &str| Ok(script(&ids, p));
+    let report = clean_with(&db, dir.path(), true, "codex", BOTH, None, None, None, &ask).unwrap();
+    assert_ne!(report["merge"]["review"], "skipped_no_tool_free_mode");
+    assert_eq!(report["merge"]["proposed"].as_array().unwrap().len(), 2);
+    assert_eq!(report["would_retire"].as_array().unwrap().len(), 1);
+    assert_eq!(live_ids(&db), before);
+}
+
+#[test]
+fn failures_retry_daily_then_wait_an_interval_with_a_warning() {
+    let d = time::Date::from_calendar_date(2026, time::Month::November, 22).unwrap();
+    let mut st = json!({});
+    for n in 1..MAX_FAILURES {
+        st = next_state(st, &Err(anyhow::anyhow!("`claude` failed")), d, 7);
+        assert_eq!(st["failures"], n);
+        assert_eq!(st["next_due"], "2026-11-23");
+    }
+    st = next_state(st, &Err(anyhow::anyhow!("`claude` failed")), d, 7);
+    assert_eq!(st["failures"], 0);
+    assert_eq!(st["next_due"], "2026-11-29");
+    assert!(st["warning"].as_str().unwrap().contains("7 days in a row"));
+    st = next_state(st, &Ok(json!({"retired": []})), d, 7);
+    assert!(st["warning"].is_null());
+    st = next_state(st, &Ok(json!({"over_cap": true})), d, 7);
+    assert!(st["warning"].as_str().unwrap().contains("15%"));
+}
+
+#[test]
+fn clean_with_surfaces_stale_anchors_from_registered_project_without_retiring_them() {
+    let dir = tempfile::tempdir().unwrap();
+    let state = dir.path();
+    let repo = state.join("demo");
+    std::fs::create_dir_all(repo.join("src")).unwrap();
+    std::fs::write(repo.join("src/live.rs"), "pub fn live_fn() {}\n").unwrap();
+    std::fs::create_dir_all(state.join("projects")).unwrap();
+    std::fs::write(
+        state.join("projects/demo.json"),
+        json!({"name": "demo", "path": repo.to_string_lossy()}).to_string(),
+    )
+    .unwrap();
+
+    let db = state.join("memory.db");
+    {
+        let mut c = crate::app::open(&db, true).unwrap();
+        crate::memory::remember(
+            &mut c,
+            &json!([
+                item(
+                    "Stale note on src/deleted.rs.",
+                    "demo",
+                    "fact",
+                    &[],
+                    &["src/deleted.rs"]
+                ),
+                item(
+                    "Live note on src/live.rs.",
+                    "demo",
+                    "fact",
+                    &[],
+                    &["src/live.rs"]
+                ),
+            ]),
+            &[],
+            "cli",
+        )
+        .unwrap();
+    }
+    let before = live_ids(&db);
+    let ask = |_: &str| -> Result<(String, Value)> {
+        Ok((json!({"retire": []}).to_string(), Value::Null))
+    };
+    let report = clean_with(
+        &db,
+        state,
+        false,
+        "codex",
+        Passes {
+            retire: true,
+            merge: false,
+        },
+        None,
+        None,
+        None,
+        &ask,
+    )
+    .unwrap();
+    assert_eq!(
+        report["stale_anchors"]["counts"]["stale_memories"], 1,
+        "{report}"
+    );
+    assert_eq!(report["stale_anchors"]["changed"], false);
+    assert_eq!(report["retired"], json!([]));
+    assert_eq!(
+        live_ids(&db),
+        before,
+        "stale anchors are never silently retired"
+    );
+}
+
+#[test]
+fn write_state_and_save_proposal_use_unique_atomic_tempfiles_without_tmp_leftovers() {
+    let (fx_dir, db, ids) = merge_fixture();
+    let conn = crate::app::open(&db, false).unwrap();
+    let group = Group {
+        proposal: Proposal {
+            ids: vec![ids[0], ids[1]],
+            text: "Merged pool fact.".into(),
+            reason: "same fact".into(),
+        },
+        plan: footnote_memory::plan_merge(&conn, &[ids[0], ids[1]]).unwrap(),
+    };
+    drop(conn);
+    drop(fx_dir);
+
+    let dir = tempfile::tempdir().unwrap();
+    let state_path = std::sync::Arc::new(dir.path().to_path_buf());
+    let shared_group = std::sync::Arc::new(group);
+    let mut handles = Vec::new();
+    for t in 0..4 {
+        let root = std::sync::Arc::clone(&state_path);
+        let grp = std::sync::Arc::clone(&shared_group);
+        handles.push(std::thread::spawn(move || {
+            for iter in 0..5 {
+                write_state(&root, &json!({"thread": t, "iter": iter})).unwrap();
+                save_proposal(&root, std::slice::from_ref(&*grp), t * 10 + iter).unwrap();
+            }
+        }));
+    }
+    for h in handles {
+        h.join().unwrap();
+    }
+    let st: Value =
+        serde_json::from_str(&std::fs::read_to_string(file(dir.path())).unwrap()).unwrap();
+    assert!(st["thread"].is_i64() && st["iter"].is_i64(), "{st}");
+    let prop: Value =
+        serde_json::from_str(&std::fs::read_to_string(proposal_file(dir.path())).unwrap()).unwrap();
+    assert_eq!(prop["groups"].as_array().unwrap().len(), 1, "{prop}");
+    let leftovers: Vec<String> = std::fs::read_dir(dir.path())
+        .unwrap()
+        .filter_map(Result::ok)
+        .map(|e| e.file_name().to_string_lossy().into_owned())
+        .filter(|name| name.contains(".tmp"))
+        .collect();
+    assert!(leftovers.is_empty(), "leftover temp files: {leftovers:?}");
+}
+
+#[cfg(unix)]
+#[test]
+fn memory_clean_state_is_never_written_through_a_link() {
+    let dir = tempfile::tempdir().unwrap();
+    // A state folder that is a link: the write would land in the folder it points to.
+    let real = dir.path().join("real");
+    std::fs::create_dir(&real).unwrap();
+    let linked = dir.path().join("linked");
+    std::os::unix::fs::symlink(&real, &linked).unwrap();
+    assert!(write_state(&linked, &json!({"next_due": "2026-01-01"})).is_err());
+    assert!(!file(&real).exists());
+    // A state file that is a link to a file elsewhere.
+    let state = dir.path().join("state");
+    std::fs::create_dir(&state).unwrap();
+    let outside = dir.path().join("outside.json");
+    std::fs::write(&outside, "{}").unwrap();
+    std::os::unix::fs::symlink(&outside, file(&state)).unwrap();
+    assert!(write_state(&state, &json!({"next_due": "2026-01-01"})).is_err());
+    assert!(
+        std::fs::symlink_metadata(file(&state))
+            .unwrap()
+            .file_type()
+            .is_symlink()
+    );
+    assert_eq!(std::fs::read_to_string(&outside).unwrap(), "{}");
+}
+
+#[cfg(unix)]
+#[test]
+fn a_linked_state_folder_is_refused_before_the_model_or_the_database() {
+    let (dir, db, ids) = merge_fixture();
+    let before = live_ids(&db);
+    let real = dir.path().join("real-state");
+    std::fs::create_dir(&real).unwrap();
+    let linked = dir.path().join("linked-state");
+    std::os::unix::fs::symlink(&real, &linked).unwrap();
+    let asked = std::cell::Cell::new(0);
+    let ask = |p: &str| {
+        asked.set(asked.get() + 1);
+        Ok(script(&ids, p))
+    };
+    // Not a dry run: the fixture's exact duplicate would be retired, and the agent asked, were the run let through.
+    assert!(clean_with(&db, &linked, false, "claude", BOTH, None, None, None, &ask).is_err());
+    assert_eq!(asked.get(), 0, "no model call");
+    assert_eq!(live_ids(&db), before, "nothing retired");
+    assert!(!file(&real).exists() && !proposal_file(&real).exists());
+}
+
+#[test]
+fn deterministic_retires_48h_handoffs_14d_sessions_and_supersedes_old_scope_handoffs() {
+    let now = today();
+    let d2 = (now - time::Duration::days(2)).to_string();
+    let d4 = (now - time::Duration::days(4)).to_string();
+    let d10 = (now - time::Duration::days(10)).to_string();
+    let d15 = (now - time::Duration::days(15)).to_string();
+
+    let live_items = [
+        handoff_mem(1, "alpha", &d2, "Old same-day/recent alpha handoff."),
+        handoff_mem(2, "alpha", &now.to_string(), "Newest alpha handoff."),
+        handoff_mem(3, "beta", &d4, "Expired beta handoff (4d)."),
+        handoff_mem(4, "gamma", &d2, "Active gamma handoff (2d)."),
+        mem(5, "session", "alpha", &d10, "Session 10d old (<14d)."),
+        mem(6, "session", "alpha", &d15, "Session 15d old (>14d)."),
+        handoff_mem(7, "global", &d15, "Global handoff never retired by rule."),
+    ];
+    let retired: HashMap<i64, String> = deterministic(&live_items, &TTL, now_secs())
+        .into_iter()
+        .map(|(id, why, _)| (id, why))
+        .collect();
+    assert!(
+        retired.contains_key(&1),
+        "older same-scope handoff: {retired:?}"
+    );
+    assert!(
+        !retired.contains_key(&2),
+        "newest active alpha handoff: {retired:?}"
+    );
+    assert!(
+        retired.contains_key(&3),
+        "4d > 48 h handoff TTL: {retired:?}"
+    );
+    assert!(
+        !retired.contains_key(&4),
+        "2d <= 48 h active gamma handoff: {retired:?}"
+    );
+    assert!(
+        !retired.contains_key(&5),
+        "10d <= 14d session TTL: {retired:?}"
+    );
+    assert!(
+        retired.contains_key(&6),
+        "15d > 14d session TTL: {retired:?}"
+    );
+    assert!(
+        !retired.contains_key(&7),
+        "global must not retire: {retired:?}"
+    );
+
+    // Also confirm live() populates the `handoff` bit from memory_tags.
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join("memory.db");
+    let mut c = crate::app::open(&db, true).unwrap();
+    crate::memory::remember(
+        &mut c,
+        &json!([{
+            "text": "Tagged handoff row in clean::live.",
+            "kind": "session",
+            "scope": "alpha",
+            "observed_at": now.to_string(),
+            "tags": ["handoff"]
+        }]),
+        &[],
+        "cli",
+    )
+    .unwrap();
+    let rows = live(&c).unwrap();
+    assert_eq!(rows.len(), 1);
+    assert!(rows[0].handoff);
+}
+
+#[test]
+fn clean_with_rotates_past_400_candidates_and_applies_bounded_top_k_under_cap() {
+    const { assert!(MERGE_MAX_CHARS <= 500) };
+    let dir = tempfile::tempdir().unwrap();
+    let state = dir.path();
+    let db = state.join("memory.db");
+    {
+        let mut c = crate::app::open(&db, true).unwrap();
+        let mut batch = Vec::new();
+        // Seed 80 old expired sessions (so deterministic > cap=75, exercising bounded top-K)
+        // plus 420 enduring facts (> MAX_CANDIDATES=400, exercising cursor rotation across passes).
+        for i in 0..80 {
+            batch.push(json!({
+                "text": format!("Expired legacy alpha session item #{i} with unique payload."),
+                "kind": "session",
+                "scope": "alpha",
+                "observed_at": "2020-01-01"
+            }));
+        }
+        for i in 0..420 {
+            batch.push(json!({
+                "text": format!("Distinct enduring architecture fact #{i} about subsystem s{i}."),
+                "kind": "fact",
+                "scope": "alpha",
+                "observed_at": "2026-11-26"
+            }));
+        }
+        for chunk in batch.chunks(50) {
+            crate::memory::remember(&mut c, &json!(chunk), &[], "cli").unwrap();
+        }
+    }
+    let before = live_ids(&db);
+    assert_eq!(before.len(), 500);
+    let cap = before.len() * CAP_PERCENT / 100; // 75
+    let seen_ids: std::sync::Mutex<Vec<Vec<i64>>> = std::sync::Mutex::new(Vec::new());
+    let ask = |p: &str| -> Result<(String, Value)> {
+        let mut ids = Vec::new();
+        for line in p.lines() {
+            if let Ok(v) = serde_json::from_str::<Value>(line)
+                && let Some(id) = v["id"].as_i64()
+            {
+                ids.push(id);
+            }
+        }
+        seen_ids.lock().unwrap().push(ids);
+        Ok((json!({"retire": []}).to_string(), Value::Null))
+    };
+
+    let r1 = clean_with(
+        &db,
+        state,
+        false,
+        "codex",
+        Passes {
+            retire: true,
+            merge: false,
+        },
+        None,
+        None,
+        None,
+        &ask,
+    )
+    .unwrap();
+    assert_eq!(r1["over_cap"], true, "{r1}");
+    assert_eq!(r1["retired"].as_array().unwrap().len(), cap);
+    assert_eq!(r1["would_retire"].as_array().unwrap().len(), 80 - cap);
+    assert_eq!(live_ids(&db).len(), before.len() - cap);
+
+    // Pass 2 retires the remaining 5 expired sessions and rotates past the first 400 candidates
+    // so the tail facts (> index 400) are visited on pass 2.
+    let r2 = clean_with(
+        &db,
+        state,
+        false,
+        "codex",
+        Passes {
+            retire: true,
+            merge: false,
+        },
+        None,
+        None,
+        None,
+        &ask,
+    )
+    .unwrap();
+    let after_second_cap = live_ids(&db);
+    assert_eq!(after_second_cap.len(), before.len() - 80);
+    assert_eq!(r2["retired"].as_array().unwrap().len(), 80 - cap);
+
+    let all_seen: HashSet<i64> = seen_ids.lock().unwrap().iter().flatten().copied().collect();
+    assert!(
+        all_seen.contains(before.last().unwrap()),
+        "tail memory beyond 400 must be reached across passes"
+    );
+}
+
+#[test]
+fn deterministic_keeps_symbols_in_dedup_key() {
+    let now = today().to_string();
+    let live_items = [
+        mem(1, "decision", "alpha", &now, "Use C# for the plugin layer"),
+        mem(2, "decision", "alpha", &now, "Use C++ for the plugin layer"),
+        mem(3, "decision", "alpha", &now, "retries > 3"),
+        mem(4, "decision", "alpha", &now, "retries < 3"),
+        mem(5, "decision", "alpha", &now, "x != y"),
+        mem(6, "decision", "alpha", &now, "x == y"),
+        mem(7, "decision", "alpha", &now, "port 8080"),
+        mem(8, "decision", "alpha", &now, "port 80-80"),
+        mem(9, "decision", "alpha", &now, "--force"),
+        mem(10, "decision", "alpha", &now, "force"),
+        mem(
+            11,
+            "decision",
+            "alpha",
+            &now,
+            "  Keep   C#\nfor the plugin layer. ",
+        ),
+        mem(
+            12,
+            "decision",
+            "alpha",
+            &now,
+            "keep c# for the plugin layer",
+        ),
+    ];
+    let retired: HashMap<i64, String> = deterministic(&live_items, &TTL, now_secs())
+        .into_iter()
+        .map(|(id, why, _)| (id, why))
+        .collect();
+    for id in 1..=10 {
+        assert!(
+            !retired.contains_key(&id),
+            "symbol-distinct memory {id} must not be retired: {retired:?}"
+        );
+    }
+    assert!(
+        retired.contains_key(&11),
+        "older case/whitespace/trailing-dot duplicate must be retired: {retired:?}"
+    );
+    assert!(
+        !retired.contains_key(&12),
+        "newest duplicate must stay: {retired:?}"
+    );
+}
+
+#[test]
+fn find_code_db_handles_unc_key_and_rejects_symlinks() {
+    let unc = super::norm_path_key(Path::new(r"\\?\UNC\server\share\repo"));
+    assert!(
+        !unc.contains("unc/") && unc.starts_with("//server/share/repo"),
+        "UNC prefix must normalize to //server/share/repo, got {unc}"
+    );
+}

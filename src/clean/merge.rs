@@ -1,0 +1,422 @@
+//! Near-duplicate clustering, merge pass, proposal persistence, and interactive review.
+use anyhow::{Context, Result};
+use serde_json::{Value, json};
+use std::collections::{HashMap, HashSet};
+use std::path::Path;
+
+use super::db::live;
+use super::retire::{Ask, rotate_candidates};
+use super::{
+    CAP_PERCENT, MAX_CANDIDATES, MAX_CLUSTERS, MERGE_MAX_CHARS, MERGE_PROMPT, MERGE_TEXT_CHARS,
+    MIN_SHARED, Memory, SIMILAR_PERCENT,
+};
+
+/// The groups the model proposed and code accepted, with how they were found.
+pub(super) struct MergeReview {
+    pub(super) review: &'static str,
+    pub(super) clusters: Vec<Vec<i64>>,
+    pub(super) groups: Vec<Group>,
+    pub(super) skipped: Vec<Value>,
+    pub(super) usage: Value,
+    pub(super) next_cursor: i64,
+}
+
+/// A merge the model proposed that passed every check in code.
+pub(super) struct Group {
+    pub(super) proposal: Proposal,
+    pub(super) plan: footnote_memory::MergePlan,
+}
+
+#[derive(Clone)]
+pub(super) struct Proposal {
+    pub(super) ids: Vec<i64>,
+    pub(super) text: String,
+    pub(super) reason: String,
+}
+
+impl Group {
+    pub(super) fn describe(&self, n: usize, by_id: &HashMap<i64, &Memory>) -> Value {
+        let sources: Vec<Value> = self
+            .proposal
+            .ids
+            .iter()
+            .filter_map(|id| by_id.get(id))
+            .map(|m| json!({"id": m.id, "date": m.date, "text": m.text}))
+            .collect();
+        json!({"group": n, "scope": self.plan.scope, "kind": self.plan.kind, "source_ids": self.proposal.ids,
+            "replacement": self.proposal.text, "tags": self.plan.tags, "code": self.plan.anchors,
+            "reason": self.proposal.reason, "sources": sources})
+    }
+}
+
+/// Finds clusters of near-duplicates, asks the model to merge them, and keeps only the groups that pass the checks.
+pub(super) fn merge_pass(
+    c: &rusqlite::Connection,
+    live: &[Memory],
+    taken: &HashSet<i64>,
+    after_id: i64,
+    skip_model: Option<&'static str>,
+    ask: Ask<'_>,
+) -> Result<MergeReview> {
+    let (clusters, next_cursor) = clusters_after(live, taken, after_id);
+    let mut out = MergeReview {
+        review: if let Some(why) = skip_model {
+            why
+        } else if clusters.is_empty() {
+            "no_candidates"
+        } else {
+            "completed"
+        },
+        clusters: clusters.clone(),
+        groups: vec![],
+        skipped: vec![],
+        usage: Value::Null,
+        next_cursor: if skip_model.is_some() {
+            after_id
+        } else {
+            next_cursor
+        },
+    };
+    if out.review != "completed" {
+        return Ok(out);
+    }
+    let by_id: HashMap<i64, &Memory> = live.iter().map(|m| (m.id, m)).collect();
+    let prompt = clusters
+        .iter()
+        .enumerate()
+        .fold(MERGE_PROMPT.to_string(), |mut p, (i, ids)| {
+            let members: Vec<Value> = ids
+                .iter()
+                .map(|id| json!({"id": id, "date": by_id[id].date, "text": by_id[id].text}))
+                .collect();
+            p += &json!({"cluster": i + 1, "scope": by_id[&ids[0]].scope, "kind": by_id[&ids[0]].kind, "memories": members})
+                .to_string();
+            p.push('\n');
+            p
+        });
+    let (reply, usage) = ask(&prompt)?;
+    out.usage = usage;
+    let sent: HashMap<i64, &Memory> = clusters
+        .iter()
+        .flatten()
+        .map(|id| (*id, by_id[id]))
+        .collect();
+    let (proposals, rejected) = parse_merge_reply(&reply, &sent)?;
+    if rejected > 0 {
+        out.skipped.push(json!({"why": "the model's answer broke a rule (an id it was not sent, a repeated id, two scopes or kinds, fewer than two memories or an unusable text)", "groups": rejected}));
+    }
+    for p in proposals {
+        match footnote_memory::plan_merge(c, &p.ids) {
+            Ok(plan) => out.groups.push(Group { proposal: p, plan }),
+            Err(e) => out
+                .skipped
+                .push(json!({"source_ids": p.ids, "why": e.to_string()})),
+        }
+    }
+    Ok(out)
+}
+
+/// Near-duplicate candidates, as ids: live project memories of one scope and kind that share many words, in groups of 2 to
+/// `MAX_MERGE_GROUP`, newest first. Global memories (personal ones are not loaded at all), memories already retired in this
+/// run and memories too long to show whole are never candidates. A shortcut: the same fact in entirely different words is not found.
+#[cfg(test)]
+pub(super) fn clusters(live: &[Memory], taken: &HashSet<i64>) -> Vec<Vec<i64>> {
+    clusters_after(live, taken, 0).0
+}
+
+pub(super) fn clusters_after(
+    live: &[Memory],
+    taken: &HashSet<i64>,
+    after_id: i64,
+) -> (Vec<Vec<i64>>, i64) {
+    let mut pool: Vec<&Memory> = live
+        .iter()
+        .filter(|m| {
+            m.scope != "global"
+                && !taken.contains(&m.id)
+                && m.text.chars().count() <= MERGE_TEXT_CHARS
+        })
+        .collect();
+    let next_cursor = rotate_candidates(&mut pool, after_id, MAX_CANDIDATES);
+    let stems: Vec<HashSet<String>> = pool.iter().map(|m| stems(&m.text)).collect();
+    let mut parent: Vec<usize> = (0..pool.len()).collect();
+    fn find(p: &mut [usize], mut i: usize) -> usize {
+        while p[i] != i {
+            p[i] = p[p[i]];
+            i = p[i];
+        }
+        i
+    }
+    for i in 0..pool.len() {
+        for j in i + 1..pool.len() {
+            if pool[i].scope == pool[j].scope && pool[i].kind == pool[j].kind {
+                let shared = stems[i].intersection(&stems[j]).count();
+                let all = stems[i].len() + stems[j].len() - shared;
+                if shared >= MIN_SHARED && shared * 100 >= all * SIMILAR_PERCENT {
+                    let (a, b) = (find(&mut parent, i), find(&mut parent, j));
+                    parent[a.max(b)] = a.min(b);
+                }
+            }
+        }
+    }
+    let mut by_root: HashMap<usize, Vec<i64>> = HashMap::new();
+    for (i, m) in pool.iter().enumerate() {
+        let root = find(&mut parent, i);
+        by_root.entry(root).or_default().push(m.id);
+    }
+    let mut out: Vec<Vec<i64>> = by_root
+        .into_values()
+        .filter(|g| g.len() >= 2)
+        .map(|mut g| {
+            if g.len() > footnote_memory::MAX_MERGE_GROUP {
+                if footnote_memory::MAX_MERGE_GROUP > 0 {
+                    g.select_nth_unstable_by(footnote_memory::MAX_MERGE_GROUP - 1, |a, b| b.cmp(a));
+                }
+                g.truncate(footnote_memory::MAX_MERGE_GROUP);
+            }
+            g.sort_unstable();
+            g
+        })
+        .collect();
+    out.sort_by_key(|g| std::cmp::Reverse(g[g.len() - 1]));
+    out.truncate(MAX_CLUSTERS);
+    (out, next_cursor)
+}
+
+/// Words of four letters or more, cut to six: `connection` and `connections` count as one.
+pub(super) fn stems(t: &str) -> HashSet<String> {
+    t.split(|c: char| !c.is_alphanumeric())
+        .filter(|w| w.chars().count() >= 4)
+        .map(|w| w.to_lowercase().chars().take(6).collect())
+        .collect()
+}
+
+pub(super) fn parse_reply_json(reply: &str) -> Result<Value> {
+    let json = reply
+        .find('{')
+        .zip(reply.rfind('}'))
+        .and_then(|(start, end)| reply.get(start..=end))
+        .context("the model's answer holds no JSON object")?;
+    serde_json::from_str(json).context("the model's answer is not valid JSON")
+}
+
+/// The groups the model asked for. A group is dropped, whole, when it holds fewer than two ids, a repeated id, an id that
+/// was not sent, an id another group already took, memories of two scopes or two kinds, or no usable text. Returns the
+/// groups kept and how many were dropped.
+pub(super) fn parse_merge_reply(
+    reply: &str,
+    sent: &HashMap<i64, &Memory>,
+) -> Result<(Vec<Proposal>, usize)> {
+    let v = parse_reply_json(reply)?;
+    let (mut taken, mut kept, mut rejected) = (HashSet::new(), Vec::new(), 0);
+    for g in v["merge"].as_array().into_iter().flatten() {
+        let raw = g["ids"].as_array().map(Vec::as_slice).unwrap_or_default();
+        let ids: Vec<i64> = raw.iter().filter_map(Value::as_i64).collect();
+        let text = g["text"].as_str().map(str::trim).unwrap_or_default();
+        let first = ids.first().and_then(|id| sent.get(id));
+        let distinct: HashSet<i64> = ids.iter().copied().collect();
+        let ok = (2..=footnote_memory::MAX_MERGE_GROUP).contains(&ids.len())
+            && raw.len() == ids.len()
+            && distinct.len() == ids.len()
+            && ids.iter().all(|id| {
+                !taken.contains(id)
+                    && sent.get(id).is_some_and(|m| {
+                        first.is_some_and(|f| m.scope == f.scope && m.kind == f.kind)
+                    })
+            })
+            && !text.is_empty()
+            && text.chars().count() <= MERGE_MAX_CHARS
+            && !text.chars().any(|c| c.is_control() && c != '\n');
+        if !ok {
+            rejected += 1;
+            continue;
+        }
+        taken.extend(ids.iter().copied());
+        kept.push(Proposal {
+            ids,
+            text: text.to_string(),
+            reason: g["reason"]
+                .as_str()
+                .unwrap_or("near-duplicates")
+                .chars()
+                .take(200)
+                .collect(),
+        });
+    }
+    Ok((kept, rejected))
+}
+
+/// Merges the groups, one transaction each; a group that no longer applies is reported, not fatal.
+pub(super) fn apply_merges(
+    db: &Path,
+    settings: &Value,
+    groups: &[Group],
+) -> Result<(Vec<Value>, Vec<Value>)> {
+    let (mut done, mut failed) = (vec![], vec![]);
+    if groups.is_empty() {
+        return Ok((done, failed));
+    }
+    let mut w = crate::app::open(db, true)?;
+    for g in groups {
+        match crate::memory::merge(&mut w, &g.proposal.ids, &g.proposal.text) {
+            Ok(r) => done.push(json!({"merged": r["merged"], "source_ids": g.proposal.ids, "scope": g.plan.scope,
+                "kind": g.plan.kind, "tags": g.plan.tags, "code": g.plan.anchors, "reason": g.proposal.reason})),
+            Err(e) => failed.push(json!({"source_ids": g.proposal.ids, "why": e.to_string()})),
+        }
+    }
+    // New memories are found by meaning once embedded; without models, keyword recall already has them.
+    let models: Vec<std::path::PathBuf> = settings["models"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|m| m.as_str().map(std::path::PathBuf::from))
+        .collect();
+    if !done.is_empty() && !models.is_empty() {
+        crate::semantic::rebuild(&mut w, &models)?;
+    }
+    Ok((done, failed))
+}
+
+pub(super) fn proposal_file(state: &Path) -> std::path::PathBuf {
+    state.join("memory-clean-merge.json")
+}
+
+/// Pending groups and the remaining allowance from the run that proposed them.
+pub(super) fn save_proposal(state: &Path, groups: &[Group], remaining_cap: usize) -> Result<()> {
+    let path = proposal_file(state);
+    if groups.is_empty() {
+        let _ = std::fs::remove_file(path);
+        return Ok(());
+    }
+    let list: Vec<Value> = groups
+        .iter()
+        .map(|g| json!({"ids": g.proposal.ids, "text": g.proposal.text, "reason": g.proposal.reason}))
+        .collect();
+    crate::atomic::write_bytes_atomic(
+        &path,
+        &serde_json::to_vec_pretty(&json!({"groups": list, "remaining_cap": remaining_cap}))?,
+    )
+}
+
+/// `--merge --approve all|1,3`: apply groups saved by the last `--merge --dry-run`. Every group is checked again against the
+/// database as it is now, and the 15% cap applies. No picks displays the proposal for review.
+pub(super) fn review_merges(state: &Path, settings: &Value, picks: &[String]) -> Result<Value> {
+    let db = crate::status::memory_db(state)?;
+    let saved: Value = std::fs::read(proposal_file(state))
+        .ok()
+        .and_then(|b| serde_json::from_slice(&b).ok())
+        .context("no saved merge proposal: run `footnote memory-clean --merge --dry-run` first")?;
+    let all: Vec<Proposal> = saved["groups"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|g| {
+            Some(Proposal {
+                ids: g["ids"]
+                    .as_array()?
+                    .iter()
+                    .filter_map(Value::as_i64)
+                    .collect(),
+                text: g["text"].as_str()?.to_string(),
+                reason: g["reason"].as_str().unwrap_or_default().to_string(),
+            })
+        })
+        .collect();
+    let chosen: Vec<usize> = if picks.is_empty() || picks.iter().any(|p| p == "all") {
+        (1..=all.len()).collect()
+    } else {
+        let mut n = Vec::new();
+        for p in picks {
+            let i: usize = p
+                .trim()
+                .parse()
+                .with_context(|| format!("`{p}` is not a group number or `all`"))?;
+            anyhow::ensure!(
+                (1..=all.len()).contains(&i),
+                "there is no group {i}: the proposal has {}",
+                all.len()
+            );
+            if !n.contains(&i) {
+                n.push(i);
+            }
+        }
+        n
+    };
+    let c = crate::app::open(&db, false)?;
+    let live = live(&c)?;
+    let by_id: HashMap<i64, &Memory> = live.iter().map(|m| (m.id, m)).collect();
+    let (mut groups, mut skipped, mut taken) = (Vec::new(), Vec::new(), HashSet::new());
+    for i in chosen {
+        let p = all[i - 1].clone();
+        // The proposal file is not trusted: the checks run again on the database as it is now, and a memory goes in one group.
+        let live_ids = p.ids.iter().all(|id| by_id.contains_key(id));
+        let text_ok = !p.text.trim().is_empty()
+            && p.text.chars().count() <= MERGE_MAX_CHARS
+            && !p.text.chars().any(|c| c.is_control() && c != '\n');
+        match footnote_memory::plan_merge(&c, &p.ids) {
+            Ok(plan) if live_ids && text_ok && p.ids.iter().all(|id| !taken.contains(id)) => {
+                taken.extend(p.ids.iter().copied());
+                groups.push(Group { proposal: p, plan });
+            }
+            Ok(_) => skipped.push(
+                json!({"group": i, "source_ids": p.ids, "why": "a source is no longer live or is in another chosen group, or the text is unusable"}),
+            ),
+            Err(e) => skipped.push(json!({"group": i, "source_ids": p.ids, "why": e.to_string()})),
+        }
+    }
+    let cap = live.len() * CAP_PERCENT / 100;
+    let cap = saved["remaining_cap"]
+        .as_u64()
+        .and_then(|n| usize::try_from(n).ok())
+        .map_or(cap, |remaining| cap.min(remaining));
+    let sources: usize = groups.iter().map(|g| g.proposal.ids.len()).sum();
+    let over_cap = sources > cap;
+    let mut report =
+        json!({"live": live.len(), "cap": cap, "over_cap": over_cap, "skipped": skipped});
+    let describe_groups = |slice: &[Group]| {
+        slice
+            .iter()
+            .map(|g| {
+                let number = all
+                    .iter()
+                    .position(|p| p.ids == g.proposal.ids)
+                    .map_or(0, |idx| idx + 1);
+                g.describe(number, &by_id)
+            })
+            .collect::<Vec<_>>()
+    };
+    if picks.is_empty() {
+        report["proposed"] = json!(describe_groups(&groups));
+        return Ok(report);
+    }
+    if groups.is_empty() {
+        report["merged"] = json!([]);
+        report["failed"] = json!([]);
+        let _ = std::fs::remove_file(proposal_file(state));
+        return Ok(report);
+    }
+    let mut used = 0;
+    let (mut fit_groups, mut deferred_groups) = (Vec::new(), Vec::new());
+    for g in groups {
+        let count = g.proposal.ids.len();
+        if used + count <= cap {
+            used += count;
+            fit_groups.push(g);
+        } else {
+            deferred_groups.push(g);
+        }
+    }
+    if fit_groups.is_empty() {
+        report["would_merge"] = json!(describe_groups(&deferred_groups));
+        return Ok(report);
+    }
+    let (done, failed) = apply_merges(&db, settings, &fit_groups)?;
+    report["merged"] = json!(done);
+    report["failed"] = json!(failed);
+    if !deferred_groups.is_empty() {
+        report["would_merge"] = json!(describe_groups(&deferred_groups));
+    } else {
+        let _ = std::fs::remove_file(proposal_file(state));
+    }
+    Ok(report)
+}

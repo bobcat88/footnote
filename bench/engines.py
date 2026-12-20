@@ -99,7 +99,7 @@ class CliEngine:
         v = {"binary_sha256": sha256_file(EXE), "python_sqlite": sqlite3.sqlite_version}
         try:
             v["binary_sqlite"] = run_cli(self.db, "stats")["sqlite_version"] if self.db and self.db.exists() else None
-        except Exception:
+        except (OSError, subprocess.SubprocessError, RuntimeError, ValueError, KeyError, TypeError):
             v["binary_sqlite"] = None
         if self.hybrid:
             manifests = [json.loads((d / "manifest.json").read_text()) for d in getattr(self, "model_dirs", [self.model_dir])]
@@ -127,10 +127,9 @@ class CliEngine:
         self.db = base / "k.db"
         meta = base / "build.json"
         exe_hash = sha256_file(EXE)
-        helper_hash = sha256_file(REPO / "tools" / "embed.py")  # the binary runs this file: a change must rebuild too
         if meta.exists() and self.db.exists():
             m = json.loads(meta.read_text())
-            if m.get("exe_sha256") == exe_hash and m.get("helper_sha256") == helper_hash and m.get("documents") == len(corpus):
+            if m.get("exe_sha256") == exe_hash and m.get("documents") == len(corpus):
                 m["reused"] = True
                 m.update(self.footprint())
                 return m
@@ -147,7 +146,7 @@ class CliEngine:
             run_cli(self.db, "rebuild-embeddings", *models)
             embed_ms = (time.perf_counter() - e) * 1000
         stats = run_cli(self.db, "stats")
-        info = {"exe_sha256": exe_hash, "helper_sha256": helper_hash, "documents": len(corpus), "build_ms": (time.perf_counter() - t) * 1000,
+        info = {"exe_sha256": exe_hash, "documents": len(corpus), "build_ms": (time.perf_counter() - t) * 1000,
                 "embed_ms": embed_ms, "disk_bytes": self.db.stat().st_size, "chunks": stats["chunks"],
                 "sources": stats["sources"], "reused": False}
         info.update(self.footprint())
@@ -247,7 +246,7 @@ class ShippedEnsemble(CliEngine):
             try:
                 self._proc.stdin.close()
                 self._proc.wait(timeout=10)
-            except Exception:
+            except (OSError, subprocess.SubprocessError, ValueError):
                 self._proc.kill()
             self._proc = None
 

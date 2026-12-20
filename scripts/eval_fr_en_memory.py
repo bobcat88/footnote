@@ -463,7 +463,7 @@ class ResidentMemoryMcp:
                 assert self._proc.stdin is not None
                 self._proc.stdin.close()
                 self._proc.wait(timeout=10)
-            except Exception:
+            except (OSError, subprocess.SubprocessError, ValueError):
                 self._proc.kill()
             self._proc = None
 

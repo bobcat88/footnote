@@ -204,9 +204,55 @@ def extract(path):
             'extractor': 'pdfium+rapidocr-v1:' + json.dumps(versions, sort_keys=True) + ';ocr_used=' + str(ocr_used) + ';empty_pages=' + json.dumps([p['page'] for p in pages if not p['text'].strip()]),
             'ocr_used': ocr_used, 'pages': pages}
 
+def _ort_exceptions():
+    """Collect onnxruntime pybind11 exception types (no shared OrtException base).
+
+    Never includes ImportError / ModuleNotFoundError.
+    """
+    mod = sys.modules.get('onnxruntime.capi.onnxruntime_pybind11_state')
+    if mod is None:
+        return ()
+    return tuple(
+        obj for obj in vars(mod).values()
+        if isinstance(obj, type)
+        and issubclass(obj, Exception)
+        and not issubclass(obj, ImportError)
+    )
+
+
+def _extract_exceptions():
+    """Return explicit exception types that extract() may raise (excluding ImportError)."""
+    types = [
+        OSError,
+        ValueError,
+        TypeError,
+        KeyError,
+        RuntimeError,
+        LookupError,
+        ArithmeticError,
+        AttributeError,
+        Warning,
+        ctypes.ArgumentError,
+        importlib.metadata.PackageNotFoundError,
+    ]
+    types.extend(_ort_exceptions())
+    pdfium = sys.modules.get('pypdfium2')
+    if pdfium is not None:
+        err = getattr(pdfium, 'PdfiumError', None)
+        if isinstance(err, type) and issubclass(err, Exception) and not issubclass(err, ImportError):
+            types.append(err)
+    pil_image = sys.modules.get('PIL.Image')
+    if pil_image is not None:
+        for name in ('UnidentifiedImageError', 'DecompressionBombError', 'DecompressionBombWarning'):
+            err = getattr(pil_image, name, None)
+            if isinstance(err, type) and issubclass(err, Exception) and not issubclass(err, ImportError):
+                types.append(err)
+    return tuple(types)
+
+
 if __name__ == '__main__':
     try:
         value = extract(Path(sys.argv[1]))
-    except Exception as exc:
+    except _extract_exceptions() as exc:
         value = {'status': 'failed', 'error': type(exc).__name__, 'extractor': 'local-extractor-v1', 'pages': []}
     print(json.dumps(value, ensure_ascii=True))
