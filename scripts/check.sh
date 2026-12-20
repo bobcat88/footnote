@@ -2,6 +2,23 @@
 set -euo pipefail
 cd "$(dirname "$0")/.."
 
+REQ_MODE="${FOOTNOTE_GATE_MODE:-auto}"
+for arg in "$@"; do
+  case "$arg" in
+    --full) REQ_MODE="full" ;;
+    --fast) REQ_MODE="fast" ;;
+    --scoped) REQ_MODE="scoped" ;;
+    --help|-h)
+      printf 'Usage: bash scripts/check.sh [--fast|--scoped|--full]\n'
+      exit 0
+      ;;
+    *)
+      printf 'check.sh: unknown argument: %s\n' "$arg" >&2
+      exit 2
+      ;;
+  esac
+done
+
 pick_python() {
   for cand in "$@"; do
     if command -v "$cand" >/dev/null 2>&1 && "$cand" -c "import sys" >/dev/null 2>&1; then
@@ -47,6 +64,41 @@ else
   printf '%s\n' 'python not found: skipped the agent lint rules (network boundary, crate layering, Rust and Python rules)' >&2
 fi
 
+MODE="full"
+RUN_RUST=1
+RUN_LAUNCHER=1
+RUN_ENCRYPTION=1
+RUN_RELEASE_CHECK=1
+RUN_PYTHON=1
+CHANGED_PACKAGES=""
+
+if [[ $REQ_MODE != "full" && -n $PYL && -f scripts/gate_scope.py ]]; then
+  scope_out=""
+  if scope_out="$("$PYL" scripts/gate_scope.py --base origin/main 2>/dev/null)"; then
+    while IFS='=' read -r k v; do
+      case "$k" in
+        MODE) MODE="$v" ;;
+        RUN_RUST) RUN_RUST="$v" ;;
+        RUN_LAUNCHER) RUN_LAUNCHER="$v" ;;
+        RUN_ENCRYPTION) RUN_ENCRYPTION="$v" ;;
+        RUN_RELEASE_CHECK) RUN_RELEASE_CHECK="$v" ;;
+        RUN_PYTHON) RUN_PYTHON="$v" ;;
+        CHANGED_PACKAGES) CHANGED_PACKAGES="$v" ;;
+      esac
+    done <<<"$scope_out"
+  fi
+fi
+
+if [[ $REQ_MODE == "fast" ]]; then
+  MODE="fast"
+  GATE_SKIPPED=1
+elif [[ $REQ_MODE == "scoped" && $MODE == "full" ]]; then
+  MODE="rust-scoped"
+fi
+
+printf 'check.sh: mode=%s (rust=%s launcher=%s encryption=%s release_check=%s python=%s pkgs=%s)\n' \
+  "$MODE" "$RUN_RUST" "$RUN_LAUNCHER" "$RUN_ENCRYPTION" "$RUN_RELEASE_CHECK" "$RUN_PYTHON" "${CHANGED_PACKAGES:-none}"
+
 # True when the Launcher or the site changed against origin/main, or when that cannot be told (no origin/main).
 launcher_changed() {
   local base
@@ -55,19 +107,6 @@ launcher_changed() {
     grep -E '^(apps/launcher/|site/|scripts/lint_launcher|scripts/lint-baseline\.json)' >/dev/null
 }
 
-cargo fmt --all --check
-cargo fmt --manifest-path apps/launcher/src-tauri/Cargo.toml --check
-cargo_retry cargo clippy --locked --manifest-path apps/launcher/src-tauri/Cargo.toml --all-targets -- -D warnings
-# The optional GGUF runtime (#458) is outside the workspace: its formatting is checked here; building it needs CMake and a C++
-# toolchain, so its clippy and tests run where it is built (crates/gguf-runtime/Cargo.toml, CI release jobs).
-cargo fmt --manifest-path crates/gguf-runtime/Cargo.toml --check
-cargo fmt --manifest-path crates/lang-cpp/Cargo.toml --check
-cargo_retry cargo clippy --locked --workspace --all-targets -- -D warnings
-cargo_retry cargo clippy --locked --workspace --all-targets --no-default-features --features library -- -D warnings
-cargo_retry cargo clippy --locked --workspace --all-targets --no-default-features --features memory -- -D warnings
-cargo_retry cargo clippy --locked --workspace --all-targets --no-default-features --features code -- -D warnings
-cargo_retry cargo clippy --locked --workspace --all-targets --features encryption -- -D warnings
-cargo_retry cargo clippy --locked --workspace --all-targets --no-default-features -- -D warnings
 # A hung test must fail the gate, not stall it (#581); timeout stops the whole process tree.
 # --no-fail-fast reports every failing test binary, not only the first.
 FOOTNOTE_TEST_TIMEOUT=${FOOTNOTE_TEST_TIMEOUT:-40m}
@@ -79,11 +118,180 @@ timed() {
   fi
   return "$status"
 }
+
 USE_NEXTEST=0
 if [[ -z ${FOOTNOTE_USE_CARGO_TEST:-} ]] && cargo nextest --version >/dev/null 2>&1; then
   USE_NEXTEST=1
 fi
 NEXTEST_CFG=(--config-file .cargo/nextest.toml)
+
+run_python_checks() {
+  if [[ -n $PY ]]; then
+    if command -v uv >/dev/null 2>&1; then
+      uv pip check --python "$PY"
+    else
+      "$PY" -m pip check
+    fi
+  else
+    GATE_SKIPPED=1
+    printf '%s\n' 'Optional .venv missing: skipped Python environment check' >&2
+  fi
+  local pyx="${PY:-$PY_SYS}"
+  if [[ -n $pyx ]]; then
+    "$pyx" -c 'import ast; from pathlib import Path; files=list(Path("tools").rglob("*.py"))+list(Path("scripts").rglob("*.py"));[ast.parse(p.read_text(encoding="utf-8"),filename=str(p)) for p in files];print("Python AST checked:",len(files))'
+    "$pyx" scripts/check_repo_hygiene.py --strict
+    "$pyx" scripts/check_wiki.py
+    "$pyx" scripts/code_mode_bench/check.py --self-test
+    "$pyx" -m unittest discover -s scripts -p "test_*.py"
+  fi
+}
+
+run_commits_and_diff() {
+  local pyx="${PY:-$PY_SYS}"
+  if git rev-parse --verify --quiet origin/main >/dev/null && [[ -n $pyx ]]; then
+    "$pyx" scripts/check-commits.py origin/main
+  fi
+  git diff --check
+}
+
+stamp_passed() {
+  if [[ -z $(git status --porcelain) && $GATE_SKIPPED -eq 0 ]]; then
+    git rev-parse 'HEAD^{tree}' >>"$(git rev-parse --git-common-dir)/footnote-gate-passed"
+  fi
+}
+
+if [[ $MODE == "docs" ]]; then
+  run_python_checks
+  run_commits_and_diff
+  stamp_passed
+  exit 0
+fi
+
+if [[ $MODE == "release-prep" ]]; then
+  if [[ -n $PYL ]]; then
+    "$PYL" scripts/next-version.py --check
+    "$PYL" scripts/check_wiki.py --release
+    "$PYL" scripts/check_repo_hygiene.py --strict
+  else
+    GATE_SKIPPED=1
+  fi
+  cargo metadata --locked --format-version 1 >/dev/null
+  run_commits_and_diff
+  stamp_passed
+  exit 0
+fi
+
+if [[ $MODE == "python-only" ]]; then
+  run_python_checks
+  run_commits_and_diff
+  stamp_passed
+  exit 0
+fi
+
+if [[ $MODE == "fast" ]]; then
+  if [[ $RUN_LAUNCHER -eq 1 ]]; then
+    if command -v node >/dev/null 2>&1; then
+      node scripts/lint_launcher.mjs
+      node --test scripts/lint_launcher.test.mjs
+      node --test "apps/launcher/src/**/*.test.js"
+      if [[ -x apps/launcher/node_modules/.bin/vitest ]]; then
+        npm --prefix apps/launcher run test:components
+      fi
+    fi
+    cargo fmt --manifest-path apps/launcher/src-tauri/Cargo.toml --check
+    cargo_retry cargo clippy --locked --manifest-path apps/launcher/src-tauri/Cargo.toml --all-targets -- -D warnings
+  fi
+  if [[ -n $CHANGED_PACKAGES ]]; then
+    cargo fmt --all --check
+    IFS=',' read -r -a pkg_arr <<<"$CHANGED_PACKAGES"
+    pkg_args=()
+    for pkg in "${pkg_arr[@]}"; do
+      [[ -n $pkg ]] && pkg_args+=(-p "$pkg")
+    done
+    cargo_retry cargo clippy --locked "${pkg_args[@]}" --all-targets -- -D warnings
+    if [[ $USE_NEXTEST -eq 1 ]]; then
+      cargo_retry timed cargo nextest run "${NEXTEST_CFG[@]}" --locked "${pkg_args[@]}" --no-fail-fast
+    else
+      cargo_retry timed cargo test --locked "${pkg_args[@]}" --no-fail-fast
+    fi
+  fi
+  if [[ $RUN_PYTHON -eq 1 || ( $RUN_LAUNCHER -eq 0 && -z $CHANGED_PACKAGES ) ]]; then
+    if [[ -n $PYL ]]; then
+      "$PYL" -c 'import ast; from pathlib import Path; files=list(Path("tools").rglob("*.py"))+list(Path("scripts").rglob("*.py"));[ast.parse(p.read_text(encoding="utf-8"),filename=str(p)) for p in files];print("Python AST checked:",len(files))'
+      "$PYL" scripts/check_repo_hygiene.py --strict
+      "$PYL" -m unittest discover -s scripts -p "test_*.py"
+    fi
+  fi
+  exit 0
+fi
+
+if [[ $MODE == "launcher-only" ]]; then
+  cargo fmt --manifest-path apps/launcher/src-tauri/Cargo.toml --check
+  cargo_retry cargo clippy --locked --manifest-path apps/launcher/src-tauri/Cargo.toml --all-targets -- -D warnings
+  if command -v node >/dev/null 2>&1; then
+    node scripts/lint_launcher.mjs
+    node --test scripts/lint_launcher.test.mjs
+    node --test "apps/launcher/src/**/*.test.js"
+    if [[ ! -x apps/launcher/node_modules/.bin/vitest || apps/launcher/package-lock.json -nt apps/launcher/node_modules/.package-lock.json ]]; then
+      npm --prefix apps/launcher ci --ignore-scripts --no-audit --no-fund
+    fi
+    npm --prefix apps/launcher run test:components
+    node site/build.mjs
+  else
+    printf '%s\n' 'node not found: install Node 22 or newer so the Launcher lint, tests and site build can run' >&2
+    exit 1
+  fi
+  mkdir -p apps/launcher/dist
+  case "$(uname -s)" in
+    MINGW*|MSYS*|CYGWIN*)
+      cargo_retry timed cargo test --locked --no-fail-fast --manifest-path apps/launcher/src-tauri/Cargo.toml
+      ;;
+    Linux*)
+      if command -v pkg-config >/dev/null 2>&1 && pkg-config --exists webkit2gtk-4.1; then
+        cargo_retry timed cargo test --locked --no-fail-fast --manifest-path apps/launcher/src-tauri/Cargo.toml
+      else
+        GATE_SKIPPED=1
+      fi
+      ;;
+  esac
+  if [[ -n $PYL ]]; then
+    "$PYL" scripts/check_repo_hygiene.py --strict
+    "$PYL" scripts/check_wiki.py
+  else
+    GATE_SKIPPED=1
+  fi
+  run_commits_and_diff
+  stamp_passed
+  exit 0
+fi
+
+# full and rust-scoped modes
+cargo fmt --all --check
+if [[ $RUN_LAUNCHER -eq 1 || $MODE == "full" ]]; then
+  cargo fmt --manifest-path apps/launcher/src-tauri/Cargo.toml --check
+  cargo_retry cargo clippy --locked --manifest-path apps/launcher/src-tauri/Cargo.toml --all-targets -- -D warnings
+fi
+# The optional GGUF runtime (#458) is outside the workspace: its formatting is checked here; building it needs CMake and a C++
+# toolchain, so its clippy and tests run where it is built (crates/gguf-runtime/Cargo.toml, CI release jobs).
+cargo fmt --manifest-path crates/gguf-runtime/Cargo.toml --check
+cargo fmt --manifest-path crates/lang-cpp/Cargo.toml --check
+cargo_retry cargo clippy --locked --workspace --all-targets -- -D warnings
+if [[ $MODE == "full" ]]; then
+  cargo_retry cargo clippy --locked --workspace --all-targets --no-default-features --features library -- -D warnings
+  cargo_retry cargo clippy --locked --workspace --all-targets --no-default-features --features memory -- -D warnings
+  cargo_retry cargo clippy --locked --workspace --all-targets --no-default-features --features code -- -D warnings
+  cargo_retry cargo clippy --locked --workspace --all-targets --features encryption -- -D warnings
+  cargo_retry cargo clippy --locked --workspace --all-targets --no-default-features -- -D warnings
+else
+  # Scoped alternate-feature clippy on root crate keeps every #[cfg(feature = ...)] gate checked without recompiling all crates.
+  cargo_retry cargo clippy --locked -p footnote --all-targets --no-default-features --features library -- -D warnings
+  cargo_retry cargo clippy --locked -p footnote --all-targets --no-default-features --features memory -- -D warnings
+  cargo_retry cargo clippy --locked -p footnote --all-targets --no-default-features --features code -- -D warnings
+  cargo_retry cargo clippy --locked -p footnote --all-targets --no-default-features -- -D warnings
+  if [[ $RUN_ENCRYPTION -eq 1 ]]; then
+    cargo_retry cargo clippy --locked --workspace --all-targets --features encryption -- -D warnings
+  fi
+fi
 
 aux_log=""
 aux_pid=""
@@ -125,47 +333,49 @@ trap cleanup_aux EXIT
 
 # Overlap checks that do not share the foreground Cargo target directory (Launcher JS/Vitest,
 # site build, and Tauri's separate workspace) while root Rust test binaries compile and execute.
-aux_log="$(mktemp)"
-(
-  # Isolate Tauri's target dir if CARGO_TARGET_DIR is exported (e.g. T3 worktrees or CI).
-  if [[ -n ${CARGO_TARGET_DIR:-} ]]; then
-    tdir="${CARGO_TARGET_DIR%/}"
-    tdir="${tdir%\\}"
-    export CARGO_TARGET_DIR="${tdir}-launcher"
-  fi
-  if command -v node >/dev/null 2>&1; then
-    node scripts/lint_launcher.mjs
-    node --test scripts/lint_launcher.test.mjs
-    node --test "apps/launcher/src/**/*.test.js"
-    if [[ ! -x apps/launcher/node_modules/.bin/vitest || apps/launcher/package-lock.json -nt apps/launcher/node_modules/.package-lock.json ]]; then
-      npm --prefix apps/launcher ci --ignore-scripts --no-audit --no-fund
+if [[ $RUN_LAUNCHER -eq 1 || $MODE == "full" ]]; then
+  aux_log="$(mktemp)"
+  (
+    # Isolate Tauri's target dir if CARGO_TARGET_DIR is exported (e.g. T3 worktrees or CI).
+    if [[ -n ${CARGO_TARGET_DIR:-} ]]; then
+      tdir="${CARGO_TARGET_DIR%/}"
+      tdir="${tdir%\\}"
+      export CARGO_TARGET_DIR="${tdir}-launcher"
     fi
-    npm --prefix apps/launcher run test:components
-    node site/build.mjs
-  elif launcher_changed; then
-    # A change that cannot be linted must not pass: fail instead of skipping (#327).
-    printf '%s\n' 'node not found, and Launcher or site files changed (or origin/main is missing): install Node 22 or newer so the Launcher lint, tests and site build can run' >&2
-    exit 1
-  else
-    printf '%s\n' 'node not found: skipped Launcher JS lint, tests and site build (no Launcher or site change)' >&2
-    touch "$aux_log.skipped"
-  fi
-
-  mkdir -p apps/launcher/dist
-  case "$(uname -s)" in
-    MINGW*|MSYS*|CYGWIN*)
-      cargo_retry timed cargo test --locked --no-fail-fast --manifest-path apps/launcher/src-tauri/Cargo.toml
-      ;;
-    Linux*)
-      if command -v pkg-config >/dev/null 2>&1 && pkg-config --exists webkit2gtk-4.1; then
-        cargo_retry timed cargo test --locked --no-fail-fast --manifest-path apps/launcher/src-tauri/Cargo.toml
-      else
-        touch "$aux_log.skipped"
+    if command -v node >/dev/null 2>&1; then
+      node scripts/lint_launcher.mjs
+      node --test scripts/lint_launcher.test.mjs
+      node --test "apps/launcher/src/**/*.test.js"
+      if [[ ! -x apps/launcher/node_modules/.bin/vitest || apps/launcher/package-lock.json -nt apps/launcher/node_modules/.package-lock.json ]]; then
+        npm --prefix apps/launcher ci --ignore-scripts --no-audit --no-fund
       fi
-      ;;
-  esac
-) >"$aux_log" 2>&1 &
-aux_pid=$!
+      npm --prefix apps/launcher run test:components
+      node site/build.mjs
+    elif launcher_changed; then
+      # A change that cannot be linted must not pass: fail instead of skipping (#327).
+      printf '%s\n' 'node not found, and Launcher or site files changed (or origin/main is missing): install Node 22 or newer so the Launcher lint, tests and site build can run' >&2
+      exit 1
+    else
+      printf '%s\n' 'node not found: skipped Launcher JS lint, tests and site build (no Launcher or site change)' >&2
+      touch "$aux_log.skipped"
+    fi
+
+    mkdir -p apps/launcher/dist
+    case "$(uname -s)" in
+      MINGW*|MSYS*|CYGWIN*)
+        cargo_retry timed cargo test --locked --no-fail-fast --manifest-path apps/launcher/src-tauri/Cargo.toml
+        ;;
+      Linux*)
+        if command -v pkg-config >/dev/null 2>&1 && pkg-config --exists webkit2gtk-4.1; then
+          cargo_retry timed cargo test --locked --no-fail-fast --manifest-path apps/launcher/src-tauri/Cargo.toml
+        else
+          touch "$aux_log.skipped"
+        fi
+        ;;
+    esac
+  ) >"$aux_log" 2>&1 &
+  aux_pid=$!
+fi
 
 if [[ $USE_NEXTEST -eq 1 ]]; then
   if [[ -f artifacts/models/gte-small/manifest.json ]]; then
@@ -175,8 +385,10 @@ if [[ $USE_NEXTEST -eq 1 ]]; then
     printf '%s\n' 'Optional artifacts/models/gte-small missing: skipping background_embeddings_and_opt_in_resident_recall' >&2
     cargo_retry timed cargo nextest run "${NEXTEST_CFG[@]}" --locked --workspace --all-targets --no-fail-fast --run-ignored all -E 'not test(=background_embeddings_and_opt_in_resident_recall)'
   fi
-  # SQLCipher build (docs/adr/0003-encryption-backend.md): encryption tests in search plus the root encryption binaries.
-  cargo_retry timed cargo nextest run "${NEXTEST_CFG[@]}" --locked --no-fail-fast -p footnote-search -p footnote --features encryption --lib --test encrypted_store --test sqlcipher_rust --test personal_cli -E '(package(footnote-search) & (binary(encrypted_store) | test(sqlcipher) | test(encrypt))) | package(footnote)'
+  if [[ $RUN_ENCRYPTION -eq 1 || $MODE == "full" ]]; then
+    # SQLCipher build (docs/adr/0003-encryption-backend.md): encryption tests in search plus the root encryption binaries.
+    cargo_retry timed cargo nextest run "${NEXTEST_CFG[@]}" --locked --no-fail-fast -p footnote-search -p footnote --features encryption --lib --test encrypted_store --test sqlcipher_rust --test personal_cli -E '(package(footnote-search) & (binary(encrypted_store) | test(sqlcipher) | test(encrypt))) | package(footnote)'
+  fi
 else
   if [[ -f artifacts/models/gte-small/manifest.json ]]; then
     cargo_retry timed cargo test --locked --workspace --all-targets --no-fail-fast -- --include-ignored
@@ -185,79 +397,59 @@ else
     printf '%s\n' 'Optional artifacts/models/gte-small missing: skipping background_embeddings_and_opt_in_resident_recall' >&2
     cargo_retry timed cargo test --locked --workspace --all-targets --no-fail-fast -- --include-ignored --skip background_embeddings_and_opt_in_resident_recall
   fi
-  # SQLCipher build (docs/adr/0003-encryption-backend.md): encryption tests in search plus the root encryption tests.
-  cargo_retry timed cargo test --locked --no-fail-fast -p footnote-search --features encryption --test encrypted_store
-  cargo_retry timed cargo test --locked --no-fail-fast -p footnote-search --features encryption --lib -- store::chunk_tests::
-  cargo_retry timed cargo test --locked --no-fail-fast -p footnote --features encryption --test sqlcipher_rust --test personal_cli
+  if [[ $RUN_ENCRYPTION -eq 1 || $MODE == "full" ]]; then
+    # SQLCipher build (docs/adr/0003-encryption-backend.md): encryption tests in search plus the root encryption tests.
+    cargo_retry timed cargo test --locked --no-fail-fast -p footnote-search --features encryption --test encrypted_store
+    cargo_retry timed cargo test --locked --no-fail-fast -p footnote-search --features encryption --lib -- store::chunk_tests::
+    cargo_retry timed cargo test --locked --no-fail-fast -p footnote --features encryption --test sqlcipher_rust --test personal_cli
+  fi
 fi
 
 # Fast optimized release check by default (#598); set FOOTNOTE_CHECK_RELEASE=1 for full thin-LTO release build.
 # sccache overflows the Windows command line on full release builds (#377).
 # It starts now, while the aux job (its own target dir) may still be running, and is waited for after it. The tests are
 # done by here, so the build does not load the machine while they run.
-rel_log="$(mktemp)"
-(
-  if [[ -n ${FOOTNOTE_CHECK_RELEASE:-} ]]; then
-    RUSTC_WRAPPER= cargo build --locked --release
-  else
-    cargo_retry cargo build --locked --profile release-check
+if [[ $RUN_RELEASE_CHECK -eq 1 || $MODE == "full" ]]; then
+  rel_log="$(mktemp)"
+  (
+    if [[ -n ${FOOTNOTE_CHECK_RELEASE:-} ]]; then
+      RUSTC_WRAPPER= cargo build --locked --release
+    else
+      cargo_retry cargo build --locked --profile release-check
+    fi
+  ) >"$rel_log" 2>&1 &
+  rel_pid=$!
+fi
+
+if [[ -n ${aux_pid:-} ]]; then
+  aux_status=0
+  wait "$aux_pid" || aux_status=$?
+  aux_pid=""
+  if [[ -f "$aux_log.skipped" ]]; then
+    GATE_SKIPPED=1
+    rm -f "$aux_log.skipped"
   fi
-) >"$rel_log" 2>&1 &
-rel_pid=$!
-
-aux_status=0
-wait "$aux_pid" || aux_status=$?
-aux_pid=""
-if [[ -f "$aux_log.skipped" ]]; then
-  GATE_SKIPPED=1
-  rm -f "$aux_log.skipped"
-fi
-cat "$aux_log"
-rm -f "$aux_log"
-aux_log=""
-if [[ $aux_status -ne 0 ]]; then
-  # The cleanup trap stops the release build; its output is not wanted when the aux job already failed.
-  exit "$aux_status"
-fi
-
-rel_status=0
-wait "$rel_pid" || rel_status=$?
-rel_pid=""
-cat "$rel_log"
-rm -f "$rel_log"
-rel_log=""
-if [[ $rel_status -ne 0 ]]; then
-  exit "$rel_status"
-fi
-
-if [[ -n $PY ]]; then
-  if command -v uv >/dev/null 2>&1; then
-    uv pip check --python "$PY"
-  else
-    "$PY" -m pip check
+  cat "$aux_log"
+  rm -f "$aux_log"
+  aux_log=""
+  if [[ $aux_status -ne 0 ]]; then
+    # The cleanup trap stops the release build; its output is not wanted when the aux job already failed.
+    exit "$aux_status"
   fi
-else
-  GATE_SKIPPED=1
-  printf '%s\n' 'Optional .venv missing: skipped Python environment check' >&2
-fi
-PYX="${PY:-$PY_SYS}"
-if [[ -n $PYX ]]; then
-  "$PYX" -c 'import ast; from pathlib import Path; files=list(Path("tools").rglob("*.py"))+list(Path("scripts").rglob("*.py"));[ast.parse(p.read_text(encoding="utf-8"),filename=str(p)) for p in files];print("Python AST checked:",len(files))'
-  "$PYX" scripts/check_repo_hygiene.py --strict
-  "$PYX" scripts/check_wiki.py
-  "$PYX" scripts/code_mode_bench/check.py --self-test
-  "$PYX" -m unittest discover -s scripts -p "test_*.py"
 fi
 
-# Commit subjects (scripts/check-commits.py) before they leave the machine; the mr:commits job checks the MR title.
-if git rev-parse --verify --quiet origin/main >/dev/null && [[ -n $PYX ]]; then
-  "$PYX" scripts/check-commits.py origin/main
+if [[ -n ${rel_pid:-} ]]; then
+  rel_status=0
+  wait "$rel_pid" || rel_status=$?
+  rel_pid=""
+  cat "$rel_log"
+  rm -f "$rel_log"
+  rel_log=""
+  if [[ $rel_status -ne 0 ]]; then
+    exit "$rel_status"
+  fi
 fi
 
-git diff --check
-
-# Record the tree that passed so the pre-push hook does not rerun the gate for it (scripts/pre_push.py).
-# Only a clean worktree with no skipped checks counts: otherwise the files tested are not the full gate.
-if [[ -z $(git status --porcelain) && $GATE_SKIPPED -eq 0 ]]; then
-  git rev-parse 'HEAD^{tree}' >>"$(git rev-parse --git-common-dir)/footnote-gate-passed"
-fi
+run_python_checks
+run_commits_and_diff
+stamp_passed
