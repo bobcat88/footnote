@@ -311,17 +311,7 @@ fn failed_part(is_error: Option<bool>, content: Option<&ResultContent<'_>>) -> b
     }
 }
 
-/// Unwrap Antigravity's JSON-encoded string arg values (e.g. `"\"C:\\\\foo\\\\SKILL.md\""` -> `"C:\\foo\\SKILL.md"`).
-fn unwrap_agy_arg_str(raw: &str) -> Cow<'_, str> {
-    let trimmed = raw.trim();
-    if trimmed.starts_with('"')
-        && trimmed.ends_with('"')
-        && let Ok(inner) = serde_json::from_str::<String>(trimmed)
-    {
-        return Cow::Owned(inner);
-    }
-    Cow::Borrowed(raw)
-}
+use crate::usage::unwrap_agy_arg_str;
 
 /// Determine pass (`Some(true)`), failure (`Some(false)`), or background/unknown (`None`) on an Antigravity `GENERIC`
 /// tool output step.
@@ -522,7 +512,11 @@ fn agy_tool_call(
             st.read_path(&p, keys);
             None
         }
-        "run_command" | "run_terminal" | "pwsh" | "cmd" => {
+        name if matches!(
+            crate::usage::canonical_shell_tool(name),
+            Some("run_command" | "run_terminal" | "pwsh" | "cmd")
+        ) =>
+        {
             let cmd = args
                 .and_then(|a| a.command_line.as_deref().or(a.command.as_deref()))
                 .map(unwrap_agy_arg_str)

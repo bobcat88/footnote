@@ -356,11 +356,7 @@ impl Binding {
             return None;
         }
         let key = self.key(db)?;
-        let mut hex = String::with_capacity(32);
-        for b in &key[..16] {
-            use std::fmt::Write as _;
-            let _ = write!(&mut hex, "{b:02x}");
-        }
+        let hex = footnote_core::hex_lower(&key[..16]);
         let stem = format!("proc-{hex}");
         let json_name = format!("{stem}.json");
         let lock_name = format!("{stem}.lock");

@@ -1,0 +1,620 @@
+//! Skill revision lifecycle: change, revise, approve, reject, pending, diff, restore, drop.
+use anyhow::{Context, Result, ensure};
+use serde_json::{Map, Value, json};
+use std::fs;
+use std::path::{Path, PathBuf};
+
+use super::lint::{commit, make_live_from, prose_only, rewrite, stage_and_validate};
+use super::taint::{SessionReview, session_review};
+use super::trials::{all, reindex_skill, trial};
+use super::{
+    Origin, Provenance, check, curated, ensure_room, history, inside, live, lock_skill,
+    prune_revisions, read_json, sha256, write_json,
+};
+
+pub(super) fn meta_path(state: &Path, scope: &str, stem: &str) -> PathBuf {
+    history(state, scope, stem).join("skill.json")
+}
+
+/// Changes a skill in the agent layer. The first change copies the curated skill of that name, if any, as a revision of its
+/// own; a skill with no curated original starts from `changes`, which must then hold its `SKILL.md`. `changes` maps a path
+/// inside the skill folder to its new text, or to null to delete that file.
+///
+/// The user's change is live at once. An agent's change must also pass `lint`; when it touches anything but Markdown, or
+/// changes more of any Markdown file than `rewrite_limit` allows, it is kept as a pending revision, not served, until the user
+/// approves it, and no other agent change is taken meanwhile.
+pub fn change(
+    state: &Path,
+    name: &str,
+    scope: &str,
+    changes: &Map<String, Value>,
+    reason: &str,
+    origin: Origin,
+) -> Result<Value> {
+    change_with_provenance(
+        state,
+        name,
+        scope,
+        changes,
+        reason,
+        origin,
+        &Provenance::default(),
+    )
+}
+
+/// Like [`change`], also recording optional proposing `agent`, `model`, and `session` in revision `meta.json` (#59).
+pub fn change_with_provenance(
+    state: &Path,
+    name: &str,
+    scope: &str,
+    changes: &Map<String, Value>,
+    reason: &str,
+    origin: Origin,
+    provenance: &Provenance,
+) -> Result<Value> {
+    let stem = check(name, scope)?;
+    ensure!(!changes.is_empty(), "no change given");
+    ensure!(!reason.trim().is_empty(), "say why the skill changes");
+    let mut has_main_file = false;
+    for rel in changes.keys() {
+        if inside(rel)? == Path::new("SKILL.md") {
+            ensure!(
+                !has_main_file,
+                "a change may have only one entry for SKILL.md"
+            );
+            has_main_file = true;
+        }
+    }
+    ensure_room(state, read_json(&meta_path(state, scope, &stem)).as_ref())?;
+    let _lock = lock_skill(state, scope, &stem)?;
+    let meta_file = meta_path(state, scope, &stem);
+    let mut meta = read_json(&meta_file)
+        .unwrap_or_else(|| json!({"name": name, "scope": scope, "dropped": true}));
+    ensure!(
+        origin == Origin::User || meta["pending"].is_null(),
+        "a change to `{name}` is already waiting for the user's review; tell the user that `footnote skills approve {name}` or `reject` settles it"
+    );
+    let target = live(state, scope, &stem);
+    let (from, curated_base) = if meta["dropped"] == false && target.is_dir() {
+        (Some(target.clone()), None)
+    } else if let Some((theme, folder)) = curated(state, name) {
+        (Some(folder.clone()), Some((theme, folder)))
+    } else {
+        (None, None)
+    };
+    // Hold an agent change when it touches non-Markdown scripts, rewrites more than `rewrite_limit` (#470),
+    // or comes from a session that read untrusted external content (#58).
+    let session_review = (origin == Origin::Agent)
+        .then(|| {
+            session_review(
+                state,
+                provenance.session.as_deref(),
+                footnote_core::now_secs(),
+            )
+        })
+        .flatten();
+    let taint = match &session_review {
+        Some(SessionReview::Untrusted(source)) => Some(source),
+        _ => None,
+    };
+    let held = (origin == Origin::Agent)
+        .then(|| rewrite(from.as_deref(), changes))
+        .flatten();
+    let review_reason = if origin == Origin::User {
+        None
+    } else if !prose_only(changes) {
+        Some("scripts")
+    } else if held.is_some() {
+        Some("rewrite")
+    } else if from.is_none() {
+        // No live version and no curated original: nothing to measure a rewrite against, so the user reads it all (#574).
+        Some("new_skill")
+    } else if taint.is_some() {
+        Some("untrusted_content")
+    } else if session_review == Some(SessionReview::Unverified) {
+        Some("unverified_session")
+    } else {
+        None
+    };
+    let goes_live = review_reason.is_none();
+    let mut seeded_rev: Option<u64> = None;
+    let commit_from = if let Some((theme, folder)) = curated_base {
+        // Validate the proposed change before seeding rev-1 from the curated skill so a validation error
+        // never leaks an orphan baseline revision or live directory.
+        let stage = tempfile::tempdir()?;
+        stage_and_validate(
+            name,
+            Some(&folder),
+            changes,
+            origin,
+            &stage.path().join("files"),
+        )?;
+        let base_n = commit(
+            state,
+            name,
+            scope,
+            Some(&folder),
+            &Map::new(),
+            &format!("copied from the curated skill (theme {theme})"),
+            Origin::User,
+            true,
+            &Provenance::default(),
+        )?;
+        seeded_rev = Some(base_n);
+        meta["base"] = json!(format!(
+            "{name}@{}",
+            sha256(&folder.join("SKILL.md")).unwrap_or_default()
+        ));
+        meta["base_path"] = json!(folder);
+        meta["revision"] = json!(base_n);
+        meta["dropped"] = json!(false);
+        Some(target.clone())
+    } else {
+        from
+    };
+    let live_before = if meta["dropped"] == false {
+        meta["revision"].clone()
+    } else {
+        Value::Null
+    };
+    let n = match commit(
+        state,
+        name,
+        scope,
+        commit_from.as_deref(),
+        changes,
+        reason,
+        origin,
+        goes_live,
+        provenance,
+    ) {
+        Ok(n) => n,
+        Err(e) => {
+            if let Some(base_rev) = seeded_rev {
+                let _ = fs::remove_dir_all(history(state, scope, &stem).join(base_rev.to_string()));
+                let _ = fs::remove_dir_all(&target);
+            }
+            return Err(e);
+        }
+    };
+    if goes_live {
+        meta["revision"] = json!(n);
+        meta["dropped"] = json!(false);
+        // An agent's edit is on trial against what it replaced (#447); the user's own change ends any trial.
+        meta["trial"] = trial(origin == Origin::Agent, n, &live_before);
+    } else {
+        let base = if meta["dropped"] == false {
+            meta["revision"].clone()
+        } else {
+            Value::Null
+        };
+        meta["pending"] = json!({"revision": n, "base_revision": base});
+        let rev_meta = history(state, scope, &stem)
+            .join(n.to_string())
+            .join("meta.json");
+        if let Some(mut m) = read_json(&rev_meta) {
+            if let Some(rr) = review_reason {
+                m["review_reason"] = json!(rr);
+            }
+            if let Some(held) = &held {
+                m["rewrite"] = held.clone();
+            }
+            if let Some(src) = taint {
+                m["untrusted_content"] = json!(true);
+                m["untrusted_source"] = json!(src);
+            }
+            write_json(&rev_meta, &m)?;
+        }
+    }
+    write_json(&meta_file, &meta)?;
+    prune_revisions(&history(state, scope, &stem), &meta);
+    if goes_live {
+        reindex_skill(state, name, scope, true)?;
+    }
+    let mut out = json!({
+        "name": name, "scope": scope, "revision": n,
+        "status": if goes_live { "live" } else { "pending" },
+        "path": target.join("SKILL.md")
+    });
+    if let Some(rr) = review_reason {
+        out["review_reason"] = json!(rr);
+    }
+    if let Some(held) = held {
+        out["rewrite"] = held;
+    }
+    if let Some(src) = taint {
+        out["untrusted_content"] = json!(true);
+        out["untrusted_source"] = json!(src);
+    }
+    Ok(out)
+}
+
+/// The user's change: live at once.
+pub fn revise(
+    state: &Path,
+    name: &str,
+    scope: &str,
+    changes: &Map<String, Value>,
+    reason: &str,
+) -> Result<Value> {
+    change(state, name, scope, changes, reason, Origin::User)
+}
+
+pub(super) fn set_status(
+    state: &Path,
+    scope: &str,
+    stem: &str,
+    n: u64,
+    status: &str,
+) -> Result<()> {
+    let path = history(state, scope, stem)
+        .join(n.to_string())
+        .join("meta.json");
+    let mut m = read_json(&path).context("revision metadata")?;
+    m["status"] = json!(status);
+    write_json(&path, &m)
+}
+
+/// Serves the pending agent change to a skill. Refused when the live skill changed since the change was proposed.
+pub fn approve(state: &Path, name: &str, scope: &str) -> Result<Value> {
+    let stem = check(name, scope)?;
+    let _lock = lock_skill(state, scope, &stem)?;
+    // Read and compare under the lock: a revise, restore or rollback cannot slip in between the check and the write.
+    let meta_file = meta_path(state, scope, &stem);
+    let mut meta = read_json(&meta_file)
+        .with_context(|| format!("no agent version of `{name}` for scope {scope}"))?;
+    let pending = meta["pending"].clone();
+    let n = pending["revision"]
+        .as_u64()
+        .with_context(|| format!("no change to `{name}` is waiting for review"))?;
+    let live_now = if meta["dropped"] == false {
+        meta["revision"].clone()
+    } else {
+        Value::Null
+    };
+    ensure!(
+        pending["base_revision"] == live_now,
+        "`{name}` changed since this edit was proposed; reject it (`footnote skills reject {name}`) and let the agent propose again"
+    );
+    let files = history(state, scope, &stem)
+        .join(n.to_string())
+        .join("files");
+    make_live_from(&files, &live(state, scope, &stem))?;
+    set_status(state, scope, &stem, n, "approved")?;
+    meta["revision"] = json!(n);
+    meta["dropped"] = json!(false);
+    meta["pending"] = Value::Null;
+    meta["trial"] = trial(true, n, &live_now);
+    write_json(&meta_file, &meta)?;
+    reindex_skill(state, name, scope, true)?;
+    Ok(json!({"name": name, "scope": scope, "revision": n, "status": "approved"}))
+}
+
+/// Refuses the pending agent change to a skill; it stays in the history as rejected.
+pub fn reject(state: &Path, name: &str, scope: &str) -> Result<Value> {
+    let stem = check(name, scope)?;
+    let _lock = lock_skill(state, scope, &stem)?;
+    let meta_file = meta_path(state, scope, &stem);
+    let mut meta = read_json(&meta_file)
+        .with_context(|| format!("no agent version of `{name}` for scope {scope}"))?;
+    let n = meta["pending"]["revision"]
+        .as_u64()
+        .with_context(|| format!("no change to `{name}` is waiting for review"))?;
+    set_status(state, scope, &stem, n, "rejected")?;
+    meta["pending"] = Value::Null;
+    write_json(&meta_file, &meta)?;
+    Ok(json!({"name": name, "scope": scope, "revision": n, "status": "rejected"}))
+}
+
+/// Count of agent changes waiting for the user's review, without computing line diffs.
+pub fn pending_count(state: &Path) -> usize {
+    all(state)
+        .into_iter()
+        .filter(|m| {
+            let Some(n) = m["pending"]["revision"].as_u64() else {
+                return false;
+            };
+            let (Some(name), Some(scope)) = (m["name"].as_str(), m["scope"].as_str()) else {
+                return false;
+            };
+            read_json(
+                &history(state, scope, &crate::skills::file_stem(name))
+                    .join(n.to_string())
+                    .join("meta.json"),
+            )
+            .is_some()
+        })
+        .count()
+}
+
+/// Agent changes waiting for the user's review, with what they change, the line diff, and why.
+pub fn pending(state: &Path) -> Vec<Value> {
+    all(state)
+        .into_iter()
+        .filter_map(|m| {
+            let n = m["pending"]["revision"].as_u64()?;
+            let (name, scope) = (m["name"].as_str()?, m["scope"].as_str()?);
+            let rev = read_json(
+                &history(state, scope, &crate::skills::file_stem(name))
+                    .join(n.to_string())
+                    .join("meta.json"),
+            )?;
+            let review_reason = rev["review_reason"].as_str().unwrap_or_else(|| {
+                if rev["untrusted_content"] == true {
+                    "untrusted_content"
+                } else if !rev["rewrite"].is_null() {
+                    "rewrite"
+                } else {
+                    "scripts"
+                }
+            });
+            let diff_val = diff(state, name, scope).unwrap_or(Value::Null);
+            let mut item = json!({
+                "name": name, "scope": scope, "revision": n, "reason": rev["reason"], "changed": rev["changed"],
+                "at": rev["at"], "by": rev["by"], "rewrite": rev["rewrite"],
+                "review_reason": review_reason,
+                "diff": diff_val,
+                "files": history(state, scope, &crate::skills::file_stem(name)).join(n.to_string()).join("files"),
+            });
+            if rev["untrusted_content"] == true {
+                item["untrusted_content"] = json!(true);
+                if let Some(src) = rev["untrusted_source"].as_str().filter(|s| !s.is_empty()) {
+                    item["untrusted_source"] = json!(src);
+                }
+            }
+            for key in ["agent", "model", "session"] {
+                if let Some(val) = Provenance::clean(rev.get(key).and_then(Value::as_str)) {
+                    item[key] = json!(val);
+                }
+            }
+            Some(item)
+        })
+        .collect()
+}
+
+/// Lines of context kept around each change, the most lines shown per file, and the largest table the line diff builds.
+pub(super) const DIFF_CONTEXT: usize = 3;
+pub(super) const DIFF_LINES: usize = 400;
+pub(super) const DIFF_CELLS: usize = 4_000_000;
+/// The longest folded run that keeps its lines for unfolding; a longer one is only counted.
+pub(super) const DIFF_FOLD: usize = 500;
+
+/// What the pending change to a skill changes, line by line, against the revision it would replace (#472): the review the
+/// user does before `approve`, in the window or the terminal. Text files only; a binary or very large file is named with
+/// a note to open the folder.
+pub fn diff(state: &Path, name: &str, scope: &str) -> Result<Value> {
+    let stem = check(name, scope)?;
+    let meta = read_json(&meta_path(state, scope, &stem))
+        .with_context(|| format!("no agent version of `{name}` for scope {scope}"))?;
+    let n = meta["pending"]["revision"]
+        .as_u64()
+        .with_context(|| format!("no change to `{name}` is waiting for review"))?;
+    let hist = history(state, scope, &stem);
+    let new = hist.join(n.to_string()).join("files");
+    let old = meta["pending"]["base_revision"]
+        .as_u64()
+        .map(|b| hist.join(b.to_string()).join("files"));
+    let rev = read_json(&hist.join(n.to_string()).join("meta.json")).unwrap_or_default();
+    let mut files = Vec::new();
+    for rel in rev["changed"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(Value::as_str)
+    {
+        let Ok(path) = inside(rel) else { continue };
+        let before = old.as_ref().and_then(|d| fs::read(d.join(&path)).ok());
+        let after = fs::read(new.join(&path)).ok();
+        let status = match (&before, &after) {
+            (None, Some(_)) => "added",
+            (Some(_), None) => "removed",
+            _ => "changed",
+        };
+        let text =
+            |v: Option<Vec<u8>>| v.map_or(Some(String::new()), |b| String::from_utf8(b).ok());
+        let lines = match (text(before), text(after)) {
+            (Some(a), Some(b)) => {
+                line_diff(&a, &b).ok_or("too large to show here; open the folder")
+            }
+            _ => Err("not text; open the folder"),
+        };
+        files.push(match lines {
+            Ok(lines) => json!({"file": rel, "status": status, "lines": lines}),
+            Err(note) => json!({"file": rel, "status": status, "lines": [], "note": note}),
+        });
+    }
+    Ok(json!({
+        "name": name, "scope": scope, "revision": n, "base_revision": meta["pending"]["base_revision"],
+        "folder": new, "files": files
+    }))
+}
+
+/// A line diff by longest common subsequence: `{op, text, old, new}` with op " ", "-" or "+" and each side's line number
+/// (null on the side without the line), runs of unchanged lines far from a
+/// change folded into one "…" line. Identical leading and trailing lines are trimmed before building the table.
+/// `None` when the differing middle is too large for the table.
+pub(super) fn line_diff(a: &str, b: &str) -> Option<Vec<Value>> {
+    let (a, b): (Vec<&str>, Vec<&str>) = (a.lines().collect(), b.lines().collect());
+    let prefix = a.iter().zip(&b).take_while(|(x, y)| x == y).count();
+    let suffix = a[prefix..]
+        .iter()
+        .rev()
+        .zip(b[prefix..].iter().rev())
+        .take_while(|(x, y)| x == y)
+        .count();
+    let ma = &a[prefix..a.len() - suffix];
+    let mb = &b[prefix..b.len() - suffix];
+    if ma.len().saturating_mul(mb.len()) > DIFF_CELLS {
+        return None;
+    }
+    let w = mb.len() + 1;
+    let mut t = vec![0u32; (ma.len() + 1) * w];
+    for i in (0..ma.len()).rev() {
+        for j in (0..mb.len()).rev() {
+            t[i * w + j] = if ma[i] == mb[j] {
+                t[(i + 1) * w + j + 1] + 1
+            } else {
+                t[(i + 1) * w + j].max(t[i * w + j + 1])
+            };
+        }
+    }
+    // (op, text, line in the old file, line in the new file), lines counted from 1.
+    let mut ops: Vec<(&str, &str, Option<usize>, Option<usize>)> =
+        Vec::with_capacity(prefix + ma.len() + mb.len() + suffix);
+    for (idx, line) in a.iter().take(prefix).enumerate() {
+        ops.push((" ", line, Some(idx + 1), Some(idx + 1)));
+    }
+    let (mut i, mut j) = (0, 0);
+    while i < ma.len() || j < mb.len() {
+        if i < ma.len() && j < mb.len() && ma[i] == mb[j] {
+            ops.push((" ", ma[i], Some(prefix + i + 1), Some(prefix + j + 1)));
+            (i, j) = (i + 1, j + 1);
+        } else if i < ma.len() && (j == mb.len() || t[(i + 1) * w + j] >= t[i * w + j + 1]) {
+            ops.push(("-", ma[i], Some(prefix + i + 1), None));
+            i += 1;
+        } else {
+            ops.push(("+", mb[j], None, Some(prefix + j + 1)));
+            j += 1;
+        }
+    }
+    let a_tail = a.len() - suffix;
+    let b_tail = b.len() - suffix;
+    for s in 0..suffix {
+        ops.push((
+            " ",
+            a[a_tail + s],
+            Some(a_tail + s + 1),
+            Some(b_tail + s + 1),
+        ));
+    }
+    let near = |k: usize| {
+        ops[k.saturating_sub(DIFF_CONTEXT)..(k + DIFF_CONTEXT + 1).min(ops.len())]
+            .iter()
+            .any(|(op, ..)| *op != " ")
+    };
+    let line = |(op, text, old, new): &(&str, &str, Option<usize>, Option<usize>)| json!({"op": op, "text": text, "old": old, "new": new});
+    // A folded run keeps its lines (up to DIFF_FOLD) so the reviewer can unfold the context around a change.
+    let fold = |run: &[(&str, &str, Option<usize>, Option<usize>)]| {
+        let n = run.len();
+        let mut v = json!({"op": "…", "text": format!("{n} unchanged line{}", if n == 1 { "" } else { "s" })});
+        if n <= DIFF_FOLD {
+            v["lines"] = run.iter().map(line).collect();
+        } else {
+            v["text"] = json!(format!(
+                "{n} unchanged lines (open the folder to read them)"
+            ));
+        }
+        v
+    };
+    let mut out = Vec::new();
+    let mut skipped = 0;
+    for (k, (op, text, old, new)) in ops.iter().enumerate() {
+        if *op == " " && !near(k) {
+            skipped += 1;
+            continue;
+        }
+        if skipped > 0 {
+            out.push(fold(&ops[k - skipped..k]));
+            skipped = 0;
+        }
+        if out.len() >= DIFF_LINES {
+            out.push(json!({"op": "…", "text": "more changes: open the folder"}));
+            return Some(out);
+        }
+        out.push(line(&(*op, *text, *old, *new)));
+    }
+    if skipped > 0 {
+        out.push(fold(&ops[ops.len() - skipped..]));
+    }
+    Some(out)
+}
+
+/// Every revision of a skill, oldest first, with the live one marked.
+pub fn revisions(state: &Path, name: &str, scope: &str) -> Result<Value> {
+    let stem = check(name, scope)?;
+    let hist = history(state, scope, &stem);
+    let meta = read_json(&meta_path(state, scope, &stem))
+        .with_context(|| format!("no agent version of `{name}` for scope {scope}"))?;
+    let mut list: Vec<Value> = fs::read_dir(&hist)?
+        .filter_map(Result::ok)
+        .filter_map(|e| read_json(&e.path().join("meta.json")))
+        .collect();
+    list.sort_by_key(|r| r["revision"].as_u64());
+    Ok(json!({
+        "name": name, "scope": scope, "live": if meta["dropped"] == true { Value::Null } else { meta["revision"].clone() },
+        "base": meta["base"], "revisions": list
+    }))
+}
+
+/// Makes revision `n` live again, as a new revision: nothing is deleted.
+pub fn restore(state: &Path, name: &str, scope: &str, n: u64) -> Result<Value> {
+    restore_as(state, name, scope, n, &format!("restored revision {n}"))
+}
+
+pub(super) fn restore_as(
+    state: &Path,
+    name: &str,
+    scope: &str,
+    n: u64,
+    reason: &str,
+) -> Result<Value> {
+    let stem = check(name, scope)?;
+    let _lock = lock_skill(state, scope, &stem)?;
+    restore_locked(state, name, scope, &stem, n, reason)
+}
+
+/// `restore_as` for a caller that already holds the skill's lock.
+pub(super) fn restore_locked(
+    state: &Path,
+    name: &str,
+    scope: &str,
+    stem: &str,
+    n: u64,
+    reason: &str,
+) -> Result<Value> {
+    let meta_file = meta_path(state, scope, stem);
+    let mut meta = read_json(&meta_file)
+        .with_context(|| format!("no agent version of `{name}` for scope {scope}"))?;
+    let files = history(state, scope, stem)
+        .join(n.to_string())
+        .join("files");
+    ensure!(files.is_dir(), "`{name}` has no revision {n}");
+    ensure_room(state, Some(&meta))?;
+    let made = commit(
+        state,
+        name,
+        scope,
+        Some(&files),
+        &Map::new(),
+        reason,
+        Origin::User,
+        true,
+        &Provenance::default(),
+    )?;
+    meta["revision"] = json!(made);
+    meta["dropped"] = json!(false);
+    meta["trial"] = Value::Null;
+    write_json(&meta_file, &meta)?;
+    prune_revisions(&history(state, scope, stem), &meta);
+    reindex_skill(state, name, scope, true)?;
+    Ok(json!({"name": name, "scope": scope, "revision": made, "restored": n}))
+}
+
+/// Stops serving the agent version: the curated skill, if any, is served again. Revisions stay.
+pub fn drop_version(state: &Path, name: &str, scope: &str) -> Result<Value> {
+    let stem = check(name, scope)?;
+    let _lock = lock_skill(state, scope, &stem)?;
+    let meta_file = meta_path(state, scope, &stem);
+    let mut meta = read_json(&meta_file)
+        .with_context(|| format!("no agent version of `{name}` for scope {scope}"))?;
+    let target = live(state, scope, &stem);
+    footnote_core::no_links(&target)?;
+    if target.exists() {
+        fs::remove_dir_all(&target)?;
+    }
+    meta["dropped"] = json!(true);
+    meta["trial"] = Value::Null;
+    write_json(&meta_file, &meta)?;
+    reindex_skill(state, name, scope, false)?;
+    Ok(json!({"name": name, "scope": scope, "dropped": true}))
+}

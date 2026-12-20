@@ -21,8 +21,6 @@ pub fn session(path: &Path) -> Result<Value> {
 }
 
 pub(super) fn session_in(state: Option<&Path>, path: &Path) -> Result<Value> {
-    use std::io::Read;
-
     if let Some(st) = state {
         let litellm = load_litellm_cache_with_hash_in(st).map(|(c, _)| c);
         if let Ok(mut g) = LITELLM_ACTIVE.write() {
@@ -77,15 +75,17 @@ pub(super) fn session_in(state: Option<&Path>, path: &Path) -> Result<Value> {
         }
     };
 
-    footnote_core::no_links(path)?;
-    let f = std::fs::File::open(path)?;
-    let len = f.metadata()?.len();
-    if path.extension().is_some_and(|x| x == "zstd") {
-        delta::stream_zstd_lines(f.take(len), delta::MAX_ZSTD_SESSION_BYTES, &mut feed_line)?;
-    } else {
-        let reader = std::io::BufReader::new(f.take(len));
-        delta::each_bounded_line(reader, &mut feed_line)?;
-    }
+    let truncated = super::transcript::stream_transcript_lines(
+        path,
+        delta::MAX_ZSTD_SESSION_BYTES,
+        delta::MAX_LINE_BYTES,
+        &mut feed_line,
+    )?;
+    anyhow::ensure!(
+        !truncated,
+        "Zstandard session exceeds the {}-byte decoded size limit",
+        delta::MAX_ZSTD_SESSION_BYTES
+    );
 
     let (idx, first_prompt) = winner
         .context("no Claude Code, Codex, Antigravity, or DeepSeek token counts in this file")?;

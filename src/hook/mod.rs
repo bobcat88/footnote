@@ -8,6 +8,7 @@ mod impact_memory;
 pub(crate) mod index_offer;
 mod post_tool;
 mod pre_tool;
+mod shell;
 mod untrusted;
 mod workspace;
 
@@ -541,12 +542,7 @@ impl Event {
                 .to_string()
         };
         let name = text(&["hook_event_name", "hookEventName"], "");
-        let agy = v.get("conversationId").is_some()
-            || v.get("toolCall").is_some()
-            || v.get("workspacePaths").is_some()
-            || v.get("continuationActive").is_some()
-            || v.get("lastUserInput").is_some()
-            || v.get("terminationReason").is_some();
+        let agy = shell::is_agy_event(v);
         let workspace_first = v["workspacePaths"]
             .as_array()
             .and_then(|a| a.first())
@@ -2159,21 +2155,7 @@ fn run_hook_embed(s: &Settings, state: &Path) -> Result<()> {
 }
 
 fn looks_like_agy_pre_tool_use(raw: &str) -> bool {
-    if let Ok(event) = serde_json::from_str::<Value>(raw)
-        && event.is_object()
-    {
-        let norm = Event::normalize(&event);
-        return norm.agy && norm.name == "PreToolUse";
-    }
-    let has_agy = raw.contains("\"conversationId\"")
-        || raw.contains("\"toolCall\"")
-        || raw.contains("\"workspacePaths\"")
-        || raw.contains("\"continuationActive\"")
-        || raw.contains("\"lastUserInput\"")
-        || raw.contains("\"terminationReason\"");
-    has_agy
-        && (raw.contains("\"PreToolUse\"")
-            || (raw.contains("\"toolCall\"") && !raw.contains("\"toolResponse\"")))
+    shell::looks_like_agy_pre_tool_use(raw)
 }
 
 fn log_hook_error(state: &Path, err: &anyhow::Error) {

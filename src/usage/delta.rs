@@ -4,7 +4,7 @@ use super::pricing::Tokens;
 use anyhow::Result;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, VecDeque};
-use std::io::{BufRead, Read, Seek, SeekFrom};
+use std::io::{Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 
 /// What is kept for one session file between runs.
@@ -234,84 +234,11 @@ pub(super) fn file_mtime(meta: &std::fs::Metadata) -> Option<(i64, u32)> {
     }
 }
 
-pub(super) const ZSTD_SESSION_WINDOW_LOG: u32 = 27;
-pub(super) const MAX_ZSTD_SESSION_BYTES: u64 = 1 << ZSTD_SESSION_WINDOW_LOG;
-
-/// Longest line handed to a parser. Longer lines are skipped, so a file with no newline never grows the buffer.
-pub(super) const MAX_LINE_BYTES: usize = 16 << 20;
+#[cfg(test)]
+pub(super) use super::transcript::read_zstd_session;
+pub(super) use super::transcript::{MAX_LINE_BYTES, MAX_ZSTD_SESSION_BYTES, stream_zstd_lines};
 /// Most new bytes one read of an uncompressed file loads; the rest waits for the next run.
 pub(super) const MAX_DELTA_BYTES: u64 = 256 << 20;
-
-/// Hands each line (without its line ending) to `each`, never holding more than `MAX_LINE_BYTES + 1` of one line.
-pub(super) fn each_bounded_line(
-    mut reader: impl BufRead,
-    mut each: impl FnMut(&[u8]),
-) -> Result<()> {
-    let mut line = Vec::new();
-    loop {
-        line.clear();
-        let n = (&mut reader)
-            .take(MAX_LINE_BYTES as u64 + 1)
-            .read_until(b'\n', &mut line)?;
-        if n == 0 {
-            return Ok(());
-        }
-        if line.last() != Some(&b'\n') && line.len() > MAX_LINE_BYTES {
-            // Too long: drop the rest of it up to the next newline.
-            loop {
-                let buf = reader.fill_buf()?;
-                if buf.is_empty() {
-                    break;
-                }
-                let (used, done) = match buf.iter().position(|&b| b == b'\n') {
-                    Some(i) => (i + 1, true),
-                    None => (buf.len(), false),
-                };
-                reader.consume(used);
-                if done {
-                    break;
-                }
-            }
-            continue;
-        }
-        if line.last() == Some(&b'\n') {
-            line.pop();
-        }
-        if line.last() == Some(&b'\r') {
-            line.pop();
-        }
-        each(&line);
-    }
-}
-
-pub(super) fn stream_zstd_lines(
-    input: impl Read,
-    limit: u64,
-    each: impl FnMut(&[u8]),
-) -> Result<()> {
-    let mut decoder = zstd::stream::read::Decoder::new(input)?;
-    decoder.window_log_max(ZSTD_SESSION_WINDOW_LOG)?;
-    let mut reader = std::io::BufReader::new((&mut decoder).take(limit));
-    each_bounded_line(&mut reader, each)?;
-    anyhow::ensure!(
-        decoder.read(&mut [0])? == 0,
-        "Zstandard session exceeds the {limit}-byte decoded size limit"
-    );
-    Ok(())
-}
-
-#[cfg(test)]
-pub(super) fn read_zstd_session(input: impl Read, limit: u64) -> Result<Vec<u8>> {
-    let mut decoder = zstd::stream::read::Decoder::new(input)?;
-    decoder.window_log_max(ZSTD_SESSION_WINDOW_LOG)?;
-    let mut decoded = Vec::new();
-    (&mut decoder).take(limit).read_to_end(&mut decoded)?;
-    anyhow::ensure!(
-        decoder.read(&mut [0])? == 0,
-        "Zstandard session exceeds the {limit}-byte decoded size limit"
-    );
-    Ok(decoded)
-}
 
 pub(super) fn record_path_meta(path: &Path, st: &mut FileState) {
     if let Some(parent) = path.parent()

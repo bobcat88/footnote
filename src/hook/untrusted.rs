@@ -1,7 +1,9 @@
 #[cfg(feature = "library")]
 use super::Event;
 #[cfg(feature = "library")]
-use super::pre_tool::{hook_tool_input_value, hook_tool_name, is_shell_tool};
+use super::pre_tool::{hook_tool_input_value, hook_tool_name};
+#[cfg(feature = "library")]
+use super::shell::is_shell_tool;
 use super::{Session, Settings};
 use serde_json::Value;
 use std::{fs, io::Read, path::Path};
