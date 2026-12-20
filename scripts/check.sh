@@ -67,6 +67,7 @@ cargo_retry cargo clippy --locked --workspace --all-targets --no-default-feature
 cargo_retry cargo clippy --locked --workspace --all-targets --no-default-features --features memory -- -D warnings
 cargo_retry cargo clippy --locked --workspace --all-targets --no-default-features --features code -- -D warnings
 cargo_retry cargo clippy --locked --workspace --all-targets --features encryption -- -D warnings
+cargo_retry cargo clippy --locked --workspace --all-targets --no-default-features -- -D warnings
 # A hung test must fail the gate, not stall it (#581); timeout stops the whole process tree.
 # --no-fail-fast reports every failing test binary, not only the first.
 FOOTNOTE_TEST_TIMEOUT=${FOOTNOTE_TEST_TIMEOUT:-40m}
