@@ -74,8 +74,9 @@ CHANGED_PACKAGES=""
 
 if [[ $REQ_MODE != "full" && -n $PYL && -f scripts/gate_scope.py ]]; then
   scope_out=""
-  if scope_out="$("$PYL" scripts/gate_scope.py --base origin/main 2>/dev/null)"; then
+  if scope_out="$("$PYL" scripts/gate_scope.py --base origin/main 2>/dev/null | tr -d '\r')"; then
     while IFS='=' read -r k v; do
+      v="${v%$'\r'}"
       case "$k" in
         MODE) MODE="$v" ;;
         RUN_RUST) RUN_RUST="$v" ;;
