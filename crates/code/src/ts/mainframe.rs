@@ -1,6 +1,53 @@
-//! Shared line-scanner helpers for mainframe languages (JCL and HLASM).
+//! Shared line-scanner helpers for mainframe languages (COBOL, JCL, and HLASM).
 
 use super::{Call, Def};
+
+/// Signature prefix marking a definition that stands for a copybook or macro file.
+pub(super) const COPYBOOK_SIG: &str = "COPYBOOK ";
+
+/// A file name's stem and its extension in lower case, from a path with `/` or `\`.
+pub(super) fn stem_ext(path: &str) -> (&str, String) {
+    let name = path.rsplit(['/', '\\']).next().unwrap_or(path);
+    match name.rsplit_once('.') {
+        Some((stem, ext)) if !stem.is_empty() => (stem, ext.to_ascii_lowercase()),
+        _ => (name, String::new()),
+    }
+}
+
+/// Return the single index when `items` has length 1 (precision over recall).
+pub(super) fn unique_idx(items: Option<&Vec<usize>>) -> Option<usize> {
+    match items?.as_slice() {
+        [one] => Some(*one),
+        _ => None,
+    }
+}
+
+/// Build a file-spanning `type` [`Def`] representing a mainframe copybook or macro file.
+pub(super) fn make_copybook_def(name: String, last_row: i32) -> Def {
+    let end = name.chars().count() as i32;
+    let mut def = Def::new(
+        name.clone(),
+        "type",
+        [0, 0, 0, end],
+        [0, 0, last_row, 1000],
+        format!("{COPYBOOK_SIG}{name}"),
+    );
+    def.owner = None;
+    def
+}
+
+/// Strip a trailing `\r` and 80-column sequence numbers for one mainframe card line.
+pub(super) fn card_line(raw_line: &str, require_col71_space_for_72_len: bool) -> (&str, bool) {
+    let line = raw_line.strip_suffix('\r').unwrap_or(raw_line);
+    strip_80col_seq(line, require_col71_space_for_72_len)
+}
+
+/// Push `cur` onto `stmts` if present, clearing `cur`.
+pub(super) fn flush_stmt<T>(cur: &mut Option<T>, stmts: &mut Vec<T>) {
+    if let Some(s) = cur.take() {
+        stmts.push(s);
+    }
+}
 
 /// Strip 80-column sequence numbers (cols 73-80) when present, returning `(content, col72_cont)`.
 ///

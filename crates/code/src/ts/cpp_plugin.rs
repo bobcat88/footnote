@@ -18,31 +18,50 @@ pub const LANG_CPP_ABI_VERSION: u32 = 1;
 
 /// Platform-specific release asset name for `footnote-lang-cpp`.
 #[cfg(all(windows, target_arch = "aarch64"))]
-pub const LANG_CPP_ASSET: &str = "footnote-lang-cpp-aarch64-pc-windows-msvc.dll";
+pub const LANG_CPP_ASSET: &str = match lang_cpp_asset_for("windows", "aarch64") {
+    Some(s) => s,
+    None => unreachable!(),
+};
 #[cfg(all(windows, not(target_arch = "aarch64")))]
-pub const LANG_CPP_ASSET: &str = "footnote-lang-cpp-x86_64-pc-windows-msvc.dll";
+pub const LANG_CPP_ASSET: &str = match lang_cpp_asset_for("windows", "x86_64") {
+    Some(s) => s,
+    None => unreachable!(),
+};
 #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
-pub const LANG_CPP_ASSET: &str = "footnote-lang-cpp-aarch64-apple-darwin.dylib";
+pub const LANG_CPP_ASSET: &str = match lang_cpp_asset_for("macos", "aarch64") {
+    Some(s) => s,
+    None => unreachable!(),
+};
 #[cfg(all(target_os = "macos", target_arch = "x86_64"))]
-pub const LANG_CPP_ASSET: &str = "footnote-lang-cpp-x86_64-apple-darwin.dylib";
+pub const LANG_CPP_ASSET: &str = match lang_cpp_asset_for("macos", "x86_64") {
+    Some(s) => s,
+    None => unreachable!(),
+};
 #[cfg(all(unix, not(target_os = "macos"), target_arch = "aarch64"))]
-pub const LANG_CPP_ASSET: &str = "footnote-lang-cpp-aarch64-unknown-linux-gnu.so";
+pub const LANG_CPP_ASSET: &str = match lang_cpp_asset_for("linux", "aarch64") {
+    Some(s) => s,
+    None => unreachable!(),
+};
 #[cfg(all(unix, not(target_os = "macos"), not(target_arch = "aarch64")))]
-pub const LANG_CPP_ASSET: &str = "footnote-lang-cpp-x86_64-unknown-linux-gnu.so";
+pub const LANG_CPP_ASSET: &str = match lang_cpp_asset_for("linux", "x86_64") {
+    Some(s) => s,
+    None => unreachable!(),
+};
 
 /// Returns the release asset file name for `footnote-lang-cpp` on `(target_os, target_arch)`.
 ///
 /// Accepts Rust `target_arch` (`"x86_64"`, `"aarch64"`) and `"arm64"`.
-#[cfg(test)]
 #[must_use]
-pub fn lang_cpp_asset_for(target_os: &str, target_arch: &str) -> Option<&'static str> {
-    match (target_os, target_arch) {
-        ("windows", "x86_64") => Some("footnote-lang-cpp-x86_64-pc-windows-msvc.dll"),
-        ("windows", "aarch64" | "arm64") => Some("footnote-lang-cpp-aarch64-pc-windows-msvc.dll"),
-        ("macos", "aarch64" | "arm64") => Some("footnote-lang-cpp-aarch64-apple-darwin.dylib"),
-        ("macos", "x86_64") => Some("footnote-lang-cpp-x86_64-apple-darwin.dylib"),
-        ("linux", "x86_64") => Some("footnote-lang-cpp-x86_64-unknown-linux-gnu.so"),
-        ("linux", "aarch64" | "arm64") => Some("footnote-lang-cpp-aarch64-unknown-linux-gnu.so"),
+pub const fn lang_cpp_asset_for(target_os: &str, target_arch: &str) -> Option<&'static str> {
+    match (target_os.as_bytes(), target_arch.as_bytes()) {
+        (b"windows", b"x86_64") => Some("footnote-lang-cpp-x86_64-pc-windows-msvc.dll"),
+        (b"windows", b"aarch64" | b"arm64") => {
+            Some("footnote-lang-cpp-aarch64-pc-windows-msvc.dll")
+        }
+        (b"macos", b"aarch64" | b"arm64") => Some("footnote-lang-cpp-aarch64-apple-darwin.dylib"),
+        (b"macos", b"x86_64") => Some("footnote-lang-cpp-x86_64-apple-darwin.dylib"),
+        (b"linux", b"x86_64") => Some("footnote-lang-cpp-x86_64-unknown-linux-gnu.so"),
+        (b"linux", b"aarch64" | b"arm64") => Some("footnote-lang-cpp-aarch64-unknown-linux-gnu.so"),
         _ => None,
     }
 }
@@ -71,7 +90,7 @@ pub fn plugin_path_in(state: &Path) -> PathBuf {
 
 /// Verify `<state>/plugins/lang-cpp/<asset>` against company policy, `no_links`, regular-file
 /// metadata, its `installed.json` receipt (`id`, `abi_version`, `version`, `platform`), and SHA-256 (#685).
-pub fn verify_cpp_plugin_at(
+pub(crate) fn verify_cpp_plugin_at(
     state: &Path,
     lib_path: &Path,
     policy_file: Option<PathBuf>,

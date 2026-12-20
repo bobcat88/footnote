@@ -5,8 +5,9 @@
 //! `XCTL`, `ATTACH`, `LOAD` with `EP=`), ignoring `*` column-1 comments and `.*` macro comments
 //! and handling column-72 continuation lines.
 use super::mainframe::{
-    make_line_call as make_call, make_line_def as make_def, operand_slice,
-    operand_slice_with_quote, split_operands, strip_80col_seq, unquote_single as unquote_hlasm,
+    COPYBOOK_SIG, card_line, flush_stmt, make_copybook_def, make_line_call as make_call,
+    make_line_def as make_def, operand_slice, operand_slice_with_quote, split_operands, unique_idx,
+    unquote_single as unquote_hlasm,
 };
 use super::{Call, Def, FileFacts, cobol};
 use std::collections::HashMap;
@@ -25,7 +26,6 @@ const CSECT_SIG: &str = "CSECT ";
 const RSECT_SIG: &str = "RSECT ";
 const DSECT_SIG: &str = "DSECT ";
 const ENTRY_SIG: &str = "ENTRY ";
-const COPYBOOK_SIG: &str = "COPYBOOK ";
 
 struct Stmt {
     label: String,
@@ -41,7 +41,7 @@ struct Stmt {
 }
 
 fn strip_seq(line: &str) -> (&str, bool) {
-    strip_80col_seq(line, true)
+    card_line(line, true)
 }
 
 fn is_valid_symbol(s: &str) -> bool {
@@ -62,23 +62,16 @@ fn parse_statements(text: &str) -> Vec<Stmt> {
     let mut continuing = false;
     let mut in_quotes = false;
 
-    let flush = |cur: &mut Option<Stmt>, stmts: &mut Vec<Stmt>| {
-        if let Some(s) = cur.take() {
-            stmts.push(s);
-        }
-    };
-
     for (idx, raw_line) in text.lines().enumerate() {
         let row = idx as i32;
-        let line = raw_line.strip_suffix('\r').unwrap_or(raw_line);
-        let (content, col72_cont) = strip_seq(line);
+        let (content, col72_cont) = strip_seq(raw_line);
 
         if content.starts_with('*') || content.trim_start().starts_with(".*") {
             continue;
         }
         let trimmed_start = content.trim_start();
         if trimmed_start.is_empty() {
-            flush(&mut cur, &mut stmts);
+            flush_stmt(&mut cur, &mut stmts);
             continuing = false;
             in_quotes = false;
             continue;
@@ -94,7 +87,7 @@ fn parse_statements(text: &str) -> Vec<Stmt> {
             continue;
         }
 
-        flush(&mut cur, &mut stmts);
+        flush_stmt(&mut cur, &mut stmts);
         continuing = false;
         in_quotes = false;
 
@@ -142,7 +135,7 @@ fn parse_statements(text: &str) -> Vec<Stmt> {
         });
     }
 
-    flush(&mut cur, &mut stmts);
+    flush_stmt(&mut cur, &mut stmts);
     stmts
 }
 
@@ -424,17 +417,7 @@ pub(super) fn extract(src: &[u8], path: &str, out: &mut FileFacts) {
     } else if !stem.is_empty() {
         let up = stem.to_ascii_uppercase();
         let last_row = stmts.last().map_or(0, |s| s.last_row);
-        let mut def = make_def(
-            up.clone(),
-            "type",
-            0,
-            0,
-            0,
-            format!("{COPYBOOK_SIG}{up}"),
-            None,
-        );
-        def.span = [0, 0, last_row, 1000];
-        out.defs.push(def);
+        out.defs.push(make_copybook_def(up, last_row));
     }
 }
 
@@ -447,10 +430,7 @@ pub(super) struct Index {
 impl Index {
     /// Look up a unique HLASM `CSECT`/`RSECT`/`ENTRY` definition by upper-case name.
     pub(super) fn entry(&self, name: &str) -> Option<usize> {
-        match self.entries.get(&name.to_ascii_uppercase())?.as_slice() {
-            [one] => Some(*one),
-            _ => None,
-        }
+        unique_idx(self.entries.get(&name.to_ascii_uppercase()))
     }
 }
 
@@ -670,7 +650,7 @@ mod tests {
         utf8_line.push('X');
         utf8_line.push_str("ID000010");
         assert_eq!(utf8_line.chars().count(), 80);
-        let (stripped, cont) = strip_80col_seq(&utf8_line, true);
+        let (stripped, cont) = card_line(&utf8_line, true);
         assert!(cont, "UTF-8 line should detect col-72 continuation");
         assert_eq!(stripped.chars().count(), 71);
 
