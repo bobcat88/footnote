@@ -5,6 +5,18 @@ Notable changes to Footnote, newest first. Versions follow semantic versioning, 
 Conventional Commits with git-cliff (`cliff.toml`) and are edited for readers; earlier entries were written by hand. A version's
 section is also its GitHub release notes.
 
+## 0.32.0 - 2026-12-20
+
+### Features
+
+- **Path-scoped local gate tiers (`aebeb2d3` / `!601`, `#776`)**: adds `scripts/gate_scope.py` and `--fast` / `--scoped` / `--full` tiers to `scripts/check.sh` (auto-selecting `docs`, `release-prep`, `python-only`, `launcher-only`, `rust-scoped`, or `full`), plus Windows LF output normalization (`c0bce629` / `!602`).
+- **Hardened local releases & resumable `flow.py` CLI (`3bd63737` / `!603`, `#777`)**: adds `scripts/flow.py` (`preflight` -> `bump_and_changelog` -> `release_mr` -> `tag` -> `build_sign_publish` -> `verify_live`), fail-closed plugin builds, engine `llvm-objdump` / Vulkan pin checks, parallel GitLab asset uploads, atomic draft-then-publish GitHub releases, and `--install-local` / `--smoke-test` options in `scripts/release_local.py`.
+
+### Fixes
+
+- **GGUF runtime build-script version stamp (`a7bbfe5e` / `!599`)**: reads `CARGO_MANIFEST_DIR` at `crates/gguf-runtime/build.rs` runtime with `cargo:rerun-if-env-changed=CARGO_MANIFEST_DIR` so cached short-path Windows builds always embed the workspace version (`0.32.0`) instead of falling back to `0.0.0`.
+- **Release GGUF DLL version gate & CLI help clarity (`a6d3c7cc` / `!600`)**: `scripts/release_local.py` probes `footnote_gguf_engine_version()` on packaged GGUF runtime DLLs in an isolated subprocess before hashing, manifest generation, or signing (blocking `0.0.0` or mismatched builds), and `footnote memory-recall --help` documents that omitting `--model` runs lexical-only recall.
+
 ## 0.31.0 - 2026-12-20
 
 ### Features
