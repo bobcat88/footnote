@@ -5,6 +5,23 @@ Notable changes to Footnote, newest first. Versions follow semantic versioning, 
 Conventional Commits with git-cliff (`cliff.toml`) and are edited for readers; earlier entries were written by hand. A version's
 section is also its GitHub release notes.
 
+## 0.31.0 - 2026-12-20
+
+### Features
+
+- **`gemini-helium` pricing & backlog advisory (`827b2f3a`)**: adds `gemini-helium` pricing entries and backlog advisory reporting to usage analytics.
+
+### Performance
+
+- **Memory scale & hydration**: incremental embedding journal (`b311ea5f`), generation-keyed scope/tag candidate cache (`2f395956`), pinned SQLite joins & deferred recall hydration (`8d469543`), and 1k–500k memory scale baseline receipts (`8c1bc8b5`).
+- **Library, Code, MCP & Launcher**: OCR scheduling, PDFium verification caching, and Office extraction speedups (`be7dc004`), cached tree-sitter queries & fused AST/COBOL/C++ passes (`6fd3935c`), MCP connection pooling (`cce4463b`), and async launcher IPC with reused ELK worker (`08918fbd`).
+
+### Security & Reliability
+
+- **PDF extraction & DoS guards**: pre-PDFium iterative Form XObject DAG/cycle expansion guard and `tools/extract.py` `count_chars()` range fix (`211585fc`), plus PDF/HTML DoS caps and unified bundle locking (`789376df`).
+- **Core, Hooks, Daemon, Plugins & Launcher**: symlink-race sealing across core storage/policy and hooks (`e951b76a`, `882b2b0e`), daemon relay framing & startup stamp (`41fb56a5`, `54c3d582`), forbid policy & plugin swap rollback (`508ee0a5`), tightened Tauri capabilities & WCAG 2.1 AA fixes (`c0aeaebd`, `7ef390f6`), and C/C++/Java/COBOL/JCL/HLASM extraction & AST depth/FFI hardening (`f4b749d0`, `955981af`, `e591cab3`).
+- **Release, Install & CI Tooling**: sequential GitLab asset uploads with bounded retries, batched GitHub mirror uploads, and resilient Windows GGUF DLL swaps (`9ea0488e`); thread-local PDFium verify-cache test counter and 60-character local `--mr-title` validation (`2660e3e7`).
+
 ## 0.30.0 - 2026-12-17
 
 ### Features
