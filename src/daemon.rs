@@ -427,6 +427,8 @@ pub fn run(shared: Shared, idle: Option<Duration>) -> Result<()> {
             shared.db.display()
         ))
     })?;
+    let exe = std::env::current_exe().ok();
+    let built = exe.as_deref().and_then(binary_stamp);
     if let Err(e) = write_startup_record(&state, &endpoint) {
         eprintln!("footnote: could not safely record daemon identity: {e:#}");
     }
@@ -440,8 +442,6 @@ pub fn run(shared: Shared, idle: Option<Duration>) -> Result<()> {
     // Update exit (#515): leave between requests once `footnote update` (or anything else) replaces the binary, so a fix
     // reaches the recall path at once. The next hook call starts the new build; open agent sessions serve in-process.
     let started = *STARTED.get_or_init(Instant::now);
-    let exe = std::env::current_exe().ok();
-    let built = exe.as_deref().and_then(binary_stamp);
     // The memory health check (#312) rides on this watcher: once at start, then looked at once an hour (it runs once a day).
     std::thread::spawn(move || {
         let mut unloaded = None;

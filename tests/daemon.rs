@@ -241,7 +241,7 @@ fn the_hook_recalls_through_a_resident_daemon_that_leaves_when_idle() {
                 "--daemon",
                 "--no-audit",
                 "--idle-seconds",
-                "2",
+                "5",
             ])
             .stdin(Stdio::null())
             .stdout(Stdio::null())
@@ -250,9 +250,20 @@ fn the_hook_recalls_through_a_resident_daemon_that_leaves_when_idle() {
             .unwrap(),
     );
     // Wait for the daemon to be ready, not for a fixed few seconds: a loaded machine can take far longer to start it.
+    let endpoint = state.join("daemon.endpoint");
+    wait_until(std::time::Duration::from_secs(60), || {
+        endpoint.is_file() || daemon.try_wait().unwrap().is_some()
+    });
+    if let Some(status) = daemon.try_wait().unwrap() {
+        panic!("daemon exited before publishing endpoint: {status}");
+    }
+    assert!(endpoint.is_file(), "daemon did not publish endpoint");
     let ready_by = std::time::Instant::now() + std::time::Duration::from_secs(60);
     let mut out = recall(&[]);
     while !answered(&out) && std::time::Instant::now() < ready_by {
+        if let Some(status) = daemon.try_wait().unwrap() {
+            panic!("daemon exited before answering recall: {status}");
+        }
         std::thread::sleep(std::time::Duration::from_millis(25));
         out = recall(&[]);
     }
@@ -398,9 +409,14 @@ fn with_relay(check: impl FnOnce(&mut std::process::Child, &mut std::process::Ch
             .spawn()
             .unwrap(),
     );
-    assert!(wait_until(std::time::Duration::from_secs(30), || state
-        .join("daemon.endpoint")
-        .exists()));
+    let endpoint = state.join("daemon.endpoint");
+    wait_until(std::time::Duration::from_secs(60), || {
+        endpoint.exists() || daemon.try_wait().unwrap().is_some()
+    });
+    if let Some(status) = daemon.try_wait().unwrap() {
+        panic!("daemon exited before publishing endpoint: {status}");
+    }
+    assert!(endpoint.exists(), "daemon did not publish endpoint");
     let mut proxy = common::KillOnDrop::new(
         footnote()
             .arg("mcp")
