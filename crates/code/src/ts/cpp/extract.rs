@@ -1,5 +1,7 @@
 use super::{is_all_caps_macro, text};
-use crate::ts::{Base, Call, Def, FieldSpec, FileFacts, Link, Step, range, truncate_sig};
+use crate::ts::{
+    Base, Call, Def, FieldSpec, FileFacts, Link, Step, range, truncate_first_line_sig,
+};
 use rustc_hash::{FxHashMap, FxHashSet};
 use std::rc::Rc;
 use tree_sitter::Node;
@@ -415,7 +417,7 @@ fn mk_def(
         kind,
         range(&name),
         range(&span),
-        truncate_sig(text(span, src).lines().next().unwrap_or("").trim()),
+        truncate_first_line_sig(text(span, src)),
     );
     def.owner = owner;
     def.class = kind == "type";
@@ -479,16 +481,11 @@ fn class_name(n: Node, src: &[u8]) -> Option<String> {
     }
 }
 
-/// The type a `type` field says, or `None` for `auto` and what is not a project-style class name.
-fn declared_type(ty: Node, src: &[u8]) -> Option<String> {
-    type_name(ty, src)
-}
-
 /// The type of a declaration, parameter, field or cast (`holder` has a `type` field), with `const ` before it when the
 /// declaration says so: which of two overloads, one `const`, a call on it reaches depends on that.
 fn qual_type(holder: Node, src: &[u8]) -> Option<String> {
     let ty_node = holder.child_by_field_name("type")?;
-    let ty = declared_type(ty_node, src)?;
+    let ty = type_name(ty_node, src)?;
     let konst = has_word(holder, src, &["type_qualifier"], "const") || is_const_smart(ty_node, src);
     Some(if konst { format!("const {ty}") } else { ty })
 }
@@ -534,7 +531,7 @@ fn spec_of(e: Node, src: &[u8], cx: &Ctx, depth: u8) -> Option<Spec> {
             Some((b, s))
         }
         "new_expression" => Some((
-            Base::Type(declared_type(e.child_by_field_name("type")?, src)?),
+            Base::Type(type_name(e.child_by_field_name("type")?, src)?),
             vec![],
         )),
         "cast_expression" => Some((

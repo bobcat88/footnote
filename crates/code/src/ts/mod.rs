@@ -8,7 +8,6 @@ use crate::scip::Document;
 use crate::scip::{DEFINITION, TEST};
 use rustc_hash::{FxHashMap, FxHashSet};
 use serde::{Deserialize, Serialize};
-use smallvec::SmallVec;
 use std::path::Path;
 use tree_sitter::{Language, Node};
 
@@ -256,8 +255,26 @@ impl Def {
     }
 }
 
+pub(super) fn cargo_package_name(text: &str) -> Option<String> {
+    let pkg = text.split("[package]").nth(1)?;
+    // Only the `[package]` table: stop at the next `[section]` header.
+    let pkg = pkg.find("\n[").map_or(pkg, |end| &pkg[..end]);
+    pkg.lines().find_map(|l| {
+        let (k, v) = l.split_once('=')?;
+        (k.trim() == "name").then(|| strip_quotes(v).replace('-', "_"))
+    })
+}
+
+pub(super) fn strip_quotes(s: &str) -> &str {
+    s.trim().trim_matches(['"', '\'', '`'])
+}
+
 pub(super) fn truncate_sig(s: &str) -> String {
     s.chars().take(200).collect()
+}
+
+pub(super) fn truncate_first_line_sig(s: &str) -> String {
+    truncate_sig(s.lines().next().unwrap_or("").trim())
 }
 
 /// Bounded 8-level breadth-first search over unique nodes, returning `Some(R)` when `visit` breaks early.
@@ -585,21 +602,34 @@ mod walk;
 
 #[cfg(test)]
 pub(crate) use walk::IGNORE_LOADS;
-#[allow(unused_imports)]
-pub(super) use walk::*;
 pub(crate) use walk::{
     IGNORE_FILE, candidates, is_ignored_rel, is_skipped_dir, keep_listed, load_footnote_ignore,
 };
+#[cfg(test)]
+use walk::{listed, walk_candidates};
+use walk::{safe_read_repo_bytes, safe_read_repo_file};
 
-#[allow(unused_imports)]
-pub(super) use js_imports::*;
+#[cfg(test)]
+use js_imports::{JS_EXTENSIONS, rust_use, strip_jsonc};
+use js_imports::{
+    NODE_BUILTINS, PY_STDLIB, PyAll, RUST_STD, TsConfigMap, bindings, first, load_tsconfigs,
+    package_of, py_module_name, python_all, python_imports, qualifier, reexport_of, relative,
+    resolve_js_alias,
+};
 pub(crate) use js_imports::{
     dir_of, normalize_repo_path, resolve_relative_js_import, strip_js_ext,
 };
 
-#[allow(unused_imports)]
-pub(super) use parse::*;
+#[cfg(test)]
+use parse::{
+    Compiled, MAX_CFG_DEPTH, Worker, cfg_expr_requires_test, compile, extract, extract_files,
+    generic_arg, rust_use_orig_name,
+};
+use parse::{
+    Extracted, FieldMap, Loaded, SmallIdx, TypeEnv, binds_locally, has_word, head, head_dyn,
+    is_ident, narrow, parse, rebinds, resolve_type, unwrap_ty,
+};
 
-#[allow(unused_imports)]
-pub(super) use source_imports::*;
 pub use source_imports::{import_counts, imports, imports_in_source, pypi_name};
+#[cfg(test)]
+use source_imports::{import_counts_with, import_counts_with_stats};

@@ -4,8 +4,8 @@
 //! and `DD` datasets (`DSN=`/`DSNAME=`), handling `//*` comments, JCL continuations, and `DD *` /
 //! `DD DATA` inline data blocks.
 use super::mainframe::{
-    make_line_call as make_call, make_line_def as make_def, operand_slice, split_operands,
-    strip_80col_seq, unquote_single as unquote_jcl,
+    card_line, flush_stmt, make_line_call as make_call, make_line_def as make_def, operand_slice,
+    split_operands, stem_ext, unquote_single as unquote_jcl,
 };
 use super::{Call, Def, FileFacts, cobol};
 use std::collections::HashMap;
@@ -40,30 +40,30 @@ struct Stmt {
     name_end: i32,
     op_col: i32,
     op_end: i32,
-    /// `(row, col, end)` of the first line's operands start, for locating tokens.
-    dsn_loc: Option<(i32, i32, i32)>,
+    /// `(row, col)` of the first line's `DSN=`/`DSNAME=` value start, for locating tokens.
+    dsn_loc: Option<(i32, i32)>,
 }
 
 fn strip_seq(line: &str) -> (&str, bool) {
-    strip_80col_seq(line, false)
+    card_line(line, false)
 }
 
-/// Find the `(row, col, col)` of a top-level `DSN=` or `DSNAME=` operand value (ignoring
+/// Find the `(row, col)` of a top-level `DSN=` or `DSNAME=` operand value (ignoring
 /// substrings inside quoted operands such as `PARM='DSN=...'` or keys like `DUMMYDSN=`).
-fn find_dsn_value_col(ops: &str, col_start: i32, row: i32) -> Option<(i32, i32, i32)> {
+fn find_dsn_value_col(ops: &str, col_start: i32, row: i32) -> Option<(i32, i32)> {
     let mut depth = 0usize;
     let mut in_quotes = false;
     let mut start = 0usize;
     let bytes = ops.as_bytes();
     let mut i = 0;
-    let check_part = |part_start: usize, part_end: usize| -> Option<(i32, i32, i32)> {
+    let check_part = |part_start: usize, part_end: usize| -> Option<(i32, i32)> {
         let part = &ops[part_start..part_end];
         let (k, _) = part.split_once('=')?;
         let key = k.trim();
         if key.eq_ignore_ascii_case("DSN") || key.eq_ignore_ascii_case("DSNAME") {
             let eq_off = part.find('=')?;
             let col = col_start + (part_start + eq_off + 1) as i32;
-            return Some((row, col, col));
+            return Some((row, col));
         }
         None
     };
@@ -122,16 +122,9 @@ fn parse_statements(text: &str) -> Vec<Stmt> {
     // Inline data mode: `(is_data, delimiter)`. For `DD *`, `//` also terminates; for `DD DATA`, only `dlm` terminates.
     let mut inline_data: Option<(bool, String)> = None;
 
-    let flush = |cur: &mut Option<Stmt>, stmts: &mut Vec<Stmt>| {
-        if let Some(s) = cur.take() {
-            stmts.push(s);
-        }
-    };
-
     for (idx, raw_line) in text.lines().enumerate() {
         let row = idx as i32;
-        let line = raw_line.strip_suffix('\r').unwrap_or(raw_line);
-        let (content, col72_cont) = strip_seq(line);
+        let (content, col72_cont) = strip_seq(raw_line);
 
         if let Some((is_data, ref dlm)) = inline_data {
             if content.starts_with(dlm.as_str()) {
@@ -149,7 +142,7 @@ fn parse_statements(text: &str) -> Vec<Stmt> {
             continue;
         }
         if !content.starts_with("//") {
-            flush(&mut cur, &mut stmts);
+            flush_stmt(&mut cur, &mut stmts);
             continuing = false;
             continue;
         }
@@ -157,7 +150,7 @@ fn parse_statements(text: &str) -> Vec<Stmt> {
         let after = &content[2..];
         if after.trim().is_empty() {
             // Null statement (`//`)
-            flush(&mut cur, &mut stmts);
+            flush_stmt(&mut cur, &mut stmts);
             continuing = false;
             continue;
         }
@@ -183,7 +176,7 @@ fn parse_statements(text: &str) -> Vec<Stmt> {
             continue;
         }
 
-        flush(&mut cur, &mut stmts);
+        flush_stmt(&mut cur, &mut stmts);
         continuing = false;
 
         // Parse `//<name?> <op> <operands?>`
@@ -241,7 +234,7 @@ fn parse_statements(text: &str) -> Vec<Stmt> {
         }
     }
 
-    flush(&mut cur, &mut stmts);
+    flush_stmt(&mut cur, &mut stmts);
     // Also handle `DD *` / `DD DATA` if a continued DD ended with `*` or `DATA`:
     // (handled inline on single-line DD; multi-line DD DATA has DLM on a continuation line,
     // which would have been skipped only if we check after flush, rare in practice).
@@ -271,14 +264,6 @@ fn check_inline_data(operands: &str) -> Option<(bool, String)> {
         }
     }
     Some((is_data, dlm))
-}
-
-fn stem_ext(path: &str) -> (&str, String) {
-    let name = path.rsplit(['/', '\\']).next().unwrap_or(path);
-    match name.rsplit_once('.') {
-        Some((stem, ext)) if !stem.is_empty() => (stem, ext.to_ascii_lowercase()),
-        _ => (name, String::new()),
-    }
 }
 
 /// Extract `DD` datasets for `io_map` (#293).
@@ -313,7 +298,7 @@ pub(crate) fn jcl_dd_datasets(text: &str) -> Vec<DdDataset> {
         if let Some(dsn) = dsn {
             let line = stmt
                 .dsn_loc
-                .map_or(stmt.start_row as usize + 1, |(r, _, _)| r as usize + 1);
+                .map_or(stmt.start_row as usize + 1, |(r, _)| r as usize + 1);
             out.push(DdDataset {
                 dsn,
                 dd_name: stmt.name,
@@ -492,7 +477,7 @@ pub(super) fn extract(src: &[u8], path: &str, out: &mut FileFacts) {
                     }
                 }
                 if let Some(dsn) = dsn {
-                    let (drow, dcol, _) = stmt.dsn_loc.unwrap_or((stmt.start_row, stmt.op_col, 0));
+                    let (drow, dcol) = stmt.dsn_loc.unwrap_or((stmt.start_row, stmt.op_col));
                     let dend = dcol + dsn.len() as i32;
                     if !seen_datasets.contains_key(&dsn) {
                         let mut def = make_def(

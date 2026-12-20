@@ -131,7 +131,7 @@ fn new_def(
             let r = range(&span);
             end.map_or(r, |e| [r[0], r[1], e[0], e[1]])
         },
-        super::truncate_sig(text(span, src).lines().next().unwrap_or("").trim()),
+        super::truncate_first_line_sig(text(span, src)),
     );
     def.owner = owner;
     def.arity = arity;

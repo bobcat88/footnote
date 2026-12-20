@@ -887,6 +887,9 @@ pub(super) fn import_counts_with_stats(
             .and_then(|b| String::from_utf8(b).ok())
         })
         .flat_map(|t| {
+            if let Some(name) = super::cargo_package_name(&t) {
+                return vec![name];
+            }
             t.lines()
                 .filter_map(|l| {
                     let l = l.trim();
@@ -894,7 +897,7 @@ pub(super) fn import_counts_with_stats(
                         return Some(m.trim().to_string());
                     }
                     let (k, v) = l.split_once('=')?;
-                    (k.trim() == "name").then(|| v.trim().trim_matches('"').replace('-', "_"))
+                    (k.trim() == "name").then(|| super::strip_quotes(v).replace('-', "_"))
                 })
                 .collect::<Vec<_>>()
         })
