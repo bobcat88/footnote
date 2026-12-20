@@ -15,7 +15,74 @@ use std::{
 
 const DAEMON_PROBE_TIMEOUT: Duration = Duration::from_secs(2);
 const DAEMON_STALL_BACKOFF_MS: u64 = 15_000;
+const MAX_DAEMON_QUERY_BYTES: usize = 512;
+const MAX_DAEMON_FILTER_BYTES: usize = 200;
+const MAX_DAEMON_ANCHORS: usize = 32;
+#[cfg(any(test, feature = "library"))]
+const MAX_DAEMON_SEEN: usize = 64;
 static DAEMON_SKIP_UNTIL_MS: AtomicU64 = AtomicU64::new(0);
+
+fn bound_utf8_bytes(s: &str, max_bytes: usize) -> &str {
+    &s[..s.floor_char_boundary(max_bytes.min(s.len()))]
+}
+
+#[cfg(any(test, feature = "library"))]
+fn extract_user_request(text: &str) -> Option<&str> {
+    let mut last: Option<(usize, &str)> = None;
+    for (open, close) in [
+        ("<user_request>", "</user_request>"),
+        ("<USER_REQUEST>", "</USER_REQUEST>"),
+    ] {
+        let mut offset = 0;
+        while let Some(rel_start) = text[offset..].find(open) {
+            let after_open = offset + rel_start + open.len();
+            let Some(rel_end) = text[after_open..].find(close) else {
+                break;
+            };
+            let inner = text[after_open..after_open + rel_end].trim();
+            if !inner.is_empty() && last.is_none_or(|(prev, _)| after_open >= prev) {
+                last = Some((after_open, inner));
+            }
+            offset = after_open + rel_end + close.len();
+        }
+    }
+    last.map(|(_, inner)| inner)
+}
+
+#[cfg(any(test, feature = "library"))]
+pub(super) fn bound_skills_query(prompt: &str) -> String {
+    let trimmed = prompt.trim();
+    if trimmed.len() <= MAX_DAEMON_QUERY_BYTES {
+        return trimmed.to_string();
+    }
+    let effective = extract_user_request(trimmed).unwrap_or(trimmed);
+    let built = super::budget::build_recall_query(
+        effective,
+        &super::budget::extract_task_signals(effective, ""),
+    );
+    bound_utf8_bytes(&built, MAX_DAEMON_QUERY_BYTES).to_string()
+}
+
+#[cfg(any(test, feature = "library"))]
+pub(super) fn skills_suggest_args(
+    s: &Settings,
+    prompt: &str,
+    project: &str,
+    seen: &[String],
+) -> Value {
+    let seen: Vec<&str> = seen
+        .iter()
+        .map(String::as_str)
+        .filter(|x| !x.is_empty() && x.len() <= MAX_DAEMON_FILTER_BYTES)
+        .take(MAX_DAEMON_SEEN)
+        .collect();
+    json!({
+        "query": bound_skills_query(prompt),
+        "project": bound_utf8_bytes(project, MAX_DAEMON_FILTER_BYTES),
+        "seen": seen,
+        "model": s.models,
+    })
+}
 
 fn daemon_now_ms() -> u64 {
     static START: OnceLock<Instant> = OnceLock::new();
@@ -186,9 +253,15 @@ pub(super) fn recall_args(
     anchors: &[String],
     limit: usize,
 ) -> Value {
+    let anchors: Vec<&str> = anchors
+        .iter()
+        .map(String::as_str)
+        .filter(|a| !a.is_empty() && a.len() <= MAX_DAEMON_FILTER_BYTES)
+        .take(MAX_DAEMON_ANCHORS)
+        .collect();
     json!({
-        "query": query,
-        "project": project,
+        "query": bound_utf8_bytes(query, MAX_DAEMON_QUERY_BYTES),
+        "project": bound_utf8_bytes(project, MAX_DAEMON_FILTER_BYTES),
         "limit": limit,
         "model": s.models,
         "infer_tags": s.infer_tags,
@@ -305,12 +378,7 @@ pub(super) fn suggest_skills_with(
     skip_until_ms: &AtomicU64,
 ) -> Vec<Value> {
     if s.resident && !s.models.is_empty() {
-        let args = json!({
-            "query": prompt,
-            "project": project,
-            "seen": seen,
-            "model": s.models,
-        });
+        let args = skills_suggest_args(s, prompt, project, seen);
         if let DaemonProbe::Ok(v) = probe_daemon_with(
             db,
             DAEMON_PROBE_TIMEOUT,
@@ -427,12 +495,7 @@ pub(super) fn recall_and_skills_pipelined_with(
     start_daemon: impl FnOnce(),
 ) -> Result<(Value, Vec<Value>)> {
     let r_args = recall_args(s, project, recall_query, anchors, recall_limit);
-    let s_args = json!({
-        "query": prompt,
-        "project": project,
-        "seen": seen,
-        "model": s.models,
-    });
+    let s_args = skills_suggest_args(s, prompt, project, seen);
     let (daemon_recall, daemon_skills) = match probe_daemon_with(
         db,
         DAEMON_PROBE_TIMEOUT,
