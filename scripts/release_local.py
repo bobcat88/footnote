@@ -10,6 +10,7 @@ GitLab wiki, GitLab Releases (glab), and the GitHub mirror (gh).
 from __future__ import annotations
 
 import argparse
+import concurrent.futures
 import hashlib
 import json
 import os
@@ -18,6 +19,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import zipfile
 from pathlib import Path
@@ -34,6 +36,8 @@ GITLAB_PROJECT_URL = "https://gitlab.com/johanproust/footnote"
 GITLAB_PROJECT_PATH = "johanproust%2Ffootnote"
 GITHUB_REPO = "bobcat88/footnote"
 GITLAB_UPLOAD_ATTEMPTS = 4
+GITLAB_UPLOAD_WORKERS = 4
+GGUF_BUILD_ATTEMPTS = 2
 GITHUB_UPLOAD_ATTEMPTS = 3
 GITHUB_UPLOAD_BATCH_SIZE = 8
 VERSION_RE = re.compile(r"^\d+\.\d+\.\d+$")
@@ -360,12 +364,86 @@ def _copy_if_exists(src: Path, dst_dir: Path) -> Path | None:
     return dst
 
 
+def _launcher_needs_npm_ci(launcher_dir: Path) -> bool:
+    """Return False when node_modules already has Tauri and matches package-lock.json mtime."""
+    lockfile = launcher_dir / "package-lock.json"
+    installed_lock = launcher_dir / "node_modules" / ".package-lock.json"
+    tauri_bins = (
+        launcher_dir / "node_modules" / ".bin" / "tauri.cmd",
+        launcher_dir / "node_modules" / ".bin" / "tauri",
+    )
+    if not any(b.is_file() for b in tauri_bins) or not installed_lock.is_file():
+        return True
+    if lockfile.is_file() and installed_lock.stat().st_mtime < lockfile.stat().st_mtime:
+        return True
+    return False
+
+
+def verify_built_engine(
+    engine_exe: Path,
+    *,
+    vulkan_enabled: bool,
+    which_fn: Callable[[str], str | None] = shutil.which,
+    runner: Callable[..., subprocess.CompletedProcess[str]] = subprocess.run,
+) -> None:
+    """Check built footnote.exe does not statically import llama/ggml and carries the Vulkan pin when built."""
+    objdump = which_fn("llvm-objdump") or which_fn("llvm-objdump.exe")
+    if objdump is None and os.name == "nt":
+        default_objdump = Path(r"C:\Program Files\LLVM\bin\llvm-objdump.exe")
+        if default_objdump.is_file():
+            objdump = str(default_objdump)
+    if objdump is not None:
+        proc = _run([objdump, "-p", str(engine_exe)], cwd=engine_exe.parent, capture=True, runner=runner)
+        for line in proc.stdout.splitlines():
+            if "DLL Name:" in line and re.search(r"llama|ggml", line, re.IGNORECASE):
+                raise ReleaseError(f"footnote.exe imports a llama.cpp library at start: {line.strip()}")
+    if vulkan_enabled:
+        with tempfile.TemporaryDirectory(prefix="footnote-pincheck-") as pin_dir:
+            proc = _run(
+                [str(engine_exe), "plugins", "install", "gpu-vulkan"],
+                cwd=engine_exe.parent,
+                env={"FOOTNOTE_STATE_DIR": pin_dir},
+                capture=True,
+                runner=runner,
+            )
+        combined = f"{proc.stdout}\n{proc.stderr}"
+        if "SHA-256 pinned in this engine" not in combined:
+            raise ReleaseError("built footnote.exe is missing the pinned Vulkan module SHA-256")
+
+
+def install_built_locally(
+    root: Path,
+    engine_exe: Path,
+    launcher_exe: Path | None,
+    *,
+    expect_gpu_module: bool,
+    install_dir: Path | None = None,
+) -> list[Path]:
+    """Rotate and install already-built release binaries without recompiling."""
+    scripts_dir = str(root / "scripts")
+    if scripts_dir not in sys.path:
+        sys.path.insert(0, scripts_dir)
+    import install_local  # noqa: E402
+
+    dest_dir = install_dir if install_dir is not None else install_local.default_install_dir()
+    installed: list[Path] = []
+    installed_engine = install_local.install_binary(engine_exe, dest_dir)
+    install_local.verify_installed(installed_engine, expect_gpu_module=expect_gpu_module)
+    installed.append(installed_engine)
+    if launcher_exe is not None and launcher_exe.is_file():
+        installed.append(install_local.install_binary(launcher_exe, dest_dir))
+    return installed
+
+
 def build_artifacts(
     root: Path,
     version: str,
     out_dir: Path,
     *,
     dry_run: bool,
+    allow_missing_plugins: bool = False,
+    smoke_test: bool = False,
+    install_local_after: bool = False,
     runner: Callable[..., subprocess.CompletedProcess[str]] = subprocess.run,
     which_fn: Callable[[str], str | None] = shutil.which,
 ) -> list[Path]:
@@ -384,12 +462,17 @@ def build_artifacts(
 
     if dry_run:
         print(f"[dry-run] cargo build --locked --release (in {root})")
-        print("[dry-run] optional: cargo build --release --locked --manifest-path crates/gguf-runtime/Cargo.toml")
-        print("[dry-run] optional: cargo build --release --locked --manifest-path crates/lang-cpp/Cargo.toml")
+        print("[dry-run] gguf-runtime: Ninja when available on Windows (fail-closed unless --allow-missing-plugins)")
+        print("[dry-run] lang-cpp: crates/lang-cpp (fail-closed unless --allow-missing-plugins)")
         if iscc is not None:
             print(f"[dry-run] build apps/launcher and run {iscc} installer/footnote.iss -> {out_dir / setup_name}")
+            if smoke_test:
+                print(f"[dry-run] pwsh -NoProfile -File installer/smoke-test.ps1 -Setup {out_dir / setup_name} -KeepInstalled")
         else:
             print("[dry-run] skip launcher/installer build (ISCC.exe missing)")
+        print("[dry-run] verify built engine (llvm-objdump + pinned Vulkan SHA-256 when enabled)")
+        if install_local_after:
+            print("[dry-run] install built binaries locally without rebuilding")
         return [out_dir / zip_name] + ([out_dir / setup_name] if iscc is not None else [])
 
     clean_stale_artifacts(out_dir)
@@ -402,6 +485,7 @@ def build_artifacts(
     gguf_manifest = root / "crates" / "gguf-runtime" / "Cargo.toml"
     if gguf_manifest.is_file():
         has_vulkan = bool(os.environ.get("VULKAN_SDK") or which_fn("glslc"))
+        has_ninja = os.name == "nt" and has_vulkan and bool(which_fn("ninja") or which_fn("ninja.exe"))
         gguf_target = _gguf_target_dir(root)
         gguf_base_cmd = [
             "cargo",
@@ -415,18 +499,31 @@ def build_artifacts(
         gguf_env: dict[str, str] = {"CARGO_TARGET_DIR": str(gguf_target)}
         if has_vulkan:
             gguf_cmd.extend(["--features", "vulkan"])
-            if os.name == "nt":
+            if has_ninja:
+                gguf_env["CMAKE_GENERATOR"] = "Ninja"
+            elif os.name == "nt":
                 gguf_cmd.extend(["-j", "1"])
                 gguf_env["CMAKE_BUILD_PARALLEL_LEVEL"] = "1"
         try:
-            try:
-                _run(gguf_cmd, cwd=root, env=gguf_env, runner=runner)
-            except ReleaseError as err:
+            attempts = GGUF_BUILD_ATTEMPTS if has_ninja else 1
+            last_err: ReleaseError | None = None
+            for attempt in range(1, attempts + 1):
+                try:
+                    _run(gguf_cmd, cwd=root, env=gguf_env, runner=runner)
+                    last_err = None
+                    break
+                except ReleaseError as err:
+                    last_err = err
+                    if attempt < attempts:
+                        print(f"warning: gguf-runtime build attempt {attempt} failed; retrying", file=sys.stderr)
+            if last_err is not None:
+                if not allow_missing_plugins:
+                    raise last_err
                 if not has_vulkan:
-                    raise
+                    raise last_err
                 print(
-                    f"warning: vulkan gguf-runtime build failed ({err}; CARGO_TARGET_DIR={gguf_target}); "
-                    "retrying CPU-only (set CARGO_TARGET_DIR to a short path if CMake hit MAX_PATH)",
+                    f"warning: vulkan gguf-runtime build failed ({last_err}; CARGO_TARGET_DIR={gguf_target}); "
+                    "retrying CPU-only (--allow-missing-plugins)",
                     file=sys.stderr,
                 )
                 _run(gguf_base_cmd, cwd=root, env=gguf_env, runner=runner)
@@ -490,6 +587,10 @@ def build_artifacts(
                     if copied_cpu:
                         built.append(copied_cpu)
         except ReleaseError as err:
+            if not allow_missing_plugins:
+                raise ReleaseError(
+                    f"gguf-runtime build failed (pass --allow-missing-plugins to override): {err}"
+                ) from err
             print(f"warning: optional gguf-runtime build skipped/failed: {err}", file=sys.stderr)
 
     lang_cpp_manifest = root / "crates" / "lang-cpp" / "Cargo.toml"
@@ -512,6 +613,10 @@ def build_artifacts(
                 shutil.copy2(lang_cpp_src, lang_cpp_dst)
                 built.append(lang_cpp_dst)
         except ReleaseError as err:
+            if not allow_missing_plugins:
+                raise ReleaseError(
+                    f"lang-cpp build failed (pass --allow-missing-plugins to override): {err}"
+                ) from err
             print(f"warning: optional lang-cpp build skipped/failed: {err}", file=sys.stderr)
 
     engine_cmd = ["cargo", "build", "--locked", "--release"]
@@ -525,16 +630,20 @@ def build_artifacts(
     if not engine_exe.is_file():
         raise ReleaseError(f"expected release binary not found: {engine_exe}")
 
+    verify_built_engine(engine_exe, vulkan_enabled=(vulkan_dll is not None), which_fn=which_fn, runner=runner)
+
     zip_path = out_dir / zip_name
     with zipfile.ZipFile(zip_path, "w", compression=zipfile.ZIP_DEFLATED) as zf:
         zf.write(engine_exe, arcname="footnote.exe")
     built.append(zip_path)
 
+    launcher_exe: Path | None = None
     if iscc is not None:
         launcher_dir = root / "apps" / "launcher"
         npm_cmd = which_fn("npm.cmd") or which_fn("npm") or "npm"
         npx_cmd = which_fn("npx.cmd") or which_fn("npx") or "npx"
-        _run([npm_cmd, "ci", "--ignore-scripts"], cwd=launcher_dir, runner=runner)
+        if _launcher_needs_npm_ci(launcher_dir):
+            _run([npm_cmd, "ci", "--ignore-scripts"], cwd=launcher_dir, runner=runner)
         _run([npx_cmd, "tauri", "build", "--no-bundle"], cwd=launcher_dir, runner=runner)
         launcher_exe = find_launcher_exe(root, target_dir)
         if launcher_exe is None:
@@ -564,6 +673,29 @@ def build_artifacts(
         if not setup_path.is_file():
             raise ReleaseError(f"expected installer not found: {setup_path}")
         built.append(setup_path)
+        if smoke_test:
+            pwsh_cmd = which_fn("pwsh") or which_fn("pwsh.exe") or "pwsh"
+            _run(
+                [
+                    pwsh_cmd,
+                    "-NoProfile",
+                    "-File",
+                    str(root / "installer" / "smoke-test.ps1"),
+                    "-Setup",
+                    str(setup_path),
+                    "-KeepInstalled",
+                ],
+                cwd=root,
+                runner=runner,
+            )
+
+    if install_local_after:
+        install_built_locally(
+            root,
+            engine_exe,
+            launcher_exe,
+            expect_gpu_module=(vulkan_dll is not None),
+        )
 
     return built
 
@@ -784,6 +916,7 @@ def _publish_gitlab_release(
     runner: Callable[..., subprocess.CompletedProcess[str]] = subprocess.run,
     sleep_fn: Callable[[float], None] = time.sleep,
     max_attempts: int = GITLAB_UPLOAD_ATTEMPTS,
+    max_workers: int = GITLAB_UPLOAD_WORKERS,
 ) -> None:
     view = _run(["glab", "release", "view", tag], cwd=root, capture=True, check=False, runner=runner)
     if view.returncode != 0:
@@ -793,15 +926,18 @@ def _publish_gitlab_release(
             runner=runner,
         )
 
+    attached_lock = threading.Lock()
     attached = {
         link["name"]
         for link in _gitlab_release_links(root, tag, runner=runner)
         if isinstance(link, dict) and isinstance(link.get("name"), str)
     }
+    missing = [asset for asset in assets if asset.name not in attached]
 
-    for asset in assets:
-        if asset.name in attached:
-            continue
+    def upload_one(asset: Path) -> None:
+        with attached_lock:
+            if asset.name in attached:
+                return
         for attempt in range(1, max_attempts + 1):
             proc = _run(
                 ["glab", "release", "upload", tag, str(asset)],
@@ -811,18 +947,21 @@ def _publish_gitlab_release(
                 runner=runner,
             )
             if proc.returncode == 0:
-                attached.add(asset.name)
-                break
+                with attached_lock:
+                    attached.add(asset.name)
+                return
             try:
-                attached = {
+                refreshed = {
                     link["name"]
                     for link in _gitlab_release_links(root, tag, runner=runner)
                     if isinstance(link, dict) and isinstance(link.get("name"), str)
                 }
+                with attached_lock:
+                    attached.update(refreshed)
+                    if asset.name in attached:
+                        return
             except ReleaseError:
                 pass
-            if asset.name in attached:
-                break
             if attempt == max_attempts:
                 detail = (proc.stderr or proc.stdout or "").strip()
                 suffix = f": {detail}" if detail else ""
@@ -832,17 +971,26 @@ def _publish_gitlab_release(
                 )
             sleep_fn(2 * attempt)
 
+    if max_workers > 1 and len(missing) > 1:
+        with concurrent.futures.ThreadPoolExecutor(max_workers=min(max_workers, len(missing))) as pool:
+            futures = [pool.submit(upload_one, asset) for asset in missing]
+            for fut in concurrent.futures.as_completed(futures):
+                fut.result()
+    else:
+        for asset in missing:
+            upload_one(asset)
+
     if not assets:
         return
     links = _gitlab_release_links(root, tag, runner=runner)
     expected = {asset.name for asset in assets}
     names = [link.get("name") for link in links if isinstance(link, dict)]
     if len(names) != len(expected) or set(names) != expected:
-        missing = sorted(expected - set(names))
+        missing_names = sorted(expected - set(names))
         extra = sorted(n for n in set(names) - expected if isinstance(n, str))
         raise ReleaseError(
             f"GitLab release {tag} asset mismatch: count={len(names)}, expected={len(expected)}, "
-            f"missing={missing}, extra={extra}"
+            f"missing={missing_names}, extra={extra}"
         )
     prefix = f"{GITLAB_PROJECT_URL}/-/releases/{tag}/downloads/"
     for link in links:
@@ -857,7 +1005,7 @@ def _publish_gitlab_release(
             )
 
 
-def _parse_github_assets(stdout: str, tag: str) -> set[str]:
+def _parse_github_release(stdout: str, tag: str) -> tuple[set[str], bool]:
     try:
         data = json.loads(stdout)
     except json.JSONDecodeError as err:
@@ -867,7 +1015,13 @@ def _parse_github_assets(stdout: str, tag: str) -> set[str]:
     assets = data.get("assets", [])
     if not isinstance(assets, list):
         raise ReleaseError(f"unexpected GitHub release assets payload for {tag}")
-    return {a["name"] for a in assets if isinstance(a, dict) and isinstance(a.get("name"), str)}
+    names = {a["name"] for a in assets if isinstance(a, dict) and isinstance(a.get("name"), str)}
+    return names, bool(data.get("isDraft", False))
+
+
+def _parse_github_assets(stdout: str, tag: str) -> set[str]:
+    names, _ = _parse_github_release(stdout, tag)
+    return names
 
 
 def _github_release_assets(
@@ -897,21 +1051,36 @@ def _publish_github_release(
     max_attempts: int = GITHUB_UPLOAD_ATTEMPTS,
 ) -> None:
     view = _run(
-        ["gh", "release", "view", tag, "--repo", GITHUB_REPO, "--json", "assets"],
+        ["gh", "release", "view", tag, "--repo", GITHUB_REPO, "--json", "assets,isDraft"],
         cwd=root,
         capture=True,
         check=False,
         runner=runner,
     )
+    created_draft = False
+    is_draft = False
     if view.returncode != 0:
         _run(
-            ["gh", "release", "create", tag, "--repo", GITHUB_REPO, "--title", tag, "--notes-file", str(gh_notes_file)],
+            [
+                "gh",
+                "release",
+                "create",
+                tag,
+                "--draft",
+                "--repo",
+                GITHUB_REPO,
+                "--title",
+                tag,
+                "--notes-file",
+                str(gh_notes_file),
+            ],
             cwd=root,
             runner=runner,
         )
         present: set[str] = set()
+        created_draft = True
     else:
-        present = _parse_github_assets(view.stdout, tag)
+        present, is_draft = _parse_github_release(view.stdout, tag)
 
     missing = [asset for asset in assets if asset.name not in present]
     for start in range(0, len(missing), batch_size):
@@ -945,14 +1114,20 @@ def _publish_github_release(
                 )
             sleep_fn(2 * attempt)
 
-    if not assets:
-        return
-    final_assets = _github_release_assets(root, tag, runner=runner)
-    expected = {asset.name for asset in assets}
-    if not expected.issubset(final_assets) or final_assets != expected:
-        raise ReleaseError(
-            f"GitHub release {tag} on {GITHUB_REPO} asset mismatch: count={len(final_assets)}, "
-            f"missing={sorted(expected - final_assets)}, extra={sorted(final_assets - expected)}"
+    if assets:
+        final_assets = _github_release_assets(root, tag, runner=runner)
+        expected = {asset.name for asset in assets}
+        if not expected.issubset(final_assets) or final_assets != expected:
+            raise ReleaseError(
+                f"GitHub release {tag} on {GITHUB_REPO} asset mismatch: count={len(final_assets)}, "
+                f"missing={sorted(expected - final_assets)}, extra={sorted(final_assets - expected)}"
+            )
+
+    if created_draft or is_draft:
+        _run(
+            ["gh", "release", "edit", tag, "--repo", GITHUB_REPO, "--draft=false", "--latest"],
+            cwd=root,
+            runner=runner,
         )
 
 
@@ -966,12 +1141,18 @@ def publish_release(
     runner: Callable[..., subprocess.CompletedProcess[str]] = subprocess.run,
     sleep_fn: Callable[[float], None] = time.sleep,
 ) -> None:
-    """Publish wiki, GitLab release via glab (sequential uploads), and GitHub mirror release via gh."""
+    """Publish wiki, GitLab release via glab (parallel uploads), and atomic draft-first GitHub mirror release."""
     tag = f"v{version}"
     if dry_run:
         print(f"[dry-run] WIKI_REMOTE={WIKI_REMOTE} bash scripts/publish_wiki.sh {tag}")
-        print(f"[dry-run] glab release create/upload {tag} --name {tag} ({len(assets)} assets, sequential)")
-        print(f"[dry-run] gh release create/upload {tag} --repo {GITHUB_REPO} --title {tag} ({len(assets)} assets, batches of {GITHUB_UPLOAD_BATCH_SIZE})")
+        print(
+            f"[dry-run] glab release create/upload {tag} --name {tag} "
+            f"({len(assets)} assets, {GITLAB_UPLOAD_WORKERS} workers)"
+        )
+        print(
+            f"[dry-run] gh release create --draft / upload / edit --draft=false --latest {tag} "
+            f"--repo {GITHUB_REPO} ({len(assets)} assets, batches of {GITHUB_UPLOAD_BATCH_SIZE})"
+        )
         return
 
     _run(
@@ -1010,6 +1191,21 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--dry-run", action="store_true", help="Validate and print steps without building or publishing")
     parser.add_argument("--skip-build", action="store_true", help="Skip cargo/launcher builds and package existing artifacts")
     parser.add_argument("--no-plugins", action="store_true", help="Skip collecting local plugin DLLs into out-dir")
+    parser.add_argument(
+        "--allow-missing-plugins",
+        action="store_true",
+        help="Continue if gguf-runtime, lang-cpp, or Vulkan build fails instead of failing closed",
+    )
+    parser.add_argument(
+        "--smoke-test",
+        action="store_true",
+        help="Run installer/smoke-test.ps1 -KeepInstalled after building the Windows installer",
+    )
+    parser.add_argument(
+        "--install-local",
+        action="store_true",
+        help="Rotate and install the just-built binaries locally without recompiling",
+    )
     parser.add_argument("--skip-publish", action="store_true", help="Skip wiki, GitLab, and GitHub publishing")
     parser.add_argument(
         "--out-dir",
@@ -1031,7 +1227,15 @@ def main(argv: Sequence[str] | None = None) -> int:
         if args.skip_build:
             print("skipping build (--skip-build)")
         else:
-            build_artifacts(ROOT, version, out_dir, dry_run=args.dry_run)
+            build_artifacts(
+                ROOT,
+                version,
+                out_dir,
+                dry_run=args.dry_run,
+                allow_missing_plugins=args.allow_missing_plugins,
+                smoke_test=args.smoke_test,
+                install_local_after=args.install_local,
+            )
 
         if not args.no_plugins:
             collect_local_plugin_dlls(out_dir, dry_run=args.dry_run)
