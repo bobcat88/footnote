@@ -1408,6 +1408,91 @@ fn user_prompt_pipelines_recall_and_skills_over_one_daemon_connection() {
     assert!(s_err.is_none());
 }
 
+#[test]
+fn skills_suggest_args_bounds_query_project_and_seen() {
+    let s = Settings {
+        models: vec!["bge".into()],
+        ..Default::default()
+    };
+
+    // Short prompt passes through trimmed verbatim.
+    let short = skills_suggest_args(&s, "  fix hook bounds  ", "proj", &["s1".into()]);
+    assert_eq!(short["query"], "fix hook bounds");
+    assert_eq!(short["project"], "proj");
+    assert_eq!(short["seen"], json!(["s1"]));
+    assert_eq!(short["model"], json!(["bge"]));
+
+    // Long prompt with multibyte UTF-8 straddling byte 512.
+    let long_utf8 = format!("{}é{}", "a".repeat(250), "é".repeat(200));
+    let long_project = "é".repeat(120); // 240 bytes
+    let mut seen: Vec<String> = (0..70).map(|i| format!("skill-{i}")).collect();
+    seen.insert(0, String::new());
+    seen.insert(1, "x".repeat(201));
+    let bounded = skills_suggest_args(&s, &long_utf8, &long_project, &seen);
+    let q = bounded["query"].as_str().unwrap();
+    assert!(q.len() <= 512);
+    assert!(q.is_char_boundary(q.len()));
+    let proj = bounded["project"].as_str().unwrap();
+    assert!(proj.len() <= 200);
+    assert!(proj.is_char_boundary(proj.len()));
+    let seen_out = bounded["seen"].as_array().unwrap();
+    assert_eq!(seen_out.len(), 64);
+    assert!(seen_out.iter().all(|v| {
+        let s = v.as_str().unwrap();
+        !s.is_empty() && s.len() <= 200
+    }));
+
+    // Wrapper boilerplate: extracts real user_request (lowercase & uppercase, last block wins).
+    let boilerplate = "header ".repeat(100);
+    let wrapped_lower = format!(
+        "<t3_code_instructions>{boilerplate}</t3_code_instructions>\n<user_request>first</user_request>\n<user_request>  real task lower  </user_request>"
+    );
+    let args_lower = skills_suggest_args(&s, &wrapped_lower, "proj", &[]);
+    assert_eq!(args_lower["query"], "real task lower");
+
+    let wrapped_upper = format!(
+        "<t3_code_instructions>{boilerplate}</t3_code_instructions>\n<USER_REQUEST>  real task upper  </USER_REQUEST>"
+    );
+    let args_upper = skills_suggest_args(&s, &wrapped_upper, "proj", &[]);
+    assert_eq!(args_upper["query"], "real task upper");
+
+    // Unclosed tag falls back safely to bounded prompt.
+    let unclosed = format!("<user_request>{}", "z".repeat(700));
+    let args_unclosed = skills_suggest_args(&s, &unclosed, "proj", &[]);
+    assert!(args_unclosed["query"].as_str().unwrap().len() <= 512);
+}
+
+#[test]
+fn recall_args_bounds_query_project_and_anchors() {
+    let s = Settings {
+        models: vec!["bge".into()],
+        infer_tags: true,
+        ..Default::default()
+    };
+
+    let long_query = "é".repeat(300); // 600 bytes
+    let long_project = "é".repeat(120); // 240 bytes
+    let mut anchors: Vec<String> = (0..40).map(|i| format!("sym_{i}")).collect();
+    anchors.insert(0, String::new());
+    anchors.insert(1, "a".repeat(201));
+
+    let args = recall_args(&s, &long_project, &long_query, &anchors, 8);
+    let q = args["query"].as_str().unwrap();
+    assert!(q.len() <= 512);
+    assert!(q.is_char_boundary(q.len()));
+    let proj = args["project"].as_str().unwrap();
+    assert!(proj.len() <= 200);
+    assert!(proj.is_char_boundary(proj.len()));
+    assert_eq!(args["limit"], 8);
+    assert_eq!(args["infer_tags"], true);
+    let out_anchors = args["anchors"].as_array().unwrap();
+    assert_eq!(out_anchors.len(), 32);
+    assert!(out_anchors.iter().all(|v| {
+        let a = v.as_str().unwrap();
+        !a.is_empty() && a.len() <= 200
+    }));
+}
+
 #[cfg(feature = "library")]
 #[test]
 fn external_shell_commands_are_classified() {
