@@ -34,6 +34,8 @@ import {
   X,
 } from "lucide-react";
 import ActivityWeek from "./ActivityWeek.jsx";
+import Sidebar from "./Sidebar.jsx";
+import Overview, { Problem } from "./Overview.jsx";
 import { buildRailKpis, nextRailKpiId } from "./railKpi.js";
 import { AGENTS, footnote, footnoteRecent, SUMMARY_FRESH_MS, getQuickPaletteHotkey, inApp, installUpdate, load, mb, num, openCodex, openSupport, pollVisible, reportReady, setLastRoute, setQuickPaletteHotkey, shortDate, showPalette, switchTo } from "./data.js";
 import {
@@ -59,10 +61,10 @@ const ReviewInbox = lazy(() => import("./ReviewInbox.jsx"));
 const Search = lazy(() => import("./Search.jsx"));
 const Skills = lazy(() => import("./Skills.jsx"));
 const Usage = lazy(() => import("./Usage.jsx"));
-const ProjectsScreen = lazy(() => import("./Screens.jsx").then((m) => ({ default: m.Projects })));
-const Models = lazy(() => import("./Screens.jsx").then((m) => ({ default: m.Models })));
+const ProjectsScreen = lazy(() => import("./Projects.jsx"));
+const Models = lazy(() => import("./Models.jsx"));
 const Plugins = lazy(() => import("./Plugins.jsx"));
-const ActivityScreen = lazy(() => import("./Screens.jsx").then((m) => ({ default: m.Activity })));
+const ActivityScreen = lazy(() => import("./Activity.jsx"));
 const ProjectCard = lazy(() => import("./ProjectCard.jsx"));
 
 const ALL_SCOPES = ["status", "projects", "activity"];
@@ -343,7 +345,7 @@ export default function App() {
 
 /** Options, from the gear at the foot of the sidebar: the palette (both windows follow it), the opt-in global Quick
  * Palette shortcut (off by default), the version, and help. */
-function Options({ version }) {
+export function Options({ version }) {
   const [palette, choose] = usePalette();
   const [hotkey, setHotkey] = useState({ enabled: false, registered: false, supported: true, shortcut: "Ctrl+Shift+Space", locked: false, reason: null, error: null, unknown: false });
   const [hkBusy, setHkBusy] = useState(false);
@@ -411,7 +413,7 @@ function Options({ version }) {
         <div className="swatches" role="radiogroup" aria-label="Palette">
           {PALETTES.map((p) => (
             <button key={p.id} type="button" role="radio" aria-checked={palette === p.id} aria-label={p.name} className="swatch"
-              onClick={() => choose(p.id)} style={{ background: `linear-gradient(135deg, ${p.sw[0]} 50%, ${p.sw[1]} 50%)` }}>
+              data-swatch={p.id} onClick={() => choose(p.id)}>
               {palette === p.id && <Check size={13} strokeWidth={2.6} aria-hidden="true" />}
             </button>
           ))}
@@ -498,7 +500,7 @@ const bold = (t) => t.split(/\*\*(.+?)\*\*/g).map((part, i) => (i % 2 ? <b key={
  * on hover when one is newer, a ring while it downloads and verifies, then "restart to update", which installs without
  * any window and reopens Footnote. It checks at start and every six hours (unless `launcher.update_check` is off): one request
  * to GitLab's releases, nothing sent. Clicking the button always checks. */
-function Updater({ version }) {
+export function Updater({ version }) {
   const [u, setU] = useState({ state: "idle" }); // idle | checking | current | available | downloading | ready | installing | error
   const check = useCallback(() => {
     setU((x) => (holdsUpdate(x.state) ? x : { ...x, state: "checking" }));
@@ -661,396 +663,3 @@ const RAIL_KPI_ICON = {
   graphs: GitFork,
   dirty: GitCommitHorizontal,
 };
-
-function RailKpiBubble({ status, projects }) {
-  const kpis = buildRailKpis(status, projects);
-  const [kpiId, setKpiId] = useState(() => {
-    try {
-      return localStorage.getItem(RAIL_KPI_KEY) || "memories";
-    } catch {
-      return "memories";
-    }
-  });
-  const kpi = kpis.find((x) => x.id === kpiId) ?? kpis[0];
-  const Icon = RAIL_KPI_ICON[kpi.id] ?? Brain;
-  const cycle = () => {
-    const next = nextRailKpiId(kpis, kpi.id);
-    setKpiId(next);
-    try {
-      localStorage.setItem(RAIL_KPI_KEY, next);
-    } catch {
-      /* ignore: localStorage unavailable */
-    }
-  };
-  return (
-    <div className="rail-kpi-wrap">
-      <Tip tip={`${kpi.detail} · Click to switch`} side="right">
-        <button
-          type="button"
-          className={`rail-kpi stat${kpi.tone === "bad" ? " bad" : " on"} tone-${kpi.tone}`}
-          onClick={cycle}
-          aria-label={`${kpi.detail}. Click to switch KPI`}
-        >
-          <span className="stat-ic" aria-hidden="true">
-            <Icon size={13} strokeWidth={1.9} />
-          </span>
-          <b className="rail-kpi-val">{kpi.value}</b>
-        </button>
-      </Tip>
-    </div>
-  );
-}
-
-function Sidebar({ status, projects, inboxCounts, screen, go, collapsed }) {
-  const memory = status?.products?.memory;
-  const library = status?.products?.library;
-  const code = status?.products?.code;
-  const models = status?.models?.models ?? [];
-  const onDisk = models.reduce((sum, m) => sum + (m.installed ? m.bytes ?? 0 : 0), 0);
-  const badge = (text, product) => (
-    <span className="n">
-      {text}
-      {product !== undefined && <span className={live(product) ? "dot" : "dot off"} />}
-    </span>
-  );
-  const item = (name, Icon, label, extra, tipText, hasPip = false) => {
-    const btn = (
-      <button
-        key={name}
-        type="button"
-        className="item"
-        aria-current={screen === name ? "page" : undefined}
-        aria-label={collapsed ? (typeof label === "string" ? label : tipText) : undefined}
-        onClick={() => go(name)}
-      >
-        <Icon size={collapsed ? 16 : 15} strokeWidth={1.75} className="nav-ic" aria-hidden="true" />
-        {collapsed ? (
-          <>
-            <span className="sr-only">{typeof label === "string" ? label : tipText}</span>
-            {hasPip && <span className="inbox-rail-pip" aria-hidden="true" />}
-          </>
-        ) : (
-          <>
-            <span className="nav-lbl">{label}</span>
-            {extra}
-          </>
-        )}
-      </button>
-    );
-    return collapsed ? <Tip key={name} tip={tipText || label} side="right">{btn}</Tip> : btn;
-  };
-
-  const renderItem = (entry) => {
-    switch (entry.id) {
-      case "overview":
-        return item("overview", LayoutDashboard, entry.label);
-      case "search":
-        return item("search", SearchIcon, entry.label, <span className="n kbd">Ctrl K</span>, "Search (Ctrl+K)");
-      case "code":
-        return item(
-          "code",
-          GitFork,
-          entry.label,
-          badge(graphs(code?.graphs), code),
-          code?.graphs !== undefined ? `Code · ${graphs(code.graphs)}` : "Code",
-        );
-      case "library":
-        return item(
-          "library",
-          BookOpen,
-          entry.label,
-          badge(library?.corpora ? num(library.corpora.length) : "", library),
-          library?.corpora ? `Library · ${num(library.corpora.length)}` : "Library",
-        );
-      case "inbox": {
-        const total = inboxCounts?.total ?? 0;
-        const tip = inboxCounts ? `Review Inbox · ${num(total)} pending` : "Review Inbox";
-        const extra = (
-          <span className={`n${total > 0 ? " inbox-cnt" : ""}`}>
-            {inboxCounts ? num(total) : ""}
-            <span className={total > 0 ? "dot inbox-dot warn" : "dot inbox-dot"} aria-hidden="true" />
-          </span>
-        );
-        return item("inbox", Inbox, entry.label, extra, tip, total > 0);
-      }
-      case "memory":
-        return item(
-          "memory",
-          Brain,
-          entry.label,
-          badge(memory ? num(memory.memories) : "", memory),
-          memory ? `Memory · ${num(memory.memories)}` : "Memory",
-        );
-      case "skills":
-        return item("skills", Sparkles, entry.label);
-      case "usage":
-        return item("usage", BarChart3, entry.label);
-      case "activity":
-        return item("activity", ActivityIcon, entry.label);
-      case "models":
-        return item(
-          "models",
-          Cpu,
-          entry.label,
-          <span className="n">{status ? `${models.filter((m) => m.installed).length} / ${models.length}` : ""}</span>,
-          status ? `Models · ${models.filter((m) => m.installed).length} / ${models.length}` : "Models",
-        );
-      case "plugins":
-        return item("plugins", Plug, entry.label);
-      case "projects":
-        return item(
-          "projects",
-          FolderGit2,
-          entry.label,
-          <span className="n">{projects ? num(projects.projects.length) : ""}</span>,
-          projects ? `Projects · ${num(projects.projects.length)}` : "Projects",
-        );
-      default:
-        return null;
-    }
-  };
-
-  const setupMain = SETUP_ITEMS.filter((s) => s.id !== "enterprise");
-  const enterpriseItem = SETUP_ITEMS.find((s) => s.id === "enterprise");
-
-  return (
-    <aside className={`side${collapsed ? " collapsed" : ""}`}>
-      <div className="side-scroll">
-        {NAV_GROUPS.map((group) => (
-          <div key={group.id}>
-            <h2 className="grp" aria-hidden={collapsed || undefined}>{group.label}</h2>
-            <nav className="nav" aria-label={group.label}>
-              {group.items.map(renderItem)}
-            </nav>
-          </div>
-        ))}
-        {collapsed && <RailKpiBubble status={status} projects={projects} />}
-      </div>
-      <div className="side-setup">
-        <h2 className="grp" aria-hidden={collapsed || undefined}>Setup</h2>
-        <nav className="nav" aria-label="Setup">
-          {setupMain.map(renderItem)}
-        </nav>
-        {/* Last before the footer and etched into the rail: an invitation to look, not a sales banner. */}
-        {enterpriseItem && (
-          <nav className="nav ent-cta" aria-label={enterpriseItem.label}>
-            {collapsed
-              ? item("enterprise", Building2, enterpriseItem.label, null, `${enterpriseItem.label} · ${enterpriseItem.subtitle}`)
-              : item(
-                  "enterprise",
-                  Building2,
-                  <span className="ent-t"><b>{enterpriseItem.label}</b><small>{enterpriseItem.subtitle}</small></span>,
-                  <span className="n" aria-hidden="true">›</span>,
-                )}
-          </nav>
-        )}
-      </div>
-      <div className="foot">
-        <Options version={status?.version} />
-        {!collapsed && (
-          <span className="foot-txt">
-            <span>Free and open source</span>
-            {onDisk > 0 && <span className="mono">{mb(onDisk)} of models</span>}
-          </span>
-        )}
-        <Updater version={status?.version} />
-      </div>
-    </aside>
-  );
-}
-
-/** Once after Footnote reopens on another version: agents keep their running MCP server (the old binary, set aside by the
- * installer) until they restart, so the note names the connected agents to restart. Remembered in this window's storage. */
-function useUpdatedNote(status) {
-  const version = status?.version;
-  useEffect(() => {
-    if (!version) return;
-    let seen = null;
-    try {
-      seen = localStorage.getItem("footnote.version.seen");
-      localStorage.setItem("footnote.version.seen", version);
-    } catch {
-      return; // no storage: no way to tell a new version from a first start
-    }
-    if (!seen || seen === version) return;
-    const agents = (status.products?.memory?.agents ?? []).filter((a) => a.mcp_server).map((a) => AGENTS[a.agent] ?? a.agent);
-    toast(
-      `Updated to ${version}. Restart ${agents.length ? agents.join(", ") : "your agents"} to load the new MCP server; hooks use it already.`,
-      "ok",
-      { sticky: true },
-    );
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [version]);
-}
-
-/** A product is live when it is in this build and switched on (the dot beside its name). */
-const live = (p) => p !== undefined && p.built !== false && p.enabled !== false;
-
-const graphs = (n) => (n === undefined ? "" : n === 1 ? "1 graph" : `${num(n)} graphs`);
-
-function Overview({ status, projects, activity, refresh, go }) {
-  const p = status?.products;
-  const memory = p?.memory;
-  const code = p?.code;
-  const sw = (key, title) => ({ product: key, title, built: p?.[key]?.built, enabled: p?.[key]?.enabled !== false, refresh });
-  const recent = (projects?.projects ?? []).filter((x) => x.exists).slice(0, 6);
-  return (
-    <div className="body overview-grid">
-      <div className="overview-main">
-        <div className="row">
-          <Card {...sw("memory", "Memory")} big={memory && (memory.built === false ? "–" : num(memory.memories))}
-            sub={memory && (memory.built === false ? "" : `${num(memory.saved_last_7_days)} saved · ${num(memory.recalls_last_7_days)} recalls in 7 days`)} />
-          <Card {...sw("library", "Library")} big={p && (p.library?.built ? (p.library.enabled === false ? "Off" : "On") : "–")}
-            sub={p && (p.library?.built ? "Your folders and docs, searched by any agent" : "")} />
-          <Card {...sw("code", "Code")} big={code && (code.built ? num(code.graphs) : "–")}
-            sub={code && (!code.built ? "" : `project ${code.graphs === 1 ? "graph" : "graphs"}${code.rust_indexer ? " · rust-analyzer found" : ""}`)} />
-        </div>
-        <div className="bar">
-          <h2 className="section">Projects agents worked in</h2>
-          {projects?.projects?.length > recent.length && (
-            <button type="button" className="help-link" style={{ marginLeft: "auto" }} onClick={() => go("projects")}>
-              All {num(projects.projects.length)} projects
-            </button>
-          )}
-        </div>
-        {!projects ? <span className="skel" /> : recent.length === 0 ? (
-          <p className="empty">No project yet. A project appears here when an agent starts a session in it.</p>
-        ) : (
-          <div className="mini-projects">
-            <Suspense fallback={<span className="skel" />}>
-              {recent.map((x) => <ProjectCard key={x.path} p={x} refresh={refresh} />)}
-            </Suspense>
-          </div>
-        )}
-        <h2 className="section">Agents</h2>
-        <Agents list={memory?.agents} loading={!status} refresh={refresh} />
-      </div>
-      <ActivityWeek activity={activity} />
-    </div>
-  );
-}
-
-/** A product card. Its switch is the product's on/off setting (`footnote config set <product>.enabled`): off, agents lose its
- * tools at once and Memory's hook goes quiet; nothing is deleted. A company policy can refuse the change; its reason is shown. */
-function Card({ product, title, built, enabled, refresh, big, sub }) {
-  const [busy, setBusy] = useState(false);
-  const [error, setError] = useState(null);
-  const known = built !== undefined;
-  const flip = async () => {
-    setBusy(true);
-    setError(null);
-    try {
-      await footnote("config", "set", `${product}.enabled`, String(!enabled));
-      await refresh(["status"]);
-    } catch (e) {
-      setError(String(e));
-    } finally {
-      setBusy(false);
-    }
-  };
-  return (
-    <section className={`card sq lit${known && (!built || !enabled) ? " muted" : ""}`}>
-      <h2>
-        <span className={known && built && enabled ? "dot" : "dot off"} />
-        {title}
-        {known && (built ? (
-          <Switch checked={enabled} label={`${title} on`} onChange={flip} disabled={busy} />
-        ) : (
-          <span className="state">Not in this build</span>
-        ))}
-      </h2>
-      {big === undefined ? <span className="skel big" /> : <div className="big">{big}</div>}
-      {sub === undefined ? <span className="skel" /> : (
-        <div className="sub">{known && built && !enabled ? "Off: agents get none of its tools. Nothing is deleted." : sub}</div>
-      )}
-      {error && <div className="sub warn" role="alert">{error}</div>}
-    </section>
-  );
-}
-
-/** Each agent as a glass chip: green when Memory's hooks and MCP server are both connected, amber when one is missing,
- * red when both are. The repair button reconnects the selected agent. */
-function Agents({ list, loading, refresh }) {
-  const [busy, setBusy] = useState(false);
-  if (loading) return <span className="skel" />;
-  if (!list?.length)
-    return (
-      <p className="empty">
-        No agent connected. Run <code>footnote install --memory</code> to connect Claude Code, Codex and others.
-      </p>
-    );
-  const repair = async (agent, name) => {
-    setBusy(true);
-    try {
-      await footnote("install", "--memory", "--agent", agent);
-      toast(`Reconnected ${name}. Restart it to load the hooks.`);
-      await refresh?.(["status"]);
-    } catch (e) {
-      toast(String(e), "warn");
-    } finally {
-      setBusy(false);
-    }
-  };
-  const pict = (on, Icon, what) => (
-    <Tip tip={`${what}: ${on ? "connected" : "missing"}`}>
-      <span className={`stat idle${on ? " on" : " miss"}`} role="img" aria-label={`${what} ${on ? "connected" : "missing"}`} tabIndex={0}>
-        <span className="stat-ic"><Icon size={13} strokeWidth={1.9} /></span>
-      </span>
-    </Tip>
-  );
-  return (
-    <div className="agents">
-      {list.map((a) => {
-        const name = AGENTS[a.agent] ?? a.agent;
-        const missing = [!a.hooks && "hooks", !a.mcp_server && "MCP server"].filter(Boolean);
-        const health = missing.length === 0 ? (a.hooks_untrusted ? "part" : "ok") : missing.length === 1 ? "part" : "off";
-        return (
-          <div key={a.agent} className={`agent surface sq lit ${health}`}>
-            <b>{name}</b>
-            {a.hooks && a.hooks_untrusted ? (
-              <Tip tip={`${name} has not trusted Footnote's hooks yet, so it skips them: no memories and no lean commands. Click to open ${name}: it lists the hooks that need review at start; trust Footnote's.`}>
-                <button type="button" className="stat idle warn" onClick={() => openCodex().catch((e) => toast(String(e), "warn"))}
-                  aria-label={`Memory hooks not trusted by ${name}. Open ${name} to review and trust them`}>
-                  <span className="stat-ic"><Webhook size={13} strokeWidth={1.9} /></span>
-                </button>
-              </Tip>
-            ) : pict(a.hooks, Webhook, "Memory hooks")}
-            {pict(a.mcp_server, Plug, "MCP server")}
-            {missing.length > 0 && (
-              <Tip tip={busy ? "Reconnecting…" : `Reconnect: install the missing ${missing.join(" and ")} for ${name}`}>
-                <button type="button" className="ic-btn fix" disabled={busy} onClick={() => repair(a.agent, name)}
-                  aria-label={`Reconnect ${name}: install the missing ${missing.join(" and ")}`}>
-                  {busy ? <RefreshCw size={14} strokeWidth={1.9} className="spin" /> : <Wrench size={14} strokeWidth={1.9} />}
-                </button>
-              </Tip>
-            )}
-          </div>
-        );
-      })}
-    </div>
-  );
-}
-
-function Problem({ error, retry }) {
-  const missing = error === "ENGINE_MISSING";
-  return (
-    <div className="body">
-      <div className="msg" role="alert">
-        <h2>{missing ? "The Footnote engine was not found" : "Footnote could not read its data"}</h2>
-        {missing ? (
-          <p>
-            Install <code>footnote</code>, or set <code>FOOTNOTE_BIN</code> to its path, then try again.
-          </p>
-        ) : (
-          <p className="mono">{error}</p>
-        )}
-        <div className="actions">
-          {missing && (
-            <button type="button" className="btn primary" onClick={() => openSupport("install")}>Get Footnote</button>
-          )}
-          <button type="button" className="btn" onClick={retry}>Try again</button>
-        </div>
-      </div>
-    </div>
-  );
-}

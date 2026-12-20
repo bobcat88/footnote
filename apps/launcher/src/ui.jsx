@@ -497,11 +497,11 @@ export function Toasts() {
 
 /** The five palettes. Afterglow is the family's own; the others are for taste and light rooms. */
 export const PALETTES = [
-  { id: "afterglow", name: "Afterglow", sw: ["#09120b", "#5fd3c3"] },
-  { id: "graphite", name: "Graphite", sw: ["#0b0b0e", "#4ea1ff"] },
-  { id: "midnight", name: "Midnight", sw: ["#0f0d1a", "#a78bfa"] },
-  { id: "ember", name: "Ember", sw: ["#140d0a", "#ff9f5a"] },
-  { id: "daylight", name: "Daylight", sw: ["#eceff3", "#0a66d6"] },
+  { id: "afterglow", name: "Afterglow" },
+  { id: "graphite", name: "Graphite" },
+  { id: "midnight", name: "Midnight" },
+  { id: "ember", name: "Ember" },
+  { id: "daylight", name: "Daylight" },
 ];
 
 const KEY = "footnote.palette";

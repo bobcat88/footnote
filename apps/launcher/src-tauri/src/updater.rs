@@ -1,0 +1,250 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright 2026 Johan P. Part of Footnote, https://gitlab.com/johanproust/footnote.
+
+use crate::engine::{run_footnote, stop_install};
+use crate::external::{WindowsSystemTool, paths_match};
+use crate::hotkey::{HOTKEY_OPERATION_LOCK, disable_global_hotkey};
+use crate::memory_capture::launcher_state_dir;
+use crate::windows::{MAIN_ONLY, QUIT_REQUESTED, RESTART_REQUESTED, request_quit, require_window};
+use serde_json::Value;
+use std::path::{Path, PathBuf};
+use std::process::Command;
+use std::sync::Mutex;
+use std::sync::atomic::Ordering;
+use std::time::Duration;
+
+pub(crate) static UPDATE_LOCK: Mutex<()> = Mutex::new(());
+
+pub(crate) fn installer_in_updates(installer: &Path, state: &Path) -> bool {
+    installer
+        .parent()
+        .is_some_and(|parent| paths_match(parent, &state.join("updates")))
+}
+
+/// Restart to update (22 Nov 2026): the page has already had the engine download and verify the installer
+/// (`update --download`), so asking again returns the same verified file at once. This runs it with no window at all,
+/// closes Footnote so its files can be replaced (the installer also stops the launcher and sets aside a `footnote.exe` an
+/// agent still runs), and starts Footnote again when the installer is done. The path comes from the engine, never from
+/// the page.
+#[tauri::command]
+pub(crate) async fn install_update(
+    window: tauri::WebviewWindow,
+    app: tauri::AppHandle,
+) -> Result<Value, String> {
+    require_window(&window, MAIN_ONLY)?;
+    tauri::async_runtime::spawn_blocking(move || {
+        // The guard is leaked on success: the lock stays latched across the installer run and the quit, so a second
+        // click cannot start another installer before the process exits. A failure drops it and lets the user retry.
+        let guard = UPDATE_LOCK
+            .try_lock()
+            .map_err(|_| "an update is already in progress")?;
+        if !cfg!(windows) {
+            return Err(
+                "in-app updates install the Windows installer; elsewhere run footnote-installer.sh"
+                    .into(),
+            );
+        }
+        let got = run_footnote(vec!["update".into(), "--download".into()])?;
+        if got["up_to_date"] == true {
+            return Ok(got);
+        }
+        let installer = PathBuf::from(
+            got["installer"]
+                .as_str()
+                .ok_or("the engine named no installer")?,
+        );
+        let name = installer
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_default();
+        let in_updates = installer_in_updates(&installer, &launcher_state_dir()?);
+        if !(installer.is_file()
+            && in_updates
+            && name.starts_with("Footnote-Setup-")
+            && name.ends_with("-x64.exe"))
+        {
+            return Err(format!("not a Footnote installer: {}", installer.display()));
+        }
+        run_installer(&installer)?;
+        std::mem::forget(guard);
+        // Leave a moment for the reply to reach the page, then free the launcher's files for the installer.
+        std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_millis(600));
+            request_quit(&app);
+        });
+        Ok(got)
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+#[cfg(any(windows, test))]
+pub(crate) const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+#[cfg(any(windows, test))]
+pub(crate) const INSTALLER_PATH_ENV: &str = "FOOTNOTE_INSTALLER_PATH";
+#[cfg(any(windows, test))]
+pub(crate) const LAUNCHER_PATH_ENV: &str = "FOOTNOTE_LAUNCHER_PATH";
+#[cfg(any(windows, test))]
+pub(crate) const INSTALLER_SCRIPT: &str = "Start-Process -FilePath $env:FOOTNOTE_INSTALLER_PATH -ArgumentList '/VERYSILENT','/SUPPRESSMSGBOXES','/NORESTART' -Wait; Start-Process -FilePath $env:FOOTNOTE_LAUNCHER_PATH";
+#[cfg(any(windows, test))]
+pub(crate) const INSTALLER_ARGS: [&str; 6] = [
+    "-NoProfile",
+    "-NonInteractive",
+    "-WindowStyle",
+    "Hidden",
+    "-Command",
+    INSTALLER_SCRIPT,
+];
+
+#[cfg(any(windows, test))]
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) struct InstallerCommandSpec {
+    pub(crate) program: PathBuf,
+    pub(crate) args: [&'static str; 6],
+    pub(crate) env: [(&'static str, PathBuf); 2],
+    pub(crate) creation_flags: u32,
+}
+
+pub(crate) fn is_link(p: &std::path::Path) -> bool {
+    let Ok(m) = std::fs::symlink_metadata(p) else {
+        return false;
+    };
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        m.file_attributes() & 0x400 != 0
+    }
+    #[cfg(not(windows))]
+    {
+        m.file_type().is_symlink()
+    }
+}
+
+#[cfg(any(windows, test))]
+pub(crate) fn validate_executable_path_syntax(
+    path: &std::path::Path,
+    label: &str,
+) -> Result<(), String> {
+    let raw = path
+        .to_str()
+        .ok_or_else(|| format!("{label} path must be valid UTF-8"))?;
+    if raw.is_empty() || raw.chars().any(char::is_control) {
+        return Err(format!(
+            "{label} path is empty or contains control characters"
+        ));
+    }
+    if !path.is_absolute() {
+        return Err(format!("{label} path must be absolute"));
+    }
+    if path
+        .components()
+        .any(|c| matches!(c, std::path::Component::ParentDir))
+    {
+        return Err(format!("{label} path cannot contain `..`"));
+    }
+    Ok(())
+}
+
+#[cfg(any(windows, test))]
+pub(crate) fn validate_executable_path(path: &std::path::Path, label: &str) -> Result<(), String> {
+    validate_executable_path_syntax(path, label)?;
+    let abs = std::path::absolute(path).map_err(|e| format!("{label} path invalid: {e}"))?;
+    if path.ancestors().any(is_link) || abs.ancestors().any(is_link) {
+        return Err(format!(
+            "{label} path cannot traverse a symlink or reparse point"
+        ));
+    }
+    let meta = std::fs::symlink_metadata(path)
+        .map_err(|e| format!("{label} path is not accessible: {e}"))?;
+    if !meta.file_type().is_file() {
+        return Err(format!("{label} path must point to a regular file"));
+    }
+    Ok(())
+}
+
+#[cfg(any(windows, test))]
+pub(crate) fn build_installer_command_spec(
+    installer: &std::path::Path,
+    launcher: &std::path::Path,
+) -> Result<InstallerCommandSpec, String> {
+    validate_executable_path_syntax(installer, "installer")?;
+    validate_executable_path_syntax(launcher, "launcher")?;
+    Ok(InstallerCommandSpec {
+        #[cfg(windows)]
+        program: WindowsSystemTool::PowerShell.resolve()?,
+        #[cfg(not(windows))]
+        // Only the command specification tests run here.
+        program: std::env::current_exe().map_err(|e| e.to_string())?,
+        args: INSTALLER_ARGS,
+        env: [
+            (INSTALLER_PATH_ENV, installer.to_path_buf()),
+            (LAUNCHER_PATH_ENV, launcher.to_path_buf()),
+        ],
+        creation_flags: CREATE_NO_WINDOW,
+    })
+}
+
+#[cfg(any(windows, test))]
+pub(crate) fn prepare_installer_command_spec(
+    installer: &std::path::Path,
+    launcher: &std::path::Path,
+) -> Result<InstallerCommandSpec, String> {
+    validate_executable_path(installer, "installer")?;
+    validate_executable_path(launcher, "launcher")?;
+    build_installer_command_spec(installer, launcher)
+}
+
+#[cfg(windows)]
+pub(crate) fn run_installer(installer: &std::path::Path) -> Result<(), String> {
+    use std::os::windows::process::CommandExt;
+    let me = std::env::current_exe().map_err(|e| e.to_string())?;
+    let spec = prepare_installer_command_spec(installer, &me)?;
+    let mut cmd = Command::new(spec.program);
+    cmd.args(spec.args).creation_flags(spec.creation_flags);
+    for (key, value) in &spec.env {
+        cmd.env(key, value);
+    }
+    cmd.spawn().map(drop).map_err(|e| e.to_string())
+}
+
+#[cfg(not(windows))]
+pub(crate) fn run_installer(_: &std::path::Path) -> Result<(), String> {
+    Err("in-app updates install the Windows installer; elsewhere run footnote-installer.sh".into())
+}
+
+pub(crate) fn restart_args(args: &[std::ffi::OsString]) -> Vec<std::ffi::OsString> {
+    args.iter()
+        .skip(1)
+        .filter(|a| *a != "--tray")
+        .cloned()
+        .collect()
+}
+
+/// Cleanly stop any running Footnote daemon/embedding worker, finish any pending GPU add-on removal, and restart the
+/// launcher (#677). Called silently when nothing is running, or after user confirmation when a worker is active.
+#[tauri::command]
+pub(crate) async fn restart_app(
+    window: tauri::WebviewWindow,
+    app: tauri::AppHandle,
+) -> Result<Value, String> {
+    require_window(&window, MAIN_ONLY)?;
+    tauri::async_runtime::spawn_blocking(move || {
+        let got = run_footnote(vec!["gpu".into(), "restart".into()])?;
+        stop_install();
+        {
+            let _guard = HOTKEY_OPERATION_LOCK
+                .lock()
+                .unwrap_or_else(|p| p.into_inner());
+            disable_global_hotkey();
+        }
+        RESTART_REQUESTED.store(true, Ordering::Release);
+        QUIT_REQUESTED.store(true, Ordering::Release);
+        std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(50));
+            app.exit(0);
+        });
+        Ok(got)
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}

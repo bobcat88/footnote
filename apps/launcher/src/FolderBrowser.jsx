@@ -1,152 +1,10 @@
 import { useEffect, useId, useLayoutEffect, useRef, useState } from "react";
-import { Box, ChevronRight, Database, Folder, FolderGit2, FolderPlus, HardDrive, House, Package, X } from "lucide-react";
-import { classifyImportFile } from "./corpora.js";
-import { browseFolders, footnote, mb, num } from "./data.js";
-import { Scroll, Tip, clip, toast } from "./ui.jsx";
-
-// The app's own folder browser instead of the Windows dialog (22 Nov 2026). One level at a time: the drives, then folders by
-// name (a git repository is marked). Add project / Index folder pick the folder you are in; Import model / corpus pick a file.
-
-export default function AddProject({ refresh }) {
-  return (
-    <Browser title="Add a project folder" opener={<><FolderPlus size={15} strokeWidth={2} /> Add project</>} openerClass="add-project"
-      action="Add this folder" acting="Adding…"
-      pick={async (path) => {
-        const r = await footnote("projects", "add", path);
-        toast(`Added ${r?.name ?? path}.`);
-        refresh?.();
-      }} />
-  );
-}
-
-/** Index a local folder offline into the configured or policy corpora directory (#123, #135). */
-export function IndexLocalFolder({ onStart, done, disabled, busy, corporaDir, corporaDirLocked }) {
-  const where = corporaDir ? ` into ${corporaDir}` : "";
-  const tip = busy
-    ? "Indexing local folder…"
-    : `Pick a local folder to index offline${where}${corporaDirLocked ? " (company policy)" : ""}`;
-  return (
-    <Browser
-      title="Index a local folder"
-      opener={
-        <>
-          <span className="stat-ic" aria-hidden="true">
-            <svg className="index-folder-svg" viewBox="0 0 16 16" width="13" height="13" fill="none" stroke="currentColor" strokeWidth="1.55" strokeLinecap="round" strokeLinejoin="round">
-              <path d="M2.2 4.3a1.2 1.2 0 0 1 1.2-1.2h3l1.3 1.4h4.9a1.2 1.2 0 0 1 1.2 1.2v6.1a1.2 1.2 0 0 1-1.2 1.2H3.4a1.2 1.2 0 0 1-1.2-1.2Z" />
-              <g className="g-plus">
-                <path d="M8 6.9v3.6M6.2 8.7h3.6" />
-              </g>
-            </svg>
-          </span>
-          <span>{busy ? "Indexing…" : "Index folder"}</span>
-        </>
-      }
-      openerVariant=""
-      openerClass={`stat index-folder-stat${busy ? " busy" : ""}`}
-      openerLabel={busy ? "Indexing local folder" : "Index a local folder"}
-      openerTip={tip}
-      disabled={disabled || busy}
-      note={`Indexes Markdown, text, PDF, Office and image files locally${where}${corporaDirLocked ? " (company policy)" : ""}. Works completely offline.`}
-      action="Index this folder"
-      acting="Starting…"
-      pick={async (path) => {
-        if (onStart) {
-          onStart(path);
-          return;
-        }
-        const r = await footnote("corpora", "index", path);
-        const total = Number(r?.indexed ?? 0) + Number(r?.unchanged ?? 0);
-        toast(`Indexed ${num(total)} ${total === 1 ? "file" : "files"} from ${r?.name ?? path}.`);
-        done?.(r);
-      }}
-    />
-  );
-}
-
-/** Choose where newly indexed local folder corpora are stored (`library.corpora_dir`, #123). */
-export function ChooseCorporaDir({ currentDir, disabled, onChanged }) {
-  return (
-    <Browser
-      title="Choose corpora storage folder"
-      opener={<><Folder size={13} strokeWidth={1.9} /> Change folder</>}
-      openerClass="btn-sm"
-      disabled={disabled}
-      note={currentDir
-        ? `Folder databases indexed locally will be saved here (currently ${currentDir}).`
-        : "Folder databases indexed locally will be saved in this directory."}
-      action="Use this folder"
-      acting="Saving…"
-      pick={async (path) => {
-        await footnote("config", "set", "library.corpora_dir", path);
-        toast(`Local corpora storage set to ${path}.`);
-        onChanged?.(path);
-      }}
-    />
-  );
-}
-
-/** Attach an existing Footnote `.db` corpus or install a local signed `.fnbundle` (#135). */
-export function ImportCorpus({ done, disabled }) {
-  return (
-    <Browser title="Import a Footnote corpus or bundle"
-      opener={<><Database size={14} strokeWidth={2} /> Import .db / bundle</>}
-      disabled={disabled}
-      extensions={["db", "fnbundle"]}
-      note="Only Footnote-indexed .db corpora and signed .fnbundle files are supported. Arbitrary SQLite databases cannot be read — use Index folder for raw documents."
-      action="Import file" acting="Importing…"
-      pick={async (path) => {
-        const kind = classifyImportFile(path);
-        if (kind === "bundle") {
-          const r = await footnote("docs", "install", path);
-          toast(`Installed ${r?.installed ?? path}${r?.version ? ` (${r.version})` : ""}.`);
-          done?.(r);
-        } else if (kind === "db") {
-          const r = await footnote("corpora", "add", path);
-          toast(`Added ${path.replace(/\\/g, "/").split("/").pop()} to Library.`);
-          done?.(r);
-        } else {
-          throw new Error("Select a Footnote .db corpus or a signed .fnbundle file.");
-        }
-      }} />
-  );
-}
-
-/** Load a GGUF model (#556): the browser shows folders and `.gguf` files; the engine checks and copies the chosen one. A
- * measured model's card opens it too, with its own `opener` and accessible `label`. */
-export function ImportGguf({ done, disabled, opener = "Load a GGUF model…", label }) {
-  return (
-    <Browser title="Load a GGUF model" opener={opener} label={label} disabled={disabled} gguf
-      note="Footnote checks that the file is an embedding model and copies it into its models folder. The original stays where it is."
-      action="Load this model" acting="Checking and copying…"
-      pick={async (path) => {
-        const r = await footnote("models", "import", path);
-        toast(`Loaded ${r?.name ?? path}.`);
-        done?.(r);
-      }} />
-  );
-}
-
-/** Install an engine plugin from a local file (#388), for machines without network access. Nothing is downloaded: the
- * engine checks the file's Ed25519 signature (`<file>.sig` beside it) and SHA-256 before it places the file. */
-export function InstallPluginFile({ id, name, disabled, done }) {
-  return (
-    <Browser title={`Install ${name ?? id} from a file`}
-      opener={<><HardDrive size={13} strokeWidth={1.9} aria-hidden="true" /> From file…</>}
-      openerLabel={`Install ${name ?? id} from a local file`}
-      openerTip="Install from a file on this computer, without network access"
-      disabled={disabled}
-      extensions={["dll", "so", "dylib"]}
-      note="Pick the plugin file from a Footnote release. Its signature must sit beside it as <file>.sig (for example ggml-vulkan.dll.sig) and is picked up automatically. Footnote checks the Ed25519 signature by a pinned release key and the SHA-256 before the file is used; nothing is downloaded."
-      action="Install this file" acting="Checking signature…"
-      pick={async (path) => {
-        const r = await footnote("plugins", "install", id, "--yes", "--from", path);
-        done?.(r, path);
-      }} />
-  );
-}
+import { Box, ChevronRight, Database, Folder, FolderGit2, HardDrive, House, Package, X } from "lucide-react";
+import { browseFolders, mb } from "./data.js";
+import { Scroll, Tip, clip } from "./ui.jsx";
 
 /** The browser dialog. Without `gguf` or `extensions`, the folder you are in is the pick; otherwise the selected file is. */
-function Browser({ title, opener, label, openerLabel, openerTip, openerVariant = "btn", openerClass = "", disabled, gguf, extensions, note, action, acting, pick }) {
+export default function FolderBrowser({ title, opener, label, openerLabel, openerTip, openerVariant = "btn", openerClass = "", disabled, gguf, extensions, note, action, acting, pick, listFolders = browseFolders }) {
   const dialog = useRef(null);
   const browseGen = useRef(0);
   const id = `picker-title${useId().replace(/[^a-zA-Z0-9_-]/g, "")}`;
@@ -163,7 +21,7 @@ function Browser({ title, opener, label, openerLabel, openerTip, openerVariant =
     const gen = ++browseGen.current;
     setError(null);
     setChosen(null);
-    browseFolders(path, browseOpts).then(
+    listFolders(path, browseOpts).then(
       (data) => { if (gen === browseGen.current) setAt(data); },
       (e) => { if (gen === browseGen.current) setError(String(e)); },
     );
@@ -171,7 +29,7 @@ function Browser({ title, opener, label, openerLabel, openerTip, openerVariant =
   const open = () => {
     const gen = ++browseGen.current;
     setIsOpen(true);
-    browseFolders(null, browseOpts).then(
+    listFolders(null, browseOpts).then(
       (root) => {
         if (gen !== browseGen.current) return;
         if (root.home) go(root.home);
@@ -322,3 +180,4 @@ function Browser({ title, opener, label, openerLabel, openerTip, openerVariant =
     </>
   );
 }
+

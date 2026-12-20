@@ -1,11 +1,7 @@
 {
   "_doc": "Ratchet baselines for the agent lint rules (#327). Counts only go down; see docs/RUST-RULES.md#lint-ratchet.",
   "colocated-test": {},
-  "component-filename": {
-    "apps/launcher/src/Folders.jsx": 1,
-    "apps/launcher/src/LibraryRows.jsx": 1,
-    "apps/launcher/src/Screens.jsx": 1
-  },
+  "component-filename": {},
   "let-underscore-write": {
     "src/install.rs": 1,
     "src/readiness/render.rs": 14,
@@ -14,11 +10,7 @@
     "src/session_context.rs": 1,
     "src/status.rs": 1
   },
-  "no-module-mock": {
-    "apps/launcher/src/ActivityWeek.test.jsx": 1,
-    "apps/launcher/src/Plugins.test.jsx": 1,
-    "apps/launcher/src/Skills.test.jsx": 1
-  },
+  "no-module-mock": {},
   "parser-arithmetic": {},
   "parser-indexing": {},
   "py-blind-except": {
@@ -31,18 +23,7 @@
   },
   "py-network-timeout": {},
   "py-shell-true": {},
-  "raw-color": {
-    "apps/launcher/src/Library.jsx": 1,
-    "apps/launcher/src/glass.css": 35,
-    "apps/launcher/src/styles.css": 4,
-    "apps/launcher/src/ui.jsx": 10
-  },
-  "raw-size": {
-    "apps/launcher/src/CodeMap.jsx": 1,
-    "apps/launcher/src/Skills.jsx": 1,
-    "apps/launcher/src/codemap.css": 37,
-    "apps/launcher/src/glass.css": 74,
-    "apps/launcher/src/styles.css": 30
-  },
+  "raw-color": {},
+  "raw-size": {},
   "undocumented-unsafe": {}
 }

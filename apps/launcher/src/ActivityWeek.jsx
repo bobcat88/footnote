@@ -4,10 +4,10 @@ import { useId, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { GRID_W, ROW_H, SLOT, buildActivityGrid, hh } from "./activityGrid.js";
 import { num } from "./data.js";
 
-const cellLabel = (row, dot) =>
-  `${row.wd} ${row.short} ${hh(dot.h)}:00: ${num(dot.saved)} saved, ${num(dot.recalls)} recalls${dot.busiest ? ", busiest hour" : ""}`;
+const cellLabel = (row, dot, formatNum) =>
+  `${row.wd} ${row.short} ${hh(dot.h)}:00: ${formatNum(dot.saved)} saved, ${formatNum(dot.recalls)} recalls${dot.busiest ? ", busiest hour" : ""}`;
 
-export default function ActivityWeek({ activity }) {
+export default function ActivityWeek({ activity, formatNum = num }) {
   // { kind: "info" } | { kind: "cell", d, h, key?: true } | null; `key` marks keyboard moves for the live region.
   const [tip, setTip] = useState(null);
   const colRef = useRef(null);
@@ -108,7 +108,7 @@ export default function ActivityWeek({ activity }) {
             className={`act-grid${tip?.kind === "cell" ? " focus" : ""}`}
             tabIndex={0}
             role="img"
-            aria-label={`Activity this week: ${num(grid.totals.saved)} saved, ${num(grid.totals.recalls)} recalls. Hover or use arrow keys to inspect each hour.`}
+            aria-label={`Activity this week: ${formatNum(grid.totals.saved)} saved, ${formatNum(grid.totals.recalls)} recalls. Hover or use arrow keys to inspect each hour.`}
             aria-describedby={tip?.kind === "cell" ? tipId : undefined}
             onFocus={onGridFocus}
             onBlur={() => setTip(null)}
@@ -119,12 +119,12 @@ export default function ActivityWeek({ activity }) {
             ))}
           </div>
           <span className="sr-only" aria-live="polite">
-            {tip?.key && activeRow && activeDot ? cellLabel(activeRow, activeDot) : ""}
+            {tip?.key && activeRow && activeDot ? cellLabel(activeRow, activeDot, formatNum) : ""}
           </span>
           <div className="act-foot">
-            <span><b>{num(grid.totals.saved)}</b> saved</span>
-            <span><b>{num(grid.totals.recalls)}</b> recalls</span>
-            <span><b>{num(grid.totals.sessions)}</b> sessions</span>
+            <span><b>{formatNum(grid.totals.saved)}</b> saved</span>
+            <span><b>{formatNum(grid.totals.recalls)}</b> recalls</span>
+            <span><b>{formatNum(grid.totals.sessions)}</b> sessions</span>
           </div>
           <div
             ref={tipRef}
@@ -140,10 +140,10 @@ export default function ActivityWeek({ activity }) {
                 {activeDot.busiest && <span className="k"> · busiest</span>}
                 <br />
                 <span className="s">
-                  {unhourlyDay ? `${num(activeRow.saved)} saved that day` : `${num(activeDot.saved)} saved`}
+                  {unhourlyDay ? `${formatNum(activeRow.saved)} saved that day` : `${formatNum(activeDot.saved)} saved`}
                 </span>
                 {" · "}
-                <span className="r">{num(activeDot.recalls)} recalls</span>
+                <span className="r">{formatNum(activeDot.recalls)} recalls</span>
               </>
             ) : null}
           </div>
@@ -157,7 +157,7 @@ export default function ActivityWeek({ activity }) {
               <span className="mono id">#{m.id}</span>
               <div title={m.memory?.text ?? ""}>
                 {m.memory ? <span className="clamp">{m.memory.text}</span> : <span className="dimmed">no longer in memory</span>}
-                <span className="dimmed">{num(m.times)} times{m.memory?.scope ? ` · ${m.memory.scope}` : ""}</span>
+                <span className="dimmed">{formatNum(m.times)} times{m.memory?.scope ? ` · ${m.memory.scope}` : ""}</span>
               </div>
             </div>
           ))}
