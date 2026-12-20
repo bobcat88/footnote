@@ -130,6 +130,7 @@ pub fn memory_health(
         expired_sessions(c, None, ttl, now)?
     } else {
         let tx = c.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        crate::metadata::ensure_candidate_generation(&tx)?;
         let found = expired_sessions(&tx, None, ttl, now)?;
         for e in &found {
             retire(&tx, e.source_id, retire_status(e))?;

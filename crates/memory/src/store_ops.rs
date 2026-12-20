@@ -34,6 +34,7 @@ pub(crate) fn ensure_write_tables(tx: &Connection) -> Result<()> {
     tx.execute_batch(SAVED_AT)?;
     tx.execute_batch(HANDOFF_CONTEXT)?;
     tx.execute_batch("CREATE INDEX IF NOT EXISTS memory_session ON memories(session)")?;
+    crate::metadata::ensure_candidate_generation(tx)?;
     Ok(())
 }
 
