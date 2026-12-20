@@ -1,9 +1,13 @@
 //! Stamp the runtime with the engine version it belongs to (the workspace's `[workspace.package] version`), so a runtime from
 //! another release is refused even if its install receipt were edited (#458).
-use std::path::Path;
+use std::path::PathBuf;
 
 fn main() {
-    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../Cargo.toml");
+    println!("cargo:rerun-if-env-changed=CARGO_MANIFEST_DIR");
+    let manifest_dir = std::env::var_os("CARGO_MANIFEST_DIR")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from("."));
+    let root = manifest_dir.join("../../Cargo.toml");
     println!("cargo:rerun-if-changed={}", root.display());
     let text = std::fs::read_to_string(&root).unwrap_or_default();
     let version = workspace_version(&text).unwrap_or_else(|| {
