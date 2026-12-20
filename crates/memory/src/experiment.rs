@@ -258,17 +258,14 @@ pub fn record_experiment(c: &Connection, exp: &NewExperiment<'_>) -> Result<Valu
     }))
 }
 
-fn query_experiments(
-    c: &Connection,
+const EXPERIMENT_SELECT: &str = "SELECT id, project, slot, branch, commit_sha, params_json, metrics_json, primary_metric, primary_value, status, why, created_at FROM experiments";
+
+fn experiment_where_clause(
+    base: &[&'static str],
     project: Option<&str>,
     slot: Option<&str>,
-    limit: usize,
-) -> Result<Vec<ExperimentRow>> {
-    if !has_table(c, "experiments")? || limit == 0 {
-        return Ok(Vec::new());
-    }
-    let limit = limit.min(MAX_QUERY_LIMIT) as i64;
-    let mut clauses: Vec<&str> = Vec::new();
+) -> Result<(String, Vec<String>)> {
+    let mut clauses: Vec<&str> = base.to_vec();
     let mut owned: Vec<String> = Vec::new();
     if let Some(p) = normalize_project_filter(project)? {
         clauses.push("project = ?");
@@ -281,16 +278,23 @@ fn query_experiments(
     let where_sql = if clauses.is_empty() {
         String::new()
     } else {
-        format!("WHERE {}", clauses.join(" AND "))
+        format!(" WHERE {}", clauses.join(" AND "))
     };
-    let sql = format!(
-        "SELECT id, project, slot, branch, commit_sha, params_json, metrics_json,
-                primary_metric, primary_value, status, why, created_at
-         FROM experiments
-         {where_sql}
-         ORDER BY created_at DESC, id DESC
-         LIMIT ?"
-    );
+    Ok((where_sql, owned))
+}
+
+fn query_experiments(
+    c: &Connection,
+    project: Option<&str>,
+    slot: Option<&str>,
+    limit: usize,
+) -> Result<Vec<ExperimentRow>> {
+    if !has_table(c, "experiments")? || limit == 0 {
+        return Ok(Vec::new());
+    }
+    let limit = limit.min(MAX_QUERY_LIMIT) as i64;
+    let (where_sql, owned) = experiment_where_clause(&[], project, slot)?;
+    let sql = format!("{EXPERIMENT_SELECT}{where_sql} ORDER BY created_at DESC, id DESC LIMIT ?");
     let mut stmt = c.prepare_cached(&sql)?;
     let mut bind: Vec<&dyn ToSql> = owned.iter().map(|s| s as &dyn ToSql).collect();
     bind.push(&limit);
@@ -321,24 +325,8 @@ fn find_best_kept(
     project: Option<&str>,
     slot: Option<&str>,
 ) -> Result<Option<ExperimentRow>> {
-    let mut clauses = vec!["status = 'kept'"];
-    let mut owned: Vec<String> = Vec::new();
-    if let Some(p) = normalize_project_filter(project)? {
-        clauses.push("project = ?");
-        owned.push(p);
-    }
-    if let Some(s) = slot.map(str::trim).filter(|s| !s.is_empty()) {
-        clauses.push("slot = ?");
-        owned.push(s.to_string());
-    }
-    let sql = format!(
-        "SELECT id, project, slot, branch, commit_sha, params_json, metrics_json,
-                primary_metric, primary_value, status, why, created_at
-         FROM experiments
-         WHERE {}
-         ORDER BY created_at DESC, id DESC",
-        clauses.join(" AND ")
-    );
+    let (where_sql, owned) = experiment_where_clause(&["status = 'kept'"], project, slot)?;
+    let sql = format!("{EXPERIMENT_SELECT}{where_sql} ORDER BY created_at DESC, id DESC");
     let mut stmt = c.prepare_cached(&sql)?;
     let bind: Vec<&dyn ToSql> = owned.iter().map(|s| s as &dyn ToSql).collect();
     let mut rows = stmt.query_map(bind.as_slice(), ExperimentRow::from_row)?;
@@ -386,22 +374,8 @@ fn find_by_id(
     project: Option<&str>,
     slot: Option<&str>,
 ) -> Result<Option<ExperimentRow>> {
-    let mut clauses = vec!["id = ?"];
-    let mut owned: Vec<String> = Vec::new();
-    if let Some(p) = normalize_project_filter(project)? {
-        clauses.push("project = ?");
-        owned.push(p);
-    }
-    if let Some(s) = slot.map(str::trim).filter(|s| !s.is_empty()) {
-        clauses.push("slot = ?");
-        owned.push(s.to_string());
-    }
-    let sql = format!(
-        "SELECT id, project, slot, branch, commit_sha, params_json, metrics_json,
-                primary_metric, primary_value, status, why, created_at
-         FROM experiments WHERE {}",
-        clauses.join(" AND ")
-    );
+    let (where_sql, owned) = experiment_where_clause(&["id = ?"], project, slot)?;
+    let sql = format!("{EXPERIMENT_SELECT}{where_sql}");
     let mut bind: Vec<&dyn ToSql> = vec![&id];
     for s in &owned {
         bind.push(s);

@@ -74,13 +74,11 @@ fn same_scope_candidates(
 }
 
 fn candidate_details_sql(ph: &str) -> String {
-    format!(
-        "SELECT c.id,m.observed_at,c.text
-         FROM chunks c
-         CROSS JOIN sources s ON s.id=c.source_id
-         CROSS JOIN memories m ON m.source_id=s.id
-         WHERE c.id IN ({ph}) AND {}",
-        live_where(ScopeFilter::ExactWithLegacyUser("?1"))
+    crate::metadata::live_chunks_by_ids_sql(
+        "c.id,m.observed_at,c.text",
+        ph,
+        ScopeFilter::ExactWithLegacyUser("?1"),
+        "",
     )
 }
 

@@ -220,13 +220,13 @@ fn origins_for_ids_unchecked(c: &Connection, ids: &[i64]) -> Result<HashMap<i64,
 }
 
 /// Tags and origins of a set of memories, loaded in batches, and the memory JSON results share.
-pub(crate) struct Hydrated {
-    pub(crate) tags: HashMap<i64, Vec<String>>,
-    pub(crate) origins: HashMap<i64, String>,
+pub struct Hydrated {
+    pub tags: HashMap<i64, Vec<String>>,
+    pub origins: HashMap<i64, String>,
 }
 
 impl Hydrated {
-    pub(crate) fn load(c: &Connection, ids: &[i64]) -> Result<Self> {
+    pub fn load(c: &Connection, ids: &[i64]) -> Result<Self> {
         if ids.is_empty() {
             return Ok(Self {
                 tags: HashMap::new(),
@@ -248,19 +248,12 @@ impl Hydrated {
         })
     }
 
-    pub(crate) fn tags(&self, id: i64) -> Vec<String> {
+    pub fn tags(&self, id: i64) -> Vec<String> {
         self.tags.get(&id).cloned().unwrap_or_default()
     }
 
     /// `{id, kind, scope, observed_at, tags, origin, text}`; callers add their own fields after these.
-    pub(crate) fn entry(
-        &self,
-        id: i64,
-        kind: &str,
-        scope: &str,
-        observed_at: &str,
-        text: Value,
-    ) -> Value {
+    pub fn entry(&self, id: i64, kind: &str, scope: &str, observed_at: &str, text: Value) -> Value {
         json!({
             "id": id,
             "kind": kind,
@@ -273,7 +266,7 @@ impl Hydrated {
     }
 
     /// Add `tags` and `origin` to a row that already holds its `id`.
-    pub(crate) fn attach(&self, row: &mut Value) {
+    pub fn attach(&self, row: &mut Value) {
         let id = row["id"].as_i64().unwrap_or(0);
         row["tags"] = json!(self.tags(id));
         row["origin"] = json!(self.origins.get(&id).cloned());
@@ -289,15 +282,67 @@ pub(crate) struct MemoryMeta {
     pub(crate) supersedes: Option<i64>,
 }
 
-fn metadata_for_ids_sql(ph: &str) -> String {
+/// Build a `CROSS JOIN`-pinned live-chunk hydration query keyed on `chunks c` primary key.
+/// Keeping `chunks c` as the outer table prevents SQLite from choosing `source_status` as the outer loop.
+pub(crate) fn live_chunks_by_ids_sql(
+    select: &str,
+    ph: &str,
+    filter: ScopeFilter<'_>,
+    tail: &str,
+) -> String {
     format!(
-        "SELECT c.id, m.kind, {MEMORY_SCOPE}, m.observed_at, m.session, m.supersedes
+        "SELECT {select}
          FROM chunks c
          CROSS JOIN sources s ON s.id=c.source_id
          CROSS JOIN memories m ON m.source_id=s.id
-         WHERE c.id IN ({ph}) AND {}",
-        live_where(ScopeFilter::Any)
+         WHERE c.id IN ({ph}) AND {}{tail}",
+        live_where(filter)
     )
+}
+
+fn metadata_for_ids_sql(ph: &str) -> String {
+    live_chunks_by_ids_sql(
+        &format!("c.id, m.kind, {MEMORY_SCOPE}, m.observed_at, m.session, m.supersedes"),
+        ph,
+        ScopeFilter::Any,
+        "",
+    )
+}
+
+/// Batch-load active public memories for `ids` with `tags` and `origin` attached via [`Hydrated`],
+/// ordered newest first (`observed_at DESC, id DESC`).
+pub fn active_public_memories(c: &Connection, ids: &[i64]) -> Result<Vec<Value>> {
+    if ids.is_empty() {
+        return Ok(Vec::new());
+    }
+    let mut raw: Vec<(i64, String, String, String, String)> = Vec::new();
+    hydrate_chunked(
+        c,
+        &[],
+        ids,
+        |ph| {
+            live_chunks_by_ids_sql(
+                &format!("c.id, m.kind, {MEMORY_SCOPE}, m.observed_at, c.text"),
+                ph,
+                ScopeFilter::Any,
+                "",
+            )
+        },
+        |r| {
+            raw.push((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?));
+            Ok(())
+        },
+    )?;
+    raw.sort_by(|a, b| b.3.cmp(&a.3).then_with(|| b.0.cmp(&a.0)));
+    raw.dedup_by_key(|r| r.0);
+    let found_ids: Vec<i64> = raw.iter().map(|r| r.0).collect();
+    let hydrated = Hydrated::load(c, &found_ids)?;
+    Ok(raw
+        .into_iter()
+        .map(|(id, kind, scope, observed_at, text)| {
+            hydrated.entry(id, &kind, &scope, &observed_at, json!(text))
+        })
+        .collect())
 }
 
 /// Batch-load active public memory metadata for `ids` using chunked `WHERE c.id IN (...)` queries (#668).
@@ -581,5 +626,66 @@ mod tests {
                 .is_some_and(|d| d.contains("SEARCH c USING INTEGER PRIMARY KEY")),
             "expected chunks c as outer PK search, got: {details:?}"
         );
+    }
+
+    #[test]
+    fn active_public_memories_explain_pins_chunks_outer() {
+        let dir = tempfile::tempdir().unwrap();
+        let c = footnote_search::store::open(&dir.path().join("mem.db"), true).unwrap();
+        let sql = format!(
+            "EXPLAIN QUERY PLAN {}",
+            live_chunks_by_ids_sql(
+                &format!("c.id, m.kind, {MEMORY_SCOPE}, m.observed_at, c.text"),
+                "SELECT value FROM json_each(?1)",
+                ScopeFilter::Any,
+                " ORDER BY m.observed_at DESC, c.id DESC",
+            )
+        );
+        let mut stmt = c.prepare(&sql).unwrap();
+        let details: Vec<String> = stmt
+            .query_map(["[1,2]"], |r| r.get::<_, String>(3))
+            .unwrap()
+            .collect::<rusqlite::Result<_>>()
+            .unwrap();
+        assert!(
+            details
+                .first()
+                .is_some_and(|d| d.contains("SEARCH c USING INTEGER PRIMARY KEY"))
+                && !details.iter().any(|d| d.contains("source_status")),
+            "expected chunks c as outer PK search without source_status, got: {details:?}"
+        );
+    }
+
+    #[test]
+    fn active_public_memories_filters_personal_and_hydrates_tags_and_origin() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut c = footnote_search::store::open(&dir.path().join("mem.db"), true).unwrap();
+        let saved = crate::write::remember(
+            &mut c,
+            &json!([
+                {"kind": "fact", "scope": "proj", "observed_at": "2026-12-01", "text": "older public", "tags": ["rust"]},
+                {"kind": "fact", "scope": "proj", "observed_at": "2026-12-02", "text": "newer public", "tags": ["sql", "rust"]},
+                {"kind": "fact", "scope": "personal", "observed_at": "2026-12-03", "text": "secret personal"},
+            ]),
+            &[],
+            "mcp",
+        )
+        .unwrap();
+        let ids: Vec<i64> = saved["stored"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|r| r["id"].as_i64().unwrap())
+            .collect();
+        let mut ids_with_dups = ids.clone();
+        ids_with_dups.extend_from_slice(&ids);
+        let out = active_public_memories(&c, &ids_with_dups).unwrap();
+        assert_eq!(out.len(), 2);
+        assert_eq!(out[0]["text"], "newer public");
+        assert_eq!(out[0]["origin"], "mcp");
+        assert_eq!(out[0]["tags"], json!(["rust", "sql"]));
+        assert_eq!(out[1]["text"], "older public");
+        assert_eq!(out[1]["origin"], "mcp");
+        assert_eq!(out[1]["tags"], json!(["rust"]));
     }
 }

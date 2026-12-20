@@ -1093,60 +1093,21 @@ fn has_memory_tags_table(conn: &rusqlite::Connection) -> bool {
 }
 
 #[cfg(feature = "memory")]
-fn tags_for_source_ids(
-    conn: &rusqlite::Connection,
-    source_ids: &[i64],
-) -> BTreeMap<i64, Vec<String>> {
-    let mut by_source: BTreeMap<i64, Vec<String>> = BTreeMap::new();
-    if source_ids.is_empty() || !has_memory_tags_table(conn) {
-        return by_source;
-    }
-    let Ok(ids_json) = serde_json::to_string(source_ids) else {
-        return by_source;
-    };
-    let Ok(mut stmt) = conn.prepare_cached(
-        "SELECT t.source_id, t.tag
-         FROM memory_tags t
-         WHERE t.source_id IN (SELECT value FROM json_each(?1))
-         ORDER BY t.source_id, t.tag",
-    ) else {
-        return by_source;
-    };
-    let Ok(rows) = stmt.query_map([&ids_json], |r| {
-        Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?))
-    }) else {
-        return by_source;
-    };
-    for (source_id, tag) in rows.flatten() {
-        by_source.entry(source_id).or_default().push(tag);
-    }
-    by_source
-}
-
-#[cfg(feature = "memory")]
 fn hydrate_pack_rows(
     conn: &rusqlite::Connection,
-    raw_rows: Vec<(i64, String, String, String, String, i64)>,
+    raw_rows: Vec<(i64, String, String, String, String)>,
 ) -> Vec<Value> {
     if raw_rows.is_empty() {
         return Vec::new();
     }
-    let mut source_ids: Vec<i64> = raw_rows.iter().map(|r| r.5).collect();
-    source_ids.sort_unstable();
-    source_ids.dedup();
-    let tags_map = tags_for_source_ids(conn, &source_ids);
+    let ids: Vec<i64> = raw_rows.iter().map(|r| r.0).collect();
+    let Ok(hydrated) = footnote_memory::Hydrated::load(conn, &ids) else {
+        return Vec::new();
+    };
     raw_rows
         .into_iter()
-        .map(|(id, kind, scope, observed_at, text, source_id)| {
-            let tags = tags_map.get(&source_id).cloned().unwrap_or_default();
-            json!({
-                "id": id,
-                "kind": kind,
-                "scope": scope,
-                "observed_at": observed_at,
-                "text": text,
-                "tags": tags,
-            })
+        .map(|(id, kind, scope, observed_at, text)| {
+            hydrated.entry(id, &kind, &scope, &observed_at, json!(text))
         })
         .collect()
 }
@@ -1159,13 +1120,13 @@ fn fetch_scoped_pack_memories(conn: &rusqlite::Connection, effective_scope: &str
     }
     let has_tags = has_memory_tags_table(conn);
     let mut seen_ids = BTreeSet::new();
-    let mut raw_rows: Vec<(i64, String, String, String, String, i64)> = Vec::new();
+    let mut raw_rows: Vec<(i64, String, String, String, String)> = Vec::new();
 
     let scope_expr = footnote_search::store::MEMORY_SCOPE;
     let public_mem = footnote_search::store::PUBLIC_MEMORY;
 
     let recent_sql = format!(
-        "SELECT c.id, m.kind, {scope_expr}, m.observed_at, c.text, s.id
+        "SELECT c.id, m.kind, {scope_expr}, m.observed_at, c.text
          FROM memories m
          CROSS JOIN sources s ON s.id = m.source_id
          CROSS JOIN chunks c ON c.source_id = s.id
@@ -1184,7 +1145,6 @@ fn fetch_scoped_pack_memories(conn: &rusqlite::Connection, effective_scope: &str
                     r.get::<_, String>(2)?,
                     r.get::<_, String>(3)?,
                     r.get::<_, String>(4)?,
-                    r.get::<_, i64>(5)?,
                 ))
             }) {
                 for row in rows.flatten() {
@@ -1198,7 +1158,7 @@ fn fetch_scoped_pack_memories(conn: &rusqlite::Connection, effective_scope: &str
 
     if has_tags {
         let pinned_sql = format!(
-            "SELECT DISTINCT c.id, m.kind, {scope_expr}, m.observed_at, c.text, s.id
+            "SELECT DISTINCT c.id, m.kind, {scope_expr}, m.observed_at, c.text
              FROM memory_tags t
              CROSS JOIN memories m ON m.source_id = t.source_id
              CROSS JOIN sources s ON s.id = m.source_id
@@ -1216,7 +1176,6 @@ fn fetch_scoped_pack_memories(conn: &rusqlite::Connection, effective_scope: &str
                     r.get::<_, String>(2)?,
                     r.get::<_, String>(3)?,
                     r.get::<_, String>(4)?,
-                    r.get::<_, i64>(5)?,
                 ))
             })
         {
@@ -1233,40 +1192,7 @@ fn fetch_scoped_pack_memories(conn: &rusqlite::Connection, effective_scope: &str
 
 #[cfg(feature = "memory")]
 fn fetch_active_public_memories(conn: &rusqlite::Connection, ids: &[i64]) -> Vec<Value> {
-    if ids.is_empty() {
-        return Vec::new();
-    }
-    let Ok(ids_json) = serde_json::to_string(ids) else {
-        return Vec::new();
-    };
-    let sql = format!(
-        "SELECT c.id, m.kind, m.scope, m.observed_at, c.text, s.id
-         FROM chunks c
-         CROSS JOIN sources s ON s.id = c.source_id
-         CROSS JOIN memories m ON m.source_id = s.id
-         WHERE c.id IN (SELECT value FROM json_each(?1))
-           AND s.status = 'indexed'
-           AND {}
-         ORDER BY m.observed_at DESC, c.id DESC",
-        footnote_search::store::PUBLIC_MEMORY
-    );
-    let Ok(mut stmt) = conn.prepare_cached(&sql) else {
-        return Vec::new();
-    };
-    let Ok(rows) = stmt.query_map([&ids_json], |r| {
-        Ok((
-            r.get::<_, i64>(0)?,
-            r.get::<_, String>(1)?,
-            r.get::<_, String>(2)?,
-            r.get::<_, String>(3)?,
-            r.get::<_, String>(4)?,
-            r.get::<_, i64>(5)?,
-        ))
-    }) else {
-        return Vec::new();
-    };
-    let raw_rows: Vec<(i64, String, String, String, String, i64)> = rows.flatten().collect();
-    hydrate_pack_rows(conn, raw_rows)
+    footnote_memory::active_public_memories(conn, ids).unwrap_or_default()
 }
 
 #[cfg(not(feature = "memory"))]
@@ -2213,5 +2139,34 @@ mod tests {
                 .any(|d| d.text.contains("oldest project binding rule")),
             "older project binding rule past 120 rows must be preserved"
         );
+    }
+
+    #[cfg(feature = "memory")]
+    #[test]
+    fn fetch_active_public_memories_hydrates_origin_and_tags_and_excludes_personal() {
+        let t = tempfile::tempdir().unwrap();
+        let db = t.path().join("mem.db");
+        let mut conn = crate::app::open(&db, true).unwrap();
+        let saved = footnote_memory::remember(
+            &mut conn,
+            &json!([
+                {"kind": "fact", "scope": "proj", "text": "public memory", "observed_at": "2026-12-01", "tags": ["rust"]},
+                {"kind": "fact", "scope": "personal", "text": "private memory", "observed_at": "2026-12-02"},
+            ]),
+            &[],
+            "mcp",
+        )
+        .unwrap();
+        let ids: Vec<i64> = saved["stored"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|r| r["id"].as_i64().unwrap())
+            .collect();
+        let rows = fetch_active_public_memories(&conn, &ids);
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0]["text"], "public memory");
+        assert_eq!(rows[0]["origin"], "mcp");
+        assert_eq!(rows[0]["tags"], json!(["rust"]));
     }
 }
