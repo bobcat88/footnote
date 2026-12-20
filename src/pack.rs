@@ -555,8 +555,30 @@ fn git_touched_files(abs_root: &Path) -> Vec<String> {
     files.into_iter().take(MAX_FILES).collect()
 }
 
+fn count_utf8_lines(path: &Path, max_bytes: u64) -> Option<usize> {
+    use std::io::{BufRead, BufReader};
+    let file = std::fs::File::open(path).ok()?;
+    let mut reader = BufReader::new(file);
+    let mut line = String::new();
+    let mut total_bytes: u64 = 0;
+    let mut count = 0usize;
+    loop {
+        line.clear();
+        let n = reader.read_line(&mut line).ok()?;
+        if n == 0 {
+            return Some(count);
+        }
+        total_bytes = total_bytes.saturating_add(n as u64);
+        if total_bytes > max_bytes {
+            return None;
+        }
+        count += 1;
+    }
+}
+
 fn inspect_file_with_ignore(
     abs_root: &Path,
+    canon_root: Option<&Path>,
     rel: String,
     source: &'static str,
     allow_fs: bool,
@@ -567,23 +589,18 @@ fn inspect_file_with_ignore(
     let mut bytes = None;
     if allow_fs && !is_excluded_rel(ig, &rel) {
         let full = abs_root.join(&rel);
-        if footnote_core::no_links(&full).is_ok()
+        if let Some(canon_root) = canon_root
+            && footnote_core::no_links(&full).is_ok()
             && let Ok(meta) = std::fs::symlink_metadata(&full)
             && meta.is_file()
-            && !footnote_core::is_link(&full)
-            && let (Ok(canon_root), Ok(canon_full)) = (
-                std::fs::canonicalize(abs_root),
-                std::fs::canonicalize(&full),
-            )
-            && let Ok(canon_rel) = canon_full.strip_prefix(&canon_root)
+            && let Ok(canon_full) = std::fs::canonicalize(&full)
+            && let Ok(canon_rel) = canon_full.strip_prefix(canon_root)
             && !is_excluded_rel(ig, &canon_rel.to_string_lossy().replace('\\', "/"))
         {
             exists = true;
             bytes = Some(meta.len());
-            if meta.len() <= MAX_FILE_READ_BYTES
-                && let Ok(text) = std::fs::read_to_string(&full)
-            {
-                lines = Some(text.lines().count());
+            if meta.len() <= MAX_FILE_READ_BYTES {
+                lines = count_utf8_lines(&full, MAX_FILE_READ_BYTES);
             }
         }
     }
@@ -601,7 +618,8 @@ fn inspect_file_with_ignore(
 #[cfg(test)]
 fn inspect_file(abs_root: &Path, rel: String, source: &'static str, allow_fs: bool) -> FileSummary {
     let ig = load_footnote_ignore(abs_root);
-    inspect_file_with_ignore(abs_root, rel, source, allow_fs, &ig)
+    let canon_root = std::fs::canonicalize(abs_root).ok();
+    inspect_file_with_ignore(abs_root, canon_root.as_deref(), rel, source, allow_fs, &ig)
 }
 
 fn collect_target_files(
@@ -611,6 +629,9 @@ fn collect_target_files(
     allow_fs: bool,
 ) -> Vec<FileSummary> {
     let ig = load_footnote_ignore(abs_root);
+    let canon_root = allow_fs
+        .then(|| std::fs::canonicalize(abs_root).ok())
+        .flatten();
     let mut seen: BTreeSet<String> = BTreeSet::new();
     let mut out = Vec::new();
 
@@ -627,7 +648,12 @@ fn collect_target_files(
         }
         if seen.insert(rel.clone()) {
             out.push(inspect_file_with_ignore(
-                abs_root, rel, "explicit", allow_fs, &ig,
+                abs_root,
+                canon_root.as_deref(),
+                rel,
+                "explicit",
+                allow_fs,
+                &ig,
             ));
         }
     }
@@ -646,7 +672,12 @@ fn collect_target_files(
         }
         if seen.insert(rel.clone()) {
             out.push(inspect_file_with_ignore(
-                abs_root, rel, "task", allow_fs, &ig,
+                abs_root,
+                canon_root.as_deref(),
+                rel,
+                "task",
+                allow_fs,
+                &ig,
             ));
         }
     }
@@ -658,7 +689,12 @@ fn collect_target_files(
             }
             if !is_excluded_rel(&ig, &rel) && seen.insert(rel.clone()) {
                 out.push(inspect_file_with_ignore(
-                    abs_root, rel, "git", allow_fs, &ig,
+                    abs_root,
+                    canon_root.as_deref(),
+                    rel,
+                    "git",
+                    allow_fs,
+                    &ig,
                 ));
             }
         }
@@ -1625,16 +1661,7 @@ pub fn parse_mcp_options(
         "`task` exceeds {MAX_TASK_CHARS} characters"
     );
 
-    let root = match args.get("root") {
-        None | Some(Value::Null) => session_root.map(Path::to_path_buf).ok_or_else(|| {
-            anyhow::anyhow!("`root` is required when the MCP session has no bound project root")
-        })?,
-        Some(Value::String(s)) if !s.trim().is_empty() && s.len() <= 512 => {
-            PathBuf::from(footnote_core::path_map::map_host_path(s.trim()))
-        }
-        _ => bail!("`root` must be a bounded string path"),
-    };
-    footnote_core::no_links(&root)?;
+    let root = crate::mcp::parse_mcp_root(args, session_root)?;
 
     let files: Vec<PathBuf> = match args.get("files") {
         None | Some(Value::Null) => Vec::new(),
@@ -2168,5 +2195,29 @@ mod tests {
         assert_eq!(rows[0]["text"], "public memory");
         assert_eq!(rows[0]["origin"], "mcp");
         assert_eq!(rows[0]["tags"], json!(["rust"]));
+    }
+
+    #[test]
+    fn count_utf8_lines_matches_str_lines_and_enforces_caps_and_utf8() {
+        let t = tempfile::tempdir().unwrap();
+        let cases = [
+            ("empty.txt", b"" as &[u8]),
+            ("single_no_nl.txt", b"hello"),
+            ("single_nl.txt", b"hello\n"),
+            ("multi_lf.txt", b"a\nb\nc"),
+            ("multi_crlf.txt", b"a\r\nb\r\n\r\n"),
+        ];
+        for (name, content) in cases {
+            let path = t.path().join(name);
+            std::fs::write(&path, content).unwrap();
+            let expected = std::str::from_utf8(content).unwrap().lines().count();
+            assert_eq!(count_utf8_lines(&path, 1024), Some(expected), "{name}");
+        }
+        let capped = t.path().join("capped.txt");
+        std::fs::write(&capped, b"12345\n67890\n").unwrap();
+        assert_eq!(count_utf8_lines(&capped, 8), None);
+        let bad_utf8 = t.path().join("bad.bin");
+        std::fs::write(&bad_utf8, [0xff, 0xfe, b'\n']).unwrap();
+        assert_eq!(count_utf8_lines(&bad_utf8, 1024), None);
     }
 }

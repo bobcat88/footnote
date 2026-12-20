@@ -454,6 +454,16 @@ pub fn edit_impact_in(c: &Connection, sites: &[EditSite<'_>]) -> Result<EditImpa
 /// `root` is the project folder, read for a definition's first line when the signature does not show its visibility.
 pub fn symbol_impacts(db: &Path, root: Option<&Path>, name: &str) -> Result<Vec<SymbolImpact>> {
     let c = crate::open_reader(db)?;
+    let guard = root.map(crate::read::GuardCtx::new);
+    symbol_impacts_in(&c, guard.as_ref(), name)
+}
+
+/// [`symbol_impacts`] reusing an open graph reader and optional [`crate::read::GuardCtx`].
+pub fn symbol_impacts_in(
+    c: &Connection,
+    guard: Option<&crate::read::GuardCtx<'_>>,
+    name: &str,
+) -> Result<Vec<SymbolImpact>> {
     let defs: Vec<Def> = c
         .prepare(
             "SELECT s.id, s.file_id, s.name, s.kind, s.signature, s.scip, f.path, s.line, s.end_line
@@ -475,16 +485,13 @@ pub fn symbol_impacts(db: &Path, root: Option<&Path>, name: &str) -> Result<Vec<
             })
         })?
         .collect::<rusqlite::Result<_>>()?;
-    let guard = root.map(crate::read::GuardCtx::new);
     let mut sources: HashMap<String, Option<String>> = HashMap::new();
     let mut out = Vec::with_capacity(defs.len());
     for def in &defs {
-        let source = sources.entry(def.path.clone()).or_insert_with(|| {
-            guard
-                .as_ref()
-                .and_then(|g| g.read(&def.path).ok().map(|f| f.text))
-        });
-        out.push(summarize(&c, def, source.as_deref())?.0);
+        let source = sources
+            .entry(def.path.clone())
+            .or_insert_with(|| guard.and_then(|g| g.read(&def.path).ok().map(|f| f.text)));
+        out.push(summarize(c, def, source.as_deref())?.0);
     }
     out.sort_by(by_radius);
     Ok(out)

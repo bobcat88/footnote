@@ -34,11 +34,12 @@ pub use io_map::{DEFAULT_IO_LIMIT, IoMapOptions, MAX_IO_FILES, MAX_IO_LIMIT, io_
 pub use radius::{
     DirectCaller, EDIT_IMPACT_DEPTH, EditImpact, EditSite, ImpactCounts, LineRange, Radius, Spread,
     SymbolImpact, changed_ranges, edit_impact, edit_impact_in, replacement_ranges, symbol_impacts,
+    symbol_impacts_in,
 };
 pub use read::{
     BodyMode, BoundedSlice, DEFAULT_MAX_BODY_BYTES, DEFAULT_MAX_BODY_LINES,
-    DEFAULT_OUTLINE_FIRST_LINES, DEFAULT_OUTLINE_LIMIT, GraphReadStats, GuardReason, GuardedFile,
-    MAX_SOURCE_FILE_BYTES, OutlineBatchEntry, PairedComparisonReport, PairedTaskDelta,
+    DEFAULT_OUTLINE_FIRST_LINES, DEFAULT_OUTLINE_LIMIT, GraphReadStats, GuardCtx, GuardReason,
+    GuardedFile, MAX_SOURCE_FILE_BYTES, OutlineBatchEntry, PairedComparisonReport, PairedTaskDelta,
     PreEditEventKind, PreEditTracker, ReadOptions, ReadTarget, TaskMetrics, compare_paired,
     estimate_tokens, graph_read, graph_read_in, lookup_with_stats, lookup_with_stats_in,
     markdown_outline_lines, normalize_rel_path, outline_batch_entries, outline_batch_entries_in,
@@ -528,15 +529,16 @@ pub use indexer::{
 };
 
 use map::block;
-pub use map::map;
+pub use map::{map, map_in};
 
 use query::{
     ImpactCaller, annotated, edges_rule, is_test_caller, is_test_mod_segment,
     missing_graph_message, walk_impact_callers,
 };
 pub use query::{
-    SymbolSpan, enclosing_symbols, file_dependents, file_dependents_in, impact, lookup, lookup_in,
-    lookup_summary, lookup_targeted, open_reader, outline, outline_in, unresolved,
+    SymbolSpan, enclosing_symbols, file_dependents, file_dependents_in, impact, impact_in, lookup,
+    lookup_in, lookup_summary, lookup_targeted, open_reader, outline, outline_in, unresolved,
+    unresolved_in,
 };
 
 #[cfg(test)]

@@ -202,14 +202,14 @@ thread_local! {
 
 /// Per-call guard state: the canonical root and one `.footnoteignore` matcher, built once so a loop over many
 /// files pays the ignore-file parse and the root canonicalization once instead of per file.
-pub(crate) struct GuardCtx<'a> {
+pub struct GuardCtx<'a> {
     root: &'a Path,
     canon_root: Option<PathBuf>,
     ig: ignore::gitignore::Gitignore,
 }
 
 impl<'a> GuardCtx<'a> {
-    pub(crate) fn new(root: &'a Path) -> Self {
+    pub fn new(root: &'a Path) -> Self {
         Self {
             root,
             canon_root: fs::canonicalize(root).ok(),
