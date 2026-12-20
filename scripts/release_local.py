@@ -11,12 +11,14 @@ from __future__ import annotations
 
 import argparse
 import hashlib
+import json
 import os
 import re
 import shutil
 import subprocess
 import sys
 import tempfile
+import time
 import zipfile
 from pathlib import Path
 from typing import Callable, Mapping, Sequence
@@ -29,7 +31,11 @@ INNO_URL = "https://github.com/jrsoftware/issrc/releases/download/is-6_7_3/innos
 INNO_SHA256 = "9c73c3bae7ed48d44112a0f48e66742c00090bdb5bef71d9d3c056c66e97b732"
 WIKI_REMOTE = "https://gitlab.com/johanproust/footnote.wiki.git"
 GITLAB_PROJECT_URL = "https://gitlab.com/johanproust/footnote"
+GITLAB_PROJECT_PATH = "johanproust%2Ffootnote"
 GITHUB_REPO = "bobcat88/footnote"
+GITLAB_UPLOAD_ATTEMPTS = 4
+GITHUB_UPLOAD_ATTEMPTS = 3
+GITHUB_UPLOAD_BATCH_SIZE = 8
 VERSION_RE = re.compile(r"^\d+\.\d+\.\d+$")
 
 
@@ -286,6 +292,7 @@ def _run(
     cwd: Path = ROOT,
     env: Mapping[str, str] | None = None,
     capture: bool = False,
+    check: bool = True,
     runner: Callable[..., subprocess.CompletedProcess[str]] = subprocess.run,
 ) -> subprocess.CompletedProcess[str]:
     merged_env = dict(os.environ)
@@ -303,7 +310,7 @@ def _run(
         )
     except OSError as err:
         raise ReleaseError(f"failed to run {cmd[0]}: {err}") from None
-    if proc.returncode != 0:
+    if check and proc.returncode != 0:
         detail = ""
         if capture and proc.stderr:
             detail = f": {proc.stderr.strip()}"
@@ -661,6 +668,214 @@ def package_and_sign(
     return all_assets
 
 
+def _gitlab_release_links(
+    root: Path,
+    tag: str,
+    *,
+    runner: Callable[..., subprocess.CompletedProcess[str]] = subprocess.run,
+) -> list[dict[str, object]]:
+    proc = _run(
+        ["glab", "api", f"projects/{GITLAB_PROJECT_PATH}/releases/{tag}"],
+        cwd=root,
+        capture=True,
+        runner=runner,
+    )
+    try:
+        data = json.loads(proc.stdout)
+    except json.JSONDecodeError as err:
+        raise ReleaseError(f"invalid JSON from GitLab release API for {tag}: {err}") from err
+    if not isinstance(data, dict):
+        raise ReleaseError(f"unexpected GitLab release payload for {tag}: expected JSON object")
+    assets_obj = data.get("assets", {})
+    if not isinstance(assets_obj, dict):
+        raise ReleaseError(f"unexpected GitLab release assets payload for {tag}")
+    links = assets_obj.get("links", [])
+    if not isinstance(links, list):
+        raise ReleaseError(f"unexpected GitLab release links payload for {tag}")
+    return links
+
+
+def _publish_gitlab_release(
+    root: Path,
+    tag: str,
+    assets: Sequence[Path],
+    notes_file: Path,
+    *,
+    runner: Callable[..., subprocess.CompletedProcess[str]] = subprocess.run,
+    sleep_fn: Callable[[float], None] = time.sleep,
+    max_attempts: int = GITLAB_UPLOAD_ATTEMPTS,
+) -> None:
+    view = _run(["glab", "release", "view", tag], cwd=root, capture=True, check=False, runner=runner)
+    if view.returncode != 0:
+        _run(
+            ["glab", "release", "create", tag, "--name", tag, "--notes-file", str(notes_file)],
+            cwd=root,
+            runner=runner,
+        )
+
+    attached = {
+        link["name"]
+        for link in _gitlab_release_links(root, tag, runner=runner)
+        if isinstance(link, dict) and isinstance(link.get("name"), str)
+    }
+
+    for asset in assets:
+        if asset.name in attached:
+            continue
+        for attempt in range(1, max_attempts + 1):
+            proc = _run(
+                ["glab", "release", "upload", tag, str(asset)],
+                cwd=root,
+                capture=True,
+                check=False,
+                runner=runner,
+            )
+            if proc.returncode == 0:
+                attached.add(asset.name)
+                break
+            try:
+                attached = {
+                    link["name"]
+                    for link in _gitlab_release_links(root, tag, runner=runner)
+                    if isinstance(link, dict) and isinstance(link.get("name"), str)
+                }
+            except ReleaseError:
+                pass
+            if asset.name in attached:
+                break
+            if attempt == max_attempts:
+                detail = (proc.stderr or proc.stdout or "").strip()
+                suffix = f": {detail}" if detail else ""
+                raise ReleaseError(
+                    f"failed uploading {asset.name} to GitLab release {tag} after {max_attempts} attempts "
+                    f"(exit {proc.returncode}){suffix}"
+                )
+            sleep_fn(2 * attempt)
+
+    if not assets:
+        return
+    links = _gitlab_release_links(root, tag, runner=runner)
+    expected = {asset.name for asset in assets}
+    names = [link.get("name") for link in links if isinstance(link, dict)]
+    if len(names) != len(expected) or set(names) != expected:
+        missing = sorted(expected - set(names))
+        extra = sorted(n for n in set(names) - expected if isinstance(n, str))
+        raise ReleaseError(
+            f"GitLab release {tag} asset mismatch: count={len(names)}, expected={len(expected)}, "
+            f"missing={missing}, extra={extra}"
+        )
+    prefix = f"{GITLAB_PROJECT_URL}/-/releases/{tag}/downloads/"
+    for link in links:
+        if not isinstance(link, dict):
+            raise ReleaseError(f"unexpected GitLab release link entry for {tag}")
+        name = link["name"]
+        expected_url = f"{prefix}{name}"
+        direct_url = link.get("direct_asset_url", "")
+        if direct_url != expected_url:
+            raise ReleaseError(
+                f"GitLab release {tag} direct_asset_url mismatch for {name}: {direct_url!r} != {expected_url!r}"
+            )
+
+
+def _parse_github_assets(stdout: str, tag: str) -> set[str]:
+    try:
+        data = json.loads(stdout)
+    except json.JSONDecodeError as err:
+        raise ReleaseError(f"invalid JSON from GitHub release view for {tag}: {err}") from err
+    if not isinstance(data, dict):
+        raise ReleaseError(f"unexpected GitHub release payload for {tag}: expected JSON object")
+    assets = data.get("assets", [])
+    if not isinstance(assets, list):
+        raise ReleaseError(f"unexpected GitHub release assets payload for {tag}")
+    return {a["name"] for a in assets if isinstance(a, dict) and isinstance(a.get("name"), str)}
+
+
+def _github_release_assets(
+    root: Path,
+    tag: str,
+    *,
+    runner: Callable[..., subprocess.CompletedProcess[str]] = subprocess.run,
+) -> set[str]:
+    proc = _run(
+        ["gh", "release", "view", tag, "--repo", GITHUB_REPO, "--json", "assets"],
+        cwd=root,
+        capture=True,
+        runner=runner,
+    )
+    return _parse_github_assets(proc.stdout, tag)
+
+
+def _publish_github_release(
+    root: Path,
+    tag: str,
+    assets: Sequence[Path],
+    gh_notes_file: Path,
+    *,
+    runner: Callable[..., subprocess.CompletedProcess[str]] = subprocess.run,
+    sleep_fn: Callable[[float], None] = time.sleep,
+    batch_size: int = GITHUB_UPLOAD_BATCH_SIZE,
+    max_attempts: int = GITHUB_UPLOAD_ATTEMPTS,
+) -> None:
+    view = _run(
+        ["gh", "release", "view", tag, "--repo", GITHUB_REPO, "--json", "assets"],
+        cwd=root,
+        capture=True,
+        check=False,
+        runner=runner,
+    )
+    if view.returncode != 0:
+        _run(
+            ["gh", "release", "create", tag, "--repo", GITHUB_REPO, "--title", tag, "--notes-file", str(gh_notes_file)],
+            cwd=root,
+            runner=runner,
+        )
+        present: set[str] = set()
+    else:
+        present = _parse_github_assets(view.stdout, tag)
+
+    missing = [asset for asset in assets if asset.name not in present]
+    for start in range(0, len(missing), batch_size):
+        batch = missing[start : start + batch_size]
+        batch_names = [asset.name for asset in batch]
+        for attempt in range(1, max_attempts + 1):
+            proc = _run(
+                [
+                    "gh",
+                    "release",
+                    "upload",
+                    tag,
+                    "--repo",
+                    GITHUB_REPO,
+                    "--clobber",
+                    *[str(asset) for asset in batch],
+                ],
+                cwd=root,
+                capture=True,
+                check=False,
+                runner=runner,
+            )
+            if proc.returncode == 0:
+                break
+            if attempt == max_attempts:
+                detail = (proc.stderr or proc.stdout or "").strip()
+                suffix = f": {detail}" if detail else ""
+                raise ReleaseError(
+                    f"failed uploading GitHub batch {batch_names} to {GITHUB_REPO} {tag} after {max_attempts} attempts "
+                    f"(exit {proc.returncode}){suffix}"
+                )
+            sleep_fn(2 * attempt)
+
+    if not assets:
+        return
+    final_assets = _github_release_assets(root, tag, runner=runner)
+    expected = {asset.name for asset in assets}
+    if not expected.issubset(final_assets) or final_assets != expected:
+        raise ReleaseError(
+            f"GitHub release {tag} on {GITHUB_REPO} asset mismatch: count={len(final_assets)}, "
+            f"missing={sorted(expected - final_assets)}, extra={sorted(final_assets - expected)}"
+        )
+
+
 def publish_release(
     root: Path,
     version: str,
@@ -669,13 +884,14 @@ def publish_release(
     *,
     dry_run: bool,
     runner: Callable[..., subprocess.CompletedProcess[str]] = subprocess.run,
+    sleep_fn: Callable[[float], None] = time.sleep,
 ) -> None:
-    """Publish wiki, GitLab release via glab, and GitHub mirror release via gh."""
+    """Publish wiki, GitLab release via glab (sequential uploads), and GitHub mirror release via gh."""
     tag = f"v{version}"
     if dry_run:
         print(f"[dry-run] WIKI_REMOTE={WIKI_REMOTE} bash scripts/publish_wiki.sh {tag}")
-        print(f"[dry-run] glab release create {tag} --name {tag} ({len(assets)} assets)")
-        print(f"[dry-run] gh release create {tag} --repo {GITHUB_REPO} --title {tag}")
+        print(f"[dry-run] glab release create/upload {tag} --name {tag} ({len(assets)} assets, sequential)")
+        print(f"[dry-run] gh release create/upload {tag} --repo {GITHUB_REPO} --title {tag} ({len(assets)} assets, batches of {GITHUB_UPLOAD_BATCH_SIZE})")
         return
 
     _run(
@@ -688,19 +904,7 @@ def publish_release(
     with tempfile.TemporaryDirectory(prefix="footnote-release-notes-") as tmp:
         notes_file = Path(tmp) / "notes.md"
         notes_file.write_text(notes, encoding="utf-8", newline="\n")
-
-        glab_cmd = [
-            "glab",
-            "release",
-            "create",
-            tag,
-            "--name",
-            tag,
-            "--notes-file",
-            str(notes_file),
-            *[str(a) for a in assets],
-        ]
-        _run(glab_cmd, cwd=root, runner=runner)
+        _publish_gitlab_release(root, tag, assets, notes_file, runner=runner, sleep_fn=sleep_fn)
 
         gh_notes_file = Path(tmp) / "gh-notes.md"
         mirror_header = (
@@ -708,20 +912,7 @@ def publish_release(
             "This GitHub repository is a read-only mirror; open issues and merge requests on GitLab.\n\n"
         )
         gh_notes_file.write_text(mirror_header + notes, encoding="utf-8", newline="\n")
-        gh_cmd = [
-            "gh",
-            "release",
-            "create",
-            tag,
-            "--repo",
-            GITHUB_REPO,
-            "--title",
-            tag,
-            "--notes-file",
-            str(gh_notes_file),
-            *[str(a) for a in assets],
-        ]
-        _run(gh_cmd, cwd=root, runner=runner)
+        _publish_github_release(root, tag, assets, gh_notes_file, runner=runner, sleep_fn=sleep_fn)
 
 
 def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
