@@ -169,6 +169,12 @@ class TestGateScope(unittest.TestCase):
         with mock.patch.object(gate_scope, "_git", return_value=fail):
             self.assertEqual(gate_scope.detect_from_git(Path("."), base="origin/main")["mode"], "full")
 
+    def test_format_shell_env_uses_lf_only(self) -> None:
+        text = gate_scope.format_shell_env(gate_scope.classify(["scripts/flow.py"]))
+        self.assertNotIn("\r", text)
+        self.assertIn("MODE=python-only\n", text)
+        self.assertIn("RUN_RUST=0\n", text)
+
 
 if __name__ == "__main__":
     unittest.main()

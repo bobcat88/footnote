@@ -417,7 +417,8 @@ def main(argv: list[str] | None = None) -> int:
     if args.json:
         print(json.dumps(plan, indent=2))
     else:
-        sys.stdout.write(format_shell_env(plan))
+        sys.stdout.buffer.write(format_shell_env(plan).encode("utf-8"))
+        sys.stdout.buffer.flush()
     return 0
 
 
