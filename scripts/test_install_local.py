@@ -342,6 +342,138 @@ class TestInstallLocal(unittest.TestCase):
             with self.assertRaises(RuntimeError):
                 install_local.place_gguf_runtime(offer, {"footnote_gguf.dll": sym}, root / "state", now=1)
 
+    def test_place_gguf_runtime_retries_transient_permission_error(self) -> None:
+        import os
+        from unittest import mock
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            src = root / "footnote_gguf.dll"
+            src.write_bytes(b"new-dll")
+            offer = {
+                "plugin": {
+                    "id": "gguf-runtime",
+                    "name": "GGUF runtime",
+                    "platform": "windows-x64",
+                    "version": "0.30.0",
+                    "abi_version": 1,
+                    "files": ["footnote_gguf.dll"],
+                }
+            }
+            real_replace = os.replace
+            calls = 0
+            sleeps: list[float] = []
+
+            def flaky_replace(a, b):
+                nonlocal calls
+                calls += 1
+                if calls <= 2:
+                    raise PermissionError(5, "Access is denied")
+                return real_replace(a, b)
+
+            with mock.patch.object(install_local.os, "replace", side_effect=flaky_replace):
+                receipt_path = install_local.place_gguf_runtime(
+                    offer, {"footnote_gguf.dll": src}, root / "state", now=100, sleep_fn=sleeps.append
+                )
+
+            dest = root / "state" / "plugins" / "gguf-runtime"
+            self.assertTrue(receipt_path.is_file())
+            self.assertEqual((dest / "footnote_gguf.dll").read_bytes(), b"new-dll")
+            self.assertEqual(sleeps, [0.2, 0.4])
+            self.assertEqual(list(dest.glob(".*.tmp")), [])
+            self.assertEqual(list(dest.glob(".*.replaced-*")), [])
+
+    def test_place_gguf_runtime_rotates_locked_dll_aside_and_cleans_up_next_run(self) -> None:
+        import os
+        from unittest import mock
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            src = root / "footnote_gguf.dll"
+            src.write_bytes(b"new-dll")
+            state = root / "state"
+            dest = state / "plugins" / "gguf-runtime"
+            dest.mkdir(parents=True)
+            target = dest / "footnote_gguf.dll"
+            target.write_bytes(b"old-dll")
+            offer = {
+                "plugin": {
+                    "id": "gguf-runtime",
+                    "name": "GGUF runtime",
+                    "platform": "windows-x64",
+                    "version": "0.30.0",
+                    "abi_version": 1,
+                    "files": ["footnote_gguf.dll"],
+                }
+            }
+            real_replace = os.replace
+            real_unlink = Path.unlink
+            sleeps: list[float] = []
+
+            def replace_if_absent(a, b):
+                if Path(b) == target and Path(b).exists():
+                    raise PermissionError(5, "locked")
+                return real_replace(a, b)
+
+            def unlink_fail_backup(self_p: Path, missing_ok: bool = False):
+                if ".replaced-" in self_p.name:
+                    raise PermissionError(5, "still mapped")
+                return real_unlink(self_p, missing_ok=missing_ok)
+
+            with mock.patch.object(install_local.os, "replace", side_effect=replace_if_absent):
+                with mock.patch.object(Path, "unlink", new=unlink_fail_backup):
+                    install_local.place_gguf_runtime(
+                        offer, {"footnote_gguf.dll": src}, state, now=200, sleep_fn=sleeps.append
+                    )
+
+            self.assertEqual(target.read_bytes(), b"new-dll")
+            backups = list(dest.glob(".*.replaced-*"))
+            self.assertEqual(len(backups), 1)
+            backup_name = backups[0].name.lower()
+            self.assertNotIn(".dll", backup_name)
+            self.assertNotIn(".so", backup_name)
+            self.assertEqual(backups[0].read_bytes(), b"old-dll")
+
+            # Second run succeeds cleanly and removes the unlocked backup.
+            install_local.place_gguf_runtime(
+                offer, {"footnote_gguf.dll": src}, state, now=201, sleep_fn=lambda _: None
+            )
+            self.assertEqual(list(dest.glob(".*.replaced-*")), [])
+
+    def test_place_gguf_runtime_restores_backup_if_replace_still_fails(self) -> None:
+        from unittest import mock
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            src = root / "footnote_gguf.dll"
+            src.write_bytes(b"new-dll")
+            state = root / "state"
+            dest = state / "plugins" / "gguf-runtime"
+            dest.mkdir(parents=True)
+            target = dest / "footnote_gguf.dll"
+            target.write_bytes(b"old-dll")
+            offer = {
+                "plugin": {
+                    "id": "gguf-runtime",
+                    "name": "GGUF runtime",
+                    "platform": "windows-x64",
+                    "version": "0.30.0",
+                    "abi_version": 1,
+                    "files": ["footnote_gguf.dll"],
+                }
+            }
+
+            with mock.patch.object(install_local.os, "replace", side_effect=PermissionError(5, "denied")):
+                with self.assertRaises(RuntimeError) as ctx:
+                    install_local.place_gguf_runtime(
+                        offer, {"footnote_gguf.dll": src}, state, now=300, sleep_fn=lambda _: None
+                    )
+            self.assertIn("stop any running Footnote", str(ctx.exception))
+            self.assertTrue(target.is_file())
+            self.assertEqual(target.read_bytes(), b"old-dll")
+            self.assertEqual(list(dest.glob(".*.replaced-*")), [])
+            self.assertEqual(list(dest.glob(".*.tmp")), [])
+
 
 if __name__ == "__main__":
     unittest.main()

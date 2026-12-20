@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+import json
 import subprocess
 import sys
 import tempfile
@@ -108,9 +109,40 @@ class TestReleaseLocal(unittest.TestCase):
 
     def test_publish_release_uses_posix_wiki_script_path(self) -> None:
         recorded: list[list[str]] = []
+        gitlab_attached: list[str] = []
+        github_attached: list[str] = []
+        tag = "v0.18.0"
 
         def fake_runner(cmd, **kwargs):
             recorded.append(list(cmd))
+            if cmd[:3] == ["glab", "release", "view"]:
+                return subprocess.CompletedProcess(args=cmd, returncode=1, stdout="", stderr="404")
+            if cmd[:3] == ["glab", "release", "upload"]:
+                gitlab_attached.append(Path(cmd[4]).name)
+                return subprocess.CompletedProcess(args=cmd, returncode=0, stdout="", stderr="")
+            if cmd[:2] == ["glab", "api"]:
+                links = [
+                    {
+                        "name": name,
+                        "direct_asset_url": f"{release_local.GITLAB_PROJECT_URL}/-/releases/{tag}/downloads/{name}",
+                    }
+                    for name in gitlab_attached
+                ]
+                return subprocess.CompletedProcess(
+                    args=cmd, returncode=0, stdout=json.dumps({"assets": {"links": links}}), stderr=""
+                )
+            if cmd[:3] == ["gh", "release", "view"]:
+                if not github_attached:
+                    return subprocess.CompletedProcess(args=cmd, returncode=1, stdout="", stderr="not found")
+                return subprocess.CompletedProcess(
+                    args=cmd,
+                    returncode=0,
+                    stdout=json.dumps({"assets": [{"name": name} for name in github_attached]}),
+                    stderr="",
+                )
+            if cmd[:3] == ["gh", "release", "upload"]:
+                github_attached.extend(Path(p).name for p in cmd[cmd.index("--clobber") + 1 :])
+                return subprocess.CompletedProcess(args=cmd, returncode=0, stdout="", stderr="")
             return subprocess.CompletedProcess(args=cmd, returncode=0, stdout="", stderr="")
 
         with tempfile.TemporaryDirectory() as tmp:
@@ -123,11 +155,18 @@ class TestReleaseLocal(unittest.TestCase):
                 "### New\n- Release\n",
                 dry_run=False,
                 runner=fake_runner,
+                sleep_fn=lambda _: None,
             )
         self.assertGreaterEqual(len(recorded), 1)
         self.assertTrue(recorded[0][0].endswith(("bash", "bash.exe")))
         self.assertEqual(recorded[0][1:3], ["scripts/publish_wiki.sh", "v0.18.0"])
         self.assertNotIn("\\", recorded[0][1])
+        create_cmds = [c for c in recorded if c[:3] == ["glab", "release", "create"]]
+        self.assertEqual(len(create_cmds), 1)
+        self.assertEqual(create_cmds[0][:6], ["glab", "release", "create", tag, "--name", tag])
+        self.assertEqual(len(create_cmds[0]), 8)
+        upload_cmds = [c for c in recorded if c[:3] == ["glab", "release", "upload"]]
+        self.assertEqual([Path(c[4]).name for c in upload_cmds], ["footnote.zip"])
 
     def test_find_launcher_exe_honors_cargo_target_dir(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -456,6 +495,178 @@ class TestReleaseLocal(unittest.TestCase):
                 (out_dir / "footnote-gguf-runtime-x86_64-pc-windows-msvc.dll").read_bytes(),
                 b"short-gguf",
             )
+
+    def test_publish_gitlab_retries_transient_error_and_resumes_idempotently(self) -> None:
+        tag = "v0.30.0"
+        attached = ["a.zip"]
+        b_attempts = 0
+        sleeps: list[float] = []
+        seen: list[list[str]] = []
+
+        def links_json() -> str:
+            return json.dumps(
+                {
+                    "assets": {
+                        "links": [
+                            {
+                                "name": name,
+                                "direct_asset_url": f"{release_local.GITLAB_PROJECT_URL}/-/releases/{tag}/downloads/{name}",
+                            }
+                            for name in attached
+                        ]
+                    }
+                }
+            )
+
+        def fake_runner(cmd, **kwargs):
+            nonlocal b_attempts
+            seen.append(list(cmd))
+            if cmd[:3] == ["glab", "release", "view"]:
+                return subprocess.CompletedProcess(args=cmd, returncode=0, stdout="{}", stderr="")
+            if cmd[:2] == ["glab", "api"]:
+                return subprocess.CompletedProcess(args=cmd, returncode=0, stdout=links_json(), stderr="")
+            if cmd[:3] == ["glab", "release", "upload"]:
+                name = Path(cmd[4]).name
+                self.assertEqual(name, "b.sig", "already-attached a.zip must be skipped")
+                b_attempts += 1
+                if b_attempts == 1:
+                    return subprocess.CompletedProcess(args=cmd, returncode=1, stdout="", stderr="502 Bad Gateway")
+                attached.append(name)
+                return subprocess.CompletedProcess(args=cmd, returncode=0, stdout="", stderr="")
+            raise AssertionError(f"unexpected cmd: {cmd}")
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            notes = root / "notes.md"
+            notes.write_text("notes\n", encoding="utf-8")
+            a = root / "a.zip"
+            b = root / "b.sig"
+            a.write_bytes(b"a")
+            b.write_bytes(b"b")
+            release_local._publish_gitlab_release(
+                root, tag, [a, b], notes, runner=fake_runner, sleep_fn=sleeps.append
+            )
+
+        self.assertFalse(any(c[:3] == ["glab", "release", "create"] for c in seen))
+        self.assertEqual(b_attempts, 2)
+        self.assertEqual(sleeps, [2])
+
+    def test_publish_gitlab_confirms_already_attached_after_upload_error(self) -> None:
+        tag = "v0.30.0"
+        attached: list[str] = []
+        upload_calls = 0
+        sleeps: list[float] = []
+
+        def fake_runner(cmd, **kwargs):
+            nonlocal upload_calls
+            if cmd[:3] == ["glab", "release", "view"]:
+                return subprocess.CompletedProcess(args=cmd, returncode=0, stdout="{}", stderr="")
+            if cmd[:2] == ["glab", "api"]:
+                links = [
+                    {
+                        "name": name,
+                        "direct_asset_url": f"{release_local.GITLAB_PROJECT_URL}/-/releases/{tag}/downloads/{name}",
+                    }
+                    for name in attached
+                ]
+                return subprocess.CompletedProcess(
+                    args=cmd, returncode=0, stdout=json.dumps({"assets": {"links": links}}), stderr=""
+                )
+            if cmd[:3] == ["glab", "release", "upload"]:
+                upload_calls += 1
+                attached.append(Path(cmd[4]).name)
+                return subprocess.CompletedProcess(args=cmd, returncode=1, stdout="", stderr="connection reset")
+            raise AssertionError(f"unexpected cmd: {cmd}")
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            notes = root / "notes.md"
+            notes.write_text("notes\n", encoding="utf-8")
+            a = root / "a.zip"
+            a.write_bytes(b"a")
+            release_local._publish_gitlab_release(
+                root, tag, [a], notes, runner=fake_runner, sleep_fn=sleeps.append
+            )
+
+        self.assertEqual(upload_calls, 1)
+        self.assertEqual(sleeps, [])
+
+    def test_publish_gitlab_rejects_bad_direct_asset_url(self) -> None:
+        tag = "v0.30.0"
+
+        def fake_runner(cmd, **kwargs):
+            if cmd[:3] == ["glab", "release", "view"]:
+                return subprocess.CompletedProcess(args=cmd, returncode=0, stdout="{}", stderr="")
+            if cmd[:2] == ["glab", "api"]:
+                payload = {
+                    "assets": {
+                        "links": [
+                            {
+                                "name": "a.zip",
+                                "direct_asset_url": "https://gitlab.com/wrong/url/a.zip",
+                            }
+                        ]
+                    }
+                }
+                return subprocess.CompletedProcess(args=cmd, returncode=0, stdout=json.dumps(payload), stderr="")
+            raise AssertionError(f"unexpected cmd: {cmd}")
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            notes = root / "notes.md"
+            notes.write_text("notes\n", encoding="utf-8")
+            a = root / "a.zip"
+            a.write_bytes(b"a")
+            with self.assertRaises(release_local.ReleaseError) as ctx:
+                release_local._publish_gitlab_release(root, tag, [a], notes, runner=fake_runner, sleep_fn=lambda _: None)
+            self.assertIn("direct_asset_url mismatch", str(ctx.exception))
+
+    def test_publish_github_batches_uploads_and_retries(self) -> None:
+        tag = "v0.30.0"
+        attached: set[str] = set()
+        batch_sizes: list[int] = []
+        sleeps: list[float] = []
+        failed_once = False
+
+        def fake_runner(cmd, **kwargs):
+            nonlocal failed_once
+            if cmd[:3] == ["gh", "release", "view"]:
+                if not attached:
+                    return subprocess.CompletedProcess(args=cmd, returncode=1, stdout="", stderr="not found")
+                return subprocess.CompletedProcess(
+                    args=cmd,
+                    returncode=0,
+                    stdout=json.dumps({"assets": [{"name": n} for n in sorted(attached)]}),
+                    stderr="",
+                )
+            if cmd[:3] == ["gh", "release", "create"]:
+                return subprocess.CompletedProcess(args=cmd, returncode=0, stdout="", stderr="")
+            if cmd[:3] == ["gh", "release", "upload"]:
+                files = [Path(p).name for p in cmd[cmd.index("--clobber") + 1 :]]
+                batch_sizes.append(len(files))
+                if not failed_once and len(attached) == 4:
+                    failed_once = True
+                    return subprocess.CompletedProcess(args=cmd, returncode=1, stdout="", stderr="502")
+                attached.update(files)
+                return subprocess.CompletedProcess(args=cmd, returncode=0, stdout="", stderr="")
+            raise AssertionError(f"unexpected cmd: {cmd}")
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            notes = root / "gh-notes.md"
+            notes.write_text("notes\n", encoding="utf-8")
+            assets = []
+            for i in range(10):
+                p = root / f"asset-{i:02d}.bin"
+                p.write_bytes(b"x")
+                assets.append(p)
+            release_local._publish_github_release(
+                root, tag, assets, notes, runner=fake_runner, sleep_fn=sleeps.append, batch_size=4
+            )
+
+        self.assertEqual(batch_sizes, [4, 4, 4, 2])
+        self.assertEqual(sleeps, [2])
+        self.assertEqual(len(attached), 10)
 
 
 if __name__ == "__main__":

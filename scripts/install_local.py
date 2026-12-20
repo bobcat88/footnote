@@ -15,6 +15,7 @@ import os
 import shutil
 import subprocess
 import sys
+import time
 from pathlib import Path
 from typing import Any, Callable, Mapping, Sequence
 
@@ -281,7 +282,76 @@ def _atomic_write_text(path: Path, text: str) -> None:
         raise
 
 
-def place_gguf_runtime(offer: Mapping[str, Any], built: Mapping[str, Path], state_dir: Path, now: int) -> Path:
+def _next_replaced_backup(dest: Path, stem: str, now: int) -> Path:
+    """Return a hidden non-library backup path safe against stray-DLL checks."""
+    candidate = dest / f".{stem}.replaced-{now}"
+    counter = 1
+    while candidate.exists():
+        candidate = dest / f".{stem}.replaced-{now}-{counter}"
+        counter += 1
+    _reject_symlink(candidate)
+    return candidate
+
+
+def _replace_file_resilient(
+    tmp: Path,
+    target: Path,
+    *,
+    now: int,
+    sleep_fn: Callable[[float], None] = time.sleep,
+    max_attempts: int = 4,
+) -> Path | None:
+    """Replace `target` with `tmp`, retrying transient PermissionErrors and rotating locked files aside."""
+    last_err: PermissionError | None = None
+    for attempt in range(1, max_attempts + 1):
+        try:
+            os.replace(tmp, target)
+            return None
+        except PermissionError as err:
+            last_err = err
+            if attempt < max_attempts:
+                sleep_fn(0.2 * (2 ** (attempt - 1)))
+
+    if not target.exists():
+        raise RuntimeError(
+            f"could not place {target} ({last_err}); stop any running Footnote process and try again"
+        ) from last_err
+
+    backup = _next_replaced_backup(target.parent, target.stem, now)
+    try:
+        target.rename(backup)
+    except PermissionError as err:
+        raise RuntimeError(
+            f"could not replace {target} ({err}); stop any running Footnote daemon or tray process and try again"
+        ) from err
+
+    try:
+        os.replace(tmp, target)
+    except OSError as err:
+        try:
+            backup.rename(target)
+        except OSError:
+            pass
+        raise RuntimeError(
+            f"could not place {target} ({err}); stop any running Footnote daemon or tray process and try again"
+        ) from err
+
+    try:
+        backup.unlink(missing_ok=True)
+        return None
+    except PermissionError:
+        return backup
+
+
+def place_gguf_runtime(
+    offer: Mapping[str, Any],
+    built: Mapping[str, Path],
+    state_dir: Path,
+    now: int,
+    *,
+    sleep_fn: Callable[[float], None] = time.sleep,
+    max_replace_attempts: int = 4,
+) -> Path:
     """Place the runtime files the engine's offer names (its CPU module for this processor) and the install receipt, as
     `footnote plugins install gguf-runtime` writes them. Returns the receipt path."""
     import tempfile
@@ -294,6 +364,7 @@ def place_gguf_runtime(offer: Mapping[str, Any], built: Mapping[str, Path], stat
     dest = plugins_dir / plugin["id"]
     _reject_symlink(dest)
     dest.mkdir(parents=True, exist_ok=True)
+    retained_backups: set[Path] = set()
     for name in names:
         if name not in built:
             raise RuntimeError(f"the runtime build has no {name}")
@@ -306,14 +377,40 @@ def place_gguf_runtime(offer: Mapping[str, Any], built: Mapping[str, Path], stat
         tmp = Path(tmp_name)
         try:
             shutil.copy2(src, tmp)
-            os.replace(tmp, target)
+            retained = _replace_file_resilient(
+                tmp, target, now=now, sleep_fn=sleep_fn, max_attempts=max_replace_attempts
+            )
+            if retained is not None:
+                retained_backups.add(retained)
         except BaseException:
             tmp.unlink(missing_ok=True)
             raise
     # A library the receipt does not list would make the engine refuse the folder.
     for stray in dest.iterdir():
         if (stray.suffix.lower() in (".dll", ".so") or ".so." in stray.name.lower()) and stray.name not in names:
-            stray.unlink()
+            try:
+                stray.unlink()
+            except PermissionError:
+                backup = _next_replaced_backup(dest, stray.stem, now)
+                try:
+                    stray.rename(backup)
+                except PermissionError as err:
+                    raise RuntimeError(
+                        f"could not remove or rotate stray library {stray} ({err}); stop any running Footnote daemon or tray process and try again"
+                    ) from err
+                retained_backups.add(backup)
+    for old_backup in dest.glob(".*.replaced-*"):
+        if old_backup in retained_backups or not old_backup.is_file():
+            continue
+        try:
+            old_backup.unlink()
+        except PermissionError:
+            pass
+    if retained_backups:
+        print(
+            f"Note: {len(retained_backups)} old GGUF runtime file(s) stayed in use; "
+            "restart any running Footnote daemon/tray process to load the updated runtime."
+        )
     main_file = dest / names[0]
     receipt = {
         "id": plugin["id"], "name": plugin["name"], "platform": plugin["platform"], "version": plugin["version"],
