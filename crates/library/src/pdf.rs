@@ -755,14 +755,13 @@ fn pdfium_verify_cache() -> &'static Mutex<HashSet<PdfiumVerifyKey>> {
 }
 
 #[cfg(test)]
-fn pdfium_verify_cache_misses_counter() -> &'static std::sync::atomic::AtomicUsize {
-    static MISSES: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
-    &MISSES
+thread_local! {
+    static PDFIUM_VERIFY_CACHE_MISSES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 #[cfg(test)]
 fn pdfium_verify_cache_misses() -> usize {
-    pdfium_verify_cache_misses_counter().load(std::sync::atomic::Ordering::Relaxed)
+    PDFIUM_VERIFY_CACHE_MISSES.with(std::cell::Cell::get)
 }
 
 /// Verify `<state>/plugins/pdfium/<lib>` against company policy, its `installed.json` receipt
@@ -819,7 +818,7 @@ fn verify_plugin_pdfium_cached_at(
         return Ok(());
     }
     #[cfg(test)]
-    pdfium_verify_cache_misses_counter().fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    PDFIUM_VERIFY_CACHE_MISSES.with(|c| c.set(c.get().saturating_add(1)));
     footnote_core::plugin_verify::verify_single_file_plugin_at(
         state,
         PDFIUM_PLUGIN_ID,

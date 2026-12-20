@@ -1,7 +1,11 @@
 """The commit and MR title rule: `python scripts/test_check_commits.py`."""
 import importlib.util
+import io
+import sys
 import unittest
+from contextlib import redirect_stdout
 from pathlib import Path
+from unittest import mock
 
 spec = importlib.util.spec_from_file_location("check_commits", Path(__file__).with_name("check-commits.py"))
 cc = importlib.util.module_from_spec(spec)
@@ -33,6 +37,24 @@ class Rule(unittest.TestCase):
             os.environ.pop(k, None)
         os.environ["CI_MERGE_REQUEST_TITLE"] = "docs: x"
         self.assertEqual(cc.mr_title(), "docs: x")
+
+    def test_cli_mr_title_accepts_explicit_argument(self):
+        for ok_title in ("fix(scope): short title", "Draft: fix(scope): short title"):
+            buf = io.StringIO()
+            with mock.patch.object(sys, "argv", ["check-commits.py", "--mr-title", ok_title]):
+                with redirect_stdout(buf):
+                    self.assertEqual(cc.main(), 0, buf.getvalue())
+
+        buf = io.StringIO()
+        with mock.patch.object(sys, "argv", ["check-commits.py", "--mr-title", "fix: " + "x" * 56]):
+            with redirect_stdout(buf):
+                self.assertEqual(cc.main(), 1)
+        self.assertIn("at most 60", buf.getvalue())
+
+        buf = io.StringIO()
+        with mock.patch.object(sys, "argv", ["check-commits.py", "--mr-title", "Missing conventional prefix"]):
+            with redirect_stdout(buf):
+                self.assertEqual(cc.main(), 1)
 
 
 if __name__ == "__main__":

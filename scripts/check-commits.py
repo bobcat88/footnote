@@ -3,7 +3,7 @@ request title at most 60, so the issue number and later prefixes still fit.
 
     python scripts/check-commits.py <base> [head]   every non-merge commit in <base>..<head> (default HEAD)
     python scripts/check-commits.py --message FILE  one message (a commit-msg hook can call this)
-    python scripts/check-commits.py --mr-title      the title of this CI merge request (it becomes the squash commit)
+    python scripts/check-commits.py --mr-title [TITLE]  the CI MR title, or a candidate local title (<= 60 chars)
 
 Types: feat fix perf refactor docs test build ci chore style revert (git-cliff reads them for CHANGELOG.md and the next
 version). Commits authored before the rule (16 November 2026, 07:00 CET) are not checked: published history is not rewritten.
@@ -58,7 +58,8 @@ def title_problem(title: str) -> str | None:
 
 def main() -> int:
     if sys.argv[1:2] == ["--mr-title"]:
-        bad = title_problem(mr_title())
+        title = sys.argv[2] if len(sys.argv) > 2 else mr_title()
+        bad = title_problem(title)
         if bad:
             print(bad)
         return 1 if bad else 0
