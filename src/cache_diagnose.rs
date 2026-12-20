@@ -6,17 +6,18 @@ use anyhow::Result;
 use footnote_core::portable;
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
-use std::fs::File;
 use std::hash::{Hash, Hasher};
-use std::io::{BufRead, BufReader, Read};
 use std::path::{Path, PathBuf};
 
-use crate::usage::{FileState, Parse, lean_ledger, sessions, sources};
+#[cfg(test)]
+use crate::usage::read_capped_line;
+use crate::usage::{
+    FileState, MAX_ZSTD_SESSION_BYTES, Parse, lean_ledger, sessions, sources,
+    stream_transcript_lines,
+};
 
 const MAX_DIAGNOSE_LINE: usize = 4 * 1024 * 1024;
 const HOT_REREAD_TOP_N: usize = 10;
-const ZSTD_SESSION_WINDOW_LOG: u32 = 27;
-const MAX_ZSTD_SESSION_BYTES: u64 = 1 << ZSTD_SESSION_WINDOW_LOG;
 
 /// Aggregate counters collected across all scanned sessions.
 #[derive(Default)]
@@ -270,173 +271,129 @@ pub(crate) fn diagnose_with_paths(
 }
 
 fn analyze_session_file(path: &Path, parse: Parse, first: &str, agg: &mut DiagnoseAgg) {
-    if footnote_core::no_links(path).is_err() {
-        return;
-    }
-    let Ok(f) = File::open(path) else {
+    let mut st = FileState::default();
+    let mut tracker = SessionTracker::default();
+    let mut session_counted = false;
+    let Ok(truncated) =
+        stream_transcript_lines(path, MAX_ZSTD_SESSION_BYTES, MAX_DIAGNOSE_LINE, |raw| {
+            analyze_session_line(
+                raw,
+                parse,
+                first,
+                &mut st,
+                &mut tracker,
+                &mut session_counted,
+                agg,
+            );
+        })
+    else {
         return;
     };
-    if path.extension().is_some_and(|x| x == "zstd") {
-        let Ok(mut decoder) = zstd::stream::read::Decoder::new(BufReader::new(f)) else {
-            return;
-        };
-        if decoder.window_log_max(ZSTD_SESSION_WINDOW_LOG).is_err() {
-            return;
-        }
-        {
-            let mut reader = BufReader::new((&mut decoder).take(MAX_ZSTD_SESSION_BYTES));
-            analyze_session_reader(&mut reader, parse, first, agg);
-        }
-        // A byte past the limit means the session was cut short.
-        if !matches!(decoder.read(&mut [0]), Ok(0)) {
-            agg.oversized_sessions += 1;
-        }
-    } else {
-        let mut reader = BufReader::new(f);
-        analyze_session_reader(&mut reader, parse, first, agg);
+    finish_session_tracker(tracker, agg);
+    if truncated {
+        agg.oversized_sessions += 1;
     }
 }
 
-fn analyze_session_reader(
-    reader: &mut impl BufRead,
+fn analyze_session_line(
+    raw: &[u8],
     parse: Parse,
     first: &str,
+    st: &mut FileState,
+    tracker: &mut SessionTracker,
+    session_counted: &mut bool,
     agg: &mut DiagnoseAgg,
 ) {
-    let mut st = FileState::default();
-    let mut tracker = SessionTracker::default();
-    let mut line_buf = Vec::with_capacity(4096);
-    let mut session_counted = false;
-
-    while read_capped_line(reader, &mut line_buf, MAX_DIAGNOSE_LINE).unwrap_or(false) {
-        let trimmed = trim_line_end(&line_buf);
-        if trimmed.is_empty() {
-            continue;
-        }
-
-        let parsed = parse(trimmed, &mut st);
-        if let Some((ref date, _, _)) = parsed {
-            if !date.is_empty() && date.as_str() < first {
-                tracker.started_before_window = true;
-                continue;
-            }
-        } else if line_date_before(trimmed, first) {
-            tracker.started_before_window = true;
-            continue;
-        }
-
-        if let Some(v) = parse_json_if_relevant(trimmed) {
-            inspect_line_signals(&v, &mut tracker, agg);
-        }
-
-        let Some((_, model, tokens)) = parsed else {
-            continue;
-        };
-        if !session_counted {
-            agg.sessions_scanned += 1;
-            session_counted = true;
-        }
-
-        tracker.turns += 1;
-        agg.turns_analyzed += 1;
-
-        let cache_write = tokens.cache_write_5m + tokens.cache_write_1h;
-        agg.total_input += tokens.input;
-        agg.total_cache_read += tokens.cache_read;
-        agg.total_cache_write += cache_write;
-
-        if tracker.turns == 1 && !tracker.started_before_window {
-            let prefix_est = tokens.cache_read + cache_write + tokens.input;
-            if prefix_est > 0 {
-                agg.session_prefix_samples.push(prefix_est);
-            }
-        }
-
-        if let Some(prev) = tracker.prev_model.as_deref()
-            && prev != model
-        {
-            agg.model_switches += 1;
-        }
-        tracker.prev_model = Some(model);
-
-        let is_cold_write = cache_write > 0
-            && (tokens.cache_read == 0
-                || tokens
-                    .cache_read
-                    .checked_mul(10)
-                    .is_some_and(|scaled| scaled < cache_write));
-        if is_cold_write {
-            tracker.consecutive_cold_writes += 1;
-            if tracker.consecutive_cold_writes >= 2 {
-                agg.unexpected_cold_writes += 1;
-            }
-        } else {
-            tracker.consecutive_cold_writes = 0;
-        }
-
-        let is_mid_invalidation = tracker.prev_cache_read > 1000
-            && tokens
-                .cache_read
-                .checked_mul(2)
-                .is_some_and(|scaled| scaled < tracker.prev_cache_read)
-            && (cache_write > 0
-                || tokens
-                    .input
-                    .checked_mul(2)
-                    .is_none_or(|scaled| scaled > tracker.prev_cache_read));
-        if is_mid_invalidation {
-            agg.mid_session_invalidations += 1;
-            agg.compaction_rebuild_tokens += cache_write + tokens.input;
-            agg.compaction_rebuild_cost_usd += tokens.cost_cache_write + tokens.cost_input;
-        }
-        tracker.prev_cache_read = tokens.cache_read;
+    let trimmed = trim_line_end(raw);
+    if trimmed.is_empty() {
+        return;
     }
 
+    let parsed = parse(trimmed, st);
+    if let Some((ref date, _, _)) = parsed {
+        if !date.is_empty() && date.as_str() < first {
+            tracker.started_before_window = true;
+            return;
+        }
+    } else if line_date_before(trimmed, first) {
+        tracker.started_before_window = true;
+        return;
+    }
+
+    if let Some(v) = parse_json_if_relevant(trimmed) {
+        inspect_line_signals(&v, tracker, agg);
+    }
+
+    let Some((_, model, tokens)) = parsed else {
+        return;
+    };
+    if !*session_counted {
+        agg.sessions_scanned += 1;
+        *session_counted = true;
+    }
+
+    tracker.turns += 1;
+    agg.turns_analyzed += 1;
+
+    let cache_write = tokens.cache_write_5m + tokens.cache_write_1h;
+    agg.total_input += tokens.input;
+    agg.total_cache_read += tokens.cache_read;
+    agg.total_cache_write += cache_write;
+
+    if tracker.turns == 1 && !tracker.started_before_window {
+        let prefix_est = tokens.cache_read + cache_write + tokens.input;
+        if prefix_est > 0 {
+            agg.session_prefix_samples.push(prefix_est);
+        }
+    }
+
+    if let Some(prev) = tracker.prev_model.as_deref()
+        && prev != model
+    {
+        agg.model_switches += 1;
+    }
+    tracker.prev_model = Some(model);
+
+    let is_cold_write = cache_write > 0
+        && (tokens.cache_read == 0
+            || tokens
+                .cache_read
+                .checked_mul(10)
+                .is_some_and(|scaled| scaled < cache_write));
+    if is_cold_write {
+        tracker.consecutive_cold_writes += 1;
+        if tracker.consecutive_cold_writes >= 2 {
+            agg.unexpected_cold_writes += 1;
+        }
+    } else {
+        tracker.consecutive_cold_writes = 0;
+    }
+
+    let is_mid_invalidation = tracker.prev_cache_read > 1000
+        && tokens
+            .cache_read
+            .checked_mul(2)
+            .is_some_and(|scaled| scaled < tracker.prev_cache_read)
+        && (cache_write > 0
+            || tokens
+                .input
+                .checked_mul(2)
+                .is_none_or(|scaled| scaled > tracker.prev_cache_read));
+    if is_mid_invalidation {
+        agg.mid_session_invalidations += 1;
+        agg.compaction_rebuild_tokens += cache_write + tokens.input;
+        agg.compaction_rebuild_cost_usd += tokens.cost_cache_write + tokens.cost_input;
+    }
+    tracker.prev_cache_read = tokens.cache_read;
+}
+
+fn finish_session_tracker(tracker: SessionTracker, agg: &mut DiagnoseAgg) {
     for (file_path, count) in tracker.file_reads {
         if count >= 2 {
             let extra = count - 1;
             agg.total_reread_events += extra;
             *agg.reread_files.entry(file_path).or_insert(0) += extra;
         }
-    }
-}
-
-/// Read one `\n`-terminated line up to `max_len` bytes, discarding oversized lines while streaming
-/// so `buf` never grows past `max_len`.
-fn read_capped_line(
-    reader: &mut impl BufRead,
-    buf: &mut Vec<u8>,
-    max_len: usize,
-) -> std::io::Result<bool> {
-    buf.clear();
-    let mut oversized = false;
-    loop {
-        let available = reader.fill_buf()?;
-        if available.is_empty() {
-            return Ok(!buf.is_empty());
-        }
-        if let Some(pos) = available.iter().position(|&b| b == b'\n') {
-            if !oversized && buf.len() + pos <= max_len {
-                buf.extend_from_slice(&available[..pos]);
-            } else {
-                oversized = true;
-                buf.clear();
-            }
-            reader.consume(pos + 1);
-            if !oversized {
-                return Ok(true);
-            }
-            oversized = false;
-            continue;
-        }
-        let len = available.len();
-        if !oversized && buf.len() + len <= max_len {
-            buf.extend_from_slice(available);
-        } else {
-            oversized = true;
-            buf.clear();
-        }
-        reader.consume(len);
     }
 }
 
@@ -962,7 +919,7 @@ mod tests {
         data.push(b'\n');
         data.extend_from_slice(b"last\n");
 
-        let mut reader = BufReader::new(data.as_slice());
+        let mut reader = std::io::BufReader::new(data.as_slice());
         let mut buf = Vec::new();
         assert!(read_capped_line(&mut reader, &mut buf, 16).unwrap());
         assert_eq!(buf, b"first");

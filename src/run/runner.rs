@@ -148,16 +148,19 @@ pub(super) fn emit_stdout_with_hint(
         python_src_import_hint(cwd, exit_code, raw_output)
     };
     let text = format_output_with_hint(body, hint.as_deref());
-    let mut stdout = std::io::stdout().lock();
-    let _ = stdout.write_all(text.as_bytes());
-    let _ = stdout.flush();
+    write_stdout(&text);
     text.len()
 }
 
 pub(super) fn write_stdout(text: &str) {
     let mut stdout = std::io::stdout().lock();
-    let _ = stdout.write_all(text.as_bytes());
-    let _ = stdout.flush();
+    if let Err(err) = stdout
+        .write_all(text.as_bytes())
+        .and_then(|()| stdout.flush())
+        && err.kind() != std::io::ErrorKind::BrokenPipe
+    {
+        eprintln!("footnote run: stdout write failed: {err}");
+    }
 }
 
 /// Where the input came from: a finished run to print as is, or output to filter.
@@ -695,8 +698,10 @@ pub(super) fn record_wac_block(cwd: &Path, cmd: &[String]) {
             at: footnote_core::now_secs(),
         },
     );
-    if let Ok(bytes) = serde_json::to_vec(&blocks) {
-        let _ = crate::atomic::write_bytes_atomic(&path, &bytes);
+    if let Ok(bytes) = serde_json::to_vec(&blocks)
+        && let Err(err) = crate::atomic::write_bytes_atomic(&path, &bytes)
+    {
+        eprintln!("footnote run: failed to persist WAC block state: {err}");
     }
 }
 

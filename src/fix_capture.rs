@@ -4,7 +4,6 @@ use std::borrow::Cow;
 use std::{
     collections::HashMap,
     fs,
-    io::Read,
     path::{Path, PathBuf},
 };
 
@@ -430,7 +429,7 @@ impl Capture {
 
     #[cfg(test)]
     fn read(&mut self, transcript: &str, cwd: &str) -> Option<Scan> {
-        use std::io::{Seek, SeekFrom};
+        use std::io::{Read, Seek, SeekFrom};
         let mut file = fs::File::open(transcript).ok()?;
         let len = file.metadata().ok()?.len();
         self.sync(transcript, cwd, len);
@@ -696,40 +695,12 @@ fn to_unix_ms(ts: i64) -> i64 {
 
 /// Scans `transcript` for test recoveries in `cwd`'s checkout and returns their Unix-millisecond timestamps.
 pub(crate) fn scan_recovery_timestamps(transcript: &Path, cwd: &Path) -> Vec<i64> {
-    use std::io::{BufRead, Seek, SeekFrom};
     const MAX_RECOVERY_BYTES: u64 = 64 * 1024 * 1024;
-    let Ok(mut file) = fs::File::open(transcript) else {
-        return Vec::new();
-    };
     let Ok(cwd) = fs::canonicalize(cwd) else {
         return Vec::new();
     };
     let Some(root) = checkout_of(&cwd) else {
         return Vec::new();
-    };
-    let mut line = Vec::new();
-    let mut reader: Box<dyn BufRead> = if transcript.extension().is_some_and(|e| e == "zstd") {
-        let Ok(mut decoder) = zstd::stream::read::Decoder::new(file) else {
-            return Vec::new();
-        };
-        let _ = decoder.window_log_max(27);
-        Box::new(std::io::BufReader::new(decoder.take(MAX_RECOVERY_BYTES)))
-    } else {
-        let len = file.metadata().map(|m| m.len()).unwrap_or(0);
-        if len > MAX_RECOVERY_BYTES {
-            if file
-                .seek(SeekFrom::Start(len - MAX_RECOVERY_BYTES))
-                .is_err()
-            {
-                return Vec::new();
-            }
-            let mut br = std::io::BufReader::new(file.take(MAX_RECOVERY_BYTES));
-            let _ = br.read_until(b'\n', &mut line);
-            line.clear();
-            Box::new(br)
-        } else {
-            Box::new(std::io::BufReader::new(file.take(MAX_RECOVERY_BYTES)))
-        }
     };
     let mut capture = Capture::default();
     let mut running = HashMap::new();
@@ -742,26 +713,26 @@ pub(crate) fn scan_recovery_timestamps(transcript: &Path, cwd: &Path) -> Vec<i64
         "\"tool_result\"",
     ]
     .map(memchr::memmem::Finder::new);
-    loop {
-        line.clear();
-        match reader.read_until(b'\n', &mut line) {
-            Ok(0) | Err(_) => break,
-            Ok(_) => {}
-        }
-        if !needles.iter().any(|needle| needle.find(&line).is_some()) {
-            continue;
-        }
-        let mut scan = Scan::default();
-        capture.process_line(
-            &line,
-            &cwd,
-            root,
-            &mut running,
-            &mut dirs,
-            &mut scan,
-            &mut recoveries,
-        );
-    }
+    let _ = crate::usage::stream_transcript_tail_lines(
+        transcript,
+        MAX_RECOVERY_BYTES,
+        crate::usage::MAX_LINE_BYTES,
+        |line| {
+            if !needles.iter().any(|needle| needle.find(line).is_some()) {
+                return;
+            }
+            let mut scan = Scan::default();
+            capture.process_line(
+                line,
+                &cwd,
+                root,
+                &mut running,
+                &mut dirs,
+                &mut scan,
+                &mut recoveries,
+            );
+        },
+    );
     recoveries
 }
 

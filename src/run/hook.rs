@@ -45,10 +45,7 @@ pub(super) enum HookDecision {
 }
 
 pub(super) fn hook_agent_tool(event: &Value) -> (&'static str, &str) {
-    let agent = if event.get("toolCall").is_some()
-        || event.get("conversationId").is_some()
-        || event.get("hookEventName").is_some()
-    {
+    let agent = if crate::usage::is_agy_event(event) || event.get("hookEventName").is_some() {
         "antigravity"
     } else if event.get("turn_id").is_some() {
         "codex"
@@ -144,10 +141,7 @@ pub(super) fn hook_decision_in(
             return (Pass("not-covered"), None);
         }
     }
-    if !SHELL_TOOLS
-        .iter()
-        .any(|name| tool.eq_ignore_ascii_case(name))
-    {
+    if !crate::usage::is_rewrite_shell_tool(tool) {
         return (Pass("not-covered"), None);
     }
     // A Windows agent that reaches this Linux build through `wsl.exe` sends its Windows cwd; its command runs on
@@ -236,15 +230,7 @@ pub(super) fn hook_decision_in(
     )
 }
 
-pub(super) const SHELL_TOOLS: &[&str] = &[
-    "bash",
-    "powershell",
-    "shell",
-    "run_command",
-    "run_shell_command",
-    "command",
-    "terminal",
-];
+pub(super) const SHELL_TOOLS: &[&str] = crate::usage::REWRITE_SHELL_TOOLS;
 
 /// Canonical Antigravity edit tools intercepted across hook installers, cache invalidation, and telemetry.
 pub(crate) const AGY_EDIT_TOOLS: &[&str] = &[
@@ -1108,14 +1094,7 @@ pub(super) fn outline_instead_in(
 }
 
 pub(super) fn looks_like_agy_raw(raw: &str) -> bool {
-    if let Ok(event) = serde_json::from_str::<Value>(raw)
-        && event.is_object()
-    {
-        return hook_agent_tool(&event).0 == "antigravity";
-    }
-    raw.contains("\"toolCall\"")
-        || raw.contains("\"conversationId\"")
-        || raw.contains("\"hookEventName\"")
+    crate::usage::looks_like_agy_raw(raw)
 }
 
 /// Standalone `footnote hook lean` entrypoint: fast, SQLite-free PreToolUse command rewriter.
@@ -1313,6 +1292,7 @@ pub(super) fn log_hook_decision(
     // One `write` for the whole row: on a file opened with `append`, another hook's row cannot land inside it, as it could
     // between the calls of `write_all`. Telemetry never fails a hook, so the result is dropped. A short write happens only
     // when the disk or quota is full, where the next write fails as well; the reader skips the partial line it leaves.
+    // lint-ignore: let-underscore-write - best-effort telemetry row; hooks never fail or emit stderr for logging
     let _ = file.write(line.as_bytes());
 }
 

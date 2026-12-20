@@ -256,24 +256,7 @@ pub(super) fn is_edit_tool(tool: &str) -> bool {
     crate::run::is_known_edit_tool(tool)
 }
 
-pub(super) fn is_shell_tool(tool: &str) -> bool {
-    matches!(
-        tool.to_ascii_lowercase().as_str(),
-        "bash"
-            | "powershell"
-            | "pwsh"
-            | "cmd"
-            | "run_terminal"
-            | "exec"
-            | "exec_command"
-            | "shell"
-            | "shell_command"
-            | "run_command"
-            | "run_shell_command"
-            | "command"
-            | "terminal"
-    )
-}
+pub(super) use super::shell::is_shell_tool;
 
 pub(super) fn is_create_issue_tool(tool: &str) -> bool {
     let low = tool.to_ascii_lowercase();

@@ -83,8 +83,10 @@ pub(super) fn save_repeat_state(path: &Path, mut map: BTreeMap<String, RepeatEnt
             map.remove(&old_k);
         }
     }
-    if let Ok(bytes) = serde_json::to_vec(&map) {
-        let _ = crate::atomic::write_bytes_atomic(path, &bytes);
+    if let Ok(bytes) = serde_json::to_vec(&map)
+        && let Err(err) = crate::atomic::write_bytes_atomic(path, &bytes)
+    {
+        eprintln!("footnote run: failed to persist repeat state: {err}");
     }
 }
 

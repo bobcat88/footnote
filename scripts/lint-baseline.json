@@ -2,11 +2,7 @@
   "_doc": "Ratchet baselines for the agent lint rules (#327). Counts only go down; see docs/RUST-RULES.md#lint-ratchet.",
   "colocated-test": {},
   "component-filename": {},
-  "let-underscore-write": {
-    "src/run/hook.rs": 1,
-    "src/run/runner.rs": 4,
-    "src/session_context.rs": 1
-  },
+  "let-underscore-write": {},
   "no-module-mock": {},
   "parser-arithmetic": {},
   "parser-indexing": {},
