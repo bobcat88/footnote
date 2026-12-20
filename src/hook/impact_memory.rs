@@ -4,6 +4,7 @@ use super::{post_tool::has_memory_tag, pre_tool::is_non_personal_in_scope};
 use anyhow::Result;
 use serde_json::{Value, json};
 use std::collections::{HashMap, HashSet};
+#[cfg(test)]
 use std::path::Path;
 
 /// Maximum number of indirect memories surfaced per pre-edit hook (#660).
@@ -63,8 +64,34 @@ fn attach_via_explanation(m: &mut Value, via: &str) {
 
 /// Surface at most [`INDIRECT_MEMORY_LIMIT`] anchored decisions or fixes from direct (depth-1)
 /// callers or file dependents, preserving strict scope isolation and zero duplicates with direct hits.
+#[cfg(test)]
 pub(super) fn indirect_memories_for_edit(
     db: &Path,
+    project: &str,
+    edited_anchor: &str,
+    direct_callers: &[DirectCallerRef],
+    file_dependents: &[String],
+    shown: &[i64],
+    direct_memories: &[Value],
+) -> Result<Vec<Value>> {
+    if direct_callers.is_empty() && file_dependents.is_empty() {
+        return Ok(Vec::new());
+    }
+    let conn = crate::app::open(db, false)?;
+    indirect_memories_for_edit_with_conn(
+        &conn,
+        project,
+        edited_anchor,
+        direct_callers,
+        file_dependents,
+        shown,
+        direct_memories,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) fn indirect_memories_for_edit_with_conn(
+    conn: &rusqlite::Connection,
     project: &str,
     edited_anchor: &str,
     direct_callers: &[DirectCallerRef],
@@ -118,9 +145,8 @@ pub(super) fn indirect_memories_for_edit(
         return Ok(Vec::new());
     }
 
-    let conn = crate::app::open(db, false)?;
     let hits = crate::memory::anchored_in_scope_with_anchor(
-        &conn,
+        conn,
         &ordered_anchors,
         Some(project),
         INDIRECT_FETCH_LIMIT,

@@ -40,6 +40,63 @@ struct DiagnoseAgg {
     oversized_sessions: u64,
 }
 
+impl DiagnoseAgg {
+    fn merge(&mut self, other: Self) {
+        self.sessions_scanned += other.sessions_scanned;
+        self.turns_analyzed += other.turns_analyzed;
+        self.total_input += other.total_input;
+        self.total_cache_read += other.total_cache_read;
+        self.total_cache_write += other.total_cache_write;
+        self.unexpected_cold_writes += other.unexpected_cold_writes;
+        self.mid_session_invalidations += other.mid_session_invalidations;
+        self.model_switches += other.model_switches;
+        self.tool_schema_churn_events += other.tool_schema_churn_events;
+        self.prompt_drift_events += other.prompt_drift_events;
+        self.compaction_rebuild_tokens += other.compaction_rebuild_tokens;
+        self.compaction_rebuild_cost_usd += other.compaction_rebuild_cost_usd;
+        self.session_prefix_samples
+            .extend(other.session_prefix_samples);
+        for (k, v) in other.reread_files {
+            *self.reread_files.entry(k).or_insert(0) += v;
+        }
+        self.total_reread_events += other.total_reread_events;
+        self.oversized_sessions += other.oversized_sessions;
+    }
+}
+
+/// Run `f` over `work` on up to 8 threads, matching `usage::report::par_map`.
+fn par_map<T: Send, R: Send>(work: Vec<T>, f: impl Fn(T) -> R + Sync) -> Vec<R> {
+    if work.len() <= 1 {
+        return work.into_iter().map(f).collect();
+    }
+    let workers = std::thread::available_parallelism()
+        .map_or(4, |n| n.get().clamp(2, 8))
+        .min(work.len());
+    let queue = std::sync::Mutex::new(work.into_iter());
+    let f = &f;
+    std::thread::scope(|s| {
+        let handles: Vec<_> = (0..workers)
+            .map(|_| {
+                s.spawn(|| {
+                    let mut mine = Vec::new();
+                    loop {
+                        let next = queue.lock().ok().and_then(|mut q| q.next());
+                        let Some(item) = next else {
+                            break;
+                        };
+                        mine.push(f(item));
+                    }
+                    mine
+                })
+            })
+            .collect();
+        handles
+            .into_iter()
+            .flat_map(|h| h.join().unwrap_or_else(|e| std::panic::resume_unwind(e)))
+            .collect()
+    })
+}
+
 /// Per-session state tracked while streaming transcript lines.
 #[derive(Default)]
 struct SessionTracker {
@@ -79,7 +136,7 @@ pub(crate) fn diagnose_with_paths(
         .unwrap_or(std::time::UNIX_EPOCH);
 
     let mut seen_files = BTreeSet::new();
-    let mut agg = DiagnoseAgg::default();
+    let mut work: Vec<(PathBuf, Parse)> = Vec::new();
 
     for &(agent, ref dir, parse) in source_list {
         for file in sessions(agent, dir) {
@@ -93,8 +150,17 @@ pub(crate) fn diagnose_with_paths(
             if !seen_files.insert(key) {
                 continue;
             }
-            analyze_session_file(&file, parse, &first, &mut agg);
+            work.push((file, parse));
         }
+    }
+
+    let mut agg = DiagnoseAgg::default();
+    for partial in par_map(work, |(file, parse)| {
+        let mut local = DiagnoseAgg::default();
+        analyze_session_file(&file, parse, &first, &mut local);
+        local
+    }) {
+        agg.merge(partial);
     }
 
     let prefix_info = home

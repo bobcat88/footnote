@@ -836,8 +836,8 @@ pub(super) fn handle_post_tool_failure(
     }
     let sync = SharedDeliverySync::open(&dir, &mut st, e, &project, &db, false);
     let signals = extract_task_signals(&combined, &e.cwd);
-    let (conn, mut list) = timed("hook.failed_command", SpanStart::Skip, || -> Result<_> {
-        let conn = crate::app::open(&db, false)?;
+    let (mut conn, mut list) = timed("hook.failed_command", SpanStart::Skip, || -> Result<_> {
+        let conn = crate::app::open(&db, true)?;
         let list = crate::memory::match_error_signatures(
             &conn,
             &signatures,
@@ -963,9 +963,7 @@ pub(super) fn handle_post_tool_failure(
         .filter(|(_, m, _)| m["kind"].as_str() == Some("fix"))
         .filter_map(|(_, m, _)| m["id"].as_i64())
         .collect();
-    if !surfaced_fix_ids.is_empty()
-        && let Ok(mut wconn) = crate::app::open(&db, true)
-    {
+    if !surfaced_fix_ids.is_empty() {
         let hits: Vec<crate::memory::RecurrenceHit<'_>> = surfaced_fix_ids
             .iter()
             .map(|&chunk_id| crate::memory::RecurrenceHit {
@@ -974,7 +972,7 @@ pub(super) fn handle_post_tool_failure(
                 signal: "failed_command",
             })
             .collect();
-        let _ = crate::memory::record_recurrences(&mut wconn, &hits);
+        let _ = crate::memory::record_recurrences(&mut conn, &hits);
     }
     let hit_ids: Vec<Value> = allocated
         .memories

@@ -1,6 +1,6 @@
 //! Identify a test recovery from the host's transcript, without storing commands or tool output.
 use serde::{Deserialize, Serialize};
-use serde_json::Value;
+use std::borrow::Cow;
 use std::{
     collections::HashMap,
     fs,
@@ -49,6 +49,325 @@ pub(crate) struct Scan {
     pub(crate) commit: bool,
     /// More than `MAX_SCAN` was new since the last scan and only the newest part was read.
     pub(crate) gap: bool,
+}
+
+#[derive(Deserialize, Default)]
+struct FixDuration {
+    secs: Option<i64>,
+    nanos: Option<i64>,
+}
+
+#[derive(Deserialize, Default)]
+struct FixFileChange<'a> {
+    #[serde(default, borrow, rename = "type")]
+    kind: Option<Cow<'a, str>>,
+    #[serde(default, borrow)]
+    move_path: Option<Cow<'a, str>>,
+}
+
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum FixCommand<'a> {
+    Str(#[serde(borrow)] Cow<'a, str>),
+    Args(#[serde(borrow)] Vec<Cow<'a, str>>),
+}
+
+#[derive(Deserialize, Default)]
+struct FixItem<'a> {
+    #[serde(default, borrow, rename = "type")]
+    kind: Option<Cow<'a, str>>,
+    #[serde(default, borrow)]
+    cwd: Option<Cow<'a, str>>,
+    #[serde(default, borrow)]
+    status: Option<Cow<'a, str>>,
+    #[serde(default)]
+    exit_code: Option<i64>,
+    #[serde(default)]
+    duration: Option<FixDuration>,
+    #[serde(default, borrow)]
+    command: Option<FixCommand<'a>>,
+    #[serde(default, borrow)]
+    changes: Option<HashMap<Cow<'a, str>, FixFileChange<'a>>>,
+}
+
+#[derive(Deserialize, Default)]
+struct FixPayload<'a> {
+    #[serde(default, borrow, rename = "type")]
+    kind: Option<Cow<'a, str>>,
+    #[serde(default, borrow)]
+    item: Option<FixItem<'a>>,
+}
+
+#[derive(Deserialize, Default)]
+struct FixPartInput<'a> {
+    #[serde(default)]
+    run_in_background: Option<bool>,
+    #[serde(default, borrow)]
+    command: Option<Cow<'a, str>>,
+    #[serde(default, borrow)]
+    file_path: Option<Cow<'a, str>>,
+}
+
+#[derive(Deserialize)]
+struct FixTextBlock<'a> {
+    #[serde(default, borrow, rename = "type")]
+    kind: Option<Cow<'a, str>>,
+    #[serde(default, borrow)]
+    text: Option<Cow<'a, str>>,
+}
+
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum FixContent<'a> {
+    Str(#[serde(borrow)] Cow<'a, str>),
+    Blocks(#[serde(borrow)] Vec<FixTextBlock<'a>>),
+    Other(serde::de::IgnoredAny),
+}
+
+#[derive(Deserialize, Default)]
+struct FixPart<'a> {
+    #[serde(default, borrow, rename = "type")]
+    kind: Option<Cow<'a, str>>,
+    #[serde(default, borrow)]
+    id: Option<Cow<'a, str>>,
+    #[serde(default, borrow)]
+    name: Option<Cow<'a, str>>,
+    #[serde(default, borrow)]
+    tool_use_id: Option<Cow<'a, str>>,
+    #[serde(default)]
+    is_error: Option<bool>,
+    #[serde(default, borrow)]
+    input: Option<FixPartInput<'a>>,
+    #[serde(default, borrow)]
+    content: Option<FixContent<'a>>,
+}
+
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum FixMsgContent<'a> {
+    Parts(#[serde(borrow)] Vec<FixPart<'a>>),
+    Other(serde::de::IgnoredAny),
+}
+
+#[derive(Deserialize, Default)]
+struct FixMessage<'a> {
+    #[serde(default, borrow)]
+    content: Option<FixMsgContent<'a>>,
+}
+
+#[derive(Deserialize, Default)]
+struct FixToolResult<'a> {
+    #[serde(default)]
+    interrupted: Option<bool>,
+    #[serde(default, rename = "backgroundTaskId")]
+    background_task_id: Option<serde::de::IgnoredAny>,
+    #[serde(default)]
+    stdout: Option<FixStrPresent>,
+    #[serde(default, borrow, rename = "filePath")]
+    file_path: Option<Cow<'a, str>>,
+}
+
+/// Deserializes to `Present(true)` only when the JSON value is a string, skipping its contents.
+#[derive(Default)]
+struct FixStrPresent(bool);
+
+impl<'de> Deserialize<'de> for FixStrPresent {
+    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        struct V;
+        impl<'de> serde::de::Visitor<'de> for V {
+            type Value = FixStrPresent;
+            fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+                f.write_str("any JSON value")
+            }
+            fn visit_str<E: serde::de::Error>(self, _: &str) -> Result<Self::Value, E> {
+                Ok(FixStrPresent(true))
+            }
+            fn visit_borrowed_str<E: serde::de::Error>(
+                self,
+                _: &'de str,
+            ) -> Result<Self::Value, E> {
+                Ok(FixStrPresent(true))
+            }
+            fn visit_bool<E: serde::de::Error>(self, _: bool) -> Result<Self::Value, E> {
+                Ok(FixStrPresent(false))
+            }
+            fn visit_i64<E: serde::de::Error>(self, _: i64) -> Result<Self::Value, E> {
+                Ok(FixStrPresent(false))
+            }
+            fn visit_u64<E: serde::de::Error>(self, _: u64) -> Result<Self::Value, E> {
+                Ok(FixStrPresent(false))
+            }
+            fn visit_f64<E: serde::de::Error>(self, _: f64) -> Result<Self::Value, E> {
+                Ok(FixStrPresent(false))
+            }
+            fn visit_unit<E: serde::de::Error>(self) -> Result<Self::Value, E> {
+                Ok(FixStrPresent(false))
+            }
+            fn visit_seq<A: serde::de::SeqAccess<'de>>(
+                self,
+                mut a: A,
+            ) -> Result<Self::Value, A::Error> {
+                while a.next_element::<serde::de::IgnoredAny>()?.is_some() {}
+                Ok(FixStrPresent(false))
+            }
+            fn visit_map<A: serde::de::MapAccess<'de>>(
+                self,
+                mut a: A,
+            ) -> Result<Self::Value, A::Error> {
+                while a
+                    .next_entry::<serde::de::IgnoredAny, serde::de::IgnoredAny>()?
+                    .is_some()
+                {}
+                Ok(FixStrPresent(false))
+            }
+        }
+        d.deserialize_any(V)
+    }
+}
+
+#[derive(Deserialize)]
+struct FixLine<'a> {
+    #[serde(default, borrow, rename = "type")]
+    kind: Option<Cow<'a, str>>,
+    #[serde(default, borrow)]
+    timestamp: Option<Cow<'a, str>>,
+    #[serde(default, borrow)]
+    cwd: Option<Cow<'a, str>>,
+    #[serde(default, borrow)]
+    payload: Option<FixPayload<'a>>,
+    #[serde(default, borrow)]
+    message: Option<FixMessage<'a>>,
+    #[serde(default, borrow, rename = "toolUseResult")]
+    tool_use_result: Option<FixToolResult<'a>>,
+}
+
+fn fix_completed_calls(row: &FixLine<'_>) -> u64 {
+    if row.kind.as_deref() == Some("event_msg")
+        && row.payload.as_ref().and_then(|p| p.kind.as_deref()) == Some("item_completed")
+    {
+        return u64::from(matches!(
+            row.payload
+                .as_ref()
+                .and_then(|p| p.item.as_ref())
+                .and_then(|i| i.kind.as_deref()),
+            Some("CommandExecution" | "FileChange")
+        ));
+    }
+    if row.kind.as_deref() != Some("user") {
+        return 0;
+    }
+    match row.message.as_ref().and_then(|m| m.content.as_ref()) {
+        Some(FixMsgContent::Parts(parts)) => parts
+            .iter()
+            .filter(|part| part.kind.as_deref() == Some("tool_result"))
+            .count() as u64,
+        _ => 0,
+    }
+}
+
+fn fix_timestamp(row: &FixLine<'_>) -> Option<i64> {
+    let at = time::OffsetDateTime::parse(
+        row.timestamp.as_deref()?,
+        &time::format_description::well_known::Rfc3339,
+    )
+    .ok()?;
+    i64::try_from(at.unix_timestamp_nanos() / 1_000).ok()
+}
+
+fn fix_command_start(item: &FixItem<'_>, completed_at: i64) -> Option<i64> {
+    let duration = item.duration.as_ref()?;
+    let secs = duration.secs?;
+    let nanos = duration.nanos?;
+    if secs < 0 || !(0..1_000_000_000).contains(&nanos) {
+        return None;
+    }
+    let micros = secs.checked_mul(1_000_000)?.checked_add(nanos / 1_000)?;
+    completed_at.checked_sub(micros)
+}
+
+fn fix_same_directory(dirs: &mut HashMap<String, bool>, path: Option<&str>, cwd: &Path) -> bool {
+    let Some(path) = path else {
+        return false;
+    };
+    if let Some(&same) = dirs.get(path) {
+        return same;
+    }
+    let same = fs::canonicalize(path).is_ok_and(|path: PathBuf| path == cwd);
+    dirs.insert(path.to_owned(), same);
+    same
+}
+
+fn fix_codex_raw(item: &FixItem<'_>) -> Option<String> {
+    match item.command.as_ref()? {
+        FixCommand::Str(raw) => Some(raw.clone().into_owned()),
+        FixCommand::Args(args) => {
+            let shell = Path::new(args.first()?.as_ref()).file_stem()?.to_str()?;
+            if matches!(
+                shell.to_ascii_lowercase().as_str(),
+                "pwsh" | "powershell" | "bash" | "sh" | "zsh"
+            ) && matches!(
+                args.get(args.len().checked_sub(2)?)?.as_ref(),
+                "-Command" | "-command" | "-c" | "-lc"
+            ) {
+                return Some(args.last()?.clone().into_owned());
+            }
+            let words: Vec<&str> = args.iter().map(Cow::as_ref).collect();
+            Some(words.join(" "))
+        }
+    }
+}
+
+fn fix_codex_status(item: &FixItem<'_>) -> Option<bool> {
+    match (item.status.as_deref()?, item.exit_code?) {
+        ("completed", 0) => Some(true),
+        ("failed", 1 | 101) => Some(false),
+        _ => None,
+    }
+}
+
+fn fix_claude_action(part: &FixPart<'_>, at: i64) -> Option<Action> {
+    let input = part.input.as_ref()?;
+    match part.name.as_deref()? {
+        "Bash" | "PowerShell" if input.run_in_background != Some(true) => {
+            let command = input.command.as_deref()?;
+            test_key(command)
+                .map(|key| Action::Test(key, at))
+                .or_else(|| mentions_commit(command).then_some(Action::Commit))
+        }
+        "Edit" | "Write" => Some(Action::Edit(input.file_path.as_deref()?.to_owned())),
+        _ => None,
+    }
+}
+
+fn fix_claude_status(part: &FixPart<'_>, result: Option<&FixToolResult<'_>>) -> Option<bool> {
+    if result.is_some_and(|r| r.interrupted == Some(true) || r.background_task_id.is_some()) {
+        return None;
+    }
+    if part.is_error != Some(true) {
+        return result
+            .is_some_and(|r| r.interrupted == Some(false) && r.stdout.as_ref().is_some_and(|s| s.0))
+            .then_some(true);
+    }
+    fn exit_code(text: &str) -> Option<&str> {
+        text.trim_start()
+            .strip_prefix("Exit code ")?
+            .split_whitespace()
+            .next()
+    }
+    let code = match part.content.as_ref()? {
+        FixContent::Str(s) => exit_code(s)?,
+        FixContent::Blocks(blocks) => blocks.iter().find_map(|block| {
+            block
+                .kind
+                .as_deref()
+                .is_none_or(|t| t == "text")
+                .then_some(block.text.as_deref())
+                .flatten()
+                .and_then(exit_code)
+        })?,
+        FixContent::Other(_) => return None,
+    };
+    matches!(code, "1" | "101").then_some(false)
 }
 
 impl Capture {
@@ -204,28 +523,35 @@ impl Capture {
         scan: &mut Scan,
         recoveries: &mut Vec<i64>,
     ) {
-        let Ok(row) = serde_json::from_slice::<Value>(line) else {
+        let Ok(row) = serde_json::from_slice::<FixLine<'_>>(line) else {
             return;
         };
-        scan.steps += completed_calls(&row);
-        let Some(at) = timestamp(&row) else {
+        scan.steps += fix_completed_calls(&row);
+        let Some(at) = fix_timestamp(&row) else {
             return;
         };
-        if row["type"] == "event_msg" && row["payload"]["type"] == "item_completed" {
-            let item = &row["payload"]["item"];
-            match item["type"].as_str() {
+        if row.kind.as_deref() == Some("event_msg")
+            && row.payload.as_ref().and_then(|p| p.kind.as_deref()) == Some("item_completed")
+        {
+            let Some(item) = row.payload.as_ref().and_then(|p| p.item.as_ref()) else {
+                return;
+            };
+            match item.kind.as_deref() {
                 Some("CommandExecution") => {
-                    if codex_status(item) == Some(true)
-                        && same_directory(dirs, &item["cwd"], cwd)
-                        && codex_raw(item).is_some_and(|raw| mentions_commit(&raw))
+                    let status = fix_codex_status(item);
+                    let item_cwd = item.cwd.as_deref();
+                    if status == Some(true)
+                        && fix_same_directory(dirs, item_cwd, cwd)
+                        && fix_codex_raw(item).is_some_and(|raw| mentions_commit(&raw))
                     {
                         scan.commit = true;
                     }
-                    if let (Some(ok), Some(key)) = (codex_status(item), codex_key(item))
-                        && same_directory(dirs, &item["cwd"], cwd)
+                    if let (Some(ok), Some(key)) =
+                        (status, fix_codex_raw(item).and_then(|r| test_key(&r)))
+                        && fix_same_directory(dirs, item_cwd, cwd)
                     {
                         let event_time = if ok {
-                            command_start(item, at)
+                            fix_command_start(item, at)
                         } else {
                             Some(at)
                         };
@@ -234,12 +560,12 @@ impl Capture {
                         }
                     }
                 }
-                Some("FileChange") if item["status"] == "completed" => {
-                    if let Some(changes) = item["changes"].as_object() {
+                Some("FileChange") if item.status.as_deref() == Some("completed") => {
+                    if let Some(changes) = item.changes.as_ref() {
                         for (path, change) in changes {
-                            if matches!(change["type"].as_str(), Some("add" | "update")) {
+                            if matches!(change.kind.as_deref(), Some("add" | "update")) {
                                 self.edit(
-                                    change["move_path"].as_str().unwrap_or(path),
+                                    change.move_path.as_deref().unwrap_or(path.as_ref()),
                                     cwd,
                                     root,
                                     at,
@@ -253,29 +579,33 @@ impl Capture {
             }
             return;
         }
-        let Some(parts) = row["message"]["content"].as_array() else {
+        let Some(FixMsgContent::Parts(parts)) =
+            row.message.as_ref().and_then(|m| m.content.as_ref())
+        else {
             return;
         };
         for part in parts {
-            match part["type"].as_str() {
-                Some("tool_use") if row["type"] == "assistant" => {
-                    if let (Some(id), Some(action)) = (part["id"].as_str(), claude_action(part, at))
-                        && same_directory(dirs, &row["cwd"], cwd)
+            match part.kind.as_deref() {
+                Some("tool_use") if row.kind.as_deref() == Some("assistant") => {
+                    if let (Some(id), Some(action)) =
+                        (part.id.as_deref(), fix_claude_action(part, at))
+                        && fix_same_directory(dirs, row.cwd.as_deref(), cwd)
                     {
                         running.insert(id.to_owned(), action);
                     }
                 }
-                Some("tool_result") if row["type"] == "user" => {
-                    let Some(action) = part["tool_use_id"]
-                        .as_str()
+                Some("tool_result") if row.kind.as_deref() == Some("user") => {
+                    let Some(action) = part
+                        .tool_use_id
+                        .as_deref()
                         .and_then(|id| running.remove(id))
                     else {
                         continue;
                     };
-                    let result = &row["toolUseResult"];
+                    let result = row.tool_use_result.as_ref();
                     match action {
                         Action::Test(key, started_at) => {
-                            if let Some(ok) = claude_status(part, result) {
+                            if let Some(ok) = fix_claude_status(part, result) {
                                 self.test(
                                     key,
                                     ok,
@@ -286,9 +616,9 @@ impl Capture {
                             }
                         }
                         Action::Edit(path)
-                            if part["is_error"] != true
+                            if part.is_error != Some(true)
                                 && same_checkout_file(
-                                    result["filePath"].as_str(),
+                                    result.and_then(|r| r.file_path.as_deref()),
                                     &path,
                                     cwd,
                                     root,
@@ -296,7 +626,7 @@ impl Capture {
                         {
                             self.edit(&path, cwd, root, at, &mut scan.touched);
                         }
-                        Action::Commit if part["is_error"] != true => scan.commit = true,
+                        Action::Commit if part.is_error != Some(true) => scan.commit = true,
                         Action::Edit(_) | Action::Commit => {}
                     }
                 }
@@ -482,60 +812,8 @@ fn mentions_commit(raw: &str) -> bool {
     })
 }
 
-/// Tool calls a transcript row completes: Claude Code `tool_result` parts, Codex command and file-change items.
-fn completed_calls(row: &Value) -> u64 {
-    if row["type"] == "event_msg" && row["payload"]["type"] == "item_completed" {
-        return u64::from(matches!(
-            row["payload"]["item"]["type"].as_str(),
-            Some("CommandExecution" | "FileChange")
-        ));
-    }
-    if row["type"] != "user" {
-        return 0;
-    }
-    row["message"]["content"].as_array().map_or(0, |parts| {
-        parts
-            .iter()
-            .filter(|part| part["type"] == "tool_result")
-            .count() as u64
-    })
-}
-
 fn checkout_of(path: &Path) -> Option<&Path> {
     path.ancestors().find(|dir| dir.join(".git").exists())
-}
-
-fn timestamp(event: &Value) -> Option<i64> {
-    let at = time::OffsetDateTime::parse(
-        event["timestamp"].as_str()?,
-        &time::format_description::well_known::Rfc3339,
-    )
-    .ok()?;
-    i64::try_from(at.unix_timestamp_nanos() / 1_000).ok()
-}
-
-fn command_start(item: &Value, completed_at: i64) -> Option<i64> {
-    let duration = &item["duration"];
-    let secs = duration["secs"].as_i64()?;
-    let nanos = duration["nanos"].as_i64()?;
-    if secs < 0 || !(0..1_000_000_000).contains(&nanos) {
-        return None;
-    }
-    let micros = secs.checked_mul(1_000_000)?.checked_add(nanos / 1_000)?;
-    completed_at.checked_sub(micros)
-}
-
-/// Whether `value` is a path that resolves to `cwd`. `dirs` remembers the answer per distinct string for one scan.
-fn same_directory(dirs: &mut HashMap<String, bool>, value: &Value, cwd: &Path) -> bool {
-    let Some(path) = value.as_str() else {
-        return false;
-    };
-    if let Some(&same) = dirs.get(path) {
-        return same;
-    }
-    let same = fs::canonicalize(path).is_ok_and(|path: PathBuf| path == cwd);
-    dirs.insert(path.to_owned(), same);
-    same
 }
 
 fn test_key(raw: &str) -> Option<String> {
@@ -582,83 +860,10 @@ fn test_key(raw: &str) -> Option<String> {
         .map(|bytes| footnote_core::hash(&bytes))
 }
 
-fn codex_key(item: &Value) -> Option<String> {
-    test_key(&codex_raw(item)?)
-}
-
-/// The shell line a Codex command item ran.
-fn codex_raw(item: &Value) -> Option<String> {
-    let command = &item["command"];
-    if let Some(raw) = command.as_str() {
-        return Some(raw.to_owned());
-    }
-    let args = command.as_array()?;
-    let shell = Path::new(args.first()?.as_str()?).file_stem()?.to_str()?;
-    if matches!(
-        shell.to_ascii_lowercase().as_str(),
-        "pwsh" | "powershell" | "bash" | "sh" | "zsh"
-    ) && matches!(
-        args.get(args.len().checked_sub(2)?)?.as_str()?,
-        "-Command" | "-command" | "-c" | "-lc"
-    ) {
-        return Some(args.last()?.as_str()?.to_owned());
-    }
-    let words: Vec<_> = args.iter().map(Value::as_str).collect::<Option<_>>()?;
-    Some(words.join(" "))
-}
-
-fn codex_status(item: &Value) -> Option<bool> {
-    match (item["status"].as_str()?, item["exit_code"].as_i64()?) {
-        ("completed", 0) => Some(true),
-        ("failed", 1 | 101) => Some(false),
-        _ => None,
-    }
-}
-
-fn claude_action(part: &Value, at: i64) -> Option<Action> {
-    let input = &part["input"];
-    match part["name"].as_str()? {
-        "Bash" | "PowerShell" if input["run_in_background"] != true => {
-            let command = input["command"].as_str()?;
-            test_key(command)
-                .map(|key| Action::Test(key, at))
-                .or_else(|| mentions_commit(command).then_some(Action::Commit))
-        }
-        "Edit" | "Write" => Some(Action::Edit(input["file_path"].as_str()?.to_owned())),
-        _ => None,
-    }
-}
-
-fn claude_status(part: &Value, result: &Value) -> Option<bool> {
-    if result["interrupted"] == true || !result["backgroundTaskId"].is_null() {
-        return None;
-    }
-    if part["is_error"] != true {
-        return (result["interrupted"] == false && result["stdout"].is_string()).then_some(true);
-    }
-    fn exit_code(text: &str) -> Option<&str> {
-        text.trim_start()
-            .strip_prefix("Exit code ")?
-            .split_whitespace()
-            .next()
-    }
-    let code = part["content"].as_str().and_then(exit_code).or_else(|| {
-        part["content"].as_array()?.iter().find_map(|block| {
-            block["type"]
-                .as_str()
-                .is_none_or(|t| t == "text")
-                .then(|| block["text"].as_str())
-                .flatten()
-                .and_then(exit_code)
-        })
-    })?;
-    matches!(code, "1" | "101").then_some(false)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-    use serde_json::json;
+    use serde_json::{Value, json};
 
     fn codex_command(cwd: &str, at: &str) -> String {
         json!({"type": "event_msg", "timestamp": at, "payload": {"type": "item_completed", "item": {
@@ -679,21 +884,16 @@ mod tests {
         let plain = repo.to_str().unwrap();
         let dotted = format!("{plain}/../repo/");
         for path in [plain, dotted.as_str(), plain] {
-            assert!(same_directory(&mut dirs, &json!(path), &cwd), "{path}");
+            assert!(fix_same_directory(&mut dirs, Some(path), &cwd), "{path}");
         }
         let other = t.path().join("other");
-        assert!(!same_directory(
+        assert!(!fix_same_directory(&mut dirs, other.to_str(), &cwd));
+        assert!(!fix_same_directory(
             &mut dirs,
-            &json!(other.to_str().unwrap()),
+            t.path().join("missing").to_str(),
             &cwd
         ));
-        assert!(!same_directory(
-            &mut dirs,
-            &json!(t.path().join("missing").to_str().unwrap()),
-            &cwd
-        ));
-        assert!(!same_directory(&mut dirs, &Value::Null, &cwd));
-        assert!(!same_directory(&mut dirs, &json!(7), &cwd));
+        assert!(!fix_same_directory(&mut dirs, None, &cwd));
         assert_eq!(dirs.len(), 4, "one entry per distinct string");
     }
 
@@ -730,27 +930,34 @@ mod tests {
 
     #[test]
     fn claude_status_parses_block_array_tool_result_content() {
-        let ok_result = json!({"interrupted": false, "stdout": ""});
-        let block_101 = json!({
+        let ok_raw = json!({"interrupted": false, "stdout": ""}).to_string();
+        let ok_result: FixToolResult<'_> = serde_json::from_str(&ok_raw).unwrap();
+        let b101_raw = json!({
             "is_error": true,
             "content": [
                 {"type": "image", "source": {}},
                 {"type": "text", "text": "  Exit code 101\ntest failed"}
             ]
-        });
-        assert_eq!(claude_status(&block_101, &ok_result), Some(false));
+        })
+        .to_string();
+        let block_101: FixPart<'_> = serde_json::from_str(&b101_raw).unwrap();
+        assert_eq!(fix_claude_status(&block_101, Some(&ok_result)), Some(false));
 
-        let block_1 = json!({
+        let b1_raw = json!({
             "is_error": true,
             "content": [{"type": "text", "text": "Exit code 1\nassertion failed"}]
-        });
-        assert_eq!(claude_status(&block_1, &ok_result), Some(false));
+        })
+        .to_string();
+        let block_1: FixPart<'_> = serde_json::from_str(&b1_raw).unwrap();
+        assert_eq!(fix_claude_status(&block_1, Some(&ok_result)), Some(false));
 
-        let block_2 = json!({
+        let b2_raw = json!({
             "is_error": true,
             "content": [{"type": "text", "text": "Exit code 2\nusage error"}]
-        });
-        assert_eq!(claude_status(&block_2, &ok_result), None);
+        })
+        .to_string();
+        let block_2: FixPart<'_> = serde_json::from_str(&b2_raw).unwrap();
+        assert_eq!(fix_claude_status(&block_2, Some(&ok_result)), None);
     }
 
     #[test]

@@ -6,6 +6,7 @@
 use anyhow::Result;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
+use std::borrow::Cow;
 use std::cell::OnceCell;
 use std::collections::{HashMap, VecDeque};
 use std::fs;
@@ -72,6 +73,39 @@ pub enum Seen {
 
 pub fn log_path(state: &Path) -> PathBuf {
     state.join("memory-hook").join("skill-outcomes.jsonl")
+}
+
+/// One parsed row from `skill-outcomes.jsonl`.
+#[derive(Debug, Default, Deserialize)]
+pub(crate) struct OutcomeRow {
+    #[serde(default)]
+    pub(crate) t: u64,
+    #[serde(default)]
+    pub(crate) project: String,
+    #[serde(default)]
+    pub(crate) skill: String,
+    #[serde(default)]
+    pub(crate) event: String,
+    #[serde(default)]
+    pub(crate) ok: Option<bool>,
+    #[serde(default)]
+    pub(crate) scope: Option<String>,
+    #[serde(default)]
+    pub(crate) rev: Option<u64>,
+}
+
+/// Reads and parses `skill-outcomes.jsonl` once, skipping malformed lines and symlinked logs.
+pub(crate) fn load_rows(state: &Path) -> Vec<OutcomeRow> {
+    let path = log_path(state);
+    let Ok(bytes) =
+        footnote_core::no_links(&path).and_then(|()| footnote_core::bounded_read(&path))
+    else {
+        return Vec::new();
+    };
+    let text = String::from_utf8_lossy(&bytes);
+    text.lines()
+        .filter_map(|l| serde_json::from_str::<OutcomeRow>(l).ok())
+        .collect()
 }
 
 fn norm(s: &str) -> String {
@@ -179,6 +213,41 @@ fn touches(raw: &str, keys: &[Key]) -> Vec<Touch> {
     out
 }
 
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum CmdValue<'a> {
+    Str(#[serde(borrow)] Cow<'a, str>),
+    Args(#[serde(borrow)] Vec<Cow<'a, str>>),
+}
+
+#[derive(Deserialize, Default)]
+struct CodexItem<'a> {
+    #[serde(default, borrow, rename = "type")]
+    kind: Option<Cow<'a, str>>,
+    #[serde(default, borrow)]
+    command: Option<CmdValue<'a>>,
+    #[serde(default)]
+    exit_code: Option<i64>,
+    #[serde(default, borrow)]
+    status: Option<Cow<'a, str>>,
+}
+
+#[derive(Deserialize, Default)]
+struct CodexPayload<'a> {
+    #[serde(default, borrow, rename = "type")]
+    kind: Option<Cow<'a, str>>,
+    #[serde(default, borrow)]
+    item: Option<CodexItem<'a>>,
+}
+
+#[derive(Deserialize)]
+struct CodexLine<'a> {
+    #[serde(default, borrow, rename = "type")]
+    kind: Option<Cow<'a, str>>,
+    #[serde(default, borrow)]
+    payload: Option<CodexPayload<'a>>,
+}
+
 /// A finished shell command in a Codex rollout line: its command line, and whether it passed (`None` when it
 /// never reached an exit code, such as a declined command). Codex writes one `item_completed` event per command, holding
 /// the argv and the exit code together, so no call has to be paired with its result.
@@ -186,27 +255,25 @@ fn codex_command(line: &[u8]) -> Option<(String, Option<bool>)> {
     if !has(line, b"\"CommandExecution\"") {
         return None;
     }
-    let v: Value = serde_json::from_slice(line).ok()?;
-    let p = &v["payload"];
-    if v["type"] != "event_msg" || p["type"] != "item_completed" {
+    let v: CodexLine<'_> = serde_json::from_slice(line).ok()?;
+    if v.kind.as_deref() != Some("event_msg") {
         return None;
     }
-    let item = &p["item"];
-    if item["type"] != "CommandExecution" {
+    let p = v.payload?;
+    if p.kind.as_deref() != Some("item_completed") {
         return None;
     }
-    let cmd = match &item["command"] {
-        Value::String(s) => s.clone(),
-        Value::Array(argv) => argv
-            .iter()
-            .filter_map(Value::as_str)
-            .collect::<Vec<_>>()
-            .join(" "),
-        _ => return None,
+    let item = p.item?;
+    if item.kind.as_deref() != Some("CommandExecution") {
+        return None;
+    }
+    let cmd = match item.command? {
+        CmdValue::Str(s) => s.into_owned(),
+        CmdValue::Args(argv) => argv.iter().map(Cow::as_ref).collect::<Vec<_>>().join(" "),
     };
-    let ok = item["exit_code"]
-        .as_i64()
-        .map(|code| code == 0 && item["status"] != "failed");
+    let ok = item
+        .exit_code
+        .map(|code| code == 0 && item.status.as_deref() != Some("failed"));
     Some((cmd, ok))
 }
 
@@ -215,32 +282,45 @@ fn is_nonzero_exit(text: &str) -> bool {
     t.starts_with("Exit code ") && !t.starts_with("Exit code 0")
 }
 
+#[derive(Deserialize)]
+struct TextPart<'a> {
+    #[serde(default, borrow)]
+    text: Option<Cow<'a, str>>,
+}
+
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum ResultContent<'a> {
+    Str(#[serde(borrow)] Cow<'a, str>),
+    Parts(#[serde(borrow)] Vec<TextPart<'a>>),
+    Other(serde::de::IgnoredAny),
+}
+
 /// A tool result that failed: flagged as an error, or a shell result that starts with a non-zero exit code.
-fn failed(result: &Value) -> bool {
-    if result["is_error"].as_bool() == Some(true) {
+fn failed_part(is_error: Option<bool>, content: Option<&ResultContent<'_>>) -> bool {
+    if is_error == Some(true) {
         return true;
     }
-    match &result["content"] {
-        Value::String(s) => is_nonzero_exit(s),
-        Value::Array(parts) => parts
+    match content {
+        Some(ResultContent::Str(s)) => is_nonzero_exit(s),
+        Some(ResultContent::Parts(parts)) => parts
             .iter()
-            .filter_map(|p| p["text"].as_str())
+            .filter_map(|p| p.text.as_deref())
             .any(is_nonzero_exit),
-        _ => false,
+        Some(ResultContent::Other(_)) | None => false,
     }
 }
 
 /// Unwrap Antigravity's JSON-encoded string arg values (e.g. `"\"C:\\\\foo\\\\SKILL.md\""` -> `"C:\\foo\\SKILL.md"`).
-fn unwrap_agy_arg(v: &Value) -> Option<String> {
-    let raw = v.as_str()?;
+fn unwrap_agy_arg_str(raw: &str) -> Cow<'_, str> {
     let trimmed = raw.trim();
     if trimmed.starts_with('"')
         && trimmed.ends_with('"')
         && let Ok(inner) = serde_json::from_str::<String>(trimmed)
     {
-        return Some(inner);
+        return Cow::Owned(inner);
     }
-    Some(raw.to_string())
+    Cow::Borrowed(raw)
 }
 
 /// Determine pass (`Some(true)`), failure (`Some(false)`), or background/unknown (`None`) on an Antigravity `GENERIC`
@@ -393,29 +473,61 @@ fn scan_codex_line(line: &[u8], watches: &[Watch], keys: &[Key], st: &mut ScanSt
 }
 
 /// The first of `names` that is a string in an Antigravity tool call's `args`, unwrapped; empty when none is.
-fn agy_arg(args: &Value, names: [&str; 2]) -> String {
-    names
-        .into_iter()
-        .find_map(|name| unwrap_agy_arg(&args[name]))
-        .unwrap_or_default()
+
+#[derive(Deserialize, Default)]
+struct AgyArgs<'a> {
+    #[serde(default, borrow, rename = "Path")]
+    path: Option<Cow<'a, str>>,
+    #[serde(default, borrow, rename = "AbsolutePath")]
+    absolute_path: Option<Cow<'a, str>>,
+    #[serde(default, borrow, rename = "CommandLine")]
+    command_line: Option<Cow<'a, str>>,
+    #[serde(default, borrow)]
+    command: Option<Cow<'a, str>>,
+}
+
+#[derive(Deserialize)]
+struct AgyToolCall<'a> {
+    #[serde(default, borrow)]
+    name: Option<Cow<'a, str>>,
+    #[serde(default, borrow)]
+    args: Option<AgyArgs<'a>>,
+}
+
+#[derive(Deserialize)]
+struct AgyLine<'a> {
+    #[serde(default, borrow, rename = "type")]
+    kind: Option<Cow<'a, str>>,
+    #[serde(default, borrow)]
+    tool_calls: Option<Vec<AgyToolCall<'a>>>,
+    #[serde(default, borrow)]
+    content: Option<ResultContent<'a>>,
 }
 
 /// What one Antigravity tool call leaves in the result queue: the run its `GENERIC` row will settle, or `None` for a
 /// file read, a command that starts no watched run, or any other tool.
 fn agy_tool_call(
-    tc: &Value,
+    tc: &AgyToolCall<'_>,
     watches: &[Watch],
     keys: &[Key],
     st: &mut ScanState,
 ) -> Option<(usize, String)> {
-    let args = &tc["args"];
-    match tc["name"].as_str().unwrap_or_default() {
+    let args = tc.args.as_ref();
+    match tc.name.as_deref().unwrap_or_default() {
         "read_file" | "view_file" => {
-            st.read_path(&agy_arg(args, ["Path", "AbsolutePath"]), keys);
+            let p = args
+                .and_then(|a| a.path.as_deref().or(a.absolute_path.as_deref()))
+                .map(unwrap_agy_arg_str)
+                .unwrap_or_default();
+            st.read_path(&p, keys);
             None
         }
         "run_command" | "run_terminal" | "pwsh" | "cmd" => {
-            st.command(&agy_arg(args, ["CommandLine", "command"]), watches, keys)
+            let cmd = args
+                .and_then(|a| a.command_line.as_deref().or(a.command.as_deref()))
+                .map(unwrap_agy_arg_str)
+                .unwrap_or_default();
+            st.command(&cmd, watches, keys)
         }
         _ => None,
     }
@@ -429,26 +541,26 @@ fn scan_agy_line(line: &[u8], watches: &[Watch], keys: &[Key], st: &mut ScanStat
     if !planner && !generic {
         return false;
     }
-    let Ok(v) = serde_json::from_slice::<Value>(line) else {
+    let Ok(v) = serde_json::from_slice::<AgyLine<'_>>(line) else {
         return false;
     };
-    if planner && v["type"] == "PLANNER_RESPONSE" {
-        if let Some(calls) = v["tool_calls"].as_array() {
+    if planner && v.kind.as_deref() == Some("PLANNER_RESPONSE") {
+        if let Some(calls) = v.tool_calls.as_ref() {
             for tc in calls {
                 let slot = agy_tool_call(tc, watches, keys, st);
                 st.agy_pending.push_back(slot);
             }
         }
         true
-    } else if generic && v["type"] == "GENERIC" {
+    } else if generic && v.kind.as_deref() == Some("GENERIC") {
         if let Some(Some((i, script))) = st.agy_pending.pop_front() {
-            let ok = match &v["content"] {
-                Value::String(s) => agy_run_status(s),
-                Value::Array(parts) => parts
+            let ok = match v.content.as_ref() {
+                Some(ResultContent::Str(s)) => agy_run_status(s),
+                Some(ResultContent::Parts(parts)) => parts
                     .iter()
-                    .filter_map(|p| p["text"].as_str().and_then(agy_run_status))
+                    .filter_map(|p| p.text.as_deref().and_then(agy_run_status))
                     .next(),
-                _ => None,
+                Some(ResultContent::Other(_)) | None => None,
             };
             if let Some(ok) = ok {
                 st.out.push((i, Seen::Run { ok, script }));
@@ -460,39 +572,94 @@ fn scan_agy_line(line: &[u8], watches: &[Watch], keys: &[Key], st: &mut ScanStat
     }
 }
 
+#[derive(Deserialize, Default)]
+struct ClaudeInput<'a> {
+    #[serde(default, borrow)]
+    file_path: Option<Cow<'a, str>>,
+    #[serde(default, borrow)]
+    command: Option<Cow<'a, str>>,
+    #[serde(default, borrow, rename = "CommandLine")]
+    command_line: Option<Cow<'a, str>>,
+}
+
+#[derive(Deserialize)]
+struct ClaudePart<'a> {
+    #[serde(default, borrow, rename = "type")]
+    kind: Option<Cow<'a, str>>,
+    #[serde(default, borrow)]
+    name: Option<Cow<'a, str>>,
+    #[serde(default, borrow)]
+    id: Option<Cow<'a, str>>,
+    #[serde(default, borrow)]
+    tool_use_id: Option<Cow<'a, str>>,
+    #[serde(default)]
+    is_error: Option<bool>,
+    #[serde(default, borrow)]
+    input: Option<ClaudeInput<'a>>,
+    #[serde(default, borrow)]
+    content: Option<ResultContent<'a>>,
+}
+
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum ClaudeMsgContent<'a> {
+    Parts(#[serde(borrow)] Vec<ClaudePart<'a>>),
+    Other(serde::de::IgnoredAny),
+}
+
+#[derive(Deserialize, Default)]
+struct ClaudeMessage<'a> {
+    #[serde(default, borrow)]
+    content: Option<ClaudeMsgContent<'a>>,
+}
+
+#[derive(Deserialize)]
+struct ClaudeOutcomeLine<'a> {
+    #[serde(default, borrow)]
+    message: Option<ClaudeMessage<'a>>,
+}
+
 /// A Claude Code message row: a `tool_use` part records a read or holds a run under its id, and the `tool_result`
 /// part with that id settles it.
 fn scan_claude_line(line: &[u8], watches: &[Watch], keys: &[Key], st: &mut ScanState) {
     if !has(line, b"\"tool_use\"") && !has(line, b"\"tool_result\"") {
         return;
     }
-    let Ok(v) = serde_json::from_slice::<Value>(line) else {
+    let Ok(v) = serde_json::from_slice::<ClaudeOutcomeLine<'_>>(line) else {
         return;
     };
-    let Some(parts) = v["message"]["content"].as_array() else {
+    let Some(ClaudeMsgContent::Parts(parts)) = v.message.as_ref().and_then(|m| m.content.as_ref())
+    else {
         return;
     };
     for p in parts {
-        match p["type"].as_str() {
+        match p.kind.as_deref() {
             Some("tool_use") => {
-                let input = &p["input"];
-                if p["name"] == "Read" {
-                    st.read_path(input["file_path"].as_str().unwrap_or_default(), keys);
-                } else if let Some(cmd) = input["command"]
-                    .as_str()
-                    .or_else(|| input["CommandLine"].as_str())
+                let input = p.input.as_ref();
+                if p.name.as_deref() == Some("Read") {
+                    st.read_path(
+                        input
+                            .and_then(|i| i.file_path.as_deref())
+                            .unwrap_or_default(),
+                        keys,
+                    );
+                } else if let Some(cmd) =
+                    input.and_then(|i| i.command.as_deref().or(i.command_line.as_deref()))
                 {
                     // Classified even without an id: a shell read needs none.
                     let run = st.command(cmd, watches, keys);
-                    if let (Some(run), Some(id)) = (run, p["id"].as_str()) {
+                    if let (Some(run), Some(id)) = (run, p.id.as_deref()) {
                         st.running.insert(id.to_string(), run);
                     }
                 }
             }
             Some("tool_result") => {
-                let id = p["tool_use_id"].as_str();
-                if let Some((i, script)) = id.and_then(|id| st.running.remove(id)) {
-                    let ok = !failed(p);
+                if let Some((i, script)) = p
+                    .tool_use_id
+                    .as_deref()
+                    .and_then(|id| st.running.remove(id))
+                {
+                    let ok = !failed_part(p.is_error, p.content.as_ref());
                     st.out.push((i, Seen::Run { ok, script }));
                 }
             }
@@ -826,13 +993,18 @@ mod tests {
 
     #[test]
     fn exit_codes_in_results_decide_failure() {
-        assert!(failed(&json!({"content": "Exit code 2\nboom"})));
-        assert!(!failed(&json!({"content": "Exit code 0"})));
-        assert!(failed(&json!({"is_error": true, "content": "x"})));
-        assert!(failed(
-            &json!({"content": [{"type": "text", "text": "Exit code 1"}]})
+        let is_failed = |v: Value| {
+            let s = v.to_string();
+            let p: ClaudePart<'_> = serde_json::from_str(&s).unwrap();
+            failed_part(p.is_error, p.content.as_ref())
+        };
+        assert!(is_failed(json!({"content": "Exit code 2\nboom"})));
+        assert!(!is_failed(json!({"content": "Exit code 0"})));
+        assert!(is_failed(json!({"is_error": true, "content": "x"})));
+        assert!(is_failed(
+            json!({"content": [{"type": "text", "text": "Exit code 1"}]})
         ));
-        assert!(!failed(&json!({"content": "all good"})));
+        assert!(!is_failed(json!({"content": "all good"})));
     }
 
     #[test]

@@ -1951,16 +1951,25 @@ fn handle_stop(cx: EventCtx<'_>) -> Result<Option<Value>> {
             scan_skills_in(state, st, project, f, slice);
         }
     }
-    // Trials of agents' skill edits end here, from the outcome log (#447). Off with `skill_rewrite`. Best effort.
+    // Trials of agents' skill edits end here, and watched unread skills are muted, reading skill-outcomes.jsonl once (#447, #448).
     #[cfg(feature = "library")]
-    if s.skill_rewrite {
-        let _ = crate::agent_skills::end_trials(state, s.skill_trial_uses);
-    }
-    // Skills this session watched that are never read stop being suggested (#448). Free; best effort.
-    #[cfg(feature = "library")]
-    if s.activity && !st.skill_watch.is_empty() {
-        let names: Vec<String> = st.skill_watch.iter().map(|w| w.name.clone()).collect();
-        let _ = crate::skills::mute_unread(state, &names);
+    {
+        let need_trials = s.skill_rewrite;
+        let need_mute = s.activity && !st.skill_watch.is_empty();
+        if need_trials || need_mute {
+            let outcome_rows = crate::skill_outcomes::load_rows(state);
+            if need_trials {
+                let _ = crate::agent_skills::end_trials_with_rows(
+                    state,
+                    s.skill_trial_uses,
+                    &outcome_rows,
+                );
+            }
+            if need_mute {
+                let names: Vec<String> = st.skill_watch.iter().map(|w| w.name.clone()).collect();
+                let _ = crate::skills::mute_unread_with_rows(state, &names, &outcome_rows);
+            }
+        }
     }
     // What the transcript shows since the last Stop: finished tool calls, edited files, a commit, and a test that
     // failed and then passed after an edit (#693). A Stop that continues for a hook request does not read it, so

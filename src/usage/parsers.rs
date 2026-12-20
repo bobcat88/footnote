@@ -355,33 +355,73 @@ pub(crate) fn claude_line(line: &[u8], st: &mut FileState) -> Option<(String, St
     ))
 }
 
-pub(super) fn record_structural_meta_obj(v: &Value, st: &mut FileState) {
-    for key in ["cwd", "workspace"] {
-        if let Some(s) = v.get(key).and_then(Value::as_str) {
-            st.meta.set_cwd(s);
+#[derive(Deserialize, Default)]
+struct GitBranch<'a> {
+    #[serde(default, borrow)]
+    branch: Lax<'a>,
+}
+
+#[derive(Deserialize, Default)]
+struct MetaFields<'a> {
+    #[serde(default, borrow)]
+    cwd: Lax<'a>,
+    #[serde(default, borrow)]
+    workspace: Lax<'a>,
+    #[serde(default, borrow)]
+    branch: Lax<'a>,
+    #[serde(default, borrow)]
+    git_branch: Lax<'a>,
+    #[serde(default, borrow, rename = "gitBranch")]
+    git_branch_camel: Lax<'a>,
+    #[serde(default, borrow)]
+    git: GitBranch<'a>,
+    #[serde(default, borrow)]
+    role: Lax<'a>,
+    #[serde(default, borrow)]
+    agent_role: Lax<'a>,
+    #[serde(default, borrow)]
+    label: Lax<'a>,
+    #[serde(default, borrow, rename = "agentType")]
+    agent_type: Lax<'a>,
+    #[serde(default, borrow)]
+    labels: Vec<Lax<'a>>,
+}
+
+impl MetaFields<'_> {
+    fn record(self, st: &mut FileState) {
+        if let Some(s) = self.cwd.str() {
+            st.meta.set_cwd(&s);
         }
-    }
-    for key in ["branch", "git_branch", "gitBranch"] {
-        if let Some(s) = v.get(key).and_then(Value::as_str) {
-            st.meta.set_branch(s);
+        if let Some(s) = self.workspace.str() {
+            st.meta.set_cwd(&s);
         }
-    }
-    if let Some(s) = v
-        .get("git")
-        .and_then(|g| g.get("branch"))
-        .and_then(Value::as_str)
-    {
-        st.meta.set_branch(s);
-    }
-    for key in ["role", "agent_role", "label", "agentType"] {
-        if let Some(s) = v.get(key).and_then(Value::as_str) {
-            st.meta.add_label(s);
+        if let Some(s) = self.branch.str() {
+            st.meta.set_branch(&s);
         }
-    }
-    if let Some(arr) = v.get("labels").and_then(Value::as_array) {
-        for item in arr {
-            if let Some(s) = item.as_str() {
-                st.meta.add_label(s);
+        if let Some(s) = self.git_branch.str() {
+            st.meta.set_branch(&s);
+        }
+        if let Some(s) = self.git_branch_camel.str() {
+            st.meta.set_branch(&s);
+        }
+        if let Some(s) = self.git.branch.str() {
+            st.meta.set_branch(&s);
+        }
+        if let Some(s) = self.role.str() {
+            st.meta.add_label(&s);
+        }
+        if let Some(s) = self.agent_role.str() {
+            st.meta.add_label(&s);
+        }
+        if let Some(s) = self.label.str() {
+            st.meta.add_label(&s);
+        }
+        if let Some(s) = self.agent_type.str() {
+            st.meta.add_label(&s);
+        }
+        for item in self.labels {
+            if let Some(s) = item.str() {
+                st.meta.add_label(&s);
             }
         }
     }
@@ -401,6 +441,50 @@ pub(super) fn antigravity_has_meta(line: &[u8]) -> bool {
         || has(line, b"\"label\"")
 }
 
+#[derive(Deserialize)]
+struct AntigravityRaw<'a> {
+    #[serde(default, borrow, rename = "type")]
+    kind: Lax<'a>,
+    #[serde(default, borrow)]
+    model: Lax<'a>,
+    #[serde(default, borrow)]
+    created_at: Lax<'a>,
+    #[serde(default)]
+    input_tokens: Lax<'a>,
+    #[serde(default)]
+    cache_read_tokens: Lax<'a>,
+    #[serde(default)]
+    output_tokens: Lax<'a>,
+    #[serde(default, borrow)]
+    cwd: Lax<'a>,
+    #[serde(default, borrow)]
+    workspace: Lax<'a>,
+    #[serde(default, borrow)]
+    branch: Lax<'a>,
+    #[serde(default, borrow)]
+    git_branch: Lax<'a>,
+    #[serde(default, borrow, rename = "gitBranch")]
+    git_branch_camel: Lax<'a>,
+    #[serde(default, borrow)]
+    git: GitBranch<'a>,
+    #[serde(default, borrow)]
+    role: Lax<'a>,
+    #[serde(default, borrow)]
+    agent_role: Lax<'a>,
+    #[serde(default, borrow)]
+    label: Lax<'a>,
+    #[serde(default, borrow, rename = "agentType")]
+    agent_type: Lax<'a>,
+    #[serde(default, borrow)]
+    labels: Vec<Lax<'a>>,
+    #[serde(default, borrow)]
+    metadata: Option<MetaFields<'a>>,
+    #[serde(default, borrow)]
+    payload: Option<MetaFields<'a>>,
+    #[serde(default, borrow)]
+    data: Option<MetaFields<'a>>,
+}
+
 /// Antigravity (`agy` CLI / IDE / ACP / T3 Code): each `PLANNER_RESPONSE` line carries `model`, `input_tokens`
 /// (uncached input), `cache_read_tokens`, `output_tokens`, and `created_at` (RFC 3339).
 pub(crate) fn antigravity_line(
@@ -412,34 +496,53 @@ pub(crate) fn antigravity_line(
     if !is_planner && !has_meta {
         return None;
     }
-    let v: Value = serde_json::from_slice(line).ok()?;
-    let kind = v.get("type").and_then(Value::as_str).unwrap_or("");
-    if matches!(kind, "USER_INPUT" | "GENERIC") {
+    let v: AntigravityRaw<'_> = serde_json::from_slice(line).ok()?;
+    let kind = v.kind.str().unwrap_or_default();
+    if matches!(kind.as_ref(), "USER_INPUT" | "GENERIC") {
         return None;
     }
     if has_meta {
-        record_structural_meta_obj(&v, st);
-        if matches!(kind, "SESSION_META" | "METADATA" | "CONTEXT") {
-            for sub in ["metadata", "payload", "data"] {
-                if let Some(obj) = v.get(sub) {
-                    record_structural_meta_obj(obj, st);
-                }
+        MetaFields {
+            cwd: v.cwd,
+            workspace: v.workspace,
+            branch: v.branch,
+            git_branch: v.git_branch,
+            git_branch_camel: v.git_branch_camel,
+            git: v.git,
+            role: v.role,
+            agent_role: v.agent_role,
+            label: v.label,
+            agent_type: v.agent_type,
+            labels: v.labels,
+        }
+        .record(st);
+        if matches!(kind.as_ref(), "SESSION_META" | "METADATA" | "CONTEXT") {
+            if let Some(obj) = v.metadata {
+                obj.record(st);
+            }
+            if let Some(obj) = v.payload {
+                obj.record(st);
+            }
+            if let Some(obj) = v.data {
+                obj.record(st);
             }
         }
     }
     if kind != "PLANNER_RESPONSE" {
         return None;
     }
-    let n = |k: &str| v.get(k).and_then(Value::as_u64).unwrap_or(0);
     let (input, cache_read, output) = (
-        n("input_tokens"),
-        n("cache_read_tokens"),
-        n("output_tokens"),
+        v.input_tokens.num(),
+        v.cache_read_tokens.num(),
+        v.output_tokens.num(),
     );
     if input == 0 && cache_read == 0 && output == 0 {
         return None;
     }
-    let model = v.get("model").and_then(Value::as_str).unwrap_or("unknown");
+    let model = v
+        .model
+        .str()
+        .unwrap_or(std::borrow::Cow::Borrowed("unknown"));
     let t = Tokens {
         input,
         output,
@@ -447,9 +550,9 @@ pub(crate) fn antigravity_line(
         ..Default::default()
     };
     Some((
-        utc_date(v.get("created_at")?.as_str()?)?,
-        model.into(),
-        request(model, t),
+        utc_date(v.created_at.str()?.as_ref())?,
+        model.as_ref().into(),
+        request(model.as_ref(), t),
     ))
 }
 
@@ -463,6 +566,92 @@ pub(super) fn dsh_has_meta(line: &[u8]) -> bool {
         || has(line, b"\"label\"")
 }
 
+#[derive(Deserialize, Default)]
+struct DshUsage<'a> {
+    #[serde(default, borrow, rename = "inputTokens")]
+    input: Lax<'a>,
+    #[serde(default, borrow, rename = "outputTokens")]
+    output: Lax<'a>,
+    #[serde(default, borrow, rename = "cacheReadTokens")]
+    cache_read: Lax<'a>,
+    #[serde(default, borrow, rename = "cacheWriteTokens")]
+    cache_write: Lax<'a>,
+}
+
+#[derive(Deserialize, Default)]
+struct DshSource<'a> {
+    #[serde(default, borrow)]
+    model: Lax<'a>,
+}
+
+#[derive(Deserialize, Default)]
+struct DshMessage<'a> {
+    #[serde(default, borrow)]
+    source: DshSource<'a>,
+}
+
+#[derive(Deserialize, Default)]
+struct DshData<'a> {
+    #[serde(default)]
+    usage: Option<DshUsage<'a>>,
+    #[serde(default, borrow)]
+    message: DshMessage<'a>,
+    #[serde(default, borrow)]
+    cwd: Lax<'a>,
+    #[serde(default, borrow)]
+    workspace: Lax<'a>,
+    #[serde(default, borrow)]
+    branch: Lax<'a>,
+    #[serde(default, borrow)]
+    git_branch: Lax<'a>,
+    #[serde(default, borrow, rename = "gitBranch")]
+    git_branch_camel: Lax<'a>,
+    #[serde(default, borrow)]
+    git: GitBranch<'a>,
+    #[serde(default, borrow)]
+    role: Lax<'a>,
+    #[serde(default, borrow)]
+    agent_role: Lax<'a>,
+    #[serde(default, borrow)]
+    label: Lax<'a>,
+    #[serde(default, borrow, rename = "agentType")]
+    agent_type: Lax<'a>,
+    #[serde(default, borrow)]
+    labels: Vec<Lax<'a>>,
+}
+
+#[derive(Deserialize)]
+struct DshRaw<'a> {
+    #[serde(default, borrow, rename = "type")]
+    kind: Lax<'a>,
+    #[serde(default)]
+    time: Option<i64>,
+    #[serde(default, borrow)]
+    data: Option<DshData<'a>>,
+    #[serde(default, borrow)]
+    cwd: Lax<'a>,
+    #[serde(default, borrow)]
+    workspace: Lax<'a>,
+    #[serde(default, borrow)]
+    branch: Lax<'a>,
+    #[serde(default, borrow)]
+    git_branch: Lax<'a>,
+    #[serde(default, borrow, rename = "gitBranch")]
+    git_branch_camel: Lax<'a>,
+    #[serde(default, borrow)]
+    git: GitBranch<'a>,
+    #[serde(default, borrow)]
+    role: Lax<'a>,
+    #[serde(default, borrow)]
+    agent_role: Lax<'a>,
+    #[serde(default, borrow)]
+    label: Lax<'a>,
+    #[serde(default, borrow, rename = "agentType")]
+    agent_type: Lax<'a>,
+    #[serde(default, borrow)]
+    labels: Vec<Lax<'a>>,
+}
+
 /// DeepSeek Harness: each `assistant/message` line carries its reply's `usage` (input excludes cache reads) and the model in
 /// `message.source.model`; `time` is in milliseconds.
 pub(crate) fn dsh_line(line: &[u8], st: &mut FileState) -> Option<(String, String, Tokens)> {
@@ -471,82 +660,200 @@ pub(crate) fn dsh_line(line: &[u8], st: &mut FileState) -> Option<(String, Strin
     if !has_usage && !has_meta {
         return None;
     }
-    let v: Value = serde_json::from_slice(line).ok()?;
-    let kind = v.get("type")?.as_str()?;
+    let v: DshRaw<'_> = serde_json::from_slice(line).ok()?;
+    let kind = v.kind.str()?;
     if kind == "user/message" {
         return None;
     }
+    let (usage, model, data_meta) = if let Some(d) = v.data {
+        (
+            d.usage,
+            d.message.source.model,
+            Some(MetaFields {
+                cwd: d.cwd,
+                workspace: d.workspace,
+                branch: d.branch,
+                git_branch: d.git_branch,
+                git_branch_camel: d.git_branch_camel,
+                git: d.git,
+                role: d.role,
+                agent_role: d.agent_role,
+                label: d.label,
+                agent_type: d.agent_type,
+                labels: d.labels,
+            }),
+        )
+    } else {
+        (None, DshSource::default().model, None)
+    };
     if has_meta {
-        record_structural_meta_obj(&v, st);
-        if matches!(kind, "session/start" | "session/meta")
-            && let Some(data) = v.get("data")
+        MetaFields {
+            cwd: v.cwd,
+            workspace: v.workspace,
+            branch: v.branch,
+            git_branch: v.git_branch,
+            git_branch_camel: v.git_branch_camel,
+            git: v.git,
+            role: v.role,
+            agent_role: v.agent_role,
+            label: v.label,
+            agent_type: v.agent_type,
+            labels: v.labels,
+        }
+        .record(st);
+        if matches!(kind.as_ref(), "session/start" | "session/meta")
+            && let Some(meta) = data_meta
         {
-            record_structural_meta_obj(data, st);
+            meta.record(st);
         }
     }
     if kind != "assistant/message" {
         return None;
     }
-    let d = v.get("data")?;
-    let u = d.get("usage")?;
-    let model = d["message"]["source"]["model"]
-        .as_str()
-        .unwrap_or("deepseek");
-    let n = |k: &str| u.get(k).and_then(Value::as_u64).unwrap_or(0);
+    let u = usage?;
+    let model = model
+        .str()
+        .unwrap_or(std::borrow::Cow::Borrowed("deepseek"));
     let t = Tokens {
-        input: n("inputTokens"),
-        output: n("outputTokens"),
-        cache_read: n("cacheReadTokens"),
-        cache_write_5m: n("cacheWriteTokens"),
+        input: u.input.num(),
+        output: u.output.num(),
+        cache_read: u.cache_read.num(),
+        cache_write_5m: u.cache_write.num(),
         ..Default::default()
     };
-    let date = time::OffsetDateTime::from_unix_timestamp(v.get("time")?.as_i64()? / 1000)
+    let date = time::OffsetDateTime::from_unix_timestamp(v.time? / 1000)
         .ok()?
         .date()
         .to_string();
-    Some((date, model.into(), request(model, t)))
+    Some((date, model.as_ref().into(), request(model.as_ref(), t)))
 }
 
-pub(super) fn record_codex_session_meta(payload: &Value, st: &mut FileState) {
-    if let Some(s) = payload.get("cwd").and_then(Value::as_str) {
-        st.meta.set_cwd(s);
+#[derive(Deserialize, Default)]
+struct CodexThreadSpawn<'a> {
+    #[serde(default, borrow)]
+    agent_role: Lax<'a>,
+    #[serde(default, borrow)]
+    role: Lax<'a>,
+    #[serde(default, borrow)]
+    agent_nickname: Lax<'a>,
+}
+
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum CodexSubagent<'a> {
+    Str(#[serde(borrow)] std::borrow::Cow<'a, str>),
+    Bool(bool),
+    Obj {
+        #[serde(default, borrow)]
+        role: Lax<'a>,
+        #[serde(default, borrow)]
+        agent_role: Lax<'a>,
+        #[serde(default, borrow)]
+        kind: Lax<'a>,
+        #[serde(default, borrow, rename = "type")]
+        ty: Lax<'a>,
+        #[serde(default, borrow)]
+        thread_spawn: Option<CodexThreadSpawn<'a>>,
+    },
+}
+
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum CodexSource<'a> {
+    Str(#[serde(borrow)] std::borrow::Cow<'a, str>),
+    Obj {
+        #[serde(default, borrow)]
+        subagent: Option<CodexSubagent<'a>>,
+    },
+}
+
+#[derive(Deserialize, Default)]
+struct CodexUsage<'a> {
+    #[serde(default, borrow)]
+    input_tokens: Lax<'a>,
+    #[serde(default, borrow)]
+    output_tokens: Lax<'a>,
+    #[serde(default, borrow)]
+    cached_input_tokens: Lax<'a>,
+    #[serde(default, borrow)]
+    cache_write_input_tokens: Lax<'a>,
+}
+
+#[derive(Deserialize, Default)]
+struct CodexPayload<'a> {
+    #[serde(default, borrow)]
+    cwd: Lax<'a>,
+    #[serde(default, borrow)]
+    model: Lax<'a>,
+    #[serde(default, borrow)]
+    git: GitBranch<'a>,
+    #[serde(default, borrow)]
+    source: Option<CodexSource<'a>>,
+    #[serde(default, borrow)]
+    agent_role: Lax<'a>,
+    #[serde(default, borrow)]
+    agent_nickname: Lax<'a>,
+    #[serde(default)]
+    usage: CodexUsage<'a>,
+}
+
+#[derive(Deserialize)]
+struct CodexRaw<'a> {
+    #[serde(default, borrow, rename = "type")]
+    kind: Lax<'a>,
+    #[serde(default, borrow)]
+    timestamp: Lax<'a>,
+    #[serde(default, borrow)]
+    payload: CodexPayload<'a>,
+}
+
+fn record_codex_payload(payload: CodexPayload<'_>, st: &mut FileState) {
+    if let Some(s) = payload.cwd.str() {
+        st.meta.set_cwd(&s);
     }
-    if let Some(s) = payload
-        .get("git")
-        .and_then(|g| g.get("branch"))
-        .and_then(Value::as_str)
-    {
-        st.meta.set_branch(s);
+    if let Some(s) = payload.git.branch.str() {
+        st.meta.set_branch(&s);
     }
-    if let Some(src) = payload.get("source") {
-        if let Some(s) = src.as_str() {
-            st.meta.add_label(s);
-        } else if let Some(sub) = src.get("subagent") {
-            if let Some(s) = sub.as_str() {
-                st.meta.add_label("subagent");
-                st.meta.add_label(s);
-            } else if sub.as_bool() == Some(true) {
-                st.meta.add_label("subagent");
-            } else if let Some(obj) = sub.as_object() {
-                st.meta.add_label("subagent");
-                for key in ["role", "agent_role", "kind", "type"] {
-                    if let Some(s) = obj.get(key).and_then(Value::as_str) {
-                        st.meta.add_label(s);
-                    }
+    if let Some(src) = payload.source {
+        match src {
+            CodexSource::Str(s) => st.meta.add_label(&s),
+            CodexSource::Obj {
+                subagent: Some(sub),
+            } => match sub {
+                CodexSubagent::Str(s) => {
+                    st.meta.add_label("subagent");
+                    st.meta.add_label(&s);
                 }
-                if let Some(spawn) = obj.get("thread_spawn") {
-                    for key in ["agent_role", "role", "agent_nickname"] {
-                        if let Some(s) = spawn.get(key).and_then(Value::as_str) {
-                            st.meta.add_label(s);
+                CodexSubagent::Bool(true) => st.meta.add_label("subagent"),
+                CodexSubagent::Bool(false) => {}
+                CodexSubagent::Obj {
+                    role,
+                    agent_role,
+                    kind,
+                    ty,
+                    thread_spawn,
+                } => {
+                    st.meta.add_label("subagent");
+                    for f in [role, agent_role, kind, ty] {
+                        if let Some(s) = f.str() {
+                            st.meta.add_label(&s);
+                        }
+                    }
+                    if let Some(spawn) = thread_spawn {
+                        for f in [spawn.agent_role, spawn.role, spawn.agent_nickname] {
+                            if let Some(s) = f.str() {
+                                st.meta.add_label(&s);
+                            }
                         }
                     }
                 }
-            }
+            },
+            CodexSource::Obj { subagent: None } => {}
         }
     }
-    for key in ["agent_role", "agent_nickname"] {
-        if let Some(s) = payload.get(key).and_then(Value::as_str) {
-            st.meta.add_label(s);
+    for f in [payload.agent_role, payload.agent_nickname] {
+        if let Some(s) = f.str() {
+            st.meta.add_label(&s);
         }
     }
 }
@@ -564,18 +871,18 @@ pub(crate) fn codex_line(line: &[u8], st: &mut FileState) -> Option<(String, Str
         }
         return None;
     }
-    let v: Value = serde_json::from_slice(line).ok()?;
-    let kind = v.get("type")?.as_str()?;
+    let v: CodexRaw<'_> = serde_json::from_slice(line).ok()?;
+    let kind = v.kind.str()?;
     if kind == "session_meta" {
-        record_codex_session_meta(&v["payload"], st);
+        record_codex_payload(v.payload, st);
         return None;
     }
     if kind == "turn_context" {
-        if let Some(cwd) = v["payload"]["cwd"].as_str() {
-            st.meta.set_cwd(cwd);
+        if let Some(cwd) = v.payload.cwd.str() {
+            st.meta.set_cwd(&cwd);
         }
-        if let Some(model) = v["payload"]["model"].as_str() {
-            st.model = model.to_string();
+        if let Some(model) = v.payload.model.str() {
+            st.model = model.into_owned();
         }
         return None;
     }
@@ -585,18 +892,17 @@ pub(crate) fn codex_line(line: &[u8], st: &mut FileState) -> Option<(String, Str
     if st.model.is_empty() {
         st.model = "unknown".into(); // a response logged before its turn's settings: counted, not priced
     }
-    let u = &v["payload"]["usage"];
-    let n = |k: &str| u.get(k).and_then(Value::as_u64).unwrap_or(0);
-    let cached = n("cached_input_tokens");
+    let u = v.payload.usage;
+    let cached = u.cached_input_tokens.num();
     let t = Tokens {
-        input: n("input_tokens").saturating_sub(cached),
-        output: n("output_tokens"),
+        input: u.input_tokens.num().saturating_sub(cached),
+        output: u.output_tokens.num(),
         cache_read: cached,
-        cache_write_5m: n("cache_write_input_tokens"),
+        cache_write_5m: u.cache_write_input_tokens.num(),
         ..Default::default()
     };
     Some((
-        utc_date(v.get("timestamp")?.as_str()?)?,
+        utc_date(v.timestamp.str()?.as_ref())?,
         st.model.clone(),
         request(&st.model, t),
     ))
