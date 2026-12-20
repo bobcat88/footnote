@@ -4,13 +4,17 @@ use super::corpora::{corpora, record_searched};
 use super::presence::Presence;
 use anyhow::{Result, ensure};
 use serde_json::{Value, json};
-use std::path::{Path, PathBuf};
+use std::path::Path;
+#[cfg(any(feature = "memory", feature = "library", feature = "code"))]
+use std::path::PathBuf;
 
+#[cfg(any(feature = "memory", feature = "library", feature = "code"))]
 pub(super) fn on(state: &Path, product: &str) -> bool {
     footnote_core::config::product_settings_arc(state, product)
         .map_or(true, |v| v["enabled"].as_bool().unwrap_or(true))
 }
 
+#[cfg(any(feature = "memory", feature = "library", feature = "code"))]
 pub(super) fn text(v: &Value, max: usize) -> String {
     v.as_str().unwrap_or_default().chars().take(max).collect()
 }
@@ -78,6 +82,7 @@ impl FindTiming {
         self.enabled.then(std::time::Instant::now)
     }
 
+    #[cfg(any(feature = "memory", feature = "library", feature = "code"))]
     fn add(slot: &std::sync::atomic::AtomicU64, started: Option<std::time::Instant>) {
         if let Some(t) = started {
             slot.fetch_add(
@@ -509,6 +514,7 @@ pub(super) fn search_db(
     Ok(hits["results"].as_array().cloned().unwrap_or_default())
 }
 
+#[cfg(any(feature = "memory", feature = "library", feature = "code"))]
 pub(super) fn off(state: &Path, product: &str) -> Option<Value> {
     (!on(state, product)).then(|| json!({"product": product, "state": "off", "results": []}))
 }
