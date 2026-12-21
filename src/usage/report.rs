@@ -206,17 +206,18 @@ pub(crate) fn sources() -> Vec<(&'static str, PathBuf, Parse)> {
 }
 
 /// Run `f` over `work` on up to 8 threads. One queue, one lock per item taken: each worker owns the item it pops,
-/// previous state included, and keeps its own results, so no per-item lock and no copy of a file's state.
-pub(super) fn par_map<T: Send, R: Send>(work: Vec<T>, f: impl Fn(T) -> R + Sync) -> Vec<R> {
+/// previous state included, and keeps its own results, so no per-item lock and no copy of a file's state. Results come
+/// back in input order, so a caller that merges them (float sums, sample lists) gets the same answer on every run.
+pub(crate) fn par_map<T: Send, R: Send>(work: Vec<T>, f: impl Fn(T) -> R + Sync) -> Vec<R> {
     if work.is_empty() {
         return Vec::new();
     }
     let workers = std::thread::available_parallelism()
         .map_or(4, |n| n.get().clamp(2, 8))
         .min(work.len());
-    let queue = std::sync::Mutex::new(work.into_iter());
-    let f = &f;
-    std::thread::scope(|s| {
+    let queue = std::sync::Mutex::new(work.into_iter().enumerate());
+    let f = &|(i, item): (usize, T)| (i, f(item));
+    let mut out: Vec<(usize, R)> = std::thread::scope(|s| {
         let handles: Vec<_> = (0..workers)
             .map(|_| {
                 s.spawn(|| {
@@ -236,7 +237,9 @@ pub(super) fn par_map<T: Send, R: Send>(work: Vec<T>, f: impl Fn(T) -> R + Sync)
             .into_iter()
             .flat_map(|h| h.join().unwrap_or_else(|e| std::panic::resume_unwind(e)))
             .collect()
-    })
+    });
+    out.sort_unstable_by_key(|(i, _)| *i);
+    out.into_iter().map(|(_, r)| r).collect()
 }
 
 pub fn usage(days: u16) -> Result<Value> {
@@ -735,6 +738,19 @@ pub fn gain(days: u16, attrib: bool, missed: bool) -> Result<Value> {
 #[cfg(test)]
 mod w4b_report_tests {
     use super::*;
+
+    /// Results come back in input order, whichever thread finished first: callers merge them in that order, so float
+    /// totals and sample lists stay the same from one run to the next (#731).
+    #[test]
+    fn par_map_keeps_the_input_order() {
+        let out = par_map((0..64u64).collect(), |i| {
+            if i % 3 == 0 {
+                std::thread::sleep(std::time::Duration::from_millis(2));
+            }
+            i
+        });
+        assert_eq!(out, (0..64u64).collect::<Vec<_>>());
+    }
 
     #[test]
     fn usage_preserves_existing_shard_on_transient_failed_worker() {

@@ -656,36 +656,46 @@ pub fn turn_with_model(
     if ignored(state).contains(project) {
         return Ok(());
     }
+    // What the record would become, given the one on disk; `None` when it already says that. Every PreInvocation step
+    // calls this, so the common unchanged case returns on one read, before the directory check, the lock and the write:
+    // the record is replaced whole, so an unlocked read sees an old or a new one, never half (#731).
+    let wanted = |prev: Option<Value>| -> Option<(String, Option<String>)> {
+        let prev = prev.filter(|l| l["session"] == session);
+        let agent = if agent.is_empty() {
+            prev.as_ref()
+                .and_then(|l| l["agent"].as_str().map(str::to_string))
+                .unwrap_or_default()
+        } else {
+            agent.to_string()
+        };
+        let model = model
+            .map(str::trim)
+            .filter(|m| !m.is_empty() && !m.eq_ignore_ascii_case("unknown"))
+            .map(str::to_string)
+            .or_else(|| {
+                prev.as_ref()
+                    .and_then(|l| l["model"].as_str())
+                    .map(str::trim)
+                    .filter(|m| !m.is_empty() && !m.eq_ignore_ascii_case("unknown"))
+                    .map(str::to_string)
+            });
+        let unchanged = prev.as_ref().is_some_and(|prev| {
+            prev["agent"].as_str().unwrap_or("") == agent
+                && prev["model"].as_str() == model.as_deref()
+        });
+        (!unchanged).then_some((agent, model))
+    };
+    if wanted(last_session(state, project)).is_none() {
+        return Ok(());
+    }
     let sessions_dir = state.join("agent-sessions");
     footnote_core::state::ensure_private_dir(&sessions_dir)?;
     let _lock = crate::session_context::lock_file_exclusive(
         &sessions_dir.join(format!("{}.lock", file_name(project))),
     )?;
-    let prev = last_session(state, project).filter(|l| l["session"] == session);
-    let agent = if agent.is_empty() {
-        prev.as_ref()
-            .and_then(|l| l["agent"].as_str().map(str::to_string))
-            .unwrap_or_default()
-    } else {
-        agent.to_string()
-    };
-    let model = model
-        .map(str::trim)
-        .filter(|m| !m.is_empty() && !m.eq_ignore_ascii_case("unknown"))
-        .map(str::to_string)
-        .or_else(|| {
-            prev.as_ref()
-                .and_then(|l| l["model"].as_str())
-                .map(str::trim)
-                .filter(|m| !m.is_empty() && !m.eq_ignore_ascii_case("unknown"))
-                .map(str::to_string)
-        });
-    if let Some(prev) = prev.as_ref()
-        && prev["agent"].as_str().unwrap_or("") == agent
-        && prev["model"].as_str() == model.as_deref()
-    {
+    let Some((agent, model)) = wanted(last_session(state, project)) else {
         return Ok(());
-    }
+    };
     let mut record = json!({"session": session, "agent": agent, "at": now()});
     if let Some(model) = model {
         record["model"] = json!(model);
@@ -909,6 +919,31 @@ fn memories_by_project(state: &Path) -> Result<std::collections::HashMap<String,
 
 #[cfg(test)]
 mod tests {
+    /// An unchanged `(session, agent, model)` neither rewrites the record nor takes the lock (#731); a new model does.
+    #[test]
+    fn turn_with_an_unchanged_model_skips_the_lock_and_the_write() {
+        let tmp = tempfile::tempdir().unwrap();
+        let state = tmp.path();
+        super::turn_with_model(state, "repo", "s1", "claude", Some("opus")).unwrap();
+        let record = super::turn_path(state, "repo");
+        let lock = state.join("agent-sessions").join("repo.lock");
+        // A sentinel `at` shows whether the record is written again; the lock file shows whether the lock was taken.
+        let mut v = super::last_session(state, "repo").unwrap();
+        v["at"] = serde_json::json!(1);
+        std::fs::write(&record, v.to_string()).unwrap();
+        std::fs::remove_file(&lock).unwrap();
+
+        super::turn_with_model(state, "repo", "s1", "claude", Some("opus")).unwrap();
+        super::turn_with_model(state, "repo", "s1", "", None).unwrap();
+        assert_eq!(super::last_session(state, "repo").unwrap()["at"], 1);
+        assert!(!lock.exists(), "an unchanged turn must not take the lock");
+
+        super::turn_with_model(state, "repo", "s1", "claude", Some("sonnet")).unwrap();
+        let after = super::last_session(state, "repo").unwrap();
+        assert_eq!(after["model"], "sonnet");
+        assert_ne!(after["at"], 1);
+    }
+
     #[test]
     fn agent_cli_launches_from_trusted_path_not_the_project_root() {
         use std::path::Path;
