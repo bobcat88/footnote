@@ -256,6 +256,7 @@ pub(crate) fn call_validated_inner(
     etag: Option<&str>,
     last_modified: Option<&str>,
 ) -> std::result::Result<(ureq::http::Response<ureq::Body>, Url), ureq::Error> {
+    let https_only = https_only || url.scheme() == "https";
     let mut cur = url.clone();
     for hop in 0..=MAX_REDIRECTS {
         validate_hop_url(&cur, allow_loopback, allowed_hosts, https_only)?;

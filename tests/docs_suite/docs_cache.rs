@@ -112,3 +112,97 @@ fn one_database_per_site_and_version_and_prune_keeps_the_newest() {
         .unwrap();
     assert!(!missing_remove.status.success());
 }
+
+#[test]
+fn prune_keeps_stable_release_over_prereleases() {
+    let t = tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR")).unwrap();
+    let state = t.path().join("state");
+    let run = |args: &[&str]| -> Value {
+        let out = common::cli_cmd(&state).args(args).output().unwrap();
+        assert!(out.status.success(), "{out:?}");
+        serde_json::from_slice(&out.stdout).unwrap()
+    };
+    let notes = t.path().join("notes");
+    fs::create_dir(&notes).unwrap();
+    fs::write(
+        notes.join("a.md"),
+        "# Release\n## Notes\nSemver sorting test.\n",
+    )
+    .unwrap();
+    let from = notes.to_str().unwrap();
+
+    // Add stable first so insertion order cannot hide broken sorting.
+    for (site, version) in [
+        ("acme", "1.0.0"),
+        ("acme", "1.0.0-rc.1"),
+        ("acme", "1.0.0-alpha.1"),
+        ("prefixed", "v1.0.0"),
+        ("prefixed", "v1.0.0-rc.1"),
+        ("tagged", "1.0.0"),
+        ("tagged", "1.0.0-rc.1"),
+        ("tagged", "latest"),
+    ] {
+        run(&[
+            "docs",
+            "add",
+            "--from",
+            from,
+            "--site",
+            site,
+            "--version",
+            version,
+        ]);
+    }
+
+    let list = run(&["docs", "list"]);
+    let versions_for = |site: &str| -> Vec<String> {
+        list["docs"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|d| d["site"] == site)
+            .map(|d| d["version"].as_str().unwrap().to_string())
+            .collect()
+    };
+    assert_eq!(
+        versions_for("acme"),
+        vec!["1.0.0-alpha.1", "1.0.0-rc.1", "1.0.0"]
+    );
+    assert_eq!(versions_for("prefixed"), vec!["v1.0.0-rc.1", "v1.0.0"]);
+    assert_eq!(
+        versions_for("tagged"),
+        vec!["1.0.0-rc.1", "1.0.0", "latest"]
+    );
+
+    let pruned = run(&["docs", "prune"]);
+    let mut removed: Vec<(String, String)> = pruned["removed"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|r| {
+            (
+                r["site"].as_str().unwrap().to_string(),
+                r["version"].as_str().unwrap().to_string(),
+            )
+        })
+        .collect();
+    removed.sort();
+    assert_eq!(
+        removed,
+        vec![
+            ("acme".into(), "1.0.0-alpha.1".into()),
+            ("acme".into(), "1.0.0-rc.1".into()),
+            ("prefixed".into(), "v1.0.0-rc.1".into()),
+            ("tagged".into(), "1.0.0".into()),
+            ("tagged".into(), "1.0.0-rc.1".into()),
+        ],
+        "{pruned}"
+    );
+    assert!(state.join("docs/acme/1.0.0.db").is_file());
+    assert!(!state.join("docs/acme/1.0.0-rc.1.db").exists());
+    assert!(!state.join("docs/acme/1.0.0-alpha.1.db").exists());
+    assert!(state.join("docs/prefixed/v1.0.0.db").is_file());
+    assert!(!state.join("docs/prefixed/v1.0.0-rc.1.db").exists());
+    assert!(state.join("docs/tagged/latest.db").is_file());
+    assert!(!state.join("docs/tagged/1.0.0.db").exists());
+}

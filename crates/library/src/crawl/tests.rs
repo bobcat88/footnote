@@ -29,6 +29,115 @@ fn html_links_come_from_visible_anchors_with_entities_decoded() {
 use super::{discovery::*, html::*, runner::*, transport::*, urls::*};
 use std::net::IpAddr;
 
+// Test-only transport: HTTP over a local socket, presented as TLS to ureq so the
+// redirect policy can be exercised without certificates or network access.
+#[derive(Debug)]
+struct PretendTls<T>(T);
+
+impl<T: ureq::unversioned::transport::Transport> ureq::unversioned::transport::Transport
+    for PretendTls<T>
+{
+    fn buffers(&mut self) -> &mut dyn ureq::unversioned::transport::Buffers {
+        self.0.buffers()
+    }
+    fn transmit_output(
+        &mut self,
+        amount: usize,
+        timeout: ureq::unversioned::transport::NextTimeout,
+    ) -> Result<(), ureq::Error> {
+        self.0.transmit_output(amount, timeout)
+    }
+    fn await_input(
+        &mut self,
+        timeout: ureq::unversioned::transport::NextTimeout,
+    ) -> Result<bool, ureq::Error> {
+        self.0.await_input(timeout)
+    }
+    fn is_open(&mut self) -> bool {
+        self.0.is_open()
+    }
+    fn is_tls(&self) -> bool {
+        true
+    }
+}
+
+#[derive(Debug)]
+struct TestConnector;
+
+impl ureq::unversioned::transport::Connector for TestConnector {
+    type Out = PretendTls<<ureq::unversioned::transport::TcpConnector as ureq::unversioned::transport::Connector>::Out>;
+    fn connect(
+        &self,
+        details: &ureq::unversioned::transport::ConnectionDetails,
+        _: Option<()>,
+    ) -> Result<Option<Self::Out>, ureq::Error> {
+        ureq::unversioned::transport::TcpConnector::default()
+            .connect(details, None)
+            .map(|t| t.map(PretendTls))
+    }
+}
+
+fn assert_https_redirect_rejected(path: &str, allowed: Option<&[String]>) {
+    use std::io::{Read, Write};
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let server = thread::spawn(move || {
+        let (mut stream, _) = listener.accept().unwrap();
+        let mut buf = [0; 1024];
+        assert!(stream.read(&mut buf).unwrap() > 0);
+        write!(stream, "HTTP/1.1 302 Found\r\nLocation: http://127.0.0.1:9/unsafe\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").unwrap();
+    });
+    let config = ureq::Agent::config_builder()
+        .proxy(None)
+        .max_redirects(0)
+        .timeout_global(Some(Duration::from_secs(2)))
+        .build();
+    let agent = ureq::Agent::with_parts(
+        config,
+        TestConnector,
+        ureq::unversioned::resolver::DefaultResolver::default(),
+    );
+    let url = Url::parse(&format!("https://127.0.0.1:{port}{path}")).unwrap();
+    let result = call_validated(&agent, &url, true, allowed, None, None);
+    server.join().unwrap();
+    assert!(
+        matches!(result, Err(ureq::Error::StatusCode(403))),
+        "got {result:?}"
+    );
+}
+
+#[test]
+fn start_url_rejects_https_redirect_downgrade_unpinned() {
+    assert_https_redirect_rejected("/docs/", None);
+}
+
+#[test]
+fn mid_crawl_page_rejects_https_redirect_downgrade_with_schemeless_allowlist() {
+    assert_https_redirect_rejected("/docs/page", Some(&["127.0.0.1".to_string()]));
+}
+
+#[cfg(unix)]
+#[test]
+fn manifests_refuse_symlinked_urls_file() {
+    let dir = tempfile::tempdir().unwrap();
+    let target = dir.path().join("target");
+    fs::write(&target, "untouched").unwrap();
+    std::os::unix::fs::symlink(&target, dir.path().join("urls.json")).unwrap();
+    let start = Url::parse("https://example.com/").unwrap();
+    assert!(
+        write_crawl_manifests(
+            dir.path(),
+            &start,
+            1,
+            &Default::default(),
+            &Default::default(),
+            &[]
+        )
+        .is_err()
+    );
+    assert_eq!(fs::read_to_string(target).unwrap(), "untouched");
+}
+
 #[test]
 fn crawler_keeps_the_tls_stack_cloudflare_lets_through() {
     assert_eq!(crate::http::TLS_PROVIDER, ureq::tls::TlsProvider::Rustls);

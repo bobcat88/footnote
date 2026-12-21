@@ -10,7 +10,7 @@ use std::path::{Path, PathBuf};
 #[cfg(feature = "memory")]
 use super::io::{
     add_hooks, add_server, append_once, append_once_unchecked, backup, codex_server, edit_text,
-    file_stamp, merge_json, replace_atomically,
+    file_stamp, merge_json, replace_atomically, try_edit_text,
 };
 #[cfg(feature = "memory")]
 use super::lean::{
@@ -648,7 +648,7 @@ pub(super) fn uninstall_memory_agent(
             add(label, "mcp server", mcp, remove_memory_server(mcp, dry_run))?
         }
         McpFile::Toml => {
-            let status = edit_text(mcp, dry_run, |t| without_toml_table(t, MEMORY_SERVER));
+            let status = try_edit_text(mcp, dry_run, |t| without_toml_table(t, MEMORY_SERVER));
             add(label, "mcp server", mcp, status)?;
         }
         McpFile::DeepSeekPatch => {}
