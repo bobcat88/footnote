@@ -2306,6 +2306,157 @@ fn t3_subagent_env_detection_uses_binding_pack_preserves_handoff_and_skips_stop_
         coord_ctx.contains("Coordinator unfinished handoff state."),
         "coordinator must still receive the handoff: {coord_ctx}"
     );
+    assert!(
+        coord_ctx.contains(
+            "[No conversation ID from host: this handoff may come from another session in this worktree.]"
+        ),
+        "workspace-only handoff must carry sessionless warning: {coord_ctx}"
+    );
+}
+
+#[test]
+fn handoff_with_conversation_id_omits_sessionless_warning_and_subagent_without_id_preserves_parent()
+{
+    let t = tempfile::tempdir().unwrap();
+    let repo = t.path().join("proj-804");
+    fs::create_dir(&repo).unwrap();
+    let ok = Command::new("git")
+        .args(["init", "-q"])
+        .current_dir(&repo)
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .unwrap()
+        .success();
+    assert!(ok, "git init");
+
+    let state = t.path().join("state");
+    fs::create_dir_all(&state).unwrap();
+    let db = state.join("memory.db");
+    let cwd = repo.to_string_lossy().to_string();
+    let project = crate::hook::project_of(&cwd);
+    let today = time::OffsetDateTime::now_utc().date().to_string();
+    let settings = Settings {
+        db: Some(db.clone()),
+        every_turns: 1,
+        ..Default::default()
+    };
+
+    // 1. Thread-keyed handoff delivered with a matching conversation ID omits the warning prefix.
+    let thread_key = crate::hook::handoff_key(
+        &cwd,
+        crate::hook::handoff_context_of(&cwd),
+        Some("thread-exact"),
+    );
+    assert!(thread_key.is_some());
+    let mut c = crate::app::open(&db, true).unwrap();
+    crate::memory::remember_in_context(
+        &mut c,
+        &json!([{
+            "kind": "session",
+            "scope": project,
+            "text": "Thread-exact handoff payload.",
+            "observed_at": today,
+            "tags": ["handoff"]
+        }]),
+        &[],
+        "mcp",
+        Some(&project),
+        thread_key.as_deref(),
+    )
+    .unwrap();
+    drop(c);
+
+    let threaded_start = handle_with_env(
+        &state,
+        &settings,
+        &json!({
+            "hook_event_name": "SessionStart",
+            "session_id": "exact-1",
+            "cwd": cwd
+        }),
+        &|k| (k == "T3CODE_THREAD_ID").then(|| "thread-exact".into()),
+    )
+    .unwrap()
+    .expect("threaded SessionStart returns handoff");
+    let threaded_ctx = threaded_start["hookSpecificOutput"]["additionalContext"]
+        .as_str()
+        .unwrap();
+    assert!(
+        threaded_ctx.contains("Thread-exact handoff payload."),
+        "expected thread-keyed handoff: {threaded_ctx}"
+    );
+    assert!(
+        !threaded_ctx.contains("[No conversation ID from host:"),
+        "thread-keyed handoff must omit sessionless warning: {threaded_ctx}"
+    );
+
+    // 2. Subagent detected via event metadata without a conversation ID never retires parent's handoff.
+    let wt_key = crate::hook::handoff_key(&cwd, crate::hook::handoff_context_of(&cwd), None);
+    assert!(wt_key.is_some());
+    let mut c = crate::app::open(&db, true).unwrap();
+    crate::memory::remember_in_context(
+        &mut c,
+        &json!([{
+            "kind": "session",
+            "scope": project,
+            "text": "Parent workspace handoff payload.",
+            "observed_at": today,
+            "tags": ["handoff"]
+        }]),
+        &[],
+        "mcp",
+        Some(&project),
+        wt_key.as_deref(),
+    )
+    .unwrap();
+    drop(c);
+
+    let sub_out = handle_with_env(
+        &state,
+        &settings,
+        &json!({
+            "hook_event_name": "SessionStart",
+            "session_id": "sub-no-id",
+            "subagent_type": "Explore",
+            "cwd": cwd
+        }),
+        &|_| None,
+    )
+    .unwrap();
+    if let Some(val) = sub_out {
+        assert!(
+            !val.to_string()
+                .contains("Parent workspace handoff payload."),
+            "subagent without id must not receive parent handoff: {val}"
+        );
+    }
+
+    let parent_out = handle_with_env(
+        &state,
+        &settings,
+        &json!({
+            "hook_event_name": "SessionStart",
+            "session_id": "parent-no-id",
+            "cwd": cwd
+        }),
+        &|_| None,
+    )
+    .unwrap()
+    .expect("parent SessionStart returns handoff");
+    let parent_ctx = parent_out["hookSpecificOutput"]["additionalContext"]
+        .as_str()
+        .unwrap();
+    assert!(
+        parent_ctx.contains("Parent workspace handoff payload."),
+        "parent must still receive unretired handoff: {parent_ctx}"
+    );
+    assert!(
+        parent_ctx.contains(
+            "[No conversation ID from host: this handoff may come from another session in this worktree.]"
+        ),
+        "parent workspace-only handoff must carry sessionless warning: {parent_ctx}"
+    );
 }
 
 #[test]

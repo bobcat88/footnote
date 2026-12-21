@@ -311,6 +311,19 @@ impl SessionMeta {
     fn evidence_allowlist(&self) -> Option<&[PathBuf]> {
         self.root.as_ref().map(std::slice::from_ref)
     }
+
+    #[cfg(feature = "memory")]
+    #[must_use]
+    fn handoff_context(&self) -> Option<String> {
+        self.root.as_deref().and_then(|r| {
+            let cwd = r.to_string_lossy();
+            crate::hook::handoff_key(
+                &cwd,
+                crate::hook::handoff_context_of(&cwd),
+                self.handoff_thread.as_deref(),
+            )
+        })
+    }
 }
 
 /// Caller identity read from the local process environment (in-process MCP or the daemon proxy).
@@ -1497,10 +1510,16 @@ fn dispatch(
         // Backward-compatible alias for `footnote_get(kind="record")`.
         "footnote_get_record" => {
             let c = read_db(db)?;
+            #[cfg(feature = "memory")]
+            let handoff_context = session_meta.handoff_context();
             record_by_id(
                 &c,
                 int_arg(args, "id")?,
                 session_project,
+                #[cfg(feature = "memory")]
+                handoff_context.as_deref(),
+                #[cfg(not(feature = "memory"))]
+                None,
                 session_meta.evidence_allowlist(),
             )
         }
@@ -1525,14 +1544,7 @@ fn dispatch(
             } else {
                 model_args(db, args)?
             };
-            let handoff_context = session_meta.root.as_deref().and_then(|r| {
-                let cwd = r.to_string_lossy();
-                crate::hook::handoff_key(
-                    &cwd,
-                    crate::hook::handoff_context_of(&cwd),
-                    session_meta.handoff_thread.as_deref(),
-                )
-            });
+            let handoff_context = session_meta.handoff_context();
             let report = crate::memory::remember_in_context(
                 &mut memory_db(db)?,
                 &args["memories"],
@@ -1625,10 +1637,21 @@ fn get_tool(db: &Path, args: &Value, session_meta: &SessionMeta) -> Result<Value
     } else {
         None
     };
+    #[cfg(feature = "memory")]
+    let handoff_context = session_meta.handoff_context();
     let one = |id| -> Result<(Value, bool)> {
         if record {
             #[allow(unused_mut)]
-            let mut hit = record_by_id(&c, id, session_project, allow)?;
+            let mut hit = record_by_id(
+                &c,
+                id,
+                session_project,
+                #[cfg(feature = "memory")]
+                handoff_context.as_deref(),
+                #[cfg(not(feature = "memory"))]
+                None,
+                allow,
+            )?;
             let is_chunk = hit["resolved_kind"] == "chunk";
             #[cfg(feature = "memory")]
             if is_chunk && let Some(delivery) = &delivery {
@@ -1636,9 +1659,16 @@ fn get_tool(db: &Path, args: &Value, session_meta: &SessionMeta) -> Result<Value
             }
             Ok((hit, is_chunk))
         } else {
-            // A forgotten, superseded or other-project memory reads as an unknown id (#534).
+            // A forgotten, superseded, other-project, or other-thread handoff memory reads as an unknown id (#534, #804).
             #[cfg(feature = "memory")]
-            if is_mem && !crate::memory::agent_can_read(&c, id, session_project)? {
+            if is_mem
+                && !crate::memory::agent_can_read_in_context(
+                    &c,
+                    id,
+                    session_project,
+                    handoff_context.as_deref(),
+                )?
+            {
                 bail!("chunk not found: id={id}");
             }
             #[allow(unused_mut)]
@@ -3093,17 +3123,18 @@ fn record_by_id(
     c: &Connection,
     id: i64,
     session_project: Option<&str>,
+    handoff_context: Option<&str>,
     allow: Option<&[PathBuf]>,
 ) -> Result<Value> {
     #[cfg(not(feature = "memory"))]
-    let _ = session_project;
+    let _ = (session_project, handoff_context);
     let exists: Option<i64> = c
         .query_row("SELECT id FROM records WHERE id=?1", [id], |r| r.get(0))
         .optional()?;
     if exists.is_none() {
         #[cfg(feature = "memory")]
         if crate::memory::is_memory_db(c)? {
-            if crate::memory::agent_can_read(c, id, session_project)?
+            if crate::memory::agent_can_read_in_context(c, id, session_project, handoff_context)?
                 && let Ok(mut chunk) = chunk_by_id(c, id)
             {
                 if let Some(obj) = chunk.as_object_mut() {

@@ -646,11 +646,76 @@ mod tests {
         let res =
             crate::remember_in_context(&mut c, &item, &[], "mcp", Some("alpha"), Some("parent"))?;
         let id = res["stored"][0]["id"].as_i64().unwrap();
-        // An explicit read by id stays open in the handoff's own project, never in another one.
-        assert!(crate::agent_can_read(&c, id, Some("alpha"))?);
-        assert!(!crate::agent_can_read(&c, id, Some("beta"))?);
+        // Keyed handoff: readable by id ONLY when the caller's handoff context matches (#804).
+        assert!(crate::agent_can_read_in_context(
+            &c,
+            id,
+            Some("alpha"),
+            Some("parent")
+        )?);
+        assert!(!crate::agent_can_read_in_context(
+            &c,
+            id,
+            Some("alpha"),
+            Some("other-thread")
+        )?);
+        assert!(!crate::agent_can_read(&c, id, Some("alpha"))?);
+        assert!(!crate::agent_can_read_in_context(
+            &c,
+            id,
+            Some("beta"),
+            Some("parent")
+        )?);
         assert!(!crate::agent_can_read(&c, id, None)?);
         assert!(crate::forget_for_agent(&mut c, id, Some("alpha")).is_err());
+
+        // Legacy unkeyed handoff: readable only within matching project scope (#804).
+        let legacy_item = json!([{"kind":"session","scope":"alpha","text":"legacy handoff","observed_at":crate::current_utc_date(),"tags":["handoff"]}]);
+        let legacy_res =
+            crate::remember_in_context(&mut c, &legacy_item, &[], "cli", Some("alpha"), None)?;
+        let legacy_id = legacy_res["stored"][0]["id"].as_i64().unwrap();
+        assert!(crate::agent_can_read_in_context(
+            &c,
+            legacy_id,
+            Some("alpha"),
+            Some("other-thread")
+        )?);
+        assert!(!crate::agent_can_read_in_context(
+            &c,
+            legacy_id,
+            Some("beta"),
+            Some("other-thread")
+        )?);
+        assert!(!crate::agent_can_read(&c, legacy_id, None)?);
+
+        // Global session note: never readable by id from any project (#804).
+        c.execute(
+            "INSERT INTO sources(root,path,sha256,revision,status,extractor) VALUES('memory:global','memory:global-sess','abc',1,'indexed','memory-v1')",
+            [],
+        )?;
+        let g_src = c.last_insert_rowid();
+        c.execute(
+            "INSERT INTO memories VALUES(?1,'session','global','2026-01-01',NULL,NULL)",
+            [g_src],
+        )?;
+        footnote_search::store::add_chunk(
+            &c,
+            g_src,
+            "session · global · 2026-01-01",
+            None,
+            1,
+            "old global session",
+            "",
+        )?;
+        let g_chunk = c.last_insert_rowid();
+        assert!(!crate::agent_can_read(&c, g_chunk, Some("alpha"))?);
+        assert!(!crate::agent_can_read(&c, g_chunk, None)?);
+        assert!(!crate::agent_can_read_in_context(
+            &c,
+            g_chunk,
+            Some("alpha"),
+            Some("parent")
+        )?);
         let mut replacement = item.clone();
         replacement[0]["supersedes"] = json!(id);
         assert!(

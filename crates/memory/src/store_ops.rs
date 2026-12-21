@@ -207,18 +207,60 @@ pub(crate) fn agent_memory_source(
     .with_context(|| format!("no agent memory with id {chunk}"))
 }
 
-/// Whether an agent session may read chunk `chunk`: a chunk with no memory row (corpus text) always, a memory only when
-/// it is live, public, and global or in the session's project (#534). An explicit read by id is not recall, so it can
-/// still open a handoff of that project, which [`agent_memory_source`] refuses to change.
+/// Whether an agent session may read chunk `chunk` (#534, #804): a chunk with no memory row (corpus text) always;
+/// a memory only when it is live, public, and global or in the session's project.
+/// Session notes stored with `scope = "global"` are never readable by agents.
+/// A keyed handoff (one with a `memory_handoff_context` row) is readable only when `handoff_context` matches it.
+/// A legacy unkeyed handoff is readable only within its matching project scope.
 pub fn agent_can_read(c: &Connection, chunk: i64, project: Option<&str>) -> Result<bool> {
+    agent_can_read_in_context(c, chunk, project, None)
+}
+
+/// Like [`agent_can_read`], also enforcing the caller's workspace+thread `handoff_context` (#804).
+pub fn agent_can_read_in_context(
+    c: &Connection,
+    chunk: i64,
+    project: Option<&str>,
+    handoff_context: Option<&str>,
+) -> Result<bool> {
     let live = live_where(ScopeFilter::GlobalOrNonEmpty("?2"));
-    Ok(c.query_row(
-        &format!("SELECT NOT EXISTS (SELECT 1 FROM chunks c JOIN memories m ON m.source_id=c.source_id WHERE c.id=?1)
-                  OR EXISTS (SELECT 1 FROM chunks c JOIN memories m ON m.source_id=c.source_id JOIN sources s ON s.id=m.source_id
-                             WHERE c.id=?1 AND {live})"),
-        params![chunk, session_scope(project)],
+    let row: Option<(String, String, i64)> = c
+        .query_row(
+            "SELECT m.kind, m.scope, m.source_id FROM chunks c JOIN memories m ON m.source_id=c.source_id WHERE c.id=?1",
+            [chunk],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        )
+        .optional()?;
+    let Some((kind, scope, source_id)) = row else {
+        return Ok(true);
+    };
+    let is_live_in_scope: bool = c.query_row(
+        &format!(
+            "SELECT EXISTS (SELECT 1 FROM memories m JOIN sources s ON s.id=m.source_id WHERE m.source_id=?1 AND {live})"
+        ),
+        params![source_id, session_scope(project)],
         |r| r.get(0),
-    )?)
+    )?;
+    if !is_live_in_scope {
+        return Ok(false);
+    }
+    if kind == "session" && scope == "global" {
+        return Ok(false);
+    }
+    if kind == "session" && crate::has_handoff_context(c)? {
+        let stored_ctx: Option<String> = c
+            .query_row(
+                "SELECT context FROM memory_handoff_context WHERE source_id=?1",
+                [source_id],
+                |r| r.get(0),
+            )
+            .optional()?;
+        if let Some(ctx) = stored_ctx {
+            let caller_ctx = handoff_context.map(str::trim).filter(|s| !s.is_empty());
+            return Ok(caller_ctx == Some(ctx.as_str()));
+        }
+    }
+    Ok(true)
 }
 
 pub(crate) fn retire(c: &Connection, source: i64, status: &str) -> Result<()> {

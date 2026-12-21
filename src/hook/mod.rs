@@ -1101,8 +1101,14 @@ fn handle_session_start(cx: EventCtx<'_>) -> Result<Option<Value>> {
         thread.as_deref(),
     );
     let mut alloc = TurnAllocator::new(s.session_start_budget(binding));
-    let (delivered_handoff, had_branch_candidates) =
-        push_startup_pack(env, st, binding, branch_or_worktree.as_deref(), &mut alloc)?;
+    let (delivered_handoff, had_branch_candidates) = push_startup_pack(
+        env,
+        st,
+        binding,
+        branch_or_worktree.as_deref(),
+        thread.is_none(),
+        &mut alloc,
+    )?;
     if let Some(model) = unloadable_model(&s.models) {
         alloc.push_block(
             TurnSection::KeywordOnlyNotice,
@@ -1261,6 +1267,7 @@ fn push_startup_pack(
     st: &mut Session,
     binding: bool,
     branch_or_worktree: Option<&str>,
+    workspace_only_handoff: bool,
     alloc: &mut TurnAllocator,
 ) -> Result<(Option<i64>, bool)> {
     let HookEnv {
@@ -1319,14 +1326,23 @@ fn push_startup_pack(
             .flatten()
             .enumerate()
         {
+            let mut m = m.clone();
             if let Some(id) = m["id"].as_i64() {
                 pack_ids.push(id);
+                if workspace_only_handoff
+                    && delivered_handoff == Some(id)
+                    && let Some(text) = m["text"].as_str()
+                {
+                    m["text"] = json!(format!(
+                        "[No conversation ID from host: this handoff may come from another session in this worktree.] {text}"
+                    ));
+                }
             }
             alloc.push_memory(
                 TurnSection::StartupPack,
-                startup_memory_score(m, idx, mode, delivered_handoff),
+                startup_memory_score(&m, idx, mode, delivered_handoff),
                 idx,
-                m.clone(),
+                m,
                 pack_style,
                 if binding {
                     MemoryFitPolicy::FullOrPointer
