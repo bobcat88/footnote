@@ -5,6 +5,35 @@ Notable changes to Footnote, newest first. Versions follow semantic versioning, 
 Conventional Commits with git-cliff (`cliff.toml`) and are edited for readers; earlier entries were written by hand. A version's
 section is also its GitHub release notes.
 
+## 0.33.0 - 2026-12-21
+
+### Faster Search, Recall & Everyday Responsiveness
+
+- **Much faster filtered semantic search by default:** Searches narrowed by project, filter, or eligible IDs now automatically pick the fastest scan path for your hardware instead of scanning every vector, and skip empty filters instantly — up to 4.4×–45.5× faster on 50,000-vector indexes with 1%–10% matches while keeping identical top-20 results. Set `FOOTNOTE_DENSE_STRATEGY=legacy` to revert if ever needed (#734, !641, !650).
+- **Quicker memory recall on large stores:** Selective associative expansion drops 99% of irrelevant entries early, and small recall requests grab only the top matches instead of sorting everything — speeding up seed selection by 4.5×–9.5× and final ranking by 2.6×–6.5× (#782, #807, !619, !628).
+- **Lighter MCP calls and faster re-scans:** Every agent tool call avoids copying its arguments twice (13.8× faster on typical calls, 272× on 64 KiB payloads), unchanged folder scans skip redundant database work, multi-model searches validate key order once per scan, and warm embedding-cache hits cut copied vector memory by 50%–100% (#806, #808, #809, #810, !629, !631, !632, !633).
+- **Snappier hook turns:** Repeating prompts on an unchanged session record now returns after a single read with no lock or file rewrite (!624).
+
+### Desktop Launcher & User Experience
+
+- **Faster startup and smoother search:** The launcher skips reading hotkey and auto-update settings until you actually open Options, stops flashing stale command-palette results while you are still typing, and lets you retry the exact same search query after a failure (#795, #796, #812, !611, !630).
+- **Honest error handling instead of silent glitches:** If one panel fails to refresh, the panels that succeeded still update; failed memory-approval reads and failed daemon restarts now show real errors; and overlapping auto-update checks are prevented (#792, #793, #794, #797, !611).
+- **No more hung background readers on Windows:** Timed-out daemon pipe reads are now capped and cancelled cleanly instead of piling up stalled threads (#791, !615).
+
+### Stronger Privacy, Reliability & Data Safety
+
+- **Private handoffs and safe parallel sessions:** Each agent thread keeps its own handoff note (another thread cannot read it by guessing sequential IDs or access a `global` session note), hooks no longer collide on session filenames or share an `unknown.json` file when a session ID is missing, sessionless clients get an explicit warning, and ambiguous shared-parent terminals fail closed (#789, #790, #798, #804, !607, !614, !617).
+- **Keep pinned and binding memories during busy reads:** If a tag or origin lookup fails (for example while the database is busy), startup packs and memory searches now keep the rows and tags they already found instead of silently dropping important rules (#728, !620).
+- **Safer file indexing and document retries:** Missing Python extractor modules now fail fast and stay queued for retry instead of permanently failing documents or re-running OCR every scan; the re-read guard rehashes files edited within the same clock tick so same-size edits are never missed; and unified `--max-files` / `--max-mib` checks keep your existing index intact when a run is rejected (#769, #731, #788, !618, !624, !625).
+- **Crash-safe queues and honest database status:** Opening a 0-byte or uninitialized encrypted database now fails cleanly without touching the file, rewriting the docs embedding queue is atomic so crashes cannot corrupt it, and unreadable or locked doc databases are reported as unreadable instead of `"keyword-only"` (#779, #783, #784, !609, !612, !622).
+- **Cleaner validation, diagnostics, and reports:** Stricter MCP envelope, protocol version, and safety-flag checks catch malformed requests early; everyday bad-input errors no longer inflate daemon failure counts; `audit.jsonl` records the engine version and a clear error category on failures; and `cache-diagnose` now outputs deterministic order on every run (#780, #785, #786, #787, #805, !608, !613, !623, !624).
+
+### Opt-In Foundations & Engineering Stability
+
+- **Opt-in building blocks ready for upcoming releases (defaults unchanged):** Adds a crash-recoverable async embedding queue after durable saves (1.19× faster median saves at 15 ms encode, waiting on a background drainer before switching default), resumable shadow embedding spaces for zero-downtime model upgrades (~10–12 ms swap/rollback), critical-condition provenance tracking (100% synthetic survival, 0% false triggers), review-gated usefulness feedback for memory consolidation (0 unconfirmed edits), and a generation-bound resident snapshot prototype (#733, #735, #742, #744, #747, !638, !639, !640, !642, !645).
+- **Benchmarks and evaluations that protected defaults:** Records the 1k–500k memory scale matrix post-#738/#737, measures candidate-pool clone cost (negligible, skipped refactor), and evaluates six retrieval ideas without turning on regressions (French cosine shift, abstention recall trade-offs, and precision/latency limits) (#739, #740, #741, #743, #745, #746, #778, #781, !606, !616, !643, !644, !646, !647, !648, !649).
+- **More reliable Windows checks and cleaner internals:** Fixes Windows full-gate test flakes, bounds GPU fixture shutdown and CLI test synchronization, closes a gate-scope bypass on ambiguous Cargo diffs, shares launcher JavaScript checks, shares isolated CLI test setup, and splits oversized search and plugin files into maintainable modules (#724, #799, #800, #801, #802, #803, #811, !605, !610, !621, !626, !627, !634, !635, !636, !637).
+
 ## 0.32.0 - 2026-12-20
 
 ### Features
