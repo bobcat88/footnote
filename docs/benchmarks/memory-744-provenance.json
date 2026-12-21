@@ -1,0 +1,173 @@
+{
+  "default_max_chars": 180,
+  "default_paths_changed": false,
+  "dev": {
+    "action_reversing_count": 6,
+    "baseline_survival_pct": 5.56,
+    "baseline_survived": 1,
+    "case_count": 13,
+    "categories": [
+      {
+        "baseline_survival_pct": 0.0,
+        "baseline_survived": 0,
+        "delta_pp": 100.0,
+        "kind": "approval_requirement",
+        "provenance_survival_pct": 100.0,
+        "provenance_survived": 2,
+        "total": 2
+      },
+      {
+        "baseline_survival_pct": 50.0,
+        "baseline_survived": 1,
+        "delta_pp": 50.0,
+        "kind": "negation",
+        "provenance_survival_pct": 100.0,
+        "provenance_survived": 2,
+        "total": 2
+      },
+      {
+        "baseline_survival_pct": 0.0,
+        "baseline_survived": 0,
+        "delta_pp": 100.0,
+        "kind": "threshold_or_number",
+        "provenance_survival_pct": 100.0,
+        "provenance_survived": 5,
+        "total": 5
+      },
+      {
+        "baseline_survival_pct": 0.0,
+        "baseline_survived": 0,
+        "delta_pp": 100.0,
+        "kind": "exception",
+        "provenance_survival_pct": 100.0,
+        "provenance_survived": 2,
+        "total": 2
+      },
+      {
+        "baseline_survival_pct": 0.0,
+        "baseline_survived": 0,
+        "delta_pp": 100.0,
+        "kind": "date_or_deadline",
+        "provenance_survival_pct": 100.0,
+        "provenance_survived": 2,
+        "total": 2
+      },
+      {
+        "baseline_survival_pct": 0.0,
+        "baseline_survived": 0,
+        "delta_pp": 100.0,
+        "kind": "identifier",
+        "provenance_survival_pct": 100.0,
+        "provenance_survived": 5,
+        "total": 5
+      }
+    ],
+    "decision_accuracy_baseline_pct": 23.08,
+    "decision_accuracy_delta_pp": 76.92,
+    "decision_accuracy_provenance_pct": 100.0,
+    "distractor_count": 2,
+    "distractor_false_cases": 0,
+    "distractor_false_condition_rate_pct": 0.0,
+    "provenance_checks_passed": 36,
+    "provenance_checks_total": 36,
+    "provenance_exact_retrieval_pass_rate_pct": 100.0,
+    "provenance_survival_pct": 100.0,
+    "provenance_survived": 18,
+    "split": "dev",
+    "survival_delta_pp": 94.44,
+    "total_expected_conditions": 18
+  },
+  "experiment": "memory-critical-condition-provenance",
+  "held_out": {
+    "action_reversing_count": 12,
+    "baseline_survival_pct": 11.11,
+    "baseline_survived": 4,
+    "case_count": 32,
+    "categories": [
+      {
+        "baseline_survival_pct": 0.0,
+        "baseline_survived": 0,
+        "delta_pp": 100.0,
+        "kind": "approval_requirement",
+        "provenance_survival_pct": 100.0,
+        "provenance_survived": 4,
+        "total": 4
+      },
+      {
+        "baseline_survival_pct": 28.57,
+        "baseline_survived": 2,
+        "delta_pp": 71.43,
+        "kind": "negation",
+        "provenance_survival_pct": 100.0,
+        "provenance_survived": 7,
+        "total": 7
+      },
+      {
+        "baseline_survival_pct": 0.0,
+        "baseline_survived": 0,
+        "delta_pp": 100.0,
+        "kind": "threshold_or_number",
+        "provenance_survival_pct": 100.0,
+        "provenance_survived": 8,
+        "total": 8
+      },
+      {
+        "baseline_survival_pct": 0.0,
+        "baseline_survived": 0,
+        "delta_pp": 100.0,
+        "kind": "exception",
+        "provenance_survival_pct": 100.0,
+        "provenance_survived": 4,
+        "total": 4
+      },
+      {
+        "baseline_survival_pct": 0.0,
+        "baseline_survived": 0,
+        "delta_pp": 100.0,
+        "kind": "date_or_deadline",
+        "provenance_survival_pct": 100.0,
+        "provenance_survived": 3,
+        "total": 3
+      },
+      {
+        "baseline_survival_pct": 20.0,
+        "baseline_survived": 2,
+        "delta_pp": 80.0,
+        "kind": "identifier",
+        "provenance_survival_pct": 100.0,
+        "provenance_survived": 10,
+        "total": 10
+      }
+    ],
+    "decision_accuracy_baseline_pct": 34.38,
+    "decision_accuracy_delta_pp": 65.63,
+    "decision_accuracy_provenance_pct": 100.0,
+    "distractor_count": 10,
+    "distractor_false_cases": 0,
+    "distractor_false_condition_rate_pct": 0.0,
+    "provenance_checks_passed": 80,
+    "provenance_checks_total": 80,
+    "provenance_exact_retrieval_pass_rate_pct": 100.0,
+    "provenance_survival_pct": 100.0,
+    "provenance_survived": 36,
+    "split": "held_out",
+    "survival_delta_pp": 88.89,
+    "total_expected_conditions": 36
+  },
+  "issue": 744,
+  "preregistered_rule": {
+    "max_distractor_false_rate_pct": 10.0,
+    "min_category_delta_pp": 0.0,
+    "min_survival_delta_pp": 15.0,
+    "require_decision_accuracy_gte_baseline": true,
+    "required_provenance_retrieval_pct": 100.0
+  },
+  "verdict": {
+    "decision_accuracy_gte_baseline": true,
+    "distractor_false_rate_le_10pct": true,
+    "meets_preregistered_rule": true,
+    "provenance_exact_retrieval_eq_100pct": true,
+    "survival_delta_ge_15pp": true,
+    "zero_category_below_baseline": true
+  }
+}
