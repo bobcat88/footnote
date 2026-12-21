@@ -426,14 +426,15 @@ impl EmbedCache {
 
         // Preserve caller order while deduplicating keys for SQLite lookup.
         let mut unique: Vec<&str> = Vec::with_capacity(content_keys.len());
-        let mut seen = std::collections::HashSet::with_capacity(content_keys.len());
+        let mut order: HashMap<&str, usize> = HashMap::with_capacity(content_keys.len());
         for &k in content_keys {
-            if seen.insert(k) {
+            if let std::collections::hash_map::Entry::Vacant(entry) = order.entry(k) {
+                entry.insert(unique.len());
                 unique.push(k);
             }
         }
 
-        let mut touched: Vec<String> = Vec::with_capacity(unique.len());
+        let mut touched: Vec<usize> = Vec::with_capacity(unique.len());
         let mut corrupt_keys: Vec<String> = Vec::new();
 
         for chunk in unique.chunks(LOOKUP_CHUNK) {
@@ -466,7 +467,9 @@ impl EmbedCache {
                     && checksum_ok
                     && validate_vector_blob(blob, expected_dim).is_ok();
                 if valid {
-                    touched.push(key.to_owned());
+                    if let Some(&idx) = order.get(key) {
+                        touched.push(idx);
+                    }
                     out.hits.insert(key.to_owned(), blob.to_vec());
                 } else {
                     out.corrupt += 1;
@@ -478,9 +481,7 @@ impl EmbedCache {
         if !corrupt_keys.is_empty() || (!touched.is_empty() && self.needs_recency_touch()) {
             // Preserve deterministic touch ordering matching the caller's lookup order.
             if touched.len() > 1 {
-                let order: HashMap<&str, usize> =
-                    unique.iter().enumerate().map(|(i, &k)| (k, i)).collect();
-                touched.sort_by_key(|k| order.get(k.as_str()).copied().unwrap_or(usize::MAX));
+                touched.sort_unstable();
             }
             let maintenance = write_tx(&self.conn, |tx| {
                 let (mut seq, mut count, mut total_bytes) = read_meta(tx)?;
@@ -504,7 +505,8 @@ impl EmbedCache {
                 }
                 if !touched.is_empty() {
                     let mut touch = tx.prepare_cached(Self::TOUCH_LAST_USED_SQL)?;
-                    for key in &touched {
+                    for &idx in &touched {
+                        let key = unique[idx];
                         seq = seq.saturating_add(1);
                         touch.execute(params![seq, model_sha256, key])?;
                     }
