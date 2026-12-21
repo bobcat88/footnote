@@ -117,6 +117,41 @@ class TestGateScope(unittest.TestCase):
         }
         self.assertEqual(gate_scope.classify(["Cargo.lock"], manifest_diffs=foreign_lock_diff)["mode"], "full")
 
+        # Ambiguous section/package attribution (header outside -U3 context) must fail closed to full.
+        ambiguous_dep_diff = {
+            "Cargo.toml": [
+                "@@ -85,7 +85,7 @@",
+                ' serde = "1.0"',
+                ' tokio = "1.0"',
+                ' anyhow = "1.0"',
+                '-version = "1.0.0"',
+                '+version = "1.0.1"',
+                ' clap = "4.0"',
+                ' tracing = "0.1"',
+                ' uuid = "1.0"',
+            ]
+        }
+        self.assertEqual(
+            gate_scope.classify(["Cargo.toml"], manifest_diffs=ambiguous_dep_diff)["mode"],
+            "full",
+        )
+
+        ambiguous_lock_diff = {
+            "Cargo.lock": [
+                "@@ -104,5 +104,5 @@",
+                ' source = "registry+https://github.com/rust-lang/crates.io-index"',
+                ' checksum = "abc123"',
+                ' dependencies = [',
+                '-version = "0.30.0"',
+                '+version = "0.31.0"',
+                ' ]',
+            ]
+        }
+        self.assertEqual(
+            gate_scope.classify(["Cargo.lock"], manifest_diffs=ambiguous_lock_diff)["mode"],
+            "full",
+        )
+
         # Missing or empty manifest diff must fail closed to full.
         self.assertEqual(gate_scope.classify(["Cargo.toml"], manifest_diffs=None)["mode"], "full")
         self.assertEqual(gate_scope.classify(["Cargo.toml"], manifest_diffs={"Cargo.toml": []})["mode"], "full")
