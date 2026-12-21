@@ -6,7 +6,7 @@ use std::path::{Path, PathBuf};
 use super::SERVER;
 #[cfg(feature = "memory")]
 use super::memory::is_memory_hook;
-use super::quoting::{codex_block, has_toml_table, without_toml_table};
+use super::quoting::{codex_block, has_toml_table, toml_table_matches, without_toml_table};
 
 pub(super) fn is_private_config(path: &Path) -> bool {
     let name = path.file_name().and_then(|n| n.to_str());
@@ -314,13 +314,13 @@ pub(super) fn codex_server(
     let stamp = file_stamp(path);
     let existing =
         std::fs::read_to_string(path).with_context(|| format!("read {}", path.display()))?;
-    if !has_toml_table(&existing, name) {
+    if !has_toml_table(&existing, name)? {
         return append_once_unchecked(path, &block, dry_run);
     }
-    if existing.replace("\r\n", "\n").contains(block.trim()) {
+    if toml_table_matches(&existing, name, &block)? {
         return Ok("already registered");
     }
-    if let Some(stripped) = without_toml_table(&existing, name) {
+    if let Some(stripped) = without_toml_table(&existing, name)? {
         if !dry_run {
             backup(path)?;
             let mut text = if stripped.trim().is_empty() {
@@ -523,17 +523,17 @@ pub(super) fn remove_mcp_entry(path: &Path, server: &str, dry_run: bool) -> Resu
     })
 }
 
-pub(super) fn edit_text(
+pub(super) fn try_edit_text(
     path: &Path,
     dry_run: bool,
-    change: impl FnOnce(&str) -> Option<String>,
+    change: impl FnOnce(&str) -> Result<Option<String>>,
 ) -> Result<&'static str> {
     if !path.exists() {
         return Ok("not present");
     }
     let stamp = file_stamp(path);
     let text = std::fs::read_to_string(path).with_context(|| format!("read {}", path.display()))?;
-    let Some(new) = change(&text) else {
+    let Some(new) = change(&text)? else {
         return Ok("not present");
     };
     if !dry_run {
@@ -545,4 +545,12 @@ pub(super) fn edit_text(
         }
     }
     Ok("removed")
+}
+
+pub(super) fn edit_text(
+    path: &Path,
+    dry_run: bool,
+    change: impl FnOnce(&str) -> Option<String>,
+) -> Result<&'static str> {
+    try_edit_text(path, dry_run, |t| Ok(change(t)))
 }

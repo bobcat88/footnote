@@ -142,41 +142,357 @@ pub(super) fn codex_block(name: &str, exe: &Path, db: &Path) -> Result<String> {
     ))
 }
 
-pub(super) fn strip_toml_comment(line: &str) -> &str {
-    let mut in_single = false;
-    let mut in_double = false;
-    let mut escaped = false;
-    for (i, ch) in line.char_indices() {
-        if escaped {
-            escaped = false;
-            continue;
-        }
-        if in_double && ch == '\\' {
-            escaped = true;
-        } else if ch == '"' && !in_single {
-            in_double = !in_double;
-        } else if ch == '\'' && !in_double {
-            in_single = !in_single;
-        } else if ch == '#' && !in_single && !in_double {
-            return &line[..i];
-        }
-    }
-    line
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum TomlStringState {
+    None,
+    BasicMultiline,
+    LiteralMultiline,
 }
 
-pub(super) fn toml_table_header(line: &str) -> Option<&str> {
-    let t = strip_toml_comment(line).trim();
-    if t.starts_with("[[") {
-        return None;
-    }
-    t.strip_prefix('[')?.strip_suffix(']').map(str::trim)
+#[derive(Debug, PartialEq, Eq)]
+struct TomlTableHeader {
+    keys: Vec<String>,
+    is_array: bool,
 }
 
-pub(super) fn has_toml_table(text: &str, name: &str) -> bool {
-    let exact = format!("mcp_servers.{name}");
-    let prefix = format!("mcp_servers.{name}.");
-    text.lines()
-        .any(|line| toml_table_header(line).is_some_and(|h| h == exact || h.starts_with(&prefix)))
+#[derive(Debug, PartialEq, Eq)]
+struct TomlLine<'a> {
+    raw: &'a str,
+    start: usize,
+    table_header: Option<TomlTableHeader>,
+}
+
+fn is_mcp_server_table(keys: &[String], name: &str) -> bool {
+    keys.len() >= 2 && keys[0] == "mcp_servers" && keys[1] == name
+}
+
+fn count_consecutive_byte(bytes: &[u8], start: usize, needle: u8) -> usize {
+    let mut n = 0;
+    while start + n < bytes.len() && bytes[start + n] == needle {
+        n += 1;
+    }
+    n
+}
+
+fn parse_toml_unicode_escape(
+    s: &str,
+    pos: &mut usize,
+    digits: usize,
+    line_no: usize,
+) -> Result<char> {
+    let end = pos.saturating_add(digits);
+    let hex = s
+        .get(*pos..end)
+        .filter(|h| h.len() == digits && h.bytes().all(|b| b.is_ascii_hexdigit()))
+        .with_context(|| format!("TOML line {line_no}: invalid unicode escape in quoted key"))?;
+    let code = u32::from_str_radix(hex, 16)
+        .with_context(|| format!("TOML line {line_no}: invalid unicode escape in quoted key"))?;
+    *pos = end;
+    char::from_u32(code)
+        .with_context(|| format!("TOML line {line_no}: invalid unicode scalar in quoted key"))
+}
+
+fn parse_toml_basic_key(s: &str, pos: &mut usize, line_no: usize) -> Result<String> {
+    if s[*pos..].starts_with("\"\"\"") {
+        bail!("TOML line {line_no}: multiline basic string is not valid as a table key");
+    }
+    *pos += 1; // consume opening '"'
+    let mut key = String::new();
+    while let Some(ch) = s[*pos..].chars().next() {
+        *pos += ch.len_utf8();
+        match ch {
+            '"' => return Ok(key),
+            '\\' => {
+                let esc = s[*pos..].chars().next().with_context(|| {
+                    format!("TOML line {line_no}: unterminated escape in quoted key")
+                })?;
+                *pos += esc.len_utf8();
+                match esc {
+                    '"' => key.push('"'),
+                    '\\' => key.push('\\'),
+                    'b' => key.push('\u{0008}'),
+                    't' => key.push('\t'),
+                    'n' => key.push('\n'),
+                    'f' => key.push('\u{000C}'),
+                    'r' => key.push('\r'),
+                    'u' => key.push(parse_toml_unicode_escape(s, pos, 4, line_no)?),
+                    'U' => key.push(parse_toml_unicode_escape(s, pos, 8, line_no)?),
+                    other => {
+                        bail!("TOML line {line_no}: invalid escape '\\{other}' in quoted key")
+                    }
+                }
+            }
+            c => key.push(c),
+        }
+    }
+    bail!("TOML line {line_no}: unterminated basic quoted key in table header")
+}
+
+fn parse_toml_literal_key(s: &str, pos: &mut usize, line_no: usize) -> Result<String> {
+    if s[*pos..].starts_with("'''") {
+        bail!("TOML line {line_no}: multiline literal string is not valid as a table key");
+    }
+    *pos += 1; // consume opening '\''
+    let start = *pos;
+    let Some(rel_end) = s[start..].find('\'') else {
+        bail!("TOML line {line_no}: unterminated literal quoted key in table header");
+    };
+    let key = s[start..start + rel_end].to_string();
+    *pos = start + rel_end + 1;
+    Ok(key)
+}
+
+fn parse_toml_table_header(trimmed: &str, line_no: usize) -> Result<TomlTableHeader> {
+    let (is_array, mut pos) = if trimmed.starts_with("[[") {
+        (true, 2)
+    } else {
+        (false, 1)
+    };
+    let bytes = trimmed.as_bytes();
+    let mut keys = Vec::new();
+    loop {
+        while pos < bytes.len() && matches!(bytes[pos], b' ' | b'\t') {
+            pos += 1;
+        }
+        if pos >= bytes.len() {
+            bail!("TOML line {line_no}: malformed table header");
+        }
+        let seg = match bytes[pos] {
+            b'"' => parse_toml_basic_key(trimmed, &mut pos, line_no)?,
+            b'\'' => parse_toml_literal_key(trimmed, &mut pos, line_no)?,
+            _ => {
+                let start = pos;
+                while pos < bytes.len()
+                    && (bytes[pos].is_ascii_alphanumeric() || matches!(bytes[pos], b'_' | b'-'))
+                {
+                    pos += 1;
+                }
+                if pos == start {
+                    bail!("TOML line {line_no}: malformed key in table header");
+                }
+                trimmed[start..pos].to_string()
+            }
+        };
+        keys.push(seg);
+        while pos < bytes.len() && matches!(bytes[pos], b' ' | b'\t') {
+            pos += 1;
+        }
+        if pos >= bytes.len() {
+            bail!("TOML line {line_no}: unterminated table header");
+        }
+        match bytes[pos] {
+            b'.' => pos += 1,
+            b']' => break,
+            _ => bail!("TOML line {line_no}: unexpected character in table header"),
+        }
+    }
+    pos += 1; // consume first ']'
+    if is_array {
+        if pos >= bytes.len() || bytes[pos] != b']' {
+            bail!("TOML line {line_no}: expected ']]' to close array-of-tables header");
+        }
+        pos += 1;
+    }
+    while pos < bytes.len() && matches!(bytes[pos], b' ' | b'\t') {
+        pos += 1;
+    }
+    if pos < bytes.len() && bytes[pos] != b'#' {
+        bail!("TOML line {line_no}: trailing tokens after table header");
+    }
+    Ok(TomlTableHeader { keys, is_array })
+}
+
+fn scan_toml_line_strings(line: &str, state: &mut TomlStringState, line_no: usize) -> Result<()> {
+    let bytes = line.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        match *state {
+            TomlStringState::BasicMultiline => {
+                let b = bytes[i];
+                if b == b'\\' {
+                    // Line-ending backslash trims trailing whitespace and the newline without
+                    // escaping the first character of the next line.
+                    if bytes[i + 1..].iter().all(|c| matches!(c, b' ' | b'\t')) {
+                        break;
+                    }
+                    i += 1;
+                    if let Some(ch) = line[i..].chars().next() {
+                        i += ch.len_utf8();
+                    }
+                } else if b == b'"' {
+                    let run = count_consecutive_byte(bytes, i, b'"');
+                    if (3..=5).contains(&run) {
+                        i += run;
+                        *state = TomlStringState::None;
+                    } else if run >= 6 {
+                        bail!(
+                            "TOML line {line_no}: too many consecutive quotes in multiline basic string"
+                        );
+                    } else {
+                        i += run;
+                    }
+                } else if let Some(ch) = line[i..].chars().next() {
+                    i += ch.len_utf8();
+                }
+            }
+            TomlStringState::LiteralMultiline => {
+                if bytes[i] == b'\'' {
+                    let run = count_consecutive_byte(bytes, i, b'\'');
+                    if (3..=5).contains(&run) {
+                        i += run;
+                        *state = TomlStringState::None;
+                    } else if run >= 6 {
+                        bail!(
+                            "TOML line {line_no}: too many consecutive quotes in multiline literal string"
+                        );
+                    } else {
+                        i += run;
+                    }
+                } else if let Some(ch) = line[i..].chars().next() {
+                    i += ch.len_utf8();
+                }
+            }
+            TomlStringState::None => match bytes[i] {
+                b'#' => break,
+                b'"' => {
+                    if line[i..].starts_with("\"\"\"") {
+                        i += 3;
+                        *state = TomlStringState::BasicMultiline;
+                    } else {
+                        i += 1;
+                        let mut closed = false;
+                        while i < bytes.len() {
+                            match bytes[i] {
+                                b'\\' => {
+                                    i += 1;
+                                    let Some(ch) = line[i..].chars().next() else {
+                                        bail!(
+                                            "TOML line {line_no}: unterminated single-line basic string"
+                                        );
+                                    };
+                                    i += ch.len_utf8();
+                                }
+                                b'"' => {
+                                    i += 1;
+                                    closed = true;
+                                    break;
+                                }
+                                _ => {
+                                    if let Some(ch) = line[i..].chars().next() {
+                                        i += ch.len_utf8();
+                                    }
+                                }
+                            }
+                        }
+                        if !closed {
+                            bail!("TOML line {line_no}: unterminated single-line basic string");
+                        }
+                    }
+                }
+                b'\'' => {
+                    if line[i..].starts_with("'''") {
+                        i += 3;
+                        *state = TomlStringState::LiteralMultiline;
+                    } else {
+                        i += 1;
+                        let Some(rel_end) = line[i..].find('\'') else {
+                            bail!("TOML line {line_no}: unterminated single-line literal string");
+                        };
+                        i += rel_end + 1;
+                    }
+                }
+                _ => {
+                    if let Some(ch) = line[i..].chars().next() {
+                        i += ch.len_utf8();
+                    }
+                }
+            },
+        }
+    }
+    Ok(())
+}
+
+fn scan_toml_lines(text: &str) -> Result<Vec<TomlLine<'_>>> {
+    let mut lines = Vec::new();
+    let mut state = TomlStringState::None;
+    let mut offset = 0;
+    for (idx, raw) in text.split_inclusive('\n').enumerate() {
+        let line_no = idx + 1;
+        let no_lf = raw.strip_suffix('\n').unwrap_or(raw);
+        let content = no_lf.strip_suffix('\r').unwrap_or(no_lf);
+        let table_header = if state == TomlStringState::None {
+            let trimmed = content.trim_start_matches([' ', '\t']);
+            if trimmed.starts_with('[') {
+                Some(parse_toml_table_header(trimmed, line_no)?)
+            } else {
+                scan_toml_line_strings(content, &mut state, line_no)?;
+                None
+            }
+        } else {
+            scan_toml_line_strings(content, &mut state, line_no)?;
+            None
+        };
+        lines.push(TomlLine {
+            raw,
+            start: offset,
+            table_header,
+        });
+        offset += raw.len();
+    }
+    match state {
+        TomlStringState::None => Ok(lines),
+        TomlStringState::BasicMultiline => {
+            bail!("unterminated multiline basic string in TOML config")
+        }
+        TomlStringState::LiteralMultiline => {
+            bail!("unterminated multiline literal string in TOML config")
+        }
+    }
+}
+
+pub(super) fn has_toml_table(text: &str, name: &str) -> Result<bool> {
+    let lines = scan_toml_lines(text)?;
+    Ok(lines.iter().any(|line| {
+        line.table_header
+            .as_ref()
+            .is_some_and(|h| is_mcp_server_table(&h.keys, name))
+    }))
+}
+
+pub(super) fn toml_table_matches(text: &str, name: &str, expected_block: &str) -> Result<bool> {
+    let lines = scan_toml_lines(text)?;
+    let target = expected_block.replace("\r\n", "\n");
+    let target = target.trim();
+    let mut exact_count = 0usize;
+    let mut exact_span: Option<(usize, usize)> = None;
+    let mut active_exact_start: Option<usize> = None;
+
+    for line in &lines {
+        if let Some(ref header) = line.table_header {
+            if let Some(start) = active_exact_start.take() {
+                exact_span = Some((start, line.start));
+            }
+            if !header.is_array
+                && header.keys.len() == 2
+                && header.keys[0] == "mcp_servers"
+                && header.keys[1] == name
+            {
+                exact_count += 1;
+                active_exact_start = Some(line.start);
+            }
+        }
+    }
+    if let Some(start) = active_exact_start {
+        exact_span = Some((start, text.len()));
+    }
+    if exact_count != 1 {
+        return Ok(false);
+    }
+    let Some((start, end)) = exact_span else {
+        return Ok(false);
+    };
+    let section = text[start..end].replace("\r\n", "\n");
+    Ok(section.trim() == target)
 }
 
 /// A quote character together with a character that expands has no word both shells read alike: bash's `'\''` is not
@@ -232,23 +548,20 @@ pub(super) fn merge_windows_path_entries(existing: &str, dir: &str) -> Option<St
 
 /// `footnote install --add-to-path`: add the folder containing this binary to the user's `PATH`
 /// Drop a TOML table and its sub-tables (`[mcp_servers.<name>]`, `[mcp_servers.<name>.env]`).
-pub(super) fn without_toml_table(text: &str, name: &str) -> Option<String> {
-    let table = format!("mcp_servers.{name}");
-    let sub = format!("mcp_servers.{name}.");
+pub(super) fn without_toml_table(text: &str, name: &str) -> Result<Option<String>> {
+    let lines = scan_toml_lines(text)?;
     let mut out = String::new();
     let (mut skipping, mut found) = (false, false);
-    for line in text.split_inclusive('\n') {
-        if let Some(h) = toml_table_header(line) {
-            skipping = h == table || h.starts_with(&sub);
+    for line in lines {
+        if let Some(h) = line.table_header {
+            skipping = is_mcp_server_table(&h.keys, name);
             found |= skipping;
-        } else if line.trim_start().starts_with("[[") {
-            skipping = false;
         }
         if !skipping {
-            out.push_str(line);
+            out.push_str(line.raw);
         }
     }
-    found.then(|| out.trim_end().to_string() + "\n")
+    Ok(found.then(|| out.trim_end().to_string() + "\n"))
 }
 
 pub(super) fn without_legacy_rtk_rule(text: &str) -> Option<String> {

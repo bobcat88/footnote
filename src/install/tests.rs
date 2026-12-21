@@ -1729,4 +1729,194 @@ trust = true
             None
         );
     }
+
+    #[test]
+    fn codex_server_ignores_table_inside_multiline_strings() {
+        let dir = tempfile::tempdir().unwrap();
+        let toml = dir.path().join("config.toml");
+        let db = dir.path().join("footnote.db");
+        let exe = std::env::current_exe().unwrap();
+        let block = super::codex_block("footnote", &exe, &db).unwrap();
+        let original = format!(
+            "[notes]\n\
+             basic = \"\"\"\n\
+             escaped \\\"\\\"\\\" [mcp_servers.footnote]\n\
+             command = \"fake-basic\"\n\
+             {}\n\
+             four-quote-end \"\"\"\"\n\
+             literal = '''\n\
+             C:\\temp\\\n\
+             [mcp_servers.footnote]\n\
+             command = \"fake-literal\"\n\
+             '''\n\
+             \n\
+             [mcp_servers.footnote]\n\
+             command = \"stale\"\n\
+             \n\
+             [mcp_servers.footnote_other]\n\
+             command = \"keep-other\"\n\
+             \n\
+             [[array_table]]\n\
+             name = \"keep-array\"\n",
+            block.trim()
+        );
+        std::fs::write(&toml, &original).unwrap();
+
+        let status = super::codex_server(&toml, "footnote", &db, false).unwrap();
+        assert_eq!(status, "registered");
+        let written = std::fs::read_to_string(&toml).unwrap();
+        // Multiline strings preserved verbatim.
+        assert!(written.contains("command = \"fake-basic\""), "{written}");
+        assert!(written.contains("four-quote-end \"\"\"\""), "{written}");
+        assert!(written.contains("command = \"fake-literal\""), "{written}");
+        assert!(written.contains("C:\\temp\\"), "{written}");
+        // Stale real table replaced; unrelated tables preserved intact.
+        assert!(!written.contains("command = \"stale\""), "{written}");
+        assert!(
+            written.contains("[mcp_servers.footnote_other]"),
+            "{written}"
+        );
+        assert!(written.contains("command = \"keep-other\""), "{written}");
+        assert!(written.contains("[[array_table]]"), "{written}");
+        assert!(written.contains("name = \"keep-array\""), "{written}");
+        assert!(written.contains(block.trim()), "{written}");
+        // Second run is idempotent.
+        assert_eq!(
+            super::codex_server(&toml, "footnote", &db, false).unwrap(),
+            "already registered"
+        );
+    }
+
+    #[test]
+    fn codex_server_replaces_quoted_headers_and_preserves_unrelated_tables() {
+        let dir = tempfile::tempdir().unwrap();
+        let toml = dir.path().join("config.toml");
+        let db = dir.path().join("footnote.db");
+        let original = concat!(
+            "[mcp_servers.\"footnote\"]\n",
+            "command = \"old-quoted\"\n",
+            "\n",
+            "[\"mcp_servers\".'footnote'.env]\n",
+            "OLD_ENV = \"drop-me\"\n",
+            "\n",
+            "[mcp_servers.footnote_other]\n",
+            "command = \"keep-other\"\n",
+            "\n",
+            "[[array_table]]\n",
+            "name = \"keep-array\"\n",
+        );
+        std::fs::write(&toml, original).unwrap();
+
+        let status = super::codex_server(&toml, "footnote", &db, false).unwrap();
+        assert_eq!(status, "registered");
+        let written = std::fs::read_to_string(&toml).unwrap();
+        assert!(!written.contains("[mcp_servers.\"footnote\"]"), "{written}");
+        assert!(!written.contains("old-quoted"), "{written}");
+        assert!(
+            !written.contains("[\"mcp_servers\".'footnote'.env]"),
+            "{written}"
+        );
+        assert!(!written.contains("OLD_ENV"), "{written}");
+        assert!(written.contains("[mcp_servers.footnote]"), "{written}");
+        assert!(
+            written.contains("[mcp_servers.footnote_other]"),
+            "{written}"
+        );
+        assert!(written.contains("command = \"keep-other\""), "{written}");
+        assert!(written.contains("[[array_table]]"), "{written}");
+        assert!(written.contains("name = \"keep-array\""), "{written}");
+    }
+
+    #[test]
+    fn codex_server_refuses_unterminated_multiline_strings_without_modifying_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("footnote.db");
+        for (name, content) in [
+            ("basic.toml", "a = \"\"\"\n[mcp_servers.footnote]\n"),
+            ("literal.toml", "a = '''\n[mcp_servers.footnote]\n"),
+            (
+                "escaped_quote.toml",
+                "a = \"\"\"\n[mcp_servers.footnote]\n\\\"\"\"\n",
+            ),
+            ("single_line_basic.toml", "a = \"unterminated\n"),
+            ("single_line_literal.toml", "a = 'unterminated\n"),
+            ("six_quote_close.toml", "a = \"\"\"hello\"\"\"\"\"\"\n"),
+            ("malformed_header.toml", "[mcp_servers..footnote]\n"),
+            (
+                "trailing_after_header.toml",
+                "[mcp_servers.footnote] extra\n",
+            ),
+        ] {
+            let toml = dir.path().join(name);
+            std::fs::write(&toml, content).unwrap();
+            let err = super::codex_server(&toml, "footnote", &db, false).unwrap_err();
+            assert!(!err.to_string().is_empty());
+            assert_eq!(
+                std::fs::read_to_string(&toml).unwrap(),
+                content,
+                "{name} must not be modified on error"
+            );
+        }
+    }
+
+    #[test]
+    fn codex_server_handles_toml_multiline_edge_cases_and_preserves_env() {
+        // Escaped backslash before closing """, line-ending backslash, inline array of multiline
+        // strings, and 5-quote ending.
+        let tricky = concat!(
+            "[notes]\r\n",
+            "backslash = \"\"\"foo\\\\\"\"\"\r\n",
+            "cont = \"\"\"line \\\r\n",
+            "\"\"\"\r\n",
+            "arr = [\"\"\"[mcp_servers.footnote]\"\"\", '''[mcp_servers.footnote]''']\r\n",
+            "five = \"\"\"hi\"\"\"\"\"\r\n",
+        );
+        assert!(!super::has_toml_table(tricky, "footnote").unwrap());
+        assert_eq!(super::without_toml_table(tricky, "footnote").unwrap(), None);
+
+        // Quoted table header with unicode escape and inline comment matches and is dropped while
+        // preserving unrelated comments and CRLF lines byte-for-byte.
+        let quoted_unicode = concat!(
+            "# top comment\r\n",
+            "[notes]\r\n",
+            "v = '''keep\r\n",
+            "[mcp_servers.footnote]\r\n",
+            "'''\r\n",
+            "[ \"mcp_servers\" . \"foot\\u006eote\" ] # comment\r\n",
+            "command = \"old\"\r\n",
+            "[other]\r\n",
+            "k = 1\r\n",
+        );
+        assert!(super::has_toml_table(quoted_unicode, "footnote").unwrap());
+        let stripped = super::without_toml_table(quoted_unicode, "footnote")
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            stripped,
+            concat!(
+                "# top comment\r\n",
+                "[notes]\r\n",
+                "v = '''keep\r\n",
+                "[mcp_servers.footnote]\r\n",
+                "'''\r\n",
+                "[other]\r\n",
+                "k = 1\n",
+            )
+        );
+
+        // Existing matching main table + user env sub-table returns already registered without
+        // dropping the env sub-table.
+        let dir = tempfile::tempdir().unwrap();
+        let toml = dir.path().join("config.toml");
+        let db = dir.path().join("footnote.db");
+        let exe = std::env::current_exe().unwrap();
+        let block = super::codex_block("footnote", &exe, &db).unwrap();
+        let with_env = format!("{block}\n[mcp_servers.footnote.env]\nFOO = \"bar\"\n");
+        std::fs::write(&toml, &with_env).unwrap();
+        assert_eq!(
+            super::codex_server(&toml, "footnote", &db, false).unwrap(),
+            "already registered"
+        );
+        assert_eq!(std::fs::read_to_string(&toml).unwrap(), with_env);
+    }
 }

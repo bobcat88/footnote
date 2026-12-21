@@ -442,14 +442,19 @@ pub(super) fn write_crawl_manifests(
     meta: &serde_json::Map<String, Value>,
     quarantined: &[QuarantinedPage],
 ) -> Result<()> {
-    fs::write(out.join("urls.json"), serde_json::to_string_pretty(urls)?)?;
+    let urls_path = out.join("urls.json");
+    let refresh_path = out.join("refresh.json");
+    let quarantined_path = out.join("quarantined.json");
+    footnote_core::no_links(&urls_path)?;
+    footnote_core::no_links(&refresh_path)?;
+    footnote_core::no_links(&quarantined_path)?;
+    fs::write(&urls_path, serde_json::to_string_pretty(urls)?)?;
     fs::write(
-        out.join("refresh.json"),
+        &refresh_path,
         serde_json::to_string_pretty(
             &json!({"scope": start.as_str(), "max_pages": max_pages, "pages": meta}),
         )?,
     )?;
-    let quarantined_path = out.join("quarantined.json");
     if quarantined.is_empty() {
         let _ = fs::remove_file(&quarantined_path);
     } else {

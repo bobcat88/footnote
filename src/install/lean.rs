@@ -4,7 +4,7 @@ use footnote_core::portable;
 use serde_json::{Value, json};
 use std::path::Path;
 
-use super::io::{edit_text, merge_json, remove_matching_hooks, remove_mcp_entry};
+use super::io::{edit_text, merge_json, remove_matching_hooks, remove_mcp_entry, try_edit_text};
 use super::memory::MEMORY_SERVER;
 #[cfg(feature = "memory")]
 use super::memory::is_memory_hook;
@@ -314,7 +314,7 @@ pub(super) fn remove_rtk_entries(home: &Path, dry_run: bool) -> Result<Vec<Value
         "codex",
         "rtk mcp server",
         &codex_toml,
-        edit_text(&codex_toml, dry_run, |t| without_toml_table(t, "rtk")),
+        try_edit_text(&codex_toml, dry_run, |t| without_toml_table(t, "rtk")),
     )?;
     let codex_rules = home.join(".codex/rules/default.rules");
     push(

@@ -145,10 +145,12 @@ fn stored_in(
     scope: &str,
 ) -> Result<BTreeMap<&'static str, (Vec<i64>, String)>> {
     let mut out = BTreeMap::new();
-    let mut q = c.prepare(
+    let scope_expr = footnote_search::store::MEMORY_SCOPE;
+    let public_mem = footnote_search::store::PUBLIC_MEMORY;
+    let mut q = c.prepare(&format!(
         "SELECT ch.id, ch.text FROM memories m JOIN sources s ON s.id=m.source_id JOIN chunks ch ON ch.source_id=s.id \
-         WHERE m.scope=?1 AND s.status='indexed' AND substr(ch.text,1,length(?2))=?2 ORDER BY ch.id",
-    )?;
+         WHERE {scope_expr}=?1 AND {public_mem} AND s.status='indexed' AND substr(ch.text,1,length(?2))=?2 ORDER BY ch.id",
+    ))?;
     for (key, _) in QUESTIONS {
         let h = head(root, key);
         let rows = q.query_map(rusqlite::params![scope, h], |r| {
@@ -156,9 +158,12 @@ fn stored_in(
         })?;
         for row in rows {
             let (id, text) = row?;
+            let Some(value) = text.strip_prefix(&h) else {
+                continue;
+            };
             let e = out.entry(*key).or_insert((vec![], String::new()));
             e.0.push(id);
-            e.1 = text[h.len()..].to_string();
+            e.1 = value.to_string();
         }
     }
     Ok(out)
@@ -187,17 +192,47 @@ fn apply_answers(
     let mut c = crate::app::open(mem_db, true)?;
     let today = time::OffsetDateTime::now_utc().date().to_string();
     for (key, value) in answers {
-        for id in known.get(key).map(|k| k.0.clone()).unwrap_or_default() {
-            crate::memory::forget(&mut c, id)?;
+        let old_ids = known.get(key).map(|k| k.0.clone()).unwrap_or_default();
+        let text = format!("{}{value}", head(root_s, key));
+        let mut keep_id = None;
+        for &id in &old_ids {
+            let existing: Option<String> = rusqlite::OptionalExtension::optional(c.query_row(
+                "SELECT ch.text FROM chunks ch JOIN sources s ON s.id=ch.source_id JOIN memories m ON m.source_id=s.id \
+                 WHERE ch.id=?1 AND s.status='indexed' AND m.kind='fact'",
+                [id],
+                |r| r.get(0),
+            ))?;
+            if existing.as_deref() == Some(text.as_str()) {
+                keep_id = Some(id);
+            }
         }
-        let report = crate::memory::remember(
-            &mut c,
-            &json!([{"text": format!("{}{value}", head(root_s, key)), "kind": "fact", "scope": scope, "observed_at": today}]),
-            &[],
-            "cli",
-        )?;
-        crate::activity::log_save(mem_db, &report);
-        known.insert(key, (vec![], value.clone()));
+        let new_ids = if let Some(id) = keep_id {
+            vec![id]
+        } else {
+            let report = crate::memory::remember(
+                &mut c,
+                &json!([{"text": text, "kind": "fact", "scope": scope, "observed_at": today}]),
+                &[],
+                "cli",
+            )?;
+            let ids: Vec<i64> = report["stored"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(|v| v["id"].as_i64())
+                .collect();
+            if ids.is_empty() {
+                bail!("could not store updated frame answer for {key}; previous entries were kept");
+            }
+            crate::activity::log_save(mem_db, &report);
+            ids
+        };
+        for id in old_ids {
+            if Some(id) != keep_id {
+                crate::memory::forget(&mut c, id)?;
+            }
+        }
+        known.insert(key, (new_ids, value.clone()));
     }
     Ok(())
 }
@@ -539,5 +574,118 @@ mod progress_tests {
         .unwrap();
         let updated = super::stored_in(&c, &root_s, &scope).unwrap();
         assert_eq!(updated["goal"].1, "track bookmarks");
+    }
+
+    #[cfg(feature = "memory")]
+    #[test]
+    fn stored_in_ignores_personal_and_matches_normalized_scope() {
+        let dir = tempfile::tempdir().unwrap();
+        let mem_db = dir.path().join("memory.db");
+        let root_s = "/tmp/demo";
+        let scope = "demo";
+        let mut c = crate::app::open(&mem_db, true).unwrap();
+        let personal_text = format!("{}private goal", super::head(root_s, "goal"));
+        crate::memory::remember(
+            &mut c,
+            &serde_json::json!([{"text": personal_text, "kind": "fact", "scope": "personal", "observed_at": "2026-11-26"}]),
+            &[],
+            "cli",
+        )
+        .unwrap();
+        assert!(super::stored_in(&c, root_s, "personal").unwrap().is_empty());
+
+        let legacy_text = format!("{}ship v1", super::head(root_s, "goal"));
+        let saved = crate::memory::remember(
+            &mut c,
+            &serde_json::json!([{"text": legacy_text, "kind": "fact", "scope": scope, "observed_at": "2026-11-26"}]),
+            &[],
+            "cli",
+        )
+        .unwrap();
+        let legacy_chunk = saved["stored"][0]["id"].as_i64().unwrap();
+        c.execute(
+            "UPDATE memories SET scope=' Demo ' WHERE source_id=(SELECT source_id FROM chunks WHERE id=?1)",
+            [legacy_chunk],
+        )
+        .unwrap();
+
+        let found = super::stored_in(&c, root_s, scope).unwrap();
+        assert_eq!(found["goal"].0, vec![legacy_chunk]);
+        assert_eq!(found["goal"].1, "ship v1");
+    }
+
+    #[cfg(feature = "memory")]
+    #[test]
+    fn apply_answers_keeps_previous_when_remember_fails() {
+        let dir = tempfile::tempdir().unwrap();
+        let mem_db = dir.path().join("memory.db");
+        let root_s = "/tmp/demo";
+        let scope = "demo";
+        let mut known = std::collections::BTreeMap::new();
+        super::apply_answers(
+            &mem_db,
+            root_s,
+            scope,
+            &[("goal", "initial goal".to_string())],
+            &mut known,
+        )
+        .unwrap();
+
+        let old_ids = known["goal"].0.clone();
+        assert_eq!(old_ids.len(), 1);
+        {
+            let c = crate::app::open(&mem_db, true).unwrap();
+            c.execute_batch(
+                "CREATE TRIGGER fail_chunk_insert BEFORE INSERT ON chunks BEGIN SELECT RAISE(ABORT, 'blocked'); END;",
+            )
+            .unwrap();
+        }
+
+        assert!(
+            super::apply_answers(
+                &mem_db,
+                root_s,
+                scope,
+                &[("goal", "new goal".to_string())],
+                &mut known,
+            )
+            .is_err()
+        );
+        let c = crate::app::open(&mem_db, false).unwrap();
+        let after = super::stored_in(&c, root_s, scope).unwrap();
+        assert_eq!(after["goal"].0, old_ids);
+        assert_eq!(after["goal"].1, "initial goal");
+    }
+
+    #[cfg(feature = "memory")]
+    #[test]
+    fn apply_answers_with_same_value_keeps_answer_indexed() {
+        let dir = tempfile::tempdir().unwrap();
+        let mem_db = dir.path().join("memory.db");
+        let root_s = "/tmp/demo";
+        let scope = "demo";
+        let mut known = std::collections::BTreeMap::new();
+        super::apply_answers(
+            &mem_db,
+            root_s,
+            scope,
+            &[("goal", "unchanged goal".to_string())],
+            &mut known,
+        )
+        .unwrap();
+        let original_id = known["goal"].0[0];
+
+        super::apply_answers(
+            &mem_db,
+            root_s,
+            scope,
+            &[("goal", "unchanged goal".to_string())],
+            &mut known,
+        )
+        .unwrap();
+        let c = crate::app::open(&mem_db, false).unwrap();
+        let after = super::stored_in(&c, root_s, scope).unwrap();
+        assert_eq!(after["goal"].0, vec![original_id]);
+        assert_eq!(after["goal"].1, "unchanged goal");
     }
 }

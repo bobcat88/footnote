@@ -764,14 +764,16 @@ fn diff(before: &Libs, after: &Libs) -> Value {
     json!({"added": added, "removed": removed, "changed": changed})
 }
 
-/// The recorded stack of this folder: the live memory ids and the libraries their text holds.
+/// The recorded stack of this folder: the live memory chunk ids and the libraries their text holds.
 #[cfg(feature = "memory")]
 fn previous(c: &rusqlite::Connection, scope: &str, root: &str) -> Result<(Vec<i64>, Libs)> {
     let head = format!("Detected stack of {root} (part ");
-    let mut q = c.prepare(
-        "SELECT s.id, ch.text FROM memories m JOIN sources s ON s.id=m.source_id JOIN chunks ch ON ch.source_id=s.id \
-         WHERE m.scope=?1 AND s.status='indexed' AND substr(ch.text,1,length(?2))=?2 ORDER BY s.id",
-    )?;
+    let scope_expr = footnote_search::store::MEMORY_SCOPE;
+    let public_mem = footnote_search::store::PUBLIC_MEMORY;
+    let mut q = c.prepare(&format!(
+        "SELECT ch.id, ch.text FROM memories m JOIN sources s ON s.id=m.source_id JOIN chunks ch ON ch.source_id=s.id \
+         WHERE {scope_expr}=?1 AND {public_mem} AND s.status='indexed' AND substr(ch.text,1,length(?2))=?2 ORDER BY ch.id",
+    ))?;
     let rows = q.query_map(rusqlite::params![scope, head], |r| {
         Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?))
     })?;
@@ -784,6 +786,72 @@ fn previous(c: &rusqlite::Connection, scope: &str, root: &str) -> Result<(Vec<i6
         }
     }
     Ok((ids, libs))
+}
+
+#[cfg(feature = "memory")]
+fn partition_replacement(
+    c: &rusqlite::Connection,
+    old_ids: &[i64],
+    items: &[Value],
+) -> Result<(Vec<Value>, Vec<i64>)> {
+    let mut old_by_text: HashMap<String, Vec<i64>> = HashMap::new();
+    for &id in old_ids {
+        let text: Option<String> = rusqlite::OptionalExtension::optional(c.query_row(
+            "SELECT ch.text FROM chunks ch JOIN sources s ON s.id=ch.source_id JOIN memories m ON m.source_id=s.id \
+             WHERE ch.id=?1 AND s.status='indexed' AND m.kind='fact'",
+            [id],
+            |r| r.get(0),
+        ))?;
+        if let Some(t) = text {
+            old_by_text.entry(t).or_default().push(id);
+        }
+    }
+    let mut to_remember = Vec::new();
+    let mut kept = std::collections::HashSet::new();
+    for item in items {
+        let text = item["text"].as_str().unwrap_or_default();
+        if let Some(&keep_id) = old_by_text.get(text).and_then(|ids| ids.last()) {
+            kept.insert(keep_id);
+        } else {
+            to_remember.push(item.clone());
+        }
+    }
+    let to_forget = old_ids
+        .iter()
+        .copied()
+        .filter(|id| !kept.contains(id))
+        .collect();
+    Ok((to_remember, to_forget))
+}
+
+#[cfg(feature = "memory")]
+fn replace_stack(
+    db: &Path,
+    root_s: &str,
+    scope: &str,
+    libs: &Libs,
+    old_ids: &[i64],
+    today: &str,
+) -> Result<()> {
+    let mut c = crate::app::open(db, true)?;
+    let items = memory_items(root_s, scope, libs, today);
+    let (to_remember, to_forget) = partition_replacement(&c, old_ids, &items)?;
+    let report = if to_remember.is_empty() {
+        None
+    } else {
+        let report = crate::memory::remember(&mut c, &json!(to_remember), &[], "cli")?;
+        if report["stored"].as_array().map_or(0, Vec::len) < to_remember.len() {
+            bail!("could not store updated stack memory; previous entries were kept");
+        }
+        Some(report)
+    };
+    for id in to_forget {
+        crate::memory::forget(&mut c, id)?;
+    }
+    if let Some(report) = report {
+        crate::activity::log_save(db, &report);
+    }
+    Ok(())
 }
 
 /// Memory texts of at most 2000 characters each: the header names the folder, one line per library.
@@ -1051,17 +1119,7 @@ pub fn run(root: &Path, user: &[String], record: bool) -> Result<Value> {
         }
         if record && (first || !same) {
             std::fs::create_dir_all(&state)?;
-            let mut c = crate::app::open(&db, true)?;
-            for id in ids {
-                crate::memory::forget(&mut c, id)?;
-            }
-            let report = crate::memory::remember(
-                &mut c,
-                &json!(memory_items(&root_s, &scope, &libs, &today)),
-                &[],
-                "cli",
-            )?;
-            crate::activity::log_save(&db, &report);
+            replace_stack(&db, &root_s, &scope, &libs, &ids, &today)?;
             out["recorded"] = json!(true);
         }
         Ok(out)
@@ -1509,5 +1567,254 @@ mod tests {
             !py.join("requirements.txt").exists(),
             "no write without --yes"
         );
+    }
+
+    #[cfg(feature = "memory")]
+    #[test]
+    fn updating_stack_forgets_chunk_id_not_source_id() {
+        let dir = tempfile::tempdir().unwrap();
+        let mem_db = dir.path().join("memory.db");
+        let proj = dir.path().join("demo");
+        std::fs::create_dir_all(&proj).unwrap();
+        let root_s = proj.to_string_lossy().to_string();
+        let scope = crate::hook::project_of(&root_s);
+
+        let unrelated_chunk = {
+            let mut c = crate::app::open(&mem_db, true).unwrap();
+            let u1 = crate::memory::remember(
+                &mut c,
+                &serde_json::json!([
+                    {"text": "First unrelated note.", "kind": "fact", "scope": scope, "observed_at": "2026-11-26"},
+                    {"text": "Revived note shifts chunks.id past sources.id.", "kind": "fact", "scope": scope, "observed_at": "2026-11-26"}
+                ]),
+                &[],
+                "cli",
+            )
+            .unwrap();
+            let u2_chunk = u1["stored"][1]["id"].as_i64().unwrap();
+            crate::memory::forget(&mut c, u2_chunk).unwrap();
+            // Revive u2 so chunks.id advances while sources.id is reused, then save u3.
+            crate::memory::remember(
+                &mut c,
+                &serde_json::json!([
+                    {"text": "Revived note shifts chunks.id past sources.id.", "kind": "fact", "scope": scope, "observed_at": "2026-11-26"}
+                ]),
+                &[],
+                "cli",
+            )
+            .unwrap();
+            let u3 = crate::memory::remember(
+                &mut c,
+                &serde_json::json!([
+                    {"text": "Unrelated memory whose chunk.id matches stack source.id.", "kind": "fact", "scope": scope, "observed_at": "2026-11-26"}
+                ]),
+                &[],
+                "cli",
+            )
+            .unwrap();
+            u3["stored"][0]["id"].as_i64().unwrap()
+        };
+
+        let mut initial = Libs::new();
+        initial.insert(
+            ("cargo".into(), "serde".into()),
+            Lib::new("cargo", "serde", Some("1.0.0".into()), true, "manifest"),
+        );
+        {
+            let mut c = crate::app::open(&mem_db, true).unwrap();
+            crate::memory::remember(
+                &mut c,
+                &json!(memory_items(&root_s, &scope, &initial, "2026-11-26")),
+                &[],
+                "cli",
+            )
+            .unwrap();
+        }
+
+        let (stack_ids, first_chunk_id, first_source_id) = {
+            let c = crate::app::open(&mem_db, false).unwrap();
+            let (ids, _) = previous(&c, &scope, &root_s).unwrap();
+            let (sid, cid): (i64, i64) = c
+                .query_row(
+                    "SELECT s.id, ch.id FROM sources s JOIN chunks ch ON ch.source_id=s.id WHERE ch.text LIKE 'Detected stack of %' AND s.status='indexed'",
+                    [],
+                    |r| Ok((r.get(0)?, r.get(1)?)),
+                )
+                .unwrap();
+            (ids, cid, sid)
+        };
+        assert_eq!(first_source_id, unrelated_chunk);
+        assert_ne!(first_chunk_id, first_source_id);
+
+        let mut updated = initial;
+        updated.insert(
+            ("cargo".into(), "anyhow".into()),
+            Lib::new("cargo", "anyhow", Some("1.0.0".into()), true, "manifest"),
+        );
+        replace_stack(&mem_db, &root_s, &scope, &updated, &stack_ids, "2026-11-26").unwrap();
+
+        let c = crate::app::open(&mem_db, false).unwrap();
+        let status_of = |chunk_id: i64| -> String {
+            c.query_row(
+                "SELECT s.status FROM sources s JOIN chunks ch ON ch.source_id=s.id WHERE ch.id=?1",
+                [chunk_id],
+                |r| r.get(0),
+            )
+            .unwrap()
+        };
+        assert_eq!(
+            status_of(unrelated_chunk),
+            "indexed",
+            "unrelated memory must not be forgotten"
+        );
+        assert_eq!(
+            status_of(first_chunk_id),
+            "deleted",
+            "old stack row must be forgotten"
+        );
+        let (after_ids, after_libs) = previous(&c, &scope, &root_s).unwrap();
+        assert_eq!(after_ids.len(), 1);
+        assert!(after_libs.contains_key(&("cargo".into(), "anyhow".into())));
+    }
+
+    #[cfg(feature = "memory")]
+    #[test]
+    fn previous_ignores_personal_and_matches_normalized_scope() {
+        let dir = tempfile::tempdir().unwrap();
+        let mem_db = dir.path().join("memory.db");
+        let root_s = "/tmp/demo";
+        let scope = "demo";
+        let mut c = crate::app::open(&mem_db, true).unwrap();
+        let personal_text = format!(
+            "Detected stack of {root_s} (part 1/1)\ncargo | secret-crate | 1.0.0 | exact | manifest"
+        );
+        crate::memory::remember(
+            &mut c,
+            &json!([{"text": personal_text, "kind": "fact", "scope": "personal", "observed_at": "2026-11-26"}]),
+            &[],
+            "cli",
+        )
+        .unwrap();
+        let (personal_ids, personal_libs) = previous(&c, "personal", root_s).unwrap();
+        assert!(personal_ids.is_empty());
+        assert!(personal_libs.is_empty());
+
+        let legacy_text = format!(
+            "Detected stack of {root_s} (part 1/1)\ncargo | serde | 1.0.0 | exact | manifest"
+        );
+        let saved = crate::memory::remember(
+            &mut c,
+            &json!([{"text": legacy_text, "kind": "fact", "scope": scope, "observed_at": "2026-11-26"}]),
+            &[],
+            "cli",
+        )
+        .unwrap();
+        let legacy_chunk = saved["stored"][0]["id"].as_i64().unwrap();
+        c.execute(
+            "UPDATE memories SET scope=' Demo ' WHERE source_id=(SELECT source_id FROM chunks WHERE id=?1)",
+            [legacy_chunk],
+        )
+        .unwrap();
+
+        let (ids, libs) = previous(&c, scope, root_s).unwrap();
+        assert_eq!(ids, vec![legacy_chunk]);
+        assert!(libs.contains_key(&("cargo".into(), "serde".into())));
+    }
+
+    #[cfg(feature = "memory")]
+    #[test]
+    fn replace_stack_keeps_previous_when_remember_fails() {
+        let dir = tempfile::tempdir().unwrap();
+        let mem_db = dir.path().join("memory.db");
+        let root_s = "/tmp/demo";
+        let scope = "demo";
+
+        let mut initial = Libs::new();
+        initial.insert(
+            ("cargo".into(), "serde".into()),
+            Lib::new("cargo", "serde", Some("1.0.0".into()), true, "manifest"),
+        );
+        replace_stack(&mem_db, root_s, scope, &initial, &[], "2026-11-26").unwrap();
+
+        let old_ids = {
+            let c = crate::app::open(&mem_db, false).unwrap();
+            previous(&c, scope, root_s).unwrap().0
+        };
+        assert_eq!(old_ids.len(), 1);
+
+        {
+            let c = crate::app::open(&mem_db, true).unwrap();
+            c.execute_batch(
+                "CREATE TRIGGER fail_chunk_insert BEFORE INSERT ON chunks BEGIN SELECT RAISE(ABORT, 'blocked'); END;",
+            )
+            .unwrap();
+        }
+
+        let mut updated = initial;
+        updated.insert(
+            ("cargo".into(), "anyhow".into()),
+            Lib::new("cargo", "anyhow", Some("1.0.0".into()), true, "manifest"),
+        );
+        assert!(replace_stack(&mem_db, root_s, scope, &updated, &old_ids, "2026-11-26").is_err());
+
+        let c = crate::app::open(&mem_db, false).unwrap();
+        let (after_ids, after_libs) = previous(&c, scope, root_s).unwrap();
+        assert_eq!(after_ids, old_ids);
+        assert!(after_libs.contains_key(&("cargo".into(), "serde".into())));
+        assert!(!after_libs.contains_key(&("cargo".into(), "anyhow".into())));
+    }
+
+    #[cfg(feature = "memory")]
+    #[test]
+    fn replace_stack_keeps_unchanged_part_in_multipart_stack() {
+        let dir = tempfile::tempdir().unwrap();
+        let mem_db = dir.path().join("memory.db");
+        let root_s = "/tmp/big";
+        let scope = "big";
+
+        let mut initial = Libs::new();
+        for i in 0..45 {
+            let name = format!("crate-{i:02}-with-padding");
+            initial.insert(
+                ("cargo".into(), name.clone()),
+                Lib::new("cargo", &name, Some("1.0.0".into()), true, "manifest"),
+            );
+        }
+        assert!(memory_items(root_s, scope, &initial, "2026-11-26").len() >= 2);
+        replace_stack(&mem_db, root_s, scope, &initial, &[], "2026-11-26").unwrap();
+
+        let old_ids = {
+            let c = crate::app::open(&mem_db, false).unwrap();
+            previous(&c, scope, root_s).unwrap().0
+        };
+        assert_eq!(old_ids.len(), 2);
+
+        let mut updated = initial;
+        updated.insert(
+            ("cargo".into(), "zz-last-crate".into()),
+            Lib::new(
+                "cargo",
+                "zz-last-crate",
+                Some("2.0.0".into()),
+                true,
+                "manifest",
+            ),
+        );
+        assert_eq!(memory_items(root_s, scope, &updated, "2026-11-26").len(), 2);
+        replace_stack(&mem_db, root_s, scope, &updated, &old_ids, "2026-11-26").unwrap();
+
+        let c = crate::app::open(&mem_db, false).unwrap();
+        let (after_ids, after_libs) = previous(&c, scope, root_s).unwrap();
+        assert_eq!(after_ids.len(), 2);
+        assert!(
+            after_ids.contains(&old_ids[0]),
+            "unchanged part 1/2 must stay indexed"
+        );
+        assert!(
+            !after_ids.contains(&old_ids[1]),
+            "changed part 2/2 must be retired"
+        );
+        assert!(after_libs.contains_key(&("cargo".into(), "crate-00-with-padding".into())));
+        assert!(after_libs.contains_key(&("cargo".into(), "zz-last-crate".into())));
     }
 }

@@ -37,8 +37,109 @@ pub(crate) fn parts(v: &str) -> Vec<(bool, u64, String)> {
         .collect()
 }
 
+struct ParsedSemver<'a> {
+    core: Vec<&'a str>,
+    pre: Vec<&'a str>,
+}
+
+fn is_ident_byte(b: u8) -> bool {
+    b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_')
+}
+
+fn parse_idents(raw: &str) -> Option<Vec<&str>> {
+    let idents: Vec<&str> = raw.split('.').collect();
+    if idents
+        .iter()
+        .all(|s| !s.is_empty() && s.bytes().all(is_ident_byte))
+    {
+        Some(idents)
+    } else {
+        None
+    }
+}
+
+fn parse_semver(raw: &str) -> Option<ParsedSemver<'_>> {
+    let s = raw
+        .strip_prefix(['v', 'V'])
+        .filter(|rest| rest.as_bytes().first().is_some_and(u8::is_ascii_digit))
+        .unwrap_or(raw);
+    let (without_build, build) = match s.split_once('+') {
+        Some((head, meta)) => (head, Some(meta)),
+        None => (s, None),
+    };
+    if let Some(meta) = build {
+        parse_idents(meta)?;
+    }
+    let (core_raw, pre_raw) = match without_build.split_once('-') {
+        Some((head, tail)) => (head, Some(tail)),
+        None => (without_build, None),
+    };
+    let core: Vec<&str> = core_raw.split('.').collect();
+    if core.is_empty()
+        || !core
+            .iter()
+            .all(|seg| !seg.is_empty() && seg.bytes().all(|b| b.is_ascii_digit()))
+    {
+        return None;
+    }
+    let pre = match pre_raw {
+        Some(p) => parse_idents(p)?,
+        None => Vec::new(),
+    };
+    Some(ParsedSemver { core, pre })
+}
+
+fn cmp_numeric(a: &str, b: &str) -> Ordering {
+    let a = a.trim_start_matches('0');
+    let b = b.trim_start_matches('0');
+    a.len().cmp(&b.len()).then_with(|| a.cmp(b))
+}
+
+fn cmp_prerelease_ident(a: &str, b: &str) -> Ordering {
+    let a_num = a.bytes().all(|b| b.is_ascii_digit());
+    let b_num = b.bytes().all(|b| b.is_ascii_digit());
+    match (a_num, b_num) {
+        (true, true) => cmp_numeric(a, b),
+        (true, false) => Ordering::Less,
+        (false, true) => Ordering::Greater,
+        (false, false) => a.cmp(b),
+    }
+}
+
+fn cmp_semver(a: &ParsedSemver<'_>, b: &ParsedSemver<'_>) -> Ordering {
+    let core_len = a.core.len().max(b.core.len());
+    for i in 0..core_len {
+        let pa = a.core.get(i).copied().unwrap_or("0");
+        let pb = b.core.get(i).copied().unwrap_or("0");
+        match cmp_numeric(pa, pb) {
+            Ordering::Equal => continue,
+            ord => return ord,
+        }
+    }
+    match (a.pre.is_empty(), b.pre.is_empty()) {
+        (true, true) => Ordering::Equal,
+        (false, true) => Ordering::Less,
+        (true, false) => Ordering::Greater,
+        (false, false) => {
+            for (pa, pb) in a.pre.iter().zip(&b.pre) {
+                match cmp_prerelease_ident(pa, pb) {
+                    Ordering::Equal => continue,
+                    ord => return ord,
+                }
+            }
+            a.pre.len().cmp(&b.pre.len())
+        }
+    }
+}
+
+/// Compare version strings by SemVer 2.0.0 precedence; non-semver tags sort after semver versions.
 pub(crate) fn compare(a: &str, b: &str) -> Ordering {
-    parts(a).cmp(&parts(b))
+    match (parse_semver(a), parse_semver(b)) {
+        (Some(sa), Some(sb)) => cmp_semver(&sa, &sb),
+        (Some(_), None) => Ordering::Less,
+        (None, Some(_)) => Ordering::Greater,
+        (None, None) => parts(a).cmp(&parts(b)),
+    }
 }
 
 pub(crate) fn root(state: &Path) -> PathBuf {
@@ -68,7 +169,11 @@ pub(crate) fn entries(state: &Path) -> Vec<(String, String, PathBuf)> {
             }
         }
     }
-    out.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| compare(&a.1, &b.1)));
+    out.sort_by(|a, b| {
+        a.0.cmp(&b.0)
+            .then_with(|| compare(&a.1, &b.1))
+            .then_with(|| a.1.cmp(&b.1))
+    });
     out
 }
 
@@ -249,6 +354,118 @@ mod tests {
         assert!(
             !lock.exists(),
             ".install.lock must be removed by remove_db_files"
+        );
+    }
+
+    #[test]
+    fn compare_follows_semver_prerelease_precedence() {
+        let ordered = [
+            "1.0.0-1",
+            "1.0.0-alpha",
+            "1.0.0-alpha.1",
+            "1.0.0-alpha.beta",
+            "1.0.0-beta",
+            "1.0.0-beta.2",
+            "1.0.0-beta.11",
+            "1.0.0-rc.1",
+            "1.0.0-rc.2",
+            "1.0.0",
+            "1.0.1-alpha.1",
+            "1.0.1",
+            "1.2",
+            "1.10.0",
+            "9.2",
+            "10.0",
+            "latest",
+            "main",
+        ];
+        for (i, a) in ordered.iter().enumerate() {
+            assert_eq!(compare(a, a), Ordering::Equal, "{a} == {a}");
+            for b in &ordered[i + 1..] {
+                assert_eq!(compare(a, b), Ordering::Less, "{a} < {b}");
+                assert_eq!(compare(b, a), Ordering::Greater, "{b} > {a}");
+            }
+        }
+
+        assert_eq!(compare("v1.0.0-rc.1", "v1.0.0"), Ordering::Less);
+        assert_eq!(compare("v1.0.0-rc.1", "1.0.0"), Ordering::Less);
+        assert_eq!(compare("1.0.0-rc.1", "v1.0.0"), Ordering::Less);
+        assert_eq!(compare("v1.0.0", "1.0.0"), Ordering::Equal);
+
+        assert_eq!(compare("1.0.0+build.1", "1.0.0+build.2"), Ordering::Equal);
+        assert_eq!(compare("1.0.0+build.1", "1.0.0"), Ordering::Equal);
+        assert_eq!(
+            compare("1.0.0-alpha+001", "1.0.0+20130313144700"),
+            Ordering::Less
+        );
+        assert_eq!(
+            compare("1.0.0-beta+exp.sha.5114f85", "1.0.0-rc.1+b1"),
+            Ordering::Less
+        );
+
+        assert_eq!(compare("10.0", "-v1"), Ordering::Less);
+        assert_eq!(compare("1.0.0-rc_1", "1.0.0"), Ordering::Less);
+        assert_eq!(compare("1.0.0", "1.0.0-"), Ordering::Less);
+        assert_eq!(compare("1.0.0", "1.0.0-a..b"), Ordering::Less);
+    }
+
+    #[test]
+    fn compare_numeric_segments_handle_short_and_large_numbers() {
+        assert_eq!(compare("1.2.0-rc.1", "1.2"), Ordering::Less);
+        assert_eq!(compare("1.2", "1.2.0"), Ordering::Equal);
+        assert_eq!(compare("2.0.0-alpha", "2"), Ordering::Less);
+        assert_eq!(
+            compare(
+                "1.0.0-999999999999999999999",
+                "1.0.0-1000000000000000000000"
+            ),
+            Ordering::Less
+        );
+    }
+
+    #[test]
+    fn find_entry_and_prune_keep_stable_over_prereleases() {
+        let t = tempfile::tempdir().unwrap();
+        let state = t.path();
+        let dir = root(state).join("acme");
+        std::fs::create_dir_all(&dir).unwrap();
+        for v in ["1.0.0", "1.0.0-rc.1", "1.0.0-alpha.1"] {
+            std::fs::write(dir.join(format!("{v}.db")), b"db").unwrap();
+        }
+
+        let versions: Vec<String> = entries(state).into_iter().map(|e| e.1).collect();
+        assert_eq!(versions, ["1.0.0-alpha.1", "1.0.0-rc.1", "1.0.0"]);
+
+        let found = find_entry(state, "acme", None).unwrap();
+        assert_eq!(found.1, "1.0.0");
+
+        let pruned = prune(state).unwrap();
+        let removed: Vec<&str> = pruned["removed"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|r| r["version"].as_str().unwrap())
+            .collect();
+        assert_eq!(removed, ["1.0.0-alpha.1", "1.0.0-rc.1"]);
+        assert!(dir.join("1.0.0.db").is_file());
+        assert!(!dir.join("1.0.0-rc.1.db").exists());
+        assert!(!dir.join("1.0.0-alpha.1.db").exists());
+    }
+
+    #[test]
+    fn entries_tiebreaks_build_metadata_deterministically() {
+        let t = tempfile::tempdir().unwrap();
+        let state = t.path();
+        let dir = root(state).join("acme");
+        std::fs::create_dir_all(&dir).unwrap();
+        for v in ["1.0.0+build.2", "1.0.0+build.1", "1.0.0-rc.1+b9"] {
+            std::fs::write(dir.join(format!("{v}.db")), b"db").unwrap();
+        }
+
+        let versions: Vec<String> = entries(state).into_iter().map(|e| e.1).collect();
+        assert_eq!(
+            versions,
+            ["1.0.0-rc.1+b9", "1.0.0+build.1", "1.0.0+build.2"]
         );
     }
 }
