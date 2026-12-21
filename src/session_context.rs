@@ -406,6 +406,10 @@ pub(crate) struct Delivery {
     /// Cached Library doc site keys already hinted in this session.
     #[serde(default, skip_serializing_if = "std::collections::BTreeSet::is_empty")]
     shown_docs: std::collections::BTreeSet<String>,
+    /// True when two distinct hook session IDs shared the same parent process (#798).
+    /// Fails closed: readers return `None` and writers keep it ambiguous.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    ambiguous: bool,
 }
 
 impl Delivery {
@@ -426,7 +430,13 @@ impl Delivery {
             reset_epoch: 0,
             shown: BTreeMap::new(),
             shown_docs: std::collections::BTreeSet::new(),
+            ambiguous: false,
         })
+    }
+
+    #[must_use]
+    pub(crate) fn is_ambiguous(&self) -> bool {
+        self.ambiguous
     }
 
     #[must_use]
@@ -671,7 +681,7 @@ pub(crate) fn load_process_delivery(dir: &Path, binding: &Binding, db: &Path) ->
         return None;
     }
     let _lock = lock_file_shared_if_exists(&dir.join(lock_filename));
-    read_process_delivery_unlocked(&path, binding, db)
+    read_process_delivery_unlocked(&path, binding, db).filter(|d| !d.is_ambiguous())
 }
 
 /// Atomically persist a process-bound delivery record in private `<state>/memory-hook/`,
@@ -696,14 +706,21 @@ pub(crate) fn save_process_delivery(
         let to_write = match read_process_delivery_unlocked(&path, binding, db) {
             None => Some(delivery.clone()),
             Some(mut current) => {
-                if delivery.reset_epoch < current.reset_epoch {
+                if current.ambiguous || delivery.reset_epoch < current.reset_epoch {
                     None
                 } else if !delivery.session.is_empty()
                     && !current.belongs_to_hook_session(&delivery.session)
                 {
-                    let mut replacement = delivery.clone();
-                    replacement.reset_epoch = current.reset_epoch.saturating_add(1);
-                    Some(replacement)
+                    let cleared = Delivery {
+                        key: current.key,
+                        project: current.project,
+                        session: String::new(),
+                        reset_epoch: current.reset_epoch.saturating_add(1),
+                        shown: BTreeMap::new(),
+                        shown_docs: std::collections::BTreeSet::new(),
+                        ambiguous: true,
+                    };
+                    Some(cleared)
                 } else {
                     let mut changed = current.merge_from(delivery);
                     if current.session.is_empty() && !delivery.session.is_empty() {
@@ -750,10 +767,30 @@ pub(crate) fn reset_process_delivery(
     let lock_path = dir.join(&lock_filename);
     {
         let _lock = lock_file_exclusive(&lock_path)?;
-        let next_epoch = read_process_delivery_unlocked(&path, binding, db)
-            .map_or(1, |existing| existing.reset_epoch.saturating_add(1));
-        let mut fresh = delivery.clone();
-        fresh.reset_epoch = next_epoch;
+        let existing = read_process_delivery_unlocked(&path, binding, db);
+        let next_epoch = existing
+            .as_ref()
+            .map_or(1, |e| e.reset_epoch.saturating_add(1));
+        let fresh = if let Some(e) = existing.filter(|e| {
+            e.ambiguous
+                || (!e.session.is_empty()
+                    && !delivery.session.is_empty()
+                    && e.session != delivery.session)
+        }) {
+            Delivery {
+                key: e.key,
+                project: e.project,
+                session: String::new(),
+                reset_epoch: next_epoch,
+                shown: BTreeMap::new(),
+                shown_docs: std::collections::BTreeSet::new(),
+                ambiguous: true,
+            }
+        } else {
+            let mut d = delivery.clone();
+            d.reset_epoch = next_epoch;
+            d
+        };
         write_process_delivery_unlocked(dir, &path, &fresh)?;
     }
     prune_stale_process_files(dir, &stem);
@@ -780,6 +817,9 @@ pub(crate) fn update_process_delivery(
         else {
             return Ok(());
         };
+        if delivery.ambiguous {
+            return Ok(());
+        }
         if f(&mut delivery) {
             write_process_delivery_unlocked(dir, &path, &delivery)?;
             true
@@ -1906,5 +1946,50 @@ mod tests {
 
         let none_set = conversation_id_from_env_with(|_| None);
         assert_eq!(none_set, None);
+    }
+
+    #[test]
+    fn shared_parent_two_sessions_fail_closed_on_ambiguity() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("memory.db");
+        std::fs::write(&db, b"").unwrap();
+        let hook_dir = dir.path().join("memory-hook");
+        let binding = Binding::from_process(
+            ProcessIdentity {
+                pid: 4242,
+                start_time: 99,
+            },
+            "proj",
+            dir.path(),
+        )
+        .unwrap();
+
+        let mut s1 = Delivery::new_for_session(&binding, &db, "session-a").unwrap();
+        assert!(s1.note_verified(1, "proj", "fact from session a"));
+        save_process_delivery(&hook_dir, &binding, &db, &s1).unwrap();
+        assert!(load_process_delivery(&hook_dir, &binding, &db).is_some());
+
+        // Second distinct session under same parent process -> marks ambiguous and clears.
+        let mut s2 = Delivery::new_for_session(&binding, &db, "session-b").unwrap();
+        assert!(s2.note_verified(2, "proj", "fact from session b"));
+        save_process_delivery(&hook_dir, &binding, &db, &s2).unwrap();
+
+        // Reader fails closed.
+        assert!(load_process_delivery(&hook_dir, &binding, &db).is_none());
+
+        // MCP update path is a no-op once ambiguous.
+        let mut updated = false;
+        update_process_delivery(&hook_dir, &binding, &db, |d| {
+            updated = true;
+            d.note_verified(3, "proj", "mcp fact")
+        })
+        .unwrap();
+        assert!(!updated);
+        assert!(load_process_delivery(&hook_dir, &binding, &db).is_none());
+
+        // Subsequent save and reset keep it ambiguous.
+        save_process_delivery(&hook_dir, &binding, &db, &s1).unwrap();
+        reset_process_delivery(&hook_dir, &binding, &db, &s1).unwrap();
+        assert!(load_process_delivery(&hook_dir, &binding, &db).is_none());
     }
 }

@@ -1138,9 +1138,14 @@ fn missing_database_and_command_prompts_do_not_inject_context() {
         state,
         json!({"hook_event_name":"UserPromptSubmit","session_id":"../bad:id","prompt":"private prompt"}),
     );
-    assert!(state.join("memory-hook/___bad_id.json").exists());
+    assert!(!state.join("memory-hook/___bad_id.json").exists());
+    let expected_bad = state.join(format!(
+        "memory-hook/___bad_id-{}.json",
+        &footnote_core::hash(b"../bad:id")[..16]
+    ));
+    assert!(expected_bad.exists(), "missing {}", expected_bad.display());
     assert!(
-        !fs::read_to_string(state.join("memory-hook/___bad_id.json"))
+        !fs::read_to_string(&expected_bad)
             .unwrap()
             .contains("private prompt")
     );
@@ -4599,4 +4604,27 @@ fn antigravity_memory_disabled_keeps_lean_separate_and_respects_lean_enabled() {
     fs::write(state.join("memory.json"), r#"{"enabled":false}"#).unwrap();
     let out_both_off: Value = serde_json::from_str(hook(state, agy_cmd).trim()).unwrap();
     assert_eq!(out_both_off, json!({"decision": "allow"}));
+}
+
+#[test]
+fn missing_session_id_does_not_create_or_share_unknown_json() {
+    let t = tempfile::tempdir().unwrap();
+    let state = t.path();
+    seed(state, &[]);
+    let no_id_start = json!({
+        "hook_event_name": "SessionStart",
+        "cwd": env!("CARGO_MANIFEST_DIR"),
+    });
+    let no_id_prompt = json!({
+        "hook_event_name": "UserPromptSubmit",
+        "cwd": env!("CARGO_MANIFEST_DIR"),
+        "prompt": "benchmark tables gaps",
+    });
+    let _ = hook(state, no_id_start);
+    let out = hook(state, no_id_prompt);
+    assert!(out.contains("relative % gaps"), "{out}");
+    assert!(
+        !state.join("memory-hook/unknown.json").exists(),
+        "events without session_id must not persist unknown.json"
+    );
 }
