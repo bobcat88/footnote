@@ -51,9 +51,22 @@ export default function Memory({ refresh }) {
 
   // Global preferences agents saved wait here until the user approves (memory-restore) or rejects (forget) them (#207).
   const [pending, setPending] = useState([]);
+  const [pendingError, setPendingError] = useState(null);
   useEffect(() => {
     let live = true;
-    footnote("memory-review").then((r) => live && setPending(r.pending ?? []), () => live && setPending([]));
+    setPendingError(null);
+    footnote("memory-review").then(
+      (r) => {
+        if (!live) return;
+        setPending(r.pending ?? []);
+        setPendingError(null);
+      },
+      (e) => {
+        if (!live) return;
+        setPending([]);
+        setPendingError(String(e));
+      },
+    );
     return () => { live = false; };
   }, [round]);
 
@@ -129,6 +142,13 @@ export default function Memory({ refresh }) {
           <button type="button" className="btn" disabled={busyId !== null}
             onClick={() => forget(actionError.id, actionError.cmd)}>Retry</button>{" "}
           <button type="button" className="btn" onClick={() => setActionError(null)}>Dismiss</button>
+        </div>
+      )}
+
+      {pendingError && (
+        <div className="empty warn" role="alert">
+          <span>Could not load pending approvals: {pendingError}</span>{" "}
+          <button type="button" className="btn" onClick={() => setRound((r) => r + 1)}>Retry</button>
         </div>
       )}
 

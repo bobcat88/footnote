@@ -20,6 +20,7 @@ const EMPTY = {
 export default function Search() {
   const [query, setQuery] = useState("");
   const [asked, setAsked] = useState(null);
+  const [submitSeq, setSubmitSeq] = useState(0);
   const [state, setState] = useState({});
   const box = useRef(null);
   useEffect(() => box.current?.focus(), []);
@@ -32,11 +33,11 @@ export default function Search() {
       (e) => live && setState({ error: String(e) }),
     );
     return () => { live = false; };
-  }, [asked]);
+  }, [asked, submitSeq]);
 
   return (
     <div className="body">
-      <form className="ask" role="search" onSubmit={(e) => { e.preventDefault(); const q = query.trim(); if (q) setAsked(q); }}>
+      <form className="ask" role="search" onSubmit={(e) => { e.preventDefault(); const q = query.trim(); if (q) { setAsked(q); setSubmitSeq((n) => n + 1); } }}>
         <label htmlFor="q" className="sr-only">Search Memory, Library and Code</label>
         <input id="q" ref={box} className="input" placeholder="Search your memories, documents and code" value={query}
           onChange={(e) => setQuery(e.target.value)} autoComplete="off" spellCheck="false" maxLength={500} />

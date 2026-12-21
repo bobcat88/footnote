@@ -171,8 +171,10 @@ export default function Palette({ run = footnote } = {}) {
       firstRunRef.current = false;
       return;
     }
+    seqRef.current += 1;
     const delay = firstRunRef.current ? 0 : 140;
     firstRunRef.current = false;
+    setSearchState({ loading: true, data: null, error: null });
     const t = setTimeout(() => runSearch(trimmed), delay);
     return () => clearTimeout(t);
   }, [mode, query, runSearch]);

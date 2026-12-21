@@ -739,15 +739,17 @@ export function cancelInstall() {
   return inApp ? invokeTauri("cancel_install") : Promise.resolve(true);
 }
 
-/** Run several engine reads at once; resolves to { data } or { error }. Pass `{ force: true }` to bypass cache. */
+/** Run several engine reads at once; resolves to { data, errors, error }. Pass `{ force: true }` to bypass cache. */
 export async function load(reads, { force = false } = {}) {
-  try {
-    const fn = force ? footnoteFresh : footnote;
-    const values = await Promise.all(reads.map((r) => fn(...r)));
-    return { data: values };
-  } catch (e) {
-    return { error: String(e) };
-  }
+  const fn = force ? footnoteFresh : footnote;
+  const settled = await Promise.allSettled(reads.map((r) => fn(...r)));
+  const data = settled.map((r) => (r.status === "fulfilled" ? r.value : undefined));
+  const errors = settled.map((r) => (r.status === "rejected" ? String(r.reason) : undefined));
+  const hasSuccess = settled.some((r) => r.status === "fulfilled");
+  const firstError = errors.find(Boolean);
+  if (!hasSuccess && firstError) return { error: firstError, errors };
+  if (firstError) return { data, errors, error: firstError };
+  return { data };
 }
 
 const MONTHS = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
