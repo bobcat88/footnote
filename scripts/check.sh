@@ -388,7 +388,7 @@ if [[ $USE_NEXTEST -eq 1 ]]; then
   fi
   if [[ $RUN_ENCRYPTION -eq 1 || $MODE == "full" ]]; then
     # SQLCipher build (docs/adr/0003-encryption-backend.md): encryption tests in search plus the root encryption binaries.
-    cargo_retry timed cargo nextest run "${NEXTEST_CFG[@]}" --locked --no-fail-fast -p footnote-search -p footnote --features encryption --lib --test encrypted_store --test sqlcipher_rust --test personal_cli -E '(package(footnote-search) & (binary(encrypted_store) | test(sqlcipher) | test(encrypt))) | package(footnote)'
+    cargo_retry timed cargo nextest run "${NEXTEST_CFG[@]}" --locked --no-fail-fast -p footnote-search -p footnote-memory -p footnote --features encryption --lib --test encrypted_store --test sqlcipher_rust --test personal_cli -E '(package(footnote-search) & (binary(encrypted_store) | test(sqlcipher) | test(encrypt))) | package(footnote-memory) | package(footnote)'
   fi
 else
   if [[ -f artifacts/models/gte-small/manifest.json ]]; then
@@ -402,6 +402,8 @@ else
     # SQLCipher build (docs/adr/0003-encryption-backend.md): encryption tests in search plus the root encryption tests.
     cargo_retry timed cargo test --locked --no-fail-fast -p footnote-search --features encryption --test encrypted_store
     cargo_retry timed cargo test --locked --no-fail-fast -p footnote-search --features encryption --lib -- store::chunk_tests::
+    cargo_retry timed cargo test --locked --no-fail-fast -p footnote-search --features encryption --lib -- store::existing_encrypted_
+    cargo_retry timed cargo test --locked --no-fail-fast -p footnote-memory --features encryption --lib
     cargo_retry timed cargo test --locked --no-fail-fast -p footnote --features encryption --test sqlcipher_rust --test personal_cli
   fi
 fi
