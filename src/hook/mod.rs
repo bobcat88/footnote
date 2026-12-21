@@ -506,6 +506,7 @@ fn extract_turn_key(v: &Value) -> Option<String> {
 struct Event {
     name: String,
     session: String,
+    has_session_id: bool,
     cwd: String,
     prompt: String,
     /// Short SHA-256 prefix of explicit host turn ID (`turn_id` / `turnId`), when supplied (#164).
@@ -556,9 +557,14 @@ impl Event {
             .unwrap_or(".")
             .to_string();
         let cwd = map(&cwd);
+        let explicit_session = ["session_id", "sessionId", "conversationId"]
+            .iter()
+            .filter_map(|k| v[k].as_str())
+            .find(|s| !s.is_empty());
         Self {
             name,
-            session: text(&["session_id", "sessionId", "conversationId"], "unknown"),
+            session: explicit_session.unwrap_or("unknown").to_string(),
+            has_session_id: explicit_session.is_some(),
             cwd,
             prompt: text(&["prompt", "userPrompt", "lastUserInput"], ""),
             turn_key: extract_turn_key(v),
@@ -897,7 +903,11 @@ fn handle_event_with_env(
         } else {
             None
         };
-    let mut st = load_session(&path);
+    let mut st = if e.has_session_id {
+        load_session(&path)
+    } else {
+        Session::default()
+    };
     st.subagent |= match env {
         Some(f) => is_subagent_event_with_env(event, e, f),
         None => is_subagent_event(event, e),
@@ -915,10 +925,11 @@ fn handle_event_with_env(
             .unwrap_or(0);
     }
     let db = s.db(state);
-    let mut sync = if matches!(
-        e.name.as_str(),
-        "SessionStart" | "UserPromptSubmit" | "PreInvocation"
-    ) {
+    let mut sync = if e.has_session_id
+        && matches!(
+            e.name.as_str(),
+            "SessionStart" | "UserPromptSubmit" | "PreInvocation"
+        ) {
         if !e.agy && !e.transcript.is_empty() && e.session != "unknown" {
             st.fix_capture
                 .get_or_insert_with(Default::default)
@@ -964,7 +975,7 @@ fn handle_event_with_env(
         _ => None,
     };
     let out = deliver_queued_request(state, e, &project, st.skill_edit_asked, st.subagent, out);
-    if !session_saved {
+    if e.has_session_id && !session_saved {
         if let Some(sync) = sync {
             sync.commit_and_save(&dir, &path, &mut st, &db)?;
         } else if e.name == "Stop" && !e.stop_active && out.is_none() {
@@ -1522,22 +1533,27 @@ fn handle_prompt_submit(cx: EventCtx<'_>) -> Result<Option<Value>> {
             }
         }
     };
-    let Some(sync_handle) = sync.take() else {
+    let allocated = if let Some(sync_handle) = sync.take() {
+        sync_handle.allocate_and_commit(
+            dir,
+            path,
+            st,
+            db,
+            &intent,
+            ceiling,
+            ceiling,
+            alloc,
+            &[],
+            true,
+            prompt_on_alloc,
+        )?
+    } else if !e.has_session_id {
+        let allocated = alloc.allocate_with_budget_excluding(ceiling, &[], false, false);
+        prompt_on_alloc(st, &allocated);
+        allocated
+    } else {
         anyhow::bail!("sync not opened for prompt event");
     };
-    let allocated = sync_handle.allocate_and_commit(
-        dir,
-        path,
-        st,
-        db,
-        &intent,
-        ceiling,
-        ceiling,
-        alloc,
-        &[],
-        true,
-        prompt_on_alloc,
-    )?;
     note_prompt_outcomes(
         env,
         &allocated,

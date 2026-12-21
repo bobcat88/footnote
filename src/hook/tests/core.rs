@@ -350,9 +350,13 @@ fn grok_aliases_and_snake_case_precedence() {
         ),
         ("Stop", "g1", "/w", true)
     );
+    let expected = format!(
+        "____t__x-{}.json",
+        &footnote_core::hash("../été:x".as_bytes())[..16]
+    );
     assert_eq!(
         session_path(Path::new("state"), "../été:x"),
-        Path::new("state").join("____t__x.json")
+        Path::new("state").join(expected)
     );
 }
 

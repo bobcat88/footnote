@@ -12,8 +12,16 @@ use std::{
 };
 
 pub(super) fn safe_session_id(id: &str) -> String {
-    id.chars()
-        .take(100)
+    let is_clean = id.len() <= 100
+        && id
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-');
+    if is_clean {
+        return id.to_string();
+    }
+    let prefix: String = id
+        .chars()
+        .take(83)
         .map(|c| {
             if c.is_ascii_alphanumeric() || c == '_' || c == '-' {
                 c
@@ -21,7 +29,10 @@ pub(super) fn safe_session_id(id: &str) -> String {
                 '_'
             }
         })
-        .collect()
+        .collect();
+    let digest = footnote_core::hash(id.as_bytes());
+    let hex16 = &digest[..16];
+    format!("{prefix}-{hex16}")
 }
 
 pub(super) fn session_path(dir: &Path, id: &str) -> PathBuf {
@@ -867,4 +878,31 @@ pub(super) fn load_session_unlocked(path: &Path) -> Session {
 pub(super) fn load_session(path: &Path) -> Session {
     let _lock = crate::session_context::lock_file_shared_if_exists(&session_lock_path(path));
     load_session_unlocked(path)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::safe_session_id;
+
+    #[test]
+    fn safe_session_id_preserves_clean_uuid() {
+        let uuid = "550e8400-e29b-41d4-a716-446655440000";
+        assert_eq!(safe_session_id(uuid), uuid);
+    }
+
+    #[test]
+    fn safe_session_id_prevents_collisions_for_special_chars_and_long_ids() {
+        let a = safe_session_id("a.b");
+        let b = safe_session_id("a/b");
+        assert_ne!(a, b);
+        assert!(a.len() <= 100 && b.len() <= 100);
+
+        let shared_prefix = "s".repeat(100);
+        let long_a = format!("{shared_prefix}-alpha-1234567890");
+        let long_b = format!("{shared_prefix}-bravo-1234567890");
+        let safe_a = safe_session_id(&long_a);
+        let safe_b = safe_session_id(&long_b);
+        assert_ne!(safe_a, safe_b);
+        assert!(safe_a.len() <= 100 && safe_b.len() <= 100);
+    }
 }
