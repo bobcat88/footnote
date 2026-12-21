@@ -388,6 +388,11 @@ fn name_of(endpoint: &str) -> Result<Name<'static>> {
     }
 }
 
+#[cfg(windows)]
+fn pipe_sddl(sid: &str) -> String {
+    format!("D:P(A;;GA;;;SY)(A;;GA;;;{sid})")
+}
+
 /// Run the daemon: accept many concurrent agents, one thread each.
 pub fn run(shared: Shared, idle: Option<Duration>) -> Result<()> {
     crate::metrics::keep_fresh();
@@ -411,7 +416,7 @@ pub fn run(shared: Shared, idle: Option<Duration>) -> Result<()> {
         use interprocess::os::windows::{
             local_socket::ListenerOptionsExt, security_descriptor::SecurityDescriptor,
         };
-        let sddl = widestring::U16CString::from_str("D:P(A;;GA;;;SY)(A;;GA;;;OW)")?;
+        let sddl = widestring::U16CString::from_str(pipe_sddl(&owner))?;
         options.security_descriptor(SecurityDescriptor::deserialize(&sddl)?)
     };
     let listener = options.create_sync().map_err(|err| {
@@ -1774,13 +1779,23 @@ mod tests {
 
     #[cfg(windows)]
     #[test]
+    fn pipe_sddl_grants_current_user_and_system_only() {
+        let sid = crate::state::current_user_sid_string().unwrap();
+        let sddl = pipe_sddl(&sid);
+        assert_eq!(sddl, format!("D:P(A;;GA;;;SY)(A;;GA;;;{sid})"));
+        assert!(!sddl.contains("S-1-3-4"));
+        assert!(!sddl.contains("S-1-5-32-544"));
+    }
+
+    #[cfg(windows)]
+    #[test]
     fn duplicate_listener_on_same_endpoint_fails_closed() {
         use interprocess::os::windows::{
             local_socket::ListenerOptionsExt, security_descriptor::SecurityDescriptor,
         };
 
         let endpoint = format!("footnote-dup-listener-test-{}", std::process::id());
-        let sddl = widestring::U16CString::from_str("D:P(A;;GA;;;SY)(A;;GA;;;OW)").unwrap();
+        let sddl = widestring::U16CString::from_str(pipe_sddl(&current_owner().unwrap())).unwrap();
         let first = ListenerOptions::new()
             .name(name_of(&endpoint).unwrap())
             .security_descriptor(SecurityDescriptor::deserialize(&sddl).unwrap())

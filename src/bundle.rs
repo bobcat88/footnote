@@ -186,9 +186,18 @@ pub fn bundle(
     let out = out
         .map(Path::to_path_buf)
         .unwrap_or_else(|| PathBuf::from(format!("{site}-{version}.fnbundle")));
-    // A consistent copy (no WAL), so the hash is of one file.
-    let snap = out.with_extension("db.part");
-    let _ = std::fs::remove_file(&snap);
+    let parent = out
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    footnote_core::no_links(&out)?;
+    footnote_core::no_links(parent)?;
+    // A consistent copy (no WAL) in a unique temp directory, so concurrent exports never collide
+    // and unrelated `<stem>.db.part` files are never touched.
+    let snap_dir = tempfile::Builder::new()
+        .prefix(".bundle-snap-")
+        .tempdir_in(parent)?;
+    let snap = snap_dir.path().join("snapshot.db");
     let c = crate::app::open(&db, false)?;
     c.execute("VACUUM INTO ?1", [snap.to_string_lossy().as_ref()])?;
     let pages: i64 = c.query_row(
@@ -223,21 +232,62 @@ pub fn bundle(
         embedding_model: model,
     };
     let mj = serde_json::to_vec_pretty(&m)?;
-    let write = || -> Result<()> {
-        let mut f = std::fs::File::create(&out)?;
-        f.write_all(MAGIC)?;
-        f.write_all(&(mj.len() as u32).to_be_bytes())?;
-        f.write_all(&mj)?;
-        f.write_all(pair.sign(&signing_payload(&mj)).as_ref())?;
-        std::io::copy(&mut std::fs::File::open(&snap)?, &mut f)?;
-        Ok(())
-    };
-    let r = write();
-    let _ = std::fs::remove_file(&snap);
-    r?;
+    ensure!(
+        mj.len() <= MAX_MANIFEST,
+        "manifest too large ({} bytes, max {MAX_MANIFEST})",
+        mj.len()
+    );
+    let sig = pair.sign(&signing_payload(&mj));
+    let mut snap_file = std::fs::File::open(&snap)?;
+    write_bundle_atomic(&out, parent, &mj, sig.as_ref(), &mut snap_file)?;
+    drop(snap_file);
+    drop(snap_dir);
     Ok(
         json!({"bundle": out, "library": site, "version": version, "pages": pages, "sha256": m.db_sha256}),
     )
+}
+
+/// Stage a signed bundle in a unique temp file in `parent`, sync it, and atomically persist it onto `out`.
+fn write_bundle_atomic(
+    out: &Path,
+    parent: &Path,
+    mj: &[u8],
+    sig: &[u8],
+    payload: &mut dyn Read,
+) -> Result<()> {
+    ensure!(
+        mj.len() <= MAX_MANIFEST,
+        "manifest too large ({} bytes, max {MAX_MANIFEST})",
+        mj.len()
+    );
+    let mj_len = u32::try_from(mj.len()).context("manifest length does not fit in u32")?;
+    let mut staged = tempfile::Builder::new()
+        .prefix(".bundle-out-")
+        .suffix(".part")
+        .tempfile_in(parent)?;
+    let write_res = (|| -> Result<()> {
+        staged.write_all(MAGIC)?;
+        staged.write_all(&mj_len.to_be_bytes())?;
+        staged.write_all(mj)?;
+        staged.write_all(sig)?;
+        std::io::copy(payload, &mut staged)?;
+        staged.flush()?;
+        staged.as_file().sync_all()?;
+        Ok(())
+    })();
+    if let Err(e) = write_res {
+        drop(staged);
+        return Err(e);
+    }
+    footnote_core::no_links(out)?;
+    crate::atomic::persist_temp(staged, out).map_err(|e| {
+        match e.downcast::<tempfile::PersistError>() {
+            Ok(failed) => {
+                anyhow::Error::from(failed.error).context(format!("replace {}", out.display()))
+            }
+            Err(e) => e,
+        }
+    })
 }
 
 /// Install a bundle from a file or an https URL. Nothing reaches the cache until every check has passed.
@@ -317,7 +367,47 @@ fn remove_db_files(db: &Path) {
     }
 }
 
+/// Hash and copy bytes from `reader` to `writer`, refusing if the stream exceeds `limit` bytes.
+fn hash_copy_limited<R: Read, W: Write>(
+    mut reader: R,
+    mut writer: W,
+    limit: u64,
+) -> Result<String> {
+    let mut hasher = footnote_core::Sha256::new();
+    let buf_len = (limit.saturating_add(1)).clamp(1, 1 << 20) as usize;
+    let mut buf = vec![0_u8; buf_len];
+    let mut total: u64 = 0;
+    loop {
+        // Read at most one byte past `limit` so overflow is caught without copying unbounded data.
+        let remaining_plus_one = (limit.saturating_add(1)).saturating_sub(total);
+        let to_read = remaining_plus_one.min(buf.len() as u64) as usize;
+        if to_read == 0 {
+            anyhow::bail!("bundle database exceeds {limit} bytes: refused");
+        }
+        let n = reader.read(&mut buf[..to_read])?;
+        if n == 0 {
+            break;
+        }
+        total = total.saturating_add(n as u64);
+        if total > limit {
+            anyhow::bail!("bundle database exceeds {limit} bytes: refused");
+        }
+        hasher.update(&buf[..n]);
+        writer.write_all(&buf[..n])?;
+    }
+    Ok(hex_lower(&hasher.finalize()))
+}
+
 fn install_file(state: &Path, file: &Path, trust: &[String]) -> Result<Value> {
+    install_file_with_limit(state, file, trust, MAX_DOWNLOAD)
+}
+
+fn install_file_with_limit(
+    state: &Path,
+    file: &Path,
+    trust: &[String],
+    max_db_bytes: u64,
+) -> Result<Value> {
     let mut f = std::fs::File::open(file).with_context(|| format!("open {}", file.display()))?;
     let mut magic = [0u8; MAGIC.len()];
     let _ = f.read_exact(&mut magic);
@@ -366,7 +456,7 @@ fn install_file(state: &Path, file: &Path, trust: &[String]) -> Result<Value> {
     let stripped = models_differ(&m.embedding_model, &machine);
     {
         let mut out = std::fs::File::create(&part)?;
-        let digest = footnote_core::hash_copy(&mut f, &mut out)?;
+        let digest = hash_copy_limited(&mut f, &mut out, max_db_bytes)?;
         drop(out);
         ensure!(
             digest == m.db_sha256,
@@ -852,5 +942,261 @@ mod tests {
             db.with_extension("lock").exists(),
             "bundle must acquire unified .lock via docs::lock_entry"
         );
+    }
+
+    #[test]
+    fn bundle_preserves_preexisting_db_part_and_rejects_oversized_and_linked_out() {
+        let tmp = tempfile::tempdir().unwrap();
+        let state = tmp.path().join("state");
+        let db = docs::cache_db_path(&state, "export-guard", "1.0.0");
+        std::fs::create_dir_all(db.parent().unwrap()).unwrap();
+        {
+            let c = crate::app::open(&db, true).unwrap();
+            docs::checkpoint_to_single_file(&c).unwrap();
+        }
+        let lic = Licence {
+            name: "MIT".into(),
+            redistributable: true,
+            url: "https://example.com".into(),
+        };
+        std::fs::write(
+            docs::licence_sidecar(&db),
+            serde_json::to_vec(&lic).unwrap(),
+        )
+        .unwrap();
+        let key_path = tmp.path().join("key.hex");
+        let _ = keygen(&key_path).unwrap();
+
+        // (a) Pre-existing report.db.part survives export to report.fnbundle.
+        let out_path = tmp.path().join("report.fnbundle");
+        let unrelated = tmp.path().join("report.db.part");
+        std::fs::write(&unrelated, b"keep-me").unwrap();
+        let _ = bundle(
+            &state,
+            "export-guard",
+            Some("1.0.0"),
+            &key_path,
+            Some(&out_path),
+        )
+        .unwrap();
+        assert!(out_path.is_file());
+        assert_eq!(std::fs::read(&unrelated).unwrap(), b"keep-me");
+
+        // (c) Symlink / junction out rejected, target untouched.
+        let target = tmp.path().join("target");
+        std::fs::create_dir_all(&target).unwrap();
+        let link = tmp.path().join("link");
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(&target, &link).unwrap();
+        #[cfg(windows)]
+        {
+            let status = std::process::Command::new("cmd")
+                .args(["/C", "mklink", "/J"])
+                .arg(&link)
+                .arg(&target)
+                .status()
+                .unwrap();
+            assert!(status.success(), "mklink /J failed: {status}");
+        }
+        let link_out = link.join("report.fnbundle");
+        assert!(
+            bundle(
+                &state,
+                "export-guard",
+                Some("1.0.0"),
+                &key_path,
+                Some(&link_out),
+            )
+            .is_err()
+        );
+        assert!(std::fs::read_dir(&target).unwrap().next().is_none());
+
+        // (b) Oversized manifest (> MAX_MANIFEST) rejected without writing or clobbering out.
+        let big_lic = Licence {
+            name: "MIT".into(),
+            redistributable: true,
+            url: format!("https://example.com/{}", "a".repeat(MAX_MANIFEST)),
+        };
+        std::fs::write(
+            docs::licence_sidecar(&db),
+            serde_json::to_vec(&big_lic).unwrap(),
+        )
+        .unwrap();
+        let fresh_out = tmp.path().join("oversized.fnbundle");
+        let err = bundle(
+            &state,
+            "export-guard",
+            Some("1.0.0"),
+            &key_path,
+            Some(&fresh_out),
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(err.contains("manifest"), "{err}");
+        assert!(!fresh_out.exists());
+
+        let existing_out = tmp.path().join("existing.fnbundle");
+        std::fs::write(&existing_out, b"existing").unwrap();
+        assert!(
+            bundle(
+                &state,
+                "export-guard",
+                Some("1.0.0"),
+                &key_path,
+                Some(&existing_out),
+            )
+            .is_err()
+        );
+        assert_eq!(std::fs::read(&existing_out).unwrap(), b"existing");
+    }
+
+    #[test]
+    fn install_file_rejects_oversized_local_bundle_before_unbounded_copy() {
+        let tmp = tempfile::tempdir().unwrap();
+        let state = tmp.path().join("state");
+        std::fs::create_dir_all(&state).unwrap();
+        let src_db = tmp.path().join("src.db");
+        {
+            let c = crate::app::open(&src_db, true).unwrap();
+            docs::checkpoint_to_single_file(&c).unwrap();
+        }
+        let db_bytes = std::fs::read(&src_db).unwrap();
+        assert!(db_bytes.len() > 1024, "test DB must exceed 1024-byte cap");
+        let db_sha256 = hex_lower(&Sha256::digest(&db_bytes));
+
+        let (kp, pk_hex) = pair();
+        let manifest = Manifest {
+            library: "oversized-local".into(),
+            version: "1.0.0".into(),
+            pages: 0,
+            db_sha256,
+            embedding_model: String::new(),
+            licence: "MIT".into(),
+            redistributable: true,
+            site_url: "https://example.com".into(),
+            indexed_unix: 1,
+            key_id: hex_lower(&Sha256::digest(kp.public_key().as_ref())[..8]),
+        };
+        let mj = serde_json::to_vec(&manifest).unwrap();
+        let sig = kp.sign(&signing_payload(&mj));
+        let bundle_path = tmp.path().join("oversized.fnbundle");
+        {
+            use std::io::Write;
+            let mut f = std::fs::File::create(&bundle_path).unwrap();
+            f.write_all(MAGIC).unwrap();
+            f.write_all(&(mj.len() as u32).to_be_bytes()).unwrap();
+            f.write_all(&mj).unwrap();
+            f.write_all(sig.as_ref()).unwrap();
+            f.write_all(&db_bytes).unwrap();
+        }
+        let err = install_file_with_limit(&state, &bundle_path, &[pk_hex], 1024)
+            .expect_err("expected oversized local bundle failure")
+            .to_string();
+        assert!(err.contains("exceeds 1024 bytes"), "{err}");
+        let db = docs::cache_db_path(&state, &manifest.library, &manifest.version);
+        assert!(!db.exists(), "oversized bundle must not install db");
+        assert!(
+            db.parent().unwrap().read_dir().unwrap().all(|entry| {
+                !entry
+                    .unwrap()
+                    .file_name()
+                    .to_string_lossy()
+                    .starts_with(".bundle-")
+            }),
+            "staging temp dir must be cleaned up"
+        );
+    }
+
+    #[test]
+    fn write_bundle_atomic_write_error_leaves_no_partial_out_or_temp_files() {
+        struct FailAfter {
+            sent: usize,
+            limit: usize,
+        }
+        impl Read for FailAfter {
+            fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+                if self.sent >= self.limit {
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::BrokenPipe,
+                        "simulated write/copy failure",
+                    ));
+                }
+                let n = buf.len().min(self.limit - self.sent);
+                buf[..n].fill(b'z');
+                self.sent += n;
+                Ok(n)
+            }
+        }
+
+        let tmp = tempfile::tempdir().unwrap();
+        let (kp, _) = pair();
+        let mj = serde_json::to_vec(&json!({"key_id": "test"})).unwrap();
+        let sig = kp.sign(&signing_payload(&mj));
+
+        let fresh_out = tmp.path().join("partial.fnbundle");
+        let mut r = FailAfter {
+            sent: 0,
+            limit: 128,
+        };
+        assert!(write_bundle_atomic(&fresh_out, tmp.path(), &mj, sig.as_ref(), &mut r).is_err());
+        assert!(!fresh_out.exists(), "must not leave partial bundle");
+
+        let existing_out = tmp.path().join("existing.fnbundle");
+        std::fs::write(&existing_out, b"keep-existing-bundle").unwrap();
+        let mut r = FailAfter {
+            sent: 0,
+            limit: 128,
+        };
+        assert!(write_bundle_atomic(&existing_out, tmp.path(), &mj, sig.as_ref(), &mut r).is_err());
+        assert_eq!(
+            std::fs::read(&existing_out).unwrap(),
+            b"keep-existing-bundle"
+        );
+
+        let leftovers: Vec<_> = std::fs::read_dir(tmp.path())
+            .unwrap()
+            .filter_map(Result::ok)
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .filter(|n| n.starts_with(".bundle-"))
+            .collect();
+        assert!(leftovers.is_empty(), "leftover temp files: {leftovers:?}");
+    }
+
+    #[test]
+    fn hash_copy_limited_stops_at_ceiling_before_writing_overflow() {
+        struct CountingRepeat {
+            read: u64,
+        }
+        impl Read for CountingRepeat {
+            fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+                buf.fill(0x5a);
+                self.read += buf.len() as u64;
+                Ok(buf.len())
+            }
+        }
+        let mut src = CountingRepeat { read: 0 };
+        let mut dst = Vec::new();
+        let err = hash_copy_limited(&mut src, &mut dst, 4096)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("exceeds 4096 bytes"), "{err}");
+        assert!(
+            src.read <= 4097,
+            "reader pulled {} bytes past 4096 cap",
+            src.read
+        );
+        assert!(
+            dst.len() <= 4096,
+            "writer received {} bytes past 4096 cap",
+            dst.len()
+        );
+        assert!(dst.is_empty(), "overflow chunk must not be written");
+
+        // Exact cap succeeds.
+        let exact = vec![0x33u8; 4096];
+        let mut exact_dst = Vec::new();
+        let digest = hash_copy_limited(exact.as_slice(), &mut exact_dst, 4096).unwrap();
+        assert_eq!(exact_dst, exact);
+        assert_eq!(digest, hex_lower(&Sha256::digest(&exact)));
     }
 }
