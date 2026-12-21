@@ -137,6 +137,7 @@ const HANDOFF_CONTEXT: &str = "CREATE TABLE IF NOT EXISTS memory_handoff_context
 const MAX_ANCHORS: usize = 20;
 const MAX_AUTO_ANCHORS: usize = 16;
 
+pub mod abstention;
 mod anchored;
 mod dates;
 mod experiment;
