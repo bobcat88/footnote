@@ -1767,4 +1767,92 @@ mod async_embed_tests {
         )
         .unwrap();
     }
+
+    #[test]
+    fn async_embed_mode_from_str_opt_defaults_and_overrides() {
+        assert_eq!(
+            AsyncEmbedMode::from_str_opt(None, AsyncEmbedMode::OptInAsync),
+            AsyncEmbedMode::OptInAsync
+        );
+        assert_eq!(
+            AsyncEmbedMode::from_str_opt(Some(""), AsyncEmbedMode::Sync),
+            AsyncEmbedMode::Sync
+        );
+        assert_eq!(
+            AsyncEmbedMode::from_str_opt(Some("unknown"), AsyncEmbedMode::OptInAsync),
+            AsyncEmbedMode::OptInAsync
+        );
+        for raw in ["async", "ASYNC", " 1 ", "true", "on"] {
+            assert_eq!(
+                AsyncEmbedMode::from_str_opt(Some(raw), AsyncEmbedMode::Sync),
+                AsyncEmbedMode::OptInAsync,
+                "raw={raw:?}"
+            );
+        }
+        for raw in ["sync", "SYNC", "0", "false", "OFF"] {
+            assert_eq!(
+                AsyncEmbedMode::from_str_opt(Some(raw), AsyncEmbedMode::OptInAsync),
+                AsyncEmbedMode::Sync,
+                "raw={raw:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn has_pending_async_embeds_is_readonly_and_tracks_queue_state() {
+        let (_dir, mut c) = test_db();
+        assert!(!has_pending_async_embeds(&c).unwrap());
+        assert!(
+            !has_table(&c, ASYNC_EMBED_QUEUE_TABLE).unwrap(),
+            "read-only check must not create async_embed_queue"
+        );
+
+        let saved = remember(
+            &mut c,
+            &json!([{"text": "pending queue probe", "kind": "fact", "scope": "p", "observed_at": "2026-12-21"}]),
+            &[],
+            "cli",
+        )
+        .unwrap();
+        let cid = saved["stored"][0]["id"].as_i64().unwrap();
+        enqueue_async_embeds(
+            &mut c,
+            &[cid],
+            &["m1".to_string()],
+            "b1",
+            &HashSet::new(),
+            AsyncEmbedConfig::default(),
+            10,
+        )
+        .unwrap();
+        assert!(has_pending_async_embeds(&c).unwrap());
+
+        c.execute(
+            "UPDATE async_embed_queue SET status = 'in_progress' WHERE chunk_id = ?1",
+            [cid],
+        )
+        .unwrap();
+        assert!(has_pending_async_embeds(&c).unwrap());
+
+        c.execute(
+            "UPDATE async_embed_queue SET status = 'completed' WHERE chunk_id = ?1",
+            [cid],
+        )
+        .unwrap();
+        assert!(!has_pending_async_embeds(&c).unwrap());
+
+        c.execute(
+            "UPDATE async_embed_queue SET status = 'failed' WHERE chunk_id = ?1",
+            [cid],
+        )
+        .unwrap();
+        assert!(!has_pending_async_embeds(&c).unwrap());
+
+        c.execute(
+            "UPDATE async_embed_queue SET status = 'cancelled' WHERE chunk_id = ?1",
+            [cid],
+        )
+        .unwrap();
+        assert!(!has_pending_async_embeds(&c).unwrap());
+    }
 }

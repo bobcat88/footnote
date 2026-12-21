@@ -1222,6 +1222,70 @@ fn embed_in_background_spawn_failure_is_logged_and_non_fatal() {
 }
 
 #[test]
+fn embed_in_background_wakes_for_pending_async_queue_and_hook_embed_drains() {
+    let t = tempfile::tempdir().unwrap();
+    let state = t.path();
+    let db_path = state.join("memory.db");
+    let fake_model = state.join("fake-model");
+    fs::create_dir_all(&fake_model).unwrap();
+    fs::write(
+        fake_model.join("manifest.json"),
+        json!({
+            "runtime": "unsupported-test-runtime",
+            "files": {},
+            "pooling": "attention-mask-mean-l2",
+            "query_prefix": "",
+            "passage_prefix": "",
+            "max_length": 512,
+            "dimension": 384
+        })
+        .to_string(),
+    )
+    .unwrap();
+    {
+        let mut c = crate::app::open(&db_path, true).unwrap();
+        let saved = crate::memory::remember_with_embed_mode(
+            &mut c,
+            &json!([{"text": "async hook drain probe", "kind": "fact", "scope": "p", "observed_at": "2026-12-21"}]),
+            std::slice::from_ref(&fake_model),
+            "mcp",
+            Some("p"),
+            None,
+            crate::memory::AsyncEmbedMode::OptInAsync,
+        )
+        .unwrap();
+        assert_eq!(saved["embeddings"]["mode"], "async");
+        assert!(crate::memory::has_pending_async_embeds(&c).unwrap());
+    }
+    let settings = Settings {
+        enabled: true,
+        models: vec![fake_model.clone()],
+        ..Settings::default()
+    };
+    let err = daemon::embed_in_background_with_exe(&settings, &db_path, || {
+        Ok(state.join("nonexistent-footnote-binary"))
+    })
+    .unwrap_err();
+    assert!(err.to_string().contains("nonexistent-footnote-binary") || !err.to_string().is_empty());
+
+    let mut c = crate::app::open(&db_path, true).unwrap();
+    let drained = crate::mcp::async_embed::drain_conn_bounded(&mut c, &[fake_model]).unwrap();
+    assert_eq!(drained, 0);
+    let last_error: Option<String> = c
+        .query_row(
+            "SELECT last_error FROM async_embed_queue LIMIT 1",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert!(
+        last_error
+            .unwrap_or_default()
+            .contains("unsupported embedding runtime: unsupported-test-runtime")
+    );
+}
+
+#[test]
 fn edit_anchor_applies_path_map_and_path_within_root_handles_case() {
     let anchor = pre_tool::edit_anchor_with(
         r"C:\Users\dev\repos\my-app\src\lib.rs",

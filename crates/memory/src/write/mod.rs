@@ -19,8 +19,8 @@ pub use async_embed::{
     ASYNC_EMBED_QUEUE_TABLE, AsyncEmbedConfig, AsyncEmbedDrainReport, AsyncEmbedEnqueueReport,
     AsyncEmbedMode, AsyncEmbedQueueCounts, async_embed_backoff_secs, async_embed_queue_counts,
     cancel_for_chunks, drain_async_embed_queue, drain_async_embed_queue_with_models,
-    enqueue_async_embeds, ensure_async_embed_queue, pending_embedding_chunks,
-    persisted_async_hints, reclaim_stale_inflight,
+    enqueue_async_embeds, ensure_async_embed_queue, has_pending_async_embeds,
+    pending_embedding_chunks, persisted_async_hints, reclaim_stale_inflight,
 };
 use async_embed::{
     cancel_for_chunks_in_tx, enqueue_error_to_json, enqueue_report_to_json, next_batch_id,

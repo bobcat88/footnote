@@ -239,6 +239,7 @@ pub(super) fn embed_in_background_with_exe(
     }
     if let Ok(ro) = crate::app::open(db, false)
         && matches!(crate::semantic::needs_rebuild(&ro, &s.models), Ok(false))
+        && matches!(crate::memory::has_pending_async_embeds(&ro), Ok(false))
     {
         return Ok(());
     }
