@@ -316,20 +316,31 @@ pub(crate) fn with_queue<T>(
     state: &Path,
     f: impl FnOnce(&mut Vec<(usize, PathBuf)>) -> T,
 ) -> Result<T> {
-    use std::io::{Read, Seek, Write};
+    with_queue_writer(state, f, crate::atomic::write_bytes_atomic)
+}
+
+fn with_queue_writer<T>(
+    state: &Path,
+    f: impl FnOnce(&mut Vec<(usize, PathBuf)>) -> T,
+    write: impl FnOnce(&Path, &[u8]) -> Result<()>,
+) -> Result<T> {
     let dir = root(state);
     let queue_path = dir.join("embed-queue");
+    let lock_path = dir.join("embed-queue.lock");
+    footnote_core::no_links(&lock_path)?;
     footnote_core::no_links(&queue_path)?;
     footnote_core::state::ensure_private_dir(&dir)?;
-    let mut file = std::fs::OpenOptions::new()
-        .read(true)
-        .write(true)
+    let lock = std::fs::OpenOptions::new()
         .create(true)
         .truncate(false)
-        .open(&queue_path)?;
-    file.lock()?; // released when `file` drops
-    let mut text = String::new();
-    file.read_to_string(&mut text)?;
+        .write(true)
+        .open(&lock_path)?;
+    lock.lock()?; // released when `lock` drops
+    let text = match std::fs::read_to_string(&queue_path) {
+        Ok(s) => s,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => String::new(),
+        Err(e) => return Err(e.into()),
+    };
     let mut q = parse_queue(&text);
     let before = q.clone();
     let out = f(&mut q);
@@ -338,9 +349,7 @@ pub(crate) fn with_queue<T>(
             .iter()
             .map(|(r, d)| format!("{r}\t{}\n", d.display()))
             .collect();
-        file.set_len(0)?;
-        file.rewind()?;
-        file.write_all(body.as_bytes())?;
+        write(&queue_path, body.as_bytes())?;
     }
     Ok(out)
 }
@@ -751,4 +760,65 @@ pub(crate) fn embed_one(
         out["paused"] = json!(true);
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn round_trip_enqueue_read_update() {
+        let tmp = tempfile::tempdir().unwrap();
+        let state = tmp.path();
+        let a = PathBuf::from("a.db");
+        let b = PathBuf::from("b.db");
+
+        assert!(read_queue(state).is_empty());
+        enqueue(state, [(2, a.clone()), (5, b.clone())]).unwrap();
+        // Duplicate enqueue does not add another entry.
+        enqueue(state, [(9, a.clone())]).unwrap();
+        assert_eq!(read_queue(state), vec![(2, a.clone()), (5, b.clone())]);
+
+        // Update rank and remove an entry.
+        with_queue(state, |q| {
+            q.retain(|e| e.1 != a);
+            q[0].0 = 7;
+        })
+        .unwrap();
+        assert_eq!(read_queue(state), vec![(7, b)]);
+    }
+
+    #[test]
+    fn atomic_rewrite_leaves_no_temp_files() {
+        let tmp = tempfile::tempdir().unwrap();
+        let state = tmp.path();
+        enqueue(state, [(1, PathBuf::from("first.db"))]).unwrap();
+        with_queue(state, |q| q.push((3, PathBuf::from("second.db")))).unwrap();
+
+        let mut names: Vec<_> = std::fs::read_dir(root(state))
+            .unwrap()
+            .filter_map(Result::ok)
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .collect();
+        names.sort();
+        assert_eq!(names, vec!["embed-queue", "embed-queue.lock"]);
+    }
+
+    #[test]
+    fn failed_rewrite_preserves_prior_queue() {
+        let tmp = tempfile::tempdir().unwrap();
+        let state = tmp.path();
+        let a = PathBuf::from("a.db");
+        let b = PathBuf::from("b.db");
+        enqueue(state, [(4, a.clone())]).unwrap();
+
+        let err = with_queue_writer(
+            state,
+            |q| q.push((9, b)),
+            |_path, _bytes| bail!("simulated write failure"),
+        )
+        .unwrap_err();
+        assert!(err.to_string().contains("simulated write failure"));
+        assert_eq!(read_queue(state), vec![(4, a)]);
+    }
 }
