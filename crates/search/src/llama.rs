@@ -296,9 +296,9 @@ pub fn verify_runtime(state: &Path) -> Result<VerifiedRuntime> {
     verify_runtime_for(state, env!("CARGO_PKG_VERSION"), host_has)
 }
 
+#[cfg(test)]
 fn is_stray_lib_name(name: &str, dll_suffix: &str, is_unix: bool) -> bool {
-    let lower = name.to_ascii_lowercase();
-    lower.ends_with(dll_suffix) || (is_unix && (lower.ends_with(".so") || lower.contains(".so.")))
+    footnote_core::plugin_verify::is_shared_lib_name(name, dll_suffix, is_unix)
 }
 fn check_runtime_policy_at(policy_file: Option<PathBuf>) -> Result<()> {
     footnote_core::plugin_verify::check_plugin_policy_at(policy_file, RUNTIME_PLUGIN_ID)
@@ -379,7 +379,7 @@ pub(crate) fn verify_runtime_for(
     // A library the receipt does not list would be loaded by ggml's module scan: refuse the folder.
     for entry in std::fs::read_dir(&dir).with_context(|| format!("read {}", dir.display()))? {
         let name = entry?.file_name().to_string_lossy().into_owned();
-        if is_stray_lib_name(&name, std::env::consts::DLL_SUFFIX, cfg!(unix)) {
+        if footnote_core::plugin_verify::is_host_shared_lib_name(&name) {
             ensure!(
                 recorded.iter().any(|(n, _)| *n == name),
                 "plugin {id} folder {} holds {name}, which its receipt does not list; not loading it",

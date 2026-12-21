@@ -189,8 +189,8 @@ class TestInstallLocal(unittest.TestCase):
             self.assertEqual(receipt["sha256"], install_local.file_sha256(state / "plugins" / "gguf-runtime" / files[0]))
             self.assertEqual([f["name"] for f in receipt["files"]], files[1:])
             self.assertIsNone(receipt["signature_key_id"])
-            # Every field of the engine's receipt (src/plugins.rs), so it reads it.
-            plugins = (Path(__file__).resolve().parent.parent / "src" / "plugins.rs").read_text(encoding="utf-8")
+            # Every field of the engine's receipt (src/plugins/receipt.rs), so it reads it.
+            plugins = (Path(__file__).resolve().parent.parent / "src" / "plugins" / "receipt.rs").read_text(encoding="utf-8")
             import re
             body = re.search(r"pub struct Receipt \{(.*?)\n\}", plugins, re.S)
             self.assertEqual(set(re.findall(r"pub (\w+):", body.group(1))), set(receipt))

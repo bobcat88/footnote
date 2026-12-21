@@ -284,8 +284,8 @@ fn restart_plan(
 /// Cleanly stop any Footnote daemon or background worker for `state`, finish any pending GPU add-on removal, and wake
 /// interrupted `docs.embed` work on the newly configured device.
 pub fn restart_workers(state: &Path) -> Result<Value> {
-    let _lock =
-        crate::plugins::change_lock(state, &crate::plugins::gpu_spec(env!("CARGO_PKG_VERSION")))?;
+    let spec = crate::plugins::gpu_spec(env!("CARGO_PKG_VERSION"));
+    let _lock = crate::plugins::change_lock(state, &spec)?;
     let workers = worker_pids(state);
     #[cfg(feature = "library")]
     let was_docs_embedding = workers
@@ -306,18 +306,13 @@ pub fn restart_workers(state: &Path) -> Result<Value> {
         }
     }
     let blocked = initially_blocked || workers_running(state);
-    let mut removed_pending = false;
-    if !blocked && footnote_search::device::gpu_persistently_disabled_in(state) {
-        let to = footnote_search::device::gpu_module_path(state);
-        if to.is_file() && std::fs::remove_file(&to).is_ok() {
-            crate::plugins::remove_hash(&to);
-            crate::plugins::forget_receipt(state, crate::plugins::GPU_VULKAN);
-            removed_pending = true;
-            if let Some(dir) = to.parent() {
-                let _ = std::fs::remove_dir(dir);
-            }
-        }
-    }
+    let had_file = spec.binary_path(state).is_file();
+    let removed_pending =
+        if !blocked && footnote_search::device::gpu_persistently_disabled_in(state) && had_file {
+            crate::plugins::remove_files(state, &spec, false)
+        } else {
+            false
+        };
     #[cfg(feature = "library")]
     let resumed_docs = !blocked
         && was_docs_embedding

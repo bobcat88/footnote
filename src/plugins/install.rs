@@ -1,0 +1,708 @@
+//! Release download, manifest verification, atomic multi-file swapping, and offline installation.
+
+use anyhow::{Context, Result, bail, ensure};
+use serde::Deserialize;
+use serde_json::Value;
+use std::path::{Path, PathBuf};
+
+use super::receipt::{
+    Installed, ReceiptFile, check_pinned, plugin_dir, read_small_file, record_hash, record_install,
+    remove_hash,
+};
+use super::spec::{
+    InstallKind, MANIFEST_FORMAT, MANIFEST_NAME, MAX_MANIFEST_BYTES, PluginSpec, USER_AGENT,
+    safe_name,
+};
+use super::{Ctx, change_lock, ensure_allowed, policy_rule};
+
+/// The release addresses of one plugin file: the file, its `.sha256` and its `.sig`.
+struct AssetLinks {
+    name: &'static str,
+    file: String,
+    sha256: String,
+    sig: String,
+    /// The size GitLab gives, when it gives one.
+    size: Option<u64>,
+}
+
+/// The release files of a plugin, and the release's signed plugin manifest.
+struct ReleaseFiles {
+    /// The main file first, then the companions.
+    assets: Vec<AssetLinks>,
+    /// The addresses of `plugins-manifest.json` and its `.sig`; `None` for a release published before the manifest.
+    manifest: Option<(String, String)>,
+}
+
+/// `plugins-manifest.json` as `scripts/plugins_manifest.py` writes it.
+#[derive(Debug, Clone, Deserialize)]
+struct Manifest {
+    format: u32,
+    version: String,
+    plugins: Vec<ManifestEntry>,
+}
+
+/// Shared release metadata and verified manifest cache across a multi-plugin upgrade batch.
+#[derive(Default)]
+pub(super) struct ReleaseCache {
+    releases: std::collections::HashMap<String, Value>,
+    manifests: std::collections::HashMap<(String, String, String), Manifest>,
+}
+
+/// One plugin file of a release.
+#[derive(Debug, Clone, Deserialize)]
+struct ManifestEntry {
+    id: String,
+    platform: String,
+    asset: String,
+    version: String,
+    abi_version: u32,
+    size: u64,
+    sha256: String,
+}
+
+fn release_files_cached(
+    release_api_url: &str,
+    spec: &PluginSpec,
+    cache: &mut ReleaseCache,
+) -> Result<ReleaseFiles> {
+    let version = &spec.version;
+    if !cache.releases.contains_key(release_api_url) {
+        let raw = crate::models::get_text(release_api_url, USER_AGENT).with_context(|| {
+            format!(
+                "could not read release v{version} on GitLab (the release or its {} may not be published yet)",
+                spec.name
+            )
+        })?;
+        let release: Value =
+            serde_json::from_str(&raw).context("GitLab release metadata is not valid JSON")?;
+        cache.releases.insert(release_api_url.to_string(), release);
+    }
+    let release = &cache.releases[release_api_url];
+    release_files_from(release, spec)
+}
+
+fn release_files_from(release: &Value, spec: &PluginSpec) -> Result<ReleaseFiles> {
+    let version = &spec.version;
+    let assets = crate::update::asset_links(release)
+        .with_context(|| format!("release v{version} has no published assets yet"))?;
+    let find = |wanted: &str| assets.iter().find(|a| a["name"].as_str() == Some(wanted));
+    let url = |asset: &Value, of: &str, what: &str| -> Result<String> {
+        let url =
+            crate::update::asset_url(asset).with_context(|| format!("{of} {what} URL missing"))?;
+        ensure!(
+            crate::signing::valid_download_url(url),
+            "unexpected download URL scheme for {of}: plugins come over HTTPS only"
+        );
+        Ok(url.to_string())
+    };
+    let mut links = Vec::new();
+    for name in spec.files() {
+        let file = find(name)
+            .with_context(|| format!("release v{version} does not publish {name} yet"))?;
+        let sha = find(&format!("{name}.sha256"))
+            .with_context(|| format!("release v{version} publishes no checksum ({name}.sha256)"))?;
+        let sig = find(&format!("{name}.sig"))
+            .with_context(|| format!("release v{version} publishes no signature ({name}.sig)"))?;
+        links.push((name, file, sha, sig));
+    }
+    let manifest = match (find(MANIFEST_NAME), find(&format!("{MANIFEST_NAME}.sig"))) {
+        (None, None) => None,
+        (Some(m), Some(s)) => Some((
+            url(m, MANIFEST_NAME, "download")?,
+            url(s, MANIFEST_NAME, "signature")?,
+        )),
+        (Some(_), None) => bail!(
+            "release v{version} publishes {MANIFEST_NAME} without its signature ({MANIFEST_NAME}.sig); nothing was downloaded"
+        ),
+        (None, Some(_)) => bail!(
+            "release v{version} publishes {MANIFEST_NAME}.sig without {MANIFEST_NAME}; nothing was downloaded"
+        ),
+    };
+    // Every address is checked before any of them is requested.
+    let assets = links
+        .into_iter()
+        .map(|(name, file, sha, sig)| {
+            Ok(AssetLinks {
+                name,
+                file: url(file, name, "download")?,
+                sha256: url(sha, name, "checksum")?,
+                sig: url(sig, name, "signature")?,
+                size: file["size"].as_u64().filter(|&s| s > 0),
+            })
+        })
+        .collect::<Result<Vec<_>>>()?;
+    Ok(ReleaseFiles { assets, manifest })
+}
+
+/// The release checksum of `name`; the main file's must be the SHA-256 pinned in the engine, when one is.
+fn fetch_checksum(url: &str, spec: &PluginSpec, name: &str) -> Result<String> {
+    let expected =
+        crate::models::parse_checksum(&crate::signing::fetch_small_text(url, USER_AGENT)?)
+            .with_context(|| format!("unreadable SHA-256 checksum for {name}"))?;
+    if let Some(pinned) = spec.pinned_sha256.filter(|_| name == spec.asset_name) {
+        ensure!(
+            expected == pinned,
+            "the release checksum of {name} ({expected}) is not the SHA-256 pinned in this engine ({pinned}); nothing was downloaded"
+        );
+    }
+    Ok(expected)
+}
+
+fn is_sha256(s: &str) -> bool {
+    s.len() == 64 && s.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+}
+
+/// Fetch the release's `plugins-manifest.json` and its `.sig`, check the signature before reading any field, then its format
+/// and version, caching verified manifests per `(manifest_url, sig_url, version)` in a batch.
+fn verified_manifest_cached(
+    (manifest_url, sig_url): &(String, String),
+    spec: &PluginSpec,
+    ctx: &Ctx,
+    cache: &mut ReleaseCache,
+) -> Result<Manifest> {
+    let key = (manifest_url.clone(), sig_url.clone(), spec.version.clone());
+    if let Some(cached) = cache.manifests.get(&key) {
+        return Ok(cached.clone());
+    }
+    let raw = crate::signing::fetch_text_with_limit(manifest_url, USER_AGENT, MAX_MANIFEST_BYTES)?;
+    let sig = crate::signing::fetch_small_text(sig_url, USER_AGENT)?;
+    let manifest_sha = footnote_core::hash(raw.as_bytes());
+    ctx.verify_asset(&sig, MANIFEST_NAME, &spec.version, &manifest_sha)
+        .with_context(|| format!("the signature of {MANIFEST_NAME} is not valid"))?;
+    let manifest: Manifest =
+        serde_json::from_str(&raw).with_context(|| format!("{MANIFEST_NAME} is not valid"))?;
+    ensure!(
+        manifest.format == MANIFEST_FORMAT,
+        "{MANIFEST_NAME} has format {}; this engine reads format {MANIFEST_FORMAT}",
+        manifest.format
+    );
+    ensure!(
+        manifest.version == spec.version,
+        "{MANIFEST_NAME} is for version {}, not {}",
+        manifest.version,
+        spec.version
+    );
+    cache.manifests.insert(key, manifest.clone());
+    Ok(manifest)
+}
+
+/// `spec`'s entry for release file `asset` in a verified manifest: there once, and in agreement with `spec` and with the signed
+/// checksum `expected`. A single-file plugin has one entry; a plugin with companions has one per file.
+fn manifest_entry(
+    manifest: &Manifest,
+    spec: &PluginSpec,
+    asset: &str,
+    expected: &str,
+) -> Result<ManifestEntry> {
+    let (id, platform) = (spec.id, spec.platform);
+    let listed: Vec<&ManifestEntry> = manifest
+        .plugins
+        .iter()
+        .filter(|e| e.id == id && e.platform == platform)
+        .collect();
+    ensure!(
+        !listed.is_empty(),
+        "{MANIFEST_NAME} lists no {id} for {platform}"
+    );
+    let entry = if spec.companions.is_empty() {
+        ensure!(
+            listed.len() == 1,
+            "{MANIFEST_NAME} lists {id} for {platform} more than once"
+        );
+        listed[0]
+    } else {
+        let named: Vec<&ManifestEntry> = listed
+            .iter()
+            .copied()
+            .filter(|e| e.asset == asset)
+            .collect();
+        ensure!(
+            named.len() <= 1,
+            "{MANIFEST_NAME} lists {asset} of {id} for {platform} more than once"
+        );
+        *named
+            .first()
+            .with_context(|| format!("{MANIFEST_NAME} lists no {asset} of {id} for {platform}"))?
+    };
+    ensure!(
+        safe_name(&entry.id) && safe_name(&entry.asset),
+        "{MANIFEST_NAME} names an unexpected plugin or file for {id}"
+    );
+    ensure!(
+        entry.asset == asset,
+        "{MANIFEST_NAME} names {} for {id}, not {asset}",
+        entry.asset
+    );
+    ensure!(
+        entry.version == spec.version,
+        "{MANIFEST_NAME} lists {id} at version {}, not {}",
+        entry.version,
+        spec.version
+    );
+    ensure!(
+        entry.abi_version == spec.abi_version,
+        "{MANIFEST_NAME} lists {id} for ABI {}; this engine needs ABI {}",
+        entry.abi_version,
+        spec.abi_version
+    );
+    ensure!(entry.size > 0, "{MANIFEST_NAME} lists {id} with no size");
+    ensure!(
+        is_sha256(&entry.sha256),
+        "{MANIFEST_NAME} lists {id} with an unreadable SHA-256"
+    );
+    ensure!(
+        entry.sha256 == expected,
+        "{MANIFEST_NAME} lists {id} with SHA-256 {}, but the release checksum is {expected}",
+        entry.sha256
+    );
+    Ok(entry.clone())
+}
+
+/// One release file whose checksum, signature and manifest entry were checked before any download.
+struct CheckedAsset<'a> {
+    links: &'a AssetLinks,
+    expected: String,
+    sig_text: String,
+    entry: Option<ManifestEntry>,
+}
+
+/// Download `spec` from its release at `release_api_url`, verify it and place it (see the module comment).
+pub(crate) fn install_release(
+    state: &Path,
+    spec: &PluginSpec,
+    release_api_url: &str,
+    ctx: &Ctx,
+) -> Result<Installed> {
+    let mut cache = ReleaseCache::default();
+    install_release_cached(state, spec, release_api_url, ctx, &mut cache)
+}
+
+pub(super) fn install_release_cached(
+    state: &Path,
+    spec: &PluginSpec,
+    release_api_url: &str,
+    ctx: &Ctx,
+    cache: &mut ReleaseCache,
+) -> Result<Installed> {
+    use crate::signing::fetch_small_text;
+    spec.validate()?;
+    ensure_allowed(spec, policy_rule(spec, ctx.policy_file.clone())?.as_ref())?;
+    let _lock = change_lock(state, spec)?;
+    ensure_idle_for_swap(state, spec)?;
+    let files = release_files_cached(release_api_url, spec, cache)?;
+    // Refuse a release whose signature does not cover a file's checksum before downloading anything.
+    let mut checked = Vec::with_capacity(files.assets.len());
+    for links in &files.assets {
+        let name = links.name;
+        let expected = fetch_checksum(&links.sha256, spec, name)?;
+        let sig_text = fetch_small_text(&links.sig, USER_AGENT)?;
+        ctx.verify_asset(&sig_text, name, &spec.version, &expected)
+            .with_context(|| {
+                format!("the signature of {name} is not valid; nothing was downloaded")
+            })?;
+        checked.push(CheckedAsset {
+            links,
+            expected,
+            sig_text,
+            entry: None,
+        });
+    }
+    // `fetch_checksum` already held the main file's checksum to a SHA-256 pinned in the engine.
+    if let Some(m) = &files.manifest {
+        let manifest =
+            verified_manifest_cached(m, spec, ctx, cache).context("nothing was downloaded")?;
+        for c in &mut checked {
+            c.entry = Some(
+                manifest_entry(&manifest, spec, c.links.name, &c.expected)
+                    .context("nothing was downloaded")?,
+            );
+        }
+    }
+    let manifest_verified = files.manifest.is_some();
+
+    let to = spec.binary_path(state);
+    let dir = to.parent().context("plugin directory")?;
+    crate::state::ensure_private_dir(dir)?;
+    // Verify and stage every file before swapping any file into the active plugin directory.
+    let mut prepared = Vec::with_capacity(checked.len());
+    let stage_res = (|| -> Result<()> {
+        for c in &checked {
+            let name = c.links.name;
+            let dest = spec.file_path(state, name);
+            let staged = dir.join(format!("{name}.staged"));
+            let part = dir.join(format!("{name}.part"));
+            let _ = std::fs::remove_file(&staged);
+            let max_bytes = match &c.entry {
+                Some(entry) => entry.size,
+                None => c.links.size.map_or(512 * 1024 * 1024, |s| {
+                    s.saturating_add(s / 10 + 1024 * 1024)
+                }),
+            };
+            let expected = c.expected.as_str();
+            let verify_file = |file: &Path, got: &str| {
+                if let Some(entry) = &c.entry {
+                    let size = std::fs::metadata(file)?.len();
+                    ensure!(
+                        size == entry.size,
+                        "{name} is {size} bytes but {MANIFEST_NAME} lists {} bytes; nothing was kept",
+                        entry.size
+                    );
+                }
+                if name == spec.asset_name {
+                    check_pinned(spec, got)?;
+                }
+                ctx.verify_asset(&c.sig_text, name, &spec.version, got)
+                    .with_context(|| {
+                        format!("the signature of {name} is not valid; nothing was kept")
+                    })
+            };
+            // Reuse an already-placed file only if it still passes every check; otherwise stage into `.staged`.
+            footnote_core::no_links(&dest)?;
+            if std::fs::symlink_metadata(&dest).is_ok_and(|m| m.is_file()) {
+                let got = crate::models::sha256_file(&dest)?;
+                if got == expected
+                    && let Ok(checked_sig) = verify_file(&dest, &got)
+                {
+                    prepared.push((
+                        name,
+                        dest,
+                        None,
+                        crate::models::Fetched {
+                            sha256: got,
+                            checked: checked_sig,
+                            cached: true,
+                        },
+                    ));
+                    continue;
+                }
+            }
+            let fetched = crate::models::fetch_verified(
+                &crate::models::VerifiedDownload {
+                    state,
+                    job_kind: spec.job_kind,
+                    label: name,
+                    url: &c.links.file,
+                    dest: &staged,
+                    part: &part,
+                    max_bytes,
+                    expected: Some(expected),
+                    remove_stale: false,
+                },
+                |got| {
+                    format!(
+                        "the SHA-256 of {name} ({got}) does not match the release checksum ({expected}); nothing was kept"
+                    )
+                },
+                verify_file,
+            )?;
+            prepared.push((name, dest, Some(staged), fetched));
+        }
+        Ok(())
+    })();
+    if let Err(err) = stage_res {
+        // Every `.staged` copy goes, the one being fetched when the error came included.
+        for c in &checked {
+            let _ = std::fs::remove_file(dir.join(format!("{}.staged", c.links.name)));
+        }
+        return Err(err);
+    }
+
+    let swaps: Vec<(PathBuf, PathBuf)> = prepared
+        .iter()
+        .filter_map(|(_, dest, staged, _)| staged.clone().map(|s| (s, dest.clone())))
+        .collect();
+    place_all(&swaps)?;
+    let mut placed = Vec::with_capacity(prepared.len());
+    for (name, dest, _, fetched) in prepared {
+        record_hash(&dest, &fetched.sha256)?;
+        placed.push((name, dest, fetched));
+    }
+    let mut placed = placed.into_iter();
+    let (_, _, main) = placed.next().context("a plugin has at least one file")?;
+    let companions = placed
+        .map(|(name, dest, f)| receipt_file(name, &dest, f.sha256))
+        .collect::<Result<Vec<_>>>()?;
+    let cached = main.cached && checked.len() == 1;
+    let done = Installed {
+        path: to.clone(),
+        sha256: main.sha256,
+        cached,
+        signature_key_id: Some(main.checked.key_id),
+        source: files.assets[0].file.clone(),
+        manifest_verified,
+        files: companions,
+    };
+    remove_strays(state, spec);
+    record_install(state, spec, &done)?;
+    Ok(done)
+}
+
+/// Refuse to swap a multi-file plugin that is already placed while a Footnote daemon or worker may hold its files: half of
+/// them replaced under a running process is a broken install.
+fn ensure_idle_for_swap(state: &Path, spec: &PluginSpec) -> Result<()> {
+    let files = spec.files();
+    if files.len() > 1
+        && files.iter().any(|n| spec.file_path(state, n).exists())
+        && crate::gpu::workers_running(state)
+    {
+        bail!(
+            "a Footnote daemon or worker is running and may hold the files of {}; stop it and try again",
+            spec.id
+        );
+    }
+    Ok(())
+}
+
+/// Rename each staged file onto its destination, in order. The file each one replaces is kept aside until all are placed; when
+/// one fails, every file already placed goes back and every staged copy is removed, so the plugin is never half swapped.
+pub(super) fn place_all(files: &[(PathBuf, PathBuf)]) -> Result<()> {
+    // (destination, where the file it replaced was moved)
+    let mut done: Vec<(&Path, Option<PathBuf>)> = Vec::with_capacity(files.len());
+    let placed = (|| -> Result<()> {
+        for (staged, dest) in files {
+            footnote_core::no_links(dest)?;
+            let mut backup = dest.as_os_str().to_owned();
+            backup.push(".bak");
+            let backup = PathBuf::from(backup);
+            let had = std::fs::symlink_metadata(dest).is_ok();
+            if had {
+                let _ = std::fs::remove_file(&backup);
+                std::fs::rename(dest, &backup).with_context(|| {
+                    format!(
+                        "could not replace {} (stop any process using it and try again)",
+                        dest.display()
+                    )
+                })?;
+            }
+            done.push((dest, had.then_some(backup)));
+            std::fs::rename(staged, dest).with_context(|| {
+                format!(
+                    "could not place {} (stop any process using it and try again)",
+                    dest.display()
+                )
+            })?;
+        }
+        Ok(())
+    })();
+    match placed {
+        Ok(()) => {
+            for (_, backup) in done {
+                if let Some(b) = backup {
+                    let _ = std::fs::remove_file(b);
+                }
+            }
+            Ok(())
+        }
+        Err(e) => {
+            for (dest, backup) in done.into_iter().rev() {
+                if let Some(b) = backup {
+                    let _ = std::fs::remove_file(dest);
+                    // lint-ignore: let-underscore-write - best-effort rollback on failed swap; original error is returned
+                    let _ = std::fs::rename(b, dest);
+                } else {
+                    let _ = std::fs::remove_file(dest);
+                }
+            }
+            for (staged, _) in files {
+                let _ = std::fs::remove_file(staged);
+            }
+            Err(e)
+        }
+    }
+}
+
+fn receipt_file(name: &str, path: &Path, sha256: String) -> Result<ReceiptFile> {
+    Ok(ReceiptFile {
+        name: name.to_string(),
+        sha256,
+        size_bytes: std::fs::metadata(path)?.len(),
+    })
+}
+
+fn is_shared_lib_name(name: &str) -> bool {
+    // Pass `is_unix = true` on every host so stray `.so`/`.so.*` libraries are also cleaned up on Windows.
+    footnote_core::plugin_verify::is_shared_lib_name(name, std::env::consts::DLL_SUFFIX, true)
+}
+
+/// Remove shared libraries a plugin's folder holds besides its own files (a CPU module chosen for another processor, #458): the
+/// GGUF runtime refuses a folder with a library its receipt does not list. Only for plugins with their own folder.
+pub(super) fn remove_strays(state: &Path, spec: &PluginSpec) {
+    if spec.install_kind != InstallKind::PluginDir {
+        return;
+    }
+    let files = spec.files();
+    let dir = plugin_dir(state, spec.id);
+    for entry in std::fs::read_dir(&dir).into_iter().flatten().flatten() {
+        let name = entry.file_name().to_string_lossy().into_owned();
+        if is_shared_lib_name(&name) && !files.contains(&name.as_str()) {
+            let path = dir.join(&name);
+            if std::fs::remove_file(&path).is_ok() {
+                remove_hash(&path);
+            }
+        }
+    }
+}
+
+// --- Install from a file (offline) ----------------------------------------------------------------------------------------
+
+pub(super) fn sibling_sig(file: &Path) -> PathBuf {
+    let mut name = file.as_os_str().to_owned();
+    name.push(".sig");
+    PathBuf::from(name)
+}
+
+/// The signature text at `path`; `None` when it is absent and was not asked for by name.
+fn read_sig(path: &Path, named: bool) -> Result<Option<String>> {
+    match std::fs::symlink_metadata(path) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound && !named => Ok(None),
+        Err(e) => Err(e).with_context(|| format!("read signature {}", path.display())),
+        Ok(_) => {
+            let bytes = read_small_file(path, crate::signing::MAX_TEXT_METADATA_BYTES)?;
+            String::from_utf8(bytes)
+                .map(Some)
+                .with_context(|| format!("signature {} is not text", path.display()))
+        }
+    }
+}
+
+/// Copy `from` into a new private file at `to`.
+fn copy_private(from: &Path, to: &Path) -> Result<()> {
+    let mut out = footnote_core::state::create_private_file_new(to)?;
+    std::io::copy(&mut std::fs::File::open(from)?, &mut out)?;
+    out.sync_all()?;
+    Ok(())
+}
+
+/// One local file checked for an offline install: its source, SHA-256 and signing key.
+struct LocalFile {
+    name: &'static str,
+    from: PathBuf,
+    sha256: String,
+    key_id: Option<String>,
+}
+
+/// Check local file `from` as release file `name` of `spec`: a regular file, the pin (main file), and a valid signature (`sig`
+/// or `<file>.sig`). Only a main file whose SHA-256 is pinned in the engine may come without a signature.
+fn check_local(
+    spec: &PluginSpec,
+    name: &'static str,
+    from: &Path,
+    sig: Option<&Path>,
+    ctx: &Ctx,
+) -> Result<LocalFile> {
+    footnote_core::no_links(from)?;
+    ensure!(
+        std::fs::symlink_metadata(from)
+            .with_context(|| format!("read {}", from.display()))?
+            .is_file(),
+        "{} is not a regular file",
+        from.display()
+    );
+    let got = crate::models::sha256_file(from)?;
+    let main = name == spec.asset_name;
+    if main {
+        check_pinned(spec, &got)?;
+    }
+    let sig_path = sig.map_or_else(|| sibling_sig(from), Path::to_path_buf);
+    let key_id = match read_sig(&sig_path, sig.is_some())? {
+        Some(text) => Some(
+            ctx.verify_asset(&text, name, &spec.version, &got)
+                .with_context(|| {
+                    format!(
+                        "the signature of {name} ({}) is not valid; nothing was installed",
+                        sig_path.display()
+                    )
+                })?
+                .key_id,
+        ),
+        None => {
+            ensure!(
+                main && spec.pinned_sha256.is_some(),
+                "no signature for {}: put {name}.sig beside it or pass --sig; nothing was installed",
+                from.display()
+            );
+            None
+        }
+    };
+    Ok(LocalFile {
+        name,
+        from: from.to_path_buf(),
+        sha256: got,
+        key_id,
+    })
+}
+
+/// Install `spec` from a local file without any network request. The file needs a valid signature (`sig`, or `<file>.sig`
+/// beside it); a plugin whose SHA-256 is pinned in the engine may come without one. A signature that is there is always
+/// checked. A plugin's other files are taken from the same folder, each with its `.sig` beside it.
+pub(crate) fn install_file(
+    state: &Path,
+    spec: &PluginSpec,
+    from: &Path,
+    sig: Option<&Path>,
+    ctx: &Ctx,
+) -> Result<Installed> {
+    spec.validate()?;
+    ensure_allowed(spec, policy_rule(spec, ctx.policy_file.clone())?.as_ref())?;
+    let _lock = change_lock(state, spec)?;
+    ensure_idle_for_swap(state, spec)?;
+    // Every file is checked before the first one is placed.
+    let mut local = vec![check_local(spec, spec.asset_name, from, sig, ctx)?];
+    let folder = from.parent().unwrap_or_else(|| Path::new("."));
+    for name in spec.companions {
+        local.push(check_local(spec, name, &folder.join(name), None, ctx)?);
+    }
+
+    let to = spec.binary_path(state);
+    let dir = to.parent().context("plugin directory")?;
+    crate::state::ensure_private_dir(dir)?;
+    // Stage and verify every `.part` copy before renaming any file into the active directory.
+    let mut staged = Vec::with_capacity(local.len());
+    let stage_res = (|| -> Result<()> {
+        for f in &local {
+            let dest = spec.file_path(state, f.name);
+            let part = dir.join(format!("{}.part", f.name));
+            let _ = std::fs::remove_file(&part);
+            copy_private(&f.from, &part)?;
+            // The copy is what gets placed: check it is still the file whose hash and signature were checked.
+            ensure!(
+                crate::models::sha256_file(&part)? == f.sha256,
+                "{} changed while it was being installed; nothing was kept",
+                f.from.display()
+            );
+            staged.push((f, part, dest));
+        }
+        Ok(())
+    })();
+    if let Err(err) = stage_res {
+        for f in &local {
+            let _ = std::fs::remove_file(dir.join(format!("{}.part", f.name)));
+        }
+        return Err(err);
+    }
+    let swaps: Vec<(PathBuf, PathBuf)> = staged
+        .iter()
+        .map(|(_, part, dest)| (part.clone(), dest.clone()))
+        .collect();
+    place_all(&swaps)?;
+    for (f, _, dest) in &staged {
+        record_hash(dest, &f.sha256)?;
+    }
+    let mut local = local.into_iter();
+    let main = local.next().context("a plugin has at least one file")?;
+    let files = local
+        .map(|f| receipt_file(f.name, &spec.file_path(state, f.name), f.sha256))
+        .collect::<Result<Vec<_>>>()?;
+    let done = Installed {
+        path: to,
+        sha256: main.sha256,
+        cached: false,
+        signature_key_id: main.key_id,
+        source: format!("file:{}", std::path::absolute(from)?.display()),
+        manifest_verified: false,
+        files,
+    };
+    remove_strays(state, spec);
+    record_install(state, spec, &done)?;
+    Ok(done)
+}
