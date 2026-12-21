@@ -1,6 +1,6 @@
 //! #353: inside WSL, `status`, `install --lean` and `gain --missed` say when an agent on the shell `PATH` is the Windows program.
 //! The Windows program is stood in for by a file that starts with `MZ`; WSL by `WSL_DISTRO_NAME`.
-use assert_cmd::Command;
+use crate::common;
 use serde_json::Value;
 use std::os::unix::fs::PermissionsExt;
 use std::path::Path;
@@ -33,17 +33,12 @@ fn env() -> Env {
 }
 
 fn run(e: &Env, wsl: bool, args: &[&str]) -> Value {
-    let mut c = Command::new(assert_cmd::cargo::cargo_bin!("footnote"));
+    let mut c = common::cli_cmd(e.state.path());
     c.env("HOME", e.home.path())
         .env("USERPROFILE", e.home.path())
         .env("CLAUDE_CONFIG_DIR", e.home.path().join(".claude"))
         .env("CODEX_HOME", e.home.path().join(".codex"))
         .env("GEMINI_HOME", e.home.path().join(".gemini"))
-        .env("FOOTNOTE_STATE_DIR", e.state.path())
-        .env(
-            "FOOTNOTE_POLICY_FILE",
-            e.state.path().join("no-policy.json"),
-        )
         .env("PATH", &e.bin)
         .args(args);
     if wsl {

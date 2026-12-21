@@ -1,5 +1,5 @@
 //! `footnote find`: one search over the products that are in the build and switched on (goal 13).
-use assert_cmd::Command;
+use crate::common;
 use serde_json::Value;
 use std::fs;
 
@@ -8,11 +8,7 @@ fn find_searches_each_switched_on_product_and_says_why_one_has_nothing() {
     // Outside the system temp folder: corpora there are deliberately not recorded.
     let t = tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR")).unwrap();
     let state = t.path().join("state");
-    let footnote = || {
-        let mut c = Command::new(assert_cmd::cargo::cargo_bin!("footnote"));
-        c.env("FOOTNOTE_STATE_DIR", &state);
-        c
-    };
+    let footnote = || common::cli_cmd(&state);
     let run = |args: &[&str]| -> Value {
         let out = footnote().args(args).output().unwrap();
         assert!(out.status.success(), "{out:?}");
@@ -128,11 +124,7 @@ fn find_searches_each_switched_on_product_and_says_why_one_has_nothing() {
 fn corpora_are_added_and_removed_by_hand() {
     let t = tempfile::tempdir().unwrap();
     let state = t.path().join("state");
-    let footnote = || {
-        let mut c = Command::new(assert_cmd::cargo::cargo_bin!("footnote"));
-        c.env("FOOTNOTE_STATE_DIR", &state);
-        c
-    };
+    let footnote = || common::cli_cmd(&state);
     let root = t.path().join("notes");
     fs::create_dir(&root).unwrap();
     fs::write(
@@ -221,8 +213,7 @@ fn mcp_recall_with_all_searches_every_library_corpus() {
     )
     .unwrap();
     let r = root.to_str().unwrap();
-    Command::new(assert_cmd::cargo::cargo_bin!("footnote"))
-        .env("FOOTNOTE_STATE_DIR", &state)
+    common::cli_cmd(&state)
         .arg("--db")
         .arg(t.path().join("k.db"))
         .args(["index", "--root", r, "--allow", r])
@@ -237,8 +228,7 @@ fn mcp_recall_with_all_searches_every_library_corpus() {
         r#"{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"footnote_recall","arguments":{"query":"checkpoint latency","all":true}}}"#,
         "\n",
     );
-    let out = Command::new(assert_cmd::cargo::cargo_bin!("footnote"))
-        .env("FOOTNOTE_STATE_DIR", &state)
+    let out = common::cli_cmd(&state)
         .env("FOOTNOTE_NO_LIVE_FETCH", "1")
         .arg("--db")
         .arg(state.join("memory.db"))
@@ -261,9 +251,8 @@ fn the_library_answers_with_the_best_hits_of_all_its_corpora_at_most_limit() {
     let t = tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR")).unwrap();
     let state = t.path().join("state");
     let footnote = || {
-        let mut c = Command::new(assert_cmd::cargo::cargo_bin!("footnote"));
-        c.env("FOOTNOTE_STATE_DIR", &state)
-            .env("FOOTNOTE_NO_LIVE_FETCH", "1");
+        let mut c = common::cli_cmd(&state);
+        c.env("FOOTNOTE_NO_LIVE_FETCH", "1");
         c
     };
     for n in 0..4 {
@@ -340,11 +329,7 @@ fn the_library_answers_with_the_best_hits_of_all_its_corpora_at_most_limit() {
 fn corpora_add_rejects_arbitrary_sqlite_non_sqlite_and_fnbundle_without_mutating() {
     let t = tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR")).unwrap();
     let state = t.path().join("state");
-    let footnote = || {
-        let mut c = Command::new(assert_cmd::cargo::cargo_bin!("footnote"));
-        c.env("FOOTNOTE_STATE_DIR", &state);
-        c
-    };
+    let footnote = || common::cli_cmd(&state);
 
     let text_db = t.path().join("notes.db");
     fs::write(&text_db, b"not a sqlite file at all").unwrap();
@@ -399,9 +384,8 @@ fn corpora_index_indexes_local_folders_offline_disambiguates_and_rejects_empty()
     let t = tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR")).unwrap();
     let state = t.path().join("state");
     let footnote = || {
-        let mut c = Command::new(assert_cmd::cargo::cargo_bin!("footnote"));
-        c.env("FOOTNOTE_STATE_DIR", &state)
-            .env("FOOTNOTE_NO_LIVE_FETCH", "1");
+        let mut c = common::cli_cmd(&state);
+        c.env("FOOTNOTE_NO_LIVE_FETCH", "1");
         c
     };
 
@@ -508,11 +492,7 @@ fn disabling_crawler_blocks_online_crawl_refresh_and_auto_yes_while_offline_work
     };
     let t = tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR")).unwrap();
     let state = t.path().join("state");
-    let footnote = || {
-        let mut c = Command::new(assert_cmd::cargo::cargo_bin!("footnote"));
-        c.env("FOOTNOTE_STATE_DIR", &state);
-        c
-    };
+    let footnote = || common::cli_cmd(&state);
 
     // Loopback HTTP trap: must receive zero requests while `library.crawler_enabled = false`.
     let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
@@ -674,9 +654,8 @@ fn index_without_db_uses_default_custom_and_policy_corpora_dir_and_blocks_escape
     let state = t.path().join("state");
     let policy = t.path().join("policy.json");
     let footnote = || {
-        let mut c = Command::new(assert_cmd::cargo::cargo_bin!("footnote"));
-        c.env("FOOTNOTE_STATE_DIR", &state)
-            .env("FOOTNOTE_POLICY_FILE", &policy);
+        let mut c = common::cli_cmd(&state);
+        c.env("FOOTNOTE_POLICY_FILE", &policy);
         c
     };
 
@@ -821,7 +800,7 @@ fn index_without_db_uses_default_custom_and_policy_corpora_dir_and_blocks_escape
     {
         // cmd reads `/x` in a forward-slash path as a switch, so use backslashes.
         let win = |p: &std::path::Path| p.to_string_lossy().replace('/', "\\");
-        let out = Command::new("cmd")
+        let out = std::process::Command::new("cmd")
             .args(["/C", "mklink", "/J", &win(&junction), &win(&link_outside)])
             .output()
             .unwrap();

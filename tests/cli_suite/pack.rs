@@ -3,19 +3,13 @@
 //! Every test isolates state via `FOOTNOTE_STATE_DIR` inside a `tempfile::TempDir` and never
 //! touches `%LOCALAPPDATA%\footnote`.
 
-use assert_cmd::Command;
 use serde_json::{Value, json};
 use std::{fs, path::Path, time::Duration};
 
 use crate::common;
 
 fn run_raw(state: &Path, args: &[&str]) -> std::process::Output {
-    Command::new(assert_cmd::cargo::cargo_bin!("footnote"))
-        .env("FOOTNOTE_STATE_DIR", state)
-        .env("FOOTNOTE_POLICY_FILE", state.join("no-policy.json"))
-        .env_remove("GIT_DIR")
-        .env_remove("GIT_WORK_TREE")
-        .env_remove("GIT_INDEX_FILE")
+    common::cli_cmd(state)
         .args(args)
         .timeout(Duration::from_secs(120))
         .output()
@@ -43,9 +37,7 @@ fn run_json(state: &Path, args: &[&str]) -> Value {
 
 #[cfg(feature = "memory")]
 fn remember(state: &Path, db: &Path, memories: Value) -> Value {
-    let out = Command::new(assert_cmd::cargo::cargo_bin!("footnote"))
-        .env("FOOTNOTE_STATE_DIR", state)
-        .env("FOOTNOTE_POLICY_FILE", state.join("no-policy.json"))
+    let out = common::cli_cmd(state)
         .arg("--db")
         .arg(db)
         .args(["remember"])
@@ -490,9 +482,7 @@ fn mcp_footnote_pack_helper_returns_deterministic_bounded_packet_without_bloatin
         }}),
     ];
     let stdin_payload: String = requests.iter().map(|v| format!("{v}\n")).collect();
-    let out = Command::new(assert_cmd::cargo::cargo_bin!("footnote"))
-        .env("FOOTNOTE_STATE_DIR", &state)
-        .env("FOOTNOTE_POLICY_FILE", state.join("no-policy.json"))
+    let out = common::cli_cmd(&state)
         .arg("--db")
         .arg(&mem_db)
         .args(["serve", "--mcp"])

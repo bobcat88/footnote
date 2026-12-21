@@ -1,11 +1,9 @@
-use assert_cmd::Command;
+use crate::common;
 use serde_json::Value;
 use std::{fs, path::Path, time::Duration};
 
 fn footnote(state: &Path, args: &[&str]) -> Value {
-    let out = Command::new(assert_cmd::cargo::cargo_bin!("footnote"))
-        .env("FOOTNOTE_STATE_DIR", state)
-        .env("FOOTNOTE_POLICY_FILE", state.join("no-policy.json"))
+    let out = common::cli_cmd(state)
         .args(args)
         .timeout(Duration::from_secs(120))
         .output()

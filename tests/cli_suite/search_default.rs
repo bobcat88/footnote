@@ -1,15 +1,12 @@
-use crate::support;
+use crate::{common, support};
 
-use assert_cmd::Command;
 use serde_json::Value;
 use std::{fs, path::Path};
 
 const MINILM: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/artifacts/models/minilm");
 
 fn footnote(state: &Path, db: &Path, args: &[&str]) -> std::process::Output {
-    Command::new(assert_cmd::cargo::cargo_bin!("footnote"))
-        .env("FOOTNOTE_STATE_DIR", state)
-        .env("FOOTNOTE_POLICY_FILE", state.join("no-policy.json"))
+    common::cli_cmd(state)
         .arg("--db")
         .arg(db)
         .args(args)

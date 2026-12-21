@@ -1,4 +1,3 @@
-use assert_cmd::Command;
 use serde_json::{Value, json};
 use std::{ffi::OsString, fs, path::Path, time::Duration};
 
@@ -13,10 +12,8 @@ fn path_without_indexers() -> &'static OsString {
 /// output: a command that failed silently used to surface later as an unrelated error, such as `memory-list` reporting
 /// "unable to open database file" after `remember` had not created the database (#320).
 fn footnote(state: &Path, args: &[&str], stdin: Option<Value>) -> Value {
-    let mut c = Command::new(assert_cmd::cargo::cargo_bin!("footnote"));
-    c.env("FOOTNOTE_STATE_DIR", state)
-        .env("FOOTNOTE_POLICY_FILE", state.join("no-policy.json"))
-        .env("PATH", path_without_indexers())
+    let mut c = crate::common::cli_cmd(state);
+    c.env("PATH", path_without_indexers())
         .args(args)
         // Only a guard against a hang: under parallel cold builds starting one process has taken over 10 s (#320).
         .timeout(Duration::from_secs(120));

@@ -1,4 +1,4 @@
-use assert_cmd::Command;
+use crate::common;
 use serde_json::Value;
 use std::fs;
 use std::path::Path;
@@ -13,13 +13,8 @@ const SCRUB_GIT_ENV: [&str; 4] = [
 ];
 
 fn run_readiness(state: &Path, cwd: &Path, args: &[&str]) -> std::process::Output {
-    let mut cmd = Command::new(assert_cmd::cargo::cargo_bin!("footnote"));
-    for key in SCRUB_GIT_ENV {
-        cmd.env_remove(key);
-    }
+    let mut cmd = common::cli_cmd(state);
     cmd.current_dir(cwd)
-        .env("FOOTNOTE_STATE_DIR", state)
-        .env("FOOTNOTE_POLICY_FILE", state.join("no-policy.json"))
         .arg("readiness")
         .args(args)
         .timeout(Duration::from_secs(120))
@@ -186,13 +181,7 @@ fn readiness_uses_existing_code_graph_for_function_size_bounded() {
         "def short_fn():\n    x = 1\n    return x\n",
     );
 
-    let mut index_short_cmd = Command::new(assert_cmd::cargo::cargo_bin!("footnote"));
-    for key in SCRUB_GIT_ENV {
-        index_short_cmd.env_remove(key);
-    }
-    let index_short = index_short_cmd
-        .env("FOOTNOTE_STATE_DIR", &state)
-        .env("FOOTNOTE_POLICY_FILE", state.join("no-policy.json"))
+    let index_short = common::cli_cmd(&state)
         .args(["code-index"])
         .arg(&proj)
         .timeout(Duration::from_secs(120))
@@ -224,13 +213,7 @@ fn readiness_uses_existing_code_graph_for_function_size_bounded() {
     }
     write_file(&proj, "app.py", &long_src);
 
-    let mut index_long_cmd = Command::new(assert_cmd::cargo::cargo_bin!("footnote"));
-    for key in SCRUB_GIT_ENV {
-        index_long_cmd.env_remove(key);
-    }
-    let index_long = index_long_cmd
-        .env("FOOTNOTE_STATE_DIR", &state)
-        .env("FOOTNOTE_POLICY_FILE", state.join("no-policy.json"))
+    let index_long = common::cli_cmd(&state)
         .args(["code-index"])
         .arg(&proj)
         .timeout(Duration::from_secs(120))
