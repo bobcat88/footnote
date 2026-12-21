@@ -41,10 +41,34 @@ struct Manifest {
     plugins: Vec<ManifestEntry>,
 }
 
-/// Shared release metadata and verified manifest cache across a multi-plugin upgrade batch.
+/// Source from which a plugin release's files and manifest are fetched.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) enum ReleaseSource {
+    Api(String),
+    DirectBase(String),
+}
+
+fn default_release_sources(release_api_url: &str) -> Vec<ReleaseSource> {
+    let mut sources = vec![ReleaseSource::Api(release_api_url.to_string())];
+    if let Some(gh_api) = crate::update::github_mirror_api_url(release_api_url) {
+        sources.push(ReleaseSource::Api(gh_api));
+    }
+    if let Some(gh_dl) = crate::update::github_direct_download_base(release_api_url) {
+        sources.push(ReleaseSource::DirectBase(gh_dl));
+    }
+    sources
+}
+
+enum AttemptError {
+    Transport(anyhow::Error),
+    Fatal(anyhow::Error),
+}
+
+/// Shared release metadata, failed API cache, and verified manifest cache across a multi-plugin upgrade batch.
 #[derive(Default)]
 pub(super) struct ReleaseCache {
     releases: std::collections::HashMap<String, Value>,
+    failed_apis: std::collections::HashMap<String, String>,
     manifests: std::collections::HashMap<(String, String, String), Manifest>,
 }
 
@@ -60,49 +84,118 @@ struct ManifestEntry {
     sha256: String,
 }
 
+fn map_fetch_err(err: anyhow::Error) -> AttemptError {
+    if crate::update::is_transport_fetch_err(&err) {
+        AttemptError::Transport(err)
+    } else {
+        AttemptError::Fatal(err)
+    }
+}
+
 fn release_files_cached(
     release_api_url: &str,
     spec: &PluginSpec,
     cache: &mut ReleaseCache,
-) -> Result<ReleaseFiles> {
+) -> std::result::Result<ReleaseFiles, AttemptError> {
     let version = &spec.version;
+    if let Some(prev) = cache.failed_apis.get(release_api_url) {
+        return Err(AttemptError::Transport(anyhow::anyhow!("{prev}")));
+    }
     if !cache.releases.contains_key(release_api_url) {
-        let raw = crate::models::get_text(release_api_url, USER_AGENT).with_context(|| {
+        let raw = match crate::models::get_text(release_api_url, USER_AGENT).with_context(|| {
             format!(
-                "could not read release v{version} on GitLab (the release or its {} may not be published yet)",
+                "could not read release v{version} from {release_api_url} (the release or its {} may not be published yet)",
                 spec.name
             )
-        })?;
+        }) {
+            Ok(raw) => raw,
+            Err(err) => {
+                if crate::update::is_transport_fetch_err(&err) {
+                    cache
+                        .failed_apis
+                        .insert(release_api_url.to_string(), format!("{err:#}"));
+                    return Err(AttemptError::Transport(err));
+                }
+                return Err(AttemptError::Fatal(err));
+            }
+        };
         let release: Value =
-            serde_json::from_str(&raw).context("GitLab release metadata is not valid JSON")?;
+            match serde_json::from_str(&raw).context("release metadata is not valid JSON") {
+                Ok(v) => v,
+                Err(err) => {
+                    cache
+                        .failed_apis
+                        .insert(release_api_url.to_string(), format!("{err:#}"));
+                    return Err(AttemptError::Transport(err));
+                }
+            };
         cache.releases.insert(release_api_url.to_string(), release);
     }
     let release = &cache.releases[release_api_url];
     release_files_from(release, spec)
 }
 
-fn release_files_from(release: &Value, spec: &PluginSpec) -> Result<ReleaseFiles> {
+fn direct_release_files(
+    base_url: &str,
+    spec: &PluginSpec,
+) -> std::result::Result<ReleaseFiles, AttemptError> {
+    let base = base_url.trim_end_matches('/');
+    let checked = |url: String, of: &str| -> std::result::Result<String, AttemptError> {
+        if !crate::signing::valid_download_url(&url) {
+            return Err(AttemptError::Fatal(anyhow::anyhow!(
+                "unexpected download URL scheme for {of}: plugins come over HTTPS only"
+            )));
+        }
+        Ok(url)
+    };
+    let mut assets = Vec::new();
+    for name in spec.files() {
+        assets.push(AssetLinks {
+            name,
+            file: checked(format!("{base}/{name}"), name)?,
+            sha256: checked(format!("{base}/{name}.sha256"), name)?,
+            sig: checked(format!("{base}/{name}.sig"), name)?,
+            size: None,
+        });
+    }
+    let manifest = Some((
+        checked(format!("{base}/{MANIFEST_NAME}"), MANIFEST_NAME)?,
+        checked(format!("{base}/{MANIFEST_NAME}.sig"), MANIFEST_NAME)?,
+    ));
+    Ok(ReleaseFiles { assets, manifest })
+}
+
+fn release_files_from(
+    release: &Value,
+    spec: &PluginSpec,
+) -> std::result::Result<ReleaseFiles, AttemptError> {
     let version = &spec.version;
     let assets = crate::update::asset_links(release)
-        .with_context(|| format!("release v{version} has no published assets yet"))?;
+        .with_context(|| format!("release v{version} has no published assets yet"))
+        .map_err(AttemptError::Transport)?;
     let find = |wanted: &str| assets.iter().find(|a| a["name"].as_str() == Some(wanted));
-    let url = |asset: &Value, of: &str, what: &str| -> Result<String> {
-        let url =
-            crate::update::asset_url(asset).with_context(|| format!("{of} {what} URL missing"))?;
-        ensure!(
-            crate::signing::valid_download_url(url),
-            "unexpected download URL scheme for {of}: plugins come over HTTPS only"
-        );
+    let url = |asset: &Value, of: &str, what: &str| -> std::result::Result<String, AttemptError> {
+        let url = crate::update::asset_url(asset)
+            .with_context(|| format!("{of} {what} URL missing"))
+            .map_err(AttemptError::Transport)?;
+        if !crate::signing::valid_download_url(url) {
+            return Err(AttemptError::Fatal(anyhow::anyhow!(
+                "unexpected download URL scheme for {of}: plugins come over HTTPS only"
+            )));
+        }
         Ok(url.to_string())
     };
     let mut links = Vec::new();
     for name in spec.files() {
         let file = find(name)
-            .with_context(|| format!("release v{version} does not publish {name} yet"))?;
+            .with_context(|| format!("release v{version} does not publish {name} yet"))
+            .map_err(AttemptError::Transport)?;
         let sha = find(&format!("{name}.sha256"))
-            .with_context(|| format!("release v{version} publishes no checksum ({name}.sha256)"))?;
+            .with_context(|| format!("release v{version} publishes no checksum ({name}.sha256)"))
+            .map_err(AttemptError::Transport)?;
         let sig = find(&format!("{name}.sig"))
-            .with_context(|| format!("release v{version} publishes no signature ({name}.sig)"))?;
+            .with_context(|| format!("release v{version} publishes no signature ({name}.sig)"))
+            .map_err(AttemptError::Transport)?;
         links.push((name, file, sha, sig));
     }
     let manifest = match (find(MANIFEST_NAME), find(&format!("{MANIFEST_NAME}.sig"))) {
@@ -111,12 +204,16 @@ fn release_files_from(release: &Value, spec: &PluginSpec) -> Result<ReleaseFiles
             url(m, MANIFEST_NAME, "download")?,
             url(s, MANIFEST_NAME, "signature")?,
         )),
-        (Some(_), None) => bail!(
-            "release v{version} publishes {MANIFEST_NAME} without its signature ({MANIFEST_NAME}.sig); nothing was downloaded"
-        ),
-        (None, Some(_)) => bail!(
-            "release v{version} publishes {MANIFEST_NAME}.sig without {MANIFEST_NAME}; nothing was downloaded"
-        ),
+        (Some(_), None) => {
+            return Err(AttemptError::Fatal(anyhow::anyhow!(
+                "release v{version} publishes {MANIFEST_NAME} without its signature ({MANIFEST_NAME}.sig); nothing was downloaded"
+            )));
+        }
+        (None, Some(_)) => {
+            return Err(AttemptError::Fatal(anyhow::anyhow!(
+                "release v{version} publishes {MANIFEST_NAME}.sig without {MANIFEST_NAME}; nothing was downloaded"
+            )));
+        }
     };
     // Every address is checked before any of them is requested.
     let assets = links
@@ -130,20 +227,26 @@ fn release_files_from(release: &Value, spec: &PluginSpec) -> Result<ReleaseFiles
                 size: file["size"].as_u64().filter(|&s| s > 0),
             })
         })
-        .collect::<Result<Vec<_>>>()?;
+        .collect::<std::result::Result<Vec<_>, AttemptError>>()?;
     Ok(ReleaseFiles { assets, manifest })
 }
 
 /// The release checksum of `name`; the main file's must be the SHA-256 pinned in the engine, when one is.
-fn fetch_checksum(url: &str, spec: &PluginSpec, name: &str) -> Result<String> {
-    let expected =
-        crate::models::parse_checksum(&crate::signing::fetch_small_text(url, USER_AGENT)?)
-            .with_context(|| format!("unreadable SHA-256 checksum for {name}"))?;
-    if let Some(pinned) = spec.pinned_sha256.filter(|_| name == spec.asset_name) {
-        ensure!(
-            expected == pinned,
+fn fetch_checksum(
+    url: &str,
+    spec: &PluginSpec,
+    name: &str,
+) -> std::result::Result<String, AttemptError> {
+    let raw = crate::signing::fetch_small_text(url, USER_AGENT).map_err(map_fetch_err)?;
+    let expected = crate::models::parse_checksum(&raw)
+        .with_context(|| format!("unreadable SHA-256 checksum for {name}"))
+        .map_err(AttemptError::Fatal)?;
+    if let Some(pinned) = spec.pinned_sha256.filter(|_| name == spec.asset_name)
+        && expected != pinned
+    {
+        return Err(AttemptError::Fatal(anyhow::anyhow!(
             "the release checksum of {name} ({expected}) is not the SHA-256 pinned in this engine ({pinned}); nothing was downloaded"
-        );
+        )));
     }
     Ok(expected)
 }
@@ -159,29 +262,34 @@ fn verified_manifest_cached(
     spec: &PluginSpec,
     ctx: &Ctx,
     cache: &mut ReleaseCache,
-) -> Result<Manifest> {
+) -> std::result::Result<Manifest, AttemptError> {
     let key = (manifest_url.clone(), sig_url.clone(), spec.version.clone());
     if let Some(cached) = cache.manifests.get(&key) {
         return Ok(cached.clone());
     }
-    let raw = crate::signing::fetch_text_with_limit(manifest_url, USER_AGENT, MAX_MANIFEST_BYTES)?;
-    let sig = crate::signing::fetch_small_text(sig_url, USER_AGENT)?;
+    let raw = crate::signing::fetch_text_with_limit(manifest_url, USER_AGENT, MAX_MANIFEST_BYTES)
+        .map_err(map_fetch_err)?;
+    let sig = crate::signing::fetch_small_text(sig_url, USER_AGENT).map_err(map_fetch_err)?;
     let manifest_sha = footnote_core::hash(raw.as_bytes());
     ctx.verify_asset(&sig, MANIFEST_NAME, &spec.version, &manifest_sha)
-        .with_context(|| format!("the signature of {MANIFEST_NAME} is not valid"))?;
-    let manifest: Manifest =
-        serde_json::from_str(&raw).with_context(|| format!("{MANIFEST_NAME} is not valid"))?;
-    ensure!(
-        manifest.format == MANIFEST_FORMAT,
-        "{MANIFEST_NAME} has format {}; this engine reads format {MANIFEST_FORMAT}",
-        manifest.format
-    );
-    ensure!(
-        manifest.version == spec.version,
-        "{MANIFEST_NAME} is for version {}, not {}",
-        manifest.version,
-        spec.version
-    );
+        .with_context(|| format!("the signature of {MANIFEST_NAME} is not valid"))
+        .map_err(AttemptError::Fatal)?;
+    let manifest: Manifest = serde_json::from_str(&raw)
+        .with_context(|| format!("{MANIFEST_NAME} is not valid"))
+        .map_err(AttemptError::Fatal)?;
+    if manifest.format != MANIFEST_FORMAT {
+        return Err(AttemptError::Fatal(anyhow::anyhow!(
+            "{MANIFEST_NAME} has format {}; this engine reads format {MANIFEST_FORMAT}",
+            manifest.format
+        )));
+    }
+    if manifest.version != spec.version {
+        return Err(AttemptError::Fatal(anyhow::anyhow!(
+            "{MANIFEST_NAME} is for version {}, not {}",
+            manifest.version,
+            spec.version
+        )));
+    }
     cache.manifests.insert(key, manifest.clone());
     Ok(manifest)
 }
@@ -284,22 +392,63 @@ pub(super) fn install_release_cached(
     ctx: &Ctx,
     cache: &mut ReleaseCache,
 ) -> Result<Installed> {
-    use crate::signing::fetch_small_text;
+    let sources = default_release_sources(release_api_url);
+    install_release_with_sources(state, spec, &sources, ctx, cache)
+}
+
+pub(super) fn install_release_with_sources(
+    state: &Path,
+    spec: &PluginSpec,
+    sources: &[ReleaseSource],
+    ctx: &Ctx,
+    cache: &mut ReleaseCache,
+) -> Result<Installed> {
     spec.validate()?;
     ensure_allowed(spec, policy_rule(spec, ctx.policy_file.clone())?.as_ref())?;
     let _lock = change_lock(state, spec)?;
     ensure_idle_for_swap(state, spec)?;
-    let files = release_files_cached(release_api_url, spec, cache)?;
+    let mut errors = Vec::new();
+    for source in sources {
+        match install_from_source(state, spec, source, ctx, cache) {
+            Ok(done) => return Ok(done),
+            Err(AttemptError::Fatal(err)) => return Err(err),
+            Err(AttemptError::Transport(err)) => errors.push(format!("{err:#}")),
+        }
+    }
+    if errors.len() == 1 {
+        bail!("{}", errors.remove(0));
+    }
+    bail!(
+        "could not install {} v{} from any release source: {}",
+        spec.id,
+        spec.version,
+        errors.join(" | ")
+    );
+}
+
+fn install_from_source(
+    state: &Path,
+    spec: &PluginSpec,
+    source: &ReleaseSource,
+    ctx: &Ctx,
+    cache: &mut ReleaseCache,
+) -> std::result::Result<Installed, AttemptError> {
+    use crate::signing::fetch_small_text;
+    let files = match source {
+        ReleaseSource::Api(url) => release_files_cached(url, spec, cache)?,
+        ReleaseSource::DirectBase(base) => direct_release_files(base, spec)?,
+    };
     // Refuse a release whose signature does not cover a file's checksum before downloading anything.
     let mut checked = Vec::with_capacity(files.assets.len());
     for links in &files.assets {
         let name = links.name;
         let expected = fetch_checksum(&links.sha256, spec, name)?;
-        let sig_text = fetch_small_text(&links.sig, USER_AGENT)?;
+        let sig_text = fetch_small_text(&links.sig, USER_AGENT).map_err(map_fetch_err)?;
         ctx.verify_asset(&sig_text, name, &spec.version, &expected)
             .with_context(|| {
                 format!("the signature of {name} is not valid; nothing was downloaded")
-            })?;
+            })
+            .map_err(AttemptError::Fatal)?;
         checked.push(CheckedAsset {
             links,
             expected,
@@ -309,22 +458,31 @@ pub(super) fn install_release_cached(
     }
     // `fetch_checksum` already held the main file's checksum to a SHA-256 pinned in the engine.
     if let Some(m) = &files.manifest {
-        let manifest =
-            verified_manifest_cached(m, spec, ctx, cache).context("nothing was downloaded")?;
+        let manifest = verified_manifest_cached(m, spec, ctx, cache).map_err(|e| match e {
+            AttemptError::Transport(err) => {
+                AttemptError::Transport(err.context("nothing was downloaded"))
+            }
+            AttemptError::Fatal(err) => AttemptError::Fatal(err.context("nothing was downloaded")),
+        })?;
         for c in &mut checked {
             c.entry = Some(
                 manifest_entry(&manifest, spec, c.links.name, &c.expected)
-                    .context("nothing was downloaded")?,
+                    .context("nothing was downloaded")
+                    .map_err(AttemptError::Fatal)?,
             );
         }
     }
     let manifest_verified = files.manifest.is_some();
 
     let to = spec.binary_path(state);
-    let dir = to.parent().context("plugin directory")?;
-    crate::state::ensure_private_dir(dir)?;
+    let dir = to
+        .parent()
+        .context("plugin directory")
+        .map_err(AttemptError::Fatal)?;
+    crate::state::ensure_private_dir(dir).map_err(AttemptError::Fatal)?;
     // Verify and stage every file before swapping any file into the active plugin directory.
     let mut prepared = Vec::with_capacity(checked.len());
+    let integrity_failed = std::cell::Cell::new(false);
     let stage_res = (|| -> Result<()> {
         for c in &checked {
             let name = c.links.name;
@@ -342,19 +500,29 @@ pub(super) fn install_release_cached(
             let verify_file = |file: &Path, got: &str| {
                 if let Some(entry) = &c.entry {
                     let size = std::fs::metadata(file)?.len();
-                    ensure!(
-                        size == entry.size,
-                        "{name} is {size} bytes but {MANIFEST_NAME} lists {} bytes; nothing was kept",
-                        entry.size
-                    );
+                    if size != entry.size {
+                        integrity_failed.set(true);
+                        bail!(
+                            "{name} is {size} bytes but {MANIFEST_NAME} lists {} bytes; nothing was kept",
+                            entry.size
+                        );
+                    }
                 }
-                if name == spec.asset_name {
-                    check_pinned(spec, got)?;
+                if name == spec.asset_name
+                    && let Err(err) = check_pinned(spec, got)
+                {
+                    integrity_failed.set(true);
+                    return Err(err);
                 }
-                ctx.verify_asset(&c.sig_text, name, &spec.version, got)
+                let res = ctx
+                    .verify_asset(&c.sig_text, name, &spec.version, got)
                     .with_context(|| {
                         format!("the signature of {name} is not valid; nothing was kept")
-                    })
+                    });
+                if res.is_err() {
+                    integrity_failed.set(true);
+                }
+                res
             };
             // Reuse an already-placed file only if it still passes every check; otherwise stage into `.staged`.
             footnote_core::no_links(&dest)?;
@@ -389,6 +557,7 @@ pub(super) fn install_release_cached(
                     remove_stale: false,
                 },
                 |got| {
+                    integrity_failed.set(true);
                     format!(
                         "the SHA-256 of {name} ({got}) does not match the release checksum ({expected}); nothing was kept"
                     )
@@ -404,24 +573,31 @@ pub(super) fn install_release_cached(
         for c in &checked {
             let _ = std::fs::remove_file(dir.join(format!("{}.staged", c.links.name)));
         }
-        return Err(err);
+        if integrity_failed.get() || !crate::update::is_transport_fetch_err(&err) {
+            return Err(AttemptError::Fatal(err));
+        }
+        return Err(AttemptError::Transport(err));
     }
 
     let swaps: Vec<(PathBuf, PathBuf)> = prepared
         .iter()
         .filter_map(|(_, dest, staged, _)| staged.clone().map(|s| (s, dest.clone())))
         .collect();
-    place_all(&swaps)?;
+    place_all(&swaps).map_err(AttemptError::Fatal)?;
     let mut placed = Vec::with_capacity(prepared.len());
     for (name, dest, _, fetched) in prepared {
-        record_hash(&dest, &fetched.sha256)?;
+        record_hash(&dest, &fetched.sha256).map_err(AttemptError::Fatal)?;
         placed.push((name, dest, fetched));
     }
     let mut placed = placed.into_iter();
-    let (_, _, main) = placed.next().context("a plugin has at least one file")?;
+    let (_, _, main) = placed
+        .next()
+        .context("a plugin has at least one file")
+        .map_err(AttemptError::Fatal)?;
     let companions = placed
         .map(|(name, dest, f)| receipt_file(name, &dest, f.sha256))
-        .collect::<Result<Vec<_>>>()?;
+        .collect::<Result<Vec<_>>>()
+        .map_err(AttemptError::Fatal)?;
     let cached = main.cached && checked.len() == 1;
     let done = Installed {
         path: to.clone(),
@@ -433,7 +609,7 @@ pub(super) fn install_release_cached(
         files: companions,
     };
     remove_strays(state, spec);
-    record_install(state, spec, &done)?;
+    record_install(state, spec, &done).map_err(AttemptError::Fatal)?;
     Ok(done)
 }
 

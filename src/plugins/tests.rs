@@ -1861,3 +1861,235 @@ fn multi_file_install_verifies_all_files_before_swapping_active_dir() {
         b"v1-comp"
     );
 }
+
+fn github_mirror_server(f: &Fixture, version: &str, bytes: &[u8]) -> Server {
+    let sum = footnote_core::hash(bytes);
+    let sig = sign_detached(&f.pkcs8, "test-plugin.bin", version, &sum).unwrap();
+    let manifest_raw = manifest_json(bytes, version, |_| {});
+    let manifest_sig = sign_manifest(&f.pkcs8, &manifest_raw, version);
+    let bytes = bytes.to_vec();
+    let version = version.to_string();
+    Server::start(move |base: &str| {
+        let rel = json!({
+            "tag_name": format!("v{version}"),
+            "assets": [
+                {"name": "test-plugin.bin", "browser_download_url": format!("{base}/test-plugin.bin"), "size": bytes.len()},
+                {"name": "test-plugin.bin.sha256", "browser_download_url": format!("{base}/test-plugin.bin.sha256")},
+                {"name": "test-plugin.bin.sig", "browser_download_url": format!("{base}/test-plugin.bin.sig")},
+                {"name": MANIFEST_NAME, "browser_download_url": format!("{base}/{MANIFEST_NAME}")},
+                {"name": format!("{MANIFEST_NAME}.sig"), "browser_download_url": format!("{base}/{MANIFEST_NAME}.sig")},
+            ]
+        });
+        vec![
+            ("/release".to_string(), rel.to_string().into_bytes()),
+            ("/test-plugin.bin".to_string(), bytes),
+            (
+                "/test-plugin.bin.sha256".to_string(),
+                format!("{sum}  test-plugin.bin\n").into_bytes(),
+            ),
+            ("/test-plugin.bin.sig".to_string(), sig.into_bytes()),
+            (format!("/{MANIFEST_NAME}"), manifest_raw.into_bytes()),
+            (format!("/{MANIFEST_NAME}.sig"), manifest_sig.into_bytes()),
+        ]
+    })
+}
+
+#[test]
+fn install_falls_back_to_github_api_mirror_when_primary_fails() {
+    let f = Fixture::new();
+    let state = f.state();
+    let spec = test_spec("1.2.3");
+    let primary_down = Server::start(|_| vec![]);
+    let mirror = github_mirror_server(&f, "1.2.3", b"mirror-plugin-bytes");
+    let sources = vec![
+        ReleaseSource::Api(format!("{}/release", primary_down.base)),
+        ReleaseSource::Api(format!("{}/release", mirror.base)),
+    ];
+    let mut cache = ReleaseCache::default();
+    let done = install_release_with_sources(&state, &spec, &sources, &f.ctx(), &mut cache).unwrap();
+    assert!(done.manifest_verified);
+    assert_eq!(
+        std::fs::read(spec.binary_path(&state)).unwrap(),
+        b"mirror-plugin-bytes"
+    );
+    assert_eq!(primary_down.hits(), vec!["/release"]);
+    assert!(mirror.hits().contains(&"/test-plugin.bin".to_string()));
+}
+
+#[test]
+fn install_falls_back_to_direct_github_urls_when_both_apis_fail() {
+    let f = Fixture::new();
+    let state = f.state();
+    let spec = test_spec("1.2.3");
+    let primary_down = Server::start(|_| vec![]);
+    let api_mirror_down = Server::start(|_| vec![]);
+    let direct = github_mirror_server(&f, "1.2.3", b"direct-plugin-bytes");
+    let sources = vec![
+        ReleaseSource::Api(format!("{}/release", primary_down.base)),
+        ReleaseSource::Api(format!("{}/release", api_mirror_down.base)),
+        ReleaseSource::DirectBase(direct.base.clone()),
+    ];
+    let mut cache = ReleaseCache::default();
+    let done = install_release_with_sources(&state, &spec, &sources, &f.ctx(), &mut cache).unwrap();
+    assert!(done.manifest_verified);
+    assert_eq!(
+        std::fs::read(spec.binary_path(&state)).unwrap(),
+        b"direct-plugin-bytes"
+    );
+    assert_eq!(primary_down.hits(), vec!["/release"]);
+    assert_eq!(api_mirror_down.hits(), vec!["/release"]);
+    assert!(!direct.hits().contains(&"/release".to_string()));
+    assert!(direct.hits().contains(&"/test-plugin.bin".to_string()));
+}
+
+#[test]
+fn install_falls_back_when_primary_asset_download_fails() {
+    let f = Fixture::new();
+    let state = f.state();
+    let spec = test_spec("1.2.3");
+    let primary = Server::start(|base: &str| {
+        let rel = json!({"tag_name": "v1.2.3", "assets": {"links": [
+            {"name": "test-plugin.bin", "direct_asset_url": format!("{base}/missing.bin")},
+            {"name": "test-plugin.bin.sha256", "direct_asset_url": format!("{base}/missing.sha256")},
+            {"name": "test-plugin.bin.sig", "direct_asset_url": format!("{base}/missing.sig")},
+        ]}});
+        vec![("/release".to_string(), rel.to_string().into_bytes())]
+    });
+    let mirror = github_mirror_server(&f, "1.2.3", b"fallback-after-asset-404");
+    let sources = vec![
+        ReleaseSource::Api(format!("{}/release", primary.base)),
+        ReleaseSource::Api(format!("{}/release", mirror.base)),
+    ];
+    let mut cache = ReleaseCache::default();
+    let done = install_release_with_sources(&state, &spec, &sources, &f.ctx(), &mut cache).unwrap();
+    assert!(done.manifest_verified);
+    assert_eq!(
+        std::fs::read(spec.binary_path(&state)).unwrap(),
+        b"fallback-after-asset-404"
+    );
+    assert!(primary.hits().contains(&"/missing.sha256".to_string()));
+    assert!(mirror.hits().contains(&"/test-plugin.bin".to_string()));
+}
+
+#[test]
+fn install_never_falls_back_on_invalid_signature() {
+    let f = Fixture::new();
+    let state = f.state();
+    let spec = test_spec("1.2.3");
+    let bytes = b"authentic-bytes";
+    let sum = footnote_core::hash(bytes);
+    let bad_sig = sign_detached(&f.pkcs8, "test-plugin.bin", "1.2.3", &sum)
+        .unwrap()
+        .replacen("sig=", "sig=00", 1);
+    let primary = release_with_manifest(bytes, bad_sig, None, None, &[]);
+    let untouched_mirror = github_mirror_server(&f, "1.2.3", bytes);
+    let sources = vec![
+        ReleaseSource::Api(format!("{}/release", primary.base)),
+        ReleaseSource::Api(format!("{}/release", untouched_mirror.base)),
+    ];
+    let mut cache = ReleaseCache::default();
+    let err =
+        install_release_with_sources(&state, &spec, &sources, &f.ctx(), &mut cache).unwrap_err();
+    assert!(
+        format!("{err:#}").contains("signature of test-plugin.bin is not valid"),
+        "{err:#}"
+    );
+    assert!(
+        untouched_mirror.hits().is_empty(),
+        "mirror must not be called after invalid signature: {:?}",
+        untouched_mirror.hits()
+    );
+}
+
+#[test]
+fn upgrade_batch_caches_failed_primary_and_skips_it_for_second_plugin() {
+    let f = Fixture::new();
+    let state = f.state();
+    let p1 = PluginSpec {
+        id: "p1",
+        asset_name: "p1.bin",
+        ..test_spec("2.0.0")
+    };
+    let p2 = PluginSpec {
+        id: "p2",
+        asset_name: "p2.bin",
+        ..test_spec("2.0.0")
+    };
+    let b1 = b"p1-new-bytes".to_vec();
+    let b2 = b"p2-new-bytes".to_vec();
+    let s1 = footnote_core::hash(&b1);
+    let s2 = footnote_core::hash(&b2);
+    let sig1 = sign_detached(&f.pkcs8, "p1.bin", "2.0.0", &s1).unwrap();
+    let sig2 = sign_detached(&f.pkcs8, "p2.bin", "2.0.0", &s2).unwrap();
+    let manifest_raw = format!(
+        "{}\n",
+        serde_json::to_string_pretty(&json!({
+            "format": 1,
+            "version": "2.0.0",
+            "plugins": [
+                {"id": "p1", "platform": current_platform(), "asset": "p1.bin", "version": "2.0.0", "abi_version": ABI_VERSION, "size": b1.len(), "sha256": s1},
+                {"id": "p2", "platform": current_platform(), "asset": "p2.bin", "version": "2.0.0", "abi_version": ABI_VERSION, "size": b2.len(), "sha256": s2},
+            ]
+        }))
+        .unwrap()
+    );
+    let manifest_sig = sign_manifest(&f.pkcs8, &manifest_raw, "2.0.0");
+
+    let primary_down = Server::start(|_| vec![]);
+    let mirror = Server::start(move |base: &str| {
+        let rel = json!({
+            "tag_name": "v2.0.0",
+            "assets": [
+                {"name": "p1.bin", "browser_download_url": format!("{base}/p1.bin"), "size": b1.len()},
+                {"name": "p1.bin.sha256", "browser_download_url": format!("{base}/p1.bin.sha256")},
+                {"name": "p1.bin.sig", "browser_download_url": format!("{base}/p1.bin.sig")},
+                {"name": "p2.bin", "browser_download_url": format!("{base}/p2.bin"), "size": b2.len()},
+                {"name": "p2.bin.sha256", "browser_download_url": format!("{base}/p2.bin.sha256")},
+                {"name": "p2.bin.sig", "browser_download_url": format!("{base}/p2.bin.sig")},
+                {"name": MANIFEST_NAME, "browser_download_url": format!("{base}/{MANIFEST_NAME}")},
+                {"name": format!("{MANIFEST_NAME}.sig"), "browser_download_url": format!("{base}/{MANIFEST_NAME}.sig")},
+            ]
+        });
+        vec![
+            ("/release".to_string(), rel.to_string().into_bytes()),
+            ("/p1.bin".to_string(), b1),
+            (
+                "/p1.bin.sha256".to_string(),
+                format!("{s1}  p1.bin\n").into_bytes(),
+            ),
+            ("/p1.bin.sig".to_string(), sig1.into_bytes()),
+            ("/p2.bin".to_string(), b2),
+            (
+                "/p2.bin.sha256".to_string(),
+                format!("{s2}  p2.bin\n").into_bytes(),
+            ),
+            ("/p2.bin.sig".to_string(), sig2.into_bytes()),
+            (format!("/{MANIFEST_NAME}"), manifest_raw.into_bytes()),
+            (format!("/{MANIFEST_NAME}.sig"), manifest_sig.into_bytes()),
+        ]
+    });
+
+    let sources = vec![
+        ReleaseSource::Api(format!("{}/release", primary_down.base)),
+        ReleaseSource::Api(format!("{}/release", mirror.base)),
+    ];
+    let mut cache = ReleaseCache::default();
+    install_release_with_sources(&state, &p1, &sources, &f.ctx(), &mut cache).unwrap();
+    install_release_with_sources(&state, &p2, &sources, &f.ctx(), &mut cache).unwrap();
+    assert_eq!(
+        primary_down
+            .hits()
+            .iter()
+            .filter(|h| *h == "/release")
+            .count(),
+        1,
+        "failed primary API must be cached across batch: {:?}",
+        primary_down.hits()
+    );
+    assert_eq!(
+        mirror.hits().iter().filter(|h| *h == "/release").count(),
+        1,
+        "mirror API must be cached across batch: {:?}",
+        mirror.hits()
+    );
+}

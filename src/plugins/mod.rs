@@ -51,7 +51,7 @@ use verify::check_install;
 pub(crate) use verify::{verify_readonly, verify_spec};
 
 #[cfg(test)]
-use install::{place_all, sibling_sig};
+use install::{ReleaseSource, install_release_with_sources, place_all, sibling_sig};
 #[cfg(test)]
 use receipt::{plugin_dir, receipt_path, write_receipt};
 #[cfg(feature = "llama")]

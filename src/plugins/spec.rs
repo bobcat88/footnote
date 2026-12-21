@@ -36,8 +36,7 @@ pub(super) const LANG_CPP_ABI_VERSION: u32 = 1;
 /// This build's platform, as release files name it.
 pub use footnote_search::device::current_platform;
 
-pub(super) const RELEASE_API_BASE: &str =
-    "https://gitlab.com/api/v4/projects/johanproust%2Ffootnote/releases";
+pub(super) const RELEASE_API_BASE: &str = crate::update::GITLAB_RELEASES_API_BASE;
 pub(super) const RELEASE_PAGE_BASE: &str = "https://gitlab.com/johanproust/footnote/-/releases";
 pub(super) const USER_AGENT: &str = "footnote-plugins";
 pub(super) const MAX_RECEIPT_BYTES: u64 = 16 * 1024;

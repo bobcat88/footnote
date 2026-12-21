@@ -210,19 +210,69 @@ fn lacks_llama(from: &Path) -> bool {
     serde_json::from_slice::<Value>(&out.stdout).is_ok_and(|v| v["llama"] == json!(false))
 }
 
+/// GitLab Releases API base for `johanproust/footnote`.
+pub(crate) const GITLAB_RELEASES_API_BASE: &str =
+    "https://gitlab.com/api/v4/projects/johanproust%2Ffootnote/releases";
 /// GitLab Releases API: the newest release of `johanproust/footnote` (project path URL-encoded, no Accept header needed).
 const LATEST: &str =
     "https://gitlab.com/api/v4/projects/johanproust%2Ffootnote/releases/permalink/latest";
+/// Read-only GitHub mirror API endpoints used only when GitLab is unreachable or rate-limited.
+const GITHUB_LATEST: &str = "https://api.github.com/repos/bobcat88/footnote/releases/latest";
+pub(crate) const GITHUB_RELEASES_API_BASE: &str =
+    "https://api.github.com/repos/bobcat88/footnote/releases/tags";
+pub(crate) const GITHUB_DOWNLOAD_BASE: &str =
+    "https://github.com/bobcat88/footnote/releases/download";
 
-/// The release's downloadable files: GitLab keeps them under `assets.links` (GitHub had a flat `assets` array).
-pub(crate) fn asset_links(release: &Value) -> Option<&Vec<Value>> {
-    release["assets"]["links"].as_array()
+/// Map an official GitLab release API URL to its read-only GitHub mirror API URL.
+/// Custom or loopback test URLs return `None` so tests never touch external hosts.
+pub(crate) fn github_mirror_api_url(release_api_url: &str) -> Option<String> {
+    if release_api_url == LATEST {
+        return Some(GITHUB_LATEST.to_string());
+    }
+    let tag = release_api_url
+        .strip_prefix(GITLAB_RELEASES_API_BASE)?
+        .strip_prefix('/')?;
+    if tag.is_empty() || tag.contains('/') || tag == "permalink" {
+        return None;
+    }
+    Some(format!("{GITHUB_RELEASES_API_BASE}/{tag}"))
 }
 
-/// Where an asset is fetched from: `direct_asset_url` (the stable, redirect-free link), else the link's own `url`.
+/// Map an official tagged GitLab release API URL (`.../releases/vX.Y.Z`) to its direct GitHub
+/// release download base (`https://github.com/bobcat88/footnote/releases/download/vX.Y.Z`).
+/// Bypasses `api.github.com` rate limits while keeping full `.sha256`, `.sig`, and manifest checks.
+pub(crate) fn github_direct_download_base(release_api_url: &str) -> Option<String> {
+    let tag = release_api_url
+        .strip_prefix(GITLAB_RELEASES_API_BASE)?
+        .strip_prefix('/')?;
+    if !tag.starts_with('v') || tag.contains('/') {
+        return None;
+    }
+    Some(format!("{GITHUB_DOWNLOAD_BASE}/{tag}"))
+}
+
+/// Whether a `fetch_text_with_limit` / `get_text` error is a transport or availability failure
+/// eligible for mirror fallback (never HTTPS policy, redirect downgrade, size cap, or UTF-8 errors).
+pub(crate) fn is_transport_fetch_err(err: &anyhow::Error) -> bool {
+    let msg = format!("{err:#}");
+    !(msg.contains("release files must come over HTTPS only")
+        || msg.contains("redirected to ")
+        || msg.contains("more than ")
+        || msg.contains("not UTF-8 text"))
+}
+
+/// The release's downloadable files: GitLab keeps them under `assets.links`, GitHub under `assets`.
+pub(crate) fn asset_links(release: &Value) -> Option<&Vec<Value>> {
+    release["assets"]["links"]
+        .as_array()
+        .or_else(|| release["assets"].as_array())
+}
+
+/// Where an asset is fetched from: GitLab `direct_asset_url`, GitHub `browser_download_url`, else `url`.
 pub(crate) fn asset_url(asset: &Value) -> Option<&str> {
     asset["direct_asset_url"]
         .as_str()
+        .or_else(|| asset["browser_download_url"].as_str())
         .or_else(|| asset["url"].as_str())
 }
 
@@ -266,14 +316,33 @@ fn newer(latest: &str, current: &str) -> bool {
     }
 }
 
-/// The latest release and its Windows installer asset.
+/// The latest release and its Windows installer asset (falling back to the read-only GitHub mirror).
 fn latest() -> Result<(String, Value, Option<Value>)> {
-    latest_from(LATEST)
+    latest_with_fallback(LATEST, Some(GITHUB_LATEST))
+}
+
+fn latest_with_fallback(
+    primary_url: &str,
+    fallback_url: Option<&str>,
+) -> Result<(String, Value, Option<Value>)> {
+    match latest_from(primary_url) {
+        Ok(found) => Ok(found),
+        Err(primary_err) => {
+            let Some(fb) = fallback_url else {
+                return Err(primary_err);
+            };
+            latest_from(fb).map_err(|fb_err| {
+                anyhow::anyhow!(
+                    "could not read latest release from GitLab ({primary_err:#}) or GitHub mirror ({fb_err:#})"
+                )
+            })
+        }
+    }
 }
 
 fn latest_from(url: &str) -> Result<(String, Value, Option<Value>)> {
     let release: Value = serde_json::from_str(&crate::models::get_text(url, "footnote-update")?)
-        .context("GitLab's release answer")?;
+        .context("release metadata answer")?;
     let tag = release["tag_name"]
         .as_str()
         .context("the release has no tag")?
@@ -368,7 +437,9 @@ pub fn check() -> Result<Value> {
     Ok(json!({
         "installed": current, "latest": version, "newer": newer(&version, current),
         "engine": env!("CARGO_PKG_VERSION"), "launcher": launcher_version(),
-        "published_at": release["released_at"], "page": release["_links"]["self"], "notes": release["description"],
+        "published_at": release.get("released_at").filter(|v| !v.is_null()).or_else(|| release.get("published_at")),
+        "page": release["_links"].get("self").filter(|v| !v.is_null()).or_else(|| release.get("html_url")),
+        "notes": release.get("description").filter(|v| !v.is_null()).or_else(|| release.get("body")),
         // GitLab release links carry no size, so `bytes` is null (the download job reports its own progress).
         "installer": asset.as_ref().map(|a| a["name"].clone()), "bytes": asset.as_ref().map(|a| a["size"].clone()),
     }))
@@ -403,6 +474,11 @@ fn named_link<'a>(release: &'a Value, name: &str) -> Option<&'a str> {
         .and_then(asset_url)
 }
 
+enum AttemptError {
+    Transport(anyhow::Error),
+    Fatal(anyhow::Error),
+}
+
 pub(crate) fn download_with(
     state: &Path,
     release_api_url: &str,
@@ -410,30 +486,98 @@ pub(crate) fn download_with(
     pinned_keys: &[&str],
     revoked_ids: &[&str],
 ) -> Result<Value> {
+    let fallback = github_mirror_api_url(release_api_url);
+    download_with_fallback(
+        state,
+        release_api_url,
+        fallback.as_deref(),
+        current,
+        pinned_keys,
+        revoked_ids,
+    )
+}
+
+fn download_with_fallback(
+    state: &Path,
+    primary_url: &str,
+    fallback_url: Option<&str>,
+    current: &str,
+    pinned_keys: &[&str],
+    revoked_ids: &[&str],
+) -> Result<Value> {
+    match download_attempt(state, primary_url, current, pinned_keys, revoked_ids) {
+        Ok(out) => Ok(out),
+        Err(AttemptError::Fatal(err)) => Err(err),
+        Err(AttemptError::Transport(primary_err)) => {
+            let Some(fb) = fallback_url else {
+                return Err(primary_err);
+            };
+            match download_attempt(state, fb, current, pinned_keys, revoked_ids) {
+                Ok(out) => Ok(out),
+                Err(AttemptError::Fatal(err)) => Err(err),
+                Err(AttemptError::Transport(fb_err)) => bail!(
+                    "update download failed from GitLab ({primary_err:#}); GitHub mirror ({fb_err:#})"
+                ),
+            }
+        }
+    }
+}
+
+fn download_attempt(
+    state: &Path,
+    release_api_url: &str,
+    current: &str,
+    pinned_keys: &[&str],
+    revoked_ids: &[&str],
+) -> std::result::Result<Value, AttemptError> {
     use crate::signing::{fetch_small_text, valid_download_url, verify_detached};
-    let (version, release, asset) = latest_from(release_api_url)?;
+    let (version, release, asset) = latest_from(release_api_url).map_err(|e| {
+        if is_transport_fetch_err(&e) {
+            AttemptError::Transport(e)
+        } else {
+            AttemptError::Fatal(e)
+        }
+    })?;
     if !newer(&version, current) {
         return Ok(json!({"up_to_date": true, "installed": current, "latest": version}));
     }
-    let asset = asset.context("this release has no Windows installer")?;
+    let asset = asset
+        .context("this release has no Windows installer")
+        .map_err(AttemptError::Transport)?;
     let name = asset["name"].as_str().unwrap_or_default().to_string();
-    ensure!(
-        !name.contains(['/', '\\']) && !name.contains(".."),
-        "unexpected installer name {name}"
-    );
-    let url = asset_url(&asset).context("installer address")?;
-    let sum_url = named_link(&release, &format!("{name}.sha256"))
-        .context("this release publishes no checksum for its installer")?;
-    let sig_url = named_link(&release, &format!("{name}.sig"))
-        .with_context(|| format!("this release publishes no signature ({name}.sig)"))?;
-    for u in [url, sum_url, sig_url] {
-        ensure!(
-            valid_download_url(u),
-            "refused update address {u}: updates come over HTTPS only"
-        );
+    if name.contains(['/', '\\']) || name.contains("..") {
+        return Err(AttemptError::Fatal(anyhow::anyhow!(
+            "unexpected installer name {name}"
+        )));
     }
-    let expected = crate::models::parse_checksum(&fetch_small_text(sum_url, "footnote-update")?)?;
-    let sig_text = fetch_small_text(sig_url, "footnote-update")?;
+    let url = asset_url(&asset)
+        .context("installer address")
+        .map_err(AttemptError::Transport)?;
+    let sum_url = named_link(&release, &format!("{name}.sha256"))
+        .context("this release publishes no checksum for its installer")
+        .map_err(AttemptError::Transport)?;
+    let sig_url = named_link(&release, &format!("{name}.sig"))
+        .with_context(|| format!("this release publishes no signature ({name}.sig)"))
+        .map_err(AttemptError::Transport)?;
+    for u in [url, sum_url, sig_url] {
+        if !valid_download_url(u) {
+            return Err(AttemptError::Fatal(anyhow::anyhow!(
+                "refused update address {u}: updates come over HTTPS only"
+            )));
+        }
+    }
+    let map_fetch_err = |e: anyhow::Error| {
+        if is_transport_fetch_err(&e) {
+            AttemptError::Transport(e)
+        } else {
+            AttemptError::Fatal(e)
+        }
+    };
+    let expected = crate::models::parse_checksum(
+        &fetch_small_text(sum_url, "footnote-update").map_err(map_fetch_err)?,
+    )
+    .map_err(AttemptError::Fatal)?;
+    let sig_text = fetch_small_text(sig_url, "footnote-update").map_err(map_fetch_err)?;
     // Refuse a release whose signature does not cover this checksum before downloading anything large.
     let early = verify_detached(
         &sig_text,
@@ -443,21 +587,23 @@ pub(crate) fn download_with(
         pinned_keys,
         revoked_ids,
     )
-    .context("the installer's signature is not valid; nothing was downloaded")?;
+    .context("the installer's signature is not valid; nothing was downloaded")
+    .map_err(AttemptError::Fatal)?;
     let floor_file = state.join("update-signature-floor");
     if let Some(ts) = early.timestamp {
         let floor = std::fs::read_to_string(&floor_file)
             .ok()
             .and_then(|s| s.trim().parse::<u64>().ok())
             .unwrap_or(0);
-        ensure!(
-            ts >= floor,
-            "the release signature is older than one already accepted; refusing a rollback"
-        );
+        if ts < floor {
+            return Err(AttemptError::Fatal(anyhow::anyhow!(
+                "the release signature is older than one already accepted; refusing a rollback"
+            )));
+        }
     }
     let dir = state.join("updates");
-    crate::state::ensure_private_dir(&dir)?;
-    footnote_core::no_links(&dir)?;
+    crate::state::ensure_private_dir(&dir).map_err(AttemptError::Fatal)?;
+    footnote_core::no_links(&dir).map_err(AttemptError::Fatal)?;
     let to = dir.join(&name);
     let part = dir.join(format!("{name}.part"));
     let max_bytes = asset["size"]
@@ -467,6 +613,7 @@ pub(crate) fn download_with(
         .unwrap_or(512 * 1024 * 1024);
     // Already fetched (the launcher downloads first, then installs when the user restarts): reuse it only if it still
     // matches both the checksum and the signature; otherwise it is removed and fetched again.
+    let integrity_failed = std::cell::Cell::new(false);
     let fetched = crate::models::fetch_verified(
         &crate::models::VerifiedDownload {
             state,
@@ -480,21 +627,36 @@ pub(crate) fn download_with(
             remove_stale: true,
         },
         |_| {
+            integrity_failed.set(true);
             "the installer's SHA-256 does not match the release's checksum; nothing was kept".into()
         },
         |_, got| {
-            verify_detached(&sig_text, &name, &version, got, pinned_keys, revoked_ids)
-                .context("the installer's signature is not valid; nothing was kept")
+            let res = verify_detached(&sig_text, &name, &version, got, pinned_keys, revoked_ids)
+                .context("the installer's signature is not valid; nothing was kept");
+            if res.is_err() {
+                integrity_failed.set(true);
+            }
+            res
         },
-    )?;
+    )
+    .map_err(|e| {
+        if integrity_failed.get() || !is_transport_fetch_err(&e) {
+            AttemptError::Fatal(e)
+        } else {
+            AttemptError::Transport(e)
+        }
+    })?;
     let (got, verified) = (fetched.sha256, fetched.checked);
     if let Some(ts) = verified.timestamp {
         // Best effort: the floor only ever moves forward.
         let _ = crate::atomic::write_bytes_atomic(&floor_file, ts.to_string().as_bytes());
     }
-    footnote_core::no_links(&to)?;
+    footnote_core::no_links(&to).map_err(AttemptError::Fatal)?;
     // Older downloads are not needed once a newer one is verified (even on cache hit).
-    for old in std::fs::read_dir(&dir)?.flatten() {
+    for old in std::fs::read_dir(&dir)
+        .map_err(|e| AttemptError::Fatal(e.into()))?
+        .flatten()
+    {
         if old.path() != to {
             let _ = std::fs::remove_file(old.path());
         }
@@ -890,5 +1052,144 @@ mod tests {
         let rb = super::rollback_exe(&exe).unwrap();
         assert_eq!(std::fs::read(&exe).unwrap(), b"old-binary");
         assert!(std::path::Path::new(rb["set_aside"].as_str().unwrap()).is_file());
+    }
+
+    #[test]
+    fn github_release_shape_is_read() {
+        let release = serde_json::json!({
+            "tag_name": "v0.33.0",
+            "body": "notes",
+            "published_at": "2026-12-21T00:00:00Z",
+            "html_url": "https://github.com/bobcat88/footnote/releases/tag/v0.33.0",
+            "assets": [
+                {"name": "a.exe", "browser_download_url": "https://github.com/x/a.exe", "size": 123}
+            ]
+        });
+        let links = super::asset_links(&release).unwrap();
+        assert_eq!(links.len(), 1);
+        assert_eq!(
+            super::asset_url(&links[0]),
+            Some("https://github.com/x/a.exe")
+        );
+    }
+
+    #[test]
+    fn github_mirror_url_mapping_only_matches_official_gitlab_urls() {
+        assert_eq!(
+            super::github_mirror_api_url(super::LATEST).as_deref(),
+            Some(super::GITHUB_LATEST)
+        );
+        assert_eq!(
+            super::github_mirror_api_url(&format!("{}/v0.33.0", super::GITLAB_RELEASES_API_BASE))
+                .as_deref(),
+            Some("https://api.github.com/repos/bobcat88/footnote/releases/tags/v0.33.0")
+        );
+        assert_eq!(
+            super::github_direct_download_base(&format!(
+                "{}/v0.33.0",
+                super::GITLAB_RELEASES_API_BASE
+            ))
+            .as_deref(),
+            Some("https://github.com/bobcat88/footnote/releases/download/v0.33.0")
+        );
+        for other in [
+            "http://127.0.0.1:8080/release",
+            "https://example.com/releases/v0.33.0",
+            &format!("{}/permalink", super::GITLAB_RELEASES_API_BASE),
+            &format!("{}/v0.33.0/extra", super::GITLAB_RELEASES_API_BASE),
+        ] {
+            assert_eq!(super::github_mirror_api_url(other), None, "{other}");
+            assert_eq!(super::github_direct_download_base(other), None, "{other}");
+        }
+    }
+
+    #[test]
+    fn latest_with_fallback_uses_github_mirror_on_primary_failure() {
+        let primary = Server::start(|_| vec![]);
+        let mirror = Server::start(|base| {
+            let rel = serde_json::json!({
+                "tag_name": "v9.9.9",
+                "assets": [{
+                    "name": NAME,
+                    "browser_download_url": format!("{base}/exe"),
+                    "size": GENUINE.len(),
+                }]
+            });
+            vec![("/release".to_string(), rel.to_string().into_bytes())]
+        });
+        let (ver, _rel, asset) = super::latest_with_fallback(
+            &format!("{}/release", primary.base),
+            Some(&format!("{}/release", mirror.base)),
+        )
+        .unwrap();
+        assert_eq!(ver, "9.9.9");
+        assert_eq!(asset.unwrap()["name"], NAME);
+        assert_eq!(primary.hits(), vec!["/release"]);
+        assert_eq!(mirror.hits(), vec!["/release"]);
+    }
+
+    #[test]
+    fn download_with_fallback_falls_back_on_transport_error_and_refuses_on_bad_signature() {
+        let (pkcs8, public) = keypair();
+        let sum = format!("{}  {NAME}\n", footnote_core::hash(GENUINE));
+        let valid_sig = signed(&pkcs8, GENUINE, NAME, "9.9.9");
+
+        // 1. Primary 404 -> valid GitHub-shape mirror succeeds.
+        let t1 = tempfile::tempdir().unwrap();
+        let primary_down = Server::start(|_| vec![]);
+        let mirror_sum = sum.clone();
+        let mirror_sig = valid_sig.clone();
+        let mirror_ok = Server::start(move |base| {
+            let rel = serde_json::json!({
+                "tag_name": "v9.9.9",
+                "assets": [
+                    {"name": NAME, "browser_download_url": format!("{base}/exe"), "size": GENUINE.len()},
+                    {"name": format!("{NAME}.sha256"), "browser_download_url": format!("{base}/sha")},
+                    {"name": format!("{NAME}.sig"), "browser_download_url": format!("{base}/sig")},
+                ]
+            });
+            vec![
+                ("/release".to_string(), rel.to_string().into_bytes()),
+                ("/sha".to_string(), mirror_sum.into_bytes()),
+                ("/sig".to_string(), mirror_sig.into_bytes()),
+                ("/exe".to_string(), GENUINE.to_vec()),
+            ]
+        });
+        let out = super::download_with_fallback(
+            t1.path(),
+            &format!("{}/release", primary_down.base),
+            Some(&format!("{}/release", mirror_ok.base)),
+            "0.1.0",
+            &[public.as_str()],
+            &[],
+        )
+        .unwrap();
+        assert_eq!(out["version"], "9.9.9");
+        assert_eq!(primary_down.hits(), vec!["/release"]);
+        assert!(mirror_ok.hits().contains(&"/exe".to_string()));
+
+        // 2. Primary serves tampered signature -> fails closed, mirror gets ZERO hits.
+        let t2 = tempfile::tempdir().unwrap();
+        let bad_sig = valid_sig.replacen("sig=", "sig=00", 1);
+        let tampered_primary = release(GENUINE, Some(bad_sig), None);
+        let untouched_mirror = Server::start(|_| vec![]);
+        let err = super::download_with_fallback(
+            t2.path(),
+            &format!("{}/release", tampered_primary.base),
+            Some(&format!("{}/release", untouched_mirror.base)),
+            "0.1.0",
+            &[public.as_str()],
+            &[],
+        )
+        .unwrap_err();
+        assert!(
+            format!("{err:#}").contains("signature is not valid"),
+            "{err:#}"
+        );
+        assert!(
+            untouched_mirror.hits().is_empty(),
+            "mirror must not be called after invalid signature: {:?}",
+            untouched_mirror.hits()
+        );
     }
 }
