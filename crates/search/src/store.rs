@@ -202,7 +202,39 @@ pub fn open_encrypted_existing(path: &Path, write: bool, key: &[u8; 32]) -> Resu
         OpenFlags::SQLITE_OPEN_READ_ONLY
     };
     let c = keyed_connection(path, flags, key)?;
+    let version: i64 = c.pragma_query_value(None, "user_version", |r| r.get(0))?;
+    if version == 0 {
+        bail!("unsupported or uninitialized schema");
+    }
     finish_open(c, write)
+}
+
+#[cfg(all(test, feature = "encryption"))]
+#[test]
+fn existing_encrypted_empty_file_fails_closed() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("empty.db");
+    std::fs::write(&path, []).unwrap();
+    for write in [false, true] {
+        assert!(open_encrypted_existing(&path, write, &[42; 32]).is_err());
+        assert_eq!(std::fs::metadata(&path).unwrap().len(), 0);
+    }
+}
+
+#[cfg(all(test, feature = "encryption"))]
+#[test]
+fn existing_encrypted_zero_version_fails_closed() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("zero.db");
+    let key = [42; 32];
+    let c = open_encrypted(&path, true, &key).unwrap();
+    c.pragma_update(None, "user_version", 0).unwrap();
+    drop(c);
+    let original = std::fs::read(&path).unwrap();
+    for write in [false, true] {
+        assert!(open_encrypted_existing(&path, write, &key).is_err());
+        assert_eq!(std::fs::read(&path).unwrap(), original);
+    }
 }
 
 #[cfg(feature = "encryption")]
