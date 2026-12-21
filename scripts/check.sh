@@ -109,12 +109,12 @@ launcher_changed() {
 }
 
 run_launcher_js_checks() {
-  node scripts/lint_launcher.mjs
-  node --test scripts/lint_launcher.test.mjs
-  node --test "apps/launcher/src/**/*.test.js"
   if [[ ! -x apps/launcher/node_modules/.bin/vitest || apps/launcher/package-lock.json -nt apps/launcher/node_modules/.package-lock.json ]]; then
     npm --prefix apps/launcher ci --ignore-scripts --no-audit --no-fund
   fi
+  node scripts/lint_launcher.mjs
+  node --test scripts/lint_launcher.test.mjs
+  node --test "apps/launcher/src/**/*.test.js"
   npm --prefix apps/launcher run test:components
   node site/build.mjs
 }

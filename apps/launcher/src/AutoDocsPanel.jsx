@@ -1,7 +1,7 @@
 import { useState } from "react";
 import { footnote, mb, num } from "./data.js";
 import { autoDocsConsentLabel, autoDocsOffReason, canApprovePending, formatLibList, passiveDocJobs, pendingAutoDocs, promptTitle, quarantinedSummary } from "./autoDocs.js";
-import { Switch, Tip, toast } from "./ui.jsx";
+import { Switch, Tip, clip, toast } from "./ui.jsx";
 
 export function AutoDocsPanel({ autoDocs, autoEnabled, autoLocked, crawlerEnabled = true, activeJobs, onChanged }) {
   const [busyProject, setBusyProject] = useState(null);

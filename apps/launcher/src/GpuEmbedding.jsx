@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState } from "react";
-import { cancelInstall, footnote, mb, restartApp } from "./data.js";
+import { cancelInstall, footnote, footnoteFresh, mb, pollVisible, restartApp } from "./data.js";
 import { gpuView, runningWorkers } from "./gpu.js";
 import { Switch, toast } from "./ui.jsx";
 

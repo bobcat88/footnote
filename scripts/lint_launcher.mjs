@@ -20,11 +20,27 @@
  */
 
 import fs from "node:fs";
+import { createRequire } from "node:module";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 const BASELINE_PATH = path.join(HERE, "lint-baseline.json");
+const LAUNCHER_PKG_JSON = path.resolve(HERE, "../apps/launcher/package.json");
+
+let cachedParseAst = undefined;
+function getParseAst() {
+  if (cachedParseAst !== undefined) return cachedParseAst;
+  try {
+    const req = createRequire(LAUNCHER_PKG_JSON);
+    const mod = req("rolldown/parseAst");
+    cachedParseAst = typeof mod?.parseAst === "function" ? mod.parseAst : null;
+  } catch {
+    // ignore: apps/launcher/node_modules may not be installed yet before npm ci
+    cachedParseAst = null;
+  }
+  return cachedParseAst;
+}
 
 const REGEX_PREV_PUNCT = new Set([
   "=", "(", "[", "{", ",", ";", ":", "!", "&", "|", "?", "+", "-", "*", "%",
@@ -387,6 +403,426 @@ export function lintSource(source, filePath = "<input>") {
 }
 
 // ---------------------------------------------------------------------------------------------
+// Scope-aware no-undef check (#858), powered by rolldown/parseAst (already in devDependencies).
+// ---------------------------------------------------------------------------------------------
+
+const DEFAULT_GLOBALS = new Set([
+  // ECMAScript built-ins
+  "globalThis", "undefined", "NaN", "Infinity",
+  "Object", "Function", "Boolean", "Symbol", "Error", "AggregateError", "EvalError",
+  "RangeError", "ReferenceError", "SyntaxError", "TypeError", "URIError",
+  "Number", "BigInt", "Math", "Date", "String", "RegExp", "Array",
+  "Int8Array", "Uint8Array", "Uint8ClampedArray", "Int16Array", "Uint16Array",
+  "Int32Array", "Uint32Array", "Float32Array", "Float64Array", "BigInt64Array", "BigUint64Array",
+  "Map", "Set", "WeakMap", "WeakSet", "ArrayBuffer", "SharedArrayBuffer", "DataView",
+  "JSON", "Promise", "Proxy", "Reflect", "Intl", "WeakRef", "FinalizationRegistry",
+  "eval", "isFinite", "isNaN", "parseFloat", "parseInt",
+  "decodeURI", "decodeURIComponent", "encodeURI", "encodeURIComponent", "structuredClone",
+  "queueMicrotask", "atob", "btoa", "console",
+  // Browser / DOM / WebView globals
+  "window", "self", "document", "location", "history", "navigator", "screen",
+  "localStorage", "sessionStorage", "performance", "crypto", "CSS",
+  "fetch", "Headers", "Request", "Response", "AbortController", "AbortSignal",
+  "URL", "URLSearchParams", "FormData", "Blob", "File", "FileReader",
+  "TextEncoder", "TextDecoder", "ReadableStream", "WritableStream", "TransformStream",
+  "setTimeout", "clearTimeout", "setInterval", "clearInterval",
+  "requestAnimationFrame", "cancelAnimationFrame", "requestIdleCallback", "cancelIdleCallback",
+  "addEventListener", "removeEventListener", "dispatchEvent", "matchMedia", "getComputedStyle",
+  "getSelection", "scrollTo", "scrollBy", "open", "close", "focus", "blur",
+  "alert", "confirm", "prompt", "innerWidth", "innerHeight", "devicePixelRatio",
+  "Event", "CustomEvent", "MouseEvent", "PointerEvent", "KeyboardEvent", "FocusEvent", "InputEvent",
+  "EventTarget", "Node", "Element", "HTMLElement", "HTMLInputElement", "HTMLTextAreaElement",
+  "HTMLSelectElement", "HTMLButtonElement", "SVGElement", "Document", "DocumentFragment",
+  "ShadowRoot", "Range", "DOMRect", "DOMParser", "XMLSerializer",
+  "ResizeObserver", "IntersectionObserver", "MutationObserver",
+  "ClipboardItem", "Notification", "WebSocket", "EventSource", "Worker",
+]);
+
+const TEST_EXTRA_GLOBALS = new Set([
+  "process", "Buffer", "global",
+]);
+
+function offsetToLineCol(source, offset) {
+  let line = 1;
+  let lastNl = -1;
+  for (let i = source.indexOf("\n"); i !== -1 && i < offset; i = source.indexOf("\n", i + 1)) {
+    line++;
+    lastNl = i;
+  }
+  return { line, col: offset - lastNl };
+}
+
+/** Whether `rolldown/parseAst` is loadable for the scope-aware `no-undef` check. */
+export function hasNoUndefParser() {
+  return getParseAst() !== null;
+}
+
+/**
+ * Scope-aware `no-undef` check across a single JS/JSX module using rolldown's oxc AST parser.
+ * Returns [] when `rolldown/parseAst` is unavailable (caller can check `hasNoUndefParser()`).
+ */
+export function lintNoUndef(source, filePath = "<input>", { parseAst = getParseAst() } = {}) {
+  if (!parseAst) return [];
+  const isJsx = filePath.endsWith(".jsx") || filePath.endsWith(".tsx");
+  const isTest = isTestPath(filePath);
+  let ast;
+  try {
+    ast = parseAst(source, { sourceType: "module", lang: isJsx ? "jsx" : "js" });
+  } catch (err) {
+    const pos = typeof err?.pos === "number" ? offsetToLineCol(source, err.pos) : { line: 1, col: 1 };
+    return [{ file: filePath, line: pos.line, col: pos.col, rule: "no-undef", message: `Parse error: ${err?.message ?? err}` }];
+  }
+
+  const { comments } = tokenize(source);
+  const suppressions = buildSuppressionMap(comments);
+  const refs = [];
+  const rootScope = { kind: "module", parent: null, bindings: new Set() };
+
+  const childScope = (kind, parent) => ({ kind, parent, bindings: new Set() });
+  const nearestVarScope = (scope) => {
+    let cur = scope;
+    while (cur && cur.kind !== "module" && cur.kind !== "function") cur = cur.parent;
+    return cur ?? rootScope;
+  };
+  const declare = (scope, name, kind = "lex") => {
+    if (!name) return;
+    if (kind === "var") nearestVarScope(scope).bindings.add(name);
+    else scope.bindings.add(name);
+  };
+  const addRef = (scope, node) => {
+    if (node && typeof node.name === "string") refs.push({ name: node.name, start: node.start ?? 0, scope });
+  };
+  const isDeclared = (scope, name) => {
+    for (let cur = scope; cur; cur = cur.parent) {
+      if (cur.bindings.has(name)) return true;
+    }
+    return false;
+  };
+
+  function visitPattern(node, scope, kind = "lex") {
+    if (!node) return;
+    switch (node.type) {
+      case "Identifier":
+        declare(scope, node.name, kind);
+        break;
+      case "ObjectPattern":
+        for (const prop of node.properties ?? []) {
+          if (prop.type === "RestElement") {
+            visitPattern(prop.argument, scope, kind);
+          } else {
+            if (prop.computed) visit(prop.key, scope);
+            visitPattern(prop.value, scope, kind);
+          }
+        }
+        break;
+      case "ArrayPattern":
+        for (const el of node.elements ?? []) visitPattern(el, scope, kind);
+        break;
+      case "AssignmentPattern":
+        visitPattern(node.left, scope, kind);
+        visit(node.right, scope);
+        break;
+      case "RestElement":
+        visitPattern(node.argument, scope, kind);
+        break;
+      case "MemberExpression":
+        // For `for (obj.prop of list)` or `[obj.prop] = list`, the target is an expression, not a binding.
+        visit(node, scope);
+        break;
+      default:
+        break;
+    }
+  }
+
+  function visitJsxTagName(node, scope) {
+    if (!node) return;
+    if (node.type === "JSXIdentifier") {
+      // Lowercase single tag names (`div`, `svg`, `custom-el`) are intrinsic DOM elements.
+      if (!/^[a-z]/.test(node.name)) addRef(scope, node);
+    } else if (node.type === "JSXMemberExpression") {
+      let base = node.object;
+      while (base && base.type === "JSXMemberExpression") base = base.object;
+      if (base && base.type === "JSXIdentifier") addRef(scope, base);
+    }
+  }
+
+  function visit(node, scope) {
+    if (!node || typeof node !== "object") return;
+    switch (node.type) {
+      case "Program":
+        for (const stmt of node.body ?? []) visit(stmt, scope);
+        break;
+      case "ImportDeclaration":
+        for (const spec of node.specifiers ?? []) {
+          declare(rootScope, spec.local?.name, "lex");
+        }
+        break;
+      case "ExportNamedDeclaration":
+        if (node.declaration) {
+          visit(node.declaration, scope);
+        } else if (!node.source) {
+          for (const spec of node.specifiers ?? []) {
+            if (spec.local?.type === "Identifier") addRef(scope, spec.local);
+          }
+        }
+        break;
+      case "ExportDefaultDeclaration":
+        visit(node.declaration, scope);
+        break;
+      case "ExportAllDeclaration":
+        break;
+      case "FunctionDeclaration": {
+        if (node.id?.name) declare(scope, node.id.name, "var");
+        const fnScope = childScope("function", scope);
+        fnScope.bindings.add("arguments");
+        for (const param of node.params ?? []) visitPattern(param, fnScope, "lex");
+        visit(node.body, fnScope);
+        break;
+      }
+      case "FunctionExpression": {
+        const fnScope = childScope("function", scope);
+        fnScope.bindings.add("arguments");
+        if (node.id?.name) declare(fnScope, node.id.name, "lex");
+        for (const param of node.params ?? []) visitPattern(param, fnScope, "lex");
+        visit(node.body, fnScope);
+        break;
+      }
+      case "ArrowFunctionExpression": {
+        const fnScope = childScope("function", scope);
+        for (const param of node.params ?? []) visitPattern(param, fnScope, "lex");
+        visit(node.body, fnScope);
+        break;
+      }
+      case "ClassDeclaration": {
+        if (node.id?.name) declare(scope, node.id.name, "lex");
+        if (node.superClass) visit(node.superClass, scope);
+        const clsScope = childScope("block", scope);
+        visit(node.body, clsScope);
+        break;
+      }
+      case "ClassExpression": {
+        if (node.superClass) visit(node.superClass, scope);
+        const clsScope = childScope("block", scope);
+        if (node.id?.name) declare(clsScope, node.id.name, "lex");
+        visit(node.body, clsScope);
+        break;
+      }
+      case "ClassBody":
+        for (const el of node.body ?? []) visit(el, scope);
+        break;
+      case "MethodDefinition":
+      case "PropertyDefinition":
+      case "AccessorProperty":
+        if (node.computed) visit(node.key, scope);
+        if (node.value) visit(node.value, scope);
+        break;
+      case "StaticBlock": {
+        const sb = childScope("block", scope);
+        for (const stmt of node.body ?? []) visit(stmt, sb);
+        break;
+      }
+      case "BlockStatement": {
+        const blk = childScope("block", scope);
+        for (const stmt of node.body ?? []) visit(stmt, blk);
+        break;
+      }
+      case "VariableDeclaration": {
+        const kind = node.kind === "var" ? "var" : "lex";
+        for (const d of node.declarations ?? []) {
+          visitPattern(d.id, scope, kind);
+          if (d.init) visit(d.init, scope);
+        }
+        break;
+      }
+      case "ForStatement": {
+        const loopScope = childScope("block", scope);
+        if (node.init) visit(node.init, loopScope);
+        if (node.test) visit(node.test, loopScope);
+        if (node.update) visit(node.update, loopScope);
+        visit(node.body, loopScope);
+        break;
+      }
+      case "ForInStatement":
+      case "ForOfStatement": {
+        const loopScope = childScope("block", scope);
+        if (node.left?.type === "VariableDeclaration") {
+          visit(node.left, loopScope);
+        } else {
+          visitPattern(node.left, loopScope, "lex");
+          if (node.left?.type === "Identifier") addRef(loopScope, node.left);
+        }
+        visit(node.right, loopScope);
+        visit(node.body, loopScope);
+        break;
+      }
+      case "CatchClause": {
+        const catchScope = childScope("block", scope);
+        if (node.param) visitPattern(node.param, catchScope, "lex");
+        visit(node.body, catchScope);
+        break;
+      }
+      case "SwitchStatement": {
+        visit(node.discriminant, scope);
+        const swScope = childScope("block", scope);
+        for (const c of node.cases ?? []) {
+          if (c.test) visit(c.test, swScope);
+          for (const stmt of c.consequent ?? []) visit(stmt, swScope);
+        }
+        break;
+      }
+      case "TryStatement":
+        visit(node.block, scope);
+        if (node.handler) visit(node.handler, scope);
+        if (node.finalizer) visit(node.finalizer, scope);
+        break;
+      case "IfStatement":
+      case "ConditionalExpression":
+        visit(node.test, scope);
+        visit(node.consequent, scope);
+        if (node.alternate) visit(node.alternate, scope);
+        break;
+      case "WhileStatement":
+      case "DoWhileStatement":
+        visit(node.test, scope);
+        visit(node.body, scope);
+        break;
+      case "LabeledStatement":
+        visit(node.body, scope);
+        break;
+      case "ReturnStatement":
+      case "ThrowStatement":
+      case "YieldExpression":
+      case "AwaitExpression":
+      case "UnaryExpression":
+      case "UpdateExpression":
+      case "SpreadElement":
+        if (node.argument) visit(node.argument, scope);
+        break;
+      case "ExpressionStatement":
+      case "ChainExpression":
+      case "ParenthesizedExpression":
+      case "JSXExpressionContainer":
+      case "JSXSpreadChild":
+        visit(node.expression, scope);
+        break;
+      case "BinaryExpression":
+      case "LogicalExpression":
+      case "AssignmentExpression":
+        if (node.type === "AssignmentExpression" && (node.left?.type === "ObjectPattern" || node.left?.type === "ArrayPattern")) {
+          // Destructuring assignment writes to existing bindings; collect identifier targets as refs.
+          visitAssignTarget(node.left, scope);
+        } else {
+          visit(node.left, scope);
+        }
+        visit(node.right, scope);
+        break;
+      case "SequenceExpression":
+      case "TemplateLiteral":
+        for (const expr of node.expressions ?? []) visit(expr, scope);
+        break;
+      case "TaggedTemplateExpression":
+        visit(node.tag, scope);
+        visit(node.quasi, scope);
+        break;
+      case "CallExpression":
+      case "NewExpression":
+        visit(node.callee, scope);
+        for (const arg of node.arguments ?? []) visit(arg, scope);
+        break;
+      case "ImportExpression":
+        visit(node.source, scope);
+        if (node.options) visit(node.options, scope);
+        break;
+      case "MemberExpression":
+        visit(node.object, scope);
+        if (node.computed) visit(node.property, scope);
+        break;
+      case "ArrayExpression":
+        for (const el of node.elements ?? []) visit(el, scope);
+        break;
+      case "ObjectExpression":
+        for (const prop of node.properties ?? []) {
+          if (prop.type === "SpreadElement") {
+            visit(prop.argument, scope);
+          } else {
+            if (prop.computed) visit(prop.key, scope);
+            visit(prop.value, scope);
+          }
+        }
+        break;
+      case "JSXElement":
+        visit(node.openingElement, scope);
+        for (const ch of node.children ?? []) visit(ch, scope);
+        break;
+      case "JSXFragment":
+        for (const ch of node.children ?? []) visit(ch, scope);
+        break;
+      case "JSXOpeningElement":
+        visitJsxTagName(node.name, scope);
+        for (const attr of node.attributes ?? []) {
+          if (attr.type === "JSXSpreadAttribute") visit(attr.argument, scope);
+          else if (attr.value) visit(attr.value, scope);
+        }
+        break;
+      case "Identifier":
+        addRef(scope, node);
+        break;
+      case "BreakStatement":
+      case "ContinueStatement":
+      case "EmptyStatement":
+      case "DebuggerStatement":
+      case "Literal":
+      case "ThisExpression":
+      case "Super":
+      case "MetaProperty":
+      case "JSXClosingElement":
+      case "JSXEmptyExpression":
+      case "JSXText":
+      case "PrivateIdentifier":
+        break;
+      default:
+        break;
+    }
+  }
+
+  function visitAssignTarget(node, scope) {
+    if (!node) return;
+    if (node.type === "Identifier") {
+      addRef(scope, node);
+    } else if (node.type === "MemberExpression") {
+      visit(node, scope);
+    } else if (node.type === "ObjectPattern") {
+      for (const prop of node.properties ?? []) {
+        if (prop.type === "RestElement") visitAssignTarget(prop.argument, scope);
+        else {
+          if (prop.computed) visit(prop.key, scope);
+          visitAssignTarget(prop.value, scope);
+        }
+      }
+    } else if (node.type === "ArrayPattern") {
+      for (const el of node.elements ?? []) visitAssignTarget(el, scope);
+    } else if (node.type === "AssignmentPattern") {
+      visitAssignTarget(node.left, scope);
+      visit(node.right, scope);
+    }
+  }
+
+  visit(ast, rootScope);
+
+  const findings = [];
+  for (const ref of refs) {
+    if (isDeclared(ref.scope, ref.name)) continue;
+    if (DEFAULT_GLOBALS.has(ref.name)) continue;
+    if (isTest && TEST_EXTRA_GLOBALS.has(ref.name)) continue;
+    const { line, col } = offsetToLineCol(source, ref.start);
+    const suppressed = suppressions.get(line);
+    if (suppressed && suppressed.has("no-undef")) continue;
+    findings.push({ file: filePath, line, col, rule: "no-undef", message: `'${ref.name}' is not defined` });
+  }
+  return findings;
+}
+
+// ---------------------------------------------------------------------------------------------
 // Ratcheted rules (#327): structure and design-token rules rolled out by baseline.
 //
 // A rule that already has findings records its count per file in scripts/lint-baseline.json. A file may
@@ -630,7 +1066,10 @@ export function lintDirectory(dirPath, repoRoot = path.resolve(HERE, "..")) {
     const source = fs.readFileSync(file, "utf8");
     const rel = path.relative(repoRoot, file).replaceAll("\\", "/");
     loaded.push({ path: rel, source });
-    if (!file.endsWith(".css")) findings.push(...lintSource(source, file));
+    if (!file.endsWith(".css")) {
+      findings.push(...lintSource(source, file));
+      findings.push(...lintNoUndef(source, file));
+    }
   }
   const structure = lintStructure(loaded); // repo-relative paths, the baseline keys
   return { filesScanned: files.length, findings, structure };
