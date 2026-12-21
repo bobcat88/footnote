@@ -2,7 +2,7 @@
 use super::cache::{
     Verified, matrix, matrix_with_fp, verified, verified_with_fp, warm_vector_count,
 };
-use super::fuse::{Cand, Dense, fuse};
+use super::fuse::{Cand, Dense, DenseMeta, OwnedMeta, fuse};
 use super::lang::model_z_weights;
 use super::pool::query_vectors;
 use super::quant::dot_i8;
@@ -208,7 +208,7 @@ pub(crate) fn select_dense_strategy(
     if inputs.total_vectors == 0 {
         return StrategyDecision {
             strategy: DenseStrategy::EmptySkip,
-            reason: "corpus_empty",
+            reason: "vectors_empty",
             selectivity,
             simd: inputs.simd,
         };
@@ -436,7 +436,7 @@ fn search_resolved_with_mode(
                 has_rabitq,
             },
         );
-        if decision.strategy == DenseStrategy::EmptySkip {
+        if decision.strategy == DenseStrategy::EmptySkip && eligible_count == Some(0) {
             return Ok(json!({
                 "mode":"hybrid_cc","results":[],"records":[],"trust":crate::store::TRUST,
                 "strategy":decision.strategy.as_str(),"strategy_decision":decision,
@@ -444,7 +444,11 @@ fn search_resolved_with_mode(
             }));
         }
         let lex = lexical_shortlist(c, q, f, only, &private)?;
-        let qvecs = query_vectors(recipes, q)?;
+        let qvecs = if decision.strategy == DenseStrategy::EmptySkip {
+            Vec::new()
+        } else {
+            query_vectors(recipes, q)?
+        };
         let keep = |kind: &str, id: i64| match kind {
             "record" => eligible.as_ref().is_none_or(|ids| ids.contains(&id)),
             _ => !structured && only.is_none_or(|o| o.contains(&id)) && !private.contains(&id),
@@ -454,7 +458,17 @@ fn search_resolved_with_mode(
             "search.vectors",
             (|| -> Result<_> {
                 match decision.strategy {
-                    DenseStrategy::EmptySkip => unreachable!("handled above"),
+                    DenseStrategy::EmptySkip => Ok((
+                        Dense {
+                            meta: DenseMeta::Owned(Box::new(OwnedMeta {
+                                keys: Vec::new(),
+                                sigs: Vec::new(),
+                            })),
+                            z: Vec::new(),
+                            cos: Vec::new(),
+                        },
+                        None,
+                    )),
                     DenseStrategy::EligibleDirectScan => adaptive_direct_scores(
                         c,
                         recipes,
@@ -1923,6 +1937,47 @@ mod tests {
                 "{label}: private chunk 2 leaked"
             );
         }
+    }
+
+    #[test]
+    fn adaptive_zero_vectors_matches_legacy_lexical_results() {
+        let _g = crate::CACHES.lock().unwrap_or_else(|e| e.into_inner());
+        let t = tempfile::tempdir().unwrap();
+        let (c, model) = corpus(t.path(), 2);
+        c.execute("DELETE FROM embeddings", []).unwrap();
+        c.execute(
+            "INSERT INTO records(fingerprint,payload,payload_sha256,status,revision) VALUES('f',json_object('root_cause','alpha failure'),'s','validated',1)",
+            [],
+        )
+        .unwrap();
+        let recipes = [resolve(&model).unwrap()];
+        let filters = crate::records::Filters::default();
+        let legacy = search_resolved_with_mode(
+            &c,
+            "alpha",
+            10,
+            20,
+            &filters,
+            &recipes,
+            StrategyMode::LegacyThreshold,
+        )
+        .unwrap();
+        let adaptive = search_resolved_with_mode(
+            &c,
+            "alpha",
+            10,
+            20,
+            &filters,
+            &recipes,
+            StrategyMode::Adaptive,
+        )
+        .unwrap();
+        assert!(!legacy["results"].as_array().unwrap().is_empty());
+        assert!(!legacy["records"].as_array().unwrap().is_empty());
+        assert_eq!(adaptive["strategy_decision"]["reason"], "vectors_empty");
+        assert_eq!(adaptive["with_vectors"], 0);
+        assert_eq!(adaptive["results"], legacy["results"]);
+        assert_eq!(adaptive["records"], legacy["records"]);
     }
 
     /// Release benchmark for #734 comparing dense retrieval strategies across corpus sizes
