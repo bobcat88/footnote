@@ -48,6 +48,8 @@ fn run(state: &Path, policy: &Path, envs: &[(&str, &str)], args: &[&str]) -> (bo
     (out.status.success(), v)
 }
 
+const FIXTURE_READ_TIMEOUT: Duration = Duration::from_millis(250);
+
 fn spawn_release_server(
     dll_bytes: Vec<u8>,
     checksum: String,
@@ -83,8 +85,18 @@ fn spawn_release_server(
             let Ok((mut stream, _)) = listener.accept() else {
                 break;
             };
+            let _ = stream.set_read_timeout(Some(FIXTURE_READ_TIMEOUT));
             let mut buf = [0u8; 4096];
-            let n = stream.read(&mut buf).unwrap_or(0);
+            let n = match stream.read(&mut buf) {
+                Ok(n) => n,
+                Err(e)
+                    if e.kind() == std::io::ErrorKind::TimedOut
+                        || e.kind() == std::io::ErrorKind::WouldBlock =>
+                {
+                    continue;
+                }
+                Err(_) => continue,
+            };
             let req = String::from_utf8_lossy(&buf[..n]);
             let path = req
                 .lines()
@@ -117,7 +129,7 @@ fn stop_server(base: &str, handle: std::thread::JoinHandle<()>) {
     let _ = std::net::TcpStream::connect(base.trim_start_matches("http://")).map(|mut s| {
         let _ = s.write_all(b"GET /__stop HTTP/1.1\r\nHost: localhost\r\n\r\n");
     });
-    let _ = handle.join();
+    handle.join().expect("gpu release fixture thread panicked");
 }
 
 #[test]
@@ -316,5 +328,31 @@ fn gpu_readiness_missing_driver_download_verify_mismatch_and_toggle_off() {
             .unwrap()
             .contains("managed laptops"),
         "{locked_out}"
+    );
+}
+
+#[test]
+fn gpu_fixture_shutdown_bounded_on_silent_client() {
+    let (base, srv) = spawn_release_server(Vec::new(), "0".repeat(64), None, false);
+    let addr = base.trim_start_matches("http://");
+    let _silent_client = std::net::TcpStream::connect(addr).unwrap();
+    let started = std::time::Instant::now();
+    stop_server(&base, srv);
+    assert!(
+        started.elapsed() < Duration::from_secs(5),
+        "stop_server took {:?} with a silent client",
+        started.elapsed()
+    );
+}
+
+#[test]
+fn gpu_fixture_shutdown_propagates_thread_panic() {
+    let handle = std::thread::spawn(|| panic!("simulated fixture failure"));
+    let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        stop_server("http://127.0.0.1:1", handle);
+    }));
+    assert!(
+        res.is_err(),
+        "expected stop_server to propagate fixture thread panic"
     );
 }
