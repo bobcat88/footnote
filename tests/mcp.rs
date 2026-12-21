@@ -115,6 +115,86 @@ fn text(result: &Value) -> String {
 }
 
 #[test]
+fn mcp_envelope_validation_precedes_notification_handling() {
+    let t = tmp();
+    let db = fixture(&t);
+    for request in [
+        json!({}),
+        json!({"method":"ping"}),
+        json!({"jsonrpc":"1.0","method":"ping"}),
+        json!({"jsonrpc":"2.0"}),
+        json!({"jsonrpc":"2.0","method":""}),
+        json!({"jsonrpc":"2.0","method":1}),
+        json!({"jsonrpc":"2.0","method":"ping","id":true}),
+        json!({"jsonrpc":"2.0","method":"ping","id":{}}),
+        json!({"jsonrpc":"2.0","method":"ping","id":[]}),
+    ] {
+        let replies = responses(&session(&db, std::slice::from_ref(&request)));
+        assert_eq!(replies.len(), 1, "{request}");
+        assert_eq!(replies[0]["error"]["code"], -32600, "{request}");
+    }
+    assert!(session(&db, &[json!({"jsonrpc":"2.0","method":"ping"})]).is_empty());
+    for id in [json!(null), json!(1), json!("client")] {
+        let replies = responses(&session(
+            &db,
+            &[json!({"jsonrpc":"2.0","method":"ping","id":id})],
+        ));
+        assert_eq!(replies[0]["id"], id);
+        assert!(replies[0].get("result").is_some());
+    }
+}
+
+#[test]
+fn mcp_initialize_negotiates_supported_versions() {
+    let t = tmp();
+    let db = fixture(&t);
+    for (requested, expected) in [
+        ("2024-11-05", "2024-11-05"),
+        ("2025-03-26", "2025-03-26"),
+        ("2025-06-18", "2025-06-18"),
+        ("2025-11-25", "2025-11-25"),
+        ("2099-01-01", "2025-11-25"),
+    ] {
+        let replies = responses(&session(
+            &db,
+            &[
+                json!({"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":requested}}),
+            ],
+        ));
+        assert_eq!(replies[0]["result"]["protocolVersion"], expected);
+    }
+}
+
+#[test]
+fn mcp_route_safety_flags_require_booleans() {
+    let t = tmp();
+    let db = fixture(&t);
+    for flag in ["security", "destructive", "review"] {
+        for value in [json!(null), json!(true), json!(false)] {
+            let result = call(
+                &db,
+                "footnote_route",
+                json!({"task":"rename variable", flag:value}),
+            );
+            assert_ne!(result["isError"], true, "{flag}: {value} {result}");
+        }
+        for value in [json!("true"), json!(1), json!([]), json!({})] {
+            let result = call(
+                &db,
+                "footnote_route",
+                json!({"task":"rename variable", flag:value}),
+            );
+            assert_eq!(result["isError"], true, "{flag}: {value} {result}");
+            assert!(text(&result).contains(&format!("`{flag}` must be a boolean")));
+        }
+    }
+    assert_ne!(
+        call(&db, "footnote_route", json!({"task":"rename variable"}))["isError"],
+        true
+    );
+}
+
+#[test]
 fn notification_method_with_an_id_gets_a_reply() {
     let t = tmp();
     let db = fixture(&t);
@@ -181,7 +261,7 @@ fn mcp_jsonrpc_protocol_and_tools_list_contract() {
 
     // 2. No requested version: default, and a string id is echoed verbatim.
     assert_eq!(rs[1]["id"], "no-version");
-    assert_eq!(rs[1]["result"]["protocolVersion"], "2024-11-05");
+    assert_eq!(rs[1]["result"]["protocolVersion"], "2025-11-25");
 
     // 3. ping returns empty object.
     assert_eq!(rs[2]["id"], 2);

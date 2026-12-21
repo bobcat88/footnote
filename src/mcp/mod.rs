@@ -33,7 +33,9 @@ mod orientation;
 use code::{code_tool, joined_code};
 
 /// Protocol version used when the client does not request one.
-const PROTOCOL_VERSION: &str = "2024-11-05";
+const SUPPORTED_PROTOCOL_VERSIONS: &[&str] =
+    &["2024-11-05", "2025-03-26", "2025-06-18", "2025-11-25"];
+const PROTOCOL_VERSION: &str = "2025-11-25";
 /// Largest single request line accepted (bytes); larger lines are refused.
 pub(crate) const MAX_LINE: usize = 1_000_000;
 /// Requests being handled right now, so a daemon whose binary was replaced exits between requests, not during one.
@@ -743,27 +745,38 @@ fn handle(
             "invalid request: expected a JSON object",
         ));
     };
-    // A message without an `id` is a notification and never gets a reply.
-    if !object.contains_key("id") {
-        return None;
-    }
-    let id = object.get("id").cloned().unwrap_or(Value::Null);
-    if let Some(version) = object.get("jsonrpc")
-        && version.as_str() != Some("2.0")
-    {
+    let id = match object.get("id") {
+        None | Some(Value::Null) => Value::Null,
+        Some(value @ (Value::String(_) | Value::Number(_))) => value.clone(),
+        Some(_) => {
+            return Some(rpc_error(
+                Value::Null,
+                -32600,
+                "invalid request: invalid id",
+            ));
+        }
+    };
+    if object.get("jsonrpc").and_then(Value::as_str) != Some("2.0") {
         return Some(rpc_error(
             id,
             -32600,
             "invalid request: jsonrpc must be \"2.0\"",
         ));
     }
-    let Some(method) = object.get("method").and_then(Value::as_str) else {
+    let Some(method) = object
+        .get("method")
+        .and_then(Value::as_str)
+        .filter(|m| !m.is_empty())
+    else {
         return Some(rpc_error(
             id,
             -32600,
             "invalid request: missing string method",
         ));
     };
+    if !object.contains_key("id") {
+        return None;
+    }
     let params = object.get("params").cloned().unwrap_or(Value::Null);
     Some(match method {
         "initialize" => {
@@ -845,6 +858,7 @@ fn initialize(params: &Value) -> Value {
     let protocol = params
         .get("protocolVersion")
         .and_then(Value::as_str)
+        .filter(|version| SUPPORTED_PROTOCOL_VERSIONS.contains(version))
         .unwrap_or(PROTOCOL_VERSION);
     json!({
         "protocolVersion": protocol,
@@ -3373,6 +3387,14 @@ fn enum_arg(args: &Value, key: &str, allowed: &[&str], default: &str) -> Result<
     }
 }
 
+fn optional_bool(args: &Value, key: &str) -> Result<bool> {
+    match args.get(key) {
+        None | Some(Value::Null) => Ok(false),
+        Some(Value::Bool(value)) => Ok(*value),
+        Some(_) => bail!("`{key}` must be a boolean"),
+    }
+}
+
 fn optional_text(args: &Value, key: &str, max: usize) -> Result<Option<String>> {
     match args.get(key) {
         None | Some(Value::Null) => Ok(None),
@@ -3466,9 +3488,9 @@ fn route_tool_in(
         None => cls.tier,
     };
 
-    let security = args["security"].as_bool().unwrap_or(false) || cls.floor;
-    let destructive = args["destructive"].as_bool().unwrap_or(false);
-    let review = args["review"].as_bool().unwrap_or(false);
+    let security = optional_bool(args, "security")? || cls.floor;
+    let destructive = optional_bool(args, "destructive")?;
+    let review = optional_bool(args, "review")?;
     let floor = security || destructive || review;
     let pinned = optional_text(args, "pinned", 120)?;
     let seat = optional_text(args, "seat", 120)?;
