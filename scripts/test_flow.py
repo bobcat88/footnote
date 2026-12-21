@@ -148,7 +148,9 @@ class TestFlow(unittest.TestCase):
             key_file = root / "key.hex"
             key_file.write_text("00", encoding="ascii")
             calls: list[tuple[list[str], str]] = []
-            expected_wt = Path(r"D:\wt\fn-release-0.32.0") if flow.os.name == "nt" else Path("/tmp/fn-release-0.32.0")
+            # The release creates this folder for real, and not every machine has the default drive.
+            wt_dir = root / "wt"
+            expected_wt = wt_dir / "fn-release-0.32.0"
 
             def fake_runner(cmd, **kwargs):
                 calls.append((list(cmd), str(kwargs.get("cwd"))))
@@ -157,7 +159,7 @@ class TestFlow(unittest.TestCase):
                 return subprocess.CompletedProcess(args=cmd, returncode=0, stdout="", stderr="")
 
             args = flow.build_parser().parse_args(["release", "0.32.0", "--key-file", str(key_file)])
-            with mock.patch.object(flow, "git_common_dir", return_value=common):
+            with mock.patch.object(flow, "git_common_dir", return_value=common), mock.patch.object(flow, "RELEASE_WORKTREE_DIR", wt_dir):
                 rc = flow.cmd_release(
                     args,
                     root=root,

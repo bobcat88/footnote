@@ -30,6 +30,7 @@ import gitlab_api  # noqa: E402
 import release_local  # noqa: E402
 
 ROOT = Path(__file__).resolve().parent.parent
+RELEASE_WORKTREE_DIR = Path(r"D:\wt") if os.name == "nt" else Path("/tmp")
 DEFAULT_GATE_WORKTREE = Path(r"D:\wt\fn-gate") if os.name == "nt" else Path("/tmp/fn-gate")
 DEFAULT_SIGNATURE = (
     '<img src="https://gitlab.com/johanproust/footnote/-/raw/main/docs/assets/agents/gemini.svg" '
@@ -375,7 +376,7 @@ def cmd_release(
     version = release_local.normalize_version(args.version) if args.version else release_local.workspace_version(root)
     tag = f"v{version}"
     branch = f"release/{tag}"
-    wt = Path(r"D:\wt") / f"fn-release-{version}" if os.name == "nt" else Path(f"/tmp/fn-release-{version}")
+    wt = RELEASE_WORKTREE_DIR / f"fn-release-{version}"
     cp = checkpoint_path(f"release-{version}", root=root)
     state = load_checkpoint(cp) if args.resume else {"version": version, "completed": []}
     completed: list[str] = list(state.get("completed", []))  # type: ignore[arg-type]

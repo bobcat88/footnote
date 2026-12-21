@@ -156,6 +156,10 @@ pub(super) fn litellm_price_lookup(cache: &LiteLlmCache, model: &str) -> Option<
 
 pub(super) static LITELLM_ACTIVE: std::sync::RwLock<Option<LiteLlmCache>> =
     std::sync::RwLock::new(None);
+/// Tests run reports in parallel: each one holds this from setting `LITELLM_ACTIVE` until its last price, so another test's
+/// catalog (usually none) never prices its requests.
+#[cfg(test)]
+pub(super) static LITELLM_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 pub(super) static BUNDLED_LITELLM: std::sync::OnceLock<Option<LiteLlmCache>> =
     std::sync::OnceLock::new();
 

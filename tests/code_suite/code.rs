@@ -394,11 +394,19 @@ fn the_architecture_map_counts_blocks_links_and_outside_packages() {
             "symbols": [{"name": "base", "references": 2}], "other_symbols": 0}]),
         "{map}"
     );
-    let ext = &map["outside"][0];
-    assert_eq!(
-        (ext["package"].as_str(), ext["references"].as_i64()),
-        (Some("ext"), Some(1)),
-        "{map}"
+    // `outside` is ordered by references, most first. Whether rust-analyzer also reports `core` (the `u8` `+`) depends on
+    // its version, so find `ext` by name rather than by place.
+    let outside = map["outside"].as_array().unwrap();
+    let ext = outside
+        .iter()
+        .find(|o| o["package"] == "ext")
+        .unwrap_or_else(|| panic!("ext missing from outside: {map}"));
+    assert_eq!(ext["references"].as_i64(), Some(1), "{map}");
+    assert!(
+        outside
+            .windows(2)
+            .all(|w| w[0]["references"].as_i64() >= w[1]["references"].as_i64()),
+        "outside must stay ordered by references: {map}"
     );
     assert_eq!(ext["used_by"], serde_json::json!(["crates/b"]), "{map}");
 }

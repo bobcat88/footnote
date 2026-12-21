@@ -158,7 +158,8 @@ class TestReleaseLocal(unittest.TestCase):
                 sleep_fn=lambda _: None,
             )
         self.assertGreaterEqual(len(recorded), 1)
-        self.assertTrue(recorded[0][0].endswith(("bash", "bash.exe")))
+        # shutil.which keeps the PATHEXT case on Windows (bash.EXE) when Git is not under Program Files.
+        self.assertTrue(recorded[0][0].lower().endswith(("bash", "bash.exe")))
         self.assertEqual(recorded[0][1:3], ["scripts/publish_wiki.sh", "v0.18.0"])
         self.assertNotIn("\\", recorded[0][1])
         create_cmds = [c for c in recorded if c[:3] == ["glab", "release", "create"]]
