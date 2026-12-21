@@ -168,9 +168,9 @@ def is_version_only_manifest_diff(path: str, diff_lines: list[str]) -> bool:
         else:
             if not TOML_VERSION_RE.fullmatch(body):
                 return False
-            if is_lock and current_lock_pkg is not None and current_lock_pkg not in FOOTNOTE_CRATES:
+            if is_lock and current_lock_pkg not in FOOTNOTE_CRATES:
                 return False
-            if is_cargo_toml and current_section is not None and current_section not in ("workspace.package", "package"):
+            if is_cargo_toml and current_section not in ("workspace.package", "package"):
                 return False
 
     return changed_count > 0
