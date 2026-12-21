@@ -275,12 +275,7 @@ pub(super) struct EmbeddingFingerprint {
 }
 
 pub(super) fn has_embedding_generation_table(c: &Connection) -> bool {
-    c.query_row(
-        "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='embedding_generation')",
-        [],
-        |r| r.get(0),
-    )
-    .unwrap_or(false)
+    crate::store::table_exists(c, "embedding_generation").unwrap_or(false)
 }
 
 pub(super) fn embedding_fingerprint(
@@ -380,11 +375,9 @@ pub(super) fn warm_vector_count(c: &Connection, identity: &str) -> Result<Option
 }
 
 fn has_corpus_tables(c: &Connection) -> bool {
-    c.prepare_cached(
-        "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='chunks') AND EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='sources') AND EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='records')",
-    )
-    .and_then(|mut s| s.query_row([], |r| r.get(0)))
-    .unwrap_or(false)
+    crate::store::table_exists(c, "chunks").unwrap_or(false)
+        && crate::store::table_exists(c, "sources").unwrap_or(false)
+        && crate::store::table_exists(c, "records").unwrap_or(false)
 }
 
 /// Compact 1-bit RaBitQ index for `identity` (used only above `SCAN_LIMIT`), cached per connection state, fingerprint, and corpus state.

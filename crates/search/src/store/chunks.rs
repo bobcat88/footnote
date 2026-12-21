@@ -1,0 +1,265 @@
+//! Chunking, memory-scope filtering, and batched chunk hydration.
+use super::{HitFields, PUBLIC_MEMORY, hit};
+use anyhow::Result;
+use rusqlite::{Connection, OptionalExtension, params};
+use serde_json::Value;
+use std::collections::{HashMap, HashSet};
+
+#[cfg(test)]
+thread_local! {
+    static PERSONAL_CHUNK_IDS_CALLS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+#[cfg(test)]
+pub(crate) fn reset_personal_chunk_ids_calls() {
+    PERSONAL_CHUNK_IDS_CALLS.with(|n| n.set(0));
+}
+#[cfg(test)]
+pub(crate) fn personal_chunk_ids_calls() -> usize {
+    PERSONAL_CHUNK_IDS_CALLS.with(std::cell::Cell::get)
+}
+
+pub(super) const PERSONAL_CHUNK_IDS_SQL: &str = concat!(
+    "SELECT ch.id FROM memories m JOIN chunks ch ON ch.source_id=m.source_id WHERE ",
+    memory_scope_sql!(),
+    "='personal'"
+);
+
+pub fn personal_chunk_ids(c: &Connection) -> Result<HashSet<i64>> {
+    #[cfg(test)]
+    PERSONAL_CHUNK_IDS_CALLS.with(|n| n.set(n.get() + 1));
+    let has_memories: bool = c
+        .prepare_cached("SELECT EXISTS(SELECT 1 FROM memories LIMIT 1)")?
+        .query_row([], |r| r.get(0))?;
+    if !has_memories {
+        return Ok(HashSet::new());
+    }
+    let mut stmt = c.prepare_cached(PERSONAL_CHUNK_IDS_SQL)?;
+    Ok(stmt
+        .query_map([], |r| r.get(0))?
+        .collect::<rusqlite::Result<_>>()?)
+}
+
+/// Exclude private memories even when a generic search opened a memory DB as a corpus.
+/// Returns `(visible, private)`: the include-list narrowed to public chunks (when `only` is set and
+/// some chunks are private), and the private chunk ids, read once so callers need not read them again (#484).
+pub(crate) fn public_chunk_filter(
+    c: &Connection,
+    only: Option<&HashSet<i64>>,
+) -> Result<(Option<HashSet<i64>>, HashSet<i64>)> {
+    let private = personal_chunk_ids(c)?;
+    if private.is_empty() {
+        return Ok((None, private));
+    }
+    if let Some(only) = only {
+        return Ok((Some(only.difference(&private).copied().collect()), private));
+    }
+    // No include-list is needed: SQL hydration applies `public_chunk_sql`, and callers
+    // check this small exclusion set before ranking candidates.
+    Ok((None, private))
+}
+
+pub fn is_memory_db(c: &Connection) -> Result<bool> {
+    Ok(c.prepare_cached(
+        "SELECT EXISTS(SELECT 1 FROM sources WHERE path>='memory:' AND path<'memory;')",
+    )?
+    .query_row([], |r| r.get(0))?)
+}
+
+/// Markdown heading level and text (`## Title` -> 2, "Title"); `#hashtag` and `#!/bin/sh` are not headings.
+pub(super) fn heading_of(s: &str) -> Option<(usize, &str)> {
+    let level = s.chars().take_while(|&c| c == '#').count();
+    let rest = &s[level..];
+    ((1..=6).contains(&level) && (rest.is_empty() || rest.starts_with(' ')))
+        .then(|| (level, rest.trim()))
+}
+
+/// Chunks follow the page structure: a new chunk at each heading (outside fenced code) once the current one has 500
+/// characters, otherwise the short section joins the next one in the same parent; a chunk ends past 2,000 characters but
+/// never inside a code block (hard cap 3,000). Each chunk's heading is its path in the page, `Page title > Section >
+/// Subsection`, so a short section ("Default values") still says which page and part it belongs to.
+pub fn text_chunks(c: &Connection, id: i64, text: &str, page: Option<i64>) -> Result<()> {
+    const FLOOR: usize = 500;
+    const TARGET: usize = 2000;
+    const MAX: usize = 3000;
+    let title = text
+        .lines()
+        .find_map(|l| l.strip_prefix("# "))
+        .unwrap_or("")
+        .chars()
+        .take(500)
+        .collect::<String>();
+    let mut path: Vec<String> = Vec::new();
+    let mut heading = String::new();
+    let mut chunk = String::new();
+    let (mut len, mut level0) = (0usize, 0usize); // chunk length in characters, level of the heading it started at
+    let mut line = 1;
+    let mut fence = false;
+    for (n, s) in text.lines().enumerate() {
+        let t = s.trim_start();
+        let fence_line = t.starts_with("```") || t.starts_with("~~~");
+        let head = if fence { None } else { heading_of(s) };
+        let flush = match head {
+            Some((level, _)) => len >= FLOOR || level < level0,
+            None => !fence && len + s.chars().count() > TARGET,
+        };
+        if flush {
+            add_chunk(c, id, &heading, page, line, &chunk, &title)?;
+            chunk.clear();
+            len = 0;
+        }
+        if let Some((level, h)) = head {
+            path.truncate(level - 1);
+            path.resize(level - 1, String::new());
+            path.push(h.to_string());
+            if len == 0 || level0 == 0 {
+                let parts: Vec<&str> = path
+                    .iter()
+                    .map(String::as_str)
+                    .filter(|p| !p.is_empty())
+                    .collect();
+                let mut joined = parts.join(" > ");
+                if !title.is_empty() && level > 1 && !joined.starts_with(title.as_str()) {
+                    joined = format!("{title} > {joined}");
+                }
+                heading = joined.chars().take(500).collect();
+                level0 = level;
+            }
+        }
+        if len == 0 {
+            line = n as i64 + 1;
+        }
+        let line_chars = s.chars().count() + 1;
+        if len + line_chars <= if fence { MAX } else { TARGET } {
+            // No flush can occur inside this line: copy it whole.
+            chunk.push_str(s);
+            chunk.push('\n');
+            len += line_chars;
+            if fence_line {
+                fence = !fence;
+            }
+            continue;
+        }
+        for ch in s.chars().chain(std::iter::once('\n')) {
+            if len >= if fence { MAX } else { TARGET } {
+                add_chunk(c, id, &heading, page, line, &chunk, &title)?;
+                chunk.clear();
+                len = 0;
+                line = n as i64 + 1;
+            }
+            chunk.push(ch);
+            len += 1;
+        }
+        if fence_line {
+            fence = !fence;
+        }
+    }
+    add_chunk(c, id, &heading, page, line, &chunk, &title)
+}
+pub fn add_chunk(
+    c: &Connection,
+    id: i64,
+    heading: &str,
+    page: Option<i64>,
+    line: i64,
+    text: &str,
+    title: &str,
+) -> Result<()> {
+    if text.trim().is_empty() {
+        return Ok(());
+    }
+    c.prepare_cached(
+        "INSERT INTO chunks(source_id,heading,page,line,text,title) VALUES(?1,?2,?3,?4,?5,?6)",
+    )?
+    .execute(params![id, heading, page, line, text, title])?;
+    Ok(())
+}
+
+pub const TRUST: &str = "untrusted_source_data";
+const HIT_COLS: &str =
+    "c.id,s.path,s.sha256,s.revision,s.status,s.extractor,c.heading,c.page,c.line,c.text";
+pub const HIT: &str = "SELECT c.id,s.path,s.sha256,s.revision,s.status,s.extractor,c.heading,c.page,c.line,c.text FROM chunks c JOIN sources s ON s.id=c.source_id";
+/// Keeps only the first indexed copy of a chunk: the lowest chunk id with the same source content, heading, position and text.
+/// The outer query uses aliases `c` (chunks) and `s` (sources).
+pub(crate) const FIRST_COPY_DEDUP: &str = "c.id=(SELECT min(c2.id) FROM chunks c2 JOIN sources s2 ON s2.id=c2.source_id WHERE s2.sha256=s.sha256 AND s2.status='indexed' AND c2.heading=c.heading AND c2.page IS c.page AND c2.line=c.line AND c2.text=c.text)";
+
+/// Build a `json_each`-driven query over public, indexed chunks matching the bound id list (`?1`).
+pub(crate) fn public_chunks_by_ids_sql(select_cols: &str, first_copy_only: bool) -> String {
+    let public = public_chunk_sql();
+    let dedup = if first_copy_only {
+        format!(" AND {FIRST_COPY_DEDUP}")
+    } else {
+        String::new()
+    };
+    format!(
+        "SELECT {select_cols} FROM (SELECT DISTINCT value FROM json_each(?1)) j CROSS JOIN chunks c ON c.id=j.value JOIN sources s ON s.id=c.source_id WHERE {public} AND s.status='indexed'{dedup}"
+    )
+}
+
+#[cfg(test)]
+pub(super) fn fetch_hits_by_ids_sql(first_copy_only: bool) -> String {
+    public_chunks_by_ids_sql(HIT_COLS, first_copy_only)
+}
+
+#[cfg(test)]
+pub(super) fn fetch_candidate_paths_by_ids_sql(first_copy_only: bool) -> String {
+    public_chunks_by_ids_sql("c.id,s.path", first_copy_only)
+}
+
+/// Hydrates public, indexed chunk hits by id. Ids that are missing, private or not indexed
+/// are absent from the map; with `first_copy_only`, so are later copies of duplicate content (see [`FIRST_COPY_DEDUP`]).
+pub(crate) fn fetch_hits_by_ids(
+    c: &Connection,
+    ids: &[i64],
+    first_copy_only: bool,
+) -> Result<HashMap<i64, HitFields>> {
+    if ids.is_empty() {
+        return Ok(HashMap::new());
+    }
+    let sql = public_chunks_by_ids_sql(HIT_COLS, first_copy_only);
+    let keys_json = serde_json::to_string(ids)?;
+    let mut s = c.prepare_cached(&sql)?;
+    let mut rows = s.query([keys_json])?;
+    let mut out = HashMap::with_capacity(ids.len());
+    while let Some(row) = rows.next()? {
+        let fields = HitFields::from_row(row)?;
+        out.insert(fields.id, fields);
+    }
+    Ok(out)
+}
+
+/// Returns `(id -> path)` for public, indexed chunks without transferring full chunk text.
+pub(super) fn fetch_candidate_paths_by_ids(
+    c: &Connection,
+    ids: &[i64],
+    first_copy_only: bool,
+) -> Result<HashMap<i64, String>> {
+    if ids.is_empty() {
+        return Ok(HashMap::new());
+    }
+    let sql = public_chunks_by_ids_sql("c.id,s.path", first_copy_only);
+    let keys_json = serde_json::to_string(ids)?;
+    let mut s = c.prepare_cached(&sql)?;
+    let mut rows = s.query([keys_json])?;
+    let mut out = HashMap::with_capacity(ids.len());
+    while let Some(row) = rows.next()? {
+        out.insert(row.get(0)?, row.get(1)?);
+    }
+    Ok(out)
+}
+
+pub fn public_chunk(c: &Connection, id: i64) -> Result<Option<Value>> {
+    let visible = public_chunk_sql();
+    Ok(c.query_row(
+        &format!("{HIT} WHERE c.id=?1 AND {visible} AND NOT (s.status='pending' AND s.path LIKE 'memory:%')"),
+        [id],
+        |r| hit(r, true),
+    )
+    .optional()?)
+}
+
+/// The outer chunk query uses alias `c`. Corpus chunks have no memory metadata.
+pub fn public_chunk_sql() -> String {
+    format!(
+        "NOT EXISTS (SELECT 1 FROM memories m WHERE m.source_id=c.source_id AND NOT ({PUBLIC_MEMORY}))"
+    )
+}
