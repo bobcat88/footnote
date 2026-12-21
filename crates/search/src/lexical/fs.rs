@@ -25,29 +25,68 @@ pub(super) fn leaf_no_link(path: &Path) -> Result<()> {
     Ok(())
 }
 
-fn read_meta_bytes(meta: &Path) -> std::io::Result<Vec<u8>> {
-    // On Windows, `MoveFileExW` replacing an existing file can briefly yield `NotFound` or `PermissionDenied`
-    // (`STATUS_DELETE_PENDING`) to a concurrent lockless reader before the replacement entry becomes visible.
-    #[cfg(windows)]
-    for attempt in 0..15 {
-        match fs::read(meta) {
-            Ok(bytes) => return Ok(bytes),
-            Err(e)
-                if matches!(
-                    e.kind(),
-                    std::io::ErrorKind::NotFound | std::io::ErrorKind::PermissionDenied
-                ) && attempt < 14 =>
-            {
-                if attempt < 5 {
+/// Format a fail-closed diagnostic naming the derived index directory to remove.
+pub(super) fn corrupt_index_msg(
+    label: &str,
+    location: &Path,
+    dir: &Path,
+    detail: Option<&str>,
+) -> String {
+    let sep = if label.is_empty() { "" } else { " " };
+    let reason = detail.map_or(String::new(), |d| format!(": {d}"));
+    format!(
+        "corrupt derived lexical index{sep}{label} at {}{reason} (remove {} and re-index)",
+        location.display(),
+        dir.display()
+    )
+}
+
+/// On Windows, `MoveFileExW` replacing an existing file can briefly fail with `STATUS_DELETE_PENDING`
+/// (`PermissionDenied`) or `NotFound` before the replacement entry settles; retry with yield then 1 ms sleep.
+#[cfg(windows)]
+fn retry_windows_delete_pending<S, T, E>(
+    max_retries: u8,
+    mut state: S,
+    mut op: impl FnMut(S) -> std::result::Result<T, (S, E)>,
+    mut is_retryable: impl FnMut(&E) -> bool,
+) -> std::result::Result<T, E> {
+    let mut attempt = 0_u8;
+    loop {
+        match op(state) {
+            Ok(val) => return Ok(val),
+            Err((next_state, err)) if attempt < max_retries && is_retryable(&err) => {
+                attempt += 1;
+                state = next_state;
+                if attempt <= 5 {
                     std::thread::yield_now();
                 } else {
                     std::thread::sleep(std::time::Duration::from_millis(1));
                 }
             }
-            Err(e) => return Err(e),
+            Err((_, err)) => return Err(err),
         }
     }
-    fs::read(meta)
+}
+
+fn read_meta_bytes(meta: &Path) -> std::io::Result<Vec<u8>> {
+    #[cfg(windows)]
+    {
+        retry_windows_delete_pending(
+            14,
+            (),
+            |()| fs::read(meta).map_err(|e| ((), e)),
+            |e| {
+                matches!(
+                    e.kind(),
+                    std::io::ErrorKind::NotFound | std::io::ErrorKind::PermissionDenied
+                )
+            },
+        )
+    }
+    #[cfg(not(windows))]
+    {
+        fs::read(meta)
+    }
 }
 
 pub(super) fn read_built(dir: &Path, id: Option<i64>) -> Result<MetaState> {
@@ -69,9 +108,8 @@ pub(super) fn read_built_with(
         }
         Ok(m) if !m.is_dir() => {
             anyhow::bail!(
-                "corrupt derived lexical index at {}: expected directory (remove {} and re-index)",
-                dir.display(),
-                dir.display()
+                "{}",
+                corrupt_index_msg("", dir, dir, Some("expected directory"))
             );
         }
         Ok(_) => {}
@@ -82,28 +120,13 @@ pub(super) fn read_built_with(
         Ok(bytes) => bytes,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(MetaState::Incomplete),
         Err(e) => {
-            return Err(e).with_context(|| {
-                format!(
-                    "corrupt derived lexical index metadata at {} (remove {} and re-index)",
-                    meta.display(),
-                    dir.display()
-                )
-            });
+            return Err(e).with_context(|| corrupt_index_msg("metadata", &meta, dir, None));
         }
     };
-    let v: serde_json::Value = serde_json::from_slice(&bytes).with_context(|| {
-        format!(
-            "corrupt derived lexical index metadata JSON at {} (remove {} and re-index)",
-            meta.display(),
-            dir.display()
-        )
-    })?;
+    let v: serde_json::Value = serde_json::from_slice(&bytes)
+        .with_context(|| corrupt_index_msg("metadata JSON", &meta, dir, None))?;
     let seq = v["built_seq"].as_i64().with_context(|| {
-        format!(
-            "corrupt derived lexical index metadata at {}: missing integer built_seq (remove {} and re-index)",
-            meta.display(),
-            dir.display()
-        )
+        corrupt_index_msg("metadata", &meta, dir, Some("missing integer built_seq"))
     })?;
     if v["analyzer"] != ANALYZER
         || v["schema"].as_u64() != Some(SCHEMA_VERSION)
@@ -143,27 +166,13 @@ fn write_meta_payload(dir: &Path, payload: &str) -> Result<()> {
     let target = dir.join(META);
     #[cfg(windows)]
     {
-        let mut temp_path = tmp.into_temp_path();
-        let mut attempt = 0_u8;
-        loop {
-            match temp_path.persist(&target) {
-                Ok(()) => break,
-                Err(e)
-                    if e.error.kind() == std::io::ErrorKind::PermissionDenied && attempt < 50 =>
-                {
-                    attempt += 1;
-                    temp_path = e.path;
-                    if attempt <= 5 {
-                        std::thread::yield_now();
-                    } else {
-                        std::thread::sleep(std::time::Duration::from_millis(1));
-                    }
-                }
-                Err(e) => {
-                    return Err(e.error).with_context(|| format!("persist {}", target.display()));
-                }
-            }
-        }
+        retry_windows_delete_pending(
+            50,
+            tmp.into_temp_path(),
+            |temp_path| temp_path.persist(&target).map_err(|e| (e.path, e.error)),
+            |e| e.kind() == std::io::ErrorKind::PermissionDenied,
+        )
+        .with_context(|| format!("persist {}", target.display()))?;
     }
     #[cfg(not(windows))]
     {

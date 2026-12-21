@@ -1,0 +1,174 @@
+use anyhow::{Context, Result};
+use std::{
+    fs,
+    path::{Path, PathBuf},
+};
+
+use super::{
+    evict_all_cached, evict_cached, filesystem,
+    lock::{acquire_dir_lock, lock_path_of, try_acquire_dir_lock},
+};
+
+/// Remove the index an interrupted build left beside `part_db` (a `<db>.part` that no longer exists, #421, #425), under
+/// its lock: an index another process holds (a crawl building or moving it) is kept, and so is one whose `<db>.part` is
+/// back once the lock is held. The lock file goes only while this process holds it. Returns whether anything was removed.
+pub fn remove_orphan(part_db: &Path) -> Result<bool> {
+    let dir = PathBuf::from(format!("{}.tantivy", part_db.display()));
+    let lock_path = lock_path_of(&dir);
+    footnote_core::no_links(&dir)?;
+    footnote_core::no_links(&lock_path)?;
+    if fs::symlink_metadata(&dir).is_err() && fs::symlink_metadata(&lock_path).is_err() {
+        return Ok(false);
+    }
+    let Some(lock) = try_acquire_dir_lock(&dir)? else {
+        return Ok(false);
+    };
+    if fs::symlink_metadata(part_db).is_ok() {
+        return Ok(false);
+    }
+    evict_cached(&dir, &None);
+    if fs::symlink_metadata(&dir).is_ok() {
+        fs::remove_dir_all(&dir)
+            .with_context(|| format!("remove the orphan lexical index {}", dir.display()))?;
+    }
+    let _ = fs::remove_file(&lock_path);
+    drop(lock);
+    Ok(true)
+}
+
+/// Put the database `from` (built as `<db>.part`, #422) at `to` together with its derived index, under both indexes' locks.
+/// The index `to` had (an earlier version's) is removed first, but a swap never fails for want of that: another process (a
+/// daemon with the corpus open) can hold it on Windows. The database `from` carries its own identity (`assign_identity`
+/// runs before any index is built beside it), so a leftover index of the earlier database reads as stale and is rebuilt,
+/// never served (#286). A new index that cannot take the leftover's place is dropped, or left for `sweep_orphans`; either
+/// only means the next search builds one.
+pub fn swap_in(from: &Path, to: &Path) -> Result<()> {
+    swap_in_with(from, to, filesystem::remove_index)
+}
+
+pub(super) fn swap_in_with(
+    from: &Path,
+    to: &Path,
+    remove: impl Fn(&Path) -> std::io::Result<()>,
+) -> Result<()> {
+    let (src, dst) = (
+        PathBuf::from(format!("{}.tantivy", from.display())),
+        PathBuf::from(format!("{}.tantivy", to.display())),
+    );
+    footnote_core::no_links(&src)?;
+    footnote_core::no_links(&dst)?;
+    let _dst_lock = acquire_dir_lock(&dst, i64::MAX, None)?;
+    let src_lock = acquire_dir_lock(&src, i64::MAX, None)?;
+    for dir in [&src, &dst] {
+        evict_cached(dir, &None);
+    }
+    // If the database rename fails after partial cleanup, the old index must also read as stale.
+    if fs::symlink_metadata(&dst).is_ok() && filesystem::mark_stale(&dst).is_ok() {
+        let _ = remove(&dst);
+    }
+    fs::rename(from, to).with_context(|| format!("move {} to {}", from.display(), to.display()))?;
+    for sidecar in [
+        format!("{}-wal", to.display()),
+        format!("{}-shm", to.display()),
+        format!("{}-wal", from.display()),
+        format!("{}-shm", from.display()),
+    ] {
+        let _ = fs::remove_file(sidecar);
+    }
+    if fs::symlink_metadata(&dst).is_err() {
+        if src.is_dir() {
+            // lint-ignore: let-underscore-write - best-effort derived index sidecar restore; rebuilt on next open if missing
+            let _ = fs::rename(&src, &dst);
+        }
+    } else if src.is_dir() {
+        let _ = remove(&src);
+    }
+    let _ = fs::remove_file(lock_path_of(&src));
+    drop(src_lock);
+    Ok(())
+}
+
+/// Bytes under `dir`, links not followed.
+fn dir_bytes(dir: &Path) -> u64 {
+    fs::read_dir(dir)
+        .into_iter()
+        .flatten()
+        .flatten()
+        .fold(0, |n, e| match e.file_type() {
+            Ok(t) if t.is_dir() => n + dir_bytes(&e.path()),
+            Ok(_) => n + e.metadata().map_or(0, |m| m.len()),
+            Err(_) => n,
+        })
+}
+
+/// Remove the `<db>.part.tantivy` folders directly inside `dir` whose `<db>.part` is gone and that nothing wrote to for
+/// `min_age`: what an interrupted build left (#285, #286). A folder whose build still runs keeps its `.part` file, or its
+/// lock (`remove_orphan`), and stays. With `dry_run` nothing is removed. Returns how many folders went (or would) and the
+/// bytes they held.
+pub fn sweep_orphans(dir: &Path, min_age: std::time::Duration, dry_run: bool) -> (usize, u64) {
+    let (mut count, mut bytes) = (0, 0);
+    for entry in fs::read_dir(dir).into_iter().flatten().flatten() {
+        let path = entry.path();
+        let Some(part_db) = path
+            .to_str()
+            .and_then(|p| p.strip_suffix(".tantivy"))
+            .filter(|p| p.ends_with(".part"))
+            .map(PathBuf::from)
+        else {
+            continue;
+        };
+        let old_enough = entry
+            .metadata()
+            .and_then(|m| m.modified())
+            .ok()
+            .and_then(|t| t.elapsed().ok())
+            .is_some_and(|age| age >= min_age);
+        if !entry.file_type().is_ok_and(|t| t.is_dir())
+            || !old_enough
+            || fs::symlink_metadata(&part_db).is_ok()
+        {
+            continue;
+        }
+        let size = dir_bytes(&path);
+        if dry_run || remove_orphan(&part_db).unwrap_or(false) {
+            count += 1;
+            bytes += size;
+        }
+    }
+    (count, bytes)
+}
+
+/// Drop any cached reader and mark/remove the derived `.tantivy` directory for `db_path` so the next
+/// search rebuilds it from SQLite (used when existing chunk headings are updated in place).
+pub fn invalidate(db_path: &Path) -> Result<()> {
+    invalidate_with(db_path, filesystem::remove_index)
+}
+
+pub(super) fn invalidate_with(
+    db_path: &Path,
+    remove: impl Fn(&Path) -> std::io::Result<()>,
+) -> Result<()> {
+    let dir = PathBuf::from(format!("{}.tantivy", db_path.display()));
+    let lock_path = lock_path_of(&dir);
+    footnote_core::no_links(&dir)?;
+    footnote_core::no_links(&lock_path)?;
+    evict_all_cached(&dir);
+    if fs::symlink_metadata(&dir).is_err() {
+        return Ok(());
+    }
+    let _lock = acquire_dir_lock(&dir, i64::MAX, None)?;
+    evict_all_cached(&dir);
+    filesystem::mark_stale(&dir)?;
+    match remove(&dir) {
+        Ok(()) => Ok(()),
+        Err(e)
+            if matches!(
+                e.kind(),
+                std::io::ErrorKind::NotFound | std::io::ErrorKind::PermissionDenied
+            ) || (cfg!(windows) && matches!(e.raw_os_error(), Some(32 | 33))) =>
+        {
+            Ok(())
+        }
+        Err(e) => Err(e).with_context(|| format!("remove lexical index {}", dir.display())),
+    }
+}
