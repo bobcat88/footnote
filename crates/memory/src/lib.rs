@@ -138,6 +138,7 @@ const MAX_ANCHORS: usize = 20;
 const MAX_AUTO_ANCHORS: usize = 16;
 
 pub mod abstention;
+pub mod adaptive_depth;
 mod anchored;
 mod dates;
 mod experiment;
