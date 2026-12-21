@@ -2618,3 +2618,135 @@ fn footnote_get_enforces_handoff_thread_on_both_read_paths() {
         );
     }
 }
+
+#[test]
+fn tools_call_handles_absent_null_non_object_and_large_arguments() {
+    let t = tempfile::tempdir().unwrap();
+    let db = t.path().join("docs.db");
+    let audit_path = t.path().join("audit.jsonl");
+    let shared = Shared::new_lazy_audit(&db, Some(audit_path.clone()), None);
+    let mut meta = SessionMeta::default();
+
+    // Absent arguments -> treated as empty object.
+    let req_absent = json!({
+        "jsonrpc": "2.0",
+        "id": 1,
+        "method": "tools/call",
+        "params": {"name": "footnote_info"}
+    });
+    let resp_absent = handle(&shared, &req_absent, "s-806", &mut meta).unwrap();
+    assert!(resp_absent.get("error").is_none());
+    assert!(resp_absent["result"].get("_meta").is_some());
+
+    // Null arguments -> treated as empty object.
+    let req_null = json!({
+        "jsonrpc": "2.0",
+        "id": 2,
+        "method": "tools/call",
+        "params": {"name": "footnote_info", "arguments": null}
+    });
+    let resp_null = handle(&shared, &req_null, "s-806", &mut meta).unwrap();
+    assert!(resp_null.get("error").is_none());
+    assert!(resp_null["result"].get("_meta").is_some());
+
+    // Non-object arguments -> JSON-RPC -32602 error.
+    for bad in [json!([]), json!("str"), json!(42), json!(true)] {
+        let req_bad = json!({
+            "jsonrpc": "2.0",
+            "id": 3,
+            "method": "tools/call",
+            "params": {"name": "footnote_info", "arguments": bad}
+        });
+        let resp_bad = handle(&shared, &req_bad, "s-806", &mut meta).unwrap();
+        assert_eq!(resp_bad["error"]["code"], -32602);
+        assert_eq!(
+            resp_bad["error"]["message"],
+            "invalid params: arguments must be an object"
+        );
+    }
+
+    // Large arguments object -> dispatched and audited without losing data.
+    let big_value = "x".repeat(64 * 1024);
+    let big_args = json!({"op": "health", "payload": big_value});
+    let req_large = json!({
+        "jsonrpc": "2.0",
+        "id": 4,
+        "method": "tools/call",
+        "params": {"name": "footnote_info", "arguments": big_args}
+    });
+    let resp_large = handle(&shared, &req_large, "s-806", &mut meta).unwrap();
+    assert!(resp_large.get("error").is_none());
+    assert!(resp_large["result"].get("_meta").is_some());
+
+    let lines = std::fs::read_to_string(&audit_path).unwrap();
+    let last_line = lines.lines().last().unwrap();
+    let entry: Value = serde_json::from_str(last_line).unwrap();
+    assert_eq!(entry["tool"], "footnote_info");
+    assert!(entry["args_sha256"].as_str().is_some_and(|s| !s.is_empty()));
+}
+
+#[test]
+#[ignore = "microbenchmark for issue #806; run in --release with --nocapture"]
+fn bench_tools_call_argument_cloning() {
+    use std::hint::black_box;
+    use std::time::Instant;
+
+    let cases = [
+        (
+            "common_call",
+            json!({
+                "jsonrpc": "2.0",
+                "id": 1,
+                "method": "tools/call",
+                "params": {"name": "footnote_info", "arguments": {"op": "health"}}
+            }),
+            500_000usize,
+        ),
+        (
+            "large_payload_64k",
+            json!({
+                "jsonrpc": "2.0",
+                "id": 1,
+                "method": "tools/call",
+                "params": {"name": "footnote_info", "arguments": {"op": "health", "payload": "x".repeat(64 * 1024)}}
+            }),
+            50_000usize,
+        ),
+    ];
+
+    for (label, request, iters) in cases {
+        let object = request.as_object().unwrap();
+
+        let start = Instant::now();
+        for _ in 0..iters {
+            let params = object.get("params").cloned().unwrap_or(Value::Null);
+            let arguments = match params.get("arguments") {
+                None | Some(Value::Null) => json!({}),
+                Some(Value::Object(_)) => params["arguments"].clone(),
+                Some(_) => unreachable!(),
+            };
+            black_box(&arguments);
+        }
+        let before = start.elapsed();
+
+        let start = Instant::now();
+        for _ in 0..iters {
+            let params = object.get("params").unwrap_or(&Value::Null);
+            let empty = Value::Object(serde_json::Map::new());
+            let arguments = match params.get("arguments") {
+                None | Some(Value::Null) => &empty,
+                Some(args @ Value::Object(_)) => args,
+                Some(_) => unreachable!(),
+            };
+            black_box(arguments);
+        }
+        let after = start.elapsed();
+
+        let before_ns = before.as_nanos() as f64 / iters as f64;
+        let after_ns = after.as_nanos() as f64 / iters as f64;
+        println!(
+            "bench {label}: iters={iters} before={before_ns:.2}ns/iter after={after_ns:.2}ns/iter speedup={:.2}x",
+            before_ns / after_ns.max(f64::EPSILON)
+        );
+    }
+}
