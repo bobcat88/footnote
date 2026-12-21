@@ -2,8 +2,8 @@ use assert_cmd::Command;
 use serde_json::Value;
 use std::{fs, path::Path};
 fn cmd(db: &Path, args: &[&str]) -> Command {
-    let mut c = Command::new(assert_cmd::cargo::cargo_bin!("footnote"));
-    c.arg("--db").arg(db).args(args);
+    let mut c = crate::common::cli_cmd_for_db(db);
+    c.args(args);
     c
 }
 fn run(db: &Path, args: &[&str]) -> Value {
@@ -146,11 +146,8 @@ fn path_without_indexers() -> &'static std::ffi::OsString {
 }
 
 fn run_in_state(state: &Path, args: &[&str], stdin: Option<&str>) -> Value {
-    let mut c = Command::new(assert_cmd::cargo::cargo_bin!("footnote"));
-    c.env("FOOTNOTE_STATE_DIR", state)
-        .env("FOOTNOTE_POLICY_FILE", state.join("no-policy.json"))
-        .env("PATH", path_without_indexers())
-        .args(args);
+    let mut c = crate::common::cli_cmd(state);
+    c.env("PATH", path_without_indexers()).args(args);
     if let Some(input) = stdin {
         c.write_stdin(input);
     }

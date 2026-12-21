@@ -1,6 +1,5 @@
 //! `footnote plugins` (#388): listing, the consent offer, company policy, and an offline install, check and removal of the
 //! GPU add-on through the plugin manager.
-use assert_cmd::Command;
 use serde_json::Value;
 use std::path::Path;
 use std::time::Duration;
@@ -19,9 +18,8 @@ fn dll_name() -> String {
 }
 
 fn run(state: &Path, policy: &Path, envs: &[(&str, &str)], args: &[&str]) -> (bool, Value) {
-    let mut cmd = Command::new(assert_cmd::cargo::cargo_bin!("footnote"));
-    cmd.env("FOOTNOTE_STATE_DIR", state)
-        .env("FOOTNOTE_POLICY_FILE", policy);
+    let mut cmd = crate::common::cli_cmd(state);
+    cmd.env("FOOTNOTE_POLICY_FILE", policy);
     for (k, v) in envs {
         cmd.env(k, v);
     }

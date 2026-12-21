@@ -1,11 +1,9 @@
-use assert_cmd::Command;
+use crate::common;
 use serde_json::Value;
 use std::{fs, path::Path, time::Duration};
 
 fn models(state: &Path, args: &[&str]) -> Value {
-    let out = Command::new(assert_cmd::cargo::cargo_bin!("footnote"))
-        .env("FOOTNOTE_STATE_DIR", state)
-        .env("FOOTNOTE_POLICY_FILE", state.join("no-policy.json"))
+    let out = common::cli_cmd(state)
         .arg("models")
         .args(args)
         .timeout(Duration::from_secs(30))
@@ -131,9 +129,7 @@ fn the_device_that_embeds_documents_is_reported() {
         "{device}"
     );
 
-    let out = Command::new(assert_cmd::cargo::cargo_bin!("footnote"))
-        .env("FOOTNOTE_STATE_DIR", state)
-        .env("FOOTNOTE_POLICY_FILE", state.join("no-policy.json"))
+    let out = common::cli_cmd(state)
         .env("FOOTNOTE_EMBED_DEVICE", "cpu")
         .arg("status")
         .timeout(Duration::from_secs(30))

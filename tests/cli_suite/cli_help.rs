@@ -1,7 +1,6 @@
-use std::process::Command;
-
 fn run_help(args: &[&str]) -> String {
-    let output = Command::new(env!("CARGO_BIN_EXE_footnote"))
+    let dir = crate::common::tmp();
+    let output = crate::common::std_cmd(&dir.path().join("state"))
         .args(args)
         .output()
         .expect("failed to execute footnote");

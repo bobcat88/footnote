@@ -1,13 +1,11 @@
-use assert_cmd::Command;
+use crate::common;
 use serde_json::{Value, json};
 use std::{fs, io::Write, path::Path};
 
 fn usage(dir: &Path) -> Value {
-    let out = Command::new(assert_cmd::cargo::cargo_bin!("footnote"))
+    let out = common::cli_cmd(&dir.join("state"))
         .env("USERPROFILE", dir)
         .env("HOME", dir)
-        .env("FOOTNOTE_STATE_DIR", dir.join("state"))
-        .env("FOOTNOTE_POLICY_FILE", dir.join("no-policy.json"))
         .env("CLAUDE_CONFIG_DIR", dir.join("claude"))
         .env("CODEX_HOME", dir.join("codex"))
         .env("DSH_HOME", dir.join("dsh"))
@@ -184,9 +182,7 @@ fn one_session_file_is_priced_alone() {
     let dir = tempfile::tempdir().unwrap();
     let ts = "2026-11-18T09:00:00.000Z";
     let price = |file: &Path| -> Value {
-        let out = Command::new(assert_cmd::cargo::cargo_bin!("footnote"))
-            .env("FOOTNOTE_STATE_DIR", dir.path().join("state"))
-            .env("FOOTNOTE_POLICY_FILE", dir.path().join("no-policy.json"))
+        let out = common::cli_cmd(&dir.path().join("state"))
             .args(["usage", "--file"])
             .arg(file)
             .output()

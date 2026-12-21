@@ -1,11 +1,9 @@
-use assert_cmd::Command;
+use crate::common;
 use serde_json::Value;
 use std::{fs, path::Path, time::Duration};
 
 fn frame(state: &Path, project: &Path, extra: &[&str]) -> Value {
-    let out = Command::new(assert_cmd::cargo::cargo_bin!("footnote"))
-        .env("FOOTNOTE_STATE_DIR", state)
-        .env("FOOTNOTE_POLICY_FILE", state.join("no-policy.json"))
+    let out = common::cli_cmd(state)
         .arg("frame")
         .arg(project)
         .args(extra)
@@ -109,8 +107,7 @@ fn frame_workflow_scores_answers_validation_and_json_shape() {
 
     // 2. Flask project: bad answers are refused; cached docs + valid answers reach ready band.
     let p = flask(dir.path());
-    let bad = Command::new(assert_cmd::cargo::cargo_bin!("footnote"))
-        .env("FOOTNOTE_STATE_DIR", &state)
+    let bad = common::cli_cmd(&state)
         .args(["frame"])
         .arg(&p)
         .args(["--set", "colour=red"])
