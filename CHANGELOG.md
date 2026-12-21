@@ -5,6 +5,14 @@ Notable changes to Footnote, newest first. Versions follow semantic versioning, 
 Conventional Commits with git-cliff (`cliff.toml`) and are edited for readers; earlier entries were written by hand. A version's
 section is also its GitHub release notes.
 
+## 0.34.0 - 2026-12-21
+
+### Faster Agent Sessions & Reliable Updates
+
+- **Much faster memory saves during agent sessions:** Saving a memory over MCP now writes it durably right away and indexes its semantic embeddings in the background instead of blocking every turn — up to 15.3× faster on cold saves (`1,975 ms → 129 ms`) and 1.35×–1.86× faster on warm saves using the default `bekko-a8m` + `gte-small` pair. Keyword search works immediately, active sessions drain pending embeddings automatically, and semantic recall or close catches up before returning. CLI `footnote memory-remember` stays synchronous by default; set `FOOTNOTE_MEMORY_ASYNC_EMBED=sync` to revert MCP saves if ever needed (#735, !653).
+- **Automatic verified GitHub fallback for plugins and updates:** `footnote plugins install`, `footnote plugins upgrade`, `footnote update`, and `footnote gpu enable` now fall back automatically to the official GitHub release mirror whenever GitLab's API is rate-limited (`429`) or unreachable — including direct release-asset downloads if the GitHub API is also rate-limited. Every download still enforces the exact same pinned Ed25519 signature, SHA-256 checksum, manifest verification, rollback floor, and HTTPS checks, stopping immediately on any integrity or policy error (!654).
+- **Clearer plain-English release notes policy:** Documented the user-focused, plain-English changelog standard in `docs/VERSIONING.md` so release notes and launcher "What's new" prompts always highlight concrete user benefits and clearly distinguish opt-in foundations from default behavior (!652).
+
 ## 0.33.0 - 2026-12-21
 
 ### Faster Search, Recall & Everyday Responsiveness
