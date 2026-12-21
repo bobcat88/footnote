@@ -144,6 +144,7 @@ mod health;
 mod merge;
 mod metadata;
 mod pack;
+pub mod provenance;
 mod recall;
 mod recurrence;
 mod rescope;
