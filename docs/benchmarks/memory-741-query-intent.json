@@ -1,0 +1,824 @@
+{
+  "config": {
+    "ambiguity_margin": 0.3,
+    "baseline_rank_decay": 0.14,
+    "candidate_multiplier": 2,
+    "kind_boost": 0.32,
+    "max_candidate_pool": 25,
+    "min_confidence": 0.35,
+    "recency_boost": 0.1,
+    "tag_boost": 0.22,
+    "text_cue_boost": 0.12
+  },
+  "corpus_size": 26,
+  "default_paths_changed": false,
+  "engine_mode": "lexical_no_models_unchanged_recall",
+  "eval_limit": 5,
+  "experiment": "memory-deterministic-query-intent-ranking",
+  "issue": 741,
+  "overall": {
+    "baseline_hit_at_1_pct": 95.0,
+    "baseline_hit_at_3_pct": 97.5,
+    "baseline_hit_at_5_pct": 97.5,
+    "baseline_mrr": 0.9625,
+    "bucket": "overall",
+    "classified_correct": 37,
+    "classifier_accuracy_pct": 92.5,
+    "hit_at_1_delta_pp": 0.0,
+    "hit_at_3_delta_pp": 0.0,
+    "hit_at_5_delta_pp": 0.0,
+    "intent_hit_at_1_pct": 95.0,
+    "intent_hit_at_3_pct": 97.5,
+    "intent_hit_at_5_pct": 97.5,
+    "intent_mrr": 0.9625,
+    "mrr_delta": 0.0,
+    "passthrough_count": 5,
+    "reranked_count": 35,
+    "total": 40
+  },
+  "per_intent": [
+    {
+      "baseline_hit_at_1_pct": 87.5,
+      "baseline_hit_at_3_pct": 100.0,
+      "baseline_hit_at_5_pct": 100.0,
+      "baseline_mrr": 0.9375,
+      "bucket": "decision",
+      "classified_correct": 8,
+      "classifier_accuracy_pct": 100.0,
+      "hit_at_1_delta_pp": 12.5,
+      "hit_at_3_delta_pp": 0.0,
+      "hit_at_5_delta_pp": 0.0,
+      "intent_hit_at_1_pct": 100.0,
+      "intent_hit_at_3_pct": 100.0,
+      "intent_hit_at_5_pct": 100.0,
+      "intent_mrr": 1.0,
+      "mrr_delta": 0.0625,
+      "passthrough_count": 0,
+      "reranked_count": 8,
+      "total": 8
+    },
+    {
+      "baseline_hit_at_1_pct": 100.0,
+      "baseline_hit_at_3_pct": 100.0,
+      "baseline_hit_at_5_pct": 100.0,
+      "baseline_mrr": 1.0,
+      "bucket": "error_fix",
+      "classified_correct": 8,
+      "classifier_accuracy_pct": 100.0,
+      "hit_at_1_delta_pp": 0.0,
+      "hit_at_3_delta_pp": 0.0,
+      "hit_at_5_delta_pp": 0.0,
+      "intent_hit_at_1_pct": 100.0,
+      "intent_hit_at_3_pct": 100.0,
+      "intent_hit_at_5_pct": 100.0,
+      "intent_mrr": 1.0,
+      "mrr_delta": 0.0,
+      "passthrough_count": 0,
+      "reranked_count": 8,
+      "total": 8
+    },
+    {
+      "baseline_hit_at_1_pct": 100.0,
+      "baseline_hit_at_3_pct": 100.0,
+      "baseline_hit_at_5_pct": 100.0,
+      "baseline_mrr": 1.0,
+      "bucket": "preference",
+      "classified_correct": 8,
+      "classifier_accuracy_pct": 100.0,
+      "hit_at_1_delta_pp": 0.0,
+      "hit_at_3_delta_pp": 0.0,
+      "hit_at_5_delta_pp": 0.0,
+      "intent_hit_at_1_pct": 100.0,
+      "intent_hit_at_3_pct": 100.0,
+      "intent_hit_at_5_pct": 100.0,
+      "intent_mrr": 1.0,
+      "mrr_delta": 0.0,
+      "passthrough_count": 0,
+      "reranked_count": 8,
+      "total": 8
+    },
+    {
+      "baseline_hit_at_1_pct": 87.5,
+      "baseline_hit_at_3_pct": 87.5,
+      "baseline_hit_at_5_pct": 87.5,
+      "baseline_mrr": 0.875,
+      "bucket": "history",
+      "classified_correct": 8,
+      "classifier_accuracy_pct": 100.0,
+      "hit_at_1_delta_pp": 0.0,
+      "hit_at_3_delta_pp": 0.0,
+      "hit_at_5_delta_pp": 0.0,
+      "intent_hit_at_1_pct": 87.5,
+      "intent_hit_at_3_pct": 87.5,
+      "intent_hit_at_5_pct": 87.5,
+      "intent_mrr": 0.875,
+      "mrr_delta": 0.0,
+      "passthrough_count": 0,
+      "reranked_count": 8,
+      "total": 8
+    },
+    {
+      "baseline_hit_at_1_pct": 100.0,
+      "baseline_hit_at_3_pct": 100.0,
+      "baseline_hit_at_5_pct": 100.0,
+      "baseline_mrr": 1.0,
+      "bucket": "neutral",
+      "classified_correct": 5,
+      "classifier_accuracy_pct": 62.5,
+      "hit_at_1_delta_pp": -12.5,
+      "hit_at_3_delta_pp": 0.0,
+      "hit_at_5_delta_pp": 0.0,
+      "intent_hit_at_1_pct": 87.5,
+      "intent_hit_at_3_pct": 100.0,
+      "intent_hit_at_5_pct": 100.0,
+      "intent_mrr": 0.9375,
+      "mrr_delta": -0.0625,
+      "passthrough_count": 5,
+      "reranked_count": 3,
+      "total": 8
+    }
+  ],
+  "preregistered_rule": {
+    "max_per_intent_hit_at_3_regression_pp": 0.0,
+    "max_per_intent_hit_at_5_regression_pp": 0.0,
+    "max_per_intent_mrr_regression": 0.0,
+    "min_classifier_accuracy_pct": 80.0,
+    "min_neutral_passthrough_pct": 90.0,
+    "min_overall_hit_at_1_gain_pp": 5.0,
+    "min_overall_mrr_gain": 0.05
+  },
+  "prompt_count": 40,
+  "prompt_traces": [
+    {
+      "ambiguous": false,
+      "baseline_order_preserved": false,
+      "baseline_rank": 0,
+      "confidence": 0.7273,
+      "expected_intent": "decision",
+      "id": "dec-01",
+      "intent_rank": 0,
+      "language": "en",
+      "matched_features": [
+        "en:decision_why_did_we",
+        "en:decision_why",
+        "en:decision_choose"
+      ],
+      "predicted_intent": "decision",
+      "reranked": true
+    },
+    {
+      "ambiguous": false,
+      "baseline_order_preserved": false,
+      "baseline_rank": 0,
+      "confidence": 0.6923,
+      "expected_intent": "decision",
+      "id": "dec-02",
+      "intent_rank": 0,
+      "language": "en",
+      "matched_features": [
+        "en:decision_arch_decision",
+        "en:decision_decision"
+      ],
+      "predicted_intent": "decision",
+      "reranked": true
+    },
+    {
+      "ambiguous": false,
+      "baseline_order_preserved": false,
+      "baseline_rank": 0,
+      "confidence": 0.6842,
+      "expected_intent": "decision",
+      "id": "dec-03",
+      "intent_rank": 0,
+      "language": "en",
+      "matched_features": [
+        "en:decision_instead_of",
+        "en:decision_rationale"
+      ],
+      "predicted_intent": "decision",
+      "reranked": true
+    },
+    {
+      "ambiguous": false,
+      "baseline_order_preserved": true,
+      "baseline_rank": 0,
+      "confidence": 0.6571,
+      "expected_intent": "decision",
+      "id": "dec-04",
+      "intent_rank": 0,
+      "language": "en",
+      "matched_features": [
+        "en:decision_adr",
+        "en:decision_tradeoff"
+      ],
+      "predicted_intent": "decision",
+      "reranked": true
+    },
+    {
+      "ambiguous": false,
+      "baseline_order_preserved": false,
+      "baseline_rank": 0,
+      "confidence": 0.6571,
+      "expected_intent": "decision",
+      "id": "dec-05",
+      "intent_rank": 0,
+      "language": "en",
+      "matched_features": [
+        "en:decision_why_was",
+        "en:decision_why"
+      ],
+      "predicted_intent": "decision",
+      "reranked": true
+    },
+    {
+      "ambiguous": false,
+      "baseline_order_preserved": false,
+      "baseline_rank": 0,
+      "confidence": 0.7447,
+      "expected_intent": "decision",
+      "id": "dec-06",
+      "intent_rank": 0,
+      "language": "fr",
+      "matched_features": [
+        "fr:decision_pourquoi_a_t_on",
+        "fr:decision_choisi",
+        "fr:decision_pourquoi"
+      ],
+      "predicted_intent": "decision",
+      "reranked": true
+    },
+    {
+      "ambiguous": false,
+      "baseline_order_preserved": false,
+      "baseline_rank": 1,
+      "confidence": 0.6757,
+      "expected_intent": "decision",
+      "id": "dec-07",
+      "intent_rank": 0,
+      "language": "fr",
+      "matched_features": [
+        "fr:decision_au_lieu_de",
+        "fr:decision_compromis"
+      ],
+      "predicted_intent": "decision",
+      "reranked": true
+    },
+    {
+      "ambiguous": false,
+      "baseline_order_preserved": false,
+      "baseline_rank": 0,
+      "confidence": 0.6712,
+      "expected_intent": "decision",
+      "id": "dec-08",
+      "intent_rank": 0,
+      "language": "fr",
+      "matched_features": [
+        "fr:decision_choix_technique",
+        "fr:decision_choix"
+      ],
+      "predicted_intent": "decision",
+      "reranked": true
+    },
+    {
+      "ambiguous": false,
+      "baseline_order_preserved": false,
+      "baseline_rank": 0,
+      "confidence": 0.7931,
+      "expected_intent": "error_fix",
+      "id": "err-01",
+      "intent_rank": 0,
+      "language": "en",
+      "matched_features": [
+        "en:error_how_did_we_fix",
+        "en:error_error",
+        "en:error_fix",
+        "en:error_timeout"
+      ],
+      "predicted_intent": "error_fix",
+      "reranked": true
+    },
+    {
+      "ambiguous": false,
+      "baseline_order_preserved": false,
+      "baseline_rank": 0,
+      "confidence": 0.6471,
+      "expected_intent": "error_fix",
+      "id": "err-02",
+      "intent_rank": 0,
+      "language": "en",
+      "matched_features": [
+        "en:error_crash",
+        "en:error_panic"
+      ],
+      "predicted_intent": "error_fix",
+      "reranked": true
+    },
+    {
+      "ambiguous": false,
+      "baseline_order_preserved": false,
+      "baseline_rank": 0,
+      "confidence": 0.6418,
+      "expected_intent": "error_fix",
+      "id": "err-03",
+      "intent_rank": 0,
+      "language": "en",
+      "matched_features": [
+        "signal:error_code",
+        "en:error_bug"
+      ],
+      "predicted_intent": "error_fix",
+      "reranked": true
+    },
+    {
+      "ambiguous": false,
+      "baseline_order_preserved": true,
+      "baseline_rank": 0,
+      "confidence": 0.7241,
+      "expected_intent": "error_fix",
+      "id": "err-04",
+      "intent_rank": 0,
+      "language": "en",
+      "matched_features": [
+        "en:error_crash",
+        "en:error_workaround",
+        "en:error_broken"
+      ],
+      "predicted_intent": "error_fix",
+      "reranked": true
+    },
+    {
+      "ambiguous": false,
+      "baseline_order_preserved": false,
+      "baseline_rank": 0,
+      "confidence": 0.625,
+      "expected_intent": "error_fix",
+      "id": "err-05",
+      "intent_rank": 0,
+      "language": "en",
+      "matched_features": [
+        "en:error_failure",
+        "en:error_timeout"
+      ],
+      "predicted_intent": "error_fix",
+      "reranked": true
+    },
+    {
+      "ambiguous": false,
+      "baseline_order_preserved": false,
+      "baseline_rank": 0,
+      "confidence": 0.8286,
+      "expected_intent": "error_fix",
+      "id": "err-06",
+      "intent_rank": 0,
+      "language": "fr",
+      "matched_features": [
+        "fr:error_comment_corriger",
+        "en:error_oom",
+        "fr:error_plantage",
+        "fr:error_corriger",
+        "fr:error_erreur"
+      ],
+      "predicted_intent": "error_fix",
+      "reranked": true
+    },
+    {
+      "ambiguous": false,
+      "baseline_order_preserved": false,
+      "baseline_rank": 0,
+      "confidence": 0.7363,
+      "expected_intent": "error_fix",
+      "id": "err-07",
+      "intent_rank": 0,
+      "language": "fr",
+      "matched_features": [
+        "fr:error_cause_racine",
+        "fr:error_panne",
+        "fr:error_expiration"
+      ],
+      "predicted_intent": "error_fix",
+      "reranked": true
+    },
+    {
+      "ambiguous": false,
+      "baseline_order_preserved": false,
+      "baseline_rank": 0,
+      "confidence": 0.4783,
+      "expected_intent": "error_fix",
+      "id": "err-08",
+      "intent_rank": 0,
+      "language": "fr",
+      "matched_features": [
+        "fr:error_correctif"
+      ],
+      "predicted_intent": "error_fix",
+      "reranked": true
+    },
+    {
+      "ambiguous": false,
+      "baseline_order_preserved": false,
+      "baseline_rank": 0,
+      "confidence": 0.6923,
+      "expected_intent": "preference",
+      "id": "pref-01",
+      "intent_rank": 0,
+      "language": "en",
+      "matched_features": [
+        "en:pref_naming_convention",
+        "en:pref_convention"
+      ],
+      "predicted_intent": "preference",
+      "reranked": true
+    },
+    {
+      "ambiguous": false,
+      "baseline_order_preserved": false,
+      "baseline_rank": 0,
+      "confidence": 0.4286,
+      "expected_intent": "preference",
+      "id": "pref-02",
+      "intent_rank": 0,
+      "language": "en",
+      "matched_features": [
+        "en:pref_policy"
+      ],
+      "predicted_intent": "preference",
+      "reranked": true
+    },
+    {
+      "ambiguous": false,
+      "baseline_order_preserved": false,
+      "baseline_rank": 0,
+      "confidence": 0.619,
+      "expected_intent": "preference",
+      "id": "pref-03",
+      "intent_rank": 0,
+      "language": "en",
+      "matched_features": [
+        "en:pref_guideline",
+        "en:pref_always"
+      ],
+      "predicted_intent": "preference",
+      "reranked": true
+    },
+    {
+      "ambiguous": false,
+      "baseline_order_preserved": true,
+      "baseline_rank": 0,
+      "confidence": 0.6129,
+      "expected_intent": "preference",
+      "id": "pref-04",
+      "intent_rank": 0,
+      "language": "en",
+      "matched_features": [
+        "en:pref_rule",
+        "en:pref_style"
+      ],
+      "predicted_intent": "preference",
+      "reranked": true
+    },
+    {
+      "ambiguous": false,
+      "baseline_order_preserved": false,
+      "baseline_rank": 0,
+      "confidence": 0.6712,
+      "expected_intent": "preference",
+      "id": "pref-05",
+      "intent_rank": 0,
+      "language": "en",
+      "matched_features": [
+        "en:pref_never_use",
+        "en:pref_never"
+      ],
+      "predicted_intent": "preference",
+      "reranked": true
+    },
+    {
+      "ambiguous": false,
+      "baseline_order_preserved": false,
+      "baseline_rank": 0,
+      "confidence": 0.4419,
+      "expected_intent": "preference",
+      "id": "pref-06",
+      "intent_rank": 0,
+      "language": "fr",
+      "matched_features": [
+        "fr:pref_regle"
+      ],
+      "predicted_intent": "preference",
+      "reranked": true
+    },
+    {
+      "ambiguous": false,
+      "baseline_order_preserved": false,
+      "baseline_rank": 0,
+      "confidence": 0.6308,
+      "expected_intent": "preference",
+      "id": "pref-07",
+      "intent_rank": 0,
+      "language": "fr",
+      "matched_features": [
+        "en:pref_convention",
+        "fr:pref_toujours"
+      ],
+      "predicted_intent": "preference",
+      "reranked": true
+    },
+    {
+      "ambiguous": false,
+      "baseline_order_preserved": false,
+      "baseline_rank": 0,
+      "confidence": 0.5385,
+      "expected_intent": "preference",
+      "id": "pref-08",
+      "intent_rank": 0,
+      "language": "fr",
+      "matched_features": [
+        "fr:pref_bonne_pratique"
+      ],
+      "predicted_intent": "preference",
+      "reranked": true
+    },
+    {
+      "ambiguous": false,
+      "baseline_order_preserved": false,
+      "baseline_rank": 0,
+      "confidence": 0.7419,
+      "expected_intent": "history",
+      "id": "hist-01",
+      "intent_rank": 0,
+      "language": "en",
+      "matched_features": [
+        "en:hist_previous_session",
+        "en:hist_previous",
+        "en:hist_session"
+      ],
+      "predicted_intent": "history",
+      "reranked": true
+    },
+    {
+      "ambiguous": false,
+      "baseline_order_preserved": false,
+      "baseline_rank": null,
+      "confidence": 0.4783,
+      "expected_intent": "history",
+      "id": "hist-02",
+      "intent_rank": null,
+      "language": "en",
+      "matched_features": [
+        "en:hist_history"
+      ],
+      "predicted_intent": "history",
+      "reranked": true
+    },
+    {
+      "ambiguous": false,
+      "baseline_order_preserved": false,
+      "baseline_rank": 0,
+      "confidence": 0.4783,
+      "expected_intent": "history",
+      "id": "hist-03",
+      "intent_rank": 0,
+      "language": "en",
+      "matched_features": [
+        "en:hist_timeline"
+      ],
+      "predicted_intent": "history",
+      "reranked": true
+    },
+    {
+      "ambiguous": false,
+      "baseline_order_preserved": true,
+      "baseline_rank": 0,
+      "confidence": 0.4783,
+      "expected_intent": "history",
+      "id": "hist-04",
+      "intent_rank": 0,
+      "language": "en",
+      "matched_features": [
+        "en:hist_changelog"
+      ],
+      "predicted_intent": "history",
+      "reranked": true
+    },
+    {
+      "ambiguous": false,
+      "baseline_order_preserved": false,
+      "baseline_rank": 0,
+      "confidence": 0.8298,
+      "expected_intent": "history",
+      "id": "hist-05",
+      "intent_rank": 0,
+      "language": "en",
+      "matched_features": [
+        "en:hist_earlier_session",
+        "en:hist_what_changed",
+        "en:hist_changed",
+        "en:hist_earlier",
+        "en:hist_session"
+      ],
+      "predicted_intent": "history",
+      "reranked": true
+    },
+    {
+      "ambiguous": false,
+      "baseline_order_preserved": false,
+      "baseline_rank": 0,
+      "confidence": 0.7913,
+      "expected_intent": "history",
+      "id": "hist-06",
+      "intent_rank": 0,
+      "language": "fr",
+      "matched_features": [
+        "fr:hist_session_precedente",
+        "fr:hist_historique",
+        "fr:hist_precedente",
+        "en:hist_session"
+      ],
+      "predicted_intent": "history",
+      "reranked": true
+    },
+    {
+      "ambiguous": false,
+      "baseline_order_preserved": false,
+      "baseline_rank": 0,
+      "confidence": 0.7913,
+      "expected_intent": "history",
+      "id": "hist-07",
+      "intent_rank": 0,
+      "language": "fr",
+      "matched_features": [
+        "fr:hist_session_anterieure",
+        "fr:hist_chronologie",
+        "fr:hist_anterieure",
+        "en:hist_session"
+      ],
+      "predicted_intent": "history",
+      "reranked": true
+    },
+    {
+      "ambiguous": false,
+      "baseline_order_preserved": false,
+      "baseline_rank": 0,
+      "confidence": 0.6712,
+      "expected_intent": "history",
+      "id": "hist-08",
+      "intent_rank": 0,
+      "language": "fr",
+      "matched_features": [
+        "fr:hist_quand_a_t_on",
+        "fr:hist_quand"
+      ],
+      "predicted_intent": "history",
+      "reranked": true
+    },
+    {
+      "ambiguous": false,
+      "baseline_order_preserved": true,
+      "baseline_rank": 0,
+      "confidence": 0.0,
+      "expected_intent": "neutral",
+      "id": "neu-01",
+      "intent_rank": 0,
+      "language": "en",
+      "matched_features": [],
+      "predicted_intent": "neutral",
+      "reranked": false
+    },
+    {
+      "ambiguous": false,
+      "baseline_order_preserved": true,
+      "baseline_rank": 0,
+      "confidence": 0.0,
+      "expected_intent": "neutral",
+      "id": "neu-02",
+      "intent_rank": 0,
+      "language": "en",
+      "matched_features": [],
+      "predicted_intent": "neutral",
+      "reranked": false
+    },
+    {
+      "ambiguous": false,
+      "baseline_order_preserved": false,
+      "baseline_rank": 0,
+      "confidence": 0.4697,
+      "expected_intent": "neutral",
+      "id": "neu-03",
+      "intent_rank": 0,
+      "language": "en",
+      "matched_features": [
+        "en:decision_why",
+        "en:error_crash",
+        "en:error_timeout"
+      ],
+      "predicted_intent": "error_fix",
+      "reranked": true
+    },
+    {
+      "ambiguous": false,
+      "baseline_order_preserved": false,
+      "baseline_rank": 0,
+      "confidence": 0.4531,
+      "expected_intent": "neutral",
+      "id": "neu-04",
+      "intent_rank": 0,
+      "language": "fr",
+      "matched_features": [
+        "fr:decision_pourquoi",
+        "fr:error_erreur",
+        "fr:error_panne"
+      ],
+      "predicted_intent": "error_fix",
+      "reranked": true
+    },
+    {
+      "ambiguous": true,
+      "baseline_order_preserved": true,
+      "baseline_rank": 0,
+      "confidence": 0.217,
+      "expected_intent": "neutral",
+      "id": "neu-05",
+      "intent_rank": 0,
+      "language": "en",
+      "matched_features": [
+        "en:pref_rule",
+        "en:hist_previous"
+      ],
+      "predicted_intent": "neutral",
+      "reranked": false
+    },
+    {
+      "ambiguous": false,
+      "baseline_order_preserved": false,
+      "baseline_rank": 0,
+      "confidence": 0.4843,
+      "expected_intent": "neutral",
+      "id": "neu-06",
+      "intent_rank": 1,
+      "language": "en",
+      "matched_features": [
+        "en:decision_decision",
+        "en:error_bug_in",
+        "en:error_bug"
+      ],
+      "predicted_intent": "error_fix",
+      "reranked": true
+    },
+    {
+      "ambiguous": true,
+      "baseline_order_preserved": true,
+      "baseline_rank": 0,
+      "confidence": 0.2152,
+      "expected_intent": "neutral",
+      "id": "neu-07",
+      "intent_rank": 0,
+      "language": "fr",
+      "matched_features": [
+        "en:pref_convention",
+        "fr:hist_historique"
+      ],
+      "predicted_intent": "neutral",
+      "reranked": false
+    },
+    {
+      "ambiguous": false,
+      "baseline_order_preserved": true,
+      "baseline_rank": 0,
+      "confidence": 0.0,
+      "expected_intent": "neutral",
+      "id": "neu-08",
+      "intent_rank": 0,
+      "language": "en",
+      "matched_features": [],
+      "predicted_intent": "neutral",
+      "reranked": false
+    }
+  ],
+  "timing": {
+    "baseline_mean_us": 923.08,
+    "baseline_p95_us": 1427,
+    "baseline_total_us": 36923,
+    "intent_mean_us": 1282.03,
+    "intent_p95_us": 2428,
+    "intent_total_us": 51281,
+    "mean_overhead_pct": 38.89,
+    "note": "wall-clock microseconds; ignored by deterministic drift-check unit test"
+  },
+  "verdict": {
+    "classifier_accuracy_met": true,
+    "classifier_accuracy_pct": 92.5,
+    "meets_preregistered_rule": false,
+    "neutral_passthrough_met": false,
+    "neutral_passthrough_pct": 62.5,
+    "overall_hit_at_1_gain_met": false,
+    "overall_hit_at_1_gain_pp": 0.0,
+    "overall_mrr_gain": 0.0,
+    "overall_mrr_gain_met": false,
+    "per_intent_hit_at_3_non_regression": true,
+    "per_intent_hit_at_5_non_regression": true,
+    "per_intent_mrr_non_regression": false,
+    "worst_per_intent_hit_at_3_delta_pp": 0.0,
+    "worst_per_intent_hit_at_5_delta_pp": 0.0,
+    "worst_per_intent_mrr_delta": -0.0625
+  }
+}

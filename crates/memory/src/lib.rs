@@ -143,6 +143,7 @@ mod anchored;
 mod dates;
 mod experiment;
 mod health;
+pub mod intent;
 mod merge;
 mod metadata;
 mod pack;
