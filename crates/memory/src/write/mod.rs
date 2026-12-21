@@ -14,6 +14,22 @@ use crate::store_ops::{
     MemoryRecord, RecurrenceState, agent_memory_source, ensure_write_tables, write_memory_tx,
 };
 
+mod async_embed;
+pub use async_embed::{
+    ASYNC_EMBED_QUEUE_TABLE, AsyncEmbedConfig, AsyncEmbedDrainReport, AsyncEmbedEnqueueReport,
+    AsyncEmbedMode, AsyncEmbedQueueCounts, async_embed_backoff_secs, async_embed_queue_counts,
+    cancel_for_chunks, drain_async_embed_queue, drain_async_embed_queue_with_models,
+    enqueue_async_embeds, ensure_async_embed_queue, pending_embedding_chunks,
+    persisted_async_hints, reclaim_stale_inflight,
+};
+use async_embed::{
+    cancel_for_chunks_in_tx, enqueue_error_to_json, enqueue_report_to_json, next_batch_id,
+    resolve_model_identities,
+};
+
+#[cfg(test)]
+mod tests;
+
 fn is_combining_diacritic(c: char) -> bool {
     matches!(
         c,
@@ -525,6 +541,32 @@ pub fn remember_in_context(
     current_project: Option<&str>,
     handoff_context: Option<&str>,
 ) -> Result<Value> {
+    remember_with_embed_mode(
+        c,
+        items,
+        models,
+        origin,
+        current_project,
+        handoff_context,
+        AsyncEmbedMode::Sync,
+    )
+}
+
+/// Like `remember_in_context`, selecting synchronous (`AsyncEmbedMode::Sync`, the default) or
+/// opt-in durable async embedding queue (`AsyncEmbedMode::OptInAsync`, #735).
+///
+/// The save transaction commits before any async queue work runs, and `lexical::sync` runs
+/// immediately after commit in both modes. Queue or embedding failures never fail or roll back
+/// the committed save.
+pub fn remember_with_embed_mode(
+    c: &mut Connection,
+    items: &Value,
+    models: &[PathBuf],
+    origin: &str,
+    current_project: Option<&str>,
+    handoff_context: Option<&str>,
+    mode: AsyncEmbedMode,
+) -> Result<Value> {
     let items = items
         .as_array()
         .filter(|a| !a.is_empty() && a.len() <= MAX_BATCH)
@@ -544,7 +586,7 @@ pub fn remember_in_context(
         batch.save(&tx, item)?;
     }
     tx.commit()?;
-    Ok(post_commit_enrich(c, batch, models))
+    Ok(post_commit_enrich_with_mode(c, batch, models, mode))
 }
 
 /// Refuse a corpus database: agent memory goes in its own database.
@@ -823,6 +865,7 @@ impl<'a> SaveBatch<'a> {
             if let Some(old_chunk) = self.active_sources.remove(&old).or(superseded_chunk) {
                 self.active_saved.retain(|(_, cid, _)| *cid != old_chunk);
                 self.exclude_ids.insert(old_chunk);
+                let _ = cancel_for_chunks_in_tx(tx, &[old_chunk], self.saved_now);
             }
         }
         // A proposal cannot double as a lookup for a private ID or confirm an existing record.
@@ -933,7 +976,19 @@ pub(crate) fn post_commit_enrich(
     batch: SaveBatch<'_>,
     models: &[PathBuf],
 ) -> Value {
+    post_commit_enrich_with_mode(c, batch, models, AsyncEmbedMode::Sync)
+}
+
+/// Like [`post_commit_enrich`], choosing synchronous embedding (`AsyncEmbedMode::Sync`, default)
+/// or opt-in async queueing (`AsyncEmbedMode::OptInAsync`, #735).
+pub(crate) fn post_commit_enrich_with_mode(
+    c: &mut Connection,
+    batch: SaveBatch<'_>,
+    models: &[PathBuf],
+    mode: AsyncEmbedMode,
+) -> Value {
     let SaveBatch {
+        saved_now,
         mut stored,
         duplicates,
         routed,
@@ -957,30 +1012,55 @@ pub(crate) fn post_commit_enrich(
     };
     let mut embeddings_report = None;
     if indexed_changed && !models.is_empty() {
-        // Only new or changed memories are encoded; the rest are reused. The memories are already committed, so a model
-        // that cannot load leaves them lexical-only and goes in the report, never fails the save (#357).
-        let emb = match semantic::rebuild(c, models) {
-            Ok(emb) => emb,
-            Err(e) => json!({"error": format!("{e:#}")}),
-        };
-        let model_ids: Vec<String> = emb["models"]
-            .as_array()
-            .into_iter()
-            .flatten()
-            .filter_map(|m| m["model_sha256"].as_str().map(str::to_string))
-            .collect();
-        if !active_saved.is_empty() && !model_ids.is_empty() {
-            let _ = attach_possible_supersedes(
-                c,
-                &mut stored,
-                &active_saved,
-                &exclude_ids,
-                &model_ids,
-                SUPERSESSION_COSINE_THRESHOLD,
-            );
-            record_fix_recurrences(c, &stored, &fix_sessions);
+        match mode {
+            AsyncEmbedMode::Sync => {
+                // Only new or changed memories are encoded; the rest are reused. The memories are already committed, so a model
+                // that cannot load leaves them lexical-only and goes in the report, never fails the save (#357).
+                let emb = match semantic::rebuild(c, models) {
+                    Ok(emb) => emb,
+                    Err(e) => json!({"error": format!("{e:#}")}),
+                };
+                let model_ids: Vec<String> = emb["models"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .filter_map(|m| m["model_sha256"].as_str().map(str::to_string))
+                    .collect();
+                if !active_saved.is_empty() && !model_ids.is_empty() {
+                    let _ = attach_possible_supersedes(
+                        c,
+                        &mut stored,
+                        &active_saved,
+                        &exclude_ids,
+                        &model_ids,
+                        SUPERSESSION_COSINE_THRESHOLD,
+                    );
+                    record_fix_recurrences(c, &stored, &fix_sessions);
+                }
+                embeddings_report = Some(emb);
+            }
+            AsyncEmbedMode::OptInAsync => {
+                let chunk_ids: Vec<i64> = active_saved.iter().map(|(_, cid, _)| *cid).collect();
+                if !chunk_ids.is_empty() {
+                    let emb = resolve_model_identities(models)
+                        .and_then(|model_ids| {
+                            let batch_id = next_batch_id(saved_now);
+                            enqueue_async_embeds(
+                                c,
+                                &chunk_ids,
+                                &model_ids,
+                                &batch_id,
+                                &exclude_ids,
+                                AsyncEmbedConfig::default(),
+                                saved_now,
+                            )
+                        })
+                        .map(|enq| enqueue_report_to_json(&enq))
+                        .unwrap_or_else(|e| enqueue_error_to_json(&e));
+                    embeddings_report = Some(emb);
+                }
+            }
         }
-        embeddings_report = Some(emb);
     }
     let has_pending = stored.iter().any(|r| r["pending_review"] == true);
     let mut report = json!({"stored": stored, "duplicates": duplicates});
@@ -1013,7 +1093,7 @@ pub(crate) fn post_commit_enrich(
 }
 
 /// A saved fix that looks like an older memory is a recurrence of it: one per hit, keyed by the fix's session (or the save).
-fn record_fix_recurrences(
+pub(super) fn record_fix_recurrences(
     c: &mut Connection,
     stored: &[Value],
     fix_sessions: &HashMap<i64, Option<&str>>,
@@ -1133,6 +1213,7 @@ pub fn forget(c: &mut Connection, id: i64) -> Result<Value> {
     crate::metadata::ensure_candidate_generation(&tx)?;
     let (source, _) = memory_source(&tx, id, false)?;
     retire(&tx, source, "deleted")?;
+    let _ = cancel_for_chunks_in_tx(&tx, &[id], now_secs());
     tx.commit()?;
     Ok(json!({"forgotten": id}))
 }
@@ -1143,6 +1224,7 @@ pub fn forget_for_agent(c: &mut Connection, id: i64, project: Option<&str>) -> R
     crate::metadata::ensure_candidate_generation(&tx)?;
     let source = agent_memory_source(&tx, id, project)?;
     retire(&tx, source, "deleted")?;
+    let _ = cancel_for_chunks_in_tx(&tx, &[id], now_secs());
     tx.commit()?;
     Ok(json!({"forgotten": id}))
 }
@@ -1178,310 +1260,4 @@ pub fn restore(c: &mut Connection, id: i64) -> Result<Value> {
     tx.commit()?;
     let _ = lexical::sync(c); // a stale derived index catches up at the next query
     Ok(report)
-}
-
-#[cfg(test)]
-mod near_duplicate_tests {
-    use super::*;
-    use crate::test_alloc::count_allocs;
-
-    /// The check as it was before #476: every existing memory tokenized up front, candidate vectors rebuilt per memory.
-    fn reference_is_near_duplicate(a: &str, b: &str) -> bool {
-        let tok_a = norm_tokens(a);
-        let tok_b = norm_tokens(b);
-        if tok_a.is_empty() || tok_b.is_empty() {
-            return false;
-        }
-        if tok_a == tok_b {
-            return true;
-        }
-        let nums = |t: &[String]| -> Vec<String> {
-            t.iter()
-                .filter(|w| w.bytes().any(|b| b.is_ascii_digit()))
-                .cloned()
-                .collect()
-        };
-        let content = |t: &[String]| -> Vec<String> {
-            t.iter()
-                .filter(|w| !is_stopword_for_dedup(w))
-                .cloned()
-                .collect()
-        };
-        if nums(&tok_a) != nums(&tok_b) {
-            return false;
-        }
-        let (content_a, content_b) = (content(&tok_a), content(&tok_b));
-        if content_a.len() < 3 || content_b.len() < 3 {
-            return false;
-        }
-        if extract_text_anchors(a) != extract_text_anchors(b) {
-            return false;
-        }
-        if content_a == content_b {
-            return true;
-        }
-        if content_a.len() == content_b.len() && content_a.len() >= 4 {
-            let diffs: Vec<_> = content_a
-                .iter()
-                .zip(&content_b)
-                .filter(|(x, y)| x != y)
-                .collect();
-            if let [(wa, wb)] = diffs[..] {
-                return !is_protected_diff_word(wa)
-                    && !is_protected_diff_word(wb)
-                    && shares_inflection_stem(wa, wb);
-            }
-        }
-        false
-    }
-
-    fn candidate(id: i64, text: &str) -> DedupCandidate {
-        DedupCandidate {
-            source_id: id,
-            chunk_id: id,
-            text: text.to_owned(),
-            tokens: None,
-            anchors: None,
-        }
-    }
-
-    fn check(a: &str, b: &str) -> bool {
-        let tokens = norm_tokens(a);
-        let mut probe = DedupProbe::new(a, &tokens);
-        is_near_duplicate(&mut probe, &mut candidate(1, b))
-    }
-
-    #[test]
-    fn near_duplicate_prefilter_matches_reference() {
-        let texts = [
-            "Always run `cargo test --locked` before commit.",
-            "always run cargo test --locked before commit!",
-            "Always run `cargo test --locked` before committing.",
-            "Always run cargo test before committing.",
-            "Staging database port is 5433 for orchard.",
-            "Staging database port is 5434 for orchard.",
-            "The staging database port is 5433 for the orchard.",
-            "ÉCOLE Straße naïve café stores data.",
-            "école strasse naïve café storing data.",
-            "École Straße naïve café storing data.",
-            "Prompt recall skips duplicate IDs already delivered in the pack.",
-            "Prompt recall skip duplicate IDs already delivered in the pack.",
-            "Never enable the cache.",
-            "Always enable the cache.",
-            "the of a an",
-            "The of a an",
-            "",
-            "!!!",
-            "A",
-            "word",
-            "Word.",
-        ];
-        for a in texts {
-            for b in texts {
-                assert_eq!(
-                    check(a, b),
-                    reference_is_near_duplicate(a, b),
-                    "{a:?} vs {b:?}"
-                );
-            }
-        }
-    }
-
-    #[test]
-    fn near_duplicate_allocations_drop_for_unrelated_scope() {
-        // 2,000 unrelated memories of about 60 lowercase words each, as a scope cache loaded from the database.
-        let mut seed: u64 = 0x5eed;
-        let mut word = || {
-            let mut w = String::new();
-            for _ in 0..7 {
-                seed = seed
-                    .wrapping_mul(6364136223846793005)
-                    .wrapping_add(1442695040888963407);
-                w.push(char::from(b'a' + (seed >> 59) as u8 % 26));
-            }
-            w
-        };
-        let existing: Vec<DedupCandidate> = (0..2000)
-            .map(|i| {
-                let text = (0..60).map(|_| word()).collect::<Vec<_>>().join(" ");
-                candidate(i, &text)
-            })
-            .collect();
-        let saved = "Prompt recall skips duplicate identifiers already delivered in the pack.";
-
-        let (old_hit, old_allocs) = count_allocs(|| {
-            existing
-                .iter()
-                .any(|e| reference_is_near_duplicate(saved, &e.text))
-        });
-        let db = Connection::open_in_memory().unwrap();
-        let mut cache = HashMap::new();
-        cache.insert(("alpha".to_owned(), "fact".to_owned()), existing);
-        let (new_hit, new_allocs) = count_allocs(|| {
-            near_duplicate_existing(&db, "alpha", "fact", saved, &mut cache).unwrap()
-        });
-        assert!(!old_hit && new_hit.is_none());
-        eprintln!(
-            "#476 near-duplicate check, 2000 unrelated memories: before {old_allocs} allocations, after {new_allocs}"
-        );
-        assert!(
-            old_allocs > 100_000,
-            "reference must tokenize every memory: {old_allocs}"
-        );
-        assert!(
-            new_allocs < 100,
-            "the prefilter must skip tokenizing unrelated memories: {new_allocs}"
-        );
-        assert!(cache.values().flatten().all(|e| e.tokens.is_none()));
-    }
-}
-
-#[cfg(test)]
-mod meta_tag_guard_tests {
-    use super::*;
-
-    fn test_db() -> (tempfile::TempDir, Connection) {
-        let dir = tempfile::tempdir().unwrap();
-        let c = footnote_search::store::open(&dir.path().join("memory.db"), true).unwrap();
-        (dir, c)
-    }
-
-    #[test]
-    fn mcp_remember_rejects_disallowed_meta_tags() {
-        let (_dir, mut c) = test_db();
-        for tag in ["locked", "project-context", "guarded", "binding", "handoff"] {
-            let item = json!([{
-                "kind": "fact",
-                "scope": "proj",
-                "text": format!("attempting meta tag {tag} on a fact"),
-                "observed_at": "2026-01-01",
-                "tags": [tag]
-            }]);
-            let res = remember_in_context(&mut c, &item, &[], "mcp", Some("proj"), None);
-            assert!(
-                res.is_err(),
-                "origin=mcp must reject META_TAG `{tag}` on kind=fact, got {res:?}"
-            );
-        }
-    }
-
-    #[test]
-    fn mcp_remember_preserves_session_handoff_and_pending_preference_binding() {
-        let (_dir, mut c) = test_db();
-        let handoff = json!([{
-            "kind": "session",
-            "scope": "proj",
-            "text": "session handoff summary for next turn",
-            "observed_at": "2026-01-01",
-            "tags": ["handoff"]
-        }]);
-        let res =
-            remember_in_context(&mut c, &handoff, &[], "mcp", Some("proj"), Some("wt")).unwrap();
-        let handoff_id = res["stored"][0]["id"].as_i64().unwrap();
-        let handoff_status: String = c
-            .query_row(
-                "SELECT s.status FROM chunks ch JOIN sources s ON s.id = ch.source_id WHERE ch.id = ?1",
-                [handoff_id],
-                |r| r.get(0),
-            )
-            .unwrap();
-        assert_eq!(handoff_status, "indexed");
-
-        let pref = json!([{
-            "kind": "preference",
-            "scope": "proj",
-            "text": "always run targeted tests before full gate",
-            "observed_at": "2026-01-01",
-            "tags": ["binding"]
-        }]);
-        let res = remember_in_context(&mut c, &pref, &[], "mcp", Some("proj"), None).unwrap();
-        let pref_id = res["stored"][0]["id"].as_i64().unwrap();
-        let pref_status: String = c
-            .query_row(
-                "SELECT s.status FROM chunks ch JOIN sources s ON s.id = ch.source_id WHERE ch.id = ?1",
-                [pref_id],
-                |r| r.get(0),
-            )
-            .unwrap();
-        assert_eq!(pref_status, "pending");
-    }
-
-    #[test]
-    fn nfd_diacritics_match_dedup_fts_query() {
-        let (_dir, mut c) = test_db();
-        let first = json!([{
-            "kind": "fact",
-            "scope": "alpha",
-            "text": "Use Re\u{0301}sume\u{0301}Parser for UTF8 text data in core",
-            "observed_at": "2026-12-01",
-        }]);
-        let r1 = remember(&mut c, &first, &[], "cli").unwrap();
-        assert_eq!(r1["stored"].as_array().unwrap().len(), 1);
-
-        let second = json!([{
-            "kind": "fact",
-            "scope": "alpha",
-            "text": "Use Re\u{0301}sume\u{0301}Parser for UTF8 text data on core",
-            "observed_at": "2026-12-01",
-        }]);
-        let r2 = remember(&mut c, &second, &[], "mcp").unwrap();
-        assert_eq!(
-            r2["duplicates"].as_u64().unwrap(),
-            1,
-            "NFD near-duplicate should match FTS5 unicode61: {r2:?}"
-        );
-    }
-
-    #[test]
-    fn same_batch_supersession_removes_old_from_active_sources() {
-        let (_dir, mut c) = test_db();
-        let saved = remember(
-            &mut c,
-            &json!([{"kind": "fact", "scope": "alpha", "text": "old fact to supersede", "observed_at": "2026-12-01"}]),
-            &[],
-            "cli",
-        )
-        .unwrap();
-        let old_chunk = saved["stored"][0]["id"].as_i64().unwrap();
-        let old_src: i64 = c
-            .query_row(
-                "SELECT source_id FROM chunks WHERE id=?1",
-                [old_chunk],
-                |r| r.get(0),
-            )
-            .unwrap();
-
-        let tx = c.transaction().unwrap();
-        let mut state = SaveBatch::new(&tx, "cli", None);
-        state.active_sources.insert(old_src, old_chunk);
-        state.active_saved.push((0, old_chunk, "alpha".to_string()));
-        state
-            .save(
-                &tx,
-                RememberItem {
-                    text: "new fact superseding old",
-                    kind: "fact",
-                    scope: "alpha".to_string(),
-                    routed_from: None,
-                    observed: "2026-12-02",
-                    session: None,
-                    tags: vec![],
-                    anchors: vec![],
-                    supersedes: Some((old_src, old_chunk)),
-                    supersedes_guarded: false,
-                },
-            )
-            .unwrap();
-        assert!(
-            !state.active_sources.contains_key(&old_src),
-            "superseded source must be removed from active_sources"
-        );
-        assert!(
-            state
-                .active_saved
-                .iter()
-                .all(|(_, cid, _)| *cid != old_chunk),
-            "superseded chunk must be removed from active_saved"
-        );
-    }
 }

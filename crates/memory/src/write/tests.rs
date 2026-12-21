@@ -1,0 +1,1770 @@
+// SPDX-License-Identifier: Apache-2.0
+// Copyright 2026 Johan P. Part of Footnote, https://gitlab.com/johanproust/footnote.
+
+#![allow(clippy::unwrap_used, clippy::expect_used)]
+
+mod near_duplicate_tests {
+    use super::super::*;
+    use crate::test_alloc::count_allocs;
+
+    /// The check as it was before #476: every existing memory tokenized up front, candidate vectors rebuilt per memory.
+    fn reference_is_near_duplicate(a: &str, b: &str) -> bool {
+        let tok_a = norm_tokens(a);
+        let tok_b = norm_tokens(b);
+        if tok_a.is_empty() || tok_b.is_empty() {
+            return false;
+        }
+        if tok_a == tok_b {
+            return true;
+        }
+        let nums = |t: &[String]| -> Vec<String> {
+            t.iter()
+                .filter(|w| w.bytes().any(|b| b.is_ascii_digit()))
+                .cloned()
+                .collect()
+        };
+        let content = |t: &[String]| -> Vec<String> {
+            t.iter()
+                .filter(|w| !is_stopword_for_dedup(w))
+                .cloned()
+                .collect()
+        };
+        if nums(&tok_a) != nums(&tok_b) {
+            return false;
+        }
+        let (content_a, content_b) = (content(&tok_a), content(&tok_b));
+        if content_a.len() < 3 || content_b.len() < 3 {
+            return false;
+        }
+        if extract_text_anchors(a) != extract_text_anchors(b) {
+            return false;
+        }
+        if content_a == content_b {
+            return true;
+        }
+        if content_a.len() == content_b.len() && content_a.len() >= 4 {
+            let diffs: Vec<_> = content_a
+                .iter()
+                .zip(&content_b)
+                .filter(|(x, y)| x != y)
+                .collect();
+            if let [(wa, wb)] = diffs[..] {
+                return !is_protected_diff_word(wa)
+                    && !is_protected_diff_word(wb)
+                    && shares_inflection_stem(wa, wb);
+            }
+        }
+        false
+    }
+
+    fn candidate(id: i64, text: &str) -> DedupCandidate {
+        DedupCandidate {
+            source_id: id,
+            chunk_id: id,
+            text: text.to_owned(),
+            tokens: None,
+            anchors: None,
+        }
+    }
+
+    fn check(a: &str, b: &str) -> bool {
+        let tokens = norm_tokens(a);
+        let mut probe = DedupProbe::new(a, &tokens);
+        is_near_duplicate(&mut probe, &mut candidate(1, b))
+    }
+
+    #[test]
+    fn near_duplicate_prefilter_matches_reference() {
+        let texts = [
+            "Always run `cargo test --locked` before commit.",
+            "always run cargo test --locked before commit!",
+            "Always run `cargo test --locked` before committing.",
+            "Always run cargo test before committing.",
+            "Staging database port is 5433 for orchard.",
+            "Staging database port is 5434 for orchard.",
+            "The staging database port is 5433 for the orchard.",
+            "ÉCOLE Straße naïve café stores data.",
+            "école strasse naïve café storing data.",
+            "École Straße naïve café storing data.",
+            "Prompt recall skips duplicate IDs already delivered in the pack.",
+            "Prompt recall skip duplicate IDs already delivered in the pack.",
+            "Never enable the cache.",
+            "Always enable the cache.",
+            "the of a an",
+            "The of a an",
+            "",
+            "!!!",
+            "A",
+            "word",
+            "Word.",
+        ];
+        for a in texts {
+            for b in texts {
+                assert_eq!(
+                    check(a, b),
+                    reference_is_near_duplicate(a, b),
+                    "{a:?} vs {b:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn near_duplicate_allocations_drop_for_unrelated_scope() {
+        // 2,000 unrelated memories of about 60 lowercase words each, as a scope cache loaded from the database.
+        let mut seed: u64 = 0x5eed;
+        let mut word = || {
+            let mut w = String::new();
+            for _ in 0..7 {
+                seed = seed
+                    .wrapping_mul(6364136223846793005)
+                    .wrapping_add(1442695040888963407);
+                w.push(char::from(b'a' + (seed >> 59) as u8 % 26));
+            }
+            w
+        };
+        let existing: Vec<DedupCandidate> = (0..2000)
+            .map(|i| {
+                let text = (0..60).map(|_| word()).collect::<Vec<_>>().join(" ");
+                candidate(i, &text)
+            })
+            .collect();
+        let saved = "Prompt recall skips duplicate identifiers already delivered in the pack.";
+
+        let (old_hit, old_allocs) = count_allocs(|| {
+            existing
+                .iter()
+                .any(|e| reference_is_near_duplicate(saved, &e.text))
+        });
+        let db = Connection::open_in_memory().unwrap();
+        let mut cache = HashMap::new();
+        cache.insert(("alpha".to_owned(), "fact".to_owned()), existing);
+        let (new_hit, new_allocs) = count_allocs(|| {
+            near_duplicate_existing(&db, "alpha", "fact", saved, &mut cache).unwrap()
+        });
+        assert!(!old_hit && new_hit.is_none());
+        eprintln!(
+            "#476 near-duplicate check, 2000 unrelated memories: before {old_allocs} allocations, after {new_allocs}"
+        );
+        assert!(
+            old_allocs > 100_000,
+            "reference must tokenize every memory: {old_allocs}"
+        );
+        assert!(
+            new_allocs < 100,
+            "the prefilter must skip tokenizing unrelated memories: {new_allocs}"
+        );
+        assert!(cache.values().flatten().all(|e| e.tokens.is_none()));
+    }
+}
+
+mod meta_tag_guard_tests {
+    use super::super::*;
+
+    fn test_db() -> (tempfile::TempDir, Connection) {
+        let dir = tempfile::tempdir().unwrap();
+        let c = footnote_search::store::open(&dir.path().join("memory.db"), true).unwrap();
+        (dir, c)
+    }
+
+    #[test]
+    fn mcp_remember_rejects_disallowed_meta_tags() {
+        let (_dir, mut c) = test_db();
+        for tag in ["locked", "project-context", "guarded", "binding", "handoff"] {
+            let item = json!([{
+                "kind": "fact",
+                "scope": "proj",
+                "text": format!("attempting meta tag {tag} on a fact"),
+                "observed_at": "2026-01-01",
+                "tags": [tag]
+            }]);
+            let res = remember_in_context(&mut c, &item, &[], "mcp", Some("proj"), None);
+            assert!(
+                res.is_err(),
+                "origin=mcp must reject META_TAG `{tag}` on kind=fact, got {res:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn mcp_remember_preserves_session_handoff_and_pending_preference_binding() {
+        let (_dir, mut c) = test_db();
+        let handoff = json!([{
+            "kind": "session",
+            "scope": "proj",
+            "text": "session handoff summary for next turn",
+            "observed_at": "2026-01-01",
+            "tags": ["handoff"]
+        }]);
+        let res =
+            remember_in_context(&mut c, &handoff, &[], "mcp", Some("proj"), Some("wt")).unwrap();
+        let handoff_id = res["stored"][0]["id"].as_i64().unwrap();
+        let handoff_status: String = c
+            .query_row(
+                "SELECT s.status FROM chunks ch JOIN sources s ON s.id = ch.source_id WHERE ch.id = ?1",
+                [handoff_id],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(handoff_status, "indexed");
+
+        let pref = json!([{
+            "kind": "preference",
+            "scope": "proj",
+            "text": "always run targeted tests before full gate",
+            "observed_at": "2026-01-01",
+            "tags": ["binding"]
+        }]);
+        let res = remember_in_context(&mut c, &pref, &[], "mcp", Some("proj"), None).unwrap();
+        let pref_id = res["stored"][0]["id"].as_i64().unwrap();
+        let pref_status: String = c
+            .query_row(
+                "SELECT s.status FROM chunks ch JOIN sources s ON s.id = ch.source_id WHERE ch.id = ?1",
+                [pref_id],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(pref_status, "pending");
+    }
+
+    #[test]
+    fn nfd_diacritics_match_dedup_fts_query() {
+        let (_dir, mut c) = test_db();
+        let first = json!([{
+            "kind": "fact",
+            "scope": "alpha",
+            "text": "Use Re\u{0301}sume\u{0301}Parser for UTF8 text data in core",
+            "observed_at": "2026-12-01",
+        }]);
+        let r1 = remember(&mut c, &first, &[], "cli").unwrap();
+        assert_eq!(r1["stored"].as_array().unwrap().len(), 1);
+
+        let second = json!([{
+            "kind": "fact",
+            "scope": "alpha",
+            "text": "Use Re\u{0301}sume\u{0301}Parser for UTF8 text data on core",
+            "observed_at": "2026-12-01",
+        }]);
+        let r2 = remember(&mut c, &second, &[], "mcp").unwrap();
+        assert_eq!(
+            r2["duplicates"].as_u64().unwrap(),
+            1,
+            "NFD near-duplicate should match FTS5 unicode61: {r2:?}"
+        );
+    }
+
+    #[test]
+    fn same_batch_supersession_removes_old_from_active_sources() {
+        let (_dir, mut c) = test_db();
+        let saved = remember(
+            &mut c,
+            &json!([{"kind": "fact", "scope": "alpha", "text": "old fact to supersede", "observed_at": "2026-12-01"}]),
+            &[],
+            "cli",
+        )
+        .unwrap();
+        let old_chunk = saved["stored"][0]["id"].as_i64().unwrap();
+        let old_src: i64 = c
+            .query_row(
+                "SELECT source_id FROM chunks WHERE id=?1",
+                [old_chunk],
+                |r| r.get(0),
+            )
+            .unwrap();
+
+        let tx = c.transaction().unwrap();
+        let mut state = SaveBatch::new(&tx, "cli", None);
+        state.active_sources.insert(old_src, old_chunk);
+        state.active_saved.push((0, old_chunk, "alpha".to_string()));
+        state
+            .save(
+                &tx,
+                RememberItem {
+                    text: "new fact superseding old",
+                    kind: "fact",
+                    scope: "alpha".to_string(),
+                    routed_from: None,
+                    observed: "2026-12-02",
+                    session: None,
+                    tags: vec![],
+                    anchors: vec![],
+                    supersedes: Some((old_src, old_chunk)),
+                    supersedes_guarded: false,
+                },
+            )
+            .unwrap();
+        assert!(
+            !state.active_sources.contains_key(&old_src),
+            "superseded source must be removed from active_sources"
+        );
+        assert!(
+            state
+                .active_saved
+                .iter()
+                .all(|(_, cid, _)| *cid != old_chunk),
+            "superseded chunk must be removed from active_saved"
+        );
+    }
+}
+
+mod async_embed_tests {
+    use super::super::*;
+    use std::path::Path;
+    use std::time::{Duration, Instant};
+
+    fn test_db() -> (tempfile::TempDir, Connection) {
+        let dir = tempfile::tempdir().unwrap();
+        let c = footnote_search::store::open(&dir.path().join("memory.db"), true).unwrap();
+        (dir, c)
+    }
+
+    fn write_dummy_model(dir: &Path, tag: &str) -> (PathBuf, String) {
+        let model_dir = dir.join(format!("model-{tag}"));
+        std::fs::create_dir_all(&model_dir).unwrap();
+        let manifest = format!(r#"{{"runtime":"onnx","name":"dummy-{tag}"}}"#);
+        std::fs::write(model_dir.join("manifest.json"), manifest.as_bytes()).unwrap();
+        std::fs::write(model_dir.join("model.onnx"), b"stub").unwrap();
+        std::fs::write(model_dir.join("tokenizer.json"), b"{}").unwrap();
+        let (sha, _) = semantic::identity(&model_dir).unwrap();
+        (model_dir, sha)
+    }
+
+    fn has_queue_table(c: &Connection) -> bool {
+        has_table(c, ASYNC_EMBED_QUEUE_TABLE).unwrap()
+    }
+
+    fn unit_with_cosine(cos: f64) -> Vec<f64> {
+        let mut v = vec![0.0; 384];
+        v[0] = cos;
+        v[1] = (1.0 - cos * cos).max(0.0).sqrt();
+        v
+    }
+
+    fn ortho_vec(axis: usize) -> Vec<f64> {
+        let mut v = vec![0.0; 384];
+        v[axis] = 1.0;
+        v
+    }
+
+    fn seed_chunk_vector(c: &Connection, model: &str, chunk_id: i64, vec: &[f64]) {
+        c.execute(
+            "INSERT OR IGNORE INTO embedding_models VALUES(?1,'{}','h',?2)",
+            params![model, vec.len() as i64],
+        )
+        .unwrap();
+        let (heading, text): (String, String) = c
+            .query_row(
+                "SELECT heading, text FROM chunks WHERE id=?1",
+                [chunk_id],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap();
+        let sig = semantic::chunk_vector_signature(&heading, &text);
+        let blob = semantic::quantize_vector(vec);
+        c.execute(
+            "INSERT OR REPLACE INTO embeddings VALUES(?1,'chunk',?2,?3,?4)",
+            params![model, chunk_id, sig, blob],
+        )
+        .unwrap();
+    }
+
+    fn source_of(c: &Connection, chunk_id: i64) -> i64 {
+        c.query_row(
+            "SELECT source_id FROM chunks WHERE id=?1",
+            [chunk_id],
+            |r| r.get(0),
+        )
+        .unwrap()
+    }
+
+    fn status_of(c: &Connection, chunk_id: i64) -> String {
+        c.query_row(
+            "SELECT s.status FROM chunks ch JOIN sources s ON s.id = ch.source_id WHERE ch.id=?1",
+            [chunk_id],
+            |r| r.get(0),
+        )
+        .unwrap()
+    }
+
+    fn recurrence_rows(c: &Connection) -> Vec<(i64, String, String)> {
+        if !has_table(c, "memory_recurrences").unwrap() {
+            return Vec::new();
+        }
+        let mut stmt = c
+            .prepare(
+                "SELECT source_id, session_id, signal
+                 FROM memory_recurrences
+                 ORDER BY source_id ASC, session_id ASC, signal ASC",
+            )
+            .unwrap();
+        stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
+            .unwrap()
+            .collect::<rusqlite::Result<_>>()
+            .unwrap()
+    }
+
+    fn save_one(
+        c: &mut Connection,
+        text: &str,
+        kind: &str,
+        scope: &str,
+        observed: &str,
+        session: Option<&str>,
+    ) -> i64 {
+        let mut item = json!({
+            "text": text,
+            "kind": kind,
+            "scope": scope,
+            "observed_at": observed,
+        });
+        if let Some(s) = session {
+            item["session"] = json!(s);
+        }
+        let r = remember(c, &json!([item]), &[], "cli").unwrap();
+        r["stored"][0]["id"].as_i64().unwrap()
+    }
+
+    fn latency_stats_ms(samples: &[f64]) -> Value {
+        let mut sorted = samples.to_vec();
+        sorted.sort_by(f64::total_cmp);
+        let n = sorted.len();
+        if n == 0 {
+            return json!({"count": 0});
+        }
+        let pct = |p: f64| -> f64 {
+            let idx = ((n - 1) as f64 * p).round() as usize;
+            let v = sorted[idx.min(n - 1)];
+            (v * 1000.0).round() / 1000.0
+        };
+        let mean = sorted.iter().sum::<f64>() / (n as f64);
+        let round3 = |v: f64| (v * 1000.0).round() / 1000.0;
+        json!({
+            "count": n,
+            "min_ms": round3(sorted[0]),
+            "mean_ms": round3(mean),
+            "p50_ms": pct(0.50),
+            "p95_ms": pct(0.95),
+            "p99_ms": pct(0.99),
+            "max_ms": round3(sorted[n - 1]),
+        })
+    }
+
+    fn lexical_finds(c: &Connection, query: &str, chunk_id: i64) -> bool {
+        let hits = lexical::top_ids(c, query, 10).unwrap().unwrap_or_default();
+        hits.contains(&chunk_id)
+    }
+
+    #[test]
+    fn default_sync_mode_never_creates_queue_table() {
+        let (_dir, mut c) = test_db();
+        assert!(!has_queue_table(&c));
+
+        let r = remember(
+            &mut c,
+            &json!([{"kind": "fact", "scope": "alpha", "text": "Sync default stays clean.", "observed_at": "2026-12-20"}]),
+            &[],
+            "cli",
+        )
+        .unwrap();
+        assert_eq!(r["stored"].as_array().unwrap().len(), 1);
+        assert!(r.get("embeddings").is_none());
+        assert!(!has_queue_table(&c));
+
+        assert!(pending_embedding_chunks(&c, "m1").unwrap().is_empty());
+        assert_eq!(
+            async_embed_queue_counts(&c).unwrap(),
+            AsyncEmbedQueueCounts::default()
+        );
+        assert!(!has_queue_table(&c));
+    }
+
+    #[test]
+    fn durable_save_survives_queue_and_embed_errors() {
+        let (dir, mut c) = test_db();
+
+        // 1. Invalid/missing model path during opt-in async save.
+        let missing_model = dir.path().join("does-not-exist-model");
+        let r1 = remember_with_embed_mode(
+            &mut c,
+            &json!([{"kind": "fact", "scope": "alpha", "text": "Durable fact survives missing model path zephyr735a.", "observed_at": "2026-12-20"}]),
+            std::slice::from_ref(&missing_model),
+            "cli",
+            None,
+            None,
+            AsyncEmbedMode::OptInAsync,
+        )
+        .unwrap();
+        let id1 = r1["stored"][0]["id"].as_i64().unwrap();
+        assert_eq!(r1["lexical_index"], "ready");
+        assert_eq!(r1["embeddings"]["mode"], "async");
+        assert_eq!(r1["embeddings"]["status"], "enqueue_failed");
+        assert_eq!(status_of(&c, id1), "indexed");
+        assert!(lexical_finds(&c, "zephyr735a", id1));
+
+        // 2. Failing SQLite trigger simulating a queue write error.
+        let (model_dir, model_sha) = write_dummy_model(dir.path(), "trigger");
+        ensure_async_embed_queue(&c).unwrap();
+        c.execute_batch(
+            "CREATE TRIGGER fail_async_queue_insert
+             BEFORE INSERT ON async_embed_queue
+             BEGIN
+                 SELECT RAISE(ABORT, 'simulated queue disk full');
+             END;",
+        )
+        .unwrap();
+        let r2 = remember_with_embed_mode(
+            &mut c,
+            &json!([{"kind": "fact", "scope": "alpha", "text": "Durable fact survives queue insert trigger quartz735b.", "observed_at": "2026-12-20"}]),
+            std::slice::from_ref(&model_dir),
+            "cli",
+            None,
+            None,
+            AsyncEmbedMode::OptInAsync,
+        )
+        .unwrap();
+        let id2 = r2["stored"][0]["id"].as_i64().unwrap();
+        assert_eq!(r2["lexical_index"], "ready");
+        assert_eq!(r2["embeddings"]["mode"], "async");
+        assert_eq!(r2["embeddings"]["status"], "enqueue_failed");
+        assert!(
+            r2["embeddings"]["error"]
+                .as_str()
+                .unwrap()
+                .contains("simulated queue disk full")
+        );
+        assert_eq!(status_of(&c, id2), "indexed");
+        assert!(lexical_finds(&c, "quartz735b", id2));
+
+        // 3. Embedder failure during drain leaves committed memory intact.
+        c.execute_batch("DROP TRIGGER fail_async_queue_insert;")
+            .unwrap();
+        let r3 = remember_with_embed_mode(
+            &mut c,
+            &json!([{"kind": "fact", "scope": "alpha", "text": "Durable fact survives embedder failure cobalt735c.", "observed_at": "2026-12-20"}]),
+            std::slice::from_ref(&model_dir),
+            "cli",
+            None,
+            None,
+            AsyncEmbedMode::OptInAsync,
+        )
+        .unwrap();
+        let id3 = r3["stored"][0]["id"].as_i64().unwrap();
+        let drain = drain_async_embed_queue(
+            &mut c,
+            AsyncEmbedConfig {
+                max_attempts: 2,
+                base_backoff_secs: 2,
+                max_backoff_secs: 10,
+                ..AsyncEmbedConfig::default()
+            },
+            1000,
+            |_conn, _cid, _mid| Err(anyhow::anyhow!("encoder unavailable")),
+        )
+        .unwrap();
+        assert_eq!(drain.retried, 1);
+        assert_eq!(status_of(&c, id3), "indexed");
+        assert!(lexical_finds(&c, "cobalt735c", id3));
+        assert_eq!(pending_embedding_chunks(&c, &model_sha).unwrap(), vec![id3]);
+    }
+
+    #[test]
+    fn immediate_lexical_read_after_write_and_pending_visibility() {
+        let (dir, mut c) = test_db();
+        let (model_dir, model_sha) = write_dummy_model(dir.path(), "vis");
+
+        let saved = remember_with_embed_mode(
+            &mut c,
+            &json!([{
+                "kind": "fact",
+                "scope": "alpha",
+                "text": "Immediate lexical read-after-write token amber735raw.",
+                "observed_at": "2026-12-20"
+            }]),
+            std::slice::from_ref(&model_dir),
+            "cli",
+            None,
+            None,
+            AsyncEmbedMode::OptInAsync,
+        )
+        .unwrap();
+        let cid = saved["stored"][0]["id"].as_i64().unwrap();
+        assert_eq!(saved["lexical_index"], "ready");
+        assert_eq!(saved["embeddings"]["mode"], "async");
+        assert_eq!(saved["embeddings"]["status"], "pending");
+        assert_eq!(saved["embeddings"]["queued_chunk_ids"], json!([cid]));
+        assert_eq!(saved["embeddings"]["enqueued_jobs"], 1);
+        assert_eq!(saved["embeddings"]["pending_count"], 1);
+
+        // Lexical search succeeds immediately BEFORE draining embeddings.
+        assert!(lexical_finds(&c, "amber735raw", cid));
+        assert_eq!(pending_embedding_chunks(&c, &model_sha).unwrap(), vec![cid]);
+
+        // In-progress job remains visible as pending until completed.
+        c.execute(
+            "UPDATE async_embed_queue SET status='in_progress', started_at=100 WHERE chunk_id=?1",
+            [cid],
+        )
+        .unwrap();
+        assert_eq!(pending_embedding_chunks(&c, &model_sha).unwrap(), vec![cid]);
+
+        // Return to pending and drain cleanly.
+        c.execute(
+            "UPDATE async_embed_queue SET status='pending', started_at=NULL WHERE chunk_id=?1",
+            [cid],
+        )
+        .unwrap();
+        let drain =
+            drain_async_embed_queue(&mut c, AsyncEmbedConfig::default(), 200, |conn, id, mid| {
+                seed_chunk_vector(conn, mid, id, &unit_with_cosine(1.0));
+                Ok(())
+            })
+            .unwrap();
+        assert_eq!(drain.completed, 1);
+        assert!(pending_embedding_chunks(&c, &model_sha).unwrap().is_empty());
+        assert_eq!(async_embed_queue_counts(&c).unwrap().completed, 1);
+    }
+
+    #[test]
+    fn duplicate_enqueue_is_idempotent() {
+        let (_dir, mut c) = test_db();
+        let cid = save_one(
+            &mut c,
+            "Idempotent queue fact.",
+            "fact",
+            "alpha",
+            "2026-12-20",
+            None,
+        );
+        let models = vec!["m1".to_string()];
+        let excl = HashSet::from([cid]);
+
+        let e1 = enqueue_async_embeds(
+            &mut c,
+            &[cid],
+            &models,
+            "b1",
+            &excl,
+            AsyncEmbedConfig::default(),
+            10,
+        )
+        .unwrap();
+        assert_eq!(e1.enqueued_jobs, 1);
+        assert_eq!(e1.deduplicated_jobs, 0);
+        assert_eq!(e1.queued_chunk_ids, vec![cid]);
+
+        let e2 = enqueue_async_embeds(
+            &mut c,
+            &[cid],
+            &models,
+            "b2",
+            &excl,
+            AsyncEmbedConfig::default(),
+            20,
+        )
+        .unwrap();
+        assert_eq!(e2.enqueued_jobs, 0);
+        assert_eq!(e2.deduplicated_jobs, 1);
+        assert_eq!(e2.queued_chunk_ids, vec![cid]);
+        assert_eq!(e2.pending_count, 1);
+        assert_eq!(enqueue_report_to_json(&e2)["status"], "pending");
+
+        let rows: i64 = c
+            .query_row("SELECT COUNT(*) FROM async_embed_queue", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(rows, 1);
+
+        // Drain once, then re-enqueue: stays completed and deduplicated.
+        drain_async_embed_queue(&mut c, AsyncEmbedConfig::default(), 30, |conn, id, mid| {
+            seed_chunk_vector(conn, mid, id, &unit_with_cosine(1.0));
+            Ok(())
+        })
+        .unwrap();
+        let e3 = enqueue_async_embeds(
+            &mut c,
+            &[cid],
+            &models,
+            "b3",
+            &excl,
+            AsyncEmbedConfig::default(),
+            40,
+        )
+        .unwrap();
+        assert_eq!(e3.enqueued_jobs, 0);
+        assert_eq!(e3.deduplicated_jobs, 1);
+        assert!(e3.queued_chunk_ids.is_empty());
+        assert_eq!(enqueue_report_to_json(&e3)["status"], "completed");
+        assert_eq!(async_embed_queue_counts(&c).unwrap().completed, 1);
+    }
+
+    #[test]
+    fn bounded_retries_exponential_backoff_and_terminal_failed() {
+        assert_eq!(async_embed_backoff_secs(1, 2, 10), 2);
+        assert_eq!(async_embed_backoff_secs(2, 2, 10), 4);
+        assert_eq!(async_embed_backoff_secs(3, 2, 10), 8);
+        assert_eq!(async_embed_backoff_secs(4, 2, 10), 10);
+        assert_eq!(async_embed_backoff_secs(100, 2, 60), 60);
+
+        let (_dir, mut c) = test_db();
+        let cid = save_one(
+            &mut c,
+            "Retryable memory.",
+            "fact",
+            "alpha",
+            "2026-12-20",
+            None,
+        );
+        let cfg = AsyncEmbedConfig {
+            max_attempts: 3,
+            base_backoff_secs: 2,
+            max_backoff_secs: 60,
+            stale_inflight_secs: 300,
+            batch_limit: 16,
+        };
+        enqueue_async_embeds(
+            &mut c,
+            &[cid],
+            &["m1".to_string()],
+            "b1",
+            &HashSet::from([cid]),
+            cfg,
+            100,
+        )
+        .unwrap();
+
+        let mut calls = 0usize;
+        // Attempt 1 at t=100 -> fails, next_retry_at=102.
+        let d1 = drain_async_embed_queue(&mut c, cfg, 100, |_, _, _| {
+            calls += 1;
+            Err(anyhow::anyhow!("boom 1"))
+        })
+        .unwrap();
+        assert_eq!((d1.claimed, d1.retried, d1.failed), (1, 1, 0));
+
+        // At t=101 -> still in backoff window.
+        let d_skip = drain_async_embed_queue(&mut c, cfg, 101, |_, _, _| {
+            calls += 1;
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!((d_skip.claimed, d_skip.skipped_backoff), (0, 1));
+        assert_eq!(calls, 1);
+
+        // Attempt 2 at t=102 -> fails, next_retry_at=106 (backoff = 4s).
+        let d2 = drain_async_embed_queue(&mut c, cfg, 102, |_, _, _| {
+            calls += 1;
+            Err(anyhow::anyhow!("boom 2"))
+        })
+        .unwrap();
+        assert_eq!((d2.claimed, d2.retried, d2.failed), (1, 1, 0));
+        let d_skip2 = drain_async_embed_queue(&mut c, cfg, 105, |_, _, _| {
+            calls += 1;
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!((d_skip2.claimed, d_skip2.skipped_backoff), (0, 1));
+
+        // Attempt 3 at t=106 -> terminal failed.
+        let d3 = drain_async_embed_queue(&mut c, cfg, 106, |_, _, _| {
+            calls += 1;
+            Err(anyhow::anyhow!("boom 3"))
+        })
+        .unwrap();
+        assert_eq!((d3.claimed, d3.retried, d3.failed), (1, 0, 1));
+        assert_eq!(async_embed_queue_counts(&c).unwrap().failed, 1);
+        assert!(pending_embedding_chunks(&c, "m1").unwrap().is_empty());
+
+        // Subsequent drain never claims terminal failed row.
+        let d4 = drain_async_embed_queue(&mut c, cfg, 9999, |_, _, _| {
+            calls += 1;
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(d4.claimed, 0);
+        assert_eq!(calls, 3);
+    }
+
+    #[test]
+    fn cancellation_via_api_forget_and_supersede() {
+        let (_dir, mut c) = test_db();
+        let c1 = save_one(
+            &mut c,
+            "Cancel by api.",
+            "fact",
+            "alpha",
+            "2026-12-20",
+            None,
+        );
+        let c2 = save_one(
+            &mut c,
+            "Cancel by forget.",
+            "fact",
+            "alpha",
+            "2026-12-20",
+            None,
+        );
+        let c3 = save_one(
+            &mut c,
+            "Cancel by supersede.",
+            "fact",
+            "alpha",
+            "2026-12-20",
+            None,
+        );
+        let models = vec!["m1".to_string()];
+        enqueue_async_embeds(
+            &mut c,
+            &[c1, c2, c3],
+            &models,
+            "b1",
+            &HashSet::from([c1, c2, c3]),
+            AsyncEmbedConfig::default(),
+            10,
+        )
+        .unwrap();
+
+        assert_eq!(cancel_for_chunks(&mut c, &[c1], 11).unwrap(), 1);
+        forget(&mut c, c2).unwrap();
+        remember(
+            &mut c,
+            &json!([{
+                "kind": "fact",
+                "scope": "alpha",
+                "text": "Replacement superseding c3.",
+                "observed_at": "2026-12-21",
+                "supersedes": c3,
+            }]),
+            &[],
+            "cli",
+        )
+        .unwrap();
+
+        let counts = async_embed_queue_counts(&c).unwrap();
+        assert_eq!(counts.cancelled, 3);
+        assert!(pending_embedding_chunks(&c, "m1").unwrap().is_empty());
+
+        let mut embedded = Vec::new();
+        let d = drain_async_embed_queue(&mut c, AsyncEmbedConfig::default(), 20, |_, id, _| {
+            embedded.push(id);
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(d.claimed, 0);
+        assert!(embedded.is_empty());
+    }
+
+    #[test]
+    fn crash_restart_recovery_reclaims_stale_inflight() {
+        let (_dir, mut c) = test_db();
+        let stale_retry = save_one(
+            &mut c,
+            "Stale retryable.",
+            "fact",
+            "alpha",
+            "2026-12-20",
+            None,
+        );
+        let stale_exhausted = save_one(
+            &mut c,
+            "Stale exhausted.",
+            "fact",
+            "alpha",
+            "2026-12-20",
+            None,
+        );
+        let fresh_inflight = save_one(
+            &mut c,
+            "Fresh inflight.",
+            "fact",
+            "alpha",
+            "2026-12-20",
+            None,
+        );
+        let cfg = AsyncEmbedConfig {
+            max_attempts: 2,
+            stale_inflight_secs: 60,
+            ..AsyncEmbedConfig::default()
+        };
+        enqueue_async_embeds(
+            &mut c,
+            &[stale_retry, stale_exhausted, fresh_inflight],
+            &["m1".to_string()],
+            "b1",
+            &HashSet::from([stale_retry, stale_exhausted, fresh_inflight]),
+            cfg,
+            100,
+        )
+        .unwrap();
+        c.execute(
+            "UPDATE async_embed_queue SET status='in_progress', attempts=1, started_at=100 WHERE chunk_id=?1",
+            [stale_retry],
+        )
+        .unwrap();
+        c.execute(
+            "UPDATE async_embed_queue SET status='in_progress', attempts=2, started_at=100 WHERE chunk_id=?1",
+            [stale_exhausted],
+        )
+        .unwrap();
+        c.execute(
+            "UPDATE async_embed_queue SET status='in_progress', attempts=1, started_at=180 WHERE chunk_id=?1",
+            [fresh_inflight],
+        )
+        .unwrap();
+
+        let reclaimed = reclaim_stale_inflight(&mut c, 200, 60).unwrap();
+        assert_eq!(reclaimed, 2);
+
+        let counts = async_embed_queue_counts(&c).unwrap();
+        assert_eq!(counts.pending, 1);
+        assert_eq!(counts.failed, 1);
+        assert_eq!(counts.in_progress, 1);
+
+        let drain = drain_async_embed_queue(&mut c, cfg, 200, |conn, id, mid| {
+            assert_eq!(id, stale_retry);
+            seed_chunk_vector(conn, mid, id, &unit_with_cosine(1.0));
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(drain.completed, 1);
+    }
+
+    #[test]
+    fn superseded_and_deleted_rows_never_resurrected() {
+        let (_dir, mut c) = test_db();
+        let pre_deleted = save_one(
+            &mut c,
+            "Deleted before drain.",
+            "fact",
+            "alpha",
+            "2026-12-20",
+            None,
+        );
+        let pre_superseded = save_one(
+            &mut c,
+            "Superseded before drain.",
+            "fact",
+            "alpha",
+            "2026-12-20",
+            None,
+        );
+        let race_deleted = save_one(
+            &mut c,
+            "Deleted during embed.",
+            "fact",
+            "alpha",
+            "2026-12-20",
+            None,
+        );
+        let live_peer = save_one(
+            &mut c,
+            "Live peer fact.",
+            "fact",
+            "alpha",
+            "2026-12-10",
+            None,
+        );
+        seed_chunk_vector(&c, "m1", live_peer, &unit_with_cosine(0.95));
+
+        enqueue_async_embeds(
+            &mut c,
+            &[pre_deleted, pre_superseded, race_deleted],
+            &["m1".to_string()],
+            "b1",
+            &HashSet::from([pre_deleted, pre_superseded, race_deleted]),
+            AsyncEmbedConfig::default(),
+            10,
+        )
+        .unwrap();
+
+        // Bypass cancel hooks with direct SQL to verify drain-time liveness guard directly.
+        c.execute(
+            "UPDATE sources SET status='deleted' WHERE id=?1",
+            [source_of(&c, pre_deleted)],
+        )
+        .unwrap();
+        c.execute(
+            "UPDATE sources SET status='superseded' WHERE id=?1",
+            [source_of(&c, pre_superseded)],
+        )
+        .unwrap();
+        assert_eq!(
+            pending_embedding_chunks(&c, "m1").unwrap(),
+            vec![race_deleted]
+        );
+
+        let mut called_for = Vec::new();
+        let drain =
+            drain_async_embed_queue(&mut c, AsyncEmbedConfig::default(), 20, |conn, id, mid| {
+                called_for.push(id);
+                seed_chunk_vector(conn, mid, id, &unit_with_cosine(1.0));
+                if id == race_deleted {
+                    conn.execute(
+                        "UPDATE sources SET status='deleted' WHERE id=?1",
+                        [source_of(conn, id)],
+                    )?;
+                }
+                Ok(())
+            })
+            .unwrap();
+
+        assert_eq!(called_for, vec![race_deleted]);
+        assert_eq!(drain.dropped, 3);
+        assert_eq!(drain.completed, 0);
+        assert!(drain.hints_by_chunk.is_empty());
+        assert_eq!(status_of(&c, pre_deleted), "deleted");
+        assert_eq!(status_of(&c, pre_superseded), "superseded");
+        assert_eq!(status_of(&c, race_deleted), "deleted");
+    }
+
+    #[derive(Clone)]
+    struct ReplaySeed {
+        text: &'static str,
+        kind: &'static str,
+        scope: &'static str,
+        observed: &'static str,
+        session: Option<&'static str>,
+        cos_m1: Option<f64>,
+        cos_m2: Option<f64>,
+        ortho_axis: Option<usize>,
+    }
+
+    fn replay_vec(item: &ReplaySeed, model_idx: usize) -> Vec<f64> {
+        if let Some(axis) = item.ortho_axis {
+            return ortho_vec(axis);
+        }
+        let cos = if model_idx == 0 {
+            item.cos_m1.unwrap_or(0.0)
+        } else {
+            item.cos_m2.unwrap_or(0.0)
+        };
+        unit_with_cosine(cos)
+    }
+
+    fn frozen_replay_set() -> (Vec<ReplaySeed>, Vec<ReplaySeed>) {
+        let existing = vec![
+            ReplaySeed {
+                text: "Fix retry loop in daemon socket reconnect.",
+                kind: "fix",
+                scope: "alpha",
+                observed: "2026-12-01",
+                session: Some("orig-fix-1"),
+                cos_m1: Some(0.96),
+                cos_m2: Some(0.94),
+                ortho_axis: None,
+            },
+            ReplaySeed {
+                text: "Staging postgres listens on port 5432 in alpha.",
+                kind: "fact",
+                scope: "alpha",
+                observed: "2026-12-02",
+                session: None,
+                cos_m1: Some(0.89),
+                cos_m2: Some(0.85),
+                ortho_axis: None,
+            },
+            ReplaySeed {
+                text: "Fix Windows path normalization in index scanner.",
+                kind: "fix",
+                scope: "alpha",
+                observed: "2026-12-03",
+                session: Some("orig-fix-2"),
+                cos_m1: Some(0.84),
+                cos_m2: Some(0.82),
+                ortho_axis: None,
+            },
+            ReplaySeed {
+                text: "Borderline below threshold across two models.",
+                kind: "fact",
+                scope: "alpha",
+                observed: "2026-12-04",
+                session: None,
+                cos_m1: Some(0.82),
+                cos_m2: Some(0.74), // mean = 0.78 <= 0.80
+                ortho_axis: None,
+            },
+            ReplaySeed {
+                text: "Cross-scope identical vector in beta must never hint alpha.",
+                kind: "fix",
+                scope: "beta",
+                observed: "2026-12-05",
+                session: Some("beta-fix"),
+                cos_m1: Some(0.99),
+                cos_m2: Some(0.99),
+                ortho_axis: None,
+            },
+            ReplaySeed {
+                text: "Personal secret vector must never leak.",
+                kind: "fact",
+                scope: "personal",
+                observed: "2026-12-06",
+                session: None,
+                cos_m1: Some(0.99),
+                cos_m2: Some(0.99),
+                ortho_axis: None,
+            },
+        ];
+        let incoming = vec![
+            ReplaySeed {
+                text: "Fixed daemon socket reconnect retry loop again.",
+                kind: "fix",
+                scope: "alpha",
+                observed: "2026-12-15",
+                session: Some("sess-a"),
+                cos_m1: Some(1.0),
+                cos_m2: Some(1.0),
+                ortho_axis: None,
+            },
+            ReplaySeed {
+                text: "Second fix without explicit session key.",
+                kind: "fix",
+                scope: "alpha",
+                observed: "2026-12-16",
+                session: None,
+                cos_m1: Some(1.0),
+                cos_m2: Some(1.0),
+                ortho_axis: None,
+            },
+            ReplaySeed {
+                text: "Unrelated alpha fact on orthogonal axis.",
+                kind: "fact",
+                scope: "alpha",
+                observed: "2026-12-17",
+                session: None,
+                cos_m1: None,
+                cos_m2: None,
+                ortho_axis: Some(10),
+            },
+        ];
+        (existing, incoming)
+    }
+
+    type ReplayOutcome = (HashMap<i64, Vec<Value>>, Vec<(i64, String, String)>);
+
+    #[test]
+    fn supersession_and_recurrence_parity_vs_sync_on_seeded_replay() {
+        let (existing, incoming) = frozen_replay_set();
+        let models = vec!["m1".to_string(), "m2".to_string()];
+
+        let run_replay = |is_async: bool| -> ReplayOutcome {
+            let (_dir, mut c) = test_db();
+            for item in &existing {
+                let cid = save_one(
+                    &mut c,
+                    item.text,
+                    item.kind,
+                    item.scope,
+                    item.observed,
+                    item.session,
+                );
+                for (mi, m) in models.iter().enumerate() {
+                    seed_chunk_vector(&c, m, cid, &replay_vec(item, mi));
+                }
+            }
+
+            let mut stored_rows = Vec::new();
+            let mut active_saved = Vec::new();
+            let mut fix_sessions = HashMap::new();
+            let mut exclude_ids = HashSet::new();
+            let mut chunk_vecs: HashMap<i64, (Vec<f64>, Vec<f64>)> = HashMap::new();
+
+            for item in &incoming {
+                let cid = save_one(
+                    &mut c,
+                    item.text,
+                    item.kind,
+                    item.scope,
+                    item.observed,
+                    item.session,
+                );
+                exclude_ids.insert(cid);
+                let idx = stored_rows.len();
+                stored_rows.push(json!({"id": cid, "kind": item.kind, "scope": item.scope}));
+                if item.scope != "personal" {
+                    active_saved.push((idx, cid, item.scope.to_string()));
+                }
+                if item.kind == "fix" {
+                    fix_sessions.insert(cid, item.session);
+                }
+                chunk_vecs.insert(cid, (replay_vec(item, 0), replay_vec(item, 1)));
+            }
+
+            if !is_async {
+                for (&cid, (v1, v2)) in &chunk_vecs {
+                    seed_chunk_vector(&c, "m1", cid, v1);
+                    seed_chunk_vector(&c, "m2", cid, v2);
+                }
+                attach_possible_supersedes(
+                    &c,
+                    &mut stored_rows,
+                    &active_saved,
+                    &exclude_ids,
+                    &models,
+                    SUPERSESSION_COSINE_THRESHOLD,
+                )
+                .unwrap();
+                record_fix_recurrences(&mut c, &stored_rows, &fix_sessions);
+                let mut hints = HashMap::new();
+                for row in stored_rows {
+                    if let Some(arr) = row["possible_supersedes"].as_array() {
+                        hints.insert(row["id"].as_i64().unwrap(), arr.clone());
+                    }
+                }
+                (hints, recurrence_rows(&c))
+            } else {
+                let ids: Vec<i64> = active_saved.iter().map(|(_, cid, _)| *cid).collect();
+                enqueue_async_embeds(
+                    &mut c,
+                    &ids,
+                    &models,
+                    "replay-batch",
+                    &exclude_ids,
+                    AsyncEmbedConfig::default(),
+                    100,
+                )
+                .unwrap();
+                // Verify hints wait until BOTH models finish for a chunk.
+                let first_model_only = drain_async_embed_queue(
+                    &mut c,
+                    AsyncEmbedConfig {
+                        batch_limit: 1,
+                        ..AsyncEmbedConfig::default()
+                    },
+                    100,
+                    |conn, id, mid| {
+                        let (v1, v2) = &chunk_vecs[&id];
+                        seed_chunk_vector(conn, mid, id, if mid == "m1" { v1 } else { v2 });
+                        Ok(())
+                    },
+                )
+                .unwrap();
+                assert!(first_model_only.hints_by_chunk.is_empty());
+
+                let rest = drain_async_embed_queue(
+                    &mut c,
+                    AsyncEmbedConfig::default(),
+                    100,
+                    |conn, id, mid| {
+                        let (v1, v2) = &chunk_vecs[&id];
+                        seed_chunk_vector(conn, mid, id, if mid == "m1" { v1 } else { v2 });
+                        Ok(())
+                    },
+                )
+                .unwrap();
+                assert!(rest.recurrences_recorded > 0);
+                // Confirm persisted hints in async_embed_queue match returned hints.
+                for (&cid, h) in &rest.hints_by_chunk {
+                    assert_eq!(persisted_async_hints(&c, cid).unwrap().as_ref(), Some(h));
+                }
+                (rest.hints_by_chunk, recurrence_rows(&c))
+            }
+        };
+
+        let (sync_hints, sync_recs) = run_replay(false);
+        let (async_hints, async_recs) = run_replay(true);
+
+        assert!(!sync_hints.is_empty());
+        assert!(!sync_recs.is_empty());
+        assert_eq!(async_hints, sync_hints);
+        assert_eq!(async_recs, sync_recs);
+    }
+
+    #[test]
+    fn one_switch_rollback_to_sync_mode() {
+        let (dir, mut c) = test_db();
+        let (model_dir, model_sha) = write_dummy_model(dir.path(), "rollback");
+
+        let r_async = remember_with_embed_mode(
+            &mut c,
+            &json!([{"kind": "fact", "scope": "alpha", "text": "Saved under opt-in async garnet735.", "observed_at": "2026-12-20"}]),
+            std::slice::from_ref(&model_dir),
+            "cli",
+            None,
+            None,
+            AsyncEmbedMode::OptInAsync,
+        )
+        .unwrap();
+        let id_async = r_async["stored"][0]["id"].as_i64().unwrap();
+        assert_eq!(r_async["embeddings"]["mode"], "async");
+        assert_eq!(r_async["embeddings"]["status"], "pending");
+        assert_eq!(
+            pending_embedding_chunks(&c, &model_sha).unwrap(),
+            vec![id_async]
+        );
+
+        // Flip mode switch back to AsyncEmbedMode::Sync.
+        let r_sync = remember_with_embed_mode(
+            &mut c,
+            &json!([{"kind": "fact", "scope": "alpha", "text": "Saved after rollback to sync topaz735.", "observed_at": "2026-12-20"}]),
+            std::slice::from_ref(&model_dir),
+            "cli",
+            None,
+            None,
+            AsyncEmbedMode::Sync,
+        )
+        .unwrap();
+        let id_sync = r_sync["stored"][0]["id"].as_i64().unwrap();
+        // Sync report never emits async queue fields.
+        assert!(r_sync["embeddings"].get("mode").is_none());
+        assert!(r_sync["embeddings"].get("queued_chunk_ids").is_none());
+        // The rolled-back sync save was not added to async_embed_queue.
+        assert_eq!(
+            pending_embedding_chunks(&c, &model_sha).unwrap(),
+            vec![id_async]
+        );
+        assert!(lexical_finds(&c, "garnet735", id_async));
+        assert!(lexical_finds(&c, "topaz735", id_sync));
+    }
+
+    #[test]
+    #[ignore = "writes docs/benchmarks/memory-735-async-embed.json when FOOTNOTE_RUN_BENCHES=1"]
+    fn benchmark_735_async_embed_json() {
+        if std::env::var_os("FOOTNOTE_RUN_BENCHES").is_none() {
+            eprintln!(
+                "skipping benchmark_735_async_embed_json (set FOOTNOTE_RUN_BENCHES=1 to run)"
+            );
+            return;
+        }
+        let model_id = "bench-m1".to_string();
+        let n_seed = 40usize;
+        let n_ops = 30usize;
+        let sim_encoder_delay = Duration::from_millis(15);
+
+        let build_seeded_db = |dir: &Path| -> Connection {
+            let mut c = footnote_search::store::open(&dir.join("bench.db"), true).unwrap();
+            for i in 0..n_seed {
+                let cid = save_one(
+                    &mut c,
+                    &format!("Seeded benchmark memory {i} for orchard service tuning."),
+                    if i % 3 == 0 { "fix" } else { "fact" },
+                    "alpha",
+                    "2026-12-01",
+                    (i % 3 == 0).then_some("seed-sess"),
+                );
+                let cos = if i < 3 {
+                    0.95 - (i as f64) * 0.04
+                } else {
+                    0.40
+                };
+                seed_chunk_vector(&c, &model_id, cid, &unit_with_cosine(cos));
+            }
+            c
+        };
+
+        // --- A. Sync vs Async save latency (pure overhead = 0ms, simulated encoder = 15ms) ---
+        let run_latency_trial = |delay: Duration| -> Value {
+            let dir_sync = tempfile::tempdir().unwrap();
+            let mut c_sync = build_seeded_db(dir_sync.path());
+            let mut sync_ms = Vec::with_capacity(n_ops);
+            for i in 0..n_ops {
+                let t0 = Instant::now();
+                let cid = save_one(
+                    &mut c_sync,
+                    &format!("Sync trial memory {i} delay {} ms.", delay.as_millis()),
+                    if i % 2 == 0 { "fix" } else { "fact" },
+                    "alpha",
+                    "2026-12-20",
+                    (i % 2 == 0).then_some("bench-sync"),
+                );
+                if !delay.is_zero() {
+                    std::thread::sleep(delay);
+                }
+                seed_chunk_vector(&c_sync, &model_id, cid, &unit_with_cosine(1.0));
+                let mut stored = vec![
+                    json!({"id": cid, "kind": if i % 2 == 0 { "fix" } else { "fact" }, "scope": "alpha"}),
+                ];
+                let active = vec![(0usize, cid, "alpha".to_string())];
+                let excl = HashSet::from([cid]);
+                attach_possible_supersedes(
+                    &c_sync,
+                    &mut stored,
+                    &active,
+                    &excl,
+                    std::slice::from_ref(&model_id),
+                    SUPERSESSION_COSINE_THRESHOLD,
+                )
+                .unwrap();
+                let mut fs = HashMap::new();
+                if i % 2 == 0 {
+                    fs.insert(cid, Some("bench-sync"));
+                }
+                record_fix_recurrences(&mut c_sync, &stored, &fs);
+                sync_ms.push(t0.elapsed().as_secs_f64() * 1000.0);
+            }
+
+            let dir_async = tempfile::tempdir().unwrap();
+            let mut c_async = build_seeded_db(dir_async.path());
+            let mut async_ms = Vec::with_capacity(n_ops);
+            let mut raw_ms = Vec::with_capacity(n_ops);
+            let mut commit_times = HashMap::new();
+            let mut saved_ids = Vec::with_capacity(n_ops);
+            for i in 0..n_ops {
+                let token = format!("benchrawtoken{i}x");
+                let t0 = Instant::now();
+                let cid = save_one(
+                    &mut c_async,
+                    &format!(
+                        "Async trial memory {i} delay {} ms {token}.",
+                        delay.as_millis()
+                    ),
+                    if i % 2 == 0 { "fix" } else { "fact" },
+                    "alpha",
+                    "2026-12-20",
+                    (i % 2 == 0).then_some("bench-async"),
+                );
+                enqueue_async_embeds(
+                    &mut c_async,
+                    &[cid],
+                    std::slice::from_ref(&model_id),
+                    &format!("bench-b-{i}"),
+                    &HashSet::from([cid]),
+                    AsyncEmbedConfig::default(),
+                    1000 + i as i64,
+                )
+                .unwrap();
+                let elapsed = t0.elapsed().as_secs_f64() * 1000.0;
+                async_ms.push(elapsed);
+                commit_times.insert(cid, Instant::now());
+                saved_ids.push(cid);
+
+                let r0 = Instant::now();
+                assert!(lexical_finds(&c_async, &token, cid));
+                raw_ms.push(r0.elapsed().as_secs_f64() * 1000.0);
+            }
+
+            let mut drain_lag_ms = Vec::with_capacity(n_ops);
+            let drain = drain_async_embed_queue(
+                &mut c_async,
+                AsyncEmbedConfig {
+                    batch_limit: n_ops,
+                    ..AsyncEmbedConfig::default()
+                },
+                1000 + n_ops as i64,
+                |conn, id, mid| {
+                    if !delay.is_zero() {
+                        std::thread::sleep(delay);
+                    }
+                    seed_chunk_vector(conn, mid, id, &unit_with_cosine(1.0));
+                    if let Some(t_commit) = commit_times.get(&id) {
+                        drain_lag_ms.push(t_commit.elapsed().as_secs_f64() * 1000.0);
+                    }
+                    Ok(())
+                },
+            )
+            .unwrap();
+            assert_eq!(drain.completed, n_ops);
+            assert!(
+                pending_embedding_chunks(&c_async, &model_id)
+                    .unwrap()
+                    .is_empty()
+            );
+
+            let sync_stats = latency_stats_ms(&sync_ms);
+            let async_stats = latency_stats_ms(&async_ms);
+            let sp50 = sync_stats["p50_ms"].as_f64().unwrap()
+                / async_stats["p50_ms"].as_f64().unwrap().max(0.001);
+            let sp95 = sync_stats["p95_ms"].as_f64().unwrap()
+                / async_stats["p95_ms"].as_f64().unwrap().max(0.001);
+
+            json!({
+                "simulated_encoder_delay_ms": delay.as_millis(),
+                "operations": n_ops,
+                "sync_save_latency": sync_stats,
+                "async_save_latency": async_stats,
+                "save_latency_speedup_p50": (sp50 * 100.0).round() / 100.0,
+                "save_latency_speedup_p95": (sp95 * 100.0).round() / 100.0,
+                "lexical_read_after_write": latency_stats_ms(&raw_ms),
+                "queue_drain_lag": latency_stats_ms(&drain_lag_ms),
+                "pending_after_drain": 0,
+            })
+        };
+
+        let pure_overhead = run_latency_trial(Duration::ZERO);
+        let simulated_15ms = run_latency_trial(sim_encoder_delay);
+
+        // --- B. Retry rate, backoff, and terminal failure under deterministic fault injection ---
+        let dir_retry = tempfile::tempdir().unwrap();
+        let mut c_retry =
+            footnote_search::store::open(&dir_retry.path().join("retry.db"), true).unwrap();
+        let n_jobs = 20usize;
+        let retry_cfg = AsyncEmbedConfig {
+            max_attempts: 3,
+            base_backoff_secs: 2,
+            max_backoff_secs: 60,
+            stale_inflight_secs: 300,
+            batch_limit: n_jobs,
+        };
+        let mut job_ids = Vec::with_capacity(n_jobs);
+        for i in 0..n_jobs {
+            let cid = save_one(
+                &mut c_retry,
+                &format!("Retry bench item {i}."),
+                "fact",
+                "alpha",
+                "2026-12-20",
+                None,
+            );
+            job_ids.push(cid);
+        }
+        enqueue_async_embeds(
+            &mut c_retry,
+            &job_ids,
+            std::slice::from_ref(&model_id),
+            "retry-bench",
+            &job_ids.iter().copied().collect(),
+            retry_cfg,
+            1000,
+        )
+        .unwrap();
+        let mut seen_attempts: HashMap<i64, usize> = HashMap::new();
+        let mut total_retried = 0usize;
+        let mut total_failed = 0usize;
+        let mut total_completed = 0usize;
+        for now in [1000, 1002, 1006] {
+            let d = drain_async_embed_queue(&mut c_retry, retry_cfg, now, |conn, id, mid| {
+                let n = seen_attempts.entry(id).or_default();
+                *n += 1;
+                let idx = job_ids.iter().position(|&x| x == id).unwrap();
+                // 4 items (20%) transient fail once; 1 item (5%) permanent fail.
+                if idx == 19 || (idx < 4 && *n == 1) {
+                    return Err(anyhow::anyhow!("injected fault"));
+                }
+                seed_chunk_vector(conn, mid, id, &unit_with_cosine(1.0));
+                Ok(())
+            })
+            .unwrap();
+            total_retried += d.retried;
+            total_failed += d.failed;
+            total_completed += d.completed;
+        }
+        let retry_rate = (total_retried as f64) / (n_jobs as f64);
+        let failure_rate = (total_failed as f64) / (n_jobs as f64);
+
+        // --- C. Crash/restart recovery ---
+        let dir_rec = tempfile::tempdir().unwrap();
+        let mut c_rec =
+            footnote_search::store::open(&dir_rec.path().join("recover.db"), true).unwrap();
+        let rec_ids: Vec<i64> = (0..6)
+            .map(|i| {
+                save_one(
+                    &mut c_rec,
+                    &format!("Crash recovery item {i}."),
+                    "fact",
+                    "alpha",
+                    "2026-12-20",
+                    None,
+                )
+            })
+            .collect();
+        enqueue_async_embeds(
+            &mut c_rec,
+            &rec_ids,
+            std::slice::from_ref(&model_id),
+            "rec-bench",
+            &rec_ids.iter().copied().collect(),
+            AsyncEmbedConfig {
+                max_attempts: 2,
+                stale_inflight_secs: 60,
+                ..AsyncEmbedConfig::default()
+            },
+            100,
+        )
+        .unwrap();
+        for (i, &cid) in rec_ids.iter().enumerate() {
+            let attempts = if i == 5 { 2 } else { 1 };
+            c_rec
+                .execute(
+                    "UPDATE async_embed_queue SET status='in_progress', attempts=?2, started_at=100 WHERE chunk_id=?1",
+                    params![cid, attempts],
+                )
+                .unwrap();
+        }
+        let t_rec = Instant::now();
+        let reclaimed = reclaim_stale_inflight(&mut c_rec, 200, 60).unwrap();
+        let reclaim_ms = (t_rec.elapsed().as_secs_f64() * 1000.0 * 1000.0).round() / 1000.0;
+        let rec_drain = drain_async_embed_queue(
+            &mut c_rec,
+            AsyncEmbedConfig::default(),
+            200,
+            |conn, id, mid| {
+                seed_chunk_vector(conn, mid, id, &unit_with_cosine(1.0));
+                Ok(())
+            },
+        )
+        .unwrap();
+
+        // --- D. Frozen seeded held-out parity ---
+        let (existing, incoming) = frozen_replay_set();
+        let models = vec!["m1".to_string(), "m2".to_string()];
+        let run_parity = |is_async: bool| -> ReplayOutcome {
+            let (_dir, mut c) = test_db();
+            for item in &existing {
+                let cid = save_one(
+                    &mut c,
+                    item.text,
+                    item.kind,
+                    item.scope,
+                    item.observed,
+                    item.session,
+                );
+                for (mi, m) in models.iter().enumerate() {
+                    seed_chunk_vector(&c, m, cid, &replay_vec(item, mi));
+                }
+            }
+            let mut stored_rows = Vec::new();
+            let mut active_saved = Vec::new();
+            let mut fix_sessions = HashMap::new();
+            let mut exclude_ids = HashSet::new();
+            let mut vecs = HashMap::new();
+            for item in &incoming {
+                let cid = save_one(
+                    &mut c,
+                    item.text,
+                    item.kind,
+                    item.scope,
+                    item.observed,
+                    item.session,
+                );
+                exclude_ids.insert(cid);
+                let idx = stored_rows.len();
+                stored_rows.push(json!({"id": cid, "kind": item.kind, "scope": item.scope}));
+                if item.scope != "personal" {
+                    active_saved.push((idx, cid, item.scope.to_string()));
+                }
+                if item.kind == "fix" {
+                    fix_sessions.insert(cid, item.session);
+                }
+                vecs.insert(cid, (replay_vec(item, 0), replay_vec(item, 1)));
+            }
+            if !is_async {
+                for (&cid, (v1, v2)) in &vecs {
+                    seed_chunk_vector(&c, "m1", cid, v1);
+                    seed_chunk_vector(&c, "m2", cid, v2);
+                }
+                attach_possible_supersedes(
+                    &c,
+                    &mut stored_rows,
+                    &active_saved,
+                    &exclude_ids,
+                    &models,
+                    SUPERSESSION_COSINE_THRESHOLD,
+                )
+                .unwrap();
+                record_fix_recurrences(&mut c, &stored_rows, &fix_sessions);
+                let mut hints = HashMap::new();
+                for row in stored_rows {
+                    if let Some(arr) = row["possible_supersedes"].as_array() {
+                        hints.insert(row["id"].as_i64().unwrap(), arr.clone());
+                    }
+                }
+                (hints, recurrence_rows(&c))
+            } else {
+                let ids: Vec<i64> = active_saved.iter().map(|(_, cid, _)| *cid).collect();
+                enqueue_async_embeds(
+                    &mut c,
+                    &ids,
+                    &models,
+                    "parity",
+                    &exclude_ids,
+                    AsyncEmbedConfig::default(),
+                    100,
+                )
+                .unwrap();
+                let d = drain_async_embed_queue(
+                    &mut c,
+                    AsyncEmbedConfig::default(),
+                    100,
+                    |conn, id, mid| {
+                        let (v1, v2) = &vecs[&id];
+                        seed_chunk_vector(conn, mid, id, if mid == "m1" { v1 } else { v2 });
+                        Ok(())
+                    },
+                )
+                .unwrap();
+                (d.hints_by_chunk, recurrence_rows(&c))
+            }
+        };
+        let (sh, sr) = run_parity(false);
+        let (ah, ar) = run_parity(true);
+        let parity_ok = sh == ah && sr == ar;
+        assert!(parity_ok);
+
+        let sync_clean_dir = tempfile::tempdir().unwrap();
+        let mut sync_clean_db =
+            footnote_search::store::open(&sync_clean_dir.path().join("clean.db"), true).unwrap();
+        save_one(
+            &mut sync_clean_db,
+            "Default sync check.",
+            "fact",
+            "alpha",
+            "2026-12-20",
+            None,
+        );
+        let sync_default_table_absent = !has_queue_table(&sync_clean_db);
+
+        let report = json!({
+            "issue": 735,
+            "benchmark": "memory-735-async-embed",
+            "methodology": {
+                "kind": "synthetic_local",
+                "note": "Deterministic local SQLite benchmark using 384-dim quantized vectors. Pure overhead (0ms) isolates SQLite/FTS5/queue cost; simulated_encoder_15ms adds a calibrated 15ms sleep per uncached encode job to model local CPU embedding latency without external model downloads.",
+                "seeded_memories": n_seed,
+                "operations_per_trial": n_ops,
+                "vector_dim": 384,
+            },
+            "environment": {
+                "os": std::env::consts::OS,
+                "arch": std::env::consts::ARCH,
+                "logical_cpus": std::thread::available_parallelism().map(std::num::NonZeroUsize::get).unwrap_or(1),
+                "build_profile": if cfg!(debug_assertions) { "debug" } else { "release" },
+            },
+            "sync_default_table_absent": sync_default_table_absent,
+            "trials": {
+                "pure_overhead": pure_overhead,
+                "simulated_encoder_15ms": simulated_15ms,
+            },
+            "retry_and_backoff": {
+                "jobs": n_jobs,
+                "completed": total_completed,
+                "retries_executed": total_retried,
+                "terminal_failed": total_failed,
+                "retry_rate": (retry_rate * 1000.0).round() / 1000.0,
+                "terminal_failure_rate": (failure_rate * 1000.0).round() / 1000.0,
+                "backoff_sequence_secs": [
+                    async_embed_backoff_secs(1, 2, 60),
+                    async_embed_backoff_secs(2, 2, 60),
+                    async_embed_backoff_secs(3, 2, 60),
+                ],
+                "max_attempts": 3,
+            },
+            "restart_recovery": {
+                "simulated_inflight_rows": 6,
+                "reclaimed_rows": reclaimed,
+                "reclaim_latency_ms": reclaim_ms,
+                "requeued_and_completed": rec_drain.completed,
+                "reclaimed_terminal_failed": async_embed_queue_counts(&c_rec).unwrap().failed,
+            },
+            "supersession_and_recurrence_parity": {
+                "replay_existing_count": existing.len(),
+                "replay_incoming_count": incoming.len(),
+                "models": models,
+                "sync_hint_chunks": sh.len(),
+                "async_hint_chunks": ah.len(),
+                "sync_recurrence_rows": sr.len(),
+                "async_recurrence_rows": ar.len(),
+                "parity_ok": parity_ok,
+                "mismatches": usize::from(!parity_ok),
+            },
+        });
+
+        let repo_root = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .parent()
+            .and_then(Path::parent)
+            .unwrap();
+        let out_path = repo_root.join("docs/benchmarks/memory-735-async-embed.json");
+        std::fs::create_dir_all(out_path.parent().unwrap()).unwrap();
+        std::fs::write(
+            &out_path,
+            serde_json::to_string_pretty(&report).unwrap() + "\n",
+        )
+        .unwrap();
+    }
+}
