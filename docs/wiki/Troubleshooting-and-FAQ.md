@@ -70,7 +70,7 @@ folder in `FOOTNOTE_STATE_DIR`). `footnote status` prints it as `state_dir`.
 | `models/` | Downloaded embedding models. |
 | `memory-hook/hook.log` | Hook failures, outer stage only. |
 | `memory-hook/activity.jsonl` | Which memories reached your agents, with ids and times (never what you typed). |
-| `audit.jsonl` | Tamper-evident record of MCP calls. Check it with `footnote audit verify --file <path>`. |
+| `audit.jsonl` | Tamper-evident record of MCP calls (`engine_version` on every entry; bounded `error_category` of `validation`, `configuration`, `storage`, `timeout`, `internal`, or `unknown` on failed calls). Check it with `footnote audit verify --file <path>`. |
 | `metrics.jsonl` | Step timings, only if you turn on `memory.metrics`. Read it with `footnote metrics`. |
 
 Never copy a live `.db` file as a backup: see [docs/OPERATIONS.md](../OPERATIONS.md).

@@ -1053,6 +1053,59 @@ fn lazy_audit_verifies_and_appends_when_serving_in_process() {
 }
 
 #[test]
+fn audited_logs_engine_version_and_classifies_mcp_errors_without_leaking_text() {
+    let t = tempfile::tempdir().unwrap();
+    let db = t.path().join("docs.db");
+    let audit_path = t.path().join("audit.jsonl");
+    let shared = Shared::new_lazy_audit(&db, Some(audit_path.clone()), None);
+    let elapsed = std::time::Duration::from_millis(5);
+
+    // Successful call: engine_version present, error_category omitted.
+    let _ = audited(
+        &shared,
+        "s1",
+        "footnote_recall",
+        &json!({"query": "secret-prompt-123"}),
+        tool_envelope("ok".into(), false),
+        elapsed,
+    );
+
+    let cases = [
+        ("invalid argument: foo must be a string", "validation"),
+        ("missing key: provider not configured", "configuration"),
+        ("sqlite database lock failed at /secret/db", "storage"),
+        ("request timed out after 30s", "timeout"),
+        ("internal error: unexpected panic", "internal"),
+        ("completely opaque failure token-xyz-999", "unknown"),
+    ];
+    for (msg, expected_category) in cases {
+        let _ = audited(
+            &shared,
+            "s1",
+            "footnote_recall",
+            &json!({"path": "/secret/path"}),
+            tool_envelope(msg.into(), true),
+            elapsed,
+        );
+        let raw = std::fs::read_to_string(&audit_path).unwrap();
+        let last: Value = serde_json::from_str(raw.lines().last().unwrap()).unwrap();
+        assert_eq!(last["engine_version"], env!("CARGO_PKG_VERSION"));
+        assert_eq!(last["error_category"], expected_category, "for msg: {msg}");
+        assert!(!raw.contains(msg), "raw error leaked: {msg}");
+        assert!(!raw.contains("/secret/path"));
+        assert!(!raw.contains("secret-prompt-123"));
+    }
+
+    let raw = std::fs::read_to_string(&audit_path).unwrap();
+    let first: Value = serde_json::from_str(raw.lines().next().unwrap()).unwrap();
+    assert_eq!(first["engine_version"], env!("CARGO_PKG_VERSION"));
+    assert!(first.get("error_category").is_none());
+
+    let (count, _) = crate::audit::verify(&audit_path, None).unwrap();
+    assert_eq!(count, 1 + cases.len() as u64);
+}
+
+#[test]
 fn server_discover_probe_gets_legacy_answer_not_failed_step() {
     // #344: an MCP 2026-07-28 client probes with `server/discover`; a legacy server answers with an error and the
     // client falls back to `initialize`. The answer is expected, so the span must not count it as a failure.
