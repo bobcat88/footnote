@@ -3,13 +3,19 @@ use super::cache::{Matrix, Verified};
 use super::quant::{
     blob_i8, check_blob, dot_kernel, dot_query_vnni_kernel, quantize_query, sum_i8_simd_prefix,
 };
-use super::rebuild::prepare_shortlist;
 use super::{PARALLEL_SCAN_MAX_THREADS, PARALLEL_SCAN_THRESHOLD};
 use anyhow::{Result, bail};
 use rusqlite::Connection;
 use rustc_hash::FxHashMap;
 use std::path::PathBuf;
 use std::sync::Arc;
+
+/// The shortlist vector lookup: parameters are `model`, `kind`, and a JSON array of ids.
+pub(super) fn prepare_shortlist(c: &Connection) -> Result<rusqlite::CachedStatement<'_>> {
+    Ok(c.prepare_cached(
+        "SELECT id,signature,vector FROM embeddings WHERE model=?1 AND kind=?2 AND id IN (SELECT value FROM json_each(?3))",
+    )?)
+}
 
 /// The blended dense score of every entry that has a current vector in every model: per model the cosines are z-scored over those
 /// entries, then averaged. `z` is NaN where an entry has no usable vector (missing from a model, other signature, filtered out).

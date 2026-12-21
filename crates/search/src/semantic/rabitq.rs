@@ -353,11 +353,9 @@ impl RabitqIndex {
         parallel_threshold: usize,
         max_threads: usize,
     ) -> Result<Self> {
-        let has_corpus_tables: bool = c
-            .prepare_cached(
-                "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='chunks') AND EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='sources') AND EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='records')",
-            )?
-            .query_row([], |r| r.get(0))?;
+        let has_corpus_tables = crate::store::table_exists(c, "chunks")?
+            && crate::store::table_exists(c, "sources")?
+            && crate::store::table_exists(c, "records")?;
         let sql = if has_corpus_tables {
             "SELECT e.kind,e.id,e.vector FROM embeddings e WHERE e.model=?1 AND ((e.kind='chunk' AND EXISTS(SELECT 1 FROM chunks c JOIN sources s ON s.id=c.source_id WHERE c.id=e.id AND s.status='indexed')) OR (e.kind='record' AND EXISTS(SELECT 1 FROM records r WHERE r.id=e.id))) ORDER BY e.kind,e.id"
         } else {
