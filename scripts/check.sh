@@ -108,6 +108,17 @@ launcher_changed() {
     grep -E '^(apps/launcher/|site/|scripts/lint_launcher|scripts/lint-baseline\.json)' >/dev/null
 }
 
+run_launcher_js_checks() {
+  node scripts/lint_launcher.mjs
+  node --test scripts/lint_launcher.test.mjs
+  node --test "apps/launcher/src/**/*.test.js"
+  if [[ ! -x apps/launcher/node_modules/.bin/vitest || apps/launcher/package-lock.json -nt apps/launcher/node_modules/.package-lock.json ]]; then
+    npm --prefix apps/launcher ci --ignore-scripts --no-audit --no-fund
+  fi
+  npm --prefix apps/launcher run test:components
+  node site/build.mjs
+}
+
 # A hung test must fail the gate, not stall it (#581); timeout stops the whole process tree.
 # --no-fail-fast reports every failing test binary, not only the first.
 FOOTNOTE_TEST_TIMEOUT=${FOOTNOTE_TEST_TIMEOUT:-40m}
@@ -230,14 +241,7 @@ if [[ $MODE == "launcher-only" ]]; then
   cargo fmt --manifest-path apps/launcher/src-tauri/Cargo.toml --check
   cargo_retry cargo clippy --locked --manifest-path apps/launcher/src-tauri/Cargo.toml --all-targets -- -D warnings
   if command -v node >/dev/null 2>&1; then
-    node scripts/lint_launcher.mjs
-    node --test scripts/lint_launcher.test.mjs
-    node --test "apps/launcher/src/**/*.test.js"
-    if [[ ! -x apps/launcher/node_modules/.bin/vitest || apps/launcher/package-lock.json -nt apps/launcher/node_modules/.package-lock.json ]]; then
-      npm --prefix apps/launcher ci --ignore-scripts --no-audit --no-fund
-    fi
-    npm --prefix apps/launcher run test:components
-    node site/build.mjs
+    run_launcher_js_checks
   else
     printf '%s\n' 'node not found: install Node 22 or newer so the Launcher lint, tests and site build can run' >&2
     exit 1
@@ -344,14 +348,7 @@ if [[ $RUN_LAUNCHER -eq 1 || $MODE == "full" ]]; then
       export CARGO_TARGET_DIR="${tdir}-launcher"
     fi
     if command -v node >/dev/null 2>&1; then
-      node scripts/lint_launcher.mjs
-      node --test scripts/lint_launcher.test.mjs
-      node --test "apps/launcher/src/**/*.test.js"
-      if [[ ! -x apps/launcher/node_modules/.bin/vitest || apps/launcher/package-lock.json -nt apps/launcher/node_modules/.package-lock.json ]]; then
-        npm --prefix apps/launcher ci --ignore-scripts --no-audit --no-fund
-      fi
-      npm --prefix apps/launcher run test:components
-      node site/build.mjs
+      run_launcher_js_checks
     elif launcher_changed; then
       # A change that cannot be linted must not pass: fail instead of skipping (#327).
       printf '%s\n' 'node not found, and Launcher or site files changed (or origin/main is missing): install Node 22 or newer so the Launcher lint, tests and site build can run' >&2
