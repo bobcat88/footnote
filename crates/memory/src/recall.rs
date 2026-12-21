@@ -384,6 +384,7 @@ fn texts_for_ids(c: &Connection, ids: &[i64]) -> Result<FxHashMap<i64, String>> 
 }
 
 /// Chunk ids per feature value, from `sql(placeholders)` with the project bound as `?1`.
+#[cfg(test)]
 fn query_feature_ids(
     c: &Connection,
     sql: impl Fn(&str) -> String,
@@ -403,15 +404,46 @@ fn query_feature_ids(
     Ok(by_feature)
 }
 
-fn spread_feature(
-    by_feature: std::collections::BTreeMap<String, Vec<i64>>,
-    seeds_for_feature: &HashMap<String, Vec<(i64, f64)>>,
+type FeaturePoolMap = std::collections::BTreeMap<String, (usize, i64, Vec<i64>)>;
+
+/// Chunk ids in `only` per feature value, plus exact global distinct count `df`,
+/// from `sql(placeholders)` with the project bound as `?1`.
+fn query_feature_ids_for_pool(
+    c: &Connection,
+    sql: impl Fn(&str) -> String,
+    features: &[String],
+    project: &str,
     only: &HashSet<i64>,
+) -> Result<FeaturePoolMap> {
+    let mut by_feature: FeaturePoolMap = std::collections::BTreeMap::new();
+    hydrate_chunked(c, &[&project], features, sql, |r| {
+        let id: i64 = r.get(0)?;
+        let feat = r.get_ref(1)?.as_str()?;
+        let entry = match by_feature.get_mut(feat) {
+            Some(e) => e,
+            None => by_feature
+                .entry(feat.to_owned())
+                .or_insert((0, i64::MIN, Vec::new())),
+        };
+        if entry.0 == 0 || entry.1 != id {
+            entry.0 += 1;
+            entry.1 = id;
+            if only.contains(&id) {
+                entry.2.push(id);
+            }
+        }
+        Ok(())
+    })?;
+    Ok(by_feature)
+}
+
+fn spread_feature(
+    by_feature: FeaturePoolMap,
+    seeds_for_feature: &HashMap<String, Vec<(i64, f64)>>,
     weight_for_df: impl Fn(usize) -> f64,
     assoc: &mut FxHashMap<i64, f64>,
 ) {
-    for (feat, ids) in by_feature {
-        let df = ids.len();
+    for (feat, (df, _, ids)) in by_feature {
         if df < 2 {
             continue;
         }
@@ -425,7 +457,7 @@ fn spread_feature(
         };
         for &(seed_id, seed_score) in feat_seeds {
             for &id in &ids {
-                if id != seed_id && only.contains(&id) {
+                if id != seed_id {
                     *assoc.entry(id).or_insert(0.0) += seed_score * step;
                 }
             }
@@ -470,8 +502,8 @@ fn spread_sql_feature(
     }
     let mut features: Vec<String> = seeds.keys().cloned().collect();
     features.sort_unstable();
-    let by_feat = feature_members(c, project, feature, &features)?;
-    spread_feature(by_feat, seeds, only, weight_for_df, assoc);
+    let by_feat = feature_members_for_pool(c, project, feature, &features, only)?;
+    spread_feature(by_feat, seeds, weight_for_df, assoc);
     Ok(())
 }
 
@@ -489,6 +521,7 @@ fn feature_members_sql(feature: Feature, ph: &str) -> String {
 }
 
 /// The live global and project memories holding each of `values` of `feature`, in ascending chunk id.
+#[cfg(test)]
 fn feature_members(
     c: &Connection,
     project: &str,
@@ -496,6 +529,23 @@ fn feature_members(
     values: &[String],
 ) -> Result<std::collections::BTreeMap<String, Vec<i64>>> {
     query_feature_ids(c, |ph| feature_members_sql(feature, ph), values, project)
+}
+
+/// Like `feature_members`, but retains only ids in `only` while preserving exact global `df`.
+fn feature_members_for_pool(
+    c: &Connection,
+    project: &str,
+    feature: Feature,
+    values: &[String],
+    only: &HashSet<i64>,
+) -> Result<FeaturePoolMap> {
+    query_feature_ids_for_pool(
+        c,
+        |ph| feature_members_sql(feature, ph),
+        values,
+        project,
+        only,
+    )
 }
 
 pub(crate) fn associative_neighbors(
@@ -705,16 +755,14 @@ impl PushGraph<'_> {
                 continue;
             }
             let values: Vec<String> = missing.into_iter().cloned().collect();
-            let mut members = feature_members(self.c, self.project, kind.feature(), &values)?;
+            let mut members =
+                feature_members_for_pool(self.c, self.project, kind.feature(), &values, self.only)?;
             for value in values {
-                let ids = members.remove(&value).unwrap_or_default();
-                let df = ids.len();
+                let (df, _, in_pool) = members.remove(&value).unwrap_or((0, i64::MIN, Vec::new()));
                 let w = kind.weight(df, self.n_mem);
                 let entry = if df < 2 || w <= 0.0 {
                     (0.0, Vec::new())
                 } else {
-                    let in_pool: Vec<i64> =
-                        ids.into_iter().filter(|v| self.only.contains(v)).collect();
                     (w / (df as f64), in_pool)
                 };
                 self.features.insert((kind, value), entry);
@@ -1524,5 +1572,192 @@ mod tests {
         // s1 capped to 1, so second result must be the s2 neighbor hydrated lazily.
         assert_eq!(mems[1]["origin"], json!("mcp"));
         assert_eq!(mems[1]["scope"], json!("global"));
+    }
+
+    #[test]
+    fn feature_members_for_pool_preserves_global_df_and_scores() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut c = footnote_search::store::open(&dir.path().join("mem.db"), true).unwrap();
+        let memories: Vec<serde_json::Value> = (0..120)
+            .map(|i| {
+                json!({
+                    "kind": "fact",
+                    "scope": "global",
+                    "text": format!("memory item {i} sharing frequent tag"),
+                    "observed_at": "2026-12-01",
+                    "session": "s1",
+                    "tags": ["common", if i % 10 == 0 { "rare" } else { "other" }]
+                })
+            })
+            .collect();
+        for chunk in memories.chunks(50) {
+            crate::write::remember(
+                &mut c,
+                &serde_json::Value::Array(chunk.to_vec()),
+                &[],
+                "mcp",
+            )
+            .unwrap();
+        }
+
+        let all_ids: Vec<i64> = c
+            .prepare("SELECT id FROM chunks ORDER BY id")
+            .unwrap()
+            .query_map([], |r| r.get(0))
+            .unwrap()
+            .collect::<std::result::Result<_, _>>()
+            .unwrap();
+        let seed_id = all_ids[0];
+        let only: HashSet<i64> = all_ids.iter().copied().step_by(20).collect();
+        let features = vec!["common".to_string(), "rare".to_string()];
+
+        let baseline = feature_members(&c, "global", Feature::TAG, &features).unwrap();
+        let filtered =
+            feature_members_for_pool(&c, "global", Feature::TAG, &features, &only).unwrap();
+
+        for feat in &features {
+            let base_ids = baseline.get(feat).unwrap();
+            let (df, _, pool_ids) = filtered.get(feat).unwrap();
+            assert_eq!(*df, base_ids.len(), "global df must match for {feat}");
+            let expected_pool: Vec<i64> = base_ids
+                .iter()
+                .copied()
+                .filter(|id| only.contains(id))
+                .collect();
+            assert_eq!(pool_ids, &expected_pool, "pool ids must match for {feat}");
+        }
+
+        // Verify bit-identical associative scores and ordering.
+        let mut seeds = HashMap::new();
+        seeds.insert("common".to_string(), vec![(seed_id, 1.0_f64)]);
+        seeds.insert("rare".to_string(), vec![(seed_id, 0.5_f64)]);
+        let weight_for_df = |df: usize| tag_weight(df, 120);
+
+        let mut base_assoc: FxHashMap<i64, f64> = FxHashMap::default();
+        for (feat, ids) in baseline {
+            let df = ids.len();
+            if df < 2 {
+                continue;
+            }
+            let w = weight_for_df(df);
+            if w <= 0.0 {
+                continue;
+            }
+            let step = w / (df as f64);
+            if let Some(feat_seeds) = seeds.get(&feat) {
+                for &(s_id, s_score) in feat_seeds {
+                    for &id in &ids {
+                        if id != s_id && only.contains(&id) {
+                            *base_assoc.entry(id).or_insert(0.0) += s_score * step;
+                        }
+                    }
+                }
+            }
+        }
+
+        let mut new_assoc: FxHashMap<i64, f64> = FxHashMap::default();
+        spread_feature(filtered, &seeds, weight_for_df, &mut new_assoc);
+
+        assert_eq!(new_assoc.len(), base_assoc.len());
+        for (id, score) in &base_assoc {
+            assert_eq!(
+                new_assoc[id].to_bits(),
+                score.to_bits(),
+                "score bits must match for id {id}"
+            );
+        }
+    }
+
+    #[test]
+    #[ignore = "manual benchmark for issue #782"]
+    fn bench_feature_members_selective_filter() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut c = footnote_search::store::open(&dir.path().join("bench.db"), true).unwrap();
+        let n = 4000;
+        let tx = c.transaction().unwrap();
+        tx.execute_batch(crate::TAGS).unwrap();
+        {
+            let mut ins_src = tx
+                .prepare(
+                    "INSERT INTO sources(root,path,sha256,revision,status,extractor) \
+                     VALUES('memory:global',?1,?2,1,'indexed','memory-v1')",
+                )
+                .unwrap();
+            let mut ins_chunk = tx
+                .prepare(
+                    "INSERT INTO chunks(source_id,heading,page,line,text,title) \
+                     VALUES(?1,'',NULL,1,?2,'')",
+                )
+                .unwrap();
+            let mut ins_mem = tx
+                .prepare(
+                    "INSERT INTO memories(source_id,kind,scope,observed_at,session,supersedes) \
+                     VALUES(?1,'fact','global','2026-12-01','s1',NULL)",
+                )
+                .unwrap();
+            let mut ins_tag = tx
+                .prepare("INSERT INTO memory_tags(source_id,tag) VALUES(?1,'frequent')")
+                .unwrap();
+            for i in 0..n {
+                let path = format!("memory:bench782:{i}");
+                let sha = format!("h782-{i}");
+                let text = format!("bench note {i}");
+                ins_src.execute(rusqlite::params![path, sha]).unwrap();
+                let source_id = tx.last_insert_rowid();
+                ins_chunk
+                    .execute(rusqlite::params![source_id, text])
+                    .unwrap();
+                ins_mem.execute([source_id]).unwrap();
+                ins_tag.execute([source_id]).unwrap();
+            }
+        }
+        tx.commit().unwrap();
+
+        let all_ids: Vec<i64> = c
+            .prepare("SELECT id FROM chunks ORDER BY id")
+            .unwrap()
+            .query_map([], |r| r.get(0))
+            .unwrap()
+            .collect::<std::result::Result<_, _>>()
+            .unwrap();
+        let selective: HashSet<i64> = all_ids.iter().copied().take(40).collect(); // 1%
+        let broad: HashSet<i64> = all_ids.iter().copied().take(3600).collect(); // 90%
+        let features = vec!["frequent".to_string()];
+        let iters = 100;
+        let _ = feature_members(&c, "global", Feature::TAG, &features).unwrap();
+
+        for (label, only) in [("selective_1pct", &selective), ("broad_90pct", &broad)] {
+            let t0 = std::time::Instant::now();
+            let mut base_vec_elems = 0usize;
+            for _ in 0..iters {
+                let m = feature_members(&c, "global", Feature::TAG, &features).unwrap();
+                base_vec_elems += m["frequent"].len();
+                let kept: Vec<i64> = m["frequent"]
+                    .iter()
+                    .copied()
+                    .filter(|id| only.contains(id))
+                    .collect();
+                std::hint::black_box(&kept);
+            }
+            let base_ms = t0.elapsed().as_secs_f64() * 1000.0 / (iters as f64);
+
+            let t1 = std::time::Instant::now();
+            let mut filt_vec_elems = 0usize;
+            let mut df_seen = 0usize;
+            for _ in 0..iters {
+                let m =
+                    feature_members_for_pool(&c, "global", Feature::TAG, &features, only).unwrap();
+                let (df, _, ids) = &m["frequent"];
+                df_seen = *df;
+                filt_vec_elems += ids.len();
+            }
+            let filt_ms = t1.elapsed().as_secs_f64() * 1000.0 / (iters as f64);
+            println!(
+                "{label}: df={df_seen} baseline_ms={base_ms:.3} filtered_ms={filt_ms:.3} \
+                 baseline_elems={} filtered_elems={}",
+                base_vec_elems / iters,
+                filt_vec_elems / iters
+            );
+        }
     }
 }
