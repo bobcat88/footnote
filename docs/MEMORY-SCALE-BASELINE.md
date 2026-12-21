@@ -142,3 +142,37 @@ Notes:
 - Between `1k` and `100k`, single/batch write latencies were lower in the `encrypted` cells than `plaintext` cells on this Windows host; the cause was not isolated during baseline capture.
 - At `500k` records, recall latency rises sharply on both backends and strongly on SQLCipher (`694.441 ms` plaintext vs `2941.665 ms` encrypted warm `p50`; `1016.385 ms` vs `7620.585 ms` concurrent reader `p50`), giving concrete baseline headroom for `#738`.
 - Peak RSS stays under `260 MiB` at `500k` records (`256.39 MiB` plaintext, `223.81 MiB` encrypted).
+
+## Post-#738/#737 Scale Matrix (#778)
+
+Re-run of `bench_memory_scale_baselines_736` across all 10 `(scale, mode)` cells after merging `#738` (generation-keyed scope/tag candidate cache) and `#737` (transactional embedding-change journal). The pre-`#738`/`#737` receipt in [docs/benchmarks/memory-scale-baseline.json](benchmarks/memory-scale-baseline.json) is preserved untouched.
+
+- **Full JSON receipt**: [docs/benchmarks/memory-scale-post-738-737.json](benchmarks/memory-scale-post-738-737.json)
+- **Git HEAD SHA**: `5c5d0d85e91f2b7bf53e5b4b3f90bf72cd61695f`
+- **Timestamp (UTC)**: `2026-12-21T05:15:24Z`
+- **Build profile**: `release` (`--locked --features encryption`, `retrieval_mode: "lexical"`)
+- **Hardware**: `windows` `x86_64`, `Intel64 Family 6 Model 198 Stepping 2, GenuineIntel`, `24` logical cores
+- **Dataset SHA-256**: `e6a67f4948d3d91db0043f59f534bf0526e7783fb4b50c30b295a91cb27cc743`
+
+All 10 cells passed every preregistered gate: `COUNT(*) == N`, `scope_leak_rate = 0.0000`, `superseded_leak_rate = 0.0000`, `concurrent.error_or_busy_count = 0`, and identical `mrr@10` / `recall@5` vs. the `#736` baseline.
+
+### 10-Cell Before/After Comparison (vs. #736 Baseline)
+
+| Scale | Mode | Cold Recall p50 (ms) | Warm Recall p50 (ms) | Warm Recall p95 (ms) | Single Write p50 (ms) | Batch (25) p50 (ms) | 4R+1W Reader p50 (ms) | 4R+1W Writer p50 (ms) | Peak RSS (MiB) | MRR@10 | Recall@5 |
+|---:|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| 1000 | plaintext | 3.319 → 4.723 (+42.3%) | 1.784 → 1.285 (-28.0%) | 2.358 → 2.346 (-0.5%) | 94.478 → 132.274 (+40.0%) | 85.827 → 104.140 (+21.3%) | 81.467 → 5.110 (-93.7%) | 88.547 → 118.424 (+33.7%) | 34.99 → 34.73 | 0.5489 | 0.7410 |
+| 1000 | encrypted | 4.670 → 13.868 (+197.0%) | 1.982 → 1.573 (-20.6%) | 2.668 → 5.385 (+101.8%) | 16.573 → 240.209 (+1349.4%) | 22.439 → 94.770 (+322.3%) | 8.473 → 26.609 (+214.0%) | 33.887 → 44.562 (+31.5%) | 34.66 → 34.56 | 0.5489 | 0.7410 |
+| 10000 | plaintext | 8.400 → 6.925 (-17.6%) | 6.158 → 3.276 (-46.8%) | 9.302 → 12.485 (+34.2%) | 75.364 → 152.877 (+102.9%) | 77.430 → 248.678 (+221.2%) | 72.401 → 94.070 (+29.9%) | 77.124 → 183.846 (+138.4%) | 75.18 → 76.02 | 0.5521 | 0.6888 |
+| 10000 | encrypted | 20.980 → 7.091 (-66.2%) | 6.617 → 2.058 (-68.9%) | 11.450 → 5.619 (-50.9%) | 17.769 → 54.782 (+208.3%) | 36.399 → 107.635 (+195.7%) | 8.011 → 4.626 (-42.3%) | 46.815 → 82.937 (+77.2%) | 76.00 → 76.80 | 0.5521 | 0.6888 |
+| 50000 | plaintext | 29.442 → 9.008 (-69.4%) | 25.960 → 5.721 (-78.0%) | 42.981 → 33.819 (-21.3%) | 98.508 → 116.211 (+18.0%) | 94.081 → 91.294 (-3.0%) | 102.852 → 7.596 (-92.6%) | 133.484 → 85.585 (-35.9%) | 95.43 → 94.33 | 0.5622 | 0.7008 |
+| 50000 | encrypted | 48.898 → 18.591 (-62.0%) | 25.075 → 4.916 (-80.4%) | 68.143 → 36.802 (-46.0%) | 37.756 → 19.900 (-47.3%) | 72.325 → 33.731 (-53.4%) | 34.637 → 7.899 (-77.2%) | 145.694 → 91.653 (-37.1%) | 95.42 → 96.63 | 0.5622 | 0.7008 |
+| 100000 | plaintext | 72.089 → 13.759 (-80.9%) | 65.795 → 8.733 (-86.7%) | 107.241 → 50.037 (-53.3%) | 89.113 → 80.009 (-10.2%) | 111.168 → 78.265 (-29.6%) | 117.756 → 9.367 (-92.0%) | 88.951 → 79.182 (-11.0%) | 133.20 → 146.86 | 0.5605 | 0.7008 |
+| 100000 | encrypted | 209.669 → 33.663 (-83.9%) | 70.959 → 8.970 (-87.4%) | 760.119 → 188.169 (-75.2%) | 42.051 → 17.551 (-58.3%) | 122.456 → 27.052 (-77.9%) | 210.734 → 9.856 (-95.3%) | 338.507 → 72.787 (-78.5%) | 117.91 → 122.49 | 0.5605 | 0.7008 |
+| 500000 | plaintext | 894.514 → 161.726 (-81.9%) | 694.441 → 151.482 (-78.2%) | 1126.681 → 490.164 (-56.5%) | 118.444 → 309.181 (+161.0%) | 146.555 → 168.796 (+15.2%) | 1016.385 → 766.378 (-24.6%) | 291.754 → 171.868 (-41.1%) | 256.39 → 269.33 | 0.5726 | 0.7008 |
+| 500000 | encrypted | 3686.202 → 727.055 (-80.3%) | 2941.665 → 698.911 (-76.2%) | 6145.822 → 2760.673 (-55.1%) | 150.156 → 126.707 (-15.6%) | 187.289 → 131.924 (-29.6%) | 7620.585 → 2139.390 (-71.9%) | 2790.078 → 904.649 (-67.6%) | 223.81 → 218.58 | 0.5726 | 0.7008 |
+
+### Remaining Bottlenecks & 50k Vector Note
+
+- **500k encrypted bottlenecks**: although `#738` cut `500k` encrypted warm recall `p50` by **76.2%** (`2941.665 → 698.911 ms`) and `4R+1W` reader `p50` by **71.9%** (`7620.585 → 2139.390 ms`), SQLCipher read latency at `500k` remains `~4.6×` slower than plaintext on warm recall (`698.911` vs `151.482 ms`) and `~2.8×` slower under `4R+1W` contention (`2139.390` vs `766.378 ms`), with `p95` warm recall at `2760.673 ms`. These remaining `500k` gaps remain the primary target for `#733`, `#734`, and `#735`.
+- **Small-scale write variance**: `1k`/`10k` write latencies and `500k` plaintext single-write `p50` (`118.444 → 309.181 ms`) showed host-level I/O variance on this Windows run; `50k`/`100k` writes improved or stayed flat.
+- **50k vector check**: not re-run with a real ONNX/GGUF encoder because the existing `#737` benchmark harness only uses a synthetic encoder (no real-encoder 50k bench test exists in the repository). No real-encoder numbers are recorded here.

@@ -1,0 +1,1629 @@
+{
+  "build_profile": "release",
+  "cells": [
+    {
+      "batch_write": {
+        "amortized_per_item": {
+          "count": 10,
+          "max_ms": 9.945792,
+          "mean_ms": 5.707,
+          "min_ms": 3.695432,
+          "p50_ms": 4.166,
+          "p95_ms": 9.758,
+          "p99_ms": 9.908
+        },
+        "batch_size": 25,
+        "iterations": 10,
+        "searchable_found": 10,
+        "time_to_searchable": {
+          "count": 10,
+          "max_ms": 252.385,
+          "mean_ms": 147.175,
+          "min_ms": 96.0037,
+          "p50_ms": 108.944,
+          "p95_ms": 248.1,
+          "p99_ms": 251.528
+        },
+        "write_latency": {
+          "count": 10,
+          "max_ms": 248.6448,
+          "mean_ms": 142.684,
+          "min_ms": 92.3858,
+          "p50_ms": 104.14,
+          "p95_ms": 243.945,
+          "p99_ms": 247.705
+        }
+      },
+      "chunks_before": 1000,
+      "cold_recall": {
+        "count": 20,
+        "max_ms": 34.0134,
+        "mean_ms": 7.146,
+        "min_ms": 4.2271,
+        "p50_ms": 4.723,
+        "p95_ms": 13.157,
+        "p99_ms": 29.842
+      },
+      "concurrent": {
+        "batch_size": 25,
+        "error_or_busy_count": 0,
+        "reader_errors": 0,
+        "reader_latency": {
+          "count": 100,
+          "max_ms": 180.5369,
+          "mean_ms": 60.314,
+          "min_ms": 1.7682,
+          "p50_ms": 5.11,
+          "p95_ms": 166.981,
+          "p99_ms": 179.407
+        },
+        "readers": 4,
+        "reads_per_thread": 25,
+        "searchable_found": 14,
+        "time_to_searchable": {
+          "count": 14,
+          "max_ms": 187.1689,
+          "mean_ms": 131.119,
+          "min_ms": 93.2396,
+          "p50_ms": 122.975,
+          "p95_ms": 183.954,
+          "p99_ms": 186.526
+        },
+        "writer_batch_ops": 4,
+        "writer_errors": 0,
+        "writer_latency": {
+          "count": 14,
+          "max_ms": 184.5134,
+          "mean_ms": 127.161,
+          "min_ms": 90.4393,
+          "p50_ms": 118.424,
+          "p95_ms": 180.241,
+          "p99_ms": 183.659
+        },
+        "writer_single_ops": 10
+      },
+      "heldout_quality": {
+        "abstain_raw": 0.0,
+        "any@1": 0.3976,
+        "any@5": 0.8072,
+        "heldout_abstention": 21,
+        "heldout_answerable": 83,
+        "heldout_total": 104,
+        "mrr@10": 0.5489,
+        "recall@5": 0.741,
+        "scope_leak_rate": 0.0,
+        "superseded_leak_rate": 0.0
+      },
+      "memory": {
+        "after_concurrent": {
+          "peak_rss_mib": 34.73,
+          "rss_mib": 20.4
+        },
+        "after_recall": {
+          "peak_rss_mib": 28.93,
+          "rss_mib": 18.11
+        },
+        "after_seed": {
+          "peak_rss_mib": 28.93,
+          "rss_mib": 17.61
+        },
+        "after_writes": {
+          "peak_rss_mib": 30.46,
+          "rss_mib": 18.83
+        }
+      },
+      "metadata": {
+        "arch": "x86_64",
+        "build_profile": "release",
+        "command": "D:\\t\\fn-778\\release\\build\\footnote-memory\\6b2937014d914d05\\out\\scale_baseline_bench-6b2937014d914d05.exe --exact bench_memory_scale_baselines_736 --ignored --nocapture",
+        "cpu_cores": 24,
+        "cpu_model": "Intel64 Family 6 Model 198 Stepping 2, GenuineIntel",
+        "dataset_id": "fr_en_memory_eval_v1",
+        "dataset_sha256": "e6a67f4948d3d91db0043f59f534bf0526e7783fb4b50c30b295a91cb27cc743",
+        "encryption_enabled": false,
+        "git_head_sha": "5c5d0d85e91f2b7bf53e5b4b3f90bf72cd61695f",
+        "issue": 736,
+        "os": "windows",
+        "retrieval_mode": "lexical",
+        "utc_timestamp": "2026-12-21T05:05:39Z"
+      },
+      "mode": "plaintext",
+      "scale": 1000,
+      "seed_elapsed_ms": 886.909,
+      "single_write": {
+        "iterations": 20,
+        "searchable_found": 20,
+        "time_to_searchable": {
+          "count": 20,
+          "max_ms": 262.73720000000003,
+          "mean_ms": 141.359,
+          "min_ms": 84.6522,
+          "p50_ms": 135.675,
+          "p95_ms": 187.537,
+          "p99_ms": 247.697
+        },
+        "write_latency": {
+          "count": 20,
+          "max_ms": 259.7682,
+          "mean_ms": 138.07,
+          "min_ms": 81.2629,
+          "p50_ms": 132.274,
+          "p95_ms": 184.585,
+          "p99_ms": 244.732
+        }
+      },
+      "warm_recall": {
+        "count": 110,
+        "max_ms": 5.9641,
+        "mean_ms": 1.501,
+        "min_ms": 0.9995,
+        "p50_ms": 1.285,
+        "p95_ms": 2.346,
+        "p99_ms": 4.228
+      }
+    },
+    {
+      "batch_write": {
+        "amortized_per_item": {
+          "count": 10,
+          "max_ms": 9.683512,
+          "mean_ms": 4.614,
+          "min_ms": 2.7300600000000004,
+          "p50_ms": 3.791,
+          "p95_ms": 8.381,
+          "p99_ms": 9.423
+        },
+        "batch_size": 25,
+        "iterations": 10,
+        "searchable_found": 10,
+        "time_to_searchable": {
+          "count": 10,
+          "max_ms": 252.2302,
+          "mean_ms": 124.214,
+          "min_ms": 77.3669,
+          "p50_ms": 102.512,
+          "p95_ms": 220.759,
+          "p99_ms": 245.936
+        },
+        "write_latency": {
+          "count": 10,
+          "max_ms": 242.0878,
+          "mean_ms": 115.349,
+          "min_ms": 68.25150000000001,
+          "p50_ms": 94.77,
+          "p95_ms": 209.526,
+          "p99_ms": 235.575
+        }
+      },
+      "chunks_before": 1000,
+      "cold_recall": {
+        "count": 20,
+        "max_ms": 37.8172,
+        "mean_ms": 14.978,
+        "min_ms": 9.8324,
+        "p50_ms": 13.868,
+        "p95_ms": 19.552,
+        "p99_ms": 34.164
+      },
+      "concurrent": {
+        "batch_size": 25,
+        "error_or_busy_count": 0,
+        "reader_errors": 0,
+        "reader_latency": {
+          "count": 100,
+          "max_ms": 198.6413,
+          "mean_ms": 37.112,
+          "min_ms": 2.1728,
+          "p50_ms": 26.609,
+          "p95_ms": 107.81,
+          "p99_ms": 187.676
+        },
+        "readers": 4,
+        "reads_per_thread": 25,
+        "searchable_found": 14,
+        "time_to_searchable": {
+          "count": 14,
+          "max_ms": 162.5882,
+          "mean_ms": 69.086,
+          "min_ms": 30.9813,
+          "p50_ms": 47.091,
+          "p95_ms": 131.872,
+          "p99_ms": 156.445
+        },
+        "writer_batch_ops": 4,
+        "writer_errors": 0,
+        "writer_latency": {
+          "count": 14,
+          "max_ms": 159.2681,
+          "mean_ms": 66.426,
+          "min_ms": 28.6271,
+          "p50_ms": 44.562,
+          "p95_ms": 128.789,
+          "p99_ms": 153.172
+        },
+        "writer_single_ops": 10
+      },
+      "heldout_quality": {
+        "abstain_raw": 0.0,
+        "any@1": 0.3976,
+        "any@5": 0.8072,
+        "heldout_abstention": 21,
+        "heldout_answerable": 83,
+        "heldout_total": 104,
+        "mrr@10": 0.5489,
+        "recall@5": 0.741,
+        "scope_leak_rate": 0.0,
+        "superseded_leak_rate": 0.0
+      },
+      "memory": {
+        "after_concurrent": {
+          "peak_rss_mib": 34.56,
+          "rss_mib": 20.47
+        },
+        "after_recall": {
+          "peak_rss_mib": 28.37,
+          "rss_mib": 17.83
+        },
+        "after_seed": {
+          "peak_rss_mib": 28.37,
+          "rss_mib": 17.24
+        },
+        "after_writes": {
+          "peak_rss_mib": 30.04,
+          "rss_mib": 18.89
+        }
+      },
+      "metadata": {
+        "arch": "x86_64",
+        "build_profile": "release",
+        "command": "D:\\t\\fn-778\\release\\build\\footnote-memory\\6b2937014d914d05\\out\\scale_baseline_bench-6b2937014d914d05.exe --exact bench_memory_scale_baselines_736 --ignored --nocapture",
+        "cpu_cores": 24,
+        "cpu_model": "Intel64 Family 6 Model 198 Stepping 2, GenuineIntel",
+        "dataset_id": "fr_en_memory_eval_v1",
+        "dataset_sha256": "e6a67f4948d3d91db0043f59f534bf0526e7783fb4b50c30b295a91cb27cc743",
+        "encryption_enabled": true,
+        "git_head_sha": "5c5d0d85e91f2b7bf53e5b4b3f90bf72cd61695f",
+        "issue": 736,
+        "os": "windows",
+        "retrieval_mode": "lexical",
+        "utc_timestamp": "2026-12-21T05:05:57Z"
+      },
+      "mode": "encrypted",
+      "scale": 1000,
+      "seed_elapsed_ms": 2202.01,
+      "single_write": {
+        "iterations": 20,
+        "searchable_found": 20,
+        "time_to_searchable": {
+          "count": 20,
+          "max_ms": 1052.7296,
+          "mean_ms": 349.662,
+          "min_ms": 83.47749999999999,
+          "p50_ms": 245.785,
+          "p95_ms": 791.715,
+          "p99_ms": 1000.527
+        },
+        "write_latency": {
+          "count": 20,
+          "max_ms": 1047.4616999999998,
+          "mean_ms": 344.047,
+          "min_ms": 77.95570000000001,
+          "p50_ms": 240.209,
+          "p95_ms": 785.836,
+          "p99_ms": 995.136
+        }
+      },
+      "warm_recall": {
+        "count": 110,
+        "max_ms": 14.5906,
+        "mean_ms": 2.371,
+        "min_ms": 1.1121,
+        "p50_ms": 1.573,
+        "p95_ms": 5.385,
+        "p99_ms": 13.711
+      }
+    },
+    {
+      "batch_write": {
+        "amortized_per_item": {
+          "count": 10,
+          "max_ms": 25.29772,
+          "mean_ms": 11.972,
+          "min_ms": 7.166936000000001,
+          "p50_ms": 9.947,
+          "p95_ms": 21.752,
+          "p99_ms": 24.589
+        },
+        "batch_size": 25,
+        "iterations": 10,
+        "searchable_found": 10,
+        "time_to_searchable": {
+          "count": 10,
+          "max_ms": 639.356,
+          "mean_ms": 306.177,
+          "min_ms": 185.769,
+          "p50_ms": 255.533,
+          "p95_ms": 550.534,
+          "p99_ms": 621.592
+        },
+        "write_latency": {
+          "count": 10,
+          "max_ms": 632.443,
+          "mean_ms": 299.307,
+          "min_ms": 179.17340000000002,
+          "p50_ms": 248.678,
+          "p95_ms": 543.793,
+          "p99_ms": 614.713
+        }
+      },
+      "chunks_before": 10000,
+      "cold_recall": {
+        "count": 20,
+        "max_ms": 19.4314,
+        "mean_ms": 9.469,
+        "min_ms": 3.966,
+        "p50_ms": 6.925,
+        "p95_ms": 18.412,
+        "p99_ms": 19.228
+      },
+      "concurrent": {
+        "batch_size": 25,
+        "error_or_busy_count": 0,
+        "reader_errors": 0,
+        "reader_latency": {
+          "count": 100,
+          "max_ms": 406.6286,
+          "mean_ms": 112.359,
+          "min_ms": 2.4585000000000004,
+          "p50_ms": 94.07,
+          "p95_ms": 377.719,
+          "p99_ms": 406.204
+        },
+        "readers": 4,
+        "reads_per_thread": 25,
+        "searchable_found": 14,
+        "time_to_searchable": {
+          "count": 14,
+          "max_ms": 415.5973,
+          "mean_ms": 217.815,
+          "min_ms": 96.2343,
+          "p50_ms": 191.74,
+          "p95_ms": 406.355,
+          "p99_ms": 413.749
+        },
+        "writer_batch_ops": 4,
+        "writer_errors": 0,
+        "writer_latency": {
+          "count": 14,
+          "max_ms": 409.2167,
+          "mean_ms": 211.529,
+          "min_ms": 88.61819999999999,
+          "p50_ms": 183.846,
+          "p95_ms": 400.096,
+          "p99_ms": 407.393
+        },
+        "writer_single_ops": 10
+      },
+      "heldout_quality": {
+        "abstain_raw": 0.0,
+        "any@1": 0.3976,
+        "any@5": 0.747,
+        "heldout_abstention": 21,
+        "heldout_answerable": 83,
+        "heldout_total": 104,
+        "mrr@10": 0.5521,
+        "recall@5": 0.6888,
+        "scope_leak_rate": 0.0,
+        "superseded_leak_rate": 0.0
+      },
+      "memory": {
+        "after_concurrent": {
+          "peak_rss_mib": 76.02,
+          "rss_mib": 22.79
+        },
+        "after_recall": {
+          "peak_rss_mib": 76.02,
+          "rss_mib": 19.89
+        },
+        "after_seed": {
+          "peak_rss_mib": 76.02,
+          "rss_mib": 19.31
+        },
+        "after_writes": {
+          "peak_rss_mib": 76.02,
+          "rss_mib": 20.32
+        }
+      },
+      "metadata": {
+        "arch": "x86_64",
+        "build_profile": "release",
+        "command": "D:\\t\\fn-778\\release\\build\\footnote-memory\\6b2937014d914d05\\out\\scale_baseline_bench-6b2937014d914d05.exe --exact bench_memory_scale_baselines_736 --ignored --nocapture",
+        "cpu_cores": 24,
+        "cpu_model": "Intel64 Family 6 Model 198 Stepping 2, GenuineIntel",
+        "dataset_id": "fr_en_memory_eval_v1",
+        "dataset_sha256": "e6a67f4948d3d91db0043f59f534bf0526e7783fb4b50c30b295a91cb27cc743",
+        "encryption_enabled": false,
+        "git_head_sha": "5c5d0d85e91f2b7bf53e5b4b3f90bf72cd61695f",
+        "issue": 736,
+        "os": "windows",
+        "retrieval_mode": "lexical",
+        "utc_timestamp": "2026-12-21T05:06:12Z"
+      },
+      "mode": "plaintext",
+      "scale": 10000,
+      "seed_elapsed_ms": 1744.017,
+      "single_write": {
+        "iterations": 20,
+        "searchable_found": 20,
+        "time_to_searchable": {
+          "count": 20,
+          "max_ms": 553.3213999999999,
+          "mean_ms": 183.976,
+          "min_ms": 90.6339,
+          "p50_ms": 160.97,
+          "p95_ms": 303.487,
+          "p99_ms": 503.355
+        },
+        "write_latency": {
+          "count": 20,
+          "max_ms": 544.9624,
+          "mean_ms": 175.464,
+          "min_ms": 81.7706,
+          "p50_ms": 152.877,
+          "p95_ms": 295.237,
+          "p99_ms": 495.017
+        }
+      },
+      "warm_recall": {
+        "count": 110,
+        "max_ms": 17.4348,
+        "mean_ms": 4.599,
+        "min_ms": 2.4339,
+        "p50_ms": 3.276,
+        "p95_ms": 12.485,
+        "p99_ms": 16.92
+      }
+    },
+    {
+      "batch_write": {
+        "amortized_per_item": {
+          "count": 10,
+          "max_ms": 6.557891999999999,
+          "mean_ms": 4.351,
+          "min_ms": 1.784828,
+          "p50_ms": 4.305,
+          "p95_ms": 6.55,
+          "p99_ms": 6.556
+        },
+        "batch_size": 25,
+        "iterations": 10,
+        "searchable_found": 10,
+        "time_to_searchable": {
+          "count": 10,
+          "max_ms": 173.5756,
+          "mean_ms": 117.178,
+          "min_ms": 52.759,
+          "p50_ms": 116.348,
+          "p95_ms": 172.455,
+          "p99_ms": 173.351
+        },
+        "write_latency": {
+          "count": 10,
+          "max_ms": 163.94729999999998,
+          "mean_ms": 108.783,
+          "min_ms": 44.6207,
+          "p50_ms": 107.635,
+          "p95_ms": 163.761,
+          "p99_ms": 163.91
+        }
+      },
+      "chunks_before": 10000,
+      "cold_recall": {
+        "count": 20,
+        "max_ms": 30.3279,
+        "mean_ms": 11.667,
+        "min_ms": 6.4754000000000005,
+        "p50_ms": 7.091,
+        "p95_ms": 28.6,
+        "p99_ms": 29.982
+      },
+      "concurrent": {
+        "batch_size": 25,
+        "error_or_busy_count": 0,
+        "reader_errors": 0,
+        "reader_latency": {
+          "count": 100,
+          "max_ms": 575.7436,
+          "mean_ms": 64.515,
+          "min_ms": 2.4229999999999996,
+          "p50_ms": 4.626,
+          "p95_ms": 385.441,
+          "p99_ms": 493.308
+        },
+        "readers": 4,
+        "reads_per_thread": 25,
+        "searchable_found": 14,
+        "time_to_searchable": {
+          "count": 14,
+          "max_ms": 212.7371,
+          "mean_ms": 109.903,
+          "min_ms": 60.3533,
+          "p50_ms": 89.533,
+          "p95_ms": 193.761,
+          "p99_ms": 208.942
+        },
+        "writer_batch_ops": 4,
+        "writer_errors": 0,
+        "writer_latency": {
+          "count": 14,
+          "max_ms": 207.5393,
+          "mean_ms": 104.544,
+          "min_ms": 56.3797,
+          "p50_ms": 82.937,
+          "p95_ms": 184.965,
+          "p99_ms": 203.025
+        },
+        "writer_single_ops": 10
+      },
+      "heldout_quality": {
+        "abstain_raw": 0.0,
+        "any@1": 0.3976,
+        "any@5": 0.747,
+        "heldout_abstention": 21,
+        "heldout_answerable": 83,
+        "heldout_total": 104,
+        "mrr@10": 0.5521,
+        "recall@5": 0.6888,
+        "scope_leak_rate": 0.0,
+        "superseded_leak_rate": 0.0
+      },
+      "memory": {
+        "after_concurrent": {
+          "peak_rss_mib": 76.8,
+          "rss_mib": 23.64
+        },
+        "after_recall": {
+          "peak_rss_mib": 76.8,
+          "rss_mib": 20.95
+        },
+        "after_seed": {
+          "peak_rss_mib": 76.8,
+          "rss_mib": 20.3
+        },
+        "after_writes": {
+          "peak_rss_mib": 76.8,
+          "rss_mib": 21.56
+        }
+      },
+      "metadata": {
+        "arch": "x86_64",
+        "build_profile": "release",
+        "command": "D:\\t\\fn-778\\release\\build\\footnote-memory\\6b2937014d914d05\\out\\scale_baseline_bench-6b2937014d914d05.exe --exact bench_memory_scale_baselines_736 --ignored --nocapture",
+        "cpu_cores": 24,
+        "cpu_model": "Intel64 Family 6 Model 198 Stepping 2, GenuineIntel",
+        "dataset_id": "fr_en_memory_eval_v1",
+        "dataset_sha256": "e6a67f4948d3d91db0043f59f534bf0526e7783fb4b50c30b295a91cb27cc743",
+        "encryption_enabled": true,
+        "git_head_sha": "5c5d0d85e91f2b7bf53e5b4b3f90bf72cd61695f",
+        "issue": 736,
+        "os": "windows",
+        "retrieval_mode": "lexical",
+        "utc_timestamp": "2026-12-21T05:06:19Z"
+      },
+      "mode": "encrypted",
+      "scale": 10000,
+      "seed_elapsed_ms": 1380.54,
+      "single_write": {
+        "iterations": 20,
+        "searchable_found": 20,
+        "time_to_searchable": {
+          "count": 20,
+          "max_ms": 71.89089999999999,
+          "mean_ms": 61.694,
+          "min_ms": 46.9866,
+          "p50_ms": 61.759,
+          "p95_ms": 70.517,
+          "p99_ms": 71.616
+        },
+        "write_latency": {
+          "count": 20,
+          "max_ms": 65.04849999999999,
+          "mean_ms": 54.966,
+          "min_ms": 40.4419,
+          "p50_ms": 54.782,
+          "p95_ms": 62.75,
+          "p99_ms": 64.589
+        }
+      },
+      "warm_recall": {
+        "count": 110,
+        "max_ms": 10.3193,
+        "mean_ms": 2.727,
+        "min_ms": 1.5825,
+        "p50_ms": 2.058,
+        "p95_ms": 5.619,
+        "p99_ms": 10.301
+      }
+    },
+    {
+      "batch_write": {
+        "amortized_per_item": {
+          "count": 10,
+          "max_ms": 5.971083999999999,
+          "mean_ms": 4.105,
+          "min_ms": 2.821732,
+          "p50_ms": 3.652,
+          "p95_ms": 5.802,
+          "p99_ms": 5.937
+        },
+        "batch_size": 25,
+        "iterations": 10,
+        "searchable_found": 10,
+        "time_to_searchable": {
+          "count": 10,
+          "max_ms": 171.0053,
+          "mean_ms": 123.966,
+          "min_ms": 91.6304,
+          "p50_ms": 113.071,
+          "p95_ms": 166.805,
+          "p99_ms": 170.165
+        },
+        "write_latency": {
+          "count": 10,
+          "max_ms": 149.2771,
+          "mean_ms": 102.623,
+          "min_ms": 70.5433,
+          "p50_ms": 91.294,
+          "p95_ms": 145.046,
+          "p99_ms": 148.431
+        }
+      },
+      "chunks_before": 50000,
+      "cold_recall": {
+        "count": 20,
+        "max_ms": 74.1361,
+        "mean_ms": 15.979,
+        "min_ms": 7.3568,
+        "p50_ms": 9.008,
+        "p95_ms": 43.65,
+        "p99_ms": 68.039
+      },
+      "concurrent": {
+        "batch_size": 25,
+        "error_or_busy_count": 0,
+        "reader_errors": 0,
+        "reader_latency": {
+          "count": 100,
+          "max_ms": 170.2538,
+          "mean_ms": 42.764,
+          "min_ms": 4.8252,
+          "p50_ms": 7.596,
+          "p95_ms": 137.429,
+          "p99_ms": 168.069
+        },
+        "readers": 4,
+        "reads_per_thread": 25,
+        "searchable_found": 14,
+        "time_to_searchable": {
+          "count": 14,
+          "max_ms": 151.3832,
+          "mean_ms": 114.093,
+          "min_ms": 88.6759,
+          "p50_ms": 103.393,
+          "p95_ms": 150.896,
+          "p99_ms": 151.286
+        },
+        "writer_batch_ops": 4,
+        "writer_errors": 0,
+        "writer_latency": {
+          "count": 14,
+          "max_ms": 133.0745,
+          "mean_ms": 96.273,
+          "min_ms": 71.2774,
+          "p50_ms": 85.585,
+          "p95_ms": 131.217,
+          "p99_ms": 132.703
+        },
+        "writer_single_ops": 10
+      },
+      "heldout_quality": {
+        "abstain_raw": 0.0,
+        "any@1": 0.4096,
+        "any@5": 0.759,
+        "heldout_abstention": 21,
+        "heldout_answerable": 83,
+        "heldout_total": 104,
+        "mrr@10": 0.5622,
+        "recall@5": 0.7008,
+        "scope_leak_rate": 0.0,
+        "superseded_leak_rate": 0.0
+      },
+      "memory": {
+        "after_concurrent": {
+          "peak_rss_mib": 94.33,
+          "rss_mib": 25.9
+        },
+        "after_recall": {
+          "peak_rss_mib": 94.33,
+          "rss_mib": 24.07
+        },
+        "after_seed": {
+          "peak_rss_mib": 94.33,
+          "rss_mib": 21.46
+        },
+        "after_writes": {
+          "peak_rss_mib": 94.33,
+          "rss_mib": 23.68
+        }
+      },
+      "metadata": {
+        "arch": "x86_64",
+        "build_profile": "release",
+        "command": "D:\\t\\fn-778\\release\\build\\footnote-memory\\6b2937014d914d05\\out\\scale_baseline_bench-6b2937014d914d05.exe --exact bench_memory_scale_baselines_736 --ignored --nocapture",
+        "cpu_cores": 24,
+        "cpu_model": "Intel64 Family 6 Model 198 Stepping 2, GenuineIntel",
+        "dataset_id": "fr_en_memory_eval_v1",
+        "dataset_sha256": "e6a67f4948d3d91db0043f59f534bf0526e7783fb4b50c30b295a91cb27cc743",
+        "encryption_enabled": false,
+        "git_head_sha": "5c5d0d85e91f2b7bf53e5b4b3f90bf72cd61695f",
+        "issue": 736,
+        "os": "windows",
+        "retrieval_mode": "lexical",
+        "utc_timestamp": "2026-12-21T05:06:32Z"
+      },
+      "mode": "plaintext",
+      "scale": 50000,
+      "seed_elapsed_ms": 4926.573,
+      "single_write": {
+        "iterations": 20,
+        "searchable_found": 20,
+        "time_to_searchable": {
+          "count": 20,
+          "max_ms": 356.64889999999997,
+          "mean_ms": 146.987,
+          "min_ms": 86.446,
+          "p50_ms": 137.204,
+          "p95_ms": 232.959,
+          "p99_ms": 331.911
+        },
+        "write_latency": {
+          "count": 20,
+          "max_ms": 333.4312,
+          "mean_ms": 125.653,
+          "min_ms": 66.6001,
+          "p50_ms": 116.211,
+          "p95_ms": 208.018,
+          "p99_ms": 308.349
+        }
+      },
+      "warm_recall": {
+        "count": 110,
+        "max_ms": 63.9308,
+        "mean_ms": 9.483,
+        "min_ms": 4.487,
+        "p50_ms": 5.721,
+        "p95_ms": 33.819,
+        "p99_ms": 51.881
+      }
+    },
+    {
+      "batch_write": {
+        "amortized_per_item": {
+          "count": 10,
+          "max_ms": 1.923896,
+          "mean_ms": 1.42,
+          "min_ms": 1.206144,
+          "p50_ms": 1.349,
+          "p95_ms": 1.764,
+          "p99_ms": 1.892
+        },
+        "batch_size": 25,
+        "iterations": 10,
+        "searchable_found": 10,
+        "time_to_searchable": {
+          "count": 10,
+          "max_ms": 84.9384,
+          "mean_ms": 70.05,
+          "min_ms": 63.233700000000006,
+          "p50_ms": 69.042,
+          "p95_ms": 80.12,
+          "p99_ms": 83.975
+        },
+        "write_latency": {
+          "count": 10,
+          "max_ms": 48.0974,
+          "mean_ms": 35.491,
+          "min_ms": 30.1536,
+          "p50_ms": 33.731,
+          "p95_ms": 44.101,
+          "p99_ms": 47.298
+        }
+      },
+      "chunks_before": 50000,
+      "cold_recall": {
+        "count": 20,
+        "max_ms": 90.6493,
+        "mean_ms": 30.886,
+        "min_ms": 17.600399999999997,
+        "p50_ms": 18.591,
+        "p95_ms": 79.787,
+        "p99_ms": 88.477
+      },
+      "concurrent": {
+        "batch_size": 25,
+        "error_or_busy_count": 0,
+        "reader_errors": 0,
+        "reader_latency": {
+          "count": 100,
+          "max_ms": 726.8103,
+          "mean_ms": 76.94,
+          "min_ms": 5.2825,
+          "p50_ms": 7.899,
+          "p95_ms": 321.381,
+          "p99_ms": 629.574
+        },
+        "readers": 4,
+        "reads_per_thread": 25,
+        "searchable_found": 14,
+        "time_to_searchable": {
+          "count": 14,
+          "max_ms": 251.3088,
+          "mean_ms": 119.958,
+          "min_ms": 60.0273,
+          "p50_ms": 114.429,
+          "p95_ms": 181.03,
+          "p99_ms": 237.253
+        },
+        "writer_batch_ops": 4,
+        "writer_errors": 0,
+        "writer_latency": {
+          "count": 14,
+          "max_ms": 226.6228,
+          "mean_ms": 97.658,
+          "min_ms": 40.173100000000005,
+          "p50_ms": 91.653,
+          "p95_ms": 159.429,
+          "p99_ms": 213.184
+        },
+        "writer_single_ops": 10
+      },
+      "heldout_quality": {
+        "abstain_raw": 0.0,
+        "any@1": 0.4096,
+        "any@5": 0.759,
+        "heldout_abstention": 21,
+        "heldout_answerable": 83,
+        "heldout_total": 104,
+        "mrr@10": 0.5622,
+        "recall@5": 0.7008,
+        "scope_leak_rate": 0.0,
+        "superseded_leak_rate": 0.0
+      },
+      "memory": {
+        "after_concurrent": {
+          "peak_rss_mib": 96.63,
+          "rss_mib": 29.77
+        },
+        "after_recall": {
+          "peak_rss_mib": 96.63,
+          "rss_mib": 26.69
+        },
+        "after_seed": {
+          "peak_rss_mib": 96.63,
+          "rss_mib": 24.47
+        },
+        "after_writes": {
+          "peak_rss_mib": 96.63,
+          "rss_mib": 27.8
+        }
+      },
+      "metadata": {
+        "arch": "x86_64",
+        "build_profile": "release",
+        "command": "D:\\t\\fn-778\\release\\build\\footnote-memory\\6b2937014d914d05\\out\\scale_baseline_bench-6b2937014d914d05.exe --exact bench_memory_scale_baselines_736 --ignored --nocapture",
+        "cpu_cores": 24,
+        "cpu_model": "Intel64 Family 6 Model 198 Stepping 2, GenuineIntel",
+        "dataset_id": "fr_en_memory_eval_v1",
+        "dataset_sha256": "e6a67f4948d3d91db0043f59f534bf0526e7783fb4b50c30b295a91cb27cc743",
+        "encryption_enabled": true,
+        "git_head_sha": "5c5d0d85e91f2b7bf53e5b4b3f90bf72cd61695f",
+        "issue": 736,
+        "os": "windows",
+        "retrieval_mode": "lexical",
+        "utc_timestamp": "2026-12-21T05:06:41Z"
+      },
+      "mode": "encrypted",
+      "scale": 50000,
+      "seed_elapsed_ms": 2786.64,
+      "single_write": {
+        "iterations": 20,
+        "searchable_found": 20,
+        "time_to_searchable": {
+          "count": 20,
+          "max_ms": 65.89059999999999,
+          "mean_ms": 51.89,
+          "min_ms": 46.8906,
+          "p50_ms": 50.997,
+          "p95_ms": 58.52,
+          "p99_ms": 64.416
+        },
+        "write_latency": {
+          "count": 20,
+          "max_ms": 34.7945,
+          "mean_ms": 20.933,
+          "min_ms": 16.780199999999997,
+          "p50_ms": 19.9,
+          "p95_ms": 24.817,
+          "p99_ms": 32.799
+        }
+      },
+      "warm_recall": {
+        "count": 110,
+        "max_ms": 95.645,
+        "mean_ms": 9.775,
+        "min_ms": 3.9426,
+        "p50_ms": 4.916,
+        "p95_ms": 36.802,
+        "p99_ms": 82.018
+      }
+    },
+    {
+      "batch_write": {
+        "amortized_per_item": {
+          "count": 10,
+          "max_ms": 5.727404,
+          "mean_ms": 3.904,
+          "min_ms": 2.7908440000000003,
+          "p50_ms": 3.131,
+          "p95_ms": 5.631,
+          "p99_ms": 5.708
+        },
+        "batch_size": 25,
+        "iterations": 10,
+        "searchable_found": 10,
+        "time_to_searchable": {
+          "count": 10,
+          "max_ms": 177.7798,
+          "mean_ms": 135.211,
+          "min_ms": 105.373,
+          "p50_ms": 118.33,
+          "p95_ms": 176.761,
+          "p99_ms": 177.576
+        },
+        "write_latency": {
+          "count": 10,
+          "max_ms": 143.1851,
+          "mean_ms": 97.604,
+          "min_ms": 69.7711,
+          "p50_ms": 78.265,
+          "p95_ms": 140.781,
+          "p99_ms": 142.704
+        }
+      },
+      "chunks_before": 100000,
+      "cold_recall": {
+        "count": 20,
+        "max_ms": 92.0481,
+        "mean_ms": 23.555,
+        "min_ms": 12.616,
+        "p50_ms": 13.759,
+        "p95_ms": 56.012,
+        "p99_ms": 84.841
+      },
+      "concurrent": {
+        "batch_size": 25,
+        "error_or_busy_count": 0,
+        "reader_errors": 0,
+        "reader_latency": {
+          "count": 100,
+          "max_ms": 191.4928,
+          "mean_ms": 38.824,
+          "min_ms": 7.007000000000001,
+          "p50_ms": 9.367,
+          "p95_ms": 125.91,
+          "p99_ms": 151.409
+        },
+        "readers": 4,
+        "reads_per_thread": 25,
+        "searchable_found": 14,
+        "time_to_searchable": {
+          "count": 14,
+          "max_ms": 174.3794,
+          "mean_ms": 123.894,
+          "min_ms": 99.5922,
+          "p50_ms": 117.134,
+          "p95_ms": 163.56,
+          "p99_ms": 172.216
+        },
+        "writer_batch_ops": 4,
+        "writer_errors": 0,
+        "writer_latency": {
+          "count": 14,
+          "max_ms": 142.3134,
+          "mean_ms": 89.931,
+          "min_ms": 67.60520000000001,
+          "p50_ms": 79.182,
+          "p95_ms": 131.397,
+          "p99_ms": 140.13
+        },
+        "writer_single_ops": 10
+      },
+      "heldout_quality": {
+        "abstain_raw": 0.0,
+        "any@1": 0.4096,
+        "any@5": 0.759,
+        "heldout_abstention": 21,
+        "heldout_answerable": 83,
+        "heldout_total": 104,
+        "mrr@10": 0.5605,
+        "recall@5": 0.7008,
+        "scope_leak_rate": 0.0,
+        "superseded_leak_rate": 0.0
+      },
+      "memory": {
+        "after_concurrent": {
+          "peak_rss_mib": 146.86,
+          "rss_mib": 28.74
+        },
+        "after_recall": {
+          "peak_rss_mib": 106.66,
+          "rss_mib": 29.03
+        },
+        "after_seed": {
+          "peak_rss_mib": 106.66,
+          "rss_mib": 25.73
+        },
+        "after_writes": {
+          "peak_rss_mib": 106.66,
+          "rss_mib": 27.01
+        }
+      },
+      "metadata": {
+        "arch": "x86_64",
+        "build_profile": "release",
+        "command": "D:\\t\\fn-778\\release\\build\\footnote-memory\\6b2937014d914d05\\out\\scale_baseline_bench-6b2937014d914d05.exe --exact bench_memory_scale_baselines_736 --ignored --nocapture",
+        "cpu_cores": 24,
+        "cpu_model": "Intel64 Family 6 Model 198 Stepping 2, GenuineIntel",
+        "dataset_id": "fr_en_memory_eval_v1",
+        "dataset_sha256": "e6a67f4948d3d91db0043f59f534bf0526e7783fb4b50c30b295a91cb27cc743",
+        "encryption_enabled": false,
+        "git_head_sha": "5c5d0d85e91f2b7bf53e5b4b3f90bf72cd61695f",
+        "issue": 736,
+        "os": "windows",
+        "retrieval_mode": "lexical",
+        "utc_timestamp": "2026-12-21T05:07:05Z"
+      },
+      "mode": "plaintext",
+      "scale": 100000,
+      "seed_elapsed_ms": 7449.928,
+      "single_write": {
+        "iterations": 20,
+        "searchable_found": 20,
+        "time_to_searchable": {
+          "count": 20,
+          "max_ms": 613.1995000000001,
+          "mean_ms": 154.25,
+          "min_ms": 102.6383,
+          "p50_ms": 119.262,
+          "p95_ms": 212.443,
+          "p99_ms": 533.048
+        },
+        "write_latency": {
+          "count": 20,
+          "max_ms": 571.0351,
+          "mean_ms": 117.469,
+          "min_ms": 67.0441,
+          "p50_ms": 80.009,
+          "p95_ms": 175.117,
+          "p99_ms": 491.851
+        }
+      },
+      "warm_recall": {
+        "count": 110,
+        "max_ms": 122.3329,
+        "mean_ms": 16.747,
+        "min_ms": 6.9703,
+        "p50_ms": 8.733,
+        "p95_ms": 50.037,
+        "p99_ms": 116.317
+      }
+    },
+    {
+      "batch_write": {
+        "amortized_per_item": {
+          "count": 10,
+          "max_ms": 1.3014519999999998,
+          "mean_ms": 1.119,
+          "min_ms": 1.010164,
+          "p50_ms": 1.082,
+          "p95_ms": 1.271,
+          "p99_ms": 1.295
+        },
+        "batch_size": 25,
+        "iterations": 10,
+        "searchable_found": 10,
+        "time_to_searchable": {
+          "count": 10,
+          "max_ms": 92.105,
+          "mean_ms": 87.883,
+          "min_ms": 84.5484,
+          "p50_ms": 86.97,
+          "p95_ms": 92.029,
+          "p99_ms": 92.09
+        },
+        "write_latency": {
+          "count": 10,
+          "max_ms": 32.5363,
+          "mean_ms": 27.967,
+          "min_ms": 25.2541,
+          "p50_ms": 27.052,
+          "p95_ms": 31.768,
+          "p99_ms": 32.383
+        }
+      },
+      "chunks_before": 100000,
+      "cold_recall": {
+        "count": 20,
+        "max_ms": 254.4864,
+        "mean_ms": 71.836,
+        "min_ms": 30.5177,
+        "p50_ms": 33.663,
+        "p95_ms": 210.367,
+        "p99_ms": 245.662
+      },
+      "concurrent": {
+        "batch_size": 25,
+        "error_or_busy_count": 0,
+        "reader_errors": 0,
+        "reader_latency": {
+          "count": 100,
+          "max_ms": 522.1505,
+          "mean_ms": 77.417,
+          "min_ms": 7.4193,
+          "p50_ms": 9.856,
+          "p95_ms": 231.884,
+          "p99_ms": 508.271
+        },
+        "readers": 4,
+        "reads_per_thread": 25,
+        "searchable_found": 14,
+        "time_to_searchable": {
+          "count": 14,
+          "max_ms": 178.18800000000002,
+          "mean_ms": 112.15,
+          "min_ms": 71.8351,
+          "p50_ms": 103.876,
+          "p95_ms": 165.422,
+          "p99_ms": 175.635
+        },
+        "writer_batch_ops": 4,
+        "writer_errors": 0,
+        "writer_latency": {
+          "count": 14,
+          "max_ms": 128.0377,
+          "mean_ms": 77.621,
+          "min_ms": 40.9138,
+          "p50_ms": 72.787,
+          "p95_ms": 115.099,
+          "p99_ms": 125.45
+        },
+        "writer_single_ops": 10
+      },
+      "heldout_quality": {
+        "abstain_raw": 0.0,
+        "any@1": 0.4096,
+        "any@5": 0.759,
+        "heldout_abstention": 21,
+        "heldout_answerable": 83,
+        "heldout_total": 104,
+        "mrr@10": 0.5605,
+        "recall@5": 0.7008,
+        "scope_leak_rate": 0.0,
+        "superseded_leak_rate": 0.0
+      },
+      "memory": {
+        "after_concurrent": {
+          "peak_rss_mib": 122.49,
+          "rss_mib": 32.32
+        },
+        "after_recall": {
+          "peak_rss_mib": 109.47,
+          "rss_mib": 29.5
+        },
+        "after_seed": {
+          "peak_rss_mib": 109.47,
+          "rss_mib": 27.68
+        },
+        "after_writes": {
+          "peak_rss_mib": 109.47,
+          "rss_mib": 29.44
+        }
+      },
+      "metadata": {
+        "arch": "x86_64",
+        "build_profile": "release",
+        "command": "D:\\t\\fn-778\\release\\build\\footnote-memory\\6b2937014d914d05\\out\\scale_baseline_bench-6b2937014d914d05.exe --exact bench_memory_scale_baselines_736 --ignored --nocapture",
+        "cpu_cores": 24,
+        "cpu_model": "Intel64 Family 6 Model 198 Stepping 2, GenuineIntel",
+        "dataset_id": "fr_en_memory_eval_v1",
+        "dataset_sha256": "e6a67f4948d3d91db0043f59f534bf0526e7783fb4b50c30b295a91cb27cc743",
+        "encryption_enabled": true,
+        "git_head_sha": "5c5d0d85e91f2b7bf53e5b4b3f90bf72cd61695f",
+        "issue": 736,
+        "os": "windows",
+        "retrieval_mode": "lexical",
+        "utc_timestamp": "2026-12-21T05:07:38Z"
+      },
+      "mode": "encrypted",
+      "scale": 100000,
+      "seed_elapsed_ms": 5672.465,
+      "single_write": {
+        "iterations": 20,
+        "searchable_found": 20,
+        "time_to_searchable": {
+          "count": 20,
+          "max_ms": 96.6348,
+          "mean_ms": 79.047,
+          "min_ms": 74.99350000000001,
+          "p50_ms": 77.481,
+          "p95_ms": 83.734,
+          "p99_ms": 94.055
+        },
+        "write_latency": {
+          "count": 20,
+          "max_ms": 37.1641,
+          "mean_ms": 19.352,
+          "min_ms": 16.4808,
+          "p50_ms": 17.551,
+          "p95_ms": 22.637,
+          "p99_ms": 34.259
+        }
+      },
+      "warm_recall": {
+        "count": 110,
+        "max_ms": 323.4302,
+        "mean_ms": 39.946,
+        "min_ms": 6.7010000000000005,
+        "p50_ms": 8.97,
+        "p95_ms": 188.169,
+        "p99_ms": 280.491
+      }
+    },
+    {
+      "batch_write": {
+        "amortized_per_item": {
+          "count": 10,
+          "max_ms": 12.856264,
+          "mean_ms": 7.568,
+          "min_ms": 5.131092,
+          "p50_ms": 6.752,
+          "p95_ms": 11.929,
+          "p99_ms": 12.671
+        },
+        "batch_size": 25,
+        "iterations": 10,
+        "searchable_found": 10,
+        "time_to_searchable": {
+          "count": 10,
+          "max_ms": 770.6027,
+          "mean_ms": 570.907,
+          "min_ms": 482.6964,
+          "p50_ms": 543.176,
+          "p95_ms": 736.374,
+          "p99_ms": 763.757
+        },
+        "write_latency": {
+          "count": 10,
+          "max_ms": 321.40659999999997,
+          "mean_ms": 189.188,
+          "min_ms": 128.2773,
+          "p50_ms": 168.796,
+          "p95_ms": 298.228,
+          "p99_ms": 316.771
+        }
+      },
+      "chunks_before": 500000,
+      "cold_recall": {
+        "count": 20,
+        "max_ms": 792.9319,
+        "mean_ms": 234.463,
+        "min_ms": 138.607,
+        "p50_ms": 161.726,
+        "p95_ms": 454.516,
+        "p99_ms": 725.249
+      },
+      "concurrent": {
+        "batch_size": 25,
+        "error_or_busy_count": 0,
+        "reader_errors": 0,
+        "reader_latency": {
+          "count": 100,
+          "max_ms": 1759.0378,
+          "mean_ms": 648.981,
+          "min_ms": 145.43359999999998,
+          "p50_ms": 766.378,
+          "p95_ms": 1381.842,
+          "p99_ms": 1641.31
+        },
+        "readers": 4,
+        "reads_per_thread": 25,
+        "searchable_found": 14,
+        "time_to_searchable": {
+          "count": 14,
+          "max_ms": 1030.8663,
+          "mean_ms": 830.906,
+          "min_ms": 702.2062999999999,
+          "p50_ms": 851.527,
+          "p95_ms": 941.597,
+          "p99_ms": 1013.012
+        },
+        "writer_batch_ops": 4,
+        "writer_errors": 0,
+        "writer_latency": {
+          "count": 14,
+          "max_ms": 260.26120000000003,
+          "mean_ms": 190.597,
+          "min_ms": 151.3415,
+          "p50_ms": 171.868,
+          "p95_ms": 258.279,
+          "p99_ms": 259.865
+        },
+        "writer_single_ops": 10
+      },
+      "heldout_quality": {
+        "abstain_raw": 0.0,
+        "any@1": 0.4217,
+        "any@5": 0.759,
+        "heldout_abstention": 21,
+        "heldout_answerable": 83,
+        "heldout_total": 104,
+        "mrr@10": 0.5726,
+        "recall@5": 0.7008,
+        "scope_leak_rate": 0.0,
+        "superseded_leak_rate": 0.0
+      },
+      "memory": {
+        "after_concurrent": {
+          "peak_rss_mib": 269.33,
+          "rss_mib": 73.9
+        },
+        "after_recall": {
+          "peak_rss_mib": 207.41,
+          "rss_mib": 72.41
+        },
+        "after_seed": {
+          "peak_rss_mib": 207.41,
+          "rss_mib": 61.89
+        },
+        "after_writes": {
+          "peak_rss_mib": 207.41,
+          "rss_mib": 66.12
+        }
+      },
+      "metadata": {
+        "arch": "x86_64",
+        "build_profile": "release",
+        "command": "D:\\t\\fn-778\\release\\build\\footnote-memory\\6b2937014d914d05\\out\\scale_baseline_bench-6b2937014d914d05.exe --exact bench_memory_scale_baselines_736 --ignored --nocapture",
+        "cpu_cores": 24,
+        "cpu_model": "Intel64 Family 6 Model 198 Stepping 2, GenuineIntel",
+        "dataset_id": "fr_en_memory_eval_v1",
+        "dataset_sha256": "e6a67f4948d3d91db0043f59f534bf0526e7783fb4b50c30b295a91cb27cc743",
+        "encryption_enabled": false,
+        "git_head_sha": "5c5d0d85e91f2b7bf53e5b4b3f90bf72cd61695f",
+        "issue": 736,
+        "os": "windows",
+        "retrieval_mode": "lexical",
+        "utc_timestamp": "2026-12-21T05:09:47Z"
+      },
+      "mode": "plaintext",
+      "scale": 500000,
+      "seed_elapsed_ms": 36182.725,
+      "single_write": {
+        "iterations": 20,
+        "searchable_found": 20,
+        "time_to_searchable": {
+          "count": 20,
+          "max_ms": 1077.6059,
+          "mean_ms": 729.216,
+          "min_ms": 572.8633,
+          "p50_ms": 706.084,
+          "p95_ms": 1040.743,
+          "p99_ms": 1070.233
+        },
+        "write_latency": {
+          "count": 20,
+          "max_ms": 677.5151000000001,
+          "mean_ms": 351.979,
+          "min_ms": 141.40150000000003,
+          "p50_ms": 309.181,
+          "p95_ms": 654.347,
+          "p99_ms": 672.881
+        }
+      },
+      "warm_recall": {
+        "count": 110,
+        "max_ms": 1092.7429,
+        "mean_ms": 218.611,
+        "min_ms": 132.5942,
+        "p50_ms": 151.482,
+        "p95_ms": 490.164,
+        "p99_ms": 1019.324
+      }
+    },
+    {
+      "batch_write": {
+        "amortized_per_item": {
+          "count": 10,
+          "max_ms": 6.020488,
+          "mean_ms": 5.361,
+          "min_ms": 5.088344,
+          "p50_ms": 5.277,
+          "p95_ms": 5.809,
+          "p99_ms": 5.978
+        },
+        "batch_size": 25,
+        "iterations": 10,
+        "searchable_found": 10,
+        "time_to_searchable": {
+          "count": 10,
+          "max_ms": 1301.2379,
+          "mean_ms": 1282.875,
+          "min_ms": 1264.7768,
+          "p50_ms": 1282.62,
+          "p95_ms": 1300.534,
+          "p99_ms": 1301.097
+        },
+        "write_latency": {
+          "count": 10,
+          "max_ms": 150.5122,
+          "mean_ms": 134.024,
+          "min_ms": 127.2086,
+          "p50_ms": 131.924,
+          "p95_ms": 145.214,
+          "p99_ms": 149.453
+        }
+      },
+      "chunks_before": 500000,
+      "cold_recall": {
+        "count": 20,
+        "max_ms": 3022.9991,
+        "mean_ms": 1037.687,
+        "min_ms": 656.8262,
+        "p50_ms": 727.055,
+        "p95_ms": 1756.459,
+        "p99_ms": 2769.691
+      },
+      "concurrent": {
+        "batch_size": 25,
+        "error_or_busy_count": 0,
+        "reader_errors": 0,
+        "reader_latency": {
+          "count": 100,
+          "max_ms": 22386.8872,
+          "mean_ms": 2918.398,
+          "min_ms": 673.2646,
+          "p50_ms": 2139.39,
+          "p95_ms": 8273.591,
+          "p99_ms": 15757.349
+        },
+        "readers": 4,
+        "reads_per_thread": 25,
+        "searchable_found": 14,
+        "time_to_searchable": {
+          "count": 14,
+          "max_ms": 12249.2403,
+          "mean_ms": 3709.492,
+          "min_ms": 2090.9808000000003,
+          "p50_ms": 2565.793,
+          "p95_ms": 8080.942,
+          "p99_ms": 11415.581
+        },
+        "writer_batch_ops": 4,
+        "writer_errors": 0,
+        "writer_latency": {
+          "count": 14,
+          "max_ms": 5893.8823999999995,
+          "mean_ms": 1552.79,
+          "min_ms": 777.4252,
+          "p50_ms": 904.649,
+          "p95_ms": 4069.672,
+          "p99_ms": 5529.04
+        },
+        "writer_single_ops": 10
+      },
+      "heldout_quality": {
+        "abstain_raw": 0.0,
+        "any@1": 0.4217,
+        "any@5": 0.759,
+        "heldout_abstention": 21,
+        "heldout_answerable": 83,
+        "heldout_total": 104,
+        "mrr@10": 0.5726,
+        "recall@5": 0.7008,
+        "scope_leak_rate": 0.0,
+        "superseded_leak_rate": 0.0
+      },
+      "memory": {
+        "after_concurrent": {
+          "peak_rss_mib": 218.58,
+          "rss_mib": 84.98
+        },
+        "after_recall": {
+          "peak_rss_mib": 218.58,
+          "rss_mib": 81.05
+        },
+        "after_seed": {
+          "peak_rss_mib": 218.58,
+          "rss_mib": 74.61
+        },
+        "after_writes": {
+          "peak_rss_mib": 218.58,
+          "rss_mib": 79.34
+        }
+      },
+      "metadata": {
+        "arch": "x86_64",
+        "build_profile": "release",
+        "command": "D:\\t\\fn-778\\release\\build\\footnote-memory\\6b2937014d914d05\\out\\scale_baseline_bench-6b2937014d914d05.exe --exact bench_memory_scale_baselines_736 --ignored --nocapture",
+        "cpu_cores": 24,
+        "cpu_model": "Intel64 Family 6 Model 198 Stepping 2, GenuineIntel",
+        "dataset_id": "fr_en_memory_eval_v1",
+        "dataset_sha256": "e6a67f4948d3d91db0043f59f534bf0526e7783fb4b50c30b295a91cb27cc743",
+        "encryption_enabled": true,
+        "git_head_sha": "5c5d0d85e91f2b7bf53e5b4b3f90bf72cd61695f",
+        "issue": 736,
+        "os": "windows",
+        "retrieval_mode": "lexical",
+        "utc_timestamp": "2026-12-21T05:15:24Z"
+      },
+      "mode": "encrypted",
+      "scale": 500000,
+      "seed_elapsed_ms": 72474.417,
+      "single_write": {
+        "iterations": 20,
+        "searchable_found": 20,
+        "time_to_searchable": {
+          "count": 20,
+          "max_ms": 1422.979,
+          "mean_ms": 1337.233,
+          "min_ms": 1258.6217,
+          "p50_ms": 1331.336,
+          "p95_ms": 1408.358,
+          "p99_ms": 1420.055
+        },
+        "write_latency": {
+          "count": 20,
+          "max_ms": 176.0995,
+          "mean_ms": 130.201,
+          "min_ms": 117.5215,
+          "p50_ms": 126.707,
+          "p95_ms": 146.359,
+          "p99_ms": 170.151
+        }
+      },
+      "warm_recall": {
+        "count": 110,
+        "max_ms": 3444.508,
+        "mean_ms": 991.229,
+        "min_ms": 618.3467,
+        "p50_ms": 698.911,
+        "p95_ms": 2760.673,
+        "p99_ms": 3392.554
+      }
+    }
+  ],
+  "dataset_id": "fr_en_memory_eval_v1",
+  "dataset_sha256": "e6a67f4948d3d91db0043f59f534bf0526e7783fb4b50c30b295a91cb27cc743",
+  "hardware": {
+    "arch": "x86_64",
+    "cpu_cores": 24,
+    "cpu_model": "Intel64 Family 6 Model 198 Stepping 2, GenuineIntel",
+    "os": "windows"
+  },
+  "issue": 736,
+  "preregistration_commit": "5c5d0d85e91f2b7bf53e5b4b3f90bf72cd61695f",
+  "reproducible_command": "FOOTNOTE_RUN_BENCHES=1 cargo test --release --locked --features encryption -p footnote-memory --test scale_baseline_bench bench_memory_scale_baselines_736 -- --ignored --nocapture",
+  "retrieval_mode": "lexical",
+  "schema_version": 1,
+  "utc_timestamp": "2026-12-21T05:15:24Z"
+}
