@@ -1,16 +1,36 @@
 //! Session taint tracking for agent skill reviews (#445).
-use anyhow::Result;
+use anyhow::{Context, Result, ensure};
 use serde_json::{Map, Value, json};
 use std::fs;
 use std::path::Path;
 
-use super::{Provenance, read_json, root};
+use super::{Provenance, root};
 
 pub(super) const TAINT_FILE: &str = ".tainted-sessions.json";
 pub(super) const TAINT_LOCK: &str = ".tainted-sessions.lock";
 pub(super) const TAINT_TTL_SECS: u64 = 7 * 86_400;
 pub(super) const MAX_TAINTED_SESSIONS: usize = 200;
 pub(super) const MAX_SOURCE_LEN: usize = 120;
+
+fn load_sessions(path: &Path) -> Result<Option<Map<String, Value>>> {
+    footnote_core::no_links(path)?;
+    match fs::symlink_metadata(path) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(e.into()),
+        Ok(_) => {}
+    }
+    let records: Value = serde_json::from_slice(&footnote_core::bounded_read(path)?)?;
+    let sessions = records["sessions"]
+        .as_object()
+        .context("invalid session trust records")?;
+    ensure!(
+        sessions
+            .values()
+            .all(|v| v["at_unix"].as_u64().is_some() && v["source"].as_str().is_some()),
+        "invalid session trust record"
+    );
+    Ok(Some(sessions.clone()))
+}
 
 pub(super) fn clean_taint_source(raw: &str) -> String {
     let cleaned: String = raw
@@ -92,9 +112,7 @@ pub(super) fn mark_session_untrusted_at(
     footnote_core::no_links(&lock_path)?;
     let path = dir.join(TAINT_FILE);
     footnote_core::no_links(&path)?;
-    let mut sessions: Map<String, Value> = read_json(&path)
-        .and_then(|v| v.get("sessions").and_then(Value::as_object).cloned())
-        .unwrap_or_default();
+    let mut sessions = load_sessions(&path)?.unwrap_or_default();
     sessions.retain(|_, v| {
         v["at_unix"]
             .as_u64()
@@ -166,16 +184,27 @@ pub(super) fn session_review(
 ) -> Option<SessionReview> {
     let dir = root(state);
     let path = dir.join(TAINT_FILE);
-    if !path.is_file() {
-        return None;
+    let lock_path = dir.join(TAINT_LOCK);
+    if footnote_core::no_links(&lock_path).is_err() {
+        return Some(SessionReview::Unverified);
     }
-    let _lock = fs::OpenOptions::new()
-        .read(true)
-        .open(dir.join(TAINT_LOCK))
-        .ok()
-        .and_then(|f| f.lock_shared().ok().map(|_| f));
-    let records = read_json(&path)?;
-    let sessions = records["sessions"].as_object()?;
+    let lock = match fs::OpenOptions::new().read(true).open(&lock_path) {
+        Ok(lock) => lock,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            return match load_sessions(&path) {
+                Ok(None) => None,
+                _ => Some(SessionReview::Unverified),
+            };
+        }
+        Err(_) => return Some(SessionReview::Unverified),
+    };
+    if lock.lock_shared().is_err() || footnote_core::no_links(&lock_path).is_err() {
+        return Some(SessionReview::Unverified);
+    }
+    let sessions = match load_sessions(&path) {
+        Ok(Some(sessions)) => sessions,
+        _ => return Some(SessionReview::Unverified),
+    };
     let recent = |entry: &Value| {
         entry["at_unix"]
             .as_u64()

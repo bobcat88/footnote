@@ -989,8 +989,10 @@ pub(super) fn scan_untrusted_transcript_in(
             break;
         }
     }
-    if let Some(src) = first_source {
-        let _ = crate::agent_skills::mark_session_untrusted(state, &e.session, project, &src);
+    if let Some(src) = first_source
+        && crate::agent_skills::mark_session_untrusted(state, &e.session, project, &src).is_err()
+    {
+        return;
     }
     st.taint_scan_from = from + end as u64;
 }
@@ -998,6 +1000,28 @@ pub(super) fn scan_untrusted_transcript_in(
 #[cfg(all(test, feature = "library"))]
 mod bypass_tests {
     use super::*;
+
+    #[test]
+    fn failed_taint_write_retries_transcript() {
+        let tmp = tempfile::tempdir().unwrap();
+        let state = tmp.path().join("not-a-directory");
+        std::fs::write(&state, "blocked").unwrap();
+        let mut session = Session {
+            taint_scan_from: 7,
+            ..Session::default()
+        };
+        let event = Event::normalize(&serde_json::json!({"session_id": "test-session"}));
+        let buf = b"{\"message\":{\"content\":[{\"type\":\"tool_use\",\"name\":\"WebFetch\",\"input\":{}}]}}\n";
+        scan_untrusted_transcript_in(&state, &mut session, &event, "global", 7, buf);
+        assert_eq!(session.taint_scan_from, 7);
+        std::fs::remove_file(&state).unwrap();
+        scan_untrusted_transcript_in(&state, &mut session, &event, "global", 7, buf);
+        assert_eq!(session.taint_scan_from, 7 + buf.len() as u64);
+        assert_eq!(
+            crate::agent_skills::session_untrusted_source(&state, "test-session").as_deref(),
+            Some("WebFetch")
+        );
+    }
 
     fn src(args: &[&str]) -> Option<String> {
         let args: Vec<String> = args.iter().map(|s| s.to_string()).collect();
