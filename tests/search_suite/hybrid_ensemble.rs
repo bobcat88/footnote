@@ -66,7 +66,7 @@ Salt the water before the pasta goes in and stop when it is al dente.",
     ];
     let scan = run(&db, &args, None);
     assert_eq!(scan["mode"], "hybrid_cc");
-    assert_eq!(scan["strategy"], "full_dense_scan");
+    assert_eq!(scan["strategy"], "exact_int8_scan");
     assert!(
         scan["results"][0]["path"]
             .as_str()

@@ -63,7 +63,7 @@ fn a_scan_search_checks_signatures_once_per_corpus_state_not_per_search() {
     let (c, model) = corpus(t.path(), 12);
     let before = signatures();
     let first = go(&c, &model).unwrap();
-    assert_eq!(first["strategy"], "full_dense_scan");
+    assert_eq!(first["strategy"], "exact_int8_scan");
     assert_eq!(first["with_vectors"], 12, "{first}");
     assert_eq!(ids(&first).len(), 12);
     assert_eq!(

@@ -31,20 +31,31 @@ const DIRECT_SCAN_MULTI_MODEL_BONUS: f64 = 0.05;
 /// One-switch rollout/rollback control for dense retrieval strategy selection (#734).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub(crate) enum StrategyMode {
-    /// Default untouched threshold strategy (`scans_every_vector` vs lexical shortlist + RaBitQ).
-    #[default]
+    /// Rollback threshold strategy (`scans_every_vector` vs lexical shortlist + RaBitQ).
     LegacyThreshold,
-    /// Opt-in adaptive strategy selector using eligible set size, selectivity, SIMD tier, and RaBitQ state.
+    /// Default adaptive strategy selector using eligible set size, selectivity, SIMD tier, and RaBitQ state.
+    #[default]
     Adaptive,
 }
 
 impl StrategyMode {
-    /// Reads `FOOTNOTE_DENSE_STRATEGY`: `"adaptive"` opts in; anything else (or unset) keeps `LegacyThreshold`.
-    pub(crate) fn from_env() -> Self {
-        match std::env::var("FOOTNOTE_DENSE_STRATEGY").as_deref() {
-            Ok("adaptive") => Self::Adaptive,
-            _ => Self::LegacyThreshold,
+    /// Parses `FOOTNOTE_DENSE_STRATEGY`: `"legacy"` or `"legacy_threshold"` (case-insensitive)
+    /// rolls back to `LegacyThreshold`; anything else (or unset) uses `Adaptive`.
+    pub(crate) fn from_str_opt(raw: Option<&str>) -> Self {
+        match raw.map(str::trim) {
+            Some(v)
+                if v.eq_ignore_ascii_case("legacy")
+                    || v.eq_ignore_ascii_case("legacy_threshold") =>
+            {
+                Self::LegacyThreshold
+            }
+            _ => Self::Adaptive,
         }
+    }
+
+    /// Reads `FOOTNOTE_DENSE_STRATEGY` via [`Self::from_str_opt`].
+    pub(crate) fn from_env() -> Self {
+        Self::from_str_opt(std::env::var("FOOTNOTE_DENSE_STRATEGY").ok().as_deref())
     }
 }
 
@@ -487,7 +498,7 @@ fn search_resolved_with_mode(
         }));
     }
 
-    // LegacyThreshold: untouched default execution path and output shape.
+    // LegacyThreshold: rollback execution path and output shape.
     let lex = lexical_shortlist(c, q, f, only, &private)?;
     // 2. query vectors, one per model (resident helpers; multiple cache misses encode in parallel)
     let qvecs = query_vectors(recipes, q)?;
@@ -1606,6 +1617,29 @@ mod tests {
         )
         .unwrap();
         check_recipes(&c, &recipes).unwrap();
+    }
+
+    #[test]
+    fn strategy_mode_defaults_to_adaptive_with_legacy_rollback() {
+        assert_eq!(StrategyMode::default(), StrategyMode::Adaptive);
+        assert_eq!(StrategyMode::from_str_opt(None), StrategyMode::Adaptive);
+        assert_eq!(StrategyMode::from_str_opt(Some("")), StrategyMode::Adaptive);
+        assert_eq!(
+            StrategyMode::from_str_opt(Some("adaptive")),
+            StrategyMode::Adaptive
+        );
+        assert_eq!(
+            StrategyMode::from_str_opt(Some("legacy")),
+            StrategyMode::LegacyThreshold
+        );
+        assert_eq!(
+            StrategyMode::from_str_opt(Some("legacy_threshold")),
+            StrategyMode::LegacyThreshold
+        );
+        assert_eq!(
+            StrategyMode::from_str_opt(Some("LEGACY")),
+            StrategyMode::LegacyThreshold
+        );
     }
 
     #[test]
