@@ -24,6 +24,7 @@ pub(crate) use gain::lean_ledger;
 pub(crate) use parsers::Parse;
 #[cfg(test)]
 pub(crate) use parsers::claude_line;
+pub(crate) use report::par_map;
 pub(crate) use report::{sessions, sources};
 pub(crate) use shell::{
     REWRITE_SHELL_TOOLS, canonical_shell_tool, is_agy_event, is_rewrite_shell_tool,

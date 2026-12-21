@@ -336,6 +336,10 @@ pub(super) const AGY_REREAD_MAX_ENTRIES: usize = 128;
 pub(super) const AGY_REREAD_MAX_CONVS: usize = 64;
 /// Expire idle conversation read caches after 24 hours.
 pub(super) const AGY_REREAD_TTL_SECS: u64 = 24 * 3600;
+/// A cached hash is reused without reading the file only when the file's mtime was at least this much older than the
+/// moment of hashing: an edit after that moment then moves the mtime past it even on a 2 s (FAT) clock (#731).
+/// On a network drive the mtime comes from the server: one whose clock runs more than this behind can still hide an edit.
+const AGY_REREAD_RACY_NS: u64 = 2_000_000_000;
 
 /// Extensions handled natively as binary/media by `Read` / `read_file` (never outline-blocked or re-read-blocked).
 pub(super) const EXEMPT_READ_EXTENSIONS: &[&str] = &[
@@ -367,6 +371,9 @@ pub(super) struct AgyReadEntry {
     size: u64,
     mtime_ns: u64,
     content_hash: String,
+    /// Wall clock when `content_hash` was computed (Unix ns); 0 in caches written before #731, which are never trusted.
+    #[serde(default)]
+    hashed_ns: u64,
     #[serde(default = "default_true")]
     whole_read: bool,
     #[serde(default)]
@@ -685,18 +692,26 @@ pub(super) fn agy_reread_check_and_record_in(
     let cache_dir = cache_path.parent()?;
     let _lock = lock_reread_cache(cache_dir, &cache_path)?;
     let mut cache = load_reread_cache(&cache_path);
-    let content_hash = match cache
-        .entries
-        .get(&path_key)
-        .filter(|prev| prev.size == size && prev.mtime_ns == mtime_ns)
-    {
-        Some(prev) => prev.content_hash.clone(),
+    // Reuse the stored hash only when the stamp matches and the mtime was already old when it was hashed (the racy-git
+    // rule): a same-size edit inside the mtime's clock tick would otherwise be called unchanged (#731).
+    let now_ns = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .ok()
+        .and_then(|d| u64::try_from(d.as_nanos()).ok())
+        .unwrap_or(0);
+    let trusted = cache.entries.get(&path_key).filter(|prev| {
+        prev.size == size
+            && prev.mtime_ns == mtime_ns
+            && mtime_ns.saturating_add(AGY_REREAD_RACY_NS) < prev.hashed_ns
+    });
+    let (content_hash, hashed_ns) = match trusted {
+        Some(prev) => (prev.content_hash.clone(), prev.hashed_ns),
         None => {
             let bytes = fs::read(&file).ok()?;
             if bytes[..bytes.len().min(8192)].contains(&0) {
                 return None;
             }
-            footnote_core::hash(&bytes)
+            (footnote_core::hash(&bytes), now_ns)
         }
     };
     let current_step = event["stepIdx"]
@@ -708,6 +723,7 @@ pub(super) fn agy_reread_check_and_record_in(
         && prev.mtime_ns == mtime_ns
         && prev.content_hash == content_hash
     {
+        prev.hashed_ns = hashed_ns;
         match slice_range {
             None => {
                 if prev.whole_read
@@ -780,6 +796,7 @@ pub(super) fn agy_reread_check_and_record_in(
             size,
             mtime_ns,
             content_hash,
+            hashed_ns,
             whole_read: slice_range.is_none(),
             slices: slice_range
                 .map(|(start_line, end_line)| {
@@ -1374,6 +1391,87 @@ mod w4a_hook_tests {
         assert!(
             cache_dir.exists() && fs::read_dir(&cache_dir).unwrap().next().is_some(),
             "pre_tool_use_hook_in must store agy reread cache inside the passed state dir"
+        );
+    }
+
+    fn agy_view(path: &Path, step: u64) -> Value {
+        json!({
+            "hookEventName": "PreToolUse",
+            "conversationId": "conv-731-racy",
+            "stepIdx": step,
+            "toolCall": {"name": "view_file", "args": {"AbsolutePath": path.to_string_lossy()}}
+        })
+    }
+
+    fn reread_check(state: &Path, path: &Path, step: u64) -> Option<String> {
+        let event = agy_view(path, step);
+        let input = tool_input_object(&event).unwrap().clone();
+        agy_reread_check_and_record_in(&event, &input, state)
+    }
+
+    /// A same-size edit that keeps the recorded mtime (a coarse-clock filesystem, or an edit within one tick) is still
+    /// seen: a fingerprint recorded while the mtime was that recent is hashed again, never trusted (#731).
+    #[test]
+    fn agy_reread_rehashes_a_same_size_same_mtime_edit_made_in_the_recorded_tick() {
+        let t = tempfile::tempdir().unwrap();
+        let state = t.path().join("state");
+        fs::create_dir_all(&state).unwrap();
+        let file = t.path().join("racy.rs");
+        fs::write(&file, "fn a() {}\n").unwrap();
+        // An mtime ahead of the clock always counts as recent, however slowly this test runs.
+        let mtime = std::time::SystemTime::now() + std::time::Duration::from_secs(3600);
+        let stamp = || {
+            fs::File::options()
+                .write(true)
+                .open(&file)
+                .unwrap()
+                .set_modified(mtime)
+                .unwrap();
+        };
+        stamp();
+        assert!(
+            reread_check(&state, &file, 1).is_none(),
+            "first read passes"
+        );
+
+        fs::write(&file, "fn b() {}\n").unwrap();
+        stamp();
+        assert!(
+            reread_check(&state, &file, 2).is_none(),
+            "a changed file must never be called unchanged"
+        );
+        assert!(
+            reread_check(&state, &file, 3).is_some(),
+            "a real repeat of the new content is still caught"
+        );
+    }
+
+    /// An old file whose fingerprint is trusted is not read again: a same-size edit that also restores the old mtime goes
+    /// unseen, which shows the cache hit skips the read and the hash (#731).
+    #[test]
+    fn agy_reread_cache_hit_on_an_old_file_skips_the_read() {
+        let t = tempfile::tempdir().unwrap();
+        let state = t.path().join("state");
+        fs::create_dir_all(&state).unwrap();
+        let file = t.path().join("old.rs");
+        fs::write(&file, "fn a() {}\n").unwrap();
+        let old = std::time::SystemTime::now() - Duration::from_secs(3600);
+        let set_old = || {
+            fs::File::options()
+                .write(true)
+                .open(&file)
+                .unwrap()
+                .set_modified(old)
+                .unwrap();
+        };
+        set_old();
+        assert!(reread_check(&state, &file, 1).is_none());
+
+        fs::write(&file, "fn b() {}\n").unwrap();
+        set_old();
+        assert!(
+            reread_check(&state, &file, 2).is_some(),
+            "the trusted fingerprint is reused without reading the file"
         );
     }
 }

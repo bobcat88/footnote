@@ -4337,6 +4337,15 @@ fn diff_slice_cue_thresholds_lockfiles_budget_and_reset() {
     // 2. Above threshold -> emits once, does not repeat on next prompt.
     fs::write(repo.join("src.rs"), lines(60)).unwrap();
     write_cfg(50, 0);
+    // A micro-prompt ("lgtm") skips the diff query and its cue (#731), and does not use up the cue for the next prompt.
+    let (ctx_micro, _) = ctx_of(&hook(
+        &state,
+        json!({ "hook_event_name": "UserPromptSubmit", "session_id": "s1", "cwd": repo, "prompt": "lgtm" }),
+    ));
+    assert!(
+        !ctx_micro.contains("uncommitted diff is"),
+        "a micro-prompt must not run the diff query: {ctx_micro}"
+    );
     let (ctx2, _) = ctx_of(&hook(
         &state,
         json!({ "hook_event_name": "UserPromptSubmit", "session_id": "s1", "cwd": repo, "prompt": "normal budget" }),

@@ -65,39 +65,6 @@ impl DiagnoseAgg {
     }
 }
 
-/// Run `f` over `work` on up to 8 threads, matching `usage::report::par_map`.
-fn par_map<T: Send, R: Send>(work: Vec<T>, f: impl Fn(T) -> R + Sync) -> Vec<R> {
-    if work.len() <= 1 {
-        return work.into_iter().map(f).collect();
-    }
-    let workers = std::thread::available_parallelism()
-        .map_or(4, |n| n.get().clamp(2, 8))
-        .min(work.len());
-    let queue = std::sync::Mutex::new(work.into_iter());
-    let f = &f;
-    std::thread::scope(|s| {
-        let handles: Vec<_> = (0..workers)
-            .map(|_| {
-                s.spawn(|| {
-                    let mut mine = Vec::new();
-                    loop {
-                        let next = queue.lock().ok().and_then(|mut q| q.next());
-                        let Some(item) = next else {
-                            break;
-                        };
-                        mine.push(f(item));
-                    }
-                    mine
-                })
-            })
-            .collect();
-        handles
-            .into_iter()
-            .flat_map(|h| h.join().unwrap_or_else(|e| std::panic::resume_unwind(e)))
-            .collect()
-    })
-}
-
 /// Per-session state tracked while streaming transcript lines.
 #[derive(Default)]
 struct SessionTracker {
@@ -156,7 +123,7 @@ pub(crate) fn diagnose_with_paths(
     }
 
     let mut agg = DiagnoseAgg::default();
-    for partial in par_map(work, |(file, parse)| {
+    for partial in crate::usage::par_map(work, |(file, parse)| {
         let mut local = DiagnoseAgg::default();
         analyze_session_file(&file, parse, &first, &mut local);
         local
