@@ -2759,6 +2759,39 @@ pub fn run() {
 #[cfg(all(test, feature = "encryption", windows))]
 mod crash_report_tests {
     #[test]
+    fn personal_command_keeps_the_heap_out_of_crash_reports() {
+        use windows_sys::Win32::System::ErrorReporting::{
+            WER_FAULT_REPORTING_FLAG_NOHEAP, WerGetFlags,
+        };
+        use windows_sys::Win32::System::Threading::GetCurrentProcess;
+
+        const CHILD: &str = "FOOTNOTE_TEST_PERSONAL_WER_CHILD";
+        if std::env::var_os(CHILD).is_none() {
+            let status = std::process::Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "app::crash_report_tests::personal_command_keeps_the_heap_out_of_crash_reports",
+                    "--nocapture",
+                ])
+                .env(CHILD, "1")
+                .status()
+                .unwrap();
+            assert!(status.success());
+            return;
+        }
+
+        let temp = tempfile::tempdir().unwrap();
+        let _ = crate::personal::run(&crate::personal::PersonalAction::Status {
+            store: temp.path().join("missing"),
+        });
+        let mut flags = 0;
+        // SAFETY: reads this process's own WER flags into a local.
+        let hr = unsafe { WerGetFlags(GetCurrentProcess(), &mut flags) };
+        assert_eq!(hr, 0);
+        assert_ne!(flags & WER_FAULT_REPORTING_FLAG_NOHEAP, 0);
+    }
+
+    #[test]
     fn opening_an_encrypted_store_keeps_the_heap_out_of_crash_reports() {
         use windows_sys::Win32::System::ErrorReporting::{
             WER_FAULT_REPORTING_FLAG_NOHEAP, WerGetFlags,

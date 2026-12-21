@@ -394,3 +394,166 @@ fn concurrent_docs_bundle_calls_serialize_on_entry_lock() {
         "docs bundle must acquire docs/acme/1.0.lock"
     );
 }
+
+#[test]
+fn preexisting_db_part_survives_bundle_export() {
+    let (env, src, _public) = setup(true);
+    let key = env.root.join("key.hex");
+    let out = env.root.join("report.fnbundle");
+    let unrelated = env.root.join("report.db.part");
+    fs::write(&unrelated, b"unrelated-user-file").unwrap();
+    ok(
+        &src,
+        &[
+            "docs",
+            "bundle",
+            "acme",
+            "--version",
+            "1.0",
+            "--key",
+            key.to_str().unwrap(),
+            "--out",
+            out.to_str().unwrap(),
+        ],
+    );
+    assert!(out.is_file(), "expected exported bundle");
+    assert_eq!(
+        fs::read(&unrelated).expect("pre-existing report.db.part must survive"),
+        b"unrelated-user-file"
+    );
+    let leftovers: Vec<_> = fs::read_dir(&env.root)
+        .unwrap()
+        .filter_map(Result::ok)
+        .map(|e| e.file_name().to_string_lossy().into_owned())
+        .filter(|n| n.starts_with(".bundle-"))
+        .collect();
+    assert!(leftovers.is_empty(), "leftover temp files: {leftovers:?}");
+}
+
+#[test]
+fn bundle_rejects_oversized_manifest_without_creating_out() {
+    let (env, src, _public) = setup(true);
+    let lic_path = src.join("docs/acme/1.0.licence.json");
+    let lic = serde_json::json!({
+        "name": "MIT",
+        "redistributable": true,
+        "url": format!("https://docs.acme.example/{}", "x".repeat(64 * 1024)),
+    });
+    fs::write(&lic_path, serde_json::to_vec(&lic).unwrap()).unwrap();
+    let key = env.root.join("key.hex");
+    let out = env.root.join("too-big-manifest.fnbundle");
+    let msg = err(
+        &src,
+        &[
+            "docs",
+            "bundle",
+            "acme",
+            "--version",
+            "1.0",
+            "--key",
+            key.to_str().unwrap(),
+            "--out",
+            out.to_str().unwrap(),
+        ],
+    );
+    assert!(msg.contains("manifest"), "{msg}");
+    assert!(!out.exists(), "oversized manifest must not create out");
+}
+
+#[test]
+fn bundle_rejects_oversized_manifest_without_clobbering_existing_out() {
+    let (env, src, _public) = setup(true);
+    let lic_path = src.join("docs/acme/1.0.licence.json");
+    let lic = serde_json::json!({
+        "name": "MIT",
+        "redistributable": true,
+        "url": format!("https://docs.acme.example/{}", "x".repeat(64 * 1024)),
+    });
+    fs::write(&lic_path, serde_json::to_vec(&lic).unwrap()).unwrap();
+    let key = env.root.join("key.hex");
+    let out = env.root.join("existing.fnbundle");
+    fs::write(&out, b"previous-bundle-bytes").unwrap();
+    let msg = err(
+        &src,
+        &[
+            "docs",
+            "bundle",
+            "acme",
+            "--version",
+            "1.0",
+            "--key",
+            key.to_str().unwrap(),
+            "--out",
+            out.to_str().unwrap(),
+        ],
+    );
+    assert!(msg.contains("manifest"), "{msg}");
+    assert_eq!(fs::read(&out).unwrap(), b"previous-bundle-bytes");
+}
+
+#[test]
+fn bundle_rejects_symlink_or_junction_out() {
+    let (env, src, _public) = setup(true);
+    let key = env.root.join("key.hex");
+    let target = env.root.join("link-target");
+    fs::create_dir_all(&target).unwrap();
+    let link = env.root.join("link-parent");
+    #[cfg(unix)]
+    std::os::unix::fs::symlink(&target, &link).unwrap();
+    #[cfg(windows)]
+    {
+        let status = std::process::Command::new("cmd")
+            .args(["/C", "mklink", "/J"])
+            .arg(&link)
+            .arg(&target)
+            .status()
+            .unwrap();
+        assert!(status.success(), "mklink /J failed: {status}");
+    }
+    let out = link.join("report.fnbundle");
+    let msg = err(
+        &src,
+        &[
+            "docs",
+            "bundle",
+            "acme",
+            "--version",
+            "1.0",
+            "--key",
+            key.to_str().unwrap(),
+            "--out",
+            out.to_str().unwrap(),
+        ],
+    );
+    assert!(
+        msg.contains("symlink") || msg.contains("reparse"),
+        "expected link rejection, got: {msg}"
+    );
+    assert!(
+        fs::read_dir(&target).unwrap().next().is_none(),
+        "target directory must remain empty"
+    );
+    #[cfg(unix)]
+    {
+        let victim = env.root.join("victim.txt");
+        fs::write(&victim, b"do-not-overwrite").unwrap();
+        let file_link = env.root.join("linked.fnbundle");
+        std::os::unix::fs::symlink(&victim, &file_link).unwrap();
+        let msg = err(
+            &src,
+            &[
+                "docs",
+                "bundle",
+                "acme",
+                "--version",
+                "1.0",
+                "--key",
+                key.to_str().unwrap(),
+                "--out",
+                file_link.to_str().unwrap(),
+            ],
+        );
+        assert!(msg.contains("symlink") || msg.contains("reparse"), "{msg}");
+        assert_eq!(fs::read(&victim).unwrap(), b"do-not-overwrite");
+    }
+}

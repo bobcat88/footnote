@@ -99,6 +99,7 @@ fn render_qr(output: &mut impl Write, width: usize, modules: &[u8]) -> Result<()
 }
 
 pub fn run(action: &PersonalAction) -> Result<()> {
+    crate::app::keep_heap_out_of_crash_reports();
     match action {
         PersonalAction::Use { store } => {
             drop(personal_store::open_existing(store, false)?); // unlocks now, or fails before anything changes

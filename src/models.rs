@@ -966,16 +966,23 @@ fn import_checked(
     );
     let dir = models_dir(state).join(&name);
     footnote_core::no_links(&dir)?;
-    ensure!(
-        fs::symlink_metadata(&dir).is_err(),
-        "a model named `{name}` is already installed"
-    );
+    match fs::symlink_metadata(&dir) {
+        Ok(_) => bail!("a model named `{name}` is already installed"),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => return Err(e).with_context(|| format!("inspect {}", dir.display())),
+    }
     let stem = file
         .file_stem()
         .map(|s| s.to_string_lossy().into_owned())
         .unwrap_or_default();
     ignore_models(state)?;
-    fs::create_dir_all(&dir)?;
+    match fs::create_dir(&dir) {
+        Ok(()) => {}
+        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+            bail!("a model named `{name}` is already installed");
+        }
+        Err(e) => return Err(e).with_context(|| format!("create {}", dir.display())),
+    }
     let imported = (|| -> Result<_> {
         let partial = dir.join("model.gguf.partial");
         let mut src =
@@ -992,32 +999,30 @@ fn import_checked(
         let dimension = load(&partial)?.unwrap_or(info.dimension);
         let sha = sha256_file(&partial)?;
         fs::rename(&partial, dir.join("model.gguf"))?;
-        Ok((info, dimension, sha, bytes))
+        let fam = family(&[&stem, &info.name]);
+        let manifest = json!({
+            "repository": "imported", "revision": "", "license": info.license, "source": file, "name": info.name,
+            "architecture": info.architecture, "family": fam.map_or("", |f| f.name),
+            "runtime": "llama.cpp", "files": {"model.gguf": {"sha256": sha, "bytes": bytes}},
+            "pooling": info.pooling, "query_prefix": fam.map_or("", |f| f.query_prefix),
+            "passage_prefix": fam.map_or("", |f| f.passage_prefix),
+            "max_length": info.context.clamp(8, 512), "dimension": dimension, "quantization": "",
+        });
+        let manifest_bytes = serde_json::to_string_pretty(&manifest)? + "\n";
+        footnote_core::state::write_atomic_private(
+            &dir.join("manifest.json"),
+            manifest_bytes.as_bytes(),
+        )?;
+        Ok((info, dimension, bytes, fam))
     })();
-    let (info, dimension, sha, bytes) = match imported {
+    let (info, dimension, bytes, fam) = match imported {
         Ok(v) => v,
         Err(e) => {
-            let _ = fs::remove_dir_all(&dir); // no half-imported model left behind
+            // Only remove `dir` when this attempt created it exclusively via `fs::create_dir`.
+            let _ = fs::remove_dir_all(&dir);
             return Err(e);
         }
     };
-    let fam = family(&[&stem, &info.name]);
-    let manifest = json!({
-        "repository": "imported", "revision": "", "license": info.license, "source": file, "name": info.name,
-        "architecture": info.architecture, "family": fam.map_or("", |f| f.name),
-        "runtime": "llama.cpp", "files": {"model.gguf": {"sha256": sha, "bytes": bytes}},
-        "pooling": info.pooling, "query_prefix": fam.map_or("", |f| f.query_prefix),
-        "passage_prefix": fam.map_or("", |f| f.passage_prefix),
-        "max_length": info.context.clamp(8, 512), "dimension": dimension, "quantization": "",
-    });
-    let manifest_bytes = serde_json::to_string_pretty(&manifest)? + "\n";
-    if let Err(e) = footnote_core::state::write_atomic_private(
-        &dir.join("manifest.json"),
-        manifest_bytes.as_bytes(),
-    ) {
-        let _ = fs::remove_dir_all(&dir);
-        return Err(e);
-    }
     let prefixes = match fam {
         Some(f) => format!(
             "It uses the {} family's query and passage prefixes.",
@@ -1957,6 +1962,61 @@ mod tests {
         let linked = std::os::unix::fs::symlink(&src, &sym).is_ok();
         if linked {
             assert!(super::import_checked(&state, &sym, &|_| Ok(Some(384))).is_err());
+        }
+    }
+
+    #[test]
+    fn concurrent_imports_isolate_loser_from_winner() {
+        use std::sync::{Arc, Barrier};
+
+        let t = tempfile::tempdir().unwrap();
+        let src = t.path().join("race-model.gguf");
+        let bytes = embedding_gguf("qwen3", "Race Model", None);
+        std::fs::write(&src, &bytes).unwrap();
+
+        for iter in 0..40 {
+            let state = t.path().join(format!("state-{iter}"));
+            let barrier = Arc::new(Barrier::new(2));
+            let handles: Vec<_> = (0..2)
+                .map(|_| {
+                    let state = state.clone();
+                    let src = src.clone();
+                    let barrier = Arc::clone(&barrier);
+                    std::thread::spawn(move || {
+                        barrier.wait();
+                        super::import_checked(&state, &src, &|_| Ok(Some(384)))
+                    })
+                })
+                .collect();
+            let results: Vec<_> = handles.into_iter().map(|h| h.join().unwrap()).collect();
+            let ok_count = results.iter().filter(|r| r.is_ok()).count();
+            let errs: Vec<_> = results
+                .iter()
+                .filter_map(|r| r.as_ref().err().map(|e| format!("{e:#}")))
+                .collect();
+            assert_eq!(
+                ok_count, 1,
+                "iter {iter}: expected exactly one winning import, got {ok_count} ok and errors {errs:?}"
+            );
+            assert!(
+                errs[0].contains("already installed"),
+                "iter {iter}: expected losing import to report already installed, got: {}",
+                errs[0]
+            );
+            let dir = super::models_dir(&state).join("race-model");
+            assert_eq!(
+                std::fs::read(dir.join("model.gguf")).unwrap(),
+                bytes,
+                "iter {iter}: winning model.gguf must survive losing import"
+            );
+            assert!(
+                dir.join("manifest.json").is_file(),
+                "iter {iter}: winning manifest.json must survive losing import"
+            );
+            assert!(
+                !dir.join("model.gguf.partial").exists(),
+                "iter {iter}: no partial file should remain"
+            );
         }
     }
 
