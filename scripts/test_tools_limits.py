@@ -1,15 +1,17 @@
 """Helper-tool loops keep their exact limits (#260): `python scripts/test_tools_limits.py`.
 
-The heavy dependencies (pypdfium2, numpy, onnxruntime, tokenizers, PIL) are replaced by stubs, so this runs on a bare Python.
+The heavy dependencies (pypdfium2, numpy, onnxruntime, PIL) are replaced by stubs, so this runs on a bare Python.
 """
 import importlib.util
+import json
+import subprocess
 import sys
 import unittest
 from pathlib import Path
 from unittest import mock
 
 TOOLS = Path(__file__).resolve().parents[1] / "tools"
-STUBS = ("pypdfium2", "pypdfium2.raw", "PIL", "numpy", "onnxruntime", "tokenizers")
+STUBS = ("pypdfium2", "pypdfium2.raw", "PIL", "numpy", "onnxruntime")
 
 
 def load(name):
@@ -97,6 +99,27 @@ class ExtractLimit(unittest.TestCase):
         with mock.patch.object(extract.ctypes, "byref", side_effect=lambda x: x):
             extract._inspect_page_objects(pdfium_c, "page", 1000.0)
         self.assertLessEqual(pdfium_c.FPDFPageObj_GetType.call_count, extract.MAX_FORM_VISITS)
+
+
+class ExtractEntryPoint(unittest.TestCase):
+    """The one-shot entry point must report a missing module in its JSON answer: the engine reads the error class to retry the
+    document later instead of marking it failed for good (#749). Without it the script dies with a traceback (#769)."""
+
+    def run_main(self, missing):
+        runner = (
+            "import runpy, sys\n"
+            f"for name in {missing!r}:\n"
+            "    sys.modules[name] = None\n"
+            "sys.argv = ['extract.py', 'missing.pdf']\n"
+            f"runpy.run_path({str(TOOLS / 'extract.py')!r}, run_name='__main__')\n"
+        )
+        return subprocess.run([sys.executable, "-I", "-c", runner], capture_output=True, text=True, timeout=60)
+
+    def test_missing_module_is_reported_not_raised(self):
+        proc = self.run_main(["pypdfium2", "pypdfium2.raw"])
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        answer = json.loads(proc.stdout)
+        self.assertEqual((answer["status"], answer["error"]), ("failed", "ModuleNotFoundError"))
 
 
 if __name__ == "__main__":

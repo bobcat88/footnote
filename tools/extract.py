@@ -114,6 +114,8 @@ def extract(path):
     import pypdfium2.raw as pdfium_c
     from PIL import Image
     import numpy as np
+    # Before any parsing or OCR: a missing package is retried on every scan, so it must fail cheaply.
+    versions = {n: importlib.metadata.version(n) for n in ['pypdfium2', 'rapidocr-onnxruntime', 'onnxruntime']}
     Image.MAX_IMAGE_PIXELS = MAX_PIXELS
     # A decompression-bomb warning (between 1x and 2x the limit) is an error too, never a silent decode.
     import warnings
@@ -201,30 +203,26 @@ def extract(path):
             if len(text) > MAX_CHARS:
                 raise ValueError('extracted text limit exceeded')
             pages = [{'page': 1, 'text': text}]
-    versions = {n: importlib.metadata.version(n) for n in ['pypdfium2', 'rapidocr-onnxruntime', 'onnxruntime']}
     return {'status': 'indexed' if any(p['text'].strip() for p in pages) else 'empty',
             'extractor': 'pdfium+rapidocr-v1:' + json.dumps(versions, sort_keys=True) + ';ocr_used=' + str(ocr_used) + ';empty_pages=' + json.dumps([p['page'] for p in pages if not p['text'].strip()]),
             'ocr_used': ocr_used, 'pages': pages}
 
 def _ort_exceptions():
-    """Collect onnxruntime pybind11 exception types (no shared OrtException base).
-
-    Never includes ImportError / ModuleNotFoundError.
-    """
+    """Collect onnxruntime pybind11 exception types (no shared OrtException base)."""
     mod = sys.modules.get('onnxruntime.capi.onnxruntime_pybind11_state')
     if mod is None:
         return ()
-    return tuple(
-        obj for obj in vars(mod).values()
-        if isinstance(obj, type)
-        and issubclass(obj, Exception)
-        and not issubclass(obj, ImportError)
-    )
+    return tuple(obj for obj in vars(mod).values() if isinstance(obj, type) and issubclass(obj, Exception))
 
 
 def _extract_exceptions():
-    """Return explicit exception types that extract() may raise (excluding ImportError)."""
+    """Return explicit exception types that extract() may raise.
+
+    ImportError stays in: the engine reads the exception class name from the JSON answer and retries the document later
+    instead of marking it failed for good (#749). An uncaught one only kills the script with a traceback.
+    """
     types = [
+        ImportError,
         OSError,
         ValueError,
         TypeError,
@@ -241,13 +239,13 @@ def _extract_exceptions():
     pdfium = sys.modules.get('pypdfium2')
     if pdfium is not None:
         err = getattr(pdfium, 'PdfiumError', None)
-        if isinstance(err, type) and issubclass(err, Exception) and not issubclass(err, ImportError):
+        if isinstance(err, type) and issubclass(err, Exception):
             types.append(err)
     pil_image = sys.modules.get('PIL.Image')
     if pil_image is not None:
         for name in ('UnidentifiedImageError', 'DecompressionBombError', 'DecompressionBombWarning'):
             err = getattr(pil_image, name, None)
-            if isinstance(err, type) and issubclass(err, Exception) and not issubclass(err, ImportError):
+            if isinstance(err, type) and issubclass(err, Exception):
                 types.append(err)
     return tuple(types)
 
