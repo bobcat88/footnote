@@ -317,7 +317,7 @@ pub fn active_public_memories(c: &Connection, ids: &[i64]) -> Result<Vec<Value>>
     if ids.is_empty() {
         return Ok(Vec::new());
     }
-    let guard = crate::scope::recall_guard(has_tags(c)?);
+    let guard = crate::scope::recall_guard_with_handoff(has_tags(c)?, has_handoff_context(c)?);
     let mut raw: Vec<(i64, String, String, String, String)> = Vec::new();
     hydrate_chunked(
         c,
@@ -402,7 +402,7 @@ pub fn prompt_tags(c: &Connection, prompt: &str) -> Result<Vec<String>> {
         "SELECT DISTINCT t.tag FROM memory_tags t JOIN memories m ON m.source_id=t.source_id
          JOIN sources s ON s.id=m.source_id WHERE {}
          AND t.tag NOT IN ({META_TAGS_SQL}) ORDER BY t.tag",
-        crate::scope::recall_where(ScopeFilter::Any, true)
+        crate::scope::recall_where_with_handoff(ScopeFilter::Any, true, has_handoff_context(c)?)
     ))?;
     let tags = s
         .query_map([], |r| r.get::<_, String>(0))?
@@ -685,7 +685,7 @@ pub fn candidate_pool_uncached(
     let mut s = c.prepare_cached(&format!(
         "SELECT m.source_id, c.id, m.observed_at, {by_tag}
          FROM memories m {join} sources s ON s.id=m.source_id LEFT JOIN chunks c ON c.source_id=s.id WHERE {}",
-        crate::scope::recall_where(filter, tagged)
+        crate::scope::recall_where_with_handoff(filter, tagged, has_handoff_context(c)?)
     ))?;
     let norm_scope = scope.map(normalize_scope);
     let mut bind_values: Vec<&dyn ToSql> = Vec::with_capacity(1 + tags.len().max(1));
@@ -892,6 +892,18 @@ fn retag_inner(
             "save a session handoff from its workspace with remember"
         );
     }
+    if remove.iter().any(|t| t == "handoff") {
+        let keyed = has_handoff_context(&tx)?
+            && tx.query_row(
+                "SELECT EXISTS(SELECT 1 FROM memory_handoff_context WHERE source_id=?1)",
+                [source],
+                |r| r.get::<_, bool>(0),
+            )?;
+        anyhow::ensure!(
+            !keyed,
+            "cannot remove the handoff tag from a thread-isolated handoff"
+        );
+    }
     tx.execute_batch(TAGS)?;
     ensure_candidate_generation(&tx)?;
     for t in remove {
@@ -1064,5 +1076,77 @@ mod tests {
         assert_eq!(out[0]["text"], "kept row");
         assert_eq!(out[0]["tags"], json!(["rust"]));
         assert_eq!(out[0]["origin"], Value::Null);
+    }
+
+    #[test]
+    fn retag_refuses_removing_handoff_from_keyed_handoff() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut c = footnote_search::store::open(&dir.path().join("mem.db"), true).unwrap();
+        let legacy = crate::write::remember_in_context(
+            &mut c,
+            &json!([{
+                "kind": "session",
+                "scope": "proj",
+                "observed_at": "2026-12-20",
+                "text": "Legacy unkeyed handoff for proj.",
+                "tags": ["handoff"]
+            }]),
+            &[],
+            "cli",
+            Some("proj"),
+            None,
+        )
+        .unwrap();
+        let legacy_id = legacy["stored"][0]["id"].as_i64().unwrap();
+
+        let keyed = crate::write::remember_in_context(
+            &mut c,
+            &json!([{
+                "kind": "session",
+                "scope": "proj",
+                "observed_at": "2026-12-21",
+                "text": "Keyed handoff for thread wt-a.",
+                "tags": ["handoff"]
+            }]),
+            &[],
+            "cli",
+            Some("proj"),
+            Some("wt-a"),
+        )
+        .unwrap();
+        let keyed_id = keyed["stored"][0]["id"].as_i64().unwrap();
+
+        let err = retag(&mut c, keyed_id, &[], &["handoff".into()], false).unwrap_err();
+        assert!(format!("{err:#}").contains("handoff"), "{err:#}");
+
+        // Even re-adding handoff in the same call must not bypass the remove guard.
+        let err_both = retag(
+            &mut c,
+            keyed_id,
+            &["handoff".into()],
+            &["handoff".into()],
+            false,
+        )
+        .unwrap_err();
+        assert!(format!("{err_both:#}").contains("handoff"), "{err_both:#}");
+
+        // Handoff tag and context remain intact on the keyed row.
+        assert_eq!(tags_of(&c, keyed_id).unwrap(), vec!["handoff"]);
+        let ctx: String = c
+            .query_row(
+                "SELECT h.context FROM memory_handoff_context h JOIN chunks ch ON ch.source_id=h.source_id WHERE ch.id=?1",
+                [keyed_id],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(ctx, "wt-a");
+
+        // Regular tags on a keyed handoff can still be updated via CLI.
+        let updated = retag(&mut c, keyed_id, &["deploy".into()], &[], false).unwrap();
+        assert_eq!(updated["tags"], json!(["deploy", "handoff"]));
+
+        // Removing handoff from a legacy unkeyed handoff (no memory_handoff_context row) still works via CLI.
+        let legacy_updated = retag(&mut c, legacy_id, &[], &["handoff".into()], false).unwrap();
+        assert_eq!(legacy_updated["tags"], json!([]));
     }
 }

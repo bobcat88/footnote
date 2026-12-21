@@ -45,13 +45,37 @@ pub(crate) fn live_where(scope: ScopeFilter<'_>) -> String {
 /// Automatic recall never ranks a handoff, even by explicit tag, anchor or association.
 /// Older stores without the optional tag table can still contain global session notes.
 pub(crate) fn recall_where(scope: ScopeFilter<'_>, tagged: bool) -> String {
-    format!("{}{}", live_where(scope), recall_guard(tagged))
+    recall_where_with_handoff(scope, tagged, false)
+}
+
+pub(crate) fn recall_where_with_handoff(
+    scope: ScopeFilter<'_>,
+    tagged: bool,
+    has_handoff_context: bool,
+) -> String {
+    format!(
+        "{}{}",
+        live_where(scope),
+        recall_guard_with_handoff(tagged, has_handoff_context)
+    )
 }
 
 pub(crate) fn recall_guard(tagged: bool) -> String {
+    recall_guard_with_handoff(tagged, false)
+}
+
+/// Like [`recall_guard`], also excluding any row present in `memory_handoff_context` when that table exists (#856).
+/// Callers that do not pass `has_handoff_context(c)?` keep using [`recall_guard`] so pre-#666 databases without the
+/// lazily-created table continue working read-only.
+pub(crate) fn recall_guard_with_handoff(tagged: bool, has_handoff_context: bool) -> String {
     let mut sql = format!(" AND (m.kind!='session' OR {MEMORY_SCOPE}!='global')");
     if tagged {
         sql.push_str(" AND NOT EXISTS(SELECT 1 FROM memory_tags ht WHERE ht.source_id=s.id AND ht.tag='handoff')");
+    }
+    if has_handoff_context {
+        sql.push_str(
+            " AND NOT EXISTS(SELECT 1 FROM memory_handoff_context hc WHERE hc.source_id=s.id)",
+        );
     }
     sql
 }
@@ -410,6 +434,52 @@ mod tests {
         assert_eq!(with["stored"], without["stored"]);
         let dedup = with["deduplicated"].as_array().map(Vec::len);
         assert_eq!(dedup, Some(2), "{with}");
+        Ok(())
+    }
+
+    #[test]
+    fn keyed_handoff_row_stays_excluded_even_without_handoff_tag() -> Result<()> {
+        let (_dir, mut c) = db()?;
+        let saved = crate::write::remember_in_context(
+            &mut c,
+            &json!([{
+                "kind": "session",
+                "scope": "proj",
+                "observed_at": "2026-12-21",
+                "text": "Private thread handoff mentions unicornword.",
+                "tags": ["handoff", "unicornword"]
+            }]),
+            &[],
+            "cli",
+            Some("proj"),
+            Some("wt-secret"),
+        )?;
+        let keyed_id = saved["stored"][0]["id"].as_i64().unwrap();
+        // Simulate a corrupted/bypassed row where the `handoff` tag disappeared but `memory_handoff_context` remains.
+        c.execute(
+            "DELETE FROM memory_tags WHERE source_id=(SELECT source_id FROM chunks WHERE id=?1) AND tag='handoff'",
+            [keyed_id],
+        )?;
+
+        assert!(
+            !crate::candidates(&c, Some("proj"), &[])?.contains(&keyed_id),
+            "candidates must exclude rows present in memory_handoff_context"
+        );
+        assert!(
+            crate::active_public_memories(&c, &[keyed_id])?.is_empty(),
+            "active_public_memories must exclude rows present in memory_handoff_context"
+        );
+        assert!(
+            !crate::prompt_tags(&c, "unicornword")?.contains(&"unicornword".to_string()),
+            "prompt_tags must exclude tags from rows present in memory_handoff_context"
+        );
+        // Legacy DBs with memory_tags but without memory_handoff_context must keep working.
+        c.execute_batch("DROP TABLE memory_handoff_context;")?;
+        assert!(!crate::has_handoff_context(&c)?);
+        let _ = crate::candidates(&c, Some("proj"), &[])?;
+        let _ = crate::active_public_memories(&c, &[keyed_id])?;
+        assert!(recall_guard_with_handoff(true, true).contains("memory_handoff_context"));
+        assert!(!recall_guard(true).contains("memory_handoff_context"));
         Ok(())
     }
 }

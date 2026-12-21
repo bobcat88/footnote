@@ -5,8 +5,8 @@ use crate::store_ops::ensure_write_tables;
 use crate::write::{SaveBatch, ensure_memory_db, parse_remember_item, post_commit_enrich};
 use crate::{
     ANCHORS, Connection, Context, MAX_TEXT, MEMORY_SCOPE, OptionalExtension, PathBuf, Result,
-    Value, anchor, anchors_for_ids, bail, has_table, json, lexical, live_memory_source, params,
-    retire, tags_of,
+    Value, anchor, anchors_for_ids, bail, has_handoff_context, has_table, json, lexical,
+    live_memory_source, params, retire, tags_of,
 };
 
 /// Reversible audit log for `--reanchor` operations (#86). Created on first write, like `memory_anchors`.
@@ -179,6 +179,16 @@ pub fn supersede_memory(
         |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
     )?;
     let tags = tags_of(&live, old_id)?;
+    let has_context = has_handoff_context(&live)?
+        && live.query_row(
+            "SELECT EXISTS(SELECT 1 FROM memory_handoff_context WHERE source_id=?1)",
+            [source],
+            |r| r.get::<_, bool>(0),
+        )?;
+    anyhow::ensure!(
+        !has_context && !tags.iter().any(|t| t == "handoff"),
+        "a handoff belongs to one thread and is not superseded"
+    );
     let today = crate::dates::current_utc_date();
     anyhow::ensure!(
         trimmed != old_text.trim(),
