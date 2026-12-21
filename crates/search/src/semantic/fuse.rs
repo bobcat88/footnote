@@ -209,15 +209,14 @@ impl Dense {
         } else {
             None
         };
+        let base_keys_sorted = mats.len() > 1 && m0.keys.windows(2).all(|w| w[0] < w[1]);
         for (mi, (m, qv)) in mats.iter().zip(qvecs).enumerate() {
             let (qi, q_scale) = quantize_query(qv);
             let sum_qi_simd = vnni_query_dot.map_or(0, |_| sum_i8_simd_prefix(&qi));
             let mut v = vec![f32::NAN; n];
             // Sorted unique keys fast-path: O(1) cursor on aligned/shifted layouts, galloping fallback for gaps,
             // and binary_search fallback if an out-of-order synthetic matrix is passed in tests (#206).
-            let cursor_mode = mi > 0
-                && m0.keys.windows(2).all(|w| w[0] < w[1])
-                && m.keys.windows(2).all(|w| w[0] < w[1]);
+            let cursor_mode = mi > 0 && base_keys_sorted && m.keys.windows(2).all(|w| w[0] < w[1]);
             let score_range = |start: usize, v_chunk: &mut [f32], valid_chunk: &mut [bool]| {
                 let mut cursor: Option<usize> = None;
                 for (offset, (out, ok)) in
@@ -1476,6 +1475,129 @@ mod tests {
                     );
                 }
             }
+        }
+    }
+
+    #[test]
+    fn scan_base_key_order_cases_808() {
+        fn matrix_for(keys: &[i64]) -> Arc<Matrix> {
+            let mut sigs = SigStore::default();
+            let sig: Arc<str> = Arc::from("s");
+            for _ in keys {
+                sigs.push(&sig);
+            }
+            Arc::new(Matrix {
+                dim: 1,
+                keys: keys.iter().map(|&id| (0, id)).collect(),
+                sigs,
+                scale: vec![1.0; keys.len()],
+                q: keys.iter().map(|&id| id as i8).collect(),
+            })
+        }
+        for base in [&[1, 2, 3, 4][..], &[3, 1, 4, 2][..]] {
+            for secondary in [
+                &[1, 2, 3, 4][..],
+                &[0, 1, 2, 3, 4][..],
+                &[1, 3, 4][..],
+                &[3, 1, 4, 2][..],
+            ] {
+                for count in 1..=3 {
+                    let mut mats = vec![matrix_for(base)];
+                    for _ in 1..count {
+                        mats.push(matrix_for(secondary));
+                    }
+                    let qvecs = vec![vec![1.0]; count];
+                    let got = Dense::scan_with_options(
+                        &mats,
+                        &qvecs,
+                        None,
+                        |_, _| true,
+                        dot_i8,
+                        usize::MAX,
+                        1,
+                    );
+                    // The old path uses binary_search whenever either key set is unsorted.
+                    let mut per_model = vec![vec![f32::NAN; base.len()]; count];
+                    let (qi, qs) = quantize_query(&qvecs[0]);
+                    for (i, &id) in base.iter().enumerate() {
+                        let indices: Option<Vec<usize>> = (0..count)
+                            .map(|mi| {
+                                if mi == 0 {
+                                    Some(i)
+                                } else {
+                                    mats[mi].keys.binary_search(&(0, id)).ok()
+                                }
+                            })
+                            .collect();
+                        if let Some(indices) = indices {
+                            for (mi, j) in indices.into_iter().enumerate() {
+                                per_model[mi][i] = dot_i8(&mats[mi].q[j..j + 1], &qi) as f32 * qs;
+                            }
+                        }
+                    }
+                    let expected = Dense::blend(DenseMeta::Matrix(Arc::clone(&mats[0])), per_model);
+                    assert_eq!(got.top(10), expected.top(10));
+                    for (a, b) in got
+                        .z
+                        .iter()
+                        .zip(&expected.z)
+                        .chain(got.cos.iter().zip(&expected.cos))
+                    {
+                        assert!(
+                            a.to_bits() == b.to_bits() || (a.is_nan() && b.is_nan()),
+                            "base={base:?} secondary={secondary:?} count={count}"
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    /// Measures the key-order validation portion of the scan, not the complete scan.
+    #[test]
+    #[ignore]
+    fn bench_base_key_order_808() {
+        use std::hint::black_box;
+        use std::time::Instant;
+        let keys: Vec<(u8, i64)> = (0..100_000).map(|i| (0, i)).collect();
+        let rounds = 200;
+        for count in 1..=3 {
+            let mut before = 0u128;
+            let mut after = 0u128;
+            for round in 0..rounds {
+                let run = |old: bool| {
+                    let start = Instant::now();
+                    if old {
+                        for mi in 0..count {
+                            black_box(
+                                mi > 0
+                                    && black_box(&keys).windows(2).all(|w| w[0] < w[1])
+                                    && black_box(&keys).windows(2).all(|w| w[0] < w[1]),
+                            );
+                        }
+                    } else {
+                        let sorted = count > 1 && black_box(&keys).windows(2).all(|w| w[0] < w[1]);
+                        for mi in 0..count {
+                            black_box(
+                                mi > 0
+                                    && sorted
+                                    && black_box(&keys).windows(2).all(|w| w[0] < w[1]),
+                            );
+                        }
+                    }
+                    start.elapsed().as_nanos()
+                };
+                if round % 2 == 0 {
+                    before += run(true);
+                    after += run(false);
+                } else {
+                    after += run(false);
+                    before += run(true);
+                }
+            }
+            println!(
+                "models={count} keys=100000 rounds={rounds} before_total_ns={before} after_total_ns={after}"
+            );
         }
     }
 
