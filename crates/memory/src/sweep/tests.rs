@@ -1452,3 +1452,106 @@ fn sweep_stale_anchors_multi_matches_reference_byte_for_byte() {
         );
     }
 }
+
+#[test]
+fn supersede_memory_refuses_keyed_and_legacy_handoffs() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut c = footnote_search::store::open(&dir.path().join("mem.db"), true).unwrap();
+    let legacy = crate::write::remember_in_context(
+        &mut c,
+        &json!([{
+            "kind": "session",
+            "scope": "proj",
+            "observed_at": "2026-12-20",
+            "text": "Legacy unkeyed handoff for proj.",
+            "tags": ["handoff"]
+        }]),
+        &[],
+        "cli",
+        Some("proj"),
+        None,
+    )
+    .unwrap();
+    let legacy_id = legacy["stored"][0]["id"].as_i64().unwrap();
+
+    let keyed = crate::write::remember_in_context(
+        &mut c,
+        &json!([{
+            "kind": "session",
+            "scope": "proj",
+            "observed_at": "2026-12-21",
+            "text": "Keyed handoff for thread wt-a.",
+            "tags": ["handoff"]
+        }]),
+        &[],
+        "cli",
+        Some("proj"),
+        Some("wt-a"),
+    )
+    .unwrap();
+    let keyed_id = keyed["stored"][0]["id"].as_i64().unwrap();
+
+    let stripped = crate::write::remember_in_context(
+        &mut c,
+        &json!([{
+            "kind": "session",
+            "scope": "proj",
+            "observed_at": "2026-12-21",
+            "text": "Keyed row whose handoff tag was stripped.",
+            "tags": ["handoff"]
+        }]),
+        &[],
+        "cli",
+        Some("proj"),
+        Some("wt-b"),
+    )
+    .unwrap();
+    let stripped_id = stripped["stored"][0]["id"].as_i64().unwrap();
+    c.execute(
+        "DELETE FROM memory_tags WHERE source_id=(SELECT source_id FROM chunks WHERE id=?1) AND tag='handoff'",
+        [stripped_id],
+    )
+    .unwrap();
+
+    // Keyed, legacy unkeyed, and tag-stripped keyed rows must all be refused.
+    for (label, id) in [
+        ("keyed", keyed_id),
+        ("legacy", legacy_id),
+        ("stripped", stripped_id),
+    ] {
+        let err = supersede_memory(
+            &mut c,
+            id,
+            &format!("Replacement text for {label} handoff."),
+            None,
+            &[],
+        )
+        .unwrap_err();
+        assert!(
+            format!("{err:#}").contains("handoff"),
+            "{label}: unexpected error {err:#}"
+        );
+    }
+
+    // All three original rows stay indexed, and keyed rows retain memory_handoff_context.
+    for id in [legacy_id, keyed_id, stripped_id] {
+        let status: String = c
+            .query_row(
+                "SELECT s.status FROM sources s JOIN chunks ch ON ch.source_id=s.id WHERE ch.id=?1",
+                [id],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(status, "indexed", "id={id} should remain indexed");
+    }
+    for (id, expected) in [(keyed_id, "wt-a"), (stripped_id, "wt-b")] {
+        let ctx: String = c
+            .query_row(
+                "SELECT h.context FROM memory_handoff_context h JOIN chunks ch ON ch.source_id=h.source_id WHERE ch.id=?1",
+                [id],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(ctx, expected);
+    }
+}
