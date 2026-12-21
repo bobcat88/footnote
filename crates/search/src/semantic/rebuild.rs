@@ -764,16 +764,38 @@ impl ModelSyncPlan {
                 .filter(|(_, _, _, ok)| *ok)
                 .map(|(_, sig, _, _)| sig.as_str())
                 .collect();
-            let lookup = cache.get_batch(&self.identity, helper, self.dim, &lookup_keys);
+            let mut lookup = cache.get_batch(&self.identity, helper, self.dim, &lookup_keys);
+            drop(lookup_keys);
             if let Some(err) = lookup.error {
                 eprintln!("embedding cache lookup failed, re-encoding chunks: {err}");
             }
-            for (id, signature, text, cacheable) in unmatched {
-                if cacheable && let Some(vector) = lookup.hits.get(&signature) {
+            let is_last: Vec<bool> = if lookup.hits.is_empty() {
+                Vec::new()
+            } else {
+                let mut seen: HashSet<&str> = HashSet::with_capacity(lookup.hits.len());
+                let mut last = vec![false; unmatched.len()];
+                for (i, (_, sig, _, cacheable)) in unmatched.iter().enumerate().rev() {
+                    if *cacheable && lookup.hits.contains_key(sig.as_str()) && seen.insert(sig) {
+                        last[i] = true;
+                    }
+                }
+                last
+            };
+            for (i, (id, signature, text, cacheable)) in unmatched.into_iter().enumerate() {
+                let vector = if cacheable && !lookup.hits.is_empty() {
+                    if is_last[i] {
+                        lookup.hits.remove(&signature)
+                    } else {
+                        lookup.hits.get(&signature).cloned()
+                    }
+                } else {
+                    None
+                };
+                if let Some(vector) = vector {
                     if let Some(meta) = journal_meta.as_deref_mut() {
                         meta.record_cache_hit(id);
                     }
-                    self.reused_copies.push((id, signature, vector.clone()));
+                    self.reused_copies.push((id, signature, vector));
                     self.reused += 1;
                     self.cache_hits += 1;
                 } else {
@@ -2868,5 +2890,172 @@ mod tests {
             sql.contains("json_each"),
             "prepare_shortlist must use json_each to avoid statement cache churn: {sql}"
         );
+    }
+
+    #[test]
+    fn take_unmatched_moves_last_hit_and_preserves_duplicates_and_order() {
+        let dir = tempfile::tempdir().unwrap();
+        let cache = crate::embed_cache::EmbedCache::open(
+            &dir.path().join("cache.sqlite"),
+            crate::embed_cache::CacheConfig::default(),
+        )
+        .unwrap();
+        let identity = "model-parity".to_owned();
+        let helper = "helper-v1";
+        let dim = 4;
+        let to_blob = |xs: &[f32]| -> Vec<u8> {
+            let max = xs.iter().fold(0.0f32, |m, x| m.max(x.abs()));
+            let scale = max / 127.0;
+            let mut b = Vec::with_capacity(4 + xs.len());
+            b.extend_from_slice(&scale.to_le_bytes());
+            let qs: Vec<i8> = xs
+                .iter()
+                .map(|&x| (x / scale).round().clamp(-127.0, 127.0) as i8)
+                .collect();
+            let norm = qs
+                .iter()
+                .map(|&x| (x as f32) * (x as f32))
+                .sum::<f32>()
+                .sqrt();
+            let unit_scale = 1.0 / norm;
+            b[..4].copy_from_slice(&unit_scale.to_le_bytes());
+            b.extend(qs.into_iter().map(|q| q as u8));
+            b
+        };
+        let vec_a = to_blob(&[1.0, 2.0, 3.0, 4.0]);
+        let vec_b = to_blob(&[5.0, 6.0, 7.0, 8.0]);
+        let written = cache
+            .put_batch(
+                &identity,
+                helper,
+                dim,
+                &[("sig-a", vec_a.as_slice()), ("sig-b", vec_b.as_slice())],
+            )
+            .unwrap();
+        assert_eq!(written, 2);
+
+        let unmatched = vec![
+            (1, "sig-a".to_owned(), "a1".to_owned(), true),
+            (2, "sig-miss".to_owned(), "m".to_owned(), true),
+            (3, "sig-b".to_owned(), "b1".to_owned(), true),
+            (4, "sig-a".to_owned(), "a2".to_owned(), true),
+            (5, "sig-uncache".to_owned(), "u".to_owned(), false),
+            (6, "sig-a".to_owned(), "a3".to_owned(), true),
+        ];
+        let mut plan = ModelSyncPlan {
+            identity,
+            manifest: String::new(),
+            dim,
+            need_model_reset: false,
+            sig_updates: Vec::new(),
+            reused_copies: Vec::new(),
+            removals: Vec::new(),
+            pending: Vec::new(),
+            total: unmatched.len(),
+            reused: 0,
+            cache_hits: 0,
+            cache_misses: 0,
+        };
+        plan.take_unmatched(unmatched, Some(&cache), helper, None);
+
+        assert_eq!(plan.reused, 4);
+        assert_eq!(plan.cache_hits, 4);
+        assert_eq!(plan.cache_misses, 1);
+        assert_eq!(
+            plan.reused_copies,
+            vec![
+                (1, "sig-a".to_owned(), vec_a.clone()),
+                (3, "sig-b".to_owned(), vec_b),
+                (4, "sig-a".to_owned(), vec_a.clone()),
+                (6, "sig-a".to_owned(), vec_a),
+            ]
+        );
+        let pending_ids: Vec<(i64, &str, bool)> = plan
+            .pending
+            .iter()
+            .map(|p| (p.id, p.signature.as_str(), p.cacheable))
+            .collect();
+        assert_eq!(
+            pending_ids,
+            vec![(2, "sig-miss", true), (5, "sig-uncache", false)]
+        );
+    }
+
+    #[test]
+    #[ignore = "benchmark; run with --release -- --ignored --nocapture"]
+    fn bench_take_unmatched_warm_cache() {
+        let dir = tempfile::tempdir().unwrap();
+        let cache = crate::embed_cache::EmbedCache::open(
+            &dir.path().join("bench-cache.sqlite"),
+            crate::embed_cache::CacheConfig::default(),
+        )
+        .unwrap();
+        let identity = "model-bench".to_owned();
+        let helper = "helper-v1";
+        let dim = 768usize;
+        let vec_bytes = 4 + dim;
+        let n = 4000usize;
+        let iters = 5usize;
+
+        let make_unmatched = |unique: bool| -> Vec<UnmatchedChunk> {
+            (0..n)
+                .map(|i| {
+                    let k = if unique { i } else { i % (n / 2) };
+                    (i as i64, format!("sig-{k:06}"), String::new(), true)
+                })
+                .collect()
+        };
+
+        let entries: Vec<(String, Vec<u8>)> = (0..n)
+            .map(|i| {
+                let mut blob = Vec::with_capacity(vec_bytes);
+                blob.extend_from_slice(&(1.0f32 / 100.0).to_le_bytes());
+                blob.resize(vec_bytes, 0);
+                blob[4 + (i % dim)] = 100;
+                (format!("sig-{i:06}"), blob)
+            })
+            .collect();
+        let entry_refs: Vec<(&str, &[u8])> = entries
+            .iter()
+            .map(|(k, v)| (k.as_str(), v.as_slice()))
+            .collect();
+        cache
+            .put_batch(&identity, helper, dim, &entry_refs)
+            .unwrap();
+
+        for (label, unique) in [("unique", true), ("repeated-50pct", false)] {
+            let mut total_ms = 0.0f64;
+            let mut copies_bytes = 0usize;
+            for _ in 0..iters {
+                let unmatched = make_unmatched(unique);
+                let unique_sigs = if unique { n } else { n / 2 };
+                copies_bytes = (n - unique_sigs) * vec_bytes;
+                let mut plan = ModelSyncPlan {
+                    identity: identity.clone(),
+                    manifest: String::new(),
+                    dim,
+                    need_model_reset: false,
+                    sig_updates: Vec::new(),
+                    reused_copies: Vec::with_capacity(n),
+                    removals: Vec::new(),
+                    pending: Vec::new(),
+                    total: n,
+                    reused: 0,
+                    cache_hits: 0,
+                    cache_misses: 0,
+                };
+                let t0 = std::time::Instant::now();
+                plan.take_unmatched(unmatched, Some(&cache), helper, None);
+                total_ms += t0.elapsed().as_secs_f64() * 1000.0;
+                assert_eq!(plan.cache_hits, n);
+            }
+            let clone_all_bytes = n * vec_bytes;
+            println!(
+                "bench_take_unmatched_warm_cache[{label}]: avg={:.2}ms (n={n}, dim={dim}), copied={}B vs clone_all={}B",
+                total_ms / iters as f64,
+                copies_bytes,
+                clone_all_bytes,
+            );
+        }
     }
 }
