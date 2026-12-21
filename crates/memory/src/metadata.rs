@@ -220,12 +220,15 @@ fn origins_for_ids_unchecked(c: &Connection, ids: &[i64]) -> Result<HashMap<i64,
 }
 
 /// Tags and origins of a set of memories, loaded in batches, and the memory JSON results share.
+/// `Default` is the empty set: rows built from it carry no tags and no origin.
+#[derive(Default)]
 pub struct Hydrated {
-    pub tags: HashMap<i64, Vec<String>>,
-    pub origins: HashMap<i64, String>,
+    pub(crate) tags: HashMap<i64, Vec<String>>,
+    pub(crate) origins: HashMap<i64, String>,
 }
 
 impl Hydrated {
+    /// An origin is only shown, so a failed origin lookup keeps the tags, which rank `locked` and `binding` rules.
     pub fn load(c: &Connection, ids: &[i64]) -> Result<Self> {
         if ids.is_empty() {
             return Ok(Self {
@@ -241,14 +244,14 @@ impl Hydrated {
                 HashMap::new()
             },
             origins: if has_o {
-                origins_for_ids_unchecked(c, ids)?
+                origins_for_ids_unchecked(c, ids).unwrap_or_default()
             } else {
                 HashMap::new()
             },
         })
     }
 
-    pub fn tags(&self, id: i64) -> Vec<String> {
+    pub(crate) fn tags(&self, id: i64) -> Vec<String> {
         self.tags.get(&id).cloned().unwrap_or_default()
     }
 
@@ -266,7 +269,7 @@ impl Hydrated {
     }
 
     /// Add `tags` and `origin` to a row that already holds its `id`.
-    pub fn attach(&self, row: &mut Value) {
+    pub(crate) fn attach(&self, row: &mut Value) {
         let id = row["id"].as_i64().unwrap_or(0);
         row["tags"] = json!(self.tags(id));
         row["origin"] = json!(self.origins.get(&id).cloned());
@@ -279,7 +282,6 @@ pub(crate) struct MemoryMeta {
     pub(crate) scope: String,
     pub(crate) observed_at: String,
     pub(crate) session: Option<String>,
-    pub(crate) supersedes: Option<i64>,
 }
 
 /// Build a `CROSS JOIN`-pinned live-chunk hydration query keyed on `chunks c` primary key.
@@ -302,7 +304,7 @@ pub(crate) fn live_chunks_by_ids_sql(
 
 fn metadata_for_ids_sql(ph: &str) -> String {
     live_chunks_by_ids_sql(
-        &format!("c.id, m.kind, {MEMORY_SCOPE}, m.observed_at, m.session, m.supersedes"),
+        &format!("c.id, m.kind, {MEMORY_SCOPE}, m.observed_at, m.session"),
         ph,
         ScopeFilter::Any,
         "",
@@ -337,7 +339,8 @@ pub fn active_public_memories(c: &Connection, ids: &[i64]) -> Result<Vec<Value>>
     raw.sort_by(|a, b| b.3.cmp(&a.3).then_with(|| b.0.cmp(&a.0)));
     raw.dedup_by_key(|r| r.0);
     let found_ids: Vec<i64> = raw.iter().map(|r| r.0).collect();
-    let hydrated = Hydrated::load(c, &found_ids)?;
+    // A failed tag/origin lookup (e.g. SQLITE_BUSY) keeps the rows, without tags or origin.
+    let hydrated = Hydrated::load(c, &found_ids).unwrap_or_default();
     Ok(raw
         .into_iter()
         .map(|(id, kind, scope, observed_at, text)| {
@@ -360,7 +363,6 @@ pub(crate) fn metadata_for_ids(c: &Connection, ids: &[i64]) -> Result<HashMap<i6
                 scope: r.get(2)?,
                 observed_at: r.get(3)?,
                 session: r.get(4)?,
-                supersedes: r.get(5)?,
             },
         );
         Ok(())
@@ -1033,5 +1035,34 @@ mod tests {
         assert_eq!(out[1]["text"], "older public");
         assert_eq!(out[1]["origin"], "mcp");
         assert_eq!(out[1]["tags"], json!(["rust"]));
+    }
+
+    #[test]
+    fn active_public_memories_keeps_rows_when_hydration_fails() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut c = footnote_search::store::open(&dir.path().join("mem.db"), true).unwrap();
+        let saved = crate::write::remember(
+            &mut c,
+            &json!([
+                {"kind": "fact", "scope": "proj", "observed_at": "2026-12-01", "text": "kept row", "tags": ["rust"]},
+            ]),
+            &[],
+            "mcp",
+        )
+        .unwrap();
+        let ids: Vec<i64> = saved["stored"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|r| r["id"].as_i64().unwrap())
+            .collect();
+        // The table stays, so the origin lookup runs and fails, as a locked or broken read would.
+        c.execute_batch("ALTER TABLE memory_origin RENAME COLUMN origin TO origin_gone")
+            .unwrap();
+        let out = active_public_memories(&c, &ids).unwrap();
+        assert_eq!(out.len(), 1, "rows must survive a failed tag/origin lookup");
+        assert_eq!(out[0]["text"], "kept row");
+        assert_eq!(out[0]["tags"], json!(["rust"]));
+        assert_eq!(out[0]["origin"], Value::Null);
     }
 }

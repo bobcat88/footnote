@@ -227,7 +227,8 @@ pub fn list(
         .query_map(rusqlite::params_from_iter(list_params), row)?
         .collect::<rusqlite::Result<_>>()?;
     let list_ids: Vec<i64> = memories.iter().filter_map(|m| m["id"].as_i64()).collect();
-    let hydrated = Hydrated::load(c, &list_ids)?;
+    // A failed tag/origin lookup (e.g. SQLITE_BUSY) keeps the rows, without tags or origin.
+    let hydrated = Hydrated::load(c, &list_ids).unwrap_or_default();
     for m in &mut memories {
         hydrated.attach(m);
     }
@@ -388,5 +389,30 @@ mod tests {
             res["unchanged"].as_array().unwrap().is_empty(),
             "duplicate input id must not be double-reported in unchanged: {res:?}"
         );
+    }
+
+    #[test]
+    fn list_keeps_rows_when_hydration_fails() {
+        let (_dir, mut c) = test_db();
+        crate::remember(
+            &mut c,
+            &json!([{"kind": "fact", "scope": "alpha", "text": "listed row", "observed_at": "2026-01-01", "tags": ["rust"]}]),
+            &[],
+            "mcp",
+        )
+        .unwrap();
+        // The table stays, so the origin lookup runs and fails, as a locked or broken read would.
+        c.execute_batch("ALTER TABLE memory_origin RENAME COLUMN origin TO origin_gone")
+            .unwrap();
+        let listed = list(&c, Some("alpha"), None, 10, 0).unwrap();
+        let mems = listed["memories"].as_array().unwrap();
+        assert_eq!(
+            mems.len(),
+            1,
+            "rows must survive a failed tag/origin lookup: {listed}"
+        );
+        assert_eq!(mems[0]["text"], "listed row");
+        assert_eq!(mems[0]["tags"], json!(["rust"]));
+        assert!(mems[0]["origin"].is_null());
     }
 }

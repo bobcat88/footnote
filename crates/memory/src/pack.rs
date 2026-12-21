@@ -202,6 +202,9 @@ struct PackAccumulator {
     selected_handoff: Option<i64>,
 }
 
+/// Compact mode caps the binding preferences of one pack at this many characters.
+const COMPACT_BINDING_CHARS: usize = 800;
+
 impl PackAccumulator {
     fn new(mode: PackMode, max_chars: usize, limit: usize, selected_handoff: Option<i64>) -> Self {
         Self {
@@ -221,6 +224,16 @@ impl PackAccumulator {
         self.out.len() >= self.limit || self.used >= self.max_chars
     }
 
+    fn is_binding(&self, kind: &str) -> bool {
+        self.mode == PackMode::Compact && kind == "preference"
+    }
+
+    /// Whether `n` more characters fit the pack budget and, for a binding preference, the compact binding budget.
+    fn fits(&self, is_binding: bool, n: usize) -> bool {
+        n <= self.max_chars - self.used
+            && (!is_binding || self.binding_chars + n <= COMPACT_BINDING_CHARS)
+    }
+
     fn try_push(
         &mut self,
         id: i64,
@@ -228,10 +241,8 @@ impl PackAccumulator {
         text_chars: usize,
         value: impl FnOnce() -> Result<Value>,
     ) -> Result<bool> {
-        let is_binding = self.mode == PackMode::Compact && kind == "preference";
-        if text_chars > self.max_chars - self.used
-            || (is_binding && self.binding_chars + text_chars > 800)
-        {
+        let is_binding = self.is_binding(kind);
+        if !self.fits(is_binding, text_chars) {
             self.truncated = true;
             return Ok(false);
         }
@@ -253,8 +264,8 @@ impl PackAccumulator {
         }
         let id = handoff["id"].as_i64().context("pack memory has no id")?;
         let n = handoff["text"].as_str().map_or(0, |t| t.chars().count());
-        let is_binding = self.mode == PackMode::Compact && handoff["kind"] == "preference";
-        if n <= self.max_chars - self.used && (!is_binding || self.binding_chars + n <= 800) {
+        let is_binding = self.is_binding(handoff["kind"].as_str().unwrap_or_default());
+        if self.fits(is_binding, n) {
             if is_binding {
                 self.binding_chars += n;
             }
@@ -269,13 +280,13 @@ impl PackAccumulator {
         Ok(())
     }
 
-    fn hydrate(&mut self, c: &Connection) -> Result<()> {
+    fn hydrate(&mut self, c: &Connection) {
         let pack_ids: Vec<i64> = self.out.iter().filter_map(|v| v["id"].as_i64()).collect();
-        let hydrated = Hydrated::load(c, &pack_ids)?;
+        // A failed tag/origin lookup (e.g. SQLITE_BUSY) keeps the rows, without tags or origin.
+        let hydrated = Hydrated::load(c, &pack_ids).unwrap_or_default();
         for v in &mut self.out {
             hydrated.attach(v);
         }
-        Ok(())
     }
 }
 
@@ -452,7 +463,7 @@ fn build_pack(
             break;
         }
     }
-    acc.hydrate(c)?;
+    acc.hydrate(c);
     Ok((
         json!({"kind": "memory_pack", "mode": name, "project": project, "chars": acc.used, "memories": acc.out,
                "truncated": acc.truncated,
@@ -502,7 +513,7 @@ mod tests {
             .filter(|m| m["kind"] == "preference")
             .map(|m| m["text"].as_str().unwrap().chars().count())
             .sum();
-        assert!(binding_chars <= 800);
+        assert!(binding_chars <= COMPACT_BINDING_CHARS);
 
         // Limit = 1 stops after handoff.
         let (pack_lim, _) =
@@ -1043,6 +1054,46 @@ mod tests {
         assert_eq!(limited["memories"].as_array().unwrap().len(), 1);
         assert_eq!(limited["truncated"], true, "{limited}");
 
+        Ok(())
+    }
+
+    #[test]
+    fn startup_pack_keeps_rows_when_hydration_fails() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let mut c = footnote_search::store::open(&dir.path().join("mem.db"), true)?;
+        let today = "2026-12-03";
+        remember(
+            &mut c,
+            &json!([
+                {"kind": "preference", "scope": "global", "text": "use strict mode", "observed_at": today, "tags": ["binding"]},
+                {"kind": "fact", "scope": "proj", "text": "db uses wal", "observed_at": today, "tags": ["locked", "db"]},
+            ]),
+            &[],
+            "cli",
+        )?;
+        // The table stays, so the origin lookup runs and fails, as a locked or broken read would.
+        c.execute_batch("ALTER TABLE memory_origin RENAME COLUMN origin TO origin_gone")?;
+        let (pack, _) = startup_pack_for_worktree(
+            &c,
+            Some("proj"),
+            None,
+            4000,
+            10,
+            "2026-12-01",
+            today,
+            PackMode::Full,
+        )?;
+        let mems = pack["memories"].as_array().unwrap();
+        assert_eq!(
+            mems.len(),
+            2,
+            "rows must survive a failed tag/origin lookup: {pack}"
+        );
+        assert!(
+            mems.iter()
+                .all(|m| m["tags"] != json!([]) && m["origin"].is_null()),
+            "{pack}"
+        );
         Ok(())
     }
 }
