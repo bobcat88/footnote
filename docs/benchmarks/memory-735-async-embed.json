@@ -1,0 +1,141 @@
+{
+  "benchmark": "memory-735-async-embed",
+  "environment": {
+    "arch": "x86_64",
+    "build_profile": "debug",
+    "logical_cpus": 24,
+    "os": "windows"
+  },
+  "issue": 735,
+  "methodology": {
+    "kind": "synthetic_local",
+    "note": "Deterministic local SQLite benchmark using 384-dim quantized vectors. Pure overhead (0ms) isolates SQLite/FTS5/queue cost; simulated_encoder_15ms adds a calibrated 15ms sleep per uncached encode job to model local CPU embedding latency without external model downloads.",
+    "operations_per_trial": 30,
+    "seeded_memories": 40,
+    "vector_dim": 384
+  },
+  "restart_recovery": {
+    "reclaim_latency_ms": 0.122,
+    "reclaimed_rows": 6,
+    "reclaimed_terminal_failed": 1,
+    "requeued_and_completed": 5,
+    "simulated_inflight_rows": 6
+  },
+  "retry_and_backoff": {
+    "backoff_sequence_secs": [
+      2,
+      4,
+      8
+    ],
+    "completed": 19,
+    "jobs": 20,
+    "max_attempts": 3,
+    "retries_executed": 6,
+    "retry_rate": 0.3,
+    "terminal_failed": 1,
+    "terminal_failure_rate": 0.05
+  },
+  "supersession_and_recurrence_parity": {
+    "async_hint_chunks": 2,
+    "async_recurrence_rows": 4,
+    "mismatches": 0,
+    "models": [
+      "m1",
+      "m2"
+    ],
+    "parity_ok": true,
+    "replay_existing_count": 6,
+    "replay_incoming_count": 3,
+    "sync_hint_chunks": 2,
+    "sync_recurrence_rows": 4
+  },
+  "sync_default_table_absent": true,
+  "trials": {
+    "pure_overhead": {
+      "async_save_latency": {
+        "count": 30,
+        "max_ms": 143.071,
+        "mean_ms": 95.681,
+        "min_ms": 71.63,
+        "p50_ms": 85.729,
+        "p95_ms": 129.729,
+        "p99_ms": 143.071
+      },
+      "lexical_read_after_write": {
+        "count": 30,
+        "max_ms": 2.14,
+        "mean_ms": 1.072,
+        "min_ms": 0.719,
+        "p50_ms": 1.089,
+        "p95_ms": 1.441,
+        "p99_ms": 2.14
+      },
+      "operations": 30,
+      "pending_after_drain": 0,
+      "queue_drain_lag": {
+        "count": 30,
+        "max_ms": 2830.471,
+        "mean_ms": 1473.868,
+        "min_ms": 41.669,
+        "p50_ms": 1522.521,
+        "p95_ms": 2751.878,
+        "p99_ms": 2830.471
+      },
+      "save_latency_speedup_p50": 0.94,
+      "save_latency_speedup_p95": 0.97,
+      "simulated_encoder_delay_ms": 0,
+      "sync_save_latency": {
+        "count": 30,
+        "max_ms": 156.445,
+        "mean_ms": 95.497,
+        "min_ms": 71.714,
+        "p50_ms": 80.595,
+        "p95_ms": 126.331,
+        "p99_ms": 156.445
+      }
+    },
+    "simulated_encoder_15ms": {
+      "async_save_latency": {
+        "count": 30,
+        "max_ms": 132.461,
+        "mean_ms": 92.568,
+        "min_ms": 70.983,
+        "p50_ms": 79.704,
+        "p95_ms": 126.167,
+        "p99_ms": 132.461
+      },
+      "lexical_read_after_write": {
+        "count": 30,
+        "max_ms": 1.433,
+        "mean_ms": 0.97,
+        "min_ms": 0.7,
+        "p50_ms": 0.966,
+        "p95_ms": 1.262,
+        "p99_ms": 1.433
+      },
+      "operations": 30,
+      "pending_after_drain": 0,
+      "queue_drain_lag": {
+        "count": 30,
+        "max_ms": 2749.277,
+        "mean_ms": 1644.984,
+        "min_ms": 508.043,
+        "p50_ms": 1670.544,
+        "p95_ms": 2685.685,
+        "p99_ms": 2749.277
+      },
+      "save_latency_speedup_p50": 1.19,
+      "save_latency_speedup_p95": 1.15,
+      "simulated_encoder_delay_ms": 15,
+      "sync_save_latency": {
+        "count": 30,
+        "max_ms": 177.468,
+        "mean_ms": 109.622,
+        "min_ms": 88.579,
+        "p50_ms": 95.163,
+        "p95_ms": 145.721,
+        "p99_ms": 177.468
+      }
+    }
+  }
+}
