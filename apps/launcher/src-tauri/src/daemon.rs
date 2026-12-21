@@ -15,8 +15,8 @@ use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::io::{BufRead, BufReader, Read, Write};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::mpsc;
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Arc, mpsc};
 use std::time::{Duration, Instant};
 
 /// The reads the engine's daemon answers (`WINDOW_READS` in `src/app.rs`); an exact list, never a pattern.
@@ -39,6 +39,8 @@ const EXCHANGE_TIMEOUT: Duration = Duration::from_millis(2_000);
 const BUSY_RETRY: Duration = Duration::from_millis(150);
 /// After a daemon that answered wrongly or too slowly, spawn for this long instead of waiting on it again.
 const BACKOFF: Duration = Duration::from_secs(30);
+/// Cap on simultaneous daemon reader threads so a silent Windows pipe cannot accumulate detached readers.
+const MAX_IN_FLIGHT_READS: usize = 4;
 /// Replies are JSON of at most a few hundred KB; this only stops a runaway peer.
 const MAX_REPLY: u64 = 16 << 20;
 /// The endpoint and token files hold one short line each.
@@ -72,6 +74,70 @@ static EPOCH: std::sync::OnceLock<Instant> = std::sync::OnceLock::new();
 static SKIP_UNTIL_MS: AtomicU64 = AtomicU64::new(0);
 /// Separate backoff for slow full `projects` scans so a slow git walk does not pause fast reads (#764).
 static PROJECTS_SKIP_UNTIL_MS: AtomicU64 = AtomicU64::new(0);
+/// Number of currently running daemon reader threads (released only when each thread exits).
+static IN_FLIGHT_READS: AtomicUsize = AtomicUsize::new(0);
+
+fn try_acquire_slot(counter: &AtomicUsize, limit: usize) -> bool {
+    counter
+        .try_update(Ordering::AcqRel, Ordering::Acquire, |n| {
+            (n < limit).then_some(n + 1)
+        })
+        .is_ok()
+}
+
+struct InFlightGuard(&'static AtomicUsize);
+
+impl Drop for InFlightGuard {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
+/// Coordinates cancelling an in-flight Windows pipe read when the caller times out.
+///
+/// The mutex ensures `CancelIoEx` never observes a closed or reused handle: the worker
+/// clears the handle under the lock before dropping its `Pipe`.
+#[derive(Default)]
+struct PipeCancel {
+    #[cfg(windows)]
+    handle: std::sync::Mutex<Option<isize>>,
+}
+
+impl PipeCancel {
+    #[cfg(windows)]
+    fn cancel(&self) {
+        let Ok(guard) = self.handle.lock() else {
+            return;
+        };
+        if let Some(raw) = *guard {
+            unsafe extern "system" {
+                fn CancelIoEx(
+                    h_file: *mut std::ffi::c_void,
+                    lp_overlapped: *mut std::ffi::c_void,
+                ) -> i32;
+            }
+            // SAFETY: `raw` is a live, open pipe handle owned by the worker thread, which
+            // clears `self.handle` under this mutex before closing the handle. Passing a
+            // null `lp_overlapped` asks Windows to cancel all pending I/O on that handle.
+            let _ = unsafe { CancelIoEx(raw as *mut std::ffi::c_void, std::ptr::null_mut()) };
+        }
+    }
+
+    #[cfg(not(windows))]
+    fn cancel(&self) {}
+}
+
+#[cfg(windows)]
+struct PipeCancelGuard<'a>(&'a PipeCancel);
+
+#[cfg(windows)]
+impl Drop for PipeCancelGuard<'_> {
+    fn drop(&mut self) {
+        if let Ok(mut guard) = self.0.handle.lock() {
+            *guard = None;
+        }
+    }
+}
 
 fn skip_slot(args: &[String]) -> &'static AtomicU64 {
     if args.len() == 1 && args[0] == "projects" {
@@ -132,14 +198,31 @@ fn read_in(state: &Path, args: &[String]) -> Option<Reply> {
     if !valid_endpoint(&endpoint) || token.len() < 32 {
         return None;
     }
+    if !try_acquire_slot(&IN_FLIGHT_READS, MAX_IN_FLIGHT_READS) {
+        return None;
+    }
     let (state, args) = (state.to_path_buf(), args.to_vec());
     let (tx, rx) = mpsc::channel();
+    let cancel = Arc::new(PipeCancel::default());
+    let worker_cancel = Arc::clone(&cancel);
     // The pipe has no read timeout on Windows: a daemon that stops answering must not stall the window, so the exchange
-    // runs on its own thread and is abandoned (it ends when the daemon answers or the pipe closes) once it is too slow.
-    std::thread::spawn(move || {
-        let _ = tx.send(exchange(&state, &endpoint, &token, &args));
-    });
-    settle(rx.recv_timeout(EXCHANGE_TIMEOUT), skip_until)
+    // runs on a bounded worker thread; on timeout we cancel pending pipe I/O and keep the slot until the thread exits.
+    if std::thread::Builder::new()
+        .name("daemon-read".into())
+        .spawn(move || {
+            let _guard = InFlightGuard(&IN_FLIGHT_READS);
+            let _ = tx.send(exchange(&state, &endpoint, &token, &args, &worker_cancel));
+        })
+        .is_err()
+    {
+        IN_FLIGHT_READS.fetch_sub(1, Ordering::AcqRel);
+        return None;
+    }
+    let outcome = rx.recv_timeout(EXCHANGE_TIMEOUT);
+    if matches!(outcome, Err(mpsc::RecvTimeoutError::Timeout)) {
+        cancel.cancel();
+    }
+    settle(outcome, skip_until)
 }
 
 /// Turn the outcome of one exchange into the read's result, and start the backoff when the daemon was unusable.
@@ -170,8 +253,19 @@ fn exchange(
     endpoint: &str,
     token: &str,
     args: &[String],
+    cancel: &PipeCancel,
 ) -> Result<Option<Reply>, Failure> {
     let (mut reader, mut writer) = connect(state, endpoint).map_err(|_| Failure::Absent)?;
+    #[cfg(windows)]
+    let _cancel_guard = {
+        use std::os::windows::io::AsRawHandle;
+        if let Ok(mut guard) = cancel.handle.lock() {
+            *guard = Some(reader.get_ref().as_raw_handle() as isize);
+        }
+        PipeCancelGuard(cancel)
+    };
+    #[cfg(not(windows))]
+    let _ = cancel;
     let bad = |_| Failure::Unusable;
     let hello = line(&mut reader).map_err(bad)?;
     let server_nonce = hello["footnote"]["hello"]["nonce"]
@@ -465,6 +559,113 @@ mod tests {
     fn nonces_are_64_hex_and_fresh() {
         let (a, b) = (nonce().unwrap(), nonce().unwrap());
         assert!(is_nonce(&a) && is_nonce(&b) && a != b);
+    }
+
+    #[test]
+    fn in_flight_slot_bound_is_enforced() {
+        let counter = AtomicUsize::new(0);
+        assert!(try_acquire_slot(&counter, 2));
+        assert!(try_acquire_slot(&counter, 2));
+        assert!(!try_acquire_slot(&counter, 2));
+        counter.fetch_sub(1, Ordering::AcqRel);
+        assert!(try_acquire_slot(&counter, 2));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn silent_windows_pipe_times_out_and_releases_reader_slot() {
+        use std::ffi::OsStr;
+        use std::os::windows::ffi::OsStrExt;
+
+        const PIPE_ACCESS_DUPLEX: u32 = 0x0000_0003;
+        const PIPE_TYPE_BYTE: u32 = 0x0000_0000;
+        const PIPE_READMODE_BYTE: u32 = 0x0000_0000;
+        const PIPE_WAIT: u32 = 0x0000_0000;
+        const INVALID_HANDLE_VALUE: isize = -1;
+
+        unsafe extern "system" {
+            fn CreateNamedPipeW(
+                lp_name: *const u16,
+                dw_open_mode: u32,
+                dw_pipe_mode: u32,
+                n_max_instances: u32,
+                n_out_buffer_size: u32,
+                n_in_buffer_size: u32,
+                n_default_time_out: u32,
+                lp_security_attributes: *mut std::ffi::c_void,
+            ) -> *mut std::ffi::c_void;
+            fn ConnectNamedPipe(
+                h_named_pipe: *mut std::ffi::c_void,
+                lp_overlapped: *mut std::ffi::c_void,
+            ) -> i32;
+            fn CloseHandle(h_object: *mut std::ffi::c_void) -> i32;
+        }
+
+        let endpoint = format!("footnote-silent-test-{}", std::process::id());
+        let pipe_path = format!(r"\\.\pipe\{endpoint}");
+        let wide: Vec<u16> = OsStr::new(&pipe_path)
+            .encode_wide()
+            .chain(std::iter::once(0))
+            .collect();
+        // SAFETY: `wide` is a valid NUL-terminated UTF-16 pipe name, and all remaining
+        // parameters are plain integers or a null security-attributes pointer.
+        let raw_pipe = unsafe {
+            CreateNamedPipeW(
+                wide.as_ptr(),
+                PIPE_ACCESS_DUPLEX,
+                PIPE_TYPE_BYTE | PIPE_READMODE_BYTE | PIPE_WAIT,
+                1,
+                4096,
+                4096,
+                0,
+                std::ptr::null_mut(),
+            )
+        };
+        assert_ne!(raw_pipe as isize, INVALID_HANDLE_VALUE);
+        let server_addr = raw_pipe as usize;
+        let (done_tx, done_rx) = mpsc::channel();
+        let server = std::thread::spawn(move || {
+            let h = server_addr as *mut std::ffi::c_void;
+            // SAFETY: `h` is the live named-pipe handle created above and owned by this thread.
+            let _ = unsafe { ConnectNamedPipe(h, std::ptr::null_mut()) };
+            // Stay silent until the test finishes.
+            let _ = done_rx.recv_timeout(Duration::from_secs(10));
+            // SAFETY: `h` is closed once after the client test completes.
+            let _ = unsafe { CloseHandle(h) };
+        });
+
+        let dir = std::env::temp_dir().join(format!("fn-launcher-silent-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("daemon.endpoint"), &endpoint).unwrap();
+        std::fs::write(dir.join("daemon.token"), "b".repeat(64)).unwrap();
+
+        let args = vec!["jobs".to_string()];
+        let before = IN_FLIGHT_READS.load(Ordering::Acquire);
+        let start = Instant::now();
+        let reply = read_in(&dir, &args);
+        let elapsed = start.elapsed();
+
+        assert_eq!(reply, None, "silent pipe must fall back to spawn");
+        assert!(
+            elapsed < EXCHANGE_TIMEOUT + Duration::from_secs(2),
+            "silent pipe exceeded deadline: {elapsed:?}"
+        );
+
+        // Give the cancelled reader thread a moment to unwind and release its slot.
+        let settle_deadline = Instant::now() + Duration::from_secs(2);
+        while IN_FLIGHT_READS.load(Ordering::Acquire) > before && Instant::now() < settle_deadline {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert_eq!(
+            IN_FLIGHT_READS.load(Ordering::Acquire),
+            before,
+            "cancelled reader thread should release its in-flight slot"
+        );
+
+        let _ = done_tx.send(());
+        let _ = server.join();
+        let _ = std::fs::remove_dir_all(&dir);
+        SKIP_UNTIL_MS.store(0, Ordering::Relaxed);
     }
 
     #[test]
