@@ -618,3 +618,52 @@ pub fn drop_version(state: &Path, name: &str, scope: &str) -> Result<Value> {
     reindex_skill(state, name, scope, false)?;
     Ok(json!({"name": name, "scope": scope, "dropped": true}))
 }
+
+#[cfg(test)]
+mod trust_error_tests {
+    use super::*;
+
+    #[test]
+    fn unreadable_or_malformed_trust_holds_small_edit() {
+        for contents in [
+            Some("not json"),
+            Some("{\"sessions\": []}"),
+            Some("{\"sessions\": {\"session\": {}}}"),
+            None,
+        ] {
+            let tmp = tempfile::tempdir().unwrap();
+            let state = tmp.path();
+            let base = "---\nname: guarded\ndescription: Check trust state.\n---\n# guarded\nRun cargo test.\n";
+            let changes = |text: &str| Map::from_iter([("SKILL.md".into(), json!(text))]);
+            revise(state, "guarded", "global", &changes(base), "initial").unwrap();
+            super::super::taint::mark_session_untrusted(state, "other", "global", "WebFetch")
+                .unwrap();
+            let path = super::super::root(state).join(super::super::taint::TAINT_FILE);
+            if let Some(contents) = contents {
+                fs::write(&path, contents).unwrap();
+            } else {
+                fs::remove_file(&path).unwrap();
+                fs::create_dir(&path).unwrap();
+            }
+            assert!(
+                super::super::taint::mark_session_untrusted(state, "another", "global", "WebFetch")
+                    .is_err()
+            );
+            let result = change_with_provenance(
+                state,
+                "guarded",
+                "global",
+                &changes(&base.replace("cargo test", "cargo test --locked")),
+                "small edit",
+                Origin::Agent,
+                &Provenance {
+                    session: Some("session".into()),
+                    ..Provenance::default()
+                },
+            )
+            .unwrap();
+            assert_eq!(result["status"], "pending", "{result}");
+            assert_eq!(result["review_reason"], "unverified_session");
+        }
+    }
+}
