@@ -1,0 +1,325 @@
+{
+  "schema_version": 1,
+  "issue": 745,
+  "default_policy": "current_ensemble",
+  "default_changed": false,
+  "preregistered_rule": {
+    "id": "preregistered_rule_v1",
+    "require_unweighted_cosine_invariant": true,
+    "min_mean_mrr_delta_vs_current": -0.005,
+    "max_per_language_mrr_regression": 0.02,
+    "max_per_language_recall_at_5_regression": 0.02,
+    "min_encoder_call_reduction_pct": 20.0,
+    "require_zero_edge_case_failures": true
+  },
+  "cost_model": {
+    "kind": "analytical_deterministic_v1",
+    "bekko_encode_ms": 11.5,
+    "gte_encode_ms": 6.2,
+    "per_model_scan_ms": 0.35,
+    "bekko_rss_bytes": 251658240,
+    "gte_rss_bytes": 115343360,
+    "working_bytes_per_model": 7680,
+    "note": "Deterministic analytical estimates so receipts stay byte-reproducible without live ONNX weights; wall-clock inference latency requires live model benchmarks."
+  },
+  "suite": {
+    "dataset_kind": "synthetic_deterministic_simulation_plus_real_eval_v1_routing",
+    "calibration_queries": 6,
+    "held_out_primary_queries": 36,
+    "held_out_edge_cases": 8,
+    "candidates_per_query": 20,
+    "lazy_verify_margin_threshold": 0.08,
+    "primary_buckets": {
+      "english": 12,
+      "fr_en_code_switch": 12,
+      "french": 12
+    },
+    "edge_case_buckets": {
+      "empty_query": 2,
+      "mixed_language": 2,
+      "unavailable_model": 2,
+      "unknown_language": 2
+    }
+  },
+  "calibration_mrr": {
+    "current_ensemble": 0.916667,
+    "lazy_verification": 1.0,
+    "recalibrated_single_model": 0.916667
+  },
+  "held_out_policies": [
+    {
+      "policy": "current_ensemble",
+      "total_primary_queries": 36,
+      "total_edge_cases": 8,
+      "mean_mrr": 0.958333,
+      "mean_mrr_delta_vs_current": 0.0,
+      "mean_recall_at_1": 0.458333,
+      "mean_recall_at_5": 1.0,
+      "encoder_calls": 72,
+      "encoder_calls_per_query": 2.0,
+      "encoder_call_reduction_pct": 0.0,
+      "vector_scans": 72,
+      "skipped_english_only_calls": 0,
+      "lazy_fallback_triggers": 0,
+      "unavailable_fallbacks": 2,
+      "edge_case_failures": 0,
+      "unweighted_cosine_invariant_holds": true,
+      "mean_estimated_latency_ms": 18.4,
+      "total_estimated_latency_ms": 662.4,
+      "peak_estimated_rss_bytes": 367001600,
+      "total_estimated_working_bytes": 552960,
+      "per_language": {
+        "english": {
+          "queries": 12,
+          "mrr": 1.0,
+          "recall_at_1": 0.5,
+          "recall_at_5": 1.0,
+          "mean_encoder_calls": 2.0,
+          "mean_models_verified": 2.0,
+          "mean_estimated_latency_ms": 18.4,
+          "mean_top1_cos": 0.798817,
+          "mean_top1_cos_delta_vs_current": 0.0,
+          "mrr_delta_vs_current": 0.0,
+          "recall_at_5_delta_vs_current": 0.0
+        },
+        "fr_en_code_switch": {
+          "queries": 12,
+          "mrr": 0.916667,
+          "recall_at_1": 0.416667,
+          "recall_at_5": 1.0,
+          "mean_encoder_calls": 2.0,
+          "mean_models_verified": 2.0,
+          "mean_estimated_latency_ms": 18.4,
+          "mean_top1_cos": 0.750495,
+          "mean_top1_cos_delta_vs_current": 0.0,
+          "mrr_delta_vs_current": 0.0,
+          "recall_at_5_delta_vs_current": 0.0
+        },
+        "french": {
+          "queries": 12,
+          "mrr": 0.958333,
+          "recall_at_1": 0.458333,
+          "recall_at_5": 1.0,
+          "mean_encoder_calls": 2.0,
+          "mean_models_verified": 2.0,
+          "mean_estimated_latency_ms": 18.4,
+          "mean_top1_cos": 0.611079,
+          "mean_top1_cos_delta_vs_current": 0.0,
+          "mrr_delta_vs_current": 0.0,
+          "recall_at_5_delta_vs_current": 0.0
+        }
+      },
+      "rule_evaluation": {
+        "meets_preregistered_rule": false,
+        "unweighted_cosine_invariant_holds": true,
+        "mean_mrr_delta_ok": true,
+        "per_language_mrr_ok": true,
+        "per_language_recall_at_5_ok": true,
+        "encoder_call_reduction_ok": false,
+        "zero_edge_case_failures": true,
+        "failing_gates": [
+          "min_encoder_call_reduction_pct"
+        ]
+      }
+    },
+    {
+      "policy": "lazy_verification",
+      "total_primary_queries": 36,
+      "total_edge_cases": 8,
+      "mean_mrr": 0.986111,
+      "mean_mrr_delta_vs_current": 0.027778,
+      "mean_recall_at_1": 0.486111,
+      "mean_recall_at_5": 1.0,
+      "encoder_calls": 54,
+      "encoder_calls_per_query": 1.5,
+      "encoder_call_reduction_pct": 25.0,
+      "vector_scans": 54,
+      "skipped_english_only_calls": 18,
+      "lazy_fallback_triggers": 4,
+      "unavailable_fallbacks": 2,
+      "edge_case_failures": 0,
+      "unweighted_cosine_invariant_holds": true,
+      "mean_estimated_latency_ms": 15.125,
+      "total_estimated_latency_ms": 544.5,
+      "peak_estimated_rss_bytes": 367001600,
+      "total_estimated_working_bytes": 414720,
+      "per_language": {
+        "english": {
+          "queries": 12,
+          "mrr": 1.0,
+          "recall_at_1": 0.5,
+          "recall_at_5": 1.0,
+          "mean_encoder_calls": 2.0,
+          "mean_models_verified": 2.0,
+          "mean_estimated_latency_ms": 18.4,
+          "mean_top1_cos": 0.798817,
+          "mean_top1_cos_delta_vs_current": 0.0,
+          "mrr_delta_vs_current": 0.0,
+          "recall_at_5_delta_vs_current": 0.0
+        },
+        "fr_en_code_switch": {
+          "queries": 12,
+          "mrr": 1.0,
+          "recall_at_1": 0.5,
+          "recall_at_5": 1.0,
+          "mean_encoder_calls": 1.5,
+          "mean_models_verified": 1.5,
+          "mean_estimated_latency_ms": 15.125,
+          "mean_top1_cos": 0.781018,
+          "mean_top1_cos_delta_vs_current": 0.030523,
+          "mrr_delta_vs_current": 0.083333,
+          "recall_at_5_delta_vs_current": 0.0
+        },
+        "french": {
+          "queries": 12,
+          "mrr": 0.958333,
+          "recall_at_1": 0.458333,
+          "recall_at_5": 1.0,
+          "mean_encoder_calls": 1.0,
+          "mean_models_verified": 1.0,
+          "mean_estimated_latency_ms": 11.85,
+          "mean_top1_cos": 0.789109,
+          "mean_top1_cos_delta_vs_current": 0.17803,
+          "mrr_delta_vs_current": 0.0,
+          "recall_at_5_delta_vs_current": 0.0
+        }
+      },
+      "rule_evaluation": {
+        "meets_preregistered_rule": true,
+        "unweighted_cosine_invariant_holds": true,
+        "mean_mrr_delta_ok": true,
+        "per_language_mrr_ok": true,
+        "per_language_recall_at_5_ok": true,
+        "encoder_call_reduction_ok": true,
+        "zero_edge_case_failures": true,
+        "failing_gates": []
+      }
+    },
+    {
+      "policy": "recalibrated_single_model",
+      "total_primary_queries": 36,
+      "total_edge_cases": 8,
+      "mean_mrr": 0.958333,
+      "mean_mrr_delta_vs_current": 0.0,
+      "mean_recall_at_1": 0.458333,
+      "mean_recall_at_5": 1.0,
+      "encoder_calls": 36,
+      "encoder_calls_per_query": 1.0,
+      "encoder_call_reduction_pct": 50.0,
+      "vector_scans": 36,
+      "skipped_english_only_calls": 22,
+      "lazy_fallback_triggers": 0,
+      "unavailable_fallbacks": 2,
+      "edge_case_failures": 0,
+      "unweighted_cosine_invariant_holds": true,
+      "mean_estimated_latency_ms": 9.7889,
+      "total_estimated_latency_ms": 352.4,
+      "peak_estimated_rss_bytes": 251658240,
+      "total_estimated_working_bytes": 276480,
+      "per_language": {
+        "english": {
+          "queries": 12,
+          "mrr": 1.0,
+          "recall_at_1": 0.5,
+          "recall_at_5": 1.0,
+          "mean_encoder_calls": 1.0,
+          "mean_models_verified": 1.0,
+          "mean_estimated_latency_ms": 6.55,
+          "mean_top1_cos": 0.830013,
+          "mean_top1_cos_delta_vs_current": 0.031196,
+          "mrr_delta_vs_current": 0.0,
+          "recall_at_5_delta_vs_current": 0.0
+        },
+        "fr_en_code_switch": {
+          "queries": 12,
+          "mrr": 0.916667,
+          "recall_at_1": 0.416667,
+          "recall_at_5": 1.0,
+          "mean_encoder_calls": 1.0,
+          "mean_models_verified": 1.0,
+          "mean_estimated_latency_ms": 10.9667,
+          "mean_top1_cos": 0.787346,
+          "mean_top1_cos_delta_vs_current": 0.036851,
+          "mrr_delta_vs_current": 0.0,
+          "recall_at_5_delta_vs_current": 0.0
+        },
+        "french": {
+          "queries": 12,
+          "mrr": 0.958333,
+          "recall_at_1": 0.458333,
+          "recall_at_5": 1.0,
+          "mean_encoder_calls": 1.0,
+          "mean_models_verified": 1.0,
+          "mean_estimated_latency_ms": 11.85,
+          "mean_top1_cos": 0.789109,
+          "mean_top1_cos_delta_vs_current": 0.17803,
+          "mrr_delta_vs_current": 0.0,
+          "recall_at_5_delta_vs_current": 0.0
+        }
+      },
+      "rule_evaluation": {
+        "meets_preregistered_rule": true,
+        "unweighted_cosine_invariant_holds": true,
+        "mean_mrr_delta_ok": true,
+        "per_language_mrr_ok": true,
+        "per_language_recall_at_5_ok": true,
+        "encoder_call_reduction_ok": true,
+        "zero_edge_case_failures": true,
+        "failing_gates": []
+      }
+    }
+  ],
+  "real_dataset_routing": {
+    "dataset_path": "bench/datasets/fr_en_memory_eval_v1.json",
+    "dataset_sha256": "e6a67f4948d3d91db0043f59f534bf0526e7783fb4b50c30b295a91cb27cc743",
+    "sha256_verified": true,
+    "total_queries": 150,
+    "detected_language_counts": {
+      "fr_en_code_switch": 84,
+      "french": 61,
+      "mixed_language": 5
+    },
+    "category_counts": {
+      "abstention_oov": 20,
+      "abstention_wrong_scope": 10,
+      "fr_cross_lingual_en_mem": 25,
+      "fr_en_code_switch": 45,
+      "fr_en_multi_hop": 20,
+      "fr_pure": 30
+    },
+    "policy_routing": [
+      {
+        "policy": "current_ensemble",
+        "total_queries": 150,
+        "encoder_calls_min": 300,
+        "encoder_calls_max": 300,
+        "reduction_pct_min": 0.0,
+        "reduction_pct_max": 0.0
+      },
+      {
+        "policy": "lazy_verification",
+        "total_queries": 150,
+        "encoder_calls_min": 150,
+        "encoder_calls_max": 239,
+        "reduction_pct_min": 20.3333,
+        "reduction_pct_max": 50.0
+      },
+      {
+        "policy": "recalibrated_single_model",
+        "total_queries": 150,
+        "encoder_calls_min": 150,
+        "encoder_calls_max": 150,
+        "reduction_pct_min": 50.0,
+        "reduction_pct_max": 50.0
+      }
+    ]
+  },
+  "recommended_action": "keep_current_default_until_live_onnx_validation",
+  "honest_caveats": [
+    "Retrieval MRR and Recall@k are scored through real Dense::blend_weighted + fuse over deterministic simulated dual-encoder cosines, not live ONNX model inference.",
+    "Latency and RSS fields use analytical_deterministic_v1 constants so the receipt stays byte-reproducible across machines; live timing requires running with downloaded model weights.",
+    "Real #79 dataset (bench/datasets/fr_en_memory_eval_v1.json) contributes exact SHA-256-verified query-routing and encoder-call bounds across all 150 queries; it contains no pure-English bucket.",
+    "Skipping gte-small on French or code-switched queries changes the active model set from {bekko, gte} to {bekko}, which shifts raw dense_cosine relative to the calibrated 0.65 MIT-pair cos_floor even though the unweighted-mean invariant over active models still holds.",
+    "Default VerificationPolicy::CurrentEnsemble remains unchanged pending live ONNX held-out validation."
+  ]
+}
