@@ -5,6 +5,19 @@ Notable changes to Footnote, newest first. Versions follow semantic versioning, 
 Conventional Commits with git-cliff (`cliff.toml`) and are edited for readers; earlier entries were written by hand. A version's
 section is also its GitHub release notes.
 
+## 0.34.1 - 2026-12-22
+
+### Desktop Launcher & Search Fixes
+
+- **Desktop launcher startup crash fixed:** Restored missing module imports left over from a recent UI split so the launcher opens cleanly, added a scope-aware undefined-identifier check to prevent regressions, and wrapped the root view in an error boundary with a Retry fallback (#858, !659).
+- **Keyword search still works before embeddings finish:** Adaptive hybrid search now falls back to keyword matches when an index has no committed vectors yet (for example after a paused rebuild) instead of returning empty results (#813, !656).
+- **Reliable stack updates and doc version pruning:** Updating a project's detected stack or frame answers now targets chunk IDs, saves replacements before retiring old entries, and respects project scope (#834, !660); documentation caching and pruning now follow SemVer 2.0.0 so stable releases are kept over release candidates (#872, !660).
+
+### Security & Configuration Hardening
+
+- **Stronger thread handoff isolation and skill trust checks:** Thread-private handoff notes can no longer be exposed across threads by cleanup supersession or retagging (#856, !657), and agent skill edits stay held for review whenever session trust files are unreadable, malformed, or fail to record (#833, !658).
+- **Safer doc crawls and Codex config edits:** Documentation crawls that start on HTTPS now refuse HTTPS-to-HTTP redirect downgrades and check crawl manifests for symlinks (#835, !660); registering Footnote in Codex `config.toml` now parses multiline strings and quoted table headers safely so unrelated settings are never truncated (#874, !660).
+
 ## 0.34.0 - 2026-12-21
 
 ### Faster Agent Sessions & Reliable Updates
