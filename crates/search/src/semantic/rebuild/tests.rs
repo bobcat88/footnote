@@ -1620,3 +1620,912 @@ fn in_placeholders_lists_one_marker_per_id() {
     assert_eq!(in_placeholders(1), "?");
     assert_eq!(in_placeholders(3), "?,?,?");
 }
+
+mod shadow_tests {
+    use super::super::shadow::{
+        ActivationFault, CleanupScope, HeldOutQuery, MismatchPolicy, ShadowBatchRequest,
+        ShadowFingerprint, ShadowState, ShadowVectorInput, ShadowVerifyConfig,
+        activate_shadow_space, activate_shadow_space_with_fault, cleanup_shadow_space,
+        compute_corpus_generation, inspect_shadow_space, missing_shadow_entries,
+        rollback_shadow_space, shadow_tables_present, stage_shadow_batch,
+        stage_shadow_batch_stopping, verify_shadow_space,
+    };
+    use crate::semantic::embed_cache_tests::{deterministic_vec, seed_doc_chunks};
+    use crate::semantic::{chunk_vector_signature, quantize_vector, record_signature};
+    use rusqlite::{Connection, params};
+    use std::path::Path;
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+    pub(super) fn seed_corpus_with_records(
+        db_path: &Path,
+        n_chunks: usize,
+        n_records: usize,
+    ) -> Connection {
+        let owned: Vec<(String, String)> = (0..n_chunks)
+            .map(|i| {
+                (
+                    format!("Section {i}"),
+                    format!("Shadow corpus chunk {i} about retrieval indexing and verification."),
+                )
+            })
+            .collect();
+        let refs: Vec<(&str, &str)> = owned
+            .iter()
+            .map(|(h, t)| (h.as_str(), t.as_str()))
+            .collect();
+        let c = seed_doc_chunks(db_path, &refs);
+        let tx = c.unchecked_transaction().unwrap();
+        for i in 0..n_records {
+            let id = i as i64 + 1;
+            tx.execute(
+                "INSERT INTO records(id,fingerprint,payload,payload_sha256,status,revision)
+                 VALUES(?1,?2,?3,?4,'validated',1)",
+                params![
+                    id,
+                    format!("fp-{id}"),
+                    format!(
+                        "{{\"technology\":\"footnote\",\"symptom\":\"s{id}\",\"root_cause\":\"rc{id}\",\"remediation\":\"fix{id}\"}}"
+                    ),
+                    format!("rsha-{id}"),
+                ],
+            )
+            .unwrap();
+        }
+        tx.commit().unwrap();
+        c
+    }
+
+    fn unit_basis_vec(dim: usize, hot: usize, bias: f64) -> Vec<f64> {
+        let mut v = vec![0.0f64; dim];
+        v[hot % dim] = 1.0;
+        v[(hot + 1) % dim] = bias;
+        let norm = v.iter().map(|x| x * x).sum::<f64>().sqrt();
+        v.iter_mut().for_each(|x| *x /= norm);
+        v
+    }
+
+    pub(super) fn build_inputs_for_corpus(
+        c: &Connection,
+        seed: &str,
+        dim: usize,
+        orthogonal_basis: bool,
+    ) -> (Vec<ShadowVectorInput>, usize, usize) {
+        let mut out = Vec::new();
+        let mut n_chunks = 0usize;
+        {
+            let mut s = c
+                .prepare(
+                    "SELECT c.id, c.heading, c.text
+                     FROM chunks c JOIN sources s ON s.id=c.source_id
+                     WHERE s.status='indexed' ORDER BY c.id",
+                )
+                .unwrap();
+            let mut rows = s.query([]).unwrap();
+            while let Some(r) = rows.next().unwrap() {
+                let id: i64 = r.get(0).unwrap();
+                let h: String = r.get(1).unwrap();
+                let t: String = r.get(2).unwrap();
+                let vec_f64 = if orthogonal_basis {
+                    unit_basis_vec(dim, (id - 1) as usize, 0.15)
+                } else {
+                    deterministic_vec(seed, &format!("{h}\n{t}"), dim)
+                };
+                out.push(ShadowVectorInput {
+                    kind: "chunk".to_owned(),
+                    id,
+                    signature: chunk_vector_signature(&h, &t),
+                    vector: quantize_vector(&vec_f64),
+                });
+                n_chunks += 1;
+            }
+        }
+        let mut n_records = 0usize;
+        {
+            let mut s = c
+                .prepare("SELECT id, payload_sha256, revision FROM records ORDER BY id")
+                .unwrap();
+            let mut rows = s.query([]).unwrap();
+            while let Some(r) = rows.next().unwrap() {
+                let id: i64 = r.get(0).unwrap();
+                let sha: String = r.get(1).unwrap();
+                let rev: i64 = r.get(2).unwrap();
+                let vec_f64 = deterministic_vec(seed, &format!("{sha}:{rev}"), dim);
+                out.push(ShadowVectorInput {
+                    kind: "record".to_owned(),
+                    id,
+                    signature: record_signature(&sha, rev),
+                    vector: quantize_vector(&vec_f64),
+                });
+                n_records += 1;
+            }
+        }
+        (out, n_chunks, n_records)
+    }
+
+    pub(super) fn install_active_model(
+        c: &Connection,
+        model_id: &str,
+        manifest: &str,
+        helper: &str,
+        dim: usize,
+        entries: &[ShadowVectorInput],
+    ) {
+        c.execute(
+            "INSERT INTO embedding_models(identity, manifest, helper_sha256, dimension)
+             VALUES(?1,?2,?3,?4)",
+            params![model_id, manifest, helper, dim as i64],
+        )
+        .unwrap();
+        let mut stmt = c
+            .prepare(
+                "INSERT INTO embeddings(model, kind, id, signature, vector) VALUES(?1,?2,?3,?4,?5)",
+            )
+            .unwrap();
+        for e in entries {
+            stmt.execute(params![model_id, e.kind, e.id, e.signature, e.vector])
+                .unwrap();
+        }
+    }
+
+    fn snapshot_active_model(
+        c: &Connection,
+        model_id: &str,
+    ) -> Vec<(String, i64, String, Vec<u8>)> {
+        let mut s = c
+            .prepare(
+                "SELECT kind, id, signature, vector FROM embeddings
+                 WHERE model=?1 ORDER BY kind, id",
+            )
+            .unwrap();
+        s.query_map([model_id], |r| {
+            Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?))
+        })
+        .unwrap()
+        .collect::<rusqlite::Result<Vec<_>>>()
+        .unwrap()
+    }
+
+    pub(super) fn fp(
+        model_id: &str,
+        sha: &str,
+        helper: &str,
+        schema: i64,
+        corpus_gen: i64,
+    ) -> ShadowFingerprint {
+        ShadowFingerprint {
+            model_id: model_id.to_owned(),
+            model_sha256: sha.to_owned(),
+            helper_hash: helper.to_owned(),
+            schema_version: schema,
+            corpus_generation: corpus_gen,
+        }
+    }
+
+    pub(super) fn held_out_basis_queries(dim: usize, count: usize) -> Vec<HeldOutQuery> {
+        (0..count)
+            .map(|i| HeldOutQuery {
+                query_id: format!("q-{i}"),
+                query_vector: unit_basis_vec(dim, i, 0.15),
+                baseline_query_vector: None,
+                expected_chunk_ids: vec![i as i64 + 1],
+                top_k: 3,
+            })
+            .collect()
+    }
+
+    #[test]
+    fn lazy_tables_absent_on_default_db_opens_and_read_calls() {
+        let t = tempfile::tempdir().unwrap();
+        let db_path = t.path().join("default.db");
+        let c = seed_corpus_with_records(&db_path, 4, 1);
+
+        let schema_ver: i64 = c
+            .pragma_query_value(None, "user_version", |r| r.get(0))
+            .unwrap();
+        assert_eq!(schema_ver, crate::store::SCHEMA);
+        assert!(!shadow_tables_present(&c).unwrap());
+        assert!(inspect_shadow_space(&c, "model-b").unwrap().is_none());
+        let cleaned = cleanup_shadow_space(&c, "model-b", CleanupScope::All).unwrap();
+        assert_eq!(cleaned.shadow_vectors_deleted, 0);
+        assert_eq!(cleaned.shadow_spaces_deleted, 0);
+        assert_eq!(cleaned.rollback_rows_deleted, 0);
+
+        let missing = missing_shadow_entries(&c, "model-b").unwrap();
+        assert_eq!(missing.len(), 5);
+        assert!(
+            activate_shadow_space(&c, &fp("model-b", "sha", "h", 6, 1), None).is_err(),
+            "activation without shadow tables must fail"
+        );
+        assert!(
+            !shadow_tables_present(&c).unwrap(),
+            "read/cleanup/failed-activate must never lazily create shadow tables"
+        );
+        for table in [
+            "embedding_shadow_spaces",
+            "shadow_embeddings",
+            "embedding_rollback_spaces",
+        ] {
+            assert!(!crate::store::table_exists(&c, table).unwrap());
+        }
+    }
+
+    #[test]
+    fn batch_crash_resumes_idempotently_at_first_missing_chunk() {
+        let t = tempfile::tempdir().unwrap();
+        let c = seed_corpus_with_records(&t.path().join("resume.db"), 20, 5);
+        let dim = 16usize;
+        let corpus_gen = compute_corpus_generation(&c).unwrap();
+        let f = fp(
+            "model-b",
+            "sha-b",
+            "helper-v1",
+            crate::store::SCHEMA,
+            corpus_gen,
+        );
+        let (entries, n_chunks, n_records) = build_inputs_for_corpus(&c, "b", dim, false);
+        assert_eq!(entries.len(), 25);
+
+        let req = ShadowBatchRequest {
+            fingerprint: &f,
+            manifest: r#"{"runtime":"onnx","id":"b"}"#,
+            dimension: dim,
+            expected_chunks: n_chunks,
+            expected_records: n_records,
+            mismatch_policy: MismatchPolicy::Refuse,
+            batch_size: 4,
+        };
+
+        // Crash after 2 committed batches (8 vectors persisted).
+        let err = stage_shadow_batch_stopping(&c, &req, &entries, 2)
+            .expect_err("must stop after max_batches=2");
+        assert!(err.to_string().contains("interrupted after 2 batches"));
+
+        let staged_after_crash: i64 = c
+            .query_row(
+                "SELECT count(*) FROM shadow_embeddings WHERE model_id='model-b'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(staged_after_crash, 8);
+
+        let missing = missing_shadow_entries(&c, "model-b").unwrap();
+        assert_eq!(missing.len(), 17);
+        assert_eq!(missing[0].kind, "chunk");
+        assert_eq!(missing[0].id, 9, "must resume at the first missing chunk");
+
+        // Replaying all 25 entries skips the 8 durable entries and commits only the 17 missing ones.
+        let report = stage_shadow_batch(&c, &req, &entries).unwrap();
+        assert!(!report.restarted);
+        assert_eq!(report.skipped_existing, 8);
+        assert_eq!(report.staged_now, 17);
+        assert_eq!(report.total_staged, 25);
+        assert_eq!(report.total_expected, 25);
+        assert_eq!(report.state, ShadowState::Staging);
+        assert!(missing_shadow_entries(&c, "model-b").unwrap().is_empty());
+
+        // Re-running again is a pure idempotent no-op.
+        let replay = stage_shadow_batch(&c, &req, &entries).unwrap();
+        assert_eq!(replay.batches_committed, 0);
+        assert_eq!(replay.staged_now, 0);
+        assert_eq!(replay.skipped_existing, 25);
+
+        // Conflicting vector for an existing entry fails closed.
+        let mut bad = entries[0].clone();
+        bad.vector = quantize_vector(&unit_basis_vec(dim, 7, 0.5));
+        assert!(stage_shadow_batch(&c, &req, &[bad]).is_err());
+    }
+
+    #[test]
+    fn fingerprint_mismatch_refuses_and_restarts_only_isolated_model() {
+        let t = tempfile::tempdir().unwrap();
+        let c = seed_corpus_with_records(&t.path().join("fp.db"), 6, 2);
+        let dim = 16usize;
+        let corpus_gen = compute_corpus_generation(&c).unwrap();
+        let (a_entries, n_chunks, n_records) = build_inputs_for_corpus(&c, "a", dim, false);
+        let (b_v1_entries, _, _) = build_inputs_for_corpus(&c, "b-v1", dim, false);
+        let (b_v2_entries, _, _) = build_inputs_for_corpus(&c, "b-v2", dim, false);
+        let (x_entries, _, _) = build_inputs_for_corpus(&c, "x", dim, false);
+
+        install_active_model(&c, "model-a", r#"{"id":"a"}"#, "helper-v1", dim, &a_entries);
+        let active_before = snapshot_active_model(&c, "model-a");
+
+        // Stage unrelated shadow space `model-x` and initial `model-b` (v1).
+        let fp_x = fp("model-x", "sha-x", "helper-v1", 6, corpus_gen);
+        let req_x = ShadowBatchRequest {
+            fingerprint: &fp_x,
+            manifest: r#"{"id":"x"}"#,
+            dimension: dim,
+            expected_chunks: n_chunks,
+            expected_records: n_records,
+            mismatch_policy: MismatchPolicy::Refuse,
+            batch_size: 4,
+        };
+        stage_shadow_batch(&c, &req_x, &x_entries).unwrap();
+
+        let fp_b_v1 = fp("model-b", "sha-b1", "helper-v1", 6, corpus_gen);
+        let req_b_v1 = ShadowBatchRequest {
+            fingerprint: &fp_b_v1,
+            manifest: r#"{"id":"b1"}"#,
+            dimension: dim,
+            expected_chunks: n_chunks,
+            expected_records: n_records,
+            mismatch_policy: MismatchPolicy::Refuse,
+            batch_size: 4,
+        };
+        stage_shadow_batch(&c, &req_b_v1, &b_v1_entries[..4]).unwrap();
+
+        // Each immutable fingerprint field mismatch must fail closed under MismatchPolicy::Refuse.
+        let mismatched = [
+            (
+                "model_sha256",
+                fp("model-b", "sha-b2", "helper-v1", 6, corpus_gen),
+            ),
+            (
+                "helper_hash",
+                fp("model-b", "sha-b1", "helper-v2", 6, corpus_gen),
+            ),
+            (
+                "schema_version",
+                fp("model-b", "sha-b1", "helper-v1", 7, corpus_gen),
+            ),
+            (
+                "corpus_generation",
+                fp("model-b", "sha-b1", "helper-v1", 6, corpus_gen + 1),
+            ),
+        ];
+        for (field, bad_fp) in &mismatched {
+            let req = ShadowBatchRequest {
+                fingerprint: bad_fp,
+                manifest: r#"{"id":"b1"}"#,
+                dimension: dim,
+                expected_chunks: n_chunks,
+                expected_records: n_records,
+                mismatch_policy: MismatchPolicy::Refuse,
+                batch_size: 4,
+            };
+            let err = stage_shadow_batch(&c, &req, &b_v2_entries[..2])
+                .expect_err("mismatch must refuse unsafe resume");
+            assert!(
+                err.to_string().contains(field),
+                "expected '{field}' in error: {err}"
+            );
+        }
+
+        // Isolated restart replaces ONLY `model-b`'s shadow rows; active `model-a` and shadow `model-x` stay untouched.
+        let fp_b_v2 = fp("model-b", "sha-b2", "helper-v2", 6, corpus_gen);
+        let req_b_v2 = ShadowBatchRequest {
+            fingerprint: &fp_b_v2,
+            manifest: r#"{"id":"b2"}"#,
+            dimension: dim,
+            expected_chunks: n_chunks,
+            expected_records: n_records,
+            mismatch_policy: MismatchPolicy::RestartIsolated,
+            batch_size: 4,
+        };
+        let restarted = stage_shadow_batch(&c, &req_b_v2, &b_v2_entries).unwrap();
+        assert!(restarted.restarted);
+        assert_eq!(restarted.skipped_existing, 0);
+        assert_eq!(restarted.staged_now, n_chunks + n_records);
+
+        assert_eq!(snapshot_active_model(&c, "model-a"), active_before);
+        let x_count: i64 = c
+            .query_row(
+                "SELECT count(*) FROM shadow_embeddings WHERE model_id='model-x'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(x_count as usize, n_chunks + n_records);
+        let b_info = inspect_shadow_space(&c, "model-b").unwrap().unwrap();
+        assert_eq!(b_info.fingerprint, fp_b_v2);
+    }
+
+    #[test]
+    fn verification_gate_and_activation_fault_boundaries() {
+        let t = tempfile::tempdir().unwrap();
+        let c = seed_corpus_with_records(&t.path().join("verify.db"), 8, 2);
+        let dim = 16usize;
+        let corpus_gen = compute_corpus_generation(&c).unwrap();
+        let (a_entries, n_chunks, n_records) = build_inputs_for_corpus(&c, "a", dim, true);
+        let (b_entries, _, _) = build_inputs_for_corpus(&c, "b", dim, true);
+        install_active_model(&c, "model-a", r#"{"id":"a"}"#, "h1", dim, &a_entries);
+        let active_a = snapshot_active_model(&c, "model-a");
+
+        let f = fp("model-b", "sha-b", "h2", 6, corpus_gen);
+        let req = ShadowBatchRequest {
+            fingerprint: &f,
+            manifest: r#"{"id":"b"}"#,
+            dimension: dim,
+            expected_chunks: n_chunks,
+            expected_records: n_records,
+            mismatch_policy: MismatchPolicy::Refuse,
+            batch_size: 4,
+        };
+        // Incomplete staging cannot verify or activate.
+        stage_shadow_batch(&c, &req, &b_entries[..5]).unwrap();
+        assert!(activate_shadow_space(&c, &f, Some("model-a")).is_err());
+
+        let queries = held_out_basis_queries(dim, 4);
+        let verify_cfg = ShadowVerifyConfig {
+            fingerprint: &f,
+            held_out: &queries,
+            min_recall_at_k: 1.0,
+            min_mrr: 0.9,
+            max_rank_regression: Some(0.05),
+        };
+        let incomplete = verify_shadow_space(&c, &verify_cfg, Some("model-a")).unwrap();
+        assert!(!incomplete.passed);
+        assert!(!incomplete.complete);
+        assert!(activate_shadow_space(&c, &f, Some("model-a")).is_err());
+
+        // Complete staging, then verify poor quality threshold fails.
+        stage_shadow_batch(&c, &req, &b_entries).unwrap();
+        let bad_queries = vec![HeldOutQuery {
+            query_id: "bad".to_owned(),
+            query_vector: unit_basis_vec(dim, 7, 0.15),
+            baseline_query_vector: None,
+            expected_chunk_ids: vec![1],
+            top_k: 1,
+        }];
+        let bad_quality_cfg = ShadowVerifyConfig {
+            fingerprint: &f,
+            held_out: &bad_queries,
+            min_recall_at_k: 1.0,
+            min_mrr: 1.0,
+            max_rank_regression: None,
+        };
+        let bad_q = verify_shadow_space(&c, &bad_quality_cfg, Some("model-a")).unwrap();
+        assert!(!bad_q.passed);
+        assert!(!bad_q.quality_ok);
+
+        // Corrupt one vector blob -> integrity fails.
+        let saved_blob: Vec<u8> = c
+            .query_row(
+                "SELECT vector FROM shadow_embeddings WHERE model_id='model-b' AND kind='chunk' AND id=1",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        c.execute(
+            "UPDATE shadow_embeddings SET vector=X'00000000' WHERE model_id='model-b' AND kind='chunk' AND id=1",
+            [],
+        )
+        .unwrap();
+        let corrupt = verify_shadow_space(&c, &verify_cfg, Some("model-a")).unwrap();
+        assert!(!corrupt.passed);
+        assert!(!corrupt.integrity_ok);
+        c.execute(
+            "UPDATE shadow_embeddings SET vector=?1 WHERE model_id='model-b' AND kind='chunk' AND id=1",
+            [saved_blob],
+        )
+        .unwrap();
+
+        // Now full verification passes.
+        let ok = verify_shadow_space(&c, &verify_cfg, Some("model-a")).unwrap();
+        assert!(ok.passed, "failures: {:?}", ok.failures);
+        assert!(ok.complete && ok.integrity_ok && ok.quality_ok);
+        assert_eq!(ok.quality.recall_at_k, 1.0);
+        assert_eq!(ok.quality.mrr, 1.0);
+        assert_eq!(ok.quality.baseline_recall_at_k, Some(1.0));
+        assert_eq!(
+            inspect_shadow_space(&c, "model-b").unwrap().unwrap().state,
+            ShadowState::Verified
+        );
+
+        // Faults at every activation boundary roll back cleanly with zero partial state.
+        for fault in [
+            ActivationFault::BeforeBackup,
+            ActivationFault::AfterBackupBeforeSwap,
+            ActivationFault::AfterSwapBeforeCommit,
+        ] {
+            assert!(activate_shadow_space_with_fault(&c, &f, Some("model-a"), fault).is_err());
+            assert_eq!(snapshot_active_model(&c, "model-a"), active_a);
+            assert!(snapshot_active_model(&c, "model-b").is_empty());
+            let rb_rows: i64 = c
+                .query_row("SELECT count(*) FROM embedding_rollback_spaces", [], |r| {
+                    r.get(0)
+                })
+                .unwrap();
+            assert_eq!(rb_rows, 0);
+            assert_eq!(
+                inspect_shadow_space(&c, "model-b").unwrap().unwrap().state,
+                ShadowState::Verified
+            );
+        }
+
+        // Clean activation succeeds atomically.
+        let act = activate_shadow_space(&c, &f, Some("model-a")).unwrap();
+        assert_eq!(act.activated_model_id, "model-b");
+        assert_eq!(act.replaced_model_id.as_deref(), Some("model-a"));
+        assert_eq!(act.activated_vectors, n_chunks + n_records);
+        assert_eq!(act.rollback_vectors_saved, n_chunks + n_records);
+        assert!(snapshot_active_model(&c, "model-a").is_empty());
+        assert_eq!(
+            snapshot_active_model(&c, "model-b").len(),
+            n_chunks + n_records
+        );
+    }
+
+    #[test]
+    fn rollback_and_explicit_cleanup_never_auto_delete_previous_space() {
+        let t = tempfile::tempdir().unwrap();
+        let c = seed_corpus_with_records(&t.path().join("rb.db"), 6, 2);
+        let dim = 16usize;
+        let corpus_gen = compute_corpus_generation(&c).unwrap();
+        let (a_entries, n_chunks, n_records) = build_inputs_for_corpus(&c, "a", dim, true);
+        let (b_entries, _, _) = build_inputs_for_corpus(&c, "b", dim, true);
+        install_active_model(&c, "model-a", r#"{"id":"a"}"#, "h1", dim, &a_entries);
+        let active_a = snapshot_active_model(&c, "model-a");
+
+        let f_b = fp("model-b", "sha-b", "h2", 6, corpus_gen);
+        let req_b = ShadowBatchRequest {
+            fingerprint: &f_b,
+            manifest: r#"{"id":"b"}"#,
+            dimension: dim,
+            expected_chunks: n_chunks,
+            expected_records: n_records,
+            mismatch_policy: MismatchPolicy::Refuse,
+            batch_size: 4,
+        };
+        stage_shadow_batch(&c, &req_b, &b_entries).unwrap();
+        let queries = held_out_basis_queries(dim, 3);
+        let vcfg = ShadowVerifyConfig {
+            fingerprint: &f_b,
+            held_out: &queries,
+            min_recall_at_k: 1.0,
+            min_mrr: 1.0,
+            max_rank_regression: None,
+        };
+        assert!(verify_shadow_space(&c, &vcfg, None).unwrap().passed);
+        activate_shadow_space(&c, &f_b, Some("model-a")).unwrap();
+
+        // Previous space is preserved in embedding_rollback_spaces (never auto-deleted).
+        let rb_count: i64 = c
+            .query_row("SELECT count(*) FROM embedding_rollback_spaces", [], |r| {
+                r.get(0)
+            })
+            .unwrap();
+        assert_eq!(rb_count as usize, n_chunks + n_records + 1); // +1 for __meta__ row
+        let active_b = snapshot_active_model(&c, "model-b");
+        assert_eq!(active_b.len(), n_chunks + n_records);
+
+        // One-step rollback restores model-a byte-for-byte.
+        let rb = rollback_shadow_space(&c, "model-b").unwrap();
+        assert_eq!(rb.rolled_back_model_id, "model-b");
+        assert_eq!(rb.restored_model_id, "model-a");
+        assert_eq!(rb.restored_vectors, n_chunks + n_records);
+        assert_eq!(snapshot_active_model(&c, "model-a"), active_a);
+        assert!(snapshot_active_model(&c, "model-b").is_empty());
+
+        // Rollback rows remain until explicit cleanup.
+        let rb_after: i64 = c
+            .query_row("SELECT count(*) FROM embedding_rollback_spaces", [], |r| {
+                r.get(0)
+            })
+            .unwrap();
+        assert_eq!(rb_after as usize, n_chunks + n_records + 1);
+
+        // ShadowOnly leaves rollback rows intact.
+        let c1 = cleanup_shadow_space(&c, "model-b", CleanupScope::ShadowOnly).unwrap();
+        assert_eq!(c1.shadow_vectors_deleted, n_chunks + n_records);
+        assert_eq!(c1.shadow_spaces_deleted, 1);
+        assert_eq!(c1.rollback_rows_deleted, 0);
+        assert_eq!(snapshot_active_model(&c, "model-a"), active_a);
+
+        // RollbackOnly deletes retained rollback rows while active model-a stays untouched.
+        let c2 = cleanup_shadow_space(&c, "model-b", CleanupScope::RollbackOnly).unwrap();
+        assert_eq!(c2.rollback_rows_deleted, n_chunks + n_records + 1);
+        assert_eq!(snapshot_active_model(&c, "model-a"), active_a);
+
+        // Same-model_id replacement (A v1 -> A v2 -> rollback to A v1).
+        let (a_v2_entries, _, _) = build_inputs_for_corpus(&c, "a-v2", dim, true);
+        let f_a2 = fp("model-a", "sha-a2", "h2", 6, corpus_gen);
+        let req_a2 = ShadowBatchRequest {
+            fingerprint: &f_a2,
+            manifest: r#"{"id":"a-v2"}"#,
+            dimension: dim,
+            expected_chunks: n_chunks,
+            expected_records: n_records,
+            mismatch_policy: MismatchPolicy::Refuse,
+            batch_size: 4,
+        };
+        stage_shadow_batch(&c, &req_a2, &a_v2_entries).unwrap();
+        let vcfg_a2 = ShadowVerifyConfig {
+            fingerprint: &f_a2,
+            held_out: &queries,
+            min_recall_at_k: 1.0,
+            min_mrr: 1.0,
+            max_rank_regression: None,
+        };
+        assert!(verify_shadow_space(&c, &vcfg_a2, None).unwrap().passed);
+        activate_shadow_space(&c, &f_a2, None).unwrap();
+        let h_after: String = c
+            .query_row(
+                "SELECT helper_sha256 FROM embedding_models WHERE identity='model-a'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(h_after, "h2");
+        rollback_shadow_space(&c, "model-a").unwrap();
+        let h_restored: String = c
+            .query_row(
+                "SELECT helper_sha256 FROM embedding_models WHERE identity='model-a'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(h_restored, "h1");
+        assert_eq!(snapshot_active_model(&c, "model-a"), active_a);
+
+        let c3 = cleanup_shadow_space(&c, "model-a", CleanupScope::All).unwrap();
+        assert_eq!(c3.shadow_vectors_deleted, n_chunks + n_records);
+        assert_eq!(c3.rollback_rows_deleted, n_chunks + n_records + 1);
+        assert_eq!(snapshot_active_model(&c, "model-a"), active_a);
+    }
+
+    #[test]
+    fn concurrent_readers_see_only_complete_old_or_complete_new_space() {
+        let t = tempfile::tempdir().unwrap();
+        let db_path = t.path().join("concurrent.db");
+        let c = seed_corpus_with_records(&db_path, 48, 0);
+        let dim = 64usize;
+        let corpus_gen = compute_corpus_generation(&c).unwrap();
+        let expected = 48usize;
+
+        let (a_entries, n_chunks, n_records) = build_inputs_for_corpus(&c, "old", dim, true);
+        let mut b_entries = a_entries.clone();
+        // Distinct direction & byte tag for every B vector so mixed reads are impossible to miss.
+        for e in &mut b_entries {
+            let v = unit_basis_vec(dim, (e.id as usize + 17) % dim, 0.25);
+            e.vector = quantize_vector(&v);
+        }
+        let a_vec_map: std::collections::HashMap<i64, Vec<u8>> =
+            a_entries.iter().map(|e| (e.id, e.vector.clone())).collect();
+        let b_vec_map: std::collections::HashMap<i64, Vec<u8>> =
+            b_entries.iter().map(|e| (e.id, e.vector.clone())).collect();
+
+        install_active_model(&c, "model-a", r#"{"id":"a"}"#, "h-old", dim, &a_entries);
+        let f_b = fp("model-b", "sha-b", "h-new", 6, corpus_gen);
+        let req_b = ShadowBatchRequest {
+            fingerprint: &f_b,
+            manifest: r#"{"id":"b"}"#,
+            dimension: dim,
+            expected_chunks: n_chunks,
+            expected_records: n_records,
+            mismatch_policy: MismatchPolicy::Refuse,
+            batch_size: 8,
+        };
+        stage_shadow_batch(&c, &req_b, &b_entries).unwrap();
+        let queries: Vec<HeldOutQuery> = (0..4)
+            .map(|i| HeldOutQuery {
+                query_id: format!("q-{i}"),
+                query_vector: unit_basis_vec(dim, ((i + 1) + 17) % dim, 0.25),
+                baseline_query_vector: None,
+                expected_chunk_ids: vec![i as i64 + 1],
+                top_k: 3,
+            })
+            .collect();
+        let vcfg = ShadowVerifyConfig {
+            fingerprint: &f_b,
+            held_out: &queries,
+            min_recall_at_k: 1.0,
+            min_mrr: 1.0,
+            max_rank_regression: None,
+        };
+        assert!(verify_shadow_space(&c, &vcfg, None).unwrap().passed);
+
+        let done = Arc::new(AtomicBool::new(false));
+        let seen_a = Arc::new(AtomicUsize::new(0));
+        let seen_b = Arc::new(AtomicUsize::new(0));
+        let violations = Arc::new(AtomicUsize::new(0));
+
+        let mut handles = Vec::new();
+        for _ in 0..2 {
+            let path = db_path.clone();
+            let done_r = Arc::clone(&done);
+            let seen_a_r = Arc::clone(&seen_a);
+            let seen_b_r = Arc::clone(&seen_b);
+            let viol_r = Arc::clone(&violations);
+            let a_map = a_vec_map.clone();
+            let b_map = b_vec_map.clone();
+            handles.push(std::thread::spawn(move || {
+                let rc = crate::store::open(&path, false).unwrap();
+                while !done_r.load(Ordering::Relaxed) {
+                    let tx = rc.unchecked_transaction().unwrap();
+                    let models: Vec<String> = tx
+                        .prepare("SELECT identity FROM embedding_models")
+                        .unwrap()
+                        .query_map([], |r| r.get(0))
+                        .unwrap()
+                        .collect::<rusqlite::Result<Vec<_>>>()
+                        .unwrap();
+                    let rows: Vec<(String, i64, Vec<u8>)> = tx
+                        .prepare("SELECT model, id, vector FROM embeddings ORDER BY id")
+                        .unwrap()
+                        .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
+                        .unwrap()
+                        .collect::<rusqlite::Result<Vec<_>>>()
+                        .unwrap();
+                    let _ = tx.finish();
+
+                    if models.len() != 1 || rows.len() != expected {
+                        viol_r.fetch_add(1, Ordering::SeqCst);
+                        continue;
+                    }
+                    match models[0].as_str() {
+                        "model-a" => {
+                            let ok = rows
+                                .iter()
+                                .all(|(m, id, v)| m == "model-a" && a_map.get(id) == Some(v));
+                            if ok {
+                                seen_a_r.fetch_add(1, Ordering::Relaxed);
+                            } else {
+                                viol_r.fetch_add(1, Ordering::SeqCst);
+                            }
+                        }
+                        "model-b" => {
+                            let ok = rows
+                                .iter()
+                                .all(|(m, id, v)| m == "model-b" && b_map.get(id) == Some(v));
+                            if ok {
+                                seen_b_r.fetch_add(1, Ordering::Relaxed);
+                            } else {
+                                viol_r.fetch_add(1, Ordering::SeqCst);
+                            }
+                        }
+                        _ => {
+                            viol_r.fetch_add(1, Ordering::SeqCst);
+                        }
+                    }
+                }
+            }));
+        }
+
+        // Flip active space back and forth repeatedly under concurrent readers.
+        for _ in 0..25 {
+            activate_shadow_space(&c, &f_b, Some("model-a")).unwrap();
+            std::thread::yield_now();
+            rollback_shadow_space(&c, "model-b").unwrap();
+            std::thread::yield_now();
+        }
+        done.store(true, Ordering::Relaxed);
+        for h in handles {
+            h.join().unwrap();
+        }
+
+        assert_eq!(
+            violations.load(Ordering::SeqCst),
+            0,
+            "concurrent readers must never observe partial or mixed spaces"
+        );
+        assert!(seen_a.load(Ordering::Relaxed) > 0);
+        assert!(seen_b.load(Ordering::Relaxed) > 0);
+    }
+}
+
+/// Release-mode benchmark for #742: measures shadow staging, verification, activation,
+/// rollback, and disk/RAM overhead on synthetic corpora, writing
+/// `docs/benchmarks/search-742-shadow-spaces.json`.
+/// Run with: `FOOTNOTE_RUN_BENCHES=1 cargo test --release --locked -p footnote-search semantic::rebuild::tests::bench_shadow -- --ignored --nocapture`
+#[test]
+#[ignore]
+fn bench_shadow_spaces() {
+    use self::shadow::{
+        MismatchPolicy, ShadowBatchRequest, ShadowVerifyConfig, activate_shadow_space,
+        compute_corpus_generation, rollback_shadow_space, stage_shadow_batch, verify_shadow_space,
+    };
+    use self::shadow_tests::{
+        build_inputs_for_corpus, fp, held_out_basis_queries, install_active_model,
+        seed_corpus_with_records,
+    };
+    use serde_json::json;
+
+    if std::env::var_os("FOOTNOTE_RUN_BENCHES").is_none() {
+        eprintln!("skipping bench_shadow_spaces (set FOOTNOTE_RUN_BENCHES=1 to run)");
+        return;
+    }
+    let t = tempfile::tempdir().unwrap();
+    let n_chunks = 2_000usize;
+    let mut cases = Vec::new();
+
+    for &dim in &[384usize, 768usize] {
+        let db_path = t.path().join(format!("bench-shadow-{dim}.db"));
+        let c = seed_corpus_with_records(&db_path, n_chunks, 0);
+        let corpus_gen = compute_corpus_generation(&c).unwrap();
+        let (a_entries, chunks, records) = build_inputs_for_corpus(&c, "active", dim, true);
+        let (b_entries, _, _) = build_inputs_for_corpus(&c, "shadow", dim, true);
+        install_active_model(&c, "model-a", r#"{"id":"a"}"#, "h1", dim, &a_entries);
+        let _ = c.execute_batch("PRAGMA wal_checkpoint(TRUNCATE);");
+        let file_bytes_before = std::fs::metadata(&db_path).map(|m| m.len()).unwrap_or(0);
+
+        let f_b = fp("model-b", "sha-b", "h2", crate::store::SCHEMA, corpus_gen);
+        let req = ShadowBatchRequest {
+            fingerprint: &f_b,
+            manifest: r#"{"runtime":"onnx","id":"b"}"#,
+            dimension: dim,
+            expected_chunks: chunks,
+            expected_records: records,
+            mismatch_policy: MismatchPolicy::Refuse,
+            batch_size: 64,
+        };
+
+        let t_stage = std::time::Instant::now();
+        let stage_rep = stage_shadow_batch(&c, &req, &b_entries).unwrap();
+        let stage_ms = t_stage.elapsed().as_secs_f64() * 1000.0;
+        let _ = c.execute_batch("PRAGMA wal_checkpoint(TRUNCATE);");
+        let file_bytes_after_stage = std::fs::metadata(&db_path).map(|m| m.len()).unwrap_or(0);
+
+        let queries = held_out_basis_queries(dim, 8);
+        let vcfg = ShadowVerifyConfig {
+            fingerprint: &f_b,
+            held_out: &queries,
+            min_recall_at_k: 1.0,
+            min_mrr: 1.0,
+            max_rank_regression: Some(0.0),
+        };
+        let t_verify = std::time::Instant::now();
+        let vrep = verify_shadow_space(&c, &vcfg, Some("model-a")).unwrap();
+        let verify_ms = t_verify.elapsed().as_secs_f64() * 1000.0;
+        assert!(vrep.passed, "bench verify failed: {:?}", vrep.failures);
+
+        let t_act = std::time::Instant::now();
+        let act_rep = activate_shadow_space(&c, &f_b, Some("model-a")).unwrap();
+        let activate_ms = t_act.elapsed().as_secs_f64() * 1000.0;
+        let _ = c.execute_batch("PRAGMA wal_checkpoint(TRUNCATE);");
+        let file_bytes_after_activate = std::fs::metadata(&db_path).map(|m| m.len()).unwrap_or(0);
+
+        let t_rb = std::time::Instant::now();
+        let rb_rep = rollback_shadow_space(&c, "model-b").unwrap();
+        let rollback_ms = t_rb.elapsed().as_secs_f64() * 1000.0;
+        let _ = c.execute_batch("PRAGMA wal_checkpoint(TRUNCATE);");
+        let file_bytes_after_rollback = std::fs::metadata(&db_path).map(|m| m.len()).unwrap_or(0);
+
+        let logical_vector_bytes = (n_chunks * (4 + dim)) as u64;
+        let estimated_batch_ram_bytes = (req.batch_size * (4 + dim)) as u64;
+
+        cases.push(json!({
+            "dimension": dim,
+            "chunks": n_chunks,
+            "batch_size": req.batch_size,
+            "batches_committed": stage_rep.batches_committed,
+            "build_stage_ms": stage_ms,
+            "verify_ms": verify_ms,
+            "activate_ms": activate_ms,
+            "activate_us": act_rep.activation_us,
+            "rollback_ms": rollback_ms,
+            "rollback_us": rb_rep.rollback_us,
+            "logical_vector_bytes": logical_vector_bytes,
+            "estimated_batch_ram_bytes": estimated_batch_ram_bytes,
+            "db_bytes_before_stage": file_bytes_before,
+            "db_bytes_after_stage": file_bytes_after_stage,
+            "stage_disk_overhead_bytes": file_bytes_after_stage.saturating_sub(file_bytes_before),
+            "db_bytes_after_activate": file_bytes_after_activate,
+            "activate_disk_overhead_bytes": file_bytes_after_activate.saturating_sub(file_bytes_after_stage),
+            "db_bytes_after_rollback": file_bytes_after_rollback,
+            "recall_at_k": vrep.quality.recall_at_k,
+            "mrr": vrep.quality.mrr,
+        }));
+    }
+
+    let payload = json!({
+        "issue": 742,
+        "benchmark": "bench_shadow_spaces",
+        "profile": "release",
+        "os": std::env::consts::OS,
+        "arch": std::env::consts::ARCH,
+        "corpus_chunks": n_chunks,
+        "scope_note": "Single-host synthetic measurement only. Active and shadow vectors use precomputed int8 blobs to isolate SQLite staging, verification, activation, rollback, and storage overhead.",
+        "cases": cases,
+    });
+    let out_path = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../docs/benchmarks/search-742-shadow-spaces.json");
+    std::fs::write(
+        &out_path,
+        serde_json::to_string_pretty(&payload).unwrap() + "\n",
+    )
+    .unwrap();
+    println!("wrote {}", out_path.display());
+}
