@@ -869,7 +869,7 @@ fn handle(
     if !object.contains_key("id") {
         return None;
     }
-    let params = object.get("params").cloned().unwrap_or(Value::Null);
+    let params = object.get("params").unwrap_or(&Value::Null);
     Some(match method {
         "initialize" => {
             if let Some(name) = clean_meta_value(params["clientInfo"]["name"].as_str())
@@ -877,7 +877,7 @@ fn handle(
             {
                 session_meta.client_agent = Some(name);
             }
-            rpc_ok(id, initialize(&params))
+            rpc_ok(id, initialize(params))
         }
         "ping" => rpc_ok(id, json!({})),
         "tools/list" => {
@@ -892,9 +892,10 @@ fn handle(
                     "invalid params: tools/call requires a string name",
                 ));
             };
+            let empty = Value::Object(serde_json::Map::new());
             let arguments = match params.get("arguments") {
-                None | Some(Value::Null) => json!({}),
-                Some(Value::Object(_)) => params["arguments"].clone(),
+                None | Some(Value::Null) => &empty,
+                Some(args @ Value::Object(_)) => args,
                 Some(_) => {
                     return Some(rpc_error(
                         id,
@@ -907,7 +908,7 @@ fn handle(
             // report a tool error, then keep serving the rest of the conversation.
             let started = std::time::Instant::now();
             let result = match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                run_tool(shared, name, &arguments, session_meta)
+                run_tool(shared, name, arguments, session_meta)
             })) {
                 Ok(result) => result,
                 Err(_) => tool_envelope(
@@ -917,7 +918,7 @@ fn handle(
             };
             rpc_ok(
                 id,
-                audited(shared, session, name, &arguments, result, started.elapsed()),
+                audited(shared, session, name, arguments, result, started.elapsed()),
             )
         }
         // The window's read-only reads (#258): an allowlisted CLI read answered in this process instead of a spawned one.
