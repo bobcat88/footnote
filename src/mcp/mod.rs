@@ -438,9 +438,10 @@ pub fn session_loop<R: BufRead, W: Write>(
     Ok(())
 }
 
-/// A JSON-RPC response that is neither a protocol error nor a tool error.
+/// A JSON-RPC response that is not a protocol/transport error. Inner tool `isError: true` replies are
+/// classified on the `mcp.<tool>` span instead of double-counted on `daemon.tools/call`.
 fn response_ok(response: &Value) -> bool {
-    response.get("error").is_none() && response["result"]["isError"] != true
+    response.get("error").is_none()
 }
 
 /// Whether a request's span counts as a success. Clients of MCP 2026-07-28 that also speak the `initialize` protocol
@@ -885,12 +886,49 @@ fn initialize(params: &Value) -> Value {
     })
 }
 
+fn classify_tool_error(msg: &str) -> &'static str {
+    let lower = msg.to_ascii_lowercase();
+    if lower.contains("not found")
+        || lower.contains("no memory")
+        || lower.contains("unknown id")
+        || lower.contains("does not exist")
+    {
+        "not_found"
+    } else if lower.contains("missing ")
+        || lower.contains("required")
+        || lower.contains("invalid ")
+        || lower.contains("unknown tool")
+        || lower.contains("unknown argument")
+        || lower.contains("unsupported ")
+        || lower.contains("must be ")
+        || lower.contains("cannot be empty")
+        || lower.contains("too long")
+        || lower.contains("exceeds the ")
+        || lower.contains("duplicate")
+        || lower.contains("switched off")
+        || lower.contains("not allowed")
+        || lower.contains("bad ")
+        || lower.contains("parse ")
+    {
+        "invalid_input"
+    } else {
+        "internal"
+    }
+}
+
 fn run_tool(shared: &Shared, name: &str, args: &Value, session_meta: &SessionMeta) -> Value {
     footnote_search::store::take_lean_bytes(); // only this call's results count
-    let result = crate::metrics::timed!(
-        format!("mcp.{name}"),
-        dispatch(shared, name, args, session_meta)
-    );
+    let span = crate::metrics::Span::begin(|| format!("mcp.{name}"));
+    let result = dispatch(shared, name, args, session_meta);
+    if let Some(span) = span {
+        match &result {
+            Ok(_) => span.finish(true),
+            Err(e) => {
+                let msg = format!("{e:#}");
+                span.finish_err(classify_tool_error(&msg));
+            }
+        }
+    }
     log_lean(name);
     match result {
         Ok(value) => tool_result(match value {
