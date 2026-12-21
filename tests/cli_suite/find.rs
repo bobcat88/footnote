@@ -503,7 +503,8 @@ fn corpora_index_indexes_local_folders_offline_disambiguates_and_rejects_empty()
 fn disabling_crawler_blocks_online_crawl_refresh_and_auto_yes_while_offline_works() {
     use std::sync::{
         Arc,
-        atomic::{AtomicUsize, Ordering},
+        atomic::{AtomicBool, AtomicUsize, Ordering},
+        mpsc,
     };
     let t = tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR")).unwrap();
     let state = t.path().join("state");
@@ -515,14 +516,42 @@ fn disabling_crawler_blocks_online_crawl_refresh_and_auto_yes_while_offline_work
 
     // Loopback HTTP trap: must receive zero requests while `library.crawler_enabled = false`.
     let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    listener.set_nonblocking(true).unwrap();
     let port = listener.local_addr().unwrap().port();
     let hits = Arc::new(AtomicUsize::new(0));
     let hits_bg = hits.clone();
-    std::thread::spawn(move || {
-        for _ in listener.incoming().flatten() {
-            hits_bg.fetch_add(1, Ordering::SeqCst);
+    let stop = Arc::new(AtomicBool::new(false));
+    let stop_bg = stop.clone();
+    let (drain_tx, drain_rx) = mpsc::channel::<mpsc::Sender<()>>();
+    let listener_thread = std::thread::spawn(move || {
+        loop {
+            match listener.accept() {
+                Ok((_stream, _)) => {
+                    hits_bg.fetch_add(1, Ordering::SeqCst);
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                    while let Ok(ack) = drain_rx.try_recv() {
+                        let _ = ack.send(());
+                    }
+                    if stop_bg.load(Ordering::SeqCst) {
+                        while listener.accept().is_ok() {
+                            hits_bg.fetch_add(1, Ordering::SeqCst);
+                        }
+                        break;
+                    }
+                    std::thread::sleep(std::time::Duration::from_millis(5));
+                }
+                Err(_) => break,
+            }
         }
     });
+    let drain_listener = || {
+        let (ack_tx, ack_rx) = mpsc::channel();
+        drain_tx.send(ack_tx).unwrap();
+        ack_rx
+            .recv_timeout(std::time::Duration::from_secs(5))
+            .expect("listener thread did not drain pending connections in time");
+    };
 
     footnote()
         .args(["config", "set", "library.crawler_enabled", "false"])
@@ -568,10 +597,25 @@ fn disabling_crawler_blocks_online_crawl_refresh_and_auto_yes_while_offline_work
         assert!(String::from_utf8_lossy(&auto_out.stdout).contains("crawler"));
     }
 
+    drain_listener();
     assert_eq!(
         hits.load(Ordering::SeqCst),
         0,
         "no HTTP request may fire when crawler is off"
+    );
+
+    // Confirm the synchronized listener reliably detects an injected connection.
+    drop(
+        std::net::TcpStream::connect(("127.0.0.1", port))
+            .expect("failed to inject probe connection to listener"),
+    );
+    drain_listener();
+    stop.store(true, Ordering::SeqCst);
+    listener_thread.join().unwrap();
+    assert_eq!(
+        hits.load(Ordering::SeqCst),
+        1,
+        "listener must detect the single injected probe connection after draining and joining"
     );
 
     // Local offline indexing paths still work with `library.crawler_enabled = false`.

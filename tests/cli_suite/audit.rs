@@ -348,6 +348,8 @@ fn two_sessions_open_at_once_keep_one_chain() {
 fn a_server_starting_during_an_append_waits_instead_of_refusing() {
     use std::io::{BufRead, BufReader, Write};
     use std::process::Stdio;
+    use std::sync::mpsc;
+    use std::time::Duration;
     let t = tmp();
     let db = fixture(&t);
     let audit = t.path().join("audit.jsonl");
@@ -372,7 +374,7 @@ fn a_server_starting_during_an_append_waits_instead_of_refusing() {
     let out = first.wait_with_output_after(&format!("{msg}\n"));
     assert!(out.contains("\"result\""), "{out}");
 
-    // Hold the append lock, start a second server, release after 300 ms: it must answer.
+    // Hold the append lock, start a second server, and send a request while the lock is held.
     let held = std::fs::OpenOptions::new()
         .read(true)
         .append(true)
@@ -387,18 +389,92 @@ fn a_server_starting_during_an_append_waits_instead_of_refusing() {
             .spawn()
             .unwrap(),
     );
-    std::thread::sleep(std::time::Duration::from_millis(300));
-    held.unlock().unwrap();
     writeln!(child.stdin.as_mut().unwrap(), "{msg}").unwrap();
-    let mut line = String::new();
-    BufReader::new(child.stdout.take().unwrap())
-        .read_line(&mut line)
-        .unwrap();
+    child.stdin.as_mut().unwrap().flush().unwrap();
+
+    let stdout = child.stdout.take().unwrap();
+    let (tx, rx) = mpsc::channel();
+    let reader = std::thread::spawn(move || {
+        let mut line = String::new();
+        let res = BufReader::new(stdout).read_line(&mut line).map(|_| line);
+        let _ = tx.send(res);
+    });
+
+    // Observe that the second server has attempted startup and does NOT respond before unlock.
+    match rx.recv_timeout(Duration::from_millis(300)) {
+        Ok(Ok(line)) => {
+            held.unlock().unwrap();
+            drop(child.stdin.take());
+            let _ = reader.join();
+            let status = child.wait_with_output().unwrap();
+            panic!(
+                "server responded before append lock was released: {line} stderr={}",
+                String::from_utf8_lossy(&status.stderr)
+            );
+        }
+        Ok(Err(e)) => {
+            held.unlock().unwrap();
+            drop(child.stdin.take());
+            let _ = reader.join();
+            let status = child.wait_with_output().unwrap();
+            panic!(
+                "failed reading stdout while append lock was held: {e} stderr={}",
+                String::from_utf8_lossy(&status.stderr)
+            );
+        }
+        Err(mpsc::RecvTimeoutError::Disconnected) => {
+            held.unlock().unwrap();
+            drop(child.stdin.take());
+            let _ = reader.join();
+            let status = child.wait_with_output().unwrap();
+            panic!(
+                "server closed stdout before append lock was released; status={} stderr={}",
+                status.status,
+                String::from_utf8_lossy(&status.stderr)
+            );
+        }
+        Err(mpsc::RecvTimeoutError::Timeout) => {
+            assert!(
+                child.try_wait().unwrap().is_none(),
+                "server exited prematurely while append lock was held"
+            );
+        }
+    }
+
+    held.unlock().unwrap();
+
+    // After unlock, require a successful response within a bounded deadline.
+    let line = match rx.recv_timeout(Duration::from_secs(10)) {
+        Ok(Ok(line)) => line,
+        Ok(Err(e)) => {
+            drop(child.stdin.take());
+            let _ = reader.join();
+            let status = child.wait_with_output().unwrap();
+            panic!(
+                "failed reading server response after unlock: {e} status={} stderr={}",
+                status.status,
+                String::from_utf8_lossy(&status.stderr)
+            );
+        }
+        Err(err) => {
+            let _ = child.kill();
+            drop(child.stdin.take());
+            let _ = reader.join();
+            let status = child.wait_with_output().unwrap();
+            panic!(
+                "timed out or disconnected waiting for server response after unlock ({err}); status={} stderr={}",
+                status.status,
+                String::from_utf8_lossy(&status.stderr)
+            );
+        }
+    };
     drop(child.stdin.take());
+    let _ = reader.join();
     let status = child.wait_with_output().unwrap();
     assert!(
         line.contains("\"result\""),
-        "server refused: {line} {}",
+        "server refused: {line} status={} stderr={}",
+        status.status,
         String::from_utf8_lossy(&status.stderr)
     );
 }
