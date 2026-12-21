@@ -715,6 +715,58 @@ fn rpc_error(id: Value, code: i64, message: impl Into<String>) -> Value {
     json!({"jsonrpc":"2.0","id":id,"error":{"code":code,"message":message.into()}})
 }
 
+/// Classify a failed MCP tool result into a bounded [`crate::audit::ErrorCategory`].
+/// Never returns raw error text, arguments, paths, prompts, or secrets.
+fn classify_mcp_error(result: &Value) -> crate::audit::ErrorCategory {
+    use crate::audit::ErrorCategory;
+    let text = result
+        .get("content")
+        .and_then(Value::as_array)
+        .and_then(|items| items.first())
+        .and_then(|item| item.get("text"))
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .to_ascii_lowercase();
+
+    if text.contains("timeout") || text.contains("timed out") || text.contains("deadline") {
+        ErrorCategory::Timeout
+    } else if text.contains("internal error") || text.contains("panic") || text.contains("corrupt")
+    {
+        ErrorCategory::Internal
+    } else if text.contains("config")
+        || text.contains("not configured")
+        || text.contains("missing key")
+        || text.contains("disabled")
+        || text.contains("permission denied")
+        || text.contains("unauthorized")
+    {
+        ErrorCategory::Configuration
+    } else if text.contains("invalid")
+        || text.contains("missing required")
+        || text.contains("unknown tool")
+        || text.contains("unknown argument")
+        || text.contains("expected ")
+        || text.contains("validation")
+        || text.contains("bad request")
+        || text.contains("exceeds")
+        || text.contains("must be")
+    {
+        ErrorCategory::Validation
+    } else if text.contains("database")
+        || text.contains("sqlite")
+        || text.contains("storage")
+        || text.contains("disk")
+        || text.contains("i/o")
+        || text.contains("no such file")
+        || text.contains("not found")
+        || text.contains("lock")
+    {
+        ErrorCategory::Storage
+    } else {
+        ErrorCategory::Unknown
+    }
+}
+
 /// Append the call to the audit log, then bind the response to that log line
 /// through `_meta.footnote`.
 ///
@@ -747,7 +799,17 @@ fn audited(
         .get("isError")
         .and_then(Value::as_bool)
         .unwrap_or(false);
-    match audit.append(session, tool, args, ok, &result, elapsed.as_millis() as u64) {
+    let error_category = (!ok).then(|| classify_mcp_error(&result));
+    match audit.append_with_meta(
+        session,
+        tool,
+        args,
+        ok,
+        &result,
+        elapsed.as_millis() as u64,
+        env!("CARGO_PKG_VERSION"),
+        error_category,
+    ) {
         Ok(entry) => {
             if let Some(object) = result.as_object_mut() {
                 object.insert("_meta".into(), json!({"footnote": entry.to_meta(session)}));

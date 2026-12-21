@@ -201,6 +201,32 @@ pub struct Appended {
     pub mac: Option<String>,
 }
 
+/// Bounded classification of a failed MCP tool call for audit logging.
+/// Contains no raw error text, arguments, paths, prompts, or secrets.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ErrorCategory {
+    Validation,
+    Configuration,
+    Storage,
+    Timeout,
+    Internal,
+    Unknown,
+}
+
+impl ErrorCategory {
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Validation => "validation",
+            Self::Configuration => "configuration",
+            Self::Storage => "storage",
+            Self::Timeout => "timeout",
+            Self::Internal => "internal",
+            Self::Unknown => "unknown",
+        }
+    }
+}
+
 impl Appended {
     #[must_use]
     pub fn to_meta(&self, session: &str) -> Value {
@@ -446,6 +472,30 @@ impl Audit {
         result: &Value,
         elapsed_ms: u64,
     ) -> Result<Appended> {
+        self.append_with_meta(
+            session,
+            tool,
+            args,
+            ok,
+            result,
+            elapsed_ms,
+            env!("CARGO_PKG_VERSION"),
+            None,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn append_with_meta(
+        &mut self,
+        session: &str,
+        tool: &str,
+        args: &Value,
+        ok: bool,
+        result: &Value,
+        elapsed_ms: u64,
+        engine_version: &str,
+        error_category: Option<ErrorCategory>,
+    ) -> Result<Appended> {
         // Neither hash depends on the chain head, so both run before the lock: large tool results no longer hold it.
         let args_sha256 = canonical_hash(args)?;
         let result_sha256 = canonical_hash(result)?;
@@ -526,8 +576,13 @@ impl Audit {
             "ok": ok,
             "result_sha256": result_sha256,
             "elapsed_ms": elapsed_ms,
+            "engine_version": engine_version,
             "prev": self.head.hash,
         });
+        if !ok {
+            entry["error_category"] =
+                json!(error_category.unwrap_or(ErrorCategory::Unknown).as_str());
+        }
         let mut buf = Vec::with_capacity(256);
         let mac = match &self.key {
             Some(key) => {
@@ -563,6 +618,7 @@ impl Audit {
         if let Err(err) = written {
             // A partial line would make the next append and every `open` fail. Cut it
             // back while the lock is still held; best effort, the original error wins.
+            // lint-ignore: let-underscore-write - best-effort rollback after write failure; original error wins
             let _ = locked.0.set_len(cur_len);
             return Err(err.into());
         }
@@ -2014,5 +2070,126 @@ mod single_pass_tests {
         let report = verify_detailed(&path, Some(&key)).unwrap();
         assert_eq!(report.entries, 2);
         assert_eq!(report.legacy_partial, 0);
+    }
+
+    #[test]
+    fn append_with_meta_logs_engine_version_and_bounded_error_category() {
+        let t = tempfile::tempdir().unwrap();
+        #[cfg(unix)]
+        let root = std::fs::canonicalize(t.path()).unwrap();
+        #[cfg(windows)]
+        let root = t.path().to_path_buf();
+        let path = root.join("audit.jsonl");
+        let key = vec![0x42_u8; 32];
+        let mut audit = Audit::open(&path, Some(key.clone())).unwrap();
+
+        audit
+            .append_with_meta(
+                "s1",
+                "footnote_recall",
+                &json!({"query": "super-secret-prompt"}),
+                true,
+                &json!({"ok": true}),
+                10,
+                "1.2.3",
+                None,
+            )
+            .unwrap();
+
+        let categories = [
+            (Some(ErrorCategory::Validation), "validation"),
+            (Some(ErrorCategory::Configuration), "configuration"),
+            (Some(ErrorCategory::Storage), "storage"),
+            (Some(ErrorCategory::Timeout), "timeout"),
+            (Some(ErrorCategory::Internal), "internal"),
+            (Some(ErrorCategory::Unknown), "unknown"),
+            (None, "unknown"),
+        ];
+        for (cat, expected) in categories {
+            audit
+                .append_with_meta(
+                    "s1",
+                    "footnote_recall",
+                    &json!({"path": "/secret/path"}),
+                    false,
+                    &json!({"error": "raw-secret-error-message"}),
+                    5,
+                    "1.2.3",
+                    cat,
+                )
+                .unwrap();
+            let raw = std::fs::read_to_string(&path).unwrap();
+            let last: Value = serde_json::from_str(raw.lines().last().unwrap()).unwrap();
+            assert_eq!(last["engine_version"], "1.2.3");
+            assert_eq!(last["error_category"], expected);
+            assert!(!raw.contains("raw-secret-error-message"));
+            assert!(!raw.contains("/secret/path"));
+            assert!(!raw.contains("super-secret-prompt"));
+        }
+
+        let raw = std::fs::read_to_string(&path).unwrap();
+        let first: Value = serde_json::from_str(raw.lines().next().unwrap()).unwrap();
+        assert_eq!(first["engine_version"], "1.2.3");
+        assert!(first.get("error_category").is_none());
+
+        let report = verify_detailed(&path, Some(&key)).unwrap();
+        assert_eq!(report.entries, 8);
+    }
+
+    #[test]
+    fn historical_entries_without_version_or_category_verify_and_allow_append() {
+        let t = tempfile::tempdir().unwrap();
+        #[cfg(unix)]
+        let root = std::fs::canonicalize(t.path()).unwrap();
+        #[cfg(windows)]
+        let root = t.path().to_path_buf();
+        let path = root.join("audit.jsonl");
+        let key = vec![0x77_u8; 32];
+        let mut entry = json!({
+            "seq": 1,
+            "ts_ms": 1_700_000_000_000_u64,
+            "session": "old-session",
+            "tool": "footnote_recall",
+            "args_sha256": canonical_hash(&json!({"q": "x"})).unwrap(),
+            "ok": false,
+            "result_sha256": canonical_hash(&json!({"error": "old"})).unwrap(),
+            "elapsed_ms": 3,
+            "prev": GENESIS,
+            "mac_version": FULL_ENTRY_MAC_VERSION,
+        });
+        let mac = full_entry_mac(&hmac_key(&key), &mut entry).unwrap();
+        entry["mac"] = json!(mac);
+        entry.sort_all_objects();
+        let h = entry_hash(GENESIS, &entry).unwrap();
+        entry["hash"] = json!(h);
+        std::fs::write(&path, format!("{entry}\n")).unwrap();
+
+        let mut audit = Audit::open(&path, Some(key.clone())).unwrap();
+        let appended = audit
+            .append(
+                "new-session",
+                "footnote_recall",
+                &json!({"q": "y"}),
+                true,
+                &json!({"ok": true}),
+                4,
+            )
+            .unwrap();
+        assert_eq!(appended.seq, 2);
+        drop(audit);
+
+        let raw = std::fs::read_to_string(&path).unwrap();
+        let lines: Vec<Value> = raw
+            .lines()
+            .map(|l| serde_json::from_str(l).unwrap())
+            .collect();
+        assert_eq!(lines.len(), 2);
+        assert!(lines[0].get("engine_version").is_none());
+        assert!(lines[0].get("error_category").is_none());
+        assert_eq!(lines[1]["engine_version"], env!("CARGO_PKG_VERSION"));
+        assert!(lines[1].get("error_category").is_none());
+
+        let report = verify_detailed(&path, Some(&key)).unwrap();
+        assert_eq!(report.entries, 2);
     }
 }
