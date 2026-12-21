@@ -1164,6 +1164,52 @@ fn build_recall_entries(
     Ok(out)
 }
 
+fn cmp_seed(a: &SeedInfo, b: &SeedInfo) -> std::cmp::Ordering {
+    b.score.total_cmp(&a.score).then_with(|| b.id.cmp(&a.id))
+}
+
+fn select_top_seeds(seeds: &mut Vec<SeedInfo>, k: usize) {
+    if k == 0 {
+        seeds.clear();
+        return;
+    }
+    if k < seeds.len() {
+        seeds.select_nth_unstable_by(k - 1, cmp_seed);
+        seeds.truncate(k);
+        seeds.sort_unstable_by(cmp_seed);
+    } else {
+        seeds.sort_by(cmp_seed);
+    }
+}
+
+fn cmp_scored_candidate(
+    a: &ScoredRecallCandidate<'_>,
+    b: &ScoredRecallCandidate<'_>,
+) -> std::cmp::Ordering {
+    b.activation
+        .total_cmp(&a.activation)
+        .then_with(|| a.rank_idx.cmp(&b.rank_idx))
+        .then_with(|| b.id.cmp(&a.id))
+}
+
+fn select_top_candidates(
+    scored: &mut Vec<ScoredRecallCandidate<'_>>,
+    limit: usize,
+    per_session: Option<usize>,
+) {
+    if limit == 0 {
+        scored.clear();
+        return;
+    }
+    if per_session.is_none() && limit < scored.len() {
+        scored.select_nth_unstable_by(limit - 1, cmp_scored_candidate);
+        scored.truncate(limit);
+        scored.sort_unstable_by(cmp_scored_candidate);
+    } else {
+        scored.sort_by(cmp_scored_candidate);
+    }
+}
+
 fn recall_traced_with_options(
     c: &Connection,
     query: &str,
@@ -1267,8 +1313,7 @@ fn recall_traced_with_options(
             score: d.init_score,
         })
         .collect();
-    seed_candidates.sort_by(|a, b| b.score.total_cmp(&a.score).then_with(|| b.id.cmp(&a.id)));
-    seed_candidates.truncate(ASSOC_SEEDS);
+    select_top_seeds(&mut seed_candidates, ASSOC_SEEDS);
 
     let AssociativeExpansion {
         scores: assoc_map,
@@ -1329,12 +1374,7 @@ fn recall_traced_with_options(
         });
     }
 
-    scored.sort_by(|a, b| {
-        b.activation
-            .total_cmp(&a.activation)
-            .then_with(|| a.rank_idx.cmp(&b.rank_idx))
-            .then_with(|| b.id.cmp(&a.id))
-    });
+    select_top_candidates(&mut scored, limit, options.per_session);
     let min_score = options.min_score.map(f64::from);
     let mut gate = SessionCap::new(options.per_session);
     let mut winners: Vec<ScoredRecallCandidate<'_>> = Vec::with_capacity(limit.min(scored.len()));
@@ -1758,6 +1798,226 @@ mod tests {
                 base_vec_elems / iters,
                 filt_vec_elems / iters
             );
+        }
+    }
+
+    #[test]
+    fn recall_partial_sort_parity_and_boundaries() {
+        // 1. Seed retention exact ties at the 4th seed boundary (score desc, ID desc).
+        let base_seeds: Vec<(i64, f64)> = vec![
+            (10, 0.5),
+            (30, 0.5),
+            (20, 0.5),
+            (40, 0.5),
+            (50, 0.5),
+            (60, 0.9),
+            (5, 0.1),
+            (15, 0.5),
+        ];
+        let make_seeds = || -> Vec<SeedInfo> {
+            base_seeds
+                .iter()
+                .map(|&(id, score)| SeedInfo { id, score })
+                .collect()
+        };
+        for k in [
+            0usize,
+            1,
+            ASSOC_SEEDS,
+            base_seeds.len(),
+            base_seeds.len() + 5,
+        ] {
+            let mut full = make_seeds();
+            full.sort_by(cmp_seed);
+            full.truncate(k);
+
+            let mut partial = make_seeds();
+            select_top_seeds(&mut partial, k);
+
+            let full_view: Vec<(i64, u64)> =
+                full.iter().map(|s| (s.id, s.score.to_bits())).collect();
+            let part_view: Vec<(i64, u64)> =
+                partial.iter().map(|s| (s.id, s.score.to_bits())).collect();
+            assert_eq!(part_view, full_view, "seed parity mismatch for k={k}");
+        }
+
+        // 2. Final candidate limiting: exact ties at limit boundary, limit == 0, limit >= N,
+        //    min_score, and per_session.
+        let metas: Vec<MemoryMeta> = (0..10)
+            .map(|i| MemoryMeta {
+                kind: "note".to_string(),
+                scope: "global".to_string(),
+                observed_at: "2026-01-01".to_string(),
+                supersedes: None,
+                session: Some(if i < 5 {
+                    "s1".to_string()
+                } else {
+                    "s2".to_string()
+                }),
+            })
+            .collect();
+        let make_cands = || -> Vec<ScoredRecallCandidate<'_>> {
+            vec![
+                (1.0, 2, 100, 0),
+                (0.75, 3, 201, 1),
+                (0.75, 1, 202, 2),
+                (0.75, 1, 205, 3),
+                (0.75, 1, 203, 4),
+                (0.75, 1, 204, 5),
+                (0.50, 0, 300, 6),
+                (0.25, 4, 400, 7),
+                (0.75, 2, 206, 8),
+                (0.75, 1, 200, 9),
+            ]
+            .into_iter()
+            .map(|(activation, rank_idx, id, m)| ScoredRecallCandidate {
+                activation,
+                rank_idx,
+                id,
+                meta: &metas[m],
+                show_score: false,
+                kind: RecallCandidateKind::Neighbor,
+            })
+            .collect()
+        };
+
+        let collect_winners = |cands: Vec<ScoredRecallCandidate<'_>>,
+                               limit: usize,
+                               min_score: Option<f64>,
+                               per_session: Option<usize>| {
+            let mut gate = SessionCap::new(per_session);
+            let mut out = Vec::new();
+            for cand in cands {
+                if out.len() >= limit {
+                    break;
+                }
+                if min_score.is_some_and(|min| cand.activation < min) {
+                    break;
+                }
+                if gate.allow(cand.meta.session.as_deref()) {
+                    out.push((cand.id, cand.activation.to_bits()));
+                }
+            }
+            out
+        };
+
+        for limit in [0usize, 1, 4, 10, 20] {
+            for min_score in [None, Some(0.75), Some(0.8)] {
+                for per_session in [None, Some(2)] {
+                    let mut full = make_cands();
+                    full.sort_by(cmp_scored_candidate);
+                    let expected = collect_winners(full, limit, min_score, per_session);
+
+                    let mut partial = make_cands();
+                    select_top_candidates(&mut partial, limit, per_session);
+                    let actual = collect_winners(partial, limit, min_score, per_session);
+
+                    assert_eq!(
+                        actual, expected,
+                        "candidate parity mismatch for limit={limit} min_score={min_score:?} per_session={per_session:?}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    #[ignore = "manual release benchmark for #807"]
+    fn bench_recall_partial_sort_807() {
+        let meta = MemoryMeta {
+            kind: "note".to_string(),
+            scope: "global".to_string(),
+            observed_at: "2026-01-01".to_string(),
+            supersedes: None,
+            session: None,
+        };
+        let lcg = |seed: &mut u64| -> u64 {
+            *seed = seed
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            *seed
+        };
+        for &n in &[1_000usize, 10_000, 50_000] {
+            let iters = match n {
+                1_000 => 400,
+                10_000 => 100,
+                _ => 25,
+            };
+            let mut rng = 0x807_u64;
+            let base_seeds: Vec<(i64, f64)> = (0..n)
+                .map(|i| (i as i64, (lcg(&mut rng) % 1000) as f64 / 1000.0))
+                .collect();
+            let make_seeds = || -> Vec<SeedInfo> {
+                base_seeds
+                    .iter()
+                    .map(|&(id, score)| SeedInfo { id, score })
+                    .collect()
+            };
+
+            // (a) Seed retention benchmark (k = 4)
+            let t0 = std::time::Instant::now();
+            for _ in 0..iters {
+                let mut v = make_seeds();
+                v.sort_by(cmp_seed);
+                v.truncate(ASSOC_SEEDS);
+                std::hint::black_box(&v);
+            }
+            let full_us = t0.elapsed().as_secs_f64() * 1e6 / (iters as f64);
+
+            let t1 = std::time::Instant::now();
+            for _ in 0..iters {
+                let mut v = make_seeds();
+                select_top_seeds(&mut v, ASSOC_SEEDS);
+                std::hint::black_box(&v);
+            }
+            let part_us = t1.elapsed().as_secs_f64() * 1e6 / (iters as f64);
+            println!(
+                "seeds n={n} k={ASSOC_SEEDS}: full_us={full_us:.1} partial_us={part_us:.1} speedup={:.2}x",
+                full_us / part_us
+            );
+
+            // (b) Final candidate limiting benchmark (k = 4, 10, 20)
+            let base_cands: Vec<(f64, usize, i64)> = (0..n)
+                .map(|i| {
+                    let s = (lcg(&mut rng) % 1000) as f64 / 1000.0;
+                    (s, i, i as i64)
+                })
+                .collect();
+            let make_vec = || -> Vec<ScoredRecallCandidate<'_>> {
+                base_cands
+                    .iter()
+                    .map(|&(activation, rank_idx, id)| ScoredRecallCandidate {
+                        activation,
+                        rank_idx,
+                        id,
+                        meta: &meta,
+                        show_score: false,
+                        kind: RecallCandidateKind::Neighbor,
+                    })
+                    .collect()
+            };
+            for &limit in &[4usize, 10, 20] {
+                let t0 = std::time::Instant::now();
+                for _ in 0..iters {
+                    let mut v = make_vec();
+                    v.sort_by(cmp_scored_candidate);
+                    v.truncate(limit);
+                    std::hint::black_box(&v);
+                }
+                let full_us = t0.elapsed().as_secs_f64() * 1e6 / (iters as f64);
+
+                let t1 = std::time::Instant::now();
+                for _ in 0..iters {
+                    let mut v = make_vec();
+                    select_top_candidates(&mut v, limit, None);
+                    std::hint::black_box(&v);
+                }
+                let part_us = t1.elapsed().as_secs_f64() * 1e6 / (iters as f64);
+                println!(
+                    "cands n={n} limit={limit}: full_us={full_us:.1} partial_us={part_us:.1} speedup={:.2}x",
+                    full_us / part_us
+                );
+            }
         }
     }
 }
