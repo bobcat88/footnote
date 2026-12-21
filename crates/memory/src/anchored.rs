@@ -156,7 +156,8 @@ pub fn anchored_in_scope(
     };
 
     let row_ids: Vec<i64> = rows.iter().map(|(id, ..)| *id).collect();
-    let hydrated = Hydrated::load(c, &row_ids)?;
+    // A failed tag/origin lookup (e.g. SQLITE_BUSY) keeps the rows, without tags or origin.
+    let hydrated = Hydrated::load(c, &row_ids).unwrap_or_default();
     Ok(rows
         .into_iter()
         .map(|(id, kind, sc, date, text)| {
@@ -223,7 +224,8 @@ pub fn anchored_in_scope_with_anchor(
         return Ok(vec![]);
     }
     let row_ids: Vec<i64> = rows.iter().map(|(id, ..)| *id).collect();
-    let hydrated = Hydrated::load(c, &row_ids)?;
+    // A failed tag/origin lookup (e.g. SQLITE_BUSY) keeps the rows, without tags or origin.
+    let hydrated = Hydrated::load(c, &row_ids).unwrap_or_default();
     Ok(rows
         .into_iter()
         .map(|(id, kind, sc, date, text, matched)| {
@@ -568,7 +570,7 @@ fn rank_anchor_candidates(
         return Ok(vec![]);
     }
     let winner_ids: Vec<i64> = ranked.iter().map(|w| w.id).collect();
-    let origins = origins_for_ids(c, &winner_ids)?;
+    let origins = origins_for_ids(c, &winner_ids).unwrap_or_default(); // only shown: never worth losing the rows
     let texts = chunk_texts_for_ids(c, &winner_ids)?;
     Ok(ranked
         .into_iter()
@@ -679,7 +681,8 @@ fn fts_fallback(
     });
     verified.truncate(limit);
     let ids: Vec<i64> = verified.iter().map(|v| v.id).collect();
-    let hydrated = Hydrated::load(c, &ids)?;
+    // A failed tag/origin lookup (e.g. SQLITE_BUSY) keeps the rows, without tags or origin.
+    let hydrated = Hydrated::load(c, &ids).unwrap_or_default();
     Ok(verified
         .into_iter()
         .map(|hit| {
@@ -1038,6 +1041,82 @@ mod tests {
                 .unwrap()
                 .contains("clippy::unwrap_used")
         );
+        Ok(())
+    }
+
+    /// The table stays, so the origin lookup runs and fails, as a locked or broken read would.
+    fn break_origin_lookup(c: &Connection) -> Result<()> {
+        c.execute_batch("ALTER TABLE memory_origin RENAME COLUMN origin TO origin_gone")?;
+        Ok(())
+    }
+
+    fn assert_kept_without_metadata(hits: &[Value], text: &str) {
+        assert_eq!(
+            hits.len(),
+            1,
+            "rows must survive a failed tag/origin lookup: {hits:?}"
+        );
+        assert!(hits[0]["text"].as_str().unwrap().contains(text), "{hits:?}");
+        assert_eq!(hits[0]["tags"], json!(["rust"]), "{hits:?}");
+        assert_eq!(hits[0]["origin"], Value::Null, "{hits:?}");
+    }
+
+    #[test]
+    fn anchored_in_scope_keeps_rows_when_hydration_fails() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let mut c = footnote_search::store::open(&dir.path().join("mem.db"), true)?;
+        remember(
+            &mut c,
+            &json!([{"text": "Fix on main.", "kind": "fix", "scope": "proj", "observed_at": "2026-12-01", "code": ["src/main.rs"], "tags": ["rust"]}]),
+            &[],
+            "mcp",
+        )?;
+        break_origin_lookup(&c)?;
+        let hits = anchored_in_scope(&c, &["src/main.rs".into()], Some("proj"), 10)?;
+        assert_kept_without_metadata(&hits, "Fix on main.");
+        assert_eq!(hits[0]["match"], "anchor");
+        Ok(())
+    }
+
+    #[test]
+    fn anchored_in_scope_with_anchor_keeps_rows_when_hydration_fails() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let mut c = footnote_search::store::open(&dir.path().join("mem.db"), true)?;
+        remember(
+            &mut c,
+            &json!([{"text": "Fix on lib.", "kind": "fix", "scope": "proj", "observed_at": "2026-12-01", "code": ["src/lib.rs"], "tags": ["rust"]}]),
+            &[],
+            "mcp",
+        )?;
+        break_origin_lookup(&c)?;
+        let hits = anchored_in_scope_with_anchor(&c, &["src/lib.rs".into()], Some("proj"), 10)?;
+        assert_kept_without_metadata(&hits, "Fix on lib.");
+        assert_eq!(hits[0]["matched_anchor"], "src/lib.rs");
+        Ok(())
+    }
+
+    #[test]
+    fn fts_fallback_keeps_rows_when_hydration_fails() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let mut c = footnote_search::store::open(&dir.path().join("mem.db"), true)?;
+        remember(
+            &mut c,
+            &json!([{"text": "Fixed clippy::unwrap_used in parser", "kind": "fix", "scope": "proj", "observed_at": "2026-12-01", "tags": ["rust"]}]),
+            &[],
+            "mcp",
+        )?;
+        // Force the un-backfilled legacy path, then break the origin lookup.
+        c.execute("DELETE FROM memory_anchors", [])?;
+        break_origin_lookup(&c)?;
+        let hits = match_error_signatures(
+            &c,
+            &["err:lint:clippy::unwrap_used".to_string()],
+            &[],
+            Some("proj"),
+            5,
+        )?;
+        assert_kept_without_metadata(&hits, "clippy::unwrap_used");
+        assert_eq!(hits[0]["match"], "error_signature");
         Ok(())
     }
 }

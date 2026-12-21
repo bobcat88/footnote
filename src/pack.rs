@@ -2177,6 +2177,57 @@ mod tests {
         assert_eq!(rows[0]["tags"], json!(["rust"]));
     }
 
+    #[cfg(feature = "memory")]
+    #[test]
+    fn pack_rows_survive_failed_tag_origin_hydration() {
+        let t = tempfile::tempdir().unwrap();
+        let db = t.path().join("mem.db");
+        let mut conn = crate::app::open(&db, true).unwrap();
+        let saved = footnote_memory::remember(
+            &mut conn,
+            &json!([
+                {"kind": "preference", "scope": "proj", "text": "binding pack rule", "observed_at": "2026-12-01", "tags": ["binding"]},
+                {"kind": "fact", "scope": "proj", "text": "searched pack fact", "observed_at": "2026-12-02"},
+            ]),
+            &[],
+            "cli",
+        )
+        .unwrap();
+        let ids: Vec<i64> = saved["stored"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|r| r["id"].as_i64().unwrap())
+            .collect();
+        // The table stays, so the origin lookup runs and fails, as a locked or broken read would.
+        conn.execute_batch("ALTER TABLE memory_origin RENAME COLUMN origin TO origin_gone")
+            .unwrap();
+
+        let scoped = fetch_scoped_pack_memories(&conn, "proj");
+        assert!(
+            scoped.iter().any(|r| r["text"] == "binding pack rule"),
+            "tier-2 binding row must survive a failed tag/origin lookup, got {scoped:?}"
+        );
+        // The pack keeps a preference only for its tag, so the tag has to survive too.
+        assert!(
+            scoped
+                .iter()
+                .any(|r| r["text"] == "binding pack rule" && r["tags"] == json!(["binding"])),
+            "{scoped:?}"
+        );
+
+        let searched = fetch_active_public_memories(&conn, &ids);
+        assert_eq!(
+            searched.len(),
+            2,
+            "tier-3 rows must survive a failed tag/origin lookup"
+        );
+        assert!(
+            searched.iter().all(|r| r["origin"].is_null()),
+            "{searched:?}"
+        );
+    }
+
     #[test]
     fn count_utf8_lines_matches_str_lines_and_enforces_caps_and_utf8() {
         let t = tempfile::tempdir().unwrap();

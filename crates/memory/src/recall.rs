@@ -1129,7 +1129,8 @@ fn build_recall_entries(
         .iter()
         .filter_map(|w| matches!(w.kind, RecallCandidateKind::Neighbor).then_some(w.id))
         .collect();
-    let origins = crate::metadata::origins_for_ids(c, &winner_ids)?;
+    // Only shown: a failed lookup must not lose the rows.
+    let origins = crate::metadata::origins_for_ids(c, &winner_ids).unwrap_or_default();
     let neighbor_texts = texts_for_ids(c, &winning_neighbor_ids)?;
 
     let mut out: Vec<Value> = Vec::with_capacity(winners.len());
@@ -1293,7 +1294,6 @@ fn recall_traced_with_options(
             observed_at: &meta.observed_at,
         };
         let init_score = score_hit(&ctx, &hit_tags, base_score, &fields);
-        let _ = meta.supersedes;
         direct_ids.insert(id);
         direct.push(DirectHit {
             id,
@@ -1848,7 +1848,6 @@ mod tests {
                 kind: "note".to_string(),
                 scope: "global".to_string(),
                 observed_at: "2026-01-01".to_string(),
-                supersedes: None,
                 session: Some(if i < 5 {
                     "s1".to_string()
                 } else {
@@ -1928,7 +1927,6 @@ mod tests {
             kind: "note".to_string(),
             scope: "global".to_string(),
             observed_at: "2026-01-01".to_string(),
-            supersedes: None,
             session: None,
         };
         let lcg = |seed: &mut u64| -> u64 {
