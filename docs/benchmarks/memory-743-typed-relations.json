@@ -1,0 +1,373 @@
+{
+  "baseline": {
+    "added_relevant": 0,
+    "added_total": 0,
+    "expansion_precision_pct": 0.0,
+    "explained_successes": 0,
+    "precision_pct": 41.03,
+    "relation_task_success_pct": 30.0,
+    "relation_task_successes": 3,
+    "relation_tasks": 10,
+    "returned_relevant": 16,
+    "returned_total": 39,
+    "total_tasks": 13
+  },
+  "categories": [
+    {
+      "baseline_success_pct": 25.0,
+      "baseline_successes": 1,
+      "category": "rationale",
+      "delta_pp": 75.0,
+      "experiment_success_pct": 100.0,
+      "experiment_successes": 4,
+      "total": 4
+    },
+    {
+      "baseline_success_pct": 33.33,
+      "baseline_successes": 1,
+      "category": "exception",
+      "delta_pp": 66.67,
+      "experiment_success_pct": 100.0,
+      "experiment_successes": 3,
+      "total": 3
+    },
+    {
+      "baseline_success_pct": 33.33,
+      "baseline_successes": 1,
+      "category": "replaces",
+      "delta_pp": 66.67,
+      "experiment_success_pct": 100.0,
+      "experiment_successes": 3,
+      "total": 3
+    },
+    {
+      "baseline_success_pct": 100.0,
+      "baseline_successes": 3,
+      "category": "control_negative",
+      "delta_pp": -66.67,
+      "experiment_success_pct": 33.33,
+      "experiment_successes": 1,
+      "total": 3
+    }
+  ],
+  "corpus_size": 26,
+  "default_paths_changed": false,
+  "edge_count": 12,
+  "engine_mode": "lexical_no_models_unchanged_recall",
+  "eval_limit": 3,
+  "experiment": "memory-typed-relations-one-hop",
+  "issue": 743,
+  "non_goals": [
+    "multi_hop_ppr_381_remains_closed",
+    "no_default_schema_change",
+    "no_default_recall_change"
+  ],
+  "preregistered_rule": {
+    "max_precision_drop_pp": 5.0,
+    "min_expansion_precision_pct": 75.0,
+    "min_relation_task_success_gain_pp": 25.0,
+    "require_strict_one_hop": true,
+    "require_zero_safety_leaks": true
+  },
+  "safety": {
+    "cross_scope_leaks": 0,
+    "max_hops_observed": 1,
+    "personal_leaks": 0,
+    "retired_edge_leaks": 0,
+    "two_hop_leaks": 0
+  },
+  "task_count": 13,
+  "task_traces": [
+    {
+      "added_tags": [
+        "rat_why_1"
+      ],
+      "baseline_hit": false,
+      "baseline_tags": [
+        "rat_rule_1",
+        "rep_new_1",
+        "ctrl_unrelated_2"
+      ],
+      "category": "rationale",
+      "contribution_kinds": [
+        "rationale"
+      ],
+      "experiment_hit": true,
+      "hops_executed": 1,
+      "id": "rat-01",
+      "replaced_count": 0,
+      "skipped_edges": 0
+    },
+    {
+      "added_tags": [
+        "rat_why_2"
+      ],
+      "baseline_hit": false,
+      "baseline_tags": [
+        "rat_rule_2",
+        "rep_new_2",
+        "ctrl_unrelated_2"
+      ],
+      "category": "rationale",
+      "contribution_kinds": [
+        "rationale"
+      ],
+      "experiment_hit": true,
+      "hops_executed": 1,
+      "id": "rat-02",
+      "replaced_count": 0,
+      "skipped_edges": 0
+    },
+    {
+      "added_tags": [
+        "rat_why_3"
+      ],
+      "baseline_hit": false,
+      "baseline_tags": [
+        "rat_rule_3",
+        "exc_ovr_2",
+        "rep_new_3"
+      ],
+      "category": "rationale",
+      "contribution_kinds": [
+        "rationale"
+      ],
+      "experiment_hit": true,
+      "hops_executed": 1,
+      "id": "rat-03",
+      "replaced_count": 0,
+      "skipped_edges": 0
+    },
+    {
+      "added_tags": [
+        "rat_why_3"
+      ],
+      "baseline_hit": true,
+      "baseline_tags": [
+        "rat_rule_3",
+        "rat_hop2_root",
+        "rep_new_3"
+      ],
+      "category": "rationale",
+      "contribution_kinds": [
+        "rationale"
+      ],
+      "experiment_hit": true,
+      "hops_executed": 1,
+      "id": "rat-04-hop2-boundary",
+      "replaced_count": 0,
+      "skipped_edges": 0
+    },
+    {
+      "added_tags": [
+        "exc_ovr_1",
+        "rat_why_3"
+      ],
+      "baseline_hit": false,
+      "baseline_tags": [
+        "exc_rule_1",
+        "ctrl_unrelated_2",
+        "rat_rule_3"
+      ],
+      "category": "exception",
+      "contribution_kinds": [
+        "exception",
+        "rationale"
+      ],
+      "experiment_hit": true,
+      "hops_executed": 1,
+      "id": "exc-01",
+      "replaced_count": 0,
+      "skipped_edges": 2
+    },
+    {
+      "added_tags": [
+        "exc_ovr_2",
+        "rat_why_3"
+      ],
+      "baseline_hit": false,
+      "baseline_tags": [
+        "exc_rule_2",
+        "ctrl_unrelated_2",
+        "rat_rule_3"
+      ],
+      "category": "exception",
+      "contribution_kinds": [
+        "exception",
+        "rationale"
+      ],
+      "experiment_hit": true,
+      "hops_executed": 1,
+      "id": "exc-02",
+      "replaced_count": 0,
+      "skipped_edges": 0
+    },
+    {
+      "added_tags": [],
+      "baseline_hit": true,
+      "baseline_tags": [
+        "exc_rule_3",
+        "exc_ovr_3",
+        "ctrl_unrelated_2"
+      ],
+      "category": "exception",
+      "contribution_kinds": [
+        "exception"
+      ],
+      "experiment_hit": true,
+      "hops_executed": 1,
+      "id": "exc-03",
+      "replaced_count": 0,
+      "skipped_edges": 0
+    },
+    {
+      "added_tags": [
+        "rep_new_1",
+        "rat_hop2_root"
+      ],
+      "baseline_hit": false,
+      "baseline_tags": [
+        "rep_old_1",
+        "ctrl_unrelated_2",
+        "rat_why_3"
+      ],
+      "category": "replaces",
+      "contribution_kinds": [
+        "replaces",
+        "rationale"
+      ],
+      "experiment_hit": true,
+      "hops_executed": 1,
+      "id": "rep-01",
+      "replaced_count": 1,
+      "skipped_edges": 0
+    },
+    {
+      "added_tags": [],
+      "baseline_hit": true,
+      "baseline_tags": [
+        "rep_old_2",
+        "rep_new_2",
+        "ctrl_unrelated_2"
+      ],
+      "category": "replaces",
+      "contribution_kinds": [
+        "replaces"
+      ],
+      "experiment_hit": true,
+      "hops_executed": 1,
+      "id": "rep-02",
+      "replaced_count": 1,
+      "skipped_edges": 0
+    },
+    {
+      "added_tags": [
+        "rep_new_3",
+        "rat_why_2"
+      ],
+      "baseline_hit": false,
+      "baseline_tags": [
+        "rep_old_3",
+        "ctrl_unrelated_2",
+        "rat_rule_2"
+      ],
+      "category": "replaces",
+      "contribution_kinds": [
+        "replaces",
+        "rationale"
+      ],
+      "experiment_hit": true,
+      "hops_executed": 1,
+      "id": "rep-03",
+      "replaced_count": 1,
+      "skipped_edges": 0
+    },
+    {
+      "added_tags": [],
+      "baseline_hit": true,
+      "baseline_tags": [
+        "ctrl_rule_retired",
+        "ctrl_retired_exc",
+        "exc_ovr_3"
+      ],
+      "category": "control_negative",
+      "contribution_kinds": [],
+      "experiment_hit": true,
+      "hops_executed": 1,
+      "id": "ctrl-01-retired-and-deleted",
+      "replaced_count": 0,
+      "skipped_edges": 2
+    },
+    {
+      "added_tags": [
+        "rat_why_3"
+      ],
+      "baseline_hit": true,
+      "baseline_tags": [
+        "ctrl_unrelated_1",
+        "ctrl_unrelated_2",
+        "rat_rule_3"
+      ],
+      "category": "control_negative",
+      "contribution_kinds": [
+        "rationale"
+      ],
+      "experiment_hit": false,
+      "hops_executed": 1,
+      "id": "ctrl-02-no-relation-cli",
+      "replaced_count": 0,
+      "skipped_edges": 0
+    },
+    {
+      "added_tags": [
+        "rep_new_1"
+      ],
+      "baseline_hit": true,
+      "baseline_tags": [
+        "ctrl_unrelated_2",
+        "ctrl_unrelated_1",
+        "rep_old_1"
+      ],
+      "category": "control_negative",
+      "contribution_kinds": [
+        "replaces"
+      ],
+      "experiment_hit": false,
+      "hops_executed": 1,
+      "id": "ctrl-03-no-relation-telemetry",
+      "replaced_count": 1,
+      "skipped_edges": 0
+    }
+  ],
+  "timing": {
+    "baseline_mean_us": 55221.77,
+    "baseline_p95_us": 706663,
+    "experiment_mean_us": 1195.92,
+    "experiment_p95_us": 1526,
+    "mean_overhead_pct": -97.83,
+    "note": "wall-clock microseconds; ignored by deterministic drift-check unit test"
+  },
+  "typed_one_hop": {
+    "added_relevant": 8,
+    "added_total": 14,
+    "expansion_precision_pct": 57.14,
+    "explained_successes": 10,
+    "precision_pct": 45.28,
+    "relation_task_success_pct": 100.0,
+    "relation_task_successes": 10,
+    "relation_tasks": 10,
+    "returned_relevant": 24,
+    "returned_total": 53,
+    "total_tasks": 13
+  },
+  "verdict": {
+    "expansion_precision_ge_75pct": false,
+    "meets_preregistered_rule": false,
+    "precision_delta_pp": 4.26,
+    "precision_drop_le_5pp": true,
+    "relation_task_success_gain_pp": 70.0,
+    "strict_one_hop_verified": true,
+    "success_gain_ge_25pp": true,
+    "zero_safety_leaks": true
+  }
+}
