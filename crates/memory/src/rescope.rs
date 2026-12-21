@@ -4,7 +4,7 @@ use super::{
     Connection, Context, HashSet, Hydrated, MEMORY_SCOPE, OptionalExtension, PUBLIC_MEMORY, Result,
     ScopeFilter, Value, bail, json, normalize_scope, params, row, rows_where,
 };
-use crate::store_ops::{memory_heading, memory_path, memory_root};
+use crate::store_ops::{memory_heading, memory_root, scoped_path};
 
 struct RescopeRow {
     source_id: i64,
@@ -16,7 +16,21 @@ struct RescopeRow {
 }
 
 fn move_memory_scope(tx: &rusqlite::Transaction<'_>, row: &RescopeRow, to: &str) -> Result<bool> {
-    let path = memory_path(to, &row.kind, &row.text);
+    anyhow::ensure!(
+        row.kind != "session" || to != "global",
+        "session memories require a project scope"
+    );
+    let context: Option<String> = if row.kind == "session" && crate::has_handoff_context(tx)? {
+        tx.query_row(
+            "SELECT context FROM memory_handoff_context WHERE source_id=?1",
+            [row.source_id],
+            |r| r.get(0),
+        )
+        .optional()?
+    } else {
+        None
+    };
+    let path = scoped_path(to, &row.kind, &row.text, context.as_deref());
     let taken: Option<i64> = tx
         .prepare_cached("SELECT id FROM sources WHERE path=?1")?
         .query_row([&path], |r| r.get(0))
@@ -36,7 +50,7 @@ fn move_memory_scope(tx: &rusqlite::Transaction<'_>, row: &RescopeRow, to: &str)
 
 /// Move every memory of one project scope to another name (a renamed project, or the switch from folder names to repository
 /// names). One transaction; the duplicate-detection path follows the new scope. A memory whose twin already lives under the
-/// new name is left where it is and reported.
+/// new name is left where it is and reported, and so is a session note when the target is `global`, which holds none.
 pub fn rescope(c: &mut Connection, from: &str, to: &str) -> Result<Value> {
     let from = normalize_scope(from);
     let to = normalize_scope(to);
@@ -76,9 +90,11 @@ pub fn rescope(c: &mut Connection, from: &str, to: &str) -> Result<Value> {
         })?
         .collect::<rusqlite::Result<_>>()?
     };
-    let (mut moved, mut kept) = (0, Vec::new());
+    let (mut moved, mut kept, mut kept_sessions) = (0, Vec::new(), Vec::new());
     for row in &rows {
-        if move_memory_scope(&tx, row, &to)? {
+        if row.kind == "session" && to == "global" {
+            kept_sessions.push(row.source_id);
+        } else if move_memory_scope(&tx, row, &to)? {
             moved += 1;
         } else {
             kept.push(row.source_id);
@@ -90,7 +106,9 @@ pub fn rescope(c: &mut Connection, from: &str, to: &str) -> Result<Value> {
     {
         let _ = footnote_search::lexical::invalidate(std::path::Path::new(p));
     }
-    Ok(json!({"from": from, "to": to, "moved": moved, "kept_duplicates": kept}))
+    Ok(
+        json!({"from": from, "to": to, "moved": moved, "kept_duplicates": kept, "kept_sessions": kept_sessions}),
+    )
 }
 
 /// Move specific memories (by chunk id, as shown by `memory-list`) to scope `to`. Reversible by calling again with the previous scope.
@@ -233,6 +251,25 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let c = footnote_search::store::open(&dir.path().join("memory.db"), true).unwrap();
         (dir, c)
+    }
+
+    #[test]
+    fn rescope_to_global_moves_the_rest_and_reports_session_notes() {
+        let (_dir, mut c) = test_db();
+        crate::remember(
+            &mut c,
+            &json!([
+                {"kind": "fact", "scope": "alpha", "text": "a fact that moves", "observed_at": "2026-01-01"},
+                {"kind": "session", "scope": "alpha", "text": "a session note that stays", "observed_at": "2026-01-01"}
+            ]),
+            &[],
+            "cli",
+        )
+        .unwrap();
+        let out = rescope(&mut c, "alpha", "global").unwrap();
+        assert_eq!(out["moved"], 1);
+        assert_eq!(out["kept_sessions"].as_array().unwrap().len(), 1);
+        assert_eq!(list(&c, Some("alpha"), None, 10, 0).unwrap()["total"], 1);
     }
 
     #[test]

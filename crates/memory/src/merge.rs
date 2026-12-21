@@ -174,6 +174,11 @@ pub fn plan_merge(c: &Connection, ids: &[i64]) -> Result<MergePlan> {
         Ok(out.into_iter().collect())
     };
     let tags = union("memory_tags", "tag")?;
+    // A merged memory carries no thread key, so a merged handoff would never be delivered.
+    anyhow::ensure!(
+        !tags.iter().any(|t| t == "handoff"),
+        "a handoff belongs to one thread and is not merged"
+    );
     let anchors = union("memory_anchors", "anchor")?;
     anyhow::ensure!(
         tags.len() <= MAX_TAGS,

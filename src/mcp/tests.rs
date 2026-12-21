@@ -112,6 +112,113 @@ fn tool_definitions_stay_within_byte_budget() {
 
 #[cfg(feature = "memory")]
 #[test]
+fn isolation_mcp_wake_up_cannot_replay_handoff() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let db = dir.path().join("memory.db");
+    let mut c = crate::app::open(&db, true)?;
+    crate::memory::remember(
+        &mut c,
+        &json!([
+            {"text":"coordinator only","kind":"session","scope":"alpha","tags":["handoff"],"observed_at":time::OffsetDateTime::now_utc().date().to_string()}
+        ]),
+        &[],
+        "cli",
+    )?;
+    let meta = SessionMeta {
+        project: Some("alpha".into()),
+        ..Default::default()
+    };
+    assert!(
+        !wake_up(&db, &json!({}), &meta)?
+            .to_string()
+            .contains("coordinator only")
+    );
+    Ok(())
+}
+
+#[cfg(feature = "memory")]
+#[test]
+fn isolation_mcp_default_recall() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let db = dir.path().join("memory.db");
+    let mut c = crate::app::open(&db, true)?;
+    crate::memory::remember(
+        &mut c,
+        &json!([
+            {"text":"zebra alpha","kind":"fact","scope":"alpha","observed_at":"2026-12-01"},
+            {"text":"zebra beta","kind":"fact","scope":"beta","observed_at":"2026-12-01"},
+            {"text":"zebra shared","kind":"preference","scope":"global","observed_at":"2026-12-01"},
+            {"text":"zebra coordinator","kind":"session","scope":"alpha","tags":["handoff"],"observed_at":"2026-12-01"}
+        ]),
+        &[],
+        "cli",
+    )?;
+    drop(c);
+    for project in [Some("alpha"), None] {
+        let meta = SessionMeta {
+            project: project.map(str::to_owned),
+            ..Default::default()
+        };
+        let (v, _, _) = recall_with_conn(&db, &json!({"query":"zebra","mode":"lexical"}), &meta)?;
+        let hits = v["results"].to_string();
+        assert!(hits.contains("zebra shared"), "{hits}");
+        assert_eq!(hits.contains("zebra alpha"), project.is_some());
+        assert!(
+            !hits.contains("zebra beta") && !hits.contains("zebra coordinator"),
+            "{hits}"
+        );
+    }
+    Ok(())
+}
+
+/// Recall never offers a handoff, but `footnote_get` by id still reads one of the session's project in full.
+#[cfg(feature = "memory")]
+#[test]
+fn isolation_mcp_get_reads_own_handoff_by_id() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let db = dir.path().join("memory.db");
+    let mut c = crate::app::open(&db, true)?;
+    let saved = crate::memory::remember(
+        &mut c,
+        &json!([
+            {"text":"coordinator pending step","kind":"session","scope":"alpha","tags":["handoff"],"observed_at":"2026-12-01"}
+        ]),
+        &[],
+        "cli",
+    )?;
+    let id = saved["stored"][0]["id"].as_i64().unwrap();
+    drop(c);
+    let shared = Shared::new_lazy_audit(&db, None, None);
+    let meta = |project: &str| SessionMeta {
+        project: Some(project.into()),
+        ..Default::default()
+    };
+    let get = |args: Value, project: &str| dispatch(&shared, "footnote_get", &args, &meta(project));
+    let own = get(json!({"id": id, "verbose": true}), "alpha")?;
+    assert!(
+        own.to_string().contains("coordinator pending step"),
+        "{own}"
+    );
+    let record = get(
+        json!({"id": id, "kind": "record", "verbose": true}),
+        "alpha",
+    )?;
+    assert_eq!(record["resolved_kind"], "chunk");
+    assert!(get(json!({"id": id}), "beta").is_err());
+    assert!(
+        dispatch(
+            &shared,
+            "footnote_forget",
+            &json!({"id": id}),
+            &meta("alpha")
+        )
+        .is_err()
+    );
+    Ok(())
+}
+
+#[cfg(feature = "memory")]
+#[test]
 fn memory_recall_merges_anchored_memories_in_single_call() {
     let dir = tempfile::tempdir().unwrap();
     let db = dir.path().join("memory.db");
@@ -989,6 +1096,8 @@ fn footnote_route_returns_advisory_and_logs_without_raw_task() {
         client_agent: Some("claude-code".into()),
         #[cfg(feature = "memory")]
         context_binding: None,
+        #[cfg(feature = "memory")]
+        handoff_thread: None,
         window: false,
     };
 
@@ -1034,6 +1143,8 @@ fn footnote_route_advisory_host_and_unknown_provider() {
         client_agent: None,
         #[cfg(feature = "memory")]
         context_binding: None,
+        #[cfg(feature = "memory")]
+        handoff_thread: None,
         window: false,
     };
 
@@ -1254,6 +1365,8 @@ fn footnote_route_golden_output() {
             client_agent: client.map(str::to_string),
             #[cfg(feature = "memory")]
             context_binding: None,
+            #[cfg(feature = "memory")]
+            handoff_thread: None,
             window: false,
         };
         let env = |k: &str| env_var.filter(|v| *v == k).map(|_| "1".to_string());
@@ -1284,6 +1397,8 @@ fn routing_outcome_mcp_tool_links_to_footnote_route_decision() {
         client_agent: Some("claude-code".into()),
         #[cfg(feature = "memory")]
         context_binding: None,
+        #[cfg(feature = "memory")]
+        handoff_thread: None,
         window: false,
     };
 
@@ -1387,6 +1502,8 @@ fn footnote_route_estimator_shadow_logs_would_switch_without_changing_pick() {
         client_agent: Some("claude-code".into()),
         #[cfg(feature = "memory")]
         context_binding: None,
+        #[cfg(feature = "memory")]
+        handoff_thread: None,
         window: false,
     };
     let no_env = |_: &str| None;
@@ -1759,6 +1876,8 @@ fn daemon_handshake_carries_a_validated_session_root() {
 
     let run_client = |root: Option<PathBuf>| -> Value {
         let meta = SessionMeta {
+            #[cfg(feature = "memory")]
+            handoff_thread: Some("caller-thread".into()),
             root,
             ..Default::default()
         };
@@ -1779,6 +1898,25 @@ fn daemon_handshake_carries_a_validated_session_root() {
         json!(canonical.to_string_lossy())
     );
     assert!(run_client(None).get("root").is_none());
+    #[cfg(feature = "memory")]
+    assert_eq!(
+        run_server(run_client(Some(canonical.clone())))
+            .handoff_thread
+            .as_deref(),
+        Some("caller-thread")
+    );
+    #[cfg(feature = "memory")]
+    assert_eq!(
+        run_server(json!({"handoff_thread": "   "})).handoff_thread,
+        None
+    );
+    #[cfg(feature = "memory")]
+    assert_eq!(
+        run_server(json!({"handoff_thread": " caller-thread "}))
+            .handoff_thread
+            .as_deref(),
+        Some("caller-thread")
+    );
     let huge = PathBuf::from(format!(
         "{}{}",
         canonical.to_string_lossy(),
@@ -2034,7 +2172,7 @@ fn code_tool_requires_session_root_and_rejects_daemon_cwd_fallback() {
 
 #[cfg(feature = "memory")]
 #[test]
-fn wake_up_propagates_session_meta_root_and_project() {
+fn wake_up_uses_session_project_and_never_replays_handoff() {
     let dir = tempfile::tempdir().unwrap();
     let db = dir.path().join("mem.db");
     let repo = dir.path().join("repo");
@@ -2058,6 +2196,12 @@ fn wake_up_propagates_session_meta_root_and_project() {
             "text": "worktree scoped handoff for wake_up",
             "observed_at": today,
             "tags": ["handoff"],
+        }, {
+            "kind": "fact",
+            "scope": "proj-wake",
+            "text": "proj-wake context for wake_up",
+            "observed_at": today,
+            "tags": ["project-context"],
         }]),
         &[],
         "cli",
@@ -2075,12 +2219,10 @@ fn wake_up_propagates_session_meta_root_and_project() {
     };
     let pack = dispatch(&shared, "footnote_wake_up", &json!({}), &session_meta).unwrap();
     assert_eq!(pack["project"], "proj-wake");
+    // The session's project selects its context; only SessionStart delivers a handoff, even for the matching worktree.
     let mems = pack["memories"].as_array().unwrap();
-    assert_eq!(
-        mems.len(),
-        1,
-        "wake_up must propagate session_meta.root and session_meta.project: {pack:?}"
-    );
+    assert_eq!(mems.len(), 1, "{pack:?}");
+    assert_eq!(mems[0]["text"], "proj-wake context for wake_up", "{pack:?}");
 }
 
 #[cfg(feature = "memory")]

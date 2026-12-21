@@ -52,6 +52,8 @@ struct Memory {
     date: String,
     text: String,
     handoff: bool,
+    /// Workspace and thread key of a handoff; `None` for other memories and for handoffs saved without one.
+    context: Option<String>,
     /// Exact save time (unix seconds) when the database has it; handoffs age from it (#312).
     saved_at: Option<i64>,
 }

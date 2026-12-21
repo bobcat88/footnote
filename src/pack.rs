@@ -1129,26 +1129,6 @@ fn has_memory_tags_table(conn: &rusqlite::Connection) -> bool {
 }
 
 #[cfg(feature = "memory")]
-fn hydrate_pack_rows(
-    conn: &rusqlite::Connection,
-    raw_rows: Vec<(i64, String, String, String, String)>,
-) -> Vec<Value> {
-    if raw_rows.is_empty() {
-        return Vec::new();
-    }
-    let ids: Vec<i64> = raw_rows.iter().map(|r| r.0).collect();
-    let Ok(hydrated) = footnote_memory::Hydrated::load(conn, &ids) else {
-        return Vec::new();
-    };
-    raw_rows
-        .into_iter()
-        .map(|(id, kind, scope, observed_at, text)| {
-            hydrated.entry(id, &kind, &scope, &observed_at, json!(text))
-        })
-        .collect()
-}
-
-#[cfg(feature = "memory")]
 fn fetch_scoped_pack_memories(conn: &rusqlite::Connection, effective_scope: &str) -> Vec<Value> {
     let mut scopes = vec![("global", 60i64)];
     if effective_scope != "global" && effective_scope != "personal" {
@@ -1156,45 +1136,38 @@ fn fetch_scoped_pack_memories(conn: &rusqlite::Connection, effective_scope: &str
     }
     let has_tags = has_memory_tags_table(conn);
     let mut seen_ids = BTreeSet::new();
-    let mut raw_rows: Vec<(i64, String, String, String, String)> = Vec::new();
 
     let scope_expr = footnote_search::store::MEMORY_SCOPE;
     let public_mem = footnote_search::store::PUBLIC_MEMORY;
+    let handoff_guard = if has_tags {
+        " AND NOT EXISTS(SELECT 1 FROM memory_tags ht WHERE ht.source_id = s.id AND ht.tag = 'handoff')"
+    } else {
+        ""
+    };
 
     let recent_sql = format!(
-        "SELECT c.id, m.kind, {scope_expr}, m.observed_at, c.text
+        "SELECT c.id
          FROM memories m
          CROSS JOIN sources s ON s.id = m.source_id
          CROSS JOIN chunks c ON c.source_id = s.id
          WHERE s.status = 'indexed'
            AND {public_mem}
            AND {scope_expr} = ?1
+           AND (m.kind != 'session' OR {scope_expr} != 'global'){handoff_guard}
          ORDER BY m.observed_at DESC, c.id DESC
          LIMIT ?2"
     );
     if let Ok(mut stmt) = conn.prepare_cached(&recent_sql) {
         for &(sc, lim) in &scopes {
-            if let Ok(rows) = stmt.query_map(rusqlite::params![sc, lim], |r| {
-                Ok((
-                    r.get::<_, i64>(0)?,
-                    r.get::<_, String>(1)?,
-                    r.get::<_, String>(2)?,
-                    r.get::<_, String>(3)?,
-                    r.get::<_, String>(4)?,
-                ))
-            }) {
-                for row in rows.flatten() {
-                    if seen_ids.insert(row.0) {
-                        raw_rows.push(row);
-                    }
-                }
+            if let Ok(rows) = stmt.query_map(rusqlite::params![sc, lim], |r| r.get::<_, i64>(0)) {
+                seen_ids.extend(rows.flatten());
             }
         }
     }
 
     if has_tags {
         let pinned_sql = format!(
-            "SELECT DISTINCT c.id, m.kind, {scope_expr}, m.observed_at, c.text
+            "SELECT DISTINCT c.id
              FROM memory_tags t
              CROSS JOIN memories m ON m.source_id = t.source_id
              CROSS JOIN sources s ON s.id = m.source_id
@@ -1205,25 +1178,13 @@ fn fetch_scoped_pack_memories(conn: &rusqlite::Connection, effective_scope: &str
                AND ({scope_expr} = 'global' OR {scope_expr} = ?1)"
         );
         if let Ok(mut stmt) = conn.prepare_cached(&pinned_sql)
-            && let Ok(rows) = stmt.query_map([effective_scope], |r| {
-                Ok((
-                    r.get::<_, i64>(0)?,
-                    r.get::<_, String>(1)?,
-                    r.get::<_, String>(2)?,
-                    r.get::<_, String>(3)?,
-                    r.get::<_, String>(4)?,
-                ))
-            })
+            && let Ok(rows) = stmt.query_map([effective_scope], |r| r.get::<_, i64>(0))
         {
-            for row in rows.flatten() {
-                if seen_ids.insert(row.0) {
-                    raw_rows.push(row);
-                }
-            }
+            seen_ids.extend(rows.flatten());
         }
     }
 
-    hydrate_pack_rows(conn, raw_rows)
+    fetch_active_public_memories(conn, &seen_ids.into_iter().collect::<Vec<_>>())
 }
 
 #[cfg(feature = "memory")]
@@ -2100,6 +2061,25 @@ mod tests {
         assert!(ok.exists);
         assert!(ok.bytes.is_some());
         assert_eq!(ok.lines, Some(1));
+    }
+
+    #[cfg(feature = "memory")]
+    #[test]
+    fn isolation_packet_skips_decision_tagged_handoff() {
+        let t = tempfile::tempdir().unwrap();
+        let db = t.path().join("memory.db");
+        let mut c = crate::app::open(&db, true).unwrap();
+        footnote_memory::remember(
+            &mut c,
+            &json!([{
+                "kind":"session","scope":"alpha","tags":["decision","handoff"],
+                "text":"audit coordinator","observed_at":"2026-12-20"
+            }]),
+            &[],
+            "cli",
+        )
+        .unwrap();
+        assert!(fetch_scoped_pack_memories(&c, "alpha").is_empty());
     }
 
     #[cfg(feature = "memory")]

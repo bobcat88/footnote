@@ -237,7 +237,8 @@ pub(super) fn retire_pass(
     let taken: HashSet<i64> = picks.iter().map(|r| r.id).collect();
     let mut candidates: Vec<&Memory> = live
         .iter()
-        .filter(|m| m.scope != "global" && !taken.contains(&m.id))
+        // The rules above handle handoffs: the model cannot see which thread each one belongs to.
+        .filter(|m| m.scope != "global" && !m.handoff && !taken.contains(&m.id))
         .collect();
     let next_cursor = if run.skip_model.is_none() {
         rotate_candidates(&mut candidates, after_id, MAX_CANDIDATES)

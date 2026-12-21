@@ -77,9 +77,11 @@ pub(crate) struct Binding {
 
 /// Environment variables checked (in priority order) to isolate concurrent
 /// conversations/threads sharing the same parent process and workspace.
+/// `CLAUDE_CODE_SESSION_ID` is left out on purpose: `/clear` changes it, so a handoff saved before would never be delivered.
 const CONVERSATION_ID_ENV_VARS: &[&str] = &[
     "FOOTNOTE_CONVERSATION_ID",
     "T3_THREAD_ID",
+    "T3CODE_THREAD_ID",
     "CLAUDE_SESSION_ID",
     "CODEX_THREAD_ID",
     "FOOTNOTE_SESSION",
@@ -157,10 +159,19 @@ impl Binding {
         .validate()
     }
 
+    /// Resolve the active conversation/thread discriminator using `get_var`.
+    #[must_use]
+    pub(crate) fn conversation_id_from_env_with<F>(get_var: F) -> Option<String>
+    where
+        F: FnMut(&str) -> Option<String>,
+    {
+        conversation_id_from_env_with(get_var)
+    }
+
     /// Resolve the active conversation/thread discriminator from process environment.
     #[must_use]
     pub(crate) fn conversation_id_from_env() -> Option<String> {
-        conversation_id_from_env_with(|name| std::env::var(name).ok())
+        Self::conversation_id_from_env_with(|name| std::env::var(name).ok())
     }
 
     /// Construct a validated parent-process binding for `(proc, project, cwd)`.
@@ -1880,6 +1891,18 @@ mod tests {
             _ => None,
         });
         assert_eq!(explicit.as_deref(), Some("explicit-conv"));
+
+        // T3 Code exports this name to the agent, its hooks and its MCP servers.
+        let t3code = conversation_id_from_env_with(|name| match name {
+            "T3CODE_THREAD_ID" => Some("t3code-thread-7".to_string()),
+            "CLAUDE_CODE_SESSION_ID" => Some("changes-on-clear".to_string()),
+            _ => None,
+        });
+        assert_eq!(t3code.as_deref(), Some("t3code-thread-7"));
+        let session_only = conversation_id_from_env_with(|name| {
+            (name == "CLAUDE_CODE_SESSION_ID").then(|| "changes-on-clear".to_string())
+        });
+        assert_eq!(session_only, None);
 
         let none_set = conversation_id_from_env_with(|_| None);
         assert_eq!(none_set, None);

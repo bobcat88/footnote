@@ -33,11 +33,11 @@ use self::delivery::{
     SharedDeliverySync, TurnIntent, load_session, safe_session_id, save_session_ending_turn,
     save_session_preserving_delivery, session_path,
 };
-pub(crate) use self::git::handoff_context_of;
 use self::git::{
     Repo, changed_hint, fix_commits_since, handoff_context_of_repo, primary_root_of_repo,
     project_of_repo, read_repo, stop_git_status,
 };
+pub(crate) use self::git::{handoff_context_of, handoff_key};
 #[cfg(feature = "code")]
 use self::post_tool::code_sync_after_tool_with_settings;
 use self::post_tool::{BRANCH_CUE_LIMIT, collect_branch_cue_candidates, handle_post_tool_failure};
@@ -782,11 +782,21 @@ fn is_subagent_event_with_env(event: &Value, e: &Event, env: EnvLookup<'_>) -> b
     let t3_subagent = env_flag("FOOTNOTE_SUBAGENT")
         || env_flag("T3_DELEGATED_TASK")
         || env_nonempty("T3_PARENT_THREAD_ID")
-        || env("T3_THREAD_ID").is_some_and(|v| v.to_ascii_lowercase().contains("delegated-task"));
-    event["subagent"] == true
+        || ["T3_THREAD_ID", "T3CODE_THREAD_ID"]
+            .iter()
+            .any(|key| env(key).is_some_and(|v| v.to_ascii_lowercase().contains("delegated-task")));
+    let delegated = |source: &Value| {
+        let sub = &source["subagent"];
+        sub == true || sub.is_object() || sub.as_str().is_some_and(|s| !s.trim().is_empty())
+    };
+    delegated(event)
+        || delegated(&event["source"])
+        || delegated(&event["payload"]["source"])
         || event["is_sidechain"] == true
         || event["isSidechain"] == true
         || has_nonempty(&[
+            "parent_thread_id",
+            "parentThreadId",
             "parent_session_id",
             "parentSessionId",
             "subagent_type",
@@ -795,6 +805,7 @@ fn is_subagent_event_with_env(event: &Value, e: &Event, env: EnvLookup<'_>) -> b
             "agentId",
         ])
         || transcript_subagent
+        || env_nonempty("CODEX_PARENT_THREAD_ID")
         || t3_subagent
 }
 
@@ -810,6 +821,7 @@ struct HookEnv<'a> {
     path: &'a Path,
     session_id: &'a str,
     db: &'a Path,
+    env: Option<EnvLookup<'a>>,
 }
 
 /// The session counters as loaded, before this event changed them.
@@ -934,6 +946,7 @@ fn handle_event_with_env(
             path: &path,
             session_id: &session_id,
             db: &db,
+            env,
         },
         st: &mut st,
         sync: &mut sync,
@@ -1067,7 +1080,15 @@ fn handle_session_start(cx: EventCtx<'_>) -> Result<Option<Value>> {
     st.guardrail_shown.clear();
     st.shown.clear();
     let binding = s.subagent_context == "binding" || st.subagent;
-    let branch_or_worktree = handoff_context_of_repo(&e.cwd, repo);
+    let thread = match env.env {
+        Some(lookup) => crate::session_context::Binding::conversation_id_from_env_with(lookup),
+        None => crate::session_context::Binding::conversation_id_from_env(),
+    };
+    let branch_or_worktree = handoff_key(
+        &e.cwd,
+        handoff_context_of_repo(&e.cwd, repo),
+        thread.as_deref(),
+    );
     let mut alloc = TurnAllocator::new(s.session_start_budget(binding));
     let (delivered_handoff, had_branch_candidates) =
         push_startup_pack(env, st, binding, branch_or_worktree.as_deref(), &mut alloc)?;

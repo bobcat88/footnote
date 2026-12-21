@@ -31,10 +31,18 @@ fn fixture() -> (tempfile::TempDir, std::path::PathBuf) {
         Some(json!([
             h("Handoff: old work on alpha.", "alpha", 2),
             h("Handoff: fresh work on beta.", "beta", 0),
-            h("Handoff: global and old.", "global", 9)
+            h("Handoff: global and old.", "legacy", 9)
         ])),
     );
     assert!(ok);
+    // Simulate a global handoff saved before session routing.
+    rusqlite::Connection::open(&db)
+        .unwrap()
+        .execute(
+            "UPDATE memories SET scope='global' WHERE scope='legacy'",
+            [],
+        )
+        .unwrap();
     // Age the alpha handoff to 100 hours, as if it had been saved then.
     let c = rusqlite::Connection::open(&db).unwrap();
     c.execute(

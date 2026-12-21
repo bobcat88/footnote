@@ -2119,6 +2119,7 @@ fn t3_subagent_env_detection_uses_binding_pack_preserves_handoff_and_skips_stop_
         ("T3_DELEGATED_TASK", "1"),
         ("T3_PARENT_THREAD_ID", "thread-parent-1"),
         ("T3_THREAD_ID", "t3-delegated-task-abc"),
+        ("T3CODE_THREAD_ID", "t3-delegated-task-abc"),
     ] {
         assert!(
             is_subagent_event_with_env(&base_event, &normalized, &|k| {
@@ -2145,7 +2146,11 @@ fn t3_subagent_env_detection_uses_binding_pack_preserves_handoff_and_skips_stop_
     fs::create_dir_all(&state).unwrap();
     let db = state.join("memory.db");
     let project = crate::hook::project_of(&repo.to_string_lossy());
-    let wt_ctx = crate::hook::handoff_context_of(&repo.to_string_lossy());
+    let wt_ctx = crate::hook::handoff_key(
+        &repo.to_string_lossy(),
+        crate::hook::handoff_context_of(&repo.to_string_lossy()),
+        None,
+    );
     assert!(wt_ctx.is_some());
 
     let today = time::OffsetDateTime::now_utc().date().to_string();
@@ -2187,6 +2192,25 @@ fn t3_subagent_env_detection_uses_binding_pack_preserves_handoff_and_skips_stop_
         every_turns: 1,
         ..Default::default()
     };
+
+    // #1372: Codex thread-spawn metadata without T3 environment flags.
+    let audit = handle_with_env(
+        &state,
+        &settings,
+        &json!({
+            "hook_event_name":"SessionStart",
+            "session_id":"audit-1372",
+            "cwd":repo.to_string_lossy(),
+            "source":{"subagent":{"thread_spawn":{"parent_thread_id":"coord-1"}}}
+        }),
+        &|_| None,
+    )
+    .unwrap()
+    .unwrap();
+    assert!(
+        !audit.to_string().contains("Coordinator unfinished"),
+        "{audit}"
+    );
 
     // Subagent SessionStart via T3_PARENT_THREAD_ID gets Binding pack and does not consume handoff.
     let sub_start = handle_with_env(
@@ -2240,6 +2264,26 @@ fn t3_subagent_env_detection_uses_binding_pack_preserves_handoff_and_skips_stop_
     assert!(
         sub_stop.is_none(),
         "T3 subagent Stop must be non-blocking: {sub_stop:?}"
+    );
+
+    // A different thread via injected env must not see or consume the handoff.
+    let other_start = handle_with_env(
+        &state,
+        &settings,
+        &json!({
+            "hook_event_name": "SessionStart",
+            "session_id": "other-thread-1",
+            "cwd": repo.to_string_lossy()
+        }),
+        &|k| (k == "T3CODE_THREAD_ID").then(|| "other-thread".into()),
+    )
+    .unwrap()
+    .expect("other thread SessionStart returns pack");
+    assert!(
+        !other_start
+            .to_string()
+            .contains("Coordinator unfinished handoff state."),
+        "other thread must not receive coordinator handoff: {other_start}"
     );
 
     // Coordinator SessionStart still receives the unconsumed handoff.

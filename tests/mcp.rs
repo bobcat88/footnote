@@ -1704,7 +1704,7 @@ fn mcp_memory_recalls_are_counted_in_the_activity_log() {
             ),
             (
                 "footnote_recall",
-                json!({"query": "integration checks", "mode": "lexical"}),
+                json!({"query": "integration checks", "project": "alpha-app", "mode": "lexical"}),
             ),
         ],
     );
@@ -1940,7 +1940,7 @@ fn memory_recall_loads_only_configured_models() {
             &state,
             &[(
                 "footnote_recall",
-                json!({"query": "Connection pool", "verbose": true}),
+                json!({"query": "Connection pool", "project": "alpha-app", "verbose": true}),
             )],
         );
         assert_eq!(r[0]["isError"], json!(false), "{r:?}");

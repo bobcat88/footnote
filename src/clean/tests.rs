@@ -141,6 +141,7 @@ fn mem(id: i64, kind: &str, scope: &str, date: &str, text: &str) -> Memory {
         date: date.into(),
         text: text.into(),
         handoff: false,
+        context: None,
         saved_at: None,
     }
 }
@@ -153,6 +154,7 @@ fn handoff_mem(id: i64, scope: &str, date: &str, text: &str) -> Memory {
         date: date.into(),
         text: text.into(),
         handoff: true,
+        context: None,
         saved_at: None,
     }
 }
@@ -998,6 +1000,27 @@ fn deterministic_retires_48h_handoffs_14d_sessions_and_supersedes_old_scope_hand
     let rows = live(&c).unwrap();
     assert_eq!(rows.len(), 1);
     assert!(rows[0].handoff);
+}
+
+/// Two threads of one project each keep their newest handoff, even with the same words; only the older one of a thread goes.
+#[test]
+fn deterministic_keeps_the_newest_handoff_of_each_thread() {
+    let now = today().to_string();
+    let of = |id: i64, context: &str, text: &str| Memory {
+        context: Some(context.into()),
+        ..handoff_mem(id, "alpha", &now, text)
+    };
+    let live_items = [
+        of(1, "thread-a", "Older note of thread A."),
+        of(2, "thread-a", "Next step: run the gate."),
+        of(3, "thread-b", "Next step: run the gate."),
+        handoff_mem(4, "alpha", &now, "Handoff saved without a thread."),
+    ];
+    let ids: Vec<i64> = deterministic(&live_items, &TTL, now_secs())
+        .iter()
+        .map(|r| r.0)
+        .collect();
+    assert_eq!(ids, [1]);
 }
 
 #[test]

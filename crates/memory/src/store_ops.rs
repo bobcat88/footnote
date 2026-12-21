@@ -16,6 +16,14 @@ pub(crate) fn memory_path(scope: &str, kind: &str, text: &str) -> String {
     )
 }
 
+/// Two threads can save the same unfinished step independently.
+pub(crate) fn scoped_path(scope: &str, kind: &str, text: &str, handoff: Option<&str>) -> String {
+    match handoff {
+        Some(key) => memory_path(scope, &format!("handoff:{}", hash(key.as_bytes())), text),
+        None => memory_path(scope, kind, text),
+    }
+}
+
 /// The `sources.root` of a memory in `scope`.
 pub(crate) fn memory_root(scope: &str) -> String {
     format!("{PREFIX}{scope}")
@@ -74,7 +82,14 @@ pub(crate) fn write_memory_tx<T: AsRef<str>>(
     tx: &rusqlite::Transaction<'_>,
     m: &MemoryRecord<'_, T>,
 ) -> Result<Option<i64>> {
-    let path = memory_path(m.scope, m.kind, m.text);
+    anyhow::ensure!(
+        m.kind != "session" || m.scope != "global",
+        "session memories require a project scope"
+    );
+    let handoff = m
+        .handoff_context
+        .filter(|_| m.kind == "session" && m.tags.iter().any(|t| t.as_ref() == "handoff"));
+    let path = scoped_path(m.scope, m.kind, m.text, handoff);
     let changed = tx.execute(
         "INSERT INTO sources(root,path,sha256,revision,status,extractor) VALUES(?1,?2,?3,1,'indexed','memory-v1') ON CONFLICT(path) DO UPDATE SET status='indexed',revision=sources.revision+1 WHERE sources.status NOT IN ('indexed','pending') AND ?4",
         params![memory_root(m.scope), path, hash(m.text.as_bytes()), m.revive],
@@ -138,10 +153,7 @@ pub(crate) fn write_memory_tx<T: AsRef<str>>(
         "DELETE FROM memory_handoff_context WHERE source_id=?1",
         [id],
     )?;
-    if m.kind == "session"
-        && m.tags.iter().any(|t| t.as_ref() == "handoff")
-        && let Some(ctx) = m.handoff_context.map(str::trim).filter(|s| !s.is_empty())
-    {
+    if let Some(ctx) = handoff {
         tx.execute(
             "INSERT OR REPLACE INTO memory_handoff_context VALUES(?1,?2)",
             params![id, ctx],
@@ -177,13 +189,14 @@ fn session_scope(project: Option<&str>) -> String {
 }
 
 /// Source id of a memory an agent session may change: live (`indexed`), public, and global or in the session's project
-/// (#534). Anything else, another project's memory, a pending proposal or a retired one, reads as an unknown id.
+/// (#534). Anything else, another project's memory, a pending proposal, a retired one or a handoff (another thread may own
+/// it), reads as an unknown id.
 pub(crate) fn agent_memory_source(
     c: &Connection,
     chunk: i64,
     project: Option<&str>,
 ) -> Result<i64> {
-    let live = live_where(ScopeFilter::GlobalOrNonEmpty("?2"));
+    let live = crate::scope::recall_where(ScopeFilter::GlobalOrNonEmpty("?2"), crate::has_tags(c)?);
     c.query_row(
         &format!("SELECT m.source_id FROM chunks c JOIN memories m ON m.source_id=c.source_id JOIN sources s ON s.id=m.source_id
                   WHERE c.id=?1 AND {live}"),
@@ -195,7 +208,8 @@ pub(crate) fn agent_memory_source(
 }
 
 /// Whether an agent session may read chunk `chunk`: a chunk with no memory row (corpus text) always, a memory only when
-/// [`agent_memory_source`] would accept it (#534).
+/// it is live, public, and global or in the session's project (#534). An explicit read by id is not recall, so it can
+/// still open a handoff of that project, which [`agent_memory_source`] refuses to change.
 pub fn agent_can_read(c: &Connection, chunk: i64, project: Option<&str>) -> Result<bool> {
     let live = live_where(ScopeFilter::GlobalOrNonEmpty("?2"));
     Ok(c.query_row(

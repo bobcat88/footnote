@@ -342,6 +342,11 @@ fn near_duplicate_existing(
     let mut probe = DedupProbe::new(text, &tokens);
     let key = (scope.to_owned(), kind.to_owned());
     if !cache.contains_key(&key) {
+        let guard = if kind == "session" {
+            crate::scope::recall_guard(has_tags(tx)?)
+        } else {
+            String::new()
+        };
         if has_table(tx, "search_fts")? {
             let Some(fts_query) = dedup_fts_query(&probe) else {
                 return Ok(None);
@@ -351,7 +356,7 @@ fn near_duplicate_existing(
                  FROM memories m
                  CROSS JOIN sources s ON s.id=m.source_id
                  CROSS JOIN chunks c ON c.source_id=s.id
-                 WHERE s.status='indexed' AND {PUBLIC_MEMORY} AND {MEMORY_SCOPE}=?1 AND m.kind=?2
+                 WHERE s.status='indexed' AND {PUBLIC_MEMORY} AND {MEMORY_SCOPE}=?1 AND m.kind=?2{guard}
                    AND c.id IN (SELECT rowid FROM search_fts WHERE search_fts MATCH ?3)
                  ORDER BY c.id DESC"
             );
@@ -373,7 +378,7 @@ fn near_duplicate_existing(
         }
         let sql = format!(
             "SELECT s.id, c.id, c.text FROM memories m JOIN sources s ON s.id=m.source_id JOIN chunks c ON c.source_id=s.id
-             WHERE s.status='indexed' AND {PUBLIC_MEMORY} AND {MEMORY_SCOPE}=?1 AND m.kind=?2
+             WHERE s.status='indexed' AND {PUBLIC_MEMORY} AND {MEMORY_SCOPE}=?1 AND m.kind=?2{guard}
              ORDER BY c.id ASC"
         );
         let mut stmt = tx.prepare_cached(&sql)?;
@@ -499,7 +504,8 @@ pub fn remember(
 }
 
 /// Like `remember`, with the caller's current project for save-time scope routing (#692):
-/// a memory saved as `user` (or `global`) whose text names `current_project` is stored in that project instead.
+/// a global session or a global memory naming `current_project` is stored in that project.
+/// MCP handoffs require `remember_in_context` and a workspace key.
 pub fn remember_in_project(
     c: &mut Connection,
     items: &Value,
@@ -590,15 +596,28 @@ pub(crate) fn parse_remember_item<'a>(
     let mut routed_from: Option<&'static str> = None;
     if scope == "global"
         && let Some(project) = routing_project
-        && mentions_project(text, project)
+        && (kind == "session" || mentions_project(text, project))
     {
         scope = project.to_owned();
         routed_from = Some("user");
     }
+    anyhow::ensure!(
+        kind != "session" || scope != "global",
+        "session memories require a project scope"
+    );
     let observed = field(m, "observed_at", 10)?.context("`observed_at` is required")?;
     date(observed)?;
     let session = field(m, "session", 200)?;
     let tags = tag_list(&m["tags"])?;
+    if tags.contains(&"handoff") {
+        anyhow::ensure!(kind == "session", "handoff requires kind session");
+        if origin == "mcp" {
+            anyhow::ensure!(
+                routing_project == Some(scope.as_str()),
+                "handoff must belong to the current project"
+            );
+        }
+    }
     if origin == "mcp" {
         for &t in &tags {
             let allowed =
@@ -638,6 +657,13 @@ pub(crate) fn parse_remember_item<'a>(
                 anyhow::ensure!(
                     target_scope == scope,
                     "memory {target_chunk} is in scope `{target_scope}`; a memory in scope `{scope}` cannot supersede it. Save with scope `{target_scope}`, or save without `supersedes`"
+                );
+                anyhow::ensure!(
+                    !has_tags(tx)? || !tx.query_row(
+                        "SELECT EXISTS(SELECT 1 FROM memory_tags WHERE source_id=?1 AND tag='handoff')",
+                        [source], |r| r.get::<_, bool>(0),
+                    )?,
+                    "handoffs are replaced automatically in their own context"
                 );
                 supersedes_guarded = has_tags(tx)?
                     && tx.query_row(
@@ -730,12 +756,17 @@ impl<'a> SaveBatch<'a> {
             supersedes_guarded,
         } = item;
         self.routed += usize::from(routed_from.is_some());
+        anyhow::ensure!(
+            origin != "mcp" || !tags.contains(&"handoff") || self.handoff_context.is_some(),
+            "a handoff requires a known workspace"
+        );
         let personal_proposal = origin == "mcp" && scope == "personal";
         self.personal_proposals += usize::from(personal_proposal);
         let superseded_chunk = supersedes.map(|(_, chunk)| chunk);
         let supersedes = supersedes.map(|(source, _)| source);
         if !personal_proposal
             && origin == "mcp"
+            && !tags.contains(&"handoff")
             && supersedes.is_none()
             && let Some(existing_id) =
                 near_duplicate_existing(tx, &scope, kind, text, &mut self.dedup_candidates)?
@@ -812,7 +843,11 @@ impl<'a> SaveBatch<'a> {
         let mut row = json!({"id": chunk, "kind": kind, "scope": scope, "tags": tags});
         if let Some(from) = routed_from {
             row["routed_from"] = json!(from);
-            row["routed_reason"] = json!(format!("text names current project `{scope}`"));
+            row["routed_reason"] = if kind == "session" {
+                json!("session memories belong to the current project")
+            } else {
+                json!(format!("text names current project `{scope}`"))
+            };
         }
         if pending {
             row["pending_review"] = json!(true);
@@ -841,7 +876,9 @@ impl<'a> SaveBatch<'a> {
             self.indexed_changed = true;
             self.active_sources.insert(id, chunk);
             let key = (scope.clone(), kind.to_string());
-            if let Some(candidates) = self.dedup_candidates.get_mut(&key) {
+            if !tags.contains(&"handoff")
+                && let Some(candidates) = self.dedup_candidates.get_mut(&key)
+            {
                 candidates.push(DedupCandidate {
                     source_id: id,
                     chunk_id: chunk,
@@ -1338,7 +1375,8 @@ mod meta_tag_guard_tests {
             "observed_at": "2026-01-01",
             "tags": ["handoff"]
         }]);
-        let res = remember_in_context(&mut c, &handoff, &[], "mcp", Some("proj"), None).unwrap();
+        let res =
+            remember_in_context(&mut c, &handoff, &[], "mcp", Some("proj"), Some("wt")).unwrap();
         let handoff_id = res["stored"][0]["id"].as_i64().unwrap();
         let handoff_status: String = c
             .query_row(

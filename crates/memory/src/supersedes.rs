@@ -2,7 +2,7 @@
 
 use super::{
     Connection, HashMap, HashSet, MAX_HINT_EXCERPT_CHARS, MAX_SUPERSESSION_HINTS, Result,
-    ScopeFilter, Value, bail, hydrate_chunked, json, live_where, normalize_scope, semantic,
+    ScopeFilter, Value, bail, hydrate_chunked, json, normalize_scope, semantic,
 };
 
 pub(crate) fn field<'a>(m: &'a Value, k: &str, max: usize) -> Result<Option<&'a str>> {
@@ -38,14 +38,15 @@ fn round_similarity(cos: f64) -> f64 {
     (cos.clamp(-1.0, 1.0) * 1000.0).round() / 1000.0
 }
 
-fn same_scope_candidates_sql() -> String {
+/// A hint carries an excerpt, so a handoff, which may belong to another thread, is never one.
+fn same_scope_candidates_sql(tagged: bool) -> String {
     format!(
         "SELECT c.id
          FROM memories m
          CROSS JOIN sources s ON s.id=m.source_id
          CROSS JOIN chunks c ON c.source_id=s.id
          WHERE {}",
-        live_where(ScopeFilter::ExactWithLegacyUser("?1"))
+        crate::scope::recall_where(ScopeFilter::ExactWithLegacyUser("?1"), tagged)
     )
 }
 
@@ -60,7 +61,7 @@ fn same_scope_candidates(
     if scope.is_empty() || scope == "personal" {
         return Ok(HashSet::new());
     }
-    let mut stmt = c.prepare_cached(&same_scope_candidates_sql())?;
+    let mut stmt = c.prepare_cached(&same_scope_candidates_sql(crate::has_tags(c)?))?;
     let mut out = HashSet::new();
     let mut rows = stmt.query([scope.as_str()])?;
     while let Some(r) = rows.next()? {
@@ -235,12 +236,18 @@ mod tests {
     fn supersedes_queries_pin_outer_tables() {
         let dir = tempfile::tempdir().unwrap();
         let c = footnote_search::store::open(&dir.path().join("mem.db"), true).unwrap();
-        let d1 = explain(&c, &same_scope_candidates_sql(), &[&"proj"]);
-        assert!(
-            d1.iter().any(|d| d.contains("memory_scope_norm"))
-                && !d1.iter().any(|d| d.contains("source_status")),
-            "same_scope_candidates should drive from memory_scope_norm, got: {d1:?}"
-        );
+        // The handoff guard (with the tag table) must not change the driving index.
+        for tagged in [false, true] {
+            if tagged {
+                c.execute_batch(crate::TAGS).unwrap();
+            }
+            let d1 = explain(&c, &same_scope_candidates_sql(tagged), &[&"proj"]);
+            assert!(
+                d1.iter().any(|d| d.contains("memory_scope_norm"))
+                    && !d1.iter().any(|d| d.contains("source_status")),
+                "same_scope_candidates should drive from memory_scope_norm, got: {d1:?}"
+            );
+        }
 
         let cand_sql = candidate_details_sql("SELECT value FROM json_each(?2)");
         let d2 = explain(&c, &cand_sql, &[&"proj", &"[1,2]"]);

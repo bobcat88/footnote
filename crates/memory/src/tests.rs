@@ -332,7 +332,13 @@ fn associative_ppr_promotes_one_hop_siblings_without_surface_keywords() {
             "tags": ["billing"],
         }));
     }
+    items.push(serde_json::json!({
+        "kind":"session","scope":"alpha","observed_at":super::current_utc_date(),
+        "text":"Other worktree coordinator state","session":"sess-gateway-1",
+        "tags":["handoff","gateway-cluster"],"code":["src/gateway.rs"]
+    }));
     let ids = save_test(&mut c, serde_json::Value::Array(items));
+    let handoff_id = *ids.last().unwrap();
     let seed_id = ids[0];
     let anchor_sibling = ids[1];
     let tag_sibling = ids[2];
@@ -364,6 +370,7 @@ fn associative_ppr_promotes_one_hop_siblings_without_surface_keywords() {
     let on_mems = res_on["memories"].as_array().unwrap();
     let on_ids: Vec<i64> = on_mems.iter().map(|m| m["id"].as_i64().unwrap()).collect();
     assert_eq!(on_ids[0], seed_id);
+    assert!(!on_ids.contains(&handoff_id), "{on_ids:?}");
     assert!(
         on_ids.contains(&anchor_sibling),
         "anchor sibling missing: {on_ids:?}"
@@ -2212,10 +2219,21 @@ fn possible_supersedes_enforces_strict_scope_isolation() {
             {"text": "Global memory about port 5434.", "kind": "fact", "scope": "user", "observed_at": "2026-11-25"}
         ]),
     )[0];
+    // A handoff may belong to another thread: its excerpt is never offered as a hint.
+    let handoff = save_test(
+        &mut c,
+        serde_json::json!([
+            {"text": "Alpha handoff about port 5433.", "kind": "session", "scope": "alpha", "observed_at": super::current_utc_date(), "tags": ["handoff"]}
+        ]),
+    )[0];
 
     // Every record gets the exact same unit vector (cosine = 1.0).
     let v = unit_with_cosine(1.0);
-    for id in existing.iter().copied().chain([new_alpha, new_global]) {
+    for id in existing
+        .iter()
+        .copied()
+        .chain([new_alpha, new_global, handoff])
+    {
         seed_chunk_vector(&c, "m1", id, &v);
     }
     let model_ids = vec!["m1".to_string()];
@@ -2684,6 +2702,7 @@ fn match_error_signatures_warm_lookup_under_20ms_on_populated_db() {
                 0 => "fix",
                 1 => "fact",
                 2 => "preference",
+                _ if scope == "global" => "fact", // a session note needs a project scope
                 _ => "session",
             };
             let code = 1000 + (idx % 120);
@@ -3773,7 +3792,8 @@ fn health_check_dry_run_lists_candidates_and_changes_nothing() {
 fn health_check_never_retires_global_or_personal_memories_or_other_kinds() {
     let (_dir, mut c) = test_db();
     let now = super::now_secs();
-    let global = aged_session(&mut c, "global", "Handoff: global and old.", true, 500, now);
+    let global = aged_session(&mut c, "legacy", "Handoff: global and old.", true, 500, now);
+    c.execute("UPDATE memories SET scope='global' WHERE source_id=(SELECT source_id FROM chunks WHERE id=?1)", [global]).unwrap();
     let fact = save_test(
         &mut c,
         serde_json::json!([{"text": "Pool size is 64.", "kind": "fact", "scope": "alpha", "observed_at": "2020-01-01"}]),
