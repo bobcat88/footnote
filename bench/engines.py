@@ -12,7 +12,6 @@ semantics or the ranking stage, never the corpus handling.
 """
 from __future__ import annotations
 
-import hashlib
 import json
 import os
 import queue
@@ -23,20 +22,14 @@ import threading
 import time
 from pathlib import Path
 
+from fetch import sha256_file  # the bench's one streaming SHA-256 (run.py puts bench/ on sys.path)
+
 HERE = Path(__file__).resolve().parent
 REPO = HERE.parent
 WORK = HERE / "work"  # no dot in the path: the indexer silently skips dot-folders
 EXE = Path(os.environ.get("FOOTNOTE_BENCH_EXE") or REPO / "target" / "release" / "footnote.exe")  # a feature build, e.g. --features llama
 MODEL_DIR = REPO / "artifacts" / "models" / "minilm"
 E5_DIR = REPO / "artifacts" / "models" / "e5-small"
-
-
-def sha256_file(path: Path) -> str:
-    h = hashlib.sha256()
-    with path.open("rb") as f:
-        for block in iter(lambda: f.read(1 << 20), b""):
-            h.update(block)
-    return h.hexdigest()
 
 
 def dir_bytes(path: Path) -> int:

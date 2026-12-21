@@ -85,8 +85,8 @@ pub fn identity(model: &Path) -> Result<(String, String)> {
     Ok((footnote_core::hash(manifest.as_bytes()), manifest))
 }
 /// Identity of the embedding recipe (code, not model), stored with each model's vectors: when it changes, stored vectors are rebuilt.
-/// It is still the SHA-256 of the last Python helper (`tools/embed.py`): the Rust encoder gives the same vectors (cosine 1.0) and the
-/// same rankings, so databases built with the helper stay valid.
+/// It is still the SHA-256 of the last Python helper (`tools/embed.py`, since removed): the Rust encoder gives the same vectors
+/// (cosine 1.0) and the same rankings, so databases built with the helper stay valid. Never change it to match a file.
 const RECIPE: &str = "d69ec768e02c6700472d7d8fed979fa67f576b276f939eee792a9d392ecfcccb";
 fn helper_hash() -> Result<String> {
     Ok(RECIPE.to_string())

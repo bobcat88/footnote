@@ -408,7 +408,12 @@ fn reject_missing_import(raw: &str) -> Result<()> {
     let missing = serde_json::from_str::<serde_json::Value>(raw)
         .ok()
         .and_then(|v| v.get("error")?.as_str().map(str::to_owned))
-        .is_some_and(|e| e == "ImportError" || e == "ModuleNotFoundError");
+        .is_some_and(|e| {
+            matches!(
+                e.as_str(),
+                "ImportError" | "ModuleNotFoundError" | "PackageNotFoundError"
+            )
+        });
     if missing {
         return Err(anyhow::anyhow!("extractor dependency missing").context(TransientExtraction));
     }
@@ -621,7 +626,8 @@ mod tests {
 
     #[test]
     fn a_missing_python_module_is_transient_but_a_bad_document_is_not() {
-        for error in ["ImportError", "ModuleNotFoundError"] {
+        // PackageNotFoundError: importlib.metadata.version() on a dependency that is not installed.
+        for error in ["ImportError", "ModuleNotFoundError", "PackageNotFoundError"] {
             let raw =
                 format!(r#"{{"status":"failed","error":"{error}","extractor":"x","pages":[]}}"#);
             let err = reject_missing_import(&raw).unwrap_err();

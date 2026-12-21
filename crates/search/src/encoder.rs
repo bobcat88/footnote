@@ -1,4 +1,4 @@
-//! Text embeddings inside the binary: the recipe the Python helper (`tools/embed.py`) used, without Python.
+//! Text embeddings inside the binary: the recipe the retired Python helper (`tools/embed.py`, removed in #769) used, without Python.
 //!
 //! A model directory holds `manifest.json`, `model.onnx` and `tokenizer.json`. The model and tokenizer are hashed and checked against
 //! the manifest, then loaded from the very bytes that were hashed (no window to swap a file between check and load). Recipe: optional
