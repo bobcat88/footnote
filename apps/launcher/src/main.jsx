@@ -7,6 +7,7 @@ import { getCurrentWindow } from "@tauri-apps/api/window";
 import { Suspense, lazy } from "react";
 import { createRoot } from "react-dom/client";
 import { inApp } from "./data.js";
+import ErrorBoundary from "./ErrorBoundary.jsx";
 import { applySavedPalette } from "./ui.jsx";
 
 const App = lazy(() => import("./App.jsx"));
@@ -26,7 +27,9 @@ document.documentElement.classList.toggle("mini-win", mini);
 document.documentElement.classList.toggle("palette-win", palette);
 document.documentElement.classList.toggle("palette-browser", palette && !inApp);
 createRoot(document.getElementById("root")).render(
-  <Suspense fallback={null}>
-    {mini ? <Mini /> : palette ? <Palette /> : <App />}
-  </Suspense>,
+  <ErrorBoundary>
+    <Suspense fallback={null}>
+      {mini ? <Mini /> : palette ? <Palette /> : <App />}
+    </Suspense>
+  </ErrorBoundary>,
 );

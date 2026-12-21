@@ -2,7 +2,7 @@ import { useState } from "react";
 import { Brain, MessageSquareText, PlayCircle, Send, Sparkle } from "lucide-react";
 import { num, seen, shortDate } from "./data.js";
 import { KindIcon } from "./Memory.jsx";
-import { Failed, Scroll, Tabs, Tip, useRead } from "./ui.jsx";
+import { Failed, Scroll, Tabs, Tip, clip, useRead } from "./ui.jsx";
 
 
 const PERIODS = [[7, "7 days"], [30, "30 days"], [90, "90 days"]];

@@ -1,12 +1,12 @@
 import { Suspense, lazy, useEffect, useState } from "react";
-import { Brain, Check, CircleAlert, Copy, FolderGit2, GitCommitHorizontal, GitFork, RefreshCw, Webhook, Wrench } from "lucide-react";
+import { Brain, Check, CircleAlert, Copy, FolderGit2, GitCommitHorizontal, GitFork, Plug, RefreshCw, Webhook, Wrench } from "lucide-react";
 import ActivityWeek from "./ActivityWeek.jsx";
-import { AGENTS, footnote, mb, num, openCodex, shortDate, switchTo } from "./data.js";
+import { AGENTS, footnote, mb, num, openCodex, openSupport, shortDate, switchTo } from "./data.js";
 import { Switch, Tip, clip, toast } from "./ui.jsx";
 
 const ProjectCard = lazy(() => import("./ProjectCard.jsx"));
 
-function useUpdatedNote(status) {
+export function useUpdatedNote(status) {
   const version = status?.version;
   useEffect(() => {
     if (!version) return;
@@ -27,11 +27,6 @@ function useUpdatedNote(status) {
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [version]);
 }
-
-/** A product is live when it is in this build and switched on (the dot beside its name). */
-const live = (p) => p !== undefined && p.built !== false && p.enabled !== false;
-
-const graphs = (n) => (n === undefined ? "" : n === 1 ? "1 graph" : `${num(n)} graphs`);
 
 export function Overview({ status, projects, activity, refresh, go }) {
   const p = status?.products;

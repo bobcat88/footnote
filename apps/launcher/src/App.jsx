@@ -35,7 +35,7 @@ import {
 } from "lucide-react";
 import ActivityWeek from "./ActivityWeek.jsx";
 import Sidebar from "./Sidebar.jsx";
-import Overview, { Problem } from "./Overview.jsx";
+import Overview, { Problem, useUpdatedNote } from "./Overview.jsx";
 import { buildRailKpis, nextRailKpiId } from "./railKpi.js";
 import { AGENTS, footnote, footnoteRecent, SUMMARY_FRESH_MS, getQuickPaletteHotkey, inApp, installUpdate, load, mb, num, openCodex, openSupport, pollVisible, reportReady, setLastRoute, setQuickPaletteHotkey, shortDate, showPalette, switchTo } from "./data.js";
 import {
@@ -69,7 +69,6 @@ const ProjectCard = lazy(() => import("./ProjectCard.jsx"));
 
 const ALL_SCOPES = ["status", "projects", "activity"];
 const SIDEBAR_KEY = "footnote.sidebar.collapsed";
-const RAIL_KPI_KEY = "footnote.rail.kpi";
 
 function readFlag(key) {
   try {
@@ -646,10 +645,3 @@ function BrandMenu({ version }) {
     </>
   );
 }
-
-const RAIL_KPI_ICON = {
-  memories: Brain,
-  recalls: ActivityIcon,
-  graphs: GitFork,
-  dirty: GitCommitHorizontal,
-};

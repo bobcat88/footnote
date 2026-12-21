@@ -1,10 +1,23 @@
 import { useState } from "react";
 import { Activity as ActivityIcon, BarChart3, BookOpen, Brain, Building2, Cpu, FolderGit2, GitCommitHorizontal, GitFork, Inbox, LayoutDashboard, Plug, Search as SearchIcon, Sparkles, Webhook, Wrench } from "lucide-react";
-import { num, shortDate } from "./data.js";
+import { mb, num, shortDate } from "./data.js";
 import { NAV_GROUPS, SETUP_ITEMS } from "./nav.js";
 import { buildRailKpis, nextRailKpiId } from "./railKpi.js";
 import { Options, Updater } from "./App.jsx";
 import { Scroll, Tip } from "./ui.jsx";
+
+const RAIL_KPI_KEY = "footnote.rail.kpi";
+const RAIL_KPI_ICON = {
+  memories: Brain,
+  recalls: ActivityIcon,
+  graphs: GitFork,
+  dirty: GitCommitHorizontal,
+};
+
+/** A product is live when it is in this build and switched on (the dot beside its name). */
+const live = (p) => p !== undefined && p.built !== false && p.enabled !== false;
+
+const graphs = (n) => (n === undefined ? "" : n === 1 ? "1 graph" : `${num(n)} graphs`);
 
 function RailKpiBubble({ status, projects }) {
   const kpis = buildRailKpis(status, projects);
