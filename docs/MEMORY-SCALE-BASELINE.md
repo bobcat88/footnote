@@ -176,3 +176,21 @@ All 10 cells passed every preregistered gate: `COUNT(*) == N`, `scope_leak_rate 
 - **500k encrypted bottlenecks**: although `#738` cut `500k` encrypted warm recall `p50` by **76.2%** (`2941.665 → 698.911 ms`) and `4R+1W` reader `p50` by **71.9%** (`7620.585 → 2139.390 ms`), SQLCipher read latency at `500k` remains `~4.6×` slower than plaintext on warm recall (`698.911` vs `151.482 ms`) and `~2.8×` slower under `4R+1W` contention (`2139.390` vs `766.378 ms`), with `p95` warm recall at `2760.673 ms`. These remaining `500k` gaps remain the primary target for `#733`, `#734`, and `#735`.
 - **Small-scale write variance**: `1k`/`10k` write latencies and `500k` plaintext single-write `p50` (`118.444 → 309.181 ms`) showed host-level I/O variance on this Windows run; `50k`/`100k` writes improved or stayed flat.
 - **50k vector check**: not re-run with a real ONNX/GGUF encoder because the existing `#737` benchmark harness only uses a synthetic encoder (no real-encoder 50k bench test exists in the repository). No real-encoder numbers are recorded here.
+
+## Candidate Pool Clone Cost Benchmark (#781)
+
+Measured warm `CandidatePool` `HashSet<i64>` clone cost (`(*entry.pool).clone()` in `crates/memory/src/metadata.rs:761,789`, consumed at `crates/memory/src/recall.rs:1132`) across `10k`, `50k`, and `100k` candidate pools in `--release` using `crates/memory/tests/candidate_pool_clone_781.rs`.
+
+- **Command**: `cargo test --release --locked -p footnote-memory --test candidate_pool_clone_781 -- --ignored --nocapture`
+- **Build profile**: `release` (`--locked`, `windows` `x86_64`)
+
+| Scale | Iters | Warm `candidate_pool()` p50/p95/p99 (ms) | Direct `HashSet` clone p50/p95 (µs) | `Arc::clone` p50 (µs) | `pool_len` | `pool_cap` | Est. copy (`cap * 9 B`) |
+|---:|---:|---:|---:|---:|---:|---:|---:|
+| 10,000 | 500 | 0.0276 / 0.0829 / 0.1683 | 2.90 / 54.60 | < 0.1 | 10,001 | 14,336 | 129,024 B |
+| 50,000 | 200 | 0.0247 / 0.1983 / 0.2505 | 11.40 / 210.40 | < 0.1 | 50,001 | 57,344 | 516,096 B |
+| 100,000 | 100 | 0.4913 / 1.1064 / 2.1213 | 439.30 / 802.90 | < 0.1 | 100,001 | 114,688 | 1,032,192 B |
+
+**Decision**: Retain current ownership (`CandidatePool` / `Filters::only: Option<HashSet<i64>>`). At `10k`/`50k` the warm cache hit + clone is only `~25–28 µs` p50; at `100k` (~1 MiB hash table) it is `0.4913 ms` p50 (`~0.3%` of the `#778` `500k` plaintext warm recall p50 of `151.482 ms`). Changing `footnote_search::records::Filters::only` to `Arc<HashSet<i64>>` is not justified by this cost alone.
+
+Note: without the `memory_candidate_generation` table/triggers installed (fail-closed uncached fallback), `candidate_pool()` scanned SQLite in `6.1275 ms` (`10k`), `33.0213 ms` (`50k`), and `70.5742 ms` (`100k`) p50.
+
