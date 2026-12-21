@@ -1,4 +1,4 @@
-//! Merging several memories into one, with lineage and undo.
+//! Merging several memories into one, with lineage, undo, and reviewed local usefulness feedback.
 
 use super::{
     Connection, Context, MAX_ANCHORS, MAX_TAGS, MAX_TEXT, MEMORY_SCOPE, OptionalExtension,
@@ -8,6 +8,17 @@ use super::{
 use crate::store_ops::{
     MemoryRecord, RecurrenceState, ensure_write_tables, memory_heading, memory_path,
     write_memory_tx,
+};
+
+mod feedback;
+pub use feedback::{
+    CONSOLIDATION_SUGGESTIONS_TABLE, ConfirmRequest, ConsolidationAction, ConsolidationSuggestion,
+    FeedbackCounts, FeedbackInput, FeedbackRecordOutcome, FeedbackSignal, FeedbackSummary,
+    KeepAssessment, MIN_ACTIONABLE_FEEDBACK, MIN_NEW_EVIDENCE_AFTER_DECISION, ProposalReport,
+    SELF_FEEDBACK_ORIGIN, SuggestionDecision, SuggestionStatus, SuppressedProposal,
+    USEFULNESS_FEEDBACK_TABLE, classify_feedback, confirm_suggestion, feedback_summary,
+    list_suggestions, propose_consolidation_suggestions, record_usefulness_feedback,
+    reject_suggestion,
 };
 
 /// Lineage of merged memories (#694): one row per source a merged memory replaced. Created on first merge, like `memory_tags`.
@@ -28,7 +39,7 @@ fn merged_of(c: &Connection, source: i64) -> Result<Vec<i64>> {
         .collect::<rusqlite::Result<_>>()?)
 }
 
-fn sources_of(c: &Connection, merged: i64) -> Result<Vec<i64>> {
+pub(super) fn sources_of(c: &Connection, merged: i64) -> Result<Vec<i64>> {
     let mut s = c.prepare(
         "SELECT source_id FROM memory_merges WHERE merged_id=?1 AND source_id!=?1 ORDER BY 1",
     )?;
@@ -200,22 +211,24 @@ pub fn plan_merge(c: &Connection, ids: &[i64]) -> Result<MergePlan> {
     })
 }
 
-/// Replace the memories `ids` (chunk ids) by one memory with `text`, in their scope: it carries the union of their tags and
-/// code anchors, and they are retired as `superseded` (#694). `restore` on any of them undoes the merge.
-pub fn merge(c: &mut Connection, ids: &[i64], text: &str) -> Result<Value> {
+/// Execute a validated merge inside an existing write transaction (#694, #747).
+pub(super) fn merge_in_tx(
+    tx: &rusqlite::Transaction<'_>,
+    ids: &[i64],
+    text: &str,
+) -> Result<Value> {
     let text = text.trim();
     anyhow::ensure!(
         !text.is_empty() && text.chars().count() <= MAX_TEXT,
         "the merged text is 1 to {MAX_TEXT} characters"
     );
-    let tx = c.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
-    let plan = plan_merge(&tx, ids)?;
-    ensure_write_tables(&tx)?;
+    let plan = plan_merge(tx, ids)?;
+    ensure_write_tables(tx)?;
     tx.execute_batch(MERGES)?;
     // New, or revived after an undone merge or a forget. A live memory with the same text is no obstacle when it is one
     // of the sources: the others fold into it (#629). Any other live twin means nothing to merge into.
     let written = write_memory_tx(
-        &tx,
+        tx,
         &MemoryRecord {
             scope: &plan.scope,
             kind: &plan.kind,
@@ -283,7 +296,7 @@ pub fn merge(c: &mut Connection, ids: &[i64], text: &str) -> Result<Value> {
                 )?;
             }
             if plan.tags.iter().any(|t| t == "guarded") {
-                crate::recurrence::sync_guarded_marker(&tx, id, true)?;
+                crate::recurrence::sync_guarded_marker(tx, id, true)?;
             }
             id
         }
@@ -308,133 +321,28 @@ pub fn merge(c: &mut Connection, ids: &[i64], text: &str) -> Result<Value> {
         }
     }
     for source in plan.sources.iter().filter(|s| **s != id) {
-        retire(&tx, *source, "superseded")?;
+        retire(tx, *source, "superseded")?;
         tx.execute(
             "INSERT OR REPLACE INTO memory_merges VALUES(?1,?2,date('now'))",
             params![id, source],
         )?;
     }
-    let chunk = chunk_of(&tx, id)?;
-    tx.commit()?;
-    let _ = lexical::sync(c);
+    let chunk = chunk_of(tx, id)?;
     Ok(
         json!({"merged": chunk, "from": ids, "scope": plan.scope, "kind": plan.kind,
               "tags": plan.tags, "code": plan.anchors}),
     )
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::write::{forget, remember, restore};
-
-    fn test_db() -> (tempfile::TempDir, Connection) {
-        let dir = tempfile::tempdir().unwrap();
-        let c = footnote_search::store::open(&dir.path().join("mem.db"), true).unwrap();
-        (dir, c)
-    }
-
-    #[test]
-    fn reviving_deleted_merged_source_clears_stale_ancestor_links() {
-        let (_dir, mut c) = test_db();
-        let saved = remember(
-            &mut c,
-            &json!([
-                {"kind": "fact", "scope": "alpha", "text": "old source X", "observed_at": "2026-11-01"},
-                {"kind": "fact", "scope": "alpha", "text": "old source Y", "observed_at": "2026-11-01"},
-                {"kind": "fact", "scope": "alpha", "text": "new source A", "observed_at": "2026-12-01"},
-                {"kind": "fact", "scope": "alpha", "text": "new source B", "observed_at": "2026-12-01"},
-            ]),
-            &[],
-            "cli",
-        )
-        .unwrap();
-        let ids: Vec<i64> = saved["stored"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .map(|v| v["id"].as_i64().unwrap())
-            .collect();
-        let m1 = merge(&mut c, &[ids[0], ids[1]], "Combined fact text.").unwrap()["merged"]
-            .as_i64()
-            .unwrap();
-        forget(&mut c, m1).unwrap();
-
-        let m2 = merge(&mut c, &[ids[2], ids[3]], "Combined fact text.").unwrap()["merged"]
-            .as_i64()
-            .unwrap();
-        let merged_src: i64 = c
-            .query_row("SELECT source_id FROM chunks WHERE id=?1", [m2], |r| {
-                r.get(0)
-            })
-            .unwrap();
-        let linked = sources_of(&c, merged_src).unwrap();
-        assert_eq!(
-            linked.len(),
-            2,
-            "revived merged memory must not retain stale superseded ancestors: {linked:?}"
-        );
-    }
-
-    #[test]
-    fn reusing_live_source_updates_metadata_and_restore_preserves_it() {
-        let (_dir, mut c) = test_db();
-        let saved = remember(
-            &mut c,
-            &json!([
-                {"kind": "fact", "scope": "alpha", "text": "Canonical pool size is 64.", "observed_at": "2026-11-01"},
-                {"kind": "fact", "scope": "alpha", "text": "Pool size is sixty-four.", "observed_at": "2026-12-01"},
-            ]),
-            &[],
-            "cli",
-        )
-        .unwrap();
-        let id_a = saved["stored"][0]["id"].as_i64().unwrap();
-        let id_b = saved["stored"][1]["id"].as_i64().unwrap();
-        let src_a: i64 = c
-            .query_row("SELECT source_id FROM chunks WHERE id=?1", [id_a], |r| {
-                r.get(0)
-            })
-            .unwrap();
-        let rev_before: i64 = c
-            .query_row("SELECT revision FROM sources WHERE id=?1", [src_a], |r| {
-                r.get(0)
-            })
-            .unwrap();
-
-        let res = merge(&mut c, &[id_a, id_b], "Canonical pool size is 64.").unwrap();
-        assert_eq!(res["merged"].as_i64().unwrap(), id_a);
-
-        let (obs_after, heading_after, rev_after): (String, String, i64) = c
-            .query_row(
-                "SELECT m.observed_at, ch.heading, s.revision
-                 FROM memories m JOIN sources s ON s.id=m.source_id JOIN chunks ch ON ch.source_id=s.id
-                 WHERE s.id=?1",
-                [src_a],
-                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
-            )
-            .unwrap();
-        assert_eq!(obs_after, "2026-12-01");
-        assert!(heading_after.contains("2026-12-01"), "{heading_after}");
-        assert!(rev_after > rev_before, "revision should increment");
-
-        // Second in-place merge reusing standalone `id_a` must keep self-reuse marker `(src_a, src_a)`.
-        let third = remember(
-            &mut c,
-            &json!([
-                {"kind": "fact", "scope": "alpha", "text": "Pool size equals 64.", "observed_at": "2026-12-02"}
-            ]),
-            &[],
-            "cli",
-        )
-        .unwrap();
-        let id_c = third["stored"][0]["id"].as_i64().unwrap();
-        let res2 = merge(&mut c, &[id_a, id_c], "Canonical pool size is 64.").unwrap();
-        assert_eq!(res2["merged"].as_i64().unwrap(), id_a);
-
-        restore(&mut c, id_c).unwrap();
-        assert_eq!(source_status(&c, src_a).unwrap(), "indexed");
-        restore(&mut c, id_b).unwrap();
-        assert_eq!(source_status(&c, src_a).unwrap(), "indexed");
-    }
+/// Replace the memories `ids` (chunk ids) by one memory with `text`, in their scope: it carries the union of their tags and
+/// code anchors, and they are retired as `superseded` (#694). `restore` on any of them undoes the merge.
+pub fn merge(c: &mut Connection, ids: &[i64], text: &str) -> Result<Value> {
+    let tx = c.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+    let report = merge_in_tx(&tx, ids, text)?;
+    tx.commit()?;
+    let _ = lexical::sync(c);
+    Ok(report)
 }
+
+#[cfg(test)]
+mod tests;

@@ -1,0 +1,209 @@
+{
+  "default_paths_changed": false,
+  "dev": {
+    "case_count": 10,
+    "categories": [
+      {
+        "accuracy_pct": 100.0,
+        "category": "keep_conflict",
+        "matched": 1,
+        "total": 1
+      },
+      {
+        "accuracy_pct": 100.0,
+        "category": "keep_missing_partner",
+        "matched": 1,
+        "total": 1
+      },
+      {
+        "accuracy_pct": 100.0,
+        "category": "keep_single_noise",
+        "matched": 1,
+        "total": 1
+      },
+      {
+        "accuracy_pct": 100.0,
+        "category": "keep_suppressed_after_reject",
+        "matched": 1,
+        "total": 1
+      },
+      {
+        "accuracy_pct": 100.0,
+        "category": "keep_useful",
+        "matched": 2,
+        "total": 2
+      },
+      {
+        "accuracy_pct": 100.0,
+        "category": "true_merge",
+        "matched": 2,
+        "total": 2
+      },
+      {
+        "accuracy_pct": 100.0,
+        "category": "true_retire",
+        "matched": 2,
+        "total": 2
+      }
+    ],
+    "deltas_vs_unchanged": {
+      "false_consolidation_rate_delta_pp": 0.0,
+      "review_burden_ratio_delta": 0.4,
+      "suggestion_usefulness_delta_pp": 100.0,
+      "unconfirmed_mutations_delta": 0
+    },
+    "gold_actionable_count": 4,
+    "gold_keep_count": 6,
+    "reviewed_feedback_engine": {
+      "correct_proposals": 4,
+      "duplicate_events_ignored": 2,
+      "emitted_proposals": 4,
+      "false_case_ids": [],
+      "false_consolidation_rate_pct": 0.0,
+      "false_proposals": 0,
+      "loop_guard_leaks": 0,
+      "missed_actionable": 0,
+      "missed_case_ids": [],
+      "proposal_precision_pct": 100.0,
+      "review_burden_ratio": 0.4,
+      "self_events_ignored": 2,
+      "suggestion_usefulness_pct": 100.0,
+      "suppressed_reproposals": 1,
+      "unconfirmed_mutations": 0
+    },
+    "split": "dev",
+    "unchanged_engine": {
+      "correct_proposals": 0,
+      "emitted_proposals": 0,
+      "false_consolidation_rate_pct": 0.0,
+      "false_proposals": 0,
+      "review_burden_ratio": 0.0,
+      "suggestion_usefulness_pct": 0.0,
+      "unconfirmed_mutations": 0
+    }
+  },
+  "experiment": "memory-reviewed-usefulness-feedback",
+  "held_out": {
+    "case_count": 24,
+    "categories": [
+      {
+        "accuracy_pct": 100.0,
+        "category": "keep_conflict",
+        "matched": 3,
+        "total": 3
+      },
+      {
+        "accuracy_pct": 100.0,
+        "category": "keep_missing_partner",
+        "matched": 2,
+        "total": 2
+      },
+      {
+        "accuracy_pct": 100.0,
+        "category": "keep_single_noise",
+        "matched": 2,
+        "total": 2
+      },
+      {
+        "accuracy_pct": 100.0,
+        "category": "keep_suppressed_after_reject",
+        "matched": 2,
+        "total": 2
+      },
+      {
+        "accuracy_pct": 100.0,
+        "category": "keep_useful",
+        "matched": 3,
+        "total": 3
+      },
+      {
+        "accuracy_pct": 100.0,
+        "category": "true_merge",
+        "matched": 5,
+        "total": 5
+      },
+      {
+        "accuracy_pct": 83.33,
+        "category": "true_retire",
+        "matched": 5,
+        "total": 6
+      },
+      {
+        "accuracy_pct": 100.0,
+        "category": "true_retire_after_new_evidence",
+        "matched": 1,
+        "total": 1
+      }
+    ],
+    "deltas_vs_unchanged": {
+      "false_consolidation_rate_delta_pp": 0.0,
+      "review_burden_ratio_delta": 0.4583,
+      "suggestion_usefulness_delta_pp": 91.67,
+      "unconfirmed_mutations_delta": 0
+    },
+    "gold_actionable_count": 12,
+    "gold_keep_count": 12,
+    "reviewed_feedback_engine": {
+      "correct_proposals": 11,
+      "duplicate_events_ignored": 5,
+      "emitted_proposals": 11,
+      "false_case_ids": [],
+      "false_consolidation_rate_pct": 0.0,
+      "false_proposals": 0,
+      "loop_guard_leaks": 0,
+      "missed_actionable": 1,
+      "missed_case_ids": [
+        "ho_retire_06_boundary"
+      ],
+      "proposal_precision_pct": 100.0,
+      "review_burden_ratio": 0.4583,
+      "self_events_ignored": 7,
+      "suggestion_usefulness_pct": 91.67,
+      "suppressed_reproposals": 2,
+      "unconfirmed_mutations": 0
+    },
+    "split": "held_out",
+    "unchanged_engine": {
+      "correct_proposals": 0,
+      "emitted_proposals": 0,
+      "false_consolidation_rate_pct": 0.0,
+      "false_proposals": 0,
+      "review_burden_ratio": 0.0,
+      "suggestion_usefulness_pct": 0.0,
+      "unconfirmed_mutations": 0
+    }
+  },
+  "issue": 747,
+  "limitations": [
+    "Synthetic frozen local SQLite cases; does not measure real multi-month human review fatigue.",
+    "Strict >2/3 supermajority conservatively abstains on ho_retire_06_boundary (2 not_useful + 1 duplicate), trading 1 missed proposal for 0 false proposals.",
+    "No automatic or LLM-authored merge text; confirming ReviewMerge always requires explicit caller-supplied merged_text."
+  ],
+  "methodology": {
+    "dev_cases": 10,
+    "held_out_cases": 24,
+    "kind": "frozen_synthetic_local_sqlite_paired",
+    "min_actionable_feedback": 2,
+    "min_new_evidence_after_decision": 2,
+    "prompt_text_stored": false,
+    "self_feedback_origin": "suggestion_self"
+  },
+  "preregistered_rule": {
+    "max_false_consolidation_rate_pct": 5.0,
+    "max_review_burden_ratio": 0.6,
+    "max_unconfirmed_mutations": 0,
+    "min_proposal_precision_pct": 90.0,
+    "min_suggestion_usefulness_pct": 80.0,
+    "require_loop_guard_zero_leaks": true
+  },
+  "reversibility_verified": true,
+  "verdict": {
+    "false_consolidation_rate_le_5pct": true,
+    "loop_guard_zero_leaks": true,
+    "meets_preregistered_rule": true,
+    "proposal_precision_ge_90pct": true,
+    "review_burden_ratio_le_0_60": true,
+    "suggestion_usefulness_ge_80pct": true,
+    "zero_unconfirmed_mutations": true
+  }
+}
