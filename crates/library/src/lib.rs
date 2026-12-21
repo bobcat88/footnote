@@ -963,7 +963,7 @@ impl<'a> Applier<'a> {
         )?;
         let (mut indexed, mut failed, mut hash_matched) = (0, 0, 0);
         let mut failures = Vec::new();
-        {
+        if !batch.is_empty() {
             let mut upsert_stat = tx.prepare_cached(
                 "INSERT INTO source_stats(source_id,size,mtime_ns,aux_ns,hashed_at_ns) VALUES(?1,?2,?3,?4,?5) ON CONFLICT(source_id) DO UPDATE SET size=excluded.size,mtime_ns=excluded.mtime_ns,aux_ns=excluded.aux_ns,hashed_at_ns=excluded.hashed_at_ns",
             )?;
@@ -1034,24 +1034,31 @@ impl<'a> Applier<'a> {
         }
         let mut deleted = 0;
         if let Some((seen, problems)) = last {
-            let paths: Vec<(i64, String)> = {
+            let mut to_delete = Vec::new();
+            {
                 let mut s = tx.prepare_cached(
                     "SELECT id,path FROM sources WHERE root=?1 AND status!='deleted'",
                 )?;
-                s.query_map([&root_s], |r| Ok((r.get(0)?, r.get(1)?)))?
-                    .collect::<rusqlite::Result<_>>()?
-            };
-            let mut mark_deleted = tx.prepare_cached(
-                "UPDATE sources SET status='deleted',revision=revision+1 WHERE id=?1",
-            )?;
-            for (id, p) in paths {
-                // A path under a skipped entry was not looked at, so it is not known to be gone.
-                if !seen.contains(&p)
-                    && !problems
-                        .skipped
-                        .iter()
-                        .any(|(s, _)| Path::new(&p).starts_with(s))
-                {
+                let mut rows = s.query([&root_s])?;
+                while let Some(r) = rows.next()? {
+                    let id: i64 = r.get(0)?;
+                    let p = r.get_ref(1)?.as_str()?;
+                    // A path under a skipped entry was not looked at, so it is not known to be gone.
+                    if !seen.contains(p)
+                        && !problems
+                            .skipped
+                            .iter()
+                            .any(|(s, _)| Path::new(p).starts_with(s))
+                    {
+                        to_delete.push(id);
+                    }
+                }
+            }
+            if !to_delete.is_empty() {
+                let mut mark_deleted = tx.prepare_cached(
+                    "UPDATE sources SET status='deleted',revision=revision+1 WHERE id=?1",
+                )?;
+                for id in to_delete {
                     mark_deleted.execute([id])?;
                     deleted += 1;
                 }
@@ -1524,5 +1531,269 @@ never via link
             .query_row("SELECT status FROM sources", [], |r| r.get(0))
             .unwrap();
         assert_eq!(status, "unsupported_or_failed");
+    }
+
+    #[test]
+    fn unchanged_scan_skips_content_statements_and_preserves_counts() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("corpus");
+        fs::create_dir_all(&root).unwrap();
+        let old = SystemTime::now() - Duration::from_secs(86_400);
+        for i in 0..8 {
+            let p = root.join(format!("doc_{i:02}.md"));
+            fs::write(&p, format!("# Doc {i}\nBody text {i}\n")).unwrap();
+            fs::OpenOptions::new()
+                .write(true)
+                .open(&p)
+                .unwrap()
+                .set_modified(old)
+                .unwrap();
+        }
+        let empty = root.join("empty.txt");
+        fs::write(&empty, "  \n").unwrap();
+        fs::OpenOptions::new()
+            .write(true)
+            .open(&empty)
+            .unwrap()
+            .set_modified(old)
+            .unwrap();
+
+        let db = dir.path().join("lib.db");
+        let mut c = footnote_search::store::open(&db, true).unwrap();
+        let first = index_with(
+            &mut c,
+            &root,
+            std::slice::from_ref(&root),
+            100,
+            10,
+            Scan::default(),
+            &mut |_, _| {},
+        )
+        .unwrap();
+        assert_eq!(first["indexed"], 8);
+        assert_eq!(first["deleted"], 0);
+
+        let second = index_with(
+            &mut c,
+            &root,
+            std::slice::from_ref(&root),
+            100,
+            10,
+            Scan::default(),
+            &mut |_, _| {},
+        )
+        .unwrap();
+        assert_eq!(second["indexed"], 0);
+        assert_eq!(second["unchanged"], 9);
+        assert_eq!(second["hashed"], 0);
+        assert_eq!(second["deleted"], 0);
+    }
+
+    #[test]
+    fn deletion_heavy_scan_marks_only_missing_paths_deleted() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("corpus");
+        fs::create_dir_all(&root).unwrap();
+        for i in 0..20 {
+            fs::write(
+                root.join(format!("doc_{i:02}.md")),
+                format!("# Doc {i}\nBody {i}\n"),
+            )
+            .unwrap();
+        }
+        let db = dir.path().join("lib.db");
+        let mut c = footnote_search::store::open(&db, true).unwrap();
+        let first = index_with(
+            &mut c,
+            &root,
+            std::slice::from_ref(&root),
+            100,
+            10,
+            Scan::default(),
+            &mut |_, _| {},
+        )
+        .unwrap();
+        assert_eq!(first["indexed"], 20);
+
+        for i in 0..15 {
+            fs::remove_file(root.join(format!("doc_{i:02}.md"))).unwrap();
+        }
+        let second = index_with(
+            &mut c,
+            &root,
+            std::slice::from_ref(&root),
+            100,
+            10,
+            Scan::default(),
+            &mut |_, _| {},
+        )
+        .unwrap();
+        assert_eq!(second["deleted"], 15);
+        assert_eq!(second["indexed"], 0);
+
+        let active: i64 = c
+            .query_row(
+                "SELECT count(*) FROM sources WHERE status!='deleted'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(active, 5);
+    }
+
+    #[test]
+    fn ignored_and_skipped_paths_are_preserved_on_scan() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("corpus");
+        fs::create_dir_all(&root).unwrap();
+        let kept = root.join("kept.md");
+        fs::write(&kept, "# Kept\ncontent\n").unwrap();
+        let db = dir.path().join("lib.db");
+        let mut c = footnote_search::store::open(&db, true).unwrap();
+        index_with(
+            &mut c,
+            &root,
+            std::slice::from_ref(&root),
+            100,
+            10,
+            Scan::default(),
+            &mut |_, _| {},
+        )
+        .unwrap();
+
+        let (root_s, kept_s): (String, String) = c
+            .query_row("SELECT root, path FROM sources LIMIT 1", [], |r| {
+                Ok((r.get(0)?, r.get(1)?))
+            })
+            .unwrap();
+        let applier = Applier::new(&mut c, root_s, 0);
+        let outcome = applier
+            .finish(Outcome {
+                seen: std::collections::HashSet::new(),
+                unchanged: 0,
+                hashed: 0,
+                problems: Problems {
+                    failed: vec![],
+                    skipped: vec![(PathBuf::from(&kept_s), "permission denied".into())],
+                },
+            })
+            .unwrap();
+        assert_eq!(outcome["deleted"], 0);
+        let status: String = c
+            .query_row("SELECT status FROM sources WHERE path=?1", [&kept_s], |r| {
+                r.get(0)
+            })
+            .unwrap();
+        assert_eq!(status, "indexed");
+    }
+
+    #[test]
+    fn partial_scan_does_not_mark_unseen_paths_deleted() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("corpus");
+        fs::create_dir_all(&root).unwrap();
+        for i in 0..5 {
+            fs::write(root.join(format!("doc_{i:02}.md")), format!("# Doc {i}\n")).unwrap();
+        }
+        let db = dir.path().join("lib.db");
+        let mut c = footnote_search::store::open(&db, true).unwrap();
+        index_with(
+            &mut c,
+            &root,
+            std::slice::from_ref(&root),
+            100,
+            10,
+            Scan::default(),
+            &mut |_, _| {},
+        )
+        .unwrap();
+
+        let err = index_with(
+            &mut c,
+            &root,
+            std::slice::from_ref(&root),
+            2,
+            10,
+            Scan::default(),
+            &mut |_, _| {},
+        );
+        assert!(err.is_err());
+        let active: i64 = c
+            .query_row(
+                "SELECT count(*) FROM sources WHERE status!='deleted'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(active, 5);
+    }
+
+    #[test]
+    #[ignore]
+    fn bench_unchanged_and_deletion_heavy_scans() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("corpus");
+        fs::create_dir_all(&root).unwrap();
+        let n = 500usize;
+        let old = SystemTime::now() - Duration::from_secs(86_400);
+        for i in 0..n {
+            let p = root.join(format!("doc_{i:04}.md"));
+            fs::write(&p, format!("# Doc {i}\nSome body content {i}.\n")).unwrap();
+            fs::OpenOptions::new()
+                .write(true)
+                .open(&p)
+                .unwrap()
+                .set_modified(old)
+                .unwrap();
+        }
+        let db = dir.path().join("lib.db");
+        let mut c = footnote_search::store::open(&db, true).unwrap();
+        let first = index_with(
+            &mut c,
+            &root,
+            std::slice::from_ref(&root),
+            10_000,
+            100,
+            Scan::default(),
+            &mut |_, _| {},
+        )
+        .unwrap();
+        assert_eq!(first["indexed"], n);
+
+        let t0 = std::time::Instant::now();
+        let unchanged = index_with(
+            &mut c,
+            &root,
+            std::slice::from_ref(&root),
+            10_000,
+            100,
+            Scan::default(),
+            &mut |_, _| {},
+        )
+        .unwrap();
+        let unchanged_ms = t0.elapsed().as_secs_f64() * 1000.0;
+        assert_eq!(unchanged["unchanged"], n);
+
+        for i in 0..(n * 3 / 4) {
+            fs::remove_file(root.join(format!("doc_{i:04}.md"))).unwrap();
+        }
+        let t1 = std::time::Instant::now();
+        let deleted = index_with(
+            &mut c,
+            &root,
+            std::slice::from_ref(&root),
+            10_000,
+            100,
+            Scan::default(),
+            &mut |_, _| {},
+        )
+        .unwrap();
+        let deleted_ms = t1.elapsed().as_secs_f64() * 1000.0;
+        assert_eq!(deleted["deleted"], n * 3 / 4);
+
+        println!(
+            "bench_unchanged_and_deletion_heavy_scans (n={n}): unchanged={unchanged_ms:.2}ms deleted={deleted_ms:.2}ms (deleted_count={})",
+            n * 3 / 4
+        );
     }
 }
