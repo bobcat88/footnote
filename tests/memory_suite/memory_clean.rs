@@ -5,6 +5,17 @@ use std::time::Duration;
 #[cfg(feature = "code")]
 use crate::common;
 
+#[test]
+fn isolation_rescope_default_db() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut cmd = Command::new(assert_cmd::cargo::cargo_bin!("footnote"));
+    cmd.env("FOOTNOTE_STATE_DIR", dir.path())
+        .env("FOOTNOTE_POLICY_FILE", dir.path().join("no-policy.json"))
+        .args(["memory-rescope", "--from", "alpha", "--to", "beta"])
+        .assert()
+        .success();
+}
+
 /// A scheduled cleaning whose agent cannot start retires nothing, records the failure and retries tomorrow (#437).
 #[test]
 fn a_failed_scheduled_cleaning_changes_nothing_and_retries_tomorrow() {

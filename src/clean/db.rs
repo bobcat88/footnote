@@ -27,8 +27,17 @@ pub(super) fn live(c: &rusqlite::Connection) -> Result<Vec<Memory>> {
     } else {
         "NULL"
     };
+    let context_expr = if c.query_row(
+        "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='memory_handoff_context')",
+        [],
+        |r| r.get::<_, bool>(0),
+    )? {
+        "(SELECT hc.context FROM memory_handoff_context hc WHERE hc.source_id=s.id)"
+    } else {
+        "NULL"
+    };
     let mut s = c.prepare(&format!(
-        "SELECT c.id,m.kind,{scope},m.observed_at,c.text,{handoff_expr},{saved_expr} FROM memories m JOIN sources s ON s.id=m.source_id
+        "SELECT c.id,m.kind,{scope},m.observed_at,c.text,{handoff_expr},{saved_expr},{context_expr} FROM memories m JOIN sources s ON s.id=m.source_id
          JOIN chunks c ON c.source_id=s.id WHERE s.status='indexed' AND {visible} ORDER BY c.id",
     ))?;
     Ok(s.query_map([], |r| {
@@ -40,13 +49,14 @@ pub(super) fn live(c: &rusqlite::Connection) -> Result<Vec<Memory>> {
             text: r.get(4)?,
             handoff: r.get(5)?,
             saved_at: r.get(6)?,
+            context: r.get(7)?,
         })
     })?
     .collect::<rusqlite::Result<_>>()?)
 }
 
-/// Exact duplicates within a project scope and kind (the newest stays), superseded/expired handoffs, and project session
-/// notes past their lifetime (`memory.handoff_ttl_hours`, `memory.session_ttl_days`: the same rule as the health check).
+/// Exact duplicates within a project scope and kind (the newest stays), superseded/expired handoffs (each workspace and
+/// thread keeps its own newest one, even when two hold the same words), and project session notes past their lifetime (`memory.handoff_ttl_hours`, `memory.session_ttl_days`: the same rule as the health check).
 pub(super) fn deterministic(
     live: &[Memory],
     ttl: &footnote_core::config::MemoryTtl,
@@ -60,13 +70,17 @@ pub(super) fn deterministic(
             .trim_end()
             .to_string()
     };
-    let mut newest: HashMap<(&str, &str, String), i64> = HashMap::new();
-    let mut newest_handoff: HashMap<&str, (&str, i64)> = HashMap::new();
+    let mut newest: HashMap<(&str, &str, Option<&str>, String), i64> = HashMap::new();
+    let mut newest_handoff: HashMap<(&str, Option<&str>), (&str, i64)> = HashMap::new();
     for m in live.iter().filter(|m| m.scope != "global") {
-        newest.insert((&m.scope, &m.kind, dedup_key(&m.text)), m.id); // ids grow with time
+        // ids grow with time
+        newest.insert(
+            (&m.scope, &m.kind, m.context.as_deref(), dedup_key(&m.text)),
+            m.id,
+        );
         if m.kind == "session" && m.handoff {
             let entry = newest_handoff
-                .entry(m.scope.as_str())
+                .entry((m.scope.as_str(), m.context.as_deref()))
                 .or_insert((m.date.as_str(), m.id));
             if (m.date.as_str(), m.id) > *entry {
                 *entry = (m.date.as_str(), m.id);
@@ -76,14 +90,23 @@ pub(super) fn deterministic(
     live.iter()
         .filter(|m| m.scope != "global")
         .filter_map(|m| {
-            if newest[&(m.scope.as_str(), m.kind.as_str(), dedup_key(&m.text))] != m.id {
+            let context = m.context.as_deref();
+            let key = (
+                m.scope.as_str(),
+                m.kind.as_str(),
+                context,
+                dedup_key(&m.text),
+            );
+            if newest[&key] != m.id {
                 Some((
                     m.id,
                     "exact duplicate of a newer memory".to_string(),
                     "rule",
                 ))
             } else if m.kind == "session" && m.handoff {
-                if newest_handoff.get(m.scope.as_str()) != Some(&(m.date.as_str(), m.id)) {
+                if newest_handoff.get(&(m.scope.as_str(), context))
+                    != Some(&(m.date.as_str(), m.id))
+                {
                     Some((
                         m.id,
                         "superseded by a newer handoff in this scope".to_string(),

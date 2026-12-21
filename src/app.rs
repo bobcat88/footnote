@@ -51,7 +51,7 @@ pub(crate) fn startup_memory_pack(
     let today = now.date();
     let hours = i64::try_from(ttl.handoff_hours).unwrap_or(i64::MAX / 3600);
     let since = (now - time::Duration::hours(hours)).date();
-    crate::memory::startup_pack(
+    crate::memory::context_pack(
         c,
         project,
         max_chars,
@@ -861,6 +861,7 @@ fn run_with_db(cli: Cli) -> Result<Value> {
             | Action::MemoryRecall { .. }
             | Action::MemoryPack { .. }
             | Action::Forget { .. }
+            | Action::MemoryRescope { .. }
             | Action::MemoryRestore { .. } => {
                 default_mem_db = crate::status::memory_db(&crate::state::state_dir()?)?;
                 default_mem_db.as_path()
@@ -950,12 +951,28 @@ fn run_with_db(cli: Cli) -> Result<Value> {
                 &mut std::io::Read::take(std::io::stdin(), 512 * 1024),
                 &mut input,
             )?;
-            let report = crate::memory::remember_in_project(
+            let items: Value = serde_json::from_str(&input)?;
+            let context = if items
+                .as_array()
+                .is_some_and(|rows| rows.iter().any(|m| m["kind"] == "session"))
+            {
+                let cwd = std::env::current_dir()?;
+                let cwd = cwd.to_string_lossy();
+                crate::hook::handoff_key(
+                    &cwd,
+                    crate::hook::handoff_context_of(&cwd),
+                    crate::session_context::Binding::conversation_id_from_env().as_deref(),
+                )
+            } else {
+                None
+            };
+            let report = crate::memory::remember_in_context(
                 &mut c,
-                &serde_json::from_str(&input)?,
+                &items,
                 &model,
                 "cli",
                 project.as_deref(),
+                context.as_deref(),
             )?;
             crate::activity::log_save(db, &report);
             Ok(report)

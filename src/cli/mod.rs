@@ -289,7 +289,7 @@ pub(crate) enum Action {
     },
     #[cfg(feature = "memory")]
     #[command(display_order = 51)]
-    /// Build a session-start pack of handoffs, project context, and preferences.
+    /// Preview project context and preferences. Only SessionStart delivers handoffs.
     MemoryPack {
         #[arg(long)]
         project: Option<String>,

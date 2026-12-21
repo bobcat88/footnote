@@ -533,6 +533,45 @@ fn committed_edits_stay_on_offer_as_code_anchors() {
 }
 
 #[test]
+fn isolation_1372_only_parent_thread_receives_handoff() {
+    let dir = tempfile::tempdir().unwrap();
+    let state = dir.path();
+    let cwd = state.join("thread-fixture");
+    fs::create_dir(&cwd).unwrap();
+    common::init_git_repo(&cwd);
+    let start = |thread: &str| {
+        let out = command(state)
+            .env("FOOTNOTE_CONVERSATION_ID", thread)
+            .arg("hook")
+            .write_stdin(
+                json!({"hook_event_name":"SessionStart","session_id":thread,"cwd":cwd}).to_string(),
+            )
+            .assert()
+            .success()
+            .get_output()
+            .stdout
+            .clone();
+        String::from_utf8(out).unwrap()
+    };
+    command(state)
+        .current_dir(&cwd)
+        .env("FOOTNOTE_CONVERSATION_ID", "parent")
+        .arg("--db")
+        .arg(state.join("memory.db"))
+        .arg("remember")
+        .write_stdin(
+            json!([{"kind":"session","scope":"thread-fixture","text":"coordinator pending 1372",
+            "tags":["handoff"],"observed_at":time::OffsetDateTime::now_utc().date().to_string()}])
+            .to_string(),
+        )
+        .assert()
+        .success();
+    assert!(!start("audit").contains("coordinator pending 1372"));
+    assert!(start("parent").contains("coordinator pending 1372"));
+    assert!(!start("parent").contains("coordinator pending 1372"));
+}
+
+#[test]
 fn startup_pack_loads_only_marked_context_binding_rules_and_latest_handoff() {
     let t = tempfile::tempdir().unwrap();
     let state = t.path();
@@ -541,6 +580,7 @@ fn startup_pack_loads_only_marked_context_binding_rules_and_latest_handoff() {
     common::init_git_repo(&cwd);
     let today = time::OffsetDateTime::now_utc().date().to_string();
     command(state)
+        .current_dir(&cwd)
         .arg("--db")
         .arg(state.join("memory.db"))
         .arg("remember")
@@ -626,7 +666,7 @@ fn worktree_handoff_is_saved_under_the_primary_scope_and_read_there() {
     let scope: Value = serde_json::from_slice(&scope).unwrap();
     assert_eq!(scope["name"], "footnote-fixture");
     let today = time::OffsetDateTime::now_utc().date().to_string();
-    let saved = command(&state).arg("--db").arg(state.join("memory.db")).arg("remember")
+    let saved = command(&state).current_dir(&worktree).arg("--db").arg(state.join("memory.db")).arg("remember")
         .write_stdin(json!([
             {"kind":"session","scope":scope["name"],"observed_at":today,"text":"Worktree handoff.","tags":["handoff"]},
             {"kind":"session","scope":" Footnote-Fixture ","observed_at":today,"text":"Worktree handoff.","tags":["handoff"]}
@@ -636,6 +676,11 @@ fn worktree_handoff_is_saved_under_the_primary_scope_and_read_there() {
     let pack = hook(
         &state,
         json!({"hook_event_name":"SessionStart","session_id":"main","cwd":primary}),
+    );
+    assert!(!pack.contains("Worktree handoff."), "{pack}");
+    let pack = hook(
+        &state,
+        json!({"hook_event_name":"SessionStart","session_id":"linked","cwd":worktree}),
     );
     assert!(pack.contains("Worktree handoff."), "{pack}");
 }
@@ -2417,7 +2462,7 @@ fn binding_subagent_pack_and_pointer_packing_stay_compact_without_leaking_text()
                 {"text": long_fact_2, "kind": "fact", "scope": "global", "observed_at": "2026-11-16"},
                 {"text": long_fact_3, "kind": "fact", "scope": "global", "observed_at": "2026-11-17"},
                 {"text": long_fact_4, "kind": "fact", "scope": "global", "observed_at": "2026-11-18"},
-                {"text": "Session summary with verbose narrative that subagents do not need.", "kind": "session", "scope": "global", "observed_at": "2026-11-19"}
+                {"text": "Session summary with verbose narrative that subagents do not need.", "kind": "session", "scope": "footnote", "observed_at": "2026-11-19"}
             ])
             .to_string(),
         )

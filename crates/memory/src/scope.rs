@@ -42,6 +42,20 @@ pub(crate) fn live_where(scope: ScopeFilter<'_>) -> String {
     format!("s.status='indexed' AND {PUBLIC_MEMORY} AND {}", scope.sql())
 }
 
+/// Automatic recall never ranks a handoff, even by explicit tag, anchor or association.
+/// Older stores without the optional tag table can still contain global session notes.
+pub(crate) fn recall_where(scope: ScopeFilter<'_>, tagged: bool) -> String {
+    format!("{}{}", live_where(scope), recall_guard(tagged))
+}
+
+pub(crate) fn recall_guard(tagged: bool) -> String {
+    let mut sql = format!(" AND (m.kind!='session' OR {MEMORY_SCOPE}!='global')");
+    if tagged {
+        sql.push_str(" AND NOT EXISTS(SELECT 1 FROM memory_tags ht WHERE ht.source_id=s.id AND ht.tag='handoff')");
+    }
+    sql
+}
+
 /// Memory rows matching `cond`, projected as `id, kind, scope, observed_at, text` (the shape `pack::row` reads) with the
 /// normalized scope. Pass [`live_where`] for live public rows; any other condition carries its own privacy guard.
 pub(crate) fn rows_where(cond: &str) -> String {

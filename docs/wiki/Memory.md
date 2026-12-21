@@ -28,7 +28,10 @@ Content that can be read in the code, the documents or the git history is not me
 | `personal` | Private life (money, health, employment) | Never offered to agents; see [Privacy and data](Privacy-and-data.md) |
 
 If an agent saves a `user` memory whose text names the current project, Footnote stores it in that project and says so
-in the save result. Move memories later with `footnote memory-rescope`.
+in the save result. A `session` note requested as `user` or `global` always goes to the current project.
+Without a project, that write fails. Older global session notes remain available for manual review with
+`footnote memory-list`. They no longer appear in automatic recall. Move memories with `footnote memory-rescope`,
+which uses the configured memory database unless you pass `--db`. Session notes cannot move to global scope.
 Project names in this command are case insensitive. The `user` and `global` aliases also match older memories.
 
 ## When the agent saves
@@ -47,13 +50,20 @@ handoffs, and Grok and DeepSeek Harness should be assumed to run the periodic sa
 
 ## How recall works in a session
 
-1. **Session start.** The agent receives a small pack: the project's newest handoff (younger than `memory.handoff_ttl_hours`, 48 hours by default), memories tagged
-   `project-context`, and preferences tagged `binding`. A handoff is delivered once, then retired.
+1. **Session start.** The agent receives memories tagged `project-context`, preferences tagged `binding` and the newest
+   matching handoff within `memory.handoff_ttl_hours` (48 hours by default). A handoff matches the project and Git
+   worktree and branch, or the canonical folder outside Git. When the host supplies a conversation ID, it must also
+   match. Changing that ID can prevent a handoff from following a reset. Without an ID, sessions share the workspace.
+   Detected subagents receive binding preferences only. Compaction can replay a handoff. A normal startup retires
+   it after delivery. Older handoffs without a workspace cannot be matched automatically.
 2. **Each prompt.** Footnote searches your memories for the prompt and adds the relevant ones before the model sees it
    (up to 4, `memory.recall_limit`). It never repeats a memory already shown in the session.
 3. **Moments of work.** It also surfaces fixes after a failed command, and notes when you switch branch or worktree.
 4. **On demand.** The agent can search with `footnote_recall` (add `all: true` to search Memory, Library and Code
-   together), read a memory in full with `footnote_get`, and hide one with `footnote_forget`.
+   together), read a memory in full with `footnote_get`, and hide one with `footnote_forget`. Memory recall defaults
+   to the current project plus global entries, or global entries alone if the project is unknown. Agent searches
+   and manual pack previews exclude handoffs. `footnote_get` still reads a live handoff of the current project by its
+   ID, but agents cannot forget or tag one. Use `footnote memory-list` to inspect them yourself.
 
 Recall uses keyword and meaning search together when the local models are installed and resident, and keywords only
 otherwise. For the Library side of this, see [Footnote Library](Library.md).

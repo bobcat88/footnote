@@ -929,6 +929,23 @@ pub(crate) fn project_of(cwd: &str) -> String {
     project_of_repo(cwd, &read_repo(cwd))
 }
 
+/// Bind a startup to the caller's conversation, never the resident daemon's environment.
+/// Outside Git the canonical folder still separates two same-named projects.
+pub(crate) fn handoff_key(
+    cwd: &str,
+    worktree: Option<String>,
+    thread: Option<&str>,
+) -> Option<String> {
+    let workspace = worktree.or_else(|| {
+        let path = strip_verbatim(fs::canonicalize(cwd).ok()?);
+        Some(footnote_core::hash(path.to_string_lossy().as_bytes()))
+    })?;
+    match thread {
+        Some(id) => Some(footnote_core::hash(format!("{workspace}\0{id}").as_bytes())),
+        None => Some(workspace),
+    }
+}
+
 /// Deterministic branch/worktree key for scoping session handoffs (#666).
 pub(super) fn handoff_context_of_repo(cwd: &str, repo: &Repo) -> Option<String> {
     match repo {

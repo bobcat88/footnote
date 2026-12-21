@@ -315,6 +315,7 @@ pub fn active_public_memories(c: &Connection, ids: &[i64]) -> Result<Vec<Value>>
     if ids.is_empty() {
         return Ok(Vec::new());
     }
+    let guard = crate::scope::recall_guard(has_tags(c)?);
     let mut raw: Vec<(i64, String, String, String, String)> = Vec::new();
     hydrate_chunked(
         c,
@@ -325,7 +326,7 @@ pub fn active_public_memories(c: &Connection, ids: &[i64]) -> Result<Vec<Value>>
                 &format!("c.id, m.kind, {MEMORY_SCOPE}, m.observed_at, c.text"),
                 ph,
                 ScopeFilter::Any,
-                "",
+                &guard,
             )
         },
         |r| {
@@ -399,7 +400,7 @@ pub fn prompt_tags(c: &Connection, prompt: &str) -> Result<Vec<String>> {
         "SELECT DISTINCT t.tag FROM memory_tags t JOIN memories m ON m.source_id=t.source_id
          JOIN sources s ON s.id=m.source_id WHERE {}
          AND t.tag NOT IN ({META_TAGS_SQL}) ORDER BY t.tag",
-        live_where(ScopeFilter::Any)
+        crate::scope::recall_where(ScopeFilter::Any, true)
     ))?;
     let tags = s
         .query_map([], |r| r.get::<_, String>(0))?
@@ -645,7 +646,8 @@ pub fn candidate_pool_uncached(
     scope: Option<&str>,
     tags: &[String],
 ) -> Result<CandidatePool> {
-    let has_tag_filter = !tags.is_empty() && has_tags(c)?;
+    let tagged = has_tags(c)?;
+    let has_tag_filter = !tags.is_empty() && tagged;
     let use_explicit_placeholders = has_tag_filter && tags.len() <= MAX_TAGS;
     let first_tag_param = if scope.is_some() { 2 } else { 1 };
     let by_tag = if use_explicit_placeholders {
@@ -681,7 +683,7 @@ pub fn candidate_pool_uncached(
     let mut s = c.prepare_cached(&format!(
         "SELECT m.source_id, c.id, m.observed_at, {by_tag}
          FROM memories m {join} sources s ON s.id=m.source_id LEFT JOIN chunks c ON c.source_id=s.id WHERE {}",
-        live_where(filter)
+        crate::scope::recall_where(filter, tagged)
     ))?;
     let norm_scope = scope.map(normalize_scope);
     let mut bind_values: Vec<&dyn ToSql> = Vec::with_capacity(1 + tags.len().max(1));
@@ -878,6 +880,16 @@ fn retag_inner(
     } else {
         memory_source(&tx, id, false)?.0
     };
+    if add.iter().any(|t| t == "handoff") {
+        anyhow::ensure!(
+            has_handoff_context(&tx)? && tx.query_row(
+                &format!("SELECT EXISTS(SELECT 1 FROM memories m JOIN memory_handoff_context h ON h.source_id=m.source_id
+                           WHERE m.source_id=?1 AND m.kind='session' AND {MEMORY_SCOPE}!='global')"),
+                [source], |r| r.get::<_, bool>(0),
+            )?,
+            "save a session handoff from its workspace with remember"
+        );
+    }
     tx.execute_batch(TAGS)?;
     ensure_candidate_generation(&tx)?;
     for t in remove {

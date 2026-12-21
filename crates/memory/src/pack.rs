@@ -1,8 +1,8 @@
 //! Pending and handoff reads and the startup pack.
 
 use super::{
-    Connection, Context, Hydrated, MEMORY_SCOPE, PUBLIC_MEMORY, Result, ScopeFilter, Value,
-    has_handoff_context, has_tags, json, live_where, normalize_scope, params, retire, rows_where,
+    Connection, Context, Hydrated, PUBLIC_MEMORY, Result, ScopeFilter, Value, has_handoff_context,
+    has_tags, json, live_where, normalize_scope, params, retire, rows_where,
 };
 
 pub(crate) fn row(r: &rusqlite::Row<'_>) -> rusqlite::Result<Value> {
@@ -32,8 +32,7 @@ pub fn public_pending_count(c: &Connection) -> Result<i64> {
 }
 
 /// The project's newest live session handoff in the date window (#250, #666).
-/// When `branch_or_worktree` is `Some`, prefers handoffs tagged with that context and falls back
-/// to legacy project-only handoffs with no context row, while excluding other branches/worktrees.
+/// A contextual startup never falls back to a legacy project-only row.
 fn handoff(
     c: &Connection,
     project: &str,
@@ -42,44 +41,21 @@ fn handoff(
     today: &str,
 ) -> Result<Option<Value>> {
     let bw = branch_or_worktree.map(str::trim).filter(|s| !s.is_empty());
-    if has_handoff_context(c)? {
-        if let Some(bw) = bw {
-            let mut s = c.prepare(&format!(
-                "SELECT c.id,m.kind,{MEMORY_SCOPE},m.observed_at,c.text
-                 FROM memories m JOIN sources s ON s.id=m.source_id JOIN chunks c ON c.source_id=s.id
-                 LEFT JOIN memory_handoff_context hc ON hc.source_id=s.id
-                 WHERE {} AND m.kind='session'
-                   AND m.observed_at BETWEEN ?2 AND ?3
-                   AND s.id IN (SELECT source_id FROM memory_tags WHERE tag='handoff')
-                   AND (hc.context=?4 OR hc.context IS NULL)
-                 ORDER BY (hc.context=?4) DESC, m.observed_at DESC, c.id DESC LIMIT 1",
-                live_where(ScopeFilter::Exact("?1"))
-            ))?;
-            return Ok(s
-                .query_map(params![project, since, today, bw], row)?
-                .next()
-                .transpose()?);
-        }
-        let mut s = c.prepare(&format!(
-            "{} AND m.kind='session'
-             AND m.observed_at BETWEEN ?2 AND ?3
-             AND s.id IN (SELECT source_id FROM memory_tags WHERE tag='handoff')
-             AND NOT EXISTS(SELECT 1 FROM memory_handoff_context hc WHERE hc.source_id=s.id)
-             ORDER BY m.observed_at DESC, c.id DESC LIMIT 1",
-            rows_where(&live_where(ScopeFilter::Exact("?1")))
-        ))?;
-        return Ok(s
-            .query_map([project, since, today], row)?
-            .next()
-            .transpose()?);
-    }
+    let context = if has_handoff_context(c)? {
+        " AND (SELECT context FROM memory_handoff_context hc WHERE hc.source_id=s.id) IS ?4"
+    } else if bw.is_some() {
+        return Ok(None);
+    } else {
+        ""
+    };
     let mut s = c.prepare(&format!(
-        "{} AND m.kind='session'
-         AND m.observed_at BETWEEN ?2 AND ?3 AND s.id IN (SELECT source_id FROM memory_tags WHERE tag='handoff')
+        "{} AND m.kind='session' AND m.observed_at BETWEEN ?2 AND ?3
+         AND s.id IN (SELECT source_id FROM memory_tags WHERE tag='handoff'){context}
          ORDER BY m.observed_at DESC, c.id DESC LIMIT 1",
         rows_where(&live_where(ScopeFilter::Exact("?1")))
     ))?;
-    Ok(s.query_map([project, since, today], row)?
+    let args = params![project, since, today, bw];
+    Ok(s.query_map(&args[..s.parameter_count()], row)?
         .next()
         .transpose()?)
 }
@@ -102,52 +78,28 @@ pub fn consume_handoffs_for_worktree(
     let tx = c.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
     crate::metadata::ensure_candidate_generation(&tx)?;
     let project = normalize_scope(project);
-    let ids: Vec<i64> = if has_handoff_context(&tx)? {
-        if let Some(bw) = bw {
-            tx.prepare(&format!(
-                "SELECT s.id FROM memories m JOIN sources s ON s.id=m.source_id JOIN chunks c ON c.source_id=s.id
-                  WHERE {} AND m.kind='session'
-                    AND s.id IN (SELECT source_id FROM memory_tags WHERE tag='handoff')
-                    AND (
-                        EXISTS(SELECT 1 FROM memory_handoff_context hc WHERE hc.source_id=s.id AND hc.context=?3)
-                        OR (
-                            NOT EXISTS(SELECT 1 FROM memory_handoff_context hc WHERE hc.source_id=s.id)
-                            AND NOT EXISTS(
-                                SELECT 1 FROM chunks ch JOIN memory_handoff_context chc ON chc.source_id=ch.source_id
-                                WHERE ch.id=?2
-                            )
-                        )
-                    )
-                    AND (m.observed_at, c.id) <= (SELECT chosen.observed_at, ?2 FROM memories chosen
-                                                 JOIN chunks ch ON ch.source_id=chosen.source_id WHERE ch.id=?2)",
-                live_where(ScopeFilter::Exact("?1"))
-            ))?
-            .query_map(params![project, delivered_id, bw], |r| r.get(0))?
-            .collect::<rusqlite::Result<_>>()?
-        } else {
-            tx.prepare(&format!(
-                "SELECT s.id FROM memories m JOIN sources s ON s.id=m.source_id JOIN chunks c ON c.source_id=s.id
-                  WHERE {} AND m.kind='session'
-                    AND s.id IN (SELECT source_id FROM memory_tags WHERE tag='handoff')
-                    AND NOT EXISTS(SELECT 1 FROM memory_handoff_context hc WHERE hc.source_id=s.id)
-                    AND (m.observed_at, c.id) <= (SELECT chosen.observed_at, ?2 FROM memories chosen
-                                                 JOIN chunks ch ON ch.source_id=chosen.source_id WHERE ch.id=?2)",
-                live_where(ScopeFilter::Exact("?1"))
-            ))?
-            .query_map(params![project, delivered_id], |r| r.get(0))?
-            .collect::<rusqlite::Result<_>>()?
-        }
+    let context = if has_handoff_context(&tx)? {
+        " AND (SELECT context FROM memory_handoff_context hc WHERE hc.source_id=s.id) IS ?3"
+    } else if bw.is_some() {
+        return Ok(0);
     } else {
-        tx.prepare(&format!(
-            "SELECT s.id FROM memories m JOIN sources s ON s.id=m.source_id JOIN chunks c ON c.source_id=s.id
-              WHERE {} AND m.kind='session'
-                AND s.id IN (SELECT source_id FROM memory_tags WHERE tag='handoff')
-                AND (m.observed_at, c.id) <= (SELECT chosen.observed_at, ?2 FROM memories chosen
-                                             JOIN chunks ch ON ch.source_id=chosen.source_id WHERE ch.id=?2)",
-            live_where(ScopeFilter::Exact("?1"))
-        ))?
-        .query_map(params![project, delivered_id], |r| r.get(0))?
-        .collect::<rusqlite::Result<_>>()?
+        ""
+    };
+    let sql = format!(
+        "WITH eligible AS (
+            SELECT s.id AS source, c.id AS chunk, m.observed_at AS day
+            FROM memories m JOIN sources s ON s.id=m.source_id JOIN chunks c ON c.source_id=s.id
+            WHERE {} AND m.kind='session'
+              AND s.id IN (SELECT source_id FROM memory_tags WHERE tag='handoff'){context}
+         )
+         SELECT source FROM eligible WHERE (day, chunk) <= (SELECT day, chunk FROM eligible WHERE chunk=?2)",
+        live_where(ScopeFilter::Exact("?1"))
+    );
+    let ids: Vec<i64> = {
+        let mut stmt = tx.prepare(&sql)?;
+        let args = params![project, delivered_id, bw];
+        stmt.query_map(&args[..stmt.parameter_count()], |r| r.get(0))?
+            .collect::<rusqlite::Result<_>>()?
     };
     for &id in &ids {
         retire(&tx, id, "recalled")?;
@@ -164,7 +116,7 @@ pub enum PackMode {
     Binding,
 }
 
-/// Pack the latest handoff first, followed by explicitly marked rules and project context. Full mode preserves
+/// Legacy project-only reader. Pack the latest unscoped handoff first, followed by explicitly marked rules and project context. Full mode preserves
 /// the old selection of other records. Return the handoff ID only if it fit in the pack.
 pub fn startup_pack(
     c: &Connection,
@@ -175,7 +127,16 @@ pub fn startup_pack(
     today: &str,
     mode: PackMode,
 ) -> Result<(Value, Option<i64>)> {
-    startup_pack_for_worktree(c, project, None, max_chars, limit, since, today, mode)
+    build_pack(
+        c,
+        project,
+        PackReader::Startup(None),
+        max_chars,
+        limit,
+        since,
+        today,
+        mode,
+    )
 }
 
 fn pack_buckets(
@@ -184,23 +145,18 @@ fn pack_buckets(
     tagged: bool,
 ) -> (&'static str, Vec<(bool, String)>) {
     let binding = "m.kind='preference' AND EXISTS(SELECT 1 FROM memory_tags t WHERE t.source_id=s.id AND t.tag='binding')";
-    let session_filter = if tagged {
-        "m.observed_at BETWEEN ?2 AND ?3 AND NOT EXISTS(SELECT 1 FROM memory_tags t WHERE t.source_id=s.id AND t.tag='handoff')"
-    } else {
-        "m.observed_at BETWEEN ?2 AND ?3"
-    };
     match mode {
         PackMode::Full => {
             let mut b = vec![(true, "m.kind='preference'".to_string())];
             if !project.is_empty() {
                 b.push((false, "m.kind='preference'".to_string()));
                 b.push((false, "m.kind IN ('fact','fix')".to_string()));
-                b.push((false, format!("m.kind='session' AND {session_filter}")));
+                b.push((
+                    false,
+                    "m.kind='session' AND m.observed_at BETWEEN ?2 AND ?3".to_string(),
+                ));
             }
-            b.push((
-                true,
-                format!("(m.kind IN ('fact','fix') OR (m.kind='session' AND {session_filter}))"),
-            ));
+            b.push((true, "m.kind IN ('fact','fix')".to_string()));
             ("full", b)
         }
         PackMode::Binding => {
@@ -399,12 +355,69 @@ fn fill_pack_bucket(
     Ok(false)
 }
 
-/// Like [`startup_pack`], scoping handoff selection to `(project, branch_or_worktree)` (#666).
+/// Only deliver a handoff for an exact workspace and conversation match.
+/// A missing context gives the general pack, without legacy handoffs.
 #[allow(clippy::too_many_arguments)]
 pub fn startup_pack_for_worktree(
     c: &Connection,
     project: Option<&str>,
     branch_or_worktree: Option<&str>,
+    max_chars: usize,
+    limit: usize,
+    since: &str,
+    today: &str,
+    mode: PackMode,
+) -> Result<(Value, Option<i64>)> {
+    build_pack(
+        c,
+        project,
+        match branch_or_worktree
+            .map(str::trim)
+            .filter(|key| !key.is_empty())
+        {
+            Some(key) => PackReader::Startup(Some(key)),
+            None => PackReader::General,
+        },
+        max_chars,
+        limit,
+        since,
+        today,
+        mode,
+    )
+}
+
+enum PackReader<'a> {
+    Startup(Option<&'a str>),
+    General,
+}
+
+/// Packs requested outside SessionStart never replay a coordinator handoff.
+pub fn context_pack(
+    c: &Connection,
+    project: Option<&str>,
+    max_chars: usize,
+    limit: usize,
+    since: &str,
+    today: &str,
+    mode: PackMode,
+) -> Result<(Value, Option<i64>)> {
+    build_pack(
+        c,
+        project,
+        PackReader::General,
+        max_chars,
+        limit,
+        since,
+        today,
+        mode,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_pack(
+    c: &Connection,
+    project: Option<&str>,
+    reader: PackReader<'_>,
     max_chars: usize,
     limit: usize,
     since: &str,
@@ -418,7 +431,11 @@ pub fn startup_pack_for_worktree(
         .unwrap_or("");
     let tagged = has_tags(c)?;
     let (name, buckets) = pack_buckets(mode, p, tagged);
-    let handoff = if tagged && !p.is_empty() && mode != PackMode::Binding {
+    let handoff = if let PackReader::Startup(branch_or_worktree) = reader
+        && tagged
+        && !p.is_empty()
+        && mode != PackMode::Binding
+    {
         handoff(c, p, branch_or_worktree, since, today)?
     } else {
         None
@@ -428,7 +445,9 @@ pub fn startup_pack_for_worktree(
     if let Some(v) = handoff {
         acc.push_handoff(v)?;
     }
-    for (scope_global, filter) in buckets {
+    let guard = crate::scope::recall_guard(tagged);
+    for (scope_global, mut filter) in buckets {
+        filter.push_str(&guard);
         if fill_pack_bucket(c, &mut acc, p, since, today, scope_global, &filter)? {
             break;
         }
@@ -498,7 +517,227 @@ mod tests {
     }
 
     #[test]
-    fn worktree_scoped_handoff_isolation_and_legacy_fallback() -> Result<()> {
+    fn isolation_1240_global_session_routes_to_project() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let mut c = footnote_search::store::open(&dir.path().join("mem.db"), true)?;
+        let today = crate::current_utc_date();
+        remember(
+            &mut c,
+            &json!([{"kind":"preference","scope":"user","text":"Prefer concise replies","observed_at":today}]),
+            &[],
+            "cli",
+        )?;
+        let result = crate::write::remember_in_context(
+            &mut c,
+            &json!([
+                {"kind":"session","scope":"global","text":"Funworks Wave 2","observed_at":today,"tags":["handoff"]}
+            ]),
+            &[],
+            "mcp",
+            Some("alpha"),
+            Some("wt"),
+        )?;
+        let id = result["stored"][0]["id"].as_i64();
+        assert!(id.is_some());
+        let pack = |project| {
+            startup_pack_for_worktree(
+                &c,
+                Some(project),
+                Some("wt"),
+                3000,
+                10,
+                &today,
+                &today,
+                PackMode::Full,
+            )
+        };
+        let (other, _) = pack("beta")?;
+        assert!(other.to_string().contains("Prefer concise"));
+        assert!(!other.to_string().contains("Funworks"));
+        assert_eq!(pack("alpha")?.1, id);
+        Ok(())
+    }
+
+    #[test]
+    fn isolation_global_session_without_tag() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let mut c = footnote_search::store::open(&dir.path().join("mem.db"), true)?;
+        let today = crate::current_utc_date();
+        let res = crate::remember_in_project(
+            &mut c,
+            &json!([
+                {"kind":"session","scope":"user","text":"Funworks Wave 2","observed_at":today}
+            ]),
+            &[],
+            "mcp",
+            Some("alpha"),
+        )?;
+        let (other, _) = startup_pack(&c, Some("beta"), 3000, 10, &today, &today, PackMode::Full)?;
+        assert!(!other.to_string().contains("Funworks"), "{other}");
+        let id = res["stored"][0]["id"].as_i64().unwrap();
+        assert!(crate::rescope_ids(&mut c, &[id], "global").is_err());
+        // Emulate the legacy data without writing it through the current API.
+        c.execute(
+            "UPDATE memories SET scope='global' WHERE kind='session'",
+            [],
+        )?;
+        assert!(crate::candidates(&c, Some("beta"), &[])?.is_empty());
+        assert!(
+            !startup_pack(&c, Some("beta"), 3000, 10, &today, &today, PackMode::Full)?
+                .0
+                .to_string()
+                .contains("Funworks")
+        );
+        assert!(crate::retag(&mut c, id, &["handoff".into()], &[], false).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn isolation_same_text_in_two_threads() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let mut c = footnote_search::store::open(&dir.path().join("mem.db"), true)?;
+        let today = crate::current_utc_date();
+        for thread in ["a", "b"] {
+            let res = crate::remember_in_context(
+                &mut c,
+                &json!([
+                    {"kind":"session","scope":"proj","text":"continue parser tests","observed_at":today,"tags":["handoff"]}
+                ]),
+                &[],
+                "mcp",
+                Some("proj"),
+                Some(thread),
+            )?;
+            assert!(res["stored"][0]["id"].is_number(), "{res}");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn isolation_no_global_handoff_without_project() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let mut c = footnote_search::store::open(&dir.path().join("mem.db"), true)?;
+        let item = json!([{"kind":"session","scope":"user","text":"Wave 2","observed_at":crate::current_utc_date(),"tags":["handoff"]}]);
+        assert!(remember(&mut c, &item, &[], "mcp").is_err());
+        let scoped = json!([{"kind":"session","scope":"alpha","text":"Wave 2","observed_at":crate::current_utc_date(),"tags":["handoff"]}]);
+        assert!(
+            crate::remember_in_context(&mut c, &scoped, &[], "mcp", None, Some("scratch-wt"))
+                .is_err()
+        );
+        assert!(
+            crate::remember_in_context(
+                &mut c,
+                &scoped,
+                &[],
+                "mcp",
+                Some("global"),
+                Some("scratch-wt")
+            )
+            .is_err()
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn isolation_agent_id_cannot_bypass_handoff_scope() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let mut c = footnote_search::store::open(&dir.path().join("mem.db"), true)?;
+        let item = json!([{"kind":"session","scope":"alpha","text":"coordinator only","observed_at":crate::current_utc_date(),"tags":["handoff"]}]);
+        let res =
+            crate::remember_in_context(&mut c, &item, &[], "mcp", Some("alpha"), Some("parent"))?;
+        let id = res["stored"][0]["id"].as_i64().unwrap();
+        // An explicit read by id stays open in the handoff's own project, never in another one.
+        assert!(crate::agent_can_read(&c, id, Some("alpha"))?);
+        assert!(!crate::agent_can_read(&c, id, Some("beta"))?);
+        assert!(!crate::agent_can_read(&c, id, None)?);
+        assert!(crate::forget_for_agent(&mut c, id, Some("alpha")).is_err());
+        let mut replacement = item.clone();
+        replacement[0]["supersedes"] = json!(id);
+        assert!(
+            crate::remember_in_context(
+                &mut c,
+                &replacement,
+                &[],
+                "mcp",
+                Some("alpha"),
+                Some("audit")
+            )
+            .is_err()
+        );
+        let mut regular = item;
+        regular[0]["tags"] = json!([]);
+        let result =
+            crate::remember_in_context(&mut c, &regular, &[], "mcp", Some("alpha"), Some("audit"))?;
+        assert!(result["stored"][0]["id"].is_number(), "{result}");
+        Ok(())
+    }
+
+    #[test]
+    fn isolation_missing_workspace_is_not_a_legacy_reader() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let mut c = footnote_search::store::open(&dir.path().join("mem.db"), true)?;
+        let today = crate::current_utc_date();
+        let item = json!([{"kind":"session","scope":"alpha","text":"old task","observed_at":today,"tags":["handoff"]}]);
+        remember(&mut c, &item, &[], "cli")?;
+        assert_eq!(
+            startup_pack_for_worktree(
+                &c,
+                Some("alpha"),
+                None,
+                3000,
+                10,
+                &today,
+                &today,
+                PackMode::Full
+            )?
+            .1,
+            None
+        );
+        assert!(
+            crate::remember_in_context(&mut c, &item, &[], "mcp", Some("alpha"), None).is_err()
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn isolation_1368_handoff_is_startup_only() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let mut c = footnote_search::store::open(&dir.path().join("mem.db"), true)?;
+        let today = crate::current_utc_date();
+        crate::write::remember_in_context(
+            &mut c,
+            &json!([
+                {"kind":"session","scope":"proj","text":"parser migration issue 731","observed_at":today,"tags":["handoff"],"code":["src/parser.rs"]}
+            ]),
+            &[],
+            "mcp",
+            Some("proj"),
+            Some("731"),
+        )?;
+        for wt in ["728", "736"] {
+            let (pack, id) = startup_pack_for_worktree(
+                &c,
+                Some("proj"),
+                Some(wt),
+                3000,
+                10,
+                &today,
+                &today,
+                PackMode::Full,
+            )?;
+            assert!(id.is_none() && !pack.to_string().contains("731"));
+        }
+        let recall = crate::recall(&c, "parser", Some("proj"), 8, &[], &[])?;
+        let anchors = crate::anchored_in_scope(&c, &["src/parser.rs".into()], Some("proj"), 8)?;
+        assert!(
+            recall["memories"] == json!([]) && anchors.is_empty(),
+            "{recall} {anchors:?}"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn worktree_scoped_handoff_isolation_without_legacy_fallback() -> Result<()> {
         let dir = tempfile::tempdir()?;
         let mut c = footnote_search::store::open(&dir.path().join("mem.db"), true)?;
         let today = "2026-12-03";
@@ -508,7 +747,7 @@ mod tests {
             &mut c,
             &json!([{"kind": "session", "scope": "proj", "text": "legacy handoff", "observed_at": "2026-12-01", "tags": ["handoff"]}]),
             &[],
-            "mcp",
+            "cli",
             Some("proj"),
             None,
         )?;
@@ -559,7 +798,7 @@ mod tests {
         )?;
         assert_eq!(got_b, Some(wt_b_id));
 
-        // Worktree C (no scoped handoff) falls back to legacy project-only handoff, never wt-a/wt-b.
+        // Worktree C (no scoped handoff) cannot claim a legacy project-only handoff.
         let (_, got_c) = startup_pack_for_worktree(
             &c,
             Some("proj"),
@@ -570,7 +809,20 @@ mod tests {
             today,
             PackMode::Compact,
         )?;
-        assert_eq!(got_c, Some(legacy_id));
+        assert_eq!(got_c, None);
+        assert_eq!(
+            startup_pack(
+                &c,
+                Some("proj"),
+                2000,
+                10,
+                "2026-12-01",
+                today,
+                PackMode::Compact
+            )?
+            .1,
+            Some(legacy_id)
+        );
 
         // Binding mode (subagents) never selects a handoff.
         let (binding_pack, got_sub) = startup_pack_for_worktree(
@@ -586,6 +838,10 @@ mod tests {
         assert_eq!(got_sub, None);
         assert!(binding_pack["memories"].as_array().unwrap().is_empty());
 
+        assert_eq!(
+            consume_handoffs_for_worktree(&mut c, "proj", Some("wt-a"), wt_b_id)?,
+            0
+        );
         // Consuming Worktree A's handoff leaves Worktree B's handoff intact.
         consume_handoffs_for_worktree(&mut c, "proj", Some("wt-a"), wt_a_id)?;
         let (_, got_b_after) = startup_pack_for_worktree(
@@ -668,11 +924,10 @@ mod tests {
         let wt_a_id = wt_a["stored"][0]["id"].as_i64().unwrap();
         // Consume worktree A's handoff.
         consume_handoffs_for_worktree(&mut c, "proj", Some("wt-a"), wt_a_id)?;
-        // Worktree B has no scoped handoff and relies on legacy fallback.
-        let (_, got_b) = startup_pack_for_worktree(
+        // The project-only reader can still retrieve its own handoff.
+        let (_, got_b) = startup_pack(
             &c,
             Some("proj"),
-            Some("wt-b"),
             2000,
             10,
             "2026-12-01",

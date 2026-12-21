@@ -3,8 +3,8 @@
 use super::{
     AnchorKind, Connection, Context, HashMap, HashSet, Hydrated, MAX_ANCHORS, MEMORY_SCOPE, Result,
     ScopeFilter, Value, anchors_for_ids, bail, classify_anchor, extract_error_signatures,
-    fts_probe_tokens_for_tier1, has_anchors, has_table, hydrate_chunked, json, live_where,
-    normalize_scope, origins_for_ids, params, sig_specificity, tags_for_ids,
+    fts_probe_tokens_for_tier1, has_anchors, has_table, hydrate_chunked, json, normalize_scope,
+    origins_for_ids, params, sig_specificity, tags_for_ids,
 };
 
 /// One anchor: a path or a symbol, at most 300 characters on one line; `\` becomes `/` and a leading `./` is dropped, so
@@ -57,7 +57,7 @@ pub fn anchored(c: &Connection, anchors: &[String], limit: usize) -> Result<Vec<
              JOIN memories m ON m.source_id=s.id JOIN chunks ch ON ch.source_id=s.id
              WHERE {} AND a.anchor = ?1
              ORDER BY m.observed_at DESC, ch.id DESC LIMIT ?2",
-            live_where(ScopeFilter::Any)
+            crate::scope::recall_where(ScopeFilter::Any, crate::has_tags(c)?)
         ))?;
         let rows = s.query_map(params![single, limit as i64], map_row)?;
         return Ok(rows.collect::<rusqlite::Result<_>>()?);
@@ -67,7 +67,7 @@ pub fn anchored(c: &Connection, anchors: &[String], limit: usize) -> Result<Vec<
          JOIN memories m ON m.source_id=s.id JOIN chunks ch ON ch.source_id=s.id
          WHERE {} AND a.anchor IN (SELECT value FROM json_each(?1))
          ORDER BY m.observed_at DESC, ch.id DESC LIMIT ?2",
-        live_where(ScopeFilter::Any)
+        crate::scope::recall_where(ScopeFilter::Any, crate::has_tags(c)?)
     ))?;
     let rows = s.query_map(
         params![serde_json::to_string(anchors)?, limit as i64],
@@ -127,7 +127,7 @@ pub fn anchored_in_scope(
                AND a.anchor = ?2
              ORDER BY CASE WHEN m.kind='fix' THEN 0 ELSE 1 END, m.observed_at DESC, ch.id DESC
              LIMIT ?3",
-            live_where(ScopeFilter::GlobalOrOptional("?1"))
+            crate::scope::recall_where(ScopeFilter::GlobalOrOptional("?1"), crate::has_tags(c)?)
         ))?;
         s.query_map(params![scoped_project, single, limit as i64], map_row)?
             .collect::<rusqlite::Result<Vec<_>>>()?
@@ -142,7 +142,7 @@ pub fn anchored_in_scope(
                AND a.anchor IN (SELECT value FROM json_each(?2))
              ORDER BY CASE WHEN m.kind='fix' THEN 0 ELSE 1 END, m.observed_at DESC, ch.id DESC
              LIMIT ?3",
-            live_where(ScopeFilter::GlobalOrOptional("?1"))
+            crate::scope::recall_where(ScopeFilter::GlobalOrOptional("?1"), crate::has_tags(c)?)
         ))?;
         s.query_map(
             params![
@@ -197,7 +197,7 @@ pub fn anchored_in_scope_with_anchor(
          GROUP BY ch.id
          ORDER BY CASE WHEN m.kind='fix' THEN 0 ELSE 1 END, m.observed_at DESC, ch.id DESC
          LIMIT ?3",
-        live_where(ScopeFilter::GlobalOrOptional("?1"))
+        crate::scope::recall_where(ScopeFilter::GlobalOrOptional("?1"), crate::has_tags(c)?)
     ))?;
     let rows = s
         .query_map(
@@ -387,7 +387,7 @@ fn anchor_candidates(
          WHERE {}
            AND m.kind IN ('fix','fact')
            AND a.anchor IN (SELECT value FROM json_each(?2))",
-        live_where(ScopeFilter::GlobalOrOptional("?1"))
+        crate::scope::recall_where(ScopeFilter::GlobalOrOptional("?1"), crate::has_tags(c)?)
     ))?;
     let rows = s.query_map(
         params![scoped_project, serde_json::to_string(&query.anchors)?],
@@ -617,7 +617,7 @@ fn fts_fallback(
            AND {}
            AND m.kind='fix'
          ORDER BY m.observed_at DESC, ch.id DESC",
-        live_where(ScopeFilter::GlobalOrOptional("?2"))
+        crate::scope::recall_where(ScopeFilter::GlobalOrOptional("?2"), crate::has_tags(c)?)
     ))?;
     let rows: Vec<(i64, String, String, String, String)> = stmt
         .query_map(params![fts_query, scoped_project], |r| {
@@ -723,7 +723,8 @@ pub fn anchored_under(
         under_trimmed
     };
     let project = project.map(normalize_scope);
-    let scope = live_where(ScopeFilter::GlobalOrOptional("?1"));
+    let scope =
+        crate::scope::recall_where(ScopeFilter::GlobalOrOptional("?1"), crate::has_tags(c)?);
     let from = "FROM memory_anchors a JOIN sources s ON s.id=a.source_id JOIN memories m ON m.source_id=s.id
          JOIN chunks ch ON ch.source_id=s.id";
     let (filter, mut args): (&str, Vec<rusqlite::types::Value>) = if under_norm == "." {

@@ -223,13 +223,13 @@ pub(super) fn related_now(name: &str, files: &[String], limit: usize, with_libra
     };
     let _ = (name, files, limit, with_library, &state); // used only when Memory or Library is in the build
     #[cfg(any(feature = "memory", feature = "library"))]
-    let words_in = |c: &rusqlite::Connection| -> Result<Vec<Value>> {
+    let words_in = |c: &rusqlite::Connection, is_memory: bool| -> Result<Vec<Value>> {
         // The word search splits `search_db` into "search" and "db"; keep only passages that name the symbol itself.
         let hits = crate::app::search(
             c,
             name,
             limit.saturating_mul(10).clamp(1, 20),
-            &crate::records::Filters::default(),
+            &search_filters(c, is_memory)?,
         )?;
         Ok(hits["results"]
             .as_array()
@@ -246,7 +246,8 @@ pub(super) fn related_now(name: &str, files: &[String], limit: usize, with_libra
             .collect())
     };
     #[cfg(feature = "library")]
-    let words = |db: &Path| -> Result<Vec<Value>> { words_in(&crate::app::open(db, false)?) };
+    let words =
+        |db: &Path| -> Result<Vec<Value>> { words_in(&crate::app::open(db, false)?, false) };
     #[cfg(feature = "memory")]
     let memory = if on(&state, "memory") {
         let db = crate::status::memory_db(&state)
@@ -272,7 +273,7 @@ pub(super) fn related_now(name: &str, files: &[String], limit: usize, with_libra
         if hits.len() < limit {
             for h in c
                 .as_ref()
-                .and_then(|c| words_in(c).ok())
+                .and_then(|c| words_in(c, true).ok())
                 .unwrap_or_default()
             {
                 if hits.len() < limit && !hits.iter().any(|x| x["id"] == h["id"]) {
@@ -484,6 +485,40 @@ pub(super) fn resolve_search_models(state: &Path) -> SearchModels {
     }
 }
 
+#[cfg(all(test, feature = "memory"))]
+#[test]
+fn isolation_find_skips_handoffs() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let db = dir.path().join("memory.db");
+    let mut c = crate::app::open(&db, true)?;
+    footnote_memory::remember(
+        &mut c,
+        &json!([{
+            "kind":"session","scope":"alpha","tags":["handoff"],
+            "text":"audit coordinator","observed_at":"2026-12-20"
+        }]),
+        &[],
+        "cli",
+    )?;
+    let models = resolve_search_models(dir.path());
+    assert!(search_db(&db, "coordinator", 4, &models, true, None)?.is_empty());
+    Ok(())
+}
+
+#[cfg(any(feature = "memory", feature = "library"))]
+fn search_filters(c: &rusqlite::Connection, is_memory: bool) -> Result<crate::records::Filters> {
+    #[cfg(feature = "memory")]
+    if is_memory {
+        return Ok(crate::records::Filters {
+            only: Some(footnote_memory::candidates(c, None, &[])?),
+            ..Default::default()
+        });
+    }
+    #[cfg(not(feature = "memory"))]
+    let _ = (c, is_memory);
+    Ok(crate::records::Filters::default())
+}
+
 /// Search one Footnote database by words and, when the database has vectors from installed models, by meaning too (what
 /// `footnote search` does by default).
 #[cfg(any(feature = "memory", feature = "library"))]
@@ -497,7 +532,7 @@ pub(super) fn search_db(
 ) -> Result<Vec<Value>> {
     let t_open = timing.and_then(FindTiming::start);
     let c = crate::app::open(db, false)?;
-    let filters = crate::records::Filters::default();
+    let filters = search_filters(&c, is_memory)?;
     let active = models_for(&c, models, is_memory);
     if let Some(t) = timing {
         FindTiming::add(&t.library_open_and_models_us, t_open);

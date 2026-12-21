@@ -257,6 +257,8 @@ pub(crate) struct SessionMeta {
     pub(crate) client_agent: Option<String>,
     #[cfg(feature = "memory")]
     pub(crate) context_binding: Option<crate::session_context::Binding>,
+    #[cfg(feature = "memory")]
+    handoff_thread: Option<String>,
     /// The desktop window's connection (#258): the only kind that may call `footnote/read`. Set by the handshake alone,
     /// and the agents' `footnote mcp` proxy never asks for it, so an agent's session cannot reach those reads.
     pub(crate) window: bool,
@@ -341,6 +343,8 @@ pub(crate) fn local_session_meta() -> SessionMeta {
         client_agent: None,
         #[cfg(feature = "memory")]
         context_binding,
+        #[cfg(feature = "memory")]
+        handoff_thread: crate::session_context::Binding::conversation_id_from_env(),
         window: false,
     }
 }
@@ -535,6 +539,14 @@ fn server_handshake_meta<R: BufRead, W: Write>(
         client_agent: None,
         #[cfg(feature = "memory")]
         context_binding,
+        #[cfg(feature = "memory")]
+        handoff_thread: auth["handoff_thread"]
+            .as_str()
+            .map(str::trim)
+            .filter(|s| {
+                !s.is_empty() && s.chars().count() <= 256 && !s.chars().any(char::is_control)
+            })
+            .map(str::to_owned),
         window: auth["role"] == "window",
     };
     emit(
@@ -592,6 +604,10 @@ pub(crate) fn client_handshake_with_meta<R: BufRead, W: Write>(
     }
     if let Some(session) = meta.session.as_deref() {
         auth["session"] = json!(session);
+    }
+    #[cfg(feature = "memory")]
+    if let Some(thread) = meta.handoff_thread.as_deref() {
+        auth["handoff_thread"] = json!(thread);
     }
     #[cfg(feature = "memory")]
     if let Some(binding) = meta.context_binding.as_ref()
@@ -1471,10 +1487,14 @@ fn dispatch(
             } else {
                 model_args(db, args)?
             };
-            let handoff_context = session_meta
-                .root
-                .as_deref()
-                .and_then(|r| crate::hook::handoff_context_of(&r.to_string_lossy()));
+            let handoff_context = session_meta.root.as_deref().and_then(|r| {
+                let cwd = r.to_string_lossy();
+                crate::hook::handoff_key(
+                    &cwd,
+                    crate::hook::handoff_context_of(&cwd),
+                    session_meta.handoff_thread.as_deref(),
+                )
+            });
             let report = crate::memory::remember_in_context(
                 &mut memory_db(db)?,
                 &args["memories"],
@@ -2225,23 +2245,24 @@ fn recall_with_conn(
         limit
     };
     #[cfg(feature = "memory")]
-    let recall_project = filters.project.clone();
-    // On a memory database, `project` is the memory's scope (its own memories plus the global ones), with or without tags.
-    #[cfg(feature = "memory")]
-    if !args["tags"].is_null() {
-        if !is_mem {
-            bail!("`tags` filters agent memories; this database is a document corpus");
-        }
-        let scope = filters.project.take();
+    let recall_project = if is_mem {
+        let project = filters
+            .project
+            .take()
+            .or_else(|| session_meta.project.clone());
+        // None means every project to candidates(). An unidentified caller gets globals only.
         filters.only = Some(crate::memory::candidates(
             &c,
-            scope.as_deref(),
+            Some(project.as_deref().unwrap_or_default()),
             &tags_arg(args)?,
         )?);
-    } else if is_mem && filters.project.is_some() {
-        let scope = filters.project.take();
-        filters.only = Some(crate::memory::candidates(&c, scope.as_deref(), &[])?);
-    }
+        project
+    } else {
+        if !args["tags"].is_null() {
+            bail!("`tags` filters agent memories; this database is a document corpus");
+        }
+        None
+    };
     let given = if args["model"].is_null() {
         vec![]
     } else {
@@ -2550,6 +2571,7 @@ fn joined_memory(
     } else {
         tags_arg(args)?
     };
+    let project = Some(project.unwrap_or_default());
     let candidate_ids = crate::memory::candidates(conn, project, &tags)?;
     let anchor_keys = extract_query_anchors(query);
     let mut hits = crate::memory::anchored_in_scope(conn, &anchor_keys, project, limit)?;
@@ -2951,7 +2973,7 @@ fn memory_recall(db: &Path, args: &Value) -> Result<Value> {
     let query = query_arg(args)?;
     let limit = limit_arg(args, 3)?;
     let per_session = per_session_arg(args)?;
-    let project = optional_text(args, "project", MAX_FILTER)?;
+    let project = optional_text(args, "project", MAX_FILTER)?.unwrap_or_default();
     let models = if args["model"].is_null() {
         Vec::new()
     } else {
@@ -2966,7 +2988,7 @@ fn memory_recall(db: &Path, args: &Value) -> Result<Value> {
     let mut v = crate::memory::recall_with_options(
         &c,
         &query,
-        project.as_deref(),
+        Some(&project),
         limit,
         &models,
         &tags,
@@ -2976,7 +2998,7 @@ fn memory_recall(db: &Path, args: &Value) -> Result<Value> {
         },
     )?;
     if !anchors.is_empty() {
-        let anchored = crate::memory::anchored_in_scope(&c, &anchors, project.as_deref(), limit)?;
+        let anchored = crate::memory::anchored_in_scope(&c, &anchors, Some(&project), limit)?;
         merge_anchored(&c, &mut v, anchored, &tags, per_session, limit)?;
     }
     Ok(v)
@@ -3135,37 +3157,13 @@ fn wake_up(db: &Path, args: &Value, session_meta: &SessionMeta) -> Result<Value>
     #[cfg(feature = "memory")]
     if is_memory_store(db, &c)? {
         let limit = limit_arg(args, 8)?;
-        let branch_or_worktree = session_meta
-            .root
-            .as_deref()
-            .and_then(|r| crate::hook::handoff_context_of(&r.to_string_lossy()));
-        let (mut pack, _) = if let Some(bw) = branch_or_worktree.as_deref() {
-            let ttl = crate::state::state_dir()
-                .map(|state| footnote_core::config::memory_ttl(&state))
-                .unwrap_or_default();
-            let now = time::OffsetDateTime::now_utc();
-            let today = now.date();
-            let hours = i64::try_from(ttl.handoff_hours).unwrap_or(i64::MAX / 3600);
-            let since = (now - time::Duration::hours(hours)).date();
-            crate::memory::startup_pack_for_worktree(
-                &c,
-                project.as_deref(),
-                Some(bw),
-                3000,
-                limit,
-                &since.to_string(),
-                &today.to_string(),
-                app::startup_pack_mode(),
-            )?
-        } else {
-            app::startup_memory_pack(
-                &c,
-                project.as_deref(),
-                3000,
-                limit,
-                app::startup_pack_mode(),
-            )?
-        };
+        let (mut pack, _) = app::startup_memory_pack(
+            &c,
+            project.as_deref(),
+            3000,
+            limit,
+            app::startup_pack_mode(),
+        )?;
         pack["limit"] = json!(limit);
         pack["retrieval"] = json!("memory_pack");
         return Ok(pack);

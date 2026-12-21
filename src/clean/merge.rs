@@ -133,6 +133,7 @@ pub(super) fn clusters_after(
         .iter()
         .filter(|m| {
             m.scope != "global"
+                && !m.handoff
                 && !taken.contains(&m.id)
                 && m.text.chars().count() <= MERGE_TEXT_CHARS
         })

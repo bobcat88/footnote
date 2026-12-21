@@ -131,7 +131,7 @@ const TAGS: &str = "CREATE TABLE IF NOT EXISTS memory_tags(source_id INTEGER NOT
 const ANCHORS: &str = "CREATE TABLE IF NOT EXISTS memory_anchors(source_id INTEGER NOT NULL REFERENCES sources(id),anchor TEXT NOT NULL,PRIMARY KEY(source_id,anchor)) WITHOUT ROWID;
 CREATE INDEX IF NOT EXISTS memory_anchors_by_anchor ON memory_anchors(anchor);
 CREATE INDEX IF NOT EXISTS memory_anchors_by_anchor_nocase ON memory_anchors(anchor COLLATE NOCASE)";
-/// Worktree/branch scope of a session handoff (#666): created on first write, like `memory_tags`, so older databases need
+/// Workspace and optional conversation scope of a session handoff (#666): created on first write, like `memory_tags`, so older databases need
 /// no migration and handoffs without a row act as legacy project-only handoffs.
 const HANDOFF_CONTEXT: &str = "CREATE TABLE IF NOT EXISTS memory_handoff_context(source_id INTEGER PRIMARY KEY REFERENCES sources(id),context TEXT NOT NULL);CREATE INDEX IF NOT EXISTS memory_handoff_context_by_ctx ON memory_handoff_context(context)";
 const MAX_ANCHORS: usize = 20;
