@@ -34,9 +34,20 @@ pub(crate) fn scip_python_loader_args(shim: &Path) -> Option<Vec<std::ffi::OsStr
         vec![
             "-e".into(),
             include_str!("scip_python_windows.cjs").into(),
-            entry.into_os_string(),
+            node_path(entry),
         ]
     })
+}
+
+/// `entry` as Node's `require` can load it. PATH lookups return canonical `\\?\C:\...` paths, which Node 22 cannot load
+/// (`EISDIR: lstat 'C:'`), so a drive path drops that prefix; any other path is passed unchanged.
+fn node_path(entry: PathBuf) -> std::ffi::OsString {
+    if let Some(rest) = entry.to_str().and_then(|s| s.strip_prefix(r"\\?\"))
+        && rest.as_bytes().get(1..3) == Some(b":\\")
+    {
+        return rest.into();
+    }
+    entry.into_os_string()
 }
 
 /// The environment `name` runs in: scip-python gets a PATH without the Microsoft Store `python3` stub (#332).
@@ -97,7 +108,8 @@ pub(crate) mod version_probe_tests {
             return;
         }
         let t = tempfile::tempdir().unwrap();
-        let launcher = fake_scip_python(t.path());
+        // Canonical, as the PATH lookup indexing uses returns it: a `\\?\` path Node cannot `require`.
+        let launcher = fake_scip_python(t.path()).canonicalize().unwrap();
         let bare = std::process::Command::new(&launcher)
             .arg("--version")
             .output()

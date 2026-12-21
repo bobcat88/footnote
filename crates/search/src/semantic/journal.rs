@@ -1013,6 +1013,8 @@ mod tests {
 
     #[test]
     fn deterministic_parity_against_full_rebuild_and_hybrid_search() {
+        // The search below relies on the query vector seeded into QUERY_VECTORS: another test's `unload` must not clear it.
+        let _g = crate::CACHES.lock().unwrap_or_else(|e| e.into_inner());
         let t = tempfile::tempdir().unwrap();
         let model = make_synthetic_model(t.path(), "m", 16);
         let (model_id, _) = identity(&model).unwrap();

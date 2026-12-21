@@ -21,6 +21,10 @@ pub fn session(path: &Path) -> Result<Value> {
 }
 
 pub(super) fn session_in(state: Option<&Path>, path: &Path) -> Result<Value> {
+    #[cfg(test)]
+    let _litellm = super::pricing::LITELLM_TEST_LOCK
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
     if let Some(st) = state {
         let litellm = load_litellm_cache_with_hash_in(st).map(|(c, _)| c);
         if let Ok(mut g) = LITELLM_ACTIVE.write() {
@@ -245,6 +249,10 @@ pub(super) fn usage_with_sources(
     source_list: &[(&'static str, PathBuf, Parse)],
     days: u16,
 ) -> Result<(Value, bool)> {
+    #[cfg(test)]
+    let _litellm = super::pricing::LITELLM_TEST_LOCK
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
     let started = std::time::Instant::now();
     let litellm = load_litellm_cache_with_hash_in(state);
     let litellm_synced_at = litellm.as_ref().map(|(c, _)| c.synced_at.clone());

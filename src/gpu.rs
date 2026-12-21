@@ -611,7 +611,25 @@ mod tests {
         #[cfg(unix)]
         std::os::unix::fs::symlink(&target, &identity).unwrap();
         #[cfg(windows)]
-        std::os::windows::fs::symlink_file(&target, &identity).unwrap();
+        match std::os::windows::fs::symlink_file(&target, &identity) {
+            Ok(()) => {}
+            // Without Developer Mode or elevation Windows refuses file symlinks (1314): a junction is a link too.
+            Err(e) if e.raw_os_error() == Some(1314) => {
+                eprintln!("file symlink denied ({e}): checking a junction instead");
+                let dir = state.join("outside-dir");
+                std::fs::create_dir(&dir).unwrap();
+                let linked = std::process::Command::new("cmd")
+                    .args(["/C", "mklink", "/J"])
+                    .arg(&identity)
+                    .arg(&dir)
+                    .output()
+                    .unwrap();
+                assert!(linked.status.success(), "mklink /J failed: {linked:?}");
+                // A junction names a directory, so also prove the link check itself refuses it.
+                assert!(footnote_core::no_links(&identity).is_err());
+            }
+            Err(e) => panic!("create symlink: {e}"),
+        }
         assert!(read_bounded(&identity).is_none());
     }
 
