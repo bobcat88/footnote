@@ -13,10 +13,277 @@ use super::{
 use anyhow::{Context, Result, bail};
 use rusqlite::{Connection, params};
 use rustc_hash::{FxHashMap, FxHashSet};
+use serde::Serialize;
 use serde_json::{Value, json};
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+
+/// Upper bound on eligible set size for `EligibleDirectScan` when the corpus exceeds `scan_limit`.
+const DIRECT_SCAN_ABS_OVER_LIMIT_SIMD: usize = 4_096;
+const DIRECT_SCAN_ABS_OVER_LIMIT_SCALAR: usize = 8_192;
+/// Selectivity ceiling for `EligibleDirectScan` when within `scan_limit`.
+const DIRECT_SCAN_MAX_SELECTIVITY_SIMD: f64 = 0.15;
+const DIRECT_SCAN_MAX_SELECTIVITY_SCALAR: f64 = 0.35;
+/// Extra selectivity headroom per additional embedding model (each skipped row saves `model_count` dot products).
+const DIRECT_SCAN_MULTI_MODEL_BONUS: f64 = 0.05;
+
+/// One-switch rollout/rollback control for dense retrieval strategy selection (#734).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub(crate) enum StrategyMode {
+    /// Default untouched threshold strategy (`scans_every_vector` vs lexical shortlist + RaBitQ).
+    #[default]
+    LegacyThreshold,
+    /// Opt-in adaptive strategy selector using eligible set size, selectivity, SIMD tier, and RaBitQ state.
+    Adaptive,
+}
+
+impl StrategyMode {
+    /// Reads `FOOTNOTE_DENSE_STRATEGY`: `"adaptive"` opts in; anything else (or unset) keeps `LegacyThreshold`.
+    pub(crate) fn from_env() -> Self {
+        match std::env::var("FOOTNOTE_DENSE_STRATEGY").as_deref() {
+            Ok("adaptive") => Self::Adaptive,
+            _ => Self::LegacyThreshold,
+        }
+    }
+}
+
+/// CPU SIMD tier detected safely with zero `unsafe`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum CpuSimdCaps {
+    Avx512,
+    Avx2,
+    #[cfg_attr(not(target_arch = "aarch64"), allow(dead_code))]
+    Neon,
+    Scalar,
+}
+
+impl CpuSimdCaps {
+    /// Cached process-wide SIMD capability detection (deterministic and zero-cost after first call).
+    pub(crate) fn detect() -> Self {
+        static CAPS: std::sync::OnceLock<CpuSimdCaps> = std::sync::OnceLock::new();
+        *CAPS.get_or_init(Self::detect_uncached)
+    }
+
+    pub(crate) fn detect_uncached() -> Self {
+        #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+        {
+            if std::is_x86_feature_detected!("avx512f")
+                && std::is_x86_feature_detected!("avx512bw")
+                && std::is_x86_feature_detected!("avx512vl")
+            {
+                return Self::Avx512;
+            }
+            if std::is_x86_feature_detected!("avx2") {
+                return Self::Avx2;
+            }
+            Self::Scalar
+        }
+        #[cfg(target_arch = "aarch64")]
+        {
+            if cfg!(target_feature = "neon") {
+                return Self::Neon;
+            }
+            Self::Scalar
+        }
+        #[cfg(not(any(target_arch = "x86", target_arch = "x86_64", target_arch = "aarch64")))]
+        {
+            Self::Scalar
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) const fn as_str(self) -> &'static str {
+        match self {
+            Self::Avx512 => "avx512",
+            Self::Avx2 => "avx2",
+            Self::Neon => "neon",
+            Self::Scalar => "scalar",
+        }
+    }
+}
+
+/// Inputs consumed by [`select_dense_strategy`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct StrategyInputs {
+    pub(crate) total_vectors: usize,
+    pub(crate) eligible_count: Option<usize>,
+    pub(crate) model_count: usize,
+    pub(crate) scan_limit: usize,
+    pub(crate) simd: CpuSimdCaps,
+    pub(crate) has_rabitq: bool,
+}
+
+/// Dense retrieval execution strategy chosen for a query.
+///
+/// HNSW is explicitly declined in this change (#734) because it requires persistent index migration,
+/// incremental build/maintenance overhead, and additional on-disk/resident storage outside scope.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum DenseStrategy {
+    EmptySkip,
+    EligibleDirectScan,
+    ExactInt8Scan,
+    LexicalShortlist,
+    RabitqRerank,
+}
+
+impl DenseStrategy {
+    pub(crate) const fn as_str(self) -> &'static str {
+        match self {
+            Self::EmptySkip => "empty_skip",
+            Self::EligibleDirectScan => "eligible_direct_scan",
+            Self::ExactInt8Scan => "exact_int8_scan",
+            Self::LexicalShortlist => "lexical_shortlist",
+            Self::RabitqRerank => "rabitq_rerank",
+        }
+    }
+}
+
+/// Diagnostic decision returned by [`select_dense_strategy`].
+#[derive(Debug, Clone, Copy, PartialEq, Serialize)]
+pub(crate) struct StrategyDecision {
+    pub(crate) strategy: DenseStrategy,
+    pub(crate) reason: &'static str,
+    pub(crate) selectivity: Option<f64>,
+    pub(crate) simd: CpuSimdCaps,
+}
+
+/// Deterministically select a dense retrieval strategy for `mode` and `inputs`.
+pub(crate) fn select_dense_strategy(
+    mode: StrategyMode,
+    inputs: &StrategyInputs,
+) -> StrategyDecision {
+    let selectivity = match (inputs.eligible_count, inputs.total_vectors) {
+        (Some(0), _) | (Some(_), 0) => Some(0.0),
+        (Some(e), t) => Some((e as f64 / t as f64).min(1.0)),
+        (None, _) => None,
+    };
+
+    if mode == StrategyMode::LegacyThreshold {
+        let (strategy, reason) = if inputs.total_vectors <= inputs.scan_limit {
+            (
+                DenseStrategy::ExactInt8Scan,
+                "legacy_threshold_within_scan_limit",
+            )
+        } else if inputs.has_rabitq {
+            (
+                DenseStrategy::RabitqRerank,
+                "legacy_threshold_over_scan_limit_rabitq",
+            )
+        } else {
+            (
+                DenseStrategy::LexicalShortlist,
+                "legacy_threshold_over_scan_limit",
+            )
+        };
+        return StrategyDecision {
+            strategy,
+            reason,
+            selectivity,
+            simd: inputs.simd,
+        };
+    }
+
+    if inputs.eligible_count == Some(0) {
+        return StrategyDecision {
+            strategy: DenseStrategy::EmptySkip,
+            reason: "eligible_set_empty",
+            selectivity: Some(0.0),
+            simd: inputs.simd,
+        };
+    }
+    if inputs.total_vectors == 0 {
+        return StrategyDecision {
+            strategy: DenseStrategy::EmptySkip,
+            reason: "corpus_empty",
+            selectivity,
+            simd: inputs.simd,
+        };
+    }
+
+    let is_scalar = inputs.simd == CpuSimdCaps::Scalar;
+    let multi_model_bonus = if inputs.model_count > 1 {
+        DIRECT_SCAN_MULTI_MODEL_BONUS
+    } else {
+        0.0
+    };
+    let max_sel = if is_scalar {
+        DIRECT_SCAN_MAX_SELECTIVITY_SCALAR + multi_model_bonus
+    } else {
+        DIRECT_SCAN_MAX_SELECTIVITY_SIMD + multi_model_bonus
+    };
+    let abs_over_limit = if is_scalar {
+        DIRECT_SCAN_ABS_OVER_LIMIT_SCALAR
+    } else {
+        DIRECT_SCAN_ABS_OVER_LIMIT_SIMD
+    };
+
+    if let (Some(e), Some(sel)) = (inputs.eligible_count, selectivity) {
+        if inputs.total_vectors <= inputs.scan_limit {
+            if sel <= max_sel {
+                return StrategyDecision {
+                    strategy: DenseStrategy::EligibleDirectScan,
+                    reason: match inputs.simd {
+                        CpuSimdCaps::Scalar => "eligible_selective_direct_scan_scalar",
+                        CpuSimdCaps::Neon => "eligible_selective_direct_scan_neon",
+                        CpuSimdCaps::Avx2 => "eligible_selective_direct_scan_avx2",
+                        CpuSimdCaps::Avx512 => "eligible_selective_direct_scan_avx512",
+                    },
+                    selectivity,
+                    simd: inputs.simd,
+                };
+            }
+        } else if e <= abs_over_limit {
+            return StrategyDecision {
+                strategy: DenseStrategy::EligibleDirectScan,
+                reason: "eligible_small_over_scan_limit_direct_scan",
+                selectivity,
+                simd: inputs.simd,
+            };
+        }
+    }
+
+    if inputs.total_vectors <= inputs.scan_limit {
+        let reason = match inputs.simd {
+            CpuSimdCaps::Avx512 => "within_scan_limit_exact_int8_avx512",
+            CpuSimdCaps::Avx2 => "within_scan_limit_exact_int8_avx2",
+            CpuSimdCaps::Neon => "within_scan_limit_exact_int8_neon",
+            CpuSimdCaps::Scalar => "within_scan_limit_exact_int8_scalar",
+        };
+        return StrategyDecision {
+            strategy: DenseStrategy::ExactInt8Scan,
+            reason,
+            selectivity,
+            simd: inputs.simd,
+        };
+    }
+
+    if inputs.has_rabitq {
+        StrategyDecision {
+            strategy: DenseStrategy::RabitqRerank,
+            reason: if is_scalar {
+                "over_scan_limit_rabitq_rerank_scalar"
+            } else {
+                "over_scan_limit_rabitq_rerank"
+            },
+            selectivity,
+            simd: inputs.simd,
+        }
+    } else {
+        StrategyDecision {
+            strategy: DenseStrategy::LexicalShortlist,
+            reason: if is_scalar {
+                "over_scan_limit_lexical_shortlist_scalar"
+            } else {
+                "over_scan_limit_lexical_shortlist"
+            },
+            selectivity,
+            simd: inputs.simd,
+        }
+    }
+}
 
 /// A model directory with its identity and manifest, as `identity` reads them: `(directory, identity, manifest)`.
 /// A request that searches several databases resolves its models once and passes them to each one (`embedded_among`,
@@ -122,13 +389,105 @@ fn search_resolved_with_max(
     f: &crate::records::Filters,
     recipes: &[ResolvedModel],
 ) -> Result<Value> {
+    search_resolved_with_mode(c, q, limit, max_limit, f, recipes, StrategyMode::from_env())
+}
+
+fn search_resolved_with_mode(
+    c: &Connection,
+    q: &str,
+    limit: usize,
+    max_limit: usize,
+    f: &crate::records::Filters,
+    recipes: &[ResolvedModel],
+    mode: StrategyMode,
+) -> Result<Value> {
     check_request_with_max(q, limit, max_limit, recipes.len())?;
     check_recipes(c, recipes)?;
     let structured = f.has_record_filters();
     let eligible = crate::records::eligible(c, f)?;
-    // 1. lexical shortlist: chunks (Tantivy, FTS5 fallback) and structured records
+    // 1. public chunk visibility (read once so private chunks never leak across any strategy)
     let (visible, private) = crate::store::public_chunk_filter(c, f.only.as_ref())?;
     let only = visible.as_ref().or(f.only.as_ref());
+
+    if mode == StrategyMode::Adaptive {
+        let limit_cap = scan_limit();
+        let (total_vectors, has_rabitq) =
+            adaptive_total_vectors(c, recipes.iter().map(|r| r.1.as_str()), limit_cap)?;
+        let eligible_count = adaptive_eligible_count(c, structured, eligible.as_ref(), only)?;
+        let decision = select_dense_strategy(
+            mode,
+            &StrategyInputs {
+                total_vectors,
+                eligible_count,
+                model_count: recipes.len(),
+                scan_limit: limit_cap,
+                simd: CpuSimdCaps::detect(),
+                has_rabitq,
+            },
+        );
+        if decision.strategy == DenseStrategy::EmptySkip {
+            return Ok(json!({
+                "mode":"hybrid_cc","results":[],"records":[],"trust":crate::store::TRUST,
+                "strategy":decision.strategy.as_str(),"strategy_decision":decision,
+                "candidates":0,"with_vectors":0
+            }));
+        }
+        let lex = lexical_shortlist(c, q, f, only, &private)?;
+        let qvecs = query_vectors(recipes, q)?;
+        let keep = |kind: &str, id: i64| match kind {
+            "record" => eligible.as_ref().is_none_or(|ids| ids.contains(&id)),
+            _ => !structured && only.is_none_or(|o| o.contains(&id)) && !private.contains(&id),
+        };
+        let z_weights = model_z_weights(recipes, q);
+        let (dense, verified) = crate::metrics::timed!(
+            "search.vectors",
+            (|| -> Result<_> {
+                match decision.strategy {
+                    DenseStrategy::EmptySkip => unreachable!("handled above"),
+                    DenseStrategy::EligibleDirectScan => adaptive_direct_scores(
+                        c,
+                        recipes,
+                        &qvecs,
+                        total_vectors <= limit_cap,
+                        structured,
+                        eligible.as_ref(),
+                        only,
+                        &private,
+                        &z_weights,
+                    ),
+                    DenseStrategy::ExactInt8Scan => {
+                        dense_scores(c, recipes, &qvecs, &lex, true, keep, &z_weights)
+                    }
+                    DenseStrategy::RabitqRerank => Ok((
+                        Dense::shortlist_weighted_filtered(
+                            c, recipes, &qvecs, &lex, &z_weights, &keep, true,
+                        )?,
+                        None,
+                    )),
+                    DenseStrategy::LexicalShortlist => Ok((
+                        Dense::shortlist_weighted_filtered(
+                            c, recipes, &qvecs, &lex, &z_weights, &keep, false,
+                        )?,
+                        None,
+                    )),
+                }
+            })()
+        )?;
+        let wanted = candidate_keys(&lex, &dense);
+        let valid = validate_candidates(c, &wanted, verified.as_deref(), |k| {
+            dense.get(k).map(|(_, _, sig)| sig)
+        })?;
+        let (cands, with_vectors) = fusion_candidates(wanted, &valid, &dense, &lex);
+        let ranked = fuse(&cands, POOL, ALPHA);
+        let (results, records) = build_answer(c, &ranked, &cands, f, limit)?;
+        return Ok(json!({
+            "mode":"hybrid_cc","results":crate::store::lean(results),"records":records,"trust":crate::store::TRUST,
+            "strategy":decision.strategy.as_str(),"strategy_decision":decision,
+            "candidates":cands.len(),"with_vectors":with_vectors
+        }));
+    }
+
+    // LegacyThreshold: untouched default execution path and output shape.
     let lex = lexical_shortlist(c, q, f, only, &private)?;
     // 2. query vectors, one per model (resident helpers; multiple cache misses encode in parallel)
     let qvecs = query_vectors(recipes, q)?;
@@ -156,6 +515,156 @@ fn search_resolved_with_max(
         "mode":"hybrid_cc","results":crate::store::lean(results),"records":records,"trust":crate::store::TRUST,
         "strategy":if scan {"full_dense_scan"} else {"lexical_shortlist"},"candidates":cands.len(),"with_vectors":with_vectors
     }))
+}
+
+/// Bounded vector count across models and whether every model already has a warm RaBitQ index.
+/// Never runs an unbounded `COUNT(*)` over a table exceeding `limit`.
+fn adaptive_total_vectors<'a>(
+    c: &Connection,
+    identities: impl Iterator<Item = &'a str>,
+    limit: usize,
+) -> Result<(usize, bool)> {
+    let mut max_count = 0usize;
+    let mut all_rabitq = true;
+    let mut saw_model = false;
+    for identity in identities {
+        saw_model = true;
+        let warm_rb = super::cache::warm_rabitq_count(c, identity)?;
+        if warm_rb.is_none() {
+            all_rabitq = false;
+        }
+        let count = if let Some(n) = warm_vector_count(c, identity)? {
+            n
+        } else if let Some(n) = warm_rb {
+            n
+        } else if exceeds_scan_limit(c, identity, limit)? {
+            limit.saturating_add(1)
+        } else {
+            let exists: bool = c.query_row(
+                "SELECT EXISTS(SELECT 1 FROM embeddings WHERE model=?1)",
+                [identity],
+                |r| r.get(0),
+            )?;
+            if !exists {
+                0
+            } else {
+                let n: i64 = c.query_row(
+                    "SELECT COUNT(*) FROM embeddings WHERE model=?1",
+                    [identity],
+                    |r| r.get(0),
+                )?;
+                usize::try_from(n).unwrap_or(0)
+            }
+        };
+        max_count = max_count.max(count);
+    }
+    Ok((max_count, saw_model && all_rabitq))
+}
+
+fn live_record_count(c: &Connection) -> Result<usize> {
+    if !crate::store::table_exists(c, "records").unwrap_or(false) {
+        return Ok(0);
+    }
+    let has_any: bool = c.query_row("SELECT EXISTS(SELECT 1 FROM records LIMIT 1)", [], |r| {
+        r.get(0)
+    })?;
+    if !has_any {
+        return Ok(0);
+    }
+    let n: i64 = c.query_row("SELECT COUNT(*) FROM records", [], |r| r.get(0))?;
+    Ok(usize::try_from(n).unwrap_or(0))
+}
+
+fn adaptive_eligible_count(
+    c: &Connection,
+    structured: bool,
+    eligible: Option<&HashSet<i64>>,
+    only: Option<&HashSet<i64>>,
+) -> Result<Option<usize>> {
+    if structured {
+        return Ok(Some(eligible.map_or(0, HashSet::len)));
+    }
+    let Some(chunk_ids) = only else {
+        return Ok(None);
+    };
+    let records = live_record_count(c)?;
+    Ok(Some(chunk_ids.len().saturating_add(records)))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn adaptive_direct_scores(
+    c: &Connection,
+    recipes: &[ResolvedModel],
+    qvecs: &[Vec<f64>],
+    within_limit: bool,
+    structured: bool,
+    eligible: Option<&HashSet<i64>>,
+    only: Option<&HashSet<i64>>,
+    private: &HashSet<i64>,
+    z_weights: &[f64],
+) -> Result<(Dense, Option<Arc<Verified>>)> {
+    let mut keys: Vec<(u8, i64)> = Vec::new();
+    if structured {
+        if let Some(ids) = eligible {
+            keys.extend(ids.iter().map(|&id| (1, id)));
+        }
+    } else if let Some(chunk_ids) = only {
+        keys.extend(
+            chunk_ids
+                .iter()
+                .filter(|id| !private.contains(id))
+                .map(|&id| (0, id)),
+        );
+    }
+
+    if !within_limit {
+        if !structured && live_record_count(c)? > 0 {
+            let mut stmt = c.prepare_cached("SELECT id FROM records")?;
+            let mut rows = stmt.query([])?;
+            while let Some(r) = rows.next()? {
+                keys.push((1, r.get(0)?));
+            }
+        }
+        keys.sort_unstable();
+        keys.dedup();
+        return Ok((
+            Dense::direct_fetch_weighted(c, recipes, qvecs, keys, z_weights)?,
+            None,
+        ));
+    }
+
+    let snapshot = read_snapshot(c)?;
+    let c = snapshot.as_deref().unwrap_or(c);
+    let mut mats = Vec::with_capacity(recipes.len());
+    let mut fp0 = None;
+    for (idx, (_, identity, _)) in recipes.iter().enumerate() {
+        let (m, fp) = matrix_with_fp(c, identity)?;
+        if idx == 0 {
+            fp0 = Some(fp);
+        }
+        mats.push(m);
+    }
+    if mats
+        .iter()
+        .zip(qvecs)
+        .any(|(m, qv)| !m.keys.is_empty() && m.dim != qv.len())
+    {
+        bail!("stored vectors do not match the model's width; rebuild embeddings");
+    }
+    if !structured {
+        let m0_keys = &mats[0].keys;
+        let rec_start = m0_keys.partition_point(|&(k, _)| k == 0);
+        for &(k, id) in &m0_keys[rec_start..] {
+            if k == 1 {
+                keys.push((1, id));
+            }
+        }
+    }
+    keys.sort_unstable();
+    keys.dedup();
+    let v = verified_with_fp(c, &recipes[0].1, &mats[0], fp0)?;
+    let dense = Dense::direct_scan_weighted(&mats, qvecs, Some(&v), &keys, z_weights);
+    Ok((dense, Some(v)))
 }
 
 /// Refuse a model this database has not indexed, or one indexed with another embedding recipe.
@@ -1097,5 +1606,588 @@ mod tests {
         )
         .unwrap();
         check_recipes(&c, &recipes).unwrap();
+    }
+
+    #[test]
+    fn cpu_simd_caps_detection_is_deterministic_and_valid() {
+        let a = CpuSimdCaps::detect();
+        let b = CpuSimdCaps::detect();
+        let c = CpuSimdCaps::detect_uncached();
+        assert_eq!(a, b);
+        assert_eq!(a, c);
+        assert!(matches!(
+            a,
+            CpuSimdCaps::Avx512 | CpuSimdCaps::Avx2 | CpuSimdCaps::Neon | CpuSimdCaps::Scalar
+        ));
+        assert!(!a.as_str().is_empty());
+    }
+
+    #[test]
+    fn select_dense_strategy_covers_boundaries_selectivities_and_modes() {
+        let make = |total_vectors, eligible_count, model_count, scan_limit, simd, has_rabitq| {
+            StrategyInputs {
+                total_vectors,
+                eligible_count,
+                model_count,
+                scan_limit,
+                simd,
+                has_rabitq,
+            }
+        };
+
+        // LegacyThreshold ignores eligible_count and SIMD tier.
+        for eligible in [Some(0), Some(1), Some(100), Some(9_000), None] {
+            for simd in [
+                CpuSimdCaps::Avx512,
+                CpuSimdCaps::Avx2,
+                CpuSimdCaps::Neon,
+                CpuSimdCaps::Scalar,
+            ] {
+                let within = select_dense_strategy(
+                    StrategyMode::LegacyThreshold,
+                    &make(10_000, eligible, 1, 50_000, simd, true),
+                );
+                assert_eq!(within.strategy, DenseStrategy::ExactInt8Scan);
+                assert_eq!(within.simd, simd);
+
+                let over_rb = select_dense_strategy(
+                    StrategyMode::LegacyThreshold,
+                    &make(50_001, eligible, 1, 50_000, simd, true),
+                );
+                assert_eq!(over_rb.strategy, DenseStrategy::RabitqRerank);
+
+                let over_no_rb = select_dense_strategy(
+                    StrategyMode::LegacyThreshold,
+                    &make(50_001, eligible, 1, 50_000, simd, false),
+                );
+                assert_eq!(over_no_rb.strategy, DenseStrategy::LexicalShortlist);
+            }
+        }
+
+        // Empty set & empty corpus skip immediately.
+        let empty = select_dense_strategy(
+            StrategyMode::Adaptive,
+            &make(10_000, Some(0), 1, 50_000, CpuSimdCaps::Avx2, true),
+        );
+        assert_eq!(empty.strategy, DenseStrategy::EmptySkip);
+        assert_eq!(empty.selectivity, Some(0.0));
+
+        let empty_corpus = select_dense_strategy(
+            StrategyMode::Adaptive,
+            &make(0, None, 1, 50_000, CpuSimdCaps::Avx2, false),
+        );
+        assert_eq!(empty_corpus.strategy, DenseStrategy::EmptySkip);
+        assert_eq!(empty_corpus.selectivity, None);
+
+        // Tiny and selective sets (1%, 5%, 10%) choose EligibleDirectScan.
+        for &elig in &[1usize, 100, 500, 1_000] {
+            let d = select_dense_strategy(
+                StrategyMode::Adaptive,
+                &make(10_000, Some(elig), 1, 50_000, CpuSimdCaps::Avx2, false),
+            );
+            assert_eq!(
+                d.strategy,
+                DenseStrategy::EligibleDirectScan,
+                "elig={elig} should use direct scan"
+            );
+        }
+
+        // Broad (90%) and unfiltered (None) within scan_limit choose ExactInt8Scan.
+        let broad = select_dense_strategy(
+            StrategyMode::Adaptive,
+            &make(10_000, Some(9_000), 1, 50_000, CpuSimdCaps::Avx2, true),
+        );
+        assert_eq!(broad.strategy, DenseStrategy::ExactInt8Scan);
+
+        let unfiltered = select_dense_strategy(
+            StrategyMode::Adaptive,
+            &make(10_000, None, 1, 50_000, CpuSimdCaps::Avx2, true),
+        );
+        assert_eq!(unfiltered.strategy, DenseStrategy::ExactInt8Scan);
+        assert_eq!(unfiltered.selectivity, None);
+
+        // SIMD tier and model_count boundaries at 20% selectivity.
+        let single_avx2_20 = select_dense_strategy(
+            StrategyMode::Adaptive,
+            &make(10_000, Some(2_000), 1, 50_000, CpuSimdCaps::Avx2, false),
+        );
+        assert_eq!(single_avx2_20.strategy, DenseStrategy::ExactInt8Scan);
+
+        let dual_avx2_20 = select_dense_strategy(
+            StrategyMode::Adaptive,
+            &make(10_000, Some(2_000), 2, 50_000, CpuSimdCaps::Avx2, false),
+        );
+        assert_eq!(dual_avx2_20.strategy, DenseStrategy::EligibleDirectScan);
+
+        let single_scalar_20 = select_dense_strategy(
+            StrategyMode::Adaptive,
+            &make(10_000, Some(2_000), 1, 50_000, CpuSimdCaps::Scalar, false),
+        );
+        assert_eq!(single_scalar_20.strategy, DenseStrategy::EligibleDirectScan);
+
+        // Over scan_limit boundary: small eligible set stays exact via EligibleDirectScan.
+        let over_small = select_dense_strategy(
+            StrategyMode::Adaptive,
+            &make(50_001, Some(500), 1, 50_000, CpuSimdCaps::Avx2, true),
+        );
+        assert_eq!(over_small.strategy, DenseStrategy::EligibleDirectScan);
+
+        // Over scan_limit boundary: broad/unfiltered chooses RaBitQ if present, else LexicalShortlist.
+        let over_rb = select_dense_strategy(
+            StrategyMode::Adaptive,
+            &make(50_001, Some(25_000), 1, 50_000, CpuSimdCaps::Avx2, true),
+        );
+        assert_eq!(over_rb.strategy, DenseStrategy::RabitqRerank);
+
+        let over_no_rb = select_dense_strategy(
+            StrategyMode::Adaptive,
+            &make(50_001, None, 1, 50_000, CpuSimdCaps::Avx2, false),
+        );
+        assert_eq!(over_no_rb.strategy, DenseStrategy::LexicalShortlist);
+
+        // Exact scan_limit boundary (50_000 <= 50_000).
+        let at_limit = select_dense_strategy(
+            StrategyMode::Adaptive,
+            &make(50_000, None, 1, 50_000, CpuSimdCaps::Avx2, true),
+        );
+        assert_eq!(at_limit.strategy, DenseStrategy::ExactInt8Scan);
+    }
+
+    #[test]
+    fn adaptive_search_empty_skip_private_exclusion_and_exact_parity() {
+        let _g = crate::CACHES.lock().unwrap_or_else(|e| e.into_inner());
+        let t = tempfile::tempdir().unwrap();
+        let (c, model) = corpus(t.path(), 40);
+        // Mark chunk 2 as private personal memory: must never appear under any strategy.
+        c.execute(
+            "INSERT INTO memories(source_id,kind,scope,observed_at) VALUES(2,'fact','personal','2026-01-01')",
+            [],
+        )
+        .unwrap();
+        let recipes = [resolve(&model).unwrap()];
+
+        // 1. Empty explicit eligible set -> EmptySkip, 0 rows, diagnostic strategy_decision.
+        let empty_filter = crate::records::Filters {
+            only: Some(HashSet::new()),
+            ..Default::default()
+        };
+        let empty_res = search_resolved_with_mode(
+            &c,
+            "alpha",
+            10,
+            20,
+            &empty_filter,
+            &recipes,
+            StrategyMode::Adaptive,
+        )
+        .unwrap();
+        assert_eq!(empty_res["strategy"], "empty_skip");
+        assert_eq!(empty_res["strategy_decision"]["strategy"], "empty_skip");
+        assert_eq!(empty_res["results"].as_array().unwrap().len(), 0);
+        assert_eq!(empty_res["candidates"], 0);
+        assert_eq!(empty_res["with_vectors"], 0);
+
+        // 2. Filter targeting only a private chunk -> EmptySkip, 0 rows.
+        let priv_only_filter = crate::records::Filters {
+            only: Some(HashSet::from([2])),
+            ..Default::default()
+        };
+        let priv_res = search_resolved_with_mode(
+            &c,
+            "alpha",
+            10,
+            20,
+            &priv_only_filter,
+            &recipes,
+            StrategyMode::Adaptive,
+        )
+        .unwrap();
+        assert_eq!(priv_res["strategy"], "empty_skip");
+        assert_eq!(priv_res["results"].as_array().unwrap().len(), 0);
+
+        // 3. Structured filter matching 0 records -> EmptySkip, 0 rows.
+        let no_rec_filter = crate::records::Filters {
+            status: Some("validated".to_string()),
+            ..Default::default()
+        };
+        let no_rec_res = search_resolved_with_mode(
+            &c,
+            "alpha",
+            10,
+            20,
+            &no_rec_filter,
+            &recipes,
+            StrategyMode::Adaptive,
+        )
+        .unwrap();
+        assert_eq!(no_rec_res["strategy"], "empty_skip");
+        assert_eq!(no_rec_res["results"].as_array().unwrap().len(), 0);
+
+        // 4. Held-out selectivities (1/40=2.5%, 2/40=5%, 4/40=10%, 36/40=90%, None): exact parity with LegacyThreshold
+        // and private chunk 2 excluded everywhere.
+        let subsets: Vec<(&str, Option<HashSet<i64>>, &str)> = vec![
+            ("tiny", Some(HashSet::from([1, 2])), "eligible_direct_scan"),
+            (
+                "5pct",
+                Some(HashSet::from([2, 5, 10])),
+                "eligible_direct_scan",
+            ),
+            (
+                "10pct",
+                Some(HashSet::from([1, 2, 7, 13, 21])),
+                "eligible_direct_scan",
+            ),
+            ("90pct", Some((1..=36).collect()), "exact_int8_scan"),
+            ("unfiltered", None, "exact_int8_scan"),
+        ];
+        for (label, only, expected_strategy) in subsets {
+            let f = crate::records::Filters {
+                only,
+                ..Default::default()
+            };
+            let legacy = search_resolved_with_mode(
+                &c,
+                "alpha",
+                20,
+                20,
+                &f,
+                &recipes,
+                StrategyMode::LegacyThreshold,
+            )
+            .unwrap();
+            let adaptive = search_resolved_with_mode(
+                &c,
+                "alpha",
+                20,
+                20,
+                &f,
+                &recipes,
+                StrategyMode::Adaptive,
+            )
+            .unwrap();
+
+            assert_eq!(legacy["strategy"], "full_dense_scan", "{label}");
+            assert!(
+                legacy.get("strategy_decision").is_none(),
+                "{label}: legacy must not add strategy_decision"
+            );
+            assert_eq!(adaptive["strategy"], expected_strategy, "{label}");
+            assert_eq!(
+                adaptive["strategy_decision"]["strategy"], expected_strategy,
+                "{label}"
+            );
+            assert_eq!(
+                adaptive["results"], legacy["results"],
+                "{label}: results parity mismatch"
+            );
+            assert_eq!(
+                adaptive["records"], legacy["records"],
+                "{label}: records parity mismatch"
+            );
+            assert!(
+                !ids(&adaptive).contains(&2),
+                "{label}: private chunk 2 leaked"
+            );
+        }
+    }
+
+    /// Release benchmark for #734 comparing dense retrieval strategies across corpus sizes
+    /// (`1k`, `10k`, `50k`) and selectivities (`0%`, `1%`, `10%`, `100%`).
+    /// Run with:
+    /// `FOOTNOTE_RUN_BENCHES=1 cargo test --release --locked -p footnote-search semantic::search::tests::bench_ -- --ignored --nocapture`
+    #[test]
+    #[ignore]
+    fn bench_dense_strategy() {
+        use crate::semantic::cache::{Matrix, SigStore};
+        use crate::semantic::rabitq::RabitqIndex;
+
+        if std::env::var_os("FOOTNOTE_RUN_BENCHES").is_none() {
+            eprintln!("skipping bench_dense_strategy (set FOOTNOTE_RUN_BENCHES=1 to run)");
+            return;
+        }
+
+        const DIM: usize = 384;
+        const TOP_K: usize = 20;
+        const WARMUP: usize = 3;
+        const ITERS: usize = 15;
+        let simd = CpuSimdCaps::detect();
+        let avail_cpus = std::thread::available_parallelism().map_or(1, |p| p.get());
+
+        let stats = |samples: &[f64]| -> (f64, f64) {
+            let mut s = samples.to_vec();
+            s.sort_by(|a, b| a.total_cmp(b));
+            let p50 = s[s.len() / 2];
+            let p95_idx = ((s.len() as f64 * 0.95).ceil() as usize)
+                .saturating_sub(1)
+                .min(s.len() - 1);
+            (p50, s[p95_idx])
+        };
+
+        let mut rows_json = Vec::new();
+        for &n in &[1_000usize, 10_000usize, 50_000usize] {
+            let mut state = 0x7340_feed_cafe_beefu64 ^ ((n as u64) << 16);
+            let mut next_f64 = || -> f64 {
+                state = state
+                    .wrapping_mul(6364136223846793005)
+                    .wrapping_add(1442695040888963407);
+                ((state >> 11) as f64 / ((1u64 << 53) as f64)) * 2.0 - 1.0
+            };
+            let mut unit_vec = || -> Vec<f64> {
+                let mut v: Vec<f64> = (0..DIM).map(|_| next_f64()).collect();
+                let norm = v.iter().map(|x| x * x).sum::<f64>().sqrt().max(1e-12);
+                v.iter_mut().for_each(|x| *x /= norm);
+                v
+            };
+
+            let q = unit_vec();
+            let mut keys = Vec::with_capacity(n);
+            let mut sigs = SigStore::with_capacity(n);
+            let mut scale = Vec::with_capacity(n);
+            let mut q_data = Vec::with_capacity(n * DIM);
+            let mut rb_rows = Vec::with_capacity(n);
+            let shared_sig = "sig";
+
+            for i in 0..n {
+                let mut v = unit_vec();
+                // Plant a clear signal so top-k recall/parity comparisons are non-degenerate.
+                let w = ((n - i) as f64 / n as f64) * 0.45;
+                for (vi, &qi) in v.iter_mut().zip(&q) {
+                    *vi = *vi * (1.0 - w) + qi * w;
+                }
+                let norm = v.iter().map(|x| x * x).sum::<f64>().sqrt().max(1e-12);
+                v.iter_mut().for_each(|x| *x /= norm);
+                let blob = quantize(&v);
+                scale.push(f32::from_le_bytes(blob[..4].try_into().unwrap()));
+                q_data.extend(blob[4..].iter().map(|&b| b as i8));
+                keys.push((0u8, i as i64 + 1));
+                sigs.push(shared_sig);
+                rb_rows.push(((0u8, i as i64 + 1), v));
+            }
+
+            let sig_bytes = sigs.text.len() + sigs.ends.len() * std::mem::size_of::<usize>();
+            let matrix_bytes = n
+                * (DIM * std::mem::size_of::<i8>()
+                    + std::mem::size_of::<f32>()
+                    + std::mem::size_of::<(u8, i64)>())
+                + sig_bytes;
+            let mat = Arc::new(Matrix {
+                dim: DIM,
+                keys,
+                sigs,
+                scale,
+                q: q_data,
+            });
+            let rabitq = RabitqIndex::build_from_vectors(DIM, &rb_rows).unwrap();
+            let rabitq_bytes = rabitq.code_bytes() + n * std::mem::size_of::<(u8, i64)>();
+            drop(rb_rows);
+            let mats = [Arc::clone(&mat)];
+            let qvecs = [q.clone()];
+            let weights = [1.0];
+
+            for &sel_pct in &[0usize, 1, 10, 100] {
+                let elig_count = match sel_pct {
+                    0 => Some(0),
+                    100 => None,
+                    p => Some((n * p / 100).max(1)),
+                };
+                let elig_set: Option<HashSet<i64>> = elig_count.map(|cnt| {
+                    let Some(step) = n.checked_div(cnt).map(|s| s.max(1)) else {
+                        return HashSet::new();
+                    };
+                    // Evenly stride eligible IDs across the corpus.
+                    (0..cnt).map(|idx| ((idx * step) % n) as i64 + 1).collect()
+                });
+                let mut elig_keys: Vec<(u8, i64)> = elig_set
+                    .as_ref()
+                    .map(|s| s.iter().map(|&id| (0, id)).collect())
+                    .unwrap_or_default();
+                elig_keys.sort_unstable();
+                elig_keys.dedup();
+                let keep = |kind: &str, id: i64| {
+                    kind == "chunk" && elig_set.as_ref().is_none_or(|s| s.contains(&id))
+                };
+
+                let decision = select_dense_strategy(
+                    StrategyMode::Adaptive,
+                    &StrategyInputs {
+                        total_vectors: n,
+                        eligible_count: elig_count,
+                        model_count: 1,
+                        scan_limit: crate::semantic::SCAN_LIMIT,
+                        simd,
+                        has_rabitq: true,
+                    },
+                );
+
+                // Baseline: ExactInt8Scan
+                let t_cold = std::time::Instant::now();
+                let base_cold = Dense::scan_weighted(&mats, &qvecs, None, keep, &weights);
+                let exact_cold_ms = t_cold.elapsed().as_secs_f64() * 1000.0;
+                let base_top = base_cold.top(TOP_K);
+                for _ in 0..WARMUP {
+                    let d = Dense::scan_weighted(&mats, &qvecs, None, keep, &weights);
+                    std::hint::black_box(d.top(TOP_K));
+                }
+                let mut exact_samples = Vec::with_capacity(ITERS);
+                for _ in 0..ITERS {
+                    let t = std::time::Instant::now();
+                    let d = Dense::scan_weighted(&mats, &qvecs, None, keep, &weights);
+                    std::hint::black_box(d.top(TOP_K));
+                    exact_samples.push(t.elapsed().as_secs_f64() * 1000.0);
+                }
+                let (exact_p50, exact_p95) = stats(&exact_samples);
+
+                // EmptySkip (0%)
+                let empty_skip = if sel_pct == 0 {
+                    let t0 = std::time::Instant::now();
+                    let empty: Vec<(u8, i64)> = Vec::new();
+                    let cold_ms = t0.elapsed().as_secs_f64() * 1000.0;
+                    assert_eq!(base_top, empty);
+                    Some(json!({
+                        "cold_ms": cold_ms,
+                        "warm_p50_ms": 0.0,
+                        "warm_p95_ms": 0.0,
+                        "exact_top_k_parity": true,
+                        "recall_at_k": 1.0,
+                        "resident_bytes": 0
+                    }))
+                } else {
+                    None
+                };
+
+                // EligibleDirectScan (explicit eligible sets)
+                let direct_scan = if elig_set.is_some() {
+                    let t0 = std::time::Instant::now();
+                    let d_cold =
+                        Dense::direct_scan_weighted(&mats, &qvecs, None, &elig_keys, &weights);
+                    let cold_ms = t0.elapsed().as_secs_f64() * 1000.0;
+                    let d_top = d_cold.top(TOP_K);
+                    assert_eq!(
+                        d_top, base_top,
+                        "direct scan parity failed at n={n} sel={sel_pct}%"
+                    );
+                    for _ in 0..WARMUP {
+                        let d =
+                            Dense::direct_scan_weighted(&mats, &qvecs, None, &elig_keys, &weights);
+                        std::hint::black_box(d.top(TOP_K));
+                    }
+                    let mut samples = Vec::with_capacity(ITERS);
+                    for _ in 0..ITERS {
+                        let t = std::time::Instant::now();
+                        let d =
+                            Dense::direct_scan_weighted(&mats, &qvecs, None, &elig_keys, &weights);
+                        std::hint::black_box(d.top(TOP_K));
+                        samples.push(t.elapsed().as_secs_f64() * 1000.0);
+                    }
+                    let (p50, p95) = stats(&samples);
+                    let working_bytes = elig_keys.len()
+                        * (std::mem::size_of::<(u8, i64)>() + std::mem::size_of::<f32>() * 2);
+                    Some(json!({
+                        "cold_ms": cold_ms,
+                        "warm_p50_ms": p50,
+                        "warm_p95_ms": p95,
+                        "exact_top_k_parity": true,
+                        "recall_at_k": 1.0,
+                        "resident_bytes": matrix_bytes,
+                        "working_bytes": working_bytes
+                    }))
+                } else {
+                    None
+                };
+
+                // RabitqRerank (1-bit POPCNT prefilter + exact int8 rerank)
+                let rerank_top_m = super::SHORTLIST;
+                let run_rabitq = || {
+                    let cand_keys = rabitq.top_m(&q, rerank_top_m, &keep).unwrap();
+                    let mut sorted = cand_keys;
+                    sorted.sort_unstable();
+                    sorted.dedup();
+                    Dense::direct_scan_weighted(&mats, &qvecs, None, &sorted, &weights)
+                };
+                let t0 = std::time::Instant::now();
+                let rb_cold = run_rabitq();
+                let rb_cold_ms = t0.elapsed().as_secs_f64() * 1000.0;
+                let rb_top = rb_cold.top(TOP_K);
+                let base_set: HashSet<(u8, i64)> = base_top.iter().copied().collect();
+                let hits = rb_top.iter().filter(|k| base_set.contains(k)).count();
+                let recall = if base_top.is_empty() {
+                    1.0
+                } else {
+                    hits as f64 / base_top.len() as f64
+                };
+                let rb_exact = rb_top == base_top;
+                for _ in 0..WARMUP {
+                    let d = run_rabitq();
+                    std::hint::black_box(d.top(TOP_K));
+                }
+                let mut rb_samples = Vec::with_capacity(ITERS);
+                for _ in 0..ITERS {
+                    let t = std::time::Instant::now();
+                    let d = run_rabitq();
+                    std::hint::black_box(d.top(TOP_K));
+                    rb_samples.push(t.elapsed().as_secs_f64() * 1000.0);
+                }
+                let (rb_p50, rb_p95) = stats(&rb_samples);
+
+                println!(
+                    "BENCH n={n} sel={sel_pct}% selected={} exact_p50={exact_p50:.3}ms exact_p95={exact_p95:.3}ms rb_p50={rb_p50:.3}ms rb_recall={recall:.3}",
+                    decision.strategy.as_str()
+                );
+
+                rows_json.push(json!({
+                    "corpus_vectors": n,
+                    "selectivity_pct": sel_pct,
+                    "eligible_count": elig_count,
+                    "strategy_decision": decision,
+                    "exact_int8_scan": {
+                        "cold_ms": exact_cold_ms,
+                        "warm_p50_ms": exact_p50,
+                        "warm_p95_ms": exact_p95,
+                        "exact_top_k_parity": true,
+                        "recall_at_k": 1.0,
+                        "resident_bytes": matrix_bytes
+                    },
+                    "empty_skip": empty_skip,
+                    "eligible_direct_scan": direct_scan,
+                    "rabitq_rerank": {
+                        "cold_ms": rb_cold_ms,
+                        "warm_p50_ms": rb_p50,
+                        "warm_p95_ms": rb_p95,
+                        "exact_top_k_parity": rb_exact,
+                        "recall_at_k": recall,
+                        "resident_bytes": rabitq_bytes + matrix_bytes,
+                        "rabitq_index_bytes": rabitq_bytes
+                    }
+                }));
+            }
+        }
+
+        let report = json!({
+            "issue": 734,
+            "benchmark": "bench_dense_strategy",
+            "profile": "release",
+            "dimension": DIM,
+            "top_k": TOP_K,
+            "warmup": WARMUP,
+            "iterations": ITERS,
+            "scan_limit": crate::semantic::SCAN_LIMIT,
+            "cpu_simd_tier": simd.as_str(),
+            "available_cpus": avail_cpus,
+            "os": std::env::consts::OS,
+            "arch": std::env::consts::ARCH,
+            "hnsw_status": "declined: persistent index migration and build/storage non-goals (#734)",
+            "scope_note": "Single-host synthetic measurement only. Do not infer these timings as cross-machine crossover points.",
+            "cases": rows_json
+        });
+
+        let out_path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../docs/benchmarks/search-734-dense-strategy.json");
+        std::fs::create_dir_all(out_path.parent().unwrap()).unwrap();
+        std::fs::write(
+            &out_path,
+            serde_json::to_string_pretty(&report).unwrap() + "\n",
+        )
+        .unwrap();
+        println!("WROTE {}", out_path.display());
     }
 }
