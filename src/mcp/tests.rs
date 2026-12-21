@@ -515,7 +515,7 @@ fn recall_and_get_record_the_same_shown_memories() {
     let from_get_record = shown_hits(
         &c,
         "alpha",
-        [&record_by_id(&c, public, Some("alpha"), None).unwrap()],
+        [&record_by_id(&c, public, Some("alpha"), None, None).unwrap()],
     );
     assert_eq!(from_recall.len(), 1, "{recalled}");
     assert_eq!(from_recall, from_get);
@@ -1683,7 +1683,7 @@ fn record_reads_use_only_the_session_root() {
         c.last_insert_rowid()
     };
     let freshness = |id: i64, m: &SessionMeta| -> String {
-        record_by_id(&c, id, None, m.evidence_allowlist()).unwrap()["evidence_freshness"]
+        record_by_id(&c, id, None, None, m.evidence_allowlist()).unwrap()["evidence_freshness"]
             .as_str()
             .unwrap()
             .to_string()
@@ -2418,4 +2418,150 @@ fn resolve_mcp_root_uses_arg_or_session_root_and_rejects_missing() {
     assert_eq!(from_arg, from_session);
     assert!(resolve_mcp_root(&json!({}), None).is_err());
     assert!(resolve_mcp_root(&json!({"root": "a".repeat(513)}), Some(&root)).is_err());
+}
+
+#[cfg(feature = "memory")]
+#[test]
+fn footnote_get_enforces_handoff_thread_on_both_read_paths() {
+    let dir = tempfile::tempdir().unwrap();
+    let repo = dir.path().join("repo");
+    std::fs::create_dir(&repo).unwrap();
+    let cwd = repo.to_string_lossy().to_string();
+    let db = dir.path().join("memory.db");
+    let mut conn = crate::app::open(&db, true).unwrap();
+    let project = "alpha";
+    let key_a = crate::hook::handoff_key(
+        &cwd,
+        crate::hook::handoff_context_of(&cwd),
+        Some("thread-a"),
+    );
+    assert!(key_a.is_some());
+    let saved = crate::memory::remember_in_context(
+        &mut conn,
+        &json!([{
+            "kind": "session",
+            "scope": project,
+            "text": "Thread A handoff secret state.",
+            "observed_at": time::OffsetDateTime::now_utc().date().to_string(),
+            "tags": ["handoff"]
+        }]),
+        &[],
+        "mcp",
+        Some(project),
+        key_a.as_deref(),
+    )
+    .unwrap();
+    let handoff_id = saved["stored"][0]["id"].as_i64().unwrap();
+
+    // Global session note must never be readable by id from any project.
+    conn.execute(
+        "INSERT INTO sources(root,path,sha256,revision,status,extractor) VALUES('memory:global','memory:global-sess-804','abc804',1,'indexed','memory-v1')",
+        [],
+    )
+    .unwrap();
+    let g_src = conn.last_insert_rowid();
+    conn.execute(
+        "INSERT INTO memories VALUES(?1,'session','global','2026-01-01',NULL,NULL)",
+        [g_src],
+    )
+    .unwrap();
+    footnote_search::store::add_chunk(
+        &conn,
+        g_src,
+        "session · global · 2026-01-01",
+        None,
+        1,
+        "old global session 804",
+        "",
+    )
+    .unwrap();
+    let global_id = conn.last_insert_rowid();
+    drop(conn);
+
+    let shared = Shared::new(&db, None, None);
+    let meta_for = |proj: &str, thread: Option<&str>| SessionMeta {
+        project: Some(proj.into()),
+        root: Some(repo.clone()),
+        handoff_thread: thread.map(str::to_string),
+        ..Default::default()
+    };
+
+    let meta_a = meta_for(project, Some("thread-a"));
+    let meta_b = meta_for(project, Some("thread-b"));
+    let meta_none = meta_for(project, None);
+    let meta_other_proj = meta_for("beta", Some("thread-a"));
+
+    // Matching thread reads successfully on all three entrypoints.
+    assert_eq!(
+        get_tool(
+            &db,
+            &json!({"id": handoff_id, "kind": "chunk", "verbose": true}),
+            &meta_a,
+        )
+        .unwrap()["id"],
+        handoff_id
+    );
+    assert_eq!(
+        get_tool(
+            &db,
+            &json!({"id": handoff_id, "kind": "record", "verbose": true}),
+            &meta_a,
+        )
+        .unwrap()["id"],
+        handoff_id
+    );
+    assert_eq!(
+        dispatch(
+            &shared,
+            "footnote_get_record",
+            &json!({"id": handoff_id}),
+            &meta_a,
+        )
+        .unwrap()["id"],
+        handoff_id
+    );
+
+    // Other thread, missing thread, and other project all report not found on all three paths.
+    for denied in [&meta_b, &meta_none, &meta_other_proj] {
+        for kind in ["chunk", "record"] {
+            let err = get_tool(&db, &json!({"id": handoff_id, "kind": kind}), denied).unwrap_err();
+            assert!(
+                err.to_string().contains("not found"),
+                "expected not found for kind={kind}, got: {err}"
+            );
+        }
+        let err = dispatch(
+            &shared,
+            "footnote_get_record",
+            &json!({"id": handoff_id}),
+            denied,
+        )
+        .unwrap_err();
+        assert!(
+            err.to_string().contains("not found"),
+            "expected not found for footnote_get_record, got: {err}"
+        );
+    }
+
+    // Global session note is denied on both chunk and record paths from any project.
+    for viewer in [&meta_a, &meta_other_proj] {
+        for kind in ["chunk", "record"] {
+            let err = get_tool(&db, &json!({"id": global_id, "kind": kind}), viewer).unwrap_err();
+            assert!(
+                err.to_string().contains("not found"),
+                "expected not found for global session kind={kind}, got: {err}"
+            );
+        }
+        let err = dispatch(
+            &shared,
+            "footnote_get_record",
+            &json!({"id": global_id}),
+            viewer,
+        )
+        .unwrap_err();
+        assert!(
+            err.to_string().contains("not found"),
+            "expected not found for global session footnote_get_record, got: {err}"
+        );
+    }
 }

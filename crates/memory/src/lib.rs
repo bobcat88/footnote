@@ -167,7 +167,7 @@ pub use recurrence::*;
 pub use rescope::*;
 use scope::{ScopeFilter, live_where, rows_where};
 use sensitive::sensitive_content_reason;
-pub use store_ops::agent_can_read;
+pub use store_ops::{agent_can_read, agent_can_read_in_context};
 use store_ops::{
     agent_memory_source, chunk_of, live_memory_source, memory_source, reindex, retire,
     source_status,
