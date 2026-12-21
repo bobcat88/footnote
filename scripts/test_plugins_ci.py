@@ -57,7 +57,7 @@ class PinnedGpuHashTest(unittest.TestCase):
         return i
 
     def test_the_engine_reads_the_variable_ci_sets(self) -> None:
-        for path in (ROOT / "src" / "plugins.rs", ROOT / "crates" / "search" / "src" / "device.rs"):
+        for path in (ROOT / "src" / "plugins" / "spec.rs", ROOT / "crates" / "search" / "src" / "device.rs"):
             self.assertIn(f'option_env!("{PIN_VAR}")', path.read_text(encoding="utf-8"), path)
 
     def test_the_hash_is_pinned_then_the_engine_rebuilt(self) -> None:
@@ -99,9 +99,9 @@ class PinnedGpuHashTest(unittest.TestCase):
         self.index("ggml_backend_init", verify)
 
     def test_the_probe_receipt_has_every_receipt_field(self) -> None:
-        plugins = (ROOT / "src" / "plugins.rs").read_text(encoding="utf-8")
+        plugins = (ROOT / "src" / "plugins" / "receipt.rs").read_text(encoding="utf-8")
         body = re.search(r"pub struct Receipt \{(.*?)\n\}", plugins, re.S)
-        self.assertIsNotNone(body, "no Receipt in src/plugins.rs")
+        self.assertIsNotNone(body, "no Receipt in src/plugins/receipt.rs")
         fields = set(re.findall(r"pub (\w+):", body.group(1)))
         start = self.index("[ordered]@{")
         block = self.job[start : self.index("ConvertTo-Json", start)]
@@ -251,7 +251,7 @@ class LangCppReleaseTest(unittest.TestCase):
         self.assertIn("crates/lang-cpp/Cargo.toml", deps)
 
     def test_rust_lang_cpp_asset_covers_x86_64_and_aarch64(self) -> None:
-        for rel in ("crates/code/src/ts/cpp_plugin.rs", "src/plugins.rs"):
+        for rel in ("crates/code/src/ts/cpp_plugin.rs", "src/plugins/spec.rs"):
             text = (ROOT / rel).read_text(encoding="utf-8")
             for asset in (
                 "footnote-lang-cpp-x86_64-pc-windows-msvc.dll",

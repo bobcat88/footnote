@@ -181,27 +181,12 @@ pub fn gpu_backend() -> Option<PathBuf> {
 
 /// Where `footnote gpu enable` records the module's verified SHA-256 (#482): the module's path with `.sha256` appended.
 pub fn gpu_module_hash_path(module: &Path) -> PathBuf {
-    let mut name = module.as_os_str().to_owned();
-    name.push(".sha256");
-    PathBuf::from(name)
+    footnote_core::plugin_verify::hash_sidecar_path(module)
 }
 
 /// The SHA-256 recorded beside `module`, when the sidecar is a plain file holding 64 hex digits.
 pub fn recorded_gpu_module_hash(module: &Path) -> Option<String> {
-    use std::io::Read as _;
-    let sidecar = gpu_module_hash_path(module);
-    footnote_core::no_links(&sidecar).ok()?;
-    if !std::fs::symlink_metadata(&sidecar).ok()?.is_file() {
-        return None;
-    }
-    let mut raw = String::new();
-    std::fs::File::open(&sidecar)
-        .ok()?
-        .take(256)
-        .read_to_string(&mut raw)
-        .ok()?;
-    let hex = raw.split_whitespace().next()?.to_ascii_lowercase();
-    (hex.len() == 64 && hex.bytes().all(|b| b.is_ascii_hexdigit())).then_some(hex)
+    footnote_core::plugin_verify::read_hash_sidecar(module)
 }
 
 /// The receipt's size and write time, so an edited receipt is checked again.

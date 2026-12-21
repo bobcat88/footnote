@@ -16,6 +16,9 @@ use std::time::SystemTime;
 /// Largest `installed.json` receipt read before loading a plugin.
 pub const MAX_RECEIPT_BYTES: u64 = 64 * 1024;
 
+/// Largest `.sha256` sidecar file read beside a plugin library.
+pub const MAX_HASH_SIDECAR_BYTES: u64 = 256;
+
 /// This build's platform identifier, as release assets and plugin receipts name it.
 #[must_use]
 pub const fn current_platform() -> &'static str {
@@ -58,6 +61,84 @@ pub fn checked_receipt_path(state: &Path, plugin_id: &str) -> Result<PathBuf> {
 #[must_use]
 pub fn is_valid_sha256(hex: &str) -> bool {
     hex.len() == 64 && hex.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
+/// Path to the SHA-256 sidecar recorded beside a plugin library: `path` with `.sha256` appended.
+#[must_use]
+pub fn hash_sidecar_path(path: &Path) -> PathBuf {
+    let mut name = path.as_os_str().to_owned();
+    name.push(".sha256");
+    PathBuf::from(name)
+}
+
+/// Read the SHA-256 sidecar beside `path` when it has no symlink segments, is a regular file,
+/// and its first whitespace-delimited token (within [`MAX_HASH_SIDECAR_BYTES`]) is 64 ASCII hex digits.
+#[must_use]
+pub fn read_hash_sidecar(path: &Path) -> Option<String> {
+    let sidecar = hash_sidecar_path(path);
+    crate::no_links(&sidecar).ok()?;
+    if !std::fs::symlink_metadata(&sidecar).ok()?.is_file() {
+        return None;
+    }
+    let mut raw = String::new();
+    std::fs::File::open(&sidecar)
+        .ok()?
+        .take(MAX_HASH_SIDECAR_BYTES)
+        .read_to_string(&mut raw)
+        .ok()?;
+    let hex = raw.split_whitespace().next()?.to_ascii_lowercase();
+    is_valid_sha256(&hex).then_some(hex)
+}
+
+/// Atomically write `sha256` (with a trailing newline) to `hash_sidecar_path(path)` through a private `.part` file.
+pub fn write_hash_sidecar(path: &Path, sha256: &str) -> Result<()> {
+    use std::io::Write as _;
+    ensure!(
+        is_valid_sha256(sha256),
+        "SHA-256 sidecar value for {} is not 64 hex digits",
+        path.display()
+    );
+    let sidecar = hash_sidecar_path(path);
+    crate::no_links(&sidecar)?;
+    let mut tmp = sidecar.as_os_str().to_owned();
+    tmp.push(".part");
+    let tmp = PathBuf::from(tmp);
+    let _ = std::fs::remove_file(&tmp);
+    let res = (|| -> Result<()> {
+        let mut f = crate::state::create_private_file_new(&tmp)?;
+        f.write_all(format!("{sha256}\n").as_bytes())?;
+        f.sync_all()?;
+        drop(f);
+        std::fs::rename(&tmp, &sidecar)
+            .with_context(|| format!("could not record {}", sidecar.display()))
+    })();
+    if res.is_err() {
+        let _ = std::fs::remove_file(&tmp);
+    }
+    res
+}
+
+/// Remove `path`'s `.sha256` sidecar and any half-written `.part` copy of it (best effort).
+pub fn remove_hash_sidecar(path: &Path) {
+    let sidecar = hash_sidecar_path(path);
+    let mut part = sidecar.as_os_str().to_owned();
+    part.push(".part");
+    let _ = std::fs::remove_file(PathBuf::from(part));
+    let _ = std::fs::remove_file(sidecar);
+}
+
+/// Returns `true` when `name` matches a shared library name for a target with `dll_suffix`
+/// (case-insensitively), and also matches `.so` / `.so.*` when `is_unix` is `true`.
+#[must_use]
+pub fn is_shared_lib_name(name: &str, dll_suffix: &str, is_unix: bool) -> bool {
+    let lower = name.to_ascii_lowercase();
+    lower.ends_with(dll_suffix) || (is_unix && (lower.ends_with(".so") || lower.contains(".so.")))
+}
+
+/// [`is_shared_lib_name`] for the host target's `DLL_SUFFIX` and Unix status.
+#[must_use]
+pub fn is_host_shared_lib_name(name: &str) -> bool {
+    is_shared_lib_name(name, std::env::consts::DLL_SUFFIX, cfg!(unix))
 }
 
 /// Why company policy refused a plugin. Both variants must fail closed.
@@ -558,5 +639,53 @@ mod tests {
             format!("{err:#}").contains("symlinks/reparse points"),
             "{err:#}"
         );
+    }
+
+    #[test]
+    fn hash_sidecar_roundtrip_validation_and_removal() {
+        let tmp = tempdir().unwrap();
+        let lib = tmp.path().join("demo.dll");
+        fs::write(&lib, b"bytes").unwrap();
+        let sha = crate::hash(b"bytes");
+        assert_eq!(hash_sidecar_path(&lib), tmp.path().join("demo.dll.sha256"));
+        assert_eq!(read_hash_sidecar(&lib), None);
+
+        assert!(write_hash_sidecar(&lib, "not-a-sha").is_err());
+        write_hash_sidecar(&lib, &sha.to_ascii_uppercase()).unwrap();
+        assert_eq!(read_hash_sidecar(&lib).as_deref(), Some(sha.as_str()));
+
+        let sidecar = hash_sidecar_path(&lib);
+        let part = tmp.path().join("demo.dll.sha256.part");
+        fs::write(&part, b"partial").unwrap();
+        remove_hash_sidecar(&lib);
+        assert!(!sidecar.exists());
+        assert!(!part.exists());
+
+        // Oversized sidecar whose valid hex sits past the 256-byte cap is rejected.
+        let padded = format!("{} {sha}", " ".repeat(260));
+        fs::write(&sidecar, padded).unwrap();
+        assert_eq!(read_hash_sidecar(&lib), None);
+
+        // Directory sidecar is rejected.
+        fs::remove_file(&sidecar).unwrap();
+        fs::create_dir(&sidecar).unwrap();
+        assert_eq!(read_hash_sidecar(&lib), None);
+    }
+
+    #[test]
+    fn shared_lib_name_matches_expected_suffixes_per_platform() {
+        assert!(is_shared_lib_name("libggml-cpu-evil.so", ".dylib", true));
+        assert!(is_shared_lib_name("libggml-cpu-evil.so.0", ".dylib", true));
+        assert!(is_shared_lib_name("libggml-cpu-evil.dylib", ".dylib", true));
+        assert!(is_shared_lib_name("ggml-cpu-evil.DLL", ".dll", false));
+        assert!(!is_shared_lib_name("libggml-cpu-evil.so", ".dll", false));
+        assert!(!is_shared_lib_name("libggml-cpu-evil.so.0", ".dll", false));
+        assert!(is_shared_lib_name("libggml-cpu-evil.so", ".dll", true));
+        assert!(is_shared_lib_name("libggml-cpu-evil.so.0", ".dll", true));
+        assert!(!is_shared_lib_name("installed.json", ".dylib", true));
+        assert!(is_host_shared_lib_name(&format!(
+            "DEMO{}",
+            std::env::consts::DLL_SUFFIX.to_ascii_uppercase()
+        )));
     }
 }
