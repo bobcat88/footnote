@@ -1,0 +1,160 @@
+{
+  "build_profile": "release",
+  "cells": [
+    {
+      "baseline_matrix_verified": {
+        "cold": {
+          "count": 15,
+          "max_ms": 8.8586,
+          "mean_ms": 2.358,
+          "min_ms": 1.7618,
+          "p50_ms": 1.8844,
+          "p95_ms": 8.8586
+        },
+        "warm": {
+          "count": 200,
+          "max_ms": 0.0163,
+          "mean_ms": 0.008,
+          "min_ms": 0.0071,
+          "p50_ms": 0.0074,
+          "p95_ms": 0.0078
+        }
+      },
+      "corpus": {
+        "dimension": 384,
+        "matrix_rows_public": 1000,
+        "personal_chunks": 50,
+        "public_chunks": 950,
+        "records": 50,
+        "stale_pct": 2,
+        "total_chunks": 1000
+      },
+      "resident_snapshot": {
+        "breakdown_bytes": {
+          "eligible_chunk_ids": 16128,
+          "matrix": 501136,
+          "verified": 17652
+        },
+        "cold_build": {
+          "count": 15,
+          "max_ms": 2.7058,
+          "mean_ms": 2.285,
+          "min_ms": 2.1541,
+          "p50_ms": 2.2512,
+          "p95_ms": 2.7058
+        },
+        "estimated_bytes": 527430,
+        "estimated_mib": 0.503,
+        "invalidation_rebuild_same_conn": {
+          "count": 10,
+          "max_ms": 2.5955,
+          "mean_ms": 2.444,
+          "min_ms": 2.2605,
+          "p50_ms": 2.4939,
+          "p95_ms": 2.5955
+        },
+        "invalidation_rebuild_separate_conn": {
+          "count": 10,
+          "max_ms": 3.2034,
+          "mean_ms": 2.958,
+          "min_ms": 2.81,
+          "p50_ms": 2.9321,
+          "p95_ms": 3.2034
+        },
+        "warm_lookup": {
+          "count": 200,
+          "max_ms": 0.2456,
+          "mean_ms": 0.029,
+          "min_ms": 0.0248,
+          "p50_ms": 0.0256,
+          "p95_ms": 0.0432
+        }
+      }
+    },
+    {
+      "baseline_matrix_verified": {
+        "cold": {
+          "count": 7,
+          "max_ms": 20.9513,
+          "mean_ms": 18.551,
+          "min_ms": 17.4696,
+          "p50_ms": 18.1637,
+          "p95_ms": 20.9513
+        },
+        "warm": {
+          "count": 200,
+          "max_ms": 0.0358,
+          "mean_ms": 0.008,
+          "min_ms": 0.0072,
+          "p50_ms": 0.0074,
+          "p95_ms": 0.0088
+        }
+      },
+      "corpus": {
+        "dimension": 384,
+        "matrix_rows_public": 9700,
+        "personal_chunks": 500,
+        "public_chunks": 9500,
+        "records": 200,
+        "stale_pct": 2,
+        "total_chunks": 10000
+      },
+      "resident_snapshot": {
+        "breakdown_bytes": {
+          "eligible_chunk_ids": 129024,
+          "matrix": 4647688,
+          "verified": 140750
+        },
+        "cold_build": {
+          "count": 7,
+          "max_ms": 20.4238,
+          "mean_ms": 20.149,
+          "min_ms": 19.7758,
+          "p50_ms": 20.1152,
+          "p95_ms": 20.4238
+        },
+        "estimated_bytes": 4914108,
+        "estimated_mib": 4.686,
+        "invalidation_rebuild_same_conn": {
+          "count": 5,
+          "max_ms": 20.7824,
+          "mean_ms": 20.465,
+          "min_ms": 20.1416,
+          "p50_ms": 20.4466,
+          "p95_ms": 20.7824
+        },
+        "invalidation_rebuild_separate_conn": {
+          "count": 5,
+          "max_ms": 24.1784,
+          "mean_ms": 23.396,
+          "min_ms": 22.825,
+          "p50_ms": 23.4061,
+          "p95_ms": 24.1784
+        },
+        "warm_lookup": {
+          "count": 200,
+          "max_ms": 0.1075,
+          "mean_ms": 0.027,
+          "min_ms": 0.0246,
+          "p50_ms": 0.0254,
+          "p95_ms": 0.0335
+        }
+      }
+    }
+  ],
+  "config": {
+    "bench_max_bytes": 268435456,
+    "bench_max_entries": 8,
+    "default_enabled": false,
+    "dimension": 384,
+    "personal_pct": 5,
+    "stale_pct": 2
+  },
+  "hardware": {
+    "arch": "x86_64",
+    "avx2": true,
+    "logical_cpus": 24,
+    "os": "windows"
+  },
+  "issue": 733
+}
