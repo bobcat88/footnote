@@ -113,3 +113,71 @@ fn rehash_reads_every_file_and_catches_a_rewrite_with_its_old_time_restored() {
         .unwrap();
     assert_eq!(hit, 1, "the new text is searchable");
 }
+
+#[test]
+fn rejected_rescan_preserves_existing_sources_and_search_results() {
+    let t = tempfile::tempdir_in(
+        std::env::var("TMPDIR").unwrap_or_else(|_| std::env::temp_dir().to_string_lossy().into()),
+    )
+    .unwrap();
+    let root = t.path().join("notes");
+    fs::create_dir(&root).unwrap();
+    let a = root.join("a.md");
+    fs::write(&a, "# Alpha\nunique_sentinel_alpha\n").unwrap();
+    let b = root.join("b.md");
+    fs::write(&b, "# Beta\nunique_sentinel_beta\n").unwrap();
+    let r = root.to_str().unwrap();
+    let db = t.path().join("k.db");
+
+    let first = report(&db, r, &[]);
+    assert_eq!(first["indexed"], 2, "{first}");
+
+    let count_sources = || {
+        let c = rusqlite::Connection::open(&db).unwrap();
+        c.query_row("SELECT count(*) FROM sources", [], |r| r.get::<_, i64>(0))
+            .unwrap()
+    };
+    let search = |query: &str| {
+        let out = common::cli_cmd_for_db(&db)
+            .args(["search", query])
+            .assert()
+            .success()
+            .get_output()
+            .stdout
+            .clone();
+        String::from_utf8_lossy(&out).to_string()
+    };
+
+    assert_eq!(count_sources(), 2);
+    assert!(search("unique_sentinel_alpha").contains("unique_sentinel_alpha"));
+
+    // Exceed file count limit on a second scan (adds a third file).
+    fs::write(root.join("c.md"), "# Gamma\nunique_sentinel_gamma\n").unwrap();
+    let out = index(&db, r, &["--max-files", "2"])
+        .failure()
+        .get_output()
+        .stdout
+        .clone();
+    assert!(String::from_utf8_lossy(&out).contains("--max-files"));
+    assert_eq!(
+        count_sources(),
+        2,
+        "rejected file-limit rescan must keep existing sources"
+    );
+    assert!(search("unique_sentinel_alpha").contains("unique_sentinel_alpha"));
+    assert!(!search("unique_sentinel_gamma").contains("unique_sentinel_gamma"));
+
+    // Exceed byte limit on a second scan.
+    let out = index(&db, r, &["--max-mib", "0"])
+        .failure()
+        .get_output()
+        .stdout
+        .clone();
+    assert!(String::from_utf8_lossy(&out).contains("--max-mib"));
+    assert_eq!(
+        count_sources(),
+        2,
+        "rejected byte-limit rescan must keep existing sources"
+    );
+    assert!(search("unique_sentinel_beta").contains("unique_sentinel_beta"));
+}

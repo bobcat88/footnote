@@ -633,29 +633,10 @@ fn collect_work_items(
         let path = e.path().to_string_lossy().to_string();
         let now = stamp(&meta);
         let old = known.remove(&path);
-        if let Some(k) = &old
-            && is_current_extractor(&ext, &k.extractor)
-            && stat_trusted(config.scan, now, k.recorded, k.id, config.next_run)
-        {
-            seen.insert(path);
-            if seen.len() > config.max_files {
-                bail!(
-                    "index file limit exceeded ({}); raise it with --max-files",
-                    config.max_files
-                );
-            }
-            total_bytes += meta.len();
-            limit_bytes += meta.len();
-            progress(seen.len() as u64, total_bytes);
-            if limit_bytes > config.max_bytes {
-                bail!(
-                    "index scan byte limit exceeded ({} MiB); raise it with --max-mib",
-                    config.max_mib
-                );
-            }
-            unchanged += 1;
-            continue;
-        }
+        let is_unchanged = old.as_ref().is_some_and(|k| {
+            is_current_extractor(&ext, &k.extractor)
+                && stat_trusted(config.scan, now, k.recorded, k.id, config.next_run)
+        });
         seen.insert(path.clone());
         if seen.len() > config.max_files {
             bail!(
@@ -663,12 +644,20 @@ fn collect_work_items(
                 config.max_files
             );
         }
+        if is_unchanged {
+            total_bytes += meta.len();
+            progress(seen.len() as u64, total_bytes);
+        }
         limit_bytes += meta.len();
         if limit_bytes > config.max_bytes {
             bail!(
                 "index scan byte limit exceeded ({} MiB); raise it with --max-mib",
                 config.max_mib
             );
+        }
+        if is_unchanged {
+            unchanged += 1;
+            continue;
         }
         work_items.push(WorkItem {
             path,
