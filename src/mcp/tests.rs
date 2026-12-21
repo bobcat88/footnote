@@ -1083,6 +1083,35 @@ fn server_discover_probe_gets_legacy_answer_not_failed_step() {
 }
 
 #[test]
+fn tool_is_error_does_not_fail_outer_tools_call_span() {
+    let call = json!({"jsonrpc": "2.0", "id": 7, "method": "tools/call", "params": {"name": "footnote_get", "arguments": {"id": 9999}}});
+    let tool_err = json!({
+        "jsonrpc": "2.0",
+        "id": 7,
+        "result": {"content": [{"type": "text", "text": "error: not found"}], "isError": true}
+    });
+    assert!(response_ok(&tool_err));
+    assert!(span_ok(&call, &tool_err));
+
+    // Protocol/transport JSON-RPC errors still mark the outer span as failed.
+    let rpc_err = rpc_error(json!(7), -32603, "internal error");
+    assert!(!response_ok(&rpc_err));
+    assert!(!span_ok(&call, &rpc_err));
+}
+
+#[test]
+fn classify_tool_error_separates_client_and_internal_errors() {
+    assert_eq!(classify_tool_error("memory 999 not found"), "not_found");
+    assert_eq!(
+        classify_tool_error("missing required field: body"),
+        "invalid_input"
+    );
+    assert_eq!(classify_tool_error("unknown tool: foo"), "invalid_input");
+    assert_eq!(classify_tool_error("database is locked"), "internal");
+    assert_eq!(classify_tool_error("I/O error writing index"), "internal");
+}
+
+#[test]
 fn footnote_route_returns_advisory_and_logs_without_raw_task() {
     let t = tempfile::tempdir().unwrap();
     let audit_path = t.path().join("audit.jsonl");

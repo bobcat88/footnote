@@ -221,17 +221,25 @@ impl Span {
         }
     }
     pub fn finish(mut self, ok: bool) {
-        self.record(ok);
+        self.record(ok, None);
     }
-    fn record(&mut self, ok: bool) {
+    pub fn finish_err(mut self, err_kind: &str) {
+        self.record(false, Some(err_kind));
+    }
+    fn record(&mut self, ok: bool, err_kind: Option<&str>) {
         self.done = true;
-        write(json!({"span": std::mem::take(&mut self.name), "ms": elapsed_ms(self.at), "ok": ok}));
+        let mut line =
+            json!({"span": std::mem::take(&mut self.name), "ms": elapsed_ms(self.at), "ok": ok});
+        if let Some(kind) = err_kind {
+            line["err_kind"] = Value::String(kind.to_string());
+        }
+        write(line);
     }
 }
 impl Drop for Span {
     fn drop(&mut self) {
         if !self.done {
-            self.record(false);
+            self.record(false, None);
         }
     }
 }
@@ -319,7 +327,7 @@ impl<'de> serde::Deserialize<'de> for Key {
                 f.write_str("a key")
             }
             fn visit_str<E>(self, v: &str) -> Result<Key, E> {
-                let names = ["pid", "t", "ms", "ok", "start", "span"];
+                let names = ["pid", "t", "ms", "ok", "start", "span", "err_kind"];
                 Ok(Key(names.into_iter().find(|n| *n == v)))
             }
         }
@@ -336,6 +344,7 @@ struct Row<'a> {
     ok: Lax<'a>,
     start: Lax<'a>,
     span: Lax<'a>,
+    err_kind: Lax<'a>,
 }
 impl<'de> serde::Deserialize<'de> for Row<'de> {
     fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
@@ -356,6 +365,7 @@ impl<'de> serde::Deserialize<'de> for Row<'de> {
                         Some("ok") => row.ok = a.next_value()?,
                         Some("start") => row.start = a.next_value()?,
                         Some("span") => row.span = a.next_value()?,
+                        Some("err_kind") => row.err_kind = a.next_value()?,
                         _ => {
                             a.next_value::<IgnoredAny>()?;
                         }
@@ -525,7 +535,7 @@ impl Failing {
             None => self.steps.entry(name.to_string()).or_default(),
         };
         e.0 += 1;
-        if row.ok.b == Some(false) {
+        if row.ok.b == Some(false) && !is_client_error(row.err_kind.s.as_deref()) {
             e.1 += 1;
             e.2 = e.2.max(t);
         }
@@ -542,6 +552,13 @@ impl Failing {
         out.sort_by_key(|v| std::cmp::Reverse(v["failed"].as_u64().unwrap_or(0)));
         out
     }
+}
+
+fn is_client_error(err_kind: Option<&str>) -> bool {
+    matches!(
+        err_kind,
+        Some("invalid_input" | "not_found" | "client_error")
+    )
 }
 
 /// Steps that failed at least `min` times since `now_ms - window_ms`: name, failures, runs, last failure. Most failures first.
@@ -627,6 +644,29 @@ mod tests {
             out,
             vec![json!({"step": "hook.embed", "failed": 5, "runs": 6, "last_failure": now})]
         );
+    }
+
+    #[test]
+    fn client_error_kinds_are_excluded_from_failing_while_internal_and_legacy_count() {
+        let now = 10 * FAILING_WINDOW_MS;
+        let row_kind = |span: &str, t: u64, kind: &str| {
+            json!({"span": span, "t": t, "pid": 1, "ms": 1.0, "ok": false, "err_kind": kind})
+                .to_string()
+        };
+        let mut lines = Vec::new();
+        // Client validation/not_found rejections must not trigger failing.
+        lines.extend((0..4).map(|i| row_kind("mcp.footnote_get", now - i, "not_found")));
+        lines.extend((0..4).map(|i| row_kind("mcp.footnote_remember", now - i, "invalid_input")));
+        // Explicit internal errors must still count.
+        lines.extend((0..3).map(|i| row_kind("mcp.footnote_code", now - i, "internal")));
+        // Legacy entries without err_kind must still count (backward compatible).
+        lines.extend((0..3).map(|i| row("hook.embed", now - i, false)));
+        let out = failing(&lines.join("\n"), now, FAILING_WINDOW_MS, FAILING_MIN);
+        let steps: Vec<&str> = out.iter().filter_map(|v| v["step"].as_str()).collect();
+        assert!(steps.contains(&"mcp.footnote_code"), "{out:?}");
+        assert!(steps.contains(&"hook.embed"), "{out:?}");
+        assert!(!steps.contains(&"mcp.footnote_get"), "{out:?}");
+        assert!(!steps.contains(&"mcp.footnote_remember"), "{out:?}");
     }
 
     #[test]
@@ -760,7 +800,7 @@ mod tests {
     fn a_dropped_span_records_a_failure() {
         // Only the bookkeeping: the sink is off under `cargo test` without FOOTNOTE_STATE_DIR.
         let mut s = Span::new("x");
-        s.record(true);
+        s.record(true, None);
         assert!(s.done);
         let d = Span::new("y");
         drop(d); // records ok:false; must not panic
