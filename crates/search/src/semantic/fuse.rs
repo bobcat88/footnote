@@ -334,6 +334,90 @@ impl Dense {
         Self::shortlist_weighted_filtered(c, recipes, qvecs, lex, z_weights, &|_, _| true, !scan)
     }
 
+    /// Exact selective scan: score ONLY the pre-filtered, sorted, deduplicated `keys` from the resident matrices.
+    /// Zero ineligible or private rows are scanned or placed in the returned `Dense`, and blended z-scores/cosines
+    /// match `scan_weighted` bit-for-bit over the same eligible set.
+    pub(super) fn direct_scan_weighted(
+        mats: &[Arc<Matrix>],
+        qvecs: &[Vec<f64>],
+        verified: Option<&Verified>,
+        keys: &[(u8, i64)],
+        z_weights: &[f64],
+    ) -> Dense {
+        let m0 = &mats[0];
+        let mut out_keys: Vec<(u8, i64)> = Vec::with_capacity(keys.len());
+        let mut sigs: Vec<Box<str>> = Vec::with_capacity(keys.len());
+        let mut m0_idx: Vec<usize> = Vec::with_capacity(keys.len());
+        for &key in keys {
+            if let Ok(i) = m0.keys.binary_search(&key)
+                && verified.is_none_or(|v| v.current[i])
+            {
+                out_keys.push(key);
+                sigs.push(m0.sigs[i].into());
+                m0_idx.push(i);
+            }
+        }
+        let n = out_keys.len();
+        let mut ok = vec![true; n];
+        let mut cos: Vec<Vec<f32>> = Vec::with_capacity(mats.len());
+        let dot = dot_kernel();
+        let vnni_query_dot = dot_query_vnni_kernel();
+        for (mi, (m, qv)) in mats.iter().zip(qvecs).enumerate() {
+            let (qi, q_scale) = quantize_query(qv);
+            let sum_qi_simd = vnni_query_dot.map_or(0, |_| sum_i8_simd_prefix(&qi));
+            let mut v = vec![f32::NAN; n];
+            for (pos, (&key, &i0)) in out_keys.iter().zip(&m0_idx).enumerate() {
+                if !ok[pos] {
+                    continue;
+                }
+                let j = if mi == 0 {
+                    Some(i0)
+                } else {
+                    m.keys.binary_search(&key).ok()
+                };
+                match j {
+                    Some(j) if m.sigs[j] == *sigs[pos] => {
+                        let row = &m.q[j * m.dim..(j + 1) * m.dim];
+                        let d = match vnni_query_dot {
+                            Some(vnni) => vnni(row, &qi, sum_qi_simd),
+                            None => dot(row, &qi),
+                        };
+                        v[pos] = (d as f32) * (m.scale[j] * q_scale);
+                    }
+                    _ => ok[pos] = false,
+                }
+            }
+            cos.push(v);
+        }
+        for v in &mut cos {
+            for (c, good) in v.iter_mut().zip(&ok) {
+                if !good {
+                    *c = f32::NAN;
+                }
+            }
+        }
+        Dense::blend_weighted(
+            DenseMeta::Owned(Box::new(OwnedMeta {
+                keys: out_keys,
+                sigs,
+            })),
+            cos,
+            z_weights,
+        )
+    }
+
+    /// Exact selective fetch: fetch and score ONLY the pre-filtered, sorted, deduplicated `keys` from SQLite
+    /// in batched `IN (...)` queries without loading the full matrix or RaBitQ index.
+    pub(super) fn direct_fetch_weighted(
+        c: &Connection,
+        recipes: &[(PathBuf, String, String)],
+        qvecs: &[Vec<f64>],
+        keys: Vec<(u8, i64)>,
+        z_weights: &[f64],
+    ) -> Result<Dense> {
+        Self::fetch_and_score_keys(c, recipes, qvecs, keys, z_weights)
+    }
+
     pub(super) fn shortlist_weighted_filtered(
         c: &Connection,
         recipes: &[(PathBuf, String, String)],
@@ -343,7 +427,6 @@ impl Dense {
         keep: &impl Fn(&str, i64) -> bool,
         include_rabitq: bool,
     ) -> Result<Dense> {
-        const SHORTLIST_BATCH: usize = 250;
         let mut keys: Vec<(u8, i64)> = lex.keys().cloned().collect();
         if include_rabitq {
             for ((_, identity, _), qv) in recipes.iter().zip(qvecs) {
@@ -353,6 +436,17 @@ impl Dense {
         }
         keys.sort();
         keys.dedup();
+        Self::fetch_and_score_keys(c, recipes, qvecs, keys, z_weights)
+    }
+
+    fn fetch_and_score_keys(
+        c: &Connection,
+        recipes: &[(PathBuf, String, String)],
+        qvecs: &[Vec<f64>],
+        keys: Vec<(u8, i64)>,
+        z_weights: &[f64],
+    ) -> Result<Dense> {
+        const SHORTLIST_BATCH: usize = 250;
         let mut sigs: Vec<Box<str>> = vec![Box::from(""); keys.len()];
         let mut cos: Vec<Vec<f32>> = vec![vec![f32::NAN; keys.len()]; recipes.len()];
         let mut ok = vec![true; keys.len()];
@@ -1881,5 +1975,103 @@ mod tests {
                 "dense_cosine must retain unweighted 50/50 mean"
             );
         }
+    }
+
+    #[test]
+    fn direct_scan_and_fetch_match_full_scan_bit_for_bit_and_exclude_ineligible() {
+        let _g = crate::CACHES.lock().unwrap_or_else(|e| e.into_inner());
+        let t = tempfile::tempdir().unwrap();
+        let c = crate::store::open(&t.path().join("direct_parity.db"), true).unwrap();
+        for m in ["m1", "m2"] {
+            c.execute("INSERT INTO embedding_models VALUES(?1,'{}','h',384)", [m])
+                .unwrap();
+        }
+        let tx = c.unchecked_transaction().unwrap();
+        for i in 1..=120i64 {
+            let kind_u8 = u8::from(i > 100);
+            let kname = if kind_u8 == 1 { "record" } else { "chunk" };
+            let id = if kind_u8 == 1 { i - 100 } else { i };
+            let v1 = deterministic_vec("m1", &format!("v1-{i}"), DIM);
+            let v2 = deterministic_vec("m2", &format!("v2-{i}"), DIM);
+            let sig = format!("sig-{i}");
+            let sig2 = if i % 29 == 0 {
+                format!("stale-{i}")
+            } else {
+                sig.clone()
+            };
+            tx.execute(
+                "INSERT INTO embeddings VALUES('m1',?1,?2,?3,?4)",
+                params![kname, id, sig, quantize(&v1)],
+            )
+            .unwrap();
+            if i % 37 != 0 {
+                tx.execute(
+                    "INSERT INTO embeddings VALUES('m2',?1,?2,?3,?4)",
+                    params![kname, id, sig2, quantize(&v2)],
+                )
+                .unwrap();
+            }
+        }
+        tx.commit().unwrap();
+
+        let qvecs = vec![
+            deterministic_vec("m1", "q-1", DIM),
+            deterministic_vec("m2", "q-2", DIM),
+        ];
+        let mats = vec![matrix(&c, "m1").unwrap(), matrix(&c, "m2").unwrap()];
+        let recipes = vec![
+            (PathBuf::from("m1"), "m1".to_string(), "{}".to_string()),
+            (PathBuf::from("m2"), "m2".to_string(), "{}".to_string()),
+        ];
+        let weights = [0.6, 0.4];
+        let eligible_chunks: HashSet<i64> = [2, 5, 11, 29, 37, 42, 77, 99].into_iter().collect();
+        let eligible_records: HashSet<i64> = [3, 15].into_iter().collect();
+        let keep = |kind: &str, id: i64| match kind {
+            "record" => eligible_records.contains(&id),
+            _ => eligible_chunks.contains(&id),
+        };
+        let mut eligible_keys: Vec<(u8, i64)> = eligible_chunks
+            .iter()
+            .map(|&id| (0, id))
+            .chain(eligible_records.iter().map(|&id| (1, id)))
+            .collect();
+        eligible_keys.push((0, 9999)); // non-existent key must be safely ignored
+        eligible_keys.sort();
+        eligible_keys.dedup();
+
+        let full = Dense::scan_weighted(&mats, &qvecs, None, keep, &weights);
+        let direct = Dense::direct_scan_weighted(&mats, &qvecs, None, &eligible_keys, &weights);
+        let fetched =
+            Dense::direct_fetch_weighted(&c, &recipes, &qvecs, eligible_keys.clone(), &weights)
+                .unwrap();
+
+        // Empty eligible set produces zero keys and zero top hits.
+        let empty = Dense::direct_scan_weighted(&mats, &qvecs, None, &[], &weights);
+        assert!(empty.top(10).is_empty());
+        assert!(empty.meta.keys().is_empty());
+
+        // Exact parity on top-k and every eligible key's score/cosine/signature.
+        assert_eq!(full.top(20), direct.top(20));
+        assert_eq!(full.top(20), fetched.top(20));
+        for &k in &eligible_keys {
+            let f = full.get(&k);
+            let d = direct.get(&k);
+            let h = fetched.get(&k);
+            assert_eq!(f.is_some(), d.is_some(), "presence mismatch on {k:?}");
+            assert_eq!(f.is_some(), h.is_some(), "fetch presence mismatch on {k:?}");
+            if let (Some((zf, cf, sf)), Some((zd, cd, sd)), Some((zh, ch, sh))) = (f, d, h) {
+                assert_eq!(sf, sd);
+                assert_eq!(sf, sh);
+                assert_eq!(zf.to_bits(), zd.to_bits(), "z mismatch on {k:?}");
+                assert_eq!(cf.to_bits(), cd.to_bits(), "cos mismatch on {k:?}");
+                assert_eq!(zf.to_bits(), zh.to_bits(), "fetch z mismatch on {k:?}");
+                assert_eq!(cf.to_bits(), ch.to_bits(), "fetch cos mismatch on {k:?}");
+            }
+        }
+        // Ineligible rows are absent from both direct results.
+        assert!(direct.get(&(0, 1)).is_none());
+        assert!(fetched.get(&(0, 1)).is_none());
+        assert!(!direct.meta.keys().contains(&(0, 1)));
+        assert!(!fetched.meta.keys().contains(&(0, 1)));
     }
 }
