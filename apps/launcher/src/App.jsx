@@ -140,36 +140,19 @@ export default function App() {
     setState((s) => ({ ...s, loading: true }));
     const r = await load(reads, { force });
     const isLatest = seq === refreshSeqRef.current;
-    if (r.error) {
-      setState((s) => {
-        const nextErrors = Array.isArray(s.scopeErrors) ? [...s.scopeErrors] : [undefined, undefined, undefined];
-        let applied = false;
-        for (const slotIdx of targetIndices) {
-          if (slotSeqRef.current[slotIdx] === seq) {
-            nextErrors[slotIdx] = r.error;
-            applied = true;
-          }
-        }
-        if (!applied && !isLatest) return s;
-        const nextError = nextErrors.find(Boolean);
-        return {
-          ...s,
-          loading: isLatest ? false : s.loading,
-          scopeErrors: nextErrors,
-          ...(nextError ? { error: nextError } : {}),
-        };
-      });
-      if (hasInboxScope) setInboxTick((t) => t + 1);
-      return;
-    }
     setState((s) => {
       const nextData = Array.isArray(s.data) ? [...s.data] : [undefined, undefined, undefined];
       const nextErrors = Array.isArray(s.scopeErrors) ? [...s.scopeErrors] : [undefined, undefined, undefined];
       let applied = false;
       targetIndices.forEach((slotIdx, k) => {
         if (slotSeqRef.current[slotIdx] === seq) {
-          nextData[slotIdx] = r.data[k];
-          nextErrors[slotIdx] = undefined;
+          const scopeErr = r.errors ? r.errors[k] : r.error;
+          if (scopeErr) {
+            nextErrors[slotIdx] = scopeErr;
+          } else {
+            nextData[slotIdx] = r.data?.[k];
+            nextErrors[slotIdx] = undefined;
+          }
           applied = true;
         }
       });
@@ -504,7 +487,7 @@ export function Updater({ version }) {
   const [u, setU] = useState({ state: "idle" }); // idle | checking | current | available | downloading | ready | installing | error
   const check = useCallback(() => {
     setU((x) => (holdsUpdate(x.state) ? x : { ...x, state: "checking" }));
-    footnote("update", "--check").then(
+    return footnote("update", "--check").then(
       (r) => setU((x) => (holdsUpdate(x.state) ? x : { ...r, state: r.newer ? "available" : "current" })),
       (e) => setU((x) => checkFailed(x, e)),
     );

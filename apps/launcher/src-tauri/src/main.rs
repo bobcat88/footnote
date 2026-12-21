@@ -76,7 +76,7 @@ use tauri::menu::{Menu, MenuItem};
 use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
 
 fn main() {
-    let exit_code = tauri::Builder::default()
+    let mut exit_code = tauri::Builder::default()
         // One Footnote at a time: launching it again (the shortcut, or startup while it runs) opens the running one's window
         // instead of a second tray icon.
         .plugin(tauri_plugin_single_instance::init(|app, args, _cwd| {
@@ -247,13 +247,24 @@ fn main() {
                 api.prevent_exit();
             }
         });
-    if RESTART_REQUESTED.load(Ordering::Acquire)
-        && let Ok(exe) = std::env::current_exe()
-    {
-        let args = restart_args(&std::env::args_os().collect::<Vec<_>>());
-        let _ = Command::new(exe).args(args).spawn();
+    if RESTART_REQUESTED.load(Ordering::Acquire) {
+        let result = std::env::current_exe().and_then(|exe| {
+            let args = restart_args(&std::env::args_os().collect::<Vec<_>>());
+            Command::new(exe).args(args).spawn().map(|_| ())
+        });
+        exit_code = finalize_restart_exit(exit_code, result);
     }
     std::process::exit(exit_code);
+}
+
+fn finalize_restart_exit(exit_code: i32, result: std::io::Result<()>) -> i32 {
+    match result {
+        Ok(()) => exit_code,
+        Err(e) => {
+            eprintln!("could not restart Footnote: {e}");
+            if exit_code == 0 { 1 } else { exit_code }
+        }
+    }
 }
 
 #[cfg(test)]
@@ -1688,5 +1699,15 @@ mod tests {
         assert!(!super::should_toggle_mini_close(false, false));
         assert!(super::should_toggle_mini_close(true, false));
         assert!(super::should_toggle_mini_close(false, true));
+    }
+
+    #[test]
+    fn finalize_restart_exit_preserves_code_on_ok_and_reports_error() {
+        assert_eq!(super::finalize_restart_exit(0, Ok(())), 0);
+        assert_eq!(super::finalize_restart_exit(2, Ok(())), 2);
+        let err = std::io::Error::new(std::io::ErrorKind::NotFound, "missing binary");
+        assert_eq!(super::finalize_restart_exit(0, Err(err)), 1);
+        let err = std::io::Error::new(std::io::ErrorKind::PermissionDenied, "denied");
+        assert_eq!(super::finalize_restart_exit(42, Err(err)), 42);
     }
 }
