@@ -757,12 +757,12 @@ mod tests {
     }
 
     #[test]
-    fn corrupt_corpus_keeps_keyword_only_status() {
+    fn corrupt_corpus_reports_unreadable_status() {
         let t = tempfile::tempdir().unwrap();
         let db = t.path().join("docs").join("broken").join("1.0.db");
         std::fs::create_dir_all(db.parent().unwrap()).unwrap();
         std::fs::write(&db, b"not a sqlite database").unwrap();
-        assert_eq!(status(&db, &now(t.path())), ("keyword-only", None));
+        assert_eq!(status(&db, &now(t.path())), ("unreadable", None));
     }
 
     #[test]

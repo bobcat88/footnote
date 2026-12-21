@@ -41,22 +41,23 @@ pub(crate) fn wake_with(state: &Path, models: &[PathBuf]) -> Result<Value> {
     }
     let cur = now_with_queue(state, false);
     let mut seen = std::collections::HashSet::new();
-    let mut candidates: Vec<(usize, PathBuf)> = Vec::new();
+    let mut candidates: Vec<(usize, PathBuf, bool)> = Vec::new();
     for (rank, db) in read_queue(state) {
         if seen.insert(db.clone()) {
-            candidates.push((rank, db));
+            candidates.push((rank, db, true));
         }
     }
     for (_, _, db) in entries(state) {
         if seen.insert(db.clone()) {
-            candidates.push((0, db));
+            candidates.push((0, db, false));
         }
     }
     let todo: Vec<(std::cmp::Reverse<usize>, i64, PathBuf)> = candidates
         .into_iter()
-        .filter_map(|(rank, db)| {
+        .filter_map(|(rank, db, from_queue)| {
             let (st, chunks) = status_with_total(&db, &cur, true);
-            (st.0 == "keyword-only").then_some((std::cmp::Reverse(rank), chunks, db))
+            (st.0 == "keyword-only" || (from_queue && st.0 == "unreadable" && !db.exists()))
+                .then_some((std::cmp::Reverse(rank), chunks, db))
         })
         .collect();
     if todo.is_empty() {
@@ -133,8 +134,9 @@ pub(crate) fn now(state: &Path) -> Now {
 }
 
 /// "embedding" with `(done, total)` while a live `docs.embed` job holds the database, "queued" with `(position, total)`
-/// while it waits for the live worker, "ready" once every chunk has a vector, otherwise "keyword-only" (a corpus whose worker
-/// died is keyword-only again, with the n/m already committed; its job shows as interrupted).
+/// while it waits for the live worker, "unreadable" when opening the DB or reading counts fails with a non-missing-table
+/// SQLite error, "ready" once every chunk has a vector, otherwise "keyword-only" (a corpus whose worker died is
+/// keyword-only again, with the n/m already committed; its job shows as interrupted).
 #[cfg(any(feature = "code", feature = "memory", test))]
 pub(crate) fn status(db: &Path, now: &Now) -> Status {
     status_with_total(db, now, false).0
@@ -144,6 +146,53 @@ pub(crate) fn status(db: &Path, now: &Now) -> Status {
 /// read in the same open.
 pub(crate) fn status_with_total(db: &Path, now: &Now, want_total: bool) -> (Status, i64) {
     status_with_conn(db, now, None, want_total)
+}
+
+fn is_missing_table(err: &rusqlite::Error) -> bool {
+    matches!(err, rusqlite::Error::SqliteFailure(_, Some(msg)) if msg.contains("no such table:"))
+}
+
+/// Read `(indexed_chunks, embedded_chunks, total_chunks)` from `c`.
+/// Missing tables in a readable legacy DB count as `0`, while any other SQLite error
+/// (corrupted, locked, unexpected SQL failure) is returned so callers never mistake it
+/// for a confirmed empty embedding state.
+fn read_embed_counts(
+    c: &rusqlite::Connection,
+    want_total: bool,
+) -> rusqlite::Result<(i64, i64, i64)> {
+    match c.query_row(
+        "SELECT
+            (SELECT count(*) FROM chunks c JOIN sources s ON s.id=c.source_id WHERE s.status='indexed'),
+            (SELECT coalesce(max(n),0) FROM (SELECT count(*) n FROM embeddings WHERE kind='chunk' GROUP BY model)),
+            CASE WHEN ?1 THEN (SELECT count(*) FROM chunks) ELSE 0 END",
+        [want_total],
+        |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+    ) {
+        Ok(counts) => Ok(counts),
+        Err(err) if is_missing_table(&err) => {
+            // Older corpora may lack embeddings. Keep counts available from the remaining tables.
+            let count = |sql: &str| -> rusqlite::Result<i64> {
+                match c.query_row(sql, [], |r| r.get::<_, i64>(0)) {
+                    Ok(n) => Ok(n),
+                    Err(e) if is_missing_table(&e) => Ok(0),
+                    Err(e) => Err(e),
+                }
+            };
+            let chunks = count(
+                "SELECT count(*) FROM chunks c JOIN sources s ON s.id=c.source_id WHERE s.status='indexed'",
+            )?;
+            let embedded = count(
+                "SELECT coalesce(max(n),0) FROM (SELECT count(*) n FROM embeddings WHERE kind='chunk' GROUP BY model)",
+            )?;
+            let total = if want_total {
+                count("SELECT count(*) FROM chunks")?
+            } else {
+                0
+            };
+            Ok((chunks, embedded, total))
+        }
+        Err(err) => Err(err),
+    }
 }
 
 pub(crate) fn status_with_conn(
@@ -180,33 +229,15 @@ pub(crate) fn status_with_conn(
             #[cfg(test)]
             PROBE_COUNTS.with(|c| c.set((c.get().0, c.get().1 + 1)));
             let Ok(c) = crate::app::open(db, false) else {
-                return (("keyword-only", None), 0);
+                return (("unreadable", None), 0);
             };
             opened = c;
             &opened
         }
     };
-    let (chunks, embedded, total): (i64, i64, i64) = c
-        .query_row(
-            "SELECT
-                (SELECT count(*) FROM chunks c JOIN sources s ON s.id=c.source_id WHERE s.status='indexed'),
-                (SELECT coalesce(max(n),0) FROM (SELECT count(*) n FROM embeddings WHERE kind='chunk' GROUP BY model)),
-                CASE WHEN ?1 THEN (SELECT count(*) FROM chunks) ELSE 0 END",
-            [want_total],
-            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
-        )
-        .unwrap_or_else(|_| {
-            // Older corpora may lack embeddings. Keep counts available from the remaining tables.
-            let count = |sql: &str| c.query_row(sql, [], |r| r.get::<_, i64>(0)).unwrap_or(0);
-            let chunks = count(
-                "SELECT count(*) FROM chunks c JOIN sources s ON s.id=c.source_id WHERE s.status='indexed'",
-            );
-            let embedded = count(
-                "SELECT coalesce(max(n),0) FROM (SELECT count(*) n FROM embeddings WHERE kind='chunk' GROUP BY model)",
-            );
-            let total = if want_total { count("SELECT count(*) FROM chunks") } else { 0 };
-            (chunks, embedded, total)
-        });
+    let Ok((chunks, embedded, total)) = read_embed_counts(c, want_total) else {
+        return (("unreadable", None), 0);
+    };
     let state = if chunks > 0 && embedded >= chunks {
         ("ready", None)
     } else if embedded > 0 {
@@ -820,5 +851,48 @@ mod tests {
         .unwrap_err();
         assert!(err.to_string().contains("simulated write failure"));
         assert_eq!(read_queue(state), vec![(4, a)]);
+    }
+
+    #[test]
+    fn status_preserves_sqlite_read_failure_as_unreadable() {
+        let conn = rusqlite::Connection::open_in_memory().unwrap();
+        // Present tables, but querying `embeddings` fails with a non-missing-table SQLite error.
+        conn.execute_batch(
+            "CREATE TABLE sources (id INTEGER PRIMARY KEY, status TEXT);
+             CREATE TABLE chunks (id INTEGER PRIMARY KEY, source_id INTEGER);
+             CREATE TABLE embeddings (broken INTEGER);",
+        )
+        .unwrap();
+        let err = read_embed_counts(&conn, true).unwrap_err();
+        assert!(!is_missing_table(&err));
+
+        let now = Now {
+            jobs: Vec::new(),
+            queue: Vec::new(),
+        };
+        let (st, total) = status_with_conn(Path::new("broken.db"), &now, Some(&conn), true);
+        assert_eq!(st, ("unreadable", None));
+        assert_eq!(total, 0);
+    }
+
+    #[test]
+    fn status_reports_legacy_db_without_embeddings_table_as_keyword_only() {
+        let conn = rusqlite::Connection::open_in_memory().unwrap();
+        conn.execute_batch(
+            "CREATE TABLE sources (id INTEGER PRIMARY KEY, status TEXT);
+             CREATE TABLE chunks (id INTEGER PRIMARY KEY, source_id INTEGER);
+             INSERT INTO sources (id, status) VALUES (1, 'indexed');
+             INSERT INTO chunks (id, source_id) VALUES (1, 1);",
+        )
+        .unwrap();
+        assert_eq!(read_embed_counts(&conn, true).unwrap(), (1, 0, 1));
+
+        let now = Now {
+            jobs: Vec::new(),
+            queue: Vec::new(),
+        };
+        let (st, total) = status_with_conn(Path::new("legacy.db"), &now, Some(&conn), true);
+        assert_eq!(st, ("keyword-only", None));
+        assert_eq!(total, 1);
     }
 }
