@@ -72,6 +72,48 @@ impl AsyncEmbedMode {
             Self::OptInAsync => "async",
         }
     }
+
+    /// Parses `FOOTNOTE_MEMORY_ASYNC_EMBED`, falling back to `default` when unset or unrecognized.
+    #[must_use]
+    pub fn from_str_opt(raw: Option<&str>, default: Self) -> Self {
+        match raw.map(str::trim) {
+            Some(v)
+                if v.eq_ignore_ascii_case("async")
+                    || v == "1"
+                    || v.eq_ignore_ascii_case("true")
+                    || v.eq_ignore_ascii_case("on") =>
+            {
+                Self::OptInAsync
+            }
+            Some(v)
+                if v.eq_ignore_ascii_case("sync")
+                    || v == "0"
+                    || v.eq_ignore_ascii_case("false")
+                    || v.eq_ignore_ascii_case("off") =>
+            {
+                Self::Sync
+            }
+            _ => default,
+        }
+    }
+
+    /// Mode for MCP `footnote_remember`: defaults to `OptInAsync` with `FOOTNOTE_MEMORY_ASYNC_EMBED=sync` rollback.
+    #[must_use]
+    pub fn for_mcp_from_env() -> Self {
+        Self::from_str_opt(
+            std::env::var("FOOTNOTE_MEMORY_ASYNC_EMBED").ok().as_deref(),
+            Self::OptInAsync,
+        )
+    }
+
+    /// Mode for CLI `footnote remember`: defaults to `Sync` so scripted `remember && search` never races.
+    #[must_use]
+    pub fn for_cli_from_env() -> Self {
+        Self::from_str_opt(
+            std::env::var("FOOTNOTE_MEMORY_ASYNC_EMBED").ok().as_deref(),
+            Self::Sync,
+        )
+    }
 }
 
 /// Retry, backoff, and crash-recovery settings for the opt-in async embedding queue (#735).
@@ -389,6 +431,19 @@ pub fn pending_embedding_chunks(c: &Connection, model_identity: &str) -> Result<
     )?;
     let rows = stmt.query_map([model_identity], |r| r.get(0))?;
     Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
+}
+
+/// Return whether `async_embed_queue` has any `pending` or `in_progress` jobs without mutating the DB.
+pub fn has_pending_async_embeds(c: &Connection) -> Result<bool> {
+    if !has_table(c, ASYNC_EMBED_QUEUE_TABLE)? {
+        return Ok(false);
+    }
+    let exists: bool = c
+        .prepare_cached(
+            "SELECT EXISTS(SELECT 1 FROM async_embed_queue WHERE status IN ('pending', 'in_progress'))",
+        )?
+        .query_row([], |r| r.get(0))?;
+    Ok(exists)
 }
 
 /// Return queue counts by status without creating `async_embed_queue`.
@@ -798,11 +853,16 @@ pub fn drain_async_embed_queue_with_models(
             by_id.insert(id, model.clone());
         }
     }
+    let mut rebuilt: HashSet<String> = HashSet::new();
     drain_async_embed_queue(c, config, now, |conn, _chunk_id, model_identity| {
         let model_path = by_id
             .get(model_identity)
             .with_context(|| format!("model {model_identity} is not configured for drain"))?;
+        if rebuilt.contains(model_identity) {
+            return Ok(());
+        }
         semantic::rebuild(conn, std::slice::from_ref(model_path))?;
+        rebuilt.insert(model_identity.to_string());
         Ok(())
     })
 }

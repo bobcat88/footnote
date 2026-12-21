@@ -1665,6 +1665,7 @@ fn footnote_remember_uses_configured_memory_models_when_model_omitted() {
             }
         }
     });
+    // 1. Default MCP mode enqueues async embedding and drains it cleanly on server exit (#735).
     let out = cmd(&db)
         .env("FOOTNOTE_STATE_DIR", &state)
         .args(["serve", "--mcp"])
@@ -1675,16 +1676,77 @@ fn footnote_remember_uses_configured_memory_models_when_model_omitted() {
         .stdout
         .clone();
     let reply: Value = serde_json::from_str(String::from_utf8(out).unwrap().trim()).unwrap();
-    // Attempting to load the configured dummy runtime proves footnote_remember picked up
-    // `memory.json` models automatically when `model` was omitted. The save itself succeeds (#357).
     assert_ne!(reply["result"]["isError"], json!(true), "{reply}");
     let msg = reply["result"]["content"][0]["text"].as_str().unwrap();
     let report: Value = serde_json::from_str(msg).unwrap();
     assert_eq!(report["stored"].as_array().unwrap().len(), 1, "{report}");
-    let error = report["embeddings"]["error"].as_str().unwrap_or_default();
+    assert_eq!(report["embeddings"]["mode"], "async", "{report}");
+    assert!(
+        report["embeddings"]["model_identities"]
+            .as_array()
+            .is_some_and(|a| !a.is_empty()),
+        "expected configured model identity in async report: {report}"
+    );
+    let conn = rusqlite::Connection::open(&db).unwrap();
+    let last_error: Option<String> = conn
+        .query_row(
+            "SELECT last_error FROM async_embed_queue LIMIT 1",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    drop(conn);
+    assert!(
+        last_error
+            .as_deref()
+            .unwrap_or_default()
+            .contains("unsupported embedding runtime: unsupported-test-runtime"),
+        "expected background drainer to attempt loading configured model, got: {last_error:?}"
+    );
+
+    // 2. Rollback via FOOTNOTE_MEMORY_ASYNC_EMBED=sync runs inline and surfaces the load error (#357).
+    let sync_req = json!({
+        "jsonrpc": "2.0",
+        "id": 2,
+        "method": "tools/call",
+        "params": {
+            "name": "footnote_remember",
+            "arguments": {
+                "memories": [{
+                    "kind": "fact",
+                    "scope": "demo",
+                    "text": "Configured models rollback test must also run inline",
+                    "observed_at": "2026-11-22"
+                }]
+            }
+        }
+    });
+    let sync_out = cmd(&db)
+        .env("FOOTNOTE_STATE_DIR", &state)
+        .env("FOOTNOTE_MEMORY_ASYNC_EMBED", "sync")
+        .args(["serve", "--mcp"])
+        .write_stdin(format!("{sync_req}\n"))
+        .assert()
+        .success()
+        .get_output()
+        .stdout
+        .clone();
+    let sync_reply: Value =
+        serde_json::from_str(String::from_utf8(sync_out).unwrap().trim()).unwrap();
+    assert_ne!(sync_reply["result"]["isError"], json!(true), "{sync_reply}");
+    let sync_msg = sync_reply["result"]["content"][0]["text"].as_str().unwrap();
+    let sync_report: Value = serde_json::from_str(sync_msg).unwrap();
+    assert_eq!(
+        sync_report["stored"].as_array().unwrap().len(),
+        1,
+        "{sync_report}"
+    );
+    let error = sync_report["embeddings"]["error"]
+        .as_str()
+        .unwrap_or_default();
     assert!(
         error.contains("unsupported embedding runtime: unsupported-test-runtime"),
-        "expected configured model load attempt, got: {report}"
+        "expected inline configured model load attempt, got: {sync_report}"
     );
 }
 

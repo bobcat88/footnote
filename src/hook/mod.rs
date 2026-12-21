@@ -2196,10 +2196,14 @@ fn run_hook_embed(s: &Settings, state: &Path) -> Result<()> {
     }
     if let Ok(ro) = crate::app::open(&db_path, false)
         && matches!(crate::semantic::needs_rebuild(&ro, &s.models), Ok(false))
+        && matches!(crate::memory::has_pending_async_embeds(&ro), Ok(false))
     {
         return Ok(());
     }
     let mut c = crate::app::open(&db_path, true)?;
+    if crate::memory::has_pending_async_embeds(&c)? {
+        crate::mcp::async_embed::drain_conn_bounded(&mut c, &s.models)?;
+    }
     if !crate::semantic::needs_rebuild(&c, &s.models)? {
         return Ok(());
     }

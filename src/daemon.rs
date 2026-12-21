@@ -442,7 +442,26 @@ pub fn run(shared: Shared, idle: Option<Duration>) -> Result<()> {
     // Update exit (#515): leave between requests once `footnote update` (or anything else) replaces the binary, so a fix
     // reaches the recall path at once. The next hook call starts the new build; open agent sessions serve in-process.
     let started = *STARTED.get_or_init(Instant::now);
+    let shared = Arc::new(shared);
+    #[cfg(feature = "memory")]
+    if shared.db.exists()
+        && let Ok(ro) = crate::app::open(&shared.db, false)
+        && crate::memory::is_memory_db(&ro).unwrap_or(false)
+        && crate::memory::has_pending_async_embeds(&ro).unwrap_or(false)
+    {
+        let models: Vec<std::path::PathBuf> = crate::models::in_use(&state)
+            .unwrap_or_default()
+            .into_iter()
+            .map(std::path::PathBuf::from)
+            .filter(|p| p.join("manifest.json").is_file())
+            .collect();
+        if !models.is_empty() {
+            shared.schedule_async_embed(&models);
+        }
+    }
     // The memory health check (#312) rides on this watcher: once at start, then looked at once an hour (it runs once a day).
+    #[cfg(feature = "memory")]
+    let shared_for_watcher = Arc::clone(&shared);
     std::thread::spawn(move || {
         let mut unloaded = None;
         let started_at = footnote_core::now_secs();
@@ -484,9 +503,10 @@ pub fn run(shared: Shared, idle: Option<Duration>) -> Result<()> {
         if let Err(e) = remove_startup_record(&state) {
             eprintln!("footnote daemon: could not clear discovery files: {e:#}");
         }
+        #[cfg(feature = "memory")]
+        shared_for_watcher.shutdown_async_embed();
         std::process::exit(0);
     });
-    let shared = Arc::new(shared);
     for connection in listener.incoming() {
         let stream = match connection {
             Ok(stream) => stream,

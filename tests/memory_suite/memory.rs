@@ -686,6 +686,7 @@ fn user_scoped_save_naming_current_project_routes_to_project() {
     );
 }
 
+#[cfg(feature = "memory")]
 #[test]
 fn footnote_remember_returns_scoped_possible_supersedes_with_model_when_available() {
     let model = std::env::var_os("FOOTNOTE_TEST_MODEL")
@@ -740,7 +741,7 @@ fn footnote_remember_returns_scoped_possible_supersedes_with_model_when_availabl
     );
     let orchard_old_id = seeded["stored"][0]["id"].as_i64().unwrap();
 
-    // Batch both contradicting and unrelated saves over one MCP server stream.
+    // 1. Default MCP mode enqueues async embedding and drains cleanly before exit (#735).
     let replies = common::mcp_batch(
         &state,
         Some(&db),
@@ -773,22 +774,128 @@ fn footnote_remember_returns_scoped_possible_supersedes_with_model_when_availabl
         serde_json::from_str(rpc["result"]["content"][0]["text"].as_str().unwrap()).unwrap()
     };
 
-    // Contradicting memory in `orchard` hints ONLY `orchard_old_id` (not other-proj or personal).
     let updated = parse_reply(&replies[0]);
-    let hints = updated["stored"][0]["possible_supersedes"]
+    let unrelated = parse_reply(&replies[1]);
+    assert_eq!(updated["embeddings"]["mode"], "async", "{updated}");
+    assert_eq!(unrelated["embeddings"]["mode"], "async", "{unrelated}");
+    let updated_id = updated["stored"][0]["id"].as_i64().unwrap();
+    let unrelated_id = unrelated["stored"][0]["id"].as_i64().unwrap();
+
+    let conn = rusqlite::Connection::open(&db).unwrap();
+    let counts = footnote_memory::async_embed_queue_counts(&conn).unwrap();
+    assert_eq!(counts.completed, 2, "{counts:?}");
+    assert_eq!(counts.pending, 0, "{counts:?}");
+    assert_eq!(counts.failed, 0, "{counts:?}");
+    for cid in [updated_id, unrelated_id] {
+        let embedded: bool = conn
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM embeddings WHERE kind = 'chunk' AND id = ?1)",
+                [cid],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert!(embedded, "chunk {cid} was not embedded by async drainer");
+    }
+    let async_hints = footnote_memory::persisted_async_hints(&conn, updated_id)
+        .unwrap()
+        .expect("expected persisted async possible_supersedes hint");
+    assert_eq!(async_hints.len(), 1, "{async_hints:?}");
+    assert_eq!(async_hints[0]["id"], orchard_old_id);
+    assert_eq!(async_hints[0]["observed_at"], "2026-11-01");
+    assert!(async_hints[0]["excerpt"].as_str().unwrap().contains("5433"));
+    assert!(async_hints[0]["similarity"].as_f64().unwrap() > 0.80);
+    assert!(
+        footnote_memory::persisted_async_hints(&conn, unrelated_id)
+            .unwrap()
+            .is_none(),
+        "unrelated async save must not persist possible_supersedes hints"
+    );
+    drop(conn);
+
+    // 2. Rollback via FOOTNOTE_MEMORY_ASYNC_EMBED=sync returns inline possible_supersedes immediately.
+    let sync_input = [
+        json!({"jsonrpc": "2.0", "id": 0, "method": "initialize", "params": {}}),
+        json!({"jsonrpc": "2.0", "method": "notifications/initialized"}),
+        json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "tools/call",
+            "params": {
+                "name": "footnote_remember",
+                "arguments": {"memories": [mem(
+                    "Staging database port is 5435 for orchard.",
+                    "fact",
+                    "orchard",
+                    "2026-11-26"
+                )]}
+            }
+        }),
+        json!({
+            "jsonrpc": "2.0",
+            "id": 2,
+            "method": "tools/call",
+            "params": {
+                "name": "footnote_remember",
+                "arguments": {"memories": [mem(
+                    "Windows installer packages the launcher and engine via Inno Setup.",
+                    "fact",
+                    "orchard",
+                    "2026-11-26"
+                )]}
+            }
+        }),
+    ]
+    .iter()
+    .map(|v| format!("{v}\n"))
+    .collect::<String>();
+    let sync_out = common::cli_cmd(&state)
+        .arg("--db")
+        .arg(&db)
+        .env("FOOTNOTE_MEMORY_ASYNC_EMBED", "sync")
+        .args(["serve", "--mcp"])
+        .write_stdin(sync_input)
+        .assert()
+        .success()
+        .get_output()
+        .stdout
+        .clone();
+    let sync_replies: Vec<Value> = String::from_utf8(sync_out)
+        .unwrap()
+        .lines()
+        .filter(|l| !l.trim().is_empty())
+        .skip(1)
+        .map(|l| serde_json::from_str(l).unwrap())
+        .collect();
+    assert_eq!(sync_replies.len(), 2);
+
+    // Contradicting memory in `orchard` hints ONLY `orchard_old_id` (not other-proj or personal).
+    let sync_updated = parse_reply(&sync_replies[0]);
+    let hints = sync_updated["stored"][0]["possible_supersedes"]
         .as_array()
-        .expect("expected possible_supersedes hint");
-    assert_eq!(hints.len(), 1, "{updated}");
-    assert_eq!(hints[0]["id"], orchard_old_id);
-    assert_eq!(hints[0]["observed_at"], "2026-11-01");
-    assert!(hints[0]["excerpt"].as_str().unwrap().contains("5433"));
-    assert!(hints[0]["similarity"].as_f64().unwrap() > 0.80);
+        .expect("expected inline possible_supersedes hint in sync mode");
+    assert!(!hints.is_empty(), "{sync_updated}");
+    assert!(
+        hints.iter().any(|h| h["id"] == orchard_old_id
+            && h["observed_at"] == "2026-11-01"
+            && h["excerpt"].as_str().unwrap_or_default().contains("5433")
+            && h["similarity"].as_f64().unwrap_or_default() > 0.80),
+        "expected orchard_old_id hint in {sync_updated}"
+    );
+    assert!(
+        hints.iter().all(|h| {
+            let id = h["id"].as_i64().unwrap_or_default();
+            id == orchard_old_id || id == updated_id
+        }),
+        "hint must not leak other-proj or personal: {sync_updated}"
+    );
 
     // Unrelated memory in `orchard` omits `possible_supersedes`.
-    let unrelated = parse_reply(&replies[1]);
+    let sync_unrelated = parse_reply(&sync_replies[1]);
     assert!(
-        unrelated["stored"][0].get("possible_supersedes").is_none(),
-        "unrelated save must omit possible_supersedes: {unrelated}"
+        sync_unrelated["stored"][0]
+            .get("possible_supersedes")
+            .is_none(),
+        "unrelated save must omit possible_supersedes: {sync_unrelated}"
     );
 }
 

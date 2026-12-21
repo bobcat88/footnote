@@ -966,13 +966,14 @@ fn run_with_db(cli: Cli) -> Result<Value> {
             } else {
                 None
             };
-            let report = crate::memory::remember_in_context(
+            let report = crate::memory::remember_with_embed_mode(
                 &mut c,
                 &items,
                 &model,
                 "cli",
                 project.as_deref(),
                 context.as_deref(),
+                crate::memory::AsyncEmbedMode::for_cli_from_env(),
             )?;
             crate::activity::log_save(db, &report);
             Ok(report)

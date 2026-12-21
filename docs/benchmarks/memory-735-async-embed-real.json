@@ -1,0 +1,137 @@
+{
+  "benchmark": "memory-735-async-embed-real",
+  "issue": 735,
+  "build_profile": "release (gpu-module)",
+  "environment": {
+    "os": "windows",
+    "arch": "amd64",
+    "logical_cpus": 24
+  },
+  "skipped": {
+    "jina-v5-nano": "GGUF runtime upgrade pending GitLab unauthenticated HTTP 429 cooldown (Retry-After: 3600); local receipt is still 0.32.0."
+  },
+  "scenarios": {
+    "bekko_gte_batch1": {
+      "batch_size": 1,
+      "iterations": 10,
+      "models": [
+        "bekko-a8m",
+        "gte-small"
+      ],
+      "sync": {
+        "cold_ms": 1975.37,
+        "warm": {
+          "count": 9,
+          "min_ms": 114.54,
+          "p50_ms": 119.29,
+          "p95_ms": 169.75,
+          "max_ms": 169.75,
+          "mean_ms": 134.83
+        },
+        "drain_exit_ms": 18.12,
+        "embedding_rows": 20,
+        "queue_counts": {}
+      },
+      "async": {
+        "cold_ms": 129.03,
+        "warm": {
+          "count": 9,
+          "min_ms": 77.82,
+          "p50_ms": 88.09,
+          "p95_ms": 137.09,
+          "max_ms": 137.09,
+          "mean_ms": 103.83
+        },
+        "drain_exit_ms": 549.6,
+        "embedding_rows": 20,
+        "queue_counts": {
+          "completed": 20
+        }
+      },
+      "speedup_cold": 15.31,
+      "speedup_warm_p50": 1.35,
+      "speedup_warm_p95": 1.24
+    },
+    "bekko_gte_batch10": {
+      "batch_size": 10,
+      "iterations": 6,
+      "models": [
+        "bekko-a8m",
+        "gte-small"
+      ],
+      "sync": {
+        "cold_ms": 1539.04,
+        "warm": {
+          "count": 5,
+          "min_ms": 150.36,
+          "p50_ms": 166.44,
+          "p95_ms": 193.87,
+          "max_ms": 193.87,
+          "mean_ms": 168.98
+        },
+        "drain_exit_ms": 21.99,
+        "embedding_rows": 120,
+        "queue_counts": {}
+      },
+      "async": {
+        "cold_ms": 127.83,
+        "warm": {
+          "count": 5,
+          "min_ms": 83.45,
+          "p50_ms": 89.54,
+          "p95_ms": 133.62,
+          "max_ms": 133.62,
+          "mean_ms": 101.23
+        },
+        "drain_exit_ms": 1283.45,
+        "embedding_rows": 120,
+        "queue_counts": {
+          "completed": 120
+        }
+      },
+      "speedup_cold": 12.04,
+      "speedup_warm_p50": 1.86,
+      "speedup_warm_p95": 1.45
+    },
+    "minilm_batch1": {
+      "batch_size": 1,
+      "iterations": 10,
+      "models": [
+        "minilm"
+      ],
+      "sync": {
+        "cold_ms": 1177.55,
+        "warm": {
+          "count": 9,
+          "min_ms": 107.01,
+          "p50_ms": 115.81,
+          "p95_ms": 164.36,
+          "max_ms": 164.36,
+          "mean_ms": 131.13
+        },
+        "drain_exit_ms": 22.38,
+        "embedding_rows": 10,
+        "queue_counts": {}
+      },
+      "async": {
+        "cold_ms": 128.97,
+        "warm": {
+          "count": 9,
+          "min_ms": 76.66,
+          "p50_ms": 113.96,
+          "p95_ms": 164.61,
+          "max_ms": 164.61,
+          "mean_ms": 113.62
+        },
+        "drain_exit_ms": 53.19,
+        "embedding_rows": 10,
+        "queue_counts": {
+          "completed": 10
+        }
+      },
+      "speedup_cold": 9.13,
+      "speedup_warm_p50": 1.02,
+      "speedup_warm_p95": 1.0
+    }
+  }
+}

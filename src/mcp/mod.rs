@@ -23,6 +23,8 @@ use std::{
 
 use crate::app;
 
+#[cfg(feature = "memory")]
+pub(crate) mod async_embed;
 #[cfg(feature = "code")]
 mod code;
 mod tools;
@@ -98,6 +100,8 @@ pub struct Shared {
     audit: std::sync::Mutex<AuditSlot>,
     audit_dir: Option<PathBuf>,
     pub token: Option<String>,
+    #[cfg(feature = "memory")]
+    async_embed: async_embed::AsyncEmbedDrainer,
 }
 
 impl Shared {
@@ -107,6 +111,8 @@ impl Shared {
             audit: std::sync::Mutex::new(audit.map_or(AuditSlot::Disabled, AuditSlot::Open)),
             audit_dir: None,
             token,
+            #[cfg(feature = "memory")]
+            async_embed: async_embed::AsyncEmbedDrainer::new(),
         }
     }
 
@@ -128,6 +134,8 @@ impl Shared {
             audit: std::sync::Mutex::new(slot),
             audit_dir,
             token: None,
+            #[cfg(feature = "memory")]
+            async_embed: async_embed::AsyncEmbedDrainer::new(),
         }
     }
 
@@ -138,7 +146,19 @@ impl Shared {
             audit: std::sync::Mutex::new(AuditSlot::LazyManaged { path: audit_path }),
             audit_dir,
             token: None,
+            #[cfg(feature = "memory")]
+            async_embed: async_embed::AsyncEmbedDrainer::new(),
         }
+    }
+
+    #[cfg(feature = "memory")]
+    pub(crate) fn schedule_async_embed(&self, models: &[PathBuf]) {
+        self.async_embed.schedule(&self.db, models);
+    }
+
+    #[cfg(feature = "memory")]
+    pub(crate) fn shutdown_async_embed(&self) {
+        self.async_embed.shutdown();
     }
 
     pub(crate) fn routing_log_path(&self) -> Result<PathBuf> {
@@ -1608,14 +1628,22 @@ fn dispatch(
                 model_args(db, args)?
             };
             let handoff_context = session_meta.handoff_context();
-            let report = crate::memory::remember_in_context(
+            let mode = crate::memory::AsyncEmbedMode::for_mcp_from_env();
+            let report = crate::memory::remember_with_embed_mode(
                 &mut memory_db(db)?,
                 &args["memories"],
                 &models,
                 "mcp",
                 session_project,
                 handoff_context.as_deref(),
+                mode,
             )?;
+            if mode == crate::memory::AsyncEmbedMode::OptInAsync
+                && !models.is_empty()
+                && report["embeddings"]["pending_count"].as_u64().unwrap_or(0) > 0
+            {
+                shared.schedule_async_embed(&models);
+            }
             crate::activity::log_save(db, &report);
             Ok(report)
         }
