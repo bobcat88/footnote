@@ -63,6 +63,13 @@ python scripts/next-version.py --check      # every manifest carries the same ve
 Then update CHANGELOG.md (`python scripts/changelog.py <git-cliff>`; `git cliff --bumped-version` gives the same answer as
 the script, see `[bump]` in `cliff.toml`), merge, and push the tag.
 
+### Writing release notes
+
+- Write each `CHANGELOG.md` release section in plain English focused on user-facing benefits — what problem was fixed, or what got faster or safer — rather than raw internal commit jargon.
+- Start every top-level bullet with a **bold user-facing headline** (`- **Headline:** plain-English explanation (#issue, !MR).`), since the desktop launcher's in-app updater displays top-level bullets directly as "What's new".
+- Treat `git-cliff` output as a raw inventory to rewrite for readers, not final release notes.
+- Clearly label opt-in prototypes and negative benchmark verdicts as non-default so users know what actually changed out of the box.
+
 The tag's pipeline refuses to start the builds unless the user wiki is complete (`python scripts/check_wiki.py --release`).
 Its `wiki:verify` job then checks that the project wiki equals the build of `docs/wiki/` at the tag, and the release waits for
 it. CI holds no token for the wiki: the maintainer publishes it, with their own SSH key, before pushing the tag:
