@@ -328,31 +328,38 @@ export default function App() {
 
 /** Options, from the gear at the foot of the sidebar: the palette (both windows follow it), the opt-in global Quick
  * Palette shortcut (off by default), the version, and help. */
-export function Options({ version }) {
+export function Options({ version, readHotkey = getQuickPaletteHotkey, run = footnote, writeHotkey = setQuickPaletteHotkey }) {
   const [palette, choose] = usePalette();
   const [hotkey, setHotkey] = useState({ enabled: false, registered: false, supported: true, shortcut: "Ctrl+Shift+Space", locked: false, reason: null, error: null, unknown: false });
   const [hkBusy, setHkBusy] = useState(false);
   const [autoUpd, setAutoUpd] = useState({ value: true, locked: false, reason: null, error: null });
   const [autoBusy, setAutoBusy] = useState(false);
+  const [hkLoading, setHkLoading] = useState(true);
+  const [autoLoading, setAutoLoading] = useState(true);
   const menu = useRef(null);
-  const loadHotkey = useCallback(() => {
-    getQuickPaletteHotkey().then((s) => s && setHotkey((prev) => ({ ...prev, ...s })), () => {});
-  }, []);
-  const loadAutoUpd = useCallback(() => {
-    footnote("config", "get", UPDATE_CHECK_KEY).then((o) => setAutoUpd((prev) => ({ ...prev, value: autoCheckOn(o), locked: Boolean(o?.locked), reason: o?.reason ?? null })), () => {});
-  }, []);
-  useEffect(() => { loadHotkey(); loadAutoUpd(); }, [loadHotkey, loadAutoUpd]);
+  const readGeneration = useRef(0);
+  const loadHotkey = useCallback((generation) => {
+    setHkLoading(true);
+    readHotkey().then((s) => { if (generation === readGeneration.current && s) setHotkey((prev) => ({ ...prev, ...s })); }, () => {})
+      .finally(() => { if (generation === readGeneration.current) setHkLoading(false); });
+  }, [readHotkey]);
+  const loadAutoUpd = useCallback((generation) => {
+    setAutoLoading(true);
+    run("config", "get", UPDATE_CHECK_KEY).then((o) => { if (generation === readGeneration.current) setAutoUpd((prev) => ({ ...prev, value: autoCheckOn(o), locked: Boolean(o?.locked), reason: o?.reason ?? null })); }, () => {})
+      .finally(() => { if (generation === readGeneration.current) setAutoLoading(false); });
+  }, [run]);
   const onToggle = (e) => {
     if (e.newState === "open") {
-      loadHotkey();
-      loadAutoUpd();
+      const generation = ++readGeneration.current;
+      loadHotkey(generation);
+      loadAutoUpd(generation);
       requestAnimationFrame(() => menu.current?.querySelector("[aria-checked='true']")?.focus());
     }
   };
   const flipHotkey = async (next) => {
     setHkBusy(true);
     try {
-      const updated = await setQuickPaletteHotkey(next);
+      const updated = await writeHotkey(next);
       setHotkey((prev) => ({ ...prev, ...updated, error: null }));
       toast(next ? `Global Quick Palette enabled (${updated.shortcut})` : "Global Quick Palette shortcut off");
     } catch (e) {
@@ -364,7 +371,7 @@ export function Options({ version }) {
   const flipAutoUpd = async (next) => {
     setAutoBusy(true);
     try {
-      await footnote("config", "set", UPDATE_CHECK_KEY, next ? "true" : "false");
+      await run("config", "set", UPDATE_CHECK_KEY, next ? "true" : "false");
       setAutoUpd((prev) => ({ ...prev, value: next, error: null }));
       announceUpdateCheck(next);
       toast(updateCheckToast(next));
@@ -417,7 +424,7 @@ export function Options({ version }) {
               <Switch
                 checked={Boolean(hotkey.enabled)}
                 label={`Global Quick Palette shortcut (${hotkey.shortcut})`}
-                disabled={hkBusy || !hotkey.supported || hotkey.unknown}
+                disabled={hkBusy || hkLoading || !hotkey.supported || hotkey.unknown}
                 onChange={flipHotkey}
               />
             )}
@@ -453,7 +460,7 @@ export function Options({ version }) {
                 <span>{autoUpd.value ? "On" : "Off"}</span>
               </span>
             ) : (
-              <Switch checked={autoUpd.value} label="Check for updates automatically" disabled={autoBusy} onChange={flipAutoUpd} />
+              <Switch checked={autoUpd.value} label="Check for updates automatically" disabled={autoBusy || autoLoading} onChange={flipAutoUpd} />
             )}
           </div>
           {autoUpd.locked && autoUpd.reason && <p className="small warn">{autoUpd.reason}</p>}
