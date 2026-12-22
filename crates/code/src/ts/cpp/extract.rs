@@ -1011,17 +1011,7 @@ pub(in crate::ts) fn extract(
                     .and_then(function_declarator)
                     && let Some((name, name_text, scope)) = head(fd, src)
                 {
-                    let deleted = {
-                        let mut dc = n.walk();
-                        n.children(&mut dc)
-                            .any(|k| k.kind() == "delete_method_clause")
-                            || text(n, src)
-                                .trim_end()
-                                .trim_end_matches(';')
-                                .trim_end()
-                                .ends_with("= delete")
-                    };
-                    if deleted {
+                    if is_deleted_decl(n, src) {
                         continue;
                     }
                     let owner = scope.or_else(|| cx.classes.last().cloned());
@@ -1100,17 +1090,7 @@ pub(in crate::ts) fn extract(
                     {
                         continue;
                     }
-                    let deleted = {
-                        let mut dc = n.walk();
-                        n.children(&mut dc)
-                            .any(|k| k.kind() == "delete_method_clause")
-                            || text(n, src)
-                                .trim_end()
-                                .trim_end_matches(';')
-                                .trim_end()
-                                .ends_with("= delete")
-                    };
-                    if deleted {
+                    if is_deleted_decl(n, src) {
                         continue;
                     }
                     let owner = scope.or_else(|| cx.classes.last().cloned());
@@ -1135,15 +1115,7 @@ pub(in crate::ts) fn extract(
                     call.decl = true;
                     call.ns = cx.ns.join("::");
                     if let Some(args_node) = n.child_by_field_name("arguments") {
-                        let mut ac = args_node.walk();
-                        let arg_types: Vec<Option<String>> = args_node
-                            .named_children(&mut ac)
-                            .filter(|a| a.kind() != "comment")
-                            .map(|a| arg_type(a, src, &cx, &facts.raw_fields, 0))
-                            .collect();
-                        if arg_types.iter().any(Option::is_some) {
-                            facts.call_args.insert(call.range, arg_types);
-                        }
+                        record_call_args(facts, &call, args_node, src, &cx);
                     }
                     out.calls.push(call);
                 }
@@ -1184,15 +1156,7 @@ pub(in crate::ts) fn extract(
                         facts.dependent.insert(call.range);
                     }
                     if let Some(args_node) = n.child_by_field_name("arguments") {
-                        let mut ac = args_node.walk();
-                        let arg_types: Vec<Option<String>> = args_node
-                            .named_children(&mut ac)
-                            .filter(|a| a.kind() != "comment")
-                            .map(|a| arg_type(a, src, &cx, &facts.raw_fields, 0))
-                            .collect();
-                        if arg_types.iter().any(Option::is_some) {
-                            facts.call_args.insert(call.range, arg_types);
-                        }
+                        record_call_args(facts, &call, args_node, src, &cx);
                     }
                     out.calls.push(call);
                 }
@@ -1208,15 +1172,7 @@ pub(in crate::ts) fn extract(
                         .map(|a| a.named_child_count());
                     call.ns = cx.ns.join("::");
                     if let Some(args_node) = n.child_by_field_name("arguments") {
-                        let mut ac = args_node.walk();
-                        let arg_types: Vec<Option<String>> = args_node
-                            .named_children(&mut ac)
-                            .filter(|a| a.kind() != "comment")
-                            .map(|a| arg_type(a, src, &cx, &facts.raw_fields, 0))
-                            .collect();
-                        if arg_types.iter().any(Option::is_some) {
-                            facts.call_args.insert(call.range, arg_types);
-                        }
+                        record_call_args(facts, &call, args_node, src, &cx);
                     }
                     out.calls.push(call);
                 }
@@ -1234,18 +1190,7 @@ pub(in crate::ts) fn extract(
                     call.is_new = true;
                     call.args = Some(val.named_child_count());
                     call.ns = cx.ns.join("::");
-                    {
-                        let args_node = val;
-                        let mut ac = args_node.walk();
-                        let arg_types: Vec<Option<String>> = args_node
-                            .named_children(&mut ac)
-                            .filter(|a| a.kind() != "comment")
-                            .map(|a| arg_type(a, src, &cx, &facts.raw_fields, 0))
-                            .collect();
-                        if arg_types.iter().any(Option::is_some) {
-                            facts.call_args.insert(call.range, arg_types);
-                        }
-                    }
+                    record_call_args(facts, &call, val, src, &cx);
                     out.calls.push(call);
                 }
             }
@@ -1260,18 +1205,7 @@ pub(in crate::ts) fn extract(
                     call.is_new = true;
                     call.args = Some(val.named_child_count());
                     call.ns = cx.ns.join("::");
-                    {
-                        let args_node = val;
-                        let mut ac = args_node.walk();
-                        let arg_types: Vec<Option<String>> = args_node
-                            .named_children(&mut ac)
-                            .filter(|a| a.kind() != "comment")
-                            .map(|a| arg_type(a, src, &cx, &facts.raw_fields, 0))
-                            .collect();
-                        if arg_types.iter().any(Option::is_some) {
-                            facts.call_args.insert(call.range, arg_types);
-                        }
-                    }
+                    record_call_args(facts, &call, val, src, &cx);
                     out.calls.push(call);
                 }
             }
@@ -1288,18 +1222,7 @@ pub(in crate::ts) fn extract(
                     call.module_alias = Some("init".into());
                     call.args = Some(args.named_child_count());
                     call.ns = cx.ns.join("::");
-                    {
-                        let args_node = args;
-                        let mut ac = args_node.walk();
-                        let arg_types: Vec<Option<String>> = args_node
-                            .named_children(&mut ac)
-                            .filter(|a| a.kind() != "comment")
-                            .map(|a| arg_type(a, src, &cx, &facts.raw_fields, 0))
-                            .collect();
-                        if arg_types.iter().any(Option::is_some) {
-                            facts.call_args.insert(call.range, arg_types);
-                        }
-                    }
+                    record_call_args(facts, &call, args, src, &cx);
                     out.calls.push(call);
                 }
             }
@@ -1308,6 +1231,29 @@ pub(in crate::ts) fn extract(
         let mut c = n.walk();
         let kids: Vec<Node> = n.named_children(&mut c).collect();
         stack.extend(kids.into_iter().rev().map(|k| (k, next.clone())));
+    }
+}
+
+fn is_deleted_decl(n: Node<'_>, src: &[u8]) -> bool {
+    let mut dc = n.walk();
+    n.children(&mut dc)
+        .any(|k| k.kind() == "delete_method_clause")
+        || text(n, src)
+            .trim_end()
+            .trim_end_matches(';')
+            .trim_end()
+            .ends_with("= delete")
+}
+
+fn record_call_args(facts: &mut Facts, call: &Call, args_node: Node<'_>, src: &[u8], cx: &Ctx) {
+    let mut ac = args_node.walk();
+    let arg_types: Vec<Option<String>> = args_node
+        .named_children(&mut ac)
+        .filter(|a| a.kind() != "comment")
+        .map(|a| arg_type(a, src, cx, &facts.raw_fields, 0))
+        .collect();
+    if arg_types.iter().any(Option::is_some) {
+        facts.call_args.insert(call.range, arg_types);
     }
 }
 

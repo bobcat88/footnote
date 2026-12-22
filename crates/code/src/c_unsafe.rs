@@ -543,29 +543,16 @@ pub fn c_unsafe_hotspots(root: &Path, db_path: &Path) -> Result<UnsafeHotspotRep
         .filter(|(_, _, _, rel_path, _, _, _)| is_c_cpp_path(rel_path))
         .collect();
 
-    let mut caller_counts: HashMap<i64, usize> = HashMap::with_capacity(c_rows.len());
-    if !c_rows.is_empty() {
-        let mut sym_ids: Vec<i64> = c_rows.iter().map(|r| r.0).collect();
-        sym_ids.sort_unstable();
-        sym_ids.dedup();
-        let mut caller_stmt = conn.prepare(
-            "SELECT r.symbol_id, COUNT(DISTINCT r.caller_id)
-             FROM refs r
-             WHERE r.symbol_id IN (SELECT value FROM json_each(?1))
-               AND r.caller_id IS NOT NULL
-               AND r.caller_id != r.symbol_id
-             GROUP BY r.symbol_id",
-        )?;
-        for chunk in sym_ids.chunks(500) {
-            let json = serde_json::to_string(chunk)?;
-            let mut qrows = caller_stmt.query([json])?;
-            while let Some(r) = qrows.next()? {
-                let id: i64 = r.get(0)?;
-                let cnt: i64 = r.get(1)?;
-                caller_counts.insert(id, cnt.max(0) as usize);
-            }
-        }
-    }
+    let caller_counts = crate::query_caller_counts_batched(
+        &conn,
+        "SELECT r.symbol_id, COUNT(DISTINCT r.caller_id)
+         FROM refs r
+         WHERE r.symbol_id IN (SELECT value FROM json_each(?1))
+           AND r.caller_id IS NOT NULL
+           AND r.caller_id != r.symbol_id
+         GROUP BY r.symbol_id",
+        c_rows.iter().map(|r| r.0).collect(),
+    )?;
 
     let guard = crate::read::GuardCtx::new(root);
     let mut file_cache: HashMap<String, (String, Vec<usize>)> = HashMap::new();

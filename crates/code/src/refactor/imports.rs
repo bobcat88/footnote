@@ -2,8 +2,9 @@
 
 use super::graph::validate_repo_path_with_guard;
 use super::rust_mod::{
-    RustCrate, RustModPath, extend_rust_path_segs, flatten_rust_path_nodes, resolve_rust_segs,
-    resolved_matches_mod, rust_crate_for_file, rust_module_path,
+    RustCrate, RustModPath, RustUseLeaf, RustUseScopeAction, RustUseVisit, flatten_rust_path_nodes,
+    rebuild_rust_use_tree, resolve_rust_segs, resolved_matches_mod, rust_crate_for_file,
+    rust_module_path, visit_rust_use_tree,
 };
 use super::transfer::{
     RustModRewriteCtx, TransferOutputs, TransferSpec, node_text_edit, quoted_js_text_edit,
@@ -938,161 +939,88 @@ pub(super) fn split_rust_use_node(
             ctx.crate_ref,
         )
     };
-    match node.kind() {
-        "scoped_use_list" => {
-            let Some(p) = node.child_by_field_name("path") else {
-                return (Some(node_text(node, bytes).to_string()), vec![]);
-            };
-            let mut segs = prefix.to_vec();
-            extend_rust_path_segs(p, bytes, &mut segs);
+    let find_split = |segs: &[String]| -> Option<usize> {
+        (1..=segs.len()).find(|&split| {
+            resolved_matches_mod(
+                resolve_rust_segs(&segs[..split], ctx.file_mod, ctx.crate_ref).as_ref(),
+                ctx.old_mod,
+            )
+        })
+    };
+    let (kept, extracted, _) = rebuild_rust_use_tree(
+        node,
+        prefix,
+        bytes,
+        &mut |scope_node, _, cur_prefix, segs| {
             if resolved_matches_mod(
-                resolve_rust_segs(&segs, ctx.file_mod, ctx.crate_ref).as_ref(),
+                resolve_rust_segs(segs, ctx.file_mod, ctx.crate_ref).as_ref(),
                 ctx.old_mod,
             ) {
-                if prefix.is_empty() {
-                    return (Some(node_text(node, bytes).to_string()), vec![]);
+                if cur_prefix.is_empty() {
+                    return RustUseScopeAction::Replace {
+                        kept: Some(node_text(scope_node, bytes).to_string()),
+                        extracted: Vec::new(),
+                        changed: false,
+                    };
                 }
-                let list_txt = node
+                let list_txt = scope_node
                     .child_by_field_name("list")
                     .map(|l| node_text(l, bytes))
                     .unwrap_or("{}");
-                return (None, vec![format!("{}::{list_txt}", new_mod_path())]);
+                return RustUseScopeAction::Replace {
+                    kept: None,
+                    extracted: vec![format!("{}::{list_txt}", new_mod_path())],
+                    changed: true,
+                };
             }
-            let Some(list) = node.child_by_field_name("list") else {
-                return (Some(node_text(node, bytes).to_string()), vec![]);
-            };
-            let mut kept_items = Vec::new();
-            let mut extracted = Vec::new();
-            let mut cur = list.walk();
-            for ch in list.children(&mut cur) {
-                if !matches!(ch.kind(), "{" | "}" | ",") {
-                    let (k, ext) = split_rust_use_node(ch, &segs, ctx, module_aliases);
-                    if let Some(s) = k {
-                        kept_items.push(s);
-                    }
-                    extracted.extend(ext);
+            RustUseScopeAction::Descend
+        },
+        &mut |cur_prefix, leaf| {
+            if cur_prefix.is_empty() {
+                return None;
+            }
+            match leaf {
+                RustUseLeaf::Alias { segs, alias, .. } => {
+                    let split = find_split(&segs)?;
+                    let alias = alias.map(|a| node_text(a, bytes)).unwrap_or("");
+                    let base = new_mod_path();
+                    let path_str = if split < segs.len() {
+                        format!("{base}::{}", segs[split..].join("::"))
+                    } else {
+                        base
+                    };
+                    Some((None, vec![format!("{path_str} as {alias}")]))
                 }
-            }
-            if extracted.is_empty() {
-                return (Some(node_text(node, bytes).to_string()), vec![]);
-            }
-            let kept = if kept_items.is_empty() {
-                None
-            } else {
-                Some(format!(
-                    "{}::{{{}}}",
-                    node_text(p, bytes),
-                    kept_items.join(", ")
-                ))
-            };
-            (kept, extracted)
-        }
-        "use_list" => {
-            let mut kept_items = Vec::new();
-            let mut extracted = Vec::new();
-            let mut cur = node.walk();
-            for ch in node.children(&mut cur) {
-                if !matches!(ch.kind(), "{" | "}" | ",") {
-                    let (k, ext) = split_rust_use_node(ch, prefix, ctx, module_aliases);
-                    if let Some(s) = k {
-                        kept_items.push(s);
-                    }
-                    extracted.extend(ext);
+                RustUseLeaf::Glob { segs, .. } => {
+                    let split = find_split(&segs)?;
+                    let base = new_mod_path();
+                    let path_str = if split < segs.len() {
+                        format!("{base}::{}::*", segs[split..].join("::"))
+                    } else {
+                        format!("{base}::*")
+                    };
+                    Some((None, vec![path_str]))
                 }
-            }
-            if extracted.is_empty() {
-                return (Some(node_text(node, bytes).to_string()), vec![]);
-            }
-            let kept = if kept_items.is_empty() {
-                None
-            } else {
-                Some(format!("{{{}}}", kept_items.join(", ")))
-            };
-            (kept, extracted)
-        }
-        "use_as_clause" => {
-            if let Some(p) = node.child_by_field_name("path") {
-                let mut segs = prefix.to_vec();
-                extend_rust_path_segs(p, bytes, &mut segs);
-                for split in 1..=segs.len() {
-                    if resolved_matches_mod(
-                        resolve_rust_segs(&segs[..split], ctx.file_mod, ctx.crate_ref).as_ref(),
-                        ctx.old_mod,
-                    ) && !prefix.is_empty()
+                RustUseLeaf::Plain { node, segs } if node.kind() != "self" => {
+                    let split = find_split(&segs)?;
+                    if split == segs.len()
+                        && let Some(last) = segs.last()
                     {
-                        let alias = node
-                            .child_by_field_name("alias")
-                            .map(|a| node_text(a, bytes))
-                            .unwrap_or("");
-                        let base = new_mod_path();
-                        let path_str = if split < segs.len() {
-                            format!("{base}::{}", segs[split..].join("::"))
-                        } else {
-                            base
-                        };
-                        return (None, vec![format!("{path_str} as {alias}")]);
+                        module_aliases.insert(last.clone());
                     }
+                    let base = new_mod_path();
+                    let path_str = if split < segs.len() {
+                        format!("{base}::{}", segs[split..].join("::"))
+                    } else {
+                        base
+                    };
+                    Some((None, vec![path_str]))
                 }
+                RustUseLeaf::Plain { .. } => None,
             }
-            (Some(node_text(node, bytes).to_string()), vec![])
-        }
-        "use_wildcard" => {
-            if !prefix.is_empty() {
-                let mut segs = prefix.to_vec();
-                let mut cur = node.walk();
-                for ch in node.children(&mut cur) {
-                    if matches!(
-                        ch.kind(),
-                        "scoped_identifier" | "identifier" | "crate" | "super" | "self"
-                    ) {
-                        extend_rust_path_segs(ch, bytes, &mut segs);
-                    }
-                }
-                for split in 1..=segs.len() {
-                    if resolved_matches_mod(
-                        resolve_rust_segs(&segs[..split], ctx.file_mod, ctx.crate_ref).as_ref(),
-                        ctx.old_mod,
-                    ) {
-                        let base = new_mod_path();
-                        let path_str = if split < segs.len() {
-                            format!("{base}::{}::*", segs[split..].join("::"))
-                        } else {
-                            format!("{base}::*")
-                        };
-                        return (None, vec![path_str]);
-                    }
-                }
-            }
-            (Some(node_text(node, bytes).to_string()), vec![])
-        }
-        "scoped_identifier" | "identifier" => {
-            let mut segs = prefix.to_vec();
-            extend_rust_path_segs(node, bytes, &mut segs);
-            if !prefix.is_empty() {
-                for split in 1..=segs.len() {
-                    if resolved_matches_mod(
-                        resolve_rust_segs(&segs[..split], ctx.file_mod, ctx.crate_ref).as_ref(),
-                        ctx.old_mod,
-                    ) {
-                        if split == segs.len()
-                            && let Some(last) = segs.last()
-                        {
-                            module_aliases.insert(last.clone());
-                        }
-                        let base = new_mod_path();
-                        let path_str = if split < segs.len() {
-                            format!("{base}::{}", segs[split..].join("::"))
-                        } else {
-                            base
-                        };
-                        return (None, vec![path_str]);
-                    }
-                }
-            }
-            (Some(node_text(node, bytes).to_string()), vec![])
-        }
-        _ => (Some(node_text(node, bytes).to_string()), vec![]),
-    }
+        },
+    );
+    (kept, extracted)
 }
 
 pub(super) fn rewrite_rust_use_mod_prefix(
@@ -1102,71 +1030,42 @@ pub(super) fn rewrite_rust_use_mod_prefix(
     module_aliases: &mut HashSet<String>,
     out: &mut Vec<TextEdit>,
 ) {
-    let bytes = ctx.bytes;
-    match node.kind() {
-        "scoped_use_list" => {
-            if let Some(p) = node.child_by_field_name("path") {
-                let mut nodes = Vec::new();
-                flatten_rust_path_nodes(p, &mut nodes);
-                let mut segs = prefix.to_vec();
-                extend_rust_path_segs(p, bytes, &mut segs);
-                if try_rewrite_rust_nodes_prefix(&nodes, prefix, ctx, out) {
-                    return;
-                }
-                if let Some(list) = node.child_by_field_name("list") {
-                    let mut cur = list.walk();
-                    for ch in list.children(&mut cur) {
-                        if !matches!(ch.kind(), "{" | "}" | ",") {
-                            rewrite_rust_use_mod_prefix(ch, &segs, ctx, module_aliases, out);
-                        }
+    let rewrite_path = |p: Node<'_>, cur_prefix: &[String], out: &mut Vec<TextEdit>| -> bool {
+        let mut nodes = Vec::new();
+        flatten_rust_path_nodes(p, &mut nodes);
+        try_rewrite_rust_nodes_prefix(&nodes, cur_prefix, ctx, out)
+    };
+    visit_rust_use_tree(
+        node,
+        prefix,
+        ctx.bytes,
+        &mut |cur_prefix, visit| match visit {
+            RustUseVisit::Scope { path } => !rewrite_path(path, cur_prefix, out),
+            RustUseVisit::Leaf(leaf) => {
+                match leaf {
+                    RustUseLeaf::Alias { path, .. } => {
+                        let _ = rewrite_path(path, cur_prefix, out);
                     }
+                    RustUseLeaf::Glob { path: Some(p), .. } => {
+                        let _ = rewrite_path(p, cur_prefix, out);
+                    }
+                    RustUseLeaf::Glob { path: None, .. } => {}
+                    RustUseLeaf::Plain { node, segs } if node.kind() != "self" => {
+                        if resolved_matches_mod(
+                            resolve_rust_segs(&segs, ctx.file_mod, ctx.crate_ref).as_ref(),
+                            ctx.old_mod,
+                        ) && let Some(last) = segs.last()
+                        {
+                            module_aliases.insert(last.clone());
+                        }
+                        let _ = rewrite_path(node, cur_prefix, out);
+                    }
+                    RustUseLeaf::Plain { .. } => {}
                 }
+                true
             }
-        }
-        "use_list" => {
-            let mut cur = node.walk();
-            for ch in node.children(&mut cur) {
-                if !matches!(ch.kind(), "{" | "}" | ",") {
-                    rewrite_rust_use_mod_prefix(ch, prefix, ctx, module_aliases, out);
-                }
-            }
-        }
-        "use_as_clause" => {
-            if let Some(p) = node.child_by_field_name("path") {
-                let mut nodes = Vec::new();
-                flatten_rust_path_nodes(p, &mut nodes);
-                let _ = try_rewrite_rust_nodes_prefix(&nodes, prefix, ctx, out);
-            }
-        }
-        "use_wildcard" => {
-            let mut cur = node.walk();
-            for ch in node.children(&mut cur) {
-                if matches!(
-                    ch.kind(),
-                    "scoped_identifier" | "identifier" | "crate" | "super" | "self"
-                ) {
-                    let mut nodes = Vec::new();
-                    flatten_rust_path_nodes(ch, &mut nodes);
-                    let _ = try_rewrite_rust_nodes_prefix(&nodes, prefix, ctx, out);
-                }
-            }
-        }
-        "scoped_identifier" | "identifier" => {
-            let mut nodes = Vec::new();
-            flatten_rust_path_nodes(node, &mut nodes);
-            let mut full_segs = prefix.to_vec();
-            extend_rust_path_segs(node, bytes, &mut full_segs);
-            if resolved_matches_mod(
-                resolve_rust_segs(&full_segs, ctx.file_mod, ctx.crate_ref).as_ref(),
-                ctx.old_mod,
-            ) && let Some(last) = full_segs.last()
-            {
-                module_aliases.insert(last.clone());
-            }
-            let _ = try_rewrite_rust_nodes_prefix(&nodes, prefix, ctx, out);
-        }
-        _ => {}
-    }
+        },
+    );
 }
 
 pub(super) fn rewrite_rust_path_mod_prefix(
@@ -1267,9 +1166,7 @@ pub(super) fn format_rust_mod_replacement(
 // JS / TS / Python Path Helpers
 // ---------------------------------------------------------------------------
 
-pub(super) fn strip_quotes(s: &str) -> &str {
-    s.trim().trim_matches('"').trim_matches('\'')
-}
+pub(super) use crate::ts::strip_quotes;
 
 /// Every static module source of a JS/TS tree, in document order: the string of `import ... from 'x'`, `import 'x'` and of a
 /// re-export `export ... from 'x'` / `export * from 'x'`. A plain `export const a = 1` has no `source`. Walks with a

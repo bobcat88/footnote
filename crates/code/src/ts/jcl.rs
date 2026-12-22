@@ -51,46 +51,19 @@ fn strip_seq(line: &str) -> (&str, bool) {
 /// Find the `(row, col)` of a top-level `DSN=` or `DSNAME=` operand value (ignoring
 /// substrings inside quoted operands such as `PARM='DSN=...'` or keys like `DUMMYDSN=`).
 fn find_dsn_value_col(ops: &str, col_start: i32, row: i32) -> Option<(i32, i32)> {
-    let mut depth = 0usize;
-    let mut in_quotes = false;
-    let mut start = 0usize;
-    let bytes = ops.as_bytes();
-    let mut i = 0;
-    let check_part = |part_start: usize, part_end: usize| -> Option<(i32, i32)> {
+    for (part_start, part_end) in super::mainframe::split_operand_spans(ops) {
         let part = &ops[part_start..part_end];
-        let (k, _) = part.split_once('=')?;
+        let Some((k, _)) = part.split_once('=') else {
+            continue;
+        };
         let key = k.trim();
         if key.eq_ignore_ascii_case("DSN") || key.eq_ignore_ascii_case("DSNAME") {
             let eq_off = part.find('=')?;
             let col = col_start + (part_start + eq_off + 1) as i32;
             return Some((row, col));
         }
-        None
-    };
-    while i < bytes.len() {
-        let b = bytes[i];
-        if b == b'\'' {
-            if in_quotes && bytes.get(i + 1) == Some(&b'\'') {
-                i += 2;
-                continue;
-            }
-            in_quotes = !in_quotes;
-        } else if !in_quotes {
-            match b {
-                b'(' => depth += 1,
-                b')' => depth = depth.saturating_sub(1),
-                b',' if depth == 0 => {
-                    if let Some(loc) = check_part(start, i) {
-                        return Some(loc);
-                    }
-                    start = i + 1;
-                }
-                _ => {}
-            }
-        }
-        i += 1;
     }
-    check_part(start, ops.len())
+    None
 }
 /// Whether an operand slice ends with an unquoted comma (continuation).
 fn ends_with_comma(ops: &str) -> bool {

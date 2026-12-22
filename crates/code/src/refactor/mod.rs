@@ -16,7 +16,8 @@ use crate::scip;
 use crate::ts::{dir_of, normalize_repo_path, resolve_relative_js_import, strip_js_ext};
 use anyhow::{Context, Result, bail, ensure};
 use rusqlite::{Connection, OpenFlags};
-use serde_json::{Value, json};
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fs::{self, OpenOptions};
 use std::io::Write as _;
@@ -30,7 +31,8 @@ pub use apply::apply_plan;
 pub const REFACTOR_PLAN_VERSION: u32 = 1;
 
 /// Supported atomic workspace refactor operations.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
 pub enum RefactorKind {
     Rename,
     Move,
@@ -60,7 +62,8 @@ impl RefactorKind {
 }
 
 /// Filesystem action planned for a single repo-relative path.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
 pub enum FileAction {
     Edit,
     Create,
@@ -90,7 +93,7 @@ impl FileAction {
 }
 
 /// Single exact UTF-8 byte replacement inside an edited file.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TextEdit {
     pub start_byte: usize,
     pub end_byte: usize,
@@ -99,136 +102,82 @@ pub struct TextEdit {
     pub new_text: String,
 }
 
-impl TextEdit {
-    fn to_json(&self) -> Value {
-        json!({
-            "start_byte": self.start_byte,
-            "end_byte": self.end_byte,
-            "line": self.line,
-            "old_text": self.old_text,
-            "new_text": self.new_text,
-        })
-    }
-
-    fn from_json(v: &Value) -> Result<Self> {
-        let obj = v.as_object().context("edit entry must be an object")?;
-        let start_byte = json_usize(obj.get("start_byte"), "start_byte")?;
-        let end_byte = json_usize(obj.get("end_byte"), "end_byte")?;
-        ensure!(
-            start_byte <= end_byte,
-            "edit start_byte ({start_byte}) exceeds end_byte ({end_byte})"
-        );
-        let line = json_usize(obj.get("line"), "line")?;
-        let old_text = json_string(obj.get("old_text"), "old_text")?;
-        let new_text = json_string(obj.get("new_text"), "new_text")?;
-        Ok(Self {
-            start_byte,
-            end_byte,
-            line,
-            old_text,
-            new_text,
-        })
-    }
-}
-
 /// Planned change and live SHA-256 precondition for one repo-relative file.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct FilePlan {
     pub path: String,
     pub sha256: String,
     pub action: FileAction,
     pub edits: Vec<TextEdit>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub content: Option<String>,
 }
 
 impl FilePlan {
-    fn to_json(&self) -> Value {
-        let mut obj = serde_json::Map::new();
-        obj.insert("path".into(), json!(self.path));
-        obj.insert("sha256".into(), json!(self.sha256));
-        obj.insert("action".into(), json!(self.action.as_str()));
-        obj.insert(
-            "edits".into(),
-            Value::Array(self.edits.iter().map(TextEdit::to_json).collect()),
+    fn validate(&self) -> Result<()> {
+        let normalized = normalize_rel_path(&self.path)
+            .map_err(|r| anyhow::anyhow!("invalid file path {:?}: {}", self.path, r.message()))?;
+        ensure!(
+            normalized == self.path,
+            "file plan path {:?} is not normalized (expected {:?})",
+            self.path,
+            normalized
         );
-        if let Some(content) = &self.content {
-            obj.insert("content".into(), json!(content));
-        }
-        Value::Object(obj)
-    }
-
-    fn from_json(v: &Value) -> Result<Self> {
-        let obj = v.as_object().context("file plan entry must be an object")?;
-        let raw_path = json_string(obj.get("path"), "path")?;
-        let path = normalize_rel_path(&raw_path)
-            .map_err(|r| anyhow::anyhow!("invalid file path {raw_path:?}: {}", r.message()))?;
-        let sha256 = json_string(obj.get("sha256"), "sha256")?;
-        let action = FileAction::parse(&json_string(obj.get("action"), "action")?)?;
-        let edits_val = obj
-            .get("edits")
-            .and_then(Value::as_array)
-            .context("file plan `edits` must be an array")?;
-        let mut edits = Vec::with_capacity(edits_val.len());
-        for ev in edits_val {
-            edits.push(TextEdit::from_json(ev)?);
-        }
-        validate_non_overlapping_edits(&path, &edits)?;
-        let content = match obj.get("content") {
-            None | Some(Value::Null) => None,
-            Some(Value::String(s)) => Some(s.clone()),
-            Some(_) => bail!("file plan `content` must be a string"),
-        };
-        match action {
+        validate_non_overlapping_edits(&self.path, &self.edits)?;
+        match self.action {
             FileAction::Create => {
                 ensure!(
-                    content.is_some(),
-                    "create plan for `{path}` requires `content`"
+                    self.content.is_some(),
+                    "create plan for `{}` requires `content`",
+                    self.path
                 );
                 ensure!(
-                    edits.is_empty(),
-                    "create plan for `{path}` must not include `edits`"
+                    self.edits.is_empty(),
+                    "create plan for `{}` must not include `edits`",
+                    self.path
                 );
             }
             FileAction::Edit => {
                 ensure!(
-                    !sha256.is_empty(),
-                    "edit plan for `{path}` requires non-empty `sha256`"
+                    !self.sha256.is_empty(),
+                    "edit plan for `{}` requires non-empty `sha256`",
+                    self.path
                 );
                 ensure!(
-                    content.is_none(),
-                    "edit plan for `{path}` must not include `content`"
+                    self.content.is_none(),
+                    "edit plan for `{}` must not include `content`",
+                    self.path
                 );
             }
             FileAction::Delete => {
                 ensure!(
-                    !sha256.is_empty(),
-                    "delete plan for `{path}` requires non-empty `sha256`"
+                    !self.sha256.is_empty(),
+                    "delete plan for `{}` requires non-empty `sha256`",
+                    self.path
                 );
                 ensure!(
-                    edits.is_empty(),
-                    "delete plan for `{path}` must not include `edits`"
+                    self.edits.is_empty(),
+                    "delete plan for `{}` must not include `edits`",
+                    self.path
                 );
                 ensure!(
-                    content.is_none(),
-                    "delete plan for `{path}` must not include `content`"
+                    self.content.is_none(),
+                    "delete plan for `{}` must not include `content`",
+                    self.path
                 );
             }
         }
-        Ok(Self {
-            path,
-            sha256,
-            action,
-            edits,
-            content,
-        })
+        Ok(())
     }
 }
 
 /// Diagnostic explaining why a refactor plan is unsafe or blocked.
-#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 pub struct RefactorConflict {
     pub kind: String,
+    #[serde(default)]
     pub path: Option<String>,
+    #[serde(default)]
     pub line: Option<usize>,
     pub detail: String,
 }
@@ -256,40 +205,10 @@ impl RefactorConflict {
             detail: detail.into(),
         }
     }
-
-    fn to_json(&self) -> Value {
-        json!({
-            "kind": self.kind,
-            "path": self.path,
-            "line": self.line,
-            "detail": self.detail,
-        })
-    }
-
-    fn from_json(v: &Value) -> Result<Self> {
-        let obj = v.as_object().context("conflict entry must be an object")?;
-        let kind = json_string(obj.get("kind"), "kind")?;
-        let path = match obj.get("path") {
-            None | Some(Value::Null) => None,
-            Some(Value::String(s)) => Some(s.clone()),
-            Some(_) => bail!("conflict `path` must be a string or null"),
-        };
-        let line = match obj.get("line") {
-            None | Some(Value::Null) => None,
-            Some(v) => Some(json_usize(Some(v), "line")?),
-        };
-        let detail = json_string(obj.get("detail"), "detail")?;
-        Ok(Self {
-            kind,
-            path,
-            line,
-            detail,
-        })
-    }
 }
 
 /// Complete deterministic workspace refactor plan.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RefactorPlan {
     pub version: u32,
     pub kind: RefactorKind,
@@ -306,74 +225,38 @@ impl RefactorPlan {
     /// Serialize the plan deterministically to JSON.
     #[must_use]
     pub fn to_json(&self) -> Value {
-        json!({
-            "version": self.version,
-            "kind": self.kind.as_str(),
-            "root": self.root,
-            "target": self.target,
-            "to": self.to,
-            "safe": self.safe,
-            "conflicts": self.conflicts.iter().map(RefactorConflict::to_json).collect::<Vec<_>>(),
-            "files": self.files.iter().map(FilePlan::to_json).collect::<Vec<_>>(),
-            "summary": self.summary,
-        })
+        serde_json::to_value(self).unwrap_or(Value::Null)
+    }
+
+    /// Validate version, file paths, non-overlapping edits, and file-action invariants.
+    pub fn validate(&self) -> Result<()> {
+        ensure!(
+            self.version == REFACTOR_PLAN_VERSION,
+            "unsupported refactor plan version {} (expected {REFACTOR_PLAN_VERSION})",
+            self.version
+        );
+        for file in &self.files {
+            file.validate()?;
+        }
+        Ok(())
     }
 
     /// Deserialize and structurally validate a [`RefactorPlan`] from JSON.
     pub fn from_json(v: &Value) -> Result<Self> {
-        let obj = v
-            .as_object()
-            .context("refactor plan must be a JSON object")?;
-        let version_u64 = obj
-            .get("version")
-            .and_then(Value::as_u64)
-            .context("refactor plan `version` must be an integer")?;
-        let version = u32::try_from(version_u64).context("invalid refactor plan `version`")?;
-        ensure!(
-            version == REFACTOR_PLAN_VERSION,
-            "unsupported refactor plan version {version} (expected {REFACTOR_PLAN_VERSION})"
-        );
-        let kind = RefactorKind::parse(&json_string(obj.get("kind"), "kind")?)?;
-        let root = json_string(obj.get("root"), "root")?;
-        let target = json_string(obj.get("target"), "target")?;
-        let to = json_string(obj.get("to"), "to")?;
-        let safe = obj
-            .get("safe")
-            .and_then(Value::as_bool)
-            .context("refactor plan `safe` must be a boolean")?;
-        let conflicts_val = obj
-            .get("conflicts")
-            .and_then(Value::as_array)
-            .context("refactor plan `conflicts` must be an array")?;
-        let mut conflicts = Vec::with_capacity(conflicts_val.len());
-        for cv in conflicts_val {
-            conflicts.push(RefactorConflict::from_json(cv)?);
+        let mut plan: Self =
+            serde_json::from_value(v.clone()).context("invalid refactor plan JSON")?;
+        for file in &mut plan.files {
+            file.path = normalize_rel_path(&file.path).map_err(|r| {
+                anyhow::anyhow!("invalid file path {:?}: {}", file.path, r.message())
+            })?;
         }
-        let files_val = obj
-            .get("files")
-            .and_then(Value::as_array)
-            .context("refactor plan `files` must be an array")?;
-        let mut files = Vec::with_capacity(files_val.len());
-        for fv in files_val {
-            files.push(FilePlan::from_json(fv)?);
-        }
-        let summary = json_string(obj.get("summary"), "summary")?;
-        Ok(Self {
-            version,
-            kind,
-            root,
-            target,
-            to,
-            safe,
-            conflicts,
-            files,
-            summary,
-        })
+        plan.validate()?;
+        Ok(plan)
     }
 }
 
 /// Execution summary returned by [`apply_plan`].
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ApplyReport {
     pub ok: bool,
     pub kind: RefactorKind,
@@ -389,30 +272,8 @@ impl ApplyReport {
     /// Serialize the execution report to JSON.
     #[must_use]
     pub fn to_json(&self) -> Value {
-        json!({
-            "ok": self.ok,
-            "kind": self.kind.as_str(),
-            "root": self.root,
-            "applied_files": self.applied_files,
-            "edited": self.edited,
-            "created": self.created,
-            "deleted": self.deleted,
-            "reindexed": self.reindexed,
-        })
+        serde_json::to_value(self).unwrap_or(Value::Null)
     }
-}
-
-fn json_string(v: Option<&Value>, field: &str) -> Result<String> {
-    v.and_then(Value::as_str)
-        .map(str::to_string)
-        .with_context(|| format!("refactor plan `{field}` must be a string"))
-}
-
-fn json_usize(v: Option<&Value>, field: &str) -> Result<usize> {
-    let n = v
-        .and_then(Value::as_u64)
-        .with_context(|| format!("refactor plan `{field}` must be a non-negative integer"))?;
-    usize::try_from(n).with_context(|| format!("refactor plan `{field}` overflows usize"))
 }
 
 fn validate_non_overlapping_edits(path: &str, edits: &[TextEdit]) -> Result<()> {
@@ -434,6 +295,7 @@ fn validate_non_overlapping_edits(path: &str, edits: &[TextEdit]) -> Result<()> 
 }
 
 mod cycle;
+mod decls;
 mod graph;
 mod imports;
 mod rename;
@@ -450,11 +312,11 @@ use graph::{
 use imports::{js_import_sources, python_module_name, resolve_python_from_in_files, strip_quotes};
 use rename::{
     ImportBinding, ImportMatchCtx, collect_file_declarations, collect_rust_use_def_refs,
-    is_top_decl_kind, plan_rename,
+    plan_rename,
 };
 use rust_mod::{
-    RustCrate, RustModPath, discover_rust_crates, extend_rust_path_segs, flatten_rust_path_nodes,
-    resolve_rust_segs, resolved_matches_mod, rust_crate_for_file, rust_module_path,
+    RustCrate, RustModPath, discover_rust_crates, flatten_rust_path_nodes, resolve_rust_segs,
+    resolved_matches_mod, rust_crate_for_file, rust_module_path,
 };
 use transfer::{plan_dissolve, plan_move};
 
@@ -576,5 +438,45 @@ mod security_tests {
             "expected parse_depth_exceeded: {:?}",
             deep_rename.conflicts
         );
+    }
+
+    #[test]
+    fn refactor_plan_json_preserves_null_conflict_fields_and_omits_none_content() {
+        let plan = RefactorPlan {
+            version: REFACTOR_PLAN_VERSION,
+            kind: RefactorKind::Move,
+            root: "/repo".into(),
+            target: "src/a.rs".into(),
+            to: "src/b.rs".into(),
+            safe: false,
+            conflicts: vec![RefactorConflict::new("blocked", "cannot move")],
+            files: vec![
+                FilePlan {
+                    path: "src/a.rs".into(),
+                    sha256: "abc".into(),
+                    action: FileAction::Delete,
+                    edits: vec![],
+                    content: None,
+                },
+                FilePlan {
+                    path: "src/b.rs".into(),
+                    sha256: String::new(),
+                    action: FileAction::Create,
+                    edits: vec![],
+                    content: Some("pub fn x() {}\n".into()),
+                },
+            ],
+            summary: "blocked".into(),
+        };
+        let val = plan.to_json();
+        let conflict = val["conflicts"][0].as_object().unwrap();
+        assert_eq!(conflict.get("path"), Some(&Value::Null));
+        assert_eq!(conflict.get("line"), Some(&Value::Null));
+        let del = val["files"][0].as_object().unwrap();
+        assert!(!del.contains_key("content"));
+        let cre = val["files"][1].as_object().unwrap();
+        assert_eq!(cre["content"], Value::String("pub fn x() {}\n".into()));
+        let roundtrip = RefactorPlan::from_json(&val).unwrap();
+        assert_eq!(roundtrip, plan);
     }
 }

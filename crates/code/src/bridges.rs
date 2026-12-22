@@ -765,87 +765,198 @@ fn normalize_route_ref(raw: &str, is_output: bool) -> Option<(Option<String>, St
 }
 
 #[derive(Clone, Copy)]
-enum CommentStyle {
+pub(crate) enum CommentStyle {
     C,
     Python,
+    Sql,
 }
 
-fn strip_comments_preserve_lines(text: &str, style: CommentStyle) -> String {
-    let mut out = String::with_capacity(text.len());
-    let mut chars = text.chars().peekable();
-    let mut quote: Option<char> = None;
-    let mut escaped = false;
-    let mut in_line_comment = false;
-    let mut in_block_comment = false;
+#[derive(Clone, Copy)]
+pub(crate) struct CommentOptions {
+    pub(crate) style: CommentStyle,
+    pub(crate) preserve_lines: bool,
+    pub(crate) rust_char_literals: bool,
+}
 
-    while let Some(ch) = chars.next() {
-        if in_line_comment {
-            if ch == '\n' {
-                in_line_comment = false;
-                out.push('\n');
+pub(crate) fn rust_char_literal_end(s: &str, start: usize) -> Option<usize> {
+    let bytes = s.as_bytes();
+    if bytes.get(start) != Some(&b'\'') {
+        return None;
+    }
+    if bytes.get(start + 1) == Some(&b'\\') {
+        let mut i = start + 2;
+        let limit = (start + 16).min(bytes.len());
+        while i < limit {
+            if bytes[i] == b'\\' && i + 1 < bytes.len() {
+                i += 2;
+                continue;
             }
-            continue;
-        }
-        if in_block_comment {
-            if ch == '\n' {
-                out.push('\n');
-            } else if ch == '*' && chars.peek() == Some(&'/') {
-                chars.next();
-                in_block_comment = false;
-                out.push(' ');
+            if bytes[i] == b'\'' {
+                return Some(i + 1);
             }
-            continue;
-        }
-        if let Some(q) = quote {
-            out.push(ch);
-            if escaped {
-                escaped = false;
-            } else if ch == '\\' {
-                escaped = true;
-            } else if ch == q {
-                quote = None;
+            if bytes[i] == b'\n' {
+                return None;
             }
-            continue;
+            i += 1;
         }
-        match style {
-            CommentStyle::Python => {
-                if ch == '#' {
-                    in_line_comment = true;
-                    continue;
+        return None;
+    }
+    let ch = s.get(start + 1..)?.chars().next()?;
+    if ch == '\'' || ch == '\\' || ch == '\n' {
+        return None;
+    }
+    let after = start + 1 + ch.len_utf8();
+    (bytes.get(after) == Some(&b'\'')).then_some(after + 1)
+}
+
+pub(crate) fn strip_comments_with(text: &str, opts: CommentOptions, in_block: &mut bool) -> String {
+    if matches!(opts.style, CommentStyle::Python) {
+        let mut out = String::with_capacity(text.len());
+        let mut quote: Option<char> = None;
+        let mut escaped = false;
+        let mut in_line_comment = false;
+        for ch in text.chars() {
+            if in_line_comment {
+                if ch == '\n' {
+                    in_line_comment = false;
+                    out.push('\n');
                 }
+                continue;
+            }
+            if let Some(q) = quote {
+                out.push(ch);
+                if escaped {
+                    escaped = false;
+                } else if ch == '\\' {
+                    escaped = true;
+                } else if ch == q {
+                    quote = None;
+                }
+            } else if ch == '#' {
+                if opts.preserve_lines {
+                    in_line_comment = true;
+                } else {
+                    break;
+                }
+            } else {
                 if ch == '"' || ch == '\'' {
                     quote = Some(ch);
                 }
                 out.push(ch);
             }
-            CommentStyle::C => {
-                if ch == '/' && chars.peek() == Some(&'/') {
-                    chars.next();
-                    in_line_comment = true;
-                    continue;
-                }
-                if ch == '/' && chars.peek() == Some(&'*') {
-                    chars.next();
-                    in_block_comment = true;
-                    continue;
-                }
-                if ch == '"' || ch == '\'' || ch == '`' {
-                    quote = Some(ch);
-                }
-                out.push(ch);
+        }
+        return out;
+    }
+
+    let bytes = text.as_bytes();
+    let line_opener = if matches!(opts.style, CommentStyle::Sql) {
+        b"--"
+    } else {
+        b"//"
+    };
+    let mut out = String::with_capacity(text.len());
+    let mut i = 0;
+    let mut quote: Option<u8> = None;
+    let mut escaped = false;
+    let mut in_line_comment = false;
+    while i < bytes.len() {
+        if in_line_comment {
+            if bytes[i] == b'\n' {
+                in_line_comment = false;
+                out.push('\n');
             }
+            i += 1;
+            continue;
+        }
+        if *in_block {
+            if bytes[i] == b'\n' && opts.preserve_lines {
+                out.push('\n');
+                i += 1;
+            } else if i + 1 < bytes.len() && bytes[i] == b'*' && bytes[i + 1] == b'/' {
+                *in_block = false;
+                i += 2;
+                if opts.preserve_lines {
+                    out.push(' ');
+                }
+            } else {
+                i += 1;
+            }
+            continue;
+        }
+        if let Some(q) = quote {
+            let b = bytes[i];
+            if escaped {
+                escaped = false;
+            } else if b == b'\\' {
+                escaped = true;
+            } else if b == q {
+                quote = None;
+            }
+            if let Some(ch) = text[i..].chars().next() {
+                out.push(ch);
+                i += ch.len_utf8();
+            } else {
+                break;
+            }
+            continue;
+        }
+        if i + 1 < bytes.len() && &bytes[i..i + 2] == line_opener {
+            if opts.preserve_lines {
+                in_line_comment = true;
+                i += 2;
+                continue;
+            }
+            break;
+        }
+        if i + 1 < bytes.len() && bytes[i] == b'/' && bytes[i + 1] == b'*' {
+            *in_block = true;
+            i += 2;
+            continue;
+        }
+        if bytes[i] == b'"'
+            || bytes[i] == b'`'
+            || (bytes[i] == b'\''
+                && (!opts.rust_char_literals || rust_char_literal_end(text, i).is_some()))
+        {
+            quote = Some(bytes[i]);
+        }
+        if let Some(ch) = text[i..].chars().next() {
+            out.push(ch);
+            i += ch.len_utf8();
+        } else {
+            break;
         }
     }
     out
 }
 
-fn first_quoted_literal(s: &str) -> Option<&str> {
+fn strip_comments_preserve_lines(text: &str, style: CommentStyle) -> String {
+    let mut in_block = false;
+    strip_comments_with(
+        text,
+        CommentOptions {
+            style,
+            preserve_lines: true,
+            rust_char_literals: false,
+        },
+        &mut in_block,
+    )
+}
+
+pub(crate) fn scan_first_string_literal(
+    s: &str,
+    allow_raw: bool,
+    reject_interpolation: bool,
+) -> Option<&str> {
     let trimmed = s.trim_start();
-    let (quote, rest) = trimmed
-        .strip_prefix('"')
-        .map(|r| (b'"', r))
-        .or_else(|| trimmed.strip_prefix('\'').map(|r| (b'\'', r)))
-        .or_else(|| trimmed.strip_prefix('`').map(|r| (b'`', r)))?;
+    let (quote, rest) = if allow_raw {
+        trimmed.strip_prefix("r\"").map(|r| (b'"', r))
+    } else {
+        None
+    }
+    .or_else(|| trimmed.strip_prefix('"').map(|r| (b'"', r)))
+    .or_else(|| trimmed.strip_prefix('\'').map(|r| (b'\'', r)))
+    .or_else(|| trimmed.strip_prefix('`').map(|r| (b'`', r)))?;
     let bytes = rest.as_bytes();
     let mut i = 0;
     while i < bytes.len() {
@@ -855,7 +966,7 @@ fn first_quoted_literal(s: &str) -> Option<&str> {
         }
         if bytes[i] == quote {
             let val = &rest[..i];
-            if quote == b'`' && val.contains("${") {
+            if quote == b'`' && reject_interpolation && val.contains("${") {
                 return None;
             }
             return Some(val);
@@ -863,6 +974,10 @@ fn first_quoted_literal(s: &str) -> Option<&str> {
         i += 1;
     }
     None
+}
+
+fn first_quoted_literal(s: &str) -> Option<&str> {
+    scan_first_string_literal(s, false, true)
 }
 
 fn is_ident_char(b: u8) -> bool {

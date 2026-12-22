@@ -124,8 +124,8 @@ pub(super) fn operand_slice(s: &str) -> &str {
     operand_slice_with_quote(s, &mut in_quotes)
 }
 
-/// Split operands at top-level commas (outside parentheses and single quotes).
-pub(super) fn split_operands(ops: &str) -> Vec<&str> {
+/// Byte-offset spans of top-level comma-separated operands (outside parentheses and single quotes).
+pub(super) fn split_operand_spans(ops: &str) -> Vec<(usize, usize)> {
     let mut out = Vec::new();
     let mut depth = 0usize;
     let mut in_quotes = false;
@@ -145,10 +145,7 @@ pub(super) fn split_operands(ops: &str) -> Vec<&str> {
                 b'(' => depth += 1,
                 b')' => depth = depth.saturating_sub(1),
                 b',' if depth == 0 => {
-                    let part = ops[start..i].trim();
-                    if !part.is_empty() {
-                        out.push(part);
-                    }
+                    out.push((start, i));
                     start = i + 1;
                 }
                 _ => {}
@@ -156,11 +153,19 @@ pub(super) fn split_operands(ops: &str) -> Vec<&str> {
         }
         i += 1;
     }
-    let tail = ops[start..].trim();
-    if !tail.is_empty() {
-        out.push(tail);
-    }
+    out.push((start, ops.len()));
     out
+}
+
+/// Split operands at top-level commas (outside parentheses and single quotes).
+pub(super) fn split_operands(ops: &str) -> Vec<&str> {
+    split_operand_spans(ops)
+        .into_iter()
+        .filter_map(|(s, e)| {
+            let part = ops[s..e].trim();
+            (!part.is_empty()).then_some(part)
+        })
+        .collect()
 }
 
 /// Unquote a single-quoted mainframe literal, unescaping doubled `''` quotes.

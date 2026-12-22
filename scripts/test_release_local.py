@@ -1118,6 +1118,245 @@ class TestReleaseLocal(unittest.TestCase):
             self.assertEqual(refreshed, [])
             self.assertEqual(len(calls), 1)
 
+    def test_build_artifacts_cpu_only_gguf_passes_llama_feature(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp) / "repo"
+            out_dir = Path(tmp) / "out"
+            short_target = Path(tmp) / "fn-gguf"
+            (root / "crates" / "gguf-runtime").mkdir(parents=True)
+            (root / "crates" / "gguf-runtime" / "Cargo.toml").write_text(
+                "[package]\nname='gguf-runtime'\n", encoding="utf-8"
+            )
+
+            recorded: list[list[str]] = []
+
+            def fake_runner(cmd, **kwargs):
+                recorded.append(list(cmd))
+                if "gguf-runtime" in " ".join(cmd):
+                    (short_target / "release").mkdir(parents=True, exist_ok=True)
+                    (short_target / "release" / "footnote_gguf.dll").write_bytes(b"gguf-cpu")
+                    out_base = short_target / "release" / "build" / "llama-cpp-sys-2-cpu" / "out"
+                    (out_base / "bin").mkdir(parents=True, exist_ok=True)
+                    (out_base / "backends").mkdir(parents=True, exist_ok=True)
+                    for name in ("llama.dll", "ggml.dll", "ggml-base.dll"):
+                        (out_base / "bin" / name).write_bytes(name.encode("ascii"))
+                    (out_base / "backends" / "ggml-cpu-x64.dll").write_bytes(b"cpu")
+                elif cmd[:3] == ["cargo", "build", "--locked"]:
+                    exe = root / "target" / "release" / "footnote.exe"
+                    exe.parent.mkdir(parents=True, exist_ok=True)
+                    exe.write_bytes(b"exe")
+                return subprocess.CompletedProcess(args=cmd, returncode=0, stdout="", stderr="")
+
+            with mock.patch.dict("os.environ", {"VULKAN_SDK": "", "CARGO_TARGET_DIR": ""}, clear=False), \
+                 mock.patch.object(release_local, "_gguf_target_dir", return_value=short_target), \
+                 mock.patch.object(release_local, "find_inno_setup", return_value=None):
+                built = release_local.build_artifacts(
+                    root,
+                    "0.35.0",
+                    out_dir,
+                    dry_run=False,
+                    runner=fake_runner,
+                    which_fn=lambda _: None,
+                )
+
+            built_names = {p.name for p in built}
+            self.assertIn("footnote_gguf.dll", built_names)
+            self.assertIn("llama.dll", built_names)
+            self.assertIn("ggml.dll", built_names)
+            self.assertIn("ggml-base.dll", built_names)
+            self.assertIn("ggml-cpu-x64.dll", built_names)
+            self.assertNotIn("ggml-vulkan.dll", built_names)
+
+            engine_calls = [c for c in recorded if c[:3] == ["cargo", "build", "--locked"]]
+            self.assertEqual(len(engine_calls), 1)
+            self.assertIn("--features", engine_calls[0])
+            self.assertIn("llama", engine_calls[0])
+            self.assertNotIn("gpu-module", engine_calls[0])
+
+    def test_build_artifacts_cpu_fallback_uses_llama_and_skips_stale_vulkan(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp) / "repo"
+            out_dir = Path(tmp) / "out"
+            short_target = Path(tmp) / "fn-gguf"
+            (root / "crates" / "gguf-runtime").mkdir(parents=True)
+            (root / "crates" / "gguf-runtime" / "Cargo.toml").write_text(
+                "[package]\nname='gguf-runtime'\n", encoding="utf-8"
+            )
+
+            recorded: list[list[str]] = []
+
+            def fake_runner(cmd, **kwargs):
+                recorded.append(list(cmd))
+                if "gguf-runtime" in " ".join(cmd):
+                    if "--features" in cmd and "vulkan" in cmd:
+                        stale_vk = short_target / "release" / "build" / "llama-cpp-sys-2-vk" / "out" / "bin"
+                        stale_vk.mkdir(parents=True, exist_ok=True)
+                        (stale_vk / "ggml-vulkan.dll").write_bytes(b"stale-vk")
+                        return subprocess.CompletedProcess(args=cmd, returncode=1, stdout="", stderr="vk failed")
+                    (short_target / "release").mkdir(parents=True, exist_ok=True)
+                    (short_target / "release" / "footnote_gguf.dll").write_bytes(b"gguf-cpu")
+                    out_base = short_target / "release" / "build" / "llama-cpp-sys-2-cpu" / "out"
+                    (out_base / "bin").mkdir(parents=True, exist_ok=True)
+                    (out_base / "backends").mkdir(parents=True, exist_ok=True)
+                    (out_base / "backends" / "ggml-cpu-x64.dll").write_bytes(b"cpu")
+                elif cmd[:3] == ["cargo", "build", "--locked"]:
+                    exe = root / "target" / "release" / "footnote.exe"
+                    exe.parent.mkdir(parents=True, exist_ok=True)
+                    exe.write_bytes(b"exe")
+                return subprocess.CompletedProcess(args=cmd, returncode=0, stdout="", stderr="")
+
+            with mock.patch.dict("os.environ", {"VULKAN_SDK": r"C:\VulkanSDK\1.4", "CARGO_TARGET_DIR": ""}, clear=False), \
+                 mock.patch.object(release_local, "_gguf_target_dir", return_value=short_target), \
+                 mock.patch.object(release_local, "find_inno_setup", return_value=None):
+                built = release_local.build_artifacts(
+                    root,
+                    "0.35.0",
+                    out_dir,
+                    dry_run=False,
+                    allow_missing_plugins=True,
+                    runner=fake_runner,
+                    which_fn=lambda _: None,
+                )
+
+            self.assertNotIn("ggml-vulkan.dll", {p.name for p in built})
+            engine_calls = [c for c in recorded if c[:3] == ["cargo", "build", "--locked"]]
+            self.assertEqual(len(engine_calls), 1)
+            self.assertIn("--features", engine_calls[0])
+            self.assertIn("llama", engine_calls[0])
+            self.assertNotIn("gpu-module", engine_calls[0])
+
+    def test_build_artifacts_prefers_active_gguf_target_and_newest_out_backends(self) -> None:
+        import os
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp) / "repo"
+            out_dir = Path(tmp) / "out"
+            short_target = Path(tmp) / "fn-gguf"
+            (root / "crates" / "gguf-runtime").mkdir(parents=True)
+            (root / "crates" / "gguf-runtime" / "Cargo.toml").write_text(
+                "[package]\nname='gguf-runtime'\n", encoding="utf-8"
+            )
+
+            # Older hash under the active gguf_target (even includes a stale ggml-vulkan.dll).
+            old_out = short_target / "release" / "build" / "llama-cpp-sys-2-aaa-old" / "out"
+            (old_out / "bin").mkdir(parents=True)
+            (old_out / "backends").mkdir(parents=True)
+            (old_out / "bin" / "llama.dll").write_bytes(b"llama-old")
+            (old_out / "bin" / "ggml-vulkan.dll").write_bytes(b"vk-old")
+            (old_out / "backends" / "ggml-cpu-old.dll").write_bytes(b"cpu-old")
+            os.utime(old_out / "backends", (1000, 1000))
+
+            # Newer hash under the active gguf_target (CPU-only).
+            new_out = short_target / "release" / "build" / "llama-cpp-sys-2-zzz-new" / "out"
+            (new_out / "bin").mkdir(parents=True)
+            (new_out / "backends").mkdir(parents=True)
+            (new_out / "bin" / "llama.dll").write_bytes(b"llama-new")
+            (new_out / "bin" / "ggml.dll").write_bytes(b"ggml-new")
+            (new_out / "bin" / "ggml-base.dll").write_bytes(b"base-new")
+            (new_out / "backends" / "ggml-cpu-new.dll").write_bytes(b"cpu-new")
+            os.utime(new_out / "backends", (2000, 2000))
+
+            # Even newer hash under the fallback root — must NOT be chosen over active gguf_target.
+            fallback_out = (
+                root / "crates" / "gguf-runtime" / "target" / "release" / "build" / "llama-cpp-sys-2-fallback" / "out"
+            )
+            (fallback_out / "bin").mkdir(parents=True)
+            (fallback_out / "backends").mkdir(parents=True)
+            (fallback_out / "bin" / "llama.dll").write_bytes(b"llama-fallback")
+            (fallback_out / "backends" / "ggml-cpu-fallback.dll").write_bytes(b"cpu-fallback")
+            os.utime(fallback_out / "backends", (9000, 9000))
+
+            recorded: list[list[str]] = []
+
+            def fake_runner(cmd, **kwargs):
+                recorded.append(list(cmd))
+                if "gguf-runtime" in " ".join(cmd):
+                    (short_target / "release").mkdir(parents=True, exist_ok=True)
+                    (short_target / "release" / "footnote_gguf.dll").write_bytes(b"gguf-new")
+                elif cmd[:3] == ["cargo", "build", "--locked"]:
+                    exe = root / "target" / "release" / "footnote.exe"
+                    exe.parent.mkdir(parents=True, exist_ok=True)
+                    exe.write_bytes(b"exe")
+                return subprocess.CompletedProcess(args=cmd, returncode=0, stdout="", stderr="")
+
+            with mock.patch.dict("os.environ", {"VULKAN_SDK": "", "CARGO_TARGET_DIR": ""}, clear=False), \
+                 mock.patch.object(release_local, "_gguf_target_dir", return_value=short_target), \
+                 mock.patch.object(release_local, "find_inno_setup", return_value=None):
+                built = release_local.build_artifacts(
+                    root,
+                    "0.35.0",
+                    out_dir,
+                    dry_run=False,
+                    runner=fake_runner,
+                    which_fn=lambda _: None,
+                )
+
+            built_names = {p.name for p in built}
+            self.assertIn("ggml-cpu-new.dll", built_names)
+            self.assertNotIn("ggml-cpu-old.dll", built_names)
+            self.assertNotIn("ggml-cpu-fallback.dll", built_names)
+            self.assertNotIn("ggml-vulkan.dll", built_names)
+            self.assertEqual((out_dir / "llama.dll").read_bytes(), b"llama-new")
+
+            engine_calls = [c for c in recorded if c[:3] == ["cargo", "build", "--locked"]]
+            self.assertEqual(len(engine_calls), 1)
+            self.assertIn("--features", engine_calls[0])
+            self.assertIn("llama", engine_calls[0])
+            self.assertNotIn("gpu-module", engine_calls[0])
+
+    def test_main_collects_local_plugin_dlls_only_on_skip_build(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            key_file = Path(tmp) / "key.hex"
+            key_file.write_text("00" * 32, encoding="ascii")
+            out_dir = Path(tmp) / "out"
+            lad = Path(tmp) / "localappdata"
+            (lad / "footnote" / "gpu").mkdir(parents=True)
+            (lad / "footnote" / "gpu" / "ggml-vulkan.dll").write_bytes(b"stale-vk")
+            (lad / "footnote" / "plugins" / "gguf-runtime").mkdir(parents=True)
+            (lad / "footnote" / "plugins" / "gguf-runtime" / "ggml-cpu-stale.dll").write_bytes(b"stale-cpu")
+
+            base_args = [
+                "--version", "0.35.0",
+                "--key-file", str(key_file),
+                "--out-dir", str(out_dir),
+                "--skip-publish",
+            ]
+
+            with mock.patch.dict("os.environ", {"LOCALAPPDATA": str(lad)}, clear=False), \
+                 mock.patch.object(release_local, "validate_preconditions"), \
+                 mock.patch.object(release_local, "extract_changelog_notes", return_value="notes\n"), \
+                 mock.patch.object(release_local, "build_artifacts", return_value=[]) as m_build, \
+                 mock.patch.object(release_local, "package_and_sign", return_value=[]):
+                rc_fresh = release_local.main(base_args)
+                self.assertEqual(rc_fresh, 0)
+                m_build.assert_called_once()
+                self.assertFalse((out_dir / "ggml-vulkan.dll").exists())
+                self.assertFalse((out_dir / "ggml-cpu-stale.dll").exists())
+
+                rc_skip = release_local.main([*base_args, "--skip-build"])
+                self.assertEqual(rc_skip, 0)
+                m_build.assert_called_once()
+                self.assertTrue((out_dir / "ggml-vulkan.dll").is_file())
+                self.assertTrue((out_dir / "ggml-cpu-stale.dll").is_file())
+
+            out_dir_no_plugins = Path(tmp) / "out-no-plugins"
+            with mock.patch.dict("os.environ", {"LOCALAPPDATA": str(lad)}, clear=False), \
+                 mock.patch.object(release_local, "validate_preconditions"), \
+                 mock.patch.object(release_local, "extract_changelog_notes", return_value="notes\n"), \
+                 mock.patch.object(release_local, "build_artifacts", return_value=[]) as m_build2, \
+                 mock.patch.object(release_local, "package_and_sign", return_value=[]):
+                rc_no_plugins = release_local.main([
+                    "--version", "0.35.0",
+                    "--key-file", str(key_file),
+                    "--out-dir", str(out_dir_no_plugins),
+                    "--skip-publish",
+                    "--skip-build",
+                    "--no-plugins",
+                ])
+                self.assertEqual(rc_no_plugins, 0)
+                m_build2.assert_not_called()
+                self.assertFalse((out_dir_no_plugins / "ggml-vulkan.dll").exists())
+
 
 if __name__ == "__main__":
     unittest.main()

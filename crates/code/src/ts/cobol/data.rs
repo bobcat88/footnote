@@ -588,9 +588,23 @@ pub(super) fn is_stmt_end(toks: &[Tok], j: usize) -> bool {
     false
 }
 
-pub(super) fn collect_expr_reads(toks: &[Tok], mut j: usize, prog: &str, refs: &mut Vec<FieldRef>) {
+struct CobolClauseScan {
+    stop_on_giving: bool,
+    skip_rounded: bool,
+    skip_function: bool,
+}
+
+fn scan_cobol_clause_refs(
+    toks: &[Tok],
+    mut j: usize,
+    prog: &str,
+    refs: &mut Vec<FieldRef>,
+    kind: FieldRefKind,
+    cfg: CobolClauseScan,
+    mut on_ref: impl FnMut(&mut Vec<FieldRef>),
+) -> usize {
     while let Some(t) = toks.get(j) {
-        if is_stmt_end(toks, j) {
+        if is_stmt_end(toks, j) || (cfg.stop_on_giving && t.is("GIVING")) {
             break;
         }
         if t.kind == Kind::Word && (t.is("ON") || t.is("NOT")) {
@@ -599,16 +613,38 @@ pub(super) fn collect_expr_reads(toks: &[Tok], mut j: usize, prog: &str, refs: &
                 break;
             }
         }
-        if t.kind == Kind::Word && t.is("FUNCTION") {
+        if cfg.skip_function && t.kind == Kind::Word && t.is("FUNCTION") {
             j = j.saturating_add(2);
             continue;
         }
-        if let Some((next_j, _, _)) = parse_field_ref(toks, j, prog, FieldRefKind::Read, refs) {
+        if cfg.skip_rounded && t.kind == Kind::Word && t.is("ROUNDED") {
+            j = j.saturating_add(1);
+            continue;
+        }
+        if let Some((next_j, _, _)) = parse_field_ref(toks, j, prog, kind, refs) {
+            on_ref(refs);
             j = next_j;
         } else {
             j = j.saturating_add(1);
         }
     }
+    j
+}
+
+pub(super) fn collect_expr_reads(toks: &[Tok], j: usize, prog: &str, refs: &mut Vec<FieldRef>) {
+    scan_cobol_clause_refs(
+        toks,
+        j,
+        prog,
+        refs,
+        FieldRefKind::Read,
+        CobolClauseScan {
+            stop_on_giving: false,
+            skip_rounded: false,
+            skip_function: true,
+        },
+        |_| {},
+    );
 }
 
 pub(super) fn collect_compute_refs(toks: &[Tok], prog: &str, refs: &mut Vec<FieldRef>) {
@@ -662,55 +698,39 @@ pub(super) fn collect_add_refs(toks: &[Tok], prog: &str, refs: &mut Vec<FieldRef
         k = k.saturating_add(1);
     }
     if toks.get(j).is_some_and(|t| t.is("TO")) {
-        j = j.saturating_add(1);
-        while let Some(t) = toks.get(j) {
-            if is_stmt_end(toks, j) || t.is("GIVING") {
-                break;
-            }
-            if t.kind == Kind::Word && (t.is("ON") || t.is("NOT")) {
-                let next_up = toks.get(j.saturating_add(1)).map(|x| x.up.as_str());
-                if matches!(next_up, Some("SIZE" | "ON")) {
-                    break;
-                }
-            }
-            if t.kind == Kind::Word && t.is("ROUNDED") {
-                j = j.saturating_add(1);
-                continue;
-            }
-            if let Some((next_j, _, _)) = parse_field_ref(toks, j, prog, FieldRefKind::Read, refs) {
+        j = scan_cobol_clause_refs(
+            toks,
+            j.saturating_add(1),
+            prog,
+            refs,
+            FieldRefKind::Read,
+            CobolClauseScan {
+                stop_on_giving: true,
+                skip_rounded: true,
+                skip_function: false,
+            },
+            |refs| {
                 if !has_giving && let Some(mut w) = refs.last().cloned() {
                     w.kind = FieldRefKind::Write;
                     refs.push(w);
                 }
-                j = next_j;
-            } else {
-                j = j.saturating_add(1);
-            }
-        }
+            },
+        );
     }
     if toks.get(j).is_some_and(|t| t.is("GIVING")) {
-        j = j.saturating_add(1);
-        while let Some(t) = toks.get(j) {
-            if is_stmt_end(toks, j) {
-                break;
-            }
-            if t.kind == Kind::Word && (t.is("ON") || t.is("NOT")) {
-                let next_up = toks.get(j.saturating_add(1)).map(|x| x.up.as_str());
-                if matches!(next_up, Some("SIZE" | "ON")) {
-                    break;
-                }
-            }
-            if t.kind == Kind::Word && t.is("ROUNDED") {
-                j = j.saturating_add(1);
-                continue;
-            }
-            if let Some((next_j, _, _)) = parse_field_ref(toks, j, prog, FieldRefKind::Write, refs)
-            {
-                j = next_j;
-            } else {
-                j = j.saturating_add(1);
-            }
-        }
+        scan_cobol_clause_refs(
+            toks,
+            j.saturating_add(1),
+            prog,
+            refs,
+            FieldRefKind::Write,
+            CobolClauseScan {
+                stop_on_giving: false,
+                skip_rounded: true,
+                skip_function: false,
+            },
+            |_| {},
+        );
     }
 }
 

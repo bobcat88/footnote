@@ -66,6 +66,31 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 pub(crate) static TEMP_SEQ: AtomicU64 = AtomicU64::new(0);
 
+/// Run a `json_each(?1)` caller-count query in 500-ID batches and collect `(symbol_id -> count)`.
+pub(crate) fn query_caller_counts_batched(
+    conn: &Connection,
+    sql: &str,
+    mut sym_ids: Vec<i64>,
+) -> Result<HashMap<i64, usize>> {
+    let mut caller_counts: HashMap<i64, usize> = HashMap::with_capacity(sym_ids.len());
+    if sym_ids.is_empty() {
+        return Ok(caller_counts);
+    }
+    sym_ids.sort_unstable();
+    sym_ids.dedup();
+    let mut stmt = conn.prepare(sql)?;
+    for chunk in sym_ids.chunks(500) {
+        let json = serde_json::to_string(chunk)?;
+        let mut qrows = stmt.query([json])?;
+        while let Some(r) = qrows.next()? {
+            let id: i64 = r.get(0)?;
+            let cnt: i64 = r.get(1)?;
+            caller_counts.insert(id, cnt.max(0) as usize);
+        }
+    }
+    Ok(caller_counts)
+}
+
 pub(crate) struct TempFileGuard {
     pub(crate) path: PathBuf,
     pub(crate) armed: bool,

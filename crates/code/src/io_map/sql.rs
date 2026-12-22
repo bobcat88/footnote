@@ -153,26 +153,15 @@ pub(super) fn scan_sql_fragment(
             if tok_is_any(j, &["TEMP", "TEMPORARY", "VIRTUAL"]) {
                 j += 1;
             }
-            let is_view = tok_eq(j, "VIEW");
-            if is_view || tok_eq(j, "TABLE") {
-                let mut k = j + 1;
-                if tok_eq(k, "IF") && tok_eq(k + 1, "NOT") && tok_eq(k + 2, "EXISTS") {
-                    k += 3;
-                }
-                if let Some(tok) = tokens.get(k)
-                    && let Some(ident) = clean_sql_ident(tok)
-                {
-                    let detail = if is_view { "view" } else { "table" };
-                    collector.add(
-                        IoCategory::Tables,
-                        &ident,
-                        Direction::Output,
-                        detail,
-                        path,
-                        line_no,
-                    );
-                }
-                i = k + 1;
+            if let Some(next_i) = record_ddl_table_or_view(
+                &tokens,
+                j,
+                &["IF", "NOT", "EXISTS"],
+                path,
+                line_no,
+                collector,
+            ) {
+                i = next_i;
                 continue;
             }
         } else if cur.eq_ignore_ascii_case("ALTER") {
@@ -192,26 +181,15 @@ pub(super) fn scan_sql_fragment(
                 continue;
             }
         } else if cur.eq_ignore_ascii_case("DROP") {
-            let is_view = tok_eq(i + 1, "VIEW");
-            if is_view || tok_eq(i + 1, "TABLE") {
-                let mut k = i + 2;
-                if tok_eq(k, "IF") && tok_eq(k + 1, "EXISTS") {
-                    k += 2;
-                }
-                if let Some(tok) = tokens.get(k)
-                    && let Some(ident) = clean_sql_ident(tok)
-                {
-                    let detail = if is_view { "view" } else { "table" };
-                    collector.add(
-                        IoCategory::Tables,
-                        &ident,
-                        Direction::Output,
-                        detail,
-                        path,
-                        line_no,
-                    );
-                }
-                i = k + 1;
+            if let Some(next_i) = record_ddl_table_or_view(
+                &tokens,
+                i + 1,
+                &["IF", "EXISTS"],
+                path,
+                line_no,
+                collector,
+            ) {
+                i = next_i;
                 continue;
             }
         } else if cur.eq_ignore_ascii_case("INSERT") || cur.eq_ignore_ascii_case("REPLACE") {
@@ -347,6 +325,49 @@ pub(super) fn scan_sql_fragment(
         }
         i += 1;
     }
+}
+
+fn record_ddl_table_or_view(
+    tokens: &[&str],
+    j: usize,
+    optional_if_clause: &[&str],
+    path: &str,
+    line_no: usize,
+    collector: &mut Collector,
+) -> Option<usize> {
+    let is_view = tokens
+        .get(j)
+        .is_some_and(|t| t.eq_ignore_ascii_case("VIEW"));
+    let is_table = !is_view
+        && tokens
+            .get(j)
+            .is_some_and(|t| t.eq_ignore_ascii_case("TABLE"));
+    if !is_view && !is_table {
+        return None;
+    }
+    let mut k = j + 1;
+    let matches_if = optional_if_clause.iter().enumerate().all(|(off, kw)| {
+        tokens
+            .get(k + off)
+            .is_some_and(|t| t.eq_ignore_ascii_case(kw))
+    });
+    if matches_if {
+        k += optional_if_clause.len();
+    }
+    if let Some(tok) = tokens.get(k)
+        && let Some(ident) = clean_sql_ident(tok)
+    {
+        let detail = if is_view { "view" } else { "table" };
+        collector.add(
+            IoCategory::Tables,
+            &ident,
+            Direction::Output,
+            detail,
+            path,
+            line_no,
+        );
+    }
+    Some(k + 1)
 }
 
 pub(super) fn extract_sql_tables(

@@ -2294,21 +2294,32 @@ fn run_hook_embed(s: &Settings, state: &Path) -> Result<()> {
     if loadable.is_empty() {
         return Ok(());
     }
+    let resolved = crate::memory::resolve_drain_models(&loadable);
+    let model_ids: Vec<&str> = resolved.iter().map(|(id, _)| id.as_str()).collect();
+    if model_ids.is_empty() {
+        return Ok(());
+    }
     let db_path = s.db(state);
     if !db_path.exists() {
         return Ok(());
     }
     if let Ok(ro) = crate::app::open(&db_path, false)
         && matches!(crate::semantic::needs_rebuild(&ro, &loadable), Ok(false))
-        && matches!(crate::memory::has_pending_async_embeds(&ro), Ok(false))
-        && matches!(crate::memory::has_failed_async_embeds(&ro), Ok(false))
+        && matches!(
+            crate::memory::has_pending_async_embeds_for_models(&ro, &model_ids),
+            Ok(false)
+        )
+        && matches!(
+            crate::memory::has_failed_async_embeds_for_models(&ro, &model_ids),
+            Ok(false)
+        )
     {
         return Ok(());
     }
     let mut c = crate::app::open(&db_path, true)?;
     let now = i64::try_from(footnote_core::now_secs()).unwrap_or(i64::MAX);
     crate::memory::requeue_failed_for_models(&mut c, &loadable, now)?;
-    if crate::memory::has_pending_async_embeds(&c)? {
+    if crate::memory::has_pending_async_embeds_for_models(&c, &model_ids)? {
         crate::mcp::async_embed::drain_conn_bounded(&mut c, &loadable)?;
     }
     if !crate::semantic::needs_rebuild(&c, &loadable)? {

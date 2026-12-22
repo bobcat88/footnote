@@ -58,7 +58,7 @@ pub(super) fn discover_rust_crates_with_guard(
         let pkg_ident = guard
             .read(&manifest_rel)
             .ok()
-            .and_then(|g| parse_cargo_pkg_name(&g.text));
+            .and_then(|g| crate::ts::cargo_package_name(&g.text));
         crates.push(RustCrate {
             root_dir,
             src_dir,
@@ -67,27 +67,6 @@ pub(super) fn discover_rust_crates_with_guard(
     }
     crates.sort_by_key(|c| std::cmp::Reverse(c.src_dir.len()));
     crates
-}
-
-pub(super) fn parse_cargo_pkg_name(toml_text: &str) -> Option<String> {
-    let mut in_package = false;
-    for raw in toml_text.lines() {
-        let line = raw.trim();
-        if line.starts_with('[') {
-            in_package = line == "[package]";
-            continue;
-        }
-        if in_package
-            && let Some(rest) = line.strip_prefix("name")
-            && let Some((_, val)) = rest.trim_start().split_once('=')
-        {
-            let name = val.trim().trim_matches('"').trim_matches('\'');
-            if !name.is_empty() {
-                return Some(name.replace('-', "_"));
-            }
-        }
-    }
-    None
 }
 
 pub(super) fn rust_crate_for_file<'a>(crates: &'a [RustCrate], rel: &str) -> Option<&'a RustCrate> {
@@ -270,4 +249,237 @@ pub(super) fn resolved_in_or_under_mod(
                 || (segs.len() > target.segments.len()
                     && segs[..segs.len() - 1] == target.segments[..]))
     })
+}
+
+/// Leaf item visited inside a Rust `use` tree (`use_declaration` argument).
+pub(super) enum RustUseLeaf<'a> {
+    Plain {
+        node: Node<'a>,
+        segs: Vec<String>,
+    },
+    Alias {
+        path: Node<'a>,
+        segs: Vec<String>,
+        alias: Option<Node<'a>>,
+    },
+    Glob {
+        path: Option<Node<'a>>,
+        segs: Vec<String>,
+    },
+}
+
+/// Decision returned by the `scoped_use_list` hook in [`rebuild_rust_use_tree`].
+pub(super) enum RustUseScopeAction {
+    Descend,
+    Replace {
+        kept: Option<String>,
+        extracted: Vec<String>,
+        changed: bool,
+    },
+}
+
+fn rust_use_wildcard_path<'a>(
+    node: Node<'a>,
+    prefix: &[String],
+    bytes: &[u8],
+) -> (Option<Node<'a>>, Vec<String>) {
+    let mut segs = prefix.to_vec();
+    let mut path = None;
+    let mut cur = node.walk();
+    for ch in node.children(&mut cur) {
+        if matches!(
+            ch.kind(),
+            "scoped_identifier" | "identifier" | "crate" | "super" | "self"
+        ) {
+            path = Some(ch);
+            extend_rust_path_segs(ch, bytes, &mut segs);
+        }
+    }
+    (path, segs)
+}
+
+/// Event emitted by [`visit_rust_use_tree`]: either a `scoped_use_list` path before descending
+/// (return `false` to skip descending into its list) or a leaf item.
+pub(super) enum RustUseVisit<'a> {
+    Scope { path: Node<'a> },
+    Leaf(RustUseLeaf<'a>),
+}
+
+/// Walk a Rust `use` tree, invoking `on_visit` for each `scoped_use_list` path and leaf item.
+pub(super) fn visit_rust_use_tree<'a>(
+    node: Node<'a>,
+    prefix: &[String],
+    bytes: &[u8],
+    on_visit: &mut impl FnMut(&[String], RustUseVisit<'a>) -> bool,
+) {
+    match node.kind() {
+        "scoped_use_list" => {
+            let path = node.child_by_field_name("path");
+            let mut segs = prefix.to_vec();
+            if let Some(p) = path {
+                extend_rust_path_segs(p, bytes, &mut segs);
+                if !on_visit(prefix, RustUseVisit::Scope { path: p }) {
+                    return;
+                }
+            }
+            if let Some(list) = node.child_by_field_name("list") {
+                let mut cur = list.walk();
+                for ch in list.children(&mut cur) {
+                    if !matches!(ch.kind(), "{" | "}" | ",") {
+                        visit_rust_use_tree(ch, &segs, bytes, on_visit);
+                    }
+                }
+            }
+        }
+        "use_list" => {
+            let mut cur = node.walk();
+            for ch in node.children(&mut cur) {
+                if !matches!(ch.kind(), "{" | "}" | ",") {
+                    visit_rust_use_tree(ch, prefix, bytes, on_visit);
+                }
+            }
+        }
+        "use_as_clause" => {
+            if let Some(path) = node.child_by_field_name("path") {
+                let mut segs = prefix.to_vec();
+                extend_rust_path_segs(path, bytes, &mut segs);
+                let _ = on_visit(
+                    prefix,
+                    RustUseVisit::Leaf(RustUseLeaf::Alias {
+                        path,
+                        segs,
+                        alias: node.child_by_field_name("alias"),
+                    }),
+                );
+            }
+        }
+        "use_wildcard" => {
+            let (path, segs) = rust_use_wildcard_path(node, prefix, bytes);
+            let _ = on_visit(prefix, RustUseVisit::Leaf(RustUseLeaf::Glob { path, segs }));
+        }
+        "scoped_identifier" | "identifier" | "self" => {
+            let mut segs = prefix.to_vec();
+            extend_rust_path_segs(node, bytes, &mut segs);
+            let _ = on_visit(
+                prefix,
+                RustUseVisit::Leaf(RustUseLeaf::Plain { node, segs }),
+            );
+        }
+        _ => {}
+    }
+}
+
+/// Visit every leaf item in a Rust `use` tree with its accumulated path segments.
+pub(super) fn visit_rust_use_leaves<'a>(
+    node: Node<'a>,
+    prefix: &[String],
+    bytes: &[u8],
+    mut on_leaf: impl FnMut(RustUseLeaf<'a>),
+) {
+    visit_rust_use_tree(node, prefix, bytes, &mut |_, visit| match visit {
+        RustUseVisit::Scope { .. } => true,
+        RustUseVisit::Leaf(leaf) => {
+            on_leaf(leaf);
+            true
+        }
+    });
+}
+
+fn rebuild_rust_use_list_children<'a>(
+    list: Node<'a>,
+    prefix: &[String],
+    bytes: &[u8],
+    on_scope: &mut impl FnMut(Node<'a>, Node<'a>, &[String], &[String]) -> RustUseScopeAction,
+    on_leaf: &mut impl FnMut(&[String], RustUseLeaf<'a>) -> Option<(Option<String>, Vec<String>)>,
+) -> (Vec<String>, Vec<String>, bool) {
+    let mut kept_items = Vec::new();
+    let mut extracted = Vec::new();
+    let mut any_changed = false;
+    let mut cur = list.walk();
+    for ch in list.children(&mut cur) {
+        if !matches!(ch.kind(), "{" | "}" | ",") {
+            let (k, ext, ch_changed) = rebuild_rust_use_tree(ch, prefix, bytes, on_scope, on_leaf);
+            any_changed |= ch_changed;
+            if let Some(s) = k {
+                kept_items.push(s);
+            }
+            extracted.extend(ext);
+        }
+    }
+    (kept_items, extracted, any_changed)
+}
+
+/// Rebuild a Rust `use` tree while optionally extracting or filtering subtrees and leaves.
+///
+/// Returns `(kept_text, extracted_items, changed)`.
+pub(super) fn rebuild_rust_use_tree<'a>(
+    node: Node<'a>,
+    prefix: &[String],
+    bytes: &[u8],
+    on_scope: &mut impl FnMut(Node<'a>, Node<'a>, &[String], &[String]) -> RustUseScopeAction,
+    on_leaf: &mut impl FnMut(&[String], RustUseLeaf<'a>) -> Option<(Option<String>, Vec<String>)>,
+) -> (Option<String>, Vec<String>, bool) {
+    let unchanged = || (Some(node_text(node, bytes).to_string()), Vec::new(), false);
+    match node.kind() {
+        "scoped_use_list" => {
+            let Some(p) = node.child_by_field_name("path") else {
+                return unchanged();
+            };
+            let mut segs = prefix.to_vec();
+            extend_rust_path_segs(p, bytes, &mut segs);
+            if let RustUseScopeAction::Replace {
+                kept,
+                extracted,
+                changed,
+            } = on_scope(node, p, prefix, &segs)
+            {
+                return (kept, extracted, changed);
+            }
+            let Some(list) = node.child_by_field_name("list") else {
+                return unchanged();
+            };
+            let (kept_items, extracted, changed) =
+                rebuild_rust_use_list_children(list, &segs, bytes, on_scope, on_leaf);
+            if !changed {
+                return unchanged();
+            }
+            let kept = (!kept_items.is_empty())
+                .then(|| format!("{}::{{{}}}", node_text(p, bytes), kept_items.join(", ")));
+            (kept, extracted, true)
+        }
+        "use_list" => {
+            let (kept_items, extracted, changed) =
+                rebuild_rust_use_list_children(node, prefix, bytes, on_scope, on_leaf);
+            if !changed {
+                return unchanged();
+            }
+            let kept = (!kept_items.is_empty()).then(|| format!("{{{}}}", kept_items.join(", ")));
+            (kept, extracted, true)
+        }
+        "use_as_clause" => {
+            let Some(path) = node.child_by_field_name("path") else {
+                return unchanged();
+            };
+            let mut segs = prefix.to_vec();
+            extend_rust_path_segs(path, bytes, &mut segs);
+            let leaf = RustUseLeaf::Alias {
+                path,
+                segs,
+                alias: node.child_by_field_name("alias"),
+            };
+            on_leaf(prefix, leaf).map_or_else(unchanged, |(k, ext)| (k, ext, true))
+        }
+        "use_wildcard" => {
+            let (path, segs) = rust_use_wildcard_path(node, prefix, bytes);
+            let leaf = RustUseLeaf::Glob { path, segs };
+            on_leaf(prefix, leaf).map_or_else(unchanged, |(k, ext)| (k, ext, true))
+        }
+        "scoped_identifier" | "identifier" | "self" => {
+            let mut segs = prefix.to_vec();
+            extend_rust_path_segs(node, bytes, &mut segs);
+            let leaf = RustUseLeaf::Plain { node, segs };
+            on_leaf(prefix, leaf).map_or_else(unchanged, |(k, ext)| (k, ext, true))
+        }
+        _ => unchanged(),
+    }
 }

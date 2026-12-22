@@ -1441,12 +1441,29 @@ impl Dense {
         keep: &impl Fn(&str, i64) -> bool,
         include_rabitq: bool,
     ) -> Result<Dense> {
+        let indices = if include_rabitq {
+            recipes
+                .iter()
+                .map(|(_, identity, _)| super::cache::rabitq_index(c, identity))
+                .collect::<Result<Vec<_>>>()?
+        } else {
+            Vec::new()
+        };
+        Self::shortlist_weighted_filtered_rabitq(c, recipes, qvecs, lex, z_weights, keep, &indices)
+    }
+
+    pub(super) fn shortlist_weighted_filtered_rabitq(
+        c: &Connection,
+        recipes: &[(PathBuf, String, String)],
+        qvecs: &[Vec<f64>],
+        lex: &FxHashMap<(u8, i64), f64>,
+        z_weights: &[f64],
+        keep: &impl Fn(&str, i64) -> bool,
+        rabitq_indices: &[Arc<super::rabitq::RabitqIndex>],
+    ) -> Result<Dense> {
         let mut keys: Vec<(u8, i64)> = lex.keys().cloned().collect();
-        if include_rabitq {
-            for ((_, identity, _), qv) in recipes.iter().zip(qvecs) {
-                let rabitq = super::cache::rabitq_index(c, identity)?;
-                keys.extend(rabitq.top_m(qv, super::SHORTLIST, keep)?);
-            }
+        for (rabitq, qv) in rabitq_indices.iter().zip(qvecs) {
+            keys.extend(rabitq.top_m(qv, super::SHORTLIST, keep)?);
         }
         keys.sort();
         keys.dedup();

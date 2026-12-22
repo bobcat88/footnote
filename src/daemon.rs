@@ -620,9 +620,13 @@ pub fn run(shared: Shared, idle: Option<Duration>) -> Result<()> {
             .map(std::path::PathBuf::from)
             .collect();
         let loadable = crate::mcp::async_embed::loadable_models(&state, &models);
-        if !loadable.is_empty()
-            && (crate::memory::has_pending_async_embeds(&ro).unwrap_or(false)
-                || crate::memory::has_failed_async_embeds(&ro).unwrap_or(false)
+        let resolved = crate::memory::resolve_drain_models(&loadable);
+        let model_ids: Vec<&str> = resolved.iter().map(|(id, _)| id.as_str()).collect();
+        if !model_ids.is_empty()
+            && (crate::memory::has_pending_async_embeds_for_models(&ro, &model_ids)
+                .unwrap_or(false)
+                || crate::memory::has_failed_async_embeds_for_models(&ro, &model_ids)
+                    .unwrap_or(false)
                 || matches!(crate::semantic::needs_rebuild(&ro, &loadable), Ok(true)))
         {
             shared.schedule_startup_backfill(&loadable);

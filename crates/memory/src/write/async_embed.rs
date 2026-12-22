@@ -659,6 +659,18 @@ pub fn pending_embedding_chunks(c: &Connection, model_identity: &str) -> Result<
     Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
 }
 
+fn non_empty_models_json(model_identities: &[&str]) -> Result<Option<String>> {
+    let models: Vec<&str> = model_identities
+        .iter()
+        .map(|s| s.trim())
+        .filter(|s| !s.is_empty())
+        .collect();
+    if models.is_empty() {
+        return Ok(None);
+    }
+    Ok(Some(serde_json::to_string(&models)?))
+}
+
 /// Return whether `async_embed_queue` has any `pending` or `in_progress` jobs without mutating the DB.
 pub fn has_pending_async_embeds(c: &Connection) -> Result<bool> {
     if !has_table(c, ASYNC_EMBED_QUEUE_TABLE)? {
@@ -672,6 +684,30 @@ pub fn has_pending_async_embeds(c: &Connection) -> Result<bool> {
     Ok(exists)
 }
 
+/// Return whether `async_embed_queue` has any `pending` or `in_progress` jobs matching
+/// `model_identities` without mutating the DB.
+pub fn has_pending_async_embeds_for_models(
+    c: &Connection,
+    model_identities: &[&str],
+) -> Result<bool> {
+    let Some(models_json) = non_empty_models_json(model_identities)? else {
+        return Ok(false);
+    };
+    if !has_table(c, ASYNC_EMBED_QUEUE_TABLE)? {
+        return Ok(false);
+    }
+    let exists: bool = c
+        .prepare_cached(
+            "SELECT EXISTS(
+                 SELECT 1 FROM async_embed_queue
+                 WHERE model_identity IN (SELECT value FROM json_each(?1))
+                   AND status IN ('pending', 'in_progress')
+             )",
+        )?
+        .query_row([models_json], |r| r.get(0))?;
+    Ok(exists)
+}
+
 /// Return whether `async_embed_queue` has any terminal `failed` jobs without mutating the DB.
 pub fn has_failed_async_embeds(c: &Connection) -> Result<bool> {
     if !has_table(c, ASYNC_EMBED_QUEUE_TABLE)? {
@@ -680,6 +716,30 @@ pub fn has_failed_async_embeds(c: &Connection) -> Result<bool> {
     let exists: bool = c
         .prepare_cached("SELECT EXISTS(SELECT 1 FROM async_embed_queue WHERE status = 'failed')")?
         .query_row([], |r| r.get(0))?;
+    Ok(exists)
+}
+
+/// Return whether `async_embed_queue` has any terminal `failed` jobs matching
+/// `model_identities` without mutating the DB.
+pub fn has_failed_async_embeds_for_models(
+    c: &Connection,
+    model_identities: &[&str],
+) -> Result<bool> {
+    let Some(models_json) = non_empty_models_json(model_identities)? else {
+        return Ok(false);
+    };
+    if !has_table(c, ASYNC_EMBED_QUEUE_TABLE)? {
+        return Ok(false);
+    }
+    let exists: bool = c
+        .prepare_cached(
+            "SELECT EXISTS(
+                 SELECT 1 FROM async_embed_queue
+                 WHERE model_identity IN (SELECT value FROM json_each(?1))
+                   AND status = 'failed'
+             )",
+        )?
+        .query_row([models_json], |r| r.get(0))?;
     Ok(exists)
 }
 
@@ -709,6 +769,45 @@ pub fn next_async_embed_wake_at(c: &Connection, stale_inflight_secs: i64) -> Res
     })
 }
 
+/// Return the earliest Unix timestamp (seconds) when a queued job matching `model_identities`
+/// becomes eligible to run or have a stale `in_progress` lease reclaimed.
+///
+/// Returns `Ok(None)` without mutating the database when `model_identities` is empty,
+/// `async_embed_queue` does not exist, or no matching `pending` or `in_progress` rows remain.
+pub fn next_async_embed_wake_at_for_models(
+    c: &Connection,
+    model_identities: &[&str],
+    stale_inflight_secs: i64,
+) -> Result<Option<i64>> {
+    let Some(models_json) = non_empty_models_json(model_identities)? else {
+        return Ok(None);
+    };
+    if !has_table(c, ASYNC_EMBED_QUEUE_TABLE)? {
+        return Ok(None);
+    }
+    let next_pending: Option<i64> = c
+        .prepare_cached(
+            "SELECT MIN(next_retry_at)
+             FROM async_embed_queue
+             WHERE status = 'pending'
+               AND model_identity IN (SELECT value FROM json_each(?1))",
+        )?
+        .query_row([&models_json], |r| r.get(0))?;
+    let oldest_inflight: Option<i64> = c
+        .prepare_cached(
+            "SELECT MIN(COALESCE(started_at, updated_at))
+             FROM async_embed_queue
+             WHERE status = 'in_progress'
+               AND model_identity IN (SELECT value FROM json_each(?1))",
+        )?
+        .query_row([&models_json], |r| r.get(0))?;
+    let next_inflight = oldest_inflight.map(|ts| ts.saturating_add(stale_inflight_secs.max(0)));
+    Ok(match (next_pending, next_inflight) {
+        (Some(a), Some(b)) => Some(a.min(b)),
+        (a, b) => a.or(b),
+    })
+}
+
 /// Reset terminal `failed` queue jobs for active chunks matching `models` back to `pending`.
 /// Call only on explicit recovery entrypoints (startup, plugin refresh, or `hook embed`),
 /// never inside the retry loop.
@@ -727,6 +826,10 @@ pub fn requeue_failed_for_models(
     model_ids.sort();
     model_ids.dedup();
     if model_ids.is_empty() {
+        return Ok(0);
+    }
+    let model_id_refs: Vec<&str> = model_ids.iter().map(String::as_str).collect();
+    if !has_failed_async_embeds_for_models(c, &model_id_refs)? {
         return Ok(0);
     }
     let models_json = serde_json::to_string(&model_ids)?;
@@ -863,33 +966,83 @@ pub fn reclaim_stale_inflight(
     Ok(reclaimed)
 }
 
-fn claim_due_jobs(c: &mut Connection, limit: usize, now: i64) -> Result<(Vec<ClaimedJob>, usize)> {
+fn claim_due_jobs_for_models(
+    c: &mut Connection,
+    allowed_models: Option<&[&str]>,
+    limit: usize,
+    now: i64,
+) -> Result<(Vec<ClaimedJob>, usize)> {
+    let models_json = match allowed_models {
+        None => None,
+        Some(models) => {
+            let Some(json) = non_empty_models_json(models)? else {
+                return Ok((Vec::new(), 0));
+            };
+            Some(json)
+        }
+    };
     let tx = c.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
-    let skipped_backoff: i64 = tx
-        .prepare_cached(
-            "SELECT COUNT(*) FROM async_embed_queue WHERE status = 'pending' AND next_retry_at > ?1",
-        )?
-        .query_row([now], |r| r.get(0))?;
-    let mut stmt = tx.prepare_cached(
-        "SELECT id, chunk_id, model_identity, batch_id, exclude_ids_json, attempts, max_attempts
-         FROM async_embed_queue
-         WHERE status = 'pending' AND next_retry_at <= ?1
-         ORDER BY next_retry_at ASC, id ASC
-         LIMIT ?2",
-    )?;
-    let rows = stmt.query_map(params![now, limit.max(1) as i64], |r| {
-        Ok(ClaimedJob {
-            id: r.get(0)?,
-            chunk_id: r.get(1)?,
-            model_identity: r.get(2)?,
-            batch_id: r.get(3)?,
-            exclude_ids_json: r.get(4)?,
-            attempts: r.get::<_, i64>(5)?.max(0) as u32 + 1,
-            max_attempts: r.get::<_, i64>(6)?.max(1) as u32,
-        })
-    })?;
-    let claimed: Vec<ClaimedJob> = rows.collect::<rusqlite::Result<_>>()?;
-    drop(stmt);
+    let (skipped_backoff, claimed): (i64, Vec<ClaimedJob>) = if let Some(ref models_json) =
+        models_json
+    {
+        let skipped_backoff: i64 = tx
+            .prepare_cached(
+                "SELECT COUNT(*)
+                 FROM async_embed_queue
+                 WHERE status = 'pending'
+                   AND next_retry_at > ?1
+                   AND model_identity IN (SELECT value FROM json_each(?2))",
+            )?
+            .query_row(params![now, models_json], |r| r.get(0))?;
+        let mut stmt = tx.prepare_cached(
+            "SELECT id, chunk_id, model_identity, batch_id, exclude_ids_json, attempts, max_attempts
+             FROM async_embed_queue
+             WHERE status = 'pending'
+               AND next_retry_at <= ?1
+               AND model_identity IN (SELECT value FROM json_each(?3))
+             ORDER BY next_retry_at ASC, id ASC
+             LIMIT ?2",
+        )?;
+        let rows = stmt.query_map(params![now, limit.max(1) as i64, models_json], |r| {
+            Ok(ClaimedJob {
+                id: r.get(0)?,
+                chunk_id: r.get(1)?,
+                model_identity: r.get(2)?,
+                batch_id: r.get(3)?,
+                exclude_ids_json: r.get(4)?,
+                attempts: r.get::<_, i64>(5)?.max(0) as u32 + 1,
+                max_attempts: r.get::<_, i64>(6)?.max(1) as u32,
+            })
+        })?;
+        let claimed: Vec<ClaimedJob> = rows.collect::<rusqlite::Result<_>>()?;
+        (skipped_backoff, claimed)
+    } else {
+        let skipped_backoff: i64 = tx
+            .prepare_cached(
+                "SELECT COUNT(*) FROM async_embed_queue WHERE status = 'pending' AND next_retry_at > ?1",
+            )?
+            .query_row([now], |r| r.get(0))?;
+        let mut stmt = tx.prepare_cached(
+            "SELECT id, chunk_id, model_identity, batch_id, exclude_ids_json, attempts, max_attempts
+             FROM async_embed_queue
+             WHERE status = 'pending' AND next_retry_at <= ?1
+             ORDER BY next_retry_at ASC, id ASC
+             LIMIT ?2",
+        )?;
+        let rows = stmt.query_map(params![now, limit.max(1) as i64], |r| {
+            Ok(ClaimedJob {
+                id: r.get(0)?,
+                chunk_id: r.get(1)?,
+                model_identity: r.get(2)?,
+                batch_id: r.get(3)?,
+                exclude_ids_json: r.get(4)?,
+                attempts: r.get::<_, i64>(5)?.max(0) as u32 + 1,
+                max_attempts: r.get::<_, i64>(6)?.max(1) as u32,
+            })
+        })?;
+        let claimed: Vec<ClaimedJob> = rows.collect::<rusqlite::Result<_>>()?;
+        (skipped_backoff, claimed)
+    };
 
     if !claimed.is_empty() {
         let claimed_ids: Vec<i64> = claimed.iter().map(|j| j.id).collect();
@@ -1110,6 +1263,21 @@ pub fn drain_async_embed_queue<F>(
     c: &mut Connection,
     config: AsyncEmbedConfig,
     now: i64,
+    embed_fn: F,
+) -> Result<AsyncEmbedDrainReport>
+where
+    F: FnMut(&mut Connection, i64, &str) -> Result<()>,
+{
+    drain_async_embed_queue_for_models(c, None, config, now, embed_fn)
+}
+
+/// Drain due jobs from `async_embed_queue`, optionally restricted to `allowed_models` (#823).
+/// Jobs for models outside `allowed_models` remain untouched in their current state.
+pub fn drain_async_embed_queue_for_models<F>(
+    c: &mut Connection,
+    allowed_models: Option<&[&str]>,
+    config: AsyncEmbedConfig,
+    now: i64,
     mut embed_fn: F,
 ) -> Result<AsyncEmbedDrainReport>
 where
@@ -1118,7 +1286,8 @@ where
     if !has_table(c, ASYNC_EMBED_QUEUE_TABLE)? {
         return Ok(AsyncEmbedDrainReport::default());
     }
-    let (claimed, skipped_backoff) = claim_due_jobs(c, config.batch_limit, now)?;
+    let (claimed, skipped_backoff) =
+        claim_due_jobs_for_models(c, allowed_models, config.batch_limit, now)?;
     let mut report = AsyncEmbedDrainReport {
         claimed: claimed.len(),
         skipped_backoff,
@@ -1224,10 +1393,16 @@ where
 
         for ((scope, model_ids, excl_key), entries) in groups {
             let exclude_ids: HashSet<i64> = match excl_key {
-                Some(raw) => serde_json::from_str::<Vec<i64>>(raw)
-                    .unwrap_or_default()
-                    .into_iter()
-                    .collect(),
+                Some(raw) => match serde_json::from_str::<Vec<i64>>(raw) {
+                    Ok(ids) => ids.into_iter().collect(),
+                    Err(err) => {
+                        let msg = format!("invalid exclude_ids_json: {err}");
+                        for (idx, _, _) in entries {
+                            enrich_errors.insert(idx, anyhow::anyhow!("{msg}"));
+                        }
+                        continue;
+                    }
+                },
                 None => HashSet::new(),
             };
             let targets: Vec<i64> = entries.iter().map(|(_, cid, _)| *cid).collect();
@@ -1336,8 +1511,9 @@ where
                     && !live_fix_sources.is_empty()
                 {
                     let mut ins = sp.prepare_cached(
-                        "INSERT OR IGNORE INTO memory_recurrences(source_id, session_id, signal, seen_at)
-                         VALUES(?1, ?2, 'possible_supersedes', ?3)",
+                        "INSERT INTO memory_recurrences(source_id, session_id, signal, seen_at)
+                         VALUES(?1, ?2, 'possible_supersedes', ?3)
+                         ON CONFLICT(source_id, session_id) DO NOTHING",
                     )?;
                     for &hit_id in &enr.hit_ids {
                         if let Some(&source_id) = live_fix_sources.get(&hit_id) {
@@ -1403,34 +1579,42 @@ pub fn drain_async_embed_queue_with_resolved_models(
     config: AsyncEmbedConfig,
     now: i64,
 ) -> Result<AsyncEmbedDrainReport> {
-    if !resolved_models.is_empty() {
-        let reconcile_ids: Vec<String> = resolved_models
-            .iter()
-            .filter(|(_, model_path)| {
-                semantic::needs_rebuild(c, std::slice::from_ref(model_path)).unwrap_or(true)
-            })
-            .map(|(id, _)| id.clone())
-            .collect();
-        if !reconcile_ids.is_empty() {
-            reconcile_missing_async_embeds(c, &reconcile_ids, config, now)?;
-        }
+    if resolved_models.is_empty() {
+        return Ok(AsyncEmbedDrainReport::default());
     }
+    let reconcile_ids: Vec<String> = resolved_models
+        .iter()
+        .filter(|(_, model_path)| {
+            semantic::needs_rebuild(c, std::slice::from_ref(model_path)).unwrap_or(true)
+        })
+        .map(|(id, _)| id.clone())
+        .collect();
+    if !reconcile_ids.is_empty() {
+        reconcile_missing_async_embeds(c, &reconcile_ids, config, now)?;
+    }
+    let allowed_models: Vec<&str> = resolved_models.iter().map(|(id, _)| id.as_str()).collect();
     let by_id: HashMap<&str, &PathBuf> = resolved_models
         .iter()
         .map(|(id, p)| (id.as_str(), p))
         .collect();
     let mut rebuilt: HashSet<String> = HashSet::new();
-    drain_async_embed_queue(c, config, now, |conn, _chunk_id, model_identity| {
-        let model_path = by_id
-            .get(model_identity)
-            .with_context(|| format!("model {model_identity} is not configured for drain"))?;
-        if rebuilt.contains(model_identity) {
-            return Ok(());
-        }
-        semantic::rebuild(conn, std::slice::from_ref(*model_path))?;
-        rebuilt.insert(model_identity.to_string());
-        Ok(())
-    })
+    drain_async_embed_queue_for_models(
+        c,
+        Some(&allowed_models),
+        config,
+        now,
+        |conn, _chunk_id, model_identity| {
+            let model_path = by_id
+                .get(model_identity)
+                .with_context(|| format!("model {model_identity} is not configured for drain"))?;
+            if rebuilt.contains(model_identity) {
+                return Ok(());
+            }
+            semantic::rebuild(conn, std::slice::from_ref(*model_path))?;
+            rebuilt.insert(model_identity.to_string());
+            Ok(())
+        },
+    )
 }
 
 /// Drain due jobs using real embedding models on disk via `footnote_search::semantic::rebuild`.

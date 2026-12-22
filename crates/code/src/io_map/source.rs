@@ -942,79 +942,25 @@ fn extract_routes(
     }
 
     if is_js {
-        for (pat, method) in [
-            (".get(", Some("GET")),
-            (".post(", Some("POST")),
-            (".put(", Some("PUT")),
-            (".delete(", Some("DELETE")),
-            (".patch(", Some("PATCH")),
-            (".route(", None),
-        ] {
-            if !line.contains(pat) {
-                continue;
-            }
-            for r in find_call_string_args(line, pat) {
-                // Outbound axios/client vs inbound express/hono/fastify route.
-                let is_outbound =
-                    line.contains("axios.") || line.contains("client.") || line.contains("http.");
-                let dir = if is_outbound {
-                    Direction::Output
-                } else {
-                    Direction::Input
-                };
-                record_http_route(method, r, dir, path, line_no, collector);
-            }
-        }
-        for val in find_call_string_args(line, ".command(") {
-            if is_valid_config_key(val) {
-                collector.add(
-                    IoCategory::Routes,
-                    &format!("cli:{val}"),
-                    Direction::Input,
-                    "cli",
-                    path,
-                    line_no,
-                );
-            }
-        }
+        record_method_routes(
+            line,
+            path,
+            line_no,
+            &["axios.", "client.", "http."],
+            ".command(",
+            collector,
+        );
     }
 
     if is_py {
-        for (pat, method) in [
-            (".get(", Some("GET")),
-            (".post(", Some("POST")),
-            (".put(", Some("PUT")),
-            (".delete(", Some("DELETE")),
-            (".patch(", Some("PATCH")),
-            (".route(", None),
-        ] {
-            if !line.contains(pat) {
-                continue;
-            }
-            for r in find_call_string_args(line, pat) {
-                let is_outbound = line.contains("requests.")
-                    || line.contains("httpx.")
-                    || line.contains("client.");
-                let dir = if is_outbound {
-                    Direction::Output
-                } else {
-                    Direction::Input
-                };
-                record_http_route(method, r, dir, path, line_no, collector);
-            }
-        }
-        for val in find_call_string_args(line, "add_parser(") {
-            if is_valid_config_key(val) {
-                collector.add(
-                    IoCategory::Routes,
-                    &format!("cli:{val}"),
-                    Direction::Input,
-                    "cli",
-                    path,
-                    line_no,
-                );
-            }
-        }
+        record_method_routes(
+            line,
+            path,
+            line_no,
+            &["requests.", "httpx.", "client."],
+            "add_parser(",
+            collector,
+        );
     }
 
     if is_go {
@@ -1070,6 +1016,48 @@ fn extract_routes(
                     line_no,
                 );
             }
+        }
+    }
+}
+
+fn record_method_routes(
+    line: &str,
+    path: &str,
+    line_no: usize,
+    outbound_markers: &[&str],
+    cli_pat: &str,
+    collector: &mut Collector,
+) {
+    for (pat, method) in [
+        (".get(", Some("GET")),
+        (".post(", Some("POST")),
+        (".put(", Some("PUT")),
+        (".delete(", Some("DELETE")),
+        (".patch(", Some("PATCH")),
+        (".route(", None),
+    ] {
+        if !line.contains(pat) {
+            continue;
+        }
+        let dir = if outbound_markers.iter().any(|m| line.contains(m)) {
+            Direction::Output
+        } else {
+            Direction::Input
+        };
+        for r in find_call_string_args(line, pat) {
+            record_http_route(method, r, dir, path, line_no, collector);
+        }
+    }
+    for val in find_call_string_args(line, cli_pat) {
+        if is_valid_config_key(val) {
+            collector.add(
+                IoCategory::Routes,
+                &format!("cli:{val}"),
+                Direction::Input,
+                "cli",
+                path,
+                line_no,
+            );
         }
     }
 }

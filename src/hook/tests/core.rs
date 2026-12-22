@@ -1287,6 +1287,145 @@ fn embed_in_background_wakes_for_pending_async_queue_and_hook_embed_drains() {
 }
 
 #[test]
+fn hook_embed_with_only_in_use_model_leaves_explicit_other_model_pending_untouched() {
+    let t = tempfile::tempdir().unwrap();
+    let state = t.path();
+    let db_path = state.join("memory.db");
+    let write_model = |name: &str| {
+        let dir = state.join(name);
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(
+            dir.join("manifest.json"),
+            json!({
+                "name": name,
+                "runtime": "unsupported-test-runtime",
+                "files": {},
+                "pooling": "attention-mask-mean-l2",
+                "query_prefix": "",
+                "passage_prefix": "",
+                "max_length": 512,
+                "dimension": 384
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let (sha, _) = crate::semantic::identity(&dir).unwrap();
+        (dir, sha)
+    };
+    let (model_a, id_a) = write_model("in-use-model-a");
+    let (model_b, id_b) = write_model("explicit-model-b");
+    assert_ne!(id_a, id_b);
+
+    {
+        let mut c = crate::app::open(&db_path, true).unwrap();
+        let saved_a = crate::memory::remember_with_embed_mode(
+            &mut c,
+            &json!([{"text": "saved with in-use model a", "kind": "fact", "scope": "p", "observed_at": "2026-12-22"}]),
+            std::slice::from_ref(&model_a),
+            "mcp",
+            Some("p"),
+            None,
+            crate::memory::AsyncEmbedMode::OptInAsync,
+        )
+        .unwrap();
+        let cid_a = saved_a["stored"][0]["id"].as_i64().unwrap();
+        let saved_b = crate::memory::remember_with_embed_mode(
+            &mut c,
+            &json!([{"text": "saved with explicit model b", "kind": "fact", "scope": "p", "observed_at": "2026-12-22"}]),
+            std::slice::from_ref(&model_b),
+            "mcp",
+            Some("p"),
+            None,
+            crate::memory::AsyncEmbedMode::OptInAsync,
+        )
+        .unwrap();
+        let cid_b = saved_b["stored"][0]["id"].as_i64().unwrap();
+
+        let seed_vec = |conn: &rusqlite::Connection, mid: &str, cid: i64| -> anyhow::Result<()> {
+            conn.execute(
+                "INSERT OR IGNORE INTO embedding_models VALUES(?1,'{}','h',4)",
+                [mid],
+            )?;
+            let (h, tx): (String, String) = conn.query_row(
+                "SELECT heading, text FROM chunks WHERE id = ?1",
+                [cid],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )?;
+            let sig = crate::semantic::chunk_vector_signature(&h, &tx);
+            let blob = crate::semantic::quantize_vector(&[1.0, 0.0, 0.0, 0.0]);
+            conn.execute(
+                "INSERT OR REPLACE INTO embeddings VALUES(?1, 'chunk', ?2, ?3, ?4)",
+                rusqlite::params![mid, cid, sig, blob],
+            )?;
+            Ok(())
+        };
+
+        // Drain model A to completed with a synthetic embedder, leaving model B pending.
+        let drained = crate::memory::drain_async_embed_queue_for_models(
+            &mut c,
+            Some(&[id_a.as_str()]),
+            crate::memory::AsyncEmbedConfig::default(),
+            1_000,
+            |conn, cid, mid| {
+                assert_eq!(mid, id_a);
+                seed_vec(conn, mid, cid)
+            },
+        )
+        .unwrap();
+        assert_eq!(drained.completed, 1);
+
+        // Seed model_a embedding for cid_b as well so needs_rebuild(&ro, &[model_a]) is false
+        // and `run_hook_embed` exercises the scoped short-circuit with model_b still pending.
+        seed_vec(&c, &id_a, cid_b).unwrap();
+        let _ = cid_a;
+    }
+
+    // `run_hook_embed` with only `model_a` in Settings::models must not claim, requeue, or burn
+    // `model_b`'s pending row (it only fails when `semantic::rebuild` hits model_a's fake runtime),
+    // and `next_async_embed_wake_at_for_models` for `model_a` must be None.
+    let settings = Settings {
+        enabled: true,
+        models: vec![model_a.clone()],
+        ..Settings::default()
+    };
+    let err = super::run_hook_embed(&settings, state).unwrap_err();
+    assert!(
+        err.to_string()
+            .contains("unsupported embedding runtime: unsupported-test-runtime"),
+        "{err:#}"
+    );
+
+    let mut c = crate::app::open(&db_path, true).unwrap();
+    assert_eq!(
+        crate::mcp::async_embed::drain_conn_bounded(&mut c, std::slice::from_ref(&model_a))
+            .unwrap(),
+        0
+    );
+    assert_eq!(
+        crate::memory::next_async_embed_wake_at_for_models(&c, &[id_a.as_str()], 300).unwrap(),
+        None
+    );
+
+    let (st_a, att_a): (String, i64) = c
+        .query_row(
+            "SELECT status, attempts FROM async_embed_queue WHERE model_identity = ?1",
+            [&id_a],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .unwrap();
+    assert_eq!((st_a.as_str(), att_a), ("completed", 1));
+
+    let (st_b, att_b, err_b): (String, i64, Option<String>) = c
+        .query_row(
+            "SELECT status, attempts, last_error FROM async_embed_queue WHERE model_identity = ?1",
+            [&id_b],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        )
+        .unwrap();
+    assert_eq!((st_b.as_str(), att_b, err_b), ("pending", 0, None));
+}
+
+#[test]
 fn edit_anchor_applies_path_map_and_path_within_root_handles_case() {
     let anchor = pre_tool::edit_anchor_with(
         r"C:\Users\dev\repos\my-app\src\lib.rs",

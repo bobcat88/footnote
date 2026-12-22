@@ -4,7 +4,7 @@ use super::imports::{
     js_import_sources, python_module_name, resolve_python_from_in_files, strip_quotes,
 };
 use super::rust_mod::{
-    extend_rust_path_segs, resolve_rust_segs, rust_crate_for_file, rust_module_path,
+    RustUseLeaf, resolve_rust_segs, rust_crate_for_file, rust_module_path, visit_rust_use_leaves,
 };
 use super::transfer::TransferSpec;
 use super::{
@@ -275,55 +275,10 @@ pub(super) fn extract_rust_use_targets(
     prefix: &[String],
 ) -> Vec<Vec<String>> {
     let mut out = Vec::new();
-    match node.kind() {
-        "scoped_use_list" => {
-            let mut segs = prefix.to_vec();
-            if let Some(p) = node.child_by_field_name("path") {
-                extend_rust_path_segs(p, bytes, &mut segs);
-            }
-            if let Some(list) = node.child_by_field_name("list") {
-                let mut cur = list.walk();
-                for ch in list.children(&mut cur) {
-                    if !matches!(ch.kind(), "{" | "}" | ",") {
-                        out.extend(extract_rust_use_targets(ch, bytes, &segs));
-                    }
-                }
-            }
-        }
-        "use_list" => {
-            let mut cur = node.walk();
-            for ch in node.children(&mut cur) {
-                if !matches!(ch.kind(), "{" | "}" | ",") {
-                    out.extend(extract_rust_use_targets(ch, bytes, prefix));
-                }
-            }
-        }
-        "use_as_clause" => {
-            if let Some(p) = node.child_by_field_name("path") {
-                let mut segs = prefix.to_vec();
-                extend_rust_path_segs(p, bytes, &mut segs);
-                out.push(segs);
-            }
-        }
-        "use_wildcard" => {
-            let mut segs = prefix.to_vec();
-            let mut cur = node.walk();
-            for ch in node.children(&mut cur) {
-                if matches!(
-                    ch.kind(),
-                    "scoped_identifier" | "identifier" | "crate" | "super" | "self"
-                ) {
-                    extend_rust_path_segs(ch, bytes, &mut segs);
-                }
-            }
-            out.push(segs);
-        }
-        "scoped_identifier" | "identifier" | "self" => {
-            let mut segs = prefix.to_vec();
-            extend_rust_path_segs(node, bytes, &mut segs);
-            out.push(segs);
-        }
-        _ => {}
-    }
+    visit_rust_use_leaves(node, prefix, bytes, |leaf| match leaf {
+        RustUseLeaf::Plain { segs, .. }
+        | RustUseLeaf::Alias { segs, .. }
+        | RustUseLeaf::Glob { segs, .. } => out.push(segs),
+    });
     out
 }
