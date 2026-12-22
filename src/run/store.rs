@@ -17,7 +17,17 @@ pub fn contains_secrets(text: &str) -> bool {
             r"[a-zA-Z][a-zA-Z0-9+.-]*://[^/\s:@]{1,64}:[^/\s@]{6,}@[^\s/]+",
             // Names that merely contain a keyword (AWS_SECRET_ACCESS_KEY, GITLAB_TOKEN); an optional
             // closing quote lets JSON `"password": "..."` match.
-            r"(?i)(?:password|passwd|secret|token|credential|api[_-]?key|private[_-]?key)[A-Za-z0-9_-]*['\x22]?\s*[:=]\s*['\x22]?[A-Za-z0-9_/+.-]{8,}",
+            r"(?i)(?:password|passwd|secret|token|credential|api[_-]?key|private[_-]?key)[A-Za-z0-9_-]*['\x22]?\s*(?::=|=>|[:=])\s*['\x22]?[A-Za-z0-9_/+.-]{8,}",
+            // Basic auth user:pass flags (-u user:pass, -uuser:pass, --user user:pass, --user=user:pass).
+            r"(?:^|[\s;|&(])(?:-u\s*|--user(?:=|\s+))['\x22]?[^:\s'\x22/\\=]{1,64}:[^\s'\x22/\\]",
+            // CLI password flags (keep short flags case-sensitive so `mysql -P3306` does not false-positive,
+            // and require a value attached to `mysql -p` so bare interactive `mysql -p` is not flagged).
+            r"\b(?:mysql|mysqldump|mariadb)\b[^\r\n;|&]*\s(?:-p['\x22]?[^\s;|&'\x22]+|--password(?:=|\s+)['\x22]?[^\s;|&'\x22]+)",
+            r"\bsshpass\b[^\r\n;|&]*\s-p\s*['\x22]?[^\s;|&'\x22]+",
+            r"\bredis-cli\b[^\r\n;|&]*\s(?:-a\s*|--pass(?:=|\s+))['\x22]?[^\s;|&'\x22]+",
+            r"\bdocker\s+login\b[^\r\n;|&]*\s(?:-p\s*|--password(?:=|\s+))['\x22]?[^\s;|&'\x22]+",
+            // Query-string credentials (?key=..., &api_key=..., ?token=..., etc.).
+            r"(?i)[?&](?:api[_-]?key|key|token|access[_-]?token|secret)=[A-Za-z0-9_/+.~-]{8,}",
             r"\beyJ[A-Za-z0-9_-]{10,}\.eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\b",
             r"\bglpat-[A-Za-z0-9_-]{20,}",
             r"\bxox[bpas]-[A-Za-z0-9-]{10,}",

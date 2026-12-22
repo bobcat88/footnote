@@ -2006,8 +2006,7 @@ fn diff_anchored_memories(
     let Ok(state) = crate::state::state_dir() else {
         return (vec![], vec![], vec![]);
     };
-    let enabled = footnote_core::config::product_settings_arc(&state, "memory")
-        .map_or(true, |s| s["enabled"].as_bool().unwrap_or(true));
+    let enabled = footnote_core::config::policy_bool_switch(&state, "memory.enabled", true);
     if !enabled {
         return (vec![], vec![], vec![]);
     }

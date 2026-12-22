@@ -887,7 +887,11 @@ fn glob_to_regex(pat: &str) -> Result<regex::Regex> {
         }
     }
     re.push('$');
-    regex::Regex::new(&re).with_context(|| format!("invalid glob pattern: {pat}"))
+    regex::RegexBuilder::new(&re)
+        .size_limit(256 * 1024)
+        .dfa_size_limit(256 * 1024)
+        .build()
+        .with_context(|| format!("invalid glob pattern: {pat}"))
 }
 
 #[cfg(feature = "code")]
@@ -1018,7 +1022,11 @@ fn validate_git_pathspec(canon_root: &Path, tok: &str) -> Result<()> {
     {
         bail!("git: disallowed pathspec outside repository: {tok}");
     }
-    let candidate = canon_root.join(tok);
+    let path = tok.split_once(':').map_or(tok, |(_, path)| path);
+    if is_outside_git_path_arg(path) {
+        bail!("git: disallowed pathspec outside repository: {tok}");
+    }
+    let candidate = canon_root.join(path);
     footnote_core::no_links(&candidate)?;
     Ok(())
 }
@@ -1036,48 +1044,6 @@ fn run_git_readonly(canon_root: &Path, raw_args: &str) -> Result<String> {
         "describe",
         "tag",
     ];
-    const FORBIDDEN_FLAGS: &[&str] = &[
-        "-c",
-        "-C",
-        "--config",
-        "--config-env",
-        "--exec",
-        "--exec-path",
-        "--ext-diff",
-        "--textconv",
-        "--no-index",
-        "--paginate",
-        "--output",
-        "--upload-pack",
-        "--git-dir",
-        "--work-tree",
-        "-D",
-        "-d",
-        "-f",
-        "-m",
-        "-M",
-        "-F",
-        "-s",
-        "-u",
-        "--delete",
-        "--force",
-        "--move",
-        "--copy",
-        "--set-upstream-to",
-        "--unset-upstream",
-        "--set-upstream",
-        "--track",
-        "--no-track",
-        "--edit-description",
-        "--create-reflog",
-        "--annotate",
-        "--sign",
-        "--local-user",
-        "--file",
-        "--message",
-        "--edit",
-        "--cleanup",
-    ];
     let tokens: Vec<&str> = raw_args.split_whitespace().collect();
     let Some(&sub) = tokens.first() else {
         bail!("git: requires a read-only subcommand");
@@ -1085,30 +1051,116 @@ fn run_git_readonly(canon_root: &Path, raw_args: &str) -> Result<String> {
     if !ALLOWED_SUBCOMMANDS.contains(&sub) {
         bail!("git:{sub} is not an allowed read-only subcommand");
     }
-    let mut after_sep = false;
-    for &tok in &tokens[1..] {
-        if tok == "--" {
-            after_sep = true;
-            continue;
-        }
-        if after_sep {
-            validate_git_pathspec(canon_root, tok)?;
-            continue;
-        }
-        let flag = tok.split('=').next().unwrap_or(tok);
-        let attached_short = !tok.starts_with("--")
-            && tok.starts_with('-')
-            && tok.len() > 2
-            && matches!(tok.as_bytes()[1], b'c' | b'C' | b'm' | b'F');
-        if FORBIDDEN_FLAGS.contains(&flag) || attached_short {
-            bail!("git: forbidden flag {flag}");
-        }
-        if sub == "diff" && !tok.starts_with('-') && is_outside_git_path_arg(tok) {
-            bail!("git:diff path argument outside repository: {tok}");
-        }
-    }
     if matches!(sub, "branch" | "tag") {
         validate_readonly_branch_or_tag(sub, &tokens[1..])?;
+    }
+    let mut after_sep = false;
+    let mut i = 1;
+    while i < tokens.len() {
+        let tok = tokens[i];
+        if tok == "--" && !after_sep {
+            after_sep = true;
+            i += 1;
+            continue;
+        }
+        if !after_sep && tok.starts_with('-') {
+            if matches!(sub, "branch" | "tag") {
+                i += 1;
+                continue;
+            }
+            let standalone: &[&str] = match sub {
+                "status" => &["--short", "-s", "-b", "--branch", "--porcelain"],
+                "log" => &[
+                    "--oneline",
+                    "--stat",
+                    "--name-only",
+                    "--name-status",
+                    "-p",
+                    "--patch",
+                    "--no-merges",
+                    "--merges",
+                    "--first-parent",
+                    "--graph",
+                    "--decorate",
+                    "--all",
+                ],
+                "diff" => &[
+                    "--stat",
+                    "--name-only",
+                    "--name-status",
+                    "--cached",
+                    "--staged",
+                    "--shortstat",
+                    "--numstat",
+                    "--summary",
+                    "--word-diff",
+                ],
+                "show" => &["--stat", "--name-only", "--name-status", "--no-patch", "-s"],
+                "rev-parse" => &[
+                    "--short",
+                    "--abbrev-ref",
+                    "--verify",
+                    "--is-inside-work-tree",
+                    "--show-toplevel",
+                    "--show-prefix",
+                    "--git-common-dir",
+                ],
+                "ls-files" => &[
+                    "--cached",
+                    "-c",
+                    "--modified",
+                    "-m",
+                    "--others",
+                    "-o",
+                    "--exclude-standard",
+                    "--deleted",
+                    "-d",
+                    "--stage",
+                    "-s",
+                    "--unmerged",
+                    "-u",
+                ],
+                "describe" => &[
+                    "--all",
+                    "--tags",
+                    "--contains",
+                    "--always",
+                    "--long",
+                    "--first-parent",
+                    "--exact-match",
+                    "--abbrev=0",
+                ],
+                _ => &[],
+            };
+            let numeric = |v: &str| !v.is_empty() && v.bytes().all(|c| c.is_ascii_digit());
+            if sub == "log" && matches!(tok, "-n" | "--max-count") {
+                i += 1;
+                if i >= tokens.len() || !numeric(tokens[i]) {
+                    bail!("git:{sub} disallowed flag value for {tok}");
+                }
+            } else {
+                let valid = standalone.contains(&tok)
+                    || (sub == "log" && tok.strip_prefix("-n").is_some_and(numeric))
+                    || (sub == "log" && tok.strip_prefix('-').is_some_and(numeric))
+                    || (sub == "log" && tok.strip_prefix("--max-count=").is_some_and(numeric))
+                    || (sub == "diff" && tok.strip_prefix("-U").is_some_and(numeric))
+                    || (sub == "diff" && tok.strip_prefix("--unified=").is_some_and(numeric))
+                    || (matches!(sub, "log" | "show")
+                        && ["--format=", "--pretty="]
+                            .iter()
+                            .any(|p| tok.starts_with(p)))
+                    || (sub == "log"
+                        && ["--since=", "--until=", "--author=", "--grep="]
+                            .iter()
+                            .any(|p| tok.starts_with(p)));
+                if !valid {
+                    bail!("git:{sub} disallowed flag {tok}");
+                }
+            }
+        } else {
+            validate_git_pathspec(canon_root, tok)?;
+        }
+        i += 1;
     }
     if matches!(sub, "status" | "diff") {
         let untrusted = crate::git_query::has_untrusted_filter(|cfg_args| {
@@ -1239,8 +1291,11 @@ fn code_search_with(
         } else {
             needs_walk = true;
             needs_read = true;
-            let re =
-                regex::Regex::new(pat).with_context(|| format!("invalid search regex: {pat}"))?;
+            let re = regex::RegexBuilder::new(pat)
+                .size_limit(256 * 1024)
+                .dfa_size_limit(256 * 1024)
+                .build()
+                .with_context(|| format!("invalid search regex: {pat}"))?;
             kinds.push(SearchKind::Regex(pat.as_str(), re));
         }
     }
@@ -2052,6 +2107,51 @@ mod tests {
 
     #[cfg(feature = "code")]
     #[test]
+    fn git_allowlist_and_regex_size_regressions() {
+        let root = tempfile::tempdir().unwrap();
+        for sub in [
+            "status",
+            "branch",
+            "log",
+            "diff",
+            "show",
+            "rev-parse",
+            "ls-files",
+            "describe",
+            "tag",
+        ] {
+            assert!(
+                run_git_readonly(root.path(), &format!("{sub} --unknown-option")).is_err(),
+                "{sub}"
+            );
+        }
+        for sub in ["ls-files", "log", "status", "diff", "show"] {
+            for arg in [
+                "-X /outside/file",
+                "-X/outside/file",
+                "--exclude-from=/outside/file",
+                "--exclude-from /outside/file",
+                "--pathspec-from-file=/outside/file",
+                "--pathspec-from-file /outside/file",
+                "-O/outside/file",
+                "-O /outside/file",
+                "--output=/outside/file",
+                "/outside/file",
+                "-- /outside/file",
+                ":(top)secret",
+                "HEAD:../outside",
+            ] {
+                assert!(
+                    run_git_readonly(root.path(), &format!("{sub} {arg}")).is_err(),
+                    "{sub} {arg}"
+                );
+            }
+        }
+        assert!(code_search_with(root.path(), &["a{100000}".into()], 1, 1, 1).is_err());
+    }
+
+    #[cfg(feature = "code")]
+    #[test]
     fn water_fill_budgets_protect_small_items_and_cap_large_ones() {
         let budgets = compute_water_fill_budgets(&[200, 1000, 20_000, 20_000], 8_400);
         assert_eq!(budgets[0], 200);
@@ -2133,6 +2233,27 @@ mod tests {
         assert!(run_git_readonly(repo, "branch --show-current").is_ok());
         assert!(run_git_readonly(repo, "tag -n5 --list").is_ok());
         assert!(run_git_readonly(repo, "tag --sort=-creatordate").is_ok());
+        for args in [
+            "status --short",
+            "log -n 5 --oneline",
+            "diff --stat",
+            "ls-files",
+            "rev-parse --abbrev-ref HEAD",
+            "branch --list",
+            "tag --list",
+            "log HEAD~1..HEAD",
+            "show HEAD:src/main.rs",
+        ] {
+            assert!(run_git_readonly(repo, args).is_ok(), "{args}");
+        }
+        for args in [
+            "log -n --all",
+            "log --max-count /outside",
+            "log -n5x",
+            "diff --unified=abc",
+        ] {
+            assert!(run_git_readonly(repo, args).is_err(), "{args}");
+        }
         let log_subj = run_git_readonly(repo, "log -1 --pretty=%s").unwrap();
         assert_eq!(log_subj.trim(), "init commit");
 

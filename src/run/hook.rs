@@ -1,13 +1,11 @@
 use super::*;
 
-/// Whether Lean's `PreToolUse` hook is enabled in `usage` product settings (default: `true`).
+/// Whether Lean's `PreToolUse` hook is enabled in `usage` product settings (default: `true`). Fails closed on policy or
+/// user-settings errors.
 #[cfg(any(feature = "memory", test))]
 #[must_use]
 pub fn lean_enabled_in(state: &Path) -> bool {
-    footnote_core::config::product_settings(state, "usage")
-        .ok()
-        .and_then(|v| v["lean_enabled"].as_bool())
-        .unwrap_or(true)
+    footnote_core::config::policy_bool_switch(state, "usage.lean_enabled", true)
 }
 
 /// Like [`pre_tool_use_hook`], but respects `usage.lean_enabled` in `state`.
@@ -1120,14 +1118,15 @@ pub(super) fn looks_like_agy_raw(raw: &str) -> bool {
 pub fn run_lean_hook() {
     const MAX_HOOK_EVENT: u64 = 2 * 1024 * 1024;
     let state = crate::state::state_dir().ok();
-    let settings = state
-        .as_deref()
-        .and_then(|state| footnote_core::config::product_settings(state, "usage").ok());
     let allowed = |key: &str| {
-        settings
-            .as_ref()
-            .and_then(|v| v[key].as_bool())
-            .unwrap_or(true)
+        let full = format!("usage.{key}");
+        match state.as_deref() {
+            Some(state) => footnote_core::config::policy_bool_switch(state, &full, true),
+            None => footnote_core::config::policy_arc().is_ok_and(|p| {
+                p.get(&full)
+                    .is_none_or(|locked| locked["value"].as_bool().unwrap_or(false))
+            }),
+        }
     };
     let log = |agent, tool, program, decision: &HookDecision| {
         if allowed("lean_log")
@@ -1473,5 +1472,50 @@ mod w4a_hook_tests {
             reread_check(&state, &file, 2).is_some(),
             "the trusted fingerprint is reused without reading the file"
         );
+    }
+
+    #[test]
+    fn lean_enabled_in_fails_closed_on_policy_and_user_errors() {
+        const CHILD: &str = "FOOTNOTE_RUN_HOOK_POLICY_FAIL_CLOSED_CHILD";
+        if std::env::var_os(CHILD).is_some() {
+            let t = tempfile::tempdir().unwrap();
+            let state = t.path().join("state");
+            std::fs::create_dir_all(&state).unwrap();
+            let policy = t.path().join("policy.json");
+            // SAFETY: isolated child process with no concurrent env readers.
+            unsafe { std::env::set_var("FOOTNOTE_POLICY_FILE", &policy) };
+
+            std::fs::write(&policy, "{}").unwrap();
+            assert!(lean_enabled_in(&state));
+
+            std::fs::write(
+                &policy,
+                r#"{"options":{"usage.lean_enabled":{"value":false}}}"#,
+            )
+            .unwrap();
+            std::fs::write(state.join("usage.json"), "{broken").unwrap();
+            assert!(!lean_enabled_in(&state));
+
+            std::fs::remove_file(state.join("usage.json")).unwrap();
+            std::fs::write(&policy, "{bad").unwrap();
+            assert!(!lean_enabled_in(&state));
+
+            std::fs::write(&policy, "{}").unwrap();
+            std::fs::write(state.join("usage.json"), "{broken").unwrap();
+            assert!(!lean_enabled_in(&state));
+            return;
+        }
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "run::hook::w4a_hook_tests::lean_enabled_in_fails_closed_on_policy_and_user_errors",
+                "--nocapture",
+            ])
+            .env(CHILD, "1")
+            .output()
+            .unwrap();
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(output.status.success(), "{stdout}");
+        assert!(stdout.contains("1 passed"), "{stdout}");
     }
 }

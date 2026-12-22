@@ -729,6 +729,31 @@ fn plugin_rules(
     Ok(rules)
 }
 
+/// Validate a parsed JSON value against a catalogued option's type, numeric range, and allowed choices.
+fn validate_option_value(o: &OptionSpec, value: &Value) -> Result<()> {
+    if let Some(choices) = o.choices {
+        match value.as_str() {
+            Some(s) if choices.contains(&s) => Ok(()),
+            _ => bail!("`{}` takes one of: {}", o.key, choices.join(", ")),
+        }
+    } else if let Some((lo, hi)) = o.range {
+        match value.as_u64() {
+            Some(n) if (lo..=hi).contains(&n) => Ok(()),
+            _ => bail!("`{}` takes a whole number from {lo} to {hi}", o.key),
+        }
+    } else if o.default.is_string() {
+        if value.is_string() {
+            Ok(())
+        } else {
+            bail!("`{}` takes a string", o.key);
+        }
+    } else if value.is_boolean() {
+        Ok(())
+    } else {
+        bail!("`{}` takes true or false", o.key);
+    }
+}
+
 /// The forced `options` of a policy root, checked. A plugins-only (or empty) policy forces none.
 fn policy_options(root: &Map<String, Value>, path: &Path) -> Result<Map<String, Value>> {
     if root.is_empty() || (root.len() == 1 && root.contains_key("plugins")) {
@@ -743,11 +768,15 @@ fn policy_options(root: &Map<String, Value>, path: &Path) -> Result<Map<String, 
     // Every entry must be {"value": <non-null>, ...}. A bare value or a missing value would read as unset
     // downstream and silently unlock the option.
     for (key, entry) in opts {
-        if entry.get("value").is_none_or(Value::is_null) {
+        let Some(value) = entry.get("value").filter(|v| !v.is_null()) else {
             bail!(
                 "company policy {}: option \"{key}\" must be an object with a non-null \"value\"",
                 path.display()
             );
+        };
+        if let Some(o) = spec(key) {
+            validate_option_value(o, value)
+                .with_context(|| format!("company policy {}: option \"{key}\"", path.display()))?;
         }
     }
     Ok(opts.clone())
@@ -755,6 +784,40 @@ fn policy_options(root: &Map<String, Value>, path: &Path) -> Result<Map<String, 
 
 fn policy_at_arc(path: Option<PathBuf>) -> Result<std::sync::Arc<Map<String, Value>>> {
     read_policy_doc(path).map(|doc| std::sync::Arc::clone(&doc.options))
+}
+
+fn policy_bool_switch_at(path: Option<PathBuf>, state: &Path, key: &str, default: bool) -> bool {
+    let policy = match policy_at_arc(path) {
+        Ok(p) => p,
+        Err(_) => return false,
+    };
+    if let Some(locked) = policy.get(key) {
+        return locked["value"].as_bool().unwrap_or(false);
+    }
+    let Some((product, name)) = key.split_once('.') else {
+        return false;
+    };
+    let user = match read_user_arc(state, product) {
+        Ok(u) => u,
+        Err(_) => return false,
+    };
+    match user.get(name) {
+        Some(v) => v.as_bool().unwrap_or(false),
+        None => default,
+    }
+}
+
+/// Resolve a boolean option from company policy and user settings, failing closed to `false` on any policy or
+/// user-settings error.
+///
+/// Order of precedence:
+/// 1. Company policy (`policy_arc()`): an unreadable or malformed policy returns `false`; if `key` is locked, its
+///    boolean value is returned (`false` if non-boolean), regardless of whether the user settings file can be read.
+/// 2. User settings (`<state>/<product>.json`): an unreadable, malformed, or symlinked user file returns `false`; if
+///    the key is present, its boolean value is returned (`false` if non-boolean); otherwise `default` is returned.
+#[must_use]
+pub fn policy_bool_switch(state: &Path, key: &str, default: bool) -> bool {
+    policy_bool_switch_at(policy_path(), state, key, default)
 }
 
 /// Merged settings for one product, keyed by the settings path and valid while both source `Arc`s are the cached ones.
@@ -765,11 +828,13 @@ type MergedEntry = (
 );
 static MERGED_CACHE: OnceLock<Mutex<HashMap<PathBuf, MergedEntry>>> = OnceLock::new();
 
-/// A product's settings as its code sees them: the user's file, then the policy on top. Hot callers use this form: a
-/// cache hit costs two stats and no map clone.
-pub fn product_settings_arc(state: &Path, product: &str) -> Result<std::sync::Arc<Value>> {
+fn product_settings_arc_at(
+    path: Option<PathBuf>,
+    state: &Path,
+    product: &str,
+) -> Result<std::sync::Arc<Value>> {
+    let policy = policy_at_arc(path)?;
     let user = read_user_arc(state, product)?;
-    let policy = policy_at_arc(policy_path())?;
     let key = settings_file(state, product);
     let cache = MERGED_CACHE.get_or_init(|| Mutex::new(HashMap::new()));
     if let Ok(guard) = cache.lock()
@@ -796,6 +861,12 @@ pub fn product_settings_arc(state: &Path, product: &str) -> Result<std::sync::Ar
     }
     guard.insert(key, (user, policy, std::sync::Arc::clone(&merged)));
     Ok(merged)
+}
+
+/// A product's settings as its code sees them: the user's file, then the policy on top. Hot callers use this form: a
+/// cache hit costs two stats and no map clone. Policy errors are checked before reading the user file.
+pub fn product_settings_arc(state: &Path, product: &str) -> Result<std::sync::Arc<Value>> {
+    product_settings_arc_at(policy_path(), state, product)
 }
 
 /// `product_settings_arc` as an owned value, for callers that edit it.
@@ -1660,6 +1731,181 @@ mod tests {
         .unwrap();
         let opts = super::policy_at(Some(policy_path)).unwrap();
         assert_eq!(opts["memory.enabled"]["value"], false);
+    }
+
+    #[test]
+    fn policy_at_and_plugin_policy_at_reject_invalid_option_values() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("policy.json");
+
+        for (key, bad) in [
+            ("memory.enabled", r#"{"value": "false"}"#),
+            ("memory.enabled", r#"{"value": 0}"#),
+            ("library.crawler_enabled", r#"{"value": "true"}"#),
+            ("library.auto_docs", r#"{"value": 1}"#),
+            ("memory.recall_limit", r#"{"value": 0}"#),
+            ("memory.recall_limit", r#"{"value": 21}"#),
+            ("memory.recall_limit", r#"{"value": -1}"#),
+            ("memory.recall_limit", r#"{"value": 2.5}"#),
+            ("memory.recall_limit", r#"{"value": "4"}"#),
+            ("memory.lean_prose", r#"{"value": "verbose"}"#),
+            ("memory.lean_prose", r#"{"value": true}"#),
+            ("library.corpora_dir", r#"{"value": 123}"#),
+        ] {
+            std::fs::write(&path, format!(r#"{{"options": {{"{key}": {bad}}}}}"#)).unwrap();
+            let err = super::policy_at(Some(path.clone())).unwrap_err();
+            assert!(
+                format!("{err:#}").contains(key),
+                "policy_at error should mention {key} for {bad}: {err:#}"
+            );
+            let plugin_err = super::plugin_policy_at(Some(path.clone()), "x").unwrap_err();
+            assert!(
+                format!("{plugin_err:#}").contains(key),
+                "plugin_policy_at error should mention {key} for {bad}: {plugin_err:#}"
+            );
+        }
+
+        // Valid boundary values and uncatalogued non-null options stay accepted.
+        let valid_dir = dir.path().join("corpora");
+        let valid = serde_json::json!({
+            "options": {
+                "memory.enabled": {"value": false},
+                "memory.recall_limit": {"value": 20},
+                "memory.lean_prose": {"value": "ultra"},
+                "library.corpora_dir": {"value": valid_dir.to_string_lossy()},
+                "usage.lean_enabled": {"value": false},
+            }
+        });
+        std::fs::write(&path, valid.to_string()).unwrap();
+        let parsed = super::policy_at(Some(path.clone())).unwrap();
+        assert_eq!(parsed["memory.enabled"]["value"], false);
+        assert_eq!(parsed["memory.recall_limit"]["value"], 20);
+        assert_eq!(parsed["memory.lean_prose"]["value"], "ultra");
+        assert!(super::plugin_policy_at(Some(path), "x").is_ok());
+    }
+
+    #[test]
+    fn policy_bool_switch_and_product_settings_fail_closed() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = dir.path().join("state");
+        std::fs::create_dir_all(&state).unwrap();
+        let policy = dir.path().join("policy.json");
+
+        // (d) Valid empty policy + missing/empty user settings -> defaults remain unchanged.
+        std::fs::write(&policy, "{}").unwrap();
+        assert!(super::policy_bool_switch_at(
+            Some(policy.clone()),
+            &state,
+            "memory.enabled",
+            true
+        ));
+        assert!(!super::policy_bool_switch_at(
+            Some(policy.clone()),
+            &state,
+            "memory.metrics",
+            false
+        ));
+        std::fs::write(state.join("memory.json"), "{}").unwrap();
+        assert!(super::policy_bool_switch_at(
+            Some(policy.clone()),
+            &state,
+            "memory.enabled",
+            true
+        ));
+
+        // (a) Policy lock false + corrupt user settings -> false.
+        std::fs::write(
+            &policy,
+            r#"{"options":{"memory.enabled":{"value":false},"library.crawler_enabled":{"value":false}}}"#,
+        )
+        .unwrap();
+        std::fs::write(state.join("memory.json"), "{broken").unwrap();
+        assert!(!super::policy_bool_switch_at(
+            Some(policy.clone()),
+            &state,
+            "memory.enabled",
+            true
+        ));
+
+        // (a) Policy lock false + symlinked user settings -> false.
+        let real = dir.path().join("real.json");
+        std::fs::write(&real, r#"{"crawler_enabled": true}"#).unwrap();
+        let lib_path = state.join("library.json");
+        #[cfg(unix)]
+        let linked = std::os::unix::fs::symlink(&real, &lib_path).is_ok();
+        #[cfg(windows)]
+        let linked = std::os::windows::fs::symlink_file(&real, &lib_path).is_ok();
+        if linked {
+            assert!(!super::policy_bool_switch_at(
+                Some(policy.clone()),
+                &state,
+                "library.crawler_enabled",
+                true
+            ));
+        }
+
+        // (b) Malformed / unreadable / wrong-typed policy -> false (and product_settings surfaces policy error first).
+        for bad in [
+            "{not json",
+            r#"{"options":{"memory.enabled":{"value":"false"}}}"#,
+            r#"{"options":{"memory.enabled":{"value":0}}}"#,
+        ] {
+            std::fs::write(&policy, bad).unwrap();
+            assert!(!super::policy_bool_switch_at(
+                Some(policy.clone()),
+                &state,
+                "memory.enabled",
+                true
+            ));
+            let err =
+                super::product_settings_arc_at(Some(policy.clone()), &state, "memory").unwrap_err();
+            assert!(
+                format!("{err:#}").contains("company policy"),
+                "expected policy error before user error for {bad}: {err:#}"
+            );
+        }
+        assert!(!super::policy_bool_switch_at(
+            None,
+            &state,
+            "memory.enabled",
+            true
+        ));
+
+        // Valid empty policy + corrupt/symlinked user file -> false.
+        std::fs::write(&policy, "{}").unwrap();
+        assert!(!super::policy_bool_switch_at(
+            Some(policy.clone()),
+            &state,
+            "memory.enabled",
+            true
+        ));
+        if linked {
+            assert!(!super::policy_bool_switch_at(
+                Some(policy.clone()),
+                &state,
+                "library.crawler_enabled",
+                true
+            ));
+        }
+
+        // Valid empty policy + non-boolean user value -> false.
+        std::fs::write(state.join("memory.json"), r#"{"enabled":"true"}"#).unwrap();
+        assert!(!super::policy_bool_switch_at(
+            Some(policy.clone()),
+            &state,
+            "memory.enabled",
+            true
+        ));
+
+        // Policy lock true + corrupt user file -> true.
+        std::fs::write(state.join("memory.json"), "{broken").unwrap();
+        std::fs::write(&policy, r#"{"options":{"memory.enabled":{"value":true}}}"#).unwrap();
+        assert!(super::policy_bool_switch_at(
+            Some(policy),
+            &state,
+            "memory.enabled",
+            true
+        ));
     }
 
     #[test]

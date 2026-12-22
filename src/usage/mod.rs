@@ -44,8 +44,7 @@ pub(crate) fn append_lean_log(row: &Value) {
     let Ok(state) = crate::state::state_dir() else {
         return;
     };
-    let on = footnote_core::config::product_settings(&state, "usage")
-        .map_or(true, |v| v["lean_log"].as_bool().unwrap_or(true));
+    let on = footnote_core::config::policy_bool_switch(&state, "usage.lean_log", true);
     if on {
         let _ = footnote_core::state::append_line_capped(
             &state.join("usage").join("lean.jsonl"),

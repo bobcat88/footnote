@@ -164,41 +164,24 @@ pub(super) fn shell_prefix(raw_cmd: &str) -> Option<String> {
     })
 }
 
-/// One shell call read from a transcript (#550): the raw facts the `--missed` report needs, kept between runs so the
-/// report applies the current hook rules again without reading the transcript. `cmd` is kept only because the rewrite
-/// check needs the whole call, and only when `cacheable_cmd` allows it; it stays in the local cache and never enters the
-/// report. A command that is not kept carries the rewrite check's answer from parse time in `covered` instead.
+/// One shell call read from a transcript (#550, #915): the raw facts the `--missed` report needs, kept between runs
+/// without storing the raw command line. The rewrite check's answer is computed at parse time and persisted in `covered`.
 #[derive(Clone, Serialize, Deserialize, PartialEq, Debug)]
 pub(super) struct MissedCall {
     /// `YYYY-MM-DD` of the line that made the call, empty when the transcript gave no date before it.
     pub(super) day: String,
     pub(super) tool: String,
     pub(super) prefix: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub(super) cmd: Option<String>,
-    /// The rewrite check's answer, set only when `cmd` is not kept.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub(super) covered: Option<bool>,
+    /// The rewrite check's answer, computed at parse time so raw commands are never persisted.
+    #[serde(default)]
+    pub(super) covered: bool,
     #[serde(default)]
     pub(super) bytes: u64,
 }
 
-/// Longest command `usage/missed.json` keeps verbatim.
-pub(super) const MISSED_CMD_MAX: usize = 1024;
-
-/// Whether `cmd` may be written to `usage/missed.json`: one short line with no credential the secret scan finds.
-/// Multi-line commands (heredocs carrying file contents) and long ones are left out whole, not cut.
-pub(super) fn cacheable_cmd(cmd: &str) -> bool {
-    cmd.len() <= MISSED_CMD_MAX && !cmd.contains(['\n', '\r']) && !crate::run::contains_secrets(cmd)
-}
-
 impl MissedCall {
-    pub(super) fn is_covered(&self, agent: &str, rules: fn(&str, &str, &str) -> bool) -> bool {
-        self.covered.unwrap_or_else(|| {
-            self.cmd
-                .as_deref()
-                .is_some_and(|cmd| rules(cmd, agent, &self.tool))
-        })
+    pub(super) fn is_covered(&self) -> bool {
+        self.covered
     }
 }
 
@@ -233,9 +216,10 @@ impl DeltaState for MissedFileState {
     }
 }
 
-/// Bumped when `MissedFileState` changes meaning, so every transcript is read again once. 2: commands that are secret,
-/// multi-line or over `MISSED_CMD_MAX` are no longer stored, so a format-1 cache holding them is dropped.
-pub(super) const MISSED_FORMAT: u32 = 2;
+/// Bumped when `MissedFileState` changes meaning, so every transcript is read again once.
+/// 2: commands that are secret, multi-line or over `MISSED_CMD_MAX` are no longer stored, so a format-1 cache holding them is dropped.
+/// 3: raw `cmd` is never stored; `covered` is computed at parse time and persisted as a bool, so format-2 caches are dropped (#915).
+pub(super) const MISSED_FORMAT: u32 = 3;
 
 /// Largest `usage/missed.json` read back; a bigger file is ignored and rebuilt.
 pub(super) const MISSED_INDEX_MAX_BYTES: u64 = 64 * 1024 * 1024;
@@ -266,8 +250,8 @@ pub(super) fn missed_commands(state: &Path, days: u16, first: &str) -> Value {
 }
 
 /// The `--missed` report over `source_list`, and the transcript bytes read for it. Each transcript is read from where the
-/// last run stopped, on several threads; `covered` (the hook's rewrite check) is applied to the cached calls here, so a
-/// change of hook rules needs no new read.
+/// last run stopped, on several threads; `covered` (the hook's rewrite check) is evaluated at parse time and persisted
+/// without storing raw commands.
 pub(super) fn missed_with_sources(
     state: &Path,
     source_list: &[(&'static str, PathBuf, Parse)],
@@ -334,8 +318,7 @@ pub(super) fn missed_with_sources(
                 dirty |= changed || is_new;
                 for c in &st.calls {
                     if !c.day.is_empty() && c.day.as_str() >= first {
-                        let is_covered = c.is_covered(agent, covered);
-                        record_missed(c.prefix.clone(), is_covered, c.bytes, totals, &mut agg);
+                        record_missed(c.prefix.clone(), c.is_covered(), c.bytes, totals, &mut agg);
                     }
                 }
                 index.files.insert(key, st);
@@ -345,8 +328,13 @@ pub(super) fn missed_with_sources(
                 if !is_new {
                     for c in &st.calls {
                         if !c.day.is_empty() && c.day.as_str() >= first {
-                            let is_covered = c.is_covered(agent, covered);
-                            record_missed(c.prefix.clone(), is_covered, c.bytes, totals, &mut agg);
+                            record_missed(
+                                c.prefix.clone(),
+                                c.is_covered(),
+                                c.bytes,
+                                totals,
+                                &mut agg,
+                            );
                         }
                     }
                     index.files.insert(key, st);
@@ -455,8 +443,8 @@ pub(super) fn is_shell_tool(agent: &str, name: &str) -> bool {
     super::shell::is_agent_shell_tool(agent, name)
 }
 
-/// Read the shell calls and results of one transcript line into `st`. `rules` answers the rewrite check now for a
-/// command the cache does not keep.
+/// Read the shell calls and results of one transcript line into `st`. `rules` answers the rewrite check at parse time
+/// so raw commands are never cached.
 pub(super) fn scan_missed_line(
     agent: &str,
     line: &[u8],
@@ -515,18 +503,13 @@ pub(super) fn apply_missed_line(
         match event {
             MissedEvent::Call { id, tool, cmd } => {
                 if let Some(prefix) = shell_prefix(&cmd) {
-                    let (cmd, covered) = if cacheable_cmd(&cmd) {
-                        (Some(cmd.into_owned()), None)
-                    } else {
-                        (None, Some(rules(&cmd, agent, &tool)))
-                    };
+                    let covered = rules(&cmd, agent, &tool);
                     st.pending.insert(
                         id.into_owned(),
                         MissedCall {
                             day: st.date.clone(),
                             tool: tool.into_owned(),
                             prefix,
-                            cmd,
                             covered,
                             bytes: 0,
                         },

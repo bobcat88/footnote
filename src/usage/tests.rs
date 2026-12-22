@@ -13,8 +13,8 @@ use crate::usage::parsers::{
     Parse, antigravity_line, claude_line, claude_reply_value, codex_line, dsh_line,
 };
 use crate::usage::pricing::{
-    LiteLlmCache, PRICES, Tokens, bundled_litellm, litellm_price_lookup, p, price, request,
-    write_litellm_cache,
+    LiteLlmCache, PRICES, Tokens, bundled_litellm, fetch_prices_from, litellm_price_lookup, p,
+    price, request, validate_prices_url, write_litellm_cache,
 };
 use crate::usage::report::{limits, session, usage_with_sources};
 use serde_json::{Value, json};
@@ -997,6 +997,8 @@ fn gain_missed_reads_only_new_bytes_and_applies_hook_rules_from_the_cache() {
     assert_eq!(cold["top_uncovered"][0]["raw_bytes"], 300);
     let cache = std::fs::read_to_string(state.path().join("usage/missed.json")).unwrap();
     assert!(cache.contains("docker ps"), "{cache}");
+    assert!(!cache.contains("\"cmd\""), "{cache}");
+    assert!(!cache.contains("| sort"), "{cache}");
 
     // (a) No new bytes: no transcript content is read, and the report is the same.
     let (warm, read) = run(rules);
@@ -1017,9 +1019,22 @@ fn gain_missed_reads_only_new_bytes_and_applies_hook_rules_from_the_cache() {
     assert_eq!(grown["uncovered_calls"], 2, "{grown}");
     assert_eq!(grown["top_uncovered"][1]["prefix"], "kubectl get");
 
-    // (c) Other hook rules change `covered_calls` from the cache alone.
-    let (all, read) = run(|_, _, _| true);
+    // (c) Warm runs reuse the persisted `covered` bool without storing or re-running hook rules on raw commands.
+    let (same, read) = run(|_, _, _| true);
     assert_eq!(read, 0);
+    assert_eq!(same, grown);
+    let (same_false, read) = run(|_, _, _| false);
+    assert_eq!(read, 0);
+    assert_eq!(same_false, grown);
+
+    // A cache from another format is dropped and every transcript is read again once, applying the new rules.
+    std::fs::write(
+        state.path().join("usage/missed.json"),
+        r#"{"format":0,"files":{}}"#,
+    )
+    .unwrap();
+    let (all, read) = run(|_, _, _| true);
+    assert_eq!(read, (body.len() + call.len() + result.len()) as u64);
     assert_eq!(
         (
             all["covered_calls"].as_u64(),
@@ -1028,15 +1043,9 @@ fn gain_missed_reads_only_new_bytes_and_applies_hook_rules_from_the_cache() {
         (Some(3), Some(0)),
         "{all}"
     );
-    let (none, read) = run(|_, _, _| false);
-    assert_eq!(read, 0);
-    assert_eq!(none["covered_calls"], 0, "{none}");
-    assert_eq!(none["uncovered_bytes"], 450, "{none}");
-
-    // A cache from another format is dropped and every transcript is read again once.
     std::fs::write(
         state.path().join("usage/missed.json"),
-        r#"{"format":0,"files":{}}"#,
+        r#"{"format":2,"files":{}}"#,
     )
     .unwrap();
     let (again, read) = run(rules);
@@ -1085,6 +1094,7 @@ fn gain_missed_cache_never_stores_secret_multiline_or_long_commands() {
     let check_cache = || {
         let cache = std::fs::read_to_string(&cache_path).unwrap();
         for planted in [
+            "\"cmd\"",
             "BEARERSECRET",
             "Authorization",
             "glpat-",
@@ -1093,7 +1103,7 @@ fn gain_missed_cache_never_stores_secret_multiline_or_long_commands() {
         ] {
             assert!(!cache.contains(planted), "{planted} leaked into {cache}");
         }
-        assert!(cache.contains("\"cmd\":\"git status\""), "{cache}");
+        assert!(cache.contains("\"prefix\":\"git status\""), "{cache}");
         assert!(cache.contains("\"covered\":true"), "{cache}");
         assert!(cache.contains("\"covered\":false"), "{cache}");
     };
@@ -1151,17 +1161,22 @@ fn gain_missed_ignores_linked_oversized_or_old_caches() {
     assert!(read_missed_index(&cache_path, good.len() as u64 - 1).is_none());
     assert!(read_missed_index(&cache_path, good.len() as u64).is_some());
 
-    // A format-1 cache that still holds a raw command is dropped, and the rebuild leaves the command out.
-    std::fs::write(
-        &cache_path,
-        r#"{"format":1,"files":{"x":{"offset":0,"head":"","calls":[{"day":"","tool":"Bash","prefix":"curl","cmd":"curl OLD_FORMAT_SECRET","bytes":1}]}}}"#,
-    )
-    .unwrap();
-    let (again, read) = run();
-    assert_eq!(read, body.len() as u64);
-    assert_eq!(again, cold);
-    let rebuilt = std::fs::read_to_string(&cache_path).unwrap();
-    assert!(!rebuilt.contains("OLD_FORMAT_SECRET"), "{rebuilt}");
+    // A format-1 or format-2 cache that still holds a raw command is dropped, and the rebuild leaves the command out.
+    for old_fmt in [1, 2] {
+        std::fs::write(
+            &cache_path,
+            format!(
+                r#"{{"format":{old_fmt},"files":{{"x":{{"offset":0,"head":"","calls":[{{"day":"","tool":"Bash","prefix":"curl","cmd":"curl OLD_FORMAT_SECRET","bytes":1}}]}}}}}}"#
+            ),
+        )
+        .unwrap();
+        let (again, read) = run();
+        assert_eq!(read, body.len() as u64);
+        assert_eq!(again, cold);
+        let rebuilt = std::fs::read_to_string(&cache_path).unwrap();
+        assert!(!rebuilt.contains("OLD_FORMAT_SECRET"), "{rebuilt}");
+        assert!(!rebuilt.contains("\"cmd\""), "{rebuilt}");
+    }
 
     // A link to a valid cache elsewhere is not followed: every transcript is read again and the target is kept.
     let outside = state.path().join("outside.json");
@@ -1270,8 +1285,7 @@ fn missed_typed_reader_matches_the_value_reader_on_odd_lines() {
             day: String::new(),
             tool: "Bash".into(),
             prefix: "ls".into(),
-            cmd: Some("ls".into()),
-            covered: None,
+            covered: false,
             bytes: 0,
         },
     );
@@ -2106,4 +2120,142 @@ fn shard_names_are_the_sha256_of_the_transcript_path() {
     assert!(!is_shard_filename("index.json"));
     assert!(!is_shard_filename(".tmp123"));
     assert!(!is_shard_filename(&format!("{}.json", "G".repeat(64))));
+}
+
+#[test]
+fn gain_missed_never_persists_raw_command_text_and_drops_format_2_cache() {
+    let home = tempfile::tempdir().unwrap();
+    let state = tempfile::tempdir().unwrap();
+    let proj = home.path().join("projects/demo");
+    std::fs::create_dir_all(&proj).unwrap();
+    let today = time::OffsetDateTime::now_utc().date().to_string();
+    let ts = format!("{today}T08:00:00Z");
+    let body = json!({"type": "assistant", "timestamp": ts, "message": {"content": [
+        {"type": "tool_use", "id": "c1", "name": "Bash", "input": {"command": "git status --short --arg-sentinel"}},
+        {"type": "tool_use", "id": "c2", "name": "Bash", "input": {"command": "curl --flag-sentinel https://example.com/private-path"}}
+    ]}})
+    .to_string()
+        + "\n"
+        + &json!({"type": "user", "timestamp": ts, "message": {"content": [
+            {"type": "tool_result", "tool_use_id": "c1", "content": "ok"},
+            {"type": "tool_result", "tool_use_id": "c2", "content": "hello world"}
+        ]}})
+        .to_string()
+        + "\n";
+    std::fs::write(proj.join("session.jsonl"), &body).unwrap();
+    let sources = [(
+        "claude-code",
+        home.path().join("projects"),
+        claude_line as Parse,
+    )];
+    let cache_path = state.path().join("usage/missed.json");
+    std::fs::create_dir_all(cache_path.parent().unwrap()).unwrap();
+    std::fs::write(
+        &cache_path,
+        r#"{"format":2,"files":{"x":{"offset":0,"head":"","calls":[{"day":"","tool":"Bash","prefix":"git status","cmd":"git status OLD_FMT2_SENTINEL","bytes":1}]}}}"#,
+    )
+    .unwrap();
+
+    let (cold, read) =
+        missed_with_sources(state.path(), &sources, 7, &today, crate::run::would_rewrite);
+    assert_eq!(read, body.len() as u64);
+    assert_eq!(cold["total_shell_calls"], 2);
+    let cache = std::fs::read_to_string(&cache_path).unwrap();
+    for leaked in [
+        "\"cmd\"",
+        "--short",
+        "--arg-sentinel",
+        "--flag-sentinel",
+        "private-path",
+        "example.com",
+        "OLD_FMT2_SENTINEL",
+    ] {
+        assert!(!cache.contains(leaked), "{leaked} leaked into {cache}");
+    }
+    assert!(cache.contains("\"format\":3"), "{cache}");
+    assert!(cache.contains("\"prefix\":\"git status\""), "{cache}");
+    assert!(cache.contains("\"prefix\":\"curl\""), "{cache}");
+    assert!(cache.contains("\"covered\":true"), "{cache}");
+    assert!(cache.contains("\"covered\":false"), "{cache}");
+}
+
+#[test]
+fn sync_prices_rejects_http_private_ips_and_unsafe_redirects() {
+    use std::io::{Read, Write};
+    use std::sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+    };
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let hits = Arc::new(AtomicUsize::new(0));
+    let seen = Arc::clone(&hits);
+    std::thread::spawn(move || {
+        for mut conn in listener.incoming().flatten() {
+            seen.fetch_add(1, Ordering::SeqCst);
+            let mut buf = [0u8; 512];
+            let _ = conn.read(&mut buf);
+            let _ = conn
+                .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}");
+        }
+    });
+
+    // Plaintext HTTP must be rejected before connecting even when loopback is permitted.
+    assert!(fetch_prices_from(&format!("http://127.0.0.1:{port}/prices.json"), true).is_err());
+    assert_eq!(hits.load(Ordering::SeqCst), 0);
+
+    for bad in [
+        "http://raw.githubusercontent.com/BerriAI/litellm/main/model_prices_and_context_window.json",
+        "https://127.0.0.1/prices.json",
+        "https://169.254.169.254/latest/meta-data/",
+        "https://10.0.0.1/prices.json",
+        "https://192.168.1.1/prices.json",
+        "https://[::1]/prices.json",
+        "https://user:pass@example.com/prices.json",
+    ] {
+        assert!(fetch_prices_from(bad, false).is_err(), "accepted: {bad}");
+    }
+
+    // Simulated redirect hops from the HTTPS catalog URL must reject HTTP downgrades and private/loopback targets.
+    let base =
+        url::Url::parse("https://raw.githubusercontent.com/BerriAI/litellm/main/prices.json")
+            .unwrap();
+    for loc in [
+        "http://raw.githubusercontent.com/prices.json",
+        "https://169.254.169.254/latest/meta-data/",
+        "https://127.0.0.1/prices.json",
+        "https://10.0.0.1/prices.json",
+    ] {
+        let hopped = base.join(loc).unwrap();
+        assert!(
+            validate_prices_url(&hopped, false).is_err(),
+            "unsafe redirect accepted: {hopped}"
+        );
+    }
+    let ok = base.join("https://models.litellm.ai/prices.json").unwrap();
+    assert!(validate_prices_url(&ok, false).is_ok());
+
+    #[cfg(not(feature = "library"))]
+    {
+        for loc in [
+            "http://models.litellm.ai/prices.json",
+            "https://169.254.169.254/latest/meta-data/",
+            "https://127.0.0.1/prices.json",
+            "https://10.0.0.1/prices.json",
+        ] {
+            assert!(
+                crate::usage::pricing::http_fallback::resolve_redirect_hop(&base, loc, false)
+                    .is_err(),
+                "fallback allowed redirect: {loc}"
+            );
+        }
+        assert!(
+            crate::usage::pricing::http_fallback::resolve_redirect_hop(
+                &base,
+                "https://models.litellm.ai/prices.json",
+                false
+            )
+            .is_ok()
+        );
+    }
 }

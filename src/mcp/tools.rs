@@ -60,13 +60,13 @@ pub(super) fn tool_definitions() -> Value {
                 "type": "object",
                 "properties": {
                     "project": {"type": "string"},
-                    "limit": {"type": "integer", "default": 5}
+                    "limit": {"type": "integer"}
                 }
             }
         },
         {
             "name": "footnote_remember",
-            "description": "Save memories (scope: repo|user|personal).",
+            "description": "Save memories (scope: <project>|user|personal).",
             "inputSchema": {
                 "type": "object",
                 "properties": {

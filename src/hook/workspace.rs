@@ -15,10 +15,7 @@ pub(super) const MAX_WORKSPACE_DOC_SITE_CHARS: usize = 32;
 #[cfg(any(feature = "code", feature = "library"))]
 #[must_use]
 pub(super) fn product_enabled(state: &Path, product: &str) -> bool {
-    footnote_core::config::product_settings(state, product)
-        .ok()
-        .and_then(|v| v["enabled"].as_bool())
-        .unwrap_or(true)
+    footnote_core::config::policy_bool_switch(state, &format!("{product}.enabled"), true)
 }
 
 #[cfg(feature = "code")]
@@ -550,4 +547,59 @@ pub(super) fn layout_depth2_entries(root: &Path) -> Option<String> {
     }
 
     (!segments.is_empty()).then(|| segments.join(", "))
+}
+
+#[cfg(all(test, any(feature = "code", feature = "library")))]
+mod policy_fail_closed_tests {
+    use super::product_enabled;
+
+    #[test]
+    fn product_enabled_fails_closed_on_policy_and_user_errors() {
+        const CHILD: &str = "FOOTNOTE_WORKSPACE_POLICY_FAIL_CLOSED_CHILD";
+        if std::env::var_os(CHILD).is_some() {
+            let t = tempfile::tempdir().unwrap();
+            let state = t.path().join("state");
+            std::fs::create_dir_all(&state).unwrap();
+            let policy = t.path().join("policy.json");
+            // SAFETY: isolated child process with no concurrent env readers.
+            unsafe { std::env::set_var("FOOTNOTE_POLICY_FILE", &policy) };
+
+            std::fs::write(&policy, "{}").unwrap();
+            assert!(product_enabled(&state, "code"));
+            assert!(product_enabled(&state, "library"));
+
+            std::fs::write(
+                &policy,
+                r#"{"options":{"code.enabled":{"value":false},"library.enabled":{"value":false}}}"#,
+            )
+            .unwrap();
+            std::fs::write(state.join("code.json"), "{broken").unwrap();
+            std::fs::write(state.join("library.json"), "{broken").unwrap();
+            assert!(!product_enabled(&state, "code"));
+            assert!(!product_enabled(&state, "library"));
+
+            std::fs::remove_file(state.join("code.json")).unwrap();
+            std::fs::remove_file(state.join("library.json")).unwrap();
+            std::fs::write(&policy, "{bad").unwrap();
+            assert!(!product_enabled(&state, "code"));
+            assert!(!product_enabled(&state, "library"));
+
+            std::fs::write(&policy, "{}").unwrap();
+            std::fs::write(state.join("code.json"), "{broken").unwrap();
+            assert!(!product_enabled(&state, "code"));
+            return;
+        }
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "hook::workspace::policy_fail_closed_tests::product_enabled_fails_closed_on_policy_and_user_errors",
+                "--nocapture",
+            ])
+            .env(CHILD, "1")
+            .output()
+            .unwrap();
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(output.status.success(), "{stdout}");
+        assert!(stdout.contains("1 passed"), "{stdout}");
+    }
 }

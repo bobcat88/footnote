@@ -187,10 +187,7 @@ fn probe_graph_status(state: &Path, main_root: &Path, cwd: &Path) -> GraphStatus
 
 #[cfg(not(feature = "memory"))]
 fn probe_graph_status(state: &Path, _main_root: &Path, cwd: &Path) -> GraphStatus {
-    let enabled = footnote_core::config::product_settings(state, "code")
-        .ok()
-        .and_then(|v| v["enabled"].as_bool())
-        .unwrap_or(true);
+    let enabled = footnote_core::config::policy_bool_switch(state, "code.enabled", true);
     if !enabled {
         return GraphStatus::Disabled;
     }
@@ -420,10 +417,7 @@ fn query_anchored_memories(
     top_blocks: &[String],
     limit: usize,
 ) -> (Vec<Value>, bool) {
-    let enabled = footnote_core::config::product_settings(state, "memory")
-        .ok()
-        .and_then(|v| v["enabled"].as_bool())
-        .unwrap_or(true);
+    let enabled = footnote_core::config::policy_bool_switch(state, "memory.enabled", true);
     if !enabled {
         return (Vec::new(), false);
     }
@@ -830,5 +824,56 @@ mod tests {
         assert_eq!(mems.len(), 1);
         assert_eq!(mems[0]["kind"], "fact");
         assert_eq!(mems[0]["scope"], "demo-proj");
+    }
+}
+
+#[cfg(all(test, not(feature = "memory")))]
+mod policy_fail_closed_tests {
+    use super::{GraphStatus, probe_graph_status};
+
+    #[test]
+    fn probe_graph_status_fails_closed_on_policy_and_user_errors() {
+        const CHILD: &str = "FOOTNOTE_ORIENTATION_POLICY_FAIL_CLOSED_CHILD";
+        if std::env::var_os(CHILD).is_some() {
+            let t = tempfile::tempdir().unwrap();
+            let state = t.path().join("state");
+            std::fs::create_dir_all(&state).unwrap();
+            let policy = t.path().join("policy.json");
+            // SAFETY: isolated child process with no concurrent env readers.
+            unsafe { std::env::set_var("FOOTNOTE_POLICY_FILE", &policy) };
+
+            std::fs::write(&policy, "{}").unwrap();
+            assert!(!matches!(
+                probe_graph_status(&state, t.path(), t.path()),
+                GraphStatus::Disabled
+            ));
+
+            std::fs::write(&policy, r#"{"options":{"code.enabled":{"value":false}}}"#).unwrap();
+            std::fs::write(state.join("code.json"), "{broken").unwrap();
+            assert!(matches!(
+                probe_graph_status(&state, t.path(), t.path()),
+                GraphStatus::Disabled
+            ));
+
+            std::fs::remove_file(state.join("code.json")).unwrap();
+            std::fs::write(&policy, "{bad").unwrap();
+            assert!(matches!(
+                probe_graph_status(&state, t.path(), t.path()),
+                GraphStatus::Disabled
+            ));
+            return;
+        }
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "mcp::orientation::policy_fail_closed_tests::probe_graph_status_fails_closed_on_policy_and_user_errors",
+                "--nocapture",
+            ])
+            .env(CHILD, "1")
+            .output()
+            .unwrap();
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        assert!(output.status.success(), "{stdout}");
+        assert!(stdout.contains("1 passed"), "{stdout}");
     }
 }
