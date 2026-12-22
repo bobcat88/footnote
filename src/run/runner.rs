@@ -768,6 +768,7 @@ pub(super) struct OutputSpooler {
     spool: Option<SpoolFile>,
     has_secrets: bool,
     secret_overlap: Vec<u8>,
+    secret_stream: SecretStreamScanner,
     total_bytes: usize,
     total_lines: usize,
     head_lines: Vec<String>,
@@ -792,6 +793,7 @@ impl OutputSpooler {
             spool,
             has_secrets: false,
             secret_overlap: Vec::new(),
+            secret_stream: SecretStreamScanner::new(),
             total_bytes: 0,
             total_lines: 0,
             head_lines: Vec::new(),
@@ -814,10 +816,14 @@ impl OutputSpooler {
             boundary.extend_from_slice(&chunk[..take]);
             found = contains_secrets(&String::from_utf8_lossy(&boundary));
         }
+        if !found {
+            found = self.secret_stream.push_and_check(chunk);
+        }
         if found {
             self.has_secrets = true;
             self.spool = None;
             self.secret_overlap.clear();
+            self.secret_stream.clear();
             return;
         }
         if chunk.len() >= SPOOL_SECRET_OVERLAP_BYTES {

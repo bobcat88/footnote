@@ -1405,6 +1405,220 @@ fn output_spooler_never_persists_secrets_and_cleans_up_tmp() {
 }
 
 #[test]
+fn output_spooler_detects_secrets_spanning_beyond_overlap_window() {
+    let ws_100 = " ".repeat(100);
+    let ws_512 = " ".repeat(512);
+    let ws_64k = " ".repeat(64 * 1024);
+    let mixed_ws = " \t\r\n".repeat(128);
+    let nbsp_ws = "\u{00a0}".repeat(300);
+    let nbsp_bytes = nbsp_ws.as_bytes();
+    let nbsp_mid = (nbsp_bytes.len() / 2) | 1; // split inside a 2-byte UTF-8 NBSP
+    let long_args = format!("--host={}", "a".repeat(600));
+
+    let cases: Vec<(&str, Vec<&[u8]>)> = vec![
+        (
+            "password = across 512 spaces",
+            vec![b"password", ws_512.as_bytes(), b"= supersecret12345\n"],
+        ),
+        (
+            "password = across 64 KiB spaces",
+            vec![
+                b"password",
+                ws_64k.as_bytes(),
+                b"=",
+                ws_64k.as_bytes(),
+                b"supersecret12345\n",
+            ],
+        ),
+        (
+            "password := quoted across mixed ws",
+            vec![
+                b"password",
+                mixed_ws.as_bytes(),
+                b":=",
+                mixed_ws.as_bytes(),
+                b"\"supersecret12345\"\n",
+            ],
+        ),
+        (
+            "api_key => across spaces",
+            vec![b"api_key", ws_512.as_bytes(), b"=> 'myapikey1234'\n"],
+        ),
+        (
+            "Authorization Bearer across 512 spaces",
+            vec![
+                b"Authorization:",
+                ws_512.as_bytes(),
+                b"Bearer supersecret12345\n",
+            ],
+        ),
+        (
+            "Authorization Basic split across 4 chunks",
+            vec![
+                b"Authorization",
+                ws_512.as_bytes(),
+                b":",
+                mixed_ws.as_bytes(),
+                b"Basic",
+                ws_512.as_bytes(),
+                b"dXNlcjpwYXNzd29yZA==\n",
+            ],
+        ),
+        (
+            "curl -u across 512 spaces",
+            vec![b"curl -u", ws_512.as_bytes(), b"alice:s3cr3t\n"],
+        ),
+        (
+            "curl --user across 512 spaces",
+            vec![b"curl --user", ws_512.as_bytes(), b"alice:s3cr3t\n"],
+        ),
+        (
+            "mysql --password across 512 spaces",
+            vec![
+                b"mysql -h db.local",
+                ws_512.as_bytes(),
+                b"--password",
+                ws_512.as_bytes(),
+                b"secret123\n",
+            ],
+        ),
+        (
+            "mysql -p after >512 bytes of args",
+            vec![
+                b"mysql ",
+                long_args.as_bytes(),
+                b" -pSecret123; echo done\n",
+            ],
+        ),
+        (
+            "mysqldump -p across 512 spaces",
+            vec![b"mysqldump db", ws_512.as_bytes(), b"-pSecret123\n"],
+        ),
+        (
+            "mariadb --password across 512 spaces",
+            vec![b"mariadb", ws_512.as_bytes(), b"--password=secret123\n"],
+        ),
+        (
+            "sshpass -p across 512 spaces",
+            vec![
+                b"sshpass",
+                ws_512.as_bytes(),
+                b"-p",
+                ws_512.as_bytes(),
+                b"mysecret ssh u@h\n",
+            ],
+        ),
+        (
+            "redis-cli -a across 512 spaces",
+            vec![
+                b"redis-cli",
+                ws_512.as_bytes(),
+                b"-a",
+                ws_512.as_bytes(),
+                b"mysecret PING\n",
+            ],
+        ),
+        (
+            "docker login -p across 512 spaces",
+            vec![
+                b"docker",
+                ws_512.as_bytes(),
+                b"login",
+                ws_512.as_bytes(),
+                b"-p",
+                ws_512.as_bytes(),
+                b"mysecret ghcr.io\n",
+            ],
+        ),
+        (
+            "passwd split with UTF-8 NBSP boundary",
+            vec![
+                b"passwd",
+                &nbsp_bytes[..nbsp_mid],
+                &nbsp_bytes[nbsp_mid..],
+                b"= supersecret12345\n",
+            ],
+        ),
+        (
+            "trailing spaces at start of value chunk",
+            vec![
+                b"token",
+                ws_100.as_bytes(),
+                ws_512.as_bytes(),
+                b": supersecret12345\n",
+            ],
+        ),
+    ];
+
+    for (label, chunks) in cases {
+        let dir = tempfile::tempdir().unwrap();
+        let mut sp = OutputSpooler::new(true, Some(dir.path()));
+        sp.push_chunk(b"line 1: benign start\n");
+        for chunk in chunks {
+            sp.push_chunk(chunk);
+        }
+        sp.push_chunk(b"line end: benign\n");
+        let (summary, _, handle_id) = sp.finish(CommandFamily::Generic, false);
+        assert!(
+            handle_id.is_none(),
+            "{label}: expected handle_id to be None, got {handle_id:?}"
+        );
+        assert!(
+            summary.contains("potential credentials detected"),
+            "{label}: {summary}"
+        );
+        let leftovers: Vec<_> = fs::read_dir(dir.path())
+            .unwrap()
+            .map(|e| e.unwrap().file_name())
+            .collect();
+        assert!(
+            leftovers.is_empty(),
+            "{label}: expected no .txt or .tmp files, found {leftovers:?}"
+        );
+    }
+}
+
+#[test]
+fn output_spooler_spools_clean_large_whitespace_log_with_benign_words() {
+    let dir = tempfile::tempdir().unwrap();
+    let ws_512 = " ".repeat(512);
+    let ws_2k = " \t".repeat(1024);
+    let mut sp = OutputSpooler::new(true, Some(dir.path()));
+    let mut expected_len = 0usize;
+    let mut push = |bytes: &[u8]| {
+        expected_len += bytes.len();
+        sp.push_chunk(bytes);
+    };
+    push(b"startup ok\n");
+    push(b"password");
+    push(ws_512.as_bytes());
+    push(b"policy was updated and no assignment occurred here\n");
+    push(b"Authorization");
+    push(ws_2k.as_bytes());
+    push(b"header validation passed for public endpoint\n");
+    // CLI keyword followed by a newline and a flag-like token must not false-positive.
+    push(b"mysql -h db.local");
+    push(ws_512.as_bytes());
+    push(b"\n");
+    push(b"-pSecret123\n");
+    // Long mysql segment followed by `;` and benign docker run port mapping.
+    let long_args = format!("--host={}", "b".repeat(600));
+    push(b"mysql ");
+    push(long_args.as_bytes());
+    push(b"; docker run -p 8080:80 nginx\n");
+    push(b"done\n");
+
+    let (summary, total_bytes, handle_id) = sp.finish(CommandFamily::Generic, false);
+    let id = handle_id.expect("clean log with lots of whitespace should still spool");
+    assert_eq!(total_bytes, expected_len);
+    assert!(
+        !summary.contains("potential credentials detected"),
+        "{summary}"
+    );
+    assert!(dir.path().join(format!("{id}.txt")).is_file());
+}
+
+#[test]
 fn output_spooler_bounds_single_gigantic_line() {
     let dir = tempfile::tempdir().unwrap();
     let raw = "x".repeat(50_000);

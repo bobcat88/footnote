@@ -12,7 +12,7 @@ pub(crate) enum HookStep {
 pub(crate) enum ModelsAction {
     /// Known models, which are installed, which Footnote Memory uses.
     List,
-    /// Download models (the only command that uses the network): pinned revisions, checked hashes. A GGUF model first needs the
+    /// Download models: pinned revisions, checked hashes. A GGUF model first needs the
     /// optional GGUF runtime: without `--yes`, its version and size are shown and nothing is downloaded.
     Install {
         names: Vec<String>,
@@ -413,7 +413,7 @@ pub(crate) enum PluginsAction {
 }
 #[derive(Subcommand)]
 pub(crate) enum GpuAction {
-    /// Download and verify the Vulkan GPU add-on from the matching GitLab release, then turn GPU embedding on.
+    /// Download and verify the Vulkan GPU add-on from the matching GitLab release (or its GitHub mirror), then turn GPU embedding on.
     Enable,
     /// Turn GPU embedding off and remove the downloaded Vulkan GPU add-on.
     Disable,
