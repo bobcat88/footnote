@@ -57,6 +57,9 @@ pub fn is_discrete_gpu(name: &str, vram_bytes: Option<u64>, pnp_id: Option<&str>
         "intel(r) uhd",
         "intel(r) hd",
         "intel(r) iris",
+        "intel uhd",
+        "intel hd",
+        "intel iris",
     ] {
         if lower.contains(skip) {
             return false;
@@ -85,10 +88,27 @@ pub fn is_discrete_gpu(name: &str, vram_bytes: Option<u64>, pnp_id: Option<&str>
         "instinct",
         "intel(r) arc",
         "arc(tm)",
+        "intel arc a",
+        "intel arc b",
     ] {
         if lower.contains(discrete_hint) {
             return true;
         }
+    }
+    // RDNA APU names use a three-digit 6xxM/7xxM/8xxM model without RX or Pro.
+    if lower.contains("radeon")
+        && lower
+            .split(|c: char| !c.is_ascii_alphanumeric())
+            .any(|part| {
+                let bytes = part.as_bytes();
+                bytes.len() == 4
+                    && matches!(bytes[0], b'6'..=b'8')
+                    && bytes[1].is_ascii_digit()
+                    && bytes[2].is_ascii_digit()
+                    && bytes[3] == b'm'
+            })
+    {
+        return false;
     }
     vram_bytes.is_some_and(|b| b >= (1 << 30))
 }
@@ -291,6 +311,26 @@ fn gpus() -> Vec<Value> {
     out
 }
 
+#[cfg(any(target_os = "linux", test))]
+fn linux_discrete_gpu(vendor: Option<&str>, vram: Option<u64>, pci_path: Option<&str>) -> bool {
+    if vendor == Some("0x10de") {
+        return true;
+    }
+    // Root-bus GPUs and unknown topology may be APUs, even with large reserved VRAM.
+    // A downstream PCI bridge plus dedicated memory is evidence of a separate card.
+    matches!(vendor, Some("0x1002" | "0x8086"))
+        && vram.is_some_and(|b| b >= (1 << 30))
+        && pci_path.is_some_and(|path| {
+            path.split('/')
+                .filter(|part| {
+                    let b = part.as_bytes();
+                    b.len() == 12 && b[4] == b':' && b[7] == b':' && b[10] == b'.'
+                })
+                .count()
+                >= 2
+        })
+}
+
 #[cfg(target_os = "linux")]
 fn gpus() -> Vec<Value> {
     let Ok(entries) = std::fs::read_dir("/sys/class/drm") else {
@@ -317,8 +357,12 @@ fn gpus() -> Vec<Value> {
         };
         // AMD and Intel drivers expose dedicated memory here; NVIDIA's proprietary driver does not.
         let vram = read("mem_info_vram_total").and_then(|s| s.parse::<u64>().ok());
-        let discrete =
-            vendor_id.as_deref() == Some("0x10de") || vram.is_some_and(|b| b >= (1 << 30));
+        let pci_path = std::fs::canonicalize(&dev).ok();
+        let discrete = linux_discrete_gpu(
+            vendor_id.as_deref(),
+            vram,
+            pci_path.as_deref().and_then(std::path::Path::to_str),
+        );
         out.push(json!({"name": format!("{vendor} GPU ({name})"), "vram_bytes": vram, "discrete": discrete}));
     }
     out
@@ -542,6 +586,54 @@ mod tests {
             Some(4 * (1 << 30)),
             Some(r"ROOT\IndirectKmd")
         ));
+    }
+
+    #[test]
+    fn modern_apus_are_integrated() {
+        for name in [
+            "AMD Radeon 780M Graphics",
+            "AMD Radeon 680M",
+            "AMD Radeon 890M",
+            "Radeon 610M",
+            "Radeon 740M",
+            "Radeon 760M",
+            "Radeon 880M",
+            "Intel UHD Graphics 770",
+            "Intel Iris Xe Graphics",
+        ] {
+            assert!(!is_discrete_gpu(name, Some(2 << 30), None), "{name}");
+        }
+        for name in [
+            "Radeon RX 6800M",
+            "Radeon RX 7800 XT",
+            "Radeon Pro W7800",
+            "NVIDIA GeForce RTX 4070",
+            "Intel Arc A770",
+            "Intel Arc B580",
+        ] {
+            assert!(is_discrete_gpu(name, None, None), "{name}");
+        }
+    }
+
+    #[test]
+    fn linux_apu_vram_is_not_discrete_evidence() {
+        assert!(!linux_discrete_gpu(
+            Some("0x1002"),
+            Some(2 << 30),
+            Some("/sys/devices/pci0000:00/0000:00:01.0")
+        ));
+        assert!(!linux_discrete_gpu(
+            Some("0x8086"),
+            Some(2 << 30),
+            Some("/sys/devices/pci0000:00/0000:00:02.0")
+        ));
+        assert!(!linux_discrete_gpu(Some("0x1002"), Some(2 << 30), None));
+        assert!(linux_discrete_gpu(
+            Some("0x1002"),
+            Some(8 << 30),
+            Some("/sys/devices/pci0000:00/0000:00:01.1/0000:03:00.0")
+        ));
+        assert!(linux_discrete_gpu(Some("0x10de"), None, None));
     }
 
     #[test]

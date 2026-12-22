@@ -121,15 +121,19 @@ describe("launcher split-import smoke renders (#858)", () => {
     const jobs = [
       { id: "gpu-1", kind: "gpu.download", state: "running", done: 10_000_000, total: 50_000_000 },
     ];
+    const pollSpy = vi.fn(() => () => {});
     render(
       <GpuEmbedding
         status={status}
         options={[{ key: "library.embed_gpu", value: false, locked: false }]}
         jobs={jobs}
         onChanged={() => {}}
+        poll={pollSpy}
       />,
     );
     expect(screen.getByText(/Downloading and verifying/)).toBeTruthy();
+    expect(pollSpy).toHaveBeenCalled();
+    expect(pollSpy.mock.calls[0][2]).toEqual(expect.objectContaining({ nativeVisible: true }));
     cleanup();
 
     render(

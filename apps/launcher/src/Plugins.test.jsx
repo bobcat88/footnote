@@ -265,4 +265,16 @@ describe("Plugins screen (#388)", () => {
     await user.click(await within(li).findByRole("button", { name: /Download and install/ }));
     expect((await within(li).findByRole("alert")).textContent).toMatch(/Ed25519 signature does not verify/);
   });
+
+  it("polls download jobs with nativeVisible: true (#907)", async () => {
+    const pollSpy = vi.fn((fn) => {
+      fn();
+      return () => {};
+    });
+    engine("plugin_downloading");
+    render(<Plugins exec={footnoteMock} cancel={cancelMock} poll={pollSpy} listFolders={testListFolders} />);
+    await card("Vulkan GPU acceleration");
+    await waitFor(() => expect(pollSpy).toHaveBeenCalled());
+    expect(pollSpy.mock.calls[0][2]).toEqual(expect.objectContaining({ nativeVisible: true }));
+  });
 });

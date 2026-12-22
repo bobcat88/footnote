@@ -109,7 +109,10 @@ pub(super) fn try_acquire_dir_lock(dir: &Path) -> Result<Option<DirLock>> {
                 }));
             }
             // Windows STATUS_DELETE_PENDING or ACL denial must not be mistaken for lockless-ready.
-            Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied => {
+            Err(e)
+                if e.kind() == std::io::ErrorKind::PermissionDenied
+                    || footnote_core::state::is_windows_sharing_or_lock_error(&e) =>
+            {
                 return Ok(None);
             }
             Err(e) => return Err(e).with_context(|| format!("open lock {}", lock_path.display())),
@@ -157,7 +160,7 @@ pub(super) fn acquire_dir_lock(dir: &Path, seq: i64, id: Option<i64>) -> Result<
             }
             Err(e) => {
                 if cfg!(windows)
-                    && e.kind() == std::io::ErrorKind::PermissionDenied
+                    && footnote_core::state::is_windows_sharing_or_lock_error(&e)
                     && delete_pending_retries < 20
                 {
                     let is_readonly_or_missing = match fs::symlink_metadata(&lock_path) {
@@ -170,10 +173,13 @@ pub(super) fn acquire_dir_lock(dir: &Path, seq: i64, id: Option<i64>) -> Result<
                         continue;
                     }
                 }
-                if matches!(
-                    e.kind(),
-                    std::io::ErrorKind::PermissionDenied | std::io::ErrorKind::ReadOnlyFilesystem
-                ) && matches!(super::read_built(dir, id), Ok(super::MetaState::Ready(b)) if seq <= b)
+                if (footnote_core::state::is_windows_sharing_or_lock_error(&e)
+                    || matches!(
+                        e.kind(),
+                        std::io::ErrorKind::PermissionDenied
+                            | std::io::ErrorKind::ReadOnlyFilesystem
+                    ))
+                    && matches!(super::read_built(dir, id), Ok(super::MetaState::Ready(b)) if seq <= b)
                 {
                     return Ok(DirLock {
                         _in_proc: in_proc,

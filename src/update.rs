@@ -83,7 +83,7 @@ fn rename_with_retry(from: &Path, to: &Path) -> std::io::Result<()> {
             Ok(()) => return Ok(()),
             Err(e)
                 if cfg!(windows)
-                    && e.kind() == std::io::ErrorKind::PermissionDenied
+                    && footnote_core::state::is_windows_sharing_or_lock_error(&e)
                     && attempts < 5 =>
             {
                 attempts += 1;

@@ -10,14 +10,16 @@ export { switchTo };
 // work area as a non-movable info bubble with open-full and close controls. Anything to act on opens the full window.
 
 const KEY = "footnote.mini.slide";
+const SLIDE_IDS = ["memory", "usage", "commit", "agents", "library"];
 const readSlide = () => {
   try { return Number(localStorage.getItem(KEY)) || 0; } catch { return 0; }
 };
 
-function useEngine(args, every, run = footnote, poll = pollVisible) {
+function useEngine(args, every, run = footnote, poll = pollVisible, enabled = true) {
   const [v, setV] = useState({});
   const key = args.join(" ");
   useEffect(() => {
+    if (!enabled) return;
     let live = true;
     const stop = poll(
       () => run(...args).then((data) => live && setV({ data }), (error) => live && setV({ error: String(error) })),
@@ -29,7 +31,7 @@ function useEngine(args, every, run = footnote, poll = pollVisible) {
       stop();
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [key, every, run, poll]);
+  }, [key, every, run, poll, enabled]);
   return v;
 }
 
@@ -39,14 +41,27 @@ export default function Mini({ run = footnote, poll = pollVisible } = {}) {
     const id = requestAnimationFrame(() => { reportReady().catch(() => {}); });
     return () => cancelAnimationFrame(id);
   }, []);
-  const status = useEngine(["status", "--memory"], 30_000, run, poll);
-  const usage = useEngine(["usage", "--days", "1"], 60_000, run, poll);
-  const projects = useEngine(["projects"], 60_000, run, poll);
-  const options = useEngine(["options"], 60_000, run, poll);
   const track = useRef(null);
   const [at, setAt] = useState(readSlide);
-
+  const activeSlide = SLIDE_IDS[((at % SLIDE_IDS.length) + SLIDE_IDS.length) % SLIDE_IDS.length];
+  const status = useEngine(["status", "--memory"], 30_000, run, poll, true);
   const p = status.data?.products;
+  const statusSettled = Boolean(status.data || status.error);
+  const usage = useEngine(["usage", "--days", "1"], 60_000, run, poll, activeSlide === "usage");
+  const projects = useEngine(
+    ["projects"],
+    60_000,
+    run,
+    poll,
+    activeSlide === "commit" || (activeSlide === "library" && statusSettled && p?.code?.graphs == null),
+  );
+  const options = useEngine(
+    ["options"],
+    60_000,
+    run,
+    poll,
+    activeSlide === "library" && statusSettled && !p?.library,
+  );
   const memory = p?.memory;
   const agents = memory?.agents ?? [];
   const broken = agents.filter((a) => !a.hooks || !a.mcp_server);
