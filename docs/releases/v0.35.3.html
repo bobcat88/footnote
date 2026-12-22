@@ -1,0 +1,657 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Footnote v0.35.3 — Release Gains (Wave 27)</title>
+<style>
+  *, *::before, *::after { box-sizing: border-box; }
+  html, body {
+    margin: 0;
+    padding: 0;
+    background: transparent;
+    color: var(--foreground);
+    font-family: var(--font-sans, system-ui, -apple-system, sans-serif);
+    font-size: 13px;
+    line-height: 1.45;
+  }
+  .wrap {
+    width: 100%;
+    display: flex;
+    flex-direction: column;
+    gap: 11px;
+  }
+  .kpi-grid {
+    display: grid;
+    grid-template-columns: repeat(4, minmax(0, 1fr));
+    gap: 10px;
+  }
+  @media (max-width: 600px) {
+    .kpi-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  }
+  .card {
+    background: var(--card);
+    border: 1px solid var(--border);
+    border-radius: var(--radius);
+    padding: 14px 16px;
+  }
+  .kpi {
+    padding: 11px 13px;
+    display: flex;
+    flex-direction: column;
+    gap: 3px;
+  }
+  .kpi-val {
+    font-family: var(--font-mono, ui-monospace, monospace);
+    font-size: 23px;
+    font-weight: 700;
+    line-height: 1.1;
+    letter-spacing: -0.02em;
+    color: var(--foreground);
+  }
+  .kpi-val.c-success { color: var(--success); }
+  .kpi-val.c-info { color: var(--info); }
+  .kpi-val.c-chart1 { color: var(--chart-1); }
+  .kpi-val.c-chart2 { color: var(--chart-2); }
+  .kpi-label {
+    font-size: 11px;
+    font-weight: 600;
+    color: var(--foreground);
+  }
+  .kpi-sub {
+    font-size: 10px;
+    color: var(--muted-foreground);
+    font-family: var(--font-mono, ui-monospace, monospace);
+    white-space: nowrap;
+  }
+  .strip {
+    background: color-mix(in srgb, var(--info) 9%, var(--card));
+    border: 1px solid color-mix(in srgb, var(--info) 28%, var(--border));
+    border-radius: var(--radius);
+    padding: 8px 14px;
+    font-size: 11px;
+    color: var(--foreground);
+    display: flex;
+    flex-wrap: wrap;
+    justify-content: space-between;
+    gap: 5px 12px;
+  }
+  .strip .muted { color: var(--muted-foreground); }
+  .charts-grid {
+    display: grid;
+    grid-template-columns: repeat(auto-fit, minmax(305px, 1fr));
+    gap: 10px;
+  }
+  .section-head {
+    display: flex;
+    align-items: baseline;
+    justify-content: space-between;
+    gap: 8px;
+    margin-bottom: 9px;
+  }
+  .section-title {
+    font-size: 12.5px;
+    font-weight: 700;
+    letter-spacing: 0.01em;
+    color: var(--foreground);
+    margin: 0;
+  }
+  .section-meta {
+    font-size: 10.5px;
+    color: var(--muted-foreground);
+    white-space: nowrap;
+  }
+  .legend {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 8px 10px;
+    font-size: 10px;
+    color: var(--muted-foreground);
+    margin-top: 6px;
+  }
+  .legend-item {
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
+  }
+  .swatch {
+    width: 8px;
+    height: 8px;
+    border-radius: 2px;
+    display: inline-block;
+  }
+  .speed-list {
+    display: flex;
+    flex-direction: column;
+    gap: 11px;
+    min-height: 196px;
+    justify-content: center;
+  }
+  .speed-row {
+    display: flex;
+    flex-direction: column;
+    gap: 3px;
+  }
+  .speed-top {
+    display: flex;
+    justify-content: space-between;
+    align-items: baseline;
+    gap: 8px;
+    font-size: 10.8px;
+  }
+  .speed-name { font-weight: 600; color: var(--foreground); }
+  .speed-nums {
+    font-family: var(--font-mono, ui-monospace, monospace);
+    font-size: 10px;
+    color: var(--muted-foreground);
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
+    white-space: nowrap;
+  }
+  .pill {
+    font-family: var(--font-mono, ui-monospace, monospace);
+    font-size: 9.8px;
+    font-weight: 700;
+    padding: 1px 6px;
+    border-radius: 999px;
+    background: color-mix(in srgb, var(--success) 16%, transparent);
+    color: var(--success);
+    white-space: nowrap;
+  }
+  .pill.info {
+    background: color-mix(in srgb, var(--info) 16%, transparent);
+    color: var(--info);
+  }
+  .bar-track {
+    position: relative;
+    height: 9px;
+    border-radius: 4px;
+    background: color-mix(in srgb, var(--muted) 75%, transparent);
+    overflow: hidden;
+  }
+  .bar-before {
+    position: absolute;
+    left: 0; top: 0; bottom: 0;
+    background: color-mix(in srgb, var(--muted-foreground) 32%, transparent);
+    border-radius: 4px;
+  }
+  .bar-after {
+    position: absolute;
+    left: 0; top: 0; bottom: 0;
+    border-radius: 4px;
+  }
+  .pipes {
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+  }
+  .pipe-row {
+    display: grid;
+    grid-template-columns: 122px minmax(0, 1fr) 20px minmax(0, 1.25fr);
+    align-items: center;
+    gap: 8px;
+    font-size: 10.8px;
+  }
+  @media (max-width: 600px) {
+    .pipe-row {
+      grid-template-columns: 1fr;
+      gap: 4px;
+      padding-bottom: 8px;
+      border-bottom: 1px solid var(--border);
+    }
+    .pipe-row:last-child { border-bottom: 0; padding-bottom: 0; }
+    .pipe-arrow { transform: rotate(90deg); justify-self: start; }
+  }
+  .pipe-label {
+    font-weight: 700;
+    font-size: 10.8px;
+    color: var(--foreground);
+  }
+  .pipe-label span {
+    display: block;
+    font-weight: 400;
+    font-size: 9.8px;
+    color: var(--muted-foreground);
+    font-family: var(--font-mono, ui-monospace, monospace);
+  }
+  .pipe-box {
+    padding: 6px 9px;
+    border-radius: 6px;
+    border: 1px solid var(--border);
+    font-size: 10.5px;
+    line-height: 1.32;
+  }
+  .pipe-box.before {
+    background: color-mix(in srgb, var(--secondary) 65%, transparent);
+    color: var(--muted-foreground);
+  }
+  .pipe-box.after {
+    background: color-mix(in srgb, var(--success) 10%, var(--card));
+    border-color: color-mix(in srgb, var(--success) 32%, var(--border));
+    color: var(--foreground);
+    font-weight: 500;
+  }
+  .pipe-arrow {
+    text-align: center;
+    color: var(--success);
+    font-weight: 700;
+    font-size: 13px;
+  }
+  .pillars-grid {
+    display: grid;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    gap: 10px;
+  }
+  @media (max-width: 560px) {
+    .pillars-grid { grid-template-columns: 1fr; }
+  }
+  .pillar {
+    padding: 12px 14px;
+    display: flex;
+    flex-direction: column;
+    gap: 5px;
+  }
+  .pillar-head {
+    display: flex;
+    align-items: center;
+    gap: 7px;
+    font-weight: 700;
+    font-size: 11.8px;
+    color: var(--foreground);
+  }
+  .dot {
+    width: 8px;
+    height: 8px;
+    border-radius: 999px;
+    flex-shrink: 0;
+  }
+  .pillar ul {
+    margin: 0;
+    padding-left: 15px;
+    display: flex;
+    flex-direction: column;
+    gap: 2.5px;
+    font-size: 10.8px;
+    color: var(--muted-foreground);
+  }
+  .pillar li strong { color: var(--foreground); font-weight: 600; }
+  .table-wrap {
+    overflow-x: auto;
+    margin: 0 -2px;
+  }
+  table {
+    width: 100%;
+    border-collapse: collapse;
+    font-size: 10.8px;
+    min-width: 540px;
+  }
+  th, td {
+    text-align: left;
+    padding: 6px 8px;
+    border-bottom: 1px solid var(--border);
+    vertical-align: middle;
+  }
+  th {
+    font-size: 9.8px;
+    text-transform: uppercase;
+    letter-spacing: 0.04em;
+    color: var(--muted-foreground);
+    font-weight: 600;
+  }
+  tr:last-child td { border-bottom: 0; }
+  td.mono {
+    font-family: var(--font-mono, ui-monospace, monospace);
+    font-size: 10.2px;
+    white-space: nowrap;
+  }
+  td.num {
+    font-family: var(--font-mono, ui-monospace, monospace);
+    font-size: 10.2px;
+    text-align: right;
+    white-space: nowrap;
+  }
+  .footer-card {
+    padding: 10px 14px;
+    font-size: 10.5px;
+    color: var(--muted-foreground);
+    display: flex;
+    flex-wrap: wrap;
+    justify-content: space-between;
+    gap: 6px 12px;
+    align-items: center;
+  }
+  .footer-card strong { color: var(--foreground); }
+  code {
+    font-family: var(--font-mono, ui-monospace, monospace);
+    font-size: 9.8px;
+    background: var(--code-background);
+    padding: 1px 4px;
+    border-radius: 4px;
+  }
+</style>
+</head>
+<body>
+<div class="wrap">
+
+  <!-- 1. Top KPI strip -->
+  <div class="kpi-grid">
+    <div class="card kpi">
+      <div class="kpi-val c-success">4 / 4</div>
+      <div class="kpi-label">Quick Wins Closed</div>
+      <div class="kpi-sub">MR !699 · v0.35.3</div>
+    </div>
+    <div class="card kpi">
+      <div class="kpi-val c-info">100%</div>
+      <div class="kpi-label">Handoff Isolation</div>
+      <div class="kpi-sub">0 unguarded callers (#932)</div>
+    </div>
+    <div class="card kpi">
+      <div class="kpi-val c-chart1">7d / 512</div>
+      <div class="kpi-label">Queue TTL Prune</div>
+      <div class="kpi-sub">terminal rows · #909</div>
+    </div>
+    <div class="card kpi">
+      <div class="kpi-val c-chart2">+14</div>
+      <div class="kpi-label">New Rust Tests</div>
+      <div class="kpi-sub">2,943→2,957 · +3 enc</div>
+    </div>
+  </div>
+
+  <div class="strip">
+    <span><strong>v0.35.2 → v0.35.3:</strong> <code>20cf8f6f</code> · 22 files (<code>+1,045 / -63</code>) · Rust tests <code>2,943→2,957</code> (<code>+14</code>) · Enc tests <code>352→355</code> (<code>+3</code>)</span>
+    <span class="muted">Filed release artifact: <code>docs/releases/v0.35.3.html</code> · 69 issues closed on 2026-12-22</span>
+  </div>
+
+  <!-- 2. Side-by-side charts -->
+  <div class="charts-grid">
+    <div class="card">
+      <div class="section-head">
+        <h2 class="section-title">Test Trajectory (v0.35.1–.3)</h2>
+        <span class="section-meta">zoomed · 0 regressions</span>
+      </div>
+      <svg viewBox="0 0 326 196" width="100%" height="196" role="img" aria-label="Rust and encryption test count trajectory from v0.35.1 to v0.35.3">
+        <!-- Group 1: Rust nextest (2880..2970 over x=54..248 => 194px = 2.156 px/test) -->
+        <text x="8" y="13" fill="var(--foreground)" font-size="10.2" font-weight="700">Rust nextest passed</text>
+        <text x="318" y="13" text-anchor="end" fill="var(--muted-foreground)" font-size="8.6" font-family="var(--font-mono, monospace)">axis 2,880–2,970</text>
+        <line x1="54" y1="20" x2="54" y2="83" stroke="var(--border)" stroke-width="1"/>
+        <line x1="118.7" y1="20" x2="118.7" y2="83" stroke="var(--border)" stroke-width="0.7" stroke-dasharray="2,3"/>
+        <line x1="183.3" y1="20" x2="183.3" y2="83" stroke="var(--border)" stroke-width="0.7" stroke-dasharray="2,3"/>
+        <line x1="248" y1="20" x2="248" y2="83" stroke="var(--border)" stroke-width="0.7" stroke-dasharray="2,3"/>
+        <text x="54" y="93" text-anchor="middle" fill="var(--muted-foreground)" font-size="8.2" font-family="var(--font-mono, monospace)">2880</text>
+        <text x="118.7" y="93" text-anchor="middle" fill="var(--muted-foreground)" font-size="8.2" font-family="var(--font-mono, monospace)">2910</text>
+        <text x="183.3" y="93" text-anchor="middle" fill="var(--muted-foreground)" font-size="8.2" font-family="var(--font-mono, monospace)">2940</text>
+        <text x="248" y="93" text-anchor="middle" fill="var(--muted-foreground)" font-size="8.2" font-family="var(--font-mono, monospace)">2970</text>
+
+        <text x="8" y="34" fill="var(--muted-foreground)" font-size="9.5" font-family="var(--font-mono, monospace)">v0.35.1</text>
+        <rect x="54" y="24" width="66.8" height="13" rx="3" fill="color-mix(in srgb, var(--muted-foreground) 42%, transparent)"/>
+        <text x="126" y="34" fill="var(--muted-foreground)" font-size="9.2" font-family="var(--font-mono, monospace)">2,911</text>
+
+        <text x="8" y="54" fill="var(--muted-foreground)" font-size="9.5" font-family="var(--font-mono, monospace)">v0.35.2</text>
+        <rect x="54" y="44" width="135.8" height="13" rx="3" fill="var(--info)"/>
+        <text x="195" y="54" fill="var(--info)" font-size="9.2" font-family="var(--font-mono, monospace)">2,943</text>
+        <rect x="278" y="43" width="40" height="14" rx="7" fill="color-mix(in srgb, var(--info) 16%, transparent)"/>
+        <text x="298" y="53" text-anchor="middle" fill="var(--info)" font-size="9" font-weight="700" font-family="var(--font-mono, monospace)">+32</text>
+
+        <text x="8" y="74" fill="var(--foreground)" font-size="9.5" font-weight="700" font-family="var(--font-mono, monospace)">v0.35.3</text>
+        <rect x="54" y="64" width="166.0" height="13" rx="3" fill="var(--success)"/>
+        <text x="225" y="74" fill="var(--success)" font-size="9.2" font-weight="700" font-family="var(--font-mono, monospace)">2,957</text>
+        <rect x="278" y="63" width="40" height="14" rx="7" fill="color-mix(in srgb, var(--success) 16%, transparent)"/>
+        <text x="298" y="73" text-anchor="middle" fill="var(--success)" font-size="9" font-weight="700" font-family="var(--font-mono, monospace)">+14</text>
+
+        <!-- Group 2: Encryption nextest (330..360 over x=54..248 => 194px = 6.467 px/test) -->
+        <text x="8" y="114" fill="var(--foreground)" font-size="10.2" font-weight="700">Encryption nextest passed</text>
+        <text x="318" y="114" text-anchor="end" fill="var(--muted-foreground)" font-size="8.6" font-family="var(--font-mono, monospace)">axis 330–360</text>
+        <line x1="54" y1="121" x2="54" y2="181" stroke="var(--border)" stroke-width="1"/>
+        <line x1="118.7" y1="121" x2="118.7" y2="181" stroke="var(--border)" stroke-width="0.7" stroke-dasharray="2,3"/>
+        <line x1="183.3" y1="121" x2="183.3" y2="181" stroke="var(--border)" stroke-width="0.7" stroke-dasharray="2,3"/>
+        <line x1="248" y1="121" x2="248" y2="181" stroke="var(--border)" stroke-width="0.7" stroke-dasharray="2,3"/>
+        <text x="54" y="191" text-anchor="middle" fill="var(--muted-foreground)" font-size="8.2" font-family="var(--font-mono, monospace)">330</text>
+        <text x="118.7" y="191" text-anchor="middle" fill="var(--muted-foreground)" font-size="8.2" font-family="var(--font-mono, monospace)">340</text>
+        <text x="183.3" y="191" text-anchor="middle" fill="var(--muted-foreground)" font-size="8.2" font-family="var(--font-mono, monospace)">350</text>
+        <text x="248" y="191" text-anchor="middle" fill="var(--muted-foreground)" font-size="8.2" font-family="var(--font-mono, monospace)">360</text>
+
+        <text x="8" y="135" fill="var(--muted-foreground)" font-size="9.5" font-family="var(--font-mono, monospace)">v0.35.1</text>
+        <rect x="54" y="125" width="71.1" height="12" rx="3" fill="color-mix(in srgb, var(--muted-foreground) 42%, transparent)"/>
+        <text x="130" y="135" fill="var(--muted-foreground)" font-size="9.2" font-family="var(--font-mono, monospace)">341</text>
+
+        <text x="8" y="154" fill="var(--muted-foreground)" font-size="9.5" font-family="var(--font-mono, monospace)">v0.35.2</text>
+        <rect x="54" y="144" width="142.3" height="12" rx="3" fill="var(--chart-2)"/>
+        <text x="201" y="154" fill="var(--chart-2)" font-size="9.2" font-family="var(--font-mono, monospace)">352</text>
+        <rect x="278" y="143" width="40" height="14" rx="7" fill="color-mix(in srgb, var(--info) 16%, transparent)"/>
+        <text x="298" y="153" text-anchor="middle" fill="var(--info)" font-size="9" font-weight="700" font-family="var(--font-mono, monospace)">+11</text>
+
+        <text x="8" y="173" fill="var(--foreground)" font-size="9.5" font-weight="700" font-family="var(--font-mono, monospace)">v0.35.3</text>
+        <rect x="54" y="163" width="161.7" height="12" rx="3" fill="var(--chart-1)"/>
+        <text x="221" y="173" fill="var(--chart-1)" font-size="9.2" font-weight="700" font-family="var(--font-mono, monospace)">355</text>
+        <rect x="278" y="162" width="40" height="14" rx="7" fill="color-mix(in srgb, var(--success) 16%, transparent)"/>
+        <text x="298" y="172" text-anchor="middle" fill="var(--success)" font-size="9" font-weight="700" font-family="var(--font-mono, monospace)">+3</text>
+      </svg>
+      <div class="legend">
+        <span class="legend-item"><span class="swatch" style="background:var(--success)"></span>v0.35.3 Rust</span>
+        <span class="legend-item"><span class="swatch" style="background:var(--chart-1)"></span>v0.35.3 Encryption</span>
+        <span class="legend-item">6 clippy feature combos clean</span>
+      </div>
+    </div>
+
+    <div class="card">
+      <div class="section-head">
+        <h2 class="section-title">Hardening &amp; Bounds</h2>
+        <span class="section-meta">v0.35.2 → v0.35.3</span>
+      </div>
+      <div class="speed-list">
+        <div class="speed-row">
+          <div class="speed-top">
+            <span class="speed-name">Handoff callers (#932)</span>
+            <span class="speed-nums">5 unguarded → 0 <span class="pill">100% closed</span></span>
+          </div>
+          <div class="bar-track">
+            <div class="bar-before" style="width:100%"></div>
+            <div class="bar-after" style="width:100%; background:var(--success)"></div>
+          </div>
+        </div>
+        <div class="speed-row">
+          <div class="speed-top">
+            <span class="speed-name">conn_checks (#909)</span>
+            <span class="speed-nums">8 → 1 slot <span class="pill">-87.5% churn</span></span>
+          </div>
+          <div class="bar-track">
+            <div class="bar-before" style="width:100%"></div>
+            <div class="bar-after" style="width:12.5%; background:var(--info)"></div>
+          </div>
+        </div>
+        <div class="speed-row">
+          <div class="speed-top">
+            <span class="speed-name">async_embed TTL (#909)</span>
+            <span class="speed-nums">∞ → 7d / 512 <span class="pill info">bounded</span></span>
+          </div>
+          <div class="bar-track">
+            <div class="bar-before" style="width:100%"></div>
+            <div class="bar-after" style="width:18%; background:var(--chart-1)"></div>
+          </div>
+        </div>
+        <div class="speed-row">
+          <div class="speed-top">
+            <span class="speed-name">Win path keys (#898)</span>
+            <span class="speed-nums">4 splits → 1 key <span class="pill">unified</span></span>
+          </div>
+          <div class="bar-track">
+            <div class="bar-before" style="width:100%"></div>
+            <div class="bar-after" style="width:25%; background:var(--chart-2)"></div>
+          </div>
+        </div>
+        <div class="speed-row">
+          <div class="speed-top">
+            <span class="speed-name">.xlsx Pass 2 (#887)</span>
+            <span class="speed-nums">bypass → 100% <span class="pill">fail-closed</span></span>
+          </div>
+          <div class="bar-track">
+            <div class="bar-before" style="width:100%"></div>
+            <div class="bar-after" style="width:100%; background:var(--chart-3)"></div>
+          </div>
+        </div>
+      </div>
+      <div class="legend" style="justify-content:space-between; align-items:center;">
+        <span class="legend-item"><span class="swatch" style="background:color-mix(in srgb, var(--muted-foreground) 35%, transparent)"></span>Prior gap / limit</span>
+        <span class="legend-item"><code>rust-rules</code> 385 files · 0/0 ratchets</span>
+      </div>
+    </div>
+  </div>
+
+  <!-- 3. Architecture Before → After -->
+  <div class="card">
+    <div class="section-head">
+      <h2 class="section-title">How v0.35.3 Works (Before → After)</h2>
+      <span class="section-meta">zero Unix, SQLCipher, or recall regression</span>
+    </div>
+    <div class="pipes">
+      <div class="pipe-row">
+        <div class="pipe-label">Windows Paths<span>#898</span></div>
+        <div class="pipe-box before">Raw case, slash &amp; <code>\\?\</code> hashes split daemons and code DBs across NTFS callers</div>
+        <div class="pipe-arrow">→</div>
+        <div class="pipe-box after">Shared <code>path_hash_key</code> in daemon, hooks, <code>code_db_in</code> (+ legacy exact-case fallback) &amp; <code>find_code_db</code></div>
+      </div>
+      <div class="pipe-row">
+        <div class="pipe-label">Cache &amp; Queue<span>#909</span></div>
+        <div class="pipe-box before">Untracked writes evicted sibling <code>conn_checks</code>; terminal queue rows grew forever</div>
+        <div class="pipe-arrow">→</div>
+        <div class="pipe-box after">Per-connection <code>conn_checks</code> dedupe, read-guarded 7d / 512 terminal pruning &amp; idle clear test</div>
+      </div>
+      <div class="pipe-row">
+        <div class="pipe-label">Handoff Guard<span>#932</span></div>
+        <div class="pipe-box before">5 callers + <code>hot_index</code> omitted <code>has_handoff_context</code>; read/rescope gated on <code>kind=='session'</code></div>
+        <div class="pipe-arrow">→</div>
+        <div class="pipe-box after">Every caller + <code>hot_index::anchored_in_scope</code> checks <code>memory_handoff_context</code>; dead <code>recall_where</code> dropped</div>
+      </div>
+      <div class="pipe-row">
+        <div class="pipe-label">.xlsx Security<span>#887</span></div>
+        <div class="pipe-box before"><code>xl/media/*.bin</code> skipped Pass 2; <code>Xlsx::new()</code> parsed unbounded sheets &amp; duplicate targets</div>
+        <div class="pipe-arrow">→</div>
+        <div class="pipe-box after">Pass 2 validates all <code>.xlsx</code> entries; <code>ensure_xlsx_bounds</code> caps sheets, <code>definedName</code> (4,096), dupes &amp; media rels</div>
+      </div>
+    </div>
+  </div>
+
+  <!-- 4. Four Plain-English Pillars -->
+  <div class="pillars-grid">
+    <div class="card pillar">
+      <div class="pillar-head"><span class="dot" style="background:var(--success)"></span>Unified Windows Path Hashing (#898)</div>
+      <ul>
+        <li><strong>Single canonical key:</strong> <code>footnote_core::path_hash_key</code> leaves Unix unchanged and normalizes <code>/</code>, <code>\\?\</code>, <code>\\?\UNC\</code>, trailing slashes, and case on Windows.</li>
+        <li><strong>No split daemons or misses:</strong> wired into <code>endpoint_name</code>, hook <code>corpus_db_key</code>, <code>code_db_in</code>, and <code>clean::anchors::find_code_db</code>.</li>
+        <li><strong>Zero stranded graphs:</strong> <code>code_db_in</code> falls back to pre-<code>#898</code> exact-case files when only the legacy graph exists on disk.</li>
+      </ul>
+    </div>
+    <div class="card pillar">
+      <div class="pillar-head"><span class="dot" style="background:var(--info)"></span>Bounded Cache &amp; Queue Hygiene (#909)</div>
+      <ul>
+        <li><strong>Sibling fast paths stay hot:</strong> <code>entry.conn_checks.retain(|c| c.0 != conn_check.0)</code> stops one connection's untracked churn from evicting peers.</li>
+        <li><strong>Bounded terminal retention:</strong> expired <code>completed</code>, <code>failed</code>, <code>cancelled</code>, and <code>dropped</code> queue rows prune after <code>7d</code> (512-row batch).</li>
+        <li><strong>Zero idle write locks:</strong> empty drains run a read-only check first; active jobs and recent <code>persisted_async_hints</code> stay untouched.</li>
+      </ul>
+    </div>
+    <div class="card pillar">
+      <div class="pillar-head"><span class="dot" style="background:var(--chart-2)"></span>Complete Handoff Isolation (#932)</div>
+      <ul>
+        <li><strong>Every caller covered:</strong> <code>write</code>, <code>supersedes</code>, <code>anchored</code>, <code>agent_memory_source</code>, <code>pack</code>, and <code>hot_index::anchored_in_scope</code> all check <code>memory_handoff_context</code>.</li>
+        <li><strong>Kind-independent guards:</strong> <code>agent_can_read_in_context</code> and <code>rescope</code> isolate keyed rows even if tags or <code>kind</code> change.</li>
+        <li><strong>Cleaner API:</strong> dropped now-dead <code>recall_where</code>, gated <code>recall_guard</code> to <code>#[cfg(test)]</code>, kept legacy pre-<code>#666</code> DBs working.</li>
+      </ul>
+    </div>
+    <div class="card pillar">
+      <div class="pillar-head"><span class="dot" style="background:var(--chart-4)"></span>Fail-Closed .xlsx Preflight (#887)</div>
+      <ul>
+        <li><strong>No Pass 2 bypass:</strong> <code>validate_zip_bounds</code> now decompresses and bounds every <code>.xlsx</code> archive entry, including <code>xl/media/*.bin</code>.</li>
+        <li><strong>Preflight before calamine:</strong> <code>ensure_xlsx_bounds</code> caps <code>&lt;sheet&gt;</code> at <code>MAX_PAGES</code>, <code>&lt;definedName&gt;</code> at <code>4,096</code>, and duplicate <code>r:id</code> or resolved targets.</li>
+        <li><strong>Safe media intact:</strong> blocks non-media <code>.rels</code> targeting unread media while allowing legitimate drawing image links.</li>
+      </ul>
+    </div>
+  </div>
+
+  <!-- 5. Compact Wave 27 Table -->
+  <div class="card" style="padding: 12px 16px;">
+    <div class="section-head" style="margin-bottom:5px;">
+      <h2 class="section-title">Wave 27 Changes in v0.35.3 (MR !699 · Full Gate 5m26s)</h2>
+      <span class="section-meta">2,957 Rust · 355 enc · 366 Py · 182+15 JS · 100 Vitest</span>
+    </div>
+    <div class="table-wrap">
+      <table>
+        <thead>
+          <tr>
+            <th>Issue</th>
+            <th>Scope</th>
+            <th>Key Change</th>
+            <th style="text-align:right">Files</th>
+            <th style="text-align:right">Outcome</th>
+          </tr>
+        </thead>
+        <tbody>
+          <tr>
+            <td class="mono">#898</td>
+            <td>Core · Daemon · App</td>
+            <td><code>path_hash_key</code> across daemon, hooks, <code>code_db_in</code> (+ legacy fallback), <code>find_code_db</code></td>
+            <td class="num">7</td>
+            <td class="mono" style="text-align:right">Windows + Unix</td>
+          </tr>
+          <tr>
+            <td class="mono">#909</td>
+            <td>Memory · Daemon</td>
+            <td>Dedupe <code>conn_checks</code>, 7d / 512 terminal <code>async_embed_queue</code> pruning, idle clear test</td>
+            <td class="num">6</td>
+            <td class="mono" style="text-align:right">Bounded RAM/DB</td>
+          </tr>
+          <tr>
+            <td class="mono">#932</td>
+            <td>Memory · Hot Index</td>
+            <td><code>has_handoff_context</code> in 5 callers + <code>hot_index</code>, <code>agent_can_read_in_context</code>, <code>rescope</code></td>
+            <td class="num">8</td>
+            <td class="mono" style="text-align:right">0 unguarded</td>
+          </tr>
+          <tr>
+            <td class="mono">#887</td>
+            <td>Library · Office</td>
+            <td>Validate all <code>.xlsx</code> entries in Pass 2 + <code>ensure_xlsx_bounds</code> before <code>Xlsx::new()</code></td>
+            <td class="num">3</td>
+            <td class="mono" style="text-align:right">Fail-closed</td>
+          </tr>
+        </tbody>
+      </table>
+    </div>
+  </div>
+
+  <!-- 6. Honest verification footer -->
+  <div class="card footer-card">
+    <span><strong>Verified:</strong> <code>scripts/check.sh --full</code> (<code>5m26s</code>), 6 clippy combos, <code>2,957/2,957</code> Rust (<code>95.3s</code>), <code>355/355</code> enc (<code>14.6s</code>), <code>366/366</code> Py, <code>0/122</code> lint, <code>182+15</code> JS, <code>100/100</code> Vitest, <code>74+1</code> Launcher Rust, <code>rust-rules</code> 385 files <code>0/0</code>.</span>
+    <span><strong>Skipped:</strong> optional <code>gte-small</code> test, <code>302</code> non-encryption tests in enc pass, <code>2</code> ignored Launcher Rust tests.</span>
+  </div>
+
+</div>
+<script>
+(function(){
+  if(getComputedStyle(document.documentElement).getPropertyValue('--foreground').trim())return;
+  var dark=window.matchMedia&&window.matchMedia('(prefers-color-scheme: dark)').matches;
+  var vars=dark?{
+    '--background':'#0f1419','--foreground':'#e6edf3','--muted':'#1f2933','--muted-foreground':'#9aa7b4',
+    '--card':'#161d26','--secondary':'#1d2530','--border':'#2a3542','--primary':'#58a6ff',
+    '--success':'#3fb950','--info':'#58a6ff','--warning':'#d29922','--code-background':'#1c2430',
+    '--chart-1':'#58a6ff','--chart-2':'#a371f7','--chart-3':'#3fb950','--chart-4':'#d29922',
+    '--radius':'10px','--font-sans':'system-ui,-apple-system,Segoe UI,sans-serif',
+    '--font-mono':'ui-monospace,SFMono-Regular,Consolas,monospace'
+  }:{
+    '--background':'#f6f8fa','--foreground':'#1f2328','--muted':'#eaeef2','--muted-foreground':'#59636e',
+    '--card':'#ffffff','--secondary':'#f0f3f6','--border':'#d1d9e0','--primary':'#0969da',
+    '--success':'#1a7f37','--info':'#0969da','--warning':'#9a6700','--code-background':'#eef1f4',
+    '--chart-1':'#0969da','--chart-2':'#8250df','--chart-3':'#1a7f37','--chart-4':'#9a6700',
+    '--radius':'10px','--font-sans':'system-ui,-apple-system,Segoe UI,sans-serif',
+    '--font-mono':'ui-monospace,SFMono-Regular,Consolas,monospace'
+  };
+  var s=document.documentElement.style;
+  for(var k in vars)s.setProperty(k,vars[k]);
+  document.body.style.background='var(--background)';
+  document.body.style.padding='20px';
+  document.querySelector('.wrap').style.maxWidth='760px';
+  document.querySelector('.wrap').style.margin='0 auto';
+})();
+</script>
+</body>
+</html>
