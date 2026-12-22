@@ -567,9 +567,85 @@ fn upgrade_spec(
 
 /// `footnote plugins upgrade`.
 pub fn upgrade_installed(state: &Path, yes: bool) -> Value {
+    if yes {
+        return refresh_after_update(state);
+    }
     let ctx = Ctx::runtime();
     let mut cache = ReleaseCache::default();
-    upgrade_installed_with(state, &catalog(), yes, ctx.policy_file.clone(), |spec| {
+    upgrade_installed_with(state, &catalog(), false, ctx.policy_file.clone(), |spec| {
         upgrade_spec_cached(state, spec, &spec.release_api_url(), &ctx, &mut cache)
     })
+}
+
+fn should_trigger_memory_backfill(upgraded: &[Value]) -> bool {
+    upgraded
+        .iter()
+        .any(|u| matches!(u["id"].as_str(), Some("gguf-runtime" | "onnxruntime")))
+}
+
+fn refresh_after_update_with(
+    state: &Path,
+    specs: &[PluginSpec],
+    policy_file: Option<PathBuf>,
+    workers_running: impl FnOnce(&Path) -> bool,
+    mut restart_workers: impl FnMut(&Path) -> Result<Value>,
+    install: impl FnMut(&PluginSpec) -> Result<Value>,
+    backfill: impl FnOnce(&Path) -> bool,
+) -> Value {
+    let due_specs: Vec<&PluginSpec> = specs
+        .iter()
+        .filter(|s| {
+            is_installed(state, s)
+                && needs_upgrade(s, read_receipt(state, s.id).ok().flatten().as_ref())
+        })
+        .collect();
+    if due_specs.is_empty() {
+        return upgrade_installed_with(state, specs, true, policy_file, install);
+    }
+    let needs_worker_restart = due_specs.iter().any(|s| {
+        s.files().len() > 1
+            && policy_rule(s, policy_file.clone())
+                .and_then(|rule| ensure_allowed(s, rule.as_ref()))
+                .is_ok()
+    });
+    let restarted = (needs_worker_restart && workers_running(state))
+        .then(|| restart_workers(state).unwrap_or_else(|e| json!({"error": format!("{e:#}")})));
+    let mut out = upgrade_installed_with(state, specs, true, policy_file, install);
+    if let Some(info) = restarted {
+        out["workers_restarted"] = info;
+    }
+    if out["upgraded"]
+        .as_array()
+        .is_some_and(|arr| should_trigger_memory_backfill(arr))
+    {
+        out["memory_backfill_started"] = json!(backfill(state));
+    }
+    out
+}
+
+/// Refresh every already-installed plugin to this engine's version after an upgrade.
+/// Never installs plugins that were not already installed; still enforces company policy,
+/// pinned Ed25519 signatures, SHA-256 checksums, and signed manifests.
+pub fn refresh_after_update(state: &Path) -> Value {
+    let ctx = Ctx::runtime();
+    let mut cache = ReleaseCache::default();
+    refresh_after_update_with(
+        state,
+        &catalog(),
+        ctx.policy_file.clone(),
+        crate::gpu::workers_running,
+        crate::gpu::restart_workers,
+        |spec| upgrade_spec_cached(state, spec, &spec.release_api_url(), &ctx, &mut cache),
+        |st| {
+            #[cfg(feature = "memory")]
+            {
+                crate::hook::spawn_memory_backfill_if_needed(st)
+            }
+            #[cfg(not(feature = "memory"))]
+            {
+                let _ = st;
+                false
+            }
+        },
+    )
 }

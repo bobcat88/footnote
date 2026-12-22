@@ -435,6 +435,102 @@ def install_built_locally(
     return installed
 
 
+def refresh_local_installed_plugins(
+    engine_exe: Path,
+    out_dir: Path,
+    *,
+    runner: Callable[..., subprocess.CompletedProcess[str]] = subprocess.run,
+) -> list[str]:
+    """Refresh already-installed local plugins offline from freshly signed artifacts in out_dir."""
+    if not engine_exe.is_file() or not out_dir.is_dir():
+        return []
+    listed = _run(
+        [str(engine_exe), "plugins", "list"],
+        cwd=engine_exe.parent,
+        capture=True,
+        check=False,
+        runner=runner,
+    )
+    if listed.returncode != 0:
+        print(
+            f"warning: could not list installed plugins to refresh: {listed.stderr.strip()}",
+            file=sys.stderr,
+        )
+        return []
+    try:
+        payload = json.loads(listed.stdout)
+    except ValueError as err:
+        print(f"warning: invalid JSON from plugins list: {err}", file=sys.stderr)
+        return []
+    plugins = payload.get("plugins") if isinstance(payload, dict) else None
+    if not isinstance(plugins, list):
+        return []
+    due = [
+        p
+        for p in plugins
+        if isinstance(p, dict)
+        and p.get("installed")
+        and p.get("needs_upgrade")
+        and (p.get("policy") or {}).get("action") != "forbid"
+        and not (p.get("policy") or {}).get("error")
+        and not (p.get("id") == "gpu-vulkan" and p.get("enabled") is False)
+    ]
+    if not due:
+        return []
+    if any(len(p.get("files") or []) > 1 for p in due):
+        _run(
+            [str(engine_exe), "gpu", "restart"],
+            cwd=engine_exe.parent,
+            capture=True,
+            check=False,
+            runner=runner,
+        )
+    refreshed: list[str] = []
+    for p in due:
+        pid = str(p.get("id") or "")
+        files = p.get("files") or []
+        if not pid or not files:
+            continue
+        missing = [
+            f
+            for f in files
+            if not (out_dir / f).is_file() or not (out_dir / f"{f}.sig").is_file()
+        ]
+        if missing:
+            print(
+                f"warning: skipping offline refresh of {pid}; missing signed artifact(s) in {out_dir}: {', '.join(missing)}",
+                file=sys.stderr,
+            )
+            continue
+        asset = out_dir / files[0]
+        sig = out_dir / f"{files[0]}.sig"
+        res = _run(
+            [
+                str(engine_exe),
+                "plugins",
+                "install",
+                pid,
+                "--yes",
+                "--from",
+                str(asset),
+                "--sig",
+                str(sig),
+            ],
+            cwd=engine_exe.parent,
+            capture=True,
+            check=False,
+            runner=runner,
+        )
+        if res.returncode == 0:
+            refreshed.append(pid)
+        else:
+            print(
+                f"warning: offline refresh of {pid} failed (exit {res.returncode}): {res.stderr.strip()}",
+                file=sys.stderr,
+            )
+    return refreshed
+
+
 def build_artifacts(
     root: Path,
     version: str,
@@ -1251,6 +1347,18 @@ def main(argv: Sequence[str] | None = None) -> int:
             collect_local_plugin_dlls(out_dir, dry_run=args.dry_run)
 
         assets = package_and_sign(ROOT, version, out_dir, args.key_file, dry_run=args.dry_run)
+
+        if args.install_local and not args.dry_run:
+            scripts_dir = str(ROOT / "scripts")
+            if scripts_dir not in sys.path:
+                sys.path.insert(0, scripts_dir)
+            import install_local  # noqa: E402
+
+            installed_engine = install_local.default_install_dir() / install_local.exe_name_for_platform()
+            if installed_engine.is_file():
+                refreshed = refresh_local_installed_plugins(installed_engine, out_dir)
+                if refreshed:
+                    print(f"refreshed installed local plugin(s) offline: {', '.join(refreshed)}")
 
         if args.skip_publish:
             print("skipping publish (--skip-publish)")

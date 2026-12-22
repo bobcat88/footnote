@@ -1349,3 +1349,30 @@ fn pre_tool_canonicalizes_cwd_for_code_db_lookup() {
         "expected code graph impact from canonicalized cwd, got: {out:?}"
     );
 }
+
+#[test]
+fn keyword_only_notice_distinguishes_missing_and_outdated_runtime() {
+    let t = tempfile::tempdir().unwrap();
+    let state = t.path();
+    let model = state.join("models/jina-v5-nano");
+
+    let missing = keyword_only_notice(state, &model);
+    assert!(missing.contains("recall is keyword only"), "{missing}");
+    assert!(
+        missing.contains("footnote plugins install gguf-runtime --yes"),
+        "{missing}"
+    );
+    assert!(missing.contains("automatically backfills"), "{missing}");
+
+    let rt_dir = state.join("plugins/gguf-runtime");
+    fs::create_dir_all(&rt_dir).unwrap();
+    fs::write(rt_dir.join("installed.json"), "{}").unwrap();
+
+    let outdated = keyword_only_notice(state, &model);
+    assert!(outdated.contains("recall is keyword only"), "{outdated}");
+    assert!(
+        outdated.contains("footnote update --refresh-plugins"),
+        "{outdated}"
+    );
+    assert!(outdated.contains("automatically backfills"), "{outdated}");
+}

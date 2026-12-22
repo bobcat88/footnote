@@ -2210,4 +2210,114 @@ mod async_embed_tests {
             "possible_supersedes".to_string()
         )));
     }
+
+    #[test]
+    fn requeue_failed_for_models_resets_only_active_matching_model_rows() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut c = footnote_search::store::open(&dir.path().join("mem.db"), true).unwrap();
+        let model_a_dir = dir.path().join("model-a");
+        let model_b_dir = dir.path().join("model-b");
+        for (d, dim) in [(&model_a_dir, 384), (&model_b_dir, 512)] {
+            std::fs::create_dir_all(d).unwrap();
+            std::fs::write(
+                d.join("manifest.json"),
+                json!({
+                    "runtime": "onnx",
+                    "files": {},
+                    "pooling": "attention-mask-mean-l2",
+                    "query_prefix": "",
+                    "passage_prefix": "",
+                    "max_length": 512,
+                    "dimension": dim
+                })
+                .to_string(),
+            )
+            .unwrap();
+        }
+        let (id_a, _) = footnote_search::semantic::identity(&model_a_dir).unwrap();
+        let (id_b, _) = footnote_search::semantic::identity(&model_b_dir).unwrap();
+
+        assert!(!has_failed_async_embeds(&c).unwrap());
+        assert_eq!(
+            requeue_failed_for_models(&mut c, std::slice::from_ref(&model_a_dir), 500).unwrap(),
+            0
+        );
+
+        let active = save_one(
+            &mut c,
+            "Active failed memory.",
+            "fact",
+            "alpha",
+            "2026-12-22",
+            None,
+        );
+        let inactive = save_one(
+            &mut c,
+            "Retired failed memory.",
+            "fact",
+            "alpha",
+            "2026-12-22",
+            None,
+        );
+        let other = save_one(
+            &mut c,
+            "Other model failed memory.",
+            "fact",
+            "alpha",
+            "2026-12-22",
+            None,
+        );
+
+        let cfg = AsyncEmbedConfig::default();
+        enqueue_async_embeds(
+            &mut c,
+            &[active, inactive],
+            std::slice::from_ref(&id_a),
+            "b1",
+            &HashSet::new(),
+            cfg,
+            10,
+        )
+        .unwrap();
+        enqueue_async_embeds(
+            &mut c,
+            &[other],
+            std::slice::from_ref(&id_b),
+            "b2",
+            &HashSet::new(),
+            cfg,
+            10,
+        )
+        .unwrap();
+
+        // Mark all three jobs terminal `failed` and retire `inactive`.
+        c.execute(
+            "UPDATE async_embed_queue SET status = 'failed', attempts = 3, next_retry_at = 999, last_error = 'boom', started_at = 10",
+            [],
+        )
+        .unwrap();
+        let inactive_src = source_of(&c, inactive);
+        c.execute(
+            "UPDATE sources SET status = 'forgotten' WHERE id = ?1",
+            [inactive_src],
+        )
+        .unwrap();
+
+        assert!(has_failed_async_embeds(&c).unwrap());
+        let requeued =
+            requeue_failed_for_models(&mut c, std::slice::from_ref(&model_a_dir), 500).unwrap();
+        assert_eq!(requeued, 1);
+
+        let row = |cid: i64| -> (String, i64, i64, Option<i64>, Option<String>, i64) {
+            c.query_row(
+                "SELECT status, attempts, next_retry_at, started_at, last_error, updated_at FROM async_embed_queue WHERE chunk_id = ?1",
+                [cid],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?)),
+            )
+            .unwrap()
+        };
+        assert_eq!(row(active), ("pending".into(), 0, 0, None, None, 500));
+        assert_eq!(row(inactive).0, "failed");
+        assert_eq!(row(other).0, "failed");
+    }
 }

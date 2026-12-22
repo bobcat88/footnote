@@ -237,14 +237,53 @@ pub(super) fn embed_in_background_with_exe(
     if s.models.is_empty() || !db.exists() {
         return Ok(());
     }
+    if s.models.iter().all(|m| m.join("model.gguf").exists())
+        && !footnote_search::gguf_runtime_ready()
+    {
+        return Ok(());
+    }
     if let Ok(ro) = crate::app::open(db, false)
         && matches!(crate::semantic::needs_rebuild(&ro, &s.models), Ok(false))
         && matches!(crate::memory::has_pending_async_embeds(&ro), Ok(false))
+        && matches!(crate::memory::has_failed_async_embeds(&ro), Ok(false))
     {
         return Ok(());
     }
     spawn_background(Command::new(exe()?).args(["hook", "embed"]))?;
     Ok(())
+}
+
+/// Spawn `footnote hook embed` in the background when configured loadable memory models have
+/// pending/failed queue jobs or missing vectors. Returns `true` only if a background worker spawned.
+#[cfg(feature = "memory")]
+pub(crate) fn spawn_memory_backfill_if_needed(state: &Path) -> bool {
+    let Ok(s) = super::Settings::load(state) else {
+        return false;
+    };
+    if !s.enabled || s.models.is_empty() {
+        return false;
+    }
+    let db = s.db(state);
+    if !db.exists() {
+        return false;
+    }
+    let loadable = crate::mcp::async_embed::loadable_models(state, &s.models);
+    if loadable.is_empty() {
+        return false;
+    }
+    if let Ok(ro) = crate::app::open(&db, false)
+        && matches!(crate::semantic::needs_rebuild(&ro, &loadable), Ok(false))
+        && matches!(crate::memory::has_pending_async_embeds(&ro), Ok(false))
+        && matches!(crate::memory::has_failed_async_embeds(&ro), Ok(false))
+    {
+        return false;
+    }
+    let Ok(exe) = std::env::current_exe() else {
+        return false;
+    };
+    let mut cmd = Command::new(exe);
+    cmd.args(["hook", "embed"]).env("FOOTNOTE_STATE_DIR", state);
+    spawn_background(&mut cmd).is_ok()
 }
 
 pub(super) fn recall_args(

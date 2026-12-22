@@ -999,6 +999,125 @@ class TestReleaseLocal(unittest.TestCase):
             created = sorted(p.name for p in out_dir.iterdir())
             self.assertEqual(created, ["footnote_gguf.dll"])
 
+    def test_refresh_local_installed_plugins_uses_signed_artifacts_offline(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            engine = root / "footnote.exe"
+            engine.write_bytes(b"e")
+            out_dir = root / "out"
+            out_dir.mkdir()
+            for name in ("footnote_gguf.dll", "ggml-base.dll", "pdfium.dll"):
+                (out_dir / name).write_bytes(b"bin")
+                (out_dir / f"{name}.sig").write_text("sig", encoding="ascii")
+            listing = {
+                "plugins": [
+                    {
+                        "id": "gguf-runtime",
+                        "installed": True,
+                        "needs_upgrade": True,
+                        "policy": {"action": "allow"},
+                        "files": ["footnote_gguf.dll", "ggml-base.dll"],
+                    },
+                    {
+                        "id": "pdfium",
+                        "installed": True,
+                        "needs_upgrade": False,
+                        "policy": {"action": "allow"},
+                        "files": ["pdfium.dll"],
+                    },
+                    {
+                        "id": "pdfium-new",
+                        "installed": False,
+                        "needs_upgrade": False,
+                        "policy": {"action": "allow"},
+                        "files": ["pdfium.dll"],
+                    },
+                    {
+                        "id": "lang-cpp",
+                        "installed": True,
+                        "needs_upgrade": True,
+                        "policy": {"action": "forbid"},
+                        "files": ["lang-cpp.dll"],
+                    },
+                    {
+                        "id": "onnxruntime",
+                        "installed": True,
+                        "needs_upgrade": True,
+                        "policy": {"error": "bad policy"},
+                        "files": ["onnxruntime.dll"],
+                    },
+                    {
+                        "id": "gpu-vulkan",
+                        "installed": True,
+                        "enabled": False,
+                        "needs_upgrade": True,
+                        "policy": {"action": "allow"},
+                        "files": ["ggml-vulkan.dll"],
+                    },
+                ]
+            }
+            calls: list[list[str]] = []
+
+            def fake_runner(cmd, **kwargs):
+                calls.append(list(cmd))
+                if cmd[1:] == ["plugins", "list"]:
+                    return subprocess.CompletedProcess(cmd, 0, json.dumps(listing), "")
+                return subprocess.CompletedProcess(cmd, 0, "{}", "")
+
+            refreshed = release_local.refresh_local_installed_plugins(
+                engine, out_dir, runner=fake_runner
+            )
+            self.assertEqual(refreshed, ["gguf-runtime"])
+            self.assertEqual(calls[0], [str(engine), "plugins", "list"])
+            self.assertEqual(calls[1], [str(engine), "gpu", "restart"])
+            self.assertEqual(
+                calls[2],
+                [
+                    str(engine),
+                    "plugins",
+                    "install",
+                    "gguf-runtime",
+                    "--yes",
+                    "--from",
+                    str(out_dir / "footnote_gguf.dll"),
+                    "--sig",
+                    str(out_dir / "footnote_gguf.dll.sig"),
+                ],
+            )
+            self.assertEqual(len(calls), 3)
+
+    def test_refresh_local_installed_plugins_skips_missing_signed_assets(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            engine = root / "footnote.exe"
+            engine.write_bytes(b"e")
+            out_dir = root / "out"
+            out_dir.mkdir()
+            (out_dir / "pdfium.dll").write_bytes(b"bin")
+            # Missing pdfium.dll.sig
+            listing = {
+                "plugins": [
+                    {
+                        "id": "pdfium",
+                        "installed": True,
+                        "needs_upgrade": True,
+                        "policy": {"action": "allow"},
+                        "files": ["pdfium.dll"],
+                    }
+                ]
+            }
+            calls: list[list[str]] = []
+
+            def fake_runner(cmd, **kwargs):
+                calls.append(list(cmd))
+                return subprocess.CompletedProcess(cmd, 0, json.dumps(listing), "")
+
+            refreshed = release_local.refresh_local_installed_plugins(
+                engine, out_dir, runner=fake_runner
+            )
+            self.assertEqual(refreshed, [])
+            self.assertEqual(len(calls), 1)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -397,6 +397,9 @@ pub(crate) enum Action {
         /// Bring installed plugins to this engine's version (run by the new engine after an update).
         #[arg(long, conflicts_with_all = ["from", "check", "download"])]
         refresh_plugins: bool,
+        /// Skip refreshing installed plugins automatically after `--from`.
+        #[arg(long, conflicts_with_all = ["check", "download", "refresh_plugins"])]
+        no_refresh_plugins: bool,
     },
     /// Put back the binary that the last `update` replaced.
     #[command(display_order = 14)]

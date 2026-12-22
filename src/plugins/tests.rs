@@ -2605,3 +2605,153 @@ fn commit_install_surfaces_rollback_failures() {
     assert!(msg.contains("test-plugin.bin.sha256"), "{msg}");
     assert!(msg.contains("test-plugin.bin.bak"), "{msg}");
 }
+
+#[test]
+fn refresh_after_update_is_noop_when_nothing_is_due() {
+    let f = Fixture::new();
+    let state = f.state();
+    let spec = test_spec("1.0.0");
+    let restarts = std::cell::Cell::new(0);
+    let installs = std::cell::Cell::new(0);
+    let backfills = std::cell::Cell::new(0);
+
+    let out = refresh_after_update_with(
+        &state,
+        std::slice::from_ref(&spec),
+        Some(f.policy()),
+        |_| true,
+        |_| {
+            restarts.set(restarts.get() + 1);
+            Ok(json!({"stopped": 1}))
+        },
+        |_| {
+            installs.set(installs.get() + 1);
+            Ok(json!({"ok": true}))
+        },
+        |_| {
+            backfills.set(backfills.get() + 1);
+            true
+        },
+    );
+    assert_eq!(
+        restarts.get(),
+        0,
+        "must not restart when nothing is installed"
+    );
+    assert_eq!(installs.get(), 0, "must never install unconsented plugins");
+    assert_eq!(backfills.get(), 0);
+    assert_eq!(out["upgraded"], json!([]));
+    assert_eq!(out["pending"], json!([]));
+    assert_eq!(out["failed"], json!([]));
+}
+
+#[test]
+fn refresh_after_update_restarts_workers_for_allowed_multifile_and_backfills() {
+    let f = Fixture::new();
+    let state = f.state();
+    let spec = PluginSpec {
+        id: "gguf-runtime",
+        companions: &["companion.bin"],
+        ..test_spec("2.0.0")
+    };
+    let dir = plugin_dir(&state, spec.id);
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(spec.binary_path(&state), b"old-main").unwrap();
+    let old = Receipt {
+        id: spec.id.to_string(),
+        name: spec.name.to_string(),
+        platform: spec.platform.to_string(),
+        version: "1.9.0".to_string(),
+        abi_version: spec.abi_version,
+        sha256: footnote_core::hash(b"old-main"),
+        size_bytes: 8,
+        source: "old".to_string(),
+        path: spec.binary_path(&state),
+        installed_at: 1,
+        verified_at: 1,
+        signature_key_id: None,
+        manifest_verified: false,
+        files: vec![],
+    };
+    write_receipt(&state, &old).unwrap();
+
+    let order = std::cell::RefCell::new(Vec::<&str>::new());
+    let out = refresh_after_update_with(
+        &state,
+        std::slice::from_ref(&spec),
+        Some(f.policy()),
+        |_| true,
+        |_| {
+            order.borrow_mut().push("restart");
+            Ok(json!({"stopped": 1}))
+        },
+        |s| {
+            assert_eq!(s.id, "gguf-runtime");
+            order.borrow_mut().push("install");
+            Ok(json!({"ok": true}))
+        },
+        |_| {
+            order.borrow_mut().push("backfill");
+            true
+        },
+    );
+    assert_eq!(*order.borrow(), vec!["restart", "install", "backfill"]);
+    assert_eq!(out["workers_restarted"]["stopped"], 1);
+    assert_eq!(out["memory_backfill_started"], true);
+    assert_eq!(out["upgraded"][0]["id"], "gguf-runtime");
+}
+
+#[test]
+fn refresh_after_update_skips_worker_restart_when_policy_forbids() {
+    let f = Fixture::new();
+    let state = f.state();
+    let spec = PluginSpec {
+        id: "gguf-runtime",
+        companions: &["companion.bin"],
+        ..test_spec("2.0.0")
+    };
+    std::fs::create_dir_all(plugin_dir(&state, spec.id)).unwrap();
+    std::fs::write(spec.binary_path(&state), b"old-main").unwrap();
+    std::fs::write(
+        f.policy(),
+        json!({"plugins": {"gguf-runtime": {"action": "forbid", "reason": "IT lock"}}}).to_string(),
+    )
+    .unwrap();
+
+    let restarts = std::cell::Cell::new(0);
+    let installs = std::cell::Cell::new(0);
+    let backfills = std::cell::Cell::new(0);
+    let out = refresh_after_update_with(
+        &state,
+        std::slice::from_ref(&spec),
+        Some(f.policy()),
+        |_| true,
+        |_| {
+            restarts.set(restarts.get() + 1);
+            Ok(json!({"stopped": 1}))
+        },
+        |_| {
+            installs.set(installs.get() + 1);
+            Ok(json!({"ok": true}))
+        },
+        |_| {
+            backfills.set(backfills.get() + 1);
+            true
+        },
+    );
+    assert_eq!(
+        restarts.get(),
+        0,
+        "must not stop workers for forbidden plugin"
+    );
+    assert_eq!(installs.get(), 0);
+    assert_eq!(backfills.get(), 0);
+    assert_eq!(out["failed"][0]["id"], "gguf-runtime");
+    assert!(
+        out["failed"][0]["error"]
+            .as_str()
+            .unwrap_or("")
+            .contains("forbidden"),
+        "{out}"
+    );
+}

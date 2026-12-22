@@ -452,16 +452,19 @@ pub fn run(shared: Shared, idle: Option<Duration>) -> Result<()> {
     if shared.db.exists()
         && let Ok(ro) = crate::app::open(&shared.db, false)
         && crate::memory::is_memory_db(&ro).unwrap_or(false)
-        && crate::memory::has_pending_async_embeds(&ro).unwrap_or(false)
     {
         let models: Vec<std::path::PathBuf> = crate::models::in_use(&state)
             .unwrap_or_default()
             .into_iter()
             .map(std::path::PathBuf::from)
-            .filter(|p| p.join("manifest.json").is_file())
             .collect();
-        if !models.is_empty() {
-            shared.schedule_async_embed(&models);
+        let loadable = crate::mcp::async_embed::loadable_models(&state, &models);
+        if !loadable.is_empty()
+            && (crate::memory::has_pending_async_embeds(&ro).unwrap_or(false)
+                || crate::memory::has_failed_async_embeds(&ro).unwrap_or(false)
+                || matches!(crate::semantic::needs_rebuild(&ro, &loadable), Ok(true)))
+        {
+            shared.schedule_startup_backfill(&loadable);
         }
     }
     // The memory health check (#312) rides on this watcher: once at start, then looked at once an hour (it runs once a day).
