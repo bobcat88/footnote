@@ -179,7 +179,7 @@ pub(super) fn rename_dir_with_retry(from: &Path, to: &Path) -> std::io::Result<(
     for delay_ms in [5u64, 10, 15, 20] {
         match fs::rename(from, to) {
             Ok(()) => return Ok(()),
-            Err(err) if err.kind() == std::io::ErrorKind::PermissionDenied => {
+            Err(err) if footnote_core::state::is_windows_sharing_or_lock_error(&err) => {
                 std::thread::sleep(std::time::Duration::from_millis(delay_ms));
             }
             Err(err) => return Err(err),

@@ -54,6 +54,7 @@ const mockInboxState = {
 
 export const DEFAULT_FRESH_MS = 1_500;
 export const DEFAULT_STALE_MS = 30_000;
+export const DEFAULT_MAX_CACHE_ENTRIES = 128;
 
 /** Classify a `footnote` CLI invocation for SWR read caching vs domain invalidation. */
 export function classifyCommand(rawArgs) {
@@ -139,6 +140,7 @@ export function createFootnoteClient({
   now = () => Date.now(),
   freshMs = DEFAULT_FRESH_MS,
   staleMs = DEFAULT_STALE_MS,
+  maxEntries = DEFAULT_MAX_CACHE_ENTRIES,
   keyPrefix = () => "",
   shouldBypass = () => false,
   maxConcurrent = 0,
@@ -191,6 +193,19 @@ export function createFootnoteClient({
     domainGen.clear();
   };
 
+  const setCache = (key, entry) => {
+    for (const [k, existing] of cache) {
+      if (entry.fetchedAt - existing.fetchedAt >= staleMs) cache.delete(k);
+    }
+    cache.delete(key);
+    if (maxEntries <= 0) return;
+    cache.set(key, entry);
+    while (cache.size > maxEntries) {
+      const oldestKey = cache.keys().next().value;
+      cache.delete(oldestKey);
+    }
+  };
+
   const startFetch = (key, domain, args) => {
     const existing = inFlight.get(key);
     const currentGen = genOf(domain);
@@ -200,7 +215,7 @@ export function createFootnoteClient({
     const promise = execLimited(args)
       .then((value) => {
         if (genOf(domain) === currentGen) {
-          cache.set(key, { value, fetchedAt: now(), domain });
+          setCache(key, { value, fetchedAt: now(), domain });
         }
         return value;
       })
@@ -229,10 +244,14 @@ export function createFootnoteClient({
       const age = now() - entry.fetchedAt;
       if (age < maxAgeMs) {
         stats.hits++;
+        cache.delete(key);
+        cache.set(key, entry);
         return Promise.resolve(entry.value);
       }
       if (age < staleMs) {
         stats.swrHits++;
+        cache.delete(key);
+        cache.set(key, entry);
         // Revalidate in background while returning stale data immediately; ignore background failures.
         startFetch(key, spec.domain, args).catch(() => {});
         return Promise.resolve(entry.value);

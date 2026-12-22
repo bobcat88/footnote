@@ -184,7 +184,7 @@ function ClearMissingPicto({ count, busy, onClear }) {
   );
 }
 
-export default function Library({ status: parentStatus, refresh }) {
+export default function Library({ status: parentStatus, refresh, poll = pollVisible }) {
   const [round, setRound] = useState(0);
   const [state, setState] = useState({ loading: true });
   const [busyPath, setBusyPath] = useState(null);
@@ -331,15 +331,15 @@ export default function Library({ status: parentStatus, refresh }) {
   useEffect(() => {
     if (!embedding) return;
     let live = true;
-    const stop = pollVisible(async () => {
+    const stop = poll(async () => {
       invalidateCache(["corpora", "docs"]);
       const [data, docs, jobsRes] = await Promise.all([
         footnote("corpora"), footnote("docs", "list"), footnote("jobs").catch(() => ({ jobs: [] })),
       ]);
       if (live) setState((s) => ({ ...s, data, docs: docs.docs ?? [], jobs: jobsRes.jobs ?? [] }));
-    }, 5000);
+    }, 5000, { nativeVisible: true });
     return () => { live = false; stop(); };
-  }, [embedding]);
+  }, [embedding, poll]);
 
   useEffect(() => {
     const ext = runningIndexJobs.length;
@@ -357,16 +357,16 @@ export default function Library({ status: parentStatus, refresh }) {
       return;
     }
     let active = true;
-    const stop = pollVisible(
+    const stop = poll(
       () => footnote("jobs").then((j) => active && setLiveJobs(j?.jobs ?? []), () => {}),
       900,
-      { immediate: true },
+      { immediate: true, nativeVisible: true },
     );
     return () => {
       active = false;
       stop();
     };
-  }, [watchingIndex]);
+  }, [watchingIndex, poll]);
 
   const startIndexFolder = (folderPath) => {
     if (indexing) return;

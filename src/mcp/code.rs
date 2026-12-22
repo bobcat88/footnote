@@ -1025,7 +1025,589 @@ fn is_outside_git_path_arg(tok: &str) -> bool {
 }
 
 #[cfg(feature = "code")]
-fn validate_git_pathspec(canon_root: &Path, tok: &str) -> Result<()> {
+fn normalize_git_rel_path(raw: &str) -> Option<(PathBuf, bool)> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed == "/dev/null" {
+        return Some((PathBuf::new(), false));
+    }
+    let trailing_slash = trimmed.ends_with('/') || trimmed.ends_with('\\');
+    let mut rel = PathBuf::new();
+    for seg in trimmed.split(['/', '\\']) {
+        if seg.is_empty() || seg == "." {
+            continue;
+        }
+        if seg == ".." {
+            return None;
+        }
+        rel.push(seg);
+    }
+    Some((rel, trailing_slash))
+}
+
+#[cfg(feature = "code")]
+fn is_git_path_ignored(
+    ignore: &mut crate::grep::FootnoteIgnore,
+    canon_root: &Path,
+    raw_path: &str,
+    hint_is_dir: bool,
+) -> bool {
+    let Some((rel, trailing_slash)) = normalize_git_rel_path(raw_path) else {
+        return true;
+    };
+    if rel.as_os_str().is_empty() {
+        return false;
+    }
+    let candidate = canon_root.join(&rel);
+    let is_dir = hint_is_dir || trailing_slash || candidate.is_dir();
+    if ignore.ignores(&candidate, is_dir) {
+        return true;
+    }
+    if !is_dir && !candidate.exists() && ignore.ignores(&candidate, true) {
+        return true;
+    }
+    #[cfg(windows)]
+    {
+        let mut alt = PathBuf::new();
+        let mut changed = false;
+        for seg in rel.components() {
+            let s = seg.as_os_str().to_string_lossy();
+            let stripped = s
+                .split(':')
+                .next()
+                .unwrap_or(&s)
+                .trim_end_matches(['.', ' ']);
+            if stripped.len() != s.len() {
+                changed = true;
+            }
+            if !stripped.is_empty() {
+                alt.push(stripped);
+            }
+        }
+        if changed && !alt.as_os_str().is_empty() {
+            let alt_cand = canon_root.join(&alt);
+            let alt_dir = hint_is_dir || trailing_slash || alt_cand.is_dir();
+            if ignore.ignores(&alt_cand, alt_dir)
+                || (!alt_dir && !alt_cand.exists() && ignore.ignores(&alt_cand, true))
+            {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+#[cfg(feature = "code")]
+fn unquote_git_path(raw: &str) -> String {
+    let trimmed = raw.trim();
+    let Some(inner) = trimmed.strip_prefix('"').and_then(|s| s.strip_suffix('"')) else {
+        return trimmed.to_string();
+    };
+    let mut bytes = Vec::with_capacity(inner.len());
+    let src = inner.as_bytes();
+    let mut i = 0;
+    while i < src.len() {
+        if src[i] == b'\\' && i + 1 < src.len() {
+            i += 1;
+            match src[i] {
+                b'n' => bytes.push(b'\n'),
+                b'r' => bytes.push(b'\r'),
+                b't' => bytes.push(b'\t'),
+                b'\\' => bytes.push(b'\\'),
+                b'"' => bytes.push(b'"'),
+                b'a' => bytes.push(0x07),
+                b'b' => bytes.push(0x08),
+                b'f' => bytes.push(0x0c),
+                b'v' => bytes.push(0x0b),
+                d @ b'0'..=b'7' => {
+                    let mut val = (d - b'0') as u16;
+                    for _ in 0..2 {
+                        if i + 1 < src.len() && (b'0'..=b'7').contains(&src[i + 1]) {
+                            i += 1;
+                            val = val * 8 + (src[i] - b'0') as u16;
+                        } else {
+                            break;
+                        }
+                    }
+                    bytes.push(val as u8);
+                }
+                other => bytes.push(other),
+            }
+        } else {
+            bytes.push(src[i]);
+        }
+        i += 1;
+    }
+    String::from_utf8_lossy(&bytes).into_owned()
+}
+
+#[cfg(feature = "code")]
+fn take_quoted_token(s: &str) -> Option<(&str, &str)> {
+    let bytes = s.as_bytes();
+    if bytes.first() != Some(&b'"') {
+        return None;
+    }
+    let mut i = 1;
+    while i < bytes.len() {
+        if bytes[i] == b'\\' {
+            i += 2;
+            continue;
+        }
+        if bytes[i] == b'"' {
+            return Some((&s[..=i], &s[i + 1..]));
+        }
+        i += 1;
+    }
+    None
+}
+
+#[cfg(feature = "code")]
+fn expand_git_rename(spec: &str) -> Vec<String> {
+    let s = spec.trim();
+    if let Some(open) = s.find('{')
+        && let Some(rel_close) = s[open + 1..].find('}')
+    {
+        let close = open + 1 + rel_close;
+        let inner = &s[open + 1..close];
+        if let Some((old, new)) = inner.split_once(" => ") {
+            let prefix = &s[..open];
+            let suffix = &s[close + 1..];
+            let clean = |p: String| p.replace("//", "/");
+            return vec![
+                clean(format!("{prefix}{old}{suffix}")),
+                clean(format!("{prefix}{new}{suffix}")),
+            ];
+        }
+    }
+    if let Some((old, new)) = s.split_once(" => ") {
+        return vec![unquote_git_path(old), unquote_git_path(new)];
+    }
+    vec![unquote_git_path(s)]
+}
+
+#[cfg(feature = "code")]
+fn strip_diff_ab_prefix(raw: &str) -> String {
+    let unquoted = unquote_git_path(raw.split('\t').next().unwrap_or(raw));
+    if unquoted == "/dev/null" {
+        return String::new();
+    }
+    unquoted
+        .strip_prefix("a/")
+        .or_else(|| unquoted.strip_prefix("b/"))
+        .unwrap_or(&unquoted)
+        .to_string()
+}
+
+#[cfg(feature = "code")]
+fn push_diff_git_header_paths(rest: &str, out: &mut Vec<String>) {
+    let rest = rest.trim();
+    if let Some((first, tail)) = take_quoted_token(rest) {
+        out.push(strip_diff_ab_prefix(first));
+        let tail = tail.trim_start();
+        if let Some((second, _)) = take_quoted_token(tail) {
+            out.push(strip_diff_ab_prefix(second));
+        } else if !tail.is_empty() {
+            out.push(strip_diff_ab_prefix(tail));
+        }
+        return;
+    }
+    if let Some((old, tail)) = rest.split_once(" \"b/") {
+        out.push(strip_diff_ab_prefix(old));
+        let quoted = format!("\"b/{tail}");
+        out.push(strip_diff_ab_prefix(&quoted));
+        return;
+    }
+    if let Some((old, new)) = rest.split_once(" b/") {
+        out.push(strip_diff_ab_prefix(old));
+        out.push(strip_diff_ab_prefix(new));
+        return;
+    }
+    out.push(strip_diff_ab_prefix(rest));
+}
+
+#[cfg(feature = "code")]
+fn is_commit_header_line(line: &str) -> bool {
+    line.strip_prefix("commit ").is_some_and(|rest| {
+        rest.split_whitespace()
+            .next()
+            .is_some_and(|h| h.len() >= 7 && h.bytes().all(|b| b.is_ascii_hexdigit()))
+    })
+}
+
+#[cfg(feature = "code")]
+fn is_stat_summary_line(line: &str) -> bool {
+    let t = line.trim();
+    t.bytes().next().is_some_and(|b| b.is_ascii_digit())
+        && (t.contains(" file changed") || t.contains(" files changed"))
+}
+
+#[cfg(feature = "code")]
+fn is_git_status_code(code: &str) -> bool {
+    matches!(code, "A" | "M" | "D" | "T" | "U" | "X" | "B")
+        || code
+            .strip_prefix(['R', 'C'])
+            .is_some_and(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()))
+}
+
+#[cfg(feature = "code")]
+fn status_paths_ignored(
+    raw: &str,
+    canon_root: &Path,
+    ignore: &mut crate::grep::FootnoteIgnore,
+) -> bool {
+    let s = raw.trim();
+    if let Some((first, tail)) = take_quoted_token(s) {
+        let p1 = unquote_git_path(first);
+        if is_git_path_ignored(ignore, canon_root, &p1, false) {
+            return true;
+        }
+        if let Some(after_arrow) = tail.trim_start().strip_prefix("->") {
+            let p2 = unquote_git_path(after_arrow);
+            if is_git_path_ignored(ignore, canon_root, &p2, false) {
+                return true;
+            }
+        }
+        return false;
+    }
+    if let Some((old, new)) = s.split_once(" -> ") {
+        let p1 = unquote_git_path(old);
+        let p2 = unquote_git_path(new);
+        return is_git_path_ignored(ignore, canon_root, &p1, false)
+            || is_git_path_ignored(ignore, canon_root, &p2, false);
+    }
+    let p = unquote_git_path(s);
+    is_git_path_ignored(ignore, canon_root, &p, false)
+}
+
+#[cfg(feature = "code")]
+fn filter_git_output(
+    canon_root: &Path,
+    sub: &str,
+    flags: &[&str],
+    text: &str,
+    ignore: &mut crate::grep::FootnoteIgnore,
+) -> String {
+    if !matches!(sub, "status" | "ls-files" | "diff" | "show" | "log") || text.is_empty() {
+        return text.to_string();
+    }
+    let ends_with_nl = text.ends_with('\n');
+    let mut out: Vec<&str> = Vec::new();
+
+    if sub == "ls-files" {
+        let has_tab_prefix = flags
+            .iter()
+            .any(|f| matches!(*f, "-s" | "--stage" | "-u" | "--unmerged"));
+        for line in text.lines() {
+            let raw_path = if has_tab_prefix {
+                line.split_once('\t').map_or(line, |(_, p)| p)
+            } else {
+                line
+            };
+            let path = unquote_git_path(raw_path);
+            if !path.is_empty() && is_git_path_ignored(ignore, canon_root, &path, false) {
+                continue;
+            }
+            out.push(line);
+        }
+    } else if sub == "status" {
+        let short = flags
+            .iter()
+            .any(|f| matches!(*f, "-s" | "--short" | "--porcelain"));
+        const LONG_PREFIXES: &[&str] = &[
+            "modified:",
+            "new file:",
+            "deleted:",
+            "typechange:",
+            "renamed:",
+            "copied:",
+            "both modified:",
+            "both added:",
+            "both deleted:",
+            "deleted by us:",
+            "deleted by them:",
+            "added by us:",
+            "added by them:",
+        ];
+        for line in text.lines() {
+            if short {
+                if line.starts_with("## ") {
+                    out.push(line);
+                    continue;
+                }
+                if line.len() > 3
+                    && line.as_bytes().get(2) == Some(&b' ')
+                    && status_paths_ignored(&line[3..], canon_root, ignore)
+                {
+                    continue;
+                }
+                out.push(line);
+                continue;
+            }
+            if let Some(rest) = line.strip_prefix('\t') {
+                let target = LONG_PREFIXES
+                    .iter()
+                    .find_map(|pfx| rest.strip_prefix(pfx))
+                    .unwrap_or(rest);
+                if status_paths_ignored(target, canon_root, ignore) {
+                    continue;
+                }
+            }
+            out.push(line);
+        }
+    } else {
+        let has_graph = sub == "log" && flags.contains(&"--graph");
+        let has_oneline = sub == "log" && flags.contains(&"--oneline");
+        let has_name_only = flags.contains(&"--name-only");
+        let has_name_status = flags.contains(&"--name-status");
+        let has_numstat = flags.contains(&"--numstat");
+        let has_stat = flags.contains(&"--stat");
+        let has_summary = flags.contains(&"--summary");
+        fn strip_graph(s: &str, has_graph: bool) -> &str {
+            if has_graph {
+                s.trim_start_matches(['*', '|', '/', '\\', '_', ' '])
+            } else {
+                s
+            }
+        }
+
+        let mut in_diff = false;
+        let mut in_hunk = false;
+        let mut diff_lines: Vec<&str> = Vec::new();
+        let mut diff_paths: Vec<String> = Vec::new();
+        let mut dropped_stat = false;
+
+        fn flush_diff<'a>(
+            out: &mut Vec<&'a str>,
+            diff_lines: &mut Vec<&'a str>,
+            diff_paths: &mut Vec<String>,
+            canon_root: &Path,
+            ignore: &mut crate::grep::FootnoteIgnore,
+        ) {
+            let blocked = diff_paths
+                .iter()
+                .filter(|p| !p.is_empty())
+                .any(|p| is_git_path_ignored(ignore, canon_root, p, false));
+            if !blocked {
+                out.append(diff_lines);
+            } else {
+                diff_lines.clear();
+            }
+            diff_paths.clear();
+        }
+
+        for line in text.lines() {
+            let logical = strip_graph(line, has_graph);
+            let is_diff_start = logical.starts_with("diff --git ")
+                || logical.starts_with("diff --cc ")
+                || logical.starts_with("diff --combined ");
+            if is_diff_start {
+                if in_diff {
+                    flush_diff(
+                        &mut out,
+                        &mut diff_lines,
+                        &mut diff_paths,
+                        canon_root,
+                        ignore,
+                    );
+                }
+                in_diff = true;
+                in_hunk = false;
+                if let Some(rest) = logical.strip_prefix("diff --git ") {
+                    push_diff_git_header_paths(rest, &mut diff_paths);
+                } else if let Some(rest) = logical
+                    .strip_prefix("diff --cc ")
+                    .or_else(|| logical.strip_prefix("diff --combined "))
+                {
+                    diff_paths.push(unquote_git_path(rest));
+                }
+                diff_lines.push(line);
+                continue;
+            }
+            if is_commit_header_line(logical) {
+                if in_diff {
+                    flush_diff(
+                        &mut out,
+                        &mut diff_lines,
+                        &mut diff_paths,
+                        canon_root,
+                        ignore,
+                    );
+                    in_diff = false;
+                    in_hunk = false;
+                }
+                dropped_stat = false;
+                out.push(line);
+                continue;
+            }
+            if in_diff {
+                if !in_hunk {
+                    if logical.starts_with("@@ ") || logical.starts_with("@@@ ") {
+                        in_hunk = true;
+                    } else if let Some(p) = logical
+                        .strip_prefix("rename from ")
+                        .or_else(|| logical.strip_prefix("rename to "))
+                        .or_else(|| logical.strip_prefix("copy from "))
+                        .or_else(|| logical.strip_prefix("copy to "))
+                    {
+                        diff_paths.push(unquote_git_path(p));
+                    } else if let Some(p) = logical
+                        .strip_prefix("--- ")
+                        .or_else(|| logical.strip_prefix("+++ "))
+                    {
+                        diff_paths.push(strip_diff_ab_prefix(p));
+                    } else if let Some(rest) = logical
+                        .strip_prefix("Binary files ")
+                        .and_then(|s| s.strip_suffix(" differ"))
+                        && let Some((old, new)) = rest.split_once(" and ")
+                    {
+                        diff_paths.push(strip_diff_ab_prefix(old));
+                        diff_paths.push(strip_diff_ab_prefix(new));
+                    }
+                }
+                diff_lines.push(line);
+                continue;
+            }
+
+            if has_stat && is_stat_summary_line(logical) {
+                if dropped_stat {
+                    dropped_stat = false;
+                    continue;
+                }
+                out.push(line);
+                continue;
+            }
+            if has_stat
+                && logical.starts_with(' ')
+                && let Some((left, _)) = logical.split_once(" | ")
+            {
+                let cleaned = left.trim();
+                let cleaned = cleaned.strip_prefix(".../").unwrap_or(cleaned);
+                if expand_git_rename(cleaned)
+                    .iter()
+                    .any(|p| is_git_path_ignored(ignore, canon_root, p, false))
+                {
+                    dropped_stat = true;
+                    continue;
+                }
+                out.push(line);
+                continue;
+            }
+            if has_summary {
+                let t = logical.trim_start();
+                let summary_paths = if let Some(rest) = t
+                    .strip_prefix("create mode ")
+                    .or_else(|| t.strip_prefix("delete mode "))
+                {
+                    rest.split_once(' ').map(|(_, p)| vec![unquote_git_path(p)])
+                } else if let Some(rest) = t.strip_prefix("mode change ") {
+                    let parts: Vec<&str> = rest.splitn(4, ' ').collect();
+                    parts.get(3).map(|p| vec![unquote_git_path(p)])
+                } else if let Some(rest) = t
+                    .strip_prefix("rename ")
+                    .or_else(|| t.strip_prefix("copy "))
+                {
+                    let spec = rest
+                        .rsplit_once(" (")
+                        .filter(|(_, pct)| pct.ends_with("%)"))
+                        .map_or(rest, |(s, _)| s);
+                    Some(expand_git_rename(spec))
+                } else {
+                    None
+                };
+                if let Some(paths) = summary_paths {
+                    if paths
+                        .iter()
+                        .any(|p| is_git_path_ignored(ignore, canon_root, p, false))
+                    {
+                        continue;
+                    }
+                    out.push(line);
+                    continue;
+                }
+            }
+            if has_numstat {
+                let parts: Vec<&str> = logical.split('\t').collect();
+                let is_num_or_dash =
+                    |v: &str| v == "-" || (!v.is_empty() && v.bytes().all(|b| b.is_ascii_digit()));
+                if parts.len() == 3 && is_num_or_dash(parts[0]) && is_num_or_dash(parts[1]) {
+                    if expand_git_rename(parts[2])
+                        .iter()
+                        .any(|p| is_git_path_ignored(ignore, canon_root, p, false))
+                    {
+                        continue;
+                    }
+                    out.push(line);
+                    continue;
+                }
+            }
+            if has_name_status {
+                let parts: Vec<&str> = logical.split('\t').collect();
+                if parts.len() >= 2 && is_git_status_code(parts[0]) {
+                    if parts[1..]
+                        .iter()
+                        .map(|p| unquote_git_path(p))
+                        .any(|p| is_git_path_ignored(ignore, canon_root, &p, false))
+                    {
+                        continue;
+                    }
+                    out.push(line);
+                    continue;
+                }
+            }
+            if has_name_only {
+                let trimmed = logical.trim();
+                let is_meta = trimmed.is_empty()
+                    || (sub != "diff"
+                        && (logical.starts_with("    ")
+                            || [
+                                "Merge:",
+                                "Author:",
+                                "AuthorDate:",
+                                "Commit:",
+                                "CommitDate:",
+                                "Date:",
+                            ]
+                            .iter()
+                            .any(|p| logical.starts_with(p))
+                            || (has_oneline
+                                && trimmed.split_once(' ').is_some_and(|(h, _)| {
+                                    h.len() >= 7 && h.bytes().all(|b| b.is_ascii_hexdigit())
+                                }))));
+                if !is_meta {
+                    let path = unquote_git_path(trimmed);
+                    if is_git_path_ignored(ignore, canon_root, &path, false) {
+                        continue;
+                    }
+                }
+            }
+            out.push(line);
+        }
+        if in_diff {
+            flush_diff(
+                &mut out,
+                &mut diff_lines,
+                &mut diff_paths,
+                canon_root,
+                ignore,
+            );
+        }
+    }
+
+    if out.is_empty() {
+        return String::new();
+    }
+    let mut joined = out.join("\n");
+    if ends_with_nl {
+        joined.push('\n');
+    }
+    joined
+}
+
+#[cfg(feature = "code")]
+fn validate_git_pathspec(
+    canon_root: &Path,
+    tok: &str,
+    ignore: &mut crate::grep::FootnoteIgnore,
+) -> Result<()> {
     if tok.is_empty()
         || tok.chars().any(char::is_control)
         || tok.starts_with(':')
@@ -1036,6 +1618,9 @@ fn validate_git_pathspec(canon_root: &Path, tok: &str) -> Result<()> {
     let path = tok.split_once(':').map_or(tok, |(_, path)| path);
     if is_outside_git_path_arg(path) {
         bail!("git: disallowed pathspec outside repository: {tok}");
+    }
+    if is_git_path_ignored(ignore, canon_root, path, false) {
+        bail!("git: disallowed path matching .footnoteignore: {tok}");
     }
     let candidate = canon_root.join(path);
     footnote_core::no_links(&candidate)?;
@@ -1065,6 +1650,7 @@ fn run_git_readonly(canon_root: &Path, raw_args: &str) -> Result<String> {
     if matches!(sub, "branch" | "tag") {
         validate_readonly_branch_or_tag(sub, &tokens[1..])?;
     }
+    let mut ignore = crate::grep::FootnoteIgnore::with_root(canon_root.to_path_buf());
     let mut after_sep = false;
     let mut i = 1;
     while i < tokens.len() {
@@ -1169,7 +1755,7 @@ fn run_git_readonly(canon_root: &Path, raw_args: &str) -> Result<String> {
                 }
             }
         } else {
-            validate_git_pathspec(canon_root, tok)?;
+            validate_git_pathspec(canon_root, tok, &mut ignore)?;
         }
         i += 1;
     }
@@ -1194,7 +1780,13 @@ fn run_git_readonly(canon_root: &Path, raw_args: &str) -> Result<String> {
     else {
         bail!("git:{sub} failed or timed out after 3s");
     };
-    Ok(text)
+    Ok(filter_git_output(
+        canon_root,
+        sub,
+        &tokens[1..],
+        &text,
+        &mut ignore,
+    ))
 }
 
 #[cfg(feature = "code")]
@@ -2432,6 +3024,142 @@ mod tests {
         assert!(
             !rendered.contains("outside.txt") && !rendered.contains("linked_dir"),
             "leaked linked dir: {rendered}"
+        );
+    }
+
+    #[cfg(feature = "code")]
+    #[test]
+    fn git_search_honors_footnoteignore_for_tracked_and_untracked_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        std::fs::create_dir_all(root.join("src")).unwrap();
+        std::fs::create_dir_all(root.join("secrets")).unwrap();
+        std::fs::write(
+            root.join(".footnoteignore"),
+            ".env\nsecrets/\nlocal.secret\n",
+        )
+        .unwrap();
+        std::fs::write(
+            root.join("src/ok.rs"),
+            "pub fn ok() { /* visible_marker_863 */ }\n",
+        )
+        .unwrap();
+        std::fs::write(root.join(".env"), "API_KEY=tracked_secret_863_v1\n").unwrap();
+        std::fs::write(root.join("secrets/key.txt"), "TOKEN=dir_secret_863_v1\n").unwrap();
+
+        let git = |args: &[&str]| {
+            let status = footnote_core::git_command(root)
+                .unwrap()
+                .args(["-c", "user.name=t", "-c", "user.email=t@example.invalid"])
+                .args(args)
+                .status()
+                .unwrap();
+            assert!(status.success(), "git {args:?} failed");
+        };
+        git(&["init", "-q"]);
+        git(&["add", "src/ok.rs", ".env", "secrets/key.txt"]);
+        git(&["commit", "-qm", "initial"]);
+
+        // Modify tracked files (both visible and ignored) and add untracked files (both visible and ignored).
+        std::fs::write(
+            root.join("src/ok.rs"),
+            "pub fn ok() { /* visible_marker_863 */ }\n// visible_edit_863\n",
+        )
+        .unwrap();
+        std::fs::write(root.join(".env"), "API_KEY=tracked_secret_863_v2\n").unwrap();
+        std::fs::write(root.join("secrets/key.txt"), "TOKEN=dir_secret_863_v2\n").unwrap();
+        std::fs::write(
+            root.join("secrets/untracked.txt"),
+            "UNTRACKED=untracked_dir_secret_863\n",
+        )
+        .unwrap();
+        std::fs::write(root.join("local.secret"), "LOCAL_SECRET_863\n").unwrap();
+        std::fs::write(root.join("untracked_ok.txt"), "visible_untracked_863\n").unwrap();
+
+        let search_git = |pat: &str| -> Result<String> {
+            let v = code_search(root, &[pat.to_string()], 50)?;
+            Ok(v["text"].as_str().unwrap_or_default().to_string())
+        };
+        let leaked = [
+            ".env",
+            "secrets/",
+            "secrets/key.txt",
+            "secrets/untracked.txt",
+            "local.secret",
+            "tracked_secret_863",
+            "dir_secret_863",
+            "untracked_dir_secret_863",
+            "LOCAL_SECRET_863",
+        ];
+        let assert_no_leaks = |label: &str, text: &str| {
+            for needle in leaked {
+                assert!(!text.contains(needle), "{label} leaked `{needle}`:\n{text}");
+            }
+        };
+
+        // Explicit pathspecs and <rev>:<path> targets matching .footnoteignore must be rejected.
+        for blocked in [
+            "git:show HEAD:.env",
+            "git:show HEAD:secrets/key.txt",
+            "git:show HEAD:./.env",
+            "git:diff -- .env",
+            "git:diff -- secrets/key.txt",
+            "git:log -p -- .env",
+            "git:ls-files secrets/",
+            "git:ls-files secrets",
+            "git:status -- .env",
+        ] {
+            assert!(
+                search_git(blocked).is_err(),
+                "expected `{blocked}` to be rejected"
+            );
+        }
+
+        // Explicit pathspecs for non-ignored files must still work.
+        let show_ok = search_git("git:show HEAD:src/ok.rs").unwrap();
+        assert!(show_ok.contains("visible_marker_863"), "{show_ok}");
+        let diff_ok = search_git("git:diff -- src/ok.rs").unwrap();
+        assert!(diff_ok.contains("visible_edit_863"), "{diff_ok}");
+        let log_ok = search_git("git:log -p -- src/ok.rs").unwrap();
+        assert!(log_ok.contains("visible_marker_863"), "{log_ok}");
+
+        // Unfiltered outputs must drop ignored tracked and untracked paths/hunks while keeping visible ones.
+        for (query, expected) in [
+            ("git:diff", "visible_edit_863"),
+            ("git:diff --name-only", "src/ok.rs"),
+            ("git:diff --name-status", "src/ok.rs"),
+            ("git:diff --stat", "src/ok.rs"),
+            ("git:diff --numstat", "src/ok.rs"),
+            ("git:show HEAD", "visible_marker_863"),
+            ("git:show --stat HEAD", "src/ok.rs"),
+            ("git:show --name-only HEAD", "src/ok.rs"),
+            ("git:show --name-status HEAD", "src/ok.rs"),
+            ("git:log -p", "visible_marker_863"),
+            ("git:log --name-only", "src/ok.rs"),
+            ("git:log --name-status", "src/ok.rs"),
+            ("git:log --stat", "src/ok.rs"),
+            ("git:status", "src/ok.rs"),
+            ("git:status --short", "untracked_ok.txt"),
+            ("git:status --porcelain", "untracked_ok.txt"),
+            ("git:ls-files", "src/ok.rs"),
+            ("git:ls-files --others", "untracked_ok.txt"),
+            ("git:ls-files --stage", "src/ok.rs"),
+        ] {
+            let out = search_git(query).unwrap();
+            assert!(
+                out.contains(expected),
+                "{query} missing `{expected}`:\n{out}"
+            );
+            assert_no_leaks(query, &out);
+        }
+
+        // Rename from an ignored path to a non-ignored path must also be suppressed in unified diff.
+        git(&["mv", ".env", "renamed_from_env.txt"]);
+        let staged_diff = search_git("git:diff --cached").unwrap();
+        assert_no_leaks("git:diff --cached", &staged_diff);
+        assert!(
+            !staged_diff.contains("renamed_from_env.txt"),
+            "rename diff from ignored file leaked:\n{staged_diff}"
         );
     }
 

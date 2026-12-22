@@ -74,6 +74,7 @@ export function Models({ refresh, memories, exec = footnote, cancelDownload = ca
           if (job) setBusy((b) => (b && b.name === busy.name && !b.cancelled && !b.error && installTokenRef.current === token ? { ...b, progress: { done: job.done, total: job.total, file: job.label } } : b));
         }, () => {}),
       500,
+      { nativeVisible: true },
     );
     return () => {
       active = false;

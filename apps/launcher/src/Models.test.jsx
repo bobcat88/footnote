@@ -201,4 +201,17 @@ describe("Models install request isolation (#860)", () => {
     expect(within(cardB).getByRole("progressbar", { name: "Downloading gte-small" })).toBeTruthy();
     expect(within(cardB).getByText("0 / 67 MB")).toBeTruthy();
   });
+
+  it("polls install jobs with nativeVisible: true (#907)", async () => {
+    const user = userEvent.setup();
+    const installA = deferred();
+    const h = makeHarness({ "bekko-a8m": () => installA.promise });
+
+    render(<Models exec={h.exec} cancelDownload={h.cancelDownload} poll={h.poll} refresh={h.refresh} />);
+    const cardA = await card("bekko-a8m");
+    await user.click(within(cardA).getByRole("button", { name: /Install bekko-a8m/ }));
+
+    expect(h.poll).toHaveBeenCalledTimes(1);
+    expect(h.poll.mock.calls[0][2]).toEqual(expect.objectContaining({ nativeVisible: true }));
+  });
 });

@@ -105,7 +105,7 @@ export default function Plugins({
   useEffect(() => {
     if (!polling) return;
     let alive = true;
-    const stop = poll(() => exec("jobs").then((j) => alive && setJobs(j?.jobs ?? []), () => {}), 500);
+    const stop = poll(() => exec("jobs").then((j) => alive && setJobs(j?.jobs ?? []), () => {}), 500, { nativeVisible: true });
     return () => {
       alive = false;
       stop();

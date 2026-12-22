@@ -413,6 +413,107 @@ describe("engine call limits", () => {
     client.run(["docs", "list"]);
     assert.equal(calls, 1);
   });
+
+  it("caps the SWR cache at 128 entries by default and evicts the oldest", async () => {
+    const keyOf = (...args) => `\0${args.join("\0")}`;
+    let time = 0;
+    const client = createFootnoteClient({
+      now: () => ++time,
+      freshMs: 60_000,
+      staleMs: 120_000,
+      exec: async (args) => ({ days: args[2] }),
+    });
+
+    for (let i = 1; i <= 150; i++) {
+      await client.run(["usage", "--days", String(i)]);
+    }
+
+    assert.equal(client.cache.size, 128);
+    assert.equal(client.cache.has(keyOf("usage", "--days", "1")), false);
+    assert.equal(client.cache.has(keyOf("usage", "--days", "22")), false);
+    assert.equal(client.cache.has(keyOf("usage", "--days", "23")), true);
+    assert.equal(client.cache.has(keyOf("usage", "--days", "150")), true);
+  });
+
+  it("refreshes LRU recency on fresh and SWR cache hits", async () => {
+    const keyOf = (...args) => `\0${args.join("\0")}`;
+    let time = 0;
+    const bg = deferred();
+    let reads = 0;
+    const client = createFootnoteClient({
+      now: () => time,
+      freshMs: 100,
+      staleMs: 1000,
+      maxEntries: 3,
+      exec: async (args) => {
+        reads += 1;
+        if (args[2] === "1" && time === 200) return bg.promise;
+        return { days: args[2], read: reads };
+      },
+    });
+
+    await client.run(["usage", "--days", "1"]);
+    await client.run(["usage", "--days", "2"]);
+    await client.run(["usage", "--days", "3"]);
+
+    // Fresh hit on key 1 moves it to MRU so key 2 is evicted on insert of key 4.
+    time = 50;
+    await client.run(["usage", "--days", "1"]);
+    await client.run(["usage", "--days", "4"]);
+
+    assert.equal(client.cache.size, 3);
+    assert.equal(client.cache.has(keyOf("usage", "--days", "2")), false);
+    assert.equal(client.cache.has(keyOf("usage", "--days", "1")), true);
+    assert.equal(client.cache.has(keyOf("usage", "--days", "3")), true);
+    assert.equal(client.cache.has(keyOf("usage", "--days", "4")), true);
+
+    // SWR hit on key 1 moves it to MRU so key 3 is evicted on insert of key 5.
+    time = 200;
+    const staleHit = await client.run(["usage", "--days", "1"]);
+    assert.equal(staleHit.days, "1");
+    await client.run(["usage", "--days", "5"]);
+
+    assert.equal(client.cache.size, 3);
+    assert.equal(client.cache.has(keyOf("usage", "--days", "3")), false);
+    assert.equal(client.cache.has(keyOf("usage", "--days", "1")), true);
+    assert.equal(client.cache.has(keyOf("usage", "--days", "4")), true);
+    assert.equal(client.cache.has(keyOf("usage", "--days", "5")), true);
+
+    bg.resolve({ days: "1", read: 99 });
+    await Promise.resolve();
+  });
+
+  it("prunes expired entries on insert before evicting live entries", async () => {
+    const keyOf = (...args) => `\0${args.join("\0")}`;
+    let time = 0;
+    const client = createFootnoteClient({
+      now: () => time,
+      freshMs: 100,
+      staleMs: 1000,
+      maxEntries: 3,
+      exec: async (args) => ({ days: args[2] }),
+    });
+
+    await client.run(["usage", "--days", "1"]);
+    time = 800;
+    await client.run(["usage", "--days", "2"]);
+    await client.run(["usage", "--days", "3"]);
+
+    // At t=1100 key 1 is expired (>= 1000ms) while keys 2 and 3 are still within staleMs.
+    time = 1100;
+    await client.run(["usage", "--days", "4"]);
+    assert.equal(client.cache.size, 3);
+    assert.equal(client.cache.has(keyOf("usage", "--days", "1")), false);
+    assert.equal(client.cache.has(keyOf("usage", "--days", "2")), true);
+    assert.equal(client.cache.has(keyOf("usage", "--days", "3")), true);
+    assert.equal(client.cache.has(keyOf("usage", "--days", "4")), true);
+
+    // At t=2500 keys 2, 3, 4 are all expired; inserting key 5 sweeps them all immediately.
+    time = 2500;
+    await client.run(["usage", "--days", "5"]);
+    assert.equal(client.cache.size, 1);
+    assert.equal(client.cache.has(keyOf("usage", "--days", "5")), true);
+  });
 });
 
 describe("pollVisible resume", () => {

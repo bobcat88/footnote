@@ -3,7 +3,7 @@ import { cancelInstall, footnote, footnoteFresh, mb, pollVisible, restartApp } f
 import { gpuView, runningWorkers } from "./gpu.js";
 import { Switch, toast } from "./ui.jsx";
 
-export function GpuEmbedding({ status, options, jobs, onChanged }) {
+export function GpuEmbedding({ status, options, jobs, onChanged, poll = pollVisible }) {
   const view = gpuView(status, options, jobs);
   const [pendingToggle, setPendingToggle] = useState(null);
   const busy = pendingToggle !== null;
@@ -25,7 +25,7 @@ export function GpuEmbedding({ status, options, jobs, onChanged }) {
   useEffect(() => {
     if (!downloading) return;
     let active = true;
-    const stop = pollVisible(
+    const stop = poll(
       () =>
         footnote("jobs").then((j) => {
           if (!active) return;
@@ -33,12 +33,13 @@ export function GpuEmbedding({ status, options, jobs, onChanged }) {
           if (job) setProgress({ done: job.done, total: job.total });
         }, () => {}),
       400,
+      { nativeVisible: true },
     );
     return () => {
       active = false;
       stop();
     };
-  }, [downloading]);
+  }, [downloading, poll]);
 
   if (!view.discrete) return null;
 

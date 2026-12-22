@@ -41,6 +41,36 @@ pub(super) fn corrupt_index_msg(
     )
 }
 
+#[cfg(windows)]
+fn retryable_meta_error(e: &std::io::Error) -> bool {
+    footnote_core::state::is_windows_sharing_or_lock_error(e)
+}
+
+#[cfg(all(test, windows))]
+mod retry_tests {
+    #[test]
+    fn sharing_and_lock_violations_are_retried() {
+        for code in [32, 33] {
+            let mut attempts = 0;
+            let result = super::retry_windows_delete_pending(
+                1,
+                (),
+                |()| {
+                    attempts += 1;
+                    if attempts == 1 {
+                        Err(((), std::io::Error::from_raw_os_error(code)))
+                    } else {
+                        Ok(())
+                    }
+                },
+                super::retryable_meta_error,
+            );
+            assert!(result.is_ok(), "error {code}: {result:?}");
+            assert_eq!(attempts, 2);
+        }
+    }
+}
+
 /// On Windows, `MoveFileExW` replacing an existing file can briefly fail with `STATUS_DELETE_PENDING`
 /// (`PermissionDenied`) or `NotFound` before the replacement entry settles; retry with yield then 1 ms sleep.
 #[cfg(windows)]
@@ -75,12 +105,7 @@ fn read_meta_bytes(meta: &Path) -> std::io::Result<Vec<u8>> {
             14,
             (),
             |()| fs::read(meta).map_err(|e| ((), e)),
-            |e| {
-                matches!(
-                    e.kind(),
-                    std::io::ErrorKind::NotFound | std::io::ErrorKind::PermissionDenied
-                )
-            },
+            |e| matches!(e.kind(), std::io::ErrorKind::NotFound) || retryable_meta_error(e),
         )
     }
     #[cfg(not(windows))]
@@ -170,7 +195,7 @@ fn write_meta_payload(dir: &Path, payload: &str) -> Result<()> {
             50,
             tmp.into_temp_path(),
             |temp_path| temp_path.persist(&target).map_err(|e| (e.path, e.error)),
-            |e| e.kind() == std::io::ErrorKind::PermissionDenied,
+            retryable_meta_error,
         )
         .with_context(|| format!("persist {}", target.display()))?;
     }
