@@ -1,37 +1,10 @@
 //! Lightweight comment stripping, string-literal scanning, and Rust syntax helpers.
 
+use crate::bridges::{
+    CommentOptions, CommentStyle, rust_char_literal_end, scan_first_string_literal,
+    strip_comments_with,
+};
 use std::borrow::Cow;
-
-fn rust_char_literal_end(s: &str, start: usize) -> Option<usize> {
-    let bytes = s.as_bytes();
-    if bytes.get(start) != Some(&b'\'') {
-        return None;
-    }
-    if bytes.get(start + 1) == Some(&b'\\') {
-        let mut i = start + 2;
-        let limit = (start + 16).min(bytes.len());
-        while i < limit {
-            if bytes[i] == b'\\' && i + 1 < bytes.len() {
-                i += 2;
-                continue;
-            }
-            if bytes[i] == b'\'' {
-                return Some(i + 1);
-            }
-            if bytes[i] == b'\n' {
-                return None;
-            }
-            i += 1;
-        }
-        return None;
-    }
-    let ch = s.get(start + 1..)?.chars().next()?;
-    if ch == '\'' || ch == '\\' || ch == '\n' {
-        return None;
-    }
-    let after = start + 1 + ch.len_utf8();
-    (bytes.get(after) == Some(&b'\'')).then_some(after + 1)
-}
 
 #[cfg_attr(
     not(test),
@@ -89,89 +62,22 @@ fn strip_comments_scan_lang(
     is_rust: bool,
     in_block: &mut bool,
 ) -> String {
-    if is_py {
-        let mut out = String::with_capacity(line.len());
-        let mut quote: Option<char> = None;
-        let mut escaped = false;
-        for ch in line.chars() {
-            if let Some(q) = quote {
-                out.push(ch);
-                if escaped {
-                    escaped = false;
-                } else if ch == '\\' {
-                    escaped = true;
-                } else if ch == q {
-                    quote = None;
-                }
-            } else if ch == '#' {
-                break;
-            } else {
-                if ch == '"' || ch == '\'' {
-                    quote = Some(ch);
-                }
-                out.push(ch);
-            }
-        }
-        return out;
-    }
-
-    let bytes = line.as_bytes();
-    let mut out = String::with_capacity(line.len());
-    let mut i = 0;
-    let mut quote: Option<u8> = None;
-    let mut escaped = false;
-    while i < bytes.len() {
-        if *in_block {
-            if i + 1 < bytes.len() && bytes[i] == b'*' && bytes[i + 1] == b'/' {
-                *in_block = false;
-                i += 2;
-            } else {
-                i += 1;
-            }
-            continue;
-        }
-        if let Some(q) = quote {
-            let b = bytes[i];
-            if escaped {
-                escaped = false;
-            } else if b == b'\\' {
-                escaped = true;
-            } else if b == q {
-                quote = None;
-            }
-            if let Some(ch) = line[i..].chars().next() {
-                out.push(ch);
-                i += ch.len_utf8();
-            } else {
-                break;
-            }
-            continue;
-        }
-        if is_sql && i + 1 < bytes.len() && bytes[i] == b'-' && bytes[i + 1] == b'-' {
-            break;
-        }
-        if !is_sql && i + 1 < bytes.len() && bytes[i] == b'/' && bytes[i + 1] == b'/' {
-            break;
-        }
-        if i + 1 < bytes.len() && bytes[i] == b'/' && bytes[i + 1] == b'*' {
-            *in_block = true;
-            i += 2;
-            continue;
-        }
-        if bytes[i] == b'"'
-            || bytes[i] == b'`'
-            || (bytes[i] == b'\'' && (!is_rust || rust_char_literal_end(line, i).is_some()))
-        {
-            quote = Some(bytes[i]);
-        }
-        if let Some(ch) = line[i..].chars().next() {
-            out.push(ch);
-            i += ch.len_utf8();
-        } else {
-            break;
-        }
-    }
-    out
+    let style = if is_py {
+        CommentStyle::Python
+    } else if is_sql {
+        CommentStyle::Sql
+    } else {
+        CommentStyle::C
+    };
+    strip_comments_with(
+        line,
+        CommentOptions {
+            style,
+            preserve_lines: false,
+            rust_char_literals: is_rust,
+        },
+        in_block,
+    )
 }
 
 pub(super) fn count_braces(line: &str) -> i32 {
@@ -274,28 +180,7 @@ pub(super) fn find_call_string_args<'a>(line: &'a str, needle: &str) -> Vec<&'a 
 }
 
 pub(super) fn first_string_literal(s: &str) -> Option<&str> {
-    let trimmed = s.trim_start();
-    // Allow optional Rust raw string `r"..."` or Python `f"..."`/`r"..."`/`b"..."`
-    let trimmed = trimmed
-        .strip_prefix("r\"")
-        .map(|r| (b'"', r))
-        .or_else(|| trimmed.strip_prefix('"').map(|r| (b'"', r)))
-        .or_else(|| trimmed.strip_prefix('\'').map(|r| (b'\'', r)))
-        .or_else(|| trimmed.strip_prefix('`').map(|r| (b'`', r)));
-    let (quote, rest) = trimmed?;
-    let bytes = rest.as_bytes();
-    let mut i = 0;
-    while i < bytes.len() {
-        if bytes[i] == b'\\' && i + 1 < bytes.len() {
-            i += 2;
-            continue;
-        }
-        if bytes[i] == quote {
-            return Some(&rest[..i]);
-        }
-        i += 1;
-    }
-    None
+    scan_first_string_literal(s, true, false)
 }
 
 pub(super) fn all_string_literals_in(s: &str, is_rust: bool) -> Vec<&str> {

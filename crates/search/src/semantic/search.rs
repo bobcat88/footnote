@@ -412,6 +412,20 @@ fn search_resolved_with_mode(
     recipes: &[ResolvedModel],
     mode: StrategyMode,
 ) -> Result<Value> {
+    search_resolved_with_mode_and_limit(c, q, limit, max_limit, f, recipes, mode, scan_limit())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn search_resolved_with_mode_and_limit(
+    c: &Connection,
+    q: &str,
+    limit: usize,
+    max_limit: usize,
+    f: &crate::records::Filters,
+    recipes: &[ResolvedModel],
+    mode: StrategyMode,
+    limit_cap: usize,
+) -> Result<Value> {
     check_request_with_max(q, limit, max_limit, recipes.len())?;
     check_recipes(c, recipes)?;
     let structured = f.has_record_filters();
@@ -421,18 +435,18 @@ fn search_resolved_with_mode(
     let only = visible.as_ref().or(f.only.as_ref());
 
     if mode == StrategyMode::Adaptive {
-        let limit_cap = scan_limit();
         let (total_vectors, has_rabitq) =
             adaptive_total_vectors(c, recipes.iter().map(|r| r.1.as_str()), limit_cap)?;
         let eligible_count = adaptive_eligible_count(c, structured, eligible.as_ref(), only)?;
-        let decision = select_dense_strategy(
+        let simd = CpuSimdCaps::detect();
+        let mut decision = select_dense_strategy(
             mode,
             &StrategyInputs {
                 total_vectors,
                 eligible_count,
                 model_count: recipes.len(),
                 scan_limit: limit_cap,
-                simd: CpuSimdCaps::detect(),
+                simd,
                 has_rabitq,
             },
         );
@@ -457,6 +471,31 @@ fn search_resolved_with_mode(
         let (dense, verified) = crate::metrics::timed!(
             "search.vectors",
             (|| -> Result<_> {
+                let mut warmed_rabitq = None;
+                if decision.strategy == DenseStrategy::LexicalShortlist
+                    && let Some(indices) = warm_adaptive_rabitq(c, recipes)
+                {
+                    let warmed_total = recipes
+                        .iter()
+                        .filter_map(|(_, id, _)| {
+                            super::cache::warm_rabitq_count(c, id).ok().flatten()
+                        })
+                        .max()
+                        .unwrap_or(total_vectors)
+                        .max(total_vectors);
+                    warmed_rabitq = Some(indices);
+                    decision = select_dense_strategy(
+                        mode,
+                        &StrategyInputs {
+                            total_vectors: warmed_total,
+                            eligible_count,
+                            model_count: recipes.len(),
+                            scan_limit: limit_cap,
+                            simd,
+                            has_rabitq: true,
+                        },
+                    );
+                }
                 match decision.strategy {
                     DenseStrategy::EmptySkip => Ok((
                         Dense {
@@ -484,9 +523,15 @@ fn search_resolved_with_mode(
                         dense_scores(c, recipes, &qvecs, &lex, true, keep, &z_weights)
                     }
                     DenseStrategy::RabitqRerank => Ok((
-                        Dense::shortlist_weighted_filtered(
-                            c, recipes, &qvecs, &lex, &z_weights, &keep, true,
-                        )?,
+                        if let Some(indices) = warmed_rabitq.as_deref() {
+                            Dense::shortlist_weighted_filtered_rabitq(
+                                c, recipes, &qvecs, &lex, &z_weights, &keep, indices,
+                            )?
+                        } else {
+                            Dense::shortlist_weighted_filtered(
+                                c, recipes, &qvecs, &lex, &z_weights, &keep, true,
+                            )?
+                        },
                         None,
                     )),
                     DenseStrategy::LexicalShortlist => Ok((
@@ -555,7 +600,7 @@ fn adaptive_total_vectors<'a>(
     for identity in identities {
         saw_model = true;
         let warm_rb = super::cache::warm_rabitq_count(c, identity)?;
-        if warm_rb.is_none() {
+        if warm_rb.is_none_or(|n| n == 0) {
             all_rabitq = false;
         }
         let count = if let Some(n) = warm_vector_count(c, identity)? {
@@ -584,6 +629,38 @@ fn adaptive_total_vectors<'a>(
         max_count = max_count.max(count);
     }
     Ok((max_count, saw_model && all_rabitq))
+}
+
+fn has_live_rabitq_vectors(c: &Connection, identity: &str) -> Result<bool> {
+    let has_corpus_tables = crate::store::table_exists(c, "chunks").unwrap_or(false)
+        && crate::store::table_exists(c, "sources").unwrap_or(false)
+        && crate::store::table_exists(c, "records").unwrap_or(false);
+    let sql = if has_corpus_tables {
+        "SELECT EXISTS(SELECT 1 FROM embeddings e WHERE e.model=?1 AND ((e.kind='chunk' AND EXISTS(SELECT 1 FROM chunks c JOIN sources s ON s.id=c.source_id WHERE c.id=e.id AND s.status='indexed')) OR (e.kind='record' AND EXISTS(SELECT 1 FROM records r WHERE r.id=e.id))))"
+    } else {
+        "SELECT EXISTS(SELECT 1 FROM embeddings WHERE model=?1)"
+    };
+    Ok(c.query_row(sql, [identity], |r| r.get(0))?)
+}
+
+/// Warm RaBitQ for every model when `Adaptive` exceeds `scan_limit` with a cold cache (#814).
+/// Returns `None` if any model has no live vectors or cannot be built, leaving `LexicalShortlist`.
+fn warm_adaptive_rabitq(
+    c: &Connection,
+    recipes: &[ResolvedModel],
+) -> Option<Vec<Arc<super::rabitq::RabitqIndex>>> {
+    if recipes.is_empty() {
+        return None;
+    }
+    let mut indices = Vec::with_capacity(recipes.len());
+    for (_, identity, _) in recipes {
+        if !has_live_rabitq_vectors(c, identity).unwrap_or(false) {
+            return None;
+        }
+        let idx = super::cache::rabitq_index(c, identity).ok()?;
+        indices.push(idx);
+    }
+    Some(indices)
 }
 
 fn live_record_count(c: &Connection) -> Result<usize> {
@@ -2151,6 +2228,302 @@ mod tests {
         assert_eq!(adaptive["with_vectors"], 0);
         assert_eq!(adaptive["results"], legacy["results"]);
         assert_eq!(adaptive["records"], legacy["records"]);
+    }
+
+    /// #814: on a cold cache over `FOOTNOTE_SCAN_LIMIT`, default `Adaptive` mode warms RaBitQ,
+    /// reports `rabitq_rerank` in `strategy` and `strategy_decision`, and recalls a semantic-only
+    /// match with zero keyword overlap (matching `LegacyThreshold`).
+    #[test]
+    fn adaptive_over_scan_limit_cold_cache_warms_rabitq_and_recalls_semantic_only_match() {
+        // Run in a child process so `FOOTNOTE_SCAN_LIMIT` cannot affect concurrent tests.
+        if std::env::var("FOOTNOTE_SCAN_LIMIT").as_deref() != Ok("2") {
+            let status = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", std::thread::current().name().unwrap()])
+                .env("FOOTNOTE_SCAN_LIMIT", "2")
+                .status()
+                .unwrap();
+            assert!(status.success());
+            return;
+        }
+        let _g = crate::CACHES.lock().unwrap_or_else(|e| e.into_inner());
+        let t = tempfile::tempdir().unwrap();
+        let (c, model) = corpus(t.path(), 5);
+        let recipes = [resolve(&model).unwrap()];
+        let id = recipes[0].1.clone();
+
+        // Add chunk 6 with zero keyword overlap with "quantum", aligned with query dim 1.
+        let (heading, text) = ("ZetaHeading", "unrelated vocabulary zeta");
+        c.execute(
+            "INSERT INTO sources(id,root,path,sha256,revision,status,extractor) VALUES(6,'','p6.md','h6',1,'indexed','md')",
+            [],
+        )
+        .unwrap();
+        c.execute(
+            "INSERT INTO chunks(id,source_id,heading,line,text) VALUES(6,6,?1,'1',?2)",
+            params![heading, text],
+        )
+        .unwrap();
+        let mut target_vec = vec![0.0; DIM];
+        target_vec[1] = 1.0;
+        c.execute(
+            "INSERT INTO embeddings VALUES(?1,'chunk',6,?2,?3)",
+            params![
+                &id,
+                chunk_vector_signature(heading, text),
+                quantize_vector(&target_vec)
+            ],
+        )
+        .unwrap();
+
+        // Cold cache: clear all resident matrices, RaBitQ indices, verified sets, and query vectors.
+        crate::semantic::unload();
+        assert_eq!(
+            crate::semantic::cache::warm_rabitq_count(&c, &id).unwrap(),
+            None
+        );
+        crate::semantic::pool::QUERY_VECTORS
+            .get_or_init(Default::default)
+            .lock()
+            .unwrap()
+            .push(((id.clone(), "quantum".to_string()), Arc::new(target_vec)));
+
+        let filters = crate::records::Filters::default();
+        let cold = search_resolved(&c, "quantum", 10, &filters, &recipes).unwrap();
+        let expected_reason = if CpuSimdCaps::detect() == CpuSimdCaps::Scalar {
+            "over_scan_limit_rabitq_rerank_scalar"
+        } else {
+            "over_scan_limit_rabitq_rerank"
+        };
+        assert_eq!(cold["strategy"], "rabitq_rerank", "{cold}");
+        assert_eq!(cold["strategy_decision"]["strategy"], "rabitq_rerank");
+        assert_eq!(cold["strategy_decision"]["reason"], expected_reason);
+        assert_eq!(
+            ids(&cold).first().copied(),
+            Some(6),
+            "zero-keyword-overlap semantic match must be recalled: {cold}"
+        );
+        assert_eq!(
+            crate::semantic::cache::warm_rabitq_count(&c, &id).unwrap(),
+            Some(6),
+            "RaBitQ cache must be warm after Adaptive cold search"
+        );
+
+        // Subsequent warm query uses the cached RaBitQ index and produces identical results.
+        let warm = search_resolved(&c, "quantum", 10, &filters, &recipes).unwrap();
+        assert_eq!(warm["strategy"], "rabitq_rerank");
+        assert_eq!(warm["strategy_decision"], cold["strategy_decision"]);
+        assert_eq!(warm["results"], cold["results"]);
+
+        // Recall matches LegacyThreshold on the same zero-keyword-overlap query.
+        let legacy = search_resolved_with_mode(
+            &c,
+            "quantum",
+            10,
+            20,
+            &filters,
+            &recipes,
+            StrategyMode::LegacyThreshold,
+        )
+        .unwrap();
+        assert_eq!(legacy["results"], cold["results"]);
+    }
+
+    /// #814: `Adaptive` never warms RaBitQ for `EmptySkip`, `EligibleDirectScan`, or `ExactInt8Scan`,
+    /// preserves private chunk exclusion under warmed `RabitqRerank`, and stays cleanly on
+    /// `LexicalShortlist` when RaBitQ cannot be built (corrupt vector) or has no live vectors.
+    #[test]
+    fn adaptive_rabitq_warm_respects_strategy_guards_privacy_and_fallback() {
+        let _g = crate::CACHES.lock().unwrap_or_else(|e| e.into_inner());
+        let t = tempfile::tempdir().unwrap();
+        let (c, model) = corpus(t.path(), 5);
+        let recipes = [resolve(&model).unwrap()];
+        let id = recipes[0].1.clone();
+
+        let seed_query = |q: &str, axis: usize| {
+            let mut v = vec![0.0; DIM];
+            v[axis] = 1.0;
+            crate::semantic::pool::QUERY_VECTORS
+                .get_or_init(Default::default)
+                .lock()
+                .unwrap()
+                .push(((id.clone(), q.to_string()), Arc::new(v)));
+        };
+
+        // 1. EmptySkip, EligibleDirectScan (over limit), and ExactInt8Scan (within limit) do NOT warm RaBitQ.
+        crate::semantic::unload();
+        seed_query("alpha", 0);
+        let empty = search_resolved_with_mode_and_limit(
+            &c,
+            "alpha",
+            10,
+            20,
+            &crate::records::Filters {
+                only: Some(HashSet::new()),
+                ..Default::default()
+            },
+            &recipes,
+            StrategyMode::Adaptive,
+            2,
+        )
+        .unwrap();
+        assert_eq!(empty["strategy"], "empty_skip");
+        assert_eq!(
+            crate::semantic::cache::warm_rabitq_count(&c, &id).unwrap(),
+            None
+        );
+
+        let direct = search_resolved_with_mode_and_limit(
+            &c,
+            "alpha",
+            10,
+            20,
+            &crate::records::Filters {
+                only: Some(HashSet::from([1])),
+                ..Default::default()
+            },
+            &recipes,
+            StrategyMode::Adaptive,
+            2,
+        )
+        .unwrap();
+        assert_eq!(direct["strategy"], "eligible_direct_scan");
+        assert_eq!(
+            crate::semantic::cache::warm_rabitq_count(&c, &id).unwrap(),
+            None
+        );
+
+        let exact = search_resolved_with_mode_and_limit(
+            &c,
+            "alpha",
+            10,
+            20,
+            &crate::records::Filters::default(),
+            &recipes,
+            StrategyMode::Adaptive,
+            100,
+        )
+        .unwrap();
+        assert_eq!(exact["strategy"], "exact_int8_scan");
+        assert_eq!(
+            crate::semantic::cache::warm_rabitq_count(&c, &id).unwrap(),
+            None
+        );
+
+        // 2. Private chunk aligned with query vector must never leak under warmed RabitqRerank.
+        c.execute(
+            "INSERT INTO sources(id,root,path,sha256,revision,status,extractor) VALUES(6,'','p6.md','h6',1,'indexed','md')",
+            [],
+        )
+        .unwrap();
+        c.execute(
+            "INSERT INTO memories(source_id,kind,scope,observed_at) VALUES(6,'fact','personal','2026-01-01')",
+            [],
+        )
+        .unwrap();
+        c.execute(
+            "INSERT INTO chunks(id,source_id,heading,line,text) VALUES(6,6,'Priv','1','secret private zeta')",
+            [],
+        )
+        .unwrap();
+        let mut priv_vec = vec![0.0; DIM];
+        priv_vec[2] = 1.0;
+        c.execute(
+            "INSERT INTO embeddings VALUES(?1,'chunk',6,?2,?3)",
+            params![
+                &id,
+                chunk_vector_signature("Priv", "secret private zeta"),
+                quantize_vector(&priv_vec)
+            ],
+        )
+        .unwrap();
+        crate::semantic::unload();
+        seed_query("quantum", 2);
+        let priv_res = search_resolved_with_mode_and_limit(
+            &c,
+            "quantum",
+            10,
+            20,
+            &crate::records::Filters::default(),
+            &recipes,
+            StrategyMode::Adaptive,
+            2,
+        )
+        .unwrap();
+        assert_eq!(priv_res["strategy"], "rabitq_rerank");
+        assert!(
+            !ids(&priv_res).contains(&6),
+            "private chunk must never leak under warmed RaBitQ: {priv_res}"
+        );
+
+        // 3. Corrupt vector prevents RaBitQ build -> cleanly stays on LexicalShortlist.
+        c.execute(
+            "INSERT INTO sources(id,root,path,sha256,revision,status,extractor) VALUES(7,'','p7.md','h7',1,'indexed','md')",
+            [],
+        )
+        .unwrap();
+        c.execute(
+            "INSERT INTO chunks(id,source_id,heading,line,text) VALUES(7,7,'Bad','1','corrupt vector only')",
+            [],
+        )
+        .unwrap();
+        c.execute(
+            "INSERT INTO embeddings VALUES(?1,'chunk',7,'sig',X'00')",
+            [&id],
+        )
+        .unwrap();
+        crate::semantic::unload();
+        seed_query("alpha", 0);
+        let fallback = search_resolved_with_mode_and_limit(
+            &c,
+            "alpha",
+            10,
+            20,
+            &crate::records::Filters::default(),
+            &recipes,
+            StrategyMode::Adaptive,
+            2,
+        )
+        .unwrap();
+        assert_eq!(fallback["strategy"], "lexical_shortlist", "{fallback}");
+        assert_eq!(
+            fallback["strategy_decision"]["strategy"],
+            "lexical_shortlist"
+        );
+        assert_eq!(
+            crate::semantic::cache::warm_rabitq_count(&c, &id).unwrap(),
+            None
+        );
+        assert!(
+            !ids(&fallback).is_empty(),
+            "lexical hits must still be returned on RaBitQ fallback"
+        );
+
+        // 4. Empty live RaBitQ (all sources non-indexed) -> cleanly stays on LexicalShortlist.
+        c.execute("DELETE FROM embeddings WHERE id=7", []).unwrap();
+        c.execute("UPDATE sources SET status='superseded'", [])
+            .unwrap();
+        crate::semantic::unload();
+        seed_query("alpha", 0);
+        let empty_live = search_resolved_with_mode_and_limit(
+            &c,
+            "alpha",
+            10,
+            20,
+            &crate::records::Filters::default(),
+            &recipes,
+            StrategyMode::Adaptive,
+            2,
+        )
+        .unwrap();
+        assert_eq!(empty_live["strategy"], "lexical_shortlist", "{empty_live}");
+        assert_eq!(
+            empty_live["strategy_decision"]["strategy"],
+            "lexical_shortlist"
+        );
+        assert_eq!(
+            crate::semantic::cache::warm_rabitq_count(&c, &id).unwrap(),
+            None
+        );
     }
 
     /// Release benchmark for #734 comparing dense retrieval strategies across corpus sizes

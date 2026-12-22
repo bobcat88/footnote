@@ -531,6 +531,44 @@ def refresh_local_installed_plugins(
     return refreshed
 
 
+def _find_gguf_out_dirs(build_roots: Sequence[Path]) -> tuple[Path | None, Path | None, Path | None]:
+    """Return `(backends_dir, bin_dir, vulkan_src)` from the first build root with llama.cpp output."""
+    for build_root in build_roots:
+        if not build_root.is_dir():
+            continue
+        backend_dirs = sorted(
+            (p for p in build_root.glob("**/out/backends") if p.is_dir()),
+            key=lambda p: p.stat().st_mtime,
+        )
+        if backend_dirs:
+            backends_dir = backend_dirs[-1]
+            bin_dir = backends_dir.parent / "bin"
+            vk_src = next(
+                (
+                    p
+                    for p in (backends_dir / "ggml-vulkan.dll", bin_dir / "ggml-vulkan.dll")
+                    if p.is_file()
+                ),
+                None,
+            )
+            return backends_dir, bin_dir, vk_src
+    for build_root in build_roots:
+        if not build_root.is_dir():
+            continue
+        vk_candidates = sorted(
+            (p for p in build_root.rglob("ggml-vulkan.dll") if p.is_file()),
+            key=lambda p: p.stat().st_mtime,
+        )
+        if vk_candidates:
+            vk_src = vk_candidates[-1]
+            if vk_src.parent.name == "backends":
+                return vk_src.parent, vk_src.parent.parent / "bin", vk_src
+            if vk_src.parent.name == "bin":
+                return vk_src.parent.parent / "backends", vk_src.parent, vk_src
+            return vk_src.parent, vk_src.parent, vk_src
+    return None, None, None
+
+
 def build_artifacts(
     root: Path,
     version: str,
@@ -578,10 +616,12 @@ def build_artifacts(
 
     built: list[Path] = []
     vulkan_dll: Path | None = None
+    gguf_built = False
     gguf_manifest = root / "crates" / "gguf-runtime" / "Cargo.toml"
     if gguf_manifest.is_file():
         has_vulkan = bool(os.environ.get("VULKAN_SDK") or which_fn("glslc"))
         has_ninja = os.name == "nt" and has_vulkan and bool(which_fn("ninja") or which_fn("ninja.exe"))
+        cpu_only_fallback = False
         gguf_target = _gguf_target_dir(root)
         gguf_base_cmd = [
             "cargo",
@@ -622,6 +662,7 @@ def build_artifacts(
                     "retrying CPU-only (--allow-missing-plugins)",
                     file=sys.stderr,
                 )
+                cpu_only_fallback = True
                 _run(gguf_base_cmd, cwd=root, env=gguf_env, runner=runner)
             gguf_src = next(
                 (
@@ -642,6 +683,7 @@ def build_artifacts(
                 gguf_direct = _copy_if_exists(gguf_src, out_dir)
                 if gguf_direct:
                     built.append(gguf_direct)
+                gguf_built = True
             build_roots = list(
                 dict.fromkeys(
                     [
@@ -651,37 +693,23 @@ def build_artifacts(
                     ]
                 )
             )
-            backends_dir: Path | None = None
-            for build_root in build_roots:
-                if not build_root.is_dir():
-                    continue
-                for candidate in build_root.rglob("ggml-vulkan.dll"):
-                    vulkan_dll = _copy_if_exists(candidate, out_dir)
-                    if vulkan_dll:
-                        built.append(vulkan_dll)
-                    backends_dir = candidate.parent
-                    break
-                if backends_dir is not None:
-                    break
-            if backends_dir is None:
-                for build_root in build_roots:
-                    if not build_root.is_dir():
-                        continue
-                    for candidate in build_root.rglob("ggml-cpu-*.dll"):
-                        backends_dir = candidate.parent
-                        break
-                    if backends_dir is not None:
-                        break
-            if backends_dir is not None:
-                bin_dir = backends_dir.parent / "bin"
+            backends_dir, bin_dir, vk_src = _find_gguf_out_dirs(build_roots)
+            if vk_src is not None and has_vulkan and not cpu_only_fallback:
+                vulkan_dll = _copy_if_exists(vk_src, out_dir)
+                if vulkan_dll:
+                    built.append(vulkan_dll)
+            if bin_dir is not None and bin_dir.is_dir():
                 for dll_name in ("llama.dll", "ggml.dll", "ggml-base.dll"):
                     copied_dll = _copy_if_exists(bin_dir / dll_name, out_dir)
                     if copied_dll:
                         built.append(copied_dll)
+                        gguf_built = True
+            if backends_dir is not None and backends_dir.is_dir():
                 for cpu_dll in sorted(backends_dir.glob("ggml-cpu-*.dll")):
                     copied_cpu = _copy_if_exists(cpu_dll, out_dir)
                     if copied_cpu:
                         built.append(copied_cpu)
+                        gguf_built = True
         except ReleaseError as err:
             if not allow_missing_plugins:
                 raise ReleaseError(
@@ -720,6 +748,8 @@ def build_artifacts(
     if vulkan_dll is not None:
         engine_cmd.extend(["--features", "gpu-module"])
         engine_env["FOOTNOTE_PLUGIN_PINNED_SHA256_GPU_VULKAN"] = file_sha256(vulkan_dll)
+    elif gguf_built:
+        engine_cmd.extend(["--features", "llama"])
     _run(engine_cmd, cwd=root, env=engine_env, runner=runner)
 
     engine_exe = release_dir / "footnote.exe"
@@ -1332,6 +1362,8 @@ def main(argv: Sequence[str] | None = None) -> int:
 
         if args.skip_build:
             print("skipping build (--skip-build)")
+            if not args.no_plugins:
+                collect_local_plugin_dlls(out_dir, dry_run=args.dry_run)
         else:
             build_artifacts(
                 ROOT,
@@ -1342,9 +1374,6 @@ def main(argv: Sequence[str] | None = None) -> int:
                 smoke_test=args.smoke_test,
                 install_local_after=args.install_local,
             )
-
-        if not args.no_plugins:
-            collect_local_plugin_dlls(out_dir, dry_run=args.dry_run)
 
         assets = package_and_sign(ROOT, version, out_dir, args.key_file, dry_run=args.dry_run)
 

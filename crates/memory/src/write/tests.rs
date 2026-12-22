@@ -3005,4 +3005,606 @@ mod async_embed_tests {
         assert!(hints_a.iter().any(|h| h["id"].as_i64() == Some(peer_b)));
         assert!(hints_b.iter().any(|h| h["id"].as_i64() == Some(peer_a)));
     }
+
+    #[test]
+    fn enrichment_fault_recurrence_write_retries_and_persists_once() {
+        let (_dir, mut c) = test_db();
+        let model = "m-rec-fault".to_string();
+        let cfg = AsyncEmbedConfig {
+            max_attempts: 3,
+            base_backoff_secs: 2,
+            max_backoff_secs: 60,
+            batch_limit: 16,
+            ..AsyncEmbedConfig::default()
+        };
+
+        let existing_fix = save_one(
+            &mut c,
+            "Baseline fix for recurrence write fault test.",
+            "fix",
+            "alpha",
+            "2026-12-20",
+            Some("seed-rec-fault"),
+        );
+        seed_chunk_vector(&c, &model, existing_fix, &unit_with_cosine(1.0));
+
+        let incoming_fix = save_one(
+            &mut c,
+            "Incoming fix that hits recurrence write fault after embedding.",
+            "fix",
+            "alpha",
+            "2026-12-22",
+            Some("sess-rec-fault"),
+        );
+        enqueue_async_embeds(
+            &mut c,
+            &[incoming_fix],
+            std::slice::from_ref(&model),
+            "rec-fault-batch",
+            &HashSet::from([incoming_fix]),
+            cfg,
+            1_000,
+        )
+        .unwrap();
+
+        // Create memory_recurrences and inject a write failure AFTER vector creation.
+        crate::recurrence::record_recurrence(&mut c, existing_fix, "seed-rec-fault", "seed")
+            .unwrap();
+        c.execute_batch(
+            "CREATE TRIGGER fail_recurrence_write
+             BEFORE INSERT ON memory_recurrences
+             WHEN NEW.session_id = 'sess-rec-fault'
+             BEGIN
+                 SELECT RAISE(ABORT, 'injected recurrence write error');
+             END;",
+        )
+        .unwrap();
+
+        let d1 = drain_async_embed_queue(&mut c, cfg, 1_000, |conn, id, mid| {
+            seed_chunk_vector(conn, mid, id, &unit_with_cosine(1.0));
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(d1.claimed, 1);
+        assert_eq!(d1.completed, 0);
+        assert_eq!(d1.retried, 1);
+        assert_eq!(d1.failed, 0);
+        assert!(d1.hints_by_chunk.is_empty());
+        assert_eq!(d1.recurrences_recorded, 0);
+
+        // Vector exists, yet job must NOT be completed and hints/recurrences must not be persisted.
+        let vec_count: i64 = c
+            .query_row(
+                "SELECT COUNT(*) FROM embeddings WHERE model = ?1 AND kind = 'chunk' AND id = ?2",
+                params![model, incoming_fix],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(vec_count, 1);
+        let (status, attempts, last_error): (String, i64, Option<String>) = c
+            .query_row(
+                "SELECT status, attempts, last_error FROM async_embed_queue WHERE chunk_id = ?1",
+                [incoming_fix],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )
+            .unwrap();
+        assert_eq!(status, "pending");
+        assert_eq!(attempts, 1);
+        assert!(
+            last_error
+                .as_deref()
+                .unwrap_or("")
+                .contains("injected recurrence write error")
+        );
+        assert!(persisted_async_hints(&c, incoming_fix).unwrap().is_none());
+        let existing_src = source_of(&c, existing_fix);
+        assert!(
+            !recurrence_rows(&c)
+                .iter()
+                .any(|(src, sess, _)| *src == existing_src && sess == "sess-rec-fault")
+        );
+
+        // Clear fault and drain after backoff: enrichment succeeds and persists exactly once.
+        c.execute_batch("DROP TRIGGER fail_recurrence_write;")
+            .unwrap();
+        let d2 = drain_async_embed_queue(&mut c, cfg, 1_002, |conn, id, mid| {
+            seed_chunk_vector(conn, mid, id, &unit_with_cosine(1.0));
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(d2.claimed, 1);
+        assert_eq!(d2.completed, 1);
+        assert_eq!(d2.retried, 0);
+        assert_eq!(d2.recurrences_recorded, 1);
+        let hints = persisted_async_hints(&c, incoming_fix).unwrap().unwrap();
+        assert!(hints.iter().any(|h| h["id"].as_i64() == Some(existing_fix)));
+        let matching_recs: Vec<_> = recurrence_rows(&c)
+            .into_iter()
+            .filter(|(src, sess, sig)| {
+                *src == existing_src && sess == "sess-rec-fault" && sig == "possible_supersedes"
+            })
+            .collect();
+        assert_eq!(matching_recs.len(), 1);
+
+        // Subsequent drain is a no-op and keeps recurrence count at 1.
+        let d3 = drain_async_embed_queue(&mut c, cfg, 1_010, |_, _, _| Ok(())).unwrap();
+        assert_eq!(d3.claimed, 0);
+        let matching_recs_after: Vec<_> = recurrence_rows(&c)
+            .into_iter()
+            .filter(|(src, sess, _)| *src == existing_src && sess == "sess-rec-fault")
+            .collect();
+        assert_eq!(matching_recs_after.len(), 1);
+    }
+
+    #[test]
+    fn enrichment_fault_possible_supersedes_read_retries_and_persists_once() {
+        let (_dir, mut c) = test_db();
+        let model = "m-read-fault".to_string();
+        let cfg = AsyncEmbedConfig {
+            max_attempts: 3,
+            base_backoff_secs: 2,
+            max_backoff_secs: 60,
+            batch_limit: 16,
+            ..AsyncEmbedConfig::default()
+        };
+
+        let existing_fix = save_one(
+            &mut c,
+            "Baseline fix for read-side enrichment fault test.",
+            "fix",
+            "alpha",
+            "2026-12-20",
+            Some("seed-read-fault"),
+        );
+        seed_chunk_vector(&c, &model, existing_fix, &unit_with_cosine(1.0));
+
+        let incoming_fix = save_one(
+            &mut c,
+            "Incoming fix hitting possible_supersedes read error after vector creation.",
+            "fix",
+            "alpha",
+            "2026-12-22",
+            Some("sess-read-fault"),
+        );
+        enqueue_async_embeds(
+            &mut c,
+            &[incoming_fix],
+            std::slice::from_ref(&model),
+            "read-fault-batch",
+            &HashSet::from([incoming_fix]),
+            cfg,
+            2_000,
+        )
+        .unwrap();
+
+        // Inject a read-side failure in `possible_supersedes_inner` (`same_scope_candidates` queries
+        // `memory_tags` when the table exists; missing columns make SQLite return an error).
+        c.execute_batch(
+            "DROP TABLE IF EXISTS memory_tags; CREATE TABLE memory_tags(broken INTEGER);",
+        )
+        .unwrap();
+
+        let d1 = drain_async_embed_queue(&mut c, cfg, 2_000, |conn, id, mid| {
+            seed_chunk_vector(conn, mid, id, &unit_with_cosine(1.0));
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(d1.claimed, 1);
+        assert_eq!(d1.completed, 0);
+        assert_eq!(d1.retried, 1);
+        assert_eq!(d1.failed, 0);
+        assert!(d1.hints_by_chunk.is_empty());
+        assert_eq!(d1.recurrences_recorded, 0);
+
+        let vec_count: i64 = c
+            .query_row(
+                "SELECT COUNT(*) FROM embeddings WHERE model = ?1 AND kind = 'chunk' AND id = ?2",
+                params![model, incoming_fix],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(vec_count, 1);
+        let (status, attempts, last_error): (String, i64, Option<String>) = c
+            .query_row(
+                "SELECT status, attempts, last_error FROM async_embed_queue WHERE chunk_id = ?1",
+                [incoming_fix],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )
+            .unwrap();
+        assert_eq!(status, "pending");
+        assert_eq!(attempts, 1);
+        assert!(last_error.is_some());
+        assert!(persisted_async_hints(&c, incoming_fix).unwrap().is_none());
+        assert!(recurrence_rows(&c).is_empty());
+
+        // Clear read-side fault and retry: job completes and persists hints + recurrence once.
+        c.execute_batch("DROP TABLE memory_tags;").unwrap();
+        let d2 = drain_async_embed_queue(&mut c, cfg, 2_002, |conn, id, mid| {
+            seed_chunk_vector(conn, mid, id, &unit_with_cosine(1.0));
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(d2.claimed, 1);
+        assert_eq!(d2.completed, 1);
+        assert_eq!(d2.retried, 0);
+        assert_eq!(d2.recurrences_recorded, 1);
+        let hints = persisted_async_hints(&c, incoming_fix).unwrap().unwrap();
+        assert!(hints.iter().any(|h| h["id"].as_i64() == Some(existing_fix)));
+        let existing_src = source_of(&c, existing_fix);
+        assert_eq!(
+            recurrence_rows(&c),
+            vec![(
+                existing_src,
+                "sess-read-fault".to_string(),
+                "possible_supersedes".to_string()
+            )]
+        );
+    }
+
+    #[test]
+    fn enrichment_fault_malformed_exclude_ids_json_does_not_mark_completed() {
+        let (_dir, mut c) = test_db();
+        let model = "m-excl-fault".to_string();
+        let cfg = AsyncEmbedConfig {
+            max_attempts: 3,
+            base_backoff_secs: 2,
+            max_backoff_secs: 60,
+            batch_limit: 16,
+            ..AsyncEmbedConfig::default()
+        };
+
+        let existing_fix = save_one(
+            &mut c,
+            "Baseline fix for malformed exclude_ids_json test.",
+            "fix",
+            "alpha",
+            "2026-12-20",
+            Some("seed-excl"),
+        );
+        seed_chunk_vector(&c, &model, existing_fix, &unit_with_cosine(1.0));
+
+        let incoming_fix = save_one(
+            &mut c,
+            "Incoming fix with malformed exclude_ids_json.",
+            "fix",
+            "alpha",
+            "2026-12-22",
+            Some("sess-excl"),
+        );
+        enqueue_async_embeds(
+            &mut c,
+            &[incoming_fix],
+            std::slice::from_ref(&model),
+            "excl-fault-batch",
+            &HashSet::from([incoming_fix]),
+            cfg,
+            3_000,
+        )
+        .unwrap();
+        c.execute(
+            "UPDATE async_embed_queue SET exclude_ids_json = '{not-an-array' WHERE chunk_id = ?1",
+            [incoming_fix],
+        )
+        .unwrap();
+
+        let d1 = drain_async_embed_queue(&mut c, cfg, 3_000, |conn, id, mid| {
+            seed_chunk_vector(conn, mid, id, &unit_with_cosine(1.0));
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(d1.claimed, 1);
+        assert_eq!(d1.completed, 0);
+        assert_eq!(d1.retried, 1);
+        assert!(persisted_async_hints(&c, incoming_fix).unwrap().is_none());
+        let (status, last_error): (String, Option<String>) = c
+            .query_row(
+                "SELECT status, last_error FROM async_embed_queue WHERE chunk_id = ?1",
+                [incoming_fix],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!(status, "pending");
+        assert!(
+            last_error
+                .as_deref()
+                .unwrap_or("")
+                .contains("invalid exclude_ids_json")
+        );
+
+        // Repair exclude_ids_json and retry.
+        c.execute(
+            "UPDATE async_embed_queue SET exclude_ids_json = ?2 WHERE chunk_id = ?1",
+            params![incoming_fix, format!("[{incoming_fix}]")],
+        )
+        .unwrap();
+        let d2 = drain_async_embed_queue(&mut c, cfg, 3_002, |conn, id, mid| {
+            seed_chunk_vector(conn, mid, id, &unit_with_cosine(1.0));
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(d2.claimed, 1);
+        assert_eq!(d2.completed, 1);
+        assert_eq!(d2.recurrences_recorded, 1);
+        assert!(persisted_async_hints(&c, incoming_fix).unwrap().is_some());
+    }
+
+    #[test]
+    fn enrichment_fault_multimodel_sibling_backfill_rolls_back_and_recovers_once() {
+        let (_dir, mut c) = test_db();
+        let models = vec!["m-sib-1".to_string(), "m-sib-2".to_string()];
+        let cfg = AsyncEmbedConfig {
+            max_attempts: 3,
+            base_backoff_secs: 2,
+            max_backoff_secs: 60,
+            batch_limit: 16,
+            ..AsyncEmbedConfig::default()
+        };
+
+        let existing_fix = save_one(
+            &mut c,
+            "Baseline fix for multi-model sibling backfill fault.",
+            "fix",
+            "alpha",
+            "2026-12-20",
+            Some("seed-sib"),
+        );
+        for m in &models {
+            seed_chunk_vector(&c, m, existing_fix, &unit_with_cosine(1.0));
+        }
+
+        let incoming_fix = save_one(
+            &mut c,
+            "Incoming fix with two models testing sibling backfill rollback.",
+            "fix",
+            "alpha",
+            "2026-12-22",
+            Some("sess-sib"),
+        );
+        enqueue_async_embeds(
+            &mut c,
+            &[incoming_fix],
+            &models,
+            "sib-batch",
+            &HashSet::from([incoming_fix]),
+            cfg,
+            4_000,
+        )
+        .unwrap();
+
+        // Drain first model only.
+        let d_first = drain_async_embed_queue_for_models(
+            &mut c,
+            Some(&["m-sib-1"]),
+            cfg,
+            4_000,
+            |conn, id, mid| {
+                seed_chunk_vector(conn, mid, id, &unit_with_cosine(1.0));
+                Ok(())
+            },
+        )
+        .unwrap();
+        assert_eq!(d_first.completed, 1);
+        assert!(d_first.hints_by_chunk.is_empty());
+
+        // Inject failure on the sibling hints_json backfill UPDATE for m-sib-1.
+        c.execute_batch(
+            "CREATE TRIGGER fail_sibling_hints_backfill
+             BEFORE UPDATE OF hints_json ON async_embed_queue
+             WHEN OLD.model_identity = 'm-sib-1' AND NEW.hints_json IS NOT NULL
+             BEGIN
+                 SELECT RAISE(ABORT, 'injected sibling backfill error');
+             END;",
+        )
+        .unwrap();
+
+        let d_fail = drain_async_embed_queue_for_models(
+            &mut c,
+            Some(&["m-sib-2"]),
+            cfg,
+            4_000,
+            |conn, id, mid| {
+                seed_chunk_vector(conn, mid, id, &unit_with_cosine(1.0));
+                Ok(())
+            },
+        )
+        .unwrap();
+        assert_eq!(d_fail.claimed, 1);
+        assert_eq!(d_fail.completed, 0);
+        assert_eq!(d_fail.retried, 1);
+        assert_eq!(d_fail.recurrences_recorded, 0);
+        // Savepoint rolled back both m-sib-2 completion and recurrence insert.
+        let (st2, err2): (String, Option<String>) = c
+            .query_row(
+                "SELECT status, last_error FROM async_embed_queue WHERE chunk_id = ?1 AND model_identity = 'm-sib-2'",
+                [incoming_fix],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!(st2, "pending");
+        assert!(
+            err2.as_deref()
+                .unwrap_or("")
+                .contains("injected sibling backfill error")
+        );
+        assert!(persisted_async_hints(&c, incoming_fix).unwrap().is_none());
+        assert!(recurrence_rows(&c).is_empty());
+
+        // Drop trigger and retry m-sib-2: both siblings get hints_json and recurrence persists once.
+        c.execute_batch("DROP TRIGGER fail_sibling_hints_backfill;")
+            .unwrap();
+        let d_ok = drain_async_embed_queue_for_models(
+            &mut c,
+            Some(&["m-sib-2"]),
+            cfg,
+            4_002,
+            |conn, id, mid| {
+                seed_chunk_vector(conn, mid, id, &unit_with_cosine(1.0));
+                Ok(())
+            },
+        )
+        .unwrap();
+        assert_eq!(d_ok.claimed, 1);
+        assert_eq!(d_ok.completed, 1);
+        assert_eq!(d_ok.recurrences_recorded, 1);
+        let hints_both: Vec<Option<String>> = c
+            .prepare(
+                "SELECT hints_json FROM async_embed_queue WHERE chunk_id = ?1 ORDER BY model_identity",
+            )
+            .unwrap()
+            .query_map([incoming_fix], |r| r.get(0))
+            .unwrap()
+            .collect::<rusqlite::Result<_>>()
+            .unwrap();
+        assert_eq!(hints_both.len(), 2);
+        assert!(hints_both.iter().all(Option::is_some));
+        let existing_src = source_of(&c, existing_fix);
+        assert_eq!(
+            recurrence_rows(&c),
+            vec![(
+                existing_src,
+                "sess-sib".to_string(),
+                "possible_supersedes".to_string()
+            )]
+        );
+    }
+
+    #[test]
+    fn model_scoped_claim_drains_configured_model_and_preserves_unconfigured() {
+        let (dir, mut c) = test_db();
+        let (model_a_dir, model_a_id) = write_dummy_model(dir.path(), "configured-a");
+        let (_model_b_dir, model_b_id) = write_dummy_model(dir.path(), "explicit-b");
+        assert_ne!(model_a_id, model_b_id);
+
+        let chunk_a = save_one(
+            &mut c,
+            "Memory saved with configured model A.",
+            "fact",
+            "alpha",
+            "2026-12-22",
+            None,
+        );
+        let chunk_b = save_one(
+            &mut c,
+            "Memory saved with explicit model B absent from drainer list.",
+            "fact",
+            "alpha",
+            "2026-12-22",
+            None,
+        );
+        let cfg = AsyncEmbedConfig::default();
+        enqueue_async_embeds(
+            &mut c,
+            &[chunk_a],
+            std::slice::from_ref(&model_a_id),
+            "batch-a",
+            &HashSet::from([chunk_a]),
+            cfg,
+            1_000,
+        )
+        .unwrap();
+        enqueue_async_embeds(
+            &mut c,
+            &[chunk_b],
+            std::slice::from_ref(&model_b_id),
+            "batch-b",
+            &HashSet::from([chunk_b]),
+            cfg,
+            1_000,
+        )
+        .unwrap();
+
+        // Empty resolved model list must claim and burn nothing.
+        let empty = drain_async_embed_queue_with_resolved_models(&mut c, &[], cfg, 1_000).unwrap();
+        assert_eq!(empty.claimed, 0);
+        assert_eq!(empty.failed, 0);
+        assert_eq!(empty.retried, 0);
+
+        assert!(has_pending_async_embeds_for_models(&c, &[model_a_id.as_str()]).unwrap());
+        assert!(has_pending_async_embeds_for_models(&c, &[model_b_id.as_str()]).unwrap());
+        assert!(!has_pending_async_embeds_for_models(&c, &[]).unwrap());
+        assert!(!has_failed_async_embeds_for_models(&c, &[model_a_id.as_str()]).unwrap());
+        assert_eq!(
+            next_async_embed_wake_at_for_models(&c, &[model_a_id.as_str()], 300).unwrap(),
+            Some(0)
+        );
+        assert_eq!(
+            next_async_embed_wake_at_for_models(&c, &[], 300).unwrap(),
+            None
+        );
+
+        // Drain only model A: model A completes while model B remains pending with attempts == 0.
+        let d_a = drain_async_embed_queue_for_models(
+            &mut c,
+            Some(&[model_a_id.as_str()]),
+            cfg,
+            1_000,
+            |conn, id, mid| {
+                assert_eq!(mid, model_a_id);
+                seed_chunk_vector(conn, mid, id, &unit_with_cosine(1.0));
+                Ok(())
+            },
+        )
+        .unwrap();
+        assert_eq!(d_a.claimed, 1);
+        assert_eq!(d_a.completed, 1);
+        assert_eq!(d_a.retried, 0);
+        assert_eq!(d_a.failed, 0);
+
+        let (st_a, att_a): (String, i64) = c
+            .query_row(
+                "SELECT status, attempts FROM async_embed_queue WHERE chunk_id = ?1 AND model_identity = ?2",
+                params![chunk_a, model_a_id],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!((st_a.as_str(), att_a), ("completed", 1));
+
+        let (st_b, att_b, err_b): (String, i64, Option<String>) = c
+            .query_row(
+                "SELECT status, attempts, last_error FROM async_embed_queue WHERE chunk_id = ?1 AND model_identity = ?2",
+                params![chunk_b, model_b_id],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )
+            .unwrap();
+        assert_eq!((st_b.as_str(), att_b, err_b), ("pending", 0, None));
+
+        // Scoped checks for model A now report idle (no spin), while model B still reports pending.
+        assert!(!has_pending_async_embeds_for_models(&c, &[model_a_id.as_str()]).unwrap());
+        assert_eq!(
+            next_async_embed_wake_at_for_models(&c, &[model_a_id.as_str()], 300).unwrap(),
+            None
+        );
+        assert!(has_pending_async_embeds_for_models(&c, &[model_b_id.as_str()]).unwrap());
+        assert_eq!(
+            next_async_embed_wake_at_for_models(&c, &[model_b_id.as_str()], 300).unwrap(),
+            Some(0)
+        );
+
+        // Even calling `drain_async_embed_queue_with_resolved_models` with only model A
+        // must never claim or burn model B's pending job.
+        let resolved_a = vec![(model_a_id.clone(), model_a_dir)];
+        let d_res =
+            drain_async_embed_queue_with_resolved_models(&mut c, &resolved_a, cfg, 1_005).unwrap();
+        // chunk_b lacks a model_a vector so reconcile enqueues chunk_b for model_a and attempts it,
+        // but model_b's own job must remain untouched at pending / attempts = 0!
+        let _ = d_res;
+        let (st_b2, att_b2, err_b2): (String, i64, Option<String>) = c
+            .query_row(
+                "SELECT status, attempts, last_error FROM async_embed_queue WHERE chunk_id = ?1 AND model_identity = ?2",
+                params![chunk_b, model_b_id],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )
+            .unwrap();
+        assert_eq!((st_b2.as_str(), att_b2, err_b2), ("pending", 0, None));
+
+        // Scoped failed-row checks distinguish per-model failures.
+        c.execute(
+            "UPDATE async_embed_queue SET status = 'failed' WHERE chunk_id = ?1 AND model_identity = ?2",
+            params![chunk_b, model_b_id],
+        )
+        .unwrap();
+        assert!(!has_failed_async_embeds_for_models(&c, &[model_a_id.as_str()]).unwrap());
+        assert!(has_failed_async_embeds_for_models(&c, &[model_b_id.as_str()]).unwrap());
+        assert!(!has_failed_async_embeds_for_models(&c, &[]).unwrap());
+    }
 }

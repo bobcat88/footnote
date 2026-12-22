@@ -255,17 +255,28 @@ impl Def {
     }
 }
 
-pub(super) fn cargo_package_name(text: &str) -> Option<String> {
-    let pkg = text.split("[package]").nth(1)?;
-    // Only the `[package]` table: stop at the next `[section]` header.
-    let pkg = pkg.find("\n[").map_or(pkg, |end| &pkg[..end]);
-    pkg.lines().find_map(|l| {
-        let (k, v) = l.split_once('=')?;
-        (k.trim() == "name").then(|| strip_quotes(v).replace('-', "_"))
-    })
+pub(crate) fn cargo_package_name(text: &str) -> Option<String> {
+    let mut in_package = false;
+    for raw in text.lines() {
+        let line = raw.trim();
+        if line.starts_with('[') {
+            in_package = line == "[package]";
+            continue;
+        }
+        if in_package
+            && let Some((k, v)) = line.split_once('=')
+            && k.trim() == "name"
+        {
+            let name = strip_quotes(v);
+            if !name.is_empty() {
+                return Some(name.replace('-', "_"));
+            }
+        }
+    }
+    None
 }
 
-pub(super) fn strip_quotes(s: &str) -> &str {
+pub(crate) fn strip_quotes(s: &str) -> &str {
     s.trim().trim_matches(['"', '\'', '`'])
 }
 

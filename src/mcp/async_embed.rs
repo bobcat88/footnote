@@ -285,6 +285,11 @@ fn drain_db_once_with_config(
     if models.is_empty() || !db.exists() {
         return DrainPass::default();
     }
+    let resolved = crate::memory::resolve_drain_models(models);
+    if resolved.is_empty() {
+        return DrainPass::default();
+    }
+    let model_ids: Vec<&str> = resolved.iter().map(|(id, _)| id.as_str()).collect();
     let mut conn = match crate::app::open(db, true) {
         Ok(c) => c,
         Err(err) => {
@@ -298,7 +303,7 @@ fn drain_db_once_with_config(
             eprintln!("footnote: async embed failed-row requeue failed: {err}");
         }
     }
-    let pass = match drain_conn_bounded_with_config(&mut conn, models, config) {
+    let pass = match drain_conn_bounded_with_resolved(&mut conn, models, &resolved, config) {
         Ok(outcome) => DrainPass {
             claimed: outcome.claimed,
             next_wake_at: outcome.next_wake_at,
@@ -307,8 +312,9 @@ fn drain_db_once_with_config(
             eprintln!("footnote: async embed drain failed: {err}");
             DrainPass {
                 claimed: 0,
-                next_wake_at: crate::memory::next_async_embed_wake_at(
+                next_wake_at: crate::memory::next_async_embed_wake_at_for_models(
                     &conn,
+                    &model_ids,
                     config.stale_inflight_secs,
                 )
                 .ok()
@@ -317,8 +323,14 @@ fn drain_db_once_with_config(
         }
     };
     if backfill
-        && matches!(crate::memory::has_pending_async_embeds(&conn), Ok(false))
-        && matches!(crate::memory::has_failed_async_embeds(&conn), Ok(false))
+        && matches!(
+            crate::memory::has_pending_async_embeds_for_models(&conn, &model_ids),
+            Ok(false)
+        )
+        && matches!(
+            crate::memory::has_failed_async_embeds_for_models(&conn, &model_ids),
+            Ok(false)
+        )
         && matches!(crate::semantic::needs_rebuild(&conn, models), Ok(true))
         && let Err(err) = crate::semantic::rebuild(&mut conn, models)
     {
@@ -345,14 +357,28 @@ fn drain_conn_bounded_with_config(
         return Ok(DrainOutcome::default());
     }
     let resolved = crate::memory::resolve_drain_models(models);
-    drain_conn_bounded_with_runner(conn, models, config, |c, _models, cfg, now| {
-        crate::memory::drain_async_embed_queue_with_resolved_models(c, &resolved, cfg, now)
+    drain_conn_bounded_with_resolved(conn, models, &resolved, config)
+}
+
+fn drain_conn_bounded_with_resolved(
+    conn: &mut rusqlite::Connection,
+    models: &[PathBuf],
+    resolved: &[(String, PathBuf)],
+    config: crate::memory::AsyncEmbedConfig,
+) -> anyhow::Result<DrainOutcome> {
+    if resolved.is_empty() {
+        return Ok(DrainOutcome::default());
+    }
+    let model_ids: Vec<&str> = resolved.iter().map(|(id, _)| id.as_str()).collect();
+    drain_conn_bounded_with_runner(conn, models, &model_ids, config, |c, _models, cfg, now| {
+        crate::memory::drain_async_embed_queue_with_resolved_models(c, resolved, cfg, now)
     })
 }
 
 fn drain_conn_bounded_with_runner<F>(
     conn: &mut rusqlite::Connection,
     models: &[PathBuf],
+    model_ids: &[&str],
     config: crate::memory::AsyncEmbedConfig,
     mut drain_batch: F,
 ) -> anyhow::Result<DrainOutcome>
@@ -364,7 +390,10 @@ where
         i64,
     ) -> anyhow::Result<crate::memory::AsyncEmbedDrainReport>,
 {
-    if models.is_empty() || !crate::memory::has_pending_async_embeds(conn)? {
+    if models.is_empty()
+        || model_ids.is_empty()
+        || !crate::memory::has_pending_async_embeds_for_models(conn, model_ids)?
+    {
         return Ok(DrainOutcome::default());
     }
     let mut total_completed = 0usize;
@@ -383,7 +412,11 @@ where
             break;
         }
     }
-    let next_wake_at = crate::memory::next_async_embed_wake_at(conn, config.stale_inflight_secs)?;
+    let next_wake_at = crate::memory::next_async_embed_wake_at_for_models(
+        conn,
+        model_ids,
+        config.stale_inflight_secs,
+    )?;
     Ok(DrainOutcome {
         completed: total_completed,
         claimed: total_claimed,
@@ -605,11 +638,24 @@ mod tests {
         let join = std::thread::spawn(move || {
             worker_loop_with_runner(db_path, worker_shared, cfg, |db, models, _bf, qcfg| {
                 let mut conn = crate::app::open(db, true).unwrap();
-                let outcome =
-                    drain_conn_bounded_with_runner(&mut conn, models, qcfg, |c, _ms, ccfg, t| {
-                        crate::memory::drain_async_embed_queue(c, ccfg, t, |_, _, _| Ok(()))
-                    })
-                    .unwrap();
+                let resolved = crate::memory::resolve_drain_models(models);
+                let model_ids: Vec<&str> = resolved.iter().map(|(id, _)| id.as_str()).collect();
+                let outcome = drain_conn_bounded_with_runner(
+                    &mut conn,
+                    models,
+                    &model_ids,
+                    qcfg,
+                    |c, _ms, ccfg, t| {
+                        crate::memory::drain_async_embed_queue_for_models(
+                            c,
+                            Some(&model_ids),
+                            ccfg,
+                            t,
+                            |_, _, _| Ok(()),
+                        )
+                    },
+                )
+                .unwrap();
                 DrainPass {
                     claimed: outcome.claimed,
                     next_wake_at: outcome.next_wake_at,
@@ -718,11 +764,24 @@ mod tests {
         let join = std::thread::spawn(move || {
             worker_loop_with_runner(db_path, worker_shared, cfg, |db, models, _bf, qcfg| {
                 let mut conn = crate::app::open(db, true).unwrap();
-                let outcome =
-                    drain_conn_bounded_with_runner(&mut conn, models, qcfg, |c, _ms, ccfg, t| {
-                        crate::memory::drain_async_embed_queue(c, ccfg, t, |_, _, _| Ok(()))
-                    })
-                    .unwrap();
+                let resolved = crate::memory::resolve_drain_models(models);
+                let model_ids: Vec<&str> = resolved.iter().map(|(id, _)| id.as_str()).collect();
+                let outcome = drain_conn_bounded_with_runner(
+                    &mut conn,
+                    models,
+                    &model_ids,
+                    qcfg,
+                    |c, _ms, ccfg, t| {
+                        crate::memory::drain_async_embed_queue_for_models(
+                            c,
+                            Some(&model_ids),
+                            ccfg,
+                            t,
+                            |_, _, _| Ok(()),
+                        )
+                    },
+                )
+                .unwrap();
                 pass_claims_worker.lock().unwrap().push(outcome.claimed);
                 DrainPass {
                     claimed: outcome.claimed,
@@ -827,5 +886,118 @@ mod tests {
             elapsed < Duration::from_secs(2),
             "shutdown stalled waiting on future retry backoff: {elapsed:?}"
         );
+    }
+
+    fn write_named_fake_model(dir: &Path, name: &str) -> PathBuf {
+        let model_dir = dir.join(name);
+        std::fs::create_dir_all(&model_dir).unwrap();
+        std::fs::write(
+            model_dir.join("manifest.json"),
+            json!({
+                "name": name,
+                "runtime": "unsupported-test-runtime",
+                "files": {},
+                "pooling": "attention-mask-mean-l2",
+                "query_prefix": "",
+                "passage_prefix": "",
+                "max_length": 512,
+                "dimension": 384
+            })
+            .to_string(),
+        )
+        .unwrap();
+        model_dir
+    }
+
+    #[test]
+    fn drainer_only_claims_configured_model_and_clears_next_wake_at() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("memory.db");
+        let model_a = write_named_fake_model(dir.path(), "model-a");
+        let model_b = write_named_fake_model(dir.path(), "model-b");
+        let (id_a, _) = footnote_search::semantic::identity(&model_a).unwrap();
+        let (id_b, _) = footnote_search::semantic::identity(&model_b).unwrap();
+        assert_ne!(id_a, id_b);
+
+        let mut conn = crate::app::open(&db, true).unwrap();
+        crate::memory::remember_with_embed_mode(
+            &mut conn,
+            &json!([{"kind": "fact", "scope": "demo", "text": "saved with model a", "observed_at": "2026-12-22"}]),
+            std::slice::from_ref(&model_a),
+            "mcp",
+            Some("demo"),
+            None,
+            crate::memory::AsyncEmbedMode::OptInAsync,
+        )
+        .unwrap();
+        crate::memory::remember_with_embed_mode(
+            &mut conn,
+            &json!([{"kind": "fact", "scope": "demo", "text": "saved with explicit model b", "observed_at": "2026-12-22"}]),
+            std::slice::from_ref(&model_b),
+            "mcp",
+            Some("demo"),
+            None,
+            crate::memory::AsyncEmbedMode::OptInAsync,
+        )
+        .unwrap();
+
+        // Drain with only model A configured in the drainer: model A completes, model B stays
+        // pending with attempts == 0, and next_wake_at is None (preventing infinite wake-up spin).
+        let cfg = crate::memory::AsyncEmbedConfig::default();
+        let model_ids = [id_a.as_str()];
+        let outcome = drain_conn_bounded_with_runner(
+            &mut conn,
+            std::slice::from_ref(&model_a),
+            &model_ids,
+            cfg,
+            |c, _ms, ccfg, t| {
+                crate::memory::drain_async_embed_queue_for_models(
+                    c,
+                    Some(&model_ids),
+                    ccfg,
+                    t,
+                    |_, _, _| Ok(()),
+                )
+            },
+        )
+        .unwrap();
+        assert_eq!(outcome.claimed, 1);
+        assert_eq!(outcome.completed, 1);
+        assert_eq!(outcome.next_wake_at, None);
+
+        let (st_a, att_a): (String, i64) = conn
+            .query_row(
+                "SELECT status, attempts FROM async_embed_queue WHERE model_identity = ?1",
+                [&id_a],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!((st_a.as_str(), att_a), ("completed", 1));
+
+        let (st_b, att_b, err_b): (String, i64, Option<String>) = conn
+            .query_row(
+                "SELECT status, attempts, last_error FROM async_embed_queue WHERE model_identity = ?1",
+                [&id_b],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )
+            .unwrap();
+        assert_eq!((st_b.as_str(), att_b, err_b), ("pending", 0, None));
+        drop(conn);
+
+        // Running the full db pass with only model A when only model B remains pending returns
+        // claimed = 0 and next_wake_at = None, leaving model B completely untouched.
+        let pass = drain_db_once_with_config(&db, std::slice::from_ref(&model_a), false, cfg);
+        assert_eq!(pass.claimed, 0);
+        assert_eq!(pass.next_wake_at, None);
+
+        let conn = crate::app::open(&db, false).unwrap();
+        let (st_b2, att_b2, err_b2): (String, i64, Option<String>) = conn
+            .query_row(
+                "SELECT status, attempts, last_error FROM async_embed_queue WHERE model_identity = ?1",
+                [&id_b],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )
+            .unwrap();
+        assert_eq!((st_b2.as_str(), att_b2, err_b2), ("pending", 0, None));
     }
 }
