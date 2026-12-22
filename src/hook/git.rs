@@ -465,8 +465,7 @@ pub(super) fn detect_base_ref(common_dir: &Path, git_dir: &Path) -> Option<(Stri
 pub(super) fn strip_verbatim(p: PathBuf) -> PathBuf {
     #[cfg(windows)]
     if let Some(s) = p.to_str()
-        && let Some(rest) = s.strip_prefix(r"\\?\")
-        && rest.as_bytes().get(1..3) == Some(b":\\")
+        && let Some(rest) = footnote_core::path_map::strip_windows_verbatim_drive_str(s)
     {
         return PathBuf::from(rest);
     }

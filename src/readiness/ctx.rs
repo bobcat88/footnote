@@ -280,6 +280,26 @@ impl Ctx {
         None
     }
 
+    /// Fill the three slow facts every assessment needs, the file walk, the git reads and the code graph check, at once
+    /// instead of one after the other (#955). `Ctx` is single-threaded, so the graph check runs on a `Ctx` of its own and
+    /// only its answer is kept; a fact whose thread failed is computed on first use as before.
+    pub(super) fn prefetch(&self) {
+        let (root, target) = (&self.root, &self.target);
+        let (inventory, git, graph) = std::thread::scope(|scope| {
+            let git = scope.spawn(|| load_git_facts(root));
+            let graph = scope.spawn(|| Ctx::open(target).ok().map(|c| query_code_graph(&c)));
+            let inventory = walk_inventory(root);
+            (inventory, git.join().ok(), graph.join().ok().flatten())
+        });
+        let _ = self.inventory.set(inventory);
+        if let Some(git) = git {
+            let _ = self.git.set(git);
+        }
+        if let Some(graph) = graph {
+            let _ = self.graph.set(graph);
+        }
+    }
+
     pub(super) fn inventory(&self) -> &(Vec<(String, u64)>, bool) {
         self.inventory.get_or_init(|| walk_inventory(&self.root))
     }

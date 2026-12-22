@@ -222,33 +222,6 @@ fn touches(raw: &str, keys: &[Key]) -> Vec<Touch> {
 }
 
 #[derive(Deserialize)]
-#[serde(untagged)]
-enum CmdValue<'a> {
-    Str(#[serde(borrow)] Cow<'a, str>),
-    Args(#[serde(borrow)] Vec<Cow<'a, str>>),
-}
-
-#[derive(Deserialize, Default)]
-struct CodexItem<'a> {
-    #[serde(default, borrow, rename = "type")]
-    kind: Option<Cow<'a, str>>,
-    #[serde(default, borrow)]
-    command: Option<CmdValue<'a>>,
-    #[serde(default)]
-    exit_code: Option<i64>,
-    #[serde(default, borrow)]
-    status: Option<Cow<'a, str>>,
-}
-
-#[derive(Deserialize, Default)]
-struct CodexPayload<'a> {
-    #[serde(default, borrow, rename = "type")]
-    kind: Option<Cow<'a, str>>,
-    #[serde(default, borrow)]
-    item: Option<CodexItem<'a>>,
-}
-
-#[derive(Deserialize)]
 struct CodexLine<'a> {
     #[serde(default, borrow, rename = "type")]
     kind: Option<Cow<'a, str>>,
@@ -276,8 +249,8 @@ fn codex_command(line: &[u8]) -> Option<(String, Option<bool>)> {
         return None;
     }
     let cmd = match item.command? {
-        CmdValue::Str(s) => s.into_owned(),
-        CmdValue::Args(argv) => argv.iter().map(Cow::as_ref).collect::<Vec<_>>().join(" "),
+        CommandValue::Str(s) => s.into_owned(),
+        CommandValue::Args(argv) => argv.iter().map(Cow::as_ref).collect::<Vec<_>>().join(" "),
     };
     let ok = item
         .exit_code
@@ -286,22 +259,7 @@ fn codex_command(line: &[u8]) -> Option<(String, Option<bool>)> {
 }
 
 fn is_nonzero_exit(text: &str) -> bool {
-    let t = text.trim_start();
-    t.starts_with("Exit code ") && !t.starts_with("Exit code 0")
-}
-
-#[derive(Deserialize)]
-struct TextPart<'a> {
-    #[serde(default, borrow)]
-    text: Option<Cow<'a, str>>,
-}
-
-#[derive(Deserialize)]
-#[serde(untagged)]
-enum ResultContent<'a> {
-    Str(#[serde(borrow)] Cow<'a, str>),
-    Parts(#[serde(borrow)] Vec<TextPart<'a>>),
-    Other(serde::de::IgnoredAny),
+    parse_exit_code_prefix(text).is_some_and(|code| !code.starts_with('0'))
 }
 
 /// A tool result that failed: flagged as an error, or a shell result that starts with a non-zero exit code.
@@ -311,7 +269,7 @@ fn failed_part(is_error: Option<bool>, content: Option<&ResultContent<'_>>) -> b
     }
     match content {
         Some(ResultContent::Str(s)) => is_nonzero_exit(s),
-        Some(ResultContent::Parts(parts)) => parts
+        Some(ResultContent::Blocks(parts)) => parts
             .iter()
             .filter_map(|p| p.text.as_deref())
             .any(is_nonzero_exit),
@@ -319,6 +277,10 @@ fn failed_part(is_error: Option<bool>, content: Option<&ResultContent<'_>>) -> b
     }
 }
 
+use crate::usage::transcript::{
+    ClaudeMessage, ClaudeMsgContent, CodexPayload, CommandValue, ResultContent,
+    parse_exit_code_prefix,
+};
 use crate::usage::unwrap_agy_arg_str;
 
 /// Determine pass (`Some(true)`), failure (`Some(false)`), or background/unknown (`None`) on an Antigravity `GENERIC`
@@ -564,7 +526,7 @@ fn scan_agy_line(line: &[u8], watches: &[Watch], keys: &[Key], st: &mut ScanStat
         if let Some(Some((i, script))) = st.agy_pending.pop_front() {
             let ok = match v.content.as_ref() {
                 Some(ResultContent::Str(s)) => agy_run_status(s),
-                Some(ResultContent::Parts(parts)) => parts
+                Some(ResultContent::Blocks(parts)) => parts
                     .iter()
                     .filter_map(|p| p.text.as_deref().and_then(agy_run_status))
                     .next(),
@@ -578,47 +540,6 @@ fn scan_agy_line(line: &[u8], watches: &[Watch], keys: &[Key], st: &mut ScanStat
     } else {
         false
     }
-}
-
-#[derive(Deserialize, Default)]
-struct ClaudeInput<'a> {
-    #[serde(default, borrow)]
-    file_path: Option<Cow<'a, str>>,
-    #[serde(default, borrow)]
-    command: Option<Cow<'a, str>>,
-    #[serde(default, borrow, rename = "CommandLine")]
-    command_line: Option<Cow<'a, str>>,
-}
-
-#[derive(Deserialize)]
-struct ClaudePart<'a> {
-    #[serde(default, borrow, rename = "type")]
-    kind: Option<Cow<'a, str>>,
-    #[serde(default, borrow)]
-    name: Option<Cow<'a, str>>,
-    #[serde(default, borrow)]
-    id: Option<Cow<'a, str>>,
-    #[serde(default, borrow)]
-    tool_use_id: Option<Cow<'a, str>>,
-    #[serde(default)]
-    is_error: Option<bool>,
-    #[serde(default, borrow)]
-    input: Option<ClaudeInput<'a>>,
-    #[serde(default, borrow)]
-    content: Option<ResultContent<'a>>,
-}
-
-#[derive(Deserialize)]
-#[serde(untagged)]
-enum ClaudeMsgContent<'a> {
-    Parts(#[serde(borrow)] Vec<ClaudePart<'a>>),
-    Other(serde::de::IgnoredAny),
-}
-
-#[derive(Deserialize, Default)]
-struct ClaudeMessage<'a> {
-    #[serde(default, borrow)]
-    content: Option<ClaudeMsgContent<'a>>,
 }
 
 #[derive(Deserialize)]
@@ -786,6 +707,7 @@ pub fn stats(state: &Path) -> Result<Value> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::usage::transcript::ClaudePart;
 
     fn watch(dir: &str) -> Watch {
         Watch {

@@ -424,6 +424,39 @@ fn load_endpoints_meta(
     Ok(out)
 }
 
+/// [`load_endpoints_meta`] for read paths: served from the hot index when one matches the database (#983), so
+/// write-side validation (`add_relation`, `retire_relation`) keeps reading SQLite directly.
+fn load_endpoints_meta_read(
+    c: &Connection,
+    source_ids: &[i64],
+    tags_present: bool,
+    handoff_ctx_present: bool,
+) -> Result<HashMap<i64, EndpointMeta>> {
+    if !source_ids.is_empty()
+        && let Some(hot) = crate::hot_index::get(c)
+    {
+        let mut out = HashMap::with_capacity(source_ids.len());
+        for &source_id in source_ids {
+            if let Some(e) = hot.endpoint(source_id) {
+                out.insert(
+                    source_id,
+                    EndpointMeta {
+                        source_id,
+                        chunk_id: e.chunk_id,
+                        kind: e.kind,
+                        scope: normalize_scope(&e.scope),
+                        status: e.status,
+                        observed_at: e.observed_at,
+                        is_handoff: e.is_handoff,
+                    },
+                );
+            }
+        }
+        return Ok(out);
+    }
+    load_endpoints_meta(c, source_ids, tags_present, handoff_ctx_present)
+}
+
 fn active_edges_sql(single: bool) -> &'static str {
     if single {
         "SELECT id, from_source_id, to_source_id, relation, observed_at, source_origin, evidence_note
@@ -468,6 +501,9 @@ fn tags_for_chunk_ids(
     if !has_t || ids.is_empty() {
         return Ok(out);
     }
+    if let Some(hot) = crate::hot_index::get(c) {
+        return Ok(hot.tags_for_ids(ids));
+    }
     hydrate_chunked(
         c,
         &[],
@@ -489,6 +525,9 @@ fn origins_for_chunk_ids(c: &Connection, ids: &[i64], has_o: bool) -> Result<Has
     let mut out = HashMap::new();
     if !has_o || ids.is_empty() {
         return Ok(out);
+    }
+    if let Some(hot) = crate::hot_index::get(c) {
+        return Ok(hot.origins_for_ids(ids));
     }
     hydrate_chunked(
         c,
@@ -889,7 +928,7 @@ pub fn list_relations(
     }
     endpoint_ids.sort_unstable();
     endpoint_ids.dedup();
-    let endpoints = load_endpoints_meta(c, &endpoint_ids, flags.tags, flags.handoff_ctx)?;
+    let endpoints = load_endpoints_meta_read(c, &endpoint_ids, flags.tags, flags.handoff_ctx)?;
     let mut out = Vec::new();
     for (id, from_id, to_id, relation, lifecycle, observed_at, source_origin, evidence_note) in
         parsed_rows
@@ -925,6 +964,9 @@ pub fn list_relations(
 }
 
 fn chunk_to_source_map(c: &Connection, chunk_ids: &[i64]) -> Result<HashMap<i64, i64>> {
+    if let Some(hot) = crate::hot_index::get(c) {
+        return Ok(hot.sources_for_chunks(chunk_ids));
+    }
     let mut out = HashMap::with_capacity(chunk_ids.len());
     hydrate_chunked(
         c,
@@ -1015,7 +1057,7 @@ pub fn expand_recall_with_relations(
     }
 
     let mut endpoint_cache =
-        load_endpoints_meta(c, &unique_seed_ids, flags.tags, flags.handoff_ctx)?;
+        load_endpoints_meta_read(c, &unique_seed_ids, flags.tags, flags.handoff_ctx)?;
     let safe_seed_ids: Vec<i64> = unique_seed_ids
         .into_iter()
         .filter(|sid| {
@@ -1120,7 +1162,7 @@ pub fn expand_recall_with_relations(
         missing_target_ids.sort_unstable();
         missing_target_ids.dedup();
         let loaded_targets =
-            load_endpoints_meta(c, &missing_target_ids, flags.tags, flags.handoff_ctx)?;
+            load_endpoints_meta_read(c, &missing_target_ids, flags.tags, flags.handoff_ctx)?;
         endpoint_cache.extend(loaded_targets);
     }
 

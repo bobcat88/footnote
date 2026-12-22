@@ -1,8 +1,10 @@
 //! Capped `.zstd`/plain transcript streaming and shared agent tool-event extractors.
 
 use anyhow::Result;
+use serde::Deserialize;
 use serde_json::Value;
 use std::borrow::Cow;
+use std::collections::HashMap;
 use std::io::{BufRead, BufReader, Read};
 use std::path::Path;
 
@@ -227,6 +229,133 @@ pub(crate) fn extract_codex_cmd(raw: Option<&Value>) -> Option<String> {
         }
     }
     None
+}
+
+/// The text after the `Exit code ` marker a Claude Code shell result starts with when the command failed.
+pub(crate) fn parse_exit_code_prefix(text: &str) -> Option<&str> {
+    text.trim_start().strip_prefix("Exit code ")
+}
+
+/// An RFC 3339 timestamp from a transcript row.
+#[cfg(feature = "memory")]
+pub(crate) fn parse_rfc3339(ts: &str) -> Option<time::OffsetDateTime> {
+    time::OffsetDateTime::parse(ts, &time::format_description::well_known::Rfc3339).ok()
+}
+
+// JSONL row structs shared by the transcript readers (`fix_capture`, `skill_outcomes`). They borrow from the line, and
+// each reader looks only at the fields it needs; the superset is cheap because serde skips what a row lacks.
+
+/// A Codex command: one string, or an argv.
+#[derive(Deserialize)]
+#[serde(untagged)]
+pub(crate) enum CommandValue<'a> {
+    Str(#[serde(borrow)] Cow<'a, str>),
+    Args(#[serde(borrow)] Vec<Cow<'a, str>>),
+}
+
+#[derive(Deserialize)]
+#[cfg_attr(not(feature = "memory"), allow(dead_code))]
+pub(crate) struct TextBlock<'a> {
+    #[serde(default, borrow, rename = "type")]
+    pub(crate) kind: Option<Cow<'a, str>>,
+    #[serde(default, borrow)]
+    pub(crate) text: Option<Cow<'a, str>>,
+}
+
+/// A tool result's content: a string, text blocks, or anything else.
+#[derive(Deserialize)]
+#[serde(untagged)]
+pub(crate) enum ResultContent<'a> {
+    Str(#[serde(borrow)] Cow<'a, str>),
+    Blocks(#[serde(borrow)] Vec<TextBlock<'a>>),
+    Other(serde::de::IgnoredAny),
+}
+
+#[derive(Deserialize, Default)]
+#[cfg_attr(not(feature = "memory"), allow(dead_code))]
+pub(crate) struct CodexDuration {
+    pub(crate) secs: Option<i64>,
+    pub(crate) nanos: Option<i64>,
+}
+
+#[derive(Deserialize, Default)]
+#[cfg_attr(not(feature = "memory"), allow(dead_code))]
+pub(crate) struct CodexFileChange<'a> {
+    #[serde(default, borrow, rename = "type")]
+    pub(crate) kind: Option<Cow<'a, str>>,
+    #[serde(default, borrow)]
+    pub(crate) move_path: Option<Cow<'a, str>>,
+}
+
+#[derive(Deserialize, Default)]
+#[cfg_attr(not(feature = "memory"), allow(dead_code))]
+pub(crate) struct CodexItem<'a> {
+    #[serde(default, borrow, rename = "type")]
+    pub(crate) kind: Option<Cow<'a, str>>,
+    #[serde(default, borrow)]
+    pub(crate) cwd: Option<Cow<'a, str>>,
+    #[serde(default, borrow)]
+    pub(crate) status: Option<Cow<'a, str>>,
+    #[serde(default)]
+    pub(crate) exit_code: Option<i64>,
+    #[serde(default)]
+    pub(crate) duration: Option<CodexDuration>,
+    #[serde(default, borrow)]
+    pub(crate) command: Option<CommandValue<'a>>,
+    #[serde(default, borrow)]
+    pub(crate) changes: Option<HashMap<Cow<'a, str>, CodexFileChange<'a>>>,
+}
+
+#[derive(Deserialize, Default)]
+pub(crate) struct CodexPayload<'a> {
+    #[serde(default, borrow, rename = "type")]
+    pub(crate) kind: Option<Cow<'a, str>>,
+    #[serde(default, borrow)]
+    pub(crate) item: Option<CodexItem<'a>>,
+}
+
+#[derive(Deserialize, Default)]
+#[cfg_attr(not(feature = "memory"), allow(dead_code))]
+pub(crate) struct ClaudeInput<'a> {
+    #[serde(default)]
+    pub(crate) run_in_background: Option<bool>,
+    #[serde(default, borrow)]
+    pub(crate) command: Option<Cow<'a, str>>,
+    #[serde(default, borrow, rename = "CommandLine")]
+    pub(crate) command_line: Option<Cow<'a, str>>,
+    #[serde(default, borrow)]
+    pub(crate) file_path: Option<Cow<'a, str>>,
+}
+
+#[derive(Deserialize, Default)]
+pub(crate) struct ClaudePart<'a> {
+    #[serde(default, borrow, rename = "type")]
+    pub(crate) kind: Option<Cow<'a, str>>,
+    #[serde(default, borrow)]
+    pub(crate) id: Option<Cow<'a, str>>,
+    #[serde(default, borrow)]
+    pub(crate) name: Option<Cow<'a, str>>,
+    #[serde(default, borrow)]
+    pub(crate) tool_use_id: Option<Cow<'a, str>>,
+    #[serde(default)]
+    pub(crate) is_error: Option<bool>,
+    #[serde(default, borrow)]
+    pub(crate) input: Option<ClaudeInput<'a>>,
+    #[serde(default, borrow)]
+    pub(crate) content: Option<ResultContent<'a>>,
+}
+
+#[derive(Deserialize)]
+#[serde(untagged)]
+pub(crate) enum ClaudeMsgContent<'a> {
+    Parts(#[serde(borrow)] Vec<ClaudePart<'a>>),
+    Other(serde::de::IgnoredAny),
+}
+
+#[derive(Deserialize, Default)]
+pub(crate) struct ClaudeMessage<'a> {
+    #[serde(default, borrow)]
+    pub(crate) content: Option<ClaudeMsgContent<'a>>,
 }
 
 #[cfg(test)]

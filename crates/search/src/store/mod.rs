@@ -161,7 +161,9 @@ pub fn open_probe(path: &Path, timeout: Duration) -> Result<Connection> {
     Ok(c)
 }
 
-pub(crate) fn is_encrypted_conn(c: &Connection) -> bool {
+/// Whether `c` is a SQLCipher connection (fail closed: an unreadable cipher status counts as encrypted).
+/// Memory's in-RAM hot index refuses these connections (#983).
+pub fn is_encrypted_conn(c: &Connection) -> bool {
     #[cfg(feature = "encryption")]
     {
         c.pragma_query_value(None, "cipher_status", |r| r.get::<_, String>(0))

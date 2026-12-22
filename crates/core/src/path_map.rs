@@ -22,6 +22,8 @@
 //! - Container targets must be absolute POSIX paths (`/…`) containing no `..` or `.` segments.
 //! - When `FOOTNOTE_PATH_MAP` is unset or empty, this is a zero-cost no-op.
 
+use std::borrow::Cow;
+
 /// Translate a host path into its container path using `FOOTNOTE_PATH_MAP`.
 ///
 /// Returns `raw` unchanged when `FOOTNOTE_PATH_MAP` is unset/empty, no prefix matches,
@@ -78,6 +80,41 @@ pub fn map_with_spec(raw: &str, spec: &str) -> String {
 fn is_windows_drive(path: &str) -> bool {
     let b = path.as_bytes();
     b.len() >= 2 && b[0].is_ascii_alphabetic() && b[1] == b':'
+}
+
+/// Strip a Windows verbatim prefix (`\\?\` or `//?/`) from a path string, whichever separator style it uses.
+///
+/// `\\?\UNC\srv\share` becomes `\\srv\share` (the `UNC` marker is case-insensitive), `\\?\C:\x` becomes `C:\x`,
+/// and any other verbatim or device path just loses the prefix. Anything else is returned unchanged.
+#[must_use]
+pub fn strip_windows_verbatim_str(s: &str) -> Cow<'_, str> {
+    let (sep, rest) = if let Some(rest) = s.strip_prefix(r"\\?\") {
+        ('\\', rest)
+    } else if let Some(rest) = s.strip_prefix("//?/") {
+        ('/', rest)
+    } else {
+        return Cow::Borrowed(s);
+    };
+    let b = rest.as_bytes();
+    if b.len() >= 4 && b[..3].eq_ignore_ascii_case(b"UNC") && b[3] == sep as u8 {
+        return Cow::Owned(format!("{sep}{sep}{}", &rest[4..]));
+    }
+    Cow::Borrowed(rest)
+}
+
+/// Strip a verbatim prefix only from a drive path: `\\?\C:\x` becomes `C:\x`. UNC, device and non-verbatim paths
+/// return `None`, so the caller keeps them as they are.
+#[must_use]
+pub fn strip_windows_verbatim_drive_str(s: &str) -> Option<&str> {
+    let rest = s.strip_prefix(r"\\?\")?;
+    (rest.as_bytes().get(1..3) == Some(b":\\")).then_some(rest)
+}
+
+/// Key for comparing two spellings of one Windows path: backslashes become `/` and a verbatim prefix is stripped.
+/// Callers add their own case folding and trailing-separator rules.
+#[must_use]
+pub fn normalize_path_key(s: &str) -> String {
+    strip_windows_verbatim_str(&s.replace('\\', "/")).into_owned()
 }
 
 fn normalize_slashes(raw: &str) -> String {
@@ -161,7 +198,62 @@ fn join_safe(container: &str, tail: &str) -> Option<String> {
 
 #[cfg(test)]
 mod tests {
-    use super::map_with_spec;
+    use super::{
+        map_with_spec, normalize_path_key, strip_windows_verbatim_drive_str,
+        strip_windows_verbatim_str,
+    };
+
+    #[test]
+    fn unc_verbatim_prefix_collapses_in_either_style_and_case() {
+        for path in [
+            r"\\?\UNC\server\share\repo\file.rs",
+            r"\\?\unc\server\share\repo\file.rs",
+        ] {
+            assert_eq!(
+                strip_windows_verbatim_str(path),
+                r"\\server\share\repo\file.rs"
+            );
+            assert_eq!(normalize_path_key(path), "//server/share/repo/file.rs");
+        }
+        assert_eq!(
+            strip_windows_verbatim_str("//?/UNC/server/share"),
+            "//server/share"
+        );
+        assert_eq!(
+            normalize_path_key(r"\\server\share\repo\file.rs"),
+            "//server/share/repo/file.rs"
+        );
+    }
+
+    #[test]
+    fn drive_and_device_verbatim_prefixes_lose_only_the_prefix() {
+        assert_eq!(strip_windows_verbatim_str(r"\\?\C:\work\x"), r"C:\work\x");
+        assert_eq!(strip_windows_verbatim_str("//?/C:/work/x"), "C:/work/x");
+        assert_eq!(
+            strip_windows_verbatim_str(r"\\?\Volume{1}\x"),
+            r"Volume{1}\x"
+        );
+        assert_eq!(strip_windows_verbatim_str(r"\\?\UNC\"), r"\\");
+        assert_eq!(strip_windows_verbatim_str(r"\\?\UNCX\a"), r"UNCX\a");
+        assert_eq!(strip_windows_verbatim_str(r"C:\work\x"), r"C:\work\x");
+        assert_eq!(normalize_path_key(r"\\?\C:\Work\x"), "C:/Work/x");
+    }
+
+    #[test]
+    fn drive_only_guard_leaves_unc_and_device_paths_alone() {
+        assert_eq!(
+            strip_windows_verbatim_drive_str(r"\\?\C:\work\x"),
+            Some(r"C:\work\x")
+        );
+        assert_eq!(
+            strip_windows_verbatim_drive_str(r"\\?\UNC\server\share"),
+            None
+        );
+        assert_eq!(strip_windows_verbatim_drive_str(r"\\?\Volume{1}\x"), None);
+        assert_eq!(strip_windows_verbatim_drive_str(r"\\?\C:"), None);
+        assert_eq!(strip_windows_verbatim_drive_str(r"C:\work"), None);
+        assert_eq!(strip_windows_verbatim_drive_str("//?/C:/work"), None);
+    }
 
     #[test]
     fn maps_windows_host_path_to_container_prefix() {

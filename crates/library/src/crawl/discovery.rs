@@ -1,7 +1,6 @@
 use super::html::{quarantine_reason, sanitize_raw_markdown};
 use super::transport::{
-    Fetch, MAX_BYTES, MAX_SITEMAP_URLS, MAX_SUB_SITEMAPS, call_validated, fetch, get, page,
-    retry_after,
+    Fetch, MAX_BYTES, MAX_SITEMAP_URLS, MAX_SUB_SITEMAPS, call_validated, fetch, get, retry_after,
 };
 use super::urls::{in_scope, links, normalize, same_origin, scope_dir};
 use super::{
@@ -242,6 +241,37 @@ pub(super) fn robots(
     robots_with_pause(agent, site, allow_loopback, allowed_hosts, ROBOTS_MAX_PAUSE)
 }
 
+/// Content type (lowercased) and text of a successful robots.txt response, reading at most
+/// [`MAX_ROBOTS_BYTES`](crate::robots::MAX_ROBOTS_BYTES). A longer body is not an error: RFC 9309 section 2.5 lets a
+/// crawler parse only the first part, so the rest is left unread.
+fn robots_body(r: &mut ureq::http::Response<ureq::Body>) -> Option<(String, String)> {
+    let kind = r
+        .headers()
+        .get("content-type")
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    let body = read_capped_text(r.body_mut(), crate::robots::MAX_ROBOTS_BYTES)?;
+    Some((kind, body))
+}
+
+/// Up to `max_bytes` of `body` decoded with its declared charset (UTF-8 otherwise); never reads past the cap.
+fn read_capped_text(body: &mut ureq::Body, max_bytes: usize) -> Option<String> {
+    use std::io::Read;
+    let encoding = body
+        .charset()
+        .and_then(|label| encoding_rs::Encoding::for_label(label.as_bytes()))
+        .unwrap_or(encoding_rs::UTF_8);
+    let mut bytes = Vec::new();
+    body.with_config()
+        .limit(u64::MAX)
+        .reader()
+        .take(max_bytes as u64)
+        .read_to_end(&mut bytes)
+        .ok()?;
+    Some(encoding.decode(&bytes).0.into_owned())
+}
+
 pub(super) fn robots_with_pause(
     agent: &ureq::Agent,
     site: &Url,
@@ -267,17 +297,17 @@ pub(super) fn robots_with_pause(
                 ));
             }
             Err(e) => why = format!("request failed: {e}"),
-            Ok((mut r, last)) => {
+            Ok((mut r, _)) => {
                 let status = r.status();
                 if status == 429 || status.is_server_error() {
                     why = format!("HTTP {}", status.as_u16());
                     pause = retry_after(&r);
                 } else if !status.is_success() {
                     return Ok(None); // 404, 410, 403 and the like: the site has no robots.txt
-                } else if let Some(p) = page(&mut r, &last) {
+                } else if let Some((kind, body)) = robots_body(&mut r) {
                     // some sites answer a missing robots.txt with an HTML page
-                    return Ok((!p.kind.contains("html"))
-                        .then(|| crate::robots::Robot::parse("FootnoteDocs", &p.body)));
+                    return Ok((!kind.contains("html"))
+                        .then(|| crate::robots::Robot::parse("FootnoteDocs", &body)));
                 } else {
                     why = "the body could not be read".to_string();
                 }
@@ -522,4 +552,33 @@ pub(super) fn write_crawl_manifests(
         )?;
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod robots_cap_tests {
+    use super::read_capped_text;
+    use crate::robots::MAX_ROBOTS_BYTES;
+
+    #[test]
+    fn robots_body_is_read_up_to_the_cap_without_erroring() {
+        let mut body = ureq::Body::builder().data(b"User-agent: *\n".to_vec());
+        assert_eq!(
+            read_capped_text(&mut body, MAX_ROBOTS_BYTES).as_deref(),
+            Some("User-agent: *\n")
+        );
+
+        // A body far over the cap yields exactly its first `MAX_ROBOTS_BYTES` bytes.
+        let mut big = ureq::Body::builder().data(vec![b'a'; MAX_ROBOTS_BYTES * 4]);
+        let text = read_capped_text(&mut big, MAX_ROBOTS_BYTES).expect("capped read succeeds");
+        assert_eq!(text.len(), MAX_ROBOTS_BYTES);
+    }
+
+    #[test]
+    fn robots_body_cap_applies_to_raw_bytes_and_keeps_the_charset() {
+        let mut body = ureq::Body::builder()
+            .charset("iso-8859-1")
+            .data(vec![0xe9; 64]);
+        let text = read_capped_text(&mut body, 16).expect("capped read succeeds");
+        assert_eq!(text.chars().count(), 16);
+    }
 }

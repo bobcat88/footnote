@@ -1004,7 +1004,11 @@ pub fn verify_shadow_space(
                 Some(bd) if bd > 0 => {
                     let mut base_vecs = Vec::new();
                     let mut s = c.prepare(
-                        "SELECT id, vector FROM embeddings WHERE model=?1 AND kind='chunk' ORDER BY id",
+                        "SELECT e.id, e.vector FROM embeddings e
+                         JOIN chunks c ON c.id=e.id
+                         JOIN sources s ON s.id=c.source_id
+                         WHERE e.model=?1 AND e.kind='chunk' AND s.status='indexed'
+                         ORDER BY e.id",
                     )?;
                     let mut rows = s.query([bm])?;
                     while let Some(r) = rows.next()? {
@@ -1170,6 +1174,15 @@ fn activate_shadow_space_impl(
         if staged_count != expected_total {
             bail!(
                 "shadow space '{new_id}' count drift before activation: {staged_count} vs expected {expected_total}"
+            );
+        }
+
+        // The corpus may have mutated in place (same counts) since verification.
+        let live_generation = compute_corpus_generation(tx)?;
+        if live_generation != info.fingerprint.corpus_generation {
+            bail!(
+                "shadow space '{new_id}' corpus generation drift before activation: staged {} vs live {live_generation}",
+                info.fingerprint.corpus_generation
             );
         }
 

@@ -9,6 +9,9 @@ use super::{
 };
 
 use smallvec::SmallVec;
+use std::sync::Arc;
+
+use crate::hot_index::MemoryHotIndex;
 
 /// How recall spreads activation from its best direct hits to the memories they share an anchor, tag or session with (#381).
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -150,6 +153,14 @@ fn sessions_for_ids_sql(ph: &str) -> String {
 fn sessions_for_ids(c: &Connection, ids: &[i64]) -> Result<FxHashMap<i64, Option<String>>> {
     let mut out: FxHashMap<i64, Option<String>> = FxHashMap::default();
     if ids.is_empty() {
+        return Ok(out);
+    }
+    if let Some(hot) = crate::hot_index::get(c) {
+        out.extend(
+            hot.metadata_for_ids(ids)
+                .into_iter()
+                .map(|(id, meta)| (id, meta.session)),
+        );
         return Ok(out);
     }
     hydrate_chunked(c, &[], ids, sessions_for_ids_sql, |r| {
@@ -543,6 +554,7 @@ fn session_members_sql() -> String {
 
 fn session_members_for_pool(
     c: &Connection,
+    hot: Option<&MemoryHotIndex>,
     project: &str,
     sessions: &[String],
     only: &HashSet<i64>,
@@ -550,6 +562,9 @@ fn session_members_for_pool(
     let mut by_feature: FeaturePoolMap = std::collections::BTreeMap::new();
     if sessions.is_empty() {
         return Ok(by_feature);
+    }
+    if let Some(hot) = hot {
+        return Ok(hot.session_members(project, sessions, only, ASSOC_SESSION_MAX_DF));
     }
     let mut stmt = c.prepare_cached(&session_members_sql())?;
     let mut buf: SmallVec<[i64; 10]> = SmallVec::new();
@@ -589,8 +604,28 @@ fn feature_members_for_pool(
     values: &[String],
     only: &HashSet<i64>,
 ) -> Result<FeaturePoolMap> {
+    let hot = crate::hot_index::get(c);
+    feature_members_for_pool_with(c, hot.as_deref(), project, feature, values, only)
+}
+
+/// [`feature_members_for_pool`] with the hot index (#983) the caller already holds, or SQLite when it is `None`.
+fn feature_members_for_pool_with(
+    c: &Connection,
+    hot: Option<&MemoryHotIndex>,
+    project: &str,
+    feature: Feature,
+    values: &[String],
+    only: &HashSet<i64>,
+) -> Result<FeaturePoolMap> {
     if feature == Feature::SESSION {
-        return session_members_for_pool(c, project, values, only);
+        return session_members_for_pool(c, hot, project, values, only);
+    }
+    if let Some(hot) = hot {
+        return Ok(if feature == Feature::TAG {
+            hot.tag_members(project, values, only)
+        } else {
+            hot.anchor_members(project, values, only)
+        });
     }
     query_feature_ids_for_pool(
         c,
@@ -737,6 +772,8 @@ pub(crate) struct PushStats {
 /// The part of the memory graph a push has loaded so far, built on demand from the candidate pool (no cache across recalls).
 struct PushGraph<'a> {
     c: &'a Connection,
+    /// The hot index (#983) when one matches the database, read once for the whole push.
+    hot: Option<Arc<MemoryHotIndex>>,
     project: &'a str,
     only: &'a HashSet<i64>,
     n_mem: i64,
@@ -758,19 +795,28 @@ impl PushGraph<'_> {
         if ids.is_empty() {
             return Ok(());
         }
-        let anchors = anchors_for_ids(self.c, ids)?;
+        let anchors = match &self.hot {
+            Some(hot) => hot.anchors_for_ids(ids),
+            None => anchors_for_ids(self.c, ids)?,
+        };
         let loaded_tags;
         let tags = if let Some(t) = tags {
             t
         } else {
-            loaded_tags = crate::metadata::tags_for_ids(self.c, ids)?;
+            loaded_tags = match &self.hot {
+                Some(hot) => hot.tags_for_ids(ids),
+                None => crate::metadata::tags_for_ids(self.c, ids)?,
+            };
             &loaded_tags
         };
         let loaded_meta;
         let meta = if let Some(m) = meta {
             m
         } else {
-            loaded_meta = metadata_for_ids(self.c, ids)?;
+            loaded_meta = match &self.hot {
+                Some(hot) => hot.metadata_for_ids(ids),
+                None => metadata_for_ids(self.c, ids)?,
+            };
             &loaded_meta
         };
 
@@ -808,8 +854,14 @@ impl PushGraph<'_> {
                 continue;
             }
             let values: Vec<String> = missing.into_iter().cloned().collect();
-            let mut members =
-                feature_members_for_pool(self.c, self.project, kind.feature(), &values, self.only)?;
+            let mut members = feature_members_for_pool_with(
+                self.c,
+                self.hot.as_deref(),
+                self.project,
+                kind.feature(),
+                &values,
+                self.only,
+            )?;
             for value in values {
                 let (df, in_pool) = members.remove(&value).unwrap_or((0, Vec::new()));
                 let w = kind.weight(df, self.n_mem);
@@ -872,6 +924,7 @@ pub(crate) fn forward_push_neighbors(
 
     let mut graph = PushGraph {
         c,
+        hot: crate::hot_index::get(c),
         project,
         only,
         n_mem,
@@ -1716,6 +1769,8 @@ fn recall_traced_with_options(
 ) -> Result<(Value, Option<PushStats>)> {
     validate_recall_options(limit, tags, &options)?;
     let project = normalize_scope(project.unwrap_or(""));
+    // A database recalled from repeatedly gets its hot index built here (#983); the first calls stay on SQLite.
+    let _ = crate::hot_index::observe(c);
     // One pass yields the include-list and the scope-wide date and count scoring needs (#477).
     let crate::metadata::CandidatePool {
         ids,
@@ -2175,6 +2230,58 @@ mod tests {
                 base_vec_elems / iters,
                 filt_vec_elems / iters
             );
+        }
+    }
+
+    #[test]
+    fn hot_index_feature_members_equal_the_sql_members() {
+        let dir = tempfile::tempdir().unwrap();
+        let c = crate::hot_index::tests::seeded(dir.path()).unwrap();
+        let hot = crate::hot_index::build(&c).unwrap().expect("fits");
+        let ids: Vec<i64> = c
+            .prepare("SELECT id FROM chunks ORDER BY id")
+            .unwrap()
+            .query_map([], |r| r.get(0))
+            .unwrap()
+            .collect::<rusqlite::Result<_>>()
+            .unwrap();
+        let all: HashSet<i64> = ids.iter().copied().collect();
+        let some: HashSet<i64> = ids.iter().copied().step_by(2).collect();
+        let none: HashSet<i64> = HashSet::new();
+        let strings = |v: &[&str]| -> Vec<String> { v.iter().map(|s| (*s).to_owned()).collect() };
+        let tags = strings(&[
+            "rust",
+            "daemon",
+            "locked",
+            "handoff",
+            "sql",
+            "zz-absent",
+            "cargo",
+        ]);
+        let anchors = strings(&["src/store.rs", "src/daemon.rs", "open_probe", "nothing"]);
+        let sessions = strings(&["s1", "s2", "  s3  ", "s3", "", "none"]);
+        for project in ["proj", "global", "other", "", "personal", "Proj"] {
+            for only in [&all, &some, &none] {
+                for (feature, values) in [
+                    (Feature::TAG, &tags),
+                    (Feature::ANCHOR, &anchors),
+                    (Feature::SESSION, &sessions),
+                ] {
+                    let sql =
+                        feature_members_for_pool_with(&c, None, project, feature, values, only)
+                            .unwrap();
+                    let fast = feature_members_for_pool_with(
+                        &c,
+                        Some(&hot),
+                        project,
+                        feature,
+                        values,
+                        only,
+                    )
+                    .unwrap();
+                    assert_eq!(fast, sql, "{project:?} {values:?} pool of {}", only.len());
+                }
+            }
         }
     }
 

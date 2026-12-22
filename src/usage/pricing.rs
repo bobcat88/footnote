@@ -365,23 +365,89 @@ pub(super) fn litellm_price_lookup(cache: &LiteLlmCache, model: &str) -> Option<
     if let Some(&p) = cache.models.get(stripped) {
         return Some(p);
     }
-    // Try `provider/model` keys in LiteLLM (e.g. `anthropic/claude-...`, `vertex_ai/gemini-...`).
-    for prefix in [
-        "anthropic/",
-        "openai/",
-        "gemini/",
-        "vertex_ai/",
-        "deepseek/",
-    ] {
-        if let Some(&p) = cache.models.get(&format!("{prefix}{stripped}")) {
+    // Try `provider/model` keys in LiteLLM (e.g. `anthropic/claude-...`, `vertex_ai/gemini-...`), in one reused buffer.
+    let mut key = String::with_capacity(
+        PROVIDER_PREFIXES.iter().map(|p| p.len()).max().unwrap_or(0) + stripped.len(),
+    );
+    for prefix in PROVIDER_PREFIXES {
+        key.clear();
+        key.push_str(prefix);
+        key.push_str(stripped);
+        if let Some(&p) = cache.models.get(key.as_str()) {
             return Some(p);
         }
     }
     None
 }
 
+const PROVIDER_PREFIXES: [&str; 5] = [
+    "anthropic/",
+    "openai/",
+    "gemini/",
+    "vertex_ai/",
+    "deepseek/",
+];
+
 pub(super) static LITELLM_ACTIVE: std::sync::RwLock<Option<LiteLlmCache>> =
     std::sync::RwLock::new(None);
+/// Bumped each time `LITELLM_ACTIVE` changes (always under its write lock, by [`set_litellm_active`]); the price memo
+/// below is valid for one generation only.
+static LITELLM_GENERATION: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Make `catalog` the synced LiteLLM catalog requests are priced from, and drop every memoised price.
+pub(super) fn set_litellm_active(catalog: Option<LiteLlmCache>) {
+    if let Ok(mut g) = LITELLM_ACTIVE.write() {
+        *g = catalog;
+        LITELLM_GENERATION.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+    }
+}
+
+/// A model's LiteLLM price (`None`: no entry) as of one `LITELLM_ACTIVE` generation.
+struct PriceMemo {
+    generation: u64,
+    prices: HashMap<String, Option<Price>>,
+}
+
+static PRICE_MEMO: std::sync::Mutex<Option<PriceMemo>> = std::sync::Mutex::new(None);
+/// A report meets a few dozen distinct model names; the cap only bounds a pathological transcript.
+const PRICE_MEMO_MAX: usize = 1024;
+
+/// The synced catalog's price for `model`, else the bundled snapshot's: the lookup `request` falls back to, memoised
+/// per model for the current catalog so a report with many thousands of requests does not repeat it (#955).
+fn litellm_memo_lookup(model: &str) -> Option<Price> {
+    // The generation is read under the catalog's read lock, and `set_litellm_active` bumps it under the write lock:
+    // the pair is always consistent.
+    let (generation, found) = {
+        let guard = LITELLM_ACTIVE.read().ok();
+        let generation = LITELLM_GENERATION.load(std::sync::atomic::Ordering::Acquire);
+        let memoised = PRICE_MEMO.lock().ok().and_then(|memo| {
+            let memo = memo.as_ref().filter(|m| m.generation == generation)?;
+            memo.prices.get(model).copied()
+        });
+        if let Some(price) = memoised {
+            return price;
+        }
+        let found = guard
+            .as_deref()
+            .and_then(|g| g.as_ref().and_then(|c| litellm_price_lookup(c, model)))
+            .or_else(|| bundled_litellm().and_then(|c| litellm_price_lookup(c, model)));
+        (generation, found)
+    };
+    if let Ok(mut memo) = PRICE_MEMO.lock() {
+        let m = memo.get_or_insert_with(|| PriceMemo {
+            generation,
+            prices: HashMap::new(),
+        });
+        if m.generation < generation || m.prices.len() >= PRICE_MEMO_MAX {
+            m.generation = generation;
+            m.prices.clear();
+        }
+        if m.generation == generation {
+            m.prices.insert(model.to_owned(), found);
+        }
+    }
+    found
+}
 /// Tests run reports in parallel: each one holds this from setting `LITELLM_ACTIVE` until its last price, so another test's
 /// catalog (usually none) never prices its requests.
 #[cfg(test)]
@@ -541,12 +607,7 @@ pub(super) fn request(model: &str, mut t: Tokens) -> Tokens {
             Some((above, long)) if prompt > *above => *long,
             _ => *base,
         }
-    } else if let Some(lp) = LITELLM_ACTIVE
-        .read()
-        .ok()
-        .and_then(|g| g.as_ref().and_then(|c| litellm_price_lookup(c, model)))
-        .or_else(|| bundled_litellm().and_then(|c| litellm_price_lookup(c, model)))
-    {
+    } else if let Some(lp) = litellm_memo_lookup(model) {
         lp
     } else {
         t.unpriced_requests = 1;

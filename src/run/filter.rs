@@ -480,22 +480,26 @@ pub(super) fn filter_cargo_test(raw: &str) -> String {
     if kept.is_empty() {
         raw.to_string()
     } else {
-        let joined = kept.join("\n");
-        const TEST_RUNNER_MAX_BYTES: usize = 2_400;
-        if joined.len() <= TEST_RUNNER_MAX_BYTES {
-            joined
-        } else {
-            let head_budget = (TEST_RUNNER_MAX_BYTES * 28) / 100;
-            let tail_budget = TEST_RUNNER_MAX_BYTES.saturating_sub(head_budget + 40);
-            let head_end = joined.floor_char_boundary(head_budget);
-            let tail_start = joined.ceil_char_boundary(joined.len().saturating_sub(tail_budget));
-            format!(
-                "{}\n[... middle truncated ...]\n{}",
-                &joined[..head_end],
-                &joined[tail_start..]
-            )
-        }
+        cap_test_runner_output(kept.join("\n"))
     }
+}
+
+/// Test-runner summaries stay under this many bytes: a head and a tail around a marker for the cut middle.
+const TEST_RUNNER_MAX_BYTES: usize = 2_400;
+
+fn cap_test_runner_output(joined: String) -> String {
+    if joined.len() <= TEST_RUNNER_MAX_BYTES {
+        return joined;
+    }
+    let head_budget = (TEST_RUNNER_MAX_BYTES * 28) / 100;
+    let tail_budget = TEST_RUNNER_MAX_BYTES.saturating_sub(head_budget + 40);
+    let head_end = joined.floor_char_boundary(head_budget);
+    let tail_start = joined.ceil_char_boundary(joined.len().saturating_sub(tail_budget));
+    format!(
+        "{}\n[... middle truncated ...]\n{}",
+        &joined[..head_end],
+        &joined[tail_start..]
+    )
 }
 
 /// A line where the runner itself states a total or the verdict: unittest `Ran 24 tests in 0.5s` and `OK`, pytest
@@ -921,29 +925,12 @@ pub(super) fn filter_test_runner_with_exit(raw: &str, exit_code: Option<i32>) ->
         }
     }
 
-    const TEST_RUNNER_MAX_BYTES: usize = 2_400;
-    let cap_output = |joined: String| -> String {
-        if joined.len() <= TEST_RUNNER_MAX_BYTES {
-            joined
-        } else {
-            let head_budget = (TEST_RUNNER_MAX_BYTES * 28) / 100;
-            let tail_budget = TEST_RUNNER_MAX_BYTES.saturating_sub(head_budget + 40);
-            let head_end = joined.floor_char_boundary(head_budget);
-            let tail_start = joined.ceil_char_boundary(joined.len().saturating_sub(tail_budget));
-            format!(
-                "{}\n[... middle truncated ...]\n{}",
-                &joined[..head_end],
-                &joined[tail_start..]
-            )
-        }
-    };
-
     let failed = exit_code.is_some_and(|code| code != 0);
     if kept.is_empty() && failed {
         return if non_noise_all.is_empty() {
-            cap_output(clean.into_owned())
+            cap_test_runner_output(clean.into_owned())
         } else {
-            cap_output(non_noise_all.join("\n"))
+            cap_test_runner_output(non_noise_all.join("\n"))
         };
     }
 
@@ -955,7 +942,7 @@ pub(super) fn filter_test_runner_with_exit(raw: &str, exit_code: Option<i32>) ->
         return if non_noise_tail.is_empty() {
             "tests: ok".to_string()
         } else {
-            cap_output(non_noise_tail.join("\n"))
+            cap_test_runner_output(non_noise_tail.join("\n"))
         };
     }
     if saw_passing
@@ -972,7 +959,7 @@ pub(super) fn filter_test_runner_with_exit(raw: &str, exit_code: Option<i32>) ->
     if kept.is_empty() {
         raw.to_string()
     } else {
-        cap_output(kept.join("\n"))
+        cap_test_runner_output(kept.join("\n"))
     }
 }
 

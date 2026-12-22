@@ -223,9 +223,60 @@ pub(crate) fn window_read(args: &[String]) -> Result<String> {
     })
 }
 
+/// The command an allowlisted window read stands for, built directly: the hot reads (every start, focus and Mini poll)
+/// skip `Cli::try_parse_from`, which builds the clap tree of ~60 subcommands for a fixed argument list (#955). `None`
+/// (a read whose feature is not compiled in) falls back to clap, which reports it as before.
+fn window_read_action(args: &[&str]) -> Option<Action> {
+    Some(match args {
+        ["status", "--memory"] => Action::Status { memory: true },
+        ["jobs"] => Action::Jobs { action: None },
+        #[cfg(feature = "memory")]
+        ["projects"] => Action::Projects {
+            action: None,
+            quick: false,
+        },
+        #[cfg(feature = "memory")]
+        ["projects", "--quick"] => Action::Projects {
+            action: None,
+            quick: true,
+        },
+        #[cfg(feature = "memory")]
+        ["activity"] => Action::Activity { days: 7 },
+        ["corpora"] => Action::Corpora { action: None },
+        #[cfg(feature = "library")]
+        ["docs", "list"] => Action::Docs {
+            action: DocsAction::List,
+        },
+        #[cfg(all(feature = "library", feature = "code"))]
+        ["docs", "auto"] => Action::Docs {
+            action: DocsAction::Auto {
+                project: None,
+                yes: false,
+                no: false,
+                no_embed: false,
+                max_pages: 1000,
+                model: Vec::new(),
+            },
+        },
+        ["options"] => Action::Options,
+        #[cfg(feature = "memory")]
+        ["memory", "health", "--last"] => Action::Memory {
+            action: MemoryAction::Health {
+                handoff_ttl: None,
+                dry_run: false,
+                last: true,
+            },
+        },
+        _ => return None,
+    })
+}
+
 fn run_window_read(args: &[&str]) -> Result<String> {
-    let cli = Cli::try_parse_from(std::iter::once("footnote").chain(args.iter().copied()))
-        .map_err(|e| anyhow::anyhow!(e.to_string()))?;
+    let cli = match window_read_action(args) {
+        Some(command) => Cli { db: None, command },
+        None => Cli::try_parse_from(std::iter::once("footnote").chain(args.iter().copied()))
+            .map_err(|e| anyhow::anyhow!(e.to_string()))?,
+    };
     let name = action_name(&cli.command);
     let uncapped = matches!(cli.command, Action::Corpora { .. });
     let value = crate::metrics::timed!(format!("cli.{name}"), execute(cli))?;
@@ -2651,18 +2702,109 @@ fn hook_fast_path<S: AsRef<std::ffi::OsStr>>(args: &[S]) -> Option<Option<HookSt
 enum FastPath {
     Version,
     Hook(Option<HookStep>),
+    /// A hot command built without clap (#955); it runs on the command thread like a parsed one.
+    Cli(Box<Cli>),
+}
+
+/// The `--family` values clap accepts for `footnote run`.
+const RUN_FAMILIES: &[&str] = &[
+    "cargo-test",
+    "cargo-build",
+    "tests",
+    "git",
+    "search",
+    "linter",
+    "listing",
+    "generic",
+];
+
+/// `footnote run [--raw|--no-store|--no-footer|--raw-stderr|--family <F>] -- <cmd...>`, the form the agent hook rewrites
+/// every shell call to. Any other flag, a repeated flag, a bad family, a missing `--` or an empty command is left to clap
+/// (which reports it or prints `--help`).
+fn run_fast_path<S: AsRef<std::ffi::OsStr>>(args: &[S]) -> Option<Action> {
+    let (mut raw, mut no_store, mut no_footer, mut raw_stderr) = (false, false, false, false);
+    let mut family: Option<String> = None;
+    let mut separator = None;
+    let mut i = 0;
+    while let Some(arg) = args.get(i) {
+        i += 1;
+        let flag = match arg.as_ref().to_str()? {
+            "--raw" => &mut raw,
+            "--no-store" => &mut no_store,
+            "--no-footer" => &mut no_footer,
+            "--raw-stderr" => &mut raw_stderr,
+            "--family" => {
+                let value = args.get(i)?.as_ref().to_str()?;
+                if family.is_some() || !RUN_FAMILIES.contains(&value) {
+                    return None;
+                }
+                family = Some(value.to_owned());
+                i += 1;
+                continue;
+            }
+            "--" => {
+                separator = Some(i);
+                break;
+            }
+            _ => return None,
+        };
+        if std::mem::replace(flag, true) {
+            return None;
+        }
+    }
+    let command = args[separator?..]
+        .iter()
+        .map(|a| a.as_ref().to_str().map(str::to_owned))
+        .collect::<Option<Vec<_>>>()?;
+    if command.is_empty() {
+        return None;
+    }
+    Some(Action::Run {
+        raw,
+        no_store,
+        stdin: false,
+        rewrite: None,
+        family,
+        no_footer,
+        raw_stderr,
+        command,
+    })
+}
+
+/// `footnote mcp` and `footnote --db <path> mcp`, the line every agent's MCP config starts the server with.
+fn mcp_fast_path<S: AsRef<std::ffi::OsStr>>(args: &[S]) -> Option<Cli> {
+    let db = match args {
+        [mcp] if mcp.as_ref() == "mcp" => None,
+        [flag, path, mcp] if flag.as_ref() == "--db" && mcp.as_ref() == "mcp" => {
+            let path = path.as_ref();
+            if path.is_empty() || path.to_str().is_some_and(|p| p.starts_with('-')) {
+                return None;
+            }
+            Some(PathBuf::from(path))
+        }
+        _ => return None,
+    };
+    Some(Cli {
+        db,
+        command: Action::Mcp,
+    })
 }
 
 fn cli_fast_path<S: AsRef<std::ffi::OsStr>>(args: &[S]) -> Option<FastPath> {
     match args {
         [flag] if flag.as_ref() == "--version" || flag.as_ref() == "-V" => Some(FastPath::Version),
         [first, rest @ ..] if first.as_ref() == "hook" => hook_fast_path(rest).map(FastPath::Hook),
-        _ => None,
+        [first, rest @ ..] if first.as_ref() == "run" => {
+            run_fast_path(rest).map(|command| FastPath::Cli(Box::new(Cli { db: None, command })))
+        }
+        _ => mcp_fast_path(args).map(|cli| FastPath::Cli(Box::new(cli))),
     }
 }
 
 /// Fast-path `footnote --version`/`-V` and `footnote hook [lean|embed]` before spawning an 8 MiB worker thread
-/// on non-MSVC targets or building the full ~60-subcommand clap parser. Returns `true` if handled.
+/// on non-MSVC targets or building the full ~60-subcommand clap parser. Returns `true` if handled. The `run` and
+/// `mcp` fast paths need the big stack, so they are left to `run`, which `main` calls on it.
+#[cfg_attr(all(windows, target_env = "msvc"), allow(dead_code))]
 pub(crate) fn try_fast_path() -> bool {
     let args: Vec<_> = std::env::args_os().skip(1).collect();
     match cli_fast_path(&args) {
@@ -2674,16 +2816,34 @@ pub(crate) fn try_fast_path() -> bool {
             run_hook(step.as_ref());
             true
         }
-        None => false,
+        Some(FastPath::Cli(_)) | None => false,
     }
 }
 
 pub fn run() {
-    if try_fast_path() {
-        return;
-    }
-    let cli = match Cli::try_parse() {
-        Ok(c) => c,
+    let args: Vec<_> = std::env::args_os().skip(1).collect();
+    let cli = match cli_fast_path(&args) {
+        Some(FastPath::Cli(cli)) => *cli,
+        Some(FastPath::Version) => {
+            println!("{} {}", env!("CARGO_PKG_NAME"), env!("CARGO_PKG_VERSION"));
+            return;
+        }
+        Some(FastPath::Hook(step)) => {
+            run_hook(step.as_ref());
+            return;
+        }
+        None => match parse_cli() {
+            Some(cli) => cli,
+            None => return,
+        },
+    };
+    run_cli(cli);
+}
+
+/// Parse `argv` with clap; `None` when it printed `--help`/`--version` (a normal end). A usage error exits with 2.
+fn parse_cli() -> Option<Cli> {
+    match Cli::try_parse() {
+        Ok(c) => Some(c),
         Err(e)
             if matches!(
                 e.kind(),
@@ -2691,13 +2851,16 @@ pub fn run() {
             ) =>
         {
             print!("{e}");
-            return;
+            None
         }
         Err(e) => {
             println!("{}", json!({"error":e.to_string()}));
             std::process::exit(2);
         }
-    };
+    }
+}
+
+fn run_cli(cli: Cli) {
     #[cfg(all(feature = "encryption", windows))]
     if let Action::Personal { action } = &cli.command {
         if let Err(e) = crate::personal::run(action) {
@@ -2853,6 +3016,265 @@ mod crash_report_tests {
         let hr = unsafe { WerGetFlags(GetCurrentProcess(), &mut flags) };
         assert_eq!(hr, 0);
         assert_ne!(flags & WER_FAULT_REPORTING_FLAG_NOHEAP, 0);
+    }
+}
+
+#[cfg(test)]
+mod bypass_clap_tests {
+    use super::*;
+
+    /// Parse `args` with the full clap tree on a thread with the stack `run` gives it.
+    fn clap_parse(args: &[&str]) -> Option<Cli> {
+        let args: Vec<String> = args.iter().map(|a| (*a).to_string()).collect();
+        std::thread::Builder::new()
+            .stack_size(8 << 20)
+            .spawn(move || {
+                Cli::try_parse_from(std::iter::once("footnote".to_string()).chain(args)).ok()
+            })
+            .unwrap()
+            .join()
+            .unwrap()
+    }
+
+    type RunFields = (
+        bool,
+        bool,
+        bool,
+        Option<String>,
+        Option<String>,
+        bool,
+        bool,
+        Vec<String>,
+    );
+
+    fn run_fields(a: &Action) -> Option<RunFields> {
+        match a {
+            Action::Run {
+                raw,
+                no_store,
+                stdin,
+                rewrite,
+                family,
+                no_footer,
+                raw_stderr,
+                command,
+            } => Some((
+                *raw,
+                *no_store,
+                *stdin,
+                rewrite.clone(),
+                family.clone(),
+                *no_footer,
+                *raw_stderr,
+                command.clone(),
+            )),
+            _ => None,
+        }
+    }
+
+    #[test]
+    fn window_reads_are_built_without_clap_and_equal_the_parsed_commands() {
+        let mut built = 0;
+        for read in WINDOW_READS {
+            let Some(direct) = window_read_action(read) else {
+                // Only a read whose feature is not compiled in is left to clap.
+                continue;
+            };
+            built += 1;
+            let parsed = clap_parse(read).expect("clap parses an allowlisted read");
+            assert_eq!(
+                action_name(&direct),
+                action_name(&parsed.command),
+                "{read:?}"
+            );
+            assert!(parsed.db.is_none());
+            let same = match (&direct, &parsed.command) {
+                (Action::Status { memory: a }, Action::Status { memory: b }) => a == b,
+                (Action::Jobs { action: None }, Action::Jobs { action: None }) => true,
+                (Action::Corpora { action: None }, Action::Corpora { action: None }) => true,
+                (Action::Options, Action::Options) => true,
+                #[cfg(feature = "memory")]
+                (
+                    Action::Projects {
+                        action: None,
+                        quick: a,
+                    },
+                    Action::Projects {
+                        action: None,
+                        quick: b,
+                    },
+                ) => a == b,
+                #[cfg(feature = "memory")]
+                (Action::Activity { days: a }, Action::Activity { days: b }) => a == b,
+                #[cfg(feature = "memory")]
+                (
+                    Action::Memory {
+                        action:
+                            MemoryAction::Health {
+                                handoff_ttl: None,
+                                dry_run: false,
+                                last: a,
+                            },
+                    },
+                    Action::Memory {
+                        action:
+                            MemoryAction::Health {
+                                handoff_ttl: None,
+                                dry_run: false,
+                                last: b,
+                            },
+                    },
+                ) => a == b,
+                #[cfg(feature = "library")]
+                (
+                    Action::Docs {
+                        action: DocsAction::List,
+                    },
+                    Action::Docs {
+                        action: DocsAction::List,
+                    },
+                ) => true,
+                #[cfg(all(feature = "library", feature = "code"))]
+                (
+                    Action::Docs {
+                        action:
+                            DocsAction::Auto {
+                                project: None,
+                                yes: false,
+                                no: false,
+                                no_embed: false,
+                                max_pages: a,
+                                model: ma,
+                            },
+                    },
+                    Action::Docs {
+                        action:
+                            DocsAction::Auto {
+                                project: None,
+                                yes: false,
+                                no: false,
+                                no_embed: false,
+                                max_pages: b,
+                                model: mb,
+                            },
+                    },
+                ) => a == b && ma.is_empty() && mb.is_empty(),
+                _ => false,
+            };
+            assert!(same, "{read:?}");
+        }
+        assert!(
+            built >= 4,
+            "the feature-free reads are always built directly"
+        );
+    }
+
+    #[test]
+    fn anything_but_the_exact_reads_is_left_to_clap() {
+        for args in [
+            &["status"][..],
+            &["status", "--memory", "--other"],
+            &["jobs", "cancel", "x"],
+            &["projects", "add"],
+            &["activity", "--days", "3"],
+            &["corpora", "prune"],
+            &["docs", "add"],
+            &["memory", "health"],
+            &["memory", "health", "--dry-run"],
+            &[],
+        ] {
+            assert!(window_read_action(args).is_none(), "{args:?}");
+        }
+    }
+
+    #[test]
+    fn run_fast_path_matches_clap_on_the_hook_forms() {
+        for args in [
+            &["run", "--", "cargo", "test"][..],
+            &["run", "--raw", "--", "git", "status"],
+            &["run", "--no-store", "--no-footer", "--", "ls", "-la"],
+            &[
+                "run",
+                "--raw-stderr",
+                "--family",
+                "git",
+                "--",
+                "git",
+                "log",
+                "--oneline",
+            ],
+            &[
+                "run",
+                "--family",
+                "cargo-test",
+                "--no-footer",
+                "--",
+                "cargo",
+                "test",
+                "--",
+                "--nocapture",
+            ],
+            &["run", "--", "--version"],
+        ] {
+            let Some(FastPath::Cli(fast)) = cli_fast_path(args) else {
+                panic!("{args:?} should take the fast path");
+            };
+            assert!(fast.db.is_none());
+            let parsed = clap_parse(args).expect("clap parses it");
+            assert_eq!(
+                run_fields(&fast.command),
+                run_fields(&parsed.command),
+                "{args:?}"
+            );
+            assert!(run_fields(&fast.command).is_some());
+        }
+    }
+
+    #[test]
+    fn run_fast_path_leaves_the_rest_to_clap() {
+        for args in [
+            &["run"][..],
+            &["run", "--help"],
+            &["run", "-h"],
+            &["run", "--raw"],
+            &["run", "--raw", "--"],
+            &["run", "cargo", "test"],
+            &["run", "--raw", "--raw", "--", "x"],
+            &["run", "--family", "bogus", "--", "x"],
+            &["run", "--family", "git", "--family", "git", "--", "x"],
+            &["run", "--family"],
+            &["run", "--family=git", "--", "x"],
+            &["run", "--stdin", "--", "x"],
+            &["run", "--rewrite", "x", "--", "y"],
+            &["run", "--unknown", "--", "x"],
+        ] {
+            assert!(cli_fast_path(args).is_none(), "{args:?}");
+        }
+    }
+
+    #[test]
+    fn mcp_fast_path_takes_the_server_line_only() {
+        let Some(FastPath::Cli(plain)) = cli_fast_path(&["mcp"]) else {
+            panic!("mcp");
+        };
+        assert!(plain.db.is_none() && matches!(plain.command, Action::Mcp));
+        let Some(FastPath::Cli(with_db)) = cli_fast_path(&["--db", "m.db", "mcp"]) else {
+            panic!("--db m.db mcp");
+        };
+        assert_eq!(with_db.db.as_deref(), Some(Path::new("m.db")));
+        assert!(matches!(with_db.command, Action::Mcp));
+        for args in [
+            &["mcp", "--help"][..],
+            &["--db", "m.db", "mcp", "--help"],
+            &["--db", "-x", "mcp"],
+            &["--db", "", "mcp"],
+            &["--db=m.db", "mcp"],
+            &["--db", "m.db"],
+            &["--db", "m.db", "serve"],
+            &["--help"],
+        ] {
+            assert!(cli_fast_path(args).is_none(), "{args:?}");
+        }
     }
 }
 

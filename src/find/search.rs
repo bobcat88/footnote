@@ -855,30 +855,41 @@ pub(super) fn code(state: &Path, query: &str, limit: usize, timing: &FindTiming)
         }
         let symbol = *segments.last().unwrap_or(&query);
         let qualifier = (segments.len() > 1).then(|| segments[..segments.len() - 1].join("::"));
-        let graphs: Vec<PathBuf> = std::fs::read_dir(state.join("code"))
+        let mut graphs: Vec<PathBuf> = std::fs::read_dir(state.join("code"))
             .into_iter()
             .flatten()
             .flatten()
             .map(|e| e.path())
             .filter(|p| p.extension().is_some_and(|x| x == "db"))
             .collect();
+        // `read_dir` order is the file system's: sort, so the same graphs give the same answer on every run.
+        graphs.sort();
         if graphs.is_empty() {
             FindTiming::add(&timing.code_search_us, t_code);
             return Ok(json!({"state": "empty", "results": []}));
         }
         let mut results = Vec::new();
-        for g in &graphs {
-            // A graph that cannot be read is skipped: one stale project must not hide the others.
-            let lookup = if crate::app::reader_pool::enabled() {
+        // The graphs are searched at once, each on its own connection; the answers are read in the graphs' order.
+        let resident = crate::app::reader_pool::enabled();
+        let paths: Vec<&Path> = graphs.iter().map(PathBuf::as_path).collect();
+        let lookups = super::corpora::map_parallel(&paths, |g| {
+            if resident {
                 if footnote_core::no_links(g).is_err() {
-                    continue;
+                    return None;
                 }
+                // The pool opens a fresh connection, and keeps none, while the graph is being rebuilt.
                 crate::code_pool::global_pool()
-                    .with_conn(g, |conn| footnote_code::lookup_in(conn, symbol, limit))
+                    .with_conn(g, |conn| {
+                        footnote_code::lookup_summary_in(conn, symbol, limit)
+                    })
+                    .ok()
             } else {
-                footnote_code::lookup_summary(g, symbol, limit)
-            };
-            let Ok(v) = lookup else {
+                footnote_code::lookup_summary(g, symbol, limit).ok()
+            }
+        });
+        for v in lookups {
+            // A graph that cannot be read is skipped: one stale project must not hide the others.
+            let Some(v) = v else {
                 continue;
             };
             for s in v["symbols"].as_array().into_iter().flatten() {

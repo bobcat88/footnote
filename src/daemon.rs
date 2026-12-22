@@ -83,6 +83,9 @@ fn trim_idle_caches(idle: Option<Duration>, started_at: u64, unloaded: &mut Opti
         crate::app::reader_pool::clear();
         #[cfg(feature = "code")]
         crate::code_pool::global_pool().clear();
+        // Drops the candidate-pool cache and the memory hot index (#983) with the other idle RAM.
+        #[cfg(feature = "memory")]
+        footnote_memory::clear_candidate_cache();
     }
 }
 

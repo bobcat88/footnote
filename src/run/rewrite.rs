@@ -413,34 +413,35 @@ pub(super) fn argv_is_read_only(argv: &[&str]) -> bool {
 /// Test and lint runs (#612) leave tracked sources alone unless a flag asks them to fix, write or emit a report file.
 // shortcut: best-effort flag denylist, so plugin flags (`pytest --snapshot-update`) and tests or `build.rs` that rewrite
 // tracked files still run without the pre-check sync until the next sync; upgrade to a sandbox if that matters.
+/// Flags that make a test or lint run write to tracked files or leave a report behind, matched exactly.
+#[cfg(all(feature = "memory", feature = "code"))]
+const MUTATING_FLAGS: &[&str] = &[
+    "-i",
+    "-o",
+    "-w",
+    "--unsafe-fixes",
+    "--add-noqa",
+    "--watch",
+    "--cache-clear",
+];
+/// Flag prefixes with the same effect (`--fix`, `--fix-only`, `--output=...`, `--junit-xml`, `--cov-report=html`).
+#[cfg(all(feature = "memory", feature = "code"))]
+const MUTATING_FLAG_PREFIXES: &[&str] = &[
+    "--fix",
+    "--output",
+    "--junit",
+    "--html",
+    "--xml",
+    "--cov-report",
+    "--report",
+    "--write",
+    "--in-place",
+];
+
 #[cfg(all(feature = "memory", feature = "code"))]
 pub(super) fn check_args_are_read_only(args: &[&str]) -> bool {
     !args.iter().any(|a| {
-        matches!(
-            *a,
-            "-i" | "-o"
-                | "--fix"
-                | "--fix-only"
-                | "--unsafe-fixes"
-                | "--add-noqa"
-                | "--write"
-                | "--in-place"
-                | "--watch"
-                | "-w"
-                | "--cache-clear"
-        ) || [
-            "--fix",
-            "--output",
-            "--junit",
-            "--html",
-            "--xml",
-            "--cov-report",
-            "--report",
-            "--write",
-            "--in-place",
-        ]
-        .iter()
-        .any(|p| a.starts_with(p))
+        MUTATING_FLAGS.contains(a) || MUTATING_FLAG_PREFIXES.iter().any(|p| a.starts_with(p))
     })
 }
 
@@ -1210,27 +1211,59 @@ pub(super) fn keeps_running(argv: &[String]) -> bool {
     })
 }
 
+/// Binaries whose every run is worth the generic filter.
+const ALWAYS_WRAPPED: &[&str] = &[
+    "find", "fd", "tree", "du", "make", "mvn", "mvnw", "gradle", "gradlew",
+];
+/// Binaries worth wrapping only for these subcommands.
+const WRAPPED_SUBCOMMANDS: &[(&str, &[&str])] = &[
+    ("cargo", &["fmt", "install", "update", "fetch", "tree"]),
+    ("uv", &["sync", "lock", "add", "remove", "pip"]),
+    ("pip", &["install", "list"]),
+    ("pip3", &["install", "list"]),
+    ("dotnet", &["build", "test", "restore", "format"]),
+    ("go", &["build", "vet", "mod"]),
+    ("docker", &["build", "ps", "images", "logs", "pull"]),
+    ("kubectl", &["get", "describe", "logs"]),
+];
+/// `npm`, `pnpm`, `yarn` and `bun` subcommands worth wrapping outright.
+const PACKAGE_MANAGER_WRAPPED: &[&str] = &[
+    "ci", "install", "i", "add", "build", "lint", "audit", "outdated", "ls", "list",
+];
+/// `npm`, `pnpm`, `yarn` and `bun` subcommands that run another tool, worth wrapping when it names a build word.
+const PACKAGE_MANAGER_RUNNERS: &[&str] = &["run", "run-script", "exec", "dlx", "x"];
+/// `gh` subcommands that print little or open something.
+const GH_UNWRAPPED: &[&str] = &[
+    "auth",
+    "browse",
+    "codespace",
+    "extension",
+    "alias",
+    "config",
+];
+/// Words that make an `npx` or package-manager run a build, test or install.
+const BUILD_WORDS: &[&str] = &[
+    "build",
+    "test",
+    "lint",
+    "check",
+    "typecheck",
+    "type-check",
+    "deploy",
+    "install",
+    "add",
+    "generate",
+    "migrate",
+    "publish",
+    "format",
+    "fmt",
+    "audit",
+    "ci",
+];
+
 /// Commands outside the dedicated filters that still print enough to be worth the generic filter (long output is cut
 /// to its head, tail and error lines, with the full text kept behind a handle). Everything else is left alone.
 pub(super) fn worth_wrapping(argv: &[String]) -> bool {
-    const BUILD_WORDS: &[&str] = &[
-        "build",
-        "test",
-        "lint",
-        "check",
-        "typecheck",
-        "type-check",
-        "deploy",
-        "install",
-        "add",
-        "generate",
-        "migrate",
-        "publish",
-        "format",
-        "fmt",
-        "audit",
-        "ci",
-    ];
     let bin = Path::new(&argv[0])
         .file_stem()
         .and_then(|s| s.to_str())
@@ -1240,50 +1273,30 @@ pub(super) fn worth_wrapping(argv: &[String]) -> bool {
     if keeps_running(argv) {
         return false;
     }
+    let sub_in = |list: &[&str]| sub.as_deref().is_some_and(|s| list.contains(&s));
     let names_build = || {
         argv[1..]
             .iter()
             .any(|a| BUILD_WORDS.contains(&a.to_ascii_lowercase().as_str()))
     };
-    match bin.as_str() {
-        "find" | "fd" | "tree" | "du" => true,
+    let bin = bin.as_str();
+    if ALWAYS_WRAPPED.contains(&bin) {
+        return true;
+    }
+    if let Some((_, subs)) = WRAPPED_SUBCOMMANDS.iter().find(|(b, _)| *b == bin) {
+        return sub_in(subs);
+    }
+    match bin {
         "npx" | "pnpx" | "bunx" => names_build(),
-        "npm" | "pnpm" | "yarn" | "bun" => match sub.as_deref() {
-            Some(
-                "ci" | "install" | "i" | "add" | "build" | "lint" | "audit" | "outdated" | "ls"
-                | "list",
-            ) => true,
-            Some("run" | "run-script" | "exec" | "dlx" | "x") => names_build(),
-            _ => false,
-        },
-        "cargo" => matches!(
-            sub.as_deref(),
-            Some("fmt" | "install" | "update" | "fetch" | "tree")
-        ),
-        "gh" => {
-            !matches!(
-                sub.as_deref(),
-                Some("auth" | "browse" | "codespace" | "extension" | "alias" | "config")
-            ) && !argv[1..]
-                .iter()
-                .any(|a| a == "-q" || a.starts_with("--jq") || a.starts_with("--template"))
+        "npm" | "pnpm" | "yarn" | "bun" => {
+            sub_in(PACKAGE_MANAGER_WRAPPED) || (sub_in(PACKAGE_MANAGER_RUNNERS) && names_build())
         }
-        "uv" => matches!(
-            sub.as_deref(),
-            Some("sync" | "lock" | "add" | "remove" | "pip")
-        ),
-        "pip" | "pip3" => matches!(sub.as_deref(), Some("install" | "list")),
-        "make" | "mvn" | "mvnw" | "gradle" | "gradlew" => true,
-        "dotnet" => matches!(
-            sub.as_deref(),
-            Some("build" | "test" | "restore" | "format")
-        ),
-        "go" => matches!(sub.as_deref(), Some("build" | "vet" | "mod")),
-        "docker" => matches!(
-            sub.as_deref(),
-            Some("build" | "ps" | "images" | "logs" | "pull")
-        ),
-        "kubectl" => matches!(sub.as_deref(), Some("get" | "describe" | "logs")),
+        "gh" => {
+            !sub_in(GH_UNWRAPPED)
+                && !argv[1..]
+                    .iter()
+                    .any(|a| a == "-q" || a.starts_with("--jq") || a.starts_with("--template"))
+        }
         _ => false,
     }
 }
@@ -1358,27 +1371,10 @@ pub(super) fn word_spans(s: &str) -> Option<Vec<(usize, usize, String)>> {
 }
 
 pub(crate) fn split_simple_words(s: &str) -> Option<Vec<String>> {
-    let mut words = Vec::new();
-    let mut cur = String::new();
-    let mut quote: Option<char> = None;
-    for c in s.chars() {
-        match (quote, c) {
-            (Some(q), ch) if ch == q => quote = None,
-            (Some(_), ch) => cur.push(ch),
-            (None, '\'' | '"') => quote = Some(c),
-            (None, ch) if ch.is_whitespace() => {
-                if !cur.is_empty() {
-                    words.push(std::mem::take(&mut cur));
-                }
-            }
-            (None, ch) => cur.push(ch),
-        }
-    }
-    if quote.is_some() {
-        return None;
-    }
-    if !cur.is_empty() {
-        words.push(cur);
-    }
+    let words: Vec<String> = word_spans(s)?
+        .into_iter()
+        .map(|(_, _, word)| word)
+        .filter(|word| !word.is_empty())
+        .collect();
     (!words.is_empty()).then_some(words)
 }

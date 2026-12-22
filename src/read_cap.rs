@@ -8,6 +8,7 @@
 //! images, PDFs and notebooks, and files the user named pass through to the host. Transcript scanning streams with bounded
 //! memory, and the hook never fails closed: any error passes the read.
 
+use crate::run::{event_cwd, extract_path_arg, has_slice_args, tool_input_object};
 use ignore::gitignore::{Gitignore, GitignoreBuilder};
 use serde_json::Value;
 use std::{
@@ -36,7 +37,8 @@ const TRANSCRIPT_MAX: u64 = 64 * 1024 * 1024;
 const TRANSCRIPT_LINE_MAX: usize = 2 * 1024 * 1024;
 /// Stream reader chunk size for transcript scanning.
 const TRANSCRIPT_BUF: usize = 64 * 1024;
-/// `Read` / `read_file` handle these themselves (images, PDFs, notebooks, audio, video).
+/// `Read` / `read_file` handle these themselves (images, PDFs, notebooks, audio, video). Narrower than
+/// `run::EXEMPT_READ_EXTENSIONS` on purpose: archives, executables and databases still get the size summary here.
 const EXEMPT_EXTENSIONS: &[&str] = &[
     "png", "jpg", "jpeg", "gif", "webp", "bmp", "ico", "svg", "pdf", "ipynb", "mp4", "webm", "mov",
     "mp3", "wav", "ogg", "flac",
@@ -54,58 +56,16 @@ fn is_antigravity(event: &Value) -> bool {
         || event.get("workspacePaths").is_some()
 }
 
-fn event_cwd(event: &Value) -> Option<&Path> {
-    ["cwd", "workspaceRoot"]
-        .into_iter()
-        .filter_map(|k| event[k].as_str())
-        .find(|s| !s.is_empty())
-        .or_else(|| {
-            event["workspacePaths"]
-                .as_array()
-                .and_then(|arr| arr.first())
-                .and_then(Value::as_str)
-                .filter(|s| !s.is_empty())
-        })
-        .map(Path::new)
-}
-
 /// The reason to deny a whole-file Claude Code `Read` or Antigravity `read_file`/`view_file`, or `None` to let it through.
 /// Call it after the graph-first outline: an indexed file gets its outline, and only what the graph left gets this.
 pub(crate) fn cap_instead(event: &Value) -> Option<String> {
-    let input = event
-        .get("tool_input")
-        .or_else(|| event.get("toolInput"))
-        .or_else(|| event.get("toolCall").and_then(|tc| tc.get("args")))
-        .and_then(Value::as_object)?;
-    let has_slice = [
-        "offset",
-        "limit",
-        "StartLine",
-        "EndLine",
-        "ByteOffset",
-        "start_line",
-        "end_line",
-    ]
-    .iter()
-    .any(|k| input.get(*k).is_some_and(|v| !v.is_null()));
-    if has_slice {
+    let input = tool_input_object(event)?;
+    if has_slice_args(input) {
         return None;
     }
-    let raw_path = ["file_path", "Path", "path", "AbsolutePath"]
-        .iter()
-        .filter_map(|k| input.get(*k).and_then(Value::as_str))
-        .find(|s| !s.is_empty())?;
+    let (_, path_buf) =
+        extract_path_arg(event, input, &["file_path", "Path", "path", "AbsolutePath"])?;
     let cwd = event_cwd(event);
-    let path_buf = {
-        let p = Path::new(raw_path);
-        if p.is_relative()
-            && let Some(cwd) = cwd
-        {
-            cwd.join(p)
-        } else {
-            p.to_path_buf()
-        }
-    };
     let file = path_buf.as_path();
     let ext = file
         .extension()
@@ -208,17 +168,9 @@ fn same_path(a: &Path, b: &Path) -> bool {
     }
     #[cfg(windows)]
     {
-        let norm = |p: &Path| {
-            let s = p.to_string_lossy().replace('\\', "/");
-            if s.get(..8)
-                .is_some_and(|p| p.eq_ignore_ascii_case("//?/UNC/"))
-            {
-                format!("//{}", &s[8..])
-            } else {
-                s.strip_prefix("//?/").unwrap_or(&s).to_string()
-            }
-        };
-        norm(a).eq_ignore_ascii_case(&norm(b))
+        footnote_core::path_map::normalize_path_key(&a.to_string_lossy()).eq_ignore_ascii_case(
+            &footnote_core::path_map::normalize_path_key(&b.to_string_lossy()),
+        )
     }
     #[cfg(not(windows))]
     {
@@ -1322,23 +1274,6 @@ mod tests {
                 start.elapsed() < Duration::from_secs(2),
                 "/dev/zero blocked or was read"
             );
-        }
-    }
-}
-
-#[cfg(all(test, windows))]
-mod unc_tests {
-    #[test]
-    fn same_unc_path() {
-        use std::path::Path;
-        for path in [
-            r"\\?\UNC\server\share\repo\file.rs",
-            r"\\?\unc\server\share\repo\file.rs",
-        ] {
-            assert!(super::same_path(
-                Path::new(path),
-                Path::new(r"\\server\share\repo\file.rs")
-            ));
         }
     }
 }

@@ -177,6 +177,12 @@ pub fn lookup_summary(db: &Path, name: &str, limit: usize) -> Result<Value> {
     lookup_symbols(db, name, limit, LookupMode::Summary)
 }
 
+/// [`lookup_summary`] on an open graph, without the `graph` block: the same fields, for callers that hold a (pooled)
+/// connection (#955).
+pub fn lookup_summary_in(c: &Connection, name: &str, limit: usize) -> Result<Value> {
+    lookup_conn(c, name, limit, LookupMode::Summary, false)
+}
+
 pub(crate) fn lookup_symbols(
     db: &Path,
     name: &str,
@@ -850,5 +856,23 @@ mod tests {
             "expected top.seed_ids to contain both 1 and 2, got {:?}",
             top.seed_ids
         );
+    }
+
+    #[test]
+    fn lookup_summary_in_matches_lookup_summary_on_an_open_graph() {
+        let dir = tempfile::tempdir().unwrap();
+        let repo = dir.path().join("proj");
+        let db = dir.path().join("code.db");
+        std::fs::create_dir_all(&repo).unwrap();
+        std::fs::write(
+            repo.join("a.js"),
+            "export function targetFn(x) { return x; }\nexport function caller() { return targetFn(1); }\n",
+        )
+        .unwrap();
+        crate::index(&repo, &db).unwrap();
+        let by_path = lookup_summary(&db, "targetFn", 10).unwrap();
+        let by_conn = lookup_summary_in(&open_reader(&db).unwrap(), "targetFn", 10).unwrap();
+        assert_eq!(by_conn, by_path);
+        assert_eq!(by_conn["symbols"].as_array().unwrap().len(), 1);
     }
 }

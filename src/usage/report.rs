@@ -7,7 +7,8 @@ use super::delta::{
 use super::gain::{hook_decisions, lean_ledger, missed_commands};
 use super::parsers::{Parse, antigravity_line, claude_line, codex_line, dsh_line};
 use super::pricing::{
-    LITELLM_ACTIVE, LITELLM_SITE, PRICES, Tokens, bundled_litellm, load_litellm_cache_with_hash_in,
+    LITELLM_SITE, PRICES, Tokens, bundled_litellm, load_litellm_cache_with_hash_in,
+    set_litellm_active,
 };
 use anyhow::{Context, Result};
 use serde_json::{Value, json};
@@ -26,10 +27,7 @@ pub(super) fn session_in(state: Option<&Path>, path: &Path) -> Result<Value> {
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
     if let Some(st) = state {
-        let litellm = load_litellm_cache_with_hash_in(st).map(|(c, _)| c);
-        if let Ok(mut g) = LITELLM_ACTIVE.write() {
-            *g = litellm;
-        }
+        set_litellm_active(load_litellm_cache_with_hash_in(st).map(|(c, _)| c));
     }
 
     let candidates: [(&str, Parse); 4] = [
@@ -252,6 +250,17 @@ pub(super) fn usage_with_sources(
     source_list: &[(&'static str, PathBuf, Parse)],
     days: u16,
 ) -> Result<(Value, bool)> {
+    usage_with_ledger(state, source_list, days, None)
+}
+
+/// [`usage_with_sources`] with the Lean ledger the caller already read for the same `days` (`gain --attrib`), so the file
+/// is read once; `None` reads it here.
+pub(super) fn usage_with_ledger(
+    state: &Path,
+    source_list: &[(&'static str, PathBuf, Parse)],
+    days: u16,
+    ledger: Option<&Value>,
+) -> Result<(Value, bool)> {
     #[cfg(test)]
     let _litellm = super::pricing::LITELLM_TEST_LOCK
         .lock()
@@ -262,9 +271,7 @@ pub(super) fn usage_with_sources(
     let litellm_ver = litellm
         .as_ref()
         .map(|(c, h)| format!("{}:{h}", c.synced_at));
-    if let Ok(mut g) = LITELLM_ACTIVE.write() {
-        *g = litellm.map(|(c, _)| c);
-    }
+    set_litellm_active(litellm.map(|(c, _)| c));
     let bundled_synced_at = bundled_litellm().map(|c| c.synced_at.as_str());
     let price_version = match (&litellm_ver, bundled_synced_at) {
         (Some(d), Some(b)) => format!("{PRICES}+litellm:{d}+bundled:{b}"),
@@ -423,11 +430,18 @@ pub(super) fn usage_with_sources(
                 };
             }
             let sp = shard_path(&files_dir, &key);
+            // The file is exactly as the shard recorded it (same length and modification time, #955): nothing is read
+            // from it, so the shard is not rewritten and its bytes need not be hashed to find that out. The bytes are
+            // still dropped before `read_file_delta` (#908): only their hash is ever kept.
+            let unchanged = legacy.is_none()
+                && existing.as_ref().is_some_and(|e| {
+                    len == e.offset && mtime.is_some() && mtime == e.mtime_secs.zip(e.mtime_ns)
+                });
             let (mut st, prev_hash) = if let Some(leg) = legacy {
                 (leg, None)
             } else if existing.is_some() {
                 match read_shard(&sp, &key, &price_version) {
-                    Ok(Some((s, b))) => (s, Some(footnote_core::hash(&b))),
+                    Ok(Some((s, b))) => (s, (!unchanged).then(|| footnote_core::hash(&b))),
                     Ok(None) => (FileState::default(), None),
                     Err(e) => return WorkerOutcome::Fatal(e),
                 }
@@ -451,7 +465,7 @@ pub(super) fn usage_with_sources(
                 }
             };
             let mut shard_written = false;
-            if prev_hash.is_none() || changed {
+            if changed || (prev_hash.is_none() && !unchanged) {
                 let shard_ref = ShardRef {
                     key: &key,
                     prices: &price_version,
@@ -626,7 +640,10 @@ pub(super) fn usage_with_sources(
             manifest.entries.values().flat_map(|e| &e.limits),
             time::OffsetDateTime::now_utc().unix_timestamp(),
         ),
-        "measured_savings": measured_savings_in(state, &first),
+        "measured_savings": ledger.map_or_else(
+            || measured_savings_in(state, &first),
+            measured_savings_from,
+        ),
         "read": {"files": files, "new_bytes": new_bytes, "ms": started.elapsed().as_millis()},
     });
     #[cfg(feature = "memory")]
@@ -668,10 +685,13 @@ pub(super) fn limits(index: &Index, now: i64) -> Value {
 }
 
 pub(super) fn measured_savings_in(state: &Path, first: &str) -> Value {
+    measured_savings_from(&lean_ledger(state, first))
+}
+
+fn measured_savings_from(ledger: &Value) -> Value {
     let not_measured = json!([
         "behaviour skills: a saving exists only against a benchmark without them, so it is an estimate, not shown here"
     ]);
-    let ledger = lean_ledger(state, first);
     json!({
         "source": "Footnote Lean (usage/lean.jsonl: shell output filters and trimmed search results)",
         "note": "bytes measured directly before and after filtering; tokens estimated as bytes / 4; not priced, because trimmed output would also have been re-read at cache rates on later turns",
@@ -703,7 +723,7 @@ pub fn gain(days: u16, attrib: bool, missed: bool) -> Result<Value> {
         "total_saved_tokens_estimate": ledger["total_saved_tokens_estimate"],
     });
     if attrib {
-        let u = usage(days)?;
+        let (u, _) = usage_with_ledger(&state, &sources(), days, Some(&ledger))?;
         let t = &u["totals"];
         let input = t["input"].as_u64().unwrap_or(0);
         let cache_read = t["cache_read"].as_u64().unwrap_or(0);
