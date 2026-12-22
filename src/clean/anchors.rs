@@ -50,10 +50,18 @@ pub(super) fn find_code_db(
         return Some(direct);
     }
     let abs = std::path::absolute(root).ok()?;
-    let key = footnote_core::hash(abs.to_string_lossy().as_bytes());
+    let key = footnote_core::hash(footnote_core::path_hash_key(&abs).as_bytes());
     let direct = state.join("code").join(format!("{}.db", &key[..16]));
     if footnote_core::no_links(&direct).is_ok() && direct.is_file() {
         return Some(direct);
+    }
+    #[cfg(windows)]
+    {
+        let legacy_key = footnote_core::hash(abs.to_string_lossy().as_bytes());
+        let legacy = state.join("code").join(format!("{}.db", &legacy_key[..16]));
+        if legacy != direct && footnote_core::no_links(&legacy).is_ok() && legacy.is_file() {
+            return Some(legacy);
+        }
     }
     // Fallback: match normalized `meta.root` across `<state>/code/*.db` to tolerate Windows `/` vs `\` differences.
     let target_key = norm_path_key(&abs);
@@ -229,4 +237,30 @@ pub(super) fn sweep_with_conn(
         .map(|(name, ctx)| (name.as_str(), ctx))
         .collect();
     footnote_memory::sweep_stale_anchors_multi(read, &refs)
+}
+
+#[cfg(all(test, windows))]
+mod tests {
+    use super::find_code_db;
+
+    #[test]
+    fn find_code_db_matches_normalized_and_legacy_windows_hashes() {
+        let tmp = tempfile::tempdir().unwrap();
+        let state = tmp.path().join("state");
+        let code_dir = state.join("code");
+        std::fs::create_dir_all(&code_dir).unwrap();
+        let repo = tmp.path().join("MixedCaseProject");
+        std::fs::create_dir_all(&repo).unwrap();
+        let abs = std::path::absolute(&repo).unwrap();
+
+        let legacy_key = footnote_core::hash(abs.to_string_lossy().as_bytes());
+        let legacy_db = code_dir.join(format!("{}.db", &legacy_key[..16]));
+        std::fs::write(&legacy_db, b"legacy").unwrap();
+        assert_eq!(find_code_db(&state, &repo, None), Some(legacy_db));
+
+        let norm_key = footnote_core::hash(footnote_core::path_hash_key(&abs).as_bytes());
+        let norm_db = code_dir.join(format!("{}.db", &norm_key[..16]));
+        std::fs::write(&norm_db, b"norm").unwrap();
+        assert_eq!(find_code_db(&state, &repo, None), Some(norm_db));
+    }
 }

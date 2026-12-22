@@ -40,14 +40,18 @@ fn round_similarity(cos: f64) -> f64 {
 }
 
 /// A hint carries an excerpt, so a handoff, which may belong to another thread, is never one.
-fn same_scope_candidates_sql(is_global: bool, tagged: bool) -> String {
+fn same_scope_candidates_sql(is_global: bool, tagged: bool, has_handoff_context: bool) -> String {
     let where_clause = if is_global {
         format!(
             "s.status='indexed' AND {PUBLIC_MEMORY} AND {MEMORY_SCOPE} IN ('global','user'){}",
-            crate::scope::recall_guard(tagged)
+            crate::scope::recall_guard_with_handoff(tagged, has_handoff_context)
         )
     } else {
-        crate::scope::recall_where(ScopeFilter::Exact("?1"), tagged)
+        crate::scope::recall_where_with_handoff(
+            ScopeFilter::Exact("?1"),
+            tagged,
+            has_handoff_context,
+        )
     };
     format!(
         "SELECT c.id
@@ -70,7 +74,11 @@ fn same_scope_candidates(
         return Ok(HashSet::new());
     }
     let is_global = scope == "global";
-    let mut stmt = c.prepare_cached(&same_scope_candidates_sql(is_global, crate::has_tags(c)?))?;
+    let mut stmt = c.prepare_cached(&same_scope_candidates_sql(
+        is_global,
+        crate::has_tags(c)?,
+        crate::has_handoff_context(c)?,
+    ))?;
     let mut out = HashSet::new();
     let mut rows = if is_global {
         stmt.query([])?
@@ -283,7 +291,12 @@ mod tests {
             if tagged {
                 c.execute_batch(crate::TAGS).unwrap();
             }
-            let d1_proj = explain(&c, &same_scope_candidates_sql(false, tagged), &[&"proj"]);
+            let has_hc = crate::has_handoff_context(&c).unwrap();
+            let d1_proj = explain(
+                &c,
+                &same_scope_candidates_sql(false, tagged, has_hc),
+                &[&"proj"],
+            );
             assert!(
                 d1_proj
                     .first()
@@ -291,7 +304,7 @@ mod tests {
                     && !d1_proj.iter().any(|d| d.contains("MULTI-INDEX OR")),
                 "project same_scope_candidates should drive from memory_scope_norm without MULTI-INDEX OR, got: {d1_proj:?}"
             );
-            let d1_global = explain(&c, &same_scope_candidates_sql(true, tagged), &[]);
+            let d1_global = explain(&c, &same_scope_candidates_sql(true, tagged, has_hc), &[]);
             assert!(
                 d1_global
                     .first()
@@ -307,6 +320,59 @@ mod tests {
             d2.first()
                 .is_some_and(|d| d.contains("SEARCH c USING INTEGER PRIMARY KEY")),
             "candidate_details should drive from chunks c PK, got: {d2:?}"
+        );
+    }
+
+    #[test]
+    fn same_scope_candidates_excludes_keyed_handoff_context() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut c = footnote_search::store::open(&dir.path().join("sup932.db"), true).unwrap();
+        let saved = crate::remember_in_context(
+            &mut c,
+            &serde_json::json!([{
+                "kind": "session",
+                "scope": "proj",
+                "observed_at": "2026-12-22",
+                "text": "Private handoff candidate for supersede exclusion test.",
+                "tags": ["handoff"],
+            }]),
+            &[],
+            "cli",
+            Some("proj"),
+            Some("wt-sup"),
+        )
+        .unwrap();
+        let keyed_id = saved["stored"][0]["id"].as_i64().unwrap();
+        let src_id: i64 = c
+            .query_row(
+                "SELECT source_id FROM chunks WHERE id=?1",
+                [keyed_id],
+                |r| r.get(0),
+            )
+            .unwrap();
+        c.execute(
+            "DELETE FROM memory_tags WHERE source_id=?1 AND tag='handoff'",
+            [src_id],
+        )
+        .unwrap();
+        c.execute(
+            "UPDATE memories SET kind='fact' WHERE source_id=?1",
+            [src_id],
+        )
+        .unwrap();
+
+        assert!(
+            !same_scope_candidates(&c, "proj", &HashSet::new())
+                .unwrap()
+                .contains(&keyed_id)
+        );
+        // Legacy DB without `memory_handoff_context` still works.
+        c.execute_batch("DROP TABLE memory_handoff_context;")
+            .unwrap();
+        assert!(
+            same_scope_candidates(&c, "proj", &HashSet::new())
+                .unwrap()
+                .contains(&keyed_id)
         );
     }
 }

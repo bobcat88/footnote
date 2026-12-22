@@ -590,7 +590,7 @@ impl MemoryHotIndex {
             for &r in posting(&self.anchor_post_off, &self.anchor_post_rows, id) {
                 let row = r as usize;
                 if self.flags_of(row) & (LIVE | F_NOCHUNK) == LIVE
-                    && self.recall_ok(row, false)
+                    && self.recall_ok(row, true)
                     && scopes.is_none_or(|s| self.in_scope(row, s))
                 {
                     hits.push((r, id));

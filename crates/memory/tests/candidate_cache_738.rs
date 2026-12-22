@@ -1064,3 +1064,55 @@ fn bench_candidate_cache_50k_738() {
     #[cfg(feature = "encryption")]
     eval_mode(&ds, true).expect("encrypted 50k bench");
 }
+
+#[test]
+fn conn_checks_deduplicate_per_connection_and_preserve_sibling_fast_path() {
+    clear_candidate_cache();
+    let dir = tempfile::tempdir().expect("tempdir");
+    let db_path = dir.path().join("conn-dedupe.db");
+    let mut writer = footnote_search::store::open(&db_path, true).expect("open rw");
+    save_one(
+        &mut writer,
+        "alpha",
+        "fact",
+        "2026-12-01",
+        "shared alpha memory",
+        &["rust"],
+    );
+    writer
+        .execute_batch("CREATE TABLE IF NOT EXISTS aux_churn(id INTEGER PRIMARY KEY, v INTEGER);")
+        .expect("aux table");
+
+    let c1 = footnote_search::store::open(&db_path, false).expect("open c1");
+    let c2 = footnote_search::store::open(&db_path, false).expect("open c2");
+    let c1_rw = footnote_search::store::open(&db_path, true).expect("open c1_rw");
+    let tags = tag_vec(&["rust"]);
+
+    // Warm both c1_rw and c2 on the same cache entry.
+    candidate_pool(&c1_rw, Some("alpha"), &tags).expect("warm c1_rw");
+    candidate_pool(&c2, Some("alpha"), &tags).expect("warm c2");
+    let checks_before =
+        footnote_memory::candidate_cache_conn_checks_for_test(&c2, Some("alpha"), &tags)
+            .expect("checks before");
+    assert_eq!(checks_before.len(), 2, "expected c1_rw and c2 tokens");
+    let c2_token = checks_before[1].0;
+    assert_ne!(checks_before[0].0, c2_token);
+
+    // Churn c1_rw with 12 untracked writes (> MAX_CONN_CHECKS = 8).
+    for i in 0..12_i64 {
+        c1_rw
+            .execute("INSERT INTO aux_churn(v) VALUES(?1)", params![i])
+            .expect("untracked insert");
+        candidate_pool(&c1_rw, Some("alpha"), &tags).expect("refresh c1_rw");
+    }
+
+    let checks_after =
+        footnote_memory::candidate_cache_conn_checks_for_test(&c2, Some("alpha"), &tags)
+            .expect("checks after");
+    assert_eq!(checks_after.len(), 2, "c1_rw must dedupe its own token");
+    assert!(
+        checks_after.iter().any(|k| k.0 == c2_token),
+        "sibling c2 fast-path token must survive c1_rw churn: {checks_after:?}"
+    );
+    drop(c1);
+}

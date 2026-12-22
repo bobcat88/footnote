@@ -2209,10 +2209,21 @@ fn diff_anchored_memories(
 }
 
 /// One graph per project, in `state` (never inside the repository), named after the project's canonical path.
+/// On Windows, falls back to the pre-#898 exact-case hash when only that file exists on disk so existing graphs stay live.
 #[cfg(feature = "code")]
 pub(crate) fn code_db_in(state: &Path, root: &Path) -> Result<PathBuf> {
-    let key = footnote_core::hash(canonical(root)?.to_string_lossy().as_bytes());
-    Ok(state.join("code").join(format!("{}.db", &key[..16])))
+    let abs = canonical(root)?;
+    let key = footnote_core::hash(footnote_core::path_hash_key(&abs).as_bytes());
+    let db = state.join("code").join(format!("{}.db", &key[..16]));
+    #[cfg(windows)]
+    if !db.is_file() {
+        let legacy_key = footnote_core::hash(abs.to_string_lossy().as_bytes());
+        let legacy = state.join("code").join(format!("{}.db", &legacy_key[..16]));
+        if legacy != db && legacy.is_file() {
+            return Ok(legacy);
+        }
+    }
+    Ok(db)
 }
 
 /// One graph per project, in the state folder (never inside the repository), named after the project's canonical path.

@@ -20,7 +20,7 @@ fn move_memory_scope(tx: &rusqlite::Transaction<'_>, row: &RescopeRow, to: &str)
         row.kind != "session" || to != "global",
         "session memories require a project scope"
     );
-    let context: Option<String> = if row.kind == "session" && crate::has_handoff_context(tx)? {
+    let context: Option<String> = if crate::has_handoff_context(tx)? {
         tx.query_row(
             "SELECT context FROM memory_handoff_context WHERE source_id=?1",
             [row.source_id],

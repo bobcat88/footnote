@@ -116,7 +116,7 @@ fn corpus_db_key(db: &Path) -> String {
             })
         })
         .unwrap_or(absolute);
-    let digest = footnote_core::hash(canonical.to_string_lossy().as_bytes());
+    let digest = footnote_core::hash(footnote_core::path_hash_key(&canonical).as_bytes());
     digest.get(..16).unwrap_or(&digest).to_string()
 }
 
