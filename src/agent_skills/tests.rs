@@ -185,6 +185,65 @@ fn the_rewrite_limit_covers_every_markdown_file_of_the_change() {
 }
 
 #[test]
+fn multiple_small_reference_additions_exceed_the_aggregate_rewrite_limit() {
+    let t = tempfile::tempdir().unwrap();
+    let s = t.path();
+    let main = skill_md("refs", "Check things.");
+    change(
+        s,
+        "refs",
+        "global",
+        &changes(&[("SKILL.md", &main)]),
+        "start",
+        Origin::User,
+    )
+    .unwrap();
+    let small: String = (1..=REWRITE_FLOOR)
+        .map(|i| format!("Line {i}.\n"))
+        .collect();
+    let r = change(
+        s,
+        "refs",
+        "global",
+        &changes(&[
+            ("references/a.md", &small),
+            ("references/b.md", &small),
+            ("references/c.md", &small),
+        ]),
+        "add references",
+        Origin::Agent,
+    )
+    .unwrap();
+    assert_eq!(r["status"], "pending", "{r}");
+    assert_eq!(r["review_reason"], "rewrite");
+    assert_eq!(r["rewrite"]["changed_lines"], 18);
+    assert_eq!(r["rewrite"]["lines"], main.lines().count());
+}
+
+#[test]
+fn aggregate_rewrite_limit_counts_changed_and_untouched_live_markdown() {
+    let t = tempfile::tempdir().unwrap();
+    let modified = "old\n".repeat(40);
+    let untouched = "keep\n".repeat(40);
+    fs::write(t.path().join("changed.md"), &modified).unwrap();
+    fs::write(t.path().join("untouched.md"), &untouched).unwrap();
+    let new = format!("{modified}{}", "new\n".repeat(6));
+    let small = "new\n".repeat(6);
+    let edits = changes(&[("changed.md", &new), ("new.md", &small)]);
+    assert!(super::lint::rewrite(Some(t.path()), &edits).is_none());
+    let edits = changes(&[
+        ("changed.md", &new),
+        ("new.md", &small),
+        ("more.md", &small),
+        ("last.md", &small),
+    ]);
+    let result = super::lint::rewrite(Some(t.path()), &edits).unwrap();
+    assert_eq!(result["changed_lines"], 24);
+    assert_eq!(result["lines"], 80);
+    assert_eq!(result["limit"], 20);
+}
+
+#[test]
 fn paths_must_stay_inside_the_skill() {
     assert!(inside("SKILL.md").is_ok());
     assert!(inside("scripts/check.mjs").is_ok());

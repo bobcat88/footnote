@@ -405,6 +405,54 @@ pub(crate) fn agent() -> ureq::Agent {
     }
 }
 
+/// Perform GET following up to 5 redirects; in debug/test builds (where `agent()` has `https_only(false)` for
+/// loopback listeners), enforce HTTPS or loopback on every redirect hop before connecting.
+fn get_checked(url: &str) -> Result<ureq::http::Response<ureq::Body>> {
+    #[cfg(not(any(test, debug_assertions)))]
+    {
+        agent()
+            .get(url)
+            .call()
+            .with_context(|| format!("download {url}"))
+    }
+    #[cfg(any(test, debug_assertions))]
+    {
+        let mut current = url.to_string();
+        for _ in 0..=5 {
+            let parsed = url::Url::parse(&current).with_context(|| format!("download {url}"))?;
+            let host = parsed
+                .host_str()
+                .unwrap_or_default()
+                .trim_matches(['[', ']']);
+            let loopback =
+                host.eq_ignore_ascii_case("localhost") || host == "127.0.0.1" || host == "::1";
+            if parsed.scheme() != "https" && !loopback {
+                return Err(anyhow::Error::new(ureq::Error::RequireHttpsOnly(current))
+                    .context(format!("download {url}")));
+            }
+            let resp = agent()
+                .get(&current)
+                .config()
+                .max_redirects(0)
+                .max_redirects_will_error(false)
+                .build()
+                .call()
+                .with_context(|| format!("download {url}"))?;
+            if matches!(resp.status().as_u16(), 301 | 302 | 303 | 307 | 308)
+                && let Some(loc) = resp.headers().get("location").and_then(|v| v.to_str().ok())
+            {
+                let next = parsed
+                    .join(loc)
+                    .with_context(|| format!("download {url}"))?;
+                current = next.to_string();
+                continue;
+            }
+            return Ok(resp);
+        }
+        Err(anyhow::Error::new(ureq::Error::TooManyRedirects).context(format!("download {url}")))
+    }
+}
+
 /// Stream `url` into `to`, failing if the response exceeds `max_bytes` and reporting progress against the announced size.
 /// Enforces `no_links`, creates `to` privately (`create_private_file_new`), and syncs before returning (#685).
 pub(crate) fn download(
@@ -414,11 +462,8 @@ pub(crate) fn download(
     job: &mut footnote_core::jobs::Job,
 ) -> Result<()> {
     use std::io::Write;
-    footnote_core::no_links(to)?;
-    let response = agent()
-        .get(url)
-        .call()
-        .with_context(|| format!("download {url}"))?;
+    footnote_core::no_links(to).map_err(crate::update::fatal_err)?;
+    let response = get_checked(url)?;
     let total = response
         .headers()
         .get("content-length")
@@ -428,11 +473,14 @@ pub(crate) fn download(
         && len > max_bytes
     {
         let _ = fs::remove_file(to);
-        bail!("download {url} announced {len} bytes, exceeding cap of {max_bytes} bytes");
+        return Err(crate::update::fatal_err(anyhow::anyhow!(
+            "download {url} announced {len} bytes, exceeding cap of {max_bytes} bytes"
+        )));
     }
     let mut body = response.into_body();
     let mut reader = body.as_reader();
-    let mut out = footnote_core::state::create_private_file_new(to)?;
+    let mut out =
+        footnote_core::state::create_private_file_new(to).map_err(crate::update::fatal_err)?;
     let (mut buf, mut done) = (vec![0u8; 1 << 16], 0u64);
     loop {
         let n = reader
@@ -445,12 +493,16 @@ pub(crate) fn download(
         if done > max_bytes {
             drop(out);
             let _ = fs::remove_file(to);
-            bail!("download {url} exceeded cap of {max_bytes} bytes (received {done} bytes)");
+            return Err(crate::update::fatal_err(anyhow::anyhow!(
+                "download {url} exceeded cap of {max_bytes} bytes (received {done} bytes)"
+            )));
         }
-        out.write_all(&buf[..n])?;
+        out.write_all(&buf[..n])
+            .map_err(|e| crate::update::fatal_err(e.into()))?;
         job.progress(done, total);
     }
-    out.sync_all()?;
+    out.sync_all()
+        .map_err(|e| crate::update::fatal_err(e.into()))?;
     job.progress(done, total.or(Some(done)));
     Ok(())
 }
@@ -512,10 +564,10 @@ pub(crate) fn fetch_verified<T>(
     mismatch: impl Fn(&str) -> String,
     check: impl Fn(&Path, &str) -> Result<T>,
 ) -> Result<Fetched<T>> {
-    footnote_core::no_links(d.dest)?;
-    footnote_core::no_links(d.part)?;
+    footnote_core::no_links(d.dest).map_err(crate::update::fatal_err)?;
+    footnote_core::no_links(d.part).map_err(crate::update::fatal_err)?;
     if fs::symlink_metadata(d.dest).is_ok_and(|m| m.is_file()) {
-        let got = sha256_file(d.dest)?;
+        let got = sha256_file(d.dest).map_err(crate::update::fatal_err)?;
         if d.expected.is_none_or(|e| got == e)
             && let Ok(checked) = check(d.dest, &got)
         {
@@ -531,22 +583,28 @@ pub(crate) fn fetch_verified<T>(
     }
     // A failed earlier attempt leaves nothing to trust: start over.
     let _ = fs::remove_file(d.part);
-    let mut job = footnote_core::jobs::Job::start(d.state, d.job_kind, d.label, "bytes")?;
+    let mut job = footnote_core::jobs::Job::start(d.state, d.job_kind, d.label, "bytes")
+        .map_err(crate::update::fatal_err)?;
     let res = (|| {
         download(d.url, d.part, d.max_bytes, &mut job)?;
-        let got = sha256_file(d.part)?;
+        let got = sha256_file(d.part).map_err(crate::update::fatal_err)?;
         if let Some(expected) = d.expected
             && got != expected
         {
-            bail!("{}", mismatch(&got));
+            return Err(crate::update::fatal_err(anyhow::anyhow!(
+                "{}",
+                mismatch(&got)
+            )));
         }
-        let checked = check(d.part, &got)?;
-        fs::rename(d.part, d.dest).with_context(|| {
-            format!(
-                "could not place {} (stop any process using it and try again)",
-                d.dest.display()
-            )
-        })?;
+        let checked = check(d.part, &got).map_err(crate::update::fatal_err)?;
+        fs::rename(d.part, d.dest)
+            .with_context(|| {
+                format!(
+                    "could not place {} (stop any process using it and try again)",
+                    d.dest.display()
+                )
+            })
+            .map_err(crate::update::fatal_err)?;
         Ok(Fetched {
             sha256: got,
             checked,

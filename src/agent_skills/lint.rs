@@ -302,10 +302,12 @@ pub(super) fn changed_lines(a: &str, b: &str) -> usize {
 /// When an agent's change rewrites more of a live Markdown file than `rewrite_limit` allows: the file with the most changed
 /// lines, what it changes, and the limit. Every Markdown file is measured against its own live text, as `SKILL.md` is,
 /// because a reference file is loaded as instructions too (#572). A new file counts all its lines, a deleted one all of
-/// its old lines. A skill with no live version yet has nothing to measure against.
+/// its old lines. The aggregate also measures all changed Markdown against all live Markdown lines.
+/// A skill with no live version yet has nothing to measure against.
 pub(super) fn rewrite(from: Option<&Path>, changes: &Map<String, Value>) -> Option<Value> {
     let from = from?;
-    changes
+    let mut total_changed = 0;
+    let per_file = changes
         .iter()
         .filter(|(k, _)| is_markdown(k))
         .filter_map(|(k, v)| {
@@ -315,12 +317,27 @@ pub(super) fn rewrite(from: Option<&Path>, changes: &Map<String, Value>) -> Opti
                 changed_lines(&old, v.as_str().unwrap_or_default()),
                 rewrite_limit(old.lines().count()),
             );
+            total_changed += n;
             (n > limit).then(|| {
                 let file = rel.to_string_lossy().replace('\\', "/");
                 json!({"file": file, "changed_lines": n, "limit": limit, "lines": old.lines().count()})
             })
         })
-        .max_by_key(|r| r["changed_lines"].as_u64())
+        .max_by_key(|r| r["changed_lines"].as_u64());
+    if per_file.is_some() {
+        return per_file;
+    }
+    let live_lines: usize = walkdir::WalkDir::new(from)
+        .into_iter()
+        .filter_map(Result::ok)
+        .filter(|e| e.file_type().is_file() && is_markdown(&e.path().to_string_lossy()))
+        .filter_map(|e| fs::read_to_string(e.path()).ok())
+        .map(|text| text.lines().count())
+        .sum();
+    let limit = rewrite_limit(live_lines);
+    (total_changed > limit).then(|| {
+        json!({"scope": "aggregate", "changed_lines": total_changed, "limit": limit, "lines": live_lines})
+    })
 }
 
 pub(super) fn is_markdown(path: &str) -> bool {
