@@ -385,7 +385,7 @@ impl Staging {
         }
         // Before anything is cleared: a run killed mid-swap left the only copy of the old pages at `pages.old` (#622).
         recover_interrupted_swap(&s.part, &s.pages, &s.pages_old)?;
-        remove_sqlite_files(&s.part);
+        remove_sqlite_files(&s.part)?;
         // An index an earlier run left at the `.part` name describes another database (#422): removed under its lock.
         let _ = crate::lexical::remove_orphan(&s.part);
         let _ = std::fs::remove_dir_all(&s.pages_part);

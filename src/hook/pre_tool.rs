@@ -146,16 +146,7 @@ fn anchored_memories_for_edit(
     shown: &[i64],
 ) -> Result<(rusqlite::Connection, usize, Vec<Value>)> {
     let conn = crate::app::open(db, false)?;
-    let mut list = crate::memory::anchored_in_scope(
-        &conn,
-        std::slice::from_ref(&anchor.to_string()),
-        Some(project),
-        10,
-    )?;
-    list.retain(|m| is_non_personal_in_scope(m, project));
-    let raw_count = list.len();
-    list.retain(|m| m["id"].as_i64().is_some_and(|id| !shown.contains(&id)));
-    list.truncate(TOOL_MOMENT_LIMIT);
+    let (raw_count, list) = crate::mcp::anchored_edit_memories(&conn, anchor, project, shown)?;
     Ok((conn, raw_count, list))
 }
 
@@ -263,17 +254,7 @@ pub(super) fn is_create_issue_tool(tool: &str) -> bool {
     low == "create_issue" || low.ends_with("__create_issue") || low.ends_with(".create_issue")
 }
 
-pub(super) fn is_non_personal_in_scope(m: &Value, project: &str) -> bool {
-    let project_norm = crate::memory::normalize_scope(project);
-    if project_norm.is_empty() || project_norm == "personal" {
-        return false;
-    }
-    let scope = m["scope"]
-        .as_str()
-        .map(crate::memory::normalize_scope)
-        .unwrap_or_default();
-    scope != "personal" && (scope == "global" || scope == project_norm)
-}
+pub(super) use crate::mcp::is_non_personal_in_scope;
 
 pub(super) fn merge_tool_context(
     e: &Event,
@@ -350,19 +331,10 @@ pub(super) fn edit_anchor_with(
     })
 }
 
-/// One replaced text in an edit: `(old, new)`, and whether every occurrence is replaced.
-pub(super) type EditChunk = (String, Option<String>, bool);
-
-/// What an edit tool call changes in one file, read from its input before the edit lands (#417).
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub(super) enum EditChange {
-    /// Texts replaced in place (`Edit`, `MultiEdit`, Antigravity `replace_file_content`, an `apply_patch` update).
-    Replace(Vec<EditChunk>),
-    /// The file's whole new content (`Write`, `write_file`, `write_to_file`).
-    Rewrite(String),
-}
+pub(super) use crate::mcp::{EditChange, EditChunk};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[cfg_attr(feature = "code", derive(serde::Serialize))]
 pub(super) struct PlannedEdit {
     pub(super) anchor: String,
     pub(super) change: Option<EditChange>,
@@ -552,25 +524,7 @@ fn collect_edit_sites(
         if primary_text.is_none() && rel == primary_anchor {
             primary_text = Some(current.clone());
         }
-        let ranges = match change {
-            EditChange::Replace(chunks) => {
-                let pick = |all: bool| -> Vec<(&str, Option<&str>)> {
-                    chunks
-                        .iter()
-                        .filter(|c| c.2 == all)
-                        .map(|(o, n, _)| (o.as_str(), n.as_deref()))
-                        .collect()
-                };
-                let mut r = footnote_code::replacement_ranges(&current, &pick(false), false);
-                r.extend(footnote_code::replacement_ranges(
-                    &current,
-                    &pick(true),
-                    true,
-                ));
-                r
-            }
-            EditChange::Rewrite(new) => footnote_code::changed_ranges(&current, new),
-        };
+        let ranges = change.ranges(&current);
         if !ranges.is_empty() {
             owned.push((rel, current, ranges));
         }
@@ -627,6 +581,15 @@ struct DaemonImpactReply {
     mapped: Vec<String>,
     deps: Vec<String>,
     direct_callers: Vec<DirectCallerRef>,
+    memories: DaemonEditMemories,
+}
+
+#[cfg(feature = "code")]
+#[derive(serde::Deserialize)]
+struct DaemonEditMemories {
+    raw_count: usize,
+    direct: Vec<Value>,
+    indirect: Vec<Value>,
 }
 
 #[cfg(feature = "code")]
@@ -635,25 +598,30 @@ fn daemon_edit_impact(
     mem_db: &Path,
     cwd: &str,
     anchor: &str,
-    owned: &[OwnedEditSite],
+    plans: &[PlannedEdit],
     shown: &[String],
+    memories_shown: &[i64],
 ) -> Option<DaemonImpactReply> {
-    // The daemon rejects a path outside the project root: do not send a request bound to fail (#602).
-    let anchor = code_graph_anchor(anchor)?;
-    let sites: Vec<Value> = owned
+    // The daemon rejects paths outside the project. Preserve the local fallback in that case.
+    let graph_anchor = code_graph_anchor(anchor)?;
+    let plans: Vec<&PlannedEdit> = plans
         .iter()
-        .take(32)
-        .map(|(path, _, ranges)| {
-            let pairs: Vec<[i64; 2]> = ranges.iter().take(64).map(|r| [r.start, r.count]).collect();
-            json!({ "path": path, "ranges": pairs })
-        })
+        .filter(|plan| plan.change.is_some() && code_graph_anchor(&plan.anchor).is_some())
         .collect();
+    if plans.len() > 32 {
+        return None;
+    }
     let args = json!({
         "root": cwd,
-        "anchor": anchor,
+        "anchor": graph_anchor,
         "dependents_limit": TOOL_MOMENT_DEPENDENTS_LIMIT + 1,
-        "sites": sites,
+        "plans": plans,
+        "memory_anchor": anchor,
+        "shown": memories_shown,
     });
+    if serde_json::to_vec(&args).ok()?.len() > crate::mcp::MAX_LINE / 4 {
+        return None;
+    }
     let reply = super::daemon::call_running_daemon(
         state,
         mem_db,
@@ -703,6 +671,7 @@ fn daemon_edit_impact(
         mapped,
         deps,
         direct_callers,
+        memories: serde_json::from_value(reply["edit_memories"].clone()).ok()?,
     })
 }
 
@@ -946,9 +915,32 @@ fn handle_pre_tool_edit(
         }
         return Ok(lean_out);
     }
+    // The impact radius of the edited definitions replaces the file-level dependents line; a file with no
+    // definition on the edited lines (or not in the graph, or changed since indexing) keeps that line (#417).
+    // Prefer the warm daemon pool when a resident daemon is running, falling back to a single local reader (#592, #597).
+    // A file outside the project (another repo, a linked worktree) skips the code graph entirely (#602).
+    #[cfg(feature = "code")]
+    let mut via_daemon = s
+        .resident
+        .then(|| {
+            daemon_edit_impact(
+                state,
+                &db,
+                cwd_str,
+                &anchor,
+                &plans,
+                &st.impact_shown,
+                &st.shown,
+            )
+        })
+        .flatten();
+    #[cfg(feature = "code")]
+    let remote_memories = via_daemon.is_some();
+    #[cfg(not(feature = "code"))]
+    let remote_memories = false;
     // The anchored-memory read runs beside the daemon round trip and the doc-hint probe below instead of ahead of
     // them: each was a serial wait on the edit's critical path (#612). Same rows, same `shown` filter.
-    let memory_job = db.is_file().then(|| {
+    let memory_job = (!remote_memories && db.is_file()).then(|| {
         let (db, anchor, project, shown) = (
             db.clone(),
             anchor.clone(),
@@ -957,60 +949,53 @@ fn handle_pre_tool_edit(
         );
         std::thread::spawn(move || anchored_memories_for_edit(&db, &anchor, &project, &shown))
     });
-    // The impact radius of the edited definitions replaces the file-level dependents line; a file with no
-    // definition on the edited lines (or not in the graph, or changed since indexing) keeps that line (#417).
-    // Prefer the warm daemon pool when a resident daemon is running, falling back to a single local reader (#592, #597).
-    // A file outside the project (another repo, a linked worktree) skips the code graph entirely (#602).
     #[cfg(feature = "code")]
     let graph_anchor = code_graph_anchor(&anchor);
     #[cfg(feature = "code")]
-    let code_db = graph_anchor.as_ref().and_then(|_| {
-        crate::app::resolve_code_db_in(state, &cwd_path)
-            .ok()
-            .filter(|p| p.is_file())
-            .or_else(|| {
-                crate::app::resolve_code_db_in(state, Path::new(&e.cwd))
-                    .ok()
-                    .filter(|p| p.is_file())
-            })
-    });
+    let code_db = graph_anchor
+        .as_ref()
+        .filter(|_| !remote_memories)
+        .and_then(|_| {
+            crate::app::resolve_code_db_in(state, &cwd_path)
+                .ok()
+                .filter(|p| p.is_file())
+                .or_else(|| {
+                    crate::app::resolve_code_db_in(state, Path::new(&e.cwd))
+                        .ok()
+                        .filter(|p| p.is_file())
+                })
+        });
     #[cfg(feature = "code")]
     let (impact_lines, impact_mapped, dependents, direct_callers, cached_anchor_text) =
-        if let (Some(db_path), Some(rel_anchor)) = (code_db.as_ref(), graph_anchor.as_ref()) {
+        if let Some(reply) = via_daemon.as_mut() {
+            (
+                std::mem::take(&mut reply.lines),
+                std::mem::take(&mut reply.mapped),
+                std::mem::take(&mut reply.deps),
+                std::mem::take(&mut reply.direct_callers),
+                None,
+            )
+        } else if let (Some(db_path), Some(rel_anchor)) = (code_db.as_ref(), graph_anchor.as_ref())
+        {
             let (owned, cached_text) = collect_edit_sites(&cwd_path, rel_anchor, &plans);
-            let via_daemon = if s.resident {
-                daemon_edit_impact(state, &db, cwd_str, rel_anchor, &owned, &st.impact_shown)
-            } else {
-                None
-            };
-            if let Some(reply) = via_daemon {
-                (
-                    reply.lines,
-                    reply.mapped,
-                    reply.deps,
-                    reply.direct_callers,
-                    cached_text,
-                )
-            } else {
-                let conn = footnote_code::open_reader(db_path).ok();
-                let (lines, mapped, direct_callers) = conn.as_ref().map_or_else(
-                    || (vec![], vec![], vec![]),
-                    |c| edit_impact_from_owned(c, &owned, &st.impact_shown),
-                );
-                let deps = conn
-                    .as_ref()
-                    .filter(|_| !mapped.contains(rel_anchor))
-                    .and_then(|c| {
-                        footnote_code::file_dependents_in(
-                            c,
-                            rel_anchor,
-                            TOOL_MOMENT_DEPENDENTS_LIMIT + 1,
-                        )
-                        .ok()
-                    })
-                    .unwrap_or_default();
-                (lines, mapped, deps, direct_callers, cached_text)
-            }
+            let conn = footnote_code::open_reader(db_path).ok();
+            let (lines, mapped, direct_callers) = conn.as_ref().map_or_else(
+                || (vec![], vec![], vec![]),
+                |c| edit_impact_from_owned(c, &owned, &st.impact_shown),
+            );
+            let deps = conn
+                .as_ref()
+                .filter(|_| !mapped.contains(rel_anchor))
+                .and_then(|c| {
+                    footnote_code::file_dependents_in(
+                        c,
+                        rel_anchor,
+                        TOOL_MOMENT_DEPENDENTS_LIMIT + 1,
+                    )
+                    .ok()
+                })
+                .unwrap_or_default();
+            (lines, mapped, deps, direct_callers, cached_text)
         } else {
             (vec![], vec![], vec![], vec![], None)
         };
@@ -1062,7 +1047,8 @@ fn handle_pre_tool_edit(
     #[cfg(not(feature = "library"))]
     let mut doc_hints: Vec<String> = vec![];
 
-    let (mem_conn, raw_count, mut memories) = match memory_job {
+    #[allow(unused_mut)]
+    let (mem_conn, mut raw_count, mut memories) = match memory_job {
         Some(job) => {
             let (conn, raw, list) = job
                 .join()
@@ -1087,6 +1073,12 @@ fn handle_pre_tool_edit(
     } else {
         Vec::new()
     };
+    #[cfg(feature = "code")]
+    if let Some(reply) = via_daemon {
+        raw_count = reply.memories.raw_count;
+        memories = reply.memories.direct;
+        indirect_memories = reply.memories.indirect;
+    }
     if memories.is_empty()
         && indirect_memories.is_empty()
         && dependents_line.is_none()
@@ -1464,7 +1456,7 @@ mod edit_impact_scope_tests {
         for raw in [r"C:\other\foo.rs", "/tmp/foo.rs", "../outside.rs"] {
             let anchor = edit_anchor(raw, cwd).unwrap_or_else(|| raw.to_string());
             let started = std::time::Instant::now();
-            assert!(daemon_edit_impact(dir.path(), &mem_db, cwd, &anchor, &[], &[]).is_none());
+            assert!(daemon_edit_impact(dir.path(), &mem_db, cwd, &anchor, &[], &[], &[]).is_none());
             assert!(
                 started.elapsed() < std::time::Duration::from_millis(50),
                 "{raw}"

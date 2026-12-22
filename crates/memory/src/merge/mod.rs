@@ -91,6 +91,10 @@ pub(crate) fn undo_merges(
             continue;
         }
         if is_reused_in_place(tx, m)? {
+            if status == "superseded" {
+                reindex(tx, m)?;
+                restored.push(chunk_of(tx, m)?);
+            }
             tx.execute(
                 "DELETE FROM memory_merges WHERE merged_id=?1 AND source_id=?2",
                 params![m, source],

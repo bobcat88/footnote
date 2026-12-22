@@ -1,6 +1,7 @@
 //! Clean state file, locking, scheduling backoff, and status reporting.
 use anyhow::Result;
 use serde_json::{Value, json};
+use std::fs::{File, OpenOptions, TryLockError};
 use std::path::Path;
 use std::process::Command;
 
@@ -13,6 +14,33 @@ pub(super) fn file(state: &Path) -> std::path::PathBuf {
 pub(super) fn lock_clean_state(state: &Path) -> Result<crate::session_context::FileLock> {
     footnote_core::state::ensure_private_dir(state)?;
     crate::session_context::lock_file_exclusive(&state.join("memory-clean.lock"))
+}
+
+pub(super) struct CleanRunLock(File);
+
+impl Drop for CleanRunLock {
+    fn drop(&mut self) {
+        // Release the lock even if a subprocess inherited the file descriptor.
+        let _ = self.0.unlock();
+    }
+}
+
+/// Exclude other clean runs while leaving the short-lived scheduler state lock available.
+pub(super) fn try_lock_clean_run(state: &Path) -> Result<Option<CleanRunLock>> {
+    let path = state.join("memory-clean-run.lock");
+    footnote_core::no_links(&path)?;
+    footnote_core::state::ensure_private_dir(state)?;
+    let file = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(path)?;
+    match file.try_lock() {
+        Ok(()) => Ok(Some(CleanRunLock(file))),
+        Err(TryLockError::WouldBlock) => Ok(None),
+        Err(TryLockError::Error(e)) => Err(e.into()),
+    }
 }
 
 pub(super) fn read_state(state: &Path) -> Value {
@@ -52,9 +80,13 @@ pub(crate) fn start_if_due(state: &Path, interval_days: u64) -> Result<()> {
         Some(d) if d > now.to_string().as_str() => return Ok(()),
         Some(_) => {}
     }
+    let Some(run_lock) = try_lock_clean_run(state)? else {
+        return Ok(());
+    };
     st["next_due"] = json!(days_after(now, 1)); // claimed; the run moves it on
     write_state(state, &st)?;
     drop(lock);
+    drop(run_lock);
     crate::hook::spawn_background(
         Command::new(std::env::current_exe()?).args(["memory-clean", "--scheduled"]),
     )

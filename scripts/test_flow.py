@@ -155,7 +155,13 @@ class TestFlow(unittest.TestCase):
             def fake_runner(cmd, **kwargs):
                 calls.append((list(cmd), str(kwargs.get("cwd"))))
                 if cmd[:3] == ["git", "branch", "--show-current"]:
-                    return subprocess.CompletedProcess(args=cmd, returncode=0, stdout="release/other\n", stderr="")
+                    return subprocess.CompletedProcess(args=cmd, returncode=0, stdout="main\n", stderr="")
+                if cmd[:3] == ["glab", "mr", "view"]:
+                    return subprocess.CompletedProcess(args=cmd, returncode=0, stdout='{"state":"merged"}', stderr="")
+                if cmd[:2] == ["git", "show"]:
+                    return subprocess.CompletedProcess(args=cmd, returncode=0, stdout='[workspace.package]\nversion="0.32.0"', stderr="")
+                if cmd[:2] == ["git", "rev-parse"]:
+                    return subprocess.CompletedProcess(args=cmd, returncode=0, stdout="abc\n", stderr="")
                 return subprocess.CompletedProcess(args=cmd, returncode=0, stdout="", stderr="")
 
             args = flow.build_parser().parse_args(["release", "0.32.0", "--key-file", str(key_file)])
@@ -182,7 +188,64 @@ class TestFlow(unittest.TestCase):
             tag_calls = [c for c in calls if c[0][:2] == ["git", "tag"]]
             self.assertEqual(tag_calls[0][0], ["git", "tag", "v0.32.0", "origin/main"])
             ff_calls = [c for c in calls if c[0][:3] == ["git", "merge", "--ff-only"]]
-            self.assertEqual(ff_calls, [], "must not fast-forward root when not on main")
+            self.assertEqual(len(ff_calls), 1)
+
+    def test_release_guards(self) -> None:
+        args = flow.build_parser().parse_args(["release", "0.32.0", "--resume"])
+        for scenario in ("branch", "dirty", "open", "version"):
+            with self.subTest(scenario=scenario), tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp)
+                cp = flow.checkpoint_path("release-0.32.0", common_dir=root)
+                flow.save_checkpoint(cp, {"completed": ["preflight", "bump_and_changelog"]})
+                calls = []
+
+                def runner(cmd, **kwargs):
+                    calls.append(cmd)
+                    out = ""
+                    if cmd[:3] == ["git", "branch", "--show-current"]:
+                        out = "other" if scenario == "branch" else "main"
+                    elif cmd[:2] == ["git", "status"] and scenario == "dirty":
+                        out = " M file"
+                    elif cmd[:3] == ["glab", "mr", "view"]:
+                        out = '{"state":"opened"}' if scenario == "open" else '{"state":"merged"}'
+                    elif cmd[:2] == ["git", "show"]:
+                        out = '[workspace.package]\nversion="0.31.0"'
+                    return subprocess.CompletedProcess(cmd, 0, stdout=out, stderr="")
+
+                with mock.patch.object(flow, "git_common_dir", return_value=root):
+                    with self.assertRaises(flow.FlowError):
+                        flow.cmd_release(args, root=root, runner=runner)
+                self.assertFalse(any(c[:2] == ["git", "tag"] for c in calls))
+
+    def test_land_overflow_and_sha_pin(self) -> None:
+        class FakeGL:
+            overflow = True
+            put = None
+
+            def request(self, method, path, data=None):
+                if method == "PUT":
+                    self.put = data
+                    return {}
+                if path.endswith("/changes"):
+                    return {"overflow": self.overflow, "changes": []}
+                return {"state": "opened", "source_branch": "topic", "sha": "abc123"}
+
+        gl = FakeGL()
+        args = flow.build_parser().parse_args(["land", "1", "--project", "johanproust/footnote", "--apply"])
+        with self.assertRaises(flow.FlowError):
+            flow.cmd_land(args, gl=gl)
+        gl.overflow = False
+        calls = []
+
+        def runner(cmd, **kwargs):
+            calls.append(cmd)
+            return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
+
+        with tempfile.TemporaryDirectory() as tmp, mock.patch.object(flow.release_local, "find_git_bash", return_value="bash"):
+            args.worktree = tmp
+            flow.cmd_land(args, root=Path(tmp), gl=gl, runner=runner)
+        self.assertIn(["git", "merge", "--no-ff", "--no-edit", "abc123"], calls)
+        self.assertEqual(gl.put["sha"], "abc123")
 
     def test_render_mr_body_contains_required_markers(self) -> None:
         body = flow.render_mr_body(

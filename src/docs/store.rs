@@ -2,8 +2,44 @@ use super::{
     Context, Ordering, Path, PathBuf, Result, Value, bail, ensure, find, json, with_queue,
 };
 
-/// A path component made of `[a-z0-9._-]` only and never starting with a dot, so it cannot climb out of the docs folder.
+fn npm_site_part(part: &str) -> bool {
+    !part.is_empty()
+        && !part.starts_with('.')
+        && !part.ends_with('.')
+        && !part.contains("..")
+        && part
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'~'))
+}
+
+fn scoped_npm_site(raw: &str) -> Option<String> {
+    let tail = raw.strip_prefix('@')?;
+    if let Some((scope, package)) = tail.split_once('/') {
+        if raw.len() > 214 || !npm_site_part(scope) || !npm_site_part(package) {
+            return None;
+        }
+        // Keep the scope boundary in the filename. Mixed-case legacy npm names need a case-sensitive
+        // identity on Windows too, and the digest stays within the filesystem's component length limit.
+        return Some(if raw.bytes().any(|b| b.is_ascii_uppercase()) {
+            format!("@+{}-npm", footnote_core::hash(raw.as_bytes()))
+        } else {
+            format!("@{scope}+{package}-npm")
+        });
+    }
+
+    let (scope, package) = tail.strip_suffix("-npm")?.split_once('+')?;
+    let digest =
+        scope.is_empty() && package.len() == 64 && package.bytes().all(|b| b.is_ascii_hexdigit());
+    (digest || (npm_site_part(scope) && npm_site_part(package))).then(|| raw.to_ascii_lowercase())
+}
+
+/// A safe path component. Scoped npm sites reserve `@` and `+`; other components use `[a-z0-9._-]`.
 pub(crate) fn safe(what: &str, raw: &str) -> Result<String> {
+    if matches!(what, "site" | "library")
+        && let Some(site) = scoped_npm_site(raw.trim())
+    {
+        return Ok(site);
+    }
     let s: String = raw
         .trim()
         .to_lowercase()
@@ -196,10 +232,23 @@ pub(crate) fn cache_db_path(state: &Path, site: &str, version: &str) -> PathBuf 
     root(state).join(site).join(format!("{version}.db"))
 }
 
-pub(crate) fn remove_sqlite_files(db: &Path) {
-    for ext in ["", "-wal", "-shm"] {
-        let _ = std::fs::remove_file(format!("{}{ext}", db.display()));
+fn ignore_missing(result: std::io::Result<()>, path: &Path) -> Result<()> {
+    match result {
+        Err(e) if e.kind() != std::io::ErrorKind::NotFound => {
+            Err(e).with_context(|| format!("delete {}", path.display()))
+        }
+        _ => Ok(()),
     }
+}
+
+pub(crate) fn remove_sqlite_files(db: &Path) -> Result<()> {
+    for ext in ["", "-wal", "-shm"] {
+        let mut path = db.as_os_str().to_os_string();
+        path.push(ext);
+        let path = PathBuf::from(path);
+        ignore_missing(std::fs::remove_file(&path), &path)?;
+    }
+    Ok(())
 }
 
 /// Fold the write-ahead log into `c`'s database file and leave WAL mode, so the database is one file (no `-wal`, no
@@ -236,10 +285,7 @@ pub(crate) fn recover_interrupted_swap(part: &Path, pages: &Path, pages_old: &Pa
 }
 
 fn remove_dir_if_present(dir: &Path) -> Result<()> {
-    match std::fs::remove_dir_all(dir) {
-        Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(e.into()),
-        _ => Ok(()),
-    }
+    ignore_missing(std::fs::remove_dir_all(dir), dir)
 }
 
 pub(crate) fn rollback_part_and_pages(
@@ -256,17 +302,26 @@ pub(crate) fn rollback_part_and_pages(
             std::fs::rename(pages_old, pages)?;
         }
     }
-    remove_sqlite_files(part);
+    remove_sqlite_files(part)?;
     let _ = crate::lexical::remove_orphan(part);
     Ok(())
 }
 
-pub(crate) fn remove_db_files(db: &Path) {
-    remove_sqlite_files(db);
-    let _ = crate::lexical::remove_orphan(db);
-    let _ = std::fs::remove_file(licence_sidecar(db));
-    let _ = std::fs::remove_file(db.with_extension("install.lock"));
-    let _ = std::fs::remove_dir_all(db.with_extension("pages"));
+fn remove_db_files(db: &Path) -> Result<()> {
+    remove_sqlite_files(db)?;
+    crate::lexical::remove_orphan(db)?;
+    for path in [licence_sidecar(db), db.with_extension("install.lock")] {
+        ignore_missing(std::fs::remove_file(&path), &path)?;
+    }
+    remove_dir_if_present(&db.with_extension("pages"))
+}
+
+fn remove_entry(state: &Path, db: &PathBuf) -> Result<()> {
+    // Same lock order as add: entry first, then the corpus list. Release the entry only after unregistering.
+    let _lock = lock_entry(db)?;
+    remove_db_files(db)?;
+    let _ = with_queue(state, |q| q.retain(|e| e.1 != *db));
+    find::unregister(state, std::slice::from_ref(db))
 }
 
 /// Exclusive per-`(site, version)` lock guarding `add`, `refresh`, `remove`, `reindex`, and `miss::rescue`.
@@ -289,22 +344,12 @@ pub(crate) fn lock_entry(db: &Path) -> Result<std::fs::File> {
 pub fn prune(state: &Path) -> Result<Value> {
     let all = entries(state);
     let mut removed = Vec::new();
-    let mut dropped = Vec::new();
     for (i, (site, version, db)) in all.iter().enumerate() {
         if all.get(i + 1).is_some_and(|n| &n.0 == site) {
-            {
-                let _lock = lock_entry(db)?;
-                remove_db_files(db);
-            }
-            dropped.push(db.clone());
+            remove_entry(state, db)?;
             removed.push(json!({"site": site, "version": version}));
         }
     }
-    if !dropped.is_empty() {
-        let _ = with_queue(state, |q| q.retain(|e| !dropped.contains(&e.1)));
-    }
-    // Under the corpora lock, and only when a version left: a broken list is reported, never replaced by `[]`.
-    find::unregister(state, &dropped)?;
     Ok(json!({"removed": removed}))
 }
 
@@ -314,34 +359,160 @@ pub fn remove(state: &Path, site: &str, version: Option<&str>) -> Result<Value> 
     let ver_safe = version.map(|v| safe("version", v)).transpose()?;
     let all = entries(state);
     let mut removed = Vec::new();
-    let mut dropped = Vec::new();
     for (s, v, db) in all {
         if s == site_safe && ver_safe.as_ref().is_none_or(|want| v == *want) {
-            dropped.push(db);
+            remove_entry(state, &db)?;
             removed.push(json!({"site": s, "version": v}));
         }
     }
-    if dropped.is_empty() {
+    if removed.is_empty() {
         match ver_safe {
             Some(v) => bail!("{site_safe}@{v} is not in the docs cache (see `footnote docs list`)"),
             None => bail!("{site_safe} is not in the docs cache (see `footnote docs list`)"),
         }
     }
-    let _ = with_queue(state, |q| q.retain(|e| !dropped.contains(&e.1)));
-    for db in &dropped {
-        {
-            let _lock = lock_entry(db)?;
-            remove_db_files(db);
-        }
-    }
     let _ = std::fs::remove_dir(root(state).join(&site_safe));
-    find::unregister(state, &dropped)?;
     Ok(json!({"removed": removed, "count": removed.len()}))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn scoped_npm_sites_keep_the_scope_boundary_and_round_trip() {
+        let t = tempfile::tempdir().unwrap();
+        let names = [
+            "@foo/bar-baz",
+            "@foo-bar/baz",
+            "@foo/bar-baz-npm",
+            "@Foo/bar-baz",
+            "@foo/bar~baz",
+        ];
+        let mut sites = std::collections::BTreeSet::new();
+        for (i, name) in names.into_iter().enumerate() {
+            let site = safe("site", name).unwrap();
+            assert!(sites.insert(site.clone()), "{name} collided at {site}");
+            assert_eq!(safe("site", &site).unwrap(), site);
+            let db = cache_db_path(t.path(), &site, "latest");
+            std::fs::create_dir_all(db.parent().unwrap()).unwrap();
+            std::fs::write(&db, i.to_string()).unwrap();
+            assert_eq!(find_entry(t.path(), name, None).unwrap().2, db);
+        }
+    }
+
+    #[test]
+    fn unsuccessful_delete_keeps_the_corpus_registered() {
+        let t = tempfile::tempdir().unwrap();
+        let state = t.path();
+        let db = cache_db_path(state, "demo", "1");
+        // Deleting a directory with remove_file fails on every supported OS.
+        std::fs::create_dir_all(&db).unwrap();
+        find::register(state, &db).unwrap();
+        std::fs::write(cache_db_path(state, "demo", "2"), b"newer").unwrap();
+
+        assert!(remove(state, "demo", Some("1")).is_err());
+        assert!(prune(state).is_err());
+        assert!(db.is_dir());
+        assert_eq!(find::corpora(state), [db]);
+    }
+
+    #[test]
+    fn unsuccessful_pages_delete_keeps_the_corpus_registered() {
+        let t = tempfile::tempdir().unwrap();
+        let state = t.path();
+        let db = cache_db_path(state, "demo", "1");
+        std::fs::create_dir_all(db.parent().unwrap()).unwrap();
+        std::fs::write(&db, b"corpus").unwrap();
+        let pages = db.with_extension("pages");
+        std::fs::write(&pages, b"a file where a directory is expected").unwrap();
+        find::register(state, &db).unwrap();
+
+        assert!(remove(state, "demo", None).is_err());
+        assert!(pages.is_file());
+        assert_eq!(find::corpora(state), [db]);
+    }
+
+    #[test]
+    fn remove_and_prune_hold_the_entry_lock_through_unregister() {
+        use std::{
+            fs, thread,
+            time::{Duration, Instant},
+        };
+
+        for prune_old in [false, true] {
+            let t = tempfile::tempdir().unwrap();
+            let state = t.path().join("state");
+            let pages = t.path().join("pages");
+            fs::create_dir(&pages).unwrap();
+            fs::write(
+                pages.join("guide.md"),
+                "# Guide\n\nRebuilt documentation.\n",
+            )
+            .unwrap();
+            let db = cache_db_path(&state, "demo", "1");
+            fs::create_dir_all(db.parent().unwrap()).unwrap();
+            fs::write(&db, b"old corpus").unwrap();
+            fs::write(cache_db_path(&state, "demo", "2"), b"newer").unwrap();
+            find::register(&state, &db).unwrap();
+
+            // Stop the removal between file deletion and the corpus list update.
+            let corpora_lock = fs::OpenOptions::new()
+                .write(true)
+                .open(state.join(".corpora.json.lock"))
+                .unwrap();
+            corpora_lock.lock().unwrap();
+            let remove_state = state.clone();
+            let remover = thread::spawn(move || {
+                if prune_old {
+                    prune(&remove_state)
+                } else {
+                    remove(&remove_state, "demo", Some("1"))
+                }
+            });
+            let deadline = Instant::now() + Duration::from_secs(10);
+            while db.exists() {
+                assert!(Instant::now() < deadline, "timed out waiting for deletion");
+                thread::sleep(Duration::from_millis(5));
+            }
+
+            let add_state = state.clone();
+            let (started, adding) = std::sync::mpsc::channel();
+            let adder = thread::spawn(move || {
+                let entry_lock = fs::OpenOptions::new()
+                    .write(true)
+                    .open(cache_db_path(&add_state, "demo", "1").with_extension("lock"))
+                    .unwrap();
+                let result = entry_lock.try_lock();
+                drop(entry_lock);
+                started.send(result).unwrap();
+                super::super::add_keyword(
+                    &add_state,
+                    &super::super::Add {
+                        url: None,
+                        from: Some(&pages),
+                        site: Some("demo"),
+                        version: Some("1"),
+                        max_pages: 10,
+                        models: &[],
+                        no_embed: true,
+                        force: false,
+                    },
+                )
+            });
+            let lock_result = adding.recv_timeout(Duration::from_secs(10)).unwrap();
+            drop(corpora_lock);
+
+            assert!(matches!(lock_result, Err(fs::TryLockError::WouldBlock)));
+            assert_eq!(
+                remover.join().unwrap().unwrap()["removed"][0]["version"],
+                "1"
+            );
+            assert_eq!(adder.join().unwrap().unwrap()["reused"], false);
+            assert!(db.is_file());
+            assert_eq!(find::corpora(&state), [db]);
+        }
+    }
 
     #[test]
     fn checkpoint_rejects_an_open_read_snapshot() {
@@ -381,7 +552,7 @@ mod tests {
         std::fs::write(&db, b"db").unwrap();
         let lock = db.with_extension("install.lock");
         std::fs::write(&lock, b"").unwrap();
-        remove_db_files(&db);
+        remove_db_files(&db).unwrap();
         assert!(
             !lock.exists(),
             ".install.lock must be removed by remove_db_files"

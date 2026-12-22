@@ -564,7 +564,7 @@ pub(super) fn search_db(
     timing: Option<&FindTiming>,
 ) -> Result<Vec<Value>> {
     let t_open = timing.and_then(FindTiming::start);
-    let c = crate::app::open(db, false)?;
+    let c = crate::app::reader_pool::open(db)?;
     let filters = search_filters(&c, is_memory, None)?;
     let active = models_for(&c, models, is_memory);
     if let Some(t) = timing {
@@ -869,7 +869,16 @@ pub(super) fn code(state: &Path, query: &str, limit: usize, timing: &FindTiming)
         let mut results = Vec::new();
         for g in &graphs {
             // A graph that cannot be read is skipped: one stale project must not hide the others.
-            let Ok(v) = footnote_code::lookup_summary(g, symbol, limit) else {
+            let lookup = if crate::app::reader_pool::enabled() {
+                if footnote_core::no_links(g).is_err() {
+                    continue;
+                }
+                crate::code_pool::global_pool()
+                    .with_conn(g, |conn| footnote_code::lookup_in(conn, symbol, limit))
+            } else {
+                footnote_code::lookup_summary(g, symbol, limit)
+            };
+            let Ok(v) = lookup else {
                 continue;
             };
             for s in v["symbols"].as_array().into_iter().flatten() {

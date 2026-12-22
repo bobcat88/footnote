@@ -411,6 +411,16 @@ pub fn session_loop<R: BufRead, W: Write>(
     shared: &Shared,
     authenticate: bool,
 ) -> Result<()> {
+    session_loop_with(reader, out, shared, authenticate, |_| true)
+}
+
+pub(crate) fn session_loop_with<R: BufRead, W: Write>(
+    reader: &mut R,
+    out: &mut W,
+    shared: &Shared,
+    authenticate: bool,
+    mut before_read: impl FnMut(&SessionMeta) -> bool,
+) -> Result<()> {
     // A session outlives one command: let the metrics switch be re-read once a minute (#517).
     crate::metrics::keep_fresh();
     let mut session_meta = if authenticate {
@@ -426,7 +436,7 @@ pub fn session_loop<R: BufRead, W: Write>(
     shared.ensure_audit_open()?;
     let session = crate::audit::session_id();
     let mut buf = Vec::new();
-    loop {
+    while before_read(&session_meta) {
         buf.clear();
         let n = (&mut *reader)
             .take(MAX_LINE as u64)
@@ -1165,7 +1175,7 @@ fn db_has_files_checked(db: &Path) -> Result<bool> {
         {
             return Ok(*has);
         }
-        let has = crate::memory::has_files(&read_db(db)?)?;
+        let has = crate::memory::has_files(&*read_db(db)?)?;
         if let Some(st) = stamp
             && st.db.modified.is_some()
             && (!st.wal.exists || st.wal.modified.is_some())
@@ -1439,7 +1449,15 @@ fn unlisted_known_args(name: &str) -> Option<&'static [&'static str]> {
         ]),
         "footnote_skills_suggest" => Some(&["model", "project", "query", "seen"]),
         "footnote_code_sync_queue" => Some(&["root"]),
-        "footnote_edit_impact" => Some(&["anchor", "dependents_limit", "root", "sites"]),
+        "footnote_edit_impact" => Some(&[
+            "anchor",
+            "dependents_limit",
+            "root",
+            "sites",
+            "plans",
+            "memory_anchor",
+            "shown",
+        ]),
         "footnote_get_record" => Some(&["id"]),
         "footnote_stats" | "footnote_health" => Some(&[]),
         "footnote_export" => Some(&["format"]),
@@ -1709,7 +1727,13 @@ fn dispatch(
         #[cfg(feature = "code")]
         "footnote_code_sync_queue" => code_sync_queue_rpc(args),
         #[cfg(feature = "code")]
-        "footnote_edit_impact" => edit_impact_rpc(args),
+        "footnote_edit_impact" => {
+            ensure!(
+                args["plans"].is_null() || session_meta.internal,
+                "edit plans are for internal RPCs"
+            );
+            edit_impact_rpc(db, args)
+        }
         other => bail!("unknown tool: {other}"),
     }
 }
@@ -2022,12 +2046,77 @@ fn code_sync_queue_rpc(args: &Value) -> Result<Value> {
     Ok(json!({ "queued": queued }))
 }
 
-#[cfg(feature = "code")]
-fn edit_impact_rpc(args: &Value) -> Result<Value> {
-    const MAX_SITES: usize = 32;
-    const MAX_RANGES_PER_SITE: usize = 64;
-    const MAX_IMPACT_LINES: usize = 12;
+#[cfg(any(feature = "code", feature = "memory"))]
+pub(crate) type EditChunk = (String, Option<String>, bool);
 
+#[cfg(any(feature = "code", feature = "memory"))]
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[cfg_attr(feature = "code", derive(serde::Serialize, serde::Deserialize))]
+pub(crate) enum EditChange {
+    /// Replace old text with new text, optionally at every matching occurrence.
+    Replace(Vec<EditChunk>),
+    /// Replace the entire file.
+    Rewrite(String),
+}
+
+#[cfg(feature = "code")]
+impl EditChange {
+    pub(crate) fn ranges(&self, current: &str) -> Vec<footnote_code::LineRange> {
+        match self {
+            Self::Replace(chunks) => {
+                let pick = |all| {
+                    chunks
+                        .iter()
+                        .filter(|c| c.2 == all)
+                        .map(|(old, new, _)| (old.as_str(), new.as_deref()))
+                        .collect::<Vec<_>>()
+                };
+                let mut ranges = footnote_code::replacement_ranges(current, &pick(false), false);
+                ranges.extend(footnote_code::replacement_ranges(
+                    current,
+                    &pick(true),
+                    true,
+                ));
+                ranges
+            }
+            Self::Rewrite(new) => footnote_code::changed_ranges(current, new),
+        }
+    }
+}
+
+#[cfg(feature = "code")]
+#[derive(serde::Deserialize)]
+struct PlannedImpact {
+    anchor: String,
+    change: Option<EditChange>,
+}
+
+#[cfg(feature = "code")]
+type ImpactSite = (String, String, Vec<footnote_code::LineRange>);
+
+#[cfg(feature = "code")]
+fn planned_impact_sites(root: &Path, plans: &Value) -> Result<Vec<ImpactSite>> {
+    let plans: Vec<PlannedImpact> = serde_json::from_value(plans.clone())?;
+    ensure!(plans.len() <= 32, "too many edit plans");
+    let mut owned = Vec::new();
+    for plan in plans {
+        let Some(change) = plan.change else { continue };
+        ensure!(plan.anchor.len() <= 300, "edit path is too long");
+        let norm = footnote_code::normalize_rel_path(&plan.anchor)
+            .map_err(|r| anyhow::anyhow!("{}", r.message()))?;
+        if let Some(current) = footnote_code::radius::read_source(root, &norm) {
+            let mut ranges = change.ranges(&current);
+            ranges.truncate(64);
+            if !ranges.is_empty() {
+                owned.push((norm, current, ranges));
+            }
+        }
+    }
+    Ok(owned)
+}
+
+#[cfg(feature = "code")]
+fn edit_impact_rpc(mem_db: &Path, args: &Value) -> Result<Value> {
     let (state, root) = verified_rpc_root(args)?;
     let raw_anchor = args["anchor"]
         .as_str()
@@ -2036,22 +2125,36 @@ fn edit_impact_rpc(args: &Value) -> Result<Value> {
     let anchor = footnote_code::normalize_rel_path(raw_anchor)
         .map_err(|r| anyhow::anyhow!("{}", r.message()))?;
     let dependents_limit = args["dependents_limit"].as_u64().unwrap_or(5).clamp(1, 20) as usize;
-    let raw_sites = args["sites"]
-        .as_array()
-        .context("`sites` must be an array")?;
+    let owned = if args["plans"].is_null() {
+        legacy_impact_sites(&root, &args["sites"])?
+    } else {
+        planned_impact_sites(&root, &args["plans"])?
+    };
+    let db = app::resolve_code_db_in(&state, &root)?;
+    let mut response = if db.is_file() {
+        graph_edit_impact(&db, &anchor, &owned, dependents_limit)?
+    } else {
+        json!({ "impact_lines": [], "mapped": [], "dependents": [], "direct_callers": [] })
+    };
+    #[cfg(feature = "memory")]
+    if !args["plans"].is_null() {
+        response["edit_memories"] = edit_memories(mem_db, &root, args, &response)?;
+    }
+    #[cfg(not(feature = "memory"))]
+    let _ = (mem_db, &mut response);
+    Ok(response)
+}
+
+#[cfg(feature = "code")]
+fn legacy_impact_sites(root: &Path, sites: &Value) -> Result<Vec<ImpactSite>> {
+    const MAX_SITES: usize = 32;
+    const MAX_RANGES_PER_SITE: usize = 64;
+    let raw_sites = sites.as_array().context("`sites` must be an array")?;
     ensure!(
         raw_sites.len() <= MAX_SITES,
         "`sites` exceeds max of {MAX_SITES}"
     );
-
-    let db = app::resolve_code_db_in(&state, &root)?;
-    if !db.is_file() {
-        return Ok(
-            json!({ "impact_lines": [], "mapped": [], "dependents": [], "direct_callers": [] }),
-        );
-    }
-
-    let mut owned: Vec<(String, String, Vec<footnote_code::LineRange>)> = Vec::new();
+    let mut owned = Vec::new();
     for item in raw_sites {
         let Some(path) = item["path"]
             .as_str()
@@ -2085,13 +2188,24 @@ fn edit_impact_rpc(args: &Value) -> Result<Value> {
         if ranges.is_empty() {
             continue;
         }
-        let Some(current) = footnote_code::radius::read_source(&root, &norm) else {
+        let Some(current) = footnote_code::radius::read_source(root, &norm) else {
             continue;
         };
         owned.push((norm, current, ranges));
     }
 
-    crate::code_pool::global_pool().with_conn(&db, |conn| {
+    Ok(owned)
+}
+
+#[cfg(feature = "code")]
+fn graph_edit_impact(
+    db: &Path,
+    anchor: &str,
+    owned: &[ImpactSite],
+    dependents_limit: usize,
+) -> Result<Value> {
+    const MAX_IMPACT_LINES: usize = 12;
+    crate::code_pool::global_pool().with_conn(db, |conn| {
         let (impact_lines, mapped, direct_callers): (
             Vec<(String, String)>,
             Vec<String>,
@@ -2126,10 +2240,10 @@ fn edit_impact_rpc(args: &Value) -> Result<Value> {
                 .collect();
             (lines, mapped, impact.direct_callers)
         };
-        let dependents = if mapped.contains(&anchor) {
+        let dependents = if mapped.iter().any(|path| path == anchor) {
             vec![]
         } else {
-            footnote_code::file_dependents_in(conn, &anchor, dependents_limit)?
+            footnote_code::file_dependents_in(conn, anchor, dependents_limit)?
         };
         Ok(json!({
             "impact_lines": impact_lines,
@@ -2138,6 +2252,152 @@ fn edit_impact_rpc(args: &Value) -> Result<Value> {
             "direct_callers": direct_callers,
         }))
     })
+}
+
+#[cfg(feature = "memory")]
+pub(crate) fn is_non_personal_in_scope(m: &Value, project: &str) -> bool {
+    let project = crate::memory::normalize_scope(project);
+    if project.is_empty() || project == "personal" {
+        return false;
+    }
+    let scope = m["scope"]
+        .as_str()
+        .map(crate::memory::normalize_scope)
+        .unwrap_or_default();
+    scope != "personal" && (scope == "global" || scope == project)
+}
+
+#[cfg(feature = "memory")]
+pub(crate) fn anchored_edit_memories(
+    conn: &Connection,
+    anchor: &str,
+    project: &str,
+    shown: &[i64],
+) -> Result<(usize, Vec<Value>)> {
+    let mut list =
+        crate::memory::anchored_in_scope(conn, &[anchor.to_string()], Some(project), 10)?;
+    list.retain(|m| is_non_personal_in_scope(m, project));
+    let raw_count = list.len();
+    list.retain(|m| m["id"].as_i64().is_some_and(|id| !shown.contains(&id)));
+    list.truncate(3);
+    Ok((raw_count, list))
+}
+
+#[cfg(all(feature = "code", feature = "memory"))]
+fn edit_memories(db: &Path, root: &Path, args: &Value, impact: &Value) -> Result<Value> {
+    if !db.is_file() {
+        return Ok(json!({"raw_count": 0, "direct": [], "indirect": []}));
+    }
+    let project = project_from_dir(root).context("edit project is missing")?;
+    let anchor = args["memory_anchor"]
+        .as_str()
+        .filter(|s| s.len() <= 1024)
+        .context("edit memory anchor is missing")?;
+    let shown: Vec<i64> = serde_json::from_value(args["shown"].clone())?;
+    let conn = read_db(db)?;
+    let (raw_count, direct) = anchored_edit_memories(&conn, anchor, &project, &shown)?;
+    let indirect = indirect_edit_memories(&conn, anchor, &project, &shown, &direct, impact)
+        .unwrap_or_default();
+    Ok(json!({"raw_count": raw_count, "direct": direct, "indirect": indirect}))
+}
+
+#[cfg(all(feature = "code", feature = "memory"))]
+fn indirect_edit_memories(
+    conn: &Connection,
+    edited: &str,
+    project: &str,
+    shown: &[i64],
+    direct: &[Value],
+    impact: &Value,
+) -> Result<Vec<Value>> {
+    use std::collections::{HashMap, HashSet};
+    let mut evidence = HashMap::<String, (String, bool)>::new();
+    let mut anchors = Vec::new();
+    let mut add = |raw: &str, via: &str, test: bool| {
+        if let Some(anchor) = crate::memory::anchor(raw) {
+            let previous = evidence.entry(anchor.clone()).or_insert_with(|| {
+                anchors.push(anchor);
+                (via.to_string(), test)
+            });
+            if previous.1 && !test {
+                *previous = (via.to_string(), test);
+            }
+        }
+    };
+    let edited = crate::memory::anchor(edited);
+    for caller in impact["direct_callers"].as_array().into_iter().flatten() {
+        let path = caller["path"].as_str().unwrap_or_default();
+        let name = caller["name"].as_str().unwrap_or_default();
+        let test = caller["is_test"].as_bool().unwrap_or(false);
+        let named = !name.is_empty() && name != "<top-level>";
+        let via = if named {
+            format!("via direct caller {path}::{name}")
+        } else {
+            format!("via direct dependent {path}")
+        };
+        if crate::memory::anchor(path) != edited {
+            add(path, &via, test);
+        }
+        if named {
+            add(name, &via, test);
+            add(&format!("{path}::{name}"), &via, test);
+        }
+    }
+    for path in impact["dependents"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(Value::as_str)
+    {
+        if crate::memory::anchor(path) != edited {
+            add(path, &format!("via direct dependent {path}"), false);
+        }
+    }
+    if anchors.is_empty() {
+        return Ok(Vec::new());
+    }
+    let mut seen: HashSet<i64> = shown
+        .iter()
+        .copied()
+        .chain(direct.iter().filter_map(|m| m["id"].as_i64()))
+        .collect();
+    let mut candidates = Vec::new();
+    for mut hit in crate::memory::anchored_in_scope_with_anchor(conn, &anchors, Some(project), 16)?
+    {
+        if !hit["id"].as_i64().is_some_and(|id| seen.insert(id))
+            || !is_non_personal_in_scope(&hit, project)
+        {
+            continue;
+        }
+        let has_tag = |tag| {
+            hit["tags"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .any(|t| t.as_str() == Some(tag))
+        };
+        let kind = hit["kind"].as_str();
+        let priority = kind == Some("fix") || has_tag("locked") || has_tag("decision");
+        if !priority && !matches!(kind, Some("fact" | "decision")) && !has_tag("gotcha") {
+            continue;
+        }
+        if let Some((via, test)) = hit["matched_anchor"].as_str().and_then(|a| evidence.get(a)) {
+            let origin = hit["origin"].as_str().unwrap_or_default().trim();
+            hit["origin"] = if origin.is_empty() {
+                json!(via)
+            } else {
+                json!(format!("{origin} · {via}"))
+            };
+            hit["via"] = json!(via);
+            candidates.push((*test, !priority, hit));
+        }
+    }
+    candidates.sort_by_key(|(test, lower_priority, _)| (*test, *lower_priority));
+    Ok(candidates
+        .into_iter()
+        .take(2)
+        .map(|(_, _, hit)| hit)
+        .collect())
 }
 
 /// Whether `db` points at the configured per-user memory database (even before first write).
@@ -2322,14 +2582,14 @@ fn log_mcp_activity(
 }
 
 /// Read-only connection. Read tools never create a database.
-fn read_db(db: &Path) -> Result<Connection> {
+fn read_db(db: &Path) -> Result<app::reader_pool::Reader> {
     if !db.exists() {
         bail!(
             "database not found: {} (index a corpus first; read-only tools never create it)",
             db.display()
         );
     }
-    app::open(db, false)
+    app::reader_pool::open(db)
 }
 
 #[cfg(feature = "memory")]
@@ -2387,7 +2647,7 @@ fn trusted_model(db: &Path, given: &str) -> Result<PathBuf> {
     };
     if inside
         || (db.exists()
-            && !crate::semantic::embedded_with(&read_db(db)?, [path.clone()]).is_empty())
+            && !crate::semantic::embedded_with(&*read_db(db)?, [path.clone()]).is_empty())
     {
         return Ok(path);
     }
@@ -2405,7 +2665,7 @@ fn recall_with_conn(
     db: &Path,
     args: &Value,
     session_meta: &SessionMeta,
-) -> Result<(Value, Option<Connection>, bool)> {
+) -> Result<(Value, Option<app::reader_pool::Reader>, bool)> {
     let query = query_arg(args)?;
     let mode = (!args["mode"].is_null())
         .then(|| enum_arg(args, "mode", &["lexical", "hybrid"], "hybrid"))
@@ -2729,20 +2989,27 @@ fn extract_query_anchors(query: &str) -> Vec<String> {
 }
 
 #[cfg(feature = "memory")]
-fn open_memory_ro(state: &Path, db: &Path) -> Result<Option<(PathBuf, Connection)>> {
-    let mem_db = if db.exists()
-        && read_db(db)
-            .ok()
-            .is_some_and(|c| is_memory_store(db, &c).unwrap_or(false))
+fn open_memory_ro(state: &Path, db: &Path) -> Result<Option<(PathBuf, app::reader_pool::Reader)>> {
+    open_memory_ro_with(state, db, app::reader_pool::open)
+}
+
+#[cfg(feature = "memory")]
+fn open_memory_ro_with(
+    state: &Path,
+    db: &Path,
+    open: impl Fn(&Path) -> Result<app::reader_pool::Reader>,
+) -> Result<Option<(PathBuf, app::reader_pool::Reader)>> {
+    if db.is_file()
+        && let Ok(conn) = open(db)
+        && is_memory_store(db, &conn).unwrap_or(false)
     {
-        db.to_path_buf()
-    } else {
-        crate::status::memory_db(state)?
-    };
+        return Ok(Some((db.to_path_buf(), conn)));
+    }
+    let mem_db = crate::status::memory_db(state)?;
     if !mem_db.exists() {
         return Ok(None);
     }
-    let conn = app::open(&mem_db, false)?;
+    let conn = open(&mem_db)?;
     Ok(Some((mem_db, conn)))
 }
 
@@ -2866,7 +3133,7 @@ fn joined_memory(
 struct JoinedOutcome {
     value: Value,
     #[cfg(feature = "memory")]
-    mem_opened: Option<(PathBuf, Connection)>,
+    mem_opened: Option<(PathBuf, app::reader_pool::Reader)>,
     #[cfg(feature = "memory")]
     complete_delivered: Vec<(i64, String)>,
 }
@@ -2938,7 +3205,7 @@ fn joined_find(db: &Path, args: &Value, session_meta: &SessionMeta) -> Result<Jo
     #[cfg(feature = "memory")]
     let mem_opened = open_memory_ro(&state, db)?;
     #[cfg(feature = "memory")]
-    let mem_conn = mem_opened.as_ref().map(|(_, c)| c);
+    let mem_conn = mem_opened.as_ref().map(|(_, c)| &**c);
     #[cfg(not(feature = "memory"))]
     let mem_conn: Option<&()> = {
         let _ = db;
@@ -3990,6 +4257,48 @@ fn route_outcome_tool(shared: &Shared, args: &Value) -> Result<Value> {
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(all(test, feature = "memory"))]
+mod reader_tests {
+    #[cfg(feature = "code")]
+    #[test]
+    fn edit_plans_use_current_source_under_the_verified_root() {
+        let root = tempfile::tempdir().unwrap();
+        std::fs::write(root.path().join("lib.rs"), "before\n").unwrap();
+        let change = serde_json::json!({"Rewrite": "after\n"});
+        let plans = serde_json::json!([{"anchor": "lib.rs", "change": change}]);
+        let sites = super::planned_impact_sites(root.path(), &plans).unwrap();
+        assert_eq!(sites.len(), 1);
+        assert_eq!(sites[0].1, "before\n");
+        assert_eq!(sites[0].2[0].start, 1);
+        let outside = serde_json::json!([{"anchor": "../lib.rs", "change": change}]);
+        assert!(super::planned_impact_sites(root.path(), &outside).is_err());
+    }
+
+    #[test]
+    fn open_memory_ro_returns_the_connection_it_probed() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("memory.db");
+        let mut conn = crate::app::open(&db, true).unwrap();
+        crate::memory::remember(
+            &mut conn,
+            &serde_json::json!([{"text": "single-open probe", "kind": "fact", "scope": "global", "observed_at": "2026-12-03"}]),
+            &[],
+            "cli",
+        )
+        .unwrap();
+        drop(conn);
+        let opens = std::cell::Cell::new(0);
+        let (path, _) = super::open_memory_ro_with(dir.path(), &db, |path| {
+            opens.set(opens.get() + 1);
+            crate::app::reader_pool::open(path)
+        })
+        .unwrap()
+        .unwrap();
+        assert_eq!(path, db);
+        assert_eq!(opens.get(), 1);
+    }
+}
 
 #[cfg(test)]
 mod policy_fail_closed_tests {

@@ -1,5 +1,6 @@
 //! Candidate rotation, deterministic retirement, and model-assisted retire pass.
 use anyhow::{Context, Result, bail};
+use footnote_search::store::{MEMORY_SCOPE, PUBLIC_MEMORY};
 use serde_json::{Value, json};
 use std::collections::{HashMap, HashSet};
 use std::path::Path;
@@ -8,7 +9,7 @@ use super::agent::{ask_claude, ask_codex, pick};
 use super::anchors::sweep_with_conn;
 use super::db::{deterministic, live, parse_reply};
 use super::merge::{MergeReview, merge_pass, proposal_file, save_proposal};
-use super::schedule::{file, read_state, write_state};
+use super::schedule::{file, lock_clean_state, read_state, write_state};
 use super::{CAP_PERCENT, MAX_CANDIDATES, Memory, PROMPT, Passes, TEXT_CHARS};
 
 pub(super) type Ask<'a> = &'a dyn Fn(&str) -> Result<(String, Value)>;
@@ -63,11 +64,12 @@ pub(super) struct Cursors {
     merge: i64,
 }
 
-/// What was applied: the first `retired` picks were forgotten (0 on a dry run or under a zero cap).
-pub(super) struct Applied {
+/// Actual retirements and the picks left outside the budget (all picks on a dry run).
+pub(super) struct Applied<'a> {
     cap: usize,
     over_cap: bool,
-    retired: usize,
+    retired: Vec<&'a Retirement>,
+    deferred: &'a [Retirement],
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -186,19 +188,12 @@ pub(super) fn clean_with_inner(run: &Run<'_>, ask: Ask<'_>) -> Result<Value> {
         .flat_map(|m| &m.groups)
         .map(|g| g.proposal.ids.len())
         .sum();
-    let applied = apply_retirements(
-        run,
-        live.len(),
-        &review.picks,
-        merge_sources,
-        prev_state,
-        next,
-    )?;
+    let applied = apply_retirements(run, live.len(), &review.picks, merge_sources, next)?;
     if let Some(m) = &merging {
         save_proposal(
             run.state,
             &m.groups,
-            applied.cap.saturating_sub(applied.retired),
+            applied.cap.saturating_sub(applied.retired.len()),
         )?;
     }
     Ok(build_report(
@@ -285,24 +280,60 @@ pub(super) fn retire_pass(
     })
 }
 
-pub(super) fn apply_retirements(
+pub(super) fn apply_retirements<'a>(
     run: &Run<'_>,
     live_len: usize,
-    picks: &[Retirement],
+    picks: &'a [Retirement],
     merge_sources: usize,
-    mut st: Value,
     next: Cursors,
-) -> Result<Applied> {
+) -> Result<Applied<'a>> {
     let cap = (live_len * CAP_PERCENT / 100).max(1);
     let over_cap = picks.len() + merge_sources > cap;
-    let retired = if run.dry_run { 0 } else { picks.len().min(cap) };
-    if retired > 0 {
+    let limit = if run.dry_run { 0 } else { picks.len().min(cap) };
+    let (selected, deferred) = picks.split_at(limit);
+    let mut retired = Vec::new();
+    if !selected.is_empty() {
         let mut w = crate::app::open(run.db, true)?;
-        for r in &picks[..retired] {
-            crate::memory::forget(&mut w, r.id)?;
+        let project_scope = format!("{PUBLIC_MEMORY} AND {MEMORY_SCOPE}<>'global'");
+        // forget owns its write transaction. A connection-local trigger checks the source
+        // it resolved from the chunk id in that same transaction, before changing status.
+        const INELIGIBLE: &str = "memory is no longer eligible for cleaning";
+        w.execute_batch(&format!(
+            "CREATE TEMP TRIGGER clean_retire_guard BEFORE UPDATE OF status ON main.sources
+             WHEN NEW.status='deleted' AND (OLD.status<>'indexed' OR NOT EXISTS (
+                 SELECT 1 FROM memories m WHERE m.source_id=OLD.id AND {project_scope}
+             ))
+             BEGIN SELECT RAISE(ABORT, '{INELIGIBLE}'); END;"
+        ))?;
+        let eligible = format!(
+            "SELECT EXISTS(SELECT 1 FROM chunks c JOIN sources s ON s.id=c.source_id
+             JOIN memories m ON m.source_id=s.id
+             WHERE c.id=?1 AND s.status='indexed' AND {project_scope})"
+        );
+        for r in selected {
+            if !w
+                .prepare_cached(&eligible)?
+                .query_row([r.id], |row| row.get::<_, bool>(0))?
+            {
+                continue;
+            }
+            match crate::memory::forget(&mut w, r.id) {
+                Ok(_) => retired.push(r),
+                Err(e)
+                    if matches!(
+                        e.downcast_ref::<rusqlite::Error>(),
+                        Some(rusqlite::Error::SqliteFailure(code, Some(message)))
+                            if code.extended_code == rusqlite::ffi::SQLITE_CONSTRAINT_TRIGGER
+                                && message == INELIGIBLE
+                    ) => {}
+                Err(e) => return Err(e),
+            }
         }
     }
     if !run.dry_run && (run.passes.retire || run.passes.merge) {
+        let _lock = lock_clean_state(run.state)?;
+        footnote_core::no_links(&file(run.state))?;
+        let mut st = read_state(run.state);
         if run.passes.retire {
             st["review_cursor"] = json!(next.review);
         }
@@ -315,6 +346,7 @@ pub(super) fn apply_retirements(
         cap,
         over_cap,
         retired,
+        deferred,
     })
 }
 
@@ -324,27 +356,21 @@ pub(super) fn build_report(
     live: &[Memory],
     review: &RetireReview,
     merging: Option<&MergeReview>,
-    applied: &Applied,
+    applied: &Applied<'_>,
     next: Cursors,
     stale_anchors: &Value,
 ) -> Value {
     let by_id: HashMap<i64, &Memory> = live.iter().map(|m| (m.id, m)).collect();
-    let to_json = |slice: &[Retirement]| -> Vec<Value> {
-        slice
-            .iter()
-            .map(|r| {
-                let m = by_id[&r.id];
-                json!({"id": r.id, "kind": m.kind, "scope": m.scope, "reason": r.why, "by": r.by})
-            })
-            .collect()
+    let describe = |r: &Retirement| {
+        let m = by_id[&r.id];
+        json!({"id": r.id, "kind": m.kind, "scope": m.scope, "reason": r.why, "by": r.by})
     };
-    let (retired, would_retire) = review.picks.split_at(applied.retired);
     let mut report = json!({
         "dry_run": run.dry_run, "model_review": review.review, "usage": review.usage,
         "live": live.len(), "cap": applied.cap, "over_cap": applied.over_cap,
         "review_cursor": next.review, "merge_cursor": next.merge,
-        "retired": to_json(retired),
-        "would_retire": to_json(would_retire),
+        "retired": applied.retired.iter().copied().map(describe).collect::<Vec<_>>(),
+        "would_retire": applied.deferred.iter().map(describe).collect::<Vec<_>>(),
         "stale_anchors": stale_anchors,
         "how": "`footnote memory-restore <id>` brings a retired or merged memory back; `footnote memory-clean --stale-anchors` inspects stale code anchors without deleting memories; `footnote config set memory.clean_days 0` turns the schedule off.",
     });

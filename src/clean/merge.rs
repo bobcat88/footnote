@@ -271,6 +271,7 @@ pub(super) fn apply_merges(
         .into_iter()
         .flatten()
         .filter_map(|m| m.as_str().map(std::path::PathBuf::from))
+        .filter(|p| p.join("manifest.json").is_file())
         .collect();
     if !done.is_empty() && !models.is_empty() {
         crate::semantic::rebuild(&mut w, &models)?;
@@ -303,7 +304,9 @@ pub(super) fn save_proposal(state: &Path, groups: &[Group], remaining_cap: usize
 /// database as it is now, and the 15% cap applies. No picks displays the proposal for review.
 pub(super) fn review_merges(state: &Path, settings: &Value, picks: &[String]) -> Result<Value> {
     let db = crate::status::memory_db(state)?;
-    let saved: Value = std::fs::read(proposal_file(state))
+    let path = proposal_file(state);
+    footnote_core::no_links(&path)?;
+    let saved: Value = std::fs::read(&path)
         .ok()
         .and_then(|b| serde_json::from_slice(&b).ok())
         .context("no saved merge proposal: run `footnote memory-clean --merge --dry-run` first")?;
@@ -393,7 +396,7 @@ pub(super) fn review_merges(state: &Path, settings: &Value, picks: &[String]) ->
     if groups.is_empty() {
         report["merged"] = json!([]);
         report["failed"] = json!([]);
-        let _ = std::fs::remove_file(proposal_file(state));
+        let _ = std::fs::remove_file(&path);
         return Ok(report);
     }
     let mut used = 0;
@@ -411,13 +414,17 @@ pub(super) fn review_merges(state: &Path, settings: &Value, picks: &[String]) ->
         report["would_merge"] = json!(describe_groups(&deferred_groups));
         return Ok(report);
     }
+    if !deferred_groups.is_empty() {
+        // Reserve the allowance before applying a batch: SQLite merges can outlive a later rebuild error.
+        save_proposal(state, &deferred_groups, cap.saturating_sub(used))?;
+    }
     let (done, failed) = apply_merges(&db, settings, &fit_groups)?;
     report["merged"] = json!(done);
     report["failed"] = json!(failed);
     if !deferred_groups.is_empty() {
         report["would_merge"] = json!(describe_groups(&deferred_groups));
     } else {
-        let _ = std::fs::remove_file(proposal_file(state));
+        let _ = std::fs::remove_file(&path);
     }
     Ok(report)
 }

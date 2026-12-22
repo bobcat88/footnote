@@ -343,6 +343,7 @@ pub(crate) fn remove_theme_doc(state: &Path, theme: &str, docs: &Path, key: &str
 
 /// Deletes a theme's index and source map, never its documents or skills: the theme is off.
 pub(crate) fn clear_index(state: &Path, theme: &str) -> Result<()> {
+    crate::app::reader_pool::evict(&dir(state).join(format!("{theme}.db")));
     footnote_core::no_links(&dir(state))?;
     let Ok(entries) = fs::read_dir(dir(state)) else {
         return Ok(());
@@ -512,6 +513,7 @@ pub fn remove(state: &Path, theme: &str) -> Result<Value> {
     let root = dir(state);
     footnote_core::no_links(&root)?;
     let mut removed = false;
+    crate::app::reader_pool::evict(&root.join(format!("{theme}.db")));
     let Ok(entries) = fs::read_dir(&root) else {
         return Ok(json!({"removed": false}));
     };
@@ -866,7 +868,7 @@ pub(crate) fn suggest_with_models(
     let muted = mutes(state);
     for (theme, map) in themes_on(state) {
         let db = dir(state).join(format!("{theme}.db"));
-        let Ok(hits) = crate::app::open(&db, false).and_then(|c| {
+        let Ok(hits) = crate::app::reader_pool::open(&db).and_then(|c| {
             if models.is_empty() {
                 crate::app::search(&c, query, HITS_PER_THEME, &filters)
             } else {

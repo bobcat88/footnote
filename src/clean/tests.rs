@@ -544,6 +544,187 @@ fn approving_applies_only_the_chosen_groups_and_restore_undoes_a_merge_whole() {
 }
 
 #[test]
+fn partial_approval_saves_only_deferred_groups_and_spends_the_cap() {
+    let (dir, db, ids) = merge_fixture();
+    clean_with(
+        &db,
+        dir.path(),
+        true,
+        "claude",
+        MERGE_ONLY,
+        None,
+        None,
+        None,
+        &|p| Ok(script(&ids, p)),
+    )
+    .unwrap();
+
+    let approve = || review_merges(dir.path(), &json!({}), &["all".into()]).unwrap();
+    let first = approve();
+    assert_eq!(first["merged"][0]["source_ids"], json!(ids[0..2]));
+    let saved: Value =
+        serde_json::from_slice(&std::fs::read(proposal_file(dir.path())).unwrap()).unwrap();
+    assert_eq!(saved["remaining_cap"], first["cap"].as_u64().unwrap() - 2);
+    assert_eq!(saved["groups"].as_array().unwrap().len(), 1);
+    assert_eq!(saved["groups"][0]["ids"], json!(ids[2..4]));
+
+    let after_first = live_ids(&db);
+    let second = approve();
+    assert_eq!(second["cap"], 1);
+    assert_eq!(second["would_merge"][0]["source_ids"], json!(ids[2..4]));
+    assert_eq!(live_ids(&db), after_first);
+}
+
+#[test]
+fn approving_a_merge_ignores_a_stale_model_path() {
+    let (dir, db, ids) = merge_fixture();
+    clean_with(
+        &db,
+        dir.path(),
+        true,
+        "claude",
+        MERGE_ONLY,
+        None,
+        None,
+        None,
+        &|p| Ok(script(&ids, p)),
+    )
+    .unwrap();
+    let settings = json!({"models": [dir.path().join("removed-model")]});
+    let report = review_merges(dir.path(), &settings, &["1".into()]).unwrap();
+    assert_eq!(report["merged"][0]["source_ids"], json!(ids[0..2]));
+    assert_eq!(report["failed"], json!([]));
+}
+
+#[test]
+fn invalid_agent_and_dry_run_do_not_persist_clean_settings() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join("missing.db");
+    let config = |key, value| footnote_core::config::set_value(dir.path(), "memory", key, value);
+    config("clean_agent", json!("claude")).unwrap();
+    config("clean_model", json!("haiku")).unwrap();
+    let settings = || footnote_core::config::product_settings(dir.path(), "memory").unwrap();
+    let before = settings();
+    let mut opts = Options {
+        db: Some(&db),
+        dry_run: false,
+        agent: Some("invalid"),
+        model: Some("new-model"),
+        scheduled: false,
+        merge: false,
+        approve: &[],
+        stale_anchors: false,
+        root: None,
+        project: None,
+        code_db: None,
+        reanchor: None,
+        from: None,
+        to: None,
+        undo_reanchor: None,
+        supersede: None,
+        text: None,
+        anchors: &[],
+        archive: None,
+    };
+    assert!(run_with_options_in(dir.path(), &opts).is_err());
+    assert_eq!(settings(), before);
+
+    opts.agent = Some("codex");
+    opts.dry_run = true;
+    run_with_options_in(dir.path(), &opts).unwrap();
+    assert_eq!(settings(), before);
+}
+
+#[test]
+fn a_candidate_rescoped_during_review_stays_indexed() {
+    let (dir, db, ids) = merge_fixture();
+    let ask = |p: &str| {
+        assert!(p.contains("pool config"));
+        let mut w = crate::app::open(&db, true)?;
+        footnote_memory::rescope_ids(&mut w, &[ids[1]], "global")?;
+        Ok((json!({"retire": [{"id": ids[1]}]}).to_string(), Value::Null))
+    };
+    let report = clean_with(
+        &db,
+        dir.path(),
+        false,
+        "claude",
+        BOTH,
+        None,
+        None,
+        None,
+        &|p| {
+            if p.starts_with("You review") {
+                ask(p)
+            } else {
+                Ok((json!({"merge": []}).to_string(), Value::Null))
+            }
+        },
+    )
+    .unwrap();
+    assert!(live_ids(&db).contains(&ids[1]));
+    assert_eq!(report["retired"].as_array().unwrap().len(), 1); // The expired session.
+    assert_eq!(report["would_retire"], json!([]));
+}
+
+#[test]
+fn retirements_preserve_scheduler_state_written_during_review() {
+    let (dir, db, _) = merge_fixture();
+    let scheduler = json!({
+        "next_due": "2026-12-29",
+        "last_attempt": "2026-12-22",
+        "last_success": "2026-12-20",
+        "failures": 2,
+        "warning": "scheduler warning",
+        "report": {"retired": []},
+    });
+    let ask = |_: &str| {
+        let _lock = lock_clean_state(dir.path())?;
+        write_state(dir.path(), &scheduler)?;
+        Ok((json!({"retire": []}).to_string(), Value::Null))
+    };
+    let retire_only = Passes {
+        retire: true,
+        merge: false,
+    };
+    let report = clean_with(
+        &db,
+        dir.path(),
+        false,
+        "claude",
+        retire_only,
+        None,
+        None,
+        None,
+        &ask,
+    )
+    .unwrap();
+    let saved = read_state(dir.path());
+    for (field, value) in scheduler.as_object().unwrap() {
+        assert_eq!(&saved[field], value, "{field}");
+    }
+    assert_eq!(saved["review_cursor"], report["review_cursor"]);
+    assert!(saved["review_cursor"].as_i64().unwrap() > 0);
+    assert_eq!(report["retired"].as_array().unwrap().len(), 1);
+}
+
+#[test]
+fn an_active_clean_run_leaves_scheduler_state_available() {
+    let dir = tempfile::tempdir().unwrap();
+    let run_lock = try_lock_clean_run(dir.path()).unwrap().unwrap();
+    assert!(try_lock_clean_run(dir.path()).unwrap().is_none());
+    {
+        let _state_lock = lock_clean_state(dir.path()).unwrap();
+        write_state(dir.path(), &json!({"next_due": "2026-12-22"})).unwrap();
+    }
+
+    start_if_due(dir.path(), 7).unwrap();
+    assert_eq!(read_state(dir.path())["next_due"], "2026-12-22");
+    drop(run_lock);
+    assert!(try_lock_clean_run(dir.path()).unwrap().is_some());
+}
+
+#[test]
 fn retired_and_merged_memories_share_one_15_percent_cap() {
     // 20 live memories: the cap is 3.
     let (dir, db, ids) = merge_fixture();

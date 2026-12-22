@@ -73,7 +73,7 @@ pub(crate) use schedule::{start_if_due, status};
 use anchors::run_stale_anchors;
 use merge::review_merges;
 use retire::clean;
-use schedule::{lock_clean_state, next_state, read_state, today, write_state};
+use schedule::{lock_clean_state, next_state, read_state, today, try_lock_clean_run, write_state};
 
 #[cfg(test)]
 use agent::{claude_command, codex_command};
@@ -122,10 +122,14 @@ pub struct Options<'a> {
 /// `footnote memory-clean` entry point (#437, #694, #86).
 pub fn run_with_options(opts: &Options<'_>) -> Result<Value> {
     let state = crate::state::state_dir()?;
-    let settings = footnote_core::config::product_settings(&state, "memory")?;
+    run_with_options_in(&state, opts)
+}
+
+fn run_with_options_in(state: &Path, opts: &Options<'_>) -> Result<Value> {
+    let settings = footnote_core::config::product_settings(state, "memory")?;
     let db = match opts.db {
         Some(p) => p.to_path_buf(),
-        None => crate::status::memory_db(&state)?,
+        None => crate::status::memory_db(state)?,
     };
 
     if let Some(id) = opts.reanchor {
@@ -160,23 +164,29 @@ pub fn run_with_options(opts: &Options<'_>) -> Result<Value> {
         return footnote_memory::archive_memory(&mut w, id);
     }
     if opts.stale_anchors {
-        return run_stale_anchors(&db, &state, opts.root, opts.project, opts.code_db, true);
+        return run_stale_anchors(&db, state, opts.root, opts.project, opts.code_db, true);
     }
 
-    if !opts.scheduled {
+    if opts.agent.is_some() {
+        agent::pick(opts.agent, opts.model)?;
+    }
+    let Some(_run_lock) = try_lock_clean_run(state)? else {
+        return Ok(json!({"retired": [], "note": "memory cleaning is already running"}));
+    };
+    if !opts.scheduled && !opts.dry_run {
         if let Some(a) = opts.agent {
-            footnote_core::config::set_value(&state, "memory", "clean_agent", json!(a))?;
+            footnote_core::config::set_value(state, "memory", "clean_agent", json!(a))?;
         }
         if let Some(m) = opts.model {
-            footnote_core::config::set_value(&state, "memory", "clean_model", json!(m))?;
+            footnote_core::config::set_value(state, "memory", "clean_model", json!(m))?;
         }
     }
     if !opts.approve.is_empty() {
-        return review_merges(&state, &settings, opts.approve);
+        return review_merges(state, &settings, opts.approve);
     }
-    let pending = merge::proposal_file(&state).is_file();
+    let pending = merge::proposal_file(state).is_file();
     if opts.merge && !opts.dry_run && pending {
-        return review_merges(&state, &settings, &[]);
+        return review_merges(state, &settings, &[]);
     }
     let passes = if opts.scheduled {
         Passes {
@@ -191,7 +201,7 @@ pub fn run_with_options(opts: &Options<'_>) -> Result<Value> {
     };
     let outcome = clean(
         &db,
-        &state,
+        state,
         &settings,
         !opts.scheduled && (opts.dry_run || opts.merge),
         opts.agent,
@@ -202,10 +212,10 @@ pub fn run_with_options(opts: &Options<'_>) -> Result<Value> {
         opts.code_db,
     );
     if opts.scheduled {
-        let _lock = lock_clean_state(&state)?;
+        let _lock = lock_clean_state(state)?;
         let interval = settings["clean_days"].as_u64().unwrap_or(7);
-        let st = next_state(read_state(&state), &outcome, today(), interval);
-        write_state(&state, &st)?;
+        let st = next_state(read_state(state), &outcome, today(), interval);
+        write_state(state, &st)?;
     }
     outcome
 }
