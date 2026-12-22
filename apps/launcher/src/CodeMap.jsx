@@ -572,12 +572,11 @@ export default function CodeMap({
     onNavigate?.({ trail: nextTrail, selectedNodeId: null, mapView: view.current });
   };
   const upLevel = useCallback(() => {
-    setTrail((t) => {
-      if (t.length <= 1) return t;
-      const next = t.slice(0, -1);
-      onNavigate?.({ trail: next, selectedNodeId: null, mapView: view.current });
-      return next;
-    });
+    const current = trailRef.current;
+    if (current.length <= 1) return;
+    const nextTrail = current.slice(0, -1);
+    setTrail(nextTrail);
+    onNavigate?.({ trail: nextTrail, selectedNodeId: null, mapView: view.current });
   }, [onNavigate]);
   useEffect(() => {
     const key = (e) => {

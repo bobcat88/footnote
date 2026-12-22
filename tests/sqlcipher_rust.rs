@@ -221,23 +221,44 @@ fn sqlcipher_v4_tamper_detection_rejects_modified_salt_ciphertext_iv_and_hmac() 
     let key = [0x77u8; 32];
     {
         let c = store::open_encrypted(&path, true, &key).unwrap();
-        c.execute(
-            "INSERT INTO sources (root,path,sha256,revision,status,extractor) \
-             VALUES ('', 'memory:tamper', 'hash', 1, 'indexed', 'memory')",
-            [],
-        )
-        .unwrap();
+        let pad = "p".repeat(512);
+        let tx = c.unchecked_transaction().unwrap();
+        for i in 0..64 {
+            tx.execute(
+                "INSERT INTO sources (root,path,sha256,revision,status,extractor) \
+                 VALUES (?1, ?2, 'hash', 1, 'indexed', 'memory')",
+                [pad.as_str(), &format!("memory:tamper-{i}")],
+            )
+            .unwrap();
+        }
+        tx.commit().unwrap();
+        let page_count: i64 = c
+            .pragma_query_value(None, "page_count", |r| r.get(0))
+            .unwrap();
+        let freelist_count: i64 = c
+            .pragma_query_value(None, "freelist_count", |r| r.get(0))
+            .unwrap();
+        assert!(
+            page_count >= 3,
+            "expected at least 3 pages, got {page_count}"
+        );
+        assert_eq!(freelist_count, 0, "expected no freelist pages");
     }
 
     let original = std::fs::read(&path).unwrap();
-    let flip_offsets = [
+    assert!(
+        original.len() >= PAGE_SIZE * 3 && original.len().is_multiple_of(PAGE_SIZE),
+        "unexpected database length: {}",
+        original.len()
+    );
+    let page1_flip_offsets = [
         ("salt", 0usize),
         ("ciphertext", 64usize),
         ("iv", PAGE_SIZE - RESERVE_SIZE + 4),
         ("hmac", PAGE_SIZE - 8),
     ];
 
-    for (label, offset) in flip_offsets {
+    for (label, offset) in page1_flip_offsets {
         let mut tampered = original.clone();
         tampered[offset] ^= 0x01;
         let tampered_path = dir.path().join(format!("tampered-{label}.db"));
@@ -247,6 +268,42 @@ fn sqlcipher_v4_tamper_detection_rejects_modified_salt_ciphertext_iv_and_hmac() 
             "tampered {label} byte at offset {offset} was not rejected"
         );
     }
+
+    // Verify non-header page tampering (page 2 ciphertext/HMAC) and cross-page swap (page 2 <-> page 3).
+    // SQLCipher fails HMAC verification and returns SQLITE_CORRUPT (error 11), which `PRAGMA integrity_check`
+    // reports either as an error or as a non-"ok" diagnostic string.
+    let open_and_verify = |p: &std::path::Path| -> anyhow::Result<String> {
+        let c = store::open_encrypted(p, false, &key)?;
+        Ok(c.pragma_query_value(None, "integrity_check", |r| r.get(0))?)
+    };
+    assert_eq!(open_and_verify(&path).unwrap(), "ok");
+
+    for (label, offset) in [
+        ("page2-ciphertext", PAGE_SIZE + 64),
+        ("page2-hmac", PAGE_SIZE * 2 - 8),
+    ] {
+        let mut tampered = original.clone();
+        tampered[offset] ^= 0x01;
+        let tampered_path = dir.path().join(format!("tampered-{label}.db"));
+        std::fs::write(&tampered_path, &tampered).unwrap();
+        let res = open_and_verify(&tampered_path);
+        assert!(
+            !matches!(res.as_deref(), Ok("ok")),
+            "tampered {label} byte at offset {offset} was not rejected: {res:?}"
+        );
+    }
+
+    let mut swapped = original.clone();
+    let (p2, p3_and_rest) = swapped[PAGE_SIZE..].split_at_mut(PAGE_SIZE);
+    p2.swap_with_slice(&mut p3_and_rest[..PAGE_SIZE]);
+    assert_ne!(swapped, original, "page 2 and page 3 must differ");
+    let swapped_path = dir.path().join("swapped-page2-page3.db");
+    std::fs::write(&swapped_path, &swapped).unwrap();
+    let res = open_and_verify(&swapped_path);
+    assert!(
+        !matches!(res.as_deref(), Ok("ok")),
+        "swapped page 2 and page 3 were not rejected: {res:?}"
+    );
 }
 
 #[test]
