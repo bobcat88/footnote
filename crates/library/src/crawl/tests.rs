@@ -925,10 +925,21 @@ fn nested_matches_remain_in_hidden_text_after_parent_removal() {
         r#"<div aria-hidden="true">outer<span aria-hidden="true">inner-aria</span></div>
                <div style="display:none">outer<span style="display:none">inner-style</span></div>"#,
     );
-    assert!(hidden.iter().any(|text| text == "inner-aria"), "{hidden:?}");
     assert!(
-        hidden.iter().any(|text| text == "inner-style"),
+        hidden.iter().any(|text| text.contains("inner-aria")),
         "{hidden:?}"
+    );
+    assert!(
+        hidden.iter().any(|text| text.contains("inner-style")),
+        "{hidden:?}"
+    );
+    assert!(
+        !hidden.iter().any(|text| text == "inner-aria"),
+        "nested hidden text should not be duplicated: {hidden:?}"
+    );
+    assert!(
+        !hidden.iter().any(|text| text == "inner-style"),
+        "nested hidden text should not be duplicated: {hidden:?}"
     );
 }
 
@@ -944,7 +955,11 @@ fn hidden_selection_preserves_nested_text_and_first_visible_main() {
         hidden.iter().any(|text| text.starts_with("outer inner")),
         "{hidden:?}"
     );
-    assert!(hidden.iter().any(|text| text == "inner"), "{hidden:?}");
+    assert_eq!(
+        hidden.iter().filter(|text| text.contains("inner")).count(),
+        1,
+        "{hidden:?}"
+    );
     assert!(source.contains("visible main"), "{source}");
     assert!(!source.contains("discarded main"), "{source}");
     assert!(!source.contains("later main"), "{source}");

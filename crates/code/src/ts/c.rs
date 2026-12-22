@@ -6,6 +6,7 @@
 use super::{Call, Def, FileFacts, Lang, Link, narrow, range};
 use rustc_hash::{FxHashMap, FxHashSet};
 use serde::{Deserialize, Serialize};
+use std::collections::VecDeque;
 use tree_sitter::Node;
 
 /// Types: the grammar's own patterns for them, without its prototype pattern (`function_declarator` also matches a `.h` line).
@@ -574,6 +575,14 @@ fn normalize(path: &str) -> Option<String> {
     Some(parts.join("/"))
 }
 
+/// Cap on transitive `#include` entries recorded per file so dense cyclic header
+/// graphs cannot exhaust CPU or memory (#927).
+const MAX_VISIBLE_PER_FILE: usize = 512;
+/// Cap on total transitive `#include` entries recorded across all files (#927).
+const MAX_VISIBLE_TOTAL: usize = 500_000;
+/// Cap on adjacency edge inspections per file during transitive closure (#927).
+const MAX_VISIBLE_EDGES_PER_FILE: usize = 8_192;
+
 /// The project files each file includes, directly and through its own includes: what a call in the file can see. An include
 /// names the file beside the includer, else the files whose path ends with it (`<curl/curl.h>` is `include/curl/curl.h`);
 /// when several end the same way, the ones nearest the includer.
@@ -635,15 +644,41 @@ pub(super) fn visible(
             out
         })
         .collect();
+    let mut total_visible = 0usize;
+    let mut todo: VecDeque<usize> = VecDeque::new();
     (0..files.len())
         .map(|i| {
             let mut seen: FxHashSet<usize> = FxHashSet::default();
-            let mut todo = direct[i].clone();
-            while let Some(j) = todo.pop() {
+            let limit = MAX_VISIBLE_PER_FILE.min(MAX_VISIBLE_TOTAL.saturating_sub(total_visible));
+            if limit == 0 || direct[i].is_empty() {
+                return seen;
+            }
+            todo.clear();
+            // Deduplicate before pushing onto `todo` so dense cycles never multiply queued entries (#927).
+            for &j in &direct[i] {
+                if seen.len() >= limit {
+                    break;
+                }
                 if j != i && seen.insert(j) {
-                    todo.extend(direct[j].iter().copied());
+                    todo.push_back(j);
                 }
             }
+            let mut edges = 0usize;
+            while let Some(j) = todo.pop_front() {
+                if seen.len() >= limit || edges >= MAX_VISIBLE_EDGES_PER_FILE {
+                    break;
+                }
+                for &k in &direct[j] {
+                    edges += 1;
+                    if seen.len() >= limit || edges >= MAX_VISIBLE_EDGES_PER_FILE {
+                        break;
+                    }
+                    if k != i && seen.insert(k) {
+                        todo.push_back(k);
+                    }
+                }
+            }
+            total_visible = total_visible.saturating_add(seen.len());
             seen
         })
         .collect()
@@ -802,5 +837,53 @@ mod tests {
         let _ = prototype(decl);
         let _ = function_pointer_member(decl, "identifier");
         let _ = locals(func, src.as_bytes());
+    }
+
+    #[test]
+    fn visible_bounds_dense_cyclic_headers() {
+        let small_files = vec![
+            ("a.c".into(), Lang::C, Vec::new()),
+            ("b.h".into(), Lang::C, Vec::new()),
+            ("c.h".into(), Lang::C, Vec::new()),
+        ];
+        let mut inc_a = FxHashMap::default();
+        inc_a.insert("b.h".into(), "b.h".into());
+        let mut inc_b = FxHashMap::default();
+        inc_b.insert("c.h".into(), "c.h".into());
+        let mut inc_c = FxHashMap::default();
+        inc_c.insert("b.h".into(), "b.h".into());
+        let small_seen = visible(&small_files, &[inc_a, inc_b, inc_c]);
+        assert_eq!(small_seen[0], [1, 2].into_iter().collect());
+        assert_eq!(small_seen[1], [2].into_iter().collect());
+        assert_eq!(small_seen[2], [1].into_iter().collect());
+
+        // Dense clique exceeding MAX_VISIBLE_PER_FILE must stay bounded and exclude self.
+        let n = MAX_VISIBLE_PER_FILE + 88;
+        let names: Vec<String> = (0..n).map(|i| format!("h{i}.h")).collect();
+        let files: Vec<(String, Lang, Vec<u8>)> = names
+            .iter()
+            .map(|name| (name.clone(), Lang::C, Vec::new()))
+            .collect();
+        let imports: Vec<FxHashMap<String, String>> = (0..n)
+            .map(|i| {
+                let mut m = FxHashMap::default();
+                for (j, name) in names.iter().enumerate() {
+                    if j != i {
+                        m.insert(name.clone(), name.clone());
+                    }
+                }
+                m
+            })
+            .collect();
+        let seen = visible(&files, &imports);
+        assert_eq!(seen.len(), n);
+        let mut total = 0usize;
+        for (i, s) in seen.iter().enumerate() {
+            assert!(!s.contains(&i));
+            assert!(s.len() <= MAX_VISIBLE_PER_FILE);
+            total += s.len();
+        }
+        assert!(total <= MAX_VISIBLE_TOTAL);
+        assert!(seen[0].len() == MAX_VISIBLE_PER_FILE);
     }
 }

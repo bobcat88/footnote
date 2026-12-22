@@ -408,14 +408,40 @@ pub(super) fn install_release_with_sources(
     ctx: &Ctx,
     cache: &mut ReleaseCache,
 ) -> Result<Installed> {
+    install_release_with_sources_and(
+        state,
+        spec,
+        sources,
+        ctx,
+        cache,
+        crate::gpu::workers_running,
+    )
+}
+
+fn install_release_with_sources_and(
+    state: &Path,
+    spec: &PluginSpec,
+    sources: &[ReleaseSource],
+    ctx: &Ctx,
+    cache: &mut ReleaseCache,
+    mut workers_running: impl FnMut(&Path) -> bool,
+) -> Result<Installed> {
     spec.validate()?;
     ensure_allowed(spec, policy_rule(spec, ctx.policy_file.clone())?.as_ref())?;
     let _lock = change_lock(state, spec)?;
-    ensure_idle_for_swap(state, spec)?;
+    ensure_idle_for_swap_with(state, spec, &mut workers_running)?;
     let mut errors = Vec::new();
     let mut manifest_required = false;
     for source in sources {
-        match install_from_source(state, spec, source, ctx, cache, &mut manifest_required) {
+        match install_from_source_with(
+            state,
+            spec,
+            source,
+            ctx,
+            cache,
+            &mut manifest_required,
+            &mut workers_running,
+        ) {
             Ok(done) => return Ok(done),
             Err(AttemptError::Fatal(err)) => return Err(err),
             Err(AttemptError::Transport(err)) => errors.push(format!("{err:#}")),
@@ -432,13 +458,20 @@ pub(super) fn install_release_with_sources(
     );
 }
 
-fn install_from_source(
+fn remove_staged(dir: &Path, checked: &[CheckedAsset<'_>]) {
+    for c in checked {
+        let _ = std::fs::remove_file(dir.join(format!("{}.staged", c.links.name)));
+    }
+}
+
+fn install_from_source_with(
     state: &Path,
     spec: &PluginSpec,
     source: &ReleaseSource,
     ctx: &Ctx,
     cache: &mut ReleaseCache,
     manifest_required: &mut bool,
+    mut workers_running: impl FnMut(&Path) -> bool,
 ) -> std::result::Result<Installed, AttemptError> {
     use crate::signing::fetch_small_text;
     let files = match source {
@@ -586,9 +619,7 @@ fn install_from_source(
     })();
     if let Err(err) = stage_res {
         // Every `.staged` copy goes, the one being fetched when the error came included.
-        for c in &checked {
-            let _ = std::fs::remove_file(dir.join(format!("{}.staged", c.links.name)));
-        }
+        remove_staged(dir, &checked);
         if integrity_failed.get() || !crate::update::is_transport_fetch_err(&err) {
             return Err(AttemptError::Fatal(err));
         }
@@ -599,6 +630,12 @@ fn install_from_source(
         .iter()
         .filter_map(|(_, dest, staged, _)| staged.clone().map(|s| (s, dest.clone())))
         .collect();
+    // Re-check immediately before swapping: a daemon or worker may have started during the
+    // download/staging window (#826). Clean up staged copies before refusing.
+    if let Err(err) = ensure_idle_for_swap_with(state, spec, &mut workers_running) {
+        remove_staged(dir, &checked);
+        return Err(AttemptError::Fatal(err));
+    }
     let hash_files: Vec<(PathBuf, String)> = prepared
         .iter()
         .map(|(_, dest, _, fetched)| (dest.clone(), fetched.sha256.clone()))
@@ -636,10 +673,18 @@ fn install_from_source(
 /// Refuse to swap a multi-file plugin that is already placed while a Footnote daemon or worker may hold its files: half of
 /// them replaced under a running process is a broken install.
 fn ensure_idle_for_swap(state: &Path, spec: &PluginSpec) -> Result<()> {
+    ensure_idle_for_swap_with(state, spec, crate::gpu::workers_running)
+}
+
+fn ensure_idle_for_swap_with(
+    state: &Path,
+    spec: &PluginSpec,
+    mut workers_running: impl FnMut(&Path) -> bool,
+) -> Result<()> {
     let files = spec.files();
     if files.len() > 1
         && files.iter().any(|n| spec.file_path(state, n).exists())
-        && crate::gpu::workers_running(state)
+        && workers_running(state)
     {
         bail!(
             "a Footnote daemon or worker is running and may hold the files of {}; stop it and try again",
@@ -1004,6 +1049,12 @@ pub(crate) fn install_file(
         }
         return Err(err);
     }
+    if let Err(err) = ensure_idle_for_swap(state, spec) {
+        for f in &local {
+            let _ = std::fs::remove_file(dir.join(format!("{}.part", f.name)));
+        }
+        return Err(err);
+    }
     let swaps: Vec<(PathBuf, PathBuf)> = staged
         .iter()
         .map(|(_, part, dest)| (part.clone(), dest.clone()))
@@ -1038,4 +1089,176 @@ pub(crate) fn install_file(
         record_hash,
         record_install,
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::plugins::receipt::read_receipt;
+    use crate::plugins::spec::{ABI_VERSION, InstallKind, PluginSpec, current_platform};
+    use crate::signing::sign_detached;
+    use crate::signing::testkit::{Server, keypair};
+    use serde_json::json;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    #[test]
+    fn worker_appearing_between_stage_and_swap_refuses_before_place_and_cleans_staged() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = dir.path().join("state");
+        let (pkcs8, public) = keypair();
+        let ctx = Ctx {
+            policy_file: Some(dir.path().join("policy.json")),
+            pinned: vec![public],
+            revoked: Vec::new(),
+        };
+        let make_spec = |version: &str| PluginSpec {
+            id: "test-multi",
+            name: "Test multi-file plugin",
+            purpose: "test",
+            trigger: "test",
+            platform: current_platform(),
+            version: version.to_string(),
+            abi_version: ABI_VERSION,
+            asset_name: "test-plugin.bin",
+            companions: &["companion.bin"],
+            estimated_bytes: 16,
+            install_kind: InstallKind::PluginDir,
+            release_base_url: "https://example.invalid",
+            job_kind: "test.download",
+            pinned_sha256: None,
+        };
+
+        // Install v1 cleanly so upgrading v1 -> v2 triggers the multi-file swap guard.
+        let v1_spec = make_spec("1.0.0");
+        let v1_dir = dir.path().join("v1");
+        std::fs::create_dir_all(&v1_dir).unwrap();
+        let v1_main = v1_dir.join(v1_spec.asset_name);
+        let v1_comp = v1_dir.join("companion.bin");
+        std::fs::write(&v1_main, b"v1-main").unwrap();
+        std::fs::write(&v1_comp, b"v1-comp").unwrap();
+        std::fs::write(
+            sibling_sig(&v1_main),
+            sign_detached(
+                &pkcs8,
+                v1_spec.asset_name,
+                "1.0.0",
+                &footnote_core::hash(b"v1-main"),
+            )
+            .unwrap(),
+        )
+        .unwrap();
+        std::fs::write(
+            sibling_sig(&v1_comp),
+            sign_detached(
+                &pkcs8,
+                "companion.bin",
+                "1.0.0",
+                &footnote_core::hash(b"v1-comp"),
+            )
+            .unwrap(),
+        )
+        .unwrap();
+        install_file(&state, &v1_spec, &v1_main, None, &ctx).unwrap();
+
+        // Prepare a valid signed v2 release for both files.
+        let v2_spec = make_spec("2.0.0");
+        let v2_main_bytes = b"v2-main".to_vec();
+        let v2_comp_bytes = b"v2-comp".to_vec();
+        let main_sum = footnote_core::hash(&v2_main_bytes);
+        let comp_sum = footnote_core::hash(&v2_comp_bytes);
+        let main_sig = sign_detached(&pkcs8, v2_spec.asset_name, "2.0.0", &main_sum).unwrap();
+        let comp_sig = sign_detached(&pkcs8, "companion.bin", "2.0.0", &comp_sum).unwrap();
+        let server = Server::start(move |base: &str| {
+            let rel = json!({"tag_name": "v2.0.0", "assets": {"links": [
+                {"name": "test-plugin.bin", "direct_asset_url": format!("{base}/main")},
+                {"name": "test-plugin.bin.sha256", "direct_asset_url": format!("{base}/main.sha")},
+                {"name": "test-plugin.bin.sig", "direct_asset_url": format!("{base}/main.sig")},
+                {"name": "companion.bin", "direct_asset_url": format!("{base}/comp")},
+                {"name": "companion.bin.sha256", "direct_asset_url": format!("{base}/comp.sha")},
+                {"name": "companion.bin.sig", "direct_asset_url": format!("{base}/comp.sig")},
+            ]}});
+            vec![
+                ("/release".to_string(), rel.to_string().into_bytes()),
+                ("/main".to_string(), v2_main_bytes.clone()),
+                (
+                    "/main.sha".to_string(),
+                    format!("{main_sum}  test-plugin.bin\n").into_bytes(),
+                ),
+                ("/main.sig".to_string(), main_sig.clone().into_bytes()),
+                ("/comp".to_string(), v2_comp_bytes.clone()),
+                (
+                    "/comp.sha".to_string(),
+                    format!("{comp_sum}  companion.bin\n").into_bytes(),
+                ),
+                ("/comp.sig".to_string(), comp_sig.clone().into_bytes()),
+            ]
+        });
+
+        let plugin_folder = plugin_dir(&state, v2_spec.id);
+        let main_staged = plugin_folder.join("test-plugin.bin.staged");
+        let comp_staged = plugin_folder.join("companion.bin.staged");
+        let checks = AtomicUsize::new(0);
+        let mut cache = ReleaseCache::default();
+        let sources = vec![
+            ReleaseSource::Api(format!("{}/release", server.base)),
+            ReleaseSource::Api("http://127.0.0.1:1/must-not-be-tried".to_string()),
+        ];
+
+        let err =
+            install_release_with_sources_and(&state, &v2_spec, &sources, &ctx, &mut cache, |_| {
+                let n = checks.fetch_add(1, Ordering::SeqCst);
+                if n == 0 {
+                    // Initial pre-download check: idle, nothing staged yet.
+                    assert!(!main_staged.exists());
+                    assert!(!comp_staged.exists());
+                    false
+                } else {
+                    // Pre-swap re-check inside `install_from_source`: both files are staged,
+                    // and a worker has appeared in the meantime.
+                    assert!(
+                        main_staged.is_file() && comp_staged.is_file(),
+                        "expected staged files to exist at pre-swap re-check"
+                    );
+                    true
+                }
+            })
+            .unwrap_err();
+
+        let msg = format!("{err:#}");
+        assert!(
+            msg.contains("a Footnote daemon or worker is running"),
+            "{msg}"
+        );
+        assert_eq!(checks.load(Ordering::SeqCst), 2);
+        let hits = server.hits();
+        assert!(hits.contains(&"/main".to_string()), "{hits:?}");
+        assert!(hits.contains(&"/comp".to_string()), "{hits:?}");
+        // Active plugin files and receipt must remain at v1 (swap never ran).
+        assert_eq!(
+            std::fs::read(v2_spec.file_path(&state, "test-plugin.bin")).unwrap(),
+            b"v1-main"
+        );
+        assert_eq!(
+            std::fs::read(v2_spec.file_path(&state, "companion.bin")).unwrap(),
+            b"v1-comp"
+        );
+        assert_eq!(
+            read_receipt(&state, v2_spec.id).unwrap().unwrap().version,
+            "1.0.0"
+        );
+        // Every staged/temp file must have been cleaned up on refusal.
+        for leftover in [
+            "test-plugin.bin.staged",
+            "companion.bin.staged",
+            "test-plugin.bin.part",
+            "companion.bin.part",
+            "test-plugin.bin.bak",
+            "companion.bin.bak",
+        ] {
+            assert!(
+                !plugin_folder.join(leftover).exists(),
+                "leftover temp file not cleaned: {leftover}"
+            );
+        }
+    }
 }

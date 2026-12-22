@@ -155,28 +155,170 @@ fn verify_peer(stream: &Stream, owner: &Owner) -> Result<()> {
     Ok(())
 }
 
+const DAEMONS_DIR: &str = "daemons";
+const MAX_DAEMON_RECORD_BYTES: u64 = 512;
+
+fn daemons_dir(state: &Path) -> std::path::PathBuf {
+    state.join(DAEMONS_DIR)
+}
+
+fn instance_record_name(pid: u32, process_start: Option<u64>) -> String {
+    match process_start {
+        Some(start) => format!("{pid}-{start}.json"),
+        None => format!("{pid}.json"),
+    }
+}
+
+fn instance_record_path(state: &Path, pid: u32, process_start: Option<u64>) -> std::path::PathBuf {
+    daemons_dir(state).join(instance_record_name(pid, process_start))
+}
+
+fn read_bounded_record(path: &Path) -> Option<Vec<u8>> {
+    footnote_core::no_links(path).ok()?;
+    if !std::fs::symlink_metadata(path).ok()?.is_file() {
+        return None;
+    }
+    let file = std::fs::File::open(path).ok()?;
+    let metadata = file.metadata().ok()?;
+    if !metadata.is_file() || metadata.len() > MAX_DAEMON_RECORD_BYTES {
+        return None;
+    }
+    let mut bytes = Vec::new();
+    file.take(MAX_DAEMON_RECORD_BYTES + 1)
+        .read_to_end(&mut bytes)
+        .ok()?;
+    (bytes.len() as u64 <= MAX_DAEMON_RECORD_BYTES).then_some(bytes)
+}
+
+fn parse_instance_record(path: &Path) -> Option<(u32, Option<u64>)> {
+    let bytes = read_bounded_record(path)?;
+    let value: serde_json::Value = serde_json::from_slice(&bytes).ok()?;
+    let pid = u32::try_from(value["pid"].as_u64()?)
+        .ok()
+        .filter(|&p| p > 0)?;
+    let process_start = match value.get("process_start") {
+        None | Some(serde_json::Value::Null) => None,
+        Some(v) => Some(v.as_u64()?),
+    };
+    Some((pid, process_start))
+}
+
+fn record_is_alive(pid: u32, process_start: Option<u64>) -> bool {
+    match process_start {
+        Some(start) => footnote_core::jobs::process_identity_matches(pid, start),
+        None => footnote_core::jobs::process_is_alive(pid),
+    }
+}
+
+fn remove_instance_file(path: &Path) {
+    if footnote_core::no_links(path).is_err() {
+        return;
+    }
+    if !std::fs::symlink_metadata(path).is_ok_and(|m| m.is_file()) {
+        return;
+    }
+    if let Err(e) = std::fs::remove_file(path)
+        && e.kind() != std::io::ErrorKind::NotFound
+    {
+        eprintln!("footnote daemon: could not remove {}: {e}", path.display());
+    }
+}
+
+/// Scan `<state>/daemons/` for live verified daemon instance records, enforcing `no_links`
+/// and safely removing stale/dead instance files (#826).
+pub(crate) fn live_instance_records(state: &Path) -> Vec<(u32, Option<u64>)> {
+    live_instance_records_inner(state, true, None)
+}
+
+fn live_instance_records_inner(
+    state: &Path,
+    clean_stale: bool,
+    keep_path: Option<&Path>,
+) -> Vec<(u32, Option<u64>)> {
+    let dir = daemons_dir(state);
+    if footnote_core::no_links(&dir).is_err()
+        || !std::fs::symlink_metadata(&dir).is_ok_and(|m| m.is_dir())
+    {
+        return Vec::new();
+    }
+    let Ok(entries) = std::fs::read_dir(&dir) else {
+        return Vec::new();
+    };
+    let mut live = Vec::new();
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let Some(name_str) = name.to_str() else {
+            continue;
+        };
+        if name_str.starts_with('.') || !name_str.ends_with(".json") {
+            continue;
+        }
+        let path = entry.path();
+        if footnote_core::no_links(&path).is_err()
+            || !std::fs::symlink_metadata(&path).is_ok_and(|m| m.is_file())
+        {
+            continue;
+        }
+        let Some((pid, start)) = parse_instance_record(&path) else {
+            continue;
+        };
+        if record_is_alive(pid, start) {
+            live.push((pid, start));
+        } else if clean_stale && keep_path != Some(path.as_path()) {
+            remove_instance_file(&path);
+        }
+    }
+    live
+}
+
 // Several corpora may share a state directory. Serialize publication and cleanup
 // so an older daemon cannot remove a newer daemon's discovery files.
 fn records_lock(state: &Path) -> Result<std::fs::File> {
+    let path = state.join("daemon.records.lock");
+    footnote_core::no_links(&path)?;
     let lock = std::fs::OpenOptions::new()
         .create(true)
         .truncate(false)
         .write(true)
-        .open(state.join("daemon.records.lock"))?;
+        .open(&path)?;
     lock.lock()?;
     Ok(lock)
 }
 
 fn remove_startup_record(state: &Path) -> Result<()> {
+    remove_startup_record_for(
+        state,
+        std::process::id(),
+        footnote_core::jobs::current_process_start(),
+    )
+}
+
+pub(crate) fn remove_startup_record_for(
+    state: &Path,
+    pid: u32,
+    process_start: Option<u64>,
+) -> Result<()> {
     let _lock = records_lock(state)?;
-    match std::fs::read_to_string(state.join("daemon.pid")) {
-        Ok(pid) if pid == std::process::id().to_string() => {}
+    let instance_path = instance_record_path(state, pid, process_start);
+    remove_instance_file(&instance_path);
+    let _ = live_instance_records_inner(state, true, None);
+
+    let pid_path = state.join("daemon.pid");
+    if footnote_core::no_links(&pid_path).is_err() {
+        return Ok(());
+    }
+    match std::fs::read_to_string(&pid_path) {
+        Ok(recorded) if recorded.trim() == pid.to_string() => {}
         Ok(_) => return Ok(()),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
         Err(e) => return Err(e.into()),
     }
     for name in [ENDPOINT_FILE, "daemon.identity", "daemon.pid"] {
-        if let Err(e) = std::fs::remove_file(state.join(name))
+        let path = state.join(name);
+        if footnote_core::no_links(&path).is_err() {
+            continue;
+        }
+        if let Err(e) = std::fs::remove_file(&path)
             && e.kind() != std::io::ErrorKind::NotFound
         {
             eprintln!("footnote daemon: could not remove {name}: {e}");
@@ -186,35 +328,54 @@ fn remove_startup_record(state: &Path) -> Result<()> {
 }
 
 /// Another live daemon (a different corpus) already published the shared discovery files (#719).
-fn other_daemon_is_published(state: &Path) -> bool {
-    let Some(pid) = std::fs::read_to_string(state.join("daemon.pid"))
-        .ok()
+fn other_daemon_is_published_for(state: &Path, my_pid: u32) -> bool {
+    let Some(pid) = read_bounded_record(&state.join("daemon.pid"))
+        .and_then(|b| String::from_utf8(b).ok())
         .and_then(|s| s.trim().parse::<u32>().ok())
-        .filter(|&pid| pid != std::process::id())
+        .filter(|&pid| pid != my_pid)
     else {
         return false;
     };
-    let start = std::fs::read(state.join("daemon.identity"))
-        .ok()
+    let start = read_bounded_record(&state.join("daemon.identity"))
         .and_then(|b| serde_json::from_slice::<serde_json::Value>(&b).ok())
         .filter(|v| v["pid"].as_u64() == Some(u64::from(pid)))
         .and_then(|v| v["process_start"].as_u64());
-    match start {
-        Some(start) => footnote_core::jobs::process_identity_matches(pid, start),
-        None => footnote_core::jobs::process_is_alive(pid),
-    }
+    record_is_alive(pid, start)
 }
 
 fn write_startup_record(state: &Path, endpoint: &str) -> Result<()> {
+    write_startup_record_for(
+        state,
+        endpoint,
+        std::process::id(),
+        footnote_core::jobs::current_process_start(),
+    )
+}
+
+pub(crate) fn write_startup_record_for(
+    state: &Path,
+    endpoint: &str,
+    pid: u32,
+    process_start: Option<u64>,
+) -> Result<()> {
     let _lock = records_lock(state)?;
-    // The files name one daemon for the whole state folder: a later daemon for another corpus leaves a live one's alone.
-    if other_daemon_is_published(state) {
+    let instance_path = instance_record_path(state, pid, process_start);
+    let instance = serde_json::json!({
+        "pid": pid,
+        "process_start": process_start,
+        "endpoint": endpoint,
+    });
+    crate::atomic::write_bytes_atomic(&instance_path, &serde_json::to_vec(&instance)?)?;
+    let _ = live_instance_records_inner(state, true, Some(&instance_path));
+
+    // The files name one daemon for the whole state folder: a later daemon for another corpus
+    // leaves a live one's alone, while keeping its own per-instance record in `daemons/` (#826).
+    if other_daemon_is_published_for(state, pid) {
         return Ok(());
     }
-    let pid = std::process::id();
     let identity = serde_json::json!({
         "pid": pid,
-        "process_start": footnote_core::jobs::current_process_start(),
+        "process_start": process_start,
     });
     crate::atomic::write_bytes_atomic(&state.join("daemon.pid"), pid.to_string().as_bytes())?;
     crate::atomic::write_bytes_atomic(
@@ -2301,6 +2462,88 @@ mod tests {
     fn removing_missing_startup_records_is_not_an_error() {
         let t = tempfile::tempdir().unwrap();
         remove_startup_record(t.path()).unwrap();
+    }
+
+    #[test]
+    fn co_running_daemons_track_instance_records_and_clean_stale_entries() {
+        let t = tempfile::tempdir().unwrap();
+        let state = t.path();
+        let mut first = spawn_sleeper();
+        let mut second = spawn_sleeper();
+        let pid1 = first.id();
+        let start1 = footnote_core::jobs::process_start_identity(pid1);
+        let pid2 = second.id();
+        let start2 = footnote_core::jobs::process_start_identity(pid2);
+
+        write_startup_record_for(state, "footnote-first", pid1, start1).unwrap();
+        write_startup_record_for(state, "footnote-second", pid2, start2).unwrap();
+
+        assert_eq!(
+            std::fs::read_to_string(state.join("daemon.pid")).unwrap(),
+            pid1.to_string()
+        );
+        let live = live_instance_records(state);
+        assert!(live.contains(&(pid1, start1)), "{live:?}");
+        assert!(live.contains(&(pid2, start2)), "{live:?}");
+
+        // First (published) daemon exits and removes `daemon.pid`, while second stays live.
+        remove_startup_record_for(state, pid1, start1).unwrap();
+        let _ = first.kill();
+        let _ = first.wait();
+        assert!(!state.join("daemon.pid").exists());
+        assert!(!instance_record_path(state, pid1, start1).exists());
+        assert_eq!(live_instance_records(state), vec![(pid2, start2)]);
+
+        // Second daemon crashes without calling `remove_startup_record`: scan cleans its stale file.
+        let _ = second.kill();
+        let _ = second.wait();
+        assert!(live_instance_records(state).is_empty());
+        assert!(
+            !instance_record_path(state, pid2, start2).exists(),
+            "stale instance file must be cleaned up"
+        );
+    }
+
+    #[test]
+    fn daemon_instance_records_enforce_no_links() {
+        let t = tempfile::tempdir().unwrap();
+        let state = t.path();
+        let outside = state.join("outside-daemons");
+        std::fs::create_dir(&outside).unwrap();
+        let decoy = outside.join(format!("{}.json", std::process::id()));
+        std::fs::write(
+            &decoy,
+            serde_json::json!({
+                "pid": std::process::id(),
+                "process_start": footnote_core::jobs::current_process_start(),
+            })
+            .to_string(),
+        )
+        .unwrap();
+
+        let daemons = daemons_dir(state);
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(&outside, &daemons).unwrap();
+        #[cfg(windows)]
+        {
+            let linked = std::process::Command::new("cmd")
+                .args(["/C", "mklink", "/J"])
+                .arg(&daemons)
+                .arg(&outside)
+                .output()
+                .unwrap();
+            assert!(linked.status.success(), "mklink /J failed: {linked:?}");
+        }
+
+        assert!(
+            write_startup_record(state, "footnote-linked").is_err(),
+            "write must refuse a linked daemons dir"
+        );
+        assert!(
+            live_instance_records(state).is_empty(),
+            "scan must ignore a linked daemons dir"
+        );
+        assert!(decoy.exists(), "linked target must not be touched");
     }
 
     #[test]

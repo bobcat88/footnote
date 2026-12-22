@@ -22,7 +22,7 @@ use crate::ts::cobol::{
 use anyhow::{Context, Result};
 use rusqlite::params;
 use serde::{Deserialize, Serialize};
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::{BTreeSet, HashMap, HashSet, VecDeque};
 use std::io::Read as _;
 use std::path::Path;
 
@@ -461,6 +461,14 @@ fn extract_programs<'a>(toks: &'a [Tok], last_line: usize) -> Vec<RawProg<'a>> {
     finished
 }
 
+/// Maximum distinct `(label, bound)` states before collapsing `PERFORM ... THRU`
+/// bounds to conservative unbounded analysis (#927).
+const MAX_BOUNDED_STATES: usize = 8_192;
+/// Maximum queued flow edges during reachability BFS before failing safe (#927).
+const MAX_BFS_QUEUE: usize = 65_536;
+/// Maximum BFS step/edge expansions before failing safe (#927).
+const MAX_BFS_EXPANSIONS: usize = 131_072;
+
 fn analyze_program(prog: &RawProg<'_>, path: &str, execs: &[ExecBlock]) -> ProgramDeadReport {
     let mut name_to_indices: HashMap<&str, Vec<usize>> = HashMap::new();
     for (idx, l) in prog.labels.iter().enumerate() {
@@ -511,46 +519,168 @@ fn analyze_program(prog: &RawProg<'_>, path: &str, execs: &[ExecBlock]) -> Progr
     // range, so `GO TO` within `..=end` does not escape past `end`.
     let mut visited_bounded: HashSet<(usize, Option<usize>)> = HashSet::new();
     let mut queue: VecDeque<(FlowEdge, Option<usize>)> = VecDeque::new();
+    // Once bounded state count hits `MAX_BOUNDED_STATES`, collapse new states to `bound = None`
+    // and track unvisited labels in `pending_unbounded` so expanding `PERFORM P1 THRU P_i`
+    // ranges stay O(N log N) and never falsely report live code as dead (#927).
+    let mut collapse_bounds = false;
+    let mut pending_unbounded: BTreeSet<usize> = BTreeSet::new();
+    let mut truncated = false;
+    let mut expansions = 0usize;
+
+    let push_edge = |queue: &mut VecDeque<(FlowEdge, Option<usize>)>,
+                     edge: FlowEdge,
+                     bound: Option<usize>,
+                     truncated: &mut bool|
+     -> bool {
+        if queue.len() >= MAX_BFS_QUEUE {
+            *truncated = true;
+            return false;
+        }
+        queue.push_back((edge, bound));
+        true
+    };
 
     for &e in &prelude_flow.edges {
-        queue.push_back((e, None));
+        if !push_edge(&mut queue, e, None, &mut truncated) {
+            break;
+        }
     }
-    if prelude_flow.falls_through
+    if !truncated
+        && prelude_flow.falls_through
         && let Some(first_non_decl) = prog.labels.iter().position(|l| !l.in_declaratives)
     {
-        queue.push_back((FlowEdge::Jump(first_non_decl), None));
+        push_edge(
+            &mut queue,
+            FlowEdge::Jump(first_non_decl),
+            None,
+            &mut truncated,
+        );
     }
 
-    for (idx, l) in prog.labels.iter().enumerate() {
-        if l.in_declaratives {
-            queue.push_back((FlowEdge::Jump(idx), None));
+    if !truncated {
+        for (idx, l) in prog.labels.iter().enumerate() {
+            if l.in_declaratives
+                && !push_edge(&mut queue, FlowEdge::Jump(idx), None, &mut truncated)
+            {
+                break;
+            }
         }
     }
 
-    while let Some((item, cur_bound)) = queue.pop_front() {
+    let visit_unbounded_range = |start: usize,
+                                 end_excl: usize,
+                                 pending: &mut BTreeSet<usize>,
+                                 reachable: &mut HashSet<usize>,
+                                 visited_bounded: &mut HashSet<(usize, Option<usize>)>,
+                                 queue: &mut VecDeque<(FlowEdge, Option<usize>)>,
+                                 truncated: &mut bool| {
+        let to_visit: Vec<usize> = pending.range(start..end_excl).copied().collect();
+        for v in to_visit {
+            pending.remove(&v);
+            reachable.insert(v);
+            if visited_bounded.insert((v, None)) {
+                for &e in &label_flows[v].edges {
+                    if queue.len() >= MAX_BFS_QUEUE {
+                        *truncated = true;
+                        return;
+                    }
+                    queue.push_back((e, None));
+                }
+            }
+        }
+    };
+
+    while !truncated && let Some((item, cur_bound)) = queue.pop_front() {
+        expansions += 1;
+        if expansions > MAX_BFS_EXPANSIONS {
+            truncated = true;
+            break;
+        }
         match item {
             FlowEdge::PerformRange(start, end) => {
-                for (u, flow) in label_flows.iter().enumerate().take(end + 1).skip(start) {
-                    let newly_reached = reachable.insert(u);
-                    if newly_reached || visited_bounded.insert((u, Some(end))) {
-                        for &e in &flow.edges {
-                            queue.push_back((e, Some(end)));
+                let end_excl = end.saturating_add(1).min(label_flows.len());
+                if start >= end_excl {
+                    continue;
+                }
+                if collapse_bounds {
+                    visit_unbounded_range(
+                        start,
+                        end_excl,
+                        &mut pending_unbounded,
+                        &mut reachable,
+                        &mut visited_bounded,
+                        &mut queue,
+                        &mut truncated,
+                    );
+                } else {
+                    for (u, flow) in label_flows.iter().enumerate().take(end_excl).skip(start) {
+                        expansions += 1;
+                        if expansions > MAX_BFS_EXPANSIONS {
+                            truncated = true;
+                            break;
+                        }
+                        reachable.insert(u);
+                        if visited_bounded.len() >= MAX_BOUNDED_STATES {
+                            collapse_bounds = true;
+                            pending_unbounded = (0..label_flows.len()).collect();
+                            visit_unbounded_range(
+                                u,
+                                end_excl,
+                                &mut pending_unbounded,
+                                &mut reachable,
+                                &mut visited_bounded,
+                                &mut queue,
+                                &mut truncated,
+                            );
+                            break;
+                        }
+                        if visited_bounded.insert((u, Some(end))) {
+                            for &e in &flow.edges {
+                                if !push_edge(&mut queue, e, Some(end), &mut truncated) {
+                                    break;
+                                }
+                            }
+                            if truncated {
+                                break;
+                            }
                         }
                     }
                 }
             }
             FlowEdge::Jump(u) => {
-                let effective_bound = match cur_bound {
-                    Some(b) if u <= b => Some(b),
-                    _ => None,
+                if u >= label_flows.len() {
+                    continue;
+                }
+                let mut effective_bound = if collapse_bounds {
+                    None
+                } else {
+                    match cur_bound {
+                        Some(b) if u <= b => Some(b),
+                        _ => None,
+                    }
                 };
-                if reachable.insert(u) || visited_bounded.insert((u, effective_bound)) {
+                if effective_bound.is_some() && visited_bounded.len() >= MAX_BOUNDED_STATES {
+                    collapse_bounds = true;
+                    pending_unbounded = (0..label_flows.len()).collect();
+                    effective_bound = None;
+                }
+                if collapse_bounds {
+                    pending_unbounded.remove(&u);
+                }
+                reachable.insert(u);
+                let newly_visited = visited_bounded.insert((u, effective_bound));
+                if newly_visited {
                     for &e in &label_flows[u].edges {
-                        queue.push_back((e, effective_bound));
+                        if !push_edge(&mut queue, e, effective_bound, &mut truncated) {
+                            break;
+                        }
+                    }
+                    if truncated {
+                        break;
                     }
                 }
                 let can_fall = match effective_bound {
-                    Some(b) => u < b,
+                    Some(b) => newly_visited && u < b,
                     None => fallthrough_active.insert(u),
                 };
                 if can_fall
@@ -558,10 +688,21 @@ fn analyze_program(prog: &RawProg<'_>, path: &str, execs: &[ExecBlock]) -> Progr
                     && u + 1 < prog.labels.len()
                     && !prog.labels[u + 1].in_declaratives
                 {
-                    queue.push_back((FlowEdge::Jump(u + 1), effective_bound));
+                    push_edge(
+                        &mut queue,
+                        FlowEdge::Jump(u + 1),
+                        effective_bound,
+                        &mut truncated,
+                    );
                 }
             }
         }
+    }
+
+    if truncated {
+        // Fail safe: when analysis bounds are exceeded, treat all labels as reachable rather
+        // than falsely reporting live code as dead (#927).
+        reachable.extend(0..prog.labels.len());
     }
 
     let mut dead_candidates = Vec::new();
@@ -1223,5 +1364,39 @@ mod tests {
             !dead.contains(&"LIVE-PARA"),
             "LIVE-PARA should be reachable after conditional CICS RETURN, got {dead:?}"
         );
+    }
+
+    #[test]
+    fn expanding_perform_thru_ranges_bound_bfs_and_fail_safe() {
+        let n = 300;
+        let mut src = String::from(
+            "       IDENTIFICATION DIVISION.\n\
+             \x20      PROGRAM-ID. BIGTHRU.\n\
+             \x20      PROCEDURE DIVISION.\n\
+             \x20      MAIN-PARA.\n",
+        );
+        for i in 1..=n {
+            src.push_str(&format!("           PERFORM P001 THRU P{i:03}.\n"));
+        }
+        src.push_str("           STOP RUN.\n");
+        for i in 1..=n {
+            src.push_str(&format!(
+                "       P{i:03}.\n\
+                 \x20          IF WS-F = 'Y' GO TO P001 END-IF.\n\
+                 \x20          EXIT.\n"
+            ));
+        }
+        src.push_str("           STOP RUN.\n");
+        src.push_str(
+            "       DEAD-PARA.\n\
+             \x20          DISPLAY 'NEVER'.\n",
+        );
+        let dead = dead_names(&src);
+        for i in 1..=n {
+            let p = format!("P{i:03}");
+            assert!(!dead.contains(&p), "{p} must not be reported dead");
+        }
+        assert!(!dead.contains(&"MAIN-PARA".to_string()));
+        assert!(dead.is_empty() || dead == vec!["DEAD-PARA"]);
     }
 }
