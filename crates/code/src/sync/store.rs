@@ -98,7 +98,6 @@ impl GlobalCache {
         read_blob(&self.c, "SELECT body FROM macros WHERE sha = ?1", &[sha])
     }
 
-    #[allow(dead_code)] // batched L2 lookup helper for callers that know multiple keys up front
     fn facts_batch<'a>(
         &self,
         keys: &[(&'a str, &'a str, &'a str)],
@@ -137,10 +136,16 @@ impl GlobalCache {
             for row in rows.flatten() {
                 let (lang, sha, fp, body) = row;
                 if let Some(cands) = lookup.get(&sha) {
-                    for &k in cands {
-                        if k.0 == lang && k.2 == fp {
+                    let matches: smallvec::SmallVec<[(&'a str, &'a str, &'a str); 1]> = cands
+                        .iter()
+                        .copied()
+                        .filter(|k| k.0 == lang && k.2 == fp)
+                        .collect();
+                    if let Some((last, head)) = matches.split_last() {
+                        for &k in head {
                             out.insert(k, body.clone());
                         }
+                        out.insert(*last, body);
                     }
                 }
             }
@@ -148,7 +153,6 @@ impl GlobalCache {
         out
     }
 
-    #[allow(dead_code)] // batched L2 lookup helper for callers that know multiple keys up front
     fn macros_batch<'a>(&self, shas: &[&'a str]) -> HashMap<&'a str, Vec<u8>> {
         let mut out = HashMap::new();
         if shas.is_empty() {
@@ -217,7 +221,9 @@ impl GlobalCache {
         self.c.busy_timeout(GLOBAL_CACHE_WRITE_BUSY)?;
         let now = footnote_core::now_secs_i64();
         let tx = self.c.transaction()?;
-        if !facts.is_empty() {
+        let wrote_facts = !facts.is_empty();
+        let wrote_macros = !macros.is_empty();
+        if wrote_facts {
             let mut add = tx.prepare(
                 "INSERT OR REPLACE INTO facts(lang, sha, fp, body, last_used) VALUES(?1, ?2, ?3, ?4, ?5)",
             )?;
@@ -225,7 +231,7 @@ impl GlobalCache {
                 add.execute(params![lang, sha, fp, body, now])?;
             }
         }
-        if !macros.is_empty() {
+        if wrote_macros {
             let mut add = tx.prepare(
                 "INSERT OR REPLACE INTO macros(sha, body, last_used) VALUES(?1, ?2, ?3)",
             )?;
@@ -247,20 +253,68 @@ impl GlobalCache {
                 bump.execute(params![now, sha])?;
             }
         }
-        Self::prune_table(&tx, "facts", GLOBAL_CACHE_MAX_ROWS, GLOBAL_CACHE_PRUNE_AT)?;
-        Self::prune_table(
-            &tx,
-            "macros",
-            GLOBAL_CACHE_MAX_MACROS,
-            GLOBAL_CACHE_MACROS_PRUNE_AT,
-        )?;
+        if wrote_facts {
+            Self::prune_table(&tx, "facts", GLOBAL_CACHE_MAX_ROWS, GLOBAL_CACHE_PRUNE_AT)?;
+        }
+        if wrote_macros {
+            Self::prune_table(
+                &tx,
+                "macros",
+                GLOBAL_CACHE_MAX_MACROS,
+                GLOBAL_CACHE_MACROS_PRUNE_AT,
+            )?;
+        }
         tx.commit()?;
         Ok(())
     }
 }
 
+thread_local! {
+    /// Queued `(path, sha, fp)` keys for batched L2 `facts_batch` prefetch on the first L1 miss.
+    static PREFETCH_FACTS_KEYS: std::cell::RefCell<Option<Vec<(String, String, String)>>> =
+        const { std::cell::RefCell::new(None) };
+    /// Queued `(path, sha)` keys for batched L2 `macros_batch` prefetch on the first L1 miss.
+    static PREFETCH_MACROS_KEYS: std::cell::RefCell<Option<Vec<(String, String)>>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+pub(crate) struct PrefetchFactsGuard;
+
+impl PrefetchFactsGuard {
+    pub(crate) fn install(keys: Vec<(String, String, String)>) -> Self {
+        PREFETCH_FACTS_KEYS.with(|slot| *slot.borrow_mut() = Some(keys));
+        Self
+    }
+}
+
+impl Drop for PrefetchFactsGuard {
+    fn drop(&mut self) {
+        PREFETCH_FACTS_KEYS.with(|slot| {
+            slot.borrow_mut().take();
+        });
+    }
+}
+
+pub(crate) struct PrefetchMacrosGuard;
+
+impl PrefetchMacrosGuard {
+    pub(crate) fn install(keys: Vec<(String, String)>) -> Self {
+        PREFETCH_MACROS_KEYS.with(|slot| *slot.borrow_mut() = Some(keys));
+        Self
+    }
+}
+
+impl Drop for PrefetchMacrosGuard {
+    fn drop(&mut self) {
+        PREFETCH_MACROS_KEYS.with(|slot| {
+            slot.borrow_mut().take();
+        });
+    }
+}
+
 type MacroEntry = Vec<(String, Option<bool>)>;
 type FactEntry = ((String, String, String), FileFacts);
+type RawFactRow = (String, String, String, Vec<u8>);
 
 /// Per-file parser facts and compiler documents, in `<graph>.facts`. A cache: a missing or bad row means "read the file".
 pub(crate) struct Store {
@@ -273,9 +327,17 @@ pub(crate) struct Store {
     pub(super) global: Option<GlobalCache>,
     global_probed: bool,
     known_facts: std::cell::OnceCell<HashSet<(String, String)>>,
+    raw_facts: std::cell::RefCell<Option<Vec<RawFactRow>>>,
+    raw_facts_loaded: std::cell::Cell<bool>,
     preloaded_loaded: bool,
     preloaded_facts: HashMap<(String, String, String), FileFacts>,
     preloaded_macros: HashMap<(String, String), MacroEntry>,
+    global_facts_prefetched: bool,
+    global_macros_prefetched: bool,
+    global_facts_batch_active: bool,
+    global_macros_batch_active: bool,
+    prefetched_global_facts: HashMap<(&'static str, String, String), (Vec<u8>, usize)>,
+    prefetched_global_macros: HashMap<String, (Vec<u8>, usize)>,
     pending_global_facts: Vec<(&'static str, String, String, Vec<u8>)>,
     pending_global_macros: Vec<(String, Vec<u8>)>,
     touched_global_facts: Vec<(&'static str, String, String)>,
@@ -357,9 +419,17 @@ impl Store {
             global: None,
             global_probed: false,
             known_facts: std::cell::OnceCell::new(),
+            raw_facts: std::cell::RefCell::new(None),
+            raw_facts_loaded: std::cell::Cell::new(false),
             preloaded_loaded: false,
             preloaded_facts: HashMap::new(),
             preloaded_macros: HashMap::new(),
+            global_facts_prefetched: false,
+            global_macros_prefetched: false,
+            global_facts_batch_active: false,
+            global_macros_batch_active: false,
+            prefetched_global_facts: HashMap::new(),
+            prefetched_global_macros: HashMap::new(),
             pending_global_facts: Vec::new(),
             pending_global_macros: Vec::new(),
             touched_global_facts: Vec::new(),
@@ -376,12 +446,10 @@ impl Store {
         self.global.as_mut()
     }
 
-    fn ensure_preloaded(&mut self) {
-        if self.fresh || self.preloaded_loaded {
-            return;
-        }
-        self.preloaded_loaded = true;
-        let mut fact_rows: Vec<(String, String, String, Vec<u8>)> = Vec::new();
+    /// Read raw `facts` rows once so `has_facts` and `ensure_preloaded` share a single table scan.
+    fn load_raw_facts(&self) -> (Vec<RawFactRow>, u64) {
+        self.raw_facts_loaded.set(true);
+        let mut fact_rows: Vec<RawFactRow> = Vec::new();
         let mut total_bytes: u64 = 0;
         count_queried(1);
         if let Ok(mut q) = self.c.prepare("SELECT path, sha, fp, body FROM facts")
@@ -399,6 +467,21 @@ impl Store {
                 fact_rows.push(row);
             }
         }
+        (fact_rows, total_bytes)
+    }
+
+    fn ensure_preloaded(&mut self) {
+        if self.fresh || self.preloaded_loaded {
+            return;
+        }
+        self.preloaded_loaded = true;
+        let (mut fact_rows, mut total_bytes) =
+            if let Some(rows) = self.raw_facts.borrow_mut().take() {
+                // Bytes were already accounted for when `has_facts` loaded `raw_facts`.
+                (rows, 0)
+            } else {
+                self.load_raw_facts()
+            };
         count_queried(1);
         if let Ok(mut q) = self.c.prepare("SELECT path, sha, body FROM macros")
             && let Ok(rows) = q.query_map([], |r| {
@@ -498,17 +581,28 @@ impl Store {
             return false;
         }
         let set = self.known_facts.get_or_init(|| {
-            count_queried(1);
-            let mut out = HashSet::new();
-            if let Ok(mut q) = self.c.prepare("SELECT path, sha FROM facts")
-                && let Ok(rows) =
-                    q.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))
-            {
-                for (p, s) in rows.flatten() {
-                    out.insert((p, s));
+            if !self.raw_facts_loaded.get() && !self.preloaded_loaded {
+                let (rows, bytes) = self.load_raw_facts();
+                count_bytes_read(bytes);
+                let out: HashSet<(String, String)> = rows
+                    .iter()
+                    .map(|(p, s, _, _)| (p.clone(), s.clone()))
+                    .collect();
+                *self.raw_facts.borrow_mut() = Some(rows);
+                out
+            } else {
+                count_queried(1);
+                let mut out = HashSet::new();
+                if let Ok(mut q) = self.c.prepare("SELECT path, sha FROM facts")
+                    && let Ok(rows) =
+                        q.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))
+                {
+                    for (p, s) in rows.flatten() {
+                        out.insert((p, s));
+                    }
                 }
+                out
             }
-            out
         });
         set.contains(&(path.to_string(), sha.to_string()))
     }
@@ -606,23 +700,36 @@ impl Store {
                 add.execute(params![p, s, b])?;
             }
         }
-        for table in ["facts", "macros"] {
+        let has_any_compiler: bool =
+            tx.query_row("SELECT EXISTS(SELECT 1 FROM compiler LIMIT 1)", [], |r| {
+                r.get(0)
+            })?;
+        for (table, sql) in [
+            ("facts", "SELECT DISTINCT path, sha FROM facts"),
+            ("macros", "SELECT path, sha FROM macros"),
+        ] {
             let rows: Vec<(String, String)> = {
-                let mut q = tx.prepare(&format!("SELECT DISTINCT path, sha FROM {table}"))?;
+                let mut q = tx.prepare(sql)?;
                 q.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?
                     .collect::<rusqlite::Result<_>>()?
             };
-            let mut has_compiler =
-                tx.prepare("SELECT 1 FROM compiler WHERE path = ?1 AND sha = ?2")?;
+            let mut has_compiler = if has_any_compiler {
+                Some(tx.prepare("SELECT 1 FROM compiler WHERE path = ?1 AND sha = ?2")?)
+            } else {
+                None
+            };
             let mut del =
                 tx.prepare(&format!("DELETE FROM {table} WHERE path = ?1 AND sha = ?2"))?;
             for (p, s) in rows {
                 if current.get(p.as_str()) != Some(&s.as_str()) {
                     // The version a stored compiler document was built from stays: a later sync compares with it.
-                    let base: bool = has_compiler
-                        .query_row(params![&p, &s], |_| Ok(()))
-                        .optional()?
-                        .is_some();
+                    let base: bool = match has_compiler.as_mut() {
+                        Some(stmt) => stmt
+                            .query_row(params![&p, &s], |_| Ok(()))
+                            .optional()?
+                            .is_some(),
+                        None => false,
+                    };
                     if !base {
                         del.execute(params![p, s])?;
                     }
@@ -659,7 +766,59 @@ impl FactsCache for Store {
             }
         }
         let lang = ts::lang_cache_key(path)?;
-        let b = self.global_cache()?.facts(lang, sha, fp)?;
+        if !self.global_facts_prefetched {
+            self.global_facts_prefetched = true;
+            if let Some(queued) = PREFETCH_FACTS_KEYS.with(|s| s.borrow_mut().take()) {
+                self.global_facts_batch_active = true;
+                let mut miss_keys: Vec<(&'static str, String, String)> = Vec::new();
+                let mut counts: HashMap<(&'static str, String, String), usize> = HashMap::new();
+                for k in queued {
+                    if !self.fresh && self.preloaded_facts.contains_key(&k) {
+                        continue;
+                    }
+                    let Some(l) = ts::lang_cache_key(&k.0) else {
+                        continue;
+                    };
+                    let key = (l, k.1, k.2);
+                    let entry = counts.entry(key.clone()).or_insert(0);
+                    if *entry == 0 {
+                        miss_keys.push(key);
+                    }
+                    *entry += 1;
+                }
+                if !miss_keys.is_empty()
+                    && let Some(g) = self.global_cache()
+                {
+                    let refs: Vec<(&str, &str, &str)> = miss_keys
+                        .iter()
+                        .map(|(l, s, f)| (*l, s.as_str(), f.as_str()))
+                        .collect();
+                    let fetched = g.facts_batch(&refs);
+                    self.prefetched_global_facts = fetched
+                        .into_iter()
+                        .filter_map(|((l, s, f), b)| {
+                            let static_l = miss_keys.iter().find(|(ml, _, _)| *ml == l)?.0;
+                            let k = (static_l, s.to_string(), f.to_string());
+                            let uses = counts.get(&k).copied().unwrap_or(1);
+                            Some((k, (b, uses)))
+                        })
+                        .collect();
+                }
+            }
+        }
+        let key = (lang, sha.to_string(), fp.to_string());
+        let b = if let Some((buf, rem)) = self.prefetched_global_facts.get_mut(&key) {
+            if *rem <= 1 {
+                self.prefetched_global_facts.remove(&key).map(|(b, _)| b)?
+            } else {
+                *rem -= 1;
+                buf.clone()
+            }
+        } else if self.global_facts_batch_active {
+            return None;
+        } else {
+            self.global_cache()?.facts(lang, sha, fp)?
+        };
         count_deserialized(1);
         let parsed: FileFacts = serde_json::from_slice(&b).ok()?;
         // Promote into L1 on commit without rewriting the L2 blob.
@@ -694,7 +853,52 @@ impl FactsCache for Store {
             }
         }
         let _ = ts::lang_cache_key(path)?;
-        let b = self.global_cache()?.macros(sha)?;
+        if !self.global_macros_prefetched {
+            self.global_macros_prefetched = true;
+            if let Some(queued) = PREFETCH_MACROS_KEYS.with(|s| s.borrow_mut().take()) {
+                self.global_macros_batch_active = true;
+                let mut miss_shas: Vec<String> = Vec::new();
+                let mut counts: HashMap<String, usize> = HashMap::new();
+                for k in queued {
+                    if !self.fresh && self.preloaded_macros.contains_key(&k) {
+                        continue;
+                    }
+                    if ts::lang_cache_key(&k.0).is_none() {
+                        continue;
+                    }
+                    let entry = counts.entry(k.1.clone()).or_insert(0);
+                    if *entry == 0 {
+                        miss_shas.push(k.1);
+                    }
+                    *entry += 1;
+                }
+                if !miss_shas.is_empty()
+                    && let Some(g) = self.global_cache()
+                {
+                    let refs: Vec<&str> = miss_shas.iter().map(String::as_str).collect();
+                    let fetched = g.macros_batch(&refs);
+                    self.prefetched_global_macros = fetched
+                        .into_iter()
+                        .map(|(s, b)| {
+                            let uses = counts.get(s).copied().unwrap_or(1);
+                            (s.to_string(), (b, uses))
+                        })
+                        .collect();
+                }
+            }
+        }
+        let b = if let Some((buf, rem)) = self.prefetched_global_macros.get_mut(sha) {
+            if *rem <= 1 {
+                self.prefetched_global_macros.remove(sha).map(|(b, _)| b)?
+            } else {
+                *rem -= 1;
+                buf.clone()
+            }
+        } else if self.global_macros_batch_active {
+            return None;
+        } else {
+            self.global_cache()?.macros(sha)?
+        };
         let parsed: Vec<(String, Option<bool>)> = serde_json::from_slice(&b).ok()?;
         self.pending_macros.push((path.into(), sha.into(), b));
         self.touched_global_macros.push(sha.into());

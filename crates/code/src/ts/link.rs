@@ -3,13 +3,13 @@
 use super::resolve::{Resolver, Tables};
 use super::{
     Base, Call, Def, Lang, SmallIdx, Step, binds_locally, c, cobol, cpp, first, hlasm, is_ident,
-    jcl, narrow, package_of, resolve_js_alias,
+    jcl, narrow, package_of, parse::LocalBindings, resolve_js_alias,
 };
 use crate::scip::{
     DEFINITION, Document, GUESS, MACRO_ARG, Occurrence, PROPAGATED_LITERAL, READ_ACCESS, Symbol,
     TEST, Unresolved, WRITE_ACCESS,
 };
-use rustc_hash::FxHashSet;
+use rustc_hash::{FxHashMap, FxHashSet};
 use std::borrow::Cow;
 
 /// What the link stage made: one document per file, how many calls resolved, and each link with the rule that made it.
@@ -147,6 +147,8 @@ impl<'c> Scope<'c> {
     }
 }
 
+type LocalFileCache<'a> = (Cow<'a, str>, Vec<usize>, FxHashMap<usize, LocalBindings>);
+
 struct Linker<'a> {
     project: &'a str,
     res: &'a Resolver<'a>,
@@ -155,8 +157,13 @@ struct Linker<'a> {
     docs: Vec<Document>,
     resolved: usize,
     rules: Vec<String>,
-    // For `binds_locally`: lazily decoded per file (borrowing UTF-8 bytes from `t.files`) with its line offsets.
-    local_cache: Vec<Option<(Cow<'a, str>, Vec<usize>)>>,
+    // For `binds_locally`: lazily decoded per file (borrowing UTF-8 bytes from `t.files` or reading lazily
+    // for verified-unchanged files) with line offsets and per-item pre-indexed local bindings.
+    local_cache: Vec<Option<LocalFileCache<'a>>>,
+    /// Items that already had a bare call, so a 1-call item skips building `LocalBindings`.
+    seen_bare_item: FxHashSet<(usize, usize)>,
+    clean_dirs: FxHashSet<String>,
+    bad_dirs: FxHashSet<String>,
     mine: Vec<Vec<usize>>,
     /// C: the files each file includes, directly and through its headers.
     c_seen: Vec<FxHashSet<usize>>,
@@ -191,7 +198,10 @@ impl<'a> Linker<'a> {
             docs: Self::definition_docs(project, t),
             resolved: 0,
             rules: Vec::new(),
-            local_cache: vec![None; t.files.len()],
+            local_cache: (0..t.files.len()).map(|_| None).collect(),
+            seen_bare_item: FxHashSet::default(),
+            clean_dirs: FxHashSet::default(),
+            bad_dirs: FxHashSet::default(),
             mine,
             c_seen: c::visible(t.files, t.imports),
             cpp_ix: (!t.cpp.is_empty()).then(|| cpp::Index::new(t)),
@@ -278,15 +288,61 @@ impl<'a> Linker<'a> {
             && lang != Lang::Jcl
             && lang != Lang::Hlasm
         {
-            let (text, starts) = self.local_cache[c.file].get_or_insert_with(|| {
-                let text = String::from_utf8_lossy(&t.files[c.file].2);
+            let (text, starts, item_bindings) = self.local_cache[c.file].get_or_insert_with(|| {
+                let text: Cow<'a, str> = if t.files[c.file].2.is_empty()
+                    && t.lazy.get(c.file).copied().unwrap_or(false)
+                {
+                    let bytes = crate::ts::walk::safe_read_repo_file(
+                        t.root,
+                        t.canon_root,
+                        &t.files[c.file].0,
+                        crate::ts::MAX_FILE,
+                        &mut self.clean_dirs,
+                        &mut self.bad_dirs,
+                    )
+                    .map(|(b, _)| b)
+                    .unwrap_or_default();
+                    Cow::Owned(String::from_utf8_lossy(&bytes).into_owned())
+                } else {
+                    String::from_utf8_lossy(&t.files[c.file].2)
+                };
                 let starts = std::iter::once(0)
                     .chain(text.match_indices('\n').map(|(i, _)| i + 1))
                     .collect();
-                (text, starts)
+                (text, starts, FxHashMap::default())
             });
-            if binds_locally(text, starts, t.defs, &self.mine[c.file], c) {
-                return;
+            if !c.name.is_empty()
+                && let Some(item_idx) = self.mine[c.file]
+                    .iter()
+                    .copied()
+                    .filter(|&d| {
+                        let def = &t.defs[d];
+                        def.span[0] <= c.range[0] && c.range[0] <= def.span[2]
+                    })
+                    .min_by_key(|&d| t.defs[d].span[2] - t.defs[d].span[0])
+            {
+                let at = |line: i32| starts.get(line as usize).copied().unwrap_or(text.len());
+                let mut end = (at(c.range[0]) + c.range[1].max(0) as usize).min(text.len());
+                while !text.is_char_boundary(end) {
+                    end -= 1;
+                }
+                if let Some(bindings) = item_bindings.get(&item_idx) {
+                    if bindings.is_bound(text, &c.name, end) {
+                        return;
+                    }
+                } else if !self.seen_bare_item.insert((c.file, item_idx)) {
+                    let def = &t.defs[item_idx];
+                    let from = at(def.span[0]).min(text.len());
+                    let item_end = at(def.span[2].saturating_add(1)).min(text.len()).max(from);
+                    let bindings = item_bindings
+                        .entry(item_idx)
+                        .or_insert_with(|| LocalBindings::build(text, from, item_end));
+                    if bindings.is_bound(text, &c.name, end) {
+                        return;
+                    }
+                } else if binds_locally(text, starts, t.defs, &self.mine[c.file], c) {
+                    return;
+                }
             }
         }
         if lang == Lang::Cpp {
@@ -410,17 +466,14 @@ impl<'a> Linker<'a> {
         {
             let chosen = if t.files[c.file].1 == Lang::Python && s.bare && same.len() > 1 {
                 let enc = |row: i32| {
-                    t.defs
+                    self.mine[c.file]
                         .iter()
-                        .enumerate()
-                        .filter(|&(_, d)| {
-                            d.file == c.file
-                                && d.kind == "function"
-                                && d.span[0] <= row
-                                && row <= d.span[2]
+                        .copied()
+                        .filter(|&i| {
+                            let d = &t.defs[i];
+                            d.kind == "function" && d.span[0] <= row && row <= d.span[2]
                         })
-                        .min_by_key(|&(_, d)| d.span[2] - d.span[0])
-                        .map(|(i, _)| i)
+                        .min_by_key(|&i| t.defs[i].span[2] - t.defs[i].span[0])
                 };
                 let c_enc = enc(c.range[0]);
                 same.iter()

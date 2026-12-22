@@ -11,7 +11,10 @@ use smallvec::SmallVec;
 
 /// The project-wide tables every resolver reads: the files, what `extract` read from them, and the name indexes on top.
 pub(super) struct Tables<'a> {
+    pub root: &'a std::path::Path,
+    pub canon_root: Option<&'a std::path::Path>,
     pub files: &'a [(String, Lang, Vec<u8>)],
+    pub lazy: &'a [bool],
     pub defs: &'a [Def],
     pub imports: &'a [FxHashMap<String, String>],
     pub top_imports: &'a [FxHashSet<String>],
@@ -27,6 +30,8 @@ pub(super) struct Tables<'a> {
     pub crates: &'a FxHashMap<String, String>,
     pub tsconfigs: &'a TsConfigMap,
     pub js_stems: &'a FxHashSet<String>,
+    /// Directory prefixes ending with `/` that hold `main.rs` or `lib.rs` (for O(1) `module_of`).
+    crate_roots: FxHashSet<&'a str>,
     /// Definition name -> its indexes. A class `constructor` is a definition for its calls' caller only: no name, owner or
     /// method lookup reaches it (#405).
     pub by_name: FxHashMap<&'a str, Vec<usize>>,
@@ -74,8 +79,18 @@ impl<'a> Tables<'a> {
                     .flatten()
             })
             .collect();
+        let crate_roots: FxHashSet<&'a str> = files
+            .iter()
+            .filter_map(|(fp, _, _)| {
+                fp.strip_suffix("main.rs")
+                    .or_else(|| fp.strip_suffix("lib.rs"))
+            })
+            .collect();
         Self {
+            root: std::path::Path::new(""),
+            canon_root: None,
             files,
+            lazy: &[],
             defs,
             imports: &x.imports,
             top_imports: &x.top_imports,
@@ -91,12 +106,25 @@ impl<'a> Tables<'a> {
             crates: &src.crates,
             tsconfigs: &src.tsconfigs,
             js_stems: &src.js_stems,
+            crate_roots,
             by_name,
             methods,
             stems: path_stems(files),
             java_dirs: java_package_dirs(files),
             rust_dir,
         }
+    }
+
+    pub(super) fn with_lazy(
+        mut self,
+        root: &'a std::path::Path,
+        canon_root: Option<&'a std::path::Path>,
+        lazy: &'a [bool],
+    ) -> Self {
+        self.root = root;
+        self.canon_root = canon_root;
+        self.lazy = lazy;
+        self
     }
 
     /// Whether the module `m`, as written in `file`, is the project's own: relative paths, `crate`/`self`/`super`, or a name
@@ -369,15 +397,11 @@ impl<'a> RustResolver<'a> {
         let rel = if let Some(s) = rel.strip_prefix("src/") {
             s
         } else if let Some((sub, rest)) = rel.split_once('/')
-            && (sub == "crates"
-                && rest.split_once('/').is_some_and(|(c, _)| {
-                    let p = format!("{dir}crates/{c}/");
-                    t.files.iter().any(|(fp, _, _)| {
-                        fp == &format!("{p}main.rs") || fp == &format!("{p}lib.rs")
-                    })
-                }))
+            && sub == "crates"
+            && let Some((c, after_sub)) = rest.split_once('/')
+            && t.crate_roots
+                .contains(&t.files[f].0[..dir.len() + 7 + c.len() + 1])
         {
-            let (_, after_sub) = rest.split_once('/')?;
             after_sub
         } else {
             rel

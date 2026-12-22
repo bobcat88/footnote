@@ -282,15 +282,23 @@ pub(super) fn filter_stage(
         subcommand_of(&opts.command)
     };
     std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        if matches!(family, CommandFamily::Generic | CommandFamily::JsonArray)
+        let tried_json = matches!(family, CommandFamily::Generic | CommandFamily::JsonArray);
+        if tried_json
             && !has_secrets
-            && let Some(compact) = filter_json_array(raw_output)
+            && let Some(compact) = filter_json_array_with_secret_flag(raw_output, false)
         {
             return (CommandFamily::JsonArray, compact);
         }
         (
             family,
-            filter_output_for_exit(family, family_sub, raw_output, exit_code),
+            filter_output_inner_with_secret_flag(
+                family,
+                family_sub,
+                raw_output,
+                Some(exit_code),
+                has_secrets,
+                !tried_json,
+            ),
         )
     }))
     .unwrap_or_else(|_| (family, raw_output.to_string()))

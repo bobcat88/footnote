@@ -2,7 +2,7 @@ use super::{
     MAX_AST_DEPTH, has_word, head_dyn, impl_owner, owner_name, qualifier, receiver_dyn,
     swap_self_base,
 };
-use crate::ts::{Call, Def, range, truncate_sig};
+use crate::ts::{Call, Def, range};
 use rustc_hash::FxHashSet;
 use tree_sitter::Node;
 
@@ -115,8 +115,9 @@ pub(in crate::ts) fn ts_getter_return_expr<'a>(method: Node<'a>) -> Option<Node<
 /// Extract module-level TS/JS `const`/`let`/`var` bindings initialized to callables (`export const Get = ...`) or
 /// class instances (`export const NestFactory = new NestFactoryStatic()`) that `TAGS_QUERY` does not capture.
 pub(in crate::ts) fn ts_const_defs(root: Node, src: &[u8], defs: &mut Vec<Def>) {
-    let existing: FxHashSet<(String, [i32; 4])> =
-        defs.iter().map(|d| (d.name.clone(), d.range)).collect();
+    let mut added: Vec<Def> = Vec::new();
+    let existing: FxHashSet<(&str, [i32; 4])> =
+        defs.iter().map(|d| (d.name.as_str(), d.range)).collect();
     let mut c = root.walk();
     for top in root.named_children(&mut c) {
         if top.kind() == "export_statement" {
@@ -127,17 +128,10 @@ pub(in crate::ts) fn ts_const_defs(root: Node, src: &[u8], defs: &mut Vec<Def>) 
             {
                 if let Some(name_node) = ta.child_by_field_name("name")
                     && let Ok(name) = name_node.utf8_text(src)
-                    && !existing.contains(&(name.to_string(), range(&name_node)))
+                    && !existing.contains(&(name, range(&name_node)))
                 {
-                    let sig = truncate_sig(
-                        ta.utf8_text(src)
-                            .unwrap_or("")
-                            .lines()
-                            .next()
-                            .unwrap_or("")
-                            .trim(),
-                    );
-                    defs.push(Def::new(
+                    let sig = super::first_line_sig(&src[ta.start_byte()..ta.end_byte()]);
+                    added.push(Def::new(
                         name.to_string(),
                         "type",
                         range(&name_node),
@@ -177,20 +171,13 @@ pub(in crate::ts) fn ts_const_defs(root: Node, src: &[u8], defs: &mut Vec<Def>) 
                 continue;
             };
             let r = range(&name_node);
-            if existing.contains(&(name.to_string(), r)) {
+            if existing.contains(&(name, r)) {
                 continue;
             }
             let Some(val) = d.child_by_field_name("value") else {
                 continue;
             };
-            let sig = truncate_sig(
-                decl.utf8_text(src)
-                    .unwrap_or("")
-                    .lines()
-                    .next()
-                    .unwrap_or("")
-                    .trim(),
-            );
+            let sig = super::first_line_sig(&src[decl.start_byte()..decl.end_byte()]);
             if val.kind() == "new_expression"
                 && let Some(ctor) = val
                     .child_by_field_name("constructor")
@@ -199,7 +186,7 @@ pub(in crate::ts) fn ts_const_defs(root: Node, src: &[u8], defs: &mut Vec<Def>) 
             {
                 let mut def = Def::new(name.to_string(), "value", r, range(&d), sig);
                 def.ret = Some(cls.to_string());
-                defs.push(def);
+                added.push(def);
                 continue;
             }
             if matches!(
@@ -219,10 +206,11 @@ pub(in crate::ts) fn ts_const_defs(root: Node, src: &[u8], defs: &mut Vec<Def>) 
                     .child_by_field_name("type")
                     .and_then(|t| t.utf8_text(src).ok())
                     .map(|t| t.trim_start_matches(':').trim().to_string());
-                defs.push(def);
+                added.push(def);
             }
         }
     }
+    defs.extend(added);
 }
 
 /// Infer `ClassName` (or `Promise<ClassName>` for `async`) when a TS/JS function or method has no return type
@@ -332,11 +320,23 @@ pub(in crate::ts) fn is_ts_direct_rebind(s: Node, name: &str, src: &[u8]) -> boo
     false
 }
 
-/// Extract TS/JS class fields and interface properties whose type is a `function_type`
-/// (e.g. `protected exceptionFactory: (error: string) => any;`, `forwardRef?: () => Type<any>`) as callable methods.
-pub(in crate::ts) fn ts_callable_fields(root: Node, src: &[u8], defs: &mut Vec<Def>) {
-    let existing: FxHashSet<(String, [i32; 4])> =
-        defs.iter().map(|d| (d.name.clone(), d.range)).collect();
+/// Fused single-pass TS/JS AST walk extracting callable fields (`public_field_definition` / `property_signature`
+/// typed with a `function_type`) and, for TypeScript/TSX, generic call expressions (`fn<T>(...)`).
+pub(in crate::ts) fn ts_callable_and_generic(
+    root: Node,
+    src: &[u8],
+    is_ts: bool,
+    defs: &mut Vec<Def>,
+    calls: &mut Vec<Call>,
+) {
+    let mut added_defs: Vec<Def> = Vec::new();
+    let existing_defs: FxHashSet<(&str, [i32; 4])> =
+        defs.iter().map(|d| (d.name.as_str(), d.range)).collect();
+    let existing_calls: FxHashSet<[i32; 4]> = if is_ts {
+        calls.iter().map(|c| c.range).collect()
+    } else {
+        FxHashSet::default()
+    };
     let mut stack: Vec<(Node, Option<std::rc::Rc<str>>)> = vec![(root, None)];
     while let Some((n, outer)) = stack.pop() {
         let cls: Option<std::rc::Rc<str>> = match n.kind() {
@@ -361,16 +361,9 @@ pub(in crate::ts) fn ts_callable_fields(root: Node, src: &[u8], defs: &mut Vec<D
                     .any(|k| k.kind() == "function_type");
             if has_fn_ty
                 && let Ok(name) = name_node.utf8_text(src)
-                && !existing.contains(&(name.to_string(), range(&name_node)))
+                && !existing_defs.contains(&(name, range(&name_node)))
             {
-                let sig = truncate_sig(
-                    n.utf8_text(src)
-                        .unwrap_or("")
-                        .lines()
-                        .next()
-                        .unwrap_or("")
-                        .trim(),
-                );
+                let sig = super::first_line_sig(&src[n.start_byte()..n.end_byte()]);
                 let mut def = Def::new(
                     name.to_string(),
                     "function",
@@ -379,7 +372,44 @@ pub(in crate::ts) fn ts_callable_fields(root: Node, src: &[u8], defs: &mut Vec<D
                     sig,
                 );
                 def.owner = Some(cls_name.to_string());
-                defs.push(def);
+                added_defs.push(def);
+            }
+        }
+        if is_ts
+            && n.kind() == "call_expression"
+            && {
+                let mut kc = n.walk();
+                n.named_children(&mut kc)
+                    .any(|k| k.kind() == "type_arguments")
+            }
+            && let Some(f) = n.child_by_field_name("function")
+        {
+            let name_node = match f.kind() {
+                "identifier" => Some(f),
+                "member_expression" => f.child_by_field_name("property"),
+                _ => None,
+            };
+            if let Some(name_n) = name_node
+                && let Ok(text) = name_n.utf8_text(src)
+            {
+                let r = range(&name_n);
+                if !existing_calls.contains(&r) {
+                    let (qualifier, member) = qualifier(&n, &name_n, src);
+                    let recv = if member {
+                        f.child_by_field_name("object")
+                            .and_then(|o| receiver_dyn(o, src, 0))
+                            .and_then(|(b, s)| {
+                                let o = impl_owner(&n, src);
+                                Some((swap_self_base(b, o.as_deref())?, s))
+                            })
+                    } else {
+                        None
+                    };
+                    let mut call = Call::new(text.into(), qualifier, r);
+                    call.member = member;
+                    call.recv = recv;
+                    calls.push(call);
+                }
             }
         }
         let mut c = n.walk();
@@ -387,6 +417,7 @@ pub(in crate::ts) fn ts_callable_fields(root: Node, src: &[u8], defs: &mut Vec<D
             stack.push((k, cls.clone()));
         }
     }
+    defs.extend(added_defs);
 }
 
 /// `name instanceof Type` (possibly inside `&&` chain), returning `Type`.
@@ -461,53 +492,6 @@ pub(in crate::ts) fn ts_guard_instanceof(stmt: Node, name: &str, src: &[u8]) -> 
             .named_children(&mut c)
             .any(|k| matches!(k.kind(), "return_statement" | "throw_statement"));
     exits.then_some(ty)
-}
-
-pub(in crate::ts) fn ts_generic_calls(root: Node, src: &[u8], calls: &mut Vec<Call>) {
-    let existing: FxHashSet<[i32; 4]> = calls.iter().map(|c| c.range).collect();
-    let mut stack = vec![root];
-    while let Some(node) = stack.pop() {
-        if node.kind() == "call_expression"
-            && {
-                let mut kc = node.walk();
-                node.named_children(&mut kc)
-                    .any(|k| k.kind() == "type_arguments")
-            }
-            && let Some(f) = node.child_by_field_name("function")
-        {
-            let name_node = match f.kind() {
-                "identifier" => Some(f),
-                "member_expression" => f.child_by_field_name("property"),
-                _ => None,
-            };
-            if let Some(n) = name_node
-                && let Ok(text) = n.utf8_text(src)
-            {
-                let r = range(&n);
-                if !existing.contains(&r) {
-                    let (qualifier, member) = qualifier(&node, &n, src);
-                    let recv = if member {
-                        f.child_by_field_name("object")
-                            .and_then(|o| receiver_dyn(o, src, 0))
-                            .and_then(|(b, s)| {
-                                let o = impl_owner(&node, src);
-                                Some((swap_self_base(b, o.as_deref())?, s))
-                            })
-                    } else {
-                        None
-                    };
-                    let mut call = Call::new(text.into(), qualifier, r);
-                    call.member = member;
-                    call.recv = recv;
-                    calls.push(call);
-                }
-            }
-        }
-        let mut c = node.walk();
-        for k in node.named_children(&mut c) {
-            stack.push(k);
-        }
-    }
 }
 
 /// `const [_, x] = expr` -> `(1, expr)`.

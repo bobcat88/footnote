@@ -51,6 +51,46 @@ CREATE INDEX IF NOT EXISTS async_embed_queue_batch
     ON async_embed_queue(batch_id, chunk_id);
 ";
 
+const RECURRENCES_SCHEMA: &str = "
+CREATE TABLE IF NOT EXISTS memory_recurrences(
+    source_id INTEGER NOT NULL REFERENCES sources(id),
+    session_id TEXT NOT NULL,
+    signal TEXT NOT NULL,
+    seen_at INTEGER NOT NULL,
+    PRIMARY KEY(source_id, session_id)
+) WITHOUT ROWID;
+CREATE INDEX IF NOT EXISTS memory_recurrences_by_source ON memory_recurrences(source_id);
+CREATE TABLE IF NOT EXISTS memory_guarded_at(
+    source_id INTEGER PRIMARY KEY REFERENCES sources(id),
+    sessions_at_guard INTEGER NOT NULL,
+    guarded_at INTEGER NOT NULL
+);";
+
+pub(super) const PENDING_COUNT_SQL: &str = "SELECT COUNT(DISTINCT q.chunk_id)
+             FROM async_embed_queue q
+             CROSS JOIN chunks ch ON ch.id = q.chunk_id
+             CROSS JOIN sources s ON s.id = ch.source_id
+             WHERE q.model_identity IN (SELECT value FROM json_each(?1))
+               AND q.status IN ('pending', 'in_progress')
+               AND s.status = 'indexed'";
+
+pub(super) const REQUEUE_FAILED_SQL: &str = "UPDATE async_embed_queue
+             SET status = 'pending',
+                 attempts = 0,
+                 next_retry_at = 0,
+                 started_at = NULL,
+                 last_error = NULL,
+                 updated_at = ?1
+             WHERE status = 'failed'
+               AND model_identity IN (SELECT value FROM json_each(?2))
+               AND EXISTS (
+                   SELECT 1
+                   FROM chunks ch
+                   JOIN sources s ON s.id = ch.source_id
+                   WHERE ch.id = async_embed_queue.chunk_id
+                     AND s.status = 'indexed'
+               )";
+
 static NEXT_BATCH_SEQ: AtomicU64 = AtomicU64::new(1);
 
 /// Controls whether embeddings and dense supersession hints run synchronously after commit
@@ -233,23 +273,48 @@ fn chunk_ids_json(ids: &[i64]) -> Result<String> {
     Ok(serde_json::to_string(ids)?)
 }
 
-fn active_chunk_meta(c: &Connection, chunk_id: i64) -> Result<Option<ActiveChunkMeta>> {
+fn chunk_liveness(c: &Connection, chunk_id: i64) -> Result<Option<bool>> {
     Ok(c.prepare_cached(
-        "SELECT s.status, m.kind, m.scope, m.session
+        "SELECT s.status = 'indexed'
          FROM chunks ch
          JOIN sources s ON s.id = ch.source_id
          JOIN memories m ON m.source_id = ch.source_id
          WHERE ch.id = ?1",
     )?
-    .query_row([chunk_id], |r| {
-        Ok(ActiveChunkMeta {
-            status: r.get(0)?,
-            kind: r.get(1)?,
-            scope: r.get(2)?,
-            session: r.get(3)?,
-        })
-    })
+    .query_row([chunk_id], |r| r.get::<_, bool>(0))
     .optional()?)
+}
+
+fn active_chunks_meta_batch(
+    c: &Connection,
+    chunk_ids: &[i64],
+) -> Result<HashMap<i64, ActiveChunkMeta>> {
+    let mut out = HashMap::with_capacity(chunk_ids.len());
+    if chunk_ids.is_empty() {
+        return Ok(out);
+    }
+    let ids_json = chunk_ids_json(chunk_ids)?;
+    let mut stmt = c.prepare_cached(
+        "SELECT ch.id, s.status, m.kind, m.scope, m.session
+         FROM chunks ch
+         JOIN sources s ON s.id = ch.source_id
+         JOIN memories m ON m.source_id = ch.source_id
+         WHERE ch.id IN (SELECT value FROM json_each(?1))",
+    )?;
+    let mut rows = stmt.query([ids_json])?;
+    while let Some(r) = rows.next()? {
+        let cid: i64 = r.get(0)?;
+        out.insert(
+            cid,
+            ActiveChunkMeta {
+                status: r.get(1)?,
+                kind: r.get(2)?,
+                scope: r.get(3)?,
+                session: r.get(4)?,
+            },
+        );
+    }
+    Ok(out)
 }
 
 fn active_chunk_sources(c: &Connection, chunk_ids: &[i64]) -> Result<Vec<(i64, i64)>> {
@@ -308,7 +373,9 @@ pub(super) fn enqueue_async_embeds_in_tx(
     let exclude_ids_json = chunk_ids_json(&sorted_excludes)?;
     let max_attempts = i64::from(config.max_attempts.max(1));
 
-    ensure_async_embed_queue(tx)?;
+    if !has_table(tx, ASYNC_EMBED_QUEUE_TABLE)? {
+        ensure_async_embed_queue(tx)?;
+    }
     let active = active_chunk_sources(tx, &unique_chunks)?;
 
     let mut enqueued_jobs = 0usize;
@@ -349,8 +416,8 @@ pub(super) fn enqueue_async_embeds_in_tx(
         let mut stmt = tx.prepare_cached(
             "SELECT DISTINCT q.chunk_id
              FROM async_embed_queue q
-             JOIN chunks ch ON ch.id = q.chunk_id
-             JOIN sources s ON s.id = ch.source_id
+             CROSS JOIN chunks ch ON ch.id = q.chunk_id
+             CROSS JOIN sources s ON s.id = ch.source_id
              WHERE q.chunk_id IN (SELECT value FROM json_each(?1))
                AND q.model_identity IN (SELECT value FROM json_each(?2))
                AND q.status IN ('pending', 'in_progress')
@@ -362,15 +429,7 @@ pub(super) fn enqueue_async_embeds_in_tx(
     };
 
     let pending_count: i64 = tx
-        .prepare_cached(
-            "SELECT COUNT(DISTINCT q.chunk_id)
-             FROM async_embed_queue q
-             JOIN chunks ch ON ch.id = q.chunk_id
-             JOIN sources s ON s.id = ch.source_id
-             WHERE q.model_identity IN (SELECT value FROM json_each(?1))
-               AND q.status IN ('pending', 'in_progress')
-               AND s.status = 'indexed'",
-        )?
+        .prepare_cached(PENDING_COUNT_SQL)?
         .query_row([models_json], |r| r.get(0))?;
 
     Ok(AsyncEmbedEnqueueReport {
@@ -455,8 +514,7 @@ pub fn reconcile_missing_async_embeds(
                AND NOT EXISTS (
                    SELECT 1 FROM async_embed_queue q
                    WHERE q.chunk_id = ch.id AND q.model_identity = ?1
-               )
-             ORDER BY ch.id ASC"
+               )"
         }
         (true, false) => {
             "SELECT ch.id
@@ -467,8 +525,7 @@ pub fn reconcile_missing_async_embeds(
                AND NOT EXISTS (
                    SELECT 1 FROM embeddings e
                    WHERE e.model = ?1 AND e.kind = 'chunk' AND e.id = ch.id
-               )
-             ORDER BY ch.id ASC"
+               )"
         }
         (false, true) => {
             "SELECT ch.id
@@ -479,16 +536,14 @@ pub fn reconcile_missing_async_embeds(
                AND NOT EXISTS (
                    SELECT 1 FROM async_embed_queue q
                    WHERE q.chunk_id = ch.id AND q.model_identity = ?1
-               )
-             ORDER BY ch.id ASC"
+               )"
         }
         (false, false) => {
             "SELECT ch.id
              FROM chunks ch
              JOIN sources s ON s.id = ch.source_id
              JOIN memories m ON m.source_id = ch.source_id
-             WHERE s.status = 'indexed'
-             ORDER BY ch.id ASC"
+             WHERE s.status = 'indexed'"
         }
     };
 
@@ -514,21 +569,42 @@ pub fn reconcile_missing_async_embeds(
         return Ok(0);
     }
 
+    let missing_ids: Vec<i64> = missing_by_chunk.keys().copied().collect();
+    let max_attempts = i64::from(config.max_attempts.max(1));
     let mut total_enqueued = 0usize;
     let tx = c.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
-    for (chunk_id, chunk_models) in missing_by_chunk {
-        let batch_id = next_batch_id(now);
-        let exclude_ids = HashSet::from([chunk_id]);
-        let enq = enqueue_async_embeds_in_tx(
-            &tx,
-            &[chunk_id],
-            &chunk_models,
-            &batch_id,
-            &exclude_ids,
-            config,
-            now,
+    if !has_table(&tx, ASYNC_EMBED_QUEUE_TABLE)? {
+        ensure_async_embed_queue(&tx)?;
+    }
+    let active = active_chunk_sources(&tx, &missing_ids)?;
+    {
+        let mut insert = tx.prepare_cached(
+            "INSERT OR IGNORE INTO async_embed_queue(
+                 chunk_id, source_id, model_identity, batch_id, exclude_ids_json,
+                 status, attempts, max_attempts, next_retry_at, created_at, updated_at
+             ) VALUES(?1, ?2, ?3, ?4, ?5, 'pending', 0, ?6, 0, ?7, ?7)",
         )?;
-        total_enqueued += enq.enqueued_jobs;
+        for &(chunk_id, source_id) in &active {
+            let Some(chunk_models) = missing_by_chunk.get(&chunk_id) else {
+                continue;
+            };
+            let batch_id = next_batch_id(now);
+            let exclude_ids_json = format!("[{chunk_id}]");
+            for model in chunk_models {
+                let changed = insert.execute(params![
+                    chunk_id,
+                    source_id,
+                    model,
+                    batch_id,
+                    exclude_ids_json,
+                    max_attempts,
+                    now
+                ])?;
+                if changed > 0 {
+                    total_enqueued += 1;
+                }
+            }
+        }
     }
     tx.commit()?;
     Ok(total_enqueued)
@@ -572,8 +648,8 @@ pub fn pending_embedding_chunks(c: &Connection, model_identity: &str) -> Result<
     let mut stmt = c.prepare_cached(
         "SELECT DISTINCT q.chunk_id
          FROM async_embed_queue q
-         JOIN chunks ch ON ch.id = q.chunk_id
-         JOIN sources s ON s.id = ch.source_id
+         CROSS JOIN chunks ch ON ch.id = q.chunk_id
+         CROSS JOIN sources s ON s.id = ch.source_id
          WHERE q.model_identity = ?1
            AND q.status IN ('pending', 'in_progress')
            AND s.status = 'indexed'
@@ -641,7 +717,7 @@ pub fn requeue_failed_for_models(
     models: &[PathBuf],
     now: i64,
 ) -> Result<usize> {
-    if models.is_empty() || !has_table(c, ASYNC_EMBED_QUEUE_TABLE)? {
+    if models.is_empty() || !has_failed_async_embeds(c)? {
         return Ok(0);
     }
     let mut model_ids: Vec<String> = models
@@ -656,23 +732,7 @@ pub fn requeue_failed_for_models(
     let models_json = serde_json::to_string(&model_ids)?;
     let tx = c.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
     let changed = tx
-        .prepare_cached(
-            "UPDATE async_embed_queue
-             SET status = 'pending',
-                 attempts = 0,
-                 next_retry_at = 0,
-                 started_at = NULL,
-                 last_error = NULL,
-                 updated_at = ?1
-             WHERE status = 'failed'
-               AND model_identity IN (SELECT value FROM json_each(?2))
-               AND chunk_id IN (
-                   SELECT ch.id
-                   FROM chunks ch
-                   JOIN sources s ON s.id = ch.source_id
-                   WHERE s.status = 'indexed'
-               )",
-        )?
+        .prepare_cached(REQUEUE_FAILED_SQL)?
         .execute(params![now, models_json])?;
     tx.commit()?;
     Ok(changed)
@@ -771,45 +831,36 @@ pub fn reclaim_stale_inflight(
         return Ok(0);
     }
     let cutoff = now.saturating_sub(stale_after_secs.max(0));
-    let tx = c.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
-    let failed = tx
+    let has_stale: bool = c
         .prepare_cached(
-            "UPDATE async_embed_queue
-             SET status = 'failed',
-                 started_at = NULL,
-                 next_retry_at = 0,
-                 last_error = 'reclaimed_after_max_attempts',
-                 updated_at = ?1
-             WHERE status = 'in_progress'
-               AND COALESCE(started_at, updated_at) <= ?2
-               AND attempts >= max_attempts",
+            "SELECT EXISTS(
+                 SELECT 1 FROM async_embed_queue
+                 WHERE status = 'in_progress'
+                   AND COALESCE(started_at, updated_at) <= ?1
+             )",
         )?
-        .execute(params![now, cutoff])?;
-    let requeued = tx
+        .query_row([cutoff], |r| r.get(0))?;
+    if !has_stale {
+        return Ok(0);
+    }
+    let tx = c.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+    let reclaimed = tx
         .prepare_cached(
             "UPDATE async_embed_queue
-             SET status = 'pending',
+             SET status = CASE WHEN attempts >= max_attempts THEN 'failed' ELSE 'pending' END,
                  started_at = NULL,
-                 next_retry_at = ?1,
-                 last_error = 'reclaimed_stale_inflight',
+                 next_retry_at = CASE WHEN attempts >= max_attempts THEN 0 ELSE ?1 END,
+                 last_error = CASE
+                     WHEN attempts >= max_attempts THEN 'reclaimed_after_max_attempts'
+                     ELSE 'reclaimed_stale_inflight'
+                 END,
                  updated_at = ?1
              WHERE status = 'in_progress'
-               AND COALESCE(started_at, updated_at) <= ?2
-               AND attempts < max_attempts",
+               AND COALESCE(started_at, updated_at) <= ?2",
         )?
         .execute(params![now, cutoff])?;
     tx.commit()?;
-    Ok(failed + requeued)
-}
-
-fn recurrence_row_count(c: &Connection) -> Result<usize> {
-    if !has_table(c, "memory_recurrences")? {
-        return Ok(0);
-    }
-    let n: i64 = c
-        .prepare_cached("SELECT COUNT(*) FROM memory_recurrences")?
-        .query_row([], |r| r.get(0))?;
-    Ok(n.max(0) as usize)
+    Ok(reclaimed)
 }
 
 fn claim_due_jobs(c: &mut Connection, limit: usize, now: i64) -> Result<(Vec<ClaimedJob>, usize)> {
@@ -840,18 +891,19 @@ fn claim_due_jobs(c: &mut Connection, limit: usize, now: i64) -> Result<(Vec<Cla
     let claimed: Vec<ClaimedJob> = rows.collect::<rusqlite::Result<_>>()?;
     drop(stmt);
 
-    let mut mark = tx.prepare_cached(
-        "UPDATE async_embed_queue
-         SET status = 'in_progress',
-             attempts = ?2,
-             started_at = ?3,
-             updated_at = ?3
-         WHERE id = ?1",
-    )?;
-    for job in &claimed {
-        mark.execute(params![job.id, i64::from(job.attempts), now])?;
+    if !claimed.is_empty() {
+        let claimed_ids: Vec<i64> = claimed.iter().map(|j| j.id).collect();
+        let ids_json = chunk_ids_json(&claimed_ids)?;
+        tx.prepare_cached(
+            "UPDATE async_embed_queue
+             SET status = 'in_progress',
+                 attempts = MAX(attempts, 0) + 1,
+                 started_at = ?1,
+                 updated_at = ?1
+             WHERE id IN (SELECT value FROM json_each(?2))",
+        )?
+        .execute(params![now, ids_json])?;
     }
-    drop(mark);
     tx.commit()?;
     Ok((claimed, skipped_backoff.max(0) as usize))
 }
@@ -911,96 +963,109 @@ fn mark_failure(
     }
 }
 
-fn completed_models_if_batch_ready(
-    c: &Connection,
-    batch_id: &str,
-    chunk_id: i64,
-    excluding_job_id: i64,
-) -> Result<Option<Vec<String>>> {
-    let incomplete: i64 = c
-        .prepare_cached(
-            "SELECT COUNT(*)
-             FROM async_embed_queue
-             WHERE batch_id = ?1 AND chunk_id = ?2 AND id <> ?3 AND status <> 'completed'",
-        )?
-        .query_row(params![batch_id, chunk_id, excluding_job_id], |r| r.get(0))?;
-    if incomplete > 0 {
-        return Ok(None);
-    }
-    let mut stmt = c.prepare_cached(
-        "SELECT model_identity
-         FROM async_embed_queue
-         WHERE batch_id = ?1 AND chunk_id = ?2 AND (status = 'completed' OR id = ?3)
-         ORDER BY model_identity ASC",
-    )?;
-    let rows = stmt.query_map(params![batch_id, chunk_id, excluding_job_id], |r| {
-        r.get::<_, String>(0)
-    })?;
-    Ok(Some(rows.collect::<rusqlite::Result<Vec<_>>>()?))
+struct BatchChunkReadiness {
+    total_rows: usize,
+    all_ready: bool,
+    models: Vec<String>,
 }
 
-fn enrich_completed_chunk(
-    c: &mut Connection,
-    job: &ClaimedJob,
-    meta: &ActiveChunkMeta,
-) -> Result<(Option<Vec<Value>>, Option<String>, usize)> {
-    let Some(model_ids) = completed_models_if_batch_ready(c, &job.batch_id, job.chunk_id, job.id)?
-    else {
-        return Ok((None, None, 0));
-    };
-    if model_ids.is_empty() || meta.scope == "personal" {
-        return Ok((None, None, 0));
+struct PreparedChunkEnrichment {
+    hints: Option<Vec<Value>>,
+    hints_json: Option<String>,
+    hit_ids: Vec<i64>,
+    is_fix: bool,
+    session_key: Option<String>,
+    batch_row_count: usize,
+}
+
+fn non_self_exclude_key(raw: &str, chunk_id: i64) -> Option<&str> {
+    let trimmed = raw.trim();
+    if trimmed == "[]" {
+        return None;
     }
-
-    let mut exclude_ids: HashSet<i64> = serde_json::from_str::<Vec<i64>>(&job.exclude_ids_json)
-        .unwrap_or_default()
-        .into_iter()
-        .collect();
-    exclude_ids.insert(job.chunk_id);
-
-    let mut stored = vec![json!({
-        "id": job.chunk_id,
-        "kind": meta.kind,
-        "scope": meta.scope,
-    })];
-    let active_saved = vec![(0usize, job.chunk_id, meta.scope.clone())];
-    super::attach_possible_supersedes(
-        c,
-        &mut stored,
-        &active_saved,
-        &exclude_ids,
-        &model_ids,
-        SUPERSESSION_COSINE_THRESHOLD,
-    )?;
-
-    let hints = stored[0]["possible_supersedes"].as_array().cloned();
-    let mut hints_json = None;
-    let mut recurrences_recorded = 0usize;
-    if let Some(ref items) = hints
-        && !items.is_empty()
+    if let Some(inner) = trimmed.strip_prefix('[').and_then(|s| s.strip_suffix(']'))
+        && inner.trim().parse::<i64>().ok() == Some(chunk_id)
     {
-        hints_json = Some(serde_json::to_string(items)?);
-        if meta.kind == "fix" {
-            let before = recurrence_row_count(c)?;
-            let mut fix_sessions = HashMap::new();
-            fix_sessions.insert(job.chunk_id, meta.session.as_deref());
-            super::record_fix_recurrences_checked(c, &stored, &fix_sessions)?;
-            let after = recurrence_row_count(c)?;
-            recurrences_recorded = after.saturating_sub(before);
+        return None;
+    }
+    Some(trimmed)
+}
+
+fn batch_chunk_readiness(
+    c: &Connection,
+    live_chunk_ids: &[i64],
+    succeeded_job_ids: &HashSet<i64>,
+) -> Result<HashMap<(String, i64), BatchChunkReadiness>> {
+    let mut out: HashMap<(String, i64), BatchChunkReadiness> = HashMap::new();
+    if live_chunk_ids.is_empty() {
+        return Ok(out);
+    }
+    let ids_json = chunk_ids_json(live_chunk_ids)?;
+    let mut stmt = c.prepare_cached(
+        "SELECT id, batch_id, chunk_id, model_identity, status
+         FROM async_embed_queue
+         WHERE chunk_id IN (SELECT value FROM json_each(?1))",
+    )?;
+    let mut rows = stmt.query([ids_json])?;
+    while let Some(r) = rows.next()? {
+        let id: i64 = r.get(0)?;
+        let batch_id: String = r.get(1)?;
+        let chunk_id: i64 = r.get(2)?;
+        let model_identity: String = r.get(3)?;
+        let status: String = r.get(4)?;
+        let entry = out
+            .entry((batch_id, chunk_id))
+            .or_insert_with(|| BatchChunkReadiness {
+                total_rows: 0,
+                all_ready: true,
+                models: Vec::new(),
+            });
+        entry.total_rows += 1;
+        if status == "completed" || succeeded_job_ids.contains(&id) {
+            entry.models.push(model_identity);
+        } else {
+            entry.all_ready = false;
         }
     }
-    Ok((hints, hints_json, recurrences_recorded))
+    for state in out.values_mut() {
+        if state.all_ready {
+            state.models.sort();
+        }
+    }
+    Ok(out)
 }
 
-fn mark_completed_with_hints(
-    c: &mut Connection,
+fn live_fix_sources_in_tx(tx: &Connection, chunk_ids: &[i64]) -> Result<HashMap<i64, i64>> {
+    let mut out = HashMap::new();
+    if chunk_ids.is_empty() {
+        return Ok(out);
+    }
+    let ids_json = chunk_ids_json(chunk_ids)?;
+    let mut stmt = tx.prepare_cached(
+        "SELECT c.id, s.id
+         FROM chunks c
+         CROSS JOIN memories m ON m.source_id = c.source_id
+         CROSS JOIN sources s ON s.id = c.source_id
+         WHERE c.id IN (SELECT value FROM json_each(?1))
+           AND s.status = 'indexed'
+           AND m.kind = 'fix'",
+    )?;
+    let mut rows = stmt.query([ids_json])?;
+    while let Some(r) = rows.next()? {
+        out.insert(r.get::<_, i64>(0)?, r.get::<_, i64>(1)?);
+    }
+    Ok(out)
+}
+
+fn mark_job_completed_in_sp(
+    sp: &Connection,
     job: &ClaimedJob,
     hints_json: Option<&str>,
+    batch_row_count: usize,
     now: i64,
 ) -> Result<()> {
-    let tx = c.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
     if let Some(hj) = hints_json {
-        tx.prepare_cached(
+        sp.prepare_cached(
             "UPDATE async_embed_queue
              SET status = 'completed',
                  hints_json = ?2,
@@ -1010,15 +1075,17 @@ fn mark_completed_with_hints(
              WHERE id = ?1",
         )?
         .execute(params![job.id, hj, now])?;
-        tx.prepare_cached(
-            "UPDATE async_embed_queue
-             SET hints_json = ?1,
-                 updated_at = ?2
-             WHERE batch_id = ?3 AND chunk_id = ?4 AND id <> ?5 AND status = 'completed'",
-        )?
-        .execute(params![hj, now, job.batch_id, job.chunk_id, job.id])?;
+        if batch_row_count > 1 {
+            sp.prepare_cached(
+                "UPDATE async_embed_queue
+                 SET hints_json = ?1,
+                     updated_at = ?2
+                 WHERE batch_id = ?3 AND chunk_id = ?4 AND id <> ?5 AND status = 'completed'",
+            )?
+            .execute(params![hj, now, job.batch_id, job.chunk_id, job.id])?;
+        }
     } else {
-        tx.prepare_cached(
+        sp.prepare_cached(
             "UPDATE async_embed_queue
              SET status = 'completed',
                  started_at = NULL,
@@ -1028,7 +1095,6 @@ fn mark_completed_with_hints(
         )?
         .execute(params![job.id, now])?;
     }
-    tx.commit()?;
     Ok(())
 }
 
@@ -1038,7 +1104,8 @@ fn mark_completed_with_hints(
 /// - Liveness guard: inactive (superseded/deleted/pending) sources are marked `dropped` and never resurrected.
 /// - Bounded retries with exponential backoff and terminal `failed` state.
 /// - Exact supersession & fix-recurrence parity with synchronous `write::post_commit_enrich`,
-///   computed before marking the job `completed` so enrichment failures retry cleanly.
+///   computed before marking the job `completed` and committed in a single transaction with
+///   per-chunk `SAVEPOINT`s so enrichment failures retry cleanly (#822, #976).
 pub fn drain_async_embed_queue<F>(
     c: &mut Connection,
     config: AsyncEmbedConfig,
@@ -1057,17 +1124,25 @@ where
         skipped_backoff,
         ..AsyncEmbedDrainReport::default()
     };
+    if claimed.is_empty() {
+        return Ok(report);
+    }
 
+    // Phase 1: pre-embed liveness check + embedding in claimed order.
+    let mut succeeded: Vec<ClaimedJob> = Vec::with_capacity(claimed.len());
     for job in claimed {
-        let Some(meta) = active_chunk_meta(c, job.chunk_id)? else {
-            mark_dropped(c, job.id, "source_missing", now)?;
-            report.dropped += 1;
-            continue;
-        };
-        if meta.status != "indexed" {
-            mark_dropped(c, job.id, "source_inactive", now)?;
-            report.dropped += 1;
-            continue;
+        match chunk_liveness(c, job.chunk_id)? {
+            None => {
+                mark_dropped(c, job.id, "source_missing", now)?;
+                report.dropped += 1;
+                continue;
+            }
+            Some(false) => {
+                mark_dropped(c, job.id, "source_inactive", now)?;
+                report.dropped += 1;
+                continue;
+            }
+            Some(true) => {}
         }
 
         if let Err(err) = embed_fn(c, job.chunk_id, &job.model_identity) {
@@ -1078,47 +1153,284 @@ where
             }
             continue;
         }
+        succeeded.push(job);
+    }
+    if succeeded.is_empty() {
+        return Ok(report);
+    }
 
-        let Some(after_meta) = active_chunk_meta(c, job.chunk_id)? else {
-            mark_dropped(c, job.id, "source_missing_after_embed", now)?;
-            report.dropped += 1;
-            continue;
-        };
-        if after_meta.status != "indexed" {
-            mark_dropped(c, job.id, "source_inactive_after_embed", now)?;
-            report.dropped += 1;
-            continue;
+    // Phase 2a: batch post-embed liveness check in 1 query.
+    let mut unique_chunks: Vec<i64> = succeeded.iter().map(|j| j.chunk_id).collect();
+    unique_chunks.sort_unstable();
+    unique_chunks.dedup();
+    let post_meta = active_chunks_meta_batch(c, &unique_chunks)?;
+
+    let mut live_succeeded: Vec<ClaimedJob> = Vec::with_capacity(succeeded.len());
+    let mut dropped_after_embed: Vec<(i64, &'static str)> = Vec::new();
+    for job in succeeded {
+        match post_meta.get(&job.chunk_id) {
+            None => dropped_after_embed.push((job.id, "source_missing_after_embed")),
+            Some(meta) if meta.status != "indexed" => {
+                dropped_after_embed.push((job.id, "source_inactive_after_embed"));
+            }
+            Some(_) => live_succeeded.push(job),
+        }
+    }
+
+    // Phase 2b: batch readiness + grouped `possible_supersedes` per `(scope, model_ids, excludes)`
+    // before any completion `UPDATE` mutates `c.total_changes()`.
+    let mut enriched_by_idx: HashMap<usize, PreparedChunkEnrichment> = HashMap::new();
+    let mut enrich_errors: HashMap<usize, anyhow::Error> = HashMap::new();
+    if !live_succeeded.is_empty() {
+        let mut live_chunk_ids: Vec<i64> = live_succeeded.iter().map(|j| j.chunk_id).collect();
+        live_chunk_ids.sort_unstable();
+        live_chunk_ids.dedup();
+        let succeeded_job_ids: HashSet<i64> = live_succeeded.iter().map(|j| j.id).collect();
+        let readiness = batch_chunk_readiness(c, &live_chunk_ids, &succeeded_job_ids)?;
+
+        // For a chunk with multiple models in the same drain pass, only its final job carries
+        // enrichment and sibling `hints_json` backfill; earlier jobs simply transition to `completed`.
+        let mut last_idx_by_key: HashMap<(&str, i64), usize> =
+            HashMap::with_capacity(live_succeeded.len());
+        for (idx, job) in live_succeeded.iter().enumerate() {
+            last_idx_by_key.insert((job.batch_id.as_str(), job.chunk_id), idx);
         }
 
-        let (hints, hints_json, recs) = match enrich_completed_chunk(c, &job, &after_meta) {
-            Ok(outcome) => outcome,
-            Err(err) => {
-                if mark_failure(c, &job, &err, config, now)? {
-                    report.failed += 1;
-                } else {
-                    report.retried += 1;
-                }
+        // Group ready non-personal chunks by `(scope, model_ids, non_self_excludes_key)`.
+        type GroupKey<'a> = (&'a str, &'a [String], Option<&'a str>);
+        let mut groups: HashMap<GroupKey<'_>, Vec<(usize, i64, usize)>> = HashMap::new();
+        for (idx, job) in live_succeeded.iter().enumerate() {
+            if last_idx_by_key.get(&(job.batch_id.as_str(), job.chunk_id)) != Some(&idx) {
                 continue;
             }
-        };
+            let Some(state) = readiness.get(&(job.batch_id.clone(), job.chunk_id)) else {
+                continue;
+            };
+            if !state.all_ready || state.models.is_empty() {
+                continue;
+            }
+            let Some(meta) = post_meta.get(&job.chunk_id) else {
+                continue;
+            };
+            if meta.scope == "personal" {
+                continue;
+            }
+            let excl_key = non_self_exclude_key(&job.exclude_ids_json, job.chunk_id);
+            groups
+                .entry((meta.scope.as_str(), state.models.as_slice(), excl_key))
+                .or_default()
+                .push((idx, job.chunk_id, state.total_rows));
+        }
 
-        if let Err(err) = mark_completed_with_hints(c, &job, hints_json.as_deref(), now) {
-            if mark_failure(c, &job, &err, config, now)? {
+        for ((scope, model_ids, excl_key), entries) in groups {
+            let exclude_ids: HashSet<i64> = match excl_key {
+                Some(raw) => serde_json::from_str::<Vec<i64>>(raw)
+                    .unwrap_or_default()
+                    .into_iter()
+                    .collect(),
+                None => HashSet::new(),
+            };
+            let targets: Vec<i64> = entries.iter().map(|(_, cid, _)| *cid).collect();
+            match crate::supersedes::possible_supersedes_inner(
+                c,
+                scope,
+                &targets,
+                &exclude_ids,
+                false,
+                model_ids,
+                SUPERSESSION_COSINE_THRESHOLD,
+            ) {
+                Ok(mut hints_map) => {
+                    for (idx, cid, total_rows) in entries {
+                        let meta = &post_meta[&cid];
+                        let hints = hints_map.remove(&cid);
+                        let (hints_json, hit_ids) = match hints.as_ref() {
+                            Some(items) if !items.is_empty() => {
+                                let serialized = match serde_json::to_string(items) {
+                                    Ok(s) => s,
+                                    Err(err) => {
+                                        enrich_errors.insert(idx, err.into());
+                                        continue;
+                                    }
+                                };
+                                let ids = if meta.kind == "fix" {
+                                    items.iter().filter_map(|h| h["id"].as_i64()).collect()
+                                } else {
+                                    Vec::new()
+                                };
+                                (Some(serialized), ids)
+                            }
+                            _ => (None, Vec::new()),
+                        };
+                        let is_fix = meta.kind == "fix" && !hit_ids.is_empty();
+                        let session_key = if is_fix {
+                            Some(
+                                meta.session
+                                    .as_deref()
+                                    .map(str::trim)
+                                    .filter(|s| !s.is_empty())
+                                    .map_or_else(|| format!("save:{cid}"), str::to_string),
+                            )
+                        } else {
+                            None
+                        };
+                        enriched_by_idx.insert(
+                            idx,
+                            PreparedChunkEnrichment {
+                                hints,
+                                hints_json,
+                                hit_ids,
+                                is_fix,
+                                session_key,
+                                batch_row_count: total_rows,
+                            },
+                        );
+                    }
+                }
+                Err(err) => {
+                    let msg = format!("{err:#}");
+                    for (idx, _, _) in entries {
+                        enrich_errors.insert(idx, anyhow::anyhow!("{msg}"));
+                    }
+                }
+            }
+        }
+    }
+
+    // Phase 2c: single `BEGIN IMMEDIATE` commit with per-chunk `SAVEPOINT`s (#822, #976).
+    let mut tx = c.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+    for (job_id, reason) in dropped_after_embed {
+        mark_dropped(&tx, job_id, reason, now)?;
+        report.dropped += 1;
+    }
+
+    let mut all_fix_hit_ids: Vec<i64> = enriched_by_idx
+        .values()
+        .filter(|e| e.is_fix)
+        .flat_map(|e| e.hit_ids.iter().copied())
+        .collect();
+    all_fix_hit_ids.sort_unstable();
+    all_fix_hit_ids.dedup();
+    let live_fix_sources = live_fix_sources_in_tx(&tx, &all_fix_hit_ids)?;
+    if !live_fix_sources.is_empty() && !has_table(&tx, "memory_recurrences")? {
+        tx.execute_batch(RECURRENCES_SCHEMA)?;
+    }
+    let rec_seen_at = crate::dates::now_secs();
+
+    for (idx, job) in live_succeeded.into_iter().enumerate() {
+        if let Some(err) = enrich_errors.remove(&idx) {
+            if mark_failure(&tx, &job, &err, config, now)? {
                 report.failed += 1;
             } else {
                 report.retried += 1;
             }
             continue;
         }
-
-        report.completed += 1;
-        if let Some(hints) = hints {
-            report.hints_by_chunk.insert(job.chunk_id, hints);
+        let enrichment = enriched_by_idx.remove(&idx);
+        let sp = tx.savepoint()?;
+        let outcome: Result<usize> = (|| {
+            let mut recs = 0usize;
+            if let Some(ref enr) = enrichment {
+                if enr.is_fix
+                    && let Some(ref session_key) = enr.session_key
+                    && !live_fix_sources.is_empty()
+                {
+                    let mut ins = sp.prepare_cached(
+                        "INSERT OR IGNORE INTO memory_recurrences(source_id, session_id, signal, seen_at)
+                         VALUES(?1, ?2, 'possible_supersedes', ?3)",
+                    )?;
+                    for &hit_id in &enr.hit_ids {
+                        if let Some(&source_id) = live_fix_sources.get(&hit_id) {
+                            recs += ins.execute(params![source_id, session_key, rec_seen_at])?;
+                        }
+                    }
+                }
+                mark_job_completed_in_sp(
+                    &sp,
+                    &job,
+                    enr.hints_json.as_deref(),
+                    enr.batch_row_count,
+                    now,
+                )?;
+            } else {
+                mark_job_completed_in_sp(&sp, &job, None, 1, now)?;
+            }
+            Ok(recs)
+        })();
+        match outcome {
+            Ok(recs) => {
+                sp.commit()?;
+                report.completed += 1;
+                report.recurrences_recorded += recs;
+                if let Some(enr) = enrichment
+                    && let Some(hints) = enr.hints
+                {
+                    report.hints_by_chunk.insert(job.chunk_id, hints);
+                }
+            }
+            Err(err) => {
+                drop(sp);
+                if mark_failure(&tx, &job, &err, config, now)? {
+                    report.failed += 1;
+                } else {
+                    report.retried += 1;
+                }
+            }
         }
-        report.recurrences_recorded += recs;
     }
+    tx.commit()?;
 
     Ok(report)
+}
+
+/// Resolve `(model_identity, model_path)` pairs once outside multi-batch drain loops (#976).
+#[must_use]
+pub fn resolve_drain_models(models: &[PathBuf]) -> Vec<(String, PathBuf)> {
+    let mut by_id: std::collections::BTreeMap<String, PathBuf> = std::collections::BTreeMap::new();
+    for model in models {
+        if let Ok((id, _)) = semantic::identity(model) {
+            by_id.insert(id, model.clone());
+        }
+    }
+    by_id.into_iter().collect()
+}
+
+/// Drain due jobs using pre-resolved `(model_identity, model_path)` pairs.
+/// Only reconciles models for which `semantic::needs_rebuild` reports work is needed.
+pub fn drain_async_embed_queue_with_resolved_models(
+    c: &mut Connection,
+    resolved_models: &[(String, PathBuf)],
+    config: AsyncEmbedConfig,
+    now: i64,
+) -> Result<AsyncEmbedDrainReport> {
+    if !resolved_models.is_empty() {
+        let reconcile_ids: Vec<String> = resolved_models
+            .iter()
+            .filter(|(_, model_path)| {
+                semantic::needs_rebuild(c, std::slice::from_ref(model_path)).unwrap_or(true)
+            })
+            .map(|(id, _)| id.clone())
+            .collect();
+        if !reconcile_ids.is_empty() {
+            reconcile_missing_async_embeds(c, &reconcile_ids, config, now)?;
+        }
+    }
+    let by_id: HashMap<&str, &PathBuf> = resolved_models
+        .iter()
+        .map(|(id, p)| (id.as_str(), p))
+        .collect();
+    let mut rebuilt: HashSet<String> = HashSet::new();
+    drain_async_embed_queue(c, config, now, |conn, _chunk_id, model_identity| {
+        let model_path = by_id
+            .get(model_identity)
+            .with_context(|| format!("model {model_identity} is not configured for drain"))?;
+        if rebuilt.contains(model_identity) {
+            return Ok(());
+        }
+        semantic::rebuild(conn, std::slice::from_ref(*model_path))?;
+        rebuilt.insert(model_identity.to_string());
+        Ok(())
+    })
 }
 
 /// Drain due jobs using real embedding models on disk via `footnote_search::semantic::rebuild`.
@@ -1128,27 +1440,6 @@ pub fn drain_async_embed_queue_with_models(
     config: AsyncEmbedConfig,
     now: i64,
 ) -> Result<AsyncEmbedDrainReport> {
-    let mut by_id: HashMap<String, PathBuf> = HashMap::new();
-    for model in models {
-        if let Ok((id, _)) = semantic::identity(model) {
-            by_id.insert(id, model.clone());
-        }
-    }
-    if !by_id.is_empty() {
-        let mut model_ids: Vec<String> = by_id.keys().cloned().collect();
-        model_ids.sort();
-        reconcile_missing_async_embeds(c, &model_ids, config, now)?;
-    }
-    let mut rebuilt: HashSet<String> = HashSet::new();
-    drain_async_embed_queue(c, config, now, |conn, _chunk_id, model_identity| {
-        let model_path = by_id
-            .get(model_identity)
-            .with_context(|| format!("model {model_identity} is not configured for drain"))?;
-        if rebuilt.contains(model_identity) {
-            return Ok(());
-        }
-        semantic::rebuild(conn, std::slice::from_ref(model_path))?;
-        rebuilt.insert(model_identity.to_string());
-        Ok(())
-    })
+    let resolved = resolve_drain_models(models);
+    drain_async_embed_queue_with_resolved_models(c, &resolved, config, now)
 }

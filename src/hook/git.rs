@@ -1144,15 +1144,33 @@ pub(super) fn git_status(cwd: &str) -> Option<String> {
     git_status_with(cwd, None)
 }
 
-/// `git_status` for the `Stop` hook: both git calls share `STOP_GIT_STATUS_BUDGET` (4 s) so Stop stays inside its 5 s bound.
-pub(super) fn stop_git_status(cwd: &str) -> Option<String> {
-    git_status_with(cwd, Some(STOP_GIT_STATUS_BUDGET))
+fn check_repo_from(repo: &Repo) -> RepoCheck {
+    if std::env::var_os("GIT_CONFIG").is_some() {
+        return RepoCheck::AskGit;
+    }
+    match repo {
+        Repo::Absent => RepoCheck::Absent,
+        Repo::Read(facts) => RepoCheck::Trusted {
+            has_repo_filter: facts.has_repo_filter,
+        },
+        Repo::AskGit => RepoCheck::AskGit,
+    }
 }
 
+/// `git_status` for the `Stop` hook reusing an already-read `Repo` while preserving the `GIT_CONFIG` guard (#953).
+pub(super) fn stop_git_status_for_repo(cwd: &str, repo: &Repo) -> Option<String> {
+    git_status_with_check(cwd, Some(STOP_GIT_STATUS_BUDGET), check_repo_from(repo))
+}
+
+#[cfg(test)]
 pub(super) fn git_status_with(cwd: &str, budget: Option<Duration>) -> Option<String> {
+    git_status_with_check(cwd, budget, check_repo(cwd))
+}
+
+fn git_status_with_check(cwd: &str, budget: Option<Duration>, check: RepoCheck) -> Option<String> {
     let deadline = budget.map(|b| Instant::now() + b);
     let first_timeout = budget.unwrap_or(GIT_TIMEOUT);
-    match check_repo(cwd) {
+    match check {
         RepoCheck::Absent
         | RepoCheck::Trusted {
             has_repo_filter: true,

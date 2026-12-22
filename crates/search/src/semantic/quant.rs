@@ -10,11 +10,15 @@ pub(super) fn quantize(v: &[f64]) -> Vec<u8> {
 /// [`quantize`], appended to `out`: a batch of vectors shares one buffer.
 pub(super) fn quantize_into(v: &[f64], out: &mut Vec<u8>) {
     let max = v.iter().fold(0f64, |m, x| m.max(x.abs()));
-    let scale = if max > 0.0 { max / 127.0 } else { 1.0 };
+    let (scale, inv_scale) = if max > 0.0 {
+        (max / 127.0, 127.0 / max)
+    } else {
+        (1.0, 1.0)
+    };
     out.extend_from_slice(&(scale as f32).to_le_bytes());
     out.extend(
         v.iter()
-            .map(|x| (x / scale).round().clamp(-127.0, 127.0) as i8 as u8),
+            .map(|x| (x * inv_scale).round().clamp(-127.0, 127.0) as i8 as u8),
     );
 }
 /// Reinterpret the quantized `i8` components (`blob[4..]`) without copying (#207).
@@ -80,8 +84,18 @@ pub(super) fn dot_i8(a: &[i8], b: &[i8]) -> i32 {
     dot_kernel()(a, b)
 }
 
-/// The best dot kernel this CPU can run, detected once per process (#216): AVX-VNNI, then AVX2 on `x86_64`, dotprod then
-/// baseline NEON on `aarch64`, scalar elsewhere. Scans resolve it once and call the pointer for every row.
+/// Whether the host `x86_64` CPU supports AVX-512 VNNI + VL + BW.
+#[cfg(target_arch = "x86_64")]
+#[inline]
+pub(super) fn has_avx512vnni() -> bool {
+    std::arch::is_x86_feature_detected!("avx512vnni")
+        && std::arch::is_x86_feature_detected!("avx512vl")
+        && std::arch::is_x86_feature_detected!("avx512bw")
+}
+
+/// The best dot kernel this CPU can run, detected once per process (#216, #962): AVX-512 VNNI, then
+/// AVX-VNNI, then AVX2 on `x86_64`, dotprod then baseline NEON on `aarch64`, scalar elsewhere.
+/// Scans resolve it once and call the pointer for every row.
 pub(super) type DotFn = fn(&[i8], &[i8]) -> i32;
 
 pub(super) fn dot_kernel() -> DotFn {
@@ -89,6 +103,9 @@ pub(super) fn dot_kernel() -> DotFn {
     *KERNEL.get_or_init(|| {
         #[cfg(target_arch = "x86_64")]
         {
+            if has_avx512vnni() {
+                return dot_i8_avx512vnni_dispatch;
+            }
             if std::arch::is_x86_feature_detected!("avxvnni") {
                 return dot_i8_vnni_dispatch;
             }
@@ -110,20 +127,25 @@ pub(super) fn dot_kernel() -> DotFn {
 
 pub(super) type DotQueryFn = fn(&[i8], &[i8], i32) -> i32;
 
-/// Returns a pre-resolved query-hoisted dot kernel when AVX-VNNI is active, so row loops can
-/// hoist `sum(qi)` out of `dot_i8_vnni` without per-row feature detection.
+/// Returns a pre-resolved query-hoisted dot kernel when AVX-512 VNNI or AVX-VNNI is active, so row
+/// loops can hoist `sum(qi)` out of VNNI dot products without per-row feature detection.
 pub(super) fn dot_query_vnni_kernel() -> Option<DotQueryFn> {
     static KERNEL: std::sync::OnceLock<Option<DotQueryFn>> = std::sync::OnceLock::new();
     *KERNEL.get_or_init(|| {
         #[cfg(target_arch = "x86_64")]
-        if std::arch::is_x86_feature_detected!("avxvnni") {
-            return Some(dot_i8_vnni_with_sum_dispatch);
+        {
+            if has_avx512vnni() {
+                return Some(dot_i8_avx512vnni_with_sum_dispatch);
+            }
+            if std::arch::is_x86_feature_detected!("avxvnni") {
+                return Some(dot_i8_vnni_with_sum_dispatch);
+            }
         }
         None
     })
 }
 
-/// Sum of the 32-byte-aligned prefix of `b` used by `dot_i8_vnni_with_sum`.
+/// Sum of the 32-byte-aligned prefix of `b` used by `dot_i8_vnni_with_sum` and `dot_i8_avx512vnni_with_sum`.
 #[inline]
 pub(super) fn sum_i8_simd_prefix(b: &[i8]) -> i32 {
     let simd_len = b.len() & !31;
@@ -148,6 +170,18 @@ fn dot_i8_vnni_with_sum_dispatch(a: &[i8], b: &[i8], sum_b_simd: i32) -> i32 {
     unsafe { dot_i8_vnni_with_sum(a, b, sum_b_simd) }
 }
 
+#[cfg(target_arch = "x86_64")]
+fn dot_i8_avx512vnni_dispatch(a: &[i8], b: &[i8]) -> i32 {
+    // SAFETY: only handed out by `dot_kernel` after `has_avx512vnni()` succeeded.
+    unsafe { dot_i8_avx512vnni(a, b) }
+}
+
+#[cfg(target_arch = "x86_64")]
+fn dot_i8_avx512vnni_with_sum_dispatch(a: &[i8], b: &[i8], sum_b_simd: i32) -> i32 {
+    // SAFETY: only handed out by `dot_query_vnni_kernel` after `has_avx512vnni()` succeeded.
+    unsafe { dot_i8_avx512vnni_with_sum(a, b, sum_b_simd) }
+}
+
 #[cfg(target_arch = "aarch64")]
 fn dot_i8_dotprod_dispatch(a: &[i8], b: &[i8]) -> i32 {
     // SAFETY: only handed out by `dot_kernel` after `is_aarch64_feature_detected!("dotprod")` succeeded.
@@ -168,6 +202,30 @@ pub(super) fn dot_i8_vnni_checked(a: &[i8], b: &[i8]) -> i32 {
     assert!(std::arch::is_x86_feature_detected!("avxvnni"));
     // SAFETY: the assert above guarantees AVX-VNNI (and AVX2) is supported.
     unsafe { dot_i8_vnni(a, b) }
+}
+
+/// Safe entry to `dot_i8_vnni_with_sum`; only used in tests after AVX-VNNI was detected.
+#[cfg(all(test, target_arch = "x86_64"))]
+pub(super) fn dot_i8_vnni_with_sum_checked(a: &[i8], b: &[i8], sum_b_simd: i32) -> i32 {
+    assert!(std::arch::is_x86_feature_detected!("avxvnni"));
+    // SAFETY: the assert above guarantees AVX-VNNI (and AVX2) is supported.
+    unsafe { dot_i8_vnni_with_sum(a, b, sum_b_simd) }
+}
+
+/// Safe entry to `dot_i8_avx512vnni`; only used in tests after AVX-512 VNNI+VL+BW was detected.
+#[cfg(all(test, target_arch = "x86_64"))]
+pub(super) fn dot_i8_avx512vnni_checked(a: &[i8], b: &[i8]) -> i32 {
+    assert!(has_avx512vnni());
+    // SAFETY: the assert above guarantees AVX-512 VNNI, VL, and BW are supported.
+    unsafe { dot_i8_avx512vnni(a, b) }
+}
+
+/// Safe entry to `dot_i8_avx512vnni_with_sum`; only used in tests after AVX-512 VNNI+VL+BW was detected.
+#[cfg(all(test, target_arch = "x86_64"))]
+pub(super) fn dot_i8_avx512vnni_with_sum_checked(a: &[i8], b: &[i8], sum_b_simd: i32) -> i32 {
+    assert!(has_avx512vnni());
+    // SAFETY: the assert above guarantees AVX-512 VNNI, VL, and BW are supported.
+    unsafe { dot_i8_avx512vnni_with_sum(a, b, sum_b_simd) }
 }
 
 /// Safe entry to `dot_i8_neon`.
@@ -402,6 +460,186 @@ pub(super) unsafe fn dot_i8_vnni_with_sum(a: &[i8], b: &[i8], sum_b_simd: i32) -
     total
 }
 
+/// AVX-512 VNNI `i8 x i8 -> i32` dot product (#962).
+///
+/// Uses 512-bit EVEX `vpdpbusd` (`_mm512_dpbusd_epi32`, 128 B/iter unrolled) with a 256-bit EVEX
+/// `_mm256_dpbusd_epi32` tail so Zen 4 / Ice Lake–Sapphire Rapids CPUs without VEX `avxvnni` get
+/// full-width VNNI throughput and bit-exact parity with `dot_i8_scalar`.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx512vnni,avx512vl,avx512bw")]
+pub(super) unsafe fn dot_i8_avx512vnni(a: &[i8], b: &[i8]) -> i32 {
+    use std::arch::x86_64::{
+        __m256i, _mm_add_epi32, _mm_cvtsi128_si32, _mm_shuffle_epi32, _mm_unpackhi_epi64,
+        _mm256_add_epi32, _mm256_castsi256_si128, _mm256_dpbusd_epi32, _mm256_extracti128_si256,
+        _mm256_loadu_si256, _mm256_setzero_si256, _mm256_slli_epi32, _mm256_sub_epi32,
+        _mm256_xor_si256, _mm512_add_epi32, _mm512_castsi512_si256, _mm512_dpbusd_epi32,
+        _mm512_extracti64x4_epi64, _mm512_loadu_si512, _mm512_set1_epi8, _mm512_setzero_si512,
+        _mm512_slli_epi32, _mm512_sub_epi32, _mm512_xor_si512,
+    };
+
+    let len = a.len().min(b.len());
+    let a_ptr = a.as_ptr();
+    let b_ptr = b.as_ptr();
+    let bias512 = _mm512_set1_epi8(i8::MIN);
+    let ones512 = _mm512_set1_epi8(1);
+    let mut dot0 = _mm512_setzero_si512();
+    let mut dot1 = _mm512_setzero_si512();
+    let mut sum0 = _mm512_setzero_si512();
+    let mut sum1 = _mm512_setzero_si512();
+    let mut i = 0usize;
+
+    while i + 128 <= len {
+        // SAFETY: `i + 128 <= len <= a.len().min(b.len())` ensures 128 bytes are in-bounds.
+        let (va0, vb0, va1, vb1) = unsafe {
+            (
+                _mm512_loadu_si512(a_ptr.add(i).cast()),
+                _mm512_loadu_si512(b_ptr.add(i).cast()),
+                _mm512_loadu_si512(a_ptr.add(i + 64).cast()),
+                _mm512_loadu_si512(b_ptr.add(i + 64).cast()),
+            )
+        };
+        dot0 = _mm512_dpbusd_epi32(dot0, _mm512_xor_si512(va0, bias512), vb0);
+        sum0 = _mm512_dpbusd_epi32(sum0, ones512, vb0);
+        dot1 = _mm512_dpbusd_epi32(dot1, _mm512_xor_si512(va1, bias512), vb1);
+        sum1 = _mm512_dpbusd_epi32(sum1, ones512, vb1);
+        i += 128;
+    }
+    while i + 64 <= len {
+        // SAFETY: `i + 64 <= len <= a.len().min(b.len())` ensures 64 bytes are in-bounds.
+        let (va, vb) = unsafe {
+            (
+                _mm512_loadu_si512(a_ptr.add(i).cast()),
+                _mm512_loadu_si512(b_ptr.add(i).cast()),
+            )
+        };
+        dot0 = _mm512_dpbusd_epi32(dot0, _mm512_xor_si512(va, bias512), vb);
+        sum0 = _mm512_dpbusd_epi32(sum0, ones512, vb);
+        i += 64;
+    }
+
+    let dot512 = _mm512_add_epi32(dot0, dot1);
+    let sum512 = _mm512_add_epi32(sum0, sum1);
+    let acc512 = _mm512_sub_epi32(dot512, _mm512_slli_epi32::<7>(sum512));
+    let mut acc256 = _mm256_add_epi32(
+        _mm512_castsi512_si256(acc512),
+        _mm512_extracti64x4_epi64::<1>(acc512),
+    );
+
+    if i + 32 <= len {
+        let bias256 = _mm512_castsi512_si256(bias512);
+        let ones256 = _mm512_castsi512_si256(ones512);
+        // SAFETY: `i + 32 <= len <= a.len().min(b.len())` ensures 32 bytes are in-bounds.
+        let (va, vb) = unsafe {
+            (
+                _mm256_loadu_si256(a_ptr.add(i) as *const __m256i),
+                _mm256_loadu_si256(b_ptr.add(i) as *const __m256i),
+            )
+        };
+        let d256 = _mm256_dpbusd_epi32(_mm256_setzero_si256(), _mm256_xor_si256(va, bias256), vb);
+        let s256 = _mm256_dpbusd_epi32(_mm256_setzero_si256(), ones256, vb);
+        acc256 = _mm256_add_epi32(acc256, _mm256_sub_epi32(d256, _mm256_slli_epi32::<7>(s256)));
+        i += 32;
+    }
+
+    let sum128 = _mm_add_epi32(
+        _mm256_castsi256_si128(acc256),
+        _mm256_extracti128_si256::<1>(acc256),
+    );
+    let sum64 = _mm_add_epi32(sum128, _mm_unpackhi_epi64(sum128, sum128));
+    let sum32 = _mm_add_epi32(sum64, _mm_shuffle_epi32::<0x01>(sum64));
+    let mut total = _mm_cvtsi128_si32(sum32);
+
+    while i < len {
+        // SAFETY: `i < len <= a.len().min(b.len())`.
+        total += unsafe { (*a_ptr.add(i) as i32) * (*b_ptr.add(i) as i32) };
+        i += 1;
+    }
+    total
+}
+
+/// AVX-512 VNNI `i8 x i8 -> i32` dot product with `sum(b[..len & !31])` hoisted out of the row loop (#962).
+///
+/// Processes 128-byte and 64-byte ZMM steps followed by an optional 32-byte EVEX YMM step so the
+/// biased SIMD prefix is always `0..(len & !31)`, matching [`sum_i8_simd_prefix`].
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx512vnni,avx512vl,avx512bw")]
+pub(super) unsafe fn dot_i8_avx512vnni_with_sum(a: &[i8], b: &[i8], sum_b_simd: i32) -> i32 {
+    use std::arch::x86_64::{
+        __m256i, _mm_add_epi32, _mm_cvtsi128_si32, _mm_shuffle_epi32, _mm_unpackhi_epi64,
+        _mm256_add_epi32, _mm256_castsi256_si128, _mm256_dpbusd_epi32, _mm256_extracti128_si256,
+        _mm256_loadu_si256, _mm256_xor_si256, _mm512_add_epi32, _mm512_castsi512_si256,
+        _mm512_dpbusd_epi32, _mm512_extracti64x4_epi64, _mm512_loadu_si512, _mm512_set1_epi8,
+        _mm512_setzero_si512, _mm512_xor_si512,
+    };
+
+    let len = a.len().min(b.len());
+    let a_ptr = a.as_ptr();
+    let b_ptr = b.as_ptr();
+    let bias512 = _mm512_set1_epi8(i8::MIN);
+    let mut dot0 = _mm512_setzero_si512();
+    let mut dot1 = _mm512_setzero_si512();
+    let mut i = 0usize;
+
+    while i + 128 <= len {
+        // SAFETY: `i + 128 <= len <= a.len().min(b.len())` ensures 128 bytes are in-bounds.
+        let (va0, vb0, va1, vb1) = unsafe {
+            (
+                _mm512_loadu_si512(a_ptr.add(i).cast()),
+                _mm512_loadu_si512(b_ptr.add(i).cast()),
+                _mm512_loadu_si512(a_ptr.add(i + 64).cast()),
+                _mm512_loadu_si512(b_ptr.add(i + 64).cast()),
+            )
+        };
+        dot0 = _mm512_dpbusd_epi32(dot0, _mm512_xor_si512(va0, bias512), vb0);
+        dot1 = _mm512_dpbusd_epi32(dot1, _mm512_xor_si512(va1, bias512), vb1);
+        i += 128;
+    }
+    while i + 64 <= len {
+        // SAFETY: `i + 64 <= len <= a.len().min(b.len())` ensures 64 bytes are in-bounds.
+        let (va, vb) = unsafe {
+            (
+                _mm512_loadu_si512(a_ptr.add(i).cast()),
+                _mm512_loadu_si512(b_ptr.add(i).cast()),
+            )
+        };
+        dot0 = _mm512_dpbusd_epi32(dot0, _mm512_xor_si512(va, bias512), vb);
+        i += 64;
+    }
+
+    let dot512 = _mm512_add_epi32(dot0, dot1);
+    let mut dot256 = _mm256_add_epi32(
+        _mm512_castsi512_si256(dot512),
+        _mm512_extracti64x4_epi64::<1>(dot512),
+    );
+    if i + 32 <= len {
+        let bias256 = _mm512_castsi512_si256(bias512);
+        // SAFETY: `i + 32 <= len <= a.len().min(b.len())` ensures 32 bytes are in-bounds.
+        let (va, vb) = unsafe {
+            (
+                _mm256_loadu_si256(a_ptr.add(i) as *const __m256i),
+                _mm256_loadu_si256(b_ptr.add(i) as *const __m256i),
+            )
+        };
+        dot256 = _mm256_dpbusd_epi32(dot256, _mm256_xor_si256(va, bias256), vb);
+        i += 32;
+    }
+
+    let sum128 = _mm_add_epi32(
+        _mm256_castsi256_si128(dot256),
+        _mm256_extracti128_si256::<1>(dot256),
+    );
+    let sum64 = _mm_add_epi32(sum128, _mm_unpackhi_epi64(sum128, sum128));
+    let sum32 = _mm_add_epi32(sum64, _mm_shuffle_epi32::<0x01>(sum64));
+    let mut total = _mm_cvtsi128_si32(sum32).wrapping_sub(sum_b_simd.wrapping_shl(7));
+
+    while i < len {
+        // SAFETY: `i < len <= a.len().min(b.len())`.
+        total += unsafe { (*a_ptr.add(i) as i32) * (*b_ptr.add(i) as i32) };
+        i += 1;
+    }
+    total
+}
+
 /// AArch64 NEON `i8 x i8 -> i32` dot product (#743).
 ///
 /// Uses baseline ARMv8-A NEON without requiring optional `dotprod`: `vmull_s8` produces exact
@@ -572,6 +810,9 @@ mod tests {
             }
             if std::arch::is_x86_feature_detected!("avxvnni") {
                 kernels.push(("avx-vnni", dot_i8_vnni_checked));
+            }
+            if has_avx512vnni() {
+                kernels.push(("avx512-vnni", dot_i8_avx512vnni_checked));
             }
         }
         #[cfg(target_arch = "aarch64")]
@@ -942,6 +1183,99 @@ mod tests {
                 dot_i8_scalar(&mins_a, &mins_b),
                 "i8::MIN len={len}"
             );
+        }
+    }
+
+    /// #962: AVX-512 VNNI and query-hoisted VNNI kernels match `dot_i8_scalar` bit-for-bit across
+    /// every length `0..=768` (including all 32/64/128-byte boundaries, unaligned starts, and `i8::MIN`).
+    #[test]
+    fn dot_i8_vnni_and_avx512vnni_match_scalar_0_to_768() {
+        let mut state = 0x9e37_79b9_7f4a_7c15u64;
+        let mut rnd = move || -> i8 {
+            state = state
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            (state >> 56) as u8 as i8
+        };
+        let buf_a: Vec<i8> = (0..770).map(|_| rnd()).collect();
+        let buf_b: Vec<i8> = (0..770).map(|_| rnd()).collect();
+        let mins = vec![i8::MIN; 768];
+        let maxs = vec![i8::MAX; 768];
+
+        let query_vnni = dot_query_vnni_kernel();
+        let dispatched = dot_kernel();
+
+        for len in 0..=768usize {
+            let a = &buf_a[..len];
+            let b = &buf_b[..len];
+            let want = dot_i8_scalar(a, b);
+            assert_eq!(dispatched(a, b), want, "dispatched len={len}");
+            let sum_b = sum_i8_simd_prefix(b);
+            if let Some(qfn) = query_vnni {
+                assert_eq!(qfn(a, b, sum_b), want, "query_vnni len={len}");
+            }
+
+            #[cfg(target_arch = "x86_64")]
+            {
+                if std::arch::is_x86_feature_detected!("avxvnni") {
+                    assert_eq!(
+                        dot_i8_vnni_with_sum_checked(a, b, sum_b),
+                        want,
+                        "avxvnni_with_sum len={len}"
+                    );
+                }
+                if has_avx512vnni() {
+                    assert_eq!(
+                        dot_i8_avx512vnni_checked(a, b),
+                        want,
+                        "avx512vnni len={len}"
+                    );
+                    assert_eq!(
+                        dot_i8_avx512vnni_with_sum_checked(a, b, sum_b),
+                        want,
+                        "avx512vnni_with_sum len={len}"
+                    );
+                    // Unaligned start + extreme values.
+                    let a_off = &buf_a[1..1 + len];
+                    let b_off = &buf_b[1..1 + len];
+                    let want_off = dot_i8_scalar(a_off, b_off);
+                    let sum_b_off = sum_i8_simd_prefix(b_off);
+                    assert_eq!(
+                        dot_i8_avx512vnni_checked(a_off, b_off),
+                        want_off,
+                        "avx512vnni unaligned len={len}"
+                    );
+                    assert_eq!(
+                        dot_i8_avx512vnni_with_sum_checked(a_off, b_off, sum_b_off),
+                        want_off,
+                        "avx512vnni_with_sum unaligned len={len}"
+                    );
+                    let ma = &mins[..len];
+                    let mb = &maxs[..len];
+                    let want_min = dot_i8_scalar(ma, ma);
+                    let want_minmax = dot_i8_scalar(ma, mb);
+                    assert_eq!(
+                        dot_i8_avx512vnni_checked(ma, ma),
+                        want_min,
+                        "avx512vnni min*min len={len}"
+                    );
+                    assert_eq!(
+                        dot_i8_avx512vnni_with_sum_checked(ma, ma, sum_i8_simd_prefix(ma)),
+                        want_min,
+                        "avx512vnni_with_sum min*min len={len}"
+                    );
+                    assert_eq!(
+                        dot_i8_avx512vnni_checked(ma, mb),
+                        want_minmax,
+                        "avx512vnni min*max len={len}"
+                    );
+                    assert_eq!(
+                        dot_i8_avx512vnni_with_sum_checked(ma, mb, sum_i8_simd_prefix(mb)),
+                        want_minmax,
+                        "avx512vnni_with_sum min*max len={len}"
+                    );
+                }
+            }
         }
     }
 }

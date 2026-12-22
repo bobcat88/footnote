@@ -41,7 +41,111 @@ pub(crate) use lock::{GraphLock, lock, try_lock_precise};
 pub use lock::{lock_path, precise_lock_path, updating};
 #[cfg(test)]
 use store::GlobalCache;
-pub(crate) use store::Store;
+pub(crate) use store::{PrefetchFactsGuard, PrefetchMacrosGuard, Store};
+
+thread_local! {
+    /// Pre-verified unchanged stamps for the active `sync_locked` call on this thread, scoped by `VerifiedStampsGuard`.
+    static VERIFIED_STAMPS: std::cell::RefCell<Option<(PathBuf, HashMap<String, Seen>)>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+struct VerifiedStampsGuard;
+
+impl VerifiedStampsGuard {
+    fn install(root: &Path, stamps: HashMap<String, Seen>) -> Self {
+        VERIFIED_STAMPS.with(|slot| {
+            *slot.borrow_mut() = (!stamps.is_empty()).then(|| (root.to_path_buf(), stamps));
+        });
+        Self
+    }
+}
+
+impl Drop for VerifiedStampsGuard {
+    fn drop(&mut self) {
+        VERIFIED_STAMPS.with(|slot| {
+            slot.borrow_mut().take();
+        });
+    }
+}
+
+/// Take the pre-verified unchanged stamp map installed by `sync_locked` for `root`, if any.
+pub(crate) fn take_verified_stamps(root: &Path) -> Option<HashMap<String, Seen>> {
+    VERIFIED_STAMPS.with(|slot| {
+        let mut guard = slot.borrow_mut();
+        if guard.as_ref().is_some_and(|(r, _)| r == root) {
+            guard.take().map(|(_, map)| map)
+        } else {
+            None
+        }
+    })
+}
+
+/// Stamps that `check_now` already proved unchanged outside the racy window, confirmed in `old.docs`
+/// (including HLASM marker sniffs) and present in `store`'s facts cache.
+fn verified_unchanged_stamps(
+    old: &Old,
+    before: &Freshness,
+    store: &Store,
+) -> HashMap<String, Seen> {
+    let mut out = HashMap::new();
+    if !before.tracked {
+        return out;
+    }
+    let graph = old.graph.borrow();
+    let Some(c) = graph.as_ref() else {
+        return out;
+    };
+    let Some(racy_from) = stamps_racy_from(c) else {
+        return out;
+    };
+    let moved: HashSet<&str> = before
+        .edited
+        .iter()
+        .chain(&before.added)
+        .chain(&before.missing)
+        .map(String::as_str)
+        .collect();
+    let known_docs: HashSet<&str> = old.docs.iter().map(|(p, ..)| p.as_str()).collect();
+    let Ok(mut q) = c.prepare("SELECT path, size, mtime, sha256 FROM stamps") else {
+        return out;
+    };
+    let Ok(rows) = q.query_map([], |r| {
+        Ok((
+            r.get::<_, String>(0)?,
+            r.get::<_, i64>(1)?,
+            r.get::<_, i64>(2)?,
+            r.get::<_, String>(3)?,
+        ))
+    }) else {
+        return out;
+    };
+    for row in rows.flatten() {
+        let (path, size, mtime, sha) = row;
+        if mtime >= racy_from
+            || moved.contains(path.as_str())
+            || is_input(&path)
+            || !known_docs.contains(path.as_str())
+        {
+            continue;
+        }
+        let Ok(size) = u64::try_from(size) else {
+            continue;
+        };
+        if !store.has_facts(&path, &sha) {
+            continue;
+        }
+        out.insert(
+            path.clone(),
+            Seen {
+                path,
+                size,
+                mtime,
+                sha,
+            },
+        );
+    }
+    out
+}
 
 use crate::ts::{self, Seen};
 use crate::{normalize_rel_path, scip};
@@ -414,21 +518,86 @@ pub(crate) struct DocRow {
     pub digest: String,
 }
 
+/// Owned copy of `Record` so `sync_locked` can hand sync metadata into `crate::write_known`
+/// without changing its signature or reopening `<building>`.
+pub(crate) struct OwnedRecord {
+    pub snapshot: Snapshot,
+    pub seen: Vec<Seen>,
+    pub docs: Vec<DocRow>,
+    pub precise_at: Option<i64>,
+    pub truncated: Option<&'static str>,
+}
+
+thread_local! {
+    static PENDING_RECORD: std::cell::RefCell<Option<(PathBuf, OwnedRecord, Result<()>)>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+struct PendingRecordGuard;
+
+impl PendingRecordGuard {
+    fn install(building: &Path, rec: OwnedRecord) -> Self {
+        PENDING_RECORD.with(|slot| {
+            *slot.borrow_mut() = Some((building.to_path_buf(), rec, Ok(())));
+        });
+        Self
+    }
+
+    fn finish(self) -> Result<OwnedRecord> {
+        let taken = PENDING_RECORD.with(|slot| slot.borrow_mut().take());
+        let (_, rec, res) = taken.context("pending sync record unexpectedly missing")?;
+        res?;
+        Ok(rec)
+    }
+}
+
+impl Drop for PendingRecordGuard {
+    fn drop(&mut self) {
+        PENDING_RECORD.with(|slot| {
+            slot.borrow_mut().take();
+        });
+    }
+}
+
+/// If `sync_locked` installed a pending sync record for `building`, run `record_on_conn` on the open connection.
+pub(crate) fn record_pending_on_conn(building: &Path, c: &mut Connection) -> Result<()> {
+    let taken = PENDING_RECORD.with(|slot| {
+        let mut guard = slot.borrow_mut();
+        if guard.as_ref().is_some_and(|(p, _, _)| p == building) {
+            guard.take()
+        } else {
+            None
+        }
+    });
+    if let Some((path, rec, _)) = taken {
+        let res = record_on_conn(
+            c,
+            &Record {
+                snapshot: &rec.snapshot,
+                seen: &rec.seen,
+                docs: &rec.docs,
+                precise_at: rec.precise_at,
+                truncated: rec.truncated,
+            },
+        );
+        PENDING_RECORD.with(|slot| {
+            *slot.borrow_mut() = Some((path, rec, res));
+        });
+    }
+    Ok(())
+}
+
 /// The sync tables and metadata a build adds to the graph it writes (`building`, before the rename).
 pub(crate) struct Record<'a> {
     pub snapshot: &'a Snapshot,
     pub seen: &'a [Seen],
-    pub docs: Vec<DocRow>,
+    pub docs: &'a [DocRow],
     pub precise_at: Option<i64>,
     /// Why the parser stopped before the end of the file list (`Parsed::truncated`), kept for the `graph` block (#585).
     pub truncated: Option<&'static str>,
 }
 
-pub(crate) fn record(building: &Path, r: &Record) -> Result<()> {
-    let mut c = Connection::open(building)?;
-    c.execute_batch(
-        "PRAGMA synchronous = OFF; PRAGMA journal_mode = OFF; PRAGMA temp_store = MEMORY;",
-    )?;
+pub(crate) fn record_on_conn(c: &mut Connection, r: &Record) -> Result<()> {
     let tx = c.transaction()?;
     tx.execute_batch(
         "CREATE TABLE stamps(path TEXT PRIMARY KEY, size INTEGER NOT NULL, mtime INTEGER NOT NULL, sha256 TEXT NOT NULL);
@@ -436,7 +605,7 @@ pub(crate) fn record(building: &Path, r: &Record) -> Result<()> {
          CREATE TABLE docs(path TEXT PRIMARY KEY, ord INTEGER NOT NULL, kind TEXT NOT NULL, sha256 TEXT NOT NULL,
            digest TEXT NOT NULL);",
     )?;
-    write_stamps(&tx, r.snapshot, r.seen)?;
+    write_stamps_fresh(&tx, r.snapshot, r.seen)?;
     {
         let mut add = tx.prepare("INSERT OR IGNORE INTO docs VALUES(?1, ?2, ?3, ?4, ?5)")?;
         for (i, d) in r.docs.iter().enumerate() {
@@ -482,15 +651,14 @@ fn cpp_state_paths(paths: &[String]) -> Option<bool> {
         .then(|| ts::cpp_plugin::language().is_some())
 }
 
-fn write_stamps(tx: &rusqlite::Transaction, snap: &Snapshot, seen: &[Seen]) -> Result<()> {
+/// Bulk insert stamps into freshly created empty tables on `<building>`.
+fn write_stamps_fresh(tx: &rusqlite::Transaction, snap: &Snapshot, seen: &[Seen]) -> Result<()> {
     if let Some(enabled) = cpp_state(snap) {
         tx.execute(
             "INSERT OR REPLACE INTO meta VALUES('lang_cpp', ?1)",
             [enabled.to_string()],
         )?;
     }
-    tx.execute("DELETE FROM stamps", [])?;
-    tx.execute("DELETE FROM stamp_dirs", [])?;
     let mut add = tx.prepare("INSERT OR REPLACE INTO stamps VALUES(?1, ?2, ?3, ?4)")?;
     for s in seen.iter().chain(&snap.inputs) {
         add.execute(params![
@@ -507,6 +675,71 @@ fn write_stamps(tx: &rusqlite::Transaction, snap: &Snapshot, seen: &[Seen]) -> R
     let mut add = tx.prepare("INSERT OR REPLACE INTO stamp_dirs VALUES(?1, ?2)")?;
     for (d, m) in &snap.dirs {
         add.execute(params![d, m])?;
+    }
+    Ok(())
+}
+
+/// Incrementally update stamps on an existing graph, deleting only removed paths and rewriting only changed rows.
+fn write_stamps(tx: &rusqlite::Transaction, snap: &Snapshot, seen: &[Seen]) -> Result<()> {
+    if let Some(enabled) = cpp_state(snap) {
+        tx.execute(
+            "INSERT OR REPLACE INTO meta VALUES('lang_cpp', ?1)",
+            [enabled.to_string()],
+        )?;
+    }
+    let existing: HashMap<String, (i64, i64, String)> = {
+        let mut q = tx.prepare("SELECT path, size, mtime, sha256 FROM stamps")?;
+        q.query_map([], |r| Ok((r.get(0)?, (r.get(1)?, r.get(2)?, r.get(3)?))))?
+            .collect::<rusqlite::Result<_>>()?
+    };
+    let mut keep: HashSet<&str> = HashSet::with_capacity(seen.len() + snap.inputs.len());
+    {
+        let mut add = tx.prepare("INSERT OR REPLACE INTO stamps VALUES(?1, ?2, ?3, ?4)")?;
+        for s in seen.iter().chain(&snap.inputs) {
+            keep.insert(s.path.as_str());
+            let size = i64::try_from(s.size).unwrap_or(i64::MAX);
+            if existing
+                .get(s.path.as_str())
+                .is_none_or(|&(os, om, ref osha)| os != size || om != s.mtime || osha != &s.sha)
+            {
+                add.execute(params![s.path, size, s.mtime, s.sha])?;
+            }
+        }
+    }
+    {
+        let mut del = tx.prepare("DELETE FROM stamps WHERE path = ?1")?;
+        for p in existing.keys() {
+            if !keep.contains(p.as_str()) {
+                del.execute([p.as_str()])?;
+            }
+        }
+    }
+    tx.execute(
+        "INSERT OR REPLACE INTO meta VALUES('stamped_at', ?1)",
+        [snap.at.to_string()],
+    )?;
+    let existing_dirs: HashMap<String, i64> = {
+        let mut q = tx.prepare("SELECT path, mtime FROM stamp_dirs")?;
+        q.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?
+            .collect::<rusqlite::Result<_>>()?
+    };
+    let mut keep_dirs: HashSet<&str> = HashSet::with_capacity(snap.dirs.len());
+    {
+        let mut add = tx.prepare("INSERT OR REPLACE INTO stamp_dirs VALUES(?1, ?2)")?;
+        for (d, m) in &snap.dirs {
+            keep_dirs.insert(d.as_str());
+            if existing_dirs.get(d.as_str()) != Some(m) {
+                add.execute(params![d, m])?;
+            }
+        }
+    }
+    {
+        let mut del = tx.prepare("DELETE FROM stamp_dirs WHERE path = ?1")?;
+        for d in existing_dirs.keys() {
+            if !keep_dirs.contains(d.as_str()) {
+                del.execute([d.as_str()])?;
+            }
+        }
     }
     Ok(())
 }
@@ -974,7 +1207,9 @@ fn sync_locked(root: &Path, db: &Path, inline: bool, checked: Option<Checked>) -
         snapshot_from_stamps(root, &old, &before).unwrap_or_else(|| Snapshot::take(root))
     });
     let project = crate::project_name(root);
+    let verified = verified_unchanged_stamps(&old, &before, &store);
     let parsed = phase("facts", || {
+        let _verified = VerifiedStampsGuard::install(root, verified);
         ts::index_with(root, &project, snap.all.clone(), &mut store)
     })?;
     let ig = ts::load_footnote_ignore(root);
@@ -1081,9 +1316,6 @@ fn sync_locked(root: &Path, db: &Path, inline: bool, checked: Option<Checked>) -
         .iter()
         .map(|s| (s.path.clone(), s.sha.clone()))
         .collect();
-    let counts = phase("write", || {
-        crate::write_known(&building, root, &docs, &old.origin, &flags, &known)
-    })?;
     let keep: HashSet<(String, String)> = rows
         .iter()
         .filter(|r| r.kind == DocKind::Compiler)
@@ -1094,28 +1326,31 @@ fn sync_locked(root: &Path, db: &Path, inline: bool, checked: Option<Checked>) -
         .filter(|r| r.kind == DocKind::Reparsed)
         .map(|r| r.path.clone())
         .collect();
-    phase("write", || {
-        record(
+    let mut changed_list: Vec<String> = changed.into_iter().map(str::to_string).collect();
+    changed_list.sort_unstable();
+    changed_list.dedup();
+    let (counts, rec) = phase("write", || -> Result<_> {
+        let pending = PendingRecordGuard::install(
             &building,
-            &Record {
-                snapshot: &snap,
-                seen: &parsed.seen,
+            OwnedRecord {
+                snapshot: snap,
+                seen: parsed.seen,
                 docs: rows,
                 precise_at: old.precise_at,
                 truncated: parsed.truncated,
             },
-        )
+        );
+        let counts = crate::write_known(&building, root, &docs, &old.origin, &flags, &known)?;
+        let rec = pending.finish()?;
+        Ok((counts, rec))
     })?;
     phase("replace", || crate::replace_db(&building, db))?;
     guard.disarm();
-    store.commit(&parsed.seen)?;
+    store.commit(&rec.seen)?;
     if old.origin == "compiler" {
         store.retain_compiler(&keep, &reparsed_paths)?;
     }
 
-    let mut changed_list: Vec<&str> = changed;
-    changed_list.sort_unstable();
-    changed_list.dedup();
     let mut out = json!({
         "root": root, "db": db, "sync": "incremental", "origin": old.origin,
         "changed": changed_list.len(),
@@ -1137,6 +1372,7 @@ fn sync_locked(root: &Path, db: &Path, inline: bool, checked: Option<Checked>) -
 fn restamp(db: &Path, snap: &Snapshot, seen: &[Seen]) -> Result<()> {
     let mut c = Connection::open(db)?;
     c.busy_timeout(Duration::from_secs(2))?;
+    c.execute_batch("PRAGMA cache_size = -16000; PRAGMA temp_store = MEMORY;")?;
     let tx = c.transaction()?;
     write_stamps(&tx, snap, seen)?;
     tx.commit()?;

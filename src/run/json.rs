@@ -4,9 +4,17 @@ use super::*;
 /// (`{..., "<k>": [...]}` with 1..=4 candidate arrays) of >= 8 items (> 1 KB) with zero detected secrets
 /// into a schema-preserving summary + distributions + head/tail/anomaly rows (#381, #404).
 /// Returns `None` if criteria do not match (e.g. mixed arrays or unsafe sibling subtrees).
+#[cfg_attr(not(test), allow(dead_code))]
 #[must_use]
 pub fn filter_json_array(raw: &str) -> Option<String> {
-    if raw.len() <= JSON_ARRAY_MIN_BYTES || contains_secrets(raw) {
+    if raw.len() <= JSON_ARRAY_MIN_BYTES {
+        return None;
+    }
+    filter_json_array_with_secret_flag(raw, contains_secrets(raw))
+}
+
+pub(super) fn filter_json_array_with_secret_flag(raw: &str, has_secrets: bool) -> Option<String> {
+    if raw.len() <= JSON_ARRAY_MIN_BYTES || has_secrets {
         return None;
     }
     let trimmed = raw.trim();

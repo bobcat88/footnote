@@ -7,6 +7,7 @@ pub fn filter_output(family: CommandFamily, subcommand: Option<&str>, raw: &str)
     filter_output_inner(family, subcommand, raw, None)
 }
 
+#[cfg_attr(not(test), allow(dead_code))]
 #[must_use]
 pub fn filter_output_for_exit(
     family: CommandFamily,
@@ -17,11 +18,26 @@ pub fn filter_output_for_exit(
     filter_output_inner(family, subcommand, raw, Some(exit_code))
 }
 
+#[cfg_attr(not(test), allow(dead_code))]
 pub(super) fn filter_output_inner(
     family: CommandFamily,
     subcommand: Option<&str>,
     raw: &str,
     exit_code: Option<i32>,
+) -> String {
+    let has_secrets = matches!(family, CommandFamily::JsonArray | CommandFamily::Generic)
+        && raw.len() > JSON_ARRAY_MIN_BYTES
+        && contains_secrets(raw);
+    filter_output_inner_with_secret_flag(family, subcommand, raw, exit_code, has_secrets, true)
+}
+
+pub(super) fn filter_output_inner_with_secret_flag(
+    family: CommandFamily,
+    subcommand: Option<&str>,
+    raw: &str,
+    exit_code: Option<i32>,
+    has_secrets: bool,
+    try_json_array: bool,
 ) -> String {
     match family {
         CommandFamily::CargoTest => filter_cargo_test(raw),
@@ -32,11 +48,16 @@ pub(super) fn filter_output_inner(
         CommandFamily::Git => filter_git(subcommand, raw),
         CommandFamily::Search => filter_search(raw),
         CommandFamily::Linter => filter_linter(raw),
-        CommandFamily::JsonArray => filter_json_array(raw).unwrap_or_else(|| filter_generic(raw)),
+        CommandFamily::JsonArray => (try_json_array && !has_secrets)
+            .then(|| filter_json_array_with_secret_flag(raw, false))
+            .flatten()
+            .unwrap_or_else(|| filter_generic(raw)),
         CommandFamily::Listing => filter_listing(raw, subcommand == Some("time")),
-        CommandFamily::Generic => filter_json_array(raw)
+        CommandFamily::Generic => (try_json_array && !has_secrets)
+            .then(|| filter_json_array_with_secret_flag(raw, false))
+            .flatten()
             .or_else(|| filter_tabular(raw))
-            .or_else(|| filter_structured_config(raw))
+            .or_else(|| filter_structured_config_with_secret_flag(raw, has_secrets))
             .unwrap_or_else(|| filter_generic(raw)),
     }
 }

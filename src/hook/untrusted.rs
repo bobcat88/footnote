@@ -35,9 +35,8 @@ pub(super) fn bounded_scan_from(len: u64, saved: u64) -> u64 {
     }
 }
 
-/// The prompt size and last assistant timestamp from the tail of a Claude Code or Antigravity session file.
-/// Only the tail is read, and only numbers/timestamps are kept.
-pub(super) fn transcript_tail(transcript: &Path) -> Option<TranscriptTail> {
+/// Reads up to the last 512 KiB of a transcript file.
+pub(super) fn read_transcript_tail_bytes(transcript: &Path) -> Option<Vec<u8>> {
     use std::io::{Seek, SeekFrom};
     let mut f = fs::File::open(transcript).ok()?;
     let len = f.metadata().ok()?.len();
@@ -45,6 +44,14 @@ pub(super) fn transcript_tail(transcript: &Path) -> Option<TranscriptTail> {
         .ok()?;
     let mut buf = Vec::new();
     f.read_to_end(&mut buf).ok()?;
+    Some(buf)
+}
+
+/// The prompt size and last assistant timestamp from the tail of a Claude Code or Antigravity session file.
+/// Only the tail is read, and only numbers/timestamps are kept.
+#[cfg(test)]
+pub(super) fn transcript_tail(transcript: &Path) -> Option<TranscriptTail> {
+    let buf = read_transcript_tail_bytes(transcript)?;
     transcript_tail_in(&buf)
 }
 
@@ -104,6 +111,11 @@ pub(super) fn transcript_model(transcript: &Path) -> Option<String> {
         .ok()?;
     let mut buf = Vec::new();
     f.read_to_end(&mut buf).ok()?;
+    transcript_model_in(&buf)
+}
+
+/// Extract the newest model identifier from an already-loaded transcript tail buffer (#953).
+pub(super) fn transcript_model_in(buf: &[u8]) -> Option<String> {
     let finder = memchr::memmem::Finder::new(b"\"model\"");
     buf.split(|&b| b == b'\n').rev().find_map(|line| {
         finder.find(line)?;

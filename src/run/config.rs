@@ -2,9 +2,20 @@ use super::*;
 
 /// Lossless-preserving structured configuration compactor for multi-document YAML (`---`),
 /// INI/TOML sections, and large single-document YAML (#405). Fails closed on code, diffs, and secrets.
+#[cfg_attr(not(test), allow(dead_code))]
 #[must_use]
 pub fn filter_structured_config(raw: &str) -> Option<String> {
-    if raw.len() <= JSON_ARRAY_MIN_BYTES || contains_secrets(raw) {
+    if raw.len() <= JSON_ARRAY_MIN_BYTES {
+        return None;
+    }
+    filter_structured_config_with_secret_flag(raw, contains_secrets(raw))
+}
+
+pub(super) fn filter_structured_config_with_secret_flag(
+    raw: &str,
+    has_secrets: bool,
+) -> Option<String> {
+    if raw.len() <= JSON_ARRAY_MIN_BYTES || has_secrets {
         return None;
     }
     let trimmed_start = raw.trim_start();

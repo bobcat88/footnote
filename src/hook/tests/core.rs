@@ -1,5 +1,6 @@
 use super::super::{budget::*, daemon::*, delivery::*, git::*, pre_tool::*, untrusted::*};
 use super::*;
+use crate::hook::untrusted::transcript_tail;
 use std::process::Command;
 
 /// A `git status` larger than the pipe's buffer used to block git until the 5-second timeout and come back empty: a

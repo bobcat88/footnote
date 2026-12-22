@@ -376,3 +376,118 @@ fn preview_index_refuses_symlink_or_junction_root() {
         "unexpected error: {err}"
     );
 }
+
+#[test]
+fn code_db_summary_meta_matches_full_scan_and_handles_edge_cases() {
+    let t = tempfile::tempdir().unwrap();
+    let state = t.path().join("state");
+    let repo = t.path().join("repo");
+    fs::create_dir_all(&state).unwrap();
+    fs::create_dir_all(repo.join("src")).unwrap();
+    fs::create_dir_all(state.join("code")).unwrap();
+
+    let code_db = write_test_code_db(
+        &state,
+        &repo,
+        Some("compiler"),
+        &["src/lib.rs", "src/api/mod.rs", "tests/it.rs"],
+        4,
+    );
+    let conn = rusqlite::Connection::open(&code_db).unwrap();
+    // Add a 'module' symbol so the full scan must exclude it.
+    conn.execute(
+        "INSERT INTO symbols(id, scip, name, kind, signature, file_id, line, end_line) VALUES (99, 'scip-mod', 'm', 'module', 'mod m', 1, 1, 1)",
+        [],
+    )
+    .unwrap();
+
+    // 1. Fallback path (no summary_version in meta).
+    let (fb_origin, fb_files, fb_blocks, fb_symbols) =
+        match probe_code_graph_status(&state, &repo, &repo) {
+            CodeGraphStatus::Present(s) => (s.origin, s.files, s.blocks, s.symbols),
+            _ => panic!("expected Present from fallback scan"),
+        };
+    assert_eq!(fb_origin, "compiler");
+    assert_eq!(fb_files, 3);
+    assert_eq!(fb_blocks, 3);
+    assert_eq!(fb_symbols, 4);
+
+    // 2. Cached path (summary_version = '1' with exact matching counts).
+    conn.execute_batch(
+        "INSERT INTO meta(key, value) VALUES
+            ('summary_version', '1'),
+            ('summary_files', '3'),
+            ('summary_blocks', '3'),
+            ('summary_symbols', '4');",
+    )
+    .unwrap();
+    let (c_origin, c_files, c_blocks, c_symbols) =
+        match probe_code_graph_status(&state, &repo, &repo) {
+            CodeGraphStatus::Present(s) => (s.origin, s.files, s.blocks, s.symbols),
+            _ => panic!("expected Present from cached summary"),
+        };
+    assert_eq!(
+        (c_origin, c_files, c_blocks, c_symbols),
+        (fb_origin, fb_files, fb_blocks, fb_symbols)
+    );
+
+    // 3. Invalid/unrecognized summary_version falls back cleanly to full scan.
+    conn.execute(
+        "UPDATE meta SET value = '0' WHERE key = 'summary_version'",
+        [],
+    )
+    .unwrap();
+    conn.execute(
+        "UPDATE meta SET value = '999' WHERE key = 'summary_files'",
+        [],
+    )
+    .unwrap();
+    match probe_code_graph_status(&state, &repo, &repo) {
+        CodeGraphStatus::Present(s) => {
+            assert_eq!(s.files, 3);
+            assert_eq!(s.blocks, 3);
+            assert_eq!(s.symbols, 4);
+        }
+        _ => panic!("expected fallback Present when summary_version != '1'"),
+    }
+
+    // 4. Cached path with summary_version = '1' does NOT scan `symbols`.
+    conn.execute(
+        "UPDATE meta SET value = '1' WHERE key = 'summary_version'",
+        [],
+    )
+    .unwrap();
+    conn.execute(
+        "UPDATE meta SET value = '3' WHERE key = 'summary_files'",
+        [],
+    )
+    .unwrap();
+    conn.execute_batch("DROP TABLE symbols;").unwrap();
+    match probe_code_graph_status(&state, &repo, &repo) {
+        CodeGraphStatus::Present(s) => {
+            assert_eq!(s.origin, "compiler");
+            assert_eq!(s.files, 3);
+            assert_eq!(s.blocks, 3);
+            assert_eq!(s.symbols, 4);
+        }
+        _ => panic!("expected cached Present without reading symbols table"),
+    }
+
+    // 5. summary_files = '0' returns Empty while `files` is readable.
+    conn.execute(
+        "UPDATE meta SET value = '0' WHERE key = 'summary_files'",
+        [],
+    )
+    .unwrap();
+    assert!(matches!(
+        probe_code_graph_status(&state, &repo, &repo),
+        CodeGraphStatus::Empty
+    ));
+
+    // 6. Missing/unreadable `files` table returns Inaccessible even with summary_version = '1'.
+    conn.execute_batch("DROP TABLE files;").unwrap();
+    assert!(matches!(
+        probe_code_graph_status(&state, &repo, &repo),
+        CodeGraphStatus::Inaccessible(_)
+    ));
+}

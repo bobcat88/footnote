@@ -10,7 +10,10 @@
 // left untouched in this slice (#742), so non-test lib builds do not yet call into it.
 #![cfg_attr(not(test), allow(dead_code))]
 
-use super::super::quant::{blob_i8, dot_i8, quantize_query, validate_vector_blob};
+use super::super::quant::{
+    blob_i8, dot_kernel, dot_query_vnni_kernel, quantize_query, sum_i8_simd_prefix,
+    validate_vector_blob,
+};
 use super::super::{chunk_vector_signature, record_signature};
 use super::state::{
     corpus_rebuild_fingerprint, has_embedding_state_table, invalidate_needs_rebuild_clean,
@@ -722,6 +725,8 @@ fn evaluate_queries(
         let scale = validate_vector_blob(blob, dim)?;
         decoded.push((*id, scale, blob_i8(blob)));
     }
+    let dot = dot_kernel();
+    let vnni_query_dot = dot_query_vnni_kernel();
 
     for q in queries {
         let qv = if use_baseline_query {
@@ -757,10 +762,15 @@ fn evaluate_queries(
         if q_scale == 0.0 {
             bail!("held-out query '{}' has zero norm", q.query_id);
         }
+        let sum_qi_simd = vnni_query_dot.map_or(0, |_| sum_i8_simd_prefix(&qi));
         let mut ranked: Vec<(i64, f64)> = decoded
             .iter()
             .map(|(id, row_scale, row_i8)| {
-                let score = (dot_i8(&qi, row_i8) as f64) * (*row_scale as f64) * (q_scale as f64);
+                let d = match vnni_query_dot {
+                    Some(vnni) => vnni(row_i8, &qi, sum_qi_simd),
+                    None => dot(row_i8, &qi),
+                };
+                let score = (d as f64) * (*row_scale as f64) * (q_scale as f64);
                 (*id, score)
             })
             .collect();

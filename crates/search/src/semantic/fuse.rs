@@ -1,7 +1,10 @@
 //! Dense scores from the resident matrices or the lexical shortlist, and their fusion with BM25.
 use super::cache::{Matrix, Verified};
+#[cfg(target_arch = "x86_64")]
+use super::quant::has_avx512vnni;
 use super::quant::{
-    blob_i8, check_blob, dot_kernel, dot_query_vnni_kernel, quantize_query, sum_i8_simd_prefix,
+    blob_i8, check_blob, dot_i8, dot_i8_scalar, dot_kernel, dot_query_vnni_kernel, quantize_query,
+    sum_i8_simd_prefix,
 };
 use super::{PARALLEL_SCAN_MAX_THREADS, PARALLEL_SCAN_THRESHOLD};
 use anyhow::{Result, bail};
@@ -9,6 +12,994 @@ use rusqlite::Connection;
 use rustc_hash::FxHashMap;
 use std::path::PathBuf;
 use std::sync::Arc;
+
+/// Batch scorer for a contiguous range of `mi == 0` rows inside a single `#[target_feature]` entry (#962).
+type BatchRowScoreFn = fn(&[i8], usize, &[f32], &[i8], f32, &mut [f32], &[bool]);
+
+fn batch_row_score_kernel() -> BatchRowScoreFn {
+    static KERNEL: std::sync::OnceLock<BatchRowScoreFn> = std::sync::OnceLock::new();
+    *KERNEL.get_or_init(|| {
+        #[cfg(target_arch = "x86_64")]
+        {
+            if has_avx512vnni() {
+                return score_contiguous_rows_avx512vnni_dispatch;
+            }
+            if std::arch::is_x86_feature_detected!("avxvnni") {
+                return score_contiguous_rows_vnni_dispatch;
+            }
+            if std::arch::is_x86_feature_detected!("avx2") {
+                return score_contiguous_rows_avx2_dispatch;
+            }
+        }
+        #[cfg(target_arch = "aarch64")]
+        {
+            if std::arch::is_aarch64_feature_detected!("dotprod") {
+                return score_contiguous_rows_dotprod_dispatch;
+            }
+            return score_contiguous_rows_neon_dispatch;
+        }
+        #[cfg(not(target_arch = "aarch64"))]
+        score_contiguous_rows_scalar
+    })
+}
+
+#[cfg(target_arch = "x86_64")]
+fn score_contiguous_rows_avx512vnni_dispatch(
+    q: &[i8],
+    dim: usize,
+    scales: &[f32],
+    qi: &[i8],
+    q_scale: f32,
+    out: &mut [f32],
+    valid: &[bool],
+) {
+    // SAFETY: only handed out by `batch_row_score_kernel` after `has_avx512vnni()` succeeded.
+    unsafe { score_contiguous_rows_avx512vnni(q, dim, scales, qi, q_scale, out, valid) }
+}
+
+#[cfg(target_arch = "x86_64")]
+fn score_contiguous_rows_vnni_dispatch(
+    q: &[i8],
+    dim: usize,
+    scales: &[f32],
+    qi: &[i8],
+    q_scale: f32,
+    out: &mut [f32],
+    valid: &[bool],
+) {
+    // SAFETY: only handed out by `batch_row_score_kernel` after `is_x86_feature_detected!("avxvnni")` succeeded.
+    unsafe { score_contiguous_rows_vnni(q, dim, scales, qi, q_scale, out, valid) }
+}
+
+#[cfg(target_arch = "x86_64")]
+fn score_contiguous_rows_avx2_dispatch(
+    q: &[i8],
+    dim: usize,
+    scales: &[f32],
+    qi: &[i8],
+    q_scale: f32,
+    out: &mut [f32],
+    valid: &[bool],
+) {
+    // SAFETY: only handed out by `batch_row_score_kernel` after `is_x86_feature_detected!("avx2")` succeeded.
+    unsafe { score_contiguous_rows_avx2(q, dim, scales, qi, q_scale, out, valid) }
+}
+
+#[cfg(target_arch = "aarch64")]
+fn score_contiguous_rows_dotprod_dispatch(
+    q: &[i8],
+    dim: usize,
+    scales: &[f32],
+    qi: &[i8],
+    q_scale: f32,
+    out: &mut [f32],
+    valid: &[bool],
+) {
+    // SAFETY: only handed out by `batch_row_score_kernel` after `is_aarch64_feature_detected!("dotprod")` succeeded.
+    unsafe { score_contiguous_rows_dotprod(q, dim, scales, qi, q_scale, out, valid) }
+}
+
+#[cfg(target_arch = "aarch64")]
+fn score_contiguous_rows_neon_dispatch(
+    q: &[i8],
+    dim: usize,
+    scales: &[f32],
+    qi: &[i8],
+    q_scale: f32,
+    out: &mut [f32],
+    valid: &[bool],
+) {
+    // SAFETY: baseline AArch64 always includes NEON.
+    unsafe { score_contiguous_rows_neon(q, dim, scales, qi, q_scale, out, valid) }
+}
+
+#[cfg_attr(target_arch = "aarch64", allow(dead_code))]
+fn score_contiguous_rows_scalar(
+    q: &[i8],
+    dim: usize,
+    scales: &[f32],
+    qi: &[i8],
+    q_scale: f32,
+    out: &mut [f32],
+    valid: &[bool],
+) {
+    let rows = scales.len().min(out.len()).min(valid.len());
+    if rows == 0 {
+        return;
+    }
+    assert_eq!(qi.len(), dim);
+    assert!(rows.checked_mul(dim).is_some_and(|need| q.len() >= need));
+    for r in 0..rows {
+        if !valid[r] {
+            continue;
+        }
+        let row = &q[r * dim..(r + 1) * dim];
+        let d = dot_i8_scalar(row, qi);
+        out[r] = (d as f32) * (scales[r] * q_scale);
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2")]
+unsafe fn score_contiguous_rows_avx2(
+    q: &[i8],
+    dim: usize,
+    scales: &[f32],
+    qi: &[i8],
+    q_scale: f32,
+    out: &mut [f32],
+    valid: &[bool],
+) {
+    use std::arch::x86_64::{
+        __m128i, __m256i, _mm_add_epi32, _mm_cvtsi128_si32, _mm_loadu_si128, _mm_shuffle_epi32,
+        _mm_unpackhi_epi64, _mm256_add_epi32, _mm256_castsi256_si128, _mm256_cvtepi8_epi16,
+        _mm256_extracti128_si256, _mm256_madd_epi16, _mm256_setzero_si256,
+    };
+
+    #[target_feature(enable = "avx2")]
+    #[inline]
+    unsafe fn hsum256_i32(v: __m256i) -> i32 {
+        let sum128 = _mm_add_epi32(_mm256_castsi256_si128(v), _mm256_extracti128_si256::<1>(v));
+        let sum64 = _mm_add_epi32(sum128, _mm_unpackhi_epi64(sum128, sum128));
+        let sum32 = _mm_add_epi32(sum64, _mm_shuffle_epi32::<0x01>(sum64));
+        _mm_cvtsi128_si32(sum32)
+    }
+
+    let rows = scales.len().min(out.len()).min(valid.len());
+    if rows == 0 {
+        return;
+    }
+    assert_eq!(qi.len(), dim);
+    assert!(rows.checked_mul(dim).is_some_and(|need| q.len() >= need));
+
+    let q_ptr = q.as_ptr();
+    let qi_ptr = qi.as_ptr();
+    let mut r = 0usize;
+
+    while r + 4 <= rows {
+        if valid[r] && valid[r + 1] && valid[r + 2] && valid[r + 3] {
+            // SAFETY: `r + 4 <= rows` and `q.len() >= rows * dim`, so all four row pointers have `dim` readable bytes.
+            let (p0, p1, p2, p3) = unsafe {
+                (
+                    q_ptr.add(r * dim),
+                    q_ptr.add((r + 1) * dim),
+                    q_ptr.add((r + 2) * dim),
+                    q_ptr.add((r + 3) * dim),
+                )
+            };
+            let mut acc0 = _mm256_setzero_si256();
+            let mut acc1 = _mm256_setzero_si256();
+            let mut acc2 = _mm256_setzero_si256();
+            let mut acc3 = _mm256_setzero_si256();
+            let mut i = 0usize;
+
+            while i + 16 <= dim {
+                // SAFETY: `i + 16 <= dim` ensures 16 bytes are in-bounds for `qi` and all four rows.
+                let (vb, va0, va1, va2, va3) = unsafe {
+                    (
+                        _mm_loadu_si128(qi_ptr.add(i) as *const __m128i),
+                        _mm_loadu_si128(p0.add(i) as *const __m128i),
+                        _mm_loadu_si128(p1.add(i) as *const __m128i),
+                        _mm_loadu_si128(p2.add(i) as *const __m128i),
+                        _mm_loadu_si128(p3.add(i) as *const __m128i),
+                    )
+                };
+                let vb16 = _mm256_cvtepi8_epi16(vb);
+                acc0 = _mm256_add_epi32(acc0, _mm256_madd_epi16(_mm256_cvtepi8_epi16(va0), vb16));
+                acc1 = _mm256_add_epi32(acc1, _mm256_madd_epi16(_mm256_cvtepi8_epi16(va1), vb16));
+                acc2 = _mm256_add_epi32(acc2, _mm256_madd_epi16(_mm256_cvtepi8_epi16(va2), vb16));
+                acc3 = _mm256_add_epi32(acc3, _mm256_madd_epi16(_mm256_cvtepi8_epi16(va3), vb16));
+                i += 16;
+            }
+
+            // SAFETY: called inside `#[target_feature(enable = "avx2")]` function.
+            let (mut d0, mut d1, mut d2, mut d3) = unsafe {
+                (
+                    hsum256_i32(acc0),
+                    hsum256_i32(acc1),
+                    hsum256_i32(acc2),
+                    hsum256_i32(acc3),
+                )
+            };
+            while i < dim {
+                // SAFETY: `i < dim`, so all four row offsets and `qi_ptr.add(i)` are in-bounds.
+                let b = unsafe { *qi_ptr.add(i) as i32 };
+                // SAFETY: `i < dim`, in-bounds for `p0..p3`.
+                unsafe {
+                    d0 += (*p0.add(i) as i32) * b;
+                    d1 += (*p1.add(i) as i32) * b;
+                    d2 += (*p2.add(i) as i32) * b;
+                    d3 += (*p3.add(i) as i32) * b;
+                }
+                i += 1;
+            }
+            out[r] = (d0 as f32) * (scales[r] * q_scale);
+            out[r + 1] = (d1 as f32) * (scales[r + 1] * q_scale);
+            out[r + 2] = (d2 as f32) * (scales[r + 2] * q_scale);
+            out[r + 3] = (d3 as f32) * (scales[r + 3] * q_scale);
+            r += 4;
+            continue;
+        }
+
+        let end = r + 4;
+        while r < end {
+            if valid[r] {
+                // SAFETY: `r < rows` and `q.len() >= rows * dim`.
+                let p = unsafe { q_ptr.add(r * dim) };
+                let mut acc0 = _mm256_setzero_si256();
+                let mut acc1 = _mm256_setzero_si256();
+                let mut i = 0usize;
+                while i + 32 <= dim {
+                    // SAFETY: `i + 32 <= dim` ensures 32 bytes are in-bounds.
+                    let (va0, vb0, va1, vb1) = unsafe {
+                        (
+                            _mm_loadu_si128(p.add(i) as *const __m128i),
+                            _mm_loadu_si128(qi_ptr.add(i) as *const __m128i),
+                            _mm_loadu_si128(p.add(i + 16) as *const __m128i),
+                            _mm_loadu_si128(qi_ptr.add(i + 16) as *const __m128i),
+                        )
+                    };
+                    acc0 = _mm256_add_epi32(
+                        acc0,
+                        _mm256_madd_epi16(_mm256_cvtepi8_epi16(va0), _mm256_cvtepi8_epi16(vb0)),
+                    );
+                    acc1 = _mm256_add_epi32(
+                        acc1,
+                        _mm256_madd_epi16(_mm256_cvtepi8_epi16(va1), _mm256_cvtepi8_epi16(vb1)),
+                    );
+                    i += 32;
+                }
+                let mut acc = _mm256_add_epi32(acc0, acc1);
+                while i + 16 <= dim {
+                    // SAFETY: `i + 16 <= dim` ensures 16 bytes are in-bounds.
+                    let (va, vb) = unsafe {
+                        (
+                            _mm_loadu_si128(p.add(i) as *const __m128i),
+                            _mm_loadu_si128(qi_ptr.add(i) as *const __m128i),
+                        )
+                    };
+                    acc = _mm256_add_epi32(
+                        acc,
+                        _mm256_madd_epi16(_mm256_cvtepi8_epi16(va), _mm256_cvtepi8_epi16(vb)),
+                    );
+                    i += 16;
+                }
+                // SAFETY: called inside `#[target_feature(enable = "avx2")]` function.
+                let mut d = unsafe { hsum256_i32(acc) };
+                while i < dim {
+                    // SAFETY: `i < dim`.
+                    d += unsafe { (*p.add(i) as i32) * (*qi_ptr.add(i) as i32) };
+                    i += 1;
+                }
+                out[r] = (d as f32) * (scales[r] * q_scale);
+            }
+            r += 1;
+        }
+    }
+
+    while r < rows {
+        if valid[r] {
+            // SAFETY: `r < rows` and `q.len() >= rows * dim`.
+            let p = unsafe { q_ptr.add(r * dim) };
+            let mut acc0 = _mm256_setzero_si256();
+            let mut acc1 = _mm256_setzero_si256();
+            let mut i = 0usize;
+            while i + 32 <= dim {
+                // SAFETY: `i + 32 <= dim` ensures 32 bytes are in-bounds.
+                let (va0, vb0, va1, vb1) = unsafe {
+                    (
+                        _mm_loadu_si128(p.add(i) as *const __m128i),
+                        _mm_loadu_si128(qi_ptr.add(i) as *const __m128i),
+                        _mm_loadu_si128(p.add(i + 16) as *const __m128i),
+                        _mm_loadu_si128(qi_ptr.add(i + 16) as *const __m128i),
+                    )
+                };
+                acc0 = _mm256_add_epi32(
+                    acc0,
+                    _mm256_madd_epi16(_mm256_cvtepi8_epi16(va0), _mm256_cvtepi8_epi16(vb0)),
+                );
+                acc1 = _mm256_add_epi32(
+                    acc1,
+                    _mm256_madd_epi16(_mm256_cvtepi8_epi16(va1), _mm256_cvtepi8_epi16(vb1)),
+                );
+                i += 32;
+            }
+            let mut acc = _mm256_add_epi32(acc0, acc1);
+            while i + 16 <= dim {
+                // SAFETY: `i + 16 <= dim` ensures 16 bytes are in-bounds.
+                let (va, vb) = unsafe {
+                    (
+                        _mm_loadu_si128(p.add(i) as *const __m128i),
+                        _mm_loadu_si128(qi_ptr.add(i) as *const __m128i),
+                    )
+                };
+                acc = _mm256_add_epi32(
+                    acc,
+                    _mm256_madd_epi16(_mm256_cvtepi8_epi16(va), _mm256_cvtepi8_epi16(vb)),
+                );
+                i += 16;
+            }
+            // SAFETY: called inside `#[target_feature(enable = "avx2")]` function.
+            let mut d = unsafe { hsum256_i32(acc) };
+            while i < dim {
+                // SAFETY: `i < dim`.
+                d += unsafe { (*p.add(i) as i32) * (*qi_ptr.add(i) as i32) };
+                i += 1;
+            }
+            out[r] = (d as f32) * (scales[r] * q_scale);
+        }
+        r += 1;
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx2,avxvnni")]
+unsafe fn score_contiguous_rows_vnni(
+    q: &[i8],
+    dim: usize,
+    scales: &[f32],
+    qi: &[i8],
+    q_scale: f32,
+    out: &mut [f32],
+    valid: &[bool],
+) {
+    use std::arch::x86_64::{
+        __m256i, _mm_add_epi32, _mm_cvtsi128_si32, _mm_shuffle_epi32, _mm_unpackhi_epi64,
+        _mm256_add_epi32, _mm256_castsi256_si128, _mm256_dpbusd_avx_epi32,
+        _mm256_extracti128_si256, _mm256_loadu_si256, _mm256_set1_epi8, _mm256_setzero_si256,
+        _mm256_xor_si256,
+    };
+
+    #[target_feature(enable = "avx2")]
+    #[inline]
+    unsafe fn hsum256_i32(v: __m256i) -> i32 {
+        let sum128 = _mm_add_epi32(_mm256_castsi256_si128(v), _mm256_extracti128_si256::<1>(v));
+        let sum64 = _mm_add_epi32(sum128, _mm_unpackhi_epi64(sum128, sum128));
+        let sum32 = _mm_add_epi32(sum64, _mm_shuffle_epi32::<0x01>(sum64));
+        _mm_cvtsi128_si32(sum32)
+    }
+
+    let rows = scales.len().min(out.len()).min(valid.len());
+    if rows == 0 {
+        return;
+    }
+    assert_eq!(qi.len(), dim);
+    assert!(rows.checked_mul(dim).is_some_and(|need| q.len() >= need));
+
+    let q_ptr = q.as_ptr();
+    let qi_ptr = qi.as_ptr();
+    let bias = _mm256_set1_epi8(i8::MIN);
+    let sum_qi_bias = sum_i8_simd_prefix(qi).wrapping_shl(7);
+    let mut r = 0usize;
+
+    while r + 4 <= rows {
+        if valid[r] && valid[r + 1] && valid[r + 2] && valid[r + 3] {
+            // SAFETY: `r + 4 <= rows` and `q.len() >= rows * dim`, so all four rows have `dim` bytes.
+            let (p0, p1, p2, p3) = unsafe {
+                (
+                    q_ptr.add(r * dim),
+                    q_ptr.add((r + 1) * dim),
+                    q_ptr.add((r + 2) * dim),
+                    q_ptr.add((r + 3) * dim),
+                )
+            };
+            let mut dot0 = _mm256_setzero_si256();
+            let mut dot1 = _mm256_setzero_si256();
+            let mut dot2 = _mm256_setzero_si256();
+            let mut dot3 = _mm256_setzero_si256();
+            let mut i = 0usize;
+
+            while i + 32 <= dim {
+                // SAFETY: `i + 32 <= dim` ensures 32 bytes are in-bounds for `qi` and all four rows.
+                let (vb, va0, va1, va2, va3) = unsafe {
+                    (
+                        _mm256_loadu_si256(qi_ptr.add(i) as *const __m256i),
+                        _mm256_loadu_si256(p0.add(i) as *const __m256i),
+                        _mm256_loadu_si256(p1.add(i) as *const __m256i),
+                        _mm256_loadu_si256(p2.add(i) as *const __m256i),
+                        _mm256_loadu_si256(p3.add(i) as *const __m256i),
+                    )
+                };
+                dot0 = _mm256_dpbusd_avx_epi32(dot0, _mm256_xor_si256(va0, bias), vb);
+                dot1 = _mm256_dpbusd_avx_epi32(dot1, _mm256_xor_si256(va1, bias), vb);
+                dot2 = _mm256_dpbusd_avx_epi32(dot2, _mm256_xor_si256(va2, bias), vb);
+                dot3 = _mm256_dpbusd_avx_epi32(dot3, _mm256_xor_si256(va3, bias), vb);
+                i += 32;
+            }
+
+            // SAFETY: called inside `#[target_feature(enable = "avx2,avxvnni")]` function.
+            let (mut d0, mut d1, mut d2, mut d3) = unsafe {
+                (
+                    hsum256_i32(dot0).wrapping_sub(sum_qi_bias),
+                    hsum256_i32(dot1).wrapping_sub(sum_qi_bias),
+                    hsum256_i32(dot2).wrapping_sub(sum_qi_bias),
+                    hsum256_i32(dot3).wrapping_sub(sum_qi_bias),
+                )
+            };
+            while i < dim {
+                // SAFETY: `i < dim`.
+                let b = unsafe { *qi_ptr.add(i) as i32 };
+                // SAFETY: `i < dim`, in-bounds for `p0..p3`.
+                unsafe {
+                    d0 += (*p0.add(i) as i32) * b;
+                    d1 += (*p1.add(i) as i32) * b;
+                    d2 += (*p2.add(i) as i32) * b;
+                    d3 += (*p3.add(i) as i32) * b;
+                }
+                i += 1;
+            }
+            out[r] = (d0 as f32) * (scales[r] * q_scale);
+            out[r + 1] = (d1 as f32) * (scales[r + 1] * q_scale);
+            out[r + 2] = (d2 as f32) * (scales[r + 2] * q_scale);
+            out[r + 3] = (d3 as f32) * (scales[r + 3] * q_scale);
+            r += 4;
+            continue;
+        }
+
+        let end = r + 4;
+        while r < end {
+            if valid[r] {
+                // SAFETY: `r < rows` and `q.len() >= rows * dim`.
+                let p = unsafe { q_ptr.add(r * dim) };
+                let mut dot0 = _mm256_setzero_si256();
+                let mut dot1 = _mm256_setzero_si256();
+                let mut i = 0usize;
+                while i + 64 <= dim {
+                    // SAFETY: `i + 64 <= dim` ensures 64 bytes are in-bounds.
+                    let (va0, vb0, va1, vb1) = unsafe {
+                        (
+                            _mm256_loadu_si256(p.add(i) as *const __m256i),
+                            _mm256_loadu_si256(qi_ptr.add(i) as *const __m256i),
+                            _mm256_loadu_si256(p.add(i + 32) as *const __m256i),
+                            _mm256_loadu_si256(qi_ptr.add(i + 32) as *const __m256i),
+                        )
+                    };
+                    dot0 = _mm256_dpbusd_avx_epi32(dot0, _mm256_xor_si256(va0, bias), vb0);
+                    dot1 = _mm256_dpbusd_avx_epi32(dot1, _mm256_xor_si256(va1, bias), vb1);
+                    i += 64;
+                }
+                while i + 32 <= dim {
+                    // SAFETY: `i + 32 <= dim` ensures 32 bytes are in-bounds.
+                    let (va, vb) = unsafe {
+                        (
+                            _mm256_loadu_si256(p.add(i) as *const __m256i),
+                            _mm256_loadu_si256(qi_ptr.add(i) as *const __m256i),
+                        )
+                    };
+                    dot0 = _mm256_dpbusd_avx_epi32(dot0, _mm256_xor_si256(va, bias), vb);
+                    i += 32;
+                }
+                // SAFETY: called inside `#[target_feature(enable = "avx2,avxvnni")]` function.
+                let mut d =
+                    unsafe { hsum256_i32(_mm256_add_epi32(dot0, dot1)) }.wrapping_sub(sum_qi_bias);
+                while i < dim {
+                    // SAFETY: `i < dim`.
+                    d += unsafe { (*p.add(i) as i32) * (*qi_ptr.add(i) as i32) };
+                    i += 1;
+                }
+                out[r] = (d as f32) * (scales[r] * q_scale);
+            }
+            r += 1;
+        }
+    }
+
+    while r < rows {
+        if valid[r] {
+            // SAFETY: `r < rows` and `q.len() >= rows * dim`.
+            let p = unsafe { q_ptr.add(r * dim) };
+            let mut dot0 = _mm256_setzero_si256();
+            let mut dot1 = _mm256_setzero_si256();
+            let mut i = 0usize;
+            while i + 64 <= dim {
+                // SAFETY: `i + 64 <= dim` ensures 64 bytes are in-bounds.
+                let (va0, vb0, va1, vb1) = unsafe {
+                    (
+                        _mm256_loadu_si256(p.add(i) as *const __m256i),
+                        _mm256_loadu_si256(qi_ptr.add(i) as *const __m256i),
+                        _mm256_loadu_si256(p.add(i + 32) as *const __m256i),
+                        _mm256_loadu_si256(qi_ptr.add(i + 32) as *const __m256i),
+                    )
+                };
+                dot0 = _mm256_dpbusd_avx_epi32(dot0, _mm256_xor_si256(va0, bias), vb0);
+                dot1 = _mm256_dpbusd_avx_epi32(dot1, _mm256_xor_si256(va1, bias), vb1);
+                i += 64;
+            }
+            while i + 32 <= dim {
+                // SAFETY: `i + 32 <= dim` ensures 32 bytes are in-bounds.
+                let (va, vb) = unsafe {
+                    (
+                        _mm256_loadu_si256(p.add(i) as *const __m256i),
+                        _mm256_loadu_si256(qi_ptr.add(i) as *const __m256i),
+                    )
+                };
+                dot0 = _mm256_dpbusd_avx_epi32(dot0, _mm256_xor_si256(va, bias), vb);
+                i += 32;
+            }
+            // SAFETY: called inside `#[target_feature(enable = "avx2,avxvnni")]` function.
+            let mut d =
+                unsafe { hsum256_i32(_mm256_add_epi32(dot0, dot1)) }.wrapping_sub(sum_qi_bias);
+            while i < dim {
+                // SAFETY: `i < dim`.
+                d += unsafe { (*p.add(i) as i32) * (*qi_ptr.add(i) as i32) };
+                i += 1;
+            }
+            out[r] = (d as f32) * (scales[r] * q_scale);
+        }
+        r += 1;
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "avx512vnni,avx512vl,avx512bw")]
+unsafe fn score_contiguous_rows_avx512vnni(
+    q: &[i8],
+    dim: usize,
+    scales: &[f32],
+    qi: &[i8],
+    q_scale: f32,
+    out: &mut [f32],
+    valid: &[bool],
+) {
+    use std::arch::x86_64::{
+        __m256i, __m512i, _mm_add_epi32, _mm_cvtsi128_si32, _mm_shuffle_epi32, _mm_unpackhi_epi64,
+        _mm256_add_epi32, _mm256_castsi256_si128, _mm256_dpbusd_epi32, _mm256_extracti128_si256,
+        _mm256_loadu_si256, _mm256_xor_si256, _mm512_add_epi32, _mm512_castsi512_si256,
+        _mm512_dpbusd_epi32, _mm512_extracti64x4_epi64, _mm512_loadu_si512, _mm512_set1_epi8,
+        _mm512_setzero_si512, _mm512_xor_si512,
+    };
+
+    #[target_feature(enable = "avx512f")]
+    #[inline]
+    unsafe fn fold512_to_256(v: __m512i) -> __m256i {
+        _mm256_add_epi32(_mm512_castsi512_si256(v), _mm512_extracti64x4_epi64::<1>(v))
+    }
+
+    #[target_feature(enable = "avx2")]
+    #[inline]
+    unsafe fn hsum256_i32(v: __m256i) -> i32 {
+        let sum128 = _mm_add_epi32(_mm256_castsi256_si128(v), _mm256_extracti128_si256::<1>(v));
+        let sum64 = _mm_add_epi32(sum128, _mm_unpackhi_epi64(sum128, sum128));
+        let sum32 = _mm_add_epi32(sum64, _mm_shuffle_epi32::<0x01>(sum64));
+        _mm_cvtsi128_si32(sum32)
+    }
+
+    let rows = scales.len().min(out.len()).min(valid.len());
+    if rows == 0 {
+        return;
+    }
+    assert_eq!(qi.len(), dim);
+    assert!(rows.checked_mul(dim).is_some_and(|need| q.len() >= need));
+
+    let q_ptr = q.as_ptr();
+    let qi_ptr = qi.as_ptr();
+    let bias512 = _mm512_set1_epi8(i8::MIN);
+    let bias256 = _mm512_castsi512_si256(bias512);
+    let sum_qi_bias = sum_i8_simd_prefix(qi).wrapping_shl(7);
+    let mut r = 0usize;
+
+    while r + 4 <= rows {
+        if valid[r] && valid[r + 1] && valid[r + 2] && valid[r + 3] {
+            // SAFETY: `r + 4 <= rows` and `q.len() >= rows * dim`, so all four rows have `dim` bytes.
+            let (p0, p1, p2, p3) = unsafe {
+                (
+                    q_ptr.add(r * dim),
+                    q_ptr.add((r + 1) * dim),
+                    q_ptr.add((r + 2) * dim),
+                    q_ptr.add((r + 3) * dim),
+                )
+            };
+            let mut dot0 = _mm512_setzero_si512();
+            let mut dot1 = _mm512_setzero_si512();
+            let mut dot2 = _mm512_setzero_si512();
+            let mut dot3 = _mm512_setzero_si512();
+            let mut i = 0usize;
+
+            while i + 64 <= dim {
+                // SAFETY: `i + 64 <= dim` ensures 64 bytes are in-bounds for `qi` and all four rows.
+                let (vb, va0, va1, va2, va3) = unsafe {
+                    (
+                        _mm512_loadu_si512(qi_ptr.add(i).cast()),
+                        _mm512_loadu_si512(p0.add(i).cast()),
+                        _mm512_loadu_si512(p1.add(i).cast()),
+                        _mm512_loadu_si512(p2.add(i).cast()),
+                        _mm512_loadu_si512(p3.add(i).cast()),
+                    )
+                };
+                dot0 = _mm512_dpbusd_epi32(dot0, _mm512_xor_si512(va0, bias512), vb);
+                dot1 = _mm512_dpbusd_epi32(dot1, _mm512_xor_si512(va1, bias512), vb);
+                dot2 = _mm512_dpbusd_epi32(dot2, _mm512_xor_si512(va2, bias512), vb);
+                dot3 = _mm512_dpbusd_epi32(dot3, _mm512_xor_si512(va3, bias512), vb);
+                i += 64;
+            }
+
+            // SAFETY: called inside `#[target_feature(enable = "avx512vnni,avx512vl,avx512bw")]` function.
+            let (mut d256_0, mut d256_1, mut d256_2, mut d256_3) = unsafe {
+                (
+                    fold512_to_256(dot0),
+                    fold512_to_256(dot1),
+                    fold512_to_256(dot2),
+                    fold512_to_256(dot3),
+                )
+            };
+            if i + 32 <= dim {
+                // SAFETY: `i + 32 <= dim` ensures 32 bytes are in-bounds for `qi` and all four rows.
+                let (vb, va0, va1, va2, va3) = unsafe {
+                    (
+                        _mm256_loadu_si256(qi_ptr.add(i) as *const __m256i),
+                        _mm256_loadu_si256(p0.add(i) as *const __m256i),
+                        _mm256_loadu_si256(p1.add(i) as *const __m256i),
+                        _mm256_loadu_si256(p2.add(i) as *const __m256i),
+                        _mm256_loadu_si256(p3.add(i) as *const __m256i),
+                    )
+                };
+                d256_0 = _mm256_dpbusd_epi32(d256_0, _mm256_xor_si256(va0, bias256), vb);
+                d256_1 = _mm256_dpbusd_epi32(d256_1, _mm256_xor_si256(va1, bias256), vb);
+                d256_2 = _mm256_dpbusd_epi32(d256_2, _mm256_xor_si256(va2, bias256), vb);
+                d256_3 = _mm256_dpbusd_epi32(d256_3, _mm256_xor_si256(va3, bias256), vb);
+                i += 32;
+            }
+
+            // SAFETY: called inside `#[target_feature(enable = "avx512vnni,avx512vl,avx512bw")]` function.
+            let (mut d0, mut d1, mut d2, mut d3) = unsafe {
+                (
+                    hsum256_i32(d256_0).wrapping_sub(sum_qi_bias),
+                    hsum256_i32(d256_1).wrapping_sub(sum_qi_bias),
+                    hsum256_i32(d256_2).wrapping_sub(sum_qi_bias),
+                    hsum256_i32(d256_3).wrapping_sub(sum_qi_bias),
+                )
+            };
+            while i < dim {
+                // SAFETY: `i < dim`.
+                let b = unsafe { *qi_ptr.add(i) as i32 };
+                // SAFETY: `i < dim`, in-bounds for `p0..p3`.
+                unsafe {
+                    d0 += (*p0.add(i) as i32) * b;
+                    d1 += (*p1.add(i) as i32) * b;
+                    d2 += (*p2.add(i) as i32) * b;
+                    d3 += (*p3.add(i) as i32) * b;
+                }
+                i += 1;
+            }
+            out[r] = (d0 as f32) * (scales[r] * q_scale);
+            out[r + 1] = (d1 as f32) * (scales[r + 1] * q_scale);
+            out[r + 2] = (d2 as f32) * (scales[r + 2] * q_scale);
+            out[r + 3] = (d3 as f32) * (scales[r + 3] * q_scale);
+            r += 4;
+            continue;
+        }
+
+        let end = r + 4;
+        while r < end {
+            if valid[r] {
+                // SAFETY: `r < rows` and `q.len() >= rows * dim`.
+                let p = unsafe { q_ptr.add(r * dim) };
+                let mut dot0 = _mm512_setzero_si512();
+                let mut dot1 = _mm512_setzero_si512();
+                let mut i = 0usize;
+                while i + 128 <= dim {
+                    // SAFETY: `i + 128 <= dim` ensures 128 bytes are in-bounds.
+                    let (va0, vb0, va1, vb1) = unsafe {
+                        (
+                            _mm512_loadu_si512(p.add(i).cast()),
+                            _mm512_loadu_si512(qi_ptr.add(i).cast()),
+                            _mm512_loadu_si512(p.add(i + 64).cast()),
+                            _mm512_loadu_si512(qi_ptr.add(i + 64).cast()),
+                        )
+                    };
+                    dot0 = _mm512_dpbusd_epi32(dot0, _mm512_xor_si512(va0, bias512), vb0);
+                    dot1 = _mm512_dpbusd_epi32(dot1, _mm512_xor_si512(va1, bias512), vb1);
+                    i += 128;
+                }
+                while i + 64 <= dim {
+                    // SAFETY: `i + 64 <= dim` ensures 64 bytes are in-bounds.
+                    let (va, vb) = unsafe {
+                        (
+                            _mm512_loadu_si512(p.add(i).cast()),
+                            _mm512_loadu_si512(qi_ptr.add(i).cast()),
+                        )
+                    };
+                    dot0 = _mm512_dpbusd_epi32(dot0, _mm512_xor_si512(va, bias512), vb);
+                    i += 64;
+                }
+                // SAFETY: called inside `#[target_feature(enable = "avx512vnni,avx512vl,avx512bw")]` function.
+                let mut d256 = unsafe { fold512_to_256(_mm512_add_epi32(dot0, dot1)) };
+                if i + 32 <= dim {
+                    // SAFETY: `i + 32 <= dim` ensures 32 bytes are in-bounds.
+                    let (va, vb) = unsafe {
+                        (
+                            _mm256_loadu_si256(p.add(i) as *const __m256i),
+                            _mm256_loadu_si256(qi_ptr.add(i) as *const __m256i),
+                        )
+                    };
+                    d256 = _mm256_dpbusd_epi32(d256, _mm256_xor_si256(va, bias256), vb);
+                    i += 32;
+                }
+                // SAFETY: called inside `#[target_feature(enable = "avx512vnni,avx512vl,avx512bw")]` function.
+                let mut d = unsafe { hsum256_i32(d256) }.wrapping_sub(sum_qi_bias);
+                while i < dim {
+                    // SAFETY: `i < dim`.
+                    d += unsafe { (*p.add(i) as i32) * (*qi_ptr.add(i) as i32) };
+                    i += 1;
+                }
+                out[r] = (d as f32) * (scales[r] * q_scale);
+            }
+            r += 1;
+        }
+    }
+
+    while r < rows {
+        if valid[r] {
+            // SAFETY: `r < rows` and `q.len() >= rows * dim`.
+            let p = unsafe { q_ptr.add(r * dim) };
+            let mut dot0 = _mm512_setzero_si512();
+            let mut dot1 = _mm512_setzero_si512();
+            let mut i = 0usize;
+            while i + 128 <= dim {
+                // SAFETY: `i + 128 <= dim` ensures 128 bytes are in-bounds.
+                let (va0, vb0, va1, vb1) = unsafe {
+                    (
+                        _mm512_loadu_si512(p.add(i).cast()),
+                        _mm512_loadu_si512(qi_ptr.add(i).cast()),
+                        _mm512_loadu_si512(p.add(i + 64).cast()),
+                        _mm512_loadu_si512(qi_ptr.add(i + 64).cast()),
+                    )
+                };
+                dot0 = _mm512_dpbusd_epi32(dot0, _mm512_xor_si512(va0, bias512), vb0);
+                dot1 = _mm512_dpbusd_epi32(dot1, _mm512_xor_si512(va1, bias512), vb1);
+                i += 128;
+            }
+            while i + 64 <= dim {
+                // SAFETY: `i + 64 <= dim` ensures 64 bytes are in-bounds.
+                let (va, vb) = unsafe {
+                    (
+                        _mm512_loadu_si512(p.add(i).cast()),
+                        _mm512_loadu_si512(qi_ptr.add(i).cast()),
+                    )
+                };
+                dot0 = _mm512_dpbusd_epi32(dot0, _mm512_xor_si512(va, bias512), vb);
+                i += 64;
+            }
+            // SAFETY: called inside `#[target_feature(enable = "avx512vnni,avx512vl,avx512bw")]` function.
+            let mut d256 = unsafe { fold512_to_256(_mm512_add_epi32(dot0, dot1)) };
+            if i + 32 <= dim {
+                // SAFETY: `i + 32 <= dim` ensures 32 bytes are in-bounds.
+                let (va, vb) = unsafe {
+                    (
+                        _mm256_loadu_si256(p.add(i) as *const __m256i),
+                        _mm256_loadu_si256(qi_ptr.add(i) as *const __m256i),
+                    )
+                };
+                d256 = _mm256_dpbusd_epi32(d256, _mm256_xor_si256(va, bias256), vb);
+                i += 32;
+            }
+            // SAFETY: called inside `#[target_feature(enable = "avx512vnni,avx512vl,avx512bw")]` function.
+            let mut d = unsafe { hsum256_i32(d256) }.wrapping_sub(sum_qi_bias);
+            while i < dim {
+                // SAFETY: `i < dim`.
+                d += unsafe { (*p.add(i) as i32) * (*qi_ptr.add(i) as i32) };
+                i += 1;
+            }
+            out[r] = (d as f32) * (scales[r] * q_scale);
+        }
+        r += 1;
+    }
+}
+
+#[cfg(target_arch = "aarch64")]
+#[target_feature(enable = "dotprod")]
+unsafe fn score_contiguous_rows_dotprod(
+    q: &[i8],
+    dim: usize,
+    scales: &[f32],
+    qi: &[i8],
+    q_scale: f32,
+    out: &mut [f32],
+    valid: &[bool],
+) {
+    use std::arch::aarch64::*;
+
+    let rows = scales.len().min(out.len()).min(valid.len());
+    if rows == 0 {
+        return;
+    }
+    assert_eq!(qi.len(), dim);
+    assert!(rows.checked_mul(dim).is_some_and(|need| q.len() >= need));
+
+    let q_ptr = q.as_ptr();
+    let qi_ptr = qi.as_ptr();
+    let mut r = 0usize;
+
+    while r + 4 <= rows {
+        if valid[r] && valid[r + 1] && valid[r + 2] && valid[r + 3] {
+            // SAFETY: `r + 4 <= rows` and `q.len() >= rows * dim`.
+            let (p0, p1, p2, p3) = unsafe {
+                (
+                    q_ptr.add(r * dim),
+                    q_ptr.add((r + 1) * dim),
+                    q_ptr.add((r + 2) * dim),
+                    q_ptr.add((r + 3) * dim),
+                )
+            };
+            let mut acc0 = vdupq_n_s32(0);
+            let mut acc1 = vdupq_n_s32(0);
+            let mut acc2 = vdupq_n_s32(0);
+            let mut acc3 = vdupq_n_s32(0);
+            let mut i = 0usize;
+            while i + 16 <= dim {
+                // SAFETY: `i + 16 <= dim` ensures 16 bytes are in-bounds for `qi` and all four rows.
+                let (vb, va0, va1, va2, va3) = unsafe {
+                    (
+                        vld1q_s8(qi_ptr.add(i)),
+                        vld1q_s8(p0.add(i)),
+                        vld1q_s8(p1.add(i)),
+                        vld1q_s8(p2.add(i)),
+                        vld1q_s8(p3.add(i)),
+                    )
+                };
+                acc0 = vdotq_s32(acc0, va0, vb);
+                acc1 = vdotq_s32(acc1, va1, vb);
+                acc2 = vdotq_s32(acc2, va2, vb);
+                acc3 = vdotq_s32(acc3, va3, vb);
+                i += 16;
+            }
+            let mut d0 = vaddvq_s32(acc0);
+            let mut d1 = vaddvq_s32(acc1);
+            let mut d2 = vaddvq_s32(acc2);
+            let mut d3 = vaddvq_s32(acc3);
+            while i < dim {
+                // SAFETY: `i < dim`.
+                let b = unsafe { *qi_ptr.add(i) as i32 };
+                // SAFETY: `i < dim`, in-bounds for `p0..p3`.
+                unsafe {
+                    d0 += (*p0.add(i) as i32) * b;
+                    d1 += (*p1.add(i) as i32) * b;
+                    d2 += (*p2.add(i) as i32) * b;
+                    d3 += (*p3.add(i) as i32) * b;
+                }
+                i += 1;
+            }
+            out[r] = (d0 as f32) * (scales[r] * q_scale);
+            out[r + 1] = (d1 as f32) * (scales[r + 1] * q_scale);
+            out[r + 2] = (d2 as f32) * (scales[r + 2] * q_scale);
+            out[r + 3] = (d3 as f32) * (scales[r + 3] * q_scale);
+            r += 4;
+            continue;
+        }
+        let end = r + 4;
+        while r < end {
+            if valid[r] {
+                // SAFETY: `r < rows` and `q.len() >= rows * dim`.
+                let p = unsafe { q_ptr.add(r * dim) };
+                let mut acc = vdupq_n_s32(0);
+                let mut i = 0usize;
+                while i + 16 <= dim {
+                    // SAFETY: `i + 16 <= dim`.
+                    let (va, vb) = unsafe { (vld1q_s8(p.add(i)), vld1q_s8(qi_ptr.add(i))) };
+                    acc = vdotq_s32(acc, va, vb);
+                    i += 16;
+                }
+                let mut d = vaddvq_s32(acc);
+                while i < dim {
+                    // SAFETY: `i < dim`.
+                    d += unsafe { (*p.add(i) as i32) * (*qi_ptr.add(i) as i32) };
+                    i += 1;
+                }
+                out[r] = (d as f32) * (scales[r] * q_scale);
+            }
+            r += 1;
+        }
+    }
+
+    while r < rows {
+        if valid[r] {
+            // SAFETY: `r < rows` and `q.len() >= rows * dim`.
+            let p = unsafe { q_ptr.add(r * dim) };
+            let mut acc = vdupq_n_s32(0);
+            let mut i = 0usize;
+            while i + 16 <= dim {
+                // SAFETY: `i + 16 <= dim`.
+                let (va, vb) = unsafe { (vld1q_s8(p.add(i)), vld1q_s8(qi_ptr.add(i))) };
+                acc = vdotq_s32(acc, va, vb);
+                i += 16;
+            }
+            let mut d = vaddvq_s32(acc);
+            while i < dim {
+                // SAFETY: `i < dim`.
+                d += unsafe { (*p.add(i) as i32) * (*qi_ptr.add(i) as i32) };
+                i += 1;
+            }
+            out[r] = (d as f32) * (scales[r] * q_scale);
+        }
+        r += 1;
+    }
+}
+
+#[cfg(target_arch = "aarch64")]
+#[target_feature(enable = "neon")]
+unsafe fn score_contiguous_rows_neon(
+    q: &[i8],
+    dim: usize,
+    scales: &[f32],
+    qi: &[i8],
+    q_scale: f32,
+    out: &mut [f32],
+    valid: &[bool],
+) {
+    use std::arch::aarch64::*;
+
+    let rows = scales.len().min(out.len()).min(valid.len());
+    if rows == 0 {
+        return;
+    }
+    assert_eq!(qi.len(), dim);
+    assert!(rows.checked_mul(dim).is_some_and(|need| q.len() >= need));
+
+    let q_ptr = q.as_ptr();
+    let qi_ptr = qi.as_ptr();
+    let mut r = 0usize;
+
+    while r < rows {
+        if valid[r] {
+            // SAFETY: `r < rows` and `q.len() >= rows * dim`.
+            let p = unsafe { q_ptr.add(r * dim) };
+            let mut acc0 = vdupq_n_s32(0);
+            let mut acc1 = vdupq_n_s32(0);
+            let mut i = 0usize;
+            while i + 32 <= dim {
+                // SAFETY: `i + 32 <= dim`.
+                let (va0, vb0, va1, vb1) = unsafe {
+                    (
+                        vld1q_s8(p.add(i)),
+                        vld1q_s8(qi_ptr.add(i)),
+                        vld1q_s8(p.add(i + 16)),
+                        vld1q_s8(qi_ptr.add(i + 16)),
+                    )
+                };
+                acc0 = vpadalq_s16(acc0, vmull_s8(vget_low_s8(va0), vget_low_s8(vb0)));
+                acc0 = vpadalq_s16(acc0, vmull_s8(vget_high_s8(va0), vget_high_s8(vb0)));
+                acc1 = vpadalq_s16(acc1, vmull_s8(vget_low_s8(va1), vget_low_s8(vb1)));
+                acc1 = vpadalq_s16(acc1, vmull_s8(vget_high_s8(va1), vget_high_s8(vb1)));
+                i += 32;
+            }
+            let mut acc = vaddq_s32(acc0, acc1);
+            while i + 16 <= dim {
+                // SAFETY: `i + 16 <= dim`.
+                let (va, vb) = unsafe { (vld1q_s8(p.add(i)), vld1q_s8(qi_ptr.add(i))) };
+                acc = vpadalq_s16(acc, vmull_s8(vget_low_s8(va), vget_low_s8(vb)));
+                acc = vpadalq_s16(acc, vmull_s8(vget_high_s8(va), vget_high_s8(vb)));
+                i += 16;
+            }
+            let mut d = vaddvq_s32(acc);
+            while i < dim {
+                // SAFETY: `i < dim`.
+                d += unsafe { (*p.add(i) as i32) * (*qi_ptr.add(i) as i32) };
+                i += 1;
+            }
+            out[r] = (d as f32) * (scales[r] * q_scale);
+        }
+        r += 1;
+    }
+}
 
 /// The shortlist vector lookup: parameters are `model`, `kind`, and a JSON array of ids.
 pub(super) fn prepare_shortlist(c: &Connection) -> Result<rusqlite::CachedStatement<'_>> {
@@ -210,8 +1201,15 @@ impl Dense {
         } else {
             1
         };
-        let vnni_query_dot = if std::ptr::fn_addr_eq(dot, dot_kernel()) {
+        let use_default_kernel = std::ptr::fn_addr_eq(dot, dot_kernel())
+            || std::ptr::fn_addr_eq(dot, dot_i8 as fn(&[i8], &[i8]) -> i32);
+        let vnni_query_dot = if use_default_kernel {
             dot_query_vnni_kernel()
+        } else {
+            None
+        };
+        let batch_row_score = if use_default_kernel {
+            Some(batch_row_score_kernel())
         } else {
             None
         };
@@ -224,6 +1222,22 @@ impl Dense {
             // and binary_search fallback if an out-of-order synthetic matrix is passed in tests (#206).
             let cursor_mode = mi > 0 && base_keys_sorted && m.keys.windows(2).all(|w| w[0] < w[1]);
             let score_range = |start: usize, v_chunk: &mut [f32], valid_chunk: &mut [bool]| {
+                if mi == 0
+                    && m.dim == qi.len()
+                    && let Some(score_batch) = batch_row_score
+                {
+                    let end = start + v_chunk.len();
+                    score_batch(
+                        &m.q[start * m.dim..end * m.dim],
+                        m.dim,
+                        &m.scale[start..end],
+                        &qi,
+                        q_scale,
+                        v_chunk,
+                        valid_chunk,
+                    );
+                    return;
+                }
                 let mut cursor: Option<usize> = None;
                 for (offset, (out, ok)) in
                     v_chunk.iter_mut().zip(valid_chunk.iter_mut()).enumerate()
@@ -2073,5 +3087,73 @@ mod tests {
         assert!(fetched.get(&(0, 1)).is_none());
         assert!(!direct.meta.keys().contains(&(0, 1)));
         assert!(!fetched.meta.keys().contains(&(0, 1)));
+    }
+
+    #[test]
+    fn batch_row_score_kernels_match_scalar_bit_exact() {
+        let mut state = 0x517c_c1b7_2722_0a95u64;
+        let mut rnd_i8 = || -> i8 {
+            state = state
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            (state >> 56) as i8
+        };
+
+        let mut kernels: Vec<(&str, BatchRowScoreFn)> = vec![
+            ("dispatched", batch_row_score_kernel()),
+            ("scalar", score_contiguous_rows_scalar),
+        ];
+        #[cfg(target_arch = "x86_64")]
+        {
+            if std::arch::is_x86_feature_detected!("avx2") {
+                kernels.push(("avx2", score_contiguous_rows_avx2_dispatch));
+            }
+            if std::arch::is_x86_feature_detected!("avxvnni") {
+                kernels.push(("avxvnni", score_contiguous_rows_vnni_dispatch));
+            }
+            if has_avx512vnni() {
+                kernels.push(("avx512vnni", score_contiguous_rows_avx512vnni_dispatch));
+            }
+        }
+        #[cfg(target_arch = "aarch64")]
+        {
+            kernels.push(("neon", score_contiguous_rows_neon_dispatch));
+            if std::arch::is_aarch64_feature_detected!("dotprod") {
+                kernels.push(("dotprod", score_contiguous_rows_dotprod_dispatch));
+            }
+        }
+
+        // Empty matrix (`rows == 0, dim == 0`) with non-empty `qi` must safely no-op.
+        let qi_empty_mat = vec![1i8; 384];
+        for (name, kernel) in &kernels {
+            let mut got = Vec::new();
+            kernel(&[], 0, &[], &qi_empty_mat, 1.0, &mut got, &[]);
+            assert!(got.is_empty(), "empty matrix failed for {name}");
+        }
+
+        for &dim in &[0usize, 1, 15, 16, 31, 32, 33, 63, 64, 65, 96, 128, 384, 768] {
+            for &rows in &[0usize, 1, 3, 4, 7, 13] {
+                let q: Vec<i8> = (0..rows * dim).map(|_| rnd_i8()).collect();
+                let qi: Vec<i8> = (0..dim).map(|_| rnd_i8()).collect();
+                let scales: Vec<f32> = (0..rows).map(|r| 0.005 + (r as f32) * 0.0003).collect();
+                let valid: Vec<bool> = (0..rows).map(|r| r % 5 != 2).collect();
+                let q_scale = 0.0079f32;
+
+                let mut expected = vec![f32::NAN; rows];
+                score_contiguous_rows_scalar(&q, dim, &scales, &qi, q_scale, &mut expected, &valid);
+
+                for (name, kernel) in &kernels {
+                    let mut got = vec![f32::NAN; rows];
+                    kernel(&q, dim, &scales, &qi, q_scale, &mut got, &valid);
+                    for r in 0..rows {
+                        assert_eq!(
+                            got[r].to_bits(),
+                            expected[r].to_bits(),
+                            "batch mismatch for {name} dim={dim} rows={rows} row={r}"
+                        );
+                    }
+                }
+            }
+        }
     }
 }

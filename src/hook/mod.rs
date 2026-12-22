@@ -37,7 +37,7 @@ use self::delivery::{
 };
 use self::git::{
     Repo, changed_hint, fix_commits_since, handoff_context_of_repo, primary_root_of_repo,
-    project_of_repo, read_repo, stop_git_status,
+    project_of_repo, read_repo, stop_git_status_for_repo,
 };
 pub(crate) use self::git::{handoff_context_of, handoff_key};
 #[cfg(feature = "code")]
@@ -45,8 +45,8 @@ use self::post_tool::code_sync_after_tool_with_settings;
 use self::post_tool::{BRANCH_CUE_LIMIT, collect_branch_cue_candidates, handle_post_tool_failure};
 use self::pre_tool::handle_pre_tool_use;
 use self::untrusted::{
-    bounded_scan_from, idle_handoff_minutes_hit, read_transcript_from, scan_skills_in,
-    transcript_model, transcript_tail, transcript_tail_in,
+    bounded_scan_from, idle_handoff_minutes_hit, read_transcript_from, read_transcript_tail_bytes,
+    scan_skills_in, transcript_model, transcript_model_in, transcript_tail_in,
 };
 #[cfg(feature = "library")]
 use self::untrusted::{scan_untrusted_transcript_in, watch_skills};
@@ -991,11 +991,12 @@ fn handle_event_with_env(
         observed,
     };
     let mut pending_handoff = None;
+    let mut cached_model: Option<Option<String>> = None;
     let out = match e.name.as_str() {
         "SessionStart" => handle_session_start_with_handoff(cx, &mut pending_handoff)?,
         "UserPromptSubmit" | "PreInvocation" => {
             // The prompt handler commits and saves the session itself.
-            let out = handle_prompt_submit(cx)?;
+            let out = handle_prompt_submit_with_model(cx, &mut cached_model)?;
             session_saved = true;
             out
         }
@@ -1042,6 +1043,7 @@ fn handle_event_with_env(
                 &project,
                 st.skill_edit_asked,
                 st.subagent,
+                cached_model,
                 out,
             ));
         }
@@ -1052,6 +1054,7 @@ fn handle_event_with_env(
             &project,
             st.skill_edit_asked,
             st.subagent,
+            cached_model,
             out,
         ));
     }
@@ -1068,6 +1071,7 @@ fn deliver_queued_request(
     project: &str,
     skill_edit_asked: bool,
     subagent: bool,
+    cached_model: Option<Option<String>>,
     mut out: Option<Value>,
 ) -> Option<Value> {
     if subagent {
@@ -1079,11 +1083,14 @@ fn deliver_queued_request(
         "SessionStart" | "UserPromptSubmit" | "PreInvocation"
     );
     let session_model = || {
-        (!e.model.is_empty()).then(|| e.model.clone()).or_else(|| {
-            (!e.transcript.is_empty())
-                .then(|| transcript_model(Path::new(&e.transcript)))
-                .flatten()
-        })
+        (!e.model.is_empty())
+            .then(|| e.model.clone())
+            .or_else(|| match cached_model {
+                Some(m) => m,
+                None => (!e.transcript.is_empty())
+                    .then(|| transcript_model(Path::new(&e.transcript)))
+                    .flatten(),
+            })
     };
     if (starts_turn || (ends_turn && skill_edit_asked && out.is_some()))
         && !matches!(project, "" | "global" | "personal")
@@ -1489,7 +1496,16 @@ fn push_startup_pack(
 
 /// `UserPromptSubmit` and `PreInvocation`: counts the turn and gives the branch cue, recalled memories, skills and
 /// notices. Commits the delivery sync and saves the session itself, so the caller must not save it again.
+#[cfg(test)]
 fn handle_prompt_submit(cx: EventCtx<'_>) -> Result<Option<Value>> {
+    let mut cached_model = None;
+    handle_prompt_submit_with_model(cx, &mut cached_model)
+}
+
+fn handle_prompt_submit_with_model(
+    cx: EventCtx<'_>,
+    cached_model: &mut Option<Option<String>>,
+) -> Result<Option<Value>> {
     let EventCtx {
         env,
         st,
@@ -1535,8 +1551,17 @@ fn handle_prompt_submit(cx: EventCtx<'_>) -> Result<Option<Value>> {
         st.turns = st.turns.saturating_add(1);
         st.embed |= trimmed_prompt.to_lowercase().starts_with("/remember");
         let tail = (!e.transcript.is_empty())
-            .then(|| transcript_tail(Path::new(&e.transcript)))
-            .flatten();
+            .then(|| read_transcript_tail_bytes(Path::new(&e.transcript)))
+            .flatten()
+            .and_then(|buf| {
+                if e.model.is_empty()
+                    && !st.subagent
+                    && !matches!(env.project, "" | "global" | "personal")
+                {
+                    *cached_model = Some(transcript_model_in(&buf));
+                }
+                transcript_tail_in(&buf)
+            });
         let push_ctx = PushOrPullContext::from_session(st.turns, tail.map(|t| t.tokens));
         if !st.handoff_asked
             && let Some(tail) = tail
@@ -1991,6 +2016,7 @@ fn handle_stop(cx: EventCtx<'_>) -> Result<Option<Value>> {
         state,
         s,
         e,
+        repo,
         project,
         dir,
         session_id,
@@ -2153,7 +2179,10 @@ fn handle_stop(cx: EventCtx<'_>) -> Result<Option<Value>> {
             .replace("{tokens}", &format!("{}k", tokens / 1000))
             .replace("{today}", &today)
             .replace("{project}", project)
-            + &changed_hint(&stop_git_status(&e.cwd).unwrap_or_default(), &st.touched);
+            + &changed_hint(
+                &stop_git_status_for_repo(&e.cwd, repo).unwrap_or_default(),
+                &st.touched,
+            );
         out = Some(stop_ask(e, reason));
     } else if let Some((idle_min, tokens)) = idle_handoff {
         // Resumed after 1h cache expiry with a large context (#379): hand off before paying repeated cold cache writes.
@@ -2166,7 +2195,10 @@ fn handle_stop(cx: EventCtx<'_>) -> Result<Option<Value>> {
             .replace("{tokens}", &format!("{}k", tokens / 1000))
             .replace("{today}", &today)
             .replace("{project}", project)
-            + &changed_hint(&stop_git_status(&e.cwd).unwrap_or_default(), &st.touched);
+            + &changed_hint(
+                &stop_git_status_for_repo(&e.cwd, repo).unwrap_or_default(),
+                &st.touched,
+            );
         out = Some(stop_ask(e, reason));
     } else if let Some(w) = (s.skill_rewrite && !st.skill_edit_asked)
         .then(|| st.skill_watch.iter().find(|w| w.read && w.failed))
@@ -2243,7 +2275,10 @@ fn handle_stop(cx: EventCtx<'_>) -> Result<Option<Value>> {
         let reason = SAVE
             .replace("{today}", &today)
             .replace("{project}", project)
-            + &changed_hint(&stop_git_status(&e.cwd).unwrap_or_default(), &st.touched);
+            + &changed_hint(
+                &stop_git_status_for_repo(&e.cwd, repo).unwrap_or_default(),
+                &st.touched,
+            );
         out = Some(stop_ask(e, reason));
     } else {
         st.turn_prompt_hash = None;

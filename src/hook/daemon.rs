@@ -4,7 +4,7 @@ use serde_json::{Value, json};
 use std::{
     fs,
     io::Read,
-    path::Path,
+    path::{Path, PathBuf},
     process::Command,
     sync::{
         OnceLock,
@@ -96,6 +96,118 @@ pub(super) enum DaemonProbe<T> {
     Stalled,
 }
 
+fn unix_now_ms() -> u64 {
+    let ms = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_millis();
+    u64::try_from(ms).unwrap_or(u64::MAX)
+}
+
+fn corpus_db_key(db: &Path) -> String {
+    let absolute = std::path::absolute(db).unwrap_or_else(|_| db.to_owned());
+    let canonical = absolute
+        .parent()
+        .and_then(|parent| {
+            parent.ancestors().find_map(|dir| {
+                let base = fs::canonicalize(dir).ok()?;
+                Some(base.join(absolute.strip_prefix(dir).ok()?))
+            })
+        })
+        .unwrap_or(absolute);
+    let digest = footnote_core::hash(canonical.to_string_lossy().as_bytes());
+    digest.get(..16).unwrap_or(&digest).to_string()
+}
+
+pub(super) fn backoff_path(state: &Path, db: &Path) -> PathBuf {
+    state
+        .join("memory-hook")
+        .join("daemon-backoff")
+        .join(corpus_db_key(db))
+}
+
+fn read_backoff_until(path: &Path, unix_now: u64) -> u64 {
+    let Ok(meta) = fs::symlink_metadata(path) else {
+        return 0;
+    };
+    if !meta.is_file()
+        || footnote_core::is_link_meta(&meta)
+        || footnote_core::no_links(path).is_err()
+    {
+        return 0;
+    }
+    if meta.len() > 32 {
+        let _ = fs::remove_file(path);
+        return 0;
+    }
+    let Ok(text) = fs::read_to_string(path) else {
+        return 0;
+    };
+    let Ok(deadline) = text.trim().parse::<u64>() else {
+        let _ = fs::remove_file(path);
+        return 0;
+    };
+    if deadline <= unix_now || deadline > unix_now.saturating_add(DAEMON_STALL_BACKOFF_MS) {
+        let _ = fs::remove_file(path);
+        return 0;
+    }
+    deadline
+}
+
+fn write_backoff_until(path: &Path, deadline_ms: u64) {
+    if footnote_core::no_links(path).is_err() {
+        return;
+    }
+    if let Some(parent) = path.parent()
+        && crate::state::ensure_private_dir(parent).is_err()
+    {
+        return;
+    }
+    let _ = crate::atomic::write_bytes_atomic(path, deadline_ms.to_string().as_bytes());
+}
+
+fn clear_backoff(path: &Path) {
+    let Ok(meta) = fs::symlink_metadata(path) else {
+        return;
+    };
+    if meta.is_file()
+        && !footnote_core::is_link_meta(&meta)
+        && footnote_core::no_links(path).is_ok()
+    {
+        let _ = fs::remove_file(path);
+    }
+}
+
+fn record_probe_outcome<T>(
+    outcome: std::result::Result<Option<Result<T>>, std::sync::mpsc::RecvTimeoutError>,
+    backoff_file: Option<&Path>,
+    skip_until_ms: &AtomicU64,
+    mono_now_ms: u64,
+    unix_now: u64,
+) -> DaemonProbe<T> {
+    match outcome {
+        Ok(Some(Ok(v))) => {
+            skip_until_ms.store(0, Ordering::Relaxed);
+            if let Some(bp) = backoff_file {
+                clear_backoff(bp);
+            }
+            DaemonProbe::Ok(v)
+        }
+        Ok(None) => DaemonProbe::Absent,
+        Ok(Some(Err(_))) | Err(_) => {
+            skip_until_ms.store(
+                mono_now_ms.saturating_add(DAEMON_STALL_BACKOFF_MS),
+                Ordering::Relaxed,
+            );
+            if let Some(bp) = backoff_file {
+                write_backoff_until(bp, unix_now.saturating_add(DAEMON_STALL_BACKOFF_MS));
+            }
+            DaemonProbe::Stalled
+        }
+    }
+}
+
+#[cfg(test)]
 pub(super) fn probe_daemon_with<T: Send + 'static>(
     db: &Path,
     timeout: Duration,
@@ -103,8 +215,30 @@ pub(super) fn probe_daemon_with<T: Send + 'static>(
     now_ms: u64,
     call: impl FnOnce(&interprocess::local_socket::Stream) -> Result<T> + Send + 'static,
 ) -> DaemonProbe<T> {
-    if now_ms < skip_until_ms.load(Ordering::Relaxed) {
+    probe_daemon_with_backoff(db, None, timeout, skip_until_ms, now_ms, 0, call)
+}
+
+pub(super) fn probe_daemon_with_backoff<T: Send + 'static>(
+    db: &Path,
+    backoff_file: Option<&Path>,
+    timeout: Duration,
+    skip_until_ms: &AtomicU64,
+    mono_now_ms: u64,
+    unix_now: u64,
+    call: impl FnOnce(&interprocess::local_socket::Stream) -> Result<T> + Send + 'static,
+) -> DaemonProbe<T> {
+    if mono_now_ms < skip_until_ms.load(Ordering::Relaxed) {
         return DaemonProbe::Stalled;
+    }
+    if let Some(bp) = backoff_file {
+        let disk_until = read_backoff_until(bp, unix_now);
+        if disk_until > unix_now {
+            let remaining = disk_until
+                .saturating_sub(unix_now)
+                .min(DAEMON_STALL_BACKOFF_MS);
+            skip_until_ms.store(mono_now_ms.saturating_add(remaining), Ordering::Relaxed);
+            return DaemonProbe::Stalled;
+        }
     }
     let (send, recv) = std::sync::mpsc::channel();
     let resident_db = db.to_path_buf();
@@ -115,17 +249,13 @@ pub(super) fn probe_daemon_with<T: Send + 'static>(
                 .map(|stream| call(&stream)),
         );
     });
-    match recv.recv_timeout(timeout) {
-        Ok(Some(Ok(v))) => DaemonProbe::Ok(v),
-        Ok(None) => DaemonProbe::Absent,
-        Ok(Some(Err(_))) | Err(_) => {
-            skip_until_ms.store(
-                now_ms.saturating_add(DAEMON_STALL_BACKOFF_MS),
-                Ordering::Relaxed,
-            );
-            DaemonProbe::Stalled
-        }
-    }
+    record_probe_outcome(
+        recv.recv_timeout(timeout),
+        backoff_file,
+        skip_until_ms,
+        mono_now_ms,
+        unix_now,
+    )
 }
 
 #[cfg(windows)]
@@ -419,11 +549,14 @@ pub(super) fn suggest_skills_with(
 ) -> Vec<Value> {
     if s.resident && !s.models.is_empty() {
         let args = skills_suggest_args(s, prompt, project, seen);
-        if let DaemonProbe::Ok(v) = probe_daemon_with(
+        let bp = backoff_path(state, db);
+        if let DaemonProbe::Ok(v) = probe_daemon_with_backoff(
             db,
+            Some(&bp),
             DAEMON_PROBE_TIMEOUT,
             skip_until_ms,
             daemon_now_ms(),
+            unix_now_ms(),
             move |stream| crate::daemon::call_over(stream, "footnote_skills_suggest", &args),
         ) && let Some(list) = v["skills"].as_array()
         {
@@ -446,11 +579,14 @@ pub(super) fn call_running_daemon(
     }
     let tool_name = tool.to_string();
     let args_owned = args.clone();
-    match probe_daemon_with(
+    let bp = backoff_path(state, mem_db);
+    match probe_daemon_with_backoff(
         mem_db,
+        Some(&bp),
         timeout,
         &DAEMON_SKIP_UNTIL_MS,
         daemon_now_ms(),
+        unix_now_ms(),
         move |stream| crate::daemon::call_over(stream, &tool_name, &args_owned),
     ) {
         DaemonProbe::Ok(v) => Some(v),
@@ -536,11 +672,14 @@ pub(super) fn recall_and_skills_pipelined_with(
 ) -> Result<(Value, Vec<Value>)> {
     let r_args = recall_args(s, project, recall_query, anchors, recall_limit);
     let s_args = skills_suggest_args(s, prompt, project, seen);
-    let (daemon_recall, daemon_skills) = match probe_daemon_with(
+    let bp = backoff_path(state, db);
+    let (daemon_recall, daemon_skills) = match probe_daemon_with_backoff(
         db,
+        Some(&bp),
         DAEMON_PROBE_TIMEOUT,
         &DAEMON_SKIP_UNTIL_MS,
         daemon_now_ms(),
+        unix_now_ms(),
         move |stream| {
             crate::daemon::call_many_over(
                 stream,
@@ -616,12 +755,15 @@ pub(super) fn recall_with_skip(
 ) -> Result<Value> {
     if s.resident && !s.models.is_empty() {
         let args = recall_args(s, project, query, anchors, limit);
+        let bp = db.parent().map(|st| backoff_path(st, db));
         // A stalled daemon must not hold up the user's prompt. Its worker ends when this hook process exits.
-        match probe_daemon_with(
+        match probe_daemon_with_backoff(
             db,
+            bp.as_deref(),
             DAEMON_PROBE_TIMEOUT,
             skip_until_ms,
             daemon_now_ms(),
+            unix_now_ms(),
             move |stream| crate::daemon::call_over(stream, "footnote_memory_recall", &args),
         ) {
             DaemonProbe::Ok(value) => return Ok(value),
@@ -798,5 +940,79 @@ mod resident_wanted_tests {
         assert!(!resident_daemon_wanted(&s, true));
         s.models.clear();
         assert!(!resident_daemon_wanted(&s, true));
+    }
+
+    #[test]
+    fn persisted_backoff_short_circuits_fresh_probe_expires_and_clears_on_ok() {
+        let t = tempfile::tempdir().unwrap();
+        let state = t.path().join("state");
+        fs::create_dir_all(&state).unwrap();
+        let db = state.join("memory.db");
+        let pid_file = state.join("daemon.pid");
+        fs::write(&pid_file, "12345").unwrap();
+        let bp = backoff_path(&state, &db);
+        let unix_now = 1_700_000_000_000_u64;
+
+        // Simulate a stalled probe persisting the 15s deadline.
+        let skip_first = AtomicU64::new(0);
+        let stalled: DaemonProbe<()> = record_probe_outcome(
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout),
+            Some(&bp),
+            &skip_first,
+            100,
+            unix_now,
+        );
+        assert!(matches!(stalled, DaemonProbe::Stalled));
+        assert!(bp.is_file());
+        assert_eq!(fs::read_to_string(&pid_file).unwrap(), "12345");
+
+        // A fresh process (fresh AtomicU64 = 0) within the window short-circuits immediately.
+        let skip_second = AtomicU64::new(0);
+        let called = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let called_clone = called.clone();
+        let short_circuited: DaemonProbe<()> = probe_daemon_with_backoff(
+            &db,
+            Some(&bp),
+            Duration::from_millis(200),
+            &skip_second,
+            1,
+            unix_now + 5_000,
+            move |_| {
+                called_clone.store(true, Ordering::Relaxed);
+                Ok(())
+            },
+        );
+        assert!(matches!(short_circuited, DaemonProbe::Stalled));
+        assert!(!called.load(Ordering::Relaxed));
+        assert!(skip_second.load(Ordering::Relaxed) > 1);
+
+        // Once expired, the file is removed and the probe runs (Absent since no listener exists).
+        let skip_expired = AtomicU64::new(0);
+        let expired: DaemonProbe<()> = probe_daemon_with_backoff(
+            &db,
+            Some(&bp),
+            Duration::from_millis(50),
+            &skip_expired,
+            1,
+            unix_now + DAEMON_STALL_BACKOFF_MS,
+            |_| Ok(()),
+        );
+        assert!(matches!(expired, DaemonProbe::Absent));
+        assert!(!bp.exists());
+
+        // A subsequent Ok clears an active backoff file and resets the atomic deadline.
+        write_backoff_until(&bp, unix_now + 10_000);
+        let skip_ok = AtomicU64::new(99_999);
+        let ok: DaemonProbe<u32> =
+            record_probe_outcome(Ok(Some(Ok(7))), Some(&bp), &skip_ok, 1, unix_now);
+        assert!(matches!(ok, DaemonProbe::Ok(7)));
+        assert_eq!(skip_ok.load(Ordering::Relaxed), 0);
+        assert!(!bp.exists());
+
+        // A clock-skewed deadline beyond the 15s window is discarded safely.
+        write_backoff_until(&bp, unix_now + DAEMON_STALL_BACKOFF_MS * 10);
+        assert_eq!(read_backoff_until(&bp, unix_now), 0);
+        assert!(!bp.exists());
+        assert_eq!(fs::read_to_string(&pid_file).unwrap(), "12345");
     }
 }

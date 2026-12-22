@@ -196,7 +196,20 @@ fn classify_sqlite_error(err: &rusqlite::Error) -> &'static str {
     }
 }
 
+fn normalize_origin(raw: Option<String>) -> String {
+    raw.map(|s| s.trim().to_string())
+        .filter(|s| {
+            !s.is_empty()
+                && s.len() <= 24
+                && s.bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
+        })
+        .unwrap_or_else(|| "compiler".to_string())
+}
+
 fn probe_single_code_db(db_path: &Path) -> CodeGraphStatus {
+    use rusqlite::OptionalExtension;
+
     let meta = match std::fs::symlink_metadata(db_path) {
         Ok(m) => m,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return CodeGraphStatus::Absent,
@@ -216,6 +229,83 @@ fn probe_single_code_db(db_path: &Path) -> CodeGraphStatus {
     };
     if let Err(e) = conn.busy_timeout(Duration::from_millis(50)) {
         return CodeGraphStatus::Inaccessible(classify_sqlite_error(&e).to_string());
+    }
+    let mut origin_raw: Option<String> = None;
+    let mut summary_version: Option<String> = None;
+    let mut summary_files: Option<String> = None;
+    let mut summary_blocks: Option<String> = None;
+    let mut summary_symbols: Option<String> = None;
+    match conn.prepare(
+        "SELECT key, value FROM meta WHERE key IN ('origin', 'summary_version', 'summary_files', 'summary_blocks', 'summary_symbols')",
+    ) {
+        Ok(mut meta_stmt) => {
+            let mut meta_rows = match meta_stmt.query([]) {
+                Ok(r) => r,
+                Err(e) => {
+                    return CodeGraphStatus::Inaccessible(classify_sqlite_error(&e).to_string());
+                }
+            };
+            while let Some(row) = match meta_rows.next() {
+                Ok(r) => r,
+                Err(e) => {
+                    return CodeGraphStatus::Inaccessible(classify_sqlite_error(&e).to_string());
+                }
+            } {
+                let Ok(k) = row
+                    .get_ref(0)
+                    .and_then(|v| v.as_str().map_err(rusqlite::Error::from))
+                else {
+                    continue;
+                };
+                let Ok(v) = row
+                    .get_ref(1)
+                    .and_then(|v| v.as_str().map_err(rusqlite::Error::from))
+                else {
+                    continue;
+                };
+                match k {
+                    "origin" => origin_raw = Some(v.to_string()),
+                    "summary_version" => summary_version = Some(v.to_string()),
+                    "summary_files" => summary_files = Some(v.to_string()),
+                    "summary_blocks" => summary_blocks = Some(v.to_string()),
+                    "summary_symbols" => summary_symbols = Some(v.to_string()),
+                    _ => {}
+                }
+            }
+        }
+        Err(e) if classify_sqlite_error(&e) == "locked" => {
+            return CodeGraphStatus::Inaccessible("locked".to_string());
+        }
+        Err(_) => {
+            // Older/hand-crafted DBs may lack `meta`; fall through to the full scan.
+        }
+    }
+    if summary_version.as_deref() == Some("1")
+        && let Some(files) = summary_files
+            .as_deref()
+            .and_then(|s| s.trim().parse::<usize>().ok())
+        && let Some(blocks) = summary_blocks
+            .as_deref()
+            .and_then(|s| s.trim().parse::<usize>().ok())
+        && let Some(symbols) = summary_symbols
+            .as_deref()
+            .and_then(|s| s.trim().parse::<usize>().ok())
+    {
+        if let Err(e) = conn
+            .query_row("SELECT 1 FROM files LIMIT 1", [], |_| Ok(()))
+            .optional()
+        {
+            return CodeGraphStatus::Inaccessible(classify_sqlite_error(&e).to_string());
+        }
+        if files == 0 {
+            return CodeGraphStatus::Empty;
+        }
+        return CodeGraphStatus::Present(CodeGraphSummary {
+            origin: normalize_origin(origin_raw),
+            files,
+            blocks,
+            symbols,
+        });
     }
     let mut stmt = match conn.prepare("SELECT path FROM files") {
         Ok(s) => s,
@@ -256,21 +346,8 @@ fn probe_single_code_db(db_path: &Path) -> CodeGraphStatus {
         Err(e) => return CodeGraphStatus::Inaccessible(classify_sqlite_error(&e).to_string()),
     };
     let symbols = usize::try_from(sym_count).unwrap_or(0);
-    let origin = conn
-        .query_row("SELECT value FROM meta WHERE key = 'origin'", [], |r| {
-            r.get::<_, String>(0)
-        })
-        .ok()
-        .map(|s| s.trim().to_string())
-        .filter(|s| {
-            !s.is_empty()
-                && s.len() <= 24
-                && s.bytes()
-                    .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
-        })
-        .unwrap_or_else(|| "compiler".to_string());
     CodeGraphStatus::Present(CodeGraphSummary {
-        origin,
+        origin: normalize_origin(origin_raw),
         files,
         blocks: blocks.len(),
         symbols,
