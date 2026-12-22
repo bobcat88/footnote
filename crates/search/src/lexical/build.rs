@@ -12,7 +12,7 @@ use tantivy::{
 
 use super::{
     ANALYZER, SCHEMA_VERSION, analyzer, db_identity,
-    filesystem::{corrupt_index_msg, write_built},
+    filesystem::{corrupt_index_msg, write_built_fresh},
 };
 
 /// Writer heap of a bulk build.
@@ -66,28 +66,42 @@ pub(super) fn url_slug(url: &str) -> String {
         .collect()
 }
 
+#[derive(Clone, Copy)]
+pub(super) struct SchemaFields {
+    pub(super) id: Field,
+    pub(super) body: Field,
+    pub(super) url: Field,
+}
+
+pub(super) struct CommitOutcome {
+    pub(super) committed: bool,
+    pub(super) has_sources: Option<bool>,
+}
+
+fn has_sources_table(c: &Connection) -> bool {
+    c.query_row(
+        "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='sources')",
+        [],
+        |r| r.get(0),
+    )
+    .unwrap_or(false)
+}
+
 fn add_chunks(
     c: &Connection,
     writer: &mut IndexWriter,
-    id: Field,
-    body: Field,
-    url: Field,
+    fields: SchemaFields,
     after: i64,
     up_to: i64,
+    has_sources: bool,
 ) -> Result<()> {
     if up_to <= after {
         return Ok(());
     }
-    let has_sources: bool = c
-        .query_row(
-            "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='sources')",
-            [],
-            |r| r.get(0),
-        )
-        .unwrap_or(false);
+    let SchemaFields { id, body, url } = fields;
     let mut urls = crate::store::Urls::new();
     if has_sources {
-        let mut s = c.prepare(
+        let mut s = c.prepare_cached(
             "SELECT c.id, c.heading, c.text, COALESCE(s.path, '') \
              FROM chunks c LEFT JOIN sources s ON s.id = c.source_id \
              WHERE c.id > ?1 AND c.id <= ?2 ORDER BY c.id",
@@ -112,8 +126,9 @@ fn add_chunks(
             ))?;
         }
     } else {
-        let mut s =
-            c.prepare("SELECT id,heading,text FROM chunks WHERE id>?1 AND id<=?2 ORDER BY id")?;
+        let mut s = c.prepare_cached(
+            "SELECT id,heading,text FROM chunks WHERE id>?1 AND id<=?2 ORDER BY id",
+        )?;
         let mut rows = s.query([after, up_to])?;
         while let Some(r) = rows.next()? {
             let cid = r.get::<_, i64>(0)?;
@@ -234,12 +249,11 @@ pub(super) fn is_writer_locked(dir: &Path) -> bool {
 pub(super) fn index_chunks_and_commit(
     c: &Connection,
     index: &Index,
-    id: Field,
-    body: Field,
-    url: Field,
+    fields: SchemaFields,
     after: i64,
     seq: i64,
-) -> Result<()> {
+    known_has_sources: Option<bool>,
+) -> Result<CommitOutcome> {
     let chunks: i64 = if seq > after {
         c.query_row(
             "SELECT count(*) FROM chunks WHERE id>?1 AND id<=?2",
@@ -250,42 +264,60 @@ pub(super) fn index_chunks_and_commit(
     } else {
         0
     };
-    let mut writer: IndexWriter = index
-        .writer(writer_heap(chunks.max(0) as u64))
-        .context("lexical index is locked")?;
+    if chunks == 0 {
+        return Ok(CommitOutcome {
+            committed: false,
+            has_sources: known_has_sources,
+        });
+    }
+    let has_sources = known_has_sources.unwrap_or_else(|| has_sources_table(c));
+    let heap = writer_heap(chunks.max(0) as u64);
+    let mut writer: IndexWriter = if heap == WRITER_HEAP_MIN {
+        let options = tantivy::indexer::IndexWriterOptions::builder()
+            .num_worker_threads(1)
+            .num_merge_threads(1)
+            .memory_budget_per_thread(WRITER_HEAP_MIN)
+            .build();
+        index
+            .writer_with_options(options)
+            .context("lexical index is locked")?
+    } else {
+        index.writer(heap).context("lexical index is locked")?
+    };
     let mut policy = tantivy::merge_policy::LogMergePolicy::default();
-    policy.set_min_num_segments(4);
-    policy.set_min_layer_size(1_000);
+    policy.set_min_num_segments(8);
+    policy.set_min_layer_size(64);
     writer.set_merge_policy(Box::new(policy));
-    if let Err(err) = add_chunks(c, &mut writer, id, body, url, after, seq)
+    if let Err(err) = add_chunks(c, &mut writer, fields, after, seq, has_sources)
         .and_then(|()| commit_with_seq(&mut writer, seq))
     {
         let _ = writer.wait_merging_threads();
         return Err(err);
     }
     writer.wait_merging_threads()?;
-    Ok(())
+    Ok(CommitOutcome {
+        committed: true,
+        has_sources: Some(has_sources),
+    })
 }
 
 pub(super) fn build_fresh_in_staging(
     c: &Connection,
     dir: &Path,
     schema: Schema,
-    id: Field,
-    body: Field,
-    url: Field,
+    fields: SchemaFields,
     seq: i64,
-) -> Result<()> {
+) -> Result<(Index, Option<bool>)> {
     cleanup_stale_staging(dir);
     let staging = next_staging_dir(dir)?;
     let mut guard = StagingGuard(Some(staging.clone()));
     crate::state::ensure_private_dir(&staging)?;
-    {
+    let has_sources = {
         let index = Index::create_in_dir(&staging, schema).context("create lexical index")?;
         index.tokenizers().register(ANALYZER, analyzer());
-        index_chunks_and_commit(c, &index, id, body, url, 0, seq)?;
-    }
-    write_built(&staging, seq, db_identity(c)?)?;
+        index_chunks_and_commit(c, &index, fields, 0, seq, None)?.has_sources
+    };
+    write_built_fresh(&staging, seq, db_identity(c)?)?;
     fs::rename(&staging, dir)
         .with_context(|| format!("publish derived lexical index at {}", dir.display()))?;
     guard.disarm();
@@ -294,5 +326,7 @@ pub(super) fn build_fresh_in_staging(
         // lint-ignore: let-underscore-write - best-effort parent directory sync after atomic index publish
         let _ = d.sync_all();
     }
-    Ok(())
+    let index = Index::open_in_dir(dir).with_context(|| corrupt_index_msg("", dir, dir, None))?;
+    index.tokenizers().register(ANALYZER, analyzer());
+    Ok((index, has_sources))
 }

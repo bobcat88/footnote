@@ -39,9 +39,240 @@ pub(crate) fn anchor_list(v: &Value) -> Result<Vec<String>> {
     Ok(out)
 }
 
+enum NormalizedAnchors {
+    Single(String),
+    Multi(Vec<String>),
+}
+
+fn normalize_anchors(anchors: &[String]) -> Option<NormalizedAnchors> {
+    if let [raw] = anchors {
+        return anchor(raw).map(NormalizedAnchors::Single);
+    }
+    let mut normalized: Vec<String> = anchors.iter().filter_map(|a| anchor(a)).collect();
+    normalized.sort_unstable();
+    normalized.dedup();
+    match normalized.len() {
+        0 => None,
+        1 => normalized.pop().map(NormalizedAnchors::Single),
+        _ => Some(NormalizedAnchors::Multi(normalized)),
+    }
+}
+
+struct AnchoredTableFlags {
+    anchors: bool,
+    tags: bool,
+    origins: bool,
+}
+
+fn anchored_table_flags(c: &Connection) -> Result<AnchoredTableFlags> {
+    let mut s = c.prepare_cached(
+        "SELECT name FROM sqlite_master WHERE type='table' AND name IN ('memory_anchors','memory_tags','memory_origin')",
+    )?;
+    let mut flags = AnchoredTableFlags {
+        anchors: false,
+        tags: false,
+        origins: false,
+    };
+    for name in s.query_map([], |r| r.get::<_, String>(0))? {
+        match name?.as_str() {
+            "memory_anchors" => flags.anchors = true,
+            "memory_tags" => flags.tags = true,
+            "memory_origin" => flags.origins = true,
+            _ => {}
+        }
+    }
+    Ok(flags)
+}
+
+fn load_hydrated(c: &Connection, ids: &[i64], has_t: bool, has_o: bool) -> Result<Hydrated> {
+    if ids.is_empty() || (!has_t && !has_o) {
+        return Ok(Hydrated::default());
+    }
+    let mut tags: HashMap<i64, Vec<String>> = HashMap::new();
+    if has_t {
+        hydrate_chunked(
+            c,
+            &[],
+            ids,
+            |ph| {
+                format!(
+                    "SELECT c.id, t.tag FROM memory_tags t JOIN chunks c ON c.source_id=t.source_id WHERE c.id IN ({ph}) ORDER BY c.id, t.tag"
+                )
+            },
+            |r| {
+                tags.entry(r.get(0)?).or_default().push(r.get(1)?);
+                Ok(())
+            },
+        )?;
+    }
+    let origins = if has_o {
+        let mut map: HashMap<i64, String> = HashMap::new();
+        let res = hydrate_chunked(
+            c,
+            &[],
+            ids,
+            |ph| {
+                format!(
+                    "SELECT c.id, o.origin FROM memory_origin o JOIN chunks c ON c.source_id=o.source_id WHERE c.id IN ({ph})"
+                )
+            },
+            |r| {
+                map.insert(r.get(0)?, r.get(1)?);
+                Ok(())
+            },
+        );
+        if res.is_ok() { map } else { HashMap::new() }
+    } else {
+        HashMap::new()
+    };
+    Ok(Hydrated { tags, origins })
+}
+
+const ANCHORED_FROM_SQL: &str = "FROM memory_anchors a
+         CROSS JOIN sources s ON s.id=a.source_id
+         CROSS JOIN memories m ON m.source_id=s.id
+         CROSS JOIN chunks ch ON ch.source_id=s.id";
+
+fn anchored_sql(single: bool, tagged: bool) -> String {
+    let where_clause = crate::scope::recall_where(ScopeFilter::Any, tagged);
+    if single {
+        format!(
+            "SELECT ch.id, ch.text, m.observed_at {ANCHORED_FROM_SQL}
+             WHERE {where_clause} AND a.anchor = ?1
+             ORDER BY m.observed_at DESC, ch.id DESC LIMIT ?2"
+        )
+    } else {
+        format!(
+            "SELECT DISTINCT ch.id, ch.text, m.observed_at {ANCHORED_FROM_SQL}
+             WHERE {where_clause} AND a.anchor IN (SELECT value FROM json_each(?1))
+             ORDER BY m.observed_at DESC, ch.id DESC LIMIT ?2"
+        )
+    }
+}
+
+fn anchored_in_scope_sql(single: bool, tagged: bool) -> String {
+    let where_clause = crate::scope::recall_where(ScopeFilter::GlobalOrOptional("?1"), tagged);
+    if single {
+        format!(
+            "SELECT ch.id, m.kind, {MEMORY_SCOPE}, m.observed_at, ch.text
+             {ANCHORED_FROM_SQL}
+             WHERE {where_clause}
+               AND a.anchor = ?2
+             ORDER BY CASE WHEN m.kind='fix' THEN 0 ELSE 1 END, m.observed_at DESC, ch.id DESC
+             LIMIT ?3"
+        )
+    } else {
+        format!(
+            "SELECT DISTINCT ch.id, m.kind, {MEMORY_SCOPE}, m.observed_at, ch.text
+             {ANCHORED_FROM_SQL}
+             WHERE {where_clause}
+               AND a.anchor IN (SELECT value FROM json_each(?2))
+             ORDER BY CASE WHEN m.kind='fix' THEN 0 ELSE 1 END, m.observed_at DESC, ch.id DESC
+             LIMIT ?3"
+        )
+    }
+}
+
+fn anchored_in_scope_with_anchor_sql(single: bool, tagged: bool) -> String {
+    let where_clause = crate::scope::recall_where(ScopeFilter::GlobalOrOptional("?1"), tagged);
+    if single {
+        format!(
+            "SELECT ch.id, m.kind, {MEMORY_SCOPE}, m.observed_at, ch.text, a.anchor AS matched_anchor
+             {ANCHORED_FROM_SQL}
+             WHERE {where_clause}
+               AND a.anchor = ?2
+             ORDER BY CASE WHEN m.kind='fix' THEN 0 ELSE 1 END, m.observed_at DESC, ch.id DESC
+             LIMIT ?3"
+        )
+    } else {
+        format!(
+            "SELECT ch.id, m.kind, {MEMORY_SCOPE}, m.observed_at, ch.text, MIN(a.anchor) AS matched_anchor
+             {ANCHORED_FROM_SQL}
+             WHERE {where_clause}
+               AND a.anchor IN (SELECT value FROM json_each(?2))
+             GROUP BY ch.id
+             ORDER BY CASE WHEN m.kind='fix' THEN 0 ELSE 1 END, m.observed_at DESC, ch.id DESC
+             LIMIT ?3"
+        )
+    }
+}
+
+fn anchor_candidates_sql(single: bool, tagged: bool) -> String {
+    let where_clause = crate::scope::recall_where(ScopeFilter::GlobalOrOptional("?1"), tagged);
+    let anchor_pred = if single {
+        "a.anchor = ?2"
+    } else {
+        "a.anchor IN (SELECT value FROM json_each(?2))"
+    };
+    format!(
+        "SELECT ch.id, a.source_id, m.kind, {MEMORY_SCOPE}, m.observed_at, a.anchor
+         {ANCHORED_FROM_SQL}
+         WHERE {where_clause}
+           AND m.kind IN ('fix','fact')
+           AND {anchor_pred}"
+    )
+}
+
+fn anchored_under_count_sql(scope: &str, root_filter: Option<&str>) -> String {
+    if let Some(filter) = root_filter {
+        format!(
+            "SELECT count(DISTINCT s.id)
+             FROM memory_anchors a
+             CROSS JOIN sources s ON s.id=a.source_id
+             CROSS JOIN memories m ON m.source_id=s.id
+             WHERE {scope} AND EXISTS(SELECT 1 FROM chunks ch WHERE ch.source_id=s.id) AND {filter}"
+        )
+    } else {
+        // UNION guarantees index seeks on both exact and NOCASE range branches (even without ANALYZE)
+        // and deduplicates source_id so count(s.id) needs no temp B-tree.
+        format!(
+            "SELECT count(s.id)
+             FROM (
+                 SELECT a.source_id FROM memory_anchors a WHERE a.anchor = ?2
+                 UNION
+                 SELECT a.source_id FROM memory_anchors a
+                 WHERE a.anchor COLLATE NOCASE >= ?3 AND a.anchor COLLATE NOCASE < ?4
+             ) a
+             CROSS JOIN sources s ON s.id=a.source_id
+             CROSS JOIN memories m ON m.source_id=s.id
+             WHERE {scope} AND EXISTS(SELECT 1 FROM chunks ch WHERE ch.source_id=s.id)"
+        )
+    }
+}
+
+fn anchored_under_rows_sql(scope: &str, root_filter: Option<&str>, limit_param: usize) -> String {
+    if let Some(filter) = root_filter {
+        format!(
+            "SELECT DISTINCT ch.id, m.kind, {MEMORY_SCOPE}, m.observed_at, ch.text
+             {ANCHORED_FROM_SQL}
+             WHERE {scope} AND {filter}
+             ORDER BY m.observed_at DESC, ch.id DESC LIMIT ?{limit_param}"
+        )
+    } else {
+        format!(
+            "SELECT ch.id, m.kind, {MEMORY_SCOPE}, m.observed_at, ch.text
+             FROM (
+                 SELECT a.source_id FROM memory_anchors a WHERE a.anchor = ?2
+                 UNION
+                 SELECT a.source_id FROM memory_anchors a
+                 WHERE a.anchor COLLATE NOCASE >= ?3 AND a.anchor COLLATE NOCASE < ?4
+             ) a
+             CROSS JOIN sources s ON s.id=a.source_id
+             CROSS JOIN memories m ON m.source_id=s.id
+             CROSS JOIN chunks ch ON ch.source_id=s.id
+             WHERE {scope}
+             ORDER BY m.observed_at DESC, ch.id DESC LIMIT ?{limit_param}"
+        )
+    }
+}
+
 /// Live memories anchored to any of `anchors` (a symbol's name, its file), newest first, as chunk id and text.
 pub fn anchored(c: &Connection, anchors: &[String], limit: usize) -> Result<Vec<Value>> {
-    if !has_anchors(c)? || anchors.is_empty() {
+    if anchors.is_empty() {
+        return Ok(vec![]);
+    }
+    let flags = anchored_table_flags(c)?;
+    if !flags.anchors {
         return Ok(vec![]);
     }
     let map_row = |r: &rusqlite::Row<'_>| {
@@ -52,23 +283,11 @@ pub fn anchored(c: &Connection, anchors: &[String], limit: usize) -> Result<Vec<
         }))
     };
     if let [single] = anchors {
-        let mut s = c.prepare_cached(&format!(
-            "SELECT ch.id, ch.text, m.observed_at FROM memory_anchors a JOIN sources s ON s.id=a.source_id
-             JOIN memories m ON m.source_id=s.id JOIN chunks ch ON ch.source_id=s.id
-             WHERE {} AND a.anchor = ?1
-             ORDER BY m.observed_at DESC, ch.id DESC LIMIT ?2",
-            crate::scope::recall_where(ScopeFilter::Any, crate::has_tags(c)?)
-        ))?;
+        let mut s = c.prepare_cached(&anchored_sql(true, flags.tags))?;
         let rows = s.query_map(params![single, limit as i64], map_row)?;
         return Ok(rows.collect::<rusqlite::Result<_>>()?);
     }
-    let mut s = c.prepare_cached(&format!(
-        "SELECT DISTINCT ch.id, ch.text, m.observed_at FROM memory_anchors a JOIN sources s ON s.id=a.source_id
-         JOIN memories m ON m.source_id=s.id JOIN chunks ch ON ch.source_id=s.id
-         WHERE {} AND a.anchor IN (SELECT value FROM json_each(?1))
-         ORDER BY m.observed_at DESC, ch.id DESC LIMIT ?2",
-        crate::scope::recall_where(ScopeFilter::Any, crate::has_tags(c)?)
-    ))?;
+    let mut s = c.prepare_cached(&anchored_sql(false, flags.tags))?;
     let rows = s.query_map(
         params![serde_json::to_string(anchors)?, limit as i64],
         map_row,
@@ -84,26 +303,15 @@ pub fn anchored_in_scope(
     project: Option<&str>,
     limit: usize,
 ) -> Result<Vec<Value>> {
-    if !has_anchors(c)? || anchors.is_empty() || limit == 0 {
+    if anchors.is_empty() || limit == 0 {
         return Ok(vec![]);
     }
-    let mut single_buf: Option<String> = None;
-    let mut normalized: Vec<String> = Vec::new();
-    if let [raw] = anchors {
-        let Some(norm) = anchor(raw) else {
-            return Ok(vec![]);
-        };
-        single_buf = Some(norm);
-    } else {
-        normalized = anchors.iter().filter_map(|a| anchor(a)).collect();
-        normalized.sort_unstable();
-        normalized.dedup();
-        if normalized.is_empty() {
-            return Ok(vec![]);
-        }
-        if normalized.len() == 1 {
-            single_buf = normalized.pop();
-        }
+    let Some(norm_anchors) = normalize_anchors(anchors) else {
+        return Ok(vec![]);
+    };
+    let flags = anchored_table_flags(c)?;
+    if !flags.anchors {
+        return Ok(vec![]);
     }
 
     let scoped_project = project.map(normalize_scope);
@@ -116,48 +324,32 @@ pub fn anchored_in_scope(
             r.get::<_, String>(4)?,
         ))
     };
-    let rows = if let Some(single) = single_buf {
-        let mut s = c.prepare_cached(&format!(
-            "SELECT ch.id, m.kind, {MEMORY_SCOPE}, m.observed_at, ch.text
-             FROM memory_anchors a
-             JOIN sources s ON s.id=a.source_id
-             JOIN memories m ON m.source_id=s.id
-             JOIN chunks ch ON ch.source_id=s.id
-             WHERE {}
-               AND a.anchor = ?2
-             ORDER BY CASE WHEN m.kind='fix' THEN 0 ELSE 1 END, m.observed_at DESC, ch.id DESC
-             LIMIT ?3",
-            crate::scope::recall_where(ScopeFilter::GlobalOrOptional("?1"), crate::has_tags(c)?)
-        ))?;
-        s.query_map(params![scoped_project, single, limit as i64], map_row)?
+    let rows = match norm_anchors {
+        NormalizedAnchors::Single(single) => {
+            let mut s = c.prepare_cached(&anchored_in_scope_sql(true, flags.tags))?;
+            s.query_map(params![scoped_project, single, limit as i64], map_row)?
+                .collect::<rusqlite::Result<Vec<_>>>()?
+        }
+        NormalizedAnchors::Multi(normalized) => {
+            let mut s = c.prepare_cached(&anchored_in_scope_sql(false, flags.tags))?;
+            s.query_map(
+                params![
+                    scoped_project,
+                    serde_json::to_string(&normalized)?,
+                    limit as i64
+                ],
+                map_row,
+            )?
             .collect::<rusqlite::Result<Vec<_>>>()?
-    } else {
-        let mut s = c.prepare_cached(&format!(
-            "SELECT DISTINCT ch.id, m.kind, {MEMORY_SCOPE}, m.observed_at, ch.text
-             FROM memory_anchors a
-             JOIN sources s ON s.id=a.source_id
-             JOIN memories m ON m.source_id=s.id
-             JOIN chunks ch ON ch.source_id=s.id
-             WHERE {}
-               AND a.anchor IN (SELECT value FROM json_each(?2))
-             ORDER BY CASE WHEN m.kind='fix' THEN 0 ELSE 1 END, m.observed_at DESC, ch.id DESC
-             LIMIT ?3",
-            crate::scope::recall_where(ScopeFilter::GlobalOrOptional("?1"), crate::has_tags(c)?)
-        ))?;
-        s.query_map(
-            params![
-                scoped_project,
-                serde_json::to_string(&normalized)?,
-                limit as i64
-            ],
-            map_row,
-        )?
-        .collect::<rusqlite::Result<Vec<_>>>()?
+        }
     };
 
+    if rows.is_empty() {
+        return Ok(vec![]);
+    }
     let row_ids: Vec<i64> = rows.iter().map(|(id, ..)| *id).collect();
     // A failed tag/origin lookup (e.g. SQLITE_BUSY) keeps the rows, without tags or origin.
-    let hydrated = Hydrated::load(c, &row_ids).unwrap_or_default();
+    let hydrated = load_hydrated(c, &row_ids, flags.tags, flags.origins).unwrap_or_default();
     Ok(rows
         .into_iter()
         .map(|(id, kind, sc, date, text)| {
@@ -169,63 +361,62 @@ pub fn anchored_in_scope(
 }
 
 /// Like [`anchored_in_scope`], but records one matching anchor in `matched_anchor` on each returned memory
-/// in a single SQL query (`GROUP BY ch.id`) so callers can explain indirect matches without extra round-trips.
+/// in a single SQL query (`GROUP BY ch.id` for multi-anchor lookups) so callers can explain indirect matches without
+/// extra round-trips.
 pub fn anchored_in_scope_with_anchor(
     c: &Connection,
     anchors: &[String],
     project: Option<&str>,
     limit: usize,
 ) -> Result<Vec<Value>> {
-    if !has_anchors(c)? || anchors.is_empty() || limit == 0 {
+    if anchors.is_empty() || limit == 0 {
         return Ok(vec![]);
     }
-    let mut normalized: Vec<String> = anchors.iter().filter_map(|a| anchor(a)).collect();
-    normalized.sort_unstable();
-    normalized.dedup();
-    if normalized.is_empty() {
+    let Some(norm_anchors) = normalize_anchors(anchors) else {
+        return Ok(vec![]);
+    };
+    let flags = anchored_table_flags(c)?;
+    if !flags.anchors {
         return Ok(vec![]);
     }
 
     let scoped_project = project.map(normalize_scope);
-    let mut s = c.prepare_cached(&format!(
-        "SELECT ch.id, m.kind, {MEMORY_SCOPE}, m.observed_at, ch.text, MIN(a.anchor) AS matched_anchor
-         FROM memory_anchors a
-         JOIN sources s ON s.id=a.source_id
-         JOIN memories m ON m.source_id=s.id
-         JOIN chunks ch ON ch.source_id=s.id
-         WHERE {}
-           AND a.anchor IN (SELECT value FROM json_each(?2))
-         GROUP BY ch.id
-         ORDER BY CASE WHEN m.kind='fix' THEN 0 ELSE 1 END, m.observed_at DESC, ch.id DESC
-         LIMIT ?3",
-        crate::scope::recall_where(ScopeFilter::GlobalOrOptional("?1"), crate::has_tags(c)?)
-    ))?;
-    let rows = s
-        .query_map(
-            params![
-                scoped_project,
-                serde_json::to_string(&normalized)?,
-                limit as i64
-            ],
-            |r| {
-                Ok((
-                    r.get::<_, i64>(0)?,
-                    r.get::<_, String>(1)?,
-                    r.get::<_, String>(2)?,
-                    r.get::<_, String>(3)?,
-                    r.get::<_, String>(4)?,
-                    r.get::<_, String>(5)?,
-                ))
-            },
-        )?
-        .collect::<rusqlite::Result<Vec<_>>>()?;
+    let map_row = |r: &rusqlite::Row<'_>| {
+        Ok((
+            r.get::<_, i64>(0)?,
+            r.get::<_, String>(1)?,
+            r.get::<_, String>(2)?,
+            r.get::<_, String>(3)?,
+            r.get::<_, String>(4)?,
+            r.get::<_, String>(5)?,
+        ))
+    };
+    let rows = match norm_anchors {
+        NormalizedAnchors::Single(single) => {
+            let mut s = c.prepare_cached(&anchored_in_scope_with_anchor_sql(true, flags.tags))?;
+            s.query_map(params![scoped_project, single, limit as i64], map_row)?
+                .collect::<rusqlite::Result<Vec<_>>>()?
+        }
+        NormalizedAnchors::Multi(normalized) => {
+            let mut s = c.prepare_cached(&anchored_in_scope_with_anchor_sql(false, flags.tags))?;
+            s.query_map(
+                params![
+                    scoped_project,
+                    serde_json::to_string(&normalized)?,
+                    limit as i64
+                ],
+                map_row,
+            )?
+            .collect::<rusqlite::Result<Vec<_>>>()?
+        }
+    };
 
     if rows.is_empty() {
         return Ok(vec![]);
     }
     let row_ids: Vec<i64> = rows.iter().map(|(id, ..)| *id).collect();
     // A failed tag/origin lookup (e.g. SQLITE_BUSY) keeps the rows, without tags or origin.
-    let hydrated = Hydrated::load(c, &row_ids).unwrap_or_default();
+    let hydrated = load_hydrated(c, &row_ids, flags.tags, flags.origins).unwrap_or_default();
     Ok(rows
         .into_iter()
         .map(|(id, kind, sc, date, text, matched)| {
@@ -278,10 +469,11 @@ pub fn match_error_signatures(
 /// The normalized failure signatures and context anchors of one error query.
 struct SignatureQuery {
     sig_weights: HashMap<String, u32>,
-    /// Every anchor to look up: signatures, failing test names, then context anchors.
-    anchors: Vec<String>,
+    /// Signature and failing test anchors queried first (never mixed with hot context files).
+    sig_anchors: Vec<String>,
     test_symbols: HashSet<String>,
-    context: HashSet<String>,
+    /// Context anchors probed only for matched signature candidates to compute corroboration.
+    context_anchors: Vec<String>,
     has_code_or_exc: bool,
     composite_exc_classes: HashSet<String>,
 }
@@ -290,8 +482,8 @@ impl SignatureQuery {
     /// Normalize and weigh the signatures; `None` when none of them carries weight.
     fn parse(signatures: &[String], context_anchors: &[String]) -> Option<Self> {
         let mut sig_weights: HashMap<String, u32> = HashMap::new();
-        let mut query_anchors: Vec<String> = Vec::new();
-        let mut query_seen: HashSet<String> = HashSet::new();
+        let mut sig_anchors: Vec<String> = Vec::new();
+        let mut sig_seen: HashSet<String> = HashSet::new();
         let mut test_symbols: HashSet<String> = HashSet::new();
         let mut query_has_code_or_exc = false;
         let mut query_composite_exc_classes: HashSet<String> = HashSet::new();
@@ -319,35 +511,35 @@ impl SignatureQuery {
                 && test_name.len() >= 4
             {
                 test_symbols.insert(test_name.to_string());
-                if query_seen.insert(test_name.to_string()) {
-                    query_anchors.push(test_name.to_string());
+                if sig_seen.insert(test_name.to_string()) {
+                    sig_anchors.push(test_name.to_string());
                 }
             }
             sig_weights.insert(norm.clone(), w);
-            if query_seen.insert(norm.clone()) {
-                query_anchors.push(norm);
+            if sig_seen.insert(norm.clone()) {
+                sig_anchors.push(norm);
             }
         }
         if sig_weights.is_empty() {
             return None;
         }
 
-        let mut context_set: HashSet<String> = HashSet::new();
+        let mut context_list: Vec<String> = Vec::new();
+        let mut context_seen: HashSet<String> = HashSet::new();
         for raw in context_anchors {
             if let Some(norm) = anchor(raw)
                 && !sig_weights.contains_key(&norm)
                 && !test_symbols.contains(&norm)
-                && context_set.insert(norm.clone())
-                && query_seen.insert(norm.clone())
+                && context_seen.insert(norm.clone())
             {
-                query_anchors.push(norm);
+                context_list.push(norm);
             }
         }
         Some(Self {
             sig_weights,
-            anchors: query_anchors,
+            sig_anchors,
             test_symbols,
-            context: context_set,
+            context_anchors: context_list,
             has_code_or_exc: query_has_code_or_exc,
             composite_exc_classes: query_composite_exc_classes,
         })
@@ -357,6 +549,7 @@ impl SignatureQuery {
 /// A memory whose indexed anchors matched the query, with what it matched.
 struct Candidate {
     id: i64,
+    source_id: i64,
     kind: String,
     scope: String,
     observed_at: String,
@@ -369,44 +562,60 @@ struct Candidate {
     only_bare_exc_classes: Vec<String>,
 }
 
-/// Primary lookup: live `fix`/`fact` memories in scope whose indexed anchors match a signature, scored. Rows that matched
-/// only context anchors are dropped.
+/// Primary lookup: live `fix`/`fact` memories in scope whose indexed anchors match a failure signature or test symbol,
+/// scored. Context anchors are probed only for matched candidates so hot files never allocate/discard rows.
 fn anchor_candidates(
     c: &Connection,
     query: &SignatureQuery,
     scoped_project: Option<&str>,
 ) -> Result<HashMap<i64, Candidate>> {
     let mut candidates: HashMap<i64, Candidate> = HashMap::new();
-    if !has_anchors(c)? {
+    let flags = anchored_table_flags(c)?;
+    if !flags.anchors || query.sig_anchors.is_empty() {
         return Ok(candidates);
     }
-    let mut s = c.prepare_cached(&format!(
-        "SELECT ch.id, m.kind, {MEMORY_SCOPE}, m.observed_at, a.anchor
-         FROM memory_anchors a
-         JOIN sources s ON s.id=a.source_id
-         JOIN memories m ON m.source_id=s.id
-         JOIN chunks ch ON ch.source_id=s.id
-         WHERE {}
-           AND m.kind IN ('fix','fact')
-           AND a.anchor IN (SELECT value FROM json_each(?2))",
-        crate::scope::recall_where(ScopeFilter::GlobalOrOptional("?1"), crate::has_tags(c)?)
-    ))?;
-    let rows = s.query_map(
-        params![scoped_project, serde_json::to_string(&query.anchors)?],
-        |r| {
-            Ok((
-                r.get::<_, i64>(0)?,
-                r.get::<_, String>(1)?,
-                r.get::<_, String>(2)?,
-                r.get::<_, String>(3)?,
-                r.get::<_, String>(4)?,
-            ))
-        },
-    )?;
-    for row in rows {
-        let (id, kind, sc, observed_at, matched_anchor) = row?;
+    let rows: Vec<(i64, i64, String, String, String, String)> = match query.sig_anchors.as_slice() {
+        [single] => {
+            let mut s = c.prepare_cached(&anchor_candidates_sql(true, flags.tags))?;
+            s.query_map(params![scoped_project, single], |r| {
+                Ok((
+                    r.get::<_, i64>(0)?,
+                    r.get::<_, i64>(1)?,
+                    r.get::<_, String>(2)?,
+                    r.get::<_, String>(3)?,
+                    r.get::<_, String>(4)?,
+                    r.get::<_, String>(5)?,
+                ))
+            })?
+            .collect::<rusqlite::Result<Vec<_>>>()?
+        }
+        many => {
+            let mut s = c.prepare_cached(&anchor_candidates_sql(false, flags.tags))?;
+            s.query_map(params![scoped_project, serde_json::to_string(many)?], |r| {
+                Ok((
+                    r.get::<_, i64>(0)?,
+                    r.get::<_, i64>(1)?,
+                    r.get::<_, String>(2)?,
+                    r.get::<_, String>(3)?,
+                    r.get::<_, String>(4)?,
+                    r.get::<_, String>(5)?,
+                ))
+            })?
+            .collect::<rusqlite::Result<Vec<_>>>()?
+        }
+    };
+    for (id, source_id, kind, sc, observed_at, matched_anchor) in rows {
+        let (w, is_test_sym) = if let Some(&sig_w) = query.sig_weights.get(&matched_anchor) {
+            (sig_w, false)
+        } else if kind == "fix" && query.test_symbols.contains(&matched_anchor) {
+            // Exact failing test symbol match on a `fix` memory (e.g. backticked Rust test name).
+            (85, true)
+        } else {
+            continue;
+        };
         let entry = candidates.entry(id).or_insert_with(|| Candidate {
             id,
+            source_id,
             kind,
             scope: sc,
             observed_at,
@@ -418,13 +627,11 @@ fn anchor_candidates(
             only_cmd_match: true,
             only_bare_exc_classes: Vec::new(),
         });
-        if let Some(&w) = query.sig_weights.get(&matched_anchor) {
-            if !entry.matched_sigs.contains(&matched_anchor) {
-                entry.matched_sigs.push(matched_anchor.clone());
-                entry.sig_score = entry.sig_score.saturating_add(w);
-                if w > entry.best_sig_weight {
-                    entry.best_sig_weight = w;
-                }
+        if !entry.matched_sigs.contains(&matched_anchor) {
+            if is_test_sym {
+                entry.has_tier1 = true;
+                entry.only_cmd_match = false;
+            } else {
                 if w >= 90 {
                     entry.has_tier1 = true;
                 }
@@ -437,25 +644,58 @@ fn anchor_candidates(
                     entry.only_bare_exc_classes.push(rest.to_string());
                 }
             }
-        } else if query.test_symbols.contains(&matched_anchor) {
-            // Exact failing test symbol match on a `fix` memory (e.g. backticked Rust test name).
-            let w = 85;
-            if entry.kind == "fix" && !entry.matched_sigs.contains(&matched_anchor) {
-                entry.matched_sigs.push(matched_anchor);
-                entry.sig_score = entry.sig_score.saturating_add(w);
-                if w > entry.best_sig_weight {
-                    entry.best_sig_weight = w;
-                }
-                entry.has_tier1 = true;
-                entry.only_cmd_match = false;
+            entry.matched_sigs.push(matched_anchor);
+            entry.sig_score = entry.sig_score.saturating_add(w);
+            if w > entry.best_sig_weight {
+                entry.best_sig_weight = w;
             }
-        } else if query.context.contains(&matched_anchor) {
-            entry.corroboration = (entry.corroboration + 20).min(40);
         }
     }
 
-    // Drop context-only rows that did not match any failure signature.
-    candidates.retain(|_, cand| cand.best_sig_weight > 0);
+    if !candidates.is_empty() && !query.context_anchors.is_empty() {
+        let mut source_to_cands: HashMap<i64, Vec<i64>> = HashMap::new();
+        for cand in candidates.values() {
+            source_to_cands
+                .entry(cand.source_id)
+                .or_default()
+                .push(cand.id);
+        }
+        let source_ids: Vec<i64> = source_to_cands.keys().copied().collect();
+        let src_json = serde_json::to_string(&source_ids)?;
+        let mut bump = |source_id: i64| {
+            if let Some(cids) = source_to_cands.get(&source_id) {
+                for &cid in cids {
+                    if let Some(entry) = candidates.get_mut(&cid) {
+                        entry.corroboration = (entry.corroboration + 20).min(40);
+                    }
+                }
+            }
+        };
+        match query.context_anchors.as_slice() {
+            [single_ctx] => {
+                let mut s = c.prepare_cached(
+                    "SELECT a.source_id FROM memory_anchors a
+                     WHERE a.source_id IN (SELECT value FROM json_each(?1))
+                       AND a.anchor = ?2",
+                )?;
+                for row in s.query_map(params![src_json, single_ctx], |r| r.get::<_, i64>(0))? {
+                    bump(row?);
+                }
+            }
+            many_ctx => {
+                let ctx_json = serde_json::to_string(many_ctx)?;
+                let mut s = c.prepare_cached(
+                    "SELECT a.source_id FROM memory_anchors a
+                     WHERE a.source_id IN (SELECT value FROM json_each(?1))
+                       AND a.anchor IN (SELECT value FROM json_each(?2))",
+                )?;
+                for row in s.query_map(params![src_json, ctx_json], |r| r.get::<_, i64>(0))? {
+                    bump(row?);
+                }
+            }
+        }
+    }
+
     Ok(candidates)
 }
 
@@ -489,7 +729,15 @@ fn rank_anchor_candidates(
     let tags = tags_for_ids(c, &cand_ids)?;
     let tier2_ids: Vec<i64> = candidates
         .values()
-        .filter(|cand| !cand.has_tier1)
+        .filter(|cand| {
+            cand.kind == "fix"
+                && !cand.has_tier1
+                && ((cand.only_cmd_match && query.has_code_or_exc)
+                    || cand
+                        .only_bare_exc_classes
+                        .iter()
+                        .any(|cls| query.composite_exc_classes.contains(cls)))
+        })
         .map(|cand| cand.id)
         .collect();
     let tier2_anchors = anchors_for_ids(c, &tier2_ids)?;
@@ -534,9 +782,11 @@ fn rank_anchor_candidates(
             if !cand.only_bare_exc_classes.is_empty()
                 && cand.only_bare_exc_classes.iter().any(|cls| {
                     query.composite_exc_classes.contains(cls)
-                        && own_anchors
-                            .iter()
-                            .any(|a| a.starts_with(&format!("err:exc:{cls}:")))
+                        && own_anchors.iter().any(|a| {
+                            a.strip_prefix("err:exc:")
+                                .and_then(|r| r.strip_prefix(cls.as_str()))
+                                .is_some_and(|r| r.starts_with(':'))
+                        })
                 })
             {
                 continue;
@@ -609,6 +859,7 @@ fn fts_fallback(
         .map(|t| format!("\"{t}\""))
         .collect::<Vec<_>>()
         .join(" OR ");
+    let flags = anchored_table_flags(c)?;
     let mut stmt = c.prepare_cached(&format!(
         "SELECT ch.id, m.kind, {MEMORY_SCOPE}, m.observed_at, ch.text
          FROM search_fts
@@ -619,7 +870,7 @@ fn fts_fallback(
            AND {}
            AND m.kind='fix'
          ORDER BY m.observed_at DESC, ch.id DESC",
-        crate::scope::recall_where(ScopeFilter::GlobalOrOptional("?2"), crate::has_tags(c)?)
+        crate::scope::recall_where(ScopeFilter::GlobalOrOptional("?2"), flags.tags)
     ))?;
     let rows: Vec<(i64, String, String, String, String)> = stmt
         .query_map(params![fts_query, scoped_project], |r| {
@@ -682,7 +933,7 @@ fn fts_fallback(
     verified.truncate(limit);
     let ids: Vec<i64> = verified.iter().map(|v| v.id).collect();
     // A failed tag/origin lookup (e.g. SQLITE_BUSY) keeps the rows, without tags or origin.
-    let hydrated = Hydrated::load(c, &ids).unwrap_or_default();
+    let hydrated = load_hydrated(c, &ids, flags.tags, flags.origins).unwrap_or_default();
     Ok(verified
         .into_iter()
         .map(|hit| {
@@ -710,9 +961,6 @@ pub fn anchored_under(
     project: Option<&str>,
     limit: usize,
 ) -> Result<(i64, Vec<Value>)> {
-    if !has_anchors(c)? {
-        return Ok((0, vec![]));
-    }
     let under_raw = under.trim().replace('\\', "/");
     if under_raw.is_empty() {
         return Ok((0, vec![]));
@@ -725,15 +973,22 @@ pub fn anchored_under(
     } else {
         under_trimmed
     };
+    if !has_anchors(c)? {
+        return Ok((0, vec![]));
+    }
     let project = project.map(normalize_scope);
     let scope =
         crate::scope::recall_where(ScopeFilter::GlobalOrOptional("?1"), crate::has_tags(c)?);
-    let from = "FROM memory_anchors a JOIN sources s ON s.id=a.source_id JOIN memories m ON m.source_id=s.id
-         JOIN chunks ch ON ch.source_id=s.id";
-    let (filter, mut args): (&str, Vec<rusqlite::types::Value>) = if under_norm == "." {
+    let (root_filter, mut args): (Option<&str>, Vec<rusqlite::types::Value>) = if under_norm == "."
+    {
         // SQL cannot tell `Cargo.toml` or `Makefile` from `Pool.new`; the sweep's classifier can, on the few distinct candidates.
         let mut q = c.prepare_cached(&format!(
-            "SELECT DISTINCT a.anchor {from} WHERE {scope}
+            "SELECT DISTINCT a.anchor
+             FROM memory_anchors a
+             CROSS JOIN sources s ON s.id=a.source_id
+             CROSS JOIN memories m ON m.source_id=s.id
+             WHERE {scope}
+               AND EXISTS(SELECT 1 FROM chunks ch WHERE ch.source_id=s.id)
                AND a.anchor NOT LIKE '%/%' AND a.anchor NOT LIKE 'err:%'"
         ))?;
         let files: Vec<String> = q
@@ -742,14 +997,17 @@ pub fn anchored_under(
             .into_iter()
             .filter(|a| classify_anchor(a) == AnchorKind::Path)
             .collect();
+        if files.is_empty() {
+            return Ok((0, vec![]));
+        }
         (
-            "a.anchor IN (SELECT value FROM json_each(?2))",
+            Some("a.anchor IN (SELECT value FROM json_each(?2))"),
             vec![serde_json::to_string(&files)?.into()],
         )
     } else {
         // [under/, under0) keeps LIKE's ASCII case folding for descendants and can seek the NOCASE index.
         (
-            "(a.anchor = ?2 OR (a.anchor COLLATE NOCASE >= ?3 AND a.anchor COLLATE NOCASE < ?4))",
+            None,
             vec![
                 under_norm.to_string().into(),
                 format!("{under_norm}/").into(),
@@ -757,20 +1015,15 @@ pub fn anchored_under(
             ],
         )
     };
-    let base = format!("{from} WHERE {scope} AND {filter}");
     args.insert(0, project.into());
     let n: i64 = c
-        .prepare_cached(&format!("SELECT count(DISTINCT s.id) {base}"))?
+        .prepare_cached(&anchored_under_count_sql(&scope, root_filter))?
         .query_row(rusqlite::params_from_iter(&args), |r| r.get(0))?;
-    if n == 0 {
-        return Ok((0, vec![]));
+    if n == 0 || limit == 0 {
+        return Ok((n, vec![]));
     }
     args.push((limit as i64).into());
-    let mut q = c.prepare_cached(&format!(
-        "SELECT DISTINCT ch.id, m.kind, {MEMORY_SCOPE}, m.observed_at, ch.text {base}
-         ORDER BY m.observed_at DESC, ch.id DESC LIMIT ?{}",
-        args.len()
-    ))?;
+    let mut q = c.prepare_cached(&anchored_under_rows_sql(&scope, root_filter, args.len()))?;
     let rows = q
         .query_map(rusqlite::params_from_iter(&args), |r| {
             Ok(json!({
@@ -1144,9 +1397,9 @@ mod tests {
             .collect();
         remember(&mut c, &Value::Array(items), &[], "cli")?;
 
-        // Verify EXPLAIN QUERY PLAN for single-anchor, multi-anchor, and non-root anchored_under.
-        let scope_where =
-            crate::scope::recall_where(ScopeFilter::GlobalOrOptional("?1"), crate::has_tags(&c)?);
+        // Verify EXPLAIN QUERY PLAN for all anchored lookups (never scanning source_status or memory_anchors).
+        let tagged = crate::has_tags(&c)?;
+        let scope_where = crate::scope::recall_where(ScopeFilter::GlobalOrOptional("?1"), tagged);
         let explain = |sql: &str, params: &[&dyn rusqlite::ToSql]| -> Result<Vec<String>> {
             let mut stmt = c.prepare(&format!("EXPLAIN QUERY PLAN {sql}"))?;
             let rows = stmt
@@ -1163,22 +1416,29 @@ mod tests {
                 "{label}: unexpected full scan of memory_anchors: {plan:?}"
             );
             assert!(
-                plan.iter().any(|d| d.contains("SEARCH a USING")),
-                "{label}: expected index seek on memory_anchors (`SEARCH a USING`), got: {plan:?}"
+                !plan.first().is_some_and(|d| d.contains("source_status"))
+                    && !plan.iter().any(|d| d.contains("source_status (status=?)")),
+                "{label}: unexpected source_status outer scan: {plan:?}"
+            );
+            assert!(
+                plan.first().is_some_and(|d| d.contains("SEARCH a USING")),
+                "{label}: expected outer index seek on memory_anchors (`SEARCH a USING`), got: {plan:?}"
             );
         };
 
-        let single_sql = format!(
-            "SELECT ch.id, m.kind, {MEMORY_SCOPE}, m.observed_at, ch.text
-             FROM memory_anchors a
-             JOIN sources s ON s.id=a.source_id
-             JOIN memories m ON m.source_id=s.id
-             JOIN chunks ch ON ch.source_id=s.id
-             WHERE {scope_where} AND a.anchor = ?2
-             ORDER BY CASE WHEN m.kind='fix' THEN 0 ELSE 1 END, m.observed_at DESC, ch.id DESC
-             LIMIT ?3"
-        );
-        let single_plan = explain(&single_sql, &[&Some("proj"), &"src/main.rs", &10_i64])?;
+        let anchored_single_plan =
+            explain(&anchored_sql(true, tagged), &[&"src/main.rs", &10_i64])?;
+        assert_uses_anchor_index("anchored(single)", &anchored_single_plan);
+        let anchored_multi_plan = explain(
+            &anchored_sql(false, tagged),
+            &[&"[\"src/main.rs\",\"src/lib.rs\"]", &10_i64],
+        )?;
+        assert_uses_anchor_index("anchored(multi)", &anchored_multi_plan);
+
+        let single_plan = explain(
+            &anchored_in_scope_sql(true, tagged),
+            &[&Some("proj"), &"src/main.rs", &10_i64],
+        )?;
         assert_uses_anchor_index("anchored_in_scope(single)", &single_plan);
         assert!(
             single_plan
@@ -1187,41 +1447,83 @@ mod tests {
             "anchored_in_scope(single) expected memory_anchors_by_anchor index, got: {single_plan:?}"
         );
 
-        let multi_sql = format!(
-            "SELECT DISTINCT ch.id, m.kind, {MEMORY_SCOPE}, m.observed_at, ch.text
-             FROM memory_anchors a
-             JOIN sources s ON s.id=a.source_id
-             JOIN memories m ON m.source_id=s.id
-             JOIN chunks ch ON ch.source_id=s.id
-             WHERE {scope_where} AND a.anchor IN (SELECT value FROM json_each(?2))
-             ORDER BY CASE WHEN m.kind='fix' THEN 0 ELSE 1 END, m.observed_at DESC, ch.id DESC
-             LIMIT ?3"
-        );
         let multi_plan = explain(
-            &multi_sql,
+            &anchored_in_scope_sql(false, tagged),
             &[&Some("proj"), &"[\"src/main.rs\",\"src/lib.rs\"]", &10_i64],
         )?;
         assert_uses_anchor_index("anchored_in_scope(multi)", &multi_plan);
 
-        let under_base = format!(
-            "FROM memory_anchors a JOIN sources s ON s.id=a.source_id JOIN memories m ON m.source_id=s.id
-             JOIN chunks ch ON ch.source_id=s.id
-             WHERE {scope_where} AND (a.anchor = ?2 OR (a.anchor COLLATE NOCASE >= ?3 AND a.anchor COLLATE NOCASE < ?4))"
+        let with_anchor_single_plan = explain(
+            &anchored_in_scope_with_anchor_sql(true, tagged),
+            &[&Some("proj"), &"src/main.rs", &10_i64],
+        )?;
+        assert_uses_anchor_index(
+            "anchored_in_scope_with_anchor(single)",
+            &with_anchor_single_plan,
         );
+        assert!(
+            !with_anchor_single_plan
+                .iter()
+                .any(|d| d.contains("GROUP BY")),
+            "anchored_in_scope_with_anchor(single) should not use GROUP BY: {with_anchor_single_plan:?}"
+        );
+
+        let with_anchor_multi_plan = explain(
+            &anchored_in_scope_with_anchor_sql(false, tagged),
+            &[&Some("proj"), &"[\"src/main.rs\",\"src/lib.rs\"]", &10_i64],
+        )?;
+        assert_uses_anchor_index(
+            "anchored_in_scope_with_anchor(multi)",
+            &with_anchor_multi_plan,
+        );
+
+        let cand_single_plan = explain(
+            &anchor_candidates_sql(true, tagged),
+            &[&Some("proj"), &"err:code:E0382"],
+        )?;
+        assert_uses_anchor_index("anchor_candidates(single)", &cand_single_plan);
+
+        let cand_multi_plan = explain(
+            &anchor_candidates_sql(false, tagged),
+            &[&Some("proj"), &"[\"err:code:E0382\",\"err:code:E0502\"]"],
+        )?;
+        assert_uses_anchor_index("anchor_candidates(multi)", &cand_multi_plan);
+
+        let assert_uses_anchor_union_index = |label: &str, plan: &[String]| {
+            assert!(
+                !plan
+                    .iter()
+                    .any(|d| d.contains("SCAN memory_anchors") || d.contains("SCAN a USING")),
+                "{label}: unexpected full scan of memory_anchors: {plan:?}"
+            );
+            assert!(
+                !plan.first().is_some_and(|d| d.contains("source_status"))
+                    && !plan.iter().any(|d| d.contains("source_status (status=?)")),
+                "{label}: unexpected source_status outer scan: {plan:?}"
+            );
+            assert!(
+                plan.iter()
+                    .any(|d| d.contains("SEARCH a USING COVERING INDEX memory_anchors_by_anchor (")),
+                "{label}: expected exact index seek on memory_anchors_by_anchor, got: {plan:?}"
+            );
+            assert!(
+                plan.iter()
+                    .any(|d| d.contains("memory_anchors_by_anchor_nocase")),
+                "{label}: expected range index seek on memory_anchors_by_anchor_nocase, got: {plan:?}"
+            );
+        };
+
         let under_count_plan = explain(
-            &format!("SELECT count(DISTINCT s.id) {under_base}"),
+            &anchored_under_count_sql(&scope_where, None),
             &[&Some("proj"), &"src", &"src/", &"src0"],
         )?;
-        assert_uses_anchor_index("anchored_under(count)", &under_count_plan);
+        assert_uses_anchor_union_index("anchored_under(count)", &under_count_plan);
 
         let under_rows_plan = explain(
-            &format!(
-                "SELECT DISTINCT ch.id, m.kind, {MEMORY_SCOPE}, m.observed_at, ch.text {under_base}
-                 ORDER BY m.observed_at DESC, ch.id DESC LIMIT ?5"
-            ),
+            &anchored_under_rows_sql(&scope_where, None, 5),
             &[&Some("proj"), &"src", &"src/", &"src0", &10_i64],
         )?;
-        assert_uses_anchor_index("anchored_under(rows)", &under_rows_plan);
+        assert_uses_anchor_union_index("anchored_under(rows)", &under_rows_plan);
 
         // Warm prepared statements before counting per-call Rust heap allocations.
         let single_arg = vec!["src/main.rs".to_string()];

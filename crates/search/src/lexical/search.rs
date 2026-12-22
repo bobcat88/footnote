@@ -1,19 +1,51 @@
 use super::{Open, analyzer};
 use anyhow::Result;
+use rustc_hash::FxHashMap;
 use std::{
     collections::{BTreeSet, HashSet},
     sync::Arc,
 };
 use tantivy::{
-    DocAddress, DocId, Score, SegmentOrdinal, SegmentReader, Term,
+    DocAddress, DocId, IndexReader, Score, SegmentOrdinal, SegmentReader, Term,
     collector::{
         Collector, ComparableDoc, SegmentCollector, TopNComputer, sort_key::NaturalComparator,
     },
     columnar::ColumnValues,
+    index::SegmentId,
     query::{BooleanQuery, Occur, Query, TermQuery},
-    schema::IndexRecordOption,
+    schema::{Field, IndexRecordOption},
     tokenizer::TokenStream,
 };
+
+/// Per-segment fast-field `id` columns and URL-field presence cached on `Open`/reload.
+#[derive(Clone)]
+pub(super) struct SegmentCache {
+    pub(super) id_cols: FxHashMap<SegmentId, Arc<dyn ColumnValues<u64>>>,
+    pub(super) has_url_terms: bool,
+}
+
+impl SegmentCache {
+    pub(super) fn from_reader(reader: &IndexReader, url: Field) -> Self {
+        let searcher = reader.searcher();
+        let segments = searcher.segment_readers();
+        let mut id_cols = FxHashMap::with_capacity_and_hasher(segments.len(), Default::default());
+        let mut has_url_terms = false;
+        for segment in segments {
+            if let Ok(col) = segment.fast_fields().u64("id") {
+                id_cols.insert(segment.segment_id(), col.first_or_default_col(u64::MAX));
+            }
+            if !has_url_terms {
+                has_url_terms = segment
+                    .inverted_index(url)
+                    .map_or(true, |inv| inv.terms().num_terms() > 0);
+            }
+        }
+        Self {
+            id_cols,
+            has_url_terms,
+        }
+    }
+}
 
 enum IdBounds {
     Empty,
@@ -101,8 +133,9 @@ fn segment_top_n_limit(limit: usize, segment_num_docs: u32) -> usize {
     limit.min(segment_num_docs as usize)
 }
 
-struct IdFilteredTopDocs {
+struct IdFilteredTopDocs<'a> {
     limit: usize,
+    id_cols: &'a FxHashMap<SegmentId, Arc<dyn ColumnValues<u64>>>,
     only: Option<Arc<IdFilter>>,
     except: Option<Arc<IdFilter>>,
 }
@@ -115,7 +148,7 @@ struct IdFilteredSegmentCollector {
     computer: TopNComputer<HitKey, DocAddress, NaturalComparator>,
 }
 
-impl Collector for IdFilteredTopDocs {
+impl Collector for IdFilteredTopDocs<'_> {
     type Fruit = Vec<ComparableDoc<HitKey, DocAddress>>;
     type Child = IdFilteredSegmentCollector;
 
@@ -124,11 +157,14 @@ impl Collector for IdFilteredTopDocs {
         segment_local_id: SegmentOrdinal,
         segment: &SegmentReader,
     ) -> tantivy::Result<Self::Child> {
-        // Open the `id` fast field once per segment for both filtering and tie-breaking.
-        let ids = segment
-            .fast_fields()
-            .u64("id")?
-            .first_or_default_col(u64::MAX);
+        // Reuse cached `id` fast-field column; fall back to opening it (preserves missing-field errors).
+        let ids = match self.id_cols.get(&segment.segment_id()) {
+            Some(col) => Arc::clone(col),
+            None => segment
+                .fast_fields()
+                .u64("id")?
+                .first_or_default_col(u64::MAX),
+        };
         Ok(IdFilteredSegmentCollector {
             segment_ord: segment_local_id,
             ids,
@@ -162,6 +198,11 @@ impl SegmentCollector for IdFilteredSegmentCollector {
 
     #[inline]
     fn collect(&mut self, doc: DocId, score: Score) {
+        if let Some((min_score, _)) = self.computer.threshold
+            && score < min_score
+        {
+            return;
+        }
         let id = self.ids.get_val(doc);
         if id == u64::MAX {
             return;
@@ -180,6 +221,42 @@ impl SegmentCollector for IdFilteredSegmentCollector {
     fn harvest(self) -> Self::Fruit {
         self.computer.into_sorted_vec()
     }
+}
+
+#[cfg(test)]
+pub(super) type ScoredPairs = Vec<(u64, Score)>;
+
+#[cfg(test)]
+pub(super) fn collect_with_synthetic_scores(
+    ids: Arc<dyn ColumnValues<u64>>,
+    limit: usize,
+    scored_docs: &[(DocId, Score)],
+) -> (ScoredPairs, ScoredPairs) {
+    let mut pruned = IdFilteredSegmentCollector {
+        segment_ord: 0,
+        ids: Arc::clone(&ids),
+        only: None,
+        except: None,
+        computer: TopNComputer::new_with_comparator(limit, NaturalComparator),
+    };
+    let mut reference: TopNComputer<HitKey, DocAddress, NaturalComparator> =
+        TopNComputer::new_with_comparator(limit, NaturalComparator);
+    for &(doc, score) in scored_docs {
+        pruned.collect(doc, score);
+        let id = ids.get_val(doc);
+        if id != u64::MAX {
+            reference.push((score, std::cmp::Reverse(id)), DocAddress::new(0, doc));
+        }
+    }
+    let to_pairs = |v: Vec<ComparableDoc<HitKey, DocAddress>>| -> Vec<(u64, Score)> {
+        v.into_iter()
+            .map(|d| (d.sort_key.1.0, d.sort_key.0))
+            .collect()
+    };
+    (
+        to_pairs(pruned.harvest()),
+        to_pairs(reference.into_sorted_vec()),
+    )
 }
 
 thread_local! {
@@ -202,14 +279,22 @@ pub(super) fn query_hits(
         let mut analyzer = cell.borrow_mut();
         let mut stream = analyzer.token_stream(query);
         while stream.advance() {
-            terms.insert(stream.token().text.clone());
+            let text = &stream.token().text;
+            if !terms.contains(text.as_str()) {
+                terms.insert(text.clone());
+            }
         }
     });
     if terms.is_empty() {
         return Ok(vec![]);
     }
 
-    let mut clauses: Vec<(Occur, Box<dyn Query>)> = Vec::with_capacity(terms.len() * 2);
+    let has_url_terms = open.segments.has_url_terms;
+    let mut clauses: Vec<(Occur, Box<dyn Query>)> = Vec::with_capacity(if has_url_terms {
+        terms.len() * 2
+    } else {
+        terms.len()
+    });
     for term in &terms {
         clauses.push((
             Occur::Should,
@@ -218,14 +303,16 @@ pub(super) fn query_hits(
                 IndexRecordOption::WithFreqs,
             )) as Box<dyn Query>,
         ));
-        // Unweighted URL-slug signal (#48): matches crawled documentation URL segments without affecting repos or memory.
-        clauses.push((
-            Occur::Should,
-            Box::new(TermQuery::new(
-                Term::from_field_text(open.url, term),
-                IndexRecordOption::Basic,
-            )) as Box<dyn Query>,
-        ));
+        if has_url_terms {
+            // Unweighted URL-slug signal (#48): matches crawled documentation URL segments without affecting repos or memory.
+            clauses.push((
+                Occur::Should,
+                Box::new(TermQuery::new(
+                    Term::from_field_text(open.url, term),
+                    IndexRecordOption::Basic,
+                )) as Box<dyn Query>,
+            ));
+        }
     }
 
     let searcher = open.reader.searcher();
@@ -234,7 +321,9 @@ pub(super) fn query_hits(
     let only_filter = only.map(|ids| Arc::new(IdFilter::new(ids)));
     if only_filter.as_ref().is_some_and(|f| f.is_empty_bits()) {
         for segment in searcher.segment_readers() {
-            segment.fast_fields().u64("id")?;
+            if !open.segments.id_cols.contains_key(&segment.segment_id()) {
+                segment.fast_fields().u64("id")?;
+            }
         }
         return Ok(vec![]);
     }
@@ -245,6 +334,7 @@ pub(super) fn query_hits(
 
     let collector = IdFilteredTopDocs {
         limit: n,
+        id_cols: &open.segments.id_cols,
         only: only_filter,
         except: except_filter,
     };
@@ -314,6 +404,7 @@ mod tests {
             .reload_policy(tantivy::ReloadPolicy::Manual)
             .try_into()
             .unwrap();
+        let segments = SegmentCache::from_reader(&reader, url);
         Open {
             dir: PathBuf::new(),
             built_seq: 0,
@@ -323,6 +414,8 @@ mod tests {
             body,
             url,
             meta_stamp: None,
+            segments,
+            has_sources: None,
         }
     }
 
@@ -505,6 +598,7 @@ mod tests {
             .reload_policy(tantivy::ReloadPolicy::Manual)
             .try_into()
             .unwrap();
+        let segments = SegmentCache::from_reader(&reader, url);
         let open = Open {
             dir: PathBuf::new(),
             built_seq: 0,
@@ -514,6 +608,8 @@ mod tests {
             body,
             url,
             meta_stamp: None,
+            segments,
+            has_sources: None,
         };
         let empty = HashSet::new();
         let neg: HashSet<i64> = [-1, -2].into_iter().collect();

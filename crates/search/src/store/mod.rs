@@ -201,23 +201,37 @@ const OPEN_BUSY: Duration = Duration::from_secs(30);
 
 const SOURCE_STATUS_INDEX: &str = "CREATE INDEX IF NOT EXISTS source_status ON sources(status)";
 
-/// Build `memory_scope_norm` and `source_status` once on files that predate them. The lookup keeps later opens from taking a write lock.
+/// Build `memory_scope_norm`, `source_status`, and `memory_session` once on files that predate them. The lookup keeps later opens from taking a write lock.
 fn ensure_memory_scope_index(c: &Connection) -> Result<()> {
-    let present: bool = c
-        .prepare_cached(
-            "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='index' AND name='memory_scope_norm')",
-        )?
-        .query_row([], |r| r.get(0))?;
-    if !present {
+    let (mut scope_present, mut status_present, mut session_present) = (false, false, false);
+    {
+        let mut stmt = c.prepare_cached(
+            "SELECT name FROM sqlite_master WHERE type='index' AND name IN ('memory_scope_norm','source_status','memory_session')",
+        )?;
+        for name in stmt.query_map([], |r| r.get::<_, String>(0))? {
+            match name?.as_str() {
+                "memory_scope_norm" => scope_present = true,
+                "source_status" => status_present = true,
+                "memory_session" => session_present = true,
+                _ => {}
+            }
+        }
+    }
+    if !scope_present {
         c.execute_batch(MEMORY_SCOPE_NORM_INDEX)?;
     }
-    let status_present: bool = c
-        .prepare_cached(
-            "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='index' AND name='source_status')",
-        )?
-        .query_row([], |r| r.get(0))?;
     if !status_present {
         c.execute_batch(SOURCE_STATUS_INDEX)?;
+    }
+    if !session_present {
+        let has_session_col: bool = c
+            .prepare_cached(
+                "SELECT EXISTS(SELECT 1 FROM pragma_table_info('memories') WHERE name='session')",
+            )?
+            .query_row([], |r| r.get(0))?;
+        if has_session_col {
+            c.execute_batch("CREATE INDEX IF NOT EXISTS memory_session ON memories(session)")?;
+        }
     }
     Ok(())
 }

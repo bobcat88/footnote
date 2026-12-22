@@ -1548,3 +1548,373 @@ fn unlocked_open_does_not_capture_stale_meta_stamp() {
         "Unlocked open_with_state must not return Ok(Some) with stale meta_stamp"
     );
 }
+
+#[test]
+fn zero_chunk_append_skips_writer_and_advances_metadata() {
+    let _g = crate::CACHES.lock().unwrap_or_else(|e| e.into_inner());
+    let t = tempfile::tempdir().unwrap();
+    let c = db(t.path());
+    let dir = t.path().join("k.db.tantivy");
+
+    // Empty initial build (0 chunks) skips opening an IndexWriter (payload remains None).
+    assert_eq!(sync(&c).unwrap(), Some(0));
+    assert!(matches!(
+        read_built(&dir, None).unwrap(),
+        MetaState::Ready(0)
+    ));
+    let initial_metas = Index::open_in_dir(&dir).unwrap().load_metas().unwrap();
+    assert!(initial_metas.payload.is_none());
+    assert_eq!(top_ids(&c, "alpha", 5).unwrap(), Some(vec![]));
+
+    // Insert chunk 1 and sync -> commits payload built_seq=1.
+    c.execute(
+        "INSERT INTO chunks(heading,text) VALUES('h1','alpha one')",
+        [],
+    )
+    .unwrap();
+    assert_eq!(sync(&c).unwrap(), Some(1));
+    let metas_after_one = Index::open_in_dir(&dir).unwrap().load_metas().unwrap();
+    assert_eq!(payload_seq(&metas_after_one, &dir).unwrap(), Some(1));
+    let opstamp_after_one = metas_after_one.opstamp;
+
+    // Advance sqlite_sequence to 2 without leaving any chunk row with id=2 (rolled back / deleted).
+    c.execute(
+        "INSERT INTO chunks(heading,text) VALUES('h2','deleted row')",
+        [],
+    )
+    .unwrap();
+    c.execute("DELETE FROM chunks WHERE id = 2", []).unwrap();
+    assert_eq!(sequence(&c).unwrap(), 2);
+
+    // Sync advances footnote.json to 2 without opening a writer or bumping Tantivy's opstamp/payload.
+    assert_eq!(sync(&c).unwrap(), Some(2));
+    assert!(matches!(
+        read_built(&dir, None).unwrap(),
+        MetaState::Ready(2)
+    ));
+    let metas_after_zero = Index::open_in_dir(&dir).unwrap().load_metas().unwrap();
+    assert_eq!(payload_seq(&metas_after_zero, &dir).unwrap(), Some(1));
+    assert_eq!(metas_after_zero.opstamp, opstamp_after_one);
+    assert_eq!(top_ids(&c, "alpha", 5).unwrap(), Some(vec![1]));
+}
+
+#[test]
+fn unencrypted_sync_reuses_cached_reader_and_reloads_on_meta_change() {
+    let _g = crate::CACHES.lock().unwrap_or_else(|e| e.into_inner());
+    let _cache = exclusive_cache();
+    let t = tempfile::tempdir().unwrap();
+    let c = db(t.path());
+    let dir = t.path().join("k.db.tantivy");
+    c.execute(
+        "INSERT INTO chunks(heading,text) VALUES('h1','alpha one')",
+        [],
+    )
+    .unwrap();
+    unload();
+    let start = opened();
+
+    // First sync builds and populates OPEN cache.
+    assert_eq!(sync(&c).unwrap(), Some(1));
+    assert_eq!(opened() - start, 1);
+    let db_id = db_identity(&c).unwrap();
+    let first_reader = find_cached(&dir, &None, db_id)
+        .expect("unencrypted sync must insert reader into OPEN cache")
+        .reader
+        .clone();
+
+    // No-op sync and subsequent search both hit the cached reader with 0 disk opens.
+    assert_eq!(sync(&c).unwrap(), Some(1));
+    assert_eq!(top_ids(&c, "alpha", 5).unwrap(), Some(vec![1]));
+    assert_eq!(opened() - start, 1);
+
+    // Simulate another process incrementally appending chunk 2 and updating footnote.json on disk
+    // while our OPEN cache still holds built_seq=1 and the old meta_stamp.
+    c.execute(
+        "INSERT INTO chunks(heading,text) VALUES('h2','beta two')",
+        [],
+    )
+    .unwrap();
+    let ext_index = Index::open_in_dir(&dir).unwrap();
+    ext_index.tokenizers().register(ANALYZER, analyzer());
+    let (_, id, body, url) = schema();
+    let fields = SchemaFields { id, body, url };
+    index_chunks_and_commit(&c, &ext_index, fields, 1, 2, Some(false)).unwrap();
+    write_built(&dir, 2, db_id).unwrap();
+    drop(ext_index);
+
+    // Search detects meta_stamp change with Ready(2) > cached.built_seq(1) and reloads first_reader in place.
+    assert_eq!(top_ids(&c, "beta", 5).unwrap(), Some(vec![2]));
+    assert_eq!(
+        opened() - start,
+        1,
+        "meta_stamp change from incremental append must reload cached reader instead of reopening"
+    );
+    assert_eq!(first_reader.searcher().num_docs(), 2);
+}
+
+#[test]
+fn threshold_pruning_preserves_equal_score_tie_breaking_and_nan_handling() {
+    let t = tempfile::tempdir().unwrap();
+    let c = db(t.path());
+    c.execute_batch("BEGIN").unwrap();
+    // Mix high, equal-middle (50 tied docs), and low BM25 scores to trigger TopNComputer threshold pruning.
+    for i in 0..80 {
+        let text = if i < 10 {
+            format!("tiekey tiekey tiekey high {i}")
+        } else if i < 60 {
+            "tiekey same length payload".to_string()
+        } else {
+            format!("tiekey filler a b c d e f g h i j k l m n {i}")
+        };
+        c.execute("INSERT INTO chunks(heading,text) VALUES('h',?1)", [text])
+            .unwrap();
+    }
+    c.execute_batch("COMMIT").unwrap();
+    sync(&c).unwrap();
+
+    let all = filtered_hits(&c, "tiekey", 200, None, None)
+        .unwrap()
+        .unwrap();
+    assert_eq!(all.len(), 80);
+    for limit in [5, 10, 15, 25, 45] {
+        let got = filtered_hits(&c, "tiekey", limit, None, None)
+            .unwrap()
+            .unwrap();
+        assert_eq!(got, all[..limit], "parity mismatch at limit={limit}");
+    }
+
+    // Direct synthetic check on IdFilteredSegmentCollector: score < min_score, score == min_score tie-break, and NaN.
+    let (schema, id_field, body_field, url_field) = schema();
+    let index = Index::create_in_ram(schema);
+    index.tokenizers().register(ANALYZER, analyzer());
+    let mut writer: IndexWriter = index.writer(15_000_000).unwrap();
+    // Reverse chunk IDs relative to doc ordinals so later docs with equal score must beat earlier docs by smaller id.
+    for (doc_idx, chunk_id) in (100_u64..120).rev().enumerate() {
+        writer
+            .add_document(tantivy::doc!(
+                id_field => chunk_id,
+                body_field => format!("doc {doc_idx}"),
+                url_field => ""
+            ))
+            .unwrap();
+    }
+    writer.commit().unwrap();
+    let reader = index.reader().unwrap();
+    let searcher = reader.searcher();
+    let seg = &searcher.segment_readers()[0];
+    let ids = seg
+        .fast_fields()
+        .u64("id")
+        .unwrap()
+        .first_or_default_col(u64::MAX);
+
+    let scored_docs: Vec<(tantivy::DocId, tantivy::Score)> = vec![
+        (0, 5.0),
+        (1, 3.0),
+        (2, 4.0),
+        (3, 3.0),
+        (4, 2.0), // fills buffer to 2*limit (limit=3 -> cap 6), sets threshold after next push
+        (5, 3.0),
+        (6, 1.0),      // strictly below threshold -> pruned before id lookup
+        (7, f32::NAN), // NaN -> must match NaturalComparator behavior (not corrupt or win)
+        (8, 3.0),      // equal to threshold with smaller id -> must win tie-break
+        (9, 0.5),      // strictly below threshold
+        (10, 3.0),     // equal to threshold with even smaller id -> must win tie-break
+        (11, 6.0),     // strictly above threshold
+        (12, f32::NAN),
+        (13, 4.0), // equal to new threshold with smaller id -> must win tie-break
+    ];
+    let (pruned, reference) = search::collect_with_synthetic_scores(ids, 3, &scored_docs);
+    assert_eq!(pruned, reference);
+    assert_eq!(pruned.len(), 3);
+    assert!(pruned.iter().all(|(_, s)| !s.is_nan()));
+}
+
+#[test]
+fn has_url_terms_is_false_without_urls_and_true_with_url_slugs() {
+    let _g = crate::CACHES.lock().unwrap_or_else(|e| e.into_inner());
+    let t = tempfile::tempdir().unwrap();
+    let pages = t.path().join("pages");
+    fs::create_dir_all(&pages).unwrap();
+    fs::write(
+        pages.join("urls.json"),
+        r#"{"2.md":"https://example.com/docs/guides/urlonlytoken/"}"#,
+    )
+    .unwrap();
+
+    let c = crate::store::open(&t.path().join("urls_flag.db"), true).unwrap();
+    let dir = dir_of(&c).unwrap();
+    let db_id = db_identity(&c).unwrap();
+
+    // Source 1 has no URL mapping (Memory/Code DB behavior).
+    c.execute(
+        "INSERT INTO sources(id,root,path,sha256,revision,status,extractor) VALUES(1,'','memory:1','h1',1,'indexed','memory')",
+        [],
+    )
+    .unwrap();
+    c.execute(
+        "INSERT INTO chunks(source_id,heading,line,text) VALUES(1,'H1','1','alpha memory body')",
+        [],
+    )
+    .unwrap();
+    sync(&c).unwrap();
+    let cached = find_cached(&dir, &None, db_id).expect("cached Open after sync");
+    assert!(
+        !cached.segments.has_url_terms,
+        "corpus with zero URL terms must set has_url_terms = false"
+    );
+    assert_eq!(top_ids(&c, "alpha", 5).unwrap(), Some(vec![1]));
+
+    // Source 2 introduces a URL slug -> incremental append + reload flips has_url_terms to true.
+    c.execute(
+        "INSERT INTO sources(id,root,path,sha256,revision,status,extractor) VALUES(2,?1,?2,'h2',1,'indexed','utf8-v3')",
+        rusqlite::params![pages.to_str().unwrap(), pages.join("2.md").to_str().unwrap()],
+    )
+    .unwrap();
+    c.execute(
+        "INSERT INTO chunks(source_id,heading,line,text) VALUES(2,'H2','1','plain guide text')",
+        [],
+    )
+    .unwrap();
+    sync(&c).unwrap();
+    let cached = find_cached(&dir, &None, db_id).expect("cached Open after url append");
+    assert!(
+        cached.segments.has_url_terms,
+        "adding a URL-slug chunk must flip has_url_terms = true on reload"
+    );
+    assert_eq!(top_ids(&c, "urlonlytoken", 5).unwrap(), Some(vec![2]));
+}
+
+#[cfg(feature = "encryption")]
+#[test]
+fn encrypted_ram_index_is_pinned_against_disk_lru_eviction() {
+    let t = tempfile::tempdir().unwrap();
+    let disk_count = MAX_OPEN + 2;
+    let workers = std::thread::available_parallelism()
+        .map_or(4, std::num::NonZeroUsize::get)
+        .min(disk_count);
+    let next = std::sync::atomic::AtomicUsize::new(0);
+    let built = std::sync::Mutex::new(Vec::with_capacity(disk_count));
+    std::thread::scope(|s| {
+        for _ in 0..workers {
+            s.spawn(|| {
+                loop {
+                    let i = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    if i >= disk_count {
+                        break;
+                    }
+                    let c = crate::store::open(&t.path().join(format!("d{i}.db")), true).unwrap();
+                    c.execute(
+                        "INSERT INTO sources(root,path,sha256,revision,status,extractor) VALUES('','a.md','h',1,'indexed','md')",
+                        [],
+                    )
+                    .unwrap();
+                    c.execute(
+                        "INSERT INTO chunks(source_id,heading,line,text) VALUES(1,'H','1','diskword')",
+                        [],
+                    )
+                    .unwrap();
+                    sync(&c).unwrap();
+                    built.lock().unwrap().push((i, c));
+                }
+            });
+        }
+    });
+    let mut built = built.into_inner().unwrap();
+    built.sort_by_key(|(i, _)| *i);
+    let disk_dbs: Vec<Connection> = built.into_iter().map(|(_, c)| c).collect();
+
+    let enc_path = t.path().join("pinned_enc.db");
+    let enc_dir = PathBuf::from(format!("{}.tantivy", enc_path.display()));
+    let key = [0x33u8; 32];
+    let enc = crate::store::open_encrypted(&enc_path, true, &key).unwrap();
+    enc.execute(
+        "INSERT INTO sources(id,root,path,sha256,revision,status,extractor) VALUES(1,'r','a.md','h1',1,'indexed','md')",
+        [],
+    )
+    .unwrap();
+    crate::store::add_chunk(&enc, 1, "Enc", None, 1, "pinnedsecret token", "").unwrap();
+
+    let _g = crate::CACHES.lock().unwrap_or_else(|e| e.into_inner());
+    let _cache = exclusive_cache();
+    unload();
+
+    assert_eq!(sync(&enc).unwrap(), Some(1));
+    let enc_salt = cipher_salt(&enc).unwrap();
+    assert!(find_cached(&enc_dir, &enc_salt, None).is_some());
+
+    // Touch more than MAX_OPEN unencrypted disk corpora to overflow the 32-slot disk LRU.
+    for c in &disk_dbs {
+        assert_eq!(top_ids(c, "diskword", 5).unwrap(), Some(vec![1]));
+    }
+
+    // Encrypted RAM index must remain pinned and answer with 0 reopens.
+    assert!(
+        find_cached(&enc_dir, &enc_salt, None).is_some(),
+        "disk LRU overflow must never evict an encrypted RAM index"
+    );
+    let before = opened();
+    assert_eq!(top_ids(&enc, "pinnedsecret", 5).unwrap(), Some(vec![1]));
+    assert_eq!(
+        opened(),
+        before,
+        "pinned encrypted RAM index must not rebuild"
+    );
+}
+
+#[cfg(feature = "encryption")]
+#[test]
+fn encrypted_reload_error_recovery_checks_payload_seq_without_duplicating_docs() {
+    let _g = crate::CACHES.lock().unwrap_or_else(|e| e.into_inner());
+    let t = tempfile::tempdir().unwrap();
+    let db_path = t.path().join("enc_reload_safe.db");
+    let dir = PathBuf::from(format!("{}.tantivy", db_path.display()));
+    let key = [0x44u8; 32];
+    let c = crate::store::open_encrypted(&db_path, true, &key).unwrap();
+    c.execute(
+        "INSERT INTO sources(id,root,path,sha256,revision,status,extractor) VALUES(1,'r','a.md','h1',1,'indexed','md')",
+        [],
+    )
+    .unwrap();
+    crate::store::add_chunk(&c, 1, "H1", None, 1, "sharedenc alpha", "").unwrap();
+    assert_eq!(sync(&c).unwrap(), Some(1));
+
+    let salt = cipher_salt(&c).unwrap();
+    let (_, id, body, url) = schema();
+    let fields = SchemaFields { id, body, url };
+
+    // Insert chunk 2 and simulate index_chunks_and_commit succeeding followed by cached.reader.reload() failing
+    // (RAM index has payload built_seq=2, while OPEN still records built_seq=1).
+    crate::store::add_chunk(&c, 1, "H2", None, 2, "sharedenc beta", "").unwrap();
+    {
+        let cached = find_cached(&dir, &salt, None).expect("cached encrypted Open");
+        let index = cached.reader.searcher().index().clone();
+        index_chunks_and_commit(&c, &index, fields, 1, 2, cached.has_sources).unwrap();
+        assert_eq!(cached.built_seq, 1);
+    }
+
+    // Recovery at seq=2 must see payload_seq==2, skip re-adding chunk 2, reload reader, and hold exactly 2 docs.
+    assert_eq!(sync(&c).unwrap(), Some(2));
+    let cached2 = find_cached(&dir, &salt, None).expect("cached encrypted Open after recovery");
+    assert_eq!(cached2.built_seq, 2);
+    assert_eq!(cached2.reader.searcher().num_docs(), 2);
+    assert_eq!(top_ids(&c, "beta", 5).unwrap(), Some(vec![2]));
+
+    // Simulate the same reload failure at seq=3, then insert chunk 4 before recovery -> must only append chunk 4.
+    crate::store::add_chunk(&c, 1, "H3", None, 3, "sharedenc gamma", "").unwrap();
+    {
+        let cached = find_cached(&dir, &salt, None).expect("cached encrypted Open");
+        let index = cached.reader.searcher().index().clone();
+        index_chunks_and_commit(&c, &index, fields, 2, 3, cached.has_sources).unwrap();
+    }
+    crate::store::add_chunk(&c, 1, "H4", None, 4, "sharedenc delta", "").unwrap();
+
+    assert_eq!(sync(&c).unwrap(), Some(4));
+    let cached4 = find_cached(&dir, &salt, None).expect("cached encrypted Open at seq=4");
+    assert_eq!(cached4.built_seq, 4);
+    assert_eq!(cached4.reader.searcher().num_docs(), 4);
+    let hits = top_ids(&c, "sharedenc", 10).unwrap().unwrap();
+    assert_eq!(hits.len(), 4);
+    let unique: BTreeSet<i64> = hits.into_iter().collect();
+    assert_eq!(unique, BTreeSet::from([1, 2, 3, 4]));
+}

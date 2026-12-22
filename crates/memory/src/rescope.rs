@@ -71,12 +71,17 @@ pub fn rescope(c: &mut Connection, from: &str, to: &str) -> Result<Value> {
     );
     let tx = c.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
     crate::metadata::ensure_candidate_generation(&tx)?;
+    let scope_filter = if from == "global" {
+        ScopeFilter::ExactWithLegacyUser("?1")
+    } else {
+        ScopeFilter::Exact("?1")
+    };
     let rows: Vec<RescopeRow> = {
         let mut s = tx.prepare_cached(&format!(
             "SELECT s.id, c.id, m.kind, m.scope, m.observed_at, c.text
-             FROM memories m JOIN sources s ON s.id=m.source_id JOIN chunks c ON c.source_id=s.id
+             FROM memories m CROSS JOIN sources s ON s.id=m.source_id CROSS JOIN chunks c ON c.source_id=s.id
              WHERE {}",
-            ScopeFilter::ExactWithLegacyUser("?1").sql()
+            scope_filter.sql()
         ))?;
         s.query_map([&from], |r| {
             Ok(RescopeRow {
@@ -206,7 +211,15 @@ pub fn list(
         count_params.push(k);
         clauses.push_str(&format!(" AND m.kind=?{}", count_params.len()));
     }
-    let filter = rows_where(&clauses);
+    let filter = if scope.is_some() {
+        format!(
+            "SELECT c.id,m.kind,{MEMORY_SCOPE},m.observed_at,c.text \
+             FROM memories m CROSS JOIN sources s ON s.id=m.source_id CROSS JOIN chunks c ON c.source_id=s.id \
+             WHERE {clauses}"
+        )
+    } else {
+        rows_where(&clauses)
+    };
     let total: i64 = c
         .prepare_cached(&format!("SELECT count(*) FROM ({filter})"))?
         .query_row(
@@ -234,7 +247,7 @@ pub fn list(
     }
     let scopes: Vec<Value> = c
         .prepare_cached(&format!(
-            "SELECT {MEMORY_SCOPE}, count(*) FROM memories m JOIN sources s ON s.id=m.source_id
+            "SELECT {MEMORY_SCOPE}, count(*) FROM memories m CROSS JOIN sources s ON s.id=m.source_id
              WHERE s.status='indexed' AND {visible} GROUP BY {MEMORY_SCOPE} ORDER BY 2 DESC"
         ))?
         .query_map([], |r| {
@@ -414,5 +427,64 @@ mod tests {
         assert_eq!(mems[0]["text"], "listed row");
         assert_eq!(mems[0]["tags"], json!(["rust"]));
         assert!(mems[0]["origin"].is_null());
+    }
+
+    #[test]
+    fn rescope_and_list_explain_pin_memories_outer() {
+        let (_dir, c) = test_db();
+        let explain = |sql: &str, params: &[&dyn rusqlite::ToSql]| -> Vec<String> {
+            let mut stmt = c.prepare(&format!("EXPLAIN QUERY PLAN {sql}")).unwrap();
+            stmt.query_map(params, |r| r.get::<_, String>(3))
+                .unwrap()
+                .collect::<rusqlite::Result<_>>()
+                .unwrap()
+        };
+
+        // Non-global rescope uses ScopeFilter::Exact (single memory_scope_norm probe, no MULTI-INDEX OR).
+        let rescope_sql = format!(
+            "SELECT s.id, c.id, m.kind, m.scope, m.observed_at, c.text
+             FROM memories m CROSS JOIN sources s ON s.id=m.source_id CROSS JOIN chunks c ON c.source_id=s.id
+             WHERE {}",
+            ScopeFilter::Exact("?1").sql()
+        );
+        let d_rescope = explain(&rescope_sql, &[&"alpha"]);
+        assert!(
+            d_rescope
+                .first()
+                .is_some_and(|d| d.contains("SEARCH m USING INDEX memory_scope_norm")),
+            "non-global rescope should use single memory_scope_norm seek, got: {d_rescope:?}"
+        );
+        assert!(
+            !d_rescope.iter().any(|d| d.contains("MULTI-INDEX OR")),
+            "non-global rescope must not emit MULTI-INDEX OR: {d_rescope:?}"
+        );
+
+        // Scoped list drives from memory_scope_norm (not source_status).
+        let list_sql = format!(
+            "SELECT c.id,m.kind,{MEMORY_SCOPE},m.observed_at,c.text \
+             FROM memories m CROSS JOIN sources s ON s.id=m.source_id CROSS JOIN chunks c ON c.source_id=s.id \
+             WHERE s.status='indexed' AND {PUBLIC_MEMORY} AND {MEMORY_SCOPE}=?1 \
+             ORDER BY m.observed_at DESC, c.id DESC LIMIT 10 OFFSET 0"
+        );
+        let d_list = explain(&list_sql, &[&"alpha"]);
+        assert!(
+            d_list
+                .first()
+                .is_some_and(|d| d.contains("SEARCH m USING INDEX memory_scope_norm")),
+            "scoped list should drive from memory_scope_norm, got: {d_list:?}"
+        );
+
+        // Scopes aggregation drives from memories m via CROSS JOIN.
+        let scopes_sql = format!(
+            "SELECT {MEMORY_SCOPE}, count(*) FROM memories m CROSS JOIN sources s ON s.id=m.source_id
+             WHERE s.status='indexed' AND {PUBLIC_MEMORY} GROUP BY {MEMORY_SCOPE} ORDER BY 2 DESC"
+        );
+        let d_scopes = explain(&scopes_sql, &[]);
+        assert!(
+            d_scopes
+                .first()
+                .is_some_and(|d| d.contains("memory_scope_norm")),
+            "scopes aggregation should drive from memories m index, got: {d_scopes:?}"
+        );
     }
 }
