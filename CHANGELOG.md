@@ -5,6 +5,26 @@ Notable changes to Footnote, newest first. Versions follow semantic versioning, 
 Conventional Commits with git-cliff (`cliff.toml`) and are edited for readers; earlier entries were written by hand. A version's
 section is also its GitHub release notes.
 
+## 0.35.0 - 2026-12-22
+
+### Plugin Auto-Refresh & Vector Backfill
+
+- **Automatic plugin refresh and vector backfill on upgrades:** Upgrading via the Windows installer, the desktop Launcher, or `footnote update --from` now refreshes plugins you already installed (respecting policy, Ed25519 signatures, and SHA-256 checks; opt out with `--no-refresh-plugins`). Updating an embedding runtime or starting the daemon also automatically requeues failed embedding jobs and backfills missing memory vectors so you no longer need to run `rebuild-embeddings` by hand (#934, !681).
+
+### Concurrency, Reliability & Hardware
+
+- **Thread-safe late Vulkan backend registration:** Registering the Vulkan backend after CPU-only startup is now serialized against ggml backend and device registry reads, preventing crashes or data races under concurrent model loads and inspections (#815, !682).
+- **Timed async embedding wakeups and large-backlog draining:** The background memory embed drainer now wakes automatically for scheduled retries and stale in-flight leases, refreshes timestamps on each batch, and keeps draining cleanly past 1,024 queued jobs while still shutting down immediately (#821, !682).
+- **Curated skills stay live on held or rejected edits:** When a first agent edit to a curated skill is held for review or rejected, Footnote now keeps serving the curated skill instead of leaving an unindexed copy on disk, while preserving diffs, trials, and promotion on approval (#882, !682).
+- **More reliable Windows file and lock retries:** Transient Windows sharing and lock violations (errors 32 and 33) are now retried consistently across updates, skill folder renames, and lexical index locks (#899, !680).
+- **Accurate integrated APU detection:** Modern AMD (`6xxM`/`7xxM`/`8xxM`) and Intel UHD/HD/Iris integrated GPUs with 1 GiB or more of shared memory are no longer misclassified as discrete GPUs on Windows or Linux, avoiding unnecessary GPU plugin prompts (#828, !680).
+
+### Privacy, Performance & Desktop Launcher
+
+- **`.footnoteignore` enforced in MCP Git searches:** MCP Git code searches now enforce `.footnoteignore` on pathspecs (including `<rev>:<path>`) and filter ignored files and hunks from `status`, `ls-files`, `diff`, `show`, and `log` outputs (#863, !680).
+- **Lighter desktop Launcher polling and cache bounds:** The Launcher now gates `Mini` polling, pauses background polling while the window is hidden, and caps SWR cache growth (#907, !680).
+- **Lower memory use in usage reporting:** `gain --missed` now parses timestamps from non-tool transcript lines without building a full JSON DOM, and `usage` streams shard aggregation in deterministic order using a hash comparison instead of retaining raw shard bytes and every active transcript state in memory (#908, !682).
+
 ## 0.34.7 - 2026-12-22
 
 ### Memory, Plugins & Skills Durability
