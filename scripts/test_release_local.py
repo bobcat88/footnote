@@ -696,6 +696,37 @@ class TestReleaseLocal(unittest.TestCase):
         self.assertEqual(events[-1], "publish")
         self.assertFalse(is_draft)
 
+    def test_publish_github_repairs_incomplete_draft_assets(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            assets = [root / name for name in ("short", "pending", "digest", "matching", "missing")]
+            for asset in assets:
+                asset.write_bytes(b"content")
+            good_digest = "sha256:" + release_local.file_sha256(assets[0])
+            existing = [
+                {"name": "short", "state": "uploaded", "size": 1, "digest": good_digest},
+                {"name": "pending", "state": "starter", "size": 7, "digest": good_digest},
+                {"name": "digest", "state": "uploaded", "size": 7, "digest": "sha256:wrong"},
+                {"name": "matching", "state": "uploaded", "size": 7, "digest": good_digest},
+            ]
+            events = []
+
+            def fake_runner(cmd, **kwargs):
+                if cmd[:3] == ["gh", "release", "view"]:
+                    payload = existing if "assets,isDraft" in cmd else [{"name": a.name} for a in assets]
+                    return subprocess.CompletedProcess(cmd, 0, json.dumps({"assets": payload, "isDraft": True}), "")
+                if cmd[:3] == ["gh", "release", "upload"]:
+                    self.assertIn("--clobber", cmd)
+                    events.append([Path(p).name for p in cmd[cmd.index("--clobber") + 1:]])
+                elif cmd[:3] == ["gh", "release", "edit"]:
+                    events.append("publish")
+                else:
+                    raise AssertionError(f"unexpected cmd: {cmd}")
+                return subprocess.CompletedProcess(cmd, 0, "", "")
+
+            release_local._publish_github_release(root, "v1", assets, root / "notes", runner=fake_runner)
+            self.assertEqual(events, [["short", "pending", "digest", "missing"], "publish"])
+
     def test_build_artifacts_uses_ninja_and_retries_on_windows_vulkan(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp) / "repo"

@@ -1210,6 +1210,12 @@ type FilesRead = usize;
 #[cfg(feature = "code")]
 const MAX_SEARCH_FILE_BYTES: u64 = 1_048_576;
 
+#[cfg(feature = "code")]
+const MAX_SEARCH_FILES: usize = 50_000;
+
+#[cfg(feature = "code")]
+const MAX_SEARCH_DURATION: std::time::Duration = std::time::Duration::from_secs(10);
+
 /// One file's regex hits per pattern index, each capped at `max` (the most the merge can ever keep).
 #[cfg(feature = "code")]
 fn scan_file_hits(
@@ -1277,6 +1283,27 @@ fn code_search_with(
     threads: usize,
     chunk: usize,
 ) -> Result<(Value, FilesRead)> {
+    code_search_with_limits(
+        root,
+        patterns,
+        limit_per_pattern,
+        threads,
+        chunk,
+        MAX_SEARCH_FILES,
+        std::time::Instant::now() + MAX_SEARCH_DURATION,
+    )
+}
+
+#[cfg(feature = "code")]
+fn code_search_with_limits(
+    root: &Path,
+    patterns: &[String],
+    limit_per_pattern: usize,
+    threads: usize,
+    chunk: usize,
+    max_files: usize,
+    deadline: std::time::Instant,
+) -> Result<(Value, FilesRead)> {
     const SEARCH_MAX_BYTES: usize = 8_400;
     const MAX_FILE_BYTES: u64 = 1_048_576;
     let files_read = std::sync::atomic::AtomicUsize::new(0);
@@ -1327,13 +1354,24 @@ fn code_search_with(
         }
     }
 
-    if needs_walk {
+    let mut walk_truncated = false;
+    let timed_out = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    if needs_walk && std::time::Instant::now() >= deadline {
+        timed_out.store(true, std::sync::atomic::Ordering::Relaxed);
+        walk_truncated = true;
+    } else if needs_walk {
+        let mut files_walked = 0usize;
+        let walk_timed_out = std::sync::Arc::clone(&timed_out);
         let walk_ignore =
             std::sync::Mutex::new(crate::grep::FootnoteIgnore::with_root(canon_root.clone()));
         let walker = ignore::WalkBuilder::new(&canon_root)
             .follow_links(false)
             .hidden(false)
             .filter_entry(move |e| {
+                if std::time::Instant::now() >= deadline {
+                    walk_timed_out.store(true, std::sync::atomic::Ordering::Relaxed);
+                    return false;
+                }
                 if e.depth() == 0 {
                     return true;
                 }
@@ -1377,19 +1415,45 @@ fn code_search_with(
             Some((rel, entry.into_path(), readable))
         });
         'walk: loop {
-            let batch: Vec<_> = files.by_ref().take(chunk).collect();
+            if timed_out.load(std::sync::atomic::Ordering::Relaxed)
+                || std::time::Instant::now() >= deadline
+            {
+                timed_out.store(true, std::sync::atomic::Ordering::Relaxed);
+                walk_truncated = true;
+                break;
+            }
+            let remaining = max_files.saturating_sub(files_walked);
+            if remaining == 0 {
+                if files.next().is_some() || timed_out.load(std::sync::atomic::Ordering::Relaxed) {
+                    walk_truncated = true;
+                }
+                break;
+            }
+            let batch: Vec<_> = files.by_ref().take(chunk.min(remaining)).collect();
+            if timed_out.load(std::sync::atomic::Ordering::Relaxed) {
+                walk_truncated = true;
+                break;
+            }
             if batch.is_empty() {
                 break;
             }
+            files_walked = files_walked.saturating_add(batch.len());
             // Read and match in parallel; the hits are independent of other files and capped at `max_matches`.
             let scan = |(_, path, readable): &(String, PathBuf, bool)| {
-                if *readable {
+                if timed_out.load(std::sync::atomic::Ordering::Relaxed)
+                    || std::time::Instant::now() >= deadline
+                {
+                    timed_out.store(true, std::sync::atomic::Ordering::Relaxed);
+                    return None;
+                }
+                Some(if *readable {
                     scan_file_hits(path, &regexes, max_matches, &files_read)
                 } else {
                     Vec::new()
-                }
+                })
             };
-            let hits: Vec<Vec<Vec<(usize, String)>>> = if threads == 1 || batch.len() == 1 {
+            type FileHits = Vec<Vec<(usize, String)>>;
+            let hits: Vec<Option<FileHits>> = if threads == 1 || batch.len() == 1 {
                 batch.iter().map(scan).collect()
             } else {
                 let per = batch.len().div_ceil(threads);
@@ -1405,7 +1469,11 @@ fn code_search_with(
                 })
             };
             // Merge in walk order, with the same per-file steps and cut-off as a sequential search.
-            for ((rel, _, _), file_hits) in batch.iter().zip(hits) {
+            for ((rel, _, _), maybe_hits) in batch.iter().zip(hits) {
+                let Some(file_hits) = maybe_hits else {
+                    walk_truncated = true;
+                    break 'walk;
+                };
                 for (idx, kind) in kinds.iter().enumerate() {
                     if let SearchKind::Glob(_, re) = kind
                         && per_pat_matches[idx].len() < max_matches
@@ -1426,6 +1494,10 @@ fn code_search_with(
                         per_pat_matches[idx].push((rel.clone(), line_no, snippet));
                     }
                 }
+            }
+            if timed_out.load(std::sync::atomic::Ordering::Relaxed) {
+                walk_truncated = true;
+                break;
             }
         }
     }
@@ -1460,10 +1532,11 @@ fn code_search_with(
         sections.push(sec);
     }
 
-    Ok((
-        pack_search_sections(sections, SEARCH_MAX_BYTES),
-        files_read.load(std::sync::atomic::Ordering::Relaxed),
-    ))
+    let mut value = pack_search_sections(sections, SEARCH_MAX_BYTES);
+    if walk_truncated {
+        value["truncated"] = json!(true);
+    }
+    Ok((value, files_read.load(std::sync::atomic::Ordering::Relaxed)))
 }
 
 #[cfg(feature = "code")]
@@ -2441,6 +2514,77 @@ other
                 assert!(ref_read <= 4, "sequential stops early, read {ref_read}");
                 assert!(!text.contains("d1/"), "{text}");
             }
+        }
+    }
+
+    #[cfg(feature = "code")]
+    #[test]
+    fn code_search_hits_max_files_cap_and_marks_truncated() {
+        let dir = tempfile::tempdir().unwrap();
+        for i in 0..10 {
+            std::fs::write(dir.path().join(format!("f{i:02}.txt")), "needle_cap\n").unwrap();
+        }
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+        let (res, read) =
+            code_search_with_limits(dir.path(), &["needle_cap".into()], 50, 4, 64, 3, deadline)
+                .unwrap();
+        assert_eq!(res["truncated"], true, "expected truncation: {res}");
+        assert!(read <= 3, "expected at most 3 files read, got {read}");
+
+        let (glob_res, _) =
+            code_search_with_limits(dir.path(), &["glob:*.txt".into()], 50, 4, 64, 3, deadline)
+                .unwrap();
+        assert_eq!(
+            glob_res["truncated"], true,
+            "expected glob truncation: {glob_res}"
+        );
+
+        let (exact_res, exact_read) =
+            code_search_with_limits(dir.path(), &["needle_cap".into()], 50, 4, 64, 10, deadline)
+                .unwrap();
+        assert_eq!(
+            exact_res["truncated"], false,
+            "exact cap should not truncate: {exact_res}"
+        );
+        assert_eq!(exact_read, 10);
+    }
+
+    #[cfg(feature = "code")]
+    #[test]
+    fn code_search_hits_deadline_and_marks_truncated() {
+        let dir = tempfile::tempdir().unwrap();
+        for i in 0..10 {
+            std::fs::write(dir.path().join(format!("f{i:02}.txt")), "needle_time\n").unwrap();
+        }
+        let expired = std::time::Instant::now()
+            .checked_sub(std::time::Duration::from_secs(1))
+            .unwrap_or_else(std::time::Instant::now);
+        let (res, read) =
+            code_search_with_limits(dir.path(), &["needle_time".into()], 50, 4, 64, 100, expired)
+                .unwrap();
+        assert_eq!(res["truncated"], true, "expected truncation: {res}");
+        assert_eq!(read, 0, "expected no files read past expired deadline");
+    }
+
+    #[cfg(feature = "code")]
+    #[test]
+    fn code_search_under_bounds_completes_without_truncation() {
+        let dir = tempfile::tempdir().unwrap();
+        for i in 0..3 {
+            std::fs::write(dir.path().join(format!("ok{i}.txt")), "needle_ok\n").unwrap();
+        }
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+        let (res, read) =
+            code_search_with_limits(dir.path(), &["needle_ok".into()], 50, 4, 64, 50, deadline)
+                .unwrap();
+        assert_eq!(res["truncated"], false, "unexpected truncation: {res}");
+        assert_eq!(read, 3);
+        let text = res["text"].as_str().unwrap();
+        for i in 0..3 {
+            assert!(
+                text.contains(&format!("ok{i}.txt")),
+                "missing ok{i}: {text}"
+            );
         }
     }
 

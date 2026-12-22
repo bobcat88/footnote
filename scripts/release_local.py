@@ -1005,7 +1005,7 @@ def _publish_gitlab_release(
             )
 
 
-def _parse_github_release(stdout: str, tag: str) -> tuple[set[str], bool]:
+def _parse_github_release(stdout: str, tag: str) -> tuple[dict[str, dict], bool]:
     try:
         data = json.loads(stdout)
     except json.JSONDecodeError as err:
@@ -1015,13 +1015,13 @@ def _parse_github_release(stdout: str, tag: str) -> tuple[set[str], bool]:
     assets = data.get("assets", [])
     if not isinstance(assets, list):
         raise ReleaseError(f"unexpected GitHub release assets payload for {tag}")
-    names = {a["name"] for a in assets if isinstance(a, dict) and isinstance(a.get("name"), str)}
-    return names, bool(data.get("isDraft", False))
+    by_name = {a["name"]: a for a in assets if isinstance(a, dict) and isinstance(a.get("name"), str)}
+    return by_name, bool(data.get("isDraft", False))
 
 
 def _parse_github_assets(stdout: str, tag: str) -> set[str]:
     names, _ = _parse_github_release(stdout, tag)
-    return names
+    return set(names)
 
 
 def _github_release_assets(
@@ -1077,12 +1077,22 @@ def _publish_github_release(
             cwd=root,
             runner=runner,
         )
-        present: set[str] = set()
+        present: dict[str, dict] = {}
         created_draft = True
     else:
         present, is_draft = _parse_github_release(view.stdout, tag)
 
-    missing = [asset for asset in assets if asset.name not in present]
+    missing = []
+    for asset in assets:
+        remote = present.get(asset.name)
+        digest = str(remote.get("digest") or "") if remote else ""
+        if (
+            remote is None
+            or remote.get("state") != "uploaded"
+            or remote.get("size") != asset.stat().st_size
+            or (digest.startswith("sha256:") and digest[7:] != file_sha256(asset))
+        ):
+            missing.append(asset)
     for start in range(0, len(missing), batch_size):
         batch = missing[start : start + batch_size]
         batch_names = [asset.name for asset in batch]

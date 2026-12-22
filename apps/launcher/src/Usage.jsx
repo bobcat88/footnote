@@ -43,7 +43,7 @@ function smoothPath(pts) {
   return d;
 }
 
-function DailyChart({ byDay, byDayAgent, agents, metric }) {
+export function DailyChart({ byDay, byDayAgent, agents, metric }) {
   const [hover, setHover] = useState(null);
   const frame = useRef(0);
   useEffect(() => () => cancelAnimationFrame(frame.current), []);
@@ -96,10 +96,8 @@ function DailyChart({ byDay, byDayAgent, agents, metric }) {
     return { dates, series, maxV, xs, paths, labelIdx };
   }, [byDay, byDayAgent, agents, metric, cw, ch]);
 
-  if (dates.length === 0) return <p className="dimmed small">No daily activity in this period.</p>;
-
   const ticks = [0, 0.5, 1];
-  const fmtTick = (v) => (metric === "cost" ? usd.format(v) : tokens(Math.round(v)));
+  const fmtTick = useCallback((v) => (metric === "cost" ? usd.format(v) : tokens(Math.round(v))), [metric]);
   const hi = hover != null && hover < dates.length ? hover : null;
   const pick = (e) => {
     const target = e.currentTarget, clientX = e.clientX;
@@ -153,6 +151,8 @@ function DailyChart({ byDay, byDayAgent, agents, metric }) {
       ))}
     </>
   ), [series, paths, dates, maxV, xs, labelIdx, ch, fmtTick]);
+
+  if (dates.length === 0) return <p className="dimmed small">No daily activity in this period.</p>;
 
   return (
     <div className="usage-chart">

@@ -345,6 +345,11 @@ fn assert_private(file: &std::path::Path) {
             .arg(file)
             .output()
             .unwrap();
+        assert!(
+            out.status.success(),
+            "icacls failed: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
         let acl = String::from_utf8_lossy(&out.stdout);
         assert!(!acl.contains("(I)"), "key file inherits access: {acl}");
     }

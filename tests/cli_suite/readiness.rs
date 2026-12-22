@@ -282,14 +282,45 @@ fn readiness_handles_git_worktree_outside_symlink_and_truncation() {
         "worktree must use .git file"
     );
 
-    // Place an outside-root target file and link it inside the worktree if symlinks are allowed.
+    // Write a script larger than MAX_FILE_BYTES (256 KiB) with a formatter token after the cap.
+    let mut big_script = "x\n".repeat(128 * 1024 + 16);
+    big_script.push_str("\ncargo fmt\n");
+    write_file(&worktree, "scripts/check.sh", &big_script);
+
+    // Place an outside-root target file and link it inside the worktree.
     let outside = dir.path().join("outside-secret.txt");
     fs::write(&outside, "outside secret").unwrap();
     let link_path = worktree.join("outside-link.txt");
     #[cfg(unix)]
-    let _ = std::os::unix::fs::symlink(&outside, &link_path);
+    std::os::unix::fs::symlink(&outside, &link_path).unwrap();
     #[cfg(windows)]
-    let _ = std::os::windows::fs::symlink_file(&outside, &link_path);
+    {
+        if let Err(err) = std::os::windows::fs::symlink_file(&outside, &link_path) {
+            assert_eq!(err.raw_os_error(), Some(1314), "{err}");
+            eprintln!(
+                "skipped: Windows denied file symlink creation (error 1314); testing directory junction instead"
+            );
+            let outside_dir = dir.path().join("outside-workflows");
+            write_file(
+                &outside_dir,
+                "outside-secret.yml",
+                "name: ci\n# outside secret\nrun: cargo fmt\n",
+            );
+            let junction = worktree.join(".github").join("workflows");
+            fs::create_dir_all(junction.parent().unwrap()).unwrap();
+            let win = |p: &Path| p.to_string_lossy().replace('/', "\\");
+            let jout = StdCommand::new("cmd")
+                .args(["/C", "mklink", "/J", &win(&junction), &win(&outside_dir)])
+                .output()
+                .unwrap();
+            assert!(
+                jout.status.success(),
+                "mklink /J failed: stdout={} stderr={}",
+                String::from_utf8_lossy(&jout.stdout),
+                String::from_utf8_lossy(&jout.stderr)
+            );
+        }
+    }
 
     let out = run_readiness(&state, dir.path(), &[worktree.to_str().unwrap(), "--json"]);
     assert!(
@@ -300,9 +331,18 @@ fn readiness_handles_git_worktree_outside_symlink_and_truncation() {
     let v: Value = serde_json::from_slice(&out.stdout).unwrap();
     assert!(v["criteria"].is_array(), "{v}");
     assert!(v["summary"].is_object(), "{v}");
-    // Evidence strings must never leak the outside symlink target content.
+    assert_eq!(v["summary"]["truncated"], false, "{v}");
+    // Evidence strings must never leak the outside symlink/junction target content.
     assert!(
         !String::from_utf8_lossy(&out.stdout).contains("outside secret"),
         "{v}"
     );
+    // Token placed past the 256 KiB per-file read cap (and inside any outside junction) must not be seen.
+    let fmt_crit = v["criteria"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|c| c["id"] == "format_check")
+        .unwrap();
+    assert_eq!(fmt_crit["passed"], false, "{fmt_crit}");
 }
