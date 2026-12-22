@@ -1054,7 +1054,8 @@ fn next_line(reader: &mut impl BufRead) -> std::io::Result<Option<Vec<u8>>> {
 }
 
 /// `next_line` for the agent's stdin: an oversize frame is skipped up to its newline, so the next frame is intact and
-/// the caller can answer with a parse error instead of ending the session (#719).
+/// the caller can answer with a parse error instead of ending the session (#719). If the discard limit is reached,
+/// the framing is unknown and the session must end.
 fn next_input(reader: &mut impl BufRead) -> std::io::Result<Option<Vec<u8>>> {
     let mut line = Vec::new();
     let n = (&mut *reader)
@@ -1064,8 +1065,14 @@ fn next_input(reader: &mut impl BufRead) -> std::io::Result<Option<Vec<u8>>> {
         return Ok(None);
     }
     if line.len() > crate::mcp::MAX_LINE {
-        if !line.ends_with(b"\n") {
-            footnote_core::state::discard_until_newline_bounded(reader, 64 * 1024 * 1024)?;
+        if !line.ends_with(b"\n")
+            && footnote_core::state::discard_until_newline_bounded(reader, 64 * 1024 * 1024)?
+                .is_none()
+        {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::UnexpectedEof,
+                "oversized stdin line exceeded discard limit; closing session",
+            ));
         }
         return Err(std::io::Error::new(
             std::io::ErrorKind::InvalidData,

@@ -93,33 +93,34 @@ impl Drop for InFlightGuard {
     }
 }
 
-/// Coordinates cancelling an in-flight Windows pipe read when the caller times out.
+/// Coordinates cancelling in-flight Windows pipe I/O when the caller times out.
 ///
 /// The mutex ensures `CancelIoEx` never observes a closed or reused handle: the worker
-/// clears the handle under the lock before dropping its `Pipe`.
+/// clears both handles under the lock before dropping its pipes.
 #[derive(Default)]
 struct PipeCancel {
     #[cfg(windows)]
-    handle: std::sync::Mutex<Option<isize>>,
+    handles: std::sync::Mutex<Option<(isize, isize)>>,
 }
 
 impl PipeCancel {
     #[cfg(windows)]
     fn cancel(&self) {
-        let Ok(guard) = self.handle.lock() else {
+        let Ok(guard) = self.handles.lock() else {
             return;
         };
-        if let Some(raw) = *guard {
+        if let Some((reader, writer)) = *guard {
             unsafe extern "system" {
                 fn CancelIoEx(
                     h_file: *mut std::ffi::c_void,
                     lp_overlapped: *mut std::ffi::c_void,
                 ) -> i32;
             }
-            // SAFETY: `raw` is a live, open pipe handle owned by the worker thread, which
-            // clears `self.handle` under this mutex before closing the handle. Passing a
-            // null `lp_overlapped` asks Windows to cancel all pending I/O on that handle.
-            let _ = unsafe { CancelIoEx(raw as *mut std::ffi::c_void, std::ptr::null_mut()) };
+            for raw in [reader, writer] {
+                // SAFETY: both handles remain open until the worker clears them under this
+                // mutex. A null overlapped pointer cancels all pending I/O on the handle.
+                let _ = unsafe { CancelIoEx(raw as *mut std::ffi::c_void, std::ptr::null_mut()) };
+            }
         }
     }
 
@@ -133,7 +134,7 @@ struct PipeCancelGuard<'a>(&'a PipeCancel);
 #[cfg(windows)]
 impl Drop for PipeCancelGuard<'_> {
     fn drop(&mut self) {
-        if let Ok(mut guard) = self.0.handle.lock() {
+        if let Ok(mut guard) = self.0.handles.lock() {
             *guard = None;
         }
     }
@@ -259,8 +260,11 @@ fn exchange(
     #[cfg(windows)]
     let _cancel_guard = {
         use std::os::windows::io::AsRawHandle;
-        if let Ok(mut guard) = cancel.handle.lock() {
-            *guard = Some(reader.get_ref().as_raw_handle() as isize);
+        if let Ok(mut guard) = cancel.handles.lock() {
+            *guard = Some((
+                reader.get_ref().as_raw_handle() as isize,
+                writer.as_raw_handle() as isize,
+            ));
         }
         PipeCancelGuard(cancel)
     };
@@ -666,6 +670,98 @@ mod tests {
         let _ = server.join();
         let _ = std::fs::remove_dir_all(&dir);
         SKIP_UNTIL_MS.store(0, Ordering::Relaxed);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn stalled_windows_pipe_writer_releases_slot_on_timeout() {
+        use std::ffi::OsStr;
+        use std::os::windows::ffi::OsStrExt;
+        use std::os::windows::io::FromRawHandle;
+
+        unsafe extern "system" {
+            fn CreateNamedPipeW(
+                name: *const u16,
+                open: u32,
+                mode: u32,
+                instances: u32,
+                out_size: u32,
+                in_size: u32,
+                timeout: u32,
+                security: *mut std::ffi::c_void,
+            ) -> *mut std::ffi::c_void;
+            fn ConnectNamedPipe(
+                pipe: *mut std::ffi::c_void,
+                overlapped: *mut std::ffi::c_void,
+            ) -> i32;
+        }
+        static SLOTS: AtomicUsize = AtomicUsize::new(0);
+        let endpoint = format!("footnote-stalled-writer-{}", std::process::id());
+        let name: Vec<u16> = OsStr::new(&format!(r"\\.\pipe\{endpoint}"))
+            .encode_wide()
+            .chain(std::iter::once(0))
+            .collect();
+        // SAFETY: name is NUL-terminated and the remaining arguments are valid pipe parameters.
+        let raw = unsafe {
+            CreateNamedPipeW(name.as_ptr(), 3, 0, 1, 4096, 4096, 0, std::ptr::null_mut())
+        };
+        assert_ne!(raw as isize, -1);
+        let raw = raw as usize;
+        let (ready_tx, ready_rx) = mpsc::channel();
+        let (close_tx, close_rx) = mpsc::channel();
+        let server = std::thread::spawn(move || {
+            let raw = raw as *mut std::ffi::c_void;
+            // SAFETY: raw is the live server pipe, owned by this thread.
+            unsafe { ConnectNamedPipe(raw, std::ptr::null_mut()) };
+            // SAFETY: ownership of the server pipe transfers to File exactly once.
+            let mut pipe = unsafe { std::fs::File::from_raw_handle(raw) };
+            let nonce = "a".repeat(64);
+            let token = "b".repeat(64);
+            send(&mut pipe, &json!({"footnote": {"hello": {"nonce": nonce}}})).unwrap();
+            let mut reader = BufReader::new(pipe.try_clone().unwrap());
+            let auth = line(&mut reader).unwrap();
+            let client_nonce = auth["footnote"]["auth"]["nonce"].as_str().unwrap();
+            let server_proof = proof(&token, "s", &nonce, client_nonce);
+            send(
+                &mut pipe,
+                &json!({"footnote": {"ready": {"proof": server_proof}}}),
+            )
+            .unwrap();
+            ready_tx.send(()).unwrap();
+            let _ = close_rx.recv_timeout(Duration::from_secs(15));
+        });
+        assert!(try_acquire_slot(&SLOTS, 1));
+        let cancel = Arc::new(PipeCancel::default());
+        let worker_cancel = Arc::clone(&cancel);
+        let (done_tx, done_rx) = mpsc::channel();
+        let worker = std::thread::spawn(move || {
+            let guard = InFlightGuard(&SLOTS);
+            let _ = exchange(
+                Path::new(""),
+                &endpoint,
+                &"b".repeat(64),
+                &["x".repeat(1024 * 1024)],
+                &worker_cancel,
+            );
+            drop(guard);
+            let _ = done_tx.send(());
+        });
+        ready_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        assert!(
+            done_rx.recv_timeout(Duration::from_millis(500)).is_err(),
+            "write should stall"
+        );
+        cancel.cancel();
+        let finished = done_rx.recv_timeout(Duration::from_secs(2)).is_ok();
+        let slots = SLOTS.load(Ordering::Acquire);
+        let _ = close_tx.send(());
+        server.join().unwrap();
+        worker.join().unwrap();
+        assert!(
+            finished,
+            "cancelled writer did not exit before server closed"
+        );
+        assert_eq!(slots, 0, "cancelled writer did not release its slot");
     }
 
     #[test]

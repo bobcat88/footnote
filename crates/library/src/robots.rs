@@ -6,11 +6,15 @@
 
 use url::Url;
 
+/// Upper bound applied to `robots.txt` `Crawl-delay` values (in seconds).
+pub(crate) const MAX_CRAWL_DELAY_SECS: f32 = 60.0;
+
 /// Parsed `robots.txt` rule set and optional `Crawl-delay` for one user agent.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Robot {
     rules: Vec<Rule>,
-    /// Polite delay in seconds declared via `Crawl-delay`, if valid and non-negative.
+    /// Polite delay in seconds declared via `Crawl-delay`, if valid and non-negative, clamped to
+    /// `0.0..=60.0`.
     pub delay: Option<f32>,
 }
 
@@ -84,7 +88,8 @@ impl Robot {
                     && d.is_finite()
                     && d >= 0.0
                 {
-                    current.delay = Some(current.delay.map_or(d, |prev| prev.max(d)));
+                    let clamped = d.clamp(0.0, MAX_CRAWL_DELAY_SECS);
+                    current.delay = Some(current.delay.map_or(clamped, |prev| prev.max(clamped)));
                 }
             }
             // Other directives (`Sitemap`, etc.) are ignored without splitting groups.
@@ -459,5 +464,30 @@ Crawl-delay: NaN\r\n";
             elapsed.as_millis() < 50,
             "wildcard match took too long: {elapsed:?}"
         );
+    }
+
+    #[test]
+    fn crawl_delay_clamps_huge_values_and_ignores_invalid() {
+        for (raw, expected) in [
+            ("1e30", Some(60.0)),
+            ("86400", Some(60.0)),
+            ("60.1", Some(60.0)),
+            ("60", Some(60.0)),
+            ("1.5", Some(1.5)),
+            ("0", Some(0.0)),
+            ("inf", None),
+            ("-inf", None),
+            ("nan", None),
+            ("NaN", None),
+            ("-5", None),
+        ] {
+            let txt = format!("User-agent: *\nCrawl-delay: {raw}\n");
+            let r = Robot::parse("FootnoteDocs", &txt);
+            assert_eq!(r.delay, expected, "raw Crawl-delay={raw}");
+            if let Some(d) = r.delay {
+                assert!(d.is_finite());
+                assert!((0.0..=60.0).contains(&d));
+            }
+        }
     }
 }

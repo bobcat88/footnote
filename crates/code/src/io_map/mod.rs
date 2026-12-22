@@ -470,9 +470,9 @@ fn resolve_target(
                 ranges: Some(spans.clone()),
             });
         }
-        return Ok(TargetScope::File {
-            path: norm,
-            ranges: None,
+        return Ok(TargetScope::SymbolSpans {
+            symbol: format!("{norm}::{rhs}"),
+            spans: BTreeMap::new(),
         });
     }
 
