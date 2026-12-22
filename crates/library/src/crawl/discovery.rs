@@ -18,7 +18,7 @@ pub(super) struct Guard<'a> {
 }
 
 impl Guard<'_> {
-    fn allows_fetch(&self, url: &Url) -> bool {
+    pub(super) fn allows_fetch(&self, url: &Url) -> bool {
         self.robots.is_none_or(|r| r.allowed_url(url))
     }
 
@@ -26,6 +26,41 @@ impl Guard<'_> {
         self.scope
             .is_none_or(|s| in_scope(&normalize(url.clone()), s, &None))
     }
+}
+
+/// True when the document's root XML element is `<sitemapindex>` (ignoring BOM, declarations, and comments).
+fn is_sitemap_index(xml: &str) -> bool {
+    let mut rest = xml.strip_prefix('\u{FEFF}').unwrap_or(xml);
+    loop {
+        rest = rest.trim_start();
+        if let Some(after) = rest.strip_prefix("<?") {
+            let Some(end) = after.find("?>") else {
+                return false;
+            };
+            rest = &after[end + 2..];
+        } else if let Some(after) = rest.strip_prefix("<!--") {
+            let Some(end) = after.find("-->") else {
+                return false;
+            };
+            rest = &after[end + 3..];
+        } else if rest.starts_with("<!") {
+            let Some(end) = rest.find('>') else {
+                return false;
+            };
+            rest = &rest[end + 1..];
+        } else {
+            break;
+        }
+    }
+    let Some(after) = rest.strip_prefix('<') else {
+        return false;
+    };
+    let name_end = after
+        .find(|c: char| c.is_ascii_whitespace() || matches!(c, '>' | '/'))
+        .unwrap_or(after.len());
+    let tag = &after[..name_end];
+    let local = tag.rsplit_once(':').map_or(tag, |(_, local)| local);
+    local.eq_ignore_ascii_case("sitemapindex")
 }
 
 /// Page URLs listed by the sitemap (`<loc>` entries; nested same-host sitemap indexes are followed once, capped).
@@ -52,9 +87,16 @@ pub(super) fn sitemap(
     let loc = LOC
         .get_or_init(|| regex::Regex::new(r"<loc>\s*([^<\s]+)\s*</loc>").expect("valid pattern"));
     let mut out = Vec::new();
-    let Some((xml, _, _)) = root.join("/sitemap.xml").ok().and_then(|u| get_sitemap(&u)) else {
+    let Ok(root_sitemap) = root.join("/sitemap.xml") else {
         return out;
     };
+    let Some((xml, fetched_root, _)) = get_sitemap(&root_sitemap) else {
+        return out;
+    };
+    let is_index = is_sitemap_index(&xml);
+    let mut seen_subs = HashSet::new();
+    seen_subs.insert(normalize(root_sitemap));
+    seen_subs.insert(normalize(fetched_root));
     enum SitemapEntry {
         Direct(Url),
         Sub(usize),
@@ -64,17 +106,20 @@ pub(super) fn sitemap(
     let mut direct_count = 0usize;
     for c in loc.captures_iter(&xml) {
         let Ok(u) = Url::parse(&c[1]) else { continue };
-        if !u.path().ends_with(".xml") && !guard.in_scope(&u) {
-            continue;
-        }
-        if u.path().ends_with(".xml") {
+        if is_index {
             if !same_origin(&u, root) || sub_urls.len() >= MAX_SUB_SITEMAPS {
+                continue;
+            }
+            if !seen_subs.insert(normalize(u.clone())) {
                 continue;
             }
             let idx = sub_urls.len();
             sub_urls.push(u);
             entries.push(SitemapEntry::Sub(idx));
         } else {
+            if !guard.in_scope(&u) {
+                continue;
+            }
             if direct_count >= MAX_SITEMAP_URLS {
                 break;
             }
@@ -211,6 +256,16 @@ pub(super) fn robots_with_pause(
     for attempt in 0..ROBOTS_ATTEMPTS {
         let mut pause = Duration::from_secs(1);
         match call_validated(agent, &url, allow_loopback, allowed_hosts, None, None) {
+            Err(ureq::Error::StatusCode(403)) => {
+                return Err(format!(
+                    "refusing cross-host or disallowed redirect from {site}"
+                ));
+            }
+            Err(ureq::Error::HostNotFound) => {
+                return Err(format!(
+                    "refusing to crawl host resolving to private or unresolvable address: {site}"
+                ));
+            }
             Err(e) => why = format!("request failed: {e}"),
             Ok((mut r, last)) => {
                 let status = r.status();
@@ -347,6 +402,9 @@ pub(super) fn discover_seeds(
         .filter(|url| llms_urls.insert(url.clone()))
         .collect();
     let load_llms = |llms: Url| {
+        if !guard.allows_fetch(&llms) {
+            return None;
+        }
         if let Some(delay) = delay {
             thread::sleep(delay);
         }

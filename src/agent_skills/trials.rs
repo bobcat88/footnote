@@ -272,19 +272,24 @@ pub fn serving(state: &Path, name: &str, project: &str) -> Option<(PathBuf, Stri
     let stem = crate::skills::file_stem(name);
     [project, "global"].into_iter().find_map(|scope| {
         let meta_file = meta_path(state, scope, &stem);
-        if !meta_file.is_file() {
+        if footnote_core::no_links(&meta_file).is_err() || !meta_file.is_file() {
             return None;
         }
-        let _lock = fs::OpenOptions::new()
-            .read(true)
-            .open(history(state, scope, &stem).join(SKILL_LOCK))
+        let lock_path = history(state, scope, &stem).join(SKILL_LOCK);
+        let _lock = footnote_core::no_links(&lock_path)
             .ok()
+            .and_then(|()| fs::OpenOptions::new().read(true).open(&lock_path).ok())
             .and_then(|f| f.lock_shared().ok().map(|_| f));
         let md = live(state, scope, &stem).join("SKILL.md");
+        if footnote_core::no_links(&md).is_err() {
+            return None;
+        }
         let meta = read_json(&meta_file)?;
         let rev = meta["revision"].as_u64()?;
-        (meta["dropped"] == false && meta["name"] == name && md.is_file())
-            .then(|| (md, scope.to_string(), rev))
+        (meta["dropped"] == false
+            && meta["name"] == name
+            && fs::symlink_metadata(&md).is_ok_and(|m| m.is_file()))
+        .then(|| (md, scope.to_string(), rev))
     })
 }
 

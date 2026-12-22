@@ -19,11 +19,13 @@ Full OS-specific install commands and security review checklist: [`docs/SKILLS-C
 | `apple-style-ui` | Apple-inspired interface design or review, from the public HIG | |
 | `automate-and-scrape` | scraping, crawling, browser automation, scheduled sync jobs | robots-check |
 | `build-ai-features` | RAG, semantic search, LLM extraction or agents; choosing a model | ir-score |
+| `chain-footnote-calls` | three or more dependent Footnote CLI lookups chained in one read-only script | impact_with_tests, callers_with_memories |
 | `choose-visual-direction` | a new screen or site with no design yet | studio |
 | `configure-nixos-hyprland` | NixOS, Home Manager, flakes, Hyprland desktops | |
 | `debug-and-test` | bugs, failing or flaky tests, proving a fix | red-green, leftover-check |
 | `draw-architecture-diagrams` | architecture and workflow diagrams as code (LikeC4) | |
 | `fix-ci-and-releases` | failing or slow CI, GitHub Actions security, releases | workflow-check |
+| `hunt-code-optimizations` | multi-pass optimization, research transfer, dependency, and robustness audits | scan_hotspots, audit_deps |
 | `launch-website` | pre-launch and live-site audits | launch-check |
 | `make-code-faster` | profiling and proving a speed-up | bench-gate |
 | `make-slides-and-reports` | decks, reports and spreadsheets for other people | office_check |

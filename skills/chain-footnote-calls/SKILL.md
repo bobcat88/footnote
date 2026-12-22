@@ -25,7 +25,7 @@ license: MIT
 ## Script rules
 - Read-only: `footnote` read commands only. No network, no `git fetch`, no `curl`.
 - Write nothing except a temp directory removed on exit.
-- `footnote` exits 0 with `{"error": ...}` on failure, so check for an `error` key before reading fields.
+- `footnote` exits `1` on command or response-cap errors, or `2` on invalid CLI arguments, printing `{"error": ...}` to stdout (stderr in `serve`/`mcp` mode). Capture stdout and exit code instead of letting `set -e` abort before checking `"error"`.
 - Strip `\r` from Windows output before using it as a list.
 
 ## Gotchas

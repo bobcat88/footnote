@@ -49,6 +49,12 @@ fn has(line: &[u8], needle: &[u8]) -> bool {
 /// A Codex rollout line holding a finished shell command (#471).
 const CODEX_COMMAND: &[u8] = b"\"type\":\"CommandExecution\"";
 
+#[derive(Deserialize)]
+struct AgyKindProbe<'a> {
+    #[serde(default, borrow, rename = "type")]
+    kind: Option<Cow<'a, str>>,
+}
+
 /// Whether a slice of a session file is one `scan` can read (Claude Code JSONL, Codex rollout with shell commands, or
 /// Antigravity ACP `PLANNER_RESPONSE` transcript): only then does a suggestion without a logged read mean the agent
 /// skipped the skill (#448). Other agents' files never count against a skill.
@@ -56,7 +62,9 @@ pub fn readable(chunk: &[u8]) -> bool {
     chunk.split(|&b| b == b'\n').any(|l| {
         (has(l, b"\"type\":\"assistant\"") && has(l, b"\"message\":{"))
             || (has(l, CODEX_COMMAND) && has(l, b"\"item_completed\""))
-            || (has(l, b"\"type\":\"PLANNER_RESPONSE\"") && has(l, b"\"model\":"))
+            || (has(l, b"\"PLANNER_RESPONSE\"")
+                && serde_json::from_slice::<AgyKindProbe<'_>>(l)
+                    .is_ok_and(|v| v.kind.as_deref() == Some("PLANNER_RESPONSE")))
     })
 }
 
@@ -323,8 +331,14 @@ fn agy_run_status(content: &str) -> Option<bool> {
         let t = line.trim();
         for prefix in ["Command exited with code ", "Exit code "] {
             if let Some(rest) = t.strip_prefix(prefix) {
-                let digits: String = rest.chars().take_while(char::is_ascii_digit).collect();
-                if let Ok(code) = digits.parse::<i64>() {
+                let sign_len = usize::from(rest.starts_with('-'));
+                let digit_len = rest[sign_len..]
+                    .bytes()
+                    .take_while(u8::is_ascii_digit)
+                    .count();
+                if digit_len > 0
+                    && let Ok(code) = rest[..sign_len + digit_len].parse::<i64>()
+                {
                     return Some(code == 0);
                 }
             }
@@ -1243,5 +1257,35 @@ mod tests {
             .is_none(),
             "folder_scripts must require a leading path/token delimiter"
         );
+    }
+
+    #[test]
+    fn agy_run_status_handles_negative_exit_codes() {
+        assert_eq!(agy_run_status("Command exited with code -1"), Some(false));
+        assert_eq!(
+            agy_run_status("Command exited with code -1073741510\naborted"),
+            Some(false)
+        );
+        assert_eq!(agy_run_status("Exit code -2"), Some(false));
+        assert_eq!(agy_run_status("Command exited with code -0"), Some(true));
+        assert_eq!(agy_run_status("Command exited with code 0"), Some(true));
+        assert_eq!(agy_run_status("Command exited with code 1"), Some(false));
+        // A bare '-' with no digits is ignored rather than parsed as zero.
+        assert_eq!(agy_run_status("Command exited with code -\nok"), Some(true));
+    }
+
+    #[test]
+    fn readable_accepts_spaced_agy_planner_response() {
+        assert!(readable(
+            br#"{"type": "PLANNER_RESPONSE", "model": "gemini-4-neon", "tool_calls": []}"#
+        ));
+        assert!(readable(
+            br#"{"type" : "PLANNER_RESPONSE", "tool_calls": []}"#
+        ));
+        assert!(readable(br#"{"type":"PLANNER_RESPONSE","model":"m"}"#));
+        // Mentioning PLANNER_RESPONSE inside another event's string must not match.
+        assert!(!readable(
+            br#"{"role": "model", "text": "\"type\": \"PLANNER_RESPONSE\", \"model\": \"x\""}"#
+        ));
     }
 }

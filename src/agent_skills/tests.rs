@@ -1765,3 +1765,162 @@ fn curated_skill_held_first_edit_refuses_approve_after_concurrent_revise() {
     let (served_md, _, _) = serving(state, "curated-race", "global").unwrap();
     assert_eq!(fs::read_to_string(&served_md).unwrap(), user_md);
 }
+
+fn link_dir(target: &Path, link: &Path) {
+    #[cfg(unix)]
+    std::os::unix::fs::symlink(target, link).expect("create directory symlink");
+    #[cfg(windows)]
+    {
+        let status = std::process::Command::new("cmd")
+            .args(["/C", "mklink", "/J"])
+            .arg(link)
+            .arg(target)
+            .status()
+            .expect("create windows directory junction");
+        assert!(status.success(), "mklink /J failed: {status}");
+    }
+}
+
+fn unlink_dir(link: &Path) {
+    #[cfg(unix)]
+    let _ = fs::remove_file(link);
+    #[cfg(windows)]
+    let _ = fs::remove_dir(link);
+}
+
+#[test]
+fn serving_rejects_linked_live_skill_dir_and_skill_md() {
+    let dir = tempfile::tempdir().unwrap();
+    let state = dir.path();
+    let body = skill_md("link-serve", "Served skill.");
+    revise(
+        state,
+        "link-serve",
+        "global",
+        &changes(&[("SKILL.md", &body)]),
+        "init",
+    )
+    .unwrap();
+    assert!(serving(state, "link-serve", "proj").is_some());
+
+    let live_dir = live(state, "global", "link-serve");
+    let outside = state.join("outside-live");
+    fs::rename(&live_dir, &outside).unwrap();
+    link_dir(&outside, &live_dir);
+    assert!(
+        serving(state, "link-serve", "proj").is_none(),
+        "serving() must refuse a symlinked/junctioned live skill directory"
+    );
+    unlink_dir(&live_dir);
+    fs::rename(&outside, &live_dir).unwrap();
+
+    // Also test a symlinked SKILL.md directly when the OS allows file symlinks.
+    let outside_md = state.join("outside-SKILL.md");
+    fs::write(&outside_md, &body).unwrap();
+    let md_path = live_dir.join("SKILL.md");
+    fs::remove_file(&md_path).unwrap();
+    #[cfg(unix)]
+    let file_linked = std::os::unix::fs::symlink(&outside_md, &md_path).is_ok();
+    #[cfg(windows)]
+    let file_linked = std::os::windows::fs::symlink_file(&outside_md, &md_path).is_ok();
+    if file_linked {
+        assert!(
+            serving(state, "link-serve", "proj").is_none(),
+            "serving() must refuse a symlinked SKILL.md"
+        );
+    }
+}
+
+#[test]
+fn copy_skill_rejects_linked_root_and_child_dir() {
+    let dir = tempfile::tempdir().unwrap();
+    let real_src = dir.path().join("real-src");
+    fs::create_dir_all(&real_src).unwrap();
+    fs::write(real_src.join("SKILL.md"), skill_md("copy-link", "Body.")).unwrap();
+
+    let root_link = dir.path().join("root-link");
+    link_dir(&real_src, &root_link);
+    let err = copy_skill(&root_link, &dir.path().join("dst-root")).unwrap_err();
+    assert!(
+        err.to_string().contains("symlinks/reparse points"),
+        "expected no_links error for linked root: {err:#}"
+    );
+    unlink_dir(&root_link);
+
+    let outside = dir.path().join("outside-refs");
+    fs::create_dir_all(&outside).unwrap();
+    fs::write(outside.join("secret.md"), "secret").unwrap();
+    let child_link = real_src.join("references");
+    link_dir(&outside, &child_link);
+    let dst_child = dir.path().join("dst-child");
+    let err = copy_skill(&real_src, &dst_child).unwrap_err();
+    assert!(
+        err.to_string().contains("symlinks/reparse points"),
+        "expected no_links error for linked child dir: {err:#}"
+    );
+    assert!(!dst_child.join("references").join("secret.md").exists());
+    unlink_dir(&child_link);
+}
+
+#[test]
+fn diff_and_make_live_from_reject_linked_paths() {
+    let dir = tempfile::tempdir().unwrap();
+    let state = dir.path();
+    let body = skill_md("link-diff", "Body.");
+    revise(
+        state,
+        "link-diff",
+        "global",
+        &changes(&[("SKILL.md", &body), ("scripts/run.sh", "echo v1\n")]),
+        "init",
+    )
+    .unwrap();
+    let pending_res = change(
+        state,
+        "link-diff",
+        "global",
+        &changes(&[("scripts/run.sh", "echo v2\n")]),
+        "update script",
+        Origin::Agent,
+    )
+    .unwrap();
+    assert_eq!(pending_res["status"], "pending", "{pending_res}");
+
+    // Replace pending revision's `files` folder with a symlink/junction.
+    let pending_files = history(state, "global", "link-diff")
+        .join("2")
+        .join("files");
+    let moved_files = state.join("moved-pending-files");
+    fs::rename(&pending_files, &moved_files).unwrap();
+    link_dir(&moved_files, &pending_files);
+    let err = diff(state, "link-diff", "global").unwrap_err();
+    assert!(
+        err.to_string().contains("symlinks/reparse points"),
+        "expected diff() no_links error: {err:#}"
+    );
+    unlink_dir(&pending_files);
+    fs::rename(&moved_files, &pending_files).unwrap();
+
+    // Replace live target folder with a symlink/junction; revise() -> make_live_from() must refuse it.
+    let live_dir = live(state, "global", "link-diff");
+    let outside_live = state.join("outside-target");
+    fs::rename(&live_dir, &outside_live).unwrap();
+    link_dir(&outside_live, &live_dir);
+    let err = revise(
+        state,
+        "link-diff",
+        "global",
+        &changes(&[("SKILL.md", &skill_md("link-diff", "Updated."))]),
+        "blocked update",
+    )
+    .unwrap_err();
+    assert!(
+        err.to_string().contains("symlinks/reparse points"),
+        "expected make_live_from() no_links error: {err:#}"
+    );
+    assert_eq!(
+        fs::read_to_string(outside_live.join("SKILL.md")).unwrap(),
+        body
+    );
+    unlink_dir(&live_dir);
+}

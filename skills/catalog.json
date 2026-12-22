@@ -133,12 +133,12 @@
       "description": "Use when answering a question needs three or more dependent Footnote CLI lookups in a row, such as diff impact then tests then callers, or a symbol then its callers then the memories on those files. Write one short read-only script over the footnote CLI that filters the JSON itself and prints only the final answer with path:line citations. Worked examples: impact_with_tests.sh and callers_with_memories.py. Not for independent lookups, a single lookup, or any write.",
       "path": "skills/chain-footnote-calls",
       "skill_md": "skills/chain-footnote-calls/SKILL.md",
-      "content_sha256": "95704ffad22a97c88540220d5c152fb1d500ba4f485d804f643197f76dcc42c9",
-      "skill_hash": "95704ffad22a97c8",
+      "content_sha256": "34f7a31b4bee72f1f972177c766826c8c49688a195720c6ce11084befa6bb42e",
+      "skill_hash": "34f7a31b4bee72f1",
       "proof_status": "sourced-baseline",
       "security_review": {
         "status": "passed",
-        "reviewed": "2026-12-01",
+        "reviewed": "2026-12-22",
         "source_hash_matches": true
       },
       "skill_md_lines": 38,

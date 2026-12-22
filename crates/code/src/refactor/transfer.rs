@@ -961,8 +961,14 @@ pub(super) fn check_rust_cross_boundary_visibility(
         }
     }
 
-    // 2. Check if `from_live` itself calls/imports `super::...` items that are `pub(super)` or private in old parent.
+    // 2. Check if `from_live` itself calls/imports `super::...` (or `crate::<old_parent>::...`)
+    // items that are `pub(super)` or private in old parent.
+    let from_crate = rust_crate_for_file(crates, from_rel);
+    let mut reported: HashSet<(String, usize)> = HashSet::new();
     for parent_file in find_rust_parent_files(root, crates, old_mod, &graph.files) {
+        let Some(parent_mod) = rust_module_path(crates, &parent_file) else {
+            continue;
+        };
         let Some(cached) = plan_cache.get_with_guard(guard, &parent_file, CodeLang::Rust) else {
             continue;
         };
@@ -976,36 +982,156 @@ pub(super) fn check_rust_cross_boundary_visibility(
         };
         let parent_private_or_super =
             collect_rust_non_public_items(ptree.root_node(), plive.bytes());
-        let mut stack = vec![tree.root_node()];
-        while let Some(node) = stack.pop() {
-            if matches!(node.kind(), "scoped_identifier" | "use_declaration") {
-                let txt = node_text(node, from_live.bytes());
-                if txt.contains("super::") {
-                    for item in &parent_private_or_super {
-                        if txt.ends_with(&format!("super::{item}"))
-                            || txt.contains(&format!("super::{{{item}"))
-                            || txt.contains(&format!(" {item}"))
-                        {
-                            conflicts.push(RefactorConflict::at(
-                                "visibility_conflict",
-                                from_rel,
-                                Some(node.start_position().row + 1),
-                                format!(
-                                    "`{from_rel}` accesses non-public parent item `{item}` via `super::` across boundary"
-                                ),
-                            ));
-                        }
-                    }
-                }
-            }
-            let mut cur = node.walk();
-            for ch in node.children(&mut cur) {
-                stack.push(ch);
-            }
+        if parent_private_or_super.is_empty() {
+            continue;
         }
+        let mut sorted_items: Vec<String> = parent_private_or_super.iter().cloned().collect();
+        sorted_items.sort();
+        let mut current_mod = old_mod.clone();
+        check_rust_parent_non_public_refs(
+            tree.root_node(),
+            from_live.bytes(),
+            from_rel,
+            &mut current_mod,
+            from_crate,
+            &parent_mod,
+            &parent_private_or_super,
+            &sorted_items,
+            &mut reported,
+            conflicts,
+        );
     }
 
     Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn check_rust_parent_non_public_refs(
+    node: Node<'_>,
+    bytes: &[u8],
+    from_rel: &str,
+    current_mod: &mut RustModPath,
+    from_crate: Option<&RustCrate>,
+    parent_mod: &RustModPath,
+    non_public_set: &HashSet<String>,
+    sorted_items: &[String],
+    reported: &mut HashSet<(String, usize)>,
+    conflicts: &mut Vec<RefactorConflict>,
+) {
+    if node.kind() == "mod_item"
+        && let Some(body) = node.child_by_field_name("body")
+    {
+        let mod_name = node
+            .child_by_field_name("name")
+            .map(|n| node_text(n, bytes).to_string())
+            .unwrap_or_default();
+        current_mod.segments.push(mod_name);
+        check_rust_parent_non_public_refs(
+            body,
+            bytes,
+            from_rel,
+            current_mod,
+            from_crate,
+            parent_mod,
+            non_public_set,
+            sorted_items,
+            reported,
+            conflicts,
+        );
+        current_mod.segments.pop();
+        return;
+    }
+
+    if node.kind() == "use_declaration" {
+        if let Some(arg) = node.child_by_field_name("argument") {
+            for item in sorted_items {
+                let mut binding = ImportBinding::default();
+                collect_rust_use_def_refs(
+                    arg,
+                    &[],
+                    &ImportMatchCtx {
+                        bytes,
+                        def_mod: Some(parent_mod),
+                        def_name: item,
+                        file_mod: Some(current_mod),
+                        importer_crate: from_crate,
+                    },
+                    &mut binding,
+                );
+                for &(_, _, line) in &binding.import_ident_spans {
+                    if reported.insert((item.clone(), line)) {
+                        conflicts.push(RefactorConflict::at(
+                            "visibility_conflict",
+                            from_rel,
+                            Some(line),
+                            format!(
+                                "`{from_rel}` accesses non-public parent item `{item}` across module boundary"
+                            ),
+                        ));
+                    }
+                }
+            }
+        }
+        return;
+    }
+
+    if matches!(node.kind(), "scoped_identifier" | "scoped_type_identifier")
+        && !node
+            .parent()
+            .is_some_and(|p| matches!(p.kind(), "scoped_identifier" | "scoped_type_identifier"))
+    {
+        let mut nodes = Vec::new();
+        flatten_rust_path_nodes(node, &mut nodes);
+        let segs: Vec<String> = nodes
+            .iter()
+            .map(|n| node_text(*n, bytes).to_string())
+            .collect();
+        for split in 1..segs.len() {
+            let item = &segs[split];
+            if non_public_set.contains(item)
+                && resolved_matches_mod(
+                    resolve_rust_segs(&segs[..split], Some(current_mod), from_crate).as_ref(),
+                    parent_mod,
+                )
+            {
+                let line = nodes[split].start_position().row + 1;
+                if reported.insert((item.clone(), line)) {
+                    conflicts.push(RefactorConflict::at(
+                        "visibility_conflict",
+                        from_rel,
+                        Some(line),
+                        format!(
+                            "`{from_rel}` accesses non-public parent item `{item}` across module boundary"
+                        ),
+                    ));
+                }
+            }
+        }
+        if nodes.iter().all(|n| {
+            matches!(
+                n.kind(),
+                "identifier" | "type_identifier" | "super" | "crate" | "self"
+            )
+        }) {
+            return;
+        }
+    }
+
+    let mut cur = node.walk();
+    for ch in node.children(&mut cur) {
+        check_rust_parent_non_public_refs(
+            ch,
+            bytes,
+            from_rel,
+            current_mod,
+            from_crate,
+            parent_mod,
+            non_public_set,
+            sorted_items,
+            reported,
+            conflicts,
+        );
+    }
 }
 
 pub(super) fn collect_rust_non_public_items(root: Node<'_>, bytes: &[u8]) -> HashSet<String> {
@@ -1534,29 +1660,15 @@ pub(super) fn rewrite_moved_file_contents(
                     &[]
                 };
                 if old_parent != new_parent {
-                    let replacement = if old_parent.is_empty() {
-                        "crate".to_string()
-                    } else {
-                        format!("crate::{}", old_parent.join("::"))
-                    };
-                    let mut stack = vec![tree.root_node()];
-                    while let Some(n) = stack.pop() {
-                        if n.kind() == "super"
-                            && !n.parent().is_some_and(|p| p.kind() == "use_declaration")
-                        {
-                            // Inside `super::foo`, rewrite single leading `super` if parent module changed.
-                            if let Some(p) = n.parent()
-                                && node_text(p, bytes).starts_with("super::")
-                            {
-                                edits.push(node_text_edit(n, bytes, replacement.clone()));
-                                continue;
-                            }
-                        }
-                        let mut cur = n.walk();
-                        for ch in n.children(&mut cur) {
-                            stack.push(ch);
-                        }
-                    }
+                    collect_moved_rust_super_edits(
+                        tree.root_node(),
+                        0,
+                        om,
+                        from_norm,
+                        bytes,
+                        &mut edits,
+                        conflicts,
+                    );
                 }
             }
         }
@@ -1923,6 +2035,311 @@ pub(super) fn remove_self_dissolved_rust_refs(
         let mut cur = node.walk();
         for ch in node.children(&mut cur) {
             stack.push(ch);
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn rewrite_rust_super_prefix(
+    start_byte: usize,
+    end_byte: usize,
+    line: usize,
+    k: usize,
+    inline_depth: usize,
+    om: &RustModPath,
+    from_norm: &str,
+    bytes: &[u8],
+    edits: &mut Vec<TextEdit>,
+    conflicts: &mut Vec<RefactorConflict>,
+) {
+    if k <= inline_depth {
+        return;
+    }
+    let pops = k - inline_depth;
+    if pops > om.segments.len() {
+        let prefix_txt = std::str::from_utf8(&bytes[start_byte..end_byte]).unwrap_or("super");
+        conflicts.push(RefactorConflict::at(
+            "invalid_super_path",
+            from_norm,
+            Some(line),
+            format!(
+                "`{prefix_txt}` in `{from_norm}` pops {pops} module level(s), exceeding module depth {}",
+                om.segments.len()
+            ),
+        ));
+        return;
+    }
+    let remaining = &om.segments[..om.segments.len() - pops];
+    let replacement = if remaining.is_empty() {
+        "crate".to_string()
+    } else {
+        format!("crate::{}", remaining.join("::"))
+    };
+    edits.push(TextEdit {
+        start_byte,
+        end_byte,
+        line,
+        old_text: std::str::from_utf8(&bytes[start_byte..end_byte])
+            .unwrap_or("")
+            .to_string(),
+        new_text: replacement,
+    });
+}
+
+fn collect_moved_rust_super_edits(
+    node: Node<'_>,
+    inline_depth: usize,
+    om: &RustModPath,
+    from_norm: &str,
+    bytes: &[u8],
+    edits: &mut Vec<TextEdit>,
+    conflicts: &mut Vec<RefactorConflict>,
+) {
+    if node.kind() == "mod_item"
+        && let Some(body) = node.child_by_field_name("body")
+    {
+        collect_moved_rust_super_edits(
+            body,
+            inline_depth + 1,
+            om,
+            from_norm,
+            bytes,
+            edits,
+            conflicts,
+        );
+        return;
+    }
+
+    if matches!(node.kind(), "scoped_identifier" | "scoped_type_identifier")
+        && !node
+            .parent()
+            .is_some_and(|p| matches!(p.kind(), "scoped_identifier" | "scoped_type_identifier"))
+    {
+        let mut nodes = Vec::new();
+        flatten_rust_path_nodes(node, &mut nodes);
+        let k = nodes
+            .iter()
+            .take_while(|n| node_text(**n, bytes) == "super")
+            .count();
+        if k >= 1 {
+            rewrite_rust_super_prefix(
+                nodes[0].start_byte(),
+                nodes[k - 1].end_byte(),
+                nodes[0].start_position().row + 1,
+                k,
+                inline_depth,
+                om,
+                from_norm,
+                bytes,
+                edits,
+                conflicts,
+            );
+            return;
+        }
+    } else if node.kind() == "super"
+        && let Some(p) = node.parent()
+        && ((p.kind() == "scoped_use_list" && p.child_by_field_name("path") == Some(node))
+            || (p.kind() == "use_wildcard"
+                && node_text(p, bytes).trim_start().starts_with("super")))
+    {
+        rewrite_rust_super_prefix(
+            node.start_byte(),
+            node.end_byte(),
+            node.start_position().row + 1,
+            1,
+            inline_depth,
+            om,
+            from_norm,
+            bytes,
+            edits,
+            conflicts,
+        );
+        return;
+    }
+
+    let mut cur = node.walk();
+    for ch in node.children(&mut cur) {
+        collect_moved_rust_super_edits(ch, inline_depth, om, from_norm, bytes, edits, conflicts);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::refactor::plan_refactor;
+    use crate::refactor::tests::write_file;
+
+    fn rust_mod(segments: &[&str]) -> RustModPath {
+        RustModPath {
+            crate_src_dir: "src".into(),
+            pkg_ident: Some("demo".into()),
+            segments: segments.iter().map(|s| (*s).to_string()).collect(),
+        }
+    }
+
+    #[test]
+    fn rewrite_moved_file_contents_rewrites_chained_super_prefixes() {
+        let src = "\
+use super::sibling;
+use super::super::bar;
+use super::super::super::root_item;
+use super::super::{baz, qux};
+use super::super::*;
+
+pub fn call() -> super::super::MyType {
+    super::super::bar()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::call;
+    use super::super::sibling;
+}
+";
+        let old_mod = rust_mod(&["a", "b", "c"]);
+        let new_mod = rust_mod(&["x", "c"]);
+        let mut conflicts = Vec::new();
+        let rewritten = rewrite_moved_file_contents(
+            Some(CodeLang::Rust),
+            src,
+            "src/a/b/c.rs",
+            "src/x/c.rs",
+            Some(&old_mod),
+            Some(&new_mod),
+            &mut conflicts,
+        )
+        .unwrap();
+        assert!(conflicts.is_empty(), "unexpected conflicts: {conflicts:?}");
+        assert!(
+            rewritten.contains("use crate::a::b::sibling;"),
+            "{rewritten}"
+        );
+        assert!(rewritten.contains("use crate::a::bar;"), "{rewritten}");
+        assert!(rewritten.contains("use crate::root_item;"), "{rewritten}");
+        assert!(
+            rewritten.contains("use crate::a::{baz, qux};"),
+            "{rewritten}"
+        );
+        assert!(rewritten.contains("use crate::a::*;"), "{rewritten}");
+        assert!(
+            rewritten.contains("pub fn call() -> crate::a::MyType {\n    crate::a::bar()\n}"),
+            "{rewritten}"
+        );
+        assert!(rewritten.contains("use super::call;"), "{rewritten}");
+        assert!(
+            rewritten.contains("    use crate::a::b::sibling;"),
+            "{rewritten}"
+        );
+        assert!(
+            !rewritten.contains("::super::"),
+            "must never produce crate::<parent>::super::*: {rewritten}"
+        );
+    }
+
+    #[test]
+    fn rewrite_moved_file_contents_flags_super_depth_overflow() {
+        let src = "use super::super::super::too_deep;\n";
+        let old_mod = rust_mod(&["a", "b"]);
+        let new_mod = rust_mod(&["x", "b"]);
+        let mut conflicts = Vec::new();
+        let rewritten = rewrite_moved_file_contents(
+            Some(CodeLang::Rust),
+            src,
+            "src/a/b.rs",
+            "src/x/b.rs",
+            Some(&old_mod),
+            Some(&new_mod),
+            &mut conflicts,
+        )
+        .unwrap();
+        assert_eq!(rewritten, src);
+        assert!(
+            conflicts.iter().any(|c| c.kind == "invalid_super_path"),
+            "expected invalid_super_path conflict: {conflicts:?}"
+        );
+    }
+
+    #[test]
+    fn visibility_check_allows_identity_when_parent_has_private_id() {
+        let t = tempfile::tempdir().unwrap();
+        write_file(
+            t.path(),
+            "Cargo.toml",
+            "[package]\nname = \"vis_id\"\nversion = \"0.1.0\"\nedition = \"2024\"\n",
+        );
+        write_file(t.path(), "src/lib.rs", "pub mod sub;\npub mod other;\n");
+        write_file(
+            t.path(),
+            "src/sub/mod.rs",
+            "pub mod child;\nfn id() -> u32 { 1 }\npub fn foo() {}\npub fn identity(x: u32) -> u32 { x + id() }\n",
+        );
+        write_file(
+            t.path(),
+            "src/sub/child.rs",
+            "use super::{foo, identity};\npub fn run() -> u32 { foo(); identity(2) }\n",
+        );
+        write_file(t.path(), "src/other/mod.rs", "");
+
+        let db = t.path().join("code.db");
+        crate::index(t.path(), &db).unwrap();
+
+        let plan = plan_refactor(
+            Some(&db),
+            t.path(),
+            RefactorKind::Move,
+            "src/sub/child.rs",
+            "src/other/child.rs",
+        )
+        .unwrap();
+        assert!(
+            plan.safe,
+            "expected move with `use super::{{foo, identity}}` to succeed, got conflicts: {:?}",
+            plan.conflicts
+        );
+    }
+
+    #[test]
+    fn visibility_check_blocks_private_id_via_ast_use_and_path() {
+        for child_src in [
+            "use super::{foo, id};\npub fn run() -> u32 { foo(); id() }\n",
+            "use super::id as my_id;\npub fn run() -> u32 { my_id() }\n",
+            "pub fn run() -> u32 { super::id() }\n",
+        ] {
+            let t = tempfile::tempdir().unwrap();
+            write_file(
+                t.path(),
+                "Cargo.toml",
+                "[package]\nname = \"vis_id_block\"\nversion = \"0.1.0\"\nedition = \"2024\"\n",
+            );
+            write_file(t.path(), "src/lib.rs", "pub mod sub;\npub mod other;\n");
+            write_file(
+                t.path(),
+                "src/sub/mod.rs",
+                "pub mod child;\nfn id() -> u32 { 1 }\npub fn foo() {}\n",
+            );
+            write_file(t.path(), "src/sub/child.rs", child_src);
+            write_file(t.path(), "src/other/mod.rs", "");
+
+            let db = t.path().join("code.db");
+            crate::index(t.path(), &db).unwrap();
+
+            let plan = plan_refactor(
+                Some(&db),
+                t.path(),
+                RefactorKind::Move,
+                "src/sub/child.rs",
+                "src/other/child.rs",
+            )
+            .unwrap();
+            assert!(
+                !plan.safe
+                    && plan
+                        .conflicts
+                        .iter()
+                        .any(|c| c.kind == "visibility_conflict"),
+                "expected visibility_conflict for `{child_src}`, got: {:?}",
+                plan.conflicts
+            );
         }
     }
 }

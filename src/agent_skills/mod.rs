@@ -163,17 +163,27 @@ pub(super) fn inside(rel: &str) -> Result<PathBuf> {
 /// not a plain file or folder. Refuses a folder past the caps.
 pub(super) fn copy_skill(from: &Path, to: &Path) -> Result<()> {
     let (mut files, mut bytes) = (0usize, 0u64);
+    footnote_core::no_links(from)?;
+    footnote_core::no_links(to)?;
     fs::create_dir_all(to)?;
-    let walk = walkdir::WalkDir::new(from).min_depth(1).into_iter();
+    footnote_core::no_links(to)?;
+    let walk = walkdir::WalkDir::new(from)
+        .follow_root_links(false)
+        .min_depth(1)
+        .into_iter();
     for e in walk.filter_entry(|e| {
         let n = e.file_name().to_string_lossy();
         !n.starts_with('_') && !n.starts_with('.') && n != "node_modules"
     }) {
         let e = e?;
+        footnote_core::no_links(e.path())?;
         let rel = e.path().strip_prefix(from)?;
+        let dst = to.join(rel);
         if e.file_type().is_dir() {
-            fs::create_dir_all(to.join(rel))?;
+            footnote_core::no_links(&dst)?;
+            fs::create_dir_all(&dst)?;
         } else if e.file_type().is_file() {
+            footnote_core::no_links(&dst)?;
             files += 1;
             bytes += e.metadata()?.len();
             ensure!(
@@ -182,7 +192,7 @@ pub(super) fn copy_skill(from: &Path, to: &Path) -> Result<()> {
                 from.display(),
                 MAX_BYTES / 1024 / 1024
             );
-            fs::copy(e.path(), to.join(rel))?;
+            fs::copy(e.path(), &dst)?;
         }
     }
     Ok(())
