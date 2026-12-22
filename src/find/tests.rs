@@ -220,6 +220,38 @@ fn unused_and_prune_track_searched_corpora() {
     assert_eq!(super::corpora(t.path()), vec![used]);
 }
 
+#[cfg(feature = "library")]
+#[test]
+fn prune_keeps_a_hit_recorded_while_waiting_for_the_list_lock() {
+    let t = tempfile::tempdir().unwrap();
+    let db = t.path().join("used.db");
+    super::write(t.path(), std::slice::from_ref(&db)).unwrap();
+    let list_lock = super::corpora::lock_file(&t.path().join(super::LOCK)).unwrap();
+    let state = t.path().to_path_buf();
+    let thread = std::thread::spawn(move || super::corpora_prune(&state, false));
+    std::thread::sleep(std::time::Duration::from_millis(300));
+    super::record_searched(t.path(), &[&db]);
+    drop(list_lock);
+    let result = thread.join().unwrap().unwrap();
+    assert_eq!(result["count"], 0);
+    assert_eq!(super::corpora(t.path()), vec![db]);
+}
+
+#[cfg(feature = "library")]
+#[test]
+fn broken_search_history_survives_record_and_prune() {
+    let t = tempfile::tempdir().unwrap();
+    let db = t.path().join("used.db");
+    let other = t.path().join("other.db");
+    super::write(t.path(), &[db.clone(), other.clone()]).unwrap();
+    let history = t.path().join(super::SEARCHED);
+    std::fs::write(&history, b"not json").unwrap();
+    super::record_searched(t.path(), &[&db]);
+    assert_eq!(std::fs::read(&history).unwrap(), b"not json");
+    assert!(super::corpora_prune(t.path(), false).is_err());
+    assert_eq!(super::corpora(t.path()), vec![db, other]);
+}
+
 #[test]
 fn prune_missing_removes_only_nonexistent_entries_and_supports_dry_run() {
     let t = tempfile::tempdir().unwrap();

@@ -37,6 +37,34 @@ const EFFORTS = [
   { id: "high", label: "High", tip: "High: every physical core except one Performance core. Fastest." },
 ];
 
+export function createEffortWriter(write, show, report) {
+  let tail = null, persisted, selected, sequence = 0;
+  return {
+    get sequence() { return sequence; },
+    get busy() { return tail !== null; },
+    select(next, previous) {
+      if (!tail) persisted = selected = previous;
+      if (next === selected) return tail;
+      selected = next;
+      const current = ++sequence;
+      show(next);
+      const run = async () => {
+        try {
+          await write(next);
+          persisted = next;
+        } catch (error) {
+          report(error);
+          if (current === sequence) { selected = persisted; show(persisted); }
+        }
+      };
+      const pending = tail ? tail.then(run) : run();
+      tail = pending;
+      pending.then(() => { if (tail === pending) tail = null; });
+      return pending;
+    },
+  };
+}
+
 /** The Pause / Play pictogram inside `.stat-ic`: both marks stay mounted so CSS transitions their scale, rotation and
  * opacity on `--spring`, and hovering squeezes the pause bars or nudges the play wedge forward. */
 function EmbedPicto() {
@@ -175,6 +203,12 @@ export default function Library({ status: parentStatus, refresh }) {
   const parentStatusRef = useRef(parentStatus);
   parentStatusRef.current = parentStatus;
   const sliderRef = useRef(null);
+  const effortWriter = useRef(null);
+  if (!effortWriter.current) effortWriter.current = createEffortWriter(
+    (value) => footnote("config", "set", "library.embed_effort", value),
+    (value) => setState((s) => ({ ...s, effort: value })),
+    (error) => toast(String(error), "warn"),
+  );
   const anchor = `--effort-${useId().replace(/[^a-zA-Z0-9_-]/g, "")}`;
 
   useEffect(() => {
@@ -184,6 +218,8 @@ export default function Library({ status: parentStatus, refresh }) {
 
   useEffect(() => {
     let live = true;
+    const effortSequence = effortWriter.current.sequence;
+    const effortPending = effortWriter.current.busy;
     setState((s) => ({ ...s, loading: true, error: null }));
     const knownStatus = parentStatusRef.current;
     Promise.all([
@@ -201,7 +237,7 @@ export default function Library({ status: parentStatus, refresh }) {
         const effortOpt = findOpt("library.embed_effort");
         const autoOpt = findOpt("library.auto_docs");
         const crawlerOpt = findOpt("library.crawler_enabled");
-        setState({
+        setState((previous) => ({
           loading: false,
           data,
           docs: docs.docs ?? [],
@@ -215,9 +251,10 @@ export default function Library({ status: parentStatus, refresh }) {
           crawlerLocked: Boolean(crawlerOpt?.locked),
           paused: Boolean(pausedOpt?.value ?? docs.paused ?? false),
           pausedLocked: Boolean(pausedOpt?.locked),
-          effort: String(effortOpt?.value ?? docs.effort ?? "medium"),
+          effort: !effortPending && effortSequence === effortWriter.current.sequence
+            ? String(effortOpt?.value ?? docs.effort ?? "medium") : previous.effort,
           effortLocked: Boolean(effortOpt?.locked),
-        });
+        }));
       },
       (error) => live && setState({ loading: false, error: String(error) }),
     );
@@ -258,16 +295,9 @@ export default function Library({ status: parentStatus, refresh }) {
     }
   };
 
-  const chooseEffort = async (next) => {
-    if (next === state.effort || state.effortLocked) return;
-    const prev = state.effort;
-    setState((s) => ({ ...s, effort: next }));
-    try {
-      await footnote("config", "set", "library.embed_effort", next);
-    } catch (e) {
-      toast(String(e), "warn");
-      setState((s) => ({ ...s, effort: prev }));
-    }
+  const chooseEffort = (next) => {
+    if (state.effortLocked) return;
+    effortWriter.current.select(next, state.effort);
   };
 
   const onEffortKey = (e) => {

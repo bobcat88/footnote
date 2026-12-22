@@ -120,12 +120,28 @@ fn encrypted_backup_and_restore_preserve_data_and_refuse_overwrites() {
     assert_eq!(std::fs::read(&source).unwrap(), source_before);
     let backup_bytes = std::fs::read(&backup).unwrap();
     assert!(!backup_bytes.starts_with(b"SQLite format 3\0"));
+    assert_ne!(
+        &backup_bytes[..16],
+        &source_before[..16],
+        "encrypted backup must use a distinct SQLCipher salt"
+    );
+    assert_ne!(
+        &backup_bytes[..100],
+        &source_before[..100],
+        "encrypted backup header ciphertext must differ from source"
+    );
     assert!(store::open(&backup, false).is_err());
     assert!(store::open_encrypted(&backup, false, &[0x42; 32]).is_err());
     assert!(store::copy_encrypted(&source, &backup, &key).is_err());
     assert_eq!(std::fs::read(&backup).unwrap(), backup_bytes);
 
     store::copy_encrypted(&backup, &restored, &key).unwrap();
+    let restored_bytes = std::fs::read(&restored).unwrap();
+    assert_ne!(
+        &restored_bytes[..16],
+        &backup_bytes[..16],
+        "restored copy must use a distinct SQLCipher salt from backup"
+    );
     let c = store::open_encrypted(&restored, false, &key).unwrap();
     assert_eq!(
         c.query_row("SELECT count(*) FROM sources", [], |r| r.get::<_, i64>(0))
@@ -148,6 +164,70 @@ fn encrypted_backup_and_restore_preserve_data_and_refuse_overwrites() {
         1
     );
     assert_eq!(std::fs::read_dir(temp.path()).unwrap().count(), 3);
+}
+
+#[test]
+fn copy_encrypted_enables_cipher_memory_security_and_preserves_distinct_salt() {
+    let temp = tempfile::tempdir().unwrap();
+    let source = temp.path().join("memsec-src.db");
+    let backup = temp.path().join("memsec-bak.db");
+    let key = [0x61; 32];
+
+    let c = store::open_encrypted(&source, true, &key).unwrap();
+    c.execute("INSERT INTO sources (root,path,sha256,revision,status,extractor) VALUES ('','memory:memsec','hash',1,'indexed','memory')", []).unwrap();
+    c.pragma_update(None, "application_id", 777).unwrap();
+    c.pragma_update(None, "auto_vacuum", 2).unwrap();
+    c.execute_batch("VACUUM").unwrap();
+    drop(c);
+
+    let source_bytes = std::fs::read(&source).unwrap();
+    assert!(store::copy_encrypted(&source, &backup, &[0x62; 32]).is_err());
+    assert!(!backup.exists());
+
+    store::copy_encrypted(&source, &backup, &key).unwrap();
+    assert_eq!(std::fs::read(&source).unwrap(), source_bytes);
+
+    let backup_bytes = std::fs::read(&backup).unwrap();
+    assert!(!backup_bytes.starts_with(b"SQLite format 3\0"));
+    assert_ne!(&backup_bytes[..16], &source_bytes[..16]);
+
+    // Verify cipher_memory_security remains enabled and reports "1" after copy_encrypted.
+    let probe = Connection::open_in_memory().unwrap();
+    let mem_sec: String = probe
+        .pragma_query_value(None, "cipher_memory_security", |r| r.get(0))
+        .unwrap();
+    assert_eq!(mem_sec, "1");
+
+    let copied = store::open_encrypted(&backup, false, &key).unwrap();
+    assert_eq!(
+        copied
+            .pragma_query_value(None, "user_version", |r| r.get::<_, i64>(0))
+            .unwrap(),
+        store::SCHEMA
+    );
+    assert_eq!(
+        copied
+            .pragma_query_value(None, "application_id", |r| r.get::<_, i64>(0))
+            .unwrap(),
+        777
+    );
+    assert_eq!(
+        copied
+            .pragma_query_value(None, "auto_vacuum", |r| r.get::<_, i64>(0))
+            .unwrap(),
+        2
+    );
+    assert_eq!(
+        copied
+            .query_row(
+                "SELECT count(*) FROM sources WHERE path='memory:memsec'",
+                [],
+                |r| r.get::<_, i64>(0)
+            )
+            .unwrap(),
+        1
+    );
+    assert!(store::open_encrypted(&backup, false, &[0x62; 32]).is_err());
 }
 
 #[test]

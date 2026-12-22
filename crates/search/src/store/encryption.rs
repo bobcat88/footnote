@@ -2,7 +2,7 @@
 use super::{BUSY, MIN_READ_SCHEMA, SCHEMA, finish_open};
 use anyhow::{Result, bail};
 use footnote_core::no_links;
-use rusqlite::{Connection, OpenFlags, params};
+use rusqlite::{Connection, OpenFlags};
 use std::path::Path;
 
 /// Experimental building block: the caller must supply a securely managed key and protect derived data.
@@ -121,10 +121,18 @@ pub fn copy_encrypted(source: &Path, output: &Path, key: &[u8; 32]) -> Result<()
     )?;
     protect_temporary_storage(&c)?;
     c.busy_timeout(BUSY)?;
+    c.pragma_update(None, "cipher_memory_security", "ON")?;
+    let mem_security: String =
+        c.pragma_query_value(None, "cipher_memory_security", |r| r.get(0))?;
+    if mem_security != "1" {
+        bail!("SQLCipher memory security is not active");
+    }
     let raw_key = sqlcipher_raw_key(key);
+    // Key main via sqlite3_key_v2 so ATTACH inherits the key without binding it as a SQL parameter.
+    c.key(Some(rusqlite::MAIN_DB), raw_key.as_bytes(), false)?;
     c.execute(
-        "ATTACH DATABASE ?1 AS footnote_source KEY ?2",
-        params![source_uri.as_str(), raw_key.as_str()],
+        "ATTACH DATABASE ?1 AS footnote_source",
+        [source_uri.as_str()],
     )?;
     if !c.is_readonly("footnote_source")? {
         bail!("encrypted copy source is not read-only");
@@ -139,10 +147,7 @@ pub fn copy_encrypted(source: &Path, output: &Path, key: &[u8; 32]) -> Result<()
         [],
         |r| r.get::<_, i64>(0),
     )?;
-    c.execute(
-        "ATTACH DATABASE ?1 AS footnote_backup KEY ?2",
-        params![temp_path, raw_key.as_str()],
-    )?;
+    c.execute("ATTACH DATABASE ?1 AS footnote_backup", [temp_path])?;
     if c.is_readonly("footnote_backup")? {
         bail!("encrypted copy destination is read-only");
     }
