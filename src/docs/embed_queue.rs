@@ -163,7 +163,7 @@ fn read_embed_counts(
     match c.query_row(
         "SELECT
             (SELECT count(*) FROM chunks c JOIN sources s ON s.id=c.source_id WHERE s.status='indexed'),
-            (SELECT coalesce(max(n),0) FROM (SELECT count(*) n FROM embeddings WHERE kind='chunk' GROUP BY model)),
+            (SELECT coalesce(max(n),0) FROM (SELECT count(*) n FROM embeddings e JOIN chunks c ON c.id=e.id JOIN sources s ON s.id=c.source_id WHERE e.kind='chunk' AND s.status='indexed' GROUP BY e.model)),
             CASE WHEN ?1 THEN (SELECT count(*) FROM chunks) ELSE 0 END",
         [want_total],
         |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
@@ -182,7 +182,7 @@ fn read_embed_counts(
                 "SELECT count(*) FROM chunks c JOIN sources s ON s.id=c.source_id WHERE s.status='indexed'",
             )?;
             let embedded = count(
-                "SELECT coalesce(max(n),0) FROM (SELECT count(*) n FROM embeddings WHERE kind='chunk' GROUP BY model)",
+                "SELECT coalesce(max(n),0) FROM (SELECT count(*) n FROM embeddings e JOIN chunks c ON c.id=e.id JOIN sources s ON s.id=c.source_id WHERE e.kind='chunk' AND s.status='indexed' GROUP BY e.model)",
             )?;
             let total = if want_total {
                 count("SELECT count(*) FROM chunks")?
@@ -428,7 +428,7 @@ pub(crate) fn queue_counts(db: &Path) -> (i64, u64) {
         "SELECT \
             (SELECT count(*) FROM chunks), \
             (SELECT count(*) FROM chunks c JOIN sources s ON s.id=c.source_id WHERE s.status='indexed'), \
-            (SELECT coalesce(max(n),0) FROM (SELECT count(*) n FROM embeddings WHERE kind='chunk' GROUP BY model))",
+            (SELECT coalesce(max(n),0) FROM (SELECT count(*) n FROM embeddings e JOIN chunks c ON c.id=e.id JOIN sources s ON s.id=c.source_id WHERE e.kind='chunk' AND s.status='indexed' GROUP BY e.model))",
         [],
         |r| {
             let total: i64 = r.get(0)?;
@@ -796,6 +796,32 @@ pub(crate) fn embed_one(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn orphaned_embedding_does_not_count_as_live() {
+        let tmp = tempfile::tempdir().unwrap();
+        let db = tmp.path().join("docs.db");
+        let conn = crate::app::open(&db, true).unwrap();
+        conn.execute_batch(
+            "INSERT INTO sources (id, root, path, sha256, revision, status, extractor)
+                 VALUES (1, '', 'doc', '', 1, 'indexed', '');
+             INSERT INTO chunks (id, source_id, heading, line, text) VALUES (1, 1, '', 1, '');
+             INSERT INTO embedding_models VALUES ('model', '', '', 1);
+             INSERT INTO embeddings VALUES ('model', 'chunk', 2, '', '');",
+        )
+        .unwrap();
+        let now = Now {
+            jobs: Vec::new(),
+            queue: Vec::new(),
+        };
+        assert_eq!(
+            (
+                status_with_conn(&db, &now, Some(&conn), false).0,
+                queue_counts(&db)
+            ),
+            (("keyword-only", None), (1, 1))
+        );
+    }
 
     #[test]
     fn round_trip_enqueue_read_update() {

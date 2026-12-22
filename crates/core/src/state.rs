@@ -1090,7 +1090,7 @@ const MAX_TOKEN_BYTES: u64 = 4096;
 
 /// Open `path` read-only without following a final link and require the opened handle to be a regular file. `O_NONBLOCK`
 /// keeps a FIFO from blocking the open; on Windows `FILE_FLAG_OPEN_REPARSE_POINT` opens a link itself, which is refused.
-pub(crate) fn open_regular_read(path: &Path) -> Result<std::fs::File> {
+pub fn open_regular_read(path: &Path) -> Result<std::fs::File> {
     let mut opts = std::fs::OpenOptions::new();
     opts.read(true);
     #[cfg(unix)]

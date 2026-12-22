@@ -2,9 +2,11 @@
 
 from __future__ import annotations
 
+import json
 import subprocess
 import sys
 import unittest
+from difflib import unified_diff
 from pathlib import Path
 from unittest import mock
 
@@ -13,6 +15,50 @@ import gate_scope  # noqa: E402
 
 
 class TestGateScope(unittest.TestCase):
+    def test_package_lock_version_locations(self) -> None:
+        path = "apps/launcher/package-lock.json"
+        root_diff = [
+            '@@ -1,9 +1,9 @@', ' {', '   "name": "footnote-launcher",',
+            '-  "version": "0.30.0",', '+  "version": "0.31.0",',
+            '   "lockfileVersion": 3,', '   "requires": true,', '   "packages": {',
+            '     "": {', '       "name": "footnote-launcher",',
+            '-      "version": "0.30.0",', '+      "version": "0.31.0",',
+        ]
+        dep_diff = [
+            '@@ -100,4 +100,4 @@', '     "node_modules/example": {',
+            '-      "version": "1.0.0",', '+      "version": "1.0.1",',
+            '       "resolved": "example"',
+        ]
+        self.assertEqual(gate_scope.classify([path], {path: root_diff})["mode"], "release-prep")
+        self.assertEqual(gate_scope.classify([path], {path: dep_diff})["mode"], "full")
+        lock = (Path(__file__).parent.parent / path).read_text(encoding="utf-8")
+        version = json.loads(lock)["version"]
+        for updated in (lock.replace(f'"version": "{version}"', '"version": "9.9.9"', 2),
+                        lock.replace(f'      "version": "{version}"', '      "version": "9.9.9"', 1)):
+            diff = list(unified_diff(lock.splitlines(), updated.splitlines(), fromfile="a/lock", tofile="b/lock", n=3))
+            self.assertEqual(gate_scope.classify([path], {path: diff})["mode"], "release-prep")
+        unknown = ['@@ -90,3 +90,3 @@', '     "other": {',
+                   '-      "version": "1.0.0",', '+      "version": "1.0.1",']
+        self.assertEqual(gate_scope.classify([path], {path: unknown})["mode"], "full")
+
+    def test_scoped_downgrade_never_stamps(self) -> None:
+        script = (Path(__file__).parent / "check.sh").read_text(encoding="utf-8")
+        block = script[script.index('if [[ $REQ_MODE == "fast" ]]'):script.index("printf 'check.sh: mode=")]
+        stamp = script[script.index("stamp_passed() {"):script.index('\nif [[ $MODE == "docs" ]]')]
+        for requested, initial, expected in (("scoped", "full", "rust-scoped:1:0"),
+                                             ("scoped", "rust-scoped", "rust-scoped:0:1"),
+                                             ("auto", "full", "full:0:1")):
+            shell = ('tmpdir=$(mktemp -d); trap \'rm -rf "$tmpdir"\' EXIT\n'
+                     'git() { if [[ $1 == status ]]; then return 0; '
+                     'elif [[ $1 == rev-parse && $2 == HEAD* ]]; then echo tree; '
+                     'else echo "$tmpdir"; fi; }\n'
+                     f'REQ_MODE={requested}; MODE={initial}; GATE_SKIPPED=0\n'
+                     + block + stamp + '\nstamp_passed\nprintf "%s:%s:" "$MODE" "$GATE_SKIPPED"\n'
+                     + '[[ -f "$tmpdir/footnote-gate-passed" ]] && echo 1 || echo 0\n')
+            result = subprocess.run(["bash", "-s"], input=shell.encode(), capture_output=True, check=False)
+            self.assertEqual(result.returncode, 0, result.stderr.decode())
+            self.assertEqual(result.stdout.decode().strip(), expected)
+
     def test_docs_only_and_compiled_markdown_rejection(self) -> None:
         self.assertEqual(gate_scope.classify(["README.md", "docs/VERSIONING.md"])["mode"], "docs")
         self.assertNotEqual(gate_scope.classify(["rules/lean/LEAN-B.md"])["mode"], "docs")
@@ -54,6 +100,7 @@ class TestGateScope(unittest.TestCase):
             ],
             "apps/launcher/package-lock.json": [
                 "@@ -1,4 +1,4 @@",
+                " {",
                 '-  "version": "0.30.0",',
                 '+  "version": "0.31.0",',
             ],

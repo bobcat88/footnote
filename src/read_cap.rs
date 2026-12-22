@@ -428,10 +428,11 @@ fn user_named(event: &Value, file: &Path) -> Option<bool> {
         .or_else(|| event["transcriptPath"].as_str())
         .filter(|s| !s.is_empty())
         .map(Path::new)?;
-    if fs::metadata(transcript).ok()?.len() > TRANSCRIPT_MAX {
+    footnote_core::no_links(transcript).ok()?;
+    let file_handle = footnote_core::state::open_regular_read(transcript).ok()?;
+    if file_handle.metadata().ok()?.len() > TRANSCRIPT_MAX {
         return None;
     }
-    let file_handle = File::open(transcript).ok()?;
     let mut reader = BufReader::with_capacity(TRANSCRIPT_BUF, file_handle.take(TRANSCRIPT_MAX + 1));
     let mut total_read = 0u64;
     let mut buf = Vec::with_capacity(4096);
@@ -1215,5 +1216,92 @@ mod tests {
             resolve_git_excludes(&reg_junc).is_empty(),
             "symlinked/junctioned info/exclude must be rejected"
         );
+    }
+
+    #[test]
+    fn user_named_opens_regular_transcripts_without_links_or_blocking() {
+        let tmp = tempfile::tempdir().unwrap();
+        let target = tmp.path().join("target.log");
+        let real_dir = tmp.path().join("real-dir");
+        fs::create_dir_all(&real_dir).unwrap();
+        let named_tx = real_dir.join("named.jsonl");
+        let unnamed_tx = real_dir.join("unnamed.jsonl");
+        fs::write(
+            &named_tx,
+            json!({"type": "user", "message": {"role": "user", "content": "check target.log"}})
+                .to_string(),
+        )
+        .unwrap();
+        fs::write(
+            &unnamed_tx,
+            json!({"type": "user", "message": {"role": "user", "content": "unrelated"}})
+                .to_string(),
+        )
+        .unwrap();
+        let ev = |p: &Path| json!({"transcript_path": p});
+
+        // 1. Regular files work.
+        assert_eq!(user_named(&ev(&named_tx), &target), Some(true));
+        assert_eq!(user_named(&ev(&unnamed_tx), &target), Some(false));
+
+        // 2. Junction (Windows) / symlink (Unix) parent directory returns None.
+        let link_dir = tmp.path().join("link-dir");
+        make_dir_link(&real_dir, &link_dir);
+        assert_eq!(
+            user_named(&ev(&link_dir.join("named.jsonl")), &target),
+            None,
+            "transcript reached through a symlink/junction directory must return None"
+        );
+
+        // File symlink returns None when the OS permits creating one.
+        let sym_tx = tmp.path().join("sym.jsonl");
+        #[cfg(unix)]
+        let file_linked = std::os::unix::fs::symlink(&named_tx, &sym_tx).is_ok();
+        #[cfg(windows)]
+        let file_linked = std::os::windows::fs::symlink_file(&named_tx, &sym_tx).is_ok();
+        if file_linked {
+            assert_eq!(
+                user_named(&ev(&sym_tx), &target),
+                None,
+                "symlinked transcript file must return None"
+            );
+        }
+
+        // 3. Oversized regular file returns None (checked on opened handle).
+        let huge_tx = tmp.path().join("huge.jsonl");
+        File::create(&huge_tx)
+            .unwrap()
+            .set_len(TRANSCRIPT_MAX + 1)
+            .unwrap();
+        assert_eq!(
+            user_named(&ev(&huge_tx), &target),
+            None,
+            "oversized regular transcript must return None"
+        );
+
+        // 4. On Unix, a FIFO and /dev/zero must return None immediately without blocking.
+        #[cfg(unix)]
+        {
+            use std::ffi::CString;
+            use std::os::unix::ffi::OsStrExt;
+            use std::time::{Duration, Instant};
+
+            let fifo = tmp.path().join("transcript.fifo");
+            let c_fifo = CString::new(fifo.as_os_str().as_bytes()).unwrap();
+            // SAFETY: `c_fifo` is a valid NUL-terminated path in our temp directory.
+            let rc = unsafe { libc::mkfifo(c_fifo.as_ptr(), 0o600) };
+            assert_eq!(rc, 0, "mkfifo failed: {}", std::io::Error::last_os_error());
+
+            let start = Instant::now();
+            assert_eq!(user_named(&ev(&fifo), &target), None);
+            assert!(start.elapsed() < Duration::from_secs(2), "FIFO blocked");
+
+            let start = Instant::now();
+            assert_eq!(user_named(&ev(Path::new("/dev/zero")), &target), None);
+            assert!(
+                start.elapsed() < Duration::from_secs(2),
+                "/dev/zero blocked or was read"
+            );
+        }
     }
 }

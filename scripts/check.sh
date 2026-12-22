@@ -95,6 +95,8 @@ if [[ $REQ_MODE == "fast" ]]; then
   GATE_SKIPPED=1
 elif [[ $REQ_MODE == "scoped" && $MODE == "full" ]]; then
   MODE="rust-scoped"
+  GATE_SKIPPED=1
+  printf '%s\n' 'check.sh: scoped run downgraded from full; gate pass will not be stamped' >&2
 fi
 
 printf 'check.sh: mode=%s (rust=%s launcher=%s encryption=%s release_check=%s python=%s pkgs=%s)\n' \
