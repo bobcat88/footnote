@@ -1,14 +1,12 @@
-use assert_cmd::Command;
 use serde_json::{Value, json};
 use std::time::Duration;
 
-#[cfg(feature = "code")]
 use crate::common;
 
 #[test]
 fn isolation_rescope_default_db() {
     let dir = tempfile::tempdir().unwrap();
-    let mut cmd = Command::new(assert_cmd::cargo::cargo_bin!("footnote"));
+    let mut cmd = common::cli_cmd(dir.path());
     cmd.env("FOOTNOTE_STATE_DIR", dir.path())
         .env("FOOTNOTE_POLICY_FILE", dir.path().join("no-policy.json"))
         .args(["memory-rescope", "--from", "alpha", "--to", "beta"])
@@ -22,7 +20,7 @@ fn a_failed_scheduled_cleaning_changes_nothing_and_retries_tomorrow() {
     let dir = tempfile::tempdir().unwrap();
     let state = dir.path();
     let run = |args: &[&str], stdin: Option<Value>| {
-        let mut c = Command::new(assert_cmd::cargo::cargo_bin!("footnote"));
+        let mut c = common::cli_cmd(state);
         c.env("FOOTNOTE_STATE_DIR", state)
             .env("FOOTNOTE_POLICY_FILE", state.join("no-policy.json"))
             .env("PATH", state.join("no-agents")) // no `claude` to run
@@ -73,11 +71,11 @@ fn a_failed_scheduled_cleaning_changes_nothing_and_retries_tomorrow() {
 fn codex_selection_uses_local_rules_without_starting_an_agent() {
     let dir = tempfile::tempdir().unwrap();
     let db = dir.path().join("memory.db");
-    let mut save = Command::new(assert_cmd::cargo::cargo_bin!("footnote"));
+    let mut save = common::cli_cmd(dir.path());
     save.env("FOOTNOTE_STATE_DIR", dir.path()).arg("--db").arg(&db).arg("remember")
         .write_stdin(json!([{"text":"Synthetic project fact","kind":"fact","scope":"alpha","observed_at":"2026-11-20"}]).to_string())
         .assert().success();
-    let mut clean = Command::new(assert_cmd::cargo::cargo_bin!("footnote"));
+    let mut clean = common::cli_cmd(dir.path());
     let result = clean
         .env("FOOTNOTE_STATE_DIR", dir.path())
         .env("PATH", dir.path().join("no-agents"))
@@ -94,7 +92,7 @@ fn run_footnote(
     args: &[&str],
     stdin: Option<&Value>,
 ) -> std::process::Output {
-    let mut cmd = Command::new(assert_cmd::cargo::cargo_bin!("footnote"));
+    let mut cmd = common::cli_cmd(state);
     cmd.env("FOOTNOTE_STATE_DIR", state)
         .env("FOOTNOTE_POLICY_FILE", state.join("no-policy.json"))
         .env("PATH", state.join("no-agents"))

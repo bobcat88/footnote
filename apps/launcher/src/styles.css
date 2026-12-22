@@ -187,8 +187,6 @@ g.block[role="button"]:focus-visible rect { stroke: var(--acc); stroke-width: 2;
 /* Workspace screens */
 code.cmd { font-family: var(--f-mono); font-size: var(--t-s); color: var(--text); background: var(--bg);
   border: 1px solid var(--line); border-radius: var(--r-4); padding: 1px 6px; white-space: nowrap; }
-.barcell { width: 22%; }
-.barcell span { display: block; height: 6px; border-radius: var(--r-3); background: var(--acc); opacity: 0.6; min-width: 2px; }
 .id { color: var(--acc); }
 
 /* Messages and the Enterprise page */
@@ -208,7 +206,6 @@ code.cmd { font-family: var(--f-mono); font-size: var(--t-s); color: var(--text)
 }
 
 /* Architecture map, blueprint layout (DESIGN.md section 11, 17 Nov 2026): flows | map | detail. */
-.blueprint-split { grid-template-columns: 240px minmax(0, 1fr) 320px; }
 .map.blueprint {
   background-color: var(--panel);
   background-image: linear-gradient(var(--rule) 1px, transparent 1px), linear-gradient(90deg, var(--rule) 1px, transparent 1px);
@@ -219,23 +216,17 @@ code.cmd { font-family: var(--f-mono); font-size: var(--t-s); color: var(--text)
 .zone.out { stroke-dasharray: 6 5; }
 .zone-t { font: 600 var(--t-xs) var(--f-mono); fill: var(--mute); letter-spacing: 0.06em; text-transform: uppercase; }
 .kind { font: 600 var(--t-xs) var(--f-mono); fill: var(--dim); letter-spacing: 0.06em; text-transform: uppercase; }
-.pkg rect { fill: var(--bg); stroke: var(--line); }
-.pkg.on rect { stroke: var(--acc); }
-.pkg text { font: var(--t-s) var(--f-mono); fill: var(--mute); }
-.pkg .name, .pkg.on text { fill: var(--text); }
 .link.out { stroke-dasharray: 5 5; stroke-width: 1.4; }
 .rest { font: var(--t-s) var(--f-ui); fill: var(--dim); }
 .link-t { font: var(--t-xs) var(--f-mono); fill: var(--mute); }
 .pulse { fill: var(--acc); }
 .block .pill rect, .block.on .pill rect { fill: var(--warn); stroke: var(--panel); stroke-width: 3; }
 .block .pill text, .block.on .pill text { font: 600 var(--t-xs) var(--f-ui); fill: var(--warn-ink); }
-.flows { display: grid; gap: 8px; align-content: start; }
 .flow { display: grid; gap: 2px; text-align: left; padding: 10px 12px; border: 1px solid var(--line); border-radius: var(--r-ctl);
   background: transparent; color: var(--text); font: var(--t-m) var(--f-ui); cursor: pointer; transition: border-color var(--fast) var(--ease); }
 .flow span { font-size: var(--t-xs); color: var(--dim); overflow-wrap: anywhere; }
 .flow.on { border-color: var(--acc); background: color-mix(in srgb, var(--acc) 8%, transparent); }
 .flow:focus-visible { outline: 2px solid var(--acc); outline-offset: 2px; }
-.flows .note { font-size: var(--t-s); }
 .mem { background: var(--bg); border: 1px solid var(--line); border-radius: var(--r-ctl); padding: 8px 10px; margin-top: 6px; }
 .mem .mono { font-size: var(--t-xs); color: var(--warn); }
 .mem p { font-size: var(--t-m); margin: 2px 0 0; overflow-wrap: anywhere; } /* a long path must not leave its card */
@@ -257,16 +248,10 @@ code.cmd { font-family: var(--f-mono); font-size: var(--t-s); color: var(--text)
 .layers > .dimmed { padding-top: 12px; font-size: var(--t-s); }
 
 /* Impact radius on the map (17 Nov 2026): what a change to one symbol reaches. */
-.impact-ask { display: flex; gap: 6px; }
-.impact-ask input { flex: 1; width: 0; min-width: 0; font: var(--t-m) var(--f-mono); }
-.flows { min-width: 0; overflow-wrap: anywhere; }
-.btn.ghost { background: transparent; border-style: dashed; color: var(--mute); text-align: left; }
 .block.hit rect, .block.on.hit rect { stroke: var(--warn); stroke-width: 2; stroke-dasharray: 6 4; }
 .plain.impact li { align-items: baseline; gap: 8px; }
 .plain.impact .lvl { display: inline-grid; place-items: center; width: 18px; height: 18px; border-radius: var(--r-6); background: var(--raise);
   font: 600 var(--t-xs) var(--f-mono); color: var(--text); }
-.grade { font: var(--t-xs) var(--f-mono); color: var(--ok); white-space: nowrap; }
-.grade.guess { color: var(--warn); }
 
 /* Skills screen (#457, #472, reworked for #59): adapts from a 760 px reading column to a wide split review workbench
    (<= 1480 px) with a 3-step type scale (18 px Jakarta section, 15 px Jakarta card, 13 px mono skill identifier),
@@ -460,8 +445,6 @@ code.cmd { font-family: var(--f-mono); font-size: var(--t-s); color: var(--text)
 }
 
 /* Models active pill & actions */
-.pill-ok { display: inline-flex; align-items: center; gap: 6px; padding: 2px 9px; border-radius: var(--r-7); font-size: var(--t-xs);
-  color: var(--ok); background: color-mix(in srgb, var(--ok) 14%, transparent); border: 1px solid color-mix(in srgb, var(--ok) 35%, transparent); }
 .model-actions { display: inline-flex; align-items: center; gap: 10px; }
 
 /* Memory browser */

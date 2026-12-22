@@ -544,9 +544,18 @@ impl EmbedCache {
 
         let (written, evicted) = write_tx(&self.conn, |tx| {
             let (mut seq, mut count, mut total_bytes) = read_meta(tx)?;
+            let mut existing = HashMap::new();
             let mut find_bytes = tx.prepare_cached(
-                "SELECT bytes FROM embed_cache WHERE model_sha256=?1 AND content_key=?2",
+                "SELECT content_key, bytes FROM embed_cache WHERE model_sha256=?1 AND content_key IN (SELECT value FROM json_each(?2))",
             )?;
+            for chunk in entries.chunks(LOOKUP_CHUNK) {
+                let keys: Vec<&str> = chunk.iter().map(|(key, _)| *key).collect();
+                let keys_json = serde_json::to_string(&keys)?;
+                let mut rows = find_bytes.query(params![model_sha256, keys_json])?;
+                while let Some(row) = rows.next()? {
+                    existing.insert(row.get::<_, String>(0)?, row.get::<_, i64>(1)?);
+                }
+            }
             let mut upsert = tx.prepare_cached(
                 "INSERT INTO embed_cache(model_sha256,content_key,recipe,dim,vector,checksum,bytes,last_used)
                  VALUES(?1,?2,?3,?4,?5,?6,?7,?8)
@@ -568,9 +577,7 @@ impl EmbedCache {
                     continue;
                 }
                 let checksum = entry_checksum(model_sha256, content_key, blob);
-                let old_bytes: Option<i64> = find_bytes
-                    .query_row(params![model_sha256, content_key], |r| r.get(0))
-                    .optional()?;
+                let old_bytes = existing.insert(content_key.to_owned(), size as i64);
                 match old_bytes {
                     Some(old) => {
                         total_bytes = total_bytes.saturating_sub(old.max(0) as u64) + size;
@@ -651,3 +658,26 @@ impl EmbedCache {
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+mod batch_accounting_tests {
+    use super::*;
+
+    #[test]
+    fn duplicate_keys_across_lookup_chunks_count_once() {
+        let dir = tempfile::tempdir().unwrap();
+        let cache =
+            EmbedCache::open(&dir.path().join(CACHE_FILENAME), CacheConfig::default()).unwrap();
+        let blob = crate::semantic::quantize_vector(&[1.0, 0.0]);
+        let entries = vec![("same", blob.as_slice()); LOOKUP_CHUNK + 1];
+        assert_eq!(
+            cache.put_batch("model", "recipe", 2, &entries).unwrap(),
+            LOOKUP_CHUNK + 1
+        );
+        let stats = cache.stats().unwrap();
+        let (_, count, bytes) = read_meta(&cache.conn).unwrap();
+        assert_eq!(count, 1);
+        assert_eq!(stats.entries, 1);
+        assert_eq!(bytes, stats.bytes);
+    }
+}

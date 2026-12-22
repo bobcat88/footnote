@@ -53,6 +53,7 @@ struct MetaStamp {
 
 struct Open {
     dir: PathBuf,
+    db_path: Option<PathBuf>,
     built_seq: i64,
     db_id: Option<i64>,
     cipher_salt: Option<String>,
@@ -326,6 +327,7 @@ fn open_with_state(
             };
             return Ok(Some(Open {
                 dir,
+                db_path: None,
                 built_seq: seq.max(committed_seq),
                 db_id: None,
                 cipher_salt,
@@ -347,6 +349,7 @@ fn open_with_state(
         let segments = search::SegmentCache::from_reader(&reader, url);
         return Ok(Some(Open {
             dir,
+            db_path: None,
             built_seq: seq,
             db_id: None,
             cipher_salt,
@@ -491,6 +494,7 @@ fn open_with_state(
     }
     Ok(Some(Open {
         dir,
+        db_path: c.path().map(PathBuf::from),
         built_seq: seq.max(built_seq),
         db_id,
         cipher_salt,
@@ -619,6 +623,60 @@ pub fn sync(c: &Connection) -> Result<Option<i64>> {
     Ok(Some(built_seq))
 }
 
+fn tail_flush_threshold() -> usize {
+    std::env::var("FOOTNOTE_LEXICAL_TAIL_MAX")
+        .ok()
+        .and_then(|value| value.parse().ok())
+        .unwrap_or(64)
+}
+
+pub fn maybe_sync(c: &Connection) -> Result<Option<i64>> {
+    let Some(dir) = dir_of(c) else {
+        return Ok(None);
+    };
+    let max = tail_flush_threshold();
+    if cipher_salt(c)?.is_some() || max == 0 {
+        return sync(c);
+    }
+    footnote_core::no_links(&dir)?;
+    let seq = sequence(c)?;
+    let db_id = db_identity(c)?;
+    if let MetaState::Ready(built) = read_built_with(&dir, leaf_no_link, db_id)?
+        && built >= 0
+        && seq
+            .checked_sub(built)
+            .is_some_and(|gap| gap >= 0 && gap < i64::try_from(max).unwrap_or(i64::MAX))
+    {
+        return Ok(Some(built));
+    }
+    sync(c)
+}
+
+pub fn flush_idle_tails() {
+    let entries = OPEN
+        .get()
+        .and_then(|cell| cell.lock().ok())
+        .map(|cache| {
+            cache
+                .iter()
+                .filter_map(|open| open.db_path.clone().map(|path| (path, open.built_seq)))
+                .collect::<Vec<_>>()
+        })
+        .unwrap_or_default();
+    for (path, built) in entries {
+        if !path.is_file() || footnote_core::no_links(&path).is_err() {
+            continue;
+        }
+        if let Ok(c) =
+            Connection::open_with_flags(&path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)
+            && cipher_salt(&c).is_ok_and(|salt| salt.is_none())
+            && sequence(&c).is_ok_and(|seq| seq > built)
+        {
+            let _ = sync(&c);
+        }
+    }
+}
+
 /// Chunk ids and BM25 scores matching any of the query's words, best first. `Ok(None)`: no derived index here, use FTS5.
 pub fn top_hits(c: &Connection, query: &str, n: usize) -> Result<Option<Vec<(i64, f32)>>> {
     filtered_hits(c, query, n, None, None)
@@ -744,6 +802,7 @@ fn take_current_cached(
                 let segments = search::SegmentCache::from_reader(&cached.reader, cached.url);
                 let refreshed = std::sync::Arc::new(Open {
                     dir: cached.dir.clone(),
+                    db_path: cached.db_path.clone(),
                     built_seq: built,
                     db_id: cached.db_id,
                     cipher_salt: cached.cipher_salt.clone(),
@@ -804,6 +863,55 @@ pub(crate) fn filtered_hits(
         None
     };
     let cell = OPEN.get_or_init(|| Mutex::new(Vec::new()));
+    let tail_max = tail_flush_threshold();
+    if cipher_salt.is_none()
+        && !is_ready_only()
+        && tail_max > 0
+        && let MetaState::Ready(built) = read_built_with(&dir, leaf_no_link, db_id)?
+        && built >= 0
+        && seq
+            .checked_sub(built)
+            .is_some_and(|gap| gap > 0 && gap <= i64::try_from(tail_max).unwrap_or(i64::MAX))
+    {
+        let cached = take_current_cached(cell, &dir, &cipher_salt, built, db_id)?;
+        let open = if let Some(cached) = cached {
+            Some(cached)
+        } else {
+            match open_with_state(
+                c,
+                dir.clone(),
+                None,
+                built,
+                OpenMode::Unlocked {
+                    db_id,
+                    state: MetaState::Ready(built),
+                },
+            ) {
+                Ok(Some(open)) => {
+                    let open = std::sync::Arc::new(open);
+                    insert_cached(cell, open.clone())?;
+                    Some(open)
+                }
+                _ => None,
+            }
+        };
+        if let Some(open) = open {
+            let searcher = open.reader.searcher();
+            // A crash can leave Tantivy's commit ahead of footnote.json. Recover under the
+            // normal lock rather than overlaying rows already present in that commit.
+            let committed = searcher
+                .index()
+                .load_metas()
+                .map_err(anyhow::Error::from)
+                .and_then(|metas| payload_seq(&metas, &dir));
+            if matches!(committed, Ok(None))
+                || matches!(committed, Ok(Some(value)) if value <= built)
+            {
+                return search::tail_hits(c, (&open, &searcher), seq, query, n, only, except)
+                    .map(Some);
+            }
+        }
+    }
     let o = match take_current_cached(cell, &dir, &cipher_salt, seq, db_id)? {
         Some(o) => o,
         None => {

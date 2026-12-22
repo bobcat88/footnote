@@ -423,13 +423,19 @@ pub fn inspect_shadow_space(c: &Connection, model_id: &str) -> Result<Option<Sha
 /// List indexed chunks and records not yet staged (or with mismatched signatures) for `model_id`.
 /// Ordered deterministically by `(kind, id)` so interrupted runs resume at the first missing item.
 pub fn missing_shadow_entries(c: &Connection, model_id: &str) -> Result<Vec<MissingShadowEntry>> {
-    let mut staged: HashMap<(String, i64), String> = HashMap::new();
+    let mut staged: HashMap<(u8, i64), String> = HashMap::new();
     if table_exists(c, "shadow_embeddings")? {
         let mut s =
             c.prepare("SELECT kind, id, signature FROM shadow_embeddings WHERE model_id=?1")?;
         let mut rows = s.query([model_id])?;
         while let Some(r) = rows.next()? {
-            staged.insert((r.get(0)?, r.get(1)?), r.get(2)?);
+            let kind: String = r.get(0)?;
+            let kind = match kind.as_str() {
+                "chunk" => 0,
+                "record" => 1,
+                _ => continue,
+            };
+            staged.insert((kind, r.get(1)?), r.get(2)?);
         }
     }
 
@@ -447,7 +453,7 @@ pub fn missing_shadow_entries(c: &Connection, model_id: &str) -> Result<Vec<Miss
             let heading: String = r.get(1)?;
             let text: String = r.get(2)?;
             let sig = chunk_vector_signature(&heading, &text);
-            if staged.get(&("chunk".to_owned(), id)) != Some(&sig) {
+            if staged.get(&(0, id)) != Some(&sig) {
                 missing.push(MissingShadowEntry {
                     kind: "chunk".to_owned(),
                     id,
@@ -467,7 +473,7 @@ pub fn missing_shadow_entries(c: &Connection, model_id: &str) -> Result<Vec<Miss
             let rev: i64 = r.get(2)?;
             let payload: String = r.get(3)?;
             let sig = record_signature(&sha, rev);
-            if staged.get(&("record".to_owned(), id)) != Some(&sig) {
+            if staged.get(&(1, id)) != Some(&sig) {
                 missing.push(MissingShadowEntry {
                     kind: "record".to_owned(),
                     id,
@@ -638,39 +644,34 @@ fn stage_shadow_batch_impl(
                 "SELECT signature, vector FROM shadow_embeddings WHERE model_id=?1 AND kind=?2 AND id=?3",
             )?;
             let mut ins = tx.prepare_cached(
-                "INSERT INTO shadow_embeddings(model_id, kind, id, signature, vector) VALUES(?1,?2,?3,?4,?5)",
+                "INSERT INTO shadow_embeddings(model_id, kind, id, signature, vector) VALUES(?1,?2,?3,?4,?5) ON CONFLICT(model_id, kind, id) DO NOTHING",
             )?;
             let mut inserted = 0usize;
             let mut skipped = 0usize;
             for entry in chunk {
-                let existing: Option<(String, Vec<u8>)> = sel
+                let changes = ins.execute(params![
+                    model_id,
+                    entry.kind,
+                    entry.id,
+                    entry.signature,
+                    entry.vector
+                ])?;
+                if changes > 0 {
+                    inserted += 1;
+                    continue;
+                }
+                let existing: (String, Vec<u8>) = sel
                     .query_row(params![model_id, entry.kind, entry.id], |r| {
                         Ok((r.get(0)?, r.get(1)?))
-                    })
-                    .optional()?;
-                match existing {
-                    Some((sig, vec_bytes))
-                        if sig == entry.signature && vec_bytes == entry.vector =>
-                    {
-                        skipped += 1;
-                    }
-                    Some(_) => {
-                        bail!(
-                            "conflicting staged vector already exists for model '{model_id}' ({}, {})",
-                            entry.kind,
-                            entry.id
-                        );
-                    }
-                    None => {
-                        ins.execute(params![
-                            model_id,
-                            entry.kind,
-                            entry.id,
-                            entry.signature,
-                            entry.vector
-                        ])?;
-                        inserted += 1;
-                    }
+                    })?;
+                if existing.0 == entry.signature && existing.1 == entry.vector {
+                    skipped += 1;
+                } else {
+                    bail!(
+                        "conflicting staged vector already exists for model '{model_id}' ({}, {})",
+                        entry.kind,
+                        entry.id
+                    );
                 }
             }
             let mut did_demote = false;
@@ -774,10 +775,16 @@ fn evaluate_queries(
                 (*id, score)
             })
             .collect();
-        ranked.sort_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+        let top_k = q.top_k.min(ranked.len());
+        let cmp = |a: &(i64, f64), b: &(i64, f64)| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0));
+        if top_k > 0 && top_k < ranked.len() {
+            ranked.select_nth_unstable_by(top_k - 1, cmp);
+            ranked[..top_k].sort_by(cmp);
+        } else {
+            ranked.sort_by(cmp);
+        }
 
         let expected: HashSet<i64> = q.expected_chunk_ids.iter().copied().collect();
-        let top_k = q.top_k.min(ranked.len());
         let mut hits = 0usize;
         let mut rr = 0.0f64;
         for (idx, (id, _)) in ranked.iter().take(top_k).enumerate() {
@@ -821,7 +828,7 @@ pub fn verify_shadow_space(
 
     // Load staged rows and validate integrity of every vector blob.
     let mut staged_chunks: HashMap<i64, (String, Vec<u8>)> = HashMap::new();
-    let mut staged_records: HashMap<i64, (String, Vec<u8>)> = HashMap::new();
+    let mut staged_records: HashMap<i64, String> = HashMap::new();
     let mut integrity_ok = true;
     {
         let mut s = c.prepare(
@@ -832,17 +839,18 @@ pub fn verify_shadow_space(
             let kind: String = r.get(0)?;
             let id: i64 = r.get(1)?;
             let sig: String = r.get(2)?;
-            let blob: Vec<u8> = r.get(3)?;
-            if let Err(err) = validate_vector_blob(&blob, info.dimension) {
+            let blob_ref = r.get_ref(3)?;
+            let blob = blob_ref.as_blob()?;
+            if let Err(err) = validate_vector_blob(blob, info.dimension) {
                 integrity_ok = false;
                 failures.push(format!("corrupt vector ({kind}, {id}): {err}"));
             }
             match kind.as_str() {
                 "chunk" => {
-                    staged_chunks.insert(id, (sig, blob));
+                    staged_chunks.insert(id, (sig, blob.to_vec()));
                 }
                 "record" => {
-                    staged_records.insert(id, (sig, blob));
+                    staged_records.insert(id, sig);
                 }
                 other => {
                     integrity_ok = false;
@@ -910,7 +918,7 @@ pub fn verify_shadow_space(
                     complete = false;
                     failures.push(format!("missing shadow vector for record {id}"));
                 }
-                Some((stored_sig, _)) if stored_sig != &sig => {
+                Some(stored_sig) if stored_sig != &sig => {
                     complete = false;
                     failures.push(format!("stale signature for record {id}"));
                 }
@@ -977,6 +985,7 @@ pub fn verify_shadow_space(
             }
         }
 
+        drop(chunk_vecs);
         if let Some(bm) = baseline_model {
             let base_dim: Option<i64> = c
                 .query_row(

@@ -5,9 +5,7 @@ use serde_json::Value;
 use std::fs;
 
 fn footnote(state: &std::path::Path) -> Command {
-    let mut c = Command::new(assert_cmd::cargo::cargo_bin!("footnote"));
-    c.env("FOOTNOTE_STATE_DIR", state);
-    c
+    crate::common::cli_cmd(state)
 }
 
 #[test]
@@ -35,8 +33,7 @@ fn a_typescript_project_gets_definitions_callers_and_tsconfig_aliases() {
         )
         .unwrap();
         let run = |args: &[&str]| -> Value {
-            let out = Command::new(assert_cmd::cargo::cargo_bin!("footnote"))
-                .env("FOOTNOTE_STATE_DIR", &state)
+            let out = crate::common::cli_cmd(&state)
                 .env("FOOTNOTE_POLICY_FILE", state.join("no-policy.json"))
                 .env("PATH", t.path().join("empty"))
                 .env_remove("GIT_DIR")

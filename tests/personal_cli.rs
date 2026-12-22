@@ -1,6 +1,6 @@
 #![cfg(all(feature = "encryption", windows))]
 
-use assert_cmd::Command;
+mod common;
 use std::{fmt::Write, path::Path};
 use windows_sys::Win32::Security::Credentials::{CRED_TYPE_GENERIC, CredDeleteW};
 
@@ -22,11 +22,8 @@ impl Drop for Cleanup {
     }
 }
 
-fn command(args: &[&std::ffi::OsStr]) -> std::process::Output {
-    Command::new(assert_cmd::cargo::cargo_bin!("footnote"))
-        .args(args)
-        .output()
-        .unwrap()
+fn command(state: &Path, args: &[&std::ffi::OsStr]) -> std::process::Output {
+    common::cli_cmd(state).args(args).output().unwrap()
 }
 
 #[test]
@@ -39,22 +36,28 @@ fn explicit_personal_workflow_keeps_secrets_out_of_ordinary_output() {
     let s = store.as_os_str();
     let b = backup.as_os_str();
     let r = restored.as_os_str();
-    let init = command(&["personal".as_ref(), "init".as_ref(), "--store".as_ref(), s]);
+    let init = command(
+        temp.path(),
+        &["personal".as_ref(), "init".as_ref(), "--store".as_ref(), s],
+    );
     assert!(init.status.success());
     let _cleanup_original = Cleanup::for_store(&store);
     assert!(!String::from_utf8_lossy(&init.stdout).contains("footnote-recovery-v1:"));
-    let status = command(&[
-        "personal".as_ref(),
-        "status".as_ref(),
-        "--store".as_ref(),
-        s,
-    ]);
+    let status = command(
+        temp.path(),
+        &[
+            "personal".as_ref(),
+            "status".as_ref(),
+            "--store".as_ref(),
+            s,
+        ],
+    );
     assert!(status.status.success());
     let item = serde_json::json!([
         {"text":"Synthetic river otter remembers the bridge", "kind":"fact", "scope":"global", "observed_at":"2026-11-16", "tags":["fixture"]},
         {"text":"Synthetic river otter has a project note", "kind":"fact", "scope":"test-project", "observed_at":"2026-11-16", "tags":["project"]}
     ]).to_string();
-    let saved_memory = Command::new(assert_cmd::cargo::cargo_bin!("footnote"))
+    let saved_memory = common::cli_cmd(temp.path())
         .args([
             "personal".as_ref(),
             "remember".as_ref(),
@@ -67,7 +70,7 @@ fn explicit_personal_workflow_keeps_secrets_out_of_ordinary_output() {
     assert!(saved_memory.status.success());
     assert!(!String::from_utf8_lossy(&saved_memory.stdout).contains("river otter"));
     assert!(!store.join("memory.db.tantivy").exists());
-    let recall = Command::new(assert_cmd::cargo::cargo_bin!("footnote"))
+    let recall = common::cli_cmd(temp.path())
         .args([
             "personal".as_ref(),
             "recall".as_ref(),
@@ -86,7 +89,7 @@ fn explicit_personal_workflow_keeps_secrets_out_of_ordinary_output() {
     );
     assert_eq!(value["memories"].as_array().unwrap().len(), 1);
     assert!(!store.join("memory.db.tantivy").exists());
-    let scoped = Command::new(assert_cmd::cargo::cargo_bin!("footnote"))
+    let scoped = common::cli_cmd(temp.path())
         .args([
             "personal".as_ref(),
             "recall".as_ref(),
@@ -101,7 +104,7 @@ fn explicit_personal_workflow_keeps_secrets_out_of_ordinary_output() {
     assert!(scoped.status.success());
     let scoped: serde_json::Value = serde_json::from_slice(&scoped.stdout).unwrap();
     assert_eq!(scoped["memories"].as_array().unwrap().len(), 2);
-    let oversized = Command::new(assert_cmd::cargo::cargo_bin!("footnote"))
+    let oversized = common::cli_cmd(temp.path())
         .args([
             "personal".as_ref(),
             "remember".as_ref(),
@@ -112,7 +115,7 @@ fn explicit_personal_workflow_keeps_secrets_out_of_ordinary_output() {
         .output()
         .unwrap();
     assert!(!oversized.status.success());
-    let invalid_query = Command::new(assert_cmd::cargo::cargo_bin!("footnote"))
+    let invalid_query = common::cli_cmd(temp.path())
         .args([
             "personal".as_ref(),
             "recall".as_ref(),
@@ -123,34 +126,43 @@ fn explicit_personal_workflow_keeps_secrets_out_of_ordinary_output() {
         .output()
         .unwrap();
     assert!(!invalid_query.status.success());
-    let secret = command(&[
-        "personal".as_ref(),
-        "recovery-text".as_ref(),
-        "--store".as_ref(),
-        s,
-    ]);
+    let secret = command(
+        temp.path(),
+        &[
+            "personal".as_ref(),
+            "recovery-text".as_ref(),
+            "--store".as_ref(),
+            s,
+        ],
+    );
     assert!(secret.status.success());
     let text = String::from_utf8(secret.stdout).unwrap();
     assert!(text.starts_with("footnote-recovery-v1:"));
-    let no_qr_to_pipe = command(&[
-        "personal".as_ref(),
-        "recovery-qr".as_ref(),
-        "--store".as_ref(),
-        s,
-    ]);
+    let no_qr_to_pipe = command(
+        temp.path(),
+        &[
+            "personal".as_ref(),
+            "recovery-qr".as_ref(),
+            "--store".as_ref(),
+            s,
+        ],
+    );
     assert!(!no_qr_to_pipe.status.success());
     assert!(no_qr_to_pipe.stdout.is_empty());
-    let saved = command(&[
-        "personal".as_ref(),
-        "backup".as_ref(),
-        "--store".as_ref(),
-        s,
-        "--output".as_ref(),
-        b,
-    ]);
+    let saved = command(
+        temp.path(),
+        &[
+            "personal".as_ref(),
+            "backup".as_ref(),
+            "--store".as_ref(),
+            s,
+            "--output".as_ref(),
+            b,
+        ],
+    );
     assert!(saved.status.success());
     let invalid = "sensitive-fixture-invalid-recovery";
-    let failed = Command::new(assert_cmd::cargo::cargo_bin!("footnote"))
+    let failed = common::cli_cmd(temp.path())
         .args([
             "personal".as_ref(),
             "restore".as_ref(),
@@ -170,7 +182,7 @@ fn explicit_personal_workflow_keeps_secrets_out_of_ordinary_output() {
     let mut readonly = backup_permissions.clone();
     readonly.set_readonly(true);
     std::fs::set_permissions(&backup, readonly).unwrap();
-    let restore = Command::new(assert_cmd::cargo::cargo_bin!("footnote"))
+    let restore = common::cli_cmd(temp.path())
         .args([
             "personal".as_ref(),
             "restore".as_ref(),
@@ -186,14 +198,17 @@ fn explicit_personal_workflow_keeps_secrets_out_of_ordinary_output() {
     assert!(restore.status.success());
     let _cleanup_restored = Cleanup::for_store(&restored);
     assert!(!String::from_utf8_lossy(&restore.stdout).contains(text.trim()));
-    let status = command(&[
-        "personal".as_ref(),
-        "status".as_ref(),
-        "--store".as_ref(),
-        r,
-    ]);
+    let status = command(
+        temp.path(),
+        &[
+            "personal".as_ref(),
+            "status".as_ref(),
+            "--store".as_ref(),
+            r,
+        ],
+    );
     assert!(status.status.success());
-    let recall = Command::new(assert_cmd::cargo::cargo_bin!("footnote"))
+    let recall = common::cli_cmd(temp.path())
         .args([
             "personal".as_ref(),
             "recall".as_ref(),
@@ -216,14 +231,17 @@ fn explicit_personal_workflow_keeps_secrets_out_of_ordinary_output() {
             .windows(b"river otter".len())
             .any(|w| w == b"river otter")
     );
-    let duplicate = command(&[
-        "personal".as_ref(),
-        "backup".as_ref(),
-        "--store".as_ref(),
-        s,
-        "--output".as_ref(),
-        b,
-    ]);
+    let duplicate = command(
+        temp.path(),
+        &[
+            "personal".as_ref(),
+            "backup".as_ref(),
+            "--store".as_ref(),
+            s,
+            "--output".as_ref(),
+            b,
+        ],
+    );
     assert!(!duplicate.status.success());
 }
 
@@ -235,11 +253,7 @@ fn memory_works_end_to_end_on_an_encrypted_store() {
     let state = temp.path().join("state");
     let store = temp.path().join("store");
     let db = store.join("memory.db");
-    let footnote = || {
-        let mut c = Command::new(assert_cmd::cargo::cargo_bin!("footnote"));
-        c.env("FOOTNOTE_STATE_DIR", &state);
-        c
-    };
+    let footnote = || common::cli_cmd(&state);
     let json = |o: std::process::Output| -> serde_json::Value {
         assert!(o.status.success(), "{o:?}");
         serde_json::from_slice(&o.stdout).unwrap()

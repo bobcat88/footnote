@@ -588,7 +588,7 @@ pub fn remember_in_context(
 /// transaction (no disk I/O under the SQLite write lock), and enqueue runs inside the save
 /// transaction via a `SAVEPOINT` so healthy enqueues commit atomically with the memory row while
 /// queue errors roll back only the savepoint and leave the committed save durable.
-/// `lexical::sync` runs immediately after commit in both modes.
+/// Lexical indexing is scheduled immediately after commit in both modes.
 pub fn remember_with_embed_mode(
     c: &mut Connection,
     items: &Value,
@@ -1156,7 +1156,7 @@ pub(crate) fn post_commit_enrich_with_mode(
         ..
     } = batch;
     let lexical_index = if indexed_changed {
-        match lexical::sync(c) {
+        match lexical::maybe_sync(c) {
             Ok(Some(_)) => "ready",
             Ok(None) => "not_applicable",
             Err(_) => "unavailable",

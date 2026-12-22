@@ -455,6 +455,18 @@ mod async_embed_tests {
     }
 
     #[test]
+    fn remember_tail_is_immediately_visible_to_another_connection() {
+        let (dir, mut writer) = test_db();
+        let first = remember(&mut writer, &json!([{"kind":"fact", "scope":"alpha", "text":"First lighthouse fact.", "observed_at":"2026-12-20"}]), &[], "cli").unwrap();
+        assert_eq!(first["lexical_index"], "ready");
+        let second = remember(&mut writer, &json!([{"kind":"fact", "scope":"alpha", "text":"Second quartzunique fact.", "observed_at":"2026-12-20"}]), &[], "cli").unwrap();
+        assert_eq!(second["lexical_index"], "ready");
+        let id = second["stored"][0]["id"].as_i64().unwrap();
+        let reader = footnote_search::store::open(&dir.path().join("memory.db"), false).unwrap();
+        assert!(lexical_finds(&reader, "quartzunique", id));
+    }
+
+    #[test]
     fn default_sync_mode_never_creates_queue_table() {
         let (_dir, mut c) = test_db();
         assert!(!has_queue_table(&c));

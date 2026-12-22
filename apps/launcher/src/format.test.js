@@ -1,7 +1,7 @@
 // npm test
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { clip, compactNum, formatBytes, nameOf, sumTokens, tokens, usd } from "./format.js";
+import { clip, compactNum, formatBytes, nameOf, shortDate, sumTokens, tokens, usd } from "./format.js";
 
 test("compactNum keeps non-numbers as dash and small counts exact", () => {
   assert.equal(compactNum(undefined), "–");
@@ -72,4 +72,9 @@ test("formatBytes formats SI byte sizes and returns dash for invalid values", ()
 test("sumTokens totals all token buckets and handles nullish rows", () => {
   assert.equal(sumTokens(null), 0);
   assert.equal(sumTokens({ input: 10, output: 5, cache_read: 20, cache_write_5m: 3, cache_write_1h: 2 }), 40);
+});
+
+test("shortDate formats dates with the shared month names", () => {
+  assert.equal(shortDate("2026-11-16"), "16 Nov");
+  assert.equal(shortDate("2026-01-01"), "1 Jan");
 });

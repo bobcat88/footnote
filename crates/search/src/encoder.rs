@@ -12,9 +12,10 @@
 use crate::manifest::ModelManifest;
 use anyhow::{Context, Result, anyhow, bail};
 use ort::session::{Session, SessionInputValue};
-use ort::value::Tensor;
+use ort::value::TensorRef;
+#[cfg(any(feature = "llama", test))]
+use std::borrow::Cow;
 use std::{
-    borrow::Cow,
     path::{Path, PathBuf},
     sync::Mutex,
 };
@@ -481,6 +482,7 @@ fn err(e: impl std::fmt::Display) -> anyhow::Error {
 }
 
 /// Each text behind its prefix, in the given order (borrowing untouched when `prefix` is empty).
+#[cfg(any(feature = "llama", test))]
 #[must_use]
 fn with_prefix<'a>(prefix: &str, texts: &'a [String]) -> Cow<'a, [String]> {
     if prefix.is_empty() {
@@ -684,40 +686,66 @@ fn encode_onnx(
     let mut vectors = Vectors::with_capacity(DIM, texts.len());
     let mut truncated = 0;
     let mut pooled = [0.0f64; DIM];
+    let mut prefixed: Vec<String> = Vec::with_capacity(ONNX_BATCH);
+    let mut lengths = Vec::with_capacity(ONNX_BATCH);
+    let mut ids = Vec::new();
+    let mut mask = Vec::new();
+    let mut token_types = Vec::new();
     for part in texts.chunks(ONNX_BATCH) {
-        let prefixed = with_prefix(prefix, part);
+        let source = if prefix.is_empty() {
+            part
+        } else {
+            prefixed.resize_with(part.len(), String::new);
+            for (dst, text) in prefixed.iter_mut().zip(part) {
+                dst.clear();
+                dst.push_str(prefix);
+                dst.push_str(text);
+            }
+            &prefixed
+        };
         let tokens = tokenizer
-            .encode_batch(prefixed.iter().map(String::as_str).collect(), true)
+            .encode_batch(source.iter().map(String::as_str).collect(), true)
             .map_err(err)?;
         let (rows, len) = (tokens.len(), tokens[0].get_ids().len());
-        // Masks and ids are read from the tokens, which keep their padding, so each tensor is built once from one buffer.
-        let lengths: Vec<i64> = tokens
-            .iter()
-            .map(|t| t.get_attention_mask().iter().map(|&x| i64::from(x)).sum())
-            .collect();
+        lengths.clear();
+        ids.clear();
+        mask.clear();
+        token_types.clear();
+        for token in &tokens {
+            ids.extend(token.get_ids().iter().map(|&x| i64::from(x)));
+            let mut length = 0i64;
+            for &value in token.get_attention_mask() {
+                let value = i64::from(value);
+                mask.push(value);
+                length += value;
+            }
+            lengths.push(length);
+        }
+        token_types.resize(rows * len, 0i64);
         truncated += lengths
             .iter()
             .filter(|&&n| n as usize >= m.max_length)
             .count();
-        let mut fed: Vec<(Cow<str>, SessionInputValue)> = Vec::with_capacity(inputs.len());
-        for (kind, name) in inputs.iter() {
-            let data: Vec<i64> = match kind {
-                Input::Ids => tokens
-                    .iter()
-                    .flat_map(|t| t.get_ids().iter().map(|&x| i64::from(x)))
-                    .collect(),
-                Input::Mask => tokens
-                    .iter()
-                    .flat_map(|t| t.get_attention_mask().iter().map(|&x| i64::from(x)))
-                    .collect(),
-                Input::TokenTypes => vec![0; rows * len],
+        // At most the three named inputs above can exist. A fixed array keeps the
+        // borrowed tensor views on the stack, with no per-chunk input allocation.
+        let input = |kind: &Input| -> Result<SessionInputValue<'_>> {
+            let data = match kind {
+                Input::Ids => ids.as_slice(),
+                Input::Mask => mask.as_slice(),
+                Input::TokenTypes => token_types.as_slice(),
             };
-            fed.push((
-                Cow::Borrowed(name.as_str()),
-                Tensor::from_array(([rows, len], data)).map_err(err)?.into(),
-            ));
+            Ok(TensorRef::from_array_view(([rows, len], data))
+                .map_err(err)?
+                .into())
+        };
+        let out = match inputs.as_slice() {
+            [] => session.run(&[] as &[SessionInputValue<'_>]),
+            [(a, _)] => session.run([input(a)?]),
+            [(a, _), (b, _)] => session.run([input(a)?, input(b)?]),
+            [(a, _), (b, _), (c, _)] => session.run([input(a)?, input(b)?, input(c)?]),
+            _ => bail!("too many ONNX model inputs"),
         }
-        let out = session.run(fed).map_err(err)?;
+        .map_err(err)?;
         let (shape, hidden) = out[0].try_extract_tensor::<f32>().map_err(err)?;
         if shape.len() != 3
             || shape[0] as usize != rows
@@ -983,6 +1011,28 @@ mod tests {
                     .join("../../artifacts/models/minilm")
             });
         fixture.join("manifest.json").is_file().then_some(fixture)
+    }
+
+    #[test]
+    fn onnx_multiple_batches_match_individual_chunks() {
+        let Some(fixture) = onnx_fixture() else {
+            return;
+        };
+        let mut enc = Encoder::load(&fixture).unwrap();
+        let texts: Vec<String> = (0..ONNX_BATCH + 1)
+            .map(|i| format!("document {i}"))
+            .collect();
+        let combined = enc.encode(&texts, "passage").unwrap();
+        let first = enc.encode(&texts[..ONNX_BATCH], "passage").unwrap();
+        let last = enc.encode(&texts[ONNX_BATCH..], "passage").unwrap();
+        assert_eq!(
+            combined.truncated_at_limit,
+            first.truncated_at_limit + last.truncated_at_limit
+        );
+        assert_eq!(
+            combined.vectors.data,
+            [first.vectors.data, last.vectors.data].concat()
+        );
     }
 
     #[test]

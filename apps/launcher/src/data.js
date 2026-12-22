@@ -1,7 +1,7 @@
 // Reads from the engine. In the app, through the Tauri `footnote` command (read-only allowlist in src-tauri/src/main.rs).
 // In a plain browser, only with `?mock=1&state=ok|empty|missing|loading`: invented sample data for the QLoop screenshots.
-import { compactNum, num } from "./format.js";
-export { compactNum, num };
+import { compactNum, num, shortDate } from "./format.js";
+export { compactNum, num, shortDate };
 
 export const inApp = typeof window !== "undefined" && "__TAURI_INTERNALS__" in window;
 
@@ -778,13 +778,6 @@ export async function load(reads, { force = false } = {}) {
   if (firstError) return { data, errors, error: firstError };
   return { data };
 }
-
-const MONTHS = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
-/** `2026-11-16` as `16 Nov`. */
-export const shortDate = (iso) => {
-  const [, m, d] = iso.split("-").map(Number);
-  return `${d} ${MONTHS[m - 1]}`;
-};
 
 /** `today`, `yesterday`, or a short date, from a local `YYYY-MM-DD`. */
 export function seen(iso, now = new Date()) {

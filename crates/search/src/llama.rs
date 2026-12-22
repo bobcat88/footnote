@@ -17,7 +17,7 @@ use anyhow::{Context, Result, anyhow, bail, ensure};
 use std::ffi::{CStr, CString, c_char, c_void};
 use std::path::{Path, PathBuf};
 use std::ptr::NonNull;
-use std::sync::Mutex;
+use std::sync::{Mutex, OnceLock};
 
 /// The runtime's plugin id: its policy key, its folder and its receipt (`plugins/gguf-runtime/installed.json`).
 pub const RUNTIME_PLUGIN_ID: &str = "gguf-runtime";
@@ -305,6 +305,94 @@ fn check_runtime_policy_at(policy_file: Option<PathBuf>) -> Result<()> {
         .map_err(|e| anyhow!("plugin {RUNTIME_PLUGIN_ID} is refused: {e}"))
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct RuntimeStamp {
+    len: u64,
+    modified: std::time::SystemTime,
+    device: u64,
+    file: u64,
+}
+
+#[cfg(any(unix, windows))]
+fn runtime_stamp(path: &Path) -> Result<RuntimeStamp> {
+    footnote_core::no_links(path)?;
+    let file = footnote_core::state::open_regular_read(path)?;
+    let meta = file.metadata()?;
+    ensure!(meta.is_file(), "{} is not a regular file", path.display());
+    #[cfg(unix)]
+    let (device, index) = {
+        use std::os::unix::fs::MetadataExt;
+        (meta.dev(), meta.ino())
+    };
+    #[cfg(windows)]
+    let (device, index) = {
+        use std::os::windows::io::AsRawHandle;
+        #[repr(C)]
+        struct FileInfo {
+            attributes: u32,
+            creation_time: [u32; 2],
+            access_time: [u32; 2],
+            write_time: [u32; 2],
+            volume: u32,
+            size_high: u32,
+            size_low: u32,
+            links: u32,
+            index_high: u32,
+            index_low: u32,
+        }
+        #[link(name = "kernel32")]
+        unsafe extern "system" {
+            fn GetFileInformationByHandle(
+                handle: *mut std::ffi::c_void,
+                info: *mut FileInfo,
+            ) -> i32;
+        }
+        let mut info = std::mem::MaybeUninit::<FileInfo>::uninit();
+        // SAFETY: the file handle is live and points to writable FileInfo storage.
+        ensure!(
+            unsafe { GetFileInformationByHandle(file.as_raw_handle(), info.as_mut_ptr()) } != 0,
+            "cannot identify {}: {}",
+            path.display(),
+            std::io::Error::last_os_error()
+        );
+        // SAFETY: the successful call initialized all fields.
+        let info = unsafe { info.assume_init() };
+        (
+            u64::from(info.volume),
+            (u64::from(info.index_high) << 32) | u64::from(info.index_low),
+        )
+    };
+    Ok(RuntimeStamp {
+        len: meta.len(),
+        modified: meta.modified()?,
+        device,
+        file: index,
+    })
+}
+
+#[cfg(not(any(unix, windows)))]
+fn runtime_stamp(_path: &Path) -> Result<RuntimeStamp> {
+    bail!("runtime verification caching is unsupported on this platform")
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct RuntimeVerifyKey {
+    dir: PathBuf,
+    engine: String,
+    cpu: Vec<bool>,
+    receipt: RuntimeStamp,
+    receipt_json: serde_json::Value,
+    entries: Vec<std::ffi::OsString>,
+    files: Vec<(String, RuntimeStamp)>,
+}
+
+static VERIFIED_RUNTIME: OnceLock<Mutex<Option<RuntimeVerifyKey>>> = OnceLock::new();
+
+#[cfg(test)]
+thread_local! {
+    static VERIFY_HASHES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 pub(crate) fn verify_runtime_for(
     state: &Path,
     engine: &str,
@@ -377,8 +465,13 @@ pub(crate) fn verify_runtime_for(
     let dir = std::path::absolute(runtime_dir(state))?;
     footnote_core::no_links(&dir)?;
     // A library the receipt does not list would be loaded by ggml's module scan: refuse the folder.
+    let mut entries = Vec::new();
     for entry in std::fs::read_dir(&dir).with_context(|| format!("read {}", dir.display()))? {
-        let name = entry?.file_name().to_string_lossy().into_owned();
+        let entry = entry?;
+        footnote_core::no_links(&entry.path())?;
+        let entry_name = entry.file_name();
+        let name = entry_name.to_string_lossy().into_owned();
+        entries.push(entry_name);
         if footnote_core::plugin_verify::is_host_shared_lib_name(&name) {
             ensure!(
                 recorded.iter().any(|(n, _)| *n == name),
@@ -387,25 +480,74 @@ pub(crate) fn verify_runtime_for(
             );
         }
     }
+    entries.sort();
+    let receipt_path = runtime_receipt_path(state);
+    let receipt_stamp = runtime_stamp(&receipt_path)?;
+    ensure!(
+        (receipt_stamp.len, Some(receipt_stamp.modified)) == receipt.stamp,
+        "plugin {id} receipt changed during verification"
+    );
+    let mut files = Vec::with_capacity(recorded.len());
     for (name, sha) in &recorded {
-        let sha = sha.to_ascii_lowercase();
         ensure!(
-            footnote_core::plugin_verify::is_valid_sha256(&sha),
+            footnote_core::plugin_verify::is_valid_sha256(&sha.to_ascii_lowercase()),
             "the install receipt of {id} has an unreadable SHA-256 for {name}"
         );
         let path = dir.join(name);
-        footnote_core::no_links(&path)?;
+        let stamp = runtime_stamp(&path)
+            .with_context(|| format!("plugin {id} is missing its file {}", path.display()))?;
+        files.push((name.clone(), stamp));
+    }
+    let cpu_features = [
+        Feat::Fma,
+        Feat::F16c,
+        Feat::Sse42,
+        Feat::Bmi2,
+        Feat::Avx,
+        Feat::Avx2,
+        Feat::AvxVnni,
+        Feat::Avx512,
+        Feat::Avx512Vbmi,
+        Feat::Avx512Bf16,
+        Feat::Avx512Vnni,
+        Feat::AmxTile,
+        Feat::AmxInt8,
+    ];
+    let key = RuntimeVerifyKey {
+        dir: dir.canonicalize()?,
+        engine: engine.to_owned(),
+        cpu: cpu_features.into_iter().map(&has).collect(),
+        receipt: receipt_stamp,
+        receipt_json: receipt.raw.clone(),
+        entries,
+        files,
+    };
+    let cache = VERIFIED_RUNTIME.get_or_init(|| Mutex::new(None));
+    let hit = cache.lock().unwrap_or_else(|e| e.into_inner()).as_ref() == Some(&key);
+    if !hit {
+        for (name, sha) in &recorded {
+            let path = dir.join(name);
+            #[cfg(test)]
+            VERIFY_HASHES.with(|n| n.set(n.get() + 1));
+            footnote_core::plugin_verify::verify_file_sha256(&path, &sha.to_ascii_lowercase())
+                .map_err(|e| {
+                    anyhow!(
+                        "plugin {id} verification failed for {}: {e:#}; reinstall it",
+                        path.display()
+                    )
+                })?;
+        }
         ensure!(
-            std::fs::symlink_metadata(&path).is_ok_and(|m| m.is_file()),
-            "plugin {id} is missing its file {}",
-            path.display()
+            runtime_stamp(&receipt_path)? == key.receipt,
+            "plugin {id} receipt changed during verification"
         );
-        footnote_core::plugin_verify::verify_file_sha256(&path, &sha).map_err(|e| {
-            anyhow!(
-                "plugin {id} verification failed for {}: {e:#}; reinstall it",
-                path.display()
-            )
-        })?;
+        for (name, stamp) in &key.files {
+            ensure!(
+                runtime_stamp(&dir.join(name))? == *stamp,
+                "plugin {id} file {name} changed during verification"
+            );
+        }
+        *cache.lock().unwrap_or_else(|e| e.into_inner()) = Some(key);
     }
     let mut load_order: Vec<PathBuf> = deps.iter().map(|d| dir.join(d)).collect();
     load_order.push(dir.join(&library));
@@ -1158,6 +1300,40 @@ mod tests {
         // A missing file.
         std::fs::remove_file(dir.join(runtime_library_file())).unwrap();
         refused(t.path(), "missing its file");
+    }
+
+    #[test]
+    fn verification_cache_invalidates_for_file_receipt_and_directory_changes() {
+        let t = tempfile::tempdir().unwrap();
+        fake_install(t.path(), "1.2.3", "x64", |_| {});
+        VERIFY_HASHES.with(|n| n.set(0));
+        check(t.path()).unwrap();
+        let count = VERIFY_HASHES.with(|n| n.get());
+        assert!(count > 0);
+        check(t.path()).unwrap();
+        assert_eq!(VERIFY_HASHES.with(|n| n.get()), count);
+
+        let dir = runtime_dir(t.path());
+        std::fs::write(dir.join(&runtime_dependency_files()[0]), b"changed").unwrap();
+        refused(t.path(), "SHA-256 mismatch");
+        fake_install(t.path(), "1.2.3", "x64", |_| {});
+        check(t.path()).unwrap();
+        let count = VERIFY_HASHES.with(|n| n.get());
+        let stray = dir.join(if cfg!(windows) {
+            "stray.dll"
+        } else {
+            "stray.so"
+        });
+        std::fs::write(&stray, b"stray").unwrap();
+        refused(t.path(), "does not list");
+        std::fs::remove_file(stray).unwrap();
+        let receipt = runtime_receipt_path(t.path());
+        let mut raw: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(&receipt).unwrap()).unwrap();
+        raw["version"] = "wrong".into();
+        std::fs::write(receipt, raw.to_string()).unwrap();
+        refused(t.path(), "engine version mismatch");
+        assert_eq!(VERIFY_HASHES.with(|n| n.get()), count);
     }
 
     #[test]

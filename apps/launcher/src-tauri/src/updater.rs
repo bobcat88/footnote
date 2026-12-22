@@ -261,9 +261,7 @@ pub(crate) async fn restart_app(
         let got = run_footnote(vec!["gpu".into(), "restart".into()])?;
         stop_install();
         {
-            let _guard = HOTKEY_OPERATION_LOCK
-                .lock()
-                .unwrap_or_else(|p| p.into_inner());
+            let _guard = crate::windows::lock_unpoison(&HOTKEY_OPERATION_LOCK);
             disable_global_hotkey();
         }
         RESTART_REQUESTED.store(true, Ordering::Release);

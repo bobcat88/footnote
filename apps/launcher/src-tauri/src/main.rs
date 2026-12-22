@@ -157,9 +157,7 @@ fn main() {
             // Register the global Ctrl+Shift+Space hotkey ONLY if the user explicitly opted in via config.
             let hotkey_app = app.handle().clone();
             std::thread::spawn(move || {
-                let _guard = HOTKEY_OPERATION_LOCK
-                    .lock()
-                    .unwrap_or_else(|p| p.into_inner());
+                let _guard = crate::windows::lock_unpoison(&HOTKEY_OPERATION_LOCK);
                 match read_hotkey_config_with_retry(
                     read_hotkey_config,
                     std::time::Duration::from_millis(250),
@@ -189,8 +187,8 @@ fn main() {
         .on_window_event(|window, event| match event {
             tauri::WindowEvent::Moved(pos) if window.label() == "mini" => {
                 if window.is_visible().unwrap_or(false) {
-                    let target = *MINI_DOCK.lock().unwrap_or_else(|p| p.into_inner());
-                    let mut last_snap = MINI_LAST_SNAP.lock().unwrap_or_else(|p| p.into_inner());
+                    let target = *crate::windows::lock_unpoison(&MINI_DOCK);
+                    let mut last_snap = crate::windows::lock_unpoison(&MINI_LAST_SNAP);
                     if let Some(snap_to) = should_snap_mini_moved(target, *pos, &mut last_snap) {
                         drop(last_snap);
                         let _ = window.set_position(tauri::Position::Physical(snap_to));
@@ -225,7 +223,7 @@ fn main() {
                 }
             }
             tauri::WindowEvent::Focused(false) if window.label() == "palette" => {
-                let shown = *PALETTE_SHOWN_AT.lock().unwrap_or_else(|p| p.into_inner());
+                let shown = *crate::windows::lock_unpoison(&PALETTE_SHOWN_AT);
                 let visible = window.is_visible().unwrap_or(false);
                 let pending = has_pending_reveal("palette");
                 if should_dismiss_palette_event(visible, pending, shown, Instant::now()) {

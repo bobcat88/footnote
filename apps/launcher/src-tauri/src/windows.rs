@@ -9,6 +9,10 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 use tauri::{Emitter, Manager, WebviewUrl, WebviewWindowBuilder};
 
+pub(crate) fn lock_unpoison<T>(m: &std::sync::Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+    m.lock().unwrap_or_else(|p| p.into_inner())
+}
+
 /// Set before an explicit quit/restart so `RunEvent::ExitRequested` lets the process exit with zero windows open.
 pub(crate) static QUIT_REQUESTED: AtomicBool = AtomicBool::new(false);
 /// Set by `restart_app` so `main` spawns a fresh instance (without `--tray`) after the event loop exits.
@@ -145,7 +149,7 @@ pub(crate) fn monitor_box(m: &tauri::Monitor) -> BoxRect {
 
 pub(crate) fn dock_mini(window: &tauri::WebviewWindow, anchor: Option<(i32, i32)>) {
     let effective_anchor = {
-        let mut stored = TRAY_ANCHOR.lock().unwrap_or_else(|p| p.into_inner());
+        let mut stored = crate::windows::lock_unpoison(&TRAY_ANCHOR);
         if let Some(pt) = anchor {
             *stored = Some(pt);
         }
@@ -184,8 +188,8 @@ pub(crate) fn dock_mini(window: &tauri::WebviewWindow, anchor: Option<(i32, i32)
         .unwrap_or_else(|| (248.0 * scale.max(1.0)).round() as i32);
     let (x, y) = dock_position(mon_rect, work_rect, win_w, win_h, effective_anchor, scale);
     let pos = tauri::PhysicalPosition::new(x, y);
-    *MINI_LAST_SNAP.lock().unwrap_or_else(|p| p.into_inner()) = None;
-    *MINI_DOCK.lock().unwrap_or_else(|p| p.into_inner()) = Some(pos);
+    *crate::windows::lock_unpoison(&MINI_LAST_SNAP) = None;
+    *crate::windows::lock_unpoison(&MINI_DOCK) = Some(pos);
     let _ = window.set_position(tauri::Position::Physical(pos));
 }
 
@@ -209,9 +213,7 @@ pub(crate) fn should_snap_mini_moved(
 pub(crate) fn request_quit(app: &tauri::AppHandle) {
     stop_install();
     {
-        let _guard = HOTKEY_OPERATION_LOCK
-            .lock()
-            .unwrap_or_else(|p| p.into_inner());
+        let _guard = crate::windows::lock_unpoison(&HOTKEY_OPERATION_LOCK);
         disable_global_hotkey();
     }
     QUIT_REQUESTED.store(true, Ordering::Release);
@@ -364,30 +366,20 @@ pub(crate) fn mini_outer_size(window: &tauri::WebviewWindow) -> Option<(u32, u32
 }
 
 pub(crate) fn has_pending_reveal(label: &str) -> bool {
-    PENDING_REVEALS
-        .lock()
-        .unwrap_or_else(|p| p.into_inner())
+    crate::windows::lock_unpoison(&PENDING_REVEALS)
         .as_ref()
         .is_some_and(|map| map.contains_key(label))
 }
 
 pub(crate) fn clear_pending_reveal(label: &str) {
-    if let Some(map) = PENDING_REVEALS
-        .lock()
-        .unwrap_or_else(|p| p.into_inner())
-        .as_mut()
-    {
+    if let Some(map) = crate::windows::lock_unpoison(&PENDING_REVEALS).as_mut() {
         map.remove(label);
     }
 }
 
 pub(crate) fn destroy_window(app: &tauri::AppHandle, label: &str) {
     clear_pending_reveal(label);
-    if let Some(map) = REOPEN_START
-        .lock()
-        .unwrap_or_else(|p| p.into_inner())
-        .as_mut()
-    {
+    if let Some(map) = crate::windows::lock_unpoison(&REOPEN_START).as_mut() {
         map.remove(label);
     }
     if let Some(w) = app.get_webview_window(label) {
@@ -401,7 +393,7 @@ pub(crate) fn set_last_route(window: tauri::WebviewWindow, route: String) {
         return;
     }
     let clean = sanitize_route(Some(&route));
-    *LAST_ROUTE.lock().unwrap_or_else(|p| p.into_inner()) = Some(clean);
+    *crate::windows::lock_unpoison(&LAST_ROUTE) = Some(clean);
 }
 
 pub(crate) fn record_reopen_start_in(
@@ -420,14 +412,14 @@ pub(crate) fn take_reopen_start_in(
 }
 
 pub(crate) fn record_reopen_start(label: &str) {
-    let mut guard = REOPEN_START.lock().unwrap_or_else(|p| p.into_inner());
+    let mut guard = crate::windows::lock_unpoison(&REOPEN_START);
     let map = guard.get_or_insert_with(HashMap::new);
     record_reopen_start_in(map, label, Instant::now());
 }
 
 pub(crate) fn record_reopen_ready(label: &str) -> Option<u64> {
     let start = {
-        let mut guard = REOPEN_START.lock().unwrap_or_else(|p| p.into_inner());
+        let mut guard = crate::windows::lock_unpoison(&REOPEN_START);
         guard
             .as_mut()
             .and_then(|map| take_reopen_start_in(map, label))
@@ -453,7 +445,7 @@ pub(crate) fn reveal_pending_window(
     expected_token: Option<u64>,
 ) -> bool {
     let pending = {
-        let mut guard = PENDING_REVEALS.lock().unwrap_or_else(|p| p.into_inner());
+        let mut guard = crate::windows::lock_unpoison(&PENDING_REVEALS);
         let map = guard.get_or_insert_with(HashMap::new);
         take_pending_reveal_in(map, label, expected_token)
     };
@@ -464,7 +456,7 @@ pub(crate) fn reveal_pending_window(
         return false;
     };
     if label == "palette" {
-        *PALETTE_SHOWN_AT.lock().unwrap_or_else(|p| p.into_inner()) = Some(Instant::now());
+        *crate::windows::lock_unpoison(&PALETTE_SHOWN_AT) = Some(Instant::now());
     }
     let _ = w.show();
     let _ = w.set_focus();
@@ -485,7 +477,7 @@ pub(crate) fn schedule_reveal_fallback(
 ) {
     let token = NEXT_WINDOW_TOKEN.fetch_add(1, Ordering::Relaxed);
     {
-        let mut guard = PENDING_REVEALS.lock().unwrap_or_else(|p| p.into_inner());
+        let mut guard = crate::windows::lock_unpoison(&PENDING_REVEALS);
         let map = guard.get_or_insert_with(HashMap::new);
         register_pending_reveal_in(map, label, token, size_before);
     }
@@ -509,7 +501,7 @@ pub(crate) fn report_ready(window: tauri::WebviewWindow) -> Option<u64> {
 
 pub(crate) fn show_main_at(app: &tauri::AppHandle, route: Option<&str>) {
     let target_route = {
-        let mut slot = LAST_ROUTE.lock().unwrap_or_else(|p| p.into_inner());
+        let mut slot = crate::windows::lock_unpoison(&LAST_ROUTE);
         let resolved = resolve_reopen_route(route, slot.as_deref());
         *slot = Some(resolved.clone());
         resolved
@@ -591,7 +583,7 @@ pub(crate) fn finish_palette_show(
     size_before: Option<(u32, u32)>,
 ) {
     clear_pending_reveal("palette");
-    *PALETTE_SHOWN_AT.lock().unwrap_or_else(|p| p.into_inner()) = Some(Instant::now());
+    *crate::windows::lock_unpoison(&PALETTE_SHOWN_AT) = Some(Instant::now());
     let _ = w.show();
     #[cfg(windows)]
     if let (Ok(size), Ok(scale)) = (w.outer_size(), w.scale_factor()) {
@@ -601,7 +593,7 @@ pub(crate) fn finish_palette_show(
         position_palette(w);
     }
     let _ = w.set_focus();
-    *PALETTE_SHOWN_AT.lock().unwrap_or_else(|p| p.into_inner()) = Some(Instant::now());
+    *crate::windows::lock_unpoison(&PALETTE_SHOWN_AT) = Some(Instant::now());
     destroy_window(app, "mini");
 }
 
@@ -615,7 +607,7 @@ pub(crate) fn show_palette_at(app: &tauri::AppHandle) {
     }
     // Stamp before building so an init-time blur event never dismisses the Quick Palette, and show synchronously to
     // preserve Windows foreground activation granted to WM_HOTKEY / tray menu clicks (#250).
-    *PALETTE_SHOWN_AT.lock().unwrap_or_else(|p| p.into_inner()) = Some(Instant::now());
+    *crate::windows::lock_unpoison(&PALETTE_SHOWN_AT) = Some(Instant::now());
     record_reopen_start("palette");
     if let Ok(w) = WebviewWindowBuilder::new(app, "palette", WebviewUrl::App("index.html".into()))
         .initialization_script("window.location.hash = \"#/palette\";")

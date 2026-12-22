@@ -197,6 +197,9 @@ pub(super) fn embed_pending(
     }
     let (mut embedded, mut truncated) = (0usize, 0usize);
     let mut marked_clean = true;
+    let mut texts: Vec<String> = Vec::with_capacity(BATCH);
+    let mut quantized: Vec<u8> = Vec::new();
+    let mut blobs = Vec::with_capacity(BATCH);
     for (n, batch) in plan.pending.chunks(BATCH).enumerate() {
         if *batches >= max_batches {
             mark_dirty_embedding_state(c, db_path, identity)?;
@@ -205,17 +208,26 @@ pub(super) fn embed_pending(
             }
             bail!("stopped after {batches} batches");
         }
-        let texts: Vec<String> = batch.iter().map(|b| b.text.clone()).collect();
+        texts.resize_with(batch.len(), String::new);
+        for (text, entry) in texts.iter_mut().zip(batch) {
+            text.clone_from(&entry.text);
+        }
         let encoded = encode_fn(model, &texts, "passage")?;
         check_identity(identity, &encoded)?;
         truncated += encoded.truncated_at_limit;
         // One buffer of `rows * (4 + dim)` bytes; `blobs` slices it per row.
-        let mut quantized: Vec<u8> =
-            Vec::with_capacity(encoded.vectors.len() * (4 + encoded.vectors.dim()));
+        quantized.clear();
+        quantized.reserve(encoded.vectors.len() * (4 + encoded.vectors.dim()));
         for v in encoded.vectors.rows() {
             quantize_into(v, &mut quantized);
         }
-        let blobs: Vec<&[u8]> = quantized.chunks_exact(4 + encoded.vectors.dim()).collect();
+        blobs.clear();
+        let width = 4 + encoded.vectors.dim();
+        blobs.extend(
+            (0..quantized.len())
+                .step_by(width)
+                .map(|start| start..start + width),
+        );
         let next_idx = (n + 1) * BATCH;
         let is_last_batch = next_idx >= plan.pending.len();
         write_tx(c, |tx| {
@@ -242,7 +254,7 @@ pub(super) fn embed_pending(
                     entry.kind,
                     entry.id,
                     entry.signature,
-                    blob
+                    &quantized[blob.clone()]
                 ])?;
                 if let Some(meta) = journal_meta
                     && !meta.had_vector_for(entry)
@@ -289,7 +301,7 @@ pub(super) fn embed_pending(
                 .iter()
                 .zip(&blobs)
                 .filter(|(entry, _)| entry.cacheable && entry.kind == "chunk")
-                .map(|(entry, blob)| (entry.signature.as_str(), *blob))
+                .map(|(entry, blob)| (entry.signature.as_str(), &quantized[blob.clone()]))
                 .collect();
             if !to_cache.is_empty() {
                 let _ = cache.put_batch(identity, helper, plan.dim, &to_cache);

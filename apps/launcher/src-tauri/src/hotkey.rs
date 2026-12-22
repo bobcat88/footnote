@@ -31,10 +31,7 @@ pub(crate) static HOTKEY_STATE: Mutex<Option<HotkeyHandle>> = Mutex::new(None);
 
 #[cfg(windows)]
 pub(crate) fn is_hotkey_registered() -> bool {
-    HOTKEY_STATE
-        .lock()
-        .unwrap_or_else(|p| p.into_inner())
-        .is_some()
+    crate::windows::lock_unpoison(&HOTKEY_STATE).is_some()
 }
 
 #[cfg(not(windows))]
@@ -85,7 +82,7 @@ pub(crate) fn enable_global_hotkey(app: &tauri::AppHandle) -> Result<(), String>
     const VK_SPACE: u32 = 0x20;
     const WM_HOTKEY: u32 = 0x0312;
 
-    let mut guard = HOTKEY_STATE.lock().unwrap_or_else(|p| p.into_inner());
+    let mut guard = crate::windows::lock_unpoison(&HOTKEY_STATE);
     if guard.is_some() {
         return Ok(());
     }
@@ -123,7 +120,7 @@ pub(crate) fn enable_global_hotkey(app: &tauri::AppHandle) -> Result<(), String>
                 };
                 UnregisterHotKey(0, HOTKEY_ID);
                 if result <= 0 {
-                    let mut state = HOTKEY_STATE.lock().unwrap_or_else(|p| p.into_inner());
+                    let mut state = crate::windows::lock_unpoison(&HOTKEY_STATE);
                     if state.as_ref().is_some_and(|h| h.thread_id == tid) {
                         state.take();
                     }
@@ -163,10 +160,7 @@ pub(crate) fn disable_global_hotkey() {
         fn PostThreadMessageW(thread_id: u32, msg: u32, w_param: usize, l_param: isize) -> i32;
     }
     const WM_QUIT: u32 = 0x0012;
-    let taken = HOTKEY_STATE
-        .lock()
-        .unwrap_or_else(|p| p.into_inner())
-        .take();
+    let taken = crate::windows::lock_unpoison(&HOTKEY_STATE).take();
     if let Some(mut handle) = taken {
         // SAFETY: `thread_id` belongs to our live hotkey listener thread; WM_QUIT exits GetMessageW cleanly.
         let posted = unsafe { PostThreadMessageW(handle.thread_id, WM_QUIT, 0, 0) };
@@ -211,14 +205,11 @@ pub(crate) fn cursor_position() -> Option<(i32, i32)> {
 pub(crate) static HOTKEY_ERROR: std::sync::Mutex<Option<String>> = std::sync::Mutex::new(None);
 
 pub(crate) fn set_hotkey_error(err: Option<String>) {
-    *HOTKEY_ERROR.lock().unwrap_or_else(|p| p.into_inner()) = err;
+    *crate::windows::lock_unpoison(&HOTKEY_ERROR) = err;
 }
 
 pub(crate) fn last_hotkey_error() -> Option<String> {
-    HOTKEY_ERROR
-        .lock()
-        .unwrap_or_else(|p| p.into_inner())
-        .clone()
+    crate::windows::lock_unpoison(&HOTKEY_ERROR).clone()
 }
 
 pub(crate) fn parse_hotkey_config(v: &Value) -> (bool, bool, Option<String>) {
@@ -333,9 +324,7 @@ pub(crate) async fn set_quick_palette_hotkey(
 ) -> Result<Value, String> {
     require_window(&window, MAIN_ONLY)?;
     tauri::async_runtime::spawn_blocking(move || {
-        let _guard = HOTKEY_OPERATION_LOCK
-            .lock()
-            .unwrap_or_else(|p| p.into_inner());
+        let _guard = crate::windows::lock_unpoison(&HOTKEY_OPERATION_LOCK);
         if enabled {
             set_hotkey_config(true)?;
             if let Err(err) = enable_global_hotkey(&app) {

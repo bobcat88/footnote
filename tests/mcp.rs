@@ -2512,7 +2512,7 @@ fn daemon_proxied_mcp_shares_shown_log_and_respects_tools_list_budget() {
         .success();
 
     // 2. Start a real shared daemon for this DB.
-    let _daemon = common::KillOnDrop::new(
+    let mut daemon = common::KillOnDrop::new(
         common::std_cmd(&state)
             .env("FOOTNOTE_NO_LIVE_FETCH", "1")
             .arg("--db")
@@ -2524,16 +2524,7 @@ fn daemon_proxied_mcp_shares_shown_log_and_respects_tools_list_budget() {
             .unwrap(),
     );
 
-    // Wait for the daemon to publish daemon.endpoint after binding its socket/pipe.
-    let endpoint_file = state.join("daemon.endpoint");
-    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
-    while !endpoint_file.exists() && std::time::Instant::now() < deadline {
-        std::thread::sleep(std::time::Duration::from_millis(25));
-    }
-    assert!(
-        endpoint_file.exists(),
-        "daemon did not publish its endpoint in time"
-    );
+    common::wait_for_daemon_endpoint(&mut daemon, &state);
 
     // 3. Talk through `footnote --db <DB> mcp` (the real daemon proxy!) with the session binding.
     let calls = [

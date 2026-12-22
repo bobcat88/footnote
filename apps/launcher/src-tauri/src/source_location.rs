@@ -13,7 +13,7 @@ use std::path::{Component, Path, PathBuf};
 use std::process::{Command, Stdio};
 
 #[cfg(windows)]
-const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+use crate::updater::CREATE_NO_WINDOW;
 
 /// Parsed editor command ready to spawn with separate argv tokens.
 #[derive(Debug, Clone, PartialEq, Eq)]

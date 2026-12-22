@@ -78,6 +78,7 @@ fn trim_idle_caches(idle: Option<Duration>, started_at: u64, unloaded: &mut Opti
         .load(Ordering::SeqCst)
         .max(started_at);
     if unload_due(idle, footnote_core::now_secs(), last, in_flight, unloaded) {
+        footnote_search::lexical::flush_idle_tails();
         footnote_search::semantic::unload();
         crate::app::reader_pool::clear();
         #[cfg(feature = "code")]

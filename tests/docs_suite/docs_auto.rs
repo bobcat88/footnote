@@ -76,7 +76,7 @@ fn code_index_asks_once_resolves_registries_and_skips_cached_and_disabled() {
     let (docs_port, docs_log) = serve(docs_routes.clone());
 
     let reg_base = format!("http://127.0.0.1:{reg_port}");
-    let docs_base = format!("http://127.0.0.1:{docs_port}");
+    let docs_base = format!("http://localhost:{docs_port}");
     let envs = [
         ("FOOTNOTE_CRATES_IO_URL", reg_base.as_str()),
         ("FOOTNOTE_PYPI_URL", reg_base.as_str()),
@@ -225,6 +225,38 @@ fn code_index_asks_once_resolves_registries_and_skips_cached_and_disabled() {
     );
 
     // 2. Explicit --yes resolves URLs, ingests uncached libraries, and records why `nodocs` was skipped.
+    let yes = run_cli(
+        &state,
+        &envs,
+        &[
+            "docs",
+            "auto",
+            "--yes",
+            proj.to_str().unwrap(),
+            "--no-embed",
+        ],
+    );
+    assert_eq!(yes["status"], "up_to_date", "{yes}");
+    assert!(
+        docs_log.lock().unwrap().is_empty(),
+        "new docs host must not be crawled"
+    );
+    assert!(
+        yes["pending_hosts"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|h| h == &format!("localhost:{docs_port}")),
+        "{yes}"
+    );
+    assert!(
+        yes["skipped"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|item| item["host"] == format!("localhost:{docs_port}")),
+        "{yes}"
+    );
     let yes = run_cli(
         &state,
         &envs,
@@ -467,6 +499,7 @@ fn docs_auto_pins_docs_host_and_surfaces_quarantined_pages_in_docs_list() {
         ),
     );
 
+    run_cli(&state, &envs, &["docs", "auto", proj.to_str().unwrap()]);
     let res = run_cli(
         &state,
         &envs,
@@ -637,6 +670,7 @@ fn docs_auto_rejects_crafted_manifest_entries_and_encodes_scoped_npm() {
         }
     }
 
+    run_cli(&state, &envs, &["docs", "auto", proj.to_str().unwrap()]);
     let res = run_cli(
         &state,
         &envs,
@@ -746,6 +780,7 @@ fn docs_auto_foster_parents_malformed_table_and_hides_css_aria() {
         ),
     );
 
+    run_cli(&state, &envs, &["docs", "auto", proj.to_str().unwrap()]);
     let res = run_cli(
         &state,
         &envs,

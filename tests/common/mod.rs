@@ -26,9 +26,23 @@ const SCRUBBED_AGENT_HOME_VARS: &[&str] =
 /// worktree shells, or the host environment.
 #[allow(dead_code)]
 pub fn cli_cmd(state: &Path) -> assert_cmd::Command {
-    let mut cmd = assert_cmd::Command::new(assert_cmd::cargo::cargo_bin!("footnote"));
+    cli_cmd_for(assert_cmd::cargo::cargo_bin!("footnote"), state)
+}
+
+#[allow(dead_code)]
+pub fn cli_cmd_for(exe: impl AsRef<std::ffi::OsStr>, state: &Path) -> assert_cmd::Command {
+    let mut cmd = assert_cmd::Command::new(exe);
     cmd.env("FOOTNOTE_STATE_DIR", state)
         .env("FOOTNOTE_POLICY_FILE", state.join("no-policy.json"));
+    for (var, _) in std::env::vars_os() {
+        if var
+            .to_string_lossy()
+            .to_ascii_uppercase()
+            .starts_with("GIT_")
+        {
+            cmd.env_remove(var);
+        }
+    }
     for var in SCRUBBED_GIT_VARS.iter().chain(SCRUBBED_AGENT_HOME_VARS) {
         cmd.env_remove(var);
     }
@@ -62,10 +76,50 @@ pub fn std_cmd_for(exe: &Path, state: &Path) -> Command {
     let mut cmd = Command::new(exe);
     cmd.env("FOOTNOTE_STATE_DIR", state)
         .env("FOOTNOTE_POLICY_FILE", state.join("no-policy.json"));
+    for (var, _) in std::env::vars_os() {
+        if var
+            .to_string_lossy()
+            .to_ascii_uppercase()
+            .starts_with("GIT_")
+        {
+            cmd.env_remove(var);
+        }
+    }
     for var in SCRUBBED_GIT_VARS.iter().chain(SCRUBBED_AGENT_HOME_VARS) {
         cmd.env_remove(var);
     }
     cmd
+}
+
+/// Wait for a daemon to publish its endpoint, reporting early exits immediately.
+#[allow(dead_code)]
+pub fn wait_for_daemon_endpoint(daemon: &mut Child, state: &Path) {
+    use std::io::Read;
+    use std::time::{Duration, Instant};
+    let deadline = Instant::now() + Duration::from_secs(60);
+    loop {
+        if let Some(status) = daemon.try_wait().expect("check daemon status") {
+            let mut stdout = String::new();
+            let mut stderr = String::new();
+            if let Some(mut pipe) = daemon.stdout.take() {
+                let _ = pipe.read_to_string(&mut stdout);
+            }
+            if let Some(mut pipe) = daemon.stderr.take() {
+                let _ = pipe.read_to_string(&mut stderr);
+            }
+            panic!(
+                "daemon exited before publishing endpoint: {status}; stdout: {stdout}; stderr: {stderr}"
+            );
+        }
+        if state.join("daemon.endpoint").is_file() && state.join("daemon.token").is_file() {
+            return;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "daemon did not publish endpoint and token in time"
+        );
+        std::thread::sleep(Duration::from_millis(25));
+    }
 }
 
 /// RAII guard that kills and reaps a spawned child process on drop so panics
@@ -139,12 +193,32 @@ impl Drop for KillDaemonOnDrop {
     }
 }
 
+#[allow(dead_code)]
+pub fn scrub_git_env(cmd: &mut Command) {
+    for (var, _) in std::env::vars_os() {
+        if var
+            .to_string_lossy()
+            .to_ascii_uppercase()
+            .starts_with("GIT_")
+        {
+            cmd.env_remove(var);
+        }
+    }
+}
+
+#[allow(dead_code)]
+pub fn git_cmd() -> Command {
+    let mut cmd = Command::new("git");
+    scrub_git_env(&mut cmd);
+    cmd
+}
+
 /// Make `dir` a git repository. A non-git folder under the system temp root is ephemeral scratch and resolves to the
 /// `global` scope (#176), so a test that needs a named project there gives it a real repo; its folder name is the scope.
 // Some feature sets compile out every test that calls it.
 #[allow(dead_code)]
 pub fn init_git_repo(dir: &Path) {
-    let out = Command::new("git")
+    let out = git_cmd()
         .args(["init", "-q"])
         .current_dir(dir)
         .output()

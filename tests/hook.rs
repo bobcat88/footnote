@@ -65,7 +65,7 @@ fn fix_capture_replays_edited_test_recoveries() {
     fs::write(&file, "fn fixed() {}").unwrap();
     let git = |args: &[&str]| {
         assert!(
-            std::process::Command::new("git")
+            common::git_cmd()
                 .current_dir(&repo)
                 .args(args)
                 .output()
@@ -92,7 +92,7 @@ fn fix_capture_replays_edited_test_recoveries() {
         "-m",
         "fixed the test",
     ]);
-    let status = std::process::Command::new("git")
+    let status = common::git_cmd()
         .current_dir(&repo)
         .args(["status", "--porcelain"])
         .output()
@@ -111,7 +111,7 @@ fn fix_capture_replays_edited_test_recoveries() {
         let baseline_case = baseline.as_ref().map(|exe| {
             let dir = tempfile::tempdir().unwrap();
             let run = |event: &Value| {
-                Command::new(exe)
+                common::cli_cmd_for(exe, dir.path())
                     .arg("hook")
                     .env("FOOTNOTE_STATE_DIR", dir.path())
                     .write_stdin(event.to_string())
@@ -139,7 +139,7 @@ fn fix_capture_replays_edited_test_recoveries() {
         .unwrap();
         event["hook_event_name"] = json!("Stop");
         if let (Some(exe), Some(dir)) = (&baseline, baseline_case) {
-            Command::new(exe)
+            common::cli_cmd_for(exe, dir.path())
                 .arg("hook")
                 .env("FOOTNOTE_STATE_DIR", dir.path())
                 .write_stdin(event.to_string())
@@ -243,7 +243,7 @@ fn work_repo(state: &Path, name: &str) -> std::path::PathBuf {
 }
 
 fn git_in(repo: &Path, args: &[&str]) {
-    let out = std::process::Command::new("git")
+    let out = common::git_cmd()
         .current_dir(repo)
         .args(args)
         .output()
@@ -254,7 +254,7 @@ fn git_in(repo: &Path, args: &[&str]) {
 fn git_commit(repo: &Path, subject: &str, date: Option<&str>) {
     let hooks = repo.join(".git").join("no-hooks");
     fs::create_dir_all(&hooks).unwrap();
-    let mut c = std::process::Command::new("git");
+    let mut c = common::git_cmd();
     c.current_dir(repo).args([
         "-c",
         &format!("core.hooksPath={}", hooks.display()),
@@ -509,7 +509,7 @@ fn committed_edits_stay_on_offer_as_code_anchors() {
     fs::write(&file, "fn changed() {}").unwrap();
     git_in(&repo, &["add", "--", "src/fix.rs"]);
     git_commit(&repo, "refactor: change it", None);
-    let status = std::process::Command::new("git")
+    let status = common::git_cmd()
         .current_dir(&repo)
         .args(["status", "--porcelain"])
         .output()
@@ -930,7 +930,11 @@ fn standalone_mcp_marks_only_full_deliveries_from_its_bound_session() {
 fn pack_recall_save_and_stop_loop_match_the_existing_contract() {
     let t = tempfile::tempdir().unwrap();
     let state = t.path();
-    fs::write(state.join("memory.json"), r#"{"every_turns":3}"#).unwrap();
+    fs::write(
+        state.join("memory.json"),
+        r#"{"every_turns":3,"diff_slice_lines":0}"#,
+    )
+    .unwrap();
     seed(state, &[]);
     let start: Value = serde_json::from_str(&hook(state, event("SessionStart", ""))).unwrap();
     let pack = start["hookSpecificOutput"]["additionalContext"]
@@ -970,7 +974,7 @@ fn pack_recall_save_and_stop_loop_match_the_existing_contract() {
     assert_eq!(ask["decision"], "block");
     let reason = ask["reason"].as_str().unwrap();
     // The project scope is the repository's name on its origin remote (footnote here and in CI), as the hook reads it.
-    let remote = std::process::Command::new("git")
+    let remote = common::git_cmd()
         .args(["remote", "get-url", "origin"])
         .current_dir(env!("CARGO_MANIFEST_DIR"))
         .output()
@@ -1309,7 +1313,7 @@ fn session_start_records_the_project_for_the_projects_list() {
     // This repository: named after its remote, recorded at its top folder, with git state read live. From a linked worktree
     // the hook records the main checkout instead (the folder holding the shared `.git`), so the test expects that one.
     assert!(p["name"].as_str().is_some_and(|n| !n.is_empty()), "{list}");
-    let common = std::process::Command::new("git")
+    let common = common::git_cmd()
         .args(["rev-parse", "--path-format=absolute", "--git-common-dir"])
         .current_dir(env!("CARGO_MANIFEST_DIR"))
         .output()
@@ -1361,7 +1365,7 @@ fn a_commit_request_from_the_window_reaches_the_next_turn_once() {
     seed(&state, &[]);
     let git = |args: &[&str]| {
         assert!(
-            std::process::Command::new("git")
+            common::git_cmd()
                 .args(args)
                 .current_dir(&repo)
                 .status()
@@ -1441,7 +1445,7 @@ fn a_commit_request_goes_to_the_last_session_in_the_project() {
     fs::write(state.join("memory.json"), r#"{"every_turns":1000}"#).unwrap();
     seed(&state, &[]);
     assert!(
-        std::process::Command::new("git")
+        common::git_cmd()
             .args(["init", "-q"])
             .current_dir(&repo)
             .status()
@@ -1543,7 +1547,7 @@ fn a_session_records_its_agent_and_a_commit_without_agent_cli_says_so() {
     fs::create_dir_all(&repo).unwrap();
     seed(&state, &[]);
     assert!(
-        std::process::Command::new("git")
+        common::git_cmd()
             .args(["init", "-q"])
             .current_dir(&repo)
             .status()
@@ -1561,10 +1565,7 @@ fn a_session_records_its_agent_and_a_commit_without_agent_cli_says_so() {
 
     fs::write(repo.join("orders.rs"), "fn main() {}\n").unwrap();
     // A PATH with git only: neither agent command line can start.
-    let git = std::process::Command::new("git")
-        .args(["--exec-path"])
-        .output()
-        .unwrap();
+    let git = common::git_cmd().args(["--exec-path"]).output().unwrap();
     let git_dir = Path::new(String::from_utf8_lossy(&git.stdout).trim())
         .ancestors()
         .find(|d| {
@@ -2569,8 +2570,9 @@ fn binding_subagent_pack_and_pointer_packing_stay_compact_without_leaking_text()
 fn memory_first_recall_surfaces_anchored_fixes_and_logs_hits_misses_skips() {
     let t = tempfile::tempdir().unwrap();
     let state = t.path();
+    fs::write(state.join("memory.json"), r#"{"diff_slice_lines":0}"#).unwrap();
     let repo = env!("CARGO_MANIFEST_DIR");
-    let remote = std::process::Command::new("git")
+    let remote = common::git_cmd()
         .args(["remote", "get-url", "origin"])
         .current_dir(repo)
         .output()
@@ -2965,7 +2967,7 @@ fn branch_and_worktree_context_switch_cue_e2e_scope_budget_dedup_and_zero_noise(
     .unwrap();
 
     let run_git = |cwd: &Path, args: &[&str]| {
-        let out = std::process::Command::new("git")
+        let out = common::git_cmd()
             .args([
                 "-c",
                 "user.name=Fixture",
@@ -3380,6 +3382,7 @@ fn parent_process_binding_shares_shown_log_across_hook_and_mcp_with_full_isolati
             c.args(["-euc", script]);
             c
         };
+        common::scrub_git_env(&mut cmd);
         cmd.current_dir(cwd)
             .env("FOOTNOTE_STATE_DIR", &state)
             .env("FOOTNOTE_POLICY_FILE", state.join("no-policy.json"))
@@ -3949,7 +3952,7 @@ fn cross_event_host_turn_budget_and_session_isolation_cli() {
     .unwrap();
 
     let run_git = |args: &[&str]| {
-        let out = std::process::Command::new("git")
+        let out = common::git_cmd()
             .args([
                 "-c",
                 "user.name=Fixture",
@@ -4280,7 +4283,7 @@ fn diff_slice_cue_thresholds_lockfiles_budget_and_reset() {
     };
 
     let git = |args: &[&str]| {
-        let out = std::process::Command::new("git")
+        let out = common::git_cmd()
             .args(["-c", "user.name=t", "-c", "user.email=t@example.invalid"])
             .args(args)
             .current_dir(&repo)
