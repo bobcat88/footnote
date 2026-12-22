@@ -1,4 +1,4 @@
-import { useEffect, useId, useState } from "react";
+import { useEffect, useId, useRef, useState } from "react";
 import {
   Check,
   CircleAlert,
@@ -45,28 +45,33 @@ function License({ license }) {
   );
 }
 
-export function Models({ refresh, memories }) {
+export function Models({ refresh, memories, exec = footnote, cancelDownload = cancelInstall, poll = pollVisible }) {
   const [round, setRound] = useState(0);
-  const { data, error } = useRead(["models", "list"], round);
+  const { data, error } = useRead(["models", "list"], round, exec);
   const [busy, setBusy] = useState(null); // { name, progress: {done, total}, error, cancelled }
   const [switching, setSwitching] = useState(null);
   const [switchNote, setSwitchNote] = useState(null);
+  const installTokenRef = useRef(0);
 
   useEffect(() => {
     if (!busy?.name || !data?.models) return;
     const target = data.models.find((m) => m.name === busy.name);
-    if (target?.installed) setBusy(null);
+    if (target?.installed) {
+      installTokenRef.current += 1;
+      setBusy(null);
+    }
   }, [busy?.name, data?.models]);
   // While a download runs, read its progress from the engine's job list (the install itself answers only at the end).
   useEffect(() => {
     if (!busy?.name || busy.error || busy.cancelled) return;
+    const token = installTokenRef.current;
     let active = true;
-    const stop = pollVisible(
+    const stop = poll(
       () =>
-        footnote("jobs").then((j) => {
-          if (!active) return;
+        exec("jobs").then((j) => {
+          if (!active || installTokenRef.current !== token) return;
           const job = j.jobs.find((x) => x.kind === "models.install" && x.state === "running" && x.label.startsWith(busy.name + " "));
-          if (job) setBusy((b) => b && b.name === busy.name && { ...b, progress: { done: job.done, total: job.total, file: job.label } });
+          if (job) setBusy((b) => (b && b.name === busy.name && !b.cancelled && !b.error && installTokenRef.current === token ? { ...b, progress: { done: job.done, total: job.total, file: job.label } } : b));
         }, () => {}),
       500,
     );
@@ -74,14 +79,16 @@ export function Models({ refresh, memories }) {
       active = false;
       stop();
     };
-  }, [busy?.name, busy?.error, busy?.cancelled]);
+  }, [busy?.name, busy?.error, busy?.cancelled, exec, poll]);
   // A GGUF model needs the optional GGUF runtime (#458): the engine first answers with its offer (version, size, checks) and
   // downloads nothing; `--yes` is sent only after the user accepts it here.
   const install = (name, yes = false) => {
+    const token = ++installTokenRef.current;
     setBusy({ name });
     setSwitchNote(null);
-    footnote("models", "install", name, ...(yes ? ["--yes"] : [])).then(
+    exec("models", "install", name, ...(yes ? ["--yes"] : [])).then(
       (res) => {
+        if (installTokenRef.current !== token) return;
         if (res?.needs_consent && res.runtime) {
           setBusy({ name, offer: res.runtime });
           return;
@@ -90,7 +97,10 @@ export function Models({ refresh, memories }) {
         setRound((r) => r + 1);
         refresh?.(["status", "plugins"]);
       },
-      (e) => setBusy((b) => (b?.cancelled ? b : { name, error: String(e) })),
+      (e) => {
+        if (installTokenRef.current !== token) return;
+        setBusy((b) => (b?.cancelled ? b : { name, error: String(e) }));
+      },
     );
   };
   const useModels = (names) => {
@@ -110,8 +120,9 @@ export function Models({ refresh, memories }) {
     );
   };
   const cancel = () => {
+    installTokenRef.current += 1;
     setBusy((b) => b && { ...b, cancelled: true });
-    cancelInstall();
+    cancelDownload();
   };
   const imported = () => { setSwitchNote(null); setRound((n) => n + 1); refresh?.(["status"]); };
   if (error) return <div className="body"><Failed error={error} /></div>;
@@ -197,7 +208,7 @@ export function Models({ refresh, memories }) {
                     (signature, SHA-256) before it is placed and before each load.
                   </p>
                   <button className="btn primary" type="button" onClick={() => install(m.name, true)}>Install runtime and model</button>{" "}
-                  <button className="btn" type="button" onClick={() => setBusy(null)}>Not now</button>
+                  <button className="btn" type="button" onClick={() => { installTokenRef.current += 1; setBusy(null); }}>Not now</button>
                 </div>
               )}
               {state === "installed" && !blocked && <p className="small">{reembed}</p>}

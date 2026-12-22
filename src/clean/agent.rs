@@ -50,6 +50,11 @@ pub(super) fn pick(agent: Option<&str>, model: Option<&str>) -> Result<(String, 
 /// folder, with Footnote's own hook off.
 pub(super) fn claude_command(program: &Path, model: &str, dir: &Path) -> Command {
     let mut cmd = Command::new(program);
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        cmd.creation_flags(0x0800_0000);
+    }
     cmd.args([
         "-p",
         "--model",
@@ -66,6 +71,11 @@ pub(super) fn claude_command(program: &Path, model: &str, dir: &Path) -> Command
 }
 
 pub(super) fn run_prompt_cmd(mut cmd: Command, label: &str, prompt: &str) -> Result<String> {
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        cmd.creation_flags(0x0800_0000);
+    }
     cmd.stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::null());
@@ -173,6 +183,11 @@ pub(super) fn ask_claude(
 /// Tool-free read-only Codex CLI call in an isolated empty directory with Footnote hooks disabled (#222).
 pub(super) fn codex_command(program: &Path, model: &str, dir: &Path, out_path: &Path) -> Command {
     let mut cmd = Command::new(program);
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        cmd.creation_flags(0x0800_0000);
+    }
     cmd.args(["-a", "never", "exec"]);
     if !model.is_empty() {
         cmd.args(["-m", model]);

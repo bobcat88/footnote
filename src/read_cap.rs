@@ -194,11 +194,17 @@ fn same_path(a: &Path, b: &Path) -> bool {
     }
     #[cfg(windows)]
     {
-        let sa = a.to_string_lossy();
-        let sb = b.to_string_lossy();
-        let sa = sa.strip_prefix(r"\\?\").unwrap_or(&sa);
-        let sb = sb.strip_prefix(r"\\?\").unwrap_or(&sb);
-        sa.eq_ignore_ascii_case(sb)
+        let norm = |p: &Path| {
+            let s = p.to_string_lossy().replace('\\', "/");
+            if s.get(..8)
+                .is_some_and(|p| p.eq_ignore_ascii_case("//?/UNC/"))
+            {
+                format!("//{}", &s[8..])
+            } else {
+                s.strip_prefix("//?/").unwrap_or(&s).to_string()
+            }
+        };
+        norm(a).eq_ignore_ascii_case(&norm(b))
     }
     #[cfg(not(windows))]
     {
@@ -1302,6 +1308,23 @@ mod tests {
                 start.elapsed() < Duration::from_secs(2),
                 "/dev/zero blocked or was read"
             );
+        }
+    }
+}
+
+#[cfg(all(test, windows))]
+mod unc_tests {
+    #[test]
+    fn same_unc_path() {
+        use std::path::Path;
+        for path in [
+            r"\\?\UNC\server\share\repo\file.rs",
+            r"\\?\unc\server\share\repo\file.rs",
+        ] {
+            assert!(super::same_path(
+                Path::new(path),
+                Path::new(r"\\server\share\repo\file.rs")
+            ));
         }
     }
 }

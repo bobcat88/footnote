@@ -991,6 +991,7 @@ fn sync_locked(root: &Path, db: &Path, inline: bool, checked: Option<Checked>) -
         .map(|(p, _, s, _)| (p.as_str(), s.as_str()))
         .collect();
     let snap_set: HashSet<&str> = snap.all.iter().map(String::as_str).collect();
+    let edited: HashSet<&str> = before.edited.iter().map(String::as_str).collect();
     let changed: Vec<&str> = parsed
         .seen
         .iter()
@@ -999,9 +1000,16 @@ fn sync_locked(root: &Path, db: &Path, inline: bool, checked: Option<Checked>) -
         .chain(
             old.docs
                 .iter()
-                .filter(|(p, ..)| {
+                .filter(|(p, kind, ..)| {
+                    // A parser/reparsed doc missing from `parsed.seen` (or an edited compiler doc
+                    // no longer parser-eligible, e.g. past `MAX_FILE`) must be dropped rather than
+                    // restamped with stale rows. Unedited compiler docs absent from `seen` (e.g.
+                    // languages the parser skips or files already past `MAX_FILE`) stay.
                     !sha_of.contains_key(p.as_str())
-                        && (!root.join(p).is_file() || !snap_set.contains(p.as_str()))
+                        && (*kind != DocKind::Compiler
+                            || edited.contains(p.as_str())
+                            || !root.join(p).is_file()
+                            || !snap_set.contains(p.as_str()))
                 })
                 .map(|(p, ..)| p.as_str()),
         )

@@ -14,16 +14,16 @@ const announce = () => dispatchEvent(new Event("footnote-commit-run"));
  * memories, code graph and uncommitted changes. Each pictogram explains itself on hover. The commit pictogram sends the
  * engine's commit-and-push request to the project's last agent session (`footnote agent-ask`); while it waits, a click
  * withdraws it, and once taken its tip says which session took it and when. */
-export default function ProjectCard({ p, busy, onIndex, refresh }) {
+export default function ProjectCard({ p, busy, onIndex, refresh, exec = footnote }) {
   const [asking, setAsking] = useState(false);
   const [ignoring, setIgnoring] = useState(false);
   const ignore = async () => {
     setIgnoring(true);
     try {
-      await footnote("projects", "ignore", p.name);
+      await exec("projects", "ignore", p.name);
       await refresh?.(["projects", "status"]);
       toast(`Ignoring ${p.name}: it leaves the list and new sessions there are not recorded.`, "ok", {
-        action: { label: "Undo", run: () => footnote("projects", "unignore", p.name).then(() => refresh?.(["projects", "status"]), (e) => toast(String(e), "warn")) },
+        action: { label: "Undo", run: () => exec("projects", "unignore", p.name).then(() => refresh?.(["projects", "status"]), (e) => toast(String(e), "warn")) },
       });
     } catch (e) {
       toast(String(e), "warn");
@@ -46,7 +46,7 @@ export default function ProjectCard({ p, busy, onIndex, refresh }) {
     if (waiting) {
       setAsking(true);
       try {
-        await footnote("agent-ask", p.name, "--cancel");
+        await exec("agent-ask", p.name, "--cancel");
         toast(`Withdrew the commit request for ${p.name}.`);
         await refresh?.(["projects"]);
       } catch (e) {
@@ -59,16 +59,20 @@ export default function ProjectCard({ p, busy, onIndex, refresh }) {
     running.add(p.name);
     announce();
     try {
-      const r = await footnote("agent-commit", p.name);
+      const r = await exec("agent-commit", p.name);
       const left = r?.uncommitted ?? 0;
       toast(`${p.name}: ${clip(r?.said || "done", 220)}${left ? ` (${left} left uncommitted)` : ""}`, left ? "warn" : "ok", { sticky: true });
     } catch (e) {
       if (/is installed on PATH/.test(String(e))) {
-        const q = await footnote("agent-ask", p.name).catch(() => null);
-        const who = sessionName(q?.agent, q?.session);
-        toast(who
-          ? `No agent command line found: sent to ${who}. It commits and pushes at its next turn; while idle it cannot be reached.`
-          : `No agent command line found: ${p.name}'s next agent turn commits and pushes instead.`);
+        try {
+          const q = await exec("agent-ask", p.name);
+          const who = sessionName(q?.agent, q?.session);
+          toast(who
+            ? `No agent command line found: sent to ${who}. It commits and pushes at its next turn; while idle it cannot be reached.`
+            : `No agent command line found: ${p.name}'s next agent turn commits and pushes instead.`);
+        } catch (askErr) {
+          toast(`${p.name}: ${clip(String(askErr), 200)}`, "warn", { sticky: true });
+        }
       } else {
         toast(`${p.name}: ${clip(String(e), 200)}`, "warn", { sticky: true });
       }

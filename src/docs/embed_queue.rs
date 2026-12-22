@@ -323,6 +323,11 @@ pub(crate) fn embed_todo(
     #[cfg(not(feature = "memory"))]
     {
         use std::process::Stdio;
+        #[cfg(windows)]
+        {
+            use std::os::windows::process::CommandExt;
+            cmd.creation_flags(0x0800_0000);
+        }
         cmd.stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::null())
